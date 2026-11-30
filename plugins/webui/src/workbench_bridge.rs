@@ -15,6 +15,32 @@ const MAX_EVENT_CHANNELS: usize = 128;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 type EventChannels = Mutex<HashMap<Uuid, broadcast::Sender<Value>>>;
 
+pub(super) struct Subscription {
+    channels: Arc<EventChannels>,
+    workspace_id: Uuid,
+    receiver: Option<broadcast::Receiver<Value>>,
+}
+
+impl Subscription {
+    pub(super) fn receiver(&mut self) -> &mut broadcast::Receiver<Value> {
+        self.receiver.as_mut().unwrap()
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        // Serialize the last receiver's removal with a new subscription.
+        let mut channels = self.channels.lock().unwrap();
+        drop(self.receiver.take());
+        if channels
+            .get(&self.workspace_id)
+            .is_some_and(|s| s.receiver_count() == 0)
+        {
+            channels.remove(&self.workspace_id);
+        }
+    }
+}
+
 pub(in crate::transport) struct Endpoint(PathBuf);
 
 impl Endpoint {
@@ -181,23 +207,24 @@ impl Connection {
             .await
     }
 
-    pub(super) async fn subscribe(
-        &self,
-        workspace_id: Uuid,
-    ) -> Result<broadcast::Receiver<Value>, RpcError> {
-        let events = {
+    pub(super) async fn subscribe(&self, workspace_id: Uuid) -> Result<Subscription, RpcError> {
+        let subscription = {
             let mut channels = self.channels.lock().unwrap();
-            channels.retain(|_, channel| channel.receiver_count() > 0);
             if channels.len() >= MAX_EVENT_CHANNELS && !channels.contains_key(&workspace_id) {
                 return Err(RpcError::new(
                     wire::BUSY,
                     "workspace subscription capacity full",
                 ));
             }
-            channels
+            let receiver = channels
                 .entry(workspace_id)
                 .or_insert_with(|| broadcast::channel(EVENT_LIMIT).0)
-                .subscribe()
+                .subscribe();
+            Subscription {
+                channels: self.channels.clone(),
+                workspace_id,
+                receiver: Some(receiver),
+            }
         };
         // Keep the receiver first: notifications may arrive before the reply.
         let reply = self
@@ -208,7 +235,7 @@ impl Connection {
             self.bridge.disconnect();
             return Err(offline());
         }
-        Ok(events)
+        Ok(subscription)
     }
 }
 
@@ -270,5 +297,76 @@ async fn read_frame(
             }
             return Ok(Some(frame));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn websocket_scope_is_released_when_its_last_subscription_ends() {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let connection = Connection::new(stream, CancellationToken::new());
+        let mut peer = BufReader::new(peer);
+        let [a, b, refused] = std::array::from_fn(|_| Uuid::new_v4());
+        let fixture = async {
+            for workspace in [a, a, b, refused] {
+                let Ok(Some(frame)) = read_frame(&mut peer).await else {
+                    panic!("fixture did not receive a subscription frame");
+                };
+                let request: Value = serde_json::from_slice(&frame).unwrap();
+                assert_eq!(request["method"], "workbench.subscribe");
+                assert_eq!(request["params"], json!({"workspace_id":workspace}));
+                let id = request["id"].clone();
+                let reply = if workspace == refused {
+                    wire::failure(
+                        id,
+                        RpcError::new(wire::BUSY, "fixture refused subscription"),
+                    )
+                } else {
+                    wire::success(id, json!({}))
+                };
+                peer.get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        };
+        let subscriptions = async {
+            let first = connection.subscribe(a).await.unwrap();
+            let second = connection.subscribe(a).await.unwrap();
+            let other = connection.subscribe(b).await.unwrap();
+            assert!(
+                matches!(connection.subscribe(refused).await, Err(error) if error.code == wire::BUSY)
+            );
+            (first, second, other)
+        };
+        let ((), (first, second, other)) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(fixture, subscriptions)
+        })
+        .await
+        .unwrap();
+
+        drop(first);
+        assert_eq!(connection.channels.lock().unwrap()[&a].receiver_count(), 1);
+        drop(second);
+        {
+            let channels = connection.channels.lock().unwrap();
+            assert!(
+                !channels.contains_key(&a),
+                "closed workspace kept its event buffer"
+            );
+            assert!(
+                !channels.contains_key(&refused),
+                "refused upgrade kept its event buffer"
+            );
+            assert_eq!(channels[&b].receiver_count(), 1);
+        }
+        drop(other);
+        assert!(connection.channels.lock().unwrap().is_empty());
+        assert!(!connection.stop().is_cancelled());
+        connection.stop().cancel();
+        connection.done.cancelled().await;
     }
 }

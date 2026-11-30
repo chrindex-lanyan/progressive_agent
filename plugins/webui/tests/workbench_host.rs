@@ -482,6 +482,14 @@ async fn attach_forwards_http_and_ws_on_one_private_stream_per_login() {
     let mut other = tokio::time::timeout(DEADLINE, ws(&url, &login2, A))
         .await
         .unwrap();
+    let mut sibling = tokio::time::timeout(DEADLINE, ws(&url, &login1, A))
+        .await
+        .unwrap();
+    sibling.shutdown().await.unwrap();
+    tokio::time::timeout(DEADLINE, sibling.read_to_end(&mut Vec::new()))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         rpc(&browser, &url, &login1, Some(A), "fixture.emit")
             .await

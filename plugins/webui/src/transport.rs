@@ -979,7 +979,7 @@ async fn websocket(
     socket: WebSocket,
     app: Arc<App>,
     session: Arc<Session>,
-    events: broadcast::Receiver<Value>,
+    mut events: broadcast::Receiver<Value>,
 ) {
     let context = SocketContext {
         stop: app.bridge.stop.clone(),
@@ -988,7 +988,7 @@ async fn websocket(
         touch: || app.touch(&session),
         dispatch: |request| dispatch(app.clone(), session.clone(), request),
     };
-    websocket_scoped(socket, events, context).await;
+    websocket_scoped(socket, &mut events, context).await;
 }
 struct SocketContext<Touch, Dispatch> {
     stop: CancellationToken,
@@ -1033,7 +1033,7 @@ fn websocket_rpc_error(ids: Vec<Value>, batch: bool, code: i64) -> Value {
 
 async fn websocket_scoped<Touch, Dispatch, Reply>(
     socket: WebSocket,
-    mut events: broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Value>,
     context: SocketContext<Touch, Dispatch>,
 ) where
     Touch: Fn() -> bool + Send,

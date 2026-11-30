@@ -42,7 +42,7 @@
 - `DEF-RT-02` / `03` / `05` / `06`（思考与续接四连 P1） → 统一 `auxiliary_provider_config()`、成员剥离推理配置、删除二次默认解析与运行时双构包自审。
 - `DEF-TOOL-07`（Poppler / LibreOffice 版本锁死） → 取消精确补丁号与 git `buildid` 钉死，改为最低兼容版本 + 启动探测。
 - `DEF-KB-02`（`_pa_ledger` 有损裁剪破坏整理恢复） → 弃用假装业务对象的有损 JSON 投影，恢复只存最小实体 ID。
-- `DEF-UI-02` / `04` / `05` / `06` → 取消 WebSocket 一刀切断连、合并重复修订号校验与读写能力拆分。
+- [`DEF-UI-02`](defects.md#def-ui-02) / `04` / `05` / `06` → 取消 WebSocket 一刀切断连、合并重复修订号校验与读写能力拆分。
 
 ---
 

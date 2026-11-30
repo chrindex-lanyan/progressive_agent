@@ -10,8 +10,8 @@
 | 2. Core、存储与 Workbench | 0 | 0 | 2 | 1 组（5 项） | 3 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（8 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 1 | 1 组（5 项） | 2 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 5 | 1 组（9 项） | 6 |
-| **合计** | **0** | **0** | **12** | **5 组（28 项）** | **17** |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 4 | 1 组（9 项） | 5 |
+| **合计** | **0** | **0** | **11** | **5 组（28 项）** | **16** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -96,15 +96,6 @@
 - **位置**：[plugins/webui/src/login_limiter.rs:48-103](../plugins/webui/src/login_limiter.rs#L48-L103)、[transport.rs:812](../plugins/webui/src/transport.rs#L812)、[workbench.rs:185](../plugins/webui/src/workbench.rs#L185)
 - **修复方案（`M`）**：`evict_oldest()` 优先淘汰未锁定项；增加默认关闭的 `trusted_proxies` 配置供两处共用提取真实客户端 IP。
 
-<a id="def-ui-02"></a>
-
-#### `[P2] DEF-UI-02` WebSocket 退出后的订阅清理待验收 `［减法优先 / S-4 简化］`
-- **已修复（单请求）**：单工作区与 Workbench 共用的 [WebSocket 循环](../plugins/webui/src/transport.rs#L1000-L1091) 对请求级桥接失败按原 ID 返回净化后的 JSON-RPC 错误；有效通知不回包，真正断线、会话失效和停机仍关闭连接。[原生回归](../plugins/webui/tests/workbench_host.rs#L555) 验证并行成功回包、混合批回包和订阅事件继续走同一连接。
-- **已修复（并发满）**：沿用每条连接 16 个在途请求帧上限；超限帧不转发，按原 ID 返回同一 `BUSY` 错误，有效通知不回包。[原生满载回归](../plugins/webui/tests/workbench_host.rs#L626) 验证原有请求和之后的新请求均在同一连接完成。
-- **已修复（WebUI 广播滞后）**：[原生回归](../plugins/webui/tests/workbench_host.rs#L702) 验证共享窗口保留 256 条，落后时同一连接先收到 `events.lagged`（`params.skipped` 为跳过条数），再继续收保留事件。[浏览器对账](../plugins/webui/static/events.mjs#L367-L372) 按当前工作区与会话重读持久状态，不重连、不用通知推进游标；Core 私有连接的关闭规则未改。
-- **已修复（批总超时）**：单工作区和 Workbench 的 HTTP/WS [桥接等待](../plugins/webui/src/transport.rs#L915-L939) 保留逐项预算相加，批次封顶 300 秒；发现、预览和作业控制的单项预算不变。[暂停时钟回归](../plugins/webui/tests/unit/mod.rs#L659) 验证原批次只转发一次、超时后仍可读回状态。超时不取消 Core 执行，不回滚或重发写入；批次[不承诺事务](requirement/spec-20261031.md#fr-sys-13)，写请求超时应先核对结果再决定是否重试。
-- **剩余方案（`M`）**：单独验收 WS 退出后的订阅清理。
-
 #### `[P3] DEF-UI-07` 残余清理项（9 项）
 - **`Quick Fix`**（全部 9 项）：[src/runtime.rs:2930,2936](../src/runtime.rs#L2930) 删已退役 `kb_*_delete`；[transport.rs:696-717](../plugins/webui/src/transport.rs#L696-L717) 补 `Cross-Origin-Opener-Policy: same-origin`；[settings.mjs:1017-1028](../plugins/webui/static/views/settings.mjs#L1017-L1028) 未改草稿禁保存；[kb.mjs:510,3900,4555](../plugins/webui/static/views/kb.mjs#L510) 格式化百分比与 score；[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[actions.mjs:361-370](../plugins/webui/static/actions.mjs#L361-L370) 对账落库后清除旧超时横幅；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
 
@@ -167,6 +158,16 @@
 - **`DEF-CORE-05`（P2）**：`workbench.sessions.page` 冷读的[分页上界与页面](../src/storage/session_search.rs#L99-L144)使用同一已提交条件；[真实 UDS 回归](../tests/native_workspace_service.rs#L1102-L1125)确认首屏后提交的末尾会话只在重查时可见。首次读快照仅将 `SQLITE_READONLY_RECOVERY` 转为既有的打开提示；[WAL 回归](../tests/native_workspace_service.rs#L1181)确认冷读不会启动 worker 或改写 WAL，正常打开后可读回会话和已提交数据。[侧文件检查](../src/storage/open.rs#L1351-L1358)不再重复读取元数据，保留普通文件、单链接和私有权限检查；[冷读回归](../tests/unit/storage/tests.rs#L3373-L3441)覆盖写端正常关闭移除侧文件、拒绝目录及多链接文件。
 
 - **`DEF-CORE-07`（P3，通用 Host 回退）**：[通用 Host 写出](../src/host.rs#L885-L906)复用 `DEF-CORE-04` 的[协议回退编码](../crates/plugin-protocol/src/lib.rs#L115-L132)。超限回执返回 `-32041`；仅当错误帧放不下原 `id` 时置为 `null`。[内存管道回归](../tests/unit/host.rs#L902)确认错误帧可在原有上限下解码、超限通知照旧跳过，下一条正常回执仍可读。
+
+### Wave 2：WebUI 实时连接
+
+<a id="def-ui-02"></a>
+
+- **`DEF-UI-02`（P2）**：单工作区与 Workbench 共用 [WebSocket 循环](../plugins/webui/src/transport.rs#L1034-L1120)，保持鉴权、真正断线、会话失效和停机的关闭规则。
+  - **请求级错误与满载**：按原 ID 返回净化后的 JSON-RPC 错误，有效通知不回包；每连接仍最多 16 个在途请求帧，超限帧不转发。[单请求回归](../plugins/webui/tests/workbench_host.rs#L563)与[满载回归](../plugins/webui/tests/workbench_host.rs#L634)验证其他请求和事件不丢连接。
+  - **广播滞后**：[原生回归](../plugins/webui/tests/workbench_host.rs#L710)验证窗口保留 256 条，客户端先收到 `events.lagged`（`params.skipped` 为跳过条数），再收保留的事件。[浏览器对账](../plugins/webui/static/events.mjs#L367-L372)按当前工作区和会话重读持久状态，不重连、不用通知推进游标。
+  - **批总超时**：两种接入的 HTTP/WS [桥接等待](../plugins/webui/src/transport.rs#L915-L939)保留逐项预算相加，批次封顶 300 秒，单项预算不变。[暂停时钟回归](../plugins/webui/tests/unit/mod.rs#L659)验证原批只转发一次、超时后可读回；超时不取消 Core 执行或回滚写入。批次[不承诺事务](requirement/spec-20261031.md#fr-sys-13)，写请求超时应先核对再决定是否重试。
+  - **退出清理**：保留已有待处理 RPC 清理。Workbench [订阅](../plugins/webui/src/workbench_bridge.rs#L18-L44)在最后一个 WebUI 监听退出时移除本地通道，订阅被拒绝也会清理，不再等下次订阅扫表。[配对 socket 回归](../plugins/webui/src/workbench_bridge.rs#L308)验证空通道释放；[原生多标签回归](../plugins/webui/tests/workbench_host.rs#L476-L519)验证同工作区的其他标签仍收事件、HTTP 登录保持。Core 私有连接与上游订阅仍按登录管理，不随单个 WebSocket 退出。
 
 ### Wave 2：WebUI 首屏
 

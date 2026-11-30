@@ -306,7 +306,7 @@ async fn ws(
         Ok(connection) => connection,
         Err(error) => return bridge_error(error),
     };
-    let events = match connection.subscribe(id).await {
+    let mut events = match connection.subscribe(id).await {
         Ok(events) => events,
         Err(error) => return bridge_error(error),
     };
@@ -324,7 +324,7 @@ async fn ws(
                     dispatch(connection.clone(), session.clone(), ttl, Some(id), request)
                 },
             };
-            websocket_scoped(socket, events, context).await;
+            websocket_scoped(socket, events.receiver(), context).await;
         })
 }
 

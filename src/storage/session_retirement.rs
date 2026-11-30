@@ -665,7 +665,7 @@ fn run_inner(
     let mut storage = retention::open_offline(data)?;
     ensure!(
         (22..=DATABASE_SCHEMA_VERSION).contains(&storage.schema_version()),
-        "session retention requires schema 22 through 24; no migration is performed"
+        "session retention requires schema 22 through {DATABASE_SCHEMA_VERSION}; no migration is performed"
     );
     if storage.schema_version() < 23 {
         ensure!(

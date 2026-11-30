@@ -7,11 +7,11 @@
 | 域 | P0（门禁/阻断） | P1（高优功能/数据/挂死） | P2（中优缺陷/性能/体验） | P3（有效清理项） | 剩余合计 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（4 项） | 1 |
+| 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（8 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（5 项） | 1 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（9 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（27 项）** | **11** |
+| **合计** | **0** | **0** | **6** | **5 组（26 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -28,8 +28,7 @@
 
 ### 2.2 Core、存储持久化、Workbench 与接入传输（`DEF-CORE`）
 
-#### `[P3] DEF-CORE-07` 有效清理项（4 项）
-- **`Quick Fix`**（1 项）：[session_retention.rs:109](../src/storage/session_retention.rs#L109) 和 [session_retirement.rs:667](../src/storage/session_retirement.rs#L667) 文案改 `{DATABASE_SCHEMA_VERSION}`。
+#### `[P3] DEF-CORE-07` 有效清理项（3 项）
 - **`Defer`**（3 项）：`transcript_event` 单条缓存切卡重扫；`session.metadata`/`session.list` 补 `archived_at`/`retention` 与 `src/workspaces*.rs` `Mutex::lock().unwrap()`；`ingress.settings.save/reset` 冲突补 `current_revision_token`。
 
 ---
@@ -165,6 +164,10 @@
 <a id="def-core-07-recent-events"></a>
 
 - **`DEF-CORE-07`（P3，近期事件缓存）**：[替换与淘汰](../src/storage/journal.rs#L224-L247)均扣减条目入缓存时计入的编码字节，淘汰不再重新序列化。条数与字节上限不变，未命中仍走原有日志验证。[临时存储回归](../tests/unit/storage/committed_boundary.rs#L493-L525)重复记入同一已提交事件，两条仍在预算内的事件都保留，字节不累加，读取另一条无需扫描日志。
+
+<a id="def-core-07-retirement-schema"></a>
+
+- **`DEF-CORE-07`（P3，退役版本提示）**：[预检](../src/storage/session_retention.rs#L107-L111)与[单会话退役](../src/storage/session_retirement.rs#L665-L674)的拒绝提示使用原校验的 `DATABASE_SCHEMA_VERSION`，不再写死上限 24。[临时存储回归](../tests/unit/storage/session_retirement.rs#L652-L688)确认低版本仍拒绝，两条提示均说明实际支持范围与不执行迁移，数据库和会话日志字节不变。[原有边界回归](../tests/unit/storage/session_retirement.rs#L691-L747)覆盖 schema 22 只读预览与 schema 23 的退役支持。
 
 ### Wave 2：原生文件与文档工具
 

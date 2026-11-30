@@ -1040,6 +1040,8 @@ async fn websocket_scoped<Touch, Dispatch, Reply>(
 {
     let (mut output, mut input) = socket.split();
     let mut pending = FuturesUnordered::new();
+    let rpc_reply =
+        |response: Value| (!response.is_null()).then(|| Message::Text(response.to_string().into()));
     let heartbeat_period = (context.ttl / 2)
         .min(Duration::from_secs(15))
         .max(Duration::from_millis(100));
@@ -1060,30 +1062,28 @@ async fn websocket_scoped<Touch, Dispatch, Reply>(
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            result = pending.next(), if !pending.is_empty() => result
-                .filter(|response: &Value| !response.is_null())
-                .map(|response| Message::Text(response.to_string().into())),
+            result = pending.next(), if !pending.is_empty() => result.and_then(rpc_reply),
             message = input.next() => match message {
                 Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
                     if !(context.touch)() { break; }
-                    if pending.len() >= 16 {
-                        eprintln!("webui: websocket request concurrency exceeded");
-                        break;
-                    }
                     match parse_business_request(&message.into_data()) {
                         Ok(request) => {
                             let ids = websocket_reply_ids(&request);
                             let batch = request.is_array();
-                            let dispatched = (context.dispatch)(request);
-                            pending.push(async move {
-                                match dispatched.await {
-                                    Ok(response) => response,
-                                    Err(error) => websocket_rpc_error(ids, batch, error.code),
-                                }
-                            });
-                            None
+                            if pending.len() >= 16 {
+                                rpc_reply(websocket_rpc_error(ids, batch, wire::BUSY))
+                            } else {
+                                let dispatched = (context.dispatch)(request);
+                                pending.push(async move {
+                                    match dispatched.await {
+                                        Ok(response) => response,
+                                        Err(error) => websocket_rpc_error(ids, batch, error.code),
+                                    }
+                                });
+                                None
+                            }
                         }
-                        Err(error) => Some(Message::Text(error.to_string().into())),
+                        Err(error) => rpc_reply(error),
                     }
                 }
                 Some(Ok(Message::Pong(_))) => {

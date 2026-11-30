@@ -37,6 +37,7 @@ async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), value: Value) {
 #[derive(Debug, Eq, PartialEq)]
 enum Notice {
     Connected(usize),
+    Held,
     Closed(usize),
 }
 
@@ -63,6 +64,7 @@ fn fake_core(listener: UnixListener) -> (mpsc::UnboundedReceiver<Notice>, JoinHa
 async fn fake_client(stream: UnixStream, serial: usize, events: mpsc::UnboundedSender<Notice>) {
     let (reader, mut writer) = stream.into_split();
     let mut frames = BufReader::new(reader).lines();
+    let mut held = Vec::new();
     while let Some(frame) = frames.next_line().await.unwrap() {
         let outer: Value = serde_json::from_str(&frame).unwrap();
         assert!(wire::validate_request(&outer).is_ok());
@@ -154,7 +156,21 @@ async fn fake_client(stream: UnixStream, serial: usize, events: mpsc::UnboundedS
                     } else {
                         Value::Null
                     };
-                    wire::success(outer["id"].clone(), inner)
+                    let response = wire::success(outer["id"].clone(), inner);
+                    match request["method"].as_str() {
+                        Some("fixture.hold") => {
+                            held.push(response);
+                            events.send(Notice::Held).unwrap();
+                            continue;
+                        }
+                        Some("fixture.release") => {
+                            for response in held.drain(..) {
+                                write_frame(&mut writer, response).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                    response
                 }
             }
             method => panic!("unexpected Core method: {method}"),
@@ -575,6 +591,82 @@ async fn websocket_bridge_failure_leaves_other_replies_and_events_on_the_same_so
         wire::notification("fixture.notice", json!({"id":A,"client":1}))
     );
     stop(&mut gui).await;
+    notice(&mut events, Notice::Closed(1)).await;
+    core.abort();
+    let _ = core.await;
+}
+
+#[tokio::test]
+async fn websocket_concurrency_rejects_only_excess_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut events, core) = fake_core(bind(temp.path()));
+    let (mut gui, url) = attach(&temp.path().join("workspaces.sock")).await;
+    let browser = browser();
+    let cookie = login(&browser, &url).await;
+    let mut socket = tokio::time::timeout(DEADLINE, ws(&url, &cookie, A))
+        .await
+        .unwrap();
+    notice(&mut events, Notice::Connected(1)).await;
+
+    for id in 1..=16 {
+        ws_send(&mut socket, 1, wire::request(id, "fixture.hold", json!({}))).await;
+        notice(&mut events, Notice::Held).await;
+    }
+    ws_send(
+        &mut socket,
+        1,
+        wire::notification("fixture.hold", json!({})),
+    )
+    .await;
+    ws_send(
+        &mut socket,
+        1,
+        wire::request("overflow", "fixture.hold", json!({})),
+    )
+    .await;
+    assert_eq!(
+        tokio::time::timeout(DEADLINE, ws_notice(&mut socket))
+            .await
+            .unwrap(),
+        wire::failure(
+            json!("overflow"),
+            wire::RpcError::new(wire::BUSY, "core bridge busy")
+        )
+    );
+    assert_eq!(
+        rpc(&browser, &url, &cookie, Some(A), "fixture.release")
+            .await
+            .0,
+        200
+    );
+    let mut completed = Vec::new();
+    for _ in 1..=16 {
+        let reply = tokio::time::timeout(DEADLINE, ws_notice(&mut socket))
+            .await
+            .unwrap();
+        let id = reply["id"].as_i64().unwrap();
+        assert_eq!(
+            reply,
+            wire::success(json!(id), json!({"client":1,"scope":A}))
+        );
+        completed.push(id);
+    }
+    completed.sort_unstable();
+    assert_eq!(completed, (1..=16).collect::<Vec<_>>());
+    ws_send(
+        &mut socket,
+        1,
+        wire::request("after", "fixture.read", json!({})),
+    )
+    .await;
+    assert_eq!(
+        tokio::time::timeout(DEADLINE, ws_notice(&mut socket))
+            .await
+            .unwrap(),
+        wire::success(json!("after"), json!({"client":1,"scope":A}))
+    );
+    stop(&mut gui).await;
+    // Neither excess frame was forwarded: the next fixture notice is closure.
     notice(&mut events, Notice::Closed(1)).await;
     core.abort();
     let _ = core.await;

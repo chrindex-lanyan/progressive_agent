@@ -98,9 +98,10 @@
 
 <a id="def-ui-02"></a>
 
-#### `[P2] DEF-UI-02` WebSocket 并发满或事件滞后仍会断开连接 `［减法优先 / S-4 简化］`
-- **已修复（单请求）**：单工作区与 Workbench 共用的 [WebSocket 循环](../plugins/webui/src/transport.rs#L998-L1087) 对请求级桥接失败按原 ID 返回净化后的 JSON-RPC 错误；有效通知不回包，真正断线、会话失效和停机仍关闭连接。[原生回归](../plugins/webui/tests/workbench_host.rs#L513) 验证并行成功回包、混合批回包和订阅事件继续走同一连接。
-- **剩余方案（`M`）**：并发满时复用同一错误回包方式，不中断已接纳的请求；`EVENT_LIMIT` 提至 256，滞后发 `events.lagged` 不断连；批总超时封顶 300s；单独验收 WS 退出后的订阅清理。
+#### `[P2] DEF-UI-02` WebSocket 事件滞后仍会断开连接 `［减法优先 / S-4 简化］`
+- **已修复（单请求）**：单工作区与 Workbench 共用的 [WebSocket 循环](../plugins/webui/src/transport.rs#L998-L1089) 对请求级桥接失败按原 ID 返回净化后的 JSON-RPC 错误；有效通知不回包，真正断线、会话失效和停机仍关闭连接。[原生回归](../plugins/webui/tests/workbench_host.rs#L529) 验证并行成功回包、混合批回包和订阅事件继续走同一连接。
+- **已修复（并发满）**：沿用每条连接 16 个在途请求帧上限；超限帧不转发，按原 ID 返回同一 `BUSY` 错误，有效通知不回包。[原生满载回归](../plugins/webui/tests/workbench_host.rs#L600) 验证原有请求和之后的新请求均在同一连接完成。
+- **剩余方案（`M`）**：`EVENT_LIMIT` 提至 256，滞后发 `events.lagged` 不断连；批总超时封顶 300s；单独验收 WS 退出后的订阅清理。
 
 #### `[P3] DEF-UI-07` 残余清理项（9 项）
 - **`Quick Fix`**（全部 9 项）：[src/runtime.rs:2930,2936](../src/runtime.rs#L2930) 删已退役 `kb_*_delete`；[transport.rs:696-717](../plugins/webui/src/transport.rs#L696-L717) 补 `Cross-Origin-Opener-Policy: same-origin`；[settings.mjs:1017-1028](../plugins/webui/static/views/settings.mjs#L1017-L1028) 未改草稿禁保存；[kb.mjs:510,3900,4555](../plugins/webui/static/views/kb.mjs#L510) 格式化百分比与 score；[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[actions.mjs:361-370](../plugins/webui/static/actions.mjs#L361-L370) 对账落库后清除旧超时横幅；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。

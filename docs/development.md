@@ -311,17 +311,31 @@ TMPDIR="$PWD/tmp" python3 -B scripts/release_rc_acceptance.py \
 
 ### 7.1 一键分层入口（推荐）
 
-`scripts/verify_local.py` 把常用检查收成 5 个 profile（不装依赖、不连外网）：
+[本地验证脚本](../scripts/verify_local.py)提供 4 个常用档和 2 个按需插件档。它只运行已有检查，不装依赖、不连外网。
 
 ~~~bash
 TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile fast      # fmt + clippy(-D warnings) + check_docs
-TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile unit      # Rust 全量 + WebUI Node 单测 + Python 脚本单测
+TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile unit      # Rust、WebUI（含静态渲染）、Python（含 DeepSeek 插件）
 TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile browser   # 浏览器烟测脚本自身单测（不启 Firefox）
-TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile optional  # Rust ignored（文档/预览插件）+ PDF worker 测试
-TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile all       # 顺序跑完以上四项（可加 --dry-run 只看命令）
+TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile optional  # Rust ignored + PDF worker 测试
+TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile all       # 顺序跑完以上四档
 ~~~
 
-> 迁移前审计时，浏览器烟测仍按 schema 35 校验，而 Core 已升至 36（`DEF-GATE-01`）。Wave 1 已修复此问题，见[门禁实测](implementation/validation.md#wave-1-validation-20261130)。`verify_local.py` 仍未纳入 `plugins/python-deepseek` 的测试（见 [DEF-GATE-07](defects.md)）。
+`--profile` 可重复传入，`--dry-run` 只打印命令。以下两个 Python 插件单测档**只在显式选择时运行**，不随 `optional` 或 `all` 自动启用。
+
+- `optional-docs`：用已安装依赖的[文档插件虚拟环境](#document-plugin)运行。
+- `optional-office`：需要 Linux `bwrap`、已验证的 LibreOffice bundle、装有 `pypdf` 的 Python，以及原件和编辑件测试夹具（`original.*`、`edited.*`，各有 DOCX、XLSX、PPTX）。bundle 和夹具目录都必须在当前仓库的 `tmp/` 下。
+
+~~~bash
+TMPDIR="$PWD/tmp" tmp/document-plugin-env/bin/python -B scripts/verify_local.py --profile optional-docs
+
+# 以下 Bundle 和夹具目录须先准备好；示例复用装有 pypdf 的文档虚拟环境。
+TMPDIR="$PWD/tmp" PA_OFFICE_PREVIEW_BUNDLE="$PWD/tmp/office-bundle" \
+  PA_OFFICE_PREVIEW_FIXTURES="$PWD/tmp/office-fixtures" \
+  tmp/document-plugin-env/bin/python -B scripts/verify_local.py --profile optional-office
+~~~
+
+> 迁移前审计时，浏览器烟测仍按 schema 35 校验，而 Core 已升至 36（`DEF-GATE-01`）。Wave 1 已修复此问题，见[门禁实测](implementation/validation.md#wave-1-validation-20261130)。
 
 ### 7.2 常用单项命令
 

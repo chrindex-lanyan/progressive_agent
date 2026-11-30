@@ -6,12 +6,12 @@
 
 | 域 | P0（门禁/阻断） | P1（高优功能/数据/挂死） | P2（中优缺陷/性能/体验） | P3（有效清理项） | 剩余合计 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1. 构建、脚本与验证门禁 | 0 | 0 | 1 | 1 组（1 项） | 2 |
+| 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
 | 2. Core、存储与 Workbench | 0 | 0 | 5 | 1 组（6 项） | 6 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 6 | 1 组（8 项） | 7 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 1 | 1 组（5 项） | 2 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 9 | 1 组（9 项） | 10 |
-| **合计** | **0** | **0** | **22** | **5 组（29 项）** | **27** |
+| **合计** | **0** | **0** | **21** | **5 组（29 项）** | **26** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -20,11 +20,6 @@
 ## 2. 剩余未修复缺陷（Wave 2 / Wave 3 候选）
 
 ### 2.1 构建与验证脚本（`DEF-GATE`）
-
-#### `[P2] DEF-GATE-07` `verify_local.py` 遗漏零依赖插件与渲染单测
-- **位置**：[scripts/verify_local.py:41-85](../scripts/verify_local.py#L41-L85)
-- **原因**：`unit` 遗漏纯标准库的 `plugins/python-deepseek/test_plugin.py` 与 `scripts/test_ui_rendering.js`；文档与 Office 插件单测因需独立 venv/环境变量，应通过独立可选子 profile（`optional-docs`/`optional-office`）分层接入，不可盲塞入默认 `--profile optional`。
-- **工作量**：`S`。
 
 #### `[P3] DEF-GATE-09` 残余项（1 项）
 - **`Defer`** `scripts/browser_smoke_kb_model_{,global_}delete.py`：10 行已退役防误启用存根，暂留无害。
@@ -167,3 +162,7 @@
 - **Runtime / KB / 工具与预览（12 P2 + 2 P3）**：`DEF-RT-09`（`automation_tick` 单会话错误隔离）、`DEF-RT-10`（`self.remaining()` 纳入 `not_sent` 预算结算）、`DEF-RT-12`（修复忙成员统计前误剔除排除任务）、`DEF-RT-13`（校验技能前置并移除生产路径 `manual_started`）、`DEF-KB-03`（补齐 `require_workspace_active()` + 10 处 SQL 统一 `w.lifecycle != 'active'`）、`DEF-TOOL-03/04`（`inspect_pdf` 有界防炸弹与几何校验、`preflight_zip` 统一 64 KiB 分块与宏/加密拦截）、`DEF-TOOL-05/06/07`（拆分 `trusted_bwrap` 与允许 `/usr` 软链的 `trusted_system_python` 且全禁 `0o6022`、双向拒绝工作区/数据目录重叠、取消 Poppler `23.12.0` 与 LibreOffice 40 位 git `buildid` 精确锁死并补 `available()` 真实探测）、`DEF-TOOL-08`（`Fsetstat & 0o0777` + 非撤权 1s 清理 `.pa-*.tmp`）、`DEF-TOOL-09`（统一 `abort_before_publish` 并修正 `binary_publication.rs:55`）、`DEF-TOOL-11`（免除宿主机 `PATH ..` 误杀 + `BashReceipt` 重试 `EINTR`）。
 - **WebUI 审美重构与前端修复（5 P2 + 1 P3）**：完成 Alabaster & Obsidian 零构建双主题纯 CSS 重塑（清零 `styles.css` 全部硬编码冷蓝与 `DEF-UI-09` 深色 KB SVG 不可读），同步修复 `DEF-UI-04`（Harness 失败关闭 CAS）、`DEF-UI-05`（重置双重校验运行参数锁）、`DEF-UI-06`（拆工作区读写能力并消首帧横幅闪烁）、`DEF-UI-08`（无刷新/切工作区登录页闪烁）、`DEF-UI-07`（4 处 `setText` 改用 `status()` 修复技能状态着色）。
 - **文档门禁与误报清理**：清理 14 份过期文档、修正 20 处断链与 `THIRD_PARTY_NOTICES.md`，剔除 5 项经核实为误报或过度防御噪音的条目（`deleted` 逻辑回收站可读、`journal_cache_max_bytes` 上限、`PC-002`、`python-deepseek` 重复头名校验、`RpcError deny_unknown_fields`）。
+
+### Wave 2：验证入口补齐
+
+- **`DEF-GATE-07`（P2）**：`unit` 现覆盖 WebUI 静态渲染和零额外依赖的 DeepSeek 插件单测。文档与 Office 插件使用独立的 `optional-docs` / `optional-office` 档。已验证调度规则及缺少前置条件时的失败行为；文档套件需补齐 Python 依赖后再跑，Office **待测**（需 LibreOffice 捆绑包和测试夹具）。见[分层验证命令](development.md#checks)。

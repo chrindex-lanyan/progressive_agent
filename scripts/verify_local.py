@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""One local verification entry for fast, unit, browser harness and optional checks.
+"""Run local verification without installing dependencies or contacting real providers.
 
-The runner never installs dependencies, starts a provider, or calls a real remote
-target. Profiles are explicit so that a missing optional environment is reported
-as a failure of that profile, not silently treated as a pass.
+All runs the standard profiles only. Select environment-specific plugin tests
+by name so that missing dependencies fail only the profile that needs them.
 """
 
 from __future__ import annotations
@@ -15,7 +14,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PROFILES = ("fast", "unit", "browser", "optional")
+STANDARD_PROFILES = ("fast", "unit", "browser", "optional")
+PROFILES = (*STANDARD_PROFILES, "optional-docs", "optional-office")
 
 
 def _cargo() -> list[str]:
@@ -58,7 +58,9 @@ def profile_commands(profile: str) -> list[tuple[str, list[str]]]:
                 [*cargo, "test", "--offline", "--locked", "--workspace", "--all-targets", "--", "--test-threads=2"],
             ),
             ("webui frontend", _node_tests()),
+            ("webui rendering", ["node", str(ROOT / "scripts/test_ui_rendering.js")]),
             ("python scripts", [*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"]),
+            ("python deepseek plugin", [*python, str(ROOT / "plugins/python-deepseek/test_plugin.py")]),
         ]
     if profile == "browser":
         return [
@@ -82,14 +84,18 @@ def profile_commands(profile: str) -> list[tuple[str, list[str]]]:
             ),
             ("pdf preview worker", [*python, str(ROOT / "plugins/python-pdf-preview/test_plugin.py")]),
         ]
+    if profile == "optional-docs":
+        return [("document plugin", [*python, str(ROOT / "plugins/python-documents/test_plugin.py")])]
+    if profile == "optional-office":
+        return [("office preview worker", [*python, str(ROOT / "plugins/python-office-preview/test_plugin.py")])]
     raise ValueError(f"unknown profile: {profile}")
 
 
 def selected_profiles(requested: list[str]) -> list[str]:
-    if "all" in requested:
-        return list(PROFILES)
-    result = []
+    result = list(STANDARD_PROFILES) if "all" in requested else []
     for profile in requested:
+        if profile == "all":
+            continue
         if profile not in PROFILES:
             raise ValueError(f"unknown profile: {profile}")
         if profile not in result:
@@ -104,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         choices=(*PROFILES, "all"),
         default=None,
-        help="profile to run; repeatable; default fast",
+        help="profile to run; repeatable; all excludes opt-in plugin profiles; default fast",
     )
     parser.add_argument("--dry-run", action="store_true", help="print commands without running them")
     args = parser.parse_args(argv)

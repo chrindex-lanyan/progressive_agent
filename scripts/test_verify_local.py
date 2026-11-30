@@ -1,3 +1,4 @@
+import sys
 import unittest
 
 from scripts import verify_local
@@ -8,9 +9,27 @@ class VerifyLocalPlanTests(unittest.TestCase):
         labels = [label for label, _ in verify_local.profile_commands("fast")]
         self.assertEqual(labels, ["fmt", "clippy", "docs"])
 
-    def test_unit_covers_rust_webui_and_python(self):
-        labels = [label for label, _ in verify_local.profile_commands("unit")]
-        self.assertEqual(labels, ["rust all-targets", "webui frontend", "python scripts"])
+    def test_unit_covers_rust_webui_and_python(self) -> None:
+        commands = dict(verify_local.profile_commands("unit"))
+        self.assertEqual(
+            list(commands),
+            ["rust all-targets", "webui frontend", "webui rendering", "python scripts", "python deepseek plugin"],
+        )
+        self.assertEqual(commands["webui rendering"], ["node", str(verify_local.ROOT / "scripts/test_ui_rendering.js")])
+        self.assertEqual(
+            commands["python deepseek plugin"],
+            [sys.executable, "-B", str(verify_local.ROOT / "plugins/python-deepseek/test_plugin.py")],
+        )
+
+    def test_optional_keeps_its_rust_and_pdf_steps(self) -> None:
+        labels = [label for label, _ in verify_local.profile_commands("optional")]
+        self.assertEqual(labels, ["rust include-ignored", "pdf preview worker"])
+
+    def test_opt_in_plugin_profiles_use_current_python(self) -> None:
+        for profile, plugin in (("optional-docs", "python-documents"), ("optional-office", "python-office-preview")):
+            with self.subTest(profile=profile):
+                commands = [command for _, command in verify_local.profile_commands(profile)]
+                self.assertEqual(commands, [[sys.executable, "-B", str(verify_local.ROOT / "plugins" / plugin / "test_plugin.py")]])
 
     def test_browser_profile_is_harness_only_and_not_empty(self):
         commands = verify_local.profile_commands("browser")
@@ -19,8 +38,13 @@ class VerifyLocalPlanTests(unittest.TestCase):
         self.assertGreater(len(commands[0][1]), 4)
         self.assertTrue(all("test_browser_smoke" in part for part in commands[0][1] if part.startswith("scripts.")))
 
-    def test_all_expands_in_order_without_duplicates(self):
-        self.assertEqual(verify_local.selected_profiles(["all"]), list(verify_local.PROFILES))
+    def test_all_expands_in_order_without_enabling_opt_in_profiles(self) -> None:
+        standard = ["fast", "unit", "browser", "optional"]
+        self.assertEqual(verify_local.selected_profiles(["all"]), standard)
+        self.assertEqual(
+            verify_local.selected_profiles(["optional-office", "all", "unit", "optional-docs", "optional-office"]),
+            [*standard, "optional-office", "optional-docs"],
+        )
         self.assertEqual(
             verify_local.selected_profiles(["unit", "fast", "unit"]),
             ["unit", "fast"],

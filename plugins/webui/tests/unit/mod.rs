@@ -25,7 +25,17 @@ fn config_defaults_and_rejections_are_redacted() {
     assert_eq!(defaults.port, 8787);
     assert_eq!(defaults.token_env, "PA_DEBUG_UI_TOKEN");
     assert_eq!(defaults.idle_timeout_seconds, 1800);
+    assert!(defaults.trusted_proxies.is_empty());
     assert!(IngressConfig::parse(json!({"port": 0})).is_ok());
+    let config =
+        IngressConfig::parse(json!({"trusted_proxies":["192.0.2.1","2001:db8::1"]})).unwrap();
+    assert_eq!(
+        config.trusted_proxies,
+        [
+            "192.0.2.1".parse::<IpAddr>().unwrap(),
+            "2001:db8::1".parse::<IpAddr>().unwrap()
+        ]
+    );
     for invalid in [
         json!({"port": 65536}),
         json!({"port": -1}),
@@ -33,6 +43,9 @@ fn config_defaults_and_rejections_are_redacted() {
         json!({"type": "private-secret"}),
         json!({"bind": "private-secret invalid"}),
         json!({"token_env": "private-secret=value"}),
+        json!({"trusted_proxies":["private-secret.invalid"]}),
+        json!({"trusted_proxies":["192.0.2.0/24"]}),
+        json!({"trusted_proxies":"192.0.2.1"}),
         json!({"private-secret": true}),
         json!({"port": "private-secret"}),
         Value::Null,
@@ -45,6 +58,45 @@ fn config_defaults_and_rejections_are_redacted() {
         assert!(error.data.is_none());
     }
 }
+#[test]
+fn login_source_uses_only_the_trusted_forwarded_suffix() {
+    let peer = "192.0.2.2".parse::<IpAddr>().unwrap();
+    let proxy = "192.0.2.1".parse::<IpAddr>().unwrap();
+    let client = "198.51.100.1".parse::<IpAddr>().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.1"));
+    assert_eq!(login_source(peer, &headers, &[]), peer);
+    assert_eq!(login_source(peer, &headers, &[proxy]), peer);
+    assert_eq!(login_source(peer, &headers, &[peer]), client);
+
+    headers.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("203.0.113.1, 198.51.100.1, 192.0.2.1"),
+    );
+    assert_eq!(login_source(peer, &headers, &[peer, proxy]), client);
+    assert_eq!(login_source(peer, &headers, &[peer]), proxy);
+    let mapped_peer = "::ffff:192.0.2.2".parse().unwrap();
+    assert_eq!(login_source(mapped_peer, &headers, &[peer, proxy]), client);
+}
+
+#[test]
+fn login_source_falls_back_when_forwarding_is_not_unambiguous() {
+    let peer = "192.0.2.2".parse::<IpAddr>().unwrap();
+    let proxy = "192.0.2.1".parse::<IpAddr>().unwrap();
+    let trusted = [peer, proxy];
+    let mut headers = HeaderMap::new();
+    headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.1"));
+    headers.insert("forwarded", HeaderValue::from_static("for=198.51.100.1"));
+    assert_eq!(login_source(peer, &headers, &trusted), peer);
+    for value in ["", "198.51.100.1, unknown", "198.51.100.1:42", "192.0.2.1"] {
+        headers.insert("x-forwarded-for", HeaderValue::from_static(value));
+        assert_eq!(login_source(peer, &headers, &trusted), peer);
+    }
+    headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.1"));
+    headers.append("x-forwarded-for", HeaderValue::from_static("198.51.100.2"));
+    assert_eq!(login_source(peer, &headers, &trusted), peer);
+}
+
 fn fixture_session(seen: Instant) -> Arc<Session> {
     let (events, _) = broadcast::channel(EVENT_LIMIT);
     Arc::new(Session {
@@ -501,6 +553,7 @@ fn fixture_app() -> (Arc<App>, mpsc::Receiver<OutputFrame>) {
             sessions: Mutex::new(HashMap::new()),
             login_lock: tokio::sync::Mutex::new(()),
             login_limiter: Mutex::new(LoginLimiter::standard()),
+            trusted_proxies: Vec::new(),
             token_hash: token_digest(FIXTURE_TOKEN).unwrap(),
             ttl: Duration::from_secs(10),
             max_clients: 1,

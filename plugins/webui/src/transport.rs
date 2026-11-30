@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Write},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -85,6 +85,7 @@ pub struct IngressConfig {
     pub port: u16,
     pub token_env: String,
     pub idle_timeout_seconds: u64,
+    pub trusted_proxies: Vec<IpAddr>,
     #[serde(rename = "type")]
     pub plugin_type: String,
 }
@@ -95,6 +96,7 @@ impl Default for IngressConfig {
             port: 8787,
             token_env: "PA_DEBUG_UI_TOKEN".into(),
             idle_timeout_seconds: 1800,
+            trusted_proxies: Vec::new(),
             plugin_type: "access".into(),
         }
     }
@@ -422,6 +424,7 @@ struct App {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     login_lock: tokio::sync::Mutex<()>,
     login_limiter: Mutex<LoginLimiter>,
+    trusted_proxies: Vec<IpAddr>,
     token_hash: [u8; 32],
     ttl: Duration,
     max_clients: usize,
@@ -665,6 +668,39 @@ fn bridge_error(error: RpcError) -> Response {
         http_error(StatusCode::SERVICE_UNAVAILABLE, "core bridge unavailable")
     }
 }
+/// Resolve only the login throttle key. A forwarded address is not an
+/// authentication credential and must not affect Origin or cookie handling.
+fn login_source(peer: IpAddr, headers: &HeaderMap, trusted_proxies: &[IpAddr]) -> IpAddr {
+    let is_trusted = |address: IpAddr| {
+        let address = address.to_canonical();
+        trusted_proxies
+            .iter()
+            .any(|proxy| proxy.to_canonical() == address)
+    };
+    if !is_trusted(peer) {
+        return peer;
+    }
+    let forwarded = headers.get_all("x-forwarded-for");
+    let mut values = forwarded.iter();
+    let Some(value) = values.next().and_then(|value| value.to_str().ok()) else {
+        return peer;
+    };
+    if values.next().is_some() {
+        return peer;
+    }
+    // Walk only the suffix added by known proxies. The nearest untrusted
+    // address is the boundary; don't use anything that source prepended.
+    for hop in value.rsplit(',') {
+        let Ok(address) = hop.trim().parse::<IpAddr>() else {
+            return peer;
+        };
+        if !is_trusted(address) {
+            return address.to_canonical();
+        }
+    }
+    peer
+}
+
 fn rate_limited(retry_after: Duration) -> Response {
     // The body is deliberately identical for every source and every token: a
     // throttled reply must not reveal whether the submitted token exists.
@@ -808,20 +844,21 @@ async fn login(
     if let Some(error) = check_origin(&headers) {
         return error;
     }
+    let source = login_source(remote.ip(), &headers, &app.trusted_proxies);
     // Reserve the attempt before comparing the digest so concurrent guesses
     // cannot exceed the per-source window.
     if let Some(retry_after) = app
         .login_limiter
         .lock()
         .unwrap()
-        .begin(remote.ip(), Instant::now())
+        .begin(source, Instant::now())
     {
         return rate_limited(retry_after);
     }
     if let Err(response) = validate_login(&body, &app.token_hash) {
         return response;
     }
-    app.login_limiter.lock().unwrap().success(remote.ip());
+    app.login_limiter.lock().unwrap().success(source);
     let secure = browser_https(&headers);
     // Dropping a JoinHandle detaches, rather than cancelling, registration.
     let Ok(permit) = app.operations.clone().try_acquire_owned() else {
@@ -1606,6 +1643,7 @@ async fn serve_managed(
         sessions: Mutex::new(HashMap::new()),
         login_lock: tokio::sync::Mutex::new(()),
         login_limiter: Mutex::new(LoginLimiter::standard()),
+        trusted_proxies: config.trusted_proxies,
         token_hash,
         ttl: Duration::from_secs(config.idle_timeout_seconds),
         max_clients: init.max_clients,

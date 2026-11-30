@@ -188,7 +188,7 @@ data_dir = "/home/你的用户名/.local/share/progressive-agent"
 
 <a id="remote-access"></a>
 
-- **想从局域网或另一台电脑访问**：默认只绑 `127.0.0.1`。如要远端访问，可以把 `[ingress.config].bind` 改为 `0.0.0.0`（浏览器用服务器实际 IP 访问），**但程序本身不带 HTTPS/TLS**，严禁裸露在公网或不受信网络！必须前置 Nginx/Caddy 等 TLS 反向代理并配好防火墙（或直接走 SSH 端口转发 `ssh -L 8787:127.0.0.1:8787 ...`）。
+- **想从局域网或另一台电脑访问**：默认只绑 `127.0.0.1`。如要远端访问，可以把 `[ingress.config].bind` 改为 `0.0.0.0`（浏览器用服务器实际 IP 访问），**但程序本身不带 HTTPS/TLS**，严禁裸露在公网或不受信网络！必须前置 Nginx/Caddy 等 TLS 反向代理并配好防火墙（或直接走 SSH 端口转发 `ssh -L 8787:127.0.0.1:8787 ...`）。若需区分反代后的登录限速来源，按[可信反代配置](docs/design/api-transports-20261031.md#webui-trusted-proxies)显式设置 `trusted_proxies`；默认不信任代理头。
 
 ---
 

@@ -69,6 +69,7 @@ struct Host {
     sessions: Mutex<HashMap<String, Arc<BrowserSession>>>,
     login_lock: tokio::sync::Mutex<()>,
     login_limiter: Mutex<LoginLimiter>,
+    trusted_proxies: Vec<IpAddr>,
     operations: Arc<Semaphore>,
     stop: CancellationToken,
 }
@@ -182,18 +183,19 @@ async fn login(
     if let Some(error) = check_origin(&headers) {
         return error;
     }
+    let source = login_source(remote.ip(), &headers, &host.trusted_proxies);
     if let Some(retry_after) = host
         .login_limiter
         .lock()
         .unwrap()
-        .begin(remote.ip(), Instant::now())
+        .begin(source, Instant::now())
     {
         return rate_limited(retry_after);
     }
     if let Err(error) = validate_login(&body, &host.token_hash) {
         return error;
     }
-    host.login_limiter.lock().unwrap().success(remote.ip());
+    host.login_limiter.lock().unwrap().success(source);
     let secure = browser_https(&headers);
     let _login = host.login_lock.lock().await;
     host.reap().await;
@@ -357,6 +359,7 @@ pub(super) async fn serve(
         sessions: Mutex::new(HashMap::new()),
         login_lock: tokio::sync::Mutex::new(()),
         login_limiter: Mutex::new(LoginLimiter::standard()),
+        trusted_proxies: config.trusted_proxies,
         operations: Arc::new(Semaphore::new(32)),
         stop: stop.clone(),
     });
@@ -418,10 +421,13 @@ pub(super) async fn run(
     mut args: impl Iterator<Item = OsString>,
 ) -> anyhow::Result<()> {
     let invalid = || {
-        anyhow::anyhow!("expected --workbench-connect PATH --port N [--bind IP] [--token-env NAME]")
+        anyhow::anyhow!(
+            "expected --workbench-connect PATH --port N [--bind IP] [--token-env NAME] [--trusted-proxy IP]..."
+        )
     };
     let endpoint = checked_endpoint(PathBuf::from(args.next().ok_or_else(invalid)?))?;
     let (mut port, mut bind, mut token_env) = (None, None, None);
+    let mut trusted_proxies = Vec::new();
     while let Some(flag) = args.next() {
         let value = args
             .next()
@@ -440,6 +446,7 @@ pub(super) async fn run(
                 )
             }
             Some("--token-env") if token_env.is_none() => token_env = Some(value),
+            Some("--trusted-proxy") => trusted_proxies.push(value),
             _ => return Err(invalid()),
         }
     }
@@ -448,6 +455,7 @@ pub(super) async fn run(
         IngressConfig::parse(json!({
             "bind":bind.unwrap_or(defaults.bind),"port":port.ok_or_else(invalid)?,
             "token_env":token_env.unwrap_or(defaults.token_env),
+            "trusted_proxies":trusted_proxies,
         })),
         "invalid arguments",
     )?;

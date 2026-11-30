@@ -96,7 +96,7 @@ export PA_DEBUG_UI_TOKEN
 /绝对路径/webui --workbench-connect "$PWD/.progressive-agent/workspaces/workspaces.sock" --port 8790
 ~~~
 
-关掉 WebUI 不会停掉 Core，重连后会看到同一批工作区和运行中会话。旧单工作区 stdio 兼容入口为 `--legacy-single-workspace`（不用于日常启动）。
+关掉 WebUI 不会停掉 Core，重连后会看到同一批工作区和运行中会话。旧单工作区 stdio 兼容入口为 `--legacy-single-workspace`（不用于日常启动）。手动接入默认不信任代理头；在满足[反代部署约束](design/api-transports-20261031.md#webui-trusted-proxies)时，可用 `--trusted-proxy IP` 为登录限速指定可信代理，参数可重复。
 
 ---
 

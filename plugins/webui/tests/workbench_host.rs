@@ -212,10 +212,14 @@ fn command() -> Command {
     command
 }
 async fn attach(socket: &Path) -> (Child, String) {
+    attach_with_args(socket, &[]).await
+}
+async fn attach_with_args(socket: &Path, args: &[&str]) -> (Child, String) {
     let mut child = command()
         .arg("--workbench-connect")
         .arg(socket)
         .args(["--port", "0", "--token-env", TOKEN_ENV])
+        .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -900,4 +904,55 @@ async fn unscoped_host_settings_rpcs_forward_without_workspace_header_while_scop
     notice(&mut events, Notice::Closed(1)).await;
     core.abort();
     let _ = core.await;
+}
+
+#[tokio::test]
+async fn workbench_login_separates_forwarded_sources_only_when_proxy_is_trusted() {
+    for trusted in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut events, core) = fake_core(bind(temp.path()));
+        let args: &[&str] = if trusted {
+            &[
+                "--trusted-proxy",
+                "127.0.0.1",
+                "--trusted-proxy",
+                "192.0.2.10",
+            ]
+        } else {
+            &[]
+        };
+        let (mut gui, url) = attach_with_args(&temp.path().join("workspaces.sock"), args).await;
+        let client = browser();
+        let attempt = |source: &str, token: &str| {
+            client
+                .post(format!("{url}/api/login"))
+                .header("Origin", &url)
+                .header("X-Forwarded-For", format!("{source}, 192.0.2.10"))
+                .json(&json!({"token":token}))
+        };
+        let first = "192.0.2.20";
+        let second = "192.0.2.21";
+        for _ in 0..5 {
+            let response = attempt(first, "wrong").send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let response = attempt(second, TOKEN).send().await.unwrap();
+        if trusted {
+            assert_eq!(response.status(), StatusCode::OK);
+            let cookie = response.headers()["set-cookie"].to_str().unwrap();
+            assert!(cookie.starts_with("pa_workbench_session="));
+            notice(&mut events, Notice::Connected(1)).await;
+        } else {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(response.headers().contains_key("retry-after"));
+        }
+        let response = attempt(first, TOKEN).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        stop(&mut gui).await;
+        if trusted {
+            notice(&mut events, Notice::Closed(1)).await;
+        }
+        core.abort();
+        let _ = core.await;
+    }
 }

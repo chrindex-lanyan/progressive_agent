@@ -100,9 +100,9 @@
 - **位置**：[src/storage/kb.rs:80-98,10965,11044](../src/storage/kb.rs#L80-L98)
 - **修复方案（`S`）**：活跃工作区/全局 scope 启动时执行一次有界裁剪（或随 `S-2` 直接退役 `kb_audits`/`kb_ops`）。
 
-#### `[P2] DEF-KB-07` `KB-008` 归档条目挂死待审提案
-- **已验证（修订保留）**：[条目归档](../src/storage/kb.rs#L880-L918)复用现有 `revision_retention`；[历史查询回归](../tests/unit/kb_revision_query.rs#L99)确认上限为 2 时只保留修订 3、2，重复归档不再产生修订。
-- **剩余（`S`–`M`）**：归档前拦阻存在未归档待审提案的条目；[提案审批](../src/storage/kb.rs#L4132)对遗留已归档目标返回 `kb_item_archived`。
+#### `[P2] DEF-KB-07` `KB-008` 审批遗留已归档目标的错误不明确
+- **已验证**：条目归档与提案创建[共用待审判定](../src/storage/kb.rs#L2999-L3012)。[双作用域回归](../tests/unit/kb.rs#L8813)确认有未归档待审提案时返回 `kb_proposal_pending`，条目、提案、审计均不变，处理后可归档。[历史查询回归](../tests/unit/kb_revision_query.rs#L99)确认归档遵守 `revision_retention`，重复归档不再产生修订。
+- **剩余**：[提案审批](../src/storage/kb.rs#L4144)应对遗留已归档目标返回 `kb_item_archived`。
 
 #### `[P2] DEF-KB-09` KB 合并应用提交阶段触发配额超限时卡死在 `applying` `［S-2 退役］`
 - **位置**：[src/storage/kb.rs:5619,5853-5892](../src/storage/kb.rs#L5853-L5892)、[src/storage/kb_quota.rs:301-314](../src/storage/kb_quota.rs#L301-L314)

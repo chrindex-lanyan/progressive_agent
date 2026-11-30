@@ -901,6 +901,12 @@ impl Storage {
             };
             if revision != expected_revision { return Err(revision_mismatch(scope, revision)); }
             if !archived {
+                if !proposal && has_pending_proposal(tx, &scope_id, id)? {
+                    return Err(conflict(
+                        scope, "id", "kb_proposal_pending",
+                        "review or archive the pending proposal before archiving the item",
+                    ));
+                }
                 tx.execute(
                     &format!("UPDATE {table} SET archived=1, revision=revision+1 WHERE scope_id=?1 AND id=?2"),
                     params![scope_id, id.to_string()],
@@ -2990,6 +2996,20 @@ fn proposal_row(row: &Row<'_>, scope: KbScope) -> rusqlite::Result<KbChangePropo
     })
 }
 
+fn has_pending_proposal(
+    tx: &Transaction<'_>,
+    scope_id: &str,
+    target_item_id: Uuid,
+) -> KbResult<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM kb_change_proposals
+         WHERE scope_id=?1 AND target_item_id=?2 AND status='pending_review' AND archived=0)",
+        params![scope_id, target_item_id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(storage_error)
+}
+
 fn get_proposal_row(
     conn: &Connection,
     scope_id: &str,
@@ -3970,15 +3990,7 @@ impl Storage {
                 true,
                 false,
             )?;
-            let pending: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM kb_change_proposals
-                     WHERE scope_id=?1 AND target_item_id=?2 AND status='pending_review' AND archived=0",
-                    params![scope_id_for_closure, target_item_id.to_string()],
-                    |row| row.get(0),
-                )
-                .map_err(storage_error)?;
-            if pending > 0 {
+            if has_pending_proposal(tx, &scope_id_for_closure, target_item_id)? {
                 return Err(proposal_conflict(
                     scope,
                     "target_item_id",

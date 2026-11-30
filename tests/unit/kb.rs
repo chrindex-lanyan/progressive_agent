@@ -8834,6 +8834,24 @@ fn record_archive_preserves_history_and_filters_both_scopes() {
             fixture.ok("kb.proposal.list", json!({"scope":scope,"tag_ids":[tag]}))["total"],
             1
         );
+        let read_state = || {
+            [
+                fixture.ok("kb.item.get", json!({"scope":scope,"id":id})),
+                fixture.ok(
+                    "kb.proposal.get",
+                    json!({"scope":scope,"proposal_id":proposal_id}),
+                ),
+                fixture.ok("kb.audit.list", json!({"scope":scope})),
+            ]
+        };
+        let before = read_state();
+        let blocked = fixture.err(
+            "kb.item.archive",
+            json!({"scope":scope,"id":id,"expected_revision":revision}),
+        );
+        assert_eq!(blocked.code, wire::CONFLICT);
+        assert_eq!(static_code(&blocked), "kb_proposal_pending");
+        assert_eq!(read_state(), before);
         assert_eq!(
             static_code(&fixture.err(
                 "kb.proposal.archive",
@@ -8878,11 +8896,11 @@ fn record_archive_preserves_history_and_filters_both_scopes() {
             json!({"scope":scope,"proposal_id":replacement,"expected_revision":1}),
         );
         assert_eq!(approval["proposal"]["status"], "approved");
-        fixture.ok("kb.proposal.archive",json!({"scope":scope,"id":replacement,"expected_revision":approval["proposal"]["revision"]}));
         fixture.ok(
             "kb.item.archive",
             json!({"scope":scope,"id":id,"expected_revision":approval["item"]["revision"]}),
         );
+        fixture.ok("kb.proposal.archive",json!({"scope":scope,"id":replacement,"expected_revision":approval["proposal"]["revision"]}));
         fixture.err("kb.item.get", json!({"scope":scope,"id":id}));
         assert_eq!(
             fixture.ok("kb.item.list", json!({"scope":scope,"tag_ids":[tag]}))["total"],

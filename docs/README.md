@@ -18,7 +18,7 @@
 | [架构评审：过度防御与过度设计](architecture-review.md) | 全仓 44 万行量化体检、7 大维度三分类诊断（核心安全 vs 过度防御 vs 过度设计）与三阶瘦身方案。 |
 | [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md) | `S-3 → S-2 → S-1 → S-4` 12 个分阶段 PR、留删清单、离线零损迁移器与安全红线设计。 |
 | [WebUI 审美重构蓝图](webui-aesthetic-plan.md) | WebUI 9 大审美痛点诊断、Alabaster & Obsidian 零构建双主题设计系统与测试红线。 |
-| [验证基线](implementation/validation.md) | 当前 HEAD 门禁状态、可复跑验证命令与历史里程碑证据口径（区分模拟 vs 真机）。 |
+| [验证基线](implementation/validation.md) | 迁移前的门禁实测、可复跑验证命令与历史里程碑证据（区分模拟与真实环境）。 |
 
 ## 2. 运行契约（查实现细节与边界）
 
@@ -47,5 +47,20 @@
 ## 4. 文档维护约定（防再次腐烂）
 
 1. **单一真相源**：数据库 schema 版本以 `src/storage.rs` 与 [m1-contract.md](implementation/m1-contract.md) 为准；项目进度只在 [todo.md](implementation/todo.md) 维护；待修问题只在 [defects.md](defects.md) 登记；命令只在 [development.md](development.md) 维护。其他文档只引用链接，不复制数字。
-2. **禁止再堆过程流水**：不再向 `docs/` 写入单次提交审查 memo、AI 执行回合日志、未提交工作树临时报告或指向未入库目录的链接；历史变更统一通过 `git log` 追溯。
+2. **禁止再堆过程流水**：不再向 `docs/` 写入单次提交审查 memo、AI 执行回合日志、未提交工作树临时报告或指向未入库目录的链接；当前仓库的变更通过 `git log` 追溯。
 3. **改完文档必跑检查**：执行 `python3 -B scripts/check_docs.py`，确认所有本地链接、锚点、表格和代码块全部通过。
+
+<a id="pre-gitcode-history"></a>
+
+### 查阅迁移前历史
+
+本项目迁入 GitCode 时以当时的文件树重新建立提交历史。评审文档中的 **Wave 1 修复前审计快照** 指 2026-11-30 在旧仓库合并审计 PR #4 后的版本，不是 GitCode 首提交。
+
+GitCode 克隆不包含旧 GitHub 提交。如果本地有包含旧历史的 `reference/progressive_agent`，可在当前仓库根目录离线查找原始快照：
+
+~~~bash
+git -C reference/progressive_agent log main --format='%h %as %s' --fixed-strings \
+  --grep='Merge pull request #4 from chrindex-lanyan/fix/audit-20261126'
+~~~
+
+查找其他迁移前记录时，将 `--grep` 的值换成文档标注的提交主题或关键词，再核对日期。

@@ -1136,7 +1136,7 @@ Linux默认正式 Rust WebUI 是唯一预置 Web UI，采用配置口令/Token�
   旧 Core 文案不变；Firefox 仅覆盖 idle-stop 中立文案与 manual/already-blocked 不变，active dispatch 的 blocked 由 Rust 覆盖；文本 XSS 安全，窄屏 438 边界；
 - **M5-A UI 证据边界**：Node 283/283（lead-m5-ui-node-review-fixes2.log）、Python 68/68、scripts 67/67、static rendering、静态图 3/3；Firefox default `lead133-default7` 248 checks complete、deep `lead133-deep2` 276 checks complete、done=0（deep 对象）、两次 fixture model_requests=5；
 
-  最终 P0/P1/P2=0 是独立证据复核+Lead 逐行核对，不是第二次独立全量 diff 审计；本行 248/276 为历史 base-UI 证据；真实旧 Core binary 未跑；d598771 已提供真实 Firefox+loopback mock 的非空 auto success，T-22 已提供失败终态证据；
+  最终 P0/P1/P2=0 是独立证据复核+Lead 逐行核对，不是第二次独立全量 diff 审计；本行 248/276 为历史 base-UI 证据；真实旧 Core binary 未跑；「闭合自动派发任务终态」（2026-11-03）已在真实 Firefox + loopback mock 中验证非空 auto 成功结果，T-22 已提供失败终态证据；
 
   无真实 S1；完整 M5 未完成；旧 Merge UI Node273/Firefox240/268 为历史；
 - **client/operator-attributed message wake v1（T-30，已完成（Core/WebUI client/operator-attributed direct message wake v1 局部切片））**：仅普通 member sender → 当前 team role=leader recipient 的 durable leader-directed input；
@@ -1169,7 +1169,7 @@ Linux默认正式 Rust WebUI 是唯一预置 Web UI，采用配置口令/Token�
   均不重复通知。**CAS 分两类**：task CAS 仅校验 team_tasks 的 status/owner 谓词失配时，finalizer 仍落 run/completion（不转任务）；dispatch CAS 若 team_task_dispatches 已 terminal（stop/orphan/cancelled 等），finalizer 必须按 late 处理，不写新 run/completion、不改 task、不重复通知，不把旧 run 正常化。
 
   `team.activity` completion 增加 additive `task_status`；该任务终态本身不新增 RPC，T-35 的独立通知 capability/schema 见上条；stop/startup orphan 的 interrupted 路径不写 `task_status`，另按 T-24 转 blocked-for-review。
-- **auto Provider 失败浏览器切片（T-22，已完成）**：复用 d598771 成功成员，第二个 UI auto 任务的第7次精确四消息请求返回一次预期503；task blocked/owner null/revision0→2、failed completion/task_status=blocked，保留成功记录；
+- **auto Provider 失败浏览器切片（T-22，已完成）**：复用上述 auto 成功路径中的成员，第二个 UI auto 任务的第7次精确四消息请求返回一次预期503；task blocked/owner null/revision0→2、failed completion/task_status=blocked，保留成功记录；
 
   settle后第二次 completion.list 仍 success+failed 两行且 id/run不变，claim_next/member_invoke delta0、最终总数7且无自动重派。预期失败不计 fixture rejected/errors；
 

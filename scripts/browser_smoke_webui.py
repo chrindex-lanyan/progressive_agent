@@ -585,8 +585,9 @@ def exercise_search_allow(ui, endpoint, token, fixture, output, report):
           if(!enabled)return review===null;
           const choice=document.querySelector(""" + json.dumps(choice) + """);
           const hint=document.querySelector(""" + json.dumps(hint) + """);
-          return Object.keys(review||{}).length===4&&review.provider_id===id&&review.profile==='deep_seek'
+          return review?.provider_id===id&&review.profile==='deep_seek'
             &&review.endpoint===endpoint&&/^[a-f0-9]{64}$/.test(review.binding_sha256)
+            &&JSON.stringify(review.transport?.headers)==='{}'&&review.transport.proxy===null
             &&(!binding||review.binding_sha256===binding)
             &&choice&&!choice.disabled&&choice.checked===Boolean(binding)
             &&hint?.textContent.includes(endpoint)&&review;

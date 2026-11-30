@@ -976,7 +976,7 @@ Linux默认正式 Rust WebUI 是唯一预置 Web UI，采用配置口令/Token�
 | 主题 | 当前入口与行为 |
 | --- | --- |
 | 基础资料与观测 | 分类、标签、条目、证据、容量及 scope 的读写入口见[KB 接线](../implementation/m1-contract.md#kb-current)。分类最多三级，active 资料须有分类和完整三要素；关联标签只作展示，不进入受控标签索引。 |
-| 用户与模型授权 | 用户 global 操作持当前客户端 Grant；主模型使用独立的消费会话 read/write 授权，彼此不继承。写入不隐含读取，撤权、生命周期及重启边界见[全局授权](../implementation/m1-contract.md#kb-model-global-read)。 |
+| 用户与模型授权 | 用户 global 操作持当前客户端 Grant；主会话读取是隐式能力，提交提案须有独立且绑定消费会话的写入授权，彼此不继承。撤权、生命周期及重启边界见[全局授权](../implementation/m1-contract.md#kb-model-global-read)。 |
 | 主模型工具 | 工作区与获授权全局范围均支持有界查询、分类发现、新建/修改待审提案及逐次人工审批删除。模型不能审核提案；删除不会被自动审批代替。参数、注册范围及执行证据见[模型工具](../implementation/m1-contract.md#kb-model-tools)和[全局写入与删除](../implementation/m1-contract.md#kb-model-global-write)。 |
 | 提案审核 | 候选与 active 分离；已有目标绑定基准版本，每目标仅一个 pending，批准以 CAS 原子应用，拒绝保持旧版。同操作重放不重复修订，归档冻结审核。用户证据/关系候选支持完整集合替换，模型集合入口继续随 P-03；字段、端点版本与 WebUI 边界见[提案契约](../implementation/m1-contract.md#kb-current)。 |
 | 关系与历史 | [直接关系分页](../implementation/m1-contract.md#kb-current)、[有界关系图](../implementation/m1-contract.md#kb-relation-graph)分别报告范围、方向及截断；[保留修订历史](../implementation/m1-contract.md#kb-revision-history)和[保存的变更详情](../implementation/m1-contract.md#kb-revision-detail)只显示实际保存记录，不由当前内容伪造旧快照。 |

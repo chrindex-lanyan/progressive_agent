@@ -25,16 +25,6 @@ fn global_kb_model_collections_require_only_write_grant_and_replay_without_reapp
     // A user client's broad global grant never grants model authority.
     assert!(call(session, operation, args.clone()).is_err());
     let client = Uuid::new_v4();
-    let read = access
-        .grant_model_global_kb(
-            client,
-            workspace,
-            session,
-            source.clone(),
-            access.prepare_generation().unwrap(),
-        )
-        .unwrap();
-    assert!(call(session, operation, args.clone()).is_err());
     let write = access
         .grant_model_global_kb_write(
             client,
@@ -53,7 +43,7 @@ fn global_kb_model_collections_require_only_write_grant_and_replay_without_reapp
         f.ok("kb.item.get", json!({"scope":"global","id":target["id"]}))["item"],
         target
     );
-    grants(&access, other, workspace, source.clone());
+    grant_write(&access, other, workspace, source.clone());
     assert!(call(other, operation, args.clone()).is_err());
     let local = f.category("Local", None).0;
     let local = f.item(local, "Local", "body", "active").0;
@@ -85,9 +75,6 @@ fn global_kb_model_collections_require_only_write_grant_and_replay_without_reapp
             source,
             access.prepare_generation().unwrap(),
         )
-        .unwrap();
-    access
-        .revoke_model_global_kb(client, read.grant_id)
         .unwrap();
     assert_eq!(call(session, operation, args).unwrap().0, pending);
     assert_eq!(

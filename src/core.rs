@@ -2255,8 +2255,8 @@ impl Core {
                     return Err(RpcError::new(wire::NOT_READY, "model KB is unavailable"));
                 }
                 let args: ModelKbGrantArgs = object(params.clone())?;
-                if args.target != crate::history_access::MODEL_KB_TARGET || (args.scopes != ["read"] && args.scopes != ["write"]) {
-                    return Err(RpcError::invalid_params("model global KB requires a separate read or write grant"));
+                if args.target != crate::history_access::MODEL_KB_TARGET || args.scopes != ["write"] {
+                    return Err(RpcError::invalid_params("model global KB read is implicit; proposal grants require scopes [\"write\"]"));
                 }
                 let creator = client.ok_or_else(|| RpcError::invalid_params("model KB grants require an authenticated client"))?;
                 let generation = history.prepare_generation()?;
@@ -2267,7 +2267,7 @@ impl Core {
                 let source = crate::history_access::GlobalKbSource {
                     global_scope_id: store.kb_scope_id(crate::kb::KbScope::Global)?,
                 };
-                Some((creator, workspace, args.consumer_session_id, source, generation, args.scopes == ["write"]))
+                Some((creator, workspace, args.consumer_session_id, source, generation))
             } else { None };
             let registry = clients.lock().map_err(|_| internal())?;
             if stopping.load(Ordering::Acquire) { return Err(RpcError::new(wire::NOT_READY, "core is stopping")); }
@@ -2287,9 +2287,8 @@ impl Core {
             if let Some((binding,operation))=prepared_kb_source {
                 return kb.as_ref().ok_or_else(internal)?.issue_source_grant(&subject,binding,operation);
             }
-            if let Some((creator, workspace, consumer, source, generation, write)) = prepared_model_kb {
-                let grant = if write { history.grant_model_global_kb_write(creator, workspace, consumer, source, generation)? }
-                    else { history.grant_model_global_kb(creator, workspace, consumer, source, generation)? };
+            if let Some((creator, workspace, consumer, source, generation)) = prepared_model_kb {
+                let grant = history.grant_model_global_kb_write(creator, workspace, consumer, source, generation)?;
                 return Ok(json!({"grants":[grant],"target":crate::history_access::MODEL_KB_TARGET}));
             }
             if let Some((creator,workspace,consumer,root,generation)) = prepared_root {

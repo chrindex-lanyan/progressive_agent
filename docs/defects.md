@@ -10,8 +10,8 @@
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（5 项） | 1 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（8 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（5 项） | 1 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 4 | 1 组（9 项） | 5 |
-| **合计** | **0** | **0** | **8** | **5 组（28 项）** | **13** |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 3 | 1 组（9 项） | 4 |
+| **合计** | **0** | **0** | **7** | **5 组（28 项）** | **12** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -67,10 +67,6 @@
 ---
 
 ### 2.5 KB、历史授权与 WebUI（`DEF-KB` / `DEF-UI`）
-
-#### `[P2] DEF-KB-05` `KB-002` 全局 KB 隐式读取后仍允许无效读授权占满配额 `［减法优先］`
-- **位置**：[src/core.rs:2115-2156](../src/core.rs#L2115-L2156)、[src/history_access/global_kb.rs:127-223](../src/history_access/global_kb.rs#L127-L223)
-- **修复方案（`S`）**：删除死路径，`model_global_kb` 仅接受 `scopes == ["write"]`。
 
 #### `[P2] DEF-KB-06` `KB-004` 旧库既有账本积压从不在启动时裁剪 `［S-2 退役］`
 - **位置**：[src/storage/kb.rs:80-98,10965,11044](../src/storage/kb.rs#L80-L98)
@@ -131,6 +127,12 @@
 
 - **`DEF-KB-04`（P2）**：历史来源[预检](../src/history_access/cross_workspace.rs#L198-L214)只验证；[最终准入](../src/history_access/cross_workspace.rs#L219-L250)复用同一校验，审计确认提交后才登记依赖。既有依赖、撤权检查与跨工作区额度消耗时机不变，见[历史授权契约](implementation/sessions.md#history-grants)。
   - [传递授权回归](../tests/unit/storage/history_access.rs#L135-L147)确认成功前的失败读取不污染会话，撤销未消费来源不阻断后续请求；[临时库回执故障](../tests/unit/storage/history_access_cross_workspace.rs#L367-L388)确认审计未确认不新增内存依赖，也不退回单次授权。
+
+<a id="def-kb-05"></a>
+
+- **`DEF-KB-05`（P2，`KB-002`）**：`grant.grant` 对 `model_global_kb` [只接受 `scopes=["write"]`](../src/core.rs#L2253-L2260)，删除无效读授权和它的来源计数分支。原 RPC、能力标识、客户端授权和历史审计格式不变，见[读取](implementation/m1-contract.md#kb-model-global-read)和[提案写入](implementation/m1-contract.md#kb-model-global-write)契约。
+  - [RPC 回归](../tests/unit/core/kb_model_global.rs#L65-L122)核对拒绝的请求不产生授权或变更记录，仍可授予写入；[隐式读取](../tests/unit/kb_model_global.rs#L32)和[提案审核](../tests/unit/kb_model_global_write.rs#L46)回归覆盖读取范围和审计、显式写入与待审语义。现行 [WebUI 回归](../plugins/webui/tests/frontend/kb-model-grants.test.mjs#L147-L167)已验证隐式读取时不显示读授权，未改 UI。
+
 - **`DEF-KB-07`（P2，`KB-008`）**：三个归档与审核行为已验证，见[接口契约](implementation/m1-contract.md#归档合并与导出)。
   - [历史查询回归](../tests/unit/kb_revision_query.rs#L99)确认归档遵守 `revision_retention`，重复归档不再产生修订。
   - 条目归档与提案创建[共用待审判定](../src/storage/kb.rs#L2999-L3012)；[双作用域回归](../tests/unit/kb.rs#L8813)确认有未归档待审提案时返回 `kb_proposal_pending`，条目、提案、审计不变，处理后可归档。

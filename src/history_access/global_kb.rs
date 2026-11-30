@@ -66,34 +66,20 @@ impl ModelKbState {
         });
     }
 
-    fn matching_scope(
+    fn matching_write(
         &self,
         workspace: Uuid,
         consumer: Uuid,
         source: &GlobalKbSource,
-        scope: &str,
     ) -> Result<&ModelKbGrant, RpcError> {
         self.grants
             .iter()
             .find(|grant| {
-                grant.scope == scope
-                    && grant.workspace_id == workspace
+                grant.workspace_id == workspace
                     && grant.consumer_session_id == consumer
                     && grant.source == *source
             })
             .ok_or_else(|| kb_denied("kb_model_grant_required"))
-    }
-
-    pub(super) fn sources(&self, workspace: Uuid, consumer: Uuid) -> BTreeSet<SourcePermission> {
-        self.grants
-            .iter()
-            .filter(|grant| {
-                grant.scope == "read"
-                    && grant.workspace_id == workspace
-                    && grant.consumer_session_id == consumer
-            })
-            .map(|grant| SourcePermission::GlobalKb(grant.source.clone()))
-            .collect()
     }
 
     pub(super) fn clear_client(&mut self, creator: Uuid) {
@@ -124,17 +110,6 @@ impl ModelKbState {
 impl HistoryAccess {
     /// Core validates the active workspace/session before acquiring its client
     /// guard. Generation and fence checks reject intervening lifecycle changes.
-    pub(crate) fn grant_model_global_kb(
-        &self,
-        creator: Uuid,
-        workspace: Uuid,
-        consumer: Uuid,
-        source: GlobalKbSource,
-        generation: u64,
-    ) -> Result<ModelKbGrant, RpcError> {
-        self.grant_model_global_kb_scope(creator, workspace, consumer, source, generation, "read")
-    }
-
     pub(crate) fn grant_model_global_kb_write(
         &self,
         creator: Uuid,
@@ -142,18 +117,6 @@ impl HistoryAccess {
         consumer: Uuid,
         source: GlobalKbSource,
         generation: u64,
-    ) -> Result<ModelKbGrant, RpcError> {
-        self.grant_model_global_kb_scope(creator, workspace, consumer, source, generation, "write")
-    }
-
-    fn grant_model_global_kb_scope(
-        &self,
-        creator: Uuid,
-        workspace: Uuid,
-        consumer: Uuid,
-        source: GlobalKbSource,
-        generation: u64,
-        scope: &'static str,
     ) -> Result<ModelKbGrant, RpcError> {
         if [creator, workspace, consumer, source.global_scope_id]
             .iter()
@@ -174,8 +137,7 @@ impl HistoryAccess {
             return Err(kb_denied("kb_model_lifecycle_changed"));
         }
         if let Some(existing) = state.model_kb.grants.iter().find(|g| {
-            g.scope == scope
-                && g.created_by == creator
+            g.created_by == creator
                 && g.workspace_id == workspace
                 && g.consumer_session_id == consumer
                 && g.source == source
@@ -192,17 +154,13 @@ impl HistoryAccess {
         {
             return Err(kb_denied("kb_model_grant_limit"));
         }
-        let mut sources = self.active_sources(&state, workspace, consumer)?;
-        if scope == "read" {
-            sources.insert(SourcePermission::GlobalKb(source.clone()));
-        }
-        if sources.len() > MAX_SOURCES_PER_CONSUMER {
+        if self.active_sources(&state, workspace, consumer)?.len() > MAX_SOURCES_PER_CONSUMER {
             return Err(kb_denied("session_history_source_limit"));
         }
         let grant = ModelKbGrant {
             grant_id: Uuid::new_v4(),
             target: MODEL_KB_TARGET,
-            scope,
+            scope: "write",
             created_by: creator,
             workspace_id: workspace,
             consumer_session_id: consumer,
@@ -229,7 +187,7 @@ impl HistoryAccess {
                     .model_kb
                     .grants
                     .iter()
-                    .any(|g| g.scope == "write" && g.consumer_session_id == consumer)
+                    .any(|g| g.consumer_session_id == consumer)
         })
     }
 
@@ -339,7 +297,7 @@ impl HistoryAccess {
             Some(
                 state
                     .model_kb
-                    .matching_scope(workspace, consumer, &source, "write")?
+                    .matching_write(workspace, consumer, &source)?
                     .grant_id,
             )
         } else {

@@ -368,7 +368,7 @@ kb.category.list 仅返回当前 workspace 已有分类的 id/parent_id/name/dep
 
 ### 主会话全局提案
 
-只有可复用、通用且经过脱敏的知识才建议进入共享库，具体会话材料与私有上下文留在工作区。主会话取得绑定 workspace、consumer 与 global scope 的独立 write Grant 后，下一步才暴露 `kb.global.proposal.create` 和 `kb.global.proposal.create_new`；不再要求先授予 read。写入只保存 `pending_review`，现有知识不变；撤销 write 阻止新提交，但不会撤回已经保存的提案。v6 来源审计仍绑定已验证的读取标识与独立 write Grant。审计不能确认时按不确定效果处理，不自动重发。
+只有可复用、通用且经过脱敏的知识才建议进入共享库，具体会话材料与私有上下文留在工作区。`grant.grant` 的 `target=model_global_kb` 只接受 `scopes=["write"]`；显式 `read` 或混合 scope 返回无效参数，不新增授权或变更记录。主会话取得绑定 workspace、consumer 与 global scope 的独立 write Grant 后，下一步才暴露 `kb.global.proposal.create` 和 `kb.global.proposal.create_new`。写入只保存 `pending_review`，现有知识不变；撤销 write 阻止新提交，但不会撤回已经保存的提案。v6 来源审计仍绑定已验证的读取标识与独立 write Grant。审计不能确认时按不确定效果处理，不自动重发。
 
 ### 归档、合并与导出
 

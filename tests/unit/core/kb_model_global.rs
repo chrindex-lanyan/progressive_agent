@@ -64,10 +64,21 @@ async fn global_kb_model_rpc_keeps_client_and_session_permissions_separate() {
     .unwrap();
     assert!(core.history_access.model_global_kb_available(consumer));
     let params =
-        json!({"target":"model_global_kb","scopes":["read"],"consumer_session_id":consumer});
+        json!({"target":"model_global_kb","scopes":["write"],"consumer_session_id":consumer});
+    for scopes in [
+        json!(["read"]),
+        json!(["read", "write"]),
+        json!([]),
+        json!(["write", "write"]),
+    ] {
+        let mut invalid = params.clone();
+        invalid["scopes"] = scopes;
+        let error = dispatch(&core, instance, client, "grant.grant", invalid)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, -32602);
+    }
     for extra in [
-        json!({"scopes":["read","write"]}),
-        json!({"scopes":[]}),
         json!({"subject":client}),
         json!({"created_by":other}),
         json!({"workspace_id":Uuid::new_v4()}),
@@ -91,19 +102,12 @@ async fn global_kb_model_rpc_keeps_client_and_session_permissions_separate() {
             .await
             .is_err()
     );
-    let granted = dispatch(&core, instance, client, "grant.grant", params.clone())
+    let listed = dispatch(&core, instance, client, "grant.list", json!({}))
         .await
         .unwrap();
-    assert_eq!(
-        dispatch(&core, instance, client, "grant.grant", params.clone())
-            .await
-            .unwrap(),
-        granted
-    );
-    assert_eq!(granted["target"], "model_global_kb");
-    assert_eq!(granted["grants"][0]["scope"], "read");
-    assert_eq!(granted["grants"][0]["created_by"], json!(client));
-    assert_eq!(granted["grants"][0]["consumer_session_id"], json!(consumer));
+    assert_eq!(listed["grants"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["model_global_kb"]["grants"], json!([]));
+    assert_eq!(listed["model_global_kb"]["history"]["events"], json!([]));
     assert!(
         !core
             .history_access
@@ -115,14 +119,15 @@ async fn global_kb_model_rpc_keeps_client_and_session_permissions_separate() {
             .unwrap()
             .contains(&json!("grant.model_global_kb.write"))
     );
-    let write_params =
-        json!({"target":"model_global_kb","scopes":["write"],"consumer_session_id":consumer});
-    let write = dispatch(&core, instance, client, "grant.grant", write_params.clone())
+    let write = dispatch(&core, instance, client, "grant.grant", params.clone())
         .await
         .unwrap();
+    assert_eq!(write["target"], "model_global_kb");
     assert_eq!(write["grants"][0]["scope"], "write");
+    assert_eq!(write["grants"][0]["created_by"], json!(client));
+    assert_eq!(write["grants"][0]["consumer_session_id"], json!(consumer));
     assert_eq!(
-        dispatch(&core, instance, client, "grant.grant", write_params)
+        dispatch(&core, instance, client, "grant.grant", params.clone())
             .await
             .unwrap(),
         write
@@ -131,35 +136,7 @@ async fn global_kb_model_rpc_keeps_client_and_session_permissions_separate() {
         core.history_access
             .model_global_kb_write_available(consumer)
     );
-    assert!(
-        dispatch(
-            &core,
-            instance,
-            other,
-            "grant.revoke",
-            json!({"grant_id":write["grants"][0]["grant_id"]})
-        )
-        .await
-        .is_err()
-    );
-    let revoked = dispatch(
-        &core,
-        instance,
-        client,
-        "grant.revoke",
-        json!({"grant_id":write["grants"][0]["grant_id"]}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(revoked["grant"]["scope"], "write");
-    assert!(core.history_access.model_global_kb_available(consumer));
-    assert!(
-        !core
-            .history_access
-            .model_global_kb_write_available(consumer)
-    );
-    let id = granted["grants"][0]["grant_id"].clone();
-    assert!(core.history_access.model_global_kb_available(consumer));
+    let id = &write["grants"][0]["grant_id"];
     assert_eq!(
         dispatch(&core, instance, other, "grant.list", json!({}))
             .await
@@ -178,7 +155,7 @@ async fn global_kb_model_rpc_keeps_client_and_session_permissions_separate() {
         .is_err()
     );
     let mut events = core.client_events();
-    dispatch(
+    let revoked = dispatch(
         &core,
         instance,
         client,
@@ -187,15 +164,28 @@ async fn global_kb_model_rpc_keeps_client_and_session_permissions_separate() {
     )
     .await
     .unwrap();
+    assert_eq!(revoked["grant"]["scope"], "write");
     let event = events.try_recv().unwrap();
     assert_eq!(event.client_ref, client);
     assert_eq!(event.event["params"]["target"], "model_global_kb");
+    assert_eq!(event.event["params"]["scope"], "write");
     assert!(core.history_access.model_global_kb_available(consumer));
+    assert!(
+        !core
+            .history_access
+            .model_global_kb_write_available(consumer)
+    );
     let listed = dispatch(&core, instance, client, "grant.list", json!({}))
         .await
         .unwrap();
     assert_eq!(listed["grants"].as_array().unwrap().len(), 2);
     assert_eq!(listed["model_global_kb"]["grants"], json!([]));
+    let history = listed["model_global_kb"]["history"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["action"], "revoked");
+    assert_eq!(history[1]["action"], "granted");
     dispatch(&core, instance, client, "grant.grant", params)
         .await
         .unwrap();
@@ -203,6 +193,11 @@ async fn global_kb_model_rpc_keeps_client_and_session_permissions_separate() {
         .await
         .unwrap();
     assert!(core.history_access.model_global_kb_available(consumer));
+    assert!(
+        !core
+            .history_access
+            .model_global_kb_write_available(consumer)
+    );
     assert_eq!(
         core.history_access
             .snapshot_model_global_kb(client)

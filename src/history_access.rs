@@ -703,7 +703,6 @@ impl HistoryAccess {
             .filter(|g| g.consumer_session_id == consumer)
             .map(HistoryGrant::permission)
             .collect();
-        sources.extend(state.model_kb.sources(workspace, consumer));
         sources.extend(
             state
                 .remote_ssh

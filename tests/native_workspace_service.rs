@@ -1433,6 +1433,53 @@ async fn long_session_action_receipts_fit_workbench_frames() {
 }
 
 #[tokio::test]
+async fn oversized_workbench_response_keeps_the_connection_usable() {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    let service = fixture.start().await;
+    let mut client = Client::connect(&service).await;
+    let scope = client
+        .success(None, "workbench.add", json!({"directory":fixture.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let session = create_session(&mut client, &scope, Uuid::new_v4()).await;
+    let prompt = "a".repeat(96 * 1024);
+    client
+        .success(
+            Some(&scope),
+            "session.prompt.set",
+            json!({"session_id":session,"operation_id":Uuid::new_v4(),"prompt":prompt}),
+        )
+        .await;
+    let params = json!({"session_id":session});
+    let mut reads: Vec<_> = (0..12)
+        .map(|id| wire::request(id, "session.metadata", params.clone()))
+        .collect();
+    let worker_overflow = client
+        .envelope(
+            "workbench.request",
+            json!({"workspace_id":scope,"request":reads}),
+        )
+        .await;
+    assert_eq!(worker_overflow["result"]["error"]["code"], -32041);
+
+    // The host resolves a mixed batch one item at a time. Every response
+    // fits the worker transport; only the aggregate on the final socket is too big.
+    reads.push(wire::request(12, "harness.settings.get", json!({})));
+    let socket_overflow = client
+        .envelope(
+            "workbench.request",
+            json!({"workspace_id":scope,"request":reads}),
+        )
+        .await;
+    assert_eq!(socket_overflow["error"]["code"], -32041);
+    let readback = client
+        .success(Some(&scope), "session.metadata", params)
+        .await;
+    assert_eq!(readback["system_prompt"].as_str(), Some(prompt.as_str()));
+    service.close().await;
+}
+
+#[tokio::test]
 async fn unsafe_socket_paths_are_not_removed_and_stale_owned_socket_is_reclaimed() {
     let fixture = Fixture::new("http://127.0.0.1:9");
     fs::create_dir(&fixture.state).unwrap();

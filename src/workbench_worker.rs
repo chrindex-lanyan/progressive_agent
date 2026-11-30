@@ -627,20 +627,12 @@ fn response(id: Value, result: Result<Value, RpcError>) -> Value {
     }
 }
 
-fn line(value: Value) -> Option<String> {
+fn line(mut value: Value) -> Option<String> {
     let line = value.to_string();
     if line.len() <= wire::MAX_FRAME_BYTES {
         return Some(line);
     }
-    value.get("id").map(|id| {
-        let error = || RpcError::new(-32041, "response exceeds frame limit; query a smaller page");
-        let fallback = wire::failure(id.clone(), error()).to_string();
-        if fallback.len() <= wire::MAX_FRAME_BYTES {
-            fallback
-        } else {
-            wire::failure(Value::Null, error()).to_string()
-        }
-    })
+    Some(wire::response_too_large_line(value.get_mut("id")?.take()))
 }
 
 async fn serve(

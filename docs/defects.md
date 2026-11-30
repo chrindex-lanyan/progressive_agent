@@ -32,9 +32,9 @@
 - **位置**：[src/core/attachment_grants.rs:105,153-194](../src/core/attachment_grants.rs#L153-L194)、[src/core.rs:3346-3355](../src/core.rs#L3346-L3355)
 - **修复方案（`M`）**：取消每块重扫与锁内大 I/O——锁内仅做 O(1) 权限校验，锁外按 `offset..end` 读取分块（仅首次校验摘要）。
 
-#### `[P2] DEF-CORE-04` Workbench 外层包装超 1 MiB 时踢断 UDS 连接或误报 `-32600` `［S-4 可根除］`
-- **位置**：[src/workspaces.rs:661-682,853-859](../src/workspaces.rs#L661-L682)、[src/workbench_worker.rs:573-587](../src/workbench_worker.rs#L573-L587)
-- **修复方案（`S`）**：超限通知降级轻量失效提示且不断连，超限响应统一返 `-32041`（`id` 过长降 `null`）；worker 预留 512 B 包装余量。
+#### `[P2] DEF-CORE-04` Workbench 超限通知仍可能丢失或断开 UDS `［S-4 可根除］`
+- **已验证（回执）**：worker 和最外层 Workbench 使用同一[有界错误帧编码](../crates/plugin-protocol/src/lib.rs#L115-L133)，按实际编码长度判断，超过 1 MiB 时返回 `-32041`，仅当错误帧本身装不下原 `id` 时降为 `null`。[真实 UDS 回归](../tests/native_workspace_service.rs#L1436)覆盖普通读取批次与主机混合批次超限，以及同连接继续读取。通用 Host 的超长 `id` 仍由 `DEF-CORE-07` 复用此编码收尾。
+- **剩余（通知）**：[worker](../src/workbench_worker.rs#L630-L636)仍会丢弃超限通知，[最外层 Workbench](../src/workspaces.rs#L1478-L1495)仍可能断连。待改用轻量失效提示，验证同连接继续收取通知。
 
 #### `[P2] DEF-CORE-05` `workbench.sessions.page` 遇未恢复 WAL 报存储错、侧文件 TOCTOU 且游标漏过滤
 - **位置**：[src/storage/open.rs:1351-1358](../src/storage/open.rs#L1351-L1358)、[src/storage/session_search.rs:101-106,208-215](../src/storage/session_search.rs#L208-L215)

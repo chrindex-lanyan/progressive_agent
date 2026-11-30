@@ -86,6 +86,18 @@ async fn fake_client(stream: UnixStream, serial: usize, events: mpsc::UnboundedS
                         outer["id"].clone(),
                         wire::RpcError::new(-32004, "fixture workspace not found"),
                     )
+                } else if request["method"] == "fixture.bridge_busy"
+                    || request.as_array().is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item["method"] == "fixture.bridge_busy")
+                    })
+                {
+                    wire::failure(
+                        outer["id"].clone(),
+                        wire::RpcError::new(wire::BUSY, "private fixture diagnostic")
+                            .with_data(json!({"detail":"not a browser field"})),
+                    )
                 } else {
                     if request["method"] == "fixture.emit" {
                         // Send B before A to catch a WebSocket forwarding all scopes.
@@ -259,6 +271,25 @@ async fn ws(url: &str, cookie: &str, route: &str) -> BufReader<TcpStream> {
         }
     }
     socket
+}
+async fn ws_send(socket: &mut BufReader<TcpStream>, opcode: u8, value: Value) {
+    let payload = serde_json::to_vec(&value).unwrap();
+    let mask = [1, 2, 3, 4]; // Deterministic mask for this local test fixture.
+    let mut frame = vec![0x80 | opcode];
+    if payload.len() <= 125 {
+        frame.push(0x80 | payload.len() as u8);
+    } else {
+        frame.push(0x80 | 126);
+        frame.extend(u16::try_from(payload.len()).unwrap().to_be_bytes());
+    }
+    frame.extend(mask);
+    frame.extend(
+        payload
+            .into_iter()
+            .enumerate()
+            .map(|(i, byte)| byte ^ mask[i % 4]),
+    );
+    socket.write_all(&frame).await.unwrap();
 }
 async fn ws_notice(socket: &mut BufReader<TcpStream>) -> Value {
     loop {
@@ -474,6 +505,77 @@ async fn attach_forwards_http_and_ws_on_one_private_stream_per_login() {
     );
     stop(&mut replacement).await;
     notice(&mut events, Notice::Closed(3)).await;
+    core.abort();
+    let _ = core.await;
+}
+
+#[tokio::test]
+async fn websocket_bridge_failure_leaves_other_replies_and_events_on_the_same_socket() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut events, core) = fake_core(bind(temp.path()));
+    let (mut gui, url) = attach(&temp.path().join("workspaces.sock")).await;
+    let browser = browser();
+    let cookie = login(&browser, &url).await;
+    let mut socket = tokio::time::timeout(DEADLINE, ws(&url, &cookie, A))
+        .await
+        .unwrap();
+    notice(&mut events, Notice::Connected(1)).await;
+
+    let busy = |id| wire::failure(id, wire::RpcError::new(wire::BUSY, "core bridge busy"));
+    ws_send(
+        &mut socket,
+        1,
+        wire::request("rejected", "fixture.bridge_busy", json!({})),
+    )
+    .await;
+    ws_send(&mut socket, 1, wire::request(7, "fixture.read", json!({}))).await;
+    let expected = [
+        busy(json!("rejected")),
+        wire::success(json!(7), json!({"client":1,"scope":A})),
+    ];
+    let mut replies = Vec::new();
+    for _ in 0..expected.len() {
+        replies.push(
+            tokio::time::timeout(DEADLINE, ws_notice(&mut socket))
+                .await
+                .unwrap(),
+        );
+    }
+    assert!(
+        expected.iter().all(|reply| replies.contains(reply)),
+        "{replies:?}"
+    );
+
+    ws_send(
+        &mut socket,
+        2,
+        json!([
+            wire::request(8, "fixture.bridge_busy", json!({})),
+            wire::notification("fixture.notify", json!({})),
+            wire::request(Value::Null, "fixture.read", json!({})),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        tokio::time::timeout(DEADLINE, ws_notice(&mut socket))
+            .await
+            .unwrap(),
+        json!([busy(json!(8)), busy(Value::Null)])
+    );
+    assert_eq!(
+        rpc(&browser, &url, &cookie, Some(A), "fixture.emit")
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        tokio::time::timeout(DEADLINE, ws_notice(&mut socket))
+            .await
+            .unwrap(),
+        wire::notification("fixture.notice", json!({"id":A,"client":1}))
+    );
+    stop(&mut gui).await;
+    notice(&mut events, Notice::Closed(1)).await;
     core.abort();
     let _ = core.await;
 }

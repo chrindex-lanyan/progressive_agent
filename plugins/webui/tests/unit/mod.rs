@@ -291,6 +291,33 @@ fn parse_errors_never_echo_body() {
     assert!(parse_business_request(b"[]").is_err());
 }
 #[test]
+fn websocket_bridge_failure_omits_notifications_and_normalizes_unusable_ids() {
+    let notice = wire::notification("fixture.notify", json!({}));
+    for request in [notice.clone(), json!([notice])] {
+        assert_eq!(
+            websocket_rpc_error(
+                websocket_reply_ids(&request),
+                request.is_array(),
+                BRIDGE_TIMEOUT
+            ),
+            Value::Null
+        );
+    }
+    let request = json!({"jsonrpc":"2.0","method":"fixture.read","id":true});
+    assert_eq!(
+        websocket_rpc_error(websocket_reply_ids(&request), false, BRIDGE_TIMEOUT),
+        wire::failure(
+            Value::Null,
+            RpcError::new(BRIDGE_TIMEOUT, "core request timed out")
+        )
+    );
+    let request = wire::request("call", "fixture.read", json!({}));
+    assert_eq!(
+        websocket_rpc_error(websocket_reply_ids(&request), false, -32603),
+        wire::failure(json!("call"), offline())
+    );
+}
+#[test]
 fn bridge_response_classification_and_pending_drop() {
     let (output, _writer) = mpsc::channel(QUEUE_LIMIT);
     let bridge = Arc::new(Bridge {

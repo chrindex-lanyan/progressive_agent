@@ -995,6 +995,40 @@ struct SocketContext<Touch, Dispatch> {
     touch: Touch,
     dispatch: Dispatch,
 }
+// The Core still validates the request. Keep only the IDs needed if the bridge
+// cannot return its business response; valid notifications do not get replies.
+fn websocket_reply_ids(request: &Value) -> Vec<Value> {
+    request
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(request), Vec::as_slice)
+        .iter()
+        .filter_map(|item| match item.get("id") {
+            Some(id) if wire::valid_id(id) => Some(id.clone()),
+            None if wire::validate_request(item).is_ok() => None,
+            _ => Some(Value::Null),
+        })
+        .collect()
+}
+
+fn websocket_rpc_error(ids: Vec<Value>, batch: bool, code: i64) -> Value {
+    if ids.is_empty() {
+        return Value::Null;
+    }
+    // Like bridge_error for HTTP, never expose outer diagnostics or data.
+    let error = match code {
+        BRIDGE_TIMEOUT => RpcError::new(BRIDGE_TIMEOUT, "core request timed out"),
+        wire::BUSY => RpcError::new(wire::BUSY, "core bridge busy"),
+        wire::CAPACITY_FULL => RpcError::new(wire::CAPACITY_FULL, "client capacity full"),
+        _ => offline(),
+    };
+    let mut replies = ids.into_iter().map(|id| wire::failure(id, error.clone()));
+    if batch {
+        Value::Array(replies.collect())
+    } else {
+        replies.next().unwrap_or(Value::Null)
+    }
+}
+
 async fn websocket_scoped<Touch, Dispatch, Reply>(
     socket: WebSocket,
     mut events: broadcast::Receiver<Value>,
@@ -1005,9 +1039,7 @@ async fn websocket_scoped<Touch, Dispatch, Reply>(
     Reply: std::future::Future<Output = Result<Value, RpcError>> + Send + 'static,
 {
     let (mut output, mut input) = socket.split();
-    let mut pending = FuturesUnordered::<
-        futures_util::future::BoxFuture<'static, Result<Value, RpcError>>,
-    >::new();
+    let mut pending = FuturesUnordered::new();
     let heartbeat_period = (context.ttl / 2)
         .min(Duration::from_secs(15))
         .max(Duration::from_millis(100));
@@ -1028,32 +1060,29 @@ async fn websocket_scoped<Touch, Dispatch, Reply>(
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            result = pending.next(), if !pending.is_empty() => match result {
-                Some(Ok(Value::Null)) => None,
-                Some(Ok(response)) => Some(Message::Text(response.to_string().into())),
-                Some(Err(_)) => { eprintln!("webui: websocket bridge request failed"); break; }
-                None => None,
-            },
+            result = pending.next(), if !pending.is_empty() => result
+                .filter(|response: &Value| !response.is_null())
+                .map(|response| Message::Text(response.to_string().into())),
             message = input.next() => match message {
-                Some(Ok(Message::Text(text))) => {
+                Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
                     if !(context.touch)() { break; }
                     if pending.len() >= 16 {
                         eprintln!("webui: websocket request concurrency exceeded");
                         break;
                     }
-                    match parse_business_request(text.as_bytes()) {
-                        Ok(request) => { pending.push(Box::pin((context.dispatch)(request))); None }
-                        Err(error) => Some(Message::Text(error.to_string().into())),
-                    }
-                }
-                Some(Ok(Message::Binary(bytes))) => {
-                    if !(context.touch)() { break; }
-                    if pending.len() >= 16 {
-                        eprintln!("webui: websocket request concurrency exceeded");
-                        break;
-                    }
-                    match parse_business_request(&bytes) {
-                        Ok(request) => { pending.push(Box::pin((context.dispatch)(request))); None }
+                    match parse_business_request(&message.into_data()) {
+                        Ok(request) => {
+                            let ids = websocket_reply_ids(&request);
+                            let batch = request.is_array();
+                            let dispatched = (context.dispatch)(request);
+                            pending.push(async move {
+                                match dispatched.await {
+                                    Ok(response) => response,
+                                    Err(error) => websocket_rpc_error(ids, batch, error.code),
+                                }
+                            });
+                            None
+                        }
                         Err(error) => Some(Message::Text(error.to_string().into())),
                     }
                 }

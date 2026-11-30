@@ -1350,8 +1350,9 @@ pub(super) fn open_readonly_database(data_dir: &Path) -> Result<Connection> {
     check_private_file(&db_path)?;
     for suffix in ["-wal", "-shm", "-journal"] {
         let path = data_dir.join(format!("{DATABASE_NAME}{suffix}"));
+        // SQLite may remove optional side files when a writer closes.
         match fs::symlink_metadata(&path) {
-            Ok(_) => check_private_file(&path)?,
+            Ok(metadata) => check_private_file_metadata(&path, &metadata)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }

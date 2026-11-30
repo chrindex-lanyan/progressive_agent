@@ -3368,6 +3368,75 @@ fn private_permissions_and_broad_existing_directory_rejection() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn cold_catalog_uses_observed_sidecar_metadata_after_writer_close() {
+    let (_root, data, workspace) = setup();
+    let workspace = workspace.canonicalize().unwrap();
+    let mut storage = Storage::open(&data, &workspace).unwrap();
+    let session = storage
+        .create_session(Uuid::new_v4(), "cold catalog")
+        .unwrap();
+    let observed = ["-wal", "-shm"].map(|suffix| {
+        let path = data.join(format!("{DATABASE_NAME}{suffix}"));
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        (path, metadata)
+    });
+    let list = || {
+        read_workbench_session_page(
+            &data,
+            &workspace,
+            session.workspace_id,
+            ListSessionPage {
+                limit: None,
+                lifecycle: None,
+                query: None,
+                cursor: None,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .0
+    };
+    let before_close = list();
+    assert_eq!(before_close["sessions"][0]["id"], json!(session.id));
+    drop(storage);
+    for (path, metadata) in observed {
+        assert_eq!(
+            fs::symlink_metadata(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        // The privacy check uses the earlier observation, not the now-absent path.
+        check_private_file_metadata(&path, &metadata).unwrap();
+    }
+    assert_eq!(list(), before_close);
+}
+
+#[cfg(unix)]
+#[test]
+fn cold_catalog_keeps_sidecar_type_and_single_link_checks() {
+    let (_root, data, workspace) = setup();
+    drop(Storage::open(&data, &workspace).unwrap());
+    let sidecar = data.join(format!("{DATABASE_NAME}-journal"));
+    fs::create_dir(&sidecar).unwrap();
+    assert!(
+        open::open_readonly_database(&data)
+            .unwrap_err()
+            .to_string()
+            .contains("expected a real file")
+    );
+    fs::remove_dir(&sidecar).unwrap();
+    let ordinary = data.join("ordinary-file");
+    private_file(&ordinary).unwrap();
+    fs::hard_link(&ordinary, &sidecar).unwrap();
+    assert!(
+        open::open_readonly_database(&data)
+            .unwrap_err()
+            .to_string()
+            .contains("refusing multiply linked storage file")
+    );
+}
+
 #[test]
 fn v6_occurrence_rows_migrate_to_v9_with_interval_default_and_reentry() {
     let (_root, data, workspace) = setup();

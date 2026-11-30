@@ -7,11 +7,11 @@
 | 域 | P0（门禁/阻断） | P1（高优功能/数据/挂死） | P2（中优缺陷/性能/体验） | P3（有效清理项） | 剩余合计 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| 2. Core、存储与 Workbench | 0 | 0 | 3 | 1 组（6 项） | 4 |
+| 2. Core、存储与 Workbench | 0 | 0 | 2 | 1 组（6 项） | 3 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 6 | 1 组（8 项） | 7 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 1 | 1 组（5 项） | 2 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 9 | 1 组（9 项） | 10 |
-| **合计** | **0** | **0** | **19** | **5 组（29 项）** | **24** |
+| **合计** | **0** | **0** | **18** | **5 组（29 项）** | **23** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -31,11 +31,6 @@
 #### `[P2] DEF-CORE-03` 授权文档与资产分块下载在全局存储锁内 O(N²) 重读整份文件与日志 `［减法优先 / S-1 可根除］`
 - **位置**：[src/core/attachment_grants.rs:105,153-194](../src/core/attachment_grants.rs#L153-L194)、[src/core.rs:3346-3355](../src/core.rs#L3346-L3355)
 - **修复方案（`M`）**：取消每块重扫与锁内大 I/O——锁内仅做 O(1) 权限校验，锁外按 `offset..end` 读取分块（仅首次校验摘要）。
-
-#### `[P2] DEF-CORE-05` `workbench.sessions.page` 冷读重复检查 SQLite 侧文件
-- **已验证（游标）**：[冷分页上界和页面复用同一已提交条件](../src/storage/session_search.rs#L99-L144)。[真实 UDS 回归](../tests/native_workspace_service.rs#L1102-L1125)用首屏后才提交的末尾会话验证旧游标不纳入它、重查可见，期间不自动打开 worker。
-- **已验证（WAL）**：[首次读快照](../src/storage/session_search.rs#L223-L234)只将 `SQLITE_READONLY_RECOVERY` 转为既有的打开提示。[真实 UDS 回归](../tests/native_workspace_service.rs#L1181)确认目录不会启动 worker 或写回 WAL，正常打开后可以读回原会话，WAL 中已提交的数据保留。
-- **剩余**：[侧文件检查](../src/storage/open.rs#L1351-L1358)应复用已取得的 `Metadata` 并允许侧文件并发消失。
 
 #### `[P2] DEF-CORE-06` 会话导出两次全扫日志、逐资产加全局锁且下载每块重哈希整包 `［减法优先 / S-1 可大幅简化］`
 - **位置**：[src/exports.rs:320-385,1151-1190](../src/exports.rs#L1151-L1190)、[src/bundle.rs:2932-2991](../src/bundle.rs#L2932-L2991)
@@ -156,11 +151,13 @@
 - **WebUI 审美重构与前端修复（5 P2 + 1 P3）**：完成 Alabaster & Obsidian 零构建双主题纯 CSS 重塑（清零 `styles.css` 全部硬编码冷蓝与 `DEF-UI-09` 深色 KB SVG 不可读），同步修复 `DEF-UI-04`（Harness 失败关闭 CAS）、`DEF-UI-05`（重置双重校验运行参数锁）、`DEF-UI-06`（拆工作区读写能力并消首帧横幅闪烁）、`DEF-UI-08`（无刷新/切工作区登录页闪烁）、`DEF-UI-07`（4 处 `setText` 改用 `status()` 修复技能状态着色）。
 - **文档门禁与误报清理**：清理 14 份过期文档、修正 20 处断链与 `THIRD_PARTY_NOTICES.md`，剔除 5 项经核实为误报或过度防御噪音的条目（`deleted` 逻辑回收站可读、`journal_cache_max_bytes` 上限、`PC-002`、`python-deepseek` 重复头名校验、`RpcError deny_unknown_fields`）。
 
-### Wave 2：Core 长会话回执与通知
+### Wave 2：Core 会话与 Workbench
 
-- **`DEF-CORE-02`（P2）**：停止／恢复、生命周期、会话设置、工具核验与自动化结果复用现有状态窗口，含状态的通知同样不带完整输入或运行历史。保留旧 `session.state` 查询及各操作回执字段。[真实 Workbench worker 回归](../tests/native_workspace_service.rs#L1354)用 12 条共 1,152 KiB 的合法排队输入复现旧停止回执 `-32041`，修复后停止、订阅和归档回读均通过，未开启模型运行。
+- **`DEF-CORE-02`（P2）**：停止／恢复、生命周期、会话设置、工具核验与自动化结果复用现有状态窗口，含状态的通知同样不带完整输入或运行历史。保留旧 `session.state` 查询及各操作回执字段。[真实 Workbench worker 回归](../tests/native_workspace_service.rs#L1467)用 12 条共 1,152 KiB 的合法排队输入复现旧停止回执 `-32041`，修复后停止、订阅和归档回读均通过，未开启模型运行。
 
-- **`DEF-CORE-04`（P2）**：两层 Workbench [共用输出编码](../src/workbench_worker.rs#L630)，超过 1 MiB 的回执返回 `-32041`，仅当错误帧装不下原 `id` 时降为 `null`。超限会话通知在原客户端及工作区路由上换成已有的轻量 `session.state` 提示，保留真实的生命周期与修订，不改变队列滞后处理。[真实 UDS 回归](../tests/native_workspace_service.rs#L1436-L1490)覆盖两层回执和两层通知超限，同一连接可继续收取事件和读状态；[WebUI 对账用例](../plugins/webui/tests/frontend/events.test.mjs#L109)确认提示触发读窗而非重连。通用 Host 的超长 `id` 仍由 `DEF-CORE-07` 收尾。
+- **`DEF-CORE-04`（P2）**：两层 Workbench [共用输出编码](../src/workbench_worker.rs#L630)，超过 1 MiB 的回执返回 `-32041`，仅当错误帧装不下原 `id` 时降为 `null`。超限会话通知在原客户端及工作区路由上换成已有的轻量 `session.state` 提示，保留真实的生命周期与修订，不改变队列滞后处理。真实 UDS 回归覆盖[两层回执](../tests/native_workspace_service.rs#L1549)和[两层通知](../tests/native_workspace_service.rs#L1596-L1605)超限，同一连接可继续收取事件和读状态；[WebUI 对账用例](../plugins/webui/tests/frontend/events.test.mjs#L109)确认提示触发读窗而非重连。通用 Host 的超长 `id` 仍由 `DEF-CORE-07` 收尾。
+
+- **`DEF-CORE-05`（P2）**：`workbench.sessions.page` 冷读的[分页上界与页面](../src/storage/session_search.rs#L99-L144)使用同一已提交条件；[真实 UDS 回归](../tests/native_workspace_service.rs#L1102-L1125)确认首屏后提交的末尾会话只在重查时可见。首次读快照仅将 `SQLITE_READONLY_RECOVERY` 转为既有的打开提示；[WAL 回归](../tests/native_workspace_service.rs#L1181)确认冷读不会启动 worker 或改写 WAL，正常打开后可读回会话和已提交数据。[侧文件检查](../src/storage/open.rs#L1351-L1358)不再重复读取元数据，保留普通文件、单链接和私有权限检查；[冷读回归](../tests/unit/storage/tests.rs#L3373-L3441)覆盖写端正常关闭移除侧文件、拒绝目录及多链接文件。
 
 ### Wave 2：验证入口补齐
 

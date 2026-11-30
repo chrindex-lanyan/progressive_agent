@@ -1737,7 +1737,10 @@ fn check_mode(metadata: &fs::Metadata, path: &Path, expected: u32) -> Result<()>
 }
 
 fn check_private_file(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
+    check_private_file_metadata(path, &fs::symlink_metadata(path)?)
+}
+
+fn check_private_file_metadata(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     ensure!(
         metadata.is_file() && !metadata.file_type().is_symlink(),
         "expected a real file: {}",
@@ -1752,7 +1755,7 @@ fn check_private_file(path: &Path) -> Result<()> {
             path.display()
         );
     }
-    check_mode(&metadata, path, 0o600)
+    check_mode(metadata, path, 0o600)
 }
 
 fn private_file(path: &Path) -> Result<File> {

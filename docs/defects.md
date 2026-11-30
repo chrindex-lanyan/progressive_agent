@@ -10,8 +10,8 @@
 | 2. Core、存储与 Workbench | 0 | 0 | 2 | 1 组（5 项） | 3 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 6 | 1 组（8 项） | 7 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 1 | 1 组（5 项） | 2 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 9 | 1 组（9 项） | 10 |
-| **合计** | **0** | **0** | **18** | **5 组（28 项）** | **23** |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 8 | 1 组（9 项） | 9 |
+| **合计** | **0** | **0** | **17** | **5 组（28 项）** | **22** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -104,10 +104,6 @@
 - **位置**：[src/storage/kb.rs:888-926,4202,4491-4494](../src/storage/kb.rs#L888-L926)
 - **修复方案（`S`–`M`）**：归档前拦阻存在待审提案的条目，修订裁剪改用 `limits.revision_retention`，提案审批对已归档目标返回 `kb_item_archived`。
 
-#### `[P2] DEF-KB-08` `KB-010/011` KB 导出混入已归档记录却缺 `archived` 标记
-- **位置**：[src/storage/kb.rs:11988-12045,12186-12239](../src/storage/kb.rs#L11988-L12045)
-- **修复方案（`S`）**：两处查询与导出 JSONL 显式输出 `"archived"` 布尔字段。
-
 #### `[P2] DEF-KB-09` KB 合并应用提交阶段触发配额超限时卡死在 `applying` `［S-2 退役］`
 - **位置**：[src/storage/kb.rs:5619,5853-5892](../src/storage/kb.rs#L5853-L5892)、[src/storage/kb_quota.rs:301-314](../src/storage/kb_quota.rs#L301-L314)
 - **修复方案（`S`–`M`）**：`RELEASE merge_unit` 前校验配额，超额回滚 savepoint 并落库 `partial`（或随 `S-2` 退役合并引擎与配额表）。
@@ -150,6 +146,10 @@
 - **Runtime / KB / 工具与预览（12 P2 + 2 P3）**：`DEF-RT-09`（`automation_tick` 单会话错误隔离）、`DEF-RT-10`（`self.remaining()` 纳入 `not_sent` 预算结算）、`DEF-RT-12`（修复忙成员统计前误剔除排除任务）、`DEF-RT-13`（校验技能前置并移除生产路径 `manual_started`）、`DEF-KB-03`（补齐 `require_workspace_active()` + 10 处 SQL 统一 `w.lifecycle != 'active'`）、`DEF-TOOL-03/04`（`inspect_pdf` 有界防炸弹与几何校验、`preflight_zip` 统一 64 KiB 分块与宏/加密拦截）、`DEF-TOOL-05/06/07`（拆分 `trusted_bwrap` 与允许 `/usr` 软链的 `trusted_system_python` 且全禁 `0o6022`、双向拒绝工作区/数据目录重叠、取消 Poppler `23.12.0` 与 LibreOffice 40 位 git `buildid` 精确锁死并补 `available()` 真实探测）、`DEF-TOOL-08`（`Fsetstat & 0o0777` + 非撤权 1s 清理 `.pa-*.tmp`）、`DEF-TOOL-09`（统一 `abort_before_publish` 并修正 `binary_publication.rs:55`）、`DEF-TOOL-11`（免除宿主机 `PATH ..` 误杀 + `BashReceipt` 重试 `EINTR`）。
 - **WebUI 审美重构与前端修复（5 P2 + 1 P3）**：完成 Alabaster & Obsidian 零构建双主题纯 CSS 重塑（清零 `styles.css` 全部硬编码冷蓝与 `DEF-UI-09` 深色 KB SVG 不可读），同步修复 `DEF-UI-04`（Harness 失败关闭 CAS）、`DEF-UI-05`（重置双重校验运行参数锁）、`DEF-UI-06`（拆工作区读写能力并消首帧横幅闪烁）、`DEF-UI-08`（无刷新/切工作区登录页闪烁）、`DEF-UI-07`（4 处 `setText` 改用 `status()` 修复技能状态着色）。
 - **文档门禁与误报清理**：清理 14 份过期文档、修正 20 处断链与 `THIRD_PARTY_NOTICES.md`，剔除 5 项经核实为误报或过度防御噪音的条目（`deleted` 逻辑回收站可读、`journal_cache_max_bytes` 上限、`PC-002`、`python-deepseek` 重复头名校验、`RpcError deny_unknown_fields`）。
+
+### Wave 2：KB 导出
+
+- **`DEF-KB-08`（P2，`KB-010/011`）**：[条目](../src/storage/kb.rs#L11968-L12013)和[变更提案](../src/storage/kb.rs#L12168-L12212)快照透传已有 `archived` 布尔值，保留独立的 `status` 和原有导出范围。[Core 下载回归](../tests/kb_export.rs#L753)确认同一条目和提案归档前为 `false`、归档后仍在 ZIP 中且为 `true`；[导出契约](implementation/m1-contract.md#kb-export)已明确此字段。
 
 ### Wave 2：Core 会话与 Workbench
 

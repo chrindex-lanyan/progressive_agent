@@ -750,6 +750,67 @@ async fn kb_export_format_counts_stability_and_scope_isolation() {
 }
 
 #[tokio::test]
+async fn kb_export_preserves_archived_flags() {
+    let fixture = fixture().await;
+    let category = dispatch(
+        &fixture,
+        "kb.category.create",
+        json!({"scope":"workspace","name":"Archive export"}),
+    )
+    .await
+    .unwrap();
+    let category_id = &category["category"]["id"];
+    let item = dispatch(
+        &fixture,
+        "kb.item.create",
+        json!({"scope":"workspace","category_id":category_id,
+            "title":"Exported draft","body":"Keep the original text","status":"draft"}),
+    )
+    .await
+    .unwrap();
+    let proposal = dispatch(
+        &fixture,
+        "kb.proposal.create",
+        json!({"scope":"workspace","candidate":{"category_id":category_id,
+            "title":"Exported proposal"},"reason":"Keep the review record"}),
+    )
+    .await
+    .unwrap();
+    let records = [
+        ("items.jsonl", "kb.item.archive", &item["item"]),
+        (
+            "proposals.jsonl",
+            "kb.proposal.archive",
+            &proposal["proposal"],
+        ),
+    ];
+
+    for archived in [false, true] {
+        let (export_id, export) = export_ready(&fixture, "workspace").await;
+        let bytes = read_all_asset(&fixture, export_id, "workspace", &export["archive"]).await;
+        let files = unzip(&bytes);
+        for (name, method, original) in records {
+            let rows = lines(&files, name);
+            assert_eq!(rows.len(), 1, "{name}");
+            assert_eq!(rows[0]["id"], original["id"], "{name}");
+            assert_eq!(rows[0]["status"], original["status"], "{name}");
+            assert_eq!(rows[0]["archived"], archived, "{name}");
+            if !archived {
+                let result = dispatch(
+                    &fixture,
+                    method,
+                    json!({"scope":"workspace","id":original["id"],
+                        "expected_revision":original["revision"]}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(result["archived"], true);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn kb_export_is_strict_binds_scope_subject_and_pages_assets() {
     let fixture = fixture().await;
     let category = dispatch(

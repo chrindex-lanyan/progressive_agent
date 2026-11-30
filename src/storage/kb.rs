@@ -11968,7 +11968,7 @@ impl Storage {
             let mut statement = tx
                 .prepare(
                     "SELECT id,category_id,title,body,process,structure,relation_summary,
-                            confidence,status,revision,created_by,created_at,updated_at
+                            confidence,status,revision,created_by,created_at,updated_at,archived
                      FROM kb_items WHERE scope_id=?1 ORDER BY id",
                 )
                 .map_err(storage_error)?;
@@ -11988,6 +11988,7 @@ impl Storage {
                         row.get::<_, String>(10)?,
                         row.get::<_, String>(11)?,
                         row.get::<_, String>(12)?,
+                        row.get::<_, bool>(13)?,
                     ))
                 })
                 .map_err(storage_error)?
@@ -12008,6 +12009,7 @@ impl Storage {
                     "relation_summary":row.6,
                     "confidence":row.7,
                     "status":row.8,
+                    "archived":row.13,
                     "revision":row.9,
                     "created_by":row.10,
                     "tags":item_tags.get(&id).cloned().unwrap_or_default(),
@@ -12168,7 +12170,7 @@ impl Storage {
                     "SELECT id,target_item_id,base_revision,candidate_json,candidate_digest,
                             reason,status,revision,created_by,created_at,reviewed_by,
                             reviewed_at,review_note,applied_revision,result_json,error_json,
-                            operation_id
+                            operation_id,archived
                      FROM kb_change_proposals WHERE scope_id=?1
                      ORDER BY created_at,id",
                 )
@@ -12205,6 +12207,7 @@ impl Storage {
                         "candidate_digest":row.get::<_,String>(4)?,
                         "reason":row.get::<_,String>(5)?,
                         "status":row.get::<_,String>(6)?,
+                        "archived":row.get::<_,bool>(17)?,
                         "revision":row.get::<_,i64>(7)?,
                         "created_by":row.get::<_,String>(8)?,
                         "created_at":row.get::<_,String>(9)?,

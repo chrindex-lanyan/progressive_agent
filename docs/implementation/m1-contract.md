@@ -238,7 +238,7 @@ KB 支持当前 workspace 和 global scope；global 读写依赖进程内 Grant�
 
 ### 资料库导出
 
-独立能力 kb.export 提供 options、export、status、cancel、asset，用户按当前 workspace 或获 read Grant 的 global 显式确认导出。任务以 operation_id、scope 和已认证主体绑定，重复同一操作返回原任务；每次全局查询与下载重新核验读取授权。后台生成 kb-export-v1 ZIP，含 manifest.json 及 categories、tags、items、evidence、relations、revisions、proposals 七个 JSONL 文件。保留原文、scope、条目状态、待审候选与审核结果；manifest 记录各文件字节数、SHA-256 和计数。快照读取不修改业务条目，完成、失败或取消记审计；该审计写入有界账本，不占内容配额，因此内容额度用尽时导出仍可完成并留痕。
+独立能力 kb.export 提供 options、export、status、cancel、asset，用户按当前 workspace 或获 read Grant 的 global 显式确认导出。任务以 operation_id、scope 和已认证主体绑定，重复同一操作返回原任务；每次全局查询与下载重新核验读取授权。后台生成 kb-export-v1 ZIP，含 manifest.json 及 categories、tags、items、evidence、relations、revisions、proposals 七个 JSONL 文件。保留原文、scope、条目状态、待审候选与审核结果。新生成的 `items.jsonl` 与 `proposals.jsonl` 同时保留已归档和未归档记录，每条记录的 `archived` 为布尔值，独立于 `status`。manifest 记录各文件字节数、SHA-256 和计数。快照读取不修改业务条目，完成、失败或取消记审计；该审计写入有界账本，不占内容配额，因此内容额度用尽时导出仍可完成并留痕。
 
 对外返回任务状态及内容摘要引用，asset 分页下载并核验字节数和 SHA-256。产物为私有 0600 文件，TTL 可配置，过期或 Core 重启后失效；取消正在构建的任务不发布可下载产物。UI 先提示敏感原文，再分别确认开始与取消，显式刷新/下载，不自动上传，也没有导入能力。此临时资料导出与[完整停机备份](kb-reuse.md)分别维护。Linux 判据由 [Core 集成](../../tests/kb_export.rs)、[后台取消](../../tests/unit/exports/tests.rs)和 [UI 回归](../../plugins/webui/tests/frontend/kb-export.test.mjs)覆盖，其他平台另验。
 

@@ -29,6 +29,57 @@ export function kbSupported(state) {
   return !!state?.authenticated && KB_CAPABILITIES.every(cap => state.capabilities?.has(cap));
 }
 
+export function hasHostCapability(state, method) {
+  return !!state?.authenticated && state?.workbench === true
+    && state?.hostCapabilities?.has?.('workbench.' + method) === true;
+}
+export function hasScopedCapability(state, method) {
+  return !!state?.authenticated && !(state?.workbench && !state?.workspaceId)
+    && state?.capabilities?.has?.(method) === true;
+}
+export function hasHostCapabilities(state, methods) {
+  return methods.every(method => hasHostCapability(state, method));
+}
+export function hasGlobalOrScopedCapabilities(state, methods) {
+  return hasHostCapabilities(state, methods)
+    || methods.every(method => hasScopedCapability(state, method));
+}
+export function hasGlobalOrScopedCapability(state, method) {
+  return hasHostCapability(state, method) || hasScopedCapability(state, method);
+}
+
+export const HARNESS_CAPABILITIES = Object.freeze([
+  'harness.settings.get', 'harness.settings.save', 'harness.settings.reset',
+]);
+export function harnessSupported(state) {
+  return hasGlobalOrScopedCapabilities(state, HARNESS_CAPABILITIES);
+}
+
+export const INGRESS_CAPABILITIES = Object.freeze([
+  'ingress.settings.get', 'ingress.settings.save', 'ingress.settings.reset',
+]);
+export function ingressDomain(state) {
+  if (hasHostCapabilities(state, INGRESS_CAPABILITIES)) return 'host';
+  if (INGRESS_CAPABILITIES.every(cap => hasScopedCapability(state, cap))) return 'scoped';
+  if (hasHostCapability(state, 'ingress.settings.get')) return 'host';
+  if (hasScopedCapability(state, 'ingress.settings.get')) return 'scoped';
+  return null;
+}
+export function ingressSupported(state) {
+  return ingressDomain(state) !== null;
+}
+export function ingressOperationSupported(state, operation) {
+  const domain = ingressDomain(state);
+  if (!domain) return false;
+  const method = 'ingress.settings.' + operation;
+  return domain === 'host' ? hasHostCapability(state, method) : hasScopedCapability(state, method);
+}
+
+export const PLUGIN_STATUS_CAPABILITY = 'plugin.status';
+export function pluginStatusSupported(state) {
+  return !!state?.authenticated && !!state?.capabilities?.has?.(PLUGIN_STATUS_CAPABILITY);
+}
+
 // Scope recovery by workspace and session within the current login lifetime.
 export function isTerminalApprovalStatus(status) { return status==='approved'||status==='denied'; }
 export function approvalScope(s) { return JSON.stringify([s.workbench,s.workspaceId,s.session?.id??null]); }

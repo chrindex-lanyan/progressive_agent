@@ -52,7 +52,7 @@
 | **活跃回合、Bash 沙箱、技能与 Markdown** | Rust 分批去重 2,722 通过 / 22 忽略，前端 1,467 通过；合成 3,600 事件 release worker 单回合 CPU 中位数 2,450 ms → 1,335 ms（-45.5%）；离线 Chromium 复核 Markdown 结构与 1,600 节点压力 | 合成负载不外推线上 CPU/RSS；本轮审计新发现若干残余缺陷见 [缺陷清单](../defects.md) |
 | **空闲会话日志复用** | 12.6 MiB 合成日志连续三条观测 RPC（`session.state`/`events`/`transcript`）后续轮中位数从 1,074.9 ms 降至 6.6 ms（可运行 `cargo test --offline --locked -p progressive_agent --test native_workspace_service benchmark_idle_session_observations -- --ignored --nocapture` 复验） | 依赖 Linux 文件代次稳定；非浏览器帧时间 |
 | **日志缓存 64 MiB 预算与边界**（`CORE-003`） | 四条目 LRU + 默认 64 MiB 记账上限，0 禁用、超大日志绕过缓存；15 项缓存预算用例 + 12 项篡改注入用例通过 | 是记账估算，不是进程 RSS 硬上限 |
-| **WebUI 静态资源 gzip + ETag**（`WEBUI-004`） | 同一二进制冷取 HTML 闭包正文由 1,658,019 B 降至 456,243 B（-72.5%），热取 72/73 命中 304；`pa-webui` 45 项通过 | 仍有 74 个独立 HTTP 请求未合包（[DEF-UI-03](../defects.md)） |
+| **WebUI 静态资源 gzip + ETag**（`WEBUI-004`） | 同一二进制冷取 HTML 闭包正文由 1,658,019 B 降至 456,243 B（-72.5%），热取 72/73 命中 304；`pa-webui` 45 项通过 | 当时 74 个 HTTP 请求未合包；后续通过[低频视图按需加载](../defects.md#def-ui-03)缩小首屏模块范围 |
 | **Provider v2 信任与纯 ENV 请求头** | `pa-search-trust-v2` 绑定端点与传输引用；静态自定义头直接拒绝；双投影回读闸门与分阶段提示通过前端单测与桌面/窄屏检查 | 未测真实线上网关 |
 | **附加根只读挂载与工具标题 V2** | `TS-05` 真实 `bwrap` 验证只读挂载拒写、可写对照通过；标题 V2 仅主命令/后台作业保留可选 32 字短说明，不阻断合法调用 | 真实模型成本与可读性净收益未实测 |
 | **后台作业通知与流式局部刷新** | 正常结束作业的终态通知与去重通过 Firefox `PA_SMOKE_JOBS=1`（28 项）；流式预览局部刷新在 12 帧夹具中将转录重排和控制区重建由 12 降至 0 | 临界前台提升竞态见 [DEF-RT-18](../defects.md) |

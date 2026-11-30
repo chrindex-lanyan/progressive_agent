@@ -3,10 +3,9 @@
 import {el} from '../renderers/safe.mjs';
 import {$,status} from './dom.mjs';
 import {describeSkillConfiguration} from './skills.mjs';
+import {HARNESS_CAPABILITIES,harnessSupported,ingressDomain,ingressSupported,ingressOperationSupported,hasGlobalOrScopedCapability,hasHostCapability,hasHostCapabilities,hasScopedCapability} from '../state.mjs';
+import {callGlobalOrScopedRpc,isRevisionConflict} from '../rpc.mjs';
 
-export const HARNESS_CAPABILITIES = Object.freeze([
-  'harness.settings.get', 'harness.settings.save', 'harness.settings.reset',
-]);
 export const PROMPT_MAX_BYTES = 128 * 1024;
 const ID_PATTERN = /^[A-Za-z0-9_. -]+$/;
 const ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
@@ -35,34 +34,6 @@ function skillExtraRows(skills) {
   }));
 }
 
-export function hasHostCapability(state, method) {
-  return !!state?.authenticated && state?.workbench === true
-    && state?.hostCapabilities?.has?.('workbench.' + method) === true;
-}
-export function hasScopedCapability(state, method) {
-  return !!state?.authenticated && !(state?.workbench && !state?.workspaceId)
-    && state?.capabilities?.has?.(method) === true;
-}
-export function hasHostCapabilities(state, methods) {
-  return methods.every(method => hasHostCapability(state, method));
-}
-export function hasGlobalOrScopedCapabilities(state, methods) {
-  return hasHostCapabilities(state, methods)
-    || methods.every(method => hasScopedCapability(state, method));
-}
-export function hasGlobalOrScopedCapability(state, method) {
-  return hasHostCapability(state, method) || hasScopedCapability(state, method);
-}
-export function callGlobalOrScopedRpc(state, rpc, method, params = {}, timeout, domainMethods = [method]) {
-  if (hasHostCapabilities(state, domainMethods) && typeof rpc?.host === 'function') {
-    return rpc.host('workbench.' + method, params, timeout);
-  }
-  return rpc.call(method, params, timeout);
-}
-
-export function harnessSupported(state) {
-  return hasGlobalOrScopedCapabilities(state, HARNESS_CAPABILITIES);
-}
 function plain(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
 function textOf(value, fallback = '') { return typeof value === 'string' ? value : value === undefined || value === null ? fallback : String(value); }
 function intText(value, fallback) {
@@ -478,12 +449,6 @@ function canonicalTools(tools) {
 export function toolsChanged(draft, response) {
   if (!plain(draft) || !plain(response?.effective)) return false;
   return canonicalTools(toHarnessSettings(draft).tools) !== canonicalTools(response.effective.tools);
-}
-export function isRevisionConflict(error) {
-  // CONFLICT also covers domain validation failures (for example an invalid
-  // default 服务商/model). Only a domain-specific revision code proves CAS.
-  const code = error?.data?.code;
-  return typeof code === 'string' && code.endsWith('_revision_mismatch');
 }
 function fallbackOnError(error, target) {
   status(target, String(error?.message ?? error).slice(0, 700) + '；没有自动重试。', 'is-error');
@@ -1366,9 +1331,6 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
 // ---------------------------------------------------------------------------
 // Editable ingress / plugin startup settings (restart-only). The form edits the
 // full persisted ingress object; current process args/env values stay hidden.
-export const INGRESS_CAPABILITIES = Object.freeze([
-  'ingress.settings.get', 'ingress.settings.save', 'ingress.settings.reset',
-]);
 const INGRESS_WARNINGS = Object.freeze({
   ingress_settings_file_invalid: '插件设置文件无效，已回退到启动配置。',
   ingress_settings_file_insecure: '插件设置文件权限或链接不安全，已忽略。',
@@ -1376,22 +1338,6 @@ const INGRESS_WARNINGS = Object.freeze({
   ingress_settings_file_unreadable: '插件设置文件无法读取，已回退到启动配置。',
   ingress_settings_file_reserved_environment: '含保留环境变量名的旧插件设置已被忽略。若旧覆盖仍存在，可保存新的设置替换它，或恢复启动配置将其删除。',
 });
-function ingressDomain(state) {
-  if (hasHostCapabilities(state, INGRESS_CAPABILITIES)) return 'host';
-  if (INGRESS_CAPABILITIES.every(cap => hasScopedCapability(state, cap))) return 'scoped';
-  if (hasHostCapability(state, 'ingress.settings.get')) return 'host';
-  if (hasScopedCapability(state, 'ingress.settings.get')) return 'scoped';
-  return null;
-}
-export function ingressSupported(state) {
-  return ingressDomain(state) !== null;
-}
-export function ingressOperationSupported(state, operation) {
-  const domain = ingressDomain(state);
-  if (!domain) return false;
-  const method = 'ingress.settings.' + operation;
-  return domain === 'host' ? hasHostCapability(state, method) : hasScopedCapability(state, method);
-}
 const INGRESS_FIELD_LABELS = {name:'插件名称', command:'启动命令', args:'启动参数', cwd:'工作目录', env_allowlist:'环境变量白名单', startup_timeout_ms:'启动超时', shutdown_timeout_ms:'关闭超时', restart_attempts:'重试次数', config:'插件配置'};
 export function ingressFieldLabel(field) { return Object.hasOwn(INGRESS_FIELD_LABELS, field) ? INGRESS_FIELD_LABELS[field] : '未知字段'; }
 export function ingressWarningText(code) {

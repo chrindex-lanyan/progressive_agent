@@ -10,8 +10,8 @@
 | 2. Core、存储与 Workbench | 0 | 0 | 2 | 1 组（5 项） | 3 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（8 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 1 | 1 组（5 项） | 2 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 6 | 1 组（9 项） | 7 |
-| **合计** | **0** | **0** | **13** | **5 组（28 项）** | **18** |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 5 | 1 组（9 项） | 6 |
+| **合计** | **0** | **0** | **12** | **5 组（28 项）** | **17** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -100,13 +100,6 @@
 - **位置**：[plugins/webui/src/transport.rs:53,929-935,1008-1059](../plugins/webui/src/transport.rs#L1008-L1059)、[workbench.rs:309-328](../plugins/webui/src/workbench.rs#L309-L328)
 - **修复方案（`M`）**：单请求错误/超并发返回单条 JSON-RPC 错误帧并保持连接；`EVENT_LIMIT` 提至 256，滞后发 `events.lagged` 不断连；批总超时封顶 300s；WS 退出清理通道。
 
-<a id="def-ui-03"></a>
-
-#### `[P2] DEF-UI-03` 设置中心仍有重型视图随首屏加载（`WEBUI-004`）
-- **已处理（团队）**：[团队面板](../plugins/webui/static/app.mjs#L487-L501)首次可见才原生导入视图与观察模块。[隔离 Firefox 回归](../scripts/browser_smoke_team_loading.py)同口径下，打开团队前同源静态资源请求从 73 降到 71，解码后少 65,962 字节；首次和再次打开均读取当前会话，不重复下载。主题顺序、CSP 与资产白名单不变。
-- **已处理（资料库）**：[设置中心](../plugins/webui/static/views/settings.mjs#L970-L987)仅在打开资料库标签或从工作区进入合并选项时载入视图。[隔离 Firefox 回归](../scripts/browser_smoke_kb_loading.py)同口径下，打开资料库前同源静态资源请求从 71 降到 54，解码后少 533,914 字节；16 个资料库视图模块首开前均不下载，再次打开不重复请求。首次进入合并可读取工作区资料，返回仍可直接归档，未提交的草稿保留；[前端回归](../plugins/webui/tests/frontend/settings-center.test.mjs#L557-L587)还覆盖了加载中关闭及后台授权回读和撤销。
-- **剩余方案（`M`–`L`）**：用同一原生 ES `import()` 机制延迟设置中心其余低频视图；设置菜单、工作区生命周期等首屏职责保留。零构建链。
-
 #### `[P3] DEF-UI-07` 残余清理项（9 项）
 - **`Quick Fix`**（全部 9 项）：[src/runtime.rs:2930,2936](../src/runtime.rs#L2930) 删已退役 `kb_*_delete`；[transport.rs:696-717](../plugins/webui/src/transport.rs#L696-L717) 补 `Cross-Origin-Opener-Policy: same-origin`；[settings.mjs:1017-1028](../plugins/webui/static/views/settings.mjs#L1017-L1028) 未改草稿禁保存；[kb.mjs:510,3900,4555](../plugins/webui/static/views/kb.mjs#L510) 格式化百分比与 score；[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[actions.mjs:361-370](../plugins/webui/static/actions.mjs#L361-L370) 对账落库后清除旧超时横幅；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
 
@@ -169,6 +162,15 @@
 - **`DEF-CORE-05`（P2）**：`workbench.sessions.page` 冷读的[分页上界与页面](../src/storage/session_search.rs#L99-L144)使用同一已提交条件；[真实 UDS 回归](../tests/native_workspace_service.rs#L1102-L1125)确认首屏后提交的末尾会话只在重查时可见。首次读快照仅将 `SQLITE_READONLY_RECOVERY` 转为既有的打开提示；[WAL 回归](../tests/native_workspace_service.rs#L1181)确认冷读不会启动 worker 或改写 WAL，正常打开后可读回会话和已提交数据。[侧文件检查](../src/storage/open.rs#L1351-L1358)不再重复读取元数据，保留普通文件、单链接和私有权限检查；[冷读回归](../tests/unit/storage/tests.rs#L3373-L3441)覆盖写端正常关闭移除侧文件、拒绝目录及多链接文件。
 
 - **`DEF-CORE-07`（P3，通用 Host 回退）**：[通用 Host 写出](../src/host.rs#L885-L906)复用 `DEF-CORE-04` 的[协议回退编码](../crates/plugin-protocol/src/lib.rs#L115-L132)。超限回执返回 `-32041`；仅当错误帧放不下原 `id` 时置为 `null`。[内存管道回归](../tests/unit/host.rs#L902)确认错误帧可在原有上限下解码、超限通知照旧跳过，下一条正常回执仍可读。
+
+### Wave 2：WebUI 首屏
+
+<a id="def-ui-03"></a>
+
+- **`DEF-UI-03`（P2，`WEBUI-004`）**：团队、资料库和设置中心低频视图均改为首次可见时原生导入。下列数字为各阶段同场景的独立前后对照；不改变 [WebUI 指南](webui-aesthetic-plan.md)约定的主题顺序、CSP 和资产白名单，不添加构建链。
+  - **团队**：[团队面板](../plugins/webui/static/app.mjs#L487-L501)首次可见才原生导入视图与观察模块。[隔离 Firefox 回归](../scripts/browser_smoke_team_loading.py)同口径下，打开团队前同源静态资源请求从 73 降到 71，解码后少 65,962 字节；首次和再次打开均读取当前会话，不重复下载。主题顺序、CSP 与资产白名单不变。
+  - **资料库**：[设置中心](../plugins/webui/static/views/settings.mjs#L968-L996)仅在打开资料库标签或从工作区进入合并选项时载入视图。[隔离 Firefox 回归](../scripts/browser_smoke_kb_loading.py)同口径下，打开资料库前同源静态资源请求从 71 降到 54，解码后少 533,914 字节；16 个资料库视图模块首开前均不下载，再次打开不重复请求。首次进入合并可读取工作区资料，返回仍可直接归档，未提交的草稿保留；[前端回归](../plugins/webui/tests/frontend/settings-center.test.mjs)还覆盖了加载中关闭及后台授权回读和撤销。
+  - **设置中心**：[运行参数、提示词、工具、系统和接入插件配置](../plugins/webui/static/views/settings.mjs#L2561-L2600)首次进入任一相关页时载入共享模块；实时插件状态仅在进入接入插件页时载入。默认服务商、通用设置、设置菜单与工作区生命周期保持同步可用。[隔离 Firefox 回归](../scripts/browser_smoke_settings_loading.py)的冷启动同源静态请求从 54 降到 51，解码后少 107,847 字节；运行参数首次进入仍锁定，切页保留草稿，显式保存使用已读版本且可重新读取。首次打开插件可读配置和实时状态，不写入、不重启；重开不重复下载。
 
 ### Wave 2：验证入口补齐
 

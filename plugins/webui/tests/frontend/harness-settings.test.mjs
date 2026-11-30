@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {createState} from '../../static/state.mjs';
+import {createState,HARNESS_CAPABILITIES,harnessSupported} from '../../static/state.mjs';
 import {createRpc} from '../../static/rpc.mjs';
-import {HARNESS_CAPABILITIES, createHarnessView, fromHarnessResponse, harnessSupported,
+import {createHarnessView, fromHarnessResponse,
   toHarnessSettings, toolsChanged, validateHarness} from '../../static/views/harness-settings.mjs';
 import {Node,descendants} from './fake-dom.mjs';
 

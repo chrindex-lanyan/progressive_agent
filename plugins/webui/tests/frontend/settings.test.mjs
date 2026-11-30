@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createState} from '../../static/state.mjs';
+import {createState,HARNESS_CAPABILITIES} from '../../static/state.mjs';
 import {createSettingsView, fromEditableCatalog, toEditableCatalog, validateDraft, emptyModelDraft,
   SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
-import {HARNESS_CAPABILITIES,isRevisionConflict} from '../../static/views/harness-settings.mjs';
+import {isRevisionConflict} from '../../static/rpc.mjs';
 import {Node, descendants} from './fake-dom.mjs';
 
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -1625,9 +1625,7 @@ test('plugin tab is capability-gated, loads full ingress, tracks dirty and save/
   const f = fixture(t, handler, {capabilities: caps});
   f.view.open();
   assert.equal(f.node('settings-tab-ingress').hidden, false);
-  f.view.selectTab('ingress');
-  for (let i = 0; i < 20 && !f.calls.some(call => call.method === 'ingress.settings.get'); i++) await new Promise(setImmediate);
-  for (let i = 0; i < 20 && f.node('settings-ingress-current-name').textContent !== 'running'; i++) await new Promise(setImmediate);
+  await f.view.selectTab('ingress');
   assert.equal(f.view.activeTab(), 'ingress');
   assert.equal(f.node('settings-save').textContent, '保存插件');
   assert.equal(f.node('settings-reset').textContent, '恢复启动配置');

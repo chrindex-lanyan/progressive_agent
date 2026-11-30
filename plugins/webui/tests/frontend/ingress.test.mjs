@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createState} from '../../static/state.mjs';
+import {createState,INGRESS_CAPABILITIES,ingressSupported,ingressOperationSupported} from '../../static/state.mjs';
 import {
-  INGRESS_CAPABILITIES, ingressSupported, ingressOperationSupported,
   fromIngressResponse, ingressDraftFrom, ingressEnvFromText,
   ingressPayload, validateIngressPayload, createIngressView,
 } from '../../static/views/harness-settings.mjs';

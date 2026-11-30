@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Node,descendants} from './fake-dom.mjs';
-import {createState} from '../../static/state.mjs';
-import {createHarnessView,fromHarnessResponse,toHarnessSettings,validateHarness,HARNESS_CAPABILITIES}
+import {createState,HARNESS_CAPABILITIES} from '../../static/state.mjs';
+import {createHarnessView,fromHarnessResponse,toHarnessSettings,validateHarness}
   from '../../static/views/harness-settings.mjs';
 
 const clone = value => JSON.parse(JSON.stringify(value));

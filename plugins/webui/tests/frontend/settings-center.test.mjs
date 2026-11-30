@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createState} from '../../static/state.mjs';
+import {createState,HARNESS_CAPABILITIES,harnessSupported,INGRESS_CAPABILITIES,ingressSupported,ingressOperationSupported} from '../../static/state.mjs';
 import {createSettingsView, settingsSupported, SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
-import {HARNESS_CAPABILITIES, harnessSupported, INGRESS_CAPABILITIES, ingressSupported, ingressOperationSupported} from '../../static/views/harness-settings.mjs';
 import {WORKSPACE_CAPABILITIES} from '../../static/views/workspace-settings.mjs';
 import {KB_CAPABILITIES,KB_REVIEW_READ,KB_REVIEW_WRITE} from '../../static/views/kb.mjs';
 import {Node, descendants} from './fake-dom.mjs';
@@ -108,6 +107,24 @@ test('settings reopen visibly after close then logout cleanup and a fresh login'
   assert.equal(f.node('settings-panel-provider').hidden,false);
 });
 
+test('closing during first runtime activation does not read settings until reopened', async t => {
+  const f = fixture(t, HARNESS_CAPABILITIES);
+  f.view.sync();
+  const opening = f.view.open('runtime');
+  assert.equal(f.node('settings-panel-runtime').hidden, true);
+  assert.equal(f.node('settings-save').disabled, true);
+  assert.match(f.node('settings-status').textContent, /正在加载运行参数/);
+  f.view.close();
+  assert.equal(await opening, false);
+  assert.equal(f.view.harnessDraft(), null);
+  assert.equal(f.view.hasDirty(), false);
+  assert.deepEqual(f.calls, []);
+  await f.view.open('runtime');
+  assert.equal(f.node('settings-panel-runtime').hidden, false);
+  assert.equal(f.node('settings-runtime-max-steps').readOnly, true);
+  assert.deepEqual(f.calls.map(call => call.method), ['harness.settings.get']);
+});
+
 test('both capability groups expose tabs and route provider/harness operations', async t => {
   const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
   f.view.sync();
@@ -119,8 +136,7 @@ test('both capability groups expose tabs and route provider/harness operations',
   assert.equal(f.calls[0].method, 'provider.settings.get');
   assert.equal(f.node('settings-panel-provider').hidden, false);
   assert.equal(f.node('settings-panel-runtime').hidden, true);
-  f.view.selectTab('runtime');
-  await settle();
+  await f.view.selectTab('runtime');
   assert.equal(f.view.activeTab(), 'runtime');
   assert.equal(f.calls.length, 2);
   assert.equal(f.calls[1].method, 'harness.settings.get');
@@ -232,7 +248,7 @@ test('a standalone Runtime advertises separately editable reminder switches', as
     if (method === 'harness.settings.get') return initial;
     if (method === 'harness.settings.save') return {...initial, effective:params.settings, revision:4};
   });
-  f.view.open('runtime'); await settle();
+  await f.view.open('runtime');
   const clock = f.node('settings-clock-notice-enabled'), progress = f.node('settings-progress-reminder-enabled');
   assert.equal(f.node('settings-reminders-managed').hidden, true);
   assert.equal(f.node('settings-clock-notice-enabled-field').hidden, false);
@@ -260,7 +276,7 @@ test('managed Runtime shows the global-settings route, not editable duplicate co
   f.state.workbench = true; f.state.workspaceId = 'workspace-1';
   const hostCalls = [];
   f.rpc.host = async (method, params) => {hostCalls.push({method,params}); return {revision:0,team_enabled_by_default:false,ai_approval:false};};
-  f.view.open('runtime'); await settle();
+  await f.view.open('runtime');
   assert.deepEqual(hostCalls, []);
   assert.equal(f.node('settings-reminders-managed').hidden, false);
   assert.equal(f.node('settings-clock-notice').hidden, true);
@@ -298,8 +314,7 @@ test('runtime is read-only by default but still reads settings and session skill
     if (method === 'session.skills') return {catalog:{entries:[]}};
   });
   f.state.session = {id:'fixture-session'};
-  f.view.open('runtime');
-  await settle();
+  await f.view.open('runtime');
   const node = f.node, toggle = node('settings-runtime-edit-toggle');
   const [alias, path] = descendants(node('settings-skills-extra-list')).filter(n => n.tagName === 'INPUT');
   const remove = descendants(node('settings-skills-extra-list')).find(n => n.tagName === 'BUTTON');
@@ -354,7 +369,7 @@ test('saving prompts carries the saved runtime values, not a locked runtime draf
     if (method === 'harness.settings.get') return initial;
     if (method === 'harness.settings.save') return {...initial, effective:params.settings, revision:params.expected_revision + 1};
   });
-  f.view.open('runtime'); await settle();
+  await f.view.open('runtime');
   const node = f.node, steps = node('settings-runtime-max-steps'), toggle = node('settings-runtime-edit-toggle');
   toggle.onclick();
   steps.value = ''; steps.oninput(); // The unsaved Runtime draft is invalid on purpose.
@@ -396,8 +411,7 @@ test('provider-only capabilities hide every harness panel and never call harness
   await settle();
   assert.deepEqual(f.calls.map(call => call.method), ['provider.settings.get']);
   assert.equal(f.node('settings-panel-provider').hidden, false);
-  f.view.selectTab('runtime');
-  await settle();
+  await f.view.selectTab('runtime');
   assert.equal(f.view.activeTab(), 'provider');
   assert.equal(f.calls.length, 1);
 });
@@ -406,8 +420,7 @@ test('harness-only capabilities keep the entry, hide Provider and load harness o
   f.view.sync();
   assert.equal(f.node('settings-btn').hidden, false);
   assert.equal(f.node('settings-tab-provider').hidden, true);
-  f.view.open();
-  await settle();
+  await f.view.open();
   assert.deepEqual(f.calls.map(call => call.method), ['harness.settings.get']);
   assert.equal(f.view.activeTab(), 'runtime');
   assert.equal(f.node('settings-panel-provider').hidden, true);
@@ -427,14 +440,12 @@ test('tab switch clears shared status but keeps the real dirty draft', async t =
   f.view.open();
   await settle();
   assert.match(f.node('settings-status').textContent, /已读取服务商/);
-  f.view.selectTab('prompts');
-  await settle();
+  await f.view.selectTab('prompts');
   assert.doesNotMatch(f.node('settings-status').textContent, /已读取服务商/);
   f.node('settings-prompt-global-mode').value = 'empty';
   f.node('settings-prompt-global-mode').onchange();
   assert.match(f.node('settings-dirty').textContent, /未保存的 Harness/);
-  f.view.selectTab('system');
-  await settle();
+  await f.view.selectTab('system');
   assert.doesNotMatch(f.node('settings-status').textContent, /已读取服务商/);
   assert.match(f.node('settings-dirty').textContent, /未保存的 Harness/);
 });
@@ -443,8 +454,7 @@ test('dirty line tracks the active tab and clear resets both drafts', async t =>
   const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
   f.view.open();
   await settle();
-  f.view.selectTab('prompts');
-  await settle();
+  await f.view.selectTab('prompts');
   assert.match(f.node('settings-dirty').textContent, /Harness 设置与最近/);
   f.node('settings-prompt-global-mode').value = 'empty';
   f.node('settings-prompt-global-mode').onchange();
@@ -493,8 +503,7 @@ test('closing preserves Harness drafts and explicit discard removes them', async
     else delete globalThis.confirm;
   });
   const f = fixture(t, [...HARNESS_CAPABILITIES]);
-  f.view.open();
-  await settle();
+  await f.view.open();
   f.node('settings-runtime-edit-toggle').onclick();
   f.node('settings-runtime-max-steps').value = '44';
   f.node('settings-runtime-max-steps').oninput();
@@ -531,20 +540,17 @@ test('dirty tab navigation preserves drafts without prompting or saving', async 
   assert.equal(f.node('settings-save').textContent, '保存服务商');
   const key = f.view.draft().providers[0].key;
   f.view.updateProviderField(key, 'name', 'Changed provider');
-  f.view.selectTab('runtime');
-  await settle();
+  await f.view.selectTab('runtime');
   assert.equal(asks, 0);
   assert.equal(f.view.activeTab(), 'runtime');
   assert.equal(f.calls.filter(call => /\.(save|reset)$/.test(call.method)).length, 0);
   answer = true;
-  f.view.selectTab('runtime');
-  await settle();
+  await f.view.selectTab('runtime');
   assert.equal(f.view.activeTab(), 'runtime');
   assert.equal(f.node('settings-save').textContent, '保存运行参数');
   assert.equal(f.calls.filter(call => call.method === 'harness.settings.get').length, 1);
   assert.equal(f.view.draft().providers[0].name, 'Changed provider');
-  f.view.selectTab('system');
-  await settle();
+  await f.view.selectTab('system');
   assert.equal(f.view.activeTab(), 'system');
   assert.equal(f.node('settings-save').textContent, '系统只读');
   assert.equal(f.node('settings-save').disabled, true);
@@ -627,7 +633,7 @@ test('discarding configuration drafts preserves a pending KB export and its late
     if(method==='kb.export'){params=value;return new Promise(resolve=>resolveExport=resolve);}
   });
   const before=globalThis.confirm;globalThis.confirm=()=>true;t.after(()=>globalThis.confirm=before);
-  f.view.open();await settle();
+  await f.view.open();
   f.node('settings-runtime-edit-toggle').onclick();
   f.node('settings-runtime-max-steps').value='33';f.node('settings-runtime-max-steps').oninput();
   assert.equal(f.view.hasDirty(),true);
@@ -690,8 +696,7 @@ test('prearchive entry preserves loaded KB drafts and never refreshes an existin
 
 test('prompts and tools tabs cannot bypass the runtime lock via whole-file harness reset', async t => {
   const f = fixture(t, HARNESS_CAPABILITIES);
-  f.view.open('runtime');
-  await settle();
+  await f.view.open('runtime');
   assert.equal(f.node('settings-reset').disabled, true);
   assert.equal(
     f.node('settings-reset').title,
@@ -709,8 +714,7 @@ test('prompts and tools tabs cannot bypass the runtime lock via whole-file harne
     );
     assert.equal(await f.view.reset(), false);
   }
-  f.view.selectTab('runtime');
-  await settle();
+  await f.view.selectTab('runtime');
   f.node('settings-runtime-edit-toggle').onclick();
   assert.equal(f.node('settings-reset').disabled, false);
   assert.equal(f.node('settings-reset').title, '');
@@ -759,16 +763,14 @@ test('ingress status note never stays stuck when plugin.status is unavailable in
   };
   const standalone = fixture(t, INGRESS_CAPABILITIES, method => method === 'ingress.settings.get' ? structuredClone(ingressResponse) : undefined);
   standalone.node('settings-plugin-status-note').textContent = '等待 Core 状态。';
-  standalone.view.open('ingress');
-  await settle();
+  await standalone.view.open('ingress');
   assert.equal(standalone.node('settings-plugin-status-note').textContent, '当前 Core 未提供实时插件状态能力。');
 
   const workbenchOpen = fixture(t, INGRESS_CAPABILITIES, method => method === 'ingress.settings.get' ? structuredClone(ingressResponse) : undefined);
   workbenchOpen.state.workbench = true;
   workbenchOpen.state.workspaceId = 'ws-1';
   workbenchOpen.node('settings-plugin-status-note').textContent = '等待 Core 状态。';
-  workbenchOpen.view.open('ingress');
-  await settle();
+  await workbenchOpen.view.open('ingress');
   assert.equal(
     workbenchOpen.node('settings-plugin-status-note').textContent,
     '工作台模式下仅管理全局插件启动配置；实时插件状态与热重启仅在独立 Core 模式提供。',
@@ -783,8 +785,7 @@ test('system tab distinguishes loading/unavailable/unopened workspace and preser
   withoutDir.schema.fields['runtime.skills.disabled'] = {type: 'array', max_items: 256};
   const f = fixture(t, [...HARNESS_CAPABILITIES, 'workspace.get'], method => method === 'harness.settings.get' ? structuredClone(withoutDir) : undefined);
   f.state.workspaceLifecycleLoading = true;
-  f.view.open('system');
-  await settle();
+  await f.view.open('system');
   assert.equal(f.node('settings-system-workspace-dir').textContent, '正在读取…');
   const caps = f.node('settings-system-capabilities');
   const details = caps.children.find(child => child.tagName === 'DETAILS');
@@ -861,13 +862,11 @@ test('multi-RPC domains never split host reads from scoped writes', async t => {
   const key = f.view.draft().providers[0].key;
   f.view.updateProviderField(key, 'name', 'Scoped Provider');
   await f.view.save();
-  f.view.selectTab('prompts');
-  await settle();
+  await f.view.selectTab('prompts');
   f.node('settings-prompt-global-mode').value = 'empty';
   f.node('settings-prompt-global-mode').onchange();
   await f.view.save();
-  f.view.selectTab('ingress');
-  await settle();
+  await f.view.selectTab('ingress');
   f.node('settings-ingress-name').value = 'scoped-ingress';
   f.node('settings-ingress-name').oninput();
   await f.view.save();

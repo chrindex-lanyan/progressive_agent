@@ -32,9 +32,9 @@
 - **位置**：[src/core/attachment_grants.rs:105,153-194](../src/core/attachment_grants.rs#L153-L194)、[src/core.rs:3346-3355](../src/core.rs#L3346-L3355)
 - **修复方案（`M`）**：取消每块重扫与锁内大 I/O——锁内仅做 O(1) 权限校验，锁外按 `offset..end` 读取分块（仅首次校验摘要）。
 
-#### `[P2] DEF-CORE-05` `workbench.sessions.page` 遇未恢复 WAL 报存储错、侧文件 TOCTOU 且游标漏过滤
-- **位置**：[src/storage/open.rs:1351-1358](../src/storage/open.rs#L1351-L1358)、[src/storage/session_search.rs:101-106,208-215](../src/storage/session_search.rs#L208-L215)
-- **修复方案（`S`）**：复核已取得的 `Metadata` 且忽略侧文件并发消失；将 `SQLITE_READONLY_RECOVERY` 映射为 `Ok(None)`；补齐上界 `completed` 过滤。
+#### `[P2] DEF-CORE-05` `workbench.sessions.page` 遇未恢复 WAL 报存储错，且重复检查侧文件
+- **已验证（游标）**：[冷分页上界和页面复用同一已提交条件](../src/storage/session_search.rs#L99-L144)。[真实 UDS 回归](../tests/native_workspace_service.rs#L1102-L1125)用首屏后才提交的末尾会话验证旧游标不纳入它、重查可见，期间不自动打开 worker。
+- **剩余**：[侧文件检查](../src/storage/open.rs#L1351-L1358)应复用已取得的 `Metadata` 并允许侧文件并发消失；[冷读恢复](../src/storage/session_search.rs#L210)应将 `SQLITE_READONLY_RECOVERY` 映射为既有的打开提示。
 
 #### `[P2] DEF-CORE-06` 会话导出两次全扫日志、逐资产加全局锁且下载每块重哈希整包 `［减法优先 / S-1 可大幅简化］`
 - **位置**：[src/exports.rs:320-385,1151-1190](../src/exports.rs#L1151-L1190)、[src/bundle.rs:2932-2991](../src/bundle.rs#L2932-L2991)

@@ -96,15 +96,32 @@ impl Storage {
                 Ok(cursor)
             })
             .transpose()?;
+        let committed = if store.is_none() {
+            // The writer may not have finished a creation. Exclude provisional
+            // rows from both the page and the upper bound of its cursor.
+            "AND EXISTS (SELECT 1 FROM operations o
+             WHERE o.session_id=s.id AND o.workspace_id=s.workspace_id AND o.state='completed')"
+        } else {
+            ""
+        };
         let upper = if let Some(cursor) = &cursor {
             Some(cursor.upper.clone())
         } else {
             db.query_row(
-                "SELECT created_at,id FROM sessions WHERE workspace_id=?1 ORDER BY created_at DESC,id DESC LIMIT 1",
+                &format!(
+                    "SELECT s.created_at,s.id FROM sessions s WHERE s.workspace_id=?1 {committed}
+                          ORDER BY s.created_at DESC,s.id DESC LIMIT 1"
+                ),
                 [workspace_id.to_string()],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            ).optional().map_err(storage_error)?
-                .map(|(created_at,id)| Uuid::parse_str(&id).map(|id| Key { created_at,id }).map_err(storage_error)).transpose()?
+                |row| {
+                    Ok(Key {
+                        created_at: row.get(0)?,
+                        id: uuid_column(row, 1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(storage_error)?
         };
         let Some(upper) = upper else {
             let mut page = json!({"sessions":[],"has_more":false,"next_cursor":null});
@@ -114,16 +131,10 @@ impl Storage {
             return Ok(page);
         };
         let after = cursor.as_ref().map(|cursor| &cursor.after);
-        let (metadata_columns, committed) = if let Some(store) = store {
-            (format!(",{}", store.session_metadata_columns()?), "")
+        let metadata_columns = if let Some(store) = store {
+            format!(",{}", store.session_metadata_columns()?)
         } else {
-            // The writer has not necessarily recovered a prepared creation.
-            // Never reveal that provisional row or read its operation body.
-            (
-                String::new(),
-                "AND EXISTS (SELECT 1 FROM operations o
-                WHERE o.session_id=s.id AND o.workspace_id=s.workspace_id AND o.state='completed')",
-            )
+            String::new()
         };
         let mut statement = db.prepare_cached(&format!(
             "SELECT s.id,s.workspace_id,s.title,s.status,s.created_at,s.updated_at,s.interactive{metadata_columns}

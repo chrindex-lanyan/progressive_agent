@@ -1041,16 +1041,18 @@ async fn cold_session_summary_pages_do_not_open_worker_or_read_journals() {
     let store = f.state.join("workers").join(workspace.as_str().unwrap());
     // Simulate creation interrupted between its journal and final SQL receipt.
     // The directory must not expose the prepared session before recovery.
-    let db = rusqlite::Connection::open(store.join("storage.sqlite3")).unwrap();
-    assert_eq!(
-        db.execute(
-            "UPDATE operations SET state='prepared' WHERE session_id=?1",
-            [prepared.as_str().unwrap()]
-        )
-        .unwrap(),
-        1
-    );
-    drop(db);
+    let set_create_state = |state: &str| {
+        let db = rusqlite::Connection::open(store.join("storage.sqlite3")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE operations SET state=?1 WHERE session_id=?2",
+                [state, prepared.as_str().unwrap()]
+            )
+            .unwrap(),
+            1
+        );
+    };
+    set_create_state("prepared");
 
     // Detach a completed but unopened session's log in this temporary store.
     // Recovery must detect the missing acknowledged history; listing must not
@@ -1100,12 +1102,27 @@ async fn cold_session_summary_pages_do_not_open_worker_or_read_journals() {
                 )
                 .await;
             assert_eq!(changed_filter["error"]["code"], -32602, "{changed_filter}");
+            // The newest creation can commit after the first page. It must
+            // not extend the existing cursor's upper bound.
+            set_create_state("completed");
         } else {
             assert_eq!(page.get("next_cursor"), Some(&Value::Null));
         }
     }
     assert!(listed.contains(&(selected.clone(), json!("重命名后的标题"))));
     assert!(listed.contains(&(unopened.clone(), json!("未打开的会话"))));
+    let fresh = client
+        .success(
+            None,
+            "workbench.sessions.page",
+            json!({"workspace_id":workspace}),
+        )
+        .await;
+    let fresh_rows = fresh["sessions"].as_array().unwrap();
+    assert_eq!(fresh_rows.len(), 3);
+    assert_eq!(&fresh_rows.last().unwrap()["id"], prepared);
+    // Keep the existing explicit-open recovery check below.
+    set_create_state("prepared");
 
     let page = client
         .success(

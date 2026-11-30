@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {Node,descendants} from './fake-dom.mjs';
-import {createState} from '../../static/state.mjs';
-import {createTeamView,TEAM_CAPABILITIES,TEAM_TASK_REDISPATCH_CAPABILITY,taskRedispatchSupported} from '../../static/views/team.mjs';
+import {createState,TEAM_CAPABILITIES} from '../../static/state.mjs';
+import {createTeamView,TEAM_TASK_REDISPATCH_CAPABILITY,taskRedispatchSupported} from '../../static/views/team.mjs';
 
 const REDISPATCH = TEAM_TASK_REDISPATCH_CAPABILITY;
 const BASE_CAPS = [...TEAM_CAPABILITIES];

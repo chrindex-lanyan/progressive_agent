@@ -3,10 +3,9 @@ import {el,clipped} from '../renderers/safe.mjs';
 import {formatLocalTime} from '../time.mjs';
 import {$,status} from './dom.mjs';
 import {createTeamObserver,TEAM_MEMBER_OBSERVE} from './team-observer.mjs';
-import {current as stateContextCurrent,sessionSettingBlock,LIVE_SESSION_SETTINGS} from '../state.mjs';
+import {current as stateContextCurrent,sessionSettingBlock,LIVE_SESSION_SETTINGS,teamSupported} from '../state.mjs';
 import {humanizeError} from '../rpc.mjs';
 
-export const TEAM_CAPABILITIES = Object.freeze(['team.get', 'team.message.list']);
 const TEAM_MODE_SET = 'team.mode.set';
 const TEAM_COMPLETION_LIST = 'team.completion.list';
 const COMPLETION_LIMIT = 50;
@@ -32,10 +31,6 @@ function statusLabel(value) {
     leader: '负责人', member: '成员'})[value] ?? text(value, '未知');
 }
 function sourceLabel(source) { return source === 'explicit' ? '显式' : source === 'detected' ? '检测' : source; }
-
-export function teamSupported(state) {
-  return !!state?.authenticated && TEAM_CAPABILITIES.every(cap => state.capabilities?.has(cap));
-}
 
 export function teamToolsEnabled(state, data) {
   return state?.capabilities?.has?.(TEAM_MEMBER_TOOLS_CAPABILITY) === true

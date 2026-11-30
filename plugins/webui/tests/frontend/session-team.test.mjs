@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Node} from './fake-dom.mjs';
-import {createState} from '../../static/state.mjs';
-import {createTeamView, TEAM_CAPABILITIES} from '../../static/views/team.mjs';
+import {createState,TEAM_CAPABILITIES} from '../../static/state.mjs';
+import {createTeamView} from '../../static/views/team.mjs';
 
 function deferred() {
   let resolve;

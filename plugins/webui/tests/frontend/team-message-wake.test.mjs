@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {Node,descendants} from './fake-dom.mjs';
-import {createState} from '../../static/state.mjs';
-import {createTeamView,TEAM_CAPABILITIES,TEAM_MESSAGE_WAKE_CAPABILITY,teamMessageWakeStatus,teamMessageWakeSupported} from '../../static/views/team.mjs';
+import {createState,TEAM_CAPABILITIES} from '../../static/state.mjs';
+import {createTeamView,TEAM_MESSAGE_WAKE_CAPABILITY,teamMessageWakeStatus,teamMessageWakeSupported} from '../../static/views/team.mjs';
 import {messageNode} from '../../static/renderers/messages.mjs';
 
 const WAKE = TEAM_MESSAGE_WAKE_CAPABILITY;

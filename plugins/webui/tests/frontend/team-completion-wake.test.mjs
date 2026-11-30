@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Node,descendants} from './fake-dom.mjs';
-import {createState} from '../../static/state.mjs';
+import {createState,TEAM_CAPABILITIES} from '../../static/state.mjs';
 import {
-  createTeamView, TEAM_CAPABILITIES, TEAM_COMPLETION_WAKE_CAPABILITY,
+  createTeamView, TEAM_COMPLETION_WAKE_CAPABILITY,
   teamCompletionWakeStatus, teamCompletionWakeSupported,
 } from '../../static/views/team.mjs';
 import {messageNode} from '../../static/renderers/messages.mjs';

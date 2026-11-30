@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Node,descendants} from './fake-dom.mjs';
-import {context,createState} from '../../static/state.mjs';
+import {context,createState,TEAM_CAPABILITIES} from '../../static/state.mjs';
 import {
-  createTeamView, TEAM_CAPABILITIES, TEAM_TASK_INVOKE_CAPABILITY,
+  createTeamView, TEAM_TASK_INVOKE_CAPABILITY,
   canonicalTaskInput, teamTaskInvokeStatus, teamTaskInvokeSupported,
 } from '../../static/views/team.mjs';
 

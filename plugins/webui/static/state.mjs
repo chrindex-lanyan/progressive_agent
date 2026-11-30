@@ -14,6 +14,12 @@ export function createState() {
 }
 export function context(s) { return Object.freeze({session_id:s.session?.id ?? null, epoch:s.epoch}); }
 export function current(s,c) { return s.authenticated && s.epoch===c.epoch && (s.session?.id ?? null)===c.session_id; }
+
+export const TEAM_CAPABILITIES = Object.freeze(['team.get', 'team.message.list']);
+export function teamSupported(state) {
+  return !!state?.authenticated && TEAM_CAPABILITIES.every(cap => state.capabilities?.has(cap));
+}
+
 // Scope recovery by workspace and session within the current login lifetime.
 export function isTerminalApprovalStatus(status) { return status==='approved'||status==='denied'; }
 export function approvalScope(s) { return JSON.stringify([s.workbench,s.workspaceId,s.session?.id??null]); }

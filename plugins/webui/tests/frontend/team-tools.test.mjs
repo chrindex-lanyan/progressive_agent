@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Node,descendants} from './fake-dom.mjs';
 import {readFileSync} from 'node:fs';
-import {createState} from '../../static/state.mjs';
-import {createTeamView,teamSupported,teamToolsEnabled,TEAM_CAPABILITIES,TEAM_MEMBER_TOOLS_CAPABILITY} from '../../static/views/team.mjs';
+import {createState,TEAM_CAPABILITIES,teamSupported} from '../../static/state.mjs';
+import {createTeamView,teamToolsEnabled,TEAM_MEMBER_TOOLS_CAPABILITY} from '../../static/views/team.mjs';
 
 const COMPLETION = 'team.completion.list';
 const BASE_CAPS = [...TEAM_CAPABILITIES, 'team.member.tools', COMPLETION];

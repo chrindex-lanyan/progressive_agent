@@ -100,9 +100,11 @@
 - **位置**：[plugins/webui/src/transport.rs:53,929-935,1008-1059](../plugins/webui/src/transport.rs#L1008-L1059)、[workbench.rs:309-328](../plugins/webui/src/workbench.rs#L309-L328)
 - **修复方案（`M`）**：单请求错误/超并发返回单条 JSON-RPC 错误帧并保持连接；`EVENT_LIMIT` 提至 256，滞后发 `events.lagged` 不断连；批总超时封顶 300s；WS 退出清理通道。
 
-#### `[P2] DEF-UI-03` 前端无按需懒加载，冷启动需 74 个 HTTP 请求（`WEBUI-004`）
-- **位置**：[plugins/webui/src/assets.rs](../plugins/webui/src/assets.rs)、[plugins/webui/static/index.html](../plugins/webui/static/index.html)
-- **修复方案（`M`–`L`）**：用原生 ES dynamic `import()` 对设置中心、KB、团队等重型面板按需懒加载（零构建链）。
+<a id="def-ui-03"></a>
+
+#### `[P2] DEF-UI-03` 设置中心与资料库重型视图仍随首屏加载（`WEBUI-004`）
+- **已处理（团队）**：[团队面板](../plugins/webui/static/app.mjs#L487-L501)首次可见才原生导入视图与观察模块。[隔离 Firefox 回归](../scripts/browser_smoke_team_loading.py)同口径下，打开团队前同源静态资源请求从 73 降到 71，解码后少 65,962 字节；首次和再次打开均读取当前会话，不重复下载。主题顺序、CSP 与资产白名单不变。
+- **剩余方案（`M`–`L`）**：用同一原生 ES `import()` 机制延迟资料库与设置中心的低频视图；设置菜单、工作区生命周期等首屏职责保留。零构建链。
 
 #### `[P3] DEF-UI-07` 残余清理项（9 项）
 - **`Quick Fix`**（全部 9 项）：[src/runtime.rs:2930,2936](../src/runtime.rs#L2930) 删已退役 `kb_*_delete`；[transport.rs:696-717](../plugins/webui/src/transport.rs#L696-L717) 补 `Cross-Origin-Opener-Policy: same-origin`；[settings.mjs:1017-1028](../plugins/webui/static/views/settings.mjs#L1017-L1028) 未改草稿禁保存；[kb.mjs:510,3900,4555](../plugins/webui/static/views/kb.mjs#L510) 格式化百分比与 score；[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[actions.mjs:361-370](../plugins/webui/static/actions.mjs#L361-L370) 对账落库后清除旧超时横幅；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。

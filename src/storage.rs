@@ -1810,6 +1810,7 @@ fn scan_journal(
         protected_seq,
         protected_head,
         &|| Ok(()),
+        |_, _| {},
     )
 }
 
@@ -1831,6 +1832,7 @@ fn scan_journal_controlled(
     protected_seq: u64,
     protected_head: Option<(u64, String, String)>,
     check: &dyn Fn() -> Result<()>,
+    mut observe: impl FnMut(u64, &JournalEvent),
 ) -> Result<Vec<JournalEvent>> {
     #[cfg(test)]
     JOURNAL_SCAN_CALLS.with(|count| count.set(count.get() + 1));
@@ -1846,11 +1848,12 @@ fn scan_journal_controlled(
             protected_head,
         },
         check,
-        |_, event| {
+        |offset, event| {
             ensure!(
                 identities.insert(event.event_id),
                 "duplicate journal event ID"
             );
+            observe(offset, &event);
             events.push(event);
             Ok(())
         },
@@ -1945,7 +1948,7 @@ fn visit_journal(
                 "acknowledged journal receipt differs from history"
             );
         }
-        visit(seq, event)?;
+        visit(offset, event)?;
         offset = offset
             .checked_add(count as u64)
             .context("journal offset overflow")?;

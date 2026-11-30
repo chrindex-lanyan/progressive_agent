@@ -146,12 +146,16 @@ fn transcript_file_version(path: &Path) -> Result<Option<TranscriptFileVersion>>
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct JournalPointVersion {
+    file: TranscriptFileVersion,
+    head: Option<(u64, String, String)>,
+    creation_digest: String,
+}
+
 pub(super) struct CheckedTranscriptBoundary {
     session: Uuid,
-    path: PathBuf,
-    head: Option<(u64, String, String)>,
-    creation_checksum: Option<String>,
-    version: TranscriptFileVersion,
+    version: JournalPointVersion,
     selected: Option<Arc<JournalEvent>>,
 }
 
@@ -175,33 +179,65 @@ const MAX_RECENT_EVENT_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
 pub(super) struct RecentEvents {
-    entries: VecDeque<(Uuid, JournalEvent)>,
+    entries: VecDeque<RecentEvent>,
     bytes: usize,
 }
 
+struct RecentEvent {
+    event: JournalEvent,
+    checked: Option<Box<(JournalPointVersion, u64)>>,
+}
+
 impl RecentEvents {
-    pub(super) fn get(&self, event_id: Uuid) -> Option<&JournalEvent> {
+    fn entry(&self, event_id: Uuid) -> Option<&RecentEvent> {
         self.entries
             .iter()
             .rev()
-            .find(|(id, _)| *id == event_id)
-            .map(|(_, event)| event)
+            .find(|entry| entry.event.event_id == event_id)
+    }
+
+    pub(super) fn get(&self, event_id: Uuid) -> Option<&JournalEvent> {
+        self.entry(event_id).map(|entry| &entry.event)
+    }
+
+    fn checked(
+        &self,
+        event_id: Uuid,
+        version: &JournalPointVersion,
+    ) -> Option<(&JournalEvent, u64)> {
+        let entry = self.entry(event_id)?;
+        let (verified, offset) = entry.checked.as_deref()?;
+        (verified == version).then_some((&entry.event, *offset))
+    }
+
+    fn mark_checked(&mut self, event_id: Uuid, version: JournalPointVersion, offset: u64) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.event.event_id == event_id)
+        {
+            entry.checked = Some(Box::new((version, offset)));
+        }
     }
 
     fn remember(&mut self, event: &JournalEvent, bytes: usize) {
         if bytes > MAX_RECENT_EVENT_BYTES {
             return;
         }
-        self.entries.retain(|(id, _)| *id != event.event_id);
-        self.entries.push_back((event.event_id, event.clone()));
+        self.entries
+            .retain(|entry| entry.event.event_id != event.event_id);
+        self.entries.push_back(RecentEvent {
+            event: event.clone(),
+            checked: None,
+        });
         self.bytes += bytes;
         while self.entries.len() > MAX_RECENT_EVENTS || self.bytes > MAX_RECENT_BYTES {
-            let Some((_, dropped)) = self.entries.pop_front() else {
+            let Some(dropped) = self.entries.pop_front() else {
                 break;
             };
             self.bytes = self
                 .bytes
-                .saturating_sub(serde_json::to_vec(&dropped).map_or(0, |line| line.len()));
+                .saturating_sub(serde_json::to_vec(&dropped.event).map_or(0, |line| line.len()));
         }
     }
 }
@@ -275,6 +311,33 @@ impl CommittedBoundary {
         self.title_event |= event.kind == TITLE_EVENT;
         Ok(())
     }
+}
+
+fn verify_receipt_at(path: &Path, offset: u64, expected: &JournalEvent) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    check_private_file_metadata(path, &file.metadata()?)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut line = Vec::new();
+    BufReader::new(file)
+        .take((MAX_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', &mut line)?;
+    ensure!(
+        line.len() <= MAX_LINE_BYTES && line.last() == Some(&b'\n'),
+        "download receipt framing changed"
+    );
+    let actual: JournalEvent = serde_json::from_slice(&line)?;
+    ensure!(
+        serde_json::to_value(actual)? == serde_json::to_value(expected)?,
+        "download receipt content changed"
+    );
+    Ok(())
 }
 
 pub(crate) struct TranscriptJournalVersion(PathBuf, Option<TranscriptFileVersion>);
@@ -554,6 +617,33 @@ impl Storage {
         Ok(result)
     }
 
+    fn journal_point_version(
+        &self,
+        session_id: Uuid,
+        path: &Path,
+    ) -> std::result::Result<Option<JournalPointVersion>, RpcError> {
+        let session = self.get_session(session_id)?;
+        (|| -> Result<_> {
+            let operation = self
+                .operation_for_session(session_id)?
+                .context("missing creation operation")?;
+            validate_operation(&operation, &session)?;
+            ensure!(
+                operation.state == "completed",
+                "session creation is not committed"
+            );
+            let Some(file) = transcript_file_version(path)? else {
+                return Ok(None);
+            };
+            Ok(Some(JournalPointVersion {
+                file,
+                head: self.journal_head(session_id)?,
+                creation_digest: committed_digest(&operation.event)?,
+            }))
+        })()
+        .map_err(storage_error)
+    }
+
     /// Snapshot one immutable event and the journal version checked for it.
     /// A warm lookup does no journal decoding or global history iteration.
     pub(crate) fn transcript_event(
@@ -561,36 +651,12 @@ impl Storage {
         session_id: Uuid,
         event_id: Uuid,
     ) -> std::result::Result<(Option<Arc<JournalEvent>>, TranscriptJournalVersion), RpcError> {
-        self.check_healthy()?;
-        self.get_session(session_id)?;
-        let (path, head, checksum, generation) = (|| -> Result<_> {
-            let operation = self
-                .operation_for_session(session_id)?
-                .context("missing creation operation")?;
-            let session = self.find_session(session_id)?.context("missing session")?;
-            validate_operation(&operation, &session)?;
-            ensure!(
-                operation.state == "completed",
-                "session creation is not committed"
-            );
-            let path = self.journal_path(session_id);
-            let version = transcript_file_version(&path)?;
-            Ok((
-                path,
-                self.journal_head(session_id)?,
-                operation.event.checksum,
-                version,
-            ))
-        })()
-        .map_err(storage_error)?;
+        let path = self.journal_path(session_id);
+        let generation = self.journal_point_version(session_id, &path)?;
         let warm = generation.as_ref().is_some_and(|version| {
-            self.transcript_boundary.as_ref().is_some_and(|checked| {
-                checked.session == session_id
-                    && checked.path == path
-                    && checked.head == head
-                    && checked.creation_checksum == checksum
-                    && checked.version == *version
-            })
+            self.transcript_boundary
+                .as_ref()
+                .is_some_and(|checked| checked.session == session_id && checked.version == *version)
         });
         // The warm hit also proves the journal generation, receipt and creation
         // record are unchanged, so the cached selection is still committed data.
@@ -613,23 +679,20 @@ impl Storage {
                 .map(Arc::new),
         };
         let confirmed = transcript_file_version(&path).map_err(storage_error)?;
-        if confirmed != generation {
+        if confirmed.as_ref() != generation.as_ref().map(|version| &version.file) {
             return Err(RpcError::new(
                 CONFLICT,
                 "transcript journal changed; retry preview",
             ));
         }
-        if let Some(version) = confirmed.filter(TranscriptFileVersion::reusable) {
+        if let Some(version) = generation.filter(|version| version.file.reusable()) {
             self.transcript_boundary = Some(CheckedTranscriptBoundary {
                 session: session_id,
-                path: path.clone(),
-                head,
-                creation_checksum: checksum,
                 version,
                 selected: selected.clone(),
             });
         }
-        Ok((selected, TranscriptJournalVersion(path, generation)))
+        Ok((selected, TranscriptJournalVersion(path, confirmed)))
     }
 
     pub(crate) fn event_tail(
@@ -972,6 +1035,60 @@ impl Storage {
         Ok(resolved)
     }
 
+    /// Point lookup for download receipts. A cached body can replace the scan
+    /// only if it was physically verified at this journal version, durable head
+    /// and creation anchor. An eviction or generation change rechecks the log.
+    pub(crate) fn checked_committed_event_in(
+        &self,
+        session: Uuid,
+        event_id: Uuid,
+    ) -> std::result::Result<Option<JournalEvent>, RpcError> {
+        if self.indexed_event_owner(event_id).map_err(storage_error)? != Some(session) {
+            return Ok(None);
+        }
+        let path = self.journal_path(session);
+        let version = self.journal_point_version(session, &path)?;
+        if let Some((event, offset)) = version.as_ref().and_then(|version| {
+            self.recent
+                .borrow()
+                .checked(event_id, version)
+                .map(|(event, offset)| (event.clone(), offset))
+        }) {
+            // Timestamps can have coarse granularity. Check the exact audit
+            // record, not a whole prefix and not just the cached body.
+            verify_receipt_at(&path, offset, &event).map_err(storage_error)?;
+            return Ok(Some(event));
+        }
+        let mut offset = None;
+        let event = self
+            .verified_journal_observed(session, &|| Ok(()), |start, event| {
+                if event.event_id == event_id {
+                    offset = Some(start);
+                }
+            })
+            .map_err(storage_error)?
+            .into_iter()
+            .find(|event| event.event_id == event_id);
+        if transcript_file_version(&path)
+            .map_err(storage_error)?
+            .as_ref()
+            != version.as_ref().map(|version| &version.file)
+        {
+            return Err(storage_error("journal changed during receipt verification"));
+        }
+        if let Some(event) = &event {
+            if self.recent.borrow().get(event_id).is_none() {
+                self.remember_recent(event);
+            }
+            if let Some((version, offset)) = version.zip(offset) {
+                self.recent
+                    .borrow_mut()
+                    .mark_checked(event_id, version, offset);
+            }
+        }
+        Ok(event)
+    }
+
     pub fn event_status(
         &self,
         session_id: Uuid,
@@ -1254,6 +1371,15 @@ impl Storage {
         session_id: Uuid,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Vec<JournalEvent>> {
+        self.verified_journal_observed(session_id, check, |_, _| {})
+    }
+
+    fn verified_journal_observed(
+        &self,
+        session_id: Uuid,
+        check: &dyn Fn() -> Result<()>,
+        observe: impl FnMut(u64, &JournalEvent),
+    ) -> Result<Vec<JournalEvent>> {
         check()?;
         let operation = self
             .operation_for_session(session_id)?
@@ -1272,6 +1398,7 @@ impl Storage {
             self.protected_seq(session_id, &operation)?,
             self.journal_head(session_id)?,
             check,
+            observe,
         )?;
         verify_events(&journal, &operation)?;
         self.verify_head(session_id, &journal)?;

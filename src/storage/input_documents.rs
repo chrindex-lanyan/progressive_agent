@@ -117,6 +117,23 @@ pub(super) fn document_rows(
     Ok(documents)
 }
 
+// Owned provenance lets an operator download check detached input text without
+// holding Storage. The same validator still checks the immutable input/snapshot.
+pub(super) struct ConsumedDocumentEvidence {
+    input: InputRecord,
+    source: JournalEvent,
+    snapshot: JournalEvent,
+}
+
+impl ConsumedDocumentEvidence {
+    pub(super) fn verify(
+        &self,
+        read: &dyn Fn(&AssetRef) -> std::result::Result<Vec<u8>, RpcError>,
+    ) -> std::result::Result<(), RpcError> {
+        verify_source(&self.input, &self.source, Some(&self.snapshot), read)
+    }
+}
+
 /// Reused by online consume, startup reconciliation, reads, and preservation
 /// verification. The exact consumer is supplied by the caller's SQL binding.
 pub(crate) fn verify_source(
@@ -388,6 +405,18 @@ impl Storage {
         document: Uuid,
         check: &dyn Fn() -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<BoundDocument, RpcError> {
+        let (bound, evidence) = self.consumed_document_evidence(session, document, check)?;
+        evidence.verify(&|reference| self.read_document_asset(reference, check))?;
+        check()?;
+        Ok(bound)
+    }
+
+    pub(super) fn consumed_document_evidence(
+        &self,
+        session: Uuid,
+        document: Uuid,
+        check: &dyn Fn() -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<(BoundDocument, ConsumedDocumentEvidence), RpcError> {
         check()?;
         self.require_active(session)?;
         let unavailable = document_uploads::unavailable;
@@ -412,22 +441,26 @@ impl Storage {
             .committed_event_in(session, consumed_by)
             .map_err(storage_error)?
             .ok_or_else(unavailable)?;
-        verify_source(&input, &source, Some(&snapshot), &|reference| {
-            self.read_document_asset(reference, check)
-        })?;
         let document = input
             .documents
-            .into_iter()
+            .iter()
             .find(|item| item.document_id == document)
+            .cloned()
             .ok_or_else(unavailable)?;
-        check()?;
-        Ok(BoundDocument {
-            workspace_id: self.workspace_id,
-            session_id: session,
-            input_id: input.id,
-            consumed_by,
-            document,
-        })
+        Ok((
+            BoundDocument {
+                workspace_id: self.workspace_id,
+                session_id: session,
+                input_id: input.id,
+                consumed_by,
+                document,
+            },
+            ConsumedDocumentEvidence {
+                input,
+                source,
+                snapshot,
+            },
+        ))
     }
 
     pub(super) fn read_document_asset(

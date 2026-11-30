@@ -91,7 +91,7 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
         .create_session(Uuid::new_v4(), "unrelated")
         .unwrap()
         .id;
-    let bytes = b"immutable document fixture";
+    let bytes: Vec<u8> = (0..148_021).map(|n| (n % 251) as u8).collect();
     let docs = [bytes.as_slice(), b"separate document"].map(|body| LoadedDocument {
         upload_id: Uuid::new_v4(),
         format: DocumentFormat::Pdf,
@@ -117,11 +117,12 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
             AppendOutcome::Committed(_)
         ));
     };
+    let original = store.put_asset(input.content.as_bytes()).unwrap();
     append(
         &mut store,
         input.id,
         "user.message",
-        json!({"input_id":input.id,"operation_id":operation,"step_id":Uuid::new_v4(),"origin":"user","rendering_version":1,"timezone":"UTC","created_at":input.created_at,"original_content":input.content,"documents":input.documents}),
+        json!({"input_id":input.id,"operation_id":operation,"step_id":Uuid::new_v4(),"origin":"user","rendering_version":1,"timezone":"UTC","created_at":input.created_at,"original_content_asset":original,"documents":input.documents}),
     );
     let snapshot = Uuid::new_v4();
     append(
@@ -132,6 +133,7 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
     );
     store.consume_inputs(source, &[input.id], snapshot).unwrap();
     let document = &input.documents[0];
+    let asset_reader = store.workspace_assets();
     let core = Core::new(store, 2);
     core.configure_runtime(
         Arc::new(ToolHost::new(dir.path(), Default::default()).unwrap()),
@@ -283,24 +285,36 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
         .get("error")
         .is_some()
     );
-    let second = dispatch(
-        &core,
-        instance,
-        &operator,
-        "session.document_grant.read",
-        later.clone(),
-        true,
-    )
-    .await["result"]
-        .clone();
-    assert_eq!(second["download_id"], download);
-    assert_eq!(second["eof"], true);
     let decode = |value: &Value| {
         base64::engine::general_purpose::STANDARD
             .decode(value["data_base64"].as_str().unwrap())
             .unwrap()
     };
-    assert_eq!([decode(&first), decode(&second)].concat(), bytes);
+    assert_eq!(first["next_offset"], 3);
+    assert_eq!(first["eof"], false);
+    let mut actual = decode(&first);
+    while actual.len() < bytes.len() {
+        let response = dispatch(
+            &core,
+            instance,
+            &operator,
+            "session.document_grant.read",
+            json!({"session_id":consumer,"grant_id":id,"download_id":download,"offset":actual.len()}),
+            true,
+        ).await;
+        assert!(response.get("error").is_none(), "{response}");
+        let page = &response["result"];
+        assert_eq!(page["download_id"], download);
+        assert_eq!(page["bytes"], bytes.len());
+        let chunk = decode(page);
+        assert!(!chunk.is_empty());
+        actual.extend(chunk);
+        assert_eq!(page["next_offset"], actual.len());
+        assert_eq!(page["eof"], actual.len() == bytes.len());
+    }
+    assert_eq!(actual, bytes);
+    #[cfg(unix)]
+    assert_eq!(asset_reader.page_full_reads(), 1);
     let history = core
         .storage
         .lock()

@@ -393,15 +393,17 @@ fn consumed_document_requires_exact_main_snapshot_and_current_session() {
     );
     assert!(
         store
-            .read_document_grant(session, grant.grant_id, &check)
+            .prepare_document_grant_read(session, grant.grant_id, &check)
             .is_err()
     );
-    assert_eq!(
-        store
-            .read_document_grant(other, grant.grant_id, &check)
-            .unwrap(),
-        ((*loaded[0].bytes).clone(), grant.clone())
-    );
+    let prepared = store
+        .prepare_document_grant_read(other, grant.grant_id, &check)
+        .unwrap();
+    assert_eq!(prepared.grant(), &grant);
+    prepared
+        .verify_source(&|asset| store.read_asset(asset))
+        .unwrap();
+    store.recheck_document_grant_read(&prepared).unwrap();
     assert!(
         store
             .check_input_document_asset_scope(other, &grant.reference)
@@ -412,13 +414,17 @@ fn consumed_document_requires_exact_main_snapshot_and_current_session() {
         .unwrap();
     assert!(!serde_json::to_string(&grant).unwrap().contains("upload"));
     assert!(store.revoke_document_grant(other, grant.grant_id).unwrap());
+    assert!(store.recheck_document_grant_read(&prepared).is_err());
     assert!(
         store
-            .read_document_grant(other, grant.grant_id, &check)
+            .prepare_document_grant_read(other, grant.grant_id, &check)
             .is_err()
     );
     let grant = store
         .create_document_grant(session, other, id, creator, &check)
+        .unwrap();
+    let prepared = store
+        .prepare_document_grant_read(other, grant.grant_id, &check)
         .unwrap();
     store
         .apply_session_action(other, Uuid::new_v4(), SessionAction::Archive)
@@ -428,9 +434,10 @@ fn consumed_document_requires_exact_main_snapshot_and_current_session() {
         .unwrap();
     assert!(
         store
-            .read_document_grant(other, grant.grant_id, &check)
+            .prepare_document_grant_read(other, grant.grant_id, &check)
             .is_err()
     );
+    assert!(store.recheck_document_grant_read(&prepared).is_err());
     assert!(store.list_document_grants(other).unwrap().is_empty());
     let cancelled = || Err(RpcError::new(crate::wire::NOT_READY, "test cancelled"));
     assert_eq!(

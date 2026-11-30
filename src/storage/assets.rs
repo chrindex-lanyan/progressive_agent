@@ -399,12 +399,42 @@ impl WorkspaceAssets {
         offset: u64,
         limit: usize,
     ) -> std::result::Result<(Vec<u8>, u64), RpcError> {
-        Storage::validate_asset_reference(reference)?;
+        self.read_page(reference, offset, limit, false, &|| Ok(()))
+    }
+
+    /// A document grant names already committed content; a missing or mismatched
+    /// object is a storage failure, not an ordinary caller miss or conflict.
+    pub(crate) fn committed_document_page(
+        &self,
+        reference: &AssetRef,
+        offset: u64,
+        limit: usize,
+        check: &dyn Fn() -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<(Vec<u8>, u64), RpcError> {
+        self.read_page(reference, offset, limit, true, check)
+    }
+
+    fn read_page(
+        &self,
+        reference: &AssetRef,
+        offset: u64,
+        limit: usize,
+        document: bool,
+        check: &dyn Fn() -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<(Vec<u8>, u64), RpcError> {
+        check()?;
+        Storage::validate_asset_reference(reference).map_err(|error| {
+            if document {
+                storage_error(error)
+            } else {
+                error
+            }
+        })?;
         let path =
             asset_path(&self.data_dir, self.workspace, &reference.sha256).map_err(storage_error)?;
         let named = match fs::symlink_metadata(&path) {
             Ok(value) => value,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if !document && error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(RpcError::new(
                     NOT_FOUND,
                     "asset not found; temporary exports require their export_id",
@@ -413,6 +443,9 @@ impl WorkspaceAssets {
             Err(error) => return Err(storage_error(error)),
         };
         let len = named.len();
+        if document && len != reference.bytes {
+            return Err(storage_error("asset length mismatch"));
+        }
         if len > MAX_ASSET_BYTES as u64 {
             return Err(storage_error("asset exceeds 16 MiB"));
         }
@@ -437,8 +470,12 @@ impl WorkspaceAssets {
                     "asset reference length does not match the object",
                 ));
             }
-            if offset > len {
-                return Err(RpcError::invalid_params("asset offset is outside content"));
+            if offset > len || (document && offset == len) {
+                return Err(RpcError::invalid_params(if document {
+                    "grant download offset is outside content"
+                } else {
+                    "asset offset is outside content"
+                }));
             }
             Ok(())
         };
@@ -446,20 +483,23 @@ impl WorkspaceAssets {
         let range = start..start.saturating_add(limit).min(len as usize);
         let mut page = Vec::with_capacity(range.len());
         let mut blocks = Vec::new();
+        let check_io = || check().map_err(anyhow::Error::new);
+        let page_error =
+            |error: anyhow::Error| error.downcast::<RpcError>().unwrap_or_else(storage_error);
         if let Some(proof) = &proof {
             check_range()?;
-            read_verified_page(file, len as usize, &range, proof, &mut page)
-                .map_err(storage_error)?;
+            read_verified_page(file, len as usize, &range, proof, &mut page, &check_io)
+                .map_err(page_error)?;
         } else {
             #[cfg(test)]
             self.pages.full_reads.fetch_add(1, Ordering::Relaxed);
-            verify_asset_contents(file, len, &reference.sha256, &|| Ok(()), |start, block| {
+            verify_asset_contents(file, len, &reference.sha256, &check_io, |start, block| {
                 if version.is_some() {
                     blocks.push(Sha256::digest(block).into());
                 }
                 append_overlap(&mut page, &range, start, block);
             })
-            .map_err(storage_error)?;
+            .map_err(page_error)?;
             check_range()?;
         }
         let current = fs::symlink_metadata(&path).map_err(storage_error)?;
@@ -481,6 +521,7 @@ impl WorkspaceAssets {
                 blocks: blocks.into(),
             });
         }
+        check()?;
         Ok((page, len))
     }
 
@@ -498,12 +539,14 @@ fn read_verified_page(
     range: &std::ops::Range<usize>,
     hashes: &[[u8; 32]],
     page: &mut Vec<u8>,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     if !range.is_empty() {
         let first = range.start / ASSET_BLOCK_BYTES;
         file.seek(SeekFrom::Start((first * ASSET_BLOCK_BYTES) as u64))?;
         let mut buffer = [0; ASSET_BLOCK_BYTES];
         for block in first..range.end.div_ceil(ASSET_BLOCK_BYTES) {
+            check()?;
             let start = block * ASSET_BLOCK_BYTES;
             let stop = (start + ASSET_BLOCK_BYTES).min(len);
             let bytes = &mut buffer[..stop - start];

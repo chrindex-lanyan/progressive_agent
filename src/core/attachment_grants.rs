@@ -95,14 +95,14 @@ impl Core {
         let method = method.to_owned();
         let clients = self.clients.clone();
         let stopping = self.stopping.clone();
-        let store = self.storage.clone();
+        let storage = self.storage.clone();
         let history = self.history_access.clone();
         let events = self.events.clone();
         // Capture before the blocking pool or store can queue this request.
         // An archive-and-restore is not new consent for an old request.
         let generation = history.prepare_generation()?;
         tokio::task::spawn_blocking(move || {
-            let mut store = store.lock().map_err(|_| internal())?;
+            let store = storage.lock().map_err(|_| internal())?;
             {
                 let registry = clients.lock().map_err(|_| internal())?;
                 check_client(&registry, &stopping, client)?;
@@ -142,36 +142,63 @@ impl Core {
                     let args: Read = object(params)?;
                     let offset = args.offset.unwrap_or(0);
                     let limit = args.limit.unwrap_or(PAGE_BYTES);
-                    if !(1..=PAGE_BYTES).contains(&limit) || (offset == 0) != args.download_id.is_none()
-                        || args.download_id.is_some_and(|id| id.is_nil()) {
+                    if !(1..=PAGE_BYTES).contains(&limit)
+                        || (offset == 0) != args.download_id.is_none()
+                        || args.download_id.is_some_and(|id| id.is_nil())
+                    {
                         return Err(RpcError::invalid_params("invalid grant download page"));
                     }
-                    let check = || {
+                    let check = |sessions: &[Uuid]| {
                         if stopping.load(Ordering::Acquire) { return Err(unavailable()); }
-                        history.check_document_grant_generation(generation, &[args.session_id])
+                        history.check_document_grant_generation(generation, sessions)
                     };
-                    let started = args.download_id.map(|id| {
-                        // Confirm the start receipt before doing any file IO for a later page.
-                        store.observed_journal(args.session_id)?
-                            .into_iter()
-                            .find(|event| event.event_id == id)
-                            .filter(|event| {
-                                event.kind == AUDIT && event.payload["grant_id"] == json!(args.grant_id)
-                                    && event.payload["operator_client_binding"] == client_binding(client, id)
-                            })
-                            .ok_or_else(unavailable)
-                    }).transpose()?;
-                    let (bytes, grant) = store.read_document_grant(args.session_id, args.grant_id, &check)?;
-                    if started.is_some_and(|event| event.payload["source_session_id"] != json!(grant.source_session_id)
-                        || event.payload["document_id"] != json!(grant.document_id) || event.payload["document_sha256"] != grant.reference.sha256
-                        || event.payload["document_bytes"] != grant.reference.bytes) {
-                        return Err(unavailable());
-                    }
-                    if offset >= bytes.len() { return Err(RpcError::invalid_params("grant download offset is outside content")); }
-                    let end = offset.saturating_add(limit).min(bytes.len());
+                    let receipt = |store: &Storage| {
+                        args.download_id.map(|id| {
+                            store.checked_committed_event_in(args.session_id, id)?
+                                .filter(|event| {
+                                    event.kind == AUDIT && event.payload["grant_id"] == json!(args.grant_id)
+                                        && event.payload["operator_client_binding"] == client_binding(client, id)
+                                })
+                                .ok_or_else(unavailable)
+                        }).transpose()
+                    };
+                    let started = receipt(&store)?;
+                    let prepared = store.prepare_document_grant_read(
+                        args.session_id, args.grant_id, &|| check(&[args.session_id]),
+                    )?;
+                    let grant = prepared.grant();
+                    let match_receipt = |started: Option<crate::journal::JournalEvent>| {
+                        if started.is_some_and(|event| {
+                            event.payload["source_session_id"] != json!(grant.source_session_id)
+                                || event.payload["document_id"] != json!(grant.document_id)
+                                || event.payload["document_sha256"] != grant.reference.sha256
+                                || event.payload["document_bytes"] != grant.reference.bytes
+                        }) {
+                            return Err(unavailable());
+                        }
+                        Ok(())
+                    };
+                    match_receipt(started)?;
+                    let sessions = [grant.source_session_id, args.session_id];
+                    let assets = store.workspace_assets();
+                    drop(store);
+
+                    let page = (|| {
+                        check(&sessions)?;
+                        prepared.verify_source(&|reference| assets.read(reference))?;
+                        assets.committed_document_page(&grant.reference, offset as u64, limit, &|| check(&sessions))
+                    })();
+
+                    // The unlocked read is provisional. A revoke or lifecycle
+                    // transition can win before these bytes are delivered.
+                    let mut store = storage.lock().map_err(|_| internal())?;
+                    check(&sessions)?;
+                    store.recheck_document_grant_read(&prepared)?;
+                    match_receipt(receipt(&store)?)?;
                     let registry = clients.lock().map_err(|_| internal())?;
                     check_client(&registry, &stopping, client)?;
-                    history.check_document_grant_generation(generation, &[grant.source_session_id, args.session_id])?;
+                    check(&sessions)?;
+                    let (page, bytes) = page?;
                     let download = if let Some(id) = args.download_id { id } else {
                         // Audit once per download, not once per packet. Never store a
                         // blob or register a new input/asset reference in the consumer.
@@ -188,9 +215,12 @@ impl Core {
                             AppendOutcome::RejectedBeforeWrite(error) | AppendOutcome::Indeterminate {error,..} => return Err(error)
                         }
                     };
-                    history.check_document_grant_generation(generation, &[grant.source_session_id, args.session_id])?;
-                    Ok(json!({"download_id":download,"data_base64":base64::engine::general_purpose::STANDARD.encode(&bytes[offset..end]),
-                        "next_offset":end,"eof":end==bytes.len(),"bytes":bytes.len()}))
+                    history.check_document_grant_generation(generation, &sessions)?;
+                    let end = offset as u64 + page.len() as u64;
+                    drop(registry);
+                    drop(store);
+                    Ok(json!({"download_id":download,"data_base64":base64::engine::general_purpose::STANDARD.encode(page),
+                        "next_offset":end,"eof":end==bytes,"bytes":bytes}))
                 }
                 _ => Err(internal()),
             }

@@ -106,6 +106,18 @@ test('lossy notification does not advance durable cursor and a gap triggers reco
   f.sockets[0].onmessage({data:JSON.stringify({method:'session.event',params:{session_id:'a',event:{seq:'9'}}})});
   assert.equal(f.state.eventCursor,'0');assert.equal(f.state.events.size,0);await f.flush();assert.equal(f.state.eventCursor,'9');f.controller.stop();
 });
+test('lightweight session hints refresh the selected read window without reconnecting',async t=>{
+  const f=fixture();t.after(()=>f.controller.stop());f.state.capabilities.add('session.state.window');
+  f.controller.start();const socket=f.sockets[0];socket.onopen();await f.flush();
+  const epoch=f.state.connectionEpoch;
+  f.calls.length=0;f.setSeq(1);
+  const hint=session_id=>socket.onmessage({data:JSON.stringify({method:'session.state',params:{session_id}})});
+  hint('another');await f.flush();assert.deepEqual(f.calls,[]);
+  hint('a');assert.equal(f.state.eventCursor,'0');await f.flush();
+  assert.deepEqual(f.calls.filter(call=>call.method==='session.state').map(call=>call.params),[{session_id:'a',window:true}]);
+  assert.equal(f.state.eventCursor,'1');assert.equal(f.state.connectionEpoch,epoch);assert.equal(f.sockets.length,1);
+  assert.deepEqual(f.errors,[]);
+});
 test('reconnect clears temporary preview and performs a fresh durable reconciliation',async()=>{
   const f=fixture();f.controller.start();f.sockets[0].onopen();await f.flush();f.state.preview={run_id:'r',step_id:'s',attempt_id:'a'};
   const generation=f.state.connectionEpoch;

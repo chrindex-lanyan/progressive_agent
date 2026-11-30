@@ -7,11 +7,11 @@
 | 域 | P0（门禁/阻断） | P1（高优功能/数据/挂死） | P2（中优缺陷/性能/体验） | P3（有效清理项） | 剩余合计 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| 2. Core、存储与 Workbench | 0 | 0 | 4 | 1 组（6 项） | 5 |
+| 2. Core、存储与 Workbench | 0 | 0 | 3 | 1 组（6 项） | 4 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 6 | 1 组（8 项） | 7 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 1 | 1 组（5 项） | 2 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 9 | 1 组（9 项） | 10 |
-| **合计** | **0** | **0** | **20** | **5 组（29 项）** | **25** |
+| **合计** | **0** | **0** | **19** | **5 组（29 项）** | **24** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -31,10 +31,6 @@
 #### `[P2] DEF-CORE-03` 授权文档与资产分块下载在全局存储锁内 O(N²) 重读整份文件与日志 `［减法优先 / S-1 可根除］`
 - **位置**：[src/core/attachment_grants.rs:105,153-194](../src/core/attachment_grants.rs#L153-L194)、[src/core.rs:3346-3355](../src/core.rs#L3346-L3355)
 - **修复方案（`M`）**：取消每块重扫与锁内大 I/O——锁内仅做 O(1) 权限校验，锁外按 `offset..end` 读取分块（仅首次校验摘要）。
-
-#### `[P2] DEF-CORE-04` Workbench 超限通知仍可能丢失或断开 UDS `［S-4 可根除］`
-- **已验证（回执）**：worker 和最外层 Workbench 使用同一[有界错误帧编码](../crates/plugin-protocol/src/lib.rs#L115-L133)，按实际编码长度判断，超过 1 MiB 时返回 `-32041`，仅当错误帧本身装不下原 `id` 时降为 `null`。[真实 UDS 回归](../tests/native_workspace_service.rs#L1436)覆盖普通读取批次与主机混合批次超限，以及同连接继续读取。通用 Host 的超长 `id` 仍由 `DEF-CORE-07` 复用此编码收尾。
-- **剩余（通知）**：[worker](../src/workbench_worker.rs#L630-L636)仍会丢弃超限通知，[最外层 Workbench](../src/workspaces.rs#L1478-L1495)仍可能断连。待改用轻量失效提示，验证同连接继续收取通知。
 
 #### `[P2] DEF-CORE-05` `workbench.sessions.page` 遇未恢复 WAL 报存储错、侧文件 TOCTOU 且游标漏过滤
 - **位置**：[src/storage/open.rs:1351-1358](../src/storage/open.rs#L1351-L1358)、[src/storage/session_search.rs:101-106,208-215](../src/storage/session_search.rs#L208-L215)
@@ -159,9 +155,11 @@
 - **WebUI 审美重构与前端修复（5 P2 + 1 P3）**：完成 Alabaster & Obsidian 零构建双主题纯 CSS 重塑（清零 `styles.css` 全部硬编码冷蓝与 `DEF-UI-09` 深色 KB SVG 不可读），同步修复 `DEF-UI-04`（Harness 失败关闭 CAS）、`DEF-UI-05`（重置双重校验运行参数锁）、`DEF-UI-06`（拆工作区读写能力并消首帧横幅闪烁）、`DEF-UI-08`（无刷新/切工作区登录页闪烁）、`DEF-UI-07`（4 处 `setText` 改用 `status()` 修复技能状态着色）。
 - **文档门禁与误报清理**：清理 14 份过期文档、修正 20 处断链与 `THIRD_PARTY_NOTICES.md`，剔除 5 项经核实为误报或过度防御噪音的条目（`deleted` 逻辑回收站可读、`journal_cache_max_bytes` 上限、`PC-002`、`python-deepseek` 重复头名校验、`RpcError deny_unknown_fields`）。
 
-### Wave 2：Core 长会话回执
+### Wave 2：Core 长会话回执与通知
 
 - **`DEF-CORE-02`（P2）**：停止／恢复、生命周期、会话设置、工具核验与自动化结果复用现有状态窗口，含状态的通知同样不带完整输入或运行历史。保留旧 `session.state` 查询及各操作回执字段。[真实 Workbench worker 回归](../tests/native_workspace_service.rs#L1354)用 12 条共 1,152 KiB 的合法排队输入复现旧停止回执 `-32041`，修复后停止、订阅和归档回读均通过，未开启模型运行。
+
+- **`DEF-CORE-04`（P2）**：两层 Workbench [共用输出编码](../src/workbench_worker.rs#L630)，超过 1 MiB 的回执返回 `-32041`，仅当错误帧装不下原 `id` 时降为 `null`。超限会话通知在原客户端及工作区路由上换成已有的轻量 `session.state` 提示，保留真实的生命周期与修订，不改变队列滞后处理。[真实 UDS 回归](../tests/native_workspace_service.rs#L1436-L1490)覆盖两层回执和两层通知超限，同一连接可继续收取事件和读状态；[WebUI 对账用例](../plugins/webui/tests/frontend/events.test.mjs#L109)确认提示触发读窗而非重连。通用 Host 的超长 `id` 仍由 `DEF-CORE-07` 收尾。
 
 ### Wave 2：验证入口补齐
 

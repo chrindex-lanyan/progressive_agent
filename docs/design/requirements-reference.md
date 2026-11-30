@@ -965,7 +965,7 @@ Linux默认正式 Rust WebUI 是唯一预置 Web UI，采用配置口令/Token�
 - workspace.archive/restore 只管理当前身份，要求 workspace_id、operation_id、expected_revision、confirm=true。归档保留项目与历史、停止会话并撤销相关授权；恢复不启动旧运行，详细准入和幂等语义见[运行契约](../implementation/m1-contract.md#workspace-lifecycle)；
 - Linux schema 22 已提供[停机显式新建/选择身份](../implementation/m1-contract.md#workspace-identity)，同路径另建保留原归档身份并分配新 UUID，恢复校验活跃路径冲突；独立 Core 不支持在线切换；Linux 工作台切换走宿主接口，通用 workspace.upsert/export 仍未实现。KB merge 由独立 kb.merge.* 提供；KB-local kb.scope.archive 与工作区生命周期相互独立，恢复工作区不解除独立的 KB 归档。剩余范围见[todo](../implementation/todo.md)。
 
-**Linux Core 原生多工作区契约**（[启动](../development.md#workbench-run)）：Core 的本机受信 Unix socket 接收 NDJSON。外层 `workbench.request` 参数为 `{workspace_id?,request}`，返回内层 JSON-RPC 应答。无作用域只支持 `workbench.list`、`workbench.browse`、`workbench.add`、`workbench.open`；业务调用须明确提供已就绪的工作区 UUID。`workbench.subscribe {workspace_id}` 在同一连接订阅，产生带 `{workspace_id,event}` 的 `workbench.event`。WebUI 把浏览器的 `X-PA-Workspace` 和 `/ws?workspace_id=<UUID>` 转发给这一契约；不保存业务状态，不在找不到工作区或会话时回退。`session.create` 不接收 cwd。
+**Linux Core 原生多工作区契约**（[启动](../development.md#workbench-run)）：Core 的本机受信 Unix socket 接收 NDJSON。外层 `workbench.request` 参数为 `{workspace_id?,request}`，返回内层 JSON-RPC 应答。无作用域只支持 `workbench.list`、`workbench.browse`、`workbench.add`、`workbench.open`；业务调用须明确提供已就绪的工作区 UUID。`workbench.subscribe {workspace_id}` 在同一连接订阅，产生带 `{workspace_id,event}` 的 `workbench.event`。会话通知超过 1 MiB 时，原作用域内改发轻量 `session.state`，提示按现有 API 对账，不因单帧超限断开订阅；状态通知仍保留生命周期与修订号。WebUI 把浏览器的 `X-PA-Workspace` 和 `/ws?workspace_id=<UUID>` 转发给这一契约；不保存业务状态，不在找不到工作区或会话时回退。`session.create` 不接收 cwd。
 
 <a id="api-kb"></a>
 

@@ -1480,6 +1480,124 @@ async fn oversized_workbench_response_keeps_the_connection_usable() {
 }
 
 #[tokio::test]
+async fn oversized_worker_notification_becomes_a_session_hint() {
+    oversized_preview(true).await;
+}
+
+#[tokio::test]
+async fn oversized_socket_notification_becomes_a_session_hint() {
+    oversized_preview(false).await;
+}
+
+async fn oversized_preview(overflow_in_worker: bool) {
+    let id = Uuid::nil(); // All IDs in the preview serialize to the same length.
+    let empty = wire::notification(
+        "workbench.event",
+        json!(wire::CoreEvent {
+            client_ref: id,
+            event: wire::notification(
+                "model.preview",
+                json!({
+                    "session_id":id,"run_id":id,"step_id":id,"attempt_id":id,
+                    "preview":{"type":"preview","message":{"role":"assistant","content":""}}
+                })
+            ),
+        }),
+    );
+    // At the exact worker limit, replacing client_ref with workspace_id
+    // makes only the outer frame two bytes too long.
+    let content = "a"
+        .repeat(wire::MAX_FRAME_BYTES - empty.to_string().len() + usize::from(overflow_in_worker));
+    let (headers, reply) = chat_reply(json!({"role":"assistant","content":content}), "stop");
+    let (preview, finish) = reply.split_at(reply.find("\n\n").unwrap() + 2);
+    let (preview, finish) = (preview.to_owned(), finish.to_owned());
+    let release = Arc::new(Notify::new());
+    let finish_gate = release.clone();
+    let model = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let (preview, finish, finish_gate) =
+                (preview.clone(), finish.clone(), finish_gate.clone());
+            async move {
+                let body = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(preview)])
+                    .chain(futures_util::stream::once(async move {
+                        finish_gate.notified().await;
+                        Ok(finish)
+                    }));
+                (headers, axum::body::Body::from_stream(body))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, model).await.unwrap() });
+    let service = fixture.start().await;
+    let mut client = Client::connect(&service).await;
+    let scope = client
+        .success(None, "workbench.add", json!({"directory":fixture.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let session = create_session(&mut client, &scope, Uuid::new_v4()).await;
+    let mut observer = Client::connect(&service).await;
+    observer.subscribe(&scope).await;
+    client.success(Some(&scope), "session.submit", json!({
+        "session_id":session,"operation_id":Uuid::new_v4(),"text":"Send a long plain-text reply"
+    })).await;
+
+    // No final model response can trigger reconciliation until the preview's
+    // own hint has reached the subscriber.
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let line = observer
+                .output
+                .next()
+                .await
+                .expect("preview must not close the subscription")
+                .unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(frame["method"], "workbench.event");
+            assert_eq!(frame["params"]["workspace_id"], scope);
+            let event = &frame["params"]["event"];
+            if event["method"] == "session.state" && event["params"]["session_id"] == session {
+                assert_eq!(event["params"], json!({"session_id":session}));
+                break;
+            }
+            assert_ne!(event["method"], "model.preview");
+        }
+    })
+    .await
+    .expect("oversized preview must invalidate the session on the existing connection");
+    release.notify_one();
+    timeout(DEADLINE, async {
+        loop {
+            let frame = observer.next().await;
+            assert_eq!(frame["params"]["workspace_id"], scope);
+            let event = &frame["params"]["event"];
+            if event["params"]["event"]["type"] == "model.response" {
+                assert_eq!(event["method"], "session.event");
+                assert_eq!(event["params"]["session_id"], session);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the same subscription must receive the committed response event");
+    let state = observer
+        .success(
+            Some(&scope),
+            "session.state",
+            json!({"session_id":session,"window":true}),
+        )
+        .await;
+    assert_eq!(state["session"]["id"], session);
+    assert_eq!(state["window"]["rounds"], 1);
+    service.close().await;
+    server.abort();
+}
+
+#[tokio::test]
 async fn unsafe_socket_paths_are_not_removed_and_stale_owned_socket_is_reclaimed() {
     let fixture = Fixture::new("http://127.0.0.1:9");
     fs::create_dir(&fixture.state).unwrap();

@@ -1476,11 +1476,8 @@ pub async fn run(
 }
 
 type Output = mpsc::Sender<Vec<u8>>;
-fn encode(mut frame: Value) -> Option<Vec<u8>> {
-    let mut data = serde_json::to_vec(&frame).ok()?;
-    if data.len() > wire::MAX_FRAME_BYTES {
-        data = wire::response_too_large_line(frame.get_mut("id")?.take()).into_bytes();
-    }
+fn encode(frame: Value) -> Option<Vec<u8>> {
+    let mut data = crate::workbench_worker::output_line(frame)?.into_bytes();
     data.push(b'\n');
     Some(data)
 }

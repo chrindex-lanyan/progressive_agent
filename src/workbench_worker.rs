@@ -627,12 +627,33 @@ fn response(id: Value, result: Result<Value, RpcError>) -> Value {
     }
 }
 
-fn line(mut value: Value) -> Option<String> {
-    let line = value.to_string();
+/// Encode either Workbench hop after its routing envelope has been added.
+pub(crate) fn output_line(mut frame: Value) -> Option<String> {
+    let line = frame.to_string();
     if line.len() <= wire::MAX_FRAME_BYTES {
         return Some(line);
     }
-    Some(wire::response_too_large_line(value.get_mut("id")?.take()))
+    if let Some(id) = frame.get_mut("id") {
+        return Some(wire::response_too_large_line(id.take()));
+    }
+
+    // Retain the existing client/workspace route and ask the subscriber to
+    // reconcile. Only a real state notification can carry lifecycle evidence.
+    let event = frame.pointer_mut("/params/event")?;
+    let params = &event["params"];
+    let session_id = params["session_id"]
+        .as_str()
+        .or_else(|| params["session"]["id"].as_str())?;
+    let mut hint = json!({"session_id":session_id});
+    if event["method"] == "session.state"
+        && let Some(lifecycle) = params["metadata"]["lifecycle"].as_str()
+        && let Some(revision) = params["metadata"]["revision"].as_u64()
+    {
+        hint["metadata"] = json!({"lifecycle":lifecycle,"revision":revision});
+    }
+    *event = wire::notification("session.state", hint);
+    let line = frame.to_string();
+    (line.len() <= wire::MAX_FRAME_BYTES).then_some(line)
 }
 
 async fn serve(
@@ -666,7 +687,7 @@ async fn serve(
         while let Some(value) =
             tokio::select! { _ = writer_cancel.cancelled() => None, value = rx.recv() => value }
         {
-            let Some(line) = line(value) else {
+            let Some(line) = output_line(value) else {
                 continue;
             };
             if !matches!(timeout(WRITE_TIMEOUT, output.send(line)).await, Ok(Ok(()))) {
@@ -752,4 +773,41 @@ async fn serve(
     writer.abort();
     let _ = writer.await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_state_retains_lifecycle_and_client_route() {
+        let client_ref = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let event = wire::notification(
+            "session.state",
+            json!({"session":{"id":session_id}, "metadata":{
+                "lifecycle":"archived", "revision":3, "system_prompt":"x".repeat(wire::MAX_FRAME_BYTES)
+            }}),
+        );
+        let encoded = output_line(wire::notification(
+            "workbench.event",
+            json!(wire::CoreEvent { client_ref, event }),
+        ))
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&encoded).unwrap(),
+            wire::notification(
+                "workbench.event",
+                json!(wire::CoreEvent {
+                    client_ref,
+                    event: wire::notification(
+                        "session.state",
+                        json!({
+                            "session_id":session_id, "metadata":{"lifecycle":"archived", "revision":3}
+                        })
+                    ),
+                })
+            )
+        );
+    }
 }

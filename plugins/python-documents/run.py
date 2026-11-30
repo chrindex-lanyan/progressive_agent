@@ -398,7 +398,7 @@ def inspect_pdf(raw, params):
             if not (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0):
                 refuse('document_parse_failed')
             rotation = page.rotation
-            if type(rotation) is not int or rotation % 90 != 0:
+            if not isinstance(rotation, int) or isinstance(rotation, bool) or rotation % 90 != 0:
                 refuse('document_parse_failed')
             contents = page.get('/Contents')
             if contents is not None:
@@ -416,7 +416,7 @@ def inspect_pdf(raw, params):
                 if length > MAX_INPUT or content_bytes > MAX_PDF_CONTENT_BYTES:
                     refuse('document_page_stream_limit')
             units.append({'index': index + 1, 'kind': 'page', **text_item(page.extract_text()),
-                          'width': width, 'height': height, 'rotation': rotation})
+                          'width': width, 'height': height, 'rotation': int(rotation)})
         return len(reader.pages), units, {}
 
 

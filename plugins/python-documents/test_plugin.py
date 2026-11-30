@@ -120,13 +120,14 @@ class DocumentTests(unittest.TestCase):
             if not format['inspect']:
                 raise AssertionError('Install the pinned test environment explicitly before running format tests')
 
-    def inspect(self, fmt, **selection):
-        process, replies = call(params(fmt, self.samples[fmt], **selection))
+    def inspect(self, fmt, *, raw: bytes | None = None, **selection):
+        source = self.samples[fmt] if raw is None else raw
+        process, replies = call(params(fmt, source, **selection))
         self.assertEqual(process.returncode, 0, process.stderr)
         self.assertEqual(len(replies), 2)
         self.assertNotIn('error', replies[1], replies[1])
         result = replies[1]['result']
-        self.assertEqual(result['sha256'], hashlib.sha256(self.samples[fmt]).hexdigest())
+        self.assertEqual(result['sha256'], hashlib.sha256(source).hexdigest())
         self.assertEqual(result['limitations'], replies[0]['result']['formats'][fmt]['limitations'])
         self.assertTrue(result['untrusted']); self.assertFalse(result['writes'])
         return result
@@ -166,6 +167,17 @@ class DocumentTests(unittest.TestCase):
         self.assertEqual(page['units'][0]['width'], 300)
         self.assertEqual(page['units'][0]['height'], 400)
         self.assertIsNone(page['next_start'])
+
+    def test_pdf_rejects_rotation_outside_quarter_turns(self) -> None:
+        from pypdf import PdfWriter
+        from pypdf.generic import NameObject, NumberObject
+
+        writer = PdfWriter()
+        page = writer.add_blank_page(300, 400)
+        page[NameObject('/Rotate')] = NumberObject(45)
+        with io.BytesIO() as buffer:
+            writer.write(buffer)
+            self.refusal('pdf', buffer.getvalue(), 'document_parse_failed')
 
     def test_capabilities_distinguish_office_write_and_pdf_readiness(self):
         process, replies = call()
@@ -392,7 +404,8 @@ class DocumentTests(unittest.TestCase):
             {'op': 'rotate_pages', 'pages': [1], 'degrees': 180},
             {'op': 'rotate_pages', 'pages': [2], 'degrees': 270},
         ], source)
-        units = plugin.inspect(params('pdf', output), self.hello)['units']
+        units = self.inspect('pdf', raw=output)['units']
+        self.assertTrue(all(type(unit['rotation']) is int for unit in units))
         self.assertEqual([(unit['index'], unit['text'].strip(), unit['width'], unit['height'], unit['rotation'])
                           for unit in units],
                          [(1, 'Second PDF page', 420, 240, 90), (2, 'First PDF page', 300, 400, 270)])

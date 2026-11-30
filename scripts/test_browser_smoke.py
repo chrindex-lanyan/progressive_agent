@@ -399,7 +399,6 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
         for needle in [
             "message_wake_capable = 'team.message.wake' in caps_now",
-            "full wiring includes exact operator artifact capabilities",
             "&& document.documentElement.scrollWidth<=window.innerWidth+1);\n            })()",
             "settings-team-message-recipient",
             "operation_id is not the message id",
@@ -631,7 +630,6 @@ class BrowserCompletionSourceTests(unittest.TestCase):
             "fixture.count >= 6 and fixture.auto_body_verified",
             "fixture.count >= 8",
             "row.notice_input_id===row.id",
-            "full wiring includes exact operator artifact capabilities",
             "expected_requests = 16 if os.environ.get('PA_SMOKE_DEEP') == '1' else 14",
             "仅证明通知已保存并排队",
             "json.dumps('team.completion.wake' not in caps_now)",

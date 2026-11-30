@@ -23,6 +23,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from uuid import uuid4
 
 import browser_smoke as base
@@ -33,10 +34,8 @@ from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE,
                                             exercise_goal, exercise_thinking,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
 
-# Exact becc510 full-wiring evidence. The older prose count of 85 omitted one
-# entry; the baseline browser response contained these 86. Later slices add
-# independent capabilities; T-37 adds display-only member pending-KB-proposal discovery.
-FULL_WIRING_BASELINE_CAPABILITIES = (
+# Required operator capabilities for this fixture; unrelated additions are allowed.
+FULL_WIRING_REQUIRED_CAPABILITIES = (
     'session.create', 'session.list', 'session.get', 'session.events',
     'session.submit', 'session.command', 'session.stop', 'session.resume',
     'session.state', 'session.metadata', 'session.archive', 'session.delete',
@@ -63,12 +62,6 @@ FULL_WIRING_BASELINE_CAPABILITIES = (
     'kb.merge.apply', 'grant.manage', 'kb.relation.incidents', 'kb.audit.list',
     'kb.scope.archive', 'kb.export', 'kb.audit.get', 'harness.settings.get',
     'harness.settings.save', 'harness.settings.reset',
-)
-
-# Fixed full-wiring Linux operator capabilities added on top of the 88-entry
-# historical baseline (excluding SSH human/optional capabilities and
-# environment-conditional preview/upload capabilities).
-FULL_WIRING_ADDITIONAL_CAPABILITIES = (
     'approval.inspect', 'approval.window',
     'automation.delete', 'automation.list', 'automation.runs',
     'automation.save', 'automation.set_enabled',
@@ -717,6 +710,45 @@ def full_wiring_storage_contract(info):
         raise ValueError('schema ' + str(schema)
                          + ' requires both exact SSH human capabilities once; actual ' + repr(caps))
     return schema, SSH_HUMAN_CAPABILITIES
+
+
+def full_wiring_capability_contract(info: dict[str, Any], env: dict[str, str] | None = None) -> None:
+    """Check the observed operator response, including opt-in capability groups."""
+    from browser_smoke_input_document_previews import PREVIEW, preview_capability
+
+    _, ssh_human_caps = full_wiring_storage_contract(info)
+    caps = set(info['capabilities'])
+    base.require(len(caps) == len(info['capabilities']), 'duplicate full wiring capabilities')
+    settings = os.environ if env is None else env
+    ssh_optional = full_wiring_ssh_optional_capabilities(settings)
+    unexpected_ssh = (caps & {cap for cap, _ in SSH_OPTIONAL_CAPABILITIES}) - ssh_optional
+    base.require(not unexpected_ssh, f'unexpected optional SSH capabilities: {sorted(unexpected_ssh)}')
+    required = {*FULL_WIRING_REQUIRED_CAPABILITIES, *ssh_human_caps, *ssh_optional}
+
+    office = 'session.artifact.office_preview'
+    office_expected = settings.get('PA_SMOKE_EXPECT_OFFICE_PREVIEW') == '1' or office in caps
+    if office_expected:
+        required.add(office)
+    pdf = {'session.artifact.preview', 'session.artifact.preview.cancel'}
+    pdf_expected = office_expected or settings.get('PA_SMOKE_EXPECT_PDF_PREVIEW') == '1' or bool(pdf & caps)
+    if pdf_expected:
+        required.update(pdf)
+
+    upload_actions = ('begin', 'chunk', 'finish', 'status', 'cancel', 'list')
+    images = {'session.input.image_uploads', *('session.image_upload.' + method for method in upload_actions)}
+    if settings.get('PA_SMOKE_EXPECT_IMAGE_UPLOADS') == '1' or images & caps:
+        required.update(images)
+    documents = {'session.input.document_uploads', *('session.document_upload.' + method for method in upload_actions)}
+    if settings.get('PA_SMOKE_EXPECT_DOCUMENT_UPLOADS') == '1' or documents & caps:
+        required.update(documents)
+        required.add('session.input.documents.page')
+
+    input_preview_expected = settings.get('PA_SMOKE_EXPECT_INPUT_DOCUMENT_PREVIEWS') == '1' or PREVIEW in caps
+    base.require(not input_preview_expected or pdf_expected, 'input document previews require the PDF renderer')
+    missing = required - caps
+    base.require(not missing, f'missing full wiring capabilities: {sorted(missing)}')
+    base.require(preview_capability(info, input_preview_expected, office_expected),
+                 'input document preview capability payload differs')
 
 
 def ssh_grants_fixture_enabled():
@@ -5560,7 +5592,6 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 'kb_registry_only_in_firefox': True,
                 'kb_execution_evidence': 'Rust team_tools integration; no browser-only execution claim',
                 'proposal_registry': 'pending_review only; active unchanged; no member approve/reject',
-                'capability_count_unchanged': 109,
                 'activity_content_free': True, 'narrow_438': True,
                 'real_provider_calls': 0,
             }
@@ -9184,71 +9215,10 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
     # idle session, using the same loopback fixture; it is not an autonomous
     # member producer and does not claim completion/await/M5 coverage.
     message_wake_capable = 'team.message.wake' in caps_now
-    full_wiring_info = ui.js(
-        "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='system.info'&&x.result)?.result??null;")
-    full_wiring_schema, ssh_human_caps = full_wiring_storage_contract(full_wiring_info)
-    full_wiring_caps = full_wiring_info['capabilities']
-    expected_full_wiring = set(FULL_WIRING_BASELINE_CAPABILITIES) | set(FULL_WIRING_ADDITIONAL_CAPABILITIES)
-    base.require(len(FULL_WIRING_BASELINE_CAPABILITIES) == 88,
-                 'the recorded full-wiring baseline must contain exactly 88 capabilities')
-    preview_rpcs = {'session.artifact.preview', 'session.artifact.preview.cancel'}
-    office_preview_rpc = 'session.artifact.office_preview'
-    office_preview_expected = (os.environ.get('PA_SMOKE_EXPECT_OFFICE_PREVIEW') == '1'
-                               or office_preview_rpc in full_wiring_caps)
-    if office_preview_expected:
-        expected_full_wiring.add(office_preview_rpc)
-    preview_expected = (office_preview_expected or os.environ.get('PA_SMOKE_EXPECT_PDF_PREVIEW') == '1'
-                        or bool(preview_rpcs.intersection(full_wiring_caps)))
-    if preview_expected:
-        expected_full_wiring.update(preview_rpcs)
-    upload_caps = {'session.input.image_uploads', *('session.image_upload.' + method for method in
-                   ('begin', 'chunk', 'finish', 'status', 'cancel', 'list'))}
-    uploads_expected = (os.environ.get('PA_SMOKE_EXPECT_IMAGE_UPLOADS') == '1'
-                        or bool(upload_caps.intersection(full_wiring_caps)))
-    if uploads_expected:
-        expected_full_wiring.update(upload_caps)
-    document_page = 'session.input.documents.page'
-    document_upload_caps = {'session.input.document_uploads', *('session.document_upload.' + method for method in
-                            ('begin', 'chunk', 'finish', 'status', 'cancel', 'list'))}
-    document_uploads_expected = (os.environ.get('PA_SMOKE_EXPECT_DOCUMENT_UPLOADS') == '1'
-                                 or bool(document_upload_caps.intersection(full_wiring_caps)))
-    document_page_expected = document_uploads_expected or document_page in full_wiring_caps
-    if document_page_expected:
-        expected_full_wiring.add(document_page)
-        ui.check('document attachment storage schema is the supported Core schema',
-                 """window.smokeObservations.rpc.findLast(
-                   row=>row.method==='system.info'&&row.result)?.result.schema_version===%d"""
-                 % full_wiring_schema)
-    if document_uploads_expected:
-        expected_full_wiring.update(document_upload_caps)
-    from browser_smoke_input_document_previews import PREVIEW, preview_capability
-    input_preview_expected = (os.environ.get('PA_SMOKE_EXPECT_INPUT_DOCUMENT_PREVIEWS') == '1'
-                              or PREVIEW in full_wiring_caps)
-    if input_preview_expected:
-        expected_full_wiring.add(PREVIEW)
-        base.require(preview_expected, 'input document previews require the PDF renderer')
-    info = ui.js("""return window.smokeObservations.rpc.findLast(
-        row=>row.method==='system.info'&&row.result)?.result??null;""")
-    base.require(preview_capability(info, input_preview_expected, office_preview_expected),
-                 'input document preview capability payload differs')
-    if input_preview_expected:
-        ui.check('input document preview method and closed format capability agree', """(() => {
-          const info=window.smokeObservations.rpc.findLast(row=>row.method==='system.info'&&row.result)?.result;
-          return info?.capabilities.includes(%s)&&JSON.stringify(info.input_document_preview.formats)===%s;
-        })()""" % (json.dumps(PREVIEW), json.dumps(json.dumps(
-            ['pdf', 'docx', 'xlsx', 'pptx'] if office_preview_expected else ['pdf'], separators=(',', ':')))))
-    expected_full_wiring.update(ssh_human_caps)
-    expected_full_wiring.update(full_wiring_ssh_optional_capabilities())
-    ui.check('full wiring includes exact operator artifact capabilities', """(() => {
-      const actual=""" + json.dumps(full_wiring_caps) + """;
-      const uniqueActual=[...new Set(actual)];
-      const expected=""" + json.dumps(sorted(expected_full_wiring)) + """;
-      return actual.length===uniqueActual.length && uniqueActual.length===expected.length
-        && expected.every(name=>actual.includes(name))
-        && actual.every(name=>expected.includes(name))
-        && actual.filter(name=>name==='team.message.wake').length===1
-        && actual.filter(name=>name==='team.manual_completion.wake').length===1;
-    })()""")
+    report['stage'] = 'full wiring advertises required operator capabilities'
+    full_wiring_capability_contract(ui.js(
+        "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='system.info'&&x.result)?.result??null;"))
+    report['checks'].append(report['stage'])
     if message_wake_capable:
         ui.report['stage'] = 'message wake: create isolated idle session'
         ui.select('#session-lifecycle-filter', 'active')

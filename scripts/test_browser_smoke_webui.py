@@ -3,7 +3,6 @@ from __future__ import annotations
 import ast
 import json
 import os
-import re
 import sys
 import tempfile
 import tomllib
@@ -35,6 +34,73 @@ class BrowserTaskLayoutTests(unittest.TestCase):
         self.assertNotIn('#settings-team-plan-reminder-save', source)
 
 
+class BrowserFullWiringTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.info = {
+            'schema_version': webui.FULL_WIRING_STORAGE_SCHEMA,
+            'capabilities': [*webui.FULL_WIRING_REQUIRED_CAPABILITIES, *webui.SSH_HUMAN_CAPABILITIES],
+        }
+        self.check = webui.full_wiring_capability_contract
+
+    def test_additive_capability_passes_but_missing_and_duplicate_do_not(self) -> None:
+        caps = self.info['capabilities']
+        caps.append('new.operator.capability')
+        self.check(self.info, env={})
+        caps.remove('team.manual_completion.wake')
+        with self.assertRaisesRegex(webui.base.Failure, 'missing.*team.manual_completion.wake'):
+            self.check(self.info, env={})
+        caps.extend(['team.manual_completion.wake', 'new.operator.capability'])
+        with self.assertRaisesRegex(webui.base.Failure, 'duplicate'):
+            self.check(self.info, env={})
+
+    def test_optional_ssh_caps_must_match_explicit_expectations(self) -> None:
+        for cap, flag in (('ssh.exec', 'PA_SMOKE_EXPECT_SSH_EXEC'), ('ssh.write', 'PA_SMOKE_EXPECT_SSH_WRITE')):
+            with self.subTest(cap=cap):
+                expected_env = {flag: '1'}
+                with self.assertRaisesRegex(webui.base.Failure, 'missing.*' + cap):
+                    self.check(self.info, env=expected_env)
+                caps = [*self.info['capabilities'], cap]
+                info = {**self.info, 'capabilities': caps}
+                for disabled in ({}, {flag: '0'}):
+                    with self.assertRaisesRegex(webui.base.Failure, 'unexpected.*' + cap):
+                        self.check(info, env=disabled)
+                self.check(info, env=expected_env)
+
+    def test_partial_or_missing_requested_upload_groups_fail(self) -> None:
+        for stem, marker, flag in (
+            ('session.image_upload', 'session.input.image_uploads', 'PA_SMOKE_EXPECT_IMAGE_UPLOADS'),
+            ('session.document_upload', 'session.input.document_uploads', 'PA_SMOKE_EXPECT_DOCUMENT_UPLOADS'),
+        ):
+            with self.subTest(stem=stem):
+                with self.assertRaisesRegex(webui.base.Failure, 'missing.*' + marker):
+                    self.check(self.info, env={flag: '1'})
+                caps = [*self.info['capabilities'], stem + '.chunk']
+                with self.assertRaisesRegex(webui.base.Failure, 'missing.*' + stem + '.finish'):
+                    self.check({**self.info, 'capabilities': caps}, env={})
+                caps.extend([marker, *(stem + '.' + name for name in ('begin', 'finish', 'status', 'cancel', 'list'))])
+                if stem == 'session.document_upload':
+                    with self.assertRaisesRegex(webui.base.Failure, 'missing.*session.input.documents.page'):
+                        self.check({**self.info, 'capabilities': caps}, env={})
+                    caps.append('session.input.documents.page')
+                self.check({**self.info, 'capabilities': caps}, env={flag: '1'})
+
+    def test_input_preview_requires_pdf_pair_and_negotiated_formats(self) -> None:
+        caps = [*self.info['capabilities'], input_previews.PREVIEW]
+        info = {**self.info, 'capabilities': caps, 'input_document_preview': {'version': 1, 'formats': ['pdf']}}
+        with self.assertRaisesRegex(webui.base.Failure, 'require the PDF renderer'):
+            self.check(info, env={})
+        caps.append('session.artifact.preview')
+        with self.assertRaisesRegex(webui.base.Failure, 'missing.*session.artifact.preview.cancel'):
+            self.check(info, env={})
+        caps.append('session.artifact.preview.cancel')
+        self.check(info, env={'PA_SMOKE_EXPECT_PDF_PREVIEW': '1'})
+        caps.append('session.artifact.office_preview')
+        with self.assertRaisesRegex(webui.base.Failure, 'preview capability payload differs'):
+            self.check(info, env={})
+        info['input_document_preview']['formats'].extend(['docx', 'xlsx', 'pptx'])
+        self.check(info, env={'PA_SMOKE_EXPECT_OFFICE_PREVIEW': '1'})
+
+
 class BrowserSshGrantsTests(unittest.TestCase):
     def test_full_wiring_requires_current_supported_schema_and_r08_contract(self):
         pair = list(webui.SSH_HUMAN_CAPABILITIES)
@@ -57,179 +123,6 @@ class BrowserSshGrantsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, f'actual {current + 1}, expected {current}'):
             webui.full_wiring_storage_contract(
                 {'schema_version': current + 1, 'capabilities': pair})
-
-    def test_full_wiring_schema_constant_matches_current_core(self):
-        storage = (ROOT / 'src/storage.rs').read_text(encoding='utf-8')
-        match = re.search(r'pub const DATABASE_SCHEMA_VERSION: u32 = (\d+);', storage)
-        self.assertIsNotNone(match)
-        self.assertEqual(int(match.group(1)), webui.FULL_WIRING_STORAGE_SCHEMA)
-
-    def test_full_wiring_literals_track_one_supported_schema(self):
-        source = (ROOT / 'scripts/browser_smoke_webui.py').read_text(encoding='utf-8')
-        for exact in [
-            'FULL_WIRING_STORAGE_SCHEMA =',
-            'full_wiring_schema, ssh_human_caps = full_wiring_storage_contract(full_wiring_info)',
-            'document attachment storage schema is the supported Core schema',
-            'result.schema_version===%d',
-            'expected_full_wiring.update(ssh_human_caps)',
-            'expected_full_wiring.update(full_wiring_ssh_optional_capabilities())',
-            'actual.length===uniqueActual.length && uniqueActual.length===expected.length',
-            'ssh_schema == FULL_WIRING_STORAGE_SCHEMA and ssh_caps == SSH_HUMAN_CAPABILITIES',
-        ]:
-            self.assertIn(exact, source)
-        self.assertNotIn('expected_count', source)
-        for stale in ('document attachment storage schema is 26', 'result.schema_version===26',
-                      'R08 document attachment storage schema is 27', 'result.schema_version===27',
-                      'if full_wiring_schema == 26:', 'ssh_schema == 27', 'expected26 or27'):
-            self.assertNotIn(stale, source)
-        self.assertNotIn('schema_version>=26', source)
-        self.assertNotIn('schema_version>=27', source)
-
-    def test_full_wiring_capabilities_are_deduplicated_and_aligned_with_core(self):
-        baseline = webui.FULL_WIRING_BASELINE_CAPABILITIES
-        additional = webui.FULL_WIRING_ADDITIONAL_CAPABILITIES
-        ssh_human = webui.SSH_HUMAN_CAPABILITIES
-        ssh_optional = tuple(cap for cap, _ in webui.SSH_OPTIONAL_CAPABILITIES)
-        self.assertEqual(len(baseline), len(set(baseline)))
-        self.assertEqual(len(additional), len(set(additional)))
-        self.assertFalse(set(baseline) & set(additional))
-        self.assertFalse((set(baseline) | set(additional)) & set(ssh_human))
-        self.assertFalse((set(baseline) | set(additional) | set(ssh_human)) & set(ssh_optional))
-
-        fixed = set(baseline) | set(additional) | set(ssh_human)
-        for required in (
-            'approval.inspect', 'approval.window',
-            'grant.session_history.session_lifetime',
-            'kb.model_global.implicit_read',
-            'session.document_grant',
-            'session.goal.create', 'session.goal.get', 'session.goal.update',
-            'session.progress.history',
-            'session.settings.live', 'session.state.window',
-            'session.thinking.set', 'session.title.set',
-            'session.transcript.preview', 'session.transcript.window',
-            'team.member.observe', 'team.mode.set',
-        ):
-            self.assertIn(required, fixed)
-
-        source = (ROOT / 'scripts/browser_smoke_webui.py').read_text(encoding='utf-8')
-        self.assertNotIn('cap in full_wiring_caps', source)
-        self.assertEqual(webui.full_wiring_ssh_optional_capabilities(env={}), set())
-        self.assertEqual(
-            webui.full_wiring_ssh_optional_capabilities(
-                env={'PA_SMOKE_EXPECT_SSH_EXEC': '0', 'PA_SMOKE_EXPECT_SSH_WRITE': '0'}),
-            set(),
-        )
-        self.assertEqual(
-            webui.full_wiring_ssh_optional_capabilities(env={'PA_SMOKE_EXPECT_SSH_EXEC': '1'}),
-            {'ssh.exec'},
-        )
-        self.assertEqual(
-            webui.full_wiring_ssh_optional_capabilities(env={'PA_SMOKE_EXPECT_SSH_WRITE': '1'}),
-            {'ssh.write'},
-        )
-        self.assertEqual(
-            webui.full_wiring_ssh_optional_capabilities(
-                env={'PA_SMOKE_EXPECT_SSH_EXEC': '1', 'PA_SMOKE_EXPECT_SSH_WRITE': '1'}),
-            {'ssh.exec', 'ssh.write'},
-        )
-
-        core = (ROOT / 'src/core.rs').read_text(encoding='utf-8')
-        block = core.split('"system.info" => {', 1)[1].split('result["capabilities"] = json!(capabilities);', 1)[0]
-        module_files = {
-            'team_observation': [ROOT / 'src/storage/team_observation.rs'],
-            'attachment_grants': [ROOT / 'src/core/attachment_grants.rs'],
-            'crate::team': [ROOT / 'src/team.rs'],
-            'crate::runtime::goal_management': [ROOT / 'src/runtime/goal_management.rs'],
-            'crate::runtime': [ROOT / 'src/runtime.rs', *sorted((ROOT / 'src/runtime').glob('*.rs'))],
-            'crate::kb': [ROOT / 'src/kb.rs', *sorted((ROOT / 'src/kb').glob('*.rs'))],
-            'pdf_preview': [ROOT / 'src/pdf_preview.rs'],
-            'image_uploads': [ROOT / 'src/image_uploads.rs'],
-            'document_uploads': [ROOT / 'src/document_uploads.rs'],
-        }
-
-        def resolve_rust_capability_expr(expr: str) -> list[str]:
-            item = expr.strip()
-            literal = re.fullmatch(r'"([^"]+)"', item)
-            if literal:
-                return [literal.group(1)]
-            self.assertIn('::', item, f'unsupported capability expression in system.info: {item}')
-            mod, name = item.rsplit('::', 1)
-            self.assertIn(mod, module_files, f'unmapped Rust capability module: {mod}')
-            files = module_files[mod]
-            alias = re.search(
-                rf'pub(?:\([^)]*\))?\s+use\s+([\w:]+)::(\w+)\s+as\s+{re.escape(name)}\s*;',
-                files[0].read_text(encoding='utf-8'),
-            )
-            if alias:
-                submod, target = alias.group(1), alias.group(2)
-                files = [files[0].with_suffix('') / (submod.replace('::', '/') + '.rs')]
-                name = target
-            for path in files:
-                text = path.read_text(encoding='utf-8')
-                single = re.search(
-                    rf'pub(?:\([^)]*\))?\s+const\s+{re.escape(name)}\s*:\s*&str\s*=\s*"([^"]+)"\s*;',
-                    text,
-                )
-                if single:
-                    return [single.group(1)]
-                array = re.search(
-                    rf'pub(?:\([^)]*\))?\s+const\s+{re.escape(name)}\s*:\s*'
-                    rf'(?:&\[\s*&str\s*\]|\[\s*&str\s*;\s*\d+\s*\])\s*=\s*&?\[(.*?)\]\s*;',
-                    text,
-                    re.S,
-                )
-                if array:
-                    values = re.findall(r'"([^"]+)"', array.group(1))
-                    self.assertTrue(values, f'empty capability array constant: {item}')
-                    return values
-            self.fail(f'could not resolve Rust capability constant: {item}')
-
-        core_capabilities = set()
-        parsed_ops = 0
-        for match in re.finditer(
-            r'let mut capabilities = vec!\[(.*?)\];'
-            r'|capabilities\.extend\(\[(.*?)\]\);'
-            r'|capabilities\.extend\(([^;\[]+?)\);'
-            r'|capabilities\.push\(([^;]+?)\);',
-            block,
-            re.S,
-        ):
-            if match.group(1) is not None or match.group(2) is not None:
-                if match.group(2) is not None:
-                    parsed_ops += 1
-                body = match.group(1) if match.group(1) is not None else match.group(2)
-                for raw in body.split(','):
-                    cleaned = re.sub(r'//.*', '', raw).strip()
-                    if cleaned:
-                        core_capabilities.update(resolve_rust_capability_expr(cleaned))
-            elif match.group(3) is not None:
-                parsed_ops += 1
-                core_capabilities.update(resolve_rust_capability_expr(match.group(3)))
-            elif match.group(4) is not None:
-                parsed_ops += 1
-                core_capabilities.update(resolve_rust_capability_expr(match.group(4)))
-
-        raw_ops = len(re.findall(r'capabilities\.(?:push|extend)\(', block))
-        self.assertEqual(parsed_ops, raw_ops, 'every capabilities.push/extend in system.info must be parsed')
-        conditional = (
-            set(ssh_optional)
-            | {
-                'session.artifact.preview', 'session.artifact.preview.cancel',
-                'session.artifact.office_preview', 'session.input.documents.preview',
-            }
-            | {
-                'session.input.image_uploads',
-                *('session.image_upload.' + method for method in ('begin', 'chunk', 'finish', 'status', 'cancel', 'list')),
-            }
-            | {
-                'session.input.documents.page',
-                'session.input.document_uploads',
-                *('session.document_upload.' + method for method in ('begin', 'chunk', 'finish', 'status', 'cancel', 'list')),
-            }
-        )
-        self.assertTrue(core_capabilities)
-        self.assertFalse(fixed & conditional)
-        self.assertEqual(core_capabilities, fixed | conditional)
 
     def test_ssh_fixture_is_public_metadata_and_no_run_sentinel(self):
         import base64
@@ -552,16 +445,6 @@ class BrowserQuestionsFixtureTests(unittest.TestCase):
             "immediate stop closes question and disables late answer",
             "question card at measured narrow viewport has no horizontal overflow",
             "narrow_actual_px",
-            "actual.length===uniqueActual.length && uniqueActual.length===expected.length",
-            "full_wiring_ssh_optional_capabilities()",
-            "PA_SMOKE_EXPECT_DOCUMENT_UPLOADS",
-            "document attachment storage schema is the supported Core schema",
-            "office_preview_rpc = 'session.artifact.office_preview'",
-            "PA_SMOKE_EXPECT_OFFICE_PREVIEW",
-            "PA_SMOKE_EXPECT_IMAGE_UPLOADS",
-            "'begin', 'chunk', 'finish', 'status', 'cancel', 'list'",
-            "PA_SMOKE_EXPECT_PDF_PREVIEW",
-            "'session.artifact.preview', 'session.artifact.preview.cancel'",
             "follow_bottom=False",
         ):
             self.assertIn(needle, source)

@@ -42,6 +42,13 @@ enum Notice {
 }
 
 fn fake_core(listener: UnixListener) -> (mpsc::UnboundedReceiver<Notice>, JoinHandle<()>) {
+    fake_core_with_backlog(listener, 0)
+}
+
+fn fake_core_with_backlog(
+    listener: UnixListener,
+    backlog: usize,
+) -> (mpsc::UnboundedReceiver<Notice>, JoinHandle<()>) {
     let (events, notices) = mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
         let mut serial = 0;
@@ -52,7 +59,7 @@ fn fake_core(listener: UnixListener) -> (mpsc::UnboundedReceiver<Notice>, JoinHa
                     let (stream, _) = connected.unwrap();
                     serial += 1;
                     events.send(Notice::Connected(serial)).unwrap();
-                    clients.spawn(fake_client(stream, serial, events.clone()));
+                    clients.spawn(fake_client(stream, serial, events.clone(), backlog));
                 }
                 result = clients.join_next(), if !clients.is_empty() => { result.unwrap().unwrap(); }
             }
@@ -61,7 +68,12 @@ fn fake_core(listener: UnixListener) -> (mpsc::UnboundedReceiver<Notice>, JoinHa
     (notices, task)
 }
 
-async fn fake_client(stream: UnixStream, serial: usize, events: mpsc::UnboundedSender<Notice>) {
+async fn fake_client(
+    stream: UnixStream,
+    serial: usize,
+    events: mpsc::UnboundedSender<Notice>,
+    backlog: usize,
+) {
     let (reader, mut writer) = stream.into_split();
     let mut frames = BufReader::new(reader).lines();
     let mut held = Vec::new();
@@ -74,6 +86,20 @@ async fn fake_client(stream: UnixStream, serial: usize, events: mpsc::UnboundedS
             "workbench.subscribe" => {
                 assert_eq!(params.as_object().unwrap().len(), 1);
                 assert!(workspace.is_some_and(|id| id == A || id == B));
+                // The receiver exists, but the browser upgrade still awaits this reply.
+                for seq in 0..backlog {
+                    write_frame(
+                        &mut writer,
+                        wire::notification(
+                            "workbench.event",
+                            json!({
+                                "workspace_id":params["workspace_id"],
+                                "event":wire::notification("fixture.backlog", json!({"seq":seq})),
+                            }),
+                        ),
+                    )
+                    .await;
+                }
                 wire::success(outer["id"].clone(), json!({}))
             }
             "workbench.request" => {
@@ -667,6 +693,43 @@ async fn websocket_concurrency_rejects_only_excess_requests() {
     );
     stop(&mut gui).await;
     // Neither excess frame was forwarded: the next fixture notice is closure.
+    notice(&mut events, Notice::Closed(1)).await;
+    core.abort();
+    let _ = core.await;
+}
+
+#[tokio::test]
+async fn websocket_lag_notifies_then_delivers_the_retained_window() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut events, core) = fake_core_with_backlog(bind(temp.path()), 257);
+    let (mut gui, url) = attach(&temp.path().join("workspaces.sock")).await;
+    let browser = browser();
+    let cookie = login(&browser, &url).await;
+    let mut socket = tokio::time::timeout(DEADLINE, ws(&url, &cookie, A))
+        .await
+        .unwrap();
+    notice(&mut events, Notice::Connected(1)).await;
+
+    tokio::time::timeout(DEADLINE, async {
+        assert_eq!(
+            ws_notice(&mut socket).await,
+            wire::notification("events.lagged", json!({"skipped":1}))
+        );
+        for seq in 1..=256 {
+            assert_eq!(
+                ws_notice(&mut socket).await,
+                wire::notification("fixture.backlog", json!({"seq":seq}))
+            );
+        }
+        ws_send(&mut socket, 1, wire::request(1, "fixture.read", json!({}))).await;
+        assert_eq!(
+            ws_notice(&mut socket).await,
+            wire::success(json!(1), json!({"client":1,"scope":A}))
+        );
+    })
+    .await
+    .unwrap();
+    stop(&mut gui).await;
     notice(&mut events, Notice::Closed(1)).await;
     core.abort();
     let _ = core.await;

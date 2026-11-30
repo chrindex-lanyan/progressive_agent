@@ -106,6 +106,23 @@ test('lossy notification does not advance durable cursor and a gap triggers reco
   f.sockets[0].onmessage({data:JSON.stringify({method:'session.event',params:{session_id:'a',event:{seq:'9'}}})});
   assert.equal(f.state.eventCursor,'0');assert.equal(f.state.events.size,0);await f.flush();assert.equal(f.state.eventCursor,'9');f.controller.stop();
 });
+test('an explicit event gap reconciles the current scope without reconnecting or advancing its cursor',async t=>{
+  let grantReads=0;const f=fixture(null,{reconcileGrants:async()=>{grantReads++;}});t.after(()=>f.controller.stop());
+  f.state.workbench=true;f.state.workspaceId='workspace-a';
+  f.controller.start();const socket=f.sockets[0];socket.onopen();await f.flush();
+  const epoch=f.state.connectionEpoch;
+  f.calls.length=0;f.setSeq(9);
+  const gap={data:JSON.stringify({jsonrpc:'2.0',method:'events.lagged',params:{skipped:2}})};
+  socket.onmessage(gap);socket.onmessage(gap);
+  assert.equal(f.state.eventCursor,'0');assert.deepEqual(f.calls,[]);assert.equal(f.timeouts.size,1);
+  await f.flush();
+  assert.deepEqual(f.calls.filter(call=>call.method==='session.events').map(call=>call.params),[{session_id:'a',after_seq:'0',limit:100}]);
+  assert.ok(f.calls.some(call=>call.method==='session.state'));
+  assert.ok(f.calls.some(call=>call.method==='session.transcript'));
+  assert.equal(grantReads,2);assert.equal(f.state.eventCursor,'9');assert.ok(f.state.events.has('e9'));
+  assert.equal(f.state.workspaceId,'workspace-a');assert.equal(f.state.connectionEpoch,epoch);assert.equal(f.sockets.length,1);
+  assert.deepEqual(f.connection,['连接中','已连接']);assert.deepEqual(f.errors,[]);
+});
 test('lightweight session hints refresh the selected read window without reconnecting',async t=>{
   const f=fixture();t.after(()=>f.controller.stop());f.state.capabilities.add('session.state.window');
   f.controller.start();const socket=f.sockets[0];socket.onopen();await f.flush();

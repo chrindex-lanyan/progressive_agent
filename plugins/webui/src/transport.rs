@@ -50,7 +50,7 @@ const TOKEN_LIMIT: usize = 4096;
 /// characters (the generated default is 32 hex digits = 128 bits).
 const TOKEN_MIN_CHARS: usize = 32;
 const QUEUE_LIMIT: usize = 128;
-const EVENT_LIMIT: usize = 64;
+const EVENT_LIMIT: usize = 256;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 // Core may wait 30s for a job or for cancellation to reap its process. Keep
 // the bridge open long enough to return that bounded result to the operator.
@@ -1054,13 +1054,14 @@ async fn websocket_scoped<Touch, Dispatch, Reply>(
         let outgoing = tokio::select! {
             _ = context.stop.cancelled() => break,
             _ = context.closed.cancelled() => break,
-            event = events.recv() => match event {
-                Ok(event) => Some(Message::Text(event.to_string().into())),
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    eprintln!("webui: slow websocket event consumer disconnected");
-                    break;
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
+            event = events.recv() => {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) =>
+                        wire::notification("events.lagged", json!({"skipped":skipped})),
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                Some(Message::Text(event.to_string().into()))
             },
             result = pending.next(), if !pending.is_empty() => result.and_then(rpc_reply),
             message = input.next() => match message {

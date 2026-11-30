@@ -367,6 +367,8 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     ws.onmessage=event=>{
       if(socket!==ws||!state.authenticated)return;
       let frame;try{frame=JSON.parse(event.data);}catch{return;}
+      // A gap is an invalidation hint, not cursor progress or a disconnect.
+      if(frame.method==='events.lagged'){schedule();return;}
       const p=frame.params??{};
       if(frame.method==='grant.revoked') {onGrantRevoked(p);return;}
       if(frame.method==='workspace.changed') {onWorkspaceChanged(p);onChange();schedule();return;}

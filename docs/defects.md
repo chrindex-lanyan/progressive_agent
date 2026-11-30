@@ -165,4 +165,4 @@
 
 ### Wave 2：验证入口补齐
 
-- **`DEF-GATE-07`（P2）**：`unit` 现覆盖 WebUI 静态渲染和零额外依赖的 DeepSeek 插件单测。文档与 Office 插件使用独立的 `optional-docs` / `optional-office` 档。已验证调度规则及缺少前置条件时的失败行为；文档套件需补齐 Python 依赖后再跑，Office **待测**（需 LibreOffice 捆绑包和测试夹具）。见[分层验证命令](development.md#checks)。
+- **`DEF-GATE-07`（P2）**：`unit` 现覆盖 WebUI 静态渲染和零额外依赖的 DeepSeek 插件单测。文档与 Office 插件使用独立的 `optional-docs` / `optional-office` 档。已验证调度规则及缺少前置条件时的失败行为；`optional-docs` 已在 Linux x86_64 / Python 3.13.5 的锁定依赖环境通过 50 项单测，[Core 沙箱内的 PDF 选页、旋转与回读](../tests/unit/tools/documents.rs#L862-L953)也已通过。Office **待测**（需 LibreOffice 捆绑包和测试夹具）。见[分层验证命令](development.md#checks)。

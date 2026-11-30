@@ -7,11 +7,11 @@
 | 域 | P0（门禁/阻断） | P1（高优功能/数据/挂死） | P2（中优缺陷/性能/体验） | P3（有效清理项） | 剩余合计 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| 2. Core、存储与 Workbench | 0 | 0 | 2 | 1 组（6 项） | 3 |
+| 2. Core、存储与 Workbench | 0 | 0 | 2 | 1 组（5 项） | 3 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 6 | 1 组（8 项） | 7 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 1 | 1 组（5 项） | 2 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 9 | 1 组（9 项） | 10 |
-| **合计** | **0** | **0** | **18** | **5 组（29 项）** | **23** |
+| **合计** | **0** | **0** | **18** | **5 组（28 项）** | **23** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -36,8 +36,8 @@
 - **位置**：[src/exports.rs:320-385,1151-1190](../src/exports.rs#L1151-L1190)、[src/bundle.rs:2932-2991](../src/bundle.rs#L2932-L2991)
 - **修复方案（`M`）**：合并单次扫描、资产移出 `Storage` 锁读、`CacheFs::read` 校验 `identity + len` 后直接 `seek` 读目标页。
 
-#### `[P3] DEF-CORE-07` 有效清理项（6 项）
-- **`Quick Fix`**（3 项）：[src/host.rs:907-916](../src/host.rs#L907-L916) `-32041` 回退帧 `id` 超长降 `null`；[src/storage/session_retention.rs:109](../src/storage/session_retention.rs#L109) & [session_retirement.rs:667](../src/storage/session_retirement.rs#L667) 文案改 `{DATABASE_SCHEMA_VERSION}`；[src/storage/journal.rs:191-206](../src/storage/journal.rs#L191-L206) `RecentEvents::remember` 去重扣减原 `self.bytes`。
+#### `[P3] DEF-CORE-07` 有效清理项（5 项）
+- **`Quick Fix`**（2 项）：[src/storage/session_retention.rs:109](../src/storage/session_retention.rs#L109) & [session_retirement.rs:667](../src/storage/session_retirement.rs#L667) 文案改 `{DATABASE_SCHEMA_VERSION}`；[src/storage/journal.rs:191-206](../src/storage/journal.rs#L191-L206) `RecentEvents::remember` 去重扣减原 `self.bytes`。
 - **`Defer`**（3 项）：`transcript_event` 单条缓存切卡重扫；`session.metadata`/`session.list` 补 `archived_at`/`retention` 与 `src/workspaces*.rs` `Mutex::lock().unwrap()`；`ingress.settings.save/reset` 冲突补 `current_revision_token`。
 
 ---
@@ -155,9 +155,11 @@
 
 - **`DEF-CORE-02`（P2）**：停止／恢复、生命周期、会话设置、工具核验与自动化结果复用现有状态窗口，含状态的通知同样不带完整输入或运行历史。保留旧 `session.state` 查询及各操作回执字段。[真实 Workbench worker 回归](../tests/native_workspace_service.rs#L1467)用 12 条共 1,152 KiB 的合法排队输入复现旧停止回执 `-32041`，修复后停止、订阅和归档回读均通过，未开启模型运行。
 
-- **`DEF-CORE-04`（P2）**：两层 Workbench [共用输出编码](../src/workbench_worker.rs#L630)，超过 1 MiB 的回执返回 `-32041`，仅当错误帧装不下原 `id` 时降为 `null`。超限会话通知在原客户端及工作区路由上换成已有的轻量 `session.state` 提示，保留真实的生命周期与修订，不改变队列滞后处理。真实 UDS 回归覆盖[两层回执](../tests/native_workspace_service.rs#L1549)和[两层通知](../tests/native_workspace_service.rs#L1596-L1605)超限，同一连接可继续收取事件和读状态；[WebUI 对账用例](../plugins/webui/tests/frontend/events.test.mjs#L109)确认提示触发读窗而非重连。通用 Host 的超长 `id` 仍由 `DEF-CORE-07` 收尾。
+- **`DEF-CORE-04`（P2）**：两层 Workbench [共用输出编码](../src/workbench_worker.rs#L630)，超过 1 MiB 的回执返回 `-32041`，仅当错误帧装不下原 `id` 时降为 `null`。超限会话通知在原客户端及工作区路由上换成已有的轻量 `session.state` 提示，保留真实的生命周期与修订，不改变队列滞后处理。真实 UDS 回归覆盖[两层回执](../tests/native_workspace_service.rs#L1549)和[两层通知](../tests/native_workspace_service.rs#L1596-L1605)超限，同一连接可继续收取事件和读状态；[WebUI 对账用例](../plugins/webui/tests/frontend/events.test.mjs#L109)确认提示触发读窗而非重连。
 
 - **`DEF-CORE-05`（P2）**：`workbench.sessions.page` 冷读的[分页上界与页面](../src/storage/session_search.rs#L99-L144)使用同一已提交条件；[真实 UDS 回归](../tests/native_workspace_service.rs#L1102-L1125)确认首屏后提交的末尾会话只在重查时可见。首次读快照仅将 `SQLITE_READONLY_RECOVERY` 转为既有的打开提示；[WAL 回归](../tests/native_workspace_service.rs#L1181)确认冷读不会启动 worker 或改写 WAL，正常打开后可读回会话和已提交数据。[侧文件检查](../src/storage/open.rs#L1351-L1358)不再重复读取元数据，保留普通文件、单链接和私有权限检查；[冷读回归](../tests/unit/storage/tests.rs#L3373-L3441)覆盖写端正常关闭移除侧文件、拒绝目录及多链接文件。
+
+- **`DEF-CORE-07`（P3，通用 Host 回退）**：[通用 Host 写出](../src/host.rs#L885-L906)复用 `DEF-CORE-04` 的[协议回退编码](../crates/plugin-protocol/src/lib.rs#L115-L132)。超限回执返回 `-32041`；仅当错误帧放不下原 `id` 时置为 `null`。[内存管道回归](../tests/unit/host.rs#L902)确认错误帧可在原有上限下解码、超限通知照旧跳过，下一条正常回执仍可读。
 
 ### Wave 2：验证入口补齐
 

@@ -882,6 +882,29 @@ fn client_event_frame(core: &Core, instance: Uuid, event: wire::CoreEvent) -> Op
         .then(|| wire::notification("core.event", json!(event)))
 }
 
+async fn write_plugin_frames(
+    mut output: Output,
+    mut rx: mpsc::Receiver<Value>,
+    connection: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = connection.cancelled() => break,
+            value = rx.recv() => {
+                let Some(mut value) = value else { break; };
+                let mut line = value.to_string();
+                if line.len() > wire::MAX_FRAME_BYTES {
+                    let Some(id) = value.get_mut("id") else { continue; };
+                    line = wire::response_too_large_line(id.take());
+                }
+                if timeout(Duration::from_secs(5), output.send(line)).await.map_or(true, |r| r.is_err()) {
+                    connection.cancel(); break;
+                }
+            }
+        }
+    }
+}
+
 async fn serve(
     mut plugin: Running,
     config: &Config,
@@ -895,29 +918,8 @@ async fn serve(
     // A cancelled supervisor must close its transport even if dispatches
     // still hold queue senders. Don't leave the detached writer at recv().
     let _disconnect_on_drop = disconnected.clone().drop_guard();
-    let (tx, mut rx) = mpsc::channel::<Value>(128);
-    let connection = disconnected.clone();
-    let mut output = plugin.output;
-    let writer = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = connection.cancelled() => break,
-                value = rx.recv() => {
-                    let Some(mut value) = value else { break; };
-                    let mut line = value.to_string();
-                    if line.len() > wire::MAX_FRAME_BYTES {
-                        if let Some(id) = value.get("id").cloned() {
-                            value = wire::failure(id, RpcError::new(-32041,"response exceeds frame limit; query a smaller page"));
-                            line = value.to_string();
-                        } else { continue; }
-                    }
-                    if timeout(Duration::from_secs(5), output.send(line)).await.map_or(true, |r| r.is_err()) {
-                        connection.cancel(); break;
-                    }
-                }
-            }
-        }
-    });
+    let (tx, rx) = mpsc::channel::<Value>(128);
+    let writer = tokio::spawn(write_plugin_frames(plugin.output, rx, disconnected.clone()));
     let pending = Arc::new(Mutex::new(HashSet::<String>::new()));
     let mut events = core.events();
     let mut client_events = core.client_events();

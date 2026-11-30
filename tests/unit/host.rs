@@ -898,6 +898,57 @@ fn accepted_restart_is_recognized_inside_a_batch_response() {
     ));
 }
 
+#[tokio::test]
+async fn managed_writer_bounds_fallbacks_and_keeps_sending_frames() {
+    let (sink, source) = tokio::io::duplex(4096);
+    let output: Output = FramedWrite::new(
+        Box::new(sink),
+        LinesCodec::new_with_max_length(wire::MAX_FRAME_BYTES),
+    );
+    let mut input = FramedRead::new(
+        source,
+        LinesCodec::new_with_max_length(wire::MAX_FRAME_BYTES),
+    );
+    let large_text = || Value::String("x".repeat(wire::MAX_FRAME_BYTES));
+    let next = wire::success(json!("next"), json!({"ok": true}));
+    let frames = [
+        wire::success(json!("summary"), large_text()),
+        wire::success(large_text(), json!({})),
+        wire::notification("core.event", json!({"detail": large_text()})),
+        next.clone(),
+    ];
+    let (tx, rx) = mpsc::channel(frames.len());
+    for frame in frames {
+        tx.try_send(frame).unwrap();
+    }
+    drop(tx);
+
+    let connection = CancellationToken::new();
+    let read = async {
+        let mut replies = Vec::<Value>::new();
+        while let Some(line) = input.next().await {
+            let line = line.expect("Host reply must fit the plugin decoder");
+            replies.push(serde_json::from_str(&line).unwrap());
+        }
+        replies
+    };
+    let ((), replies) = timeout(Duration::from_secs(10), async {
+        tokio::join!(write_plugin_frames(output, rx, connection.clone()), read)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(replies.len(), 3);
+    for (reply, id) in replies.iter().zip([json!("summary"), Value::Null]) {
+        assert_eq!(reply["jsonrpc"], "2.0");
+        assert_eq!(reply.get("id"), Some(&id));
+        assert_eq!(reply["error"]["code"], wire::RESPONSE_TOO_LARGE);
+        assert!(reply.get("result").is_none());
+    }
+    assert_eq!(replies[2], next);
+    assert!(!connection.is_cancelled());
+}
+
 async fn run_forward(
     id: Option<Value>,
     method: &str,

@@ -187,6 +187,42 @@ fn concurrent_login_attempts_cannot_exceed_the_failure_budget() {
 }
 
 #[test]
+fn login_limiter_preserves_active_locks_when_the_table_is_full() {
+    use crate::login_limiter::LoginLimiter;
+
+    let locked = "192.0.2.1".parse().unwrap();
+    let pending = "192.0.2.2".parse().unwrap();
+    let incoming = "192.0.2.3".parse().unwrap();
+    let start = Instant::now();
+    let later = start + Duration::from_secs(2);
+    let window = Duration::from_secs(60);
+    let mut limiter = LoginLimiter::new(window, 2, 2);
+    for _ in 0..2 {
+        assert!(limiter.begin(locked, start).is_none());
+    }
+    assert!(
+        limiter
+            .begin(pending, start + Duration::from_secs(1))
+            .is_none()
+    );
+
+    // A full table replaces an unlocked entry, even if the locked one is older.
+    assert!(limiter.begin(incoming, later).is_none());
+    let retry = Some(Duration::from_secs(58));
+    assert_eq!(limiter.begin(locked, later), retry);
+    assert!(limiter.begin(incoming, later).is_none());
+
+    // When both entries are locked, admission waits for the first expiry.
+    assert_eq!(limiter.begin(pending, later), retry);
+    assert_eq!(limiter.tracked(), 2);
+    assert!(limiter.begin(pending, start + window).is_none());
+    assert_eq!(
+        limiter.begin(incoming, start + window),
+        Some(Duration::from_secs(2))
+    );
+}
+
+#[test]
 fn login_limiter_keeps_its_source_table_bounded() {
     use crate::login_limiter::LoginLimiter;
     use std::net::{IpAddr, Ipv4Addr};

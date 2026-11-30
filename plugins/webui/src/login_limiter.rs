@@ -18,6 +18,14 @@ struct Attempts {
     failures: u32,
 }
 
+impl Attempts {
+    fn retry_after(&self, window: Duration, now: Instant) -> Duration {
+        window
+            .saturating_sub(now.saturating_duration_since(self.started))
+            .max(Duration::from_secs(1))
+    }
+}
+
 /// Counts authentication attempts, not only token comparisons: one attempt is
 /// reserved before the digest is compared, so concurrent guesses cannot exceed
 /// the limit. A successful login removes the source's record. The table is
@@ -43,25 +51,24 @@ impl LoginLimiter {
         Self::new(LOGIN_WINDOW, LOGIN_MAX_FAILURES, LOGIN_MAX_SOURCES)
     }
 
-    /// Reserve one attempt for `source`. `Some(retry_after)` means the source is
-    /// already over the limit and no token comparison may happen.
+    /// Reserve one attempt for `source`. `Some(retry_after)` denies admission
+    /// because the source is over the limit or the table is full of locked
+    /// sources. In either case no token comparison may happen.
     pub(crate) fn begin(&mut self, source: IpAddr, now: Instant) -> Option<Duration> {
         self.prune(now);
         match self.sources.get_mut(&source) {
             Some(attempts) => {
                 if attempts.failures >= self.max_failures {
-                    return Some(
-                        self.window
-                            .saturating_sub(now.saturating_duration_since(attempts.started))
-                            .max(Duration::from_secs(1)),
-                    );
+                    return Some(attempts.retry_after(self.window, now));
                 }
                 attempts.failures += 1;
                 None
             }
             None => {
-                if self.sources.len() >= self.max_sources {
-                    self.evict_oldest();
+                if self.sources.len() >= self.max_sources
+                    && let Some(retry_after) = self.make_room(now)
+                {
+                    return Some(retry_after);
                 }
                 self.sources.insert(
                     source,
@@ -91,14 +98,16 @@ impl LoginLimiter {
             .retain(|_, attempts| now.saturating_duration_since(attempts.started) < window);
     }
 
-    fn evict_oldest(&mut self) {
-        if let Some(source) = self
-            .sources
-            .iter()
-            .min_by_key(|(_, attempts)| attempts.started)
-            .map(|(source, _)| *source)
-        {
-            self.sources.remove(&source);
+    fn make_room(&mut self, now: Instant) -> Option<Duration> {
+        let (&source, attempts) = self.sources.iter().min_by_key(|(_, attempts)| {
+            (attempts.failures >= self.max_failures, attempts.started)
+        })?;
+        // Prefer the oldest unlocked entry. When all are locked, the oldest
+        // window ends first; don't evict it just to admit an untracked source.
+        if attempts.failures >= self.max_failures {
+            return Some(attempts.retry_after(self.window, now));
         }
+        self.sources.remove(&source);
+        None
     }
 }

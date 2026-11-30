@@ -76,9 +76,9 @@
 - **位置**：[src/storage/kb.rs:5619,5853-5892](../src/storage/kb.rs#L5853-L5892)、[src/storage/kb_quota.rs:301-314](../src/storage/kb_quota.rs#L301-L314)
 - **修复方案（`S`–`M`）**：`RELEASE merge_unit` 前校验配额，超额回滚 savepoint 并落库 `partial`（或随 `S-2` 退役合并引擎与配额表）。
 
-#### `[P2] DEF-UI-01` 登录限速在反代下共享 IP 互锁/清零，且满表驱逐可挤掉封禁项
-- **位置**：[plugins/webui/src/login_limiter.rs:48-103](../plugins/webui/src/login_limiter.rs#L48-L103)、[transport.rs:812](../plugins/webui/src/transport.rs#L812)、[workbench.rs:185](../plugins/webui/src/workbench.rs#L185)
-- **修复方案（`M`）**：`evict_oldest()` 优先淘汰未锁定项；增加默认关闭的 `trusted_proxies` 配置供两处共用提取真实客户端 IP。
+#### `[P2] DEF-UI-01` 登录限速在反代下共享 IP 互锁/清零
+- **位置**：[单工作区登录](../plugins/webui/src/transport.rs#L800-L824)、[Workbench 登录](../plugins/webui/src/workbench.rs#L174-L196)
+- **待修（`M`）**：增加默认关闭的 `trusted_proxies` 配置，供两个入口共用可信客户端 IP 解析。[满表保护子项](#def-ui-01-capacity)已独立验收，本缺陷仍未结项。
 
 #### `[P3] DEF-UI-07` 残余清理项（9 项）
 - **`Quick Fix`**（全部 9 项）：[src/runtime.rs:2930,2936](../src/runtime.rs#L2930) 删已退役 `kb_*_delete`；[transport.rs:696-717](../plugins/webui/src/transport.rs#L696-L717) 补 `Cross-Origin-Opener-Policy: same-origin`；[settings.mjs:1017-1028](../plugins/webui/static/views/settings.mjs#L1017-L1028) 未改草稿禁保存；[kb.mjs:510,3900,4555](../plugins/webui/static/views/kb.mjs#L510) 格式化百分比与 score；[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[actions.mjs:361-370](../plugins/webui/static/actions.mjs#L361-L370) 对账落库后清除旧超时横幅；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
@@ -173,6 +173,13 @@
 - **`DEF-TOOL-10`（P2）**：[文件与文档路径解析](../src/tools/backend.rs#L846-L876)和[目录扫描准入](../src/tools/backend/files.rs#L233-L253)共用[有效保护快照](../src/tools/backend/protection.rs#L163-L185)。保留原引用及登记目标，锁外解析当前凭据引用；`file.list`、`file.glob`、`file.search` 各自在一次扫描内复用快照，不逐条重新解析。原有句柄核验、工作区边界和 OS 沙箱不变。
   - [临时工作区回归](../tests/unit/tools/tests.rs#L273-L324)确认引用变更后拒绝已准备的文件读取和文档预检，查询仅返回普通文件，不读取受保护内容。[目录准入回归](../tests/unit/tools/tests.rs#L326-L355)确认受保护的扫描起点不会被枚举。
 
+### Wave 2：WebUI 登录容量
+
+<a id="def-ui-01-capacity"></a>
+
+- **`DEF-UI-01` 满表保护子项（P2）**：两个登录入口的[共用限速器](../plugins/webui/src/login_limiter.rs#L54-L83)先清除过期项，满表只替换未锁定的最早记录。全部锁定时，新来源在 Token 校验前收到原有的 429，`Retry-After` 按最早到期窗口计算。窗口、并发预留和成功清零不变，见[登录契约](design/api-transports-20261031.md#implementation-differences)。
+  - [容量回归](../plugins/webui/tests/unit/mod.rs#L189-L222)覆盖在混合状态下保留旧锁、全锁定时拒绝新来源和窗口到期后恢复；[HTTP 回归](../plugins/webui/tests/http.rs#L529-L555)确认原有 429 与重试提示不回显 Token。
+
 ### Wave 2：WebUI 实时连接
 
 <a id="def-ui-02"></a>
@@ -180,7 +187,7 @@
 - **`DEF-UI-02`（P2）**：单工作区与 Workbench 共用 [WebSocket 循环](../plugins/webui/src/transport.rs#L1034-L1120)，保持鉴权、真正断线、会话失效和停机的关闭规则。
   - **请求级错误与满载**：按原 ID 返回净化后的 JSON-RPC 错误，有效通知不回包；每连接仍最多 16 个在途请求帧，超限帧不转发。[单请求回归](../plugins/webui/tests/workbench_host.rs#L563)与[满载回归](../plugins/webui/tests/workbench_host.rs#L634)验证其他请求和事件不丢连接。
   - **广播滞后**：[原生回归](../plugins/webui/tests/workbench_host.rs#L710)验证窗口保留 256 条，客户端先收到 `events.lagged`（`params.skipped` 为跳过条数），再收保留的事件。[浏览器对账](../plugins/webui/static/events.mjs#L367-L372)按当前工作区和会话重读持久状态，不重连、不用通知推进游标。
-  - **批总超时**：两种接入的 HTTP/WS [桥接等待](../plugins/webui/src/transport.rs#L915-L939)保留逐项预算相加，批次封顶 300 秒，单项预算不变。[暂停时钟回归](../plugins/webui/tests/unit/mod.rs#L659)验证原批只转发一次、超时后可读回；超时不取消 Core 执行或回滚写入。批次[不承诺事务](requirement/spec-20261031.md#fr-sys-13)，写请求超时应先核对再决定是否重试。
+  - **批总超时**：两种接入的 HTTP/WS [桥接等待](../plugins/webui/src/transport.rs#L915-L939)保留逐项预算相加，批次封顶 300 秒，单项预算不变。[暂停时钟回归](../plugins/webui/tests/unit/mod.rs#L695)验证原批只转发一次、超时后可读回；超时不取消 Core 执行或回滚写入。批次[不承诺事务](requirement/spec-20261031.md#fr-sys-13)，写请求超时应先核对再决定是否重试。
   - **退出清理**：保留已有待处理 RPC 清理。Workbench [订阅](../plugins/webui/src/workbench_bridge.rs#L18-L44)在最后一个 WebUI 监听退出时移除本地通道，订阅被拒绝也会清理，不再等下次订阅扫表。[配对 socket 回归](../plugins/webui/src/workbench_bridge.rs#L308)验证空通道释放；[原生多标签回归](../plugins/webui/tests/workbench_host.rs#L476-L519)验证同工作区的其他标签仍收事件、HTTP 登录保持。Core 私有连接与上游订阅仍按登录管理，不随单个 WebSocket 退出。
 
 ### Wave 2：WebUI 首屏

@@ -8,10 +8,10 @@
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
-| 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（8 项） | 5 |
+| 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（7 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（5 项） | 1 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（9 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（26 项）** | **11** |
+| **合计** | **0** | **0** | **6** | **5 组（25 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -51,8 +51,8 @@
 - **位置**：[src/runtime/team_coordinator.rs:195-198,742-761,791-817](../src/runtime/team_coordinator.rs#L742-L761)
 - **修复方案（`M`）**：锁外预解析 `ActiveModel` 并在 `TeamActivity` 暴露最近跳过原因（或随 `S-3` 移除）。
 
-#### `[P3] DEF-RT-18` 有效清理项（8 项）
-- **`Quick Fix`**（5 项）：[sse.rs:284-298](../src/providers/sse.rs#L284-L298) `:` 注释行前移 UTF-8 校验；[discovery.rs:403-406](../src/providers/discovery.rs#L403-L406) 满 1024 条 off-by-one；[questions.rs:407,472-479](../src/runtime/questions.rs#L472-L479) 截止临界点一次判定；[jobs.rs:478-503,706-725](../src/jobs.rs#L478-L503) 已有前台回复跳过多余 `job_completion` 唤醒；[team_tools.rs:980](../src/runtime/team_tools.rs#L980) 审计 `effect` 修正。
+#### `[P3] DEF-RT-18` 有效清理项（7 项）
+- **`Quick Fix`**（4 项）：[discovery.rs:403-406](../src/providers/discovery.rs#L403-L406) 满 1024 条 off-by-one；[questions.rs:407,472-479](../src/runtime/questions.rs#L472-L479) 截止临界点一次判定；[jobs.rs:478-503,706-725](../src/jobs.rs#L478-L503) 已有前台回复跳过多余 `job_completion` 唤醒；[team_tools.rs:980](../src/runtime/team_tools.rs#L980) 审计 `effect` 修正。
 - **`Defer`**（3 项）：`TA-005` 黑板共享读锁、`TA-006` 成员暂停/更新/删除接口、[runner.rs:1144,1214](../src/runtime/runner.rs#L1144) 抢占白耗 `rounds_started`。
 
 ---
@@ -107,7 +107,7 @@
 <a id="def-rt-08"></a>
 
 - **`DEF-RT-08`（P2，`PC-003`）**：四种原生协议的[流内错误](../src/providers/chat.rs#L506-L538)和 [HTTP 429](../src/providers/chat.rs#L548-L592)共用额度标记白名单。429 仅以完整且不超过 4 KiB 的 JSON 判定明确额度耗尽；超限、未知或未读完仍按状态重试，既有诊断字段不变，不记录或回显正文。
-  - [流内回归](../tests/unit/runtime/mod.rs#L2308-L2387)与 [HTTP 429 回归](../tests/unit/runtime/mod.rs#L2389-L2430)核对请求次数、冻结请求和审计脱敏；[四协议与边界用例](../tests/unit/providers/chat.rs#L1013-L1152)另覆盖分块超限、截断、时限与取消。见[请求与回放契约](implementation/m1-contract.md#replay)。
+  - [流内回归](../tests/unit/runtime/mod.rs#L2308-L2387)与 [HTTP 429 回归](../tests/unit/runtime/mod.rs#L2389-L2430)核对请求次数、冻结请求和审计脱敏；[四协议与边界用例](../tests/unit/providers/chat.rs#L1014-L1153)另覆盖分块超限、截断、时限与取消。见[请求与回放契约](implementation/m1-contract.md#replay)。
 
 <a id="def-rt-17"></a>
 
@@ -115,6 +115,10 @@
   - [摘要推进](../src/runtime/turn.rs#L1284-L1330)支持从已验证前缀手动扩展或在旧摘要仍有软压力时自动扩展。[回环回归](../tests/unit/runtime/l2_fallback.rs#L847-L860)验证压力解除后只复用旧摘要。
   - [候选扫描](../src/runtime/turn.rs#L1221-L1270)遇到视图不兼容时继续检查较早候选，仍传播存储错误。[L1 切换回归](../tests/unit/runtime/l2_fallback.rs#L862-L999)验证重新摘要并恢复主请求。
   - [请求预算](../src/runtime/turn.rs#L1098-L1173)使用包含转义的实际请求体和原窗口余量，只在[已有合法边界](../src/compaction.rs#L887-L1018)中收缩。[初始及递进回归](../tests/unit/runtime/l2_fallback.rs#L170-L302)验证最大可发送前缀、精确复用和冻结导出；[无合法边界回归](../tests/unit/runtime/l2_fallback.rs#L110-L168)保持回落或暂停。
+
+<a id="def-rt-18-sse-comment"></a>
+
+- **`DEF-RT-18`（P3，SSE 注释）**：[共享解码器](../src/providers/sse.rs#L222-L232)只对以 `:` 开头、原本就会被丢弃的注释内容跳过 UTF-8 校验；仍按原行长上限和结束符处理，非注释行仍严格校验。[分片回归](../tests/unit/providers/sse.rs#L119-L144)覆盖坏编码注释、后续坏数据即时拒绝与注释行超限；[回环回复回归](../tests/unit/providers/chat.rs#L944-L975)确认遇到坏编码心跳仍交付正文与用量。
 
 ### Wave 2：KB 与历史授权
 

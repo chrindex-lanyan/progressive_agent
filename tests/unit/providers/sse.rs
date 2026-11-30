@@ -117,6 +117,33 @@ fn comments_and_unknown_fields_are_ignored() {
 }
 
 #[test]
+fn malformed_comment_bytes_do_not_interrupt_chunked_data() {
+    let stream =
+        b"\xEF\xBB\xBFdata: first\r\n: heartbeat \xFF\r\ndata: \xE4\xBD\xA0\xE5\xA5\xBD\r\n\r\n";
+    for split in 0..=stream.len() {
+        assert_eq!(
+            decode(&[&stream[..split], &stream[split..]], 1024),
+            Ok(vec![event(None, "first\n你好")]),
+            "split {split}"
+        );
+    }
+
+    let mut decoder = Decoder::new(64);
+    assert_eq!(decoder.push(b": heartbeat \xFF\r\n"), Ok(Vec::new()));
+    // Data still fails before a line terminator, even after an ignored comment.
+    assert_eq!(decoder.push(b"data: \xFF"), Err(SseError::InvalidUtf8));
+    assert_eq!(decoder.finish(), Err(SseError::Poisoned));
+}
+
+#[test]
+fn comment_bytes_still_count_towards_the_line_limit() {
+    let mut decoder = Decoder::new(4);
+    assert_eq!(decoder.push(b":\xFFab"), Ok(Vec::new()));
+    assert_eq!(decoder.push(b"c"), Err(SseError::TooLarge));
+    assert_eq!(decoder.finish(), Err(SseError::Poisoned));
+}
+
+#[test]
 fn multiple_events_in_one_chunk() {
     let events = decode(&[b"data: a\n\ndata: b\n\n"], 1024).unwrap();
     assert_eq!(events, vec![event(None, "a"), event(None, "b")]);

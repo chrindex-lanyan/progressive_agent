@@ -942,13 +942,14 @@ fn local_client(base_url: String) -> ChatClient {
 
 #[tokio::test]
 async fn loopback_success_has_one_canonical_post_and_usage_tail() {
-    let bytes = fixture_stream(
+    let mut bytes = b": heartbeat \xFF\r\n".to_vec();
+    bytes.extend(fixture_stream(
         &[
             chunk(json!({ "content": "ok" }), "stop".into()),
             json!({ "choices": [], "usage": { "total_tokens": 0 } }),
         ],
         true,
-    );
+    ));
     let (base, server) = serve_once(200, bytes, "").await;
     let adapter = local_client(base);
     let body = adapter

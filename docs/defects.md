@@ -64,9 +64,9 @@
 - **位置**：[src/runtime/team_coordinator.rs:195-198,742-761,791-817](../src/runtime/team_coordinator.rs#L742-L761)
 - **修复方案（`M`）**：锁外预解析 `ActiveModel` 并在 `TeamActivity` 暴露最近跳过原因（或随 `S-3` 移除）。
 
-#### `[P2] DEF-RT-17` L2 递进摘要的候选回退与转义预算仍脆弱
-- **已处理**：[摘要推进](../src/runtime/turn.rs#L1234-L1278)在软压力或 `/compact` 下也可扩展已验证前缀，仍为主请求保留额度。[回环回归](../tests/unit/runtime/l2_fallback.rs#L708-L721)覆盖手动推进、持续承压时推进及压力解除后的精确复用，验证冻结回放。
-- **剩余方案（`M`）**：[候选选择](../src/runtime/turn.rs#L1172-L1220)遍历匹配候选直至找到有效前缀；[摘要请求](../src/runtime/turn.rs#L1098-L1124)按编码后实际字节（含转义）收缩输入。
+#### `[P2] DEF-RT-17` L2 摘要输入未按转义后的编码字节收缩
+- **已处理**：[摘要推进](../src/runtime/turn.rs#L1235-L1274)在软压力或 `/compact` 下可扩展已验证前缀，仍为主请求保留额度，[验证推进与精确复用](../tests/unit/runtime/l2_fallback.rs#L708-L721)。[候选扫描](../src/runtime/turn.rs#L1172-L1287)遇到与当前视图不兼容的候选会检查较早的匹配项，保留存储错误传播；[回环回归](../tests/unit/runtime/l2_fallback.rs#L723-L860)验证关闭 L1 后从较早前缀推进、恢复主请求并保持冻结回放。
+- **剩余方案（`M`）**：[摘要请求](../src/runtime/turn.rs#L1098-L1124)按编码后实际字节（含转义）收缩输入。
 
 #### `[P3] DEF-RT-18` 有效清理项（8 项）
 - **`Quick Fix`**（5 项）：[sse.rs:284-298](../src/providers/sse.rs#L284-L298) `:` 注释行前移 UTF-8 校验；[discovery.rs:403-406](../src/providers/discovery.rs#L403-L406) 满 1024 条 off-by-one；[questions.rs:407,472-479](../src/runtime/questions.rs#L472-L479) 截止临界点一次判定；[jobs.rs:478-503,706-725](../src/jobs.rs#L478-L503) 已有前台回复跳过多余 `job_completion` 唤醒；[team_tools.rs:980](../src/runtime/team_tools.rs#L980) 审计 `effect` 修正。

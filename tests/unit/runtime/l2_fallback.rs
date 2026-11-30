@@ -721,6 +721,145 @@ async fn ctx03_fitting_prefix_reuses_when_old_summary_relieves_soft_pressure() {
 }
 
 #[tokio::test]
+async fn ctx03_incompatible_l1_candidate_does_not_hide_an_older_prefix() {
+    const CAP: usize = 245_000;
+    let f = fixture(
+        vec![
+            l2_reply("original prefix"),
+            text("seed complete"),
+            calls(&[("list", "file.list", json!({"path":"entries","limit":256}))]),
+            text("listing complete"),
+            l2_reply("newer prefix with truncated listing"),
+            text("compressed main"),
+            l2_reply("updated prefix with original listing"),
+            text("recovered main"),
+        ],
+        RuntimeSettings {
+            max_requests: 2,
+            context_budget_tokens: Some(700_000),
+            compaction: crate::compaction::CompactionSettings {
+                l1_enabled: false,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let directory = f.workspace.join("entries");
+    std::fs::create_dir(&directory).unwrap();
+    for index in 0..256 {
+        std::fs::write(
+            directory.join(format!("{index:04}-{}", "n".repeat(200))),
+            b"",
+        )
+        .unwrap();
+    }
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    // The initial request can only summarize a. A rolled-up request can
+    // include b and the whole file.list call/result pair, but not the tail.
+    for content in ["a".repeat(200_000), "b".repeat(100_000), "recent".into()] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    context_turn(&f, "seed", true).await;
+    context_turn(&f, "list the local entries", false).await;
+    let mut settings = f.runtime.live_settings();
+    settings.compaction.l1_enabled = true;
+    settings.context_budget_tokens = Some(CAP);
+    f.runtime.install_runtime_settings(settings);
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("z".repeat(170_000)),
+        )
+        .await
+        .unwrap();
+    context_turn(&f, "summarize under the tighter budget", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let before = events(&f).await;
+    let latest = context_events(&before, "request.snapshot").last().unwrap();
+    assert_eq!(
+        latest.payload["context_plan_summary"]["l1"]["transforms"],
+        1
+    );
+    let candidates: Vec<_> =
+        context_events(&before, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 2);
+    let first = candidates[0].event_id;
+    assert_eq!(
+        candidates[1].payload["extension"]["previous_candidate_id"],
+        json!(first)
+    );
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 6);
+
+    // The newest extension remains structurally valid, but it no longer
+    // describes these messages once the truncation has been turned off.
+    let mut settings = f.runtime.live_settings();
+    settings.compaction.l1_enabled = false;
+    f.runtime.install_runtime_settings(settings);
+    context_turn(&f, "continue with the untruncated history", false).await;
+    assert!(
+        !controls(&f).await.budget_exhausted,
+        "an incompatible newest candidate must not hide the usable earlier prefix"
+    );
+    let after = events(&f).await;
+    let latest = context_events(&after, crate::compaction::L2_CANDIDATE_EVENT)
+        .last()
+        .unwrap();
+    assert_ne!(latest.event_id, candidates[1].event_id);
+    assert_eq!(
+        latest.payload["extension"]["previous_candidate_id"],
+        json!(first)
+    );
+    assert_ne!(
+        latest.payload["request_sha256"],
+        candidates[1].payload["request_sha256"]
+    );
+    assert_eq!(
+        context_events(&after, "run.finished")
+            .last()
+            .unwrap()
+            .payload["status"],
+        "completed"
+    );
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 8, "one new summary and one main request");
+        let tool_entry = |request: &Value| {
+            let content = request["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            let input: Value = serde_json::from_str(content.split_once('\n').unwrap().1).unwrap();
+            input["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["message"]["tool_call_id"] == "list")
+                .unwrap()
+                .clone()
+        };
+        let compressed = tool_entry(&requests[4]);
+        let original = tool_entry(&requests[6]);
+        assert_eq!(compressed["event_id"], original["event_id"]);
+        assert!(
+            compressed["message"]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with(crate::compaction::TRUNCATION_PREFIX)
+        );
+        assert!(original["message"]["content"].as_str().unwrap().len() > 50_000);
+        assert!(encode(&requests[7]).unwrap().len() + 256 <= CAP);
+    }
+    check_frozen_export(&f);
+}
+
+#[tokio::test]
 async fn ctx03_multiple_extensions_respect_the_explicit_cap_and_reject_broken_lineage() {
     const CAP: usize = 900_000;
     let f = deepseek_fixture(

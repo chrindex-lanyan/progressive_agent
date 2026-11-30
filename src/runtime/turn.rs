@@ -1169,11 +1169,11 @@ impl RuntimeService {
     ) -> Result<Option<L2Input>, RpcError> {
         use crate::{compaction, projection};
         let selection = json!(step.model.selection);
-        let candidate = history
+        let candidates = history
             .iter()
             .rev()
             .filter(|event| event.kind == compaction::L2_CANDIDATE_EVENT)
-            .find_map(|event| {
+            .filter_map(|event| {
                 let candidate: compaction::L2Candidate =
                     serde_json::from_value(event.payload.clone()).ok()?;
                 let count = match candidate.extension {
@@ -1197,83 +1197,91 @@ impl RuntimeService {
                 .ok()?;
                 Some((event.event_id, candidate.extension, count, chain))
             });
-        let Some((id, extension, count, chain)) = candidate else {
-            return Ok(None);
-        };
-        let Some((messages, sources_prefix)) = view.get(1..=count).zip(sources.get(..count)) else {
-            return Ok(None);
-        };
-        let entries = compaction::l2_summary_entries(messages, sources_prefix);
-        let config = step.model.config.clone();
-        let Some(verified) = self
-            .db(move |store| {
-                projection::verify_l2_summary(
-                    &|asset| store.read_asset(asset),
-                    &chain,
-                    &entries,
-                    &config,
-                )
-            })
-            .await?
-        else {
-            return Ok(None);
-        };
-        let prior = Some((count, verified.rendered.as_str()));
-        let Some(mut coverage) = compaction::plan_l2_coverage_after(
-            view,
-            sources,
-            step.settings.compaction.l1_keep_recent_messages,
-            skipped,
-            max_input,
-            prior,
-        )
-        .ok()
-        .flatten() else {
-            return Ok(None);
-        };
-        if coverage.len() > count && remaining_requests >= 2 {
-            // A fitting /compact explicitly requests more coverage; soft
-            // pressure alone does not justify another call if reuse relieves it.
-            let should_advance = if fallback_raw && manual {
-                true
-            } else {
-                let mut previous_view = view.to_vec();
-                previous_view.splice(
-                    1..=count,
-                    [compaction::l2_summary_message(
-                        &verified.rendered,
-                        &step.model.config,
-                    )],
-                );
-                let (_, previous_bytes, _) = Self::build_main_body(
-                    step,
-                    &previous_view,
-                    &prefix.tools,
-                    auxiliary,
-                    prefix.failure_reminder.as_ref(),
-                )?;
-                Self::l2_admission(step, before_bytes, previous_bytes.len()).is_err()
-                    || (fallback_raw && Self::compaction_pressure(step, previous_bytes.len()).0)
+        // A metadata match can still describe a different L1 view. Try older
+        // candidates on a prefix mismatch, not on a verification error.
+        for (id, extension, count, chain) in candidates {
+            let Some((messages, sources_prefix)) = view.get(1..=count).zip(sources.get(..count))
+            else {
+                continue;
             };
-            if should_advance
-                && let Ok(input) =
-                    compaction::l2_summary_input_after(view, sources, &coverage, prior)
-            {
-                let extension = compaction::L2Extension {
-                    previous_candidate_id: id,
-                    previous_covered: count as u32,
-                    covered: coverage.len() as u32,
+            let entries = compaction::l2_summary_entries(messages, sources_prefix);
+            let config = step.model.config.clone();
+            let Some(verified) = self
+                .db(move |store| {
+                    projection::verify_l2_summary(
+                        &|asset| store.read_asset(asset),
+                        &chain,
+                        &entries,
+                        &config,
+                    )
+                })
+                .await?
+            else {
+                continue;
+            };
+            let prior = Some((count, verified.rendered.as_str()));
+            let Some(mut coverage) = compaction::plan_l2_coverage_after(
+                view,
+                sources,
+                step.settings.compaction.l1_keep_recent_messages,
+                skipped,
+                max_input,
+                prior,
+            )
+            .ok()
+            .flatten() else {
+                continue;
+            };
+            if coverage.len() > count && remaining_requests >= 2 {
+                // A fitting /compact explicitly requests more coverage; soft
+                // pressure alone does not justify another call if reuse relieves it.
+                let should_advance = if fallback_raw && manual {
+                    true
+                } else {
+                    let mut previous_view = view.to_vec();
+                    previous_view.splice(
+                        1..=count,
+                        [compaction::l2_summary_message(
+                            &verified.rendered,
+                            &step.model.config,
+                        )],
+                    );
+                    let (_, previous_bytes, _) = Self::build_main_body(
+                        step,
+                        &previous_view,
+                        &prefix.tools,
+                        auxiliary,
+                        prefix.failure_reminder.as_ref(),
+                    )?;
+                    Self::l2_admission(step, before_bytes, previous_bytes.len()).is_err()
+                        || (fallback_raw && Self::compaction_pressure(step, previous_bytes.len()).0)
                 };
-                if let Some(next) = Self::l2_input(step, coverage.clone(), input, Some(extension)) {
-                    return Ok(Some(next));
+                if should_advance
+                    && let Ok(input) =
+                        compaction::l2_summary_input_after(view, sources, &coverage, prior)
+                {
+                    let extension = compaction::L2Extension {
+                        previous_candidate_id: id,
+                        previous_covered: count as u32,
+                        covered: coverage.len() as u32,
+                    };
+                    if let Some(next) =
+                        Self::l2_input(step, coverage.clone(), input, Some(extension))
+                    {
+                        return Ok(Some(next));
+                    }
                 }
             }
-        }
-        // A compatible rolled-up prefix keeps its coverage on later steps.
-        // Keeping the same input also preserves exact-transport cache rules.
-        if extension.is_some() {
+            if extension.is_none() {
+                // The verified direct request is already the initial fallback.
+                return Ok(None);
+            }
+            // A compatible rolled-up prefix keeps its coverage on later steps.
+            // Keeping the same input also preserves exact-transport cache rules.
             coverage.covered.truncate(count);
-            return Ok(Self::l2_input(step, coverage, verified.input, extension));
+            if let Some(input) = Self::l2_input(step, coverage, verified.input, extension) {
+                return Ok(Some(input));
+            }
         }
         Ok(None)
     }

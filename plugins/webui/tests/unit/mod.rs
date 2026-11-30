@@ -414,6 +414,20 @@ fn dispatch_deadline_accounts_for_bounded_operations_and_sequential_batches() {
         dispatch_timeout(&json!([{"method":"system.info"},{"method":"system.info"}])),
         REQUEST_TIMEOUT * 2
     );
+    assert_eq!(
+        dispatch_timeout(&json!(vec![json!({"method":"system.info"}); 10])),
+        Duration::from_secs(300)
+    );
+    for method in [
+        "session.artifact.office_preview",
+        "session.artifact.preview.cancel",
+        "session.input.documents.preview",
+    ] {
+        assert_eq!(
+            dispatch_timeout(&json!({"method":method})),
+            PAGE_PREVIEW_REQUEST_TIMEOUT
+        );
+    }
     for request in [
         json!({"method":"job.wait"}),
         json!({"method":"job.cancel"}),
@@ -639,6 +653,82 @@ async fn review_job_wait_and_stop_keep_the_bridge_open_for_core_timeout_result()
             .unwrap();
         assert_eq!(call.await.unwrap().unwrap(), response);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_wait_times_out_without_retrying_an_accepted_write() {
+    let (app, mut writer) = fixture_app();
+    let cookie = Uuid::new_v4().to_string();
+    let session = fixture_session(Instant::now());
+    app.sessions
+        .lock()
+        .unwrap()
+        .insert(cookie.clone(), session.clone());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("pa_session={cookie}")).unwrap(),
+    );
+
+    let mut items = vec![wire::request("write", "fixture.write", json!({"value":1}))];
+    items.extend(std::iter::repeat_n(
+        wire::notification("fixture.read", json!({})),
+        10,
+    ));
+    let batch = Value::Array(items);
+    let started = tokio::time::Instant::now();
+    let waiting = tokio::spawn(rpc(
+        State(app.clone()),
+        headers.clone(),
+        Bytes::from(batch.to_string()),
+    ));
+    let forwarded = managed_request(&mut writer).await;
+    assert_eq!(forwarded["method"], "rpc.dispatch");
+    assert_eq!(
+        forwarded["params"],
+        json!({"client_ref":session.client_ref,"request":batch})
+    );
+    assert_eq!(
+        waiting.await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(started.elapsed().as_secs(), 300);
+    assert!(matches!(
+        writer.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    let next = wire::request("next", "fixture.read", json!({}));
+    let waiting = tokio::spawn(rpc(
+        State(app.clone()),
+        headers,
+        Bytes::from(next.to_string()),
+    ));
+    let read = managed_request(&mut writer).await;
+    assert_eq!(read["params"]["request"], next);
+    assert_ne!(forwarded["id"], read["id"]);
+    // The accepted write can finish after the browser stops waiting. Its late
+    // response must not stand in for the newly dispatched readback.
+    let write_result = wire::success(json!("write"), json!({"updated":true}));
+    app.bridge
+        .response(&wire::success(
+            forwarded["id"].clone(),
+            json!({"response":[write_result]}),
+        ))
+        .unwrap();
+    let readback = wire::success(json!("next"), json!({"value":1}));
+    app.bridge
+        .response(&wire::success(
+            read["id"].clone(),
+            json!({"response":readback}),
+        ))
+        .unwrap();
+    let response = waiting.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), readback);
 }
 
 #[tokio::test(start_paused = true)]

@@ -52,6 +52,7 @@ const TOKEN_MIN_CHARS: usize = 32;
 const QUEUE_LIMIT: usize = 128;
 const EVENT_LIMIT: usize = 256;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_BATCH_WAIT: Duration = Duration::from_secs(300);
 // Core may wait 30s for a job or for cancellation to reap its process. Keep
 // the bridge open long enough to return that bounded result to the operator.
 const JOB_CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
@@ -924,14 +925,15 @@ fn dispatch_timeout(request: &Value) -> Duration {
     };
     request.as_array().map_or_else(
         || timeout(request),
-        // Core executes a batch sequentially. parse_business_request bounds
-        // it to 64 items; a maximum would cut off later legitimate waits.
+        // Core executes batches sequentially; cap only the browser bridge
+        // wait, not the execution of an already forwarded batch.
         |items| {
             items
                 .iter()
                 .map(timeout)
                 .sum::<Duration>()
                 .max(REQUEST_TIMEOUT)
+                .min(MAX_BATCH_WAIT)
         },
     )
 }

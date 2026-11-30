@@ -26,8 +26,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::chat::{
     ChatClient, Completion, Profile, ProviderConfig, ProviderError, classify_provider_error, fail,
-    function_name, http_error, nonempty_string, object, project_tools, provider_error_code,
-    sse_error, transport_error,
+    function_name, inference_http_error, nonempty_string, object, project_tools,
+    provider_error_code, sse_error, transport_error,
 };
 use super::sse::{Decoder, SseEvent};
 
@@ -1549,17 +1549,17 @@ pub(super) async fn complete(
         .header(ACCEPT, "text/event-stream")
         .json(&body);
     super::chat::admit(admission)?;
+    let idle = Duration::from_millis(config.idle_timeout_ms);
     let response = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(fail("cancelled", "cancelled")),
         _ = tokio::time::sleep_until(deadline) => return Err(fail("timeout", "total_deadline")),
-        result = tokio::time::timeout(Duration::from_millis(config.idle_timeout_ms), request.send()) => {
+        result = tokio::time::timeout(idle, request.send()) => {
             result.map_err(|_| fail("timeout", "response_headers_idle"))?.map_err(transport_error)?
         }
     };
     if !response.status().is_success() {
-        // Never read or format an authentication error body.
-        return Err(http_error(response.status().as_u16()));
+        return Err(inference_http_error(response, &cancel, deadline, idle).await);
     }
     let mut stream = response.bytes_stream();
     let mut collector = Collector::for_request(config, &body)?;
@@ -1570,7 +1570,7 @@ pub(super) async fn complete(
             biased;
             _ = cancel.cancelled() => return Err(collector.attach(fail("cancelled", "cancelled"))),
             _ = tokio::time::sleep_until(deadline) => return Err(collector.attach(fail("timeout", "total_deadline"))),
-            result = tokio::time::timeout(Duration::from_millis(config.idle_timeout_ms), stream.next()) => {
+            result = tokio::time::timeout(idle, stream.next()) => {
                 match result {
                     Err(_) => return Err(collector.attach(fail("timeout", "stream_idle"))),
                     Ok(Some(Err(error))) => return Err(collector.attach(transport_error(error))),

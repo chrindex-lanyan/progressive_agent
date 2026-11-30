@@ -141,7 +141,7 @@ Chat 配置和投影使用[纯 build_request](<../../src/providers/chat.rs>)，�
 
 旧 v1/v2/v3 快照继续按原字段精确回放。
 
-回放从这些旧输入重建并比对 `request_sha256`，不调用模型/工具、不使用当前配置或工具表；`request_body_asset` 只是诊断副本，回放投影不依赖其内容；ZIP仍校验实际随包条目的完整性。每 Agent 每 step 有冻结时钟；重试复用该 step 快照。transport、临时限流、服务端瞬态错误以及 HTTP 429/5xx 受 `model_retry_limit` 限制。Chat Completions（OpenAI 和 DeepSeek）、Responses 与 Anthropic Messages 的流内错误只用静态白名单内的结构化 `code`/`type` 分类，不记录或回显错误正文；明确的 `insufficient_quota` / `quota_exceeded` 不重试，HTTP 状态处理不变。未知流内错误、incomplete、cancelled、protocol、unsupported、configuration、policy（含未准入）不重试；每次重试是同冻结 body 的新 attempt，重新准入并计入请求/预算。跨进程单调间隔不可比较时明确 null/原因。请求/工具预算与取消在实际开始前检查；auto-approval 模型请求也走同一持久和预算门槛。
+回放从这些旧输入重建并比对 `request_sha256`，不调用模型/工具、不使用当前配置或工具表；`request_body_asset` 只是诊断副本，回放投影不依赖其内容；ZIP仍校验实际随包条目的完整性。每 Agent 每 step 有冻结时钟；重试复用该 step 快照。transport、临时限流、服务端瞬态错误以及 HTTP 429/5xx 受 `model_retry_limit` 限制。Chat Completions（OpenAI 和 DeepSeek）、Responses 与 Anthropic Messages 的流内错误只用静态白名单内的结构化 `code`/`type` 分类；HTTP 429 仅在完整读到不超过 4 KiB 的 JSON 时检查同一额度白名单。两条路径均不重试明确的 `insufficient_quota` / `quota_exceeded`。429 正文超限、无法识别或未能在空闲与总时限内读完时，仍按状态重试；取消会停止读取。其他 HTTP 错误不读正文。错误正文不记录或回显，HTTP 诊断代码和状态不变。未知流内错误、incomplete、cancelled、protocol、unsupported、configuration、policy（含未准入）不重试；每次重试是同冻结 body 的新 attempt，重新准入并计入请求/预算。跨进程单调间隔不可比较时明确 null/原因。请求/工具预算与取消在实际开始前检查；auto-approval 模型请求也走同一持久和预算门槛。
 
 旧单 Provider 没有模型窗口声明时沿用 harness 预算，标记 `context_window_source=legacy_harness_budget`，不捏造官方模型能力。系统提示或模型切换不删除旧 reasoning/tool 配对状态；不兼容时明确拒绝并建议新会话。
 

@@ -511,9 +511,13 @@ pub(super) fn provider_error_code(error: &Value) -> Option<&str> {
         .or_else(|| error.get("type").and_then(Value::as_str))
 }
 
+fn is_quota_exhaustion(code: &str) -> bool {
+    matches!(code, "insufficient_quota" | "quota_exceeded")
+}
+
 pub(super) fn classify_provider_error(code: Option<&str>, fallback: &'static str) -> ProviderError {
     match code {
-        Some("insufficient_quota" | "quota_exceeded") => {
+        Some(code) if is_quota_exhaustion(code) => {
             fail("rate_limit", "provider_rate_limit").without_retry()
         }
         Some("rate_limit_exceeded" | "rate_limit_error") => {
@@ -539,6 +543,52 @@ pub(super) fn http_error(status: u16) -> ProviderError {
         retryable: status == 429 || (500..=599).contains(&status),
         ..fail("http", "http_status")
     }
+}
+
+/// Only a complete, small 429 body can override the status-based retry decision.
+/// Other HTTP errors (in particular authentication errors) are never read.
+pub(super) async fn inference_http_error(
+    mut response: reqwest::Response,
+    cancel: &CancellationToken,
+    deadline: Instant,
+    idle: Duration,
+) -> ProviderError {
+    const MAX_ERROR_BYTES: usize = 4096;
+    let status = response.status();
+    let fallback = http_error(status.as_u16());
+    if status != reqwest::StatusCode::TOO_MANY_REQUESTS
+        || response
+            .content_length()
+            .is_some_and(|n| n > MAX_ERROR_BYTES as u64)
+    {
+        return fallback;
+    }
+
+    let mut bytes = Vec::with_capacity(MAX_ERROR_BYTES);
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return fail("cancelled", "cancelled"),
+            // The status already arrived within the attempt. A timed-out probe
+            // cannot override it, and must not extend that attempt's deadline.
+            _ = tokio::time::sleep_until(deadline) => return fallback,
+            result = tokio::time::timeout(idle, response.chunk()) => result,
+        };
+        match chunk {
+            Ok(Ok(Some(chunk))) if chunk.len() <= MAX_ERROR_BYTES - bytes.len() => {
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(Ok(None)) => break,
+            _ => return fallback,
+        }
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return fallback;
+    };
+    if provider_error_code(value.get("error").unwrap_or(&value)).is_some_and(is_quota_exhaustion) {
+        return fallback.without_retry();
+    }
+    fallback
 }
 
 pub(super) fn transport_error(error: reqwest::Error) -> ProviderError {
@@ -1348,17 +1398,17 @@ impl ChatClient {
             .header(ACCEPT, "text/event-stream")
             .json(&body);
         admit(admission)?;
+        let idle = Duration::from_millis(self.config.idle_timeout_ms);
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(fail("cancelled", "cancelled")),
             _ = tokio::time::sleep_until(deadline) => return Err(fail("timeout", "total_deadline")),
-            result = tokio::time::timeout(Duration::from_millis(self.config.idle_timeout_ms), request.send()) => {
+            result = tokio::time::timeout(idle, request.send()) => {
                 result.map_err(|_| fail("timeout", "response_headers_idle"))?.map_err(transport_error)?
             }
         };
         if !response.status().is_success() {
-            // In particular never read or format an authentication error body.
-            return Err(http_error(response.status().as_u16()));
+            return Err(inference_http_error(response, &cancel, deadline, idle).await);
         }
         let mut stream = response.bytes_stream();
         let mut collector = Collector::new(self.config.profile);
@@ -1369,7 +1419,7 @@ impl ChatClient {
                 biased;
                 _ = cancel.cancelled() => return Err(collector.attach(fail("cancelled", "cancelled"))),
                 _ = tokio::time::sleep_until(deadline) => return Err(collector.attach(fail("timeout", "total_deadline"))),
-                result = tokio::time::timeout(Duration::from_millis(self.config.idle_timeout_ms), stream.next()) => {
+                result = tokio::time::timeout(idle, stream.next()) => {
                     match result {
                         Err(_) => return Err(collector.attach(fail("timeout", "stream_idle"))),
                         Ok(Some(Err(error))) => return Err(collector.attach(transport_error(error))),

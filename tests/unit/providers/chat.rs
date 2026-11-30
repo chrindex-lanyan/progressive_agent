@@ -877,18 +877,24 @@ async fn serve_once(
     body: Vec<u8>,
     extra_headers: &str,
 ) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
+    let header = format!(
+        "HTTP/1.1 {status} Mock\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
+        body.len()
+    );
+    serve_http_once(header, body).await
+}
+
+async fn serve_http_once(
+    header: String,
+    body: Vec<u8>,
+) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let extra_headers = extra_headers.to_owned();
     let handle = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let request = read_request(&mut socket).await;
-        let header = format!(
-            "HTTP/1.1 {status} Mock\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
-            body.len()
-        );
         socket.write_all(header.as_bytes()).await.unwrap();
-        // HTTP error callers intentionally drop without consuming the body.
+        // Some callers drop the response without consuming the entire body.
         let _ = socket.write_all(&body).await;
         request
     });
@@ -968,11 +974,17 @@ async fn loopback_success_has_one_canonical_post_and_usage_tail() {
 }
 
 #[tokio::test]
-async fn loopback_http_errors_and_redirects_are_redacted_without_retry() {
+async fn loopback_http_errors_and_redirects_keep_status_based_diagnostics() {
     for status in [400, 401, 402, 429, 503, 302] {
+        let body = if status == 429 {
+            b"fake-loopback-secret response-private".to_vec()
+        } else {
+            br#"{"error":{"code":"insufficient_quota","message":"fake-loopback-secret response-private"}}"#
+                .to_vec()
+        };
         let (base, server) = serve_once(
             status,
-            b"fake-loopback-secret response-private".to_vec(),
+            body,
             "Location: http://127.0.0.1:1/should-not-follow\r\n",
         )
         .await;
@@ -990,10 +1002,152 @@ async fn loopback_http_errors_and_redirects_are_redacted_without_retry() {
             .unwrap();
         assert_eq!(error.kind(), "http");
         assert_eq!(error.http_status(), Some(status));
+        assert_eq!(error.is_retryable(), matches!(status, 429 | 503));
         assert!(error.partial().is_none());
         let diagnostic = format!("{error} {error:?}");
         assert!(!diagnostic.contains("private") && !diagnostic.contains("secret"));
         server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn loopback_http_429_quota_is_nonretryable_for_all_native_profiles() {
+    for profile in [
+        Profile::OpenAi,
+        Profile::DeepSeek,
+        Profile::OpenAiResponses,
+        Profile::AnthropicMessages,
+    ] {
+        let upstream = if profile == Profile::AnthropicMessages {
+            json!({"type":"error","error":{"type":"quota_exceeded","message":"fixture-private"}})
+        } else {
+            json!({"error":{"code":"insufficient_quota","message":"fixture-private"}})
+        };
+        let (base_url, server) = serve_once(429, upstream.to_string().into_bytes(), "").await;
+        let adapter = ChatClient::new(
+            ProviderConfig {
+                profile,
+                base_url,
+                ..Default::default()
+            },
+            "fixture-key".into(),
+        )
+        .unwrap();
+        let body = adapter
+            .build_request(
+                &[
+                    json!({"role":"system","content":"test instructions"}),
+                    json!({"role":"user","content":"fixture"}),
+                ],
+                &[],
+            )
+            .unwrap();
+        let error = adapter
+            .complete(body, CancellationToken::new(), None)
+            .await
+            .err()
+            .unwrap();
+        server.await.unwrap();
+        assert!(!error.is_retryable(), "{profile:?}: {error}");
+        assert_eq!(error.code(), "http_status");
+        assert_eq!(error.http_status(), Some(429));
+        assert!(error.partial().is_none());
+        assert!(!format!("{error} {error:?}").contains("fixture-private"));
+    }
+}
+
+#[tokio::test]
+async fn loopback_http_429_quota_requires_complete_json_within_four_kib() {
+    let quota = br#"{"type":"quota_exceeded"}"#;
+    let mut at_limit = quota.to_vec();
+    at_limit.resize(4096, b' ');
+    let above_limit = [at_limit.as_slice(), b" "].concat();
+    let chunked = [
+        b"1000\r\n".as_slice(),
+        &at_limit,
+        b"\r\n1\r\n \r\n0\r\n\r\n",
+    ]
+    .concat();
+    for (name, bytes, headers, retryable) in [
+        ("at limit", at_limit, "Content-Length: 4096\r\n", false),
+        ("over limit", above_limit, "Content-Length: 4097\r\n", true),
+        (
+            "over limit without a declared length",
+            chunked,
+            "Transfer-Encoding: chunked\r\n",
+            true,
+        ),
+        (
+            "truncated after a valid prefix",
+            quota.to_vec(),
+            "Content-Length: 128\r\n",
+            true,
+        ),
+        (
+            "invalid JSON",
+            br#"{"type":"quota_exceeded""#.to_vec(),
+            "",
+            true,
+        ),
+        (
+            "unknown error",
+            br#"{"error":{"code":"other","message":"quota_exceeded"}}"#.to_vec(),
+            "",
+            true,
+        ),
+    ] {
+        let (base, server) = serve_http_once(
+            format!("HTTP/1.1 429 Mock\r\nConnection: close\r\n{headers}\r\n"),
+            bytes,
+        )
+        .await;
+        let adapter = local_client(base);
+        let body = adapter
+            .build_request(&[json!({"role":"user","content":"fixture"})], &[])
+            .unwrap();
+        let error = adapter
+            .complete(body, CancellationToken::new(), None)
+            .await
+            .err()
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(error.http_status(), Some(429), "{name}: {error}");
+        assert_eq!(error.is_retryable(), retryable, "{name}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn http_429_probe_stops_at_idle_deadline_or_cancellation() {
+    for (idle_ms, total_ms, cancelled) in [(25, 5000, false), (5000, 25, false), (5000, 5000, true)]
+    {
+        let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(
+            br#"{"error":{"code":"insufficient_quota"}}"#.to_vec(),
+        )])
+        .chain(futures_util::stream::pending());
+        let response = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(429)
+                .body(reqwest::Body::wrap_stream(chunks))
+                .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_millis(total_ms);
+        let (error, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                biased;
+                inference_http_error(response, &cancel, deadline, Duration::from_millis(idle_ms)),
+                async { if cancelled { cancel.cancel(); } },
+            )
+        })
+        .await
+        .unwrap();
+        if cancelled {
+            assert_eq!(error.kind(), "cancelled");
+            assert!(!error.is_retryable());
+        } else {
+            assert_eq!(error.http_status(), Some(429));
+            assert!(error.is_retryable());
+        }
     }
 }
 

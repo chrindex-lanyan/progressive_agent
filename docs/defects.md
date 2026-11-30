@@ -8,10 +8,10 @@
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
 | 2. Core、存储与 Workbench | 0 | 0 | 2 | 1 组（5 项） | 3 |
-| 3. Runtime、Provider 与团队 | 0 | 0 | 5 | 1 组（8 项） | 6 |
+| 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（8 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 1 | 1 组（5 项） | 2 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 6 | 1 组（9 项） | 7 |
-| **合计** | **0** | **0** | **14** | **5 组（28 项）** | **19** |
+| **合计** | **0** | **0** | **13** | **5 组（28 项）** | **18** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -43,10 +43,6 @@
 ---
 
 ### 2.3 Runtime、Provider 协议、上下文压缩与团队（`DEF-RT`）
-
-#### `[P2] DEF-RT-08` HTTP 429 的明确额度耗尽仍按瞬态错误重试（`PC-003`）
-- **已处理**：四个原生协议的流内错误使用[同一静态分类](../src/providers/chat.rs#L506-L534)，已知临时限流或过载仍按配置重试，明确额度耗尽不重试；[回环回归](../tests/unit/runtime/mod.rs#L2307-L2386)核对次数、冻结请求及审计脱敏。
-- **剩余方案（`M`）**：在[HTTP 状态处理](../src/providers/chat.rs#L536-L542)补 ≤4 KiB 的结构化静态白名单额度识别，四个原生协议共用，不记录或回显正文。
 
 #### `[P2] DEF-RT-11` 团队协调器在全局 `Storage` 锁内读密钥文件并建 HTTP/TLS 客户端 `［S-3 退役］`
 - **位置**：[src/runtime/team_coordinator.rs:176-188,708-728](../src/runtime/team_coordinator.rs#L708-L728)、[src/runtime/team_tools.rs:60](../src/runtime/team_tools.rs#L60)
@@ -136,6 +132,11 @@
 - **文档门禁与误报清理**：清理 14 份过期文档、修正 20 处断链与 `THIRD_PARTY_NOTICES.md`，剔除 5 项经核实为误报或过度防御噪音的条目（`deleted` 逻辑回收站可读、`journal_cache_max_bytes` 上限、`PC-002`、`python-deepseek` 重复头名校验、`RpcError deny_unknown_fields`）。
 
 ### Wave 2：Runtime 与上下文压缩
+
+<a id="def-rt-08"></a>
+
+- **`DEF-RT-08`（P2，`PC-003`）**：四种原生协议的[流内错误](../src/providers/chat.rs#L506-L538)和 [HTTP 429](../src/providers/chat.rs#L548-L592)共用额度标记白名单。429 仅以完整且不超过 4 KiB 的 JSON 判定明确额度耗尽；超限、未知或未读完仍按状态重试，既有诊断字段不变，不记录或回显正文。
+  - [流内回归](../tests/unit/runtime/mod.rs#L2308-L2387)与 [HTTP 429 回归](../tests/unit/runtime/mod.rs#L2389-L2430)核对请求次数、冻结请求和审计脱敏；[四协议与边界用例](../tests/unit/providers/chat.rs#L1013-L1152)另覆盖分块超限、截断、时限与取消。见[请求与回放契约](implementation/m1-contract.md#replay)。
 
 <a id="def-rt-17"></a>
 

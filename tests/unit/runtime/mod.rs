@@ -258,11 +258,12 @@ async fn mock_chat(State(mock): State<Mock>, Json(body): Json<Value>) -> axum::r
         .pop_front()
         .unwrap_or((200, json!({"role":"assistant","content":"done"})));
     if status != 200 {
-        return (
-            axum::http::StatusCode::from_u16(status).unwrap(),
-            "mock error",
-        )
-            .into_response();
+        let status = axum::http::StatusCode::from_u16(status).unwrap();
+        return if message.is_null() {
+            (status, "mock error").into_response()
+        } else {
+            (status, Json(message)).into_response()
+        };
     }
     if message.get("error").is_some() || message["type"] == "error" {
         let name = if message["type"] == "error" {
@@ -2382,6 +2383,49 @@ async fn chat_stream_structured_errors_control_retries_without_exposing_details(
             assert!(history.iter().any(|e| e.kind == "run.finished"
                 && e.payload["status"] == if retryable { "completed" } else { "failed" }));
         }
+    }
+}
+
+#[tokio::test]
+async fn http_429_quota_stops_retry_but_transient_429_reuses_snapshot() {
+    const PRIVATE: &str = "private fixture detail mentioning insufficient_quota";
+    for (code, retryable) in [("insufficient_quota", false), ("rate_limit_exceeded", true)] {
+        let f = fixture(
+            vec![
+                (429, json!({"error":{"code":code,"message":PRIVATE}})),
+                text("recovered"),
+            ],
+            RuntimeSettings {
+                model_retry_limit: 1,
+                max_requests: 2,
+                ..Default::default()
+            },
+        )
+        .await;
+        submit(&f).await;
+        done(&f).await;
+        let history = events(&f).await;
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1 + usize::from(retryable), "{code}");
+        if retryable {
+            assert_eq!(requests[0], requests[1]);
+        }
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| e.kind == "request.snapshot")
+                .count(),
+            1
+        );
+        let failure = history.iter().find(|e| e.kind == "model.failed").unwrap();
+        assert_eq!(failure.payload["kind"], "http");
+        assert_eq!(failure.payload["code"], "http_status");
+        assert_eq!(failure.payload["http_status"], 429);
+        assert_eq!(failure.payload["retryable"], retryable);
+        assert!(failure.payload["partial_audit_asset"].is_null());
+        assert!(!serde_json::to_string(&history).unwrap().contains(PRIVATE));
+        assert!(history.iter().any(|e| e.kind == "run.finished"
+            && e.payload["status"] == if retryable { "completed" } else { "failed" }));
     }
 }
 

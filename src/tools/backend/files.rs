@@ -230,9 +230,32 @@ impl Inner {
         }
     }
 
+    fn begin_directory_scan(
+        &self,
+        target: &DirectoryTarget,
+        cancel: &CancellationToken,
+        start: StartFn,
+        not_after: Option<std::time::Instant>,
+    ) -> Result<ProtectionSnapshot, ToolError> {
+        check_start(cancel, not_after)?;
+        self.verify_directory(target)?;
+        check_start(cancel, not_after)?;
+        start()?;
+        // No entries iterator, entry metadata or file content before admission.
+        check_start(cancel, not_after)?;
+        let protection = self.snapshot_live_protection()?;
+        check_start(cancel, not_after)?;
+        self.verify_directory(target)?;
+        if protection.contains(&self.root_path.join(&target.resolved)) {
+            return Err(err("harness_path_protected"));
+        }
+        Ok(protection)
+    }
+
     fn walk_entries(
         &self,
         target: &DirectoryTarget,
+        protection: &ProtectionSnapshot,
         cancel: &CancellationToken,
         not_after: Option<std::time::Instant>,
     ) -> Result<(Vec<WalkedEntry>, bool), ToolError> {
@@ -276,7 +299,7 @@ impl Inner {
                     continue;
                 }
                 let absolute = self.root_path.join(&display);
-                if self.protection()?.contains(&absolute) {
+                if protection.contains(&absolute) {
                     continue;
                 }
                 let metadata = match directory.symlink_metadata(&name) {
@@ -353,13 +376,7 @@ impl Inner {
         not_after: Option<std::time::Instant>,
     ) -> ToolOutcome {
         let result = (|| {
-            check_start(cancel, not_after)?;
-            self.verify_directory(&target)?;
-            check_start(cancel, not_after)?;
-            start()?;
-            // No entries iterator, entry metadata or file content before admission.
-            check_start(cancel, not_after)?;
-            self.verify_directory(&target)?;
+            let protection = self.begin_directory_scan(&target, cancel, start, not_after)?;
             let before = stamp(&target.dir.dir_metadata().map_err(io_error)?);
             let mut entries = Vec::new();
             #[cfg(test)]
@@ -379,7 +396,7 @@ impl Inner {
                 }
                 let relative = target.resolved.join(name);
                 let absolute = self.root_path.join(&relative);
-                if self.protection()?.contains(&absolute) {
+                if protection.contains(&absolute) {
                     continue;
                 }
                 // Never follow an entry symlink; omit links, hard links and devices.
@@ -519,13 +536,9 @@ impl Inner {
         not_after: Option<std::time::Instant>,
     ) -> ToolOutcome {
         let result = (|| {
-            check_start(cancel, not_after)?;
-            self.verify_directory(&target)?;
-            check_start(cancel, not_after)?;
-            start()?;
-            check_start(cancel, not_after)?;
-            self.verify_directory(&target)?;
-            let (walked, mut truncated) = self.walk_entries(&target, cancel, not_after)?;
+            let protection = self.begin_directory_scan(&target, cancel, start, not_after)?;
+            let (walked, mut truncated) =
+                self.walk_entries(&target, &protection, cancel, not_after)?;
             let mut files = Vec::new();
             for entry in walked {
                 if entry.kind != WalkKind::File {
@@ -639,13 +652,9 @@ impl Inner {
         not_after: Option<std::time::Instant>,
     ) -> ToolOutcome {
         let result = (|| {
-            check_start(cancel, not_after)?;
-            self.verify_directory(&target)?;
-            check_start(cancel, not_after)?;
-            start()?;
-            check_start(cancel, not_after)?;
-            self.verify_directory(&target)?;
-            let (walked, mut truncated) = self.walk_entries(&target, cancel, not_after)?;
+            let protection = self.begin_directory_scan(&target, cancel, start, not_after)?;
+            let (walked, mut truncated) =
+                self.walk_entries(&target, &protection, cancel, not_after)?;
             let kind = args.kind.unwrap_or(GlobKind::File);
             let mut hits = Vec::new();
             for entry in walked {

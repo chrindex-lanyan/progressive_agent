@@ -271,6 +271,90 @@ async fn host_owned_paths_and_symlink_aliases_are_not_tool_resources() {
 }
 
 #[tokio::test]
+async fn native_tools_apply_current_credential_protection() {
+    let (workspace, host) = fixture();
+    let catalog = tempfile::tempdir().unwrap();
+    let original = catalog.path().join("original");
+    let reference = catalog.path().join("reference");
+    fs::write(&original, "fixture").unwrap();
+    symlink(&original, &reference).unwrap();
+    host.protect_credentials([reference.as_path()]).unwrap();
+
+    let report = workspace.path().join("report.pdf");
+    fs::write(&report, "fixture line").unwrap();
+    fs::write(workspace.path().join("ordinary.txt"), "fixture line").unwrap();
+    let path = json!({"path":"report.pdf"});
+    let pending = host
+        .prepare(Uuid::new_v4(), "file.read", path.clone())
+        .unwrap();
+
+    let updated = catalog.path().join("updated");
+    symlink(&report, &updated).unwrap();
+    fs::rename(&updated, &reference).unwrap();
+
+    let starts = Arc::new(AtomicUsize::new(0));
+    let denied = host
+        .execute(pending, CancellationToken::new(), counted(&starts, false))
+        .await;
+    assert_eq!(denied.result["code"], "harness_path_protected");
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert_eq!(host.content_read_count(), 0);
+    for (tool, args) in [
+        ("file.read", path),
+        (
+            "document.inspect",
+            json!({"path":"report.pdf","format":"pdf"}),
+        ),
+    ] {
+        let error = host.prepare(Uuid::new_v4(), tool, args).unwrap_err();
+        assert_eq!(error.code, "harness_path_protected", "{tool}");
+    }
+    for (tool, args, field, key) in [
+        ("file.list", json!({}), "entries", "name"),
+        ("file.glob", json!({"pattern":"*"}), "entries", "path"),
+        ("file.search", json!({"query":"fixture"}), "matches", "path"),
+    ] {
+        let out = execute(&host, tool, args).await;
+        assert_eq!(out.status, "completed", "{tool}");
+        let hits = out.result[field].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{tool}");
+        assert_eq!(hits[0][key], "ordinary.txt", "{tool}");
+    }
+    assert_eq!(host.content_read_count(), 1);
+}
+
+#[tokio::test]
+async fn directory_scan_checks_current_credential_protection_after_admission() {
+    let (workspace, host) = fixture();
+    let catalog = tempfile::tempdir().unwrap();
+    let original = catalog.path().join("original");
+    let reference = catalog.path().join("reference");
+    fs::write(&original, "fixture").unwrap();
+    symlink(&original, &reference).unwrap();
+    host.protect_credentials([reference.as_path()]).unwrap();
+
+    let reports = workspace.path().join("reports");
+    fs::create_dir(&reports).unwrap();
+    let pending = host
+        .prepare(Uuid::new_v4(), "file.list", json!({"path":"reports"}))
+        .unwrap();
+    let updated = catalog.path().join("updated");
+    symlink(&reports, &updated).unwrap();
+    let denied = host
+        .execute(
+            pending,
+            CancellationToken::new(),
+            Box::new(move || {
+                fs::rename(updated, reference).unwrap();
+                Ok(())
+            }),
+        )
+        .await;
+    assert_eq!(denied.result["code"], "harness_path_protected");
+    assert_eq!(host.list_read_count(), 0);
+}
+
+#[tokio::test]
 async fn list_is_bounded_paginated_and_omits_hidden_sensitive_protected_and_links() {
     let d = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();

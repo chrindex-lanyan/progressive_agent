@@ -15,7 +15,7 @@ mod ssh_readonly;
 mod workspace_sandbox;
 use self::process::command_not_started;
 pub(crate) use self::protection::CredentialProtection;
-use self::protection::{ProtectedPath, Protection, overlaps};
+use self::protection::{ProtectedPath, Protection, ProtectionSnapshot, overlaps};
 use cap_std::fs::{
     Dir, File, Metadata, MetadataExt, OpenOptions, OpenOptionsExt, Permissions, PermissionsExt,
 };
@@ -871,7 +871,7 @@ impl Inner {
             .collect();
         check_sensitive(&resolved)?;
         let absolute = self.root_path.join(&resolved);
-        if self.protection()?.contains(&absolute) {
+        if self.snapshot_live_protection()?.contains(&absolute) {
             return Err(err("harness_path_protected"));
         }
         let parent = resolved

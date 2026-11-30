@@ -503,6 +503,36 @@ pub(super) fn fail(kind: &'static str, code: &'static str) -> ProviderError {
     }
 }
 
+/// Only structured identifiers can affect retry; free-form messages never do.
+pub(super) fn provider_error_code(error: &Value) -> Option<&str> {
+    error
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| error.get("type").and_then(Value::as_str))
+}
+
+pub(super) fn classify_provider_error(code: Option<&str>, fallback: &'static str) -> ProviderError {
+    match code {
+        Some("insufficient_quota" | "quota_exceeded") => {
+            fail("rate_limit", "provider_rate_limit").without_retry()
+        }
+        Some("rate_limit_exceeded" | "rate_limit_error") => {
+            fail("rate_limit", "provider_rate_limit")
+        }
+        Some(
+            "server_error"
+            | "internal_error"
+            | "service_unavailable"
+            | "overloaded"
+            | "overloaded_error"
+            | "api_error"
+            | "timeout"
+            | "timeout_error",
+        ) => fail("server", "provider_server_error"),
+        _ => fail("protocol", fallback),
+    }
+}
+
 pub(super) fn http_error(status: u16) -> ProviderError {
     ProviderError {
         status: Some(status),
@@ -1837,7 +1867,7 @@ impl Collector {
             serde_json::from_str(data).map_err(|_| fail("protocol", "invalid_json"))?;
         let root = object(&value)?;
         if root.contains_key("error") {
-            return Err(fail("protocol", "provider_error_event"));
+            return Err(chat_error_event(&value));
         }
         self.metadata_fields("response", root, &["choices", "usage", "error"])?;
         if let Some(usage) = root.get("usage") {
@@ -2031,6 +2061,14 @@ pub(super) fn sse_error(error: SseError) -> ProviderError {
     }
 }
 
+fn chat_error_event(root: &Value) -> ProviderError {
+    let code = root
+        .get("error")
+        .and_then(provider_error_code)
+        .or_else(|| provider_error_code(root));
+    classify_provider_error(code, "provider_error_event")
+}
+
 fn consume_events(
     collector: &mut Collector,
     events: Vec<SseEvent>,
@@ -2039,7 +2077,16 @@ fn consume_events(
     for event in events {
         if let Some(name) = &event.event {
             if name == "error" {
-                return Err(collector.attach(fail("protocol", "provider_error_event")));
+                // An error after the terminal marker is a malformed tail,
+                // not a transient provider failure that can be retried.
+                let error = if collector.done {
+                    fail("protocol", "provider_error_event")
+                } else {
+                    serde_json::from_str(&event.data)
+                        .map(|root| chat_error_event(&root))
+                        .unwrap_or_else(|_| fail("protocol", "provider_error_event"))
+                };
+                return Err(collector.attach(error));
             }
             if name != "message" {
                 return Err(collector.attach(fail("unsupported", "sse_event_type")));

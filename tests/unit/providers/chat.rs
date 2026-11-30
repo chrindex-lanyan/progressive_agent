@@ -813,6 +813,18 @@ fn in_band_errors_and_events_are_never_assistant_text() {
     assert_eq!(error.code(), "provider_error_event");
     let mut collector = Collector::new(Profile::DeepSeek);
     finish(&mut collector, "stop");
+    let late_error = consume_events(
+        &mut collector,
+        vec![SseEvent {
+            event: Some("error".into()),
+            data: json!({"error":{"code":"server_error"}}).to_string(),
+        }],
+        None,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(late_error.code(), "provider_error_event");
+    assert!(!late_error.is_retryable());
     assert_eq!(
         collector.data("[DONE]").err().unwrap().code(),
         "data_after_done"

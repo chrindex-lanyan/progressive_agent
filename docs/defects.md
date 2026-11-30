@@ -44,9 +44,9 @@
 
 ### 2.3 Runtime、Provider 协议、上下文压缩与团队（`DEF-RT`）
 
-#### `[P2] DEF-RT-08` 跨协议 SSE 错误分类与额度不重试不完整（`PC-003`）
-- **位置**：[src/providers/chat.rs:1839-1841,2040-2043](../src/providers/chat.rs#L1839-L1841)、[anthropic.rs:1668-1680](../src/providers/anthropic.rs#L1668-L1680)、[responses.rs:1534-1552](../src/providers/responses.rs#L1534-L1552)
-- **修复方案（`M`）**：抽取统一结构化错误分类器与 ≤4 KiB 静态白名单 HTTP 429 额度识别（绝不记录/回显错误正文），四协议共用。
+#### `[P2] DEF-RT-08` HTTP 429 的明确额度耗尽仍按瞬态错误重试（`PC-003`）
+- **已处理**：四个原生协议的流内错误使用[同一静态分类](../src/providers/chat.rs#L506-L534)，已知临时限流或过载仍按配置重试，明确额度耗尽不重试；[回环回归](../tests/unit/runtime/mod.rs#L2307-L2386)核对次数、冻结请求及审计脱敏。
+- **剩余方案（`M`）**：在[HTTP 状态处理](../src/providers/chat.rs#L536-L542)补 ≤4 KiB 的结构化静态白名单额度识别，四个原生协议共用，不记录或回显正文。
 
 #### `[P2] DEF-RT-11` 团队协调器在全局 `Storage` 锁内读密钥文件并建 HTTP/TLS 客户端 `［S-3 退役］`
 - **位置**：[src/runtime/team_coordinator.rs:176-188,708-728](../src/runtime/team_coordinator.rs#L708-L728)、[src/runtime/team_tools.rs:60](../src/runtime/team_tools.rs#L60)

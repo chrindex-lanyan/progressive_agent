@@ -25,8 +25,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::chat::{
-    ChatClient, Completion, Profile, ProviderConfig, ProviderError, fail, function_name,
-    http_error, nonempty_string, object, project_tools, sse_error, transport_error,
+    ChatClient, Completion, Profile, ProviderConfig, ProviderError, classify_provider_error, fail,
+    function_name, http_error, nonempty_string, object, project_tools, provider_error_code,
+    sse_error, transport_error,
 };
 use super::sse::{Decoder, SseEvent};
 
@@ -1507,48 +1508,17 @@ fn failed_reason(
 ) -> ProviderError {
     let code = response
         .and_then(|response| response.get("error"))
-        .and_then(Value::as_object)
-        .and_then(|error| error.get("code").or_else(|| error.get("type")))
-        .and_then(Value::as_str)
-        .or_else(|| {
-            root.get("error")
-                .and_then(Value::as_object)
-                .and_then(|error| error.get("code").or_else(|| error.get("type")))
-                .and_then(Value::as_str)
-        });
-    classify_error(code)
+        .and_then(provider_error_code)
+        .or_else(|| root.get("error").and_then(provider_error_code));
+    classify_provider_error(code, "provider_error")
 }
 
 fn error_event(root: &Map<String, Value>) -> ProviderError {
-    let code = root.get("code").and_then(Value::as_str).or_else(|| {
-        root.get("error")
-            .and_then(Value::as_object)
-            .and_then(|error| error.get("code").or_else(|| error.get("type")))
-            .and_then(Value::as_str)
-    });
-    classify_error(code)
-}
-
-/// Static, non-secret categories only. Provider messages, bodies and keys are
-/// never inspected or echoed.
-fn classify_error(code: Option<&str>) -> ProviderError {
-    match code {
-        Some("insufficient_quota" | "quota_exceeded") => {
-            fail("rate_limit", "provider_rate_limit").without_retry()
-        }
-        Some("rate_limit_exceeded" | "rate_limit_error") => {
-            fail("rate_limit", "provider_rate_limit")
-        }
-        Some(
-            "server_error"
-            | "internal_error"
-            | "service_unavailable"
-            | "overloaded"
-            | "timeout"
-            | "timeout_error",
-        ) => fail("server", "provider_server_error"),
-        _ => fail("protocol", "provider_error"),
-    }
+    let code = root
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| root.get("error").and_then(provider_error_code));
+    classify_provider_error(code, "provider_error")
 }
 
 // ---------------------------------------------------------------------------

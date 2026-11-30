@@ -264,6 +264,18 @@ async fn mock_chat(State(mock): State<Mock>, Json(body): Json<Value>) -> axum::r
         )
             .into_response();
     }
+    if message.get("error").is_some() || message["type"] == "error" {
+        let name = if message["type"] == "error" {
+            "event: error\n"
+        } else {
+            ""
+        };
+        return (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            format!("{name}data: {message}\n\n"),
+        )
+            .into_response();
+    }
     let mut delta = message;
     if delta["content"] == "__recall_test_dynamic_get__" {
         delta = recall_tests::dynamic_get(&body);
@@ -2292,6 +2304,87 @@ async fn retry_reuses_body_clock_and_counts_new_attempt() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0], requests[1]);
 }
+#[tokio::test]
+async fn chat_stream_structured_errors_control_retries_without_exposing_details() {
+    const PRIVATE: &str = "private fixture provider detail mentioning insufficient_quota";
+    for (profile, named) in [(Profile::OpenAi, false), (Profile::DeepSeek, true)] {
+        for (upstream, kind, code, retryable) in [
+            (
+                "rate_limit_exceeded",
+                "rate_limit",
+                "provider_rate_limit",
+                true,
+            ),
+            ("overloaded_error", "server", "provider_server_error", true),
+            (
+                "insufficient_quota",
+                "rate_limit",
+                "provider_rate_limit",
+                false,
+            ),
+            (
+                "unknown_fixture_code",
+                "protocol",
+                "provider_error_event",
+                false,
+            ),
+        ] {
+            let error = if named {
+                json!({"type":"error", "code":upstream, "message":PRIVATE})
+            } else {
+                json!({"error":{"type":upstream, "message":PRIVATE}})
+            };
+            let f = fixture_profile(
+                vec![(200, error), text("recovered")],
+                RuntimeSettings {
+                    model_retry_limit: 1,
+                    max_requests: 2,
+                    ..Default::default()
+                },
+                profile,
+            )
+            .await;
+            submit(&f).await;
+            done(&f).await;
+            {
+                let requests = f.mock.requests.lock().unwrap();
+                assert_eq!(
+                    requests.len(),
+                    1 + usize::from(retryable),
+                    "{profile:?}: {upstream}"
+                );
+                if retryable {
+                    assert_eq!(requests[0], requests[1], "retry uses the frozen request");
+                }
+            }
+            let history = events(&f).await;
+            assert_eq!(
+                history
+                    .iter()
+                    .filter(|e| e.kind == "request.snapshot")
+                    .count(),
+                1
+            );
+            let failure = history.iter().find(|e| e.kind == "model.failed").unwrap();
+            assert_eq!(failure.payload["kind"], kind, "{profile:?}: {upstream}");
+            assert_eq!(failure.payload["code"], code);
+            assert_eq!(failure.payload["http_status"], Value::Null);
+            assert_eq!(failure.payload["retryable"], retryable);
+            let reference: AssetRef =
+                parse(failure.payload["partial_audit_asset"].clone()).unwrap();
+            let audit = f
+                .runtime
+                .db(move |store| store.read_asset(&reference))
+                .await
+                .unwrap();
+            assert!(!String::from_utf8(audit).unwrap().contains(PRIVATE));
+            assert!(!serde_json::to_string(&history).unwrap().contains(PRIVATE));
+            assert!(history.iter().any(|e| e.kind == "run.finished"
+                && e.payload["status"] == if retryable { "completed" } else { "failed" }));
+        }
+    }
+}
+
 #[tokio::test]
 async fn authentication_failure_never_retries() {
     let f = fixture(

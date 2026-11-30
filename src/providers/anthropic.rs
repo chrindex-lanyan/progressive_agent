@@ -30,8 +30,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::chat::{
-    ChatClient, Completion, Profile, ProviderConfig, ProviderError, fail, function_name,
-    http_error, nonempty_string, object, project_tools, sse_error, transport_error,
+    ChatClient, Completion, Profile, ProviderConfig, ProviderError, classify_provider_error, fail,
+    function_name, http_error, nonempty_string, object, project_tools, provider_error_code,
+    sse_error, transport_error,
 };
 use super::sse::{Decoder, SseEvent};
 use crate::compaction::{L2_SUMMARY_PREFIX, L2_SYNTHETIC_REASONING};
@@ -1668,15 +1669,9 @@ fn provider_error_event(data: &str) -> ProviderError {
 fn provider_error_map(root: &Map<String, Value>) -> ProviderError {
     let code = root
         .get("error")
-        .and_then(Value::as_object)
-        .and_then(|error| error.get("type"))
-        .and_then(Value::as_str)
+        .and_then(provider_error_code)
         .or_else(|| root.get("type").and_then(Value::as_str));
-    match code {
-        Some("rate_limit_error") => fail("rate_limit", "provider_rate_limit"),
-        Some("overloaded_error") | Some("api_error") => fail("server", "provider_server_error"),
-        _ => fail("protocol", "provider_error"),
-    }
+    classify_provider_error(code, "provider_error")
 }
 
 // ---------------------------------------------------------------------------

@@ -96,6 +96,49 @@ fn revision_query_pages_more_than_twenty_rows_and_reports_pruned_history() {
 }
 
 #[test]
+fn item_archive_keeps_revisions_within_configured_retention() {
+    let f = fixture_with(KbLimits {
+        revision_retention: 2,
+        ..KbLimits::default()
+    });
+    let (category, _) = f.category("Archive retention", None);
+    let (item, revision) = f.item(category, "Item", "initial body", "active");
+    f.ok(
+        "kb.item.update",
+        json!({"id":item,"expected_revision":revision,"body":"edited body"}),
+    );
+    let before = query(&f, item, json!({}));
+    assert_eq!(before["total"], 2);
+    assert_eq!(before["retention"]["oldest_seq"], 1);
+
+    let receipt = f.ok(
+        "kb.item.archive",
+        json!({"id":item,"expected_revision":before["item_revision"]}),
+    );
+    assert_eq!(receipt["archived"], true);
+    assert_eq!(receipt["revision"], 3);
+    let archived = query(&f, item, json!({}));
+    assert_eq!(archived["total"], 2);
+    assert_eq!(archived["item_revision"], 3);
+    assert_eq!(archived["revisions"][0]["change_summary"], "item.archive");
+    assert_eq!(archived["revisions"][0]["seq"], 3);
+    assert_eq!(archived["revisions"][1]["seq"], 2);
+    assert_eq!(
+        archived["retention"],
+        json!({"configured_limit":2,"oldest_seq":2,"newest_seq":3,"complete_from_creation":false})
+    );
+
+    assert_eq!(
+        f.ok(
+            "kb.item.archive",
+            json!({"id":item,"expected_revision":receipt["revision"]}),
+        ),
+        receipt
+    );
+    assert_eq!(query(&f, item, json!({})), archived);
+}
+
+#[test]
 fn revision_query_changes_invalidate_pages_but_pending_or_rejected_review_does_not() {
     let (f, item) = setup();
     let first = query(&f, item, json!({"limit":1}));

@@ -100,9 +100,9 @@
 - **位置**：[src/storage/kb.rs:80-98,10965,11044](../src/storage/kb.rs#L80-L98)
 - **修复方案（`S`）**：活跃工作区/全局 scope 启动时执行一次有界裁剪（或随 `S-2` 直接退役 `kb_audits`/`kb_ops`）。
 
-#### `[P2] DEF-KB-07` `KB-008` 归档条目挂死待审提案且绕过修订保留上限
-- **位置**：[src/storage/kb.rs:888-926,4202,4491-4494](../src/storage/kb.rs#L888-L926)
-- **修复方案（`S`–`M`）**：归档前拦阻存在待审提案的条目，修订裁剪改用 `limits.revision_retention`，提案审批对已归档目标返回 `kb_item_archived`。
+#### `[P2] DEF-KB-07` `KB-008` 归档条目挂死待审提案
+- **已验证（修订保留）**：[条目归档](../src/storage/kb.rs#L880-L918)复用现有 `revision_retention`；[历史查询回归](../tests/unit/kb_revision_query.rs#L99)确认上限为 2 时只保留修订 3、2，重复归档不再产生修订。
+- **剩余（`S`–`M`）**：归档前拦阻存在未归档待审提案的条目；[提案审批](../src/storage/kb.rs#L4132)对遗留已归档目标返回 `kb_item_archived`。
 
 #### `[P2] DEF-KB-09` KB 合并应用提交阶段触发配额超限时卡死在 `applying` `［S-2 退役］`
 - **位置**：[src/storage/kb.rs:5619,5853-5892](../src/storage/kb.rs#L5853-L5892)、[src/storage/kb_quota.rs:301-314](../src/storage/kb_quota.rs#L301-L314)

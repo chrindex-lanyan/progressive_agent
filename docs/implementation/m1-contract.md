@@ -294,7 +294,7 @@ WebUI 优先使用独立图能力，将选定类型发送给 Core；类型、深
 
 `kb.item.get` 的详情快照仍最多返回最近 20 条修订，旧 `kb.revision.list` 保持原行为。独立能力 `kb.revision.query` 提供保留历史的元数据分页：严格接受 scope、非 nil item_id、offset（0..1e6，默认 0）、limit（1..100，默认 20）和可选 expected_item_revision；offset>0 必须携带首个响应的 item_revision。条目已变化时返回 kb_revision_query_changed，须显式重新读取第一页。
 
-响应包含 scope/item_id/item_revision/offset/limit/total/revisions，以及 projection=revision_metadata、consistency=item_revision 和 retention。retention 给出当前 configured_limit、实际 oldest_seq/newest_seq 和 complete_from_creation；默认保留 50 条，可配置 1..1000，调整配置不会恢复已删除历史。只有记录数及首尾版本完整覆盖创建到当前版本时才报告完整，空记录或截断不冒充完整演进。
+响应包含 scope/item_id/item_revision/offset/limit/total/revisions，以及 projection=revision_metadata、consistency=item_revision 和 retention。retention 给出当前 configured_limit、实际 oldest_seq/newest_seq 和 complete_from_creation；默认保留 50 条，可配置 1..1000。条目归档生成 `item.archive` 修订时同样按该上限保留最近的修订；调整配置不会恢复已删除历史。只有记录数及首尾版本完整覆盖创建到当前版本时才报告完整，空记录或截断不冒充完整演进。
 
 同一只读事务读取条目版本、保留范围和按 seq 倒序排列的页面；查询不加载正文或 changed_json，也不写审计。每行只含修订身份、seq、变更摘要、置信度前后值、操作者和时间。workspace 使用当前身份，global 每页持有 read Grant 并与撤权串行；归档可读，重启不恢复授权。候选创建和拒绝不产生正式修订，不使该条目的历史页失效；批准生效、直接编辑及其他实际版本变化会使旧页失效。
 

@@ -884,6 +884,7 @@ impl Storage {
         expected_revision: u64,
         proposal: bool,
         actor: &str,
+        revision_retention: usize,
     ) -> KbResult<Value> {
         let scope_id = self.kb_scope_id(scope)?.to_string();
         self.kb_write_repair(|tx| {
@@ -907,7 +908,7 @@ impl Storage {
                 let id_text = id.to_string();
                 if let Some(confidence) = confidence {
                     insert_revision(tx, &scope_id, &id_text, revision + 1, action,
-                        &json!({"archived": true}), confidence, confidence, actor, usize::MAX)?;
+                        &json!({"archived": true}), confidence, confidence, actor, revision_retention)?;
                 }
                 audit(tx, scope, None, &scope_id, confidence.map(|_| id_text.as_str()), action, actor,
                     &json!({"id": id, "revision": revision + 1}))?;

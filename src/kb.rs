@@ -3002,6 +3002,7 @@ impl KbService {
                         args.expected_revision,
                         method == "kb.proposal.archive",
                         &actor(subject),
+                        self.limits.revision_retention,
                     )
                 })
             }

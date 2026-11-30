@@ -609,6 +609,117 @@ async fn ctx03_fixed_prefix_grows_after_reuse_and_restart_without_relaxing_the_g
     check_frozen_export(&f);
 }
 
+async fn fitting_prefix_progression(manual: bool, tail_bytes: usize, extend: bool) {
+    let mut replies = vec![l2_reply("verified old summary"), text("seed main")];
+    if extend {
+        replies.push(l2_reply("continued summary"));
+    }
+    replies.push(text("next main"));
+    let f = deepseek_fixture(replies, None, None).await;
+    // The original a/b pair (18 KB) fits the initial summary, but re-encoding
+    // it together with c crosses the input cap. A carried summary leaves room
+    // for c while the large recent tail independently controls main pressure.
+    for content in ["c".repeat(246_000), "d".repeat(tail_bytes)] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    context_turn(&f, "seed the prior summary", true).await;
+    context_turn(&f, "keep this latest input", manual).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    let history = events(&f).await;
+    let summaries: Vec<_> = context_events(&history, "context.summary").collect();
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].payload["covered_count"], 2);
+    assert_eq!(
+        summaries[1].payload["mode"],
+        if manual { "manual" } else { "automatic" }
+    );
+    let main = context_events(&history, "request.snapshot").last().unwrap();
+    assert_eq!(main.payload["purpose"], "main");
+    let plan = &main.payload["context_plan_summary"];
+    let before = plan["before_bytes"].as_u64().unwrap() + 256;
+    let after = plan["after_bytes"].as_u64().unwrap() + 256;
+    assert!(before <= u64::from(DECLARED_WINDOW));
+    assert!(after < before);
+    assert_eq!(before >= u64::from(DECLARED_WINDOW) * 9 / 10, !manual);
+
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(
+        candidates.len(),
+        if extend { 2 } else { 1 },
+        "new summary only for useful advancement"
+    );
+    assert_eq!(summaries[1].payload["reused"], !extend);
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), if extend { 4 } else { 3 });
+        if extend {
+            let extension = &candidates[1].payload["extension"];
+            assert_eq!(
+                extension["previous_candidate_id"],
+                json!(candidates[0].event_id)
+            );
+            assert_eq!(extension["previous_covered"], 2);
+            assert!(extension["covered"].as_u64().unwrap() > 2);
+            let input = requests[2]["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            let data: Value = serde_json::from_str(input.split_once('\n').unwrap().1).unwrap();
+            assert!(
+                data["prior_summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("verified old summary")
+            );
+            assert_eq!(
+                data["messages"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap()
+                    .len(),
+                246_000
+            );
+        } else {
+            assert!(after < u64::from(DECLARED_WINDOW) * 9 / 10);
+            assert_eq!(
+                summaries[1].payload["candidate_event_id"],
+                json!(candidates[0].event_id)
+            );
+        }
+        assert!(
+            requests.last().unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| {
+                    m["role"] == "user"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("keep this latest input"))
+                })
+        );
+    }
+    check_frozen_export(&f);
+}
+
+#[tokio::test]
+async fn ctx03_fitting_prefix_advances_on_manual_compact() {
+    fitting_prefix_progression(true, 16, true).await;
+}
+
+#[tokio::test]
+async fn ctx03_fitting_prefix_advances_under_continued_soft_pressure() {
+    fitting_prefix_progression(false, 690_000, true).await;
+}
+
+#[tokio::test]
+async fn ctx03_fitting_prefix_reuses_when_old_summary_relieves_soft_pressure() {
+    fitting_prefix_progression(false, 643_000, false).await;
+}
+
 #[tokio::test]
 async fn ctx03_multiple_extensions_respect_the_explicit_cap_and_reject_broken_lineage() {
     const CAP: usize = 900_000;

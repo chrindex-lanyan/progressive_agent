@@ -758,6 +758,22 @@ impl RuntimeService {
         }
     }
 
+    fn compaction_pressure(step: &Step, bytes: usize) -> (bool, Option<usize>) {
+        let window = step.model.capabilities.context_window;
+        let input_cap = step.settings.effective_input_budget(window);
+        let threshold = crate::compaction::pressure_threshold(
+            window,
+            step.model.config.max_output_tokens,
+            input_cap,
+        );
+        // The conservative admission estimate can reject earlier than the
+        // density estimate; start before it reaches the hard gate.
+        let under_pressure = threshold
+            .is_some_and(|limit| crate::compaction::pressure_input_tokens(bytes) >= limit)
+            || bytes.saturating_add(256) >= input_cap - input_cap / 10;
+        (under_pressure, threshold)
+    }
+
     /// Try compaction under soft pressure or hard admission failure. A queued
     /// manual request still forces L2, independently of pressure.
     async fn prepare_main_request_plan(
@@ -820,20 +836,8 @@ impl RuntimeService {
         )?;
         let gate = Self::gate_failure(step, body_bytes.len());
         let raw_fits = gate.is_none();
-        let window = step.model.capabilities.context_window;
-        let input_cap = step.settings.effective_input_budget(window);
-        let threshold = crate::compaction::pressure_threshold(
-            window,
-            step.model.config.max_output_tokens,
-            input_cap,
-        );
-        let under_pressure = |bytes: usize| {
-            threshold.is_some_and(|limit| crate::compaction::pressure_input_tokens(bytes) >= limit)
-                // The conservative admission estimate can reject earlier than the
-                // density estimate; start before it reaches the hard gate.
-                || bytes.saturating_add(256) >= input_cap - input_cap / 10
-        };
-        if raw_fits && !manual && !under_pressure(body_bytes.len()) {
+        let (under_pressure, threshold) = Self::compaction_pressure(step, body_bytes.len());
+        if raw_fits && !manual && !under_pressure {
             return Ok(None);
         }
         let failure = gate.unwrap_or(GateFailure::Budget);
@@ -986,7 +990,9 @@ impl RuntimeService {
                 )
                 .await;
         }
-        if settings.l2_enabled && (manual || (raw_fits && under_pressure(after_bytes.len()))) {
+        if settings.l2_enabled
+            && (manual || (raw_fits && Self::compaction_pressure(step, after_bytes.len()).0))
+        {
             let pending = self
                 .prepare_l2(
                     session,
@@ -1158,6 +1164,8 @@ impl RuntimeService {
         max_input: usize,
         before_bytes: usize,
         remaining_requests: u64,
+        manual: bool,
+        fallback_raw: bool,
     ) -> Result<Option<L2Input>, RpcError> {
         use crate::{compaction, projection};
         let selection = json!(step.model.selection);
@@ -1224,22 +1232,30 @@ impl RuntimeService {
             return Ok(None);
         };
         if coverage.len() > count && remaining_requests >= 2 {
-            let mut previous_view = view.to_vec();
-            previous_view.splice(
-                1..=count,
-                [compaction::l2_summary_message(
-                    &verified.rendered,
-                    &step.model.config,
-                )],
-            );
-            let (_, previous_bytes, _) = Self::build_main_body(
-                step,
-                &previous_view,
-                &prefix.tools,
-                auxiliary,
-                prefix.failure_reminder.as_ref(),
-            )?;
-            if Self::l2_admission(step, before_bytes, previous_bytes.len()).is_err()
+            // A fitting /compact explicitly requests more coverage; soft
+            // pressure alone does not justify another call if reuse relieves it.
+            let should_advance = if fallback_raw && manual {
+                true
+            } else {
+                let mut previous_view = view.to_vec();
+                previous_view.splice(
+                    1..=count,
+                    [compaction::l2_summary_message(
+                        &verified.rendered,
+                        &step.model.config,
+                    )],
+                );
+                let (_, previous_bytes, _) = Self::build_main_body(
+                    step,
+                    &previous_view,
+                    &prefix.tools,
+                    auxiliary,
+                    prefix.failure_reminder.as_ref(),
+                )?;
+                Self::l2_admission(step, before_bytes, previous_bytes.len()).is_err()
+                    || (fallback_raw && Self::compaction_pressure(step, previous_bytes.len()).0)
+            };
+            if should_advance
                 && let Ok(input) =
                     compaction::l2_summary_input_after(view, sources, &coverage, prior)
             {
@@ -1262,9 +1278,9 @@ impl RuntimeService {
         Ok(None)
     }
 
-    /// One automatic L2 attempt after L1 failed the gate. It freezes the current
-    /// step model/settings, sends at most one tool-free summary request, and only
-    /// publishes a plan after the rebuilt L1+L2 request fits.
+    /// One L2 attempt at a pressure, admission, or manual boundary. It freezes
+    /// the step model/settings, sends at most one tool-free summary request, and
+    /// only publishes a plan after the rebuilt main request is admitted.
     #[allow(clippy::too_many_arguments)]
     async fn prepare_l2(
         &self,
@@ -1374,8 +1390,8 @@ impl RuntimeService {
                 )
                 .await;
         };
-        let advanced = if !fallback_raw {
-            self.advance_l2(
+        let advanced = self
+            .advance_l2(
                 step,
                 prefix,
                 history,
@@ -1387,11 +1403,10 @@ impl RuntimeService {
                 max_summary_input,
                 before_body_bytes,
                 remaining_requests,
+                manual,
+                fallback_raw,
             )
-            .await?
-        } else {
-            None
-        };
+            .await?;
         let L2Input {
             coverage,
             user: summary_user,

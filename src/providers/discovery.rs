@@ -8,8 +8,8 @@
 //!
 //! OpenAI-compatible and Responses profiles issue one unpaginated request.
 //! Anthropic Messages follows bounded after_id cursors. Every page is
-//! streamed under connect/idle/total/cancel bounds and the aggregate response
-//! budget plus the unique-model cap stop parsing early with explicit truncation.
+//! streamed under connect/idle/total/cancel and aggregate byte bounds. The
+//! page and model caps report truncation if more data remains.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -30,7 +30,7 @@ use super::chat::{
 
 /// Anthropic pages are one bounded page at a time and at most this many pages.
 pub(crate) const MAX_PAGES: usize = 8;
-/// Unique models per discovery result. Reaching the cap stops parsing.
+/// Maximum number of unique models returned by one discovery.
 pub(crate) const MAX_MODELS: usize = 1024;
 /// Anthropic page size requested from the provider.
 pub(crate) const PAGE_LIMIT: usize = 1000;
@@ -347,6 +347,10 @@ async fn discover_anthropic(
         if !meta.has_more {
             break;
         }
+        if state.models.len() >= MAX_MODELS {
+            state.truncated = true;
+            break;
+        }
         let cursor = meta
             .cursor
             .ok_or_else(|| fail("protocol", "invalid_models_cursor"))?;
@@ -358,8 +362,8 @@ async fn discover_anthropic(
     Ok(())
 }
 
-/// Parses one already size-bounded page. Returns None when the unique-model
-/// cap was reached, which stops pagination with truncated=true.
+/// Parses one already size-bounded page. Returns None if another unique model
+/// would exceed the cap, which stops discovery with truncated=true.
 fn consume_page(
     bytes: &[u8],
     anthropic: bool,
@@ -400,10 +404,6 @@ fn consume_page(
             display_name,
             suggested_id,
         });
-        if state.models.len() >= MAX_MODELS {
-            state.truncated = true;
-            return Ok(None);
-        }
     }
     if !anthropic {
         return Ok(Some(PageMeta {

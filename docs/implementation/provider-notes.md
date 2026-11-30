@@ -181,12 +181,14 @@ v4～v7 的 request_instructions 保留原 instructions。项目 AGENTS、会话
 
 一次性 key 只用于本次发现请求。持久目录和凭据的变更仍由设置保存接口负责。
 
+<a id="model-discovery-limits"></a>
+
 ### 管理请求与限额
 
 - OpenAI/DeepSeek/Responses：单页 `GET base + /models`，Bearer 认证。
 - Anthropic：`x-api-key` 与固定版本头，`limit=1000`，按 `after_id=last_id` 有界翻页。
 - 响应流受 connect/idle/total/cancel/redirect 限制，HTTP 错误 body 跳过读取，返回受控诊断。
-- 聚合上限为 1 MiB、8 页、1024 个唯一模型；重复或缺失游标、畸形页、字节溢出返回错误。
+- 聚合上限为 1 MiB、8 页、1024 个唯一模型；重复或缺失游标、畸形页、字节溢出返回错误。恰好收齐 1024 个唯一模型且列表读完时，不因条数标记截断。若同页还有未纳入的唯一模型，或已满额且上游声明还有后页，则标记 `truncated=true`，不再请求下一页。
 - compact report 上限为 960 KiB；超限保留稳定前缀并标记 `truncated=true`。内部 frame 上限仍为 1 MiB。
 
 结果仅含 `provider_id/profile/models/truncated/pages`，模型项仅含 `wire_model/display_name/suggested_id`。context、vision、thinking、tools 等能力由独立配置与验证提供。

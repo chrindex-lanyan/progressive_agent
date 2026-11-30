@@ -8,10 +8,10 @@
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
-| 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（7 项） | 5 |
+| 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（6 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（5 项） | 1 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（9 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（25 项）** | **11** |
+| **合计** | **0** | **0** | **6** | **5 组（24 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -51,8 +51,8 @@
 - **位置**：[src/runtime/team_coordinator.rs:195-198,742-761,791-817](../src/runtime/team_coordinator.rs#L742-L761)
 - **修复方案（`M`）**：锁外预解析 `ActiveModel` 并在 `TeamActivity` 暴露最近跳过原因（或随 `S-3` 移除）。
 
-#### `[P3] DEF-RT-18` 有效清理项（7 项）
-- **`Quick Fix`**（4 项）：[discovery.rs:403-406](../src/providers/discovery.rs#L403-L406) 满 1024 条 off-by-one；[questions.rs:407,472-479](../src/runtime/questions.rs#L472-L479) 截止临界点一次判定；[jobs.rs:478-503,706-725](../src/jobs.rs#L478-L503) 已有前台回复跳过多余 `job_completion` 唤醒；[team_tools.rs:980](../src/runtime/team_tools.rs#L980) 审计 `effect` 修正。
+#### `[P3] DEF-RT-18` 有效清理项（6 项）
+- **`Quick Fix`**（3 项）：[questions.rs:407,472-479](../src/runtime/questions.rs#L472-L479) 截止临界点一次判定；[jobs.rs:478-503,706-725](../src/jobs.rs#L478-L503) 已有前台回复跳过多余 `job_completion` 唤醒；[team_tools.rs:980](../src/runtime/team_tools.rs#L980) 审计 `effect` 修正。
 - **`Defer`**（3 项）：`TA-005` 黑板共享读锁、`TA-006` 成员暂停/更新/删除接口、[runner.rs:1144,1214](../src/runtime/runner.rs#L1144) 抢占白耗 `rounds_started`。
 
 ---
@@ -119,6 +119,10 @@
 <a id="def-rt-18-sse-comment"></a>
 
 - **`DEF-RT-18`（P3，SSE 注释）**：[共享解码器](../src/providers/sse.rs#L222-L232)只对以 `:` 开头、原本就会被丢弃的注释内容跳过 UTF-8 校验；仍按原行长上限和结束符处理，非注释行仍严格校验。[分片回归](../tests/unit/providers/sse.rs#L119-L144)覆盖坏编码注释、后续坏数据即时拒绝与注释行超限；[回环回复回归](../tests/unit/providers/chat.rs#L944-L975)确认遇到坏编码心跳仍交付正文与用量。
+
+<a id="def-rt-18-discovery-cap"></a>
+
+- **`DEF-RT-18`（P3，模型发现条数）**：[页内去重](../src/providers/discovery.rs#L381-L407)只在遇到额外的唯一模型时按条数标截断；[Anthropic 翻页](../src/providers/discovery.rs#L341-L361)在满额且上游声明还有后页时标截断，不多发 GET。[单页回归](../tests/unit/providers/discovery.rs#L1072-L1096)和[分页回归](../tests/unit/providers/discovery.rs#L921-L944)确认确切的 1024 条、尾端重复项、超额及满额但仍有后页的区别。原有字节、页数与安全边界不变，见[发现限额](implementation/provider-notes.md#model-discovery-limits)。
 
 ### Wave 2：KB 与历史授权
 

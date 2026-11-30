@@ -28,9 +28,11 @@
 
 ### 2.2 Core、存储持久化、Workbench 与接入传输（`DEF-CORE`）
 
-#### `[P2] DEF-CORE-03` 授权文档与资产分块下载在全局存储锁内 O(N²) 重读整份文件与日志 `［减法优先 / S-1 可根除］`
-- **位置**：[src/core/attachment_grants.rs:105,153-194](../src/core/attachment_grants.rs#L153-L194)、[src/core.rs:3346-3355](../src/core.rs#L3346-L3355)
-- **修复方案（`M`）**：取消每块重扫与锁内大 I/O——锁内仅做 O(1) 权限校验，锁外按 `offset..end` 读取分块（仅首次校验摘要）。
+<a id="def-core-03"></a>
+
+#### `[P2] DEF-CORE-03` 文档 Grant 分块下载仍在全局存储锁内重读整份文件与日志 `［减法优先 / S-1 可简化］`
+- **已验收**：[普通会话资产](#def-core-03-assets)不再持锁读取，也不逐页重读整件；临时导出另见 `DEF-CORE-06`。
+- **待验收**：[文档 Grant](../src/core/attachment_grants.rs#L141-L194)仍逐页验证下载审计、消费证据并读取整件。保留同登录下载 ID、单次耐久审计、消费绑定和实时撤权；复用普通资产的分块读取，不迁移 SQLite/JSONL。
 
 #### `[P2] DEF-CORE-06` 会话导出两次全扫日志、逐资产加全局锁且下载每块重哈希整包 `［减法优先 / S-1 可大幅简化］`
 - **位置**：[src/exports.rs:320-385,1151-1190](../src/exports.rs#L1151-L1190)、[src/bundle.rs:2932-2991](../src/bundle.rs#L2932-L2991)
@@ -152,6 +154,10 @@
 ### Wave 2：Core 会话与 Workbench
 
 - **`DEF-CORE-02`（P2）**：停止／恢复、生命周期、会话设置、工具核验与自动化结果复用现有状态窗口，含状态的通知同样不带完整输入或运行历史。保留旧 `session.state` 查询及各操作回执字段。[真实 Workbench worker 回归](../tests/native_workspace_service.rs#L1467)用 12 条共 1,152 KiB 的合法排队输入复现旧停止回执 `-32041`，修复后停止、订阅和归档回读均通过，未开启模型运行。
+
+<a id="def-core-03-assets"></a>
+
+- **`DEF-CORE-03` 普通会话资产（P2，已验收子项）**：[锁内授权与返回前复查](../src/core.rs#L3484-L3507)仍保护会话和文档归属。[锁外分页](../src/storage/assets.rs#L395-L483)首次或文件版本变化时流式校验整件摘要，仅保留目标页与分块摘要；命中后只读取覆盖目标页的块并校验。[RPC 回归](../tests/unit/core/asset_request.rs#L72)检查多个不对齐页字节一致、游标及 EOF 原样、稳定文件只全验一次、缓存不授予新权限、同尺寸损坏仍拒绝交付。文档 Grant 尚未验收。
 
 - **`DEF-CORE-04`（P2）**：两层 Workbench [共用输出编码](../src/workbench_worker.rs#L630)，超过 1 MiB 的回执返回 `-32041`，仅当错误帧装不下原 `id` 时降为 `null`。超限会话通知在原客户端及工作区路由上换成已有的轻量 `session.state` 提示，保留真实的生命周期与修订，不改变队列滞后处理。真实 UDS 回归覆盖[两层回执](../tests/native_workspace_service.rs#L1549)和[两层通知](../tests/native_workspace_service.rs#L1596-L1605)超限，同一连接可继续收取事件和读状态；[WebUI 对账用例](../plugins/webui/tests/frontend/events.test.mjs#L109)确认提示触发读窗而非重连。
 

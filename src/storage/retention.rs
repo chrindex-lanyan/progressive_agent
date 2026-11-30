@@ -343,6 +343,7 @@ fn open_offline_inner(data: &Path, require_settled: bool) -> Result<Storage> {
         workspace_gate: crate::workspace_gate::WorkspaceGate::new(true),
         workspace_root: None,
         poisoned: Arc::new(AtomicBool::new(false)),
+        asset_pages: Default::default(),
         boundaries: HashMap::new(),
         recent: Default::default(),
         archive_sweep: None,

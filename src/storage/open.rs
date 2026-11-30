@@ -1316,6 +1316,7 @@ impl Storage {
             #[cfg(target_os = "linux")]
             workspace_root,
             poisoned: Arc::new(AtomicBool::new(false)),
+            asset_pages: Default::default(),
             boundaries: HashMap::new(),
             recent: Default::default(),
             archive_sweep: None,

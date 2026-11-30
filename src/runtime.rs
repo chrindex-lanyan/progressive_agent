@@ -1929,7 +1929,7 @@ impl RuntimeService {
                 let event = event
                     .filter(|event| crate::projection::is_history(event))
                     .ok_or_else(preview_not_found)?;
-                Ok((event, version, store.transcript_assets()))
+                Ok((event, version, store.workspace_assets()))
             })
             .await?;
         let cache = self.transcript_preview_cache.clone();

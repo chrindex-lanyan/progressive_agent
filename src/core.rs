@@ -3482,14 +3482,27 @@ impl Core {
                 }
                 let store = self.storage.clone();
                 tokio::task::spawn_blocking(move || {
-                    let store=store.lock().map_err(|_|internal())?;
-                    store.get_session(args.session_id)?;
-                    store.check_input_document_asset_scope(args.session_id, &args.reference)?;
-                    let bytes=store.read_requested_asset(&args.reference)?;
-                    let offset=args.offset.unwrap_or(0);
-                    if offset>bytes.len() as u64 { return Err(RpcError::invalid_params("asset offset is outside content")); }
-                    let end=(offset as usize).saturating_add(limit).min(bytes.len());
-                    Ok(json!({"data_base64":base64::engine::general_purpose::STANDARD.encode(&bytes[offset as usize..end]),"next_offset":end,"eof":end==bytes.len(),"bytes":bytes.len()}))
+                    let authorize = |store: &Storage| {
+                        store.get_session(args.session_id)?;
+                        store.check_input_document_asset_scope(args.session_id, &args.reference)
+                    };
+                    let assets = {
+                        let store = store.lock().map_err(|_| internal())?;
+                        authorize(&store)?;
+                        store.workspace_assets()
+                    };
+                    let offset = args.offset.unwrap_or(0);
+                    let page = assets.requested_page(&args.reference, offset, limit);
+                    {
+                        // While the lock was released the asset may have become
+                        // a registered document, or the session may have retired.
+                        let store = store.lock().map_err(|_| internal())?;
+                        authorize(&store)?;
+                    }
+                    let (page, bytes) = page?;
+                    let end = offset + page.len() as u64;
+                    Ok(json!({"data_base64":base64::engine::general_purpose::STANDARD.encode(page),
+                        "next_offset":end,"eof":end==bytes,"bytes":bytes}))
                 }).await.map_err(|_|internal())?
             }
             "session.replay" => {

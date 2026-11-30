@@ -66,3 +66,120 @@ async fn caller_asset_errors_do_not_cancel_a_live_request_but_real_corruption_fa
             core.shutdown();core.drain_runtime(Duration::from_secs(1)).await;server.abort();let _=server.await;
         }).await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_asset_pages_verify_once_and_fail_closed_on_same_size_damage() {
+    use crate::document_uploads::{DocumentFormat, LoadedDocument};
+    use base64::Engine;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut store = Storage::open(&data, dir.path()).unwrap();
+    let session = store.create_session(Uuid::new_v4(), "paged asset").unwrap();
+    let document_owner = store
+        .create_session(Uuid::new_v4(), "document owner")
+        .unwrap();
+    let bytes: Vec<u8> = (0..(3 * 65_536 + 777)).map(|n| (n % 251) as u8).collect();
+    let reference = store.put_asset(&bytes).unwrap();
+    let reader = store.workspace_assets();
+    let core = Core::new(store, 2);
+    core.configure_runtime(
+        Arc::new(ToolHost::new(dir.path(), Default::default()).unwrap()),
+        None,
+        None,
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    core.initialized();
+    let owner = Uuid::new_v4();
+    let client = core
+        .handle(owner, "client.open", json!({"key":"asset-pages"}))
+        .await
+        .unwrap()["client_ref"]
+        .clone();
+    let read = |session_id, offset: usize| {
+        rpc(
+            &core,
+            owner,
+            &client,
+            "session.asset",
+            json!({"session_id":session_id,"reference":reference,"offset":offset,"limit":49_151}),
+        )
+    };
+    let mut downloaded = Vec::new();
+    for offset in (0..bytes.len()).step_by(49_151) {
+        let response = read(session.id, offset).await;
+        assert!(response.get("error").is_none(), "{response}");
+        let page = &response["result"];
+        let end = (offset + 49_151).min(bytes.len());
+        assert_eq!(page["next_offset"], end);
+        assert_eq!(page["bytes"], bytes.len());
+        assert_eq!(page["eof"], end == bytes.len());
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(page["data_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded, bytes[offset..end]);
+        downloaded.extend(decoded);
+    }
+    assert_eq!(downloaded, bytes);
+    let end = read(session.id, bytes.len()).await;
+    assert_eq!(end["result"]["data_base64"], "");
+    assert_eq!(end["result"]["eof"], true);
+    assert_eq!(
+        read(session.id, bytes.len() + 1).await["error"]["code"],
+        -32602
+    );
+    assert_eq!(reader.page_full_reads(), 1);
+    assert!(!core.storage.lock().unwrap().is_poisoned());
+
+    // A warm byte proof is not authorization. If the same content gets
+    // registered as a document, the ordinary hash reader applies its scope.
+    {
+        let mut store = core.storage.lock().unwrap();
+        let documents = [LoadedDocument {
+            upload_id: Uuid::new_v4(),
+            format: DocumentFormat::Pdf,
+            sha256: reference.sha256.clone(),
+            bytes: Arc::new(bytes.clone()),
+        }];
+        let input = store
+            .prepare_loaded_attachment_input(
+                document_owner.id,
+                Uuid::new_v4(),
+                "document",
+                &[],
+                &documents,
+            )
+            .unwrap();
+        store
+            .persist_loaded_attachment_input(input, &[], &documents)
+            .unwrap();
+    }
+    assert_eq!(read(session.id, 0).await["error"]["code"], wire::NOT_FOUND);
+    assert_eq!(
+        read(document_owner.id, 0).await["result"]["next_offset"],
+        49_151
+    );
+    assert_eq!(reader.page_full_reads(), 1);
+
+    // Damage a later byte, not the returned page, without changing the length.
+    // Distinct file metadata makes this independent of timestamp resolution.
+    let path = data
+        .join("assets")
+        .join(session.workspace_id.to_string())
+        .join(&reference.sha256);
+    let mut damaged = bytes;
+    *damaged.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, damaged).unwrap();
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    let response = read(document_owner.id, 0).await;
+    assert_eq!(response["error"]["code"], wire::STORAGE_ERROR);
+    assert!(response.get("result").is_none());
+    assert_eq!(reader.page_full_reads(), 2);
+    assert!(core.storage.lock().unwrap().is_poisoned());
+}

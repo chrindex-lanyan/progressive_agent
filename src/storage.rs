@@ -330,6 +330,7 @@ pub struct Storage {
     #[cfg(target_os = "linux")]
     workspace_root: Option<workspaces::RootBinding>,
     poisoned: Arc<AtomicBool>,
+    asset_pages: Arc<assets::AssetPages>,
     // Constant-size durable boundary per session: how many events this Store
     // committed, the acknowledged head and a rolling digest over every one of
     // them. Never persisted on purpose (see journal::CommittedBoundary).

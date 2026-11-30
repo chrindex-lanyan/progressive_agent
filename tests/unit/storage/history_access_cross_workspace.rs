@@ -364,6 +364,30 @@ fn cross_workspace_history_same_workspace_intermediate_cannot_reuse_spent_foreig
 }
 
 #[test]
+fn cross_workspace_failed_audit_does_not_admit_history_or_refund_credit() {
+    let mut f = Fixture::new();
+    let grant = f.allow(f.source, ReadTarget::SessionHistory, Uuid::new_v4());
+    // Fail at the actual journal receipt, after final authorization consumed the credit.
+    f.store
+        .db
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_history_audit BEFORE INSERT ON event_index
+         BEGIN SELECT RAISE(ABORT, 'fixture history audit failure'); END;",
+        )
+        .unwrap();
+    let error = f.read(search(f.source, None)).unwrap_err();
+    assert_eq!(error.code, STORAGE_ERROR);
+    assert_eq!(error.data.unwrap()["certainty"], "unknown");
+    assert!(f.store.is_poisoned());
+    assert!(!f.pending(grant.grant_id));
+    f.access.revoke(f.creator, grant.grant_id).unwrap();
+    f.access
+        .check_consumer(f.workspace, f.consumer)
+        .expect("failed audit must not leave a dependency on the revoked source");
+    assert!(!f.access.has_dependencies(f.consumer));
+}
+
+#[test]
 fn cross_workspace_history_recovery_restores_dependencies_without_grants_or_credits() {
     let mut f = Fixture::new();
     f.allow(f.source, ReadTarget::SessionHistory, Uuid::new_v4());

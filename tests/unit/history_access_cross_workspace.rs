@@ -1,5 +1,18 @@
 use super::*;
 
+// Simulate a successful audit so the registry tests exercise the production
+// check/consume/commit boundary without needing a Storage fixture.
+fn finish_content_read(
+    access: &HistoryAccess,
+    workspace: Uuid,
+    consumer: Uuid,
+    sources: &BTreeSet<SourcePermission>,
+) -> Result<(Vec<AccessGrant>, Vec<CrossReadAuthorization>), RpcError> {
+    access.commit_history_read(workspace, consumer, sources, true, |grants, used| {
+        Ok((grants, used))
+    })
+}
+
 struct Fixture {
     access: Arc<HistoryAccess>,
     creator: Uuid,
@@ -53,23 +66,25 @@ fn cross_workspace_grant_each_content_read_needs_manual_credit_but_context_remai
     let f = Fixture::new();
     assert!(
         f.access
-            .check_content_authorizations(f.workspace, f.consumer, &f.sources())
+            .check_history_sources(f.workspace, f.consumer, &f.sources(), true)
             .is_err()
     );
     let operation = Uuid::new_v4();
     let grant = f.allow(operation);
     assert_eq!(grant.read_operation_id, Some(operation));
-    let (admitted, spent) = f
-        .access
-        .consume_content_authorizations(f.workspace, f.consumer, &f.sources())
+    f.access
+        .check_history_sources(f.workspace, f.consumer, &f.sources(), true)
         .unwrap();
+    assert!(!f.access.has_dependencies(f.consumer));
+    let (admitted, spent) =
+        finish_content_read(&f.access, f.workspace, f.consumer, &f.sources()).unwrap();
     assert_eq!(admitted[0].grant_id, grant.grant_id);
     assert_eq!(spent.len(), 1);
     assert_eq!(spent[0].operation_id, operation);
     assert_eq!(spent[0].source.source_workspace_id, Some(f.foreign));
     assert!(
         f.access
-            .check_content_authorizations(f.workspace, f.consumer, &f.sources())
+            .check_history_sources(f.workspace, f.consumer, &f.sources(), true)
             .is_err()
     );
     f.access.check_consumer(f.workspace, f.consumer).unwrap();
@@ -125,15 +140,9 @@ fn cross_workspace_grant_all_transitive_credits_are_checked_before_any_are_spent
             f.access.prepare_generation().unwrap(),
         )
         .unwrap();
-    f.access
-        .consume_content_authorizations(f.workspace, f.consumer, &f.sources())
-        .unwrap();
+    finish_content_read(&f.access, f.workspace, f.consumer, &f.sources()).unwrap();
     let both = [f.permission(), second].into();
-    assert!(
-        f.access
-            .consume_content_authorizations(f.workspace, f.consumer, &both)
-            .is_err()
-    );
+    assert!(finish_content_read(&f.access, f.workspace, f.consumer, &both).is_err());
     assert_eq!(
         f.access
             .state
@@ -147,10 +156,7 @@ fn cross_workspace_grant_all_transitive_credits_are_checked_before_any_are_spent
         Some(second_operation)
     );
     f.allow(Uuid::new_v4());
-    let (_, spent) = f
-        .access
-        .consume_content_authorizations(f.workspace, f.consumer, &both)
-        .unwrap();
+    let (_, spent) = finish_content_read(&f.access, f.workspace, f.consumer, &both).unwrap();
     assert_eq!(spent.len(), 2);
     assert!(
         f.access
@@ -170,9 +176,7 @@ fn cross_workspace_grant_pending_confirmations_do_not_stack_and_replays_cannot_r
     let redundant = Uuid::new_v4();
     f.allow(first);
     assert_eq!(f.allow(redundant).read_operation_id, Some(first));
-    f.access
-        .consume_content_authorizations(f.workspace, f.consumer, &f.sources())
-        .unwrap();
+    finish_content_read(&f.access, f.workspace, f.consumer, &f.sources()).unwrap();
     assert_eq!(f.allow(redundant).read_operation_id, None);
     assert!(
         f.access
@@ -236,9 +240,7 @@ fn cross_workspace_grant_concurrent_reads_spend_exactly_one_credit() {
             let sources = f.sources();
             std::thread::spawn(move || {
                 barrier.wait();
-                access
-                    .consume_content_authorizations(workspace, consumer, &sources)
-                    .is_ok()
+                finish_content_read(&access, workspace, consumer, &sources).is_ok()
             })
         })
         .collect();
@@ -266,9 +268,7 @@ fn cross_workspace_grant_concurrent_reads_spend_exactly_one_credit() {
 fn cross_workspace_grant_uses_an_available_creator_and_never_lends_between_scopes() {
     let f = Fixture::new();
     let first = f.allow(Uuid::new_v4());
-    f.access
-        .consume_content_authorizations(f.workspace, f.consumer, &f.sources())
-        .unwrap();
+    finish_content_read(&f.access, f.workspace, f.consumer, &f.sources()).unwrap();
     let other_creator = Uuid::new_v4();
     let other = f
         .access
@@ -281,10 +281,8 @@ fn cross_workspace_grant_uses_an_available_creator_and_never_lends_between_scope
             f.access.prepare_generation().unwrap(),
         )
         .unwrap();
-    let (admitted, _) = f
-        .access
-        .consume_content_authorizations(f.workspace, f.consumer, &f.sources())
-        .unwrap();
+    let (admitted, _) =
+        finish_content_read(&f.access, f.workspace, f.consumer, &f.sources()).unwrap();
     assert_eq!(admitted[0].grant_id, other.grant_id);
     assert_ne!(admitted[0].grant_id, first.grant_id);
     let artifact = [SourcePermission::in_workspace(
@@ -296,7 +294,7 @@ fn cross_workspace_grant_uses_an_available_creator_and_never_lends_between_scope
     .into();
     assert!(
         f.access
-            .check_content_authorizations(f.workspace, f.consumer, &artifact)
+            .check_history_sources(f.workspace, f.consumer, &artifact, true)
             .is_err()
     );
     let different_workspace = [SourcePermission::in_workspace(
@@ -328,17 +326,11 @@ fn cross_workspace_grant_uses_an_available_creator_and_never_lends_between_scope
 fn cross_workspace_grant_lifecycle_fences_and_clear_never_restore_authorization() {
     let f = Fixture::new();
     let grant = f.allow(Uuid::new_v4());
-    f.access
-        .consume_content_authorizations(f.workspace, f.consumer, &f.sources())
-        .unwrap();
+    finish_content_read(&f.access, f.workspace, f.consumer, &f.sources()).unwrap();
     f.allow(Uuid::new_v4());
     let old_generation = f.access.prepare_generation().unwrap();
     let mut fence = f.access.fence(f.source).unwrap();
-    assert!(
-        f.access
-            .consume_content_authorizations(f.workspace, f.consumer, &f.sources())
-            .is_err()
-    );
+    assert!(finish_content_read(&f.access, f.workspace, f.consumer, &f.sources()).is_err());
     assert!(
         f.access
             .grant_cross_for(

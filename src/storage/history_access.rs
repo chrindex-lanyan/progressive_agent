@@ -489,10 +489,10 @@ impl Storage {
             HistoryQuery::ArtifactGet(args) => root(args.session_id)?,
         };
         // Authorize roots before inspecting their private provenance metadata.
-        access.admit_sources(workspace, consumer, &roots)?;
-        if content {
-            access.check_content_authorizations(workspace, consumer, &roots)?;
-        }
+        let check_sources = |sources: &BTreeSet<_>| {
+            access.check_history_sources(workspace, consumer, sources, content)
+        };
+        check_sources(&roots)?;
         let mut required = roots.clone();
         let mut pending: Vec<_> = roots
             .iter()
@@ -504,10 +504,7 @@ impl Storage {
             if !visited.insert((source, source_workspace)) {
                 continue;
             }
-            access.admit_sources(workspace, consumer, &required)?;
-            if content {
-                access.check_content_authorizations(workspace, consumer, &required)?;
-            }
+            check_sources(&required)?;
             self.require_active_in_workspace(source, source_workspace)?;
             for dependency in
                 self.history_dependencies_in_workspace_controlled(source, source_workspace, check)?
@@ -553,10 +550,7 @@ impl Storage {
             }
         }
         check()?;
-        access.admit_sources(workspace, consumer, &required)?;
-        if content {
-            access.check_content_authorizations(workspace, consumer, &required)?;
-        }
+        check_sources(&required)?;
         let source_workspace = |session| {
             roots
                 .iter()
@@ -619,57 +613,57 @@ impl Storage {
                 "session history result exceeds remaining quota",
             ));
         }
-        let (grants, authorizations) = if content {
-            access.consume_content_authorizations(workspace, consumer, &required)?
-        } else {
-            (
-                access.admit_sources(workspace, consumer, &required)?,
-                Vec::new(),
-            )
-        };
         let cross = required.iter().any(SourcePermission::is_cross_workspace);
         let global_kb = required.iter().any(SourcePermission::is_global_kb);
-        let audit = AccessAudit {
-            action: AUDIT_ACTION.into(),
-            version: if global_kb {
-                5
-            } else if cross {
-                4
-            } else if required.iter().any(|p| p.session_id().is_none()) {
-                3
-            } else {
-                2
+        let event = access.commit_history_read(
+            workspace,
+            consumer,
+            &required,
+            content,
+            |grants, authorizations| {
+                let audit = AccessAudit {
+                    action: AUDIT_ACTION.into(),
+                    version: if global_kb {
+                        5
+                    } else if cross {
+                        4
+                    } else if required.iter().any(|p| p.session_id().is_none()) {
+                        3
+                    } else {
+                        2
+                    },
+                    workspace_id: workspace,
+                    consumer_session_id: consumer,
+                    source_session_ids: grants
+                        .iter()
+                        .filter_map(|grant| grant.source.session_id())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect(),
+                    source_permissions: Some(required.iter().cloned().collect()),
+                    cross_read_authorizations: (cross || global_kb).then_some(authorizations),
+                    write_grant_id: None,
+                    grant_ids: grants.iter().map(|grant| grant.grant_id).collect(),
+                    run_id: context.run,
+                    step_id: context.step,
+                    call_id: context.call,
+                    method: method.into(),
+                    result_bytes: bytes.len() as u64,
+                    result_sha256: format!("{:x}", Sha256::digest(&bytes)),
+                };
+                match self.append(EventDraft {
+                    event_id: Uuid::new_v4(),
+                    session_id: consumer,
+                    kind: "audit.note".into(),
+                    created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
+                    payload: serde_json::to_value(audit).map_err(storage_error)?,
+                }) {
+                    AppendOutcome::Committed(event) => Ok(event),
+                    AppendOutcome::RejectedBeforeWrite(error)
+                    | AppendOutcome::Indeterminate { error, .. } => Err(error),
+                }
             },
-            workspace_id: workspace,
-            consumer_session_id: consumer,
-            source_session_ids: grants
-                .iter()
-                .filter_map(|grant| grant.source.session_id())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect(),
-            source_permissions: Some(required.into_iter().collect()),
-            cross_read_authorizations: (cross || global_kb).then_some(authorizations),
-            write_grant_id: None,
-            grant_ids: grants.iter().map(|grant| grant.grant_id).collect(),
-            run_id: context.run,
-            step_id: context.step,
-            call_id: context.call,
-            method: method.into(),
-            result_bytes: bytes.len() as u64,
-            result_sha256: format!("{:x}", Sha256::digest(&bytes)),
-        };
-        let event = match self.append(EventDraft {
-            event_id: Uuid::new_v4(),
-            session_id: consumer,
-            kind: "audit.note".into(),
-            created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
-            payload: serde_json::to_value(audit).map_err(storage_error)?,
-        }) {
-            AppendOutcome::Committed(event) => event,
-            AppendOutcome::RejectedBeforeWrite(error)
-            | AppendOutcome::Indeterminate { error, .. } => return Err(error),
-        };
+        )?;
         check()?;
         Ok((result, event))
     }

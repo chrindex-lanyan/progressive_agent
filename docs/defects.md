@@ -10,8 +10,8 @@
 | 2. Core、存储与 Workbench | 0 | 0 | 2 | 1 组（5 项） | 3 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 6 | 1 组（8 项） | 7 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 1 | 1 组（5 项） | 2 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 7 | 1 组（9 项） | 8 |
-| **合计** | **0** | **0** | **16** | **5 组（28 项）** | **21** |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 6 | 1 组（9 项） | 7 |
+| **合计** | **0** | **0** | **15** | **5 组（28 项）** | **20** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -88,10 +88,6 @@
 
 ### 2.5 KB、历史授权与 WebUI（`DEF-KB` / `DEF-UI`）
 
-#### `[P2] DEF-KB-04` 历史授权读取失败前已污染内存 `state.dependencies`
-- **位置**：[src/history_access.rs:1388-1403](../src/history_access.rs#L1388-L1403)、[src/history_access/cross_workspace.rs:219-245](../src/history_access/cross_workspace.rs#L219-L245)、[src/storage/history_access.rs:507,550,608](../src/storage/history_access.rs#L550)
-- **修复方案（`M`）**：拆分为无副作用的只读 `check_sources` 与审计落盘后才调用的 `commit_dependencies`。
-
 #### `[P2] DEF-KB-05` `KB-002` 全局 KB 隐式读取后仍允许无效读授权占满配额 `［减法优先］`
 - **位置**：[src/core.rs:2115-2156](../src/core.rs#L2115-L2156)、[src/history_access/global_kb.rs:127-223](../src/history_access/global_kb.rs#L127-L223)
 - **修复方案（`S`）**：删除死路径，`model_global_kb` 仅接受 `scopes == ["write"]`。
@@ -143,8 +139,12 @@
 - **WebUI 审美重构与前端修复（5 P2 + 1 P3）**：完成 Alabaster & Obsidian 零构建双主题纯 CSS 重塑（清零 `styles.css` 全部硬编码冷蓝与 `DEF-UI-09` 深色 KB SVG 不可读），同步修复 `DEF-UI-04`（Harness 失败关闭 CAS）、`DEF-UI-05`（重置双重校验运行参数锁）、`DEF-UI-06`（拆工作区读写能力并消首帧横幅闪烁）、`DEF-UI-08`（无刷新/切工作区登录页闪烁）、`DEF-UI-07`（4 处 `setText` 改用 `status()` 修复技能状态着色）。
 - **文档门禁与误报清理**：清理 14 份过期文档、修正 20 处断链与 `THIRD_PARTY_NOTICES.md`，剔除 5 项经核实为误报或过度防御噪音的条目（`deleted` 逻辑回收站可读、`journal_cache_max_bytes` 上限、`PC-002`、`python-deepseek` 重复头名校验、`RpcError deny_unknown_fields`）。
 
-### Wave 2：KB 归档与导出
+### Wave 2：KB 与历史授权
 
+<a id="def-kb-04"></a>
+
+- **`DEF-KB-04`（P2）**：历史来源[预检](../src/history_access/cross_workspace.rs#L198-L214)只验证；[最终准入](../src/history_access/cross_workspace.rs#L219-L250)复用同一校验，审计确认提交后才登记依赖。既有依赖、撤权检查与跨工作区额度消耗时机不变，见[历史授权契约](implementation/sessions.md#history-grants)。
+  - [传递授权回归](../tests/unit/storage/history_access.rs#L135-L147)确认成功前的失败读取不污染会话，撤销未消费来源不阻断后续请求；[临时库回执故障](../tests/unit/storage/history_access_cross_workspace.rs#L367-L388)确认审计未确认不新增内存依赖，也不退回单次授权。
 - **`DEF-KB-07`（P2，`KB-008`）**：三个归档与审核行为已验证，见[接口契约](implementation/m1-contract.md#归档合并与导出)。
   - [历史查询回归](../tests/unit/kb_revision_query.rs#L99)确认归档遵守 `revision_retention`，重复归档不再产生修订。
   - 条目归档与提案创建[共用待审判定](../src/storage/kb.rs#L2999-L3012)；[双作用域回归](../tests/unit/kb.rs#L8813)确认有未归档待审提案时返回 `kb_proposal_pending`，条目、提案、审计不变，处理后可归档。

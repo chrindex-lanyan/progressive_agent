@@ -132,12 +132,19 @@ fn session_history_transitive_reads_require_each_source_and_survive_cycles() {
             json!({"message":{"role":"assistant","content":"secret derived from A"}}),
         ),
     );
-    allow(&access, &store, c, b);
+    let (b_client, b_grant) = allow(&access, &store, c, b);
     assert!(
         store
             .read_session_history(request(c, Uuid::new_v4(), search(b)), &access, &|| Ok(()))
             .is_err()
     );
+    assert!(store.history_dependencies(c).unwrap().is_empty());
+    access.revoke(b_client, b_grant).unwrap();
+    access
+        .check_loaded_consumer(c)
+        .expect("failed read must not block future requests after revoke");
+    assert!(!access.has_dependencies(c));
+    allow(&access, &store, c, b);
     let (client, grant) = allow(&access, &store, c, a);
     let (body, audit) = store
         .read_session_history(request(c, Uuid::new_v4(), search(b)), &access, &|| Ok(()))

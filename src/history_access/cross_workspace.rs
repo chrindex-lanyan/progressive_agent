@@ -193,60 +193,71 @@ impl HistoryAccess {
             .ok_or_else(|| denied("session_history_grant_required"))
     }
 
-    /// Do this before private source provenance/body I/O. It does not spend
-    /// credits; the final worker admission rechecks and consumes them together.
-    pub(crate) fn check_content_authorizations(
+    /// Check before private provenance or content I/O, without adding
+    /// dependencies or spending any authorizations.
+    pub(crate) fn check_history_sources(
         &self,
         workspace: Uuid,
         consumer: Uuid,
         sources: &BTreeSet<SourcePermission>,
+        content: bool,
     ) -> Result<(), RpcError> {
-        self.content_authorizations(workspace, consumer, sources, false)
-            .map(|_| ())
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| denied("grant_registry_unavailable"))?;
+        let (mut grants, _) = self.check_operation(&state, workspace, consumer, sources, None)?;
+        if content {
+            Self::pending_content_authorizations(&state, workspace, consumer, &mut grants)?;
+        }
+        Ok(())
     }
 
-    /// A failed audit commit or cancellation after this point does not refund
-    /// authorization. The operator must make a new explicit confirmation.
-    pub(crate) fn consume_content_authorizations(
+    /// Caller already holds Storage. Keep the final check, audit and dependency
+    /// update together so concurrent admissions cannot alter the checked union.
+    /// The audit closure must not acquire Storage or HistoryAccess again.
+    pub(crate) fn commit_history_read<T>(
         &self,
         workspace: Uuid,
         consumer: Uuid,
         sources: &BTreeSet<SourcePermission>,
-    ) -> Result<(Vec<AccessGrant>, Vec<CrossReadAuthorization>), RpcError> {
-        self.content_authorizations(workspace, consumer, sources, true)
-    }
-
-    fn content_authorizations(
-        &self,
-        workspace: Uuid,
-        consumer: Uuid,
-        sources: &BTreeSet<SourcePermission>,
-        consume: bool,
-    ) -> Result<(Vec<AccessGrant>, Vec<CrossReadAuthorization>), RpcError> {
-        self.admit_sources(workspace, consumer, sources)?;
+        content: bool,
+        audit: impl FnOnce(Vec<AccessGrant>, Vec<CrossReadAuthorization>) -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| denied("grant_registry_unavailable"))?;
-        if state.fences.contains_key(&consumer) {
-            return Err(denied("session_history_lifecycle_pending"));
+        let (mut grants, merged) =
+            self.check_operation(&state, workspace, consumer, sources, None)?;
+        let mut used = Vec::new();
+        if content {
+            // Check all credits before spending any. A later audit failure
+            // does not refund them; the operator must confirm another read.
+            let pending =
+                Self::pending_content_authorizations(&state, workspace, consumer, &mut grants)?;
+            for (index, authorization) in pending {
+                let before = state.grants[index].clone();
+                state.grants[index].read_operation_id = None;
+                state.record(&before, "read_consumed", before.created_by.to_string());
+                used.push(authorization);
+            }
         }
-        // Previously consumed context needs a live Grant, while only the
-        // foreign sources in this read's transitive closure need new credits.
-        let mut merged = sources.clone();
-        if let Some(previous) = state.dependencies.get(&consumer) {
-            merged.extend(previous.iter().cloned());
-        }
-        if merged.len() > MAX_SOURCES_PER_CONSUMER {
-            return Err(denied("session_history_source_limit"));
-        }
-        let mut grants: Vec<_> = self
-            .match_sources(&state, workspace, consumer, &merged)?
-            .into_iter()
-            .filter(|grant| sources.contains(&grant.source))
-            .collect();
+        let receipt = audit(grants, used)?;
+        state.dependencies.insert(consumer, merged);
+        Ok(receipt)
+    }
+
+    // check_operation verifies existing dependencies as well, but only the
+    // foreign sources in this read's closure need fresh credits.
+    fn pending_content_authorizations(
+        state: &State,
+        workspace: Uuid,
+        consumer: Uuid,
+        grants: &mut [AccessGrant],
+    ) -> Result<Vec<(usize, CrossReadAuthorization)>, RpcError> {
         let mut pending = Vec::new();
-        for admitted in &mut grants {
+        for admitted in grants {
             let SourcePermission::Session(source) = &admitted.source else {
                 continue;
             };
@@ -276,17 +287,6 @@ impl HistoryAccess {
                 },
             ));
         }
-        // All required credits have been checked; mutations now happen under
-        // the same lock, so a missing later source cannot spend an earlier one.
-        let mut used = Vec::new();
-        if consume {
-            for (index, authorization) in pending {
-                let before = state.grants[index].clone();
-                state.grants[index].read_operation_id = None;
-                state.record(&before, "read_consumed", before.created_by.to_string());
-                used.push(authorization);
-            }
-        }
-        Ok((grants, used))
+        Ok(pending)
     }
 }

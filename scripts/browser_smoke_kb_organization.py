@@ -37,6 +37,15 @@ def organization_reply(fixture, n, body):
     return n, {'role': 'assistant', 'content': json.dumps(output, ensure_ascii=False)}, 'stop'
 
 
+def organization_capability_count(capabilities: list[str]) -> int:
+    """Require the four capabilities used by the organization panel."""
+    actual = set(capabilities)
+    missing = {'kb.merge.candidate.organize' + suffix for suffix in ('', '.get', '.cancel', '.list')} - actual
+    base.require(not missing, f'missing KB organization capabilities: {sorted(missing)}')
+    base.require(len(capabilities) == len(actual), 'duplicate KB organization capabilities')
+    return len(actual)
+
+
 def exercise_kb_organization(ui, endpoint, token, workspace, output, report, observe, fixture):
     owned = Path(workspace).resolve()
     base.require(owned.is_relative_to((base.ROOT / 'tmp').resolve()) and owned.name == 'workspace'
@@ -175,8 +184,7 @@ def exercise_kb_organization(ui, endpoint, token, workspace, output, report, obs
     base.require(final['items'][source] == before['items'][source] and final['item_labels'][source] == before['item_labels'][source]
                  and final['proposals'] == before['proposals'] and final['item_count'] == before['item_count'] + 1
                  and final['items'][target]['body'] == BODY and final['labels'] == ['preserved'], 'organization apply changed source or lost text/collections')
-    caps = call('system.info', {})['capabilities']
-    base.require(len(caps) == len(set(caps)) == 142 and 'kb.merge.candidate.organize.list' in caps, 'organization capability wiring differs')
+    capability_count = organization_capability_count(call('system.info', {})['capabilities'])
     with fixture.lock:
         base.require(fixture.count == 1 and fixture.rejected == 0 and fixture.errors == 0 and fixture.organization_input_verified,
                      'organization request count, frozen input or fixture errors differ')
@@ -184,4 +192,4 @@ def exercise_kb_organization(ui, endpoint, token, workspace, output, report, obs
     report['checks'].append('exactly one tool-free model request, full generated body and preserved source/labels verified')
     report['organization'] = {'operation_id': operation['operation_id'], 'parent_job_id': parent['id'], 'candidate_job_id': child['id'],
         'model_requests': 1, 'reloaded_from_server_list': True, 'body_bytes': len(BODY.encode('utf-8')),
-        'body_sha256': hashlib.sha256(BODY.encode('utf-8')).hexdigest(), 'source_unchanged': True, 'capabilities': 142}
+        'body_sha256': hashlib.sha256(BODY.encode('utf-8')).hexdigest(), 'source_unchanged': True, 'capabilities': capability_count}

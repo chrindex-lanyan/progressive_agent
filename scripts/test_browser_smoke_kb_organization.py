@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 
 import browser_smoke as base
-from browser_smoke_kb_organization import BODY, INSTRUCTIONS, organization_reply
+from browser_smoke_kb_organization import BODY, INSTRUCTIONS, organization_capability_count, organization_reply
 
 
 class OrganizationFixtureTests(unittest.TestCase):
@@ -44,6 +44,25 @@ class OrganizationFixtureTests(unittest.TestCase):
                 fixture.organization_expected = None
             with self.subTest(change=change), self.assertRaises(base.Failure):
                 organization_reply(fixture, 2 if change == 'retry' else 1, body)
+
+
+class OrganizationCapabilityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.caps = ['kb.merge.candidate.organize' + suffix for suffix in ('', '.get', '.cancel', '.list')]
+
+    def test_reports_observed_count_with_and_without_additions(self) -> None:
+        for caps in (self.caps, [*self.caps, 'session.create', 'new.operator.capability']):
+            with self.subTest(caps=caps):
+                self.assertEqual(organization_capability_count(caps), len(caps))
+
+    def test_rejects_each_missing_organization_capability(self) -> None:
+        for cap in self.caps:
+            with self.subTest(cap=cap), self.assertRaisesRegex(base.Failure, 'missing.*' + cap):
+                organization_capability_count([item for item in self.caps if item != cap])
+
+    def test_rejects_duplicate_even_if_unrelated_to_organization(self) -> None:
+        with self.assertRaisesRegex(base.Failure, 'duplicate'):
+            organization_capability_count([*self.caps, 'session.create', 'session.create'])
 
 
 if __name__ == '__main__':

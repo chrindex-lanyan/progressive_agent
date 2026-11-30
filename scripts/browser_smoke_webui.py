@@ -112,6 +112,7 @@ JOBS_ENV = 'PA_SMOKE_JOBS'
 QUESTIONS_ENV = 'PA_SMOKE_QUESTIONS'
 ACTIVITY_STATUS_MODE = 'PA_SMOKE_ACTIVITY_STATUS'
 FORM_ALIGNMENT_MODE = 'PA_SMOKE_FORM_ALIGNMENT'
+SEARCH_ALLOW_MODE = 'PA_SMOKE_SEARCH_ALLOW'
 SKILLS_PROJECT_BODY_V1 = 'PROJECT-BODY-V1 browser fixture'
 SKILLS_PROJECT_BODY_V2 = 'PROJECT-BODY-V2 browser fixture'
 SKILLS_USER_BODY = 'USER-BODY browser fixture'
@@ -186,6 +187,11 @@ class Browser:
 
     def js(self, script, *args):
         return self.driver.execute_script(script, script_args=args, sandbox=None, script_timeout=10000)
+
+    def set_page_zoom(self, scale):
+        with self.driver.using_context(self.driver.CONTEXT_CHROME):
+            self.driver.execute_script("window.gBrowser.selectedBrowser.browsingContext.fullZoom = arguments[0];",
+                                       script_args=[scale])
 
     def check(self, label, expression):
         self.report['stage'] = label
@@ -600,29 +606,40 @@ def exercise_search_allow(ui, endpoint, token, fixture, output, report):
           return choice?.disabled&&!choice.checked&&hint?.textContent.includes('先以 Ask 保存');
         })()""")
 
+    @contextlib.contextmanager
     def narrow_reachable(selector, label, screenshot, companion=None):
-        ui.driver.set_window_rect(width=450, height=900)
-        ui.js("document.querySelector(arguments[0]).scrollIntoView({block:'center',inline:'nearest'});", selector)
-        expression = """(([selector,companion]) => {
-          const input=document.querySelector(selector), dialog=input?.closest('#settings-dialog');
-          const body=input?.closest('.settings-body'), label=input?.closest('label');
-          const hint=companion?document.querySelector(companion):null;
-          const d=dialog?.getBoundingClientRect(), b=body?.getBoundingClientRect();
-          if(!d||!b||!label||(companion&&!hint))return false;
-          const reachable=node=>{
-            const box=node.getBoundingClientRect();
-            return box.width>0&&box.height>0&&box.left>=Math.max(0,d.left,b.left)
-              &&box.right<=Math.min(innerWidth,d.right,b.right)&&box.top>=Math.max(0,d.top,b.top)
-              &&box.bottom<=Math.min(innerHeight,d.bottom,b.bottom)
-              &&node.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
-          };
-          return innerWidth===450&&outerHeight===900&&!input.disabled&&reachable(input)&&reachable(label)
-            &&dialog.scrollWidth<=dialog.clientWidth+1&&body.scrollWidth<=body.clientWidth+1
-            &&(!hint||reachable(hint));
-        })(""" + json.dumps([selector, companion]) + ')'
-        ui.check(label, expression)
-        ui.snapshot(output, screenshot, 450, 900, preserve_scroll=True)
-        base.require(ui.js('return ' + expression), 'search settings control moved during screenshot')
+        window = ui.driver.set_window_rect(width=450, height=900)
+        base.require(window['height'] == 900, f'unexpected narrow Firefox window: {window}')
+        # Firefox may clamp the outer window width. Keep the actual CSS viewport at 450px.
+        zoom = ui.js('return innerWidth;') / 450
+        try:
+            if zoom != 1:
+                ui.set_page_zoom(zoom)
+            ui.js("document.querySelector(arguments[0]).scrollIntoView({block:'center',inline:'nearest'});", selector)
+            expression = """(([selector,companion]) => {
+              const input=document.querySelector(selector), dialog=input?.closest('#settings-dialog');
+              const body=input?.closest('.settings-body'), label=input?.closest('label');
+              const hint=companion?document.querySelector(companion):null;
+              const d=dialog?.getBoundingClientRect(), b=body?.getBoundingClientRect();
+              if(!d||!b||!label||(companion&&!hint))return false;
+              const reachable=node=>{
+                const box=node.getBoundingClientRect();
+                return box.width>0&&box.height>0&&box.left>=Math.max(0,d.left,b.left)
+                  &&box.right<=Math.min(innerWidth,d.right,b.right)&&box.top>=Math.max(0,d.top,b.top)
+                  &&box.bottom<=Math.min(innerHeight,d.bottom,b.bottom)
+                  &&node.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
+              };
+              return innerWidth===450&&!input.disabled&&reachable(input)&&reachable(label)
+                &&dialog.scrollWidth<=dialog.clientWidth+1&&body.scrollWidth<=body.clientWidth+1
+                &&(!hint||reachable(hint));
+            })(""" + json.dumps([selector, companion]) + ')'
+            ui.check(label, expression)
+            ui.snapshot(output, screenshot, 450, 900, preserve_scroll=True)
+            base.require(ui.js('return ' + expression), 'search settings control moved during screenshot')
+            yield
+        finally:
+            if zoom != 1:
+                ui.set_page_zoom(1)
 
     ui.driver.set_window_rect(width=1440, height=1000)
     ui.driver.navigate(endpoint)
@@ -645,10 +662,10 @@ def exercise_search_allow(ui, endpoint, token, fixture, output, report):
     blocked('unsaved search supplier defaults to Ask')
     first = save('saved search supplier is Ask and Core supplies canonical endpoint', 'legacy', origin, first_endpoint)
 
-    narrow_reachable(choice, 'review and Allow control reachable at 450px', 'search-allow-review-narrow', hint)
-    ui.click(choice)
-    save('explicit Allow persists the reviewed binding on readback', 'legacy', origin, first_endpoint,
-         first['binding_sha256'])
+    with narrow_reachable(choice, 'review and Allow control reachable at 450px', 'search-allow-review-narrow', hint):
+        ui.click(choice)
+        save('explicit Allow persists the reviewed binding on readback', 'legacy', origin, first_endpoint,
+             first['binding_sha256'])
     ui.driver.set_window_rect(width=1440, height=1000)
     replace('base_url', edited_base)
     blocked('endpoint edit immediately invalidates Allow and old review')
@@ -668,12 +685,12 @@ def exercise_search_allow(ui, endpoint, token, fixture, output, report):
     save('edited supplier can be explicitly trusted after fresh review', renamed_id, edited_base, edited_endpoint,
          renamed['binding_sha256'])
 
-    narrow_reachable(search, 'search enable control reachable at 450px', 'search-allow-disable-narrow')
-    ui.click(search)
-    ui.check('disabling search removes the Allow control', f'!document.querySelector({json.dumps(choice)})')
-    save('disabled search drops stored Allow and Core review', renamed_id, edited_base, None, enabled=False)
-    ui.click('#settings-close')
-    ui.check('search settings close cleanly', "!document.querySelector('#settings-dialog').open")
+    with narrow_reachable(search, 'search enable control reachable at 450px', 'search-allow-disable-narrow'):
+        ui.click(search)
+        ui.check('disabling search removes the Allow control', f'!document.querySelector({json.dumps(choice)})')
+        save('disabled search drops stored Allow and Core review', renamed_id, edited_base, None, enabled=False)
+        ui.click('#settings-close')
+        ui.check('search settings close cleanly', "!document.querySelector('#settings-dialog').open")
     with fixture.lock:
         base.require(not any((fixture.count, fixture.attempts, fixture.rejected, fixture.errors,
                               fixture.probes, fixture.probe_rejected)), 'settings unexpectedly contacted the fixture')
@@ -925,12 +942,7 @@ def exercise_form_alignment(ui, endpoint, token, fixture, output, report):
         dimensions.append(values)
     # Firefox enforces a minimum window width. Browser full-page zoom
     # changes the CSS layout viewport without resizing the host window.
-    def zoom_layout(scale):
-        with ui.driver.using_context(ui.driver.CONTEXT_CHROME):
-            ui.driver.execute_script("window.gBrowser.selectedBrowser.browsingContext.fullZoom = arguments[0];",
-                                     script_args=[scale])
-
-    zoom_layout(ui.js("return innerWidth;") / 360)
+    ui.set_page_zoom(ui.js("return innerWidth;") / 360)
     try:
         base.wait_for('phone-sized CSS viewport', lambda: ui.js('return innerWidth >= 320 && innerWidth < 400;'))
         values = budget_geometry()
@@ -938,7 +950,7 @@ def exercise_form_alignment(ui, endpoint, token, fixture, output, report):
                      f'budget inputs must stack without overflow at phone size: {values}')
         dimensions.append(values)
     finally:
-        zoom_layout(1)
+        ui.set_page_zoom(1)
     ui.driver.set_window_rect(width=790, height=900)
     ui.click('#settings-runtime-context-budget-help-trigger')
     ui.check('opening help preserves same-row input alignment', """(() => {
@@ -1006,7 +1018,7 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
     try:
         if ssh_grants_fixture_enabled():
             exercise_ssh_grants(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report)
-        elif os.environ.get('PA_SMOKE_SEARCH_ALLOW') == '1':
+        elif os.environ.get(SEARCH_ALLOW_MODE) == '1':
             exercise_search_allow(ui, endpoint, token, fixture, output, report)
         elif os.environ.get(FORM_ALIGNMENT_MODE) == '1':
             exercise_form_alignment(ui, endpoint, token, fixture, output, report)
@@ -9891,8 +9903,8 @@ def main():
             if skills_fixture_enabled() and '--config' in argv:
                 # Only the owned Core sees the temporary HOME containing user skills.
                 env = {**env, 'HOME': str(Path(cwd) / 'home')}
-            if active_modes & {ACTIVITY_STATUS_MODE, FORM_ALIGNMENT_MODE} and '--marionette' in argv:
-                # Permit preference changes only in this smoke's isolated Firefox.
+            if active_modes & {ACTIVITY_STATUS_MODE, FORM_ALIGNMENT_MODE, SEARCH_ALLOW_MODE} and '--marionette' in argv:
+                # Allow browser-level adjustments only in this smoke's isolated Firefox.
                 argv = [*argv, '--remote-allow-system-access']
             super().__init__(argv, cwd, env)
 

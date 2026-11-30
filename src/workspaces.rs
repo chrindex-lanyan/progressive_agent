@@ -124,7 +124,7 @@ fn unavailable() -> RpcError {
 fn session_catalog_requires_open() -> RpcError {
     RpcError::new(
         wire::NOT_READY,
-        "legacy session catalog requires opening the workspace",
+        "session catalog requires opening the workspace",
     )
     .with_data(json!({"reason":"session_catalog_requires_open"}))
 }

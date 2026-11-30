@@ -221,9 +221,17 @@ pub(crate) fn read_workbench_session_page(
     db.busy_timeout(std::time::Duration::from_millis(500))
         .map_err(storage_error)?;
     let tx = db.transaction().map_err(storage_error)?;
-    let version: u32 = tx
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(storage_error)?;
+    let version: u32 = match tx.pragma_query_value(None, "user_version", |row| row.get(0)) {
+        Ok(version) => version,
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.extended_code == rusqlite::ffi::SQLITE_READONLY_RECOVERY =>
+        {
+            // The deferred snapshot opens on this first read. Leave WAL
+            // recovery to the existing workspace-open path.
+            return Ok(None);
+        }
+        Err(error) => return Err(storage_error(error)),
+    };
     if version > DATABASE_SCHEMA_VERSION {
         return Err(storage_error("unsupported session catalog schema"));
     }

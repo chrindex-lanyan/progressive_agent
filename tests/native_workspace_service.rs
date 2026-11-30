@@ -1178,6 +1178,102 @@ async fn cold_session_summary_pages_do_not_open_worker_or_read_journals() {
 }
 
 #[tokio::test]
+async fn cold_session_catalog_requires_open_for_wal_recovery() {
+    use nix::{
+        fcntl::{FcntlArg, fcntl},
+        libc,
+    };
+    use rusqlite::{Connection, config::DbConfig};
+
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("read-only WAL index fixture requires an unprivileged user");
+        return;
+    }
+    let f = Fixture::new("http://127.0.0.1:9");
+    let service = f.start().await;
+    let mut client = Client::connect(&service).await;
+    let workspace = client
+        .success(None, "workbench.add", json!({"directory":f.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let session = create_session(&mut client, &workspace, Uuid::new_v4()).await;
+    service.close().await;
+
+    let store = f.state.join("workers").join(workspace.as_str().unwrap());
+    let db_path = store.join("storage.sqlite3");
+    let wal = store.join("storage.sqlite3-wal");
+    let shm = store.join("storage.sqlite3-shm");
+    let db = Connection::open(&db_path).unwrap();
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .unwrap();
+    db.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    // Keep a committed SQLite marker only in the WAL, without changing a
+    // session, its receipts, or its log.
+    const WAL_MARKER: i32 = 314;
+    db.pragma_update(None, "application_id", WAL_MARKER)
+        .unwrap();
+    drop(db);
+    let pending_wal = fs::read(&wal).unwrap();
+    assert!(!pending_wal.is_empty());
+    fs::File::create(&shm).unwrap(); // the WAL index was not initialized
+    mode(&shm, 0o400);
+    let held = fs::File::open(&shm).unwrap();
+    // Simulate an existing reader: SQLite's unix VFS takes the shared DMS
+    // lock at byte 128. An OFD lock is separate from SQLite's POSIX locks.
+    fcntl(
+        &held,
+        FcntlArg::F_OFD_SETLK(&libc::flock {
+            l_type: libc::F_RDLCK as _,
+            l_whence: libc::SEEK_SET as _,
+            l_start: 128,
+            l_len: 1,
+            l_pid: 0,
+        }),
+    )
+    .unwrap();
+
+    let service = f.start().await;
+    let mut client = Client::connect(&service).await;
+    let params = json!({"workspace_id":workspace});
+    // Non-private storage is still an error, not a recovery hint.
+    mode(&shm, 0o644);
+    let unsafe_index = client
+        .call(None, "workbench.sessions.page", params.clone())
+        .await;
+    assert_eq!(unsafe_index["error"]["code"], wire::STORAGE_ERROR);
+    mode(&shm, 0o400);
+    // Let the catalog perform the first SQLite read of this index.
+    let needs_open = client
+        .call(None, "workbench.sessions.page", params.clone())
+        .await;
+    assert_eq!(needs_open["error"]["code"], wire::NOT_READY, "{needs_open}");
+    assert_eq!(
+        needs_open["error"]["data"]["reason"],
+        "session_catalog_requires_open"
+    );
+    let directory = client.success(None, "workbench.list", json!({})).await;
+    assert_eq!(directory["workspaces"][0]["status"], "stopped");
+    assert!(fs::read(&wal).unwrap() == pending_wal);
+    assert_eq!(metadata(&shm).len(), 0);
+
+    // Recovery is performed by the ordinary open, not by the catalog read.
+    drop(held);
+    mode(&shm, 0o600);
+    let opened = client.success(None, "workbench.open", params.clone()).await;
+    assert_eq!(opened["workspace"]["status"], "ready");
+    let page = client
+        .success(None, "workbench.sessions.page", params)
+        .await;
+    assert_eq!(page["sessions"][0]["id"], session);
+    service.close().await;
+    let db = Connection::open(&db_path).unwrap();
+    let marker = db
+        .pragma_query_value(None, "application_id", |row| row.get::<_, i32>(0))
+        .unwrap();
+    assert_eq!(marker, WAL_MARKER);
+}
+
+#[tokio::test]
 async fn real_workers_keep_running_after_a_native_client_disconnects_and_restart_with_same_ids() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await

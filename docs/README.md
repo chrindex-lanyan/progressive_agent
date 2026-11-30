@@ -1,0 +1,51 @@
+# 文档导航
+
+找文档按你的角色走，别从头啃设计稿：
+
+- **只想安装、启动、配模型用起来** → 先看项目首页 [README](../readme.md)。
+- **准备改代码、跑测试、配插件或打包** → 看 [开发与运维指南](development.md)。
+- **想知道现在做到哪了、还有哪些坑要修** → 先看 [当前状态与待办](implementation/todo.md) 和 [缺陷清单](defects.md)。
+- **需要查具体接口、安全边界、协议细节** → 查下面对应的“运行契约”。
+
+## 1. 日常必看（核心入口）
+
+| 文档 | 讲什么 |
+| --- | --- |
+| [项目 README](../readme.md) | 这是什么、能干嘛/不能干嘛、发布包安装登录、模型配置、常见问题。 |
+| [开发与运维指南](development.md) | 源码编译、多工作区启动、可选文档/预览插件环境、停机维护与备份、打包验收、本地测试与代码目录。 |
+| [当前状态与待办](implementation/todo.md) | 哪些功能已可用、哪些待补/冻结、真实端点验收门槛与下一步排期。 |
+| [缺陷清单与修复方案](defects.md) | 经二次对抗核验的 63 条有效缺陷、避坑提示、共享根因与 Wave 1–3 修复路线图。 |
+| [架构评审：过度防御与过度设计](architecture-review.md) | 全仓 44 万行量化体检、7 大维度三分类诊断（核心安全 vs 过度防御 vs 过度设计）与三阶瘦身方案。 |
+| [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md) | `S-3 → S-2 → S-1 → S-4` 12 个分阶段 PR、留删清单、离线零损迁移器与安全红线设计。 |
+| [WebUI 审美重构蓝图](webui-aesthetic-plan.md) | WebUI 9 大审美痛点诊断、Alabaster & Obsidian 零构建双主题设计系统与测试红线。 |
+| [验证基线](implementation/validation.md) | 当前 HEAD 门禁状态、可复跑验证命令与历史里程碑证据口径（区分模拟 vs 真机）。 |
+
+## 2. 运行契约（查实现细节与边界）
+
+| 文档 | 唯一维护内容 |
+| --- | --- |
+| [核心运行契约](implementation/m1-contract.md) | 持久化（SQLite schema 36 / JSONL v2）、资产清理与工作区运维、运行协调、审批核验、KB/团队接线、RPC 方法索引。 |
+| [会话交互与预算](implementation/sessions.md) | 本地权限模式、界面导航与滑动窗口、历史搜索与 90 天逻辑保留、跨会话授权、提示词、进度/目标、后台作业、提问、累计预算与自动化。 |
+| [工作区工具与沙箱](implementation/workspace-tools.md) | Linux Bash `bwrap` 隔离、成果下载与 PDF/Office 预览、图片/文档上传、SSH 远程工具、附加目录授权、文件搜索、AGENTS 与 Skills。 |
+| [Provider 协议说明](implementation/provider-notes.md) | 四种协议（DeepSeek / OpenAI Chat / Responses / Anthropic）、视觉与思考续接边界、模型发现与 DeepSeek 预置插件。 |
+| [KB 复用与停机备份](implementation/kb-reuse.md) | 两级资料库提案审核、内存授权、停机一致性备份/恢复限制。 |
+| [托管接入与回环传输](implementation/managed-ingress-loopback.md) | Core 与 WebUI 子进程的 `stdio` / `loopback` 双向认证握手契约。 |
+| [团队成员只读观测](implementation/team-observation.md) | `team.member.observe` 子会话只读分页与实时刷新契约。 |
+
+## 3. 需求与架构设计（背景与目标）
+
+| 文档 | 内容 |
+| --- | --- |
+| [需求规格](requirement/spec-20261031.md) · [需求来源](requirement/traceability-20261031.md) | 原始产品需求（FR/NFR/TC/场景）及用户确认记录。 |
+| [总体设计](design/design-20261031.md) · [M0/M1 核心契约](design/m0-m1-contracts-20261031.md) | 整体架构、模块边界、持久化与崩溃恢复设计目标。 |
+| [接口与数据参考](design/requirements-reference.md) · [接入协议](design/api-transports-20261031.md) | 实体、RPC/事件参考与插件接入分层设计。 |
+| [工作区工作台](design/workspace-host.md) · [配置中心](design/harness-settings-20261102.md) | 多工作区树、全局设置（团队默认/AI 审批/自动提醒）与设置中心分工。 |
+| [上下文治理](design/context-governance-20261031.md) · [平台矩阵](design/platform-matrix-20261031.md) · [覆盖表](design/coverage-20261031.md) | 协议感知的推理保留/压缩设计、四目标平台策略与需求覆盖映射。 |
+| [沙箱与审批调研](design/sandbox-approval-20261125.md) · [Arapuca 评估](design/arapuca-evaluation-20261125.md) | 跨平台进程沙箱候选方案调研与 Arapuca 0.2 评估结论（暂不采用）。 |
+| [架构决策记录（ADR）](design/decision-records.md) | 历次关键技术取舍、当前效力与替代关系。 |
+
+## 4. 文档维护约定（防再次腐烂）
+
+1. **单一真相源**：数据库 schema 版本以 `src/storage.rs` 与 [m1-contract.md](implementation/m1-contract.md) 为准；项目进度只在 [todo.md](implementation/todo.md) 维护；待修问题只在 [defects.md](defects.md) 登记；命令只在 [development.md](development.md) 维护。其他文档只引用链接，不复制数字。
+2. **禁止再堆过程流水**：不再向 `docs/` 写入单次提交审查 memo、AI 执行回合日志、未提交工作树临时报告或指向未入库目录的链接；历史变更统一通过 `git log` 追溯。
+3. **改完文档必跑检查**：执行 `python3 -B scripts/check_docs.py`，确认所有本地链接、锚点、表格和代码块全部通过。

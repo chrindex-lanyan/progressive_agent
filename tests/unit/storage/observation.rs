@@ -1,0 +1,235 @@
+use super::*;
+
+#[test]
+fn observation_tail_checks_every_record_and_retains_a_contiguous_byte_window() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let mut store = Storage::open(&root.path().join("data"), &workspace).unwrap();
+    let session = store
+        .create_session(Uuid::new_v4(), "observation")
+        .unwrap()
+        .id;
+    let mut added = Vec::new();
+    for len in [4, 400_000, 400_000, 4] {
+        let AppendOutcome::Committed(event) = store.append(EventDraft {
+            event_id: Uuid::new_v4(),
+            session_id: session,
+            kind: "audit.note".into(),
+            created_at: now_timestamp(),
+            payload: json!({"text":"x".repeat(len)}),
+        }) else {
+            panic!("failed to append test event")
+        };
+        added.push(event);
+    }
+    let (tail, high_water) = store.event_tail(session, 10).unwrap();
+    assert_eq!(high_water, "5");
+    assert_eq!(
+        tail.iter().map(|e| e.seq.as_str()).collect::<Vec<_>>(),
+        ["4", "5"]
+    );
+    assert_eq!(store.event_tail(session, 1).unwrap().0[0].seq, "5");
+    let (first, next, more) = store.event_observation_after(session, 1, 10).unwrap();
+    assert_eq!(
+        first.iter().map(|e| e.seq.as_str()).collect::<Vec<_>>(),
+        ["2", "3"]
+    );
+    assert_eq!((next.as_str(), more), ("3", true));
+    let (rest, next, more) = store.event_observation_after(session, 3, 10).unwrap();
+    assert_eq!(
+        rest.iter().map(|e| e.seq.as_str()).collect::<Vec<_>>(),
+        ["4", "5"]
+    );
+    assert_eq!((next.as_str(), more), ("5", false));
+    let (empty, next, more) = store.event_observation_after(session, 100, 1).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!((next.as_str(), more), ("100", false));
+
+    // A fully framed, checksum-valid change before the window is still invalid.
+    let path = store.journal_path(session);
+    let original = fs::read_to_string(&path).unwrap();
+    let mut changed = added.remove(0);
+    changed.payload["text"] = json!("changed");
+    changed.checksum = Some(event_digest(&changed).unwrap());
+    let lines: Vec<_> = original.lines().collect();
+    fs::write(
+        &path,
+        format!(
+            "{}\n{}\n{}\n",
+            lines[0],
+            serde_json::to_string(&changed).unwrap(),
+            lines[2..].join("\n")
+        ),
+    )
+    .unwrap();
+    assert!(store.event_tail(session, 1).is_err());
+    assert!(store.with_live_observation(session, |_, _| Ok(())).is_err());
+
+    fs::write(&path, original.trim_end_matches('\n')).unwrap();
+    assert!(store.event_tail(session, 1).is_err());
+    fs::write(&path, original).unwrap();
+    assert_eq!(store.event_tail(session, 1).unwrap().1, "5");
+    assert!(matches!(
+        store.append(EventDraft {
+            event_id: Uuid::new_v4(),
+            session_id: session,
+            kind: "audit.note".into(),
+            created_at: now_timestamp(),
+            payload: json!({"text":"y".repeat(600_000)}),
+        }),
+        AppendOutcome::Committed(_)
+    ));
+    let (oversized, next, more) = store.event_observation_after(session, 5, 10).unwrap();
+    assert_eq!(oversized.len(), 1);
+    assert_eq!((next.as_str(), more), ("6", false));
+}
+
+#[test]
+fn startup_reconciles_each_journal_once_and_rebuilds_the_complete_index() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let data = root.path().join("data");
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let mut sessions = Vec::new();
+    for title in ["one", "two"] {
+        let session = store.create_session(Uuid::new_v4(), title).unwrap().id;
+        let mut events = Vec::new();
+        for seq in 2..=65 {
+            let AppendOutcome::Committed(event) = store.append(EventDraft {
+                event_id: Uuid::new_v4(),
+                session_id: session,
+                kind: "audit.note".into(),
+                created_at: now_timestamp(),
+                payload: json!({"seq":seq}),
+            }) else {
+                panic!("test journal append did not commit");
+            };
+            events.push(event.event_id);
+        }
+        sessions.push((session, events));
+    }
+    // Startup must still rebuild lost cache rows, not skip verification or rely
+    // on anything left in event_index from the preceding process.
+    store.db.execute("DELETE FROM event_index", []).unwrap();
+    drop(store);
+    let before = crate::storage::journal_scan_count_for_test();
+    let store = Storage::open(&data, &workspace).unwrap();
+    assert_eq!(
+        crate::storage::journal_scan_count_for_test() - before,
+        sessions.len()
+    );
+    for (session, events) in sessions {
+        assert_eq!(store.event_count(session).unwrap(), 65);
+        for event_id in events {
+            assert_eq!(store.indexed_event_owner(event_id).unwrap(), Some(session));
+        }
+    }
+}
+
+/// Opt-in local timing, not a CI threshold. Only generated events are used.
+#[test]
+#[ignore = "synthetic wall-clock storage timings; run explicitly with --nocapture"]
+fn synthetic_observation_timing_separates_index_and_validated_log_reads() {
+    use std::{hint::black_box, io::BufWriter, time::Instant};
+
+    fn measure(mut run: impl FnMut()) -> f64 {
+        run(); // warmed read; this is not a cold-disk benchmark
+        let mut times = [0.0; 5];
+        for t in &mut times {
+            let start = Instant::now();
+            run();
+            *t = start.elapsed().as_secs_f64() * 1_000.0;
+        }
+        times.sort_by(f64::total_cmp);
+        times[2]
+    }
+
+    for (label, count, payload_bytes) in [
+        ("short", 200, 128),
+        ("long", 20_000, 128),
+        ("large-text", 2_000, 8192),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let data = root.path().join("data");
+        let mut store = Storage::open(&data, &workspace).unwrap();
+        let session = store.create_session(Uuid::new_v4(), label).unwrap().id;
+        let path = store.journal_path(session);
+        drop(store);
+        // Generate valid physical records in one pass, then let normal startup
+        // recovery rebuild the index. Repeated append would re-verify the whole
+        // growing log, timing fixture creation rather than observation reads.
+        let mut fixture = BufWriter::new(OpenOptions::new().append(true).open(&path).unwrap());
+        let payload = json!({"text": "x".repeat(payload_bytes)});
+        let timestamp = now_timestamp();
+        for seq in 2..=count {
+            let mut event = JournalEvent {
+                schema_version: SCHEMA_VERSION,
+                event_id: Uuid::new_v4(),
+                session_id: session,
+                seq: seq.to_string(),
+                kind: "audit.note".into(),
+                created_at: timestamp.clone(),
+                payload: payload.clone(),
+                checksum: None,
+            };
+            event.checksum = Some(event_digest(&event).unwrap());
+            serde_json::to_writer(&mut fixture, &event).unwrap();
+            fixture.write_all(b"\n").unwrap();
+        }
+        fixture.flush().unwrap();
+        fixture.get_ref().sync_all().unwrap();
+        drop(fixture);
+        let mut store = Storage::open(&data, &workspace).unwrap();
+        let bytes = path.metadata().unwrap().len();
+        assert_eq!(store.event_count(session).unwrap(), count);
+        assert_eq!(store.event_tail(session, 100).unwrap().1, count.to_string());
+        let indexed = measure(|| {
+            black_box(store.event_count(session).unwrap());
+        });
+        let log = measure(|| {
+            black_box(
+                store
+                    .with_live_observation(session, |_, journal| Ok(journal.len()))
+                    .unwrap(),
+            );
+        });
+        let tail = measure(|| {
+            black_box(store.event_tail(session, 100).unwrap());
+        });
+        let verified = measure(|| {
+            black_box(store.observed_journal(session).unwrap());
+        });
+        let second_read = measure(|| {
+            black_box(store.observed_journal(session).unwrap());
+            black_box(store.observed_journal(session).unwrap());
+        });
+        // Reproduce the old Runtime aggregation in this same build and fixture.
+        // One sample here avoids spending most of the benchmark on the old path.
+        let start = Instant::now();
+        let before = crate::storage::journal_scan_count_for_test();
+        let mut after = 0;
+        let mut paged = Vec::new();
+        loop {
+            let page = store.events(session, after, 1000).unwrap();
+            let Some(last) = page.last() else { break };
+            after = last.seq.parse().unwrap();
+            paged.extend(page);
+        }
+        let paged_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let paged_scans = crate::storage::journal_scan_count_for_test() - before;
+        assert_eq!(paged.len(), count);
+        assert_eq!(paged_scans, count.div_ceil(1000) + 1);
+        drop(paged);
+        drop(store);
+        let startup = measure(|| {
+            drop(Storage::open(&data, &workspace).unwrap());
+        });
+        println!(
+            "observation fixture={label} events={count} journal_bytes={bytes} indexed_ms={indexed:.3} live_observation_ms={log:.3} tail100_ms={tail:.3} one_verified_read_ms={verified:.3} two_verified_reads_ms={second_read:.3} storage_reopen_ms={startup:.3} old_runtime_paginated_ms={paged_ms:.3} old_runtime_scans={paged_scans}"
+        );
+    }
+}

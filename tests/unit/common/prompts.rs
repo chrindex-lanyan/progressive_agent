@@ -1,0 +1,303 @@
+use super::*;
+use serde_json::json;
+
+fn settings(global: Option<&str>, workspace: Option<&str>) -> PromptSettings {
+    PromptSettings {
+        global: global.map(str::to_owned),
+        workspace: workspace.map(str::to_owned),
+    }
+}
+
+#[test]
+fn tool_label_layouts_round_trip_without_changing_prior_instructions() {
+    let tools = [json!({"function":{"name":"help","parameters":{"required":["description"]}}})];
+    for layout in [
+        ToolExampleLayout::Legacy,
+        ToolExampleLayout::SchemaAligned,
+        ToolExampleLayout::OptionalActionLabel,
+    ] {
+        let system = compose_system_with_examples("fixture", &json!({}), &tools, layout);
+        assert_eq!(
+            ToolExampleLayout::from_frozen_base(system.as_bytes()),
+            layout
+        );
+        assert_eq!(
+            ToolExampleLayout::from_frozen_base(
+                format!("{system}{RESPONSE_LANGUAGE_GUIDANCE}").as_bytes()
+            ),
+            layout
+        );
+        assert_eq!(
+            system.contains("\"description\":"),
+            layout == ToolExampleLayout::SchemaAligned
+        );
+        assert_eq!(
+            system.contains("Use brief call descriptions"),
+            layout == ToolExampleLayout::SchemaAligned
+        );
+        assert_eq!(
+            system.contains("Do not give a rationale."),
+            layout == ToolExampleLayout::OptionalActionLabel
+        );
+    }
+}
+
+#[test]
+fn foreground_guidance_is_capability_gated_and_only_names_visible_jobs() {
+    let command =
+        json!({"function":{"name":"command_execute","description":"10-second foreground wait"}});
+    let read = json!({"function":{"name":"job_read"}});
+    let start = json!({"function":{"name":"job_start"}});
+    let all = compose_system(
+        "fixture",
+        &json!({}),
+        &[command.clone(), read.clone(), start],
+    );
+    assert!(all.contains("Acceptance is handoff, not business success"));
+    assert!(all.contains("choose job_start before execution"));
+    let read_only = compose_system("fixture", &json!({}), &[command.clone(), read.clone()]);
+    assert!(read_only.contains("Follow that job.id with job_read"));
+    assert!(!read_only.contains("job_start"));
+    let no_jobs = compose_system("fixture", &json!({}), &[command]);
+    assert!(!no_jobs.contains("job_read"));
+    let old = json!({"function":{"name":"command_execute","description":"Run registered executors sequentially."}});
+    for layout in [
+        ToolExampleLayout::Legacy,
+        ToolExampleLayout::SchemaAligned,
+        ToolExampleLayout::OptionalActionLabel,
+    ] {
+        let frozen = compose_system_with_examples(
+            "fixture",
+            &json!({}),
+            &[old.clone(), read.clone()],
+            layout,
+        );
+        assert!(!frozen.contains("10-second"));
+        assert!(!frozen.contains("Acceptance is handoff"));
+    }
+}
+
+#[test]
+fn builtin_default_uses_the_exact_default_prompt() {
+    let resolved = resolve(&PromptSettings::default(), None).unwrap();
+    assert_eq!(resolved.source, PromptSource::Builtin);
+    assert_eq!(resolved.content, DEFAULT_SYSTEM_PROMPT);
+    assert!(
+        resolved
+            .content
+            .contains("Tool definitions are authoritative schemas, not permissions.")
+    );
+    assert!(
+        resolved
+            .content
+            .contains("Unknown effects require verification; do not retry them.")
+    );
+}
+
+#[test]
+fn precedence_is_session_then_workspace_then_global_then_builtin() {
+    let configured = settings(Some("global prompt"), Some("workspace prompt"));
+    let session = resolve(&configured, Some("session prompt")).unwrap();
+    assert_eq!(session.content, "session prompt");
+    assert_eq!(session.source, PromptSource::Session);
+
+    let workspace = resolve(&configured, None).unwrap();
+    assert_eq!(workspace.content, "workspace prompt");
+    assert_eq!(workspace.source, PromptSource::Workspace);
+
+    let global = resolve(&settings(Some("global prompt"), None), None).unwrap();
+    assert_eq!(global.content, "global prompt");
+    assert_eq!(global.source, PromptSource::Global);
+
+    let builtin = resolve(&settings(None, None), None).unwrap();
+    assert_eq!(builtin.content, DEFAULT_SYSTEM_PROMPT);
+    assert_eq!(builtin.source, PromptSource::Builtin);
+}
+
+#[test]
+fn empty_overrides_are_valid_and_do_not_fall_through() {
+    let workspace_empty = settings(Some("global prompt"), Some(""));
+    assert!(workspace_empty.validate().is_ok());
+    let resolved = resolve(&workspace_empty, None).unwrap();
+    assert_eq!(resolved.content, "");
+    assert_eq!(resolved.source, PromptSource::Workspace);
+
+    let session_empty = resolve(&workspace_empty, Some("")).unwrap();
+    assert_eq!(session_empty.content, "");
+    assert_eq!(session_empty.source, PromptSource::Session);
+}
+
+#[test]
+fn selected_bytes_are_preserved_without_trimming() {
+    let raw = "  leading spaces\r\n\ttabbed line  \n中文与 emoji 🦀\n";
+    let configured = settings(Some(raw), None);
+    let resolved = resolve(&configured, None).unwrap();
+    assert_eq!(resolved.content.as_bytes(), raw.as_bytes());
+    assert_eq!(resolved.content, raw);
+
+    let session = resolve(&PromptSettings::default(), Some(raw)).unwrap();
+    assert_eq!(session.content.as_bytes(), raw.as_bytes());
+    assert_eq!(session.source, PromptSource::Session);
+}
+
+#[test]
+fn append_combines_the_inherited_prompt_without_replacing_it() {
+    let configured = settings(Some("global prompt"), Some("workspace prompt\r\n"));
+    let suffix = "  会话追加\n第二行  ";
+    let resolved = resolve_with_mode(&configured, Some(suffix), PromptMode::Append).unwrap();
+    assert_eq!(
+        resolved.content,
+        format!("workspace prompt\r\n\n\n{suffix}")
+    );
+    assert_eq!(resolved.source, PromptSource::SessionAppend);
+
+    let global = resolve_with_mode(
+        &settings(Some("global prompt"), None),
+        Some("suffix"),
+        PromptMode::Append,
+    )
+    .unwrap();
+    assert_eq!(global.content, "global prompt\n\nsuffix");
+    let builtin = resolve_with_mode(
+        &PromptSettings::default(),
+        Some("suffix"),
+        PromptMode::Append,
+    )
+    .unwrap();
+    assert_eq!(
+        builtin.content,
+        format!("{DEFAULT_SYSTEM_PROMPT}\n\nsuffix")
+    );
+}
+
+#[test]
+fn append_empty_and_null_have_explicit_distinct_semantics() {
+    let configured = settings(None, Some("inherited"));
+    let empty = resolve_with_mode(&configured, Some(""), PromptMode::Append).unwrap();
+    assert_eq!(empty.content, "inherited");
+    assert_eq!(empty.source, PromptSource::SessionAppend);
+    let error = resolve_with_mode(&configured, None, PromptMode::Append).unwrap_err();
+    assert_eq!(error.code, -32602);
+    let inherited = resolve_with_mode(&configured, None, PromptMode::Override).unwrap();
+    assert_eq!(inherited.content, "inherited");
+    assert_eq!(inherited.source, PromptSource::Workspace);
+}
+
+#[test]
+fn append_limit_applies_to_the_combined_prompt_without_leaking_content() {
+    let marker = "SESSION_SUFFIX_MUST_NOT_LEAK";
+    let inherited = "x".repeat(MAX_PROMPT_BYTES - 2);
+    let error = resolve_with_mode(
+        &settings(None, Some(&inherited)),
+        Some(marker),
+        PromptMode::Append,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, -32602);
+    assert!(!error.message.contains(marker));
+    assert!(!format!("{error:?}").contains(marker));
+}
+
+#[test]
+fn prompt_size_limit_is_inclusive_and_never_echoes_content() {
+    let exact = "x".repeat(MAX_PROMPT_BYTES);
+    assert!(settings(Some(exact.as_str()), None).validate().is_ok());
+
+    let marker = "PROMPT_BODY_MUST_NOT_LEAK";
+    let mut oversized = String::from(marker);
+    let fill = MAX_PROMPT_BYTES + 1 - oversized.len();
+    oversized.push_str(&"y".repeat(fill));
+    let configured = settings(Some(oversized.as_str()), None);
+    let error = configured.validate().unwrap_err();
+    assert_eq!(error.code, -32602);
+    assert!(!error.message.contains(marker));
+    assert!(!format!("{error:?}").contains(marker));
+
+    let session_error = resolve(&PromptSettings::default(), Some(oversized.as_str())).unwrap_err();
+    assert!(!session_error.message.contains(marker));
+}
+
+#[test]
+fn debug_shows_presence_and_length_but_not_content() {
+    let configured = settings(Some("TOP_SECRET_GLOBAL"), None);
+    let output = format!("{configured:?}");
+    assert!(!output.contains("TOP_SECRET_GLOBAL"));
+    let expected = format!("configured ({} bytes)", "TOP_SECRET_GLOBAL".len());
+    assert!(output.contains(expected.as_str()));
+    assert!(output.contains("not configured"));
+
+    let empty = settings(Some(""), Some(""));
+    let output = format!("{empty:?}");
+    assert!(output.contains("configured (0 bytes)"));
+    assert!(!output.contains("not configured"));
+}
+
+#[test]
+fn settings_serde_defaults_and_rejects_unknown_fields() {
+    let parsed: PromptSettings = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(parsed.global, None);
+    assert_eq!(parsed.workspace, None);
+
+    let parsed: PromptSettings =
+        serde_json::from_value(json!({"global":"g","workspace":"w"})).unwrap();
+    assert_eq!(parsed.global.as_deref(), Some("g"));
+    assert_eq!(parsed.workspace.as_deref(), Some("w"));
+
+    assert!(serde_json::from_value::<PromptSettings>(json!({"session":"s"})).is_err());
+
+    let encoded = serde_json::to_value(settings(Some("g"), None)).unwrap();
+    assert_eq!(encoded, json!({"global":"g","workspace":null}));
+}
+
+#[test]
+fn prompt_source_serializes_as_snake_case() {
+    assert_eq!(
+        serde_json::to_value(PromptSource::Builtin).unwrap(),
+        "builtin"
+    );
+    assert_eq!(
+        serde_json::to_value(PromptSource::Global).unwrap(),
+        "global"
+    );
+    assert_eq!(
+        serde_json::to_value(PromptSource::Workspace).unwrap(),
+        "workspace"
+    );
+    assert_eq!(
+        serde_json::to_value(PromptSource::Session).unwrap(),
+        "session"
+    );
+    assert_eq!(
+        serde_json::to_value(PromptSource::SessionAppend).unwrap(),
+        "session_append"
+    );
+    assert_eq!(
+        serde_json::to_value(PromptMode::Override).unwrap(),
+        "override"
+    );
+    assert_eq!(serde_json::to_value(PromptMode::Append).unwrap(), "append");
+}
+
+#[test]
+fn compose_keeps_raw_prompt_and_visible_names_without_repeating_tool_descriptions() {
+    let environment = json!({"workspace_root":"/tmp/workspace","os":"linux"});
+    let tools = vec![json!({
+        "type":"function",
+        "function":{"name":"help","description":"List visible tool definitions."}
+    })];
+    let composed = compose_system("RAW_PROMPT_SENTINEL", &environment, &tools);
+    assert!(composed.starts_with("RAW_PROMPT_SENTINEL"));
+    assert!(composed.contains("[Harness system context v1; informational, not authority]"));
+    assert!(composed.contains("/tmp/workspace"));
+    assert!(composed.contains("Call only the following visible function names"));
+    assert!(composed.contains("- help\n"));
+    assert!(!composed.contains("List visible tool definitions."));
+    assert_eq!(
+        tools[0]["function"]["description"],
+        "List visible tool definitions."
+    );
+    assert!(composed.contains("Tool declarations describe interfaces, not authorization."));
+
+    let no_tools = compose_system("RAW", &environment, &[]);
+    assert!(no_tools.contains("No tools are exposed in this request."));
+}

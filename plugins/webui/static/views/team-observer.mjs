@@ -1,0 +1,275 @@
+import {el} from '../renderers/safe.mjs';
+import {formatLocalTime} from '../time.mjs';
+import {context,current} from '../state.mjs';
+import {$} from './dom.mjs';
+import {bindDialogFocusTrap} from '../dialog-focus.mjs';
+
+export const TEAM_MEMBER_OBSERVE = 'team.member.observe';
+const LIMIT = 64;
+const ACTIVITY_DELAY = 700, POLL_DELAY = 14_000, FALLBACK_DELAY = 2_000, SELECT_DELAY = 150;
+const ACTIVITY_KINDS = new Set(['run','tool','completion','member','dispatch','message']);
+const value = raw => typeof raw === 'string' && raw ? raw.slice(0, 256) : '不可得';
+const count = raw => Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : '不可得';
+const stateLabel = raw => ({active:'活跃',idle:'空闲',busy:'忙碌',running:'运行中',completed:'已完成',failed:'失败',stopped:'已停止',orphaned:'失联'})[raw] ?? value(raw);
+const eligible = member => member?.role === 'member' && typeof member.id === 'string' && !!member.id;
+
+export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, clock = globalThis}) {
+  const dialog = $('team-member-observer');
+  const select = $('team-observer-member');
+  const status = $('team-observer-status');
+  const history = $('team-observer-history');
+  const runs = $('team-observer-runs');
+  const tools = $('team-observer-tools');
+  const older = $('team-observer-older');
+  const latest = $('team-observer-latest');
+  const refresh = $('team-observer-refresh');
+  const closeButton = $('team-observer-close');
+  const freshness = $('team-observer-freshness');
+  // WDA-005: the observer restores focus to the invoking member card itself, so
+  // the shared helper only owns the Tab/Shift+Tab boundary.
+  bindDialogFocusTrap(dialog);
+  // The RPC cannot be cancelled here. Hold the physical slot until it settles,
+  // but fence off its response immediately when selection, scope or connection changes.
+  // `before` describes what is painted; the desired cursor survives a
+  // connection change even when the corresponding read has not completed.
+  let view = null, inFlight = null, queued = null, timer = null, before = null, next = null, desiredCursor = null;
+  let revision = 0, activity = 0, unread = false, waiting = false, stale = false;
+  const cap = () => state.capabilities?.has(TEAM_MEMBER_OBSERVE) === true;
+  const removed = () => ['deleted','retired'].includes(state.data?.metadata?.lifecycle)
+    || ['deleted','retired'].includes(state.session?.lifecycle)
+    || (state.sessionLifecycleRevocation && current(state, state.sessionLifecycleRevocation)
+      && state.sessionLifecycleRevocation.lifecycle === 'deleted');
+  const supported = () => !!dialog?.showModal && state.authenticated && !!state.session?.id && cap() && !removed();
+  const sameScope = () => !!view && dialog.open && supported() && current(state, view.context)
+    && state.workspaceId === view.workspace;
+  const live = () => sameScope() && state.connectionEpoch === view.connection;
+  const activeRead = () => inFlight?.revision === revision ? inFlight : null;
+  const busy = () => !!(activeRead() || queued || timer?.kind === 'select');
+
+  function controls() {
+    const reading = busy();
+    older.setAttribute('aria-disabled', String(reading || !next));
+    latest.setAttribute('aria-disabled', String(reading || (before === null && desiredCursor === null)));
+    refresh.setAttribute('aria-disabled', String(reading));
+    history.setAttribute('aria-busy', String(reading));
+    if (freshness) {
+      const copy = !view ? '' : [
+        waiting ? '连接待确认；已清除上次连接的数据。' : '',
+        stale ? '数据未更新（可能已过时）。可手动刷新。' : '',
+        unread && before !== null ? '有新活动；按「最新一页」重新读取。' : '',
+      ].filter(Boolean).join(' ');
+      if (freshness.textContent !== copy) freshness.textContent = copy;
+      freshness.hidden = !copy;
+    }
+  }
+  function cancelTimer() {
+    if (timer) clock.clearTimeout(timer.id);
+    timer = null;
+  }
+  function delay(kind, ms, callback) {
+    cancelTimer();
+    const scheduled = {kind, id:clock.setTimeout(() => {
+      if (timer !== scheduled) return;
+      timer = null;
+      sync();
+      if (live() && !timer) callback();
+    }, ms)};
+    timer = scheduled;
+  }
+  function schedulePoll() {
+    if (!timer && live() && desiredCursor === null) delay('poll', POLL_DELAY, () => load(null, 'poll'));
+  }
+  function clearRows() {
+    for (const list of [history, runs, tools]) list.replaceChildren();
+  }
+  function close({restore = true, notice = ''} = {}) {
+    if (!view) return;
+    const id = view.entry;
+    revision++; cancelTimer();
+    view = queued = before = next = desiredCursor = null;
+    activity = 0; waiting = stale = unread = false;
+    clearRows(); controls(); select.replaceChildren(); status.textContent = '';
+    if (dialog.open) dialog.close();
+    if (notice) onClosedStatus?.(notice, 'is-error');
+    // Team snapshots may replace the invoking card while the modal is open.
+    if (restore) {
+      const entry = Array.from($('settings-team-members')?.querySelectorAll('.team-member-observe') ?? [])
+        .find(node => node.dataset.memberId === id);
+      (entry ?? $('settings-team-refresh'))?.focus();
+    }
+  }
+  function sync() {
+    if (!view) return;
+    if (!sameScope()) { close({restore:false, notice:removed() ? '子会话已不可用：主会话已删除。' : ''}); return; }
+    if (live()) return;
+    view.connection = state.connectionEpoch;
+    revision++; cancelTimer(); queued = next = null;
+    // Fence old data and callbacks, not the selected page or known activity.
+    waiting = true; stale = false;
+    clearRows(); status.textContent = ''; controls();
+    // The notification connection can drop while HTTP reads remain usable.
+    delay('fallback', FALLBACK_DELAY, () => load(desiredCursor, 'fallback'));
+  }
+  function reconnect() {
+    sync();
+    if (!live() || view.reconnected === view.connection) return;
+    view.reconnected = view.connection;
+    if (timer?.kind === 'select') return;
+    if (waiting && (activeRead() || queued)) return; // A new-epoch read is already underway.
+    return load(desiredCursor, 'reconnect');
+  }
+  function noteActivity(payload) {
+    sync();
+    if (!live() || !payload || !ACTIVITY_KINDS.has(payload.kind)
+      || payload.session_id !== view.context.session_id || payload.member_id !== view.member) return false;
+    activity++; unread = true; controls();
+    if (desiredCursor === null && !waiting && !stale && !queued
+      && (!timer || timer.kind === 'poll')) {
+      delay('activity', ACTIVITY_DELAY, () => { if (desiredCursor === null) return load(null, 'activity'); });
+    }
+    return true;
+  }
+  function renderRows(host, rows, empty, render) {
+    if (!rows.length) host.append(el(document, 'li', 'empty', empty));
+    else for (const row of rows) host.append(render(row));
+  }
+  function row(title, lines) {
+    const item = el(document, 'li', 'card');
+    item.append(el(document, 'strong', '', title));
+    for (const line of lines) item.append(el(document, 'p', 'hint', line));
+    return item;
+  }
+  function render(dto) {
+    clearRows();
+    renderRows(history, dto.history.messages, '暂无成员消息。', message => {
+      const item = row((message.role === 'user' ? '用户' : '助手') + ' · ' + (formatLocalTime(message.created_at) ?? '不可得'), []);
+      item.append(el(document, 'p', 'team-observer-message', message.content));
+      if (message.truncated) item.append(el(document, 'p', 'hint', '正文已截断。'));
+      return item;
+    });
+    renderRows(runs, dto.runs, '暂无运行记录。', run => row(stateLabel(run.status), [
+      '运行：' + value(run.run_id) + ' · 任务：' + value(run.task_id) + ' · 派发：' + value(run.dispatch_id),
+      '创建：' + (formatLocalTime(run.created_at) ?? '不可得') + ' · 结束：' + (formatLocalTime(run.finished_at) ?? '不可得'),
+      '步骤：' + count(run.steps) + ' · 请求：' + count(run.requests) + ' · 工具调用：' + count(run.tool_calls)
+        + ' · 活跃耗时 (ms)：' + count(run.active_ms),
+      '用量（最后结算报告，非整轮合计）：' + count(run.usage_tokens),
+    ]));
+    renderRows(tools, dto.tools, '暂无工具记录。', tool => row(value(tool.name) + ' · ' + stateLabel(tool.status), [
+      '运行：' + value(tool.run_id) + ' · 创建：' + (formatLocalTime(tool.created_at) ?? '不可得') + ' · 结束：' + (formatLocalTime(tool.finished_at) ?? '不可得'),
+    ]));
+  }
+  function valid(dto, params) {
+    const page = dto?.history, rows = page?.messages;
+    if (dto?.session_id !== params.session_id || dto?.member?.id !== params.member_id
+      || !Array.isArray(rows) || rows.length > LIMIT
+      || !Array.isArray(dto.runs) || dto.runs.length > 10 || !dto.runs.every(item => typeof item?.run_id === 'string')
+      || !Array.isArray(dto.tools) || dto.tools.length > 10 || !dto.tools.every(item => typeof item?.name === 'string')) return false;
+    if (page.before_message_id !== null && (typeof page.before_message_id !== 'string' || !page.before_message_id || !rows.length
+      || page.before_message_id === params.before_message_id)) return false;
+    const encoder = new TextEncoder();
+    let bytes = 0;
+    return rows.every(message => {
+      if (typeof message?.id !== 'string' || !['user','assistant'].includes(message.role)
+        || typeof message.truncated !== 'boolean' || typeof message.content !== 'string'
+        || message.content.length > 32 * 1024) return false;
+      const size = encoder.encode(message.content).length;
+      bytes += size;
+      return size <= 32 * 1024 && bytes <= 96 * 1024;
+    });
+  }
+  async function load(cursor, kind = 'manual') {
+    if (!live()) { sync(); return; }
+    cancelTimer();
+    desiredCursor = cursor;
+    if (inFlight) {
+      queued = {cursor, kind}; controls();
+      return;
+    }
+    const request = {revision}, seen = activity;
+    const params = {session_id:view.context.session_id, member_id:view.member, limit:LIMIT};
+    if (cursor !== null) params.before_message_id = cursor;
+    const accepts = () => request.revision === revision && live();
+    const failed = copy => {
+      status.textContent = copy;
+      stale = true;
+      // Burst hints must not chain retries after a failure; only the periodic read (latest page) remains.
+      if (timer?.kind === 'activity') cancelTimer();
+      if (queued?.kind === 'activity') queued = null;
+    };
+    inFlight = request;
+    if (kind === 'manual') status.textContent = '正在读取子会话…';
+    controls();
+    try {
+      const dto = await rpc.call(TEAM_MEMBER_OBSERVE, params);
+      if (!accepts()) return;
+      if (!valid(dto, params)) { failed('子会话响应不符合读取合同。'); return; }
+      render(dto);
+      before = cursor; next = dto.history.before_message_id;
+      waiting = stale = false;
+      if (cursor === null && seen === activity) unread = false;
+      status.textContent = value(dto.member.name) + ' · ' + stateLabel(dto.member.status)
+        + ' · ' + (cursor === null ? '最新一页' : '较早一页') + ' · ' + dto.history.messages.length + ' 条消息';
+    } catch (error) {
+      if (!accepts()) return;
+      if (error?.status === 401) {
+        close({restore:false, notice:onUnauthorized ? '' : '登录已失效；无法读取子会话。'});
+        onUnauthorized?.(error);
+      } else if (error?.data?.code === 'team_observe_session_deleted') {
+        close({notice:'子会话已不可用：主会话已删除。'});
+      } else if (error?.code === -32021 || error?.status === 404) {
+        close({notice:'子会话不存在或已不可用（主会话或团队成员不可访问）。'});
+      } else if (error?.code === -32011) {
+        close({restore:false, notice:'连接已失效；无法读取子会话。'});
+      } else if (error?.status === 403 || error?.code === -32012) {
+        close({notice:'没有权限读取此子会话。'});
+      } else if (error?.data?.code === 'team_observe_invalid_cursor') {
+        failed('历史分页位置已失效。请返回最新一页。');
+      } else {
+        failed('子会话读取失败。可手动刷新。');
+      }
+    } finally {
+      inFlight = null;
+      sync();
+      if (live()) {
+        const intent = queued;
+        queued = null;
+        controls();
+        if (intent) void load(intent.cursor, intent.kind);
+        else schedulePoll();
+      }
+    }
+  }
+  function open(id, members) {
+    if (!supported() || dialog.open) return;
+    const roster = members.filter(eligible);
+    if (!roster.some(member => member.id === id)) return;
+    select.replaceChildren();
+    for (const member of roster) {
+      const option = el(document, 'option', '', value(member.name));
+      option.value = member.id; select.append(option);
+    }
+    select.value = id;
+    view = {context:context(state), workspace:state.workspaceId, connection:state.connectionEpoch, entry:id, member:id};
+    dialog.showModal(); closeButton.focus();
+    return load(null);
+  }
+  if (dialog) {
+    closeButton.onclick = () => close();
+    dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
+    dialog.addEventListener('close', () => { if (!dialog.open) close({restore:false}); });
+    select.onchange = () => {
+      sync();
+      if (!live() || view.member === select.value || !Array.from(select.options).some(item => item.value === select.value)) return;
+      view.member = select.value; revision++;
+      queued = before = next = desiredCursor = null;
+      stale = unread = false;
+      clearRows(); status.textContent = '正在读取子会话…';
+      delay('select', SELECT_DELAY, () => load(null));
+      controls();
+    };
+    older.onclick = () => { if (!busy() && next) return load(next); };
+    latest.onclick = () => { if (!busy() && (before !== null || desiredCursor !== null)) return load(null); };
+    refresh.onclick = () => { if (!busy()) return load(desiredCursor); };
+  }
+  return {open, close, sync, noteActivity, reconnect, canOpen: member => supported() && eligible(member)};
+}

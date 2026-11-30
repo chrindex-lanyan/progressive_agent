@@ -1,0 +1,1393 @@
+use super::*;
+
+const WINDOW: u32 = 256_000;
+const QUOTES: usize = 70_000;
+
+async fn locally_oversized_summary(recent_text: String, manual: bool) -> Fixture {
+    let mut f = fixture(
+        vec![text("raw reply")],
+        RuntimeSettings {
+            max_requests: 2,
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: false,
+                l1_keep_recent_messages: 3,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut catalog = f.runtime.registry().catalog().clone();
+    let model = catalog
+        .providers
+        .get_mut("legacy")
+        .unwrap()
+        .models
+        .get_mut("default")
+        .unwrap();
+    model.legacy_context = false;
+    model.context_window_source = crate::providers::catalog::ContextWindowSource::Declared;
+    model.context_window = WINDOW;
+    let registry = Arc::new(
+        ProviderRegistry::with_test_lookup(
+            catalog,
+            Arc::new(|_| Some("loopback-test-only".into())),
+        )
+        .unwrap(),
+    );
+    f.runtime = RuntimeService::new_configured(
+        f.runtime.store.clone(),
+        f.runtime.tools.clone(),
+        registry,
+        PromptSettings::default(),
+        f.runtime.live_settings(),
+        f.runtime.events.clone(),
+    );
+    f.runtime.recover().await.unwrap();
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    // Quotes cost two bytes in the serialized history and four in the wire
+    // summary body, where that history is itself embedded as a JSON string.
+    // The summary candidate clears WINDOW - 2048 (and the input hard max),
+    // but its wire estimate necessarily exceeds WINDOW; the recent text is
+    // protected and lets the test vary raw admission independently.
+    for content in [
+        "\"".repeat(QUOTES),
+        "buffer before recent text".into(),
+        recent_text,
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    if manual {
+        assert_eq!(
+            f.runtime.request_compact(f.session).await.unwrap()["queued"],
+            true,
+        );
+    }
+    f.runtime
+        .submit(f.session, Uuid::new_v4(), "newest".into())
+        .await
+        .unwrap();
+    done(&f).await;
+    f
+}
+
+async fn assert_no_summary_admission(f: &Fixture, attempts: usize) -> Vec<JournalEvent> {
+    let history = events(f).await;
+    assert!(history.iter().all(|event| {
+        event.kind != "context.summary"
+            && event.payload["purpose"] != "context_summary"
+            && event.payload.get("context_plan_asset").is_none()
+    }));
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event.kind == "model.request.started")
+            .count(),
+        attempts,
+    );
+    let session = f.session;
+    let runs = f
+        .runtime
+        .db(move |store| store.list_runs(session))
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].requests as usize, attempts);
+    history
+}
+
+#[tokio::test]
+async fn local_summary_wire_over_window_falls_back_to_raw_without_pausing() {
+    let f = locally_oversized_summary("short protected tail".into(), true).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let history = assert_no_summary_admission(&f, 1).await;
+    let failed = history
+        .iter()
+        .find(|event| {
+            event.kind == "audit.note" && event.payload["action"] == "manual_compact_failed"
+        })
+        .expect("the optional summary failed before a request was sent");
+    assert_eq!(failed.payload["reason"], "l2_summary_request_invalid");
+    assert_eq!(failed.payload["detail"]["l2"]["stage"], "snapshot");
+    let snapshots: Vec<_> = history
+        .iter()
+        .filter(|event| event.kind == "request.snapshot")
+        .collect();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].payload["purpose"], "main");
+    assert!(history.iter().any(|event| event.kind == "model.response"
+        && event.payload["message"]["content"] == "raw reply"));
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(serde_json::to_vec(&requests[0]).unwrap().len() + 256 <= WINDOW as usize);
+    let original = "\"".repeat(QUOTES);
+    assert!(
+        requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(&original))
+            })
+    );
+}
+
+#[tokio::test]
+async fn local_summary_and_raw_wire_over_window_explicitly_fail_and_pause() {
+    let f = locally_oversized_summary("x".repeat(130_000), false).await;
+    assert!(controls(&f).await.budget_exhausted);
+    let history = assert_no_summary_admission(&f, 0).await;
+    assert!(f.mock.requests.lock().unwrap().is_empty());
+    assert!(!history.iter().any(|event| event.kind == "request.snapshot"));
+    let blocked = history
+        .iter()
+        .find(|event| event.kind == "audit.note" && event.payload["action"] == "context_blocked")
+        .expect("the raw window gate is recorded after the optional summary failed");
+    assert_eq!(blocked.payload["gate"], "window");
+    assert_eq!(blocked.payload["reason"], "l2_summary_request_invalid");
+    let detail = &blocked.payload["detail"];
+    assert_eq!(detail["l2"]["stage"], "snapshot");
+    assert!(detail["before_body_bytes"].as_u64().unwrap() + 256 > u64::from(WINDOW));
+    assert!(history.iter().any(|event| event.kind == "run.finished"
+        && event.payload["status"] == "failed"
+        && event.payload["reason"] == "context_window_exceeded"));
+}
+
+const DECLARED_WINDOW: u32 = 1_000_000;
+const NEAR_TAIL: usize = 870_000;
+
+async fn install_declared_deepseek(f: &mut Fixture, output_tokens: u32) {
+    let mut catalog = f.runtime.registry().catalog().clone();
+    let model = catalog
+        .providers
+        .get_mut("legacy")
+        .unwrap()
+        .models
+        .get_mut("default")
+        .unwrap();
+    model.legacy_context = false;
+    model.context_window_source = crate::providers::catalog::ContextWindowSource::Declared;
+    model.context_window = DECLARED_WINDOW;
+    model.output_tokens = Some(output_tokens);
+    model.max_output_tokens = output_tokens;
+    model.tools = false;
+    let registry = Arc::new(
+        ProviderRegistry::with_test_lookup(
+            catalog,
+            Arc::new(|_| Some("loopback-test-only".into())),
+        )
+        .unwrap(),
+    );
+    f.runtime.shutdown();
+    f.runtime = RuntimeService::new_configured(
+        f.runtime.store.clone(),
+        f.runtime.tools.clone(),
+        registry,
+        PromptSettings::default(),
+        f.runtime.live_settings(),
+        f.runtime.events.clone(),
+    );
+    f.runtime.recover().await.unwrap();
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+}
+
+async fn deepseek_fixture(
+    replies: Vec<(u16, Value)>,
+    cap: Option<usize>,
+    tail: Option<usize>,
+) -> Fixture {
+    let mut f = fixture_profile(
+        replies,
+        RuntimeSettings {
+            max_requests: 2,
+            context_budget_tokens: cap,
+            compaction: crate::compaction::CompactionSettings {
+                l1_enabled: false,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Profile::DeepSeek,
+    )
+    .await;
+    install_declared_deepseek(&mut f, 128).await;
+    // For the large cases exactly one prefix message fits the bounded summary
+    // input, even after further turns append history. This fixes the coverage
+    // without fixing the main-body tail. The small case allows coverage to grow.
+    let sizes = match tail {
+        Some(tail) => vec![140_000, 130_000, tail],
+        None => vec![10_000, 8_000],
+    };
+    for (letter, size) in ['a', 'b', 'c'].into_iter().zip(sizes) {
+        let content: String = std::iter::repeat_n(letter, size).collect();
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    f
+}
+
+async fn context_turn(f: &Fixture, message: &str, manual: bool) {
+    if manual {
+        assert_eq!(
+            f.runtime.request_compact(f.session).await.unwrap()["queued"],
+            true
+        );
+    }
+    f.runtime
+        .submit(f.session, Uuid::new_v4(), message.into())
+        .await
+        .unwrap();
+    done(f).await;
+}
+
+fn context_events<'a>(
+    history: &'a [JournalEvent],
+    kind: &'a str,
+) -> impl Iterator<Item = &'a JournalEvent> {
+    history.iter().filter(move |event| event.kind == kind)
+}
+
+fn check_frozen_export(f: &Fixture) {
+    let built = crate::bundle::build_export(
+        &f.runtime.store.lock().unwrap(),
+        f.session,
+        crate::bundle::ExportOptions::default(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let verified = crate::bundle::verify_bundle(&built.bytes).unwrap();
+    assert_eq!(verified["verified"], true);
+    assert_eq!(verified["replay"]["replayable"], true);
+    assert!(
+        verified["replay"]["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["matches"] == true)
+    );
+}
+
+async fn start_with_context_window_failure(f: &Fixture, operation: Uuid) {
+    let mut settings = f.runtime.live_settings();
+    settings.compaction.enabled = false;
+    f.runtime.install_runtime_settings(settings);
+    f.runtime
+        .submit(
+            f.session,
+            operation,
+            "queued before context recovery".into(),
+        )
+        .await
+        .unwrap();
+    done(f).await;
+    assert!(controls(f).await.budget_exhausted);
+    assert!(f.mock.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        context_events(&events(f).await, "run.finished")
+            .last()
+            .unwrap()
+            .payload["reason"],
+        "context_window_exceeded"
+    );
+}
+
+fn enable_compaction(f: &Fixture) {
+    let mut settings = f.runtime.live_settings();
+    settings.compaction.enabled = true;
+    f.runtime.install_runtime_settings(settings);
+}
+
+async fn assert_context_recovery(f: &Fixture, next_input: Option<&str>) {
+    done(f).await;
+    assert!(!controls(f).await.budget_exhausted);
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "summary then main, with no extra retry");
+        assert!(requests[0]["tools"].is_null());
+        assert!(encode(&requests[1]).unwrap().len() + 256 <= DECLARED_WINDOW as usize);
+        let messages = requests[1]["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|message| {
+            message["role"] == "assistant"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(crate::compaction::L2_SUMMARY_PREFIX))
+        }));
+        for expected in std::iter::once("queued before context recovery").chain(next_input) {
+            assert!(messages.iter().any(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(expected))
+            }));
+        }
+    }
+    let history = events(f).await;
+    let finished: Vec<_> = context_events(&history, "run.finished").collect();
+    assert_eq!(finished.len(), 2);
+    assert_eq!(finished[0].payload["reason"], "context_window_exceeded");
+    assert_eq!(finished[1].payload["status"], "completed");
+    let summary = context_events(&history, "context.summary").next().unwrap();
+    assert_eq!(summary.payload["mode"], "automatic");
+    let first_covered = summary.payload["covered_event_ids"][0].as_str().unwrap();
+    assert!(history.iter().any(|event| {
+        event.kind == "user.message" && event.event_id.to_string() == first_covered
+    }));
+    let snapshots: Vec<_> = context_events(&history, "request.snapshot").collect();
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0].payload["purpose"], "context_summary");
+    assert_eq!(snapshots[1].payload["purpose"], "main");
+    assert_eq!(
+        snapshots[1].payload["input_ids"].as_array().unwrap().len(),
+        1 + usize::from(next_input.is_some())
+    );
+    check_frozen_export(f);
+}
+
+#[tokio::test]
+async fn a_skill_change_after_summary_admission_leaves_input_pending_without_resending() {
+    let f = deepseek_fixture(
+        vec![l2_reply("one summary")],
+        None,
+        Some(NEAR_TAIL - 40_000),
+    )
+    .await;
+    enable_compaction(&f);
+    let gate = Arc::new(ModelAdmissionGate {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    *f.runtime.model_admission_gate.lock().unwrap() = Some(gate.clone());
+    submit(&f).await;
+    tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+        .await
+        .unwrap();
+    let events_before_clear = events(&f).await;
+    assert_eq!(
+        context_events(&events_before_clear, "request.snapshot")
+            .last()
+            .unwrap()
+            .payload["purpose"],
+        "context_summary"
+    );
+    f.runtime.select_skill(f.session, None).await.unwrap();
+    *f.runtime.model_admission_gate.lock().unwrap() = None;
+    gate.release.notify_one();
+    done(&f).await;
+
+    let history = events(&f).await;
+    assert_eq!(context_events(&history, "request.snapshot").count(), 1);
+    let finished: Vec<_> = context_events(&history, "run.finished").collect();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].payload["reason"], "skill_selection_changed");
+    let session = f.session;
+    assert_eq!(
+        f.runtime
+            .db(move |store| store.pending_inputs(session))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    assert!(!controls(&f).await.needs_review);
+}
+
+#[tokio::test]
+async fn ctx02_resume_without_reset_compacts_a_window_block_after_restart() {
+    let mut f = deepseek_fixture(
+        vec![l2_reply("summary after explicit resume"), text("resumed")],
+        None,
+        Some(NEAR_TAIL - 40_000),
+    )
+    .await;
+    start_with_context_window_failure(&f, Uuid::new_v4()).await;
+    enable_compaction(&f);
+    install_declared_deepseek(&mut f, 128).await;
+    f.runtime.activate();
+    done(&f).await;
+    assert!(controls(&f).await.budget_exhausted);
+    assert!(
+        f.mock.requests.lock().unwrap().is_empty(),
+        "startup is not a retry"
+    );
+    f.runtime.resume(f.session, false).await.unwrap();
+    assert_context_recovery(&f, None).await;
+}
+
+#[tokio::test]
+async fn ctx02_new_user_input_retries_window_compaction_but_duplicate_does_not() {
+    let f = deepseek_fixture(
+        vec![l2_reply("summary after a new message"), text("resumed")],
+        None,
+        Some(NEAR_TAIL - 40_000),
+    )
+    .await;
+    let operation = Uuid::new_v4();
+    start_with_context_window_failure(&f, operation).await;
+    enable_compaction(&f);
+    f.runtime
+        .submit(
+            f.session,
+            operation,
+            "queued before context recovery".into(),
+        )
+        .await
+        .unwrap();
+    done(&f).await;
+    assert!(controls(&f).await.budget_exhausted);
+    assert!(f.mock.requests.lock().unwrap().is_empty());
+    context_turn(&f, "new human input", false).await;
+    assert_context_recovery(&f, Some("new human input")).await;
+}
+
+#[tokio::test]
+async fn ctx02_user_input_during_window_failure_is_not_left_queued() {
+    let f = deepseek_fixture(
+        vec![l2_reply("summary after a racing message"), text("resumed")],
+        None,
+        Some(NEAR_TAIL - 40_000),
+    )
+    .await;
+    let mut settings = f.runtime.live_settings();
+    settings.compaction.enabled = false;
+    f.runtime.install_runtime_settings(settings);
+    let gate = Arc::new(InputBatchGate {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    *f.runtime.input_batch_gate.lock().unwrap() = Some(gate.clone());
+    f.runtime
+        .submit(
+            f.session,
+            Uuid::new_v4(),
+            "queued before context recovery".into(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    *f.runtime.input_batch_gate.lock().unwrap() = None;
+    enable_compaction(&f);
+    f.runtime
+        .submit(f.session, Uuid::new_v4(), "new human input".into())
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    assert_context_recovery(&f, Some("new human input")).await;
+}
+
+#[tokio::test]
+async fn ctx02_new_input_does_not_override_a_user_stop() {
+    let f = deepseek_fixture(
+        vec![l2_reply("summary after explicit stop"), text("resumed")],
+        None,
+        Some(NEAR_TAIL - 40_000),
+    )
+    .await;
+    start_with_context_window_failure(&f, Uuid::new_v4()).await;
+    f.runtime
+        .stop(f.session, StopMode::Immediate)
+        .await
+        .unwrap();
+    enable_compaction(&f);
+    context_turn(&f, "new human input", false).await;
+    let stopped = controls(&f).await;
+    assert!(stopped.user_stopped && stopped.budget_exhausted);
+    assert!(f.mock.requests.lock().unwrap().is_empty());
+    f.runtime.resume(f.session, false).await.unwrap();
+    assert_context_recovery(&f, Some("new human input")).await;
+}
+
+#[tokio::test]
+async fn ctx02_insufficient_summary_pauses_again_without_looping() {
+    let f = deepseek_fixture(
+        vec![l2_reply("bounded summary is not enough")],
+        None,
+        Some(NEAR_TAIL + 24_000),
+    )
+    .await;
+    start_with_context_window_failure(&f, Uuid::new_v4()).await;
+    enable_compaction(&f);
+    context_turn(&f, "new human input", false).await;
+    assert!(controls(&f).await.budget_exhausted);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    let history = events(&f).await;
+    let finished: Vec<_> = context_events(&history, "run.finished").collect();
+    assert_eq!(finished.len(), 2);
+    assert_eq!(finished[1].payload["reason"], "l2_summary_insufficient");
+    assert_eq!(context_events(&history, "context.summary").count(), 0);
+    assert_eq!(context_events(&history, "request.snapshot").count(), 1);
+}
+
+#[tokio::test]
+async fn ctx03_fixed_prefix_grows_after_reuse_and_restart_without_relaxing_the_gate() {
+    let mut f = deepseek_fixture(
+        vec![
+            l2_reply("first bounded summary"),
+            text("main one"),
+            text("main two"),
+            l2_reply("expanded bounded summary"),
+            text("main three"),
+            text("main four"),
+            text("main five"),
+        ],
+        None,
+        Some(NEAR_TAIL),
+    )
+    .await;
+    context_turn(&f, "first", false).await;
+    context_turn(&f, "second", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
+
+    // A new transport still needs to make its own summary call. It can use the
+    // validated result of the previous call as historical input, not authority.
+    install_declared_deepseek(&mut f, 128).await;
+    f.runtime.activate();
+    context_turn(&f, &"x".repeat(25_000), false).await;
+    assert!(!controls(&f).await.budget_exhausted, "coverage must grow");
+    context_turn(&f, &"y".repeat(12_000), false).await;
+    context_turn(&f, &"z".repeat(12_000), false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    let history = events(&f).await;
+    let summaries: Vec<_> = context_events(&history, "context.summary").collect();
+    assert_eq!(summaries.len(), 5);
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|e| e.payload["covered_count"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 1, 2, 2, 2],
+    );
+    assert!(summaries[3..].iter().all(|e| e.payload["reused"] == true));
+    assert!(history.iter().any(|event| {
+        event.kind == "user.message"
+            && event.payload["message"]["content"]
+                .as_str()
+                .is_some_and(|s| s.len() == 140_000)
+    }));
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 7, "two summaries and five mains");
+        let summary_messages = requests[3]["messages"].as_array().unwrap();
+        let input = summary_messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let data: Value = serde_json::from_str(input.split_once('\n').unwrap().1).unwrap();
+        assert!(
+            data["prior_summary"]
+                .as_str()
+                .unwrap()
+                .contains("first bounded summary")
+        );
+        assert_eq!(data["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            data["messages"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .len(),
+            130_000
+        );
+        assert!(encode(&requests[4]).unwrap().len() + 256 <= DECLARED_WINDOW as usize);
+    }
+    check_frozen_export(&f);
+}
+
+#[tokio::test]
+async fn ctx03_multiple_extensions_respect_the_explicit_cap_and_reject_broken_lineage() {
+    const CAP: usize = 900_000;
+    let f = deepseek_fixture(
+        vec![
+            l2_reply("seed"),
+            text("first main"),
+            l2_reply("second cut"),
+            text("second main"),
+            l2_reply("third cut"),
+            text("third main"),
+            text("fourth main"),
+        ],
+        Some(CAP),
+        None,
+    )
+    .await;
+    for (letter, size) in ['c', 'd', 'e', 'f', 'g', 'h']
+        .into_iter()
+        .zip([175_000, 175_000, 175_000, 175_000, 155_000, 155_000])
+    {
+        let content = std::iter::repeat_n(letter, size).collect();
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    for input in [
+        "first".into(),
+        "i".repeat(124_000),
+        "j".repeat(124_000),
+        "fourth".into(),
+    ] {
+        context_turn(&f, &input, false).await;
+        assert!(!controls(&f).await.budget_exhausted);
+    }
+
+    let history = events(&f).await;
+    let summaries: Vec<_> = context_events(&history, "context.summary").collect();
+    assert_eq!(
+        summaries
+            .iter()
+            .map(|e| e.payload["covered_count"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [3, 4, 5, 5],
+    );
+    assert_eq!(summaries.last().unwrap().payload["reused"], true);
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 7, "three summaries and four mains");
+        for main in [1, 3, 5, 6] {
+            assert!(encode(&requests[main]).unwrap().len() + 128 + 256 <= CAP);
+        }
+    }
+    check_frozen_export(&f);
+
+    let mut tampered = history;
+    let latest = tampered
+        .iter_mut()
+        .rev()
+        .find(|event| event.kind == crate::compaction::L2_CANDIDATE_EVENT)
+        .unwrap();
+    let own_id = latest.event_id;
+    assert_eq!(latest.payload["extension"]["previous_covered"], 4);
+    latest.payload["extension"]["previous_candidate_id"] = json!(own_id);
+    let store = f.runtime.store.lock().unwrap();
+    assert!(
+        crate::projection::replay_events(f.session, &tampered, &|asset| {
+            store.read_asset(asset)
+        })
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn ctx01_declared_window_fallback_and_identical_cross_turn_reuse() {
+    let f = deepseek_fixture(
+        vec![l2_reply("same summary"), text("main one"), text("main two")],
+        None,
+        Some(NEAR_TAIL),
+    )
+    .await;
+    context_turn(&f, "first", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    let actual = encode(&requests[1]).unwrap().len();
+    assert!(
+        actual + 256 > DECLARED_WINDOW as usize,
+        "old gate would admit {actual}"
+    );
+    assert!(
+        actual <= 1_009_744,
+        "test must stay inside bounded fallback: {actual}"
+    );
+
+    // A cache hit needs no spare slot for an auxiliary request and manual
+    // compact does not deliberately resample identical validated input.
+    let mut settings = f.runtime.live_settings();
+    settings.max_requests = 1;
+    f.runtime.install_runtime_settings(settings);
+    context_turn(&f, "second", true).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
+    let history = events(&f).await;
+    let snapshots: Vec<_> = context_events(&history, "request.snapshot").collect();
+    assert_eq!(snapshots.len(), 3);
+    assert_eq!(snapshots[0].payload["purpose"], "context_summary");
+    assert_eq!(
+        snapshots[0].payload["system_context_version"],
+        crate::projection::SUMMARY_SYSTEM_CONTEXT_VERSION
+    );
+    for main in &snapshots[1..] {
+        assert_eq!(main.payload["purpose"], "main");
+        assert_eq!(main.payload["projection_version"], 4);
+        assert_eq!(
+            main.payload["context_plan_format_version"],
+            crate::compaction::PLAN_FORMAT_VERSION_V3
+        );
+        assert_eq!(
+            main.payload["context_plan_summary"]["admission"],
+            "provider_window_fallback"
+        );
+    }
+    assert_ne!(
+        snapshots[1].payload["request_sha256"],
+        snapshots[2].payload["request_sha256"]
+    );
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 1);
+    let applications: Vec<_> = context_events(&history, "context.summary").collect();
+    assert_eq!(applications.len(), 2);
+    assert_eq!(applications[0].payload["reused"], false);
+    assert_eq!(applications[1].payload["reused"], true);
+    assert_eq!(applications[1].payload["mode"], "manual");
+    assert_eq!(
+        applications[0].payload["candidate_event_id"],
+        applications[1].payload["candidate_event_id"]
+    );
+    assert_eq!(
+        applications[0].payload["covered_event_ids"],
+        applications[1].payload["covered_event_ids"]
+    );
+    assert!(applications[1].payload.get("usage").is_none());
+    let responses: Vec<_> = context_events(&history, "model.response").collect();
+    assert_eq!(responses.len(), 2);
+    assert!(
+        responses
+            .iter()
+            .all(|e| e.payload["purpose"] == "main" && e.payload["usage"]["prompt_tokens"] == 1)
+    );
+    let usage = f.runtime.state(f.session).await.unwrap()["usage"].clone();
+    assert_eq!(usage["cumulative"]["by_purpose"]["context_summary"], 1);
+    assert_eq!(usage["cumulative"]["by_purpose"]["main"], 2);
+    assert_eq!(usage["compaction"]["summary_requests"], 1);
+    assert_eq!(usage["compaction"]["last_summary"]["reused"], true);
+    assert_eq!(usage["compaction"]["mode"], "manual");
+    check_frozen_export(&f);
+}
+
+#[tokio::test]
+async fn ctx01_strict_cap_blocks_main_but_the_valid_candidate_survives_retry() {
+    let f = deepseek_fixture(
+        vec![l2_reply("usable later"), text("main after cap change")],
+        Some(DECLARED_WINDOW as usize),
+        Some(NEAR_TAIL),
+    )
+    .await;
+    context_turn(&f, "first", false).await;
+    assert!(controls(&f).await.budget_exhausted);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    let history = events(&f).await;
+    assert_eq!(
+        context_events(&history, "run.finished")
+            .last()
+            .unwrap()
+            .payload["reason"],
+        "context_input_budget_exceeded"
+    );
+    assert_eq!(
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).count(),
+        1
+    );
+    assert_eq!(context_events(&history, "context.summary").count(), 0);
+    assert!(
+        context_events(&history, "request.snapshot")
+            .all(|e| e.payload["purpose"] == "context_summary")
+    );
+    check_frozen_export(&f);
+
+    let mut settings = f.runtime.live_settings();
+    settings.max_requests = 1;
+    settings.context_budget_tokens = None;
+    f.runtime.install_runtime_settings(settings);
+    f.runtime.resume(f.session, true).await.unwrap();
+    done(&f).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+    let history = events(&f).await;
+    let finished = context_events(&history, "run.finished").last().unwrap();
+    assert_eq!(finished.payload["status"], "completed");
+    assert_eq!(
+        context_events(&history, "context.summary")
+            .last()
+            .unwrap()
+            .payload["reused"],
+        true
+    );
+    check_frozen_export(&f);
+}
+
+#[tokio::test]
+async fn ctx01_compaction_insufficiency_is_not_a_provider_rejection() {
+    let f = deepseek_fixture(vec![l2_reply("not enough")], None, Some(NEAR_TAIL + 24_000)).await;
+    context_turn(&f, "wide", false).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    assert!(controls(&f).await.budget_exhausted);
+    let history = events(&f).await;
+    assert_eq!(
+        context_events(&history, "run.finished")
+            .last()
+            .unwrap()
+            .payload["reason"],
+        "l2_summary_insufficient"
+    );
+    assert_eq!(context_events(&history, "model.failed").count(), 0);
+    assert_eq!(context_events(&history, "context.summary").count(), 0);
+    assert_eq!(
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn ctx01_provider_rejection_after_fallback_is_linked_to_the_real_main_attempt() {
+    let f = deepseek_fixture(
+        vec![l2_reply("summary"), (413, Value::Null)],
+        None,
+        Some(NEAR_TAIL),
+    )
+    .await;
+    context_turn(&f, "near limit", false).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+    assert!(!controls(&f).await.budget_exhausted);
+    let history = events(&f).await;
+    let failed = context_events(&history, "model.failed").last().unwrap();
+    let main = context_events(&history, "request.snapshot").last().unwrap();
+    let finished = context_events(&history, "run.finished").last().unwrap();
+    assert_eq!(main.payload["context_plan_format_version"], 3);
+    assert_eq!(failed.payload["snapshot_event_id"], json!(main.event_id));
+    assert_eq!(failed.payload["http_status"], 413);
+    assert_eq!(finished.payload["reason"], "runtime_step_failed");
+    assert_eq!(
+        finished.payload["model_failure_attempt_id"],
+        failed.payload["attempt_id"]
+    );
+}
+
+#[tokio::test]
+async fn ctx01_different_covered_body_misses_even_when_provider_returns_identical_summary() {
+    let f = deepseek_fixture(
+        vec![
+            l2_reply("same content"),
+            text("one"),
+            l2_reply("same content"),
+            text("two"),
+        ],
+        None,
+        None,
+    )
+    .await;
+    context_turn(&f, "first", true).await;
+    context_turn(&f, "second", true).await;
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_ne!(requests[0], requests[2]);
+    }
+    let history = events(&f).await;
+    let applications: Vec<_> = context_events(&history, "context.summary").collect();
+    assert_eq!(applications.len(), 2);
+    assert_eq!(
+        applications[0].payload["summary_asset"],
+        applications[1].payload["summary_asset"]
+    );
+    assert_ne!(
+        applications[0].payload["covered_event_ids"],
+        applications[1].payload["covered_event_ids"]
+    );
+    assert!(applications.iter().all(|e| e.payload["reused"] == false));
+    check_frozen_export(&f);
+}
+
+#[tokio::test]
+async fn ctx01_restart_with_same_body_and_selection_does_not_verify_transport_identity() {
+    let mut f = deepseek_fixture(
+        vec![
+            l2_reply("before restart"),
+            text("main one"),
+            l2_reply("after restart"),
+            text("main two"),
+        ],
+        None,
+        Some(NEAR_TAIL),
+    )
+    .await;
+    context_turn(&f, "first", false).await;
+    install_declared_deepseek(&mut f, 128).await;
+    f.runtime.activate();
+    context_turn(&f, "second", false).await;
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            requests[0], requests[2],
+            "actual auxiliary bodies remained identical"
+        );
+    }
+    let history = events(&f).await;
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(
+        candidates[0].payload["request_sha256"],
+        candidates[1].payload["request_sha256"]
+    );
+    assert_ne!(
+        candidates[0].payload["transport_instance_id"],
+        candidates[1].payload["transport_instance_id"]
+    );
+    check_frozen_export(&f);
+}
+
+#[tokio::test]
+async fn ctx01_summary_cache_misses_on_selection_and_generation_config_even_with_same_wire_body() {
+    for change_selection in [true, false] {
+        let f = deepseek_fixture(
+            vec![l2_reply("cached in first turn"), text("main one")],
+            None,
+            Some(NEAR_TAIL),
+        )
+        .await;
+        context_turn(&f, "first", false).await;
+        let (run, mut step) = admission_owner(&f).await;
+        step.settings.max_requests = 1;
+        // Hold coverage, actual summary body and the materialized transport
+        // fixed, but change one non-wire part of the prospective identity.
+        if change_selection {
+            step.model.selection.model_id = "different-logical-model".into();
+        } else {
+            step.model.config.idle_timeout_ms += 1;
+        }
+        let outcome = f
+            .runtime
+            .snapshot_main(f.session, run, &mut step, Vec::new(), None, None)
+            .await;
+        assert!(outcome.is_err(), "one remaining slot cannot cover a miss");
+        let history = events(&f).await;
+        let blocked = context_events(&history, "audit.note")
+            .find(|e| e.payload["action"] == "context_blocked")
+            .unwrap();
+        assert_eq!(blocked.payload["reason"], "l2_request_budget_reserved");
+        assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn ctx01_archive_rejects_modified_or_omitted_fresh_summary_usage() {
+    let f = deepseek_fixture(vec![l2_reply("settled"), text("main")], None, None).await;
+    context_turn(&f, "first", true).await;
+    let built = crate::bundle::build_export(
+        &f.runtime.store.lock().unwrap(),
+        f.session,
+        crate::bundle::ExportOptions::default(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::bundle::verify_bundle(&built.bytes).unwrap()["verified"],
+        true
+    );
+    crate::bundle::assert_fresh_summary_usage_binding(&built.bytes);
+}
+
+#[tokio::test]
+async fn ctx01_recall_accepts_plan_v3_window_fallback_snapshot() {
+    let f = deepseek_fixture(
+        vec![
+            l2_reply("window fallback summary"),
+            text("main after fallback"),
+        ],
+        None,
+        Some(NEAR_TAIL),
+    )
+    .await;
+    context_turn(&f, "near limit", false).await;
+    let history = events(&f).await;
+    let main = context_events(&history, "request.snapshot")
+        .filter(|e| e.payload["purpose"] == "main")
+        .last()
+        .expect("plan v3 main snapshot");
+    assert_eq!(main.payload["projection_version"], 4);
+    assert_eq!(main.payload["context_plan_format_version"], 3);
+
+    let run: Uuid = serde_json::from_value(main.payload["run_id"].clone()).unwrap();
+    let step: Uuid = serde_json::from_value(main.payload["step_id"].clone()).unwrap();
+    let store = f.runtime.store.lock().unwrap();
+    let search = crate::recall::execute(
+        &|reference| store.read_asset(reference),
+        &history,
+        crate::recall::Request {
+            session: f.session,
+            run,
+            step,
+            name: "context.search",
+            args: json!({"query":"aaaa","roles":["user"]}),
+            max_bytes: 32 * 1024,
+        },
+        &[],
+        &|| Ok(()),
+    )
+    .expect("recall must accept projection_version=4 with context_plan_format_version=3");
+    let matches = search["matches"].as_array().unwrap();
+    assert!(!matches.is_empty());
+    assert_eq!(matches[0]["representation"], "summary_only");
+    let view_ref = search["view_ref"].as_str().unwrap().to_owned();
+    let event_id = matches[0]["event_id"].clone();
+    let read = crate::recall::execute(
+        &|reference| store.read_asset(reference),
+        &history,
+        crate::recall::Request {
+            session: f.session,
+            run,
+            step,
+            name: "context.event.get",
+            args: json!({"view_ref":view_ref,"event_id":event_id,"offset":0,"max_bytes":64}),
+            max_bytes: 32 * 1024,
+        },
+        &[crate::recall::Previous {
+            call: Uuid::new_v4(),
+            result: search,
+        }],
+        &|| Ok(()),
+    )
+    .expect("context.event.get must read L2-covered event from plan v3 view");
+    assert!(read["text"].as_str().unwrap().contains("aaaa"));
+}
+
+#[tokio::test]
+async fn ctx01_responses_l2_summary_and_replay_clear_continuation_flags() {
+    use axum::{Json, Router, extract::State, response::IntoResponse, routing::post};
+    use std::collections::VecDeque;
+
+    #[derive(Clone)]
+    struct ResponsesMock {
+        replies: Arc<Mutex<VecDeque<Vec<u8>>>>,
+        requests: Arc<Mutex<Vec<Value>>>,
+    }
+    async fn handler(
+        State(mock): State<ResponsesMock>,
+        Json(body): Json<Value>,
+    ) -> impl IntoResponse {
+        mock.requests.lock().unwrap().push(body);
+        let frame = mock.replies.lock().unwrap().pop_front().unwrap();
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            frame,
+        )
+    }
+    fn responses_sse(text: &str) -> Vec<u8> {
+        let completed = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_l2",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "id": "msg_l2",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{ "type": "output_text", "text": text, "annotations": [] }]
+                }],
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "total_tokens": 15
+                }
+            }
+        });
+        format!("data: {completed}\n\n").into_bytes()
+    }
+
+    let summary_json = json!({
+        "goal": "summarize",
+        "constraints": ["none"],
+        "completed": [{"action": "observed earlier text"}],
+        "open": [],
+        "risks": [],
+        "next": ["continue"]
+    })
+    .to_string();
+    let mock = ResponsesMock {
+        replies: Arc::new(Mutex::new(VecDeque::from([
+            responses_sse(&summary_json),
+            responses_sse("responses main answer"),
+        ]))),
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/responses", post(handler))
+                .with_state(mock.clone()),
+        )
+        .await
+        .unwrap();
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut store = Storage::open(&temp.path().join("data"), &workspace).unwrap();
+    let session = store
+        .create_session(Uuid::new_v4(), "responses l2 flags")
+        .unwrap()
+        .id;
+    let tools = Arc::new(ToolHost::new(&workspace, crate::tools::ToolSettings::default()).unwrap());
+    let config = ProviderConfig {
+        profile: Profile::OpenAiResponses,
+        base_url: format!("http://{address}"),
+        model: "responses-l2-wire".into(),
+        reasoning_effort: Some("medium".into()),
+        responses_dynamic_tools: true,
+        responses_configuration_updates: true,
+        responses_unencrypted_reasoning_replay: true,
+        max_output_tokens: 128,
+        connect_timeout_ms: 1000,
+        idle_timeout_ms: 2000,
+        total_timeout_ms: 5000,
+        ..ProviderConfig::default()
+    };
+    let client = Arc::new(ChatClient::new(config.clone(), "loopback-responses-l2".into()).unwrap());
+    let settings = RuntimeSettings {
+        max_requests: 2,
+        compaction: crate::compaction::CompactionSettings {
+            enabled: true,
+            l1_enabled: false,
+            l1_keep_recent_messages: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (events_tx, _) = broadcast::channel(256);
+    let runtime = RuntimeService::new(
+        Arc::new(Mutex::new(store)),
+        tools,
+        Some(client),
+        Some(config),
+        settings,
+        events_tx,
+    );
+    runtime.recover().await.unwrap();
+    runtime.hydrate(session).await.unwrap();
+    runtime.bind_session_model(session).await.unwrap();
+    for letter in ['a', 'b'] {
+        let content: String = std::iter::repeat_n(letter, 4_000).collect();
+        runtime
+            .append(session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    runtime.activate();
+    assert_eq!(
+        runtime.request_compact(session).await.unwrap()["queued"],
+        true
+    );
+    runtime
+        .submit(session, Uuid::new_v4(), "newest turn".into())
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if runtime
+            .history(session)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "run.finished")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "responses L2 run did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let history = runtime.history(session).await.unwrap();
+    let finished = history.iter().rfind(|e| e.kind == "run.finished").unwrap();
+    assert_eq!(finished.payload["status"], "completed");
+    // The L2 summary request and candidate must succeed cleanly (without
+    // failing on responses_*_requires_effort); continuation-enabled Responses
+    // intentionally keeps the main request raw instead of injecting a synthetic
+    // unsigned assistant summary message.
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.kind == crate::compaction::L2_CANDIDATE_EVENT)
+            .count(),
+        1
+    );
+    let summary_snapshot = history
+        .iter()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
+        .expect("context_summary snapshot");
+    assert!(
+        summary_snapshot.payload["provider_config"]
+            .get("responses_dynamic_tools")
+            .is_none()
+    );
+    assert!(
+        summary_snapshot.payload["provider_config"]
+            .get("responses_configuration_updates")
+            .is_none()
+    );
+    assert_eq!(
+        summary_snapshot.payload["provider_config"]["responses_unencrypted_reasoning_replay"],
+        true
+    );
+    // Replay and export verification must succeed (guarding projection.rs:1494).
+    assert_eq!(runtime.replay(session).await.unwrap()["replayable"], true);
+    let built = crate::bundle::build_export(
+        &runtime.store.lock().unwrap(),
+        session,
+        crate::bundle::ExportOptions::default(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::bundle::verify_bundle(&built.bytes).unwrap()["verified"],
+        true
+    );
+    runtime.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn cached_l2_candidate_manual_compact_recovers_on_concurrent_skill_switch() {
+    // Regression for DEF-RT-13 cached L2Candidate + concurrent skill switch:
+    // 1) Seed history and produce one valid L2Candidate via prepare_main_request.
+    // 2) Queue /compact and start snapshot_main (owner.requests == requests_before);
+    //    prepare_main_request_plan consumes manual_compact, reuses the cached
+    //    L2Candidate (0 new HTTP requests), and returns Ok(Some(PendingCompaction)).
+    // 3) Fire a concurrent skill switch right between prepare_main_request_plan
+    //    and snapshot_with (PostPrepareMain gate).
+    // 4) snapshot_main must restore manual_compact on retry, re-apply the cached
+    //    L2Candidate with the new skills prefix (still 0 new HTTP requests), and
+    //    emit a v4 compacted main snapshot that replays cleanly.
+    let f = fixture(
+        vec![l2_reply("cached manual summary")],
+        RuntimeSettings {
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: false,
+                l2_enabled: true,
+                l1_keep_recent_messages: 3,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for content in [
+        "a".repeat(4_000),
+        "b".repeat(4_000),
+        "protected recent one".into(),
+        "protected recent two".into(),
+        "protected recent three".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    let (run, mut step) = admission_owner(&f).await;
+
+    // Step 1: Produce and persist the L2Candidate using 1 auxiliary request.
+    assert_eq!(
+        f.runtime.request_compact(f.session).await.unwrap()["already_queued"],
+        false
+    );
+    let mut manual_started = false;
+    let initial_plan = f
+        .runtime
+        .prepare_main_request(f.session, run, &step, &[], &mut manual_started)
+        .await
+        .expect("initial manual L2 preparation must succeed");
+    assert!(manual_started);
+    assert!(initial_plan.as_ref().is_some_and(|p| p.plan.l2.is_some()));
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        events(&f)
+            .await
+            .iter()
+            .filter(|e| e.kind == crate::compaction::L2_CANDIDATE_EVENT)
+            .count(),
+        1
+    );
+
+    // Step 2: Queue /compact again and pause right after prepare_main_request_plan
+    // consumes manual_compact using the cached L2Candidate (0 new HTTP requests).
+    assert_eq!(
+        f.runtime.request_compact(f.session).await.unwrap()["already_queued"],
+        false
+    );
+    let gate = install_notify_race_gate(&f.runtime, NotifyRaceSite::PostPrepareMain);
+    let runtime = f.runtime.clone();
+    let session = f.session;
+    let task = tokio::spawn(async move {
+        runtime
+            .snapshot_main(session, run, &mut step, Vec::new(), None, None)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("snapshot_main reached PostPrepareMain with cached L2Candidate");
+    assert!(
+        !f.runtime
+            .lock()
+            .sessions
+            .get(&f.session)
+            .unwrap()
+            .manual_compact,
+        "manual_compact must have been consumed by prepare_main_request_plan"
+    );
+    assert_eq!(
+        f.mock.requests.lock().unwrap().len(),
+        1,
+        "cached L2Candidate hit must send zero additional HTTP requests"
+    );
+
+    // Step 3: Trigger concurrent skill switch before snapshot_with commits.
+    f.runtime.select_skill(f.session, None).await.unwrap();
+    gate.release.notify_one();
+
+    let (snapshot_id, _body) = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("snapshot_main must complete after skill retry")
+        .unwrap()
+        .expect("cached L2Candidate /compact must recover on concurrent skill switch");
+    assert_eq!(
+        f.mock.requests.lock().unwrap().len(),
+        1,
+        "retry must reuse cached L2Candidate without sending a second L2 request"
+    );
+    let history = events(&f).await;
+    let main_snapshots: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .collect();
+    assert_eq!(main_snapshots.len(), 1);
+    assert_eq!(main_snapshots[0].event_id, snapshot_id);
+    assert_eq!(
+        main_snapshots[0].payload["projection_version"], 4,
+        "cached L2 /compact must NOT be silently dropped on skill-switch retry"
+    );
+    let summaries: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "context.summary")
+        .collect();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].payload["reused"], true);
+    assert_eq!(summaries[0].payload["mode"], "manual");
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}

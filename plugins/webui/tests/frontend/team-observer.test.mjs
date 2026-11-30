@@ -1,0 +1,348 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {Node,doc,descendants} from './fake-dom.mjs';
+import {createState,selectSession,context} from '../../static/state.mjs';
+import {createTeamView} from '../../static/views/team.mjs';
+import {createRpc} from '../../static/rpc.mjs';
+
+const observe = 'team.member.observe';
+const roster = [{id:'leader',name:'Leader',role:'leader'}, {id:'a',name:'Alpha',role:'member'}, {id:'b',name:'Beta',role:'member'}];
+const message = (id, content, truncated = false) => ({id,content,truncated,role:'assistant',created_at:'2026-11-24T04:00:00Z'});
+const dto = ({member='a',session='parent',messages=[],next=null,runs=[],tools=[]}={}) => ({session_id:session,
+  member:{id:member,name:roster.find(item=>item.id===member)?.name,status:'active'}, history:{messages,before_message_id:next},runs,tools});
+const ids = ['member','status','freshness','history','runs','tools','older','latest','refresh','close'];
+function fakeClock() {
+  let now = 0, id = 0;
+  const tasks = new Map();
+  return {
+    setTimeout(fn, ms) { tasks.set(++id, {fn, at:now+ms}); return id; },
+    clearTimeout(key) { tasks.delete(key); },
+    tick(ms) {
+      const end = now+ms;
+      for (;;) {
+        const next = [...tasks].sort((a,b)=>a[1].at-b[1].at).find(([,t])=>t.at<=end);
+        if (!next) break;
+        const [key, {fn, at}] = next;
+        tasks.delete(key); now = at; fn();
+      }
+      now = end;
+    },
+    count:()=>tasks.size,
+  };
+}
+function fixture({capability=true,lifecycle='active',onUnauthorized}={}) {
+  const nodes = new Map(ids.map(id=>['team-observer-'+id,new Node(id==='member'?'select':'div')]));
+  const dialog = new Node('dialog'), cards = new Node('ul');
+  dialog.open=false;
+  dialog.showModal=()=>{dialog.open=true;};
+  dialog.close=()=>{dialog.open=false;dialog.dispatch('close');};
+  nodes.set('team-member-observer',dialog);
+  nodes.set('settings-team-members',cards);
+  nodes.set('settings-team-refresh',new Node('button'));
+  cards.querySelectorAll=selector=>descendants(cards).filter(node=>'.'+node.className===selector);
+  globalThis.document={...doc,getElementById:id=>nodes.get(id)??null};
+  const get=id=>nodes.get('team-observer-'+id);
+  Object.defineProperty(get('member'),'options',{get(){return this.children;}});
+  const state=createState();
+  state.authenticated=true; state.workspaceId='w';
+  state.capabilities=new Set(['team.get','team.message.list',...(capability?[observe]:[])]);
+  selectSession(state,{id:'parent'}); state.data={metadata:{lifecycle}};
+  const reads=[], operations=[], notices=[], clock=fakeClock();
+  const team=createTeamView(state,{clock,onUnauthorized,onStatus:msg=>notices.push(msg),rpc:{call(method,params){
+    operations.push({method,params});
+    if(method==='team.get') return Promise.resolve({session_id:params.session_id,members:roster});
+    if(method==='team.message.list') return Promise.resolve([]);
+    assert.equal(method,observe);
+    return new Promise((resolve,reject)=>reads.push({params,resolve,reject}));
+  }}});
+  team.syncSession();
+  return {team,dialog,state,reads,operations,notices,clock,get,entry:id=>cards.querySelectorAll('.team-member-observe').find(node=>node.dataset.memberId===id)};
+}
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
+const expected=(member,before)=>({session_id:'parent',member_id:member,limit:64,...(before?{before_message_id:before}:{})});
+
+test('capability and member gating; opening an archived member reads only that member and preserves parent state', async()=>{
+  const f=fixture({capability:false,lifecycle:'archived'}); await f.team.load();
+  assert.equal(f.entry('a'),undefined);
+  f.state.capabilities.add(observe); f.team.syncSession(); await f.team.load();
+  assert.equal(f.entry('leader'),undefined); assert.ok(f.entry('a')); assert.ok(f.entry('b'));
+  assert.equal(f.reads.length,0);
+  f.state.drafts.set('parent','untouched'); const original={session:f.state.session,messages:f.state.messages,approvals:f.state.approvals};
+  f.entry('a').onclick();
+  assert.deepEqual(f.reads.map(item=>item.params),[expected('a')]);
+  assert.equal(f.dialog.open,true); assert.equal(f.get('close').focused,true);
+  assert.deepEqual(f.get('member').options.map(item=>item.value),['a','b']);
+  f.reads[0].resolve(dto()); await settle();
+  assert.match(f.get('history').textContent,/暂无成员消息/);
+  let cancelled=false;
+  f.dialog.dispatch('cancel',{preventDefault(){cancelled=true;}});
+  assert.equal(cancelled,true); assert.equal(f.dialog.open,false); assert.equal(f.entry('a').focused,true);
+  for(const [key,val] of Object.entries(original)) assert.equal(f.state[key],val);
+  assert.equal(f.state.drafts.get('parent'),'untouched');
+  assert.deepEqual(f.operations.slice(-1).map(item=>item.method),[observe]);
+});
+
+test('one page at a time, latest and same-page refresh; exact safe field rendering',async()=>{
+  const f=fixture(); await f.team.load(); f.entry('a').onclick();
+  const latest=Array.from({length:64},(_,i)=>message('m'+i,i===0?'<img src=x onerror=alert(1)>':'latest-'+i,i===0));
+  f.reads[0].resolve(dto({messages:latest,next:'m0',runs:[{run_id:'run',status:'completed',steps:0,requests:null,active_ms:null,usage_tokens:12,input:'PRIVATE'}],
+    tools:[{run_id:'run',name:'kb.search',status:'completed',params:'PRIVATE',output:'PRIVATE'}]})); await settle();
+  assert.equal(f.get('history').children.length,64);
+  assert.match(f.get('history').textContent,/<img src=x onerror=alert\(1\)>.*正文已截断/);
+  assert.equal(descendants(f.get('history')).some(node=>node.tagName==='IMG'),false);
+  assert.match(f.get('runs').textContent,/步骤：0 · 请求：不可得 · 工具调用：不可得 · 活跃耗时 \(ms\)：不可得/);
+  assert.match(f.get('runs').textContent,/最后结算报告，非整轮合计）：12/);
+  assert.match(f.get('tools').textContent,/kb\.search/);
+  assert.doesNotMatch(f.get('tools').textContent+f.get('runs').textContent,/PRIVATE/);
+  const paged=f.get('older').onclick();
+  assert.deepEqual(f.reads[1].params,expected('a','m0'));
+  f.reads[1].resolve(dto({messages:[message('old','earliest')]})); await paged;
+  assert.match(f.get('status').textContent,/较早一页/);
+  assert.equal(f.get('history').children.length,1);
+  assert.doesNotMatch(f.get('history').textContent,/latest/);
+  assert.equal(f.get('older').getAttribute('aria-disabled'),'true');
+  const refreshed=f.get('refresh').onclick();
+  assert.deepEqual(f.reads[2].params,expected('a','m0'));
+  f.reads[2].resolve(dto({messages:[message('old','refreshed earliest')]})); await refreshed;
+  const latestRead=f.get('latest').onclick();
+  assert.deepEqual(f.reads[3].params,expected('a'));
+  f.reads[3].resolve(dto({messages:[message('new','new latest')]})); await latestRead;
+  assert.match(f.get('history').textContent,/new latest/);
+  assert.doesNotMatch(f.get('history').textContent,/earliest/);
+  assert.equal(f.get('latest').getAttribute('aria-disabled'),'true');
+});
+
+test('rejects wrong DTO scope and contract overflow; stale selection cannot render', async()=>{
+  const f=fixture(); await f.team.load(); f.entry('a').onclick();
+  f.get('member').value='b'; f.get('member').onchange(); f.clock.tick(150);
+  assert.equal(f.reads.length,1);
+  f.reads[0].resolve(dto({messages:[message('x','late alpha')]})); await settle();
+  assert.equal(f.get('history').textContent,'');
+  assert.deepEqual(f.reads[1].params,expected('b'));
+  f.reads[1].resolve(dto({member:'a',messages:[message('x','cross-member')]})); await settle();
+  assert.match(f.get('status').textContent,/不符合/);
+  for(const malformed of [dto({member:'b',session:'other'}),dto({member:'b',messages:Array.from({length:65},(_,i)=>message(String(i),'overflow'))}),dto({member:'b',messages:[message('big','你'.repeat(11_000))]})]){
+    const refreshed=f.get('refresh').onclick(); f.reads.at(-1).resolve(malformed); await refreshed;
+    assert.match(f.get('status').textContent,/不符合/);
+  }
+  const refreshed=f.get('refresh').onclick();
+  f.reads.at(-1).resolve(dto({member:'b',messages:[message('b1','valid beta')]})); await refreshed;
+  assert.match(f.get('history').textContent,/valid beta/);
+});
+
+test('clears the modal and discards late content across every scope change', async()=>{
+  const changes = [
+    f=>selectSession(f.state,{id:'other'}),
+    f=>{selectSession(f.state,{id:'other'});selectSession(f.state,{id:'parent'});},
+    f=>{f.state.workspaceId='other';},
+    f=>{f.state.authenticated=false;},
+    f=>{f.state.sessionLifecycleRevocation={...context(f.state),lifecycle:'deleted'};},
+    f=>{f.state.capabilities.delete(observe);},
+    f=>{f.get('close').onclick();},
+  ];
+  for(const mutate of changes){
+    const f=fixture(); await f.team.load(); f.entry('a').onclick();
+    mutate(f); f.team.syncSession();
+    assert.equal(f.dialog.open,false);
+    assert.equal(f.get('member').options.length,0);
+    f.reads[0].resolve(dto({messages:[message('old','late content')]})); await settle();
+    assert.equal(f.get('history').textContent,'');
+    assert.equal(f.get('status').textContent,'');
+  }
+});
+
+test('not found, deleted and denied close with different notices; read errors remain retryable', async()=>{
+  for(const [error, copy] of [[{code:-32021},/不存在/],[{data:{code:'team_observe_session_deleted'}},/已删除/],[{status:403},/没有权限/],[{code:-32012},/没有权限/]]){
+    const f=fixture(); await f.team.load(); f.entry('a').onclick();
+    f.reads[0].reject(error); await settle();
+    assert.equal(f.dialog.open,false); assert.match(f.notices.at(-1),copy);
+  }
+  const f=fixture(); await f.team.load(); f.entry('a').onclick();
+  f.reads[0].reject(new Error('PRIVATE SERVER DETAILS')); await settle();
+  assert.equal(f.dialog.open,true); assert.match(f.get('status').textContent,/读取失败/);
+  assert.doesNotMatch(f.get('status').textContent,/PRIVATE/);
+  const refreshing=f.get('refresh').onclick(); assert.deepEqual(f.reads[1].params,expected('a'));
+  f.reads[1].resolve(dto()); await refreshing;
+  assert.match(f.get('history').textContent,/暂无成员消息/);
+});
+
+const activity = (extra={})=>({session_id:'parent',member_id:'a',kind:'run',...extra});
+
+test('aggregates only targeted activity; while reading, keeps a single follow-up and never projects events',async()=>{
+  const f=fixture(); await f.team.load();
+  f.team.noteActivity(activity()); f.clock.tick(1000); assert.equal(f.reads.length,0);
+  f.entry('a').onclick(); f.reads[0].resolve(dto()); await settle();
+  for (const payload of [activity({session_id:'other'}),activity({member_id:'b'}),activity({member_id:undefined}),activity({kind:'mode'})]) f.team.noteActivity(payload);
+  f.clock.tick(701); assert.equal(f.reads.length,1);
+  for (const kind of ['run','tool','completion','member','dispatch','message']) {
+    f.team.noteActivity(activity({kind, content:'not from the read'})); f.clock.tick(100);
+  }
+  assert.equal(f.clock.count(),1); assert.equal(f.reads.length,1);
+  f.clock.tick(100); assert.equal(f.reads.length,2);
+  assert.doesNotMatch(f.get('history').textContent,/not from the read/);
+  f.team.noteActivity(activity()); f.clock.tick(700);
+  f.team.noteActivity(activity()); f.clock.tick(700);
+  assert.equal(f.reads.length,2);
+  f.reads[1].resolve(dto()); await settle(); assert.equal(f.reads.length,3);
+  f.reads[2].resolve(dto({messages:[message('verified','confirmed by the read')]})); await settle();
+  assert.match(f.get('history').textContent,/confirmed by the read/);
+  assert.equal(f.clock.count(),1);
+  assert.deepEqual(f.operations.slice(-3).map(op=>op.method),[observe,observe,observe]);
+});
+
+test('periodic HTTP recovers a lost notification; old pages remain stable and only hint latest',async()=>{
+  const f=fixture(); await f.team.load(); f.entry('a').onclick();
+  f.reads[0].resolve(dto({messages:[message('n1','first')]})); await settle();
+  f.clock.tick(13_999); assert.equal(f.reads.length,1);
+  f.clock.tick(1); assert.equal(f.reads.length,2);
+  f.reads[1].resolve(dto({messages:[message('n2','lost notification')], next:'n2'})); await settle();
+  assert.match(f.get('history').textContent,/lost notification/);
+  const older=f.get('older').onclick();
+  f.reads[2].resolve(dto({messages:[message('n1','stable older')]})); await older;
+  f.team.noteActivity(activity({kind:'message'})); f.clock.tick(45_000);
+  assert.equal(f.clock.count(),0); assert.equal(f.reads.length,3);
+  assert.match(f.get('history').textContent,/stable older/);
+  assert.match(f.get('freshness').textContent,/有新活动.*最新一页/);
+  const manual=f.get('refresh').onclick();
+  assert.deepEqual(f.reads[3].params,expected('a','n2'));
+  f.reads[3].resolve(dto({messages:[message('n1','stable older')]})); await manual;
+  assert.match(f.get('freshness').textContent,/有新活动/);
+  const latest=f.get('latest').onclick();
+  assert.deepEqual(f.reads[4].params,expected('a'));
+  f.reads[4].resolve(dto({messages:[message('n3','actual latest')]})); await latest;
+  assert.match(f.get('history').textContent,/actual latest/); assert.equal(f.get('freshness').hidden,true);
+});
+
+test('A/B/A clears prior content, never overlaps reads, and collapses a queued member selection',async()=>{
+  const f=fixture(); await f.team.load(); f.entry('a').onclick();
+  f.reads[0].resolve(dto({messages:[message('a1','shown alpha')]})); await settle();
+  f.get('refresh').onclick();
+  const select=id=>{ f.get('member').value=id; f.get('member').onchange(); };
+  select('b'); assert.equal(f.get('history').textContent,''); f.clock.tick(150);
+  select('a'); f.clock.tick(150);
+  assert.equal(f.reads.length,2);
+  f.reads[1].resolve(dto({messages:[message('a2','invalid old intent')]})); await settle();
+  assert.equal(f.get('history').textContent,'');
+  assert.deepEqual(f.reads.map(read=>read.params),[expected('a'),expected('a'),expected('a')]);
+  f.reads[2].resolve(dto({messages:[message('a3','latest alpha intent')]})); await settle();
+  assert.match(f.get('history').textContent,/latest alpha intent/);
+  select('b'); f.clock.tick(80); select('a'); f.clock.tick(149);
+  assert.equal(f.reads.length,3); f.clock.tick(1);
+  assert.deepEqual(f.reads[3].params,expected('a'));
+  f.get('close').onclick(); assert.equal(f.clock.count(),0);
+  f.reads[3].resolve(dto({messages:[message('a4','late after close')]})); await settle();
+  assert.equal(f.get('history').textContent,''); assert.equal(f.clock.count(),0);
+});
+
+test('disconnect clears records, HTTP fallback retains an old cursor, and WS reconnect rereads it',async()=>{
+  const f=fixture(); await f.team.load(); f.entry('a').onclick();
+  f.reads[0].resolve(dto({messages:[message('n2','newest')],next:'n2'})); await settle();
+  const older=f.get('older').onclick();
+  f.reads[1].resolve(dto({messages:[message('n1','old snapshot')]})); await older;
+  f.state.connectionEpoch++; f.team.syncSession();
+  assert.equal(f.dialog.open,true); assert.equal(f.get('member').value,'a');
+  assert.equal(f.get('history').textContent,''); assert.match(f.get('freshness').textContent,/连接待确认/);
+  f.clock.tick(1999); assert.equal(f.reads.length,2);
+  f.clock.tick(1); assert.deepEqual(f.reads[2].params,expected('a','n2'));
+  f.reads[2].resolve(dto({messages:[message('n1','HTTP stayed usable')]})); await settle();
+  assert.match(f.get('history').textContent,/HTTP stayed usable/); assert.equal(f.get('freshness').hidden,true);
+  f.state.connectionEpoch++; f.team.syncSession(); f.team.reconnectObservation();
+  assert.equal(f.get('history').textContent,''); assert.deepEqual(f.reads[3].params,expected('a','n2'));
+  f.clock.tick(14_000); assert.equal(f.reads.length,4);
+  f.reads[3].resolve(dto({messages:[message('n1','WS confirmed read')]})); await settle();
+  assert.match(f.get('history').textContent,/WS confirmed read/);
+  assert.match(f.get('status').textContent,/较早一页/); assert.equal(f.clock.count(),0);
+});
+
+test('known activity on older history survives a reconnect until latest is read',async()=>{
+  const f=fixture(); await f.team.load(); f.entry('a').onclick();
+  f.reads[0].resolve(dto({messages:[message('n2','newest')],next:'n2'})); await settle();
+  f.get('older').onclick(); f.reads[1].resolve(dto({messages:[message('n1','older')]})); await settle();
+  f.team.noteActivity(activity());
+  assert.match(f.get('freshness').textContent,/有新活动/);
+  f.state.connectionEpoch++; f.team.syncSession();
+  assert.equal(f.get('history').textContent,'');
+  f.state.connectionEpoch++; f.team.syncSession(); f.team.reconnectObservation();
+  assert.deepEqual(f.reads[2].params,expected('a','n2'));
+  f.reads[2].resolve(dto({messages:[message('n1','older after reconnect')]})); await settle();
+  f.clock.tick(60_000); assert.equal(f.reads.length,3);
+  assert.match(f.get('freshness').textContent,/有新活动/);
+  f.get('latest').onclick(); assert.deepEqual(f.reads[3].params,expected('a'));
+  f.reads[3].resolve(dto({messages:[message('n3','now latest')]})); await settle();
+  assert.equal(f.get('freshness').hidden,true);
+});
+
+for (const [button, cursor, recover] of [['older','n2','socket'],['latest',null,'http']]) {
+  test(`connection loss honors a pending ${button} click via ${recover}`,async()=>{
+    const f=fixture(); await f.team.load(); f.entry('a').onclick();
+    f.reads[0].resolve(dto({messages:[message('n2','latest page')],next:'n2'})); await settle();
+    if (button === 'latest') {
+      f.get('older').onclick(); f.reads[1].resolve(dto()); await settle();
+    }
+    f.get(button).onclick(); const pending=f.reads.at(-1), count=f.reads.length;
+    assert.deepEqual(pending.params,expected('a',cursor));
+    f.state.connectionEpoch++; f.team.syncSession();
+    if (recover === 'socket') {
+      f.state.connectionEpoch++; f.team.syncSession(); f.team.reconnectObservation();
+    } else f.clock.tick(2000);
+    assert.equal(f.reads.length,count); // Old read still occupies the sole physical slot.
+    pending.resolve(dto({messages:[message('discard','discarded response')]})); await settle();
+    assert.equal(f.get('history').textContent,'');
+    assert.equal(f.reads.length,count+1); assert.deepEqual(f.reads.at(-1).params,expected('a',cursor));
+    f.reads.at(-1).resolve(dto({messages:[message('fresh','recovered intent')]})); await settle();
+    assert.match(f.get('history').textContent,/recovered intent/);
+    assert.match(f.get('status').textContent,cursor ? /较早一页/ : /最新一页/);
+  });
+}
+
+test('current observer HTTP 401 reaches the auth handler; obsolete 401 and local RPC closure do not',async()=>{
+  const failure=await createRpc(async()=>new Response(null,{status:401})).call(observe,expected('a')).catch(error=>error);
+  assert.equal(failure.status,401);
+  const seen=[];
+  const f=fixture({onUnauthorized:error=>{seen.push(error); f.state.authenticated=false; f.team.clear();}});
+  await f.team.load(); f.entry('a').onclick();
+  f.state.connectionEpoch++; f.team.reconnectObservation();
+  f.reads[0].reject(failure); await settle();
+  assert.deepEqual(seen,[]); assert.equal(f.dialog.open,true);
+  f.reads[1].resolve(dto()); await settle();
+  f.clock.tick(14_000); f.reads[2].reject(failure); await settle();
+  assert.deepEqual(seen,[failure]); assert.equal(f.state.authenticated,false);
+  assert.equal(f.dialog.open,false); assert.equal(f.clock.count(),0);
+  assert.equal(f.get('history').textContent,'');
+
+  const g=fixture({onUnauthorized:error=>seen.push(error)}); await g.team.load(); g.entry('a').onclick();
+  g.reads[0].reject({code:-32011}); await settle();
+  assert.equal(g.dialog.open,false); assert.equal(g.state.authenticated,true);
+  assert.match(g.notices.at(-1),/连接已失效/); assert.deepEqual(seen,[failure]);
+});
+
+test('disconnect fences an outstanding read; logout discards its pending connection timer and rows',async()=>{
+  const f=fixture(); await f.team.load(); f.entry('a').onclick();
+  f.state.connectionEpoch++; f.team.syncSession(); f.team.reconnectObservation();
+  assert.equal(f.reads.length,1);
+  f.reads[0].resolve(dto({messages:[message('n1','old connection data')]})); await settle();
+  assert.equal(f.get('history').textContent,''); assert.equal(f.reads.length,2);
+  f.reads[1].resolve(dto({messages:[message('new','new connection data')]})); await settle();
+  assert.match(f.get('history').textContent,/new connection data/);
+  f.state.connectionEpoch++; f.team.syncSession(); assert.equal(f.clock.count(),1);
+  f.state.authenticated=false; f.team.clear(); f.clock.tick(45_000);
+  assert.equal(f.clock.count(),0); assert.equal(f.reads.length,2); assert.equal(f.dialog.open,false);
+  for (const id of ['history','runs','tools','status','freshness']) assert.equal(f.get(id).textContent,'');
+});
+
+test('automatic failure marks retained data stale and cannot cause a burst retry loop',async()=>{
+  const f=fixture(); await f.team.load(); f.entry('a').onclick();
+  f.reads[0].resolve(dto({messages:[message('n1','last confirmed')]})); await settle();
+  f.team.noteActivity(activity()); f.clock.tick(700);
+  f.team.noteActivity(activity()); f.clock.tick(700);
+  f.reads[1].reject(new Error('private automatic failure')); await settle();
+  assert.equal(f.reads.length,2);
+  assert.match(f.get('history').textContent,/last confirmed/);
+  assert.match(f.get('freshness').textContent,/已过时/);
+  assert.doesNotMatch(f.get('status').textContent,/private/);
+  f.team.noteActivity(activity()); f.clock.tick(13_999); assert.equal(f.reads.length,2);
+  f.clock.tick(1); assert.equal(f.reads.length,3);
+  f.reads[2].resolve(dto()); await settle(); assert.equal(f.get('freshness').hidden,true);
+  f.team.noteActivity(activity()); assert.equal(f.clock.count(),1);
+  f.get('close').onclick(); f.clock.tick(45_000); assert.equal(f.clock.count(),0); assert.equal(f.reads.length,3);
+});

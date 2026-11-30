@@ -1,0 +1,107 @@
+use super::*;
+use serde_json::json;
+
+#[test]
+fn names_keys_and_relative_links_are_bounded() {
+    assert!(valid_member_name("alpha"));
+    assert!(valid_member_name("成员-1"));
+    assert!(!valid_member_name(""));
+    assert!(!valid_member_name(" leader "));
+    assert!(!valid_member_name("leader"));
+    assert!(!valid_member_name("bad\nname"));
+    assert!(valid_board_key("decision"));
+    assert!(!valid_board_key(" with-space "));
+    assert!(valid_relative_link("docs/design.md"));
+    assert!(valid_relative_link("./notes/a.txt"));
+    assert!(!valid_relative_link("/etc/passwd"));
+    assert!(!valid_relative_link("../escape"));
+    assert!(!valid_relative_link("https://example.com/x"));
+    assert!(!valid_relative_link("C:/secret"));
+    assert!(!valid_relative_link("~/secret"));
+    assert!(valid_task_status("in_progress"));
+    assert!(!valid_task_status("done"));
+    assert!(valid_plan_status("done"));
+    assert!(!valid_plan_status("completed"));
+}
+
+#[test]
+fn task_tools_is_optional_additive_and_defaults_off() {
+    let omitted: TaskSave = serde_json::from_value(json!({
+        "subject": "no tools"
+    }))
+    .unwrap();
+    assert_eq!(omitted.tools, None);
+    let enabled: TaskSave = serde_json::from_value(json!({
+        "subject": "tools",
+        "tools": true
+    }))
+    .unwrap();
+    assert_eq!(enabled.tools, Some(true));
+    let progress = MemberRunProgress {
+        steps_used: 1,
+        requests_used: 2,
+        tools_used: 3,
+        active_ms: 4,
+    };
+    let roundtrip: MemberRunProgress =
+        serde_json::from_value(serde_json::to_value(&progress).unwrap()).unwrap();
+    assert_eq!(roundtrip, progress);
+    let error = MemberStepError {
+        kind: "provider_error".into(),
+        code: "http_500".into(),
+        http_status: Some(500),
+    };
+    let roundtrip: MemberStepError =
+        serde_json::from_value(serde_json::to_value(&error).unwrap()).unwrap();
+    assert_eq!(roundtrip, error);
+}
+
+#[test]
+fn graphs_reject_cycles_missing_nodes_and_self_edges() {
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let c = Uuid::new_v4();
+    let nodes: BTreeSet<Uuid> = [a, b, c].into_iter().collect();
+    let mut edges = BTreeMap::new();
+    edges.insert(b, vec![a]);
+    edges.insert(c, vec![b]);
+    assert!(acyclic(&nodes, &edges));
+    edges.insert(a, vec![c]);
+    assert!(!acyclic(&nodes, &edges));
+    edges.insert(a, vec![a]);
+    assert!(!acyclic(&nodes, &edges));
+    let missing = Uuid::new_v4();
+    let mut edges = BTreeMap::new();
+    edges.insert(a, vec![missing]);
+    assert!(!acyclic(&nodes, &edges));
+    let mut edges = BTreeMap::new();
+    edges.insert(a, vec![b, b]);
+    assert!(!acyclic(&nodes, &edges));
+}
+
+#[test]
+fn canonical_task_input_is_shared_and_does_not_trim() {
+    assert_eq!(task_input(" subject ", ""), " subject ");
+    assert_eq!(
+        task_input(" subject ", " description\n"),
+        " subject \n\n description\n"
+    );
+    assert_eq!(task_input("s", "d"), "s\n\nd");
+    assert_eq!(MAX_TASK_ATTEMPTS, 2);
+}
+
+#[test]
+fn team_capabilities_message_wake_is_additive_and_defaults_off() {
+    let capabilities = TeamCapabilities::default();
+    assert!(capabilities.single_turn);
+    assert!(capabilities.queue_stealing);
+    assert!(!capabilities.tools);
+    assert!(!capabilities.auto_dispatch);
+    assert!(!capabilities.await_support);
+    assert!(!capabilities.auto_wake);
+    assert!(!capabilities.message_wake);
+    let value = serde_json::to_value(&capabilities).unwrap();
+    assert_eq!(value["message_wake"], false);
+    assert_eq!(value["await"], false);
+    assert_eq!(value["auto_wake"], false);
+}

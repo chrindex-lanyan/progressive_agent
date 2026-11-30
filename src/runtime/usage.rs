@@ -1,0 +1,391 @@
+//! Read-only token usage and context-budget projection.
+//!
+//! Pure aggregation over the journal events `state()` has already loaded: it
+//! never writes state, never reads an asset body, never contacts a provider and
+//! never infers a missing counter. Per-response missing fields stay `null`;
+//! partial totals sum reported values, with the three base subtotals starting
+//! at zero. A response without any usable numeric usage is counted as missing.
+
+use std::collections::HashMap;
+
+use chrono::DateTime;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::RuntimeSettings;
+use crate::journal::JournalEvent;
+
+/// Newest steps retained for the read-only projection.
+const MAX_STEPS: usize = 20;
+
+/// Projects `session.state().usage` from an already loaded event history.
+///
+/// * `configuration` is the session configuration JSON built by
+///   `RuntimeService::configuration_for_metadata`; only its resolved
+///   `capabilities` block participates (current bound model window/source).
+/// * `settings` is the current runtime generation, never a historical value.
+///   Its optional cap is projected separately from the effective input budget.
+pub(super) fn project(
+    history: &[JournalEvent],
+    configuration: &Value,
+    settings: &RuntimeSettings,
+) -> Value {
+    // Request body sizes are diagnostic asset references recorded by
+    // request.snapshot. Only the recorded byte length is used: the body text is
+    // never read and a missing reference simply yields an unknown estimate.
+    let mut request_sizes: HashMap<Uuid, u64> = HashMap::new();
+    let mut request_timestamps: HashMap<Uuid, i64> = HashMap::new();
+    for event in history {
+        if event.kind != "request.snapshot" {
+            continue;
+        }
+        if let Some(bytes) = event.payload["request_body_asset"]["bytes"].as_u64() {
+            request_sizes.insert(event.event_id, bytes);
+        }
+        if let Some(timestamp) = timestamp_ms(&event.created_at) {
+            request_timestamps.insert(event.event_id, timestamp);
+        }
+    }
+
+    let mut requests = 0u64;
+    let mut missing_usage = 0u64;
+    let mut totals = Totals::default();
+    let mut last_prompt_tokens: Option<u64> = None;
+    let mut steps: Vec<Value> = Vec::new();
+    let mut last_usage: Option<Value> = None;
+
+    for event in history {
+        if event.kind != "model.response" {
+            continue;
+        }
+        requests = requests.saturating_add(1);
+        let step_id = event.payload["step_id"].as_str();
+        let estimated_input_tokens = estimated_input_tokens(&event.payload, &request_sizes);
+        let request_duration_ms =
+            request_duration_ms(&event.payload, &request_timestamps, &event.created_at);
+        let usage = event.payload.get("usage").and_then(Value::as_object);
+        totals.begin_event();
+        if let Some(usage) = usage {
+            totals.observe(usage, &mut last_prompt_tokens);
+        }
+        if !totals.observed_this_event {
+            missing_usage = missing_usage.saturating_add(1);
+        }
+        let raw_usage = usage.map(|usage| Value::Object(usage.clone()));
+        if let Some(usage) = &raw_usage {
+            last_usage = Some(json!({
+                "seq": event.seq,
+                "run_id": event.payload["run_id"],
+                "step_id": step_id,
+                "purpose": event.payload["purpose"],
+                "usage": usage,
+                "estimated_input_tokens": estimated_input_tokens,
+                "request_duration_ms": request_duration_ms,
+            }));
+        }
+        steps.push(json!({
+            "seq": event.seq,
+            "run_id": event.payload["run_id"],
+            "step_id": step_id,
+            "purpose": event.payload["purpose"],
+            "usage": raw_usage.unwrap_or(Value::Null),
+            "inspection_candidate": event.payload.get("inspection_candidate"),
+            "estimated_input_tokens": estimated_input_tokens,
+            "request_duration_ms": request_duration_ms,
+        }));
+        if steps.len() > MAX_STEPS {
+            steps.remove(0);
+        }
+    }
+
+    let totals = totals.into_value();
+    let context_window = configuration["capabilities"]["context_window"].as_u64();
+    let context_window_source =
+        capability_source(configuration["capabilities"]["context_window_source"].as_str());
+    let max_output_tokens = configuration["capabilities"]["max_output_tokens"].as_u64();
+    let max_output_source =
+        capability_source(configuration["capabilities"]["max_output_source"].as_str());
+    let model_window = context_window.and_then(|window| u32::try_from(window).ok());
+    let effective_budget =
+        model_window.map(|window| settings.effective_input_budget(window) as u64);
+    let configured_budget = settings.context_budget_tokens;
+    let context_budget_source = match (configured_budget, model_window) {
+        (_, None) => "unavailable",
+        (Some(cap), Some(window)) if cap <= window as usize => "operator_cap",
+        _ => "model_window",
+    };
+    let remaining_context_tokens = match (last_prompt_tokens, effective_budget) {
+        (Some(prompt), Some(budget)) => Some(budget.saturating_sub(prompt)),
+        _ => None,
+    };
+    json!({
+        "requests": requests,
+        "missing_usage": missing_usage,
+        "totals": totals,
+        "budget": {
+            "context_budget_tokens": effective_budget,
+            "configured_context_budget_tokens": configured_budget,
+            "context_budget_source": context_budget_source,
+            "context_window": context_window,
+            "context_window_source": context_window_source,
+            "max_output_tokens": max_output_tokens,
+            "max_output_source": max_output_source,
+            "last_prompt_tokens": last_prompt_tokens,
+            "remaining_context_tokens": remaining_context_tokens,
+            // Retain the original wire key while the explicit name above makes
+            // the provenance unambiguous to new consumers.
+            "source": context_window_source,
+        },
+        "last": last_usage.unwrap_or(Value::Null),
+        "steps": steps,
+        "compaction": compaction_projection(history),
+    })
+}
+
+fn capability_source(source: Option<&str>) -> &'static str {
+    match source {
+        Some("declared") => "declared",
+        Some("legacy_harness_budget") => "legacy_harness_budget",
+        Some("default_fallback") => "default_fallback",
+        _ => "unavailable",
+    }
+}
+
+/// Read-only compaction projection. It uses only frozen event payloads, never
+/// reads a summary/plan asset body and never repeats summary text.
+fn compaction_projection(history: &[JournalEvent]) -> Value {
+    let mut summary_requests = 0u64;
+    let mut plans: Vec<(Uuid, String, Value)> = Vec::new();
+    for event in history {
+        if event.kind == "request.snapshot" && event.payload["purpose"] == "context_summary" {
+            summary_requests = summary_requests.saturating_add(1);
+        }
+        if event.kind != "request.snapshot" {
+            continue;
+        }
+        let version = event.payload["projection_version"].as_u64();
+        if !matches!(version, Some(3 | 4)) {
+            continue;
+        }
+        let summary = &event.payload["context_plan_summary"];
+        let l2 = if version == Some(4) {
+            json!({
+                "count": summary["l2"]["covered"]["count"],
+                "covered_count": summary["l2"]["covered"]["count"],
+                "insertion_index": summary["l2"]["insertion_index"],
+                "keep_recent_messages": summary["l2"]["keep_recent_messages"],
+                "l1_keep_recent_messages": summary["l2"]["l1_keep_recent_messages"],
+                "summary_asset": summary["l2"]["summary_asset"],
+            })
+        } else {
+            Value::Null
+        };
+        let plan = json!({
+            "projection_version": version,
+            "format_version": event.payload["context_plan_format_version"],
+            "before_estimate_tokens": event.payload["context_estimate_before_tokens"],
+            "after_estimate_tokens": event.payload["context_estimate_tokens"],
+            "l1": {
+                "applied": summary["l1"]["transforms"],
+                "replaced_bytes": summary["l1"]["replaced_bytes"],
+            },
+            "l2": l2,
+        });
+        let summary_asset = summary["l2"]["summary_asset"]["sha256"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        plans.push((event.event_id, summary_asset, plan));
+    }
+    let last_plan = plans.last();
+    let mut last_summary: Option<Value> = None;
+    let mut matching_mode: Option<&'static str> = None;
+    for event in history {
+        if event.kind != "context.summary" || event.payload["status"] != "ok" {
+            continue;
+        }
+        let mode = match event.payload["mode"].as_str() {
+            Some("manual") => "manual",
+            _ => "automatic",
+        };
+        let asset_sha = event.payload["summary_asset"]["sha256"]
+            .as_str()
+            .unwrap_or("");
+        let main_id = event.payload["main_snapshot_event_id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok());
+        let matches_plan = |(id, sha, _): &(Uuid, String, Value)| {
+            main_id.map_or(sha == asset_sha, |main_id| *id == main_id)
+        };
+        let estimates = plans
+            .iter()
+            .rev()
+            .find(|plan| matches_plan(plan))
+            .map(|(_, _, plan)| plan);
+        let mut projected = json!({
+            "mode": mode,
+            "covered_count": event.payload.get("covered_count").cloned().unwrap_or(Value::Null),
+            "before_estimate_tokens": estimates
+                .map(|plan| plan["before_estimate_tokens"].clone())
+                .unwrap_or(Value::Null),
+            "after_estimate_tokens": estimates
+                .map(|plan| plan["after_estimate_tokens"].clone())
+                .unwrap_or(Value::Null),
+            "summary_asset": event.payload.get("summary_asset").cloned().unwrap_or(Value::Null),
+            "usage": event.payload.get("usage").cloned().unwrap_or(Value::Null),
+        });
+        if let Some(reused) = event.payload["reused"].as_bool() {
+            projected["reused"] = json!(reused);
+        }
+        last_summary = Some(projected);
+        if last_plan.is_some_and(matches_plan) {
+            matching_mode = Some(mode);
+        }
+    }
+    let mode = match last_plan {
+        Some((_, _, plan)) if plan["projection_version"] == 4 => {
+            matching_mode.map_or(Value::Null, |mode| json!(mode))
+        }
+        Some(_) => json!("automatic"),
+        None => Value::Null,
+    };
+    json!({
+        "mode": mode,
+        "summary_requests": summary_requests,
+        "last_summary": last_summary.unwrap_or(Value::Null),
+        "plan": last_plan.map(|(_, _, plan)| plan.clone()).unwrap_or(Value::Null),
+    })
+}
+
+fn timestamp_ms(value: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|timestamp| timestamp.timestamp_millis())
+}
+
+/// Whole-request wall time derived only from durable snapshot/response timestamps.
+/// Missing, malformed or backwards timestamps stay unknown instead of becoming 0 ms.
+fn request_duration_ms(
+    payload: &Value,
+    request_timestamps: &HashMap<Uuid, i64>,
+    response_timestamp: &str,
+) -> Option<u64> {
+    let snapshot = payload["snapshot_event_id"].as_str()?;
+    let event_id = Uuid::parse_str(snapshot).ok()?;
+    let started = *request_timestamps.get(&event_id)?;
+    let duration = timestamp_ms(response_timestamp)?.checked_sub(started)?;
+    (duration >= 0).then_some(duration as u64)
+}
+
+fn estimated_input_tokens(payload: &Value, request_sizes: &HashMap<Uuid, u64>) -> Option<u64> {
+    let snapshot = payload["snapshot_event_id"].as_str()?;
+    let event_id = Uuid::parse_str(snapshot).ok()?;
+    // Byte length divided by four: the documented character-count-per-4
+    // approximation, never a tokenizer result.
+    Some(request_sizes.get(&event_id)?.div_euclid(4))
+}
+
+#[derive(Default)]
+struct Totals {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+    cached_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    cache_hit_tokens: Option<u64>,
+    cache_rate_tokens: Option<(u64, u64)>,
+    /// At least one tracked numeric field was aggregated across all events.
+    has_numbers: bool,
+    /// The event currently being observed carried at least one numeric field.
+    observed_this_event: bool,
+}
+
+impl Totals {
+    fn begin_event(&mut self) {
+        self.observed_this_event = false;
+    }
+
+    /// Observes one raw usage object. Only numeric `u64` fields participate;
+    /// explicit `null`, strings, negative or fractional values are ignored and
+    /// never throw. Details counters are `null` until at least one event
+    /// reports them.
+    fn observe(&mut self, usage: &Map<String, Value>, last_prompt: &mut Option<u64>) {
+        let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
+        if let Some(value) = prompt {
+            self.prompt_tokens = self.prompt_tokens.saturating_add(value);
+            *last_prompt = Some(value);
+            self.record_number();
+        }
+        if let Some(value) = usage.get("completion_tokens").and_then(Value::as_u64) {
+            self.completion_tokens = self.completion_tokens.saturating_add(value);
+            self.record_number();
+        }
+        if let Some(value) = usage.get("total_tokens").and_then(Value::as_u64) {
+            self.total_tokens = self.total_tokens.saturating_add(value);
+            self.record_number();
+        }
+        // One cached counter per event: the OpenAI detail wins over the
+        // DeepSeek-compatible alias so a response reporting both is not
+        // double counted.
+        let cached = usage
+            .get("prompt_tokens_details")
+            .and_then(|details| details.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64));
+        // Only pair counters from the same response. A route omitting cached
+        // tokens must not implicitly contribute a cache miss to the denominator.
+        if let (Some(hit), Some(input)) = (cached, prompt)
+            && input > 0
+            && hit <= input
+        {
+            let (hits, inputs) = self.cache_rate_tokens.get_or_insert((0, 0));
+            *hits = hits.saturating_add(hit);
+            *inputs = inputs.saturating_add(input);
+        }
+        if let Some(value) = cached {
+            self.cached_tokens = Some(self.cached_tokens.unwrap_or(0).saturating_add(value));
+            self.record_number();
+        }
+        if let Some(value) = usage
+            .get("completion_tokens_details")
+            .and_then(|details| details.get("reasoning_tokens"))
+            .and_then(Value::as_u64)
+        {
+            self.reasoning_tokens = Some(self.reasoning_tokens.unwrap_or(0).saturating_add(value));
+            self.record_number();
+        }
+        if let Some(value) = usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64) {
+            self.cache_hit_tokens = Some(self.cache_hit_tokens.unwrap_or(0).saturating_add(value));
+            self.record_number();
+        }
+    }
+
+    fn record_number(&mut self) {
+        self.has_numbers = true;
+        self.observed_this_event = true;
+    }
+
+    /// `null` when no event reported a usable numeric usage at all; a missing
+    /// base counter stays `0` only inside a non-null totals object, and detail
+    /// counters remain `null` unless at least one event supplied them.
+    fn into_value(self) -> Value {
+        if !self.has_numbers {
+            return Value::Null;
+        }
+        json!({
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
+            "cached_tokens": self.cached_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "cache_hit_tokens": self.cache_hit_tokens,
+            "cache_rate_tokens": self.cache_rate_tokens.map(|(cached, prompt)| json!({
+                "cached_tokens": cached, "prompt_tokens": prompt,
+            })),
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/runtime/usage.rs"]
+mod tests;

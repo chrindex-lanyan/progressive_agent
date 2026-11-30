@@ -1,0 +1,567 @@
+"""Workspace image input, preview and model-initiated image reads; loopback only."""
+import base64
+import hashlib
+import json
+import os
+import random
+import struct
+import uuid
+import zlib
+from pathlib import Path
+
+import browser_smoke as base
+
+
+def png_bytes():
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    pixels = b''.join(b'\0' + b''.join(bytes((38, 125, 177) if (x // 20 + y // 16) % 2 else (240, 191, 72)) for x in range(160)) for y in range(96))
+    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 160, 96, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(pixels)) + chunk(b'IEND', b'')
+
+
+
+def upload_fixture_enabled():
+    return os.environ.get('PA_SMOKE_IMAGE_UPLOADS') == '1'
+
+
+def upload_png(seed=1729):
+    # More than one 48 KiB transport chunk, with deterministic incompressible pixels.
+    width, height = 192, 128
+    rng = random.Random(seed)
+    raw = b''.join(b'\0' + rng.randbytes(width * 3) for _ in range(height))
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+
+
+def upload_jpeg():
+    # Generated 16 × 12 RGB gradient fixture. No runtime image dependencies.
+    return base64.b64decode(
+        '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsLD'
+        'hIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQU'
+        'FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAMABADASIAAhEBAxEB/8QA'
+        'FQABAQAAAAAAAAAAAAAAAAAABwj/xAAdEAABAwUBAAAAAAAAAAAAAAAGAAIjBAcRIaEy/8QAFAEBAAAAA'
+        'AAAAAAAAAAAAAAABf/EABsRAAIBBQAAAAAAAAAAAAAAAAAGMQMEBSEi/9oADAMBAAIRAxEAPwCRhy0mm'
+        'w8SmN2k8w8TCODdBhkSUxwboMNiQ2UaK+5DURzueJP/2Q==', validate=True)
+
+
+def asset_ref(data):
+    return {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
+
+
+def observe_uploads(ui):
+    # Keep only transport metadata in browser-evidence.json. Hold an actual
+    # reply, when explicitly armed, so cancel races are deterministic.
+    ui.js("""
+      const page=window.wrappedJSObject||window,observed=window.smokeObservations;
+      const encode=page.JSON.stringify,decode=page.Response.prototype.json;
+      page.JSON.stringify=function(value){
+        const encoded=encode.apply(this,arguments);
+        if(value?.method==='session.image_upload.chunk'){
+          const entry=observed.rpc.findLast(row=>row.id===value.id);
+          if(entry?.params){
+            entry.params.encoded_bytes=entry.params.data_base64.length;
+            delete entry.params.data_base64;
+          }
+        }
+        return encoded;
+      };
+      page.Response.prototype.json=function(){
+        return decode.apply(this,arguments).then(response=>{
+          const entry=observed.rpc.findLast(row=>row.id===response?.id);
+          if(window.smokeHoldUploadChunk&&entry?.method==='session.image_upload.chunk'&&response.result){
+            window.smokeHoldUploadChunk=false;
+            observed.heldUpload=entry.params.upload_id;
+            return new Promise(resolve=>{window.smokeReleaseUploadChunk=()=>resolve(response);});
+          }
+          return response;
+        });
+      };
+    """)
+
+
+def fixture_rpc(ui, method, params):
+    response = ui.driver.execute_async_script("""
+      const done=arguments[arguments.length-1];
+      fetch('/rpc',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(arguments[0])}).then(r=>r.json()).then(done).catch(()=>done(null));
+    """, script_args=[{'jsonrpc': '2.0', 'id': 'upload-fixture-' + str(uuid.uuid4()),
+                       'method': method, 'params': params}], sandbox=None, script_timeout=10000)
+    base.require(response and isinstance(response.get('result'), dict), 'temporary upload fixture RPC failed: ' + method)
+    return response['result']
+
+
+def upload_calls(ui, method, upload_id=None):
+    return ui.js("""
+      return window.smokeObservations.rpc.filter(row=>row.method==='session.image_upload.'+arguments[0]
+        &&(arguments[1]===null||row.params.upload_id===arguments[1]));
+    """, method, upload_id)
+
+
+def wait_upload(ui, method, upload_id):
+    return base.wait_for('upload ' + method + ' response',
+                         lambda: next((call for call in upload_calls(ui, method, upload_id) if call.get('result')), None))
+
+
+def stored_image(owned, asset):
+    return list((owned / '.state' / 'assets').glob('*/' + asset['sha256']))
+
+
+def check_unsubmitted(ui, fixture, owned, session_id, references):
+    # Both business state and the owned test store must remain untouched.
+    state = fixture_rpc(ui, 'session.state', {'session_id': session_id})
+    base.require(not state.get('inputs'), 'an upload-only action added an input')
+    ui.check('temporary upload does not add a user transcript image',
+             "!document.querySelector('#transcript-list .input-image')")
+    for reference in references:
+        base.require(not stored_image(owned, reference), 'temporary or rejected bytes entered durable assets')
+    with fixture.lock:
+        base.require(fixture.count == 0, 'upload preparation reached the provider')
+
+
+def replace_draft_text(ui, selector, text):
+    ui.driver.find_element('css selector', selector).clear()
+    ui.type(selector, text)
+
+
+def exercise_uploads(ui, owned, downloads, output, report, observe, fixture, original):
+    prefix = 'session.image_upload.'
+    upload_form = '#composer-image-files'
+    rows = '#composer-image-upload-list'
+    recovery = '#composer-upload-recovery-list'
+    open_list = '#composer-upload-list-btn'
+    expected_caps = ['session.input.image_uploads', *(prefix + name for name in
+                     ('begin', 'chunk', 'finish', 'status', 'cancel', 'list'))]
+    ui.check('image upload capabilities and enabled picker are present', """(() => {
+      const chips=[...document.querySelectorAll('#capabilities-chips .badge')].map(x=>x.textContent);
+      const file=document.querySelector('#composer-image-files');
+      return %s.every(cap=>chips.includes(cap))&&!file.disabled;
+    })()""" % json.dumps(expected_caps))
+    main_window = ui.driver.current_window_handle
+    session_id = ui.js("return document.querySelector('.session-item.is-selected')?.dataset.sessionId;")
+    base.require(session_id, 'selected session id unavailable')
+    files = owned.parent / 'local-image-fixtures'
+    files.mkdir(mode=0o700)
+    png, jpg, interrupted = upload_png(), upload_jpeg(), upload_png(1730)
+    invalid, oversized, corrupt = b'not an image', b'\x00' * (1024 * 1024 + 1), png[:33]
+    for name, data in [('local.png', png), ('local.jpg', jpg), ('cancelled.png', interrupted),
+                       ('unsupported.txt', invalid), ('oversized.png', oversized), ('corrupt.png', corrupt)]:
+        (files / name).write_bytes(data)
+    refs = {name: asset_ref(data) for name, data in
+            [('path', original), ('png', png), ('jpeg', jpg), ('cancelled', interrupted),
+             ('invalid', invalid), ('oversized', oversized), ('corrupt', corrupt)]}
+
+    for name in ('unsupported.txt', 'oversized.png'):
+        ui.type(upload_form, str(files / name))
+        ui.check(name + ' is rejected before RPC', """document.querySelector('#image-upload-status').classList.contains('is-error')
+          &&document.querySelector('#image-upload-status').textContent.includes('最多')
+          &&!window.smokeObservations.rpc.some(x=>x.method==='session.image_upload.begin')""")
+    check_unsubmitted(ui, fixture, owned, session_id, refs.values())
+
+    ui.type(upload_form, str(files / 'corrupt.png'))
+    ui.check('corrupt PNG reaches Core validation and is rejected', """(() => {
+      const finish=window.smokeObservations.rpc.find(x=>x.method==='session.image_upload.finish');
+      return finish?.error?.data?.code==='image_upload_invalid'
+        &&document.querySelector('#composer-image-upload-list li')?.textContent.includes('服务端拒绝');
+    })()""")
+    ui.click(rows + ' li button:last-of-type')
+    ui.check('rejected PNG is removed from the draft', "!document.querySelector('#composer-image-upload-list li')")
+    check_unsubmitted(ui, fixture, owned, session_id, refs.values())
+
+    ui.js('window.smokeHoldUploadChunk=true;return true;')
+    ui.type(upload_form, str(files / 'cancelled.png'))
+    cancelled_id = base.wait_for('first real upload chunk reply held',
+                                 lambda: ui.js('return window.smokeObservations.heldUpload;'))
+    ui.click(rows + ' li button:last-of-type')
+    cancelled = wait_upload(ui, 'cancel', cancelled_id)
+    base.require(cancelled['result'] == {'cancelled': True, 'state': 'cancelled'},
+                 'explicit removal did not cancel the receiving image')
+    ui.js('window.smokeReleaseUploadChunk();return true;')
+    ui.click(open_list)
+    ui.check('cancelled image is absent from an explicitly refreshed list', """(() => {
+      const list=window.smokeObservations.rpc.findLast(x=>x.method==='session.image_upload.list'&&x.result);
+      return list?.result.uploads.length===0
+        &&document.querySelector('#composer-upload-recovery-status').textContent.includes('没有未提交图片')
+        &&!document.querySelector('#composer-image-upload-list li');
+    })()""")
+    base.require(len(upload_calls(ui, 'chunk', cancelled_id)) == 1 and not upload_calls(ui, 'finish', cancelled_id),
+                 'a late chunk response resumed the cancelled upload')
+    check_unsubmitted(ui, fixture, owned, session_id, refs.values())
+
+    # Create a real receiving record on the same logical client outside this
+    # page's draft manager. It models a previous page/tab whose cleanup never ran.
+    orphan_id = str(uuid.uuid4())
+    binding = {'session_id': session_id, 'upload_id': orphan_id}
+    fixture_rpc(ui, prefix + 'begin', {**binding, **refs['cancelled']})
+    fixture_rpc(ui, prefix + 'chunk', {**binding, 'offset': 0,
+                                      'data_base64': base64.b64encode(interrupted[:49152]).decode()})
+    ui.driver.navigate(ui.js('return location.href;'))
+    observe(ui)
+    observe_uploads(ui)
+    ui.check('reload reuses selected session with no automatic upload listing', """(() => {
+      const selected=document.querySelector('.session-item.is-selected');
+      return selected?.dataset.sessionId===%s&&!document.querySelector('#composer-input').disabled
+        &&!window.smokeObservations.rpc.some(x=>x.method==='session.image_upload.list')
+        &&!document.querySelector('#composer-image-upload-list li');
+    })()""" % json.dumps(session_id))
+    ui.click('#composer-attachment-toggle')
+    ui.click('#composer-attachment-image')
+    ui.click(open_list)
+    ui.check('receiving image survives reload and can only be discarded explicitly', """(() => {
+      const list=window.smokeObservations.rpc.findLast(x=>x.method==='session.image_upload.list'&&x.result);
+      const row=document.querySelector('#composer-upload-recovery-list li');
+      return list?.result.uploads.length===1&&list.result.uploads[0].upload_id===%s
+        &&list.result.uploads[0].session_id===%s&&list.result.uploads[0].state==='receiving'
+        &&list.result.uploads[0].received===49152&&row?.textContent.includes('已接收 49152')
+        &&row.querySelectorAll('button').length===1&&row.querySelector('button').textContent==='丢弃临时图片';
+    })()""" % (json.dumps(orphan_id), json.dumps(session_id)))
+    ui.click(recovery + ' li button')
+    orphan_cancel = wait_upload(ui, 'cancel', orphan_id)
+    base.require(orphan_cancel['result'] == {'cancelled': True, 'state': 'cancelled'},
+                 'reloaded page did not clear the orphan receiving upload')
+    ui.click(open_list)
+    ui.check('refresh confirms orphan upload removal', """(() => {
+      const list=window.smokeObservations.rpc.filter(x=>x.method==='session.image_upload.list'&&x.result);
+      return list.length===2&&list.at(-1).result.uploads.length===0
+        &&!document.querySelector('#composer-upload-recovery-list li');
+    })()""")
+    ui.click('#composer-upload-recovery-close')
+    check_unsubmitted(ui, fixture, owned, session_id, refs.values())
+
+    workspace_image = 'images/original.png'
+    message = 'Describe the ordered original images.'
+    replace_draft_text(ui, '#composer-images', workspace_image)
+    replace_draft_text(ui, '#composer-input', message)
+    for index, (name, label) in enumerate([('local.png', 'png'), ('local.jpg', 'jpeg')]):
+        ui.type(upload_form, str(files / name))
+        ui.check(label + ' upload ready without submitting', """(() => {
+          const rows=[...document.querySelectorAll('#composer-image-upload-list li')];
+          return rows.length===%d&&rows.at(-1).textContent.includes(%s)
+            &&rows.at(-1).textContent.includes('等待发送')
+            &&!window.smokeObservations.rpc.some(x=>x.method==='session.submit');
+        })()""" % (index + 1, json.dumps(name)))
+    begins = upload_calls(ui, 'begin')
+    base.require(len(begins) == 2, 'local file choice issued unexpected begin requests')
+    uploaded = []
+    for label, begin, data in zip(('png', 'jpeg'), begins, (png, jpg)):
+        request = begin['params']
+        upload_id = request['upload_id']
+        base.require(request == {'session_id': session_id, 'upload_id': upload_id, **refs[label]},
+                     'begin changed original upload identity')
+        chunks = upload_calls(ui, 'chunk', upload_id)
+        base.require([chunk['params']['offset'] for chunk in chunks] == list(range(0, len(data), 49152)),
+                     'upload chunks were not sent in order')
+        base.require(all(chunk['params']['encoded_bytes'] == 4 * ((len(data[offset:offset + 49152]) + 2) // 3)
+                         for chunk, offset in zip(chunks, range(0, len(data), 49152))), 'upload chunk size differs')
+        finish = wait_upload(ui, 'finish', upload_id)
+        base.require(finish['result']['state'] == 'ready' and finish['result']['sha256'] == refs[label]['sha256'],
+                     'upload finish did not bind the original bytes')
+        uploaded.append({'upload_id': upload_id, **refs[label],
+                         'chunk_offsets': [chunk['params']['offset'] for chunk in chunks],
+                         'begin_rpc_id': begin['id'], 'finish_rpc_id': finish['id']})
+    check_unsubmitted(ui, fixture, owned, session_id, refs.values())
+
+    sources = [{'path': workspace_image}, *({'upload_id': row['upload_id']} for row in uploaded)]
+    expected_images = [{'source': source, 'asset': refs[label], 'media_type': mime,
+                        'width': width, 'height': height}
+                       for source, label, mime, width, height in zip(
+                           sources, ('path', 'png', 'jpeg'), ('image/png', 'image/png', 'image/jpeg'),
+                           (160, 192, 16), (96, 128, 12))]
+    ui.check('mixed upload draft has exact replacement text and workspace path', """
+      document.querySelector('#composer-input').value===%s
+      &&document.querySelector('#composer-images').value===%s
+    """ % (json.dumps(message), json.dumps(workspace_image)))
+    ui.click('#send-btn')
+    ui.check('mixed upload submission completes exactly one loopback model request', """document.querySelector('#transcript-list').textContent.includes('IMAGE UPLOAD ORIGINALS RECEIVED')
+      &&document.querySelector('#run-active').textContent==='—'""")
+    submitted = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='session.submit');")
+    base.require(len(submitted) == 1 and submitted[0]['params']['text'] == message
+                 and submitted[0]['params']['images'] == sources
+                 and submitted[0]['result']['input']['images'] == expected_images,
+                 'mixed ordered upload submission or durable image metadata differs')
+    operation = submitted[0]['params']['operation_id']
+    read = {'session_id': session_id, 'after_seq': '0', 'limit': 128}
+    events = fixture_rpc(ui, 'session.events', read)['events']
+    event = next((row for row in events if row['type'] == 'user.message'
+                  and row['payload'].get('operation_id') == operation), None)
+    base.require(event and event['payload']['images'] == expected_images, 'journal image source or digest differs')
+    for label, data in [('path', original), ('png', png), ('jpeg', jpg)]:
+        persisted = stored_image(owned, refs[label])
+        base.require(len(persisted) == 1 and persisted[0].read_bytes() == data,
+                     'accepted image differs from original persisted bytes: ' + label)
+    for label in ('cancelled', 'invalid', 'oversized', 'corrupt'):
+        base.require(not stored_image(owned, refs[label]), 'rejected or cancelled image became durable')
+
+    for local in [files / 'local.png', files / 'local.jpg']:
+        local.unlink()
+    (owned / 'images' / 'original.png').write_bytes(b'changed after acceptance')
+    ui.driver.navigate(ui.js('return location.href;'))
+    observe(ui)
+    observe_uploads(ui)
+    ui.check('reload shows three immutable original images without fetching them', """document.querySelectorAll('#transcript-list .input-image').length===3
+      &&!document.querySelector('#transcript-list .input-image img')
+      &&!window.smokeObservations.rpc.some(x=>x.method==='session.asset'||x.method==='session.image_upload.list')""")
+    transcript = fixture_rpc(ui, 'session.transcript', read)
+    message = next((row for row in transcript['messages'] if row['event_id'] == event['event_id']), None)
+    base.require(transcript['session_id'] == session_id and message and message['images'] == expected_images
+                 and 'data_base64' not in json.dumps(message),
+                 'reload changed source bindings or exposed inline image bytes')
+    ui.check('composer attachment form is collapsed before original preview',
+             "document.querySelector('#composer-attachment-area').hidden")
+    card = '[data-event-id=' + json.dumps(event['event_id']) + '] .input-image'
+    previewed, screenshots = [], []
+    for index, label in [(1, 'png'), (2, 'jpeg')]:
+        ui.js("""
+          const card=document.querySelectorAll(arguments[0])[arguments[1]];
+          card.dataset.smokeUploadOriginal=arguments[2];
+          return true;
+        """, card, index, label)
+        selected = card + '[data-smoke-upload-original=' + json.dumps(label) + ']'
+        ui.click(selected + ' > button')
+        image = expected_images[index]
+        ui.check(label + ' uploaded original remains viewable after reload and local deletion', """(() => {
+          const image=document.querySelector(%s);
+          return image?.complete&&image.naturalWidth===%d&&image.naturalHeight===%d&&image.src.startsWith('blob:');
+        })()""" % (json.dumps(selected + ' img'), image['width'], image['height']))
+        base.require(ui.js("""return window.smokeObservations.rpc.some(x=>x.method==='session.asset'
+          &&x.params.reference?.sha256===arguments[0].sha256&&x.params.reference?.bytes===arguments[0].bytes);""",
+                           refs[label]), 'preview did not read the saved upload digest')
+        if label == 'png':
+            for screen, width in [('desktop', 1440), ('narrow', 438)]:
+                name = 'image-upload-' + screen
+                ui.driver.set_window_rect(width=width, height=1000)
+                preview = selected + ' .image-preview'
+                ui.js('document.querySelector(arguments[0]).scrollIntoView({block:"center"});', preview)
+                ui.check(name + ' shows the complete original and both controls inside the conversation viewport', """(() => {
+                  const panel=document.querySelector(%s), scroll=panel?.closest('#conversation-scroll');
+                  if(!scroll||!(%s))return false;
+                  const frame=scroll.getBoundingClientRect();
+                  const left=frame.left+scroll.clientLeft, top=frame.top+scroll.clientTop;
+                  const clip={left:Math.max(0,left),top:Math.max(0,top),
+                    right:Math.min(innerWidth,left+scroll.clientWidth),bottom:Math.min(innerHeight,top+scroll.clientHeight)};
+                  const image=panel.querySelector('img'), download=panel.querySelector('a'), close=panel.querySelector('button');
+                  const visible=element=>{
+                    if(!element||element.disabled)return false;
+                    const box=element.getBoundingClientRect();
+                    return box.width>0&&box.height>0&&box.left>=clip.left&&box.right<=clip.right
+                      &&box.top>=clip.top&&box.bottom<=clip.bottom
+                      &&element.contains(document.elementFromPoint((box.left+box.right)/2,(box.top+box.bottom)/2));
+                  };
+                  return image?.complete&&image.naturalWidth>0&&download?.download&&[image,download,close].every(visible)
+                    &&document.documentElement.scrollWidth<=innerWidth+1&&scroll.scrollWidth<=scroll.clientWidth+1;
+                })()""" % (json.dumps(preview), 'innerWidth<=500' if screen == 'narrow' else 'innerWidth>=1200'))
+                ui.snapshot(output, name, width, 1000, follow_bottom=False)
+                screenshots.append(name + '.png')
+            ui.driver.set_window_rect(width=1440, height=1000)
+        link = selected + ' .image-preview a'
+        extension = '.png' if label == 'png' else '.jpg'
+        filename = 'image-' + refs[label]['sha256'][:12] + extension
+        base.require(ui.js('return document.querySelector(arguments[0]).download;', link) == filename,
+                     'uploaded original download filename differs')
+        ui.click(link)
+        ui.driver.switch_to_window(main_window)
+        download = Path(downloads) / filename
+        original_bytes = png if label == 'png' else jpg
+        base.wait_for(label + ' downloaded exact uploaded original',
+                      lambda: download.is_file() and download.read_bytes() == original_bytes)
+        ui.click(selected + ' .image-preview button')
+        previewed.append(label)
+    with fixture.lock:
+        base.require(fixture.count == 1 and fixture.image_verified and not fixture.rejected and not fixture.errors,
+                     'mixed image loopback fixture failed')
+    base.require(ui.js('return window.smokeObservations.errors;') == 0, 'image upload browser error')
+    report['image_upload'] = {'images': expected_images, 'uploads': uploaded, 'operation_id': operation,
+                              'event_id': event['event_id'], 'submit_rpc_id': submitted[0]['id'],
+                              'cancelled_upload_id': cancelled_id, 'cancel_rpc_id': cancelled['id'],
+                              'orphan_upload_id': orphan_id, 'orphan_cancel_rpc_id': orphan_cancel['id'],
+                              'reload_previewed': previewed, 'screenshots': screenshots,
+                              'no_assets_before_submit': True,
+                              'rejected_and_cancelled_not_durable': True, 'provider': 'loopback',
+                              'real_provider_calls': 0, 'loopback_requests': 1}
+
+
+def image_reply(fixture, n, body):
+    base.require(n == 1, 'unexpected image model request or retry')
+    images = [part for message in body.get('messages', []) if message.get('role') == 'user' and isinstance(message.get('content'), list)
+              for part in message['content'] if part.get('type') == 'image_url']
+    originals = [('image/png', png_bytes())]
+    if upload_fixture_enabled():
+        originals += [('image/png', upload_png()), ('image/jpeg', upload_jpeg())]
+    expected = [{'type': 'image_url', 'image_url': {'url': 'data:' + mime + ';base64,' + base64.b64encode(data).decode()}}
+                for mime, data in originals]
+    base.require(images == expected, 'image model did not receive exact ordered original bytes')
+    with fixture.lock:
+        fixture.image_verified = True
+    reply = 'IMAGE UPLOAD ORIGINALS RECEIVED' if upload_fixture_enabled() else 'IMAGE ORIGINAL RECEIVED'
+    return n, {'role': 'assistant', 'content': reply}, 'stop'
+
+
+def exercise_images(ui, endpoint, token, workspace, downloads, output, report, observe, fixture):
+    owned = Path(workspace).resolve()
+    base.require(owned.is_relative_to((base.ROOT / 'tmp').resolve()) and owned.name == 'workspace', 'image fixture ownership mismatch')
+    images = owned / 'images'
+    images.mkdir(exist_ok=False)
+    original = png_bytes()
+    (images / 'original.png').write_bytes(original)
+    uploading = upload_fixture_enabled()
+    report['boundaries'] = {'real_provider_calls': 0, 'provider': 'loopback',
+                            'fixture': 'owned local and workspace images' if uploading else 'owned workspace image only'}
+    ui.driver.set_window_rect(width=1440, height=1000)
+    ui.driver.navigate(endpoint)
+    observe(ui)
+    if uploading:
+        observe_uploads(ui)
+    ui.type('#token-input', token)
+    ui.click('#login-btn')
+    ui.check('image input login ready', "!document.querySelector('#app-view').hidden")
+    ui.type('#session-title', 'Original image input')
+    ui.click('#create-session-btn')
+    ui.check('image input session created', "document.querySelectorAll('#session-list .session-item').length===1")
+    ui.click('#session-list .session-item')
+    ui.check('image input composer ready', "!document.querySelector('#composer-input').disabled&&!document.querySelector('#composer-image-options').hidden")
+    ui.click('#composer-attachment-toggle')
+    ui.click('#composer-attachment-image')
+    ui.type('#composer-images', 'images/original.png')
+    ui.js("document.querySelector('#composer-images').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));return true;")
+    ui.check('Escape closes attachments, restores focus and keeps the selected path visible', "document.querySelector('#composer-attachment-area').hidden&&document.activeElement.id==='composer-attachment-toggle'&&document.querySelector('#composer-image-path-summary').textContent.includes('已选 1 张')")
+    ui.click('#composer-attachment-toggle')
+    ui.click('#composer-attachment-image')
+    ui.type('#composer-input', 'Describe this original image.')
+    ui.click('#send-btn')
+    ui.check('image input requires explicit model activation and keeps draft', "document.querySelector('#chat-status').classList.contains('is-error')&&document.querySelector('#chat-status').textContent.includes('not activated')&&document.querySelector('#composer-images').value==='images/original.png'&&document.querySelector('#composer-input').value==='Describe this original image.'")
+    with fixture.lock:
+        base.require(fixture.count == 0, 'inactive vision reached provider')
+    ui.menu_click('#settings-btn')
+    ui.click('#settings-tab-provider')
+    ui.check('image model settings loaded', "!!document.querySelector('#settings-providers .settings-model')")
+    ui.js("""const card=document.querySelector('#settings-providers .settings-provider');
+      if(card.querySelector('.settings-provider-body').hidden)card.querySelector('.settings-provider-toggle').click();
+      const model=card.querySelector('.settings-model');
+      for(const suffix of ['-vision','-vision_enabled']){const input=model.querySelector('input[id$="'+suffix+'"]');input.checked=true;input.dispatchEvent(new Event('change',{bubbles:true}));}
+      return true;""")
+    ui.click('#settings-save')
+    ui.check('image explicit model activation saved', "document.querySelector('#settings-status').classList.contains('is-ok')&&document.querySelector('#settings-status').textContent.includes('已保存')")
+    ui.click('#settings-close')
+    if uploading:
+        exercise_uploads(ui, owned, downloads, output, report, observe, fixture, original)
+        return
+    ui.click('#send-btn')
+    ui.check('image original accepted and model completed', "document.querySelector('#transcript-list').textContent.includes('IMAGE ORIGINAL RECEIVED')&&document.querySelector('#run-active').textContent==='—'")
+    ui.check('image original metadata displayed without automatic fetch', "document.querySelector('#transcript-list .input-image').textContent.includes('images/original.png')&&document.querySelector('#transcript-list .input-image').textContent.includes('160 × 96')&&!document.querySelector('#transcript-list .input-image img')&&!window.smokeObservations.rpc.some(x=>x.method==='session.asset')")
+    ui.check('image retry keeps operation and clears acknowledged paths', """(() => {const calls=window.smokeObservations.rpc.filter(x=>x.method==='session.submit');return calls.length===2&&calls[0].params.operation_id===calls[1].params.operation_id&&calls[0].error&&calls[1].result&&calls[1].params.images.length===1&&calls[1].params.images[0].path==='images/original.png'&&document.querySelector('#composer-images').value==='';})()""")
+    (images / 'original.png').write_bytes(b'changed after acceptance')
+    ui.click('#transcript-list .input-image > button')
+    ui.check('image original preview survives changed workspace file', """(() => {const image=document.querySelector('#transcript-list .input-image img');return image?.complete&&image.naturalWidth===160&&image.naturalHeight===96&&image.src.startsWith('blob:')&&document.querySelector('#transcript-list .input-image').textContent.includes('原图校验通过');})()""")
+    ui.click('#transcript-list .image-preview a')
+    filename = 'image-' + hashlib.sha256(original).hexdigest()[:12] + '.png'
+    target = Path(downloads) / filename
+    base.wait_for('original image downloaded', lambda: target.is_file())
+    base.require(target.read_bytes() == original, 'download changed original bytes')
+    ui.check('image transcript never exposes inline base64', "window.smokeObservations.rpc.filter(x=>x.method==='session.transcript'&&x.result).every(x=>!JSON.stringify(x.result).includes('image_inputs')&&!JSON.stringify(x.result).includes('data_base64'))")
+    if not ui.js("return document.querySelector('#composer-attachment-area').hidden;"):
+        ui.click('#composer-attachment-toggle')
+    for label, width in [('desktop', 1440), ('narrow', 438)]:
+        ui.driver.set_window_rect(width=width, height=1000)
+        ui.js("document.querySelector('#transcript-list .input-image').scrollIntoView({block:'center'});return true;")
+        ui.snapshot(output, 'image-input-' + label, width, 1000, follow_bottom=False)
+        ui.check('image ' + label + ' fits without overflow', "document.documentElement.scrollWidth<=innerWidth+1&&document.querySelector('#transcript-list .image-preview img').getBoundingClientRect().right<=innerWidth+1")
+    ui.click('#transcript-list .image-preview button')
+    ui.check('image preview closes without changing history', "!document.querySelector('#transcript-list .image-preview img')&&document.querySelector('#transcript-list').textContent.includes('IMAGE ORIGINAL RECEIVED')")
+    with fixture.lock:
+        base.require(fixture.count == 1 and fixture.image_verified and fixture.errors == 0, 'image loopback verification failed')
+    base.require(ui.js('return window.smokeObservations.errors;') == 0, 'image browser error')
+    report['image_input'] = {'original_sha256': hashlib.sha256(original).hexdigest(), 'original_bytes': len(original),
+                             'explicit_activation': True, 'retry_operation_preserved': True, 'download_matches': True, 'loopback_requests': 1}
+
+
+PRIMARY_IMAGE_PATH = 'model-read.png'
+PRIMARY_IMAGE_PROMPT = 'Read the workspace image model-read.png using your image tool.'
+PRIMARY_IMAGE_RESULT = 'PRIMARY WORKSPACE IMAGE RECEIVED'
+
+
+def primary_image_reply(fixture, n, body):
+    messages = body['messages']
+    images = [part['image_url']['url'] for message in messages
+              if isinstance(message.get('content'), list)
+              for part in message['content'] if part['type'] == 'image_url']
+    if n == 1:
+        prompt = next((m.get('content') for m in reversed(messages) if m.get('role') == 'user'), None)
+        base.require(not images and isinstance(prompt, str) and prompt.endswith(PRIMARY_IMAGE_PROMPT),
+                     'expected a plain user prompt with no image')
+        schemas = [tool['function']['parameters'] for tool in body.get('tools', [])
+                   if tool.get('function', {}).get('name') == 'root_image_read']
+        base.require(len(schemas) == 1 and 'path' in schemas[0].get('required', [])
+                     and 'root_id' not in schemas[0]['required'] and 'root_id' in schemas[0]['properties'],
+                     'primary image tool schema unavailable')
+        call = {'index': 0, 'id': 'primary-image', 'type': 'function',
+                'function': {'name': 'root_image_read', 'arguments': json.dumps({'path': PRIMARY_IMAGE_PATH})}}
+        return n, {'role': 'assistant', 'tool_calls': [call]}, 'tool_calls'
+    base.require(n == 2 and len(images) == 1 and images[0].startswith('data:image/png;base64,')
+                 and any(m.get('role') == 'tool' and m.get('tool_call_id') == 'primary-image' for m in messages),
+                 'expected one PNG from the real tool follow-up')
+    original = base64.b64decode(images[0].split(',', 1)[1], validate=True)
+    base.require(original.startswith(b'\x89PNG\r\n\x1a\n') and struct.unpack('>II', original[16:24]) == (160, 96),
+                 'follow-up did not contain the normalized fixture image')
+    tool = next(m for m in messages if m.get('role') == 'tool' and m.get('tool_call_id') == 'primary-image')
+    outcome = json.loads(tool['content'])
+    record = outcome.get('result', {}).get('root_image', {})
+    base.require(outcome.get('status') == 'completed' and record.get('path') == PRIMARY_IMAGE_PATH
+                 and record.get('source_sha256') == hashlib.sha256(png_bytes()).hexdigest()
+                 and record.get('normalized_sha256') == hashlib.sha256(original).hexdigest(),
+                 'the tool result does not bind the expected source to the transmitted PNG')
+    with fixture.lock:
+        fixture.image_verified = True
+    return n, {'role': 'assistant', 'content': PRIMARY_IMAGE_RESULT}, 'stop'
+
+
+def exercise_primary_image(ui, endpoint, token, workspace, report, observe, fixture):
+    owned = Path(workspace).resolve()
+    base.require(owned.is_relative_to((base.ROOT / 'tmp').resolve()) and owned.name == 'workspace',
+                 'primary image fixture ownership mismatch')
+    filename = owned / PRIMARY_IMAGE_PATH
+    with filename.open('xb') as handle:
+        handle.write(png_bytes())
+    report['stage'] = 'primary workspace image'
+    report['boundaries'] = {'real_provider_calls': 0, 'provider': 'loopback'}
+    ui.driver.set_window_rect(width=1440, height=1000)
+    ui.driver.navigate(endpoint)
+    observe(ui)
+    ui.type('#token-input', token)
+    ui.click('#login-btn')
+    ui.check('primary image login ready', "!document.querySelector('#app-view').hidden")
+    ui.menu_click('#settings-btn')
+    ui.click('#settings-tab-provider')
+    ui.check('primary image model settings loaded', "!!document.querySelector('#settings-providers .settings-model')")
+    ui.js("""const card=document.querySelector('#settings-providers .settings-provider');
+      if(card.querySelector('.settings-provider-body').hidden)card.querySelector('.settings-provider-toggle').click();
+      const model=card.querySelector('.settings-model');
+      for(const suffix of ['-vision','-vision_enabled']){const input=model.querySelector('input[id$="'+suffix+'"]');input.checked=true;input.dispatchEvent(new Event('change',{bubbles:true}));}
+      return true;""")
+    ui.click('#settings-save')
+    ui.check('primary image vision settings saved', "document.querySelector('#settings-status').classList.contains('is-ok')")
+    ui.click('#settings-close')
+    ui.type('#session-title', 'Model reads workspace image')
+    ui.click('#create-session-btn')
+    ui.check('primary image session created', "document.querySelectorAll('#session-list .session-item').length===1")
+    ui.click('#session-list .session-item')
+    session_id = ui.check('primary image session composer ready', "!document.querySelector('#composer-input').disabled&&document.querySelector('.session-item.is-selected')?.dataset.sessionId")
+    ui.type('#composer-input', PRIMARY_IMAGE_PROMPT)
+    ui.click('#send-btn')
+    ui.check('model tool result reaches transcript without uploading', """(() => {
+      const calls=window.smokeObservations.rpc;
+      const submits=calls.filter(x=>x.method==='session.submit');
+      return document.querySelector('#run-active').textContent==='—'
+        &&document.querySelector('#transcript-list').textContent.includes(%s)
+        &&submits.length===1&&submits[0].result&&!submits[0].params.images?.length
+        &&!calls.some(x=>x.method.startsWith('session.image_upload.')||x.method==='grant.grant'||x.method==='approval.decide');
+    })()""" % json.dumps(PRIMARY_IMAGE_RESULT))
+    filename.unlink()
+    replay = fixture_rpc(ui, 'session.replay', {'session_id': session_id})
+    base.require(replay.get('replayable') is True, 'frozen primary image could not replay after source deletion')
+    with fixture.lock:
+        base.require(fixture.count == 2 and fixture.image_verified and not fixture.rejected and not fixture.errors,
+                     'primary image loopback fixture failed')
+    base.require(ui.js('return window.smokeObservations.errors;') == 0, 'primary image browser error')
+    report['primary_image'] = {'path_only': True, 'no_upload_or_grant': True,
+                               'replay_after_removal': True, 'loopback_requests': 2}

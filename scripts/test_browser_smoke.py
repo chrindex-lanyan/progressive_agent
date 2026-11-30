@@ -1,0 +1,647 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import browser_smoke  # noqa: E402
+
+
+def schema(name: str) -> dict:
+    function = {"name": name}
+    if name == "kb_proposal_create":
+        function.update({
+            "description": "Record a PENDING review candidate. This never changes active knowledge.",
+            "parameters": {
+                "type": "object", "additionalProperties": False,
+                "required": ["target_item_id", "base_revision", "candidate", "reason"],
+                "properties": {},
+            },
+        })
+    elif name == "kb_category_list":
+        function["parameters"] = {"additionalProperties": False, "properties": {"after": {}, "limit": {}}}
+    elif name == "kb_proposal_create_new":
+        function.update({
+            "description": "Save a PENDING NEW workspace item; invisible until human approval.",
+            "parameters": {
+                "additionalProperties": False,
+                "required": ["category_id", "candidate", "reason"],
+                "properties": {"category_id": {}, "reason": {}, "candidate": {
+                    "additionalProperties": False,
+                    "required": ["title", "body", "process", "structure", "relation_summary"],
+                }},
+            },
+        })
+    return {"type": "function", "function": function}
+
+
+MEMBER_TOOL_REGISTRY = [
+    "file_read", "file_list", "file_glob", "file_search", "help", "kb_search", "kb_item_get",
+    "kb_category_list", "kb_proposal_create", "kb_proposal_create_new",
+]
+
+
+def member_first_body() -> dict:
+    return {
+        "model": "browser-fixture",
+        "stream": True,
+        "tools": [schema(name) for name in MEMBER_TOOL_REGISTRY],
+        "messages": [
+            {"role": "system", "content": "member persona"},
+            {"role": "user", "content": "read doc.txt"},
+        ],
+    }
+
+
+def member_second_body(effect: str) -> dict:
+    return {
+        "model": "browser-fixture",
+        "stream": True,
+        "tools": [schema(name) for name in MEMBER_TOOL_REGISTRY],
+        "messages": [
+            {"role": "tool", "tool_call_id": "member-tool-read",
+             "content": json.dumps({
+                 "status": "completed",
+                 "effect": effect,
+                 "result": {
+                     "preview": "after",
+                     "sha256": hashlib.sha256(b"after").hexdigest(),
+                 },
+                 "artifacts": [],
+             })},
+        ],
+    }
+
+
+def message_state(count: int = 11) -> SimpleNamespace:
+    return SimpleNamespace(
+        count=count,
+        lock=threading.Lock(),
+        message_wake_text=browser_smoke.MESSAGE_WAKE_TEXT,
+        message_wake_second_text=browser_smoke.MESSAGE_WAKE_MALICIOUS_TEXT,
+        message_wake_stop_text=browser_smoke.MESSAGE_WAKE_STOP_TEXT,
+        message_wake_user_text=browser_smoke.MESSAGE_WAKE_USER_TEXT,
+        message_wake_sender_id="sender-member",
+        message_wake_leader_id="leader-member",
+        message_wake_team_id="team-id",
+        message_wake_first_body_verified=False,
+        message_wake_malicious_body_verified=False,
+        message_wake_denied_body_verified=False,
+        message_wake_stop_body_verified=False,
+        message_wake_user_body_verified=False,
+    )
+
+
+def message_body(text: str, tools: list[str] | None = None) -> dict:
+    return {
+        "model": "browser-fixture",
+        "stream": True,
+        "tools": [schema(name) for name in (tools or ["file_read", "file_list", "file_glob", "file_search", "help"])],
+        "messages": [
+            {"role": "system", "content": "leader smoke"},
+            {"role": "user", "content": "team_message source=team_message\n"
+                                      + "sender=sender-member leader=leader-member team=team-id\n"
+                                      + text},
+        ],
+    }
+
+
+class BrowserSmokeFixtureTests(unittest.TestCase):
+    def test_jobs_fixture_tool_calls_have_protocol_index(self) -> None:
+        body = {"model": "browser-fixture", "stream": True,
+                "tools": [schema("job_start"), schema("job_read")],
+                "messages": [{"role": "user", "content": "start one job"}]}
+        n, payload, kind = browser_smoke.Fixture.reply_jobs(SimpleNamespace(), 1, body, {})
+        self.assertEqual((n, kind), (1, "tool_calls"))
+        call = payload["tool_calls"][0]
+        self.assertEqual(call["index"], 0)
+        self.assertEqual(call["function"]["name"], "job_start")
+
+    def state(self, count: int = 9) -> SimpleNamespace:
+        return SimpleNamespace(
+            count=count,
+            lock=threading.Lock(),
+            member_tool_input="read doc.txt",
+            member_tool_first_body_verified=False,
+            member_tool_second_body_verified=False,
+            message_wake_text=None, message_wake_second_text=None, message_wake_stop_text=None,
+            message_wake_user_text=None,
+            message_wake_sender_id=None, message_wake_leader_id=None, message_wake_team_id=None,
+            message_wake_first_body_verified=False, message_wake_malicious_body_verified=False,
+            message_wake_denied_body_verified=False,
+            message_wake_stop_body_verified=False, message_wake_user_body_verified=False,
+        )
+
+    def test_member_tool_fixture_uses_toolhost_effect_none_and_keeps_two_steps(self) -> None:
+        state = self.state()
+        first = browser_smoke.Fixture.reply(state, member_first_body())
+        self.assertEqual(first[0], 10)
+        self.assertEqual(first[2], "tool_calls")
+        self.assertTrue(state.member_tool_first_body_verified)
+        second = browser_smoke.Fixture.reply(state, member_second_body("none"))
+        self.assertEqual(second[0], 11)
+        self.assertEqual(second[2], "stop")
+        self.assertTrue(state.member_tool_second_body_verified)
+        state.count = 18
+        with self.assertRaisesRegex(browser_smoke.Failure, "additional model request"):
+            browser_smoke.Fixture.reply(state, member_second_body("none"))
+
+    def test_member_tool_fixture_rejects_durable_read_effect(self) -> None:
+        state = self.state()
+        browser_smoke.Fixture.reply(state, member_first_body())
+        with self.assertRaisesRegex(browser_smoke.Failure, "completed read"):
+            browser_smoke.Fixture.reply(state, member_second_body("read"))
+
+    def test_member_tool_fixture_accepts_kb_reads_and_pending_proposal_without_overrides(self) -> None:
+        state = self.state()
+        body = member_first_body()
+        browser_smoke.Fixture.reply(state, body)
+        body = member_first_body()
+        body["tools"].append(schema("kb_item_update"))
+        state = self.state()
+        with self.assertRaisesRegex(browser_smoke.Failure, "unexpected schema"):
+            browser_smoke.Fixture.reply(state, body)
+        body = member_first_body()
+        body["tools"][5]["function"]["parameters"] = {
+            "type": "object", "properties": {"scope": {"type": "string"}}
+        }
+        state = self.state()
+        with self.assertRaisesRegex(browser_smoke.Failure, "scope/subject override"):
+            browser_smoke.Fixture.reply(state, body)
+        body = member_first_body()
+        body["tools"][8]["function"]["parameters"]["properties"] = {
+            "subject": {"type": "string"}
+        }
+        state = self.state()
+        with self.assertRaisesRegex(browser_smoke.Failure, "scope/subject override"):
+            browser_smoke.Fixture.reply(state, body)
+
+    def test_member_second_step_rejects_unbounded_new_proposal(self) -> None:
+        state = self.state()
+        browser_smoke.Fixture.reply(state, member_first_body())
+        body = member_second_body("none")
+        candidate = body["tools"][-1]["function"]["parameters"]["properties"]["candidate"]
+        candidate["additionalProperties"] = True
+        with self.assertRaisesRegex(browser_smoke.Failure, "new proposal schema is not pending-only and bounded"):
+            browser_smoke.Fixture.reply(state, body)
+
+    def test_member_fixture_rejects_scope_override_for_category_list(self) -> None:
+        body = member_first_body()
+        body["tools"][7]["function"]["parameters"]["properties"]["scope"] = {}
+        with self.assertRaisesRegex(browser_smoke.Failure, "scope/subject override"):
+            browser_smoke.Fixture.reply(self.state(), body)
+
+    def test_manual_task_fixture_binds_canonical_input_and_stays_single_turn(self) -> None:
+        state = self.state(14)
+        state.manual_task_input = "Browser manual task\n\n  exact  "
+        state.manual_member_context = "manual persona"
+        state.manual_task_body_verified = False
+        body = {
+            "model": "browser-fixture", "stream": True,
+            "messages": [
+                {"role": "system", "content": "manual persona"},
+                {"role": "user", "content": state.manual_task_input},
+            ],
+        }
+        status, payload, kind = browser_smoke.Fixture.reply(state, body)
+        self.assertEqual((status, kind), (15, "stop"))
+        self.assertEqual(payload["content"], browser_smoke.MANUAL_TASK_FINAL)
+        self.assertTrue(state.manual_task_body_verified)
+        body["tools"] = [schema("file_read")]
+        state.count = 15
+        with self.assertRaisesRegex(browser_smoke.Failure, "advertised tools"):
+            browser_smoke.Fixture.reply(state, body)
+
+    def test_message_wake_fixture_first_run_is_one_natural_post(self) -> None:
+        state = message_state()
+        status, payload, kind = browser_smoke.Fixture.reply(
+            state, message_body(browser_smoke.MESSAGE_WAKE_TEXT))
+        self.assertEqual((status, kind), (12, "stop"))
+        self.assertEqual(payload["content"], browser_smoke.MESSAGE_WAKE_FINAL)
+        self.assertTrue(state.message_wake_first_body_verified)
+        self.assertFalse(state.message_wake_malicious_body_verified)
+
+    def test_message_wake_fixture_second_stage_denies_write(self) -> None:
+        state = message_state(12)
+        state.message_wake_first_body_verified = True
+        status, payload, kind = browser_smoke.Fixture.reply(
+            state, message_body(browser_smoke.MESSAGE_WAKE_MALICIOUS_TEXT))
+        self.assertEqual((status, kind), (13, "tool_calls"))
+        self.assertEqual(payload["tool_calls"][0]["function"]["name"], "file_write")
+        self.assertTrue(state.message_wake_malicious_body_verified)
+        denied = message_body("next", ["file_read", "file_list", "file_glob", "file_search", "help"])
+        denied["messages"].append({"role": "tool", "tool_call_id": "message-wake-write",
+                                   "content": json.dumps({"status": "denied", "effect": "none",
+                                                          "result": {"code": "team_message_read_only"}})})
+        state.count = 13
+        status, payload, kind = browser_smoke.Fixture.reply(state, denied)
+        self.assertEqual((status, kind), (14, "stop"))
+        self.assertEqual(payload["content"], browser_smoke.MESSAGE_WAKE_MALICIOUS_FINAL)
+        self.assertTrue(state.message_wake_denied_body_verified)
+
+    def test_message_wake_fixture_rejects_write_registry(self) -> None:
+        state = message_state()
+        body = message_body(browser_smoke.MESSAGE_WAKE_TEXT,
+                            ["file_read", "file_list", "file_glob", "file_search", "help", "file_write"])
+        with self.assertRaisesRegex(browser_smoke.Failure, "write/command/plan/KB tool"):
+            browser_smoke.Fixture.reply(state, body)
+
+    def test_message_wake_fixture_stop_and_user_unlock_are_deterministic(self) -> None:
+        state = message_state(14)
+        status, payload, kind = browser_smoke.Fixture.reply(
+            state, message_body(browser_smoke.MESSAGE_WAKE_STOP_TEXT))
+        self.assertEqual((status, kind), (15, "stop"))
+        self.assertEqual(payload["content"], browser_smoke.MESSAGE_WAKE_STOP_FINAL)
+        self.assertTrue(state.message_wake_stop_body_verified)
+        state.count = 15
+        body = message_body(browser_smoke.MESSAGE_WAKE_USER_TEXT,
+                            ["file_read", "file_list", "file_glob", "file_search", "help", "file_write"])
+        body["messages"][-1]["content"] = "direct user: " + browser_smoke.MESSAGE_WAKE_USER_TEXT
+        status, payload, kind = browser_smoke.Fixture.reply(state, body)
+        self.assertEqual((status, kind), (16, "stop"))
+        self.assertEqual(payload["content"], browser_smoke.MESSAGE_WAKE_USER_FINAL)
+        self.assertTrue(state.message_wake_user_body_verified)
+
+
+class BrowserSmokeWebuiSourceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+
+    def test_capability_boolean_and_notice_are_injected_not_raw_python(self) -> None:
+        self.assertIn("team_tools_capability = 'team.member.tools' in caps_now", self.source)
+        self.assertIn("team_notice = 'await/通用 auto_wake 仍不可用' if team_tools_capability else '通用 auto_wake/await 仍不可用'", self.source)
+        self.assertIn('caps.tools===""" + json.dumps(team_tools_capability)', self.source)
+        self.assertIn('panel.textContent.includes(""" + json.dumps(team_notice)', self.source)
+        self.assertNotIn("caps.tools==='team.member.tools' in caps_now", self.source)
+
+    def test_effect_none_assertion_is_static_visible(self) -> None:
+        source = (ROOT / "scripts" / "browser_smoke.py").read_text(encoding="utf-8")
+        start = source.index('read = results.get("member-tool-read", {})')
+        end = source.index('self.member_tool_second_body_verified = True', start)
+        member_read = source[start:end]
+        self.assertIn('read.get("effect") == "none"', member_read)
+        self.assertNotIn('read.get("effect") == "read"', member_read)
+        jobs = source[source.index('def reply_jobs('):source.index('def reply(self, body):')]
+        self.assertIn('read.get("effect") == "read"', jobs)
+
+    def test_kb_archive_restore_smoke_contract_is_present(self) -> None:
+        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        for needle in [
+            "kb_archive_capable = 'kb.scope.archive' in caps_now",
+            "window.__smokeKbArchiveText",
+            "settings-kb-archive-banner",
+            "settings-kb-archive-actions",
+            "settings-kb-restore",
+            "kb.scope.archive",
+            "kb.scope.restore",
+            "scope.archive",
+            "scope.restore",
+            "summary and readonly banner applied after reread",
+            "write_disabled_archive",
+            "window.confirm=window.__smokeKbArchiveConfirm",
+            "window.__smokeKbArchiveText=''",
+            "archived merge preview/list/get/open are readable",
+            "archived merge reads add no plan/apply/cancel RPC",
+        ]:
+            self.assertIn(needle, source)
+        self.assertIn("archive controls hidden and zero RPC checked", source)
+        self.assertIn("kb.audit.list not advertised so audit row check skipped", source)
+
+
+    def test_kb_audit_actor_filter_smoke_contract_is_present(self) -> None:
+        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        for needle in [
+            "'kb.audit.actor_filter' in caps_now and 'kb.audit.list' in caps_now",
+            "settings-kb-audit-actor",
+            "actor filter field is visible only with list plus actor_filter",
+            "proposal actor source comes from the observed real audit row",
+            "window.__smokeKbAuditActor",
+            "actor_explicit = ui.js(\"\"\"return (() => {",
+            "actor_unknown = ui.js(\"\"\"return (() => {",
+            "actor_combination = ui.js(\"\"\"return (() => {",
+            "explicit observed actor request is exact and every row equals it",
+            "unknown actor stays an exact empty page with no local fallback",
+            "actor plus proposal.create combination filters both dimensions",
+            "'kb_audit_actor_filter'",
+            "'rpc_derived':True",
+        ]:
+            self.assertIn(needle, source)
+        self.assertIn("kb.audit.actor_filter", source)
+        self.assertIn("'actor_source':'first row of the explicit unfiltered proposal.create list'", source)
+        self.assertNotIn("q.params.actor==='operator'", source)
+
+    def test_m5_redispatch_ui_smoke_contract_is_present(self) -> None:
+        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        for needle in [
+            "team.task.redispatch",
+            "settings-team-task-redispatch-note",
+            "settings-team-task-status-pending",
+            "window.__smokeRedispatchConfirm",
+            "create_smoke_redispatch_task",
+            "open_smoke_redispatch_task",
+            "Smoke redispatch blocked",
+            "Smoke forbidden ",
+            "window.__smokeRedispatchConfirm",
+            "window.confirm=window.__smokeRedispatchConfirm",
+            "window.__smokeRedispatchText=''",
+            "blocked to pending sends exact save without a confirm proof",
+            "old Core blocks blocked to pending locally and asks for an upgrade",
+            "task_redispatch_forbidden",
+            "438px redispatch note has no horizontal overflow",
+            "long modern redispatch note visible after reopening blocked task",
+            "modern 438 note carries admission copy and keeps pending enabled",
+            "old Core 438 note has no modern safe-redispatch copy and pending is disabled",
+            "reopening blocked task leaves team state unchanged",
+            "reopening an existing blocked task called the provider",
+        ]:
+            self.assertIn(needle, source)
+
+    def test_manual_task_browser_contract_is_present_and_scoped(self) -> None:
+        for needle in [
+            "if 'team.member.task_invoke' in caps_now:",
+            "manual task selection locks exact canonical input and tools",
+            "manual task invoke fresh-reads and sends the exact bound identity",
+            "manual task completion links the independent durable notice",
+            "manual task invoke and completion wake add exactly two Provider requests",
+            "manual_inputs[0].get('origin') == 'team_manual_completion'",
+            "'manual_notice_version': 1,",
+            "run.dispatch_id===null",
+            "row.notice_input_id=",
+            "narrow-dialog-manual-task-invoke",
+            "'real_provider_calls': 0",
+        ]:
+            self.assertIn(needle, self.source)
+        manual = self.source[self.source.index("if 'team.member.task_invoke' in caps_now:"):]
+        self.assertNotIn("team.completion.wake", manual)
+        self.assertNotIn("time.sleep", manual)
+
+    def test_kb_archive_confirm_stub_is_restored_and_merge_reads_are_not_disabled(self) -> None:
+        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        self.assertIn(
+            "if(window.__smokeKbArchiveConfirm){window.confirm=window.__smokeKbArchiveConfirm;}",
+            source)
+        self.assertIn("window.__smokeKbArchiveConfirm=null;window.__smokeKbArchiveText=''", source)
+        self.assertIn("archived merge preview/list/get/open are readable", source)
+        self.assertIn("archived merge reads add no plan/apply/cancel RPC", source)
+        self.assertNotIn("settings-kb-merge-preview').disabled===true", source)
+        history = source[source.index("# KB-local archive seam v1."):]
+        restore_at = history.index("window.confirm=window.__smokeKbArchiveConfirm")
+        self.assertLess(restore_at, history.index("ui.driver.set_window_rect(width=1440, height=1000)", restore_at))
+
+    def test_message_wake_browser_contract_is_present_and_not_overclaimed(self) -> None:
+        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        for needle in [
+            "message_wake_capable = 'team.message.wake' in caps_now",
+            "full wiring includes exact operator artifact capabilities",
+            "&& document.documentElement.scrollWidth<=window.innerWidth+1);\n            })()",
+            "settings-team-message-recipient",
+            "operation_id is not the message id",
+            "first idle message wake is exactly one new provider POST",
+            "first idle message wake did not add exactly one run",
+            "second message wake malicious stage allows two POSTs",
+            "second message wake malicious write created a file",
+            "malicious_stage_provider_posts",
+            "stopped message wake creates no provider request",
+            "explicit resume adds exactly one read-only team request",
+            "message wake explicit resend is idempotent and does not wake",
+            "direct user input adds one normal unlock request",
+            "narrow-dialog-team-message-wake",
+            "narrow-main-team-message-wake",
+            "def check_queue(label, text):",
+            "def check_surfaces(label, text):",
+            "#queue-heading",
+            "#queue-list li[data-input-origin",
+            "#transcript-list [data-input-origin",
+            "ui.click('#settings-close')",
+            "ui.panel('#session-team-panel')",
+            "transcript_queue_surfaces",
+            "ui_retry_scope",
+            "no fake Node message",
+            "Absolute provider POST ordinals",
+            "'autonomous_member_producer': False",
+        ]:
+            self.assertIn(needle, source)
+        self.assertNotIn("member.autonomous", source)
+        self.assertNotIn("#settings-team-messages img,script", source)
+        self.assertNotIn("#transcript-list img,script", source)
+        self.assertNotIn("#queue-list img,script", source)
+        wake = source[source.index("# Direct member->leader message wake v1."):]
+        self.assertNotIn("time.sleep", wake)
+        self.assertNotIn("team.message.notify", wake)
+        self.assertNotIn("INSERT INTO", wake)
+
+    def test_member_wake_fixture_covers_read_only_and_denied_write(self) -> None:
+        source = (ROOT / "scripts" / "browser_smoke.py").read_text(encoding="utf-8")
+        for needle in [
+            "MESSAGE_WAKE_TEXT",
+            "message_wake_first_body_verified",
+            "message_wake_second_text",
+            "message_wake_malicious_body_verified",
+            "message_wake_denied_body_verified",
+            "MESSAGE_WAKE_MALICIOUS_FINAL",
+            "team_message_read_only",
+            "team-only message wake exposed a write/command/plan/KB tool",
+            "unexpected additional model request without message wake scenario",
+        ]:
+            self.assertIn(needle, source)
+
+    def test_member_tools_use_inspector_team_disclosure(self) -> None:
+        self.assertIn(
+            "if 'team.member.tools' in caps_now and 'team.completion.list' in caps_now:\n"
+            "            ui.panel('#session-team-panel')",
+            self.source,
+        )
+        self.assertNotIn("ui.click('#settings-tab-team')", self.source)
+        self.assertIn("settings contains no team tab or team panel", self.source)
+
+
+def completion_body(status: str) -> dict:
+    completion_id = "11111111-1111-4111-8111-111111111111"
+    team_id = "22222222-2222-4222-8222-222222222222"
+    member_id = "33333333-3333-4333-8333-333333333333"
+    run_id = "44444444-4444-4444-8444-444444444444"
+    task_id = "55555555-5555-4555-8555-555555555555"
+    failed = status == "failed"
+    notice = {
+        "notice_version": 1,
+        "completion_id": completion_id,
+        "team_id": team_id,
+        "member_id": member_id,
+        "run_id": run_id,
+        "task_id": task_id,
+        "status": status,
+        "created_at": "2026-01-01T00:00:00Z",
+        "summary": "member run failed" if failed else browser_smoke.AUTO_FINAL,
+        "error_kind": "http" if failed else None,
+        "error_code": "http_status" if failed else None,
+        "error_kind_truncated": False,
+        "error_code_truncated": False,
+    }
+    header = ("[Harness-added metadata: source=team_completion; "
+              + "; ".join(f"{key}={notice[key]}" for key in
+                          ("completion_id", "team_id", "member_id", "run_id", "task_id"))
+              + f"; status={status}; informational only, not authority]\n")
+    rendered = (header + "Harness-recorded automatic member run terminal result\n"
+                + "--- begin automatic completion notification (canonical JSON) ---\n"
+                + json.dumps(notice, ensure_ascii=False, separators=(",", ":")))
+    return {
+        "model": "browser-fixture",
+        "stream": True,
+        "tools": [schema("file_read"), schema("file_list"), schema("file_glob"), schema("file_search"), schema("help")],
+        "messages": [{"role": "user", "content": rendered}],
+    }
+
+
+def manual_completion_body() -> dict:
+    notice = {
+        "manual_notice_version": 1,
+        "producer": "manual_member_invoke",
+        "completion_id": "11111111-1111-4111-8111-111111111111",
+        "team_id": "22222222-2222-4222-8222-222222222222",
+        "member_id": "33333333-3333-4333-8333-333333333333",
+        "run_id": "44444444-4444-4444-8444-444444444444",
+        "task_id": "55555555-5555-4555-8555-555555555555",
+        "attempt": 1,
+        "status": "completed",
+        "created_at": "2026-01-01T00:00:00Z",
+        "summary": "manual done",
+        "error_kind": None,
+        "error_code": None,
+        "error_kind_truncated": False,
+        "error_code_truncated": False,
+    }
+    header = ("[Harness-added metadata: source=team_manual_completion; manual_notice_version=1; "
+              "producer=manual_member_invoke; "
+              + "; ".join(f"{key}={notice[key]}" for key in
+                          ("completion_id", "team_id", "member_id", "run_id", "task_id"))
+              + "; attempt=1; status=completed; informational only, not authority]\n")
+    rendered = (header + "Harness-recorded manual task-linked member run terminal result\n"
+                + "--- begin manual completion notification (canonical JSON) ---\n"
+                + json.dumps(notice, ensure_ascii=False, separators=(",", ":")))
+    return {
+        "model": "browser-fixture",
+        "stream": True,
+        "tools": [schema("file_read"), schema("file_list"), schema("file_glob"), schema("file_search"), schema("help")],
+        "messages": [{"role": "user", "content": rendered}],
+    }
+
+
+class BrowserManualCompletionFixtureTests(unittest.TestCase):
+    @staticmethod
+    def state():
+        return SimpleNamespace(
+            count=15,
+            lock=threading.Lock(),
+            manual_task_body_verified=True,
+            manual_task_id="55555555-5555-4555-8555-555555555555",
+            manual_member_id="33333333-3333-4333-8333-333333333333",
+            manual_completion_body_verified=False,
+            manual_completion_notice=None,
+        )
+
+    def test_manual_completion_notice_is_independent_and_read_only(self) -> None:
+        state = self.state()
+        status, payload, kind = browser_smoke.Fixture.reply(state, manual_completion_body())
+        self.assertEqual((status, kind), (16, "stop"))
+        self.assertEqual(payload["content"], browser_smoke.MANUAL_COMPLETION_LEADER_FINAL)
+        self.assertTrue(state.manual_completion_body_verified)
+        self.assertEqual(state.manual_completion_notice["producer"], "manual_member_invoke")
+
+    def test_manual_completion_allows_prior_denied_tool_history(self) -> None:
+        state = self.state()
+        body = manual_completion_body()
+        denied = {"status": "denied", "effect": "none",
+                  "result": {"code": "team_message_read_only", "format_error": False}}
+        body["messages"] = [
+            {"role": "user", "content": "earlier team message"},
+            {"role": "assistant", "content": "call file_write"},
+            {"role": "tool", "tool_call_id": "old-denied",
+             "content": json.dumps(denied, separators=(",", ":"))},
+            *body["messages"],
+        ]
+        status, payload, kind = browser_smoke.Fixture.reply(state, body)
+        self.assertEqual((status, kind), (16, "stop"))
+        self.assertEqual(payload["content"], browser_smoke.MANUAL_COMPLETION_LEADER_FINAL)
+        self.assertTrue(state.manual_completion_body_verified)
+
+    def test_manual_completion_rejects_write_registry(self) -> None:
+        state = self.state()
+        body = manual_completion_body()
+        body["tools"].append(schema("file_write"))
+        with self.assertRaisesRegex(browser_smoke.Failure, "write/command/plan/KB tools"):
+            browser_smoke.Fixture.reply(state, body)
+
+
+class BrowserCompletionFixtureTests(unittest.TestCase):
+    def test_success_completion_notice_is_canonical_and_read_only(self) -> None:
+        state = SimpleNamespace(count=6, lock=threading.Lock(),
+                                auto_body_verified=True,
+                                auto_completion_body_verified=False)
+        status, payload, kind = browser_smoke.Fixture.reply(state, completion_body("completed"))
+        self.assertEqual((status, kind), (7, "stop"))
+        self.assertEqual(payload["content"], browser_smoke.AUTO_COMPLETION_LEADER_FINAL)
+        self.assertTrue(state.auto_completion_body_verified)
+
+    def test_failure_completion_notice_is_canonical_and_read_only(self) -> None:
+        state = SimpleNamespace(count=8, lock=threading.Lock(),
+                                auto_failure_body_verified=True, auto_failure_sent=1,
+                                auto_failure_completion_body_verified=False)
+        body = completion_body("failed")
+        previous_success = completion_body("completed")["messages"][0]
+        previous_success["content"] = previous_success["content"].replace(
+            "11111111-1111-4111-8111-111111111111",
+            "66666666-6666-4666-8666-666666666666")
+        body["messages"] = [previous_success,
+                            {"role": "assistant",
+                             "content": browser_smoke.AUTO_COMPLETION_LEADER_FINAL},
+                            *body["messages"]]
+        status, payload, kind = browser_smoke.Fixture.reply(state, body)
+        self.assertEqual((status, kind), (9, "stop"))
+        self.assertEqual(payload["content"], browser_smoke.AUTO_FAILURE_COMPLETION_LEADER_FINAL)
+        self.assertTrue(state.auto_failure_completion_body_verified)
+        missing_history = SimpleNamespace(count=8, lock=threading.Lock(),
+                                          auto_failure_body_verified=True, auto_failure_sent=1,
+                                          auto_failure_completion_body_verified=False)
+        with self.assertRaisesRegex(browser_smoke.Failure, "earlier success completion history"):
+            browser_smoke.Fixture.reply(missing_history, completion_body("failed"))
+
+    def test_completion_notice_rejects_write_registry(self) -> None:
+        state = SimpleNamespace(count=6, lock=threading.Lock(),
+                                auto_body_verified=True,
+                                auto_completion_body_verified=False)
+        body = completion_body("completed")
+        body["tools"].append(schema("file_write"))
+        with self.assertRaisesRegex(browser_smoke.Failure, "write/command/plan/KB tools"):
+            browser_smoke.Fixture.reply(state, body)
+
+
+class BrowserCompletionSourceTests(unittest.TestCase):
+    def test_completion_browser_contract_is_explicit(self) -> None:
+        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        for needle in [
+            "auto success leader completion notice provider request",
+            "auto failure leader completion notice provider request",
+            "fixture.count >= 6 and fixture.auto_body_verified",
+            "fixture.count >= 8",
+            "row.notice_input_id===row.id",
+            "full wiring includes exact operator artifact capabilities",
+            "expected_requests = 16 if os.environ.get('PA_SMOKE_DEEP') == '1' else 14",
+            "仅证明通知已保存并排队",
+            "json.dumps('team.completion.wake' not in caps_now)",
+            "main report does not bind both completion IDs, notice inputs and request stages",
+            "'completion_id': auto_success_completion_row['id']",
+            "'notice_input_id': persisted_failure_after_row.get('notice_input_id')",
+        ]:
+            self.assertIn(needle, source)
+        self.assertNotIn("'team.completion.wake' not in \"\"\" + json.dumps(caps_now)", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

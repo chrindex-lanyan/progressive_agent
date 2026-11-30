@@ -1,0 +1,763 @@
+const BASH_VIEW_BOUNDARY: &str = "bubblewrap_read_only_workspace_view";
+const BASH_VIEW_REASON: &str = "os_sandboxed_read_only_workspace_command";
+const BASH_WORKSPACE_BOUNDARY: &str = "bubblewrap_writable_bash_workspace";
+const BASH_CWD_BOUNDARY: &str = "bubblewrap_writable_bash_cwd_only";
+
+fn bash_view_host(root: &Path, probe: Option<bool>) -> ToolHost {
+    let mut settings = ToolSettings::default();
+    for (name, program, env_allowlist) in [
+        (
+            "trusted-shell",
+            PathBuf::from("/usr/bin/bash"),
+            vec!["PATH".into()],
+        ),
+        ("other-shell", PathBuf::from("/usr/bin/sh"), vec![]),
+        ("make", PathBuf::from("/usr/bin/make"), vec![]),
+        ("printf", PathBuf::from("/usr/bin/printf"), vec![]),
+    ] {
+        settings.executors.insert(
+            name.into(),
+            ExecutorSpec {
+                program,
+                env_allowlist,
+            },
+        );
+    }
+    let mut host = ToolHost::new(root, settings).unwrap();
+    Arc::get_mut(&mut host.inner).unwrap().sandbox_probe_ready = probe;
+    host
+}
+
+fn bash_view_item(flag: &str, source: &str, cwd: &str) -> Value {
+    json!({"executor":"trusted-shell", "args":[flag,source], "cwd":cwd})
+}
+
+#[test]
+fn bash_view_exact_shape_and_local_explicit_modes() {
+    let root = tempfile::tempdir().unwrap();
+    let mut host = bash_view_host(root.path(), Some(true));
+    for (tool, mode, flag, reason, boundary) in [
+        (
+            "command.execute",
+            PermissionMode::ReadOnly,
+            "-c",
+            BASH_VIEW_REASON,
+            BASH_VIEW_BOUNDARY,
+        ),
+        (
+            "job.start",
+            PermissionMode::WorkspaceWrite,
+            "-lc",
+            "os_sandboxed_workspace_command",
+            BASH_WORKSPACE_BOUNDARY,
+        ),
+    ] {
+        // The sensitive/path/network tokens are only literal Bash data here.
+        let item = bash_view_item(flag, "printf '%s' '.git curl' | wc -c", ".");
+        let plan = permission_prepare(&host, tool, mode, json!([item])).unwrap();
+        assert_eq!(plan.risk, Risk::Ask);
+        assert_eq!(plan.workspace_command_rule_reason(), Some(reason));
+        assert_eq!(plan.risk_reasons, [reason]);
+        assert_eq!(
+            host.approval_command_execution_boundaries(&plan).unwrap(),
+            [boundary]
+        );
+    }
+
+    for item in [
+        json!({"executor":"trusted-shell", "args":["-cl","printf fixture"]}),
+        json!({"executor":"trusted-shell", "args":["-c","printf fixture","extra"]}),
+        json!({"executor":"trusted-shell", "args":["-c"]}),
+        json!({"executor":"other-shell", "args":["-c","printf fixture | wc -c"]}),
+    ] {
+        let batch = json!([item]);
+        let plan = permission_prepare(
+            &host,
+            "command.execute",
+            PermissionMode::WorkspaceWrite,
+            batch.clone(),
+        )
+        .unwrap();
+        assert_eq!(plan.risk, Risk::Manual, "{batch}");
+        assert_eq!(single_command_scope(&plan), None, "{batch}");
+        assert_eq!(
+            permission_prepare(&host, "command.execute", PermissionMode::ReadOnly, batch)
+                .unwrap_err()
+                .code,
+            "read_only_command_requires_verified_sandbox"
+        );
+    }
+    let mut unapproved_env = bash_view_item("-c", "printf fixture", ".");
+    unapproved_env["env"] = json!({"PATH":"/usr/local/bin"});
+    assert_eq!(
+        permission_prepare(
+            &host,
+            "command.execute",
+            PermissionMode::WorkspaceWrite,
+            json!([unapproved_env])
+        )
+        .unwrap_err()
+        .code,
+        "environment_denied"
+    );
+
+    let batch = json!([bash_view_item("-c", "printf fixture | wc -c", ".")]);
+    let legacy = mode_less_prepare(&host, batch.clone());
+    let danger = permission_prepare(
+        &host,
+        "command.execute",
+        PermissionMode::DangerFullAccess,
+        batch.clone(),
+    )
+    .unwrap();
+    for plan in [legacy, danger] {
+        assert_eq!(plan.risk, Risk::Manual);
+        assert_eq!(single_command_scope(&plan), None);
+        assert_eq!(plan.workspace_command_rule_reason(), None);
+    }
+
+    // A variable can be allowed by the host's normal executor policy yet
+    // still exclude a command from the narrower Bash view.
+    Arc::get_mut(&mut host.inner)
+        .unwrap()
+        .settings
+        .executors
+        .get_mut("trusted-shell")
+        .unwrap()
+        .env_allowlist
+        .push("PA_FIXTURE".into());
+    let mut item = bash_view_item("-c", "printf fixture", ".");
+    item["env"] = json!({"PA_FIXTURE":"marker"});
+    let plan = permission_prepare(
+        &host,
+        "command.execute",
+        PermissionMode::WorkspaceWrite,
+        json!([item]),
+    )
+    .unwrap();
+    assert_eq!(plan.risk, Risk::Manual);
+    assert_eq!(single_command_scope(&plan), None);
+
+    let root = tempfile::tempdir().unwrap();
+    let attached = host
+        .attached_root(root.path(), crate::workspace_roots::RootScope::ReadExecute)
+        .unwrap();
+    let plan = mode_less_prepare(&attached, batch);
+    assert_eq!(plan.risk, Risk::Manual);
+    assert_eq!(single_command_scope(&plan), None);
+}
+
+#[test]
+fn bash_view_batch_preserves_per_item_bounds_and_fails_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let host = bash_view_host(root.path(), Some(true));
+    let bash = bash_view_item("-c", "printf fixture", ".");
+    let two_writable = permission_prepare(
+        &host,
+        "job.start",
+        PermissionMode::WorkspaceWrite,
+        json!([bash, bash_view_item("-lc", "printf second", ".")]),
+    )
+    .unwrap();
+    assert_eq!(
+        two_writable.workspace_command_rule_reason(),
+        Some("os_sandboxed_workspace_command")
+    );
+    let mixed = json!([bash, {"executor":"make", "args":["all"]}]);
+    let plan = permission_prepare(
+        &host,
+        "command.execute",
+        PermissionMode::ReadOnly,
+        mixed.clone(),
+    )
+    .unwrap();
+    assert_eq!(plan.risk, Risk::Manual);
+    assert_eq!(plan.workspace_command_rule_reason(), None);
+    assert_eq!(
+        host.approval_command_execution_boundaries(&plan).unwrap(),
+        [BASH_VIEW_BOUNDARY, "bubblewrap_writable_workspace"]
+    );
+
+    let unavailable = bash_view_host(root.path(), Some(false));
+    for (mode, batch) in [
+        (PermissionMode::ReadOnly, mixed),
+        (PermissionMode::WorkspaceWrite, json!([bash])),
+    ] {
+        assert_eq!(
+            permission_prepare(&unavailable, "command.execute", mode, batch)
+                .unwrap_err()
+                .code,
+            "workspace_sandbox_unavailable"
+        );
+    }
+    let omitted = root.path().join("component");
+    std::fs::create_dir(&omitted).unwrap();
+    std::fs::write(omitted.join(".env"), "synthetic fixture").unwrap();
+    // A different cwd in the same batch must not reuse an earlier root verdict.
+    let batch = json!([
+        bash,
+        bash_view_item("-c", "printf not-started", "component")
+    ]);
+    assert_eq!(
+        permission_prepare(&host, "command.execute", PermissionMode::ReadOnly, batch)
+            .unwrap_err()
+            .code,
+        "workspace_sandbox_view_cwd_unavailable"
+    );
+}
+
+fn bash_view_git(root: &Path, args: &[&str]) {
+    let result = std::process::Command::new("/usr/bin/git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[tokio::test]
+async fn bash_view_live_git_checkout_and_linked_worktree() {
+    if !available() || !crate::sandbox_launch_fds::bwrap_advertises_read_only_fd_mounts() {
+        eprintln!("Bubblewrap runtime or --ro-bind-fd unavailable: skipping live Bash view");
+        return;
+    }
+    use std::os::unix::{fs::symlink, net::UnixListener};
+    let checkout = tempfile::tempdir().unwrap();
+    bash_view_git(checkout.path(), &["init", "--quiet"]);
+    std::fs::create_dir(checkout.path().join("src")).unwrap();
+    std::fs::write(checkout.path().join("src/source.txt"), "source fixture\n").unwrap();
+    bash_view_git(checkout.path(), &["add", "src/source.txt"]);
+    bash_view_git(
+        checkout.path(),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "fixture",
+        ],
+    );
+    let linked = tempfile::tempdir().unwrap();
+    let linked_root = linked.path().join("worktree");
+    bash_view_git(
+        checkout.path(),
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            linked_root.to_str().unwrap(),
+        ],
+    );
+    assert!(checkout.path().join(".git").is_dir());
+    assert!(linked_root.join(".git").is_file());
+
+    for root in [checkout.path(), linked_root.as_path()] {
+        let mut host = bash_view_host(root, None);
+        std::fs::write(root.join("seed.txt"), "public fixture\n").unwrap();
+        std::fs::write(root.join(".env"), "synthetic fixture").unwrap();
+        std::fs::create_dir_all(root.join("settings/private")).unwrap();
+        std::fs::write(root.join("settings/public.txt"), "synthetic fixture").unwrap();
+        host.protect(&root.join("settings/private")).unwrap();
+        symlink("src", root.join("alias")).unwrap();
+        symlink("source.txt", root.join("src/reference.txt")).unwrap();
+        std::fs::create_dir(root.join("linked-entry")).unwrap();
+        std::fs::write(root.join("linked-entry/original"), "synthetic fixture").unwrap();
+        std::fs::hard_link(
+            root.join("linked-entry/original"),
+            root.join("linked-entry/second"),
+        )
+        .unwrap();
+        let _socket = UnixListener::bind(root.join("special.sock")).unwrap();
+        std::fs::create_dir(root.join("nested-sensitive")).unwrap();
+        std::fs::write(root.join("nested-sensitive/.env"), "synthetic fixture").unwrap();
+
+        let root_item = bash_view_item(
+            "-lc",
+            r#"
+set -euo pipefail
+[[ "$PWD" == /workspace && "$PATH" == /usr/bin:/bin ]]
+[[ -f seed.txt && -L src/reference.txt ]]
+cmp src/source.txt src/reference.txt
+for entry in .git .env settings alias linked-entry special.sock nested-sensitive; do
+    [[ ! -e "$entry" && ! -L "$entry" ]]
+done
+if (printf denied > root-write.txt); then exit 21; fi
+if (printf denied > src/new.txt); then exit 22; fi
+if (printf denied > src/source.txt); then exit 23; fi
+printf '%s\n' 'temporary file' > /tmp/bash-view-fixture
+cat /tmp/bash-view-fixture
+cat src/source.txt | grep -Fx 'source fixture'
+"#,
+            ".",
+        );
+        let child_item = bash_view_item(
+            "-c",
+            r#"[[ "$PWD" == /workspace/src && ! -e /tmp/bash-view-fixture ]] && cat source.txt"#,
+            "src",
+        );
+        let plan = permission_prepare(
+            &host,
+            "command.execute",
+            PermissionMode::ReadOnly,
+            json!([root_item, child_item]),
+        )
+        .unwrap();
+        assert_eq!(plan.workspace_command_rule_reason(), Some(BASH_VIEW_REASON));
+        let outcome = host
+            .execute(plan, CancellationToken::new(), Box::new(|| Ok(())))
+            .await;
+        assert_eq!(
+            outcome.result["business_success"], true,
+            "{}",
+            outcome.result
+        );
+        let scripts = outcome.result["scripts"].as_array().unwrap();
+        assert_eq!(scripts.len(), 2);
+        for script in scripts {
+            assert_eq!(script["execution_boundary"], BASH_VIEW_BOUNDARY);
+            assert_eq!(script["exit_code"], 0);
+        }
+        assert_eq!(
+            scripts[0]["stdout"]["preview"],
+            "temporary file\nsource fixture\n"
+        );
+        assert_eq!(scripts[1]["stdout"]["preview"], "source fixture\n");
+        let stderr = scripts[0]["stderr"]["preview"].as_str().unwrap();
+        assert_eq!(
+            stderr.matches("Read-only file system").count(),
+            3,
+            "{stderr}"
+        );
+        assert!(!root.join("root-write.txt").exists());
+        assert!(!root.join("src/new.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/source.txt")).unwrap(),
+            "source fixture\n"
+        );
+
+        let plan = permission_prepare(
+            &host,
+            "command.execute",
+            PermissionMode::ReadOnly,
+            json!([bash_view_item("-c", "printf not-started", "src")]),
+        )
+        .unwrap();
+        std::fs::write(root.join("src/.env"), "synthetic fixture").unwrap();
+        let outcome = host
+            .execute(
+                plan,
+                CancellationToken::new(),
+                Box::new(|| panic!("invalidated view must not admit the command")),
+            )
+            .await;
+        assert_eq!(outcome.effect, "none");
+        assert_eq!(
+            outcome.result["code"], "workspace_sandbox_view_cwd_unavailable",
+            "{}",
+            outcome.result
+        );
+        assert_eq!(outcome.result["not_started"][0]["status"], "not_started");
+    }
+}
+
+#[tokio::test]
+async fn bash_03_view_jobs_preserve_collector_failures_and_signal_ambiguity() {
+    if !available() || !crate::sandbox_launch_fds::bwrap_advertises_read_only_fd_mounts() {
+        eprintln!("Bubblewrap runtime or --ro-bind-fd unavailable: skipping Bash view job test");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let host = bash_view_host(root.path(), None);
+    for (command, expected_code, expected_status, expected_effect) in [
+        ("printf started; exit 7", None, "completed", "confirmed"),
+        (
+            "printf started; exit 7",
+            Some("output_persistence_failed"),
+            "unknown",
+            "unknown",
+        ),
+        (
+            "printf started; sleep 4",
+            Some("cancelled"),
+            "cancelled",
+            "unknown",
+        ),
+        (
+            "printf started; kill -TERM \"$$\"",
+            Some("workspace_sandbox_exit_status_ambiguous"),
+            "unknown",
+            "unknown",
+        ),
+    ] {
+        let plan = permission_prepare(
+            &host,
+            "job.start",
+            PermissionMode::WorkspaceWrite,
+            json!([bash_view_item("-c", command, ".")]),
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let captured = observed.clone();
+        let callback_cancel = cancel.clone();
+        let outcome = host
+            .execute_background(
+                plan,
+                cancel,
+                Box::new(|| Ok(())),
+                Arc::new(AtomicBool::new(false)),
+                Box::new(move |stdout, chunk| {
+                    assert!(stdout, "unexpected diagnostic: {chunk:?}");
+                    let mut bytes = captured.lock().unwrap();
+                    bytes.extend_from_slice(chunk);
+                    if bytes.as_slice() == b"started" {
+                        match expected_code {
+                            Some("output_persistence_failed") => {
+                                return Err(err("output_persistence_failed"));
+                            }
+                            Some("cancelled") => callback_cancel.cancel(),
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                }),
+            )
+            .await;
+        assert_eq!(outcome.status, expected_status, "{}", outcome.result);
+        assert_eq!(outcome.effect, expected_effect, "{}", outcome.result);
+        assert_eq!(outcome.result["code"], json!(expected_code));
+        assert_eq!(outcome.result["business_success"], false);
+        assert_eq!(observed.lock().unwrap().as_slice(), b"started");
+        assert_eq!(outcome.result["scripts"][0]["reaped"], true);
+        assert_eq!(
+            outcome.result["scripts"][0]["execution_boundary"],
+            BASH_WORKSPACE_BOUNDARY
+        );
+        if expected_code.is_none() {
+            assert_eq!(outcome.result["scripts"][0]["exit_code"], 7);
+            assert_eq!(outcome.result["output_complete"], true);
+        }
+    }
+}
+
+#[test]
+fn bash_writable_preflights_keep_git_builds_and_private_paths_separate() {
+    let root = tempfile::tempdir().unwrap();
+    let mut host = bash_view_host(root.path(), Some(true));
+    std::fs::create_dir(root.path().join(".git")).unwrap();
+    std::fs::create_dir(root.path().join("src")).unwrap();
+    let bash = bash_view_item("-c", "printf fixture > example.txt", ".");
+    let build = json!({"executor":"make","args":["all"]});
+    for (batch, boundaries) in [
+        (
+            json!([bash, build]),
+            [BASH_WORKSPACE_BOUNDARY, "host_no_os_sandbox"],
+        ),
+        (
+            json!([build, bash]),
+            ["host_no_os_sandbox", BASH_WORKSPACE_BOUNDARY],
+        ),
+    ] {
+        let plan = permission_prepare(
+            &host,
+            "command.execute",
+            PermissionMode::WorkspaceWrite,
+            batch,
+        )
+        .unwrap();
+        assert_eq!(plan.risk, Risk::Manual); // The unchanged build needs human approval.
+        assert_eq!(
+            host.approval_command_execution_boundaries(&plan).unwrap(),
+            boundaries
+        );
+    }
+    // A nested repository is not a writable Bash checkout root. Native
+    // executors still use their existing explicitly human-only route.
+    std::fs::create_dir_all(root.path().join("module/.git")).unwrap();
+    let denied = permission_prepare(
+        &host,
+        "command.execute",
+        PermissionMode::WorkspaceWrite,
+        json!([bash_view_item("-c", "printf child", "src"), bash]),
+    )
+    .unwrap_err();
+    assert_eq!(
+        denied.code,
+        "workspace_sandbox_bash_git_metadata_unsupported"
+    );
+    assert_eq!(denied.rejection_result()["preflight"]["ordinal"], 1);
+    let narrower = permission_prepare(
+        &host,
+        "job.start",
+        PermissionMode::WorkspaceWrite,
+        json!([bash_view_item("-c", "printf child", "src")]),
+    )
+    .unwrap();
+    assert_eq!(
+        host.approval_command_execution_boundaries(&narrower)
+            .unwrap(),
+        [BASH_CWD_BOUNDARY]
+    );
+    let native = permission_prepare(
+        &host,
+        "command.execute",
+        PermissionMode::WorkspaceWrite,
+        json!([build]),
+    )
+    .unwrap();
+    assert_eq!(native.risk, Risk::Manual);
+    assert!(
+        native
+            .risk_reasons
+            .iter()
+            .any(|value| value == "workspace_sandbox_git_metadata_requires_approval")
+    );
+
+    let private = root.path().join(".git/private");
+    std::fs::write(&private, "protected synthetic data").unwrap();
+    host.protect(&private).unwrap();
+    assert_eq!(
+        permission_prepare(
+            &host,
+            "command.execute",
+            PermissionMode::WorkspaceWrite,
+            json!([bash])
+        )
+        .unwrap_err()
+        .code,
+        "workspace_sandbox_protected_workspace_overlap"
+    );
+    let narrower = permission_prepare(
+        &host,
+        "job.start",
+        PermissionMode::WorkspaceWrite,
+        json!([bash_view_item("-c", "printf fixture", "src")]),
+    )
+    .unwrap();
+    assert_eq!(
+        narrower.workspace_command_rule_reason(),
+        Some("os_sandboxed_working_directory_command")
+    );
+    assert_eq!(
+        host.approval_command_execution_boundaries(&narrower)
+            .unwrap(),
+        [BASH_CWD_BOUNDARY]
+    );
+}
+
+#[test]
+fn bash_workspace_root_scan_budget_does_not_rule_out_a_verified_explicit_cwd() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("src")).unwrap();
+    let host = bash_view_host(root.path(), Some(true));
+    let cancel = CancellationToken::new();
+    let cwd = host.inner.directory("src").unwrap();
+    let verify = |code, cwd: &DirectoryTarget, deadline| {
+        let mut preflight = BatchPreflight {
+            bash_workspace: Some(Err(err(code))),
+            ..Default::default()
+        };
+        preflight.verify(
+            &host.inner,
+            Scope::BashWorkspace,
+            cwd,
+            false,
+            &cancel,
+            deadline,
+        )
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    assert_eq!(
+        verify("workspace_sandbox_scan_timeout", &cwd, deadline).unwrap(),
+        Scope::BashWorkingDirectory
+    );
+    let root = host.inner.directory(".").unwrap();
+    assert_eq!(
+        verify("workspace_sandbox_scan_timeout", &root, deadline)
+            .unwrap_err()
+            .code,
+        "workspace_sandbox_scan_timeout"
+    );
+    assert_eq!(
+        verify(
+            "workspace_sandbox_scan_timeout",
+            &cwd,
+            std::time::Instant::now()
+        )
+        .unwrap_err()
+        .code,
+        "timeout"
+    );
+    assert_eq!(
+        verify("cancelled", &cwd, deadline).unwrap_err().code,
+        "cancelled"
+    );
+}
+
+#[tokio::test]
+async fn bash_writable_live_git_workspace_and_narrow_cwd() {
+    if !available() {
+        eprintln!("Bubblewrap runtime unavailable: skipping live workspace-write Bash");
+        return;
+    }
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    bash_view_git(root, &["init", "--quiet"]);
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("before.txt"), "old fixture").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_marker = outside.path().join("sentinel");
+    std::fs::write(&outside_marker, "outside fixture").unwrap();
+    std::os::unix::fs::symlink(&outside_marker, root.join("external-link")).unwrap();
+    let mut host = bash_view_host(root, None);
+    let plan = permission_prepare(
+        &host,
+        "command.execute",
+        PermissionMode::WorkspaceWrite,
+        json!([bash_view_item(
+            "-lc",
+            r#"
+set -euo pipefail
+[[ "$PWD" == /workspace && -d .git && ! -e external-link ]]
+printf 'new fixture' > created.txt
+mv created.txt renamed.txt
+rm before.txt
+"#,
+            "."
+        )]),
+    )
+    .unwrap();
+    let outcome = host
+        .execute(plan, CancellationToken::new(), Box::new(|| Ok(())))
+        .await;
+    assert_eq!(
+        outcome.result["business_success"], true,
+        "{}",
+        outcome.result
+    );
+    assert_eq!(
+        outcome.result["scripts"][0]["execution_boundary"],
+        BASH_WORKSPACE_BOUNDARY
+    );
+    assert!(!root.join("before.txt").exists());
+    assert!(!root.join("created.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("renamed.txt")).unwrap(),
+        "new fixture"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside_marker).unwrap(),
+        "outside fixture"
+    );
+
+    let scheduled_before_protection = permission_prepare(
+        &host,
+        "command.execute",
+        PermissionMode::WorkspaceWrite,
+        json!([bash_view_item("-c", "printf bad > denied.txt", ".")]),
+    )
+    .unwrap();
+    host.protect(&root.join("renamed.txt")).unwrap();
+    let rejected = host
+        .execute(
+            scheduled_before_protection,
+            CancellationToken::new(),
+            Box::new(|| panic!("changed protection must prevent admission")),
+        )
+        .await;
+    assert_eq!(
+        rejected.result["code"],
+        "workspace_sandbox_protected_workspace_overlap"
+    );
+    assert_eq!(rejected.effect, "none");
+    assert!(!root.join("denied.txt").exists());
+
+    let narrower = permission_prepare(
+        &host,
+        "command.execute",
+        PermissionMode::WorkspaceWrite,
+        json!([bash_view_item(
+            "-c",
+            r#"
+set -euo pipefail
+[[ "$PWD" == /workspace && ! -e .git && ! -e renamed.txt ]]
+printf 'cwd fixture' > child.txt
+"#,
+            "src"
+        )]),
+    )
+    .unwrap();
+    let result = host
+        .execute(narrower, CancellationToken::new(), Box::new(|| Ok(())))
+        .await;
+    assert_eq!(result.result["business_success"], true, "{}", result.result);
+    assert_eq!(
+        result.result["scripts"][0]["execution_boundary"],
+        BASH_CWD_BOUNDARY
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/child.txt")).unwrap(),
+        "cwd fixture"
+    );
+    assert!(!root.join("child.txt").exists());
+}
+
+#[tokio::test]
+async fn bash_writable_gitdir_file_does_not_mount_the_external_target() {
+    if !available() {
+        eprintln!("Bubblewrap runtime unavailable: skipping live gitdir boundary");
+        return;
+    }
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    bash_view_git(outside.path(), &["init", "--quiet"]);
+    let gitdir = outside.path().join(".git");
+    std::fs::write(
+        project.path().join(".git"),
+        format!("gitdir: {}\n", gitdir.display()),
+    )
+    .unwrap();
+    let host = bash_view_host(project.path(), None);
+    let plan = permission_prepare(
+        &host,
+        "command.execute",
+        PermissionMode::WorkspaceWrite,
+        json!([bash_view_item(
+            "-c",
+            r#"
+set -euo pipefail
+IFS=' ' read -r prefix external < .git
+[[ "$prefix" == gitdir: && -n "$external" && ! -e "$external" ]]
+if git rev-parse --git-dir >/dev/null 2>&1; then exit 13; fi
+printf 'local fixture' > local.txt
+"#,
+            "."
+        )]),
+    )
+    .unwrap();
+    let result = host
+        .execute(plan, CancellationToken::new(), Box::new(|| Ok(())))
+        .await;
+    assert_eq!(result.result["business_success"], true, "{}", result.result);
+    assert_eq!(
+        result.result["scripts"][0]["execution_boundary"],
+        BASH_WORKSPACE_BOUNDARY
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("local.txt")).unwrap(),
+        "local fixture"
+    );
+    assert!(gitdir.join("HEAD").is_file());
+}

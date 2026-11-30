@@ -1,0 +1,344 @@
+//! Process-local runtime state and owner lifetime; durable records never grant execution.
+use super::{RuntimeService, RuntimeSettings, StopMode, problem};
+use crate::journal::{SessionControls, SessionLifecycle, SessionMetadata};
+use crate::permission::PermissionMode;
+use crate::prompts::ResolvedPrompt;
+use crate::providers::registry::ActiveModel;
+use crate::storage::VersionedControls;
+use crate::wire::RpcError;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct CallSlot {
+    pub(super) index: usize,
+    pub(super) provider_tool_id: String,
+    pub(super) call_id: Uuid,
+    pub(super) primary_result_event_id: Uuid,
+    pub(super) name: String,
+    pub(super) provider_tool_name: String,
+    pub(super) raw_arguments: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TurnOutcome {
+    /// No pending input, continuation request or wake existed for this owner.
+    NoWork,
+    /// The model returned non-empty content without any tool slots.
+    NaturalCompleted,
+    /// Text from a truncated or otherwise non-natural provider stop.
+    NonNaturalText,
+}
+
+#[derive(Clone)]
+pub(super) struct Step {
+    pub(super) ssh_read: bool,
+    pub(super) ssh_exec: bool,
+    pub(super) ssh_write: bool,
+    pub(super) id: Uuid,
+    pub(super) clock: Value,
+    pub(super) model: ActiveModel,
+    pub(super) prompt: ResolvedPrompt,
+    /// Frozen at admission: a save during this step applies to the next one.
+    pub(super) settings: RuntimeSettings,
+    /// Read only from the workbench host and frozen for this step.
+    pub(super) ai_approval: bool,
+    pub(super) approval_only: bool,
+    pub(super) goal_available: bool,
+    pub(super) document_sources: bool,
+    pub(super) history_read: bool,
+    pub(super) artifact_read: bool,
+    pub(super) kb_global_read: bool,
+    pub(super) kb_global_write: bool,
+    pub(super) root_read: bool,
+    pub(super) root_document_read: bool,
+    pub(super) root_image_read: Option<bool>,
+    pub(super) root_write: bool,
+    pub(super) root_execute: bool,
+    pub(super) root_instructions: Option<crate::root_instructions::Frozen>,
+    pub(super) help_reminder: Option<(u32, u32)>,
+    /// Instructions and observed scopes frozen for this exact model request.
+    pub(super) instructions: crate::instructions::InstructionLoad,
+    /// Oldest-to-newest effective observations after deterministic budget pruning.
+    pub(super) instruction_scope_dirs: Vec<std::path::PathBuf>,
+    pub(super) skills: super::skills::StepSkills,
+    pub(super) progress: Option<crate::progress::Frozen>,
+}
+pub(super) struct Waiting {
+    pub(super) id: Uuid,
+    pub(super) run: Uuid,
+    pub(super) decision: Option<bool>,
+    pub(super) deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QuestionWaitOutcome {
+    Answered,
+    Cancelled,
+}
+
+#[derive(Clone)]
+pub(super) struct QuestionWaiting {
+    pub(super) id: Uuid,
+    pub(super) run: Uuid,
+    pub(super) outcome: Option<QuestionWaitOutcome>,
+    pub(super) deadline: Instant,
+}
+pub(super) struct Owner {
+    pub(super) _workspace: crate::workspace_gate::WorkspaceLease,
+    pub(super) run: Uuid,
+    pub(super) generation: Uuid,
+    pub(super) step: Option<Uuid>,
+    /// Published under the same Store lock as live settings writes, before
+    /// this model can produce new history. Kept until the next step or release.
+    pub(super) frozen_model: Option<crate::providers::catalog::ResolvedModel>,
+    /// Settings frozen by the step currently admitted for this owner.
+    pub(super) settings: RuntimeSettings,
+    pub(super) cancel: CancellationToken,
+    pub(super) steps: u64,
+    pub(super) requests: u64,
+    pub(super) tools: u64,
+    pub(super) active_since: Instant,
+    pub(super) active_elapsed: Duration,
+    pub(super) paused: bool,
+    pub(super) permits: HashMap<Uuid, String>,
+    pub(super) waiting: Option<Waiting>,
+    pub(super) question_waiting: Option<QuestionWaiting>,
+    /// Keeps unattended budgets after the wake itself is delivered.
+    pub(super) automatic_wake: bool,
+    pub(super) human_goal_authority: bool,
+    pub(super) goal_round: Option<crate::goal::Goal>,
+    pub(super) goal_admitted: bool,
+    pub(super) goal_touched: bool,
+    /// Set only for a self_stop continuation owner; the wake must be delivered
+    /// or cancelled before this owner ends.
+    pub(super) wake: Option<Uuid>,
+    /// Inputs whose batch admission was attempted by this owner. Used only to
+    /// distinguish a newly arrived input from a zero-request failed retry.
+    pub(super) attempted_inputs: HashSet<Uuid>,
+}
+impl Owner {
+    pub(super) fn elapsed(&self) -> Duration {
+        self.active_elapsed
+            + if self.paused {
+                Duration::ZERO
+            } else {
+                self.active_since.elapsed()
+            }
+    }
+}
+#[derive(Default)]
+pub(super) struct Session {
+    pub(super) controls: SessionControls,
+    pub(super) metadata: Option<SessionMetadata>,
+    pub(super) management: Option<Uuid>,
+    /// A narrow settings writer, never a revocation of the running step.
+    pub(super) live_settings_write: Option<Uuid>,
+    pub(super) hydrated: bool,
+    pub(super) owner: Option<Owner>,
+    pub(super) stop: Option<StopMode>,
+    pub(super) stop_after: Option<Uuid>,
+    pub(super) revision: u64,
+    pub(super) control_pending: bool,
+    pub(super) stop_drains: usize,
+    pub(super) previous_step: Option<Instant>,
+    pub(super) previous_process: bool,
+    pub(super) failures: u32,
+    pub(super) help_reminded_failures: u32,
+    pub(super) format_failures: u32,
+    pub(super) force_manual: bool,
+    pub(super) continue_requested: bool,
+    /// Session/history-derived tool boundary; never an Owner-local grant.
+    pub(super) team_read_only: bool,
+    /// Creation-time noninteractive sessions never wait for a human answer.
+    pub(super) noninteractive: bool,
+    pub(super) goal_armed: Option<Uuid>,
+    /// Serializes question answer/cancel with stop fencing for this session only.
+    pub(super) question_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Number of committed events last validated against history. Warm hydrate
+    /// rescans only when the append-only event count changes.
+    pub(super) history_len: Option<usize>,
+    #[cfg(test)]
+    pub(super) history_scans: u64,
+    /// A /compact command waiting for the next prepare_main_request.
+    pub(super) manual_compact: bool,
+}
+impl Session {
+    pub(super) fn is_active(&self) -> bool {
+        self.metadata
+            .as_ref()
+            .is_some_and(|metadata| matches!(metadata.lifecycle, SessionLifecycle::Active))
+    }
+    fn permission_mode(&self) -> PermissionMode {
+        if !self.hydrated || self.team_read_only {
+            return PermissionMode::ReadOnly;
+        }
+        self.metadata
+            .as_ref()
+            .filter(|metadata| metadata.lifecycle == SessionLifecycle::Active)
+            .map_or(PermissionMode::ReadOnly, |metadata| {
+                metadata.permission_mode
+            })
+    }
+
+    // Called only under coord, after changing the desired flags. Pending blocks
+    // admission until this revision is durable; overflow also stays fail-closed.
+    pub(super) fn control_snapshot(&mut self) -> Result<VersionedControls, RpcError> {
+        self.control_pending = true;
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .filter(|revision| *revision <= i64::MAX as u64)
+            .ok_or_else(|| problem("control revision exhausted"))?;
+        Ok(VersionedControls {
+            revision: self.revision,
+            controls: self.controls.clone(),
+        })
+    }
+
+    pub(super) fn control_state(&self) -> ControlState {
+        ControlState {
+            revision: self.revision,
+            controls: self.controls.clone(),
+            control_pending: self.control_pending,
+            stop: self.stop,
+            stop_after: self.stop_after,
+            goal_armed: self.goal_armed,
+        }
+    }
+
+    /// Undo one reservation. The durable SQL control revision stays the ordering
+    /// authority, so a failed write must not leave the process-local state ahead
+    /// of it (and must always clear `control_pending`).
+    pub(super) fn restore_control_state(&mut self, state: ControlState) {
+        self.revision = state.revision;
+        self.controls = state.controls;
+        self.control_pending = state.control_pending;
+        self.stop = state.stop;
+        self.stop_after = state.stop_after;
+        self.goal_armed = state.goal_armed;
+    }
+}
+
+/// Process-local control fields captured immediately before an optimistic
+/// `control_snapshot` reservation.
+#[derive(Clone)]
+pub(super) struct ControlState {
+    revision: u64,
+    controls: SessionControls,
+    control_pending: bool,
+    stop: Option<StopMode>,
+    stop_after: Option<Uuid>,
+    goal_armed: Option<Uuid>,
+}
+
+/// Restores an unsettled control reservation when the writing future returns
+/// early. `control_snapshot` only reserves an in-memory revision before the
+/// journal append and SQL snapshot exist, so a pre-append failure (for example a
+/// rejected journal append) must leave the coordinator exactly as it was.
+/// `control_pending` must never outlive a failed write: it fences every later
+/// management/settings write for the process lifetime.
+///
+/// The guard is armed only until the journal append commits. A later failure is
+/// an indeterminate poison that requires restart/recovery; un-publishing a
+/// possibly durable control would be less safe than keeping the fail-closed
+/// fence.
+pub(super) struct ControlRollback {
+    runtime: Arc<RuntimeService>,
+    session: Uuid,
+    previous: ControlState,
+    reserved: u64,
+    armed: bool,
+}
+impl ControlRollback {
+    /// Created only after the coordinator lock is released and the reservation
+    /// succeeded: a guard must never be dropped while this thread still holds the
+    /// coordinator lock, because its Drop re-acquires it.
+    pub(super) fn new(
+        runtime: &Arc<RuntimeService>,
+        session: Uuid,
+        previous: ControlState,
+        reserved: u64,
+    ) -> Self {
+        Self {
+            runtime: runtime.clone(),
+            session,
+            previous,
+            reserved,
+            armed: true,
+        }
+    }
+
+    /// The journal append committed: from here the mutation is owned and any
+    /// failure is an indeterminate poison instead of a rollback.
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for ControlRollback {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let previous = self.previous.clone();
+        let reserved = self.reserved;
+        let session = self.session;
+        {
+            let mut coordinator = self.runtime.lock();
+            if let Some(state) = coordinator.sessions.get_mut(&session) {
+                // Only the reservation this guard created may be rolled back. A
+                // newer control write owns the state and must win.
+                let owns = state.revision == reserved || state.revision == previous.revision;
+                if owns {
+                    state.restore_control_state(previous);
+                }
+            }
+        }
+        self.runtime.changed.notify_waiters();
+    }
+}
+
+impl RuntimeService {
+    /// Execution authority comes from hydrated active session metadata, capped
+    /// at read-only for team-origin-only work. Missing state never grants writes.
+    pub(super) fn session_permission_mode(&self, session: Uuid) -> PermissionMode {
+        self.lock()
+            .sessions
+            .get(&session)
+            .map_or(PermissionMode::ReadOnly, Session::permission_mode)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Coordinator {
+    pub(super) sessions: HashMap<Uuid, Session>,
+}
+
+/// A panicking/cancelled runner must never leave a reusable owner behind.
+pub(super) struct RunnerGuard {
+    pub(super) service: Arc<RuntimeService>,
+    pub(super) session: Uuid,
+    pub(super) run: Uuid,
+    pub(super) finished: bool,
+}
+impl Drop for RunnerGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.service.poison();
+        }
+        {
+            let mut c = self.service.lock();
+            if let Some(s) = c.sessions.get_mut(&self.session)
+                && s.owner.as_ref().is_some_and(|o| o.run == self.run)
+            {
+                s.owner = None;
+            }
+        }
+        self.service.leaders.fetch_sub(1, Ordering::SeqCst);
+        self.service.changed.notify_waiters();
+    }
+}

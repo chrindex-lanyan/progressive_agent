@@ -1,0 +1,106 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {setImmediate} from 'node:timers/promises';
+import {createEvents} from '../../static/events.mjs';
+import {createState,selectSession,TRANSCRIPT_WINDOW} from '../../static/state.mjs';
+import {createWorkspaceView} from '../../static/views/workspace.mjs';
+import {Node,doc} from './fake-dom.mjs';
+
+class CountedMap extends Map {
+  visits=0;
+  *values(){for(const value of super.values()){this.visits++;yield value;}}
+}
+
+function fixture(t,{local=true}={}){
+  const old=Object.getOwnPropertyDescriptor(globalThis,'document');
+  const nodes=new Map(),replaces=new Map();
+  function node(id){
+    if(!nodes.has(id)){
+      const element=Object.assign(new Node('div'),{id,scrollTop:0,scrollHeight:0,clientHeight:0});
+      element.replaceChildren=(...items)=>{replaces.set(id,(replaces.get(id)??0)+1);Node.prototype.replaceChildren.call(element,...items);};
+      nodes.set(id,element);
+    }
+    return nodes.get(id);
+  }
+  node('conversation-scroll').insertBefore=()=>{};
+  Object.defineProperty(globalThis,'document',{configurable:true,value:{...doc,getElementById:node,querySelectorAll:()=>[]}});
+  const state=createState();state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);
+  selectSession(state,{id:'fixture'});
+  const view=createWorkspaceView(state,()=>{});
+  const calls=[],errors=[],renders=[];
+  let socket,latest,stopped=false,localChanges=0;
+  const clock={setTimeout(){},clearTimeout(){},setInterval(){},clearInterval(){}};
+  const events=createEvents({state,clock,location:{protocol:'http:',host:'fixture.invalid'},
+    WebSocketClass:class{constructor(){socket=this;}close(){}},onConnection(){},onError:e=>errors.push(e),
+    onChange(){view.render();renders.push({hidden:node('preview-box').hidden,committed:state.messages.has('final')});},
+    ...(local?{onPreviewChange(){localChanges++;view.renderPreviewFrame();}}:{}),
+    rpc:{async call(method,args){
+      calls.push(method);
+      if(method==='session.state')return {session:{id:'fixture'},active_run_id:stopped?null:'run',metadata:{lifecycle:'active'},controls:{user_stopped:stopped}};
+      if(method==='session.events')return {events:[],next_seq:args.after_seq??'0',has_more:false};
+      if(method==='session.transcript')return {session_id:'fixture',messages:latest?[latest]:[],next_seq:latest?.seq??args.after_seq??'0',has_more:false,has_older:false};
+      throw Error('Unexpected RPC '+method);
+    }},
+  });
+  events.start();socket.onopen();
+  t.after(()=>{events.stop();if(old)Object.defineProperty(globalThis,'document',old);else delete globalThis.document;});
+  return {state,view,node,replaces,events,calls,errors,renders,localChanges:()=>localChanges,
+    frame(method,params){socket.onmessage({data:JSON.stringify({method,params:{session_id:'fixture',...params}})});},
+    commit(row){latest=row;},stopRun(){stopped=true;}};
+}
+const modelPreview=(n,extra={})=>({run_id:'run',step_id:'step',attempt_id:'try',preview:{message:{content:'Frame '+n}},...extra});
+
+test('accepted frames update synchronously without rendering or sorting the retained transcript',async t=>{
+  const f=fixture(t);await f.events.reconcile();
+  f.state.messages=new CountedMap(Array.from({length:320},(_,i)=>['m'+i,{seq:String(i+1),event_id:'m'+i,type:'model.response',message:{role:'assistant',content:'Synthetic '+i}}]));
+  f.state.events=new CountedMap(Array.from({length:256},(_,i)=>['e'+i,{seq:String(i+1),event_id:'e'+i,type:'audit.note'}]));
+  f.view.render();
+  f.state.messages.visits=f.state.events.visits=0;
+  const children=[...f.node('transcript-list').children];assert.equal(children.length,300);
+  const full=f.renders.length,chips=f.replaces.get('control-chips'),calls=f.calls.length;
+  for(let n=1;n<=12;n++){
+    f.frame('model.preview',modelPreview(n));
+    assert.equal(f.node('preview-text').textContent,'Frame '+n);
+  }
+  assert.equal(f.localChanges(),12);
+  assert.equal(f.renders.length,full);
+  assert.equal(f.replaces.get('control-chips'),chips);
+  assert.equal(f.calls.length,calls);
+  assert.ok(children.every((child,i)=>child===f.node('transcript-list').children[i]));
+  // acceptPreview itself still visits the bounded rings, exactly once per frame.
+  assert.equal(f.state.messages.visits,320*12);
+  assert.equal(f.state.events.visits,256*12);
+  assert.deepEqual(f.errors,[]);
+});
+
+test('early and foreign frames are not replayed; a committed HTTP row wins without a preview flash',async t=>{
+  const f=fixture(t);
+  f.frame('model.preview',modelPreview(0));assert.equal(f.localChanges(),0);
+  await f.events.reconcile();assert.equal(f.state.preview,null);
+  f.frame('model.preview',modelPreview(0,{session_id:'elsewhere'}));assert.equal(f.localChanges(),0);
+  f.frame('model.preview',modelPreview(1));assert.equal(f.localChanges(),1);assert.equal(f.node('preview-box').hidden,false);
+  f.commit({seq:'1',event_id:'final',type:'model.response',run_id:'run',step_id:'step',message:{role:'assistant',content:'Persisted'}});
+  const before=f.renders.length;
+  f.frame('session.event',{event:{seq:'1',event_id:'final',type:'model.response',payload:{run_id:'run',step_id:'step',purpose:'main'}}});
+  await setImmediate();
+  assert.deepEqual(f.renders.slice(before),[{hidden:true,committed:true}]);
+  f.frame('model.preview',modelPreview(2));assert.equal(f.localChanges(),1);assert.equal(f.node('preview-box').hidden,true);
+  assert.deepEqual(f.errors,[]);
+});
+
+test('stopping retires the preview through a full render and late frames cannot revive it',async t=>{
+  const f=fixture(t);await f.events.reconcile();
+  f.frame('model.preview',modelPreview(1));assert.equal(f.node('preview-box').hidden,false);
+  f.stopRun();await f.events.reconcile();
+  assert.equal(f.node('preview-box').hidden,true);
+  assert.equal(f.node('interrupted-preview').hidden,false);
+  f.frame('model.preview',modelPreview(2));assert.equal(f.localChanges(),1);assert.equal(f.node('preview-box').hidden,true);
+  assert.deepEqual(f.errors,[]);
+});
+
+test('omitting onPreviewChange preserves the legacy full render callback',async t=>{
+  const f=fixture(t,{local:false});await f.events.reconcile();
+  const before=f.renders.length;
+  f.frame('model.preview',modelPreview(1));
+  assert.equal(f.renders.length,before+1);assert.equal(f.node('preview-text').textContent,'Frame 1');
+});

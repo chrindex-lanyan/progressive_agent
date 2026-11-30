@@ -1,0 +1,307 @@
+//! Operator-only read projection; not the member model context.
+use super::*;
+use serde::{Deserialize, Serialize};
+
+pub(crate) const METHOD: &str = "team.member.observe";
+const PAGE_BYTES: usize = 96 * 1024;
+const MESSAGE_BYTES: usize = 32 * 1024;
+// Legacy child-to-child records remain in the audit log, but must not be
+// projected as the recipient's assistant output.
+const VISIBLE_ROLE: &str = "role IN ('user','assistant') AND
+    (sender_member_id IS NULL OR sender_member_id=member_id
+     OR sender_member_id=(SELECT leader_member_id FROM teams WHERE id=team_messages.team_id))";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Request {
+    session_id: Uuid,
+    member_id: Uuid,
+    #[serde(default, deserialize_with = "present")]
+    limit: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    before_message_id: Option<Uuid>,
+}
+
+// Optional fields may be omitted, but a supplied value must have the wire type.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Serialize)]
+pub(crate) struct Observation {
+    session_id: Uuid,
+    member: Member,
+    history: History,
+    runs: Vec<Run>,
+    tools: Vec<Tool>,
+}
+
+#[derive(Serialize)]
+struct Member {
+    id: Uuid,
+    name: String,
+    status: String,
+}
+
+#[derive(Serialize)]
+struct History {
+    messages: Vec<Message>,
+    before_message_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+struct Message {
+    id: Uuid,
+    role: String,
+    content: String,
+    created_at: String,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct Run {
+    run_id: Uuid,
+    status: String,
+    task_id: Option<Uuid>,
+    dispatch_id: Option<Uuid>,
+    steps: Option<u64>,
+    requests: Option<u64>,
+    tool_calls: Option<u64>,
+    active_ms: Option<u64>,
+    usage_tokens: Option<u64>,
+    created_at: String,
+    finished_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Tool {
+    run_id: Uuid,
+    name: String,
+    status: String,
+    created_at: String,
+    finished_at: Option<String>,
+}
+
+impl Storage {
+    pub(crate) fn observe_team_member(&self, args: Request) -> Result<Observation, RpcError> {
+        let limit = args.limit.unwrap_or(30);
+        if !(1..=64).contains(&limit) {
+            return Err(RpcError::invalid_params("limit must be 1..64"));
+        }
+        if args.session_id.is_nil()
+            || args.member_id.is_nil()
+            || args.before_message_id.is_some_and(|id| id.is_nil())
+        {
+            return Err(RpcError::invalid_params("observation IDs must not be nil"));
+        }
+        // Same session scope as other Storage reads. Offline retirement removes
+        // the canonical session row, so a receipt cannot serve as a read target.
+        self.get_session(args.session_id)?;
+        let session = args.session_id.to_string();
+        let lifecycle: String = self
+            .db
+            .query_row(
+                "SELECT lifecycle FROM session_metadata WHERE session_id=?1",
+                [&session],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        match lifecycle.as_str() {
+            "active" | "archived" => {}
+            "deleted" => {
+                return Err(RpcError::new(CONFLICT, "session is deleted")
+                    .with_data(json!({"code":"team_observe_session_deleted"})));
+            }
+            _ => return Err(storage_error("invalid persisted lifecycle")),
+        }
+
+        let member_id = args.member_id.to_string();
+        let (team_id, member) = self.db.query_row(
+            "SELECT t.id,m.name,m.status FROM teams t JOIN team_members m ON m.team_id=t.id
+             WHERE t.root_session_id=?1 AND m.id=?2 AND m.role='member' AND m.id<>t.leader_member_id",
+            params![session, member_id],
+            |row| Ok((row.get::<_, String>(0)?, Member {
+                id: args.member_id, name: row.get(1)?, status: row.get(2)?,
+            })),
+        ).optional().map_err(storage_error)?
+            .ok_or_else(|| RpcError::new(NOT_FOUND, "team member not found in session"))?;
+
+        let history =
+            self.observe_team_history(&team_id, &member_id, limit, args.before_message_id)?;
+        let runs = self.observed_team_runs(&team_id, &member_id)?;
+        let tools = self.observed_team_tools(&team_id, &member_id)?;
+        Ok(Observation {
+            session_id: args.session_id,
+            member,
+            history,
+            runs,
+            tools,
+        })
+    }
+
+    fn observe_team_history(
+        &self,
+        team_id: &str,
+        member_id: &str,
+        limit: usize,
+        before: Option<Uuid>,
+    ) -> Result<History, RpcError> {
+        let cursor = before
+            .map(|id| {
+                self.db
+                    .query_row(
+                        &format!(
+                            "SELECT created_at FROM team_messages
+                    WHERE team_id=?1 AND member_id=?2 AND id=?3 AND {VISIBLE_ROLE}"
+                        ),
+                        params![team_id, member_id, id.to_string()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(storage_error)?
+                    .map(|at| (at, id.to_string()))
+                    .ok_or_else(|| {
+                        RpcError::invalid_params("cursor is not a visible message for this member")
+                            .with_data(json!({"code":"team_observe_invalid_cursor"}))
+                    })
+            })
+            .transpose()?;
+        let range = if cursor.is_some() {
+            "AND (created_at,id) < (?5,?6)"
+        } else {
+            ""
+        };
+        let mut stmt = self
+            .db
+            .prepare(&format!(
+                "SELECT id,CASE WHEN sender_member_id=(SELECT leader_member_id FROM teams WHERE id=team_messages.team_id)
+                      AND recipient_member_id=?2 THEN 'user' ELSE role END,
+                      substr(CAST(content AS BLOB),1,?4),created_at
+             FROM team_messages WHERE team_id=?1 AND member_id=?2 AND {VISIBLE_ROLE} {range}
+             ORDER BY created_at DESC,id DESC LIMIT ?3"
+            ))
+            .map_err(storage_error)?;
+        let mut rows = match cursor {
+            Some((at, id)) => stmt.query(params![
+                team_id,
+                member_id,
+                limit + 1,
+                MESSAGE_BYTES + 1,
+                at,
+                id
+            ]),
+            None => stmt.query(params![team_id, member_id, limit + 1, MESSAGE_BYTES + 1]),
+        }
+        .map_err(storage_error)?;
+        let mut messages = Vec::new();
+        let mut bytes = 0;
+        let mut has_earlier = false;
+        while let Some(row) = rows.next().map_err(storage_error)? {
+            if messages.len() == limit {
+                has_earlier = true;
+                break;
+            }
+            // Read one extra byte to detect truncation without fetching large bodies.
+            let mut prefix: Vec<u8> = row.get(2).map_err(storage_error)?;
+            let truncated = prefix.len() > MESSAGE_BYTES;
+            prefix.truncate(MESSAGE_BYTES);
+            if let Err(error) = std::str::from_utf8(&prefix) {
+                if !truncated || error.error_len().is_some() {
+                    return Err(storage_error("invalid UTF-8 in team message"));
+                }
+                prefix.truncate(error.valid_up_to());
+            }
+            if bytes + prefix.len() > PAGE_BYTES {
+                // Do not skip or arbitrarily shorten a message to fill the page.
+                has_earlier = true;
+                break;
+            }
+            bytes += prefix.len();
+            messages.push(Message {
+                id: uuid_column(row, 0).map_err(storage_error)?,
+                role: row.get(1).map_err(storage_error)?,
+                content: String::from_utf8(prefix).map_err(storage_error)?,
+                created_at: row.get(3).map_err(storage_error)?,
+                truncated,
+            });
+        }
+        let before_message_id = if has_earlier {
+            messages.last().map(|m| m.id)
+        } else {
+            None
+        };
+        messages.reverse();
+        Ok(History {
+            messages,
+            before_message_id,
+        })
+    }
+
+    fn observed_team_runs(&self, team_id: &str, member_id: &str) -> Result<Vec<Run>, RpcError> {
+        // Limits mark runs with durable counters; legacy runs default to zero
+        // even when no counter was kept. Do not compute live elapsed time.
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT id,status,task_id,dispatch_id,
+                    CASE WHEN limits_json IS NOT NULL OR steps_used>0 THEN steps_used END,
+                    CASE WHEN limits_json IS NOT NULL OR requests_used>0 THEN requests_used END,
+                    CASE WHEN limits_json IS NOT NULL OR tools_used>0 THEN tools_used END,
+                    CASE WHEN active_ms>0 OR (limits_json IS NOT NULL AND finished_at IS NOT NULL)
+                         THEN active_ms END,
+                    CASE WHEN finished_at IS NOT NULL AND json_valid(usage_json) THEN
+                         CASE WHEN json_type(usage_json,'$.total_tokens')='integer'
+                              THEN usage_json -> '$.total_tokens' END END,
+                    created_at,finished_at
+             FROM team_member_runs WHERE team_id=?1 AND member_id=?2
+             ORDER BY created_at DESC,id DESC LIMIT 10",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map(params![team_id, member_id], |row| {
+                Ok(Run {
+                    run_id: uuid_column(row, 0)?,
+                    status: row.get(1)?,
+                    task_id: optional_uuid_column(row, 2)?,
+                    dispatch_id: optional_uuid_column(row, 3)?,
+                    steps: row.get(4)?,
+                    requests: row.get(5)?,
+                    tool_calls: row.get(6)?,
+                    active_ms: row.get(7)?,
+                    usage_tokens: row
+                        .get::<_, Option<String>>(8)?
+                        .and_then(|value| serde_json::from_str::<u64>(&value).ok()),
+                    created_at: row.get(9)?,
+                    finished_at: row.get(10)?,
+                })
+            })
+            .map_err(storage_error)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(storage_error)
+    }
+
+    fn observed_team_tools(&self, team_id: &str, member_id: &str) -> Result<Vec<Tool>, RpcError> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT run_id,tool_name,status,created_at,finished_at FROM team_member_tool_calls
+             WHERE team_id=?1 AND member_id=?2 ORDER BY created_at DESC,id DESC LIMIT 10",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map(params![team_id, member_id], |row| {
+                Ok(Tool {
+                    run_id: uuid_column(row, 0)?,
+                    name: row.get(1)?,
+                    status: row.get(2)?,
+                    created_at: row.get(3)?,
+                    finished_at: row.get(4)?,
+                })
+            })
+            .map_err(storage_error)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(storage_error)
+    }
+}

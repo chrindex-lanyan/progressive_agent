@@ -1,0 +1,253 @@
+use super::*;
+
+#[test]
+fn runtime_full_history_verifies_one_snapshot_and_rejects_changed_prefix() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let mut store = Storage::open(&data, root.path()).unwrap();
+    let session = store
+        .create_session(Uuid::new_v4(), "runtime history")
+        .unwrap()
+        .id;
+    let mut expected = Vec::new();
+    for n in 2..=65 {
+        let event_id = Uuid::new_v4();
+        assert!(matches!(
+            store.append(EventDraft {
+                session_id: session,
+                event_id,
+                kind: "audit.note".into(),
+                created_at: now(),
+                payload: json!({"n":n,"text":"original-fixture"}),
+            }),
+            AppendOutcome::Committed(_)
+        ));
+        expected.push(event_id);
+    }
+    let before = crate::storage::journal_scan_count_for_test();
+    let history = all_events(&store, session).unwrap();
+    assert_eq!(crate::storage::journal_scan_count_for_test() - before, 1);
+    assert_eq!(history[0].kind, "session.created");
+    assert_eq!(
+        history
+            .iter()
+            .skip(1)
+            .map(|event| event.event_id)
+            .collect::<Vec<_>>(),
+        expected
+    );
+
+    // The bulk shortcut must not use a stale index or an append cache instead of
+    // verifying the file, including rows before the currently visible window.
+    let path = data
+        .join("sessions")
+        .join(session.to_string())
+        .join("events.jsonl");
+    let journal = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        path,
+        journal.replacen("original-fixture", "modified-fixture", 1),
+    )
+    .unwrap();
+    assert!(all_events(&store, session).is_err());
+}
+
+#[tokio::test]
+async fn state_window_never_returns_approval_command_or_freeform_reason() {
+    let f = fixture(vec![text("finished")], RuntimeSettings::default()).await;
+    let run = Uuid::new_v4();
+    let step = Uuid::new_v4();
+    let call = Uuid::new_v4();
+    let session = f.session;
+    f.runtime
+        .append(
+            session,
+            "tool.intent",
+            json!({"run_id":run,"step_id":step,"call_id":call,
+            "plan":{"call_id":call,"name":"command.execute","risk":"ask","arguments":{
+                "scripts":[{"executor":"sh","args":["-c","printf audit-fixture"]}]
+            }}}),
+        )
+        .await
+        .unwrap();
+    f.runtime.append(session, "audit.note", json!({"action":"approval_evaluation","run_id":run,"step_id":step,
+        "call_id":call,"tool":"command.execute","risk":"ask","decision":"allow","reason":"printf audit-fixture"})).await.unwrap();
+    for window in [false, true] {
+        for operator in [false, true] {
+            let state = f
+                .runtime
+                .state_for_client(session, window, operator)
+                .await
+                .unwrap();
+            assert_eq!(
+                state["approval_state"]["evaluations"][0]["outcome"],
+                "allowed"
+            );
+            assert!(state["approval_state"]["evaluations"][0]["display"].is_null());
+            assert!(!state.to_string().contains("printf audit-fixture"));
+        }
+    }
+    let broadcast = f.runtime.state_window(session).await.unwrap();
+    assert!(!broadcast.to_string().contains("printf audit-fixture"));
+}
+
+#[tokio::test]
+async fn state_window_matches_legacy_projections_and_counts_all_durable_rows() {
+    let f = fixture(vec![text("finished")], RuntimeSettings::default()).await;
+    submit(&f).await;
+    done(&f).await;
+    let session = f.session;
+    f.runtime
+        .append(
+            session,
+            "audit.note",
+            json!({"action":"window_fixture", "body":"large narrative".repeat(8000)}),
+        )
+        .await
+        .unwrap();
+    f.runtime
+        .db(move |store| {
+            let oldest = store.list_runs(session)?[0].id;
+            for n in 1..=60 {
+                let run = Uuid::new_v4();
+                store.create_run(session, run)?;
+                store.update_run(run, "completed", n, 0, None)?;
+                let content = if n == 1 {
+                    "界".repeat(40_000)
+                } else {
+                    format!("queued {n}")
+                };
+                store.enqueue_input(session, Uuid::new_v4(), &content)?;
+            }
+            let (runs, rounds, steps) = store.state_run_window(session, 50, Some(oldest))?;
+            assert_eq!(rounds, 61);
+            assert_eq!(steps, 1831);
+            assert_eq!(runs.len(), 50);
+            assert_eq!(runs[0].id, oldest);
+            assert_eq!(runs[1].steps, 12);
+            assert_eq!(runs[49].steps, 60);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (full, lean, snapshots) = f
+        .runtime
+        .db(move |store| {
+            let full = all_events(store, session)?;
+            let (lean, snapshots) = RuntimeService::state_history(&full);
+            Ok((full, lean, snapshots))
+        })
+        .await
+        .unwrap();
+    assert!(
+        full.iter()
+            .any(|event| event.payload["action"] == "window_fixture")
+    );
+    assert!(
+        !lean
+            .iter()
+            .any(|event| event.payload["action"] == "window_fixture")
+    );
+    assert_eq!(approval_projection(&full), approval_projection(&lean));
+    assert_eq!(
+        approval::approval_evaluations(&full),
+        approval::approval_evaluations(&lean)
+    );
+    assert_eq!(
+        instructions::projection(&f.runtime, &full).await.unwrap(),
+        instructions::projection(&f.runtime, &snapshots)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        skills::projection(&f.runtime, &full).await.unwrap(),
+        skills::projection(&f.runtime, &snapshots).await.unwrap()
+    );
+
+    let legacy = f.runtime.state(session).await.unwrap();
+    let window = f.runtime.state_window(session).await.unwrap();
+    assert_eq!(legacy["inputs"].as_array().unwrap().len(), 61);
+    assert_eq!(legacy["runs"].as_array().unwrap().len(), 61);
+    assert!(legacy.get("window").is_none());
+    assert_eq!(
+        window["window"],
+        json!({"rounds":61,"steps":1831,"pending_inputs":60,"omitted_inputs":10,"omitted_runs":11})
+    );
+    let inputs = window["inputs"].as_array().unwrap();
+    let legacy_inputs = legacy["inputs"].as_array().unwrap();
+    assert_eq!(inputs[0]["id"], legacy_inputs[1]["id"]);
+    assert_eq!(inputs[0]["content"], "界".repeat(241));
+    assert_eq!(legacy_inputs[1]["content"], "界".repeat(40_000));
+    assert_eq!(&inputs[1..], &legacy_inputs[2..51]);
+    assert_eq!(
+        window["runs"].as_array().unwrap(),
+        &legacy["runs"].as_array().unwrap()[11..]
+    );
+    assert_eq!(window["usage"], legacy["usage"]);
+    assert_eq!(window["usage"]["requests"], 1);
+    let settings = f.runtime.live_settings();
+    let mut usage = usage::project(&full, &window["configuration"], &settings);
+    usage["cumulative"] = f
+        .runtime
+        .budget_projection(session, &full, &settings.cumulative)
+        .unwrap();
+    assert_eq!(window["usage"], usage);
+}
+
+#[tokio::test]
+async fn state_window_notification_keeps_live_command_approval() {
+    let (id, name, mut args) = printf_call("window-command");
+    // The path is a literal printed by printf, but it makes the plan manual
+    // regardless of whether the host supports the workspace sandbox.
+    args["scripts"][0]["args"] = json!(["../fixture-only"]);
+    let f = fixture_with_printf(
+        vec![calls(&[(id, name, args)]), text("done")],
+        RuntimeSettings::default(),
+    )
+    .await;
+    let mut events = f.runtime.events.subscribe();
+    submit(&f).await;
+    let pending = waiting(&f, None).await;
+    let notification = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event["method"] == "session.state"
+                && event["params"]["pending_approval_id"] == json!(pending)
+            {
+                break event["params"].clone();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(notification["window"]["rounds"], 1);
+    assert_eq!(notification["approval_state"]["phase"], "human");
+    assert_ne!(notification["active_run_id"], Value::Null);
+    assert_eq!(notification["active_run_id"], notification["runs"][0]["id"]);
+    assert_eq!(notification["runs"][0]["status"], "waiting_approval");
+    let session = f.session;
+    let (full, lean) = f
+        .runtime
+        .db(move |store| {
+            let full = all_events(store, session)?;
+            let lean = store.with_live_observation(session, |_, journal| {
+                Ok(RuntimeService::state_history(journal).0)
+            })?;
+            Ok((full, lean))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        approval::approval_evaluations(&full),
+        approval::approval_evaluations(&lean)
+    );
+    let evaluations = approval::approval_evaluations(&full);
+    assert_eq!(evaluations[0]["source"], "human");
+    assert_eq!(evaluations[0]["fallback_reason"], "core_manual_policy");
+    assert_eq!(approval_projection(&full), approval_projection(&lean));
+    f.runtime
+        .approve(session, pending, false, "offline observation only".into())
+        .await
+        .unwrap();
+    done(&f).await;
+}

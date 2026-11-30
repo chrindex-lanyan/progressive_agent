@@ -1,0 +1,179 @@
+import {UNKNOWN_WORKSPACE} from './workspace-copy.mjs';
+
+export class RpcError extends Error {
+  constructor(message,status=0,code=null,data=null) { super(message); this.status=status; this.code=code; this.data=data; }
+}
+const NETWORK_UNREACHABLE='无法连接本地 Core（服务可能未运行或连接已断开）。请点右上角菜单「重新连接」，或重启 Core 后刷新页面重试。';
+// A stale "network unreachable" banner is only cleared when the text still
+// carries this exact failure copy; operator-facing messages stay untouched.
+export function isNetworkUnreachableText(text){return typeof text==='string'&&text.startsWith(NETWORK_UNREACHABLE);}
+const TIMEOUT_TEXT='请求超时；结果可能已被接受，请先对账，不会自动重试';
+// Stable Core/user-facing codes. The raw body is kept on RpcError.data for
+// diagnostics, but users only see a Chinese action (WDA-004/WEBUI-B-05).
+const CODE_MESSAGES=new Map([
+  ['network_unreachable',NETWORK_UNREACHABLE],
+  ['network_error',NETWORK_UNREACHABLE],
+  ['timeout',TIMEOUT_TEXT],
+  ['invalid_cookie','浏览器登录 cookie 已失效或格式异常；请清除本站数据后重新登录。'],
+  ['invalid_login_request','登录请求格式不正确；请刷新页面后重新输入 token。'],
+  ['authentication_required','登录已失效，请重新登录。'],
+  ['origin_rejected','请求被拒绝：来源不被允许。请通过本机 WebUI 地址访问。'],
+  ['client_capacity_full','工作台客户端数量已达上限；请关闭其他页面后重试。'],
+  ['core_bridge_unavailable','本地 Core 暂不可用；请重启 Core 后点右上角菜单「重新连接」。'],
+  ['workspace_not_found',UNKNOWN_WORKSPACE],
+  ['workspace_unavailable','当前工作区暂不可用；请刷新工作区状态或重启 Core。'],
+  ['outside_allowed_root','该目录不在允许范围内（允许根之外，或与受保护的工作区重叠）；请选择允许根下的目录。'],
+  ['team_not_created','当前会话尚未创建团队；请先让模型创建团队，或检查团队设置。'],
+  ['live_model_protected','当前运行仍在保护旧模型；请等待本次运行结束后再切换。'],
+]);
+const MESSAGE_PATTERNS=[
+  [/^invalid cookie$/i,'浏览器登录 cookie 已失效或格式异常；请清除本站数据后重新登录。'],
+  [/^invalid login request$/i,'登录请求格式不正确；请刷新页面后重新输入 token。'],
+  [/^authentication required$/i,'登录已失效，请重新登录。'],
+  [/^origin rejected$/i,'请求被拒绝：来源不被允许。请通过本机 WebUI 地址访问。'],
+  [/^client capacity full$/i,'工作台客户端数量已达上限；请关闭其他页面后重试。'],
+  [/^core bridge unavailable$/i,'本地 Core 暂不可用；请重启 Core 后点右上角菜单「重新连接」。'],
+  [/^workspace not found$/i,UNKNOWN_WORKSPACE],
+  [/outside allowed roots|outside allowed root|directory is unavailable/i,'该目录不在允许范围内（允许根之外，或与受保护的工作区重叠）；请选择允许根下的目录。'],
+  [/^team is not created for this session$/i,'当前会话尚未创建团队；请先让模型创建团队，或检查团队设置。'],
+  [/^session is not active$/i,'会话当前不可操作（可能已停止或未激活）；请查看活动面板后重试。'],
+  [/^workspace is archived$/i,'当前工作区已归档；请在设置「已归档工作区」中恢复。'],
+];
+const hasCjk=value=>/[\u3400-\u9fff]/.test(value);
+function codesOf(error){
+  const values=[error?.data?.code,error?.code,error?.data?.reason];
+  return values.filter(value=>typeof value==='string'&&value
+    ||Number.isSafeInteger(value)).map(value=>String(value));
+}
+function messageOf(error){
+  return typeof error?.message==='string'?error.message.trim():'';
+}
+// Diagnostics stay available (status/code/raw body) without becoming the
+// Chinese user-facing sentence.
+export function errorDiagnostic(error){
+  if(!error||typeof error!=='object')return '';
+  const parts=[];
+  const status=Number.isSafeInteger(error.status)&&error.status>0?error.status:null;
+  if(status)parts.push('HTTP '+status);
+  const code=error.data?.code??error.code;
+  if(typeof code==='string'&&code)parts.push('code='+code);
+  else if(Number.isSafeInteger(code))parts.push('code='+code);
+  const raw=messageOf(error);
+  if(raw&&!hasCjk(raw))parts.push(raw.slice(0,200));
+  return parts.join(' · ');
+}
+// A first page load without a session cookie is simply "not signed in"; it is
+// not an expired login. Return '' when the caller should stay silent.
+export function loginFailureText(error,{login=false,authenticated=false}={}){
+  if(error?.status!==401)return null;
+  if(login)return '登录 token 不正确，请检查后重新输入。';
+  return authenticated?'登录已失效，请重新登录。':'';
+}
+export function humanizeError(error,{login=false}={}){
+  if(!error)return '操作未完成，请重试。';
+  const status=Number.isSafeInteger(error.status)&&error.status>0?error.status:null;
+  const message=messageOf(error);
+  // Only a fetch failure described by the browser copy is a network failure.
+  // An unrelated in-page TypeError is an application bug and must not be
+  // reported as "无法连接本地 Core" (PA-RA-3). createRpc already converts real
+  // fetch rejections into a network_unreachable RpcError.
+  if(/NetworkError|Failed to fetch|Load failed|fetch resource|Network request failed/i.test(message))
+    return NETWORK_UNREACHABLE;
+  if(error?.name==='AbortError'||(/请求超时/.test(message)&&codesOf(error).includes('timeout')))return TIMEOUT_TEXT;
+  if(status===401)
+    return login?'登录 token 不正确，请检查后重新输入。':'登录已失效，请重新登录。';
+  if(status===403)return '请求被拒绝：来源或权限不被允许。请通过本机 WebUI 地址访问后重试。';
+  for(const code of codesOf(error)){
+    const mapped=CODE_MESSAGES.get(code);
+    if(mapped)return mapped;
+  }
+  for(const [pattern,text] of MESSAGE_PATTERNS)if(pattern.test(message))return text;
+  // Already-localized messages (validation, timeouts) pass through untouched.
+  if(message&&hasCjk(message))return message;
+  if(status===404)return '所请求的对象不存在或已被移除；请刷新后重试。';
+  if(status===429)return '请求过于频繁；请稍候再试。';
+  if(status===502||status===503||status===504)return '工作台或 Core 暂不可用；请重启 Core 或点右上角菜单「重新连接」后重试。';
+  if(status)return '请求未完成：服务端拒绝了本次操作。请刷新后重试；若仍失败，请查看 Core 日志。';
+  return '操作未完成，请重试；若反复失败，请查看 Core 日志。';
+}
+// Only reads with no write, consumable grant, or execution side effects.
+const retryableReads = new Set([
+  'workbench.list', 'workbench.info', 'workbench.sessions.page', 'session.list', 'session.list.page', 'session.state', 'session.events',
+  'session.transcript', 'approval.list', 'provider.settings.get', 'workbench.provider.settings.get',
+  'harness.settings.get', 'workbench.harness.settings.get', 'workspace.settings.get',
+]);
+async function responseBody(response){
+  if(!response||typeof response.text!=='function')return null;
+  try{
+    const text=await response.text();
+    if(!text)return null;
+    try{return JSON.parse(text);}catch{return {error:String(text).slice(0,200)};}
+  }catch{return null;}
+}
+export function createRpc(fetcher=globalThis.fetch,{workspace=()=>undefined}={}) {
+  let id=0;
+  async function request(url,body,timeout=35000,allowEmpty=false,scope,retryUnavailable=false,cancellation) {
+    const controller=new AbortController();
+    const signal=cancellation?AbortSignal.any([controller.signal,cancellation]):controller.signal;
+    const timer=setTimeout(()=>controller.abort(),timeout);
+    try {
+      const options={method:'POST',credentials:'same-origin',
+        headers:{'Content-Type':'application/json','Accept':'application/json',...(scope?{'X-PA-Workspace':scope}:{})},
+        body:JSON.stringify(body),signal};
+      let response=await fetcher(url,options);
+      if(response.status===503&&retryUnavailable) {
+        await new Promise(resolve=>setTimeout(resolve,250));
+        signal.throwIfAborted();
+        response=await fetcher(url,options);
+      }
+      if(response.status===503) throw new RpcError(retryUnavailable
+        ? 'HTTP 503：工作台后端暂不可用，读取重试未成功，请稍后刷新。'
+        : 'HTTP 503：工作台后端暂不可用，请先刷新核对操作是否已生效。',503);
+      if(!response.ok) {
+        const payload=await responseBody(response);
+        const structured=payload&&typeof payload==='object'
+          ?(payload.error&&typeof payload.error==='object'?payload.error:payload):null;
+        const rawMessage=typeof structured?.message==='string'?structured.message
+          :typeof structured?.error==='string'?structured.error:null;
+        const code=Number.isSafeInteger(structured?.code)?structured.code
+          :(typeof structured?.code==='string'&&structured.code?structured.code:null);
+        throw new RpcError(rawMessage?rawMessage.slice(0,500):'HTTP '+response.status+'：请求未完成',
+          response.status,code,structured&&typeof structured==='object'?structured:null);
+      }
+      if(allowEmpty && response.status===204) return null;
+      return await response.json();
+    } catch(error) {
+      if(error instanceof RpcError)throw error;
+      if(error?.name==='AbortError') throw new RpcError(TIMEOUT_TEXT,0,'timeout');
+      if(error?.name==='TypeError'||/NetworkError|Failed to fetch|Load failed|fetch resource/i.test(messageOf(error)))
+        throw new RpcError(NETWORK_UNREACHABLE,0,'network_unreachable');
+      throw error;
+    } finally {clearTimeout(timer);}
+  }
+  async function call(scope,method,params={},timeout,signal){
+      // Capture the route per call, before a fetch starts. Managed requests
+      // cannot fall back to an unscoped default worker.
+      if(scope===null)throw new RpcError('请先打开工作区');
+      const requestId=++id;
+      // Longer than the bridge's 40s allowance for Core's 30s job wait/reap.
+      if(timeout===undefined&&['job.wait','job.cancel','session.stop'].includes(method))timeout=45000;
+      const result=await request('/rpc',{jsonrpc:'2.0',id:requestId,method,params},timeout,false,scope,retryableReads.has(method),signal);
+      if(result.id!==requestId || result.jsonrpc!=='2.0') throw new RpcError('RPC 响应标识不匹配');
+      if(result.error) throw new RpcError(String(result.error.message ?? 'RPC 错误').slice(0,500),0,
+        Number.isSafeInteger(result.error.code) ? result.error.code : null,
+        result.error.data && typeof result.error.data === 'object' ? result.error.data : null);
+      if(!Object.hasOwn(result,'result')) throw new RpcError('RPC 响应缺少 result');
+      return result.result;
+  }
+  return {
+    login:token=>request('/api/login',{token}),logout:()=>request('/api/logout',{},undefined,true),
+    async version(){
+      const response=await fetcher('/version',{credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'}});
+      if(!response.ok)throw new RpcError('无法读取工作台版本（HTTP '+response.status+'）',response.status);
+      return await response.json();
+    },
+    call:(method,params,timeout,signal)=>call(workspace(),method,params,timeout,signal),
+    callAt:(scope,method,params,timeout)=>call(scope||null,method,params,timeout),
+    host:(method,params,timeout)=>{if(!method.startsWith('workbench.'))throw new RpcError('宿主接口方法无效');return call(undefined,method,params,timeout);},
+  };
+}

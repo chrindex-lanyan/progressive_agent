@@ -1,0 +1,748 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {webcrypto} from 'node:crypto';
+import {createState,selectSession,approvalChecks} from '../../static/state.mjs';
+import {createActions,confirmLogout} from '../../static/actions.mjs';
+import {applyApprovalList,createEvents} from '../../static/events.mjs';
+import {Node,doc} from './fake-dom.mjs';
+const ACK_ID='37c2c51d-17df-420f-a25a-1abfa332dbcb';
+function ackImage(source){
+  return {source:{...source},asset:{sha256:'a'.repeat(64),bytes:128},media_type:'image/png',width:1,height:2};
+}
+function uploadAck(params){
+  return {session_id:params.session_id,queued:true,input:{
+    id:ACK_ID,session_id:params.session_id,operation_id:params.operation_id,
+    content:params.text,images:params.images.map(ackImage),
+  }};
+}
+function fixture(handler=async()=>({}),imageUploads=null,documentUploads=null,confirm,onRefresh){
+  if(imageUploads)imageUploads={
+    readyMetadata:sources=>sources.map(source=>{
+      const image=ackImage(source);
+      return {...source,...image.asset,media_type:image.media_type,width:image.width,height:image.height,locallyInitiated:true};
+    }),
+    ...imageUploads,
+  };
+  const nodes=new Map();const node=id=>{if(!nodes.has(id))nodes.set(id,Object.assign(new Node('div'),{value:'',disabled:false,hidden:false,checked:false}));return nodes.get(id);};
+  const fakeDocument={...doc,getElementById:node};
+  const documentDescriptor=Object.getOwnPropertyDescriptor(globalThis,'document');
+  if(documentDescriptor&&documentDescriptor.configurable===false&&globalThis.document){
+    // Browsers cannot replace the document; shadow only the methods used here.
+    for(const key of ['createElement','createTextNode','getElementById'])globalThis.document[key]=fakeDocument[key];
+  }else globalThis.document=fakeDocument;
+  Object.defineProperty(globalThis,'crypto',{value:webcrypto,configurable:true});
+  const state=createState();state.authenticated=true;selectSession(state,{id:'a'});
+  state.info={model_runtime:{configured:true,ready:true,storage_poisoned:false}};
+  state.data={session:{id:'a'},metadata:{lifecycle:'active'},controls:{}};
+  state.capabilities=new Set(['session.submit','session.command','session.stop','session.resume','session.prompt.set','session.model.select','session.archive','session.restore','session.delete','approval.decide','tool.verification.submit']);
+  const calls=[],errors=[],refreshes=[];const rpc={async call(method,params){calls.push({method,params});return handler(method,params);}};
+  const actions=createActions({state,rpc,render(){},refresh(){refreshes.push('reconcile');onRefresh?.();},loadSessions(){},onError:(error,target)=>{
+    errors.push(error);if(target){node(target).textContent=error.message;node(target).className='status is-error';}
+  },imageUploads,documentUploads,confirm});
+  return {state,node,calls,errors,refreshes,actions,rpc};
+}
+test('actual send action keeps unknown slash draft and never submits it as model input',async()=>{
+  const f=fixture(async()=>{throw new Error('unknown command');});f.node('composer-input').value='  /unknown preserve  ';
+  await f.actions.send();assert.equal(f.calls.length,1);assert.equal(f.calls[0].method,'session.command');assert.equal(f.node('composer-input').value,'  /unknown preserve  ');assert.equal(f.errors.length,1);
+});
+test('actual send action preserves raw message and clears only accepted unchanged draft',async()=>{
+  const f=fixture();f.node('composer-input').value='  raw\n    input  ';await f.actions.send();
+  assert.equal(f.calls[0].params.text,'  raw\n    input  ');assert.ok(f.calls[0].params.operation_id);assert.equal(f.node('composer-input').value,'');
+  assert.equal(f.node('composer-input').focused,true,'submit returns focus to the composer');
+});
+
+test('image submit preserves original paths and reuses operation after ambiguous failure',async()=>{
+  let attempts=0;const f=fixture(async()=>{if(++attempts===1)throw Error('connection lost');return {};});
+  f.state.capabilities.add('session.input.images');f.state.info.image_input_limits={version:1,source:'workspace_path',formats:['image/png','image/jpeg']};
+  f.node('composer-input').value='describe';f.node('composer-images').value='images/a.png\nimages/b.jpg';
+  await f.actions.send();assert.equal(f.node('composer-images').value,'images/a.png\nimages/b.jpg');
+  await f.actions.send();assert.equal(f.calls.length,2);assert.deepEqual(f.calls[0].params,f.calls[1].params);
+  assert.deepEqual(f.calls[0].params.images,[{path:'images/a.png'},{path:'images/b.jpg'}]);
+  assert.equal(f.node('composer-images').value,'');assert.equal(f.state.pendingSubmissions.size,0);
+});
+test('image paths cannot be silently dropped on old Core or a control command',async()=>{
+  const f=fixture();f.node('composer-input').value='describe';f.node('composer-images').value='image.png';await f.actions.send();assert.equal(f.calls.length,0);
+  f.state.capabilities.add('session.input.images');f.state.info.image_input_limits={version:1,source:'workspace_path',formats:['image/png','image/jpeg']};
+  f.node('composer-input').value='/stop';await f.actions.send();assert.equal(f.calls.length,0);assert.equal(f.errors.length,2);
+});
+test('accepted image submission cannot clear an edited attachment draft',async()=>{
+  let resolve;const f=fixture(()=>new Promise(r=>resolve=r));f.state.capabilities.add('session.input.images');f.state.info.image_input_limits={version:1,source:'workspace_path',formats:['image/png','image/jpeg']};
+  f.node('composer-input').value='describe';f.node('composer-images').value='first.png';const pending=f.actions.send();
+  f.node('composer-images').value='next.jpg';resolve({});await pending;assert.equal(f.node('composer-images').value,'next.jpg');
+});
+test('late accepted action cannot clear newly selected session draft or status',async()=>{
+  let resolve;const f=fixture(()=>new Promise(r=>{resolve=r;}));f.node('composer-input').value='old';const pending=f.actions.send();
+  selectSession(f.state,{id:'b'});f.node('composer-input').value='new';f.node('chat-status').textContent='new session';resolve({});await pending;
+  assert.equal(f.node('composer-input').value,'new');assert.equal(f.node('chat-status').textContent,'new session');
+});
+test('pending action suppresses duplicate click without retrying accepted work',async()=>{
+  let resolve;const f=fixture(()=>new Promise(r=>{resolve=r;}));f.node('composer-input').value='once';const first=f.actions.send();await f.actions.send();assert.equal(f.calls.length,1);resolve({});await first;
+});
+function modelDraft(f){
+  f.state.catalog={providers:{p:{models:{new:{}}}}};
+  f.node('model-provider').value='p';f.node('model-select').value='new';f.state.modelDirty=true;
+}
+test('live model admission keeps legacy and stop-only gates and displays a server rejection',async()=>{
+  const failure=Object.assign(Error('active native continuation protects this model'),{data:{code:'live_model_protected'}});
+  const f=fixture(async()=>{throw failure;});modelDraft(f);
+  f.state.data.active_run_id='r';
+  await f.actions.model();assert.deepEqual(f.calls,[]);
+  f.state.capabilities.add('session.settings.live');
+  for(const flag of ['control_persistence_pending','management_pending']){
+    f.state.data[flag]=true;await f.actions.model();f.state.data[flag]=false;
+  }
+  f.state.data.controls.needs_review=true;await f.actions.model();f.state.data.controls.needs_review=false;
+  f.state.capabilities.add('workspace.get');await f.actions.model();
+  f.state.workspaceLifecycle={execution_available:true};
+  await f.actions.prompt(false);await f.actions.lifecycle('archive');await f.actions.resume();
+  assert.deepEqual(f.calls,[]);
+  await f.actions.model();
+  assert.deepEqual(f.calls.map(call=>call.method),['session.model.select']);
+  assert.deepEqual(f.errors,[failure]);assert.deepEqual(f.refreshes,[]);
+  assert.equal(f.state.modelDirty,true);
+  assert.equal(f.node('model-status').textContent,failure.message);
+  assert.match(f.node('model-status').className,/is-error/);
+});
+test('a live model receipt arriving after an operation hint cannot replace active preview or the newer projection',async()=>{
+  const session={id:'a'},event={event_id:'e1',seq:'1',type:'audit.note',payload:{}};
+  const metadata=(revision,model_id)=>({lifecycle:'active',revision,selection:{provider_id:'p',model_id}});
+  let data={session,active_run_id:'r',metadata:metadata(1,'old'),controls:{},window:{rounds:1}}, finish;
+  const f=fixture(async(method,params)=>{
+    if(method==='session.state')return data;
+    if(method==='session.events')return {events:params.after_seq==='0'?[event]:[],next_seq:'1'};
+    if(method==='session.transcript')return {messages:[],next_seq:params.after_seq};
+    if(method==='session.model.select')return new Promise(resolve=>{finish=resolve;});
+    assert.fail('unexpected RPC: '+method);
+  });
+  modelDraft(f);
+  for(const cap of ['session.settings.live','session.state.window'])f.state.capabilities.add(cap);
+  let socket,scheduled;
+  class Socket{constructor(){socket=this;}close(){}}
+  const clock={setTimeout(fn){scheduled=fn;return 1;},clearTimeout(){scheduled=null;},setInterval(){return 2;},clearInterval(){}};
+  const controller=createEvents({state:f.state,rpc:f.rpc,onChange(){},onError:error=>f.errors.push(error),onConnection(){},
+    WebSocketClass:Socket,location:{protocol:'http:',host:'test'},clock});
+  const notice=(method,params)=>socket.onmessage({data:JSON.stringify({method,params})});
+  try{
+    controller.start();socket.onopen();await scheduled();scheduled=null;
+    notice('model.preview',{session_id:'a',run_id:'r',step_id:'s',attempt_id:'attempt',preview:{message:{content:'streaming'}}});
+    const preview=f.state.preview;assert.equal(preview.preview.message.content,'streaming');
+    const pending=f.actions.model();
+    const {method,params}=f.calls.at(-1);
+    assert.equal(method,'session.model.select');assert.match(params.operation_id,/^[0-9a-f-]{36}$/);
+    assert.deepEqual(params,{session_id:'a',operation_id:params.operation_id,selection:{provider_id:'p',model_id:'new'}});
+    const saved=metadata(2,'new');
+    data={...data,metadata:metadata(3,'later')};
+    notice('session.state',{session_id:'a',operation_id:params.operation_id,metadata:saved});
+    assert.equal(f.state.data.metadata.revision,1,'the notice is not a session state');
+    await scheduled();
+    assert.equal(f.state.data,data);
+    finish({metadata:saved,operation:{operation_id:params.operation_id}});await pending;
+    assert.equal(f.state.data,data);assert.equal(f.state.data.metadata.revision,3);
+    assert.equal(f.state.preview,preview);assert.deepEqual([...f.state.events.values()],[event]);
+    assert.equal(f.state.eventCursor,'1');assert.equal(f.state.modelDirty,false);
+    assert.deepEqual(f.refreshes,['reconcile']);assert.deepEqual(f.errors,[]);
+    assert.match(f.node('model-status').textContent,/已保存.*下一个推理步骤生效/);
+    const stateReads=f.calls.filter(call=>call.method==='session.state');
+    assert.equal(stateReads.length,2);assert.deepEqual(stateReads.at(-1),{method:'session.state',params:{session_id:'a',window:true}});
+  }finally{controller.stop();}
+});
+test('prompt save distinguishes empty override from null clearing',async()=>{
+  const f=fixture();f.node('prompt-override').value='';await f.actions.prompt(false);await f.actions.prompt(true);
+  assert.equal(f.calls[0].params.prompt,'');assert.equal(f.calls[1].params.prompt,null);assert.ok(f.calls.every(c=>c.method==='session.prompt.set'));
+  assert.ok(f.calls.every(c=>!Object.hasOwn(c.params,'mode')),'legacy override/clear request shape must stay unchanged');
+});
+test('prompt append sends exact suffix and explicit mode without frontend concatenation',async()=>{
+  const f=fixture();f.node('prompt-mode').value='append';f.node('prompt-override').value='  追加原文\n';await f.actions.prompt(false);
+  assert.deepEqual(f.calls[0].params,{session_id:'a',operation_id:f.calls[0].params.operation_id,prompt:'  追加原文\n',mode:'append'});
+  assert.equal(f.state.promptDirty,false);
+  f.node('prompt-override').value='';await f.actions.prompt(false);
+  assert.match(f.node('prompt-status').textContent,/空追加：继承提示不变/);
+});
+test('unknown outcome blocks UI sends and resume without a verification call',async()=>{
+  const f=fixture();f.state.data.controls={user_stopped:true,needs_review:true};
+  f.node('composer-input').value='next task';
+  await f.actions.send();await f.actions.resume();await f.actions.retrySubmission();
+  assert.equal(f.calls.length,0);
+  assert.equal(f.actions.verify,undefined);
+  assert.equal(f.node('composer-input').value,'next task');
+  assert.equal(f.state.data.controls.needs_review,true);
+});
+const UNKNOWN_CALL='8adb276f-7e94-4eab-a83c-47c5345d1684';
+const UNKNOWN_EVENT='79262b94-e0cf-4f44-97e9-d8dd26a8e226';
+const reviewCapabilities=['tool.verification.list','tool.verification.acknowledge'];
+const unknownCall={call_id:UNKNOWN_CALL,primary_event_id:UNKNOWN_EVENT,primary_seq:'350',tool:'command.execute',arguments_preview:'not shown'};
+const unknownSnapshot={session_id:'a',unresolved:[unknownCall],unresolved_total:1};
+const pausedAfterReview={user_stopped:true,needs_review:false,budget_exhausted:false};
+function outcomeReceipt(params,{alreadyRecorded=false,controls=pausedAfterReview}={}){
+  const {session_id,operation_id,call_id,primary_event_id}=params;
+  return {session_id,operation_id,already_recorded:alreadyRecorded,controls,verification:{
+    session_id,operation_id,call_id,primary_event_id,resolution:'acknowledged_unknown',
+    event_id:'dbdc6cd9-6985-4dd6-95ed-f4c9ccdee715',input_id:'2015ef99-de0d-47d7-8cdb-d6aa0062d14f',
+    evidence:'The operator elected to leave this outcome unknown and continue without replay.',created_at:'2026-11-25T00:00:00Z',
+  }};
+}
+function legacyOutcomeReceipt(params,{alreadyRecorded=false,controls=pausedAfterReview}={}){
+  const {verification}=outcomeReceipt(params);
+  return {verification,...(alreadyRecorded?{already_recorded:true}:{requires_resume:true}),state:{
+    session:{id:params.session_id},metadata:{lifecycle:'active'},controls,inputs:[{content:'full legacy text'}],
+  }};
+}
+function enableOutcomeReview(f){
+  for(const capability of reviewCapabilities)f.state.capabilities.add(capability);
+  f.state.data.controls={needs_review:true};
+}
+test('outcome acknowledgment is explicit, targets one primary and never resumes',async()=>{
+  const prompts=[];let allowed=false;
+  const f=fixture(async (method,params)=>method==='tool.verification.list'?unknownSnapshot:outcomeReceipt(params),
+    null,null,text=>{prompts.push(text);return allowed;});
+  enableOutcomeReview(f);f.state.capabilities.add('session.state.window');
+  const stale=f.state.data;
+  await f.actions.acknowledgeUnknown();
+  assert.deepEqual(f.calls.map(c=>c.method),['tool.verification.list']);
+  assert.match(prompts[0],/command[.]execute #350/);
+  assert.doesNotMatch(prompts[0],/not shown/);
+  assert.equal(f.state.data.controls.needs_review,true);
+  allowed=true;await f.actions.acknowledgeUnknown();
+  assert.deepEqual(f.calls.map(c=>c.method),['tool.verification.list','tool.verification.list','tool.verification.acknowledge']);
+  const ack=f.calls.at(-1).params;
+  assert.deepEqual(ack,{session_id:'a',operation_id:ack.operation_id,call_id:UNKNOWN_CALL,primary_event_id:UNKNOWN_EVENT});
+  assert.notEqual(ack.operation_id,UNKNOWN_CALL);
+  assert.equal(f.state.data,stale,'the receipt must not project a session state');
+  assert.equal(f.state.data.controls.needs_review,true,'the bounded refresh owns state changes');
+  assert.deepEqual(f.refreshes,['reconcile']);
+  assert.match(f.node('chat-status').textContent,/仍暂停/);
+});
+test('outcome acknowledgment drops stale reads and cannot run on inactive or old Core',async()=>{
+  let reply;
+  const f=fixture(()=>new Promise(resolve=>{reply=resolve;}),null,null,()=>{assert.fail('must not confirm after switching');});
+  f.state.data.controls.needs_review=true;
+  await f.actions.acknowledgeUnknown();assert.equal(f.calls.length,0);
+  enableOutcomeReview(f);f.state.data.active_run_id='running';
+  await f.actions.acknowledgeUnknown();assert.equal(f.calls.length,0);
+  f.state.data.active_run_id=null;
+  const pending=f.actions.acknowledgeUnknown();
+  await f.actions.acknowledgeUnknown();assert.equal(f.calls.length,1);
+  selectSession(f.state,{id:'b'});reply(unknownSnapshot);await pending;
+  assert.deepEqual(f.calls.map(c=>c.method),['tool.verification.list']);
+});
+test('a stale tab reconciles the exact acknowledgement after another tab resumed without claiming a pause',async()=>{
+  let verification=null, controls={...pausedAfterReview,needs_review:true};
+  const handler=async (method,params)=>{
+    if(method==='tool.verification.list')return verification
+      ?{session_id:'a',unresolved:[],unresolved_total:0,verifications:[verification]}:unknownSnapshot;
+    if(method==='tool.verification.acknowledge'){
+      if(verification){
+        assert.equal(params.operation_id,verification.operation_id);
+        return outcomeReceipt(params,{alreadyRecorded:true,controls});
+      }
+      controls=pausedAfterReview;
+      const receipt=outcomeReceipt(params,{controls});verification=receipt.verification;return receipt;
+    }
+    if(method==='session.resume'){controls={...controls,user_stopped:false};return {};}
+    assert.fail('unexpected RPC: '+method);
+  };
+  const staleTab=fixture(handler,null,null,()=>assert.fail('must not reconfirm a committed result'));
+  const staleDocument=globalThis.document,staleGetDocument=staleDocument.getElementById;enableOutcomeReview(staleTab);
+  staleTab.state.data.controls={...controls};
+  const operatorTab=fixture(handler,null,null,()=>true);enableOutcomeReview(operatorTab);
+  await operatorTab.actions.acknowledgeUnknown();
+  // Tab B has pulled state and its operator explicitly resumes. Tab A has not yet reconciled.
+  operatorTab.state.data.controls=controls;
+  await operatorTab.actions.resume();
+  assert.equal(controls.user_stopped,false);
+  assert.equal(staleTab.state.data.controls.needs_review,true);
+
+  if(staleDocument===globalThis.document)staleDocument.getElementById=staleGetDocument;else globalThis.document=staleDocument;
+  await staleTab.actions.acknowledgeUnknown();
+  assert.deepEqual(staleTab.calls,[
+    {method:'tool.verification.list',params:{session_id:'a'}},
+    {method:'tool.verification.acknowledge',params:{session_id:'a',operation_id:verification.operation_id,
+      call_id:UNKNOWN_CALL,primary_event_id:UNKNOWN_EVENT}},
+  ]);
+  assert.deepEqual(staleTab.errors,[]);assert.deepEqual(staleTab.refreshes,['reconcile']);
+  const message=staleTab.node('chat-status').textContent;
+  assert.match(message,/已核对原来的未知结果记录/);assert.match(message,/会话未暂停/);
+  assert.doesNotMatch(message,/仍暂停|选择「恢复运行」/);
+});
+test('a reconciled receipt uses current pause and review flags, not the old list response',async()=>{
+  const params={session_id:'a',operation_id:ACK_ID,call_id:UNKNOWN_CALL,primary_event_id:UNKNOWN_EVENT};
+  const {verification}=outcomeReceipt(params);
+  for(const [controls,message] of [
+    [pausedAfterReview,/仍暂停/],
+    [{...pausedAfterReview,needs_review:true},/还有待处理的未知结果/],
+    [{...pausedAfterReview,user_stopped:false,budget_exhausted:true},/未手动暂停.*预算已耗尽/],
+  ]){
+    const f=fixture(async (method,request)=>method==='tool.verification.list'
+      ?{session_id:'a',unresolved:[],unresolved_total:0,verifications:[verification]}
+      :outcomeReceipt(request,{alreadyRecorded:true,controls}),null,null,()=>assert.fail('already recorded'));
+    enableOutcomeReview(f);await f.actions.acknowledgeUnknown();
+    assert.deepEqual(f.calls.map(call=>call.method),['tool.verification.list','tool.verification.acknowledge']);
+    assert.match(f.node('chat-status').textContent,message);
+    if(controls.needs_review||!controls.user_stopped)assert.doesNotMatch(f.node('chat-status').textContent,/选择「恢复运行」/);
+  }
+});
+test('old Core acknowledgement receipts keep strict identity and never project full state',async()=>{
+  const params={session_id:'a',operation_id:ACK_ID,call_id:UNKNOWN_CALL,primary_event_id:UNKNOWN_EVENT};
+  const {verification}=outcomeReceipt(params);
+  for(const alreadyRecorded of [false,true]){
+    const controls={...pausedAfterReview,user_stopped:!alreadyRecorded};
+    const snapshot=alreadyRecorded?{session_id:'a',unresolved:[],unresolved_total:0,verifications:[verification]}:unknownSnapshot;
+    const f=fixture(async (method,request)=>method==='tool.verification.list'?snapshot:
+      legacyOutcomeReceipt(request,{alreadyRecorded,controls}),null,null,()=>!alreadyRecorded);
+    enableOutcomeReview(f);const stale=f.state.data;
+    await f.actions.acknowledgeUnknown();
+    assert.deepEqual(f.errors,[]);assert.deepEqual(f.refreshes,['reconcile']);
+    assert.equal(f.state.data,stale);
+    assert.match(f.node('chat-status').textContent,alreadyRecorded?/已核对.*未暂停/:/已保留.*仍暂停/);
+  }
+});
+test('a mismatched or mixed acknowledgement receipt requests reconciliation instead of projecting success',async()=>{
+  for(const reply of [
+    params=>outcomeReceipt({...params,primary_event_id:ACK_ID}),
+    params=>legacyOutcomeReceipt({...params,operation_id:ACK_ID}),
+    params=>({...legacyOutcomeReceipt(params),controls:null}),
+  ]){
+    const f=fixture(async (method,params)=>method==='tool.verification.list'?unknownSnapshot:reply(params),null,null,()=>true);
+    enableOutcomeReview(f);await f.actions.acknowledgeUnknown();
+    assert.match(f.errors[0].message,/确认回执与本次请求不匹配/);
+    assert.deepEqual(f.refreshes,['reconcile']);
+    assert.equal(f.state.data.controls.needs_review,true);
+  }
+});
+test('an acknowledgement state hint makes another tab read the bounded projection',async()=>{
+  let controls={...pausedAfterReview,needs_review:true};
+  const f=fixture(async (method,params)=>{
+    if(method==='session.events')return {events:[],next_seq:params.after_seq};
+    if(method==='session.transcript')return {messages:[],next_seq:params.after_seq};
+    if(method==='session.state')return {session:{id:'a'},metadata:{lifecycle:'active'},controls,window:{}};
+    assert.fail('unexpected RPC: '+method);
+  });
+  f.state.capabilities.add('session.state.window');
+  let socket,scheduled=null;
+  class Socket{constructor(){socket=this;}close(){}}
+  const clock={setTimeout(fn,ms){scheduled={fn,ms};return 1;},clearTimeout(){scheduled=null;},setInterval(){return 2;},clearInterval(){}};
+  const controller=createEvents({state:f.state,rpc:f.rpc,onChange(){},onError:error=>f.errors.push(error),onConnection(){},
+    WebSocketClass:Socket,location:{protocol:'http:',host:'test'},clock});
+  try{
+    controller.start();socket.onopen();await scheduled.fn();scheduled=null;
+    assert.equal(f.state.data.controls.needs_review,true);
+    const before=f.calls.length;controls=pausedAfterReview;
+    socket.onmessage({data:JSON.stringify({method:'session.state',params:{session_id:'other'}})});
+    assert.equal(scheduled,null);
+    socket.onmessage({data:JSON.stringify({method:'session.state',params:{session_id:'a'}})});
+    assert.equal(scheduled.ms,180);assert.equal(f.calls.length,before);
+    await scheduled.fn();
+    assert.deepEqual(f.calls.slice(before).filter(call=>call.method==='session.state'),[{method:'session.state',params:{session_id:'a',window:true}}]);
+    assert.deepEqual(f.state.data.controls,pausedAfterReview);assert.deepEqual(f.errors,[]);
+  }finally{controller.stop();}
+});
+test('approval action refuses historical or non-current approvals',async()=>{
+  const f=fixture();f.state.data.pending_approval_id='pending';f.state.approvals=[{id:'old',status:'approved'},{id:'pending',status:'pending'}];
+  await f.actions.decide('old',true,'reason');assert.equal(f.calls.length,0);
+  await f.actions.decide('pending',false,'  raw reason  ');assert.equal(f.calls.length,1);assert.equal(f.calls[0].params.reason,'  raw reason  ');
+});
+test('restore does not auto resume and unsupported actions do not send RPC',async()=>{
+  const f=fixture();f.state.data.metadata.lifecycle='archived';await f.actions.lifecycle('restore');assert.deepEqual(f.calls.map(c=>c.method),['session.restore']);
+  f.state.capabilities.delete('session.restore');await f.actions.lifecycle('restore');assert.equal(f.calls.length,1);
+});
+test('stop remains a separate request while a submit action is pending',async()=>{
+  let resolve;const f=fixture(method=>method==='session.submit'?new Promise(r=>{resolve=r;}):Promise.resolve({}));
+  f.node('composer-input').value='work';const sending=f.actions.send();await f.actions.stop('immediate');assert.deepEqual(f.calls.map(c=>c.method),['session.submit','session.stop']);resolve({});await sending;
+});
+
+test('question answer uses deterministic operation per normalized answer and suppresses duplicate clicks',async()=>{
+  let release,pending=true;const f=fixture(method=>{if(method!=='question.answer')return Promise.resolve({});if(pending){pending=false;return new Promise(resolve=>{release=resolve;});}return Promise.resolve({accepted:true,effective:false,question:{id:'q'}});});
+  f.state.capabilities.add('question.answer');f.state.data.pending_question_id='q';
+  f.state.questions=[{id:'q',status:'pending'}];
+  const answer={text:null,option_ids:['opt_1','opt_3']};
+  const first=f.actions.answerQuestion('q',answer);
+  while(f.calls.length===0)await new Promise(resolve=>setTimeout(resolve,0));
+  await f.actions.answerQuestion('q',answer);assert.equal(f.calls.length,1);
+  release({accepted:true,effective:true,question:{id:'q'}});await first;
+  const firstOperation=f.calls[0].params.operation_id;
+  await f.actions.answerQuestion('q',{text:null,option_ids:['opt_1','opt_3']});
+  assert.equal(f.calls[1].params.operation_id,firstOperation);
+  await f.actions.answerQuestion('q',{text:null,option_ids:['opt_2']});
+  assert.notEqual(f.calls[2].params.operation_id,firstOperation);
+  assert.ok(f.calls.every(call=>call.method==='question.answer'));
+  assert.ok(f.calls.every(call=>call.method!=='approval.decide'&&call.method!=='session.submit'));
+  f.state.data.controls.user_stopped=true;await f.actions.answerQuestion('q',answer);assert.equal(f.calls.length,3);
+});
+
+
+test('state fallback question answers and cancels once while terminal list records win',async()=>{
+  const f=fixture(async method=>{
+    if(method==='question.answer')return {accepted:true,effective:true,question:{id:'q',status:'answered'}};
+    if(method==='question.cancel')return {already_closed:false,effective:true,question:{id:'q',status:'cancelled'}};
+    return {};
+  });
+  f.state.capabilities.add('question.answer');f.state.capabilities.add('question.cancel');
+  f.state.data.pending_question_id='q';f.state.data.session.pending_question_id='q';
+  f.state.data.pending_question={id:'q',status:'pending'};f.state.questions=[];
+  await f.actions.answerQuestion('q',{text:'fallback answer',option_ids:[]});
+  assert.equal(f.calls.length,1);assert.equal(f.calls[0].method,'question.answer');
+  assert.equal(f.state.questions[0].status,'answered');
+  assert.equal(f.state.data.pending_question_id,null);assert.equal(f.state.data.pending_question,null);
+  assert.equal(f.state.data.session.pending_question_id,null);
+  await f.actions.answerQuestion('q',{text:'stale duplicate',option_ids:[]});
+  assert.equal(f.calls.length,1,'terminal list record overrides the stale pending fallback');
+  f.state.questions=[];f.state.data.pending_question_id='q';f.state.data.session.pending_question_id='q';
+  f.state.data.pending_question={id:'q',status:'pending'};
+  await f.actions.cancelQuestion('q');
+  assert.equal(f.calls.length,2);assert.equal(f.calls[1].method,'question.cancel');
+  assert.equal(f.state.questions[0].status,'cancelled');
+  assert.ok(f.calls.every(call=>call.method!=='approval.decide'&&call.method!=='session.submit'));
+});
+
+test('question results update immediately and failures or terminal cancel reconcile truthfully',async()=>{
+  let fail=true;
+  const f=fixture(async method=>{
+    if(method==='question.answer'){
+      if(fail)throw new Error('indeterminate transport');
+      return {accepted:true,effective:true,question:{id:'q',status:'answered'}};
+    }
+    if(method==='question.cancel')return {already_closed:true,effective:false,question:{id:'q',status:'answered'}};
+    return {};
+  });
+  f.state.capabilities.add('question.answer');f.state.capabilities.add('question.cancel');
+  f.state.data.pending_question_id='q';f.state.questions=[{id:'q',status:'pending'}];
+  const answer={text:'literal',option_ids:[]};
+  await f.actions.answerQuestion('q',answer);
+  assert.equal(f.errors.length,1);assert.equal(f.refreshes.length,1);assert.equal(f.state.questions[0].status,'pending');
+  fail=false;await f.actions.answerQuestion('q',answer);
+  assert.equal(f.state.questions[0].status,'answered');assert.equal(f.refreshes.length,2);
+  f.state.data.pending_question_id='q';f.state.data.session.pending_question_id='q';
+  f.state.questions=[{id:'q',status:'pending'}];await f.actions.cancelQuestion('q');
+  assert.equal(f.state.questions[0].status,'answered');
+  assert.equal(f.state.data.pending_question_id,null);
+  assert.match(f.node('questions-status').textContent,/已是 answered/);
+  assert.equal(f.refreshes.length,3);
+});
+
+test('mixed submit pins ordered sources and explicit retry keeps the entire ambiguous request',async()=>{
+  const uploaded=[{upload_id:'a1'},{upload_id:'b2'}],accepted=[];
+  let attempts=0;
+  const f=fixture(async(_method,params)=>{
+    if(++attempts===1)throw Error('ambiguous bridge failure');
+    if(attempts===2)throw Object.assign(Error('original request still submitting'),{data:{code:'image_upload_busy'}});
+    return uploadAck(params);
+  },{readySources:()=>uploaded,accept:sources=>accepted.push(sources)});
+  f.state.capabilities.add('session.input.images');
+  f.state.info.image_input_limits={version:1,source:'workspace_path',formats:['image/png','image/jpeg']};
+  f.node('composer-input').value='original message';
+  f.node('composer-images').value='images/first.png\nimages/second.jpg';
+  await f.actions.send();
+  assert.deepEqual(f.calls[0].params.images,[{path:'images/first.png'},{path:'images/second.jpg'},...uploaded]);
+  assert.equal(f.state.pendingSubmissions.get('a').hasUploads,true);
+  f.node('composer-input').value='new draft';
+  f.node('composer-images').value='images/new.png';
+  await f.actions.send();
+  assert.equal(f.calls.length,1);
+  await f.actions.retrySubmission();
+  assert.deepEqual(f.calls[0],f.calls[1]);
+  assert.equal(f.state.pendingSubmissions.get('a').hasUploads,true);
+  await f.actions.retrySubmission();
+  assert.deepEqual(f.calls[0],f.calls[2]);
+  assert.equal(f.node('composer-input').value,'new draft');
+  assert.equal(f.node('composer-images').value,'images/new.png');
+  assert.deepEqual(accepted,[f.calls[0].params.images]);
+  assert.equal(f.state.pendingSubmissions.size,0);
+});
+
+test('mixed over-limit and upload control commands fail without an RPC',async()=>{
+  const f=fixture(undefined,{readySources:()=>[{upload_id:'a1'}],accept(){}});
+  f.node('composer-input').value='/stop';
+  await f.actions.send();
+  assert.equal(f.calls.length,0);
+  f.state.capabilities.add('session.input.images');
+  f.state.info.image_input_limits={version:1,source:'workspace_path',formats:['image/png','image/jpeg']};
+  f.node('composer-input').value='message';
+  f.node('composer-images').value='a\nb\nc\nd';
+  await f.actions.send();
+  assert.equal(f.calls.length,0);
+  assert.equal(f.errors.length,2);
+});
+
+test('only stable first-attempt pre-admission errors release the frozen submit request',async()=>{
+  for(const code of ['image_upload_unavailable','image_upload_submit_rejected']){
+    const f=fixture(async()=>{throw Object.assign(Error('definite refusal'),{data:{code}});},
+      {readySources:()=>[{upload_id:'a1'}],accept(){assert.fail('must not accept');}});
+    f.node('composer-input').value='keep';
+    await f.actions.send();
+    assert.equal(f.state.pendingSubmissions.size,0);
+    assert.equal(f.node('composer-input').value,'keep');
+    assert.equal(f.calls.length,1);
+  }
+});
+
+test('generic numeric or submitting errors keep the original upload submission pinned',async()=>{
+  for(const error of [
+    Object.assign(Error('invalid params'),{code:-32602}),
+    Object.assign(Error('not ready'),{code:-32000}),
+    Object.assign(Error('submitting'),{code:-32002,data:{code:'image_upload_busy'}}),
+  ]){
+    const f=fixture(async()=>{throw error;},{readySources:()=>[{upload_id:'a1'}],accept(){assert.fail('must not accept');}});
+    f.node('composer-input').value='original';
+    await f.actions.send();
+    assert.equal(f.state.pendingSubmissions.get('a').operation,f.calls[0].params.operation_id);
+    assert.deepEqual(f.state.pendingSubmissions.get('a').params.images,[{upload_id:'a1'}]);
+    await f.actions.retrySubmission();
+    assert.deepEqual(f.calls[0],f.calls[1]);
+    assert.equal(f.state.pendingSubmissions.get('a').hasUploads,true);
+  }
+});
+
+test('foreign or mismatched upload ACK cannot project state or clear the frozen request',async()=>{
+  for(const change of [
+    ack=>{ack.session_id='foreign';},
+    ack=>{ack.input.session_id='foreign';},
+    ack=>{ack.input.operation_id=ACK_ID;},
+    ack=>{ack.input.content='altered';},
+    ack=>{ack.input.images.reverse();},
+    ack=>{ack.input.images[0].source={path:'different.png'};},
+    ack=>{ack.input.images[1].source={upload_id:'different-id'};},
+    ack=>{ack.input.images[1].asset.sha256='b'.repeat(64);},
+    ack=>{ack.input.images[1].asset.bytes++;},
+    ack=>{ack.input.images[1].width++;},
+    ack=>{ack.input.images[1].media_type='image/jpeg';},
+  ]){
+    let attempts=0,accepted=0;
+    const f=fixture(async(_method,params)=>{
+      const ack=uploadAck(params);
+      // Even a valid ACK cannot set lifecycle data; reconciliation owns it.
+      ack.state={session:{id:'foreign'},metadata:{lifecycle:'archived'}};
+      if(++attempts===1)change(ack);
+      return ack;
+    },{readySources:()=>[{upload_id:'a1'}],accept(){accepted++;}});
+    f.state.capabilities.add('session.input.images');
+    f.state.info.image_input_limits={version:1,source:'workspace_path',formats:['image/png','image/jpeg']};
+    f.node('composer-input').value='original';
+    f.node('composer-images').value='safe.png';
+    await f.actions.send();
+    assert.equal(accepted,0);
+    assert.deepEqual(f.state.data.session,{id:'a'});
+    assert.equal(f.state.data.metadata.lifecycle,'active');
+    assert.equal(f.state.pendingSubmissions.get('a').operation,f.calls[0].params.operation_id);
+    assert.equal(f.refreshes.length,1);
+    await f.actions.retrySubmission();
+    assert.deepEqual(f.calls[0],f.calls[1]);
+    assert.equal(accepted,1);
+    assert.equal(f.state.pendingSubmissions.size,0);
+    assert.equal(f.state.data.metadata.lifecycle,'active');
+  }
+});
+
+test('only an uncertain image send adds a logout warning and a declined exit keeps the request',()=>{
+  const f=fixture();
+  const prompts=[];
+  const decline=message=>{prompts.push(message);return false;};
+  assert.equal(confirmLogout(f.state,false,decline),true);
+  f.state.pendingSubmissions.set('text-only',{hasUploads:false});
+  assert.equal(confirmLogout(f.state,false,decline),true);
+  const pending=Object.freeze({hasUploads:true,operation:'same-operation',params:{images:[{upload_id:'same-upload'}]}});
+  f.state.pendingSubmissions.set('other-session',pending);
+  assert.equal(confirmLogout(f.state,false,decline),false);
+  assert.equal(f.state.pendingSubmissions.get('other-session'),pending);
+  assert.equal(prompts.length,1);
+  assert.match(prompts[0],/先检查会话记录/);
+});
+
+const DOC_UPLOAD='56cb5d0b-54ab-4c71-8a5a-618cf6773cd4';
+const DOC_ID='9d2ffcc4-b266-4a75-8a4e-03d8d6079914';
+const DOCUMENT={document_id:DOC_ID,upload_id:DOC_UPLOAD,format:'pdf',media_type:'application/pdf',
+  asset:{sha256:'f'.repeat(64),bytes:2048}};
+function documentDraft(accept=()=>{}){
+  return {readySources:()=>[{upload_id:DOC_UPLOAD}],accept,readyMetadata:()=>[Object.freeze({
+    upload_id:DOC_UPLOAD,format:DOCUMENT.format,media_type:DOCUMENT.media_type,
+    sha256:DOCUMENT.asset.sha256,bytes:DOCUMENT.asset.bytes,locallyInitiated:true,
+  })]};
+}
+
+test('mixed image and document send freezes both source groups and retries the same operation',async()=>{
+  let attempts=0;
+  const accepted=[];
+  const f=fixture(async(_method,params)=>{
+    if(++attempts===1)throw Error('bridge reply lost');
+    const ack=uploadAck(params);
+    ack.input.documents=[structuredClone(DOCUMENT)];
+    if(attempts===2){ack.input.documents[0].asset.bytes++;ack.metadata={lifecycle:'archived'};}
+    return ack;
+  },{readySources:()=>[{upload_id:DOC_UPLOAD}],accept:sources=>accepted.push(['images',sources])},
+  documentDraft(sources=>accepted.push(['documents',sources])));
+  f.state.capabilities.add('session.input.images');
+  f.state.info.image_input_limits={version:1,source:'workspace_path',formats:['image/png','image/jpeg']};
+  f.node('composer-input').value='read both originals';
+  f.node('composer-images').value='original.png';
+  await f.actions.send();
+  const pending=f.state.pendingSubmissions.get('a');
+  assert.deepEqual(pending.params.images,[{path:'original.png'},{upload_id:DOC_UPLOAD}]);
+  assert.deepEqual(pending.params.documents,[{upload_id:DOC_UPLOAD}]);
+  assert.equal(Object.isFrozen(pending.params.documents[0]),true);
+  await f.actions.retrySubmission();
+  assert.equal(f.state.pendingSubmissions.get('a'),pending);
+  assert.equal(f.state.data.metadata.lifecycle,'active');
+  assert.deepEqual(accepted,[]);
+  await f.actions.retrySubmission();
+  assert.deepEqual(f.calls,[f.calls[0],f.calls[0],f.calls[0]]);
+  assert.deepEqual(accepted,[['images',pending.params.images],['documents',pending.params.documents]]);
+  assert.equal(f.state.pendingSubmissions.size,0);
+});
+
+test('document-only ACK rejects invalid or missing durable identities and never needs image metadata',async()=>{
+  for(const tamper of [
+    input=>{delete input.documents;},
+    input=>{input.documents[0].document_id='00000000-0000-0000-0000-000000000000';},
+    input=>{input.documents[0].upload_id=DOC_ID;},
+    input=>{input.documents[0].document_id=DOC_UPLOAD;},
+    input=>{input.documents[0].asset.sha256='a'.repeat(64);},
+    input=>{input.documents[0].format='docx';},
+    input=>{input.documents[0].path='pretended.pdf';},
+  ]){
+    const f=fixture(async(_method,params)=>{
+      const input={id:ACK_ID,session_id:params.session_id,operation_id:params.operation_id,content:params.text,
+        documents:[structuredClone(DOCUMENT)]};
+      tamper(input);
+      return {session_id:params.session_id,queued:true,input};
+    },null,documentDraft(()=>assert.fail('malformed ACK must not clear document')));
+    f.node('composer-input').value='original';
+    await f.actions.send();
+    assert.equal(Object.hasOwn(f.calls[0].params,'images'),false);
+    assert.equal(f.state.pendingSubmissions.get('a').hasUploads,true);
+    assert.equal(f.errors.length,1);
+  }
+});
+
+test('document submission keeps ambiguous errors pinned and releases only a definite first refusal',async()=>{
+  for(const code of ['document_upload_submit_rejected','document_upload_unavailable','image_upload_unavailable','document_upload_busy']){
+    const f=fixture(async()=>{throw Object.assign(Error(code),{data:{code}});},null,documentDraft());
+    f.node('composer-input').value='original';
+    await f.actions.send();
+    assert.equal(f.state.pendingSubmissions.size,code==='document_upload_submit_rejected'?0:1);
+  }
+});
+
+function pendingApproval(f){
+  const record={id:'approval-1',status:'pending'};
+  f.state.approvals=[record];f.state.data.pending_approval_id=record.id;
+  return record;
+}
+test('approval acknowledges the stored decision without a duplicate write or stale list reopening it',async()=>{
+  let resolve;
+  const f=fixture(()=>new Promise(done=>{resolve=done;}));
+  const record=pendingApproval(f);
+  const mutation=f.state.approvalMutation;
+  const submit=f.actions.decide(record.id,true,'approved');
+  assert.match(f.node('approvals-status').textContent,/正在提交/);
+  f.actions.decide(record.id,false,'duplicate');
+  assert.equal(f.calls.length,1);
+  resolve({approval:{...record,status:'approved'},effective:true});
+  await submit;
+  assert.equal(f.state.approvals[0].status,'approved');
+  assert.match(f.node('approvals-status').textContent,/审批决定已记录/);
+  assert.equal(applyApprovalList(f.state,[record],mutation),false);
+  f.actions.decide(record.id,true,'duplicate after acknowledgement');
+  assert.equal(f.calls.length,1);
+  assert.equal(f.refreshes.length,1);
+});
+test('approval failure blocks resubmission until a fresh read confirms the durable status',async()=>{
+  const f=fixture(async()=>{throw Error('connection closed');});
+  const record=pendingApproval(f);
+  const mutation=f.state.approvalMutation;
+  await f.actions.decide(record.id,true,'approved');
+  assert.equal(f.errors[0].message,'connection closed');
+  assert.equal(f.refreshes.length,1);
+  assert.equal(applyApprovalList(f.state,[record],mutation),false);
+  f.actions.decide(record.id,true,'duplicate before reconciliation');
+  assert.equal(f.calls.length,1);
+  assert.equal(applyApprovalList(f.state,[{...record,status:'denied'}],f.state.approvalMutation),true);
+  assert.deepEqual(approvalChecks(f.state).get(record.id),{id:record.id,result:'denied'});
+  f.actions.decide(record.id,true,'duplicate after terminal confirmation');
+  assert.equal(f.calls.length,1);
+});
+
+for(const switchWhileInFlight of [false,true])test(`approval 503 survives A→B→A (in flight: ${switchWhileInFlight})`,async()=>{
+  let reject;
+  const f=fixture(()=>new Promise((_,fail)=>{reject=fail;}));
+  f.state.workbench=true;f.state.workspaceId='workspace-1';
+  const select=(id,workspace='workspace-1')=>{
+    f.state.workspaceId=workspace;selectSession(f.state,{id});
+    f.state.data={session:{id},metadata:{lifecycle:'active'},controls:{}};
+    return pendingApproval(f);
+  };
+  const record=pendingApproval(f);
+  const request=f.actions.decide(record.id,true,'first');
+  const fail=()=>reject(Object.assign(Error('Core unavailable'),{status:503}));
+  if(!switchWhileInFlight){fail();await request;}
+  select('b');assert.equal(approvalChecks(f.state),undefined);
+  select('a','workspace-2');assert.equal(approvalChecks(f.state),undefined);
+  select('a');
+  if(switchWhileInFlight){
+    const mutation=f.state.approvalMutation;
+    applyApprovalList(f.state,[record],mutation);
+    await f.actions.decide(record.id,false,'while in flight');
+    assert.equal(f.calls.length,1);
+    fail();await request;
+    assert.equal(applyApprovalList(f.state,[record],mutation),false);
+  }
+  await f.actions.decide(record.id,false,'before fresh read');
+  assert.equal(f.calls.length,1);
+  applyApprovalList(f.state,[record],f.state.approvalMutation);
+  const retry=f.actions.decide(record.id,false,'after fresh read');
+  assert.equal(f.calls.length,2);
+  fail();await retry;
+});
+
+test('a missing approval summary never blocks a confirmed pending Deny',async()=>{
+  const f=fixture(()=>({approval:{id:'pending',status:'denied',request:{opaque:'legacy details'}},effective:true}));
+  f.state.capabilities.add('approval.window');f.state.data.pending_approval_id='pending';
+  await f.actions.decide('pending',true,'cannot allow');
+  assert.deepEqual(f.calls.map(call=>call.method),['approval.window'],'Allow re-reads the exact approval instead of deciding blind');
+  await f.actions.decide('pending',false,'deny without opening details');
+  assert.deepEqual(f.calls.slice(1),[{method:'approval.decide',params:{session_id:'a',approval_id:'pending',approved:false,reason:'deny without opening details',summary:true}}]);
+  assert.deepEqual(f.state.approvals,[]);assert.deepEqual(f.errors,[]);
+});
+
+
+test('an allow click before the approvals list hydrates re-reads the exact approval and decides',async()=>{
+  const record={id:'approval-1',status:'pending',source:'human',request:{tool:'command.execute'}};
+  const f=fixture(async method=>{
+    if(method==='approval.window')return {session_id:'a',approval:record};
+    return {approval:{...record,status:'approved',updated_at:'2026-11-02T00:00:02Z'},effective:true};
+  });
+  f.state.capabilities.add('approval.window');
+  f.state.approvals=[];f.state.data.pending_approval_id=record.id;
+  const request=f.actions.decide(record.id,true,'early click');
+  assert.match(f.node('approvals-status').textContent,/审批摘要尚未同步/,'the early click explains the bounded read instead of staying silent');
+  await request;
+  assert.deepEqual(f.calls.map(call=>call.method),['approval.window','approval.decide']);
+  assert.deepEqual(f.calls[0].params,{session_id:'a',approval_id:record.id});
+  assert.deepEqual(f.calls[1].params,{session_id:'a',approval_id:record.id,approved:true,reason:'early click',summary:true});
+  assert.equal(f.state.approvals[0].status,'approved');
+});
+
+test('an early allow click without a matching summary is explained, never silently dropped',async()=>{
+  const f=fixture();
+  f.state.capabilities.add('approval.window');
+  f.state.data.pending_approval_id='approval-1';f.state.approvals=[];
+  await f.actions.decide('approval-1',true,'early click');
+  assert.ok(!f.calls.some(call=>call.method==='approval.decide'),'Allow is never sent without a confirmed pending record');
+  assert.match(f.node('approvals-status').textContent,/未收到该审批的最新状态/);
+  assert.match(f.node('approvals-status').className,/is-error/);
+});
+
+test('a recorded approval clears a stale network-unreachable banner',async()=>{
+  const f=fixture(()=>({approval:{id:'approval-1',status:'approved'},effective:true}));
+  const record=pendingApproval(f);
+  const chat=f.node('chat-status');
+  chat.textContent='无法连接本地 Core（服务可能未运行或连接已断开）。请点右上角菜单「重新连接」，或重启 Core 后刷新页面重试。；没有自动重试。';
+  await f.actions.decide(record.id,true,'ok');
+  assert.equal(chat.textContent,'');
+});
+
+test('a successful decision leaves unrelated chat status untouched',async()=>{
+  const f=fixture(()=>({approval:{id:'approval-1',status:'approved'},effective:true}));
+  const record=pendingApproval(f);
+  f.node('chat-status').textContent='已发送；本轮运行会继续。';
+  await f.actions.decide(record.id,true,'ok');
+  assert.equal(f.node('chat-status').textContent,'已发送；本轮运行会继续。');
+});

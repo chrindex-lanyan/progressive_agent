@@ -1,0 +1,390 @@
+// Read-only context/usage projection. It never calls RPC, mutates controls,
+// compacts, stops or resumes anything; unavailable numbers stay "不可得".
+import {$} from './dom.mjs';
+
+export function tokenText(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? String(value) : '不可得';
+}
+export function estimatedInputText(value) {
+  return Number.isFinite(value) && value >= 0 ? String(value) : '不可得';
+}
+export function budgetSourceText(source) {
+  if (source === 'model_window') return '跟随模型';
+  if (source === 'operator_cap') return '人工上限';
+  return '不可用';
+}
+function configuredContextBudgetText(value) {
+  if (value === null) return '未设置';
+  if (Number.isSafeInteger(value) && value >= 0) return String(value);
+  return '不可用';
+}
+export function contextWindowSourceText(source) {
+  if (source === 'declared') return '模型声明';
+  if (source === 'legacy_harness_budget') return '人工上限';
+  if (source === 'default_fallback') return '通用回退（非模型声明）';
+  return '不可用';
+}
+function outputSourceText(source) {
+  if (source === 'declared') return '模型声明';
+  if (source === 'legacy_harness_budget') return '人工上限';
+  if (source === 'default_fallback') return '通用回退';
+  return '不可用';
+}
+function objectValue(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+function firstInteger(...values) {
+  for (const value of values) {
+    if (Number.isSafeInteger(value) && value >= 0) return value;
+  }
+  return null;
+}
+function safeText(value, limit = 80) {
+  if (typeof value !== 'string') return null;
+  const text = value.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  return text ? text.slice(0, limit) : null;
+}
+function countOf(value) {
+  if (Number.isSafeInteger(value) && value >= 0) return value;
+  if (Array.isArray(value)) return value.length;
+  const object = objectValue(value);
+  if (!object) return null;
+  if (Array.isArray(object.applied)) return object.applied.length;
+  return firstInteger(object.count, object.counts, object.transforms, object.plans,
+    object.items, object.messages, object.covered_count, object.l1_count, object.l2_count,
+    object.applied);
+}
+function l1Count(compaction, latest, plan) {
+  return countOf(compaction.l1 ?? latest.l1 ?? plan.l1 ?? compaction.l1_count);
+}
+function l2Count(compaction, latest, plan) {
+  if (Object.keys(plan).length && Object.hasOwn(plan, 'l2')) {
+    const value = plan.l2;
+    if (value === null) return 0;
+    if (Number.isSafeInteger(value) && value >= 0) return value;
+    if (Array.isArray(value)) return value.length;
+    const object = objectValue(value);
+    if (object) return firstInteger(object.count, object.plans, object.l2_count, object.applied) ?? 1;
+    return 0;
+  }
+  return countOf(compaction.l2 ?? latest.l2 ?? compaction.l2_count);
+}
+function keepOf(value) {
+  if (Number.isSafeInteger(value) && value >= 0) return value;
+  if (Array.isArray(value)) return value.length;
+  const object = objectValue(value);
+  if (!object) return null;
+  return firstInteger(object.recent_messages, object.messages, object.count,
+    object.keep, object.keep_recent_messages);
+}
+function amountText(value) {
+  if (Number.isSafeInteger(value) && value >= 0) return String(value);
+  const object = objectValue(value);
+  if (!object) return '不可得';
+  const tokens = firstInteger(object.tokens, object.token_count, object.estimated_tokens);
+  if (tokens !== null) return tokens + ' 词元';
+  const bytes = firstInteger(object.bytes, object.byte_count);
+  if (bytes !== null) return bytes + ' 字节';
+  const messages = firstInteger(object.messages, object.message_count, object.count);
+  return messages !== null ? messages + ' 条' : '不可得';
+}
+function modeText(...values) {
+  for (const value of values) {
+    const mode = safeText(value, 32)?.toLowerCase();
+    if (!mode) continue;
+    if (mode === 'automatic' || mode === 'auto') return '自动';
+    if (mode === 'manual') return '手动';
+  }
+  return '不可得';
+}
+function summaryRef(compaction, summary, latest, plan) {
+  const asset = objectValue(summary.asset) ?? objectValue(compaction.asset) ?? {};
+  const summaryAsset = objectValue(summary.summary_asset) ?? {};
+  const planAsset = objectValue(plan.l2?.summary_asset) ?? {};
+  const candidates = [
+    compaction.summary_asset_ref, compaction.summary_asset_id, compaction.summary_ref,
+    compaction.summary_sha256, summary.asset_ref, summary.asset_id, summary.sha256,
+    summaryAsset.asset_ref, summaryAsset.asset_id, summaryAsset.sha256,
+    planAsset.asset_ref, planAsset.asset_id, planAsset.sha256,
+    asset.asset_ref, asset.asset_id, asset.sha256, latest.summary_asset_ref,
+  ];
+  for (const value of candidates) {
+    const ref = safeText(value, 96);
+    if (ref) return ref;
+  }
+  return '不可得';
+}
+function summaryRequests(compaction, summary, latest) {
+  return firstInteger(compaction.summary_requests, compaction.summary_request_count,
+    compaction.compaction_requests, summary.requests, summary.request_count,
+    latest.summary_requests);
+}
+export function compactionView(usage) {
+  const compaction = objectValue(usage?.compaction);
+  if (!compaction) return {visible: false, mode: '不可得', covered: '不可得',
+    before: '不可得', after: '不可得', l1: '不可得', l2: '不可得', keep: '不可得',
+    summaryRef: '不可得', requests: '不可得'};
+  const summary = objectValue(compaction.last_summary) ?? objectValue(compaction.summary) ?? {};
+  const latest = objectValue(compaction.latest) ?? objectValue(compaction.last) ?? {};
+  const plan = objectValue(compaction.plan) ?? objectValue(latest.plan) ?? {};
+  const mode = modeText(compaction.mode, latest.mode, summary.mode, plan.mode,
+    compaction.latest_mode, compaction.last_mode);
+  const covered = firstInteger(compaction.covered_count, summary.covered_count,
+    latest.covered_count, plan.covered_count, plan.l2?.covered_count,
+    compaction.covered_messages, compaction.covered);
+  const before = amountText(compaction.before ?? summary.before ?? latest.before ?? plan.before
+    ?? compaction.before_tokens ?? summary.before_tokens
+    ?? summary.before_estimate_tokens ?? plan.before_estimate_tokens);
+  const after = amountText(compaction.after ?? summary.after ?? latest.after ?? plan.after
+    ?? compaction.after_tokens ?? summary.after_tokens
+    ?? summary.after_estimate_tokens ?? plan.after_estimate_tokens);
+  const l1 = l1Count(compaction, latest, plan);
+  const l2 = l2Count(compaction, latest, plan);
+  const keep = keepOf(compaction.keep ?? latest.keep ?? plan.keep ?? plan.l2?.keep_recent_messages
+    ?? plan.l2?.l1_keep_recent_messages ?? summary.keep ?? compaction.keep_recent_messages);
+  const ref = summaryRef(compaction, summary, latest, plan);
+  const requests = summaryRequests(compaction, summary, latest);
+  const fields = {mode,
+    covered: covered === null ? '不可得' : covered + ' 条',
+    before,
+    after,
+    l1: l1 === null ? '不可得' : String(l1),
+    l2: l2 === null ? '不可得' : String(l2),
+    keep: keep === null ? '不可得' : keep + ' 条',
+    summaryRef: ref,
+    requests: requests === null ? '不可得' : requests + ' 次' +
+      (summary.reused === true ? '（最近一次应用复用了摘要，未发出新摘要请求）' : '')};
+  const meaningful = ['mode', 'covered', 'before', 'after', 'l1', 'l2', 'keep', 'summaryRef']
+    .some(key => fields[key] !== '不可得');
+  return {visible: meaningful || (requests !== null && requests > 0), ...fields};
+}
+export function usageWarning(usage) {
+  const budget = usage?.budget;
+  if (!budget || !Number.isSafeInteger(budget.remaining_context_tokens)) return null;
+  const remaining = budget.remaining_context_tokens;
+  const capacities = [];
+  if (Number.isSafeInteger(budget.context_budget_tokens) && budget.context_budget_tokens > 0) capacities.push(budget.context_budget_tokens);
+  if (Number.isSafeInteger(budget.context_window) && budget.context_window > 0) capacities.push(budget.context_window);
+  if (!capacities.length) return null;
+  const capacity = Math.min(...capacities);
+  if (remaining <= 0) return {level: 'exhausted', message: '上下文预算已耗尽（估算）。核心可能执行受保护的 L1/L2 自动压缩；也可用“压缩上下文”排队手动压缩，本页不会触发压缩、停止或恢复运行。'};
+  if (remaining / capacity < 0.1) return {level: 'near', message: '上下文预算接近耗尽（估算，剩余 ' + remaining + ' / ' + capacity + ' 词元）。核心可能执行受保护的 L1/L2 自动压缩；也可用“压缩上下文”排队手动压缩，本页不会触发压缩、停止或恢复运行。'};
+  return null;
+}
+
+function integer(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+function grouped(value) {
+  return integer(value) === null ? '—' : value.toLocaleString('en-US');
+}
+function decimal(value) {
+  return Number.isFinite(value) && value >= 0 ? value.toFixed(1) : null;
+}
+function runCounters(data) {
+  if (data?.window) return {rounds: integer(data.window.rounds), steps: integer(data.window.steps)};
+  if (!Array.isArray(data?.runs)) return {rounds: null, steps: null};
+  let steps = 0;
+  for (const run of data.runs) {
+    const count = integer(run?.steps);
+    if (count === null || !Number.isSafeInteger(steps + count)) return {rounds: data.runs.length, steps: null};
+    steps += count;
+  }
+  return {rounds: data.runs.length, steps};
+}
+function latestMainTps(usage) {
+  const steps = Array.isArray(usage?.steps) ? usage.steps : [];
+  const step = [...steps].reverse().find(item => item?.purpose === 'main');
+  const duration = integer(step?.request_duration_ms);
+  const completion = integer(step?.usage?.completion_tokens);
+  if (!step || duration === null || duration <= 0 || completion === null) {
+    return {text: '—', title: '最近主请求缺少有效的输出词元 或持久化请求耗时，输出速率不可得。'};
+  }
+  const tps = completion * 1000 / duration;
+  const text = decimal(tps);
+  if (text === null) return {text: '—', title: '最近主请求的输出速率超出可表示范围。'};
+  return {text, title: '最近主请求：' + completion + ' 输出词元 ÷ ' + (duration / 1000) + ' 秒 = ' + text + ' 词元/秒。整请求墙钟均值包含准入、排队和网络，不是流式瞬时速率。'};
+}
+function cacheRate(usage) {
+  const totals = objectValue(usage?.totals) ?? {};
+  // Older Core versions only exposed independent totals. The new field is
+  // explicitly null when no response reports a valid pair.
+  const paired = Object.hasOwn(totals, 'cache_rate_tokens');
+  const sample = paired ? objectValue(totals.cache_rate_tokens) ?? {} : totals;
+  const cached = integer(sample.cached_tokens), prompt = integer(sample.prompt_tokens);
+  if (cached === null || prompt === null || prompt <= 0) {
+    return {text: '—', title: '累计缓存词元 或有效累计输入词元 未报告，缓存命中率不可得；未报告不按 0% 处理。'};
+  }
+  if (cached > prompt) {
+    return {text: '—', title: '服务商报告的累计缓存词元 大于累计输入词元，比例异常，缓存命中率不可得。'};
+  }
+  const rate = decimal(cached * 100 / prompt);
+  if (rate === null) return {text: '—', title: '缓存命中率超出可表示范围。'};
+  return {text: rate + '%', title: '累计已报告缓存命中 ' + grouped(cached) + ' / 累计输入 ' + grouped(prompt) + ' 词元 = ' + rate + '%。' + (paired ? '仅统计同时报告两项有效计数的响应，不代表节省费用。' : '旧版 Core 仅提供独立累计值，缺失缓存计数可能压低比例。')};
+}
+function contextUse(usage) {
+  const budget = objectValue(usage?.budget) ?? {};
+  const configured = integer(budget.context_budget_tokens), window = integer(budget.context_window);
+  const prompt = integer(budget.last_prompt_tokens);
+  if (configured === null || configured <= 0 || window === null || window <= 0 || prompt === null) {
+    return {text: '—', title: '最近请求输入词元 或有效上下文上限不可得，无法计算上下文消耗百分比；预算与模型窗口必须同时有效。'};
+  }
+  const capacity = Math.min(configured, window), percent = decimal(prompt * 100 / capacity);
+  if (percent === null) return {text: '—', title: '上下文消耗百分比超出可表示范围。'};
+  return {text: '~' + percent + '%', title: '最近已报告请求输入 ' + grouped(prompt) + ' / 有效上下文上限 ' + grouped(capacity) + ' 词元（当前预算与模型窗口的较小值）≈ ' + percent + '%。这是请求时的 服务商报告的计数，不是浏览器实时分词结果。'};
+}
+export function sessionPulseView(data) {
+  const usage = objectValue(data?.usage) ?? {}, counters = runCounters(data);
+  const tps = latestMainTps(usage), cache = cacheRate(usage), context = contextUse(usage);
+  const missing = integer(usage.missing_usage);
+  return {
+    rounds: grouped(counters.rounds), steps: grouped(counters.steps),
+    tps: tps.text, tpsTitle: tps.title,
+    totalTokens: grouped(integer(usage.totals?.total_tokens)),
+    totalTitle: '累计使用的词元数（按服务商报告）。' + (missing === null ? '缺少用量数据 的响应数不可得。' : '另有 ' + missing + ' 个响应缺少可用用量数据。'),
+    cacheRate: cache.text, cacheTitle: cache.title,
+    context: context.text, contextTitle: context.title,
+  };
+}
+const compactAmount = new Intl.NumberFormat('zh-CN', {notation: 'compact', maximumFractionDigits: 2});
+export function createUsageView(state) {
+  function set(id, value) { const node = $(id); if (node) node.textContent = value; }
+  // Only validated numeric projections use this renderer, never asset references or currency.
+  function setMetric(id, value) {
+    const node = $(id);
+    if (!node) return;
+    const parts = [];
+    let offset = 0;
+    for (const match of value.matchAll(/(?<![\w.])\d+(?:\.\d+)?(?:e[+-]?\d+)?(?![\w.])/gi)) {
+      const number = Number(match[0]);
+      if (number < 10000 || number > Number.MAX_SAFE_INTEGER) continue;
+      const [whole, fraction] = match[0].split('.');
+      const exact = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (fraction === undefined ? '' : '.' + fraction);
+      const detail = document.createElement('small');
+      detail.className = 'usage-exact';
+      detail.textContent = '（' + exact + '）';
+      parts.push(value.slice(offset, match.index), compactAmount.format(number), detail);
+      offset = match.index + match[0].length;
+    }
+    if (!parts.length) { node.textContent = value; return; }
+    parts.push(value.slice(offset));
+    node.textContent = '';
+    node.append(...parts);
+  }
+  function setHidden(id, hidden) { const node = $(id); if (node) node.hidden = hidden; }
+  function setTitle(id, value) { const node = $(id); if (node) node.setAttribute('title', value); }
+  function hideCompaction() { setHidden('usage-compaction', true); }
+  function render() {
+    const session = state.session;
+    const pulse = sessionPulseView(state.data);
+    setHidden('session-pulse', !session);
+    for (const [id, value] of Object.entries({
+      'pulse-rounds': pulse.rounds, 'pulse-steps': pulse.steps, 'pulse-tps': pulse.tps,
+      'pulse-total-tokens': pulse.totalTokens, 'pulse-cache-rate': pulse.cacheRate,
+      'pulse-context': pulse.context,
+    })) set(id, value);
+    for (const [id, value] of Object.entries({
+      'pulse-tps-metric': pulse.tpsTitle, 'pulse-total-metric': pulse.totalTitle,
+      'pulse-cache-metric': pulse.cacheTitle, 'pulse-context-metric': pulse.contextTitle,
+    })) setTitle(id, value);
+    if (!$('usage-panel')) return;
+    const usage = state.data?.usage;
+    setHidden('usage-inspection', true);
+    set('usage-inspection', '');
+    if (!session) {
+      set('usage-empty', '选择会话后显示上下文用量。');
+      setHidden('usage-empty', false); setHidden('usage-body', true);
+      setHidden('usage-warning', true); setHidden('usage-summary-badge', true);
+      set('usage-summary-badge', '');
+      hideCompaction();
+      return;
+    }
+    if (!usage || typeof usage !== 'object' || Array.isArray(usage)) {
+      set('usage-empty', '当前会话尚未返回用量数据；本页不会发起额外请求。');
+      setHidden('usage-empty', false); setHidden('usage-body', true);
+      setHidden('usage-warning', true); setHidden('usage-summary-badge', true);
+      set('usage-summary-badge', '');
+      hideCompaction();
+      return;
+    }
+    setHidden('usage-empty', true); setHidden('usage-body', false);
+    const totals = usage.totals && typeof usage.totals === 'object' && !Array.isArray(usage.totals) ? usage.totals : {};
+    const budget = usage.budget && typeof usage.budget === 'object' && !Array.isArray(usage.budget) ? usage.budget : {};
+    const lastUsage = usage.last && typeof usage.last === 'object' && usage.last.usage && typeof usage.last.usage === 'object' ? usage.last.usage : {};
+    // estimated_input_tokens is approximate (request bytes / 4) and may be null; never fake a value.
+    const lastPrompt = Number.isSafeInteger(budget.last_prompt_tokens) ? budget.last_prompt_tokens
+      : (Number.isSafeInteger(lastUsage.prompt_tokens) ? lastUsage.prompt_tokens : null);
+    setMetric('usage-last-input', tokenText(lastPrompt));
+    setMetric('usage-estimated-input', estimatedInputText(usage.last?.estimated_input_tokens));
+    setMetric('usage-remaining', tokenText(budget.remaining_context_tokens));
+    setMetric('usage-budget', tokenText(budget.context_budget_tokens));
+    setMetric('usage-window', tokenText(budget.context_window));
+    setMetric('usage-prompt-total', tokenText(totals.prompt_tokens));
+    setMetric('usage-completion-total', tokenText(totals.completion_tokens));
+    setMetric('usage-total', tokenText(totals.total_tokens));
+    setMetric('usage-cached', tokenText(totals.cached_tokens));
+    setMetric('usage-cache-hit', tokenText(totals.cache_hit_tokens));
+    setMetric('usage-reasoning', tokenText(totals.reasoning_tokens));
+    setMetric('usage-requests', '模型响应：' + tokenText(usage.requests));
+    setMetric('usage-missing', '缺少可用用量数据 的响应：' + tokenText(usage.missing_usage));
+    const maxOutput = Number.isSafeInteger(budget.max_output_tokens) && budget.max_output_tokens >= 0
+      && typeof budget.max_output_source === 'string'
+      ? '；最大输出 ' + tokenText(budget.max_output_tokens) + '（' + outputSourceText(budget.max_output_source) + '）' : '';
+    setMetric('usage-source', '预算来源：' + budgetSourceText(budget.context_budget_source)
+      + '；人工输入上限：' + configuredContextBudgetText(budget.configured_context_budget_tokens)
+      + '；上下文窗口：' + contextWindowSourceText(budget.source) + maxOutput + '；剩余上下文预算为估算值。');
+    const candidate = [...(Array.isArray(usage.steps) ? usage.steps : [])].reverse().find(step =>
+      step?.purpose === 'main' && step.inspection_candidate?.version === 1 && step.inspection_candidate.advisory_only === true
+      && step.inspection_candidate.reason === 'canonical_reasoning_bytes_threshold'
+      && Number.isSafeInteger(step.inspection_candidate.reasoning_bytes) && step.inspection_candidate.reasoning_bytes >= 1024
+      && Number.isSafeInteger(step.inspection_candidate.threshold_bytes) && step.inspection_candidate.threshold_bytes >= 1024
+      && step.inspection_candidate.reasoning_bytes >= step.inspection_candidate.threshold_bytes)?.inspection_candidate;
+    if (candidate) {
+      setHidden('usage-inspection', false);
+      setMetric('usage-inspection', '最近响应中有推理长度检查提示：' + candidate.reasoning_bytes + ' 字节，达到当时设置的 ' + candidate.threshold_bytes + ' 字节阈值。仅供检查，不代表质量判断；内容保持完整。');
+    }
+    const cumulative = cumulativeView(usage.cumulative);
+    setHidden('usage-cumulative', !cumulative.visible);
+    setMetric('usage-cumulative-counts', cumulative.counts);
+    setMetric('usage-cumulative-tokens', cumulative.tokens);
+    set('usage-cumulative-cost', cumulative.cost);
+    const compaction = compactionView(usage);
+    setHidden('usage-compaction', !compaction.visible);
+    set('usage-compaction-mode', compaction.mode);
+    setMetric('usage-compaction-covered', compaction.covered);
+    setMetric('usage-compaction-before', compaction.before);
+    setMetric('usage-compaction-after', compaction.after);
+    setMetric('usage-compaction-l1', compaction.l1);
+    setMetric('usage-compaction-l2', compaction.l2);
+    setMetric('usage-compaction-keep', compaction.keep);
+    set('usage-compaction-summary', '摘要引用：' + compaction.summaryRef);
+    setMetric('usage-compaction-requests', '摘要请求：' + compaction.requests);
+    const warning = usageWarning(usage);
+    const warnNode = $('usage-warning');
+    if (warnNode) {
+      warnNode.hidden = !warning;
+      warnNode.className = 'notice usage-warning' + (warning?.level === 'exhausted' ? ' is-critical' : '');
+      setMetric('usage-warning', warning?.message ?? '');
+    }
+    const badge = $('usage-summary-badge');
+    if (badge) {
+      if (warning) { badge.hidden = false; badge.textContent = warning.level === 'exhausted' ? '已耗尽' : '接近上限'; }
+      else if (Number.isSafeInteger(usage.requests)) { badge.hidden = false; setMetric('usage-summary-badge', usage.requests + ' 次'); }
+      else { badge.hidden = true; badge.textContent = ''; }
+    }
+  }
+  return {render};
+}
+
+export function cumulativeView(value) {
+  const c = objectValue(value);
+  if (!c) return {visible:false, counts:'', tokens:'', cost:''};
+  const limit = v => v === null ? '未设置' : tokenText(v);
+  const cost = Array.isArray(c.cost_estimates) ? c.cost_estimates.filter(v => typeof v?.currency === 'string' && /^[A-Z]{3}$/.test(v.currency) && typeof v.total === 'number' && Number.isFinite(v.total) && v.total >= 0).map(v => v.currency + ' ' + v.total.toFixed(6)).join('；') : '';
+  return {
+    visible:true,
+    counts:'累计请求 ' + tokenText(c.requests) + ' / ' + limit(c.max_requests) + '（含重试、摘要、审批及成员）；未结算 ' + tokenText(c.pending_requests),
+    tokens:'已报告词元 ' + tokenText(c.reported_tokens) + '；预留/估算 ' + tokenText(c.estimated_tokens) + '；预算计量 ' + tokenText(c.charged_tokens) + ' / ' + limit(c.max_tokens) + '；用量未知的请求 ' + tokenText(c.unknown_usage_requests),
+    cost:c.cost_status === 'estimated' && cost ? '估算费用：' + cost + '（按请求时单价，非账单）' : '费用未知：缺少完整用量数据 或对应价格。',
+  };
+}

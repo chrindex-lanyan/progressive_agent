@@ -1,0 +1,2890 @@
+//! Runtime turn responsibilities.
+use super::tool_description::Version as TitleVersion;
+use super::*;
+
+/// The frozen main-request prefix. Reusing the prepared prefix in the snapshot
+/// keeps the measured body and the persisted body identical even when a system
+/// reminder contains an injection timestamp.
+#[derive(Clone)]
+pub(super) struct MainPrefix {
+    pub(super) raw_prompt: String,
+    pub(super) system: String,
+    /// Byte offset of the additive H-01 suffix in `system` for main requests.
+    pub(super) instruction_offset: Option<usize>,
+    pub(super) root_instruction_offset: Option<usize>,
+    /// Byte offset of the independently validated H-02 suffix.
+    pub(super) skills_offset: Option<usize>,
+    pub(super) policy_offset: Option<usize>,
+    pub(super) failure_reminder: Option<crate::failure_reminder::Record>,
+    pub(super) registry: Vec<Value>,
+    pub(super) tools: Vec<Value>,
+    title_version: TitleVersion,
+}
+
+pub(super) struct PrefixLayout {
+    pub(super) title_version: TitleVersion,
+    follow_user_language: bool,
+    tool_examples: prompts::ToolExampleLayout,
+    command_example: prompts::CommandExample,
+    /// Exact wire definitions owned by a validated protected response. These
+    /// are compatibility data, never the current execution registry.
+    frozen_tools: Option<Vec<Value>>,
+    /// Exact raw prompt bytes (if recorded) and composed system string from the
+    /// same validated protected snapshot, used only for compatibility probes.
+    frozen_system: Option<(Option<Vec<u8>>, String)>,
+}
+
+impl PrefixLayout {
+    fn for_version(version: TitleVersion) -> Self {
+        Self {
+            title_version: version,
+            frozen_tools: None,
+            frozen_system: None,
+            command_example: prompts::CommandExample::Policy,
+            follow_user_language: version != TitleVersion::Legacy,
+            tool_examples: match version {
+                TitleVersion::Legacy => prompts::ToolExampleLayout::Legacy,
+                TitleVersion::RequiredV1 => prompts::ToolExampleLayout::SchemaAligned,
+                TitleVersion::OptionalV2 => prompts::ToolExampleLayout::OptionalActionLabel,
+            },
+        }
+    }
+
+    pub(super) fn wire_tools(&self, registry: Vec<Value>) -> Vec<Value> {
+        let current = wire_definitions_with_version(registry, self.title_version);
+        if let Some(frozen) = &self.frozen_tools {
+            fn names(tools: &[Value]) -> std::collections::BTreeSet<&str> {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str())
+                    .collect()
+            }
+            let frozen_names = names(frozen);
+            let mut current_names = names(&current);
+            // A pre-release anchor can omit the additive host clock, including
+            // its help enum entry. Other visibility changes still go through the
+            // normal prefix validator: never restore revoked authority.
+            let clock = crate::tools::SYSTEM_TIME_TOOL;
+            let defer_clock = !frozen_names.contains(clock) && current_names.remove(clock);
+            if frozen.len() + usize::from(defer_clock) == current.len()
+                && frozen_names == current_names
+            {
+                return frozen.clone();
+            }
+        }
+        current
+    }
+
+    pub(super) fn compose(&self, raw: &str, environment: &Value, tools: &[Value]) -> String {
+        let mut base = prompts::compose_system_with_command_example(
+            raw,
+            environment,
+            tools,
+            self.tool_examples,
+            self.command_example,
+        );
+        if self.follow_user_language {
+            base.push_str(prompts::RESPONSE_LANGUAGE_GUIDANCE);
+        }
+        base
+    }
+
+    /// Resolve the system prompt and tool schemas for a compatibility preflight
+    /// probe. When a validated protected continuation snapshot already exists
+    /// with matching raw prompt and tool presence, reuse its exact frozen wire
+    /// prefix so legal effort/configuration updates are not false-rejected
+    /// because the probe lacks additive runtime tools or prompt suffixes.
+    pub(super) fn probe_prefix(
+        &self,
+        raw: &str,
+        environment: &Value,
+        definitions: Vec<Value>,
+        tools_enabled: bool,
+    ) -> (String, Vec<Value>) {
+        if let Some(frozen_tools) = &self.frozen_tools
+            && frozen_tools.is_empty() != tools_enabled
+            && let Some((frozen_prompt, frozen_system)) = &self.frozen_system
+            && frozen_prompt
+                .as_ref()
+                .is_none_or(|prompt| prompt.as_slice() == raw.as_bytes())
+        {
+            return (frozen_system.clone(), frozen_tools.clone());
+        }
+        let schemas = if tools_enabled {
+            self.wire_tools(definitions)
+        } else {
+            Vec::new()
+        };
+        let system = self.compose(raw, environment, &schemas);
+        (system, schemas)
+    }
+}
+
+/// A validated L1 plan that was measured against a rebuilt request. Assets are
+/// persisted only by `snapshot_with`; a stop between planning and snapshot
+/// leaves no journal reference to them.
+pub(super) struct PendingCompaction {
+    pub(super) plan: crate::compaction::Plan,
+    pub(super) plan_bytes: Vec<u8>,
+    pub(super) replacements: Vec<(Uuid, Vec<u8>)>,
+    /// Immutable summary asset bytes for a v2 plan; persisted by snapshot_with.
+    pub(super) summary: Option<Vec<u8>>,
+    /// Asset-only application audit appended only after the v4 main snapshot exists.
+    pub(super) summary_audit: Option<Value>,
+    pub(super) prefix: MainPrefix,
+}
+
+struct L2Input {
+    coverage: crate::compaction::L2Coverage,
+    user: Value,
+    request_sha256: String,
+    extension: Option<crate::compaction::L2Extension>,
+}
+
+struct L1Parts {
+    applied: u32,
+    replaced_bytes: u64,
+    candidates: u32,
+    transforms: Vec<crate::compaction::PlanTransform>,
+    skipped: Vec<crate::compaction::PlanSkipped>,
+    replacements: Vec<(Uuid, Vec<u8>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateFailure {
+    Budget,
+    Window,
+}
+
+impl RuntimeService {
+    /// The shared session-independent registry. Interval gating and the main
+    /// prefix consult the same plan tool entry. The session-aware prefix can
+    /// add tools after checking the protected history.
+    pub(super) fn main_registry(&self, step: &Step) -> Vec<Value> {
+        if !step.model.capabilities.tools {
+            return Vec::new();
+        }
+        let mut registry = self.tools.definitions();
+        if let Some(primary) = step.root_image_read
+            && super::root_image_tools::supported(&step.model.config)
+        {
+            registry.extend(super::root_image_tools::definitions(primary));
+            super::extend_help_names(&mut registry, &[super::root_image_tools::NAME]);
+        }
+        if step.document_sources {
+            crate::tools::enable_document_inspect_attachment(&mut registry);
+        }
+        registry.extend(super::history_tools::definitions(
+            super::history_tools::Visibility::frozen(step),
+        ));
+        if step.ssh_read {
+            registry.extend(super::ssh_tools::definitions(
+                self,
+                step.ssh_exec,
+                step.ssh_write,
+            ));
+            super::extend_help_names(
+                &mut registry,
+                &super::ssh_tools::visible_names(step.ssh_exec, step.ssh_write),
+            );
+        }
+        if step.root_read {
+            registry.extend(super::root_tools::definitions(
+                self,
+                super::history_tools::Visibility::frozen(step).root_scope(),
+                step.root_document_read,
+            ));
+        }
+        registry.extend(super::plan_tools::definitions());
+        registry.extend(super::questions::definitions());
+        registry.extend(super::progress::definitions());
+        if step.goal_available {
+            registry.extend(super::goal_tools::definitions());
+            super::extend_help_names(&mut registry, &super::goal_tools::NAMES);
+        }
+        if step.settings.compaction.enabled {
+            registry.extend(super::recall_tools::definitions());
+        }
+        if self.kb_available() {
+            registry.extend(super::kb_tools::definitions());
+            if step.kb_global_read {
+                registry.extend(super::kb_tools::global::definitions());
+            }
+            if step.kb_global_write {
+                registry.extend(super::kb_tools::global::write_definitions());
+            }
+        }
+        if step.skills.available() {
+            registry.extend(super::skills::definitions());
+        }
+        if super::search_tools::available(self) {
+            registry.extend(super::search_tools::definitions());
+        }
+        registry
+    }
+
+    #[cfg(test)]
+    pub(super) async fn main_prefix(
+        &self,
+        session: Uuid,
+        step: &Step,
+    ) -> Result<MainPrefix, RpcError> {
+        let history = self.history(session).await?;
+        self.main_prefix_from_history(session, step, &history).await
+    }
+
+    /// The caller already loaded and verified the main view. Reuse its creation
+    /// event rather than scanning the complete journal for events(session, 0, 1).
+    pub(super) async fn main_prefix_from_history(
+        &self,
+        session: Uuid,
+        step: &Step,
+        history: &[JournalEvent],
+    ) -> Result<MainPrefix, RpcError> {
+        // Mirror the pre-existing main-request rule exactly: a model without
+        // tool capability must not observe tools, registry entries or the help
+        // reminder. Only main requests can reach this prefix.
+        let read_only = self.session_team_read_only(session);
+        let mut registry = self.main_registry(step);
+        if !read_only && super::title_tools::visible_for_prefix(self, session, step).await? {
+            registry.push(super::title_tools::definition());
+        }
+        if !read_only && step.model.capabilities.tools {
+            let dynamic = super::team::dynamic_team_tools(&step.model.config);
+            let (creation, help) = self.team_creation_prefix(session, dynamic).await?;
+            if creation {
+                registry.push(super::team::creation_definition());
+            }
+            if help {
+                super::extend_help_names(&mut registry, &[super::team::CREATION_TOOL]);
+            }
+        }
+        let team_communication = step.model.capabilities.tools
+            && self
+                .team_communication_prefix(session, &step.model.config, history)
+                .await?;
+        if team_communication {
+            registry.extend([
+                super::team_messaging::send_definition(true),
+                super::team_messaging::wait_definition(),
+            ]);
+            // Dynamic Responses cannot rewrite a previously anchored help enum.
+            if !read_only && !super::team::dynamic_team_tools(&step.model.config) {
+                super::extend_help_names(&mut registry, &super::team_messaging::LEADER_NAMES);
+            }
+        }
+        if !read_only && super::web_read_tools::visible_for_prefix(self, session, step).await? {
+            registry.extend(super::web_read_tools::definitions());
+            super::extend_help_names(&mut registry, &[super::web_read_tools::NAME]);
+        }
+        if read_only {
+            let mut allowed = self.read_only_tool_names();
+            if team_communication {
+                allowed.extend(super::team_messaging::LEADER_NAMES);
+            }
+            if step.skills.available() {
+                allowed.push(super::skills::TOOL_NAME);
+            }
+            registry.retain(|definition| {
+                definition["function"]["name"]
+                    .as_str()
+                    .is_some_and(|name| allowed.contains(&name))
+            });
+            if step.model.capabilities.tools {
+                super::restrict_help_names(&mut registry, &allowed);
+            }
+        } else if step.model.capabilities.tools {
+            // Help's schema enum gets a copy that names the leader-visible set.
+            super::plan_tools::extend_help_schema(&mut registry);
+            super::extend_help_names(
+                &mut registry,
+                &super::history_tools::Visibility::frozen(step).names(),
+            );
+            if super::search_tools::available(self) {
+                super::extend_help_names(&mut registry, &["web.search"]);
+            }
+            super::questions::extend_help_schema(&mut registry);
+            super::extend_help_names(&mut registry, &super::progress::NAMES);
+            if step.settings.compaction.enabled {
+                super::extend_help_names(&mut registry, &crate::recall::NAMES);
+            }
+            if self.kb_available() {
+                super::kb_tools::extend_help_schema(&mut registry);
+            }
+            if step.skills.available() {
+                super::skills::extend_help_schema(&mut registry);
+            }
+        }
+        let layout = if crate::providers::continuation::enabled(&step.model.config) {
+            let current = step.model.config.clone();
+            let history = history.to_vec();
+            self.db(move |store| Self::request_prefix_layout(store, &history, &current))
+                .await?
+        } else {
+            PrefixLayout::for_version(TitleVersion::from_creation(
+                history
+                    .first()
+                    .ok_or_else(|| problem("missing session creation"))?,
+            )?)
+        };
+        #[cfg(test)]
+        let layout = legacy_prefix_fixture::apply(session, layout);
+        let tools = layout.wire_tools(registry.clone());
+        #[cfg(test)]
+        let tools = legacy_prefix_fixture::apply_tools(session, tools);
+        let raw_prompt = step.prompt.content.clone();
+        // Preserve the selected base prompt byte-for-byte; AGENTS content is an
+        // additive suffix, never a fifth PromptSource or an override.
+        let base = layout.compose(&raw_prompt, &self.tools.context_info(), &tools);
+        let instruction_offset = base.len();
+        let composed = format!("{base}{}", step.instructions.prompt_suffix());
+        let root_instruction_offset = composed.len();
+        let composed = format!(
+            "{composed}{}",
+            step.root_instructions
+                .as_ref()
+                .map(|r| r.prompt_suffix())
+                .unwrap_or_default()
+        );
+        let skills_offset = composed.len();
+        let composed = format!("{composed}{}", step.skills.prompt_suffix());
+        let policy_offset = composed.len();
+        let composed = format!("{composed}{}", step.settings.context_policy.suffix());
+        let append_failure = crate::providers::continuation::enabled(&step.model.config);
+        let failure_reminder = step
+            .help_reminder
+            .filter(|_| tools.iter().any(|tool| tool["function"]["name"] == "help"))
+            .map(
+                |(consecutive_failures, threshold)| crate::failure_reminder::Record {
+                    version: if append_failure { 2 } else { 1 },
+                    consecutive_failures,
+                    threshold,
+                    injected_at: step.clock["utc"].as_str().unwrap_or_default().into(),
+                    system_offset: if append_failure { 0 } else { composed.len() },
+                },
+            );
+        let system = if let Some(reminder) = &failure_reminder
+            && reminder.version == 1
+        {
+            format!("{composed}{}", reminder.suffix()?)
+        } else {
+            composed
+        };
+        Ok(MainPrefix {
+            title_version: layout.title_version,
+            failure_reminder,
+            raw_prompt,
+            system,
+            instruction_offset: Some(instruction_offset),
+            root_instruction_offset: Some(root_instruction_offset),
+            skills_offset: Some(skills_offset),
+            policy_offset: Some(policy_offset),
+            registry,
+            tools,
+        })
+    }
+
+    // Tool schemas retain their snapshot-based compatibility rule. Language
+    // and example layout pin to a matching persisted protected response, not
+    // just any snapshot: a request that never left Core cannot bind its prefix.
+    pub(super) fn request_prefix_layout(
+        store: &Storage,
+        history: &[JournalEvent],
+        current: &ProviderConfig,
+    ) -> Result<PrefixLayout, RpcError> {
+        use crate::providers::continuation;
+        let creation = history
+            .first()
+            .ok_or_else(|| problem("missing session creation"))?;
+        let mut layout = PrefixLayout::for_version(TitleVersion::from_creation(creation)?);
+        if !continuation::enabled(current) {
+            return Ok(layout);
+        }
+        // Unmarked empty snapshots contain no evidence of the old schema. A
+        // marked V2 snapshot does, even if no tools were visible on that turn.
+        if let Some(snapshot) = history.iter().rev().find(|event| {
+            event.kind == "request.snapshot"
+                && event.payload["purpose"] == "main"
+                && (event.payload.get(tool_description::VERSION_FIELD).is_some()
+                    || event.payload["tool_name_mapping"]
+                        .as_object()
+                        .is_some_and(|m| !m.is_empty()))
+                && serde_json::from_value::<ProviderConfig>(
+                    event.payload["provider_config"].clone(),
+                )
+                .is_ok_and(|config| {
+                    config.profile == current.profile && continuation::enabled(&config)
+                })
+        }) {
+            layout.title_version = TitleVersion::from_snapshot(store, snapshot)?;
+        }
+        let snapshots: std::collections::HashMap<_, _> = history
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| {
+                event.kind == "request.snapshot" && event.payload["purpose"] == "main"
+            })
+            .map(|(index, event)| (event.event_id.to_string(), (index, event)))
+            .collect();
+        let mut latest = None;
+        for (index, response) in history.iter().enumerate().rev().filter(|(_, event)| {
+            event.kind == "model.response" && event.payload["purpose"] == "main"
+        }) {
+            let Some((_, snapshot)) = response.payload["snapshot_event_id"]
+                .as_str()
+                .and_then(|id| snapshots.get(id).copied())
+                .filter(|(source_index, _)| *source_index < index)
+            else {
+                continue;
+            };
+            let Ok(source) = serde_json::from_value::<ProviderConfig>(
+                snapshot.payload["provider_config"].clone(),
+            ) else {
+                continue;
+            };
+            if source.profile != current.profile || !continuation::enabled(&source) {
+                continue;
+            }
+            let Some(digest) = snapshot.payload["request_sha256"].as_str() else {
+                continue;
+            };
+            let message = message_from(store, response)?;
+            if message.get(continuation::FIELD).is_some()
+                && continuation::validate_response(&message, &source, digest).is_ok()
+                && continuation::validate_config(&message, current).is_ok()
+            {
+                latest = Some(snapshot);
+                break;
+            }
+        }
+        if let Some(latest) = latest {
+            layout.title_version = TitleVersion::from_snapshot(store, latest)?;
+            layout.frozen_tools = Some(tool_description::frozen_tools(store, latest)?);
+            // An older snapshot may not record the boundary of the composed base.
+            layout.follow_user_language = false;
+            layout.tool_examples = prompts::ToolExampleLayout::Legacy;
+            layout.command_example = prompts::CommandExample::Legacy;
+            let system_bytes = latest
+                .payload
+                .get("system_asset")
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok())
+                .map(|system_ref| store.read_asset(&system_ref))
+                .transpose()?;
+            if let Some(system) = &system_bytes
+                && let Ok(text) = std::str::from_utf8(system)
+            {
+                let prompt_bytes = latest
+                    .payload
+                    .get("prompt_asset")
+                    .cloned()
+                    .and_then(|value| serde_json::from_value(value).ok())
+                    .map(|prompt_ref| store.read_asset(&prompt_ref))
+                    .transpose()?;
+                layout.frozen_system = Some((prompt_bytes, text.to_owned()));
+            }
+            if let Some(offset) = latest.payload["project_instructions"]["system_offset"]
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+            {
+                let system =
+                    system_bytes.ok_or_else(|| problem("protected snapshot lacks system asset"))?;
+                if let Some(base) = system.get(..offset) {
+                    layout.command_example = prompts::CommandExample::from_frozen_base(base);
+                    layout.follow_user_language =
+                        base.ends_with(prompts::RESPONSE_LANGUAGE_GUIDANCE.as_bytes());
+                    layout.tool_examples = if latest.payload["tool_name_mapping"]
+                        .as_object()
+                        .is_some_and(|m| m.is_empty())
+                        && TitleVersion::from_marker(&latest.payload)?
+                            == Some(TitleVersion::OptionalV2)
+                    {
+                        // No tool section (hence no layout tail) was emitted.
+                        prompts::ToolExampleLayout::OptionalActionLabel
+                    } else {
+                        prompts::ToolExampleLayout::from_frozen_base(base)
+                    };
+                }
+            }
+        }
+        Ok(layout)
+    }
+
+    /// Reads the main history once and keeps the raw events so L1 planning can
+    /// use frozen tool-result facts without a second storage query.
+    pub(super) async fn main_view(
+        &self,
+        session: Uuid,
+        boundary: Option<(Uuid, &Step)>,
+    ) -> Result<(Vec<Uuid>, Vec<Value>, Vec<JournalEvent>), RpcError> {
+        let boundary = boundary.map(|(run, step)| (run, step.id, step.clock.clone()));
+        let authority_installed = self.history_access.get().is_some();
+        self.db(move |s| {
+            let history = all_events(s, session)?;
+            let bound = bound_history(&history);
+            crate::root_images::verify_root_image_bindings(
+                s.get_session(session)?.workspace_id,
+                session,
+                &history,
+                &|reference| s.read_asset(reference),
+            )?;
+            let ssh = crate::remote_ssh_records::verify_audits(
+                s.get_session(session)?.workspace_id,
+                session,
+                &history,
+                &|reference| s.read_asset(reference),
+                &|| Ok(()),
+            )?;
+            if !authority_installed && !ssh.is_empty() {
+                return Err(problem("SSH history authority unavailable"));
+            }
+            let mut ids = Vec::new();
+            let mut messages = Vec::new();
+            for event in history.iter().filter(|event| {
+                is_effective_history(event, &bound)
+                    || boundary.as_ref().is_some_and(|(run, step, clock)| {
+                        crate::projection::is_pending_periodic_notice(event, *run, *step, clock)
+                    })
+            }) {
+                ids.push(event.event_id);
+                messages.push(message_from(s, event)?);
+            }
+            Ok((ids, messages, history))
+        })
+        .await
+    }
+
+    fn build_body(
+        step: &Step,
+        messages: &[Value],
+        tools: &[Value],
+    ) -> Result<(Value, Vec<u8>, usize), RpcError> {
+        Self::build_body_with_root_images(
+            step,
+            messages,
+            tools,
+            &crate::projection::RootImageProjection::default(),
+        )
+    }
+
+    pub(super) fn build_body_with_root_images(
+        step: &Step,
+        messages: &[Value],
+        tools: &[Value],
+        images: &crate::projection::RootImageProjection,
+    ) -> Result<(Value, Vec<u8>, usize), RpcError> {
+        Self::build_body_with_config(&step.model.config, messages, tools, images)
+    }
+
+    fn build_body_with_config(
+        config: &ProviderConfig,
+        messages: &[Value],
+        tools: &[Value],
+        images: &crate::projection::RootImageProjection,
+    ) -> Result<(Value, Vec<u8>, usize), RpcError> {
+        let body = chat::build_request_with_root_images(config, messages, tools, images).map_err(|error| {
+            // Only the provider's static code and kind are ever surfaced; the
+            // provider body, credentials and message text stay out of this error.
+            let provider_code = error.code();
+            let provider_kind = error.kind();
+            if provider_code.starts_with("continuation_") {
+                let message = if provider_code == "continuation_configuration_requires_user_boundary" {
+                    "reasoning effort change requires a new user message; send a message or restore the previous effort"
+                } else {
+                    "provider continuation cannot be preserved; start a new session after changing model, tools or instructions"
+                };
+                problem(message)
+                    .with_data(json!({"reason":"provider_continuation_incompatible","provider_code":provider_code,"provider_kind":provider_kind,"phase":"request_build"}))
+            } else if matches!(provider_code, "image_input_count" | "image_total_bytes_exceeded" | "image_bytes_exceeded") {
+                problem("image request limit exceeded").with_data(json!({"reason":"image_request_limit","provider_code":provider_code,"provider_kind":provider_kind,"phase":"request_build"}))
+            } else {
+                // The user-level reason stays stable and generic; the real,
+                // safe-to-display provider code is carried alongside it so
+                // run.finished and the RPC error can name the actual cause.
+                problem("context is not a legal provider request").with_data(json!({"reason":"invalid_model_request","provider_code":provider_code,"provider_kind":provider_kind,"phase":"request_build"}))
+            }
+        })?;
+        let body_bytes = encode(&body)?;
+        // Deliberately conservative, tokenizer-independent upper estimate: each
+        // UTF-8/JSON byte costs a token, plus explicit output reserve.
+        let estimate = body_bytes
+            .len()
+            .saturating_add(config.max_output_tokens as usize)
+            .saturating_add(256);
+        Ok((body, body_bytes, estimate))
+    }
+
+    /// Auxiliary reminders count toward the request gate but have no history
+    /// event ID and must never become an L1/L2 coverage candidate.
+    fn build_main_body(
+        step: &Step,
+        history_view: &[Value],
+        tools: &[Value],
+        auxiliary: &[Value],
+        failure_reminder: Option<&crate::failure_reminder::Record>,
+    ) -> Result<(Value, Vec<u8>, usize), RpcError> {
+        let failure_input = failure_reminder
+            .map(|record| record.input_message())
+            .transpose()?
+            .flatten();
+        if auxiliary.is_empty() && step.progress.is_none() && failure_input.is_none() {
+            return Self::build_body(step, history_view, tools);
+        }
+        let mut messages = Vec::with_capacity(history_view.len() + auxiliary.len());
+        messages.extend_from_slice(history_view);
+        if let Some(frozen) = &step.progress {
+            messages.push(crate::progress::message(frozen)?);
+        }
+        if let Some(message) = failure_input {
+            messages.push(message);
+        }
+        messages.extend_from_slice(auxiliary);
+        Self::build_body(step, &messages, tools)
+    }
+
+    fn gate_failure(step: &Step, body_bytes: usize) -> Option<GateFailure> {
+        let input = body_bytes.saturating_add(256);
+        let window = step.model.capabilities.context_window;
+        if input > step.settings.effective_input_budget(window) {
+            if step
+                .settings
+                .context_budget_tokens
+                .is_some_and(|cap| input > cap)
+            {
+                Some(GateFailure::Budget)
+            } else {
+                Some(GateFailure::Window)
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn input_fits(step: &Step, body_bytes: usize) -> bool {
+        Self::gate_failure(step, body_bytes).is_none()
+    }
+
+    async fn record_gate_failure(
+        &self,
+        session: Uuid,
+        step: &Step,
+        failure: GateFailure,
+    ) -> Result<(), RpcError> {
+        // A judge-local window limit permits human fallback, not a shared
+        // budget reset. Main-model window exhaustion still stops the owner.
+        if failure == GateFailure::Budget || !step.approval_only {
+            self.flag(session, ControlFlag::BudgetExhausted).await?;
+        }
+        Err(problem(
+            "context budget exceeded; M1 never truncates or invents summaries",
+        ).with_data(json!({"reason":match failure { GateFailure::Budget => "context_input_budget_exceeded", GateFailure::Window => "context_window_exceeded" }})))
+    }
+
+    async fn block_context(
+        &self,
+        session: Uuid,
+        failure: GateFailure,
+        detail: Value,
+    ) -> Result<Option<PendingCompaction>, RpcError> {
+        self.block_context_with_reason(session, failure, "no_legal_transform", detail)
+            .await
+    }
+
+    async fn block_context_with_reason(
+        &self,
+        session: Uuid,
+        failure: GateFailure,
+        reason: &str,
+        detail: Value,
+    ) -> Result<Option<PendingCompaction>, RpcError> {
+        self.flag(session, ControlFlag::BudgetExhausted).await?;
+        self.append(
+            session,
+            "audit.note",
+            json!({
+                "action": "context_blocked",
+                "reason": reason,
+                "gate": match failure { GateFailure::Budget => "budget", GateFailure::Window => "window" },
+                "detail": detail,
+            }),
+        )
+        .await?;
+        let result_reason = match (failure, reason) {
+            (GateFailure::Budget, _) => "context_input_budget_exceeded",
+            (GateFailure::Window, "l2_summary_insufficient") => "l2_summary_insufficient",
+            (GateFailure::Window, _) => "context_window_exceeded",
+        };
+        Err(problem(
+            "context blocked; no legal L1/L2 transform fits the context budget; session history is unchanged",
+        ).with_data(json!({"reason":result_reason})))
+    }
+
+    async fn manual_compact_failed(
+        &self,
+        session: Uuid,
+        reason: &str,
+        detail: Value,
+    ) -> Result<(), RpcError> {
+        self.append(
+            session,
+            "audit.note",
+            json!({
+                "action": "manual_compact_failed",
+                "reason": reason,
+                "detail": detail,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn l2_failure(
+        &self,
+        session: Uuid,
+        failure: GateFailure,
+        reason: &str,
+        detail: Value,
+        fallback_raw: bool,
+        manual: bool,
+    ) -> Result<Option<PendingCompaction>, RpcError> {
+        if fallback_raw {
+            if manual {
+                self.manual_compact_failed(session, reason, detail).await?;
+            }
+            Ok(None)
+        } else {
+            self.block_context_with_reason(session, failure, reason, detail)
+                .await
+        }
+    }
+
+    /// Try compaction under soft pressure or hard admission failure. A queued
+    /// manual request still forces L2, independently of pressure.
+    async fn prepare_main_request_plan(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        auxiliary: &[Value],
+        manual_consumed: &mut bool,
+    ) -> Result<Option<PendingCompaction>, RpcError> {
+        let settings = &step.settings.compaction;
+        let main_view = if settings.enabled {
+            let view = self.main_view(session, Some((run, step))).await?;
+            step.skills.verify_selection(&view.2)?;
+            Some(view)
+        } else {
+            let history = self.history(session).await?;
+            step.skills.verify_selection(&history)?;
+            None
+        };
+        // A rejected precheck must not consume a queued /compact. In
+        // particular, a second racing selection can end the bounded retry.
+        let manual = self
+            .lock()
+            .sessions
+            .get_mut(&session)
+            .is_some_and(|state| std::mem::take(&mut state.manual_compact));
+        *manual_consumed = manual;
+        let Some((ids, context, history)) = main_view else {
+            if manual {
+                self.manual_compact_failed(session, "compaction_disabled", json!({}))
+                    .await?;
+            }
+            // Disabled compaction keeps the original one-build path: the
+            // snapshot itself gates, flags and returns the legacy M1 error.
+            return Ok(None);
+        };
+        let prefix = self
+            .main_prefix_from_history(session, step, &history)
+            .await?;
+        if history
+            .iter()
+            .any(|event| event.payload.get("root_image").is_some())
+        {
+            if manual {
+                self.manual_compact_failed(session, "root_image_context_protected", json!({}))
+                    .await?;
+            }
+            return Ok(None);
+        }
+        let mut view = Vec::with_capacity(context.len() + 1);
+        view.push(crate::projection::stable_system_message(&prefix.system));
+        view.extend(context);
+        let (_, body_bytes, estimate) = Self::build_main_body(
+            step,
+            &view,
+            &prefix.tools,
+            auxiliary,
+            prefix.failure_reminder.as_ref(),
+        )?;
+        let gate = Self::gate_failure(step, body_bytes.len());
+        let raw_fits = gate.is_none();
+        let window = step.model.capabilities.context_window;
+        let input_cap = step.settings.effective_input_budget(window);
+        let threshold = crate::compaction::pressure_threshold(
+            window,
+            step.model.config.max_output_tokens,
+            input_cap,
+        );
+        let under_pressure = |bytes: usize| {
+            threshold.is_some_and(|limit| crate::compaction::pressure_input_tokens(bytes) >= limit)
+                // The conservative admission estimate can reject earlier than the
+                // density estimate; start before it reaches the hard gate.
+                || bytes.saturating_add(256) >= input_cap - input_cap / 10
+        };
+        if raw_fits && !manual && !under_pressure(body_bytes.len()) {
+            return Ok(None);
+        }
+        let failure = gate.unwrap_or(GateFailure::Budget);
+        let base_detail = json!({
+            "before_body_bytes": body_bytes.len() as u64,
+            "before_estimate_tokens": estimate as u64,
+            "pressure_input_tokens": crate::compaction::pressure_input_tokens(body_bytes.len()),
+            "pressure_threshold_tokens": threshold,
+            "input_estimate_tokens": body_bytes.len().saturating_add(256) as u64,
+            "input_budget_tokens": step.settings.effective_input_budget(step.model.capabilities.context_window) as u64,
+            "model_input_window_tokens": step.model.capabilities.context_window,
+            "l1": {"applied": 0, "candidates": 0},
+        });
+        if raw_fits && manual && !settings.l2_enabled {
+            // A fitting request must not secretly call the summary model when
+            // automatic L2 is disabled. The manual command falls back to the
+            // untouched raw request and records the static reason.
+            self.manual_compact_failed(session, "l2_disabled", json!({"stage":"disabled"}))
+                .await?;
+            return Ok(None);
+        }
+        if !settings.l1_enabled && !settings.l2_enabled {
+            // Neither mechanical nor summary compression is enabled. Automatic
+            // requests keep the legacy snapshot gate; an explicit manual request
+            // is reported as blocked instead of pretending to compact.
+            if manual {
+                let mut detail = base_detail.clone();
+                detail["l2"] = json!({"stage":"disabled"});
+                return self
+                    .block_context_with_reason(session, failure, "l2_disabled", detail)
+                    .await;
+            }
+            return Ok(None);
+        }
+        if (raw_fits && manual) || !settings.l1_enabled {
+            // Manual compaction with a fitting raw request (or L1 disabled)
+            // skips L1 and asks L2 to summarize the oldest legal prefix. If L2
+            // cannot be produced, the untouched raw request is the fallback.
+            let (sources, _) = self
+                .l1_plan(session, &ids, &history, &view, settings)
+                .await?;
+            let l1 = L1Parts {
+                applied: 0,
+                replaced_bytes: 0,
+                candidates: 0,
+                transforms: Vec::new(),
+                skipped: Vec::new(),
+                replacements: Vec::new(),
+            };
+            return self
+                .prepare_l2(
+                    session,
+                    run,
+                    step,
+                    &prefix,
+                    &ids,
+                    &history,
+                    &sources,
+                    &view,
+                    &l1,
+                    auxiliary,
+                    body_bytes.len(),
+                    estimate,
+                    failure,
+                    manual,
+                    raw_fits,
+                )
+                .await;
+        }
+        let (sources, draft) = self
+            .l1_plan(session, &ids, &history, &view, settings)
+            .await?;
+        let l1 = L1Parts {
+            applied: draft
+                .as_ref()
+                .map_or(0, |draft| draft.transforms.len() as u32),
+            replaced_bytes: draft.as_ref().map_or(0, |draft| draft.replaced_bytes),
+            candidates: draft.as_ref().map_or(0, |draft| draft.candidates),
+            transforms: draft
+                .as_ref()
+                .map(|draft| draft.transforms.clone())
+                .unwrap_or_default(),
+            skipped: draft
+                .as_ref()
+                .map(|draft| draft.skipped.clone())
+                .unwrap_or_default(),
+            replacements: draft
+                .as_ref()
+                .map(|draft| {
+                    draft
+                        .replacements
+                        .iter()
+                        .map(|replacement| {
+                            (replacement.target_event_id, replacement.content.clone())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        let mut transformed = view.clone();
+        if let Some(draft) = &draft
+            && draft.apply(&mut transformed, &ids).is_err()
+        {
+            if raw_fits {
+                return Ok(None);
+            }
+            return self.block_context(session, failure, base_detail).await;
+        }
+        let (_, after_bytes, after_estimate) = match Self::build_main_body(
+            step,
+            &transformed,
+            &prefix.tools,
+            auxiliary,
+            prefix.failure_reminder.as_ref(),
+        ) {
+            Ok(value) => value,
+            Err(_) if raw_fits => return Ok(None),
+            Err(_) => return self.block_context(session, failure, base_detail).await,
+        };
+        if Self::gate_failure(step, after_bytes.len()).is_some() {
+            if !settings.l2_enabled {
+                if raw_fits {
+                    return Ok(None);
+                }
+                let mut detail = base_detail.clone();
+                detail["after_body_bytes"] = json!(after_bytes.len() as u64);
+                detail["after_estimate_tokens"] = json!(after_estimate as u64);
+                detail["l2"] = json!({"stage":"disabled"});
+                return self
+                    .block_context_with_reason(session, failure, "l2_disabled", detail)
+                    .await;
+            }
+            return self
+                .prepare_l2(
+                    session,
+                    run,
+                    step,
+                    &prefix,
+                    &ids,
+                    &history,
+                    &sources,
+                    &transformed,
+                    &l1,
+                    auxiliary,
+                    body_bytes.len(),
+                    estimate,
+                    failure,
+                    manual,
+                    raw_fits,
+                )
+                .await;
+        }
+        if settings.l2_enabled && (manual || (raw_fits && under_pressure(after_bytes.len()))) {
+            let pending = self
+                .prepare_l2(
+                    session,
+                    run,
+                    step,
+                    &prefix,
+                    &ids,
+                    &history,
+                    &sources,
+                    &transformed,
+                    &l1,
+                    auxiliary,
+                    body_bytes.len(),
+                    estimate,
+                    failure,
+                    manual,
+                    raw_fits,
+                )
+                .await?;
+            if pending.is_some() || manual {
+                return Ok(pending);
+            }
+        }
+        let Some(draft) = draft else {
+            if raw_fits {
+                return Ok(None);
+            }
+            return self.block_context(session, failure, base_detail).await;
+        };
+        // Frozen v4 plans encode a combined budget. Preserve their format and
+        // validator by recording input limit plus the separate output reserve.
+        let budget = (step
+            .settings
+            .effective_input_budget(step.model.capabilities.context_window)
+            as u64)
+            .saturating_add(u64::from(step.model.config.max_output_tokens));
+        let gate = crate::compaction::PlanGate {
+            input_limit_bytes: crate::compaction::input_limit_bytes(
+                budget,
+                step.model.capabilities.context_window as u64,
+                step.model.config.max_output_tokens as u64,
+            ),
+            budget_tokens: budget,
+            window_tokens: step.model.capabilities.context_window as u64,
+            output_reserve_tokens: step.model.config.max_output_tokens as u64,
+            before_body_bytes: body_bytes.len() as u64,
+            after_body_bytes: after_bytes.len() as u64,
+            before_estimate_tokens: estimate as u64,
+            after_estimate_tokens: after_estimate as u64,
+            estimator: crate::compaction::ESTIMATOR.into(),
+            window_fallback: None,
+        };
+        let contract = crate::compaction::chat_completions_v1();
+        let replacements = l1.replacements;
+        let plan = match draft.into_plan(
+            &contract,
+            crate::compaction::PlanMeta {
+                created_at: now(),
+                gate,
+            },
+        ) {
+            Ok(plan) => plan,
+            Err(_) if raw_fits => return Ok(None),
+            Err(error) => {
+                return self
+                    .block_context(
+                        session,
+                        failure,
+                        json!({
+                            "before_body_bytes": body_bytes.len() as u64,
+                            "l1_error": error.code(),
+                        }),
+                    )
+                    .await;
+            }
+        };
+        let plan_bytes = match crate::compaction::encode_plan(&plan) {
+            Ok(bytes) => bytes,
+            Err(_) if raw_fits => return Ok(None),
+            Err(error) => {
+                return self
+                    .block_context(
+                        session,
+                        failure,
+                        json!({
+                            "before_body_bytes": body_bytes.len() as u64,
+                            "l1_error": error.code(),
+                        }),
+                    )
+                    .await;
+            }
+        };
+        Ok(Some(PendingCompaction {
+            plan,
+            plan_bytes,
+            replacements,
+            summary: None,
+            summary_audit: None,
+            prefix,
+        }))
+    }
+
+    fn l2_input(
+        step: &Step,
+        coverage: crate::compaction::L2Coverage,
+        input: Vec<u8>,
+        extension: Option<crate::compaction::L2Extension>,
+    ) -> Option<L2Input> {
+        let user = crate::compaction::l2_summary_user_message(input).ok()?;
+        let config = crate::compaction::l2_summary_provider_config(&step.model.config);
+        let (_, bytes, _) = Self::build_body_with_config(
+            &config,
+            &[
+                crate::projection::stable_system_message(crate::compaction::L2_SUMMARY_SYSTEM),
+                user.clone(),
+            ],
+            &[],
+            &crate::projection::RootImageProjection::default(),
+        )
+        .ok()?;
+        (bytes.len().saturating_add(256) <= step.model.capabilities.context_window as usize).then(
+            || L2Input {
+                coverage,
+                user,
+                request_sha256: digest(&bytes),
+                extension,
+            },
+        )
+    }
+
+    fn l2_admission(
+        step: &Step,
+        before: usize,
+        after: usize,
+    ) -> Result<Option<crate::compaction::L2WindowFallback>, GateFailure> {
+        let Some(failure) = Self::gate_failure(step, after) else {
+            return Ok(None);
+        };
+        let explicit_input_cap = step.settings.context_budget_tokens.map(|cap| cap as u64);
+        let limit = crate::compaction::l2_window_fallback_limit(
+            u64::from(step.model.capabilities.context_window),
+            explicit_input_cap,
+        );
+        if failure == GateFailure::Window
+            && step.model.capabilities.context_window_source
+                == crate::providers::catalog::ContextWindowSource::Declared
+            && after < before
+            && after as u64 <= limit
+        {
+            Ok(Some(crate::compaction::L2WindowFallback {
+                explicit_input_cap,
+            }))
+        } else {
+            Err(failure)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn advance_l2(
+        &self,
+        step: &Step,
+        prefix: &MainPrefix,
+        history: &[JournalEvent],
+        sources: &[crate::compaction::MessageSource],
+        view: &[Value],
+        skipped: &[crate::compaction::PlanSkipped],
+        auxiliary: &[Value],
+        initial: &L2Input,
+        max_input: usize,
+        before_bytes: usize,
+        remaining_requests: u64,
+    ) -> Result<Option<L2Input>, RpcError> {
+        use crate::{compaction, projection};
+        let selection = json!(step.model.selection);
+        let candidate = history
+            .iter()
+            .rev()
+            .filter(|event| event.kind == compaction::L2_CANDIDATE_EVENT)
+            .find_map(|event| {
+                let candidate: compaction::L2Candidate =
+                    serde_json::from_value(event.payload.clone()).ok()?;
+                let count = match candidate.extension {
+                    Some(extension) if extension.covered as usize > initial.coverage.len() => {
+                        extension.covered as usize
+                    }
+                    None if candidate.request_sha256 == initial.request_sha256 => {
+                        initial.coverage.len()
+                    }
+                    _ => return None,
+                };
+                // Require the same frozen provider selection/config. The prior
+                // output is historical input, never a cache hit across transports.
+                let chain = projection::l2_summary_sources(
+                    history,
+                    event.event_id,
+                    count,
+                    &step.model.config,
+                    &selection,
+                )
+                .ok()?;
+                Some((event.event_id, candidate.extension, count, chain))
+            });
+        let Some((id, extension, count, chain)) = candidate else {
+            return Ok(None);
+        };
+        let Some((messages, sources_prefix)) = view.get(1..=count).zip(sources.get(..count)) else {
+            return Ok(None);
+        };
+        let entries = compaction::l2_summary_entries(messages, sources_prefix);
+        let config = step.model.config.clone();
+        let Some(verified) = self
+            .db(move |store| {
+                projection::verify_l2_summary(
+                    &|asset| store.read_asset(asset),
+                    &chain,
+                    &entries,
+                    &config,
+                )
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        let prior = Some((count, verified.rendered.as_str()));
+        let Some(mut coverage) = compaction::plan_l2_coverage_after(
+            view,
+            sources,
+            step.settings.compaction.l1_keep_recent_messages,
+            skipped,
+            max_input,
+            prior,
+        )
+        .ok()
+        .flatten() else {
+            return Ok(None);
+        };
+        if coverage.len() > count && remaining_requests >= 2 {
+            let mut previous_view = view.to_vec();
+            previous_view.splice(
+                1..=count,
+                [compaction::l2_summary_message(
+                    &verified.rendered,
+                    &step.model.config,
+                )],
+            );
+            let (_, previous_bytes, _) = Self::build_main_body(
+                step,
+                &previous_view,
+                &prefix.tools,
+                auxiliary,
+                prefix.failure_reminder.as_ref(),
+            )?;
+            if Self::l2_admission(step, before_bytes, previous_bytes.len()).is_err()
+                && let Ok(input) =
+                    compaction::l2_summary_input_after(view, sources, &coverage, prior)
+            {
+                let extension = compaction::L2Extension {
+                    previous_candidate_id: id,
+                    previous_covered: count as u32,
+                    covered: coverage.len() as u32,
+                };
+                if let Some(next) = Self::l2_input(step, coverage.clone(), input, Some(extension)) {
+                    return Ok(Some(next));
+                }
+            }
+        }
+        // A compatible rolled-up prefix keeps its coverage on later steps.
+        // Keeping the same input also preserves exact-transport cache rules.
+        if extension.is_some() {
+            coverage.covered.truncate(count);
+            return Ok(Self::l2_input(step, coverage, verified.input, extension));
+        }
+        Ok(None)
+    }
+
+    /// One automatic L2 attempt after L1 failed the gate. It freezes the current
+    /// step model/settings, sends at most one tool-free summary request, and only
+    /// publishes a plan after the rebuilt L1+L2 request fits.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_l2(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        prefix: &MainPrefix,
+        ids: &[Uuid],
+        history: &[JournalEvent],
+        sources: &[crate::compaction::MessageSource],
+        l1_view: &[Value],
+        l1: &L1Parts,
+        auxiliary: &[Value],
+        before_body_bytes: usize,
+        before_estimate: usize,
+        failure: GateFailure,
+        manual: bool,
+        fallback_raw: bool,
+    ) -> Result<Option<PendingCompaction>, RpcError> {
+        let settings = &step.settings.compaction;
+        let keep = settings.l1_keep_recent_messages;
+        let base_detail = json!({
+            "before_body_bytes": before_body_bytes as u64,
+            "before_estimate_tokens": before_estimate as u64,
+            "l1": {"applied": l1.applied, "candidates": l1.candidates},
+        });
+        // Even when an existing candidate is reused, reserve one request for main.
+        let remaining_requests = {
+            let c = self.lock();
+            let owner = c
+                .sessions
+                .get(&session)
+                .and_then(|session| session.owner.as_ref())
+                .ok_or_else(|| problem("owner ended"))?;
+            if step.settings.max_requests == 0 {
+                u64::MAX
+            } else {
+                u64::from(step.settings.max_requests).saturating_sub(owner.requests)
+            }
+        };
+        // Reserve space for the summary envelope. Wire escaping can expand it
+        // further, so the snapshot still checks the frozen model window.
+        let max_summary_input = crate::compaction::L2_SUMMARY_INPUT_MAX_BYTES.min(
+            (step.model.capabilities.context_window as usize)
+                .saturating_sub(2048)
+                .max(1),
+        );
+        let coverage = match crate::compaction::plan_l2_coverage(
+            l1_view,
+            sources,
+            keep,
+            &l1.skipped,
+            max_summary_input,
+        ) {
+            Ok(Some(coverage)) => coverage,
+            Ok(None) => {
+                return self
+                    .l2_failure(
+                        session,
+                        failure,
+                        "l2_no_legal_coverage",
+                        base_detail,
+                        fallback_raw,
+                        manual,
+                    )
+                    .await;
+            }
+            Err(_) => {
+                return self
+                    .l2_failure(
+                        session,
+                        failure,
+                        "l2_planning_failed",
+                        base_detail,
+                        fallback_raw,
+                        manual,
+                    )
+                    .await;
+            }
+        };
+        let input = match crate::compaction::l2_summary_input(l1_view, sources, &coverage) {
+            Ok(input) => input,
+            Err(_) => {
+                return self
+                    .l2_failure(
+                        session,
+                        failure,
+                        "l2_summary_input_failed",
+                        base_detail,
+                        fallback_raw,
+                        manual,
+                    )
+                    .await;
+            }
+        };
+        let Some(initial) = Self::l2_input(step, coverage, input, None) else {
+            let mut detail = base_detail.clone();
+            detail["l2"] = json!({"stage": "snapshot", "reason": "request_invalid"});
+            return self
+                .l2_failure(
+                    session,
+                    failure,
+                    "l2_summary_request_invalid",
+                    detail,
+                    fallback_raw,
+                    manual,
+                )
+                .await;
+        };
+        let advanced = if !fallback_raw {
+            self.advance_l2(
+                step,
+                prefix,
+                history,
+                sources,
+                l1_view,
+                &l1.skipped,
+                auxiliary,
+                &initial,
+                max_summary_input,
+                before_body_bytes,
+                remaining_requests,
+            )
+            .await?
+        } else {
+            None
+        };
+        let L2Input {
+            coverage,
+            user: summary_user,
+            request_sha256,
+            extension,
+        } = advanced.unwrap_or(initial);
+        let config = crate::compaction::l2_summary_provider_config(&step.model.config);
+        let transport_instance_id = step.model.client.transport_instance_id();
+        let frozen_config = json!(config);
+        let selection = json!(step.model.selection);
+        // Use this session's verified history only. The actual summary body
+        // digest includes the fixed prompt and each covered entry, not just
+        // the count/range. A rebuilt transport differs even after a restart.
+        let candidate = history.iter().enumerate().rev().find_map(|(index, event)| {
+            if event.kind != crate::compaction::L2_CANDIDATE_EVENT
+                || event.payload["request_sha256"] != request_sha256
+                || event.payload["transport_instance_id"] != json!(transport_instance_id)
+            {
+                return None;
+            }
+            let candidate: crate::compaction::L2Candidate =
+                serde_json::from_value(event.payload.clone()).ok()?;
+            let snapshot = history[..index]
+                .iter()
+                .rev()
+                .find(|snapshot| snapshot.event_id == candidate.snapshot_event_id)?;
+            (candidate.matches_snapshot(snapshot)
+                && candidate.extension == extension
+                && snapshot.payload["selection"] == selection
+                && snapshot.payload["provider_config"] == frozen_config)
+                .then_some((event.event_id, candidate))
+        });
+        let required_requests = if candidate.is_some() { 1 } else { 2 };
+        if remaining_requests < required_requests {
+            let mut detail = base_detail.clone();
+            detail["l2"] = json!({
+                "stage": "request_budget",
+                "remaining_requests": remaining_requests,
+            });
+            return self
+                .l2_failure(
+                    session,
+                    failure,
+                    "l2_request_budget_reserved",
+                    detail,
+                    fallback_raw,
+                    manual,
+                )
+                .await;
+        }
+        let (summary, candidate_id, summary_snapshot_id, completion_audit) =
+            if let Some((candidate_id, candidate)) = candidate {
+                let summary = self
+                    .db(move |store| {
+                        let bytes = store.read_asset(&candidate.output_asset)?;
+                        crate::compaction::parse_l2_summary(&bytes)
+                            .map(|(_, rendered)| rendered)
+                            .map_err(|_| problem("invalid frozen L2 candidate output"))
+                    })
+                    .await?;
+                self.wait_control(session, run, step.id).await?;
+                (summary, candidate_id, candidate.snapshot_event_id, None)
+            } else {
+                // New auxiliary calls use their own immutable, tool-free snapshot.
+                let summary_snapshot = match self
+                    .snapshot_with(
+                        session,
+                        run,
+                        step,
+                        "context_summary",
+                        Vec::new(),
+                        Some(vec![summary_user]),
+                        None,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        // Don't disguise stop or storage errors as a compaction failure.
+                        self.wait_control(session, run, step.id).await?;
+                        if error.code == STORAGE_ERROR || self.is_poisoned() {
+                            return Err(error);
+                        }
+                        let mut detail = base_detail.clone();
+                        detail["l2"] = json!({"stage": "snapshot", "reason": "request_invalid"});
+                        return self
+                            .l2_failure(
+                                session,
+                                failure,
+                                "l2_summary_request_invalid",
+                                detail,
+                                fallback_raw,
+                                manual,
+                            )
+                            .await;
+                    }
+                };
+                // Bind the key to the actual frozen request before admission.
+                if digest(&encode(&summary_snapshot.1)?) != request_sha256 {
+                    return Err(problem(
+                        "frozen L2 summary request no longer matches its input",
+                    ));
+                }
+                let completion = match self
+                    .auxiliary_model(session, run, step, &summary_snapshot)
+                    .await
+                {
+                    Ok(completion) => completion,
+                    Err(error) => {
+                        self.wait_control(session, run, step.id).await?;
+                        if error.code == STORAGE_ERROR || self.is_poisoned() {
+                            return Err(error);
+                        }
+                        let mut detail = base_detail.clone();
+                        detail["l2"] = json!({"stage": "request", "reason": "provider_error"});
+                        return self
+                            .l2_failure(
+                                session,
+                                failure,
+                                "l2_summary_request_failed",
+                                detail,
+                                fallback_raw,
+                                manual,
+                            )
+                            .await;
+                    }
+                };
+                let output = if !matches!(
+                    completion.finish_reason.as_str(),
+                    "stop" | "end_turn" | "stop_sequence"
+                ) {
+                    Err("incomplete_output")
+                } else if completion.message["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| !calls.is_empty())
+                {
+                    Err("tool_calls_forbidden")
+                } else {
+                    completion.message["content"]
+                        .as_str()
+                        .ok_or("missing_content")
+                        .and_then(|raw| {
+                            crate::compaction::parse_l2_summary(raw.as_bytes())
+                                .map(|(_, rendered)| (raw, rendered))
+                                .map_err(|_| "invalid_json")
+                        })
+                };
+                let (raw, summary) = match output {
+                    Ok(output) => output,
+                    Err(reason) => {
+                        let mut detail = base_detail.clone();
+                        detail["l2"] = json!({"stage": "output", "reason": reason});
+                        return self
+                            .l2_failure(
+                                session,
+                                failure,
+                                "l2_summary_invalid_output",
+                                detail,
+                                fallback_raw,
+                                manual,
+                            )
+                            .await;
+                    }
+                };
+                self.wait_control(session, run, step.id).await?;
+                // Persist the bounded, parsed result even if main later fails
+                // to fit. This is not a main snapshot or context.summary=ok.
+                let candidate = crate::compaction::L2Candidate {
+                    snapshot_event_id: summary_snapshot.0,
+                    transport_instance_id,
+                    request_sha256,
+                    output_asset: self.asset(raw.as_bytes().to_vec()).await?,
+                    extension,
+                };
+                let event = self
+                    .append(
+                        session,
+                        crate::compaction::L2_CANDIDATE_EVENT,
+                        json!(candidate),
+                    )
+                    .await?;
+                (
+                    summary,
+                    event.event_id,
+                    summary_snapshot.0,
+                    Some((completion.finish_reason, completion.usage)),
+                )
+            };
+        let mut final_view = l1_view.to_vec();
+        final_view.splice(
+            1..1 + coverage.len(),
+            [crate::compaction::l2_summary_message(
+                &summary,
+                &step.model.config,
+            )],
+        );
+        let (_, after_bytes, after_estimate) = match Self::build_main_body(
+            step,
+            &final_view,
+            &prefix.tools,
+            auxiliary,
+            prefix.failure_reminder.as_ref(),
+        ) {
+            Ok(value) => value,
+            Err(_) => {
+                let mut detail = base_detail.clone();
+                detail["l2"] = json!({"stage": "final_request"});
+                return self
+                    .l2_failure(
+                        session,
+                        failure,
+                        "l2_summary_request_invalid",
+                        detail,
+                        fallback_raw,
+                        manual,
+                    )
+                    .await;
+            }
+        };
+        let window = u64::from(step.model.capabilities.context_window);
+        let explicit_input_cap = step.settings.context_budget_tokens.map(|cap| cap as u64);
+        let fallback_limit =
+            crate::compaction::l2_window_fallback_limit(window, explicit_input_cap);
+        let window_fallback = match Self::l2_admission(step, before_body_bytes, after_bytes.len()) {
+            Ok(fallback) => fallback,
+            Err(after_failure) => {
+                let mut detail = base_detail.clone();
+                detail["after_body_bytes"] = json!(after_bytes.len() as u64);
+                detail["after_estimate_tokens"] = json!(after_estimate as u64);
+                detail["l2"] = json!({"stage": "gate", "reason": "still_over_budget"});
+                return self
+                    .l2_failure(
+                        session,
+                        after_failure,
+                        "l2_summary_insufficient",
+                        detail,
+                        fallback_raw,
+                        manual,
+                    )
+                    .await;
+            }
+        };
+        let summary_bytes = summary.into_bytes();
+        let summary_asset = self.asset(summary_bytes.clone()).await?;
+        let covered_ids: std::collections::BTreeSet<Uuid> = coverage
+            .covered
+            .iter()
+            .map(|message| message.event_id)
+            .collect();
+        let mut protected = std::collections::BTreeSet::new();
+        for id in ids.iter().skip(ids.len().saturating_sub(keep)) {
+            if !covered_ids.contains(id) {
+                protected.insert(*id);
+            }
+        }
+        for skipped in &l1.skipped {
+            if matches!(
+                skipped.reason.as_str(),
+                crate::compaction::SKIP_RECENT_WINDOW | crate::compaction::SKIP_UNKNOWN_EFFECT
+            ) && ids.contains(&skipped.target_event_id)
+                && !covered_ids.contains(&skipped.target_event_id)
+            {
+                protected.insert(skipped.target_event_id);
+            }
+        }
+        // Frozen v4 plans encode a combined budget. Preserve their format and
+        // validator by recording input limit plus the separate output reserve.
+        let budget = (step
+            .settings
+            .effective_input_budget(step.model.capabilities.context_window)
+            as u64)
+            .saturating_add(u64::from(step.model.config.max_output_tokens));
+        let gate = crate::compaction::PlanGate {
+            input_limit_bytes: if window_fallback.is_some() {
+                fallback_limit
+            } else {
+                crate::compaction::input_limit_bytes(
+                    budget,
+                    window,
+                    u64::from(step.model.config.max_output_tokens),
+                )
+            },
+            budget_tokens: budget,
+            window_tokens: window,
+            output_reserve_tokens: u64::from(step.model.config.max_output_tokens),
+            before_body_bytes: before_body_bytes as u64,
+            after_body_bytes: after_bytes.len() as u64,
+            before_estimate_tokens: before_estimate as u64,
+            after_estimate_tokens: after_estimate as u64,
+            estimator: crate::compaction::ESTIMATOR.into(),
+            window_fallback,
+        };
+        let summary_bytes_len = summary_bytes.len() as u64;
+        let plan = crate::compaction::Plan {
+            version: if gate.window_fallback.is_some() {
+                crate::compaction::PLAN_FORMAT_VERSION_V3
+            } else {
+                crate::compaction::PLAN_FORMAT_VERSION_V2
+            },
+            created_at: now(),
+            reason: crate::compaction::REASON_BUDGET.into(),
+            contract: crate::compaction::PlanContract {
+                id: crate::compaction::CONTRACT_ID.into(),
+                revision: crate::compaction::CONTRACT_REVISION,
+                evidence_status: crate::compaction::CONTRACT_EVIDENCE_STATUS.into(),
+            },
+            gate: gate.clone(),
+            l1: crate::compaction::PlanL1 {
+                applied: l1.applied,
+                replaced_bytes: l1.replaced_bytes,
+                candidates: l1.candidates,
+                transforms: l1.transforms.clone(),
+                skipped: l1.skipped.clone(),
+            },
+            l2: Some(crate::compaction::PlanL2 {
+                summary_asset: summary_asset.clone(),
+                summary_bytes: summary_bytes_len,
+                summary_estimated_tokens: summary_bytes_len.saturating_add(256),
+                covered: crate::compaction::PlanCovered {
+                    count: coverage.covered.len() as u32,
+                    first_event_id: coverage
+                        .covered
+                        .first()
+                        .ok_or_else(|| problem("missing L2 coverage"))?
+                        .event_id,
+                    last_event_id: coverage
+                        .covered
+                        .last()
+                        .ok_or_else(|| problem("missing L2 coverage"))?
+                        .event_id,
+                    digest: crate::compaction::covered_digest(&coverage.covered)
+                        .map_err(|_| problem("L2 coverage digest failed"))?,
+                    messages: coverage.covered.clone(),
+                },
+                insertion_index: coverage.insertion_index,
+                keep_recent_messages: keep as u32,
+                l1_keep_recent_messages: keep as u32,
+                protected_event_ids: protected.into_iter().collect(),
+                before_body_bytes: gate.before_body_bytes,
+                after_body_bytes: gate.after_body_bytes,
+                before_estimate_tokens: gate.before_estimate_tokens,
+                after_estimate_tokens: gate.after_estimate_tokens,
+            }),
+        };
+        let plan_bytes = match crate::compaction::encode_plan(&plan) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let mut detail = base_detail.clone();
+                detail["l2_error"] = json!(error.code());
+                return self
+                    .l2_failure(
+                        session,
+                        failure,
+                        "l2_plan_invalid",
+                        detail,
+                        fallback_raw,
+                        manual,
+                    )
+                    .await;
+            }
+        };
+        let covered_event_ids: Vec<Uuid> = coverage
+            .covered
+            .iter()
+            .map(|message| message.event_id)
+            .collect();
+        let mut summary_event = json!({
+            "run_id": run,
+            "step_id": step.id,
+            "snapshot_event_id": summary_snapshot_id,
+            "candidate_event_id": candidate_id,
+            "reused": completion_audit.is_none(),
+            "purpose": "context_summary",
+            "status": "ok",
+            "mode": if manual { "manual" } else { "automatic" },
+            "summary_asset": summary_asset,
+            "summary_sha256": summary_asset.sha256,
+            "summary_bytes": summary_bytes_len,
+            "covered_event_ids": covered_event_ids,
+            "covered_count": coverage.covered.len(),
+            "selection": step.model.selection,
+        });
+        if let Some((finish_reason, usage)) = completion_audit {
+            summary_event["finish_reason"] = json!(finish_reason);
+            if let Some(usage) = usage.filter(Value::is_object) {
+                summary_event["usage"] = usage;
+            }
+        }
+        Ok(Some(PendingCompaction {
+            plan,
+            plan_bytes,
+            replacements: l1.replacements.clone(),
+            summary: Some(summary_bytes),
+            summary_audit: Some(summary_event),
+            prefix: prefix.clone(),
+        }))
+    }
+
+    /// Builds frozen message sources from the main-view events and asks the
+    /// pure planner for a draft. Structural refusal or no candidate returns None.
+    async fn l1_plan(
+        &self,
+        session: Uuid,
+        ids: &[Uuid],
+        history: &[JournalEvent],
+        view: &[Value],
+        settings: &crate::compaction::CompactionSettings,
+    ) -> Result<
+        (
+            Vec<crate::compaction::MessageSource>,
+            Option<crate::compaction::L1Draft>,
+        ),
+        RpcError,
+    > {
+        let events: HashMap<Uuid, &JournalEvent> = history
+            .iter()
+            .map(|event| (event.event_id, event))
+            .collect();
+        let mut sources = Vec::with_capacity(ids.len());
+        for id in ids {
+            let event = events
+                .get(id)
+                .ok_or_else(|| problem("compaction history identity mismatch"))?;
+            let tool_result = if event.kind == "tool.result" {
+                let call_id = event.payload["call_id"]
+                    .as_str()
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                    .ok_or_else(|| problem("compaction tool result identity mismatch"))?;
+                let provider_tool_id = event.payload["provider_tool_id"]
+                    .as_str()
+                    .ok_or_else(|| problem("compaction tool result provider identity mismatch"))?
+                    .to_owned();
+                let status = event.payload["status"].as_str().unwrap_or("").to_owned();
+                let effect = event.payload["effect"].as_str().unwrap_or("").to_owned();
+                Some(crate::compaction::ToolResultFacts {
+                    call_id,
+                    provider_tool_id,
+                    status,
+                    effect,
+                    verified: false,
+                })
+            } else {
+                None
+            };
+            sources.push(crate::compaction::MessageSource {
+                event_id: *id,
+                seq: event.seq.clone(),
+                kind: event.kind.clone(),
+                tool_result,
+            });
+        }
+        let verified: std::collections::BTreeSet<Uuid> = self
+            .db(move |s| s.list_verifications(session))
+            .await?
+            .into_iter()
+            .map(|record| record.call_id)
+            .collect();
+        for source in &mut sources {
+            if let Some(facts) = &mut source.tool_result {
+                facts.verified = verified.contains(&facts.call_id);
+            }
+        }
+        let contract = crate::compaction::chat_completions_v1();
+        let draft =
+            crate::compaction::plan_l1(view, &sources, &settings.l1_limits(), &verified, &contract)
+                .unwrap_or_default();
+        Ok((sources, draft))
+    }
+
+    pub(super) async fn snapshot_main(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        step: &mut Step,
+        input_ids: Vec<Uuid>,
+        auxiliary: Option<Vec<Value>>,
+        reminder: Option<Value>,
+    ) -> Result<(Uuid, Value), RpcError> {
+        self.wait_control(session, run, step.id).await?;
+        let requests_before = self
+            .lock()
+            .sessions
+            .get(&session)
+            .and_then(|state| state.owner.as_ref())
+            .filter(|owner| owner.run == run)
+            .map(|owner| owner.requests)
+            .ok_or_else(|| problem("owner ended"))?;
+        let mut retried = false;
+        loop {
+            let mut manual_consumed = false;
+            let prepared = self
+                .prepare_main_request_plan(
+                    session,
+                    run,
+                    step,
+                    auxiliary.as_deref().unwrap_or_default(),
+                    &mut manual_consumed,
+                )
+                .await;
+            #[cfg(all(test, target_os = "linux"))]
+            if prepared.is_ok() {
+                super::tests::pause_notify_race(
+                    self,
+                    super::tests::NotifyRaceSite::PostPrepareMain,
+                )
+                .await;
+            }
+            let prepared_some = matches!(prepared, Ok(Some(_)));
+            let result = match prepared {
+                Ok(plan) => {
+                    self.snapshot_with(
+                        session,
+                        run,
+                        step,
+                        "main",
+                        input_ids.clone(),
+                        auxiliary.clone(),
+                        reminder.clone(),
+                        plan.as_ref(),
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            if retried || !result.as_ref().is_err_and(skills::selection_changed) {
+                return result;
+            }
+            // Re-freeze just Skills, not the step, its inputs, or a goal round.
+            // Never send a second summary request to recover a main snapshot.
+            self.wait_control(session, run, step.id).await?;
+            let can_retry = {
+                let mut coord = self.lock();
+                if let Some(state) = coord.sessions.get_mut(&session)
+                    && state
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.run == run && owner.requests == requests_before)
+                {
+                    // Only restore /compact when a cached plan (0 requests sent)
+                    // was discarded by the skill switch; Ok(None) already
+                    // recorded manual_compact_failed.
+                    if manual_consumed && prepared_some {
+                        state.manual_compact = true;
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if !can_retry {
+                return result;
+            }
+            let history = self.history(session).await?;
+            step.skills =
+                skills::load_for_step(self, history, step.settings.skills.clone()).await?;
+            self.wait_control(session, run, step.id).await?;
+            retried = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn prepare_main_request(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        auxiliary: &[Value],
+        manual_started: &mut bool,
+    ) -> Result<Option<PendingCompaction>, RpcError> {
+        self.prepare_main_request_plan(session, run, step, auxiliary, manual_started)
+            .await
+    }
+
+    pub(super) async fn snapshot(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        purpose: &str,
+        input_ids: Vec<Uuid>,
+        auxiliary: Option<Vec<Value>>,
+    ) -> Result<(Uuid, Value), RpcError> {
+        self.snapshot_with(
+            session, run, step, purpose, input_ids, auxiliary, None, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn snapshot_with(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        purpose: &str,
+        input_ids: Vec<Uuid>,
+        auxiliary: Option<Vec<Value>>,
+        reminder: Option<Value>,
+        compaction: Option<&PendingCompaction>,
+    ) -> Result<(Uuid, Value), RpcError> {
+        self.wait_control(session, run, step.id).await?;
+        let config = if purpose == "context_summary" {
+            crate::compaction::l2_summary_provider_config(&step.model.config)
+        } else if purpose == "auto_approval" {
+            auto_approval_provider_config(&step.model)
+        } else {
+            step.model.config.clone()
+        };
+        let main_view = if purpose == "main" {
+            Some(self.main_view(session, Some((run, step))).await?)
+        } else {
+            None
+        };
+        let prefix = if let Some((_, _, history)) = &main_view {
+            step.skills.verify_selection(history)?;
+            match compaction {
+                Some(pending) => pending.prefix.clone(),
+                None => {
+                    self.main_prefix_from_history(session, step, history)
+                        .await?
+                }
+            }
+        } else if purpose == "context_summary" {
+            MainPrefix {
+                title_version: TitleVersion::RequiredV1, // auxiliary; not persisted
+                raw_prompt: crate::compaction::L2_SUMMARY_SYSTEM.to_owned(),
+                system: crate::compaction::L2_SUMMARY_SYSTEM.to_owned(),
+                instruction_offset: None,
+                root_instruction_offset: None,
+                policy_offset: None,
+                failure_reminder: None,
+                skills_offset: None,
+                registry: Vec::new(),
+                tools: Vec::new(),
+            }
+        } else {
+            let tools = Vec::new();
+            let raw_prompt = APPROVAL_SYSTEM.to_owned();
+            let system =
+                prompts::compose_system(APPROVAL_SYSTEM, &self.tools.context_info(), &tools);
+            MainPrefix {
+                title_version: TitleVersion::RequiredV1, // auxiliary; not persisted
+                raw_prompt,
+                system,
+                instruction_offset: None,
+                root_instruction_offset: None,
+                policy_offset: None,
+                failure_reminder: None,
+                skills_offset: None,
+                registry: Vec::new(),
+                tools,
+            }
+        };
+        let auxiliary = if let Some(messages) = auxiliary {
+            if purpose == "context_summary" {
+                if messages.is_empty()
+                    || messages
+                        .iter()
+                        .any(|message| message["role"] != "user" || !message["content"].is_string())
+                {
+                    return Err(problem("unsupported summary input message source"));
+                }
+                Some(messages)
+            } else if reminder.is_some() {
+                if messages.is_empty()
+                    || messages
+                        .iter()
+                        .any(|message| message["role"] != "user" || !message["content"].is_string())
+                {
+                    return Err(problem("unsupported reminder auxiliary message"));
+                }
+                Some(messages)
+            } else {
+                let injected_at = now();
+                let mut rendered = Vec::with_capacity(messages.len());
+                for message in messages {
+                    if message["role"] != "user" {
+                        return Err(problem("unsupported auxiliary message source"));
+                    }
+                    let content = message["content"]
+                        .as_str()
+                        .ok_or_else(|| problem("auxiliary content must be text"))?;
+                    rendered.push(crate::context::render_harness_message(
+                        crate::context::HarnessOrigin::ApprovalRequest,
+                        &injected_at,
+                        &injected_at,
+                        content,
+                    )?);
+                }
+                Some(rendered)
+            }
+        } else {
+            None
+        };
+        if reminder.is_some() && (purpose != "main" || auxiliary.is_none()) {
+            return Err(problem(
+                "reminder auxiliary is only valid for a main snapshot",
+            ));
+        }
+        // Build the same full view the planner measured: system at index 0,
+        // then one message per frozen context event. apply_transforms maps a
+        // target event to messages[index + 1], so it must run on the full view.
+        let (context_ids, mut messages) = if let Some((ids, context, _history)) = main_view {
+            let mut messages = vec![crate::projection::stable_system_message(&prefix.system)];
+            messages.extend(context);
+            if let Some(pending) = compaction {
+                let replacements: std::collections::BTreeMap<String, &[u8]> = pending
+                    .replacements
+                    .iter()
+                    .map(|(_, bytes)| (crate::compaction::digest(bytes), bytes.as_slice()))
+                    .collect();
+                crate::compaction::apply_transforms(
+                    &mut messages,
+                    &ids,
+                    &pending.plan.l1.transforms,
+                    |reference| {
+                        replacements
+                            .get(reference.sha256.as_str())
+                            .filter(|bytes| bytes.len() as u64 == reference.bytes)
+                            .map(|bytes| bytes.to_vec())
+                            .ok_or(crate::compaction::PlanError::AssetMismatch)
+                    },
+                )
+                .map_err(|_| {
+                    problem("frozen compaction plan no longer matches the rebuilt request")
+                })?;
+                if let Some(l2) = &pending.plan.l2 {
+                    let summary = pending
+                        .summary
+                        .as_deref()
+                        .ok_or_else(|| problem("frozen L2 plan has no summary asset"))?;
+                    crate::compaction::apply_l2_summary(&mut messages, &ids, l2, summary, &config)
+                        .map_err(|_| {
+                            problem("frozen L2 summary no longer matches the rebuilt request")
+                        })?;
+                }
+            }
+            (ids, messages)
+        } else {
+            (
+                Vec::new(),
+                vec![crate::projection::system_message_for_context(
+                    &prefix.system,
+                    &step.clock,
+                    &config,
+                    purpose == "context_summary",
+                )],
+            )
+        };
+        if purpose == "main"
+            && let Some(frozen) = &step.progress
+        {
+            messages.push(crate::progress::message(frozen)?);
+        }
+        if purpose == "main"
+            && let Some(reminder) = &prefix.failure_reminder
+            && let Some(message) = reminder.input_message()?
+        {
+            messages.push(message);
+        }
+        if let Some(extra) = &auxiliary {
+            messages.extend(extra.clone());
+        }
+        let image_ids = context_ids.clone();
+        let authority = super::root_image_tools::authority(self);
+        let lease = self.workspace_gate.observe()?;
+        let images = self
+            .db(move |store| {
+                let _lease = lease;
+                let history = all_events(store, session)?;
+                super::root_image_tools::load_projection(
+                    &authority, store, session, &history, &image_ids,
+                )
+            })
+            .await?;
+        let (body, body_bytes, estimate) =
+            Self::build_body_with_config(&config, &messages, &prefix.tools, &images)?;
+        if let Some(pending) = compaction {
+            if pending.plan.gate.after_body_bytes != body_bytes.len() as u64
+                || pending.plan.gate.after_estimate_tokens != estimate as u64
+            {
+                return Err(problem(
+                    "frozen compaction plan no longer matches the rebuilt request",
+                ));
+            }
+        } else if purpose == "context_summary" {
+            // The summary request has its own fixed prompt and input cap; it is
+            // bounded by the frozen model window, not the main-history budget it
+            // is trying to relieve. No request is admitted here: let L2 fall
+            // back to raw if it fits, or record the main gate failure otherwise.
+            if body_bytes.len().saturating_add(256)
+                > step.model.capabilities.context_window as usize
+            {
+                return Err(problem("summary request exceeds the frozen model window"));
+            }
+        } else if let Some(failure) = Self::gate_failure(step, body_bytes.len()) {
+            self.record_gate_failure(session, step, failure).await?;
+            unreachable!();
+        }
+        let prompt_asset = self.asset(prefix.raw_prompt.into_bytes()).await?;
+        let system_asset = self.asset(prefix.system.into_bytes()).await?;
+        let tools_asset = self.asset(encode(&prefix.tools)?).await?;
+        let tool_registry_asset = self.asset(encode(&prefix.registry)?).await?;
+        let request_sha256 = digest(&body_bytes);
+        let root_image_marker = if images.is_empty() {
+            None
+        } else {
+            Some(crate::projection::root_image_snapshot_marker(
+                &images,
+                body_bytes.len(),
+            )?)
+        };
+        let request_asset = if root_image_marker.is_none() {
+            Some(self.asset(body_bytes).await?)
+        } else {
+            None
+        };
+        let projection_version = match compaction {
+            Some(pending) if pending.plan.l2.is_some() => 4,
+            Some(_) => 3,
+            None => 2,
+        };
+        let mut payload = json!({"run_id":run,"step_id":step.id,"generation":self.generation,"purpose":purpose,
+            "selection":step.model.selection,"model_capabilities":step.model.capabilities,"prompt_source":if purpose == "main" { step.prompt.source } else { prompts::PromptSource::Builtin },
+            "provider_config":config,"prompt_asset":prompt_asset,"system_context_version":match purpose {
+                "main" => crate::projection::STABLE_SYSTEM_CONTEXT_VERSION,
+                "context_summary" => crate::projection::SUMMARY_SYSTEM_CONTEXT_VERSION,
+                _ => 1,
+            },"system_asset":system_asset,"tools_asset":tools_asset,"tool_registry_asset":tool_registry_asset,
+            "tool_name_mapping":Self::tool_name_mapping(&prefix.tools),"context_event_ids":context_ids,
+            "input_ids":input_ids,"step_clock":step.clock,"projection_version":projection_version,
+            "request_sha256":request_sha256,"context_estimate_tokens":estimate,"context_estimator":crate::compaction::ESTIMATOR});
+        if let Some(marker) = root_image_marker {
+            payload["root_image_projection"] = marker;
+        } else if let Some(reference) = request_asset {
+            payload["request_body_asset"] = json!(reference);
+        }
+        if purpose == "main" {
+            if prefix.title_version == TitleVersion::OptionalV2 {
+                payload[tool_description::VERSION_FIELD] = json!(prefix.title_version as u8);
+            }
+            if let Some(reminder) = &prefix.failure_reminder {
+                payload["tool_failure_reminder"] = json!(reminder);
+            }
+            if step.settings.context_policy.active() {
+                payload["context_policy"] = json!(crate::context_policy::FrozenPolicy {
+                    version: 1,
+                    settings: step.settings.context_policy.clone(),
+                    system_offset: prefix
+                        .policy_offset
+                        .ok_or_else(|| problem("main snapshot lacks policy offset"))?,
+                });
+            }
+            // The additive instruction body is an immutable request asset. The
+            // existing raw prompt asset remains exactly the selected base prompt.
+            let instruction_asset = self
+                .asset(step.instructions.prompt_suffix().as_bytes().to_vec())
+                .await?;
+            let instruction_sha256 = instruction_asset.sha256.clone();
+            payload["project_instructions_version"] = json!(1);
+            payload["project_instructions_asset"] = json!(instruction_asset);
+            payload["project_instructions_sha256"] = json!(instruction_sha256);
+            let mut metadata = step.instructions.snapshot_json();
+            metadata["base_prompt_source"] = json!(step.prompt.source);
+            metadata["system_offset"] = json!(
+                prefix
+                    .instruction_offset
+                    .ok_or_else(|| problem("main snapshot lacks instruction offset"))?
+            );
+            metadata["scope_dirs"] = json!(
+                step.instruction_scope_dirs
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            );
+            payload["project_instructions"] = metadata;
+            if let Some(frozen) = &step.root_instructions {
+                frozen.validate().map_err(problem)?;
+                let asset = self.asset(encode(frozen)?).await?;
+                payload["root_instructions_version"] = json!(1);
+                payload["root_instructions_sha256"] = json!(asset.sha256.clone());
+                payload["root_instructions_asset"] = json!(asset);
+                payload["root_instructions_offset"] = json!(
+                    prefix
+                        .root_instruction_offset
+                        .ok_or_else(|| problem("main snapshot lacks root instruction offset"))?
+                );
+            }
+            if step.skills.recorded {
+                let asset = self
+                    .asset(step.skills.prompt_suffix().as_bytes().to_vec())
+                    .await?;
+                payload["skills_version"] = json!(1);
+                payload["skills_sha256"] = json!(asset.sha256.clone());
+                payload["skills_asset"] = json!(asset);
+                payload["skills"] = json!({
+                    "catalog":step.skills.metadata,
+                    "system_offset":prefix.skills_offset.ok_or_else(|| problem("main snapshot lacks skills offset"))?,
+                    "selection_event_id":step.skills.selection_event_id,
+                });
+            }
+        }
+        if let Some(pending) = compaction {
+            let plan_asset = self.asset(pending.plan_bytes.clone()).await?;
+            for (_, bytes) in &pending.replacements {
+                let _ = self.asset(bytes.clone()).await?;
+            }
+            if let Some(summary) = &pending.summary {
+                let _ = self.asset(summary.clone()).await?;
+            }
+            payload["context_plan_asset"] =
+                serde_json::to_value(&plan_asset).map_err(|_| problem("asset encoding"))?;
+            payload["context_plan_sha256"] = json!(plan_asset.sha256);
+            payload["context_plan_format_version"] = json!(pending.plan.version);
+            payload["context_plan_summary"] = crate::compaction::plan_summary(&pending.plan);
+            if let Some(audit) = &pending.summary_audit {
+                payload["context_summary_candidate_event_id"] = audit["candidate_event_id"].clone();
+            }
+            payload["context_estimate_before_tokens"] =
+                json!(pending.plan.gate.before_estimate_tokens);
+        }
+        if let Some(extra) = auxiliary {
+            payload["auxiliary_messages_asset"] =
+                serde_json::to_value(self.asset(encode(&extra)?).await?)
+                    .map_err(|_| problem("asset encoding"))?;
+        }
+        if let Some(reminder) = reminder {
+            payload["reminder"] = reminder;
+        }
+        if purpose == "main"
+            && let Some(frozen) = &step.progress
+        {
+            payload["progress_summary_asset"] =
+                json!(self.asset(crate::progress::encode(frozen)?).await?);
+        }
+        let snapshot = if purpose == "main" {
+            self.append_main_snapshot(session, payload, step.skills.latest_selection_event_id)
+                .await?
+        } else {
+            self.append(session, "request.snapshot", payload).await?
+        };
+        let id = snapshot.event_id;
+        // context.summary is asset-only and is published only after the v4 plan
+        // snapshot exists, so every status=ok audit has a verifiable plan.
+        if let Some(mut audit) = compaction.and_then(|pending| pending.summary_audit.clone()) {
+            audit["main_snapshot_event_id"] = json!(id);
+            self.append(session, "context.summary", audit).await?;
+        }
+        self.db(move |s| s.consume_inputs(session, &input_ids, id))
+            .await?;
+        Ok((id, body))
+    }
+
+    pub(super) async fn model(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        snapshot: &(Uuid, Value),
+    ) -> Result<Completion, RpcError> {
+        self.model_with(session, run, step, &step.model.client, snapshot, true, true)
+            .await
+    }
+
+    pub(super) async fn auxiliary_model(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        snapshot: &(Uuid, Value),
+    ) -> Result<Completion, RpcError> {
+        // Auxiliary requests have no retry loop and no conversation previews.
+        // The frozen body is built without reasoning, so its client must use
+        // the exact same canonical generation config or the provider layer
+        // rejects the frozen body as noncanonical.
+        let config = if step.approval_only {
+            auto_approval_provider_config(&step.model)
+        } else {
+            crate::compaction::l2_summary_provider_config(&step.model.config)
+        };
+        let client = step
+            .model
+            .client
+            .with_generation_config(config)
+            .map_err(|_| problem("context summary provider configuration is invalid"))?;
+        self.model_with(session, run, step, &client, snapshot, false, false)
+            .await
+    }
+
+    // Retry and preview are independent per-call flags; naming both keeps the
+    // two call sites explicit.
+    #[allow(clippy::too_many_arguments)]
+    async fn model_with(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        provider: &ChatClient,
+        snapshot: &(Uuid, Value),
+        allow_retry: bool,
+        allow_preview: bool,
+    ) -> Result<Completion, RpcError> {
+        let history_workspace = self.ensure_history_dependencies(session).await?;
+        let attempts = if allow_retry {
+            step.settings.model_retry_limit + 1
+        } else {
+            1
+        };
+        for attempt in 0..attempts {
+            self.wait_control(session, run, step.id).await?;
+            let limit_reason = {
+                let c = self.lock();
+                let o = c
+                    .sessions
+                    .get(&session)
+                    .and_then(|s| s.owner.as_ref())
+                    .ok_or_else(|| problem("owner ended"))?;
+                if step.settings.max_requests != 0
+                    && o.requests >= u64::from(step.settings.max_requests)
+                {
+                    Some("turn_request_limit")
+                } else if o.elapsed() >= Duration::from_secs(step.settings.max_turn_seconds) {
+                    Some("active_time_budget")
+                } else {
+                    None
+                }
+            };
+            if let Some(reason) = limit_reason {
+                self.flag(session, ControlFlag::BudgetExhausted).await?;
+                return Err(
+                    problem("request/time budget exhausted").with_data(json!({"reason":reason}))
+                );
+            }
+            let attempt_id = Uuid::new_v4();
+            let purpose = if step.approval_only {
+                "auto_approval"
+            } else if allow_preview {
+                "main"
+            } else {
+                "context_summary"
+            };
+            self.admit_budget(session, run, attempt_id, purpose, &step.model, &snapshot.1)
+                .await?;
+            {
+                let mut c = self.lock();
+                let o = c
+                    .sessions
+                    .get_mut(&session)
+                    .and_then(|s| s.owner.as_mut())
+                    .ok_or_else(|| problem("owner ended"))?;
+                o.requests += 1;
+            }
+            self.append(session,"model.request.started",json!({"run_id":run,"step_id":step.id,"snapshot_event_id":snapshot.0,
+                "attempt_id":attempt_id,"attempt":attempt,"generation":self.generation,"meaning":"durable_admission_may_send"})).await?;
+            self.save_run(session, run, "active", None).await?;
+            #[cfg(test)]
+            {
+                let gate = self.model_admission_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
+            }
+            if let Err(error) = self.wait_control(session, run, step.id).await {
+                self.settle_budget(session, attempt_id, "not_sent", None)
+                    .await?;
+                self.append(session,"audit.note",json!({"action":"model_not_sent","attempt_id":attempt_id,"snapshot_event_id":snapshot.0,"reason":"final_admission_refused"})).await?;
+                return Err(error);
+            }
+            let context = (|| {
+                let cancel = self.token(session, run)?;
+                let remaining = self.remaining(session, run)?;
+                self.current(session, run, step.id)?;
+                Ok::<_, RpcError>((cancel, remaining))
+            })();
+            let (cancel, remaining) = match context {
+                Ok(context) => context,
+                Err(error) => {
+                    self.settle_budget(session, attempt_id, "not_sent", None)
+                        .await?;
+                    self.append(session, "audit.note", json!({"action":"model_not_sent","attempt_id":attempt_id,"snapshot_event_id":snapshot.0,"reason":"final_admission_refused"})).await?;
+                    return Err(error);
+                }
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            let preview_tx = if step.approval_only || !allow_preview {
+                None
+            } else {
+                Some(tx)
+            };
+            // This callback also runs after a preset plugin's asynchronous
+            // handshake. Frozen snapshots and retries never carry authority.
+            let admission = || {
+                self.current(session, run, step.id)
+                    .map_err(|_| chat::ProviderError::admission_refused())?;
+                if let (Some(access), Some(workspace)) =
+                    (self.history_access.get(), history_workspace)
+                {
+                    if (step.root_write
+                        && !access
+                            .roots()
+                            .is_ok_and(|r| r.effects_available(session, false)))
+                        || (step.root_execute
+                            && !access
+                                .roots()
+                                .is_ok_and(|r| r.effects_available(session, true)))
+                        || (step.root_read && !access.roots_available(session))
+                        || (step.root_document_read
+                            && !access
+                                .roots()
+                                .is_ok_and(|roots| roots.document_available(session)))
+                        || (step.history_read && !access.available(session))
+                        || (step.kb_global_read && !access.model_global_kb_available(session))
+                        || (step.kb_global_write
+                            && !access.model_global_kb_write_available(session))
+                        || (step.artifact_read
+                            && !access.available_for(
+                                session,
+                                crate::history_access::ReadTarget::SessionArtifacts,
+                            ))
+                    {
+                        return Err(chat::ProviderError::admission_refused());
+                    }
+                    access
+                        .check_consumer(workspace, session)
+                        .map_err(|_| chat::ProviderError::admission_refused())?;
+                }
+                if purpose == "main"
+                    && let Some((failures, _)) = step.help_reminder
+                {
+                    let mut coordinator = self.lock();
+                    let state = coordinator
+                        .sessions
+                        .get_mut(&session)
+                        .ok_or_else(chat::ProviderError::admission_refused)?;
+                    state.help_reminded_failures = state.help_reminded_failures.max(failures);
+                }
+                Ok(())
+            };
+            let completion = provider.complete_with_admission(
+                snapshot.1.clone(),
+                cancel.clone(),
+                preview_tx,
+                Some(&admission),
+            );
+            tokio::pin!(completion);
+            let deadline = tokio::time::sleep(remaining);
+            tokio::pin!(deadline);
+            let result = loop {
+                tokio::select! { biased;
+                    _=&mut deadline=>{
+                        self.settle_budget(session,attempt_id,"failed",None).await?;
+                        self.flag(session,ControlFlag::BudgetExhausted).await?;
+                        self.append(session,"model.failed",json!({"run_id":run,"step_id":step.id,"attempt_id":attempt_id,
+                            "snapshot_event_id":snapshot.0,"kind":"budget","code":"active_time_budget","retryable":false})).await?;
+                        return Err(problem("active time budget exhausted").with_data(json!({"reason":"active_time_budget"})));
+                    }
+                    result=&mut completion=>break result,
+                    Some(preview)=rx.recv()=>self.emit("model.preview",json!({"session_id":session,"run_id":run,"step_id":step.id,"attempt_id":attempt_id,"preview":preview})),
+                }
+            };
+            match result {
+                Ok(completion) => {
+                    self.settle_budget(session, attempt_id, "completed", completion.usage.clone())
+                        .await?;
+                    return Ok(completion);
+                }
+                Err(error) => {
+                    if error.code() == "model_admission_refused" {
+                        self.settle_budget(session, attempt_id, "not_sent", None)
+                            .await?;
+                        self.append(
+                            session,
+                            "audit.note",
+                            json!({"action":"model_not_sent","attempt_id":attempt_id,
+                            "snapshot_event_id":snapshot.0,"reason":"transport_admission_refused"}),
+                        )
+                        .await?;
+                        return Err(problem("model request authority revoked")
+                            .with_data(json!({"reason":"transport_admission_refused"})));
+                    }
+                    self.settle_budget(session, attempt_id, "failed", None)
+                        .await?;
+                    // One classification for both the HTTP status and the
+                    // in-stream SSE error channels; see ProviderError::is_retryable.
+                    let retryable = error.is_retryable();
+                    let partial = match error.partial() {
+                        Some(value) => Some(self.asset(encode(value)?).await?),
+                        None => None,
+                    };
+                    self.append(session,"model.failed",json!({"run_id":run,"step_id":step.id,"attempt_id":attempt_id,
+                        "snapshot_event_id":snapshot.0,"kind":error.kind(),"code":error.code(),"http_status":error.http_status(),
+                        "partial_audit_asset":partial,"retryable":retryable})).await?;
+                    if !retryable || attempt + 1 == attempts {
+                        return Err(problem("model attempt failed")
+                            .with_data(json!({"model_failure_attempt_id":attempt_id})));
+                    }
+                    // A retry is the same frozen body/clock, a new admission and
+                    // budgeted attempt. Cancellation interrupts backoff immediately.
+                    let backoff =
+                        Duration::from_millis(100u64.saturating_mul(1u64 << attempt.min(6)));
+                    tokio::select! { biased; _=cancel.cancelled()=>return Err(problem("retry cancelled")), _=tokio::time::sleep(backoff)=>{} }
+                }
+            }
+        }
+        Err(problem("model retry exhausted"))
+    }
+}
+
+#[cfg(test)]
+pub(super) mod legacy_prefix_fixture {
+    use super::{
+        PrefixLayout, TitleVersion,
+        prompts::{CommandExample, ToolExampleLayout},
+    };
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+    };
+    use uuid::Uuid;
+
+    #[derive(Clone, Copy)]
+    enum Version {
+        LegacyTools,
+        BeforeSystemClock,
+        UnalignedExamples,
+        PollingJobs,
+        BeforeCommandPolicyExample,
+    }
+
+    static SESSIONS: LazyLock<Mutex<HashMap<Uuid, Version>>> = LazyLock::new(Default::default);
+
+    pub(in crate::runtime) struct Guard(Uuid);
+
+    impl Guard {
+        pub(in crate::runtime) fn enter(session: Uuid) -> Self {
+            Self::with_version(session, Version::LegacyTools)
+        }
+
+        pub(in crate::runtime) fn before_system_clock(session: Uuid) -> Self {
+            Self::with_version(session, Version::BeforeSystemClock)
+        }
+
+        pub(in crate::runtime) fn previous_examples(session: Uuid) -> Self {
+            Self::with_version(session, Version::UnalignedExamples)
+        }
+
+        pub(in crate::runtime) fn before_job_notifications(session: Uuid) -> Self {
+            Self::with_version(session, Version::PollingJobs)
+        }
+
+        pub(in crate::runtime) fn before_command_policy_example(session: Uuid) -> Self {
+            Self::with_version(session, Version::BeforeCommandPolicyExample)
+        }
+
+        fn with_version(session: Uuid, version: Version) -> Self {
+            assert!(SESSIONS.lock().unwrap().insert(session, version).is_none());
+            Self(session)
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SESSIONS.lock().unwrap().remove(&self.0);
+        }
+    }
+
+    pub(super) fn apply(session: Uuid, mut layout: PrefixLayout) -> PrefixLayout {
+        if let Some(version) = SESSIONS.lock().unwrap().get(&session).copied() {
+            layout = match version {
+                Version::LegacyTools | Version::BeforeSystemClock => {
+                    PrefixLayout::for_version(TitleVersion::Legacy)
+                }
+                Version::UnalignedExamples | Version::PollingJobs => {
+                    PrefixLayout::for_version(TitleVersion::RequiredV1)
+                }
+                Version::BeforeCommandPolicyExample => {
+                    layout.command_example = CommandExample::Legacy;
+                    return layout;
+                }
+            };
+            if matches!(version, Version::UnalignedExamples) {
+                layout.tool_examples = ToolExampleLayout::Legacy;
+            }
+        }
+        layout
+    }
+
+    pub(super) fn apply_tools(
+        session: Uuid,
+        mut tools: Vec<serde_json::Value>,
+    ) -> Vec<serde_json::Value> {
+        let version = SESSIONS.lock().unwrap().get(&session).copied();
+        if matches!(version, Some(Version::BeforeSystemClock)) {
+            let clock = crate::tools::SYSTEM_TIME_TOOL;
+            tools.retain(|tool| tool["function"]["name"] != clock);
+            for tool in &mut tools {
+                if let Some(names) = tool
+                    .pointer_mut("/function/parameters/properties/names/items/enum")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    names.retain(|name| name != clock);
+                    let count = names.len();
+                    tool["function"]["parameters"]["properties"]["names"]["maxItems"] =
+                        serde_json::json!(count);
+                }
+            }
+        }
+        if matches!(version, Some(Version::PollingJobs)) {
+            // Exact changed definitions from parent a7a7074, not today's schema
+            // with only a title-version marker changed.
+            for tool in &mut tools {
+                match tool["function"]["name"].as_str() {
+                    Some("job_start") => {
+                        tool["function"]["description"] = serde_json::json!(
+                            "Start a background job using command.execute policy and execution timeout. Returns a job ID for job.read; acceptance is not command completion. Track that ID instead of starting the same work again. No PTY or stdin."
+                        )
+                    }
+                    Some("job_read") => {
+                        tool["function"]["description"] = serde_json::json!(
+                            "Read this session job state and incremental logs. Wait or cancel affects only this read."
+                        );
+                        tool["function"]["parameters"]["properties"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("inspect_process");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        tools
+    }
+}
+
+/// Returns `true` when an `OpenAiResponses` model's catalog contract supports
+/// explicit reasoning off (`reasoning: {"effort": "none"}`), matching
+/// `catalog::resolve_entry`. Models that do not declare `"none"` (e.g. o3 or
+/// reasoning-only models) keep `thinking: None` to avoid 400 errors.
+pub(super) fn responses_supports_explicit_off(model: &ActiveModel) -> bool {
+    model.config.profile == chat::Profile::OpenAiResponses
+        && model.capabilities.thinking
+        && (model
+            .capabilities
+            .thinking_levels
+            .iter()
+            .any(|level| level == "none")
+            || model.capabilities.thinking_levels.is_empty())
+}
+
+fn auto_approval_provider_config(model: &ActiveModel) -> ProviderConfig {
+    let mut config = crate::compaction::l2_summary_provider_config(&model.config);
+    if responses_supports_explicit_off(model) {
+        config.thinking = Some(false);
+    }
+    config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_wire_tools_preserve_schemas_but_not_changed_visibility() {
+        let registry = vec![
+            json!({"type":"function","function":{"name":"job.read","description":"current","parameters":{"type":"object","properties":{}}}}),
+        ];
+        let mut layout = PrefixLayout::for_version(TitleVersion::RequiredV1);
+        let mut frozen = wire_definitions_with_version(registry.clone(), layout.title_version);
+        frozen[0]["function"]["description"] = json!("previous release");
+        layout.frozen_tools = Some(frozen.clone());
+        assert_eq!(layout.wire_tools(registry.clone()), frozen);
+        assert!(
+            layout.wire_tools(Vec::new()).is_empty(),
+            "revocation must not restore old tools"
+        );
+        let mut expanded = registry;
+        expanded.push(json!({"type":"function","function":{"name":"new.tool","parameters":{"type":"object","properties":{}}}}));
+        assert_eq!(
+            layout.wire_tools(expanded.clone()),
+            wire_definitions_with_version(expanded, layout.title_version),
+            "new grants must reach the unchanged prefix validator"
+        );
+    }
+
+    #[test]
+    fn protected_wire_tools_defer_only_the_additive_host_clock() {
+        let name = crate::tools::SYSTEM_TIME_TOOL;
+        let clock = json!({"type":"function","function":{"name":name,"parameters":{"type":"object","additionalProperties":false,"properties":{}}}});
+        let read = json!({"type":"function","function":{"name":"file.read","parameters":{"type":"object","properties":{}}}});
+        let write = json!({"type":"function","function":{"name":"file.write","parameters":{"type":"object","properties":{}}}});
+        let help = |names| json!({"type":"function","function":{"name":"help","parameters":{"type":"object","properties":{"names":{"items":{"enum":names}}}}}});
+        for version in [
+            TitleVersion::Legacy,
+            TitleVersion::RequiredV1,
+            TitleVersion::OptionalV2,
+        ] {
+            let mut layout = PrefixLayout::for_version(version);
+            let current = vec![
+                clock.clone(),
+                read.clone(),
+                help(json!([name, "file.read"])),
+            ];
+            let current_wire = layout.wire_tools(current.clone());
+            assert_eq!(
+                current_wire[0], clock,
+                "all generations use empty arguments"
+            );
+
+            let frozen = layout.wire_tools(vec![read.clone(), help(json!(["file.read"]))]);
+            layout.frozen_tools = Some(frozen.clone());
+            assert_eq!(layout.wire_tools(current.clone()), frozen);
+            let revoked = vec![clock.clone(), help(json!([name]))];
+            assert_eq!(
+                layout.wire_tools(revoked.clone()),
+                wire_definitions_with_version(revoked, version),
+                "the clock addition cannot mask a revocation"
+            );
+            let mut granted = current;
+            granted.push(write.clone());
+            assert_eq!(
+                layout.wire_tools(granted.clone()),
+                wire_definitions_with_version(granted, version),
+                "the clock addition cannot mask another grant"
+            );
+        }
+    }
+
+    #[test]
+    fn context_summary_requests_drop_reasoning_but_keep_the_frozen_model_budget() {
+        let config = ProviderConfig {
+            thinking: Some(true),
+            reasoning_effort: Some("max".into()),
+            anthropic_thinking: Some(crate::providers::chat::AnthropicThinking::Enabled {
+                budget_tokens: 1024,
+            }),
+            ..Default::default()
+        };
+        let summary = crate::compaction::l2_summary_provider_config(&config);
+        assert_eq!(summary.thinking, Some(false));
+        assert_eq!(summary.reasoning_effort, None);
+        assert!(summary.anthropic_thinking.is_none());
+        assert_eq!(summary.model, config.model);
+        assert_eq!(summary.max_output_tokens, config.max_output_tokens);
+        // The live step configuration is not mutated by the auxiliary request.
+        assert_eq!(config.thinking, Some(true));
+        assert_eq!(config.reasoning_effort.as_deref(), Some("max"));
+        assert!(matches!(
+            config.anthropic_thinking,
+            Some(crate::providers::chat::AnthropicThinking::Enabled {
+                budget_tokens: 1024
+            })
+        ));
+    }
+
+    #[test]
+    fn context_summary_does_not_add_a_thinking_field_when_the_profile_has_none() {
+        let config = ProviderConfig::default();
+        let summary = crate::compaction::l2_summary_provider_config(&config);
+        assert_eq!(summary.thinking, None);
+        assert_eq!(summary.reasoning_effort, None);
+    }
+
+    #[test]
+    fn l2_summary_clears_responses_continuation_flags_without_clearing_replay_compat_bits() {
+        let responses = ProviderConfig {
+            profile: crate::providers::chat::Profile::OpenAiResponses,
+            reasoning_effort: Some("medium".into()),
+            responses_dynamic_tools: true,
+            responses_configuration_updates: true,
+            responses_unencrypted_reasoning_replay: true,
+            ..Default::default()
+        };
+        let stripped = crate::compaction::l2_summary_provider_config(&responses);
+        assert_eq!(stripped.reasoning_effort, None);
+        assert!(!stripped.responses_dynamic_tools);
+        assert!(!stripped.responses_configuration_updates);
+        // Replay equality in projection.rs:1494 must preserve benign compat flags.
+        assert!(stripped.responses_unencrypted_reasoning_replay);
+        assert!(stripped.validate().is_ok());
+
+        let anthropic = ProviderConfig {
+            profile: crate::providers::chat::Profile::AnthropicMessages,
+            anthropic_thinking: Some(crate::providers::chat::AnthropicThinking::Adaptive {}),
+            reasoning_effort: Some("high".into()),
+            anthropic_allow_empty_signature: true,
+            ..Default::default()
+        };
+        let stripped_anthropic = crate::compaction::l2_summary_provider_config(&anthropic);
+        assert!(stripped_anthropic.anthropic_thinking.is_none());
+        assert_eq!(stripped_anthropic.reasoning_effort, None);
+        assert!(stripped_anthropic.anthropic_allow_empty_signature);
+        assert!(stripped_anthropic.validate().is_ok());
+    }
+}

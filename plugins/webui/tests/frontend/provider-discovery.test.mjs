@@ -1,0 +1,814 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {createState} from '../../static/state.mjs';
+import {createSettingsView, SETTINGS_CAPABILITIES, MODEL_DISCOVERY_CAPABILITY,
+  normalizeDiscoveryResult} from '../../static/views/settings.mjs';
+import {Node, descendants} from './fake-dom.mjs';
+
+const clone = value => JSON.parse(JSON.stringify(value));
+const providerLimits = {max_providers: 128, max_models: 1024, max_id_bytes: 128,
+  max_label_bytes: 512, max_base_url_bytes: 4096, max_api_key_file_bytes: 4096,
+  max_timeout_ms: 86400000, max_tokens: 16777216, max_levels: 32};
+const providerDefaults = {
+  provider: {name: '', enabled: true, profile: 'open_ai', base_url: 'https://api.example.com/v1',
+    api_key_env: 'PA_PROVIDER_API_KEY', api_key_file: '', connect_timeout_ms: 10000,
+    idle_timeout_ms: 30000, total_timeout_ms: 120000, headers: {}, proxy: null},
+  model: {wire_model: 'template-wire', label: '', enabled: true, context_window: 32768,
+    max_output_tokens: 4096, vision: false, thinking: false, thinking_levels: [],
+    default_thinking_level: null, thinking_level_map: {}, tools: true},
+};
+const editable = {
+  default: {provider_id: 'legacy', model_id: 'default'},
+  providers: {
+    legacy: {name: 'Legacy provider', enabled: true, profile: 'open_ai',
+      base_url: 'https://api.example.com/v1', api_key_env: 'PA_PROVIDER_API_KEY',
+      api_key_file: '', connect_timeout_ms: 10000, idle_timeout_ms: 30000, total_timeout_ms: 120000,
+      headers: {}, proxy: null,
+      models: {default: {wire_model: 'deepseek-chat', label: 'DeepSeek Chat', enabled: true,
+        context_window: 65536, max_output_tokens: 8192, vision: false, vision_enabled: false,
+        thinking: false, thinking_levels: [], default_thinking_level: null,
+        thinking_level_map: {}, tools: true}}},
+  },
+};
+const oneTimeSecret = 'sk-discovery-one-time-only';
+const row = (wire, display, suggested) => ({wire_model: wire,
+  display_name: display ?? wire, suggested_id: suggested ?? wire});
+function success(providerId = 'legacy', models = [row('fresh-model', 'Fresh Model')]) {
+  return {provider_id: providerId, profile: 'open_ai', models, truncated: false, pages: 1};
+}
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+  return {promise, resolve, reject};
+}
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+function fixture(t, {
+  capabilities = [...SETTINGS_CAPABILITIES, MODEL_DISCOVERY_CAPABILITY],
+  discover = () => success(),
+  getResult = null,
+  saveResult = null,
+  resetResult = null,
+  catalog = null,
+  defaults = providerDefaults,
+  limits = providerLimits,
+  authenticated = true,
+} = {}) {
+  const nodes = new Map();
+  const node = id => {
+    if (!nodes.has(id)) {
+      const created = new Node('div');
+      Object.assign(created, {value: '', disabled: false, hidden: false, checked: false, open: false});
+      if (id === 'settings-dialog' || id === 'settings-discovery-dialog') {
+        created.showModal = function () { this.open = true; };
+        created.close = function () { this.open = false; this.dispatch('close', {}); };
+      }
+      nodes.set(id, created);
+    }
+    return nodes.get(id);
+  };
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const originalConfirm = Object.getOwnPropertyDescriptor(globalThis, 'confirm');
+  const findById = (root, id) => {
+    if (root.id === id) return root;
+    for (const child of root.childNodes ?? []) {
+      const found = findById(child, id);
+      if (found) return found;
+    }
+    return null;
+  };
+  Object.defineProperty(globalThis, 'document', {configurable: true, value: {
+    createElement: tag => {
+      const created = new Node(tag);
+      if (tag === 'option') {
+        let label = '';
+        Object.defineProperty(created, 'textContent', {configurable: true,
+          get: () => label, set: value => { label = String(value); created.childNodes = []; }});
+      }
+      return created;
+    },
+    createTextNode: value => new Node('#text', String(value)),
+    getElementById: id => {
+      if (nodes.has(id)) return nodes.get(id);
+      for (const root of nodes.values()) {
+        const found = findById(root, id);
+        if (found) return found;
+      }
+      return node(id);
+    },
+  }});
+  delete globalThis.confirm;
+  t.after(() => {
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else delete globalThis.document;
+    if (originalConfirm) Object.defineProperty(globalThis, 'confirm', originalConfirm);
+    else delete globalThis.confirm;
+  });
+  const state = createState();
+  state.authenticated = authenticated;
+  state.capabilities = new Set(capabilities);
+  const baseCatalog = clone(catalog ?? editable);
+  let currentCatalog = clone(baseCatalog);
+  let revision = 'a'.repeat(64);
+  const calls = [], errors = [], refreshed = [];
+  const rpc = {async call(method, params) {
+    calls.push({method, params: clone(params)});
+    if (method === 'provider.settings.get') {
+      if (getResult) return getResult({calls, revision});
+      const result = {catalog: clone(currentCatalog), source: 'config', settings_file: 'provider-catalog.json',
+        revision};
+      if (defaults) result.defaults = clone(defaults);
+      if (limits) result.limits = clone(limits);
+      return result;
+    }
+    if (method === 'provider.settings.save') {
+      if (saveResult) return saveResult({calls, revision});
+      currentCatalog = clone(params.catalog);
+      revision = 'b'.repeat(64);
+      const result = {catalog: clone(currentCatalog), source: 'settings', revision};
+      if (defaults) result.defaults = clone(defaults);
+      if (limits) result.limits = clone(limits);
+      return result;
+    }
+    if (method === 'provider.settings.reset') {
+      if (resetResult) return resetResult({calls, revision});
+      currentCatalog = clone(baseCatalog);
+      revision = 'config:' + 'c'.repeat(64);
+      const result = {catalog: clone(currentCatalog), source: 'config', revision};
+      if (defaults) result.defaults = clone(defaults);
+      if (limits) result.limits = clone(limits);
+      return result;
+    }
+    if (method === 'provider.models.discover') return discover(params, calls);
+    if (method === 'provider.test') throw new Error('provider.test must never be used for discovery');
+    throw new Error('Unexpected RPC ' + method);
+  }};
+  const view = createSettingsView(state, {
+    rpc,
+    refreshCatalog: value => refreshed.push(value),
+    onError(error, target) {
+      errors.push(error);
+      const targetNode = node(target);
+      targetNode.textContent = String(error?.message ?? error);
+      targetNode.className = 'status is-error';
+    },
+  });
+  return {state, view, calls, errors, refreshed, node, nodes};
+}
+function providerKey(f, index = 0) { return f.view.draft().providers[index].key; }
+function providerButton(f, key) {
+  return descendants(f.node('settings-providers'))
+    .find(item => item.id === 'settings-provider-' + key + '-discover')
+    ?? f.node('settings-provider-' + key + '-discover');
+}
+function discoveryNodes(f) {
+  return {dialog: f.node('settings-discovery-dialog'),
+    keyWrap: f.node('settings-discovery-key-wrap'), keyInput: f.node('settings-discovery-key'),
+    start: f.node('settings-discovery-start'), cancel: f.node('settings-discovery-cancel'),
+    add: f.node('settings-discovery-add'), list: f.node('settings-discovery-list'),
+    status: f.node('settings-discovery-status'), meta: f.node('settings-discovery-meta'),
+    empty: f.node('settings-discovery-empty'), truncated: f.node('settings-discovery-truncated'),
+    targetNote: f.node('settings-discovery-target-note'), addNote: f.node('settings-discovery-add-note')};
+}
+function discoverCalls(f) { return f.calls.filter(call => call.method === 'provider.models.discover'); }
+function boxes(f) { return descendants(f.node('settings-discovery-list')).filter(item => item.tagName === 'INPUT'); }
+function select(box) { box.checked = true; box.onchange?.({target: box}); }
+function allDomText(f) {
+  const roots = new Set(f.nodes.values());
+  let text = '';
+  for (const root of roots) {
+    for (const item of descendants(root)) text += ' ' + String(item.textContent ?? '') + ' ' + String(item.value ?? '');
+  }
+  return text;
+}
+
+test('old Core disables only discovery; provider settings keep saving', async t => {
+  const f = fixture(t, {capabilities: [...SETTINGS_CAPABILITIES]});
+  await f.view.load();
+  const key = providerKey(f);
+  const button = providerButton(f, key);
+  assert.ok(button, 'per-provider discovery button missing');
+  assert.equal(button.disabled, true);
+  assert.match(button.title, /不支持发现模型/);
+  assert.match(button.textContent, /发现模型/);
+  button.onclick();
+  assert.equal(f.node('settings-discovery-dialog').open, false);
+  assert.equal(discoverCalls(f).length, 0);
+  f.view.updateProviderField(key, 'name', 'Still editable');
+  await f.view.save();
+  assert.equal(f.calls.filter(call => call.method === 'provider.settings.save').length, 1);
+  f.state.capabilities.add(MODEL_DISCOVERY_CAPABILITY);
+  f.view.sync();
+  const refreshedKey = providerKey(f);
+  assert.equal(providerButton(f, refreshedKey).disabled, false);
+  assert.equal(discoverCalls(f).length, 0, 'capability refresh must not auto-discover');
+});
+
+test('provider load, dialog open, selection change, save and reset never auto-discover', async t => {
+  const f = fixture(t);
+  const discovers = () => discoverCalls(f).length;
+  await f.view.load();
+  f.view.open();
+  f.view.defaultProviderChanged();
+  f.view.defaultModelChanged();
+  await f.view.save();
+  await f.view.reset();
+  assert.equal(discovers(), 0);
+  assert.equal(f.calls.some(call => call.method === 'provider.test'), false);
+  assert.ok(f.calls.some(call => call.method === 'provider.settings.save'));
+  assert.ok(f.calls.some(call => call.method === 'provider.settings.reset'));
+});
+
+test('exact saved target reuses the saved credential and sends provider_id only', async t => {
+  let seen = null;
+  const f = fixture(t, {discover: params => { seen = clone(params); return success(); }});
+  await f.view.load();
+  const key = providerKey(f);
+  providerButton(f, key).onclick();
+  const ui = discoveryNodes(f);
+  assert.equal(ui.dialog.open, true);
+  assert.equal(ui.keyWrap.hidden, true, 'saved target must not show a one-time key field');
+  assert.match(ui.targetNote.textContent, /复用已保存凭据/);
+  assert.equal(ui.keyInput.value, '');
+  assert.equal(discoverCalls(f).length, 0, 'opening the dialog must not discover');
+  await f.view.startDiscovery();
+  assert.deepEqual(seen, {provider_id: 'legacy'});
+  assert.equal(discoverCalls(f).length, 1);
+  assert.equal(boxes(f).length, 1);
+  assert.match(ui.status.textContent, /发现 1 个模型候选/);
+  assert.equal(ui.add.disabled, true);
+  select(boxes(f)[0]);
+  assert.equal(ui.add.disabled, false);
+  assert.equal(ui.add.textContent, '加入草稿（1）');
+  assert.equal(ui.keyInput.value, '');
+  assert.equal(allDomText(f).includes(oneTimeSecret), false);
+  f.view.cancelDiscovery();
+});
+
+test('an explicit inference suffix and trailing slash remain the same saved target', async t => {
+  let seen = null;
+  const f = fixture(t, {discover: params => { seen = clone(params); return success(); }});
+  await f.view.load();
+  const key = providerKey(f);
+  f.view.updateProviderField(key, 'base_url', 'https://api.example.com/v1/chat/completions/');
+  f.view.openDiscovery(key);
+  const ui = discoveryNodes(f);
+  assert.equal(ui.keyWrap.hidden, true, 'normalized-equivalent target must reuse the saved credential');
+  await f.view.startDiscovery();
+  assert.deepEqual(seen, {provider_id: 'legacy'});
+});
+
+test('a saved provider with zero catalog models can still discover', async t => {
+  const noModels = clone(editable);
+  noModels.providers.legacy.models = {};
+  let seen = null;
+  const f = fixture(t, {catalog: noModels,
+    discover: params => { seen = clone(params); return success('legacy', [row('zero-model', 'Zero Model')]); }});
+  await f.view.load();
+  assert.equal(f.view.draft().providers[0].models.length, 0);
+  f.view.openDiscovery(providerKey(f));
+  await f.view.startDiscovery();
+  assert.deepEqual(seen, {provider_id: 'legacy'});
+  assert.equal(boxes(f).length, 1);
+  select(boxes(f)[0]);
+  assert.equal(f.view.addDiscoverySelection(), true);
+  assert.equal(f.view.draft().providers[0].models.length, 1);
+  assert.equal(f.view.draft().providers[0].models[0].wire_model, 'zero-model');
+});
+
+test('changed target requires a request-only one-time key that is cleared and never persisted', async t => {
+  let seen = null;
+  const f = fixture(t, {discover: params => { seen = clone(params); return success('legacy', [row('changed-model', 'Changed Model')]); }});
+  await f.view.load();
+  const key = providerKey(f);
+  f.view.updateProviderField(key, 'base_url', 'https://api.example.com/v2');
+  f.view.openDiscovery(key);
+  const ui = discoveryNodes(f);
+  assert.equal(ui.keyWrap.hidden, false);
+  assert.match(ui.targetNote.textContent, /一次性 API 密钥/);
+  assert.match(ui.targetNote.textContent, /不会保存/);
+  ui.keyInput.value = oneTimeSecret;
+  const logs = [];
+  const originalLog = console.log, originalError = console.error, originalWarn = console.warn;
+  console.log = console.error = console.warn = (...args) => { logs.push(args.map(String).join(' ')); };
+  t.after(() => { console.log = originalLog; console.error = originalError; console.warn = originalWarn; });
+  await f.view.startDiscovery();
+  assert.deepEqual(seen, {provider_id: 'legacy', profile: 'open_ai',
+    base_url: 'https://api.example.com/v2', api_key: oneTimeSecret});
+  assert.equal(ui.keyInput.value, '', 'one-time key must be cleared after the request');
+  assert.equal(JSON.stringify(f.view.draft()).includes(oneTimeSecret), false);
+  assert.equal(JSON.stringify(f.view.discoveryState()).includes(oneTimeSecret), false);
+  assert.equal(allDomText(f).includes(oneTimeSecret), false);
+  assert.equal(f.view.discoveryState().needsKey, true);
+  assert.equal(f.view.draft().providers[0].models.length, 1,
+    'selecting a candidate alone must not merge it into the draft');
+  select(boxes(f)[0]);
+  f.view.addDiscoverySelection();
+  const added = f.view.draft().providers[0].models.at(-1);
+  assert.equal(added.wire_model, 'changed-model');
+  await f.view.save();
+  const save = f.calls.filter(call => call.method === 'provider.settings.save').at(-1);
+  assert.equal(JSON.stringify(save.params).includes(oneTimeSecret), false);
+  assert.equal(Object.hasOwn(save.params, 'credentials'), false);
+  assert.equal(Object.hasOwn(save.params, 'clear_credentials'), false);
+  assert.equal(save.params.expected_revision, 'a'.repeat(64));
+  assert.equal(logs.join(' ').includes(oneTimeSecret), false, 'one-time key must not reach console logs');
+});
+
+test('discovery errors never echo the one-time key into readable status', async t => {
+  const f = fixture(t, {discover: params => {
+    throw new Error('upstream rejected credential ' + params.api_key);
+  }});
+  await f.view.load();
+  const key = providerKey(f);
+  f.view.updateProviderField(key, 'base_url', 'https://api.example.com/v2');
+  f.view.openDiscovery(key);
+  const ui = discoveryNodes(f);
+  ui.keyInput.value = oneTimeSecret;
+  await f.view.startDiscovery();
+  assert.match(ui.status.textContent, /模型发现失败/);
+  assert.ok(ui.status.textContent.includes('[one-time key omitted]'),
+    'redacted marker missing: ' + ui.status.textContent);
+  assert.equal(ui.status.textContent.includes(oneTimeSecret), false);
+  assert.equal(ui.keyInput.value, '');
+  assert.equal(JSON.stringify(f.view.draft()).includes(oneTimeSecret), false);
+});
+
+test('a new unsaved provider requires an explicit key and works without saved models', async t => {
+  let seen = null;
+  const f = fixture(t, {discover: params => { seen = clone(params);
+    return success(params.provider_id, [row('new-target-model', 'New Target Model')]); }});
+  await f.view.load();
+  f.view.addProvider();
+  const added = f.view.draft().providers[1];
+  f.view.updateProviderField(added.key, 'base_url', 'https://api.example.com/v1');
+  f.view.openDiscovery(added.key);
+  const ui = discoveryNodes(f);
+  assert.equal(ui.keyWrap.hidden, false);
+  ui.keyInput.value = '';
+  await f.view.startDiscovery();
+  assert.equal(discoverCalls(f).length, 0, 'missing one-time key must not send RPC');
+  assert.match(ui.status.textContent, /一次性 API 密钥/);
+  assert.equal(ui.status.className, 'status is-error');
+  ui.keyInput.value = oneTimeSecret;
+  await f.view.startDiscovery();
+  assert.deepEqual(seen, {provider_id: 'provider-1', profile: 'open_ai',
+    base_url: 'https://api.example.com/v1', api_key: oneTimeSecret});
+  assert.equal(ui.keyInput.value, '');
+  select(boxes(f)[0]);
+  assert.equal(f.view.addDiscoverySelection(), true);
+  const model = f.view.draft().providers[1].models.at(-1);
+  assert.equal(model.wire_model, 'new-target-model');
+  assert.equal(f.view.draft().providers[1].models.length, 2);
+  assert.equal(f.calls.some(call => call.method === 'provider.settings.save'), false);
+});
+
+test('one-time key local validation rejects empty, blank, control and oversized values before RPC', async t => {
+  const f = fixture(t);
+  await f.view.load();
+  const key = providerKey(f);
+  f.view.updateProviderField(key, 'base_url', 'https://api.example.com/v2');
+  f.view.openDiscovery(key);
+  const ui = discoveryNodes(f);
+  for (const [value, pattern] of [
+    ['', /一次性 API 密钥/],
+    ['   ', /一次性 API 密钥/],
+    ['bad\u0001key', /控制字符/],
+    ['x'.repeat(8186), /8185/],
+  ]) {
+    ui.keyInput.value = value;
+    await f.view.startDiscovery();
+    assert.equal(discoverCalls(f).length, 0, JSON.stringify(value.slice(0, 20)) + ' must not reach RPC');
+    assert.match(ui.status.textContent, pattern);
+    assert.equal(ui.status.className, 'status is-error');
+    assert.equal(ui.keyInput.value, value, 'field remains editable for correction');
+  }
+  f.view.updateProviderField(key, 'base_url', 'not-a-url');
+  f.view.openDiscovery(key);
+  ui.keyInput.value = oneTimeSecret;
+  await f.view.startDiscovery();
+  assert.equal(discoverCalls(f).length, 0);
+  assert.match(ui.status.textContent, /接口地址/);
+});
+
+test('busy state suppresses duplicate requests; failure is explicit and never auto-retried', async t => {
+  const first = deferred();
+  let attempt = 0;
+  const f = fixture(t, {discover: () => { attempt += 1; return attempt === 1 ? first.promise : success(); }});
+  await f.view.load();
+  const key = providerKey(f);
+  f.view.updateProviderField(key, 'base_url', 'https://api.example.com/v2');
+  f.view.openDiscovery(key);
+  const ui = discoveryNodes(f);
+  ui.keyInput.value = oneTimeSecret;
+  const pending = f.view.startDiscovery();
+  await flush();
+  assert.equal(discoverCalls(f).length, 1);
+  assert.equal(ui.start.disabled, true);
+  assert.equal(ui.start.textContent, '正在发现…');
+  assert.equal(ui.keyInput.disabled, true);
+  await f.view.startDiscovery();
+  assert.equal(discoverCalls(f).length, 1, 'duplicate start must be suppressed while busy');
+  first.reject(new Error('fixture upstream redacted'));
+  await pending;
+  assert.equal(discoverCalls(f).length, 1, 'failure must not auto-retry');
+  assert.match(ui.status.textContent, /模型发现失败/);
+  assert.match(ui.status.textContent, /没有自动重试/);
+  assert.equal(ui.keyInput.value, '', 'one-time key is cleared even after failure');
+  assert.equal(ui.start.disabled, false);
+  assert.equal(ui.dialog.open, true);
+  ui.keyInput.value = oneTimeSecret;
+  await f.view.startDiscovery();
+  assert.equal(discoverCalls(f).length, 2, 'only an explicit retry sends a new request');
+  assert.equal(boxes(f).length, 1);
+});
+
+test('local cancel closes the dialog and ignores a late discovery response', async t => {
+  const late = deferred();
+  const f = fixture(t, {discover: () => late.promise});
+  await f.view.load();
+  const key = providerKey(f);
+  f.view.updateProviderField(key, 'base_url', 'https://api.example.com/v2');
+  f.view.openDiscovery(key);
+  const ui = discoveryNodes(f);
+  ui.keyInput.value = oneTimeSecret;
+  const pending = f.view.startDiscovery();
+  await flush();
+  assert.equal(discoverCalls(f).length, 1);
+  ui.cancel.onclick();
+  assert.equal(ui.dialog.open, false);
+  assert.equal(ui.keyInput.value, '');
+  assert.match(f.node('settings-status').textContent, /已取消模型发现的本地等待/);
+  late.resolve(success('legacy', [row('late-model', 'Late Model')]));
+  await pending;
+  assert.equal(ui.dialog.open, false);
+  assert.equal(ui.list.childNodes.length, 0);
+  assert.equal(f.view.discoveryState(), null);
+  assert.equal(f.view.draft().providers[0].models.length, 1, 'late result must not change the draft');
+  assert.equal(discoverCalls(f).length, 1, 'cancel must not retry');
+});
+
+test('editing the target invalidates an in-flight discovery and late results', async t => {
+  const late = deferred();
+  const f = fixture(t, {discover: () => late.promise});
+  await f.view.load();
+  const key = providerKey(f);
+  f.view.updateProviderField(key, 'base_url', 'https://api.example.com/v2');
+  f.view.openDiscovery(key);
+  const ui = discoveryNodes(f);
+  ui.keyInput.value = oneTimeSecret;
+  const pending = f.view.startDiscovery();
+  await flush();
+  f.view.updateProviderField(key, 'base_url', 'https://api.example.com/v3');
+  assert.equal(ui.dialog.open, false, 'target edit closes the discovery dialog');
+  assert.match(f.node('settings-status').textContent, /目标已编辑/);
+  late.resolve(success('legacy', [row('stale-model', 'Stale Model')]));
+  await pending;
+  assert.equal(ui.list.childNodes.length, 0);
+  assert.equal(f.view.draft().providers[0].base_url, 'https://api.example.com/v3');
+  assert.equal(f.view.draft().providers[0].models.length, 1);
+});
+
+test('reconnect epoch invalidates a pending discovery while already-rendered candidates stay', async t => {
+  const late = deferred();
+  const f = fixture(t, {discover: () => late.promise});
+  await f.view.load();
+  const key = providerKey(f);
+  f.view.updateProviderField(key, 'base_url', 'https://api.example.com/v2');
+  f.view.openDiscovery(key);
+  const ui = discoveryNodes(f);
+  ui.keyInput.value = oneTimeSecret;
+  const pending = f.view.startDiscovery();
+  await flush();
+  f.state.connectionEpoch = (f.state.connectionEpoch ?? 0) + 1;
+  f.view.sync();
+  assert.equal(ui.dialog.open, true);
+  assert.equal(ui.keyInput.value, '');
+  assert.match(ui.status.textContent, /连接已重建/);
+  late.resolve(success('legacy', [row('late-model', 'Late Model')]));
+  await pending;
+  assert.equal(ui.list.childNodes.length, 0);
+  assert.equal(f.view.discoveryState().busy, false);
+  assert.equal(ui.add.disabled, true);
+  assert.equal(f.view.draft().providers[0].models.length, 1);
+});
+
+test('duplicate wire ids are disabled, local ids stay unique, default and revision are untouched', async t => {
+  const rows = [row('deepseek-chat', 'Duplicate'), row('new-a', 'New A', 'default'),
+    row('new-b', 'New B', 'default')];
+  const f = fixture(t, {discover: () => success('legacy', rows)});
+  await f.view.load();
+  const beforeDefault = clone(f.view.draft().default);
+  const key = providerKey(f);
+  f.view.openDiscovery(key);
+  await f.view.startDiscovery();
+  const ui = discoveryNodes(f);
+  const inputs = boxes(f);
+  assert.equal(inputs.length, 3);
+  assert.equal(inputs[0].disabled, true, 'existing wire_model must be disabled');
+  assert.equal(inputs[1].disabled, false);
+  assert.equal(inputs[2].disabled, false);
+  select(inputs[0]);
+  assert.equal(ui.add.disabled, true, 'disabled duplicate cannot be selected');
+  select(inputs[1]);
+  select(inputs[2]);
+  assert.equal(ui.add.disabled, false);
+  assert.equal(ui.add.textContent, '加入草稿（2）');
+  assert.equal(f.view.addDiscoverySelection(), true);
+  const provider = f.view.draft().providers[0];
+  assert.equal(provider.models.length, 3);
+  const ids = provider.models.map(model => model.id);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.deepEqual(provider.models.slice(1).map(model => model.id), ['default-2', 'default-3']);
+  assert.deepEqual(provider.models.slice(1).map(model => model.wire_model), ['new-a', 'new-b']);
+  assert.deepEqual(f.view.draft().default, beforeDefault, 'default selection must not change');
+  assert.equal(f.calls.some(call => call.method === 'provider.settings.save'), false,
+    'discovery merge must not auto-save');
+  await f.view.save();
+  const save = f.calls.filter(call => call.method === 'provider.settings.save').at(-1);
+  assert.equal(save.params.expected_revision, 'a'.repeat(64));
+  assert.deepEqual(save.params.catalog.default, beforeDefault);
+  assert.equal(Object.keys(Object.values(save.params.catalog.providers)[0].models).length, 3);
+  const savedKey = providerKey(f);
+  f.view.openDiscovery(savedKey);
+  await f.view.startDiscovery();
+  assert.deepEqual(boxes(f).map(box => box.disabled), [true, true, true],
+    'all now-existing wire ids stay disabled after a fresh load');
+});
+
+test('a suggested id collision stays within the Core byte limit', async t => {
+  const longId = 'm'.repeat(128);
+  const f = fixture(t, {discover: () => success('legacy', [row('fresh-model', 'Fresh', longId)])});
+  await f.view.load();
+  const key = providerKey(f);
+  const existing = f.view.draft().providers[0].models[0];
+  f.view.updateModelField(key, existing.key, 'id', longId);
+  const beforeDefault = clone(f.view.draft().default);
+  f.view.openDiscovery(key);
+  await f.view.startDiscovery();
+  select(boxes(f)[0]);
+  assert.equal(f.view.addDiscoverySelection(), true);
+  const added = f.view.draft().providers[0].models[1];
+  assert.equal(added.id.length, 128);
+  assert.equal(added.id.endsWith('-2'), true);
+  assert.notEqual(added.id, longId);
+  assert.deepEqual(f.view.draft().default, beforeDefault);
+});
+
+test('merge uses the Core model template and never infers capabilities from names', async t => {
+  const f = fixture(t, {discover: () => success('legacy', [row('o3-vision-thinking-1m', 'Vision 1M')])});
+  await f.view.load();
+  const key = providerKey(f);
+  f.view.openDiscovery(key);
+  await f.view.startDiscovery();
+  select(boxes(f)[0]);
+  assert.equal(f.view.addDiscoverySelection(), true);
+  const model = f.view.draft().providers[0].models.at(-1);
+  assert.equal(model.wire_model, 'o3-vision-thinking-1m');
+  assert.equal(model.label, 'Vision 1M');
+  assert.equal(model.vision, false);
+  assert.equal(model.thinking, false);
+  assert.equal(model.context_window, '32768');
+  assert.equal(model.max_output_tokens, '4096');
+  assert.equal(model.tools, true);
+  assert.equal(Object.hasOwn(model.extra, 'vision_enabled'), false);
+});
+
+test('Anthropic discovery cannot opt a model into empty-signature replay', async t => {
+  const field = 'anthropic_allow_empty_signature';
+  const catalog = clone(editable);
+  catalog.providers.legacy.profile = 'anthropic_messages';
+  const defaults = {...providerDefaults, model: {...providerDefaults.model, [field]: true}};
+  const candidate = {...row('fresh-model', 'Fresh Model'), [field]: true};
+  const f = fixture(t, {catalog, defaults,
+    discover: () => ({...success('legacy', [candidate]), profile: 'anthropic_messages'})});
+  await f.view.load();
+  f.view.openDiscovery(providerKey(f));
+  await f.view.startDiscovery();
+  select(boxes(f)[0]);
+  assert.equal(f.view.addDiscoverySelection(), true);
+  const added = f.view.draft().providers[0].models.at(-1);
+  assert.equal(added.wire_model, 'fresh-model');
+  assert.equal(added.extra[field], false);
+  await f.view.save();
+  const save = f.calls.find(call => call.method === 'provider.settings.save');
+  assert.equal(save?.params.catalog.providers.legacy.models[added.id][field], false);
+});
+
+test('missing Core model template blocks merge without inventing local defaults', async t => {
+  const f = fixture(t, {defaults: null, discover: () => success()});
+  await f.view.load();
+  const key = providerKey(f);
+  f.view.openDiscovery(key);
+  await f.view.startDiscovery();
+  const ui = discoveryNodes(f);
+  select(boxes(f)[0]);
+  assert.equal(ui.add.disabled, true);
+  assert.match(ui.addNote.textContent, /未提供默认模型模板/);
+  assert.equal(f.view.addDiscoverySelection(), false);
+  assert.equal(f.view.draft().providers[0].models.length, 1);
+});
+
+test('candidate labels are text-only and Core-suggested ids stay safe', async t => {
+  const hostile = '<img src=x onerror=window.__discoveryXss=1>';
+  const f = fixture(t, {discover: () => success('legacy', [
+    row(hostile, '<script>alert(1)</script>', 'hostile-wire'),
+    row('safe-wire', hostile, 'safe-wire'),
+  ])});
+  await f.view.load();
+  const key = providerKey(f);
+  f.view.openDiscovery(key);
+  await f.view.startDiscovery();
+  const list = f.node('settings-discovery-list');
+  const tags = descendants(list).map(item => item.tagName);
+  assert.equal(tags.includes('IMG'), false);
+  assert.equal(tags.includes('SCRIPT'), false);
+  assert.ok(list.textContent.includes('<script>alert(1)</script>'), 'hostile text stays literal text');
+  const inputs = boxes(f);
+  select(inputs[0]);
+  assert.equal(f.view.addDiscoverySelection(), true);
+  const models = f.view.draft().providers[0].models;
+  const added = models.find(model => model.wire_model === hostile);
+  assert.ok(added, 'exact wire_model is preserved as data');
+  assert.match(added.id, /^[A-Za-z0-9_.-]+$/);
+  assert.equal(added.id.includes('<'), false);
+  assert.equal(added.label, '<script>alert(1)</script>');
+  assert.equal(globalThis.__discoveryXss, undefined);
+});
+
+test('empty results and truncated pages are rendered explicitly and add stays gated', async t => {
+  const f = fixture(t, {discover: () => ({provider_id: 'legacy', profile: 'open_ai',
+    models: [], truncated: false, pages: 1})});
+  await f.view.load();
+  const key = providerKey(f);
+  f.view.openDiscovery(key);
+  await f.view.startDiscovery();
+  const ui = discoveryNodes(f);
+  assert.equal(ui.empty.hidden, false);
+  assert.match(ui.empty.textContent, /没有返回可加入的模型候选/);
+  assert.equal(ui.add.disabled, true);
+  assert.equal(ui.list.childNodes.length, 0);
+  f.view.cancelDiscovery();
+
+  const g = fixture(t, {discover: () => ({provider_id: 'legacy', profile: 'open_ai',
+    models: [row('a-model', 'A Model'), row('b-model', 'B Model')], truncated: true, pages: 8})});
+  await g.view.load();
+  g.view.openDiscovery(providerKey(g));
+  await g.view.startDiscovery();
+  const ui2 = discoveryNodes(g);
+  assert.equal(ui2.truncated.hidden, false);
+  assert.match(ui2.truncated.textContent, /截断/);
+  assert.match(ui2.meta.textContent, /页数：8/);
+  assert.match(ui2.meta.textContent, /已截断/);
+  select(boxes(g)[0]);
+  assert.equal(ui2.add.disabled, false);
+});
+
+test('malformed discovery responses are rejected with static errors and no candidates', async t => {
+  const cases = [
+    ['null', null, /必须是 JSON 对象/],
+    ['missing models', {provider_id: 'legacy', profile: 'open_ai'}, /缺少 models/],
+    ['missing provider id', {models: []}, /provider_id 不合法/],
+    ['bad rows', {provider_id: 'legacy', models: [{wire_model: '', display_name: 'x', suggested_id: 'x'}]}, /模型条目不合法/],
+    ['mismatched provider', {provider_id: 'other', profile: 'open_ai', models: []}, /provider_id\/profile/],
+  ];
+  for (const [label, result, pattern] of cases) {
+    const f = fixture(t, {discover: () => result});
+    await f.view.load();
+    f.view.openDiscovery(providerKey(f));
+    await f.view.startDiscovery();
+    const ui = discoveryNodes(f);
+    assert.match(ui.status.textContent, pattern, label);
+    assert.equal(ui.status.className, 'status is-error', label);
+    assert.equal(ui.list.childNodes.length, 0, label);
+    assert.equal(ui.add.disabled, true, label);
+    assert.equal(ui.keyInput.value, '', label);
+    assert.equal(f.view.draft().providers[0].models.length, 1, label);
+    assert.equal(f.calls.some(call => call.method === 'provider.settings.save'), false, label);
+    f.view.clear();
+  }
+});
+
+test('partially invalid rows are counted while valid candidates remain usable', async t => {
+  const f = fixture(t, {discover: () => ({provider_id: 'legacy', profile: 'open_ai',
+    models: [{wire_model: '', display_name: 'bad'},
+      row('good-model', 'Good Model'),
+      {wire_model: 'other\u0001bad', display_name: 'bad', suggested_id: 'x'}],
+    truncated: false, pages: 1})});
+  await f.view.load();
+  f.view.openDiscovery(providerKey(f));
+  await f.view.startDiscovery();
+  const ui = discoveryNodes(f);
+  assert.equal(boxes(f).length, 1);
+  assert.match(ui.meta.textContent, /已忽略不合法条目 2 个/);
+  select(boxes(f)[0]);
+  assert.equal(f.view.addDiscoverySelection(), true);
+});
+
+test('a discovery response with a mismatched profile fails closed', async t => {
+  const f = fixture(t, {discover: () => ({...success(), profile: 'anthropic_messages'})});
+  await f.view.load();
+  f.view.openDiscovery(providerKey(f));
+  const completed = await f.view.startDiscovery();
+  const ui = discoveryNodes(f);
+  assert.equal(completed, false);
+  assert.equal(f.view.discoveryState().failed, true);
+  assert.equal(f.view.discoveryState().models.length, 0);
+  assert.match(ui.status.textContent, /provider_id\/profile/);
+  assert.equal(ui.add.disabled, true);
+});
+
+test('discovery capability loss closes the dialog and cannot repopulate it late', async t => {
+  const late = deferred();
+  const f = fixture(t, {discover: () => late.promise});
+  await f.view.load();
+  const key = providerKey(f);
+  f.view.updateProviderField(key, 'base_url', 'https://api.example.com/v2');
+  f.view.openDiscovery(key);
+  const ui = discoveryNodes(f);
+  ui.keyInput.value = oneTimeSecret;
+  const pending = f.view.startDiscovery();
+  await flush();
+  f.state.capabilities.delete(MODEL_DISCOVERY_CAPABILITY);
+  f.view.sync();
+  assert.equal(ui.dialog.open, false);
+  assert.equal(f.node('settings-status').textContent.includes('不再声明 provider.models.discover'), true);
+  assert.equal(providerButton(f, providerKey(f)).disabled, true);
+  late.resolve(success('legacy', [row('late-model', 'Late Model')]));
+  await pending;
+  assert.equal(f.view.discoveryState(), null);
+  assert.equal(ui.list.childNodes.length, 0);
+  assert.equal(ui.keyInput.value, '');
+  await f.view.save();
+  assert.ok(f.calls.some(call => call.method === 'provider.settings.save'),
+    'provider settings remain usable after discovery capability loss');
+});
+
+test('normalizeDiscoveryResult dedupes, bounds, truncates and sanitizes metadata', () => {
+  const longId = 'm'.repeat(200);
+  const result = {
+    provider_id: 'legacy', profile: 'open_ai', truncated: false, pages: 7,
+    models: [
+      row('dup', 'First', 'dup-id'), row('dup', 'Second', 'other'),
+      row(longId, 'Long', 'long-id'),
+      {wire_model: 'ctrl\u0000', display_name: 'bad', suggested_id: 'x'},
+      row('safe', 'x'.repeat(600), 'bad id!'),
+      row('fallback', 'x'.repeat(600), 'fallback-id'),
+    ],
+  };
+  const normalized = normalizeDiscoveryResult(result, {maxIdBytes: 128});
+  assert.equal(normalized.provider_id, 'legacy');
+  assert.deepEqual(normalized.models.map(model => model.wire_model), ['dup', longId, 'fallback']);
+  assert.equal(normalized.models[0].display_name, 'First');
+  assert.equal(normalized.models[1].suggested_id, 'long-id');
+  assert.equal(normalized.models[2].display_name, 'fallback', 'oversized display name falls back to wire id');
+  assert.equal(normalized.models[2].suggested_id, 'fallback-id');
+  assert.equal(normalized.pages, 7);
+  assert.equal(normalized.truncated, false);
+  assert.equal(normalized.invalid_rows, 2);
+  const many = {provider_id: 'legacy', models: Array.from({length: 1030},
+    (_, index) => row('model-' + index)), truncated: false, pages: 2};
+  const capped = normalizeDiscoveryResult(many, {maxIdBytes: 128});
+  assert.equal(capped.models.length, 1024);
+  assert.equal(capped.truncated, true);
+});
+
+test('static HTML and CSS expose the explicit discovery surface without inline script', () => {
+  assert.equal(SETTINGS_CAPABILITIES.includes(MODEL_DISCOVERY_CAPABILITY), false,
+    'discovery must remain independent from provider.settings.* capabilities');
+  assert.equal(MODEL_DISCOVERY_CAPABILITY, 'provider.models.discover');
+  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
+  for (const id of ['settings-discovery-dialog', 'settings-discovery-title', 'settings-discovery-key',
+    'settings-discovery-start', 'settings-discovery-cancel', 'settings-discovery-add',
+    'settings-discovery-list', 'settings-discovery-empty', 'settings-discovery-truncated',
+    'settings-discovery-status']) {
+    assert.match(html, new RegExp('id="' + id + '"'), 'missing ' + id);
+  }
+  for (const text of ['一次性 API 密钥', '不会保存', '管理 GET', '加入草稿', '不会自动保存']) {
+    assert.ok(html.includes(text), 'missing discovery copy ' + text);
+  }
+  for (const id of ['settings-discovery-dialog', 'settings-discovery-key', 'settings-discovery-start',
+    'settings-discovery-add', 'settings-discovery-list']) {
+    assert.equal((html.match(new RegExp('id="' + id + '"', 'g')) ?? []).length, 1,
+      'discovery id must be unique: ' + id);
+  }
+  assert.match(html, /id="settings-discovery-key"[^>]*type="password"/);
+  assert.match(html, /id="settings-discovery-key"[^>]*autocomplete="new-password"/);
+  assert.match(html, /id="settings-discovery-add"[^>]*disabled/);
+  assert.doesNotMatch(html, /<dialog[^>]*id="settings-discovery-dialog"[^>]*onclick=/i);
+  const css = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
+  for (const needle of ['.settings-discovery-dialog', '.settings-discovery-list',
+    '.settings-discovery-item', '.settings-discovery-name', 'overflow-wrap:anywhere',
+    '@media(max-width:700px)']) {
+    assert.ok(css.includes(needle), 'missing discovery CSS ' + needle);
+  }
+  const source = readFileSync(new URL('../../static/views/settings.mjs', import.meta.url), 'utf8');
+  assert.match(source, /不支持发现模型/);
+  assert.match(source, /发现模型/);
+  assert.doesNotMatch(source, /provider\.test/);
+  const stateSource = readFileSync(new URL('../../static/state.mjs', import.meta.url), 'utf8');
+  assert.match(stateSource, /connectionEpoch/);
+  const eventsSource = readFileSync(new URL('../../static/events.mjs', import.meta.url), 'utf8');
+  assert.match(eventsSource, /state\.connectionEpoch/);
+});

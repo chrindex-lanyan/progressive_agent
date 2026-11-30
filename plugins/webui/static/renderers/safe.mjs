@@ -1,0 +1,249 @@
+// Untrusted text is never parsed by an HTML parser. No browser globals at import time.
+export const MAX_CHARS=32000;
+export const MAX_NODES=1600;
+export function text(value) { return typeof value==='string'?value:JSON.stringify(value,null,2) ?? ''; }
+export function clipped(value,max=MAX_CHARS) {
+  const source=text(value); return source.length>max?source.slice(0,max)+'\n…（显示已截断，服务端原文未修改）':source;
+}
+export function el(doc,tag,cls='',value) {
+  const node=doc.createElement(tag); if(cls) node.className=cls;
+  if(value!==undefined) node.textContent=String(value); return node;
+}
+// Leave the retained nodes connected when applying insertions/removals.
+export function patchChildren(parent,nodes) {
+  if(!parent.insertBefore)return parent.replaceChildren(...nodes);
+  const kept=new Set(nodes);
+  for(const child of [...parent.children])if(!kept.has(child))child.remove();
+  let cursor=parent.firstElementChild;
+  for(const child of nodes){
+    if(child===cursor)cursor=cursor.nextElementSibling;
+    else parent.insertBefore(child,cursor);
+  }
+}
+export function safeUrl(value) {
+  if(typeof value!=='string' || value.length>2048 || /[\s\u0000-\u001f\u007f]/.test(value)) return null;
+  try {const u=new URL(value); return ['http:','https:','mailto:'].includes(u.protocol)?u.href:null;} catch {return null;}
+}
+
+const aliases=new Map(Object.entries({md:'markdown',markdown:'markdown',py:'python',python:'python',json:'json',
+  sh:'bash',bash:'bash',shell:'bash',bat:'batch',cmd:'batch',batch:'batch',ps1:'powershell',pwsh:'powershell',powershell:'powershell',
+  js:'javascript',javascript:'javascript',ts:'javascript',typescript:'javascript',rs:'rust',rust:'rust'}));
+const fileLanguages=new Set(['md','markdown','json','sh','bash','bat','cmd','ps1','py']);
+const words=Object.fromEntries(Object.entries({
+  python:'and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass print raise return True try while with yield',
+  bash:'case do done elif else esac export fi for function if in local readonly return select then until while',
+  batch:'call do echo else endlocal exit for goto if in not pause set setlocal shift',
+  powershell:'begin break catch class continue do else elseif end enum exit filter finally for foreach function if in param process return switch throw trap try until while',
+  javascript:'async await break case catch class const continue default else export false for from function if import let new null return true try var while',
+  rust:'async await const else enum false fn for if impl let match mod mut pub return self struct true use while',
+  json:'true false null',
+}).map(([name,list])=>[name,new Set(list.split(' '))]));
+// Line-oriented visual hints only. Never interpret, validate, or execute the source.
+const comments={python:String.raw`#[^\r\n]*`,bash:String.raw`(?<![^\s;|&()])#[^\r\n]*`,
+  powershell:String.raw`#[^\r\n]*`,batch:String.raw`^[ \t]*@?(?:rem(?=[ \t\r\n]|$)|::)[^\r\n]*`,
+  javascript:String.raw`//[^\r\n]*`,rust:String.raw`//[^\r\n]*`};
+const doubleQuoted=String.raw`"(?:\\[^\r\n]|[^"\\\r\n])*"`;
+const quoted=doubleQuoted+String.raw`|'(?:\\[^\r\n]|[^'\\\r\n])*'`;
+const lexers=Object.fromEntries(Object.keys(words).map(name=>[name,new RegExp([
+  ...(comments[name]?[`(?<comment>${comments[name]})`]:[]),
+  `(?<string>${name==='json'?doubleQuoted:name==='powershell'?String.raw`"(?:\x60[^\r\n]|[^"\x60\r\n])*"|'(?:''|[^'\r\n])*'`:quoted})`,
+  String.raw`\b(?<word>[A-Za-z_][A-Za-z_0-9]*)\b`,
+].join('|'),name==='batch'?'gim':'gm')]));
+
+export function highlight(doc,source,language) {
+  const code=el(doc,'code');
+  const name=aliases.get(language?.toLowerCase());
+  if(source.length>12000 || !name || !Object.hasOwn(lexers,name)) {
+    code.textContent=source; return code;
+  }
+  let offset=0,count=0;
+  for(const match of source.matchAll(lexers[name])) {
+    const {comment,string,word}=match.groups;
+    const kind=comment!==undefined?'comment':string!==undefined?'string':
+      words[name].has(name==='batch'||name==='powershell'?word.toLowerCase():word)?'keyword':null;
+    if(!kind)continue;
+    if(++count>400) break;
+    if(match.index>offset)code.append(doc.createTextNode(source.slice(offset,match.index)));
+    code.append(el(doc,'span','code-'+kind,match[0]));
+    offset=match.index+match[0].length;
+  }
+  if(offset<source.length)code.append(doc.createTextNode(source.slice(offset)));
+  return code;
+}
+
+// Index runs once so repeated unmatched delimiters never rescan the rest of the line.
+function inlineSpans(source) {
+  const runs=new Map();
+  for(const m of source.matchAll(/`+/g)) {
+    const width=m[0].length;
+    if(!runs.has(width))runs.set(width,{starts:[],cursor:0});
+    runs.get(width).starts.push(m.index);
+  }
+  const markers=/\\([\\`*\[\]])|\[([^\]\n]{1,500})\]\(([^)\n]{1,2048})\)|(`+)|\*\*/g;
+  const spans=[]; let strongStart=-1,strongIndex=0;
+  for(let m;(m=markers.exec(source))!==null;) {
+    const start=m.index, end=markers.lastIndex;
+    if(m[1]!==undefined)spans.push({start,end,text:m[1]});
+    else if(m[2]!==undefined)spans.push({start,end,text:m[2],url:m[3]});
+    else if(m[4]!==undefined) {
+      const run=runs.get(m[4].length);
+      while(run?.starts[run.cursor]<end)run.cursor++;
+      const close=run?.starts[run.cursor];
+      if(close===undefined)continue;
+      // Backslashes and other Markdown markers are literal inside a code span.
+      const raw=source.slice(end,close);
+      const text=raw.startsWith(' ')&&raw.endsWith(' ')&&/[^ ]/.test(raw)?raw.slice(1,-1):raw;
+      markers.lastIndex=close+m[4].length;
+      spans.push({start,end:markers.lastIndex,text,code:true});
+    } else if(strongStart>=0&&start>strongStart+2&&!/\s/.test(source[start-1])) {
+      // Only a single strong level is supported; its children cannot contain strong spans.
+      const children=spans.splice(strongIndex);
+      spans.push({start:strongStart,end,children}); strongStart=-1;
+    } else if(end<source.length&&!/\s/.test(source[end])) {
+      strongStart=start; strongIndex=spans.length;
+    }
+  }
+  return spans;
+}
+// Reserve an element and text node each for the remainder and its notice.
+const formatLimit=MAX_NODES-4;
+function appendInline(doc,node,source,spans,budget,reserve,offset=0,end=source.length) {
+  for(const span of spans) {
+    if(budget.count+4+reserve>formatLimit)break;
+    if(span.start>offset){node.append(doc.createTextNode(source.slice(offset,span.start))); budget.count++;}
+    if(span.children) {
+      const strong=el(doc,'strong'); node.append(strong); budget.count++;
+      // Retain enough room for the outer line's unformatted remainder too.
+      appendInline(doc,strong,source,span.children,budget,reserve+1,span.start+2,span.end-2);
+    } else if(span.url!==undefined) {
+      const url=safeUrl(span.url);
+      if(url) {const a=el(doc,'a','',span.text); a.setAttribute('href',url); a.setAttribute('rel','noopener noreferrer'); a.setAttribute('target','_blank'); node.append(a);}
+      else node.append(doc.createTextNode(source.slice(span.start,span.end)));
+      budget.count+=2;
+    } else {
+      node.append(span.code?el(doc,'code','',span.text):doc.createTextNode(span.text));
+      budget.count+=span.code?2:1;
+    }
+    offset=span.end;
+  }
+  if(offset<end){node.append(doc.createTextNode(source.slice(offset,end))); budget.count++;}
+}
+function inline(doc,node,source,budget,reserve=0) {
+  appendInline(doc,node,source,inlineSpans(source),budget,reserve);
+}
+function cells(line) {
+  if(!line?.includes('|'))return null;
+  const value=line.trim().replace(/^\||\|$/g,'');
+  return value.split('|').map(cell=>cell.trim());
+}
+const listItem=/^( {0,3})([-+*]|(\d{1,9})[.)])(\s+)(.+)$/;
+const openingFence=/^( {0,3})(`{3,}|~{3,})(.*)$/;
+const closingFence=/^ {0,3}(`{3,}|~{3,})\s*$/;
+function fenceAt(line) {
+  const match=openingFence.exec(line);
+  return match&&(match[2][0]!=='`'||!match[3].includes('`'))?match:null;
+}
+const leadingSpaces=line=>/^ */.exec(line)[0].length;
+export function markdown(doc,value,{codeHighlight=true}={}) {
+  const root=el(doc,'div','markdown'); const source=clipped(value);
+  const lines=source.split(/\r?\n/); const budget={count:1};
+  const lists=[];
+  function appendRemainder(i) {
+    root.append(el(doc,'pre','',lines.slice(i).join('\n')),el(doc,'p','hint','格式节点达到上限；余下内容按纯文本显示'));
+  }
+  function appendFence(parent,i,[,padding,marker,info],base) {
+    const body=[]; i++;
+    for(;i<lines.length;i++) {
+      const next=lines[i], spaces=leadingSpaces(next);
+      if(spaces<base&&next.trim())break; // End of the containing list item.
+      const close=closingFence.exec(next.slice(base))?.[1];
+      if(close?.[0]===marker[0]&&close.length>=marker.length){i++;break;}
+      body.push(next.slice(Math.min(spaces,base+padding.length)));
+    }
+    const pre=el(doc,'pre'), content=body.join('\n');
+    const language=info.trim().split(/\s+/,1)[0];
+    const code=codeHighlight&&budget.count+1203<=formatLimit?highlight(doc,content,language):el(doc,'code','',content);
+    pre.append(code); parent.append(pre);
+    budget.count+=2+(code.childNodes.length?[...code.childNodes].reduce((n,child)=>n+(child.nodeType===1?2:1),0):1);
+    return i;
+  }
+  let separated=false;
+  for(let i=0;i<lines.length;) {
+    if(budget.count+3>formatLimit){appendRemainder(i);break;}
+    const raw=lines[i];
+    if(!raw.trim()){separated=true;i++;continue;}
+    const afterBlank=separated; separated=false;
+    const indent=leadingSpaces(raw);
+    // Keep a list container open only while the line reaches its item content column.
+    let depth=lists.length;
+    while(depth&&indent<lists[depth-1].contentIndent)depth--;
+    const container=lists[depth-1];
+    const base=container?.contentIndent??0, parent=container?.item??root;
+    const line=raw.slice(base); const fence=fenceAt(line);
+    if(fence) {
+      lists.length=depth;
+      i=appendFence(parent,i,fence,base);
+      continue;
+    }
+    const item=listItem.exec(line), itemFence=item&&fenceAt(item[5]);
+    const headers=!itemFence&&cells(line), separator=headers&&cells(lines[i+1]);
+    if(headers&&separator?.length===headers.length&&leadingSpaces(lines[i+1])>=base&&separator.every(cell=>/^:?-{3,}:?$/.test(cell))
+      &&budget.count+5+2*headers.length<=formatLimit) {
+      const wrap=el(doc,'div','markdown-table'), table=el(doc,'table'), head=el(doc,'thead'), body=el(doc,'tbody');
+      lists.length=depth;
+      table.append(head,body);wrap.append(table);parent.append(wrap);budget.count+=4;
+      function row(parent,values,tag){
+        const tr=el(doc,'tr');parent.append(tr);budget.count++;
+        values.forEach((value,index)=>{
+          const cell=el(doc,tag);tr.append(cell);budget.count++;
+          inline(doc,cell,value,budget,2*(values.length-index-1));
+        });
+      }
+      row(head,headers,'th');i+=2;
+      for(;i<lines.length; i++){
+        const values=cells(lines[i]);
+        if(values?.length!==headers.length || leadingSpaces(lines[i])<base || budget.count+1+2*values.length>formatLimit)break;
+        row(body,values,'td');
+      }
+      continue;
+    }
+    if(item) {
+      const [,padding,marker,start,spacing,label]=item;
+      const kind=marker.at(-1);
+      const contentIndent=base+padding.length+marker.length+spacing.length;
+      // Honor an explicit ordered restart after a blank line without losing
+      // the current item for a following indented paragraph or fence.
+      const orderedRestart=afterBlank&&start!==undefined;
+      let list=!orderedRestart&&lists[depth]?.kind===kind?lists[depth].list:null;
+      if(itemFence&&budget.count+(list?1:2)+3>formatLimit){appendRemainder(i);break;}
+      if(!list) {
+        list=el(doc,start?'ol':'ul');
+        if(start)list.setAttribute('start',String(Number(start)));
+        parent.append(list);budget.count++;
+      }
+      const li=el(doc,'li');list.append(li);budget.count++;
+      lists.length=depth+1;
+      lists[depth]={kind,list,item:li,contentIndent};
+      if(itemFence)i=appendFence(li,i,itemFence,contentIndent);
+      else {inline(doc,li,label,budget);i++;}
+      continue;
+    }
+    lists.length=depth;
+    i++;
+    const heading=/^(#{1,6}) (.*)$/.exec(line);
+    const p=el(doc,heading?'h'+Math.min(heading[1].length+3,6):'p');
+    budget.count++; inline(doc,p,heading?heading[2]:line,budget); parent.append(p);
+  }
+  return root;
+}
+export function boundedPre(doc,value,cls='') {return el(doc,'pre',cls,clipped(value));}
+export function filePreview(doc,value,sourcePath) {
+  const ext=typeof sourcePath==='string'?/\.([a-z0-9]+)$/i.exec(sourcePath)?.[1].toLowerCase():null;
+  if(!fileLanguages.has(ext))return boundedPre(doc,value,'artifact-text');
+  if(aliases.get(ext)==='markdown')return markdown(doc,value);
+  return codePreview(doc,value,ext);
+}
+export function codePreview(doc,value,language) {
+  const pre=el(doc,'pre','artifact-text syntax-preview');
+  pre.append(highlight(doc,clipped(value),language));return pre;
+}

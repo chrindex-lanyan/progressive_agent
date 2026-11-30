@@ -1,0 +1,1761 @@
+#!/usr/bin/env python3
+"""Build a progressive_agent Linux release directory and tar.gz archive.
+
+By default the release version comes exclusively from a reachable Git tag.
+--rc-version adds an explicit non-stable RC path from a clean, exact HEAD and
+never consults Cargo.toml for the version. Cargo is used to locate the root
+package/target directory and build both binaries. Generated third-party
+dependency license texts are intentionally not bundled: the source repository
+provides scripts/license_inventory.py and THIRD_PARTY_NOTICES.md for generating
+or exporting them on demand. No Git tags or commits are created.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import hashlib
+import json
+import os
+import platform as host_platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import Sequence
+
+PRODUCT = "progressive_agent"
+BIN_PACKAGES = {
+    "progressive-agent": ("Cargo.toml", "progressive-agent"),
+    "webui": ("plugins/webui/Cargo.toml", "plugins/webui/webui"),
+}
+EXPECTED_BINS = tuple(BIN_PACKAGES)
+REQUIRED_PACKAGE_FILES = (
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "config/example.toml",
+    "Cargo.lock",
+)
+CHUNK_SIZE = 1024 * 1024
+
+# A conservative subset of the official semver 2.0.0 grammar.  The tag may
+# optionally start with a single lowercase v; the normalized release always
+# gets exactly one v.
+SEMVER_RE = re.compile(
+    r"^v?(0|[1-9][0-9]*)\."
+    r"(0|[1-9][0-9]*)\."
+    r"(0|[1-9][0-9]*)"
+    r"(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
+HEX_SHA256_RE = re.compile(r"^[0-9A-Fa-f]{64}$")
+
+PLATFORM_FLAVORS = {
+    "linux": "musl",
+    "linux-musl": "musl",
+    "linux-gnu": "gnu",
+}
+UNSUPPORTED_PLATFORM_NAMES = {
+    "windows",
+    "win",
+    "win32",
+    "win64",
+    "mingw",
+    "macos",
+    "mac",
+    "osx",
+    "darwin",
+    "apple-darwin",
+}
+ARCH_ALIASES = {
+    "x86_64": "x86_64",
+    "x86-64": "x86_64",
+    "amd64": "x86_64",
+    "x64": "x86_64",
+    "aarch64": "aarch64",
+    "arm64": "aarch64",
+}
+HARDLINK_FALLBACK_ERRNOS = {
+    errno.EXDEV,
+    errno.EPERM,
+    errno.EACCES,
+    errno.EMLINK,
+    errno.ENOSYS,
+    errno.EOPNOTSUPP,
+    errno.ENOTSUP,
+}
+
+
+class PackError(RuntimeError):
+    """A user-facing packaging failure."""
+
+
+class WarningSink:
+    def __init__(self) -> None:
+        self.items: list[str] = []
+
+    def add(self, message: str) -> None:
+        self.items.append(message)
+        print(f"warning: {message}", file=sys.stderr)
+
+
+@dataclass(frozen=True)
+class GitInfo:
+    # Tag fields are absent on the explicit RC path; stable builds always
+    # populate both from the reachable release tag.
+    tag: str | None
+    tag_commit: str | None
+    head_commit: str
+    dirty: bool
+    dirty_status: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SourceFile:
+    source: Path
+    mode: int
+    expected_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class StagedFile:
+    sha256: str
+    size: int
+    mode: int
+
+
+@dataclass(frozen=True)
+class PackageSources:
+    files: dict[str, SourceFile]
+    cargo_lock_sha256: str
+
+
+@dataclass(frozen=True)
+class CargoMetadata:
+    target_directory: Path
+
+
+@dataclass(frozen=True)
+class BuildContext:
+    root: Path
+    release_dir: Path
+    release_dir_name: str
+    archive_path: Path
+    archive_name: str
+    git: GitInfo
+    normalized_version: str
+    release_version: str
+    version_source: str
+    plat: str
+    flavor: str
+    arch: str
+    target: str
+    host_triple: str
+    rustc_version: str
+    cross_compile: bool
+    debug: bool
+    sources: PackageSources
+    binary_paths: dict[str, Path]
+    warnings: WarningSink
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    root: str | os.PathLike[str] | None = None,
+) -> int:
+    """Run the packager and return a process exit status."""
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    root_path = _default_root() if root is None else Path(root).expanduser()
+    try:
+        root_path = root_path.resolve()
+    except OSError as exc:
+        print(f"error: cannot resolve project root {root_path}: {exc}", file=sys.stderr)
+        return 1
+    if not root_path.is_dir():
+        print(f"error: project root is not a directory: {root_path}", file=sys.stderr)
+        return 1
+
+    warnings = WarningSink()
+    try:
+        _run(
+            root_path,
+            args.plat,
+            args.arch,
+            args.debug,
+            args.rc_version,
+            warnings,
+        )
+    except PackError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"error: filesystem operation failed: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("error: interrupted; no archive was published", file=sys.stderr)
+        return 130
+    return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pack.sh",
+        description=(
+            "Build a progressive_agent release directory and tar.gz archive. "
+            "By default the release version is read only from a reachable Git "
+            "tag; --rc-version adds an explicit non-stable RC path. Cargo.toml "
+            "version is never used as the release version. Only Linux is "
+            "supported."
+        ),
+        epilog=(
+            "PACK_OUT_DIR selects the output parent directory. A relative "
+            "PACK_OUT_DIR is resolved against the process current working "
+            "directory (not the project root); when unset, output goes to the "
+            "project root. Existing release directories or archives are never "
+            "overwritten or deleted."
+        ),
+    )
+    parser.add_argument(
+        "plat",
+        nargs="?",
+        metavar="PLAT",
+        help=(
+            "Linux platform selector: linux (default, musl), linux-musl, or "
+            "linux-gnu. Windows/macOS are unsupported."
+        ),
+    )
+    parser.add_argument(
+        "arch",
+        nargs="?",
+        metavar="ARCH",
+        help=(
+            "CPU architecture: x86_64 (also amd64/x64) or aarch64 (also arm64). "
+            "Defaults to platform.machine()."
+        ),
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help=(
+            "Build debug-profile binaries for local debugging. The release "
+            "directory and archive names gain a '-debug' suffix, and "
+            "README/MANIFEST mark the package as a local debug build. "
+            "Packaging never bundles generated third-party license texts; use "
+            "scripts/license_inventory.py in the source repository when those "
+            "materials are needed."
+        ),
+    )
+    parser.add_argument(
+        "--rc-version",
+        metavar="VERSION",
+        help=(
+            "Explicit non-stable semver prerelease for a clean RC build with "
+            "no tag lookup (for example 0.2.0-rc.1). This bypasses the "
+            "reachable-tag version source and records version_source=explicit_rc; "
+            "Cargo.toml is never used. Stable releases must omit this option."
+        ),
+    )
+    return parser
+
+
+def _default_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _run_capture(
+    command: Sequence[str], cwd: Path, description: str
+) -> str:
+    try:
+        completed = subprocess.run(
+            list(command),
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise PackError(
+            f"{description}: executable not found: {command[0]}"
+        ) from exc
+    except OSError as exc:
+        raise PackError(
+            f"{description}: cannot run {command[0]}: {exc}"
+        ) from exc
+    if completed.returncode != 0:
+        stderr = (completed.stderr or "").strip()
+        stdout = (completed.stdout or "").strip()
+        detail = stderr or stdout or "command produced no diagnostics"
+        raise PackError(
+            f"{description} failed with exit code {completed.returncode}: {detail}"
+        )
+    return completed.stdout
+def _run(
+    root: Path,
+    plat_arg: str | None,
+    arch_arg: str | None,
+    debug: bool,
+    rc_version: str | None,
+    warnings: WarningSink,
+) -> None:
+    if rc_version is None:
+        # Stable path: unchanged tag-only version source and dirty warnings.
+        git = _collect_git_info(root, warnings)
+        normalized_version, release_version = _normalize_tag(git.tag)
+        version_source = "git_tag"
+    else:
+        # Explicit RC path: the caller supplies the version; only a clean
+        # exact HEAD is accepted and no tag lookup occurs. Cargo metadata is
+        # never consulted.
+        normalized_version, release_version = _normalize_rc_version(rc_version)
+        git = _collect_explicit_rc_git_info(root)
+        version_source = "explicit_rc"
+    plat, flavor = _resolve_platform(plat_arg)
+    arch = _resolve_arch(arch_arg)
+    target = f"{arch}-unknown-linux-{flavor}"
+    release_dir_name = (
+        f"release-{release_version}-{PRODUCT}" + ("-debug" if debug else "")
+    )
+    archive_name = f"{release_dir_name}-{target}.tar.gz"
+
+    out_dir = _resolve_out_dir(root)
+    release_dir = out_dir / release_dir_name
+    archive_path = out_dir / archive_name
+    _preflight_output(out_dir, release_dir, archive_path)
+
+    sources = _collect_package_sources(root, warnings)
+    rustc_version, host_triple = _rustc_toolchain(root)
+    cargo_meta = _cargo_metadata(root)
+    cross_compile = bool(host_triple) and host_triple != target
+    if cross_compile:
+        print(
+            "note: target "
+            f"{target} differs from the rustc host {host_triple}. Cross-target "
+            "support is only a mapping here: preinstall the Rust target and a "
+            "suitable C linker. This script never installs them.",
+            file=sys.stderr,
+        )
+
+    _build(root, target, cross_compile, debug)
+    _recheck_explicit_rc_head(root, rc_version, git.head_commit, "during build")
+    binary_paths = _locate_binaries(cargo_meta.target_directory, target, debug)
+
+    _ensure_out_dir(out_dir)
+    _preflight_output(out_dir, release_dir, archive_path)
+    try:
+        release_dir.mkdir(mode=0o755)
+    except FileExistsError as exc:
+        raise PackError(
+            "refusing to overwrite a release directory that appeared during "
+            f"packaging: {release_dir}; nothing was deleted"
+        ) from exc
+    except OSError as exc:
+        raise PackError(f"cannot create release directory {release_dir}: {exc}") from exc
+    try:
+        os.chmod(release_dir, 0o755)
+    except OSError as exc:
+        raise PackError(f"cannot set permissions on {release_dir}: {exc}") from exc
+
+    ctx = BuildContext(
+        root=root,
+        release_dir=release_dir,
+        release_dir_name=release_dir_name,
+        archive_path=archive_path,
+        archive_name=archive_name,
+        git=git,
+        normalized_version=normalized_version,
+        release_version=release_version,
+        version_source=version_source,
+        plat=plat,
+        flavor=flavor,
+        arch=arch,
+        target=target,
+        host_triple=host_triple,
+        rustc_version=rustc_version,
+        cross_compile=cross_compile,
+        debug=debug,
+        sources=sources,
+        binary_paths=binary_paths,
+        warnings=warnings,
+    )
+
+    try:
+        staged = _stage_package(ctx)
+        _recheck_explicit_rc_head(root, rc_version, git.head_commit, "during staging")
+        _normalize_directory_modes(release_dir)
+        _verify_release_tree(release_dir, staged)
+        _fsync_release_tree(release_dir)
+        archive_sha256 = _create_archive(ctx, staged)
+    except PackError as exc:
+        raise PackError(
+            f"{exc}\npackage directory left in place for diagnosis: {release_dir}"
+        ) from exc
+    except OSError as exc:
+        raise PackError(
+            f"filesystem error while packaging: {exc}\n"
+            f"package directory left in place for diagnosis: {release_dir}"
+        ) from exc
+
+    print(f"release directory: {release_dir}")
+    print(f"archive: {archive_path}")
+    print(f"archive sha256: {archive_sha256}")
+    print(f"manifest: {release_dir / 'MANIFEST.json'}")
+
+
+def _collect_git_info(root: Path, warnings: WarningSink) -> GitInfo:
+    try:
+        _run_capture(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            root,
+            "Git repository check",
+        )
+    except PackError as exc:
+        raise PackError(f"cannot inspect the Git repository at {root}: {exc}") from exc
+
+    try:
+        tag = _run_capture(
+            ["git", "-C", str(root), "describe", "--tags", "--abbrev=0"],
+            root,
+            "git describe --tags --abbrev=0",
+        ).strip()
+    except PackError as exc:
+        raise PackError(
+            "cannot determine the release version: git describe --tags "
+            "--abbrev=0 found no reachable tag. Create a reachable Git tag "
+            "named vX.Y.Z or X.Y.Z (semver prerelease/build suffixes are "
+            "allowed). This script never falls back to the Cargo.toml version "
+            "and never creates tags. "
+            f"Details: {exc}"
+        ) from exc
+
+    if not tag:
+        raise PackError(
+            "cannot determine the release version: git describe returned an "
+            "empty tag name. The release version must come from a reachable "
+            "semver Git tag; Cargo.toml is not used as a fallback."
+        )
+
+    try:
+        tag_commit = _run_capture(
+            [
+                "git",
+                "-C",
+                str(root),
+                "rev-parse",
+                "--verify",
+                f"refs/tags/{tag}^{{commit}}",
+            ],
+            root,
+            f"resolve Git tag {tag}",
+        ).strip()
+        head_commit = _run_capture(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            root,
+            "resolve Git HEAD",
+        ).strip()
+        status_text = _run_capture(
+            [
+                "git",
+                "-C",
+                str(root),
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=normal",
+            ],
+            root,
+            "read Git working-tree status",
+        )
+    except PackError as exc:
+        raise PackError(f"cannot record Git source metadata: {exc}") from exc
+
+    if not tag_commit or not head_commit:
+        raise PackError("Git returned an empty tag commit or HEAD commit")
+
+    dirty_status = tuple(line for line in status_text.splitlines() if line.strip())
+    dirty = bool(dirty_status)
+    if dirty:
+        warnings.add(
+            "Git working tree is dirty "
+            f"({len(dirty_status)} status entr"
+            f"{'y' if len(dirty_status) == 1 else 'ies'}); the package is built "
+            "from the current working tree, not from an exact tag snapshot."
+        )
+    if tag_commit != head_commit:
+        warnings.add(
+            f"HEAD {head_commit} is not the commit pointed to by tag {tag} "
+            f"({tag_commit}); the package is built from HEAD, not from the "
+            "tagged source tree."
+        )
+    return GitInfo(
+        tag=tag,
+        tag_commit=tag_commit,
+        head_commit=head_commit,
+        dirty=dirty,
+        dirty_status=dirty_status,
+    )
+
+
+def _collect_explicit_rc_git_info(root: Path) -> GitInfo:
+    """Record exact HEAD for the explicit RC path and require a clean tree.
+
+    There is deliberately no tag lookup here: an RC must not reuse a reachable
+    stable tag, and this script never creates, moves or deletes a Git tag.
+    """
+    try:
+        _run_capture(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            root,
+            "Git repository check",
+        )
+    except PackError as exc:
+        raise PackError(f"cannot inspect the Git repository at {root}: {exc}") from exc
+
+    try:
+        head_commit = _run_capture(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            root,
+            "resolve Git HEAD for explicit RC",
+        ).strip()
+    except PackError as exc:
+        raise PackError(
+            "cannot determine the exact HEAD commit for explicit RC: "
+            f"{exc}"
+        ) from exc
+    if not head_commit:
+        raise PackError(
+            "cannot determine the exact HEAD commit for explicit RC: Git "
+            "returned an empty HEAD commit"
+        )
+
+    try:
+        status_text = _run_capture(
+            [
+                "git",
+                "-C",
+                str(root),
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=normal",
+            ],
+            root,
+            "read Git working-tree status for explicit RC",
+        )
+    except PackError as exc:
+        raise PackError(
+            f"cannot read Git working-tree status for explicit RC: {exc}"
+        ) from exc
+
+    dirty_status = tuple(line for line in status_text.splitlines() if line.strip())
+    if dirty_status:
+        raise PackError(
+            "explicit RC version requires a clean Git worktree; found "
+            f"{len(dirty_status)} status entr"
+            f"{'y' if len(dirty_status) == 1 else 'ies'}. The package was not "
+            "built. Commit or stash local changes and remove untracked files "
+            "before retrying."
+        )
+    return GitInfo(
+        tag=None,
+        tag_commit=None,
+        head_commit=head_commit,
+        dirty=False,
+        dirty_status=(),
+    )
+
+
+def _recheck_explicit_rc_head(
+    root: Path, rc_version: str | None, expected_head: str, stage: str
+) -> None:
+    """Fail before archive publication if the exact clean source changed."""
+    if rc_version is None:
+        return
+    current = _collect_explicit_rc_git_info(root)
+    if current.head_commit != expected_head:
+        raise PackError(
+            f"Git HEAD changed {stage} from {expected_head} to "
+            f"{current.head_commit}; the explicit RC archive was not published"
+        )
+
+
+def _normalize_rc_version(version: str) -> tuple[str, str]:
+    """Validate an explicit non-stable semver RC without consulting Cargo.toml."""
+    if version.startswith(("v", "V")):
+        raise PackError(
+            f"explicit RC version {version!r} must be semver without a leading "
+            "v; pass 0.2.0-rc.1 (the output is normalized with a v). "
+            "Cargo.toml is never used as the release version."
+        )
+    match = SEMVER_RE.fullmatch(version)
+    if match is None:
+        raise PackError(
+            f"explicit RC version {version!r} is not valid semver. Expected "
+            "X.Y.Z-prerelease (for example 0.2.0-rc.1); Cargo.toml is never "
+            "used as the release version."
+        )
+    prerelease = match.group(4)
+    if prerelease is None:
+        raise PackError(
+            f"explicit RC version {version!r} is stable. --rc-version requires "
+            "a non-stable semver prerelease (for example 0.2.0-rc.1); stable "
+            "releases must use the reachable-tag path without --rc-version."
+        )
+    core = f"{match.group(1)}.{match.group(2)}.{match.group(3)}"
+    normalized = f"{core}-{prerelease}"
+    build = match.group(5)
+    if build is not None:
+        normalized += f"+{build}"
+    return normalized, f"v{normalized}"
+
+
+def _normalize_tag(tag: str) -> tuple[str, str]:
+    match = SEMVER_RE.fullmatch(tag)
+    if match is None:
+        raise PackError(
+            f"release tag {tag!r} is not valid semver. Expected vX.Y.Z or "
+            "X.Y.Z with optional -prerelease and +build suffixes. The tag is "
+            "used exactly as found by git describe; it is not repaired."
+        )
+    core = f"{match.group(1)}.{match.group(2)}.{match.group(3)}"
+    prerelease = match.group(4)
+    build = match.group(5)
+    normalized = core
+    if prerelease is not None:
+        normalized += f"-{prerelease}"
+    if build is not None:
+        normalized += f"+{build}"
+    return normalized, f"v{normalized}"
+
+
+def _default_plat() -> str:
+    if sys.platform.startswith("linux"):
+        return "linux"
+    if sys.platform == "darwin":
+        return "macos"
+    if os.name == "nt":
+        return "windows"
+    return sys.platform or "linux"
+
+
+def _resolve_platform(raw: str | None) -> tuple[str, str]:
+    value = _default_plat() if raw is None else raw
+    key = value.strip().lower().replace("_", "-")
+    flavor = PLATFORM_FLAVORS.get(key)
+    if flavor is not None:
+        return key, flavor
+
+    if key in UNSUPPORTED_PLATFORM_NAMES:
+        raise PackError(
+            f"unsupported platform {value!r}: this release packager is "
+            "Linux-only. Windows and macOS are not supported and are not "
+            "advertised as runnable targets."
+        )
+    raise PackError(
+        f"unsupported platform {value!r}. Supported PLAT values are: linux "
+        "(default, musl), linux-musl, linux-gnu. Windows and macOS are not "
+        "supported."
+    )
+
+
+def _resolve_arch(raw: str | None) -> str:
+    value = host_platform.machine() if raw is None else raw
+    normalized = value.strip().lower()
+    arch = ARCH_ALIASES.get(normalized)
+    if arch is None:
+        raise PackError(
+            f"unsupported architecture {value!r}. Supported architectures are "
+            "x86_64 (also amd64/x64) and aarch64 (also arm64)."
+        )
+    return arch
+
+
+def _resolve_out_dir(root: Path) -> Path:
+    raw = os.environ.get("PACK_OUT_DIR")
+    if raw is None:
+        return root.resolve()
+    if raw == "":
+        raise PackError(
+            "PACK_OUT_DIR is set but empty. Unset it to use the project root "
+            "or provide a path to an output parent directory."
+        )
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    try:
+        return candidate.resolve()
+    except OSError as exc:
+        raise PackError(f"cannot resolve PACK_OUT_DIR {raw!r}: {exc}") from exc
+
+
+def _preflight_output(out_dir: Path, release_dir: Path, archive_path: Path) -> None:
+    if os.path.lexists(out_dir) and not out_dir.is_dir():
+        raise PackError(
+            f"output parent is not a directory (including a dangling symlink): "
+            f"{out_dir}; nothing was deleted"
+        )
+    existing = [
+        str(path)
+        for path in (release_dir, archive_path)
+        if os.path.lexists(path)
+    ]
+    if existing:
+        raise PackError(
+            "refusing to overwrite existing release output (including symlinks): "
+            + ", ".join(existing)
+            + ". Move or remove that output yourself; this script never deletes "
+            "a release directory or archive."
+        )
+
+
+def _ensure_out_dir(out_dir: Path) -> None:
+    if os.path.lexists(out_dir):
+        if not out_dir.is_dir():
+            raise PackError(
+                f"output parent is not a directory (including a dangling "
+                f"symlink): {out_dir}"
+            )
+        return
+    try:
+        out_dir.mkdir(mode=0o755, parents=True, exist_ok=False)
+    except FileExistsError:
+        if not out_dir.is_dir():
+            raise PackError(
+                f"output parent appeared but is not a directory: {out_dir}"
+            )
+        return
+    except OSError as exc:
+        raise PackError(f"cannot create output parent {out_dir}: {exc}") from exc
+    try:
+        os.chmod(out_dir, 0o755)
+    except OSError as exc:
+        raise PackError(f"cannot set permissions on {out_dir}: {exc}") from exc
+
+
+
+
+def _collect_package_sources(
+    root: Path, warnings: WarningSink
+) -> PackageSources:
+    files: dict[str, SourceFile] = {}
+    for rel in REQUIRED_PACKAGE_FILES:
+        source = _regular_source(root, rel, root, f"required package file {rel}")
+        _record_source(files, rel, source, _sha256_file(source))
+    cargo_lock_sha256 = files["Cargo.lock"].expected_sha256
+    if cargo_lock_sha256 is None:
+        raise PackError("internal error: Cargo.lock digest was not recorded")
+    deepseek = _regular_source(root, "plugins/python-deepseek/run.py", root, "DeepSeek preset plugin")
+    _record_source(files, "plugins/python-deepseek/run.py", deepseek, _sha256_file(deepseek))
+    for relative, label in (
+        ("plugins/python-documents/run.py", "Document preset plugin"),
+        ("plugins/python-documents/requirements.txt", "Document preset dependencies"),
+        ("plugins/python-pdf-preview/run.py", "PDF preview renderer"),
+    ):
+        source = _regular_source(root, relative, root, label)
+        _record_source(files, relative, source, _sha256_file(source))
+    return PackageSources(files=files, cargo_lock_sha256=cargo_lock_sha256)
+
+def _record_source(
+    files: dict[str, SourceFile],
+    rel: str,
+    source: Path,
+    expected_sha256: str,
+    mode: int = 0o644,
+) -> None:
+    rel_path = _validate_rel(rel, "package source path")
+    canonical_rel = rel_path.as_posix()
+    expected = expected_sha256.lower()
+    existing = files.get(canonical_rel)
+    if existing is not None:
+        if existing.expected_sha256 is not None and existing.expected_sha256 != expected:
+            raise PackError(
+                f"conflicting SHA-256 records for package file {canonical_rel}: "
+                f"{existing.expected_sha256} and {expected}"
+            )
+        return
+    files[canonical_rel] = SourceFile(
+        source=source, mode=mode, expected_sha256=expected
+    )
+
+
+def _rustc_toolchain(root: Path) -> tuple[str, str]:
+    output = _run_capture(["rustc", "-vV"], root, "rustc -vV")
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        raise PackError("rustc -vV produced no output; cannot record the Rust toolchain")
+    version = lines[0]
+    host = ""
+    for line in lines[1:]:
+        if line.startswith("host:"):
+            host = line.split(":", 1)[1].strip()
+            break
+    return version, host
+
+
+def _cargo_metadata(root: Path) -> CargoMetadata:
+    output = _run_capture(
+        [
+            "cargo",
+            "metadata",
+            "--locked",
+            "--no-deps",
+            "--format-version",
+            "1",
+        ],
+        root,
+        "cargo metadata",
+    )
+    try:
+        metadata = json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise PackError(f"cargo metadata returned invalid JSON: {exc}") from exc
+    if not isinstance(metadata, dict):
+        raise PackError("cargo metadata did not return a JSON object")
+
+    packages = metadata.get("packages")
+    if not isinstance(packages, list):
+        raise PackError("cargo metadata did not contain a packages array")
+    root_manifest = (root / "Cargo.toml").resolve()
+    root_packages = []
+    for package in packages:
+        if not isinstance(package, dict):
+            continue
+        manifest_raw = package.get("manifest_path")
+        if not isinstance(manifest_raw, str):
+            continue
+        manifest_path = Path(manifest_raw)
+        if not manifest_path.is_absolute():
+            manifest_path = root / manifest_path
+        try:
+            manifest_path = manifest_path.resolve()
+        except OSError:
+            continue
+        if manifest_path == root_manifest:
+            root_packages.append(package)
+    if len(root_packages) != 1:
+        raise PackError(
+            f"cargo metadata must report exactly one root package for "
+            f"{root_manifest}; found {len(root_packages)}. This packager does "
+            "not guess a workspace member."
+        )
+    package = root_packages[0]
+    name = package.get("name")
+    if name != PRODUCT:
+        raise PackError(
+            f"root Cargo package name is {name!r}; expected {PRODUCT!r}"
+        )
+
+    members = set(metadata.get("workspace_members", []))
+    for binary, (manifest, _) in BIN_PACKAGES.items():
+        owners = [p for p in packages if isinstance(p, dict)
+                  and p.get("id") in members
+                  and isinstance(p.get("manifest_path"), str)
+                  and Path(p["manifest_path"]).resolve() == (root / manifest).resolve()]
+        if len(owners) != 1 or not any(
+            isinstance(t, dict) and t.get("name") == binary and "bin" in t.get("kind", [])
+            for t in owners[0].get("targets", [])
+        ):
+            raise PackError(f"workspace must declare {binary} in {manifest}")
+
+    target_raw = metadata.get("target_directory")
+    if not isinstance(target_raw, str) or not target_raw:
+        raise PackError("cargo metadata did not report target_directory")
+    target_directory = Path(target_raw)
+    if not target_directory.is_absolute():
+        target_directory = root / target_directory
+    try:
+        target_directory = target_directory.resolve()
+    except OSError as exc:
+        raise PackError(
+            f"cannot resolve cargo target_directory {target_directory}: {exc}"
+        ) from exc
+    return CargoMetadata(target_directory=target_directory)
+
+
+def _build(root: Path, target: str, cross_compile: bool, debug: bool) -> None:
+    command = ["cargo", "build", "--locked", "--target", target, "--workspace", "--bins"]
+    if not debug:
+        command.append("--release")
+    print("building:", " ".join(command), file=sys.stderr)
+    try:
+        completed = subprocess.run(command, cwd=str(root), check=False)
+    except FileNotFoundError as exc:
+        raise PackError(
+            "cargo was not found on PATH; cannot build the binaries"
+        ) from exc
+    except OSError as exc:
+        raise PackError(f"cannot start cargo build: {exc}") from exc
+    if completed.returncode != 0:
+        hint = ""
+        if cross_compile:
+            hint = (
+                " Cross-compilation is only mapped by this script: the target "
+                "Rust standard library and a suitable C linker must be "
+                "installed by the operator beforehand; this script never "
+                "installs them."
+            )
+        raise PackError(
+            f"cargo build failed with exit code {completed.returncode}; no "
+            f"release directory or archive was created.{hint}"
+        )
+
+def _locate_binaries(
+    target_directory: Path, target: str, debug: bool
+) -> dict[str, Path]:
+    profile = "debug" if debug else "release"
+    binary_dir = target_directory / target / profile
+    paths: dict[str, Path] = {}
+    for name in EXPECTED_BINS:
+        path = binary_dir / name
+        try:
+            path_stat = os.lstat(path)
+        except FileNotFoundError as exc:
+            raise PackError(
+                f"cargo build succeeded but the expected binary is missing: "
+                f"{path}. Refusing to create a partial package."
+            ) from exc
+        except OSError as exc:
+            raise PackError(f"cannot inspect built binary {path}: {exc}") from exc
+        if stat.S_ISLNK(path_stat.st_mode) or not stat.S_ISREG(path_stat.st_mode):
+            raise PackError(
+                f"expected built binary is not an ordinary file: {path}"
+            )
+        if path_stat.st_size <= 0:
+            raise PackError(f"expected built binary is empty: {path}")
+        paths[name] = path
+    return paths
+
+def _stage_package(ctx: BuildContext) -> dict[str, StagedFile]:
+    staged: dict[str, StagedFile] = {}
+
+    for rel in sorted(ctx.sources.files):
+        source = ctx.sources.files[rel]
+        _put_staged(
+            staged,
+            rel,
+            _copy_source(source, _dest(ctx.release_dir, rel)),
+        )
+
+    for name in EXPECTED_BINS:
+        source = SourceFile(
+            source=ctx.binary_paths[name], mode=0o755, expected_sha256=None
+        )
+        _put_staged(
+            staged,
+            BIN_PACKAGES[name][1],
+            _copy_source(source, _dest(ctx.release_dir, BIN_PACKAGES[name][1])),
+        )
+
+    readme = _readme_text(ctx)
+    _put_staged(
+        staged,
+        "README.md",
+        _write_generated(_dest(ctx.release_dir, "README.md"), readme.encode("utf-8")),
+    )
+
+    manifest = _manifest_payload(ctx, staged)
+    manifest_bytes = (
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    _put_staged(
+        staged,
+        "MANIFEST.json",
+        _write_generated(
+            _dest(ctx.release_dir, "MANIFEST.json"), manifest_bytes
+        ),
+    )
+
+    sums_text = _sha256sums_text(staged)
+    _put_staged(
+        staged,
+        "SHA256SUMS",
+        _write_generated(
+            _dest(ctx.release_dir, "SHA256SUMS"), sums_text.encode("utf-8")
+        ),
+    )
+    return staged
+
+def _put_staged(staged: dict[str, StagedFile], rel: str, value: StagedFile) -> None:
+    _validate_rel(rel, "staged package file")
+    if rel in staged:
+        raise PackError(f"duplicate staged package file: {rel}")
+    staged[rel] = value
+
+
+
+
+def _readme_text(ctx: BuildContext) -> str:
+    debug_note = (
+        "本包使用 cargo debug profile 构建，仅用于本地调试，不要用于发布。\n\n"
+        if ctx.debug
+        else ""
+    )
+    rc_note = (
+        "本包通过显式 --rc-version 构建，是非稳定预发布 RC，不是 GA；"
+        "MANIFEST.json 记录 version_source=explicit_rc 与精确 clean HEAD。\n\n"
+        if ctx.version_source == "explicit_rc"
+        else ""
+    )
+    return f"""# Progressive Agent {ctx.release_version}
+
+本目录是面向 Linux 的自包含发布包（目标 {ctx.target}）。两个可执行文件已经在包内构建完成，运行时不需要 Cargo 或 Rust 工具链。
+
+{debug_note}{rc_note}## 包内文件
+
+- progressive-agent：核心宿主进程。
+- plugins/python-deepseek/：Python 3 DeepSeek 预置插件，标准库实现模型传输与 Search，使用已有官方 API Key。
+- plugins/python-documents/：独立文档读取插件及锁定依赖清单；依赖由操作者在插件环境显式安装，运行时不安装。可通过 tools.document_python 指定虚拟环境的 Python 路径。
+- plugins/python-pdf-preview/run.py：可选 PDF 单页预览 worker。主机需提供 bubblewrap、系统 Python、Poppler GLib 和 GI/Cairo 绑定，依赖由操作者配置；如需启用可选 Office（DOCX/XLSX/PPTX）单页预览，还需由部署方提供外部 LibreOffice 运行时并通过环境变量 `PA_OFFICE_PREVIEW_HOME` 指定其绝对路径（发布包不内嵌或自动下载这些依赖）。
+- plugins/webui/webui：Rust 正式 WebUI 预置插件，静态资源已嵌入可执行文件；这是唯一的预置 UI。
+- config/example.toml：示例配置。
+- LICENSE、THIRD_PARTY_NOTICES.md：项目 MIT 许可与第三方许可生成说明。
+- Cargo.lock、MANIFEST.json、SHA256SUMS：来源记录、校验和与文件清单。
+
+请保留解压后的目录结构，不要只移动单个二进制或脚本。核心默认且仅使用 plugins/webui/webui；该文件缺失时启动/验收必须失败，不会回退到其它 UI。配置中的相对路径以配置文件所在目录为基准。
+
+## 正式 WebUI（默认入口）
+
+WebUI 与 Core 通过可信 stdio 协议通信，认证、客户端容量和事件背压由接入库处理。WebUI 无需 Python、venv 或运行时安装依赖。DeepSeek 插件启用时需要宿主 Python 3。直接运行：
+
+~~~bash
+./progressive-agent --config config/example.toml
+~~~
+
+打开 `WebUI ready at …` 显示的地址。使用默认回环地址并在前台控制终端启动时（输入、输出、错误都连接终端），复制 `WebUI login token:` 后的值登录。它不写入文件或应用日志，每次 WebUI 启动或重启重新生成；不要分享包含 token 的终端输出。后台、重定向、非回环或主机名监听等场景，自动生成或复用 0600 的 `ingress-token`，只提示 `token file:` 的实际路径，请在可信终端读取。设置 `PA_DEBUG_UI_TOKEN` 可覆盖自动 token，启动时不回显。覆盖值必须至少 32 个可打印 ASCII 字符（如 `openssl rand -hex 32`），弱 token 会拒绝启动。
+
+登录后可在顶部“设置”里在线添加/编辑 Provider 与模型：设置保存在数据目录的 `provider-catalog.json`（0600），优先于 config/example.toml，保存后对后续请求立即生效；“恢复服务端配置”会删除该覆盖。凭据可引用宿主环境变量或 0600 文件，也可在设置页一次性直接输入，由 Core 保存在 0600 权限的明文托管文件中（未加密），仅 Core 读取；UI、设置 JSON、日志和响应不回显密钥。支持 OpenAI-compatible/DeepSeek Chat、OpenAI Responses 与 Anthropic Messages 的文本/函数工具 v1。显式“发现模型”只发送管理 GET，候选必须选择并加入草稿后再按 CAS 保存，不会自动发现、缓存、保存或调用推理。上下文超预算时核心默认启用受保护的 L1+L2 上下文压缩（L1 裁剪旧工具结果，L2 对最早合法前缀执行模型摘要；原始事件不改，快照 v4 可回放）；可在 [runtime.compaction] 关闭。
+
+默认不需要修改 command；仅在需要覆盖查找时显式指定（相对路径按配置文件目录解析），[ingress.config] 保持不变：
+
+~~~toml
+[ingress]
+command = "/解压路径/plugins/webui/webui"
+~~~
+
+## 快速启动（只验证 UI）
+
+~~~bash
+./progressive-agent --config config/example.toml
+~~~
+
+启动后按前文的 WebUI 就绪提示登录，不需要环境变量或额外脚本。示例配置默认不启用模型 Provider，因此只验证 UI 时不需要 Provider key。需要真实模型时，复制并修改配置，启用 [provider] 或 [catalog] 中的一个，并通过环境变量提供对应凭据；不要把 key 写入配置文件。
+
+默认绑定 127.0.0.1:8787，仅本机可访问；需要局域网访问时把 [ingress.config] 的 bind 改为 0.0.0.0（表示所有 IPv4 接口），并由部署层提供 TLS、防火墙与访问控制。服务端本身不实现 TLS。
+
+登录失败按来源 IP 限速（60 秒内 5 次），超限返回 429；请保护好数据目录与终端输出。
+
+## 第三方许可
+
+发布包不附带自动生成的第三方依赖许可文本；项目自身许可见 LICENSE，维护与生成方式见 THIRD_PARTY_NOTICES.md。需要完整清单或许可原文时，在源码仓库中执行：
+
+~~~bash
+cargo fetch --locked
+python3 scripts/license_inventory.py
+python3 scripts/license_inventory.py --export target/third-party-licenses.tar.gz
+~~~
+
+Core 与 Rust 预置插件的依赖统一由 Cargo.lock 锁定；DeepSeek 插件只依赖 Python 3 标准库。
+
+## 配置检查
+
+~~~bash
+./progressive-agent --check-config --config config/example.toml
+~~~
+
+--check-config 只做配置加载与静态校验；它不验证插件 Token，也不检查端口是否被占用或能否监听。
+
+## 校验
+
+在包根目录执行：
+
+~~~bash
+sha256sum -c SHA256SUMS
+~~~
+
+SHA256SUMS 覆盖包内文件（不包含自身），MANIFEST.json 记录 Git 来源、目标、构建信息以及每个文件的 SHA-256。第三方许可的生成方式与范围见 THIRD_PARTY_NOTICES.md；完整许可文本不随包发布。
+"""
+
+
+
+
+def _manifest_payload(
+    ctx: BuildContext,
+    staged: dict[str, StagedFile],
+) -> dict[str, object]:
+    file_entries = []
+    file_hashes: dict[str, str] = {}
+    for rel in sorted(staged):
+        item = staged[rel]
+        file_entries.append(
+            {
+                "path": rel,
+                "sha256": item.sha256,
+                "size": item.size,
+                "mode": f"{item.mode:04o}",
+            }
+        )
+        file_hashes[rel] = item.sha256
+
+    explicit_rc = ctx.version_source == "explicit_rc"
+    exact_tag_source = (
+        not explicit_rc
+        and not ctx.git.dirty
+        and ctx.git.tag_commit == ctx.git.head_commit
+    )
+    if explicit_rc:
+        notes = [
+            "Release version comes from explicit --rc-version; "
+            "Cargo.toml/Cargo.lock package versions are not release versions.",
+            "version_source is explicit_rc; the package is built from the "
+            "exact clean HEAD commit recorded in head_commit. No Git tag was "
+            "created, moved or deleted.",
+            "MANIFEST.json and SHA256SUMS are not listed in files. SHA256SUMS "
+            "covers MANIFEST.json but not itself. MANIFEST.json excludes itself.",
+        ]
+        notes.append(
+            "exact_tag_source is false: this explicit RC is not derived from a "
+            "Git tag; it is an exact clean-HEAD build."
+        )
+    else:
+        notes = [
+            "Release version comes only from git describe --tags --abbrev=0; "
+            "Cargo.toml/Cargo.lock package versions are not release versions.",
+            "The archive is built from the current working tree. git_tag is the "
+            "nearest reachable tag, not proof that the tree is an exact tag "
+            "snapshot.",
+            "MANIFEST.json and SHA256SUMS are not listed in files. SHA256SUMS "
+            "covers MANIFEST.json but not itself. MANIFEST.json excludes itself.",
+        ]
+        if not exact_tag_source:
+            notes.append(
+                "exact_tag_source is false: the working tree was dirty or HEAD "
+                "differed from the tag commit; do not present this package as an "
+                "exact tag build."
+            )
+    if ctx.cross_compile:
+        notes.append(
+            "The target differs from the rustc host. This script only maps the "
+            "target triple; the Rust target and C linker must be installed by "
+            "the operator beforehand and are never installed automatically."
+        )
+
+    if ctx.debug:
+        notes.insert(
+            0,
+            "debug package: built with the cargo debug profile for local "
+            "debugging; debug binaries are not intended for distribution.",
+        )
+    notes.append(
+        "Generated third-party dependency license texts are not bundled; the "
+        "source repository provides scripts/license_inventory.py and "
+        "THIRD_PARTY_NOTICES.md for generating or exporting them on demand."
+    )
+
+    return {
+        "schema_version": 1,
+        "debug": ctx.debug,
+        "product": PRODUCT,
+        "release_version": ctx.release_version,
+        "normalized_version": ctx.normalized_version,
+        "version_source": ctx.version_source,
+        "git_tag": ctx.git.tag,
+        "tag_commit": ctx.git.tag_commit,
+        "head_commit": ctx.git.head_commit,
+        "head_matches_tag": ctx.git.tag_commit == ctx.git.head_commit,
+        "dirty": ctx.git.dirty,
+        "dirty_entry_count": len(ctx.git.dirty_status),
+        "exact_tag_source": exact_tag_source,
+        "built_from_working_tree": True,
+        "plat": ctx.plat,
+        "arch": ctx.arch,
+        "target": ctx.target,
+        "target_triple": ctx.target,
+        "host_triple": ctx.host_triple,
+        "rustc_version": ctx.rustc_version,
+        "cross_compile": ctx.cross_compile,
+        "package_directory": ctx.release_dir_name,
+        "archive": ctx.archive_name,
+        "generated_at_utc": datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat(),
+        "license_materials": {
+            "bundled": False,
+            "notice": "THIRD_PARTY_NOTICES.md",
+            "generator": "scripts/license_inventory.py",
+            "scope_note": (
+                "Generated third-party dependency license texts are deliberately "
+                "not bundled in release packages. Generate or export them from "
+                "the source repository with scripts/license_inventory.py; see "
+                "THIRD_PARTY_NOTICES.md for the exact commands."
+            ),
+        },
+        "files": file_entries,
+        "file_sha256": file_hashes,
+        "warnings": list(ctx.warnings.items),
+        "notes": notes,
+    }
+
+
+def _sha256sums_text(staged: dict[str, StagedFile]) -> str:
+    lines = [
+        f"{staged[rel].sha256}  {rel}" for rel in sorted(staged)
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _dest(release_dir: Path, rel: str) -> Path:
+    rel_path = _validate_rel(rel, "package destination path")
+    dest = release_dir.joinpath(*rel_path.parts)
+    parent = dest.parent
+    try:
+        parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    except OSError as exc:
+        raise PackError(f"cannot create package directory {parent}: {exc}") from exc
+    try:
+        release_resolved = release_dir.resolve(strict=True)
+        parent_resolved = parent.resolve(strict=True)
+    except OSError as exc:
+        raise PackError(
+            f"cannot verify package directory {parent}: {exc}"
+        ) from exc
+    if (
+        parent_resolved != release_resolved
+        and not parent_resolved.is_relative_to(release_resolved)
+    ):
+        raise PackError(
+            f"package destination escapes the release directory: {parent}"
+        )
+    current = parent
+    while current != release_dir:
+        if current.is_symlink():
+            raise PackError(f"refusing to write through a symlink: {current}")
+        if current == current.parent:
+            break
+        current = current.parent
+    if os.path.lexists(dest):
+        raise PackError(
+            f"refusing to overwrite an existing package file: {dest}"
+        )
+    return dest
+
+
+def _copy_source(source: SourceFile, dest: Path) -> StagedFile:
+    try:
+        source_stat = os.lstat(source.source)
+    except OSError as exc:
+        raise PackError(f"cannot read source file {source.source}: {exc}") from exc
+    if stat.S_ISLNK(source_stat.st_mode) or not stat.S_ISREG(source_stat.st_mode):
+        raise PackError(f"source is not an ordinary file: {source.source}")
+
+    if os.path.lexists(dest):
+        raise PackError(f"refusing to overwrite an existing package file: {dest}")
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with open(source.source, "rb") as source_handle, open(dest, "xb") as dest_handle:
+            while True:
+                chunk = source_handle.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                dest_handle.write(chunk)
+                digest.update(chunk)
+                total += len(chunk)
+            dest_handle.flush()
+            os.fsync(dest_handle.fileno())
+        os.chmod(dest, source.mode)
+    except FileExistsError as exc:
+        raise PackError(f"refusing to overwrite an existing package file: {dest}") from exc
+    except OSError as exc:
+        raise PackError(
+            f"failed to copy {source.source} to {dest}: {exc}"
+        ) from exc
+    actual = digest.hexdigest()
+    if source.expected_sha256 is not None and actual != source.expected_sha256:
+        raise PackError(
+            f"source file changed while packaging: {source.source} "
+            f"(expected {source.expected_sha256}, got {actual})"
+        )
+    return StagedFile(sha256=actual, size=total, mode=source.mode)
+
+
+def _write_generated(dest: Path, data: bytes, mode: int = 0o644) -> StagedFile:
+    if os.path.lexists(dest):
+        raise PackError(f"refusing to overwrite an existing package file: {dest}")
+    try:
+        with open(dest, "xb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(dest, mode)
+    except FileExistsError as exc:
+        raise PackError(f"refusing to overwrite an existing package file: {dest}") from exc
+    except OSError as exc:
+        raise PackError(f"failed to write package file {dest}: {exc}") from exc
+    return StagedFile(
+        sha256=hashlib.sha256(data).hexdigest(), size=len(data), mode=mode
+    )
+
+
+def _normalize_directory_modes(release_dir: Path) -> None:
+    for dirpath, dirnames, _filenames in os.walk(
+        release_dir, topdown=True, followlinks=False
+    ):
+        for dirname in list(dirnames):
+            candidate = Path(dirpath) / dirname
+            if candidate.is_symlink():
+                raise PackError(f"release directory contains a symlink: {candidate}")
+        try:
+            os.chmod(dirpath, 0o755)
+        except OSError as exc:
+            raise PackError(f"cannot set permissions on {dirpath}: {exc}") from exc
+
+
+def _verify_release_tree(release_dir: Path, staged: dict[str, StagedFile]) -> None:
+    actual_files: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(
+        release_dir, topdown=True, followlinks=False
+    ):
+        dirnames.sort()
+        for dirname in list(dirnames):
+            candidate = Path(dirpath) / dirname
+            if candidate.is_symlink():
+                raise PackError(f"release directory contains a symlink: {candidate}")
+        for filename in sorted(filenames):
+            path = Path(dirpath) / filename
+            try:
+                path_stat = os.lstat(path)
+            except OSError as exc:
+                raise PackError(f"cannot inspect staged file {path}: {exc}") from exc
+            if stat.S_ISLNK(path_stat.st_mode) or not stat.S_ISREG(path_stat.st_mode):
+                raise PackError(f"staged package entry is not an ordinary file: {path}")
+            actual_files.add(path.relative_to(release_dir).as_posix())
+
+    expected_files = set(staged)
+    extra = sorted(actual_files - expected_files)
+    missing = sorted(expected_files - actual_files)
+    if extra or missing:
+        details = []
+        if extra:
+            details.append("unexpected files: " + ", ".join(extra))
+        if missing:
+            details.append("missing files: " + ", ".join(missing))
+        raise PackError(
+            "release directory does not match the package manifest; "
+            + "; ".join(details)
+        )
+
+    for rel in sorted(staged):
+        path = release_dir / PurePosixPath(rel)
+        try:
+            path_stat = os.lstat(path)
+        except OSError as exc:
+            raise PackError(f"cannot inspect staged file {path}: {exc}") from exc
+        item = staged[rel]
+        if path_stat.st_size != item.size:
+            raise PackError(
+                f"staged file size changed for {rel}: expected {item.size}, "
+                f"found {path_stat.st_size}"
+            )
+        actual = _sha256_file(path)
+        if actual != item.sha256:
+            raise PackError(
+                f"staged file SHA-256 changed for {rel}: expected "
+                f"{item.sha256}, found {actual}"
+            )
+        actual_mode = stat.S_IMODE(path_stat.st_mode)
+        if actual_mode != item.mode:
+            raise PackError(
+                f"staged file mode changed for {rel}: expected "
+                f"{item.mode:04o}, found {actual_mode:04o}"
+            )
+
+
+def _fsync_release_tree(release_dir: Path) -> None:
+    for dirpath, _dirnames, _filenames in os.walk(
+        release_dir, topdown=False, followlinks=False
+    ):
+        _fsync_dir(Path(dirpath))
+
+
+def _archive_epoch() -> int:
+    raw = os.environ.get("SOURCE_DATE_EPOCH")
+    if raw is None:
+        return int(time.time())
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise PackError("SOURCE_DATE_EPOCH must be an integer Unix timestamp") from exc
+    if value < 0:
+        raise PackError("SOURCE_DATE_EPOCH must not be negative")
+    return value
+
+
+def _create_archive(ctx: BuildContext, staged: dict[str, StagedFile]) -> str:
+    out_dir = ctx.archive_path.parent
+    try:
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            prefix=".pack-release-", suffix=".tmp", dir=str(out_dir)
+        )
+    except OSError as exc:
+        raise PackError(f"cannot create temporary archive in {out_dir}: {exc}") from exc
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+    warnings = ctx.warnings
+    try:
+        epoch = _archive_epoch()
+        _write_tar(tmp_path, ctx.release_dir, ctx.release_dir_name, staged, epoch)
+        _verify_tar(tmp_path, ctx.release_dir_name, staged)
+        archive_digest = _sha256_file(tmp_path)
+        try:
+            os.chmod(tmp_path, 0o644)
+            _fsync_file(tmp_path)
+        except OSError as exc:
+            raise PackError(f"cannot finalize temporary archive {tmp_path}: {exc}") from exc
+        _publish_no_clobber(tmp_path, ctx.archive_path, warnings)
+        try:
+            _fsync_dir(out_dir)
+        except (OSError, PackError) as exc:
+            warnings.add(
+                f"archive was published but its parent directory could not be "
+                f"fsynced: {exc}"
+            )
+        return archive_digest
+    finally:
+        try:
+            if os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError as exc:
+            warnings.add(f"could not remove temporary archive {tmp_path}: {exc}")
+
+
+def _write_tar(
+    tmp_path: Path,
+    release_dir: Path,
+    release_dir_name: str,
+    staged: dict[str, StagedFile],
+    epoch: int,
+) -> None:
+    directories: set[str] = set()
+    for rel in staged:
+        parts = rel.split("/")[:-1]
+        for index in range(1, len(parts) + 1):
+            directories.add("/".join(parts[:index]))
+
+    try:
+        with tarfile.open(
+            tmp_path, mode="w:gz", format=tarfile.PAX_FORMAT, compresslevel=9
+        ) as archive:
+            archive.addfile(_tar_directory(release_dir_name + "/", epoch))
+            for directory in sorted(directories, key=lambda item: (item.count("/"), item)):
+                archive.addfile(
+                    _tar_directory(f"{release_dir_name}/{directory}/", epoch)
+                )
+            for rel in sorted(staged):
+                item = staged[rel]
+                source_path = release_dir / PurePosixPath(rel)
+                try:
+                    path_stat = os.lstat(source_path)
+                except OSError as exc:
+                    raise PackError(
+                        f"cannot read staged file {source_path} for archive: {exc}"
+                    ) from exc
+                if path_stat.st_size != item.size:
+                    raise PackError(
+                        f"staged file size changed before archiving: {rel}"
+                    )
+                tar_info = tarfile.TarInfo(f"{release_dir_name}/{rel}")
+                tar_info.type = tarfile.REGTYPE
+                tar_info.mode = item.mode
+                tar_info.size = item.size
+                tar_info.mtime = epoch
+                tar_info.uid = 0
+                tar_info.gid = 0
+                tar_info.uname = ""
+                tar_info.gname = ""
+                with open(source_path, "rb") as handle:
+                    archive.addfile(tar_info, handle)
+    except (OSError, tarfile.TarError) as exc:
+        raise PackError(f"failed to write tar.gz archive: {exc}") from exc
+
+
+def _tar_directory(name: str, epoch: int) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type = tarfile.DIRTYPE
+    info.mode = 0o755
+    info.size = 0
+    info.mtime = epoch
+    info.uid = 0
+    info.gid = 0
+    info.uname = ""
+    info.gname = ""
+    return info
+
+
+def _verify_tar(
+    tmp_path: Path, release_dir_name: str, staged: dict[str, StagedFile]
+) -> None:
+    expected_dirs = {release_dir_name}
+    for rel in staged:
+        parts = rel.split("/")[:-1]
+        for index in range(1, len(parts) + 1):
+            expected_dirs.add(release_dir_name + "/" + "/".join(parts[:index]))
+
+    try:
+        with tarfile.open(tmp_path, mode="r:gz") as archive:
+            members = archive.getmembers()
+    except (OSError, tarfile.TarError) as exc:
+        raise PackError(f"cannot verify generated archive: {exc}") from exc
+
+    file_names: set[str] = set()
+    dir_names: set[str] = set()
+    for member in members:
+        if member.type in (tarfile.XHDTYPE, tarfile.XGLTYPE):
+            continue
+        name = member.name
+        if name.startswith("/") or "\\" in name or "\x00" in name:
+            raise PackError(f"archive contains an unsafe path: {name!r}")
+        normalized = name.rstrip("/")
+        parts = normalized.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise PackError(f"archive contains an unsafe path: {name!r}")
+        if parts[0] != release_dir_name:
+            raise PackError(
+                f"archive has more than the single expected top-level entry: "
+                f"{name!r}"
+            )
+        if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo():
+            raise PackError(f"archive contains a non-regular entry: {name!r}")
+        if member.isdir():
+            dir_names.add(normalized)
+            continue
+        if not member.isfile():
+            raise PackError(f"archive contains an unexpected entry type: {name!r}")
+        rel = "/".join(parts[1:])
+        if rel not in staged:
+            raise PackError(f"archive contains an unlisted file: {name!r}")
+        item = staged[rel]
+        if member.size != item.size:
+            raise PackError(f"archive member size mismatch for {rel}")
+        if member.mode != item.mode:
+            raise PackError(f"archive member mode mismatch for {rel}")
+        file_names.add(rel)
+
+    if file_names != set(staged):
+        raise PackError("archive file list does not match the package manifest")
+    if dir_names != expected_dirs:
+        raise PackError("archive directory list does not match the package layout")
+    # Verify the bytes actually written into gzip/tar, not only header metadata.
+    try:
+        with tarfile.open(tmp_path, mode="r:gz") as archive:
+            for rel, item in staged.items():
+                handle = archive.extractfile(f"{release_dir_name}/{rel}")
+                if handle is None:
+                    raise PackError(f"archive file has no content: {rel}")
+                with handle:
+                    digest = hashlib.sha256()
+                    size = 0
+                    while chunk := handle.read(CHUNK_SIZE):
+                        digest.update(chunk)
+                        size += len(chunk)
+                if size != item.size or digest.hexdigest() != item.sha256:
+                    raise PackError(f"archive content SHA-256 mismatch: {rel}")
+    except (OSError, tarfile.TarError) as exc:
+        raise PackError(f"cannot verify archive contents: {exc}") from exc
+
+
+def _publish_no_clobber(
+    tmp_path: Path, final_path: Path, warnings: WarningSink
+) -> None:
+    if os.path.lexists(final_path):
+        raise PackError(
+            f"archive appeared during packaging; refusing to overwrite it: "
+            f"{final_path}"
+        )
+    try:
+        os.link(tmp_path, final_path)
+        return
+    except FileExistsError as exc:
+        raise PackError(
+            f"archive appeared during packaging; refusing to overwrite it: "
+            f"{final_path}"
+        ) from exc
+    except OSError as exc:
+        if exc.errno not in HARDLINK_FALLBACK_ERRNOS:
+            raise PackError(
+                f"cannot publish archive {final_path}: {exc}"
+            ) from exc
+        warnings.add(
+            "hardlink publication is unavailable in the output directory; "
+            "using an exclusive-create copy fallback (still no-clobber)"
+        )
+        _copy_no_clobber(tmp_path, final_path)
+
+
+def _copy_no_clobber(tmp_path: Path, final_path: Path) -> None:
+    try:
+        fd = os.open(
+            final_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o644,
+        )
+    except FileExistsError as exc:
+        raise PackError(
+            f"archive appeared during packaging; refusing to overwrite it: "
+            f"{final_path}"
+        ) from exc
+    except OSError as exc:
+        raise PackError(f"cannot create archive {final_path}: {exc}") from exc
+
+    try:
+        with os.fdopen(fd, "wb", closefd=True) as destination, open(tmp_path, "rb") as source:
+            shutil.copyfileobj(source, destination, length=CHUNK_SIZE)
+            destination.flush()
+            os.fsync(destination.fileno())
+        os.chmod(final_path, 0o644)
+    except OSError as exc:
+        try:
+            os.unlink(final_path)
+        except OSError:
+            pass
+        raise PackError(f"failed to copy archive into {final_path}: {exc}") from exc
+    except BaseException:
+        try:
+            os.unlink(final_path)
+        except OSError:
+            pass
+        raise
+
+
+def _validate_rel(value: object, label: str) -> PurePosixPath:
+    if not isinstance(value, str) or value == "":
+        raise PackError(f"{label}: expected a non-empty relative path")
+    if "\\" in value or "\x00" in value:
+        raise PackError(f"{label}: unsafe relative path {value!r}")
+    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in value):
+        raise PackError(f"{label}: control characters are not allowed in paths")
+    if value.startswith("/"):
+        raise PackError(f"{label}: absolute paths are not allowed: {value!r}")
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise PackError(f"{label}: unsafe relative path {value!r}")
+    path = PurePosixPath(value)
+    if path.is_absolute() or path.as_posix() != value:
+        raise PackError(f"{label}: unsafe relative path {value!r}")
+    return path
+
+
+def _regular_source(
+    root: Path, rel: str, boundary: Path, label: str
+) -> Path:
+    rel_path = _validate_rel(rel, label)
+    source = root.joinpath(*rel_path.parts)
+    if source == boundary or boundary not in source.parents:
+        raise PackError(
+            f"{label}: path is outside the allowed directory {boundary}: {source}"
+        )
+
+    current = source
+    while True:
+        try:
+            current_stat = os.lstat(current)
+        except FileNotFoundError as exc:
+            raise PackError(f"{label}: missing file: {current}") from exc
+        except OSError as exc:
+            raise PackError(f"{label}: cannot inspect {current}: {exc}") from exc
+        if stat.S_ISLNK(current_stat.st_mode):
+            raise PackError(f"{label}: symlinks are not allowed: {current}")
+        if current == root:
+            break
+        if root not in current.parents:
+            raise PackError(f"{label}: path escapes the project root: {source}")
+        current = current.parent
+
+    try:
+        source_stat = os.lstat(source)
+    except OSError as exc:
+        raise PackError(f"{label}: cannot inspect {source}: {exc}") from exc
+    if not stat.S_ISREG(source_stat.st_mode):
+        raise PackError(f"{label}: not an ordinary file: {source}")
+    try:
+        boundary_resolved = boundary.resolve(strict=True)
+        source_resolved = source.resolve(strict=True)
+    except OSError as exc:
+        raise PackError(f"{label}: cannot resolve {source}: {exc}") from exc
+    if (
+        source_resolved != boundary_resolved
+        and not source_resolved.is_relative_to(boundary_resolved)
+    ):
+        raise PackError(
+            f"{label}: resolved path escapes {boundary}: {source_resolved}"
+        )
+    return source
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    except OSError as exc:
+        raise PackError(f"cannot hash {path}: {exc}") from exc
+    return digest.hexdigest()
+
+
+def _read_json(path: Path, label: str) -> object:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise PackError(f"cannot read {label}: {exc}") from exc
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise PackError(f"{label} is not valid UTF-8: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise PackError(f"{label} is not valid JSON: {exc}") from exc
+
+
+def _fsync_dir(path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise PackError(f"cannot open directory for fsync {path}: {exc}") from exc
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            raise PackError(f"cannot fsync directory {path}: {exc}") from exc
+    finally:
+        os.close(fd)
+
+
+def _fsync_file(path: Path) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError as exc:
+        raise PackError(f"cannot open file for fsync {path}: {exc}") from exc
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            raise PackError(f"cannot fsync file {path}: {exc}") from exc
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

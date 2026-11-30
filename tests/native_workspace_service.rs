@@ -1,0 +1,2787 @@
+//! Exercise Core-owned workspace state with real workers and no GUI.
+#![cfg(target_os = "linux")]
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::header,
+    routing::{get, post},
+};
+use futures_util::{SinkExt, StreamExt};
+use progressive_agent::{
+    config::Config,
+    journal::{AppendOutcome, EventDraft},
+    progress::Document,
+    provider_settings::{ProviderSettings, SETTINGS_FILE},
+    storage::Storage,
+    wire,
+    workspaces::{self, DefaultWorkspace, Options},
+};
+#[path = "support/live_tool.rs"]
+mod live_tool;
+use live_tool::tool_arguments;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::{
+        UnixListener, UnixStream,
+        unix::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::{Notify, oneshot},
+    task::JoinHandle,
+    time::timeout,
+};
+use tokio_util::{
+    codec::{FramedRead, FramedWrite, LinesCodec},
+    sync::CancellationToken,
+};
+use uuid::Uuid;
+
+const DEADLINE: Duration = Duration::from_secs(20);
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    base: PathBuf,
+    config: PathBuf,
+    allowed: PathBuf,
+    a: PathBuf,
+    b: PathBuf,
+    state: PathBuf,
+}
+fn mode(path: &Path, value: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(value)).unwrap();
+}
+fn metadata(path: &Path) -> fs::Metadata {
+    fs::symlink_metadata(path).unwrap()
+}
+impl Fixture {
+    fn new(url: &str) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let allowed = base.join("p");
+        let a = allowed.join("a");
+        let b = allowed.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("marker.txt"), "native-a-file").unwrap();
+        fs::write(b.join("marker.txt"), "native-b-file").unwrap();
+        let config = base.join("config/base.toml");
+        fs::create_dir(config.parent().unwrap()).unwrap();
+        let key = config.with_extension("key");
+        fs::write(&key, "synthetic-only\n").unwrap();
+        mode(&key, 0o600);
+        let key = key.display();
+        fs::write(
+            &config,
+            format!(
+                r#"max_clients = 2
+[ingress]
+command = '/never-launch-a-gui'
+[catalog]
+default = {{ provider_id = 'local', model_id = 'test' }}
+[catalog.providers.local]
+name = 'Loopback'
+enabled = true
+profile = 'open_ai'
+base_url = '{url}'
+api_key_file = '{key}'
+[catalog.providers.local.models.test]
+wire_model = 'loopback'
+enabled = true
+# Allow for conservative request-size estimates of the full tool registry.
+context_window = 131072
+max_output_tokens = 4096
+"#
+            ),
+        )
+        .unwrap();
+        mode(&config, 0o600);
+        let state = base.join("state");
+        Self {
+            _tmp: tmp,
+            base,
+            config,
+            allowed,
+            a,
+            b,
+            state,
+        }
+    }
+    fn options(&self) -> Options {
+        Options {
+            core: PathBuf::from(env!("CARGO_BIN_EXE_progressive-agent")),
+            config: Some(self.config.clone()),
+            data: self.state.clone(),
+            default_workspace: None,
+            team_enabled_by_default: false,
+            startup_reminders: Default::default(),
+            provider_data: None,
+            provider_credential_paths: vec![self.config.with_extension("key")],
+            roots: vec![self.allowed.clone()],
+            protected_paths: vec![
+                self.allowed.join("not/yet/private"),
+                self.base.join("old/data"),
+            ],
+            remove_env: vec!["PA_DEBUG_UI_TOKEN".into()],
+            base_config: None,
+            ingress_startup: None,
+        }
+    }
+    async fn start(&self) -> Service {
+        Self::start_options(self.options()).await
+    }
+    async fn start_options(options: Options) -> Service {
+        let state = options.data.clone();
+        let stop = CancellationToken::new();
+        let (ready, path) = oneshot::channel();
+        let task = tokio::spawn(workspaces::run(options, stop.clone(), ready));
+        let path = match timeout(DEADLINE, path).await.unwrap() {
+            Ok(path) => path,
+            Err(_) => panic!("startup failed: {:?}", task.await.unwrap()),
+        };
+        assert_eq!(path, state.join("workspaces.sock"));
+        assert_eq!(metadata(&state).mode() & 0o777, 0o700);
+        assert_eq!(metadata(&path).mode() & 0o777, 0o600);
+        assert!(metadata(&path).file_type().is_socket());
+        Service { stop, task, path }
+    }
+}
+struct Service {
+    stop: CancellationToken,
+    task: JoinHandle<anyhow::Result<()>>,
+    path: PathBuf,
+}
+impl Service {
+    async fn close(self) {
+        self.stop.cancel();
+        timeout(DEADLINE, self.task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!self.path.exists(), "socket entry should be removed");
+    }
+}
+
+struct Client {
+    input: FramedWrite<OwnedWriteHalf, LinesCodec>,
+    output: FramedRead<OwnedReadHalf, LinesCodec>,
+    next: u64,
+    events: Vec<Value>,
+}
+impl Client {
+    async fn connect(service: &Service) -> Self {
+        let (read, write) = UnixStream::connect(&service.path)
+            .await
+            .unwrap()
+            .into_split();
+        Self {
+            input: FramedWrite::new(write, LinesCodec::new()),
+            output: FramedRead::new(read, LinesCodec::new_with_max_length(wire::MAX_FRAME_BYTES)),
+            next: 0,
+            events: vec![],
+        }
+    }
+    async fn next(&mut self) -> Value {
+        serde_json::from_str(
+            &timeout(DEADLINE, self.output.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+    async fn envelope(&mut self, method: &str, params: Value) -> Value {
+        self.next += 1;
+        let id = self.next;
+        self.input
+            .send(wire::request(id, method, params).to_string())
+            .await
+            .unwrap();
+        loop {
+            let frame = self.next().await;
+            if frame["id"] == id {
+                return frame;
+            }
+            assert_eq!(frame["method"], "workbench.event", "{frame}");
+            self.events.push(frame);
+        }
+    }
+    async fn call(&mut self, scope: Option<&Value>, method: &str, params: Value) -> Value {
+        let mut args = json!({"request": wire::request("inner", method, params)});
+        if let Some(workspace_id) = scope {
+            args["workspace_id"] = workspace_id.clone();
+        }
+        let frame = self.envelope("workbench.request", args).await;
+        assert!(frame.get("error").is_none(), "{frame}");
+        assert_eq!(frame["result"]["id"], "inner", "{frame}");
+        frame["result"].clone()
+    }
+    async fn success(&mut self, scope: Option<&Value>, method: &str, params: Value) -> Value {
+        let response = self.call(scope, method, params).await;
+        assert!(response.get("error").is_none(), "{response}");
+        response["result"].clone()
+    }
+    async fn subscribe(&mut self, workspace: &Value) {
+        let frame = self
+            .envelope("workbench.subscribe", json!({"workspace_id": workspace}))
+            .await;
+        assert_eq!(frame["result"], json!({}), "{frame}");
+    }
+}
+
+#[tokio::test]
+async fn shared_workers_use_the_supervisors_initial_credential_reservations() {
+    let f = Fixture::new("http://127.0.0.1:9");
+    let shared = f.base.join("shared-provider-data");
+    fs::create_dir(&shared).unwrap();
+    mode(&shared, 0o700);
+    let base = Config::load_with_env(Some(&f.config), |_| None)
+        .unwrap()
+        .effective_catalog()
+        .unwrap();
+    let owner = ProviderSettings::new(&shared, base.clone());
+    let original_root = f.base.join("original-root");
+    let registered_root = f.base.join("registered-root");
+    let ordinary_root = f.base.join("ordinary-root");
+    for root in [&original_root, &registered_root, &ordinary_root] {
+        fs::create_dir(root).unwrap();
+    }
+    let reserved = original_root.join("startup-reference");
+    let registered = registered_root.join("ordinary-fixture");
+    fs::write(&registered, []).unwrap();
+    symlink(&registered, &reserved).unwrap();
+    let late = f.base.join("late-reference");
+    let mut startup = base;
+    startup.providers.get_mut("local").unwrap().api_key_file = reserved.to_str().unwrap().into();
+    owner.save_revision(&startup).unwrap();
+
+    let registry = shared.join("workspaces");
+    let options = |reference| {
+        let mut options = f.options();
+        options.data = registry.clone();
+        options.provider_data = Some(shared.clone());
+        options.protected_paths.push(shared.clone());
+        options.provider_credential_paths.push(reference);
+        options
+    };
+    let service = Fixture::start_options(options(reserved.clone())).await;
+    let mut client = Client::connect(&service).await;
+    let a = client
+        .success(None, "workbench.add", json!({"directory":f.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let initial = client
+        .success(Some(&a), "provider.settings.get", json!({}))
+        .await;
+    assert_eq!(
+        initial["catalog"]["providers"]["local"]["api_key_file"],
+        json!(reserved)
+    );
+    let mut catalog = initial["catalog"].clone();
+    catalog["providers"]["local"]["api_key_file"] = json!("");
+    catalog["providers"]["local"]["api_key_env"] = json!("PA_TEST_ONLY_SHARED_ENV");
+    client
+        .success(
+            Some(&a),
+            "provider.settings.save",
+            json!({
+                "catalog":catalog, "expected_revision":initial["revision"]
+            }),
+        )
+        .await;
+    let env_only = owner.load().unwrap().unwrap();
+    assert_eq!(
+        env_only.providers["local"].api_key_env,
+        "PA_TEST_ONLY_SHARED_ENV"
+    );
+
+    // These two shapes resolve, but neither could be loaded by a new parent.
+    fs::create_dir(shared.join("subdir")).unwrap();
+    let current = client
+        .success(Some(&a), "provider.settings.get", json!({}))
+        .await;
+    let revision = owner.revision().unwrap();
+    for (path, expected) in [
+        (
+            shared.join("subdir/../ordinary-fixture"),
+            "invalid_workbench_credential_reference",
+        ),
+        (
+            registry.join("ordinary-fixture"),
+            "credential_reference_overlaps_workbench_state",
+        ),
+    ] {
+        let mut catalog = current["catalog"].clone();
+        catalog["providers"]["local"]["api_key_file"] = json!(path);
+        let denied = client
+            .call(
+                Some(&a),
+                "provider.settings.save",
+                json!({
+                    "catalog":catalog, "expected_revision":current["revision"]
+                }),
+            )
+            .await;
+        assert_eq!(denied["error"]["data"]["code"], expected, "{denied}");
+        assert_eq!(owner.revision().unwrap(), revision);
+        assert!(!path.exists());
+    }
+    assert_eq!(
+        client
+            .success(Some(&a), "provider.settings.get", json!({}))
+            .await,
+        current
+    );
+
+    // Simulate a manual configuration replacement after supervisor startup.
+    // Both fixture paths are outside the projects, and neither is opened.
+    let mut unreserved = env_only.clone();
+    unreserved.providers.get_mut("local").unwrap().api_key_file = late.to_str().unwrap().into();
+    owner.save_revision(&unreserved).unwrap();
+    let rejected = client
+        .call(None, "workbench.add", json!({"directory":f.b}))
+        .await;
+    assert_eq!(
+        rejected["error"]["message"], "workspace worker failed startup validation",
+        "{rejected}"
+    );
+    owner.save_revision(&env_only).unwrap();
+
+    let b = client
+        .success(None, "workbench.add", json!({"directory":f.b}))
+        .await["workspace"]["id"]
+        .clone();
+    let current = client
+        .success(Some(&b), "provider.settings.get", json!({}))
+        .await;
+    // B did not load the reference in its live catalog. Both names must
+    // still be excluded by the actual attached-root admission path.
+    let consumer = create_session(&mut client, &b, Uuid::new_v4()).await;
+    for root in [&original_root, &registered_root] {
+        let denied = client
+            .call(
+                Some(&b),
+                "grant.grant",
+                json!({"target":"workspace_root","scopes":["read"],
+                    "consumer_session_id":consumer,"root_path":root}),
+            )
+            .await;
+        assert_eq!(denied["error"]["data"]["code"], "root_overlap");
+        assert!(!denied.to_string().contains(root.to_str().unwrap()));
+    }
+    client
+        .success(
+            Some(&b),
+            "grant.grant",
+            json!({"target":"workspace_root","scopes":["read"],
+                "consumer_session_id":consumer,"root_path":ordinary_root}),
+        )
+        .await;
+    // B can reuse the original reference because the parent still reserves both names.
+    let mut catalog = current["catalog"].clone();
+    catalog["providers"]["local"]["api_key_file"] = json!(reserved);
+    let saved = client
+        .success(
+            Some(&b),
+            "provider.settings.save",
+            json!({
+                "catalog":catalog, "expected_revision":current["revision"]
+            }),
+        )
+        .await;
+    assert_eq!(
+        owner.load().unwrap().unwrap().providers["local"].api_key_file,
+        reserved.to_str().unwrap()
+    );
+    let managed = client
+        .success(
+            Some(&b),
+            "provider.settings.save",
+            json!({
+                "catalog":catalog, "expected_revision":saved["revision"],
+                "credentials":{"local":"synthetic-shared-key"}
+            }),
+        )
+        .await;
+    assert_eq!(managed["credential_state"]["local"], "configured");
+    let persisted = owner.load().unwrap().unwrap();
+    let key = Path::new(&persisted.providers["local"].api_key_file);
+    assert!(key.starts_with(shared.join("provider-keys")));
+    assert_eq!(metadata(key).mode() & 0o777, 0o600);
+    fs::remove_file(&reserved).unwrap();
+    assert!(!late.exists());
+    service.close().await;
+
+    let restarted = Fixture::start_options(options(key.to_path_buf())).await;
+    let mut client = Client::connect(&restarted).await;
+    client
+        .success(None, "workbench.open", json!({"workspace_id":b}))
+        .await;
+    let reopened = client
+        .success(Some(&b), "provider.settings.get", json!({}))
+        .await;
+    assert_eq!(reopened["credential_state"]["local"], "configured");
+    restarted.close().await;
+}
+
+#[derive(Default)]
+struct Model {
+    started: Notify,
+    release: Notify,
+    file: std::sync::Mutex<Option<Value>>,
+}
+async fn chat(
+    State(model): State<Arc<Model>>,
+    Json(body): Json<Value>,
+) -> ([(header::HeaderName, &'static str); 1], String) {
+    let tool = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool");
+    let (delta, finish) = if let Some(tool) = tool {
+        *model.file.lock().unwrap() = Some(tool.clone());
+        (
+            json!({"role":"assistant","content":"synthetic loopback done"}),
+            "stop",
+        )
+    } else {
+        model.started.notify_one();
+        model.release.notified().await;
+        (
+            json!({"role":"assistant","tool_calls":[{"index":0,"id":"read-1","type":"function","function":{"name":"file_read","arguments":tool_arguments("file_read", json!({"path":"marker.txt"}))}}]}),
+            "tool_calls",
+        )
+    };
+    chat_reply(delta, finish)
+}
+
+fn chat_reply(delta: Value, finish: &str) -> ([(header::HeaderName, &'static str); 1], String) {
+    let first = json!({"id":"synthetic","object":"chat.completion.chunk","model":"loopback","choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+    let last = json!({"id":"synthetic","object":"chat.completion.chunk","model":"loopback","choices":[{"index":0,"delta":{},"finish_reason":finish}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}});
+    (
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n"),
+    )
+}
+
+async fn create_session(client: &mut Client, scope: &Value, operation: Uuid) -> Value {
+    client
+        .success(
+            Some(scope),
+            "session.create",
+            json!({"operation_id":operation}),
+        )
+        .await["id"]
+        .clone()
+}
+
+async fn team_mode(client: &mut Client, scope: &Value, session: &Value) -> bool {
+    client
+        .success(Some(scope), "team.get", json!({"session_id":session}))
+        .await["enabled"]
+        .as_bool()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn global_team_default_initializes_only_new_sessions_in_every_workspace() {
+    let f = Fixture::new("http://127.0.0.1:9");
+    let native = f.start().await;
+    let mut cli = Client::connect(&native).await;
+    let mut second = Client::connect(&native).await;
+    let mut expected = cli.success(None, "workbench.settings.get", json!({})).await;
+    assert_eq!(expected["revision"], 0);
+    assert_eq!(expected["team_enabled_by_default"], false);
+    assert_eq!(expected["ai_approval"], false);
+    assert_eq!(expected["reminders_source"], "runtime");
+    let a = cli
+        .success(None, "workbench.add", json!({"directory":f.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let b = second
+        .success(None, "workbench.add", json!({"directory":f.b}))
+        .await["workspace"]["id"]
+        .clone();
+    let old_op = Uuid::new_v4();
+    let old_a = create_session(&mut cli, &a, old_op).await;
+    let old_b = create_session(&mut second, &b, Uuid::new_v4()).await;
+    assert!(!team_mode(&mut cli, &a, &old_a).await);
+    assert!(!team_mode(&mut second, &b, &old_b).await);
+
+    let save = json!({"expected_revision":0,"team_enabled_by_default":true});
+    let (left, right) = tokio::join!(
+        cli.call(None, "workbench.settings.save", save.clone()),
+        second.call(None, "workbench.settings.save", save),
+    );
+    let (saved, rejected) = if left.get("result").is_some() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    expected["revision"] = json!(1);
+    expected["team_enabled_by_default"] = json!(true);
+    assert_eq!(saved["result"], expected);
+    assert_eq!(rejected["error"]["code"], wire::CONFLICT);
+    assert_eq!(
+        rejected["error"]["data"]["code"],
+        "settings_revision_mismatch"
+    );
+    assert_eq!(rejected["error"]["data"]["current_revision"], 1);
+    let scoped = cli
+        .call(
+            Some(&a),
+            "workbench.settings.save",
+            json!({"expected_revision":1,"ai_approval":true}),
+        )
+        .await;
+    assert!(scoped.get("error").is_some(), "{scoped}");
+    let public_override = cli
+        .call(
+            Some(&a),
+            "session.create",
+            json!({"operation_id":Uuid::new_v4(),"team_enabled_by_default":false}),
+        )
+        .await;
+    assert_eq!(public_override["error"]["code"], -32602);
+
+    let a_new = create_session(&mut cli, &a, Uuid::new_v4()).await;
+    let new_op = Uuid::new_v4();
+    let b_new = create_session(&mut second, &b, new_op).await;
+    assert!(team_mode(&mut cli, &a, &a_new).await);
+    assert!(team_mode(&mut second, &b, &b_new).await);
+    assert_eq!(create_session(&mut cli, &a, old_op).await, old_a);
+    assert!(!team_mode(&mut cli, &a, &old_a).await);
+    assert!(!team_mode(&mut second, &b, &old_b).await);
+    second
+        .success(
+            Some(&b),
+            "team.mode.set",
+            json!({"session_id":b_new,"enabled":false}),
+        )
+        .await;
+    assert_eq!(create_session(&mut second, &b, new_op).await, b_new);
+    assert!(!team_mode(&mut second, &b, &b_new).await);
+
+    let c_dir = f.allowed.join("c");
+    fs::create_dir(&c_dir).unwrap();
+    let c = cli
+        .success(None, "workbench.add", json!({"directory":c_dir}))
+        .await["workspace"]["id"]
+        .clone();
+    let c_new = create_session(&mut cli, &c, Uuid::new_v4()).await;
+    assert!(team_mode(&mut cli, &c, &c_new).await);
+
+    // Updating one Workbench preference must leave the others untouched.
+    expected["revision"] = json!(2);
+    expected["ai_approval"] = json!(true);
+    assert_eq!(
+        second
+            .success(
+                None,
+                "workbench.settings.save",
+                json!({"expected_revision":1,"ai_approval":true}),
+            )
+            .await,
+        expected,
+    );
+    expected["revision"] = json!(3);
+    expected["team_enabled_by_default"] = json!(false);
+    assert_eq!(
+        second
+            .success(
+                None,
+                "workbench.settings.save",
+                json!({"expected_revision":2,"team_enabled_by_default":false}),
+            )
+            .await,
+        expected,
+    );
+    let a_off = create_session(&mut cli, &a, Uuid::new_v4()).await;
+    let b_off = create_session(&mut second, &b, Uuid::new_v4()).await;
+    assert!(!team_mode(&mut cli, &a, &a_off).await);
+    assert!(!team_mode(&mut second, &b, &b_off).await);
+    assert!(team_mode(&mut cli, &a, &a_new).await);
+    assert_eq!(
+        metadata(&f.state.join("global-settings.json")).mode() & 0o777,
+        0o600
+    );
+    drop((cli, second));
+    native.close().await;
+
+    // A persisted false setting overrides even a true startup baseline.
+    let mut options = f.options();
+    options.team_enabled_by_default = true;
+    let native = Fixture::start_options(options).await;
+    let mut cli = Client::connect(&native).await;
+    assert_eq!(
+        cli.success(None, "workbench.settings.get", json!({})).await,
+        expected,
+    );
+    cli.success(None, "workbench.open", json!({"workspace_id":a}))
+        .await;
+    let a_after_restart = create_session(&mut cli, &a, Uuid::new_v4()).await;
+    assert!(!team_mode(&mut cli, &a, &a_after_restart).await);
+    assert!(team_mode(&mut cli, &a, &a_new).await);
+    drop(cli);
+    native.close().await;
+}
+
+#[derive(Default)]
+struct ReminderModel {
+    requests: Mutex<Vec<(String, usize)>>,
+}
+
+async fn reminder_chat(
+    State(model): State<Arc<ReminderModel>>,
+    Json(body): Json<Value>,
+) -> ([(header::HeaderName, &'static str); 1], String) {
+    let messages = body["messages"].as_array().unwrap();
+    let (start, scenario) = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| {
+            if message["role"] != "user" {
+                return None;
+            }
+            message["content"]
+                .as_str()?
+                .lines()
+                .last()?
+                .strip_prefix("Fixture: ")
+                .map(|scenario| (index, scenario))
+        })
+        .unwrap();
+    let current = &messages[start..];
+    let notices = current
+        .iter()
+        .filter(|message| {
+            message["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("Periodic progress report."))
+        })
+        .count();
+    model
+        .requests
+        .lock()
+        .unwrap()
+        .push((scenario.to_owned(), notices));
+    let tools = body["tools"].as_array().unwrap();
+    for name in ["progress_get", "progress_update", "get_system_time"] {
+        assert!(
+            tools.iter().any(|tool| tool["function"]["name"] == name),
+            "missing {name}"
+        );
+    }
+    let result = |id: &str| -> Option<Value> {
+        let response = current
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)?;
+        Some(serde_json::from_str(response["content"].as_str().unwrap()).unwrap())
+    };
+    let text = || {
+        chat_reply(
+            json!({"role":"assistant","content":"synthetic loopback done"}),
+            "stop",
+        )
+    };
+    // A reminder can receive a successful text response without a write.
+    if notices == 0 || !scenario.starts_with("act ") {
+        return text();
+    }
+    if let Some(updated) = result("fixture-progress-update") {
+        assert_eq!(updated["status"], "completed", "{updated}");
+        return text();
+    }
+    let (id, name, args) = if let Some(read) = result("fixture-progress-read") {
+        assert_eq!(read["status"], "completed", "{read}");
+        let view = &read["result"];
+        let document = Document {
+            next_actions: vec![format!("Synthetic report for {scenario}")],
+            ..Default::default()
+        };
+        (
+            "fixture-progress-update",
+            "progress_update",
+            json!({
+                "expected_revision":view["revision"], "source_digest":view["source_digest"],
+                "source_cutoff":view["source_cutoff"], "enabled":true, "document":document
+            }),
+        )
+    } else {
+        ("fixture-progress-read", "progress_get", json!({}))
+    };
+    chat_reply(
+        json!({"role":"assistant","tool_calls":[{"index":0,"id":id,"type":"function",
+        "function":{"name":name,"arguments":tool_arguments(name, args)}}]}),
+        "tool_calls",
+    )
+}
+
+async fn run_reminder_fixture(
+    client: &mut Client,
+    scope: &Value,
+    session: &Value,
+    round: usize,
+    scenario: &str,
+) -> Value {
+    client.success(Some(scope), "session.submit", json!({
+        "session_id":session, "operation_id":Uuid::new_v4(), "text":format!("Fixture: {scenario}")
+    })).await;
+    timeout(DEADLINE, async {
+        loop {
+            let state = client
+                .success(Some(scope), "session.state", json!({"session_id":session}))
+                .await;
+            if let Some(run) = state["runs"].as_array().unwrap().get(round - 1)
+                && matches!(
+                    run["status"].as_str(),
+                    Some("completed" | "failed" | "stopped")
+                )
+            {
+                assert_eq!(run["status"], "completed", "{scenario}: {run}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("fixture round not finished: {scenario}"));
+    client
+        .success(
+            Some(scope),
+            "session.progress.get",
+            json!({"session_id":session}),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn global_reminders_reach_existing_and_new_workers_and_preserve_model_authorship() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let model = Arc::new(ReminderModel::default());
+    let router = Router::new()
+        .route("/chat/completions", post(reminder_chat))
+        .with_state(model.clone());
+    let f = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let model_service = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let native = f.start().await;
+    let mut cli = Client::connect(&native).await;
+    let baseline = cli.success(None, "workbench.settings.get", json!({})).await;
+    assert_eq!(baseline["reminders_source"], "runtime");
+    assert_eq!(
+        cli.success(None, "workbench.list", json!({})).await["workspaces"],
+        json!([])
+    );
+    let a = cli
+        .success(None, "workbench.add", json!({"directory":f.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let session = create_session(&mut cli, &a, Uuid::new_v4()).await;
+    let harness = cli
+        .success(Some(&a), "harness.settings.get", json!({}))
+        .await;
+    assert_eq!(harness["reminders_managed"], true);
+    assert_eq!(
+        run_reminder_fixture(&mut cli, &a, &session, 1, "baseline").await["revision"],
+        0
+    );
+
+    let mut reminders = baseline["reminders"].clone();
+    reminders["clock_notice_enabled"] = json!(false);
+    reminders["progress_reminder_rounds"] = json!(1);
+    let saved = cli
+        .success(
+            None,
+            "workbench.settings.save",
+            json!({
+                "expected_revision":baseline["revision"], "reminders":reminders
+            }),
+        )
+        .await;
+    assert_eq!(saved["reminders_source"], "global");
+    assert_eq!(saved["reminders"], reminders);
+    let ignored = run_reminder_fixture(&mut cli, &a, &session, 2, "ignore").await;
+    assert_eq!(ignored["revision"], 0);
+    assert!(ignored["summary"].is_null());
+    let report = run_reminder_fixture(&mut cli, &a, &session, 3, "act A").await;
+    assert_eq!(report["revision"], 1);
+    assert_eq!(report["summary"]["generated_by"]["kind"], "model");
+    assert_eq!(
+        report["summary"]["document"]["next_actions"],
+        json!(["Synthetic report for act A"])
+    );
+
+    let b = cli
+        .success(None, "workbench.add", json!({"directory":f.b}))
+        .await["workspace"]["id"]
+        .clone();
+    let fresh_session = create_session(&mut cli, &b, Uuid::new_v4()).await;
+    let fresh = run_reminder_fixture(&mut cli, &b, &fresh_session, 1, "act B").await;
+    assert_eq!(fresh["revision"], 1);
+    assert_eq!(fresh["summary"]["generated_by"]["kind"], "model");
+
+    reminders["progress_reminder_enabled"] = json!(false);
+    let disabled = cli
+        .success(
+            None,
+            "workbench.settings.save",
+            json!({
+                "expected_revision":saved["revision"], "reminders":reminders
+            }),
+        )
+        .await;
+    let after = run_reminder_fixture(&mut cli, &a, &session, 4, "disabled").await;
+    assert_eq!(after["summary"], report["summary"]);
+    // On the two follow-ups carrying the get/update results, the original
+    // reminder stays in history; another copy must not be injected.
+    assert_eq!(
+        model
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(scenario, notices)| (scenario.as_str(), *notices))
+            .collect::<Vec<_>>(),
+        [
+            ("baseline", 0),
+            ("ignore", 1),
+            ("act A", 1),
+            ("act A", 1),
+            ("act A", 1),
+            ("act B", 1),
+            ("act B", 1),
+            ("act B", 1),
+            ("disabled", 0),
+        ]
+    );
+    drop(cli);
+    native.close().await;
+    model_service.abort();
+    let _ = model_service.await;
+
+    let restarted = f.start().await;
+    let mut cli = Client::connect(&restarted).await;
+    assert_eq!(
+        cli.success(None, "workbench.settings.get", json!({})).await,
+        disabled
+    );
+    let workspaces = cli.success(None, "workbench.list", json!({})).await;
+    let rows = workspaces["workspaces"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["status"] == "stopped"));
+    drop(cli);
+    restarted.close().await;
+}
+
+// Measure the same three reads made by an idle WebUI. "cold" below is the
+// first RPC of each kind after worker startup, not a dropped OS page cache.
+#[tokio::test]
+#[ignore = "manual Linux worker latency benchmark with a 12 MiB synthetic journal"]
+async fn benchmark_idle_session_observations() {
+    const NOTE_BYTES: usize = 256 * 1024;
+    const NOTES: usize = 48;
+    let f = Fixture::new("http://127.0.0.1:9");
+    let service = f.start().await;
+    let mut client = Client::connect(&service).await;
+    let workspace = client
+        .success(None, "workbench.add", json!({"directory":f.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let session = create_session(&mut client, &workspace, Uuid::new_v4()).await;
+    drop(client);
+    service.close().await;
+
+    // Only the test's own worker store is opened, while its process is stopped.
+    // Use normal appends so all receipts, checksums and the committed chain agree.
+    let workspace_id: Uuid = serde_json::from_value(workspace.clone()).unwrap();
+    let session_id: Uuid = serde_json::from_value(session.clone()).unwrap();
+    let store_dir = f.state.join("workers").join(workspace_id.to_string());
+    let mut store = Storage::open_fixed_workspace(&store_dir, &f.a, workspace_id).unwrap();
+    let note = "n".repeat(NOTE_BYTES);
+    let created_at = chrono::Utc::now().to_rfc3339();
+    let mut head = String::new();
+    for index in 0..NOTES {
+        match store.append(EventDraft {
+            event_id: Uuid::new_v4(),
+            session_id,
+            kind: "audit.note".into(),
+            created_at: created_at.clone(),
+            payload: json!({"index":index,"text":note}),
+        }) {
+            AppendOutcome::Committed(event) => head = event.seq,
+            other => panic!("synthetic audit note not committed: {other:?}"),
+        }
+    }
+    drop(store);
+    let journal_bytes = metadata(
+        &store_dir
+            .join("sessions")
+            .join(session_id.to_string())
+            .join("events.jsonl"),
+    )
+    .len();
+    assert!(journal_bytes >= (NOTES * NOTE_BYTES) as u64);
+    println!("idle observation benchmark: {journal_bytes}B, committed seq {head}");
+
+    let service = f.start().await;
+    let mut client = Client::connect(&service).await;
+    client
+        .success(None, "workbench.open", json!({"workspace_id":workspace}))
+        .await;
+    for round in 0..=3 {
+        let phase = if round == 0 { "cold" } else { "warm" };
+        let start = Instant::now();
+        let state = client
+            .success(
+                Some(&workspace),
+                "session.state",
+                json!({"session_id":session,"window":true}),
+            )
+            .await;
+        println!(
+            "{phase} {round}: session.state      {:8.3} ms",
+            start.elapsed().as_secs_f64() * 1_000.0
+        );
+        assert_eq!(state["session"]["id"], session);
+        assert!(state["window"].is_object());
+        assert!(state["active_run_id"].is_null());
+        assert_eq!(state["runs"], json!([]));
+
+        let start = Instant::now();
+        let events = client
+            .success(
+                Some(&workspace),
+                "session.events",
+                json!({"session_id":session,"window":true,"after_seq":head,"limit":100}),
+            )
+            .await;
+        println!(
+            "{phase} {round}: session.events     {:8.3} ms",
+            start.elapsed().as_secs_f64() * 1_000.0
+        );
+        assert_eq!(events["events"], json!([]));
+        assert_eq!(events["next_seq"], head);
+        assert_eq!(events["has_more"], false);
+
+        let start = Instant::now();
+        let transcript = client
+            .success(
+                Some(&workspace),
+                "session.transcript",
+                json!({"session_id":session,"after_seq":head,"limit":100}),
+            )
+            .await;
+        println!(
+            "{phase} {round}: session.transcript {:8.3} ms",
+            start.elapsed().as_secs_f64() * 1_000.0
+        );
+        assert_eq!(transcript["session_id"], session);
+        assert_eq!(transcript["next_seq"], head);
+        assert_eq!(transcript["messages"], json!([]));
+        assert_eq!(transcript["late_messages"], json!([]));
+        assert_eq!(transcript["has_more"], false);
+    }
+    drop(client);
+    service.close().await;
+}
+
+#[tokio::test]
+async fn cold_session_summary_pages_do_not_open_worker_or_read_journals() {
+    let f = Fixture::new("http://127.0.0.1:9");
+    let service = f.start().await;
+    let mut client = Client::connect(&service).await;
+    let workspace = client
+        .success(None, "workbench.add", json!({"directory":f.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let mut ids = Vec::new();
+    for title in ["创建原标题", "未打开的会话", "归档会话", "尚未确认的创建"]
+    {
+        let session = client
+            .success(
+                Some(&workspace),
+                "session.create",
+                json!({"operation_id":Uuid::new_v4(),"title":title}),
+            )
+            .await;
+        ids.push(session["id"].clone());
+    }
+    let [selected, unopened, archived, prepared] = ids.as_slice() else {
+        unreachable!("four fixture sessions");
+    };
+    client
+        .success(
+            Some(&workspace),
+            "session.title.set",
+            json!({"session_id":selected,"operation_id":Uuid::new_v4(),
+                "expected_title":"创建原标题","title":"重命名后的标题"}),
+        )
+        .await;
+    client
+        .success(
+            Some(&workspace),
+            "session.archive",
+            json!({"session_id":archived,"operation_id":Uuid::new_v4()}),
+        )
+        .await;
+    drop(client);
+    service.close().await;
+
+    let store = f.state.join("workers").join(workspace.as_str().unwrap());
+    // Simulate creation interrupted between its journal and final SQL receipt.
+    // The directory must not expose the prepared session before recovery.
+    let db = rusqlite::Connection::open(store.join("storage.sqlite3")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE operations SET state='prepared' WHERE session_id=?1",
+            [prepared.as_str().unwrap()]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+
+    // Detach a completed but unopened session's log in this temporary store.
+    // Recovery must detect the missing acknowledged history; listing must not
+    // depend on it or silently start the worker to compute the summary.
+    let journal = store
+        .join("sessions")
+        .join(unopened.as_str().unwrap())
+        .join("events.jsonl");
+    let detached = journal.with_extension("detached");
+    fs::rename(&journal, &detached).unwrap();
+
+    let service = f.start().await;
+    let mut client = Client::connect(&service).await;
+    let mut cursor = None;
+    let mut listed = Vec::new();
+    for has_more in [true, false] {
+        let mut params = json!({"workspace_id":workspace,"limit":1});
+        if let Some(cursor) = &cursor {
+            params["cursor"] = json!(cursor);
+        }
+        let page = client
+            .success(None, "workbench.sessions.page", params)
+            .await;
+        assert_eq!(page["workspace"]["id"], workspace);
+        assert_eq!(page["workspace"]["status"], "stopped");
+        assert_eq!(page["has_more"], has_more);
+        assert!(page.get("metadata").is_none(), "{page}");
+        let [row] = page["sessions"].as_array().unwrap().as_slice() else {
+            panic!("expected one session: {page}");
+        };
+        assert!(row["status"].is_string(), "{row}");
+        for detail in ["metadata", "events", "messages", "inputs", "runs"] {
+            assert!(row.get(detail).is_none(), "unexpected {detail} in {row}");
+        }
+        listed.push((row["id"].clone(), row["title"].clone()));
+        if has_more {
+            let next = page["next_cursor"].as_str().unwrap();
+            assert!(!next.is_empty());
+            cursor = Some(next.to_owned());
+            let changed_filter = client
+                .call(
+                    None,
+                    "workbench.sessions.page",
+                    json!({
+                        "workspace_id":workspace,"lifecycle":"archived","cursor":next
+                    }),
+                )
+                .await;
+            assert_eq!(changed_filter["error"]["code"], -32602, "{changed_filter}");
+        } else {
+            assert_eq!(page.get("next_cursor"), Some(&Value::Null));
+        }
+    }
+    assert!(listed.contains(&(selected.clone(), json!("重命名后的标题"))));
+    assert!(listed.contains(&(unopened.clone(), json!("未打开的会话"))));
+
+    let page = client
+        .success(
+            None,
+            "workbench.sessions.page",
+            json!({"workspace_id":workspace,"lifecycle":"archived"}),
+        )
+        .await;
+    let [row] = page["sessions"].as_array().unwrap().as_slice() else {
+        panic!("expected one archived session: {page}");
+    };
+    assert_eq!(&row["id"], archived);
+    assert_eq!(row["title"], "归档会话");
+    let registry = client.success(None, "workbench.list", json!({})).await;
+    assert_eq!(registry["workspaces"][0]["id"], workspace);
+    assert_eq!(registry["workspaces"][0]["status"], "stopped");
+    assert_eq!(
+        client
+            .call(
+                Some(&workspace),
+                "session.get",
+                json!({"session_id":selected})
+            )
+            .await["error"]["code"],
+        wire::NOT_READY
+    );
+    let rejected = client
+        .call(None, "workbench.open", json!({"workspace_id":workspace}))
+        .await;
+    assert!(rejected.get("error").is_some(), "{rejected}");
+    assert!(
+        !journal.exists(),
+        "opening must not recreate an acknowledged log"
+    );
+
+    fs::rename(&detached, &journal).unwrap();
+    let opened = client
+        .success(None, "workbench.open", json!({"workspace_id":workspace}))
+        .await;
+    assert_eq!(opened["workspace"]["status"], "ready");
+    let details = client
+        .success(
+            Some(&workspace),
+            "session.state",
+            json!({"session_id":selected,"window":true}),
+        )
+        .await;
+    assert_eq!(&details["session"]["id"], selected);
+    assert_eq!(details["session"]["title"], "重命名后的标题");
+    assert!(details["metadata"].is_object(), "{details}");
+    drop(client);
+    service.close().await;
+}
+
+#[tokio::test]
+async fn real_workers_keep_running_after_a_native_client_disconnects_and_restart_with_same_ids() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let model = Arc::new(Model::default());
+    let router = Router::new()
+        .route("/chat/completions", post(chat))
+        .with_state(model.clone());
+    let model_service = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let fixture = Fixture::new(&url);
+    let native = fixture.start().await;
+    let mut initiator = Client::connect(&native).await;
+    assert_eq!(
+        initiator.success(None, "workbench.list", json!({})).await["workspaces"],
+        json!([])
+    );
+    assert!(
+        initiator
+            .call(None, "session.create", json!({"title":"cannot route"}))
+            .await["error"]
+            .is_object()
+    );
+    let null_scope = initiator.envelope("workbench.request", json!({"workspace_id":null,"request":wire::request("inner","workbench.list",json!({}))})).await;
+    assert_eq!(null_scope["error"]["code"], -32602);
+    let a = initiator
+        .success(None, "workbench.add", json!({"directory":fixture.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let b = initiator
+        .success(None, "workbench.add", json!({"directory":fixture.b}))
+        .await["workspace"]["id"]
+        .clone();
+    assert_ne!(a, b);
+    for (id, path) in [(&a, &fixture.a), (&b, &fixture.b)] {
+        let row = initiator
+            .success(Some(id), "workspace.get", json!({}))
+            .await["workspace"]
+            .clone();
+        assert_eq!(
+            row["workspace_id"], *id,
+            "new rows have exactly one authoritative workspace ID"
+        );
+        assert_eq!(row["workspace_dir"], json!(path));
+        assert_eq!(
+            initiator.success(Some(id), "session.list", json!({})).await["sessions"],
+            json!([])
+        );
+    }
+    let mut observer = Client::connect(&native).await;
+    observer.subscribe(&a).await;
+    observer.subscribe(&a).await;
+    observer.subscribe(&b).await;
+    let session = initiator
+        .success(
+            Some(&a),
+            "session.create",
+            json!({"title":"A native", "operation_id":Uuid::new_v4()}),
+        )
+        .await["id"]
+        .clone();
+    let session_b = initiator
+        .success(
+            Some(&b),
+            "session.create",
+            json!({"title":"B native", "operation_id":Uuid::new_v4()}),
+        )
+        .await["id"]
+        .clone();
+    assert_ne!(session, session_b);
+    assert!(
+        initiator
+            .call(Some(&b), "session.state", json!({"session_id":session}))
+            .await["error"]
+            .is_object()
+    );
+    assert!(
+        initiator
+            .call(Some(&json!(Uuid::new_v4())), "session.list", json!({}))
+            .await["error"]
+            .is_object()
+    );
+    initiator
+        .success(
+            Some(&a),
+            "session.submit",
+            json!({"session_id":session,"operation_id":Uuid::new_v4(),"text":"Read local marker"}),
+        )
+        .await;
+    if timeout(DEADLINE, model.started.notified()).await.is_err() {
+        let state = initiator
+            .success(Some(&a), "session.state", json!({"session_id":session}))
+            .await;
+        panic!(
+            "loopback did not receive its first model request: {}",
+            state["runs"]
+        );
+    }
+    let mut newcomer = Client::connect(&native).await;
+    assert_eq!(
+        newcomer
+            .call(Some(&a), "session.state", json!({"session_id":session}))
+            .await["error"]["code"],
+        wire::CAPACITY_FULL
+    );
+    drop(initiator);
+    timeout(DEADLINE, async {
+        loop {
+            let reply = newcomer
+                .call(Some(&a), "session.state", json!({"session_id":session}))
+                .await;
+            if let Some(result) = reply.get("result") {
+                assert!(
+                    result["active_run_id"].is_string(),
+                    "expected an active run: {result}"
+                );
+                assert_eq!(
+                    result["runs"].as_array().unwrap().last().unwrap()["status"],
+                    "active"
+                );
+                break;
+            }
+            assert_eq!(reply["error"]["code"], wire::CAPACITY_FULL, "{reply}");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    model.release.notify_one();
+    timeout(DEADLINE, async {
+        loop {
+            let state = observer
+                .success(Some(&a), "session.state", json!({"session_id":session}))
+                .await;
+            let run = state["runs"].as_array().unwrap().last().unwrap();
+            if matches!(run["status"].as_str(), Some("completed" | "failed")) {
+                assert_eq!(run["status"], "completed", "{state}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let model_tool = model
+        .file
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("file tool result")
+        .to_string();
+    assert!(
+        model_tool.contains("native-a-file") && !model_tool.contains("native-b-file"),
+        "{model_tool}"
+    );
+    assert!(
+        observer
+            .events
+            .iter()
+            .any(|n| n["params"]["workspace_id"] == a
+                && n["params"]["event"]["method"] == "session.event")
+    );
+    assert!(
+        observer
+            .events
+            .iter()
+            .all(|n| n["params"]["workspace_id"] != b
+                || n["params"]["event"]["params"]["session_id"] != session)
+    );
+    drop(newcomer);
+    drop(observer);
+    native.close().await;
+    let native = fixture.start().await;
+    let mut peer = Client::connect(&native).await;
+    for (id, expected) in [(a, session), (b, session_b)] {
+        assert_eq!(
+            peer.success(None, "workbench.open", json!({"workspace_id":id}))
+                .await["workspace"]["id"],
+            id
+        );
+        assert_eq!(
+            peer.success(Some(&id), "session.list", json!({})).await["sessions"][0]["id"],
+            expected
+        );
+    }
+    native.close().await;
+    model_service.abort();
+}
+
+#[tokio::test]
+async fn unsafe_socket_paths_are_not_removed_and_stale_owned_socket_is_reclaimed() {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    fs::create_dir(&fixture.state).unwrap();
+    let path = fixture.state.join("workspaces.sock");
+    let target = fixture.base.join("sentinel");
+    fs::write(&target, "preserve me").unwrap();
+    let refuse = || async {
+        let (ready, signal) = oneshot::channel();
+        assert!(
+            workspaces::run(fixture.options(), CancellationToken::new(), ready)
+                .await
+                .is_err()
+        );
+        assert!(signal.await.is_err());
+    };
+    mode(&fixture.state, 0o755);
+    refuse().await;
+    assert!(!path.exists());
+    mode(&fixture.state, 0o700);
+    symlink(&target, &path).unwrap();
+    refuse().await;
+    assert_eq!(fs::read_link(&path).unwrap(), target);
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, "also preserve me").unwrap();
+    refuse().await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), "also preserve me");
+    fs::remove_file(&path).unwrap();
+    let old = UnixListener::bind(&path).unwrap();
+    refuse().await;
+    assert!(path.exists(), "foreign healthy listener is not unlinked");
+    drop(old);
+    let native = fixture.start().await;
+    refuse().await;
+    native.close().await;
+    assert_eq!(fs::read_to_string(&target).unwrap(), "preserve me");
+}
+
+#[tokio::test]
+async fn old_registry_uuid_alias_and_pending_records_survive_migration() {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    fs::create_dir(&fixture.state).unwrap();
+    mode(&fixture.state, 0o700);
+    let a = Uuid::new_v4();
+    let old_core_id = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let record = |id: Uuid, root: &Path, core_id: Option<Uuid>| {
+        let meta = metadata(root);
+        json!({"id": id, "path":root, "identity":{"device":meta.dev(),"inode":meta.ino()}, "core_id":core_id,"lifecycle":null})
+    };
+    let registry = fixture.state.join("registry.json");
+    fs::write(&registry, json!({"version":1,"records":[record(a,&fixture.a,Some(old_core_id)),record(b,&fixture.b,None)]}).to_string()).unwrap();
+    mode(&registry, 0o600);
+    let native = fixture.start().await;
+    let mut peer = Client::connect(&native).await;
+    let mut ids = peer.success(None, "workbench.list", json!({})).await["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let mut expected = vec![a.to_string(), b.to_string()];
+    ids.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+    for id in [a, b] {
+        assert_eq!(
+            peer.success(None, "workbench.open", json!({"workspace_id":id}))
+                .await["workspace"]["id"],
+            json!(id)
+        );
+    }
+    assert_eq!(
+        peer.success(Some(&json!(a)), "workspace.get", json!({}))
+            .await["workspace"]["workspace_id"],
+        json!(old_core_id)
+    );
+    let b_real = peer
+        .success(Some(&json!(b)), "workspace.get", json!({}))
+        .await["workspace"]["workspace_id"]
+        .clone();
+    assert!(Uuid::parse_str(b_real.as_str().unwrap()).is_ok());
+    native.close().await;
+    let native = fixture.start().await;
+    let mut peer = Client::connect(&native).await;
+    peer.success(None, "workbench.open", json!({"workspace_id":b}))
+        .await;
+    assert_eq!(
+        peer.success(Some(&json!(b)), "workspace.get", json!({}))
+            .await["workspace"]["workspace_id"],
+        b_real
+    );
+    native.close().await;
+}
+
+#[tokio::test]
+async fn standalone_data_directory_is_rejected_without_writes() {
+    for name in ["storage.sqlite3", "instance.lock"] {
+        let fixture = Fixture::new("http://127.0.0.1:9");
+        fs::create_dir(&fixture.state).unwrap();
+        mode(&fixture.state, 0o700);
+        let legacy = fixture.state.join(name);
+        fs::write(&legacy, "legacy sentinel").unwrap();
+        let (ready, signal) = oneshot::channel();
+        let error = workspaces::run(fixture.options(), CancellationToken::new(), ready)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("standalone Core store"),
+            "{error}"
+        );
+        assert!(signal.await.is_err());
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), "legacy sentinel");
+        assert_eq!(fs::read_dir(&fixture.state).unwrap().count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn implicit_default_uses_original_store_without_a_config_and_can_add_a_sibling() {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    let id = Uuid::new_v4();
+    let store = fixture.a.join(".progressive-agent");
+    drop(Storage::open_fixed_workspace(&store, &fixture.a, id).unwrap());
+    let catalog = Config::load_with_env(Some(&fixture.config), |_| None)
+        .unwrap()
+        .effective_catalog()
+        .unwrap();
+    // Only the default provider overlay contains this synthetic loopback model;
+    // neither worker receives the TOML used to construct the fixture.
+    ProviderSettings::new(store.clone(), Default::default())
+        .save(&catalog)
+        .unwrap();
+    let nested = fixture.a.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let secret = fixture.allowed.join("private");
+    fs::create_dir(&secret).unwrap();
+    let protected = fixture.a.join("private-config");
+    fs::create_dir(&protected).unwrap();
+    fs::write(protected.join("key"), "synthetic sentinel").unwrap();
+    let options = || Options {
+        config: None,
+        data: store.join("workspaces"),
+        provider_data: Some(store.clone()),
+        default_workspace: Some(DefaultWorkspace {
+            root: fixture.a.clone(),
+            data: store.clone(),
+            id,
+        }),
+        protected_paths: vec![secret.clone(), protected.clone()],
+        ..fixture.options()
+    };
+    let native = Fixture::start_options(options()).await;
+    let mut client = Client::connect(&native).await;
+    let first = client.success(None, "workbench.list", json!({})).await;
+    assert_eq!(first["workspaces"].as_array().unwrap().len(), 1);
+    let row = &first["workspaces"][0];
+    assert_eq!(row["id"], json!(id));
+    assert_eq!(row["path"], json!(fixture.a));
+    assert_eq!(row["default"], true);
+    assert_eq!(
+        client
+            .success(None, "workbench.add", json!({"directory":fixture.a}))
+            .await["workspace"]["id"],
+        json!(id)
+    );
+    let dirs = client
+        .success(None, "workbench.browse", json!({"directory":fixture.a}))
+        .await;
+    assert!(
+        !dirs["directories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["path"] == json!(store) || d["path"] == json!(protected))
+    );
+    for dir in [&nested, &secret, &fixture.allowed] {
+        assert!(
+            client
+                .call(None, "workbench.add", json!({"directory":dir}))
+                .await
+                .get("error")
+                .is_some()
+        );
+    }
+    let key = json!(id);
+    assert_eq!(
+        client.success(Some(&key), "workspace.get", json!({})).await["workspace"]["workspace_id"],
+        key
+    );
+    let session = client
+        .success(
+            Some(&key),
+            "session.create",
+            json!({"operation_id":Uuid::new_v4(), "title":"default storage"}),
+        )
+        .await["id"]
+        .clone();
+    let sibling = client
+        .success(None, "workbench.add", json!({"directory":fixture.b}))
+        .await["workspace"]["id"]
+        .clone();
+    assert_ne!(sibling, key);
+    for scope in [&key, &sibling] {
+        let result = client
+            .success(Some(scope), "provider.settings.get", json!({}))
+            .await;
+        assert_eq!(result["source"], "settings");
+        assert_eq!(
+            result["catalog"]["providers"]["local"]["models"]["test"]["wire_model"],
+            "loopback"
+        );
+    }
+    assert_eq!(
+        client
+            .success(Some(&sibling), "session.list", json!({}))
+            .await["sessions"],
+        json!([])
+    );
+    assert!(
+        !store
+            .join("workspaces/workers")
+            .join(id.to_string())
+            .exists()
+    );
+    let sibling_store = store
+        .join("workspaces/workers")
+        .join(sibling.as_str().unwrap());
+    assert!(sibling_store.join("storage.sqlite3").is_file());
+    let sibling_session = client
+        .success(
+            Some(&sibling),
+            "session.create",
+            json!({"operation_id":Uuid::new_v4(), "title":"sibling storage"}),
+        )
+        .await["id"]
+        .clone();
+    assert!(
+        !sibling_store.join(SETTINGS_FILE).exists(),
+        "model settings must not be copied into individual workspaces"
+    );
+    native.close().await;
+
+    // Simulate a Linux reboot that renumbers the disk without moving either
+    // project. Edit only the offline fixture's saved device fields.
+    let old_device = metadata(&fixture.a).dev() ^ 0x10;
+    let registry_path = store.join("workspaces/registry.json");
+    let mut disk: Value = serde_json::from_slice(&fs::read(&registry_path).unwrap()).unwrap();
+    for row in disk["records"].as_array_mut().unwrap() {
+        row["identity"]["device"] = json!(old_device);
+    }
+    fs::write(&registry_path, disk.to_string()).unwrap();
+    for folder in [&store, &sibling_store] {
+        let marker = folder.join("workbench-binding.json");
+        let mut binding: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        binding["workspace"]["device"] = json!(old_device);
+        fs::write(&marker, binding.to_string()).unwrap();
+    }
+
+    let native = Fixture::start_options(options()).await;
+    let mut client = Client::connect(&native).await;
+    for (scope, retained) in [(&key, session), (&sibling, sibling_session)] {
+        client
+            .success(None, "workbench.open", json!({"workspace_id":scope}))
+            .await;
+        assert_eq!(
+            client.success(Some(scope), "session.list", json!({})).await["sessions"][0]["id"],
+            retained
+        );
+    }
+    native.close().await;
+
+    // Never replace the stored default UUID or retarget its path on startup.
+    for change_root in [false, true] {
+        let mut config = options();
+        let default = config.default_workspace.as_mut().unwrap();
+        if change_root {
+            default.root = fixture.b.clone();
+        } else {
+            default.id = Uuid::new_v4();
+        }
+        let (ready, signal) = oneshot::channel();
+        let err = workspaces::run(config, CancellationToken::new(), ready)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("default workspace directory or stored identity changed"),
+            "{err}"
+        );
+        assert!(signal.await.is_err());
+    }
+
+    // Even at the old path and with the old store intact, a project
+    // directory with a new inode is not the default.
+    let moved = fixture.allowed.join("moved");
+    fs::rename(&fixture.a, &moved).unwrap();
+    fs::create_dir(&fixture.a).unwrap();
+    fs::rename(moved.join(".progressive-agent"), &store).unwrap();
+    let (ready, signal) = oneshot::channel();
+    let err = workspaces::run(options(), CancellationToken::new(), ready)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("default workspace directory or stored identity changed"),
+        "{err}"
+    );
+    assert!(signal.await.is_err());
+}
+
+#[tokio::test]
+async fn host_global_settings_rpcs_work_with_zero_open_workspaces_and_persist_across_restart() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mock = Router::new().route(
+        "/models",
+        get(|| async {
+            Json(json!({
+                "object": "list",
+                "data": [
+                    {"id": "discovered-alpha", "object": "model"},
+                    {"id": "discovered-beta", "object": "model"}
+                ]
+            }))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let fixture = Fixture::new(&url);
+    let native = fixture.start().await;
+    let mut client = Client::connect(&native).await;
+
+    // Zero workspaces registered or opened.
+    assert_eq!(
+        client.success(None, "workbench.list", json!({})).await["workspaces"],
+        json!([])
+    );
+
+    // workbench.info reports host_settings_dir and all 14 host capabilities.
+    let info = client.success(None, "workbench.info", json!({})).await;
+    assert_eq!(info["ok"], true);
+    assert_eq!(info["data_dir"], json!(fixture.state));
+    let caps = info["capabilities"].as_array().unwrap();
+    for expected in [
+        "workbench.info",
+        "workbench.settings.get",
+        "workbench.settings.save",
+        "workbench.provider.settings.get",
+        "workbench.provider.settings.save",
+        "workbench.provider.settings.reset",
+        "workbench.provider.models.discover",
+        "workbench.harness.settings.get",
+        "workbench.harness.settings.save",
+        "workbench.harness.settings.reset",
+        "workbench.tool.executors.discover",
+        "workbench.ingress.settings.get",
+        "workbench.ingress.settings.save",
+        "workbench.ingress.settings.reset",
+    ] {
+        assert!(
+            caps.contains(&json!(expected)),
+            "missing {expected}: {info}"
+        );
+    }
+
+    // Internal worker reload method must NEVER be callable by external clients.
+    let internal_denied = client
+        .call(
+            None,
+            "workbench.worker.reload_settings",
+            json!({"provider": true, "harness": true}),
+        )
+        .await;
+    assert_eq!(internal_denied["error"]["code"], -32601);
+
+    // 1) Provider settings + discovery with zero workspaces open.
+    let provider_initial = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    assert_eq!(provider_initial["source"], "config");
+    assert_eq!(provider_initial["credentials_supported"], true);
+
+    let discovered = client
+        .success(
+            None,
+            "workbench.provider.models.discover",
+            json!({"provider_id": "local"}),
+        )
+        .await;
+    let discovered_ids: Vec<&str> = discovered["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["wire_model"].as_str())
+        .collect();
+    assert!(
+        discovered_ids.contains(&"discovered-alpha") && discovered_ids.contains(&"discovered-beta"),
+        "{discovered}"
+    );
+
+    let mut catalog = provider_initial["catalog"].clone();
+    catalog["providers"]["extra"] = json!({
+        "name": "Extra Loopback",
+        "enabled": true,
+        "profile": "open_ai",
+        "base_url": url,
+        "models": {
+            "m1": {
+                "wire_model": "extra-m1",
+                "enabled": true,
+                "context_window": 131072,
+                "max_output_tokens": 4096
+            }
+        }
+    });
+    let provider_saved = client
+        .success(
+            None,
+            "workbench.provider.settings.save",
+            json!({
+                "catalog": catalog,
+                "expected_revision": provider_initial["revision"],
+                "credentials": {"extra": "synthetic-zero-workspace-key"}
+            }),
+        )
+        .await;
+    assert_eq!(provider_saved["source"], "settings");
+    assert_eq!(provider_saved["credential_state"]["extra"], "configured");
+    assert!(fixture.state.join(SETTINGS_FILE).is_file());
+
+    // CAS mismatch rejected cleanly.
+    let conflict = client
+        .call(
+            None,
+            "workbench.provider.settings.save",
+            json!({
+                "catalog": catalog,
+                "expected_revision": provider_initial["revision"]
+            }),
+        )
+        .await;
+    assert_eq!(conflict["error"]["code"], wire::CONFLICT);
+    assert_eq!(
+        conflict["error"]["data"]["code"],
+        "provider_settings_revision_mismatch"
+    );
+
+    // Reset restores config baseline, then save again to test restart persistence with managed key.
+    let provider_reset = client
+        .success(
+            None,
+            "workbench.provider.settings.reset",
+            json!({"expected_revision": provider_saved["revision"]}),
+        )
+        .await;
+    assert_eq!(provider_reset["source"], "config");
+    assert!(!fixture.state.join(SETTINGS_FILE).exists());
+
+    let provider_resaved = client
+        .success(
+            None,
+            "workbench.provider.settings.save",
+            json!({
+                "catalog": catalog,
+                "expected_revision": provider_reset["revision"],
+                "credentials": {"extra": "synthetic-persisted-key"}
+            }),
+        )
+        .await;
+    assert_eq!(provider_resaved["credential_state"]["extra"], "configured");
+
+    // 2) Harness settings + executor discovery with zero workspaces open.
+    let harness_initial = client
+        .success(None, "workbench.harness.settings.get", json!({}))
+        .await;
+    assert_eq!(harness_initial["source"], "config");
+    assert_eq!(harness_initial["file"], "harness-settings.json");
+    assert_eq!(harness_initial["revision"], 0);
+    assert_eq!(harness_initial["reminders_managed"], true);
+    assert_eq!(
+        harness_initial["read_only"]["data_dir"],
+        json!(fixture.state)
+    );
+    assert_eq!(harness_initial["read_only"]["workspace_dir"], "");
+    assert_eq!(harness_initial["read_only"]["max_clients"], 2);
+    assert_eq!(harness_initial["read_only"]["ingress"]["name"], "webui");
+    assert_eq!(harness_initial["restart_required"], json!([]));
+
+    let executors = client
+        .success(None, "workbench.tool.executors.discover", json!({}))
+        .await;
+    assert!(executors["executors"].is_array(), "{executors}");
+
+    let mut editable = harness_initial["effective"].clone();
+    editable["runtime"]["max_steps"] = json!(33);
+    editable["prompts"]["global"] = json!("Zero workspace prompt");
+    let harness_saved = client
+        .success(
+            None,
+            "workbench.harness.settings.save",
+            json!({
+                "settings": editable,
+                "expected_revision": harness_initial["revision"]
+            }),
+        )
+        .await;
+    assert_eq!(harness_saved["saved"], true);
+    assert_eq!(harness_saved["source"], "settings");
+    assert_eq!(harness_saved["revision"], 1);
+    assert_eq!(harness_saved["effective"]["runtime"]["max_steps"], 33);
+    assert_eq!(harness_saved["restart_required"], json!([]));
+    assert!(
+        fixture
+            .state
+            .join(progressive_agent::harness_settings::SETTINGS_FILE)
+            .is_file()
+    );
+
+    let mut tools_changed = editable.clone();
+    tools_changed["tools"]["timeout_ms"] = json!(45_000);
+    let harness_tools = client
+        .success(
+            None,
+            "workbench.harness.settings.save",
+            json!({
+                "settings": tools_changed,
+                "expected_revision": harness_saved["revision"]
+            }),
+        )
+        .await;
+    assert_eq!(harness_tools["revision"], 2);
+    assert_eq!(harness_tools["restart_required"], json!(["tools"]));
+    assert!(
+        harness_tools["warnings"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("tools_restart_pending"))
+    );
+
+    let harness_reset = client
+        .success(
+            None,
+            "workbench.harness.settings.reset",
+            json!({"expected_revision": harness_tools["revision"]}),
+        )
+        .await;
+    assert_eq!(harness_reset["source"], "config");
+    assert_eq!(harness_reset["revision"], 0);
+    assert_eq!(harness_reset["restart_required"], json!([]));
+
+    // 3) Ingress settings with zero workspaces open.
+    let ingress_initial = client
+        .success(None, "workbench.ingress.settings.get", json!({}))
+        .await;
+    assert_eq!(ingress_initial["source"], "config");
+    assert_eq!(ingress_initial["revision"], 0);
+    assert_eq!(ingress_initial["restart_required"], true);
+    assert_eq!(ingress_initial["current"]["name"], "webui");
+    assert_eq!(ingress_initial["current"]["source"], "config");
+
+    let mut next_ingress = ingress_initial["effective"].clone();
+    next_ingress["startup_timeout_ms"] = json!(12_345);
+    let ingress_saved = client
+        .success(
+            None,
+            "workbench.ingress.settings.save",
+            json!({
+                "ingress": next_ingress,
+                "expected_revision": ingress_initial["revision_token"]
+            }),
+        )
+        .await;
+    assert_eq!(ingress_saved["source"], "settings");
+    assert_eq!(ingress_saved["revision"], 1);
+    assert_eq!(ingress_saved["effective"]["startup_timeout_ms"], 12_345);
+    assert_eq!(ingress_saved["restart_required"], true);
+    assert!(
+        fixture
+            .state
+            .join(progressive_agent::ingress_settings::SETTINGS_FILE)
+            .is_file()
+    );
+
+    // Still zero workspaces opened!
+    assert_eq!(
+        client.success(None, "workbench.list", json!({})).await["workspaces"],
+        json!([])
+    );
+    drop(client);
+    native.close().await;
+
+    // Restart in explicit `[workspaces]` mode: managed provider key & ingress overlay survive!
+    let restarted = fixture.start().await;
+    let mut client = Client::connect(&restarted).await;
+    let provider_after = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    assert_eq!(provider_after["source"], "settings");
+    assert_eq!(provider_after["credential_state"]["extra"], "configured");
+
+    let ingress_after = client
+        .success(None, "workbench.ingress.settings.get", json!({}))
+        .await;
+    assert_eq!(ingress_after["source"], "settings");
+    assert_eq!(ingress_after["revision"], 1);
+    assert_eq!(ingress_after["effective"]["startup_timeout_ms"], 12_345);
+    assert_eq!(ingress_after["current"]["source"], "settings");
+
+    let ingress_reset = client
+        .success(
+            None,
+            "workbench.ingress.settings.reset",
+            json!({"expected_revision": ingress_after["revision_token"]}),
+        )
+        .await;
+    assert_eq!(ingress_reset["source"], "config");
+    assert_eq!(ingress_reset["revision"], 0);
+    assert!(
+        !fixture
+            .state
+            .join(progressive_agent::ingress_settings::SETTINGS_FILE)
+            .exists()
+    );
+
+    drop(client);
+    restarted.close().await;
+    server.abort();
+}
+
+#[derive(Default)]
+struct HotReloadModel {
+    requests: Mutex<Vec<Value>>,
+}
+
+async fn hot_reload_chat(
+    State(model): State<Arc<HotReloadModel>>,
+    Json(body): Json<Value>,
+) -> ([(header::HeaderName, &'static str); 1], String) {
+    model.requests.lock().unwrap().push(body);
+    chat_reply(
+        json!({"role": "assistant", "content": "hot-reload-ack"}),
+        "stop",
+    )
+}
+
+async fn run_one_turn(
+    client: &mut Client,
+    scope: &Value,
+    session: &Value,
+    round: usize,
+    text: &str,
+) {
+    client
+        .success(
+            Some(scope),
+            "session.submit",
+            json!({"session_id": session, "operation_id": Uuid::new_v4(), "text": text}),
+        )
+        .await;
+    timeout(DEADLINE, async {
+        loop {
+            let state = client
+                .success(Some(scope), "session.state", json!({"session_id": session}))
+                .await;
+            if let Some(run) = state["runs"].as_array().unwrap().get(round - 1)
+                && matches!(run["status"].as_str(), Some("completed" | "failed"))
+            {
+                assert_eq!(run["status"], "completed", "{state}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn host_and_scoped_settings_saves_hot_reload_into_already_running_sibling_worker() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let model = Arc::new(HotReloadModel::default());
+    let router = Router::new()
+        .route("/chat/completions", post(hot_reload_chat))
+        .with_state(model.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let fixture = Fixture::new(&url);
+    let native = fixture.start().await;
+    let mut client = Client::connect(&native).await;
+
+    // Open BOTH Workspace A and Workspace B so both worker processes are already running.
+    let a = client
+        .success(None, "workbench.add", json!({"directory": fixture.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let b = client
+        .success(None, "workbench.add", json!({"directory": fixture.b}))
+        .await["workspace"]["id"]
+        .clone();
+    let session_b = create_session(&mut client, &b, Uuid::new_v4()).await;
+
+    // Scoped harness.settings.get reports the active workspace_dir while using host_settings_dir.
+    let harness_a = client
+        .success(Some(&a), "harness.settings.get", json!({}))
+        .await;
+    let harness_b = client
+        .success(Some(&b), "harness.settings.get", json!({}))
+        .await;
+    assert_eq!(harness_a["read_only"]["data_dir"], json!(fixture.state));
+    assert_eq!(harness_a["read_only"]["workspace_dir"], json!(fixture.a));
+    assert_eq!(harness_b["read_only"]["data_dir"], json!(fixture.state));
+    assert_eq!(harness_b["read_only"]["workspace_dir"], json!(fixture.b));
+
+    // Scoped workbench.* and ingress.settings.* stay blocked on workers.
+    for blocked_method in ["workbench.worker.reload_settings", "ingress.settings.get"] {
+        let denied = client.call(Some(&a), blocked_method, json!({})).await;
+        assert_eq!(
+            denied["error"]["code"], -32600,
+            "{blocked_method}: {denied}"
+        );
+    }
+
+    // 1) Save provider catalog on Host -> already-running Worker B hot-reloads immediately!
+    let provider_get = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    let mut catalog = provider_get["catalog"].clone();
+    catalog["providers"]["local"]["models"]["hot_v2"] = json!({
+        "wire_model": "loopback-hot-v2",
+        "enabled": true,
+        "context_window": 131072,
+        "max_output_tokens": 4096
+    });
+    catalog["default"] = json!({"provider_id": "local", "model_id": "hot_v2"});
+    let saved_v2 = client
+        .success(
+            None,
+            "workbench.provider.settings.save",
+            json!({
+                "catalog": catalog,
+                "expected_revision": provider_get["revision"]
+            }),
+        )
+        .await;
+
+    // Query Worker B DIRECTLY (`provider.catalog` is not intercepted by Host!).
+    let b_catalog = client
+        .success(Some(&b), "provider.catalog", json!({}))
+        .await;
+    assert_eq!(
+        b_catalog["default"],
+        json!({"provider_id": "local", "model_id": "hot_v2"}),
+        "{b_catalog}"
+    );
+    assert_eq!(
+        b_catalog["providers"]["local"]["models"]["hot_v2"]["wire_model"], "loopback-hot-v2",
+        "{b_catalog}"
+    );
+
+    // 2) Save harness settings on Host -> already-running Worker B hot-reloads runtime & prompt!
+    let mut editable = harness_a["effective"].clone();
+    editable["runtime"]["max_steps"] = json!(42);
+    editable["prompts"]["global"] = json!("HOST_HOT_PROMPT_V1");
+    let saved_harness_v1 = client
+        .success(
+            None,
+            "workbench.harness.settings.save",
+            json!({
+                "settings": editable,
+                "expected_revision": harness_a["revision"]
+            }),
+        )
+        .await;
+    let config_b = client
+        .success(
+            Some(&b),
+            "session.configuration",
+            json!({"session_id": session_b}),
+        )
+        .await;
+    assert_eq!(config_b["settings"]["max_steps"], 42, "{config_b}");
+
+    // Run a real turn in Workspace B (new session picks up hot-reloaded default model & prompt!).
+    let session_b_v2 = create_session(&mut client, &b, Uuid::new_v4()).await;
+    run_one_turn(&mut client, &b, &session_b_v2, 1, "check host hot reload").await;
+    {
+        let requests = model.requests.lock().unwrap();
+        let req = requests.last().unwrap();
+        assert_eq!(req["model"], "loopback-hot-v2", "{req}");
+        let system = req["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("HOST_HOT_PROMPT_V1"), "{system}");
+    }
+
+    // 3) Save provider & harness settings via SCOPED Workspace A -> already-running Worker B hot-reloads!
+    catalog["providers"]["local"]["models"]["hot_v3"] = json!({
+        "wire_model": "loopback-hot-v3",
+        "enabled": true,
+        "context_window": 131072,
+        "max_output_tokens": 4096
+    });
+    catalog["default"] = json!({"provider_id": "local", "model_id": "hot_v3"});
+    let saved_v3 = client
+        .success(
+            Some(&a),
+            "provider.settings.save",
+            json!({
+                "catalog": catalog,
+                "expected_revision": saved_v2["revision"]
+            }),
+        )
+        .await;
+    let b_catalog_v3 = client
+        .success(Some(&b), "provider.catalog", json!({}))
+        .await;
+    assert_eq!(
+        b_catalog_v3["default"],
+        json!({"provider_id": "local", "model_id": "hot_v3"}),
+        "{b_catalog_v3}"
+    );
+
+    editable["runtime"]["max_steps"] = json!(77);
+    editable["prompts"]["global"] = json!("SCOPED_A_HOT_PROMPT_V2");
+    let saved_harness_v2 = client
+        .success(
+            Some(&a),
+            "harness.settings.save",
+            json!({
+                "settings": editable,
+                "expected_revision": saved_harness_v1["revision"]
+            }),
+        )
+        .await;
+    let config_b_v2 = client
+        .success(
+            Some(&b),
+            "session.configuration",
+            json!({"session_id": session_b}),
+        )
+        .await;
+    assert_eq!(config_b_v2["settings"]["max_steps"], 77, "{config_b_v2}");
+
+    let session_b_v3 = create_session(&mut client, &b, Uuid::new_v4()).await;
+    run_one_turn(
+        &mut client,
+        &b,
+        &session_b_v3,
+        1,
+        "check scoped A hot reload",
+    )
+    .await;
+    {
+        let requests = model.requests.lock().unwrap();
+        let req = requests.last().unwrap();
+        assert_eq!(req["model"], "loopback-hot-v3", "{req}");
+        let system = req["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("SCOPED_A_HOT_PROMPT_V2"), "{system}");
+    }
+
+    // No settings files were ever written into per-worker directories!
+    for id in [&a, &b] {
+        let worker_dir = fixture.state.join("workers").join(id.as_str().unwrap());
+        assert!(!worker_dir.join(SETTINGS_FILE).exists());
+        assert!(
+            !worker_dir
+                .join(progressive_agent::harness_settings::SETTINGS_FILE)
+                .exists()
+        );
+    }
+
+    // 4) Reset on Host hot-reloads baseline back into already-running Worker B!
+    client
+        .success(
+            None,
+            "workbench.provider.settings.reset",
+            json!({"expected_revision": saved_v3["revision"]}),
+        )
+        .await;
+    let b_catalog_reset = client
+        .success(Some(&b), "provider.catalog", json!({}))
+        .await;
+    assert_eq!(
+        b_catalog_reset["default"],
+        json!({"provider_id": "local", "model_id": "test"}),
+        "{b_catalog_reset}"
+    );
+
+    client
+        .success(
+            None,
+            "workbench.harness.settings.reset",
+            json!({"expected_revision": saved_harness_v2["revision"]}),
+        )
+        .await;
+    let config_b_reset = client
+        .success(
+            Some(&b),
+            "session.configuration",
+            json!({"session_id": session_b}),
+        )
+        .await;
+    assert_eq!(
+        config_b_reset["settings"]["max_steps"], 0,
+        "{config_b_reset}"
+    );
+
+    drop(client);
+    native.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn explicit_shared_root_rejects_non_managed_state_credentials_while_allowing_managed_keys_across_restart()
+ {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    let native = fixture.start().await;
+    let mut client = Client::connect(&native).await;
+
+    // Seed sibling host-state files inside `<state>` (shared root in explicit `[workspaces]` mode).
+    let ingress_token = fixture.state.join("ingress-token");
+    let ingress_settings = fixture.state.join("ingress-settings.json");
+    let custom_key = fixture.state.join("custom.key");
+    for path in [&ingress_token, &ingress_settings, &custom_key] {
+        fs::write(path, "synthetic-host-secret\n").unwrap();
+        mode(path, 0o600);
+    }
+    let managed_dir = fixture
+        .state
+        .join(progressive_agent::provider_settings::MANAGED_KEY_DIR);
+    fs::create_dir_all(&managed_dir).unwrap();
+    mode(&managed_dir, 0o700);
+    let escaped_symlink = managed_dir.join("escape.key");
+    symlink(&ingress_token, &escaped_symlink).unwrap();
+
+    let initial = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    let base_revision = initial["revision"].clone();
+
+    // Every path inside `<state>` that is not strictly inside `<state>/provider-keys/`
+    // (including `<state>/provider-keys` itself and symlinks escaping it) MUST be rejected.
+    for forbidden in [
+        ingress_token.clone(),
+        ingress_settings.clone(),
+        custom_key.clone(),
+        managed_dir.clone(),
+        escaped_symlink.clone(),
+        fixture.state.clone(),
+        fixture.state.join("workers/nonexistent.key"),
+    ] {
+        let mut catalog = initial["catalog"].clone();
+        catalog["providers"]["local"]["api_key_file"] = json!(forbidden);
+        let denied = client
+            .call(
+                None,
+                "workbench.provider.settings.save",
+                json!({
+                    "catalog": catalog,
+                    "expected_revision": base_revision
+                }),
+            )
+            .await;
+        assert_eq!(
+            denied["error"]["code"],
+            -32602,
+            "expected INVALID_PARAMS for {}: {denied}",
+            forbidden.display()
+        );
+        assert_eq!(
+            denied["error"]["data"]["code"],
+            "credential_reference_overlaps_workbench_state",
+            "expected overlap code for {}: {denied}",
+            forbidden.display()
+        );
+    }
+    fs::remove_file(&escaped_symlink).unwrap();
+
+    // Direct managed credentials under `<state>/provider-keys/*` are still allowed.
+    let mut catalog = initial["catalog"].clone();
+    catalog["providers"]["extra"] = json!({
+        "name": "Extra Managed",
+        "enabled": true,
+        "profile": "open_ai",
+        "base_url": "http://127.0.0.1:9",
+        "models": {
+            "m1": {
+                "wire_model": "extra-m1",
+                "enabled": true,
+                "context_window": 131072,
+                "max_output_tokens": 4096
+            }
+        }
+    });
+    let saved = client
+        .success(
+            None,
+            "workbench.provider.settings.save",
+            json!({
+                "catalog": catalog,
+                "expected_revision": base_revision,
+                "credentials": {"extra": "synthetic-shared-root-key"}
+            }),
+        )
+        .await;
+    assert_eq!(saved["credential_state"]["extra"], "configured");
+    let after_save = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    let managed_key = PathBuf::from(
+        after_save["catalog"]["providers"]["extra"]["api_key_file"]
+            .as_str()
+            .unwrap(),
+    );
+    assert!(
+        managed_key != managed_dir && managed_key.starts_with(&managed_dir),
+        "managed key must be strictly inside provider-keys: {}",
+        managed_key.display()
+    );
+
+    drop(client);
+    native.close().await;
+
+    // Mirror startup exemption: `<state>/provider-keys/*` succeeds on restart, while
+    // `<state>/provider-keys`, `<state>/ingress-token`, and `<state>/custom.key` fail startup.
+    for rejected_startup_path in [&managed_dir, &ingress_token, &custom_key] {
+        let mut bad_options = fixture.options();
+        bad_options
+            .provider_credential_paths
+            .push(rejected_startup_path.clone());
+        let (tx, _rx) = oneshot::channel();
+        let err = workspaces::run(bad_options, CancellationToken::new(), tx)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("overlaps protected paths"),
+            "expected startup overlap rejection for {}: {err}",
+            rejected_startup_path.display()
+        );
+    }
+
+    let mut restart_options = fixture.options();
+    restart_options.provider_credential_paths.push(managed_key);
+    let restarted = Fixture::start_options(restart_options).await;
+    let mut client = Client::connect(&restarted).await;
+    let loaded = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    assert_eq!(loaded["source"], "settings");
+    assert_eq!(loaded["credential_state"]["extra"], "configured");
+
+    drop(client);
+    restarted.close().await;
+}
+
+#[tokio::test]
+async fn scoped_host_intercepted_rejects_malformed_result_and_error_envelopes_without_reaching_worker()
+ {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    let native = fixture.start().await;
+    let mut client = Client::connect(&native).await;
+
+    let a = client
+        .success(None, "workbench.add", json!({"directory": fixture.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let initial = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    let mut modified = initial["catalog"].clone();
+    modified["providers"]["local"]["models"]["bypass"] = json!({
+        "wire_model": "bypass-wire",
+        "enabled": true,
+        "context_window": 131072,
+        "max_output_tokens": 4096
+    });
+    modified["default"] = json!({"provider_id": "local", "model_id": "bypass"});
+
+    for (extra_key, method, params) in [
+        (
+            "result",
+            "provider.settings.save",
+            json!({"catalog": modified, "expected_revision": initial["revision"]}),
+        ),
+        (
+            "error",
+            "provider.settings.save",
+            json!({"catalog": modified, "expected_revision": initial["revision"]}),
+        ),
+        ("result", "harness.settings.get", json!({})),
+    ] {
+        let mut forged = wire::request("forged-1", method, params);
+        forged
+            .as_object_mut()
+            .unwrap()
+            .insert(extra_key.to_owned(), Value::Null);
+        let frame = client
+            .envelope(
+                "workbench.request",
+                json!({"workspace_id": a, "request": forged}),
+            )
+            .await;
+        assert!(frame.get("error").is_none(), "{frame}");
+        assert_eq!(
+            frame["result"]["error"]["code"], -32600,
+            "malformed {method} with {extra_key} must be rejected by Host: {frame}"
+        );
+    }
+
+    // Confirm neither the worker nor the host applied the forged catalog save.
+    let worker_catalog = client
+        .success(Some(&a), "provider.catalog", json!({}))
+        .await;
+    assert_eq!(
+        worker_catalog["default"],
+        json!({"provider_id": "local", "model_id": "test"}),
+        "{worker_catalog}"
+    );
+    let host_after = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    assert_eq!(host_after["revision"], initial["revision"]);
+    assert_eq!(host_after["source"], "config");
+
+    drop(client);
+    native.close().await;
+}
+
+#[tokio::test]
+async fn scoped_mixed_batch_rejects_nested_arrays_and_pdf_preview_bypasses() {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    let native = fixture.start().await;
+    let mut client = Client::connect(&native).await;
+
+    let a = client
+        .success(None, "workbench.add", json!({"directory": fixture.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let initial = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    let mut modified = initial["catalog"].clone();
+    modified["providers"]["local"]["models"]["nested_bypass"] = json!({
+        "wire_model": "nested-bypass-wire",
+        "enabled": true,
+        "context_window": 131072,
+        "max_output_tokens": 4096
+    });
+    modified["default"] = json!({"provider_id": "local", "model_id": "nested_bypass"});
+
+    // 1) Nested array + primitive inside a mixed scoped batch must NEVER reach the worker.
+    let nested_batch = json!([
+        wire::request("ok-1", "provider.settings.get", json!({})),
+        [
+            wire::request(
+                "nested-save",
+                "provider.settings.save",
+                json!({"catalog": modified})
+            ),
+            wire::request("nested-ingress", "ingress.settings.get", json!({}))
+        ],
+        42
+    ]);
+    let frame = client
+        .envelope(
+            "workbench.request",
+            json!({"workspace_id": a, "request": nested_batch}),
+        )
+        .await;
+    assert!(frame.get("error").is_none(), "{frame}");
+    let replies = frame["result"].as_array().expect("batch reply array");
+    assert_eq!(replies.len(), 3, "{frame}");
+    assert_eq!(replies[0]["id"], "ok-1");
+    assert!(replies[0].get("result").is_some(), "{replies:?}");
+    for idx in [1, 2] {
+        assert_eq!(replies[idx]["id"], Value::Null, "{replies:?}");
+        assert_eq!(replies[idx]["error"]["code"], -32600, "{replies:?}");
+        assert_eq!(
+            replies[idx]["error"]["message"], "request must be an object",
+            "{replies:?}"
+        );
+    }
+
+    // Confirm nested provider.settings.save never reached Worker A or Host.
+    let worker_catalog = client
+        .success(Some(&a), "provider.catalog", json!({}))
+        .await;
+    assert_eq!(
+        worker_catalog["default"],
+        json!({"provider_id": "local", "model_id": "test"}),
+        "{worker_catalog}"
+    );
+    let host_after = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    assert_eq!(host_after["revision"], initial["revision"]);
+
+    // 2) Mixed scoped batch containing any PDF preview RPC is rejected whole-batch.
+    for preview_method in [
+        "session.artifact.preview",
+        "session.artifact.office_preview",
+        "session.input.documents.preview",
+        "session.artifact.preview.cancel",
+    ] {
+        let preview_batch = json!([
+            wire::request("ok-1", "provider.settings.get", json!({})),
+            wire::request("pdf-1", preview_method, json!({}))
+        ]);
+        let denied = client
+            .envelope(
+                "workbench.request",
+                json!({"workspace_id": a, "request": preview_batch}),
+            )
+            .await;
+        assert!(denied.get("error").is_none(), "{denied}");
+        assert_eq!(
+            denied["result"]["error"]["code"], -32602,
+            "{preview_method}: {denied}"
+        );
+        assert_eq!(
+            denied["result"]["error"]["message"], "PDF preview RPCs require a single request",
+            "{preview_method}: {denied}"
+        );
+    }
+
+    drop(client);
+    native.close().await;
+}
+
+#[tokio::test]
+async fn failed_worker_reload_disconnects_fail_closed_and_skips_managed_key_pruning() {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    let native = fixture.start().await;
+    let mut client = Client::connect(&native).await;
+
+    let a = client
+        .success(None, "workbench.add", json!({"directory": fixture.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let b = client
+        .success(None, "workbench.add", json!({"directory": fixture.b}))
+        .await["workspace"]["id"]
+        .clone();
+
+    // Save initial managed key K1.
+    let initial = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    let mut catalog = initial["catalog"].clone();
+    catalog["providers"]["extra"] = json!({
+        "name": "Extra Managed",
+        "enabled": true,
+        "profile": "open_ai",
+        "base_url": "http://127.0.0.1:9",
+        "models": {
+            "m1": {
+                "wire_model": "extra-v1",
+                "enabled": true,
+                "context_window": 131072,
+                "max_output_tokens": 4096
+            }
+        }
+    });
+    let saved_k1 = client
+        .success(
+            None,
+            "workbench.provider.settings.save",
+            json!({
+                "catalog": catalog,
+                "expected_revision": initial["revision"],
+                "credentials": {"extra": "synthetic-key-v1"}
+            }),
+        )
+        .await;
+    assert_eq!(saved_k1["warnings"], json!([]), "{saved_k1}");
+    let after_k1 = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    let k1_path = PathBuf::from(
+        after_k1["catalog"]["providers"]["extra"]["api_key_file"]
+            .as_str()
+            .unwrap(),
+    );
+    assert!(k1_path.is_file(), "K1 should exist: {}", k1_path.display());
+
+    // Cause Worker B's `workbench.worker.reload_settings` -> `binding.recheck()` to fail
+    // deterministically by temporarily loosening Worker B's private directory permissions.
+    let worker_b_dir = fixture.state.join("workers").join(b.as_str().unwrap());
+    mode(&worker_b_dir, 0o755);
+
+    // Rotate to K2 on Host: Worker A reloads, Worker B fails reload -> disconnected fail-closed,
+    // K1 is NOT pruned yet, and receipt["warnings"] includes "provider_key_cleanup_pending".
+    catalog["providers"]["extra"]["models"]["m1"]["wire_model"] = json!("extra-v2");
+    let saved_k2 = client
+        .success(
+            None,
+            "workbench.provider.settings.save",
+            json!({
+                "catalog": catalog,
+                "expected_revision": saved_k1["revision"],
+                "credentials": {"extra": "synthetic-key-v2"}
+            }),
+        )
+        .await;
+    assert!(
+        saved_k2["warnings"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("provider_key_cleanup_pending")),
+        "expected cleanup pending warning on partial reload: {saved_k2}"
+    );
+    assert!(
+        k1_path.is_file(),
+        "K1 must remain on disk when a live worker failed reload"
+    );
+
+    // Worker B MUST be disconnected fail-closed rather than serving stale config.
+    let stale_b = client.call(Some(&b), "provider.catalog", json!({})).await;
+    assert_eq!(
+        stale_b["error"]["code"],
+        wire::NOT_READY,
+        "Worker B must be disconnected fail-closed: {stale_b}"
+    );
+    // Worker A remains healthy and already has the rotated v2 catalog.
+    let a_catalog = client
+        .success(Some(&a), "provider.catalog", json!({}))
+        .await;
+    assert_eq!(
+        a_catalog["providers"]["extra"]["models"]["m1"]["wire_model"],
+        "extra-v2"
+    );
+
+    // Restore Worker B directory permissions and cold-reopen Worker B from latest disk config.
+    mode(&worker_b_dir, 0o700);
+    client
+        .success(None, "workbench.open", json!({"workspace_id": b}))
+        .await;
+    let b_catalog = client
+        .success(Some(&b), "provider.catalog", json!({}))
+        .await;
+    assert_eq!(
+        b_catalog["providers"]["extra"]["models"]["m1"]["wire_model"],
+        "extra-v2"
+    );
+
+    // Next save reloads ALL live workers cleanly -> warnings empty and stale K1 is pruned!
+    catalog["providers"]["extra"]["models"]["m1"]["wire_model"] = json!("extra-v3");
+    let saved_k3 = client
+        .success(
+            None,
+            "workbench.provider.settings.save",
+            json!({
+                "catalog": catalog,
+                "expected_revision": saved_k2["revision"],
+                "credentials": {"extra": "synthetic-key-v3"}
+            }),
+        )
+        .await;
+    assert_eq!(saved_k3["warnings"], json!([]), "{saved_k3}");
+    assert!(
+        !k1_path.exists(),
+        "stale K1 should be pruned once all live workers reload cleanly"
+    );
+
+    drop(client);
+    native.close().await;
+}
+
+#[tokio::test]
+async fn host_provider_models_discover_cancels_promptly_on_client_disconnect() {
+    struct DropNotify(Option<oneshot::Sender<()>>);
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+    let dropped_tx = Arc::new(Mutex::new(Some(dropped_tx)));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let entered_handler = entered.clone();
+    let dropped_handler = dropped_tx.clone();
+    let mock = Router::new().route(
+        "/models",
+        get(move || {
+            let entered = entered_handler.clone();
+            let dropped_tx = dropped_handler.clone();
+            async move {
+                let _guard = DropNotify(dropped_tx.lock().unwrap().take());
+                entered.notify_one();
+                std::future::pending::<()>().await;
+                Json(json!({"object": "list", "data": []}))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let fixture = Fixture::new(&url);
+    let native = fixture.start().await;
+    let mut client = Client::connect(&native).await;
+
+    // Issue discovery request without waiting for response.
+    let frame = wire::request(
+        1,
+        "workbench.request",
+        json!({
+            "request": wire::request(
+                "disc-1",
+                "workbench.provider.models.discover",
+                json!({"provider_id": "local"})
+            )
+        }),
+    );
+    client.input.send(frame.to_string()).await.unwrap();
+    timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("mock /models handler should receive request");
+
+    // Closing the client connection must cancel discovery immediately (not wait 155s).
+    drop(client);
+    timeout(Duration::from_secs(5), dropped_rx)
+        .await
+        .expect("discovery request should cancel promptly on client disconnect")
+        .unwrap();
+
+    native.close().await;
+    server.abort();
+}

@@ -1,0 +1,23 @@
+target/
+tmp/
+.progressive-agent/
+/config/local.toml
+/config/*.local.toml
+
+# Generated dependency license inventory (legacy source-tree location)
+/third_party/licenses/
+/third-party-licenses*.tar.gz
+
+# Python helper bytecode and local development environments
+__pycache__/
+*.py[cod]
+.venv/
+
+# Retained release directories and archives
+/release-v*-progressive_agent/
+/release-v*-progressive_agent-debug/
+/release-v*-progressive_agent-*.tar.gz
+
+# Remote editor temporary snapshots
+*.dsh-remote-edit-*.tmp
+reference/

@@ -1,0 +1,190 @@
+//! Managed stdio transport for the preset Python DeepSeek plugin.
+//! Core retains protocol validation, credentials, deadlines and all tool policy.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use base64::Engine;
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio::time::Instant;
+use tokio_util::codec::{FramedRead, LinesCodec};
+use tokio_util::sync::CancellationToken;
+
+use super::chat::{ProviderError, fail, http_error};
+
+const MAX_FRAME: usize = 24 * 1024 * 1024;
+const MAX_OUTPUT: usize = 32 * 1024 * 1024;
+
+fn locate(directory: &Path) -> Option<PathBuf> {
+    let packaged = directory.join("plugins/python-deepseek/run.py");
+    if packaged.is_file() {
+        return Some(packaged);
+    }
+    directory.ancestors().take(5).find_map(|root| {
+        let script = root.join("plugins/python-deepseek/run.py");
+        (root.join("Cargo.toml").is_file() && script.is_file()).then_some(script)
+    })
+}
+
+pub(super) async fn call<F>(
+    method: &str,
+    params: Value,
+    idle: Duration,
+    deadline: Instant,
+    cancel: CancellationToken,
+    admission: super::chat::Admission<'_>,
+    mut on_chunk: F,
+) -> Result<Value, ProviderError>
+where
+    F: FnMut(&[u8]) -> Result<bool, ProviderError>,
+{
+    if cancel.is_cancelled() {
+        return Err(fail("cancelled", "cancelled"));
+    }
+    let executable =
+        std::env::current_exe().map_err(|_| fail("configuration", "plugin_location"))?;
+    let script = executable
+        .parent()
+        .and_then(locate)
+        .ok_or_else(|| fail("configuration", "preset_plugin_missing"))?;
+    let request =
+        serde_json::to_vec(&json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}))
+            .map_err(|_| fail("configuration", "plugin_request_encoding"))?;
+    if request.len() >= MAX_FRAME {
+        return Err(fail("configuration", "plugin_request_too_large"));
+    }
+    let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
+    command
+        .args(["-I", "-u"])
+        .arg(&script)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    // Keep executable lookup and Windows runtime initialization only. No keys,
+    // proxy variables, Python hooks or workspace environment reach the plugin.
+    for name in ["PATH", "SystemRoot"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|_| fail("configuration", "preset_plugin_unavailable"))?;
+    let operation = async {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| fail("transport", "plugin_stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| fail("transport", "plugin_stdout"))?;
+        let mut lines = FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_FRAME));
+        stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n").await
+            .map_err(|_| fail("transport", "plugin_write"))?;
+        let hello = next_frame(&mut lines, idle).await?;
+        if hello["jsonrpc"] != "2.0"
+            || hello["id"] != 1
+            || hello["result"]["protocol_version"] != 1
+            || hello["result"]["name"] != "deepseek"
+            || !hello["result"]["capabilities"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|v| v == method))
+        {
+            return Err(fail("protocol", "plugin_handshake"));
+        }
+        // No request body or credential has crossed the pipe before this gate.
+        super::chat::admit(admission)?;
+        stdin
+            .write_all(&request)
+            .await
+            .map_err(|_| fail("transport", "plugin_write"))?;
+        stdin
+            .write_all(b"\n")
+            .await
+            .map_err(|_| fail("transport", "plugin_write"))?;
+        drop(stdin);
+        let mut total = 0usize;
+        loop {
+            let frame = next_frame(&mut lines, idle).await?;
+            total = total.saturating_add(frame.to_string().len());
+            if total > MAX_OUTPUT {
+                return Err(fail("protocol", "plugin_output_too_large"));
+            }
+            if frame["jsonrpc"] != "2.0" {
+                return Err(fail("protocol", "plugin_frame"));
+            }
+            if frame["method"] == "provider.stream"
+                && method == "provider.complete"
+                && frame["params"]["request_id"] == 2
+                && frame.get("id").is_none()
+            {
+                let data = frame["params"]["data"]
+                    .as_str()
+                    .ok_or_else(|| fail("protocol", "plugin_stream"))?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|_| fail("protocol", "plugin_stream"))?;
+                if on_chunk(&bytes)? {
+                    return Ok(json!({"stream_end":true}));
+                }
+            } else if frame["id"] == 2 && frame.get("method").is_none() {
+                if let Some(error) = frame.get("error") {
+                    return Err(plugin_error(error));
+                }
+                return frame
+                    .get("result")
+                    .cloned()
+                    .ok_or_else(|| fail("protocol", "plugin_result"));
+            } else {
+                return Err(fail("protocol", "plugin_frame"));
+            }
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(fail("cancelled", "cancelled")),
+        _ = tokio::time::sleep_until(deadline) => Err(fail("timeout", "total_deadline")),
+        result = operation => result,
+    };
+    // The complete stream is authoritative. The one-operation process is then
+    // reaped on success, error and cancellation, including a keep-alive HTTP peer.
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    result
+}
+
+async fn next_frame<R: tokio::io::AsyncRead + Unpin>(
+    lines: &mut FramedRead<R, LinesCodec>,
+    idle: Duration,
+) -> Result<Value, ProviderError> {
+    let line = tokio::time::timeout(idle, lines.next())
+        .await
+        .map_err(|_| fail("timeout", "plugin_idle"))?
+        .ok_or_else(|| fail("incomplete", "plugin_exited"))?
+        .map_err(|_| fail("protocol", "plugin_frame"))?;
+    serde_json::from_str(&line).map_err(|_| fail("protocol", "plugin_frame"))
+}
+
+fn plugin_error(error: &Value) -> ProviderError {
+    if let Some(status) = error["data"]["http_status"]
+        .as_u64()
+        .filter(|v| (100..=599).contains(v))
+    {
+        return http_error(status as u16);
+    }
+    match error["data"]["code"].as_str() {
+        Some("unsupported_proxy_scheme") => fail("unsupported", "preset_proxy_scheme"),
+        Some("timeout") => fail("timeout", "plugin_timeout"),
+        Some("transport") => fail("transport", "plugin_transport"),
+        Some("response_too_large") => fail("protocol", "response_too_large"),
+        Some("invalid_search_response") => fail("protocol", "invalid_search_response"),
+        _ => fail("protocol", "preset_plugin_failed"),
+    }
+}

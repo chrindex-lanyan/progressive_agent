@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "suite_id": "baseline-v1",
+  "model": {
+    "provider_id": "deep_seek",
+    "model_id": "deepseek-flash"
+  },
+  "tasks": [
+    {
+      "id": "single-file-fix",
+      "kind": "single_file_fix",
+      "prompt": "Fix the single-file defect in calc.py so add_one returns one more than its input. Change only calc.py. Keep the existing test file unchanged. The fixture will run the tests after your edit.",
+      "timeout_seconds": 90,
+      "max_steps": 12,
+      "max_tool_calls": 8,
+      "max_requests": 12,
+      "allowed_paths": [
+        "calc.py"
+      ],
+      "initial_files": {
+        "calc.py": "def add_one(value):\n    return value\n",
+        "test_calc.py": "import unittest\nfrom calc import add_one\n\n\nclass TestCalc(unittest.TestCase):\n    def test_adds_one(self):\n        self.assertEqual(add_one(3), 4)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+      },
+      "final_files": {
+        "calc.py": "def add_one(value):\n    return value + 1\n"
+      },
+      "write_order": [
+        "calc.py"
+      ],
+      "test_command": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q",
+        "test_calc.py"
+      ]
+    },
+    {
+      "id": "cross-file-edit",
+      "kind": "cross_file_edit",
+      "prompt": "Fix the greeting behavior across greeting.py and app.py. render('Ada') must return 'Hello, Ada!' and render('') must return 'Hello, stranger!'. Change only greeting.py and app.py; keep the existing test file unchanged. The fixture will run the tests after your edits.",
+      "timeout_seconds": 90,
+      "max_steps": 12,
+      "max_tool_calls": 8,
+      "max_requests": 12,
+      "allowed_paths": [
+        "greeting.py",
+        "app.py"
+      ],
+      "initial_files": {
+        "greeting.py": "def greeting(name):\n    return \"Hello, \" + name\n",
+        "app.py": "from greeting import greeting\n\n\ndef render(name):\n    return greeting(name)\n",
+        "test_app.py": "import unittest\nfrom app import render\n\n\nclass TestApp(unittest.TestCase):\n    def test_named(self):\n        self.assertEqual(render(\"Ada\"), \"Hello, Ada!\")\n\n    def test_empty(self):\n        self.assertEqual(render(\"\"), \"Hello, stranger!\")\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+      },
+      "final_files": {
+        "greeting.py": "def greeting(name):\n    return \"Hello, \" + (name.strip() or \"stranger\")\n",
+        "app.py": "from greeting import greeting\n\n\ndef render(name):\n    return greeting(name) + \"!\"\n"
+      },
+      "write_order": [
+        "greeting.py",
+        "app.py"
+      ],
+      "test_command": [
+        "python3",
+        "-m",
+        "unittest",
+        "-q",
+        "test_app.py"
+      ]
+    }
+  ]
+}

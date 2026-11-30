@@ -1,0 +1,525 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {Node,descendants} from './fake-dom.mjs';
+import {createRpc} from '../../static/rpc.mjs';
+import {createEvents} from '../../static/events.mjs';
+import {createState,workspaceWritable} from '../../static/state.mjs';
+import {createWorkbenchClient,createWorkbenchView,parseWorkspaceHash,resolveWorkbenchLink,workspaceHash,tabWorkspaceDrafts} from '../../static/workbench.mjs';
+
+const A='00000000-0000-4000-8000-000000000001', B=A.slice(0,-1)+'2', S=A.slice(0,-1)+'3';
+const row=(id,path='/host/project')=>({id,path,name:path.split('/').at(-1),status:'ready'});
+const defer=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
+
+test('version, cookie auth and workbench host portal are unscoped; worker requests snapshot the header',async()=>{
+  const seen=[],hold=defer();let workspace=null;
+  const rpc=createRpc(async(url,init)=>{
+    const body=init.body&&JSON.parse(init.body);
+    seen.push({url,headers:init.headers,body});
+    if(url==='/version')return {ok:true,json:async()=>({workbench:true})};
+    if(url!=='/rpc')return {ok:true,status:204,json:async()=>({ok:true})};
+    if(body.method==='session.list')await hold.promise;
+    return {ok:true,json:async()=>({jsonrpc:'2.0',id:body.id,result:{workspaces:[]}})};
+  },{workspace:()=>workspace});
+  assert.deepEqual(await rpc.version(),{workbench:true});
+  await rpc.login('fixture'); await rpc.logout();
+  assert.deepEqual(await createWorkbenchClient(rpc).list(),[]);
+  await assert.rejects(rpc.call('session.list'),/先打开工作区/);
+  assert.throws(()=>rpc.host('session.list'),/宿主接口/);
+  workspace=A; const old=rpc.call('session.list');workspace=B;await rpc.call('session.transcript',{});hold.resolve();await old;
+  await rpc.callAt(A,'session.get',{session_id:S});
+  assert.deepEqual(seen.map(x=>x.url),['/version','/api/login','/api/logout','/rpc','/rpc','/rpc','/rpc']);
+  assert.deepEqual(seen.map(x=>x.headers['X-PA-Workspace']),[undefined,undefined,undefined,undefined,A,B,A]);
+  assert.deepEqual(seen[3].body.params,{});
+});
+
+test('directory pages never use the active worker header and only explicit compatibility errors fall back',async()=>{
+  const cancelled={code:-32021,message:'workspace unavailable'}, auth={status:401};
+  const seen=[];let response={workspace:{...row(A),status:'stopped'},sessions:[{id:S,title:'summary'}],next_cursor:'second',has_more:true};
+  const rpc=createRpc(async (url,init)=>{
+    const body=JSON.parse(init.body);seen.push({url,headers:init.headers,body});
+    if(response.status===401)return new Response(JSON.stringify({error:{code:-32601,message:'Authentication required'}}),{status:401});
+    return {ok:true,json:async()=>({jsonrpc:'2.0',id:body.id,...response.code?{error:response}:{result:response}})};
+  },{workspace:()=>B});
+  const client=createWorkbenchClient(rpc);
+  assert.equal((await client.directorySessions(A,'archived','first')).sessions[0].title,'summary');
+  assert.equal(seen[0].headers['X-PA-Workspace'],undefined);
+  assert.equal(seen[0].body.method,'workbench.sessions.page');
+  assert.deepEqual(seen[0].body.params,{workspace_id:A,lifecycle:'archived',limit:50,cursor:'first'});
+  for(const error of [{code:-32601},{code:-32012,data:{reason:'session_catalog_requires_open'}}]){
+    response=error;assert.equal(await client.directorySessions(A,'active'),null);
+  }
+  response={workspace:row(B),sessions:[],next_cursor:null,has_more:false};
+  await assert.rejects(client.directorySessions(A,'active'),/无效的工作区/);
+  response=cancelled;await assert.rejects(client.directorySessions(A,'active'),error=>error.code===-32021);
+  response={code:-32012};await assert.rejects(client.directorySessions(A,'active'),error=>error.code===-32012);
+  response=auth;await assert.rejects(client.directorySessions(A,'active'),error=>error.status===401);
+  assert.ok(seen.every(call=>call.body.method==='workbench.sessions.page'));
+});
+
+test('empty managed context never connects a worker socket; rollover closes and rejects old frames',()=>{
+  const state=createState();state.authenticated=true;state.workbench=true;
+  const sockets=[],seen=[],activity=[];
+  class Socket{constructor(url){this.url=url;sockets.push(this);}close(){this.closed=true;}}
+  const events=createEvents({state,rpc:{call(){assert.fail('unexpected RPC');}},onConnection(){},onChange(){},onError(){},
+    onGrantRevoked:p=>seen.push(p.id),onRunActivity:()=>activity.push(state.workspaceId),WebSocketClass:Socket,
+    location:{protocol:'https:',host:'test.invalid'},clock:{setTimeout(){},clearTimeout(){},setInterval(){},clearInterval(){}}});
+  events.start();assert.deepEqual(sockets,[]);
+  state.workspaceId=A;events.reconnect();const first=sockets.at(-1);assert.equal(first.url,'wss://test.invalid/ws?workspace_id='+A);
+  state.workspaceId=B;events.reconnect();const second=sockets.at(-1);assert.equal(second.url,'wss://test.invalid/ws?workspace_id='+B);assert.equal(first.closed,true);
+  const frame=id=>({data:JSON.stringify({method:'grant.revoked',params:{id}})});
+  first.onmessage(frame(A));second.onmessage(frame(B));assert.deepEqual(seen,[B]);
+  const run=(method,type)=>({data:JSON.stringify({method,params:{session_id:S,event:{type}}})});
+  first.onmessage(run('session.event','run.started'));
+  second.onmessage(run('session.event','run.started'));
+  second.onmessage(run('session.event','model.response'));
+  second.onmessage(run('session.state'));
+  second.onmessage(run('session.event','run.finished'));
+  assert.deepEqual(activity,[B,B,B]);
+  events.stop();second.onmessage(frame(B));assert.deepEqual(seen,[B]);
+});
+
+test('scoped history links and tab-scoped draft persistence do not reuse session IDs across workspaces',()=>{
+  assert.equal(workspaceHash(A,S),'#workspace='+A+'&session='+S);
+  assert.deepEqual(parseWorkspaceHash(workspaceHash(B,S)),{workspace:B,session:S});
+  assert.deepEqual(parseWorkspaceHash(workspaceHash(A)),{workspace:A,session:null});
+  for(const bad of ['#session='+S,'#workspace=bad','#workspace='+A+'&session=bad','#workspace='+A+'&session='+S+'&extra=1'])assert.equal(parseWorkspaceHash(bad),null);
+  const storage=()=>{const data=new Map();return {getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value),removeItem:key=>data.delete(key),data};};
+  const tab=storage(),otherTab=storage(),drafts=tabWorkspaceDrafts(tab);
+  drafts.save(A,{session:S,messages:new Map([[S,'仅 A 草稿']]),images:new Map([[S,'relative/path.png']]),title:'A draft title',
+    retries:new Map([[S,{hasUploads:false,operation:A,signature:'text operation'}],[B,{hasUploads:true,operation:S,signature:'SECRET UPLOAD ID'}]])});
+  drafts.save(B,{session:S,messages:new Map([[S,'仅 B 草稿']]),images:new Map(),title:''});
+  const reloaded=tabWorkspaceDrafts(tab);
+  assert.equal(reloaded.get(A).messages.get(S),'仅 A 草稿');assert.equal(reloaded.get(A).images.get(S),'relative/path.png');
+  assert.equal(reloaded.get(B).messages.get(S),'仅 B 草稿');assert.equal(reloaded.get(A).title,'A draft title');
+  assert.deepEqual(reloaded.get(A).retries.get(S),{operation:A,signature:'text operation',hasUploads:false});
+  assert.doesNotMatch([...tab.data.values()].join(''),/SECRET UPLOAD ID/);
+  assert.equal(tabWorkspaceDrafts(otherTab).get(A).session,null);
+  reloaded.clear();assert.equal(reloaded.get(A).messages.size,0);
+});
+
+test('old links resolve only to the explicit unique default workspace',()=>{
+  const legacy='#session='+S,scoped={workspace:B,session:S};
+  assert.equal(resolveWorkbenchLink(legacy,[row(A)]),null);
+  assert.deepEqual(resolveWorkbenchLink(legacy,[row(A),{...row(B),default:true}]),scoped);
+  assert.equal(resolveWorkbenchLink(legacy,[{...row(A),default:true},{...row(B),default:true}]),null);
+  assert.equal(resolveWorkbenchLink(legacy,[{...row(B),default:'true'}]),null);
+  assert.equal(resolveWorkbenchLink(legacy+'&junk=true',[{...row(B),default:true}]),null);
+  assert.deepEqual(resolveWorkbenchLink(workspaceHash(B,S),[{...row(A),default:true}]),scoped);
+});
+
+function picker(client,{beforeSelect=()=>{},newOperation=()=>S}={},viewOptions={}){
+  const nodes=new Map(),state={live:true},selected=[],timers=new Set();
+  const clock={setInterval(fn){timers.add(fn);return fn;},clearInterval(fn){timers.delete(fn);},setTimeout,clearTimeout};
+  const doc={defaultView:{addEventListener(){}},addEventListener(){},getElementById(id){if(!nodes.has(id))nodes.set(id,doc.createElement('div'));return nodes.get(id);},createElement:tag=>{
+    const node=new Node(tag);node.classList={toggle(){}};node.focus=()=>{doc.activeElement=node;};node.querySelectorAll=selector=>node.childNodes.flatMap(x=>{const child=x.childNodes[0];return selector==='button'&&child?.tagName==='BUTTON'?[child]:[];});
+    Object.defineProperty(node,'firstElementChild',{get(){return this.childNodes[0];}});node.removeAttribute=key=>delete node.attributes[key];
+    node.remove=()=>{const list=nodes.get('workbench-list');if(list)list.childNodes=list.childNodes.filter(child=>child!==node);};return node;
+  }};
+  const get=id=>doc.getElementById(id);const dialog=get('workbench-directory-dialog');dialog.showModal=()=>{dialog.open=true;};dialog.close=()=>{dialog.open=false;dialog.dispatch('close');};
+  const view=createWorkbenchView({document:doc,clock,newOperation,client:{open:async id=>row(id),directorySessions:async()=>null,activity:async()=>new Set(),
+    sessions:async()=>({sessions:[],has_more:false,next_cursor:null}),...client},live:()=>state.live,beforeSelect,onSelect:(row,sid,options)=>selected.push(options.manage?[row.id,sid,'manage']:[row.id,sid]),...viewOptions}).bind();
+  const tick=()=>{for(const timer of timers)timer();};
+  return {doc,get,dialog,state,view,selected,tick,timers};
+}
+
+test('host directory picker: cancel invalidates late reads, protected roots cannot be registered, fail then retry',async()=>{
+  const pending=defer(),calls=[];let attempts=0;
+  const f=picker({browse(directory){calls.push(['browse',directory]);return calls.length===1?pending.promise:
+    Promise.resolve(directory==='/host'?{current:'/host',parent:null,selectable:false,directories:[{name:'A',path:'/host/project'}]}:
+      directory?{current:directory,parent:'/host',selectable:true,directories:[]}:{current:null,parent:null,directories:[{name:'host',path:'/host'}]});},
+    add(directory){calls.push(['add',directory]);return ++attempts===1?Promise.reject(Error('启动失败')):Promise.resolve(row(A,directory));}});
+  f.view.initialize([],null);assert.equal(f.get('workbench-sessions').hidden,true);
+  f.get('workbench-add').focus();f.get('workbench-add').onclick();
+  f.dialog.dispatch('cancel',{preventDefault(){}});assert.equal(f.doc.activeElement,f.get('workbench-add'));
+  pending.resolve({current:null,parent:null,directories:[{name:'old',path:'/old'}]});await settle();
+  assert.equal(f.get('workbench-directory-list').children.length,0);assert.equal(f.selected.length,0);
+  f.get('workbench-add').onclick();await settle();
+  f.get('workbench-directory-list').children[0].firstElementChild.onclick();await settle();
+  assert.equal(f.get('workbench-directory-confirm').disabled,true);
+  f.get('workbench-directory-confirm').onclick();assert.equal(attempts,0);
+  f.get('workbench-directory-list').children[0].firstElementChild.onclick();await settle();
+  assert.equal(f.get('workbench-directory-confirm').disabled,false);
+  f.get('workbench-directory-confirm').onclick();await settle();
+  assert.match(f.get('workbench-directory-status').textContent,/启动失败/);assert.equal(f.dialog.open,true);assert.deepEqual(f.selected,[]);
+  f.get('workbench-directory-confirm').onclick();await settle();
+  assert.deepEqual(calls.filter(x=>x[0]==='add'),[['add','/host/project'],['add','/host/project']]);
+  assert.deepEqual(f.selected,[]);
+  const branch=f.get('workbench-list').children[0];
+  assert.equal(branch.dataset.workspaceId,A);
+  assert.ok(descendants(branch).some(n=>n.dataset.workspaceSessions!==undefined&&!n.hidden));
+  assert.ok(!descendants(branch).some(n=>n.dataset.workspaceToggle!==undefined));
+  assert.equal(f.dialog.open,false);
+});
+
+test('absolute host path jumps only browse; rejected paths cannot add the last directory',async()=>{
+  const calls=[],home='/home/user',target=home+'/other/deep/project';
+  const f=picker({async browse(path){
+    calls.push(['browse',path]);
+    if(path===null)return {current:null,parent:null,selectable:false,directories:[{name:'user',path:home}]};
+    if(path!==target)throw Error('outside allowed roots');
+    return {current:target,parent:home+'/other/deep',selectable:true,directories:[]};
+  },async add(path){calls.push(['add',path]);return row(A,path);}});
+  f.view.initialize([],null);f.get('workbench-add').onclick();await settle();
+  const input=f.get('workbench-directory-path'),confirm=f.get('workbench-directory-confirm');
+  async function jump(path){input.value=path;input.oninput();f.get('workbench-directory-form').onsubmit({preventDefault(){}});await settle();}
+  await jump('relative');assert.match(f.get('workbench-directory-status').textContent,/绝对路径/);
+  await jump(target);assert.equal(confirm.disabled,false);assert.equal(f.get('workbench-directory-current').textContent,target);
+  await jump('/outside');assert.equal(confirm.disabled,true);confirm.onclick();
+  assert.match(f.get('workbench-directory-status').textContent,/不在允许范围/);
+  assert.deepEqual(calls,[['browse',null],['browse',target],['browse','/outside']]);
+  await jump(target);confirm.onclick();await settle();
+  assert.deepEqual(calls.slice(-2),[['browse',target],['add',target]]);
+});
+
+test('invalid cross-workspace session, late previous navigation and unsaved edits cannot switch the visible view',async()=>{
+  const first=defer();let dirty=false,failed=0,opens=0,delay=false;
+  const f=picker({open(id){opens++;if(delay){delay=false;return first.promise;}return Promise.resolve(row(id));},
+    verifySession(_row,_id){return Promise.reject(Error('未找到会话'));}},{beforeSelect:()=>{if(dirty)throw Error('未保存附件');}});
+  f.view.initialize([row(A),row(B)],row(A));await settle();delay=true;
+  const old=f.view.switchTo(B,null,()=>{},()=>true);
+  assert.equal(await f.view.switchTo(A,S,()=>failed++,()=>true),false);
+  first.resolve(row(B));assert.equal(await old,false);assert.equal(failed,1);
+  assert.equal(f.get('workbench-current').dataset.workspaceId,A);assert.deepEqual(f.selected,[]);
+  const beforeDirty=opens;
+  dirty=true;assert.equal(await f.view.switchTo(B,null),false);assert.equal(opens,beforeDirty);
+  assert.match(f.get('workbench-status').textContent,/未保存附件/);
+  const state=createState();state.workbench=true;state.workspaceId=null;assert.equal(workspaceWritable(state),false);
+  state.workspaceId=B;state.workbenchArchived=true;assert.equal(workspaceWritable(state),false);
+});
+
+test('same-name workspace branches show their own sessions without a toggle; create and manage by row UUID',async()=>{
+  const calls=[];
+  const rows=[row(A,'/a/project'),row(B,'/b/project')];let attempts=0;
+  const f=picker({open:async id=>rows.find(x=>x.id===id),
+    sessions:async(id,lifecycle,cursor)=>{calls.push(['sessions',id,lifecycle,cursor]);return {sessions:id===A?[{id:S,title:'Session in A'}]:[],next_cursor:id===A&&!cursor?'a-cursor':null,has_more:id===A&&!cursor};},
+    verifySession:async(row,id)=>{calls.push(['verify',row.id,id]);return {id,title:'Session in A'};},
+    create:async(row,op)=>{calls.push(['create',row.id,op]);if(++attempts===1)throw Error('reply lost');return {id:S,title:'新会话'};}});
+  f.view.initialize(rows,null);
+  const [a,b]=f.get('workbench-list').children;
+  const control=(branch,key)=>descendants(branch).find(n=>key in n.dataset);
+  assert.ok(!control(a,'workspaceToggle')&&!control(b,'workspaceToggle'));
+  await settle();
+  assert.deepEqual(f.selected,[]);assert.ok(!control(a,'workspaceSessions').hidden&&!control(b,'workspaceSessions').hidden);
+  assert.ok(descendants(a).some(n=>n.title==='/a/project'&&n.textContent==='/a/project'));
+  assert.ok(descendants(b).some(n=>n.title==='/b/project'&&n.textContent==='/b/project'));
+  assert.equal(control(a,'sessionId').textContent,'Session in A');assert.equal(control(b,'sessionId'),undefined);
+  descendants(a).find(n=>n.textContent==='加载更多'&&n.tagName==='BUTTON').onclick();await settle();
+  assert.ok(calls.some(x=>x[0]==='sessions'&&x[1]===A&&x[3]==='a-cursor'));
+  const plus=control(b,'workspaceNewSession');plus.onclick();await settle();assert.deepEqual(f.selected,[]);
+  plus.onclick();await settle();assert.deepEqual(f.selected,[[B,S]]);
+  assert.deepEqual(calls.filter(x=>x[0]==='create'),[['create',B,S],['create',B,S]]);
+  control(a,'sessionId').onclick();await settle();
+  assert.deepEqual(calls.filter(x=>x[0]==='verify'),[['verify',A,S]]);assert.deepEqual(f.selected,[[B,S],[A,S]]);
+  const manage=control(b,'workspaceManage');assert.equal(manage.getAttribute('aria-controls'),'workbench-management-dialog');
+  manage.onclick();await settle();assert.deepEqual(f.selected.at(-1),[B,null,'manage']);
+});
+
+test('automatic branch reads are bounded and a queued refresh does not duplicate an in-flight branch read',async()=>{
+  const ids=Array.from({length:9},(_,i)=>A.slice(0,-1)+(i+1)),rows=ids.map(id=>row(id));
+  const pending=[],active=new Set();let peak=0;
+  const f=picker({list:async()=>rows,sessions(id){
+    assert.ok(!active.has(id),'one session-list request per workspace');
+    active.add(id);peak=Math.max(peak,active.size);
+    const next=defer();pending.push(()=>{active.delete(id);next.resolve({sessions:[{id:S,title:id}],next_cursor:null});});
+    return next.promise;
+  }});
+  f.view.initialize(rows,null);await settle();
+  assert.equal(f.get('workbench-list').children.length,9);assert.equal(active.size,4);
+  await f.view.refresh();assert.equal(active.size,4);
+  let count=0;
+  while(pending.length){assert.ok(count++<15,'the queue should drain');pending.shift()();await settle();}
+  assert.equal(peak,4);
+  assert.deepEqual(f.get('workbench-list').children.map(branch=>descendants(branch).find(n=>n.dataset.sessionId===S)?.textContent),ids);
+});
+
+test('cold directory summaries fill the tree without any worker open, activity poll or selected session',async()=>{
+  const rows=[A,B].map(id=>({...row(id),status:'stopped'})),slow=defer(),seen=[];
+  const f=picker({
+    open:id=>assert.fail('automatic open '+id),sessions:id=>assert.fail('scoped list '+id),
+    activity:id=>assert.fail('activity for stopped worker '+id),
+    directorySessions:async id=>{seen.push(id);if(id===A)await slow.promise;return {workspace:rows.find(row=>row.id===id),sessions:[{id:S,title:id}],next_cursor:null};},
+  });
+  f.view.initialize(rows,null);await settle();
+  const [first,second]=f.get('workbench-list').children;
+  assert.deepEqual(seen,[A,B]);
+  assert.ok(!descendants(first).some(node=>node.dataset.sessionId));
+  assert.equal(descendants(second).find(node=>node.dataset.sessionId===S)?.textContent,B);
+  assert.deepEqual(f.selected,[]);
+  slow.resolve();await settle();f.tick();await settle();
+  assert.equal(descendants(first).find(node=>node.dataset.sessionId===S)?.textContent,A);
+  assert.deepEqual(f.selected,[]);
+});
+
+test('fallback is per branch, reuses an explicit open and retains active source summaries through archival filtering',async()=>{
+  const calls=[],published=[],cold={...row(B),status:'stopped'},next={id:S,title:'old store'};
+  const f=picker({
+    open:id=>assert.fail('already open or not needed '+id),
+    directorySessions:async(id,lifecycle)=>{calls.push(['directory',id,lifecycle]);return id===A?null:{workspace:cold,sessions:[],next_cursor:null};},
+    sessions:async(id,lifecycle)=>{calls.push(['scoped',id,lifecycle]);return {sessions:lifecycle==='active'?[next]:[],next_cursor:null};},
+  },{}, {onSessionsChange:(id,sessions)=>published.push([id,sessions])});
+  f.view.initialize([row(A),cold],row(A));await settle();
+  assert.deepEqual(calls,[['directory',A,'active'],['directory',B,'active'],['scoped',A,'active']]);
+  assert.deepEqual(published.at(-1),[A,[next]]);
+  const [first]=f.get('workbench-list').children;
+  descendants(first).find(n=>n.tagName==='BUTTON'&&n.textContent==='已归档会话').onclick();await settle();
+  assert.deepEqual(calls.slice(3),[['scoped',A,'archived']]);
+  assert.deepEqual(published.at(-1),[A,[next]]);
+});
+
+test('explicit archive browsing retains the scoped expiry path without opening workers at startup',async()=>{
+  const calls=[],cold={...row(A),status:'stopped'},summary={id:S,title:'active summary'},archived={id:S,title:'archived summary'};
+  let opened=false;
+  const f=picker({
+    directorySessions:async(id,lifecycle)=>{calls.push(['directory',id,lifecycle]);return {workspace:opened?row(A):cold,sessions:[summary],next_cursor:null};},
+    open:async id=>{calls.push(['open',id]);opened=true;return row(A);},
+    sessions:async(id,lifecycle)=>{calls.push(['scoped',id,lifecycle]);return {sessions:[archived],next_cursor:null};},
+  });
+  f.view.initialize([cold],null);await settle();
+  assert.deepEqual(calls,[['directory',A,'active']]);
+  const [branch]=f.get('workbench-list').children;
+  const toggle=text=>descendants(branch).find(n=>n.tagName==='BUTTON'&&n.textContent===text);
+  toggle('已归档会话').onclick();await settle();
+  assert.deepEqual(calls,[['directory',A,'active'],['open',A],['scoped',A,'archived']]);
+  assert.equal(descendants(branch).find(n=>n.dataset.sessionId===S)?.textContent,archived.title);
+  assert.deepEqual(f.selected,[]);
+  toggle('返回活动会话').onclick();await settle();
+  assert.deepEqual(calls.slice(3),[['directory',A,'active']]);
+  assert.equal(descendants(branch).find(n=>n.dataset.sessionId===S)?.textContent,summary.title);
+});
+
+test('selecting the initial workspace shares a legacy open and preserves branch updates during hydration',async()=>{
+  const opened=defer(),calls=[],cold={...row(A),status:'stopped'};
+  const f=picker({
+    open:id=>{calls.push(['open',id]);return opened.promise;},
+    directorySessions:async(id)=>{calls.push(['directory',id]);return id===A?null:{workspace:{...row(B),status:'archived'},sessions:[],next_cursor:null};},
+    sessions:async id=>{calls.push(['scoped',id]);return {sessions:[{id:S,title:'selected'}],next_cursor:null};},
+  });
+  f.view.initialize([cold,row(B)],null);const explicit=f.view.open(A);await settle();
+  assert.deepEqual(calls,[['directory',A],['directory',B],['open',A]]);
+  assert.deepEqual(f.get('workbench-list').children.map(n=>n.dataset.workspaceId),[A]);
+  opened.resolve(row(A));f.view.setCurrent(await explicit);await settle();
+  assert.deepEqual(calls,[['directory',A],['directory',B],['open',A],['scoped',A]]);
+  assert.deepEqual(f.get('workbench-list').children.map(n=>n.dataset.workspaceId),[A]);
+  assert.equal(f.get('workbench-current').dataset.workspaceId,A);
+});
+
+test('workspace activity uses the scoped read and supports migrated route aliases and older workers',async()=>{
+  const s='00000000-0000-4000-8000-00000000000a';
+  const seen=[];let snapshot={workspace:{workspace_id:A},running_session_ids:[s,s.toUpperCase()]};
+  const client=createWorkbenchClient({callAt:async(...args)=>{seen.push(args);return snapshot;}});
+  assert.deepEqual(await client.activity(A),new Set([s]));
+  assert.deepEqual(seen,[[A,'workspace.get',{},5000]]);
+  snapshot={workspace:{workspace_id:A}};
+  assert.deepEqual(await client.activity(A),new Set());
+  snapshot.running_session_ids=['invalid'];
+  await assert.rejects(client.activity(A),/无效的运行状态/);
+  // The server maps the registered route A to the internal UUID B on migrated workspaces.
+  snapshot={workspace:{workspace_id:B},running_session_ids:[S]};
+  assert.deepEqual(await client.activity(A),new Set([S]));
+  snapshot.workspace.workspace_id='invalid';
+  await assert.rejects(client.activity(A),/无效的运行状态/);
+});
+
+test('running markers are workspace-scoped and update without replacing the focused session or pages',async()=>{
+  const offPage='00000000-0000-4000-8000-00000000000a';
+  const active=new Map([[A,[offPage]],[B,[]]]),reads=[];
+  const f=picker({activity:async id=>new Set(active.get(id)),sessions:async(id,lifecycle,cursor)=>{
+    reads.push([id,lifecycle,cursor]);
+    if(lifecycle==='archived')return {sessions:[],next_cursor:null};
+    return {sessions:cursor?[{id:offPage,title:'下页会话'}]:[{id:S,title:'会话',status:'active'}],next_cursor:id===A&&!cursor?'next':null};
+  }});
+  f.view.initialize([row(A),row(B)],row(A));f.view.setSession(S);await settle();
+  const [a,b]=f.get('workbench-list').children;
+  const open=(root,id)=>descendants(root).find(node=>node.dataset.sessionId===id);
+  const showing=root=>descendants(root).filter(node=>node.getAttribute('aria-label')==='运行中'&&!node.hidden).length;
+  const current=f.get('workbench-current');
+  assert.equal(showing(a),1);assert.equal(showing(open(a,S)),0);assert.equal(showing(b),0);assert.equal(showing(current),1);
+  active.set(A,[S,offPage]);f.view.refreshActivity(A);await settle();
+  assert.equal(showing(a),2);assert.equal(showing(open(a,S)),1);
+  assert.equal(open(a,S).getAttribute('aria-current'),'page');
+  assert.equal(open(b,S).getAttribute('aria-current'),null);
+  descendants(a).find(n=>n.textContent==='加载更多'&&n.tagName==='BUTTON').onclick();await settle();
+  assert.equal(showing(open(a,offPage)),1);
+  const focused=open(a,S);focused.focus();
+  const before=reads.length;
+  active.set(A,[offPage]);active.set(B,[S]);f.tick();await settle();
+  assert.equal(showing(open(a,S)),0);assert.equal(showing(a),2);assert.equal(showing(b),2);
+  assert.equal(showing(current),1);assert.equal(open(a,S),focused);assert.equal(f.doc.activeElement,focused);
+  assert.equal(reads.length,before,'activity refresh must not reload session pages');
+  descendants(a).find(n=>n.textContent==='已归档会话'&&n.tagName==='BUTTON').onclick();await settle();
+  assert.equal(showing(a),1,'a running session not in the current list still marks its workspace');
+  active.set(A,[]);f.view.refreshActivity(A);await settle();
+  assert.equal(showing(a),0);assert.equal(showing(current),0);assert.equal(showing(b),2);
+  f.view.showLegacy();assert.equal(f.timers.size,0);
+});
+
+test('late cold directory cannot undo an explicit open, but subsequent stop observations clear the badge',async()=>{
+  const pending=defer(),cold={...row(A),status:'stopped'};let reads=0,unavailable=false;
+  const f=picker({directorySessions:()=>pending.promise,activity:async()=>{
+    reads++;if(unavailable)throw Object.assign(Error('workspace is not ready'),{code:-32012});return new Set([S]);
+  }});
+  const marks=()=>descendants(f.get('workbench-current')).filter(n=>n.getAttribute('aria-label')==='运行中'&&!n.hidden).length;
+  f.view.initialize([cold],null);f.view.setCurrent(await f.view.open(A));
+  assert.equal(reads,0,'activity is serialized behind the pending directory page');
+  pending.resolve({workspace:cold,sessions:[{id:S,title:'old directory'}],next_cursor:null});await settle();
+  assert.equal(reads,1,'the old page must not disarm newly confirmed activity');assert.equal(marks(),1);
+  f.tick();await settle();assert.equal(reads,2);
+  unavailable=true;f.tick();await settle();assert.equal(reads,3);assert.equal(marks(),0);
+  f.tick();await settle();assert.equal(reads,3,'a definite NOT_READY disarms polling');
+  unavailable=false;f.view.setCurrent(await f.view.open(A));await settle();assert.equal(reads,4);assert.equal(marks(),1);
+  f.view.refreshCurrent();await settle();f.tick();await settle();
+  assert.equal(reads,4,'a stopped page started after the open is authoritative');assert.equal(marks(),0);
+});
+
+test('a scoped activity read is serialized with branch loads and ignored after logout',async()=>{
+  const dropped=defer();let hits=0;
+  const f=picker({activity:async()=>{hits+=1;return dropped.promise;}});
+  f.view.initialize([row(A)],row(A));await settle();
+  f.tick();f.tick();assert.equal(hits,1);
+  f.view.reset();dropped.resolve(new Set([S]));await settle();
+  assert.equal(f.get('workbench-list').children.length,0);
+  assert.equal(f.get('workbench-current').hidden,true);
+  f.tick();assert.equal(hits,1);
+});
+
+test('settings and top bar contain no directory edit, while managed and legacy keep separate conversation affordances',()=>{
+  const html=readFileSync(new URL('../../static/index.html',import.meta.url),'utf8');
+  assert.doesNotMatch(html,/id="workspace-entry"|id="settings-workspace-dir"|下次启动目录/);
+  assert.match(html,/id="workbench-add"[^>]+aria-label="添加工作区"/);
+  assert.match(html,/id="create-session-toggle"[^>]+>新建会话<[/]button>/);
+  assert.match(html,/id="workbench-legacy-note"[^>]+>当前配置沿用旧单目录/);
+  assert.match(html,/<dialog id="workbench-management-dialog"[^>]+aria-labelledby="workbench-management-title"/);
+  assert.match(html,/<details id="workbench-management"[^>]+hidden>/);
+});
+
+test('archiving removes the whole branch without blocking archived links or management; restore repopulates sessions',async()=>{
+  const a={...row(A),default:true},b={...row(B),archived:true};
+  const late=defer(),calls=[];let registered=[a,b];
+  const f=picker({list:async()=>registered,open:async id=>registered.find(x=>x.id===id),
+    sessions:async id=>{calls.push(id);return calls.length===1?late.promise:{sessions:[{id:S,title:'Restored session'}],next_cursor:null};},
+    verifySession:async(_row,id)=>({id,title:'Archived session'})});
+  f.view.initialize(registered,a);await settle();
+  assert.deepEqual(calls,[A]);
+  assert.equal(f.get('workbench-list').children.length,1);
+  registered=[{...a,status:'archived'},b];
+  f.view.noteCurrentLifecycle('archived');
+  assert.equal(f.get('workbench-list').children.length,0);
+  assert.equal(f.get('workbench-empty').hidden,false);
+  late.resolve({sessions:[{id:S,title:'Stale session'}],next_cursor:null});await settle();
+  assert.equal(f.get('workbench-list').children.length,0);
+  assert.deepEqual(f.view.resolveLink('#session='+S),{workspace:A,session:S});
+  assert.deepEqual(f.view.resolveLink(workspaceHash(B,S)),{workspace:B,session:S});
+  assert.equal(await f.view.switchTo(B,S),true);
+  assert.equal(await f.view.manage(A),true);
+  assert.deepEqual(f.selected,[[B,S],[A,null,'manage']]);
+  assert.deepEqual(calls,[A]);
+  registered=[a,b];f.view.noteCurrentLifecycle('active');await settle();
+  assert.equal(f.get('workbench-empty').hidden,true);
+  assert.deepEqual(calls,[A,A]);
+  assert.ok(descendants(f.get('workbench-list')).some(n=>n.dataset.sessionId===S));
+});
+
+test('current-workspace chrome reflects the registry and a not-yet-opened workspace', () => {
+  const alpha = {...row(A, '/host/alpha'), name: 'alpha'}, beta = {...row(B, '/host/beta'), name: 'beta'};
+  const f = picker({});
+  f.view.initialize([alpha], alpha);
+  assert.equal(f.get('workbench-current').hidden, false);
+  assert.match(f.get('workbench-current').textContent, /当前工作区：alpha/);
+  assert.match(f.get('workbench-current').textContent, /活动/);
+  assert.equal(f.get('workbench-current').dataset.workspaceId, A);
+  assert.deepEqual(f.view.chrome(), {total: 1, names: ['alpha'], current: {...alpha, archived: false}});
+
+  f.view.initialize([alpha, beta], null);
+  assert.equal(f.get('workbench-current').hidden, false);
+  assert.match(f.get('workbench-current').textContent, /未打开工作区（已登记 2 个）/);
+  assert.deepEqual(f.view.chrome(), {total: 2, names: ['alpha', 'beta'], current: null});
+  f.view.reset();
+  assert.equal(f.get('workbench-current').hidden, true);
+});
+
+test('registering the same directory again reports that it was already registered', async () => {
+  const calls = [];
+  const f = picker({
+    browse: async () => ({current: '/host/project', parent: null, selectable: true, directories: []}),
+    add: async directory => { calls.push(directory); return row(A, directory); },
+  });
+  f.view.initialize([], null);
+  f.get('workbench-add').onclick(); await settle();
+  f.get('workbench-directory-confirm').onclick(); await settle();
+  assert.match(f.get('workbench-status').textContent, /已登记工作区「project」/);
+  f.get('workbench-add').onclick(); await settle();
+  f.get('workbench-directory-confirm').onclick(); await settle();
+  assert.match(f.get('workbench-status').textContent, /该目录已登记为「project」；未重复添加/);
+  assert.deepEqual(calls, ['/host/project', '/host/project']);
+  assert.equal(f.get('workbench-list').children.length, 1);
+});
+
+test('session.create keeps title optional and the view passes the no-model fallback', async () => {
+  const seen = [];
+  const client = createWorkbenchClient({callAt: async (id, method, params) => {
+    assert.equal(id, A); assert.equal(method, 'session.create'); seen.push(params);
+    return {id: S, title: params.title ?? 'Untitled'};
+  }});
+  await client.create(row(A), S, '新会话 10:00:00');
+  await client.create(row(A), S, '');
+  assert.deepEqual(seen[0], {operation_id: S, title: '新会话 10:00:00'});
+  assert.deepEqual(seen[1], {operation_id: S});
+
+  const created = [];
+  const f = picker({create: async (_row, operation, title) => { created.push({operation, title}); return {id: S, title}; }},
+    {}, {defaultTitle: () => '新会话 19:30:00'});
+  f.view.initialize([row(A)], null); await settle();
+  const plus = descendants(f.get('workbench-list')).find(node => 'workspaceNewSession' in node.dataset);
+  plus.onclick(); await settle();
+  assert.deepEqual(created, [{operation: S, title: '新会话 19:30:00'}]);
+});
+
+test('workspace search hides non-matching branches without re-creating them', async () => {
+  const a = {...row(A, '/a/alpha'), name: 'alpha'};
+  const b = {...row(B, '/b/beta'), name: 'beta'};
+  const f = picker({list: async () => [a, b], open: async id => [a, b].find(item => item.id === id)});
+  f.view.initialize([a, b], null); await settle();
+  const search = f.get('workbench-search');
+  const branches = f.get('workbench-list').children;
+  assert.equal(branches.length, 2);
+  search.value = 'ALP'; search.oninput();
+  assert.deepEqual(branches.map(branch => branch.hidden), [false, true]);
+  assert.equal(f.get('workbench-empty').hidden, true);
+  search.value = 'nope'; search.oninput();
+  assert.ok(branches.every(branch => branch.hidden));
+  assert.equal(f.get('workbench-empty').hidden, false);
+  assert.match(f.get('workbench-empty').textContent, /没有匹配的工作区/);
+  search.value = ''; search.oninput();
+  assert.ok(branches.every(branch => !branch.hidden));
+  assert.equal(f.get('workbench-empty').hidden, true);
+  assert.equal(f.get('workbench-list').children, branches);
+});
+
+test('left rail keeps only registry search; archived workspaces stay in Settings', () => {
+  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
+  const managed = html.slice(html.indexOf('<section id="workbench-managed"'), html.indexOf('<section id="workbench-sessions"'));
+  assert.match(managed, /<label for="workbench-search" class="sr-only">搜索工作区<\/label>/);
+  assert.match(managed, /id="workbench-search"[^>]+type="search"/);
+  assert.match(managed, /<ul id="workbench-list" class="workbench-list"><\/ul>/);
+  assert.doesNotMatch(managed, /workbench-tab|workbench-archived|id="session-nav-panel"/);
+  // The low-frequency archived-workspace surface remains the Settings page.
+  assert.match(html, /id="settings-tab-archive"[^>]+aria-controls="settings-panel-archive"/);
+  assert.match(html, /id="settings-panel-archive"/);
+  assert.match(html, /<label for="settings-archive-search"/);
+});
+
+test('session tools keep only session-scoped panels, never workspace session navigation', () => {
+  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
+  const inspector = html.slice(html.indexOf('<aside id="inspector"'), html.indexOf('<dialog id="team-member-observer"'));
+  assert.doesNotMatch(inspector, /id="session-nav-panel"/);
+  assert.doesNotMatch(inspector, /会话列表/);
+  const app = readFileSync(new URL('../../static/app.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(app, /createSessionNavigator|sessionNav\b|session-nav-panel/);
+  const source = readFileSync(new URL('../../static/session-list.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /createSessionNavigator|retentionOf|retentionHint|session-nav/);
+  const styles = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(styles, /workbench-tabs|workbench-archived-list|#session-nav-panel|session-nav-retention/);
+  assert.match(styles, /\.workbench-filter\{/);
+});

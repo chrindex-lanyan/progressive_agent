@@ -1,0 +1,271 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createWorkspaceView} from '../../static/views/workspace.mjs';
+import {createState,selectSession} from '../../static/state.mjs';
+import {Node,doc} from './fake-dom.mjs';
+
+// Model the DOM operations that distinguish keeping a scrollport connected
+// from replacing it. CSS and native wheel handling are browser-test concerns.
+class Element extends Node {
+  append(...nodes){for(const node of nodes)this.insertBefore(node,null);}
+  insertBefore(node,before){
+    node.remove();
+    const index=before==null?this.children.length:this.children.indexOf(before);
+    this.children.splice(index,0,node);node.parentElement=this;
+  }
+  remove(){
+    const siblings=this.parentElement?.children;
+    if(siblings)siblings.splice(siblings.indexOf(this),1);
+    this.parentElement=null;
+  }
+  get parentNode(){return this.parentElement;}
+  get firstElementChild(){return this.children[0]??null;}
+  get nextElementSibling(){const siblings=this.parentElement.children;return siblings[siblings.indexOf(this)+1]??null;}
+  getBoundingClientRect(){const top=this.readTop?.()??0;return {top,bottom:top+(this.clientHeight??100)};}
+  closest(selector){
+    assert.equal(selector,'details[open] > pre');
+    for(let node=this;node;node=node.parentElement){
+      if(node.tagName==='PRE'&&node.parentElement?.open&&node.parentElement.tagName==='DETAILS')return node;
+    }
+    return null;
+  }
+}
+
+function fixture(t){
+  const elements=new Map();
+  const get=id=>{
+    if(!elements.has(id))elements.set(id,new Element(id==='live-reasoning'?'details':id==='preview-reasoning'?'pre':'div'));
+    return elements.get(id);
+  };
+  const scroller=get('conversation-scroll'),transcript=get('transcript-list'),preview=get('preview-box');
+  transcript.id='transcript-list';
+  const chat=new Element('main');chat.append(scroller);
+  scroller.append(transcript,preview);
+  const live=get('live-reasoning'),thinking=get('preview-reasoning');
+  live.append(thinking);preview.append(live);
+  Object.assign(thinking,{scrollHeight:200,clientHeight:40,scrollTop:0});
+  preview.hidden=true;
+  let scrollTop=0,clientHeight=400;
+  Object.defineProperties(scroller,{
+    scrollHeight:{get:()=>1000+transcript.children.length*55+(preview.hidden?0:40)},clientHeight:{get:()=>clientHeight},
+    scrollTop:{get:()=>scrollTop,set:value=>{scrollTop=Math.max(0,Math.min(value,scroller.scrollHeight-scroller.clientHeight));}},
+  });
+  const old=Object.getOwnPropertyDescriptor(globalThis,'document');
+  const document={...doc,createElement:tag=>new Element(tag),getElementById:get,querySelectorAll:()=>[]};
+  Object.defineProperty(globalThis,'document',{configurable:true,value:document});
+  t.after(()=>{if(old)Object.defineProperty(globalThis,'document',old);else delete globalThis.document;});
+  const state=createState();state.authenticated=true;selectSession(state,{id:'scroll'});
+  state.data={session:{id:'scroll'},active_run_id:'run'};
+  const long=JSON.stringify({items:Array.from({length:30},(_,i)=>'line '+i)});
+  const set=(seq,type,message,extra={})=>state.messages.set('e'+seq,{seq:String(seq),event_id:'e'+seq,type,message,...extra});
+  const reply=seq=>set(seq,'model.response',{role:'assistant',content:'durable reply '+seq});
+  const result=extra=>set(4,'tool.result',{role:'tool',tool_call_id:'c',content:long},extra);
+  reply(1);
+  const call=()=>set(3,'model.response',{role:'assistant',tool_calls:[{id:'c',function:{name:'test',arguments:long}}]});
+  call();
+  const view=createWorkspaceView(state,()=>{});
+  const render=options=>view.render(options);
+  const card=()=>transcript.children.find(row=>row.className.includes('tool-card'));
+  const controls=()=>card().children[1];
+  function open(which){
+    const fold=controls().children.filter(child=>child.tagName==='DETAILS')[which];fold.open=true;
+    const viewport=fold.children[1];Object.assign(viewport,{scrollHeight:900,clientHeight:200,scrollTop:0});
+    return viewport;
+  }
+  const end=()=>scroller.scrollHeight-scroller.clientHeight;
+  render();
+  const latest=()=>chat.children[0].children[1];
+  return {state,scroller,transcript,card,controls,render,renderPreviewFrame:view.renderPreviewFrame,open,reply,call,result,end,latest,document,thinking,resize:height=>{clientHeight=height;}};
+}
+
+test('tool completion and late outcome metadata keep unchanged folds and scrollports connected',t=>{
+  const f=fixture(t),card=f.card(),args=f.open(0);
+  args.scrollTop=140;
+  f.result();f.render();
+  assert.equal(f.card(),card);
+  assert.equal(f.controls().children[0],args.parentElement);
+  assert.equal(args.parentElement.open,true);
+  assert.equal(args.scrollTop,140);
+  const output=f.open(1);
+  output.scrollTop=240;
+  f.result({tool_effect:'unknown'});f.render();
+  assert.equal(f.controls().children[2],output.parentElement);
+  assert.equal(output.parentElement.open,true);
+  assert.equal(output.scrollTop,240);
+  assert.match(f.controls().children[1].textContent,/结果未确认/);
+});
+
+test('wheel in tool output suspends both follow paths until the outer pane returns to its live tail',t=>{
+  const f=fixture(t);
+  f.result();f.render();
+  const output=f.open(1),outer=f.scroller;
+  outer.scrollTop=f.end()-25;
+  const before=outer.scrollTop;
+  // An at-boundary wheel can arrive before or without an inner scroll event.
+  output.scrollTop=output.scrollHeight-output.clientHeight;
+  outer.dispatch('wheel',{target:output.children[0],deltaY:100,preventDefault:()=>assert.fail('native wheel canceled')});
+  f.state.preview={run_id:'run',step_id:'step',attempt_id:'a',preview:{message:{content:'Growing preview'}}};
+  f.render();assert.equal(outer.scrollTop,before);
+  f.state.preview=null;f.reply(5);f.render();assert.equal(outer.scrollTop,before);
+  assert.equal(output.scrollTop,700);
+  outer.scrollTop=f.end();
+  f.reply(6);f.render();assert.equal(outer.scrollTop,f.end(),'a frame before the outer scroll event still follows');
+  outer.dispatch('scroll',{target:outer});
+});
+
+test('native nested scroll anchors the viewport; closing the fold does not resume follow',t=>{
+  const f=fixture(t),outer=f.scroller,output=f.open(0);
+  output.readTop=()=>680+f.transcript.children.indexOf(f.card())*55-outer.scrollTop;
+  outer.scrollTop=f.end()-10;
+  const before=outer.scrollTop,readerY=output.getBoundingClientRect().top;
+  output.scrollTop=100;
+  outer.dispatch('scroll',{target:output});
+  f.reply(2);f.render();
+  assert.equal(outer.scrollTop,before+55);
+  assert.equal(output.getBoundingClientRect().top,readerY);
+  // The automatic anchor adjustment must not be mistaken for user intent.
+  outer.dispatch('scroll',{target:outer});
+  f.reply(5);f.render();assert.equal(outer.scrollTop,before+55);
+  output.parentElement.open=false;
+  outer.scrollTop=f.end()-5;
+  const closeTop=outer.scrollTop;
+  f.reply(6);f.render();assert.equal(outer.scrollTop,closeTop);
+});
+
+test('leaving the viewport near the tail stays held; outer End resumes at the true boundary',t=>{
+  const f=fixture(t),outer=f.scroller,output=f.open(0);
+  output.readTop=()=>750-outer.scrollTop;
+  outer.scrollTop=f.end()-10;
+  output.scrollTop=100;outer.dispatch('scroll',{target:output});
+  outer.scrollTop=0;outer.dispatch('scroll',{target:outer});
+  outer.scrollTop=f.end()-10;outer.dispatch('scroll',{target:outer});
+  const near=outer.scrollTop;
+  f.reply(5);f.render();assert.equal(outer.scrollTop,near);
+
+  output.scrollTop=150;outer.dispatch('scroll',{target:output});
+  outer.dispatch('keydown',{target:output,key:'End'});
+  const before=outer.scrollTop;
+  f.reply(6);f.render();assert.equal(outer.scrollTop,before);
+  outer.scrollTop=f.end();outer.dispatch('scroll',{target:outer});
+  output.scrollTop=200;outer.dispatch('scroll',{target:output});
+  outer.dispatch('keydown',{target:outer,key:'End'});
+  f.reply(7);f.render();assert.equal(outer.scrollTop,f.end());
+});
+
+
+test('near-tail interaction with a folded thought or tool holds even at the old true bottom',t=>{
+  const f=fixture(t),outer=f.scroller;
+  f.state.messages.set('e2',{seq:'2',event_id:'e2',type:'model.response',message:{role:'assistant',reasoning_content:'older thought'}});
+  f.render();
+  const thought=f.transcript.children[1].children.find(node=>node.tagName==='DETAILS');
+  for(const fold of [thought,f.controls().children[0]]){
+    assert.ok(!fold.open);
+    const summary=fold.children[0],start=outer.scrollTop;
+    outer.dispatch('click',{target:summary});
+    assert.equal(f.latest().hidden,false);
+    for(let frame=0;frame<4;frame++){
+      f.state.preview={run_id:'run',step_id:'step',attempt_id:'a',preview:{message:{content:'preview '+frame}}};
+      f.render();outer.dispatch('scroll',{target:outer});
+      assert.equal(outer.scrollTop,start);
+    }
+    f.state.preview=null;f.reply(f.state.messages.size+10);f.render();
+    assert.equal(outer.scrollTop,start);assert.ok(!fold.open);
+    f.latest().onclick();assert.equal(outer.scrollTop,f.end());assert.equal(f.latest().hidden,true);
+  }
+});
+
+test('pure outer scrolling before scroll delivery holds near bottom; rapid reconciliation never resumes itself',t=>{
+  const f=fixture(t),outer=f.scroller;
+  outer.scrollTop=f.end()-12;
+  const held=outer.scrollTop;
+  f.reply(4);f.render();assert.equal(outer.scrollTop,held);
+  outer.dispatch('scroll',{target:outer});
+  for(let id=5;id<12;id++){
+    f.reply(id);f.render();outer.dispatch('scroll',{target:outer});assert.equal(outer.scrollTop,held);
+  }
+  outer.scrollTop=f.end()-2;outer.dispatch('scroll',{target:outer});
+  const near=outer.scrollTop;
+  f.reply(12);f.render();assert.equal(outer.scrollTop,near);
+  outer.scrollTop=f.end();outer.dispatch('scroll',{target:outer});
+  f.reply(13);f.render();assert.equal(outer.scrollTop,f.end());
+});
+
+test('sibling resize follows live but layout clamping never reactivates a held viewport',t=>{
+  const f=fixture(t),outer=f.scroller;
+  f.render({beforeTail:({following})=>{assert.equal(following,true);f.resize(350);}});assert.equal(outer.scrollTop,f.end());
+  outer.dispatch('click',{target:f.controls().children[0].children[0]});
+  f.render({beforeTail:({following})=>{assert.equal(following,false);f.resize(405);outer.scrollTop=Math.min(outer.scrollTop,f.end());}});
+  outer.dispatch('scroll',{target:outer});
+  const held=outer.scrollTop;
+  f.reply(5);f.render();assert.equal(outer.scrollTop,held);assert.equal(f.latest().hidden,false);
+  selectSession(f.state,{id:'different'});f.render();
+  assert.equal(f.latest().hidden,true);assert.equal(outer.scrollTop,f.end());
+});
+
+test('row retention anchors the next visible survivor instead of jumping when the first visible row is trimmed',t=>{
+  const f=fixture(t),outer=f.scroller;
+  for(let id=4;id<=301;id++)f.reply(id);
+  f.render();assert.equal(f.transcript.children.length,300);
+  outer.scrollTop=990;
+  for(const row of f.transcript.children)row.readTop=()=>1000+f.transcript.children.indexOf(row)*55-outer.scrollTop;
+  outer.dispatch('scroll',{target:outer});
+  const survivor=f.transcript.children[1],y=survivor.getBoundingClientRect().top;
+  f.reply(302);f.render();assert.equal(f.transcript.children.length,300);
+  assert.equal(survivor,f.transcript.children[0]);assert.equal(survivor.getBoundingClientRect().top,y);
+  outer.dispatch('scroll',{target:outer});
+  assert.equal(f.latest().hidden,false);
+});
+
+
+test('late invocation joins an already opened orphan result without collapsing it or losing focus',t=>{
+  const f=fixture(t),outer=f.scroller;
+  f.state.messages.delete('e3');f.result();f.reply(5);f.render();
+  const orphan=f.card(),output=f.open(0);
+  assert.equal(orphan.children[0].children[0].textContent,'工具调用');
+  f.document.activeElement=output;output.scrollTop=150;
+  outer.dispatch('focusin',{target:output});
+  const top=outer.scrollTop;
+  f.call();f.render();
+  assert.equal(f.card(),orphan);
+  assert.equal(orphan.children[0].children[0].textContent,'调用 test');
+  assert.equal(f.controls().children[1].children[1],output);
+  assert.equal(output.parentElement.open,true);assert.equal(output.scrollTop,150);
+  assert.equal(f.document.activeElement,output);assert.equal(outer.scrollTop,top);
+  f.state.messages.delete('e3');f.render();
+  assert.equal(f.card(),orphan);
+  assert.equal(orphan.children[0].children[0].textContent,'工具调用');
+  assert.equal(f.controls().children[0].children[1],output);
+  assert.equal(output.parentElement.open,true);assert.equal(output.scrollTop,150);
+  assert.equal(f.document.activeElement,output);assert.equal(outer.scrollTop,top);
+});
+
+
+test('programmatic streaming thought scroll remains live; native scrolling inside the thought holds the outer pane',t=>{
+  const f=fixture(t),outer=f.scroller;
+  f.state.preview={run_id:'run',step_id:'step',attempt_id:'a',preview:{message:{reasoning_content:'thought'}}};
+  f.render();assert.equal(f.thinking.scrollTop,200);
+  outer.dispatch('scroll',{target:f.thinking});
+  f.reply(4);f.render();assert.equal(outer.scrollTop,f.end());
+  f.thinking.scrollTop=100;outer.dispatch('scroll',{target:f.thinking});
+  const held=outer.scrollTop;
+  f.reply(5);f.render();assert.equal(outer.scrollTop,held);
+  assert.equal(f.thinking.scrollTop,100);
+});
+
+test('local preview shares live follow and does not pull away from pending questions or older history',t=>{
+  const f=fixture(t),outer=f.scroller;
+  const paint=content=>{
+    f.state.preview={run_id:'run',step_id:'step',attempt_id:'a',preview:{message:{content,reasoning_content:'thought'}}};
+    f.renderPreviewFrame();
+  };
+  const tail=f.end();assert.equal(outer.scrollTop,tail);
+  f.state.data.pending_question_id='pending';
+  paint('one');assert.ok(f.end()>tail);assert.equal(outer.scrollTop,tail);
+  delete f.state.data.pending_question_id;
+  paint('two');assert.equal(outer.scrollTop,f.end());
+  f.state.timeline.older={messages:new Map(f.state.messages),before:null};
+  f.render();outer.scrollTop=123;
+  const rows=[...f.transcript.children];
+  paint('three');assert.equal(outer.scrollTop,123);
+  assert.ok(rows.every((row,i)=>row===f.transcript.children[i]));
+});

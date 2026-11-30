@@ -1,0 +1,260 @@
+//! One-shot session titles from the main model or a local fallback.
+use super::*;
+use crate::storage::{TITLE_EVENT, TITLE_MAX_CHARS, normalize_automatic_title};
+
+pub(super) const NAME: &str = "set_session_title";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetSessionTitle {
+    pub(crate) session_id: Uuid,
+    pub(crate) operation_id: Uuid,
+    pub(crate) expected_title: String,
+    pub(crate) title: String,
+}
+
+impl RuntimeService {
+    // Only the authenticated operator RPC calls this method. It neither starts
+    // model work nor changes model-visible history or runtime configuration.
+    pub(crate) async fn set_session_title(
+        &self,
+        request: SetSessionTitle,
+    ) -> Result<Value, RpcError> {
+        let SetSessionTitle {
+            session_id,
+            operation_id,
+            expected_title,
+            title,
+        } = request;
+        let (event, replayed) = self
+            .db(move |store| {
+                store.rename_session_title(session_id, operation_id, &expected_title, &title, now())
+            })
+            .await?;
+        if !replayed {
+            self.emit(
+                "session.event",
+                json!({"session_id":session_id,"event":event}),
+            );
+        }
+        Ok(json!({"session_id":session_id,"title":event.payload["title"],"replayed":replayed}))
+    }
+}
+
+fn title_from_body(body: &str) -> Option<String> {
+    let mut title = String::new();
+    let mut chars = 0;
+    let mut separator = false;
+    for ch in body.chars() {
+        if ch.is_whitespace() {
+            separator = chars != 0;
+            continue;
+        }
+        if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            continue;
+        }
+        let width = 1 + usize::from(separator);
+        if chars + width > TITLE_MAX_CHARS {
+            break;
+        }
+        if separator {
+            title.push(' ');
+        }
+        title.push(ch);
+        chars += width;
+        separator = false;
+    }
+    normalize_automatic_title(&title)
+}
+
+pub(super) async fn finish_local(runtime: &RuntimeService, session: Uuid, run: Uuid) {
+    let Ok(Some(title)) = runtime
+        .db(move |store| store.local_title_for_run(session, run, title_from_body))
+        .await
+    else {
+        return;
+    };
+    // The same automatic append checks eligibility again under the storage
+    // lock. A manual rename that won the race must not be overwritten.
+    if let Err(error) = runtime
+        .append(session, TITLE_EVENT, json!({"title":title}))
+        .await
+        && error.code != CONFLICT
+    {
+        log::warn!(
+            "local automatic title was not written for session {session}: {}",
+            error.message
+        );
+    }
+}
+
+pub(super) fn definition() -> Value {
+    json!({"type":"function","function":{"name":NAME,
+        "description":"Give this unnamed conversation a short title. Early in the conversation, once the user's topic is clear, call this once with a concise title in the user's language. Summarize the topic, not personal data or secrets. Do not ask the user or announce the title in your reply. If already set, do not retry.",
+        "parameters":{"type":"object","additionalProperties":false,"required":["title"],
+            "properties":{"title":{"type":"string","minLength":1,"maxLength":TITLE_MAX_CHARS}}}}})
+}
+
+fn main_snapshot(event: &JournalEvent) -> bool {
+    event.kind == "request.snapshot" && event.payload["purpose"] == "main"
+}
+
+fn offered(event: &JournalEvent) -> bool {
+    main_snapshot(event) && event.payload["tool_name_mapping"][NAME] == NAME
+}
+
+pub(super) async fn visible_for_prefix(
+    runtime: &RuntimeService,
+    session: Uuid,
+    step: &Step,
+) -> Result<bool, RpcError> {
+    if step.approval_only || !step.model.capabilities.tools {
+        return Ok(false);
+    }
+    let config = step.model.config.clone();
+    runtime
+        .db(move |store| {
+            let pending = store.automatic_title_pending(session)?;
+            use crate::providers::continuation;
+            if !continuation::enabled(&config) {
+                return Ok(pending);
+            }
+            // Keep the original tool prefix on continuation routes even after the
+            // title is set. Runtime admission still forbids a second write.
+            let journal = store.observed_journal(session)?;
+            Ok(journal
+                .into_iter()
+                .filter(|event| {
+                    main_snapshot(event)
+                        && serde_json::from_value::<ProviderConfig>(
+                            event.payload["provider_config"].clone(),
+                        )
+                        .is_ok_and(|prior| {
+                            prior.profile == config.profile && continuation::enabled(&prior)
+                        })
+                })
+                .max_by_key(|event| event.seq.parse::<u64>().ok())
+                .map_or(pending, |event| offered(&event)))
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Args {
+    title: String,
+}
+
+pub(super) async fn call(
+    runtime: &Arc<RuntimeService>,
+    session: Uuid,
+    run: Uuid,
+    step: &Step,
+    slot: &CallSlot,
+    snapshot: Option<Uuid>,
+    args: Value,
+) -> Result<(), RpcError> {
+    let Some(snapshot) = snapshot.filter(|_| !step.approval_only && step.model.capabilities.tools)
+    else {
+        return runtime
+            .policy_rejection(session, slot, "title_tool_not_in_snapshot")
+            .await;
+    };
+    let step_id = step.id;
+    let allowed = runtime
+        .db(move |store| {
+            let journal = store.observed_journal(session)?;
+            Ok(journal
+                .into_iter()
+                .find(|event| event.event_id == snapshot)
+                .is_some_and(|event| {
+                    offered(&event)
+                        && event.payload["run_id"] == json!(run)
+                        && event.payload["step_id"] == json!(step_id)
+                }))
+        })
+        .await?;
+    if !allowed {
+        return runtime
+            .policy_rejection(session, slot, "title_tool_not_in_snapshot")
+            .await;
+    }
+    let Some(title) = serde_json::from_value::<Args>(args)
+        .ok()
+        .and_then(|args| normalize_automatic_title(&args.title))
+    else {
+        return runtime
+            .tool_rejection(session, slot, "invalid_automatic_title", true)
+            .await;
+    };
+
+    runtime.wait_control(session, run, step.id).await?;
+    let call_id = slot.call_id;
+    let args = json!({"title":title});
+    let hash = super::plan_tools::plan_hash(NAME, &args);
+    runtime.append(session, "tool.intent", json!({"run_id":run,"step_id":step_id,"call_id":call_id,
+        "plan":{"call_id":call_id,"name":NAME,"arguments":args,"risk":"allow","risk_reasons":["session-local title metadata"],"summary":"Set this session's automatic title","plan_hash":hash},"plan_hash":hash})).await?;
+    runtime.append(session, "tool.started", json!({"run_id":run,"step_id":step_id,"call_id":call_id,
+        "generation":runtime.generation,"plan_hash":hash,"meaning":"session-local metadata; no external effect"})).await?;
+
+    let cancel = runtime.token(session, run)?;
+    let deadline = Instant::now()
+        .checked_add(runtime.remaining(session, run)?)
+        .ok_or_else(|| problem("title tool deadline overflow"))?;
+    let write = runtime.db(move |store| {
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            return Err(problem("title tool cancelled or timed out before write"));
+        }
+        match store.append(EventDraft {
+            event_id: Uuid::new_v4(),
+            session_id: session,
+            kind: TITLE_EVENT.into(),
+            created_at: now(),
+            payload: args,
+        }) {
+            AppendOutcome::Committed(event) => Ok(event),
+            AppendOutcome::RejectedBeforeWrite(error)
+            | AppendOutcome::Indeterminate { error, .. } => Err(error),
+        }
+    });
+    let outcome = match super::plan_tools::guarded_data(
+        runtime,
+        session,
+        run,
+        step_id,
+        call_id,
+        super::plan_tools::DataGuard {
+            plan_hash: &hash,
+            write: true,
+        },
+        write,
+    )
+    .await
+    {
+        Err(outcome) => outcome,
+        Ok(Ok(event)) => {
+            runtime.emit("session.event", json!({"session_id":session,"event":event}));
+            ToolOutcome {
+                status: "completed".into(),
+                effect: "write".into(),
+                result: json!({"title":event.payload["title"]}),
+                artifacts: Vec::new(),
+            }
+        }
+        Ok(Err(error)) => {
+            let unknown = error.code == STORAGE_ERROR;
+            if unknown {
+                runtime.poison();
+                return Err(error);
+            }
+            ToolOutcome {
+                status: "failed".into(),
+                effect: "none".into(),
+                result: json!({"code":"automatic_title_not_set","message":error.message}),
+                artifacts: Vec::new(),
+            }
+        }
+    };
+    let failed = outcome.status == "failed";
+    runtime.settle(session, slot, outcome, failed, false).await
+}

@@ -1,0 +1,474 @@
+use super::{
+    Bridge, ClientReference, CoreEvent, EVENT_LIMIT, FrameError, Host, Lifecycle, OutputFrame,
+    QUEUE_LIMIT, Record, Registry, RpcError, Uuid, Value, dispatch_timeout, json, offline, wire,
+};
+use crate::workbench_worker::{WorkerReloadSettings, WorkspaceForward, credential_frame};
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Mutex, atomic::AtomicU64},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+    sync::{broadcast, mpsc, oneshot},
+};
+use tokio_util::sync::CancellationToken;
+
+const START_TIMEOUT: Duration = Duration::from_secs(20);
+const STOP_TIMEOUT: Duration = Duration::from_secs(6);
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(super) struct Worker {
+    pub instance_id: Uuid,
+    pub bridge: Arc<Bridge>,
+    pub reaped: CancellationToken,
+    pub registration_slots: Arc<super::Semaphore>,
+    registry: Arc<Registry>,
+    route_id: Uuid,
+    core_id: Uuid,
+    connections: tokio::sync::Mutex<HashMap<Uuid, Arc<WorkerClient>>>,
+    subscribed: Mutex<HashMap<Uuid, broadcast::Sender<Value>>>,
+    max_clients: usize,
+}
+pub(super) struct WorkerClient {
+    reference: Uuid,
+    pub events: broadcast::Sender<Value>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ready {
+    workspace_id: Uuid,
+    workspace_path: PathBuf,
+    device: u64,
+    inode: u64,
+    max_clients: usize,
+}
+#[derive(Deserialize)]
+struct ObservedWorkspace {
+    workspace_id: Uuid,
+    workspace_dir: PathBuf,
+    lifecycle: String,
+    revision: u64,
+}
+fn invalid_ready() -> RpcError {
+    RpcError::new(-32099, "workspace worker failed startup validation")
+}
+
+pub(super) async fn read_frame(
+    reader: &mut (impl AsyncBufReadExt + Unpin),
+) -> Result<Option<Vec<u8>>, FrameError> {
+    let mut result = Vec::new();
+    loop {
+        let available = reader.fill_buf().await.map_err(|_| FrameError::Io)?;
+        if available.is_empty() {
+            return if result.is_empty() {
+                Ok(None)
+            } else {
+                Err(FrameError::Truncated)
+            };
+        }
+        let newline = available.iter().position(|b| *b == b'\n');
+        let count = newline.unwrap_or(available.len());
+        if result.len().saturating_add(count) > wire::MAX_FRAME_BYTES {
+            return Err(FrameError::TooLarge);
+        }
+        result.extend_from_slice(&available[..count]);
+        reader.consume(count + usize::from(newline.is_some()));
+        if newline.is_some() {
+            if result.last() == Some(&b'\r') {
+                result.pop();
+            }
+            return Ok(Some(result));
+        }
+    }
+}
+
+impl Worker {
+    pub async fn start(host: &Host, record: Record) -> Result<Arc<Self>, RpcError> {
+        if host.stop.is_cancelled() {
+            return Err(offline());
+        }
+        let registry = host.registry.clone();
+        registry.verify(&record)?;
+        let worker_dir = registry
+            .worker_dir(record.id)
+            .map_err(|_| invalid_ready())?;
+        let mut command = Command::new(&host.core);
+        if let Some(config) = &host.config {
+            command.arg("--config").arg(config);
+            if !record.default {
+                command.current_dir(&registry.data);
+            }
+        }
+        command
+            .arg("--worker-provider-data")
+            .arg(&host.host_settings_dir)
+            .arg("--worker-harness-data")
+            .arg(&host.host_settings_dir);
+        let preface = if host.credential_reservations.is_empty() {
+            None
+        } else {
+            command.arg("--worker-credential-reservation-preface");
+            Some(
+                credential_frame::encode(&host.credential_reservations)
+                    .map_err(|_| invalid_ready())?,
+            )
+        };
+        if record.default {
+            command.arg("--worker-default-store");
+            for path in registry.protected_in_default(&record.path) {
+                if !host
+                    .credential_reservations
+                    .iter()
+                    .any(|(original, registered)| path == original || path == registered)
+                {
+                    command.arg("--worker-protect-path").arg(path);
+                }
+            }
+        }
+        command
+            .arg("--workbench-worker")
+            .arg(&worker_dir)
+            .arg("--worker-workspace")
+            .arg(&record.path)
+            .arg("--worker-protect")
+            .arg(&registry.data)
+            .arg("--worker-global-settings-dir")
+            .arg(&registry.data)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        if let Some(id) = record.core_id {
+            command.arg("--worker-workspace-id").arg(id.to_string());
+        }
+        for name in &host.remove_env {
+            command.env_remove(name);
+        }
+        let mut child = command.spawn().map_err(|_| invalid_ready())?;
+        let mut writer = child.stdin.take().ok_or_else(invalid_ready)?;
+        let mut reader = BufReader::new(child.stdout.take().ok_or_else(invalid_ready)?);
+        let (output, mut frames) = mpsc::channel::<OutputFrame>(QUEUE_LIMIT);
+        let stop = host.stop.child_token();
+        let reaped = CancellationToken::new();
+        let bridge = Arc::new(Bridge {
+            output,
+            pending: Mutex::new(HashMap::new()),
+            counter: AtomicU64::new(1),
+            stop: stop.clone(),
+        });
+        let writer_stop = stop.clone();
+        let writer_task = tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! { biased; _=writer_stop.cancelled()=>break, frame=frames.recv()=>frame };
+                let Some(frame) = frame else { break };
+                let result = tokio::select! { biased;
+                    _=writer_stop.cancelled()=>Err(()),
+                    result=async {writer.write_all(&frame.bytes).await?; writer.flush().await}=>result.map_err(|_|()),
+                };
+                let failed = result.is_err();
+                let _ = frame.flushed.send(result);
+                if failed {
+                    break;
+                }
+            }
+            // Drop stdin to give Core EOF rather than abrupt termination.
+            drop(writer);
+            writer_stop.cancel();
+        });
+        let monitor_bridge = bridge.clone();
+        let monitor_reaped = reaped.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _=stop.cancelled()=> {
+                    if tokio::time::timeout(STOP_TIMEOUT,child.wait()).await.is_err() { let _=child.kill().await; }
+                }
+                _=child.wait()=>{}
+            }
+            monitor_bridge.disconnect();
+            let _ = writer_task.await;
+            monitor_reaped.cancel();
+        });
+        let startup_guard = bridge.stop.clone().drop_guard();
+        let startup = async {
+            if let Some(bytes) = preface {
+                let (flushed, receipt) = oneshot::channel();
+                bridge
+                    .output
+                    .send(OutputFrame { bytes, flushed })
+                    .await
+                    .map_err(|_| invalid_ready())?;
+                receipt
+                    .await
+                    .map_err(|_| invalid_ready())?
+                    .map_err(|_| invalid_ready())?;
+            }
+            read_frame(&mut reader)
+                .await
+                .map_err(|_| invalid_ready())?
+                .ok_or_else(invalid_ready)
+        };
+        let checked = async {
+            let first = tokio::select! { biased;
+                _=bridge.stop.cancelled()=>return Err(invalid_ready()),
+                frame=tokio::time::timeout(START_TIMEOUT, startup)=>frame
+            }
+            .map_err(|_| invalid_ready())??;
+            let frame: Value = super::strict_json::parse(&first).map_err(|_| invalid_ready())?;
+            if wire::validate_request(&frame).is_err()
+                || frame.get("id").is_some()
+                || frame.get("result").is_some()
+                || frame.get("error").is_some()
+                || frame["method"] != "workbench.ready"
+            {
+                return Err(invalid_ready());
+            }
+            let ready: Ready =
+                serde_json::from_value(frame["params"].clone()).map_err(|_| invalid_ready())?;
+            if ready.workspace_path != record.path
+                || ready.device != record.identity.device
+                || ready.inode != record.identity.inode
+                || ready.max_clients == 0
+                || ready.workspace_id.is_nil()
+                || record.core_id.is_some_and(|id| id != ready.workspace_id)
+            {
+                return Err(invalid_ready());
+            }
+            registry.verify(&record)?;
+            registry.bind(record.id, ready.workspace_id)?;
+            Ok(ready)
+        }
+        .await;
+        let ready = match checked {
+            Ok(ready) => ready,
+            Err(error) => {
+                bridge.disconnect();
+                // Prevent a retry from opening the same Datadir before this child releases it.
+                reaped.cancelled().await;
+                return Err(error);
+            }
+        };
+        let _ = startup_guard.disarm();
+        let worker = Arc::new(Self {
+            instance_id: Uuid::new_v4(),
+            bridge,
+            reaped,
+            registration_slots: Arc::new(super::Semaphore::new(32)),
+            registry,
+            route_id: record.id,
+            core_id: ready.workspace_id,
+            connections: tokio::sync::Mutex::new(HashMap::new()),
+            subscribed: Mutex::new(HashMap::new()),
+            max_clients: ready.max_clients,
+        });
+        let input_worker = worker.clone();
+        tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! { biased;
+                    _=input_worker.bridge.stop.cancelled()=>break,
+                    frame=read_frame(&mut reader)=>frame,
+                };
+                let Ok(Some(frame)) = frame else { break };
+                let Ok(value) = super::strict_json::parse(&frame) else {
+                    break;
+                };
+                if value.get("method").is_none()
+                    || value.get("result").is_some()
+                    || value.get("error").is_some()
+                {
+                    if input_worker.bridge.response(&value).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                if wire::validate_request(&value).is_err()
+                    || value.get("id").is_some()
+                    || value["method"] != "workbench.event"
+                {
+                    break;
+                }
+                let Ok(event) = serde_json::from_value::<CoreEvent>(value["params"].clone()) else {
+                    break;
+                };
+                if event.event["method"] == "workspace.changed"
+                    && input_worker
+                        .observe(&event.event["params"]["workspace"])
+                        .is_err()
+                {
+                    break;
+                }
+                let routes = input_worker.subscribed.lock().unwrap();
+                if let Some(route) = routes.get(&event.client_ref) {
+                    let _ = route.send(event.event);
+                }
+            }
+            input_worker.bridge.disconnect();
+        });
+        Ok(worker)
+    }
+    pub async fn connect(
+        &self,
+        client_id: Uuid,
+        closed: &CancellationToken,
+    ) -> Result<Arc<WorkerClient>, RpcError> {
+        let mut conns = self.connections.lock().await;
+        if closed.is_cancelled() || self.bridge.stop.is_cancelled() {
+            return Err(offline());
+        }
+        if let Some(client) = conns.get(&client_id) {
+            return Ok(client.clone());
+        }
+        if conns.len() >= self.max_clients {
+            return Err(RpcError::new(wire::CAPACITY_FULL, "client capacity full"));
+        }
+        let result = self
+            .bridge
+            .request_with_timeout("workbench.client.open", json!({}), CLIENT_TIMEOUT)
+            .await;
+        let reference = match result {
+            Ok(result) => match serde_json::from_value::<ClientReference>(result) {
+                Ok(reference) if !reference.client_ref.is_nil() => reference.client_ref,
+                _ => {
+                    self.bridge.disconnect();
+                    return Err(offline());
+                }
+            },
+            Err(error) => {
+                if matches!(error.code, super::BRIDGE_TIMEOUT | super::BRIDGE_OFFLINE) {
+                    self.bridge.disconnect();
+                }
+                return Err(error);
+            }
+        };
+        {
+            let mut routes = self.subscribed.lock().unwrap();
+            if routes.contains_key(&reference) {
+                self.bridge.disconnect();
+                return Err(offline());
+            }
+            let (events, _) = broadcast::channel(EVENT_LIMIT);
+            let client = Arc::new(WorkerClient { reference, events });
+            routes.insert(reference, client.events.clone());
+            conns.insert(client_id, client.clone());
+            if !closed.is_cancelled() {
+                return Ok(client);
+            }
+        }
+        self.close_locked(&mut conns, client_id).await;
+        Err(offline())
+    }
+    async fn close_locked(&self, conns: &mut HashMap<Uuid, Arc<WorkerClient>>, client_id: Uuid) {
+        if let Some(client) = conns.remove(&client_id) {
+            self.subscribed.lock().unwrap().remove(&client.reference);
+            if !self.bridge.stop.is_cancelled()
+                && !self
+                    .bridge
+                    .request_with_timeout(
+                        "workbench.client.close",
+                        json!(ClientReference {
+                            client_ref: client.reference
+                        }),
+                        CLIENT_TIMEOUT,
+                    )
+                    .await
+                    .is_ok_and(|r| r == json!({}))
+            {
+                self.bridge.disconnect();
+            }
+        }
+    }
+    pub async fn close(&self, client_id: Uuid) {
+        let mut conns = self.connections.lock().await;
+        self.close_locked(&mut conns, client_id).await;
+    }
+    pub async fn forward(
+        &self,
+        client: &WorkerClient,
+        request: Value,
+        team_enabled_by_default: bool,
+    ) -> Result<Value, RpcError> {
+        let record = self.registry.get(self.route_id)?;
+        if let Err(error) = self.registry.verify(&record) {
+            self.bridge.disconnect();
+            return Err(error);
+        }
+        let timeout = dispatch_timeout(&request);
+        let result = self
+            .bridge
+            .request_with_timeout(
+                "workbench.forward",
+                json!(WorkspaceForward {
+                    client_ref: client.reference,
+                    request,
+                    team_enabled_by_default,
+                }),
+                timeout,
+            )
+            .await?;
+        if !result.is_object() && !result.is_array() && !result.is_null() {
+            self.bridge.disconnect();
+            return Err(offline());
+        }
+        Ok(result)
+    }
+    pub async fn reload_settings(&self, provider: bool, harness: bool) -> Result<(), RpcError> {
+        if self.bridge.stop.is_cancelled() {
+            return if self.reaped.is_cancelled() {
+                Ok(())
+            } else {
+                Err(offline())
+            };
+        }
+        let result = self
+            .bridge
+            .request_with_timeout(
+                "workbench.worker.reload_settings",
+                json!(WorkerReloadSettings { provider, harness }),
+                RELOAD_TIMEOUT,
+            )
+            .await;
+        match result {
+            Ok(reply) if reply == json!({}) => Ok(()),
+            Ok(_) => {
+                if !self.bridge.stop.is_cancelled() {
+                    self.bridge.disconnect();
+                }
+                Err(offline())
+            }
+            Err(error) => {
+                if !self.bridge.stop.is_cancelled() {
+                    self.bridge.disconnect();
+                }
+                Err(error)
+            }
+        }
+    }
+    pub fn observe(&self, workspace: &Value) -> Result<(), RpcError> {
+        let value: ObservedWorkspace =
+            serde_json::from_value(workspace.clone()).map_err(|_| offline())?;
+        let row = self.registry.get(self.route_id)?;
+        if value.workspace_id != self.core_id || value.workspace_dir != row.path {
+            self.bridge.disconnect();
+            return Err(offline());
+        }
+        let archived = match value.lifecycle.as_str() {
+            "active" => false,
+            "archived" => true,
+            _ => return Err(offline()),
+        };
+        self.registry.observe(
+            self.route_id,
+            self.core_id,
+            Lifecycle {
+                revision: value.revision,
+                archived,
+            },
+        )
+    }
+}

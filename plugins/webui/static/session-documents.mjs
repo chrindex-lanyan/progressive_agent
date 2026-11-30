@@ -1,0 +1,274 @@
+import {activeSession,context,current} from './state.mjs';
+import {sha256} from './sha256.mjs';
+import {el} from './renderers/safe.mjs';
+import {validInputDocuments} from './document-uploads.mjs';
+import {uploadId} from './upload-drafts.mjs';
+import {inputDocumentPreviewFormats} from './artifacts.mjs';
+
+const METHOD='session.input.documents.page', PAGE_SIZE=32;
+const closed=(value,fields)=>value&&typeof value==='object'&&!Array.isArray(value)
+  &&Object.keys(value).length===fields.length&&fields.every(field=>Object.hasOwn(value,field));
+const cursor=value=>typeof value==='string'&&value.length>0&&value.length<=1024
+  &&new TextEncoder().encode(value).length<=1024;
+const key=(input,document)=>input+':'+document;
+
+function checkedPage(result,requested){
+  if(!closed(result,['items','next_cursor'])||!Array.isArray(result.items)||result.items.length>PAGE_SIZE
+    ||(result.next_cursor!==null&&(!cursor(result.next_cursor)||result.next_cursor===requested||!result.items.length))
+    ||!result.items.every(item=>closed(item,['input_id','operation_id','consumed_by','document'])
+      &&uploadId(item.input_id)&&uploadId(item.operation_id)&&(item.consumed_by===null||uploadId(item.consumed_by))
+      &&validInputDocuments([item.document]))
+    ||new Set(result.items.map(item=>item.document.document_id)).size!==result.items.length){
+    throw Error('会话文档列表无效');
+  }
+  return result;
+}
+
+const GRANT='session.document_grant', CHUNK=49152, MAX_BYTES=8*1024*1024;
+const GRANT_FIELDS=['grant_id','source_session_id','consumer_session_id','document_id','format','reference','created_at'];
+const FORMATS=new Set(['pdf','docx','xlsx','pptx']);
+function validGrant(grant){
+  return closed(grant,GRANT_FIELDS)
+    &&['grant_id','source_session_id','consumer_session_id','document_id'].every(field=>uploadId(grant[field]))
+    &&grant.source_session_id!==grant.consumer_session_id&&FORMATS.has(grant.format)
+    &&closed(grant.reference,['sha256','bytes'])&&typeof grant.reference.sha256==='string'
+    &&/^[0-9a-f]{64}$/.test(grant.reference.sha256)&&Number.isSafeInteger(grant.reference.bytes)
+    &&grant.reference.bytes>0&&grant.reference.bytes<=MAX_BYTES
+    &&typeof grant.created_at==='string'&&Number.isFinite(Date.parse(grant.created_at));
+}
+function checkedGrants(result,session){
+  if(!closed(result,['grants'])||!Array.isArray(result.grants)||!result.grants.every(grant=>validGrant(grant)
+    &&(grant.source_session_id===session||grant.consumer_session_id===session))
+    ||new Set(result.grants.map(grant=>grant.grant_id)).size!==result.grants.length)throw Error('授权列表无效');
+  return result.grants;
+}
+const sameGrant=(a,b)=>a&&b&&GRANT_FIELDS.every(field=>field==='reference'
+  ?a.reference.sha256===b.reference.sha256&&a.reference.bytes===b.reference.bytes:a[field]===b[field]);
+
+async function readGrant(rpc,session,grant,isCurrent){
+  const bytes=new Uint8Array(grant.reference.bytes);
+  let offset=0,downloadId=null;
+  for(let page=0;offset<bytes.length;page++){
+    if(!isCurrent())return null;
+    if(page===4096)throw Error('文档分页超过上限');
+    const part=await rpc.call(GRANT+'.read',{session_id:session,grant_id:grant.grant_id,offset,limit:CHUNK,
+      ...(downloadId?{download_id:downloadId}:{})});
+    if(!isCurrent())return null;
+    if(!closed(part,['data_base64','next_offset','eof','bytes','download_id'])||part.bytes!==bytes.length
+      ||!uploadId(part.download_id)||(downloadId&&part.download_id!==downloadId)
+      ||!Number.isSafeInteger(part.next_offset)||part.next_offset<=offset||part.next_offset>bytes.length
+      ||part.next_offset-offset>CHUNK||part.eof!==(part.next_offset===bytes.length)
+      ||typeof part.data_base64!=='string'||part.data_base64.length!==4*Math.ceil((part.next_offset-offset)/3)){
+      throw Error('文档分块元数据无效');
+    }
+    const raw=atob(part.data_base64);
+    if(raw.length!==part.next_offset-offset||btoa(raw)!==part.data_base64)throw Error('文档分块编码无效');
+    for(let i=0;i<raw.length;i++)bytes[offset+i]=raw.charCodeAt(i);
+    offset=part.next_offset;downloadId=part.download_id;
+  }
+  const hash=await sha256(bytes,{isCurrent});
+  if(!isCurrent())return null;
+  if(hash!==grant.reference.sha256)throw Error('文档 SHA-256 校验失败');
+  return bytes;
+}
+
+export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},onClose=()=>{},urlApi=globalThis.URL}){
+  let view=null, rendered='';
+  const available=()=>state.authenticated&&!!state.session&&state.capabilities.has(METHOD)
+    &&state.data?.metadata?.lifecycle!=='deleted';
+  const grantAvailable=()=>state.authenticated&&activeSession(state)&&state.capabilities.has(GRANT);
+  const live=entry=>view===entry&&current(state,entry.ctx)&&state.connectionEpoch===entry.connection
+    &&state.workspaceId===entry.workspace&&(available()||grantAvailable());
+  const grantLive=entry=>live(entry)&&grantAvailable();
+  function release(entry){
+    if(entry.prepared?.url)urlApi.revokeObjectURL(entry.prepared.url);
+    entry.prepared=null;
+  }
+  function clear(){if(view)release(view);view=null;rendered='';}
+  function sync(){if(view&&(!live(view)||view.grantEnabled!==grantAvailable()))clear();}
+  function change(entry){entry.revision++;onChange();}
+  async function grantAction(entry,run,success){
+    if(!grantLive(entry)||entry.grantBusy)return;
+    const revision=entry.grantRevision;
+    const isCurrent=()=>grantLive(entry)&&entry.grantRevision===revision;
+    entry.grantBusy=true;entry.grantStatus='正在处理文档授权…';change(entry);
+    try{
+      await run(isCurrent);
+      if(isCurrent())entry.grantStatus=success;
+    }catch{
+      if(isCurrent()){release(entry);entry.grantStatus='无法完成授权操作，请刷新列表或手动重试。';}
+    }finally{
+      if(grantLive(entry)){
+        entry.grantBusy=false;
+        if(entry.refreshPending){entry.refreshPending=false;void refreshGrants(entry);}
+        else change(entry);
+      }
+    }
+  }
+  async function refreshGrants(entry){
+    if(!grantLive(entry)||entry.grantBusy)return;
+    release(entry);
+    return grantAction(entry,async isCurrent=>{
+      const grants=checkedGrants(await rpc.call(GRANT+'.list',{session_id:entry.ctx.session_id}),entry.ctx.session_id);
+      if(isCurrent())entry.grants=grants;
+    },'授权列表已刷新。');
+  }
+  async function createGrant(entry,item){
+    if(!grantLive(entry)||entry.grantBusy||!entry.items.includes(item)||item.consumed_by===null)return;
+    const consumer=entry.recipient.trim().toLowerCase(), source=entry.ctx.session_id;
+    if(!uploadId(consumer)||consumer===source){entry.grantStatus='请输入另一活动会话的 UUID。';change(entry);return;}
+    return grantAction(entry,async isCurrent=>{
+      const document=item.document;
+      const result=await rpc.call(GRANT+'.create',{source_session_id:source,consumer_session_id:consumer,document_id:document.document_id});
+      if(!grantLive(entry))return;
+      const grant=result?.grant;
+      if(!closed(result,['grant'])||!validGrant(grant)||grant.source_session_id!==source
+        ||grant.consumer_session_id!==consumer||grant.document_id!==document.document_id||grant.format!==document.format
+        ||grant.reference.sha256!==document.asset.sha256||grant.reference.bytes!==document.asset.bytes)throw Error('创建结果不匹配');
+      // The subscription may announce our own successful write before the RPC
+      // settles. Close the matching draft, but let the refresh own the list.
+      if(isCurrent())entry.grants=[...entry.grants.filter(row=>row.grant_id!==grant.grant_id),grant];
+      if(entry.grantItem===item&&entry.recipient.trim().toLowerCase()===consumer){entry.grantItem=null;entry.recipient='';}
+    },'已授予只读下载权限。');
+  }
+  async function revokeGrant(entry,grant){
+    if(!grantLive(entry)||entry.grantBusy||!entry.grants.includes(grant))return;
+    release(entry);
+    return grantAction(entry,async isCurrent=>{
+      const result=await rpc.call(GRANT+'.revoke',{session_id:entry.ctx.session_id,grant_id:grant.grant_id});
+      if(!closed(result,['revoked'])||typeof result.revoked!=='boolean')throw Error('撤销结果无效');
+      if(isCurrent())entry.grants=entry.grants.filter(row=>row!==grant);
+    },'授权已不可用；已经保存到本地的文件不会被删除。');
+  }
+  async function prepare(entry,grant){
+    if(!grantLive(entry)||entry.grantBusy||!entry.grants.includes(grant)||grant.consumer_session_id!==entry.ctx.session_id)return;
+    release(entry);
+    return grantAction(entry,async isCurrent=>{
+      const bytes=await readGrant(rpc,entry.ctx.session_id,grant,isCurrent);
+      if(bytes&&isCurrent())entry.prepared={grant,url:urlApi.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}))};
+    },'内容已校验，可保存到本地。');
+  }
+  async function save(doc,entry,grant){
+    if(!grantLive(entry)||entry.grantBusy||entry.prepared?.grant!==grant)return;
+    return grantAction(entry,async isCurrent=>{
+      // A separate session may have revoked after the last byte was read.
+      const grants=checkedGrants(await rpc.call(GRANT+'.list',{session_id:entry.ctx.session_id}),entry.ctx.session_id);
+      if(!isCurrent())return;
+      entry.grants=grants;
+      const verified=grants.find(row=>sameGrant(row,grant));
+      if(!verified)throw Error('授权已变更');
+      entry.prepared.grant=verified;
+      const link=el(doc,'a');link.href=entry.prepared.url;
+      link.download='shared-document-'+grant.document_id+'.'+grant.format;
+      doc.body.append(link);
+      try{link.click();}finally{link.remove();}
+    },'已请求保存到本地。');
+  }
+  function close(){clear();onChange();onClose();}
+  function open(){sync();if(!view)return load();}
+  function noteChanged(payload,{participant=false}={}){
+    const entry=view,session=payload?.session_id;
+    if(!entry||!grantLive(entry)||!uploadId(session)
+      ||(session!==entry.ctx.session_id&&(!participant||!entry.grants.some(row=>
+        row.source_session_id===session||row.consumer_session_id===session))))return;
+    release(entry);entry.grants=[];entry.grantRevision++;
+    if(entry.grantBusy){entry.refreshPending=true;change(entry);}
+    else void refreshGrants(entry);
+  }
+  async function load(next=false){
+    sync();
+    if((!available()&&!grantAvailable())||view?.busy)return;
+    const pageCursor=next?view?.next:null;
+    if(next&&!pageCursor)return;
+    if(!view)view={ctx:context(state),connection:state.connectionEpoch,workspace:state.workspaceId,
+      items:[],next:null,busy:false,error:false,revision:0,grantEnabled:grantAvailable(),grants:[],grantBusy:false,
+      grantStatus:'',grantItem:null,recipient:'',prepared:null,grantRevision:0,refreshPending:false};
+    const entry=view;
+    if(!available()){change(entry);return;}
+    entry.busy=true;entry.error=false;change(entry);
+    try{
+      const result=checkedPage(await rpc.call(METHOD,{session_id:entry.ctx.session_id,limit:PAGE_SIZE,
+        ...(pageCursor?{cursor:pageCursor}:{})}),pageCursor);
+      if(!live(entry))return;
+      entry.items=result.items;entry.next=result.next_cursor;
+    }catch{
+      if(live(entry))entry.error=true;
+    }finally{
+      if(live(entry)){entry.busy=false;entry.revision++;onChange();}
+    }
+  }
+  function render(doc,host,transcript){
+    sync();
+    const documents=available(), grants=grantAvailable(), shown=documents||grants, entry=view;
+    host.hidden=!shown;
+    if(!shown){host.replaceChildren();rendered='';return;}
+    const displayed=new Set([...transcript.querySelectorAll('.input-document[data-document-id]')].map(node=>
+      key(node.closest('[data-event-id]')?.dataset.eventId,node.dataset.documentId)));
+    const signature=JSON.stringify([state.epoch,state.connectionEpoch,state.capabilities.has('session.asset'),
+      inputDocumentPreviewFormats(state),documents,grants,entry?.revision??null,[...displayed]]);
+    if(signature===rendered)return;
+    rendered=signature;
+    const button=(text,action,disabled=false)=>{
+      const element=el(doc,'button','',text);
+      element.type='button';element.disabled=disabled;element.onclick=action;return element;
+    };
+    if(!entry){host.replaceChildren(button('会话文档',()=>load()));return;}
+    const actions=el(doc,'div','artifact-actions');
+    if(documents)actions.append(button('查看最新文档',()=>load(),entry.busy),
+      button('下一页',()=>load(true),entry.busy||!entry.next));
+    actions.append(button('收起列表',close));
+    const items=entry.items.filter(item=>!displayed.has(key(item.input_id,item.document.document_id)));
+    const note=entry.busy?'正在读取会话文档…'
+      :entry.error?'无法读取会话文档，请手动重试。'
+      :!entry.items.length?'此页没有会话文档。'
+      :!items.length?'此页文档已在对话记录中显示。':'会话文档 · 已接受的原件';
+    const status=el(doc,'p','hint',note);
+    status.setAttribute('role','status');
+    function sourceControls(item){
+      const controls=el(doc,'div','artifact-actions');
+      if(entry.grantItem!==item.document.document_id){
+        controls.append(button('授予只读下载',()=>{
+          if(grantLive(entry)&&!entry.grantBusy&&entry.items.includes(item)){
+            entry.grantItem=item.document.document_id;entry.recipient='';change(entry);
+          }
+        },entry.grantBusy));
+      }else{
+        const input=el(doc,'input');input.type='text';input.maxLength=80;input.value=entry.recipient;
+        input.placeholder='接收会话 UUID';input.setAttribute('aria-label','接收会话 UUID');input.disabled=entry.grantBusy;
+        input.oninput=()=>{entry.recipient=input.value;};
+        controls.append(input,button('确认授权',()=>createGrant(entry,item),entry.grantBusy),
+          button('取消授权编辑',()=>{entry.grantItem=null;entry.recipient='';change(entry);},entry.grantBusy));
+      }
+      return controls;
+    }
+    const rows=(documents?entry.items:[]).flatMap(item=>{
+      const visible=items.includes(item), mayGrant=grants&&item.consumed_by!==null;
+      if(!visible&&!mayGrant)return [];
+      const nodes=visible?documentNodes(doc,[item.document]):[el(doc,'div','hint',
+        item.document.format.toUpperCase()+' · 对话记录中的原件 · '+item.document.document_id)];
+      for(const node of nodes){
+        if(visible)node.append(el(doc,'p','hint',item.consumed_by===null?'待处理输入':'已纳入运行'));
+        if(mayGrant)node.append(sourceControls(item));
+      }
+      return nodes;
+    });
+    const grantPanel=el(doc,'section','');
+    if(grants){
+      grantPanel.append(el(doc,'p','hint','文档授权仅限同一工作区的另一活动会话，只读、可撤销；不会自动提供给模型，也不会被继承。'));
+      grantPanel.append(button('查看文档授权',()=>refreshGrants(entry),entry.grantBusy));
+      const grantStatus=el(doc,'p','hint',entry.grantStatus);grantStatus.setAttribute('role','status');grantPanel.append(grantStatus);
+      for(const grant of entry.grants){
+        const incoming=grant.consumer_session_id===entry.ctx.session_id;
+        const row=el(doc,'div','artifact-actions');
+        row.append(el(doc,'span','hint',grant.format.toUpperCase()+' · '+grant.document_id+' · '
+          +(incoming?'来自 '+grant.source_session_id:'授予 '+grant.consumer_session_id)+' · '+grant.reference.bytes+' 字节'));
+        if(incoming)row.append(entry.prepared?.grant===grant
+          ?button('保存到本地',()=>save(doc,entry,grant),entry.grantBusy)
+          :button('准备下载',()=>prepare(entry,grant),entry.grantBusy));
+        row.append(button('撤销授权',()=>revokeGrant(entry,grant),entry.grantBusy));grantPanel.append(row);
+      }
+    }
+    host.replaceChildren(actions,...(grants?[grantPanel]:[]),...(documents?[status,...rows]:[]));
+  }
+  return {open,load,close,clear,sync,render,noteChanged};
+}

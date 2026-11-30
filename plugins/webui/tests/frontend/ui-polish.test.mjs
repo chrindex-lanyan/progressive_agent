@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {readFileSync} from 'node:fs';
+
+const read = name => readFileSync(new URL(`../../static/${name}`, import.meta.url), 'utf8');
+const styles = read('styles.css');
+const theme = read('theme.css');
+const html = read('index.html');
+
+function tokens(selector) {
+  const start = theme.indexOf(selector);
+  assert.ok(start >= 0, 'missing theme block ' + selector);
+  const block = theme.slice(start, theme.indexOf('}', start));
+  return Object.fromEntries([...block.matchAll(/--([\w-]+):\s*(#[0-9a-fA-F]{6})/g)].map(m => [m[1], m[2]]));
+}
+function luminance(hex) {
+  const channels = hex.slice(1).match(/../g).map(pair => parseInt(pair, 16) / 255)
+    .map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+function contrast(a, b) {
+  const [light, dark] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (light + 0.05) / (dark + 0.05);
+}
+
+for (const [name, selector] of [['light', ':root {'], ['dark', ':root[data-theme="dark"] {']]) {
+  test(`${name} theme keeps text and help copy legible on every surface`, () => {
+    const t = tokens(selector);
+    for (const surface of ['paper', 'soft', 'tint', 'canvas']) {
+      assert.ok(contrast(t.text, t[surface]) >= 4.5, `${name} text on ${surface}`);
+      assert.ok(contrast(t.muted, t[surface]) >= 4.5, `${name} muted on ${surface}`);
+    }
+    assert.ok(contrast(t['muted-strong'], t.paper) >= 4.5, `${name} strong muted on paper`);
+    assert.ok(contrast(t['field-line'], t['field-bg']) >= 3, `${name} field boundary`);
+    assert.ok(contrast(t['line-strong'], t.paper) >= 1.5, `${name} card boundary`);
+    assert.ok(contrast(t.blue, t['on-accent']) >= 4.5, `${name} accent label`);
+    for (const fill of ['blue-fill','fill-hover']) assert.ok(contrast(t['on-fill'],t[fill])>=4.5,name+' button label on '+fill);
+  });
+}
+
+test('dark workspace search has a visible boundary against its actual fill and sidebar', () => {
+  const t = tokens(':root[data-theme="dark"] {');
+  for (const surface of ['paper', 'soft']) assert.ok(contrast(t['field-line'],t[surface]) >= 3, surface);
+});
+
+test('composer attachment sits on the permission control row before the selector', () => {
+  const form = html.match(/<form id="composer-form"[\s\S]*?<\/form>/)[0];
+  const attachment = form.indexOf('id="composer-attachment-toggle"');
+  const permission = form.indexOf('id="composer-permission-mode"');
+  assert.ok(attachment >= 0 && permission > attachment, 'attachment must precede the permission selector');
+  assert.ok(form.indexOf('class="composer-controls"') < attachment, 'attachment is inside the shared control row');
+  assert.match(styles, /#composer-permission\{order:1;flex:0 1 auto/);
+  assert.match(styles, /\.composer-controls>\.composer-attachment-bar\{order:0;flex:none\}/);
+  assert.match(styles, /\.composer-attachment-bar\{display:flex;align-items:center;margin:0\}/);
+  assert.match(styles, /\.composer-footer button\{min-width:72px;min-height:34px;padding:4px 12px;font-size:12px;flex:none;white-space:nowrap\}/);
+  assert.match(styles, /\.composer-attachment-bar button[^}]*min-height:34px/);
+});
+
+test('provider switches share one grouped, aligned control surface', () => {
+  assert.match(styles, /\.settings-toggle-group\{grid-column:1\/-1;[\s\S]*?border:1px solid var\(--line\)/);
+  assert.match(styles, /\.settings-toggle-row\{display:flex;align-items:center;justify-content:space-between/);
+  assert.match(styles, /\.settings-toggle-input\[type=checkbox\]:checked\{background:var\(--blue\)/);
+});
+
+test('verbose authorization and workspace guidance moves into secondary help', () => {
+  for (const [trigger, panel] of [
+    ['authorization-help', 'authorization-help'],
+    ['root-grant-help', 'root-grant-help'],
+    ['ssh-grant-help', 'ssh-grant-help'],
+    ['history-grant-help', 'history-grant-help'],
+    ['workspace-archive-help', 'workspace-archive-help'],
+    ['workspace-identity-help', 'workspace-identity-help'],
+    ['settings-plugin-status-help', 'settings-plugin-status-help'],
+  ]) {
+    assert.match(html, new RegExp(`aria-controls="${trigger}"[^>]*>说明</button>`));
+    const block = html.match(new RegExp(`<span id="${panel}" class="field-help-panel"[^>]*hidden>([\\s\\S]*?)</span>`));
+    assert.ok(block, 'missing help panel ' + panel);
+    const visibleParagraphs = [...html.matchAll(/<p[^>]*class="[^"]*(?:hint|authorization-summary)[^"]*"[^>]*>([\s\S]*?)<\/p>/g)]
+      .map(m => m[1].replace(/<[^>]+>/g, ''));
+    assert.ok(!visibleParagraphs.some(text => text === block[1]), 'long guidance must not duplicate as a visible paragraph');
+  }
+  assert.match(html, /附加一个 Core 主机目录；立即生效，不启动运行。/);
+  assert.match(html, /只读列目录和读取文件；每次实际调用仍需审批。/);
+});
+
+test('both sidebars expose keyboard-operable width separators', () => {
+  for (const [id, panel, min, max] of [
+    ['sidebar-resizer', 'session-sidebar', '208', '480'],
+    ['inspector-resizer', 'inspector', '280', '640'],
+  ]) {
+    const tag = html.match(new RegExp(`<div id="${id}"[^>]*>`))?.[0];
+    assert.ok(tag, 'missing ' + id);
+    assert.match(tag, /role="separator"/);
+    assert.match(tag, /aria-orientation="vertical"/);
+    assert.match(tag, new RegExp(`aria-controls="${panel}"`));
+    assert.match(tag, new RegExp(`aria-valuemin="${min}"`));
+    assert.match(tag, new RegExp(`aria-valuemax="${max}"`));
+    assert.match(tag, /\btabindex="0"/);
+    assert.match(tag, /title="拖动调整宽度；双击恢复默认"/);
+  }
+  assert.match(styles, /#session-sidebar\{flex:0 0 var\(--sidebar-width,280px\)/);
+  assert.match(styles, /#inspector\{flex:0 0 var\(--inspector-width,360px\)/);
+  assert.match(styles, /@media\(max-width:700px\)\{[\s\S]*?#sidebar-resizer\{display:none\}/);
+  assert.match(styles, /@media\(max-width:1150px\)\{[\s\S]*?#inspector-resizer\{display:none\}/);
+});
+
+test('topbar navigation is a compact peer of the settings menu button', () => {
+  assert.match(html, /id="sidebar-toggle"[^>]*title="收起工作区导航"[^>]*><span aria-hidden="true">☰<\/span><\/button>/);
+  assert.doesNotMatch(html.match(/id="sidebar-toggle"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? '', />\s*导航\s*</);
+  assert.match(styles, /\.topbar #sidebar-toggle\{display:inline-flex;align-items:center;justify-content:center;gap:0;flex:none;width:34px;height:34px;min-height:34px;padding:0;font-size:19px/);
+  assert.match(styles, /\.app-menu-root \.app-menu-btn\{width:34px;height:34px;min-height:34px;padding:0;font-size:19px/);
+});
+
+test('login copy distinguishes a bad token, an expired session and a first visit', () => {
+  const app = read('app.mjs');
+  const rpc = read('rpc.mjs');
+  assert.match(app, /loginFailureText\(error,\{login,authenticated:wasAuthenticated\}\)/);
+  assert.match(app, /onError\(e,'login-message',\{login:true\}\)/);
+  assert.match(rpc, /if\(login\)return '登录 token 不正确，请检查后重新输入。'/);
+  assert.match(rpc, /return authenticated\?'登录已失效，请重新登录。':''/);
+  assert.doesNotMatch(app, /'登录已失效，请重新登录'/);
+});
+
+test('the no-model fallback title is wired into workbench and legacy creation', () => {
+  const app = read('app.mjs');
+  assert.match(app, /defaultTitle:defaultSessionTitle/);
+  assert.match(app, /const requested=title\|\|defaultSessionTitle\(\)/);
+  assert.match(app, /return '新会话 '/);
+});

@@ -1,0 +1,260 @@
+use super::history_access_tests::{record_artifact_call, result};
+use super::*;
+use crate::sandbox_launch_fds::{BASH_VIEW_MISSING_TARGET, BASH_VIEW_MISSING_TARGET_PATH};
+
+async fn install_bash_host(f: &mut Fixture, host: ToolHost) {
+    let runtime = RuntimeService::new(
+        f.runtime.store.clone(),
+        Arc::new(host),
+        f.runtime.provider.clone(),
+        f.runtime.provider_config.clone(),
+        f.runtime.live_settings(),
+        f.runtime.events.clone(),
+    );
+    runtime.recover().await.unwrap();
+    f.runtime = runtime;
+}
+
+fn fixture_bash_host(root: &std::path::Path) -> ToolHost {
+    let mut settings = ToolSettings::default();
+    settings.executors.insert(
+        "bash-fixture".into(),
+        crate::tools::ExecutorSpec {
+            program: "/usr/bin/bash".into(),
+            env_allowlist: Vec::new(),
+        },
+    );
+    ToolHost::new(root, settings).unwrap()
+}
+
+#[tokio::test]
+async fn bash_writable_preflight_names_the_rejected_script_without_approving_or_running() {
+    use crate::permission::PermissionMode;
+    for (name, code) in [
+        (
+            "command.execute",
+            "workspace_sandbox_protected_workspace_overlap",
+        ),
+        (
+            "job.start",
+            "workspace_sandbox_bash_git_metadata_unsupported",
+        ),
+    ] {
+        let mut f = fixture(Vec::new(), RuntimeSettings::default()).await;
+        if f.runtime.tools.context_info()["local_command_os_sandbox_available"] != true {
+            eprintln!("Bubblewrap runtime unavailable: skipping Bash preflight Core test");
+            return;
+        }
+        std::fs::create_dir(f.workspace.join("src")).unwrap();
+        let mut host = fixture_bash_host(&f.workspace);
+        if name == "command.execute" {
+            let protected = f.workspace.join(".progressive-agent");
+            std::fs::create_dir(&protected).unwrap();
+            host.protect(&protected).unwrap();
+        } else {
+            std::fs::create_dir_all(f.workspace.join("nested/.git")).unwrap();
+        }
+        install_bash_host(&mut f, host).await;
+        let config = f.runtime.session_configuration(f.session).await.unwrap();
+        f.runtime
+            .set_permission_mode(
+                f.session,
+                Uuid::new_v4(),
+                config["revision"].as_u64().unwrap(),
+                PermissionMode::WorkspaceWrite,
+                false,
+            )
+            .await
+            .unwrap();
+        let (run, step) = admission_owner(&f).await;
+        let slot = CallSlot {
+            index: 0,
+            provider_tool_id: "bash-fixture".into(),
+            call_id: Uuid::new_v4(),
+            primary_result_event_id: Uuid::new_v4(),
+            name: name.into(),
+            provider_tool_name: wire_tool_name(name).into(),
+            raw_arguments: json!({
+                "description":"Check an isolated synthetic batch",
+                "scripts":[
+                    {"executor":"bash-fixture","args":["-c","printf child > child.txt"],"cwd":"src"},
+                    {"executor":"bash-fixture","args":["-c","printf root > root.txt"]}
+                ]
+            }).to_string(),
+        };
+        record_artifact_call(&f, run, &step, &slot).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            f.runtime.call(f.session, run, &step, &slot),
+        )
+        .await
+        .expect("a failed scope has no approval to wait for")
+        .unwrap();
+        let history = events(&f).await;
+        let outcome = result(&history, slot.call_id);
+        assert_eq!(outcome["status"], "failed", "{outcome}");
+        assert_eq!(outcome["effect"], "none");
+        assert_eq!(outcome["result"]["code"], code);
+        assert_eq!(outcome["result"]["format_error"], false);
+        assert_eq!(outcome["result"]["preflight"]["ordinal"], 1);
+        let hint = outcome["result"]["preflight"]["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("No approval is pending")
+                && hint.contains("read-only")
+                && hint.contains("cwd")
+        );
+        assert!(history.iter().all(|event| !matches!(
+            event.kind.as_str(),
+            "tool.intent" | "tool.started" | "approval.requested"
+        )));
+        assert!(!f.workspace.join("src/child.txt").exists());
+        assert!(!f.workspace.join("root.txt").exists());
+    }
+}
+
+#[tokio::test]
+async fn bash_03_core_reviews_failed_exec_and_timeout_but_not_confirmed_exits() {
+    const UNCONFIRMED: &str = "workspace_sandbox_execution_unconfirmed";
+    const AMBIGUOUS: &str = "workspace_sandbox_exit_status_ambiguous";
+    for (flag, command, expected, expected_stdout, diagnostic) in [
+        (
+            "-lc",
+            "grep -Fx 'fixture line' source.txt",
+            Ok(0),
+            "fixture line\n",
+            "",
+        ),
+        ("-c", "grep -Fx absent source.txt", Ok(1), "", ""),
+        (
+            "-c",
+            "cmake() { printf 'cmake ran'; }; cd missing-directory && cmake",
+            Ok(1),
+            "",
+            "missing-directory: No such file or directory",
+        ),
+        ("-c", "((0))", Ok(1), "", ""),
+        ("-c", "exit 126", Ok(126), "", ""),
+        ("-c", "exit 127", Ok(127), "", ""),
+        ("-c", "kill -TERM $$", Err(AMBIGUOUS), "", ""),
+        (
+            "-c",
+            "printf started; sleep 4",
+            Err("timeout"),
+            "started",
+            "",
+        ),
+        (
+            "-c",
+            "printf should-not-run",
+            Err(UNCONFIRMED),
+            "",
+            BASH_VIEW_MISSING_TARGET_PATH,
+        ),
+    ] {
+        let mut f = fixture(Vec::new(), RuntimeSettings::default()).await;
+        if f.runtime.tools.context_info()["local_command_os_sandbox_available"] != true
+            || !crate::sandbox_launch_fds::bwrap_advertises_read_only_fd_mounts()
+        {
+            eprintln!(
+                "Bubblewrap runtime or --ro-bind-fd unavailable: skipping Bash view Core test"
+            );
+            return;
+        }
+        std::fs::write(f.workspace.join("source.txt"), "fixture line\n").unwrap();
+        let host = fixture_bash_host(&f.workspace);
+        install_bash_host(&mut f, host).await;
+        set_fixture_read_only(&f).await;
+        let (run, step) = admission_owner(&f).await;
+        let scripts = if expected.is_ok_and(|code| code != 0) {
+            json!([
+                {"executor":"bash-fixture","args":[flag,command]},
+                {"executor":"bash-fixture","args":["-c","printf should-not-run"]}
+            ])
+        } else {
+            json!([{"executor":"bash-fixture","args":[flag,command]}])
+        };
+        let slot = CallSlot {
+            index: 0,
+            provider_tool_id: "bash-fixture".into(),
+            call_id: Uuid::new_v4(),
+            primary_result_event_id: Uuid::new_v4(),
+            name: "command.execute".into(),
+            provider_tool_name: "command_execute".into(),
+            raw_arguments: json!({
+                "description":"Check a synthetic Bash exit",
+                "scripts":scripts,
+                "timeout_ms":if expected == Err("timeout") { 800 } else { 5000 }
+            })
+            .to_string(),
+        };
+        record_artifact_call(&f, run, &step, &slot).await;
+        let call = f.runtime.call(f.session, run, &step, &slot);
+        tokio::time::timeout(Duration::from_secs(6), async {
+            if expected == Err(UNCONFIRMED) {
+                BASH_VIEW_MISSING_TARGET.scope((), call).await
+            } else {
+                call.await
+            }
+        })
+        .await
+        .expect("Bash view should not wait for human approval")
+        .unwrap();
+        let history = events(&f).await;
+        let outcome = result(&history, slot.call_id);
+        let data = &outcome["result"];
+        let scripts = data["scripts"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{outcome}"));
+        assert_eq!(scripts.len(), 1, "{outcome}");
+        let script = &scripts[0];
+        assert_eq!(
+            script["execution_boundary"],
+            "bubblewrap_read_only_workspace_view"
+        );
+        assert_eq!(script["reaped"], true, "{outcome}");
+        assert_eq!(script["stdout"]["preview"], expected_stdout, "{outcome}");
+        assert_eq!(script["stdout"]["bytes"], expected_stdout.len());
+        let stderr = script["stderr"]["preview"].as_str().unwrap();
+        if diagnostic.is_empty() {
+            assert!(stderr.is_empty(), "{outcome}");
+        } else {
+            assert!(stderr.contains(diagnostic), "{outcome}");
+        }
+        assert_eq!(data["business_success"], expected == Ok(0));
+        assert_eq!(data["output_complete"], expected.is_ok());
+        if let Ok(code) = expected {
+            assert_eq!(outcome["status"], "completed", "{outcome}");
+            assert_eq!(outcome["effect"], "confirmed", "{outcome}");
+            assert_eq!(script["exit_code"], code, "{outcome}");
+            assert!(script["code"].is_null(), "{outcome}");
+            if code != 0 {
+                assert_eq!(
+                    data["not_started"],
+                    json!([
+                        {"ordinal":1,"status":"not_started","code":"previous_business_failure"}
+                    ])
+                );
+            }
+        } else {
+            assert_eq!(outcome["status"], "unknown", "{outcome}");
+            assert_eq!(outcome["effect"], "unknown", "{outcome}");
+            assert_eq!(data["code"], expected.unwrap_err(), "{outcome}");
+            if expected == Err(UNCONFIRMED) {
+                assert!(
+                    script["exit_code"].as_i64().is_some_and(|code| code != 0),
+                    "{outcome}"
+                );
+            }
+        }
+        assert_eq!(
+            f.runtime.lock().sessions[&f.session].controls.needs_review,
+            expected.is_err()
+        );
+        assert!(
+            !history
+                .iter()
+                .any(|event| event.kind == "approval.requested")
+        );
+        assert!(f.mock.requests.lock().unwrap().is_empty());
+    }
+}

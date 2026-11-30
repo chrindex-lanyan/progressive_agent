@@ -1,0 +1,300 @@
+import {$,status} from './dom.mjs';
+import {el} from '../renderers/safe.mjs';
+import {operationId} from '../state.mjs';
+import {humanizeError} from '../rpc.mjs';
+
+export const WORKSPACE_LIFECYCLE_CAPABILITIES = Object.freeze(['workspace.get','workspace.list','workspace.archive','workspace.restore']);
+export const workspaceStateSupported = state => !!state?.authenticated && state.capabilities?.has?.('workspace.get') === true;
+export const workspaceLifecycleSupported = state => !!state?.authenticated && WORKSPACE_LIFECYCLE_CAPABILITIES.every(cap => state.capabilities?.has?.(cap));
+const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) && value !== '00000000-0000-0000-0000-000000000000';
+function parseWorkspace(value, current = false) {
+  if (!value || !uuid(value.workspace_id) || !['active','archived'].includes(value.lifecycle)
+      || !Number.isSafeInteger(value.revision) || value.revision < 1 || typeof value.workspace_dir !== 'string'
+      || typeof value.path_utf8 !== 'boolean' || (current && typeof value.execution_available !== 'boolean')) throw Error('工作区状态格式无效，请刷新。');
+  if (current && value.lifecycle === 'archived' && value.execution_available) throw Error('工作区执行状态不一致，请刷新。');
+  return {...value};
+}
+const label = value => value === 'archived' ? '已归档' : '活动';
+
+export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOpenMerge = () => false, onOpenMerge = () => false, onStatus = (message, kind) => { if ($('workspace-lifecycle-status')) status('workspace-lifecycle-status',message,kind); }} = {}) {
+  let generation = 0, connection = state.connectionEpoch, reading = null, mutation = null, stale = true, rows = [], filter = 'active', placeholderStatus = true;
+  let directorySignature = '';
+  const readable = () => workspaceStateSupported(state);
+  const supported = () => workspaceLifecycleSupported(state);
+  function clear({loading = false} = {}) {
+    generation++; reading = null; mutation = null; stale = true; rows = []; filter = 'active'; state.workspaceLifecycle = null; state.workspaceLifecycleLoading = loading;
+    connection = state.connectionEpoch;
+    const select = $('workspace-lifecycle-filter'); if (select) select.value = filter;
+    onStatus('尚未读取工作区状态。');placeholderStatus = true;
+  }
+  function sync() {
+    if (connection !== state.connectionEpoch) clear({loading: readable()});
+    else if (!readable() && (state.workspaceLifecycle || state.workspaceLifecycleLoading || reading || mutation)) clear();
+    else if (!supported() && (rows.length || mutation || reading?.list)) {
+      rows = []; mutation = null;
+      if (reading?.list) { reading = null; state.workspaceLifecycleLoading = false; }
+    }
+    render();
+  }
+  function render() {
+    const section = $('workspace-lifecycle'); if (section) section.hidden = !supported();
+    const workspace = state.workspaceLifecycle;
+    for (const [id,value] of Object.entries({
+      'workspace-lifecycle-id': workspace?.workspace_id ?? '尚未读取',
+      'workspace-lifecycle-path': workspace?.workspace_dir ?? '尚未读取',
+      'workspace-lifecycle-state': workspace ? label(workspace.lifecycle) + (stale ? '（待核对）' : '') : '尚未读取',
+      'workspace-lifecycle-revision': workspace?.revision ?? '尚未读取',
+    })) { const node = $(id); if (node) node.textContent = String(value); }
+    const disabled = !supported() || stale || !!reading || !!mutation || !workspace;
+    const archive = $('workspace-lifecycle-archive'), restore = $('workspace-lifecycle-restore');
+    if (archive) archive.disabled = disabled || workspace?.lifecycle !== 'active' || !workspace?.execution_available;
+    if (restore) restore.disabled = disabled || workspace?.lifecycle !== 'archived';
+    const merge = $('workspace-lifecycle-merge');
+    if (merge) {
+      merge.hidden = !supported() || !canOpenMerge();
+      merge.disabled = disabled || workspace?.lifecycle !== 'active' || !workspace?.execution_available;
+    }
+    const mergeHelp = $('workspace-lifecycle-merge-help');
+    if (mergeHelp) mergeHelp.hidden = !supported() || !canOpenMerge();
+    const refresh = $('workspace-lifecycle-refresh'); if (refresh) refresh.disabled = !supported() || !!reading || !!mutation;
+    const select = $('workspace-lifecycle-filter'); if (select) select.disabled = !supported() || !!reading || !!mutation;
+    const known = $('settings-workspace-known'), knownSection = $('workspace-known-directories');
+    if (known && knownSection) {
+      const directories = [...new Set((supported() ? rows : []).filter(row => row.path_utf8 && row.workspace_dir).map(row => row.workspace_dir))];
+      const signature = JSON.stringify(directories);
+      if (signature !== directorySignature) {
+        directorySignature = signature;
+        const placeholder = el(document, 'option', '', '请选择目录，或在下面输入新路径');
+        placeholder.value = ''; known.replaceChildren(placeholder);
+        for (const path of directories) {
+          const option = el(document, 'option', '', path); option.value = path; known.append(option);
+        }
+      }
+      knownSection.hidden = !directories.length;
+    }
+    const list = $('workspace-lifecycle-list');
+    if (list) list.replaceChildren(...rows.filter(row=>filter==='all'||row.lifecycle===filter).map(row => {
+      const item = el(document,'li','card');
+      item.append(el(document,'strong','',label(row.lifecycle) + (row.current ? ' · 当前工作区' : '')),
+        el(document,'p','history-reference',row.workspace_dir),el(document,'p','hint',`ID：${row.workspace_id} · 修订 ${row.revision}`));
+      return item;
+    }));
+  }
+  function accept(value, forceNotify = false) {
+    const workspace = parseWorkspace(value,true), previous = state.workspaceLifecycle;
+    if (previous && previous.workspace_id !== workspace.workspace_id) throw Error('当前工作区已变化，请重新连接。');
+    if (previous && workspace.revision < previous.revision) return false;
+    if (previous && workspace.revision === previous.revision && workspace.lifecycle !== previous.lifecycle) throw Error('工作区修订状态不一致，请刷新。');
+    const changed = JSON.stringify(previous) !== JSON.stringify(workspace);
+    state.workspaceLifecycle = workspace;
+    if (changed || forceNotify) onChange();
+    return true;
+  }
+  async function refresh({list = false, quiet = false} = {}) {
+    const allowed = () => list ? supported() : readable();
+    sync(); if (!allowed() || mutation) return false;
+    const epoch = generation, socket = state.connectionEpoch;
+    if (reading) {
+      if (!list) return false;
+      const inflight=reading, result=await inflight.done;
+      if (generation!==epoch||state.connectionEpoch!==socket||!allowed()) return false;
+      return inflight.list ? result : refresh({list,quiet});
+    }
+    let complete, success=false, stateRead=false;
+    const token = {list,done:new Promise(resolve=>{complete=resolve;})};
+    const valid = () => allowed() && generation === epoch && state.connectionEpoch === socket && reading === token;
+    if (!state.workspaceLifecycle) state.workspaceLifecycleLoading = true;
+    reading = token; render();
+    if (!quiet) onStatus('正在读取工作区状态…');
+    try {
+      const result = await rpc.call('workspace.get',{});
+      if (!valid()) return false;
+      const wasLoading = state.workspaceLifecycleLoading;
+      state.workspaceLifecycleLoading = false;
+      if (!accept(result?.workspace, wasLoading)) { stale = true; if (wasLoading) onChange(); return false; }
+      stale = false; stateRead = true;
+      if (list) {
+        const result = await rpc.call('workspace.list',{lifecycle:'all'});
+        if (!valid()) return false;
+        stateRead = false; // A contradictory identity response must fail closed.
+        if (result?.current_workspace_id !== state.workspaceLifecycle.workspace_id || result.management_scope !== 'current_workspace'
+            || !Array.isArray(result.workspaces) || result.workspaces.length > 10000) throw Error('工作区列表不匹配，请刷新。');
+        const parsed = result.workspaces.map(row => {
+          const value = parseWorkspace(row);
+          if (typeof row.current !== 'boolean' || row.current !== (value.workspace_id === result.current_workspace_id)) throw Error('工作区列表状态不一致，请刷新。');
+          if (row.current && (value.revision !== state.workspaceLifecycle.revision || value.lifecycle !== state.workspaceLifecycle.lifecycle)) throw Error('读取期间工作区已变化，请刷新。');
+          return value;
+        });
+        if (new Set(parsed.map(row => row.workspace_id)).size !== parsed.length) throw Error('工作区列表包含重复身份。');
+        rows = parsed; stateRead = true;
+      }
+      if (!quiet) {
+        onStatus('已读取。这里只能归档或恢复当前身份；管理其他身份须先停机选择工作区 ID，核对目录后重启。','is-ok');
+        placeholderStatus = false;
+      } else if (placeholderStatus && state.workspaceLifecycle) {
+        // Quiet reconciliation still must replace the initial placeholder,
+        // otherwise the line says "尚未读取" after a successful read (WEBUI-B-07).
+        placeholderStatus = false;
+        onStatus('已读取工作区状态：'+label(state.workspaceLifecycle.lifecycle)+' · 修订 '+state.workspaceLifecycle.revision+'。','is-ok');
+      }
+      success = true; return true;
+    } catch (error) {
+      if (valid()) {
+        const wasLoading = state.workspaceLifecycleLoading;
+        state.workspaceLifecycleLoading = false;
+        if (!stateRead) {
+          stale = true; rows = [];
+          if (state.workspaceLifecycle?.execution_available) { state.workspaceLifecycle = {...state.workspaceLifecycle,execution_available:false}; onChange(); }
+          else if (wasLoading) onChange();
+        }
+        onStatus(humanizeError(error).slice(0,700),'is-error');placeholderStatus = false;
+      }
+      return false;
+    } finally {
+      if (reading === token) {
+        const wasLoading = state.workspaceLifecycleLoading;
+        reading = null; state.workspaceLifecycleLoading = false; render();
+        if (wasLoading && !stateRead) onChange();
+      }
+      complete(success);
+    }
+  }
+  function note(payload) {
+    sync(); if (!readable()) return false;
+    try {
+      state.workspaceLifecycleLoading = false;
+      if (!accept(payload?.workspace)) return false;
+      stale = true; rows = []; render(); return true;
+    } catch { stale = true; rows = []; render(); return false; }
+  }
+  function openMerge() {
+    sync(); const workspace = state.workspaceLifecycle;
+    if (!supported() || !canOpenMerge() || stale || reading || mutation || !workspace
+        || workspace.lifecycle !== 'active' || !workspace.execution_available) return false;
+    // Opening review options never queues an archive or creates a merge job.
+    return onOpenMerge({workspace_id:workspace.workspace_id,revision:workspace.revision}) === true;
+  }
+  async function change(lifecycle) {
+    sync(); const workspace = state.workspaceLifecycle;
+    if (!supported() || stale || reading || mutation || !workspace || !['active','archived'].includes(lifecycle) || workspace.lifecycle === lifecycle) return false;
+    const message = lifecycle === 'archived'
+      ? '归档当前工作区？项目文件、会话历史和资料会保留。所有会话将停止，历史与附加目录授权会撤销。'
+      : '恢复当前工作区？会话仍保持停止，需要手动恢复运行；历史与附加目录权限需要重新授权。';
+    if (typeof globalThis.confirm !== 'function' || !globalThis.confirm(message)) return false;
+    const token = {}, epoch = generation, socket = state.connectionEpoch;
+    const valid = () => supported() && generation === epoch && state.connectionEpoch === socket && mutation === token;
+    const params = {workspace_id:workspace.workspace_id,expected_revision:workspace.revision,operation_id:operationId(),confirm:true};
+    mutation = token; render(); onStatus(lifecycle === 'archived' ? '正在归档工作区…' : '正在恢复工作区…');
+    try {
+      const result = await rpc.call(lifecycle === 'archived' ? 'workspace.archive' : 'workspace.restore',params);
+      if (!valid()) return false;
+      if (result?.operation_id !== params.operation_id || result?.workspace?.workspace_id !== params.workspace_id) throw Error('操作回执不匹配，请刷新状态。');
+      // Receipts may describe an earlier transition. Only a fresh read can
+      // establish the current state; notifications never release this mutation.
+      mutation = null; stale = true;
+      const read = await refresh({list:true,quiet:true});
+      if (generation !== epoch || state.connectionEpoch !== socket || !supported()) return false;
+      onStatus(read ? '操作已完成。恢复后仍需手动恢复会话、重新授权。' : '操作已有回执，当前状态未核对成功，请刷新。',read ? 'is-ok' : 'is-error');
+      return read;
+    } catch (error) {
+      if (valid()) { stale = true; rows = []; placeholderStatus = false; onStatus(humanizeError(error).slice(0,500) + '；请刷新状态后再决定，没有自动重试操作。','is-error'); }
+      return false;
+    } finally { if (mutation === token) { mutation = null; render(); } }
+  }
+  const refreshButton = $('workspace-lifecycle-refresh'); if (refreshButton) refreshButton.onclick = () => void refresh({list:true});
+  const merge = $('workspace-lifecycle-merge'); if (merge) merge.onclick = openMerge;
+  const archive = $('workspace-lifecycle-archive'); if (archive) archive.onclick = () => void change('archived');
+  const restore = $('workspace-lifecycle-restore'); if (restore) restore.onclick = () => void change('active');
+  const select = $('workspace-lifecycle-filter'); if (select) select.onchange = () => {
+    if (!['active','archived','all'].includes(select.value)) return;
+    filter = select.value; render();
+  };
+  return {sync,render,clear,refresh,note,change,openMerge,listArchived:async () => {
+    if (!await refresh({list:true,quiet:true})) throw Error('未能核对工作区状态');
+    return rows.filter(row => row.lifecycle === 'archived').map(row => ({
+      id:row.workspace_id,path:row.workspace_dir,name:row.workspace_dir.split(/[\\/]/).filter(Boolean).at(-1) || row.workspace_dir || '未命名工作区',manageable:row.current,
+    }));
+  },isBusy:() => !!mutation,isLoaded:() => !!state.workspaceLifecycle && !stale};
+}
+
+export function createWorkspaceArchive({available, active, scope, list, openManagement}) {
+  const search = $('settings-archive-search'), reload = $('settings-archive-reload');
+  const output = $('settings-archive-list');
+  let identity, request = 0, rows = [], loading = false, error = '', opening = false;
+  const message = (text, kind) => status('settings-archive-status',text,kind);
+  const describe = error => humanizeError(error).slice(0,450);
+  function render() {
+    if (!output) return;
+    reload.disabled = loading || opening;
+    output.setAttribute('aria-busy',String(loading));
+    const query = search.value.trim().toLowerCase();
+    const matches = rows.filter(row => [row.name,row.path,row.id].some(value => value.toLowerCase().includes(query)));
+    output.replaceChildren(...matches.map(row => {
+      const item = el(document,'li','card');
+      item.append(el(document,'strong','',row.name), el(document,'p','history-reference',row.path), el(document,'p','hint',`ID：${row.id}`));
+      if (row.manageable) {
+        const manage = el(document,'button','','管理与恢复');
+        manage.type = 'button'; manage.disabled = opening; manage.dataset.archiveId = row.id;
+        manage.setAttribute('aria-label',`管理与恢复 ${row.name}（${row.path}）`);
+        manage.onclick = async () => {
+          if (opening || !active()) return;
+          const pass = request;
+          opening = true; reload.disabled = true;
+          for (const button of output.querySelectorAll('button')) button.disabled = true;
+          message('正在打开工作区管理…');
+          try { await openManagement(row); }
+          catch (error) { if (pass === request) message(describe(error),'is-error'); }
+          finally {
+            if (pass === request) {
+              opening = false;
+              // Restore focus after a failed attempt, unless the filter changed.
+              reload.disabled = loading;
+              for (const button of output.querySelectorAll('button')) button.disabled = false;
+              if (active()) [...output.querySelectorAll('button')].find(button=>button.dataset.archiveId===row.id)?.focus();
+            }
+          }
+        };
+        item.append(manage);
+      } else {
+        item.append(el(document,'p','hint','仅能恢复当前工作区；请按此 ID 启动对应工作区后再恢复。'));
+      }
+      return item;
+    }));
+    if (opening) return;
+    if (loading) message('正在加载已归档工作区…');
+    else if (error) message(error,'is-error');
+    else if (!rows.length) message('没有已归档的工作区。');
+    else if (!matches.length) message('没有匹配的已归档工作区。');
+    else message(`显示 ${matches.length} 个已归档工作区。`);
+  }
+  async function load() {
+    if (!output || !available() || !active() || opening) return false;
+    const pass = ++request;
+    identity = scope(); rows = []; error = ''; loading = true; render();
+    const valid = () => pass === request && available();
+    try {
+      const result = await list();
+      if (!valid()) return false;
+      rows = result;
+      return true;
+    } catch (cause) {
+      if (valid()) error = '无法读取已归档工作区：' + describe(cause) + '；请重新加载。';
+      return false;
+    } finally {
+      if (valid()) { loading = false; render(); }
+    }
+  }
+  function clear() {
+    request++; identity = undefined; rows = []; error = ''; loading = opening = false;
+    if (search) search.value = '';
+    output?.replaceChildren();
+    if (output) message('');
+  }
+  function sync() {
+    if (!available()) { if (identity !== undefined) clear(); return; }
+    if (active() && identity !== scope()) void load();
+  }
+  if (search) search.oninput = render;
+  if (reload) reload.onclick = () => void load();
+  return {load,clear,sync};
+}

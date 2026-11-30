@@ -1,0 +1,553 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createRpc} from '../../static/rpc.mjs';
+import {createState} from '../../static/state.mjs';
+import {createSettingsView, SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
+import {HARNESS_CAPABILITIES} from '../../static/views/harness-settings.mjs';
+import {Node} from './fake-dom.mjs';
+
+const get = 'workbench.settings.get', save = 'workbench.settings.save';
+const settings = (revision, team_enabled_by_default, ai_approval = false) => ({revision, team_enabled_by_default, ai_approval});
+const failure = (code, data) => ({error: {code, data, message: 'Server rejected the request'}});
+const defaults = {
+  clock_notice_enabled:true, clock_notice_interval_minutes:30,
+  progress_reminder_enabled:true, progress_reminder_minutes:30, progress_reminder_rounds:10, progress_reminder_steps:100,
+};
+const reminder_bounds = {
+  clock_notice_interval_minutes:{min:10,max:120}, progress_reminder_minutes:{min:10,max:120},
+  progress_reminder_rounds:{min:1,max:10000}, progress_reminder_steps:{min:1,max:100000},
+};
+const withReminders = (revision, reminders_source = 'runtime', reminders = defaults, team = true, ai = false) =>
+  ({...settings(revision, team, ai), reminders_source, reminders, reminder_bounds});
+function editReminder(f, control, value) {
+  const node = f.node('global-settings-' + control);
+  if (typeof value === 'boolean') { node.checked = value; node.onchange(); }
+  else { node.value = value; node.oninput(); }
+}
+function fixture(t, responder, {authenticated = true, workbench = true} = {}) {
+  const nodes = new Map();
+  const node = id => {
+    if (!nodes.has(id)) nodes.set(id, new Node('div'));
+    return nodes.get(id);
+  };
+  const dialog = node('settings-dialog');
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', {configurable: true, value: {
+    getElementById: node, createElement: tag => new Node(tag), createTextNode: value => new Node('#text', value),
+  }});
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'document', original);
+    else delete globalThis.document;
+  });
+  const state = Object.assign(createState(), {authenticated, workbench});
+  const requests = [], authErrors = [];
+  const rpc = createRpc(async (url, request) => {
+    assert.equal(url, '/rpc');
+    assert.equal(request.credentials, 'same-origin');
+    assert.equal(Object.hasOwn(request.headers, 'X-PA-Workspace'), false);
+    const {id, method, params} = JSON.parse(request.body);
+    requests.push({method, params});
+    const response = await responder(method, params);
+    if (response?.http) return {ok: false, status: response.http};
+    return {ok: true, async json() {return {id, jsonrpc: '2.0', ...response};}};
+  }, {workspace: () => state.workspaceId});
+  const view = createSettingsView(state, {rpc, onError: error => authErrors.push(error.status), listWorkbenchArchives: async () => []});
+  view.sync();
+  const field = node('global-settings-team-default'), approval = node('global-settings-ai-approval');
+  return {
+    node, dialog, requests, authErrors, state, view, field, approval,
+    entry: node('settings-btn'), submit: node('global-settings-save'),
+    reload: node('global-settings-reload'), message: node('global-settings-status'),
+    change(checked) {field.checked = checked; field.onchange();},
+    changeApproval(checked) {approval.checked = checked; approval.onchange();},
+  };
+}
+
+test('none of the global endpoints are contacted before auth or in legacy mode', async t => {
+  const f = fixture(t, () => assert.fail('must not call RPC'), {authenticated: false});
+  assert.equal(f.entry.hidden, true);
+  await f.view.open();
+  f.state.authenticated = true;
+  f.state.workbench = false;
+  f.view.sync();
+  assert.equal(f.entry.hidden, true);
+  await f.view.open();
+  assert.equal(await f.submit.onclick(), false);
+  assert.deepEqual(f.requests, []);
+});
+
+test('AI approval loads and saves via host with no selected workspace, preserving the team default', async t => {
+  const f = fixture(t, method => ({result: method === get ? settings(0, true) : settings(1, true, true)}));
+  f.state.capabilities = new Set([...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
+  f.view.sync();
+  assert.equal(f.entry.hidden, false);
+  assert.equal(f.field.disabled, true);
+  assert.equal(f.approval.disabled, true);
+  assert.equal(await f.view.open(), true);
+  assert.equal(f.view.activeTab(), 'global');
+  assert.equal(f.node('settings-panel-global').hidden, false);
+  assert.equal(f.node('settings-no-workspace').hidden, false);
+  for (const tab of ['provider', 'runtime', 'prompts', 'tools', 'ingress', 'kb', 'system']) {
+    assert.equal(f.node('settings-tab-' + tab).disabled, true);
+    assert.equal(f.node('settings-tab-' + tab).hidden, false);
+    await f.view.selectTab(tab);
+    assert.equal(f.view.activeTab(), 'global');
+  }
+  assert.equal(f.node('settings-save').hidden, true);
+  assert.equal(f.field.checked, true);
+  assert.equal(f.approval.disabled, false);
+  assert.equal(f.approval.checked, false);
+  assert.equal(f.submit.disabled, true);
+  f.changeApproval(true);
+  assert.equal(f.view.hasDirty(), true);
+  assert.equal(f.node('settings-tab-global').getAttribute('data-dirty'), 'true');
+  assert.equal(await f.submit.onclick(), true);
+  assert.equal(f.field.checked, true);
+  assert.equal(f.approval.checked, true);
+  assert.equal(f.view.hasDirty(), false);
+  assert.equal(f.state.workspaceId, null);
+  assert.deepEqual(f.requests, [
+    {method: get, params: {}},
+    {method: save, params: {expected_revision: 0, ai_approval: true}},
+  ]);
+});
+
+test('host reminder inputs work without a workspace, validate integer bounds and save only their typed group', async t => {
+  const desired = {...defaults, clock_notice_enabled:false, clock_notice_interval_minutes:45,
+    progress_reminder_minutes:40, progress_reminder_rounds:12, progress_reminder_steps:125};
+  const f = fixture(t, method => ({result: method === get ? withReminders(4) : withReminders(5, 'global', desired)}));
+  await f.view.open();
+  assert.equal(f.state.workspaceId, null);
+  assert.equal(f.node('global-settings-reminders').hidden, false);
+  assert.equal(f.node('settings-tab-runtime').disabled, true);
+  assert.equal(f.node('global-settings-clock-notice-enabled').checked, true);
+  assert.equal(f.node('global-settings-clock-notice-minutes').value, '30');
+  assert.equal(f.node('global-settings-progress-reminder-minutes').value, '30');
+  assert.equal(f.node('global-settings-progress-reminder-rounds').value, '10');
+  assert.equal(f.node('global-settings-progress-reminder-steps').value, '100');
+  assert.equal(f.node('global-settings-progress-reminder-steps').max, '100000');
+  assert.equal(f.submit.disabled, true);
+  assert.match(f.node('global-settings-reminder-source').textContent, /工作区继续使用原有运行参数/);
+  editReminder(f, 'clock-notice-enabled', false);
+  for (const bad of ['', '0', '121', '30.5', '3e1']) {
+    editReminder(f, 'clock-notice-minutes', bad);
+    assert.equal(f.submit.disabled, true);
+    assert.equal(await f.submit.onclick(), false);
+    assert.match(f.node('global-settings-reminder-validation').textContent, /10–120/);
+    assert.equal(f.requests.length, 1);
+  }
+  editReminder(f, 'clock-notice-minutes', '45');
+  editReminder(f, 'progress-reminder-minutes', '40');
+  editReminder(f, 'progress-reminder-rounds', '12');
+  editReminder(f, 'progress-reminder-steps', '125');
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests, [{method:get,params:{}}, {method:save,params:{expected_revision:4,reminders:desired}}]);
+  assert.equal(f.node('global-settings-clock-notice-enabled').checked, false);
+  assert.equal(f.node('global-settings-clock-notice-minutes').value, '45');
+  assert.equal(f.node('global-settings-apply-reminders-field').hidden, true);
+  assert.match(f.node('global-settings-reminder-source').textContent, /已统一应用/);
+  assert.match(f.message.textContent, /下一次尚未准备的主模型请求/);
+  assert.equal(f.view.hasDirty(), false);
+});
+
+test('adopting unchanged reminder values is explicit and preserves the pending choice when closing', async t => {
+  const f = fixture(t, method => ({result: method === get ? withReminders(1) : withReminders(2, 'global')}));
+  await f.view.open();
+  assert.equal(f.node('global-settings-apply-reminders-field').hidden, false);
+  editReminder(f, 'apply-reminders', true);
+  assert.equal(f.view.hasDirty(), true);
+  assert.equal(f.submit.disabled, false);
+  f.view.close(); await f.view.open();
+  assert.equal(f.node('global-settings-apply-reminders').checked, true);
+  assert.deepEqual(f.requests, [{method:get,params:{}}]);
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1), {method:save,params:{expected_revision:1,reminders:defaults}});
+  assert.equal(f.view.hasDirty(), false);
+  assert.equal(f.node('global-settings-apply-reminders-field').hidden, true);
+});
+
+test('a conflicting host save merges only edited reminder fields after explicit reread', async t => {
+  let authoritative = withReminders(1, 'runtime', defaults, false), attempts = 0;
+  const changedElsewhere = {...defaults, clock_notice_interval_minutes:55, progress_reminder_minutes:66};
+  const desired = {...changedElsewhere, progress_reminder_enabled:false, progress_reminder_steps:220};
+  const f = fixture(t, (method, params) => {
+    if (method === get) return {result:authoritative};
+    attempts++;
+    if (attempts === 1) {
+      authoritative = withReminders(3, 'global', changedElsewhere);
+      return failure(-32009, {code:'settings_revision_mismatch',current_revision:3});
+    }
+    authoritative = withReminders(4, 'global', desired, true, true);
+    return {result:authoritative};
+  });
+  f.state.workspaceId = 'selected-workspace';
+  await f.view.open();
+  f.changeApproval(true);
+  editReminder(f, 'progress-reminder-enabled', false);
+  editReminder(f, 'progress-reminder-steps', '220');
+  assert.equal(await f.submit.onclick(), false);
+  assert.equal(await f.submit.onclick(), false);
+  assert.deepEqual(f.requests.map(request => request.method), [get,save]);
+  assert.equal(await f.reload.onclick(), true);
+  assert.equal(f.node('global-settings-clock-notice-minutes').value, '55');
+  assert.equal(f.node('global-settings-progress-reminder-minutes').value, '66');
+  assert.equal(f.node('global-settings-progress-reminder-steps').value, '220');
+  assert.equal(f.field.checked, true);
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1), {method:save,params:{expected_revision:3,ai_approval:true,reminders:desired}});
+  assert.equal(f.view.hasDirty(), false);
+});
+
+test('unconfirmed reminder adoption needs readback and clears if the host already published it', async t => {
+  let result = withReminders(8);
+  const f = fixture(t, (method, params) => {
+    if (method === get) return {result};
+    result = withReminders(9, 'global', params.reminders);
+    return {http:503};
+  });
+  await f.view.open();
+  editReminder(f, 'progress-reminder-rounds', '15');
+  assert.equal(await f.submit.onclick(), false);
+  assert.equal(await f.submit.onclick(), false);
+  assert.equal(f.node('global-settings-progress-reminder-rounds').value, '15');
+  assert.equal(f.view.hasDirty(), true);
+  assert.equal(await f.reload.onclick(), true);
+  assert.equal(f.view.hasDirty(), false);
+  assert.equal(f.node('global-settings-progress-reminder-rounds').value, '15');
+  assert.deepEqual(f.requests.map(request => request.method), [get,save,get]);
+});
+
+test('legacy host snapshots omit reminder keys, even if hidden inputs are invoked', async t => {
+  const f = fixture(t, method => ({result: method === get
+    ? {revision:0,team_enabled_by_default:true} : {revision:1,team_enabled_by_default:false}}));
+  assert.equal(await f.view.open(), true);
+  assert.equal(f.node('global-settings-reminders').hidden, true);
+  assert.equal(f.node('global-settings-reminders-unavailable').hidden, false);
+  assert.equal(f.node('global-settings-ai-approval-field').hidden, true);
+  editReminder(f, 'clock-notice-minutes', '60');
+  editReminder(f, 'apply-reminders', true);
+  f.changeApproval(true);
+  assert.equal(f.view.hasDirty(), false);
+  f.change(false);
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1), {method:save,params:{expected_revision:0,team_enabled_by_default:false}});
+});
+
+test('an incomplete reminder snapshot never enables writes', async t => {
+  const f = fixture(t, () => ({result:{...withReminders(1),reminder_bounds:{}}}));
+  assert.equal(await f.view.open(), false);
+  assert.equal(f.node('global-settings-reminders').hidden, true);
+  assert.equal(f.field.disabled, true);
+  assert.equal(await f.submit.onclick(), false);
+  assert.deepEqual(f.requests, [{method:get,params:{}}]);
+});
+
+test('switching tabs and closing with Escape preserve the global draft and restore menu focus', async t => {
+  const f = fixture(t, () => ({result: settings(7, false)}));
+  f.state.workspaceId = 'selected-workspace';
+  await f.view.open();
+  f.change(true);
+  f.changeApproval(true);
+  await f.view.selectTab('archive');
+  assert.equal(f.node('settings-panel-global').hidden, true);
+  assert.equal(f.view.hasDirty(), true);
+  await f.view.selectTab('global');
+  assert.equal(f.field.checked, true);
+  assert.equal(f.approval.checked, true);
+  let prevented = false;
+  f.dialog.dispatch('cancel', {preventDefault() {prevented = true;}});
+  assert.equal(prevented, true);
+  assert.equal(f.view.isOpen(), false);
+  assert.equal(f.view.hasDirty(), true);
+  assert.equal(f.node('app-menu-btn').focused, true);
+  await f.view.open();
+  assert.equal(f.field.checked, true);
+  assert.deepEqual(f.requests, [{method: get, params: {}}]);
+  f.node('global-settings-discard').onclick();
+  assert.equal(f.view.hasDirty(), false);
+  assert.equal(f.field.checked, false);
+  assert.equal(f.approval.checked, false);
+  assert.equal(f.submit.disabled, true);
+});
+
+test('AI conflict re-reads host, preserving the edit without overwriting the new team default', async t => {
+  let latest = settings(1, false);
+  let conflicted = false;
+  const f = fixture(t, (method, params) => {
+    if (method === get) return {result: latest};
+    if (!conflicted) {
+      conflicted = true;
+      assert.deepEqual(params, {expected_revision:1,ai_approval:true});
+      latest = settings(3, true);
+      return failure(-32009, {code: 'settings_revision_mismatch', current_revision: 3});
+    }
+    assert.deepEqual(params, {expected_revision:3,ai_approval:true});
+    return {result: settings(4, true, true)};
+  });
+  f.state.workspaceId = 'selected-workspace';
+  await f.view.open();
+  f.changeApproval(true);
+  assert.equal(await f.submit.onclick(), false);
+  assert.equal(f.view.hasDirty(), true);
+  assert.equal(f.submit.disabled, true);
+  assert.match(f.message.textContent, /其他窗口更新.*重新读取/);
+  assert.equal(await f.submit.onclick(), false);
+  assert.equal(f.requests.length, 2);
+  assert.equal(await f.reload.onclick(), true);
+  assert.equal(f.field.checked, true);
+  assert.equal(f.approval.checked, true);
+  assert.match(f.message.textContent, /服务端当前：.*AI 自动审批：关闭.*草稿已保留/);
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.map(r => r.method), [get, save, get, save]);
+});
+
+test('an uncertain save is reconciled explicitly: a persisted desired value clears the draft without replay', async t => {
+  let latest = settings(1, false);
+  const f = fixture(t, method => {
+    if (method === get) return {result: latest};
+    latest = settings(2, false, true);
+    return {http: 503};
+  });
+  await f.view.open();
+  f.changeApproval(true);
+  assert.equal(await f.submit.onclick(), false);
+  assert.match(f.message.textContent, /未能确认.*没有自动重试/);
+  assert.equal(f.view.hasDirty(), true);
+  assert.equal(f.submit.disabled, true);
+  assert.equal(await f.reload.onclick(), true);
+  assert.equal(f.field.checked, false);
+  assert.equal(f.approval.checked, true);
+  assert.equal(f.view.hasDirty(), false);
+  assert.deepEqual(f.requests.map(r => r.method), [get, save, get]);
+});
+
+test('an old workbench disables global controls without a worker fallback', async t => {
+  const f = fixture(t, () => failure(-32601));
+  assert.equal(await f.view.open(), false);
+  assert.match(f.message.textContent, /尚未提供通用设置/);
+  assert.equal(f.field.disabled, true);
+  assert.equal(f.reload.disabled, true);
+  assert.equal(await f.submit.onclick(), false);
+  assert.deepEqual(f.requests, [{method: get, params: {}}]);
+});
+
+test('invalid settings are never editable; expired auth is delegated to the login lifecycle', async t => {
+  let response = {result: settings(Number.MAX_SAFE_INTEGER + 1, true)};
+  const f = fixture(t, () => response);
+  assert.equal(await f.view.open(), false);
+  assert.equal(f.field.disabled, true);
+  response = {result: settings(2, 'false')};
+  assert.equal(await f.reload.onclick(), false);
+  assert.equal(f.field.disabled, true);
+  response = {result: settings(2, false, 'false')};
+  assert.equal(await f.reload.onclick(), false);
+  assert.equal(f.approval.disabled, true);
+  response = {http: 401};
+  assert.equal(await f.reload.onclick(), false);
+  assert.deepEqual(f.authErrors, [401]);
+});
+
+test('logout and a new login ignore a late response from the previous global settings request', async t => {
+  let resolveOld;
+  const oldRequest = new Promise(resolve => {resolveOld = resolve;});
+  let response = oldRequest;
+  const f = fixture(t, () => response);
+  const pending = f.view.open();
+  assert.equal(f.reload.disabled, true);
+  assert.equal(await f.reload.onclick(), false);
+  f.state.authenticated = false;
+  f.view.clear();
+  assert.equal(f.view.isOpen(), false);
+  assert.equal(f.entry.hidden, true);
+  f.state.authenticated = true;
+  f.view.sync();
+  response = {result: settings(15, false)};
+  assert.equal(await f.view.open(), true);
+  resolveOld({result: settings(14, true, true)});
+  assert.equal(await pending, false);
+  assert.equal(f.field.checked, false);
+  assert.equal(f.approval.checked, false);
+  assert.match(f.message.textContent, /AI 自动审批：关闭/);
+});
+
+test('host global capabilities unlock provider, harness, ingress and system without a workspace while keeping only kb workspace-gated', async t => {
+  const hostCaps = [
+    'workbench.settings.get', 'workbench.settings.save',
+    'workbench.provider.settings.get', 'workbench.provider.settings.save', 'workbench.provider.settings.reset',
+    'workbench.provider.models.discover',
+    'workbench.harness.settings.get', 'workbench.harness.settings.save', 'workbench.harness.settings.reset',
+    'workbench.tool.executors.discover',
+    'workbench.ingress.settings.get', 'workbench.ingress.settings.save', 'workbench.ingress.settings.reset',
+  ];
+  const providerCatalog = {
+    default: {provider_id: 'openai', model_id: 'gpt'},
+    providers: {
+      openai: {
+        name: 'OpenAI', enabled: true, profile: 'open_ai', base_url: 'https://api.example.com/v1',
+        api_key_env: 'OPENAI_API_KEY', api_key_file: '', connect_timeout_ms: 5000, idle_timeout_ms: 30000, total_timeout_ms: 60000,
+        headers: {}, proxy: null,
+        models: {gpt: {wire_model: 'gpt-4o', label: 'GPT', enabled: true, context_window: 128000, max_output_tokens: 4096, vision: false, thinking: false, thinking_levels: [], default_thinking_level: null, thinking_level_map: {}, tools: true}},
+      },
+    },
+  };
+  const harnessEffective = {
+    runtime: {
+      max_steps: 32, max_tool_calls: 64, max_requests: 96, max_turn_seconds: 1800,
+      context_budget_tokens: null, empty_reply_limit: 3, model_retry_limit: 2, approval_timeout_seconds: 86400,
+      compaction: {enabled: true, l1_enabled: true, l1_keep_recent_messages: 8, l1_min_result_bytes: 2048, l1_preview_bytes: 2048, l1_head_ratio_pct: 75, l1_max_transforms: 64, l1_min_savings_bytes: 1024},
+      skills: {extra_dirs: {}, disabled: []},
+    },
+    prompts: {global: null, workspace: null},
+    tools: {executors: {}, timeout_ms: 30000, preview_bytes: 16384, max_output_bytes: 1048576, max_file_bytes: 8388608},
+  };
+  const harnessSchema = {fields: {
+    ...Object.fromEntries([
+      ['runtime.max_steps', [1, 10000]], ['runtime.max_tool_calls', [1, 100000]],
+      ['runtime.max_requests', [1, 100000]], ['runtime.max_turn_seconds', [1, 604800]],
+      ['runtime.context_budget_tokens', [1, 16777216]], ['runtime.empty_reply_limit', [1, 100]],
+      ['runtime.model_retry_limit', [0, 10]], ['runtime.approval_timeout_seconds', [1, 2592000]],
+      ['runtime.compaction.l1_keep_recent_messages', [2, 64]], ['runtime.compaction.l1_min_result_bytes', [512, 16777216]],
+      ['runtime.compaction.l1_preview_bytes', [256, 65536]], ['runtime.compaction.l1_head_ratio_pct', [50, 90]],
+      ['runtime.compaction.l1_max_transforms', [1, 64]], ['runtime.compaction.l1_min_savings_bytes', [1, 1048576]],
+      ['tools.timeout_ms', [1, 300000]], ['tools.preview_bytes', [1, 16777216]],
+      ['tools.max_output_bytes', [1, 16777216]], ['tools.max_file_bytes', [1, 67108864]],
+    ].map(([k, [min, max]]) => [k, {type: 'integer', min, max, nullable: k === 'runtime.context_budget_tokens'}])),
+    'runtime.skills.extra_dirs': {type: 'object', max_items: 8},
+    'runtime.skills.disabled': {type: 'array', max_items: 256},
+    'prompts.global': {type: ['string', 'null'], max_bytes: 131072},
+    'prompts.workspace': {type: ['string', 'null'], max_bytes: 131072},
+    'tools.executors': {type: 'object', max_entries: 64},
+    'tools.executors.*.env_allowlist': {type: 'array', max_items: 64},
+  }};
+  const harnessGet = {
+    source: 'config', file: 'harness-settings.json', version: 1, revision: 2,
+    effective: harnessEffective, defaults: harnessEffective, editable: ['runtime', 'prompts', 'tools'],
+    apply: {runtime: 'next_step', prompts: 'next_step', tools: 'restart_required'},
+    restart_required: [], read_only: {data_dir: '/data', workspace_dir: null, max_clients: 4, ingress: {name: 'webui'}},
+    warnings: [], schema: harnessSchema,
+  };
+  const ingressGet = {
+    effective: {name: 'webui', command: null, args: [], cwd: null, env_allowlist: ['PATH'], startup_timeout_ms: 5000, shutdown_timeout_ms: 3000, restart_attempts: 2, config: {}},
+    source: 'config', revision: 5, restart_required: true, warnings: [], current: null,
+  };
+  const originalConfirm = Object.getOwnPropertyDescriptor(globalThis, 'confirm');
+  Object.defineProperty(globalThis, 'confirm', {configurable: true, writable: true, value: () => true});
+  t.after(() => {
+    if (originalConfirm) Object.defineProperty(globalThis, 'confirm', originalConfirm);
+    else delete globalThis.confirm;
+  });
+  let providerRev = 'rev-1';
+  const f = fixture(t, (method, params) => {
+    if (method === 'workbench.settings.get') return {result: settings(0, false, false)};
+    if (method === 'workbench.settings.save') return {result: settings(1, true, false)};
+    if (method === 'workbench.provider.settings.get') return {result: {catalog: structuredClone(providerCatalog), revision: providerRev, source: 'settings', settings_file: 'provider-catalog.json', credentials_supported: true}};
+    if (method === 'workbench.provider.settings.save') { providerRev = 'rev-2'; return {result: {catalog: params.catalog, revision: providerRev, source: 'settings'}}; }
+    if (method === 'workbench.harness.settings.get') return {result: structuredClone(harnessGet)};
+    if (method === 'workbench.harness.settings.save') return {result: {...structuredClone(harnessGet), effective: params.settings, revision: 3}};
+    if (method === 'workbench.tool.executors.discover') return {result: {executors: [{name: 'python3', program: '/usr/bin/python3', source: 'detected'}]}};
+    if (method === 'workbench.ingress.settings.get') return {result: structuredClone(ingressGet)};
+    if (method === 'workbench.ingress.settings.save') return {result: {...structuredClone(ingressGet), effective: params.ingress, revision: 6}};
+    throw new Error('unexpected host RPC ' + method);
+  });
+  f.state.hostCapabilities = new Set(hostCaps);
+  f.state.workspaceId = null;
+  f.view.sync();
+  for (const tab of ['global', 'provider', 'ingress', 'runtime', 'prompts', 'tools', 'archive', 'system']) {
+    assert.equal(f.node('settings-tab-' + tab).disabled, false, tab + ' must be enabled via hostCapabilities');
+    assert.equal(f.node('settings-tab-' + tab).hidden, false, tab + ' must be visible');
+  }
+  assert.equal(f.node('settings-tab-kb').hidden, false);
+  assert.equal(f.node('settings-tab-kb').disabled, true, 'only kb stays workspace-gated without a workspace');
+  assert.equal(f.node('settings-no-workspace').hidden, false);
+  assert.match(f.node('settings-no-workspace').textContent, /除「资料库」需在打开工作区后管理外，其余设置均为全局配置，无需打开工作区即可修改。/);
+  // Open settings on general tab and check "通用设置" title + save copy.
+  await f.view.open('global');
+  assert.equal(f.node('settings-title').textContent, '设置中心 · 通用设置');
+  f.change(true);
+  assert.equal(await f.submit.onclick(), true);
+  assert.match(f.message.textContent, /通用设置已保存/);
+  // Provider tab reads & saves via workbench.provider.settings.* with CAS revision.
+  f.view.selectTab('provider');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const key = f.view.draft().providers[0].key;
+  f.view.updateProviderField(key, 'name', 'OpenAI Global');
+  await f.view.save();
+  assert.ok(f.requests.some(r => r.method === 'workbench.provider.settings.get'));
+  const providerSave = f.requests.find(r => r.method === 'workbench.provider.settings.save');
+  assert.equal(providerSave?.params?.expected_revision, 'rev-1');
+  assert.equal(providerSave?.params?.catalog?.providers?.openai?.name, 'OpenAI Global');
+  // Runtime tab loads & saves via workbench.harness.settings.*; session skills button stays disabled with calm hint.
+  f.view.selectTab('runtime');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(f.node('settings-skills-loaded-refresh').disabled, true);
+  assert.match(f.node('settings-skills-loaded-note').textContent, /先在左侧打开工作区/);
+  f.node('settings-runtime-edit-toggle').onclick();
+  f.node('settings-runtime-max-steps').value = '40';
+  f.node('settings-runtime-max-steps').oninput();
+  await f.view.save();
+  const harnessSave = f.requests.find(r => r.method === 'workbench.harness.settings.save');
+  assert.equal(harnessSave?.params?.expected_revision, 2);
+  assert.equal(harnessSave?.params?.settings?.runtime?.max_steps, 40);
+  // System tab displays "未打开工作区" when workspace_dir is null.
+  f.view.selectTab('system');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(f.node('settings-system-workspace-dir').textContent, '未打开工作区');
+  // Tools tab discovers executors via workbench.tool.executors.discover.
+  f.view.selectTab('tools');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.ok(f.requests.some(r => r.method === 'workbench.tool.executors.discover'));
+  // Ingress tab loads & saves via workbench.ingress.settings.* while keeping live restart hidden/disabled.
+  f.view.selectTab('ingress');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(f.node('settings-plugin-status-restart').hidden, true);
+  assert.equal(f.node('settings-plugin-status-restart').disabled, true);
+  assert.equal(f.node('settings-plugin-status-note').textContent, '工作台模式下仅管理全局插件启动配置；实时插件状态与热重启仅在独立 Core 模式提供。');
+  f.node('settings-ingress-name').value = 'webui-custom';
+  f.node('settings-ingress-name').oninput();
+  await f.view.save();
+  const ingressSave = f.requests.find(r => r.method === 'workbench.ingress.settings.save');
+  assert.equal(ingressSave?.params?.expected_revision, 5);
+  assert.equal(ingressSave?.params?.ingress?.name, 'webui-custom');
+});
+
+test('no-workspace banner accurately distinguishes full, partial and legacy host capabilities', async t => {
+  const f = fixture(t, () => ({result: settings(0, false, false)}));
+  f.state.workspaceId = null;
+  // Legacy mock (no host global domains beyond settings.get/save)
+  f.state.hostCapabilities = new Set(['workbench.settings.get', 'workbench.settings.save']);
+  f.view.sync();
+  assert.equal(f.node('settings-no-workspace').hidden, false);
+  assert.equal(
+    f.node('settings-no-workspace').textContent,
+    '尚未选择工作区。可以修改通用设置；服务商、运行参数等工作区设置需要先打开工作区。',
+  );
+  // Partial host capabilities (provider enabled, harness/ingress/kb still disabled)
+  f.state.hostCapabilities = new Set([
+    'workbench.settings.get', 'workbench.settings.save',
+    'workbench.provider.settings.get', 'workbench.provider.settings.save', 'workbench.provider.settings.reset',
+  ]);
+  f.view.sync();
+  assert.equal(f.node('settings-tab-provider').disabled, false);
+  assert.equal(f.node('settings-tab-runtime').disabled, true);
+  assert.equal(
+    f.node('settings-no-workspace').textContent,
+    '尚未选择工作区。当前可用的全局设置可直接修改；其余灰显页面需要先打开工作区。',
+  );
+});
+
+test('host settings read RPCs retry transient 503 once like scoped reads', async () => {
+  for (const method of ['workbench.info', 'workbench.provider.settings.get', 'workbench.harness.settings.get']) {
+    let calls = 0;
+    const rpc = createRpc(async (_url, options) => {
+      calls++;
+      const request = JSON.parse(options.body);
+      return calls === 1
+        ? {ok: false, status: 503}
+        : {ok: true, json: async () => ({jsonrpc: '2.0', id: request.id, result: {ok: true}})};
+    });
+    assert.deepEqual(await rpc.host(method, {}), {ok: true});
+    assert.equal(calls, 2, method + ' must retry 503 once');
+  }
+});

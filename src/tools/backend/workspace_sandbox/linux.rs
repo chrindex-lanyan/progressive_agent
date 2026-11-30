@@ -1,0 +1,917 @@
+//! Linux Bubblewrap adapter for prepared command scopes.
+use super::*;
+use nix::fcntl::{OFlag, open, openat};
+use nix::sys::memfd::{MFdFlags, memfd_create};
+use nix::sys::stat::Mode;
+use nix::unistd::pipe2;
+use std::ffi::OsStr;
+use std::io::{Seek, Write};
+use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
+
+const BWRAP: &str = "/usr/bin/bwrap";
+pub(super) const PROJECT: &str = "/workspace";
+const SCAN_ENTRIES: usize = 250_000;
+const MAX_VIEW_MOUNTS: usize = 256;
+
+pub(super) fn boundary(scope: Scope) -> &'static str {
+    match scope {
+        Scope::ReadOnlyView => "bubblewrap_read_only_workspace_view",
+        Scope::RuntimeOnly => "bubblewrap_runtime_only",
+        Scope::ReadOnlyWorkspace => "bubblewrap_read_only_workspace",
+        Scope::Workspace => "bubblewrap_writable_workspace",
+        Scope::WorkingDirectory => "bubblewrap_writable_cwd_only",
+        Scope::BashWorkspace => "bubblewrap_writable_bash_workspace",
+        Scope::BashWorkingDirectory => "bubblewrap_writable_bash_cwd_only",
+    }
+}
+
+pub(in crate::tools::backend) fn bash_view_candidate(
+    program: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> bool {
+    program == Path::new("/usr/bin/bash")
+        && matches!(args, [flag, _] if matches!(flag.as_str(), "-c" | "-lc"))
+        && env.keys().all(|key| key == "PATH")
+}
+
+pub(in crate::tools::backend) fn scope(
+    program: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Option<Scope> {
+    // PATH is replaced, not forwarded; other requested environment is manual.
+    if env.keys().any(|key| key != "PATH") {
+        return None;
+    }
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let invocation = (program.to_str(), args.as_slice());
+    // These exact invocations do not consume project files or depend on cwd.
+    // Never reuse this profile for a workspace-reading variant of any utility.
+    if matches!(
+        invocation,
+        (
+            Some("/usr/bin/git" | "/usr/bin/make" | "/usr/bin/ninja" | "/usr/bin/cargo"),
+            ["--version"]
+        ) | (Some("/usr/bin/uname"), [] | ["-s" | "-m"])
+            | (Some("/usr/bin/nproc"), [])
+    ) {
+        return Some(Scope::RuntimeOnly);
+    }
+    if matches!(
+        invocation,
+        (
+            Some("/usr/bin/cargo"),
+            ["test" | "build" | "check", "--offline"]
+                | ["test" | "build" | "check", "--offline", "--locked"]
+                | ["test" | "build" | "check", "--locked", "--offline"]
+        ) | (
+            Some("/usr/bin/make" | "/usr/bin/ninja"),
+            [] | ["all" | "build" | "test" | "check"]
+        )
+    ) {
+        return Some(Scope::Workspace);
+    }
+    match invocation {
+        (Some("/usr/bin/git"), ["status", rest @ ..]) => rest.iter().all(|arg| {
+            matches!(
+                *arg,
+                "--short" | "-s" | "--porcelain" | "--porcelain=v1" | "--branch" | "-b"
+            )
+        }),
+        (
+            Some(
+                "/usr/bin/printf" | "/usr/bin/echo" | "/usr/bin/pwd" | "/usr/bin/true"
+                | "/usr/bin/false",
+            ),
+            _,
+        ) => true,
+        (Some("/usr/bin/bash" | "/usr/bin/dash"), ["-c", code]) => {
+            const BUILTINS: &[&str] = &["printf", "echo", "pwd", "true", "false"];
+            code.split_ascii_whitespace()
+                .next()
+                .is_some_and(|word| BUILTINS.contains(&word))
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" _-.%".contains(&b))
+        }
+        _ => false,
+    }
+    .then_some(Scope::ReadOnlyWorkspace)
+}
+
+fn base() -> Result<std::process::Command, ToolError> {
+    let m = std::fs::symlink_metadata(BWRAP).map_err(|_| err("workspace_sandbox_unavailable"))?;
+    if !m.is_file() || m.uid() != 0 || m.mode() & 0o6022 != 0 || m.mode() & 0o111 == 0 {
+        return Err(err("workspace_sandbox_unavailable"));
+    }
+    let mut cmd = std::process::Command::new(BWRAP);
+    cmd.env_clear().current_dir("/").args([
+        "--unshare-user",
+        "--disable-userns",
+        "--unshare-pid",
+        "--unshare-net",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--cap-drop",
+        "ALL",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--ro-bind",
+        "/usr/bin",
+        "/usr/bin",
+        "--ro-bind",
+        "/usr/lib",
+        "/usr/lib",
+        "--ro-bind-try",
+        "/usr/lib64",
+        "/usr/lib64",
+        "--ro-bind-try",
+        "/usr/lib32",
+        "/usr/lib32",
+        "--ro-bind-try",
+        "/usr/libexec",
+        "/usr/libexec",
+        "--ro-bind-try",
+        "/usr/share",
+        "/usr/share",
+        "--ro-bind-try",
+        "/usr/include",
+        "/usr/include",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib64",
+        "/lib64",
+        "--symlink",
+        "usr/lib32",
+        "/lib32",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--dir",
+        "/tmp/home",
+        "--setenv",
+        "PATH",
+        "/usr/bin:/bin",
+        "--setenv",
+        "HOME",
+        "/tmp/home",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+        "--setenv",
+        "LANG",
+        "C",
+        "--setenv",
+        "GIT_CONFIG_NOSYSTEM",
+        "1",
+    ]);
+    Ok(cmd)
+}
+
+const SCAN_LIMIT: Duration = Duration::from_secs(2);
+static SCANS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+fn scan_permit() -> Result<tokio::sync::OwnedSemaphorePermit, ToolError> {
+    SCANS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(16)))
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| err("workspace_sandbox_scan_busy"))
+}
+
+fn probe(view: bool, check: &impl Fn() -> Result<(), ToolError>) -> Result<(), ToolError> {
+    static BASE_READY: OnceLock<bool> = OnceLock::new();
+    static VIEW_READY: OnceLock<bool> = OnceLock::new();
+    let ready = if view { &VIEW_READY } else { &BASE_READY };
+    static PROBE: Mutex<()> = Mutex::new(());
+    let unavailable = || err("workspace_sandbox_unavailable");
+    let cached = |ready| if ready { Ok(()) } else { Err(unavailable()) };
+    let _probe = loop {
+        check()?;
+        if let Some(&ready) = ready.get() {
+            return cached(ready);
+        }
+        match PROBE.try_lock() {
+            Ok(lock) => break lock,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(unavailable()),
+        }
+    };
+    if let Some(&ready) = ready.get() {
+        return cached(ready);
+    }
+    let child = base().and_then(|mut command| {
+        let target = if view {
+            let source = open(
+                Path::new("/usr/bin/true"),
+                OFlag::O_PATH | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| unavailable())?;
+            configure_view(
+                &mut command,
+                vec![ViewMount {
+                    name: "probe".into(),
+                    source: source.into(),
+                }],
+            );
+            "/workspace/probe"
+        } else {
+            "/usr/bin/true"
+        };
+        command
+            .args(["--", target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| unavailable())
+    });
+    let mut child = match child {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = ready.set(false);
+            return Err(error);
+        }
+    };
+    loop {
+        let outcome = match check() {
+            Err(error) => Err(error),
+            Ok(()) => match child.try_wait() {
+                Ok(Some(status)) => {
+                    let _ = ready.set(status.success());
+                    return cached(status.success());
+                }
+                Ok(None) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => Err(unavailable()),
+            },
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        return outcome;
+    }
+}
+
+pub(in crate::tools::backend) fn available() -> bool {
+    let end = std::time::Instant::now() + SCAN_LIMIT;
+    probe(false, &|| check_scan_budget(end)).is_ok()
+}
+
+fn check_scan_budget(end: std::time::Instant) -> Result<(), ToolError> {
+    if std::time::Instant::now() >= end {
+        return Err(err("workspace_sandbox_scan_timeout"));
+    }
+    Ok(())
+}
+
+fn mount_path(value: &[u8]) -> Result<PathBuf, ToolError> {
+    // Linux mountinfo escapes precisely these four byte values.
+    let mut path = Vec::with_capacity(value.len());
+    let mut rest = value;
+    while let Some((&byte, next)) = rest.split_first() {
+        rest = next;
+        if byte == b'\\' {
+            path.push(match next.get(..3) {
+                Some(b"040") => b' ',
+                Some(b"011") => b'\t',
+                Some(b"012") => b'\n',
+                Some(b"134") => b'\\',
+                _ => return Err(err("workspace_sandbox_scope_unsupported")),
+            });
+            rest = &next[3..];
+        } else {
+            path.push(byte);
+        }
+    }
+    let path = Path::new(std::ffi::OsStr::from_bytes(&path));
+    if !path.is_absolute() {
+        return Err(err("workspace_sandbox_scope_unsupported"));
+    }
+    Ok(path.to_owned())
+}
+
+fn is_submount(path: &Path, root: &Path) -> bool {
+    path != root && path.starts_with(root)
+}
+
+pub(super) fn prepare_scope(
+    inner: &Inner,
+    scope: Scope,
+    cwd: &DirectoryTarget,
+    cancel: &CancellationToken,
+    deadline: std::time::Instant,
+) -> Result<(), ToolError> {
+    let _permit = scan_permit()?;
+    let end = std::time::Instant::now() + SCAN_LIMIT;
+    let check = || {
+        check_start(cancel, Some(deadline))?;
+        check_scan_budget(end)
+    };
+    inner.verify_sandbox_scope(scope, &cwd.resolved, cwd.id, &check)?;
+    // Permit planning tests to cover both launcher outcomes without changing
+    // the production launcher or bypassing the actual path-scope checks.
+    #[cfg(test)]
+    if let Some(ready) = inner.sandbox_probe_ready {
+        return if ready {
+            Ok(())
+        } else {
+            Err(err("workspace_sandbox_unavailable"))
+        };
+    }
+    probe(scope == Scope::ReadOnlyView, &check)
+}
+
+pub(in crate::tools::backend) async fn prepare_launch(
+    inner: &Arc<Inner>,
+    script: &Script,
+    scope: Scope,
+    cancel: &CancellationToken,
+    deadline: Instant,
+    revoked: Option<Arc<AtomicBool>>,
+) -> Result<Launch, ToolError> {
+    let permit = scan_permit()?;
+    let end = (Instant::now() + SCAN_LIMIT).min(deadline);
+    let scan_cancel = cancel.child_token();
+    let _cancel_worker = scan_cancel.clone().drop_guard();
+    let worker_inner = inner.clone();
+    let cwd = script.cwd.resolved.clone();
+    let cwd_id = script.cwd.id;
+    let worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        worker_inner.verify_sandbox_scope(scope, &cwd, cwd_id, &|| {
+            check_command_start(&scan_cancel, deadline, revoked.as_deref())?;
+            check_scan_budget(end.into_std())
+        })
+    });
+    let mounts = tokio::select! { biased;
+        _ = cancel.cancelled() => Err(err("cancelled")),
+        _ = tokio::time::sleep_until(end) => Err(err(if end == deadline {
+            "timeout"
+        } else {
+            "workspace_sandbox_scan_timeout"
+        })),
+        result = worker => result.map_err(|_| err("workspace_sandbox_scan_failed"))?,
+    }?;
+    // This command owns the very handles that passed the final scan.
+    let mut cmd = base()?;
+    let bash_receipt = if scope.bash() {
+        let (reader, writer) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
+            .map_err(|_| err("workspace_sandbox_unavailable"))?;
+        configure_bash_receipt(&mut cmd, writer.into())?;
+        Some(BashReceipt(reader.into()))
+    } else {
+        None
+    };
+    inner.configure_sandbox_command(&mut cmd, script, scope, mounts);
+    Ok(Launch {
+        command: Command::from(cmd),
+        bash_receipt,
+    })
+}
+
+fn configure_bash_receipt(
+    cmd: &mut std::process::Command,
+    writer: std::fs::File,
+) -> Result<(), ToolError> {
+    const STARTUP_PATH: &str = "/.pa-bash-startup";
+    let fd = writer.as_raw_fd();
+    let mut startup = std::fs::File::from(
+        memfd_create(c"pa-bash-startup", MFdFlags::MFD_CLOEXEC)
+            .map_err(|_| err("workspace_sandbox_unavailable"))?,
+    );
+    // Noninteractive Bash reads BASH_ENV for both -c and -lc before executing
+    // the unchanged command string. The file comes from us, not the view or
+    // an ambient environment, and this namespace does not mount host profiles.
+    // Drop the startup setting and the write descriptor before user code. A
+    // missing write end cannot manufacture a receipt or pollute script stderr.
+    write!(
+        startup,
+        "builtin unset -v BASH_ENV\nbuiltin printf '%s' '{}' 2>/dev/null >&{fd}\nexec {fd}>&-\n",
+        char::from(BashReceipt::MARKER),
+    )
+    .and_then(|()| startup.rewind())
+    .map_err(|_| err("workspace_sandbox_unavailable"))?;
+    cmd.arg("--ro-bind-data")
+        .arg(startup.as_raw_fd().to_string())
+        .args([STARTUP_PATH, "--setenv", "BASH_ENV", STARTUP_PATH]);
+    crate::sandbox_launch_fds::pass_to_bwrap(cmd, vec![startup, writer]);
+    Ok(())
+}
+
+pub(super) struct ViewMount {
+    name: OsString,
+    source: std::fs::File,
+}
+
+fn configure_view(cmd: &mut std::process::Command, mounts: Vec<ViewMount>) {
+    cmd.args(["--tmpfs", PROJECT]);
+    let mut sources = Vec::with_capacity(mounts.len());
+    for ViewMount { name, source } in mounts {
+        cmd.arg("--ro-bind-fd")
+            .arg(source.as_raw_fd().to_string())
+            .arg(Path::new(PROJECT).join(name));
+        sources.push(source);
+    }
+    cmd.args(["--remount-ro", PROJECT]);
+    crate::sandbox_launch_fds::pass_to_bwrap(cmd, sources);
+}
+
+fn unsupported() -> ToolError {
+    err("workspace_sandbox_scope_unsupported")
+}
+
+fn open_view_entry(dir: impl AsFd, name: &OsStr, flags: OFlag) -> Result<std::fs::File, ToolError> {
+    openat(
+        dir,
+        name,
+        OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | flags,
+        Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(|_| unsupported())
+}
+
+fn exclude_child(path: &Path, root: &Path, excluded: &mut BTreeSet<OsString>) -> bool {
+    if let Ok(relative) = path.strip_prefix(root)
+        && let Some(Component::Normal(name)) = relative.components().next()
+    {
+        excluded.insert(name.to_owned());
+        true
+    } else {
+        false
+    }
+}
+
+fn name_exclusion(name: &OsStr) -> Option<&'static str> {
+    match name.to_str() {
+        None => Some("workspace_sandbox_scope_unsupported"),
+        Some(name) if name.eq_ignore_ascii_case(".git") => {
+            Some("workspace_sandbox_git_metadata_requires_approval")
+        }
+        Some(name) if secret_component(name) => Some("workspace_sandbox_sensitive_workspace_path"),
+        Some(_) => None,
+    }
+}
+
+fn scan_entry(
+    remaining: &mut usize,
+    check: &impl Fn() -> Result<(), ToolError>,
+) -> Result<(), ToolError> {
+    check()?;
+    *remaining = remaining.checked_sub(1).ok_or_else(unsupported)?;
+    Ok(())
+}
+
+impl Inner {
+    pub(in crate::tools::backend) fn verify_sandbox_protected_paths(
+        &self,
+    ) -> Result<(), ToolError> {
+        let end = std::time::Instant::now() + SCAN_LIMIT;
+        self.verify_sandbox_protected_paths_for(Some(&self.root_path), None, &|| {
+            check_scan_budget(end)
+        })
+    }
+
+    fn verify_sandbox_protected_paths_for(
+        &self,
+        mounted: Option<&Path>,
+        mut excluded: Option<&mut BTreeSet<OsString>>,
+        check: &impl Fn() -> Result<(), ToolError>,
+    ) -> Result<(), ToolError> {
+        // Snapshot only registrations. Do not hold the write/admission lock
+        // across path lookup on the host filesystem.
+        let registered = self.protection()?.snapshot();
+        for entry in &registered {
+            check()?;
+            let live = entry.live()?;
+            for path in entry.paths().chain(live.as_deref()) {
+                if let Some(root) = mounted
+                    && overlaps(path, root)
+                    && !excluded
+                        .as_deref_mut()
+                        .is_some_and(|names| exclude_child(path, root, names))
+                {
+                    return Err(err("workspace_sandbox_protected_workspace_overlap"));
+                }
+                // The readonly runtime tree must not expose protected files either.
+                if overlaps(path, Path::new("/usr")) {
+                    return Err(err("workspace_sandbox_protected_runtime_overlap"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_sandbox_scope(
+        &self,
+        scope: Scope,
+        cwd: &Path,
+        cwd_id: Identity,
+        check: &impl Fn() -> Result<(), ToolError>,
+    ) -> Result<Vec<ViewMount>, ToolError> {
+        check()?;
+        let view = scope == Scope::ReadOnlyView;
+        let mounted_relative = match scope {
+            Scope::RuntimeOnly => None,
+            Scope::ReadOnlyView
+            | Scope::ReadOnlyWorkspace
+            | Scope::Workspace
+            | Scope::BashWorkspace => Some(Path::new(".")),
+            Scope::WorkingDirectory | Scope::BashWorkingDirectory => {
+                if cwd.as_os_str().is_empty()
+                    || !cwd.components().all(|c| matches!(c, Component::Normal(_)))
+                {
+                    return Err(unsupported());
+                }
+                Some(cwd)
+            }
+        };
+        let mounted = mounted_relative.map(|root| self.root_path.join(root));
+        let root = mounted.as_deref();
+        let mut excluded = BTreeSet::new();
+        self.verify_sandbox_protected_paths_for(root, view.then_some(&mut excluded), check)?;
+        if let Some(root) = root {
+            if [
+                "/usr", "/bin", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys", "/run", "/var",
+                "/root",
+            ]
+            .iter()
+            .map(Path::new)
+            .any(|p| p.starts_with(root) || root.starts_with(p))
+                || std::env::var_os("HOME").is_some_and(|home| Path::new(&home).starts_with(root))
+            {
+                return Err(unsupported());
+            }
+            self.check_handle_location(self.root.as_raw_fd(), Path::new("."))?;
+        }
+        // A recursive bind of a host submount could expose data from elsewhere.
+        use std::io::Read;
+        const MAX_MOUNTINFO: u64 = 4 * 1024 * 1024;
+        let mut table = Vec::new();
+        std::fs::File::open("/proc/self/mountinfo")
+            .and_then(|file| file.take(MAX_MOUNTINFO + 1).read_to_end(&mut table))
+            .map_err(|_| unsupported())?;
+        if table.len() as u64 > MAX_MOUNTINFO || table.is_empty() {
+            return Err(unsupported());
+        }
+        for line in table.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            check()?;
+            let path = mount_path(line.split(|b| *b == b' ').nth(4).ok_or_else(unsupported)?)?;
+            if is_submount(&path, Path::new("/usr")) {
+                return Err(unsupported());
+            }
+            if let Some(root) = root {
+                if is_submount(&path, root) {
+                    if !view || !exclude_child(&path, root, &mut excluded) {
+                        return Err(unsupported());
+                    }
+                } else if scope.directory_only()
+                    && is_submount(&path, &self.root_path)
+                    && root.starts_with(&path)
+                {
+                    return Err(unsupported());
+                }
+            }
+        }
+        if view {
+            return self.view_mounts(excluded, cwd, cwd_id, check);
+        }
+        let Some(relative) = mounted_relative else {
+            check()?;
+            return Ok(Vec::new());
+        };
+        // Keep traversal relative to the directory capability, not a path in
+        // the host's ambient namespace. Check the opened cwd is the same inode
+        // that will serve as the bind source (the workspace root is already pinned).
+        let root_dir = self.root.open_dir(relative).map_err(|_| unsupported())?;
+        let root_id = identity(&root_dir.dir_metadata().map_err(|_| unsupported())?);
+        if scope.directory_only() && root_id != cwd_id {
+            return Err(err("conflict"));
+        }
+        let mut remaining = SCAN_ENTRIES;
+        if let Some(reason) = self.scan_tree(
+            &root_dir,
+            relative,
+            root_id,
+            scope == Scope::BashWorkspace,
+            &mut remaining,
+            check,
+        )? {
+            // Bash refuses this scope rather than creating an unsandboxed
+            // plan for human approval. Registered native executors retain
+            // their existing approval reason and decision path.
+            if scope.bash() && reason == "workspace_sandbox_git_metadata_requires_approval" {
+                return Err(err(super::BASH_GIT_METADATA_UNSUPPORTED));
+            }
+            return Err(err(reason));
+        }
+        Ok(Vec::new())
+    }
+
+    fn scan_tree(
+        &self,
+        root_dir: &Dir,
+        relative: &Path,
+        root_id: Identity,
+        allow_root_git: bool,
+        remaining: &mut usize,
+        check: &impl Fn() -> Result<(), ToolError>,
+    ) -> Result<Option<&'static str>, ToolError> {
+        // Do not follow symlinks. Direct aliases to outside inodes and filesystem
+        // endpoints are unsupported. The trusted host must not insert these or
+        // move/copy private files into the mounted tree during execution.
+        let mut dirs = vec![(PathBuf::from("."), root_id)];
+        while let Some((subdir, expected_id)) = dirs.pop() {
+            check()?;
+            let dir = root_dir.open_dir(&subdir).map_err(|_| unsupported())?;
+            let expected_path = relative.join(&subdir);
+            self.check_scanned_handle_location(dir.as_raw_fd(), &expected_path, allow_root_git)?;
+            if identity(&dir.dir_metadata().map_err(|_| unsupported())?) != expected_id {
+                return Err(err("conflict"));
+            }
+            for entry in dir.entries().map_err(|_| unsupported())? {
+                scan_entry(remaining, check)?;
+                let entry = entry.map_err(|_| unsupported())?;
+                let name = entry.file_name();
+                if let Some(reason) = name_exclusion(&name)
+                    && !(allow_root_git && subdir == Path::new(".") && name == ".git")
+                {
+                    return Ok(Some(reason));
+                }
+                let m = dir.symlink_metadata(&name).map_err(|_| unsupported())?;
+                if m.is_dir() {
+                    dirs.push((subdir.join(name), identity(&m)));
+                } else if !(m.is_symlink() || m.is_file() && m.nlink() == 1) {
+                    return Ok(Some("workspace_sandbox_scope_unsupported"));
+                }
+            }
+            self.check_scanned_handle_location(dir.as_raw_fd(), &expected_path, allow_root_git)?;
+        }
+        check()?;
+        Ok(None)
+    }
+
+    fn view_mounts(
+        &self,
+        excluded: BTreeSet<OsString>,
+        cwd: &Path,
+        cwd_id: Identity,
+        check: &impl Fn() -> Result<(), ToolError>,
+    ) -> Result<Vec<ViewMount>, ToolError> {
+        let mut mounts = Vec::new();
+        let mut remaining = SCAN_ENTRIES;
+        for entry in self.root.entries().map_err(|_| unsupported())? {
+            scan_entry(&mut remaining, check)?;
+            let name = entry.map_err(|_| unsupported())?.file_name();
+            if excluded.contains(&name) || name_exclusion(&name).is_some() {
+                continue;
+            }
+            // O_PATH inspects special entries without opening their endpoints;
+            // O_NOFOLLOW keeps top-level symlinks out of the view.
+            let source = open_view_entry(&self.root, &name, OFlag::empty())?;
+            let m = source.metadata().map_err(|_| unsupported())?;
+            if !(m.is_dir() || m.is_file() && m.nlink() == 1) {
+                continue;
+            }
+            let relative = Path::new(&name);
+            self.check_handle_location(source.as_raw_fd(), relative)?;
+            if m.is_dir() {
+                let dir = Dir::from_std_file(source.try_clone().map_err(|_| unsupported())?);
+                let id = Identity {
+                    dev: m.dev(),
+                    ino: m.ino(),
+                };
+                if self
+                    .scan_tree(&dir, relative, id, false, &mut remaining, check)?
+                    .is_some()
+                {
+                    continue;
+                }
+            }
+            if mounts.len() == MAX_VIEW_MOUNTS {
+                return Err(err("workspace_sandbox_view_mount_limit"));
+            }
+            mounts.push(ViewMount { name, source });
+        }
+        self.verify_view_cwd(&mounts, cwd, cwd_id)?;
+        check()?;
+        Ok(mounts)
+    }
+
+    fn verify_view_cwd(
+        &self,
+        mounts: &[ViewMount],
+        cwd: &Path,
+        cwd_id: Identity,
+    ) -> Result<(), ToolError> {
+        if cwd == Path::new(".") {
+            return Ok(());
+        }
+        let unavailable = || err("workspace_sandbox_view_cwd_unavailable");
+        let mut components = cwd.components();
+        let Some(Component::Normal(top)) = components.next() else {
+            return Err(unavailable());
+        };
+        let source = &mounts
+            .iter()
+            .find(|mount| mount.name == top)
+            .ok_or_else(unavailable)?
+            .source;
+        let mut subdir = None;
+        for component in components {
+            let Component::Normal(name) = component else {
+                return Err(unavailable());
+            };
+            subdir = Some(
+                open_view_entry(subdir.as_ref().unwrap_or(source), name, OFlag::O_DIRECTORY)
+                    .map_err(|_| unavailable())?,
+            );
+        }
+        let opened = subdir.as_ref().unwrap_or(source);
+        let m = opened.metadata().map_err(|_| unavailable())?;
+        if !m.is_dir() || (m.dev(), m.ino()) != (cwd_id.dev, cwd_id.ino) {
+            return Err(unavailable());
+        }
+        self.check_handle_location(opened.as_raw_fd(), cwd)
+    }
+
+    pub(super) fn configure_sandbox_command(
+        &self,
+        cmd: &mut std::process::Command,
+        script: &Script,
+        scope: Scope,
+        mounts: Vec<ViewMount>,
+    ) {
+        // Capture the root handle as the launcher's host cwd. Bubblewrap binds
+        // that directory, then sets the distinct in-sandbox command cwd.
+        let project_cwd = || {
+            // Bubblewrap also uses the chdir argument verbatim as PWD.
+            if scope.bash() && script.cwd.resolved == Path::new(".") {
+                PathBuf::from(PROJECT)
+            } else {
+                Path::new(PROJECT).join(&script.cwd.resolved)
+            }
+        };
+        match scope {
+            Scope::ReadOnlyView => {
+                configure_view(cmd, mounts);
+                cmd.arg("--chdir").arg(project_cwd());
+            }
+            Scope::ReadOnlyWorkspace | Scope::Workspace | Scope::BashWorkspace => {
+                let mount = if scope.permits_workspace_writes() {
+                    "--bind"
+                } else {
+                    "--ro-bind"
+                };
+                if script.program_path == Path::new("/usr/bin/git") {
+                    cmd.args(["--setenv", "GIT_OPTIONAL_LOCKS", "0"]);
+                }
+                cmd.current_dir(format!("/proc/self/fd/{}", self.root.as_raw_fd()))
+                    .args([mount, ".", PROJECT])
+                    .arg("--chdir")
+                    .arg(project_cwd());
+            }
+            Scope::WorkingDirectory | Scope::BashWorkingDirectory => {
+                // Bind the prepared directory handle itself. The repo root,
+                // siblings and parent directories are not mounted at all.
+                cmd.current_dir(format!("/proc/self/fd/{}", script.cwd.dir.as_raw_fd()))
+                    .args(["--bind", ".", PROJECT, "--chdir", PROJECT]);
+            }
+            Scope::RuntimeOnly => {
+                cmd.args(["--chdir", "/"]);
+            }
+        }
+        cmd.arg("--");
+        #[cfg(test)]
+        if scope.bash()
+            && crate::sandbox_launch_fds::BASH_VIEW_MISSING_TARGET
+                .try_with(|()| ())
+                .is_ok()
+        {
+            cmd.arg(crate::sandbox_launch_fds::BASH_VIEW_MISSING_TARGET_PATH);
+            return;
+        }
+        cmd.arg(&script.program_path).args(&script.args);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bash_03_receipt_requires_bash_and_closes_its_private_high_fd() {
+        if !available() || !crate::sandbox_launch_fds::bwrap_advertises_read_only_fd_mounts() {
+            eprintln!("Bubblewrap runtime or --ro-bind-fd unavailable: skipping receipt test");
+            return;
+        }
+        // Force the real pipe above Bash's commonly used single-digit fds.
+        let _padding: Vec<_> = (0..16)
+            .map(|_| std::fs::File::open("/dev/null").unwrap())
+            .collect();
+        for (program, flag) in [
+            ("/usr/bin/true", ""),
+            ("/usr/bin/false", ""),
+            ("/usr/bin/bash", "-c"),
+            ("/usr/bin/bash", "-lc"),
+        ] {
+            let (reader, writer) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+            let fd = writer.as_raw_fd();
+            assert!(fd > 9);
+            let mut runner = base().unwrap();
+            configure_bash_receipt(&mut runner, writer.into()).unwrap();
+            runner.args(["--", program]);
+            if !flag.is_empty() {
+                let login = if flag == "-lc" {
+                    "shopt -q login_shell"
+                } else {
+                    "! shopt -q login_shell"
+                };
+                runner.arg(flag).arg(format!(
+                    "[[ $? == 0 && $0 == /usr/bin/bash && $# == 0 && ! -v BASH_ENV ]] \
+                     && ({login}) || exit 8; \
+                     if (: >&{fd}) 2>/dev/null; then exit 9; fi; \
+                     printf user-stdout; printf user-stderr >&2; exit 7"
+                ));
+            }
+            let output = runner.stdin(Stdio::null()).output().unwrap();
+            let confirmed = BashReceipt(reader.into()).confirmed();
+            if flag.is_empty() {
+                assert!(!confirmed, "{program} is only a launcher substitute");
+                assert_eq!(
+                    output.status.code(),
+                    Some(i32::from(program.ends_with("false")))
+                );
+                assert!(output.stdout.is_empty());
+                assert!(output.stderr.is_empty());
+            } else {
+                assert!(confirmed, "{flag}: {output:?}");
+                assert_eq!(output.status.code(), Some(7), "{flag}: {output:?}");
+                assert_eq!(output.stdout, b"user-stdout");
+                assert_eq!(output.stderr, b"user-stderr");
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_sandbox_mounts_reject_only_strict_descendants() {
+        let root = mount_path(br"/media/project\040one").unwrap();
+        assert_eq!(root, Path::new("/media/project one"));
+        assert!(!is_submount(&root, &root));
+        assert!(!is_submount(Path::new("/media/project one-other"), &root));
+        assert!(!is_submount(Path::new("/media"), &root));
+        assert!(is_submount(&root.join("nested"), &root));
+        assert!(mount_path(br"/media/project\999").is_err());
+
+        let mut excluded = BTreeSet::new();
+        assert!(exclude_child(
+            &root.join("nested/mount"),
+            &root,
+            &mut excluded
+        ));
+        assert!(!exclude_child(&root, &root, &mut excluded));
+        assert_eq!(excluded, BTreeSet::from([OsString::from("nested")]));
+    }
+
+    #[test]
+    fn bash_view_cwd_uses_the_actual_mount_handle() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src/nested")).unwrap();
+        let host = ToolHost::new(root.path(), ToolSettings::default()).unwrap();
+        let source =
+            open_view_entry(&host.inner.root, OsStr::new("src"), OFlag::O_DIRECTORY).unwrap();
+        let mounts = [ViewMount {
+            name: "src".into(),
+            source,
+        }];
+        let original = host.inner.directory("src/nested").unwrap();
+        host.inner
+            .verify_view_cwd(&mounts, &original.resolved, original.id)
+            .unwrap();
+
+        std::fs::rename(root.path().join("src"), root.path().join("old-src")).unwrap();
+        std::fs::create_dir_all(root.path().join("src/nested")).unwrap();
+        let replacement = host.inner.directory("src/nested").unwrap();
+        assert_eq!(
+            host.inner
+                .verify_view_cwd(&mounts, &replacement.resolved, replacement.id)
+                .unwrap_err()
+                .code,
+            "workspace_sandbox_view_cwd_unavailable"
+        );
+    }
+}

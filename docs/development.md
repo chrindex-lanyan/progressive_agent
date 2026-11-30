@@ -1,0 +1,433 @@
+# 开发、运维与发布指南
+
+本指南面向**从源码运行、本地开发调试、部署可选插件、做停机数据维护或打包发布**的开发者。默认所有命令在**仓库根目录**执行，临时文件统一放工作区 `tmp/`（不要使用系统 `/tmp/`）。
+
+如果你只是想用现成的发布包，直接看项目首页 [README](../readme.md)。
+
+| 想干什么 | 直达 |
+| --- | --- |
+| 编译并从源码启动 | [源码构建与启动](#source)、[多工作区启动](#workbench-run) |
+| 配环境变量与缓存预算 | [配置层级与环境变量](#environment)、[日志缓存预算](#journal-cache-budget) |
+| 装可选文档/PDF/Office 预览插件 | [文档插件](#document-plugin)、[PDF 预览](#pdf-preview-plugin)、[Office 预览](#office-preview-plugin) |
+| 停机备份、清理资产、重定位工作区 | [停机备份](#offline-backup)、[资产清理](#asset-maintenance)、[会话退役](#session-retention)、[工作区重定位/选身份](#workspace-relocation) |
+| 跑本地测试与验证 | [验证与测试命令](#checks)、[测试文件定位](#test-map) |
+| 打稳定包 / RC 包并验收 | [打包与发布](#versioning)、[第三方许可](#licenses) |
+| 看代码分层与目录分工 | [代码结构](#code-layout) |
+
+---
+
+<a id="source"></a>
+
+## 1. 源码构建与启动
+
+### 1.1 环境要求
+
+- **Rust**：仓库通过 [rust-toolchain.toml](../rust-toolchain.toml) 固定 `1.95.0`（edition 2024）。打 Linux 静态 release 包还需 `x86_64-unknown-linux-musl` target 和 `musl-tools`。
+- **C 编译器**：SQLite 是 `bundled` 编译进二进制的，需要 `build-essential`（gcc/cc）。
+- **Python 3**：用于运行维护/验收脚本及可选 DeepSeek 插件（纯标准库）。
+- **Node.js**（仅前端单测需要）：用于运行 `plugins/webui/tests/frontend/*.test.mjs`（原生测试器，无 `npm install`）。
+
+Debian/Ubuntu 安装示例：
+
+~~~bash
+sudo apt-get update && sudo apt-get install -y git build-essential musl-tools
+rustup toolchain install 1.95.0
+rustup target add x86_64-unknown-linux-musl --toolchain 1.95.0
+# 提前缓存依赖以便离线构建
+cargo fetch --locked
+~~~
+
+> 不要把本机 `musl-gcc` 强行设为 Rust 最终链接器，保持 [.cargo/config.toml](../.cargo/config.toml) 默认配置即可。
+
+### 1.2 仓库里的插件分工
+
+- `crates/plugin-protocol/`：Core 与接入插件共用的 JSON-RPC 线协议和回环握手库。
+- `plugins/webui/`：**唯一预置 Web UI**（Rust 实现，原生 HTML/CSS/JS 编译时嵌入二进制，运行时不依赖 Python 或 Node）。
+- `plugins/python-deepseek/`：Python 3 标准库实现的 DeepSeek 模型传输与网页搜索插件。
+- `plugins/python-documents/`：可选 DOCX/XLSX/PPTX/PDF 解析与编辑插件（独立虚拟环境 + `bwrap` 隔离）。
+- `plugins/python-pdf-preview/` & `plugins/python-office-preview/`：可选单页预览 worker（后者源码在编译期直接嵌入 Core 二进制）。
+
+### 1.3 编译并启动 Debug Core
+
+~~~bash
+mkdir -p tmp
+TMPDIR="$PWD/tmp" cargo build --workspace --locked --bins
+cp -n config/example.toml config/local.toml
+
+./target/debug/progressive-agent --check-config --config config/local.toml
+./target/debug/progressive-agent --config config/local.toml
+~~~
+
+Core 会自动在同一 Cargo target 目录下找 `webui` 可执行文件；找不到或启动失败会直接非零退出（不会静默无界面）。需要构建 musl release 二进制时：
+
+~~~bash
+TMPDIR="$PWD/tmp" cargo build --workspace --release --locked --bins --target x86_64-unknown-linux-musl
+~~~
+
+---
+
+<a id="workbench-run"></a>
+
+## 2. Linux 多工作区工作台启动
+
+Linux 下普通启动**默认启用多工作区**，不需要配 `[workspaces]`，也不强制需要 TOML：
+
+~~~bash
+/绝对路径/progressive-agent
+~~~
+
+- **首次启动（未配 `workspace_dir` 且数据目录无旧绑定）**：以空工作台启动，不会擅自把当前 shell 目录当项目登记。你在浏览器左栏点「＋」浏览并确认添加项目目录（默认允许浏览当前运行账号的家目录）。
+- **已有旧工作区或显式 `workspace_dir`**：原样复用旧库与原 UUID，不复制、不改绑；默认数据目录中的服务商配置会共享给后续新增的工作区。
+- **自定义可浏览目录**：在 TOML 中配置 `[workspaces]` 的 `data_dir` 与 `allowed_roots`（注意：显式注册表会把 `--config` 所在目录整体列为受保护路径，`allowed_roots` 不能落在里面）。
+
+### 无界面（Headless）运行与稍后接入 WebUI
+
+~~~bash
+# 1. 仅启动 Core 宿主，不自动拉起 WebUI
+/绝对路径/progressive-agent --headless
+
+# 2. 另开同账号终端，通过私有 UDS socket 查工作区（默认 .progressive-agent/workspaces/workspaces.sock）
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"workbench.request","params":{"request":{"jsonrpc":"2.0","id":1,"method":"workbench.list","params":{}}}}' \
+  | /绝对路径/progressive-agent --workspace-rpc "$PWD/.progressive-agent/workspaces/workspaces.sock"
+
+# 3. 稍后手动连上 WebUI（Token 须 >= 32 个可打印 ASCII 字符）
+read -rsp "输入工作台登录 token: " PA_DEBUG_UI_TOKEN; echo
+export PA_DEBUG_UI_TOKEN
+/绝对路径/webui --workbench-connect "$PWD/.progressive-agent/workspaces/workspaces.sock" --port 8790
+~~~
+
+关掉 WebUI 不会停掉 Core，重连后会看到同一批工作区和运行中会话。旧单工作区 stdio 兼容入口为 `--legacy-single-workspace`（不用于日常启动）。
+
+---
+
+<a id="environment"></a>
+
+## 3. 配置优先级、环境变量与部署硬限制
+
+### 3.1 优先级与环境变量白名单
+
+优先级从低到高：**内置默认 < 启动 TOML < 环境变量白名单 < 在线设置文件（overlay） < 允许的会话级设置**。相对路径统一以**配置文件所在目录**为基准（无配置文件时以当前工作目录为基准）。
+
+支持的环境变量白名单（只有列出的名字会生效）：
+- 基础：`PA_DATA_DIR`、`PA_WORKSPACE_DIR`、`PA_MAX_CLIENTS`、`PA_LOG_LEVEL`
+- 运行时：`PA_RUNTIME_MAX_STEPS`、`PA_RUNTIME_MAX_TOOL_CALLS`、`PA_RUNTIME_MAX_MODEL_REQUESTS`、`PA_RUNTIME_MAX_TURN_SECONDS`、`PA_RUNTIME_CONTEXT_BUDGET_TOKENS`、`PA_RUNTIME_APPROVAL_TIMEOUT_SECONDS`
+- 提示词：`PA_PROMPT_GLOBAL`、`PA_PROMPT_WORKSPACE`
+- 模型：`PA_PROVIDER_PROFILE`、`PA_PROVIDER_BASE_URL`、`PA_PROVIDER_MODEL`、`PA_PROVIDER_API_KEY_ENV`、`PA_PROVIDER_CONNECT_TIMEOUT_MS`、`PA_PROVIDER_IDLE_TIMEOUT_MS`、`PA_PROVIDER_TOTAL_TIMEOUT_MS`、`PA_MODEL_PROVIDER`、`PA_MODEL_ID`（后二者须成对出现，不能与旧 `PA_PROVIDER_*` 或 `[provider]` 混用）
+- 其他：`PA_INGRESS_CONFIG_JSON`（<=64 KiB JSON 对象）、`PA_EXPORTS_TTL_SECONDS`、`PA_STORAGE_JOURNAL_CACHE_MAX_BYTES`
+
+> `PA_PROVIDER_API_KEY` 和 `PA_DEBUG_UI_TOKEN` 是**密钥值**不是配置项，`--check-config` 不会读取它们。WebUI 保存的在线配置分别落在 `<data_dir>/harness-settings.json` 与 `<data_dir>/provider-catalog.json`；工作台全局设置（团队默认、全局 `ai_approval`、全局自动提醒）落在宿主注册表目录的 `global-settings.json`，不在 TOML 或 ENV 中配置。
+
+### 3.2 两条启动硬限制
+
+1. **Socket 路径 107 字节上限**：Linux `sockaddr_un` 限制 socket 路径最长 107 字节。隐式布局下 `data_dir` 最多 **80 字节**，显式 `[workspaces].data_dir` 最多 **91 字节**；超限启动即报错退出。
+2. **模型最小上下文窗口**：按默认工具集与提示词，首条主请求体约 40 KB（保守按 1 字节≈1 token 估算约 42K token）；声明上下文窗口过小的模型会在首请求前直接报 `context_window_exceeded`。
+
+<a id="journal-cache-budget"></a>
+
+### 3.3 会话日志缓存预算（`storage.journal_cache_max_bytes`）
+
+默认每工作区 `67108864`（64 MiB，可由 `PA_STORAGE_JOURNAL_CACHE_MAX_BYTES` 覆盖，`0` 表示关闭缓存）。日志追加与实时窗口读取共用这份已完整校验的缓存（最多缓存 4 个会话且不超过预算字节；超大单日志自动绕过缓存走完整物理校验）。注意：该预算统计的是缓存事件结构的记账字节，**不是**整个进程的 RSS 内存硬上限。
+
+---
+
+## 4. 可选插件环境（文档解析与页面预览）
+
+以下三个环境全都是**按需配置**——不装不影响 Core、代码工具和 WebUI 正常使用；装了但 `bwrap` 沙箱不可用时会明确报不可用，绝不降级成无沙箱直接解析。
+
+<a id="document-plugin"></a>
+
+### 4.1 文档插件（DOCX / XLSX / PPTX / PDF 读取、上传校验与副本写入）
+
+- 插件目录：`plugins/python-documents/`，依赖版本见 [requirements.txt](../plugins/python-documents/requirements.txt)。
+- 强制要求 `/usr/bin/bwrap`（root 所有、非符号链接、无 setuid/setgid、不可组/他人写入）与非特权 user/mount/net/PID namespace；虚拟环境解释器底层的真实 Python 须位于 `/usr` 下。
+
+~~~bash
+mkdir -p tmp
+python3 -m venv tmp/document-plugin-env
+TMPDIR="$PWD/tmp" tmp/document-plugin-env/bin/python -m pip install --only-binary=:all: \
+  -r plugins/python-documents/requirements.txt
+
+# 启用方式：在 config/local.toml 的 [tools] 下设置
+# document_python = "/绝对路径/tmp/document-plugin-env/bin/python"
+
+# 运行插件与 Core 组合测试（默认标记 ignored，必须显式 --include-ignored）
+TMPDIR="$PWD/tmp" tmp/document-plugin-env/bin/python -B plugins/python-documents/test_plugin.py
+TMPDIR="$PWD/tmp" tmp/document-plugin-env/bin/python -B plugins/python-documents/test_plugin.py --fixtures tmp/document-fixtures
+TMPDIR="$PWD/tmp" PA_DOCUMENT_TEST_PYTHON="$PWD/tmp/document-plugin-env/bin/python" \
+  PA_DOCUMENT_TEST_FIXTURES="$PWD/tmp/document-fixtures" \
+  cargo test --offline --locked --workspace --all-targets -- --include-ignored --test-threads=2
+~~~
+
+<a id="pdf-preview-plugin"></a>
+
+### 4.2 PDF 单页预览
+
+- 插件目录：`plugins/python-pdf-preview/`，使用系统 `/usr/bin/python3` + `/usr/bin/bwrap`，不共用 `document_python`。
+- 需要系统安装 PyGObject、Cairo/pycairo、字体和 **Poppler GLib `23.12.0`**（当前代码精确校验该版本；不同发行版版本差异见 [DEF-TOOL-07](defects.md)）。
+
+~~~bash
+TMPDIR="$PWD/tmp" /usr/bin/python3 -I -B plugins/python-pdf-preview/test_plugin.py
+TMPDIR="$PWD/tmp" PA_DOCUMENT_TEST_FIXTURES="$PWD/tmp/document-fixtures" \
+  cargo test --offline --locked --lib pdf_preview -- --include-ignored --test-threads=2
+~~~
+
+<a id="office-preview-plugin"></a>
+
+### 4.3 Office 单页预览（DOCX / XLSX / PPTX）
+
+- 依赖上述 PDF 预览环境；启动 Core 前通过环境变量 `PA_OFFICE_PREVIEW_HOME` 指向管理员解包好的 **LibreOffice `26.8.2.2`**（Linux x86_64，build ID `9dea406ab7695df6325b11b0e19fdca8db4b7276`）绝对路径。目录不可为符号链接或允许组/他人写入，也请勿放在工作区或数据目录内。
+- 详细边界与限额见 [文档与预览契约](implementation/workspace-tools.md#documents)。
+
+---
+
+## 5. 停机数据维护（备份、清理、重定位与身份选择）
+
+> **铁律**：下面所有维护命令都必须**先停掉 Core 并确认进程已退出**。预览（不带 `--*-apply`）是只读的，核对返回的 `plan_id` 后再带上 `--*-apply PLAN_SHA256` 执行。离线命令不自动迁移数据库（当前 schema **36**）。
+
+<a id="offline-backup"></a>
+
+### 5.1 停机备份与恢复
+
+备份会持有 `instance.lock` 并用 SQLite 在线备份 API 安全拷贝（含 WAL），默认**自动排除密钥、Token、临时导出和日志**，所以恢复后需要重新填模型 Key 和登录 Token。输出目录必须尚不存在。详见 [备份契约](implementation/kb-reuse.md#offline-backup)。
+
+~~~bash
+python3 -B scripts/offline_backup.py backup  --data-dir DATA --output NEW_BACKUP [--config FILE]
+python3 -B scripts/offline_backup.py verify  --backup NEW_BACKUP
+python3 -B scripts/offline_backup.py restore --backup NEW_BACKUP --output NEW_DATA
+python3 -B scripts/offline_backup.py verify  --backup NEW_DATA
+~~~
+
+<a id="asset-maintenance"></a>
+
+### 5.2 离线资产清理（Asset GC）
+
+清理没有被任何会话/数据库/回放引用的孤儿资产，可选加上 `--asset-gc-debug-before <UTC_RFC3339>` 回收过期的请求诊断副本（不删会话本身）。详见 [资产保留契约](implementation/m1-contract.md#asset-retention)。
+
+~~~bash
+./target/debug/progressive-agent --asset-gc /绝对路径/data
+./target/debug/progressive-agent --asset-gc /绝对路径/data --asset-gc-apply PLAN_SHA256
+# 附带清理旧诊断副本：
+./target/debug/progressive-agent --asset-gc /绝对路径/data --asset-gc-debug-before 2026-06-01T00:00:00Z
+~~~
+
+<a id="session-retention"></a>
+
+### 5.3 会话保留核验与显式物理释放（退役）
+
+删除标记（回收站）只是逻辑隐藏；要真正物理清理会话数据，必须先停机，提供该会话的完整导出 ZIP（单会话）或当前等价完整备份（单会话或 2–16 个互依会话组），核验无外部引用后显式执行。详见 [会话保留契约](implementation/m1-contract.md#session-retention)。
+
+~~~bash
+# 1. 预览核验（检查 checks_passed、blockers、retirement_available）
+./target/debug/progressive-agent --session-retention /绝对路径/data \
+  --session-id SESSION_UUID --full-backup /绝对路径/backup
+
+# 2. 确认无误后执行物理释放（共享资产仍需另跑 --asset-gc）
+./target/debug/progressive-agent --session-retention /绝对路径/data \
+  --session-id SESSION_UUID --full-backup /绝对路径/backup \
+  --session-retention-apply PLAN_SHA256
+~~~
+
+<a id="workspace-relocation"></a>
+
+### 5.4 工作区路径搬迁（重定位）
+
+项目文件夹搬家后，用此命令把旧工作区 UUID 绑定到新目录路径（不搬文件，也不改 TOML/`workspace-settings.json`，重定位后记得同步检查启动配置）。详见 [重定位契约](implementation/m1-contract.md#workspace-relocation)。
+
+~~~bash
+./target/debug/progressive-agent --workspace-relocate /绝对路径/data
+./target/debug/progressive-agent --workspace-relocate /绝对路径/data \
+  --workspace-id WORKSPACE_UUID --workspace-root /绝对路径/新项目目录
+./target/debug/progressive-agent --workspace-relocate /绝对路径/data \
+  --workspace-id WORKSPACE_UUID --workspace-root /绝对路径/新项目目录 \
+  --workspace-relocate-apply PLAN_SHA256
+~~~
+
+<a id="workspace-identity"></a>
+
+### 5.5 同一路径新建或切换工作区身份
+
+一个目录路径下最多同时有一个 `active` 工作区身份，但可保留多个已归档身份。可在停机状态下为已归档路径另建全新身份，或切回查看旧归档身份。详见 [身份契约](implementation/m1-contract.md#workspace-identity)。
+
+~~~bash
+./target/debug/progressive-agent --workspace-identities /绝对路径/data
+./target/debug/progressive-agent --workspace-identities /绝对路径/data --workspace-new-root /绝对路径/project
+./target/debug/progressive-agent --workspace-identities /绝对路径/data --workspace-select-id WORKSPACE_UUID
+# 确认预览后追加 --workspace-identity-apply PLAN_SHA256 执行
+~~~
+
+---
+
+<a id="versioning"></a>
+<a id="pack-run"></a>
+
+## 6. 打包与发布验收
+
+[pack.sh](../pack.sh) 仅支持 Linux，支持两种版本通道（脚本不会创建或修改 Git tag）：
+
+| 通道 | 命令示例 | 规则 |
+| --- | --- | --- |
+| **稳定发布** | `./pack.sh linux x86_64` | 从 HEAD 最近可达的 Git tag 取版本号（没有 tag 会失败）；要求精确快照请确保工作树干净且 `HEAD == tag`（核对 `MANIFEST.json` 中 `exact_tag_source=true`、`dirty=false`） |
+| **显式 RC** | `./pack.sh linux-musl x86_64 --rc-version 0.2.0-rc.1` | 须为不带 `v` 的 prerelease 版本号且工作树干净；不是 GA |
+| **本地调试包** | `./pack.sh --debug` | 仅用于本地调试，目录带 `-debug`，**切勿对外发布** |
+
+<a id="artifacts"></a>
+
+### 6.1 产物清单与覆盖保护
+
+默认在仓库根目录生成解压目录和 `.tar.gz` 归档（如 `release-v1.2.3-progressive_agent/` 与 `release-v1.2.3-progressive_agent-x86_64-unknown-linux-musl.tar.gz`），已有同名文件时拒绝覆盖；可设 `PACK_OUT_DIR=/新目录` 指定输出位置（相对路径按当前 shell 目录解析）。
+
+包内固定包含：`progressive-agent`、`plugins/webui/webui`、`plugins/python-deepseek/`、`plugins/python-documents/`、`plugins/python-pdf-preview/`、`config/example.toml`、`LICENSE`、`THIRD_PARTY_NOTICES.md`、`Cargo.lock`、`MANIFEST.json`、`SHA256SUMS` 与生成的使用说明（`python-office-preview` 源码已编译嵌入 Core）。不包含任何本地配置、会话数据或密钥。
+
+<a id="targets"></a>
+
+### 6.2 目标平台边界
+
+- `./pack.sh linux x86_64`（默认 `x86_64-unknown-linux-musl`）与 `./pack.sh linux-gnu amd64`（`x86_64-unknown-linux-gnu`）已实测；
+- `./pack.sh linux-musl arm64` 仅做了目标映射，需自备交叉工具链并实机验收；Windows / macOS / OpenHarmony 不在当前打包支持范围内。
+
+<a id="rc-acceptance"></a>
+
+### 6.3 打包自测与 RC 归档验收
+
+~~~bash
+python3 -B scripts/test_pack_release.py
+
+# 对打好的 RC 归档做独立验收（输出目录须为空且权限 <= 0700，不联网、不读真密钥）
+install -d -m 700 tmp/rc-acceptance
+TMPDIR="$PWD/tmp" python3 -B scripts/release_rc_acceptance.py \
+  --archive /绝对路径/release-v0.2.0-rc.1-progressive_agent-x86_64-unknown-linux-musl.tar.gz \
+  --output tmp/rc-acceptance \
+  --expected-head "$(git rev-parse HEAD)" \
+  --expected-version v0.2.0-rc.1
+# GNU 包另加 --expected-target x86_64-unknown-linux-gnu
+~~~
+
+---
+
+<a id="checks"></a>
+<a id="verification"></a>
+
+## 7. 本地验证与测试命令
+
+### 7.1 一键分层入口（推荐）
+
+`scripts/verify_local.py` 把常用检查收成 5 个 profile（不装依赖、不连外网）：
+
+~~~bash
+TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile fast      # fmt + clippy(-D warnings) + check_docs
+TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile unit      # Rust 全量 + WebUI Node 单测 + Python 脚本单测
+TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile browser   # 浏览器烟测脚本自身单测（不启 Firefox）
+TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile optional  # Rust ignored（文档/预览插件）+ PDF worker 测试
+TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile all       # 顺序跑完以上四项（可加 --dry-run 只看命令）
+~~~
+
+> 提示：当前 `HEAD 530bb94` 上 `scripts/browser_smoke_webui.py` 存在 schema 35 vs 36 滞后问题（见 [DEF-GATE-01](defects.md)），修复前 `unit`/`browser` 中的 `test_browser_smoke_webui` 会报错。另注意 `verify_local.py` 暂未自动包含 `plugins/python-deepseek`（见 [DEF-GATE-07](defects.md)）。
+
+### 7.2 常用单项命令
+
+~~~bash
+# Rust 格式、静态检查与测试（Linux GNU 默认；musl 另加 --target x86_64-unknown-linux-musl）
+TMPDIR="$PWD/tmp" cargo fmt --all -- --check
+TMPDIR="$PWD/tmp" cargo clippy --offline --locked --workspace --all-targets -- -D warnings
+TMPDIR="$PWD/tmp" cargo test --offline --locked --workspace --all-targets -- --test-threads=2
+
+# 前端、Python 脚本、DeepSeek 插件与文档检查
+node --test plugins/webui/tests/frontend/*.test.mjs
+TMPDIR="$PWD/tmp" python3 -B -m unittest discover -s scripts -p 'test_*.py'
+TMPDIR="$PWD/tmp" python3 -B -m unittest discover -s plugins/python-deepseek -p 'test_*.py'
+TMPDIR="$PWD/tmp" python3 -B scripts/check_docs.py
+~~~
+
+### 7.3 真实 Firefox 浏览器烟测（Loopback 模拟模型）
+
+需本机有 Firefox 及装了 `marionette_driver` 的 Python 环境（下以 `tmp/browser-venv/bin/python` 示意），并先构建好 `target/debug/progressive-agent` 与 `target/debug/webui`：
+
+~~~bash
+# 默认完整 WebUI 流程
+TMPDIR="$PWD/tmp" tmp/browser-venv/bin/python -B scripts/browser_smoke_webui.py \
+  --core target/debug/progressive-agent --ingress target/debug/webui --output tmp/ui-smoke-default
+
+# 多工作区工作台（加 --headless-only 可免 Firefox 只测无 GUI 核心流程）
+TMPDIR="$PWD/tmp" tmp/browser-venv/bin/python -B scripts/browser_smoke_workbench.py
+~~~
+
+专项场景通过环境变量切换（均走本地模拟 Provider，不发真实网络请求），常用开关：`PA_SMOKE_SESSION_GOAL=1`、`PA_SMOKE_SESSION_THINKING=1`、`PA_SMOKE_PRIMARY_IMAGE=1`、`PA_SMOKE_ARTIFACTS=1`、`PA_SMOKE_IMAGE_UPLOADS=1`、`PA_SMOKE_DOCUMENT_UPLOADS=1`、`PA_SMOKE_INPUT_DOCUMENT_PREVIEWS=1`、`PA_SMOKE_OFFICE_PREVIEW=1`、`PA_SMOKE_JOBS=1`、`PA_SMOKE_AUTOMATIONS=1`、`PA_SMOKE_QUESTIONS=1`、`PA_SMOKE_MEMBER_OBSERVATION=1`。
+
+### 7.4 Harness 固定任务基线与离线缓存分析
+
+<a id="固定任务耗时"></a>
+<a id="真实基线离线预检"></a>
+<a id="real-baseline-operator-checklist"></a>
+<a id="real-baseline-billing"></a>
+<a id="cache-baseline-offline"></a>
+
+- **本地模拟基线**（2 项固定任务，loopback，不消耗真实 API）：
+  ~~~bash
+  TMPDIR="$PWD/tmp" python3 -B scripts/test_harness_baseline.py
+  TMPDIR="$PWD/tmp" python3 -B scripts/harness_baseline.py --output tmp/harness-baseline-local
+  ~~~
+  报告分别记录单任务墙钟耗时（`timing.task_wall_elapsed_ms` 与分阶段 `phases_ms`）和整组墙钟耗时（`timing.suite_wall_elapsed_ms`），不把子阶段之和冒充整组实测。
+- **真实模型基线（强审批门禁，防误烧钱）**：
+  1. 准备版本 4 无凭据计划 JSON（含 `manifest_sha256`、`core_sha256`/`webui_sha256`、每任务预算、费率及操作者核对的账号硬支出上限证据摘要），先计算待核对摘要：`sha256sum scripts/baseline_tasks.json target/debug/progressive-agent target/debug/webui`。
+  2. **离线预检**（不读 Key、不联网）：
+     ~~~bash
+     PA_BASELINE_REAL_AUTHORIZED="$APPROVED_PLAN_SHA256" \
+       python3 -B scripts/harness_baseline.py --mode real --authorize-real --preflight \
+       --real-plan "$BASELINE_PLAN"
+     ~~~
+  3. **正式执行**（须确认专用账号、硬限额与账单归属后，再不回显地注入 `PA_BASELINE_PROVIDER_KEY` 和 `PA_BASELINE_REAL_ACCOUNT_REF`，把 `--preflight` 换为 `--execute-real`；同一计划摘要在工作区账本 `tmp/harness-real-approvals/` 中只能执行一次，同账号标签加锁防并发）。
+  4. **离线账单对账**：拿到账单后用 `scripts/reconcile_baseline_cost.py --report ... --receipt ... --reviewed-receipt-sha256 ... --output ...` 生成独立对账侧文件，核对实付金额与账号硬限额。
+- **离线缓存命中率分析**：对 `full` 会话导出 ZIP 运行 `python3 -B scripts/cache_baseline.py --binary target/debug/progressive-agent --source recorded "$PRIVATE_EXPORT_ZIP"`，按冷启动、稳定轮次、时钟边界和压缩后分组统计前缀稳定性与命中率（不联网、不输出会话正文）。
+
+<a id="test-map"></a>
+
+### 7.5 测试文件速查
+
+| 测试范围 | 位置 |
+| --- | --- |
+| 单元测试（挂载为模块 `cfg(test)`） | `tests/unit/{storage,runtime,providers,tools,core,exports}/` 及 `tests/unit/kb*.rs` |
+| 端到端集成测试 | `tests/m1_application.rs`、`tests/native_workspace_service.rs`、`tests/workbench_worker.rs`、`tests/core_ingress.rs`、`tests/plugin_{stdio,restart}.rs`、`tests/m2_*_settings.rs`、`tests/team_*.rs`、`tests/kb_*.rs`、`tests/{asset_gc,session_retention,workspace_relocation,workspace_identity}.rs` |
+| WebUI 后端与前端测试 | `plugins/webui/tests/{http,loopback,workbench_host}.rs`、`plugins/webui/tests/unit/`、`plugins/webui/tests/frontend/*.test.mjs` |
+| 插件与运维脚本测试 | `plugins/python-*/test_plugin.py`、`scripts/test_*.py` |
+
+---
+
+<a id="licenses"></a>
+
+## 8. 第三方许可材料
+
+发布包带本项目 [LICENSE](../LICENSE) 和 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)，不预置几百份第三方原文。需要生成或导出完整第三方许可材料时在源码根目录执行：
+
+~~~bash
+cargo fetch --locked
+python3 scripts/license_inventory.py
+python3 scripts/license_inventory.py --check
+python3 scripts/license_inventory.py --export target/third-party-licenses.tar.gz
+~~~
+
+---
+
+<a id="code-layout"></a>
+
+## 9. 代码架构与目录分工
+
+一句话架构：**Core 管全部业务状态、模型、工具与持久化；WebUI 只是受信任的接入外壳，绝不碰数据库、日志文件或 API Key**。
+
+依赖单向流动：`main / config` → `Host / Workspaces` → `Core` → `Runtime / Exports / KB` → `Storage / Tools / Providers` → `Wire / Journal / plugin-protocol`。
+
+| 目录 / 文件 | 负责什么 |
+| --- | --- |
+| `src/main.rs`、`src/config.rs` | CLI 入口（普通启动、headless、离线维护子命令）与配置加载/校验 |
+| `src/workspaces.rs`、`src/workspaces/`、`src/workbench_worker.rs` | Linux 多工作区宿主（私有 UDS）、worker 子进程管理与全局设置 |
+| `src/host.rs`、`src/host_loopback.rs` | 托管接入插件（WebUI）的 stdio / 认证回环桥接、背压与重启回收 |
+| `src/core.rs`、`src/core/` | 全部 208 个业务 RPC 分发、客户端会话登记、能力声明（`system.info`） |
+| `src/runtime.rs`、`src/runtime/` | Agent 主循环（turn/step）、工具批次、审批、恢复、目标、自动化、进度、团队协调 |
+| `src/storage.rs`、`src/storage/`、`src/journal.rs` | 单写者 `instance.lock`、SQLite（schema 36）+ 每会话 JSONL（v2）+ 不可变资产、离线维护 |
+| `src/providers/`、`src/provider_settings.rs` | DeepSeek / OpenAI Chat / Responses / Anthropic 四协议适配、SSE 流、续接与模型发现 |
+| `src/compaction.rs`、`src/projection.rs`、`src/bundle.rs`、`src/exports.rs` | L1/L2 上下文压缩、纯冻结回放、Full/Metadata 导出包构建与零信任校验 |
+| `src/tools.rs`、`src/tools/`、`src/web_read.rs`、`src/remote_ssh.rs`、`src/pdf_preview/` | 文件/编辑/搜索/命令、`bwrap` 工作区沙箱、静态网页读取、SSH 工具与文档/页面预览桥 |
+| `src/kb.rs`、`src/kb/`、`src/history_access.rs`、`src/history_access/` | 工作区/全局两级知识库、提案合并与跨会话/附加根内存授权 |
+| `plugins/webui/` | 唯一预置 WebUI（Rust HTTP/WS 服务 + 75 个嵌入的原生静态前端文件，无构建链） |
+| `crates/plugin-protocol/` | 共享 JSON-RPC 2.0 协议定义与回环 HMAC 握手（1 MiB 单帧、64 批项上限） |
+
+> 接入层硬约束：单帧 ≤ 1 MiB、单批 ≤ 64 项、全局待写/在途 ≤ 128、每 WS 并发 RPC ≤ 16、普通请求超时 30 s（作业等待/停止/Office 预览 40 s，模型发现 155 s）；实时推送可能丢失，前端必须按 `seq` 分页对账。

@@ -1,0 +1,146 @@
+// Two read-only projections of one durable, session-scoped plan (not team tasks or jobs).
+import {el,patchChildren} from '../renderers/safe.mjs';
+import {formatLocalTime} from '../time.mjs';
+
+const GET = 'session.plan.get';
+const timeText = value => formatLocalTime(value) ?? '不可得';
+const labels = new Map([['pending','待处理'],['in_progress','进行中'],['blocked','阻塞'],['done','已完成']]);
+const statusLabel = status => labels.get(status) ?? '状态未知';
+function valueText(value) {
+  if (Array.isArray(value)) return value.length ? value.join('、') : '未记录';
+  return typeof value === 'object' ? JSON.stringify(value) : String(value);
+}
+function field(object, key, format = valueText) {
+  if (!Object.hasOwn(object, key)) return '不可得（旧 Core）';
+  const value = object[key];
+  return value === null || value === undefined || value === '' ? '未记录' : format(value);
+}
+function order(item, fallback) {
+  const raw = item.order_index;
+  return raw !== null && raw !== '' && Number.isSafeInteger(Number(raw)) ? Number(raw) : fallback;
+}
+function detailCard(doc, item) {
+  const card = el(doc,'li','card task-plan-item');
+  const head = el(doc,'div','task-plan-item-head');
+  const badge = el(doc,'span','badge task-status',statusLabel(item.status)); badge.dataset.state = item.status;
+  head.append(badge,el(doc,'strong','',item.title || '未命名任务')); card.append(head);
+  const line = (label, value, cls = 'hint') => card.append(el(doc,'p',cls,label + '：' + value));
+  line('详情',field(item,'detail'),'task-plan-detail');
+  if (item.status === 'blocked') {
+    for (const [key,label] of [['blocked_reason','阻塞原因'],['waiting_for','等待对象'],['unblock_condition','解除条件']]) line(label,field(item,key),'hint task-plan-blocked');
+  }
+  if (item.status === 'done') line('完成时间',field(item,'completed_at',timeText));
+  line('依赖',Array.isArray(item.depends_on) && !item.depends_on.length ? '无' : field(item,'depends_on'));
+  card.append(el(doc,'p','hint task-plan-meta','顺序 ' + field(item,'order_index',() => order(item,'不可得'))
+    + ' · ID ' + item.id + (Number.isSafeInteger(item.revision) ? ' · 修订 ' + item.revision : '')));
+  return card;
+}
+function validPlan(plan, id) {
+  return plan?.session_id === id && Array.isArray(plan.items)
+    && plan.items.every(item => typeof item?.id === 'string' && !!item.id)
+    && new Set(plan.items.map(item => item.id)).size === plan.items.length;
+}
+export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = globalThis.document}) {
+  const $ = id => doc.getElementById(id);
+  const bar = $('task-plan-bar'), rows = $('task-plan-rows'), cards = $('task-plan-items');
+  const key = () => JSON.stringify([state.authenticated,state.workspaceId,state.session?.id,state.epoch,state.capabilities.has(GET)]);
+  let scope, connection, request, signature, unavailable, cache = new Map();
+  function setText(id, text) { const node = $(id); if (node.textContent !== text) node.textContent = text; }
+  function hideBar() {
+    if (bar.contains(doc.activeElement)) {
+      const input = $('composer-input'); (input.disabled ? $('inspector-toggle') : input).focus({preventScroll:true});
+    }
+    bar.hidden = true;
+  }
+  function resetView(message) {
+    signature = null; cache.clear();
+    hideBar(); bar.open = false; rows.scrollTop = 0; rows.replaceChildren(); cards.replaceChildren();
+    const metadata = $('task-plan-metadata'); metadata.hidden = true; metadata.open = false;
+    for (const id of ['task-plan-revision','task-plan-interval','task-plan-reminded','task-plan-checked']) setText(id,'');
+    $('task-plan-stale').hidden = true; setText('task-plan-counts','');
+    setText('task-plan-status',message);
+  }
+  function sync() {
+    const next = key(), changed = scope !== next;
+    if (!changed && connection === state.connectionEpoch) return;
+    scope = next; connection = state.connectionEpoch; request?.controller.abort(); request = null;
+    unavailable = !state.capabilities.has(GET);
+    if (changed) {
+      $('task-panel').hidden = !state.authenticated || !state.session?.id;
+      resetView(!state.session ? '选择会话后查看个人任务。' : unavailable ? '当前 Core 未提供个人计划读取能力。' : '正在读取个人任务…');
+    } else if (signature !== null) {
+      // A new socket invalidates its reads, not the authorized plan on screen.
+      $('task-plan-stale').hidden = false;
+      setText('task-plan-stale','同步中');
+      setText('task-plan-status','正在同步个人任务，当前显示上次确认的计划。');
+    }
+  }
+  function project(plan) {
+    const entries = plan.items.map((item,index) => ({item,index})).sort((a,b) => order(a.item,a.index) - order(b.item,b.index) || a.index - b.index);
+    const next = new Map(), counts = new Map();
+    for (const {item} of entries) {
+      const previous = cache.get(item.id), token = JSON.stringify(item);
+      const row = previous?.row ?? el(doc,'li','task-plan-row');
+      if (!previous) row.append(el(doc,'span','task-status'),el(doc,'span','task-plan-title'));
+      if (!previous || previous.token !== token) {
+        const [badge,title] = row.children;
+        badge.dataset.state = item.status; badge.textContent = statusLabel(item.status); title.textContent = item.title || '未命名任务';
+      }
+      next.set(item.id,{row,token,card:previous?.token === token ? previous.card : detailCard(doc,item)});
+      counts.set(item.status,(counts.get(item.status) ?? 0) + 1);
+    }
+    const scroll = rows.scrollTop;
+    cache = next; const records = [...next.values()];
+    patchChildren(rows,records.map(record => record.row)); patchChildren(cards,records.map(record => record.card));
+    if (records.length) { bar.hidden = false; if (bar.open) rows.scrollTop = scroll; } else hideBar();
+    setText('task-plan-counts',[...labels].map(([s,label]) => label + ' ' + (counts.get(s) ?? 0)).join(' · '));
+    $('task-plan-metadata').hidden = false;
+    setText('task-plan-revision','修订：' + field(plan,'revision'));
+    setText('task-plan-interval','提醒周期：' + field(plan,'reminder_interval_sec',v => v + ' 秒'));
+    setText('task-plan-reminded','最近提醒：' + field(plan,'last_reminded_at',timeText));
+    setText('task-plan-checked','最近检查的轮次：' + field(plan,'last_checked_turn_id'));
+  }
+  function reconcile({changed=false} = {}) {
+    sync();
+    if (!state.authenticated || !state.session?.id || unavailable) return;
+    if (request) { if (changed) request.changed = true; return request.promise; }
+    const id = state.session.id, captured = scope, generation = connection;
+    const ticket = {controller:new AbortController()}; request = ticket;
+    const current = () => request === ticket && key() === captured && state.connectionEpoch === generation;
+    ticket.promise = (async () => {
+      try {
+        const plan = await rpc.call(GET,{session_id:id},undefined,ticket.controller.signal);
+        if (!current()) return;
+        if (!validPlan(plan,id)) throw Error('个人计划响应不符合当前会话');
+        const token = JSON.stringify(plan);
+        if (token !== signature) { project(plan); signature = token; }
+        $('task-plan-stale').hidden = true;
+        setText('task-plan-status',plan.items.length ? '共 ' + plan.items.length + ' 项 · 按计划顺序' : '暂无个人任务。');
+      } catch (error) {
+        if (!current()) return;
+        if (error?.status === 401) {
+          ticket.changed = false; resetView('登录已失效，无法读取个人任务。'); onUnauthorized?.(error); return;
+        }
+        // NOT_FOUND is definitive; NOT_READY and other transient errors are not.
+        if (error?.status === 403 || error?.status === 404 || error?.code === -32021) {
+          resetView('当前无法访问这份个人计划。'); return;
+        }
+        if (error?.code === -32601) {
+          unavailable = true; resetView('当前 Core 未提供个人计划读取能力。'); return;
+        }
+        $('task-plan-stale').hidden = signature === null;
+        setText('task-plan-stale','待刷新');
+        setText('task-plan-status','个人计划暂时无法刷新。'
+          + (signature !== null ? '当前显示上次读取的数据，可能已过期。' : ''));
+      } finally {
+        if (current()) {
+          request = null;
+          // One trailing read when a durable-change hint arrived during this read.
+          if (ticket.changed) void reconcile();
+        }
+      }
+    })();
+    return ticket.promise;
+  }
+  return {sync,reconcile};
+}

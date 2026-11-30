@@ -1,0 +1,576 @@
+use super::*;
+
+fn settings() -> RuntimeSettings {
+    RuntimeSettings {
+        context_budget_tokens: Some(100_000),
+        compaction: crate::compaction::CompactionSettings {
+            enabled: true,
+            l1_keep_recent_messages: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+fn slot(name: &str, args: Value) -> CallSlot {
+    CallSlot {
+        index: 0,
+        provider_tool_id: format!("recall-{}", Uuid::new_v4()),
+        call_id: Uuid::new_v4(),
+        primary_result_event_id: Uuid::new_v4(),
+        name: name.into(),
+        provider_tool_name: wire_tool_name(name).into(),
+        raw_arguments: args.to_string(),
+    }
+}
+async fn outcome(f: &Fixture, slot: &CallSlot) -> Value {
+    let h = events(f).await;
+    let event = h
+        .iter()
+        .find(|e| e.kind == "tool.result" && e.payload["call_id"] == json!(slot.call_id))
+        .unwrap();
+    let message = crate::projection::message_from_reader(
+        &|r| f.runtime.store.lock().unwrap().read_asset(r),
+        event,
+    )
+    .unwrap();
+    let outcome: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+    if outcome["status"] != "completed" {
+        eprintln!("{} result: {}", slot.name, outcome);
+    }
+    outcome
+}
+async fn seeded() -> (Fixture, Uuid, Step, Uuid) {
+    let f = fixture(vec![l2_reply("old observations")], settings()).await;
+    let (run, mut step) = admission_owner(&f).await;
+    let old = f
+        .runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload(format!("中文 old needle evidence {}", "old ".repeat(1000))),
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        f.runtime
+            .append(
+                f.session,
+                "user.message",
+                old_user_payload("recent ".repeat(1000)),
+            )
+            .await
+            .unwrap();
+    }
+    f.runtime
+        .lock()
+        .sessions
+        .get_mut(&f.session)
+        .unwrap()
+        .manual_compact = true;
+    let (snapshot, _) = f
+        .runtime
+        .snapshot_main(f.session, run, &mut step, Vec::new(), None, None)
+        .await
+        .unwrap();
+    let history = events(&f).await;
+    assert_eq!(
+        history
+            .iter()
+            .find(|event| event.event_id == snapshot)
+            .unwrap()
+            .payload["projection_version"],
+        4
+    );
+    (f, run, step, old.event_id)
+}
+
+// Called only by this fixture marker; the response is derived from the actual
+// preceding wire request, exercising a model's search -> ID read -> answer loop.
+pub(super) fn dynamic_get(body: &Value) -> Value {
+    let message = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    let result: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["status"], "completed");
+    let r = &result["result"];
+    assert_eq!(r["matches"][0]["representation"], "summary_only");
+    calls(&[("get-old","context.event.get",json!({"view_ref":r["view_ref"],"event_id":r["matches"][0]["event_id"],"offset":r["matches"][0]["match_start"],"max_bytes":128}))]).1
+}
+
+#[tokio::test]
+async fn recall_real_l2_search_get_loop_replays_and_exports_without_new_scan_or_model() {
+    let f = fixture(
+        vec![
+            l2_reply("older observations"),
+            calls(&[(
+                "find-old",
+                "context.search",
+                json!({"query":"unique_needle","roles":["user"]}),
+            )]),
+            text("__recall_test_dynamic_get__"),
+            text("answer grounded in recalled evidence"),
+        ],
+        settings(),
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for i in 0..4 {
+        f.runtime
+            .append(
+                f.session,
+                "user.message",
+                old_user_payload(format!(
+                    "{} {}",
+                    if i == 1 { "unique_needle" } else { "ordinary" },
+                    "old evidence ".repeat(600)
+                )),
+            )
+            .await
+            .unwrap();
+    }
+    let progress = f.runtime.progress(f.session).await.unwrap();
+    f.runtime
+        .save_progress(
+            f.session,
+            Uuid::new_v4(),
+            crate::progress::Update {
+                expected_revision: 0,
+                source_cutoff: progress["source_cutoff"].as_str().unwrap().into(),
+                source_digest: progress["source_digest"].as_str().unwrap().into(),
+                enabled: true,
+                document: crate::progress::Document {
+                    pending: vec!["Keep the independent checkpoint".into()],
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    f.runtime.activate();
+    f.runtime.request_compact(f.session).await.unwrap();
+    submit(&f).await;
+    done(&f).await;
+    let bodies = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 4);
+    assert!(
+        !bodies[0]
+            .to_string()
+            .contains("Keep the independent checkpoint")
+    );
+    for body in &bodies[1..] {
+        assert_eq!(
+            body.to_string()
+                .matches("Keep the independent checkpoint")
+                .count(),
+            1
+        );
+    }
+    assert!(
+        bodies[1]["messages"]
+            .to_string()
+            .contains("older observations")
+    );
+    assert!(!bodies[1]["messages"].to_string().contains("unique_needle"));
+    let last = bodies[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    let read: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+    assert_eq!(read["status"], "completed");
+    assert!(
+        read["result"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("unique_needle")
+    );
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    let bundle = crate::bundle::build_export(
+        &f.runtime.store.lock().unwrap(),
+        f.session,
+        Default::default(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
+        true
+    );
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 4);
+    let h = events(&f).await;
+    let request = h
+        .iter()
+        .find(|e| e.kind == "tool.intent" && e.payload["plan"]["name"] == "context.event.get")
+        .unwrap();
+    let run = Uuid::parse_str(request.payload["run_id"].as_str().unwrap()).unwrap();
+    let step = Uuid::parse_str(request.payload["step_id"].as_str().unwrap()).unwrap();
+    let call = Uuid::parse_str(request.payload["call_id"].as_str().unwrap()).unwrap();
+    let error = f
+        .runtime
+        .store
+        .lock()
+        .unwrap()
+        .recall(
+            crate::recall::Request {
+                session: f.session,
+                run,
+                step,
+                name: "context.event.get",
+                args: request.payload["plan"]["arguments"].clone(),
+                max_bytes: 8192,
+            },
+            call,
+            &|| Ok(()),
+        )
+        .unwrap_err();
+    assert_eq!(error.message, "recall_view_invalid");
+}
+
+#[tokio::test]
+async fn recall_frozen_results_reject_tampering_cross_run_view_and_missing_assets() {
+    let (f, run, step, id) = seeded().await;
+    let search = slot("context.search", json!({"query":"old"}));
+    f.runtime
+        .call(f.session, run, &step, &search)
+        .await
+        .unwrap();
+    let found = outcome(&f, &search).await;
+    assert_eq!(found["status"], "completed");
+    let reference = found["result"]["view_ref"].clone();
+    let get = slot(
+        "context.event.get",
+        json!({"view_ref":reference,"event_id":id,"offset":0,"max_bytes":7}),
+    );
+    f.runtime.call(f.session, run, &step, &get).await.unwrap();
+    assert_eq!(outcome(&f, &get).await["result"]["text"], "中文 ");
+    let h = events(&f).await;
+    let result = h
+        .iter()
+        .find(|e| e.event_id == get.primary_result_event_id)
+        .unwrap();
+    let read = |r: &AssetRef| f.runtime.store.lock().unwrap().read_asset(r);
+    crate::recall::validate_frozen(&read, result, &h).unwrap();
+    let search_result = h
+        .iter()
+        .find(|e| e.event_id == search.primary_result_event_id)
+        .unwrap();
+    crate::recall::validate_frozen(&read, search_result, &h).unwrap();
+    for corrupt_cursor in [false, true] {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mut event = search_result.clone();
+        let mut message = crate::projection::message_from_reader(&read, &event).unwrap();
+        let mut body: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+        if corrupt_cursor {
+            let token = body["result"]["next_cursor"].as_str().unwrap();
+            let mut cursor: Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token).unwrap()).unwrap();
+            cursor["resume"]["recall_text_offset"] = json!(usize::MAX);
+            body["result"]["next_cursor"] = json!(URL_SAFE_NO_PAD.encode(encode(&cursor).unwrap()));
+        } else {
+            body["result"]["matches"][1] = body["result"]["matches"][0].clone();
+        }
+        message["content"] = json!(body.to_string());
+        event
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove("message_asset");
+        event.payload["message"] = message;
+        assert!(crate::recall::validate_frozen(&read, &event, &h).is_err());
+    }
+    let mut tampered = result.clone();
+    let mut message = crate::projection::message_from_reader(&read, result).unwrap();
+    let mut value: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+    value["result"]["text"] = json!("FORGED");
+    message["content"] = json!(value.to_string());
+    tampered
+        .payload
+        .as_object_mut()
+        .unwrap()
+        .remove("message_asset");
+    tampered.payload["message"] = message;
+    assert!(crate::recall::validate_frozen(&read, &tampered, &h).is_err());
+    let denied = slot(
+        "context.event.get",
+        json!({"view_ref":reference,"event_id":Uuid::new_v4()}),
+    );
+    f.runtime
+        .call(f.session, run, &step, &denied)
+        .await
+        .unwrap();
+    assert_eq!(outcome(&f, &denied).await["status"], "failed");
+    let mut altered = h.clone();
+    let snap = altered
+        .iter_mut()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .unwrap();
+    snap.payload["run_id"] = json!(Uuid::new_v4());
+    assert!(crate::recall::validate_frozen(&read, result, &altered).is_err());
+    let snapshot = h
+        .iter()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .unwrap();
+    let missing: AssetRef =
+        serde_json::from_value(snapshot.payload["tools_asset"].clone()).unwrap();
+    let absent = |r: &AssetRef| {
+        if *r == missing {
+            Err(problem("missing retained asset"))
+        } else {
+            read(r)
+        }
+    };
+    assert!(crate::projection::project_snapshot(&absent, snapshot, &h).is_err());
+}
+
+#[tokio::test]
+async fn recall_shared_quota_counts_duplicates_and_survives_storage_reopen() {
+    let (mut f, run, step, id) = seeded().await;
+    let search = slot("context.search", json!({"query":"needle"}));
+    f.runtime
+        .call(f.session, run, &step, &search)
+        .await
+        .unwrap();
+    let found = outcome(&f, &search).await;
+    assert_eq!(found["status"], "completed");
+    let again = slot("context.search", json!({"query":"needle"}));
+    f.runtime.call(f.session, run, &step, &again).await.unwrap();
+    assert_eq!(outcome(&f, &again).await["result"]["status"], "duplicate");
+    let args = json!({"view_ref":found["result"]["view_ref"],"event_id":id});
+    for expected in ["ok", "duplicate"] {
+        let get = slot("context.event.get", args.clone());
+        f.runtime.call(f.session, run, &step, &get).await.unwrap();
+        assert_eq!(outcome(&f, &get).await["result"]["status"], expected);
+    }
+    let denied = slot("context.search", json!({"query":"old"}));
+    f.runtime
+        .call(f.session, run, &step, &denied)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome(&f, &denied).await["result"]["message"],
+        "recall_budget_exceeded"
+    );
+    let h = events(&f).await;
+    let read = |r: &AssetRef| f.runtime.store.lock().unwrap().read_asset(r);
+    let (count, bytes, prior) =
+        crate::recall::previous(&read, &h, f.session, run, u64::MAX).unwrap();
+    assert_eq!(count, 5);
+    assert_eq!(prior.len(), 4);
+    assert!(bytes < 16384);
+    let session = f.session;
+    let workspace = f.workspace.clone();
+    let data = f._temp.path().join("data");
+    let temp = std::mem::replace(&mut f._temp, tempfile::tempdir().unwrap());
+    drop(f);
+    let store = Storage::open(&data, &workspace).unwrap();
+    let mut recovered = Vec::new();
+    for e in store.events(session, 0, 1000).unwrap() {
+        recovered.push(e);
+    }
+    let (count2, bytes2, prior2) =
+        crate::recall::previous(&|r| store.read_asset(r), &recovered, session, run, u64::MAX)
+            .unwrap();
+    assert_eq!((count2, bytes2, prior2.len()), (count, bytes, 4));
+    drop(store);
+    drop(temp);
+}
+
+#[tokio::test]
+async fn recall_disabled_member_stop_and_tool_budget_deny_before_history_access() {
+    for mode in ["disabled", "member", "stopped", "budget"] {
+        let f = fixture(Vec::new(), {
+            let mut settings = settings();
+            settings.compaction.enabled = mode != "disabled";
+            settings.max_tool_calls = 1;
+            settings
+        })
+        .await;
+        let (run, step) = admission_owner(&f).await;
+        if mode == "member" {
+            f.runtime
+                .lock()
+                .sessions
+                .get_mut(&f.session)
+                .unwrap()
+                .team_read_only = true;
+        }
+        if mode == "stopped" {
+            f.runtime
+                .stop(f.session, StopMode::Immediate)
+                .await
+                .unwrap();
+        }
+        if mode == "budget" {
+            f.runtime
+                .lock()
+                .sessions
+                .get_mut(&f.session)
+                .unwrap()
+                .owner
+                .as_mut()
+                .unwrap()
+                .tools = u64::from(step.settings.max_tool_calls);
+        }
+        let call = slot("context.search", json!({"query":"private"}));
+        let result = f.runtime.call(f.session, run, &step, &call).await;
+        if matches!(mode, "stopped" | "budget") {
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+            assert_ne!(outcome(&f, &call).await["status"], "completed");
+        }
+        assert!(
+            !events(&f)
+                .await
+                .iter()
+                .any(|e| e.kind == "tool.intent" && e.payload["plan"]["name"] == "context.search")
+        );
+        assert!(f.mock.requests.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn recall_registry_is_opt_in_and_matches_named_and_generic_help() {
+    use tool_description::Version::{OptionalV2, RequiredV1};
+    for (version, expected_delta) in [
+        (OptionalV2, 2_678),
+        (RequiredV1, super::R02_MAIN_SCHEMA_BUDGET_DELTA),
+    ] {
+        let mut f = fixture(Vec::new(), settings()).await;
+        if version == RequiredV1 {
+            f.session = super::tool_labels::unmarked_session(&f.runtime, f.session).await;
+        }
+        let (run, mut step) = admission_owner(&f).await;
+        let enabled = f.runtime.main_prefix(f.session, &step).await.unwrap();
+        step.settings.compaction.enabled = false;
+        let disabled = f.runtime.main_prefix(f.session, &step).await.unwrap();
+        assert_eq!(enabled.registry.len(), disabled.registry.len() + 2);
+        assert!(!json!(disabled.tools).to_string().contains("context_search"));
+        let delta = encode(&enabled.tools).unwrap().len() - encode(&disabled.tools).unwrap().len()
+            + encode(&enabled.system).unwrap().len()
+            - encode(&disabled.system).unwrap().len();
+        assert_eq!(delta, expected_delta, "R02 main schema delta ({version:?})");
+        step.settings.compaction.enabled = true;
+        for args in [
+            json!({}),
+            json!({"names":["context_search","context_event_get"]}),
+        ] {
+            let help = slot("help", args);
+            f.runtime.call(f.session, run, &step, &help).await.unwrap();
+            let result = outcome(&f, &help).await;
+            assert_eq!(result["status"], "completed");
+            assert!(
+                result["result"]["tools"]
+                    .to_string()
+                    .contains("context.search")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn recall_cumulative_result_bytes_include_metadata_and_failures() {
+    let (f, run, step, _) = seeded().await;
+    let mut total = 0usize;
+    let mut limited = false;
+    for query in ["old", "ld", "d", "o"] {
+        let call = slot(
+            "context.search",
+            json!({"query":query,"limit":8,"snippet_bytes":512}),
+        );
+        f.runtime.call(f.session, run, &step, &call).await.unwrap();
+        let value = outcome(&f, &call).await;
+        let bytes = encode(&value).unwrap().len();
+        assert!(bytes <= 8192);
+        total += bytes;
+        assert!(total <= 16384, "run returned {total} bytes");
+        if value["status"] == "failed" {
+            assert_eq!(value["result"]["message"], "recall_budget_exceeded");
+            limited = true;
+        }
+    }
+    assert!(
+        limited,
+        "fixture must exhaust bytes before admitting four full results"
+    );
+}
+
+#[tokio::test]
+async fn recall_ended_run_cross_run_and_archived_session_do_not_reuse_view() {
+    let (f, run, step, id) = seeded().await;
+    let search = slot("context.search", json!({"query":"needle"}));
+    f.runtime
+        .call(f.session, run, &step, &search)
+        .await
+        .unwrap();
+    let reference = outcome(&f, &search).await["result"]["view_ref"].clone();
+    let session = f.session;
+    f.runtime
+        .db(move |s| {
+            let r = s
+                .list_runs(session)?
+                .into_iter()
+                .find(|r| r.id == run)
+                .unwrap();
+            s.update_run(run, "completed", r.steps, r.requests, None)
+        })
+        .await
+        .unwrap();
+    let (new_run, new_step) = admission_owner(&f).await;
+    let get = slot(
+        "context.event.get",
+        json!({"view_ref":reference,"event_id":id}),
+    );
+    f.runtime
+        .call(session, new_run, &new_step, &get)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome(&f, &get).await["result"]["message"],
+        "recall_view_invalid"
+    );
+    f.runtime
+        .db(move |s| {
+            let r = s
+                .list_runs(session)?
+                .into_iter()
+                .find(|r| r.id == new_run)
+                .unwrap();
+            s.update_run(new_run, "completed", r.steps, r.requests, None)?;
+            s.apply_session_action(
+                session,
+                Uuid::new_v4(),
+                crate::journal::SessionAction::Archive,
+            )
+        })
+        .await
+        .unwrap();
+    let request = crate::recall::Request {
+        session,
+        run,
+        step: step.id,
+        name: "context.event.get",
+        args: json!({"view_ref":reference,"event_id":id}),
+        max_bytes: 8192,
+    };
+    assert_eq!(
+        f.runtime
+            .store
+            .lock()
+            .unwrap()
+            .recall(request, search.call_id, &|| Ok(()))
+            .unwrap_err()
+            .message,
+        "recall_view_invalid"
+    );
+}

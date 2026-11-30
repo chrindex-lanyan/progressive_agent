@@ -1,0 +1,100 @@
+# Tier 3 战略瘦身可执行工程蓝图（`S-1`～`S-4`）
+
+> 规划基线：`HEAD 530bb94`（总代码 440,316 LOC、67 张 SQLite 活表 / 36 步迁移、209 客户端 RPC / 220 总 RPC、180 能力标识）。
+> 本蓝图与 [架构评审：过度防御与过度设计](architecture-review.md) 配套，给出可分 PR 独立落地、零数据丢失、可一键回滚的工程实施方案；与 Wave 1 缺陷修复完全解耦，按 `PR-0`～`PR-12` 顺序推进。
+
+---
+
+## 1. 为什么必须按 `S-3 → S-2 → S-1 → S-4` 顺序执行？
+
+源码级依赖扫描确认了三条硬因果链，顺序不可颠倒：
+
+1. **先 `S-3`（Team → Subagent）**：`src/storage/team.rs` 与 `team_tools.rs` 直接反向依赖 `kb_change_proposals`、`event_index`、`business_audits`；`workspaces*.rs`/`host.rs` 遍布 Team 启动钩子。若先做 `S-1`，离线迁移器会白白迁移 17 张即将删除的 Team 表；若先做 `S-2`，必须先解开 Team 对 KB 提案表的引用。
+   - **关键防误删预警**：主会话的 **Plan / Tasknode**（`session_plans`、`plan_items`、`tasknode_*`）当前寄生在 `src/storage/team.rs`（L3641–3952, L8767–8850）与 `src/team.rs` 中！**第一步（`PR-1`）必须先无损抽离到 `src/plan.rs` + `src/storage/plan.rs`**，再删除 Team。
+2. **再 `S-2`（KB 瘦身）**：`kb_quota.rs` 在 16 张 KB 表上挂了 **50 个 SQLite Trigger**，`kb_organization` 耦合内容寻址资产。先做 `S-2` 可把 KB 表从 21 张压到 9 张、Trigger 归零，再定义 `S-1` 的干净基线 Schema。
+3. **再 `S-1`（SQLite 单源化，退役 JSONL 双写）**：目前打开每个工作区都会跑 `reconcile()` 全量重扫 JSONL + 3× `sync_dir` 并常驻最高 64 MiB `journal_cache` + 8 MiB `history_index`，且 `workspaces.rs` 需 `JOIN operations` 过滤未完成双写。先完成 `S-1`，`Storage::open` 降到 **< 10 ms、数 MB 内存**，单进程多工作区切换才能丝滑无负担。
+4. **最后 `S-4`（Core + WebUI 单进程 `--webui`）**：抽出 `CoreBackend` trait 将嵌入式 Axum 直接接到内存 `Arc<Core>` 与进程内 `WorkspaceManager`，彻底退役 3 进程跳板、1 MiB NDJSON 帧限制与 690 行 Loopback HMAC（连带移除 `ring` 依赖）。
+
+---
+
+## 2. 四大举措精确留删与工程设计
+
+### 2.1 `S-3`：Team 多智能体 → 轻量 Subagent（17 表 → 1 表，31 RPC 臂 → 4 RPC）
+
+- **直接删除**：`src/team_dispatch.rs`、`src/storage/{team_delivery,team_observation}.rs`、`src/runtime/{team_coordinator,team_messaging,team_runs,team_tools,team}.rs`；剥离 Plan 后删除 `src/storage/team.rs`（9,355 LOC）与 `src/team.rs`（1,247 LOC）；前端删 `team-observer.mjs` 并将 `team.mjs` 重写为 ~250 LOC `subagent.mjs`；删 19 个 Team 专属测试/烟测文件（~16,094 LOC）。
+- **轻量替代设计**：
+  - 仅 1 张表 `subagent_runs(id, session_id, parent_run_id, parent_call_id, title, prompt, model_selection_json, status, output, error_code, error_message, usage_json, steps_used, created_at, finished_at)`；重启恢复缩减为一行 SQL（`UPDATE subagent_runs SET status='failed', error_code='interrupted_by_restart' WHERE status='running'`），替代 550 LOC `recover_team_dispatches_inner`。
+  - 新增 `src/runtime/subagent.rs`（~350 LOC）：主会话 LLM 仅暴露 `subagent.run({ title, prompt, model?, max_steps? })`，直接复用主 Runtime 的 Provider、SSE 与 `ToolHost` 只读工具子集，通过 `Arc<Semaphore>`（默认并发 4）和挂载在父会话 `CancellationToken` 下的子 Token 实现自动级联取消。
+  - 客户端 RPC 收敛为 4 个：`subagent.run`、`subagent.list`、`subagent.get`、`subagent.cancel`。
+
+### 2.2 `S-2`：KB 回归轻量双层笔记 + FTS5 + 人工审批写入（21 表 + 50 Trigger → 9 表、0 Trigger）
+
+- **坚定保留**：Workspace / Global 双作用域、分类树、标签、笔记 CRUD + 修订历史、受控工作区导入（`cap-std` + `protected_paths`）、SQLite FTS5 全文搜索、模型读 + **模型写经人工审核确认**（`kb_change_proposals`）、单作用域简单导出。
+- **彻底删除**：37 个 Rust 模块（两套 `kb_merge*` 合并状态机、`kb_organization` 模型整理、`relation_graph`/`relation_query`/`evidence_links`、`kb_quota` 3 表与 50 Trigger、`kb_ledger` `_pa_ledger` 有损裁剪器与 `kb_audits`/`kb_ops`）；12 个前端 `kb-merge-*.mjs`/`kb-organization.mjs`/`kb-review-relations.mjs`；58 个重型测试/烟测文件；将 `src/storage/kb.rs`（12,295 → ~2,400 LOC）、`src/kb.rs`（4,573 → ~1,500 LOC）与 `kb.mjs`（6,373 → ~1,600 LOC）大幅瘦身。
+- **存量数据无损迁移**：
+  - 放宽 `kb_items` 三要素（`process`/`structure`/`relation_summary`）非空硬约束，新笔记只需 `title + body`，旧列原样保留；
+  - 删除 `kb_evidence`/`kb_relations` 前先写出 `0600` 只读留底 `kb-legacy-relations-backup.json`，并将每条活跃笔记关联的旧证据幂等折叠为 Markdown 附录写回 `body` 后重建 `kb_fts`，**零笔记内容丢失**；
+  - 配额改用简单单条文本上限（1 MiB）+ 单 Scope 条目数上限（`COUNT(*)`），彻底清零 50 个 Trigger。
+
+### 2.3 `S-1`：存储单源化（SQLite `events` 唯一权威源，退役外部 JSONL 双写）
+
+- **直接删除**：9 个 Rust 存储文件——`src/storage/{journal,backup_verification,retirement_files,session_dependencies,session_retention,session_retirement,session_retirement_group,archive_retention,history_index}.rs`（共 5,455 LOC）及 18 个关联测试/基线脚本（~7,425 LOC）；`src/storage.rs` 与 `open.rs`、`retention.rs`、`lifecycle.rs`、`session_history.rs` 大幅坍缩；`operations`、`journal_heads`、`event_index`、`business_audits`、`verification_aliases` 全部退役。
+- **干净的 `events` 表与单事务不变量**：
+  - `events(session_id, seq, event_id UNIQUE, schema_version, type, impact, created_at, payload_json, checksum, visible_role, visible_text)` 使用 `PRIMARY KEY (session_id, seq) WITHOUT ROWID` 聚簇索引（游标分页纯 B-Tree 顺序扫描 `O(log N + K)`），配 `events_fts`（FTS5 trigram）替代内存 `history_index`。
+  - `session.create` 与 `archive/delete/restore` 在单个 SQLite `IMMEDIATE` 事务内原子写入元数据与事件，**永不存在两阶段中间态**；物理删除仅对 `lifecycle='deleted'` 且无活动运行的会话执行 `DELETE FROM sessions WHERE id=?1`（`ON DELETE CASCADE`），孤儿资产通过 `--asset-gc` 扫描 SQLite 引用清理。
+  - **导出 100% 向前兼容**：`bundle.rs` 改为从 SQLite 流式生成 ZIP 内 `events.jsonl`，`--verify-export` 格式零变化；另提供 `progressive-agent export-jsonl` 供随时命令行查看裸 JSONL。
+- **零损一次性离线迁移器 `progressive-agent migrate-storage`（`v23..=v36` → `v100 Clean Baseline`）**：
+  - 严格 Copy-On-Write：先锁 `<OLD>/instance.lock` 校验未运行 → 流式读取旧 `events.jsonl`（含尾行隔离报告）→ 支持 `--dry-run` 零写入预检 → 在同分区 `0700` staging 目录构造全新 `v100` SQLite 库、迁移保留表与 `assets/`/settings → 强校验 Gate（`integrity_check` + `foreign_key_check` + 逐表计数 + 每会话末条 `(seq, event_id, checksum)` 与源 JSONL 严格一致 + `AssetRef` 存在性）→ 校验全过才原子切换目录并保留 `<OLD>.v36.bak-<ts>`，任何异常源目录毫发无损、随时一条 `mv` 回滚。
+  - `open.rs` 遇到旧版 `1..=36` 库直接 fail-closed 提示运行 `migrate-storage`，绝不静默改坏旧数据；`scripts/offline_backup.py` 同步升级为 `offline-backup/3`。
+
+### 2.4 `S-4`：Core + WebUI 单进程化（`--webui` 嵌入式 Axum）
+
+- **核心抽象**：在 `crates/plugin-protocol/src/lib.rs` 定义 `CoreBackend` trait（`open_client`、`close_client`、`dispatch(client, workspace, request)`、`subscribe(client, workspace) -> broadcast::Receiver<Value>`）；根 `Cargo.toml` 新增默认特性 `webui = ["dep:pa-webui"]`。
+- **直接删除**：`crates/plugin-protocol/src/loopback.rs`（移除 `ring` 依赖）、`src/host_loopback.rs`、`plugins/webui/src/{loopback,workbench_bridge}.rs`、`src/workbench_worker.rs`、`src/credential_frame.rs`、`src/workspaces/{bridge,worker,socket,strict_json}.rs`、`src/host.rs` 及 5 个桥接测试文件。
+- **进程内多工作区托管**：`WorkspaceManager` 直接托管 `HashMap<Uuid, Arc<Core>>`（带 LRU 上限如常驻 4 个）；每个工作区仍持有独立 `Storage`、`instance.lock`、`ToolHost`（`cap-std` + `bwrap`），复用 `workspaces/registry.rs` 的 `allowed_roots` 与 `dev/ino` 校验；Axum 外层挂 `CatchPanicLayer`，对外继续提供标准鉴权 HTTP `/rpc` + WebSocket `/ws`（兼顾 `--headless` 与未来第三方客户端），彻底摆脱 1 MiB IPC 帧天花板与 3–4 次重复 JSON 序列化。
+
+---
+
+## 3. 分 12 个独立 PR 的实施序列与 Go/No-Go 门禁
+
+| 阶段 | PR | 范围 | Go / No-Go 验收门禁 | 回滚方式 |
+| --- | --- | --- | --- | --- |
+| 前置 | `PR-0` | 清理脆弱烟测计数魔数与 14 个废弃旧 Team 别名 | `cargo test --workspace` + 脚本单测全绿 | `git revert` |
+| `S-3` | `PR-1` | 无损抽离 `Plan/Tasknode` 出 `team.rs` → `src/plan.rs` + `src/storage/plan.rs` | `plan` / `tasknode` 全量测试通过，零行为变化 | `git revert` |
+| `S-3` | `PR-2` | 新增轻量 `subagent_runs`、`src/runtime/subagent.rs`、4 RPC 与 `subagent.mjs` | 并发上限(4)、父 stop 级联取消、只读工具边界、重启收口测试通过 | 关开关或 `git revert` |
+| `S-3` | `PR-3` | 删除重型 Team 后端/前端/19 测试文件，清理 `workspaces/host` Team 钩子 | `rg "board_locks\|TeamCoordinator" src/` 为 0；全仓 Rust + 前端单测全绿 | `git revert`（旧表暂未 drop） |
+| `S-2` | `PR-4` | 删除 KB 两套合并状态机与模型整理（27 Rust + 11 JS + 40+ 测试） | 笔记/分类/标签/提案/FTS5 测试全绿 | `git revert` |
+| `S-2` | `PR-5` | 删除图谱/证据/配额 50 Trigger，放宽三要素约束，落盘旧证据折叠迁移 | 真实旧库迁移测试：笔记文本 0 丢失、FTS5 搜到原证据、Trigger 归零 | 自动留底 `kb-legacy-relations-backup.json` |
+| `S-2` | `PR-6` | 精简 `storage/kb.rs`、`src/kb.rs`、`kb.mjs` 与 `kb_export.rs`，退役 `kb_audits`/`kb_ops` | WebUI 创建/搜索/审批提案/导出端到端烟测全绿 | `git revert` |
+| `S-1` | `PR-7` | 新增离线迁移器 `migrate-storage`（仅增不破，含 `--dry-run` 与故障注入） | 复杂 v36 夹具迁移→校验→`--verify-export` 100% 一致；中断时源目录零改动 | 纯新增命令 |
+| `S-1` | `PR-8` | `Storage` 切换至 `v100` SQLite `events` 单源 + `events_fts`；旧库 fail-closed 引导迁移 | 写入中 kill 崩溃恢复测试通过；1 万事件分页 <5ms；打开工作区 <10ms | 用 `.v36.bak-*` 一键换回旧版 |
+| `S-1` | `PR-9` | 删除 9 个 JSONL/核弹删会话存储文件，升级 `offline_backup/3`，新增 `export-jsonl` / `--purge-session` | `offline_backup` 往返 + `--asset-gc` 不误删活跃附件 + 全仓测试通过 | `git revert` |
+| `S-4` | `PR-10` | 抽出 `CoreBackend` trait，将 `pa-webui` 解耦为可嵌入库函数 | `plugins/webui/tests/http.rs` + 全部前端 `node --test` + 内存 Mock 集成测试全绿 | `git revert` |
+| `S-4` | `PR-11` | 实现进程内 `WorkspaceManager` 与默认 `--webui` / `--headless` 模式 | 多工作区切换、审批/流式推送、大附件上传烟测通过；运行进程数降为 1 | 暂留 `--legacy-external-ingress` 一周期兜底 |
+| `S-4` | `PR-12` | 删除进程桥与 Loopback HMAC 遗迹，卸载 `crates/plugin-protocol` 的 `ring` 依赖 | `cargo tree` 确认移除 `ring`；`clippy` 零告警；打包与端到端烟测全绿 | `git revert` |
+
+---
+
+## 4. 量化目标（Before → After）
+
+| 指标 | 当前基线 | `S-3` 后 | `S-2` 后 | `S-1` 后 | `S-4` 完成后（目标） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **生产代码（Rust + WebUI JS）** | ~218,600 | ~201,500 | ~177,000 | ~164,000 | **~155,000（-29%）** |
+| **测试与脚本（`tests/` + `webui/tests/` + `scripts/`）** | ~221,700 | ~203,000 | ~178,000 | ~166,000 | **~161,000（-27%，配合 Tier 2 拆烟测可压至 ~100k）** |
+| **SQLite 活表数（含 FTS 虚表）** | **67**（+50 Trigger） | **51** | **39**（0 Trigger） | **~33–34** | **~33–34（减半）** |
+| **客户端 RPC（总 RPC）** | **209**（220） | ~182 | ~140 | ~135 | **~125（-40%）** |
+| **能力标识（`system.info`）** | **180** | ~155 | ~110 | ~105 | **~15（配合 Tier 2 模块化收敛）** |
+| **多工作区常驻进程数** | 3 + N 个 worker | 3 + N | 3 + N | 3 + N | **1（单进程）** |
+
+---
+
+## 5. 不可妥协的安全与数据不变量清单（全程红线）
+
+无论推进到哪一步，以下 6 条底线**绝对不可退让**：
+
+1. **沙箱与路径隔离**：Linux `bwrap`（`--unshare-all --unshare-net --unshare-pid --die-with-parent`）、`cap-std` 防软链逃逸、工作区 `allowed_roots` 与 `dev/ino` 校验、`Protection` 凭据路径隔离全程保持原标准。
+2. **凭据与认证安全**：凭据绝不落 SQLite/日志/前端 DOM；WebUI 保留 HTTP Token 常时间比对、`HttpOnly/SameSite=Strict` Cookie、Origin/Host 防 CSRF、严格 CSP 与登录限流。
+3. **写操作审批边界**：危险工具、工作区外操作、SSH 与模型修改全局 KB 依然必须经显式人工确认或明确授权。
+4. **崩溃原子性与权限**：SQLite `WAL + synchronous=FULL + foreign_keys=ON`，数据目录 `0700`、库文件 `0600`、独占 `instance.lock`。
+5. **存量数据零丢失**：任何旧版 `data_dir` 均通过只读校验 + staging 复制 + 强比对 Gate + 原子切目录迁移，保留 `.v36.bak-*` 随时一键回滚。
+6. **导出兼容**：`session.export` 产出的标准 ZIP 与 `--verify-export` 验签机制全程向前兼容。

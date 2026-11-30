@@ -1,0 +1,676 @@
+//! Verified consumed-source provenance and explicitly persisted session grants.
+use super::*;
+use crate::history_access::{HistoryGrant, ReadTarget, SourcePermission};
+use std::collections::BTreeSet;
+
+pub(crate) const SESSION_HISTORY_GRANTS_SCHEMA: &str = "
+    CREATE TABLE session_history_grants (
+        grant_id TEXT PRIMARY KEY NOT NULL,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        consumer_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        source_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        CHECK (consumer_id <> source_id),
+        UNIQUE (workspace_id, consumer_id, source_id)
+    );
+    CREATE INDEX session_history_grants_consumer ON session_history_grants(consumer_id);
+    CREATE INDEX session_history_grants_source ON session_history_grants(source_id);
+    CREATE TRIGGER session_history_grants_session_retired AFTER UPDATE OF lifecycle ON session_metadata
+        WHEN NEW.lifecycle <> 'active' BEGIN
+        DELETE FROM session_history_grants WHERE consumer_id=NEW.session_id OR source_id=NEW.session_id;
+    END;
+    CREATE TRIGGER session_history_grants_workspace_retired AFTER UPDATE OF lifecycle ON workspaces
+        WHEN NEW.lifecycle <> 'active' BEGIN
+        DELETE FROM session_history_grants WHERE workspace_id=NEW.id;
+    END;";
+
+impl Storage {
+    pub(crate) fn session_history_grants(
+        &self,
+        limit: usize,
+    ) -> std::result::Result<Vec<HistoryGrant>, RpcError> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT grant_id,workspace_id,consumer_id,source_id,created_by,created_at
+            FROM session_history_grants WHERE workspace_id=?1 ORDER BY grant_id LIMIT ?2",
+            )
+            .map_err(storage_error)?;
+        let grants = stmt
+            .query_map(
+                params![self.workspace_id.to_string(), limit as i64 + 1],
+                |r| {
+                    Ok(HistoryGrant {
+                        target: ReadTarget::SessionHistory,
+                        grant_id: uuid_column(r, 0)?,
+                        workspace_id: uuid_column(r, 1)?,
+                        consumer_session_id: uuid_column(r, 2)?,
+                        source_session_id: uuid_column(r, 3)?,
+                        created_by: uuid_column(r, 4)?,
+                        created_at: r.get(5)?,
+                        source_workspace_id: None,
+                        read_operation_id: None,
+                        lifetime: Some("session"),
+                    })
+                },
+            )
+            .map_err(storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)?;
+        if grants.len() > limit {
+            return Err(storage_error("session history grant limit exceeded"));
+        }
+        for grant in &grants {
+            self.require_workspace_active()?;
+            self.validate_history_grant_source(grant.consumer_session_id, self.workspace_id)?;
+            self.validate_history_grant_source(grant.source_session_id, self.workspace_id)?;
+        }
+        Ok(grants)
+    }
+
+    pub(crate) fn insert_session_history_grant(
+        &self,
+        grant: &HistoryGrant,
+    ) -> std::result::Result<(), RpcError> {
+        if grant.workspace_id != self.workspace_id {
+            return Err(RpcError::invalid_params(
+                "session history grant requires the current workspace",
+            ));
+        }
+        self.require_workspace_active()?;
+        self.validate_history_grant_source(grant.consumer_session_id, grant.workspace_id)?;
+        self.validate_history_grant_source(grant.source_session_id, grant.workspace_id)?;
+        self.db.execute("INSERT INTO session_history_grants(grant_id,workspace_id,consumer_id,source_id,created_by,created_at)
+            VALUES (?1,?2,?3,?4,?5,?6)",params![grant.grant_id.to_string(),grant.workspace_id.to_string(),
+                grant.consumer_session_id.to_string(),grant.source_session_id.to_string(),grant.created_by.to_string(),grant.created_at]).map_err(storage_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_session_history_grant(
+        &self,
+        id: Uuid,
+    ) -> std::result::Result<bool, RpcError> {
+        self.db
+            .execute(
+                "DELETE FROM session_history_grants WHERE workspace_id=?1 AND grant_id=?2",
+                params![self.workspace_id.to_string(), id.to_string()],
+            )
+            .map(|count| count == 1)
+            .map_err(storage_error)
+    }
+}
+
+fn valid_cross_authorizations(
+    audit: &crate::history_access::AccessAudit,
+    permissions: &[SourcePermission],
+) -> bool {
+    if audit.version < 4 {
+        return audit.cross_read_authorizations.is_none();
+    }
+    let Some(authorizations) = &audit.cross_read_authorizations else {
+        return false;
+    };
+    let content = matches!(
+        audit.method.as_str(),
+        "history.search" | "history.event.get" | "history.artifact.list" | "history.artifact.get"
+    );
+    let expected: BTreeSet<_> = permissions
+        .iter()
+        .filter_map(|p| match p {
+            SourcePermission::Session(source)
+                if content && source.source_workspace_id.is_some() =>
+            {
+                Some(*source)
+            }
+            _ => None,
+        })
+        .collect();
+    let actual: BTreeSet<_> = authorizations.iter().map(|a| a.source).collect();
+    actual == expected
+        && authorizations.len() == expected.len()
+        && authorizations.iter().all(|a| {
+            !a.operation_id.is_nil()
+                && !a.grant_id.is_nil()
+                && audit.grant_ids.contains(&a.grant_id)
+        })
+        && authorizations
+            .iter()
+            .map(|a| a.grant_id)
+            .collect::<BTreeSet<_>>()
+            .len()
+            == authorizations.len()
+}
+
+impl Storage {
+    pub(crate) fn validate_history_grant_source(
+        &self,
+        source: Uuid,
+        workspace: Uuid,
+    ) -> std::result::Result<(), RpcError> {
+        self.require_active_in_workspace(source, workspace)
+    }
+
+    pub(crate) fn history_dependencies(
+        &self,
+        consumer: Uuid,
+    ) -> std::result::Result<BTreeSet<SourcePermission>, RpcError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        self.history_dependencies_controlled(consumer, &|| {
+            if std::time::Instant::now() >= deadline {
+                Err(RpcError::new(
+                    CONFLICT,
+                    "session history provenance deadline",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    pub(super) fn history_dependencies_controlled(
+        &self,
+        consumer: Uuid,
+        check: &dyn Fn() -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<BTreeSet<SourcePermission>, RpcError> {
+        self.history_dependencies_in_workspace_controlled(consumer, self.workspace_id, check)
+    }
+
+    fn history_dependencies_in_workspace_controlled(
+        &self,
+        consumer: Uuid,
+        workspace: Uuid,
+        check: &dyn Fn() -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<BTreeSet<SourcePermission>, RpcError> {
+        Ok(self
+            .history_access_records(consumer, workspace, check)?
+            .into_iter()
+            .flat_map(|audit| {
+                audit.source_permissions.unwrap_or_else(|| {
+                    audit
+                        .source_session_ids
+                        .into_iter()
+                        .map(|id| SourcePermission::new(id, ReadTarget::SessionHistory))
+                        .collect()
+                })
+            })
+            .collect())
+    }
+
+    fn history_access_records(
+        &self,
+        consumer: Uuid,
+        workspace: Uuid,
+        check: &dyn Fn() -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<Vec<crate::history_access::AccessAudit>, RpcError> {
+        self.session_in_workspace(consumer, workspace)?;
+        check()?;
+        let guard = || check().map_err(|_| anyhow::anyhow!("history admission stopped"));
+        let history = self.verified_journal_controlled(consumer, &guard);
+        check()?;
+        let history = history
+            .map_err(|_| RpcError::new(STORAGE_ERROR, "session history provenance unreadable"))?;
+        let read = |reference: &crate::storage::AssetRef| {
+            check()?;
+            let asset_check =
+                || check().map_err(|_| anyhow::anyhow!("root image authority stopped"));
+            let result =
+                self.read_asset_in_workspace_controlled(reference, workspace, &asset_check);
+            check()?;
+            result
+                .map_err(|_| RpcError::new(STORAGE_ERROR, "root image authority asset unreadable"))
+        };
+        let root_images = crate::root_images::verify_root_image_bindings_controlled(
+            workspace, consumer, &history, &read, check,
+        )?;
+        let ssh =
+            crate::remote_ssh_records::verify_audits(workspace, consumer, &history, &read, check)?;
+        let mut audits = Vec::new();
+        for event in history {
+            check()?;
+            if event.kind != "audit.note"
+                || event.payload["action"] != crate::history_access::AUDIT_ACTION
+            {
+                continue;
+            }
+            let audit: crate::history_access::AccessAudit =
+                serde_json::from_value(event.payload)
+                    .map_err(|_| RpcError::new(CONFLICT, "session history provenance invalid"))?;
+            if matches!(
+                audit.method.as_str(),
+                "ssh.sources" | "ssh.read" | "ssh.list" | "ssh.exec" | "ssh.write"
+            ) {
+                if let Some(sources) = ssh.get(&event.event_id) {
+                    if audit
+                        .source_permissions
+                        .as_ref()
+                        .is_none_or(|p| p.iter().cloned().collect::<BTreeSet<_>>() != *sources)
+                    {
+                        return Err(RpcError::new(CONFLICT, "SSH provenance invalid"));
+                    }
+                    audits.push(audit);
+                }
+                continue;
+            }
+            if audit
+                .source_permissions
+                .as_ref()
+                .is_some_and(|p| p.iter().any(SourcePermission::is_remote_ssh))
+            {
+                return Err(RpcError::new(CONFLICT, "SSH provenance method invalid"));
+            }
+            if audit.method == "root.image.read" {
+                // Only the exact completed primary result creates a recovered
+                // dependency. An orphan audit alone cannot add a source.
+                if let Some(bound) = root_images.get(&event.event_id) {
+                    let source = bound.record().permission();
+                    if audit.source_permissions.as_deref() != Some(std::slice::from_ref(&source)) {
+                        return Err(RpcError::new(CONFLICT, "root image provenance invalid"));
+                    }
+                    audits.push(audit);
+                }
+                continue;
+            }
+            if audit
+                .source_permissions
+                .as_ref()
+                .is_some_and(|sources| sources.iter().any(SourcePermission::is_root_image))
+            {
+                return Err(RpcError::new(CONFLICT, "root image provenance invalid"));
+            }
+            let permissions = match (&audit.source_permissions, audit.version) {
+                (None, 1) => audit
+                    .source_session_ids
+                    .iter()
+                    .map(|id| SourcePermission::new(*id, ReadTarget::SessionHistory))
+                    .collect::<Vec<_>>(),
+                (Some(permissions), 2)
+                    if permissions
+                        .iter()
+                        .all(|p| p.session_id().is_some() && !p.is_cross_workspace()) =>
+                {
+                    permissions.clone()
+                }
+                (Some(permissions), 3)
+                    if !permissions
+                        .iter()
+                        .any(|p| p.is_cross_workspace() || p.is_global_kb()) =>
+                {
+                    permissions.clone()
+                }
+                (Some(permissions), 4)
+                    if permissions.iter().any(SourcePermission::is_cross_workspace)
+                        && !permissions.iter().any(SourcePermission::is_global_kb) =>
+                {
+                    permissions.clone()
+                }
+                (Some(permissions), 5 | 6)
+                    if permissions.iter().any(SourcePermission::is_global_kb) =>
+                {
+                    permissions.clone()
+                }
+                _ => {
+                    return Err(RpcError::new(
+                        CONFLICT,
+                        "session history provenance invalid",
+                    ));
+                }
+            };
+            let source_ids: BTreeSet<_> = permissions
+                .iter()
+                .filter_map(SourcePermission::session_id)
+                .collect();
+            for permission in &permissions {
+                if let SourcePermission::GlobalKb(source) = permission
+                    && source.global_scope_id != self.kb_scope_id(crate::kb::KbScope::Global)?
+                {
+                    return Err(RpcError::new(
+                        CONFLICT,
+                        "global KB provenance scope changed",
+                    ));
+                }
+            }
+            let global_write = matches!(
+                audit.method.as_str(),
+                "kb.global.proposal.create"
+                    | "kb.global.proposal.create_new"
+                    | "kb.global.item.delete"
+            );
+            if (audit.version == 6) != global_write
+                || if global_write {
+                    audit
+                        .write_grant_id
+                        .is_none_or(|id| id.is_nil() || audit.grant_ids.contains(&id))
+                } else {
+                    audit.write_grant_id.is_some()
+                }
+                || !valid_cross_authorizations(&audit, &permissions)
+                || permissions.is_empty()
+                || permissions.len() > crate::history_access::MAX_SOURCES_PER_CONSUMER
+                || permissions.iter().collect::<BTreeSet<_>>().len() != permissions.len()
+                || source_ids != audit.source_session_ids.iter().copied().collect()
+                || audit.workspace_id != workspace
+                || audit.consumer_session_id != consumer
+                || (audit.version < 3 && audit.source_session_ids.is_empty())
+                || permissions
+                    .iter()
+                    .any(|p| !p.valid_for(workspace, consumer))
+                || audit
+                    .source_session_ids
+                    .iter()
+                    .any(|source| source.is_nil() || *source == consumer)
+                || audit
+                    .source_session_ids
+                    .iter()
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    != audit.source_session_ids.len()
+                || audit.source_session_ids.len() > crate::history_access::MAX_SOURCES_PER_CONSUMER
+                || audit.grant_ids.len() != permissions.len()
+                || audit.grant_ids.iter().collect::<BTreeSet<_>>().len() != audit.grant_ids.len()
+                || audit.grant_ids.iter().any(Uuid::is_nil)
+                || [audit.run_id, audit.step_id, audit.call_id]
+                    .iter()
+                    .any(Uuid::is_nil)
+                || !matches!(
+                    audit.method.as_str(),
+                    "history.sources"
+                        | "history.search"
+                        | "history.event.get"
+                        | "history.artifact.sources"
+                        | "history.artifact.list"
+                        | "history.artifact.get"
+                        | "root.sources"
+                        | "root.file.read"
+                        | "root.file.list"
+                        | "root.file.glob"
+                        | "root.file.search"
+                        | "root.document.inspect"
+                        | "root.instructions"
+                        | "root.file.write"
+                        | "root.file.edit"
+                        | "root.command.execute"
+                        | "kb.global.search"
+                        | "kb.global.item.get"
+                        | "kb.global.category.list"
+                        | "kb.global.proposal.create"
+                        | "kb.global.proposal.create_new"
+                        | "kb.global.item.delete"
+                        | "kb.global.item.delete.preview"
+                )
+                || (audit.version == 1 && audit.method.starts_with("history.artifact."))
+                || (audit.version < 3 && audit.method.starts_with("root."))
+                || (audit.method.starts_with("history.") && source_ids.is_empty())
+                || if audit.method == "root.document.inspect" {
+                    audit.version != 3
+                        || permissions.len() != 1
+                        || !permissions[0].is_root_document()
+                } else {
+                    permissions.iter().any(SourcePermission::is_root_document)
+                        || (audit.method.starts_with("root.")
+                            && permissions
+                                .iter()
+                                .any(|p| !matches!(p, SourcePermission::Root(_))))
+                }
+                || (audit.method.starts_with("kb.global.")
+                    && (audit.version != if global_write { 6 } else { 5 }
+                        || permissions.len() != 1
+                        || !permissions[0].is_global_kb()))
+                || audit.result_bytes
+                    > if audit.method.starts_with("root.") {
+                        65536
+                    } else if audit.method.starts_with("kb.global.") {
+                        32768
+                    } else {
+                        16384
+                    }
+                || audit.result_sha256.len() != 64
+                || !audit
+                    .result_sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(RpcError::new(
+                    CONFLICT,
+                    "session history provenance invalid",
+                ));
+            }
+            audits.push(audit);
+        }
+
+        Ok(audits)
+    }
+
+    /// Runs only on the actual blocking worker. The store mutex keeps the
+    /// canonical read and its provenance audit together; no body leaves before
+    /// the audit commits. Effective permissions remain exclusively in memory.
+    pub(crate) fn read_session_history(
+        &mut self,
+        context: crate::history_access::ReadContext,
+        access: &crate::history_access::HistoryAccess,
+        check: &dyn Fn() -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<(Value, JournalEvent), RpcError> {
+        use crate::history_access::{
+            AUDIT_ACTION, AccessAudit, HistoryQuery, MAX_SOURCES_PER_CONSUMER,
+        };
+        let consumer = context.consumer;
+        check()?;
+        self.require_active(consumer)?;
+        let workspace = self.get_session(consumer)?.workspace_id;
+        access.check_consumer(workspace, consumer)?;
+        let method = context.query.method();
+        let previous = self.history_access_records(consumer, workspace, check)?;
+        let used: Vec<_> = previous
+            .iter()
+            .filter(|audit| audit.run_id == context.run && audit.method.starts_with("history."))
+            .collect();
+        if used.len() >= 4 || used.iter().map(|audit| audit.result_bytes).sum::<u64>() >= 16384 {
+            return Err(RpcError::new(
+                CONFLICT,
+                "session history run quota exhausted",
+            ));
+        }
+        let target = context.query.target();
+        let content = !matches!(
+            context.query,
+            HistoryQuery::Sources | HistoryQuery::ArtifactSources
+        );
+        let root = |session| -> std::result::Result<BTreeSet<_>, RpcError> {
+            Ok([access.source_permission(workspace, consumer, session, target)?].into())
+        };
+        let roots: BTreeSet<_> = match &context.query {
+            HistoryQuery::Sources | HistoryQuery::ArtifactSources => access
+                .sources(workspace, consumer, target)?
+                .into_iter()
+                .collect(),
+            HistoryQuery::Search(args) => root(args.session_id)?,
+            HistoryQuery::Event(args) => root(args.session_id)?,
+            HistoryQuery::ArtifactList(args) => root(args.session_id)?,
+            HistoryQuery::ArtifactGet(args) => root(args.session_id)?,
+        };
+        // Authorize roots before inspecting their private provenance metadata.
+        access.admit_sources(workspace, consumer, &roots)?;
+        if content {
+            access.check_content_authorizations(workspace, consumer, &roots)?;
+        }
+        let mut required = roots.clone();
+        let mut pending: Vec<_> = roots
+            .iter()
+            .filter_map(|p| p.session_id().zip(p.source_workspace(workspace)))
+            .collect();
+        let mut visited = BTreeSet::new();
+        while let Some((source, source_workspace)) = pending.pop() {
+            check()?;
+            if !visited.insert((source, source_workspace)) {
+                continue;
+            }
+            access.admit_sources(workspace, consumer, &required)?;
+            if content {
+                access.check_content_authorizations(workspace, consumer, &required)?;
+            }
+            self.require_active_in_workspace(source, source_workspace)?;
+            for dependency in
+                self.history_dependencies_in_workspace_controlled(source, source_workspace, check)?
+            {
+                if dependency.is_root_image() {
+                    return Err(RpcError::new(
+                        CONFLICT,
+                        "attached image provenance cannot cross sessions",
+                    ));
+                }
+                if dependency.is_root_document() {
+                    return Err(RpcError::new(
+                        CONFLICT,
+                        "attached document provenance cannot cross sessions",
+                    ));
+                }
+                if dependency.is_remote_ssh() {
+                    return Err(RpcError::new(
+                        CONFLICT,
+                        "remote SSH provenance cannot cross sessions",
+                    ));
+                }
+                let dependency = dependency.rebase(source_workspace, workspace);
+                // This consumer's own history is already governed by its
+                // complete dependency check above; it needs no self Grant.
+                if dependency.session_id() == Some(consumer) {
+                    if dependency.source_workspace(workspace) != Some(workspace) {
+                        return Err(RpcError::new(CONFLICT, "invalid self source workspace"));
+                    }
+                    continue;
+                }
+                let source_id = dependency
+                    .session_id()
+                    .zip(dependency.source_workspace(workspace));
+                if required.insert(dependency)
+                    && let Some(id) = source_id
+                {
+                    pending.push(id);
+                }
+                if required.len() > MAX_SOURCES_PER_CONSUMER {
+                    return Err(RpcError::new(CONFLICT, "session history source limit"));
+                }
+            }
+        }
+        check()?;
+        access.admit_sources(workspace, consumer, &required)?;
+        if content {
+            access.check_content_authorizations(workspace, consumer, &required)?;
+        }
+        let source_workspace = |session| {
+            roots
+                .iter()
+                .find(|p| p.session_id() == Some(session))
+                .and_then(|p| p.source_workspace(workspace))
+                .ok_or_else(|| RpcError::new(CONFLICT, "source scope is unavailable"))
+        };
+        let result = match context.query {
+            HistoryQuery::Sources | HistoryQuery::ArtifactSources => {
+                let mut rows = Vec::new();
+                for permission in &roots {
+                    check()?;
+                    let source = permission
+                        .session_id()
+                        .expect("history query has session sources");
+                    let scope = permission
+                        .source_workspace(workspace)
+                        .ok_or_else(|| RpcError::new(CONFLICT, "source scope is unavailable"))?;
+                    let info = self.session_in_workspace(source, scope)?;
+                    let mut end = info.title.len().min(64);
+                    while !info.title.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    rows.push(json!({"session_id":source,"workspace_id":scope,"target":target,"title":&info.title[..end],"title_truncated":end<info.title.len()}));
+                }
+                json!({"sources":rows,"historical_evidence":true,"instruction_authority":"none"})
+            }
+            HistoryQuery::Search(args) => {
+                let scope = source_workspace(args.session_id)?;
+                self.session_search_in_workspace(args, scope, check)?
+            }
+            HistoryQuery::Event(args) => {
+                let scope = source_workspace(args.session_id)?;
+                self.session_event_get_in_workspace(args, scope, check)?
+            }
+            HistoryQuery::ArtifactList(args) => {
+                let scope = source_workspace(args.session_id)?;
+                if scope == workspace {
+                    self.session_artifact_list(args, check)?
+                } else {
+                    self.session_artifact_list_in_workspace(args, scope, check)?
+                }
+            }
+            HistoryQuery::ArtifactGet(args) => {
+                let scope = source_workspace(args.session_id)?;
+                if scope == workspace {
+                    self.session_artifact_get(args, check)?
+                } else {
+                    self.session_artifact_get_in_workspace(args, scope, check)?
+                }
+            }
+        };
+        check()?;
+        let bytes = serde_json::to_vec(&result).map_err(storage_error)?;
+        if bytes.len() > 16384
+            || used.iter().map(|audit| audit.result_bytes).sum::<u64>() + bytes.len() as u64 > 16384
+        {
+            return Err(RpcError::new(
+                CONFLICT,
+                "session history result exceeds remaining quota",
+            ));
+        }
+        let (grants, authorizations) = if content {
+            access.consume_content_authorizations(workspace, consumer, &required)?
+        } else {
+            (
+                access.admit_sources(workspace, consumer, &required)?,
+                Vec::new(),
+            )
+        };
+        let cross = required.iter().any(SourcePermission::is_cross_workspace);
+        let global_kb = required.iter().any(SourcePermission::is_global_kb);
+        let audit = AccessAudit {
+            action: AUDIT_ACTION.into(),
+            version: if global_kb {
+                5
+            } else if cross {
+                4
+            } else if required.iter().any(|p| p.session_id().is_none()) {
+                3
+            } else {
+                2
+            },
+            workspace_id: workspace,
+            consumer_session_id: consumer,
+            source_session_ids: grants
+                .iter()
+                .filter_map(|grant| grant.source.session_id())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            source_permissions: Some(required.into_iter().collect()),
+            cross_read_authorizations: (cross || global_kb).then_some(authorizations),
+            write_grant_id: None,
+            grant_ids: grants.iter().map(|grant| grant.grant_id).collect(),
+            run_id: context.run,
+            step_id: context.step,
+            call_id: context.call,
+            method: method.into(),
+            result_bytes: bytes.len() as u64,
+            result_sha256: format!("{:x}", Sha256::digest(&bytes)),
+        };
+        let event = match self.append(EventDraft {
+            event_id: Uuid::new_v4(),
+            session_id: consumer,
+            kind: "audit.note".into(),
+            created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
+            payload: serde_json::to_value(audit).map_err(storage_error)?,
+        }) {
+            AppendOutcome::Committed(event) => event,
+            AppendOutcome::RejectedBeforeWrite(error)
+            | AppendOutcome::Indeterminate { error, .. } => return Err(error),
+        };
+        check()?;
+        Ok((result, event))
+    }
+}

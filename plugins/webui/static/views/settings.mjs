@@ -1,0 +1,2769 @@
+// Provider/model settings editor. It accepts a write-only direct API key in a
+// password field (never re-rendered), plus environment variable NAMES and
+// optional credential-file PATHS; secrets never enter the catalog summary.
+import {el} from '../renderers/safe.mjs';
+import {$,status,option} from './dom.mjs';
+import {createHarnessView,harnessSupported,isRevisionConflict,createIngressView,ingressSupported,ingressOperationSupported,executorDiscoverySupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities,callGlobalOrScopedRpc} from './harness-settings.mjs';
+import {createWorkspaceLifecycle,workspaceLifecycleSupported,createWorkspaceArchive} from './workspace-lifecycle.mjs';
+import {createKbView,kbSupported,KB_CAPABILITIES,KB_MERGE} from './kb.mjs';
+import {createPluginStatusView,pluginStatusSupported} from './plugin-status.mjs';
+import {createPanelTabs} from './tabs.mjs';
+import {renderAdapterCapabilities} from './provider-capabilities.mjs';
+import {adapterThinkingPolicy,createModelThinkingEditor,usableThinkingLevel} from './model-thinking.mjs';
+import {bindDialogFocusTrap} from '../dialog-focus.mjs';
+
+export const SETTINGS_CAPABILITIES = Object.freeze([
+  'provider.settings.get', 'provider.settings.save', 'provider.settings.reset',
+]);
+// Discovery is deliberately independent from SETTINGS_CAPABILITIES: an old Core
+// only disables the discovery control, leaving provider settings fully usable.
+export const MODEL_DISCOVERY_CAPABILITY = 'provider.models.discover';
+// Match Core's bounded Bearer/x-api-key header value (8192 - 7 bytes).
+export const DISCOVERY_KEY_MAX_BYTES = 8185;
+export const DISCOVERY_MAX_MODELS = 1024;
+// Core owns connect/idle/total bounds; give the UI wait room for bounded
+// pagination so a client timeout does not undercut a valid discovery.
+export const DISCOVERY_RPC_TIMEOUT_MS = 150000;
+export function modelDiscoverySupported(state) {
+  return hasGlobalOrScopedCapability(state, MODEL_DISCOVERY_CAPABILITY);
+}
+const MAX_ENV_NAME = 256;
+const ANTHROPIC_EMPTY_SIGNATURE = 'anthropic_allow_empty_signature';
+
+const PROVIDER_TEXT_FIELDS = new Set(['id', 'name', 'base_url', 'api_key_env', 'api_key_file', 'enabled',
+  'profile', 'plugin', 'web_search', 'connect_timeout_ms', 'idle_timeout_ms', 'total_timeout_ms', 'headersText', 'proxyText']);
+const MODEL_FIELDS = new Set(['id', 'wire_model', 'label', 'enabled', 'context_window',
+  'max_output_tokens', 'vision', 'thinking', 'thinking_levels', 'default_thinking_level',
+  'thinking_level_mapText', 'tools', 'vision_enabled', 'responses_dynamic_tools', 'responses_configuration_updates',
+  'responses_unencrypted_reasoning_replay', ANTHROPIC_EMPTY_SIGNATURE, 'output_tokens']);
+
+const ID_PATTERN = /^[A-Za-z0-9_.-]+$/;
+const ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
+const WIRE_PATTERN = /^[A-Za-z0-9\-_.:/]{1,256}$/;
+// A committed provider write only proves persistence: until the authoritative
+// catalog GET has been reviewed and applied, no control may unlock and the
+// footer must not keep promising that a write is still in flight.
+const PROVIDER_READBACK_PENDING = '已提交，正在重新读取目录… 不会自动重试；目录确认前不能再次保存或恢复。';
+
+export function settingsSupported(state) {
+  return hasGlobalOrScopedCapabilities(state, SETTINGS_CAPABILITIES);
+}
+
+// Top-right workbench menu; tested without importing app.mjs.
+export function createAppMenu({onSettings=()=>{},onReconnect=()=>{},onLogout=()=>{}}={}) {
+  const button=$('app-menu-btn'), menu=$('app-menu'), root=$('app-menu-root');
+  if (menu) menu.hidden = true;
+  button?.setAttribute?.('aria-expanded','false');
+  function isOpen(){ return !!menu && menu.hidden === false; }
+  function close(){ if(!menu) return; menu.hidden=true; button?.setAttribute?.('aria-expanded','false'); }
+  function open(){ if(!button || !menu) return; menu.hidden=false; button.setAttribute?.('aria-expanded','true');
+    const first=[...menu.querySelectorAll?.('button:not([hidden]):not([disabled])')??[]][0]; first?.focus?.(); }
+  function toggle(){ isOpen()?close():open(); }
+  function inside(target){ return !!root?.contains?.(target) || target===button || target===menu; }
+  function handleDocumentClick(event){ if(isOpen() && !inside(event?.target)) close(); }
+  function handleKeydown(event){ if(event?.key!=='Escape' || !isOpen()) return; event.preventDefault?.(); event.stopImmediatePropagation?.(); close(); button?.focus?.(); }
+  function item(id, callback){ const node=$(id); if(!node) return; node.onclick=()=>{ close(); callback(); }; }
+  function bind(){
+    if(button){ button.onclick=event=>{ event?.stopPropagation?.(); toggle(); }; }
+    item('settings-btn', onSettings); item('reconnect-btn', onReconnect); item('logout-btn', onLogout);
+    document.addEventListener?.('click', handleDocumentClick);
+    document.addEventListener?.('keydown', handleKeydown);
+    return controller;
+  }
+  const controller={open,close,toggle,isOpen,bind,handleDocumentClick,handleKeydown};
+  return controller;
+}
+const GLOBAL_SETTINGS_GET = 'workbench.settings.get';
+const GLOBAL_SETTINGS_SAVE = 'workbench.settings.save';
+const GLOBAL_REMINDER_FIELDS = Object.freeze([
+  ['clock_notice_enabled', 'global-settings-clock-notice-enabled'],
+  ['clock_notice_interval_minutes', 'global-settings-clock-notice-minutes', '时间提醒间隔（分钟）'],
+  ['progress_reminder_enabled', 'global-settings-progress-reminder-enabled'],
+  ['progress_reminder_minutes', 'global-settings-progress-reminder-minutes', '经过时间（分钟）'],
+  ['progress_reminder_rounds', 'global-settings-progress-reminder-rounds', '主会话轮次（轮）'],
+  ['progress_reminder_steps', 'global-settings-progress-reminder-steps', '主模型步骤（步）'],
+]);
+
+// This revision and draft belong to the authenticated host, not a worker, even
+// when a workspace or session is selected in the same document.
+function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange = () => {}}) {
+  const switches = [
+    ['team_enabled_by_default', $('global-settings-team-default')],
+    ['ai_approval', $('global-settings-ai-approval')],
+  ];
+  const reminders = GLOBAL_REMINDER_FIELDS.map(([key, id, label]) => [key, $(id), label]);
+  const apply = $('global-settings-apply-reminders');
+  const reloadButton = $('global-settings-reload'), discardButton = $('global-settings-discard');
+  const saveButton = $('global-settings-save'), dirtyNote = $('global-settings-dirty');
+  let unavailable = false, busy = null, needsRead = false;
+  let baseline = null, draft = {}, applyReminders = false;
+
+  const available = () => !!(state.authenticated && state.workbench && typeof rpc?.host === 'function');
+  const edits = () => Object.entries(draft).filter(([key, value]) => baseline !== null && value !== baseline.values[key]);
+  const hasDirty = () => applyReminders || edits().length > 0;
+  const reminderPatch = () => baseline?.source != null &&
+    (applyReminders || reminders.some(([key]) => draft[key] !== baseline.values[key]));
+  function reminderError() {
+    if (!reminderPatch()) return '';
+    for (const [key, , label] of reminders) {
+      if (!label) continue;
+      const {min, max} = baseline.bounds[key], text = draft[key];
+      const value = /^(0|[1-9][0-9]*)$/.test(text) ? Number(text) : NaN;
+      if (!Number.isSafeInteger(value) || value < min || value > max) {
+        return label + '必须是 ' + min + '–' + max + ' 之间的整数。';
+      }
+    }
+    return '';
+  }
+  function note(text = '', kind = '') {
+    if ($('global-settings-status')) status('global-settings-status', text, kind);
+  }
+  function sync() {
+    const ready = available() && !unavailable && busy === null;
+    const supported = baseline?.source != null, canApply = baseline?.source === 'runtime';
+    for (const [key, node, label] of [...switches, ...reminders]) {
+      if (!node) continue;
+      node.disabled = !ready || !Object.hasOwn(baseline?.values ?? {}, key);
+      if (!label) node.checked = draft[key] === true;
+      else {
+        const spec = baseline?.bounds[key], text = supported ? draft[key] : '';
+        node.min = spec ? String(spec.min) : '';
+        node.max = spec ? String(spec.max) : '';
+        // Do not move the caret or rewrite an in-progress numeric edit.
+        if (node.value !== text) node.value = text;
+      }
+    }
+    const unavailableNote = $('global-settings-reminders-unavailable');
+    if (unavailableNote) unavailableNote.hidden = baseline === null || supported || unavailable;
+    const aiField = $('global-settings-ai-approval-field');
+    if (aiField) aiField.hidden = baseline !== null && !Object.hasOwn(baseline.values, 'ai_approval');
+    const section = $('global-settings-reminders');
+    if (section) section.hidden = !supported;
+    const source = $('global-settings-reminder-source');
+    if (source) source.textContent = !supported ? '' : canApply
+      ? '当前各工作区继续使用原有运行参数。修改并保存下方设置后会统一应用到此宿主的所有工作区；如需原样应用，请勾选后保存。'
+      : '已统一应用到此宿主的所有工作区。修改只影响下一次尚未准备的主模型请求。';
+    const applyField = $('global-settings-apply-reminders-field');
+    if (applyField) applyField.hidden = !canApply;
+    if (apply) { apply.checked = canApply && applyReminders; apply.disabled = !ready || !canApply; }
+    const error = reminderError();
+    const validation = $('global-settings-reminder-validation');
+    if (validation) { validation.textContent = error; validation.hidden = !error; }
+    if (reloadButton) reloadButton.disabled = !ready;
+    const writable = reminderPatch() || switches.some(([key]) =>
+      Object.hasOwn(baseline?.values ?? {}, key) && draft[key] !== baseline.values[key]);
+    if (saveButton) saveButton.disabled = !ready || needsRead || !writable || !!error;
+    if (discardButton) { discardButton.hidden = !hasDirty(); discardButton.disabled = busy !== null; }
+    if (dirtyNote) {
+      dirtyNote.hidden = !hasDirty();
+      dirtyNote.textContent = !hasDirty() ? '' : '有未保存的通用设置修改。切换页签或关闭设置会保留草稿。'
+        + (edits().some(([key]) => !Object.hasOwn(baseline.values, key)) || (applyReminders && !supported)
+          ? '当前宿主不支持写入其中部分设置。' : '');
+    }
+  }
+  function update() { sync(); onChange(); }
+  function clear() {
+    busy = null; baseline = null; draft = {}; needsRead = false; unavailable = false; applyReminders = false;
+    note(); update();
+  }
+  function snapshot(result) {
+    if (!plain(result) || !Number.isSafeInteger(result.revision) || result.revision < 0
+        || typeof result.team_enabled_by_default !== 'boolean'
+        || (Object.hasOwn(result, 'ai_approval') && typeof result.ai_approval !== 'boolean')) {
+      throw new Error('通用设置响应无效');
+    }
+    const values = Object.fromEntries(switches.filter(([key]) => Object.hasOwn(result, key)).map(([key]) => [key, result[key]]));
+    const configured = ['reminders','reminders_source','reminder_bounds'].some(key => Object.hasOwn(result, key));
+    const bounds = {}, source = configured ? result.reminders_source : null;
+    if (configured) {
+      const invalid = () => new Error('全局提醒设置响应无效');
+      if (!['runtime','global'].includes(source) || !plain(result.reminders) || !plain(result.reminder_bounds)) throw invalid();
+      for (const [key, , label] of reminders) {
+        const value = result.reminders[key];
+        if (label) {
+          const spec = result.reminder_bounds[key];
+          if (!plain(spec) || !Number.isSafeInteger(spec.min) || !Number.isSafeInteger(spec.max)
+              || spec.min < 0 || spec.max < spec.min
+              || !Number.isSafeInteger(value) || value < spec.min || value > spec.max) throw invalid();
+          bounds[key] = {min: spec.min, max: spec.max};
+          values[key] = String(value);
+        } else {
+          if (typeof value !== 'boolean') throw invalid();
+          values[key] = value;
+        }
+      }
+    }
+    return {revision: result.revision, values, source, bounds};
+  }
+  function handleFailure(error, saving) {
+    if (error?.status === 401) { onAuthError(error); return; }
+    if (error?.code === -32601) {
+      unavailable = true;
+      note('当前工作台尚未提供通用设置；未回退到工作区设置。', 'is-error');
+    } else if (saving && isRevisionConflict(error)) {
+      note('通用设置已在其他窗口更新。草稿已保留，请重新读取后核对再保存。', 'is-error');
+    } else if (saving) {
+      note('未能确认通用设置保存结果。草稿已保留，请重新读取核对；没有自动重试。', 'is-error');
+    } else {
+      note('无法读取通用设置，请重试读取；未更改本地草稿。', 'is-error');
+    }
+  }
+  async function request(saving) {
+    if (!available() || unavailable || busy !== null || (saving && (needsRead || !baseline))) return false;
+    const changes = edits(), previous = baseline;
+    const patch = saving ? Object.fromEntries(switches.filter(([key]) => Object.hasOwn(previous.values, key)
+      && draft[key] !== previous.values[key]).map(([key]) => [key, draft[key]])) : {};
+    if (saving && reminderPatch()) {
+      const invalid = reminderError();
+      if (invalid) { note(invalid, 'is-error'); return false; }
+      patch.reminders = Object.fromEntries(reminders.map(([key, , label]) => [key, label ? Number(draft[key]) : draft[key]]));
+    }
+    if (saving && !Object.keys(patch).length) return false;
+    const params = saving ? {expected_revision: previous.revision, ...patch} : {};
+    const pending = {};
+    busy = pending;
+    if (saving || baseline !== null) needsRead = true;
+    update(); note(saving ? '正在保存通用设置…' : '正在读取通用设置…');
+    const current = () => busy === pending && available();
+    try {
+      const result = await rpc.host(saving ? GLOBAL_SETTINGS_SAVE : GLOBAL_SETTINGS_GET, params);
+      if (!current()) return false;
+      const latest = snapshot(result);
+      if (saving && (latest.revision <= previous.revision
+          || switches.some(([key]) => Object.hasOwn(patch, key) && latest.values[key] !== patch[key])
+          || (patch.reminders && (latest.source !== 'global' || reminders.some(([key]) => latest.values[key] !== draft[key]))))) {
+        throw new Error('保存结果与请求不符');
+      }
+      baseline = latest;
+      // Read-back only rebases touched fields; other windows may have changed
+      // other thresholds. A host without a field never receives its draft.
+      const retained = saving ? changes.filter(([key]) => !Object.hasOwn(previous.values, key)) : changes;
+      draft = {...latest.values, ...Object.fromEntries(retained)};
+      if (latest.source === 'global') applyReminders = false;
+      needsRead = false;
+      const setting = value => value ? '开启' : '关闭';
+      const actual = '新会话默认启用团队：' + setting(latest.values.team_enabled_by_default)
+        + (Object.hasOwn(latest.values, 'ai_approval') ? '；AI 自动审批：' + setting(latest.values.ai_approval) : '') + '。';
+      const saved = patch.reminders ? '提醒设置从下一次尚未准备的主模型请求起生效。' : '';
+      note(saving ? '通用设置已保存。' + saved + (Object.hasOwn(patch, 'team_enabled_by_default') ? '团队默认值仅对新会话生效。' : '')
+        + (Object.hasOwn(patch, 'ai_approval') ? 'AI 自动审批从下一模型步骤生效。' : '')
+        : hasDirty() ? '服务端当前：' + actual + '草稿已保留，请核对后保存或放弃。' : actual, 'is-ok');
+      return true;
+    } catch (error) {
+      if (current()) handleFailure(error, saving);
+      return false;
+    } finally {
+      if (busy === pending) { busy = null; update(); }
+    }
+  }
+  const load = () => request(false), save = () => request(true);
+  const activate = () => { if (!hasDirty() && !unavailable) return load(); };
+  for (const [key, node, label] of [...switches, ...reminders]) if (node) node[label ? 'oninput' : 'onchange'] = () => {
+    if (node.disabled) return;
+    draft = {...draft, [key]: label ? node.value : node.checked};
+    if (!needsRead) note();
+    update();
+  };
+  if (apply) apply.onchange = () => {
+    if (apply.disabled) return;
+    applyReminders = apply.checked;
+    if (!needsRead) note();
+    update();
+  };
+  if (reloadButton) reloadButton.onclick = load;
+  if (saveButton) saveButton.onclick = save;
+  if (discardButton) discardButton.onclick = () => {
+    if (busy !== null || !hasDirty()) return;
+    draft = {...baseline.values}; applyReminders = false;
+    if (!needsRead) note('已放弃通用设置草稿。');
+    update();
+  };
+  sync();
+  return {sync, clear, available, hasDirty, activate, load, save};
+}
+
+function plain(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
+function shown(value) { const text = String(value ?? ''); return text.length > 80 ? text.slice(0, 80) + '…' : text; }
+function textOf(value, fallback = '') { return typeof value === 'string' ? value : value === undefined || value === null ? fallback : String(value); }
+function intOf(value, fallback) {
+  if (Number.isSafeInteger(value)) return value;
+  if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value) && Number.isSafeInteger(Number(value))) return Number(value);
+  return fallback;
+}
+function boolOf(value, fallback) { return typeof value === 'boolean' ? value : fallback; }
+function bytes(value) {
+  if (typeof TextEncoder === 'function') return new TextEncoder().encode(value).length;
+  return value.length;
+}
+function discoveryTargetKey(profile, baseUrl) {
+  const protocol = textOf(profile).trim();
+  const suffix = {open_ai: '/chat/completions', deep_seek: '/chat/completions',
+    open_ai_responses: '/responses', anthropic_messages: '/messages'}[protocol];
+  let target = textOf(baseUrl).trim().replace(/\/+$/, '');
+  // Mirror the Core's inference-suffix comparison conservatively. The Core
+  // remains authoritative; an unknown/malformed target can only require a key.
+  if (suffix && !target.endsWith(suffix)) target += suffix;
+  return protocol + '\n' + target;
+}
+function cleanDiscoveryText(value, maximum) {
+  if (typeof value !== 'string' || value === '' || bytes(value) > maximum) return null;
+  if (/[\u0000-\u001f\u007f]/.test(value)) return null;
+  return value;
+}
+function uniqueDiscoveryId(base, used, maximum) {
+  const limit = Number.isSafeInteger(maximum) && maximum > 0 ? maximum : 128;
+  for (let index = 1; index <= 10000; index += 1) {
+    const suffix = index === 1 ? '' : '-' + index;
+    const candidate = base.slice(0, Math.max(0, limit - suffix.length)) + suffix;
+    if (bytes(candidate) <= limit && candidate && ID_PATTERN.test(candidate) && !used.has(candidate)) return candidate;
+  }
+  throw new Error('无法在有界模型 ID 空间内加入候选');
+}
+// Returns only bounded, non-secret discovery metadata. Anything provider-supplied
+// is treated as untrusted text; malformed rows are ignored and never echoed.
+export function normalizeDiscoveryResult(result, {maxIdBytes = 128} = {}) {
+  if (!plain(result)) throw new Error('provider.models.discover 响应必须是 JSON 对象');
+  if (!Array.isArray(result.models)) throw new Error('provider.models.discover 响应缺少 models 列表');
+  const providerId = cleanDiscoveryText(result.provider_id, 256);
+  if (!providerId) throw new Error('provider.models.discover 响应 provider_id 不合法');
+  const idLimit = Number.isSafeInteger(maxIdBytes) && maxIdBytes > 0 ? maxIdBytes : 128;
+  const profile = cleanDiscoveryText(result.profile, 64) ?? '';
+  const models = [];
+  const seen = new Set();
+  let invalid = 0;
+  for (const raw of result.models.slice(0, DISCOVERY_MAX_MODELS)) {
+    if (!plain(raw)) { invalid += 1; continue; }
+    const wire = cleanDiscoveryText(raw.wire_model, 256);
+    if (!wire) { invalid += 1; continue; }
+    if (seen.has(wire)) continue;
+    const display = cleanDiscoveryText(raw.display_name, 512) ?? wire;
+    const suggested = cleanDiscoveryText(raw.suggested_id, idLimit) ?? '';
+    if (!ID_PATTERN.test(suggested) || bytes(suggested) > idLimit) { invalid += 1; continue; }
+    seen.add(wire);
+    models.push({wire_model: wire, display_name: display, suggested_id: suggested});
+  }
+  if (!models.length && invalid) throw new Error('provider.models.discover 返回的模型条目不合法');
+  const pages = Number.isSafeInteger(result.pages) && result.pages >= 0 && result.pages <= 64 ? result.pages : null;
+  return {provider_id: providerId, profile, models,
+    truncated: result.truncated === true || result.models.length > DISCOVERY_MAX_MODELS,
+    pages, invalid_rows: invalid};
+}
+function formatJson(value) {
+  try { return JSON.stringify(value ?? null, null, 2); } catch { return 'null'; }
+}
+function parseJsonText(value, fallback) {
+  if (typeof value !== 'string' || !value.trim()) return fallback;
+  try { return JSON.parse(value); } catch { throw new Error('JSON 格式不合法'); }
+}
+function parseHeadersText(value) {
+  const parsed = parseJsonText(value, {});
+  if (!plain(parsed)) throw new Error('请求头必须是 JSON 对象');
+  for (const [name, source] of Object.entries(parsed)) {
+    if (!plain(source)) throw new Error('请求头条目必须是对象');
+    const keys = Object.keys(source);
+    if (keys.length !== 1 || keys[0] !== 'value_env' || typeof source.value_env !== 'string'
+        || !/^[A-Za-z_][A-Za-z0-9_]{0,255}$/.test(source.value_env)) {
+      throw new Error('请求头条目只能包含 value_env 环境变量名，不能保存静态值');
+    }
+  }
+  return parsed;
+}
+function parseProxyText(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  let parsed;
+  try { parsed = JSON.parse(value); } catch { throw new Error('代理 JSON 格式不合法'); }
+  if (parsed === null) return null;
+  if (!plain(parsed)) throw new Error('代理必须是 JSON 对象或 null');
+  const keys = Object.keys(parsed);
+  if (keys.length !== 1 || !['url', 'url_env'].includes(keys[0]) || typeof parsed[keys[0]] !== 'string') {
+    throw new Error('代理条目必须且只能包含 url 或 url_env 字符串');
+  }
+  return parsed;
+}
+// The review covers references, never their environment values. Keep the
+// canonical form aligned with Core's search-trust-v2 transport scope.
+function searchTransportIdentity(headersText, proxyText) {
+  try {
+    const headers = parseHeadersText(headersText), seen = new Set(), entries = [];
+    const environment = value => typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_]{0,255}$/.test(value);
+    if (Object.keys(headers).length > 32) return null;
+    for (const [name, source] of Object.entries(headers)) {
+      const lower = name.toLowerCase();
+      if (name.length > 256 || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || seen.has(lower)
+          || ['authorization','proxy-authorization','cookie','host','content-length','transfer-encoding','connection','content-type'].includes(lower)
+          || !environment(source.value_env)) return null;
+      seen.add(lower); entries.push([lower, source.value_env]);
+    }
+    entries.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+    let proxy = parseProxyText(proxyText);
+    if (proxy?.url_env !== undefined) {
+      if (!environment(proxy.url_env)) return null;
+      proxy = {url_env:proxy.url_env};
+    } else if (proxy?.url !== undefined) {
+      const value = proxy.url;
+      // Validate the raw URL before WHATWG normalization drops path segments.
+      if (bytes(value) > 4096 || /^\p{White_Space}|\p{White_Space}$/u.test(value) || /[\p{Cc}\p{Cs}]/u.test(value)
+          || value.includes('?') || value.includes('#')) return null;
+      const url = new URL(value), authority = value.split('://')[1]?.split('/')[0];
+      if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password
+          || authority?.includes('@') || !['', '/'].includes(url.pathname)) return null;
+      proxy = {url:url.href};
+    }
+    return JSON.stringify({headers:Object.fromEntries(entries), proxy});
+  } catch { return null; }
+}
+function reviewedTransportIdentity(transport) {
+  if (!plain(transport) || Object.keys(transport).length !== 2 || !plain(transport.headers)
+      || !Object.hasOwn(transport, 'proxy')) return null;
+  const sources = Object.fromEntries(Object.entries(transport.headers).map(([name, value]) => [name, {value_env:value}]));
+  return searchTransportIdentity(JSON.stringify(sources), JSON.stringify(transport.proxy));
+}
+function searchReviewHint(review) {
+  if (!review) return '先以 Ask 保存搜索目标并重新读取，再核对端点、请求头 ENV 引用和代理并启用 Allow。';
+  const headers = Object.entries(review.transport.headers).map(([name, ref]) => name + ' → ' + ref).join('；') || '无';
+  const proxy = review.transport.proxy?.url_env ? 'ENV ' + review.transport.proxy.url_env : review.transport.proxy?.url || '无';
+  return '已保存的搜索端点：' + review.endpoint + '。请求头 ENV 引用：' + headers + '；代理：' + proxy
+    + '。信任后，本次搜索可跳过通常的审批；相同 ENV 引用的值由服务启动环境管理。';
+}
+function parseThinkingMap(value) {
+  const parsed = parseJsonText(value, {});
+  if (!plain(parsed)) throw new Error('thinking_level_map 必须是 JSON 对象');
+  for (const mapping of Object.values(parsed)) {
+    if (!plain(mapping)) throw new Error('thinking_level_map 条目必须是对象');
+    for (const [key, entry] of Object.entries(mapping)) {
+      if (!['thinking', 'reasoning_effort', 'anthropic_thinking'].includes(key)) throw new Error('thinking_level_map 条目包含未知字段');
+      if (key === 'thinking' && entry !== null && typeof entry !== 'boolean') throw new Error('thinking_level_map.thinking 必须是布尔值或 null');
+      if (key === 'reasoning_effort' && entry !== null && typeof entry !== 'string') throw new Error('thinking_level_map.reasoning_effort 必须是字符串或 null');
+      if (key === 'anthropic_thinking' && entry !== null) {
+        if (!plain(entry) || !['adaptive', 'enabled'].includes(entry.type)
+            || Object.keys(entry).some(field => !(entry.type === 'enabled' ? ['type', 'budget_tokens'] : ['type']).includes(field))
+            || (entry.type === 'enabled' && (!Number.isInteger(entry.budget_tokens) || entry.budget_tokens < 1024 || entry.budget_tokens > 4294967295))) {
+          throw new Error('anthropic_thinking 必须明确选择 adaptive，或 enabled 与至少 1024 的 budget_tokens');
+        }
+      }
+    }
+  }
+  return parsed;
+}
+// Match the structural allowlist in the Responses adapter, not a claim that
+// the selected endpoint/model supports every value in it.
+const RESPONSES_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+function responsesContinuationEffort(mapping, level, policy) {
+  if (policy?.mode === 'responses_effort') {
+    // Implicit none is text mode. An explicitly mapped effort, including a
+    // legacy explicit none, keeps the protected Responses request contract.
+    return usableThinkingLevel(policy, level, mapping) && (mapping != null || level !== 'none');
+  }
+  // Older Core builds required an explicit Responses mapping.
+  return mapping?.thinking == null && mapping?.anthropic_thinking == null
+    && RESPONSES_EFFORTS.has(mapping?.reasoning_effort);
+}
+
+function levelList(value) {
+  if (typeof value !== 'string' || !value.trim()) return [];
+  return value.split(',').map(part => part.trim());
+}
+function emptyExtra(defaults = {}) {
+  const extra = {};
+  for (const field of ['responses_dynamic_tools', 'responses_configuration_updates', 'responses_unencrypted_reasoning_replay', ANTHROPIC_EMPTY_SIGNATURE]) {
+    if (Object.hasOwn(defaults, field)) extra[field] = false;
+  }
+  return extra;
+}
+let generatedKey = 0;
+function nextKey(prefix) { generatedKey += 1; return prefix + generatedKey; }
+
+export function emptyModelDraft(defaults = {}, id = 'model-1', key = 'm-new') {
+  const d = plain(defaults) ? defaults : {};
+  return {key, id, wire_model: textOf(d.wire_model), label: textOf(d.label), enabled: boolOf(d.enabled, true),
+    context_window: String(intOf(d.context_window, 0)),
+    max_output_tokens: String(intOf(d.max_output_tokens, 0)),
+    vision: boolOf(d.vision, false), thinking: boolOf(d.thinking, false),
+    thinking_levels: Array.isArray(d.thinking_levels) ? d.thinking_levels.filter(level => typeof level === 'string').join(', ') : '',
+    default_thinking_level: textOf(d.default_thinking_level),
+    thinking_level_mapText: formatJson(d.thinking_level_map ?? {}),
+    tools: boolOf(d.tools, true), extra: emptyExtra(d)};
+}
+export function emptyProviderDraft(providerDefaults = {}, modelDefaults = {}, id = 'provider-1', modelId = 'model-1', key = 'p-new', modelKey = 'm-new') {
+  const p = plain(providerDefaults) ? providerDefaults : {};
+  return {key, id, name: textOf(p.name), enabled: boolOf(p.enabled, true), profile: textOf(p.profile), plugin: textOf(p.plugin), web_search: p.web_search === true,
+    base_url: textOf(p.base_url), api_key_env: textOf(p.api_key_env), api_key_file: textOf(p.api_key_file),
+    connect_timeout_ms: String(intOf(p.connect_timeout_ms, 0)),
+    idle_timeout_ms: String(intOf(p.idle_timeout_ms, 0)),
+    total_timeout_ms: String(intOf(p.total_timeout_ms, 0)),
+    headersText: formatJson(p.headers ?? {}), proxyText: formatJson(p.proxy ?? null),
+    models: [emptyModelDraft(modelDefaults, modelId, modelKey)]};
+}
+function searchPolicy(value) {
+  return plain(value) && Object.keys(value).length === 2 && value.mode === 'allow'
+    && typeof value.binding_sha256 === 'string' && /^[0-9a-f]{64}$/.test(value.binding_sha256)
+    ? {mode: 'allow', binding_sha256: value.binding_sha256} : null;
+}
+export function fromEditableCatalog(catalog, defaults = {}) {
+  if (!plain(catalog)) throw new Error('目录必须是 JSON 对象');
+  if (!plain(catalog.providers)) throw new Error('目录缺少 providers 对象');
+  const providerDefaults = plain(defaults?.provider) ? defaults.provider : {};
+  const modelDefaults = plain(defaults?.model) ? defaults.model : {};
+  const result = {default: null, providers: []};
+  if (catalog.default !== null && catalog.default !== undefined) {
+    if (!plain(catalog.default)) throw new Error('默认模型必须是对象或 null');
+    result.default = {provider_id: textOf(catalog.default.provider_id), model_id: textOf(catalog.default.model_id)};
+  }
+  for (const [id, rawProvider] of Object.entries(catalog.providers)) {
+    if (!plain(rawProvider)) throw new Error('服务商 条目必须是 JSON 对象');
+    const provider = {key: nextKey('p'), id,
+      name: textOf(rawProvider.name, textOf(providerDefaults.name)),
+      enabled: boolOf(rawProvider.enabled, boolOf(providerDefaults.enabled, true)),
+      profile: textOf(rawProvider.profile, textOf(providerDefaults.profile)),
+      plugin: textOf(rawProvider.plugin), web_search: rawProvider.web_search === true,
+      web_search_policy: searchPolicy(rawProvider.web_search_policy),
+      base_url: textOf(rawProvider.base_url, textOf(providerDefaults.base_url)),
+      api_key_env: textOf(rawProvider.api_key_env, textOf(providerDefaults.api_key_env)),
+      api_key_file: textOf(rawProvider.api_key_file, textOf(providerDefaults.api_key_file)),
+      connect_timeout_ms: String(intOf(rawProvider.connect_timeout_ms, intOf(providerDefaults.connect_timeout_ms, 0))),
+      idle_timeout_ms: String(intOf(rawProvider.idle_timeout_ms, intOf(providerDefaults.idle_timeout_ms, 0))),
+      total_timeout_ms: String(intOf(rawProvider.total_timeout_ms, intOf(providerDefaults.total_timeout_ms, 0))),
+      headersText: formatJson(rawProvider.headers ?? providerDefaults.headers ?? {}),
+      proxyText: formatJson(rawProvider.proxy ?? providerDefaults.proxy ?? null),
+      models: []};
+    const rawModels = rawProvider.models === undefined || rawProvider.models === null ? {} : rawProvider.models;
+    if (!plain(rawModels)) throw new Error('服务商 的 models 必须是 JSON 对象');
+    for (const [modelId, rawModel] of Object.entries(rawModels)) {
+      if (!plain(rawModel)) throw new Error('模型条目必须是 JSON 对象');
+      const model = {key: nextKey('m'), id: modelId,
+        wire_model: textOf(rawModel.wire_model, textOf(modelDefaults.wire_model)),
+        label: textOf(rawModel.label, textOf(modelDefaults.label)),
+        enabled: boolOf(rawModel.enabled, boolOf(modelDefaults.enabled, true)),
+        context_window: String(intOf(rawModel.context_window, intOf(modelDefaults.context_window, 0))),
+        max_output_tokens: String(intOf(rawModel.max_output_tokens, intOf(modelDefaults.max_output_tokens, 0))),
+        vision: boolOf(rawModel.vision, boolOf(modelDefaults.vision, false)),
+        thinking: boolOf(rawModel.thinking, boolOf(modelDefaults.thinking, false)),
+        thinking_levels: Array.isArray(rawModel.thinking_levels)
+          ? rawModel.thinking_levels.filter(level => typeof level === 'string').join(', ')
+          : (Array.isArray(modelDefaults.thinking_levels) ? modelDefaults.thinking_levels.filter(level => typeof level === 'string').join(', ') : ''),
+        default_thinking_level: textOf(Object.hasOwn(rawModel, 'default_thinking_level')
+          ? rawModel.default_thinking_level : modelDefaults.default_thinking_level),
+        thinking_level_mapText: formatJson(rawModel.thinking_level_map ?? modelDefaults.thinking_level_map ?? {}),
+        tools: boolOf(rawModel.tools, boolOf(modelDefaults.tools, true)), extra: emptyExtra()};
+      if (Object.hasOwn(rawModel, 'output_tokens')) model.extra.output_tokens = rawModel.output_tokens;
+      else if (Object.hasOwn(modelDefaults, 'output_tokens')) model.extra.output_tokens = modelDefaults.output_tokens;
+      if (Object.hasOwn(rawModel, 'vision_enabled')) model.extra.vision_enabled = boolOf(rawModel.vision_enabled, false);
+      else if (Object.hasOwn(modelDefaults, 'vision_enabled')) model.extra.vision_enabled = boolOf(modelDefaults.vision_enabled, false);
+      if (Object.hasOwn(rawModel, 'responses_dynamic_tools')) model.extra.responses_dynamic_tools = boolOf(rawModel.responses_dynamic_tools, false);
+      else if (Object.hasOwn(modelDefaults, 'responses_dynamic_tools')) model.extra.responses_dynamic_tools = false;
+      if (Object.hasOwn(rawModel, 'responses_configuration_updates')) model.extra.responses_configuration_updates = boolOf(rawModel.responses_configuration_updates, false);
+      else if (Object.hasOwn(modelDefaults, 'responses_configuration_updates')) model.extra.responses_configuration_updates = false;
+      if (Object.hasOwn(rawModel, 'responses_unencrypted_reasoning_replay')) {
+        model.extra.responses_unencrypted_reasoning_replay = boolOf(rawModel.responses_unencrypted_reasoning_replay, false);
+      } else if (Object.hasOwn(modelDefaults, 'responses_unencrypted_reasoning_replay')) {
+        model.extra.responses_unencrypted_reasoning_replay = false;
+      }
+      // The model template is the support signal; do not echo the field to older Core.
+      if (Object.hasOwn(modelDefaults, ANTHROPIC_EMPTY_SIGNATURE)) {
+        model.extra[ANTHROPIC_EMPTY_SIGNATURE] = boolOf(rawModel[ANTHROPIC_EMPTY_SIGNATURE], false);
+      }
+      provider.models.push(model);
+    }
+    result.providers.push(provider);
+  }
+  return result;
+}
+export function toEditableCatalog(draft) {
+  const catalog = {default: draft?.default
+    ? {provider_id: textOf(draft.default.provider_id), model_id: textOf(draft.default.model_id)} : null,
+    providers: {}};
+  for (const provider of draft?.providers ?? []) {
+    const models = {};
+    for (const model of provider.models ?? []) {
+      const mapped = {wire_model: textOf(model.wire_model), label: textOf(model.label),
+        enabled: !!model.enabled, context_window: Number(model.context_window),
+        max_output_tokens: Number(model.max_output_tokens), vision: !!model.vision,
+        thinking: !!model.thinking, thinking_levels: levelList(model.thinking_levels),
+        default_thinking_level: textOf(model.default_thinking_level).trim() || null,
+        thinking_level_map: parseThinkingMap(model.thinking_level_mapText), tools: !!model.tools};
+      if (Object.hasOwn(model.extra ?? {}, 'output_tokens')) mapped.output_tokens = model.extra.output_tokens;
+      if (Object.hasOwn(model.extra ?? {}, 'vision_enabled')) mapped.vision_enabled = !!model.extra.vision_enabled;
+      if (Object.hasOwn(model.extra ?? {}, 'responses_dynamic_tools')) mapped.responses_dynamic_tools = !!model.extra.responses_dynamic_tools;
+      if (Object.hasOwn(model.extra ?? {}, 'responses_configuration_updates')) mapped.responses_configuration_updates = !!model.extra.responses_configuration_updates;
+      if (Object.hasOwn(model.extra ?? {}, 'responses_unencrypted_reasoning_replay')) {
+        mapped.responses_unencrypted_reasoning_replay = !!model.extra.responses_unencrypted_reasoning_replay;
+      }
+      if (Object.hasOwn(model.extra ?? {}, ANTHROPIC_EMPTY_SIGNATURE)) {
+        mapped[ANTHROPIC_EMPTY_SIGNATURE] = !!model.extra[ANTHROPIC_EMPTY_SIGNATURE];
+      }
+      models[textOf(model.id)] = mapped;
+    }
+    catalog.providers[textOf(provider.id)] = {name: textOf(provider.name), enabled: !!provider.enabled,
+      profile: provider.profile, base_url: textOf(provider.base_url),
+      api_key_env: textOf(provider.api_key_env), api_key_file: textOf(provider.api_key_file),
+      connect_timeout_ms: Number(provider.connect_timeout_ms),
+      idle_timeout_ms: Number(provider.idle_timeout_ms),
+      total_timeout_ms: Number(provider.total_timeout_ms),
+      headers: parseHeadersText(provider.headersText), proxy: parseProxyText(provider.proxyText),
+      models};
+    if (provider.plugin) catalog.providers[textOf(provider.id)].plugin = provider.plugin;
+    if (provider.web_search) catalog.providers[textOf(provider.id)].web_search = true;
+    const policy = searchPolicy(provider.web_search_policy);
+    if (provider.enabled && provider.web_search && policy) catalog.providers[textOf(provider.id)].web_search_policy = policy;
+  }
+  return catalog;
+}
+
+function absoluteCredentialPath(value) {
+  return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\');
+}
+function limitValue(limits, key) {
+  const value = limits?.[key];
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+function checkInteger(value, minimum, maximum, label, errors) {
+  const number = typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value) ? Number(value) : value;
+  if (!Number.isSafeInteger(number) || number < minimum || (maximum !== null && number > maximum)) {
+    errors.push(label + ' 必须是 ' + minimum + (maximum !== null ? '–' + maximum : ' 以上') + ' 的整数');
+  }
+}
+function validBaseUrl(value, maximum = null) {
+  if (typeof value !== 'string' || !value || (maximum !== null && bytes(value) > maximum) || value.trim() !== value
+      || /[\u0000-\u001f\u007f]/.test(value)) return false;
+  let url;
+  try { url = new URL(value); } catch { return false; }
+  const authority = value.split('://')[1]?.split('/')[0] ?? '';
+  return ['http:', 'https:'].includes(url.protocol) && !!url.hostname
+    && !url.username && !url.password && !url.search && !url.hash && !authority.includes('@');
+}
+function validLabel(value, maximum = null) {
+  return typeof value === 'string' && (maximum === null || bytes(value) <= maximum) && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+export function validateDraft(draft, limits = null, adapters = null) {
+  const errors = [];
+  const maxProviders = limitValue(limits, 'max_providers');
+  const maxModels = limitValue(limits, 'max_models');
+  const maxIdBytes = limitValue(limits, 'max_id_bytes');
+  const maxLabelBytes = limitValue(limits, 'max_label_bytes');
+  const maxBaseUrlBytes = limitValue(limits, 'max_base_url_bytes');
+  const maxKeyFileBytes = limitValue(limits, 'max_api_key_file_bytes');
+  const maxTimeoutMs = limitValue(limits, 'max_timeout_ms');
+  const maxTokens = limitValue(limits, 'max_tokens');
+  const maxLevels = limitValue(limits, 'max_levels');
+  if (!plain(draft) || !Array.isArray(draft.providers)) return ['设置数据尚未加载'];
+  if (maxProviders !== null && draft.providers.length > maxProviders) errors.push('服务商 数量不能超过 Core 上限 ' + maxProviders);
+  if (draft.providers.filter(p => p.enabled && p.web_search).length > 1) errors.push('网页搜索只能启用一个 DeepSeek 服务商');
+  const providerIds = new Set();
+  let totalModels = 0;
+  for (const provider of draft.providers) {
+    const label = '服务商「' + shown(provider.id || provider.name || '未命名') + '」';
+    const thinkingPolicy = adapterThinkingPolicy(adapters,provider.profile);
+    if (typeof provider.id !== 'string' || !provider.id) errors.push('服务商 ID 不能为空');
+    else if (!ID_PATTERN.test(provider.id)) errors.push(label + '的服务商 ID 只能包含字母、数字、点、下划线或连字符');
+    else if (maxIdBytes !== null && bytes(provider.id) > maxIdBytes) errors.push(label + '的服务商 ID 超过 Core 上限 ' + maxIdBytes + ' 字节');
+    else if (providerIds.has(provider.id)) errors.push(label + '的服务商 ID 重复');
+    else providerIds.add(provider.id);
+    if (provider.plugin && provider.plugin !== 'deepseek') errors.push(label + ' 的预置插件不受支持');
+    if ((provider.plugin || provider.web_search) && provider.profile !== 'deep_seek') errors.push(label + ' 的 DeepSeek 预置插件和搜索需要 deep_seek 协议');
+    if (!validLabel(provider.name, maxLabelBytes)) errors.push(label + ' 名称超过 Core 上限或包含控制字符');
+    if (!validBaseUrl(provider.base_url, maxBaseUrlBytes)) errors.push(label + '的接口地址必须是以 http:// 或 https:// 开头的绝对地址，且不能包含用户名、密码、查询串或片段');
+    if (typeof provider.api_key_env !== 'string') errors.push(label + ' 的 API 密钥 环境变量名必须是字符串');
+    else if (provider.api_key_env !== '' && (!ENV_PATTERN.test(provider.api_key_env)
+        || bytes(provider.api_key_env) > MAX_ENV_NAME)) errors.push(label + ' 的 API 密钥 环境变量名只能包含字母、数字和下划线，不能以数字开头；可留空改用文件（本页只保存变量名）');
+    const apiKeyFile = provider.api_key_file === undefined || provider.api_key_file === null ? '' : provider.api_key_file;
+    if (typeof apiKeyFile !== 'string') errors.push(label + ' 的 API 密钥 文件路径必须是字符串');
+    else if (apiKeyFile !== '') {
+      if (!apiKeyFile.trim()) errors.push(label + ' 的 API 密钥 文件路径不能只包含空白');
+      if (/[\u0000-\u001f\u007f]/.test(apiKeyFile)) errors.push(label + ' 的 API 密钥 文件路径不能包含控制字符');
+      if (!absoluteCredentialPath(apiKeyFile)) errors.push(label + ' 的 API 密钥 文件路径必须是绝对路径（可留空；不检查文件是否存在或权限）');
+      if (maxKeyFileBytes !== null && bytes(apiKeyFile) > maxKeyFileBytes) errors.push(label + ' 的 API 密钥 文件路径不能超过 Core 上限 ' + maxKeyFileBytes + ' 字节');
+    }
+    for (const field of ['connect_timeout_ms', 'idle_timeout_ms', 'total_timeout_ms']) {
+      checkInteger(provider[field], 1, maxTimeoutMs, label + ' 的 ' + field, errors);
+    }
+    try { parseHeadersText(provider.headersText); } catch { errors.push(label + ' 的请求头 JSON 不合法（每个条目只能包含有效的 value_env 环境变量名）'); }
+    try { parseProxyText(provider.proxyText); } catch { errors.push(label + ' 的代理 JSON 不合法（只能包含 url 或 url_env，或为 null）'); }
+    if (!Array.isArray(provider.models)) { errors.push(label + ' 的模型列表不合法'); continue; }
+    totalModels += provider.models.length;
+    const modelIds = new Set();
+    for (const model of provider.models) {
+      const modelLabel = label + ' 的模型「' + shown(model.id || model.wire_model || '未命名') + '」';
+      if (typeof model.id !== 'string' || !model.id) errors.push(modelLabel + ' 的模型 ID 不能为空');
+      else if (!ID_PATTERN.test(model.id)) errors.push(modelLabel + ' 的模型 ID 只能包含字母、数字、点、下划线或连字符');
+      else if (maxIdBytes !== null && bytes(model.id) > maxIdBytes) errors.push(modelLabel + ' 的模型 ID 超过 Core 上限 ' + maxIdBytes + ' 字节');
+      else if (modelIds.has(model.id)) errors.push(modelLabel + ' 的模型 ID 重复');
+      else modelIds.add(model.id);
+      if (typeof model.wire_model !== 'string' || model.wire_model === '') errors.push(modelLabel + ' 的 wire_model 不能为空');
+      if (!validLabel(model.label, maxLabelBytes)) errors.push(modelLabel + ' 的 label 超过 Core 上限或包含控制字符');
+      checkInteger(model.context_window, 1, maxTokens, modelLabel + ' 的 context_window', errors);
+      checkInteger(model.max_output_tokens, 1, maxTokens, modelLabel + ' 的 max_output_tokens', errors);
+      const extra = model.extra ?? {};
+      if (Object.hasOwn(extra, 'output_tokens') && extra.output_tokens !== null) {
+        const maximum = Number(model.max_output_tokens);
+        checkInteger(extra.output_tokens, 1, Number.isSafeInteger(maximum) && maximum > 0 ? maximum : maxTokens,
+          modelLabel + ' 的 output_tokens', errors);
+      }
+      if (extra.vision_enabled === true && !model.vision) errors.push(modelLabel + ' 设置了 vision_enabled，但未声明 vision');
+      if (Object.hasOwn(extra, 'responses_dynamic_tools') && typeof extra.responses_dynamic_tools !== 'boolean') {
+        errors.push(modelLabel + ' 的 Responses 动态工具开关必须是布尔值');
+      }
+      if (extra.responses_dynamic_tools === true && provider.profile !== 'open_ai_responses') {
+        errors.push(modelLabel + ' 的动态工具续接需要 open_ai_responses 协议');
+      }
+      if (Object.hasOwn(extra, 'responses_configuration_updates') && typeof extra.responses_configuration_updates !== 'boolean') {
+        errors.push(modelLabel + ' 的 Responses 思考挡位续接开关必须是布尔值');
+      }
+      if (extra.responses_configuration_updates === true && provider.profile !== 'open_ai_responses') {
+        errors.push(modelLabel + ' 的思考挡位续接需要 open_ai_responses 协议');
+      }
+      if (Object.hasOwn(extra, 'responses_unencrypted_reasoning_replay') && typeof extra.responses_unencrypted_reasoning_replay !== 'boolean') {
+        errors.push(modelLabel + ' 的 Responses 未加密推理回放开关必须是布尔值');
+      }
+      if (extra.responses_unencrypted_reasoning_replay === true && provider.profile !== 'open_ai_responses') {
+        errors.push(modelLabel + ' 的未加密推理回放需要 open_ai_responses 协议；请关闭该开关或切回 Responses');
+      }
+      if (Object.hasOwn(extra, ANTHROPIC_EMPTY_SIGNATURE) && typeof extra[ANTHROPIC_EMPTY_SIGNATURE] !== 'boolean') {
+        errors.push(modelLabel + ' 的 Anthropic 空签名回放开关必须是布尔值');
+      }
+      if (extra[ANTHROPIC_EMPTY_SIGNATURE] === true && provider.profile !== 'anthropic_messages') {
+        errors.push(modelLabel + ' 的空签名回放需要 anthropic_messages 协议；请关闭该开关或切回 Anthropic Messages');
+      }
+      const levels = levelList(model.thinking_levels);
+      if (typeof model.thinking_levels !== 'string') errors.push(modelLabel + ' 的 thinking_levels 必须是逗号分隔文本');
+      else if (model.thinking_levels.trim()) {
+        if (levels.some(level => !level)) errors.push(modelLabel + ' 的 thinking_levels 不能包含空项');
+        else if (maxLevels !== null && levels.length > maxLevels) errors.push(modelLabel + ' 的 thinking_levels 不能超过 Core 上限 ' + maxLevels + ' 项');
+        else {
+          const seen = new Set();
+          for (const level of levels) {
+            if (!ID_PATTERN.test(level)) errors.push(modelLabel + ' 的 thinking_levels 包含不合法的挡位「' + shown(level) + '」');
+            else if (seen.has(level)) errors.push(modelLabel + ' 的 thinking_levels 包含重复挡位「' + shown(level) + '」');
+            else seen.add(level);
+          }
+        }
+      }
+      let map = null;
+      try { map = parseThinkingMap(model.thinking_level_mapText); }
+      catch { errors.push(modelLabel + (thinkingPolicy ? ' 的思考挡位配置无效，请检查模式及思考预算。' : ' 的 thinking_level_map JSON 不合法')); }
+      if (map) {
+        for (const [level, mapping] of Object.entries(map)) {
+          if (!levels.includes(level)) errors.push(modelLabel + ' 的 thinking_level_map 包含未知挡位「' + shown(level) + '」');
+          if (mapping.reasoning_effort != null && !ID_PATTERN.test(mapping.reasoning_effort)) {
+            errors.push(modelLabel + ' 的 thinking_level_map 中「' + shown(level) + '」的 reasoning_effort 不合法');
+          }
+          if (mapping.anthropic_thinking != null && provider.profile !== 'anthropic_messages') {
+            errors.push(modelLabel + ' 的 anthropic_thinking 需要 anthropic_messages 协议');
+          }
+          if (provider.profile === 'anthropic_messages') {
+            if (mapping.thinking != null || (mapping.reasoning_effort != null
+                && !['low', 'medium', 'high', 'xhigh', 'max'].includes(mapping.reasoning_effort))) {
+              errors.push(modelLabel + ' 的 Anthropic 思考映射不接受 thinking 布尔值或该 effort');
+            }
+            const output = extra.output_tokens == null || extra.output_tokens === ''
+              ? Math.min(Number(model.max_output_tokens), limitValue(limits, 'default_output_tokens') ?? 4096) : Number(extra.output_tokens);
+            if (mapping.anthropic_thinking?.type === 'enabled' && mapping.anthropic_thinking.budget_tokens >= output) {
+              errors.push(modelLabel + ' 的 Anthropic 思考预算必须小于实际输出预算');
+            }
+          }
+        }
+      }
+      const defaultLevel = textOf(model.default_thinking_level).trim();
+      const defaultOutput = limitValue(limits,'default_output_tokens') ?? 4096;
+      const maxOutput = model.extra?.output_tokens ?? Math.min(Number(model.max_output_tokens),defaultOutput);
+      if (map && model.thinking && thinkingPolicy && thinkingPolicy.mode !== 'unsupported') {
+        const incomplete = levels.filter(level => !usableThinkingLevel(thinkingPolicy,level,Object.hasOwn(map,level)?map[level]:null,maxOutput));
+        if (incomplete.length) errors.push(modelLabel + ' 的挡位「' + incomplete.map(shown).join('、') + '」尚未配置有效的协议选项，请在模型卡修正或移除这些挡位。');
+      }
+      if (defaultLevel && !levels.includes(defaultLevel)) errors.push(modelLabel + ' 的 default_thinking_level 必须包含在 thinking_levels 中');
+      if (defaultLevel && provider.profile === 'anthropic_messages' && !map?.[defaultLevel]?.anthropic_thinking) {
+        errors.push(modelLabel + ' 的选中挡位必须明确配置 anthropic_thinking 模式');
+      }
+      const defaultMapping = map && Object.hasOwn(map, defaultLevel) ? map[defaultLevel] : null;
+      if (extra.responses_dynamic_tools === true && (!model.thinking || !defaultLevel
+          || !responsesContinuationEffort(defaultMapping, defaultLevel, thinkingPolicy))) {
+        errors.push(modelLabel + ' 的动态工具续接需要选择映射了 reasoning_effort 的思考挡位');
+      }
+      if (extra.responses_configuration_updates === true && (!model.thinking || !defaultLevel
+          || !responsesContinuationEffort(defaultMapping, defaultLevel, thinkingPolicy))) {
+        errors.push(modelLabel + ' 的思考挡位续接需要选择映射了 reasoning_effort 的思考挡位');
+      }
+      if (!model.thinking && (levels.length || defaultLevel || (map && Object.keys(map).length))) {
+        errors.push(modelLabel + ' 未声明 thinking，不能设置思考挡位或映射');
+      }
+    }
+  }
+  if (maxModels !== null && totalModels > maxModels) errors.push('模型总数不能超过 Core 上限 ' + maxModels);
+  if (draft.default) {
+    const providerId = textOf(draft.default.provider_id);
+    const modelId = textOf(draft.default.model_id);
+    if (providerId || modelId) {
+      if (!providerId || !modelId) errors.push('默认模型必须同时选择服务商和模型（或留空表示不指定）');
+      else {
+        const provider = draft.providers.find(item => item.id === providerId);
+        const model = provider?.models?.find(item => item.id === modelId);
+        if (!provider || !model) errors.push('默认模型引用了不存在的服务商 / 模型');
+        else if (!provider.enabled || !model.enabled) errors.push('默认模型必须指向启用的服务商和模型');
+        else {
+          const level = textOf(model.default_thinking_level).trim();
+          let map;
+          try { map = parseThinkingMap(model.thinking_level_mapText); } catch { /* Already reported above. */ }
+          if (level && model.thinking && map && levelList(model.thinking_levels).includes(level)) {
+            const mapping = Object.hasOwn(map, level) ? map[level] : null;
+            const policy = adapterThinkingPolicy(adapters, provider.profile);
+            if (provider.profile === 'open_ai' && policy?.mode !== 'chat_effort') {
+              errors.push('当前 Core 的 OpenAI Chat Completions 不支持配置思考挡位；请清空默认思考挡位或升级 Core。');
+            } else if (provider.profile === 'open_ai_responses' && policy?.mode !== 'responses_effort'
+                && !responsesContinuationEffort(mapping, level, policy)) {
+              errors.push('Responses 默认模型的挡位「' + shown(level)
+                + '」缺少有效的 reasoning_effort。请在该模型的「Responses 推理强度」表单中修正，不能用 thinking 布尔值或 anthropic_thinking。');
+            } else if (provider.profile === 'deep_seek') {
+              const builtins = ['none', 'low', 'high', 'max'];
+              if (!mapping && !builtins.includes(level)) errors.push('DeepSeek 默认模型的自定义思考挡位须在高级模型配置中添加映射。');
+              else if (mapping?.reasoning_effort != null && !builtins.includes(mapping.reasoning_effort)) {
+                errors.push('DeepSeek 默认模型的 reasoning_effort 仅支持 none、low、high、max。');
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return errors;
+}
+
+// Only allowlisted Core reason codes reach the page. Never render a raw
+// error or data value from a request that may have included write-only keys.
+function providerSaveError(error) {
+  const reason = typeof error?.data?.code === 'string' ? error.data.code : '';
+  const rejected = '；本次未保存，本地草稿保留。修正后可再次保存，不会自动重试。';
+  const checkFirst = '；无法确认是否已保存。本地草稿保留，请先备份非密钥修改，再点“重新读取”核对，切勿直接重试。';
+  if (isRevisionConflict(error)) return '设置已在其他窗口更新，请重新读取后再保存；本地服务商草稿保留，不会自动覆盖。';
+  if (error?.code === -32020) {
+    const hints = {
+      selection_disabled: '默认模型必须指向启用的服务商和模型',
+      unknown_provider: '默认模型引用的服务商不存在，请重新选择',
+      unknown_model: '默认模型引用的模型不存在，请重新选择',
+      chat_vision_configuration: '默认模型启用了当前协议不支持的视觉输入，请关闭视觉激活或更换默认模型',
+      openai_reasoning_configuration: 'Chat Completions 只接受受支持的推理强度，请修正默认挡位的映射。',
+      openai_responses_reasoning_configuration: 'Responses 思考挡位须映射 reasoning_effort，不能填 thinking 布尔值或 anthropic_thinking',
+      responses_unencrypted_reasoning_replay_configuration: '未加密推理回放仅支持 OpenAI Responses 协议；请关闭该开关或切回 Responses',
+      anthropic_messages_reasoning_configuration: 'Anthropic 思考挡位须映射 anthropic_thinking 模式，并与输出预算匹配',
+      anthropic_allow_empty_signature_configuration: '空签名回放仅支持 Anthropic Messages 协议；请关闭该开关或切回 Anthropic Messages',
+      unmapped_thinking_level: '默认思考挡位缺少协议映射，请检查模型的高级配置',
+      deepseek_thinking_mapping: 'DeepSeek 思考挡位映射无效，请检查 thinking 和 reasoning_effort',
+      invalid_base_url: '请检查服务商的接口地址格式（不可包含认证信息）',
+      invalid_timeout: '请检查 服务商 超时是否在允许范围内',
+      multiple_search_providers: '请只启用一个网页搜索 服务商',
+      search_policy_binding_mismatch: '网页搜索授权与当前配置不匹配，请重新核对授权目标',
+    };
+    return '服务端拒绝保存服务商配置：' + (Object.hasOwn(hints, reason) ? hints[reason] : '请核对默认模型及其协议配置') + rejected;
+  }
+  if (error?.code === -32602) return (reason === 'provider_credentials_invalid'
+    ? '服务端拒绝凭据：请检查 API 密钥格式，并确认未同时选择替换和清除密钥'
+    : '服务端拒绝请求参数：请检查字段类型；若刚修改搜索授权，请重新读取后确认授权') + rejected;
+  if (error?.code === -32030 && error?.message === 'provider settings could not be persisted') {
+    return '服务端无法写入服务商设置；请让管理员检查设置目录的权限和磁盘空间。本地草稿保留，不会自动重试。';
+  }
+  if (error?.code === -32030 && error?.message === 'provider settings revision is unavailable') {
+    return '服务端无法读取设置修订；本次未保存。请让管理员检查设置文件，修复后重新读取。';
+  }
+  if (error?.code === -32030) return '服务端存储未能确认保存结果，请联系管理员检查 Core 状态' + checkFirst;
+  if (error?.code === -32012) return 'Core 尚不能处理服务商设置；请让管理员确认工作区和 Core 状态。本地草稿保留，不会自动重试。';
+  if (error?.status === 401 || error?.status === 403) return '工作台拒绝访问，请确认登录状态和工作台地址' + checkFirst;
+  if (error?.status === 503 || error?.status === 429) return '工作台或 Core Bridge 暂不可用（HTTP ' + error.status + '）' + checkFirst;
+  if (error?.name === 'TypeError' || error?.name === 'AbortError') return '网络请求失败或已超时' + checkFirst;
+  if (error?.message === '请求超时；结果可能已被接受，请先对账，不会自动重试') return '保存请求已超时' + checkFirst;
+  return '未收到可确认的服务商保存结果' + checkFirst;
+}
+
+function fallbackOnError(error, target) {
+  status(target, String(error?.message ?? error).slice(0, 700) + '；没有自动重试。', 'is-error');
+}
+
+export function scrollTabIntoStrip(strip, button) {
+  if (!strip || !button || strip.hidden || button.hidden) return false;
+  if (typeof strip.getBoundingClientRect !== 'function' || typeof button.getBoundingClientRect !== 'function') return false;
+  const bounds = strip.getBoundingClientRect(), target = button.getBoundingClientRect();
+  if (!target.width) return false;
+  if (target.left < bounds.left) strip.scrollLeft -= bounds.left - target.left;
+  else if (target.right > bounds.right) strip.scrollLeft += target.right - bounds.right;
+  else return false;
+  return true;
+}
+export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onChange = () => {}, onError = fallbackOnError, listWorkbenchArchives, openArchiveManagement} = {}) {
+  let draft = null, loaded = false, dirty = false, busy = null, source = null, sourceFile = null;
+  let requestSequence = 0, activeTab = 'provider', providerRevision = null, hasOpened = false;
+  let credentialStates = {}, providerWarnings = [];
+  let credentialsSupported = false, baseline = null, providerRefreshRequired = false;
+  let providerDefaults = null, providerLimits = null, adapterCapabilities = null;
+  let savedProviderTargets = new Map();
+  let savedSearchReview = null;
+  let searchPolicySupported = false;
+  let discovery = null, discoveryGeneration = 0;
+  let lastDiscoveryCapability = modelDiscoverySupported(state);
+  let lastConnectionEpoch = Number.isSafeInteger(state.connectionEpoch) ? state.connectionEpoch : 0;
+  let lastSystemSignature = null;
+  const pendingKeys = new Map(), clearCredentialKeys = new Set(), newProviderKeys = new Map();
+  const collapsedProviders = new Set(), collapsedModels = new Set();
+  const doc = globalThis.document;
+  const callGlobalOrScoped = (method, params, timeout) => callGlobalOrScopedRpc(state, rpc, method, params, timeout, SETTINGS_CAPABILITIES);
+  function systemRenderSignature() {
+    const workspaceDir = typeof state.workspaceLifecycle?.workspace_dir === 'string'
+      ? state.workspaceLifecycle.workspace_dir : '';
+    const scopedCaps = [...(state.capabilities ?? [])].filter(cap => cap.startsWith('harness.settings.')).sort().join(',');
+    const hostCaps = [...(state.hostCapabilities ?? [])].filter(cap => cap.startsWith('workbench.harness.settings.')).sort().join(',');
+    return JSON.stringify([
+      workspaceDir,
+      scopedCaps + '|' + hostCaps,
+      Boolean(state.workspaceLifecycleLoading),
+      Boolean(state.workbench),
+      state.workspaceId ?? null,
+    ]);
+  }
+  const harness = createHarnessView(state, {rpc, onError,
+    onStatus: (text, kind) => status('settings-status', text, kind),
+    onDirty: () => renderDirty(), onBusyChange: () => syncButtons(),
+    onRender: () => { lastSystemSignature = systemRenderSignature(); }});
+  const ingress = createIngressView(state, {rpc, onError,
+    onStatus: (text, kind) => status('settings-status', text, kind),
+    onDirty: () => renderDirty(), onBusyChange: () => syncButtons()});
+  const workspaceLifecycle = createWorkspaceLifecycle(state, {rpc, onChange,
+    canOpenMerge: () => kbAvailable() && state.capabilities.has(KB_MERGE),
+    onOpenMerge: openWorkspaceMerge});
+  const archive = createWorkspaceArchive({available:archiveAvailable,
+    active:() => isOpen() && activeTab === 'archive',
+    scope:() => JSON.stringify([state.connectionEpoch,state.workbench,state.workspaceId,state.workspaceLifecycle?.lifecycle]),
+    list:() => state.workbench ? listWorkbenchArchives() : workspaceLifecycle.listArchived(),
+    openManagement:openArchiveManagement});
+  const kb = createKbView(state, {rpc,
+    onStatus: (text, kind) => status('settings-kb-status', text, kind)});
+  const pluginStatus = createPluginStatusView(state, {rpc,
+    onStatus: (text, kind) => status('settings-plugin-status-note', text, kind)});
+  const globalSettings = createGlobalSettingsView(state, {rpc, onAuthError: onError,
+    onChange: () => {renderDirty(); syncButtons();}});
+  const kbTabs = createPanelTabs($('settings-kb-tabs'), [
+    {id:'settings-kb-items-details',label:'条目'}, {id:'settings-kb-search-details',label:'搜索'},
+    {id:'settings-kb-review-details',label:'提案'}, {id:'settings-kb-categories-details',label:'分类'},
+    {id:'settings-kb-tags-details',label:'标签'}, {id:'settings-kb-graph-details',label:'关系'},
+    {id:'settings-kb-merge-details',label:'合并'}, {id:'settings-kb-grants-details',label:'授权'},
+    {id:'settings-kb-audit-details',label:'审计'}, {id:'settings-kb-export-details',label:'导出'},
+  ]);
+
+  function isOpen() { const dialog = $('settings-dialog'); return !!dialog && dialog.open === true; }
+  function providerEpoch() { return Number.isSafeInteger(state.connectionEpoch) ? state.connectionEpoch : 0; }
+  function providerRequest() {
+    const epoch = providerEpoch();
+    if (lastConnectionEpoch === null) lastConnectionEpoch = epoch;
+    return {sequence: ++requestSequence, epoch};
+  }
+  function current(request) {
+    return request.sequence === requestSequence && request.epoch === providerEpoch() && state.authenticated;
+  }
+  function needsWorkspace() { return state.workbench && !state.workspaceId; }
+  function supported() { return settingsSupported(state); }
+  function harnessAvailable() { return harnessSupported(state); }
+  function canWriteHarnessTab() {
+    return activeTab !== 'system' && (activeTab !== 'runtime' || (isOpen() && harness.isRuntimeUnlocked()));
+  }
+  function canResetHarnessTab() {
+    return activeTab === 'runtime' && isOpen() && harness.isRuntimeUnlocked();
+  }
+  function ingressAvailable() { return ingressSupported(state); }
+  function archiveAvailable() {
+    return state.authenticated && (state.workbench ? typeof listWorkbenchArchives === 'function' : workspaceLifecycleSupported(state));
+  }
+  function kbAvailable() { return !needsWorkspace() && kbSupported(state); }
+  function pluginStatusAvailable() { return !needsWorkspace() && pluginStatusSupported(state); }
+  function ensureSupported() {
+    if (!state.authenticated) { status('settings-status', '请先登录后再打开设置。', 'is-error'); return false; }
+    if (!supported()) { status('settings-status', '服务端未声明 provider.settings.get/save/reset 能力，设置页不可用。', 'is-error'); return false; }
+    return true;
+  }
+  function effectiveSource() {
+    if (source === 'settings') return '本地设置文件';
+    if (source === 'config') return '服务端启动配置';
+    if (typeof source === 'string' && source) return shown(source).slice(0, 40);
+    return '内存草稿';
+  }
+  function renderSource() {
+    const node = $('settings-source'); if (!node) return;
+    if (!loaded && !draft) { node.textContent = '尚未读取设置。'; return; }
+    const parts = ['当前编辑来源：' + effectiveSource()];
+    if (typeof sourceFile === 'string' && /^[A-Za-z0-9._-]{1,120}$/.test(sourceFile)) parts.push('文件：' + sourceFile);
+    node.textContent = parts.join(' · ');
+  }
+  function renderDirty() { updateDirtyLine(); }
+  function markDirty() { dirty = true; updateDirtyLine(); }
+  function updateDirtyLine() {
+    const unsaved = {global: globalSettings.hasDirty(), provider: !!(loaded && dirty), ingress: ingress.isDirty()};
+    for (const tab of ['runtime','prompts','tools']) unsaved[tab] = harness.isDirty();
+    for (const [tab, value] of Object.entries(unsaved)) $('settings-tab-' + tab)?.setAttribute('data-dirty', String(value));
+    const discard = $('settings-discard');
+    if (discard) { discard.hidden = activeTab === 'global' || !hasWorkspaceDirty(); discard.disabled = settingsBusy(); }
+    const closeButton = $('settings-cancel');
+    if (closeButton) {
+      closeButton.textContent = hasDirty() ? '保留草稿并关闭' : '关闭';
+      closeButton.title = '关闭时保留非敏感草稿；未保存的 API 密钥 输入会清空。';
+    }
+    const node = $('settings-dirty'); if (!node) return;
+    if (activeTab === 'provider') {
+      node.textContent = providerRefreshRequired ? '服务商保存结果或目录尚未确认；请重新读取后再写入。' : !loaded ? '' : dirty ? '有未保存的服务商修改；保存前会在本地校验。' : '服务商设置与最近一次读取/保存一致。';
+    } else if (activeTab === 'ingress') {
+      node.textContent = ingress.isLoaded() ? (ingress.isDirty() ? '有未保存的插件启动修改；保存只写持久设置，需重启 Core 才生效。' : '插件设置与最近一次读取/保存一致；重启 Core 后才应用。') : '';
+    } else if (activeTab === 'kb' || activeTab === 'archive' || activeTab === 'global') {
+      node.textContent = '';
+    } else if (harnessAvailable()) {
+      node.textContent = harness.isLoaded() ? (harness.isDirty() ? '有未保存的 Harness 修改；保存前会在本地校验。' : 'Harness 设置与最近一次读取/保存一致。') : '';
+    } else node.textContent = '';
+  }
+  function syncButtons() {
+    const discard = $('settings-discard');
+    if (discard) discard.disabled = settingsBusy();
+    const useProvider = activeTab === 'provider' && supported();
+    const useIngress = activeTab === 'ingress' && ingressAvailable();
+    const useHarness = ['runtime', 'prompts', 'tools', 'system'].includes(activeTab) && harnessAvailable();
+    const panelOwnedActions = activeTab === 'global' || activeTab === 'kb' || activeTab === 'archive'
+      || (activeTab === 'ingress' && !ingressAvailable());
+    const footerStatus = $('settings-status');
+    if (footerStatus) footerStatus.hidden = panelOwnedActions;
+    const labels = {provider: '保存服务商', ingress: '保存插件', runtime: '保存运行参数',
+      prompts: '保存提示词', tools: '保存工具', system: '系统只读', kb: '资料库'};
+    const resetLabels = {ingress: '恢复启动配置'};
+    const saveLabel = $('settings-save');
+    if (saveLabel) saveLabel.textContent = labels[activeTab] ?? '保存';
+    const resetLabel = $('settings-reset');
+    if (resetLabel) resetLabel.textContent = resetLabels[activeTab] ?? '恢复服务端配置';
+    for (const [id, operation] of [['settings-reload', 'get'], ['settings-reset', 'reset'], ['settings-save', 'save']]) {
+      const node = $(id); if (!node) continue;
+      node.hidden = panelOwnedActions;
+      let enabled = false;
+      if (useProvider) {
+        enabled = busy === null;
+        if (operation !== 'get') enabled = enabled && loaded && !!draft && !providerRefreshRequired;
+      } else if (useIngress) {
+        enabled = ingressOperationSupported(state, operation) && !ingress.isBusy();
+        if (operation === 'save') enabled = enabled && ingress.isLoaded() && !!ingress.draft();
+        if (operation === 'reset') enabled = enabled && ingress.isLoaded();
+      } else if (useHarness) {
+        enabled = !harness.isBusy();
+        if (operation === 'save') enabled = enabled && canWriteHarnessTab() && harness.isLoaded() && !!harness.draft();
+        if (operation === 'reset') enabled = enabled && canResetHarnessTab() && harness.isLoaded();
+      }
+      node.disabled = !enabled;
+      if (id === 'settings-reset') {
+        node.title = useHarness && activeTab !== 'system' && !canResetHarnessTab()
+          ? (activeTab === 'runtime'
+            ? '恢复启动配置会同时重置运行参数，请先解锁编辑后再执行恢复'
+            : '恢复启动配置会同时重置运行参数，请前往「运行参数」页解锁编辑后执行恢复')
+          : '';
+      }
+    }
+    const templateNote = $('settings-provider-template-note');
+    if (templateNote) templateNote.textContent = plain(providerDefaults?.provider) && plain(providerDefaults?.model)
+      ? '新建 服务商/模型使用 Core 返回的默认模板。'
+      : 'Core 未提供默认模板，无法新建服务商或模型，不能用本地模板代替。';
+    const add = $('settings-add-provider');
+    if (add) { add.disabled = !(useProvider && state.authenticated && busy === null && loaded && !!draft && plain(providerDefaults?.provider) && plain(providerDefaults?.model)); add.title = add.disabled && !providerDefaults ? 'Core 未提供默认模板' : ''; }
+  }
+  function renderDefaults() {
+    const providerSelect = $('settings-default-provider');
+    const modelSelect = $('settings-default-model');
+    if (!providerSelect || !modelSelect) return;
+    const providers = draft?.providers ?? [];
+    providerSelect.replaceChildren(option('', '使用服务端默认（不指定）'),
+      ...providers.map(provider => option(provider.id,
+        (provider.name || provider.id || '未命名') + ' (' + (provider.id || '未命名') + ')')));
+    const selectedProvider = draft?.default?.provider_id ?? '';
+    providerSelect.value = providers.some(provider => provider.id === selectedProvider) ? selectedProvider : '';
+    const provider = providers.find(item => item.id === providerSelect.value);
+    modelSelect.replaceChildren(option('', '选择模型'),
+      ...(provider?.models ?? []).map(model => option(model.id, model.label || model.id || '未命名模型')));
+    const selectedModel = draft?.default?.model_id ?? '';
+    modelSelect.value = provider?.models?.some(model => model.id === selectedModel) ? selectedModel : '';
+    modelSelect.disabled = !provider;
+  }
+  function fieldId(entry, field) { return 'settings-' + (entry.key.startsWith('p') ? 'provider' : 'model') + '-' + entry.key + '-' + field; }
+  function credentialsAvailable() {
+    const advertised = hasHostCapabilities(state, SETTINGS_CAPABILITIES)
+      ? hasHostCapability(state, 'provider.settings.credentials')
+      : hasScopedCapability(state, 'provider.settings.credentials');
+    return !!(advertised || credentialsSupported);
+  }
+  function discoveryKeyInput() { return $('settings-discovery-key'); }
+  function clearDiscoveryKey() { const input = discoveryKeyInput(); if (input) input.value = ''; }
+  function setDiscoveryStatus(message, kind = '') { status('settings-discovery-status', message, kind); }
+  function savedTargetFor(provider) {
+    const saved = savedProviderTargets.get(provider.id);
+    return saved && typeof saved.profile === 'string' ? saved : null;
+  }
+  // Conservative UI-side comparison: an unchanged target reuses the saved
+  // credential; anything that might differ requires an explicit one-time key.
+  // Core still performs the authoritative normalization and credential check.
+  function providerNeedsDiscoveryKey(provider) {
+    if (providerRefreshRequired || newProviderKeys.has(provider.key)) return true;
+    const saved = savedTargetFor(provider);
+    if (!saved) return true;
+    return discoveryTargetKey(provider.profile, provider.base_url) !== discoveryTargetKey(saved.profile, saved.base_url);
+  }
+  function discoveryTargetIsCurrent(provider) {
+    return !!discovery && !!provider && provider.id === discovery.providerId
+      && discoveryTargetKey(provider.profile, provider.base_url) === discovery.targetKey;
+  }
+  function discoveryIsCurrent(token) {
+    if (!discovery || discovery.generation !== token.generation || !state.authenticated
+        || !modelDiscoverySupported(state)) return false;
+    const dialog = $('settings-discovery-dialog');
+    if (!dialog || dialog.open !== true) return false;
+    const provider = draft?.providers?.find(item => item.key === token.providerKey);
+    return !!provider && provider.id === token.providerId
+      && discoveryTargetKey(provider.profile, provider.base_url) === token.targetKey;
+  }
+  function redactedDiscoveryError(error, oneTimeKey) {
+    const message = String(error?.message ?? error).slice(0, 700);
+    return oneTimeKey ? message.split(oneTimeKey).join('[one-time key omitted]') : message;
+  }
+  function discoveryKeyError(value) {
+    if (typeof value !== 'string' || !value.trim()) return '新或变更目标需要显式输入一次性 API 密钥（不会保存）。';
+    if (bytes(value) > DISCOVERY_KEY_MAX_BYTES) return '一次性 API 密钥 不能超过 ' + DISCOVERY_KEY_MAX_BYTES + ' 字节（不会保存）。';
+    if (/[\u0000-\u001f\u007f]/.test(value)) return '一次性 API 密钥 不能包含控制字符（不会保存）。';
+    return '';
+  }
+  function openDiscoveryDialog(dialog) {
+    if (dialog.open === true) return;
+    if (typeof dialog.showModal === 'function') {
+      try { dialog.showModal(); } catch { /* fallback below */ }
+    }
+    if (dialog.open !== true) {
+      dialog.hidden = false;
+      dialog.setAttribute('open', '');
+      dialog.open = true;
+    }
+  }
+  function closeDiscoveryDialog(dialog) {
+    if (!dialog) return;
+    if (typeof dialog.close === 'function') {
+      try { dialog.close(); } catch { /* fallback below */ }
+    }
+    if (dialog.open === true) dialog.open = false;
+    dialog.removeAttribute?.('open');
+  }
+  function renderDiscoveryState() {
+    const busyNow = discovery?.busy === true;
+    const start = $('settings-discovery-start');
+    if (start) {
+      start.disabled = !discovery || busyNow;
+      start.textContent = busyNow ? '正在发现…' : '开始发现';
+    }
+    const cancel = $('settings-discovery-cancel');
+    if (cancel) cancel.textContent = busyNow ? '取消等待' : '取消';
+    const keyInput = discoveryKeyInput();
+    if (keyInput) keyInput.disabled = busyNow;
+    const keyWrap = $('settings-discovery-key-wrap');
+    if (keyWrap && discovery) keyWrap.hidden = !discovery.needsKey;
+    const templateReady = plain(providerDefaults?.model);
+    const selected = discovery?.selected?.size ?? 0;
+    const add = $('settings-discovery-add');
+    if (add) {
+      add.disabled = !discovery || busyNow || selected === 0 || !templateReady;
+      add.textContent = selected > 0 ? '加入草稿（' + selected + '）' : '加入草稿';
+    }
+    const note = $('settings-discovery-add-note');
+    if (note) note.textContent = templateReady
+      ? '选择候选后点击“加入草稿”；合并使用 Core 默认模型模板，不推断 vision/thinking/tools/context，不改变默认模型或 revision，也不会自动保存。'
+      : 'Core 未提供默认模型模板；不能加入草稿。已发现候选仍可查看，不会写入任何草稿。';
+  }
+  function renderDiscoveryResults() {
+    const host = $('settings-discovery-list');
+    const empty = $('settings-discovery-empty');
+    const truncatedNode = $('settings-discovery-truncated');
+    const meta = $('settings-discovery-meta');
+    if (host) host.replaceChildren();
+    if (!discovery) return;
+    const provider = draft?.providers?.find(item => item.key === discovery.providerKey);
+    const existingWire = new Set((provider?.models ?? []).map(model => textOf(model.wire_model)));
+    if (host && discovery.started) {
+      for (const [index, row] of discovery.models.entries()) {
+        const duplicate = existingWire.has(row.wire_model);
+        const item = el(doc, 'li', 'settings-discovery-item');
+        const label = el(doc, 'label', 'check');
+        const box = el(doc, 'input');
+        box.type = 'checkbox';
+        box.id = 'settings-discovery-row-' + index;
+        box.checked = !duplicate && discovery.selected.has(row.wire_model);
+        box.disabled = duplicate || discovery.busy;
+        box.onchange = event => {
+          if (!discovery || duplicate) return;
+          if (event?.target?.checked) discovery.selected.add(row.wire_model);
+          else discovery.selected.delete(row.wire_model);
+          renderDiscoveryState();
+        };
+        label.append(box, doc.createTextNode(' '), el(doc, 'span', 'settings-discovery-name', row.display_name));
+        item.append(label);
+        const fact = el(doc, 'p', 'settings-discovery-fact');
+        fact.append(doc.createTextNode('wire_model：'), el(doc, 'code', '', row.wire_model),
+          doc.createTextNode(' · 建议 ID：'), el(doc, 'code', '', row.suggested_id));
+        item.append(fact);
+        if (duplicate) item.append(el(doc, 'span', 'badge', '已在草稿中；不会重复加入'));
+        host.append(item);
+      }
+    }
+    if (empty) {
+      empty.hidden = !(discovery.started && !discovery.failed && discovery.models.length === 0 && !discovery.busy);
+      empty.textContent = empty.hidden ? '' : '服务商没有返回可加入的模型候选；不会自动重试。';
+    }
+    if (truncatedNode) {
+      truncatedNode.hidden = !discovery.truncated;
+      truncatedNode.textContent = discovery.truncated
+        ? '服务端结果已截断（truncated=true）；这里只显示部分候选，请以服务商管理端为准。' : '';
+    }
+    if (meta) {
+      if (!discovery.started || discovery.failed) meta.textContent = '';
+      else {
+        const parts = ['候选 ' + discovery.models.length + ' 个'];
+        if (discovery.responseProfile) parts.push('返回协议：' + discovery.responseProfile);
+        if (Number.isSafeInteger(discovery.pages)) parts.push('页数：' + discovery.pages);
+        if (discovery.invalidRows) parts.push('已忽略不合法条目 ' + discovery.invalidRows + ' 个');
+        if (discovery.truncated) parts.push('已截断');
+        meta.textContent = parts.join(' · ');
+      }
+    }
+    renderDiscoveryState();
+  }
+  function openDiscovery(providerKey) {
+    if (!loaded || !draft || busy) return false;
+    if (!modelDiscoverySupported(state)) {
+      status('settings-status', '服务端不支持发现模型；服务商设置仍可保存。', 'is-error');
+      return false;
+    }
+    const provider = draft.providers.find(item => item.key === providerKey);
+    const dialog = $('settings-discovery-dialog');
+    if (!provider || !dialog) return false;
+    discoveryGeneration += 1;
+    clearDiscoveryKey();
+    const needsKey = providerNeedsDiscoveryKey(provider);
+    discovery = {providerKey, providerId: provider.id, profile: provider.profile,
+      base_url: provider.base_url, targetKey: discoveryTargetKey(provider.profile, provider.base_url),
+      needsKey, generation: discoveryGeneration, busy: false, started: false, failed: false,
+      models: [], selected: new Set(), truncated: false, pages: null, invalidRows: 0, responseProfile: ''};
+    const title = $('settings-discovery-title');
+    if (title) title.textContent = '发现模型 · ' + (provider.name || provider.id || '未命名');
+    const target = $('settings-discovery-target');
+    if (target) target.textContent = '目标：服务商 ' + (provider.id || '（未填写）')
+      + ' · 协议 ' + (provider.profile || '（未选择）') + ' · 接口地址 ' + (provider.base_url || '（未填写）');
+    const keyWrap = $('settings-discovery-key-wrap');
+    if (keyWrap) keyWrap.hidden = !needsKey;
+    const keyInput = discoveryKeyInput();
+    if (keyInput) { keyInput.value = ''; keyInput.disabled = false; }
+    const targetNote = $('settings-discovery-target-note');
+    if (targetNote) targetNote.textContent = needsKey
+      ? '新或变更目标：开始前必须显式输入一次性 API 密钥。它只用于本次请求，请求结束后立即清空，不会保存，也不会写入服务商保存密钥、目录、凭据文件或日志。'
+      : '目标与已保存的服务商完全一致：复用已保存凭据；本页不会显示、复制或重新输入已保存密钥。';
+    const list = $('settings-discovery-list');
+    if (list) list.replaceChildren();
+    const empty = $('settings-discovery-empty');
+    if (empty) { empty.hidden = true; empty.textContent = ''; }
+    const truncated = $('settings-discovery-truncated');
+    if (truncated) { truncated.hidden = true; truncated.textContent = ''; }
+    const meta = $('settings-discovery-meta');
+    if (meta) meta.textContent = '';
+    setDiscoveryStatus(needsKey
+      ? '尚未开始。输入一次性 API 密钥 后点击“开始发现”；只发送一次管理 GET，不会自动重试。'
+      : '尚未开始。点击“开始发现”只发送一次管理 GET；不会自动重试。');
+    renderDiscoveryState();
+    openDiscoveryDialog(dialog);
+    (needsKey ? keyInput : $('settings-discovery-start'))?.focus?.();
+    return true;
+  }
+  async function startDiscovery() {
+    if (!discovery || discovery.busy) return false;
+    if (!modelDiscoverySupported(state)) {
+      setDiscoveryStatus('服务端未声明 provider.models.discover 能力；未发送请求。', 'is-error');
+      return false;
+    }
+    const provider = draft?.providers?.find(item => item.key === discovery.providerKey);
+    if (!provider) {
+      closeDiscovery({silent: true});
+      status('settings-status', '服务商草稿已不存在；模型发现请求未发送。', 'is-error');
+      return false;
+    }
+    if (!provider.id || !ID_PATTERN.test(provider.id)) {
+      setDiscoveryStatus('请先填写合法的服务商 ID（字母、数字、点、下划线或连字符）。', 'is-error');
+      return false;
+    }
+    if (!textOf(provider.profile).trim()) {
+      setDiscoveryStatus('请先选择协议类型。', 'is-error');
+      return false;
+    }
+    if (!validBaseUrl(provider.base_url, limitValue(providerLimits, 'max_base_url_bytes'))) {
+      setDiscoveryStatus('接口地址必须是合法的 http:// 或 https:// 绝对地址，且不能包含查询串、片段或账号密码。', 'is-error');
+      return false;
+    }
+    if (!discoveryTargetIsCurrent(provider)) {
+      closeDiscovery({silent: true});
+      status('settings-status', '服务商目标已变化；请重新打开“发现模型”。', 'is-error');
+      return false;
+    }
+    if (providerNeedsDiscoveryKey(provider) !== discovery.needsKey) {
+      setDiscoveryStatus('目标状态已变化；请关闭后重新打开“发现模型”。', 'is-error');
+      return false;
+    }
+    let oneTimeKey = '';
+    if (discovery.needsKey) {
+      oneTimeKey = discoveryKeyInput()?.value ?? '';
+      const keyProblem = discoveryKeyError(oneTimeKey);
+      if (keyProblem) { setDiscoveryStatus(keyProblem, 'is-error'); return false; }
+    }
+    const token = {generation: ++discoveryGeneration, providerKey: discovery.providerKey,
+      providerId: provider.id, profile: provider.profile,
+      targetKey: discoveryTargetKey(provider.profile, provider.base_url)};
+    discovery.generation = token.generation;
+    discovery.busy = true;
+    discovery.started = true;
+    discovery.failed = false;
+    discovery.models = [];
+    discovery.selected = new Set();
+    discovery.truncated = false;
+    discovery.pages = null;
+    discovery.invalidRows = 0;
+    discovery.responseProfile = '';
+    $('settings-discovery-list')?.replaceChildren();
+    if ($('settings-discovery-empty')) { $('settings-discovery-empty').hidden = true; $('settings-discovery-empty').textContent = ''; }
+    if ($('settings-discovery-truncated')) { $('settings-discovery-truncated').hidden = true; $('settings-discovery-truncated').textContent = ''; }
+    if ($('settings-discovery-meta')) $('settings-discovery-meta').textContent = '';
+    setDiscoveryStatus('正在请求服务商模型列表（仅管理 GET，不推理）… 不会自动重试；可本地取消等待。');
+    renderDiscoveryState();
+    const params = discovery.needsKey
+      ? {provider_id: provider.id, profile: provider.profile, base_url: provider.base_url, api_key: oneTimeKey}
+      : {provider_id: provider.id};
+    try {
+      const result = await callGlobalOrScopedRpc(state, rpc, 'provider.models.discover', params, DISCOVERY_RPC_TIMEOUT_MS);
+      if (!discoveryIsCurrent(token)) return true;
+      let normalized;
+      try {
+        normalized = normalizeDiscoveryResult(result,
+          {maxIdBytes: limitValue(providerLimits, 'max_id_bytes') ?? 128});
+      } catch (error) {
+        discovery.busy = false;
+        discovery.failed = true;
+        setDiscoveryStatus('模型发现失败：' + redactedDiscoveryError(error, oneTimeKey).slice(0, 500) + '；没有自动重试。', 'is-error');
+        renderDiscoveryResults();
+        return false;
+      }
+      if (normalized.provider_id !== token.providerId || normalized.profile !== token.profile) {
+        discovery.busy = false;
+        discovery.failed = true;
+        setDiscoveryStatus('模型发现失败：响应 provider_id/profile 与请求不一致，已忽略；没有自动重试。', 'is-error');
+        renderDiscoveryResults();
+        return false;
+      }
+      discovery.busy = false;
+      discovery.failed = false;
+      discovery.models = normalized.models;
+      discovery.truncated = normalized.truncated;
+      discovery.pages = normalized.pages;
+      discovery.invalidRows = normalized.invalid_rows;
+      discovery.responseProfile = normalized.profile;
+      discovery.selected = new Set();
+      setDiscoveryStatus(normalized.models.length
+        ? '发现 ' + normalized.models.length + ' 个模型候选；目前只是候选，尚未加入草稿。'
+        : '服务商没有返回可加入的模型候选；不会自动重试。', normalized.models.length ? 'is-ok' : '');
+      renderDiscoveryResults();
+      return true;
+    } catch (error) {
+      if (discoveryIsCurrent(token)) {
+        discovery.busy = false;
+        discovery.failed = true;
+        setDiscoveryStatus('模型发现失败：' + redactedDiscoveryError(error, oneTimeKey) + '；没有自动重试。', 'is-error');
+        renderDiscoveryResults();
+      }
+      return false;
+    } finally {
+      // Clear the request-only field at request end. If a newer dialog
+      // generation is active, leave its input alone; the old key existed only
+      // in this request's closure and was already sent.
+      if (!discovery || discovery.generation === token.generation) clearDiscoveryKey();
+      if (discovery && discovery.generation === token.generation && discovery.busy) {
+        discovery.busy = false;
+        renderDiscoveryState();
+      }
+    }
+  }
+  function closeDiscovery(options = {}) {
+    discoveryGeneration += 1;
+    if (discovery) discovery.busy = false;
+    discovery = null;
+    const dialog = $('settings-discovery-dialog');
+    if (dialog) closeDiscoveryDialog(dialog);
+    clearDiscoveryKey();
+    const list = $('settings-discovery-list'); if (list) list.replaceChildren();
+    const empty = $('settings-discovery-empty'); if (empty) { empty.hidden = true; empty.textContent = ''; }
+    const truncated = $('settings-discovery-truncated'); if (truncated) { truncated.hidden = true; truncated.textContent = ''; }
+    const meta = $('settings-discovery-meta'); if (meta) meta.textContent = '';
+    const keyWrap = $('settings-discovery-key-wrap'); if (keyWrap) keyWrap.hidden = true;
+    setDiscoveryStatus('');
+    if (options.silent !== true && typeof options.message === 'string' && options.message) {
+      status('settings-status', options.message, 'is-ok');
+    }
+  }
+  function cancelDiscovery() {
+    const wasBusy = discovery?.busy === true;
+    closeDiscovery({silent: true});
+    status('settings-status', wasBusy
+      ? '已取消模型发现的本地等待；若请求已发出，迟到结果会被忽略，Core 可能仍完成该请求；不会自动重试。'
+      : '已关闭模型发现；未发送 provider.settings.save，服务商 草稿未改变。', wasBusy ? 'is-ok' : '');
+  }
+  function invalidatePendingDiscovery(message) {
+    if (!discovery || !discovery.busy) return false;
+    discoveryGeneration += 1;
+    discovery.busy = false;
+    discovery.started = false;
+    discovery.failed = false;
+    discovery.models = [];
+    discovery.selected = new Set();
+    discovery.truncated = false;
+    discovery.pages = null;
+    discovery.invalidRows = 0;
+    discovery.responseProfile = '';
+    clearDiscoveryKey();
+    const list = $('settings-discovery-list'); if (list) list.replaceChildren();
+    const empty = $('settings-discovery-empty'); if (empty) { empty.hidden = true; empty.textContent = ''; }
+    const truncated = $('settings-discovery-truncated'); if (truncated) { truncated.hidden = true; truncated.textContent = ''; }
+    const meta = $('settings-discovery-meta'); if (meta) meta.textContent = '';
+    setDiscoveryStatus(message);
+    renderDiscoveryState();
+    return true;
+  }
+  function addDiscoverySelection() {
+    if (!discovery || discovery.busy || discovery.selected.size === 0) return false;
+    const provider = draft?.providers?.find(item => item.key === discovery.providerKey);
+    if (!provider) {
+      closeDiscovery({silent: true});
+      status('settings-status', '服务商草稿已不存在；未加入任何模型。', 'is-error');
+      return false;
+    }
+    if (!discoveryTargetIsCurrent(provider) || providerNeedsDiscoveryKey(provider) !== discovery.needsKey) {
+      setDiscoveryStatus('服务商目标已变化；请关闭后重新发现，未加入任何模型。', 'is-error');
+      return false;
+    }
+    if (!plain(providerDefaults?.model)) {
+      setDiscoveryStatus('Core 未提供默认模型模板；不能加入草稿。', 'is-error');
+      renderDiscoveryState();
+      return false;
+    }
+    const existing = new Set(provider.models.map(model => textOf(model.wire_model)));
+    const usedIds = new Set(provider.models.map(model => textOf(model.id)));
+    const maxIdBytes = limitValue(providerLimits, 'max_id_bytes');
+    let added = 0, skipped = 0;
+    for (const row of discovery.models) {
+      if (!discovery.selected.has(row.wire_model)) continue;
+      if (existing.has(row.wire_model)) { skipped += 1; continue; }
+      const suggested = textOf(row.suggested_id);
+      if (!ID_PATTERN.test(suggested) || (maxIdBytes !== null && bytes(suggested) > maxIdBytes)) {
+        skipped += 1;
+        continue;
+      }
+      const id = uniqueDiscoveryId(suggested, usedIds, maxIdBytes);
+      usedIds.add(id);
+      const model = emptyModelDraft(providerDefaults.model, id, nextKey('m'));
+      model.wire_model = row.wire_model;
+      model.label = row.display_name;
+      provider.models.push(model);
+      existing.add(row.wire_model);
+      added += 1;
+    }
+    if (!added) {
+      setDiscoveryStatus('所选模型都已存在于本地草稿；未新增，也不会自动保存。', 'is-error');
+      return false;
+    }
+    collapsedProviders.delete(provider.key);
+    markDirty();
+    closeDiscovery({silent: true});
+    renderProviders(); renderDefaults(); syncButtons();
+    status('settings-status', '已把 ' + added + ' 个候选模型加入本地草稿（未保存，未改变默认选择或 revision）。'
+      + (skipped ? '已跳过 ' + skipped + ' 个重复项。' : '') + ' 请检查后点击“保存服务商”。', 'is-ok');
+    return true;
+  }
+  function signature() {
+    try { return JSON.stringify(toEditableCatalog(draft)); } catch { return null; }
+  }
+  function setBaseline() { baseline = signature(); }
+  function recomputeDirty() {
+    if (!draft) { dirty = false; }
+    else if (baseline === null) dirty = true;
+    else dirty = signature() !== baseline || pendingKeys.size > 0 || clearCredentialKeys.size > 0;
+    updateDirtyLine();
+  }
+  function forgetSecrets() {
+    pendingKeys.clear(); clearCredentialKeys.clear();
+    for (const provider of draft?.providers ?? []) {
+      const input = $(fieldId(provider, 'api-key'));
+      if (input) input.value = '';
+    }
+  }
+  // Between an accepted receipt and the authoritative catalog GET the credential
+  // source is not known yet: neither "pending write" nor "pending clear" may
+  // survive that window, and the pre-save draft is not an authoritative source.
+  // Only the affected summaries change; the dialog is not rebuilt.
+  function showCredentialReadBackWait(ids = null) {
+    for (const provider of draft?.providers ?? []) {
+      if (ids && !ids.has(provider.id)) continue;
+      const summary = $('settings-provider-' + provider.key + '-credential-summary');
+      if (summary) summary.textContent = '凭据：本次写入已提交，正在等待服务端目录确认凭据来源。';
+    }
+  }
+  function requireProviderRefresh() {
+    providerRefreshRequired = true;
+    savedSearchReview = null;
+    for (const provider of draft?.providers ?? []) syncSearchPolicyControl(provider);
+    renderDirty();
+  }
+  function providerWriteMayBeUncertain(error) {
+    // Only known pre-write rejections are safe to correct and resubmit.
+    return error?.status >= 400 || isRevisionConflict(error) || ![-32602, -32020, -32012].includes(error?.code);
+  }
+  function collapseAllProviders() {
+    for (const provider of draft?.providers ?? []) {
+      collapsedProviders.add(provider.key);
+      for (const model of provider.models ?? []) collapsedModels.add(model.key);
+    }
+  }
+  function credentialSummary(provider) {
+    if (clearCredentialKeys.has(provider.key)) return '凭据：保存时将清除该服务商已保存的密钥。';
+    if (pendingKeys.has(provider.key)) return '凭据：已输入新密钥，保存时写入服务端托管文件（不回显）。';
+    const env = typeof provider.api_key_env === 'string' ? provider.api_key_env : '';
+    const file = typeof provider.api_key_file === 'string' ? provider.api_key_file : '';
+    if (!env && !file) return '凭据未配置：可直接填写 API 密钥，或使用高级环境变量/文件来源；二者皆空时运行时会 NOT_READY。';
+    const parts = [];
+    if (env) parts.push('环境变量：' + env);
+    if (file) parts.push('凭据文件：已配置（不读取内容）');
+    return '凭据：' + parts.join(' · ') + '；直填密钥优先于环境变量和文件。';
+  }
+  function textField(parent, id, labelText, value, onInput, {type = 'text', placeholder = '', hint = '', min = null, max = null, maxLength = null} = {}) {
+    const wrap = el(doc, 'div', 'settings-field');
+    const label = el(doc, 'label', '', labelText); label.setAttribute('for', id);
+    const input = el(doc, 'input'); input.id = id; input.type = type; input.value = value;
+    input.placeholder = placeholder; input.autocomplete = 'off';
+    if (min !== null) input.min = String(min);
+    if (max !== null) input.max = String(max);
+    if (maxLength !== null) input.maxLength = maxLength;
+    input.oninput = event => onInput(event.target.value);
+    wrap.append(label, input);
+    if (hint) wrap.append(el(doc, 'p', 'hint', hint));
+    parent.append(wrap); return input;
+  }
+  function textareaField(parent, id, labelText, value, onInput, hint = '') {
+    const wrap = el(doc, 'div', 'settings-field');
+    const label = el(doc, 'label', '', labelText); label.setAttribute('for', id);
+    const input = el(doc, 'textarea'); input.id = id; input.value = value; input.rows = 4;
+    input.autocomplete = 'off'; input.oninput = event => onInput(event.target.value);
+    wrap.append(label, input);
+    if (hint) wrap.append(el(doc, 'p', 'hint', hint));
+    parent.append(wrap); return input;
+  }
+  function checkField(parent, id, labelText, checked, onChange) {
+    const wrap = el(doc, 'div', 'settings-field settings-check-field');
+    const label = el(doc, 'label', 'check'); label.setAttribute('for', id);
+    const input = el(doc, 'input', 'settings-toggle-input'); input.id = id; input.type = 'checkbox'; input.checked = !!checked;
+    input.setAttribute('role','switch');
+    input.onchange = event => onChange(!!event.target.checked);
+    label.append(input, doc.createTextNode(' ' + labelText));
+    wrap.append(label); parent.append(wrap); return input;
+  }
+  function toggleField(parent, id, labelText, checked, onChange, {hint = '', hintId = id+'-hint', confirmation = false} = {}) {
+    const row = el(doc, 'label', 'settings-toggle-row');
+    row.setAttribute('for', id);
+    const copy = el(doc, 'span', 'settings-toggle-copy');
+    const name = el(doc, 'span', 'settings-toggle-label', labelText); name.id = id+'-label'; copy.append(name);
+    if (hint) {
+      const note = el(doc, 'span', 'settings-toggle-hint', hint);
+      if (hintId) note.id = hintId;
+      copy.append(note);
+    }
+    const input = el(doc, 'input', confirmation ? '' : 'settings-toggle-input');
+    input.id = id; input.type = 'checkbox'; input.checked = !!checked;
+    if (!confirmation) input.setAttribute('role','switch');
+    input.setAttribute('aria-labelledby',name.id);
+    if (hint) input.setAttribute('aria-describedby',hintId);
+    input.onchange = event => onChange(!!event.target.checked);
+    row.append(copy, input);
+    parent.append(row); return input;
+  }
+  function selectField(parent, id, labelText, value, choices, onChange, hint = '') {
+    const wrap = el(doc, 'div', 'settings-field');
+    const label = el(doc, 'label', '', labelText); label.setAttribute('for', id);
+    const select = el(doc, 'select'); select.id = id;
+    select.replaceChildren(...choices.map(([choiceValue, choiceLabel]) => option(choiceValue, choiceLabel)));
+    select.value = value;
+    select.onchange = event => onChange(event.target.value);
+    wrap.append(label, select);
+    if (hint) wrap.append(el(doc, 'p', 'hint', hint));
+    parent.append(wrap); return select;
+  }
+  function searchReviewFor(provider) {
+    const review = savedSearchReview;
+    return !providerRefreshRequired && review?.key === provider.key && providerRevision !== null && provider.enabled && provider.web_search
+      && provider.id === review.provider_id && provider.profile === review.profile && provider.base_url === review.baseUrl
+      && searchTransportIdentity(provider.headersText, provider.proxyText) === review.transportIdentity
+      ? review : null;
+  }
+  function syncSearchPolicyControl(provider) {
+    const choice = $(fieldId(provider, 'web_search_policy'));
+    const hint = $(fieldId(provider, 'web_search_policy_hint'));
+    const review = searchReviewFor(provider);
+    const policy = searchPolicy(provider.web_search_policy);
+    if (choice) {
+      choice.checked = policy !== null;
+      choice.disabled = providerRefreshRequired || (!review && !policy);
+    }
+    if (hint) hint.textContent = searchReviewHint(review);
+  }
+  function updateSearchPolicy(provider, checked) {
+    if (busy || !draft?.providers.includes(provider)) return;
+    const review = searchReviewFor(provider);
+    if (providerRefreshRequired || (checked && !review)) {
+      syncSearchPolicyControl(provider);
+      return;
+    }
+    provider.web_search_policy = checked ? {mode: 'allow', binding_sha256: review.binding_sha256} : null;
+    syncSearchPolicyControl(provider);
+    markDirty();
+  }
+  function updateProviderField(providerKey, field, value) {
+    if (busy) return;
+    const provider = draft?.providers?.find(item => item.key === providerKey);
+    if (!provider || !PROVIDER_TEXT_FIELDS.has(field)) return;
+    const previous = provider[field];
+    const transportField = field === 'headersText' || field === 'proxyText';
+    const previousTransport = transportField ? searchTransportIdentity(provider.headersText, provider.proxyText) : null;
+    const previousCredentials = field === 'api_key_env' || field === 'api_key_file';
+    if (field === 'enabled' || field === 'web_search') { provider[field] = value === true; }
+    else if (field === 'id') {
+      const previous = provider.id; provider.id = String(value ?? '');
+      if (draft.default?.provider_id === previous) draft.default.provider_id = provider.id;
+      renderDefaults();
+    } else provider[field] = String(value ?? '');
+    if (field === 'profile' && provider.profile !== 'deep_seek') { provider.plugin = ''; provider.web_search = false; }
+    const nextTransport = transportField ? searchTransportIdentity(provider.headersText, provider.proxyText) : null;
+    if ((['id', 'profile', 'base_url', 'enabled', 'web_search'].includes(field) && previous !== provider[field])
+        || (transportField && (nextTransport === null || previousTransport !== nextTransport))) {
+      provider.web_search_policy = null;
+      if (savedSearchReview?.key === provider.key) savedSearchReview = null;
+      syncSearchPolicyControl(provider);
+    }
+    if (field === 'id' || field === 'profile' || field === 'base_url') {
+      if (discovery && discovery.providerKey === providerKey) {
+        closeDiscovery({silent: true});
+        status('settings-status', '服务商目标已编辑；请重新打开“发现模型”。', 'is-ok');
+      }
+    }
+    if (previousCredentials) {
+      const summary = $('settings-provider-' + provider.key + '-credential-summary');
+      if (summary) summary.textContent = credentialSummary(provider);
+    }
+    markDirty();
+    if (field === 'name') renderDefaults();
+    if (field === 'profile' || field === 'web_search') renderProviders();
+  }
+  function updateModelField(providerKey, modelKey, field, value) {
+    if (busy) return;
+    const provider = draft?.providers?.find(item => item.key === providerKey);
+    const model = provider?.models?.find(item => item.key === modelKey);
+    if (!model || !MODEL_FIELDS.has(field)) return;
+    if (field === 'enabled') model.enabled = value === true;
+    else if (field === 'vision') model.vision = value === true;
+    else if (field === 'thinking') model.thinking = value === true;
+    else if (field === 'tools') model.tools = value === true;
+    else if (field === 'responses_dynamic_tools' || field === 'responses_configuration_updates'
+        || field === 'responses_unencrypted_reasoning_replay') {
+      if (Object.hasOwn(model.extra, field)) model.extra[field] = value === true;
+    }
+    else if (field === ANTHROPIC_EMPTY_SIGNATURE) {
+      const anthropic = provider.profile === 'anthropic_messages';
+      if (!Object.hasOwn(model.extra, field) || (value === true && !anthropic)) return;
+      model.extra[field] = value === true;
+      if (!anthropic) renderProviders();
+    }
+    else if (field === 'vision_enabled') {
+      if (Object.hasOwn(model.extra, 'vision_enabled')) model.extra.vision_enabled = value === true;
+    } else if (field === 'output_tokens') {
+      if (Object.hasOwn(model.extra, 'output_tokens')) {
+        const raw = String(value ?? '').trim();
+        model.extra.output_tokens = raw === '' ? null : Number(raw);
+      }
+    } else if (field === 'id') {
+      const previous = model.id; model.id = String(value ?? '');
+      if (draft.default?.provider_id === provider.id && draft.default?.model_id === previous) draft.default.model_id = model.id;
+      renderDefaults();
+    } else {
+      model[field] = String(value ?? '');
+      if (field === 'label') renderDefaults();
+    }
+    markDirty();
+  }
+  function providerNode(provider) {
+    const card = el(doc, 'section', 'settings-provider');
+    card.dataset.providerKey = provider.key;
+    const collapsed = collapsedProviders.has(provider.key);
+    const head = el(doc, 'header', 'settings-provider-head');
+    const identity = el(doc, 'div', 'settings-provider-identity');
+    const title = el(doc, 'h3', '', '服务商 ' + (provider.name || provider.id || '（新）'));
+    const summary = el(doc, 'p', 'hint settings-credential-summary', credentialSummary(provider));
+    summary.id = 'settings-provider-' + provider.key + '-credential-summary';
+    identity.append(title, summary);
+    const stateValue = credentialStates[provider.id];
+    const stateLabels = {configured: '读取时凭据可用', missing: '读取时缺少凭据', unreadable: '读取时凭据文件不可读/权限不符', not_referenced: '读取时未引用凭据'};
+    if (stateValue) identity.append(el(doc, 'span', 'badge ' + (stateValue === 'configured' ? 'is-ok' : 'is-warn'), stateLabels[stateValue] ?? stateValue));
+    const actions = el(doc, 'div', 'settings-provider-actions');
+    const toggle = el(doc, 'button', 'settings-provider-toggle', collapsed ? '展开' : '收起');
+    toggle.type = 'button';
+    toggle.id = fieldId(provider, 'toggle');
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.setAttribute('aria-controls', 'settings-provider-body-' + provider.key);
+    function setCollapsed(next) {
+      if (next) collapsedProviders.add(provider.key);
+      else collapsedProviders.delete(provider.key);
+      title.textContent = '服务商 ' + (provider.name || provider.id || '（新）');
+      toggle.textContent = next ? '展开' : '收起';
+      toggle.setAttribute('aria-expanded', String(!next));
+      body.hidden = next;
+    }
+    toggle.onclick = () => setCollapsed(!body.hidden);
+    actions.append(toggle);
+    const discover = el(doc, 'button', 'settings-discovery-open', '发现模型');
+    discover.type = 'button';
+    discover.id = fieldId(provider, 'discover');
+    discover.setAttribute('aria-haspopup', 'dialog');
+    discover.setAttribute('aria-controls', 'settings-discovery-dialog');
+    discover.disabled = !modelDiscoverySupported(state);
+    discover.title = discover.disabled
+      ? '服务端不支持发现模型；服务商设置仍可保存'
+      : '显式向该服务商请求模型列表（仅管理 GET；不推理、不自动重试、不自动保存）';
+    discover.onclick = () => { openDiscovery(provider.key); };
+    actions.append(discover);
+    if (newProviderKeys.has(provider.key)) {
+      const cancel = el(doc, 'button', 'settings-cancel-new', '取消新增');
+      cancel.type = 'button'; cancel.id = fieldId(provider, 'cancel');
+      cancel.setAttribute('aria-label', '取消新增服务商 ' + (provider.name || provider.id || '未命名'));
+      cancel.onclick = () => cancelNewProvider(provider.key);
+      actions.append(cancel);
+    } else {
+      const remove = el(doc, 'button', 'danger settings-delete', '删除服务商');
+      remove.type = 'button'; remove.id = fieldId(provider, 'delete');
+      remove.setAttribute('aria-label', '删除服务商 ' + (provider.name || provider.id || '未命名'));
+      remove.onclick = () => deleteProvider(provider.key);
+      actions.append(remove);
+    }
+    if (credentialsAvailable()) {
+      const clear = el(doc, 'button', 'settings-clear-credentials', clearCredentialKeys.has(provider.key) ? '保存时清除密钥' : '清除已保存密钥');
+      clear.type = 'button'; clear.id = fieldId(provider, 'clear-credentials');
+      clear.onclick = () => clearProviderCredentials(provider.key);
+      actions.append(clear);
+    }
+    head.append(identity, actions); card.append(head);
+    const body = el(doc, 'div', 'settings-provider-body');
+    body.id = 'settings-provider-body-' + provider.key;
+    body.hidden = collapsed;
+    const grid = el(doc, 'div', 'settings-grid'); body.append(grid);
+    textField(grid, fieldId(provider, 'id'), '服务商 ID', provider.id,
+      value => updateProviderField(provider.key, 'id', value), {hint: '字母、数字、点、下划线或连字符；长度上限由 Core 决定。', maxLength: limitValue(providerLimits, 'max_id_bytes')});
+    textField(grid, fieldId(provider, 'name'), '显示名称', provider.name,
+      value => updateProviderField(provider.key, 'name', value), {maxLength: limitValue(providerLimits, 'max_label_bytes')});
+    const profileChoices = [['deep_seek', 'DeepSeek 原生'], ['open_ai', 'OpenAI 兼容'],
+      ['open_ai_responses', 'OpenAI Responses'], ['anthropic_messages', 'Anthropic Messages']];
+    if (provider.profile && !profileChoices.some(([value]) => value === provider.profile)) {
+      profileChoices.push([provider.profile, '未知协议（原值：' + provider.profile + '）']);
+    }
+    selectField(grid, fieldId(provider, 'profile'), '协议类型', provider.profile,
+      profileChoices, value => updateProviderField(provider.key, 'profile', value));
+    textField(grid, fieldId(provider, 'base_url'), '接口地址', provider.base_url,
+      value => updateProviderField(provider.key, 'base_url', value),
+      {placeholder: 'https://api.example.com/v1', maxLength: limitValue(providerLimits, 'max_base_url_bytes'),
+       hint: '请使用服务商给出的 API 地址和协议。Anthropic Messages 只填域名时默认使用 /v1；有网关前缀时请填完整路径。'});
+    const apiKey = textField(grid, fieldId(provider, 'api-key'), 'API 密钥（直填，服务端托管）', '',
+      value => {
+        if (!credentialsAvailable()) return;
+        if (value) { pendingKeys.set(provider.key, value); clearCredentialKeys.delete(provider.key); }
+        else pendingKeys.delete(provider.key);
+        const note = $('settings-provider-' + provider.key + '-credential-summary');
+        if (note) note.textContent = credentialSummary(provider);
+        markDirty();
+      },
+      {type: 'password', placeholder: '直接粘贴 API 密钥（服务端私有文件 0600，不回显）',
+       hint: credentialsAvailable()
+         ? 'write-only：只保存到服务端托管文件，成功后清空；空值不覆盖已有凭据。'
+         : '当前 Core 不支持托管密钥；直填已禁用。请升级 Core，或继续使用高级环境变量/文件来源。'});
+    apiKey.autocomplete = 'new-password';
+    apiKey.disabled = !credentialsAvailable();
+    apiKey.value = '';
+    for (const [field, label] of [['connect_timeout_ms', '连接超时（毫秒）'],
+      ['idle_timeout_ms', '空闲超时（毫秒）'], ['total_timeout_ms', '总超时（毫秒）']]) {
+      textField(grid, fieldId(provider, field), label, provider[field],
+        value => updateProviderField(provider.key, field, value), {type: 'number', min: 1, max: limitValue(providerLimits, 'max_timeout_ms')});
+    }
+    // Provider switches are one coherent block instead of loose grid cells.
+    const behaviors = el(doc, 'div', 'settings-toggle-group');
+    const behaviorsTitle = el(doc, 'p', 'settings-toggle-group-title', '行为与开关');
+    behaviors.append(behaviorsTitle);
+    toggleField(behaviors, fieldId(provider, 'enabled'), '启用该服务商', provider.enabled,
+      checked => updateProviderField(provider.key, 'enabled', checked),
+      {hint: '停用后不会进入新的会话模型选择。'});
+    if (provider.profile === 'deep_seek' && (providerDefaults?.preset_plugins?.includes('deepseek') || provider.plugin === 'deepseek' || provider.web_search)) {
+      selectField(grid, fieldId(provider, 'plugin'), 'DeepSeek 调用方式', provider.plugin || '',
+        [['', '内置 Chat 适配'], ['deepseek', 'DeepSeek 预置插件（Python 3）']],
+        value => updateProviderField(provider.key, 'plugin', value));
+      toggleField(behaviors, fieldId(provider, 'web_search'), '用作网页搜索服务（DeepSeek Search）', provider.web_search,
+        checked => updateProviderField(provider.key, 'web_search', checked),
+        {hint: '允许模型通过该服务商发起网页搜索。'});
+      if (searchPolicySupported && (searchPolicy(provider.web_search_policy) || provider.web_search)) {
+        const review = searchReviewFor(provider);
+        const policy = searchPolicy(provider.web_search_policy);
+        const choice = toggleField(behaviors, fieldId(provider, 'web_search_policy'), '信任已核对的搜索端点与传输配置',
+          policy !== null, checked => updateSearchPolicy(provider, checked),
+          {hint: searchReviewHint(review),
+           hintId: fieldId(provider, 'web_search_policy_hint'), confirmation:true});
+        choice.disabled = providerRefreshRequired || (!review && !policy);
+      }
+    }
+    body.append(behaviors);
+    const advanced = el(doc, 'details', 'settings-advanced');
+    advanced.append(el(doc, 'summary', '', '高级：环境变量/文件来源（可选）'));
+    textField(advanced, fieldId(provider, 'api_key_env'), 'API 密钥 环境变量名', provider.api_key_env,
+      value => updateProviderField(provider.key, 'api_key_env', value),
+      {hint: '只保存变量名，不保存变量值；直填密钥优先于环境变量和文件。'});
+    textField(advanced, fieldId(provider, 'api_key_file'), 'API 密钥 文件（0600，绝对路径，可选）', provider.api_key_file,
+      value => updateProviderField(provider.key, 'api_key_file', value),
+      {placeholder: '/run/secrets/provider.key', maxLength: limitValue(providerLimits, 'max_api_key_file_bytes'),
+       hint: '只保存路径，不读取、不显示文件内容；直填密钥优先，其次环境变量，最后才是 0600 文件。'});
+    textareaField(advanced, fieldId(provider, 'headersText'), '请求头 JSON', provider.headersText,
+      value => updateProviderField(provider.key, 'headersText', value),
+      '每个条目只能是 { "value_env": "环境变量名" }；不保存静态值。');
+    textareaField(advanced, fieldId(provider, 'proxyText'), '代理 JSON', provider.proxyText,
+      value => updateProviderField(provider.key, 'proxyText', value),
+      '只能是 { "url": "http://..." }、{ "url_env": "环境变量名" } 或 null。');
+    body.append(advanced);
+    const support = renderAdapterCapabilities(doc, adapterCapabilities, provider.profile);
+    if (support) body.append(support);
+    const modelsHead = el(doc, 'div', 'settings-models-head');
+    modelsHead.append(el(doc, 'h4', '', '模型'));
+    const addModelBtn = el(doc, 'button', '', '＋ 添加模型');
+    addModelBtn.type = 'button'; addModelBtn.onclick = () => addModel(provider.key);
+    addModelBtn.disabled = !plain(providerDefaults?.model);
+    addModelBtn.title = addModelBtn.disabled ? 'Core 未提供默认模型模板' : '';
+    modelsHead.append(addModelBtn); body.append(modelsHead);
+    const modelsHost = el(doc, 'div', 'settings-models');
+    if (!provider.models.length) modelsHost.append(el(doc, 'p', 'empty', '该服务商尚未配置模型。'));
+    for (const model of provider.models) modelsHost.append(modelNode(provider, model));
+    const footer = el(doc, 'footer', 'settings-provider-footer');
+    const collapse = el(doc, 'button', 'settings-provider-toggle', '收起此服务商');
+    collapse.type = 'button';
+    collapse.id = fieldId(provider, 'collapse-bottom');
+    collapse.setAttribute('aria-controls', body.id);
+    collapse.onclick = () => { setCollapsed(true); toggle.focus(); };
+    footer.append(collapse);
+    body.append(modelsHost, footer); card.append(body);
+    return card;
+  }
+  function modelNode(provider, model) {
+    const card = el(doc, 'article', 'settings-model');
+    card.dataset.modelKey = model.key;
+    const collapsed = collapsedModels.has(model.key);
+    const head = el(doc, 'header', 'settings-model-head');
+    const identity = el(doc, 'div', 'settings-model-identity');
+    identity.append(el(doc, 'h4', '', '模型 ' + (model.label || model.id || '（新）')));
+    const summary = el(doc, 'p', 'hint settings-model-summary', modelSummary(model));
+    summary.id = 'settings-model-' + model.key + '-summary';
+    identity.append(summary);
+    const actions = el(doc, 'div', 'settings-model-actions');
+    const body = el(doc, 'div', 'settings-model-body');
+    body.id = 'settings-model-body-' + model.key;
+    body.hidden = collapsed;
+    const toggle = el(doc, 'button', 'settings-model-toggle', collapsed ? '展开' : '收起');
+    toggle.type = 'button';
+    toggle.id = fieldId(model, 'toggle');
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.setAttribute('aria-controls', body.id);
+    toggle.setAttribute('aria-label', (collapsed ? '展开模型 ' : '收起模型 ') + (model.label || model.id || '未命名'));
+    function setCollapsed(next) {
+      if (next) collapsedModels.add(model.key); else collapsedModels.delete(model.key);
+      toggle.textContent = next ? '展开' : '收起';
+      toggle.setAttribute('aria-expanded', String(!next));
+      body.hidden = next;
+    }
+    toggle.onclick = () => setCollapsed(!body.hidden);
+    const remove = el(doc, 'button', 'danger settings-delete', '删除模型');
+    remove.type = 'button'; remove.setAttribute('aria-label', '删除模型 ' + (model.label || model.id || '未命名'));
+    remove.onclick = () => deleteModel(provider.key, model.key);
+    actions.append(toggle, remove);
+    head.append(identity, actions);
+    card.append(head, body);
+    const grid = el(doc, 'div', 'settings-grid'); body.append(grid);
+    textField(grid, fieldId(model, 'id'), '模型 ID', model.id,
+      value => updateModelField(provider.key, model.key, 'id', value), {hint: '会话选择与默认模型使用的稳定标识。', maxLength: limitValue(providerLimits, 'max_id_bytes')});
+    textField(grid, fieldId(model, 'wire_model'), '请求模型名', model.wire_model,
+      value => updateModelField(provider.key, model.key, 'wire_model', value));
+    textField(grid, fieldId(model, 'label'), '显示名称', model.label,
+      value => updateModelField(provider.key, model.key, 'label', value), {maxLength: limitValue(providerLimits, 'max_label_bytes')});
+    textField(grid, fieldId(model, 'context_window'), '上下文窗口（输入上限）', model.context_window,
+      value => updateModelField(provider.key, model.key, 'context_window', value),
+      {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens')});
+    textField(grid, fieldId(model, 'max_output_tokens'), '最大输出词元数', model.max_output_tokens,
+      value => updateModelField(provider.key, model.key, 'max_output_tokens', value),
+      {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens')});
+    if (Object.hasOwn(model.extra, 'output_tokens')) {
+      textField(grid, fieldId(model, 'output_tokens'), '输出词元预算（可选）',
+        model.extra.output_tokens === null ? '' : String(model.extra.output_tokens),
+        value => updateModelField(provider.key, model.key, 'output_tokens', value),
+        {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens'),
+          hint: '留空时取 Core 默认 ' + (limitValue(providerLimits, 'default_output_tokens') ?? 4096) + ' 与模型声明的输出上限中较小的值。'});
+    }
+    const checks = el(doc, 'div', 'settings-model-checks'); body.append(checks);
+    checkField(checks, fieldId(model, 'enabled'), '启用该模型', model.enabled,
+      checked => updateModelField(provider.key, model.key, 'enabled', checked));
+    checkField(checks, fieldId(model, 'vision'), '声明视觉能力', model.vision,
+      checked => updateModelField(provider.key, model.key, 'vision', checked));
+    checkField(checks, fieldId(model, 'tools'), '允许工具调用（纯文本模型请关闭）', model.tools,
+      checked => updateModelField(provider.key, model.key, 'tools', checked));
+    if (Object.hasOwn(model.extra, 'vision_enabled')) {
+      checkField(checks, fieldId(model, 'vision_enabled'), '激活视觉能力', model.extra.vision_enabled,
+        checked => updateModelField(provider.key, model.key, 'vision_enabled', checked));
+    }
+    let mappings = {};
+    try { mappings = parseThinkingMap(model.thinking_level_mapText); } catch { /* preserve the draft until explicitly edited */ }
+    body.append(createModelThinkingEditor(doc, {
+      prefix:fieldId(model,'reasoning'),policy:adapterThinkingPolicy(adapterCapabilities,provider.profile),
+      initial:{enabled:model.thinking,levels:levelList(model.thinking_levels),map:mappings,defaultLevel:model.default_thinking_level},
+      canEdit:()=>!busy,maxLevels:limitValue(providerLimits,'max_levels')??32,
+      maxOutput:()=>model.extra?.output_tokens??Math.min(Number(model.max_output_tokens),limitValue(providerLimits,'default_output_tokens')??4096),
+      update:value=>{
+        model.thinking=value.enabled; model.thinking_levels=value.levels.join(', ');
+        model.thinking_level_mapText=formatJson(value.map); model.default_thinking_level=value.defaultLevel;
+        markDirty();
+      },
+    }));
+    const advanced = el(doc, 'details', 'settings-advanced');
+    advanced.append(el(doc, 'summary', '', '高级模型配置'));
+    if (Object.hasOwn(model.extra, 'responses_dynamic_tools')
+        && (provider.profile === 'open_ai_responses' || model.extra.responses_dynamic_tools)) {
+      checkField(advanced, fieldId(model, 'responses_dynamic_tools'), '启用 Responses 动态工具续接', model.extra.responses_dynamic_tools,
+        checked => updateModelField(provider.key, model.key, 'responses_dynamic_tools', checked));
+      advanced.append(el(doc, 'p', 'settings-note', '仅在端点和模型支持追加工具及工具范围限制时启用；需要显式选择思考挡位，同名工具定义变化仍会阻断。'));
+    }
+    if (Object.hasOwn(model.extra, 'responses_configuration_updates')
+        && (provider.profile === 'open_ai_responses' || model.extra.responses_configuration_updates)) {
+      checkField(advanced, fieldId(model, 'responses_configuration_updates'), '启用 Responses 思考挡位续接', model.extra.responses_configuration_updates,
+        checked => updateModelField(provider.key, model.key, 'responses_configuration_updates', checked));
+      advanced.append(el(doc, 'p', 'settings-note', '仅在端点和模型支持会话内调整思考挡位时启用；变更须在新的用户输入前生效，工具结果单独续接时仍可能阻断。'));
+    }
+    if (Object.hasOwn(model.extra, 'responses_unencrypted_reasoning_replay')
+        && (provider.profile === 'open_ai_responses' || model.extra.responses_unencrypted_reasoning_replay)) {
+      const field = 'responses_unencrypted_reasoning_replay';
+      const input = checkField(advanced, fieldId(model, field), '允许 Responses 回放未加密推理', model.extra[field],
+        checked => updateModelField(provider.key, model.key, field, checked));
+      const hint = el(doc, 'p', 'settings-note', '仅对推理强度不是 none 的 Responses 推理请求生效，可能将未加密的推理原文回放给服务商；这不等同于加密续接状态。配置变更需新建会话后生效。');
+      hint.id = fieldId(model, field + '-hint');
+      input.setAttribute('aria-describedby', hint.id);
+      advanced.append(hint);
+    }
+    const emptySignature = model.extra[ANTHROPIC_EMPTY_SIGNATURE];
+    // Keep an enabled option visible after changing protocols so it can be cleared.
+    if (Object.hasOwn(providerDefaults?.model ?? {}, ANTHROPIC_EMPTY_SIGNATURE)
+        && (provider.profile === 'anthropic_messages' || emptySignature === true)) {
+      const field = ANTHROPIC_EMPTY_SIGNATURE;
+      const input = checkField(advanced, fieldId(model, field), '允许 Anthropic 回放空签名思考', emptySignature,
+        checked => updateModelField(provider.key, model.key, field, checked));
+      const hint = el(doc, 'p', 'settings-note', '默认关闭，严格要求思考签名。仅在已验证网关接受空签名回放时开启。开启后仍向网关发送 thinking 思考块；空签名不是有效签名。保存后新建会话生效。');
+      hint.id = fieldId(model, field + '-hint');
+      input.setAttribute('aria-describedby', hint.id);
+      advanced.append(hint);
+    }
+    body.append(advanced);
+    return card;
+  }
+  function modelSummary(model) {
+    const name = model.label || model.id || '（未命名）';
+    const parts = [model.enabled ? '已启用' : '未启用'];
+    if (model.id && model.label && model.id !== model.label) parts.push('ID ' + model.id);
+    const levels = levelList(model.thinking_levels);
+    if (model.thinking) {
+      parts.push(levels.length
+        ? '思考 ' + levels.join(' / ') + (model.default_thinking_level ? '（默认 ' + model.default_thinking_level + '）' : '')
+        : '已声明思考');
+    } else parts.push('未启用思考');
+    if (model.vision) parts.push('视觉');
+    if (model.tools) parts.push('工具');
+    if (model.context_window) parts.push('上下文 ' + model.context_window);
+    if (model.max_output_tokens) parts.push('输出 ' + model.max_output_tokens);
+    return name + '：' + parts.join(' · ');
+  }
+  function cancelNewProvider(providerKey) {
+    if (busy || !draft) return;
+    if (discovery && discovery.providerKey === providerKey) closeDiscovery({silent: true});
+    const meta = newProviderKeys.get(providerKey);
+    const index = draft.providers.findIndex(provider => provider.key === providerKey);
+    if (index < 0) return;
+    const [removed] = draft.providers.splice(index, 1);
+    newProviderKeys.delete(providerKey);
+    pendingKeys.delete(providerKey);
+    clearCredentialKeys.delete(providerKey);
+    collapsedProviders.delete(providerKey);
+    if (draft.default?.provider_id === removed.id) draft.default = meta?.defaultBefore ?? null;
+    recomputeDirty(); renderProviders(); renderDefaults(); syncButtons();
+    status('settings-status', '已取消新增；未写入服务端。', 'is-ok');
+  }
+  function clearProviderCredentials(providerKey) {
+    if (busy || !credentialsAvailable()) return;
+    pendingKeys.delete(providerKey);
+    clearCredentialKeys.add(providerKey);
+    markDirty();
+    renderProviders();
+    status('settings-status', '保存时将清除该服务商已保存的密钥；不会删除外部文件。', 'is-ok');
+  }
+  function renderProviders() {
+    const host = $('settings-providers'); if (!host) return;
+    if (!draft) { host.replaceChildren(el(doc, 'p', 'empty', '尚未读取服务商设置。')); return; }
+    if (!draft.providers.length) { host.replaceChildren(el(doc, 'p', 'empty', '尚未配置服务商。点击“添加服务商”开始。')); return; }
+    const keys = new Set(draft.providers.map(provider => provider.key));
+    for (const key of [...collapsedProviders]) if (!keys.has(key)) collapsedProviders.delete(key);
+    const modelKeys = new Set(draft.providers.flatMap(provider => provider.models.map(model => model.key)));
+    for (const key of [...collapsedModels]) if (!modelKeys.has(key)) collapsedModels.delete(key);
+    host.replaceChildren(...draft.providers.map(providerNode));
+  }
+  function renderProviderWarnings() {
+    const node = $('settings-provider-warnings'); if (!node) return;
+    const labels = {
+      provider_settings_file_invalid: '服务商设置文件损坏或不合法，已回退启动配置；下次保存会覆盖，原文件未被删除。',
+      provider_settings_file_insecure: '服务商设置文件权限/链接不安全，已忽略；请检查 0600 权限和符号链接。',
+      provider_settings_file_oversized: '服务商设置文件超过 1 MiB，已忽略。',
+      provider_settings_file_unreadable: '服务商设置文件无法读取，已回退启动配置。',
+      provider_key_cleanup_pending: '密钥文件清理尚未完成，当前配置已生效。检查目录权限后再次保存或重置可重试清理。',
+    };
+    const list = Array.isArray(providerWarnings) ? providerWarnings : [];
+    node.hidden = list.length === 0;
+    node.replaceChildren();
+    for (const code of list.slice(0, 20)) node.append(el(doc, 'p', '', labels[code] ?? String(code)));
+  }
+  function renderAll() { renderProviders(); renderDefaults(); renderSource(); renderProviderWarnings(); renderDirty(); syncButtons(); }
+  function uniqueId(base, used) {
+    if (!used.has(base)) return base;
+    let index = 2; while (used.has(base + '-' + index)) index++;
+    return base + '-' + index;
+  }
+  function addProvider() {
+    if (busy || !draft) return;
+    if (!plain(providerDefaults?.provider) || !plain(providerDefaults?.model)) {
+      status('settings-status', 'Core 未提供默认模板；禁止新建 服务商，请升级 Core 或重新读取。', 'is-error');
+      return;
+    }
+    const providerId = uniqueId('provider-1', new Set(draft.providers.map(provider => provider.id)));
+    const modelId = uniqueId('model-1', new Set(draft.providers.flatMap(provider => provider.models.map(model => model.id))));
+    const provider = emptyProviderDraft(providerDefaults.provider, providerDefaults.model, providerId, modelId, nextKey('p'), nextKey('m'));
+    newProviderKeys.set(provider.key, {defaultBefore: draft.default ? {...draft.default} : null});
+    collapsedProviders.delete(provider.key);
+    for (const model of provider.models) collapsedModels.delete(model.key);
+    draft.providers.push(provider);
+    if (!draft.default) draft.default = {provider_id: provider.id, model_id: provider.models[0].id};
+    markDirty(); renderProviders(); renderDefaults(); syncButtons();
+    const input = $('settings-provider-' + provider.key + '-id');
+    input?.focus?.(); input?.select?.();
+  }
+  function addModel(providerKey) {
+    if (busy || !draft) return;
+    if (!plain(providerDefaults?.model)) {
+      status('settings-status', 'Core 未提供默认模型模板；禁止新增模型，请升级 Core 或重新读取。', 'is-error');
+      return;
+    }
+    const provider = draft.providers.find(item => item.key === providerKey);
+    if (!provider) return;
+    const modelId = uniqueId('model-1', new Set(provider.models.map(model => model.id)));
+    const model = emptyModelDraft(providerDefaults.model, modelId, nextKey('m'));
+    provider.models.push(model);
+    collapsedModels.delete(model.key);
+    markDirty(); renderProviders(); renderDefaults(); syncButtons();
+    const input = $('settings-model-' + model.key + '-id');
+    input?.focus?.(); input?.select?.();
+  }
+  function deleteProvider(providerKey) {
+    if (busy || !draft) return;
+    if (discovery && discovery.providerKey === providerKey) closeDiscovery({silent: true});
+    const index = draft.providers.findIndex(provider => provider.key === providerKey);
+    if (index < 0) return;
+    const [removed] = draft.providers.splice(index, 1);
+    newProviderKeys.delete(providerKey); pendingKeys.delete(providerKey); clearCredentialKeys.delete(providerKey); collapsedProviders.delete(providerKey);
+    if (draft.default?.provider_id === removed.id) draft.default = null;
+    markDirty(); renderProviders(); renderDefaults(); syncButtons();
+  }
+  function deleteModel(providerKey, modelKey) {
+    if (busy || !draft) return;
+    const provider = draft.providers.find(item => item.key === providerKey);
+    const index = provider?.models.findIndex(model => model.key === modelKey) ?? -1;
+    if (!provider || index < 0) return;
+    const [removed] = provider.models.splice(index, 1);
+    if (draft.default?.provider_id === provider.id && draft.default?.model_id === removed.id) draft.default = null;
+    markDirty(); renderProviders(); renderDefaults(); syncButtons();
+  }
+  function defaultProviderChanged() {
+    if (busy || !draft) return;
+    const providerId = $('settings-default-provider')?.value ?? '';
+    if (!providerId) draft.default = null;
+    else {
+      const provider = draft.providers.find(item => item.id === providerId);
+      const model = provider?.models.find(item => item.enabled) ?? provider?.models[0];
+      draft.default = provider && model ? {provider_id: providerId, model_id: model.id} : null;
+    }
+    markDirty(); renderDefaults();
+  }
+  function defaultModelChanged() {
+    if (busy || !draft) return;
+    const providerId = $('settings-default-provider')?.value ?? '';
+    const modelId = $('settings-default-model')?.value ?? '';
+    draft.default = providerId && modelId ? {provider_id: providerId, model_id: modelId} : null;
+    markDirty();
+  }
+  function editableFrom(result, method) {
+    if (!plain(result)) throw new Error(method + ' 响应必须是 JSON 对象');
+    // Legacy Core may omit the revision, but a failed or incomplete refresh
+    // must not replace a previously reviewed CAS snapshot with an unguarded one.
+    if (result.revision == null
+        ? providerRevision !== null || result.search_policy_review !== undefined
+        : typeof result.revision !== 'string' || !result.revision.trim()) {
+      throw new Error(method + ' 返回的 revision 不合法');
+    }
+    const catalog = result.catalog;
+    if (!plain(catalog) || !plain(catalog.providers)) throw new Error(method + ' 返回的 catalog 不合法');
+    if (catalog.default !== null && catalog.default !== undefined && !plain(catalog.default)) {
+      throw new Error(method + ' 返回的 default 不合法');
+    }
+    return catalog;
+  }
+  function applySanitized(catalog) {
+    if (!plain(catalog) || !plain(catalog.providers)) throw new Error('provider.catalog 响应不合法');
+    state.catalog = catalog;
+    refreshCatalog(catalog);
+    if (harness.isLoaded()) harness.render();
+  }
+  function applyProviderDiagnostics(result) {
+    // Always replace, never keep a previous Core's templates/limits. A Core
+    // restart or version rollback can remove the fields without a clear().
+    providerDefaults = plain(result?.defaults) ? result.defaults : null;
+    providerLimits = plain(result?.limits) ? result.limits : null;
+    adapterCapabilities = plain(result?.adapter_capabilities) ? result.adapter_capabilities : null;
+    if (plain(result?.credential_state)) credentialStates = result.credential_state;
+    if (result?.credentials_supported === true) credentialsSupported = true;
+    else if (result?.credentials_supported === false) credentialsSupported = false;
+    if (Array.isArray(result?.warnings)) {
+      providerWarnings = result.warnings.filter(code => typeof code === 'string');
+    }
+  }
+  function collapsedModelIdentities() {
+    const ids = new Set();
+    for (const provider of draft?.providers ?? []) {
+      for (const model of provider.models ?? []) {
+        if (collapsedModels.has(model.key)) ids.add(provider.id + '\u0000' + model.id);
+      }
+    }
+    return ids;
+  }
+  function applyEditableCatalog(catalog, {preserveExpansion = false, searchPolicyReview} = {}) {
+    const expanded = preserveExpansion
+      ? new Set((draft?.providers ?? []).filter(provider => !collapsedProviders.has(provider.key)).map(provider => provider.id))
+      : null;
+    // Model keys are regenerated on every read, so the collapsed state has to
+    // travel by the stable provider/model ids instead of the draft key.
+    const collapsedModelsBefore = preserveExpansion ? collapsedModelIdentities() : null;
+    draft = fromEditableCatalog(catalog, providerDefaults ?? {});
+    savedSearchReview = null;
+    searchPolicySupported = searchPolicyReview !== undefined;
+    const review = searchPolicyReview;
+    if (plain(review) && Object.keys(review).length === 5 && typeof review.provider_id === 'string'
+        && typeof review.profile === 'string' && typeof review.endpoint === 'string'
+        && typeof review.binding_sha256 === 'string' && /^[0-9a-f]{64}$/.test(review.binding_sha256)) {
+      const saved = draft.providers.find(provider => provider.id === review.provider_id
+        && provider.profile === review.profile && provider.enabled && provider.web_search);
+      const transportIdentity = reviewedTransportIdentity(review.transport);
+      if (saved && transportIdentity !== null && transportIdentity === searchTransportIdentity(saved.headersText, saved.proxyText)) {
+        savedSearchReview = {...review, transportIdentity, key: saved.key, baseUrl: saved.base_url};
+      }
+    }
+    loaded = true;
+    if (expanded) {
+      collapsedProviders.clear();
+      for (const provider of draft.providers) {
+        if (!expanded.has(provider.id)) collapsedProviders.add(provider.key);
+      }
+    }
+    if (collapsedModelsBefore) {
+      collapsedModels.clear();
+      for (const provider of draft.providers) {
+        for (const model of provider.models) {
+          if (collapsedModelsBefore.has(provider.id + '\u0000' + model.id)) collapsedModels.add(model.key);
+        }
+      }
+    }
+    savedProviderTargets = new Map();
+    for (const [id, value] of Object.entries(catalog.providers ?? {})) {
+      if (plain(value)) savedProviderTargets.set(id, {profile: textOf(value.profile), base_url: textOf(value.base_url)});
+    }
+  }
+  async function loadProvider() {
+    if (!ensureSupported() || busy) return;
+    if (discovery) closeDiscovery({silent: true});
+    busy = 'load'; syncButtons(); status('settings-status', '正在读取服务商设置… 不会自动重试');
+    const request = providerRequest();
+    try {
+      const result = await callGlobalOrScoped('provider.settings.get', {});
+      if (!current(request)) return;
+      const catalog = editableFrom(result, 'provider.settings.get');
+      applyProviderDiagnostics(result);
+      applyEditableCatalog(catalog, {searchPolicyReview: result.search_policy_review});
+      pendingKeys.clear(); clearCredentialKeys.clear(); newProviderKeys.clear();
+      collapseAllProviders();
+      providerRevision = result.revision ?? null;
+      source = typeof result.source === 'string' ? result.source : null;
+      sourceFile = typeof result.settings_file === 'string' ? result.settings_file : null;
+      setBaseline(); dirty = false; providerRefreshRequired = false; renderAll();
+      status('settings-status', '已读取服务商设置；密钥不回显。', 'is-ok');
+    } catch (error) {
+      if (current(request)) onError(error, 'settings-status');
+    } finally {
+      if (current(request)) { busy = null; syncButtons(); }
+    }
+  }
+  async function saveProvider() {
+    if (!ensureSupported() || busy) return;
+    if (discovery) closeDiscovery({silent: true});
+    if (providerRefreshRequired) { status('settings-status', '服务商保存结果或目录尚未确认；请先“重新读取”再写入。', 'is-error'); return; }
+    if (!loaded || !draft) { status('settings-status', '请先读取服务商设置再保存。', 'is-error'); return; }
+    const errors = validateDraft(draft, providerLimits, adapterCapabilities);
+    if (errors.length) {
+      status('settings-status', '本地校验未通过：' + errors.slice(0, 8).join('；') + (errors.length > 8 ? '；……' : ''), 'is-error');
+      return;
+    }
+    let catalog;
+    try { catalog = toEditableCatalog(draft); }
+    catch (error) { onError(error, 'settings-status'); return; }
+    const params = {catalog};
+    if (providerRevision !== null) params.expected_revision = providerRevision;
+    const credentialProviderIds = new Set(), clearProviderIds = new Set();
+    if (credentialsAvailable()) {
+      const credentials = {};
+      const clearCredentials = [];
+      for (const provider of draft.providers) {
+        const secret = pendingKeys.get(provider.key);
+        if (typeof secret === 'string' && secret !== '') {
+          const length = bytes(secret);
+          if (!secret.trim() || length > 8192 || /[\u0000-\u001f\u007f]/.test(secret)) {
+            status('settings-status', 'API 密钥 本地校验未通过：必须非空、trim 后非空、长度不超过 8192 字节且不能包含控制字符（未发送）。', 'is-error');
+            return;
+          }
+          credentials[provider.id] = secret;
+          credentialProviderIds.add(provider.id);
+        }
+        if (clearCredentialKeys.has(provider.key)) { clearCredentials.push(provider.id); clearProviderIds.add(provider.id); }
+      }
+      if (Object.keys(credentials).length) params.credentials = credentials;
+      if (clearCredentials.length) params.clear_credentials = clearCredentials;
+    }
+    busy = 'save'; syncButtons();
+    status('settings-status', credentialsAvailable()
+      ? '正在保存… 不会自动重试；API 密钥仅发送给服务端，不会在页面回显。'
+      : '正在保存… 不会自动重试；当前 Core 不支持直填 API 密钥，未发送任何密钥字段。');
+    const request = providerRequest();
+    try {
+      const result = await callGlobalOrScoped('provider.settings.save', params);
+      if (!current(request)) return;
+      if (!plain(result) || !plain(result.catalog?.providers)) throw new Error('provider.settings.save 响应缺少 catalog');
+      forgetSecrets(); newProviderKeys.clear();
+      providerRefreshRequired = true;
+      applyProviderDiagnostics(result);
+      renderProviderWarnings();
+      applySanitized(result.catalog);
+      source = typeof result.source === 'string' ? result.source : 'settings';
+      // Receipt accepted: the one-time secret is gone and the read-back gate is
+      // closed, so say "committed, re-reading" instead of "saving", and drop the
+      // now-stale pending write/clear claims from the credential summaries.
+      renderDirty(); syncButtons();
+      showCredentialReadBackWait(new Set([...credentialProviderIds, ...clearProviderIds]));
+      status('settings-status', PROVIDER_READBACK_PENDING, 'is-ok');
+      let fresh = null;
+      try { fresh = await callGlobalOrScoped('provider.settings.get', {}); }
+      catch (error) { if (error?.status === 401) throw error; }
+      if (!current(request)) return;
+      if (fresh) {
+        try {
+          const body = doc?.querySelector?.('.settings-body');
+          const scrollTop = body?.scrollTop ?? 0;
+          const freshCatalog = editableFrom(fresh, 'provider.settings.get');
+          applyProviderDiagnostics(fresh);
+          applyEditableCatalog(freshCatalog, {preserveExpansion: true, searchPolicyReview: fresh.search_policy_review});
+          providerRevision = fresh.revision ?? null;
+          source = typeof fresh.source === 'string' ? fresh.source : source;
+          sourceFile = typeof fresh.settings_file === 'string' ? fresh.settings_file : null;
+          setBaseline(); dirty = false; providerRefreshRequired = false; renderAll();
+          if (body) body.scrollTop = scrollTop;
+          status('settings-status', '已保存服务商设置；已重新读取服务端目录，密码框已清空。', 'is-ok');
+        } catch { fresh = null; }
+      }
+      if (!fresh) {
+        const affected = new Set([...credentialProviderIds, ...clearProviderIds]);
+        if (draft) {
+          for (const provider of draft.providers) {
+            if (affected.has(provider.id)) { provider.api_key_env = ''; provider.api_key_file = ''; }
+          }
+        }
+        savedProviderTargets = new Map();
+        savedSearchReview = null;
+        providerRefreshRequired = true; setBaseline(); dirty = false;
+        renderProviders(); renderDefaults(); renderSource(); renderDirty(); syncButtons();
+        status('settings-status', '已保存但回读失败，请重新读取；服务端保存已成功，密码框已清空。', 'is-error');
+      }
+    } catch (error) {
+      if (current(request)) {
+        if (providerWriteMayBeUncertain(error)) requireProviderRefresh();
+        if (error?.status === 401) onError({status: 401, message: '登录已失效，请重新登录'}, 'settings-status');
+        else status('settings-status', providerSaveError(error), 'is-error');
+      }
+    } finally {
+      if (current(request)) { busy = null; syncButtons(); }
+    }
+  }
+  async function resetProvider() {
+    if (!ensureSupported() || busy) return;
+    if (!loaded || providerRefreshRequired) { status('settings-status', '请先“重新读取”再恢复配置。', 'is-error'); return; }
+    if (typeof globalThis.confirm === 'function'
+        && !globalThis.confirm('恢复服务端启动配置？当前界面草稿会被替换，本地保存的服务商设置文件会被移除。')) return;
+    if (discovery) closeDiscovery({silent: true});
+    busy = 'reset'; syncButtons(); status('settings-status', '正在恢复服务端配置… 不会自动重试');
+    const request = providerRequest();
+    let resetApplied = false;
+    const params = {};
+    if (providerRevision !== null) params.expected_revision = providerRevision;
+    try {
+      const result = await callGlobalOrScoped('provider.settings.reset', params);
+      if (!current(request)) return;
+      if (!plain(result) || !plain(result.catalog?.providers)) throw new Error('provider.settings.reset 响应缺少 catalog');
+      resetApplied = true;
+      providerRefreshRequired = true;
+      forgetSecrets(); newProviderKeys.clear();
+      applyProviderDiagnostics(result);
+      renderProviderWarnings();
+      applySanitized(result.catalog);
+      source = typeof result.source === 'string' ? result.source : 'config';
+      renderDirty(); syncButtons();
+      showCredentialReadBackWait();
+      status('settings-status', PROVIDER_READBACK_PENDING, 'is-ok');
+      const fresh = await callGlobalOrScoped('provider.settings.get', {});
+      if (!current(request)) return;
+      const catalog = editableFrom(fresh, 'provider.settings.get');
+      applyProviderDiagnostics(fresh);
+      applyEditableCatalog(catalog, {searchPolicyReview: fresh.search_policy_review});
+      collapseAllProviders();
+      providerRevision = fresh.revision ?? null;
+      source = typeof fresh.source === 'string' ? fresh.source : source;
+      sourceFile = typeof fresh.settings_file === 'string' ? fresh.settings_file : null;
+      setBaseline(); dirty = false; providerRefreshRequired = false; renderAll();
+      status('settings-status', '已恢复服务端启动配置；模型选择器已刷新。', 'is-ok');
+    } catch (error) {
+      if (current(request)) {
+        if (resetApplied) {
+          draft = null; loaded = false; dirty = false; sourceFile = null; savedProviderTargets = new Map();
+          renderProviders(); renderDefaults(); renderSource();
+        }
+        if (resetApplied || providerWriteMayBeUncertain(error)) requireProviderRefresh();
+        if (error?.status === 401) onError({status: 401, message: '登录已失效，请重新登录'}, 'settings-status');
+        else if (resetApplied) status('settings-status', '已恢复服务端启动配置，但回读失败；请点击“重新读取”。', 'is-error');
+        else if (isRevisionConflict(error)) status('settings-status', '设置已在其他窗口更新，请重新读取后再恢复；本地服务商草稿保留。', 'is-error');
+        else if (providerRefreshRequired) status('settings-status', '无法确认是否已恢复服务商启动配置；请先“重新读取”核对，不会自动重试。', 'is-error');
+        else status('settings-status', '服务端拒绝恢复服务商启动配置；本地草稿保留，不会自动重试。', 'is-error');
+      }
+    } finally {
+      if (current(request)) { busy = null; syncButtons(); }
+    }
+  }
+  function scrollSettingsTop() {
+    const body = doc?.querySelector?.('.settings-body');
+    if (body) body.scrollTop = 0;
+  }
+  function collapseFeedback() {
+    if (activeTab === 'kb') status('settings-kb-status', '已收起本页详情。', 'is-ok');
+    else if (activeTab === 'ingress' && !ingressAvailable()) status('settings-plugin-status-note', '已收起本页详情。', 'is-ok');
+    else status('settings-status', '已收起本页详情。', 'is-ok');
+  }
+  function collapseAll({quiet = false} = {}) {
+    collapseAllProviders();
+    harness.collapseDetails();
+    for (const details of doc?.querySelectorAll?.('#settings-dialog details') ?? []) details.open = false;
+    kbTabs.sync();
+    if (draft) renderProviders();
+    renderDirty(); syncButtons(); scrollSettingsTop();
+    if (!quiet) collapseFeedback();
+  }
+  function hasWorkspaceDirty() { return !!(loaded && dirty) || harness.isDirty() || ingress.isDirty(); }
+  function hasDirty() { return hasWorkspaceDirty() || globalSettings.hasDirty(); }
+  function settingsBusy() { return busy !== null || harness.isBusy() || ingress.isBusy() || workspaceLifecycle.isBusy(); }
+  function discardChanges() {
+    if (settingsBusy()) {
+      status('settings-status', '操作仍在进行中，请等待结果后再放弃草稿。');
+      return false;
+    }
+    if (!hasWorkspaceDirty()) return false;
+    if (typeof globalThis.confirm === 'function' && !globalThis.confirm('放弃未保存的设置修改并关闭？通用设置草稿和已保存的设置会保留。')) return false;
+    clear({preserveWork: true});
+    return true;
+  }
+  let returnFocus = 'app-menu-btn';
+  function close(force = false) {
+    const dialog = $('settings-dialog'); if (!dialog) return true;
+    if (discovery) closeDiscovery({silent: true});
+    if (dialog.open === true && typeof dialog.close === 'function') dialog.close();
+    else { dialog.hidden = true; dialog.removeAttribute?.('open'); }
+    harness.lockRuntime();
+    pendingKeys.clear();
+    // Preserve the ordinary draft/layout without retaining secrets in hidden DOM.
+    for (const provider of draft?.providers ?? []) {
+      const input = $('settings-provider-' + provider.key + '-api-key');
+      if (input) input.value = '';
+      const summary = $('settings-provider-' + provider.key + '-credential-summary');
+      if (summary) summary.textContent = credentialSummary(provider);
+    }
+    recomputeDirty();
+    $('settings-btn')?.setAttribute('aria-expanded', 'false');
+    if (state.authenticated && !isOpen()) $(returnFocus)?.focus?.();
+    return true;
+  }
+  function ensureAnySupported() {
+    if (!state.authenticated) { status('settings-status', '请先登录后再打开设置。', 'is-error'); return false; }
+    if (availableTabs().length === 0) {
+      status('settings-status', '服务端未声明任何可用的设置或资料库能力，设置页不可用。', 'is-error');
+      return false;
+    }
+    return true;
+  }
+  function availableTabs() {
+    const tabs = [];
+    if (globalSettings.available()) tabs.push('global');
+    if (supported()) tabs.push('provider');
+    if (ingressAvailable() || pluginStatusAvailable()) tabs.push('ingress');
+    if (harnessAvailable()) tabs.push('runtime', 'prompts', 'tools');
+    if (archiveAvailable()) tabs.push('archive');
+    if (kbAvailable()) tabs.push('kb');
+    if (harnessAvailable()) tabs.push('system');
+    return tabs;
+  }
+  const TAB_IDS = {global: 'settings-tab-global', provider: 'settings-tab-provider', ingress: 'settings-tab-ingress', runtime: 'settings-tab-runtime',
+    prompts: 'settings-tab-prompts', tools: 'settings-tab-tools', system: 'settings-tab-system',
+    archive: 'settings-tab-archive', kb: 'settings-tab-kb'};
+  const PANEL_IDS = {global: 'settings-panel-global', provider: 'settings-panel-provider', ingress: 'settings-panel-ingress', runtime: 'settings-panel-runtime',
+    prompts: 'settings-panel-prompts', tools: 'settings-panel-tools', system: 'settings-panel-system',
+    archive: 'settings-panel-archive', kb: 'settings-panel-kb'};
+  const TAB_TITLES = {global: '通用设置', provider: '服务商与模型', ingress: '接入插件', runtime: '运行参数',
+    prompts: '提示词', tools: '工具', system: '系统', archive: '已归档工作区', kb: '资料库'};
+  function renderTabs() {
+    const tabs = availableTabs();
+    if (!tabs.includes(activeTab)) activeTab = tabs.includes('provider') ? 'provider' : tabs[0] ?? 'provider';
+    if (activeTab !== 'runtime') harness.lockRuntime();
+    const entry = $('settings-btn');
+    if (entry) { entry.hidden = !tabs.length; entry.disabled = !tabs.length; }
+    const hostGroup = $('settings-nav-host');
+    if (hostGroup) hostGroup.hidden = !tabs.includes('global');
+    const locked = tabs.includes('global') && needsWorkspace();
+    const nav = $('settings-tabs'); if (nav) nav.hidden = !locked && tabs.length <= 1;
+    const workspaceNote = $('settings-no-workspace');
+    if (workspaceNote) {
+      workspaceNote.hidden = !locked;
+      if (locked) {
+        const otherTabs = Object.keys(TAB_IDS).filter(tab => tab !== 'global' && tab !== 'archive');
+        const disabledTabs = otherTabs.filter(tab => !tabs.includes(tab));
+        const enabledOtherTabs = otherTabs.filter(tab => tabs.includes(tab));
+        workspaceNote.textContent = disabledTabs.length === 1 && disabledTabs[0] === 'kb'
+          ? '除「资料库」需在打开工作区后管理外，其余设置均为全局配置，无需打开工作区即可修改。'
+          : enabledOtherTabs.length > 0
+            ? '尚未选择工作区。当前可用的全局设置可直接修改；其余灰显页面需要先打开工作区。'
+            : '尚未选择工作区。可以修改通用设置；服务商、运行参数等工作区设置需要先打开工作区。';
+      }
+    }
+    for (const [tab, buttonId] of Object.entries(TAB_IDS)) {
+      const button = $(buttonId);
+      if (button) {
+        const available = tabs.includes(tab);
+        button.hidden = !available && !(locked && tab !== 'global' && tab !== 'archive');
+        button.disabled = !available;
+        button.setAttribute('aria-selected', String(available && tab === activeTab));
+        button.tabIndex = available && tab === activeTab ? 0 : -1;
+        button.classList?.toggle?.('is-active', available && tab === activeTab);
+      }
+      const panel = $(PANEL_IDS[tab]);
+      if (panel) panel.hidden = !(tabs.includes(tab) && tab === activeTab);
+    }
+    const title = $('settings-title');
+    if (title) title.textContent = '设置中心 · ' + (TAB_TITLES[activeTab] ?? '设置');
+    const sourceNode = $('settings-source');
+    if (sourceNode) sourceNode.hidden = activeTab !== 'provider';
+    const collapse = $('settings-collapse-all');
+    if (collapse) collapse.hidden = activeTab === 'global';
+    kbTabs.sync();
+    updateDirtyLine(); syncButtons();
+  }
+  function revealActiveTab(tab) {
+    scrollTabIntoStrip($('settings-tabs'), $('settings-tab-' + tab));
+  }
+  function onGrantRevoked(payload) { return kb.noteGrantRevoked(payload); }
+  function reconcileGrants() { return kb.reconcileGrants(); }
+  function openWorkspaceMerge(expected) {
+    const current = state.workspaceLifecycle;
+    if (!kbAvailable() || !state.capabilities.has(KB_MERGE) || !workspaceLifecycle.isLoaded()
+        || workspaceLifecycle.isBusy() || !current || current.lifecycle !== 'active'
+        || current.workspace_id !== expected?.workspace_id || current.revision !== expected.revision) return false;
+    const epoch=state.epoch,connection=state.connectionEpoch;
+    const valid=()=>state.authenticated&&state.epoch===epoch&&state.connectionEpoch===connection
+      &&activeTab==='kb'&&state.workspaceLifecycle?.workspace_id===expected.workspace_id
+      &&state.workspaceLifecycle?.revision===expected.revision&&state.workspaceLifecycle?.lifecycle==='active';
+    // Unlike normal tab activation, navigation alone must preserve an existing
+    // editor or merge draft and must not refresh a previously selected global KB.
+    if(!openSettingsShell('workspace-lifecycle-merge'))return false;
+    hasOpened=true;activeTab='kb';renderTabs();revealActiveTab('kb');renderDirty();scrollSettingsTop();
+    if(kb.scope()!=='workspace') {
+      status('settings-kb-status','当前显示全局资料库。切换到工作区后可查看合并选项；已有填写内容保留，归档仍须另行确认。');
+      $('settings-kb-scope')?.focus?.();return true;
+    }
+    const show=()=>{
+      if(!valid()||kb.scope()!=='workspace'||!state.capabilities.has(KB_MERGE))return;
+      kbTabs.select('settings-kb-merge-details',{focus:true});
+      status('settings-kb-status','可选择当前工作区的资料进行预览和审核。已有合并选择保留；也可返回工作区直接归档。');
+    };
+    if(!kb.isLoaded()&&!kb.isBusy())void kb.load().then(ok=>{if(ok)show();});
+    else show();
+    return true;
+  }
+  function activateTab(tab) {
+    revealActiveTab(tab);
+    if (tab === 'global') {
+      return globalSettings.activate();
+    } else if (tab === 'provider') {
+      if ((!loaded || providerRefreshRequired) && busy === null) void loadProvider();
+    } else if (tab === 'ingress') {
+      ingress.render();
+      if (ingressAvailable() && !ingress.isLoaded() && !ingress.isBusy()) void ingress.load();
+      pluginStatus.render();
+      if (pluginStatusAvailable()) {
+        if (!pluginStatus.isLoaded() && !pluginStatus.isBusy()) void pluginStatus.load();
+      } else {
+        status('settings-plugin-status-note', state.workbench
+          ? '工作台模式下仅管理全局插件启动配置；实时插件状态与热重启仅在独立 Core 模式提供。'
+          : '当前 Core 未提供实时插件状态能力。');
+      }
+    } else if (tab === 'archive') {
+      void archive.load();
+    } else if (tab === 'kb') {
+      kb.syncSession(true);
+      kb.render();
+      if (!kb.isLoaded() && !kb.isBusy()) void kb.load();
+    } else {
+      harness.render();
+      if (!harness.isLoaded() && !harness.isBusy()) void harness.load();
+      if (tab === 'tools' && executorDiscoverySupported(state)) void harness.refreshDetectedExecutors();
+    }
+  }
+  function selectTab(tab) {
+    if (tab === activeTab || !availableTabs().includes(tab)) return;
+    activeTab = tab;
+    status('settings-status', '');
+    renderTabs();
+    const pending = activateTab(tab);
+    renderDirty();
+    scrollSettingsTop();
+    return pending;
+  }
+  function openSettingsShell(from){
+    const dialog=$('settings-dialog');if(!dialog)return false;
+    returnFocus=from;
+    // A second close during logout may set hidden on an already closed native
+    // dialog. showModal changes open, but does not remove that hidden state.
+    dialog.hidden = false;
+    if (dialog.open !== true) {
+      harness.lockRuntime();
+      if (typeof dialog.showModal === 'function') { try { dialog.showModal(); } catch { /* fallback below */ } }
+      if (dialog.open !== true) { dialog.hidden = false; dialog.setAttribute('open', ''); }
+    }
+    $('settings-btn')?.setAttribute('aria-expanded', 'true');
+    return true;
+  }
+  function open(tab, {focus, from = 'app-menu-btn'} = {}) {
+    if (!ensureAnySupported() || (tab && !availableTabs().includes(tab)) || !openSettingsShell(from)) return;
+    if (tab) activeTab = tab;
+    else if (!hasOpened && supported()) activeTab = 'provider';
+    hasOpened = true;
+    if (activeTab === 'provider') renderProviders();
+    renderTabs();
+    const pending = activateTab(activeTab);
+    renderDirty();
+    if (tab) scrollSettingsTop();
+    $(focus ?? 'settings-close')?.focus?.();
+    return pending;
+  }
+  function clear({preserveWork = false} = {}) {
+    requestSequence++; busy = null; draft = null; loaded = false; dirty = false; providerRevision = null;
+    source = null; sourceFile = null; activeTab = 'provider'; hasOpened = false; baseline = null; credentialsSupported = false; providerRefreshRequired = false;
+    pendingKeys.clear(); clearCredentialKeys.clear(); newProviderKeys.clear(); collapsedProviders.clear(); collapsedModels.clear();
+    providerDefaults = null; providerLimits = null; adapterCapabilities = null;
+    savedProviderTargets = new Map(); savedSearchReview = null; searchPolicySupported = false; lastDiscoveryCapability = null; lastConnectionEpoch = null; lastSystemSignature = null;
+    if (discovery) closeDiscovery({silent: true});
+    harness.clear(); ingress.clear();
+    if (!preserveWork) { workspaceLifecycle.clear(); archive.clear(); }
+    if (!preserveWork) { kb.clear(); pluginStatus.clear(); globalSettings.clear(); }
+    close(true);
+    $('settings-providers')?.replaceChildren();
+    status('settings-status', '');
+    renderDefaults(); renderSource(); renderTabs(); renderDirty();
+  }
+  function sync() {
+    workspaceLifecycle.sync(); archive.sync(); globalSettings.sync();
+    const discoveryCapability = modelDiscoverySupported(state);
+    let discoveryCapabilityChanged = false;
+    if (lastDiscoveryCapability !== null && lastDiscoveryCapability !== discoveryCapability) {
+      discoveryCapabilityChanged = true;
+      if (!discoveryCapability) {
+        const hadDiscovery = !!discovery;
+        closeDiscovery({silent: true});
+        if (hadDiscovery) status('settings-status', '服务端不再声明 provider.models.discover；发现功能已禁用，服务商设置仍可保存。', 'is-ok');
+      }
+    }
+    lastDiscoveryCapability = discoveryCapability;
+    const connectionEpoch = providerEpoch();
+    if (lastConnectionEpoch !== null && lastConnectionEpoch !== connectionEpoch) {
+      harness.lockRuntime();
+      requestSequence++; busy = null;
+      adapterCapabilities = null;
+      // An in-flight save/reset may have committed on the previous connection.
+      // Keep the draft, but require a fresh revision before another write.
+      savedSearchReview = null;
+      providerRefreshRequired = loaded;
+      if (draft) renderProviders();
+      invalidatePendingDiscovery('连接已重建；等待中的模型发现结果已忽略，请重新显式开始。不会自动重试。');
+    }
+    lastConnectionEpoch = connectionEpoch;
+    const providerAvailable = supported();
+    const kbCaps = kbAvailable();
+    const pluginCaps = pluginStatusAvailable();
+    const available = availableTabs().length > 0;
+    if (!available) {
+      if (isOpen()) close(true);
+      // Capabilities can disappear after a Core restart/upgrade. Invalidate any
+      // in-flight provider get as well as clearing the current generation.
+      requestSequence++; busy = null; lastSystemSignature = null;
+      harness.clear(); ingress.clear(); kb.clear(); pluginStatus.clear();
+      draft = null; loaded = false; dirty = false; source = null; sourceFile = null;
+      providerRevision = null; credentialStates = {}; providerWarnings = []; credentialsSupported = false; baseline = null; providerRefreshRequired = false;
+      pendingKeys.clear(); clearCredentialKeys.clear(); newProviderKeys.clear(); collapsedProviders.clear();
+      providerDefaults = null; providerLimits = null; adapterCapabilities = null; savedProviderTargets = new Map();
+      if (discovery) closeDiscovery({silent: true});
+      activeTab = 'provider';
+      renderTabs();
+      return;
+    }
+    if (!providerAvailable) {
+      // Provider capabilities can disappear alone after a Core restart/rollback
+      // while harness/ingress remain available. Provider defaults/limits and the
+      // draft belong to that Core generation and must not survive it; an
+      // in-flight get must not repopulate them when it resolves later.
+      requestSequence++; busy = null;
+      draft = null; loaded = false; dirty = false; source = null; sourceFile = null;
+      providerRevision = null; credentialStates = {}; providerWarnings = []; credentialsSupported = false;
+      baseline = null; providerRefreshRequired = false; providerDefaults = null; providerLimits = null; adapterCapabilities = null;
+      pendingKeys.clear(); clearCredentialKeys.clear(); newProviderKeys.clear(); collapsedProviders.clear();
+      savedProviderTargets = new Map();
+      if (discovery) closeDiscovery({silent: true});
+      $('settings-providers')?.replaceChildren();
+      syncButtons();
+    }
+    if (!kbCaps) kb.clear();
+    if (!pluginCaps) pluginStatus.clear();
+    if (discoveryCapabilityChanged && draft) renderProviders();
+    if (harness.isLoaded()) {
+      const nextSystemSignature = systemRenderSignature();
+      if (nextSystemSignature !== lastSystemSignature) {
+        lastSystemSignature = nextSystemSignature;
+        harness.renderSystem?.();
+        harness.renderSkillDiagnostics?.();
+      }
+    } else {
+      lastSystemSignature = null;
+    }
+    renderTabs();
+    kb.syncSession(activeTab === 'kb');
+  }
+  async function load() {
+    if (!availableTabs().includes(activeTab)) return false;
+    if (activeTab === 'global') return globalSettings.load();
+    if (activeTab === 'provider') return loadProvider();
+    if (activeTab === 'ingress') return ingress.load();
+    if (activeTab === 'archive') return archive.load();
+    if (activeTab === 'kb') return kb.load();
+    return harness.load();
+  }
+  async function save() {
+    if (!availableTabs().includes(activeTab)) return false;
+    if (activeTab === 'global') return globalSettings.save();
+    if (activeTab === 'provider') return saveProvider();
+    if (activeTab === 'ingress') return ingress.save();
+    if (activeTab === 'archive') return false;
+    if (activeTab === 'kb' || !canWriteHarnessTab()) return false;
+    return harness.save();
+  }
+  async function reset() {
+    if (!availableTabs().includes(activeTab) || activeTab === 'global') return false;
+    if (activeTab === 'provider') return resetProvider();
+    if (activeTab === 'ingress') return ingress.reset();
+    if (activeTab === 'archive') return false;
+    if (activeTab === 'kb' || !canResetHarnessTab()) return false;
+    return harness.reset();
+  }
+  const runtimeToggle = $('settings-runtime-edit-toggle');
+  if (runtimeToggle) runtimeToggle.onclick = () => {
+    if (isOpen() && activeTab === 'runtime' && harnessAvailable()) harness.toggleRuntimeEditing();
+  };
+  const openGlobalReminders = $('settings-open-global-reminders');
+  if (openGlobalReminders) openGlobalReminders.onclick = () => {
+    if (!isOpen() || activeTab !== 'runtime' || !globalSettings.available()) return;
+    const pending = selectTab('global');
+    $('settings-tab-global')?.focus?.();
+    return pending;
+  };
+  const dialog = $('settings-dialog');
+  // WDA-005: the editor keeps its own returnFocus policy (the menu button on a
+  // closed menu), so only the Tab/Shift+Tab boundary is shared.
+  bindDialogFocusTrap(dialog, {document: doc});
+  if (dialog?.addEventListener) {
+    dialog.addEventListener('cancel', event => {
+      event.preventDefault();
+      // Backdrop/border clicks are never close commands for this complex editor.
+      // Escape must not close the parent while discovery or a save is active.
+      if (discovery || settingsBusy()) return;
+      close();
+    });
+    dialog.addEventListener('close', () => {
+      if (isOpen()) return;
+      harness.lockRuntime();
+      $('settings-btn')?.setAttribute('aria-expanded', 'false');
+      if (state.authenticated) $(returnFocus)?.focus?.();
+    });
+  }
+  const discoveryDialog = $('settings-discovery-dialog');
+  bindDialogFocusTrap(discoveryDialog, {document: doc, restoreFocus: true});
+  if (discoveryDialog?.addEventListener) {
+    // Discovery closes only through its explicit controls or Escape; a backdrop
+    // gesture must never cancel discovery or close the parent settings editor.
+    discoveryDialog.addEventListener('cancel', event => { event.preventDefault(); cancelDiscovery(); });
+  }
+  const discoveryClose = $('settings-discovery-close');
+  if (discoveryClose) discoveryClose.onclick = () => cancelDiscovery();
+  const discoveryCancel = $('settings-discovery-cancel');
+  if (discoveryCancel) discoveryCancel.onclick = () => cancelDiscovery();
+  const discoveryStart = $('settings-discovery-start');
+  if (discoveryStart) discoveryStart.onclick = () => { void startDiscovery(); };
+  const discoveryAdd = $('settings-discovery-add');
+  if (discoveryAdd) discoveryAdd.onclick = () => addDiscoverySelection();
+  renderTabs();
+  return {sync, open, close, clear, discardChanges, load, save, reset, selectTab, onGrantRevoked, reconcileGrants, addProvider, addModel, deleteProvider, deleteModel,
+    updateProviderField, updateModelField, defaultProviderChanged, defaultModelChanged, isOpen, hasDirty,
+    activeTab: () => activeTab, draft: () => draft, harnessDraft: () => harness.draft(),
+    ingressDraft: () => ingress.draft(), workspaceLifecycle, kbView: kb,
+    pluginStatusView: pluginStatus, collapseAll,
+    discoverySupported: () => modelDiscoverySupported(state), discoveryOpen: () => !!discovery,
+    discoveryState: () => discovery, openDiscovery, startDiscovery, cancelDiscovery, addDiscoverySelection};
+}

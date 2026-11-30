@@ -1,0 +1,204 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {followReasoningOnOpen,messageNode,renderPreview,toolCard,toolTitle,transcriptRows} from '../../static/renderers/messages.mjs';
+import {doc,descendants} from './fake-dom.mjs';
+
+// This test file runs in an isolated Node test process.
+process.env.TZ='Asia/Shanghai';
+
+const call=(id,name,args)=>({id,function:{name,arguments:JSON.stringify(args)}});
+const message=(event_id,role,props)=>({event_id,seq:'1',message:{role,...props}});
+const times=node=>descendants(node).filter(child=>child.tagName==='TIME');
+const badges=node=>descendants(node).filter(child=>child.className==='badge').map(child=>child.textContent);
+
+test('message metadata uses the browser clock and exact sequence, without rewriting the stored instant',()=>{
+  const question={...message('question','user',{content:'开始'}),seq:'321',created_at:'2026-11-24T10:46:10.000000Z'};
+  const reply={...message('reply','assistant',{content:'完成'}),seq:'9007199254740993',created_at:'2026-11-24T18:46:12.123456+08:00'};
+  const reminder={...message('reminder','system',{content:'提醒'}),type:'progress.reminder',seq:'402',created_at:'2026-11-24T10:46:13Z'};
+  const before=structuredClone([question,reply,reminder]);
+  const render=records=>transcriptRows(records).map(({item})=>messageNode(doc,item));
+  const [q,a,r]=render([question,reply,reminder]);
+  assert.deepEqual(badges(q),['序号 321 · 2026-11-24 18:46:10 UTC+08:00']);
+  assert.deepEqual(badges(a),['序号 9007199254740993 · 2026-11-24 18:46:12 UTC+08:00']);
+  assert.deepEqual(badges(r),['序号 402 · 2026-11-24 18:46:13 UTC+08:00']);
+  assert.equal(times(a)[0].getAttribute('datetime'),reply.created_at);
+  assert.equal(times(a)[0].getAttribute('title'),reply.created_at);
+  assert.equal(times(q)[0].getAttribute('datetime'),question.created_at);
+  assert.deepEqual(badges(render([reply])[0]),badges(a));
+  assert.deepEqual([question,reply,reminder],before,'rendering keeps the input records untouched');
+});
+
+test('a team capability notice is labeled as system activity, not a user message',()=>{
+  const item={...message('mode','user',{content:'Main tools added: team.member.create'}),type:'team.mode.changed'};
+  const card=messageNode(doc,item);
+  assert.match(card.className,/\bmsg-system\b/);
+  assert.match(card.textContent,/团队工具变更.*team\.member\.create/);
+  assert.doesNotMatch(card.textContent,/用户/);
+});
+
+test('legacy records show whichever durable fields are valid without inventing the rest',()=>{
+  const base={event_id:'legacy',message:{role:'user',content:'仍然可读'}};
+  const missing=messageNode(doc,base);
+  assert.deepEqual(badges(missing),[]);
+  assert.equal(times(missing).length,0);
+  assert.match(missing.textContent,/仍然可读/);
+  assert.deepEqual(badges(messageNode(doc,{...base,seq:7,created_at:'2026-02-30T12:00:00Z'})),['序号 7']);
+  assert.deepEqual(badges(messageNode(doc,{...base,seq:'bad',created_at:'2026-11-24T10:46:14Z'})),['2026-11-24 18:46:14 UTC+08:00']);
+  assert.deepEqual(badges(messageNode(doc,{...base,seq:9007199254740992,created_at:'2026-11-24T10:46:14'})),[]);
+});
+
+test('tool cards show their source and result stamps without changing fold labels or state',()=>{
+  const first=call('first','file_read',{path:'a'}), second=call('second','file_read',{path:'b'});
+  const source={...message('reply','assistant',{tool_calls:[first,second]}),seq:'38',created_at:'2026-11-24T10:46:01Z'};
+  const secondResult={...message('result-2','tool',{tool_call_id:'second',content:'b'}),seq:'43',created_at:'2026-11-24T10:46:03Z'};
+  const firstResult={...message('result-1','tool',{tool_call_id:'first',content:'a'}),seq:'45',created_at:'2026-11-24T10:46:15Z'};
+  const pending=toolCard(doc,transcriptRows([source])[1]);
+  const [callFold]=descendants(pending).filter(child=>child.tagName==='DETAILS');
+  callFold.open=true;
+  assert.deepEqual(badges(pending),['调用记录 · 序号 38 · 2026-11-24 18:46:01 UTC+08:00']);
+  const [,firstRow,secondRow]=transcriptRows([source,secondResult,firstResult]);
+  const completed=toolCard(doc,firstRow,undefined,pending);
+  assert.deepEqual(badges(completed),[
+    '调用记录 · 序号 38 · 2026-11-24 18:46:01 UTC+08:00','结果记录 · 序号 45 · 2026-11-24 18:46:15 UTC+08:00',
+  ]);
+  const folds=descendants(completed).filter(child=>child.tagName==='DETAILS');
+  assert.equal(folds[0],callFold);
+  assert.equal(callFold.open,true);
+  assert.deepEqual(folds.map(fold=>fold.children[0].textContent),['调用命令／参数','结果']);
+  assert.deepEqual(badges(toolCard(doc,secondRow)),[
+    '调用记录 · 序号 38 · 2026-11-24 18:46:01 UTC+08:00','结果记录 · 序号 43 · 2026-11-24 18:46:03 UTC+08:00',
+  ]);
+  assert.deepEqual(badges(toolCard(doc,transcriptRows([firstResult])[0])),['结果记录 · 序号 45 · 2026-11-24 18:46:15 UTC+08:00']);
+});
+
+test('a local date can cross midnight without changing the stored nanosecond timestamp',()=>{
+  const created_at='2026-11-29T17:04:32.123456789Z';
+  const node=messageNode(doc,{...message('after-midnight','user',{content:'继续'}),created_at});
+  assert.deepEqual(badges(node),['序号 1 · 2026-11-30 01:04:32 UTC+08:00']);
+  assert.equal(times(node)[0].getAttribute('datetime'),created_at);
+});
+
+test('the timezone offset follows the recorded instant across daylight saving changes',t=>{
+  const before=process.env.TZ;
+  t.after(()=>{process.env.TZ=before;});
+  process.env.TZ='America/New_York';
+  const stamp=created_at=>times(messageNode(doc,{...message('dst','user',{content:'继续'}),created_at}))[0].textContent;
+  // The same local clock time occurs twice when daylight saving ends.
+  assert.equal(stamp('2026-11-01T05:30:00Z'),'2026-11-01 01:30:00 UTC-04:00');
+  assert.equal(stamp('2026-11-01T06:30:00Z'),'2026-11-01 01:30:00 UTC-05:00');
+});
+
+test('calls have useful titles and are paired with only their own independently folded result',()=>{
+  const first=call('first','file_search',{query:'AAAA',glob:'*.rs'});
+  const second=call('second','command_execute',{description:'运行定向测试',scripts:[{args:['cargo test']} ]});
+  const rows=transcriptRows([
+    message('m','assistant',{tool_calls:[first,second]}),
+    message('r2','tool',{tool_call_id:'second',content:'{"output":"SECOND_RESULT"}'}),
+    message('r1','tool',{tool_call_id:'first',content:'FIRST_RESULT'}),
+    message('r3','tool',{tool_call_id:'missing',content:'orphan'}),
+  ]);
+  assert.equal(messageNode(doc,rows[0].item),null);
+  const titles=['查找文件中的「AAAA」匹配项','运行定向测试','工具调用'];
+  const cards=rows.slice(1).map(row=>toolCard(doc,row));
+  assert.deepEqual(cards.map(card=>descendants(card).find(node=>node.tagName==='H3').textContent),titles);
+  const sections=descendants(cards[0]).filter(node=>node.tagName==='DETAILS');
+  assert.equal(sections.length,2);
+  assert.ok(sections.every(node=>!node.open&&node.getAttribute('open')===null));
+  assert.deepEqual(sections.map(node=>node.children[0].textContent),['调用命令／参数','结果']);
+  assert.ok(cards[0].textContent.includes('FIRST_RESULT'));
+  assert.ok(!cards[0].textContent.includes('SECOND_RESULT'));
+  assert.equal(toolTitle(call('legacy','command.execute',{scripts:[]})),'运行命令');
+});
+
+test('any tool uses the projected model purpose even when arguments are clipped',()=>{
+  const described=call('new','file_list',{limit:1});
+  described.display_description='查看测试工作区';
+  const clipped=call('clipped','document_write',{});
+  clipped.function.arguments='{"content":"'+ 'x'.repeat(2048);
+  clipped.display_description='准备 <b>演示</b> 文件';
+  const rows=transcriptRows([message('response','assistant',{tool_calls:[described,clipped,call('legacy','file_list',{})]})]);
+  const cards=rows.slice(1).map(row=>toolCard(doc,row));
+  assert.deepEqual(cards.map(card=>descendants(card).find(node=>node.tagName==='H3').textContent),[
+    '查看测试工作区','准备 <b>演示</b> 文件','列出目录',
+  ]);
+  assert.equal(descendants(cards[1]).some(node=>node.tagName==='B'),false);
+});
+
+test('V2 deterministic titles never promote raw sensitive arguments or undeclared labels',()=>{
+  for(const [name,args,title] of [
+    ['file_read',{path:'private/customer-secret.txt'},'读取文件'],
+    ['file_search',{query:'secret-token'},'查找文件中的匹配项'],
+    ['file_glob',{pattern:'**/private-*'},'按模式查找文件'],
+    ['command_execute',{description:'raw-secret',scripts:[{args:['secret-command'],env:{TOKEN:'secret-env'}}]},'运行命令'],
+    ['job_start',{description:'raw-secret',scripts:[]},'启动后台作业'],
+  ]){
+    const item=call('v2',name,args);
+    item.display_title_policy='optional_v2';
+    if(name.startsWith('file_'))item.display_description='undeclared-secret';
+    const before=structuredClone(item);
+    assert.equal(toolTitle(item),title);
+    const row=transcriptRows([message('v2-response','assistant',{tool_calls:[item]})])[1];
+    const card=toolCard(doc,row);
+    assert.equal(descendants(card).find(node=>node.tagName==='H3').textContent,title);
+    assert.deepEqual(item,before,'title rendering never rewrites persisted arguments');
+  }
+  assert.equal(toolTitle(call('old','file_read',{path:'legacy.txt'})),'读取文件：legacy.txt');
+  assert.equal(toolTitle(call('old','command_execute',{description:'旧用途'})),'旧用途');
+});
+
+test('V2 command and job titles retain approved short Chinese and English text when clipped',()=>{
+  for(const [name,label] of [['command.execute','检查构建'],['job_start','Run focused tests']]){
+    const item=call('v2',name,{});
+    item.function.arguments='{"scripts":['+'x'.repeat(2048);
+    item.display_title_policy='optional_v2';
+    item.display_description=label;
+    assert.equal(toolTitle(item),label);
+  }
+});
+
+test('a clipped tool result uses its own durable effect, without guessing from preview text',()=>{
+  const result = {...message('truncated','tool',{content:'{"effect":"unknown","result":{"content":"partial'}),type:'tool.result',truncated:true};
+  const row={result};
+  const outcome=card=>descendants(card).find(node=>node.className==='badge is-warn')?.textContent;
+  assert.equal(outcome(toolCard(doc,row)),undefined,'incomplete JSON is not an effect signal');
+  assert.equal(outcome(toolCard(doc,row,{toolEffect:id=>id==='truncated'?'unknown':undefined})),'结果未确认');
+  assert.equal(outcome(toolCard(doc,row,{toolEffect:()=> 'none'})),undefined);
+  const timeout = {...result,truncated:false,message:{content:'{"effect":"unknown","result":{"code":"timeout"}}'}};
+  assert.equal(outcome(toolCard(doc,{result:timeout})),'结果未确认 · 执行超时');
+});
+
+test('reasoning uses the bounded tail, never tool arguments or HTML',()=>{
+  const row=message('m','assistant',{content:'最终回复',reasoning_content:'old'.repeat(16000)+'\n<script>tail</script>',tool_calls:[call('t','sample',{privateArg:'not in assistant reply'})]});
+  const card=messageNode(doc,row);
+  assert.ok(card.textContent.includes('最终回复'));
+  assert.ok(!card.textContent.includes('privateArg'));
+  const reasoning=descendants(card).find(node=>node.className==='reasoning-viewport');
+  assert.match(reasoning.textContent,/仅显示最近的思考/);
+  assert.ok(reasoning.textContent.endsWith('<script>tail</script>'));
+  assert.equal(descendants(card).some(node=>node.tagName==='SCRIPT'),false);
+});
+
+test('live preview separates reply and reasoning and follows only when at the tail or on a new attempt',()=>{
+  const nodes=['section','pre','details','pre','p'].map(tag=>doc.createElement(tag));
+  const [box,reply,thoughtBox,thought]=nodes;
+  followReasoningOnOpen(thoughtBox,thought);
+  const at=(attempt_id,text)=>({session_id:'session',run_id:'r',step_id:'s',attempt_id,preview:{message:{content:'答案',reasoning_content:text}}});
+  thought.scrollHeight=600;thought.clientHeight=100;thought.scrollTop=0;
+  renderPreview(...nodes,at('a','一\n二'));
+  assert.equal(box.hidden,false);assert.equal(thoughtBox.hidden,false);assert.equal(thoughtBox.open,true);
+  assert.equal(thought.scrollTop,600);assert.equal(reply.textContent,'答案');
+  thought.scrollTop=80;
+  renderPreview(...nodes,at('a','一\n二\n三'));
+  assert.equal(thought.scrollTop,80);
+  thoughtBox.open=false;
+  renderPreview(...nodes,at('a','一\n二\n三\n四'));
+  assert.equal(thoughtBox.open,false);
+  assert.equal(thought.textContent,'一\n二\n三\n四');
+  thoughtBox.open=true;thoughtBox.dispatch('toggle');
+  assert.equal(thought.scrollTop,600);
+  thoughtBox.open=false;
+  renderPreview(...nodes,at('b','新尝试'));
+  assert.equal(thoughtBox.open,true);assert.equal(thought.scrollTop,600);
+  renderPreview(...nodes,{...at('b','   '),preview:{message:{reasoning_content:'   ',tool_calls:[call('t','file_read',{})],encrypted_content:'private data'}}});
+  assert.equal(box.hidden,true);assert.equal(thoughtBox.hidden,true);assert.equal(thought.textContent,'');
+});

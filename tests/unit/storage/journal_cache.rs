@@ -1,0 +1,472 @@
+use super::*;
+
+#[cfg(target_os = "linux")]
+#[path = "journal_cache_measurement.rs"]
+mod measurement;
+
+#[cfg(target_os = "linux")]
+#[path = "journal_cache_budget.rs"]
+mod budget;
+
+fn open_store(temp: &tempfile::TempDir) -> Storage {
+    Storage::open(&temp.path().join("data"), temp.path()).unwrap()
+}
+
+fn append_audit(store: &mut Storage, session: Uuid, tag: &str) -> JournalEvent {
+    match store.append(EventDraft {
+        event_id: Uuid::new_v4(),
+        session_id: session,
+        kind: "audit.note".into(),
+        created_at: now_timestamp(),
+        payload: json!({"tag": tag}),
+    }) {
+        AppendOutcome::Committed(event) => event,
+        other => panic!("audit append failed: {other:?}"),
+    }
+}
+
+fn receipt(store: &Storage, session: Uuid) -> Option<(u64, String)> {
+    store
+        .db
+        .query_row(
+            "SELECT seq,event_id FROM journal_heads WHERE session_id=?1",
+            [session.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .unwrap()
+}
+
+fn indexed_rows(store: &Storage, session: Uuid) -> i64 {
+    store
+        .db
+        .query_row(
+            "SELECT count(*) FROM event_index WHERE session_id=?1",
+            [session.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_cache_hit_avoids_full_scan_after_first_append() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store
+        .create_session(Uuid::new_v4(), "cache hit")
+        .unwrap()
+        .id;
+    assert_eq!(store.journal_full_scan_count(), 0);
+    let mut last = None;
+    for index in 0..64 {
+        last = Some(append_audit(&mut store, session, &index.to_string()));
+    }
+    // Only the first append needs the full physical verification; the other 63
+    // serve the journal from the bounded cache.
+    assert_eq!(store.journal_full_scan_count(), 1);
+    let last = last.unwrap();
+    assert_eq!(last.seq, "65");
+    // The incremental index still ends with one row per event and the receipt
+    // still describes the newest committed event.
+    assert_eq!(indexed_rows(&store, session), 65);
+    assert_eq!(
+        receipt(&store, session),
+        Some((65, last.event_id.to_string()))
+    );
+    // A full read still verifies the physical journal and sees every event.
+    assert_eq!(store.events(session, 0, 1000).unwrap().len(), 65);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_cache_live_windows_share_the_verified_file_and_detect_in_place_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store
+        .create_session(Uuid::new_v4(), "observation")
+        .unwrap()
+        .id;
+    let older = append_audit(&mut store, session, "keep-old-record");
+    let head = append_audit(&mut store, session, "newest-record");
+    store.clear_journal_caches();
+    // Allow for Linux filesystems with coarse change timestamps. A just-written
+    // generation must not be used for observation hits.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let before = journal_scan_count_for_test();
+    let (tail, next) = store.event_tail(session, 1).unwrap();
+    assert_eq!(next, "3");
+    assert_eq!(tail[0].event_id, head.event_id);
+    assert_eq!(journal_scan_count_for_test() - before, 1);
+    let (events, next, more) = store.event_observation_after(session, 1, 1).unwrap();
+    assert_eq!(
+        (next.as_str(), more, events[0].event_id),
+        ("2", true, older.event_id)
+    );
+    let (empty, next, more) = store.event_observation_after(session, 3, 1).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!((next.as_str(), more), ("3", false));
+    assert_eq!(
+        journal_scan_count_for_test() - before,
+        1,
+        "idle read must not decode the file again"
+    );
+    assert_eq!(store.events(session, 0, 1000).unwrap().len(), 3);
+    assert_eq!(
+        journal_scan_count_for_test() - before,
+        2,
+        "legacy audit still reads the physical file"
+    );
+
+    let path = store.journal_path(session);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mtime = file.metadata().unwrap().modified().unwrap();
+    let mut bytes = std::io::read_to_string(&file).unwrap();
+    bytes = bytes.replacen("keep-old-record", "edit-old-record", 1);
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(bytes.as_bytes()).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(mtime))
+        .unwrap();
+    let error = store.event_observation_after(session, 3, 1).unwrap_err();
+    assert_eq!(error.code, crate::wire::STORAGE_ERROR);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_cache_live_windows_require_a_stable_read_and_recheck_the_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store.create_session(Uuid::new_v4(), "receipt").unwrap().id;
+    append_audit(&mut store, session, "durable head");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let before = journal_scan_count_for_test();
+    assert_eq!(store.event_tail(session, 1).unwrap().1, "2");
+    assert_eq!(journal_scan_count_for_test() - before, 1);
+    assert_eq!(store.event_tail(session, 1).unwrap().1, "2");
+    assert_eq!(
+        journal_scan_count_for_test() - before,
+        1,
+        "an append snapshot cannot replace the first stable physical read"
+    );
+    store
+        .db
+        .execute(
+            "UPDATE journal_heads SET digest=?2 WHERE session_id=?1",
+            rusqlite::params![session.to_string(), "0".repeat(64)],
+        )
+        .unwrap();
+    assert_eq!(
+        store.event_tail(session, 1).unwrap_err().code,
+        crate::wire::STORAGE_ERROR
+    );
+    assert_eq!(journal_scan_count_for_test() - before, 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_cache_live_windows_keep_title_and_append_index_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store
+        .create_session(Uuid::new_v4(), "expected title")
+        .unwrap()
+        .id;
+    append_audit(&mut store, session, "first");
+    store.clear_journal_caches();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let before = journal_scan_count_for_test();
+    assert_eq!(store.event_tail(session, 1).unwrap().1, "2");
+    assert_eq!(store.event_tail(session, 1).unwrap().1, "2");
+    assert_eq!(journal_scan_count_for_test() - before, 1);
+
+    // The title projection lives outside the journal receipt. A warm read
+    // must still reject a mismatch without any change to the file or head.
+    let set_title = |store: &Storage, title: &str| {
+        store
+            .db
+            .execute(
+                "UPDATE sessions SET title=?2 WHERE id=?1",
+                rusqlite::params![session.to_string(), title],
+            )
+            .unwrap();
+    };
+    set_title(&store, "different title");
+    assert_eq!(
+        store.event_tail(session, 1).unwrap_err().code,
+        crate::wire::STORAGE_ERROR
+    );
+    assert_eq!(journal_scan_count_for_test() - before, 2);
+    set_title(&store, "expected title");
+    assert_eq!(store.event_tail(session, 1).unwrap().1, "2");
+
+    // Warming observation alone cannot authorize incremental indexing: the
+    // next append still rebuilds the derived index as on the original cold path.
+    store
+        .db
+        .execute(
+            "DELETE FROM event_index WHERE session_id=?1",
+            [session.to_string()],
+        )
+        .unwrap();
+    let prior_appends = store.journal_full_scan_count();
+    let appended = append_audit(&mut store, session, "second");
+    assert_eq!(store.journal_full_scan_count(), prior_appends + 1);
+    assert_eq!(indexed_rows(&store, session), 3);
+    let (events, next, more) = store.event_observation_after(session, 2, 1).unwrap();
+    assert_eq!(
+        (events[0].event_id, next.as_str(), more),
+        (appended.event_id, "3", false)
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn cached_body_addresses(store: &Storage, session: Uuid) -> Vec<(Uuid, usize)> {
+    store
+        .journal_cache
+        .iter()
+        .find(|cached| cached.session == session)
+        .unwrap()
+        .events
+        .iter()
+        .filter_map(|event| {
+            event.payload["tag"]
+                .as_str()
+                .map(|body| (event.event_id, body.as_ptr() as usize))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_cache_hot_append_reuses_existing_body_allocations() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store
+        .create_session(Uuid::new_v4(), "cache ownership")
+        .unwrap()
+        .id;
+    append_audit(&mut store, session, &"retained body ".repeat(4096));
+    for index in 0..16 {
+        let before = cached_body_addresses(&store, session);
+        append_audit(
+            &mut store,
+            session,
+            &format!("body {index} {}", "x".repeat(512)),
+        );
+        let after = cached_body_addresses(&store, session);
+        assert_eq!(&after[..before.len()], before.as_slice());
+    }
+    // Allocation identities, not elapsed time, prove the hot prefix was moved.
+    assert_eq!(store.journal_full_scan_count(), 1);
+    assert_eq!(indexed_rows(&store, session), 18);
+    assert_eq!(store.events(session, 0, 1000).unwrap().len(), 18);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_cache_idempotent_retry_returns_prefix_and_conflict_invalidates() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store
+        .create_session(Uuid::new_v4(), "cache idempotency")
+        .unwrap()
+        .id;
+    let first = append_audit(&mut store, session, "first body");
+    let last = append_audit(&mut store, session, "tail body");
+    let before = cached_body_addresses(&store, session);
+    let draft = |event: &JournalEvent| EventDraft {
+        event_id: event.event_id,
+        session_id: session,
+        kind: event.kind.clone(),
+        created_at: event.created_at.clone(),
+        payload: event.payload.clone(),
+    };
+    for event in [&first, &last] {
+        let AppendOutcome::Committed(replayed) = store.append(draft(event)) else {
+            panic!("identical retry must commit without another write");
+        };
+        assert_eq!(replayed.event_id, event.event_id);
+        assert_eq!(cached_body_addresses(&store, session), before);
+    }
+    let next = append_audit(&mut store, session, "after retries");
+    assert_eq!(next.seq, "4");
+    assert_eq!(store.journal_full_scan_count(), 1);
+    assert_eq!(indexed_rows(&store, session), 4);
+    assert_eq!(
+        receipt(&store, session),
+        Some((4, next.event_id.to_string()))
+    );
+
+    let mut conflict = draft(&first);
+    conflict.payload = json!({"tag":"different body"});
+    assert!(matches!(
+        store.append(conflict),
+        AppendOutcome::RejectedBeforeWrite(_)
+    ));
+    assert!(store.journal_cache.is_empty());
+    assert!(!store.is_poisoned());
+    assert_eq!(
+        append_audit(&mut store, session, "cold after conflict").seq,
+        "5"
+    );
+    assert_eq!(store.journal_full_scan_count(), 2);
+    assert_eq!(store.events(session, 0, 1000).unwrap().len(), 5);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_cache_bounds_sessions_and_keeps_interleaved_ones_warm() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let sessions: Vec<Uuid> = (0..5)
+        .map(|index| {
+            store
+                .create_session(Uuid::new_v4(), &format!("cache session {index}"))
+                .unwrap()
+                .id
+        })
+        .collect();
+    for (index, session) in sessions.iter().enumerate() {
+        for round in 0..2 {
+            append_audit(&mut store, *session, &format!("{index}-{round}"));
+        }
+    }
+    // At most four sessions are retained; the oldest entry is the one evicted.
+    let cached: Vec<Uuid> = store
+        .journal_cache
+        .iter()
+        .map(|entry| entry.session)
+        .collect();
+    assert_eq!(cached, sessions[1..]);
+    // Interleaved appends to retained sessions do not rescan their journals.
+    let scans = store.journal_full_scan_count();
+    append_audit(&mut store, sessions[4], "still cached");
+    append_audit(&mut store, sessions[3], "still cached");
+    assert_eq!(store.journal_full_scan_count(), scans);
+    for (index, session) in sessions.iter().enumerate() {
+        // Two fixture appends each, plus the two interleaved appends above.
+        let expected = if index >= 3 { 4 } else { 3 };
+        assert_eq!(store.events(*session, 0, 1000).unwrap().len(), expected);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_cache_invalidates_on_in_place_journal_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store
+        .create_session(Uuid::new_v4(), "cache tamper")
+        .unwrap()
+        .id;
+    for index in 0..3 {
+        append_audit(&mut store, session, &format!("tamper-{index}"));
+    }
+    assert_eq!(store.journal_full_scan_count(), 1);
+    // A same-length in-place write only moves ctime; wait out the coarse-clock
+    // guard so the changed generation is observable on any filesystem.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let path = store.journal_path(session);
+    let mut bytes = fs::read(&path).unwrap();
+    let marker = b"tamper-1";
+    let at = bytes
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .unwrap();
+    bytes[at] = b'T';
+    fs::write(&path, &bytes).unwrap();
+    let outcome = store.append(EventDraft {
+        event_id: Uuid::new_v4(),
+        session_id: session,
+        kind: "audit.note".into(),
+        created_at: now_timestamp(),
+        payload: json!({"tag": "after tamper"}),
+    });
+    assert!(
+        matches!(outcome, AppendOutcome::Indeterminate { .. }),
+        "externally changed journal must force a full verification: {outcome:?}"
+    );
+    assert!(store.is_poisoned());
+    // The cache entry was not silently reused: the full scan ran and failed.
+    assert_eq!(store.journal_full_scan_count(), 2);
+    assert!(store.journal_cache.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_cache_invalidates_on_appended_garbage() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store
+        .create_session(Uuid::new_v4(), "cache garbage")
+        .unwrap()
+        .id;
+    for index in 0..3 {
+        append_audit(&mut store, session, &index.to_string());
+    }
+    assert_eq!(store.journal_full_scan_count(), 1);
+    let path = store.journal_path(session);
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"{garbage")
+        .unwrap();
+    let outcome = store.append(EventDraft {
+        event_id: Uuid::new_v4(),
+        session_id: session,
+        kind: "audit.note".into(),
+        created_at: now_timestamp(),
+        payload: json!({"tag": "after garbage"}),
+    });
+    assert!(
+        matches!(outcome, AppendOutcome::Indeterminate { .. }),
+        "appended garbage must force a full verification: {outcome:?}"
+    );
+    assert!(store.is_poisoned());
+    assert_eq!(store.journal_full_scan_count(), 2);
+    assert!(store.journal_cache.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_cache_misses_when_durable_receipt_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store
+        .create_session(Uuid::new_v4(), "cache receipt")
+        .unwrap()
+        .id;
+    for index in 0..3 {
+        append_audit(&mut store, session, &index.to_string());
+    }
+    assert_eq!(store.journal_full_scan_count(), 1);
+    // Removing the receipt makes the cached head disagree with durable state.
+    store
+        .db
+        .execute(
+            "DELETE FROM journal_heads WHERE session_id=?1",
+            [session.to_string()],
+        )
+        .unwrap();
+    // A full verification still accepts the intact journal, rebuilds the
+    // receipt and reindexes the whole session.
+    let recovered = append_audit(&mut store, session, "after receipt loss");
+    assert_eq!(recovered.seq, "5");
+    assert_eq!(store.journal_full_scan_count(), 2);
+    assert_eq!(
+        receipt(&store, session),
+        Some((5, recovered.event_id.to_string()))
+    );
+    assert_eq!(indexed_rows(&store, session), 5);
+    // The rebuilt cache makes the next append a hit again.
+    let next = append_audit(&mut store, session, "warm again");
+    assert_eq!(next.seq, "6");
+    assert_eq!(store.journal_full_scan_count(), 2);
+    assert_eq!(store.events(session, 0, 1000).unwrap().len(), 6);
+}

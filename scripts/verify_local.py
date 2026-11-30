@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""One local verification entry for fast, unit, browser harness and optional checks.
+
+The runner never installs dependencies, starts a provider, or calls a real remote
+target. Profiles are explicit so that a missing optional environment is reported
+as a failure of that profile, not silently treated as a pass.
+"""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PROFILES = ("fast", "unit", "browser", "optional")
+
+
+def _cargo() -> list[str]:
+    return ["cargo"]
+
+
+def _python() -> list[str]:
+    return [sys.executable, "-B"]
+
+
+def _node_tests() -> list[str]:
+    tests = sorted((ROOT / "plugins/webui/tests/frontend").glob("*.test.mjs"))
+    return ["node", "--test", *(str(path) for path in tests)]
+
+
+def _browser_modules() -> list[str]:
+    return [
+        "scripts." + path.stem
+        for path in sorted((ROOT / "scripts").glob("test_browser_smoke*.py"))
+    ]
+
+
+def profile_commands(profile: str) -> list[tuple[str, list[str]]]:
+    """Return labelled argv lists for one profile without running anything."""
+    cargo = _cargo()
+    python = _python()
+    if profile == "fast":
+        return [
+            ("fmt", [*cargo, "fmt", "--all", "--", "--check"]),
+            (
+                "clippy",
+                [*cargo, "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"],
+            ),
+            ("docs", [*python, str(ROOT / "scripts/check_docs.py")]),
+        ]
+    if profile == "unit":
+        return [
+            (
+                "rust all-targets",
+                [*cargo, "test", "--offline", "--locked", "--workspace", "--all-targets", "--", "--test-threads=2"],
+            ),
+            ("webui frontend", _node_tests()),
+            ("python scripts", [*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"]),
+        ]
+    if profile == "browser":
+        return [
+            ("browser harness unit", [*python, "-m", "unittest", *_browser_modules()]),
+        ]
+    if profile == "optional":
+        return [
+            (
+                "rust include-ignored",
+                [
+                    *cargo,
+                    "test",
+                    "--offline",
+                    "--locked",
+                    "--workspace",
+                    "--all-targets",
+                    "--",
+                    "--include-ignored",
+                    "--test-threads=2",
+                ],
+            ),
+            ("pdf preview worker", [*python, str(ROOT / "plugins/python-pdf-preview/test_plugin.py")]),
+        ]
+    raise ValueError(f"unknown profile: {profile}")
+
+
+def selected_profiles(requested: list[str]) -> list[str]:
+    if "all" in requested:
+        return list(PROFILES)
+    result = []
+    for profile in requested:
+        if profile not in PROFILES:
+            raise ValueError(f"unknown profile: {profile}")
+        if profile not in result:
+            result.append(profile)
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--profile",
+        action="append",
+        choices=(*PROFILES, "all"),
+        default=None,
+        help="profile to run; repeatable; default fast",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="print commands without running them")
+    args = parser.parse_args(argv)
+    try:
+        profiles = selected_profiles(args.profile or ["fast"])
+        steps = [(profile, label, command) for profile in profiles for label, command in profile_commands(profile)]
+    except ValueError as error:
+        parser.error(str(error))
+
+    failures = 0
+    started = time.monotonic()
+    for profile, label, command in steps:
+        print(f"[{profile}] {label}: {' '.join(command)}", flush=True)
+        if args.dry_run:
+            continue
+        try:
+            exit_code = subprocess.run(command, cwd=ROOT, check=False).returncode
+        except OSError as error:
+            failures += 1
+            print(f"[{profile}] {label}: FAILED to start ({error})", file=sys.stderr, flush=True)
+            continue
+        if exit_code:
+            failures += 1
+            print(f"[{profile}] {label}: FAILED ({exit_code})", file=sys.stderr, flush=True)
+    elapsed = time.monotonic() - started
+    if args.dry_run:
+        print(f"dry run: {len(steps)} steps in {len(profiles)} profile(s); no command executed")
+        return 0
+    if failures:
+        print(f"verification failed: {failures} of {len(steps)} steps failed in {elapsed:.1f}s", file=sys.stderr)
+        return 1
+    print(f"verification passed: {len(steps)} steps in {len(profiles)} profile(s) in {elapsed:.1f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

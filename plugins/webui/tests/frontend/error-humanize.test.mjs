@@ -1,0 +1,81 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isNetworkUnreachableText} from '../../static/rpc.mjs';
+
+test('a rejected login token is not reported as an expired session', () => {
+  assert.equal(humanizeError({status: 401}, {login: true}), '登录 token 不正确，请检查后重新输入。');
+  assert.equal(humanizeError({status: 401}), '登录已失效，请重新登录。');
+});
+
+test('an unauthenticated bootstrap 401 stays silent instead of claiming an expired login', () => {
+  const bootstrap = {status: 401};
+  assert.equal(loginFailureText(bootstrap), '');
+  assert.equal(loginFailureText(bootstrap, {authenticated: false}), '');
+  assert.equal(loginFailureText(bootstrap, {authenticated: true}), '登录已失效，请重新登录。');
+  assert.equal(loginFailureText(bootstrap, {login: true}), '登录 token 不正确，请检查后重新输入。');
+  assert.doesNotMatch(loginFailureText(bootstrap) || '', /失效/);
+  assert.equal(loginFailureText({status: 500}), null);
+});
+
+test('browser network failures become actionable Chinese without the browser string', () => {
+  const network = humanizeError(new TypeError('NetworkError when attempting to fetch resource.'));
+  assert.match(network, /无法连接本地 Core/);
+  assert.match(network, /重新连接/);
+  assert.doesNotMatch(network, /NetworkError|fetch resource/);
+  assert.equal(humanizeError({name: 'TypeError', message: 'Failed to fetch'}), network);
+});
+
+test('a non-2xx body keeps its status and code and does not surface raw English', async () => {
+  const rpc = createRpc(async () => new Response(JSON.stringify({error: 'invalid cookie'}), {
+    status: 400, headers: {'Content-Type': 'application/json'}}));
+  const error = await rpc.login('one-time-token').then(() => assert.fail('expected rejection'), caught => caught);
+  assert.equal(error.status, 400);
+  assert.equal(error.message, 'invalid cookie');
+  assert.equal(humanizeError(error), '浏览器登录 cookie 已失效或格式异常；请清除本站数据后重新登录。');
+  assert.match(errorDiagnostic(error), /HTTP 400/);
+  assert.match(errorDiagnostic(error), /invalid cookie/);
+});
+
+test('structured Core codes are translated before any raw message is shown', async () => {
+  const rpc = createRpc(async () => new Response(JSON.stringify({error: {
+    code: 'outside_allowed_root', message: 'directory is unavailable, outside allowed roots, or overlaps a protected workspace'}}), {status: 400}));
+  const error = await rpc.call('workspace.get', {}).then(() => assert.fail('expected rejection'), caught => caught);
+  assert.equal(error.status, 400);
+  assert.equal(error.data.code, 'outside_allowed_root');
+  const text = humanizeError(error);
+  assert.match(text, /不在允许范围/);
+  assert.doesNotMatch(text, /directory is unavailable|outside allowed roots/);
+});
+
+test('team and workspace JSON-RPC messages are localized, unknown English is not displayed', () => {
+  assert.match(humanizeError({code: -32030, message: 'team is not created for this session'}), /尚未创建团队/);
+  assert.match(humanizeError({code: -32004, message: 'workspace not found'}), /工作区不存在/);
+  const unknown = humanizeError({code: -32000, message: 'provider exploded with secret detail'});
+  assert.doesNotMatch(unknown, /provider exploded|secret detail/);
+  assert.match(unknown, /操作未完成/);
+  assert.equal(humanizeError(new Error('本地校验失败：请输入消息内容')), '本地校验失败：请输入消息内容');
+});
+
+test('the diagnostic helper exposes status and code while the user copy stays clean', () => {
+  const error = Object.assign(new Error('origin rejected'), {status: 403});
+  assert.equal(humanizeError(error), '请求被拒绝：来源或权限不被允许。请通过本机 WebUI 地址访问后重试。');
+  assert.match(errorDiagnostic(error), /HTTP 403/);
+  assert.match(errorDiagnostic(error), /origin rejected/);
+});
+
+test('an in-page TypeError is not reported as a network failure and stale copy is identifiable', () => {
+  const internal = humanizeError(new TypeError('buttons.filter is not a function'));
+  assert.doesNotMatch(internal, /无法连接本地 Core/);
+  assert.match(internal, /操作未完成/);
+  assert.equal(isNetworkUnreachableText('无法连接本地 Core（服务可能未运行或连接已断开）。请点右上角菜单「重新连接」，或重启 Core 后刷新页面重试。；没有自动重试。'), true);
+  assert.equal(isNetworkUnreachableText('已停止当前运行。'), false);
+  // A genuine browser fetch rejection still maps to the actionable network copy.
+  assert.match(humanizeError(new TypeError('NetworkError when attempting to fetch resource.')), /无法连接本地 Core/);
+});
+
+test('createRpc still converts a genuine fetch rejection into network_unreachable', async () => {
+  const rpc = createRpc(async () => { throw new TypeError('Failed to fetch'); });
+  const error = await rpc.call('session.state', {}).then(() => assert.fail('expected rejection'), caught => caught);
+  assert.equal(error.code, 'network_unreachable');
+  assert.match(humanizeError(error), /无法连接本地 Core/);
+});

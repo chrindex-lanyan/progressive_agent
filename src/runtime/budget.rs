@@ -1,0 +1,174 @@
+//! One serialized durable admission shared by every provider path.
+use super::*;
+use crate::budget::{Admission, Ledger, Settlement};
+
+impl RuntimeService {
+    pub(super) fn member_send_allowed(&self, session: Uuid) -> bool {
+        let coordinator = self.lock();
+        !self.closing.load(Ordering::SeqCst)
+            && !self.is_poisoned()
+            && coordinator.sessions.get(&session).is_none_or(|s| {
+                !s.controls.user_stopped
+                    && !s.controls.needs_review
+                    && !s.controls.budget_exhausted
+                    && s.management.is_none()
+                    && s.is_active()
+            })
+    }
+    pub(super) fn budget_projection(
+        &self,
+        session: Uuid,
+        history: &[JournalEvent],
+        settings: &crate::budget::BudgetSettings,
+    ) -> Result<Value, RpcError> {
+        let mut ledger = Ledger::from_events(history).map_err(problem)?;
+        if !ledger.opened {
+            ledger.legacy = self
+                .legacy_budget
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&session)
+                .cloned()
+                .unwrap_or_default();
+        }
+        Ok(ledger.projection(settings, history))
+    }
+
+    pub(super) async fn admit_budget(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        request_id: Uuid,
+        purpose: &str,
+        model: &ActiveModel,
+        body: &Value,
+    ) -> Result<(), RpcError> {
+        if self.closing.load(Ordering::SeqCst) || self.is_poisoned() {
+            return Err(problem("runtime is stopping"));
+        }
+        let settings = self.live_settings().cumulative;
+        settings.validate().map_err(RpcError::invalid_params)?;
+        let request_bytes = encode(body)?.len() as u64;
+        let output_tokens = u64::from(model.config.max_output_tokens);
+        let legacy = self
+            .legacy_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session)
+            .cloned()
+            .unwrap_or_default();
+        let admission = Admission {
+            request_id,
+            run_id: run,
+            purpose: purpose.into(),
+            selection: model.selection.clone(),
+            request_bytes,
+            output_tokens,
+            reserved_tokens: request_bytes.saturating_add(output_tokens),
+            max_requests: settings.max_requests,
+            max_tokens: settings.max_tokens,
+            price: settings
+                .prices
+                .iter()
+                .find(|p| p.selection == model.selection)
+                .cloned(),
+        };
+        let result = self
+            .db(move |store| {
+                if store.session_metadata(session)?.lifecycle != SessionLifecycle::Active {
+                    return Err(problem("restore this session before model admission"));
+                }
+                let controls = store.controls(session)?;
+                // Main requests retain the existing finite-step boundary-stop
+                // rule enforced before and after this admission by current().
+                // A stop never authorizes a new auxiliary/member request.
+                if (controls.user_stopped && admission.purpose != "main")
+                    || controls.needs_review
+                    || controls.budget_exhausted
+                {
+                    return Err(problem("session controls refuse cumulative admission"));
+                }
+                let history = all_events(store, session)?;
+                let mut ledger = Ledger::from_events(&history).map_err(problem)?;
+                if !ledger.opened {
+                    ledger.legacy = legacy;
+                }
+                if let Some(code) = ledger.refusal(
+                    admission.max_requests,
+                    admission.max_tokens,
+                    admission.reserved_tokens,
+                ) {
+                    return Err(problem("session cumulative budget exhausted")
+                        .with_data(json!({"kind":"budget","code":code})));
+                }
+                let mut events = Vec::new();
+                if !ledger.opened {
+                    events.push(append_budget_event(
+                        store,
+                        session,
+                        "budget.opened",
+                        json!(ledger.legacy),
+                    )?);
+                }
+                events.push(append_budget_event(
+                    store,
+                    session,
+                    "budget.admitted",
+                    json!(admission),
+                )?);
+                Ok(events)
+            })
+            .await;
+        match result {
+            Ok(events) => {
+                for event in events {
+                    self.emit("session.event", json!({"session_id":session,"event":event}));
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if error.data.as_ref().is_some_and(|v| v["kind"] == "budget") {
+                    self.flag(session, ControlFlag::BudgetExhausted).await?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn settle_budget(
+        &self,
+        session: Uuid,
+        request_id: Uuid,
+        status: &str,
+        usage: Option<Value>,
+    ) -> Result<(), RpcError> {
+        let settlement = Settlement {
+            request_id,
+            status: status.into(),
+            usage: usage.filter(Value::is_object),
+        };
+        self.append(session, "budget.settled", json!(settlement))
+            .await?;
+        Ok(())
+    }
+}
+
+fn append_budget_event(
+    store: &mut Storage,
+    session: Uuid,
+    kind: &str,
+    payload: Value,
+) -> Result<JournalEvent, RpcError> {
+    match store.append(EventDraft {
+        event_id: Uuid::new_v4(),
+        session_id: session,
+        kind: kind.into(),
+        created_at: now(),
+        payload,
+    }) {
+        AppendOutcome::Committed(event) => Ok(event),
+        AppendOutcome::RejectedBeforeWrite(error) | AppendOutcome::Indeterminate { error, .. } => {
+            Err(error)
+        }
+    }
+}

@@ -1,0 +1,1057 @@
+use anyhow::{Context, Result};
+use clap::Parser;
+use flexi_logger::{Cleanup, Criterion, Duplicate, FileSpec, Logger, Naming};
+use progressive_agent::harness_settings::{
+    EditableSettings, HarnessReadOnly, HarnessSettings, HarnessStartup,
+};
+use progressive_agent::ingress_settings::IngressSettings;
+use progressive_agent::provider_settings::ProviderSettings;
+use progressive_agent::workspace_settings::WorkspaceSettings;
+use progressive_agent::{
+    config::{Config, WorkspaceSocketPath},
+    core::Core,
+    core::IngressInfo,
+    host,
+    storage::Storage,
+    tools::ToolHost,
+    workbench_worker::{Binding as WorkerBinding, Pipes as WorkerPipes},
+};
+use std::{path::PathBuf, process::ExitCode, sync::Arc};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Parser)]
+#[command(
+    name = "progressive-agent",
+    version,
+    about = "Local Agent core with trusted plugin ingress"
+)]
+struct Arguments {
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+    #[arg(long)]
+    check_config: bool,
+    /// Run multi-workspace Core without starting its GUI/ingress.
+    #[arg(long, conflicts_with_all = ["check_config", "workbench_worker", "verify_export", "asset_gc", "workspace_relocate", "workspace_identities", "session_retention", "workspace_rpc"])]
+    headless: bool,
+    /// Compatibility only: start one old-style workspace and ingress over stdio.
+    #[arg(long, conflicts_with_all = ["headless", "workspace_state", "workbench_worker", "workspace_rpc", "check_config", "verify_export", "asset_gc", "workspace_relocate", "workspace_identities", "session_retention"])]
+    legacy_single_workspace: bool,
+    /// Private Core workspace state directory (alternative to the [workspaces] TOML section).
+    #[arg(long, value_name = "DIR", requires = "workspace_allow_root", conflicts_with_all = ["workbench_worker", "verify_export", "asset_gc", "workspace_relocate", "workspace_identities", "session_retention", "workspace_rpc"])]
+    workspace_state: Option<PathBuf>,
+    /// Approved host directory for workspace selection; repeat for more roots.
+    #[arg(long, value_name = "DIR", requires = "workspace_state")]
+    workspace_allow_root: Vec<PathBuf>,
+    /// Send one NDJSON request on stdin to a running local Core workspace socket.
+    #[arg(long, value_name = "SOCKET", conflicts_with_all = ["config", "check_config", "workbench_worker", "verify_export", "asset_gc", "workspace_relocate", "workspace_identities", "session_retention"])]
+    workspace_rpc: Option<PathBuf>,
+    /// Run one fixed-workspace Core on a private stdin/stdout transport.
+    #[arg(long, value_name = "DATA_DIR", requires = "worker_workspace", conflicts_with_all = ["check_config", "verify_export", "asset_gc", "workspace_relocate", "workspace_identities", "session_retention"])]
+    workbench_worker: Option<PathBuf>,
+    #[arg(long, value_name = "CANONICAL_ROOT", requires = "workbench_worker")]
+    worker_workspace: Option<PathBuf>,
+    /// Core-assigned immutable identity of the fixed worker (private protocol).
+    #[arg(long, value_name = "UUID", requires = "workbench_worker")]
+    worker_workspace_id: Option<uuid::Uuid>,
+    #[arg(long, requires_all = ["workbench_worker", "worker_workspace_id"])]
+    worker_default_store: bool,
+    #[arg(long, value_name = "PATH", requires = "workbench_worker")]
+    worker_protect_path: Vec<PathBuf>,
+    #[arg(long, value_name = "PRIVATE_DIR", requires = "workbench_worker")]
+    worker_provider_data: Option<PathBuf>,
+    #[arg(long, value_name = "PRIVATE_DIR", requires = "workbench_worker")]
+    worker_harness_data: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "workbench_worker")]
+    worker_credential_reservation_preface: bool,
+    #[arg(long, value_name = "PRIVATE_DIR", requires = "workbench_worker")]
+    worker_protect: Vec<PathBuf>,
+    /// Host-owned workbench settings directory (private worker protocol).
+    #[arg(long, value_name = "PRIVATE_DIR", requires_all = ["workbench_worker", "worker_protect"])]
+    worker_global_settings_dir: Option<PathBuf>,
+    #[arg(long, value_name = "BUNDLE", conflicts_with_all = ["config", "check_config"])]
+    verify_export: Option<PathBuf>,
+    #[arg(long, value_name = "DATA_DIR", conflicts_with_all = ["config", "check_config", "verify_export"])]
+    asset_gc: Option<PathBuf>,
+    #[arg(long, value_name = "PLAN_SHA256", requires = "asset_gc")]
+    asset_gc_apply: Option<String>,
+    /// Release optional request diagnostics older than this instant, after exact replay.
+    #[arg(long, value_name = "RFC3339", requires = "asset_gc")]
+    asset_gc_debug_before: Option<String>,
+    #[arg(long, value_name = "DATA_DIR", conflicts_with_all = ["config", "check_config", "verify_export", "asset_gc"])]
+    workspace_relocate: Option<PathBuf>,
+    #[arg(long = "workspace-id", requires_all = ["workspace_relocate", "relocate_path"])]
+    relocate_id: Option<uuid::Uuid>,
+    #[arg(long = "workspace-root", value_name = "NEW_ROOT", requires_all = ["workspace_relocate", "relocate_id"])]
+    relocate_path: Option<PathBuf>,
+    #[arg(long, value_name = "PLAN_SHA256", requires_all = ["workspace_relocate", "relocate_id", "relocate_path"])]
+    workspace_relocate_apply: Option<String>,
+    #[arg(long, value_name = "DATA_DIR", conflicts_with_all = ["config","check_config","verify_export","asset_gc","workspace_relocate"])]
+    workspace_identities: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "ROOT",
+        requires = "workspace_identities",
+        group = "workspace_identity_action"
+    )]
+    workspace_new_root: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "UUID",
+        requires = "workspace_identities",
+        group = "workspace_identity_action"
+    )]
+    workspace_select_id: Option<uuid::Uuid>,
+    #[arg(long, value_name = "PLAN_SHA256", requires_all = ["workspace_identities","workspace_identity_action"])]
+    workspace_identity_apply: Option<String>,
+    #[arg(long,value_name="DATA_DIR",requires="retention_session",conflicts_with_all=["config","check_config","verify_export","asset_gc","workspace_relocate","workspace_identities"])]
+    session_retention: Option<PathBuf>,
+    #[arg(
+        long = "session-id",
+        value_name = "UUID",
+        requires = "session_retention"
+    )]
+    retention_session: Vec<uuid::Uuid>,
+    #[arg(
+        long,
+        value_name = "FULL_RECORD_ZIP",
+        requires = "session_retention",
+        group = "retention_evidence"
+    )]
+    record_archive: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "BACKUP_DIR",
+        requires = "session_retention",
+        group = "retention_evidence"
+    )]
+    full_backup: Option<PathBuf>,
+    #[arg(long,value_name="PLAN_SHA256",requires_all=["session_retention","retention_evidence"])]
+    session_retention_apply: Option<String>,
+}
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run(Arguments::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("progressive-agent: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+async fn run(arguments: Arguments) -> Result<()> {
+    if let Some(socket) = &arguments.workspace_rpc {
+        return workspace_rpc(socket).await;
+    }
+    if let Some(path) = arguments.verify_export {
+        return tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)
+                .context("cannot open replay bundle")?
+                .take((progressive_agent::bundle::MAX_BUNDLE_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .context("cannot read replay bundle")?;
+            anyhow::ensure!(
+                bytes.len() <= progressive_agent::bundle::MAX_BUNDLE_BYTES,
+                "replay bundle exceeds size limit"
+            );
+            let report = progressive_agent::bundle::verify_bundle(&bytes)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("offline replay task failed")?;
+    }
+    if let Some(data) = arguments.asset_gc {
+        return tokio::task::spawn_blocking(move || {
+            let report = progressive_agent::storage::maintain_assets_with_debug_cutoff(
+                &data,
+                arguments.asset_gc_apply.as_deref(),
+                arguments.asset_gc_debug_before.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("offline asset maintenance task failed")?;
+    }
+    if let Some(data) = arguments.workspace_relocate {
+        return tokio::task::spawn_blocking(move || {
+            let target = arguments
+                .relocate_id
+                .zip(arguments.relocate_path.as_deref());
+            let report = progressive_agent::storage::relocate_workspace(
+                &data,
+                target,
+                arguments.workspace_relocate_apply.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("offline workspace relocation task failed")?;
+    }
+    if let Some(data) = arguments.workspace_identities {
+        return tokio::task::spawn_blocking(move || {
+            use progressive_agent::storage::{
+                WorkspaceIdentityAction, manage_workspace_identities,
+            };
+            let action = if let Some(path) = arguments.workspace_new_root.as_deref() {
+                Some(WorkspaceIdentityAction::New(path))
+            } else {
+                arguments
+                    .workspace_select_id
+                    .map(WorkspaceIdentityAction::Select)
+            };
+            let report = manage_workspace_identities(
+                &data,
+                action,
+                arguments.workspace_identity_apply.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("offline workspace identity task failed")?;
+    }
+    if let Some(data) = arguments.session_retention {
+        return tokio::task::spawn_blocking(move || {
+            let report = progressive_agent::storage::retire_sessions(
+                &data,
+                &arguments.retention_session,
+                arguments.record_archive.as_deref(),
+                arguments.full_backup.as_deref(),
+                arguments.session_retention_apply.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("offline session retention failed")?;
+    }
+    // The offline paths returned above, before this point: maintenance/replay
+    // verification must never parse configuration or environment overrides.
+    // Config::load reads only the allowlisted configuration names; credential
+    // values (PA_PROVIDER_API_KEY, PA_DEBUG_UI_TOKEN) are never read, and
+    // --check-config below performs no filesystem creation, network access or
+    // service startup.
+    let worker_config_path = if arguments.workbench_worker.is_some() {
+        arguments
+            .config
+            .as_deref()
+            .map(std::fs::canonicalize)
+            .transpose()
+            .context("cannot resolve worker base configuration")?
+    } else {
+        None
+    };
+    let config_path = worker_config_path
+        .as_deref()
+        .or(arguments.config.as_deref());
+    let worker = if let Some(data) = arguments.workbench_worker.as_deref() {
+        Some(
+            WorkerBinding::new(
+                arguments
+                    .worker_workspace
+                    .as_deref()
+                    .expect("worker requires --worker-workspace"),
+                data,
+                &arguments.worker_protect,
+                config_path,
+                arguments.worker_default_store,
+            )?
+            .with_provider_data(arguments.worker_provider_data.as_deref())?
+            .with_harness_data(arguments.worker_harness_data.as_deref())?
+            .with_global_settings_dir(arguments.worker_global_settings_dir.as_deref())?,
+        )
+    } else {
+        None
+    };
+    let (mut config, explicit_workspace) = if let Some(worker) = &worker {
+        let mut config = Config::load_with_env(config_path, |name| match name {
+            "PA_DATA_DIR" | "PA_WORKSPACE_DIR" | "PA_INGRESS_CONFIG_JSON" => None,
+            _ => std::env::var_os(name),
+        })?;
+        worker.apply(&mut config);
+        (config, true)
+    } else {
+        Config::load_tracking_workspace(config_path, |name| std::env::var_os(name))?
+    };
+    if let Some(data) = &arguments.workspace_state {
+        anyhow::ensure!(
+            config.workspaces.is_none(),
+            "select [workspaces] or CLI workspace settings, not both"
+        );
+        config.workspaces = Some(progressive_agent::config::WorkspaceServiceConfig {
+            data_dir: data.clone(),
+            allowed_roots: arguments.workspace_allow_root.clone(),
+        });
+    }
+    config.validate()?;
+    // The Linux workspaces socket has a hard AF_UNIX pathname budget, but only
+    // modes that bind it pay that budget: a legacy single workspace and a
+    // workbench worker never create the socket. `--check-config` cannot be
+    // combined with those flags, so it validates the mode it would start.
+    let socket_layout = WorkspaceSocketPath::for_startup(
+        worker.is_some(),
+        arguments.legacy_single_workspace,
+        arguments.headless,
+        config.workspaces.is_some(),
+        cfg!(target_os = "linux"),
+    );
+    config.validate_workspaces_socket_paths(socket_layout)?;
+    if arguments.check_config {
+        // Advisory only: a model window below the measured empty-history request
+        // envelope is unusable with the default tool set, but the same model
+        // can work after tools are removed, so this never fails the check.
+        for diagnostic in config.context_window_diagnostics()? {
+            eprintln!("progressive-agent: warning: {diagnostic}");
+        }
+        println!(
+            "Core configuration valid; logical client limit={}. Plugin configuration is validated during startup.",
+            config.max_clients
+        );
+        return Ok(());
+    }
+    if worker.is_none() {
+        if arguments.legacy_single_workspace {
+            anyhow::ensure!(
+                config.workspaces.is_none(),
+                "legacy startup cannot use [workspaces]"
+            );
+        } else if cfg!(target_os = "linux") || config.workspaces.is_some() || arguments.headless {
+            return run_workspaces(&config, config_path, arguments.headless, explicit_workspace)
+                .await;
+        } else {
+            anyhow::ensure!(
+                explicit_workspace
+                    || workspace_state_exists(&config.data_dir.join("storage.sqlite3"))?
+                    || WorkspaceSettings::new(&config.data_dir, &config.workspace_dir)
+                        .startup()
+                        .1
+                        == progressive_agent::workspace_settings::WorkspaceSource::Settings,
+                "the multi-workspace service is available on Linux only; use --legacy-single-workspace for a standalone Core"
+            );
+        }
+    }
+    // Workspace overlay is resolved before Storage binds the path and before
+    // ToolHost is built. Saving later never hot-switches this process.
+    let (workspace_owner, workspace_warning) = if worker.is_none() {
+        let owner = WorkspaceSettings::new(config.data_dir.clone(), config.workspace_dir.clone());
+        let (workspace_effective, _, warning) = owner.startup();
+        config.workspace_dir = workspace_effective;
+        (Some(owner), warning)
+    } else {
+        (None, None)
+    };
+    let base_catalog = config.effective_catalog()?;
+    let ssh_credentials = || {
+        config
+            .ssh
+            .connections
+            .values()
+            .map(|c| c.identity_file.as_path())
+    };
+    if let Some(worker) = &worker {
+        worker.recheck()?;
+        for path in base_catalog
+            .credential_file_paths()
+            .chain(ssh_credentials())
+        {
+            worker.check_credential(path)?;
+        }
+        worker.pin_data_directory()?;
+    }
+    let mut worker_pipes = worker
+        .as_ref()
+        .map(|_| WorkerPipes::from_stdio())
+        .transpose()?;
+    let credential_reservations = if arguments.worker_credential_reservation_preface {
+        worker_pipes
+            .as_mut()
+            .context("worker credential preface requires private stdin")?
+            .read_credential_reservations()
+            .await?
+    } else {
+        Vec::new()
+    };
+    let data_dir = config.data_dir.clone();
+    let workspace = config.workspace_dir.clone();
+    let expected_workspace = arguments.worker_workspace_id;
+    let storage_settings = config.storage;
+    let storage = tokio::task::spawn_blocking(move || match expected_workspace {
+        Some(id) => {
+            Storage::open_fixed_workspace_with_settings(&data_dir, &workspace, id, storage_settings)
+        }
+        None => Storage::open_with_settings(&data_dir, &workspace, storage_settings),
+    })
+    .await
+    .context("storage initialization task failed")??;
+    let worker_workspace_id = worker
+        .as_ref()
+        .map(|worker| worker.persistent_workspace_id(&storage))
+        .transpose()?;
+    let log_dir = config.data_dir.join("logs");
+    create_log_directory(&log_dir)?;
+    let _logger = Logger::try_with_str(&config.log_level)?
+        .log_to_file(
+            FileSpec::default()
+                .directory(&log_dir)
+                .basename("core")
+                .suppress_timestamp(),
+        )
+        .duplicate_to_stderr(Duplicate::All)
+        .rotate(
+            Criterion::Size(10_000_000),
+            Naming::Numbers,
+            Cleanup::KeepLogFiles(5),
+        )
+        .start()?;
+    if let Some(warning) = &workspace_warning {
+        log::warn!("{warning}; using configured workspace");
+    }
+    let workspace_display = std::fs::canonicalize(&config.workspace_dir)
+        .context("canonicalize effective workspace directory")?
+        .to_string_lossy()
+        .into_owned();
+    // Ingress overlay is a startup input. A valid file overrides the TOML/ENV
+    // ingress before host::run; save/reset never hot-apply to this process.
+    let ingress_startup = if worker.is_none() {
+        let owner = IngressSettings::new(config.data_dir.clone(), config.ingress.clone());
+        let (ingress_effective, source, warning) = owner.startup();
+        config.ingress = ingress_effective;
+        if let Some(warning) = &warning {
+            log::warn!("{warning}; using configured ingress settings");
+        }
+        Some((owner, source, warning))
+    } else {
+        None
+    };
+    // Harness overlay: TOML/ENV values are the reset baseline; a valid overlay
+    // is layered on top. An unusable file is reported with a static code and
+    // kept on disk while startup continues with the configured values.
+    let harness_base = EditableSettings {
+        runtime: progressive_agent::runtime::RuntimeSettings {
+            team_enabled_by_default: false,
+            ..config.runtime.clone()
+        },
+        prompts: config.prompts.clone(),
+        tools: config.tools.clone(),
+    };
+    let harness_data = worker
+        .as_ref()
+        .and_then(|binding| binding.harness_data())
+        .unwrap_or(&config.data_dir);
+    let harness_owner = HarnessSettings::new(harness_data.to_path_buf(), harness_base.clone());
+    let (harness_effective, harness_source, harness_revision, harness_warning) =
+        harness_owner.startup();
+    let harness_read_only = HarnessReadOnly {
+        data_dir: harness_data.to_string_lossy().into_owned(),
+        workspace_dir: workspace_display.clone(),
+        max_clients: config.max_clients,
+        ingress_name: ingress_startup
+            .as_ref()
+            .map_or_else(String::new, |_| config.ingress.name.clone()),
+    };
+    let core = Core::new_with_session_defaults(
+        storage,
+        config.max_clients,
+        worker.is_none() && config.runtime.team_enabled_by_default,
+    );
+    core.configure_office_preview(&config.workspace_dir, &config.data_dir)?;
+    if let Some(owner) = workspace_owner {
+        core.configure_workspace_settings(owner, workspace_display)?;
+    }
+    if let Some((owner, source, warning)) = ingress_startup {
+        core.configure_ingress_settings(
+            owner,
+            IngressInfo {
+                name: config.ingress.name.clone(),
+                command: config.ingress.command.clone(),
+                args_count: config.ingress.args.len(),
+                cwd: config.ingress.cwd.clone(),
+                env_allowlist: config.ingress.env_allowlist.clone(),
+            },
+            source,
+            warning,
+        )?;
+        core.configure_plugin_status(config.ingress.name.clone())?;
+    }
+    core.configure_harness(HarnessStartup {
+        owner: harness_owner,
+        base: harness_base,
+        live_tools: harness_effective.tools.clone(),
+        effective_tools: harness_effective.tools.clone(),
+        source: harness_source,
+        revision: harness_revision,
+        warning: harness_warning,
+        read_only: harness_read_only,
+    })?;
+    let mut tool_host = ToolHost::new(&config.workspace_dir, harness_effective.tools.clone())?;
+    let mut protected_paths = vec![config.data_dir.clone()];
+    if let Some(path) = arguments.config.as_ref() {
+        protected_paths.push(path.clone());
+    }
+    if let Some(worker) = &worker {
+        protected_paths.extend(worker.private_paths().map(std::path::Path::to_path_buf));
+        protected_paths.extend(
+            arguments
+                .worker_protect_path
+                .iter()
+                // The entire DataDir is already protected. Don't pin an
+                // individual managed key generation that may be pruned.
+                .filter(|path| !path.starts_with(&config.data_dir) && path.exists())
+                .cloned(),
+        );
+    }
+    // A durable overlay inside the owned data directory takes precedence over
+    // the TOML catalog. An unusable file is reported and ignored instead of
+    // stopping startup: the configured catalog stays the safe fallback, and the
+    // base catalog is retained so `provider.settings.reset` can restore it.
+    let provider_data = worker
+        .as_ref()
+        .and_then(|binding| binding.provider_data())
+        .unwrap_or(&config.data_dir);
+    let mut provider_settings =
+        ProviderSettings::new(provider_data.to_path_buf(), base_catalog.clone());
+    let (catalog, source) = provider_settings.startup();
+    if let Some(worker) = &worker {
+        // The active overlay obeys the same workspace binding as the base TOML.
+        for path in catalog.credential_file_paths() {
+            worker.check_credential(path)?;
+        }
+        // Use the supervisor's original reservations, not the files a
+        // freshly launched worker happened to load from disk.
+        provider_settings.pin_workbench_credentials(
+            &credential_reservations,
+            arguments.worker_global_settings_dir.as_deref(),
+        )?;
+        provider_settings.check_workbench_credentials(provider_settings.base())?;
+    }
+    for path in &protected_paths {
+        tool_host.protect(path)?;
+    }
+    tool_host.reserve_workbench_credentials(&credential_reservations)?;
+    tool_host.protect_credentials(
+        provider_settings
+            .base()
+            .credential_file_paths()
+            .chain(ssh_credentials()),
+    )?;
+    // Keep the existing KB import exclusion for files present at startup.
+    // A missing reference is still reserved by the shared ToolHost guard.
+    protected_paths.extend(
+        catalog
+            .credential_file_paths()
+            .chain(provider_settings.base().credential_file_paths())
+            .chain(ssh_credentials())
+            .filter(|path| path.exists())
+            .map(std::path::Path::to_path_buf),
+    );
+    core.configure_kb(
+        config.workspace_dir.clone(),
+        progressive_agent::kb::KbLimits::default(),
+        protected_paths,
+    )?;
+    core.configure_catalog_runtime_with_provider_settings(
+        Arc::new(tool_host),
+        catalog,
+        Some(provider_settings),
+        source,
+        harness_effective.prompts.clone(),
+        harness_effective.runtime.clone(),
+    )
+    .await?;
+    if let Some(worker) = &worker {
+        worker.install_global_settings_reader(&core)?;
+    }
+    core.configure_exports(config.data_dir.clone(), config.exports.clone())
+        .await?;
+    let cancellation = CancellationToken::new();
+    let signal = cancellation.clone();
+    let signal_task = tokio::spawn(async move {
+        let _ = wait_for_signal().await;
+        signal.cancel();
+    });
+    let result = if let Some(worker) = worker {
+        worker
+            .serve(
+                Arc::clone(&core),
+                worker_workspace_id.expect("worker was bound"),
+                &config,
+                worker_pipes.expect("worker has private stdio"),
+                cancellation,
+            )
+            .await
+    } else {
+        host::run(&config, Arc::clone(&core), cancellation).await
+    };
+    core.shutdown();
+    core.drain_runtime(
+        std::time::Duration::from_millis(config.ingress.shutdown_timeout_ms)
+            .saturating_add(std::time::Duration::from_secs(5)),
+    )
+    .await;
+    signal_task.abort();
+    result
+}
+fn workspace_state_exists(path: &std::path::Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("cannot inspect existing workspace state"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn standalone_workspace_binding(
+    data: PathBuf,
+    root: PathBuf,
+    has_database: bool,
+    explicit_workspace: bool,
+    storage_settings: progressive_agent::storage::StorageSettings,
+) -> Result<progressive_agent::workspaces::DefaultWorkspace> {
+    let (root, saved_id) = if has_database {
+        let (root, id) = Storage::existing_default_workspace(&data, &root, !explicit_workspace)
+            .context("cannot read the existing standalone workspace binding; keep its root or choose separate Core data")?;
+        (root, Some(id))
+    } else {
+        let root = root
+            .canonicalize()
+            .context("cannot resolve default workspace")?;
+        (root, None)
+    };
+    anyhow::ensure!(
+        root.is_dir() && root.parent().is_some(),
+        "default workspace must be an existing non-root directory"
+    );
+    let id = match saved_id {
+        Some(id) => id,
+        None => Storage::open_default_workspace_with_settings(&data, &root, storage_settings)?
+            .selected_workspace_id(),
+    };
+    Ok(progressive_agent::workspaces::DefaultWorkspace {
+        root,
+        data: data.canonicalize()?,
+        id,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn normalize_dir_path(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+
+    if let Ok(resolved) = path.canonicalize() {
+        return resolved;
+    }
+    if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
+        let parent = if parent.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(resolved_parent) = parent.canonicalize() {
+            return resolved_parent.join(leaf);
+        }
+    }
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    for ancestor in normalized.ancestors() {
+        if let Ok(resolved) = ancestor.canonicalize() {
+            return match normalized.strip_prefix(ancestor) {
+                Ok(suffix) if !suffix.as_os_str().is_empty() => resolved.join(suffix),
+                _ => resolved,
+            };
+        }
+    }
+    normalized
+}
+
+#[cfg(target_os = "linux")]
+async fn run_workspaces(
+    config: &Config,
+    config_path: Option<&std::path::Path>,
+    headless: bool,
+    explicit_workspace: bool,
+) -> Result<()> {
+    use progressive_agent::workspaces::{HostIngressStartup, Options, run};
+    use tokio::sync::oneshot;
+
+    let stop = CancellationToken::new();
+    let signal_stop = stop.clone();
+    let signal = tokio::spawn(async move {
+        let _ = wait_for_signal().await;
+        signal_stop.cancel();
+    });
+    let cwd = std::env::current_dir()?;
+    let core = std::env::current_exe()?;
+    let (data, roots, default_workspace, host_settings_dir, provider_data) = if let Some(settings) =
+        &config.workspaces
+    {
+        (
+            settings.data_dir.clone(),
+            settings.allowed_roots.clone(),
+            None,
+            cwd.join(&settings.data_dir),
+            None,
+        )
+    } else {
+        // Use the account of the Core service, not the launch directory or a
+        // browser-supplied path. Resolving a picker root does not register it.
+        use nix::unistd::{User, geteuid};
+        let home = User::from_uid(geteuid())
+            .ok()
+            .flatten()
+            .map(|user| user.dir)
+            .filter(|dir| dir.is_absolute())
+            .and_then(|dir| dir.canonicalize().ok())
+            .filter(|dir| dir.is_dir() && dir.parent().is_some());
+
+        let owner = WorkspaceSettings::new(&config.data_dir, &config.workspace_dir);
+        let (root, source, warning) = owner.startup();
+        if let Some(warning) = warning {
+            eprintln!("progressive-agent: {warning}");
+        }
+        let explicit_workspace = explicit_workspace
+            || source == progressive_agent::workspace_settings::WorkspaceSource::Settings;
+        let has_database = workspace_state_exists(&config.data_dir.join("storage.sqlite3"))?;
+        if !has_database && !explicit_workspace {
+            anyhow::ensure!(
+                !workspace_state_exists(&config.data_dir.join("instance.lock"))?,
+                "standalone workspace state is incomplete; use a separate Core data directory"
+            );
+            // Keep the registry and shared host settings in their original
+            // locations, without creating a standalone database or identity.
+            let parent = progressive_agent::workspaces::prepare_state_parent(&config.data_dir)?;
+            (
+                parent.join("workspaces"),
+                home.into_iter().collect(),
+                None,
+                parent.clone(),
+                Some(parent),
+            )
+        } else {
+            let configured_data = config.data_dir.clone();
+            let storage_settings = config.storage;
+            let workspace = tokio::task::spawn_blocking(move || {
+                standalone_workspace_binding(
+                    configured_data,
+                    root,
+                    has_database,
+                    explicit_workspace,
+                    storage_settings,
+                )
+            })
+            .await
+            .context("default workspace lookup task failed")??;
+            let prior_root = workspace
+                .root
+                .parent()
+                .filter(|p| p.parent().is_some())
+                .unwrap_or(&workspace.root);
+            let roots = match home {
+                Some(home) if !prior_root.starts_with(&home) && !home.starts_with(prior_root) => {
+                    // Preserve access to already registered siblings of external projects.
+                    vec![home, prior_root.to_owned()]
+                }
+                Some(home) => vec![home],
+                None => vec![prior_root.to_owned()],
+            };
+            let host_settings_dir = workspace.data.clone();
+            (
+                workspace.data.join("workspaces"),
+                roots,
+                Some(workspace),
+                host_settings_dir.clone(),
+                Some(host_settings_dir),
+            )
+        }
+    };
+    // Load durable ingress overlay from host_settings_dir BEFORE starting
+    // workspace ingress so saved ingress-settings.json takes effect on restart.
+    let ingress_owner = IngressSettings::new(host_settings_dir.clone(), config.ingress.clone());
+    let (ingress_effective, ingress_source, ingress_warning) = ingress_owner.startup();
+    if let Some(warning) = &ingress_warning {
+        eprintln!("progressive-agent: {warning}; using configured ingress settings");
+    }
+    let ingress_startup = HostIngressStartup {
+        base: config.ingress.clone(),
+        current: IngressInfo {
+            name: ingress_effective.name.clone(),
+            command: ingress_effective.command.clone(),
+            args_count: ingress_effective.args.len(),
+            cwd: ingress_effective.cwd.clone(),
+            env_allowlist: ingress_effective.env_allowlist.clone(),
+        },
+        source: ingress_source,
+        warning: ingress_warning,
+    };
+    let mut ingress_config = config.clone();
+    ingress_config.ingress = ingress_effective;
+    // Managed browser credential storage must not use an existing standalone
+    // data directory. This path is never opened by a worker as its store.
+    ingress_config.data_dir = data.clone();
+
+    let configured_data = cwd.join(&config.data_dir);
+    let mut protected_paths = if config.workspaces.is_some()
+        && normalize_dir_path(&configured_data) == normalize_dir_path(&host_settings_dir)
+    {
+        Vec::new()
+    } else {
+        vec![configured_data]
+    };
+    let base_catalog = config.effective_catalog()?;
+    let mut provider_credential_paths: Vec<_> = base_catalog
+        .credential_file_paths()
+        .map(std::path::Path::to_path_buf)
+        .collect();
+    // Both implicit and explicit `[workspaces]` modes share host_settings_dir.
+    let (catalog, _) = ProviderSettings::new(host_settings_dir.clone(), base_catalog).startup();
+    provider_credential_paths.extend(
+        catalog
+            .credential_file_paths()
+            .map(std::path::Path::to_path_buf),
+    );
+    protected_paths.extend(
+        config
+            .ssh
+            .connections
+            .values()
+            .map(|c| cwd.join(&c.identity_file)),
+    );
+    // Only pass environment names, not credential values. Non-GUI clients
+    // authenticate as the local service owner and use no browser secret.
+    let mut remove_env = vec![
+        "PA_DEBUG_UI_TOKEN".to_owned(),
+        "PA_CORE_WORKSPACE_SOCKET".to_owned(),
+    ];
+    if let Some(name) = ingress_config
+        .ingress
+        .config
+        .get("token_env")
+        .and_then(serde_json::Value::as_str)
+        && !remove_env.iter().any(|item| item == name)
+    {
+        remove_env.push(name.to_owned());
+    }
+    if let Ok(program) = host::executable(&ingress_config) {
+        protected_paths.push(
+            ingress_config
+                .ingress
+                .cwd
+                .as_deref()
+                .unwrap_or(&cwd)
+                .join(program),
+        );
+    }
+    let (tx, rx) = oneshot::channel();
+    let mut service = tokio::spawn(run(
+        Options {
+            core,
+            config: config_path.map(|path| cwd.join(path)),
+            data,
+            roots,
+            provider_data,
+            provider_credential_paths,
+            default_workspace,
+            team_enabled_by_default: config.runtime.team_enabled_by_default,
+            startup_reminders: config.runtime.reminder_settings(),
+            protected_paths,
+            remove_env,
+            base_config: Some(config.clone()),
+            ingress_startup: Some(ingress_startup),
+        },
+        stop.clone(),
+        tx,
+    ));
+    let result = match rx.await {
+        Ok(socket) => {
+            eprintln!(
+                "progressive-agent: Core workspaces ready at {}",
+                socket.display()
+            );
+            let ingress = (!headless).then(|| {
+                let stop = stop.clone();
+                tokio::spawn(async move {
+                    host::run_workspace_ingress(&ingress_config, &socket, stop).await
+                })
+            });
+            let result = (&mut service)
+                .await
+                .context("Core workspace service task failed");
+            stop.cancel();
+            if let Some(task) = ingress {
+                let _ = task.await;
+            }
+            result.and_then(|result| result)
+        }
+        Err(_) => match (&mut service)
+            .await
+            .context("Core workspace service task failed")
+        {
+            Ok(Ok(())) if stop.is_cancelled() => Ok(()),
+            Ok(Ok(())) => Err(anyhow::anyhow!(
+                "Core workspace service stopped before readiness"
+            )),
+            Ok(Err(error)) | Err(error) => Err(error),
+        },
+    };
+    signal.abort();
+    result
+}
+
+#[cfg(target_os = "linux")]
+async fn workspace_rpc(path: &std::path::Path) -> Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use pa_plugin_protocol as wire;
+    use std::{
+        io::Read as _,
+        os::unix::fs::{FileTypeExt, MetadataExt},
+        path::Path,
+    };
+    use tokio::net::UnixStream;
+    use tokio_util::codec::{Framed, LinesCodec};
+
+    let input = tokio::task::spawn_blocking(|| -> Result<String> {
+        let mut input = String::new();
+        std::io::stdin()
+            .take(wire::MAX_FRAME_BYTES as u64 + 2)
+            .read_to_string(&mut input)?;
+        let line = input.trim_end_matches(['\n', '\r']);
+        anyhow::ensure!(
+            !line.is_empty() && line.len() <= wire::MAX_FRAME_BYTES && !line.contains(['\n', '\r']),
+            "provide exactly one bounded NDJSON request on stdin"
+        );
+        Ok(line.to_owned())
+    })
+    .await??;
+    fn endpoint_id(path: &Path, uid: u32) -> Result<[(u64, u64); 2]> {
+        let dir = std::fs::symlink_metadata(path.parent().context("Core socket has no parent")?)?;
+        let socket = std::fs::symlink_metadata(path)?;
+        anyhow::ensure!(
+            dir.is_dir()
+                && dir.uid() == uid
+                && dir.mode() & 0o777 == 0o700
+                && socket.file_type().is_socket()
+                && socket.uid() == uid
+                && socket.mode() & 0o777 == 0o600,
+            "Core workspace socket must be owned by the local user in a private directory"
+        );
+        Ok([(dir.dev(), dir.ino()), (socket.dev(), socket.ino())])
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        let uid = nix::unistd::geteuid().as_raw();
+        let identity = endpoint_id(path, uid)?;
+        let stream = UnixStream::connect(path)
+            .await
+            .context("cannot connect to local Core workspaces")?;
+        anyhow::ensure!(
+            stream.peer_cred()?.uid() == uid && endpoint_id(path, uid)? == identity,
+            "Core workspace socket identity changed while connecting"
+        );
+        let mut transport = Framed::new(
+            stream,
+            LinesCodec::new_with_max_length(wire::MAX_FRAME_BYTES),
+        );
+        transport.send(input).await?;
+        let reply = transport
+            .next()
+            .await
+            .context("Core disconnected before replying")??;
+        println!("{reply}");
+        Ok(())
+    })
+    .await
+    .context("Core workspace RPC timed out")?
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn workspace_rpc(_path: &std::path::Path) -> Result<()> {
+    anyhow::bail!("Core multi-workspace service is available on Linux only")
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn run_workspaces(
+    _config: &Config,
+    _config_path: Option<&std::path::Path>,
+    _headless: bool,
+    _explicit_workspace: bool,
+) -> Result<()> {
+    anyhow::bail!("Core multi-workspace service is available on Linux only")
+}
+
+fn create_log_directory(path: &std::path::Path) -> Result<()> {
+    if path.exists() {
+        let meta = std::fs::symlink_metadata(path)?;
+        anyhow::ensure!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "log directory must be a real directory"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            anyhow::ensure!(
+                meta.permissions().mode() & 0o077 == 0,
+                "log directory must be private (0700)"
+            );
+        }
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    Ok(())
+}
+async fn wait_for_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! { result=tokio::signal::ctrl_c()=>result?, _=terminate.recv()=>{} }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::normalize_dir_path;
+
+    #[test]
+    fn normalize_dir_path_matches_relative_dot_parent_and_symlink_forms() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+
+        let expected = root.join("state");
+        assert_eq!(normalize_dir_path(&root.join("./state")), expected);
+        assert_eq!(normalize_dir_path(&root.join("state")), expected);
+        assert_eq!(normalize_dir_path(&sub.join("../state")), expected);
+        assert_eq!(normalize_dir_path(&alias.join("state")), expected);
+        assert_ne!(normalize_dir_path(&root.join("other-state")), expected);
+
+        std::fs::create_dir(&expected).unwrap();
+        assert_eq!(normalize_dir_path(&root.join("./state")), expected);
+        assert_eq!(normalize_dir_path(&alias.join("state")), expected);
+    }
+}

@@ -1,0 +1,198 @@
+export const TRANSCRIPT_WINDOW='session.transcript.window';
+export const LIVE_MESSAGES=Object.freeze({count:320,bytes:3*1024*1024});
+export const LIVE_EVENTS=Object.freeze({count:256,bytes:1024*1024});
+const timeline=()=>({eventReady:false,messageReady:false,legacyLimited:false,legacyNextRead:{},lateLimited:false,liveBefore:null,
+  initialRequest:null,initialError:false,older:null,request:null,error:''});
+
+// The sole owner of the selected session and its generation.
+export function createState() {
+  return {session:null, epoch:0, connectionEpoch:0, sessionStateStale:false, sessionLifecycleRevocation:null, authenticated:false, workbench:false, workspaceId:null, workbenchArchived:false, capabilities:new Set(), hostCapabilities:new Set(), info:null, workspaceLifecycle:null, workspaceLifecycleLoading:false,
+    catalog:null, sessions:[], sessionQuery:'', filter:'active', listRequest:0, data:null,
+    events:new Map(), eventCursor:'0', messages:new Map(), transcriptCursor:'0', timeline:timeline(),
+    preview:null, retiredPreviewKeys:new Set(), interruptedPreviews:[], drafts:new Map(), imageDrafts:new Map(), pendingSubmissions:new Map(), permissionUpdates:new Map(), promptDirty:false,
+    modelDirty:false, approvals:[], approvalMutation:0, approvalChecks:new Map(), questions:[], questionMutation:0, exportContext:null, busy:new Set()};
+}
+export function context(s) { return Object.freeze({session_id:s.session?.id ?? null, epoch:s.epoch}); }
+export function current(s,c) { return s.authenticated && s.epoch===c.epoch && (s.session?.id ?? null)===c.session_id; }
+// Scope recovery by workspace and session within the current login lifetime.
+export function isTerminalApprovalStatus(status) { return status==='approved'||status==='denied'; }
+export function approvalScope(s) { return JSON.stringify([s.workbench,s.workspaceId,s.session?.id??null]); }
+export function approvalChecks(s,scope=approvalScope(s)) { return s.approvalChecks.get(scope); }
+export function pendingApprovalId(s) {
+  const id=s.data?.pending_approval_id??s.data?.session?.pending_approval_id;
+  return id&&!isTerminalApprovalStatus(approvalChecks(s)?.get(id)?.result)?id:null;
+}
+const SESSION_HASH_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function sessionHash(id) {
+  return typeof id === 'string' && SESSION_HASH_ID.test(id) ? '#session=' + id.toLowerCase() : '';
+}
+export function sessionFromHash(hash, sessions) {
+  const wanted=sessionIdFromHash(hash);
+  if (!wanted || !Array.isArray(sessions)) return null;
+  return sessions.find(session => typeof session?.id === 'string' && session.id.toLowerCase() === wanted) ?? null;
+}
+export function sessionIdFromHash(hash) {
+  const match=/^#session=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(String(hash??''));
+  return match?match[1].toLowerCase():null;
+}
+export function selectSession(s,session) {
+  s.epoch++; s.session=session; s.data=null; s.sessionStateStale=false; s.events=new Map(); s.messages=new Map();
+  s.eventCursor='0'; s.transcriptCursor='0'; s.timeline=timeline(); s.preview=null; s.retiredPreviewKeys=new Set();
+  s.promptDirty=false; s.modelDirty=false; s.approvals=[]; s.approvalMutation=0; s.questions=[];
+  s.exportContext=null; s.busy=new Set();
+  return context(s);
+}
+export function decimal(value) {
+  if (typeof value !== 'string' || !/^(0|[1-9][0-9]*)$/.test(value)) throw new Error('Invalid decimal sequence');
+  return BigInt(value);
+}
+export function mergeRecords(map,records,idField='event_id') {
+  for (const record of records) {
+    decimal(record.seq);
+    const key=record[idField];
+    if (typeof key !== 'string' || !key) throw new Error('Missing durable record identity');
+    map.set(key,record);
+  }
+  return [...map.values()].sort((a,b)=>decimal(a.seq)<decimal(b.seq)?-1:decimal(a.seq)>decimal(b.seq)?1:0);
+}
+// Retained JSON is charged at three bytes per UTF-16 unit (covers UTF-8 and
+// two-byte JS strings), plus per-record overhead. Cache only scalar weights.
+const weights=new WeakMap();
+function weight(record){
+  let size=weights.get(record);
+  if(size===undefined){size=JSON.stringify(record).length*3+128;weights.set(record,size);}
+  return size;
+}
+export function retainRecords(map,records,limits,idField='event_id') {
+  const sorted=mergeRecords(map,records,idField);
+  let bytes=0,first=sorted.length;
+  for(let i=sorted.length-1;i>=0&&sorted.length-i<=limits.count;i--){
+    const size=weight(sorted[i]);
+    if(bytes+size>limits.bytes)break;
+    bytes+=size;first=i;
+  }
+  for(let i=0;i<first;i++)map.delete(sorted[i][idField]);
+  return {bytes,dropped:first,firstSeq:sorted[first]?.seq};
+}
+const RETIRED_PREVIEW_LIMIT=256;
+function retirePreview(s,key){
+  s.retiredPreviewKeys.add(key);
+  if(s.retiredPreviewKeys.size>RETIRED_PREVIEW_LIMIT)s.retiredPreviewKeys.delete(s.retiredPreviewKeys.values().next().value);
+}
+
+export function submission(text) {
+  if (!text.trim()) throw new Error('请输入消息内容');
+  if (/^\/[A-Za-z][A-Za-z0-9_-]*(?:\s|$)/.test(text.trim())) return {method:'session.command',params:{command:text}};
+  return {method:'session.submit',params:{text}};
+}
+export function hasUnconfirmedUploadSubmit(s) {
+  return [...s.pendingSubmissions.values()].some(pending=>pending.hasUploads);
+}
+export function workspaceWritable(s) {
+  if(s.workbench&&!s.workspaceId)return false;
+  return s.capabilities.has('workspace.get') ? s.workspaceLifecycle?.execution_available === true : !s.workbenchArchived;
+}
+function sessionRevoked(s) {
+  const revocation=s.sessionLifecycleRevocation;
+  return !!revocation&&current(s,revocation);
+}
+export function activeSession(s) {
+  return !!s.session?.id&&s.data?.metadata?.lifecycle==='active'&&workspaceWritable(s)&&!sessionRevoked(s);
+}
+// A selection or socket generation is not the lifetime of a permission CAS.
+export function permissionScope(s) {
+  if(!s.session?.id||(s.workbench&&!s.workspaceId))return null;
+  return JSON.stringify([s.workbench,s.workspaceId??s.session.workspace_id??null,s.session.id]);
+}
+export function eligibility(s) {
+  const d=s.data, c=d?.configuration ?? s.info?.model_runtime;
+  const life=d?.metadata?.lifecycle;
+  const healthy=!!c && c.storage_poisoned!==true;
+  const settled=!!d && !d.control_persistence_pending && !d.management_pending && healthy;
+  const writable=workspaceWritable(s),revoked=sessionRevoked(s);
+  const active=writable&&life==='active'&&!revoked;
+  const permitted=active&&!d?.controls?.needs_review;
+  const modelReady=!!c&&c.configured===true&&c.ready===true;
+  // Drafting must not depend on a configured model: the operator can write the
+  // message and keep the draft before choosing one. Sending still requires a
+  // ready model, so the submit guard is unchanged (WDA-007).
+  const compose=permitted&&settled;
+  const permission=s.permissionUpdates.get(permissionScope(s));
+  const executionClear=!permission?.pending&&permission?.requiredRevision==null;
+  return {active,life,settled,manage:writable&&settled&&!(revoked&&life==='active')&&!d.active_run_id,
+    compose,send:compose&&modelReady&&executionClear,
+    retrySubmission:!!s.session?.id&&permitted&&executionClear,
+    resume:permitted&&settled&&!d?.active_run_id&&executionClear};
+}
+export const LIVE_SESSION_SETTINGS='session.settings.live';
+export const SESSION_PERMISSION_SET='session.permission.set';
+const sessionSettingMethods=new Set(['session.model.select','session.thinking.set','team.mode.set',SESSION_PERMISSION_SET]);
+// Model, thinking and team settings may apply on a later step. Permissions
+// never change during an active run, even with live settings support.
+export function sessionSettingBlock(s,method,e=eligibility(s)) {
+  if(!s.authenticated||!s.session?.id)return 'no_session';
+  if(!sessionSettingMethods.has(method)||!s.capabilities.has(method))return 'unsupported';
+  if(!s.data)return 'loading';
+  if(!workspaceWritable(s))return 'workspace';
+  if(!e.active)return 'inactive';
+  if(method===SESSION_PERMISSION_SET&&(s.data.active_run_id||pendingApprovalId(s)))return 'running';
+  if(method!=='team.mode.set'&&s.data.controls?.needs_review)return 'needs_review';
+  if(s.data.active_run_id&&!s.capabilities.has(LIVE_SESSION_SETTINGS))return 'legacy_active';
+  if(!e.settled||s.busy.has('action')||s.busy.has('stop'))return 'busy';
+  return null;
+}
+export function outcomeAcknowledgementSupported(s) {
+  return s.capabilities.has('tool.verification.list')&&s.capabilities.has('tool.verification.acknowledge');
+}
+export function outcomeAcknowledgementEligible(s,e=eligibility(s)) {
+  return outcomeAcknowledgementSupported(s)&&e.active&&e.manage&&s.data?.controls?.needs_review===true&&!s.busy.has('stop');
+}
+export function previewKey(p) { return [p.run_id,p.step_id,p.attempt_id].join(':'); }
+// A raw committed event may arrive before the matching display row. Only the
+// pair (or a display row carrying its verified scope) completes the handoff.
+export function committedModelResponse(event,p) {
+  const q=event?.payload;
+  return event?.type==='model.response'&&(!event.session_id||event.session_id===p.session_id)&&
+    (q?.purpose==='main'||q?.purpose==null)&&q?.run_id===p.run_id&&q?.step_id===p.step_id;
+}
+export function publishedResponse(s,p) {
+  for(const row of s.messages.values())if(row.type==='model.response'){
+    if(row.run_id===p.run_id&&row.step_id===p.step_id)return true;
+    if(committedModelResponse(s.events.get(row.event_id),p))return true;
+  }
+  return false;
+}
+export function acceptPreview(s,p) {
+  if (p.session_id!==s.session?.id || !p.run_id || !p.step_id || !p.attempt_id || !p.preview?.message) return false;
+  if (s.data?.active_run_id!==p.run_id || s.data?.controls?.user_stopped || s.data?.control_persistence_pending) return false;
+  if(publishedResponse(s,p)||[...s.events.values()].some(e=>committedModelResponse(e,p)||
+    (e.type==='model.failed'&&(!e.session_id||e.session_id===p.session_id)&&e.payload?.run_id===p.run_id&&
+      e.payload?.step_id===p.step_id&&e.payload?.attempt_id===p.attempt_id)))return false;
+  const key=previewKey(p);
+  if (s.retiredPreviewKeys.has(key)) return false;
+  if (s.preview && previewKey(s.preview)!==key) retirePreview(s,previewKey(s.preview));
+  s.preview=p; return true;
+}
+export function clearPreview(s) { if(s.preview) retirePreview(s,previewKey(s.preview)); s.preview=null; }
+// A stop discards the live preview; keep the already-streamed text locally so
+// the operator can still read/copy it. This is presentation-only residue, not
+// a durable event, and is explicitly labelled as interrupted (WDC-001).
+export function retainInterruptedPreview(s,at=Date.now()){
+  const p=s.preview,message=p?.preview?.message;
+  if(!p||!message)return false;
+  const content=typeof message.content==='string'?message.content:'';
+  const reasoning=typeof message.reasoning_content==='string'?message.reasoning_content:'';
+  if(!content.trim()&&!reasoning.trim())return false;
+  const row={session_id:p.session_id??s.session?.id??null,run_id:p.run_id??null,step_id:p.step_id??null,
+    content:content.slice(-40000),reasoning:reasoning.slice(-20000),at};
+  s.interruptedPreviews=[...(s.interruptedPreviews??[]),row].slice(-20);
+  return true;
+}
+
+export function operationId(crypto=globalThis.crypto) {
+  if(typeof crypto?.randomUUID==='function')return crypto.randomUUID();
+  if(typeof crypto?.getRandomValues!=='function')throw new Error('浏览器缺少安全随机数能力，操作未发送');
+  const bytes=crypto.getRandomValues(new Uint8Array(16));bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
+  const h=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+  return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);
+}

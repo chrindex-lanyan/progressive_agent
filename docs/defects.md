@@ -1,0 +1,169 @@
+# Progressive Agent 缺陷清单与修复进度
+
+> 审计基线：`HEAD 530bb94`（2026-11-30）｜当前状态：**Wave 1（2 P0 + 12 P1）+ 高优 P2（22 项）+ WebUI 审美重构与 5 项前端缺陷已全部落地并验证**；下表仅统计**当前仍未修复**的残余项（`P0: 0 / P1: 0`）。
+
+## 1. 当前未修复缺陷总览
+
+| 域 | P0（门禁/阻断） | P1（高优功能/数据/挂死） | P2（中优缺陷/性能/体验） | P3（有效清理项） | 剩余合计 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1. 构建、脚本与验证门禁 | 0 | 0 | 1 | 1 组（1 项） | 2 |
+| 2. Core、存储与 Workbench | 0 | 0 | 5 | 1 组（6 项） | 6 |
+| 3. Runtime、Provider 与团队 | 0 | 0 | 6 | 1 组（8 项） | 7 |
+| 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 1 | 1 组（5 项） | 2 |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 9 | 1 组（9 项） | 10 |
+| **合计** | **0** | **0** | **22** | **5 组（29 项）** | **27** |
+
+> 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
+
+---
+
+## 2. 剩余未修复缺陷（Wave 2 / Wave 3 候选）
+
+### 2.1 构建与验证脚本（`DEF-GATE`）
+
+#### `[P2] DEF-GATE-07` `verify_local.py` 遗漏零依赖插件与渲染单测
+- **位置**：[scripts/verify_local.py:41-85](../scripts/verify_local.py#L41-L85)
+- **原因**：`unit` 遗漏纯标准库的 `plugins/python-deepseek/test_plugin.py` 与 `scripts/test_ui_rendering.js`；文档与 Office 插件单测因需独立 venv/环境变量，应通过独立可选子 profile（`optional-docs`/`optional-office`）分层接入，不可盲塞入默认 `--profile optional`。
+- **工作量**：`S`。
+
+#### `[P3] DEF-GATE-09` 残余项（1 项）
+- **`Defer`** `scripts/browser_smoke_kb_model_{,global_}delete.py`：10 行已退役防误启用存根，暂留无害。
+
+---
+
+### 2.2 Core、存储持久化、Workbench 与接入传输（`DEF-CORE`）
+
+#### `[P2] DEF-CORE-02` 6 条 RPC 仍返回无界完整 `state(session)`，超 1 MiB 报 `-32041`
+- **位置**：[src/runtime/management.rs:194-198,390,442-444](../src/runtime/management.rs#L194-L198)、[src/runtime/controls.rs:459-462,730](../src/runtime/controls.rs#L459-L462)、[src/runtime/models.rs:755-759](../src/runtime/models.rs#L755-L759)、[src/runtime/automations.rs:47](../src/runtime/automations.rs#L47)
+- **修复方案（`M`）**：统一改用有界 `self.state_window(session)`，并将广播事件改为轻量失效通知 `{"session_id": ...}` 或有界窗口。
+
+#### `[P2] DEF-CORE-03` 授权文档与资产分块下载在全局存储锁内 O(N²) 重读整份文件与日志 `［减法优先 / S-1 可根除］`
+- **位置**：[src/core/attachment_grants.rs:105,153-194](../src/core/attachment_grants.rs#L153-L194)、[src/core.rs:3346-3355](../src/core.rs#L3346-L3355)
+- **修复方案（`M`）**：取消每块重扫与锁内大 I/O——锁内仅做 O(1) 权限校验，锁外按 `offset..end` 读取分块（仅首次校验摘要）。
+
+#### `[P2] DEF-CORE-04` Workbench 外层包装超 1 MiB 时踢断 UDS 连接或误报 `-32600` `［S-4 可根除］`
+- **位置**：[src/workspaces.rs:661-682,853-859](../src/workspaces.rs#L661-L682)、[src/workbench_worker.rs:573-587](../src/workbench_worker.rs#L573-L587)
+- **修复方案（`S`）**：超限通知降级轻量失效提示且不断连，超限响应统一返 `-32041`（`id` 过长降 `null`）；worker 预留 512 B 包装余量。
+
+#### `[P2] DEF-CORE-05` `workbench.sessions.page` 遇未恢复 WAL 报存储错、侧文件 TOCTOU 且游标漏过滤
+- **位置**：[src/storage/open.rs:1351-1358](../src/storage/open.rs#L1351-L1358)、[src/storage/session_search.rs:101-106,208-215](../src/storage/session_search.rs#L208-L215)
+- **修复方案（`S`）**：复核已取得的 `Metadata` 且忽略侧文件并发消失；将 `SQLITE_READONLY_RECOVERY` 映射为 `Ok(None)`；补齐上界 `completed` 过滤。
+
+#### `[P2] DEF-CORE-06` 会话导出两次全扫日志、逐资产加全局锁且下载每块重哈希整包 `［减法优先 / S-1 可大幅简化］`
+- **位置**：[src/exports.rs:320-385,1151-1190](../src/exports.rs#L1151-L1190)、[src/bundle.rs:2932-2991](../src/bundle.rs#L2932-L2991)
+- **修复方案（`M`）**：合并单次扫描、资产移出 `Storage` 锁读、`CacheFs::read` 校验 `identity + len` 后直接 `seek` 读目标页。
+
+#### `[P3] DEF-CORE-07` 有效清理项（6 项）
+- **`Quick Fix`**（3 项）：[src/host.rs:907-916](../src/host.rs#L907-L916) `-32041` 回退帧 `id` 超长降 `null`；[src/storage/session_retention.rs:109](../src/storage/session_retention.rs#L109) & [session_retirement.rs:667](../src/storage/session_retirement.rs#L667) 文案改 `{DATABASE_SCHEMA_VERSION}`；[src/storage/journal.rs:191-206](../src/storage/journal.rs#L191-L206) `RecentEvents::remember` 去重扣减原 `self.bytes`。
+- **`Defer`**（3 项）：`transcript_event` 单条缓存切卡重扫；`session.metadata`/`session.list` 补 `archived_at`/`retention` 与 `src/workspaces*.rs` `Mutex::lock().unwrap()`；`ingress.settings.save/reset` 冲突补 `current_revision_token`。
+
+---
+
+### 2.3 Runtime、Provider 协议、上下文压缩与团队（`DEF-RT`）
+
+#### `[P2] DEF-RT-08` 跨协议 SSE 错误分类与额度不重试不完整（`PC-003`）
+- **位置**：[src/providers/chat.rs:1839-1841,2040-2043](../src/providers/chat.rs#L1839-L1841)、[anthropic.rs:1668-1680](../src/providers/anthropic.rs#L1668-L1680)、[responses.rs:1534-1552](../src/providers/responses.rs#L1534-L1552)
+- **修复方案（`M`）**：抽取统一结构化错误分类器与 ≤4 KiB 静态白名单 HTTP 429 额度识别（绝不记录/回显错误正文），四协议共用。
+
+#### `[P2] DEF-RT-11` 团队协调器在全局 `Storage` 锁内读密钥文件并建 HTTP/TLS 客户端 `［S-3 退役］`
+- **位置**：[src/runtime/team_coordinator.rs:176-188,708-728](../src/runtime/team_coordinator.rs#L708-L728)、[src/runtime/team_tools.rs:60](../src/runtime/team_tools.rs#L60)
+- **修复方案（`S`–`M`）**：锁内仅做纯 `catalog.resolve()` 元数据校验，释放锁后再构建 `ActiveModel`（若推进 `S-3` 则随协调器一起移除）。
+
+#### `[P2] DEF-RT-14` `TA-007` 成员运行中收件发送前即标 `injected_at`，失败或未发会丢消息 `［S-3 退役］`
+- **位置**：[src/runtime/team_tools.rs:304-349,1421-1479](../src/runtime/team_tools.rs#L1421-L1479)、[src/storage/team_delivery.rs:289-362](../src/storage/team_delivery.rs#L289-L362)
+- **修复方案（`M`）**：在 `not_sent` 路径释放未送达的 `injected_at` 并按 `rendered.len()` 计字节（或随 `S-3` 移除）。
+
+#### `[P2] DEF-RT-15` `TA-004` 团队黑板查询无分页，16 条常规或 3 条高转义即超 1 MiB 帧上限 `［S-3 退役］`
+- **位置**：[src/storage/team.rs:3293-3330,3615-3639,8731-8760](../src/storage/team.rs#L3293-L3330)
+- **修复方案（`M`）**：补游标分页与字节上限（或随 `S-3` 移除黑板）。
+
+#### `[P2] DEF-RT-16` `TA-002` `tools=false` 派发存在目录竞态，跳过原因对 UI 不可见 `［S-3 退役］`
+- **位置**：[src/runtime/team_coordinator.rs:195-198,742-761,791-817](../src/runtime/team_coordinator.rs#L742-L761)
+- **修复方案（`M`）**：锁外预解析 `ActiveModel` 并在 `TeamActivity` 暴露最近跳过原因（或随 `S-3` 移除）。
+
+#### `[P2] DEF-RT-17` L2 递进摘要在软压力/手工压缩跳过推进，且候选回退与转义预算脆弱
+- **位置**：[src/runtime/turn.rs:1110-1158,1256-1260,1323](../src/runtime/turn.rs#L1110-L1158)
+- **修复方案（`M`）**：软压力/`/compact` 存在旧摘要前缀时允许 `advance_l2`；遍历全部匹配候选直至找到有效前缀；按编码后实际字节（含转义）收缩摘要输入。
+
+#### `[P3] DEF-RT-18` 有效清理项（8 项）
+- **`Quick Fix`**（5 项）：[sse.rs:284-298](../src/providers/sse.rs#L284-L298) `:` 注释行前移 UTF-8 校验；[discovery.rs:403-406](../src/providers/discovery.rs#L403-L406) 满 1024 条 off-by-one；[questions.rs:407,472-479](../src/runtime/questions.rs#L472-L479) 截止临界点一次判定；[jobs.rs:478-503,706-725](../src/jobs.rs#L478-L503) 已有前台回复跳过多余 `job_completion` 唤醒；[team_tools.rs:980](../src/runtime/team_tools.rs#L980) 审计 `effect` 修正。
+- **`Defer`**（3 项）：`TA-005` 黑板共享读锁、`TA-006` 成员暂停/更新/删除接口、[runner.rs:1144,1214](../src/runtime/runner.rs#L1144) 抢占白耗 `rounds_started`。
+
+---
+
+### 2.4 工具、沙箱与插件（`DEF-TOOL`）
+
+#### `[P2] DEF-TOOL-10` 原生文件/文档工具未复查运行期改指的凭据软链目标 `［减法优先］`
+- **位置**：[src/tools/backend/protection.rs:103-111](../src/tools/backend/protection.rs#L103-L111)
+- **修复方案（`M`）**：新增 `ToolHost::snapshot_live_protection()` 在 `resolve`/`file.list`/`file.search` 入口短暂取锁拷贝后**锁外一次性解析**并整次复用（切勿在锁内热循环调 `stat`）。
+
+#### `[P3] DEF-TOOL-11` 残余清理项（5 项）
+- **`Quick Fix`**（4 项）：[workspace_sandbox/linux.rs:191-267,392-411](../src/tools/backend/workspace_sandbox/linux.rs#L191-L267) `probe(false)` 补测 `--ro-bind-data` 且不永久锁死瞬态错误；[ssh_readonly.rs:417](../src/tools/backend/ssh_readonly.rs#L417) `Exec` 改 `LogLevel=ERROR`；[skills.rs:33,454-468](../src/skills.rs#L454-L468) 拒 `"."`/`".."` 并修注释；[protection.rs:172-183](../src/tools/backend/protection.rs#L172-L183) 改传 `&[(PathBuf, PathBuf)]`。
+- **`Defer`**（1 项）：[plugins/python-documents/run.py:1009](../plugins/python-documents/run.py#L1009) C 级 fd 1 重定向。
+
+---
+
+### 2.5 KB、历史授权与 WebUI（`DEF-KB` / `DEF-UI`）
+
+#### `[P2] DEF-KB-04` 历史授权读取失败前已污染内存 `state.dependencies`
+- **位置**：[src/history_access.rs:1388-1403](../src/history_access.rs#L1388-L1403)、[src/history_access/cross_workspace.rs:219-245](../src/history_access/cross_workspace.rs#L219-L245)、[src/storage/history_access.rs:507,550,608](../src/storage/history_access.rs#L550)
+- **修复方案（`M`）**：拆分为无副作用的只读 `check_sources` 与审计落盘后才调用的 `commit_dependencies`。
+
+#### `[P2] DEF-KB-05` `KB-002` 全局 KB 隐式读取后仍允许无效读授权占满配额 `［减法优先］`
+- **位置**：[src/core.rs:2115-2156](../src/core.rs#L2115-L2156)、[src/history_access/global_kb.rs:127-223](../src/history_access/global_kb.rs#L127-L223)
+- **修复方案（`S`）**：删除死路径，`model_global_kb` 仅接受 `scopes == ["write"]`。
+
+#### `[P2] DEF-KB-06` `KB-004` 旧库既有账本积压从不在启动时裁剪 `［S-2 退役］`
+- **位置**：[src/storage/kb.rs:80-98,10965,11044](../src/storage/kb.rs#L80-L98)
+- **修复方案（`S`）**：活跃工作区/全局 scope 启动时执行一次有界裁剪（或随 `S-2` 直接退役 `kb_audits`/`kb_ops`）。
+
+#### `[P2] DEF-KB-07` `KB-008` 归档条目挂死待审提案且绕过修订保留上限
+- **位置**：[src/storage/kb.rs:888-926,4202,4491-4494](../src/storage/kb.rs#L888-L926)
+- **修复方案（`S`–`M`）**：归档前拦阻存在待审提案的条目，修订裁剪改用 `limits.revision_retention`，提案审批对已归档目标返回 `kb_item_archived`。
+
+#### `[P2] DEF-KB-08` `KB-010/011` KB 导出混入已归档记录却缺 `archived` 标记
+- **位置**：[src/storage/kb.rs:11988-12045,12186-12239](../src/storage/kb.rs#L11988-L12045)
+- **修复方案（`S`）**：两处查询与导出 JSONL 显式输出 `"archived"` 布尔字段。
+
+#### `[P2] DEF-KB-09` KB 合并应用提交阶段触发配额超限时卡死在 `applying` `［S-2 退役］`
+- **位置**：[src/storage/kb.rs:5619,5853-5892](../src/storage/kb.rs#L5853-L5892)、[src/storage/kb_quota.rs:301-314](../src/storage/kb_quota.rs#L301-L314)
+- **修复方案（`S`–`M`）**：`RELEASE merge_unit` 前校验配额，超额回滚 savepoint 并落库 `partial`（或随 `S-2` 退役合并引擎与配额表）。
+
+#### `[P2] DEF-UI-01` 登录限速在反代下共享 IP 互锁/清零，且满表驱逐可挤掉封禁项
+- **位置**：[plugins/webui/src/login_limiter.rs:48-103](../plugins/webui/src/login_limiter.rs#L48-L103)、[transport.rs:812](../plugins/webui/src/transport.rs#L812)、[workbench.rs:185](../plugins/webui/src/workbench.rs#L185)
+- **修复方案（`M`）**：`evict_oldest()` 优先淘汰未锁定项；增加默认关闭的 `trusted_proxies` 配置供两处共用提取真实客户端 IP。
+
+#### `[P2] DEF-UI-02` WebSocket 单次 RPC 异常/并发满/事件滞后直接断开整条连接 `［减法优先 / S-4 简化］`
+- **位置**：[plugins/webui/src/transport.rs:53,929-935,1008-1059](../plugins/webui/src/transport.rs#L1008-L1059)、[workbench.rs:309-328](../plugins/webui/src/workbench.rs#L309-L328)
+- **修复方案（`M`）**：单请求错误/超并发返回单条 JSON-RPC 错误帧并保持连接；`EVENT_LIMIT` 提至 256，滞后发 `events.lagged` 不断连；批总超时封顶 300s；WS 退出清理通道。
+
+#### `[P2] DEF-UI-03` 前端无按需懒加载，冷启动需 74 个 HTTP 请求（`WEBUI-004`）
+- **位置**：[plugins/webui/src/assets.rs](../plugins/webui/src/assets.rs)、[plugins/webui/static/index.html](../plugins/webui/static/index.html)
+- **修复方案（`M`–`L`）**：用原生 ES dynamic `import()` 对设置中心、KB、团队等重型面板按需懒加载（零构建链）。
+
+#### `[P3] DEF-UI-07` 残余清理项（9 项）
+- **`Quick Fix`**（全部 9 项）：[src/runtime.rs:2930,2936](../src/runtime.rs#L2930) 删已退役 `kb_*_delete`；[transport.rs:696-717](../plugins/webui/src/transport.rs#L696-L717) 补 `Cross-Origin-Opener-Policy: same-origin`；[settings.mjs:1017-1028](../plugins/webui/static/views/settings.mjs#L1017-L1028) 未改草稿禁保存；[kb.mjs:510,3900,4555](../plugins/webui/static/views/kb.mjs#L510) 格式化百分比与 score；[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[actions.mjs:361-370](../plugins/webui/static/actions.mjs#L361-L370) 对账落库后清除旧超时横幅；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
+
+---
+
+## 3. 本轮已修复并验证记录（2026-11-30）
+
+### 已清零的全部 P0（2/2）与 P1（12/12）
+- **`DEF-GATE-01` / `DEF-GATE-02`（P0）**：同步 `FULL_WIRING_STORAGE_SCHEMA = 36`；补齐 17 项固定能力并**删除硬编码 `expected_count = 147` 魔数与源码字面量计数断言**。
+- **`DEF-RT-01`（P1，全 5 处 / 4 文件）**：`approval.rs`、`runner.rs`、`runtime.rs`、`history_access.rs`（2 处）均在取锁/读条件前完成 `tokio::pin! + enable()`，补齐 5 项确定性竞态回归测试。
+- **`DEF-RT-02`（P1）**：`auto_approval` 与 `context_summary` 共用 `l2_summary_provider_config()`（同步修正 `system_message_for_context` 回放参数）；仅清零 `responses_dynamic_tools` 与 `responses_configuration_updates`，完整守住 `projection.rs:1494` 旧会话 L2 回放契约。
+- **`DEF-RT-03`（P1）**：统一空闲/运行中 `SetThinkingLevel` 构包预检（复用冻结前缀并附合成 user 边界防误杀），补齐 Responses 关→开思考的冻结拦截。
+- **`DEF-RT-04`（P1）**：`recall.rs:274` 统一改用 `compaction::supports_plan_format` 支持 plan v3 宽限快照召回。
+- **`DEF-RT-05`（P1）**：新增 `member_history_compatible_model`，保留团队成员 Run 1 思考往返契约，在 Run 2+/消息唤醒存在纯文本 assistant 历史时自动剥离推理/续接开关。
+- **`DEF-RT-06`（P1）**：`ProviderRegistry` 抽离 `resolve_resolved()` 消除 `resolve_with_thinking` 多余默认挡位校验，同时维持 `Arc::ptr_eq` 缓存契约。
+- **`DEF-RT-07`（P1）**：团队自动派发候选与 CAS 事务 SQL 及 `member_send_allowed` 全部对齐 `user_stopped || budget_exhausted || needs_review`。
+- **`DEF-CORE-01`（P1）**：彻底移除 `session.list.page` 只读查询中的写清扫；修复亚秒级 `remaining_days >= 1` 与 256 队头饿死；迁移至活动工作区后台调度并走 `RuntimeService::lifecycle` 围栏。
+- **`DEF-KB-01`（P1）**：`read_session_history` 显式拦截 `dependency.is_remote_ssh()`，防止跨会话写入非法审计永久锁死消费会话。
+- **`DEF-KB-02`（P1）**：`kb.merge.candidate.organize.plan` 持久化最小精确恢复结构；`operation_check` 遇截断回执不再伪造返回业务 JSON，改为显式返回 `kb_operation_receipt_truncated` 与实体 ID 供安全重载。
+- **`DEF-TOOL-01` / `DEF-TOOL-02`（P1）**：`ssh.exec` 新增 UTF-8 字符边界安全截断 `decode_capped_utf8` 与 64 KiB 包装预算收缩，并将 `ssh_tools::publish` 超限降级提前至 `validate_result()` 之前。
+
+### 已同步修复的 22 项 P2、5 项 P3 与文档门禁
+- **门禁与脚本（5 P2 + 2 P3）**：`DEF-GATE-03`（7 处 `SyntaxWarning` 转义 + 编译门禁）、`DEF-GATE-04`（9 处 SQLite 连接关闭 + schema 36 往返用例，0 ResourceWarning）、`DEF-GATE-05`（更新发布包 README）、`DEF-GATE-06`（RC 清单补 3 个 Python 插件文件）、`DEF-GATE-08`（清理死路径 + `Cargo.toml` 补 `crates/plugin-protocol` + 统一 `zeroize = "=1.9.1"`）、`DEF-GATE-09`（`check_docs.py` 纳入 `THIRD_PARTY_NOTICES.md` 与前端验证 README + 修正 `harness_baseline.py` 注释）。
+- **Runtime / KB / 工具与预览（12 P2 + 2 P3）**：`DEF-RT-09`（`automation_tick` 单会话错误隔离）、`DEF-RT-10`（`self.remaining()` 纳入 `not_sent` 预算结算）、`DEF-RT-12`（修复忙成员统计前误剔除排除任务）、`DEF-RT-13`（校验技能前置并移除生产路径 `manual_started`）、`DEF-KB-03`（补齐 `require_workspace_active()` + 10 处 SQL 统一 `w.lifecycle != 'active'`）、`DEF-TOOL-03/04`（`inspect_pdf` 有界防炸弹与几何校验、`preflight_zip` 统一 64 KiB 分块与宏/加密拦截）、`DEF-TOOL-05/06/07`（拆分 `trusted_bwrap` 与允许 `/usr` 软链的 `trusted_system_python` 且全禁 `0o6022`、双向拒绝工作区/数据目录重叠、取消 Poppler `23.12.0` 与 LibreOffice 40 位 git `buildid` 精确锁死并补 `available()` 真实探测）、`DEF-TOOL-08`（`Fsetstat & 0o0777` + 非撤权 1s 清理 `.pa-*.tmp`）、`DEF-TOOL-09`（统一 `abort_before_publish` 并修正 `binary_publication.rs:55`）、`DEF-TOOL-11`（免除宿主机 `PATH ..` 误杀 + `BashReceipt` 重试 `EINTR`）。
+- **WebUI 审美重构与前端修复（5 P2 + 1 P3）**：完成 Alabaster & Obsidian 零构建双主题纯 CSS 重塑（清零 `styles.css` 全部硬编码冷蓝与 `DEF-UI-09` 深色 KB SVG 不可读），同步修复 `DEF-UI-04`（Harness 失败关闭 CAS）、`DEF-UI-05`（重置双重校验运行参数锁）、`DEF-UI-06`（拆工作区读写能力并消首帧横幅闪烁）、`DEF-UI-08`（无刷新/切工作区登录页闪烁）、`DEF-UI-07`（4 处 `setText` 改用 `status()` 修复技能状态着色）。
+- **文档门禁与误报清理**：清理 14 份过期文档、修正 20 处断链与 `THIRD_PARTY_NOTICES.md`，剔除 5 项经核实为误报或过度防御噪音的条目（`deleted` 逻辑回收站可读、`journal_cache_max_bytes` 上限、`PC-002`、`python-deepseek` 重复头名校验、`RpcError deny_unknown_fields`）。

@@ -1,0 +1,9 @@
+//! Independent preset plugin implementation; only the wire contract is shared.
+pub mod assets;
+mod login_limiter;
+mod strict_json;
+mod transport;
+
+pub async fn run() -> anyhow::Result<()> {
+    transport::run_cli(assets::ASSETS).await
+}

@@ -1,0 +1,239 @@
+//! Frozen command sandbox scopes and the platform preparation entry points.
+use super::*;
+
+mod linux;
+use linux::prepare_scope;
+pub(super) use linux::{available, bash_view_candidate, prepare_launch, scope};
+
+pub(super) const BASH_GIT_METADATA_UNSUPPORTED: &str =
+    "workspace_sandbox_bash_git_metadata_unsupported";
+
+pub(super) fn bash_writable_rejection_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "workspace_sandbox_protected_workspace_overlap" => Some(concat!(
+            "Bash cannot mount a writable directory that overlaps protected data. No approval is pending. ",
+            "Use native file tools or ask the operator to select read-only for inspection. ",
+            "For writes, use a clean explicit child cwd; a whole-project mount requires protected data outside the project."
+        )),
+        BASH_GIT_METADATA_UNSUPPORTED => Some(concat!(
+            "Bash workspace-write only supports .git at the project root in a whole-project mount. ",
+            "No approval is pending. Use a clean explicit child cwd for writes, or native file tools ",
+            "or read-only mode for inspection."
+        )),
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Launch {
+    pub(super) command: Command,
+    pub(super) bash_receipt: Option<BashReceipt>,
+}
+
+#[derive(Debug)]
+pub(super) struct BashReceipt(std::fs::File);
+
+impl BashReceipt {
+    const MARKER: u8 = b'!';
+
+    pub(super) fn confirmed(self) -> bool {
+        Self::read_confirmed(self.0)
+    }
+
+    fn read_confirmed<R: std::io::Read>(mut reader: R) -> bool {
+        // The supervised process is already reaped. Never wait for EOF or
+        // forward control bytes into the bounded stdout/stderr collectors.
+        let mut bytes = [0; 2];
+        loop {
+            match reader.read(&mut bytes) {
+                Ok(1) => return bytes[0] == Self::MARKER,
+                Ok(_) => return false,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::BashReceipt;
+    use std::io::{self, Read};
+
+    struct FlakyReceipt {
+        interrupts_left: usize,
+        payload: &'static [u8],
+    }
+
+    impl Read for FlakyReceipt {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.interrupts_left > 0 {
+                self.interrupts_left -= 1;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+            }
+            let n = self.payload.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.payload[..n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn bash_receipt_confirmed_retries_eintr() {
+        assert!(BashReceipt::read_confirmed(FlakyReceipt {
+            interrupts_left: 3,
+            payload: b"!",
+        }));
+        assert!(!BashReceipt::read_confirmed(FlakyReceipt {
+            interrupts_left: 2,
+            payload: b"!!",
+        }));
+        assert!(!BashReceipt::read_confirmed(FlakyReceipt {
+            interrupts_left: 1,
+            payload: b"x",
+        }));
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Scope {
+    RuntimeOnly,
+    ReadOnlyWorkspace,
+    ReadOnlyView,
+    Workspace,
+    WorkingDirectory,
+    BashWorkspace,
+    BashWorkingDirectory,
+}
+
+impl Scope {
+    pub(super) fn permits_workspace_writes(self) -> bool {
+        self.whole_workspace_writable() || self.directory_only()
+    }
+
+    pub(super) fn whole_workspace_writable(self) -> bool {
+        matches!(self, Self::Workspace | Self::BashWorkspace)
+    }
+
+    pub(super) fn directory_only(self) -> bool {
+        matches!(self, Self::WorkingDirectory | Self::BashWorkingDirectory)
+    }
+
+    pub(super) fn bash(self) -> bool {
+        matches!(
+            self,
+            Self::ReadOnlyView | Self::BashWorkspace | Self::BashWorkingDirectory
+        )
+    }
+
+    pub(super) fn boundary(self) -> &'static str {
+        linux::boundary(self)
+    }
+
+    pub(super) fn rule_reason(self) -> &'static str {
+        match self {
+            Self::RuntimeOnly => "os_sandboxed_runtime_only_command",
+            Self::ReadOnlyWorkspace | Self::ReadOnlyView => {
+                "os_sandboxed_read_only_workspace_command"
+            }
+            Self::Workspace | Self::BashWorkspace => "os_sandboxed_workspace_command",
+            Self::WorkingDirectory | Self::BashWorkingDirectory => {
+                "os_sandboxed_working_directory_command"
+            }
+        }
+    }
+}
+
+pub(super) fn candidate(program: &Path, args: &[String], env: &BTreeMap<String, String>) -> bool {
+    scope(program, args, env).is_some()
+}
+
+#[derive(Default)]
+pub(super) struct BatchPreflight {
+    workspace: Option<Result<(), ToolError>>,
+    bash_workspace: Option<Result<(), ToolError>>,
+    runtime: Option<Result<(), ToolError>>,
+}
+
+impl BatchPreflight {
+    pub(super) fn verify(
+        &mut self,
+        inner: &Inner,
+        candidate: Scope,
+        cwd: &DirectoryTarget,
+        legacy: bool,
+        cancel: &CancellationToken,
+        deadline: std::time::Instant,
+    ) -> Result<Scope, ToolError> {
+        // The legacy rule keeps the pre-existing writable mount for a main
+        // workspace whose session never chose a permission mode. An attached
+        // root is not that legacy workspace: widening its already verified
+        // read-only candidate would hand out a write capability the
+        // classification never approved, so the candidate stands as selected.
+        let legacy = legacy && inner.root_scope.is_none();
+        let scope = if legacy && candidate == Scope::ReadOnlyWorkspace {
+            Scope::Workspace
+        } else {
+            candidate
+        };
+        let ready = match scope {
+            Scope::ReadOnlyView => {
+                // An earlier item may have a different cwd in the filtered view.
+                prepare_scope(inner, scope, cwd, cancel, deadline)?;
+                return Ok(scope);
+            }
+            Scope::RuntimeOnly => &mut self.runtime,
+            Scope::ReadOnlyWorkspace | Scope::Workspace => &mut self.workspace,
+            Scope::BashWorkspace => &mut self.bash_workspace,
+            Scope::WorkingDirectory | Scope::BashWorkingDirectory => {
+                unreachable!("only selected as a narrower fallback")
+            }
+        };
+        let prepared =
+            ready.get_or_insert_with(|| prepare_scope(inner, scope, cwd, cancel, deadline));
+        match prepared {
+            Ok(()) => Ok(scope),
+            Err(error)
+                if candidate.whole_workspace_writable()
+                    && cwd.resolved != Path::new(".")
+                    && (matches!(
+                        error.code,
+                        "workspace_sandbox_protected_workspace_overlap"
+                            | "workspace_sandbox_git_metadata_requires_approval"
+                            | "workspace_sandbox_sensitive_workspace_path"
+                    ) || candidate == Scope::BashWorkspace
+                        && matches!(
+                            error.code,
+                            BASH_GIT_METADATA_UNSUPPORTED
+                                | "workspace_sandbox_scope_unsupported"
+                                | "workspace_sandbox_scan_timeout"
+                        )) =>
+            {
+                // Bind only the independently verified cwd, not an unsafe
+                // parent with masked paths. Never use this fallback at root.
+                let narrower = if candidate == Scope::BashWorkspace {
+                    Scope::BashWorkingDirectory
+                } else {
+                    Scope::WorkingDirectory
+                };
+                prepare_scope(inner, narrower, cwd, cancel, deadline)?;
+                Ok(narrower)
+            }
+            Err(error) => Err(ToolError::new(error.code, error.format_error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linux::PROJECT;
+
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/unit/tools/permission_sandbox.rs"
+    ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/unit/tools/bash_sandbox.rs"
+    ));
+}

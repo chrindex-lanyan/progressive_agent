@@ -1,0 +1,617 @@
+use super::*;
+
+fn event(seq: u64, kind: &str, payload: Value) -> JournalEvent {
+    JournalEvent {
+        schema_version: 1,
+        event_id: Uuid::new_v4(),
+        session_id: Uuid::nil(),
+        seq: seq.to_string(),
+        kind: kind.into(),
+        created_at: "2026-11-01T00:00:00Z".into(),
+        payload,
+        checksum: None,
+    }
+}
+
+fn snapshot(seq: u64, bytes: Option<u64>) -> JournalEvent {
+    let mut payload = json!({});
+    if let Some(bytes) = bytes {
+        payload["request_body_asset"] = json!({"sha256": "0".repeat(64), "bytes": bytes});
+    }
+    event(seq, "request.snapshot", payload)
+}
+
+fn response(
+    seq: u64,
+    step: &str,
+    snapshot_event: Option<&JournalEvent>,
+    usage: Option<Value>,
+) -> JournalEvent {
+    let mut payload = json!({"step_id": step, "purpose": "main"});
+    if let Some(snapshot) = snapshot_event {
+        payload["snapshot_event_id"] = json!(snapshot.event_id);
+    }
+    if let Some(usage) = usage {
+        payload["usage"] = usage;
+    }
+    event(seq, "model.response", payload)
+}
+
+fn at(mut event: JournalEvent, created_at: &str) -> JournalEvent {
+    event.created_at = created_at.into();
+    event
+}
+
+fn with_budget(context_budget_tokens: usize) -> RuntimeSettings {
+    RuntimeSettings {
+        context_budget_tokens: Some(context_budget_tokens),
+        ..RuntimeSettings::default()
+    }
+}
+
+fn configuration(window: Option<u64>, source: &str) -> Value {
+    match window {
+        Some(window) => json!({"capabilities": {
+            "context_window": window,
+            "context_window_source": source,
+            "max_output_tokens": 128_000,
+            "max_output_source": source,
+        }}),
+        None => json!({"capabilities": null}),
+    }
+}
+
+#[test]
+fn missing_usage_is_null_counted_and_never_zero() {
+    let snapshot = snapshot(1, Some(400));
+    let projected = project(
+        &[
+            snapshot.clone(),
+            response(2, "step-1", Some(&snapshot), None),
+        ],
+        &configuration(None, "unavailable"),
+        &with_budget(32768),
+    );
+    assert_eq!(projected["requests"], 1);
+    assert_eq!(projected["missing_usage"], 1);
+    assert!(projected["totals"].is_null());
+    assert!(projected["last"].is_null());
+    assert_eq!(projected["steps"].as_array().unwrap().len(), 1);
+    assert!(projected["steps"][0]["usage"].is_null());
+    // 400 recorded request bytes / 4, floored; the body is never read.
+    assert_eq!(projected["steps"][0]["estimated_input_tokens"], 100);
+    let budget = &projected["budget"];
+    assert!(budget["context_budget_tokens"].is_null());
+    assert_eq!(budget["configured_context_budget_tokens"], 32768);
+    assert_eq!(budget["context_budget_source"], "unavailable");
+    assert!(budget["context_window"].is_null());
+    assert!(budget["last_prompt_tokens"].is_null());
+    assert!(budget["remaining_context_tokens"].is_null());
+    assert_eq!(budget["source"], "unavailable");
+}
+
+#[test]
+fn partial_usage_aggregates_only_present_numbers() {
+    let projected = project(
+        &[
+            response(1, "a", None, Some(json!({"prompt_tokens": 10}))),
+            response(
+                2,
+                "b",
+                None,
+                Some(json!({"prompt_tokens": 3, "total_tokens": 7})),
+            ),
+            response(3, "c", None, Some(json!({"prompt_tokens": "not-a-number"}))),
+        ],
+        &configuration(None, "unavailable"),
+        &with_budget(1000),
+    );
+    assert_eq!(projected["requests"], 3);
+    // The third response has no usable numeric counter at all.
+    assert_eq!(projected["missing_usage"], 1);
+    assert_eq!(projected["totals"]["prompt_tokens"], 13);
+    assert_eq!(projected["totals"]["completion_tokens"], 0);
+    assert_eq!(projected["totals"]["total_tokens"], 7);
+    assert!(projected["totals"]["cached_tokens"].is_null());
+    assert!(projected["totals"]["reasoning_tokens"].is_null());
+    assert!(projected["totals"]["cache_hit_tokens"].is_null());
+    assert_eq!(projected["budget"]["last_prompt_tokens"], 3);
+    // "last" is the newest raw usage object, even when it is not usable.
+    assert_eq!(projected["last"]["seq"], "3");
+    assert_eq!(
+        projected["last"]["usage"],
+        json!({"prompt_tokens": "not-a-number"})
+    );
+}
+
+#[test]
+fn nested_cache_and_reasoning_counters_are_summed_per_event() {
+    let first = json!({
+        "prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110,
+        "prompt_tokens_details": {"cached_tokens": 80},
+        "completion_tokens_details": {"reasoning_tokens": 6},
+    });
+    let second = json!({
+        "prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55,
+        "prompt_cache_hit_tokens": 40,
+    });
+    let projected = project(
+        &[
+            response(1, "a", None, Some(first)),
+            response(2, "b", None, Some(second.clone())),
+        ],
+        &configuration(Some(8192), "declared"),
+        &with_budget(4096),
+    );
+    assert_eq!(projected["missing_usage"], 0);
+    assert_eq!(projected["totals"]["prompt_tokens"], 150);
+    assert_eq!(projected["totals"]["completion_tokens"], 15);
+    assert_eq!(projected["totals"]["total_tokens"], 165);
+    // OpenAI detail and DeepSeek alias both feed one cached counter per event.
+    assert_eq!(projected["totals"]["cached_tokens"], 120);
+    assert_eq!(projected["totals"]["reasoning_tokens"], 6);
+    assert_eq!(projected["totals"]["cache_hit_tokens"], 40);
+    assert_eq!(projected["last"]["seq"], "2");
+    assert_eq!(projected["last"]["usage"], second);
+    assert_eq!(projected["budget"]["remaining_context_tokens"], 4096 - 50);
+}
+
+#[test]
+fn request_duration_and_purpose_come_from_durable_events() {
+    let main_snapshot = at(snapshot(1, Some(400)), "2026-11-01T00:00:00Z");
+    let mut main = at(
+        response(
+            2,
+            "main-step",
+            Some(&main_snapshot),
+            Some(json!({"completion_tokens":20})),
+        ),
+        "2026-11-01T00:00:02.250Z",
+    );
+    main.payload["run_id"] = json!("run-main");
+    let approval_snapshot = at(snapshot(3, None), "2026-11-01T00:00:03Z");
+    let mut approval = at(
+        response(
+            4,
+            "judge-step",
+            Some(&approval_snapshot),
+            Some(json!({"completion_tokens":5})),
+        ),
+        "2026-11-01T00:00:03.500Z",
+    );
+    approval.payload["purpose"] = json!("auto_approval");
+    let projected = project(
+        &[main_snapshot, main, approval_snapshot, approval],
+        &configuration(None, "unavailable"),
+        &with_budget(1000),
+    );
+    let steps = projected["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["purpose"], "main");
+    assert_eq!(steps[0]["run_id"], "run-main");
+    assert_eq!(steps[0]["request_duration_ms"], 2250);
+    assert_eq!(steps[1]["purpose"], "auto_approval");
+    assert!(steps[1]["run_id"].is_null());
+    assert_eq!(steps[1]["request_duration_ms"], 500);
+    assert_eq!(projected["last"]["request_duration_ms"], 500);
+}
+
+#[test]
+fn missing_malformed_or_backwards_timestamps_keep_duration_unknown() {
+    let malformed = at(snapshot(1, None), "not-a-time");
+    let missing = response(
+        2,
+        "missing",
+        Some(&malformed),
+        Some(json!({"completion_tokens":1})),
+    );
+    let valid = at(snapshot(3, None), "2026-11-01T00:00:02Z");
+    let backwards = at(
+        response(
+            4,
+            "backwards",
+            Some(&valid),
+            Some(json!({"completion_tokens":1})),
+        ),
+        "2026-11-01T00:00:01Z",
+    );
+    let no_snapshot = response(5, "no-snapshot", None, Some(json!({"completion_tokens":1})));
+    let projected = project(
+        &[malformed, missing, valid, backwards, no_snapshot],
+        &configuration(None, "unavailable"),
+        &with_budget(1000),
+    );
+    for step in projected["steps"].as_array().unwrap() {
+        assert!(step["request_duration_ms"].is_null(), "{step}");
+    }
+}
+
+#[test]
+fn steps_keep_the_newest_twenty_with_request_estimates() {
+    let mut history = Vec::new();
+    for index in 0..25u64 {
+        let snapshot = snapshot(index * 2 + 1, Some(400));
+        history.push(response(
+            index * 2 + 2,
+            &format!("step-{index}"),
+            Some(&snapshot),
+            Some(json!({"prompt_tokens": 1, "total_tokens": 2})),
+        ));
+        history.push(snapshot);
+    }
+    let projected = project(
+        &history,
+        &configuration(None, "unavailable"),
+        &with_budget(32768),
+    );
+    assert_eq!(projected["requests"], 25);
+    let steps = projected["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 20);
+    assert_eq!(steps[0]["seq"], "12");
+    assert_eq!(steps[19]["seq"], "50");
+    assert_eq!(steps[19]["step_id"], "step-24");
+    assert_eq!(steps[19]["estimated_input_tokens"], 100);
+    assert_eq!(projected["last"]["seq"], "50");
+    assert_eq!(projected["totals"]["total_tokens"], 50);
+}
+
+#[test]
+fn estimate_is_null_without_a_snapshot_or_a_body_asset() {
+    let no_bytes = snapshot(1, None);
+    let no_reference = response(2, "a", None, Some(json!({"total_tokens": 1})));
+    let with_asset = snapshot(3, Some(7));
+    let projected = project(
+        &[
+            no_bytes.clone(),
+            response(4, "b", Some(&no_bytes), Some(json!({"total_tokens": 1}))),
+            no_reference,
+            with_asset.clone(),
+            response(6, "c", Some(&with_asset), Some(json!({"total_tokens": 1}))),
+        ],
+        &configuration(None, "unavailable"),
+        &with_budget(100),
+    );
+    let steps = projected["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    assert!(steps[0]["estimated_input_tokens"].is_null());
+    assert!(steps[1]["estimated_input_tokens"].is_null());
+    assert_eq!(steps[2]["estimated_input_tokens"], 1); // 7 / 4 = 1
+}
+
+#[test]
+fn malformed_usage_never_panics_and_never_fakes_numbers() {
+    let usages = [
+        json!("oops"),
+        json!(12),
+        json!([1, 2]),
+        Value::Null,
+        json!({"prompt_tokens": -3, "total_tokens": 1.5, "prompt_tokens_details": "x"}),
+        json!({"accepted_prediction_tokens": 5}),
+    ];
+    let history: Vec<_> = usages
+        .into_iter()
+        .enumerate()
+        .map(|(index, usage)| response(index as u64 + 1, "m", None, Some(usage)))
+        .collect();
+    let projected = project(
+        &history,
+        &configuration(None, "unavailable"),
+        &with_budget(100),
+    );
+    assert_eq!(projected["requests"], 6);
+    assert_eq!(projected["missing_usage"], 6);
+    assert!(projected["totals"].is_null());
+    assert!(projected["last"]["usage"].is_object());
+    let steps = projected["steps"].as_array().unwrap();
+    assert!(steps[0]["usage"].is_null());
+    assert!(steps[3]["usage"].is_null());
+    assert!(steps[5]["usage"].is_object());
+    // The projection itself is always representable from a history read.
+    serde_json::to_value(&projected).unwrap();
+    assert!(!serde_json::to_string(&projected).unwrap().contains("oops"));
+}
+
+#[test]
+fn budget_uses_current_window_source_and_latest_valid_prompt() {
+    let history = [
+        response(
+            1,
+            "a",
+            None,
+            Some(json!({"prompt_tokens": 1000, "total_tokens": 1000})),
+        ),
+        response(
+            2,
+            "b",
+            None,
+            Some(json!({"prompt_tokens": 300, "total_tokens": 300})),
+        ),
+    ];
+    let declared = project(
+        &history,
+        &configuration(Some(4096), "declared"),
+        &with_budget(2048),
+    );
+    assert_eq!(declared["budget"]["context_budget_tokens"], 2048);
+    assert_eq!(declared["budget"]["configured_context_budget_tokens"], 2048);
+    assert_eq!(declared["budget"]["context_budget_source"], "operator_cap");
+    assert_eq!(declared["budget"]["context_window"], 4096);
+    assert_eq!(declared["budget"]["last_prompt_tokens"], 300);
+    assert_eq!(declared["budget"]["remaining_context_tokens"], 1748);
+    assert_eq!(declared["budget"]["source"], "declared");
+    assert_eq!(declared["budget"]["context_window_source"], "declared");
+    assert_eq!(declared["budget"]["max_output_tokens"], 128_000);
+    assert_eq!(declared["budget"]["max_output_source"], "declared");
+
+    let legacy = project(
+        &history,
+        &configuration(Some(32768), "legacy_harness_budget"),
+        &with_budget(8192),
+    );
+    assert_eq!(legacy["budget"]["remaining_context_tokens"], 7892);
+    assert_eq!(legacy["budget"]["context_budget_source"], "operator_cap");
+    assert_eq!(legacy["budget"]["source"], "legacy_harness_budget");
+    assert_eq!(
+        legacy["budget"]["context_window_source"],
+        "legacy_harness_budget"
+    );
+    assert_eq!(
+        legacy["budget"]["max_output_source"],
+        "legacy_harness_budget"
+    );
+
+    let unbound = project(
+        &history,
+        &configuration(None, "unavailable"),
+        &with_budget(1024),
+    );
+    assert!(unbound["budget"]["context_budget_tokens"].is_null());
+    assert_eq!(unbound["budget"]["configured_context_budget_tokens"], 1024);
+    assert_eq!(unbound["budget"]["context_budget_source"], "unavailable");
+    assert!(unbound["budget"]["context_window"].is_null());
+    assert_eq!(unbound["budget"]["last_prompt_tokens"], 300);
+    assert!(unbound["budget"]["remaining_context_tokens"].is_null());
+    assert_eq!(unbound["budget"]["source"], "unavailable");
+    assert_eq!(unbound["budget"]["context_window_source"], "unavailable");
+    assert!(unbound["budget"]["max_output_tokens"].is_null());
+    assert_eq!(unbound["budget"]["max_output_source"], "unavailable");
+
+    let exhausted = project(
+        &history,
+        &configuration(Some(4096), "declared"),
+        &with_budget(2048),
+    );
+    assert_eq!(exhausted["budget"]["remaining_context_tokens"], 1748);
+    let tiny = project(
+        &[response(
+            1,
+            "a",
+            None,
+            Some(json!({"prompt_tokens": 9000, "total_tokens": 9000})),
+        )],
+        &configuration(Some(4096), "declared"),
+        &with_budget(2048),
+    );
+    assert_eq!(tiny["budget"]["remaining_context_tokens"], 0);
+}
+
+#[test]
+fn budget_source_distinguishes_operator_cap_model_window_and_unavailable() {
+    let history = [response(
+        1,
+        "main",
+        None,
+        Some(json!({"prompt_tokens": 1000, "total_tokens": 1000})),
+    )];
+    for settings in [
+        RuntimeSettings::default(),
+        RuntimeSettings {
+            context_budget_tokens: Some(2_000_000),
+            ..RuntimeSettings::default()
+        },
+    ] {
+        let projected = project(
+            &history,
+            &configuration(Some(128_000), "declared"),
+            &settings,
+        );
+        assert_eq!(projected["budget"]["context_budget_tokens"], 128_000);
+        assert_eq!(projected["budget"]["context_budget_source"], "model_window");
+        assert_eq!(projected["budget"]["remaining_context_tokens"], 127_000);
+    }
+    let fallback = project(
+        &history,
+        &configuration(Some(1_000_000), "default_fallback"),
+        &RuntimeSettings::default(),
+    );
+    assert_eq!(
+        fallback["budget"]["context_window_source"],
+        "default_fallback"
+    );
+    assert_eq!(fallback["budget"]["source"], "default_fallback");
+    assert_eq!(fallback["budget"]["max_output_source"], "default_fallback");
+    assert_eq!(fallback["budget"]["max_output_tokens"], 128_000);
+
+    let uncapped = project(
+        &history,
+        &configuration(Some(128_000), "declared"),
+        &RuntimeSettings::default(),
+    );
+    assert!(uncapped["budget"]["configured_context_budget_tokens"].is_null());
+    let capped = project(
+        &history,
+        &configuration(Some(128_000), "declared"),
+        &with_budget(32_768),
+    );
+    assert_eq!(capped["budget"]["context_budget_tokens"], 32_768);
+    assert_eq!(capped["budget"]["configured_context_budget_tokens"], 32_768);
+    assert_eq!(capped["budget"]["context_budget_source"], "operator_cap");
+    let unbound = project(
+        &history,
+        &configuration(None, "unavailable"),
+        &RuntimeSettings::default(),
+    );
+    assert!(unbound["budget"]["context_budget_tokens"].is_null());
+    assert!(unbound["budget"]["configured_context_budget_tokens"].is_null());
+    assert!(unbound["budget"]["remaining_context_tokens"].is_null());
+    assert_eq!(unbound["budget"]["context_budget_source"], "unavailable");
+}
+
+#[test]
+fn automatic_approval_responses_are_counted_and_last_skips_null_usage() {
+    let mut approval = response(3, "judge", None, Some(json!({"total_tokens": 4})));
+    approval.payload["purpose"] = json!("auto_approval");
+    let projected = project(
+        &[
+            response(1, "main", None, Some(json!({"total_tokens": 2}))),
+            response(2, "main", None, Some(Value::Null)),
+            approval,
+        ],
+        &configuration(None, "unavailable"),
+        &with_budget(100),
+    );
+    assert_eq!(projected["requests"], 3);
+    assert_eq!(projected["missing_usage"], 1);
+    assert_eq!(projected["totals"]["total_tokens"], 6);
+    // The newest raw usage object is the approval response.
+    assert_eq!(projected["last"]["seq"], "3");
+    assert_eq!(projected["steps"][1]["usage"], Value::Null);
+}
+
+#[test]
+fn compaction_projection_reports_plan_and_summary_without_text() {
+    let asset = json!({"sha256":"a".repeat(64),"bytes":8});
+    let snapshot = event(
+        1,
+        "request.snapshot",
+        json!({
+            "projection_version":4,
+            "context_plan_format_version":2,
+            "purpose":"main",
+            "context_estimate_before_tokens":200,
+            "context_estimate_tokens":100,
+            "context_plan_summary":{
+                "reason":"budget",
+                "l1":{"transforms":2,"replaced_bytes":50},
+                "l2":{
+                    "summary_asset":asset,
+                    "summary_bytes":8,
+                    "summary_estimated_tokens":2,
+                    "covered":{"count":2},
+                    "insertion_index":1,
+                    "keep_recent_messages":2,
+                    "l1_keep_recent_messages":2
+                }
+            }
+        }),
+    );
+    let summary = event(
+        2,
+        "context.summary",
+        json!({
+            "purpose":"context_summary",
+            "status":"ok",
+            "mode":"manual",
+            "covered_count":2,
+            "summary_asset":{"sha256":"a".repeat(64),"bytes":8},
+            "usage":{"prompt_tokens":3,"completion_tokens":1}
+        }),
+    );
+    let summary_request = event(3, "request.snapshot", json!({"purpose":"context_summary"}));
+    let projected = project(
+        &[snapshot, summary_request, summary],
+        &configuration(None, "unavailable"),
+        &with_budget(1000),
+    );
+    let compaction = &projected["compaction"];
+    assert_eq!(compaction["mode"], "manual");
+    assert_eq!(compaction["summary_requests"], 1);
+    assert_eq!(compaction["plan"]["projection_version"], 4);
+    assert_eq!(compaction["plan"]["format_version"], 2);
+    assert_eq!(compaction["plan"]["l1"]["applied"], 2);
+    assert_eq!(compaction["plan"]["l1"]["replaced_bytes"], 50);
+    assert_eq!(compaction["plan"]["l2"]["count"], 2);
+    assert_eq!(compaction["plan"]["l2"]["covered_count"], 2);
+    assert_eq!(compaction["plan"]["l2"]["keep_recent_messages"], 2);
+    assert_eq!(compaction["plan"]["l2"]["l1_keep_recent_messages"], 2);
+    assert_eq!(compaction["last_summary"]["mode"], "manual");
+    assert_eq!(compaction["last_summary"]["covered_count"], 2);
+    assert_eq!(compaction["last_summary"]["before_estimate_tokens"], 200);
+    assert_eq!(compaction["last_summary"]["after_estimate_tokens"], 100);
+    assert_eq!(compaction["last_summary"]["usage"]["prompt_tokens"], 3);
+    assert_eq!(compaction["last_summary"]["summary_asset"]["bytes"], 8);
+    assert!(compaction["last_summary"].get("content").is_none());
+    assert!(compaction["last_summary"].get("summary_text").is_none());
+}
+
+#[test]
+fn compaction_projection_is_null_without_compaction_events() {
+    let projected = project(&[], &configuration(None, "unavailable"), &with_budget(1000));
+    let compaction = &projected["compaction"];
+    assert!(compaction["mode"].is_null());
+    assert_eq!(compaction["summary_requests"], 0);
+    assert!(compaction["last_summary"].is_null());
+    assert!(compaction["plan"].is_null());
+
+    let v3 = event(
+        1,
+        "request.snapshot",
+        json!({
+            "projection_version":3,
+            "context_plan_format_version":1,
+            "purpose":"main",
+            "context_estimate_before_tokens":10,
+            "context_estimate_tokens":5,
+            "context_plan_summary":{
+                "l1":{"transforms":1,"replaced_bytes":3},
+                "l2":null
+            }
+        }),
+    );
+    let projected = project(
+        &[v3],
+        &configuration(None, "unavailable"),
+        &with_budget(1000),
+    );
+    let compaction = &projected["compaction"];
+    assert_eq!(compaction["mode"], "automatic");
+    assert_eq!(compaction["plan"]["projection_version"], 3);
+    assert_eq!(compaction["plan"]["l1"]["applied"], 1);
+    assert!(compaction["plan"]["l2"].is_null());
+    assert!(compaction["last_summary"].is_null());
+}
+
+#[test]
+fn cache_rate_pairs_counts_per_response_without_diluting_missing_reports() {
+    let projected = project(
+        &[
+            response(
+                1,
+                "a",
+                None,
+                Some(json!({"prompt_tokens":100,"prompt_cache_hit_tokens":40})),
+            ),
+            response(2, "b", None, Some(json!({"prompt_tokens":200}))),
+            response(3, "c", None, Some(json!({"prompt_cache_hit_tokens":10}))),
+            response(
+                4,
+                "d",
+                None,
+                Some(json!({"prompt_tokens":50,"prompt_tokens_details":{"cached_tokens":0}})),
+            ),
+            response(
+                5,
+                "e",
+                None,
+                Some(json!({"prompt_tokens":5,"prompt_cache_hit_tokens":6})),
+            ),
+        ],
+        &configuration(None, "unavailable"),
+        &with_budget(1000),
+    );
+    assert_eq!(projected["totals"]["prompt_tokens"], 355);
+    assert_eq!(projected["totals"]["cached_tokens"], 56);
+    assert_eq!(
+        projected["totals"]["cache_rate_tokens"],
+        json!({"cached_tokens":40,"prompt_tokens":150})
+    );
+}

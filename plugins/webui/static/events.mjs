@@ -1,0 +1,433 @@
+import {context,current,decimal,retainRecords,acceptPreview,clearPreview,retainInterruptedPreview,publishedResponse,committedModelResponse,approvalChecks,pendingApprovalId,isTerminalApprovalStatus,TRANSCRIPT_WINDOW,LIVE_EVENTS,LIVE_MESSAGES} from './state.mjs';
+const PAGE_LIMIT=100;
+const POLL_INTERVAL=5000;
+function pageRecords(result,field,low,high){
+  const records=result[field];
+  if(!Array.isArray(records)||records.length>PAGE_LIMIT)throw new Error('分页响应缺少有效的 '+field);
+  let previous=low;
+  for(const record of records){
+    const seq=decimal(record.seq);
+    if(seq<=previous||seq>high||typeof record.event_id!=='string'||!record.event_id)throw new Error('分页记录不在游标范围内');
+    previous=seq;
+  }
+  return records;
+}
+function olderCursor(result,max){
+  if(typeof result.has_older!=='boolean')throw new Error('分页响应缺少历史分页状态');
+  const more=result.has_older===true;
+  const before=result.prev_seq;
+  if(more&&(decimal(before)===0n||decimal(before)>max))throw new Error('历史分页游标未推进');
+  return more?before:null;
+}
+export async function readPages({rpc,state,ctx,method,field,map,cursor,maxPages=8,legacyBounded=false,now=Date.now,isCurrent=()=>current(state,ctx)}) {
+  const transcript=field==='messages', limits=transcript?LIVE_MESSAGES:LIVE_EVENTS;
+  const ready=transcript?'messageReady':'eventReady';
+  const windowed=state.capabilities.has(TRANSCRIPT_WINDOW), timeline=state.timeline;
+  const legacy=!windowed&&legacyBounded;
+  if(legacy&&now()<(timeline.legacyNextRead[field]??0))return false;
+  let more=false;
+  for(let page=0;page<(legacy?1:maxPages);page++) {
+    const after=state[cursor],tail=windowed&&!timeline[ready];
+    const result=await rpc.call(method,{session_id:ctx.session_id,...tail?{tail:true}:{after_seq:after},limit:PAGE_LIMIT,
+      ...(windowed&&!transcript&&!tail?{window:true}:{})});
+    if(!isCurrent()) return false;
+    if(result.session_id!==undefined&&result.session_id!==ctx.session_id)throw new Error('会话响应不匹配');
+    const high=decimal(result.next_seq),low=tail?0n:decimal(after);
+    if(high<low||(Array.isArray(result[field])&&result[field].length&&high===low))throw new Error('分页游标未推进');
+    const records=pageRecords(result,field,low,high);
+    const before=tail&&transcript?olderCursor(result,high+1n):null;
+    more=!tail&&(typeof result.has_more==='boolean'?result.has_more:!transcript&&records.length===PAGE_LIMIT);
+    if(more&&high<=low)throw new Error('分页游标未推进');
+    // Late records are an additive patch for the already scanned range, not
+    // cursor progress. The older path can recover patches outside the window.
+    const late=windowed&&transcript&&!tail&&Object.hasOwn(result,'late_messages')
+      ?pageRecords(result,'late_messages',0n,low):[];
+    const floor=timeline.liveBefore;
+    const patch=floor===null?late:late.filter(record=>decimal(record.seq)>=decimal(floor));
+    const retained=retainRecords(state[map],[...records,...patch],limits);
+    state[cursor]=result.next_seq;
+    timeline[ready]=true;
+    if(transcript){
+      if(windowed&&result.late_messages_truncated===true)timeline.lateLimited=true;
+      if(tail)timeline.liveBefore=before;
+      if(retained.dropped)timeline.liveBefore=retained.firstSeq??String(high+1n);
+    }
+    // Legacy Core can only walk forward. Advance one page per round and
+    // throttle while catching up, even if notifications trigger faster rounds.
+    if(legacy){
+      if(more)timeline.legacyLimited=true;
+      timeline.legacyNextRead[field]=more?now()+POLL_INTERVAL:0;
+      return false; // Do not schedule a fast retry; the regular poll will resume.
+    }
+    if(!more)break;
+  }
+  return more;
+}
+export function applyApprovalList(state,records,mutation) {
+  if(state.approvalMutation!==mutation)return false;
+  if(!Array.isArray(records))throw Error('审批列表响应不完整');
+  state.approvals=records;
+  const checks=approvalChecks(state);
+  for(const record of records){
+    const check=checks?.get(record?.id);
+    if(check&&!check.inFlight&&!check.result&&(record.status==='pending'||isTerminalApprovalStatus(record.status)))
+      checks.set(check.id,{id:check.id,result:record.status});
+  }
+  return true;
+}
+export function applyQuestionList(state,records,mutation) {
+  if((state.questionMutation??0)!==mutation)return false;
+  const previous=state.data?.pending_question_id??state.data?.session?.pending_question_id;
+  state.questions=records;
+  const pending=state.questions.find(question=>question?.status==='pending');
+  if(pending&&state.data){state.data.pending_question_id=pending.id;state.data.pending_question=pending;}
+  else if(previous&&state.data){
+    const current=state.questions.find(question=>question?.id===previous);
+    if(current&&current.status!=='pending'){
+      state.data.pending_question_id=null;state.data.pending_question=null;
+      if(state.data.session?.pending_question_id===previous)state.data.session.pending_question_id=null;
+    }
+  }
+  return true;
+}
+export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onError,onConnection,onConnectionReady=()=>{},onTeamActivity=()=>{},onGrantRevoked=()=>{},onDocumentGrantChanged=()=>{},onWorkspaceChanged=()=>{},onHistoryState=()=>{},onTitleChange=()=>{},onRunActivity=()=>{},reconcileHistory=null,reconcileWorkspace=null,onJob=()=>{},reconcileGrants=null,reconcileJobs=async()=>false,reconcilePlan=null,WebSocketClass=globalThis.WebSocket,location=globalThis.location,clock=globalThis}) {
+  let socket=null,connected=false,reconnect=null,tick=null,debounce=null,stopped=true;
+  let backgroundRead=null, statusRead=null, backgroundRetry=null, statusRetry=null, expired=null;
+  let transcriptRead=null, previewHandoff=null, planHint=null;
+  const now=()=>clock.Date?.now()??Date.now();
+  const readingContext=()=>({...context(state),workspace:state.workspaceId});
+  const sameSelection=(a,b)=>a?.epoch===b.epoch&&a.session_id===b.session_id&&a.workspace===b.workspace;
+  const observing=ctx=>current(state,ctx)&&ctx.workspace===state.workspaceId&&!sameSelection(expired,ctx);
+  function cancelStatus(){
+    const ticket=statusRead;statusRead=null;ticket?.controller.abort();
+  }
+  function readError(ctx,error){
+    if(!observing(ctx))return;
+    if(error?.status===401){
+      expired=ctx;cancelStatus();
+      for(const timer of [debounce,backgroundRetry,statusRetry])if(timer!==null)clock.clearTimeout(timer);
+    }
+    onError(error);
+  }
+  async function loadOlder(){
+    const ctx=readingContext(), timeline=state.timeline;
+    if(!ctx.session_id||!observing(ctx)||!state.capabilities.has(TRANSCRIPT_WINDOW)||timeline.request)return;
+    const before=timeline.older?timeline.older.before:timeline.liveBefore;
+    if(before===null)return;
+    const request={};timeline.request=request;timeline.error='';onChange();
+    try{
+      const result=await rpc.call('session.transcript',{session_id:ctx.session_id,before_seq:before,limit:PAGE_LIMIT});
+      if(!observing(ctx)||timeline.request!==request)return;
+      if(result.session_id!==undefined&&result.session_id!==ctx.session_id)throw new Error('会话响应不匹配');
+      const boundary=decimal(before);
+      const records=pageRecords(result,'messages',0n,boundary-1n);
+      const next=olderCursor(result,boundary-1n);
+      const messages=new Map();const retained=retainRecords(messages,records,LIVE_MESSAGES);
+      timeline.older={messages,before:retained.dropped?(retained.firstSeq??records[0].seq):next};
+    }catch(error){
+      if(observing(ctx)&&timeline.request===request){
+        timeline.error='无法加载更早的消息，请重试。';
+        if(error?.status===401)readError(ctx,error);
+      }
+    }finally{
+      if(observing(ctx)&&timeline.request===request){timeline.request=null;onChange();}
+    }
+  }
+  function showLatest(){
+    const timeline=state.timeline;
+    timeline.request=null;timeline.older=null;timeline.error='';onChange();
+  }
+  const readTranscript=(ctx,maxPages)=>readPages({rpc,state,ctx,method:'session.transcript',field:'messages',map:'messages',cursor:'transcriptCursor',legacyBounded:true,now,maxPages,isCurrent:()=>observing(ctx)});
+  function settlePreviewHandoff(){
+    const handoff=previewHandoff,preview=state.preview;
+    if(handoff?.timeline===state.timeline&&state.messages.get(handoff.id)?.type==='model.response'){
+      previewHandoff=null;
+      if(preview?.run_id===handoff.run&&preview?.step_id===handoff.step){clearPreview(state);return;}
+    }
+    // HTTP can observe the finished response before a WS notice or even
+    // before its corresponding raw event read. Retire it before repainting.
+    if(preview&&publishedResponse(state,preview))clearPreview(state);
+  }
+  function loadIncrementalTranscript(ctx, hintedSeq=null){
+    if(!observing(ctx))return;
+    const timeline=state.timeline;
+    if(transcriptRead?.timeline===timeline){
+      if(hintedSeq!==null&&(transcriptRead.hintedSeq===null||hintedSeq>transcriptRead.hintedSeq))transcriptRead.hintedSeq=hintedSeq;
+      return transcriptRead.promise;
+    }
+    const request={timeline,hintedSeq:null,promise:null};transcriptRead=request;
+    request.promise=readTranscript(ctx).then(more=>{
+      if(!observing(ctx)||transcriptRead!==request)return false;
+      settlePreviewHandoff();onChange();
+      return more;
+    }).catch(error=>{
+      request.hintedSeq=null; // Regular polling handles failures without an eager retry.
+      if(observing(ctx)&&transcriptRead===request){settlePreviewHandoff();readError(ctx,error);}
+      return null;
+    }).finally(()=>{
+      if(transcriptRead!==request)return;
+      transcriptRead=null;
+      // Only a notice received during this read may request one follow-up.
+      if(request.hintedSeq!==null&&observing(ctx)&&request.hintedSeq>decimal(state.transcriptCursor))void loadIncrementalTranscript(ctx);
+    });
+    return request.promise;
+  }
+  function noteModelResponse(event){
+    if(!state.capabilities.has(TRANSCRIPT_WINDOW)||!state.timeline.messageReady||event.payload?.purpose!=='main')return;
+    let seq;try{seq=decimal(event.seq);}catch{return;}
+    if(seq<=decimal(state.transcriptCursor))return;
+    const preview=state.preview, payload=event.payload;
+    if(typeof event.event_id==='string'&&event.event_id&&preview?.run_id===payload.run_id&&preview?.step_id===payload.step_id){
+      previewHandoff={timeline:state.timeline,id:event.event_id,run:payload.run_id,step:payload.step_id};
+    }
+    // A notification is an invalidation hint, never the source of the card or cursor.
+    void loadIncrementalTranscript(readingContext(),seq);
+  }
+  function loadInitialTranscript(ctx){
+    const timeline=state.timeline;
+    if(timeline.initialRequest)return timeline.initialRequest;
+    timeline.initialError=false;
+    // Initial history owns only the transcript, never session state or write eligibility.
+    timeline.initialRequest=readTranscript(ctx,1).catch(error=>{
+      if(!observing(ctx))return;
+      timeline.initialError=true;
+      if(error?.status===401)readError(ctx,error);
+    }).finally(()=>{
+      if(observing(ctx)){timeline.initialRequest=null;onChange();}
+    });
+    return timeline.initialRequest;
+  }
+  async function retryHistory(){
+    const ctx=readingContext(),timeline=state.timeline;
+    if(!ctx.session_id||!observing(ctx)||!timeline.initialError||timeline.initialRequest)return;
+    const request=loadInitialTranscript(ctx);
+    onChange();
+    await request;
+    if(observing(ctx)&&timeline.messageReady)await reconcile();
+  }
+  async function reconcile() {
+    const ctx=readingContext(), timeline=state.timeline;
+    if(!observing(ctx))return;
+    const initial=!!ctx.session_id&&!timeline.messageReady;
+    // First history and current run state can each paint on arrival.
+    if(initial&&!timeline.initialError)loadInitialTranscript(ctx);
+    const status=refreshStatus(ctx);
+    const changed=!!planHint&&planHint.connection===state.connectionEpoch&&current(state,planHint.ctx);
+    planHint=null;
+    if(ctx.session_id&&reconcilePlan)void Promise.resolve(reconcilePlan({changed})).catch(error=>readError(ctx,error));
+    await Promise.all([status,refreshBackground(ctx,initial)]);
+  }
+  async function refreshBackground(ctx,initial) {
+    if(!observing(ctx))return;
+    if(sameSelection(backgroundRead?.ctx,ctx)){backgroundRead.again=true;return;}
+    if(backgroundRetry!==null){clock.clearTimeout(backgroundRetry);backgroundRetry=null;}
+    const ticket={ctx,again:false};backgroundRead=ticket;
+    const valid=()=>backgroundRead===ticket&&observing(ctx);
+    async function read(task){
+      if(!valid()||!task)return false;
+      try{return await task();}
+      catch(error){if(valid())readError(ctx,error);return false;}
+    }
+    try {
+      // These reads must not delay the run and approval projection above.
+      await read(reconcileWorkspace);await read(reconcileGrants);await read(reconcileHistory);
+      if(!ctx.session_id||!valid())return;
+      const timeline=state.timeline;
+      if(initial&&timeline.initialRequest)await timeline.initialRequest;
+      const moreEvents=await read(()=>readPages({rpc,state,ctx,method:'session.events',field:'events',map:'events',cursor:'eventCursor',legacyBounded:true,now,isCurrent:valid}));
+      if(!valid())return;
+      const moreMessages=!initial&&await loadIncrementalTranscript(ctx);
+      if(!valid())return;
+      const preview=state.preview, data=state.data;
+      // Do not blank the preview just because the independent state read won
+      // the race with the committed transcript. Explicit stop is handled below.
+      if(preview&&moreMessages!==null&&timeline.messageReady&&data&&(data.active_run_id!==preview.run_id||[...state.events.values()].some(e=>
+        committedModelResponse(e,preview)||(e.type==='model.failed'&&(!e.session_id||e.session_id===preview.session_id)&&
+        e.payload?.run_id===preview.run_id&&e.payload?.step_id===preview.step_id&&e.payload?.attempt_id===preview.attempt_id))))clearPreview(state);
+      if(initial||preview!==state.preview)onChange();
+      const moreJobs=await read(reconcileJobs);
+      ticket.again=ticket.again||moreEvents||moreMessages||moreJobs;
+    } finally {
+      if(backgroundRead===ticket){
+        backgroundRead=null;
+        if(ticket.again&&!stopped&&observing(ctx))backgroundRetry=clock.setTimeout(()=>refreshBackground(ctx,!state.timeline.messageReady),180);
+      }
+    }
+  }
+  async function refreshStatus(ctx) {
+    if(!ctx.session_id||!observing(ctx))return;
+    const connection=state.connectionEpoch;
+    if(sameSelection(statusRead?.ctx,ctx)&&statusRead.connection===connection){statusRead.again=true;return;}
+    if(statusRetry!==null){clock.clearTimeout(statusRetry);statusRetry=null;}
+    cancelStatus();
+    const ticket={ctx,connection,controller:new AbortController(),again:false};statusRead=ticket;
+    const signal=ticket.controller.signal;
+    const observationCurrent=()=>statusRead===ticket&&observing(ctx)&&state.connectionEpoch===connection;
+    const observationError=error=>{if(observationCurrent())readError(ctx,error);};
+    try {
+      const lifecycleRevocation=state.sessionLifecycleRevocation, before=state.data, metadata=before?.metadata, questionMutation=state.questionMutation;
+      let data;
+      try{
+        data=await rpc.call('session.state',{session_id:ctx.session_id,
+          ...(state.capabilities.has('session.state.window')?{window:true}:{})},undefined,signal);
+        if(!observationCurrent())return;
+        if(data?.session?.id!==ctx.session_id)throw new Error('会话响应不匹配');
+      }catch(error){
+        if(!observationCurrent())return;
+        if(error?.status===401)observationError(error);
+        else if(!state.sessionStateStale){state.sessionStateStale=true;onChange();}
+        return;
+      }
+      // A receipt (or a manual re-read) published during this read owns the
+      // newer projection. Re-read rather than rewind its title or controls.
+      if(state.data!==before||state.data?.metadata!==metadata||state.questionMutation!==questionMutation){ticket.again=true;return;}
+      // Only a state read begun after the latest notice can restore attachment eligibility.
+      if(state.sessionLifecycleRevocation===lifecycleRevocation&&data.metadata?.lifecycle==='active')state.sessionLifecycleRevocation=null;
+      const titleChanged=typeof data.session.title==='string'&&data.session.title!==state.session.title;
+      if(titleChanged)state.session={...state.session,title:data.session.title};
+      state.data=data;state.sessionStateStale=false;onHistoryState(data);
+      if(titleChanged)onTitleChange();
+      if(state.preview&&data.controls?.user_stopped){retainInterruptedPreview(state);clearPreview(state);}
+      settlePreviewHandoff();onChange();
+      const hasQuestions=state.capabilities.has('question.list');
+      const approvalWindow=state.capabilities.has('approval.window');
+      const hasApprovals=approvalWindow||state.capabilities.has('approval.list');
+      async function readQuestions(){
+        if(!hasQuestions||!observationCurrent())return;
+        const mutation=state.questionMutation??0;
+        try {
+          const questions=await rpc.call('question.list',{session_id:ctx.session_id,limit:50},undefined,signal);
+          if(observationCurrent()&&applyQuestionList(state,questions.questions??[],mutation))onChange();
+        } catch(error){observationError(error);}
+      }
+      async function readApprovals(){
+        if(!hasApprovals||!observationCurrent())return null;
+        const mutation=state.approvalMutation;
+        try {
+          const approvals=await rpc.call(approvalWindow?'approval.window':'approval.list',{session_id:ctx.session_id},undefined,signal);
+          if(!observationCurrent())return null;
+          if(approvalWindow&&(approvals.session_id!==ctx.session_id||!Object.hasOwn(approvals,'pending')))throw Error('待审批响应范围不匹配');
+          const records=approvalWindow?(approvals.pending?[approvals.pending]:[]):approvals.approvals;
+          if(applyApprovalList(state,records,mutation))onChange();
+          return mutation;
+        } catch(error){observationError(error);return null;}
+      }
+      let mutation;
+      if(hasQuestions&&approvalWindow&&pendingApprovalId(state)){
+        // Each summary can publish on arrival; the join only gates follow-up
+        // reads. A 401 invalidates both results, even before the caller logs out.
+        [,mutation]=await Promise.all([readQuestions(),readApprovals()]);
+      }else{
+        await readQuestions();
+        mutation=await readApprovals();
+      }
+      if(!observationCurrent()||(hasApprovals&&mutation===null))return;
+      // A missing pending ID does not confirm a timed-out decision. Recover
+      // only one uncertain decision, without fetching command details/history.
+      const checks=approvalWindow&&state.approvalMutation===mutation?approvalChecks(state):null;
+      const check=checks && [...checks.values()].find(row=>!row.inFlight&&!row.result);
+      if(check){
+        let status;
+        try{status=await rpc.call('approval.window',{session_id:ctx.session_id,approval_id:check.id},undefined,signal);}
+        catch(error){observationError(error);return;}
+        if(!observationCurrent())return;
+        if(state.approvalMutation===mutation&&approvalChecks(state)===checks&&checks.get(check.id)===check&&
+          status.session_id===ctx.session_id&&status.approval?.id===check.id&&
+          (status.approval.status==='pending'||isTerminalApprovalStatus(status.approval.status))){
+          checks.set(check.id,{id:check.id,result:status.approval.status});onChange();
+        }
+      }
+    } catch(error) {observationError(error);}
+    finally {
+      if(statusRead===ticket){
+        statusRead=null;
+        if(ticket.again&&!stopped&&observing(ctx)&&connection===state.connectionEpoch)statusRetry=clock.setTimeout(()=>refreshStatus(ctx),180);
+      }
+    }
+  }
+  function schedule() {if(stopped)return;clock.clearTimeout(debounce);debounce=clock.setTimeout(reconcile,180);}
+  function bumpConnection(){
+    state.connectionEpoch=(Number.isSafeInteger(state.connectionEpoch)?state.connectionEpoch:0)+1;
+    if(statusRetry!==null){clock.clearTimeout(statusRetry);statusRetry=null;}
+    cancelStatus();
+    if(state.session?.id)state.sessionStateStale=true;
+  }
+  function invalidateConnection(){
+    bumpConnection();clearPreview(state);onChange?.();
+  }
+  function connect() {
+    if(stopped||!state.authenticated||(state.workbench&&!state.workspaceId))return;
+    if(socket){
+      const old=socket;socket=null;old.close();
+      if(connected){connected=false;invalidateConnection();}
+    }
+    const ws=new WebSocketClass((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/ws'+(state.workspaceId?'?workspace_id='+encodeURIComponent(state.workspaceId):'')); socket=ws;
+    onConnection('连接中');
+    ws.onopen=()=>{if(socket!==ws||!state.authenticated)return;connected=true;bumpConnection();onConnection('已连接');onChange?.();onConnectionReady();schedule();};
+    ws.onmessage=event=>{
+      if(socket!==ws||!state.authenticated)return;
+      let frame;try{frame=JSON.parse(event.data);}catch{return;}
+      const p=frame.params??{};
+      if(frame.method==='grant.revoked') {onGrantRevoked(p);return;}
+      if(frame.method==='workspace.changed') {onWorkspaceChanged(p);onChange();schedule();return;}
+      if(frame.method==='session.document_grant.changed'){
+        if(Object.keys(p).length===1&&Object.hasOwn(p,'session_id')&&p.session_id===state.session?.id)onDocumentGrantChanged(p);
+        return;
+      }
+      // Run observations are workspace-scoped, even when the chat is on a
+      // different session. Use frames only as hints to read the live snapshot.
+      if(frame.method==='session.state'||(frame.method==='session.event'&&['run.started','run.finished'].includes(p.event?.type)))onRunActivity();
+      if(frame.method==='session.state'){
+        onHistoryState(p);
+        const session_id=p.session_id??p.session?.id;
+        if(session_id!==state.session?.id&&['archived','deleted'].includes(p.metadata?.lifecycle)){
+          onDocumentGrantChanged({session_id},{participant:true});
+        }
+      }
+      if((p.session_id??p.session?.id)!==state.session?.id){
+        // The workspace-scoped socket may report a title for another sidebar row.
+        // Only invalidate caches here; the durable list determines the title.
+        if(frame.method==='session.event'&&p.event?.type==='session.title.updated')onTitleChange();
+        return;
+      }
+      if(frame.method==='session.state'&&state.session&&['archived','deleted'].includes(p.metadata?.lifecycle)){
+        // The notification can revoke ephemeral attachments immediately, but
+        // cannot grant access. Keep the durable snapshot for reconciliation.
+        state.sessionLifecycleRevocation={...context(state), lifecycle:p.metadata.lifecycle};
+        onChange?.();
+      }
+      if(frame.method==='team.activity') {onTeamActivity(p);return;}
+      if(frame.method==='job.started'||frame.method==='job.finished') {onJob(p);schedule();return;}
+      if(frame.method==='model.preview') {if(acceptPreview(state,p))onPreviewChange(); else schedule();return;}
+      if(frame.method==='session.export.status') {
+        const job=state.exportContext;
+        if(job&&current(state,job)&&p.operation_id===job.operation_id){job.serverStatus=p.state;onChange();}
+        return;
+      }
+      if(frame.method==='session.event'||frame.method==='session.state'||frame.method==='tasknode.updated') {
+        // The raw event cursor only advances on HTTP reads. A newer sequence
+        // here is not proof of loss and must not blank the preview mid-handoff.
+        if(frame.method==='tasknode.updated'||(frame.method==='session.event'&&p.event?.type==='tasknode.updated'))planHint={ctx:context(state),connection:state.connectionEpoch};
+        if(frame.method==='session.event'&&p.event?.type==='model.response')noteModelResponse(p.event);
+        schedule();
+      }
+    };
+    ws.onerror=()=>{if(socket===ws)onConnection('实时通知连接异常 · 页面会继续尝试定期读取');};
+    ws.onclose=event=>{
+      if(socket!==ws||stopped)return;
+      socket=null;
+      const code=Number.isInteger(event?.code)&&event.code>1000?'（代码 '+event.code+'）':'';
+      onConnection('实时通知已断开'+code+'，正在尝试重连 · 页面会继续尝试定期读取');
+      if(connected){connected=false;invalidateConnection();}
+      schedule();reconnect=clock.setTimeout(connect,2500);
+    };
+  }
+  return {reconcile,schedule,loadOlder,showLatest,retryHistory,start(){if(!stopped)return;stopped=false;connect();tick=clock.setInterval(reconcile,POLL_INTERVAL);},
+    stop(){
+      stopped=true;clock.clearInterval(tick);
+      for(const timer of [reconnect,debounce,statusRetry,backgroundRetry])clock.clearTimeout(timer);
+      const ws=socket;socket=null;connected=false;ws?.close();cancelStatus();
+      backgroundRead=transcriptRead=previewHandoff=planHint=expired=null;
+    },
+    reconnect(){clock.clearTimeout(reconnect);connect();}};
+}

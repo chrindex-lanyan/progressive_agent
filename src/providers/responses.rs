@@ -1,0 +1,1677 @@
+//! OpenAI Responses API v1 adapter.
+//!
+//! This module owns the Responses request projection and its bounded stream
+//! collector. It is deliberately independent from the Chat Completions
+//! projection in chat: a frozen ProviderConfig with the Responses profile never
+//! falls back to Chat, and Chat request bytes are unchanged.
+//!
+//! Text v1 retains its frozen projection. Explicit Responses effort activates
+//! encrypted continuation with ordered complete output and prefix binding.
+//! Vision, compaction, previous_response_id and background remain unsupported.
+//! Unsupported state must not disappear from a successful tool completion.
+//!
+//! Downgrade behavior: an older Core does not know the open_ai_responses
+//! profile, so its catalog deserialization fails closed instead of silently
+//! routing the provider through Chat Completions.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use reqwest::header::{ACCEPT, AUTHORIZATION};
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc::Sender;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use super::chat::{
+    ChatClient, Completion, Profile, ProviderConfig, ProviderError, fail, function_name,
+    http_error, nonempty_string, object, project_tools, sse_error, transport_error,
+};
+use super::sse::{Decoder, SseEvent};
+
+pub(crate) mod continuation;
+
+/// Responses frames may carry a whole output item, so one event is allowed to
+/// be larger than a Chat delta. The total stream remains capped below.
+const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOOL_CALLS: usize = 1024;
+
+const REQUEST_KEYS: [&str; 11] = [
+    "model",
+    "instructions",
+    "input",
+    "max_output_tokens",
+    "stream",
+    "store",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "reasoning",
+    "include",
+];
+
+// ---------------------------------------------------------------------------
+// Deterministic request projection
+// ---------------------------------------------------------------------------
+
+/// Pure, credential-free projection of internal Chat-shaped history into a
+/// Responses request body. The same frozen input always produces the same body.
+pub(super) fn build_request(
+    config: &ProviderConfig,
+    messages: &[Value],
+    tools: &[Value],
+) -> Result<Value, ProviderError> {
+    config.validate()?;
+    let history_config = continuation::base_config(messages, config)?;
+    let tools = flat_tools(tools)?;
+    let original_tools = continuation::base_tools(messages, &history_config, &tools)?;
+    let (instructions, input) = project_messages(messages, &history_config, &original_tools)?;
+    if input.is_empty() {
+        return Err(fail("protocol", "empty_input"));
+    }
+    let mut body = request_body(&history_config, &instructions, input, &original_tools);
+    if config.responses_dynamic_tools {
+        continuation::append_tools(&mut body, &tools)?;
+    }
+    if config.responses_configuration_updates {
+        continuation::append_configuration(config, &mut body)?;
+    }
+    Ok(body)
+}
+
+fn request_body(
+    config: &ProviderConfig,
+    instructions: &str,
+    input: Vec<Value>,
+    tools: &[Value],
+) -> Value {
+    let mut body = json!({
+        "model": config.model,
+        "instructions": instructions,
+        "input": input,
+        "max_output_tokens": config.max_output_tokens,
+        "stream": true,
+        "store": false,
+    });
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+        body["tool_choice"] = json!("auto");
+        body["parallel_tool_calls"] = json!(true);
+    }
+    if continuation::enabled(config) {
+        body["reasoning"] = json!({"effort":config.reasoning_effort});
+        body["include"] = json!(["reasoning.encrypted_content"]);
+    } else if config.thinking == Some(false) {
+        body["reasoning"] = reasoning_off();
+    }
+    body
+}
+
+fn reasoning_off() -> Value {
+    json!({"effort":"none"})
+}
+
+/// Flat Responses tools. Chat's own tool validation is reused so wire names,
+/// order, descriptions and parameter schemas keep exactly the existing rules.
+fn flat_tools(tools: &[Value]) -> Result<Vec<Value>, ProviderError> {
+    let validated = project_tools(tools)?;
+    let mut flat = Vec::with_capacity(validated.len());
+    for tool in validated {
+        let function = tool
+            .get("function")
+            .and_then(Value::as_object)
+            .ok_or_else(|| fail("protocol", "missing_function"))?;
+        let mut item = Map::new();
+        item.insert("type".into(), json!("function"));
+        item.insert(
+            "name".into(),
+            function
+                .get("name")
+                .cloned()
+                .ok_or_else(|| fail("protocol", "missing_function_name"))?,
+        );
+        if let Some(description) = function.get("description") {
+            item.insert("description".into(), description.clone());
+        }
+        item.insert(
+            "parameters".into(),
+            function
+                .get("parameters")
+                .cloned()
+                .ok_or_else(|| fail("protocol", "missing_function_parameters"))?,
+        );
+        item.insert("strict".into(), json!(false));
+        flat.push(Value::Object(item));
+    }
+    Ok(flat)
+}
+
+fn project_messages(
+    messages: &[Value],
+    config: &ProviderConfig,
+    tools: &[Value],
+) -> Result<(String, Vec<Value>), ProviderError> {
+    let Some((system, rest)) = messages.split_first() else {
+        return Err(fail("configuration", "empty_messages"));
+    };
+    let system = object(system)?;
+    if system.contains_key(crate::images::MESSAGE_FIELD) {
+        return Err(fail("unsupported", "image_input_message_role"));
+    }
+    if system.get("role").and_then(Value::as_str) != Some("system") {
+        return Err(fail("protocol", "missing_system_instructions"));
+    }
+    only_message_keys(system, &["role", "content"])?;
+    let current_instructions = system
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| fail("protocol", "missing_system_content"))?
+        .to_owned();
+
+    let instructions = if continuation::enabled(config) {
+        continuation::base_instructions(rest, config, &current_instructions)?
+    } else {
+        current_instructions.clone()
+    };
+    let mut input = Vec::new();
+    let mut pending: HashSet<String> = HashSet::new();
+    let mut seen_calls: HashSet<String> = HashSet::new();
+    let mut image_budget = super::images::ImageBudget::default();
+    for message in rest {
+        let message = object(message)?;
+        let images = super::images::project(config, message, &mut image_budget)?;
+        let role = nonempty_string(message.get("role"), "missing_message_role")?;
+        if role == "system" {
+            return Err(fail("protocol", "duplicate_system_message"));
+        }
+        if !pending.is_empty() && role != "tool" {
+            return Err(fail("protocol", "unresolved_tool_results"));
+        }
+        match role {
+            "user" => {
+                only_message_keys(message, &["role", "content", crate::images::MESSAGE_FIELD])?;
+                let content = message
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| content_error(message.get("content")))?;
+                let mut parts = vec![json!({"type":"input_text","text":content})];
+                parts.extend(images.iter().map(super::images::responses_block));
+                input.push(json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": parts,
+                }));
+            }
+            "assistant" => {
+                only_message_keys(
+                    message,
+                    &["role", "content", "tool_calls", continuation::FIELD],
+                )?;
+                if continuation::enabled(config) || message.contains_key(continuation::FIELD) {
+                    let mut prefix = request_body(config, &instructions, input.clone(), tools);
+                    let output = continuation::project(
+                        &Value::Object(message.clone()),
+                        config,
+                        &mut prefix,
+                    )?;
+                    input = prefix["input"].as_array().unwrap().clone();
+                    for item in &output {
+                        if item["type"] == "function_call" {
+                            let id = item["call_id"].as_str().unwrap();
+                            if !seen_calls.insert(id.to_owned()) || !pending.insert(id.to_owned()) {
+                                return Err(fail("protocol", "duplicate_tool_call_id"));
+                            }
+                        }
+                    }
+                    input.extend(output);
+                    continue;
+                }
+                let content = message.get("content");
+                if content.is_some_and(|value| !value.is_null() && !value.is_string()) {
+                    return Err(fail("unsupported", "message_content_type"));
+                }
+                let calls_present = message
+                    .get("tool_calls")
+                    .is_some_and(|value| !value.is_null());
+                let calls = match message.get("tool_calls").filter(|value| !value.is_null()) {
+                    None => &[][..],
+                    Some(Value::Array(calls)) => calls.as_slice(),
+                    Some(_) => return Err(fail("unsupported", "tool_calls_type")),
+                };
+                if calls_present && calls.is_empty() {
+                    return Err(fail("protocol", "invalid_tool_call_count"));
+                }
+                if calls.len() > MAX_TOOL_CALLS {
+                    return Err(fail("protocol", "invalid_tool_call_count"));
+                }
+                if calls.is_empty() && content.is_none() {
+                    return Err(fail("protocol", "missing_message_content"));
+                }
+                match content.and_then(Value::as_str) {
+                    Some(text) => input.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": text }],
+                    })),
+                    None if calls.is_empty() => input.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "" }],
+                    })),
+                    None => {}
+                }
+                for call in calls {
+                    let call = object(call)?;
+                    only_call_keys(call)?;
+                    if call.get("type").and_then(Value::as_str) != Some("function") {
+                        return Err(fail("unsupported", "tool_type"));
+                    }
+                    let id = nonempty_string(call.get("id"), "missing_tool_call_id")?;
+                    if !seen_calls.insert(id.to_owned()) || !pending.insert(id.to_owned()) {
+                        return Err(fail("protocol", "duplicate_tool_call_id"));
+                    }
+                    let function = object(
+                        call.get("function")
+                            .ok_or_else(|| fail("protocol", "missing_function"))?,
+                    )?;
+                    only_function_keys(function)?;
+                    let name = nonempty_string(function.get("name"), "missing_function_name")?;
+                    if !function_name(name) {
+                        return Err(fail("protocol", "invalid_function_name"));
+                    }
+                    let arguments = function
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| fail("protocol", "arguments_must_be_string"))?;
+                    input.push(json!({
+                        "type": "function_call",
+                        "call_id": id,
+                        "name": name,
+                        "arguments": arguments,
+                    }));
+                }
+            }
+            "tool" => {
+                only_message_keys(message, &["role", "content", "tool_call_id"])?;
+                let id = nonempty_string(message.get("tool_call_id"), "missing_tool_result_id")?;
+                if !pending.remove(id) {
+                    return Err(fail("protocol", "orphan_or_duplicate_tool_result"));
+                }
+                let content = message
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| content_error(message.get("content")))?;
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": id,
+                    "output": content,
+                }));
+            }
+            _ => return Err(fail("unsupported", "message_role")),
+        }
+    }
+    if !pending.is_empty() {
+        return Err(fail("protocol", "unresolved_tool_results"));
+    }
+    if continuation::enabled(config) {
+        continuation::append_instructions(&instructions, &current_instructions, &mut input)?;
+    }
+    Ok((instructions, input))
+}
+
+fn content_error(content: Option<&Value>) -> ProviderError {
+    match content {
+        None | Some(Value::Null) => fail("protocol", "missing_message_content"),
+        Some(_) => fail("unsupported", "message_content_type"),
+    }
+}
+
+fn only_message_keys(message: &Map<String, Value>, allowed: &[&str]) -> Result<(), ProviderError> {
+    if message.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(fail("unsupported", "unknown_message_field"));
+    }
+    Ok(())
+}
+
+fn only_call_keys(call: &Map<String, Value>) -> Result<(), ProviderError> {
+    if call
+        .keys()
+        .any(|key| !["id", "type", "function"].contains(&key.as_str()))
+    {
+        return Err(fail("unsupported", "unknown_function_call_field"));
+    }
+    Ok(())
+}
+
+fn only_function_keys(function: &Map<String, Value>) -> Result<(), ProviderError> {
+    if function
+        .keys()
+        .any(|key| !["name", "arguments"].contains(&key.as_str()))
+    {
+        return Err(fail("unsupported", "unknown_function_call_field"));
+    }
+    Ok(())
+}
+
+fn supported_output_kind(
+    item: &Map<String, Value>,
+    reasoning: bool,
+) -> Result<&str, ProviderError> {
+    match item.get("type").and_then(Value::as_str) {
+        Some(kind @ ("message" | "function_call")) => Ok(kind),
+        Some("reasoning") if reasoning => Ok("reasoning"),
+        Some("reasoning" | "compaction") => {
+            Err(fail("unsupported", "response_continuation_not_supported"))
+        }
+        Some(_) => Err(fail("unsupported", "output_item_type")),
+        None => Err(fail("protocol", "missing_output_item_type")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frozen-body validation
+// ---------------------------------------------------------------------------
+
+/// Closed-world validation for a body produced by build_request. This does not
+/// reverse-match a message list against a tool list; it validates the projected
+/// item schema and function-call/output pairing directly.
+pub(super) fn validate_body(config: &ProviderConfig, body: &Value) -> Result<(), ProviderError> {
+    let object = body
+        .as_object()
+        .ok_or_else(|| fail("configuration", "invalid_request_body"))?;
+    if object
+        .keys()
+        .any(|key| !REQUEST_KEYS.contains(&key.as_str()))
+    {
+        return Err(fail("unsupported", "noncanonical_request_body"));
+    }
+    if object.get("model").and_then(Value::as_str) != Some(config.model.as_str()) {
+        return Err(fail("unsupported", "noncanonical_request_body"));
+    }
+    if !object.get("instructions").is_some_and(Value::is_string) {
+        return Err(fail("configuration", "invalid_request_instructions"));
+    }
+    if object.get("max_output_tokens").and_then(Value::as_u64)
+        != Some(u64::from(config.max_output_tokens))
+        || object.get("stream") != Some(&Value::Bool(true))
+        || object.get("store") != Some(&Value::Bool(false))
+    {
+        return Err(fail("unsupported", "noncanonical_request_body"));
+    }
+    let input = object
+        .get("input")
+        .and_then(Value::as_array)
+        .ok_or_else(|| fail("configuration", "invalid_request_input"))?;
+    if input.is_empty() {
+        return Err(fail("protocol", "empty_input"));
+    }
+    if continuation::enabled(config) {
+        let effort = if config.responses_configuration_updates {
+            body["reasoning"]["effort"].clone()
+        } else {
+            json!(config.reasoning_effort)
+        };
+        if object.get("reasoning") != Some(&json!({"effort":effort}))
+            || object.get("include") != Some(&json!(["reasoning.encrypted_content"]))
+        {
+            return Err(fail("unsupported", "noncanonical_request_body"));
+        }
+    } else {
+        let expected = (config.thinking == Some(false)).then(reasoning_off);
+        if object.get("reasoning") != expected.as_ref() || object.contains_key("include") {
+            return Err(fail("unsupported", "noncanonical_request_body"));
+        }
+    }
+    if config.responses_dynamic_tools && !continuation::enabled(config) {
+        return Err(fail(
+            "unsupported",
+            "responses_dynamic_tools_requires_effort",
+        ));
+    }
+    if config.responses_configuration_updates && !continuation::enabled(config) {
+        return Err(fail(
+            "unsupported",
+            "responses_configuration_updates_requires_effort",
+        ));
+    }
+    validate_input(config, input, body["reasoning"]["effort"].as_str())?;
+    if config.responses_configuration_updates {
+        continuation::validate_configuration_body(config, body)?;
+    }
+    if config.responses_dynamic_tools {
+        return continuation::validate_dynamic_tools_body(body);
+    }
+    match object.get("tools") {
+        None => {
+            if object.contains_key("tool_choice") || object.contains_key("parallel_tool_calls") {
+                return Err(fail("unsupported", "noncanonical_request_body"));
+            }
+        }
+        Some(Value::Array(tools)) => {
+            if tools.is_empty() || tools.len() > MAX_TOOL_CALLS {
+                return Err(fail("configuration", "invalid_request_tools"));
+            }
+            validate_flat_tools(tools)?;
+            if object.get("tool_choice").and_then(Value::as_str) != Some("auto")
+                || object.get("parallel_tool_calls") != Some(&Value::Bool(true))
+            {
+                return Err(fail("unsupported", "noncanonical_request_body"));
+            }
+        }
+        Some(_) => return Err(fail("configuration", "invalid_request_tools")),
+    }
+    Ok(())
+}
+
+fn validate_input<'a>(
+    config: &ProviderConfig,
+    input: &'a [Value],
+    mut effort: Option<&'a str>,
+) -> Result<(), ProviderError> {
+    let reasoning = continuation::enabled(config);
+    let unencrypted_authorized = continuation::unencrypted_replay_authorized(config);
+    let mut pending: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut output_ids = HashSet::new();
+    let mut image_budget = super::images::ImageBudget::default();
+    for value in input {
+        let item = object(value)?;
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail("protocol", "missing_input_item_type"))?;
+        if reasoning
+            && (kind == "reasoning"
+                || kind == "function_call"
+                || (kind == "message"
+                    && item.get("role").and_then(Value::as_str) == Some("assistant")))
+        {
+            // Input items are historical outputs. Apply the effort recorded at
+            // each item, not the currently selected effort.
+            continuation::validate_item(
+                value,
+                continuation::accepts_unencrypted_at_effort(unencrypted_authorized, effort),
+            )?;
+            if let Some(id) = item.get("id").and_then(Value::as_str)
+                && !output_ids.insert(id.to_owned())
+            {
+                return Err(fail("protocol", "duplicate_output_item"));
+            }
+            if kind == "function_call" {
+                let id = item["call_id"].as_str().unwrap();
+                if !seen.insert(id.to_owned()) {
+                    return Err(fail("protocol", "duplicate_tool_call_id"));
+                }
+                pending.insert(id.to_owned());
+            }
+            continue;
+        }
+        match kind {
+            "configuration_update" if config.responses_configuration_updates => {
+                if !pending.is_empty() {
+                    return Err(fail("protocol", "unresolved_tool_results"));
+                }
+                effort = Some(continuation::configuration_item_effort(value)?);
+            }
+            "additional_tools" if config.responses_dynamic_tools => {
+                if !pending.is_empty() {
+                    return Err(fail("protocol", "unresolved_tool_results"));
+                }
+                continuation::validate_additional_tools_item(&Value::Object(item.clone()))?;
+            }
+            "message" => {
+                if item
+                    .keys()
+                    .any(|key| !["type", "role", "content"].contains(&key.as_str()))
+                {
+                    return Err(fail("unsupported", "unknown_input_item_field"));
+                }
+                let role = item
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| fail("protocol", "invalid_message_role"))?;
+                if matches!(role, "user" | "developer") && !pending.is_empty() {
+                    return Err(fail("protocol", "unresolved_tool_results"));
+                }
+                let expected_part = match role {
+                    "user" => "input_text",
+                    "assistant" => "output_text",
+                    "developer" if reasoning => {
+                        continuation::validate_instruction_item(&Value::Object(item.clone()))?;
+                        "input_text"
+                    }
+                    _ => return Err(fail("unsupported", "message_role")),
+                };
+                let parts = item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .filter(|parts| !parts.is_empty())
+                    .ok_or_else(|| fail("protocol", "missing_message_content"))?;
+                for part in parts {
+                    if role == "user" && part["type"] == "input_image" {
+                        super::images::validate_wire(
+                            config,
+                            part,
+                            super::images::WireImage::Responses,
+                            &mut image_budget,
+                        )?;
+                        continue;
+                    }
+                    let part = object(part)?;
+                    if part
+                        .keys()
+                        .any(|key| !["type", "text"].contains(&key.as_str()))
+                    {
+                        return Err(fail("unsupported", "unknown_content_part_field"));
+                    }
+                    if part.get("type").and_then(Value::as_str) != Some(expected_part) {
+                        return Err(fail("unsupported", "content_part_type"));
+                    }
+                    if !part.get("text").is_some_and(Value::is_string) {
+                        return Err(fail("unsupported", "content_part_text"));
+                    }
+                }
+            }
+            "function_call" => {
+                if item
+                    .keys()
+                    .any(|key| !["type", "call_id", "name", "arguments"].contains(&key.as_str()))
+                {
+                    return Err(fail("unsupported", "unknown_input_item_field"));
+                }
+                let id = nonempty_string(item.get("call_id"), "missing_tool_call_id")?;
+                if !seen.insert(id.to_owned()) {
+                    return Err(fail("protocol", "duplicate_tool_call_id"));
+                }
+                let name = nonempty_string(item.get("name"), "missing_function_name")?;
+                if !function_name(name) {
+                    return Err(fail("protocol", "invalid_function_name"));
+                }
+                if !item.get("arguments").is_some_and(Value::is_string) {
+                    return Err(fail("protocol", "arguments_must_be_string"));
+                }
+                pending.insert(id.to_owned());
+            }
+            "function_call_output" => {
+                if item
+                    .keys()
+                    .any(|key| !["type", "call_id", "output"].contains(&key.as_str()))
+                {
+                    return Err(fail("unsupported", "unknown_input_item_field"));
+                }
+                let id = nonempty_string(item.get("call_id"), "missing_tool_result_id")?;
+                if !pending.remove(id) {
+                    return Err(fail("protocol", "orphan_or_duplicate_tool_result"));
+                }
+                if !item.get("output").is_some_and(Value::is_string) {
+                    return Err(fail("unsupported", "tool_output_type"));
+                }
+            }
+            _ => return Err(fail("unsupported", "input_item_type")),
+        }
+    }
+    if !pending.is_empty() {
+        return Err(fail("protocol", "unresolved_tool_results"));
+    }
+    Ok(())
+}
+
+fn validate_flat_tools(tools: &[Value]) -> Result<(), ProviderError> {
+    let mut names = HashSet::new();
+    for tool in tools {
+        let tool = object(tool)?;
+        if tool.keys().any(|key| {
+            !["type", "name", "description", "parameters", "strict"].contains(&key.as_str())
+        }) {
+            return Err(fail("unsupported", "unknown_tool_definition_field"));
+        }
+        if tool.get("type").and_then(Value::as_str) != Some("function") {
+            return Err(fail("unsupported", "tool_type"));
+        }
+        let name = nonempty_string(tool.get("name"), "invalid_function_name")?;
+        if !function_name(name) || !names.insert(name.to_owned()) {
+            return Err(fail("configuration", "invalid_or_duplicate_function_name"));
+        }
+        if !tool.get("parameters").is_some_and(Value::is_object) {
+            return Err(fail("configuration", "function_schema_must_be_object"));
+        }
+        if tool
+            .get("description")
+            .is_some_and(|value| !value.is_string())
+        {
+            return Err(fail("configuration", "invalid_function_description"));
+        }
+        if tool.get("strict") != Some(&Value::Bool(false)) {
+            return Err(fail("unsupported", "noncanonical_request_body"));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Bounded streaming collector
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Call {
+    item_id: Option<String>,
+    output_index: Option<u64>,
+    call_id: Option<String>,
+    name: Option<String>,
+    deltas: String,
+    done_arguments: Option<String>,
+    arguments_seen: bool,
+    done: bool,
+}
+
+impl Call {
+    /// Deltas win over a done fallback so a provider that echoes the complete
+    /// arguments after streaming them is never counted twice.
+    fn arguments(&self) -> String {
+        let raw = if self.arguments_seen {
+            self.deltas.as_str()
+        } else {
+            self.done_arguments.as_deref().unwrap_or("")
+        };
+        if raw.is_empty() {
+            "{}".to_owned()
+        } else {
+            raw.to_owned()
+        }
+    }
+
+    fn partial_arguments(&self) -> Option<String> {
+        if self.arguments_seen {
+            Some(self.deltas.clone())
+        } else {
+            self.done_arguments.clone()
+        }
+    }
+
+    fn push_delta(&mut self, delta: &str) -> Result<(), ProviderError> {
+        // Empty deltas carry no content and must not hide a later full done
+        // fallback. Nonempty deltas remain authoritative only while they agree
+        // with any complete arguments already carried by the item envelope.
+        if delta.is_empty() {
+            return Ok(());
+        }
+        self.deltas.push_str(delta);
+        self.arguments_seen = true;
+        if self
+            .done_arguments
+            .as_deref()
+            .is_some_and(|expected| !expected.starts_with(self.deltas.as_str()))
+        {
+            return Err(fail("protocol", "conflicting_function_arguments"));
+        }
+        Ok(())
+    }
+
+    fn record_done_arguments(&mut self, arguments: &str) -> Result<(), ProviderError> {
+        if self.arguments_seen {
+            if self.deltas != arguments {
+                return Err(fail("protocol", "conflicting_function_arguments"));
+            }
+        } else {
+            if self
+                .done_arguments
+                .as_deref()
+                .is_some_and(|previous| previous != arguments)
+            {
+                return Err(fail("protocol", "conflicting_function_arguments"));
+            }
+            self.done_arguments = Some(arguments.to_owned());
+        }
+        Ok(())
+    }
+}
+
+struct Collector {
+    text_delta: String,
+    text_done: String,
+    text_item: String,
+    text_completed: String,
+    text_done_events: HashSet<(Option<String>, Option<u64>, Option<u64>)>,
+    item_done_ids: HashSet<String>,
+    item_done_output_indices: HashSet<u64>,
+    weak_text_events: usize,
+    calls: Vec<Call>,
+    by_item: HashMap<String, usize>,
+    by_output: HashMap<u64, usize>,
+    usage: Option<Value>,
+    metadata: Value,
+    terminal: bool,
+    data_bytes: usize,
+    continuation: Option<continuation::Stream>,
+}
+
+impl Collector {
+    fn new() -> Self {
+        Self {
+            text_delta: String::new(),
+            text_done: String::new(),
+            text_item: String::new(),
+            text_completed: String::new(),
+            text_done_events: HashSet::new(),
+            item_done_ids: HashSet::new(),
+            item_done_output_indices: HashSet::new(),
+            weak_text_events: 0,
+            calls: Vec::new(),
+            by_item: HashMap::new(),
+            by_output: HashMap::new(),
+            usage: None,
+            metadata: json!({
+                "profile": Profile::OpenAiResponses,
+                "profile_version": 1,
+                "usage_state": "missing",
+                "response": {},
+            }),
+            terminal: false,
+            data_bytes: 0,
+            continuation: None,
+        }
+    }
+
+    fn for_request(config: &ProviderConfig, body: &Value) -> Result<Self, ProviderError> {
+        let mut collector = Self::new();
+        if continuation::enabled(config) {
+            collector.continuation = Some(continuation::Stream::new(config, body)?);
+            collector.metadata["profile_version"] = json!(continuation::profile_version(config));
+        }
+        Ok(collector)
+    }
+
+    fn final_text(&self) -> String {
+        if !self.text_delta.is_empty() {
+            self.text_delta.clone()
+        } else if !self.text_done.is_empty() {
+            self.text_done.clone()
+        } else if !self.text_item.is_empty() {
+            self.text_item.clone()
+        } else {
+            self.text_completed.clone()
+        }
+    }
+
+    fn validated_text(&self) -> Result<String, ProviderError> {
+        let text = self.final_text();
+        // Every available full-text representation must describe the same
+        // complete output. Otherwise choosing the most detailed source could
+        // silently drop another message item or save corrupted stream text.
+        for fallback in [
+            &self.text_delta,
+            &self.text_done,
+            &self.text_item,
+            &self.text_completed,
+        ] {
+            if !fallback.is_empty() && fallback != &text {
+                return Err(fail("protocol", "conflicting_text_fallback"));
+            }
+        }
+        Ok(text)
+    }
+
+    fn message(&self) -> Value {
+        let text = self.final_text();
+        let mut message = json!({
+            "role": "assistant",
+            "content": if text.is_empty() { Value::Null } else { Value::String(text) },
+        });
+        if !self.calls.is_empty() {
+            let calls: Vec<Value> = self
+                .calls
+                .iter()
+                .map(|call| {
+                    let mut function = Map::new();
+                    if let Some(name) = &call.name {
+                        function.insert("name".into(), name.clone().into());
+                    }
+                    if let Some(arguments) = call.partial_arguments() {
+                        function.insert("arguments".into(), arguments.into());
+                    }
+                    let mut value = json!({ "type": "function", "function": function });
+                    if let Some(id) = &call.call_id {
+                        value["id"] = id.clone().into();
+                    }
+                    value
+                })
+                .collect();
+            message["tool_calls"] = Value::Array(calls);
+        }
+        message
+    }
+
+    fn attach(&self, error: ProviderError) -> ProviderError {
+        error.with_attached_partial(json!({
+            "message": self.message(),
+            "usage": self.usage,
+            "finish_reason": if self.terminal {
+                if self.calls.is_empty() { json!("stop") } else { json!("tool_calls") }
+            } else {
+                Value::Null
+            },
+            "metadata": self.metadata,
+            "audit_only": true,
+        }))
+    }
+
+    fn event(&mut self, event: &SseEvent) -> Result<(), ProviderError> {
+        if self.terminal {
+            return Ok(());
+        }
+        let result = self.event_inner(event);
+        result.map_err(|error| self.attach(error))
+    }
+
+    fn event_inner(&mut self, event: &SseEvent) -> Result<(), ProviderError> {
+        let data = event.data.trim();
+        // [DONE] is optional and never a terminal marker for Responses.
+        if data.is_empty() || data == "[DONE]" {
+            return Ok(());
+        }
+        self.data_bytes = self
+            .data_bytes
+            .checked_add(data.len())
+            .ok_or_else(|| fail("protocol", "response_too_large"))?;
+        if self.data_bytes > MAX_RESPONSE_BYTES {
+            return Err(fail("protocol", "response_too_large"));
+        }
+        let value: Value =
+            serde_json::from_str(data).map_err(|_| fail("protocol", "invalid_json"))?;
+        let root = object(&value)?;
+        // Accept the event name from event: and/or the JSON data.type. The JSON
+        // payload wins when both are present because it carries the envelope.
+        let kind = match root.get("type").and_then(Value::as_str) {
+            Some(kind) => kind,
+            None => event
+                .event
+                .as_deref()
+                .ok_or_else(|| fail("protocol", "missing_event_type"))?,
+        };
+        self.handle(kind, root)
+    }
+
+    fn handle(&mut self, kind: &str, root: &Map<String, Value>) -> Result<(), ProviderError> {
+        if let Some(stream) = &mut self.continuation {
+            stream.content_event(kind, root)?;
+        }
+        match kind {
+            "response.created" | "response.in_progress" | "response.queued" => {
+                // Non-terminal envelopes often carry an explicit null usage;
+                // only the terminal response is authoritative for usage, so a
+                // missing terminal usage stays missing instead of becoming null.
+                if let Some(response) = root.get("response") {
+                    self.capture_response(object(response)?);
+                }
+                Ok(())
+            }
+            "response.output_item.added" => {
+                let output_index = root.get("output_index").and_then(Value::as_u64);
+                let item = object(
+                    root.get("item")
+                        .ok_or_else(|| fail("protocol", "missing_output_item"))?,
+                )?;
+                let kind = supported_output_kind(item, self.continuation.is_some())?;
+                if let Some(stream) = &mut self.continuation {
+                    stream.item(root, false)?;
+                }
+                if kind == "function_call" {
+                    let item_id = optional_string(item, "id")?;
+                    let index = self.ensure_call(item_id, output_index)?;
+                    self.fill_call(index, item, false)?;
+                }
+                Ok(())
+            }
+            "response.content_part.added" | "response.content_part.done" => Ok(()),
+            "response.output_text.delta" => {
+                if let Some(delta) = optional_string(root, "delta")? {
+                    self.text_delta.push_str(delta);
+                }
+                Ok(())
+            }
+            "response.output_text.done" => {
+                let identity = (
+                    optional_string(root, "item_id")?.map(str::to_owned),
+                    root.get("output_index").and_then(Value::as_u64),
+                    root.get("content_index").and_then(Value::as_u64),
+                );
+                let complete_identity =
+                    identity.0.is_some() && identity.1.is_some() && identity.2.is_some();
+                // Without all three fields, repeated weak identities may be
+                // distinct content parts/messages. Preserve their order rather
+                // than rejecting legitimate text; the terminal full output is
+                // still cross-checked when available.
+                if complete_identity && !self.text_done_events.insert(identity) {
+                    return Err(fail("protocol", "duplicate_text_fallback"));
+                }
+                if !complete_identity {
+                    self.weak_text_events += 1;
+                }
+                if let Some(text) = optional_string(root, "text")? {
+                    self.text_done.push_str(text);
+                }
+                Ok(())
+            }
+            "response.refusal.delta" => {
+                // MVP has no refusal channel; the delta is tolerated and
+                // validated but never converted into assistant text.
+                let _ = optional_string(root, "delta")?;
+                Ok(())
+            }
+            "response.function_call_arguments.delta" => {
+                let item_id = optional_string(root, "item_id")?;
+                let output_index = root.get("output_index").and_then(Value::as_u64);
+                let index = self.ensure_call(item_id, output_index)?;
+                if let Some(delta) = optional_string(root, "delta")? {
+                    self.calls[index].push_delta(delta)?;
+                }
+                Ok(())
+            }
+            "response.function_call_arguments.done" => {
+                let item_id = optional_string(root, "item_id")?;
+                let output_index = root.get("output_index").and_then(Value::as_u64);
+                let index = self.ensure_call(item_id, output_index)?;
+                if let Some(arguments) = optional_string(root, "arguments")? {
+                    self.calls[index].record_done_arguments(arguments)?;
+                }
+                self.calls[index].done = true;
+                Ok(())
+            }
+            "response.output_item.done" => {
+                let output_index = root.get("output_index").and_then(Value::as_u64);
+                let item = object(
+                    root.get("item")
+                        .ok_or_else(|| fail("protocol", "missing_output_item"))?,
+                )?;
+                let item_kind = supported_output_kind(item, self.continuation.is_some())?;
+                if let Some(stream) = &mut self.continuation {
+                    stream.item(root, true)?;
+                }
+                self.mark_item_done(item, output_index)?;
+                match item_kind {
+                    "function_call" => {
+                        let item_id = optional_string(item, "id")?;
+                        let index = self.ensure_call(item_id, output_index)?;
+                        self.fill_call(index, item, true)?;
+                        self.calls[index].done = true;
+                        Ok(())
+                    }
+                    "message" => {
+                        if optional_string(item, "id")?.is_none() && output_index.is_none() {
+                            self.weak_text_events += 1;
+                        }
+                        append_message_text(&mut self.text_item, item)?;
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
+            "response.completed" => self.completed(root),
+            "response.incomplete" => self.incomplete(root),
+            "response.failed" => self.failed(root),
+            "error" => Err(error_event(root)),
+            kind if kind.starts_with("response.reasoning") => match &mut self.continuation {
+                Some(stream) => stream.reasoning_event(kind, root),
+                None => Err(fail("unsupported", "response_continuation_not_supported")),
+            },
+            // Unknown response.* events and vendor extensions are ignored
+            // inside the global byte bound; a missing terminal still fails.
+            _ => Ok(()),
+        }
+    }
+
+    fn mark_item_done(
+        &mut self,
+        item: &Map<String, Value>,
+        output_index: Option<u64>,
+    ) -> Result<(), ProviderError> {
+        let code = if item.get("type").and_then(Value::as_str) == Some("function_call") {
+            "incomplete_or_duplicate_tool_identity"
+        } else {
+            "duplicate_text_fallback"
+        };
+        // Item ids and output indexes are independently unique when present.
+        // Missing both is tolerated as separate vendor-specific items because
+        // there is no sound identity with which to declare a duplicate.
+        if let Some(id) = optional_string(item, "id")?
+            && !self.item_done_ids.insert(id.to_owned())
+        {
+            return Err(fail("protocol", code));
+        }
+        if let Some(output) = output_index
+            && !self.item_done_output_indices.insert(output)
+        {
+            return Err(fail("protocol", code));
+        }
+        Ok(())
+    }
+
+    fn ensure_call(
+        &mut self,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+    ) -> Result<usize, ProviderError> {
+        let item_match = item_id.and_then(|id| self.by_item.get(id).copied());
+        let output_match = output_index.and_then(|index| self.by_output.get(&index).copied());
+        if let (Some(item), Some(output)) = (item_match, output_match)
+            && item != output
+        {
+            return Err(fail("protocol", "conflicting_function_call_identity"));
+        }
+        if let Some(index) = item_match.or(output_match) {
+            if let (Some(existing), Some(provided)) =
+                (self.calls[index].item_id.as_deref(), item_id)
+                && existing != provided
+            {
+                return Err(fail("protocol", "conflicting_function_call_identity"));
+            }
+            if let (Some(existing), Some(provided)) = (self.calls[index].output_index, output_index)
+                && existing != provided
+            {
+                return Err(fail("protocol", "conflicting_function_call_identity"));
+            }
+            if let Some(id) = item_id
+                && self.calls[index].item_id.is_none()
+            {
+                self.calls[index].item_id = Some(id.to_owned());
+                self.by_item.insert(id.to_owned(), index);
+            }
+            if let Some(output) = output_index
+                && self.calls[index].output_index.is_none()
+            {
+                self.calls[index].output_index = Some(output);
+                self.by_output.insert(output, index);
+            }
+            return Ok(index);
+        }
+        // A provider may emit the item id only on the first delta. Adopt the
+        // single anonymous item instead of creating a duplicate call.
+        if (item_id.is_some() || output_index.is_some())
+            && self.calls.len() == 1
+            && self.calls[0].item_id.is_none()
+            && self.calls[0].output_index.is_none()
+        {
+            if let Some(id) = item_id {
+                self.calls[0].item_id = Some(id.to_owned());
+                self.by_item.insert(id.to_owned(), 0);
+            }
+            if let Some(output) = output_index {
+                self.calls[0].output_index = Some(output);
+                self.by_output.insert(output, 0);
+            }
+            return Ok(0);
+        }
+        if item_id.is_none() && output_index.is_none() {
+            return match self.calls.len() {
+                1 => Ok(0),
+                _ => Err(fail("protocol", "ambiguous_function_call")),
+            };
+        }
+        if self.calls.len() >= MAX_TOOL_CALLS {
+            return Err(fail("protocol", "too_many_tool_calls"));
+        }
+        let mut call = Call::default();
+        if let Some(id) = item_id {
+            call.item_id = Some(id.to_owned());
+        }
+        if let Some(output) = output_index {
+            call.output_index = Some(output);
+        }
+        let index = self.calls.len();
+        if let Some(id) = item_id {
+            self.by_item.insert(id.to_owned(), index);
+        }
+        if let Some(output) = output_index {
+            self.by_output.insert(output, index);
+        }
+        self.calls.push(call);
+        Ok(index)
+    }
+
+    fn fill_call(
+        &mut self,
+        index: usize,
+        item: &Map<String, Value>,
+        final_item: bool,
+    ) -> Result<(), ProviderError> {
+        let item_id = optional_string(item, "id")?;
+        if let Some(id) = item_id {
+            if self
+                .by_item
+                .get(id)
+                .is_some_and(|existing| *existing != index)
+            {
+                return Err(fail("protocol", "conflicting_function_call_identity"));
+            }
+            match self.calls[index].item_id.as_deref() {
+                None => {
+                    self.calls[index].item_id = Some(id.to_owned());
+                    self.by_item.insert(id.to_owned(), index);
+                }
+                Some(existing) if existing != id => {
+                    return Err(fail("protocol", "conflicting_function_call_identity"));
+                }
+                Some(_) => {}
+            }
+        }
+        let call_id = optional_string(item, "call_id")?;
+        let name = optional_string(item, "name")?;
+        let arguments = optional_string(item, "arguments")?;
+        let call = &mut self.calls[index];
+        set_identity(&mut call.call_id, call_id)?;
+        set_identity(&mut call.name, name)?;
+        if let Some(arguments) = arguments {
+            if final_item {
+                call.record_done_arguments(arguments)?;
+            } else if !call.arguments_seen && !arguments.is_empty() {
+                if call
+                    .done_arguments
+                    .as_deref()
+                    .is_some_and(|previous| previous != arguments)
+                {
+                    return Err(fail("protocol", "conflicting_function_arguments"));
+                }
+                call.done_arguments = Some(arguments.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn capture_response(&mut self, response: &Map<String, Value>) {
+        for key in ["id", "model", "status"] {
+            if let Some(value) = response
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| value.len() <= 512)
+            {
+                self.metadata["response"][key] = value.into();
+            }
+        }
+    }
+
+    fn capture_usage(&mut self, usage: Option<&Value>) -> Result<(), ProviderError> {
+        let Some(usage) = usage else {
+            return Ok(());
+        };
+        match usage {
+            Value::Null => {
+                self.usage = Some(Value::Null);
+                self.metadata["usage_state"] = json!("null");
+            }
+            Value::Object(usage) => {
+                self.usage = Some(normalize_usage(usage));
+                self.metadata["usage_state"] = json!("value");
+            }
+            _ => return Err(fail("protocol", "invalid_usage")),
+        }
+        Ok(())
+    }
+
+    fn completed(&mut self, root: &Map<String, Value>) -> Result<(), ProviderError> {
+        let response = object(
+            root.get("response")
+                .ok_or_else(|| fail("protocol", "missing_response"))?,
+        )?;
+        self.capture_response(response);
+        self.capture_usage(response.get("usage"))?;
+        let status = optional_string(response, "status")?.unwrap_or("completed");
+        match status {
+            "completed" => {}
+            "incomplete" => return Err(incomplete_reason(Some(response), root)),
+            "failed" => return Err(failed_reason(Some(response), root)),
+            _ => return Err(fail("unsupported", "response_status")),
+        }
+        if response.get("error").is_some_and(|value| !value.is_null()) {
+            return Err(failed_reason(Some(response), root));
+        }
+        if let Some(stream) = &mut self.continuation {
+            stream.completed(response)?;
+        }
+        self.absorb_output(response.get("output"))?;
+        self.terminal = true;
+        Ok(())
+    }
+
+    fn incomplete(&mut self, root: &Map<String, Value>) -> Result<(), ProviderError> {
+        let response = root.get("response").and_then(Value::as_object);
+        if let Some(response) = response {
+            self.capture_response(response);
+            self.capture_usage(response.get("usage"))?;
+        }
+        Err(incomplete_reason(response, root))
+    }
+
+    fn failed(&mut self, root: &Map<String, Value>) -> Result<(), ProviderError> {
+        let response = root.get("response").and_then(Value::as_object);
+        if let Some(response) = response {
+            self.capture_response(response);
+            self.capture_usage(response.get("usage"))?;
+        }
+        Err(failed_reason(response, root))
+    }
+
+    /// Terminal output is an independent full representation: it closes items
+    /// missing from the incremental stream and cross-checks those already seen.
+    /// The protected stream has already bound item identities to output indexes.
+    /// Outside that contract, retain the existing call_id/item id matching.
+    fn absorb_output(&mut self, output: Option<&Value>) -> Result<(), ProviderError> {
+        let Some(output) = output else {
+            return Ok(());
+        };
+        if output.is_null() {
+            return Ok(());
+        }
+        let items = output
+            .as_array()
+            .ok_or_else(|| fail("protocol", "invalid_output"))?;
+        let mut terminal_call_ids = HashSet::new();
+        let mut terminal_item_ids = HashSet::new();
+        let mut terminal_anonymous_messages = HashSet::new();
+        for (output_index, item) in items.iter().enumerate() {
+            let item = object(item)?;
+            let item_id = optional_string(item, "id")?;
+            if let Some(id) = item_id
+                && !terminal_item_ids.insert(id.to_owned())
+            {
+                return Err(fail("protocol", "duplicate_output_item"));
+            }
+            match supported_output_kind(item, self.continuation.is_some())? {
+                "message" => {
+                    if item_id.is_none() {
+                        let fingerprint = serde_json::to_string(item)
+                            .map_err(|_| fail("protocol", "invalid_output"))?;
+                        if !terminal_anonymous_messages.insert(fingerprint) {
+                            return Err(fail("protocol", "duplicate_output_item"));
+                        }
+                    }
+                    append_message_text(&mut self.text_completed, item)?;
+                }
+                "function_call" => {
+                    let call_id = optional_string(item, "call_id")?;
+                    if let Some(id) = call_id
+                        && !terminal_call_ids.insert(id.to_owned())
+                    {
+                        return Err(fail("protocol", "duplicate_tool_call_id"));
+                    }
+                    let index = if self.continuation.is_some() {
+                        self.ensure_call(item_id, Some(output_index as u64))?
+                    } else {
+                        let existing = call_id
+                            .and_then(|id| {
+                                self.calls
+                                    .iter()
+                                    .position(|call| call.call_id.as_deref() == Some(id))
+                            })
+                            .or_else(|| item_id.and_then(|id| self.by_item.get(id).copied()));
+                        match existing {
+                            Some(index) => index,
+                            None => {
+                                if self.calls.len() >= MAX_TOOL_CALLS {
+                                    return Err(fail("protocol", "too_many_tool_calls"));
+                                }
+                                self.calls.push(Call::default());
+                                self.calls.len() - 1
+                            }
+                        }
+                    };
+                    self.fill_call(index, item, true)?;
+                    self.calls[index].done = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn complete(self) -> Result<Completion, ProviderError> {
+        if !self.terminal {
+            return Err(self.attach(fail("incomplete", "missing_terminal")));
+        }
+        if self.weak_text_events > 1 && self.text_completed.is_empty() {
+            // Multiple weakly identified full-text events are ambiguous without
+            // an independent terminal representation: they may be legitimate
+            // parts or duplicates. Never persist a potentially doubled answer.
+            return Err(self.attach(fail("protocol", "ambiguous_text_fallback")));
+        }
+        let text = match self.validated_text() {
+            Ok(text) => text,
+            Err(error) => return Err(self.attach(error)),
+        };
+        let mut ids = HashSet::new();
+        let mut calls = Vec::new();
+        let mut by_order: Vec<_> = self.calls.iter().collect();
+        if self.continuation.is_some() {
+            by_order.sort_by_key(|call| call.output_index);
+        }
+        for call in by_order {
+            let Some(id) = call.call_id.as_deref().filter(|id| !id.is_empty()) else {
+                return Err(self.attach(fail("protocol", "incomplete_or_duplicate_tool_identity")));
+            };
+            let Some(name) = call.name.as_deref().filter(|name| function_name(name)) else {
+                return Err(self.attach(fail("protocol", "incomplete_or_duplicate_tool_identity")));
+            };
+            if !ids.insert(id.to_owned()) || !call.done {
+                return Err(self.attach(fail("protocol", "incomplete_or_duplicate_tool_identity")));
+            }
+            if call.arguments_seen
+                && call
+                    .done_arguments
+                    .as_deref()
+                    .is_some_and(|done| done != call.deltas.as_str())
+            {
+                return Err(self.attach(fail("protocol", "conflicting_function_arguments")));
+            }
+            calls.push(json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": name, "arguments": call.arguments() },
+            }));
+        }
+        let mut message = json!({
+            "role": "assistant",
+            "content": if text.is_empty() { Value::Null } else { Value::String(text) },
+        });
+        if !calls.is_empty() {
+            message["tool_calls"] = Value::Array(calls);
+        }
+        if let Some(stream) = &self.continuation
+            && let Err(error) = stream.attach(&mut message)
+        {
+            return Err(self.attach(error));
+        }
+        let mut metadata = self.metadata.clone();
+        if let Some(warning) = continuation::compat_warning(&message) {
+            metadata[continuation::COMPAT_WARNING_FIELD] = json!(warning);
+        }
+        Ok(Completion {
+            message,
+            usage: self.usage.clone(),
+            finish_reason: if self.calls.is_empty() {
+                "stop".to_owned()
+            } else {
+                "tool_calls".to_owned()
+            },
+            metadata,
+        })
+    }
+}
+
+fn set_identity(slot: &mut Option<String>, value: Option<&str>) -> Result<(), ProviderError> {
+    if let Some(value) = value.filter(|value| !value.is_empty()) {
+        match slot.as_deref() {
+            Some(previous) if previous != value => {
+                return Err(fail("protocol", "conflicting_function_call_identity"));
+            }
+            Some(_) => {}
+            None => *slot = Some(value.to_owned()),
+        }
+    }
+    Ok(())
+}
+
+fn optional_string<'a>(
+    object: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, ProviderError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        Some(_) => Err(fail("protocol", "invalid_event_field")),
+    }
+}
+
+fn append_message_text(
+    target: &mut String,
+    item: &Map<String, Value>,
+) -> Result<(), ProviderError> {
+    let content = item
+        .get("content")
+        .ok_or_else(|| fail("protocol", "missing_message_content"))?;
+    let parts = content
+        .as_array()
+        .ok_or_else(|| fail("unsupported", "message_content_type"))?;
+    for part in parts {
+        let part = object(part)?;
+        match part.get("type").and_then(Value::as_str) {
+            Some("output_text") => {
+                if let Some(text) = optional_string(part, "text")? {
+                    target.push_str(text);
+                }
+            }
+            Some("refusal") => {}
+            _ => return Err(fail("unsupported", "content_part_type")),
+        }
+    }
+    Ok(())
+}
+
+fn normalize_usage(usage: &Map<String, Value>) -> Value {
+    let mut normalized = Map::new();
+    if let Some(value) = usage.get("input_tokens").and_then(Value::as_u64) {
+        normalized.insert("prompt_tokens".into(), json!(value));
+    }
+    if let Some(value) = usage.get("output_tokens").and_then(Value::as_u64) {
+        normalized.insert("completion_tokens".into(), json!(value));
+    }
+    if let Some(value) = usage.get("total_tokens").and_then(Value::as_u64) {
+        normalized.insert("total_tokens".into(), json!(value));
+    }
+    if let Some(value) = usage
+        .get("input_tokens_details")
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(Value::as_u64)
+    {
+        normalized.insert(
+            "prompt_tokens_details".into(),
+            json!({ "cached_tokens": value }),
+        );
+    }
+    if let Some(value) = usage
+        .get("output_tokens_details")
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+    {
+        normalized.insert(
+            "completion_tokens_details".into(),
+            json!({ "reasoning_tokens": value }),
+        );
+    }
+    Value::Object(normalized)
+}
+
+fn incomplete_reason(
+    response: Option<&Map<String, Value>>,
+    root: &Map<String, Value>,
+) -> ProviderError {
+    let details = response
+        .and_then(|response| response.get("incomplete_details"))
+        .or_else(|| root.get("incomplete_details"));
+    let reason = details
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str);
+    match reason {
+        Some("max_output_tokens") => fail("incomplete", "output_length"),
+        Some("content_filter") => fail("incomplete", "restricted_output"),
+        _ => fail("unsupported", "incomplete_reason"),
+    }
+}
+
+fn failed_reason(
+    response: Option<&Map<String, Value>>,
+    root: &Map<String, Value>,
+) -> ProviderError {
+    let code = response
+        .and_then(|response| response.get("error"))
+        .and_then(Value::as_object)
+        .and_then(|error| error.get("code").or_else(|| error.get("type")))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            root.get("error")
+                .and_then(Value::as_object)
+                .and_then(|error| error.get("code").or_else(|| error.get("type")))
+                .and_then(Value::as_str)
+        });
+    classify_error(code)
+}
+
+fn error_event(root: &Map<String, Value>) -> ProviderError {
+    let code = root.get("code").and_then(Value::as_str).or_else(|| {
+        root.get("error")
+            .and_then(Value::as_object)
+            .and_then(|error| error.get("code").or_else(|| error.get("type")))
+            .and_then(Value::as_str)
+    });
+    classify_error(code)
+}
+
+/// Static, non-secret categories only. Provider messages, bodies and keys are
+/// never inspected or echoed.
+fn classify_error(code: Option<&str>) -> ProviderError {
+    match code {
+        Some("insufficient_quota" | "quota_exceeded") => {
+            fail("rate_limit", "provider_rate_limit").without_retry()
+        }
+        Some("rate_limit_exceeded" | "rate_limit_error") => {
+            fail("rate_limit", "provider_rate_limit")
+        }
+        Some(
+            "server_error"
+            | "internal_error"
+            | "service_unavailable"
+            | "overloaded"
+            | "timeout"
+            | "timeout_error",
+        ) => fail("server", "provider_server_error"),
+        _ => fail("protocol", "provider_error"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One HTTP attempt
+// ---------------------------------------------------------------------------
+
+/// Performs exactly one Responses HTTP attempt. The body must be the canonical
+/// output of build_request; dropping this future drops the response stream.
+pub(super) async fn complete(
+    client: &ChatClient,
+    body: Value,
+    cancel: CancellationToken,
+    deltas: Option<Sender<Value>>,
+    admission: super::chat::Admission<'_>,
+) -> Result<Completion, ProviderError> {
+    let config = &client.config;
+    if cancel.is_cancelled() {
+        return Err(fail("cancelled", "cancelled"));
+    }
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(config.total_timeout_ms))
+        .ok_or_else(|| fail("configuration", "invalid_timeout"))?;
+    validate_body(config, &body)?;
+    let request = client
+        .http
+        .post(client.endpoint.clone())
+        .header(AUTHORIZATION, client.authorization.clone())
+        .header(ACCEPT, "text/event-stream")
+        .json(&body);
+    super::chat::admit(admission)?;
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(fail("cancelled", "cancelled")),
+        _ = tokio::time::sleep_until(deadline) => return Err(fail("timeout", "total_deadline")),
+        result = tokio::time::timeout(Duration::from_millis(config.idle_timeout_ms), request.send()) => {
+            result.map_err(|_| fail("timeout", "response_headers_idle"))?.map_err(transport_error)?
+        }
+    };
+    if !response.status().is_success() {
+        // Never read or format an authentication error body.
+        return Err(http_error(response.status().as_u16()));
+    }
+    let mut stream = response.bytes_stream();
+    let mut collector = Collector::for_request(config, &body)?;
+    let mut decoder = Decoder::new(MAX_EVENT_BYTES);
+    let mut total = 0usize;
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(collector.attach(fail("cancelled", "cancelled"))),
+            _ = tokio::time::sleep_until(deadline) => return Err(collector.attach(fail("timeout", "total_deadline"))),
+            result = tokio::time::timeout(Duration::from_millis(config.idle_timeout_ms), stream.next()) => {
+                match result {
+                    Err(_) => return Err(collector.attach(fail("timeout", "stream_idle"))),
+                    Ok(Some(Err(error))) => return Err(collector.attach(transport_error(error))),
+                    Ok(chunk) => chunk,
+                }
+            }
+        };
+        match chunk {
+            Some(Ok(bytes)) => {
+                total = total
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| collector.attach(fail("protocol", "response_too_large")))?;
+                if total > MAX_RESPONSE_BYTES {
+                    return Err(collector.attach(fail("protocol", "response_too_large")));
+                }
+                let events = decoder
+                    .push(&bytes)
+                    .map_err(|error| collector.attach(sse_error(error)))?;
+                consume_events(&mut collector, events, deltas.as_ref())?;
+                if collector.terminal {
+                    // A terminal event ends collection immediately: no EOF and
+                    // no [DONE] is required, and any tail is ignored.
+                    break;
+                }
+            }
+            None => {
+                let tail = decoder
+                    .finish()
+                    .map_err(|error| collector.attach(sse_error(error)))?;
+                consume_events(&mut collector, tail, deltas.as_ref())?;
+                break;
+            }
+            Some(Err(_)) => unreachable!("transport errors handled in select"),
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(collector.attach(fail("cancelled", "cancelled")));
+    }
+    if Instant::now() >= deadline {
+        return Err(collector.attach(fail("timeout", "total_deadline")));
+    }
+    collector.complete()
+}
+
+fn consume_events(
+    collector: &mut Collector,
+    events: Vec<SseEvent>,
+    deltas: Option<&Sender<Value>>,
+) -> Result<(), ProviderError> {
+    for event in events {
+        if collector.terminal {
+            break;
+        }
+        collector.event(&event)?;
+        if collector.terminal {
+            break;
+        }
+        if let Some(sender) = deltas {
+            // A bounded channel is deliberately lossy; a preview is never
+            // durable truth and is never awaited.
+            if sender.capacity() > 0 && !sender.is_closed() {
+                let _ = sender.try_send(json!({
+                    "type": "preview",
+                    "message": collector.message(),
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/providers/responses.rs"]
+mod tests;

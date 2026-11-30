@@ -1,0 +1,329 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {Node,doc} from './fake-dom.mjs';
+import {createState,eligibility,workspaceWritable} from '../../static/state.mjs';
+import {createEvents} from '../../static/events.mjs';
+import {createWorkspaceLifecycle,WORKSPACE_LIFECYCLE_CAPABILITIES,workspaceStateSupported,workspaceLifecycleSupported} from '../../static/views/workspace-lifecycle.mjs';
+import {createWorkspaceView} from '../../static/views/workspace.mjs';
+import {installFakeDocument} from './fake-document.mjs';
+const id='760922f9-83d4-4d3f-b156-40b5f354db2b';
+const item=(lifecycle='active',revision=1)=>({workspace_id:id,workspace_dir:'/project/<script>literal</script>',path_utf8:true,lifecycle,revision,execution_available:lifecycle==='active'});
+const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {resolve,reject,promise};};
+function fixture(t,handler,options={}) {
+  const savedDocument=Object.getOwnPropertyDescriptor(globalThis,'document'),savedConfirm=Object.getOwnPropertyDescriptor(globalThis,'confirm');
+  const nodes=new Map(),node=id=>{if(!nodes.has(id))nodes.set(id,new Node('div'));return nodes.get(id);};
+  Object.defineProperty(globalThis,'document',{configurable:true,value:{...doc,getElementById:node}});
+  globalThis.confirm=()=>true;
+  t.after(()=>{if(savedDocument)Object.defineProperty(globalThis,'document',savedDocument);else delete globalThis.document;if(savedConfirm)Object.defineProperty(globalThis,'confirm',savedConfirm);else delete globalThis.confirm;});
+  const state=createState();state.authenticated=true;state.capabilities=new Set(WORKSPACE_LIFECYCLE_CAPABILITIES);
+  let current=item(),changes=0;const calls=[],messages=[];
+  const rpc={async call(method,params){calls.push({method,params});if(handler){const handled=handler(method,params);if(handled!==undefined)return handled;}
+    if(method==='workspace.get')return {workspace:{...current}};
+    if(method==='workspace.list')return {workspaces:params.lifecycle==='all'||params.lifecycle===current.lifecycle?[{...current,current:true}]:[],current_workspace_id:id,management_scope:'current_workspace'};
+    if(['workspace.archive','workspace.restore'].includes(method)){current=item(method==='workspace.archive'?'archived':'active',current.revision+1);return {operation_id:params.operation_id,workspace:{...current}};}
+    throw Error('unexpected RPC '+method);}};
+  const view=createWorkspaceLifecycle(state,{rpc,onChange:()=>changes++,onStatus:(...args)=>messages.push(args),...options});
+  return {state,node,calls,messages,view,set:value=>current=value,changes:()=>changes};
+}
+
+test('workspace lifecycle reads and filters identities without interpreting paths as HTML',async t=>{
+  const f=fixture(t);assert.equal(workspaceWritable(f.state),false);
+  assert.equal(await f.view.refresh({list:true}),true);
+  assert.equal(f.calls[1].params.lifecycle,'all');assert.equal(workspaceWritable(f.state),true);
+  assert.match(f.node('workspace-lifecycle-list').textContent,/<script>literal<\/script>/);
+  assert.equal(f.node('workspace-lifecycle-archive').disabled,false);
+  f.node('workspace-lifecycle-filter').value='archived';f.node('workspace-lifecycle-filter').onchange();
+  await new Promise(resolve=>setImmediate(resolve));assert.equal(f.node('workspace-lifecycle-list').children.length,0);
+  assert.ok(f.calls.every(call=>['workspace.get','workspace.list'].includes(call.method)));
+});
+
+test('opening settings during background state refresh still fetches one complete directory list',async t=>{
+  const poll=deferred();let first=true;
+  const f=fixture(t,method=>{if(method==='workspace.get'&&first){first=false;return poll.promise;}});
+  const quiet=f.view.refresh({quiet:true}), open=f.view.refresh({list:true}), repeat=f.view.refresh({list:true});
+  assert.equal(f.calls.length,1);
+  poll.resolve({workspace:item()});
+  assert.deepEqual(await Promise.all([quiet,open,repeat]),[true,true,true]);
+  assert.equal(f.calls.filter(call=>call.method==='workspace.list').length,1);
+  const candidates=f.node('settings-workspace-known').children.map(n=>n.value);
+  f.node('workspace-lifecycle-filter').value='archived';f.node('workspace-lifecycle-filter').onchange();
+  assert.deepEqual(f.node('settings-workspace-known').children.map(n=>n.value),candidates);
+  assert.equal(f.node('workspace-lifecycle-list').children.length,0);
+});
+
+test('archive and restore use fresh revisions, explicit confirmation and distinct receipts',async t=>{
+  const f=fixture(t);await f.view.refresh();await f.view.change('archived');
+  const archive=f.calls.find(call=>call.method==='workspace.archive');
+  assert.equal(archive.params.workspace_id,id);assert.equal(archive.params.expected_revision,1);assert.equal(archive.params.confirm,true);
+  assert.equal(workspaceWritable(f.state),false);assert.equal(f.node('workspace-lifecycle-restore').disabled,false);
+  await f.view.change('active');const restore=f.calls.find(call=>call.method==='workspace.restore');
+  assert.equal(restore.params.expected_revision,2);assert.notEqual(archive.params.operation_id,restore.params.operation_id);
+  assert.equal(f.state.workspaceLifecycle.revision,3);assert.equal(f.view.isBusy(),false);
+  assert.ok(f.calls.every(call=>!call.method.startsWith('session.')));
+});
+
+test('declined confirmation and unsupported Core cannot mutate or load',async t=>{
+  const f=fixture(t);await f.view.refresh();globalThis.confirm=()=>false;
+  assert.equal(await f.view.change('archived'),false);assert.equal(f.calls.length,1);
+  f.state.capabilities.clear();f.view.sync();assert.equal(await f.view.refresh(),false);
+  assert.equal(f.node('workspace-lifecycle').hidden,true);assert.equal(f.state.workspaceLifecycle,null);
+});
+
+test('busy and unknown mutation outcomes require fresh read without retrying the action',async t=>{
+  const f=fixture(t,(method)=>{if(method==='workspace.archive')throw Error('workspace has active execution');});
+  await f.view.refresh();assert.equal(await f.view.change('archived'),false);
+  assert.equal(await f.view.change('archived'),false);assert.equal(f.calls.length,2);assert.equal(f.view.isBusy(),false);
+  assert.equal(f.node('workspace-lifecycle-archive').disabled,true);
+  await f.view.refresh();assert.equal(f.node('workspace-lifecycle-archive').disabled,false);
+});
+
+test('notification before mutation response neither releases busy state nor replays old receipt state',async t=>{
+  const pending=deferred();const f=fixture(t,method=>method==='workspace.archive'?pending.promise:undefined);
+  await f.view.refresh();const request=f.view.change('archived'),params=f.calls.at(-1).params;
+  f.view.note({workspace:item('archived',2)});assert.equal(f.view.isBusy(),true);
+  f.view.note({workspace:item('active',3)});f.set(item('active',3));
+  pending.resolve({workspace:item('archived',2),operation_id:params.operation_id});assert.equal(await request,true);
+  assert.equal(f.state.workspaceLifecycle.lifecycle,'active');assert.equal(f.state.workspaceLifecycle.revision,3);assert.equal(f.view.isBusy(),false);
+});
+
+test('older read cannot undo a newer workspace notification',async t=>{
+  const pending=deferred();let delayed=false;
+  const f=fixture(t,method=>method==='workspace.get'&&delayed?pending.promise:undefined);
+  await f.view.refresh();delayed=true;const read=f.view.refresh();f.view.note({workspace:item('archived',2)});
+  pending.resolve({workspace:item()});assert.equal(await read,false);
+  assert.equal(f.state.workspaceLifecycle.lifecycle,'archived');assert.equal(f.node('workspace-lifecycle-restore').disabled,true);
+  delayed=false;f.set(item('archived',2));assert.equal(await f.view.refresh({list:true}),true);
+});
+
+test('mismatched current identity and stale list revisions block lifecycle actions',async t=>{
+  let wrongId=true;
+  const f=fixture(t,method=>method==='workspace.list'?{current_workspace_id:wrongId?'different':id,management_scope:'current_workspace',workspaces:[{...item('archived',2),current:true}]}:undefined);
+  assert.equal(await f.view.refresh({list:true}),false);
+  assert.equal(f.node('workspace-lifecycle-archive').disabled,true);
+  wrongId=false;assert.equal(await f.view.refresh({list:true}),false);
+  assert.equal(f.node('workspace-lifecycle-archive').disabled,true);
+  assert.equal(f.node('workspace-lifecycle-list').children.length,0);
+});
+
+test('logout and reconnect discard late reads and late mutations from the previous connection',async t=>{
+  const pending=deferred();let hold=false;
+  const f=fixture(t,method=>hold&&(method==='workspace.get'||method==='workspace.archive')?pending.promise:undefined);
+  await f.view.refresh();hold=true;const read=f.view.refresh();f.state.authenticated=false;f.view.clear();
+  pending.resolve({workspace:item('archived',2)});assert.equal(await read,false);assert.equal(f.state.workspaceLifecycle,null);
+  f.state.authenticated=true;hold=false;await f.view.refresh();hold=true;const action=f.view.change('archived');
+  f.state.connectionEpoch++;f.view.sync();assert.equal(await action,false);assert.equal(f.state.workspaceLifecycle,null);assert.equal(f.view.isBusy(),false);
+});
+
+test('workspace archive disables execution and session management while preserving settled inspection',()=>{
+  const s=createState();s.capabilities.add('workspace.get');s.data={metadata:{lifecycle:'active'},controls:{},configuration:{configured:true,ready:true}};
+  s.workspaceLifecycle=item('archived',2);let e=eligibility(s);
+  assert.equal(e.send,false);assert.equal(e.resume,false);assert.equal(e.manage,false);assert.equal(e.settled,true);
+  s.workspaceLifecycle=item('active',3);e=eligibility(s);assert.equal(e.send,true);assert.equal(e.resume,true);
+});
+
+test('session lifecycle notice gates mutations before durable reconciliation; archived tools remain readable',()=>{
+  const s=createState();s.authenticated=true;s.session={id};
+  s.data={metadata:{lifecycle:'active'},controls:{},configuration:{configured:true,ready:true}};
+  const sockets=[];
+  class Socket {constructor(){sockets.push(this);}close(){}}
+  const events=createEvents({state:s,rpc:{call(){throw Error('state response intentionally delayed');}},onChange:()=>{},onError:error=>{throw error;},onConnection:()=>{},WebSocketClass:Socket,location:{protocol:'http:',host:'fixture'},
+    clock:{setInterval:()=>1,setTimeout:()=>1,clearInterval(){},clearTimeout(){}}});
+  events.start();assert.equal(eligibility(s).send,true);
+  sockets[0].onmessage({data:JSON.stringify({method:'session.state',params:{session_id:id,metadata:{lifecycle:'archived'}}})});
+  let e=eligibility(s);
+  assert.equal(e.active,false);assert.equal(e.send,false);assert.equal(e.resume,false);assert.equal(e.manage,false);
+  assert.equal(e.life,'active');assert.equal(e.settled,true);
+  s.data.metadata.lifecycle='archived';e=eligibility(s);
+  assert.equal(e.active,false);assert.equal(e.manage,true);
+  events.stop();
+});
+
+test('workspace notifications and periodic reconciliation work in windows without a selected session',async()=>{
+  const s=createState();s.authenticated=true;const sockets=[],timers=[];let notes=0,reads=0,changes=0;
+  class Socket {constructor(){sockets.push(this);}close(){}}
+  const events=createEvents({state:s,rpc:{call(){throw Error('unexpected session read');}},onChange:()=>changes++,onError:error=>{throw error;},onConnection:()=>{},
+    onWorkspaceChanged:p=>{assert.equal(p.workspace.workspace_id,id);notes++;},reconcileWorkspace:async()=>{reads++;},WebSocketClass:Socket,location:{protocol:'http:',host:'fixture'},
+    clock:{setInterval:fn=>{timers.push(fn);return 1;},setTimeout:()=>1,clearInterval(){},clearTimeout(){}}});
+  events.start();sockets[0].onmessage({data:JSON.stringify({method:'workspace.changed',params:{workspace:item('archived',2)}})});
+  assert.equal(notes,1);assert.equal(changes,1);await timers[0]();assert.equal(reads,1);events.stop();
+});
+
+test('prearchive merge is optional navigation and direct archive stays independent',async t=>{
+  let available=true;const opened=[];
+  const f=fixture(t,undefined,{canOpenMerge:()=>available,onOpenMerge:expected=>{opened.push(expected);return true;}});
+  assert.equal(f.view.openMerge(),false,'unread state cannot open');
+  await f.view.refresh();assert.equal(f.node('workspace-lifecycle-merge').hidden,false);
+  const calls=f.calls.length;assert.equal(f.node('workspace-lifecycle-merge').onclick(),true);
+  assert.deepEqual(opened,[{workspace_id:id,revision:1}]);assert.equal(f.calls.length,calls);
+  available=false;f.view.render();assert.equal(f.node('workspace-lifecycle-merge').hidden,true);
+  assert.equal(f.view.openMerge(),false);assert.equal(f.node('workspace-lifecycle-archive').disabled,false);
+  assert.equal(await f.view.change('archived'),true);
+  assert.equal(f.calls.filter(c=>c.method==='workspace.archive').length,1);
+  assert.equal(opened.length,1,'archiving must not invoke or require merge');
+});
+
+test('prearchive navigation rechecks stale reads, pending mutation and lifecycle',async t=>{
+  let reads=0,opened=0;const pending=deferred();
+  const f=fixture(t,method=>method==='workspace.get'&&++reads===2?pending.promise:undefined,
+    {canOpenMerge:()=>true,onOpenMerge:()=>{opened++;return true;}});
+  await f.view.refresh();const refreshing=f.view.refresh();assert.equal(f.view.openMerge(),false);
+  pending.resolve({workspace:item()});await refreshing;assert.equal(f.view.openMerge(),true);
+  f.view.note({workspace:item('archived',2)});assert.equal(f.view.openMerge(),false);
+  f.set(item('archived',2));await f.view.refresh();assert.equal(f.view.openMerge(),false);
+  f.state.authenticated=false;assert.equal(f.view.openMerge(),false);assert.equal(opened,1);
+});
+
+test('workspace.get alone refreshes execution state while hiding admin lifecycle controls',async t=>{
+  const f=fixture(t);
+  f.state.capabilities=new Set(['workspace.get']);
+  assert.equal(workspaceStateSupported(f.state),true);
+  assert.equal(workspaceLifecycleSupported(f.state),false);
+  f.view.sync();
+  assert.equal(f.node('workspace-lifecycle').hidden,true);
+  assert.equal(await f.view.refresh({quiet:true}),true);
+  assert.equal(workspaceWritable(f.state),true);
+  assert.deepEqual(f.calls.map(c=>c.method),['workspace.get']);
+  assert.equal(await f.view.refresh({list:true}),false);
+  assert.equal(await f.view.change('archived'),false);
+  assert.deepEqual(f.calls.map(c=>c.method),['workspace.get']);
+});
+
+test('initial workspace.get loading suppresses unready runtime notice until load settles',async t=>{
+  const node=installFakeDocument(t);
+  const state=createState();
+  state.authenticated=true;
+  state.capabilities=new Set(['workspace.get','session.create']);
+  state.workspaceLifecycleLoading=true;
+  const session={id:'aaaaaaaa-1111-2222-3333-444444444444',title:'boot',status:'idle'};
+  state.session=session;state.sessions=[session];
+  state.data={session,metadata:{lifecycle:'active'},controls:{},configuration:{configured:true,ready:true},inputs:[],runs:[]};
+  const workspace=createWorkspaceView(state,()=>{});
+  workspace.render();
+  assert.equal(node('runtime-notice').hidden,true,'loading must suppress the misleading unready banner');
+
+  const pending=deferred();
+  const lifecycle=createWorkspaceLifecycle(state,{
+    rpc:{call(method){assert.equal(method,'workspace.get');return pending.promise;}},
+    onChange:()=>workspace.render(),
+    onStatus:()=>{},
+  });
+  const req=lifecycle.refresh({quiet:true});
+  assert.equal(state.workspaceLifecycleLoading,true);
+  pending.reject(new Error('temporary read failure'));
+  assert.equal(await req,false);
+  assert.equal(state.workspaceLifecycleLoading,false);
+  assert.equal(node('runtime-notice').hidden,false);
+  assert.match(node('runtime-notice').textContent,/工作区执行状态尚未就绪/);
+});
+
+test('websocket open and reconnect keep runtime notice suppressed until immediate re-read settles',async t=>{
+  const node=installFakeDocument(t);
+  const state=createState();
+  state.authenticated=true;
+  state.capabilities=new Set(['workspace.get','session.create']);
+  state.workspaceLifecycleLoading=true;
+  const session={id:'aaaaaaaa-1111-2222-3333-444444444444',title:'boot',status:'idle'};
+  state.session=session;state.sessions=[session];
+  state.data={session,metadata:{lifecycle:'active'},controls:{},configuration:{configured:true,ready:true},inputs:[],runs:[]};
+  const workspace=createWorkspaceView(state,()=>{});
+  const reads=[];
+  const lifecycle=createWorkspaceLifecycle(state,{
+    rpc:{call(method){assert.equal(method,'workspace.get');const p=deferred();reads.push(p);return p.promise;}},
+    onChange:()=>{lifecycle.sync();workspace.render();},
+    onStatus:()=>{},
+  });
+  const sockets=[],timers=new Map();let nextTimer=0;
+  class Socket{constructor(){sockets.push(this);}close(){}}
+  const events=createEvents({
+    state,
+    rpc:{call(){throw Error('unexpected session RPC before debounce');}},
+    onChange:()=>{lifecycle.sync();workspace.render();},
+    onError:error=>{throw error;},
+    onConnection:()=>{},
+    onConnectionReady:()=>{void lifecycle.refresh({quiet:true});},
+    reconcileWorkspace:()=>lifecycle.refresh({quiet:true}),
+    WebSocketClass:Socket,
+    location:{protocol:'http:',host:'fixture'},
+    clock:{
+      setInterval:()=>1,
+      clearInterval(){},
+      setTimeout(fn,ms){timers.set(++nextTimer,{fn,ms});return nextTimer;},
+      clearTimeout(id){timers.delete(id);},
+    },
+  });
+  t.after(()=>events.stop());
+  events.start();
+  sockets[0].onopen();
+  assert.equal(state.connectionEpoch,1);
+  assert.equal(state.workspaceLifecycle,null);
+  assert.equal(state.workspaceLifecycleLoading,true);
+  assert.equal(node('runtime-notice').hidden,true,'ws.onopen must keep unready banner suppressed');
+  assert.equal(reads.length,1,'onConnectionReady triggers immediate workspace.get before debounce');
+
+  reads[0].resolve({workspace:item('active',1)});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(state.workspaceLifecycleLoading,false);
+  assert.equal(workspaceWritable(state),true);
+  assert.equal(node('runtime-notice').hidden,true);
+
+  sockets[0].onclose({code:1006});
+  assert.equal(state.connectionEpoch,2);
+  assert.equal(state.workspaceLifecycle,null);
+  assert.equal(state.workspaceLifecycleLoading,true);
+  assert.equal(node('runtime-notice').hidden,true);
+
+  const reconnect=[...timers.entries()].find(([,entry])=>entry.ms===2500);
+  assert.ok(reconnect,'reconnect timer should be scheduled');
+  timers.delete(reconnect[0]);
+  reconnect[1].fn();
+  sockets[1].onopen();
+  assert.equal(state.connectionEpoch,3);
+  assert.equal(reads.length,2);
+  assert.equal(state.workspaceLifecycleLoading,true);
+  assert.equal(node('runtime-notice').hidden,true);
+
+  reads[1].reject(new Error('reconnect read failed'));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(state.workspaceLifecycleLoading,false);
+  assert.equal(node('runtime-notice').hidden,false);
+  assert.match(node('runtime-notice').textContent,/工作区执行状态尚未就绪/);
+
+  state.connectionEpoch++;
+  state.authenticated=false;
+  lifecycle.sync();
+  assert.equal(state.workspaceLifecycleLoading,false);
+
+  const appSource=readFileSync(new URL('../../static/app.mjs',import.meta.url),'utf8');
+  assert.match(appSource,/onConnectionReady:\(\)=>\{[^}]*settings\.workspaceLifecycle\.refresh\(\{quiet:true\}\)/);
+});
+
+test('losing admin lifecycle capabilities mid-flight does not wedge refresh or workspaceLifecycleLoading',async t=>{
+  let pending=deferred(),hold=true;
+  const f=fixture(t,method=>method==='workspace.get'&&hold?pending.promise:undefined);
+  const first=f.view.refresh({list:true});
+  assert.equal(f.state.workspaceLifecycleLoading,true);
+  for(const cap of ['workspace.list','workspace.archive','workspace.restore'])f.state.capabilities.delete(cap);
+  pending.resolve({workspace:item('active',1)});
+  assert.equal(await first,false);
+  assert.equal(f.state.workspaceLifecycleLoading,false);
+  hold=false;
+  assert.equal(await f.view.refresh({quiet:true}),true,'workspace.get refresh must remain unwedged');
+  assert.equal(workspaceWritable(f.state),true);
+
+  f.state.capabilities=new Set(WORKSPACE_LIFECYCLE_CAPABILITIES);
+  f.view.clear();
+  pending=deferred();hold=true;
+  const second=f.view.refresh({list:true});
+  assert.equal(f.state.workspaceLifecycleLoading,true);
+  f.state.capabilities.delete('workspace.list');
+  f.view.sync();
+  assert.equal(f.state.workspaceLifecycleLoading,false,'sync must clear wedged loading for dropped list read');
+  hold=false;
+  assert.equal(await f.view.refresh({quiet:true}),true,'new workspace.get refresh starts even before old list read settles');
+  assert.equal(f.state.workspaceLifecycle.lifecycle,'active');
+  pending.resolve({workspace:item('archived',2)});
+  assert.equal(await second,false);
+  assert.equal(f.state.workspaceLifecycle.lifecycle,'active','stale dropped list read cannot clobber newer state');
+  assert.equal(f.state.workspaceLifecycleLoading,false);
+});

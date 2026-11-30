@@ -1,0 +1,1143 @@
+use super::*;
+
+fn contract() -> Contract {
+    chat_completions_v1()
+}
+
+fn limits() -> L1Limits {
+    L1Limits {
+        keep_recent_messages: 2,
+        min_result_bytes: 2048,
+        preview_bytes: 2048,
+        head_ratio_pct: 75,
+        max_transforms: 64,
+        min_savings_bytes: 1024,
+    }
+}
+
+fn big_content() -> String {
+    format!(
+        "{{\"status\":\"ok\",\"effect\":\"read\",\"result\":{{\"payload\":\"{}\"}},\"artifacts\":[]}}",
+        "a".repeat(6000)
+    )
+}
+
+fn assistant_call(provider_call_id: &str, tool: &str) -> Value {
+    json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{
+            "id": provider_call_id,
+            "type": "function",
+            "function": {"name": tool, "arguments": "{}"},
+        }],
+    })
+}
+
+fn tool_message(provider_call_id: &str, content: &str) -> Value {
+    json!({"role": "tool", "tool_call_id": provider_call_id, "content": content})
+}
+
+fn facts(call_id: Uuid, provider_call_id: &str, status: &str, effect: &str) -> ToolResultFacts {
+    ToolResultFacts {
+        call_id,
+        provider_tool_id: provider_call_id.into(),
+        status: status.into(),
+        effect: effect.into(),
+        verified: false,
+    }
+}
+
+fn source(kind: &str, seq: u64, tool_result: Option<ToolResultFacts>) -> MessageSource {
+    MessageSource {
+        event_id: Uuid::new_v4(),
+        seq: seq.to_string(),
+        kind: kind.into(),
+        tool_result,
+    }
+}
+
+struct View {
+    messages: Vec<Value>,
+    sources: Vec<MessageSource>,
+    total_bytes: usize,
+}
+
+fn selectable_view(content: &str) -> View {
+    let call = Uuid::new_v4();
+    let messages = vec![
+        json!({"role": "system", "content": "system"}),
+        json!({"role": "user", "content": "please"}),
+        assistant_call("call-1", "file.read"),
+        tool_message("call-1", content),
+        json!({"role": "assistant", "content": "done"}),
+        json!({"role": "user", "content": "next"}),
+    ];
+    let sources = vec![
+        source("user.message", 1, None),
+        source("model.response", 2, None),
+        source(
+            "tool.result",
+            3,
+            Some(facts(call, "call-1", "completed", "read")),
+        ),
+        source("model.response", 4, None),
+        source("user.message", 5, None),
+    ];
+    View {
+        total_bytes: content.len(),
+        messages,
+        sources,
+    }
+}
+
+fn gate(before: u64, after: u64) -> PlanGate {
+    let budget = 1_000_000u64;
+    let window = 1_000_000u64;
+    let reserve = 4096u64;
+    PlanGate {
+        input_limit_bytes: input_limit_bytes(budget, window, reserve),
+        budget_tokens: budget,
+        window_tokens: window,
+        output_reserve_tokens: reserve,
+        before_body_bytes: before,
+        after_body_bytes: after,
+        before_estimate_tokens: before + reserve + 256,
+        after_estimate_tokens: after + reserve + 256,
+        estimator: ESTIMATOR.into(),
+        window_fallback: None,
+    }
+}
+
+fn meta(before: u64, after: u64) -> PlanMeta {
+    PlanMeta {
+        created_at: "2026-11-01T00:00:00Z".into(),
+        gate: gate(before, after),
+    }
+}
+
+fn plan_for(view: &View) -> Plan {
+    let draft = plan_l1(
+        &view.messages,
+        &view.sources,
+        &limits(),
+        &BTreeSet::new(),
+        &contract(),
+    )
+    .unwrap()
+    .expect("a transform");
+    draft
+        .into_plan(&contract(), meta(50_000, 20_000))
+        .expect("valid plan")
+}
+
+fn l2_segment(gate: &PlanGate) -> PlanL2 {
+    let messages = vec![
+        PlanCoveredMessage {
+            event_id: Uuid::from_u128(100),
+            seq: "1".into(),
+            sha256: "a".repeat(64),
+        },
+        PlanCoveredMessage {
+            event_id: Uuid::from_u128(101),
+            seq: "2".into(),
+            sha256: "b".repeat(64),
+        },
+    ];
+    PlanL2 {
+        summary_asset: AssetRef {
+            sha256: "c".repeat(64),
+            bytes: 120,
+        },
+        summary_bytes: 120,
+        summary_estimated_tokens: 30,
+        covered: PlanCovered {
+            count: 2,
+            first_event_id: messages[0].event_id,
+            last_event_id: messages[1].event_id,
+            digest: covered_digest(&messages).unwrap(),
+            messages,
+        },
+        insertion_index: 0,
+        keep_recent_messages: 2,
+        l1_keep_recent_messages: 2,
+        protected_event_ids: vec![Uuid::from_u128(200)],
+        before_body_bytes: gate.before_body_bytes,
+        after_body_bytes: gate.after_body_bytes,
+        before_estimate_tokens: gate.before_estimate_tokens,
+        after_estimate_tokens: gate.after_estimate_tokens,
+    }
+}
+
+fn v2_plan() -> Plan {
+    let view = selectable_view(&big_content());
+    let mut plan = plan_for(&view);
+    plan.version = PLAN_FORMAT_VERSION_V2;
+    plan.l2 = Some(l2_segment(&plan.gate));
+    plan
+}
+
+#[test]
+fn plan_l1_selects_only_unprotected_tool_results() {
+    let view = selectable_view(&big_content());
+    let draft = plan_l1(
+        &view.messages,
+        &view.sources,
+        &limits(),
+        &BTreeSet::new(),
+        &contract(),
+    )
+    .unwrap()
+    .expect("one transform");
+    assert_eq!(draft.transforms.len(), 1);
+    assert_eq!(draft.candidates, 1);
+    assert_eq!(draft.replacements.len(), 1);
+    let transform = &draft.transforms[0];
+    assert_eq!(transform.kind, KIND_TOOL_RESULT_REPLACE);
+    assert_eq!(transform.strategy, STRATEGY_HEAD_TAIL);
+    assert_eq!(transform.target_event_id, view.sources[2].event_id);
+    assert_eq!(transform.target_seq, "3");
+    assert_eq!(transform.tool, "file.read");
+    assert_eq!(
+        transform.original_message_sha256,
+        message_sha256(&view.messages[3]).unwrap()
+    );
+    assert_eq!(transform.original_bytes, view.total_bytes as u64);
+    assert_eq!(
+        transform.head_bytes + transform.tail_bytes + transform.omitted_bytes,
+        transform.original_bytes
+    );
+    assert_eq!(
+        transform.replacement_bytes,
+        transform.replacement_asset.bytes
+    );
+    assert!(transform.replacement_bytes < transform.original_bytes);
+    assert_eq!(draft.replaced_bytes, transform.replacement_bytes);
+    assert!(draft.replacements[0].content.len() as u64 >= transform.replacement_bytes);
+    // The protected recent window never becomes a target.
+    assert!(
+        draft
+            .transforms
+            .iter()
+            .all(
+                |transform| transform.target_event_id != view.sources[3].event_id
+                    && transform.target_event_id != view.sources[4].event_id
+            )
+    );
+}
+
+#[test]
+fn protected_set_refuses_recent_unknown_and_already_compacted_results() {
+    let content = big_content();
+    let view = selectable_view(&content);
+    let protected = ProtectedSet::build(
+        &view.messages,
+        &view.sources,
+        limits().keep_recent_messages,
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert_eq!(protected.reason(0), Some(ProtectedReason::ProtectedRole));
+    assert_eq!(protected.reason(1), Some(ProtectedReason::ProtectedRole));
+    assert_eq!(protected.reason(2), None);
+    assert_eq!(protected.reason(3), Some(ProtectedReason::ProtectedRole));
+    assert_eq!(protected.reason(4), Some(ProtectedReason::ProtectedRole));
+
+    // A tool result inside the recent window is protected for that reason.
+    let recent_call = Uuid::new_v4();
+    let recent_messages = vec![
+        json!({"role": "system", "content": "system"}),
+        json!({"role": "user", "content": "please"}),
+        assistant_call("call-2", "file.read"),
+        tool_message("call-2", &content),
+    ];
+    let recent_sources = vec![
+        source("user.message", 1, None),
+        source("model.response", 2, None),
+        source(
+            "tool.result",
+            3,
+            Some(facts(recent_call, "call-2", "ok", "read")),
+        ),
+    ];
+    let recent = ProtectedSet::build(
+        &recent_messages,
+        &recent_sources,
+        limits().keep_recent_messages,
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert_eq!(recent.reason(2), Some(ProtectedReason::RecentWindow));
+
+    let mut unknown = selectable_view(&content);
+    let call = unknown.sources[2].tool_result.as_ref().unwrap().call_id;
+    unknown.sources[2].tool_result = Some(facts(call, "call-1", "unknown", "unknown"));
+    assert!(
+        plan_l1(
+            &unknown.messages,
+            &unknown.sources,
+            &limits(),
+            &BTreeSet::new(),
+            &contract(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    // A recorded operator verification releases the evidence protection.
+    let verified = BTreeSet::from([call]);
+    assert!(
+        plan_l1(
+            &unknown.messages,
+            &unknown.sources,
+            &limits(),
+            &verified,
+            &contract(),
+        )
+        .unwrap()
+        .is_some()
+    );
+
+    let mut compacted = selectable_view(&content);
+    let already = format!("{TRUNCATION_PREFIX}call_id=x]\n{}", "b".repeat(6000));
+    compacted.messages[3] = tool_message("call-1", &already);
+    assert!(
+        plan_l1(
+            &compacted.messages,
+            &compacted.sources,
+            &limits(),
+            &BTreeSet::new(),
+            &contract(),
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
+fn pairing_violations_refuse_the_whole_transform() {
+    let content = big_content();
+    let call = Uuid::new_v4();
+    // An assistant tool call without its result.
+    let messages = vec![
+        json!({"role": "system", "content": "system"}),
+        assistant_call("call-1", "file.read"),
+    ];
+    let sources = vec![source("model.response", 1, None)];
+    assert_eq!(
+        ProtectedSet::build(&messages, &sources, 2, &BTreeSet::new()).unwrap_err(),
+        PlanError::Structure
+    );
+
+    // A tool result without its assistant call.
+    let messages = vec![
+        json!({"role": "system", "content": "system"}),
+        tool_message("call-1", &content),
+    ];
+    let sources = vec![source(
+        "tool.result",
+        1,
+        Some(facts(call, "call-1", "ok", "read")),
+    )];
+    assert_eq!(
+        ProtectedSet::build(&messages, &sources, 2, &BTreeSet::new()).unwrap_err(),
+        PlanError::Structure
+    );
+
+    // Duplicate assistant call identity.
+    let messages = vec![
+        json!({"role": "system", "content": "system"}),
+        json!({"role": "assistant", "tool_calls": [
+            {"id": "call-1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+            {"id": "call-1", "type": "function", "function": {"name": "b", "arguments": "{}"}},
+        ]}),
+    ];
+    let sources = vec![source("model.response", 1, None)];
+    assert_eq!(
+        ProtectedSet::build(&messages, &sources, 2, &BTreeSet::new()).unwrap_err(),
+        PlanError::Structure
+    );
+}
+
+#[test]
+fn unknown_contract_and_no_eligible_result_produce_no_plan() {
+    let view = selectable_view(&big_content());
+    let unknown = Contract {
+        id: "unknown/v9",
+        revision: 1,
+        evidence_status: "unobserved",
+        allowed_transforms: Vec::new(),
+    };
+    assert!(
+        plan_l1(
+            &view.messages,
+            &view.sources,
+            &limits(),
+            &BTreeSet::new(),
+            &unknown,
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    let small = selectable_view("tiny tool result");
+    assert!(
+        plan_l1(
+            &small.messages,
+            &small.sources,
+            &limits(),
+            &BTreeSet::new(),
+            &contract(),
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
+fn plan_l1_is_deterministic_and_bounded() {
+    let view = selectable_view(&big_content());
+    let first = plan_l1(
+        &view.messages,
+        &view.sources,
+        &limits(),
+        &BTreeSet::new(),
+        &contract(),
+    )
+    .unwrap()
+    .unwrap();
+    let second = plan_l1(
+        &view.messages,
+        &view.sources,
+        &limits(),
+        &BTreeSet::new(),
+        &contract(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(first.transforms, second.transforms);
+    let first_plan = first
+        .clone()
+        .into_plan(&contract(), meta(50_000, 20_000))
+        .unwrap();
+    let second_plan = second.into_plan(&contract(), meta(50_000, 20_000)).unwrap();
+    assert_eq!(
+        encode_plan(&first_plan).unwrap(),
+        encode_plan(&second_plan).unwrap()
+    );
+
+    // min_savings higher than any attainable saving refuses every candidate.
+    let mut strict = limits();
+    strict.min_savings_bytes = 1_000_000;
+    assert!(
+        plan_l1(
+            &view.messages,
+            &view.sources,
+            &strict,
+            &BTreeSet::new(),
+            &contract(),
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // Two eligible results but only one allowed transform.
+    let call_a = Uuid::new_v4();
+    let call_b = Uuid::new_v4();
+    let content = big_content();
+    let messages = vec![
+        json!({"role": "system", "content": "system"}),
+        json!({"role": "user", "content": "go"}),
+        assistant_call("call-1", "file.read"),
+        tool_message("call-1", &content),
+        assistant_call("call-2", "file.list"),
+        tool_message("call-2", &content),
+        json!({"role": "assistant", "content": "done"}),
+        json!({"role": "user", "content": "next"}),
+    ];
+    let sources = vec![
+        source("user.message", 1, None),
+        source("model.response", 2, None),
+        source(
+            "tool.result",
+            3,
+            Some(facts(call_a, "call-1", "ok", "read")),
+        ),
+        source("model.response", 4, None),
+        source(
+            "tool.result",
+            5,
+            Some(facts(call_b, "call-2", "ok", "read")),
+        ),
+        source("model.response", 6, None),
+        source("user.message", 7, None),
+    ];
+    let mut one = limits();
+    one.max_transforms = 1;
+    let draft = plan_l1(&messages, &sources, &one, &BTreeSet::new(), &contract())
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.transforms.len(), 1);
+    assert_eq!(draft.candidates, 2);
+    assert!(
+        draft
+            .skipped
+            .iter()
+            .any(|skip| skip.reason == SKIP_MAX_TRANSFORMS)
+    );
+}
+
+#[test]
+fn truncation_respects_utf8_boundaries_and_never_grows() {
+    let content = "😀中".repeat(200);
+    assert!(content.len() > 1000);
+    let truncated =
+        truncate_tool_content(&content, Uuid::new_v4(), "file.read", 20, 75).expect("truncatable");
+    assert!(truncated.content.starts_with(TRUNCATION_PREFIX));
+    assert!(truncated.content.ends_with('中'));
+    assert_eq!(
+        truncated.head_bytes + truncated.tail_bytes + truncated.omitted_bytes,
+        truncated.original_bytes
+    );
+    assert!(truncated.head_bytes > 0 && truncated.tail_bytes > 0);
+    assert!(truncated.content.len() < content.len());
+    assert!(truncated.content.contains("bytes omitted by the Harness"));
+
+    // Content that cannot produce two non-empty kept windows is refused.
+    assert!(truncate_tool_content("short", Uuid::new_v4(), "x", 256, 75).is_none());
+    assert!(truncate_tool_content("", Uuid::new_v4(), "x", 256, 75).is_none());
+    assert!(truncate_tool_content("x".repeat(100).as_str(), Uuid::new_v4(), "x", 0, 75).is_none());
+}
+
+#[test]
+fn apply_keeps_role_and_tool_call_id_and_rejects_a_second_application() {
+    let view = selectable_view(&big_content());
+    let draft = plan_l1(
+        &view.messages,
+        &view.sources,
+        &limits(),
+        &BTreeSet::new(),
+        &contract(),
+    )
+    .unwrap()
+    .unwrap();
+    let ids: Vec<Uuid> = view.sources.iter().map(|source| source.event_id).collect();
+    let mut messages = view.messages.clone();
+    draft.apply(&mut messages, &ids).unwrap();
+    assert_eq!(messages[3]["role"], "tool");
+    assert_eq!(messages[3]["tool_call_id"], "call-1");
+    assert_eq!(
+        messages[3]["content"].as_str().unwrap(),
+        String::from_utf8(draft.replacements[0].content.clone()).unwrap()
+    );
+    assert_eq!(messages[2], view.messages[2]);
+    assert_eq!(messages[4], view.messages[4]);
+    // Applying the frozen plan twice is a digest mismatch, never a silent no-op.
+    assert_eq!(
+        draft.apply(&mut messages, &ids).unwrap_err(),
+        PlanError::MessageMismatch
+    );
+}
+
+#[test]
+fn plan_roundtrip_and_validation_negatives() {
+    let view = selectable_view(&big_content());
+    let plan = plan_for(&view);
+    let bytes = encode_plan(&plan).unwrap();
+    assert_eq!(decode_plan(&bytes).unwrap(), plan);
+    let summary = plan_summary(&plan);
+    assert_eq!(summary["reason"], REASON_BUDGET);
+    assert_eq!(summary["l1"]["transforms"], 1);
+    assert_eq!(summary["l2"], Value::Null);
+    assert_eq!(summary["after_bytes"], plan.gate.after_body_bytes);
+
+    let mutations: Vec<fn(&mut Plan)> = vec![
+        |plan: &mut Plan| plan.version = 2,
+        |plan: &mut Plan| plan.reason = "manual".into(),
+        |plan: &mut Plan| plan.contract.id = "unknown/v1".into(),
+        |plan: &mut Plan| plan.gate.after_body_bytes = plan.gate.before_body_bytes,
+        |plan: &mut Plan| plan.gate.input_limit_bytes += 1,
+        |plan: &mut Plan| plan.l1.transforms[0].kind = "tool_result_delete".into(),
+        |plan: &mut Plan| plan.l1.transforms[0].replacement_asset.sha256 = "not-a-hash".into(),
+        |plan: &mut Plan| plan.l1.transforms[0].replacement_bytes = 1,
+        |plan: &mut Plan| plan.l1.transforms.push(plan.l1.transforms[0].clone()),
+        |plan: &mut Plan| plan.l1.replaced_bytes = 1,
+    ];
+    for mutate in mutations {
+        let mut tampered = plan.clone();
+        mutate(&mut tampered);
+        assert!(validate_plan(&tampered).is_err());
+    }
+    assert!(decode_plan(&vec![b'{'; MAX_PLAN_BYTES + 1]).is_err());
+    assert!(decode_plan(b"not json").is_err());
+}
+
+#[test]
+fn snapshot_plan_summary_matches_plan_fields() {
+    let view = selectable_view(&big_content());
+    let plan = plan_for(&view);
+    let summary = plan_summary(&plan);
+    assert_eq!(
+        summary["contract"],
+        json!({"id": CONTRACT_ID, "revision": CONTRACT_REVISION})
+    );
+    assert_eq!(summary["before_bytes"], plan.gate.before_body_bytes);
+    assert_eq!(summary["after_bytes"], plan.gate.after_body_bytes);
+    assert_eq!(
+        summary["before_estimate_tokens"],
+        plan.gate.before_estimate_tokens
+    );
+    assert_eq!(
+        summary["after_estimate_tokens"],
+        plan.gate.after_estimate_tokens
+    );
+    assert_eq!(summary["l1"]["replaced_bytes"], plan.l1.replaced_bytes);
+}
+
+#[test]
+fn plan_v2_l2_summary_roundtrips_and_rejects_protected_or_inconsistent_cover() {
+    let plan = v2_plan();
+    assert_eq!(plan.version, PLAN_FORMAT_VERSION_V2);
+    let bytes = encode_plan(&plan).unwrap();
+    let decoded = decode_plan(&bytes).unwrap();
+    assert_eq!(decoded, plan);
+    assert_eq!(decoded.l2.as_ref().unwrap().covered.count, 2);
+
+    let summary = plan_summary(&plan);
+    assert_eq!(summary["l2"]["summary_asset"]["bytes"], 120);
+    assert_eq!(summary["l2"]["covered"]["count"], 2);
+    assert_eq!(
+        summary["l2"]["covered"]["digest"],
+        plan.l2.as_ref().unwrap().covered.digest
+    );
+    assert_eq!(summary["l2"]["insertion_index"], 0);
+
+    let mutations: Vec<fn(&mut Plan)> = vec![
+        |plan: &mut Plan| plan.version = PLAN_FORMAT_VERSION,
+        |plan: &mut Plan| plan.version = 3,
+        |plan: &mut Plan| plan.l2 = None,
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().summary_asset.sha256 = "nope".into(),
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().summary_bytes += 1,
+        |plan: &mut Plan| {
+            plan.l2.as_mut().unwrap().summary_asset.bytes = MAX_L2_SUMMARY_BYTES + 1;
+            plan.l2.as_mut().unwrap().summary_bytes = MAX_L2_SUMMARY_BYTES + 1;
+        },
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().summary_estimated_tokens = 0,
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().keep_recent_messages = 1,
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().keep_recent_messages = 65,
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().l1_keep_recent_messages = 1,
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().l1_keep_recent_messages = 65,
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().l1_keep_recent_messages = 3,
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().covered.count += 1,
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().covered.messages[1].sha256 = "x".repeat(63),
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().covered.messages[1].seq = "1".into(),
+        |plan: &mut Plan| {
+            plan.l2.as_mut().unwrap().covered.messages[1].event_id = Uuid::from_u128(100)
+        },
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().covered.digest = "d".repeat(64),
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().covered.first_event_id = Uuid::nil(),
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().insertion_index = 1_000_001,
+        |plan: &mut Plan| {
+            plan.l2.as_mut().unwrap().protected_event_ids = vec![Uuid::from_u128(100)]
+        },
+        |plan: &mut Plan| {
+            plan.l2.as_mut().unwrap().protected_event_ids =
+                vec![Uuid::from_u128(200), Uuid::from_u128(200)]
+        },
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().protected_event_ids = vec![Uuid::nil()],
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().before_body_bytes += 1,
+        |plan: &mut Plan| plan.l2.as_mut().unwrap().after_estimate_tokens += 1,
+        |plan: &mut Plan| plan.reason = "manual".into(),
+    ];
+    for mutate in mutations {
+        let mut tampered = plan.clone();
+        mutate(&mut tampered);
+        assert!(validate_plan(&tampered).is_err());
+        assert!(encode_plan(&tampered).is_err());
+    }
+
+    // L2 is allowed to supersede an L1 transform target: replay applies L1
+    // first and coverage digests are post-L1. Only recent/unknown skips protect.
+    let mut superseding = plan.clone();
+    superseding.l1.transforms[0].target_event_id =
+        superseding.l2.as_ref().unwrap().covered.messages[0].event_id;
+    assert!(validate_plan(&superseding).is_ok());
+    assert!(encode_plan(&superseding).is_ok());
+
+    // A version-1 plan may not grow an L2 segment, even a well-formed one.
+    let mut v1_with_l2 = plan_for(&selectable_view(&big_content()));
+    v1_with_l2.l2 = Some(l2_segment(&v1_with_l2.gate));
+    assert!(validate_plan(&v1_with_l2).is_err());
+
+    // A static summary marker is not a fresh user instruction.
+    let message = l2_summary_message(
+        "bounded summary",
+        &crate::providers::chat::ProviderConfig::default(),
+    );
+    assert_eq!(message["role"], "assistant");
+    assert_ne!(message["role"], "system");
+    assert_ne!(message["role"], "user");
+    assert_ne!(message["role"], "developer");
+    assert!(message.get("tool_calls").is_none());
+    assert_eq!(message["reasoning_content"], L2_SYNTHETIC_REASONING);
+    assert!(
+        message["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(L2_SUMMARY_PREFIX)
+    );
+    assert!(
+        message["content"]
+            .as_str()
+            .unwrap()
+            .contains("no authority")
+    );
+}
+
+#[test]
+fn l2_v3_gate_keeps_the_operator_cap_and_an_independent_wire_ceiling() {
+    let mut plan = v2_plan();
+    plan.version = PLAN_FORMAT_VERSION_V3;
+    let reserve = 4096;
+    let window = 1_000_000;
+    let actual = 1_000_761;
+    plan.gate = gate(1_140_000, actual);
+    plan.gate.budget_tokens = window + reserve;
+    plan.gate.input_limit_bytes = l2_window_fallback_limit(window, None);
+    plan.gate.window_fallback = Some(L2WindowFallback {
+        explicit_input_cap: None,
+    });
+    plan.l2 = Some(l2_segment(&plan.gate));
+    assert_eq!(plan.gate.input_limit_bytes, 1_009_744);
+    assert_eq!(decode_plan(&encode_plan(&plan).unwrap()).unwrap(), plan);
+    assert_eq!(plan_summary(&plan)["admission"], "provider_window_fallback");
+
+    // A configured cap still wins even though it is above the model window.
+    let mut capped = plan.clone();
+    capped.gate.window_fallback = Some(L2WindowFallback {
+        explicit_input_cap: Some(1_000_900),
+    });
+    capped.gate.input_limit_bytes = l2_window_fallback_limit(window, Some(1_000_900));
+    assert_eq!(capped.gate.input_limit_bytes, 1_000_644);
+    assert!(encode_plan(&capped).is_err());
+    capped.gate.input_limit_bytes = plan.gate.input_limit_bytes;
+    assert!(
+        encode_plan(&capped).is_err(),
+        "cannot misstate the frozen wire limit"
+    );
+
+    let mut unversioned = plan.clone();
+    unversioned.version = PLAN_FORMAT_VERSION_V2;
+    assert!(encode_plan(&unversioned).is_err());
+    unversioned.gate.window_fallback = None;
+    unversioned.gate.input_limit_bytes = input_limit_bytes(window + reserve, window, reserve);
+    assert!(
+        encode_plan(&unversioned).is_err(),
+        "old gate remains strict"
+    );
+
+    assert_eq!(l2_window_fallback_limit(1_700_000, None), 1_716_128);
+    assert_eq!(l2_window_fallback_limit(2_096_000, None), 2 * 1024 * 1024);
+    assert_eq!(l2_window_fallback_limit(16_777_216, None), 2 * 1024 * 1024);
+}
+
+#[test]
+fn l2_covered_cannot_intersect_l1_recent_or_unknown_skips() {
+    let prepare = || {
+        let mut plan = v2_plan();
+        plan.l1.transforms.clear();
+        plan.l1.applied = 0;
+        plan.l1.replaced_bytes = 0;
+        plan.l1.candidates = 0;
+        plan
+    };
+
+    for reason in [SKIP_RECENT_WINDOW, SKIP_UNKNOWN_EFFECT] {
+        let mut plan = prepare();
+        let covered_id = plan.l2.as_ref().unwrap().covered.messages[0].event_id;
+        plan.l1.skipped = vec![PlanSkipped {
+            target_event_id: covered_id,
+            reason: reason.into(),
+        }];
+        assert!(
+            validate_plan(&plan).is_err(),
+            "L2 must not cover L1 {reason} target"
+        );
+        assert!(encode_plan(&plan).is_err());
+    }
+
+    // A protective skip for a different event does not block coverage.
+    let mut plan = prepare();
+    plan.l1.skipped = vec![PlanSkipped {
+        target_event_id: Uuid::from_u128(999),
+        reason: SKIP_RECENT_WINDOW.into(),
+    }];
+    assert!(validate_plan(&plan).is_ok());
+
+    // Ordinary skipped reasons do not assert protection and remain coverable.
+    for reason in [
+        SKIP_ALREADY_COMPACTED,
+        SKIP_INSUFFICIENT_SAVINGS,
+        SKIP_MAX_TRANSFORMS,
+    ] {
+        let mut plan = prepare();
+        let covered_id = plan.l2.as_ref().unwrap().covered.messages[0].event_id;
+        plan.l1.skipped = vec![PlanSkipped {
+            target_event_id: covered_id,
+            reason: reason.into(),
+        }];
+        assert!(
+            validate_plan(&plan).is_ok(),
+            "ordinary skip {reason} must remain coverable"
+        );
+        assert!(encode_plan(&plan).is_ok());
+    }
+}
+
+#[test]
+fn l2_summary_output_is_strict_bounded_and_deterministic() {
+    let valid = json!({
+        "goal": "ship the bounded fix",
+        "constraints": ["no model calls in tests"],
+        "completed": [
+            {"action": "edited parser", "result_ref": "event:abc", "unknown": false},
+            {"action": "probed external state", "unknown": true}
+        ],
+        "open": ["verify export"],
+        "risks": ["provider may reject assistant summary"],
+        "next": ["run replay"]
+    });
+    let bytes = serde_json::to_vec(&valid).unwrap();
+    let (parsed, rendered) = parse_l2_summary(&bytes).unwrap();
+    assert_eq!(parsed.goal, "ship the bounded fix");
+    assert_eq!(rendered, parse_l2_summary(&bytes).unwrap().1);
+    assert!(rendered.contains("result_ref: event:abc"));
+    assert!(rendered.contains("outcome: unknown"));
+
+    let mut unknown_field = valid.clone();
+    unknown_field["extra"] = json!(true);
+    assert_eq!(
+        parse_l2_summary(&serde_json::to_vec(&unknown_field).unwrap()).unwrap_err(),
+        PlanError::InvalidPlan
+    );
+    let mut missing = valid.clone();
+    missing.as_object_mut().unwrap().remove("risks");
+    assert!(parse_l2_summary(&serde_json::to_vec(&missing).unwrap()).is_err());
+    let mut too_many = valid.clone();
+    too_many["constraints"] = json!(vec!["x"; L2_SUMMARY_ITEM_LIMIT + 1]);
+    assert!(parse_l2_summary(&serde_json::to_vec(&too_many).unwrap()).is_err());
+    let mut too_long = valid.clone();
+    too_long["goal"] = json!("x".repeat(L2_SUMMARY_FIELD_MAX_BYTES + 1));
+    assert!(parse_l2_summary(&serde_json::to_vec(&too_long).unwrap()).is_err());
+    assert!(parse_l2_summary(&vec![b'x'; L2_SUMMARY_OUTPUT_MAX_BYTES + 1]).is_err());
+    assert!(parse_l2_summary(b"not a json object").is_err());
+}
+
+#[test]
+fn l2_coverage_keeps_protected_pairs_recent_window_and_input_bound() {
+    let view = selectable_view(&big_content());
+    let messages = view.messages.clone();
+    let sources = view.sources.clone();
+    let coverage = plan_l2_coverage(&messages, &sources, 2, &[], L2_SUMMARY_INPUT_MAX_BYTES)
+        .unwrap()
+        .unwrap();
+    assert_eq!(coverage.len(), 3);
+    assert_eq!(coverage.insertion_index, 0);
+    let input = l2_summary_input(&messages, &sources, &coverage).unwrap();
+    assert!(input.len() <= L2_SUMMARY_INPUT_MAX_BYTES);
+
+    let coverage = plan_l2_coverage(&messages, &sources, 3, &[], L2_SUMMARY_INPUT_MAX_BYTES)
+        .unwrap()
+        .unwrap();
+    assert_eq!(coverage.len(), 1);
+
+    let mut unknown = sources.clone();
+    unknown[2].tool_result.as_mut().unwrap().effect = "unknown".into();
+    let coverage = plan_l2_coverage(&messages, &unknown, 2, &[], L2_SUMMARY_INPUT_MAX_BYTES)
+        .unwrap()
+        .unwrap();
+    assert_eq!(coverage.len(), 1);
+
+    let skipped = vec![PlanSkipped {
+        target_event_id: sources[0].event_id,
+        reason: SKIP_RECENT_WINDOW.into(),
+    }];
+    assert!(
+        plan_l2_coverage(&messages, &sources, 2, &skipped, L2_SUMMARY_INPUT_MAX_BYTES)
+            .unwrap()
+            .is_none()
+    );
+
+    let coverage = plan_l2_coverage(&messages, &sources, 2, &[], 1024)
+        .unwrap()
+        .unwrap();
+    assert_eq!(coverage.len(), 1);
+    assert!(
+        plan_l2_coverage(&messages, &sources, 2, &[], 1)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut malformed = sources.clone();
+    malformed[2].tool_result = None;
+    assert_eq!(
+        plan_l2_coverage(&messages, &malformed, 2, &[], L2_SUMMARY_INPUT_MAX_BYTES).unwrap_err(),
+        PlanError::Structure
+    );
+
+    let mut with_reasoning = messages.clone();
+    with_reasoning[2]["reasoning_content"] = json!("SECRET_CHAIN_OF_THOUGHT");
+    let coverage = plan_l2_coverage(
+        &with_reasoning,
+        &sources,
+        2,
+        &[],
+        L2_SUMMARY_INPUT_MAX_BYTES,
+    )
+    .unwrap()
+    .unwrap();
+    let input =
+        String::from_utf8(l2_summary_input(&with_reasoning, &sources, &coverage).unwrap()).unwrap();
+    assert!(!input.contains("SECRET_CHAIN_OF_THOUGHT"));
+}
+
+#[test]
+fn l2_extension_only_adds_closed_tool_groups_with_known_outcomes() {
+    let mut view = selectable_view(&big_content());
+    view.messages[2]["reasoning_content"] = json!("not part of summary input");
+    let result = view.sources[2].tool_result.as_mut().unwrap();
+    result.status = "failed".into();
+    result.effect = "none".into();
+    let prior = Some((1, "validated prior summary"));
+    let plan = |sources: &[MessageSource], prior| {
+        plan_l2_coverage_after(
+            &view.messages,
+            sources,
+            2,
+            &[],
+            L2_SUMMARY_INPUT_MAX_BYTES,
+            prior,
+        )
+        .unwrap()
+    };
+    let coverage = plan(&view.sources, prior).unwrap();
+    assert_eq!(coverage.len(), 3);
+    let input = l2_summary_input_after(&view.messages, &view.sources, &coverage, prior).unwrap();
+    let body: Value = serde_json::from_slice(&input).unwrap();
+    assert_eq!(body["version"], 2);
+    assert_eq!(body["prior_summary"], "validated prior summary");
+    let delta = body["messages"].as_array().unwrap();
+    assert_eq!(delta.len(), 2);
+    assert_eq!(delta[0]["message"]["role"], "assistant");
+    assert!(delta[0]["message"].get("reasoning_content").is_none());
+    assert_eq!(delta[1]["message"]["role"], "tool");
+    assert!(plan(&view.sources, Some((2, "cut inside a tool group"))).is_none());
+
+    for (status, effect) in [("failed", "unknown"), ("outcome_unknown", "none")] {
+        let mut protected = view.sources.clone();
+        let result = protected[2].tool_result.as_mut().unwrap();
+        result.status = status.into();
+        result.effect = effect.into();
+        let coverage = plan(&protected, prior).unwrap();
+        assert_eq!(coverage.len(), 1);
+        assert!(l2_summary_input_after(&view.messages, &protected, &coverage, prior).is_err());
+    }
+}
+
+#[test]
+fn l2_coverage_tries_largest_shorter_prefix_after_hard_input_overflow() {
+    let mut view = selectable_view(&big_content());
+    view.messages[4]["content"] = json!("x".repeat(L2_SUMMARY_INPUT_MAX_BYTES));
+    view.messages
+        .push(json!({"role": "user", "content": "latest"}));
+    view.sources.push(source("user.message", 6, None));
+    let mut longest = L2Coverage {
+        insertion_index: 0,
+        covered: view.sources[..4]
+            .iter()
+            .zip(&view.messages[1..])
+            .map(|(source, message)| PlanCoveredMessage {
+                event_id: source.event_id,
+                seq: source.seq.clone(),
+                sha256: message_sha256(message).unwrap(),
+            })
+            .collect(),
+    };
+    assert_eq!(
+        l2_summary_input(&view.messages, &view.sources, &longest),
+        Err(PlanError::Limits),
+    );
+
+    let shorter = plan_l2_coverage(
+        &view.messages,
+        &view.sources,
+        2,
+        &[],
+        L2_SUMMARY_INPUT_MAX_BYTES,
+    )
+    .unwrap()
+    .expect("a shorter prefix contains the complete tool pair");
+    assert_eq!(shorter.insertion_index, 0);
+    assert_eq!(shorter.covered.as_slice(), &longest.covered[..3]);
+    assert!(l2_summary_input(&view.messages, &view.sources, &shorter).is_ok());
+
+    longest.covered[3].event_id = Uuid::nil();
+    assert_eq!(
+        l2_summary_input(&view.messages, &view.sources, &longest),
+        Err(PlanError::Structure),
+    );
+}
+
+#[test]
+fn l2_coverage_counts_escaped_bytes_and_validates_tail_after_capacity_miss() {
+    let mut view = selectable_view("quotes: \"; newline: \n; slash: \\; utf-8: 中");
+    view.messages[2]["reasoning_content"] = json!("reasoning bytes are not summary input");
+    let complete = plan_l2_coverage(
+        &view.messages,
+        &view.sources,
+        2,
+        &[],
+        L2_SUMMARY_INPUT_MAX_BYTES,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(complete.len(), 3);
+    let exact = l2_summary_input(&view.messages, &view.sources, &complete)
+        .unwrap()
+        .len();
+    assert_eq!(
+        plan_l2_coverage(&view.messages, &view.sources, 2, &[], exact).unwrap(),
+        Some(complete),
+    );
+
+    let shorter = plan_l2_coverage(&view.messages, &view.sources, 2, &[], exact - 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(shorter.len(), 1, "the cutoff cannot split the tool pair");
+
+    view.sources.last_mut().unwrap().event_id = Uuid::nil();
+    assert_eq!(
+        plan_l2_coverage(&view.messages, &view.sources, 2, &[], exact - 1),
+        Err(PlanError::Structure),
+    );
+}
+
+#[test]
+fn default_compaction_and_dsh_pressure_boundaries() {
+    let settings = CompactionSettings::default();
+    assert!(settings.enabled && settings.l1_enabled && settings.l2_enabled);
+    assert!(
+        serde_json::from_value::<CompactionSettings>(json!({}))
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        !serde_json::from_value::<CompactionSettings>(json!({"enabled": false}))
+            .unwrap()
+            .enabled
+    );
+    assert_eq!(
+        pressure_threshold(1_000_000, 128_000, usize::MAX),
+        Some(800_000)
+    );
+    assert_eq!(pressure_threshold(128_000, 8_192, usize::MAX), Some(54_272));
+    assert_eq!(pressure_threshold(128_000, 8_192, 40_000), Some(40_000));
+    assert_eq!(pressure_threshold(65_536, 1, usize::MAX), None);
+    assert_eq!(pressure_input_tokens(1_025), 513);
+}
+
+#[test]
+fn l2_enabled_defaults_true_and_old_settings_remain_compatible() {
+    assert!(CompactionSettings::default().l2_enabled);
+    let old: CompactionSettings = serde_json::from_value(json!({
+        "enabled": true,
+        "l1_enabled": true,
+        "l1_keep_recent_messages": 4,
+    }))
+    .unwrap();
+    assert!(old.l2_enabled);
+    assert_eq!(old.l1_keep_recent_messages, 4);
+    let disabled: CompactionSettings = serde_json::from_value(json!({
+        "enabled": true,
+        "l1_enabled": true,
+        "l2_enabled": false,
+    }))
+    .unwrap();
+    assert!(!disabled.l2_enabled);
+}
+
+#[test]
+fn opaque_continuation_refuses_l1_l2_and_forged_transforms_after_new_user() {
+    for image in [false, true] {
+        let mut view = selectable_view(&big_content());
+        let coverage = plan_l2_coverage(
+            &view.messages,
+            &view.sources,
+            2,
+            &[],
+            L2_SUMMARY_INPUT_MAX_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+        let plan = plan_for(&view);
+        if image {
+            let bytes = crate::images::tests::png_bytes(2, 3, false);
+            let input = crate::images::InputImage {
+                source: crate::images::ImageSource {
+                    path: "original.png".into(),
+                }
+                .into(),
+                asset: crate::images::reference(&bytes),
+                media_type: "image/png".into(),
+                width: 2,
+                height: 3,
+            };
+            view.messages[1]["image_inputs"] = json!([input.inline(&bytes).unwrap()]);
+        } else {
+            view.messages[2]["provider_continuation"] =
+                json!({"encrypted":"OPAQUE_MUST_NOT_ENTER_SUMMARY"});
+        }
+        let before = view.messages.clone();
+        assert!(
+            plan_l1(
+                &view.messages,
+                &view.sources,
+                &limits(),
+                &BTreeSet::new(),
+                &contract()
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            plan_l2_coverage(
+                &view.messages,
+                &view.sources,
+                2,
+                &[],
+                L2_SUMMARY_INPUT_MAX_BYTES
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(l2_summary_input(&view.messages, &view.sources, &coverage).is_err());
+        let ids: Vec<_> = view.sources.iter().map(|source| source.event_id).collect();
+        assert!(
+            apply_transforms(&mut view.messages, &ids, &plan.l1.transforms, |_| panic!(
+                "must refuse before reading replacement"
+            ))
+            .is_err()
+        );
+        let l2 = v2_plan().l2.unwrap();
+        assert!(
+            apply_l2_summary(
+                &mut view.messages,
+                &ids,
+                &l2,
+                b"unused summary",
+                &crate::providers::chat::ProviderConfig::default(),
+            )
+            .is_err()
+        );
+        assert_eq!(view.messages, before);
+    }
+}

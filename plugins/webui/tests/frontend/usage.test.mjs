@@ -1,0 +1,473 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createState,selectSession} from '../../static/state.mjs';
+import {createUsageView,usageWarning,tokenText,estimatedInputText,budgetSourceText,contextWindowSourceText,compactionView,sessionPulseView} from '../../static/views/usage.mjs';
+import {readFileSync} from 'node:fs';
+import {Node,doc} from './fake-dom.mjs';
+
+const clone = value => JSON.parse(JSON.stringify(value));
+function fixture(t, {usage, data = true, session = true} = {}) {
+  const nodes = new Map();
+  const node = id => {
+    if (!nodes.has(id)) {
+      const created = new Node('div');
+      created.hidden = false;
+      created.textContent = '';
+      nodes.set(id, created);
+    }
+    return nodes.get(id);
+  };
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', {configurable: true, value: {...doc, getElementById: node}});
+  t.after(() => {
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else delete globalThis.document;
+  });
+  const state = createState();
+  state.authenticated = true;
+  if (session) selectSession(state, {id: 'a'});
+  state.data = data ? {usage} : null;
+  const view = createUsageView(state);
+  view.render();
+  return {state, view, node, nodes};
+}
+const fullUsage = {
+  requests: 3, missing_usage: 1,
+  totals: {prompt_tokens: 100, completion_tokens: 40, total_tokens: 140,
+    cached_tokens: 30, reasoning_tokens: 7, cache_hit_tokens: null},
+  budget: {context_budget_tokens: 800, context_window: 800, last_prompt_tokens: 700,
+    remaining_context_tokens: 100, source: 'declared', context_budget_source: 'operator_cap',
+    configured_context_budget_tokens: 1000},
+  last: {seq: '9', step_id: 'step-1', estimated_input_tokens: 321,
+    usage: {prompt_tokens: 700, completion_tokens: 40, total_tokens: 740}},
+  steps: [],
+};
+test('inspection advisory uses frozen byte counts and clears on session changes', t => {
+  const usage = clone(fullUsage);
+  usage.steps = [{purpose:'main',inspection_candidate:{version:1,reason:'canonical_reasoning_bytes_threshold',reasoning_bytes:9000,threshold_bytes:1024,advisory_only:true}}];
+  const f = fixture(t, {usage});
+  assert.equal(f.node('usage-inspection').hidden, false);
+  assert.match(f.node('usage-inspection').textContent, /9000 字节/);
+  assert.match(f.node('usage-inspection').textContent, /不代表质量判断/);
+  f.state.data = null;
+  f.view.render();
+  assert.equal(f.node('usage-inspection').hidden, true);
+  assert.equal(f.node('usage-inspection').textContent, '');
+  usage.steps[0].inspection_candidate.reasoning_bytes = '<img>';
+  f.state.data = {usage};
+  f.view.render();
+  assert.equal(f.node('usage-inspection').hidden, true);
+});
+
+test('token and estimate formatting never fakes zero for unavailable values', () => {
+  assert.equal(tokenText(null), '不可得');
+  assert.equal(tokenText(undefined), '不可得');
+  assert.equal(tokenText('7'), '不可得');
+  assert.equal(tokenText(0), '0');
+  assert.equal(tokenText(7), '7');
+  assert.equal(estimatedInputText(null), '不可得');
+  assert.equal(estimatedInputText(321), '321');
+  assert.equal(estimatedInputText(0), '0');
+  assert.equal(budgetSourceText('model_window'), '跟随模型');
+  assert.equal(budgetSourceText('operator_cap'), '人工上限');
+  assert.equal(budgetSourceText('unavailable'), '不可用');
+  assert.equal(budgetSourceText('declared'), '不可用');
+  assert.equal(contextWindowSourceText('declared'), '模型声明');
+  assert.equal(contextWindowSourceText('default_fallback'), '通用回退（非模型声明）');
+  assert.equal(contextWindowSourceText('legacy_harness_budget'), '人工上限');
+});
+test('full usage renders actual, estimated, budget and aggregate values', t => {
+  const f = fixture(t, {usage: clone(fullUsage)});
+  assert.equal(f.node('usage-empty').hidden, true);
+  assert.equal(f.node('usage-body').hidden, false);
+  assert.equal(f.node('usage-last-input').textContent, '700');
+  assert.equal(f.node('usage-estimated-input').textContent, '321');
+  assert.equal(f.node('usage-remaining').textContent, '100');
+  assert.equal(f.node('usage-budget').textContent, '800');
+  assert.equal(f.node('usage-window').textContent, '800');
+  assert.equal(f.node('usage-prompt-total').textContent, '100');
+  assert.equal(f.node('usage-completion-total').textContent, '40');
+  assert.equal(f.node('usage-total').textContent, '140');
+  assert.equal(f.node('usage-cached').textContent, '30');
+  assert.equal(f.node('usage-cache-hit').textContent, '不可得');
+  assert.equal(f.node('usage-reasoning').textContent, '7');
+  assert.match(f.node('usage-requests').textContent, /3/);
+  assert.match(f.node('usage-missing').textContent, /1/);
+  assert.match(f.node('usage-source').textContent, /预算来源：人工上限/);
+  assert.match(f.node('usage-source').textContent, /人工输入上限：1000/);
+  assert.match(f.node('usage-source').textContent, /上下文窗口：模型声明/);
+  assert.doesNotMatch(f.node('usage-source').textContent, /declared|operator_cap|model_window/);
+  assert.equal(f.node('usage-warning').hidden, true);
+  assert.equal(f.node('usage-summary-badge').hidden, false);
+  assert.equal(f.node('usage-summary-badge').textContent, '3 次');
+  assert.equal(usageWarning(clone(fullUsage)), null);
+});
+test('null estimated input is shown as unavailable, not zero', t => {
+  const usage = clone(fullUsage);
+  usage.last.estimated_input_tokens = null;
+  const f = fixture(t, {usage});
+  assert.equal(f.node('usage-estimated-input').textContent, '不可得');
+  assert.equal(f.node('usage-last-input').textContent, '700');
+  delete usage.last.estimated_input_tokens;
+  f.state.data.usage = usage;
+  f.view.render();
+  assert.equal(f.node('usage-estimated-input').textContent, '不可得');
+});
+test('missing usage data shows an empty state without extra values', t => {
+  for (const options of [{usage: undefined}, {usage: null}, {usage: undefined, data: false}, {session: false, data: false}]) {
+    const f = fixture(t, options);
+    assert.equal(f.node('usage-empty').hidden, false);
+    assert.equal(f.node('usage-body').hidden, true);
+    assert.equal(f.node('usage-warning').hidden, true);
+    assert.equal(f.node('usage-summary-badge').hidden, true);
+  }
+});
+test('null usage totals and unavailable budget use 不可得 rather than 0', t => {
+  const usage = {
+    requests: 2, missing_usage: 2, totals: null,
+    budget: {context_budget_tokens: 800, context_window: null, last_prompt_tokens: null,
+      remaining_context_tokens: null, source: 'unavailable'},
+    last: null, steps: [],
+  };
+  const f = fixture(t, {usage});
+  assert.equal(f.node('usage-last-input').textContent, '不可得');
+  assert.equal(f.node('usage-estimated-input').textContent, '不可得');
+  assert.equal(f.node('usage-remaining').textContent, '不可得');
+  assert.equal(f.node('usage-window').textContent, '不可得');
+  for (const id of ['usage-prompt-total', 'usage-completion-total', 'usage-total',
+    'usage-cached', 'usage-cache-hit', 'usage-reasoning']) {
+    assert.equal(f.node(id).textContent, '不可得', id);
+  }
+  assert.match(f.node('usage-source').textContent, /不可用/);
+  assert.doesNotMatch(f.node('usage-source').textContent, /unavailable/);
+  assert.equal(f.node('usage-warning').hidden, true);
+  assert.equal(f.node('usage-summary-badge').textContent, '2 次');
+});
+test('zero remaining context is an exhausted, non-blocking warning', t => {
+  const usage = clone(fullUsage);
+  usage.budget.remaining_context_tokens = 0;
+  const f = fixture(t, {usage});
+  assert.equal(f.node('usage-remaining').textContent, '0');
+  assert.equal(f.node('usage-warning').hidden, false);
+  assert.match(f.node('usage-warning').textContent, /已耗尽/);
+  assert.match(f.node('usage-warning').className, /is-critical/);
+  assert.equal(f.node('usage-summary-badge').textContent, '已耗尽');
+});
+test('near remaining context is a warning without changing controls', t => {
+  const usage = clone(fullUsage);
+  usage.budget.remaining_context_tokens = 50;
+  const f = fixture(t, {usage});
+  assert.equal(f.node('usage-warning').hidden, false);
+  assert.match(f.node('usage-warning').textContent, /接近耗尽/);
+  assert.doesNotMatch(f.node('usage-warning').className, /is-critical/);
+  assert.equal(f.node('usage-summary-badge').textContent, '接近上限');
+});
+test('rerender reflects updated state without any RPC side effects', t => {
+  const f = fixture(t, {usage: clone(fullUsage)});
+  assert.equal(f.node('usage-warning').hidden, true);
+  const changed = clone(fullUsage);
+  changed.requests = 4;
+  changed.budget.remaining_context_tokens = 0;
+  f.state.data.usage = changed;
+  f.view.render();
+  assert.match(f.node('usage-requests').textContent, /4/);
+  assert.equal(f.node('usage-warning').hidden, false);
+  assert.match(f.node('usage-warning').textContent, /已耗尽/);
+  assert.equal(f.node('usage-summary-badge').textContent, '已耗尽');
+});
+test('usage warning helper handles missing budget and partial capacities', () => {
+  assert.equal(usageWarning({}), null);
+  assert.equal(usageWarning({budget: {remaining_context_tokens: null}}), null);
+  assert.equal(usageWarning({budget: {context_budget_tokens: 0, context_window: null, remaining_context_tokens: 10}}), null);
+  assert.equal(usageWarning({budget: {context_budget_tokens: 100, context_window: null, remaining_context_tokens: 50}}), null);
+  assert.equal(usageWarning({budget: {context_budget_tokens: 100, context_window: null, remaining_context_tokens: 5}}).level, 'near');
+  assert.equal(usageWarning({budget: {context_budget_tokens: 100, context_window: 50, remaining_context_tokens: 0}}).level, 'exhausted');
+});
+
+test('compaction projection renders automatic flat fields without summary body', t => {
+  const usage = clone(fullUsage);
+  usage.compaction = {mode: 'automatic', covered_count: 3, before: 1200, after: 400,
+    l1: 2, l2: 1, keep: 4, summary_requests: 2,
+    summary: {asset_id: 'asset-compaction-1', sha256: 'a'.repeat(64), text: 'SECRET SUMMARY BODY'}};
+  const f = fixture(t, {usage});
+  assert.equal(f.node('usage-compaction').hidden, false);
+  assert.equal(f.node('usage-compaction-mode').textContent, '自动');
+  assert.equal(f.node('usage-compaction-covered').textContent, '3 条');
+  assert.equal(f.node('usage-compaction-before').textContent, '1200');
+  assert.equal(f.node('usage-compaction-after').textContent, '400');
+  assert.equal(f.node('usage-compaction-l1').textContent, '2');
+  assert.equal(f.node('usage-compaction-l2').textContent, '1');
+  assert.equal(f.node('usage-compaction-keep').textContent, '4 条');
+  assert.match(f.node('usage-compaction-summary').textContent, /asset-compaction-1/);
+  assert.doesNotMatch(f.node('usage-compaction-summary').textContent, /SECRET SUMMARY BODY/);
+  assert.match(f.node('usage-compaction-requests').textContent, /2 次/);
+  assert.equal(compactionView(usage).visible, true);
+});
+test('compaction projection accepts nested manual fields and units', t => {
+  const usage = clone(fullUsage);
+  usage.compaction = {summary: {mode: 'manual', covered_count: 5, before: {tokens: 900},
+    after: {tokens: 300}, asset_ref: 'asset-manual', requests: 1},
+    latest: {l1: {count: 3}, l2: {plans: 2}, keep: {recent_messages: 8}}};
+  const f = fixture(t, {usage});
+  assert.equal(f.node('usage-compaction').hidden, false);
+  assert.equal(f.node('usage-compaction-mode').textContent, '手动');
+  assert.equal(f.node('usage-compaction-covered').textContent, '5 条');
+  assert.equal(f.node('usage-compaction-before').textContent, '900 词元');
+  assert.equal(f.node('usage-compaction-after').textContent, '300 词元');
+  assert.equal(f.node('usage-compaction-l1').textContent, '3');
+  assert.equal(f.node('usage-compaction-l2').textContent, '2');
+  assert.equal(f.node('usage-compaction-keep').textContent, '8 条');
+  assert.match(f.node('usage-compaction-summary').textContent, /asset-manual/);
+  assert.match(f.node('usage-compaction-requests').textContent, /1 次/);
+});
+test('missing or old-Core compaction hides the section and never fakes values', t => {
+  const f = fixture(t, {usage: clone(fullUsage)});
+  assert.equal(f.node('usage-compaction').hidden, true);
+  assert.equal(compactionView({}).visible, false);
+  assert.equal(compactionView({compaction: {}}).visible, false);
+  assert.equal(compactionView({compaction: {mode: null, summary_requests: 0,
+    last_summary: null, plan: null}}).visible, false);
+  const empty = fixture(t, {usage: {requests: 0, totals: null, budget: {}, last: null}});
+  assert.equal(empty.node('usage-compaction').hidden, true);
+});
+test('compaction amount/count fields are unavailable rather than zero when malformed', () => {
+  const view = compactionView({compaction: {mode: 'manual', covered_count: '3', before: -1,
+    l1: {count: -1}, keep: {recent_messages: null}, summary_requests: null}});
+  assert.equal(view.mode, '手动');
+  assert.equal(view.covered, '不可得');
+  assert.equal(view.before, '不可得');
+  assert.equal(view.l1, '不可得');
+  assert.equal(view.keep, '不可得');
+  assert.equal(view.requests, '不可得');
+});
+
+test('compaction projection matches task-34 last_summary/plan shape', () => {
+  const hash = 'b'.repeat(64);
+  const view = compactionView({compaction: {
+    mode: 'manual', summary_requests: 1,
+    last_summary: {mode: 'manual', covered_count: 3, before_estimate_tokens: 1200,
+      after_estimate_tokens: 400, summary_asset: {sha256: hash, bytes: 99}, usage: {requests: 1}},
+    plan: {projection_version: 4, before_estimate_tokens: 1200, after_estimate_tokens: 400,
+      l1: {applied: [{}, {}], replaced_bytes: 700},
+      l2: {covered_count: 3, insertion_index: 1, keep_recent_messages: 8,
+        l1_keep_recent_messages: 4, summary_asset: {sha256: hash}}},
+  }});
+  assert.equal(view.visible, true);
+  assert.equal(view.mode, '手动');
+  assert.equal(view.covered, '3 条');
+  assert.equal(view.before, '1200');
+  assert.equal(view.after, '400');
+  assert.equal(view.l1, '2');
+  assert.equal(view.l2, '1');
+  assert.equal(view.keep, '8 条');
+  assert.match(view.summaryRef, new RegExp('^' + hash + '$'));
+  assert.equal(view.requests, '1 次');
+  assert.equal(compactionView({compaction: {plan: {projection_version: 3, l1: {applied: []}, l2: null}}}).l2, '0');
+});
+
+test('compaction use of a saved summary does not claim a new request', () => {
+  const compaction = {summary_requests: 1, last_summary: {reused: true}};
+  assert.equal(compactionView({compaction}).requests, '1 次（最近一次应用复用了摘要，未发出新摘要请求）');
+  assert.equal(compactionView({compaction: {...compaction, last_summary: {reused: 'true'}}}).requests, '1 次');
+});
+
+test('session pulse combines durable runs and latest main request metrics', t => {
+  const usage = clone(fullUsage);
+  usage.steps = [
+    {purpose: 'main', request_duration_ms: 1000, usage: {completion_tokens: 10}},
+    {purpose: 'auto_approval', request_duration_ms: 100, usage: {completion_tokens: 100}},
+    {purpose: 'main', request_duration_ms: 2000, usage: {completion_tokens: 40}},
+  ];
+  const f = fixture(t, {usage});
+  f.state.data.runs = [{steps: 2}, {steps: 3}];
+  f.view.render();
+  assert.equal(f.node('session-pulse').hidden, false);
+  assert.equal(f.node('pulse-rounds').textContent, '2');
+  assert.equal(f.node('pulse-steps').textContent, '5');
+  assert.equal(f.node('pulse-tps').textContent, '20.0');
+  assert.equal(f.node('pulse-total-tokens').textContent, '140');
+  assert.equal(f.node('pulse-cache-rate').textContent, '30.0%');
+  assert.equal(f.node('pulse-context').textContent, '~87.5%');
+  assert.match(f.node('pulse-tps-metric').getAttribute('title'), /整请求墙钟均值/);
+  assert.match(f.node('pulse-tps-metric').getAttribute('title'), /2 秒/);
+  assert.match(f.node('pulse-cache-metric').getAttribute('title'), /30 \/ 累计输入 100/);
+  assert.match(f.node('pulse-context-metric').getAttribute('title'), /700 \/ 有效上下文上限 800/);
+  assert.match(f.node('pulse-total-metric').getAttribute('title'), /1 个响应缺少/);
+});
+
+test('session pulse does not substitute auxiliary or stale main TPS', t => {
+  const usage = clone(fullUsage);
+  usage.steps = [
+    {purpose: 'main', request_duration_ms: 1000, usage: {completion_tokens: 10}},
+    {purpose: 'main', request_duration_ms: null, usage: {completion_tokens: 40}},
+    {purpose: 'auto_approval', request_duration_ms: 100, usage: {completion_tokens: 100}},
+  ];
+  const f = fixture(t, {usage});
+  assert.equal(f.node('pulse-tps').textContent, '—');
+  assert.match(f.node('pulse-tps-metric').getAttribute('title'), /缺少有效/);
+  assert.equal(sessionPulseView({usage: {steps: [{request_duration_ms: 1000, usage: {completion_tokens: 10}}]}}).tps, '—');
+});
+
+test('session pulse keeps explicit zero and unavailable values distinct', t => {
+  const usage = {
+    missing_usage: 0,
+    totals: {prompt_tokens: 100, completion_tokens: 0, total_tokens: 0, cached_tokens: 0},
+    budget: {context_budget_tokens: 1000, context_window: 800, last_prompt_tokens: 0},
+    steps: [{purpose: 'main', request_duration_ms: 1000, usage: {completion_tokens: 0}}],
+  };
+  const f = fixture(t, {usage});
+  f.state.data.runs = [];
+  f.view.render();
+  assert.equal(f.node('pulse-rounds').textContent, '0');
+  assert.equal(f.node('pulse-steps').textContent, '0');
+  assert.equal(f.node('pulse-tps').textContent, '0.0');
+  assert.equal(f.node('pulse-total-tokens').textContent, '0');
+  assert.equal(f.node('pulse-cache-rate').textContent, '0.0%');
+  assert.equal(f.node('pulse-context').textContent, '~0.0%');
+  for (const malformed of [
+    {totals: {prompt_tokens: 0, cached_tokens: 0}},
+    {totals: {prompt_tokens: 100, cached_tokens: null}},
+    {totals: {prompt_tokens: 100, cached_tokens: 101}},
+    {totals: null},
+  ]) assert.equal(sessionPulseView({usage: malformed}).cacheRate, '—');
+  for (const budget of [
+    {context_budget_tokens: 1000, context_window: null, last_prompt_tokens: 100},
+    {context_budget_tokens: null, context_window: 800, last_prompt_tokens: 100},
+    {context_budget_tokens: 1000, context_window: 800, last_prompt_tokens: 100},
+  ]) {
+    const expected = budget.context_budget_tokens === 1000 && budget.context_window === 800 ? '~12.5%' : '—';
+    assert.equal(sessionPulseView({usage: {budget}}).context, expected);
+  }
+});
+
+test('session pulse hides without a session and degrades partial old-Core data', t => {
+  const missing = fixture(t, {usage: null});
+  assert.equal(missing.node('session-pulse').hidden, false);
+  for (const id of ['pulse-rounds', 'pulse-steps', 'pulse-tps', 'pulse-total-tokens', 'pulse-cache-rate', 'pulse-context']) {
+    assert.equal(missing.node(id).textContent, '—', id);
+  }
+  const none = fixture(t, {session: false, data: false});
+  assert.equal(none.node('session-pulse').hidden, true);
+  const partial = fixture(t, {usage: clone(fullUsage)});
+  partial.state.data.runs = [{steps: 2}, {steps: '3'}];
+  partial.view.render();
+  assert.equal(partial.node('pulse-rounds').textContent, '2');
+  assert.equal(partial.node('pulse-steps').textContent, '—');
+});
+
+test('composer centers quick usage before send while activity keeps run controls and background jobs', () => {
+  const html = readFileSync(new URL('../../static/index.html',import.meta.url),'utf8');
+  const chat = html.slice(html.indexOf('<main id="chat-section"'),html.indexOf('</main>'));
+  const inspector = html.slice(html.indexOf('<aside id="inspector"'), html.indexOf('</aside>', html.indexOf('<aside id="inspector"')));
+  assert.ok(inspector.includes('<details id="activity-details">'), 'activity starts collapsed inside session tools');
+  const activity = inspector.split('<details id="activity-details">')[1].split('</details>')[0];
+  const footer = chat.split('<div class="composer-footer">')[1].split('<p id="composer-blocked-note"')[0];
+  for (const id of ['session-pulse','pulse-rounds','pulse-steps','pulse-tps','pulse-total-tokens','pulse-cache-rate','pulse-context']) {
+    assert.ok(footer.includes('id="'+id+'"'),id+' belongs beside send');
+    assert.ok(!activity.includes('id="'+id+'"'),id+' must not be duplicated in activity');
+    assert.equal(html.split('id="'+id+'"').length-1,1,id+' stays unique');
+  }
+  assert.ok(footer.indexOf('id="session-pulse"')<footer.indexOf('id="send-btn"'));
+  for (const id of ['queue-heading','activity-state','activity-content','jobs-list','jobs-refresh-btn','queue-list','runs-list','stop-boundary-btn','stop-immediate-btn','reset-budget','resume-btn']) {
+    assert.ok(activity.includes('id="'+id+'"'),id);assert.ok(!chat.includes('id="'+id+'"'),id+' must not remain in chat');
+  }
+  assert.ok(footer.includes('id="composer-resume-btn"'));assert.ok(chat.includes('/stop'));
+  const css = readFileSync(new URL('../../static/styles.css',import.meta.url),'utf8');
+  assert.match(css,/\.session-pulse\{display:flex;[^}]*flex-wrap:wrap/);
+  assert.match(css,/\.composer-controls>\.composer-footer\{[^}]*flex:1 1 28rem;min-width:0/);
+  assert.match(css,/\.composer-footer>\.session-pulse\{flex:1 1 0;justify-content:center\}/);
+  assert.doesNotMatch(css,/#activity-details \.session-pulse/);
+  assert.doesNotMatch(css,/#activity-content\{[^}]*height:/,'inspector scrolls as one page');
+});
+
+
+test('usage source distinguishes model following, fallback and optional output capabilities', t => {
+  const usage = clone(fullUsage);
+  usage.budget.context_budget_source = 'model_window';
+  usage.budget.source = 'default_fallback';
+  usage.budget.max_output_tokens = 128000;
+  usage.budget.max_output_source = 'default_fallback';
+  const f = fixture(t, {usage});
+  const text = f.node('usage-source').textContent;
+  assert.match(text, /预算来源：跟随模型/);
+  assert.match(text, /上下文窗口：通用回退（非模型声明）/);
+  assert.match(text, /最大输出 12\.8万（128,000）（通用回退）/);
+  assert.doesNotMatch(text, /model_window|default_fallback/);
+  delete usage.budget.max_output_tokens;
+  delete usage.budget.max_output_source;
+  f.state.data = {usage};
+  f.view.render();
+  assert.doesNotMatch(f.node('usage-source').textContent, /最大输出/);
+});
+
+
+test('configured input cap distinguishes unset, numeric, absent and invalid audit values', t => {
+  const usage = clone(fullUsage);
+  usage.budget.configured_context_budget_tokens = null;
+  const f = fixture(t, {usage});
+  assert.match(f.node('usage-source').textContent, /人工输入上限：未设置/);
+  assert.equal(f.node('usage-budget').textContent, '800');
+  for (const [value, expected] of [[64000, '6.4万（64,000）'], [undefined, '不可用'], [-1, '不可用'], [1.5, '不可用'], ['64000', '不可用']]) {
+    if (value === undefined) delete usage.budget.configured_context_budget_tokens;
+    else usage.budget.configured_context_budget_tokens = value;
+    f.state.data = {usage};
+    f.view.render();
+    assert.ok(f.node('usage-source').textContent.includes('人工输入上限：' + expected));
+    assert.equal(f.node('usage-budget').textContent, '800', 'effective budget must remain unchanged');
+  }
+});
+
+
+test('large usage amounts show compact Chinese units with exact text-only annotations', t => {
+  const usage = clone(fullUsage);
+  usage.totals.total_tokens = 39736008;
+  usage.totals.prompt_tokens = 100000000;
+  usage.last.estimated_input_tokens = 195704.123456;
+  usage.compaction = {mode:'automatic',covered_count:142,before:{tokens:1632684},after:{bytes:914147},l1:64,l2:142,keep:8,summary_requests:10000,summary_asset_ref:'<img src=123456789>'};
+  const f = fixture(t, {usage});
+  assert.equal(f.node('usage-total').textContent, '3973.6万（39,736,008）');
+  assert.equal(f.node('usage-prompt-total').textContent, '1亿（100,000,000）');
+  assert.equal(f.node('usage-estimated-input').textContent, '19.57万（195,704.123456）');
+  assert.equal(f.node('usage-compaction-before').textContent, '163.27万（1,632,684） 词元');
+  assert.equal(f.node('usage-compaction-after').textContent, '91.41万（914,147） 字节');
+  assert.equal(f.node('usage-compaction-covered').textContent, '142 条');
+  assert.equal(f.node('usage-compaction-keep').textContent, '8 条');
+  assert.equal(f.node('usage-compaction-requests').textContent, '摘要请求：1万（10,000） 次');
+  assert.equal(f.node('usage-compaction-summary').textContent, '摘要引用：<img src=123456789>');
+  assert.equal(f.node('usage-compaction-summary').childNodes.length, 0, 'references stay literal');
+  const exact = f.node('usage-total').childNodes.filter(node => node.className === 'usage-exact');
+  assert.equal(exact.length, 1);assert.equal(exact[0].tagName, 'SMALL');
+  assert.equal(exact[0].textContent, '（39,736,008）');
+  assert.equal(f.node('pulse-total-tokens').textContent, '39,736,008', 'composer quick metrics retain their layout');
+  f.view.render();
+  assert.equal(f.node('usage-total').textContent, '3973.6万（39,736,008）', 'rerenders do not accumulate annotations');
+  for (const [value, expected] of [[9999,'9999'],[10000,'1万（10,000）'],[0,'0'],[null,'不可得'],[-1,'不可得'],[Number.MAX_SAFE_INTEGER+1,'不可得']]) {
+    usage.totals.total_tokens=value;f.view.render();assert.equal(f.node('usage-total').textContent,expected);
+  }
+  for (const value of [1e-7,1e21,Number.MAX_VALUE]) {
+    usage.last.estimated_input_tokens=value;f.view.render();
+    assert.equal(f.node('usage-estimated-input').textContent,String(value),'never partially rewrite scientific notation');
+  }
+});
+
+test('large usage counts and cumulative budgets preserve all exact values and currency precision', t => {
+  const usage = clone(fullUsage);
+  usage.requests=12000;usage.missing_usage=10001;
+  usage.budget.configured_context_budget_tokens=1000000;
+  usage.cumulative={requests:12000,max_requests:20000,pending_requests:2,reported_tokens:39736008,estimated_tokens:12000,charged_tokens:39748008,max_tokens:100000000,unknown_usage_requests:1,cost_status:'estimated',cost_estimates:[{currency:'USD',total:12345.123456}]};
+  const f=fixture(t,{usage});
+  assert.equal(f.node('usage-requests').textContent,'模型响应：1.2万（12,000）');
+  assert.equal(f.node('usage-missing').textContent,'缺少可用用量数据 的响应：1万（10,001）');
+  assert.equal(f.node('usage-summary-badge').textContent,'1.2万（12,000） 次');
+  assert.ok(f.node('usage-source').textContent.includes('人工输入上限：100万（1,000,000）'));
+  assert.ok(f.node('usage-cumulative-counts').textContent.includes('1.2万（12,000） / 2万（20,000）'));
+  for(const exact of ['39,736,008','12,000','39,748,008','100,000,000'])assert.ok(f.node('usage-cumulative-tokens').textContent.includes('（'+exact+'）'));
+  assert.equal(f.node('usage-cumulative-cost').textContent,'估算费用：USD 12345.123456（按请求时单价，非账单）');
+});
+
+test('cache rate uses paired reported counts, not independent totals', () => {
+  const totals = {prompt_tokens: 500, cached_tokens: 75,
+    cache_rate_tokens: {prompt_tokens: 100, cached_tokens: 25}};
+  assert.equal(sessionPulseView({usage: {totals}}).cacheRate, '25.0%');
+  assert.equal(sessionPulseView({usage: {totals: {...totals, cache_rate_tokens: null}}}).cacheRate, '—');
+});

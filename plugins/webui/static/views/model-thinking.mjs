@@ -1,0 +1,258 @@
+// Graphical editor for the existing model catalog. The server supplies the
+// protocol vocabulary; the editor never infers a model's supported levels.
+const ELIGIBLE = /^[A-Za-z0-9_.-]{1,128}$/;
+const LABELS = {chat_effort:'Chat Completions 推理强度', responses_effort:'Responses 推理强度', anthropic_thinking:'Anthropic 思考模式', deepseek:'DeepSeek 思考开关与推理强度'};
+const MODE_LABELS = {adaptive:'自适应', enabled:'手动词元预算'};
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const tokens = value => Array.isArray(value) && value.length <= 32 && value.every(id => typeof id === 'string' && ELIGIBLE.test(id))
+  && new Set(value).size === value.length;
+
+export function adapterThinkingPolicy(matrix, profile) {
+  if (matrix?.version !== 1 || matrix.scope !== 'adapter_implementation' || !Array.isArray(matrix.profiles)) return null;
+  const rows = matrix.profiles.filter(row => row?.profile === profile);
+  if (rows.length !== 1) return null;
+  const {thinking} = rows[0];
+  if (!object(thinking) || !tokens(thinking.efforts)) return null;
+  if (thinking.mode === 'unsupported') return {mode:'unsupported'};
+  if (!Object.hasOwn(LABELS, thinking.mode)) return null;
+  const mapping = thinking.mapping;
+  // Older adapters described effort IDs but did not say which mappings are implicit.
+  if (thinking.mode === 'deepseek' && !object(mapping)) return null;
+  const implicit = mapping?.implicit_efforts ?? [], modes = mapping?.modes ?? [];
+  if (!tokens(implicit) || implicit.some(value => !thinking.efforts.includes(value)) || !tokens(modes)) return null;
+  if (thinking.mode === 'anthropic_thinking' && (!modes.length || modes.some(mode => !Object.hasOwn(MODE_LABELS, mode))
+    || !Number.isSafeInteger(mapping?.budget_min_tokens) || mapping.budget_min_tokens <= 0)) return null;
+  return {mode:thinking.mode, efforts:[...thinking.efforts], implicit:[...implicit], modes:[...modes], budgetMin:mapping?.budget_min_tokens};
+}
+
+export function usableThinkingLevel(policy, id, mapping, maxOutput) {
+  const effort = mapping?.reasoning_effort;
+  const thinking = mapping?.thinking;
+  const native = mapping?.anthropic_thinking;
+  const validEffort = effort != null && policy.efforts.includes(effort);
+  switch (policy.mode) {
+  case 'chat_effort':
+  case 'responses_effort': return thinking == null && native == null
+    && (mapping == null ? policy.implicit.includes(id) : validEffort);
+  case 'anthropic_thinking': return thinking == null && policy.modes.includes(native?.type) && (effort == null || validEffort)
+    && (native.type !== 'enabled' || (Number.isSafeInteger(native.budget_tokens) && native.budget_tokens >= policy.budgetMin && native.budget_tokens < maxOutput));
+  case 'deepseek': return native == null && (effort == null || validEffort)
+    && (mapping != null || policy.implicit.includes(id));
+  default: return false;
+  }
+}
+
+function thinkingHint(policy) {
+  if (policy.mode !== 'chat_effort' && policy.mode !== 'responses_effort') {
+    return '仅添加端点和模型实际支持的选项。保存后，会话只能选择 Core 验证通过的挡位。';
+  }
+  const mapping = policy.implicit.length
+    ? '这些挡位可默认同名映射：' + policy.implicit.join('、') + '；其余挡位须明确选择推理强度。'
+    : '当前 Core 未声明同名默认映射；请为每个挡位明确选择推理强度。';
+  if (policy.mode === 'chat_effort') return mapping + '未指定默认挡位时，使用端点自己的默认行为。';
+  return mapping + (policy.implicit.includes('none')
+    ? '未指定默认挡位或使用协议默认 none 时，已声明思考的模型使用文本模式。'
+    : '未指定默认挡位时，已声明思考的模型使用文本模式。');
+}
+
+export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit, update, maxLevels, maxOutput}) {
+  function el(tag, className, text) {
+    const node = doc.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  const section = el('section', 'settings-thinking-mapping');
+  section.id = prefix;
+  section.append(el('h5', '', policy && Object.hasOwn(LABELS, policy.mode) ? LABELS[policy.mode] : '思考与推理'));
+  const status = el('p','hint'); status.id = prefix+'-status'; status.setAttribute('role','status');
+  if (!policy || policy.mode === 'unsupported') {
+    section.append(el('p','hint', policy ? '所选协议不提供可配置的思考或推理挡位。' : '当前 Core 未提供该协议的可视配置数据；原有设置不变。'));
+    if (policy && (initial.enabled || initial.levels.length || Object.keys(initial.map).length || initial.defaultLevel)) {
+      section.append(button(prefix+'-clear', '移除此模型旧的思考设置', () => {
+        update({enabled:false,levels:[],map:{},defaultLevel:''});
+        status.textContent = '已清除草稿中的思考设置，保存后生效。';
+      }));
+      section.append(status);
+    }
+    return section;
+  }
+
+  // Map avoids inherited keys and preserves display order of logical IDs.
+  let enabled = initial.enabled, levels = [...initial.levels], defaultLevel = initial.defaultLevel;
+  const mappings = new Map(Object.entries(initial.map));
+  const pendingBudgets = new Map();
+  const rows = el('div'); rows.id = prefix+'-rows';
+  const checkbox = el('input','settings-toggle-input'); checkbox.type = 'checkbox'; checkbox.setAttribute('role','switch'); checkbox.id = prefix+'-thinking'; checkbox.checked = enabled;
+  const enableLabel = el('label','check'); enableLabel.setAttribute('for',checkbox.id);
+  enableLabel.append(checkbox, doc.createTextNode('声明模型支持配置思考挡位'));
+  const pane = el('div');
+  const addGrid = el('div','settings-thinking-controls');
+  const preset = el('select'); preset.id = prefix+'-preset';
+  const alias = el('input'); alias.id = prefix+'-alias'; alias.placeholder = '例如 high 或 careful'; alias.maxLength = 128;
+  const defaultSelect = el('select'); defaultSelect.id = prefix+'-default_thinking_level';
+  const choices = policy.mode === 'anthropic_thinking' ? policy.modes : policy.efforts;
+  const addPreset = button(prefix+'-add-preset', '添加选中的协议选项', () => {
+    if (!choices.includes(preset.value)) return;
+    const id = preset.value;
+    add(id, policy.mode === 'anthropic_thinking'
+      ? (id === 'adaptive' ? {anthropic_thinking:{type:id}} : null)
+      : sameNameMapping(id), policy.mode === 'anthropic_thinking' && id === 'enabled');
+  });
+  preset.onchange = () => { addPreset.disabled = !choices.includes(preset.value) || levels.length >= maxLevels; };
+  const addAlias = button(prefix+'-add-alias', '添加自定义名称', () => {
+    const id = alias.value.trim();
+    const mapping = policy.mode === 'anthropic_thinking' ? null : sameNameMapping(id);
+    if (add(id,mapping)) alias.value = '';
+  });
+  addGrid.append(field('添加协议支持的挡位', preset, addPreset),field('自定义挡位名',alias,addAlias));
+  pane.append(addGrid,rows,field('模型默认挡位',defaultSelect),status);
+  section.append(enableLabel,el('p','hint',thinkingHint(policy)),pane);
+  checkbox.onchange = event => {
+    if (!canEdit()) { checkbox.checked = enabled; return; }
+    enabled = !!event.target.checked;
+    if (!enabled) { levels = []; mappings.clear(); pendingBudgets.clear(); defaultLevel = ''; }
+    publish(); render();
+  };
+  defaultSelect.onchange = event => {
+    const value = event.target.value;
+    if (canEdit() && (value === '' || usable().includes(value))) { defaultLevel = value; publish(); }
+    sync();
+  };
+
+  function button(id, label, handler) {
+    const node = el('button','',label); node.type = 'button'; node.id = id;
+    node.onclick = () => { if (canEdit()) handler(); };
+    return node;
+  }
+  function field(label,input,action) {
+    const wrap = el('div','settings-field'); const name = el('label','',label);
+    name.setAttribute('for',input.id); wrap.append(name,input); if (action) wrap.append(action);
+    return wrap;
+  }
+  function options(input, values, label = value=>value) {
+    input.replaceChildren(...values.map(value => {const node = el('option','',label(value));node.value=value;return node;}));
+  }
+  function usable() {return levels.filter(id => usableThinkingLevel(policy,id,mappings.get(id),maxOutput()));}
+  function publish() {
+    update({enabled, levels:[...levels], map:Object.fromEntries(mappings), defaultLevel});
+  }
+  function sameNameMapping(id) {
+    // Do not store a copy of a Core-defined mapping in the catalog.
+    return policy.efforts.includes(id) && !policy.implicit.includes(id) ? {reasoning_effort:id} : null;
+  }
+  function add(id,mapping,manualBudget = false) {
+    if (!enabled || !ELIGIBLE.test(id) || levels.includes(id) || levels.length >= maxLevels) {
+      status.textContent = '挡位名为空、重复、超出数量上限，或含字母、数字、点、下划线、连字符以外的字符。';
+      return false;
+    }
+    levels.push(id); if (mapping) mappings.set(id,mapping);
+    if (manualBudget) pendingBudgets.set(id,'');
+    publish(); render();
+    if (manualBudget) doc.getElementById(prefix+'-budget-'+id)?.focus();
+    return true;
+  }
+  function writeMapping(id,mapping) {
+    mappings.set(id,mapping); publish(); sync();
+  }
+  function selectFor(id, suffix, values, current, label, empty = '未指定') {
+    const input = el('select'); input.id = prefix+'-'+suffix+'-'+id;
+    const existing = typeof current === 'string' && current ? current : '';
+    options(input,['',...values,...(existing&&!values.includes(existing)?[existing]:[])],
+      value => !value ? empty : values.includes(value) ? label(value) : '原值不适用：'+value);
+    input.value = existing; return input;
+  }
+  function render() {
+    rows.replaceChildren(...levels.map((id,index) => {
+      const row = el('fieldset');
+      const controls = el('div','settings-thinking-controls');
+      const actions = el('div','settings-thinking-actions');
+      const existing = mappings.get(id);
+      const implicit = !mappings.has(id) && policy.implicit.includes(id);
+      const effort = selectFor(id,'effort',policy.efforts,existing?.reasoning_effort,value=>value,
+        implicit ? id+'（协议默认）' : '未指定');
+      const remove = button(prefix+'-remove-'+id,'移除',()=>{
+        const neighbor = levels[index+1] ?? levels[index-1];
+        levels = levels.filter(value=>value!==id); mappings.delete(id); pendingBudgets.delete(id);
+        if (defaultLevel===id) defaultLevel=''; publish(); render();
+        (neighbor ? doc.getElementById(prefix+'-effort-'+neighbor) ?? alias : alias).focus();
+      });
+      remove.setAttribute('aria-label','移除挡位 '+id);
+      if (policy.mode === 'anthropic_thinking') {
+        const mode = selectFor(id,'mode',policy.modes,pendingBudgets.has(id) ? 'enabled' : existing?.anthropic_thinking?.type,value=>MODE_LABELS[value]);
+        const budget = el('input'); budget.id = prefix+'-budget-'+id; budget.type='number'; budget.min=String(policy.budgetMin);
+        budget.value = String(pendingBudgets.get(id) ?? existing?.anthropic_thinking?.budget_tokens ?? '');
+        budget.placeholder = '至少 '+policy.budgetMin;
+        const budgetField = field('思考词元预算（须小于输出预算）',budget);
+        budgetField.hidden = mode.value !== 'enabled';
+        const edit = () => {
+          if (!canEdit()) return;
+          budgetField.hidden = mode.value !== 'enabled';
+          const mapping = effort.value ? {reasoning_effort:effort.value} : {};
+          pendingBudgets.delete(id);
+          if (mode.value === 'enabled') {
+            const tokens = Number(budget.value);
+            if (Number.isSafeInteger(tokens) && tokens >= policy.budgetMin) {
+              mapping.anthropic_thinking = {type:'enabled',budget_tokens:tokens};
+            } else pendingBudgets.set(id,budget.value);
+          } else if (mode.value === 'adaptive' && policy.modes.includes(mode.value)) {
+            mapping.anthropic_thinking = {type:'adaptive'};
+          }
+          writeMapping(id,mapping);
+        };
+        mode.onchange = effort.onchange = budget.oninput = edit;
+        controls.append(field('思考模式',mode),field('推理强度（可选）',effort),budgetField);
+      } else if (policy.mode === 'deepseek') {
+        const mode = selectFor(id,'mode',['on','off'],typeof existing?.thinking==='boolean'?(existing.thinking?'on':'off'):'',value=>value==='on'?'显式开启':'显式关闭');
+        const edit = () => {
+          if (!canEdit()) return;
+          const mapping = effort.value ? {reasoning_effort:effort.value} : {};
+          if (mode.value) mapping.thinking = mode.value === 'on';
+          if (!Object.keys(mapping).length) {
+            mappings.delete(id); publish(); sync();
+          } else writeMapping(id,mapping);
+          effort.childNodes[0].textContent = !mappings.has(id) && policy.implicit.includes(id) ? id+'（协议默认）' : '未指定';
+        };
+        mode.onchange = effort.onchange = edit;
+        controls.append(field('思考开关',mode),field('推理强度',effort));
+      } else {
+        effort.onchange = () => {
+          if (!canEdit()) return;
+          if (effort.value) writeMapping(id,{reasoning_effort:effort.value});
+          else { mappings.delete(id); publish(); sync(); }
+          effort.childNodes[0].textContent = policy.implicit.includes(id) ? id+'（协议默认）' : '未指定';
+        };
+        controls.append(field('推理强度',effort));
+      }
+      if (existing && !usableThinkingLevel(policy,id,existing,maxOutput())) {
+        actions.append(button(prefix+'-repair-'+id,'按当前字段修正',()=>{
+          // Existing values for another protocol are shown as invalid, not silently discarded.
+          if (canEdit()) effort.onchange(); render();
+        }));
+      }
+      actions.append(remove);
+      row.append(el('legend','',id),controls,actions);
+      return row;
+    }));
+    sync();
+  }
+  function sync() {
+    pane.hidden = !enabled;
+    const available = usable(), missing = levels.filter(id=>!available.includes(id));
+    const addable = choices.filter(value=>!levels.includes(value));
+    const selected = preset.value;
+    options(preset,['',...addable],value=>value?(MODE_LABELS[value]??value):'请选择');
+    preset.value = addable.includes(selected)?selected:'';
+    addPreset.disabled=!addable.includes(preset.value)||levels.length>=maxLevels;
+    addAlias.disabled=levels.length>=maxLevels;
+    const invalidDefault = defaultLevel && !available.includes(defaultLevel);
+    options(defaultSelect,['',...available,...(invalidDefault?[defaultLevel]:[])],
+      value=>value===invalidDefault&&value?'原默认尚未配置：'+value:value||'不设置默认挡位');
+    if (invalidDefault) defaultSelect.childNodes[defaultSelect.childNodes.length-1].disabled=true;
+    defaultSelect.value=defaultLevel;
+    status.textContent = '已配为会话挡位：'+(available.join('、')||'无')
+      +(missing.length?'。待补配置：'+missing.join('、'):'')+'。';
+  }
+  render();
+  return section;
+}

@@ -1,0 +1,626 @@
+//! Durable member message delivery: wake candidate, run binding, injection receipt,
+//! and the storage half of a leader wait.
+//!
+//! A delivery row is created for an already persisted leader/operator message
+//! addressed to a worker. `run_id = NULL` means the message is still queued for a
+//! future wake. A bound run without `injected_at` is an admitted delivery that has
+//! not entered a model request yet; `injected_at` is the only proof of consumption.
+//! Team and member identity are always re-derived from `team_messages` and
+//! `team_members`, so this table can never disagree about which team owns a row.
+use super::*;
+use rusqlite::Transaction;
+
+/// A wait result never forwards the whole stored body to a tool response.
+const MAX_WAIT_EXCERPT_BYTES: usize = 4096;
+
+fn delivery_state_conflict(operation: &'static str) -> RpcError {
+    RpcError::new(CONFLICT, "member delivery state changed before the write")
+        .with_data(json!({"code":"team_member_delivery_conflict","operation":operation}))
+}
+
+fn wait_status(stored: &str, completion: Option<&str>) -> String {
+    if stored == "running" {
+        "running".to_owned()
+    } else if let Some(completion) = completion {
+        completion.to_owned()
+    } else {
+        stored.to_owned()
+    }
+}
+
+fn bounded_wait_excerpt(text: &str) -> String {
+    if text.len() <= MAX_WAIT_EXCERPT_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_WAIT_EXCERPT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+impl Storage {
+    /// Pick one queued leader/operator delivery that an active worker can start.
+    ///
+    /// Only an unbound delivery is a wake candidate. A worker with a running run
+    /// or an active dispatch is busy; `excluded` lets the runtime skip members
+    /// whose model cannot be resolved without weakening any storage predicate.
+    /// Session controls are part of this read: while a user stop, exhausted
+    /// budget, or unknown effect is pending, no delivery may start a run.
+    pub fn pending_member_delivery(
+        &self,
+        session: Uuid,
+        excluded: &BTreeSet<Uuid>,
+    ) -> std::result::Result<Option<(TeamMember, Uuid)>, RpcError> {
+        self.check_healthy()?;
+        self.require_active(session)?;
+        let controls = self.controls(session)?;
+        if controls.user_stopped || controls.budget_exhausted || controls.needs_review {
+            return Ok(None);
+        }
+        let Some(team) = self.team(session)? else {
+            return Ok(None);
+        };
+        let mut sql = String::from(
+            "SELECT member.id,member.team_id,member.name,member.role,member.model_selection_json,
+                    member.status,member.context,member.revision,member.created_at,member.updated_at,
+                    delivery.message_id
+             FROM team_member_deliveries delivery
+             JOIN team_messages message ON message.id=delivery.message_id
+             JOIN team_members member ON member.id=message.member_id AND member.team_id=message.team_id
+             JOIN teams team ON team.id=message.team_id
+             WHERE team.id=?
+               AND delivery.run_id IS NULL AND delivery.injected_at IS NULL
+               AND message.member_id IS NOT NULL
+               AND message.recipient_member_id=message.member_id
+               AND message.role='user' AND message.status='delivered'
+               AND member.role='member' AND member.status IN ('active','stopped')
+               AND NOT EXISTS (
+                   SELECT 1 FROM team_member_runs run
+                   WHERE run.team_id=message.team_id AND run.member_id=member.id
+                     AND run.status='running'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM team_task_dispatches dispatch
+                   WHERE dispatch.team_id=message.team_id AND dispatch.member_id=member.id
+                     AND dispatch.status IN ('dispatched','running')
+               )",
+        );
+        let mut args = vec![team.id.to_string()];
+        if !excluded.is_empty() {
+            let mut placeholders = String::new();
+            for (index, member_id) in excluded.iter().enumerate() {
+                if index > 0 {
+                    placeholders.push(',');
+                }
+                placeholders.push('?');
+                args.push(member_id.to_string());
+            }
+            sql.push_str(&format!(" AND member.id NOT IN ({placeholders})"));
+        }
+        sql.push_str(" ORDER BY message.created_at, message.rowid LIMIT 1");
+        self.db
+            .query_row(
+                &sql,
+                rusqlite::params_from_iter(args.iter().map(String::as_str)),
+                |row| -> rusqlite::Result<(TeamMember, Uuid)> {
+                    Ok((member_row(row)?, uuid_column(row, 10)?))
+                },
+            )
+            .optional()
+            .map_err(storage_error)
+    }
+
+    /// Sessions whose active team has a queued delivery that could start a run.
+    /// Cold activation rechecks every control condition before it calls into the
+    /// runtime; this list is only a durable recovery hint.
+    pub fn pending_member_delivery_sessions(&self) -> std::result::Result<Vec<Uuid>, RpcError> {
+        self.check_healthy()?;
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT DISTINCT team.root_session_id
+                 FROM team_member_deliveries delivery
+                 JOIN team_messages message ON message.id=delivery.message_id
+                 JOIN teams team ON team.id=message.team_id
+                 JOIN sessions session ON session.id=team.root_session_id
+                 JOIN session_metadata meta ON meta.session_id=session.id AND meta.lifecycle='active'
+                 JOIN team_members member ON member.id=message.member_id
+                                          AND member.team_id=message.team_id
+                 WHERE session.workspace_id=?
+                   AND delivery.run_id IS NULL AND delivery.injected_at IS NULL
+                   AND message.member_id IS NOT NULL
+                   AND message.recipient_member_id=message.member_id
+                   AND message.role='user' AND message.status='delivered'
+                   AND member.role='member' AND member.status IN ('active','stopped')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM team_member_runs run
+                       WHERE run.team_id=message.team_id AND run.member_id=member.id
+                         AND run.status='running'
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM team_task_dispatches dispatch
+                       WHERE dispatch.team_id=message.team_id AND dispatch.member_id=member.id
+                         AND dispatch.status IN ('dispatched','running')
+                   )
+                 ORDER BY team.root_session_id",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map([self.workspace_id.to_string()], |row| uuid_column(row, 0))
+            .map_err(storage_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)
+    }
+
+    /// Deliveries that may enter this exact run's next request, in insertion
+    /// order. Unbound rows are newly arrived messages; rows already bound to
+    /// another run must never leak into this run.
+    pub fn member_step_deliveries(
+        &self,
+        session: Uuid,
+        member_id: Uuid,
+        run_id: Uuid,
+    ) -> std::result::Result<Vec<TeamMessage>, RpcError> {
+        self.check_healthy()?;
+        self.get_session(session)?;
+        let Some(team) = self.team(session)? else {
+            return Ok(Vec::new());
+        };
+        let run_exists: i64 = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM team_member_runs
+                 WHERE id=?1 AND team_id=?2 AND member_id=?3)",
+                params![
+                    run_id.to_string(),
+                    team.id.to_string(),
+                    member_id.to_string()
+                ],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        if run_exists == 0 {
+            return Err(RpcError::new(NOT_FOUND, "team member run not found"));
+        }
+        let limit = i64::try_from(MAX_INBOX_MESSAGES_PER_STEP).unwrap_or(i64::MAX);
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT message.id,message.team_id,message.member_id,message.sender_member_id,
+                        message.recipient_member_id,message.role,message.content,message.status,
+                        message.created_at
+                 FROM team_member_deliveries delivery
+                 JOIN team_messages message ON message.id=delivery.message_id
+                 WHERE message.team_id=?1 AND message.member_id=?2
+                   AND message.recipient_member_id=message.member_id
+                   AND (delivery.run_id IS NULL OR delivery.run_id=?3)
+                   AND delivery.injected_at IS NULL
+                   AND message.role='user' AND message.status='delivered'
+                 ORDER BY (delivery.run_id=?3) DESC,message.rowid LIMIT ?4",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    team.id.to_string(),
+                    member_id.to_string(),
+                    run_id.to_string(),
+                    limit
+                ],
+                message_row,
+            )
+            .map_err(storage_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)
+    }
+
+    /// Queue one already persisted leader/operator message for a worker wake.
+    /// A stopped member can receive a fresh message; reactivation is deferred
+    /// until that message is bound to an admitted run.
+    pub(crate) fn queue_member_delivery(
+        tx: &Transaction<'_>,
+        message_id: Uuid,
+    ) -> rusqlite::Result<()> {
+        tx.execute(
+            "INSERT OR IGNORE INTO team_member_deliveries(message_id)
+             SELECT message.id
+             FROM team_messages message
+             JOIN team_members member ON member.id=message.member_id
+                                      AND member.team_id=message.team_id
+             WHERE message.id=?1
+               AND message.member_id IS NOT NULL
+               AND message.recipient_member_id=message.member_id
+               AND message.role='user' AND message.status='delivered'
+               AND member.role='member' AND member.status IN ('active','stopped')",
+            [message_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Bind one queued delivery to an admitted run. The single UPDATE both
+    /// revalidates the message/run/team/member identities and changes exactly
+    /// one unbound row; a changed count other than one is a stale conflict.
+    pub(crate) fn bind_member_delivery(
+        tx: &Transaction<'_>,
+        team_id: Uuid,
+        member_id: Uuid,
+        message_id: Uuid,
+        run_id: Uuid,
+    ) -> std::result::Result<(), RpcError> {
+        if [team_id, member_id, message_id, run_id]
+            .into_iter()
+            .any(|id| id.is_nil())
+        {
+            return Err(RpcError::invalid_params(
+                "member delivery identifiers must be non-nil",
+            ));
+        }
+        let changed = tx
+            .execute(
+                "UPDATE team_member_deliveries SET run_id=?1
+                 WHERE message_id=?2 AND run_id IS NULL AND injected_at IS NULL
+                   AND EXISTS(
+                       SELECT 1
+                       FROM team_messages message
+                       JOIN team_members member ON member.id=message.member_id
+                                                AND member.team_id=message.team_id
+                       JOIN team_member_runs run ON run.id=?1 AND run.team_id=?3
+                                                AND run.member_id=?4 AND run.status='running'
+                       WHERE message.id=?2 AND message.team_id=?3 AND message.member_id=?4
+                         AND message.recipient_member_id=message.member_id
+                         AND message.role='user' AND message.status='delivered'
+                         AND member.role='member' AND member.status='active'
+                   )",
+                params![
+                    run_id.to_string(),
+                    message_id.to_string(),
+                    team_id.to_string(),
+                    member_id.to_string()
+                ],
+            )
+            .map_err(storage_error)?;
+        if changed != 1 {
+            return Err(delivery_state_conflict("bind"));
+        }
+        Ok(())
+    }
+
+    /// Bind and record deliveries that entered one prepared request. Every id
+    /// must be unbound or owned by this run and not yet injected; the per-row changed
+    /// count is the atomic ordering proof and duplicates are rejected up front.
+    pub(crate) fn record_member_deliveries(
+        tx: &Transaction<'_>,
+        team_id: Uuid,
+        member_id: Uuid,
+        run_id: Uuid,
+        ids: &[Uuid],
+        injected_at: &str,
+    ) -> std::result::Result<(), RpcError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if [team_id, member_id, run_id]
+            .into_iter()
+            .any(|id| id.is_nil())
+        {
+            return Err(RpcError::invalid_params(
+                "member delivery identifiers must be non-nil",
+            ));
+        }
+        if ids.len() > MAX_INBOX_MESSAGES_PER_STEP {
+            return Err(RpcError::invalid_params(
+                "too many member deliveries for one step",
+            ));
+        }
+        if injected_at.len() > 64 || chrono::DateTime::parse_from_rfc3339(injected_at).is_err() {
+            return Err(RpcError::invalid_params(
+                "injected_at must be an RFC 3339 timestamp",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for id in ids {
+            if id.is_nil() || !seen.insert(*id) {
+                return Err(RpcError::invalid_params(
+                    "member delivery ids must be unique and non-nil",
+                ));
+            }
+        }
+        for id in ids {
+            let changed = tx
+                .execute(
+                    "UPDATE team_member_deliveries SET injected_at=?1,run_id=?3
+                     WHERE message_id=?2 AND (run_id IS NULL OR run_id=?3) AND injected_at IS NULL
+                       AND EXISTS(
+                           SELECT 1
+                           FROM team_messages message
+                           JOIN team_members member ON member.id=message.member_id
+                                                    AND member.team_id=message.team_id
+                           WHERE message.id=?2 AND message.team_id=?4 AND message.member_id=?5
+                             AND message.recipient_member_id=message.member_id
+                             AND message.role='user' AND message.status='delivered'
+                             AND member.role='member' AND member.status='active'
+                       )
+                       AND EXISTS(
+                           SELECT 1 FROM team_member_runs run
+                           WHERE run.id=?3 AND run.team_id=?4 AND run.member_id=?5
+                       )",
+                    params![
+                        injected_at,
+                        id.to_string(),
+                        run_id.to_string(),
+                        team_id.to_string(),
+                        member_id.to_string()
+                    ],
+                )
+                .map_err(storage_error)?;
+            if changed != 1 {
+                return Err(delivery_state_conflict("record"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Storage half of a leader wait. The target is resolved inside this
+    /// session's own team; an id owned by another team is reported as not found
+    /// so the caller cannot infer cross-team state. Stored status is running
+    /// until a terminal completion exists; a queued message has no bound run.
+    pub fn member_wait_result(
+        &self,
+        session: Uuid,
+        target: MemberWaitTarget,
+    ) -> std::result::Result<Value, RpcError> {
+        self.check_healthy()?;
+        self.get_session(session)?;
+        let Some(team) = self.team(session)? else {
+            return Err(RpcError::new(
+                NOT_FOUND,
+                "team is not created for this session",
+            ));
+        };
+        match target {
+            MemberWaitTarget::Run(run_id) => {
+                if run_id.is_nil() {
+                    return Err(RpcError::invalid_params("member run id must not be nil"));
+                }
+                let row = self
+                    .db
+                    .query_row(
+                        "SELECT run.id,run.member_id,run.status,run.output,run.error_code,
+                                completion.status,
+                                (SELECT MAX(delivery.injected_at)
+                                 FROM team_member_deliveries delivery
+                                 WHERE delivery.run_id=run.id)
+                         FROM team_member_runs run
+                         JOIN team_members member ON member.id=run.member_id
+                                                  AND member.team_id=run.team_id
+                         LEFT JOIN team_completions completion
+                                ON completion.member_id=run.member_id
+                               AND completion.run_id=run.id
+                         WHERE run.id=?1 AND run.team_id=?2 AND member.role='member'",
+                        params![run_id.to_string(), team.id.to_string()],
+                        |row| {
+                            Ok((
+                                uuid_column(row, 0)?,
+                                uuid_column(row, 1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, Option<String>>(3)?,
+                                row.get::<_, Option<String>>(4)?,
+                                row.get::<_, Option<String>>(5)?,
+                                row.get::<_, Option<String>>(6)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(storage_error)?;
+                let Some((run_id, member_id, stored, output, error_code, completion, injected_at)) =
+                    row
+                else {
+                    return Err(RpcError::new(NOT_FOUND, "team member run not found"));
+                };
+                let status = wait_status(&stored, completion.as_deref());
+                let text = if status == "completed" {
+                    output.as_deref().map(bounded_wait_excerpt)
+                } else {
+                    None
+                };
+                Ok(json!({
+                    "status":status,
+                    "run_id":run_id,
+                    "message_id":Value::Null,
+                    "member_id":member_id,
+                    "injected_at":injected_at,
+                    "untrusted_text":text,
+                    "error_code":error_code,
+                }))
+            }
+            MemberWaitTarget::Message(message_id) => {
+                if message_id.is_nil() {
+                    return Err(RpcError::invalid_params("team message id must not be nil"));
+                }
+                let row = self
+                    .db
+                    .query_row(
+                        "SELECT message.id,message.member_id,message.status,delivery.run_id,
+                                delivery.injected_at,run.status,completion.status,run.error_code,run.output
+                         FROM team_messages message
+                         JOIN team_members member ON member.id=message.member_id
+                                                  AND member.team_id=message.team_id
+                         JOIN team_member_deliveries delivery ON delivery.message_id=message.id
+                         LEFT JOIN team_member_runs run
+                                ON run.id=delivery.run_id AND run.team_id=message.team_id
+                         LEFT JOIN team_completions completion
+                                ON completion.member_id=run.member_id
+                               AND completion.run_id=run.id
+                         WHERE message.id=?1 AND message.team_id=?2
+                           AND message.member_id IS NOT NULL
+                           AND message.recipient_member_id=message.member_id
+                           AND message.role='user'
+                           AND member.role='member'",
+                        params![message_id.to_string(), team.id.to_string()],
+                        |row| {
+                            Ok((
+                                uuid_column(row, 0)?,
+                                uuid_column(row, 1)?,
+                                row.get::<_, String>(2)?,
+                                optional_uuid_column(row, 3)?,
+                                row.get::<_, Option<String>>(4)?,
+                                row.get::<_, Option<String>>(5)?,
+                                row.get::<_, Option<String>>(6)?,
+                                row.get::<_, Option<String>>(7)?,
+                                row.get::<_, Option<String>>(8)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(storage_error)?;
+                let Some((
+                    message_id,
+                    member_id,
+                    message_status,
+                    run_id,
+                    injected_at,
+                    run_status,
+                    completion,
+                    error_code,
+                    output,
+                )) = row
+                else {
+                    return Err(RpcError::new(NOT_FOUND, "team member message not found"));
+                };
+                let status = match (run_id, run_status.as_deref()) {
+                    (None, _) if message_status == "failed" => "stopped".to_owned(),
+                    (None, _) => "queued".to_owned(),
+                    (Some(_), None) => {
+                        return Err(RpcError::new(
+                            STORAGE_ERROR,
+                            "member delivery run is unavailable",
+                        )
+                        .with_data(json!({"code":"team_member_delivery_run_missing"})));
+                    }
+                    (Some(_), Some("running")) => "running".to_owned(),
+                    (Some(_), Some(stored)) => completion.unwrap_or_else(|| stored.to_owned()),
+                };
+                Ok(json!({
+                    "status":status,
+                    "run_id":run_id,
+                    "message_id":message_id,
+                    "member_id":member_id,
+                    "injected_at":injected_at,
+                    "untrusted_text":if status == "completed" { output.as_deref().map(bounded_wait_excerpt) } else { None },
+                    "error_code":error_code.or_else(|| (message_status == "failed").then(|| "member_stopped".into())),
+                }))
+            }
+        }
+    }
+
+    /// Called only in a fresh member-to-leader send transaction. A replay or
+    /// a completion notice must not acquire authority to override a later Stop.
+    pub(super) fn record_stopped_team_leader_wake(
+        tx: &Transaction<'_>,
+        session: Uuid,
+        message: Uuid,
+    ) -> std::result::Result<(), RpcError> {
+        tx.execute(
+            "INSERT INTO team_leader_message_wakes(message_id,stop_revision)
+             SELECT ?2,revision FROM session_controls WHERE session_id=?1
+               AND revision>0 AND user_stopped=1 AND budget_exhausted=0 AND needs_review=0",
+            params![session.to_string(), message.to_string()],
+        )
+        .map_err(storage_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn stopped_team_leader_wake(
+        &self,
+        session: Uuid,
+        stop_revision: u64,
+    ) -> std::result::Result<Option<Uuid>, RpcError> {
+        self.get_session(session)?;
+        self.db.query_row(
+            "SELECT w.message_id FROM team_leader_message_wakes w
+             JOIN team_messages m ON m.id=w.message_id
+             JOIN teams t ON t.id=m.team_id AND t.leader_member_id=m.recipient_member_id
+             JOIN team_members sender ON sender.team_id=t.id AND sender.id=m.sender_member_id AND sender.role='member'
+             JOIN inputs i ON i.id=m.id AND i.operation_id=m.id AND i.session_id=t.root_session_id
+             JOIN session_metadata meta ON meta.session_id=i.session_id AND meta.lifecycle='active'
+             JOIN session_controls c ON c.session_id=i.session_id AND c.revision=w.stop_revision
+             WHERE i.session_id=?1 AND w.stop_revision=?2
+               AND i.origin='team_message' AND i.consumed_by IS NULL
+               AND m.role='assistant' AND m.status='delivered'
+               AND c.user_stopped=1 AND c.budget_exhausted=0 AND c.needs_review=0
+             ORDER BY i.rowid LIMIT 1",
+            params![session.to_string(), i64::try_from(stop_revision).unwrap_or(0)],
+            |row| uuid_column(row, 0),
+        ).optional().map_err(storage_error)
+    }
+
+    pub(crate) fn stopped_team_leader_wake_sessions(
+        &self,
+    ) -> std::result::Result<Vec<Uuid>, RpcError> {
+        let mut stmt = self.db.prepare(
+            "SELECT DISTINCT i.session_id FROM team_leader_message_wakes w
+             JOIN inputs i ON i.id=w.message_id AND i.origin='team_message' AND i.consumed_by IS NULL
+             JOIN sessions s ON s.id=i.session_id AND s.workspace_id=?1
+             JOIN session_controls c ON c.session_id=s.id AND c.revision=w.stop_revision
+             JOIN session_metadata meta ON meta.session_id=s.id AND meta.lifecycle='active'
+             WHERE c.user_stopped=1 AND c.budget_exhausted=0 AND c.needs_review=0",
+        ).map_err(storage_error)?;
+        stmt.query_map([self.workspace_id.to_string()], |row| uuid_column(row, 0))
+            .map_err(storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)
+    }
+
+    /// Consumption evidence for one already team-validated message: an injected
+    /// member delivery returns `(run_id, injected_at)`; a leader-directed input
+    /// returns its `consumed_by` token as the second element. Read-only and
+    /// workspace scoped; the caller's message fields are left untouched.
+    pub fn message_receipt(
+        &self,
+        message_id: Uuid,
+    ) -> std::result::Result<(Option<Uuid>, Option<String>), RpcError> {
+        self.check_healthy()?;
+        if message_id.is_nil() {
+            return Err(RpcError::invalid_params("team message id must not be nil"));
+        }
+        let visible: i64 = self
+            .db
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM team_messages message
+                     JOIN teams team ON team.id=message.team_id
+                     JOIN sessions session ON session.id=team.root_session_id
+                     WHERE message.id=?1 AND session.workspace_id=?)",
+                params![message_id.to_string(), self.workspace_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        if visible == 0 {
+            return Err(RpcError::new(NOT_FOUND, "team message not found"));
+        }
+        let delivery: Option<(Option<Uuid>, Option<String>)> = self
+            .db
+            .query_row(
+                "SELECT run_id,injected_at FROM team_member_deliveries WHERE message_id=?1",
+                [message_id.to_string()],
+                |row| Ok((optional_uuid_column(row, 0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        if let Some((run_id, Some(injected_at))) = delivery {
+            return Ok((run_id, Some(injected_at)));
+        }
+        let consumed = self
+            .db
+            .query_row(
+                "SELECT consumed_by FROM inputs WHERE id=?1",
+                [message_id.to_string()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(storage_error)?
+            .flatten();
+        Ok((None, consumed))
+    }
+}

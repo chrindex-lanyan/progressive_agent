@@ -1168,49 +1168,49 @@ impl ExportService {
     fn execute(&self, job: &Job) -> Result<Ready, RpcError> {
         #[cfg(test)]
         self.hooks.checkpoint("before_build");
-        // A persisted identity is a tombstone only, never download authority.
-        // The lookup is a short serialized read; it never spans the build.
-        let previous = {
+        #[cfg(test)]
+        let scans_before = crate::storage::journal_scan_count_for_test();
+        let snapshot = {
             let store = self.store.lock().map_err(|_| storage_error())?;
-            store.event_status(job.session, job.operation)
-        };
-        let previous = match previous {
-            Ok(value) => value,
-            Err(error) => {
-                if error.code == STORAGE_ERROR {
-                    self.storage_failed();
+            // Verify the journal once for both the tombstone and the snapshot.
+            // A persisted identity is never permission to download again.
+            let journal = match store.journal_for_event_status(job.session, job.operation) {
+                Ok(journal) => journal,
+                Err(error) => {
+                    drop(store);
+                    if error.code == STORAGE_ERROR {
+                        self.storage_failed();
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
-        if let Some(event) = previous {
-            return Err(previous_identity(&event, job.session, Some(job.options))?);
-        }
-        #[cfg(test)]
-        self.hooks.record_build();
-        // Capture one consistent, owned snapshot under Storage, then release it.
-        // Journal paging, state reads and asset manifests are bounded by the
-        // export limits; compression and zero-trust verification run lock-free.
-        let snapshot = job.check_cancel().and_then(|_| {
-            let store = self.store.lock().map_err(|_| storage_error())?;
-            bundle::snapshot_export(&store, job.session, job.options, &job.cancel)
-        });
-        #[cfg(test)]
-        self.hooks.checkpoint("building");
-        #[cfg(test)]
-        let hooks = self.hooks.clone();
-        let built = snapshot.and_then(|snapshot| {
-            // Assets are immutable and content-addressed: each build-time read
-            // takes only a short serialized lookup and the bytes are re-hashed
-            // by the builder, so no pre-snapshot state can leak in.
-            let store = self.store.clone();
-            let read = move |reference: &AssetRef| -> Result<Vec<u8>, RpcError> {
-                #[cfg(test)]
-                hooks.checkpoint("asset_read");
-                let store = store.lock().map_err(|_| storage_error())?;
-                store.read_asset(reference)
             };
-            snapshot.build(job.options, &job.cancel, &read)
+            if let Some(event) = journal.iter().find(|event| event.event_id == job.operation) {
+                return Err(previous_identity(event, job.session, Some(job.options))?);
+            }
+            #[cfg(test)]
+            self.hooks.record_build();
+            job.check_cancel()
+                .and_then(|_| {
+                    bundle::snapshot_export(&store, job.session, journal, job.options, &job.cancel)
+                })
+                .map(|snapshot| (snapshot, store.workspace_assets()))
+        };
+        #[cfg(test)]
+        {
+            self.hooks.snapshot_scans.store(
+                crate::storage::journal_scan_count_for_test() - scans_before,
+                Ordering::SeqCst,
+            );
+            self.hooks.checkpoint("building");
+        }
+        let built = snapshot.and_then(|(snapshot, assets)| {
+            // The reader carries only the workspace address space. References
+            // come from the captured snapshot; the builder still checks bytes.
+            snapshot.build(job.options, &job.cancel, &|reference| {
+                #[cfg(test)]
+                self.hooks.checkpoint("asset_read");
+                assets.read(reference)
+            })
         });
         #[cfg(test)]
         self.hooks.checkpoint("after_build");

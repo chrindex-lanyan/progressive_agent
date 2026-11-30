@@ -664,7 +664,7 @@ tool-less 活动 step 可清过期 lease，但不创建/注入 occurrence、不�
 - Full 包使用 manifest `version=2`，写 scope、cutoff_seq、event_count、redaction、非完整备份提示和权威 journal 标记；验证会比对旧 v1/v2 布局、依赖资产与冻结请求投影（v2 manifest 内可含 v1–v4 投影，v4 为 L2 基础）。旧 v1 包仍按原契约验证，不被静默当作 v2。MetadataOnly 只含 manifest 与独立 summary，验证成功仍 `replayable=false`，原因 `metadata_only_not_exact_replay`。
 - 限制：16 MiB 归档/单 entry、128 MiB 展开总量、4096 entries、65536 events、单行 1 MiB；拒绝危险名称、重复 JSON 键、重复/额外条目、错误摘要/布局与未知版本，不提取 ZIP。验证在加载配置前执行，不启动插件、不联网、不执行工具。
 - 临时产物独立私有缓存、单调 TTL、重启失效；取消是合作式，进入 finalizing 后不假称已取消；成功前同步文件/目录并提交固定审计。外部坏摘要/越界长度是 INVALID_PARAMS，未知 hash 是 NOT_FOUND，错误声称长度是 CONFLICT；真实对象损坏仍 fail closed。会话与 KB 的临时包在发布时生成内存分块摘要；读取前后核对文件身份、长度和版本，仅验证覆盖请求页的块。摘要不授予访问权限。导出不是完整备份、导入或执行授权。
-- 导出的 Storage 锁只覆盖一致性快照：锁内一次读取 session 元数据、journal 截止点（含 16 MiB events.jsonl 与 65536 事件上限）和当前状态行，随后释放 Storage 再做依赖校验、ZIP 压缩与零信任自校验；依赖资产按内容寻址逐个短锁读取并复算长度/摘要。这样导出期间运行时的 `db()`/append/控制持久化只在快照读和单次资产读期间短暂排队，且不会混入快照后的 append 或资产内容变化（资产不可变；并发删除只会令导出失败，不会产出不一致包）。
+- 会话导出在同一 Storage 锁窗内，以一次经验证的日志检查已使用的操作号并捕获截止点，同时读取 session 元数据和当前状态行。出锁后按内容寻址读取快照中的依赖，核对长度/摘要，再压缩 ZIP 并离线校验。快照后的追加不入包，缺失或损坏的必需依赖不交付；发布审计仍是独立的耐久写入。
 - WebUI「导出审计日志」是独立的只读 JSON 下载，不是 Full 或 MetadataOnly 包。它在当前工作区路由用 `session.events` 从会话起点扫描最多 800 条日志，并在下载前用 `session.metadata` 复核所选会话和生命周期。仅投影白名单审计事件的标识、时间、顺序和已知审批阶段、分类及决定，不含正文、命令参数、审批原因原文或凭据。转人工评估记录阶段和分类，模型建议不作为决定导出；内置自动审批保留其策略分类。允许仍可查看的归档会话，拒绝已删除或已失去访问的会话；到扫描上限会注明不一定覆盖后续事件。
 
 <a id="api-groups"></a>

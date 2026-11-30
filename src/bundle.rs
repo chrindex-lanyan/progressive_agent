@@ -2924,22 +2924,17 @@ pub(crate) struct ExportSnapshot {
     state: Option<State>,
 }
 
-/// Capture every storage-derived export input in one serialized read: session
-/// metadata, the contiguous journal through one cutoff, and the current state
-/// rows. Asset bytes are deliberately not copied: assets are immutable and
-/// content-addressed, so the build step re-reads them through the caller's
-/// reader (which may take a short per-asset lock) and re-checks size and digest.
+/// Join the caller's verified history with metadata and state rows from the
+/// same serialized store view. The owned snapshot does not include asset
+/// bytes: the build reads and verifies each content-addressed dependency.
 pub(crate) fn snapshot_export(
     store: &Storage,
     session: Uuid,
+    events: Vec<JournalEvent>,
     options: ExportOptions,
     cancel: &CancellationToken,
 ) -> Result<ExportSnapshot, RpcError> {
     let info = read_step(cancel, || store.get_session(session))?;
-    // One verified scan under the serialization boundary. Paging through
-    // events() would rescan the whole journal for every page and hold Storage
-    // for O(pages x history); the export limits are enforced below instead.
-    let events = read_step(cancel, || store.export_journal(session))?;
     let mut history = Vec::with_capacity(events.len().min(MAX_EVENTS));
     let mut jsonl = Bounded::new(MAX_ENTRY_BYTES);
     let mut after = 0;
@@ -3039,7 +3034,8 @@ pub fn build_export(
     cancel: &CancellationToken,
 ) -> Result<BuiltExport, RpcError> {
     checkpoint(cancel, "start")?;
-    let snapshot = snapshot_export(store, session, options, cancel)?;
+    let events = read_step(cancel, || store.observed_journal(session))?;
+    let snapshot = snapshot_export(store, session, events, options, cancel)?;
     let result = snapshot.build(
         options,
         cancel,

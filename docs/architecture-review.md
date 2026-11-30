@@ -38,7 +38,7 @@
 
 - `DEF-GATE-02`（147 vs 149 能力计数必败） → 直接删除 `expected_count` 魔数与源码字面量元测试；中期将 180 个能力收敛为 ~15 个模块开关。
 - `DEF-CORE-01`（读列表偷写归档工作区） → 立刻从读路径摘除 90 天逻辑转态清扫；可评估是否完全去掉不释放磁盘的自动转态。
-- [`DEF-CORE-03`](defects.md#def-core-03) / [`DEF-CORE-06`](defects.md#def-core-06)（下载分块 O(N²) 重扫与重哈希） → 文件读取移出全局存储锁，稳定内容不重复整件校验。普通资产、文档 Grant 和[临时包下载](defects.md#def-core-06-download)已验收；导出构建待验收。
+- [`DEF-CORE-03`](defects.md#def-core-03) / [`DEF-CORE-06`](defects.md#def-core-06)（下载重哈希与导出重复扫描） → 已验收。普通资产、文档 Grant 与[临时包下载](defects.md#def-core-06-download)共用分块校验；会话导出按一次经验证的日志捕获快照，锁外读取依赖，保留发布审计与离线校验。
 - `DEF-RT-02` / `03` / `05` / `06`（思考与续接四连 P1） → 统一 `auxiliary_provider_config()`、成员剥离推理配置、删除二次默认解析与运行时双构包自审。
 - `DEF-TOOL-07`（Poppler / LibreOffice 版本锁死） → 取消精确补丁号与 git `buildid` 钉死，改为最低兼容版本 + 启动探测。
 - `DEF-KB-02`（`_pa_ledger` 有损裁剪破坏整理恢复） → 弃用假装业务对象的有损 JSON 投影，恢复只存最小实体 ID。

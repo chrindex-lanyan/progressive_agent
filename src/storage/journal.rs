@@ -1089,11 +1089,13 @@ impl Storage {
         Ok(event)
     }
 
-    pub fn event_status(
+    /// One verified history for the status check and, when needed, an owned
+    /// export snapshot from the same serialized store view.
+    pub(crate) fn journal_for_event_status(
         &self,
         session_id: Uuid,
         event_id: Uuid,
-    ) -> std::result::Result<Option<JournalEvent>, RpcError> {
+    ) -> std::result::Result<Vec<JournalEvent>, RpcError> {
         self.get_session(session_id)?;
         let journal = self.verified_journal(session_id).map_err(storage_error)?;
         if self
@@ -1106,7 +1108,18 @@ impl Storage {
                 "event_id belongs to another session",
             ));
         }
-        Ok(journal.into_iter().find(|event| event.event_id == event_id))
+        Ok(journal)
+    }
+
+    pub fn event_status(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> std::result::Result<Option<JournalEvent>, RpcError> {
+        Ok(self
+            .journal_for_event_status(session_id, event_id)?
+            .into_iter()
+            .find(|event| event.event_id == event_id))
     }
 
     fn cached_journal_index(&self, session: Uuid) -> Option<usize> {
@@ -1405,18 +1418,6 @@ impl Storage {
         self.verify_boundary_controlled(session_id, &journal, check)?;
         check()?;
         Ok(journal)
-    }
-
-    /// Complete verified journal in one scan for a bounded export snapshot.
-    /// The caller enforces export limits while encoding; paging through
-    /// `events()` would rescan and re-verify the whole journal per page.
-    pub(crate) fn export_journal(
-        &self,
-        session_id: Uuid,
-    ) -> std::result::Result<Vec<JournalEvent>, RpcError> {
-        self.check_healthy()?;
-        self.get_session(session_id)?;
-        self.verified_journal(session_id).map_err(storage_error)
     }
 
     pub(super) fn verify_boundary(&self, session_id: Uuid, journal: &[JournalEvent]) -> Result<()> {

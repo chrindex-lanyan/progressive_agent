@@ -28,9 +28,11 @@
 
 ### 2.2 Core、存储持久化、Workbench 与接入传输（`DEF-CORE`）
 
-#### `[P2] DEF-CORE-06` 会话导出两次全扫日志、逐资产加全局锁且下载每块重哈希整包 `［减法优先 / S-1 可大幅简化］`
-- **位置**：[src/exports.rs:320-385,1151-1190](../src/exports.rs#L1151-L1190)、[src/bundle.rs:2932-2991](../src/bundle.rs#L2932-L2991)
-- **修复方案（`M`）**：合并单次扫描、资产移出 `Storage` 锁读、`CacheFs::read` 校验 `identity + len` 后直接 `seek` 读目标页。
+<a id="def-core-06"></a>
+
+#### `[P2] DEF-CORE-06` 会话导出构建仍持全局锁读取依赖资产 `［减法优先 / S-1 可大幅简化］`
+- **已验收**：[临时导出下载](#def-core-06-download)不再逐页重读和重哈希整包。
+- **待验收**：核对[当前快照](../src/bundle.rs#L2932-L2991)是否已消除原报告的重复日志扫描；[构建依赖](../src/exports.rs#L1191-L1214)仍在 `Storage` 锁内逐个读取，应改为锁外读取并保留快照一致性与取消边界。
 
 #### `[P3] DEF-CORE-07` 有效清理项（5 项）
 - **`Quick Fix`**（2 项）：[src/storage/session_retention.rs:109](../src/storage/session_retention.rs#L109) & [session_retirement.rs:667](../src/storage/session_retirement.rs#L667) 文案改 `{DATABASE_SCHEMA_VERSION}`；[src/storage/journal.rs:191-206](../src/storage/journal.rs#L191-L206) `RecentEvents::remember` 去重扣减原 `self.bytes`。
@@ -151,7 +153,7 @@
 
 <a id="def-core-03"></a>
 
-- **`DEF-CORE-03`（P2）**：普通资产与文档 Grant 共用[锁外分块校验](../src/storage/assets.rs#L395-L526)。首次或文件版本变化时流式验证全件，命中后只读并验证覆盖本页的块。缓存不授予访问权限；临时导出另见 `DEF-CORE-06`。
+- **`DEF-CORE-03`（P2）**：普通资产与文档 Grant 共用[锁外分块校验](../src/storage/assets.rs#L395-L526)。首次或文件版本变化时流式验证全件，命中后只读并验证覆盖本页的块。缓存不授予访问权限；临时导出另见 [DEF-CORE-06](#def-core-06)。
 
 <a id="def-core-03-assets"></a>
 
@@ -161,6 +163,10 @@
 - **`DEF-CORE-04`（P2）**：两层 Workbench [共用输出编码](../src/workbench_worker.rs#L630)，超过 1 MiB 的回执返回 `-32041`，仅当错误帧装不下原 `id` 时降为 `null`。超限会话通知在原客户端及工作区路由上换成已有的轻量 `session.state` 提示，保留真实的生命周期与修订，不改变队列滞后处理。真实 UDS 回归覆盖[两层回执](../tests/native_workspace_service.rs#L1549)和[两层通知](../tests/native_workspace_service.rs#L1596-L1605)超限，同一连接可继续收取事件和读状态；[WebUI 对账用例](../plugins/webui/tests/frontend/events.test.mjs#L109)确认提示触发读窗而非重连。
 
 - **`DEF-CORE-05`（P2）**：`workbench.sessions.page` 冷读的[分页上界与页面](../src/storage/session_search.rs#L99-L144)使用同一已提交条件；[真实 UDS 回归](../tests/native_workspace_service.rs#L1102-L1125)确认首屏后提交的末尾会话只在重查时可见。首次读快照仅将 `SQLITE_READONLY_RECOVERY` 转为既有的打开提示；[WAL 回归](../tests/native_workspace_service.rs#L1181)确认冷读不会启动 worker 或改写 WAL，正常打开后可读回会话和已提交数据。[侧文件检查](../src/storage/open.rs#L1351-L1358)不再重复读取元数据，保留普通文件、单链接和私有权限检查；[冷读回归](../tests/unit/storage/tests.rs#L3373-L3441)覆盖写端正常关闭移除侧文件、拒绝目录及多链接文件。
+
+<a id="def-core-06-download"></a>
+
+- **`DEF-CORE-06` 临时导出下载（P2，已验收子项）**：会话与 KB [共用缓存](../src/exports.rs#L308-L405)，写入时生成内存分块摘要；下载核对私有文件身份、长度和版本，只读取并校验本页所需的块。作用域、过期、单次审计和响应不变。[会话回归](../tests/unit/exports/tests.rs#L798)覆盖跨块字节、EOF、离线校验与同尺寸变化拒绝；[KB RPC 回归](../tests/kb_export.rs#L814)覆盖分页、作用域与主体。构建仍见 [DEF-CORE-06](#def-core-06)。
 
 - **`DEF-CORE-07`（P3，通用 Host 回退）**：[通用 Host 写出](../src/host.rs#L885-L906)复用 `DEF-CORE-04` 的[协议回退编码](../crates/plugin-protocol/src/lib.rs#L115-L132)。超限回执返回 `-32041`；仅当错误帧放不下原 `id` 时置为 `null`。[内存管道回归](../tests/unit/host.rs#L902)确认错误帧可在原有上限下解码、超限通知照旧跳过，下一条正常回执仍可读。
 

@@ -275,7 +275,7 @@ impl Storage {
     }
 }
 
-const ASSET_BLOCK_BYTES: usize = 64 * 1024;
+pub(crate) const ASSET_BLOCK_BYTES: usize = 64 * 1024;
 const MAX_PAGE_PROOFS: usize = 16;
 
 type FileVersion = (u64, u64, u64, i64, i64, i64, i64);
@@ -533,8 +533,8 @@ impl WorkspaceAssets {
 
 // Seek once and authenticate just the covered blocks. In particular, a write
 // within the filesystem's timestamp tick cannot yield unverified page bytes.
-fn read_verified_page(
-    mut file: File,
+pub(crate) fn read_verified_page(
+    mut file: impl Read + Seek,
     len: usize,
     range: &std::ops::Range<usize>,
     hashes: &[[u8; 32]],

@@ -74,6 +74,7 @@ pub use archive_retention::{
     ARCHIVE_RETENTION_DAYS, EXPIRING_SOON_DAYS, RetentionState, RetentionStatus,
 };
 mod assets;
+pub(crate) use assets::{ASSET_BLOCK_BYTES, read_verified_page};
 pub(crate) mod input_documents;
 mod root_images;
 pub(crate) use business::AttachmentPersistError;

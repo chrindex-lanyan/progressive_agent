@@ -795,6 +795,78 @@ async fn read_checks_session_reference_bounds_and_hash() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn temporary_download_pages_cross_blocks_and_reject_a_changed_archive() {
+    let f = fixture(ExportSettings::default());
+    // A deterministic, relatively incompressible audit payload produces a ZIP
+    // with at least two full integrity blocks, without any external fixtures.
+    let data: String = (0_u32..5_120)
+        .map(|i| format!("{:x}", Sha256::digest(i.to_le_bytes())))
+        .collect();
+    assert!(matches!(
+        f.store.lock().unwrap().append(EventDraft {
+            event_id: Uuid::new_v4(),
+            session_id: f.session,
+            kind: "audit.note".into(),
+            created_at: utc_now(),
+            payload: json!({"type":"temporary_page_fixture", "data":data}),
+        }),
+        AppendOutcome::Committed(_)
+    ));
+    let operation = Uuid::new_v4();
+    let value = f
+        .service
+        .export(f.session, operation, ExportOptions::default())
+        .await
+        .unwrap();
+    let reference = archive(&value);
+    let path = product(&f, operation);
+    let mut bytes = fs::read(&path).unwrap();
+    bundle::verify_bundle(&bytes).unwrap();
+    assert!(bytes.len() > 2 * ASSET_BLOCK_BYTES);
+    for offset in [
+        ASSET_BLOCK_BYTES - 9,
+        2 * ASSET_BLOCK_BYTES - 9,
+        bytes.len() - 7,
+        bytes.len(),
+    ] {
+        let page = f
+            .service
+            .read(f.session, operation, reference.clone(), offset as u64, 97)
+            .await
+            .unwrap();
+        let end = (offset + 97).min(bytes.len());
+        assert_eq!(page["bytes"], bytes.len());
+        assert_eq!(page["next_offset"], end);
+        assert_eq!(page["eof"], end == bytes.len());
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(page["data_base64"].as_str().unwrap())
+                .unwrap(),
+            bytes[offset..end]
+        );
+    }
+    // Same size and inode, but a changed version must not serve even a page
+    // whose content is intact. Set a distinct mtime even on coarse filesystems.
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(
+        f.service
+            .read(f.session, operation, reference, 0, 97)
+            .await
+            .unwrap_err()
+            .code,
+        STORAGE_ERROR
+    );
+    assert!(f.service.drain(Duration::from_secs(5)).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreign_event_identity_cannot_be_reused() {
     let f = fixture(ExportSettings::default());
     let foreign = Uuid::new_v4();

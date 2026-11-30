@@ -5,7 +5,7 @@ import {formatLocalTime} from '../time.mjs';
 import {appendReadSummary} from './kb-read-summary.mjs';
 import {createReviewTextPages} from './kb-review-text.mjs';
 import {createReviewRelations} from './kb-review-relations.mjs';
-import {operationId,eligibility} from '../state.mjs';
+import {operationId,eligibility,kbSupported,KB_MERGE} from '../state.mjs';
 import {sha256} from '../sha256.mjs';
 import {$,status,option} from './dom.mjs';
 import {parseGrantHistory,renderGrantHistory} from './grant-history.mjs';
@@ -22,13 +22,9 @@ import {validSourcePolicy,sameSourcePolicy,validSourcePreview,sourcePolicyText} 
 import {createMergeWorkspaceSource,MERGE_SOURCES,MERGE_SOURCE_ITEMS} from './kb-merge-workspace.mjs';
 import {createKbOrganization,ORGANIZATION_CAPABILITIES} from './kb-organization.mjs';
 
-export const KB_CAPABILITIES = Object.freeze([
-  'kb.observe', 'kb.categories', 'kb.tags', 'kb.items', 'kb.evidence',
-  'kb.relations', 'kb.revisions', 'kb.search', 'grant.manage',
-]);
+export {KB_CAPABILITIES,KB_MERGE,kbSupported} from '../state.mjs';
 export const KB_REVIEW_READ = 'kb.proposals';
 export const KB_REVIEW_WRITE = 'kb.review';
-export const KB_MERGE = 'kb.merge';
 export const KB_MERGE_APPLY = 'kb.merge.apply';
 export const KB_SCOPE_ARCHIVE = 'kb.scope.archive';
 export const KB_AUDIT_ACTOR_FILTER = 'kb.audit.actor_filter';
@@ -69,10 +65,6 @@ function confidenceFixed(value) { return value.toFixed(4); }
 function confidenceDelta(value) {
   if (value === 0) return '0.0000（持平）';
   return (value > 0 ? '+' : '') + confidenceFixed(value) + (value > 0 ? '（上升）' : '（下降）');
-}
-
-export function kbSupported(state) {
-  return !!state?.authenticated && KB_CAPABILITIES.every(cap => state.capabilities?.has(cap));
 }
 
 export function createKbView(state, {rpc, onStatus = (value, kind) => status('settings-kb-status', value, kind)} = {}) {

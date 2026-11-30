@@ -554,11 +554,43 @@ test('dirty tab navigation preserves drafts without prompting or saving', async 
 
 
 
+test('closing settings during the first KB import does not mount an inactive view or issue a read', async t => {
+  const f=fixture(t,[...KB_CAPABILITIES]);
+  f.view.sync();
+  const pending=f.view.open('kb');
+  assert.equal(f.node('settings-panel-kb').hidden,true);
+  assert.match(f.node('settings-status').textContent,/正在加载资料库/);
+  f.view.close();
+  assert.equal(await pending,false);
+  assert.equal(f.view.kbView,undefined);
+  assert.deepEqual(f.calls,[]);
+  assert.equal(await f.view.open('kb'),true);
+  assert.equal(f.node('settings-panel-kb').hidden,false);
+  assert.equal(f.calls.filter(call=>call.method==='kb.observe.summary').length,1);
+});
+
+test('KB authorization readback is skipped until loaded and still reconciles and revokes while closed', async t => {
+  const grant={grant_id:'g-read',subject:'client',scope:'read',target:'global',created_at:'now'};
+  const f=fixture(t,[...KB_CAPABILITIES],method=>method==='grant.list'?{grants:[grant]}:undefined);
+  f.view.sync();
+  assert.equal(f.view.onGrantRevoked(grant),false);
+  assert.equal(await f.view.reconcileGrants(),false);
+  assert.equal(f.view.kbView,undefined);
+  assert.deepEqual(f.calls,[]);
+  assert.equal(await f.view.open('kb'),true);
+  f.view.close();
+  assert.equal(await f.view.reconcileGrants(),true);
+  assert.equal(f.calls.filter(call=>call.method==='grant.list').length,2);
+  assert.deepEqual(f.view.kbView.data().grants,[grant]);
+  assert.equal(f.view.onGrantRevoked(grant),true);
+  assert.deepEqual(f.view.kbView.data().grants,[]);
+});
+
 test('production settings tab switch reloads the KB queue after session change and never leaves an empty queue', async t => {
   const f = fixture(t, [...SETTINGS_CAPABILITIES, ...KB_CAPABILITIES, KB_REVIEW_READ, KB_REVIEW_WRITE]);
   const listCalls = () => f.calls.filter(call => call.method === 'kb.proposal.list').length;
   f.view.sync();
-  f.view.selectTab('kb');
+  await f.view.open('kb');
   for (let i = 0; i < 60 && (listCalls() < 1 || !f.node('settings-kb-review-list').textContent.includes('KB candidate')); i++) await settle();
   assert.equal(listCalls(), 1);
   assert.match(f.node('settings-kb-review-list').textContent, /KB candidate/);
@@ -599,7 +631,7 @@ test('discarding configuration drafts preserves a pending KB export and its late
   f.node('settings-runtime-edit-toggle').onclick();
   f.node('settings-runtime-max-steps').value='33';f.node('settings-runtime-max-steps').oninput();
   assert.equal(f.view.hasDirty(),true);
-  f.view.selectTab('kb');await settle();
+  await f.view.selectTab('kb');
   const pending=f.view.kbView.exportView().start();
   assert.equal(f.view.kbView.exportView().isBusy(),true);
   assert.equal(f.view.discardChanges(),true);
@@ -624,7 +656,8 @@ test('prearchive entry opens workspace merge choices without global access or cr
   const before=f.calls.length;
   assert.equal(f.view.workspaceLifecycle.openMerge(),true);
   assert.equal(f.view.isOpen(),true,'left sidebar merge opens the visible settings dialog');
-  for(let n=0;n<30&&!f.view.kbView.isLoaded();n++)await settle();
+  assert.equal(f.view.kbView,undefined);
+  for(let n=0;n<30&&!f.view.kbView?.isLoaded();n++)await settle();
   assert.equal(f.node('settings-panel-kb').hidden,false);
   assert.equal(f.node('settings-kb-merge-details').dataset.tabActive,'true');
   assert.equal(f.calls.slice(before).some(c=>c.method.startsWith('kb.merge.')||c.method==='workspace.archive'||c.method==='grant.grant'||c.params?.scope==='global'),false);
@@ -636,7 +669,7 @@ test('prearchive entry preserves loaded KB drafts and never refreshes an existin
     const workspace={workspace_id:'00000000-0000-4000-8000-000000000010',workspace_dir:'/project',path_utf8:true,lifecycle:'active',revision:1,execution_available:true};
     const caps=[...KB_CAPABILITIES,'kb.merge','workspace.get','workspace.list','workspace.archive','workspace.restore'];
     const f=fixture(t,caps,method=>method==='workspace.get'?{workspace}:undefined);
-    f.view.sync();await f.view.workspaceLifecycle.refresh();await f.view.kbView.load();
+    f.view.sync();await f.view.workspaceLifecycle.refresh();await f.view.open('kb');
     if(scope==='global') {
       f.node('settings-kb-scope').value='global';f.node('settings-kb-scope').onchange();
       for(let n=0;n<30&&f.view.kbView.isBusy();n++)await settle();
@@ -645,6 +678,7 @@ test('prearchive entry preserves loaded KB drafts and never refreshes an existin
     f.node('settings-kb-item-body').value='unsaved '+scope;
     f.node('settings-kb-proposal-reason').value='preserved reason';
     const previous=JSON.stringify(f.view.kbView.data().merge),before=f.calls.length;
+    f.view.close();
     assert.equal(f.view.workspaceLifecycle.openMerge(),true);await settle();
     assert.equal(f.node('settings-kb-item-body').value,'unsaved '+scope);
     assert.equal(f.node('settings-kb-proposal-reason').value,'preserved reason');

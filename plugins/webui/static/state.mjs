@@ -20,6 +20,15 @@ export function teamSupported(state) {
   return !!state?.authenticated && TEAM_CAPABILITIES.every(cap => state.capabilities?.has(cap));
 }
 
+export const KB_CAPABILITIES = Object.freeze([
+  'kb.observe', 'kb.categories', 'kb.tags', 'kb.items', 'kb.evidence',
+  'kb.relations', 'kb.revisions', 'kb.search', 'grant.manage',
+]);
+export const KB_MERGE = 'kb.merge';
+export function kbSupported(state) {
+  return !!state?.authenticated && KB_CAPABILITIES.every(cap => state.capabilities?.has(cap));
+}
+
 // Scope recovery by workspace and session within the current login lifetime.
 export function isTerminalApprovalStatus(status) { return status==='approved'||status==='denied'; }
 export function approvalScope(s) { return JSON.stringify([s.workbench,s.workspaceId,s.session?.id??null]); }

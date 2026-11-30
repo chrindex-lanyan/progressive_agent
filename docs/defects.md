@@ -102,9 +102,10 @@
 
 <a id="def-ui-03"></a>
 
-#### `[P2] DEF-UI-03` 设置中心与资料库重型视图仍随首屏加载（`WEBUI-004`）
+#### `[P2] DEF-UI-03` 设置中心仍有重型视图随首屏加载（`WEBUI-004`）
 - **已处理（团队）**：[团队面板](../plugins/webui/static/app.mjs#L487-L501)首次可见才原生导入视图与观察模块。[隔离 Firefox 回归](../scripts/browser_smoke_team_loading.py)同口径下，打开团队前同源静态资源请求从 73 降到 71，解码后少 65,962 字节；首次和再次打开均读取当前会话，不重复下载。主题顺序、CSP 与资产白名单不变。
-- **剩余方案（`M`–`L`）**：用同一原生 ES `import()` 机制延迟资料库与设置中心的低频视图；设置菜单、工作区生命周期等首屏职责保留。零构建链。
+- **已处理（资料库）**：[设置中心](../plugins/webui/static/views/settings.mjs#L970-L987)仅在打开资料库标签或从工作区进入合并选项时载入视图。[隔离 Firefox 回归](../scripts/browser_smoke_kb_loading.py)同口径下，打开资料库前同源静态资源请求从 71 降到 54，解码后少 533,914 字节；16 个资料库视图模块首开前均不下载，再次打开不重复请求。首次进入合并可读取工作区资料，返回仍可直接归档，未提交的草稿保留；[前端回归](../plugins/webui/tests/frontend/settings-center.test.mjs#L557-L587)还覆盖了加载中关闭及后台授权回读和撤销。
+- **剩余方案（`M`–`L`）**：用同一原生 ES `import()` 机制延迟设置中心其余低频视图；设置菜单、工作区生命周期等首屏职责保留。零构建链。
 
 #### `[P3] DEF-UI-07` 残余清理项（9 项）
 - **`Quick Fix`**（全部 9 项）：[src/runtime.rs:2930,2936](../src/runtime.rs#L2930) 删已退役 `kb_*_delete`；[transport.rs:696-717](../plugins/webui/src/transport.rs#L696-L717) 补 `Cross-Origin-Opener-Policy: same-origin`；[settings.mjs:1017-1028](../plugins/webui/static/views/settings.mjs#L1017-L1028) 未改草稿禁保存；[kb.mjs:510,3900,4555](../plugins/webui/static/views/kb.mjs#L510) 格式化百分比与 score；[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[actions.mjs:361-370](../plugins/webui/static/actions.mjs#L361-L370) 对账落库后清除旧超时横幅；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。

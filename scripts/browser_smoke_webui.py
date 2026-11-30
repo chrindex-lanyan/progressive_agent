@@ -189,6 +189,18 @@ class Browser:
     def js(self, script, *args):
         return self.driver.execute_script(script, script_args=args, sandbox=None, script_timeout=10000)
 
+    def static_resources(self, view_prefix):
+        return self.js("""
+          const resources=performance.getEntriesByType('resource').filter(entry=>{
+            const url=new URL(entry.name);
+            return url.origin===location.origin&&url.pathname.startsWith('/static/');
+          });
+          return {requests:resources.length,
+            decoded_bytes:resources.reduce((sum,entry)=>sum+entry.decodedBodySize,0),
+            modules:resources.map(entry=>new URL(entry.name).pathname)
+              .filter(path=>path.startsWith(arguments[0])&&path.endsWith('.mjs')).sort()};
+        """, view_prefix)
+
     def set_page_zoom(self, scale):
         with self.driver.using_context(self.driver.CONTEXT_CHROME):
             self.driver.execute_script("window.gBrowser.selectedBrowser.browsingContext.fullZoom = arguments[0];",

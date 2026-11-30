@@ -5,7 +5,7 @@ import {el} from '../renderers/safe.mjs';
 import {$,status,option} from './dom.mjs';
 import {createHarnessView,harnessSupported,isRevisionConflict,createIngressView,ingressSupported,ingressOperationSupported,executorDiscoverySupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities,callGlobalOrScopedRpc} from './harness-settings.mjs';
 import {createWorkspaceLifecycle,workspaceLifecycleSupported,createWorkspaceArchive} from './workspace-lifecycle.mjs';
-import {createKbView,kbSupported,KB_CAPABILITIES,KB_MERGE} from './kb.mjs';
+import {kbSupported,KB_MERGE} from '../state.mjs';
 import {createPluginStatusView,pluginStatusSupported} from './plugin-status.mjs';
 import {createPanelTabs} from './tabs.mjs';
 import {renderAdapterCapabilities} from './provider-capabilities.mjs';
@@ -931,8 +931,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     scope:() => JSON.stringify([state.connectionEpoch,state.workbench,state.workspaceId,state.workspaceLifecycle?.lifecycle]),
     list:() => state.workbench ? listWorkbenchArchives() : workspaceLifecycle.listArchived(),
     openManagement:openArchiveManagement});
-  const kb = createKbView(state, {rpc,
-    onStatus: (text, kind) => status('settings-kb-status', text, kind)});
+  let kb, kbImport;
   const pluginStatus = createPluginStatusView(state, {rpc,
     onStatus: (text, kind) => status('settings-plugin-status-note', text, kind)});
   const globalSettings = createGlobalSettingsView(state, {rpc, onAuthError: onError,
@@ -969,6 +968,25 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     return state.authenticated && (state.workbench ? typeof listWorkbenchArchives === 'function' : workspaceLifecycleSupported(state));
   }
   function kbAvailable() { return !needsWorkspace() && kbSupported(state); }
+  function kbVisible() { return isOpen() && activeTab === 'kb' && kbAvailable(); }
+  async function withVisibleKb(action) {
+    if (!kbVisible()) return false;
+    if (!kb) {
+      status('settings-status', '正在加载资料库…');
+      const module = await (kbImport ??= import('./kb.mjs').catch(() => null));
+      if (!kbVisible()) return false;
+      if (!module) {
+        status('settings-status', '资料库界面加载失败，请刷新页面后重试。', 'is-error');
+        return false;
+      }
+      if (!kb) {
+        kb = module.createKbView(state, {rpc});
+        status('settings-status', '');
+        renderTabs();
+      }
+    }
+    return action(kb);
+  }
   function pluginStatusAvailable() { return !needsWorkspace() && pluginStatusSupported(state); }
   function ensureSupported() {
     if (!state.authenticated) { status('settings-status', '请先登录后再打开设置。', 'is-error'); return false; }
@@ -1021,7 +1039,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const panelOwnedActions = activeTab === 'global' || activeTab === 'kb' || activeTab === 'archive'
       || (activeTab === 'ingress' && !ingressAvailable());
     const footerStatus = $('settings-status');
-    if (footerStatus) footerStatus.hidden = panelOwnedActions;
+    if (footerStatus) footerStatus.hidden = panelOwnedActions && !(activeTab === 'kb' && !kb);
     const labels = {provider: '保存服务商', ingress: '保存插件', runtime: '保存运行参数',
       prompts: '保存提示词', tools: '保存工具', system: '系统只读', kb: '资料库'};
     const resetLabels = {ingress: '恢复启动配置'};
@@ -2488,7 +2506,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         button.classList?.toggle?.('is-active', available && tab === activeTab);
       }
       const panel = $(PANEL_IDS[tab]);
-      if (panel) panel.hidden = !(tabs.includes(tab) && tab === activeTab);
+      if (panel) panel.hidden = !(tabs.includes(tab) && tab === activeTab && (tab !== 'kb' || kb));
     }
     const title = $('settings-title');
     if (title) title.textContent = '设置中心 · ' + (TAB_TITLES[activeTab] ?? '设置');
@@ -2502,32 +2520,35 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   function revealActiveTab(tab) {
     scrollTabIntoStrip($('settings-tabs'), $('settings-tab-' + tab));
   }
-  function onGrantRevoked(payload) { return kb.noteGrantRevoked(payload); }
-  function reconcileGrants() { return kb.reconcileGrants(); }
+  function onGrantRevoked(payload) { return kb?.noteGrantRevoked(payload) ?? false; }
+  function reconcileGrants() { return kb?.reconcileGrants() ?? Promise.resolve(false); }
   function openWorkspaceMerge(expected) {
     const current = state.workspaceLifecycle;
     if (!kbAvailable() || !state.capabilities.has(KB_MERGE) || !workspaceLifecycle.isLoaded()
         || workspaceLifecycle.isBusy() || !current || current.lifecycle !== 'active'
         || current.workspace_id !== expected?.workspace_id || current.revision !== expected.revision) return false;
     const epoch=state.epoch,connection=state.connectionEpoch;
-    const valid=()=>state.authenticated&&state.epoch===epoch&&state.connectionEpoch===connection
-      &&activeTab==='kb'&&state.workspaceLifecycle?.workspace_id===expected.workspace_id
+    const valid=()=>kbVisible()&&state.capabilities.has(KB_MERGE)&&state.epoch===epoch&&state.connectionEpoch===connection
+      &&state.workspaceLifecycle?.workspace_id===expected.workspace_id
       &&state.workspaceLifecycle?.revision===expected.revision&&state.workspaceLifecycle?.lifecycle==='active';
     // Unlike normal tab activation, navigation alone must preserve an existing
     // editor or merge draft and must not refresh a previously selected global KB.
     if(!openSettingsShell('workspace-lifecycle-merge'))return false;
     hasOpened=true;activeTab='kb';renderTabs();revealActiveTab('kb');renderDirty();scrollSettingsTop();
-    if(kb.scope()!=='workspace') {
-      status('settings-kb-status','当前显示全局资料库。切换到工作区后可查看合并选项；已有填写内容保留，归档仍须另行确认。');
-      $('settings-kb-scope')?.focus?.();return true;
-    }
-    const show=()=>{
-      if(!valid()||kb.scope()!=='workspace'||!state.capabilities.has(KB_MERGE))return;
-      kbTabs.select('settings-kb-merge-details',{focus:true});
-      status('settings-kb-status','可选择当前工作区的资料进行预览和审核。已有合并选择保留；也可返回工作区直接归档。');
-    };
-    if(!kb.isLoaded()&&!kb.isBusy())void kb.load().then(ok=>{if(ok)show();});
-    else show();
+    void withVisibleKb(view=>{
+      if(!valid())return;
+      if(view.scope()!=='workspace') {
+        status('settings-kb-status','当前显示全局资料库。切换到工作区后可查看合并选项；已有填写内容保留，归档仍须另行确认。');
+        $('settings-kb-scope')?.focus?.();return;
+      }
+      const show=()=>{
+        if(!valid()||view.scope()!=='workspace')return;
+        kbTabs.select('settings-kb-merge-details',{focus:true});
+        status('settings-kb-status','可选择当前工作区的资料进行预览和审核。已有合并选择保留；也可返回工作区直接归档。');
+      };
+      if(!view.isLoaded()&&!view.isBusy())return view.load().then(ok=>{if(ok)show();});
+      show();
+    });
     return true;
   }
   function activateTab(tab) {
@@ -2550,9 +2571,11 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     } else if (tab === 'archive') {
       void archive.load();
     } else if (tab === 'kb') {
-      kb.syncSession(true);
-      kb.render();
-      if (!kb.isLoaded() && !kb.isBusy()) void kb.load();
+      return withVisibleKb(view=>{
+        view.syncSession(true);
+        view.render();
+        if (!view.isLoaded() && !view.isBusy()) return view.load();
+      });
     } else {
       harness.render();
       if (!harness.isLoaded() && !harness.isBusy()) void harness.load();
@@ -2605,7 +2628,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (discovery) closeDiscovery({silent: true});
     harness.clear(); ingress.clear();
     if (!preserveWork) { workspaceLifecycle.clear(); archive.clear(); }
-    if (!preserveWork) { kb.clear(); pluginStatus.clear(); globalSettings.clear(); }
+    if (!preserveWork) { kb?.clear(); pluginStatus.clear(); globalSettings.clear(); }
     close(true);
     $('settings-providers')?.replaceChildren();
     status('settings-status', '');
@@ -2646,7 +2669,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       // Capabilities can disappear after a Core restart/upgrade. Invalidate any
       // in-flight provider get as well as clearing the current generation.
       requestSequence++; busy = null; lastSystemSignature = null;
-      harness.clear(); ingress.clear(); kb.clear(); pluginStatus.clear();
+      harness.clear(); ingress.clear(); kb?.clear(); pluginStatus.clear();
       draft = null; loaded = false; dirty = false; source = null; sourceFile = null;
       providerRevision = null; credentialStates = {}; providerWarnings = []; credentialsSupported = false; baseline = null; providerRefreshRequired = false;
       pendingKeys.clear(); clearCredentialKeys.clear(); newProviderKeys.clear(); collapsedProviders.clear();
@@ -2671,7 +2694,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       $('settings-providers')?.replaceChildren();
       syncButtons();
     }
-    if (!kbCaps) kb.clear();
+    if (!kbCaps) kb?.clear();
     if (!pluginCaps) pluginStatus.clear();
     if (discoveryCapabilityChanged && draft) renderProviders();
     if (harness.isLoaded()) {
@@ -2685,7 +2708,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       lastSystemSignature = null;
     }
     renderTabs();
-    kb.syncSession(activeTab === 'kb');
+    kb?.syncSession(activeTab === 'kb');
   }
   async function load() {
     if (!availableTabs().includes(activeTab)) return false;
@@ -2693,7 +2716,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (activeTab === 'provider') return loadProvider();
     if (activeTab === 'ingress') return ingress.load();
     if (activeTab === 'archive') return archive.load();
-    if (activeTab === 'kb') return kb.load();
+    if (activeTab === 'kb') return withVisibleKb(view=>view.load());
     return harness.load();
   }
   async function save() {
@@ -2762,7 +2785,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   return {sync, open, close, clear, discardChanges, load, save, reset, selectTab, onGrantRevoked, reconcileGrants, addProvider, addModel, deleteProvider, deleteModel,
     updateProviderField, updateModelField, defaultProviderChanged, defaultModelChanged, isOpen, hasDirty,
     activeTab: () => activeTab, draft: () => draft, harnessDraft: () => harness.draft(),
-    ingressDraft: () => ingress.draft(), workspaceLifecycle, kbView: kb,
+    ingressDraft: () => ingress.draft(), workspaceLifecycle, get kbView() { return kb; },
     pluginStatusView: pluginStatus, collapseAll,
     discoverySupported: () => modelDiscoverySupported(state), discoveryOpen: () => !!discovery,
     discoveryState: () => discovery, openDiscovery, startDiscovery, cancelDiscovery, addDiscoverySelection};

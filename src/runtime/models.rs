@@ -754,7 +754,7 @@ impl RuntimeService {
             self.emit("session.state", json!({"session_id":session}));
             return Ok(json!({"session_id":session,"operation":record,"metadata":record.metadata}));
         }
-        let state = self.state(session).await?;
+        let state = self.state_window(session).await?;
         self.emit("session.state", state.clone());
         Ok(
             json!({"session_id":session,"operation":record,"metadata":record.metadata,"state":state}),

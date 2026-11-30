@@ -44,7 +44,7 @@ impl RuntimeService {
             .await?;
         // Runtime state carries live approval/question/stop reasons; durable results
         // remain queued/running until a real finalizer commits.
-        let state = self.state(session).await?;
+        let state = self.state_window(session).await?;
         Ok(
             json!({"session_id":session,"automation_id":id,"runs":runs,"offset":offset,"has_more":runs.len() as u64==limit,"session_state":state}),
         )

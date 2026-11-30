@@ -456,7 +456,7 @@ impl RuntimeService {
             None => true,
         };
         drop(job_drain);
-        let mut state = self.state(session).await?;
+        let mut state = self.state_window(session).await?;
         apply_background_stop_projection(&mut state, background_jobs_drained);
         self.emit("session.state", state.clone());
         Ok(state)
@@ -727,7 +727,7 @@ impl RuntimeService {
             ResumeSource::Operator,
         )
         .await?;
-        self.state(session).await
+        self.state_window(session).await
     }
 
     /// Complete the same journal-first control operation for operator resume

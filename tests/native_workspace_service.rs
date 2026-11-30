@@ -1351,6 +1351,88 @@ async fn real_workers_keep_running_after_a_native_client_disconnects_and_restart
 }
 
 #[tokio::test]
+async fn long_session_action_receipts_fit_workbench_frames() {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    let service = fixture.start().await;
+    let mut client = Client::connect(&service).await;
+    let scope = client
+        .success(None, "workbench.add", json!({"directory":fixture.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let session = create_session(&mut client, &scope, Uuid::new_v4()).await;
+    let params = json!({"session_id":session});
+    let legacy = client
+        .success(Some(&scope), "session.state", params.clone())
+        .await;
+    assert!(legacy.get("window").is_none());
+    client
+        .success(Some(&scope), "session.stop", params.clone())
+        .await;
+
+    // Individually valid queued inputs make the full state exceed one frame;
+    // a stopped session does not send them to the model.
+    let text = "x".repeat(96 * 1024);
+    for _ in 0..12 {
+        let input = client
+            .success(
+                Some(&scope),
+                "session.submit",
+                json!({"session_id":session,"operation_id":Uuid::new_v4(),"text":text}),
+            )
+            .await;
+        assert_eq!(input["queued"], true);
+    }
+
+    let mut observer = Client::connect(&service).await;
+    observer.subscribe(&scope).await;
+    let stopped = client
+        .success(Some(&scope), "session.stop", params.clone())
+        .await;
+    assert_eq!(stopped["controls"]["user_stopped"], true);
+    assert_eq!(stopped["background_jobs_drained"], true);
+    assert_eq!(stopped["background_jobs_stop_timed_out"], false);
+    assert_eq!(stopped["window"]["pending_inputs"], 12);
+    assert_eq!(stopped["inputs"][0]["content"].as_str(), Some(&text[..241]));
+    assert_eq!(stopped["runs"], json!([]));
+    let observed = timeout(DEADLINE, async {
+        loop {
+            let event = observer.next().await;
+            let notification = &event["params"]["event"];
+            let state = &notification["params"];
+            if notification["method"] == "session.state" && state["window"]["pending_inputs"] == 12
+            {
+                break state.clone();
+            }
+        }
+    })
+    .await
+    .expect("the subscriber must receive the bounded stop state");
+    assert_eq!(observed["session"]["id"], session);
+    assert_eq!(observed["controls"]["user_stopped"], true);
+
+    let archived = client
+        .success(
+            Some(&scope),
+            "session.archive",
+            json!({"session_id":session,"operation_id":Uuid::new_v4()}),
+        )
+        .await;
+    assert_eq!(archived["metadata"]["lifecycle"], "archived");
+    assert_eq!(archived["requires_resume"], true);
+    assert_eq!(archived["state"]["window"]["pending_inputs"], 12);
+    let readback = client
+        .success(
+            Some(&scope),
+            "session.state",
+            json!({"session_id":session,"window":true}),
+        )
+        .await;
+    assert_eq!(readback["metadata"]["lifecycle"], "archived");
+    assert_eq!(readback["window"], archived["state"]["window"]);
+    service.close().await;
+}
+
+#[tokio::test]
 async fn unsafe_socket_paths_are_not_removed_and_stale_owned_socket_is_reclaimed() {
     let fixture = Fixture::new("http://127.0.0.1:9");
     fs::create_dir(&fixture.state).unwrap();

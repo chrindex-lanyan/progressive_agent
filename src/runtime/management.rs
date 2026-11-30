@@ -191,7 +191,7 @@ impl RuntimeService {
         self.publish_management_event(session, record.event_id)
             .await?;
         drop(guard);
-        let state = self.state(session).await?;
+        let state = self.state_window(session).await?;
         self.emit("session.state", state.clone());
         Ok(
             json!({"session_id":session,"operation":record,"metadata":metadata,"state":state,"requires_resume":true}),
@@ -387,7 +387,7 @@ impl RuntimeService {
                     .await;
             }
             return Ok(
-                json!({"verification":existing,"already_recorded":true,"state":self.state(session).await?}),
+                json!({"verification":existing,"already_recorded":true,"state":self.state_window(session).await?}),
             );
         }
         let guard = self.begin_management(session, operation).await?;
@@ -439,7 +439,7 @@ impl RuntimeService {
                 .acknowledgement_receipt(operation, &record, already_recorded)
                 .await;
         }
-        let state = self.state(session).await?;
+        let state = self.state_window(session).await?;
         self.emit("session.state", state.clone());
         Ok(json!({"verification":record,"state":state,"requires_resume":true}))
     }

@@ -3,9 +3,9 @@ use super::*;
 const WINDOW: u32 = 256_000;
 const QUOTES: usize = 70_000;
 
-async fn locally_oversized_summary(recent_text: String, manual: bool) -> Fixture {
+async fn summary_window_fixture(replies: Vec<(u16, Value)>) -> Fixture {
     let mut f = fixture(
-        vec![text("raw reply")],
+        replies,
         RuntimeSettings {
             max_requests: 2,
             compaction: crate::compaction::CompactionSettings {
@@ -47,6 +47,11 @@ async fn locally_oversized_summary(recent_text: String, manual: bool) -> Fixture
     f.runtime.recover().await.unwrap();
     f.runtime.hydrate(f.session).await.unwrap();
     f.runtime.bind_session_model(f.session).await.unwrap();
+    f
+}
+
+async fn locally_oversized_summary(recent_text: String, manual: bool) -> Fixture {
+    let f = summary_window_fixture(vec![text("raw reply")]).await;
     // Quotes cost two bytes in the serialized history and four in the wire
     // summary body, where that history is itself embedded as a JSON string.
     // The summary candidate clears WINDOW - 2048 (and the input hard max),
@@ -160,6 +165,140 @@ async fn local_summary_and_raw_wire_over_window_explicitly_fail_and_pause() {
     assert!(history.iter().any(|event| event.kind == "run.finished"
         && event.payload["status"] == "failed"
         && event.payload["reason"] == "context_window_exceeded"));
+}
+
+#[tokio::test]
+async fn local_summary_wire_over_window_shrinks_to_the_longest_fitting_prefix() {
+    let f = summary_window_fixture(vec![
+        l2_reply("shortened prefix"),
+        text("first main"),
+        text("reused main"),
+    ])
+    .await;
+    let quotes = "\"".repeat(QUOTES);
+    // Three old entries fit the canonical input bound; the quote-heavy third
+    // entry overruns the provider window when the input JSON is escaped again.
+    for content in [
+        "a".repeat(40_000),
+        "b".repeat(35_000),
+        quotes.clone(),
+        "protected one".into(),
+        "protected two".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    context_turn(&f, "summarize what fits", true).await;
+    let history = events(&f).await;
+    let summary = context_events(&history, "context.summary")
+        .next()
+        .expect("a smaller legal summary request should fit");
+    assert_eq!(summary.payload["covered_count"], 2);
+    assert_eq!(summary.payload["reused"], false);
+
+    let mut settings = f.runtime.live_settings();
+    settings.max_requests = 1;
+    f.runtime.install_runtime_settings(settings);
+    context_turn(&f, "use the same bounded summary", true).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let history = events(&f).await;
+    let reused = context_events(&history, "context.summary").last().unwrap();
+    assert_eq!(reused.payload["reused"], true);
+    assert_eq!(
+        reused.payload["candidate_event_id"],
+        summary.payload["candidate_event_id"]
+    );
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "one summary and two main requests");
+        assert!(requests[0]["tools"].is_null());
+        assert!(encode(&requests[0]).unwrap().len() + 256 <= WINDOW as usize);
+        assert!(
+            requests[1]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["role"] == "user"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(&quotes))
+                })
+        );
+    }
+    check_frozen_export(&f);
+}
+
+#[tokio::test]
+async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
+    let f = summary_window_fixture(vec![
+        l2_reply("verified seed"),
+        text("first main"),
+        l2_reply("bounded extension"),
+        text("second main"),
+    ])
+    .await;
+    for content in [
+        "a".repeat(210_000),
+        "b".repeat(70_000),
+        "\"".repeat(QUOTES),
+        "short tail".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    context_turn(&f, "seed the prefix", false).await;
+    assert!(!controls(&f).await.budget_exhausted, "the seed must fit");
+    // With the first summary alone, b + quotes + this recent tail still
+    // exceed the main window. The whole next delta cannot fit either, but
+    // summarizing just b makes enough room without cutting any recent text.
+    context_turn(&f, &"z".repeat(60_000), false).await;
+    assert!(
+        !controls(&f).await.budget_exhausted,
+        "the shorter extension should admit main"
+    );
+
+    let history = events(&f).await;
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 2);
+    let extension = &candidates[1].payload["extension"];
+    assert_eq!(
+        extension["previous_candidate_id"],
+        json!(candidates[0].event_id)
+    );
+    assert_eq!(extension["previous_covered"], 1);
+    assert_eq!(extension["covered"], 2);
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            4,
+            "two snapshots per run, no extra summary calls"
+        );
+        assert!(encode(&requests[2]).unwrap().len() + 256 <= WINDOW as usize);
+        assert!(encode(&requests[3]).unwrap().len() + 256 <= WINDOW as usize);
+        let input = requests[2]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let data: Value = serde_json::from_str(input.split_once('\n').unwrap().1).unwrap();
+        assert!(
+            data["prior_summary"]
+                .as_str()
+                .unwrap()
+                .contains("verified seed")
+        );
+        let entries = data["messages"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["message"]["content"], "b".repeat(70_000));
+    }
+    check_frozen_export(&f);
 }
 
 const DECLARED_WINDOW: u32 = 1_000_000;

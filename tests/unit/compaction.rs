@@ -919,8 +919,13 @@ fn l2_extension_only_adds_closed_tool_groups_with_known_outcomes() {
         )
         .unwrap()
     };
-    let coverage = plan(&view.sources, prior).unwrap();
+    let (coverage, new_ends) = plan(&view.sources, prior).unwrap();
     assert_eq!(coverage.len(), 3);
+    assert_eq!(
+        new_ends,
+        [3],
+        "never cut a new summary inside the tool group"
+    );
     let input = l2_summary_input_after(&view.messages, &view.sources, &coverage, prior).unwrap();
     let body: Value = serde_json::from_slice(&input).unwrap();
     assert_eq!(body["version"], 2);
@@ -937,8 +942,12 @@ fn l2_extension_only_adds_closed_tool_groups_with_known_outcomes() {
         let result = protected[2].tool_result.as_mut().unwrap();
         result.status = status.into();
         result.effect = effect.into();
-        let coverage = plan(&protected, prior).unwrap();
+        let (coverage, new_ends) = plan(&protected, prior).unwrap();
         assert_eq!(coverage.len(), 1);
+        assert!(
+            new_ends.is_empty(),
+            "reuse does not permit covering an unknown effect"
+        );
         assert!(l2_summary_input_after(&view.messages, &protected, &coverage, prior).is_err());
     }
 }

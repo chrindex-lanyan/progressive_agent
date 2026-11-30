@@ -1123,6 +1123,55 @@ impl RuntimeService {
         )
     }
 
+    fn fit_l2_input(
+        step: &Step,
+        view: &[Value],
+        sources: &[crate::compaction::MessageSource],
+        coverage: &crate::compaction::L2Coverage,
+        ends: &[usize],
+        prior: Option<(Uuid, usize, &str)>,
+    ) -> Result<Option<L2Input>, crate::compaction::PlanError> {
+        use crate::compaction;
+        let Some((&longest, shorter)) = ends.split_last() else {
+            return Ok(None);
+        };
+        let build = |end| {
+            let coverage = compaction::L2Coverage {
+                covered: coverage.covered[..end].to_vec(),
+                insertion_index: coverage.insertion_index,
+            };
+            let input = compaction::l2_summary_input_after(
+                view,
+                sources,
+                &coverage,
+                prior.map(|(_, count, summary)| (count, summary)),
+            )?;
+            let extension = prior.map(|(id, count, _)| compaction::L2Extension {
+                previous_candidate_id: id,
+                previous_covered: count as u32,
+                covered: end as u32,
+            });
+            Ok(Self::l2_input(step, coverage, input, extension))
+        };
+        if let Some(input) = build(longest)? {
+            return Ok(Some(input));
+        }
+        // Each new entry only appends bytes to a single JSON string in the
+        // provider body. Probe legal ends, not arbitrary message indices.
+        let (mut low, mut high) = (0, shorter.len());
+        let mut best = None;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if let Some(input) = build(shorter[mid])? {
+                best = Some(input);
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        Ok(best)
+    }
+
     fn l2_admission(
         step: &Step,
         before: usize,
@@ -1220,7 +1269,7 @@ impl RuntimeService {
                 continue;
             };
             let prior = Some((count, verified.rendered.as_str()));
-            let Some(mut coverage) = compaction::plan_l2_coverage_after(
+            let Some((mut coverage, new_ends)) = compaction::plan_l2_coverage_after(
                 view,
                 sources,
                 step.settings.compaction.l1_keep_recent_messages,
@@ -1257,19 +1306,16 @@ impl RuntimeService {
                         || (fallback_raw && Self::compaction_pressure(step, previous_bytes.len()).0)
                 };
                 if should_advance
-                    && let Ok(input) =
-                        compaction::l2_summary_input_after(view, sources, &coverage, prior)
+                    && let Ok(Some(next)) = Self::fit_l2_input(
+                        step,
+                        view,
+                        sources,
+                        &coverage,
+                        &new_ends,
+                        Some((id, count, verified.rendered.as_str())),
+                    )
                 {
-                    let extension = compaction::L2Extension {
-                        previous_candidate_id: id,
-                        previous_covered: count as u32,
-                        covered: coverage.len() as u32,
-                    };
-                    if let Some(next) =
-                        Self::l2_input(step, coverage.clone(), input, Some(extension))
-                    {
-                        return Ok(Some(next));
-                    }
+                    return Ok(Some(next));
                 }
             }
             if extension.is_none() {
@@ -1329,19 +1375,20 @@ impl RuntimeService {
                 u64::from(step.settings.max_requests).saturating_sub(owner.requests)
             }
         };
-        // Reserve space for the summary envelope. Wire escaping can expand it
-        // further, so the snapshot still checks the frozen model window.
+        // Retain the canonical input bound separately from the encoded
+        // provider body limit, which also counts the envelope and escaping.
         let max_summary_input = crate::compaction::L2_SUMMARY_INPUT_MAX_BYTES.min(
             (step.model.capabilities.context_window as usize)
                 .saturating_sub(2048)
                 .max(1),
         );
-        let coverage = match crate::compaction::plan_l2_coverage(
+        let (coverage, new_ends) = match crate::compaction::plan_l2_coverage_after(
             l1_view,
             sources,
             keep,
             &l1.skipped,
             max_summary_input,
+            None,
         ) {
             Ok(Some(coverage)) => coverage,
             Ok(None) => {
@@ -1369,8 +1416,22 @@ impl RuntimeService {
                     .await;
             }
         };
-        let input = match crate::compaction::l2_summary_input(l1_view, sources, &coverage) {
-            Ok(input) => input,
+        let initial = match Self::fit_l2_input(step, l1_view, sources, &coverage, &new_ends, None) {
+            Ok(Some(input)) => input,
+            Ok(None) => {
+                let mut detail = base_detail.clone();
+                detail["l2"] = json!({"stage": "snapshot", "reason": "request_invalid"});
+                return self
+                    .l2_failure(
+                        session,
+                        failure,
+                        "l2_summary_request_invalid",
+                        detail,
+                        fallback_raw,
+                        manual,
+                    )
+                    .await;
+            }
             Err(_) => {
                 return self
                     .l2_failure(
@@ -1383,20 +1444,6 @@ impl RuntimeService {
                     )
                     .await;
             }
-        };
-        let Some(initial) = Self::l2_input(step, coverage, input, None) else {
-            let mut detail = base_detail.clone();
-            detail["l2"] = json!({"stage": "snapshot", "reason": "request_invalid"});
-            return self
-                .l2_failure(
-                    session,
-                    failure,
-                    "l2_summary_request_invalid",
-                    detail,
-                    fallback_raw,
-                    manual,
-                )
-                .await;
         };
         let advanced = self
             .advance_l2(

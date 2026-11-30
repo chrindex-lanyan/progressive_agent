@@ -8,10 +8,10 @@
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
 | 2. Core、存储与 Workbench | 0 | 0 | 2 | 1 组（5 项） | 3 |
-| 3. Runtime、Provider 与团队 | 0 | 0 | 6 | 1 组（8 项） | 7 |
+| 3. Runtime、Provider 与团队 | 0 | 0 | 5 | 1 组（8 项） | 6 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 1 | 1 组（5 项） | 2 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 6 | 1 组（9 项） | 7 |
-| **合计** | **0** | **0** | **15** | **5 组（28 项）** | **20** |
+| **合计** | **0** | **0** | **14** | **5 组（28 项）** | **19** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -63,10 +63,6 @@
 #### `[P2] DEF-RT-16` `TA-002` `tools=false` 派发存在目录竞态，跳过原因对 UI 不可见 `［S-3 退役］`
 - **位置**：[src/runtime/team_coordinator.rs:195-198,742-761,791-817](../src/runtime/team_coordinator.rs#L742-L761)
 - **修复方案（`M`）**：锁外预解析 `ActiveModel` 并在 `TeamActivity` 暴露最近跳过原因（或随 `S-3` 移除）。
-
-#### `[P2] DEF-RT-17` L2 摘要输入未按转义后的编码字节收缩
-- **已处理**：[摘要推进](../src/runtime/turn.rs#L1235-L1274)在软压力或 `/compact` 下可扩展已验证前缀，仍为主请求保留额度，[验证推进与精确复用](../tests/unit/runtime/l2_fallback.rs#L708-L721)。[候选扫描](../src/runtime/turn.rs#L1172-L1287)遇到与当前视图不兼容的候选会检查较早的匹配项，保留存储错误传播；[回环回归](../tests/unit/runtime/l2_fallback.rs#L723-L860)验证关闭 L1 后从较早前缀推进、恢复主请求并保持冻结回放。
-- **剩余方案（`M`）**：[摘要请求](../src/runtime/turn.rs#L1098-L1124)按编码后实际字节（含转义）收缩输入。
 
 #### `[P3] DEF-RT-18` 有效清理项（8 项）
 - **`Quick Fix`**（5 项）：[sse.rs:284-298](../src/providers/sse.rs#L284-L298) `:` 注释行前移 UTF-8 校验；[discovery.rs:403-406](../src/providers/discovery.rs#L403-L406) 满 1024 条 off-by-one；[questions.rs:407,472-479](../src/runtime/questions.rs#L472-L479) 截止临界点一次判定；[jobs.rs:478-503,706-725](../src/jobs.rs#L478-L503) 已有前台回复跳过多余 `job_completion` 唤醒；[team_tools.rs:980](../src/runtime/team_tools.rs#L980) 审计 `effect` 修正。
@@ -138,6 +134,15 @@
 - **Runtime / KB / 工具与预览（12 P2 + 2 P3）**：`DEF-RT-09`（`automation_tick` 单会话错误隔离）、`DEF-RT-10`（`self.remaining()` 纳入 `not_sent` 预算结算）、`DEF-RT-12`（修复忙成员统计前误剔除排除任务）、`DEF-RT-13`（校验技能前置并移除生产路径 `manual_started`）、`DEF-KB-03`（补齐 `require_workspace_active()` + 10 处 SQL 统一 `w.lifecycle != 'active'`）、`DEF-TOOL-03/04`（`inspect_pdf` 有界防炸弹与几何校验、`preflight_zip` 统一 64 KiB 分块与宏/加密拦截）、`DEF-TOOL-05/06/07`（拆分 `trusted_bwrap` 与允许 `/usr` 软链的 `trusted_system_python` 且全禁 `0o6022`、双向拒绝工作区/数据目录重叠、取消 Poppler `23.12.0` 与 LibreOffice 40 位 git `buildid` 精确锁死并补 `available()` 真实探测）、`DEF-TOOL-08`（`Fsetstat & 0o0777` + 非撤权 1s 清理 `.pa-*.tmp`）、`DEF-TOOL-09`（统一 `abort_before_publish` 并修正 `binary_publication.rs:55`）、`DEF-TOOL-11`（免除宿主机 `PATH ..` 误杀 + `BashReceipt` 重试 `EINTR`）。
 - **WebUI 审美重构与前端修复（5 P2 + 1 P3）**：完成 Alabaster & Obsidian 零构建双主题纯 CSS 重塑（清零 `styles.css` 全部硬编码冷蓝与 `DEF-UI-09` 深色 KB SVG 不可读），同步修复 `DEF-UI-04`（Harness 失败关闭 CAS）、`DEF-UI-05`（重置双重校验运行参数锁）、`DEF-UI-06`（拆工作区读写能力并消首帧横幅闪烁）、`DEF-UI-08`（无刷新/切工作区登录页闪烁）、`DEF-UI-07`（4 处 `setText` 改用 `status()` 修复技能状态着色）。
 - **文档门禁与误报清理**：清理 14 份过期文档、修正 20 处断链与 `THIRD_PARTY_NOTICES.md`，剔除 5 项经核实为误报或过度防御噪音的条目（`deleted` 逻辑回收站可读、`journal_cache_max_bytes` 上限、`PC-002`、`python-deepseek` 重复头名校验、`RpcError deny_unknown_fields`）。
+
+### Wave 2：Runtime 与上下文压缩
+
+<a id="def-rt-17"></a>
+
+- **`DEF-RT-17`（P2）**：L2 摘要保持原有输入上限、请求额度和冻结回放格式，三个行为均已验收。
+  - [摘要推进](../src/runtime/turn.rs#L1284-L1330)支持从已验证前缀手动扩展或在旧摘要仍有软压力时自动扩展。[回环回归](../tests/unit/runtime/l2_fallback.rs#L847-L860)验证压力解除后只复用旧摘要。
+  - [候选扫描](../src/runtime/turn.rs#L1221-L1270)遇到视图不兼容时继续检查较早候选，仍传播存储错误。[L1 切换回归](../tests/unit/runtime/l2_fallback.rs#L862-L999)验证重新摘要并恢复主请求。
+  - [请求预算](../src/runtime/turn.rs#L1098-L1173)使用包含转义的实际请求体和原窗口余量，只在[已有合法边界](../src/compaction.rs#L887-L1018)中收缩。[初始及递进回归](../tests/unit/runtime/l2_fallback.rs#L170-L302)验证最大可发送前缀、精确复用和冻结导出；[无合法边界回归](../tests/unit/runtime/l2_fallback.rs#L110-L168)保持回落或暂停。
 
 ### Wave 2：KB 与历史授权
 

@@ -882,8 +882,11 @@ pub fn plan_l2_coverage(
         max_input_bytes,
         None,
     )
+    .map(|draft| draft.map(|(coverage, _)| coverage))
 }
 
+/// Return the maximal canonical coverage and the ordered legal ends for a
+/// new summary request. An already covered prefix is not itself a new end.
 pub(crate) fn plan_l2_coverage_after(
     messages: &[Value],
     sources: &[MessageSource],
@@ -891,7 +894,7 @@ pub(crate) fn plan_l2_coverage_after(
     l1_skipped: &[PlanSkipped],
     max_input_bytes: usize,
     prior: Option<(usize, &str)>,
-) -> Result<Option<L2Coverage>, PlanError> {
+) -> Result<Option<(L2Coverage, Vec<usize>)>, PlanError> {
     // No prefix-changing transform has been admitted for opaque continuation.
     // A new user turn is not a state-clearing boundary.
     if has_provider_continuation(messages) {
@@ -927,6 +930,7 @@ pub(crate) fn plan_l2_coverage_after(
     let mut calls = BTreeSet::new();
     let mut unresolved_calls = BTreeSet::new();
     let mut selected_end = 0;
+    let mut new_ends = Vec::new();
     for (index, (message, source)) in messages[1..].iter().zip(sources).enumerate() {
         if source.event_id.is_nil() {
             return Err(PlanError::Structure);
@@ -984,6 +988,7 @@ pub(crate) fn plan_l2_coverage_after(
                 limit = index;
             } else if unresolved_calls.is_empty() {
                 selected_end = index + 1;
+                new_ends.push(selected_end);
             }
         }
     }
@@ -1004,10 +1009,13 @@ pub(crate) fn plan_l2_coverage_after(
             })
         })
         .collect::<Result<_, PlanError>>()?;
-    Ok(Some(L2Coverage {
-        covered,
-        insertion_index: 0,
-    }))
+    Ok(Some((
+        L2Coverage {
+            covered,
+            insertion_index: 0,
+        },
+        new_ends,
+    )))
 }
 
 pub(crate) fn l2_summary_entry(message: &Value, event_id: Uuid, seq: &str, kind: &str) -> Value {

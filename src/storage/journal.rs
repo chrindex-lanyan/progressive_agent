@@ -185,6 +185,7 @@ pub(super) struct RecentEvents {
 
 struct RecentEvent {
     event: JournalEvent,
+    bytes: usize,
     checked: Option<Box<(JournalPointVersion, u64)>>,
 }
 
@@ -224,10 +225,16 @@ impl RecentEvents {
         if bytes > MAX_RECENT_EVENT_BYTES {
             return;
         }
-        self.entries
-            .retain(|entry| entry.event.event_id != event.event_id);
+        self.entries.retain(|entry| {
+            if entry.event.event_id != event.event_id {
+                return true;
+            }
+            self.bytes -= entry.bytes;
+            false
+        });
         self.entries.push_back(RecentEvent {
             event: event.clone(),
+            bytes,
             checked: None,
         });
         self.bytes += bytes;
@@ -235,9 +242,7 @@ impl RecentEvents {
             let Some(dropped) = self.entries.pop_front() else {
                 break;
             };
-            self.bytes = self
-                .bytes
-                .saturating_sub(serde_json::to_vec(&dropped.event).map_or(0, |line| line.len()));
+            self.bytes -= dropped.bytes;
         }
     }
 }

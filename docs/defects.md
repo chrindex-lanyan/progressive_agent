@@ -7,11 +7,11 @@
 | 域 | P0（门禁/阻断） | P1（高优功能/数据/挂死） | P2（中优缺陷/性能/体验） | P3（有效清理项） | 剩余合计 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（5 项） | 1 |
+| 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（4 项） | 1 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（8 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（5 项） | 1 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（9 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（28 项）** | **11** |
+| **合计** | **0** | **0** | **6** | **5 组（27 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -28,8 +28,8 @@
 
 ### 2.2 Core、存储持久化、Workbench 与接入传输（`DEF-CORE`）
 
-#### `[P3] DEF-CORE-07` 有效清理项（5 项）
-- **`Quick Fix`**（2 项）：[src/storage/session_retention.rs:109](../src/storage/session_retention.rs#L109) & [session_retirement.rs:667](../src/storage/session_retirement.rs#L667) 文案改 `{DATABASE_SCHEMA_VERSION}`；[src/storage/journal.rs:191-206](../src/storage/journal.rs#L191-L206) `RecentEvents::remember` 去重扣减原 `self.bytes`。
+#### `[P3] DEF-CORE-07` 有效清理项（4 项）
+- **`Quick Fix`**（1 项）：[session_retention.rs:109](../src/storage/session_retention.rs#L109) 和 [session_retirement.rs:667](../src/storage/session_retirement.rs#L667) 文案改 `{DATABASE_SCHEMA_VERSION}`。
 - **`Defer`**（3 项）：`transcript_event` 单条缓存切卡重扫；`session.metadata`/`session.list` 补 `archived_at`/`retention` 与 `src/workspaces*.rs` `Mutex::lock().unwrap()`；`ingress.settings.save/reset` 冲突补 `current_revision_token`。
 
 ---
@@ -146,7 +146,7 @@
 <a id="def-core-03-assets"></a>
 
   - **普通会话资产**：[锁内授权与返回前复查](../src/core.rs#L3484-L3507)仍保护会话和文档归属。[RPC 回归](../tests/unit/core/asset_request.rs#L72)覆盖多个不对齐页、原有游标及 EOF、稳定文件只全验一次、缓存不授予新权限、同尺寸损坏拒绝交付。
-  - **文档 Grant**：[下载](../src/core/attachment_grants.rs#L141-L223)锁外读取原件，交付前重查同一授权、两端生命周期及登录。续页通过[既有事件索引](../src/storage/journal.rs#L1038-L1091)定位审计；在支持文件版本复用且命中时只核对该条记录，日志变化或未命中仍完整验证。保留同登录 `download_id`、首次单次耐久审计和精确消费绑定（[契约](implementation/sessions.md#session-document-grants)）。[RPC 回归](../tests/unit/core/operator_session_controls.rs#L78)重组跨块文件并验证撤权；[日志回归](../tests/unit/storage/committed_boundary.rs#L494-L541)验证锚点复用、追加后回退和损坏拒绝。
+  - **文档 Grant**：[下载](../src/core/attachment_grants.rs#L141-L223)锁外读取原件，交付前重查同一授权、两端生命周期及登录。续页通过[既有事件索引](../src/storage/journal.rs#L1043-L1095)定位审计；在支持文件版本复用且命中时只核对该条记录，日志变化或未命中仍完整验证。保留同登录 `download_id`、首次单次耐久审计和精确消费绑定（[契约](implementation/sessions.md#session-document-grants)）。[RPC 回归](../tests/unit/core/operator_session_controls.rs#L78)重组跨块文件并验证撤权；[日志回归](../tests/unit/storage/committed_boundary.rs#L529-L576)验证锚点复用、追加后回退和损坏拒绝。
 
 - **`DEF-CORE-04`（P2）**：两层 Workbench [共用输出编码](../src/workbench_worker.rs#L630)，超过 1 MiB 的回执返回 `-32041`，仅当错误帧装不下原 `id` 时降为 `null`。超限会话通知在原客户端及工作区路由上换成已有的轻量 `session.state` 提示，保留真实的生命周期与修订，不改变队列滞后处理。真实 UDS 回归覆盖[两层回执](../tests/native_workspace_service.rs#L1549)和[两层通知](../tests/native_workspace_service.rs#L1596-L1605)超限，同一连接可继续收取事件和读状态；[WebUI 对账用例](../plugins/webui/tests/frontend/events.test.mjs#L109)确认提示触发读窗而非重连。
 
@@ -161,6 +161,10 @@
 - **`DEF-CORE-06` 临时导出下载（P2）**：会话与 KB [共用缓存](../src/exports.rs#L308-L405)，写入时生成内存分块摘要；下载核对私有文件身份、长度和版本，只读取并校验本页所需的块。作用域、过期、审计和响应不变。[会话回归](../tests/unit/exports/tests.rs#L835)覆盖跨块字节、EOF、离线校验与同尺寸变化拒绝；[KB RPC 回归](../tests/kb_export.rs#L814)覆盖分页、作用域与主体。
 
 - **`DEF-CORE-07`（P3，通用 Host 回退）**：[通用 Host 写出](../src/host.rs#L885-L906)复用 `DEF-CORE-04` 的[协议回退编码](../crates/plugin-protocol/src/lib.rs#L115-L132)。超限回执返回 `-32041`；仅当错误帧放不下原 `id` 时置为 `null`。[内存管道回归](../tests/unit/host.rs#L902)确认错误帧可在原有上限下解码、超限通知照旧跳过，下一条正常回执仍可读。
+
+<a id="def-core-07-recent-events"></a>
+
+- **`DEF-CORE-07`（P3，近期事件缓存）**：[替换与淘汰](../src/storage/journal.rs#L224-L247)均扣减条目入缓存时计入的编码字节，淘汰不再重新序列化。条数与字节上限不变，未命中仍走原有日志验证。[临时存储回归](../tests/unit/storage/committed_boundary.rs#L493-L525)重复记入同一已提交事件，两条仍在预算内的事件都保留，字节不累加，读取另一条无需扫描日志。
 
 ### Wave 2：原生文件与文档工具
 

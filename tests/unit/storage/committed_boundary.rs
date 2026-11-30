@@ -489,6 +489,41 @@ fn recent_identity_cache_is_bounded_and_never_an_authority() {
     );
 }
 
+#[test]
+fn recent_identity_cache_reinsertion_does_not_charge_twice() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store
+        .create_session(Uuid::new_v4(), "recent cache reinsertion")
+        .unwrap()
+        .id;
+    let retained = append_audit(&mut store, session, "keep this event hot");
+    let repeated = append_audit(
+        &mut store,
+        session,
+        &"\"".repeat(MAX_RECENT_EVENT_BYTES / 4),
+    );
+    let size = |event: &JournalEvent| serde_json::to_vec(event).unwrap().len();
+    let repeated_bytes = size(&repeated);
+    // Exercise the cache directly using the same committed event. Stale
+    // charges across these reinsertions would exhaust the whole byte budget.
+    for _ in 0..(MAX_RECENT_BYTES / repeated_bytes + 1) {
+        store.remember_recent(&repeated);
+    }
+    assert_eq!(
+        store.recent_cache_for_test(),
+        (2, size(&retained) + repeated_bytes)
+    );
+    let before = journal_scan_count_for_test();
+    let resolved = store
+        .committed_event_in(session, retained.event_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved.event_id, retained.event_id);
+    assert_eq!(resolved.seq, retained.seq);
+    assert_eq!(journal_scan_count_for_test(), before);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn checked_receipts_reuse_unchanged_journal_and_reject_damage() {

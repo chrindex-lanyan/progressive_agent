@@ -747,6 +747,43 @@ test('proposal CAS conflict requires explicit detail reread and keeps draft', as
   assert.equal(f.calls.some(call => call.method === 'kb.item.update'), false);
 });
 
+test('proposal approval reports an archived target and keeps rejection available', async t => {
+  const proposal = proposalBase('prop-archived-target', {target_item_id:'item-archived'});
+  const f = fixture(t, [...KB_CAPABILITIES, KB_REVIEW_READ, KB_REVIEW_WRITE], (method, params) => {
+    if (method === 'kb.item.get' && params.id === proposal.target_item_id) {
+      throw Object.assign(new Error('item not found'), {data:{scope:'workspace',code:'kb_item_not_found'}});
+    }
+    const base = kbBaseReply(method, params);
+    if (base !== undefined) return base;
+    if (method === 'kb.proposal.list') return {scope:'workspace',total:1,offset:0,limit:20,proposals:[proposal]};
+    if (method === 'kb.proposal.get') return {scope:'workspace',proposal};
+    if (method === 'kb.proposal.approve') {
+      throw Object.assign(new Error('target item is archived'), {data:{scope:'workspace',code:'kb_item_archived'}});
+    }
+    throw new Error('unexpected ' + method);
+  });
+  let status;
+  const view = createKbView(f.state, {rpc:f.rpc, onStatus:(message, kind) => { status = {message,kind}; }});
+  assert.equal(await view.load(), true);
+  const queue = f.node('settings-kb-review-list');
+  for (let i = 0; i < 40 && (view.isReviewBusy() || !queue.textContent.includes('New title')); i++) await new Promise(resolve => setTimeout(resolve, 0));
+  descendants(queue).find(node => node.tagName === 'BUTTON' && node.textContent === '打开提案').onclick();
+  for (let i = 0; i < 40 && view.isReviewBusy(); i++) await new Promise(resolve => setTimeout(resolve, 0));
+  const approve = f.node('settings-kb-review-approve');
+  const reason = f.node('settings-kb-review-reject-reason');
+  reason.value = 'Target was archived';
+  assert.equal(approve.disabled, false);
+  const before = f.calls.length;
+  approve.onclick();
+  for (let i = 0; i < 40 && view.isReviewBusy(); i++) await new Promise(resolve => setTimeout(resolve, 0));
+  assert.match(status.message, /目标条目已归档.*可以拒绝/);
+  assert.equal(status.kind, 'is-error');
+  assert.deepEqual(f.calls.slice(before), [{method:'kb.proposal.approve',params:{scope:'workspace',proposal_id:proposal.id,expected_revision:1}}]);
+  assert.equal(view.data().selectedProposal.status, 'pending_review');
+  assert.equal(f.node('settings-kb-review-reject').disabled, false);
+  assert.equal(reason.value, 'Target was archived');
+});
+
 test('late proposal detail cannot overwrite a new session state', async t => {
   const proposal = proposalBase('prop-late');
   let releaseGet, getCalls = 0;

@@ -8900,6 +8900,12 @@ fn record_archive_preserves_history_and_filters_both_scopes() {
             "kb.item.archive",
             json!({"scope":scope,"id":id,"expected_revision":approval["item"]["revision"]}),
         );
+        let replay = fixture.ok(
+            "kb.proposal.approve",
+            json!({"scope":scope,"proposal_id":replacement,"expected_revision":1}),
+        );
+        assert_eq!(replay["proposal"], approval["proposal"]);
+        assert!(replay.get("item").is_none());
         fixture.ok("kb.proposal.archive",json!({"scope":scope,"id":replacement,"expected_revision":approval["proposal"]["revision"]}));
         fixture.err("kb.item.get", json!({"scope":scope,"id":id}));
         assert_eq!(
@@ -8916,6 +8922,77 @@ fn record_archive_preserves_history_and_filters_both_scopes() {
         );
         assert_eq!(detail["item"]["body"], "archive body");
         assert_eq!(detail["item"]["archived"], true);
+    }
+}
+
+#[test]
+fn proposal_approval_distinguishes_archived_target_from_deleted() {
+    let fixture = fixture();
+    let (category, _) = fixture.category("Legacy proposals", None);
+    for archived in [true, false] {
+        let (target, revision) = fixture.item(category, "Target", "body", "active");
+        let created = fixture.ok(
+            "kb.proposal.create",
+            json!({"target_item_id":target,"base_revision":revision,
+                "candidate":{"title":"Pending"},"reason":"before target changed"}),
+        );
+        let proposal_id = &created["proposal"]["id"];
+        let expected_revision = &created["proposal"]["revision"];
+        let item_detail =
+            || fixture.ok("kb.item.get", json!({"id":target,"include_archived":true}));
+        let before_item = if archived {
+            // Reproduce a legacy archive which predated the pending-proposal guard.
+            let conn =
+                rusqlite::Connection::open(fixture._root.path().join("data/storage.sqlite3"))
+                    .unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE kb_items SET archived=1,revision=revision+1 WHERE id=?1",
+                    [target.to_string()],
+                )
+                .unwrap(),
+                1
+            );
+            let item = item_detail();
+            assert_eq!(item["item"]["archived"], true);
+            Some(item)
+        } else {
+            fixture.ok(
+                "kb.item.delete",
+                json!({"id":target,"expected_revision":revision,
+                "confirm":true,"operation_id":Uuid::new_v4()}),
+            );
+            None
+        };
+        let read_review_state = || {
+            [
+                fixture.ok("kb.proposal.get", json!({"proposal_id":proposal_id})),
+                fixture.ok("kb.audit.list", json!({})),
+            ]
+        };
+        let before = read_review_state();
+        let error = fixture.err(
+            "kb.proposal.approve",
+            json!({"proposal_id":proposal_id,"expected_revision":expected_revision}),
+        );
+        assert_eq!(error.code, wire::CONFLICT);
+        assert_eq!(read_review_state(), before);
+        if let Some(item) = before_item {
+            assert_eq!(static_code(&error), "kb_item_archived");
+            assert_eq!(item_detail(), item);
+            let rejected = fixture.ok(
+                "kb.proposal.reject",
+                json!({"proposal_id":proposal_id,
+                "expected_revision":expected_revision,"reason":"Target archived"}),
+            );
+            assert_eq!(rejected["proposal"]["status"], "rejected");
+            assert_eq!(item_detail(), item);
+        } else {
+            assert_eq!(static_code(&error), "kb_proposal_base_mismatch");
+            assert_eq!(error.data.unwrap()["current_revision"], 0);
+            let missing = fixture.err("kb.item.get", json!({"id":target,"include_archived":true}));
+            assert_eq!(static_code(&missing), "kb_item_not_found");
+        }
     }
 }
 

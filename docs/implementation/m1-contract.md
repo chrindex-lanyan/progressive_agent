@@ -374,6 +374,8 @@ kb.category.list 仅返回当前 workspace 已有分类的 id/parent_id/name/dep
 
 v28 新增 `kb.item.archive` 与 `kb.proposal.archive`，按 `expected_revision` 人工归档工作区或全局记录。若目标条目有未归档的待审提案，`kb.item.archive` 返回 `kb_proposal_pending`，不修改条目或提案；先审核或归档提案后再重试。待审、已批准和已拒绝的提案均可归档；归档保留原审核状态及内容，归档待审提案不会再被批准，也不占用待审唯一名额。`kb.item.list`、`kb.search` 与 `kb.proposal.list` 默认不显示归档，可显式用 `include_archived` 或 `archived_only` 查看。三种查询支持 `tag_ids`，标签目录用 `kb.tag.list`。归档不等同删除，也不会移除 SQLite 中的数据。
 
+审批待审提案时，若同一作用域的目标条目过去已归档，`kb.proposal.approve` 返回 `kb_item_archived`，不修改条目、提案或审计；仍可拒绝或归档该提案。真正缺失的已有目标仍返回 `kb_proposal_base_mismatch`（`current_revision: 0`）；已批准提案的回放行为不变。
+
 资料库使用共用的 Core SQLite，多表行数据、索引及全文索引估算分别归属具体作用域，默认工作区 100 MiB、全局 500 MiB。`kb.observe.summary` 的 `storage` 分开报告内容估算 `estimated_bytes`、内容限额 `limit_bytes` 与运营账本 `ledger_bytes`；内容限额只统计内容行。`kb_audits`/`kb_ops` 是有界运营账本，不占内容配额，因此旧库超限或内容额度用尽时，审计/运维记录也不会阻塞内容写入、导出或清理。审计每 scope 保留最近 1024 行，操作回执每 scope 保留最近 256 行且合计不超过 4 MiB（不含组织整理记录与进行中整理请求的候选回执；组织整理仍受自身每来源 128 条上限约束）。`kb_ops` 每条最多保存 64 KiB 的响应：超出时存有界重放投影并附 `_pa_ledger`（原始字节数与 SHA-256），更早的 operation_id 不再逐字节重放。共享页和 WAL 无法准确归属，这不是整个数据库文件的硬上限。普通事务的内容净增长超限会整体回滚；旧库超限仍可读取和做必要清理。现有显式内容上限仍独立生效。
 
 kb.scope.archive/restore 仅 workspace，严格 confirm=true、可选非 nil operation_id。相同状态 changed=false，仅真实跃迁写审计；重复 operation 回放原响应，异参冲突。真实跃迁在同一 IMMEDIATE 内检查活动 run、未消费输入、成员/派发/后台作业和 merge job；该 KB-local 入口的忙状态仍是观测计数，不替代独立 workspace.archive 的完整执行准入。归档禁止 KB 写，保留读/search/revisions/proposals/audit/export；恢复保留 UUID/revision，不批准提案或恢复 Grant。

@@ -4193,7 +4193,15 @@ impl Storage {
             }
             let candidate = normalize_candidate(proposal.candidate.clone(), scope, limits)?;
             let target = proposal.target_item_id;
-            let current = get_item_row(tx, &scope_id_for_closure, target)?;
+            let current = get_item_row_any(tx, &scope_id_for_closure, target)?;
+            if current.as_ref().is_some_and(|row| row.archived) {
+                return Err(conflict(
+                    scope,
+                    "target_item_id",
+                    "kb_item_archived",
+                    "target item is archived; reject or archive the proposal",
+                ));
+            }
             let before = usage_bytes(tx, &scope_id_for_closure).map_err(storage_error)?;
             let applied_revision;
             if let Some(current) = current {

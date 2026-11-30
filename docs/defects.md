@@ -10,8 +10,8 @@
 | 2. Core、存储与 Workbench | 0 | 0 | 2 | 1 组（5 项） | 3 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 6 | 1 组（8 项） | 7 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 1 | 1 组（5 项） | 2 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 8 | 1 组（9 项） | 9 |
-| **合计** | **0** | **0** | **17** | **5 组（28 项）** | **22** |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 7 | 1 组（9 项） | 8 |
+| **合计** | **0** | **0** | **16** | **5 组（28 项）** | **21** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -100,10 +100,6 @@
 - **位置**：[src/storage/kb.rs:80-98,10965,11044](../src/storage/kb.rs#L80-L98)
 - **修复方案（`S`）**：活跃工作区/全局 scope 启动时执行一次有界裁剪（或随 `S-2` 直接退役 `kb_audits`/`kb_ops`）。
 
-#### `[P2] DEF-KB-07` `KB-008` 审批遗留已归档目标的错误不明确
-- **已验证**：条目归档与提案创建[共用待审判定](../src/storage/kb.rs#L2999-L3012)。[双作用域回归](../tests/unit/kb.rs#L8813)确认有未归档待审提案时返回 `kb_proposal_pending`，条目、提案、审计均不变，处理后可归档。[历史查询回归](../tests/unit/kb_revision_query.rs#L99)确认归档遵守 `revision_retention`，重复归档不再产生修订。
-- **剩余**：[提案审批](../src/storage/kb.rs#L4144)应对遗留已归档目标返回 `kb_item_archived`。
-
 #### `[P2] DEF-KB-09` KB 合并应用提交阶段触发配额超限时卡死在 `applying` `［S-2 退役］`
 - **位置**：[src/storage/kb.rs:5619,5853-5892](../src/storage/kb.rs#L5853-L5892)、[src/storage/kb_quota.rs:301-314](../src/storage/kb_quota.rs#L301-L314)
 - **修复方案（`S`–`M`）**：`RELEASE merge_unit` 前校验配额，超额回滚 savepoint 并落库 `partial`（或随 `S-2` 退役合并引擎与配额表）。
@@ -147,9 +143,13 @@
 - **WebUI 审美重构与前端修复（5 P2 + 1 P3）**：完成 Alabaster & Obsidian 零构建双主题纯 CSS 重塑（清零 `styles.css` 全部硬编码冷蓝与 `DEF-UI-09` 深色 KB SVG 不可读），同步修复 `DEF-UI-04`（Harness 失败关闭 CAS）、`DEF-UI-05`（重置双重校验运行参数锁）、`DEF-UI-06`（拆工作区读写能力并消首帧横幅闪烁）、`DEF-UI-08`（无刷新/切工作区登录页闪烁）、`DEF-UI-07`（4 处 `setText` 改用 `status()` 修复技能状态着色）。
 - **文档门禁与误报清理**：清理 14 份过期文档、修正 20 处断链与 `THIRD_PARTY_NOTICES.md`，剔除 5 项经核实为误报或过度防御噪音的条目（`deleted` 逻辑回收站可读、`journal_cache_max_bytes` 上限、`PC-002`、`python-deepseek` 重复头名校验、`RpcError deny_unknown_fields`）。
 
-### Wave 2：KB 导出
+### Wave 2：KB 归档与导出
 
-- **`DEF-KB-08`（P2，`KB-010/011`）**：[条目](../src/storage/kb.rs#L11968-L12013)和[变更提案](../src/storage/kb.rs#L12168-L12212)快照透传已有 `archived` 布尔值，保留独立的 `status` 和原有导出范围。[Core 下载回归](../tests/kb_export.rs#L753)确认同一条目和提案归档前为 `false`、归档后仍在 ZIP 中且为 `true`；[导出契约](implementation/m1-contract.md#kb-export)已明确此字段。
+- **`DEF-KB-07`（P2，`KB-008`）**：三个归档与审核行为已验证，见[接口契约](implementation/m1-contract.md#归档合并与导出)。
+  - [历史查询回归](../tests/unit/kb_revision_query.rs#L99)确认归档遵守 `revision_retention`，重复归档不再产生修订。
+  - 条目归档与提案创建[共用待审判定](../src/storage/kb.rs#L2999-L3012)；[双作用域回归](../tests/unit/kb.rs#L8813)确认有未归档待审提案时返回 `kb_proposal_pending`，条目、提案、审计不变，处理后可归档。
+  - [提案审批](../src/storage/kb.rs#L4196-L4204)区分遗留已归档与缺失目标。[临时库](../tests/unit/kb.rs#L8929)确认前者返回 `kb_item_archived` 且不写入，仍可拒绝；后者和[已批准回放](../tests/unit/kb.rs#L8903-L8908)维持原行为。[WebUI 回归](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L750)确认中文提示、拒绝可用且不自动重试。
+- **`DEF-KB-08`（P2，`KB-010/011`）**：[条目](../src/storage/kb.rs#L11991-L12033)和[变更提案](../src/storage/kb.rs#L12191-L12231)快照透传已有 `archived` 布尔值，保留独立的 `status` 和原有导出范围。[Core 下载回归](../tests/kb_export.rs#L753)确认同一条目和提案归档前为 `false`、归档后仍在 ZIP 中且为 `true`；[导出契约](implementation/m1-contract.md#kb-export)已明确此字段。
 
 ### Wave 2：Core 会话与 Workbench
 

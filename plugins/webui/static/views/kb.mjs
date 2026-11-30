@@ -622,6 +622,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       kb_proposal_reason_invalid: '变更原因不能包含 NUL。',
       kb_proposal_digest_mismatch: '候选摘要校验失败；请重新读取提案，不会自动覆盖。',
       kb_scope_archived: '当前知识库已归档，只读；审核写入被拒绝。',
+      kb_item_archived: '目标条目已归档，不能批准。可以拒绝或归档此提案。',
       kb_item_not_found: '目标条目不存在（可能已删除）；请重新读取提案。',
     };
     return messages[code] ?? (String(error?.message ?? error).slice(0, 700) + '；没有自动重试。');

@@ -650,7 +650,7 @@ Full export 不含 wake outbox、不授予调度恢复权限，中断 auxiliary 
 
 `tasknode_reminder_occurrences` 已用于 FR-LOOP-17 后端周期提醒（活动 step 惰性、仅 task.plan.set registry、无额外 Owner/run/wake/model、missed 最新、last_* 单调、self_stop 不叠加）；
 
-`tasknode.reminder.configure` 支持 60..86400 interval CAS，只改 interval、必要时初始化基线，不改 plan revision/节点/审计；RPC 已实现，WebUI 未提供编辑入口（`685bf15` 已删除编辑链路，团队面板只读显示周期），因此“CAS 冲突保留草稿并 needsReload、显式重读后才允许保存”的 UI 行为不再是当前能力；无自动保存/timer/kick。
+`tasknode.reminder.configure` 支持 60..86400 interval CAS，只改 interval、必要时初始化基线，不改 plan revision/节点/审计；RPC 已实现，WebUI 已移除此 RPC 的编辑入口（团队面板只读显示周期），因此“CAS 冲突保留草稿并 needsReload、显式重读后才允许保存”的 UI 行为不再是当前能力；无自动保存/timer/kick。
 
 tool-less 活动 step 可清过期 lease，但不创建/注入 occurrence、不更新 last、不唤醒；v6 未发布开发 occurrence 默认 600，不推导其他旧周期，旧 snapshot 不一致 fail-closed。
 

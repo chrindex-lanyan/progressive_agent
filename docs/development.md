@@ -321,7 +321,7 @@ TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile optional  # Rust 
 TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile all       # 顺序跑完以上四项（可加 --dry-run 只看命令）
 ~~~
 
-> 提示：当前 `HEAD 530bb94` 上 `scripts/browser_smoke_webui.py` 存在 schema 35 vs 36 滞后问题（见 [DEF-GATE-01](defects.md)），修复前 `unit`/`browser` 中的 `test_browser_smoke_webui` 会报错。另注意 `verify_local.py` 暂未自动包含 `plugins/python-deepseek`（见 [DEF-GATE-07](defects.md)）。
+> 迁移前审计时，浏览器烟测仍按 schema 35 校验，而 Core 已升至 36（`DEF-GATE-01`）。Wave 1 已修复此问题，见[门禁实测](implementation/validation.md#wave-1-validation-20261130)。`verify_local.py` 仍未纳入 `plugins/python-deepseek` 的测试（见 [DEF-GATE-07](defects.md)）。
 
 ### 7.2 常用单项命令
 

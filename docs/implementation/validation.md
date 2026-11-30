@@ -1,12 +1,14 @@
 # 验证基线与门禁现状
 
-> 本页区分两件事：**（1）当前 `HEAD 530bb94` 的实测门禁状态**，以及 **（2）历次功能交付的历史验证快照**。历史“全绿”快照不等于当前提交依然全绿；本地模拟（loopback）通过也不等于真实线上模型可用。
+> 本页记录迁入 GitCode 前的实测结果，包括 Wave 1 修复后的门禁和更早的里程碑验收。历史“全绿”不代表当前提交已通过；本地回环模拟（loopback）通过也不等于真实线上模型可用。
 
 ---
 
-## 1. 当前工作区实测门禁（2026-11-30，`HEAD 530bb94` + Wave 1 / Tier 1 / WebUI 审美落地）
+<a id="wave-1-validation-20261130"></a>
 
-下表为本机实际执行结果（环境：Linux x86_64、Rust `1.95.0`、Node `v24.22.1`、Python `3.13.5`，`cargo fetch --locked` 补齐离线缓存后离线复验）：
+## 1. 迁移前门禁实测（2026-11-30，Wave 1 / Tier 1 / WebUI 审美落地后）
+
+下表为当时本机实际执行结果（环境：Linux x86_64、Rust `1.95.0`、Node `v24.22.1`、Python `3.13.5`，`cargo fetch --locked` 补齐离线缓存后离线复验）：
 
 | 检查项 | 实际结果 | 说明 |
 | --- | --- | --- |
@@ -19,6 +21,8 @@
 | 真实 Provider / 真实 SSH / 跨平台 | **未执行（0 次）** | 尚缺专用测试账号、硬支出限额与测试目标授权 |
 
 > **如何本地复跑**：标准命令和分层验证脚本见 [开发指南 → 本地验证](../development.md#checks)。
+
+如需追溯这一阶段的代码，在[旧仓库](../README.md#pre-gitcode-history)按提交主题关键词 `resolve Wave 1 defects, polish WebUI aesthetics and refresh docs` 和 `address post-commit review findings` 查找。
 
 ---
 
@@ -39,12 +43,14 @@
 <a id="core-webui-perf-phase2-plan-20261128"></a>
 <a id="offline-performance-baseline-20261128"></a>
 
-### 2.1 2026-11-28 ～ 2026-11-30 核心硬化与性能收口（PR #1–#4，隔离/合成环境）
+### 2.1 2026-11-28 ～ 2026-11-30 核心硬化与性能收口（旧仓库 PR #1–#4，隔离/合成环境）
+
+下表前两项可按提交主题在[旧仓库](../README.md#pre-gitcode-history)追溯：活跃回合、Bash、技能与 Markdown 对应 `reduce active session work`、`close audit gaps in Bash, skills and Markdown`；空闲会话日志复用对应 `reuse verified journals for live session reads`。
 
 | 主题 | 已验证内容（离线/隔离合成夹具） | 已知边界 |
 | --- | --- | --- |
-| **活跃回合、Bash 沙箱、技能与 Markdown**（`ecbc4ae` / `de6ee31`） | Rust 分批去重 2,722 通过 / 22 忽略，前端 1,467 通过；合成 3,600 事件 release worker 单回合 CPU 中位数 2,450 ms → 1,335 ms（-45.5%）；离线 Chromium 复核 Markdown 结构与 1,600 节点压力 | 合成负载不外推线上 CPU/RSS；本轮审计新发现若干残余缺陷见 [缺陷清单](../defects.md) |
-| **空闲会话日志复用**（`8a1a139`） | 12.6 MiB 合成日志连续三条观测 RPC（`session.state`/`events`/`transcript`）后续轮中位数从 1,074.9 ms 降至 6.6 ms（可运行 `cargo test --offline --locked -p progressive_agent --test native_workspace_service benchmark_idle_session_observations -- --ignored --nocapture` 复验） | 依赖 Linux 文件代次稳定；非浏览器帧时间 |
+| **活跃回合、Bash 沙箱、技能与 Markdown** | Rust 分批去重 2,722 通过 / 22 忽略，前端 1,467 通过；合成 3,600 事件 release worker 单回合 CPU 中位数 2,450 ms → 1,335 ms（-45.5%）；离线 Chromium 复核 Markdown 结构与 1,600 节点压力 | 合成负载不外推线上 CPU/RSS；本轮审计新发现若干残余缺陷见 [缺陷清单](../defects.md) |
+| **空闲会话日志复用** | 12.6 MiB 合成日志连续三条观测 RPC（`session.state`/`events`/`transcript`）后续轮中位数从 1,074.9 ms 降至 6.6 ms（可运行 `cargo test --offline --locked -p progressive_agent --test native_workspace_service benchmark_idle_session_observations -- --ignored --nocapture` 复验） | 依赖 Linux 文件代次稳定；非浏览器帧时间 |
 | **日志缓存 64 MiB 预算与边界**（`CORE-003`） | 四条目 LRU + 默认 64 MiB 记账上限，0 禁用、超大日志绕过缓存；15 项缓存预算用例 + 12 项篡改注入用例通过 | 是记账估算，不是进程 RSS 硬上限 |
 | **WebUI 静态资源 gzip + ETag**（`WEBUI-004`） | 同一二进制冷取 HTML 闭包正文由 1,658,019 B 降至 456,243 B（-72.5%），热取 72/73 命中 304；`pa-webui` 45 项通过 | 仍有 74 个独立 HTTP 请求未合包（[DEF-UI-03](../defects.md)） |
 | **Provider v2 信任与纯 ENV 请求头** | `pa-search-trust-v2` 绑定端点与传输引用；静态自定义头直接拒绝；双投影回读闸门与分阶段提示通过前端单测与桌面/窄屏检查 | 未测真实线上网关 |

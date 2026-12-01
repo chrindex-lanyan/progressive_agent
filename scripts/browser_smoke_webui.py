@@ -9700,27 +9700,52 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
                                   'deep': False, 'real_provider_calls': 0}
 
     if 'team.member.task_invoke' in caps_now:
-        ui.report['stage'] = 'manual task invoke: visible UI lifecycle'
-        if ui.js("return document.querySelector('#settings-dialog')?.open===true;"):
-            ui.js("document.querySelector('#settings-dialog').close();return true;")
-        ui.panel('#session-team-panel')
-        base.wait_for('manual task team panel shown', lambda: ui.js(
-            "return document.querySelector('#session-team-panel').hidden===false;"))
-        ui.js("document.querySelector('#settings-team-members-details').open=true;return true;")
-        manual_member_name = 'Browser manual task member'
+        report['stage'] = 'manual task: prepare a dedicated member in the isolated Core fixture'
+        base.require(ui.js("return document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId;")
+                     == wake_session_id, 'manual task member preparation lost the wake session')
+        with fixture.lock:
+            manual_counts = (fixture.count, fixture.attempts, fixture.probes)
+        manual_before = wake_api.rpc('team.get', wake_scope)
+        base.require(manual_before['session_id'] == wake_session_id and manual_before['team']
+                     and manual_before['team']['id'] == wake_team_id
+                     and manual_before['leader']['id'] == wake_leader_id
+                     and manual_before['capabilities']['task_invoke'] is True,
+                     'manual task member must stay in the prepared team with task invoke available')
+
+        def read_manual_work():
+            state = wake_api.rpc('session.state', wake_scope)
+            base.require(state['session']['id'] == wake_session_id and state['active_run_id'] is None,
+                         'manual task member preparation requires the settled wake session')
+            return (state['inputs'], state['runs'], wake_api.rpc('team.message.list', {**wake_scope, 'limit': 100}),
+                    wake_api.rpc('team.completion.list', {**wake_scope, 'limit': 50}))
+
+        manual_work_before = read_manual_work()
         manual_member_context = 'Smoke task-linked manual member; one canonical single-turn reply.'
-        ui.type('#settings-team-member-name', manual_member_name)
-        ui.type('#settings-team-member-context', manual_member_context)
-        ui.click('#settings-team-member-create')
-        base.wait_for('manual task member created', lambda: ui.js(
-            "return window.smokeObservations.rpc.some(x=>x.method==='team.member.create'&&x.result"
-            "&&x.result.name===" + json.dumps(manual_member_name) + ");"))
-        manual_member_id = ui.js(
-            "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.member.create'"
-            "&&x.result&&x.result.name===" + json.dumps(manual_member_name) + ")?.result?.id;")
-        base.require(isinstance(manual_member_id, str) and manual_member_id,
-                     'manual task member id missing')
+        manual_spec = {'name': 'Browser manual task member', 'context': manual_member_context}
+        manual_member = wake_api.rpc('team.member.create', {**wake_scope, **manual_spec})
+        manual_member_id = manual_member['id']
+        manual_team = read_fixture_team_member('manual task fixture member is active and idle in the read-only Team panel',
+                                               wake_session_id, manual_member_id, manual_spec, idle=True)
+        manual_members = wake_api.rpc('team.member.list', wake_scope)
+        manual_activity = manual_team['activity']
+        other_activity = [row for row in manual_activity['members'] if row['member_id'] != manual_member_id]
+        base.require(manual_member['revision'] == 0 and manual_team['members'] == manual_members
+                     and [m for m in manual_members if m['id'] == manual_member_id] == [manual_member]
+                     and [m for m in manual_members if m['id'] != manual_member_id] == manual_before['members']
+                     and manual_team['team'] == dict(manual_before['team'], revision=manual_before['team']['revision'] + 1)
+                     and manual_team['leader'] == manual_before['leader'] and manual_team['tasks'] == manual_before['tasks']
+                     and dict(manual_activity, members=other_activity) == manual_before['activity'],
+                     'manual task member preparation changed more than the single idle member and Team revision')
+        base.require(read_manual_work() == manual_work_before,
+                     'manual task member preparation changed messages, inputs, runs or completions')
+        with fixture.lock:
+            base.require((fixture.count, fixture.attempts, fixture.probes) == manual_counts,
+                         'manual task member preparation contacted the model or probe')
         count(expected_requests, 'manual task member creation performs no Provider request', 1 + discovery_probes)
+        report['manual_task_member'] = {**wake_scope, 'team_id': wake_team_id, 'leader_id': wake_leader_id,
+                                        'member_id': manual_member_id, 'member_revision': manual_member['revision'],
+                                        'team_revision': manual_team['team']['revision'],
+                                        'after_ingress_restart': fixture_endpoint != endpoint}
 
         manual_subject = 'Browser manual task'
         manual_description = '  Keep canonical whitespace  '

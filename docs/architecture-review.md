@@ -52,7 +52,7 @@
 
 ### Tier 1：零架构风险的高 ROI 止痛减法（建议与 Wave 1/2 缺陷修复同步做）
 
-1. **放宽外部预览版本钉死**：去掉 Poppler `23.12.0` 与 LibreOffice `26.8.2.2` + 40 位 `buildid` 精确匹配，允许普通 `.so` 软链（`bwrap` 已物理断网隔离）。
+1. **放宽外部预览版本与库链接（已落实）**：[DEF-TOOL-07](defects.md) 已去除默认的 Poppler / LibreOffice 精确版本与 build ID 钉死。Office bundle 的配置扫描与预览前复核共用[同目录相对共享库链接规则](development.md#office-preview-plugin)，只读断网隔离不变；[Office 真机完整验收仍待测](implementation/todo.md#real-acceptance-readiness)。
 2. **修复 `PATH` 误杀 & 放宽无网沙箱白名单（已落实）**：不再把宿主机 `PATH` 当单路径查 `..`。经验证的 Linux Bubblewrap 工作区沙箱接受[系统 Cargo 的 `test` / `build` / `check`](../src/tools/backend/workspace_sandbox/linux.rs#L62-L76) 不写 `--offline`，显式 `--offline` / `--locked` 仍可用；[断网启动](../src/tools/backend/workspace_sandbox/linux.rs#L104-L122)、[只读写入审批与无隔离的人审闸门](../src/tools/backend/host.rs#L1043-L1084)及验证脚本的离线要求不变。
 3. **停止上游 API 闭世界封杀 & 删除运行时双构包自审**：取消 `continuation_unknown_field` 拒收未知字段（改为忽略或透传）；删掉 `chat.rs:1456` 二次 `build_request()` 对比，把闭世界校验移入 `#[cfg(test)]`。
 4. **解放启动 `reconcile()` 与日志读取**：干净启动不再 `DELETE FROM event_index`、不再对无写入历史会话做 `sync_all + 3x sync_dir`；取消 `ctime < 1s` 禁缓存与读分页全量重算哈希链。

@@ -163,7 +163,7 @@ TMPDIR="$PWD/tmp" PA_DOCUMENT_TEST_PYTHON="$PWD/tmp/document-plugin-env/bin/pyth
 ### 4.2 PDF 单页预览
 
 - 插件目录：`plugins/python-pdf-preview/`，使用系统 `/usr/bin/python3` + `/usr/bin/bwrap`，不共用 `document_python`。
-- 需要系统安装 PyGObject、Cairo/pycairo、字体和 **Poppler GLib `23.12.0`**（当前代码精确校验该版本；不同发行版版本差异见 [DEF-TOOL-07](defects.md)）。
+- 需要系统安装 PyGObject、Cairo/pycairo、字体和 **Poppler GLib `23.12.0` 或更高版本**（默认不再固定补丁版本，见 [DEF-TOOL-07](defects.md)）。
 
 ~~~bash
 TMPDIR="$PWD/tmp" /usr/bin/python3 -I -B plugins/python-pdf-preview/test_plugin.py
@@ -175,7 +175,8 @@ TMPDIR="$PWD/tmp" PA_DOCUMENT_TEST_FIXTURES="$PWD/tmp/document-fixtures" \
 
 ### 4.3 Office 单页预览（DOCX / XLSX / PPTX）
 
-- 依赖上述 PDF 预览环境；启动 Core 前通过环境变量 `PA_OFFICE_PREVIEW_HOME` 指向管理员解包好的 **LibreOffice `26.8.2.2`**（Linux x86_64，build ID `9dea406ab7695df6325b11b0e19fdca8db4b7276`）绝对路径。目录不可为符号链接或允许组/他人写入，也请勿放在工作区或数据目录内。
+- 依赖上述 PDF 预览环境；启动 Core 前通过环境变量 `PA_OFFICE_PREVIEW_HOME` 指向管理员解包好的 **LibreOffice `26.8.2` 或更高版本**（Linux x86_64；默认接受 `versionrc` 中 7–64 位十六进制 build ID）的绝对路径。目录不可为符号链接或允许组/他人写入，也请勿放在工作区或数据目录内。
+- bundle 中的 `.so` / `.so.*` 可使用同目录的相对链接（可串联，最终须是普通文件）。绝对路径、跨目录或损坏的链接，以及可执行文件入口和配置的软链仍不接受。
 - 详细边界与限额见 [文档与预览契约](implementation/workspace-tools.md#documents)。
 
 ---

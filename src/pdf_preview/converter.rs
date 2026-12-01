@@ -343,6 +343,31 @@ mod linux {
         (7..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
     }
 
+    fn bundle_library(mut path: PathBuf) -> Option<fs::Metadata> {
+        // Use Linux's 40-hop limit without following any unchecked link.
+        for _ in 0..=40 {
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.is_file() {
+                return (meta.mode() & 0o6022 == 0).then_some(meta);
+            }
+            if !meta.is_symlink() {
+                return None;
+            }
+            let (_, suffix) = path.file_name()?.to_str()?.rsplit_once(".so")?;
+            if !suffix.is_empty() && !suffix.starts_with('.') {
+                return None;
+            }
+            let target = fs::read_link(&path).ok()?;
+            let target = target.strip_prefix(".").unwrap_or(&target);
+            // A sibling basename still resolves after mounting at /opt/office.
+            if target.file_name()? != target.as_os_str() {
+                return None;
+            }
+            path.set_file_name(target.as_os_str());
+        }
+        None
+    }
+
     fn bundle_build(path: &Path) -> bool {
         let program = path.join("program");
         if !usable_directory(path)
@@ -358,12 +383,15 @@ mod linux {
                 return false;
             }
         }
-        for name in ["bootstraprc", "fundamentalrc", "libmergedlo.so"] {
+        for name in ["bootstraprc", "fundamentalrc"] {
             if !fs::symlink_metadata(program.join(name))
                 .is_ok_and(|meta| meta.is_file() && meta.len() > 0 && meta.mode() & 0o6022 == 0)
             {
                 return false;
             }
+        }
+        if !bundle_library(program.join("libmergedlo.so")).is_some_and(|meta| meta.len() > 0) {
+            return false;
         }
         let Ok(file) = fs::OpenOptions::new()
             .read(true)
@@ -392,18 +420,22 @@ mod linux {
         let mut total = 0;
         while let Some((directory, depth)) = directories.pop() {
             for entry in fs::read_dir(directory).ok()? {
-                let entry = entry.ok()?;
-                let meta = fs::symlink_metadata(entry.path()).ok()?;
+                let path = entry.ok()?.path();
+                let meta = fs::symlink_metadata(&path).ok()?;
                 total += 1;
+                if total > MAX_BUNDLE_ENTRIES || meta.dev() != device {
+                    return None;
+                }
+                if meta.is_symlink() {
+                    bundle_library(path)?;
+                    continue;
+                }
                 let forbidden_bits = if meta.is_file() { 0o6022 } else { 0o4022 };
-                if total > MAX_BUNDLE_ENTRIES
-                    || meta.dev() != device
-                    || meta.mode() & forbidden_bits != 0
-                {
+                if meta.mode() & forbidden_bits != 0 {
                     return None;
                 }
                 if meta.is_dir() && depth < MAX_BUNDLE_DEPTH {
-                    directories.push((entry.path(), depth + 1));
+                    directories.push((path, depth + 1));
                 } else if !meta.is_file() {
                     return None;
                 }
@@ -824,6 +856,58 @@ mod linux {
             // Malformed versionrc is still rejected.
             fs::write(bundle.join("program/versionrc"), "buildid=wrong\n").unwrap();
             assert!(configured_bundle(bundle, &workspace, &data, None).is_none());
+        }
+
+        #[test]
+        fn configured_office_mount_accepts_only_local_library_links() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let workspace = root.join("workspace");
+            let data = root.join("data");
+            fs::create_dir(&workspace).unwrap();
+            fs::create_dir(&data).unwrap();
+            fs::write(data.join("escaped.so"), b"outside").unwrap();
+            let bundle = root.join("converter");
+            make_bundle(&bundle);
+            let program = bundle.join("program");
+            let library = program.join("libmergedlo.so");
+            let soname = program.join("libmergedlo.so.1");
+            let contents = program.join("libmergedlo.so.1.2");
+            fs::rename(&library, &contents).unwrap();
+            symlink("./libmergedlo.so.1", &library).unwrap();
+            symlink("libmergedlo.so.1.2", &soname).unwrap();
+            let accepts = || configured_bundle(bundle.clone(), &workspace, &data, None).is_some();
+            assert_eq!(
+                (bundle_build(&bundle), accepts()),
+                (true, true),
+                "a local SONAME chain must pass both launch and startup checks"
+            );
+
+            fs::create_dir(program.join("library-dir")).unwrap();
+            for target in [
+                contents.as_path(),
+                Path::new("../../data/escaped.so"),
+                Path::new("missing.so"),
+                Path::new("libmergedlo.so"),
+                Path::new("library-dir"),
+            ] {
+                fs::remove_file(&soname).unwrap();
+                symlink(target, &soname).unwrap();
+                assert!(!bundle_build(&bundle), "launch accepted {target:?}");
+                assert!(!accepts(), "startup accepted {target:?}");
+            }
+            fs::remove_file(&soname).unwrap();
+            symlink("libmergedlo.so.1.2", &soname).unwrap();
+            let extra = program.join("extra.so");
+            symlink("../../data/escaped.so", &extra).unwrap();
+            assert!(!accepts(), "the tree must check optional library links");
+            fs::remove_file(&extra).unwrap();
+            fs::set_permissions(&contents, fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(
+                !bundle_build(&bundle),
+                "a linked library cannot be group-writable"
+            );
+            assert!(!accepts());
         }
 
         #[tokio::test]

@@ -3893,54 +3893,60 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             && !panel.querySelector('#settings-team-message-sender,#settings-team-message-content,#settings-team-message-send')
             && !rpc.some(c=>['team.message.send','team.member.invoke'].includes(c.method));
         })()""")
+        def check_team_queue_task(label, saved, expected, status_label):
+            base.require(all(saved[k] == v for k, v in expected.items()), label + ': unexpected Team save receipt')
+            expected = dict(expected, id=saved['id'], team_id=saved['team_id'], revision=saved['revision'])
+            ui.navigate_panel('#settings-team-tasks')
+            reads_before = ui.js("return window.smokeObservations.rpc.filter(c=>c.method==='team.get'&&c.result).length;")
+            ui.click('#settings-team-refresh')
+            return ui.check(label, """(() => {
+              const expected=""" + json.dumps(expected) + """;
+              const session=""" + json.dumps(scope['session_id']) + """;
+              const showAssignment=""" + json.dumps('team.completion.list' in caps_now) + """;
+              const rpc=window.smokeObservations.rpc;
+              const reads=rpc.filter(c=>c.method==='team.get'&&c.result);
+              const get=reads.at(-1), team=get?.result;
+              const task=Array.isArray(team?.tasks) && team.tasks.find(t=>t.id===expected.id);
+              const list=document.querySelector('#settings-team-tasks'), panel=list?.closest('details');
+              const row=[...(list?.querySelectorAll(':scope > [data-task-id]')||[])].find(r=>r.dataset.taskId===expected.id);
+              return (reads.length>""" + str(reads_before) + """ && get?.params?.session_id===session
+                && team?.session_id===session && team.team?.id===expected.team_id
+                && Object.entries(expected).every(([k,v])=>task?.[k]===v)
+                && panel?.open===true && !panel.hidden && row?.getClientRects().length>0
+                && row.querySelector('strong')?.textContent===task.subject
+                && row.querySelector('.settings-team-task-description')?.textContent===task.description
+                && row.querySelector('.settings-team-task-head > .badge')?.textContent===""" + json.dumps(status_label) + """
+                && (!showAssignment || row.querySelector('.settings-team-task-assignment')?.textContent==='assignment '+task.assignment_mode)
+                && !panel.querySelector('#settings-team-task-subject,#settings-team-task-description,#settings-team-task-save,#settings-team-claim-next')
+                && !rpc.some(c=>['team.task.save','team.task.claim_next','team.member.invoke'].includes(c.method))) ? team : false;
+            })()""")
+
         # Omit dispatch/owner fields so the real Core applies its manual queue defaults.
         report['stage'] = 'seed a basic Team queue task in the isolated Core fixture'
         queue_task_spec = {'subject': 'Smoke team task', 'description': 'Smoke durable queue task; no automatic claim.'}
         queued_task = api.rpc('team.task.save', {**scope, 'task': queue_task_spec})
         expected_queue_task = dict(queue_task_spec, status='pending', assignment_mode='manual', priority=0, owner_member_id=None)
-        base.require(all(queued_task[k] == v for k, v in expected_queue_task.items()),
-                     'Team queue save did not return the manual pending defaults')
-        ui.navigate_panel('#settings-team-tasks')
-        ui.click('#settings-team-refresh')
-        ui.check('fixture task stays pending and manual in the read-only Team queue', """(() => {
-          const expected=""" + json.dumps(dict(expected_queue_task, id=queued_task['id'],
-                                           team_id=queued_task['team_id'], revision=queued_task['revision'])) + """;
-          const session=""" + json.dumps(scope['session_id']) + """;
-          const rpc=window.smokeObservations.rpc;
-          const get=rpc.findLast(c=>c.method==='team.get'&&c.result);
-          const team=get?.result;
-          const task=Array.isArray(team?.tasks) && team.tasks.find(t=>t.id===expected.id);
-          const list=document.querySelector('#settings-team-tasks'), panel=list?.closest('details');
-          const row=[...(list?.querySelectorAll(':scope > [data-task-id]')||[])].find(r=>r.dataset.taskId===expected.id);
-          return get?.params?.session_id===session && team?.session_id===session && team.team?.id===expected.team_id
-            && Object.entries(expected).every(([k,v])=>task?.[k]===v)
-            && panel?.open===true && !panel.hidden && row?.getClientRects().length>0
-            && row.querySelector('strong')?.textContent===task.subject
-            && row.querySelector('.settings-team-task-description')?.textContent===task.description
-            && row.querySelector('.settings-team-task-head > .badge')?.textContent==='待处理'
-            && !panel.querySelector('#settings-team-task-subject,#settings-team-task-description,#settings-team-task-save,#settings-team-claim-next')
-            && !rpc.some(c=>['team.task.save','team.task.claim_next','team.member.invoke'].includes(c.method));
-        })()""")
+        check_team_queue_task('fixture task stays pending and manual in the read-only Team queue',
+                              queued_task, expected_queue_task, '待处理')
         base.require(fixture.count == expected_requests, 'basic Team queue task unexpectedly called the model provider')
         if 'team.completion.list' in caps_now:
             team_model_before = fixture.count
-            ui.type('#settings-team-task-subject', 'Smoke auto blocked task')
-            ui.type('#settings-team-task-description', 'Explicit auto eligibility only; blocked prevents admission and real provider use.')
-            ui.js("const s=document.querySelector('#settings-team-task-status');s.value='blocked';s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-            ui.js("const s=document.querySelector('#settings-team-task-assignment-mode');s.value='auto';s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-            ui.click('#settings-team-task-save')
-            base.wait_for('auto blocked task saved without provider', lambda: ui.js(
-                "return window.smokeObservations.rpc.filter(x=>x.method==='team.task.save'&&x.result).length>=2&&document.querySelector('#settings-team-tasks').textContent.includes('Smoke auto blocked task');"))
-            ui.check('explicit auto task sends exact eligibility while blocked prevents execution', """(() => {
-              const calls=window.smokeObservations.rpc.filter(x=>x.method==='team.task.save'&&x.result);
-              const call=calls.at(-1);
-              return !!call && call.params.task.subject==='Smoke auto blocked task'
-                && call.params.task.assignment_mode==='auto' && call.params.task.status==='blocked'
-                && document.querySelector('#settings-team-tasks').textContent.includes('assignment auto')
-                && document.querySelector('#settings-team-status').textContent.includes('仅 eligibility')
-                && !window.smokeObservations.rpc.some(x=>x.method==='team.member.invoke');
-            })()""")
-            base.require(fixture.count == team_model_before, 'blocked auto task unexpectedly called the model provider')
+            report['stage'] = 'seed an already blocked auto Team task in the isolated Core fixture'
+            blocked_task_spec = {
+                'subject': 'Smoke auto blocked task',
+                'description': 'Explicit auto eligibility only; blocked prevents admission and real provider use.',
+                'status': 'blocked', 'assignment_mode': 'auto',
+            }
+            blocked_task = api.rpc('team.task.save', {**scope, 'task': blocked_task_spec})
+            blocked_snapshot = check_team_queue_task('explicit auto eligibility stays blocked in the read-only Team queue',
+                                                     blocked_task, dict(blocked_task_spec, owner_member_id=None), '阻塞')
+            base.require(blocked_snapshot['capabilities']['auto_dispatch'] is True
+                         and all(blocked_snapshot['activity'][key] == []
+                                 for key in ('active_dispatches', 'active_runs', 'recent_completions')),
+                         'blocked auto task must stay idle even with auto dispatch available')
+            with fixture.lock:
+                base.require((fixture.count, fixture.attempts) == (team_model_before, expected_requests),
+                             'blocked auto task unexpectedly called the model provider')
             ui.js("const card=[...document.querySelectorAll('#settings-team-tasks .settings-team-task')].find(x=>x.textContent.includes('Smoke auto blocked task'));const b=card?.querySelector('button');b?.click();return !!b;")
             ui.check('editing auto starts with preserve rather than replaying auto', """(() => {
               return document.querySelector('#settings-team-task-assignment-mode').value===''

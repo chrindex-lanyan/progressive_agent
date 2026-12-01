@@ -127,9 +127,15 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-inactive-image-submit"></a>
 
-**视觉未启用的图片提交（已验收）**：[烟测关口](../scripts/browser_smoke_images.py#L432-L446)分别验证[界面通用失败提示](../plugins/webui/static/rpc.mjs#L87-L113)与[Core 精确拒绝](../src/runtime/controls.rs#L225-L239)：激活前恰一次 `session.submit`，HTTP 200、JSON-RPC `-32602`，原因为 `selected model has not activated image input`，无成功回执或模型调用。提交的正文和单张图片路径必须与输入框内保留的原值均一致。只改此只读判定，显式激活、零模型请求和上传检查不变。
+**视觉未启用的图片提交（已验收）**：[烟测关口](../scripts/browser_smoke_images.py#L433-L447)分别验证[界面通用失败提示](../plugins/webui/static/rpc.mjs#L87-L113)与[Core 精确拒绝](../src/runtime/controls.rs#L225-L239)：激活前恰一次 `session.submit`，HTTP 200、JSON-RPC `-32602`，原因为 `selected model has not activated image input`，无成功回执或模型调用。提交的正文和单张图片路径必须与输入框内保留的原值均一致。只改此只读判定，显式激活、零模型请求和上传检查不变。
 - 同一 Core/WebUI 二进制的隔离 Firefox 中，旧版上传在此误报；真实拒绝、正文与图片草稿均已存在。修后两种图片模式都通过拒绝检查与显式激活；路径图片模式完整通过 15 项，保留重试操作 ID，预览和下载仍使用原字节，仅一次合成模型请求。
-- 本地上传随后停在[能力徽标与选择器启用检查](../scripts/browser_smoke_images.py#L128-L140)（已通过 7 项），尚未发起任何上传 RPC 或模型调用。完整上传未验收，该停点单独跟踪。
+- 当时本地上传随后停在[旧能力徽标与选择器检查](#browser-smoke-image-upload-picker)（已通过 7 项），尚未发起上传 RPC。
+
+<a id="browser-smoke-image-upload-picker"></a>
+
+**本地图片上传的能力与选择器（已验收）**：[烟测](../scripts/browser_smoke_images.py#L134-L141)从已观测到的最近一次成功 `system.info` 回执核对[Core 公告的 7 项能力](../src/core.rs#L2655-L2671)，并要求原生文件选择器可见且启用。只改这一处只读判定，不恢复已移除的徽标，不额外请求或复制产品的上传限制和视觉启用逻辑。
+- 同一 Core/WebUI 二进制的隔离 Firefox 实测：旧检查因找不到徽标误报；即使能力齐全，激活前选择器仍禁用，显式激活后可见且启用。22 个受控对照通过，逐个缺能力及未启用视觉时，实际前端逻辑均不读文件或发起上传。
+- 未加诊断的修后上传旅程通过 17 项，包含输入拒绝、真实分块上传取消、重载复用原会话且未自动列举。此后等待[图片附件入口](../scripts/browser_smoke_images.py#L200-L212)可点击时超时，尚未显式查询重载前的临时上传；无模型调用。完整上传未验收，该停点单独跟踪。
 
 <a id="browser-smoke-horizontal-spacing"></a>
 

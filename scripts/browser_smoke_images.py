@@ -134,9 +134,10 @@ def exercise_uploads(ui, owned, downloads, output, report, observe, fixture, ori
     expected_caps = ['session.input.image_uploads', *(prefix + name for name in
                      ('begin', 'chunk', 'finish', 'status', 'cancel', 'list'))]
     ui.check('image upload capabilities and enabled picker are present', """(() => {
-      const chips=[...document.querySelectorAll('#capabilities-chips .badge')].map(x=>x.textContent);
-      const file=document.querySelector('#composer-image-files');
-      return %s.every(cap=>chips.includes(cap))&&!file.disabled;
+      const caps=window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result.capabilities;
+      const file=document.querySelector('#composer-image-files:is(input[type=file]):enabled');
+      return Array.isArray(caps)&&%s.every(cap=>caps.includes(cap))
+        &&!!file&&file.getClientRects().length>0&&getComputedStyle(file).visibility==='visible';
     })()""" % json.dumps(expected_caps))
     main_window = ui.driver.current_window_handle
     session_id = ui.js("return document.querySelector('.session-item.is-selected')?.dataset.sessionId;")

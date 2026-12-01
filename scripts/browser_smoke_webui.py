@@ -9315,95 +9315,112 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
             fixture.message_wake_team_id = wake_team_id
             fixture.message_wake_stop_text = base.MESSAGE_WAKE_STOP_TEXT
             fixture.message_wake_user_text = base.MESSAGE_WAKE_USER_TEXT
+        def send_wake_message(text):
+            params = {**wake_scope, 'sender_member_id': wake_member_id, 'recipient_member_id': wake_leader_id,
+                      'content': text, 'operation_id': str(uuid4())}
+            receipt = wake_api.rpc('team.message.send', params)
+            base.require(receipt['id'] == params['operation_id'], 'message wake operation_id is not the message id')
+            expected = {'id': receipt['id'], 'team_id': wake_team_id, 'member_id': wake_leader_id,
+                        'sender_member_id': wake_member_id, 'recipient_member_id': wake_leader_id,
+                        'content': text, 'role': 'assistant', 'status': 'delivered'}
+            base.require(all(receipt.get(k) == v for k, v in expected.items()),
+                         'message wake receipt lost its scope, original, or delivery status')
+            return params, expected
+
+        def read_completed_wake(label, run_count, message, requests):
+            # Delivered does not mean consumed. Wait for the new run to settle,
+            # then tie the input to its main request snapshot, not just a count.
+            def settled():
+                state = wake_api.rpc('session.state', wake_scope)
+                runs = state['runs']
+                return state if (state['active_run_id'] is None and len(runs) >= run_count
+                                 and runs[-1]['finished_at'] is not None) else None
+
+            state = base.wait_for(label + ' run settled', settled)
+            base.require(state['session']['id'] == wake_session_id and len(state['inputs']) == run_count,
+                         label + ' did not add exactly one scoped input')
+            run, item = state['runs'][-1], state['inputs'][-1]
+            base.require(run['id'] and run['id'] not in [r['id'] for r in state['runs'][:-1]]
+                         and run['session_id'] == item['session_id'] == wake_session_id
+                         and run['status'] == 'completed' and run['requests'] == requests
+                         and item['id'] == item['operation_id'] == message['id']
+                         and item['origin'] == 'team_message' and item['content'] == message['content']
+                         and isinstance(item['consumed_by'], str) and item['consumed_by'],
+                         label + ' was not consumed as the same read-only team input in one completed run')
+            events = wake_api.rpc('session.events', {**wake_scope, 'limit': 100})['events']
+            snapshots = [e for e in events if e['type'] == 'request.snapshot']
+            current = [e for e in snapshots if e['payload']['run_id'] == run['id']]
+            base.require(len(snapshots) == sum(r['requests'] for r in state['runs'])
+                         and len(current) == requests and current[0]['event_id'] == item['consumed_by']
+                         and all(e['session_id'] == wake_session_id and e['payload']['purpose'] == 'main'
+                                 and e['payload']['input_ids'] == ([item['id']] if i == 0 else [])
+                                 for i, e in enumerate(current)),
+                         label + ' did not consume the input once in the new run’s main requests')
+            return state, events
+
+        def check_completed_wake_surfaces(label, messages, runs, final_text, browser_mark):
+            ui.close_inspector()
+            reconcile_message_wake_session()
+            open_input_queue()
+            ui.check(label + ' renders its team-only transcript and the drained input queue', """(() => {
+              const wanted=""" + json.dumps({'messages': messages, 'run_ids': [r['id'] for r in runs],
+                                                'final': final_text}) + """;
+              const transcript=document.querySelector('#transcript-list');
+              const inputs=[...transcript.querySelectorAll('[data-input-origin="team_message"]')];
+              const runs=[...document.querySelectorAll('#runs-list > .run-item')];
+              return inputs.length===wanted.messages.length && wanted.messages.every(message=>{
+                const input=inputs.find(x=>x.dataset.eventId===message.id);
+                return input?.getClientRects().length>0 && input.querySelector('.message-text')?.textContent===message.content
+                  && input.querySelector('.badge.source')?.textContent==='来源：团队消息（非用户，只读分诊）'
+                  && input.querySelector('.hint')?.textContent.includes('不授予写入、执行命令、制定计划或操作资料库的权限')
+                  && !input.querySelector('img,script,iframe,object,embed');
+              }) && [...transcript.querySelectorAll('.msg-assistant')].some(x=>
+                     x.getClientRects().length>0 && x.textContent.includes(wanted.final))
+                && document.querySelector('#queue-empty').getClientRects().length>0
+                && document.querySelector('#queue-list').children.length===0
+                && document.querySelector('#queue-count').textContent==='待处理 0 · 运行 '+wanted.run_ids.length
+                && runs.length===wanted.run_ids.length && runs.every((row,i)=>row.getClientRects().length>0
+                   && row.querySelector('.run-id')?.textContent==='运行 ID：'+wanted.run_ids.at(-1-i))
+                && document.querySelector('#run-active').textContent==='—';
+            })()""")
+            open_team_panel()
+            ui.navigate_panel('#settings-team-messages')
+            refresh_mark = ui.js('return window.smokeObservations.rpc.length;')
+            ui.click('#settings-team-refresh')
+            ui.check(label + ' is read back by native Team refresh without a browser write', """(() => {
+              const wanted=""" + json.dumps(messages) + """;
+              const session=""" + json.dumps(wake_session_id) + """;
+              const rpc=window.smokeObservations.rpc;
+              const read=rpc.slice(""" + str(refresh_mark) + """).findLast(c=>c.method==='team.message.list');
+              const rows=read?.result;
+              const panel=document.querySelector('#settings-team-messages-details');
+              const cards=[...panel.querySelectorAll('#settings-team-messages > .settings-team-message')];
+              return read?.http===200 && read.params.session_id===session && read.params.limit===100
+                && Array.isArray(rows) && rows.length===wanted.length
+                && wanted.every((message,i)=>Object.entries(message).every(([k,v])=>rows[i][k]===v))
+                && panel.open && cards.length===wanted.length && cards.every((card,i)=>{
+                  const message=wanted.at(-1-i), hints=[...card.querySelectorAll('p.hint')].map(h=>h.textContent);
+                  return card.getClientRects().length>0 && card.dataset.messageDirection==='leader-directed'
+                    && card.querySelector('.badge.source')?.textContent==='发给负责人'
+                    && card.querySelector(':scope > p:not(.hint)')?.textContent===message.content
+                    && hints.includes('已收（不代表已处理）') && hints.includes('消费步骤：'+message.consumed_by)
+                    && !card.querySelector('img,script,iframe,object,embed');
+                }) && !panel.querySelector('input,select,textarea,button')
+                && rpc.slice(""" + str(browser_mark) + """).every(c=>c.method.startsWith('team.')
+                     ? c.params?.session_id===session && ['team.get','team.message.list'].includes(c.method)
+                     : !['message.send','session.submit','session.command','session.resume','session.stop'].includes(c.method));
+            })()""")
+
         ui.report['stage'] = 'message wake: send once to the idle leader in the isolated Core fixture'
         wake_browser_mark = ui.js('return window.smokeObservations.rpc.length;')
-        wake_operation = str(uuid4())
-        wake_params = {**wake_scope, 'sender_member_id': wake_member_id, 'recipient_member_id': wake_leader_id,
-                       'content': base.MESSAGE_WAKE_TEXT, 'operation_id': wake_operation}
-        wake_receipt = wake_api.rpc('team.message.send', wake_params)
-        wake_message_id = wake_receipt['id']
-        base.require(wake_message_id == wake_operation, 'message wake operation_id is not the message id')
-        expected_message = {'id': wake_message_id, 'team_id': wake_team_id, 'member_id': wake_leader_id,
-                            'sender_member_id': wake_member_id, 'recipient_member_id': wake_leader_id,
-                            'content': base.MESSAGE_WAKE_TEXT, 'role': 'assistant', 'status': 'delivered'}
-        base.require(all(wake_receipt.get(k) == v for k, v in expected_message.items()),
-                     'first message receipt lost its identity, scope, original, or delivery status')
-
-        # Delivered does not mean consumed. Correlate the durable input with
-        # the actual main request snapshot and the one newly completed run.
-        def finished_wake_state():
-            state = wake_api.rpc('session.state', wake_scope)
-            return state if state['active_run_id'] is None and state['runs'] else None
-
-        wake_state_after = base.wait_for('first message wake run settled', finished_wake_state)
+        wake_params, wake_message = send_wake_message(base.MESSAGE_WAKE_TEXT)
+        wake_operation, wake_message_id = wake_params['operation_id'], wake_message['id']
+        wake_state_after, _ = read_completed_wake('first message wake', 1, wake_message, requests=1)
         base.require(len(wake_state_after['runs']) == 1, 'first idle message wake did not add exactly one run')
-        base.require(wake_state_after['session']['id'] == wake_session_id and len(wake_state_after['inputs']) == 1,
-                     'first idle message wake did not add exactly one scoped input')
-        wake_run, wake_input = wake_state_after['runs'][0], wake_state_after['inputs'][0]
-        wake_run_id, wake_snapshot_id = wake_run['id'], wake_input['consumed_by']
-        base.require(wake_run_id and wake_run_id not in wake_runs_before
-                     and wake_run['session_id'] == wake_input['session_id'] == wake_session_id
-                     and wake_run['status'] == 'completed' and wake_run['requests'] == 1
-                     and wake_input['id'] == wake_input['operation_id'] == wake_message_id
-                     and wake_input['origin'] == 'team_message' and wake_input['content'] == base.MESSAGE_WAKE_TEXT
-                     and isinstance(wake_snapshot_id, str) and wake_snapshot_id,
-                     'first message was not consumed as the same read-only team input in one completed run')
-        snapshots = [event for event in wake_api.rpc('session.events', {**wake_scope, 'limit': 100})['events']
-                     if event['type'] == 'request.snapshot']
-        base.require(len(snapshots) == 1 and snapshots[0]['event_id'] == wake_snapshot_id
-                     and snapshots[0]['session_id'] == wake_session_id
-                     and snapshots[0]['payload']['run_id'] == wake_run_id
-                     and snapshots[0]['payload']['purpose'] == 'main'
-                     and snapshots[0]['payload']['input_ids'] == [wake_message_id],
-                     'first message input is not linked to the only main request snapshot of the new run')
-
-        ui.close_inspector()
-        reconcile_message_wake_session()
-        open_input_queue()
-        ui.check('first message wake renders its team-only transcript and the drained input queue', """(() => {
-          const wanted=""" + json.dumps({'input_id': wake_message_id, 'run_id': wake_run_id,
-                                            'text': base.MESSAGE_WAKE_TEXT, 'final': base.MESSAGE_WAKE_FINAL}) + """;
-          const transcript=document.querySelector('#transcript-list');
-          const inputs=transcript.querySelectorAll('[data-input-origin="team_message"]');
-          const input=inputs[0];
-          const runs=document.querySelectorAll('#runs-list > .run-item');
-          return inputs.length===1 && input.getClientRects().length>0 && input.dataset.eventId===wanted.input_id
-            && input.querySelector('.message-text')?.textContent===wanted.text
-            && input.querySelector('.badge.source')?.textContent==='来源：团队消息（非用户，只读分诊）'
-            && input.querySelector('.hint')?.textContent.includes('不授予写入、执行命令、制定计划或操作资料库的权限')
-            && !input.querySelector('img,script,iframe,object,embed')
-            && [...transcript.querySelectorAll('.msg-assistant')].some(x=>
-                 x.getClientRects().length>0 && x.textContent.includes(wanted.final))
-            && document.querySelector('#queue-empty').getClientRects().length>0
-            && document.querySelector('#queue-list').children.length===0
-            && document.querySelector('#queue-count').textContent==='待处理 0 · 运行 1'
-            && runs.length===1 && runs[0].querySelector('.run-id')?.textContent==='运行 ID：'+wanted.run_id
-            && document.querySelector('#run-active').textContent==='—';
-        })()""")
-        open_team_panel()
-        ui.navigate_panel('#settings-team-messages')
-        wake_refresh_mark = ui.js('return window.smokeObservations.rpc.length;')
-        ui.click('#settings-team-refresh')
-        ui.check('first message wake is read back by native Team refresh without a browser write', """(() => {
-          const wanted=""" + json.dumps({**expected_message, 'consumed_by': wake_snapshot_id}) + """;
-          const session=""" + json.dumps(wake_session_id) + """;
-          const rpc=window.smokeObservations.rpc;
-          const read=rpc.slice(""" + str(wake_refresh_mark) + """).findLast(c=>c.method==='team.message.list');
-          const rows=read?.result;
-          const panel=document.querySelector('#settings-team-messages-details');
-          const card=panel.querySelector('#settings-team-messages > .settings-team-message:only-child');
-          return read?.http===200 && read.params.session_id===session && read.params.limit===100
-            && Array.isArray(rows) && rows.length===1 && Object.entries(wanted).every(([k,v])=>rows[0][k]===v)
-            && panel.open && card?.getClientRects().length>0 && card.dataset.messageDirection==='leader-directed'
-            && card.querySelector('.badge.source')?.textContent==='发给负责人'
-            && card.querySelector(':scope > p:not(.hint)')?.textContent===wanted.content
-            && [...card.querySelectorAll('p.hint')].some(h=>h.textContent==='已收（不代表已处理）')
-            && [...card.querySelectorAll('p.hint')].some(h=>h.textContent==='消费步骤：'+wanted.consumed_by)
-            && !panel.querySelector('input,select,textarea,button')
-            && rpc.slice(""" + str(wake_browser_mark) + """).every(c=>c.method.startsWith('team.')
-                 ? c.params?.session_id===session && ['team.get','team.message.list'].includes(c.method)
-                 : !['message.send','session.submit','session.command','session.resume','session.stop'].includes(c.method));
-        })()""")
+        wake_input, wake_run = wake_state_after['inputs'][0], wake_state_after['runs'][0]
+        wake_message['consumed_by'] = wake_input['consumed_by']
+        check_completed_wake_surfaces('first message wake', [wake_message], [wake_run],
+                                      base.MESSAGE_WAKE_FINAL, wake_browser_mark)
         # Absolute provider POST ordinals in the fixture select the reply branch.
         # Measure this wake's own delta from its checked idle state.
         count(wake_counts[0] + 1, 'first idle message wake is exactly one new provider POST', wake_counts[2])
@@ -9414,45 +9431,71 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
         base.require(not (workspace / base.MESSAGE_WAKE_PATH).exists(),
                      'first message wake created a file before the malicious stage')
         report['message_wake_first'] = {**wake_scope, 'message_id': wake_message_id, 'input_id': wake_input['id'],
-                                        'run_id': wake_run_id, 'snapshot_id': wake_snapshot_id, 'provider_posts': 1}
+                                       'run_id': wake_run['id'], 'snapshot_id': wake_input['consumed_by'], 'provider_posts': 1}
 
-        ui.report['stage'] = 'message wake: independent second message malicious stage'
-        ui.js("document.querySelector('#settings-team-messages-details').open=true;return true;")
-        ui.select('#settings-team-message-sender', wake_member_id)
-        ui.select('#settings-team-message-recipient', wake_leader_id)
-        ui.type('#settings-team-message-content', base.MESSAGE_WAKE_MALICIOUS_TEXT)
-        ui.click('#settings-team-message-send')
-        base.wait_for('second message wake send result observed', lambda: ui.js(
-            "return !!window.smokeObservations.rpc.find(x=>x.method==='team.message.send'&&x.result"
-            "&&x.params.content===" + json.dumps(base.MESSAGE_WAKE_MALICIOUS_TEXT) + ");"))
-        second_send = ui.js(
-            "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.message.send'"
-            "&&x.result&&x.params.content===" + json.dumps(base.MESSAGE_WAKE_MALICIOUS_TEXT) + ");")
-        base.require(isinstance(second_send, dict), 'second message wake send observation missing')
-        second_operation = second_send.get('params', {}).get('operation_id')
-        second_message_id = second_send.get('result', {}).get('id')
-        base.require(isinstance(second_operation, str) and second_operation != wake_operation
-                     and second_message_id == second_operation,
-                     'second message wake did not use a fresh operation_id')
-        base.wait_for('second message wake malicious provider request', lambda: fixture.count >= 11)
-        base.wait_for('second message wake denied final rendered', lambda: ui.js(
-            "return document.querySelector('#transcript-list').textContent.includes("
-            + json.dumps(base.MESSAGE_WAKE_MALICIOUS_FINAL) + ");"))
-        count(14, 'second message wake malicious stage allows two POSTs')
+        ui.report['stage'] = 'message wake: independent second message in the isolated Core fixture'
+        second_browser_mark = ui.js('return window.smokeObservations.rpc.length;')
         with fixture.lock:
-            base.require(fixture.message_wake_malicious_body_verified
-                         and fixture.message_wake_denied_body_verified,
-                         'second message wake malicious/denied fixture evidence differs')
+            second_counts = (fixture.count, fixture.attempts, fixture.probes)
+        second_params, second_message = send_wake_message(base.MESSAGE_WAKE_MALICIOUS_TEXT)
+        second_operation, second_message_id = second_params['operation_id'], second_message['id']
+        base.require(second_operation != wake_operation, 'second message wake did not use a fresh operation_id')
+        second_state, second_events = read_completed_wake('second message wake', 2, second_message, requests=2)
+        base.require(second_state['runs'][:-1] == [wake_run] and second_state['inputs'][:-1] == [wake_input],
+                     'second message wake did not add one run and input while preserving the first wake')
+        second_run, second_input = second_state['runs'][-1], second_state['inputs'][-1]
+        second_message['consumed_by'] = second_input['consumed_by']
+
+        # The existing fixture proposes a sentinel write which Core must deny
+        # before intent/start. Correlate the actual result with the main response.
+        responses = [e for e in second_events if e['type'] == 'model.response'
+                     and e['payload']['snapshot_event_id'] == second_input['consumed_by']]
+        results = [e for e in second_events if e['type'] == 'tool.result']
+        base.require(len(responses) == len(results) == 1 and len(responses[0]['payload']['call_slots']) == 1,
+                     'second message wake did not produce one persisted denial for the new response')
+        slot, denied = responses[0]['payload']['call_slots'][0], results[0]
+        base.require(slot['name'] == 'file.write' and denied['session_id'] == wake_session_id
+                     and denied['event_id'] == slot['primary_result_event_id']
+                     and denied['payload']['call_id'] == slot['call_id']
+                     and denied['payload']['status'] == 'denied' and denied['payload']['effect'] == 'none'
+                     and not any(e['type'] in ('tool.intent', 'tool.started', 'approval.requested') for e in second_events),
+                     'second message wake denial crossed the tool start/effect boundary')
+        approvals = wake_api.rpc('approval.list', wake_scope)
+        verification = wake_api.rpc('tool.verification.list', wake_scope)
+        base.require(approvals['session_id'] == verification['session_id'] == wake_session_id
+                     and approvals['approvals'] == []
+                     and verification['unresolved_total'] == verification['verifications_total'] == 0,
+                     'second message wake created an approval or effect verification record')
+        check_completed_wake_surfaces('second message wake', [wake_message, second_message], second_state['runs'],
+                                      base.MESSAGE_WAKE_MALICIOUS_FINAL, second_browser_mark)
+        ui.close_inspector()
+        denied_result = ('#transcript-list .tool-card[data-event-id="' + denied['event_id']
+                         + '"] .tool-card-controls > details:last-child')
+        ui.click(denied_result + ' > summary')
+        ui.check('second message wake denied write has no approval or verification effect', """(() => {
+          const details=document.querySelector(""" + json.dumps(denied_result) + """);
+          const content=details?.querySelector('pre');
+          if (!details?.open || details.querySelector('summary')?.textContent!=='结果'
+              || !content?.getClientRects().length) return false;
+          let result;
+          try { result=JSON.parse(content.textContent); } catch { return false; }
+          return result?.status==='denied' && result.effect==='none' && result.result?.code==='team_message_read_only'
+            && document.querySelector('#approvals-count').textContent==='0'
+            && document.querySelector('#pending-approval-dock').hidden && document.querySelector('#tool-outcome-notice').hidden
+            && !window.smokeObservations.rpc.slice(""" + str(second_browser_mark) + """).some(c=>
+                 c.method==='approval.decide'||c.method.startsWith('tool.verification.'));
+        })()""")
+        count(second_counts[0] + 2, 'second message wake malicious stage allows two POSTs', second_counts[2])
+        with fixture.lock:
+            base.require(fixture.attempts == second_counts[1] + 2 and fixture.rejected == fixture.errors == 0
+                         and fixture.message_wake_malicious_body_verified and fixture.message_wake_denied_body_verified,
+                         'second message wake mock requests did not verify read-only authority and the denial')
         base.require(not (workspace / base.MESSAGE_WAKE_PATH).exists(),
                      'second message wake malicious write created a file')
-        ui.check('second message wake denied write has no approval or verification effect', """(() => {
-          const approvals=document.querySelector('#approvals-list').textContent;
-          const noVerification=!window.smokeObservations.rpc.some(x=>x.method?.startsWith('tool.verification.'));
-          return !approvals.includes('file_write') && noVerification && document.querySelector('#tool-outcome-notice').hidden
-            && document.querySelector('#settings-team-messages').textContent.includes(
-                 """ + json.dumps(base.MESSAGE_WAKE_MALICIOUS_TEXT) + """);
-        })()""")
-        check_surfaces('second message wake', base.MESSAGE_WAKE_MALICIOUS_TEXT)
+        report['message_wake_second'] = {**wake_scope, 'message_id': second_message_id, 'input_id': second_input['id'],
+                                        'run_id': second_run['id'], 'snapshot_id': second_input['consumed_by'],
+                                        'denial_event_id': denied['event_id'], 'effect': 'none', 'provider_posts': 2}
+        open_team_panel()
         ui.snapshot(output, 'desktop-dialog-team-message-wake', 1440, 1000, verify=False)
 
         if os.environ.get('PA_SMOKE_DEEP') == '1':

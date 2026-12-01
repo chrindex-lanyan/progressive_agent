@@ -182,11 +182,38 @@ def exercise_kb_workspace_saved_revision(ui, output):
                 &&JSON.parse(part.result.text).body.after==='Smoke KB body candidate approved.'
                 &&document.querySelector('#settings-kb-revision-detail-next').disabled;
             })()""")
-    ui.driver.set_window_rect(width=438, height=900)
-    ui.navigate_panel('#settings-kb-revision-detail')
-    ui.js("document.querySelector('#settings-kb-revision-detail').scrollIntoView({block:'start'});return true;")
-    ui.check('saved revision detail fits a narrow viewport', "document.documentElement.scrollWidth<=window.innerWidth+1&&document.querySelector('#settings-kb-revision-detail').scrollWidth<=document.querySelector('#settings-kb-revision-detail').clientWidth+1")
-    ui.snapshot(output, 'narrow-dialog-kb-saved-revision', 438, 900, verify=False)
-    ui.driver.set_window_rect(width=1440, height=1000)
+    viewport = 'return [innerWidth,innerHeight];'
+    desktop = ui.js(viewport)
+    mark = ui.js('return window.smokeObservations.rpc.length;')
+    zoomed = ui.set_438px_viewport()
+    try:
+        ui.navigate_panel('#settings-kb-revision-detail')
+        measured = ui.check('438px saved revision detail and original are readable', """(() => {
+          const detail=document.querySelector('#settings-kb-revision-detail');
+          const body=detail.closest('.settings-body'), page=document.documentElement;
+          const changes=detail.querySelector('#settings-kb-revision-detail-changes');
+          const original=detail.querySelector('#settings-kb-revision-detail-content');
+          const fits=e=>e.clientWidth>0&&e.scrollWidth<=e.clientWidth+1;
+          if(innerWidth!==438||!matchMedia('(width: 438px)').matches||detail.hidden||![page,body,detail].every(fits))return false;
+          const readable=e=>{
+            e.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+            const r=e.getBoundingClientRect(), b=body.getBoundingClientRect();
+            return fits(e)&&r.height>0&&r.left>=Math.max(0,b.left)-1&&r.right<=Math.min(innerWidth,b.left+body.clientWidth)+1
+              &&r.top>=Math.max(0,b.top)-1&&r.bottom<=Math.min(innerHeight,b.bottom)+1
+              &&e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+          };
+          return changes.textContent.includes('Smoke KB body for search.')
+            &&changes.textContent.includes('Smoke KB body candidate approved.')
+            &&original.textContent.includes('Smoke KB body candidate approved.')
+            &&readable(changes)&&readable(original)&&[innerWidth,innerHeight];
+        })()""")
+        ui.snapshot(output, 'narrow-dialog-kb-saved-revision', 438, 900, preserve_scroll=True, expected_size=measured)
+    finally:
+        if zoomed:
+            ui.set_page_zoom(1)
+        ui.driver.set_window_rect(width=1440, height=1000)
+    base.wait_for('saved revision desktop viewport restored', lambda: ui.js(viewport) == desktop)
     ui.click('#settings-kb-revision-detail-close')
     ui.check('closing saved revision detail clears rendered content', "document.querySelector('#settings-kb-revision-detail').hidden&&document.querySelector('#settings-kb-revision-detail-changes').textContent===''&&document.querySelector('#settings-kb-revision-detail-content').textContent===''")
+    base.require(not ui.js("return window.smokeObservations.rpc.slice(arguments[0]).some(c=>c.method.startsWith('kb.'));", mark),
+                 'saved revision viewport capture or close called KB RPC')

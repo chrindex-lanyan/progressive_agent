@@ -236,6 +236,16 @@ class Browser:
             self.driver.execute_script("window.gBrowser.selectedBrowser.browsingContext.fullZoom = arguments[0];",
                                        script_args=[scale])
 
+    def set_438px_viewport(self):
+        self.driver.set_window_rect(width=438, height=900)
+        # Headless Firefox may clamp the window; exercise the actual CSS viewport.
+        zoomed = self.js('return window.innerWidth;') != 438
+        if zoomed:
+            # Gecko quantizes zoom; 584px at 4/3 yields an exact 438 CSS px.
+            self.driver.set_window_rect(width=584, height=900)
+            self.set_page_zoom(4 / 3)
+        return zoomed
+
     def check(self, label, expression):
         self.report['stage'] = label
         result = base.wait_for(label, lambda: self.js('return (' + expression + ');'))
@@ -412,7 +422,8 @@ class Browser:
     def text(self, selector):
         return self.js('return document.querySelector(arguments[0]).textContent;', selector)
 
-    def snapshot(self, output, name, width, height, verify=False, follow_bottom=True, *, preserve_scroll=False):
+    def snapshot(self, output, name, width, height, verify=False, follow_bottom=True, *,
+                 preserve_scroll=False, expected_size=None):
         if not preserve_scroll:
             self.driver.set_window_rect(width=width, height=height)
             self.js("window.scrollTo(0,0); const e=document.querySelector('#conversation-scroll');if(e&&arguments[0])e.scrollTop=e.scrollHeight;", follow_bottom)
@@ -426,6 +437,10 @@ class Browser:
                 self.report.setdefault('viewport', {})[name] = self.js('return window.innerWidth;')
         data = base64.b64decode(self.driver.screenshot(format='base64', full=not preserve_scroll), validate=True)
         base.require(data.startswith(b'\x89PNG\r\n\x1a\n'), 'screenshot is not PNG')
+        if expected_size is not None:
+            size = [int.from_bytes(data[i:i + 4], 'big') for i in (16, 20)]
+            base.require(data[12:16] == b'IHDR' and size == expected_size,
+                         name + ': PNG dimensions differ from measured viewport')
         path = output / (name + '.png')
         path.write_bytes(data)
         self.report['screenshots'].append(str(path.relative_to(base.ROOT)))
@@ -3368,18 +3383,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             (claimed_task, expected_claim) if 'team.task.claim_next' in caps_now else None,
         )
 
-        def set_narrow_team_viewport():
-            ui.driver.set_window_rect(width=438, height=900)
-            # Headless Firefox may clamp the window; exercise the actual CSS viewport.
-            zoomed = ui.js('return window.innerWidth;') != 438
-            if zoomed:
-                # Gecko quantizes zoom; 584px at 4/3 yields an exact 438 CSS px.
-                ui.driver.set_window_rect(width=584, height=900)
-                ui.set_page_zoom(4 / 3)
-            return zoomed
-
         exercise_narrow_team_queue(ui, output, report, api, scope,
-                                   check_idle_team_queue_task, set_narrow_team_viewport)
+                                   check_idle_team_queue_task, ui.set_438px_viewport)
         exercise_personal_plan(ui, output, caps_now)
         exercise_team_blackboard(ui, report, api, scope, caps_now, fixture, expected_requests)
         if 'team.completion.list' in caps_now:
@@ -3389,14 +3394,14 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 ui, report, api, scope, fixture, team_model_before, member_id, claimed_task, edited_task)
             exercise_narrow_team_activity(
                 ui, output, api, scope, fixture, team_model_before,
-                released, edited_task, durable_tasks, after_stop, set_narrow_team_viewport)
+                released, edited_task, durable_tasks, after_stop, ui.set_438px_viewport)
 
         def capture_narrow_team_cards(observed_team, checks):
             narrow_mark = ui.js('return window.smokeObservations.rpc.length;')
             with fixture.lock:
                 counts_before = (fixture.count, fixture.attempts, fixture.probes)
             desktop_width = ui.js('return innerWidth;')
-            zoomed = set_narrow_team_viewport()
+            zoomed = ui.set_438px_viewport()
             cards = {}
             try:
                 for image, label, host, row, card_matches in checks:
@@ -3416,12 +3421,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                       const widths=e=>[e.clientWidth,e.scrollWidth];
                       return {viewport:[innerWidth,innerHeight], page:widths(page), drawer:widths(drawer), card:widths(card)};
                     })()""")
-                    ui.snapshot(output, image, 438, 900, preserve_scroll=True)
-                    png = (output / (image + '.png')).read_bytes()
-                    size = [int.from_bytes(png[i:i + 4], 'big') for i in (16, 20)]
-                    base.require(png[12:16] == b'IHDR' and size == geometry['viewport'],
-                                 image + ': PNG dimensions differ from measured viewport')
-                    cards[image] = {**geometry, 'png': size}
+                    ui.snapshot(output, image, 438, 900, preserve_scroll=True, expected_size=geometry['viewport'])
+                    cards[image] = {**geometry, 'png': geometry['viewport']}
             finally:
                 if zoomed:
                     ui.set_page_zoom(1)
@@ -7985,7 +7986,7 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
               || (c.method==='team.member.observe' && c.params.member_id===expected.member_id)));
         })()""")
         ui.snapshot(output, 'desktop-dialog-manual-task-observer', 1440, 1000, verify=False)
-        zoomed = set_narrow_team_viewport()
+        zoomed = ui.set_438px_viewport()
         ui.js("document.querySelector('#team-observer-runs > .card').scrollIntoView({block:'center'});return true;")
         ui.check('438px manual task observer remains contained', """(() => {
           const dialog=document.querySelector('#team-member-observer[open]');

@@ -297,7 +297,7 @@ def exercise_uploads(ui, owned, downloads, output, report, observe, fixture, ori
     for local in [files / 'local.png', files / 'local.jpg']:
         local.unlink()
     (owned / 'images' / 'original.png').write_bytes(b'changed after acceptance')
-    ui.driver.navigate(ui.js('return location.href;'))
+    ui.driver.refresh()
     observe(ui)
     observe_uploads(ui)
     ui.check('reload shows three immutable original images without fetching them', """document.querySelectorAll('#transcript-list .input-image').length===3

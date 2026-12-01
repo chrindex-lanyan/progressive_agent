@@ -147,7 +147,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 **混合图片入队后的运行（已验收）**：旧回环同一输入入队后未消费，唯一运行以 `context_input_budget_exceeded` 失败。审计记录请求体为 137,169 字节，加上[输入估算的固定 256](../src/runtime/turn.rs#L645-L660) 超过 131,072；并非用户停止或待权限复核。[临时夹具](../scripts/browser_smoke.py#L1053-L1055)仅在 `PA_SMOKE_IMAGE_UPLOADS=1` 时把输入预算设为 163,840，沿用[旧式合成模型窗口的派生](../src/config.rs#L495-L506)。默认与单张模式生成的配置逐字节不变；不改 Core 门控、原图或下游断言。
 - 同一 Core/WebUI 二进制的隔离 Firefox 中，唯一运行完成、无待执行输入；合成模型恰一次收到路径 PNG、上传 PNG、上传 JPEG（387、73,944、334 字节），完整摘要与持久消息一致。无重试、探测或额外模型请求。
-- 原样上传通过 26 项，随后停在[预览前附件区折叠检查](../scripts/browser_smoke_images.py#L297-L312)。观测确认第二次同 URL 导航仍保留原文档及展开状态；未验收真实重载后的原图预览与下载，该停点单独跟踪。
+- 当时原样上传通过 26 项，随后停在[预览前第二次重载](#browser-smoke-upload-preview-reload)；同 URL 导航保留了原文档和附件区的展开状态。
+
+<a id="browser-smoke-upload-preview-reload"></a>
+
+**原图预览前的第二次真实刷新（已验收）**：[上传烟测](../scripts/browser_smoke_images.py#L297-L312)只将第二处同 URL 导航换成 WebDriver 原生刷新。实测文档时间原点变化、导航类型 `reload`、恢复同一会话片段，附件区自然折叠。原文件删除或改写后仍见三张图的原始元数据，显式预览前没有图片读取、上传列表或新提交。
+- [原有显式预览与下载](../scripts/browser_smoke_images.py#L313-L374)不变：PNG 分两块、JPEG 一块读取；两个下载的完整 SHA-256 与持久原图一致。重载和预览没有新增模型请求，整段只有一次回环模型请求，无重试、探测或页面错误。
+- 同一 Core/WebUI 二进制的 `PA_SMOKE_IMAGE_UPLOADS=1` 原样及只读观测均退出 0，完整通过 31 项。原有预览布局断言通过，桌面实测 1440×914，窄屏实测 500×914（请求 438 px，不计作真 438 px 覆盖）；产品、首次刷新和布局断言未改。
 
 <a id="browser-smoke-horizontal-spacing"></a>
 

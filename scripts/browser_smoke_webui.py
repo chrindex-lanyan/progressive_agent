@@ -3909,35 +3909,39 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             && !panel.querySelector('#settings-team-message-sender,#settings-team-message-content,#settings-team-message-send')
             && !rpc.some(c=>['team.message.send','team.member.invoke'].includes(c.method));
         })()""")
-        def check_team_queue_task(label, receipt, expected, status_label):
+        def check_team_queue_task(label, receipt, expected, status_label, *, later=()):
             base.require(receipt is not None and all(receipt[k] == v for k, v in expected.items()),
                          label + ': unexpected Team task receipt')
             expected = dict(expected, id=receipt['id'], team_id=receipt['team_id'], revision=receipt['revision'])
+            views = [(expected, status_label)] + [(dict(expected, **changes), badge) for changes, badge in later]
             ui.navigate_panel('#settings-team-tasks')
             reads_before = ui.js("return window.smokeObservations.rpc.filter(c=>c.method==='team.get'&&c.result).length;")
             ui.click('#settings-team-refresh')
             return ui.check(label, """(() => {
-              const expected=""" + json.dumps(expected) + """;
+              const views=""" + json.dumps(views) + """, [initial]=views[0];
               const session=""" + json.dumps(scope['session_id']) + """;
               const showAssignment=""" + json.dumps('team.completion.list' in caps_now) + """;
               const rpc=window.smokeObservations.rpc;
               const reads=rpc.filter(c=>c.method==='team.get'&&c.result);
               const get=reads.at(-1), team=get?.result;
-              const task=Array.isArray(team?.tasks) && team.tasks.find(t=>t.id===expected.id);
+              const task=Array.isArray(team?.tasks) && team.tasks.find(t=>t.id===initial.id);
+              const view=task && views.find(([fields])=>Object.entries(fields).every(([k,v])=>Array.isArray(v)
+                ? Array.isArray(task[k]) && task[k].length===v.length && v.every((x,i)=>task[k][i]===x)
+                : task[k]===v));
               const list=document.querySelector('#settings-team-tasks'), panel=list?.closest('details');
-              const row=[...(list?.querySelectorAll(':scope > [data-task-id]')||[])].find(r=>r.dataset.taskId===expected.id);
-              const owner=team?.members?.find(m=>m.id===expected.owner_member_id);
+              const row=[...(list?.querySelectorAll(':scope > [data-task-id]')||[])].find(r=>r.dataset.taskId===initial.id);
+              const owner=team?.members?.find(m=>m.id===task?.owner_member_id);
               const hint=row?.querySelector(':scope > p.hint');
-              return (reads.length>""" + str(reads_before) + """ && get?.params?.session_id===session
-                && team?.session_id===session && team.team?.id===expected.team_id
-                && Object.entries(expected).every(([k,v])=>task?.[k]===v)
+              return (reads.length>""" + str(reads_before) + """ && get?.http===200 && get.params?.session_id===session
+                && team?.session_id===session && team.team?.id===initial.team_id && view
                 && panel?.open===true && !panel.hidden && row?.getClientRects().length>0
                 && row.querySelector('strong')?.textContent===task.subject
                 && row.querySelector('.settings-team-task-description')?.textContent===task.description
-                && row.querySelector('.settings-team-task-head > .badge')?.textContent===""" + json.dumps(status_label) + """
+                && row.querySelector('.settings-team-task-head > .badge')?.textContent===view[1]
                 && (!showAssignment || row.querySelector('.settings-team-task-assignment')?.textContent==='assignment '+task.assignment_mode)
-                && (!expected.owner_member_id || (owner && hint?.getClientRects().length>0
-                    && hint.textContent==='id：'+task.id+' · revision：'+task.revision+' · owner：'+owner.name))
+                && hint?.getClientRects().length>0 && (!task.owner_member_id || owner)
+                && hint.textContent==='id：'+task.id+' · revision：'+task.revision+' · owner：'+(owner?.name ?? '未指定')
+                && !row.querySelector('button,input,select,textarea')
                 && !panel.querySelector('#settings-team-task-subject,#settings-team-task-description,#settings-team-task-save,'
                     +'#settings-team-claim-member,#settings-team-claim-next')
                 && !rpc.some(c=>['team.task.save','team.task.claim_next','team.member.invoke'].includes(c.method))) ? team : false;
@@ -4421,40 +4425,38 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             with fixture.lock:
                 fixture.auto_member_context = base.AUTO_MEMBER_CONTEXT
                 fixture.auto_task_input = base.AUTO_TASK_SUBJECT + "\n\n" + base.AUTO_TASK_DESCRIPTION
-            ui.js("document.querySelector('#settings-team-tasks-details').open=true;return true;")
-            ui.js("const cancel=document.querySelector('#settings-team-task-cancel');if(cancel)cancel.click();return true;")
-            ui.js("const s=document.querySelector('#settings-team-task-status');s.value='';s.dispatchEvent(new Event('change',{bubbles:true}));"
-                  "const o=document.querySelector('#settings-team-task-owner');o.value='';o.dispatchEvent(new Event('change',{bubbles:true}));"
-                  "const b=document.querySelector('#settings-team-task-blocked');b.value='';b.dispatchEvent(new Event('input',{bubbles:true}));return true;")
-            ui.js("const s=document.querySelector('#settings-team-task-assignment-mode');s.value='auto';"
-                  "s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-            ui.type('#settings-team-task-subject', base.AUTO_TASK_SUBJECT)
-            ui.type('#settings-team-task-description', base.AUTO_TASK_DESCRIPTION)
-            ui.click('#settings-team-task-save')
-            base.wait_for('auto terminal task saved', lambda: ui.js(
-                "return window.smokeObservations.rpc.some(x=>x.method==='team.task.save'&&x.result"
-                "&&x.params.task.subject===" + json.dumps(base.AUTO_TASK_SUBJECT)
-                + "&&x.params.task.assignment_mode==='auto');"))
-            auto_task_id = ui.js(
-                "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.task.save'"
-                "&&x.result&&x.params.task.subject===" + json.dumps(base.AUTO_TASK_SUBJECT) + ")?.result?.id;")
-            auto_task_revision = ui.js(
-                "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.task.save'"
-                "&&x.result&&x.params.task.subject===" + json.dumps(base.AUTO_TASK_SUBJECT) + ")?.result?.revision;")
-            ui.check('auto terminal task is pending, unowned and not blocked_by', """(() => {
-              const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.task.save'&&x.result
-                &&x.params.task.subject===""" + json.dumps(base.AUTO_TASK_SUBJECT) + """);
-              const task=call?.params?.task||{};
-              return !!call && task.assignment_mode==='auto'
-                && !Object.hasOwn(task,'status') && !Object.hasOwn(task,'owner_member_id')
-                && Array.isArray(task.blocked_by) && task.blocked_by.length===0
-                && !Object.hasOwn(task,'clear_blocked_by')
-                && call.result.assignment_mode==='auto' && call.result.status==='pending'
-                && call.result.owner_member_id===null
-                && Array.isArray(call.result.blocked_by) && call.result.blocked_by.length===0
-                && document.querySelector('#settings-team-tasks').textContent.includes(""" + json.dumps(base.AUTO_TASK_SUBJECT) + """)
-                && !window.smokeObservations.rpc.some(x=>x.method==='team.member.invoke');
-            })()""")
+            report['stage'] = 'save the first ready auto task in the isolated Core fixture'
+            task_spec = {'subject': base.AUTO_TASK_SUBJECT, 'description': base.AUTO_TASK_DESCRIPTION,
+                         'assignment_mode': 'auto', 'blocked_by': []}
+            task_save = {'jsonrpc': '2.0', 'id': uuid4().hex, 'method': 'team.task.save',
+                         'params': {**scope, 'task': task_spec}}
+            auto_read_mark = ui.js('return window.smokeObservations.rpc.length;')
+            http, reply = api.post('/rpc', task_save)
+            base.require(http == 200 and isinstance(reply, dict) and reply.get('jsonrpc') == '2.0'
+                         and reply.get('id') == task_save['id'] and 'error' not in reply
+                         and isinstance(reply.get('result'), dict),
+                         'ready auto task save did not return a correlated success')
+            auto_success_task_save = {**task_save, **reply, 'http': http, 'source': 'isolated_fixture'}
+            auto_task = reply['result']
+            auto_task_id, auto_task_revision = auto_task['id'], auto_task['revision']
+            expected_auto_task = dict(task_spec, status='pending', owner_member_id=None, revision=0, tools=False,
+                                      team_id=auto_member['team_id'])
+            # The coordinator may claim or finish the task before a browser read returns.
+            auto_queue_view = check_team_queue_task(
+                'ready auto task saves unowned and reads back by id in the Team queue',
+                auto_task, expected_auto_task, '待处理', later=(
+                    ({'status': 'in_progress', 'owner_member_id': auto_member_id, 'revision': auto_task_revision + 1}, '进行中'),
+                    ({'status': 'completed', 'revision': auto_task_revision + 2}, '已完成'),
+                ))
+            base.require([t for t in auto_queue_view['tasks'] if t['id'] != auto_task_id] == auto_member_view['tasks']
+                         and ui.js("return window.smokeObservations.rpc.slice(arguments[0])"
+                                   ".filter(c=>c.method.startsWith('team.')).every(c=>c.params?.session_id===arguments[1]"
+                                   "&&['team.get','team.message.list'].includes(c.method));", auto_read_mark, scope['session_id']),
+                         'ready auto task changed another task or the browser wrote to the Team queue')
+            report['auto_terminal_admission'] = {
+                'task_save_rpc': auto_success_task_save,
+                'observed_task': next(t for t in auto_queue_view['tasks'] if t['id'] == auto_task_id),
+            }
 
             base.wait_for('auto terminal member provider request',
                           lambda: fixture.count >= 6 and fixture.auto_body_verified)
@@ -4587,12 +4589,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 "&&x.task_id===" + json.dumps(auto_task_id) + ")[0]?.run_id;")
             base.require(isinstance(auto_success_run_id, str) and bool(auto_success_run_id),
                          'auto terminal dispatch run id missing')
-            # Capture raw observed RPC/activity now: a later plugin restart calls
-            # observe() again and replaces window.smokeObservations, which would
-            # otherwise hide this early auto scenario from the final artifact.
-            auto_success_task_save = ui.js(
-                "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.task.save'"
-                "&&x.result&&x.params.task.subject===" + json.dumps(base.AUTO_TASK_SUBJECT) + ");")
+            # Capture raw browser reads/activity now, alongside the fixture save
+            # already recorded above, before a later observe() resets the browser log.
             auto_success_team_get = ui.js(
                 "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.get'&&x.result"
                 "&&x.result.tasks.some(t=>t.id===" + json.dumps(auto_task_id) + "));")

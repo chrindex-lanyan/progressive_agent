@@ -40,7 +40,7 @@ from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE,
                                             exercise_approval_dock, exercise_automatic_title, exercise_chrome_prune,
                                             exercise_goal, exercise_personal_plan, exercise_thinking,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
-from browser_smoke_team_activity import exercise_idle_team_stop
+from browser_smoke_team_activity import exercise_idle_team_stop, exercise_narrow_team_activity
 from browser_smoke_team_blackboard import exercise_team_blackboard
 from browser_smoke_team_overview import exercise_initial_team_reads, exercise_team_overview
 from browser_smoke_team_queue import (
@@ -3378,61 +3378,9 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                          'the idle-stop fixture requires manual claim and member stop')
             released, durable_tasks, after_stop = exercise_idle_team_stop(
                 ui, report, api, scope, fixture, team_model_before, member_id, claimed_task, edited_task)
-            layout_mark = ui.js('return window.smokeObservations.rpc.length;')
-            ui.navigate_panel('#settings-team-completion-list')
-            ui.js("document.querySelector('#settings-team-activity-details').scrollIntoView({block:'start'});return true;")
-            ui.snapshot(output, 'desktop-dialog-team-activity', 1440, 1000, verify=False)
-            zoomed = set_narrow_team_viewport()
-            ui.navigate_panel('#settings-team-tasks')
-            assignments = {task['id']: task['assignment_mode'] for task in (released, edited_task)}
-            ui.check('438px Team activity, completion empty state and assignment badges fit', """(() => {
-              const expected=""" + json.dumps({**scope, 'assignments': assignments}) + """;
-              const calls=window.smokeObservations.rpc;
-              const get=calls.findLast(c=>c.method==='team.get'&&c.result);
-              const completion=calls.findLast(c=>c.method==='team.completion.list');
-              const page=document.documentElement, drawer=document.querySelector('#inspector');
-              const details=document.querySelector('#settings-team-activity-details');
-              const tasks=document.querySelector('#settings-team-tasks-details');
-              const empty=details?.querySelector('#settings-team-completion-list > .empty:only-child');
-              const note=details?.querySelector('#settings-team-activity-note');
-              const fits=e=>e?.clientWidth>0 && e.scrollWidth<=e.clientWidth+1;
-              const readable=e=>{
-                if (!fits(e) || getComputedStyle(e).visibility!=='visible') return false;
-                e.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
-                const r=e.getBoundingClientRect(), d=drawer.getBoundingClientRect();
-                return r.width>0 && r.height>0 && r.left>=d.left+drawer.clientLeft-1
-                  && r.right<=Math.min(d.left+drawer.clientLeft+drawer.clientWidth,page.clientWidth)+1
-                  && r.top>=Math.max(0,d.top)-1 && r.bottom<=Math.min(innerHeight,d.bottom)+1;
-              };
-              return innerWidth===438 && matchMedia('(width: 438px)').matches && details?.open && tasks?.open
-                && [page,drawer,details,tasks].every(fits)
-                && get?.params.session_id===expected.session_id && get.result.session_id===expected.session_id
-                && completion?.http===200 && completion.params.session_id===expected.session_id
-                && Array.isArray(completion.result) && completion.result.length===0
-                && details.querySelector('#settings-team-completion-status').classList.contains('is-ok')
-                && note?.textContent.startsWith('只读：') && readable(note)
-                && Object.entries(expected.assignments).every(([id,mode])=>{
-                  const task=get.result.tasks.find(t=>t.id===id);
-                  const row=[...tasks.querySelectorAll('[data-task-id]')].find(e=>e.dataset.taskId===id);
-                  const badge=row?.querySelector('.settings-team-task-assignment');
-                  return task?.assignment_mode===mode && fits(row) && !row.querySelector('button,input,select,textarea')
-                    && badge?.textContent==='assignment '+mode && readable(badge);
-                })
-                && empty?.textContent.startsWith('当前没有持久 completion') && readable(empty);
-            })()""")
-            ui.snapshot(output, 'narrow-dialog-team-activity', 438, 900, preserve_scroll=True)
-            if zoomed:
-                ui.set_page_zoom(1)
-            ui.driver.set_window_rect(width=1440, height=1000)
-            layout_calls = ui.js("return window.smokeObservations.rpc.slice(arguments[0]).filter(c=>c.method.startsWith('team.'));", layout_mark)
-            base.require(all(c['method'] in ('team.get', 'team.message.list', 'team.completion.list')
-                             and c['params']['session_id'] == scope['session_id'] for c in layout_calls),
-                         'Team layout emitted a write or an unscoped read')
-            after_layout = api.rpc('team.get', scope)
-            base.require(after_layout['tasks'] == durable_tasks and after_layout['activity'] == after_stop['activity'],
-                         'Team layout changed its durable queue or activity')
-            with fixture.lock:
-                base.require(fixture.count == fixture.attempts == team_model_before, 'Team layout called the model provider')
+            exercise_narrow_team_activity(
+                ui, output, api, scope, fixture, team_model_before,
+                released, edited_task, durable_tasks, after_stop, set_narrow_team_viewport)
 
         def capture_narrow_team_cards(observed_team, checks):
             narrow_mark = ui.js('return window.smokeObservations.rpc.length;')

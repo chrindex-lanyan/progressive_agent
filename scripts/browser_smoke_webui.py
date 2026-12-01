@@ -3520,14 +3520,23 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         ui.open_workspace_settings()
         ui.check('harness settings center exposes capability-gated tabs', """(() => {
           const dialog=document.querySelector('#settings-dialog');
-          const tabs=[...document.querySelectorAll('.settings-tab')].filter(x=>!x.hidden);
-          const caps=(window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result.capabilities||[]);
-          const expected=6+(caps.includes('ingress.settings.get')?1:0)
-            +(caps.includes('workspace.settings.get')?1:0)+(caps.includes('team.get')?1:0)+(caps.includes('kb.observe')?1:0);
-          return !!dialog && dialog.open===true && tabs.length===expected &&
-            !document.querySelector('#settings-tabs').hidden &&
-            tabs.every(x=>x.getAttribute('aria-selected')!==null) &&
-            document.querySelectorAll('#settings-panel-runtime input[type=password],#settings-panel-approval input[type=password],#settings-panel-prompts input[type=password],#settings-panel-tools input[type=password],#settings-panel-system input[type=password]').length===0;
+          const nav=dialog?.querySelector('#settings-tabs');
+          if(!dialog?.open||!nav||nav.hidden)return false;
+          // The default smoke connects directly to Core, not to a Workbench host.
+          const caps=new Set(window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result.capabilities);
+          const hasAll=(...required)=>required.every(cap=>caps.has(cap));
+          const expected=['runtime','prompts','tools','system'];
+          if(hasAll('provider.settings.get','provider.settings.save','provider.settings.reset'))expected.push('provider');
+          if(caps.has('ingress.settings.get')||caps.has('plugin.status'))expected.push('ingress');
+          if(hasAll('workspace.get','workspace.list','workspace.archive','workspace.restore'))expected.push('archive');
+          if(hasAll('kb.observe','kb.categories','kb.tags','kb.items','kb.evidence','kb.relations','kb.revisions','kb.search','grant.manage'))expected.push('kb');
+          const tabs=[...nav.querySelectorAll('.settings-tab')], visible=tabs.filter(tab=>!tab.hidden);
+          const selected=visible.map(tab=>tab.getAttribute('aria-selected'));
+          return visible.length===expected.length &&
+            expected.every(name=>visible.some(tab=>tab.id==='settings-tab-'+name)) &&
+            tabs.every(tab=>tab.disabled===tab.hidden) &&
+            selected.every(value=>value==='true'||value==='false') && selected.filter(value=>value==='true').length===1 &&
+            !dialog.querySelector('#settings-panel-runtime input[type=password],#settings-panel-approval input[type=password],#settings-panel-prompts input[type=password],#settings-panel-tools input[type=password],#settings-panel-system input[type=password]');
         })()""")
         ui.js("window.confirm=()=>true;return true;")
         ui.click('#settings-tab-runtime')

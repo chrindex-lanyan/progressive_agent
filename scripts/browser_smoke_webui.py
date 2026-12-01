@@ -3429,17 +3429,19 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
       return read?.tagName==='PRE'
         && !document.querySelector('#reader-text,#reader-load-btn,#reader-clear-btn,[data-panel-target=reader-panel]');
     })()""")
-    # Read-only context usage panel: presence/roles only, so it is valid before
-    # the backend starts sending session.state.usage. It never triggers RPC.
+    # This remains valid when usage is unavailable. The local estimate help
+    # is the only allowed control; it is not a setting or submit action.
     ui.check('usage panel is present, read-only and non-blocking', """(() => {
       const panel=document.querySelector('#usage-panel');
       if(!panel || panel.tagName!=='DETAILS') return false;
-      const body=document.querySelector('#usage-body');
-      const empty=document.querySelector('#usage-empty');
-      const warning=document.querySelector('#usage-warning');
+      const body=panel.querySelector('#usage-body'),empty=panel.querySelector('#usage-empty');
+      const warning=panel.querySelector('#usage-warning');
+      const trigger=panel.querySelector('#usage-estimate-help-trigger'),help=panel.querySelector('#usage-estimate-help');
       const visible=(body && !body.hidden) || (empty && !empty.hidden);
-      return visible && warning && warning.getAttribute('role')==='status' &&
-        panel.querySelectorAll('button,input,select,textarea').length===0;
+      return visible && warning?.getAttribute('role')==='status'
+        && trigger?.tagName==='BUTTON' && trigger.type==='button' && trigger.hasAttribute('data-field-help')
+        && trigger.getAttribute('aria-controls')===help?.id && help?.getAttribute('role')==='note'
+        && [...panel.querySelectorAll('form,button,input,select,textarea')].every(control=>control===trigger);
     })()""")
     count(5, 'usage panel did not call model or probe', 1)
     ui.check('usage compaction projection is present and safely degrades', """(() => {

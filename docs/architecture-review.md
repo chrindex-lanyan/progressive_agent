@@ -127,7 +127,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 **设置中心滚动作用域（已修复）**：保存回读和切换/收起时的复位[定位设置中心自身滚动区](../plugins/webui/static/views/settings.mjs#L904-L905)。默认及深度烟测同样只测实际滚动区；[记录写后实测位置](../scripts/browser_smoke_webui.py#L309-L313)，再与[重开位置精确比较](../scripts/browser_smoke_webui.py#L3297-L3313)，不把 Firefox 亚像素量化当作位置变化。不改重开、草稿或密钥处理。
 - 修前真实 Firefox 证实全局选择器命中[关闭的团队观察弹窗](../plugins/webui/static/index.html#L229-L231)，读写结果都是 0；在真正的设置区写入 120，写后和重开后实测均为 119.933 px。[回读重绘回归](../plugins/webui/tests/frontend/settings.test.mjs#L1562-L1586)和[收起复位回归](../plugins/webui/tests/frontend/settings.test.mjs#L1982-L1996)均修前失败、修后通过。
 - 重建 WebUI 后，原样默认回环 Firefox 通过八个桌面/实际 500 px 窄屏页签复位检查，以及目录草稿、放弃确认、保存回读、重置、动态工具和 Ingress 表单检查。聚焦实测切页从 317 px 回到 0，保存回读保持 120 px，重开位置变化和窄屏滚动区多出 2 px 均被检出。夹具仍为五次合成模型请求、一次探测，无拒绝或流错误。
-- 完整默认入口随后停在[用量页旧只读断言](../scripts/browser_smoke_webui.py#L3434-L3443)：实际仅有一个展开估算说明的按钮，旧断言要求零控件。该门禁与工作台用量数值格式独立；目录拆分前后对照仍待验收。
+- 当时完整默认入口随后停在[用量页旧只读断言](#browser-smoke-read-only-usage)。
+
+<a id="browser-smoke-read-only-usage"></a>
+
+**用量面板只读烟测（已修复）**：[只读断言](../scripts/browser_smoke_webui.py#L3432-L3446)只允许指向本面板估算 `note` 的现有 `type=button` 说明控件，仍拒绝表单和其它控件；保留主体/空态、警告 `status` 与模型/探测计数。不改产品或默认步骤顺序。
+- 未加诊断的回环 Firefox 越过只读门禁，并通过用量压缩投影和键入 `/compact` 仅排队控制指令的检查；夹具仍为五次合成模型请求、一次探测，无拒绝或流错误。聚焦实测原生点击展开、Escape 仅关闭说明，观察到新增 RPC 为零；额外按钮、输入、空表单、提交按钮类型、错误关联目标五个反例均被拒绝，缺用量空态仍通过。
+- 完整默认入口随后停在[用量计数旧断言](../scripts/browser_smoke_webui.py#L3479-L3487)：可见文本为「模型响应：2」和「缺少可用用量数据 的响应：2」，与最近 `session.state.usage` 的两个计数一致，现有[前端格式回归](../plugins/webui/tests/frontend/usage.test.mjs#L453-L461)也包含该文案。计数文案另验；工作台的最大输出来源是另一个字段，目录拆分前后对照仍待验收。
 
 - **预期收益**：净减 **~15,000–25,000 LOC** 生产代码（含测试脚本约 **~40,000+ LOC**），RPC 降至 ~120 以内。
 

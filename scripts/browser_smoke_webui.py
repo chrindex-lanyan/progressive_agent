@@ -4656,22 +4656,40 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             ui.js("document.querySelector('#settings-team-activity-details').scrollIntoView({block:'start'});return true;")
             time.sleep(0.2)
             ui.snapshot(output, 'desktop-dialog-team-auto-terminal', 1440, 1000, verify=False)
-            def check_narrow_team_terminal_cards(name, task, completion, task_label):
-                task_selector = '[data-task-id=' + json.dumps(task['id']) + ']'
-                completion_selector = '[data-notice-input-id=' + json.dumps(completion['id']) + ']'
+            def check_narrow_team_terminal_cards(name, team_read, completion_read, *, task_id, run_id, task_label):
+                observed_team = team_read['result']
+                completion_rows = completion_read['result']
+                task = next(t for t in observed_team['tasks'] if t['id'] == task_id)
+                completion = next(row for row in completion_rows if row['task_id'] == task_id)
+                notice_id = completion['notice_input_id']
+                base.require(team_read['http'] == completion_read['http'] == 200
+                             and team_read['params']['session_id'] == completion_read['params']['session_id']
+                             == observed_team['session_id'] == scope['session_id']
+                             and task['owner_member_id'] is None and completion['run_id'] == run_id
+                             and notice_id == completion['id']
+                             and completion in observed_team['activity']['recent_completions'],
+                             name + ': cards do not share the scoped task, run and durable completion')
+                task_selector = '[data-task-id=' + json.dumps(task_id) + ']'
+                completion_selector = '[data-notice-input-id=' + json.dumps(notice_id) + ']'
                 task_text = {
                     '.settings-team-task-head > strong': task['subject'],
                     '.settings-team-task-head > .badge': task_label,
                     '.settings-team-task-assignment': 'assignment auto',
-                    ':scope > .hint': f'id：{task["id"]} · revision：{task["revision"]} · owner：未指定',
+                    ':scope > .hint': f'id：{task_id} · revision：{task["revision"]} · owner：未指定',
                 }
                 completion_text = {
                     '.settings-team-activity-head > .badge': completion['status'],
-                    ':scope > .hint': f' · run：{completion["run_id"]} · task：{task["id"]} · created：',
+                    ':scope > .hint': f' · run：{run_id} · task：{task_id} · created：',
                     '.settings-team-activity-summary': completion['summary'],
-                    '.settings-team-completion-notice': f'通知入队登记 notice_input_id={completion["id"]}'
+                    '.settings-team-completion-notice': f'通知入队登记 notice_input_id={notice_id}'
                         '（仅证明通知已保存并排队；不代表已注入、已消费或服务商已执行',
                 }
+                if completion['error_kind'] or completion['error_code']:
+                    completion_text['.settings-team-completion-readonly + p.hint'] = (
+                        f'error kind：{completion["error_kind"] or "无"} · code：{completion["error_code"] or "无"}')
+                narrow_mark = ui.js('return window.smokeObservations.rpc.length;')
+                with fixture.lock:
+                    counts_before = (fixture.count, fixture.attempts, fixture.probes)
                 desktop_width = ui.js('return innerWidth;')
                 zoomed = set_narrow_team_viewport()
                 cards = {}
@@ -4716,34 +4734,24 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                         ui.set_page_zoom(1)
                     ui.driver.set_window_rect(width=1440, height=1000)
                 base.require(ui.js('return innerWidth;') == desktop_width, 'Team narrow layout did not restore desktop width')
-                return cards
+                narrow_calls = ui.js("return window.smokeObservations.rpc.slice(arguments[0]).filter(c=>c.method.startsWith('team.'));",
+                                     narrow_mark)
+                base.require(all(c['method'] in ('team.get', 'team.message.list', 'team.completion.list')
+                                 and c['params']['session_id'] == scope['session_id'] for c in narrow_calls),
+                             name + ': layout caused a Team write or an unscoped read')
+                after_layout = api.rpc('team.get', scope)
+                base.require(all(after_layout[k] == observed_team[k] for k in ('tasks', 'activity'))
+                             and api.rpc('team.completion.list', {**scope, 'limit': 50}) == completion_rows,
+                             name + ': layout changed the durable queue, activity or completion list')
+                with fixture.lock:
+                    base.require((fixture.count, fixture.attempts, fixture.probes) == counts_before,
+                                 name + ': layout caused a model request or probe')
+                return task, completion, {'cards': cards, 'team_reads': [c['method'] for c in narrow_calls]}
 
-            auto_success_task_after = next(
-                task for task in auto_success_team_get['result']['tasks']
-                if task['id'] == auto_task_id)
-            auto_success_completion_row = next(
-                row for row in auto_success_completion_list['result']
-                if row['task_id'] == auto_task_id)
-            observed_team = auto_success_team_get['result']
-            base.require(auto_success_team_get['http'] == auto_success_completion_list['http'] == 200
-                         and auto_success_team_get['params']['session_id'] == auto_success_completion_list['params']['session_id']
-                         == observed_team['session_id'] == scope['session_id']
-                         and auto_success_completion_row['run_id'] == auto_success_run_id
-                         and auto_success_completion_row in observed_team['activity']['recent_completions'],
-                         'successful Team cards do not share the scoped run and durable completion')
-            narrow_mark = ui.js('return window.smokeObservations.rpc.length;')
-            narrow_cards = check_narrow_team_terminal_cards('narrow-dialog-team-auto-terminal', auto_success_task_after,
-                                                             auto_success_completion_row, '已完成')
-            narrow_calls = ui.js("return window.smokeObservations.rpc.slice(arguments[0]).filter(c=>c.method.startsWith('team.'));",
-                                 narrow_mark)
-            base.require(all(c['method'] in ('team.get', 'team.message.list', 'team.completion.list')
-                             and c['params']['session_id'] == scope['session_id'] for c in narrow_calls),
-                         'narrow terminal cards caused a Team write or an unscoped read')
-            after_narrow_terminal = api.rpc('team.get', scope)
-            base.require(all(after_narrow_terminal[k] == observed_team[k] for k in ('tasks', 'activity'))
-                         and api.rpc('team.completion.list', {**scope, 'limit': 50}) == auto_success_completion_list['result'],
-                         'narrow terminal cards changed the durable queue, activity or completion list')
-            report['auto_terminal_narrow'] = {'cards': narrow_cards, 'team_reads': [c['method'] for c in narrow_calls]}
+            (auto_success_task_after, auto_success_completion_row,
+             report['auto_terminal_narrow']) = check_narrow_team_terminal_cards(
+                'narrow-dialog-team-auto-terminal', auto_success_team_get, auto_success_completion_list,
+                task_id=auto_task_id, run_id=auto_success_run_id, task_label='已完成')
             time.sleep(0.2)
             expected_requests = 7
             count(7, 'auto terminal member and leader completion exactly seven POST and one GET', 1)
@@ -5050,89 +5058,9 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             ui.js("document.querySelector('#settings-team-completion-list').scrollIntoView({block:'start'});return true;")
             time.sleep(0.2)
             ui.snapshot(output, 'desktop-dialog-team-auto-failure-completion', 1440, 1000, verify=False)
-            ui.driver.set_window_rect(width=438, height=900)
-            ui.navigate_panel('#settings-team-tasks-details')
-            ui.js("const card=[...document.querySelectorAll('#settings-team-tasks .settings-team-task')]"
-                  ".find(x=>x.dataset.taskId==="+json.dumps(auto_failure_task_id)+");if(card)card.scrollIntoView({block:'center'});return !!card;")
-            time.sleep(0.2)
-            ui.snapshot(output, 'narrow-dialog-team-auto-failure-task', 438, 900, verify=False)
-            ui.check('438px auto failure task card is vertically visible', """(() => {
-              const card=[...document.querySelectorAll('#settings-team-tasks .settings-team-task')]
-                .find(x=>x.dataset.taskId===""" + json.dumps(auto_failure_task_id) + """);
-              if(!card)return false;const r=card.getBoundingClientRect();
-              return window.innerWidth<=500 && r.top<window.innerHeight && r.bottom>0
-                && r.left>=-1 && r.right<=window.innerWidth+1;
-            })()""")
-            ui.navigate_panel('#settings-team-activity-details')
-            ui.js("document.querySelector('#settings-team-activity-details').scrollIntoView({block:'start'});return true;")
-            time.sleep(0.2)
-            ui.snapshot(output, 'narrow-dialog-team-auto-failure', 438, 900, verify=False)
-            ui.check('438px auto failure activity completion is vertically visible', """(() => {
-              const run=""" + json.dumps(failure_run_id) + """;
-              const card=[...document.querySelectorAll('#settings-team-activity-completions .settings-team-completion')]
-                .find(x=>(x.textContent||'').includes(run));
-              if(!card)return false;const r=card.getBoundingClientRect();
-              return window.innerWidth<=500 && r.top<window.innerHeight && r.bottom>0
-                && r.left>=-1 && r.right<=window.innerWidth+1;
-            })()""")
-            ui.navigate_panel('#settings-team-completion-list')
-            ui.js("document.querySelector('#settings-team-completion-list').scrollIntoView({block:'start'});return true;")
-            time.sleep(0.2)
-            ui.snapshot(output, 'narrow-dialog-team-auto-failure-completion', 438, 900, verify=False)
-            ui.check('438px auto failure completion card is vertically visible', """(() => {
-              const run=""" + json.dumps(failure_run_id) + """;
-              const card=[...document.querySelectorAll('#settings-team-completion-list .settings-team-completion')]
-                .find(x=>(x.textContent||'').includes(run));
-              if(!card)return false;const r=card.getBoundingClientRect();
-              return window.innerWidth<=500 && r.top<window.innerHeight && r.bottom>0
-                && r.left>=-1 && r.right<=window.innerWidth+1;
-            })()""")
-            ui.check('438px auto failure task and completion cards are present and contained', """(() => {
-              const viewport=window.innerWidth;
-              const details=document.querySelector('#settings-team-activity-details');
-              const tasks=document.querySelector('#settings-team-tasks-details');
-              const taskList=document.querySelector('#settings-team-tasks');
-              const completionList=document.querySelector('#settings-team-completion-list');
-              const activityList=document.querySelector('#settings-team-activity-completions');
-              const id=""" + json.dumps(auto_failure_task_id) + """;
-              const run=""" + json.dumps(failure_run_id) + """;
-              const taskCard=[...taskList.querySelectorAll('.settings-team-task')]
-                .find(x=>x.dataset.taskId===id);
-              const completionCard=[...completionList.querySelectorAll('.settings-team-completion')]
-                .find(x=>(x.textContent||'').includes(run));
-              const activityCard=[...activityList.querySelectorAll('.settings-team-completion')]
-                .find(x=>(x.textContent||'').includes(run));
-              const reveal=card=>{
-                const pane=card.closest('details');
-                if(pane && !pane.open) pane.querySelector(':scope > summary').click();
-              };
-              const within=(card,host)=>{
-                reveal(card);
-                const r=card.getBoundingClientRect(), h=host.getBoundingClientRect();
-                return card.getClientRects().length>0 && r.width>0 && r.height>0
-                  && r.left>=h.left-1 && r.right<=h.right+1;
-              };
-              return viewport<=500
-                && !!taskCard && !!completionCard && !!activityCard
-                && within(taskCard,taskList) && within(completionCard,completionList)
-                && within(activityCard,activityList)
-                && [taskCard,completionCard,activityCard].every(card=>{
-                  reveal(card);
-                  const r=card.getBoundingClientRect();
-                  return r.left>=-1 && r.right<=viewport+1;
-                })
-                && details.scrollWidth<=details.clientWidth+1
-                && tasks.scrollWidth<=tasks.clientWidth+1
-                && document.documentElement.scrollWidth<=viewport+1
-                && (tasks.textContent||'').includes(""" + json.dumps(base.AUTO_FAILURE_TASK_SUBJECT) + """)
-                && (taskCard.textContent||'').includes('阻塞')
-                && (taskCard.textContent||'').includes('owner：未指定')
-                && (completionList.textContent||'').includes('member run failed')
-                && (activityList.textContent||'').includes('member run failed')
-                && (document.querySelector('#settings-team-activity-event').textContent||'').includes('kind=completion')
-                && (document.querySelector('#settings-team-activity-event').textContent||'').includes('status=failed');
-            })()""")
-            ui.driver.set_window_rect(width=1440, height=1000)
+            _, _, report['auto_failure_narrow'] = check_narrow_team_terminal_cards(
+                'narrow-dialog-team-auto-failure', failure_team_get_after_settle, failure_completion_after_settle,
+                task_id=auto_failure_task_id, run_id=failure_run_id, task_label='阻塞')
             time.sleep(0.2)
             expected_requests = 9
             count(9, 'auto failure member and both completion notices exactly nine POST and one GET', 1)

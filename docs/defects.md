@@ -83,7 +83,7 @@
 ### 已清零的全部 P0（2/2）与 P1（12/12）
 - **`DEF-GATE-01` / `DEF-GATE-02`（P0）**：同步 `FULL_WIRING_STORAGE_SCHEMA = 36`；补齐 17 项固定能力并**删除硬编码 `expected_count = 147` 魔数与源码字面量计数断言**。
 - **`DEF-RT-01`（P1，全 5 处 / 4 文件）**：`approval.rs`、`runner.rs`、`runtime.rs`、`history_access.rs`（2 处）均在取锁/读条件前完成 `tokio::pin! + enable()`，补齐 5 项确定性竞态回归测试。
-- **`DEF-RT-02`（P1）**：`auto_approval` 与 `context_summary` 共用 `l2_summary_provider_config()`（同步修正 `system_message_for_context` 回放参数）；仅清零 `responses_dynamic_tools` 与 `responses_configuration_updates`，完整守住 `projection.rs:1494` 旧会话 L2 回放契约。
+- **`DEF-RT-02`（P1）**：`auto_approval` 与 `context_summary` 共用 `l2_summary_provider_config()`（同步修正 `system_message_for_context` 回放参数）；仅清零 `responses_dynamic_tools` 与 `responses_configuration_updates`，完整守住 `projection.rs:1494` 旧会话 L2 回放契约。独立的 [Chat 发包校验减量](architecture-review.md#chat-request-admission)仍要求与对应的主辅生成配置匹配。
 - **`DEF-RT-03`（P1）**：统一空闲/运行中 `SetThinkingLevel` 构包预检（复用冻结前缀并附合成 user 边界防误杀），补齐 Responses 关→开思考的冻结拦截。
 - **`DEF-RT-04`（P1）**：`recall.rs:274` 统一改用 `compaction::supports_plan_format` 支持 plan v3 宽限快照召回。
 - **`DEF-RT-05`（P1）**：新增 `member_history_compatible_model`，保留团队成员 Run 1 思考往返契约，在 Run 2+/消息唤醒存在纯文本 assistant 历史时自动剥离推理/续接开关。

@@ -1001,22 +1001,44 @@ pub fn build_request(
     }
     config.validate()?;
     let tools = project_tools(tools)?;
-    let messages = project_messages(messages, config, !tools.is_empty())?;
-    let mut body = json!({
-        "model": config.model,
-        "messages": messages,
-        "stream": true,
-        "n": 1,
-        "stream_options": { "include_usage": true }
-    });
+    let mut projected = Vec::with_capacity(messages.len());
+    project_messages(messages, config, !tools.is_empty(), Some(&mut projected))?;
+    chat_envelope(
+        config,
+        Value::Array(projected),
+        (!tools.is_empty()).then_some(Value::Array(tools)),
+    )
+    .map(Value::Object)
+}
+
+// Only the bounded settings and container keys are needed to check an existing
+// body. The same envelope takes ownership of the real payload when building.
+fn chat_envelope(
+    config: &ProviderConfig,
+    messages: Value,
+    tools: Option<Value>,
+) -> Result<Map<String, Value>, ProviderError> {
+    let mut body = Map::from_iter([
+        ("model".into(), config.model.clone().into()),
+        ("messages".into(), messages),
+        ("stream".into(), true.into()),
+        ("n".into(), 1.into()),
+        ("stream_options".into(), json!({"include_usage":true})),
+    ]);
     match config.profile {
         Profile::OpenAi => {
-            body["max_completion_tokens"] = config.max_output_tokens.into();
+            body.insert(
+                "max_completion_tokens".into(),
+                config.max_output_tokens.into(),
+            );
         }
         Profile::DeepSeek => {
-            body["max_tokens"] = config.max_output_tokens.into();
+            body.insert("max_tokens".into(), config.max_output_tokens.into());
             if let Some(enabled) = config.thinking {
-                body["thinking"] = json!({ "type": if enabled { "enabled" } else { "disabled" } });
+                body.insert(
+                    "thinking".into(),
+                    json!({ "type": if enabled { "enabled" } else { "disabled" } }),
+                );
             }
         }
         // Responses bodies are built by the responses adapter before this
@@ -1031,11 +1053,11 @@ pub fn build_request(
         }
     }
     if let Some(effort) = &config.reasoning_effort {
-        body["reasoning_effort"] = effort.clone().into();
+        body.insert("reasoning_effort".into(), effort.clone().into());
     }
-    if !tools.is_empty() {
-        body["tools"] = tools.into();
-        body["tool_choice"] = "auto".into();
+    if let Some(tools) = tools {
+        body.insert("tools".into(), tools);
+        body.insert("tool_choice".into(), "auto".into());
     }
     Ok(body)
 }
@@ -1533,7 +1555,16 @@ impl ChatClient {
             Some(Value::Array(tools)) => tools.as_slice(),
             _ => return Err(fail("configuration", "invalid_request_tools")),
         };
-        if self.build_request(messages, tools)? != *body {
+        self.config.validate()?;
+        validate_tools(tools)?;
+        let has_tools = !tools.is_empty();
+        project_messages(messages, &self.config, has_tools, None)?;
+        let envelope = chat_envelope(&self.config, Value::Null, has_tools.then_some(Value::Null))?;
+        if object.len() != envelope.len()
+            || envelope.iter().any(|(key, value)| {
+                !matches!(key.as_str(), "messages" | "tools") && object.get(key) != Some(value)
+            })
+        {
             return Err(fail("unsupported", "noncanonical_request_body"));
         }
         Ok(())
@@ -1572,11 +1603,15 @@ fn only_keys(value: &Map<String, Value>, allowed: &[&str]) -> Result<(), Provide
 }
 
 pub(super) fn project_tools(tools: &[Value]) -> Result<Vec<Value>, ProviderError> {
+    validate_tools(tools)?;
+    Ok(tools.to_vec())
+}
+
+fn validate_tools(tools: &[Value]) -> Result<(), ProviderError> {
     if tools.len() > MAX_TOOLS {
         return Err(fail("configuration", "too_many_tools"));
     }
     let mut names = HashSet::new();
-    let mut projected = Vec::with_capacity(tools.len());
     for tool in tools {
         let tool = object(tool)?;
         only_keys(tool, &["type", "function"])?;
@@ -1589,7 +1624,7 @@ pub(super) fn project_tools(tools: &[Value]) -> Result<Vec<Value>, ProviderError
         )?;
         only_keys(function, &["name", "description", "parameters"])?;
         let name = nonempty_string(function.get("name"), "invalid_function_name")?;
-        if !function_name(name) || !names.insert(name.to_owned()) {
+        if !function_name(name) || !names.insert(name) {
             return Err(fail("configuration", "invalid_or_duplicate_function_name"));
         }
         if !function.get("parameters").is_some_and(Value::is_object) {
@@ -1598,9 +1633,8 @@ pub(super) fn project_tools(tools: &[Value]) -> Result<Vec<Value>, ProviderError
         if function.get("description").is_some_and(|v| !v.is_string()) {
             return Err(fail("configuration", "invalid_function_description"));
         }
-        projected.push(Value::Object(tool.clone()));
     }
-    Ok(projected)
+    Ok(())
 }
 
 fn reject_content_extensions(value: &Map<String, Value>) -> Result<(), ProviderError> {
@@ -1624,17 +1658,20 @@ fn reject_content_extensions(value: &Map<String, Value>) -> Result<(), ProviderE
     Ok(())
 }
 
+/// With a destination, emit the canonical request messages. Without one,
+/// require that same shape while borrowing the supplied payloads throughout.
 fn project_messages(
     messages: &[Value],
     config: &ProviderConfig,
     has_tools: bool,
-) -> Result<Vec<Value>, ProviderError> {
+    mut projected: Option<&mut Vec<Value>>,
+) -> Result<(), ProviderError> {
     if messages.is_empty() {
         return Err(fail("configuration", "empty_messages"));
     }
-    let mut pending = HashSet::<String>::new();
-    let mut projected = Vec::with_capacity(messages.len());
+    let mut pending = HashSet::<&str>::new();
     let mut image_budget = super::images::ImageBudget::default();
+    let mut canonical = true;
     for message in messages {
         let message = object(message)?;
         reject_content_extensions(message)?;
@@ -1657,13 +1694,7 @@ fn project_messages(
         if content.is_none() && !(role == "assistant" && message.get("tool_calls").is_some()) {
             return Err(fail("protocol", "missing_message_content"));
         }
-        let mut output =
-            json!({ "role": role, "content": content.cloned().unwrap_or(Value::Null) });
-        if !images.is_empty() {
-            let mut parts = vec![json!({"type":"text","text":content.unwrap()})];
-            parts.extend(images.iter().map(super::images::chat_block));
-            output["content"] = json!(parts);
-        } else if wire_images {
+        if images.is_empty() && wire_images {
             let parts = content.unwrap().as_array().unwrap();
             if parts.len() < 2
                 || parts.len() > crate::images::MAX_IMAGES + 1
@@ -1682,16 +1713,21 @@ fn project_messages(
                 )?;
             }
         }
-        if role == "tool" {
+        let tool_result_id = if role == "tool" {
             let id = nonempty_string(message.get("tool_call_id"), "missing_tool_result_id")?;
             if !pending.remove(id) {
                 return Err(fail("protocol", "orphan_or_duplicate_tool_result"));
             }
-            output["tool_call_id"] = id.into();
-        } else if message.get("tool_call_id").is_some_and(|v| !v.is_null()) {
-            return Err(fail("protocol", "tool_result_id_on_wrong_role"));
-        }
-        if let Some(calls) = message.get("tool_calls").filter(|v| !v.is_null()) {
+            Some(id)
+        } else {
+            if message.get("tool_call_id").is_some_and(|v| !v.is_null()) {
+                return Err(fail("protocol", "tool_result_id_on_wrong_role"));
+            }
+            None
+        };
+        let tool_calls = message.get("tool_calls").filter(|v| !v.is_null());
+        let mut projected_calls = None;
+        if let Some(calls) = tool_calls {
             if role != "assistant" {
                 return Err(fail("protocol", "tool_calls_on_wrong_role"));
             }
@@ -1701,11 +1737,11 @@ fn project_messages(
             if calls.is_empty() || calls.len() > MAX_TOOLS {
                 return Err(fail("protocol", "invalid_tool_call_count"));
             }
-            let mut result = Vec::with_capacity(calls.len());
+            let mut result = projected.is_some().then(|| Vec::with_capacity(calls.len()));
             for call in calls {
                 let call = object(call)?;
                 let id = nonempty_string(call.get("id"), "missing_tool_call_id")?;
-                if !pending.insert(id.into()) {
+                if !pending.insert(id) {
                     return Err(fail("protocol", "duplicate_tool_call_id"));
                 }
                 if call.get("type").and_then(Value::as_str) != Some("function") {
@@ -1724,31 +1760,67 @@ fn project_messages(
                     .and_then(Value::as_str)
                     .ok_or_else(|| fail("protocol", "arguments_must_be_string"))?;
                 // JSON parsing and schema admission belong to tool governance.
-                result.push(json!({ "id": id, "type": "function", "function": { "name": name, "arguments": arguments } }));
+                if let Some(result) = &mut result {
+                    result.push(json!({ "id": id, "type": "function", "function": { "name": name, "arguments": arguments } }));
+                } else {
+                    // The three call keys and two function keys were all checked.
+                    canonical &= call.len() == 3 && function.len() == 2;
+                }
             }
-            output["tool_calls"] = result.into();
+            projected_calls = result;
         }
-        if role == "assistant" && config.profile == Profile::DeepSeek {
-            let reasoning = message.get("reasoning_content");
+        let reasoning = if role == "assistant" && config.profile == Profile::DeepSeek {
+            let reasoning = message.get("reasoning_content").filter(|v| !v.is_null());
             if config.thinking_enabled() && has_tools && !reasoning.is_some_and(Value::is_string) {
                 return Err(fail(
                     "unsupported",
                     "incompatible_history_missing_reasoning",
                 ));
             }
-            if let Some(reasoning) = reasoning.filter(|v| !v.is_null()) {
-                if !reasoning.is_string() {
-                    return Err(fail("unsupported", "reasoning_content_type"));
-                }
-                output["reasoning_content"] = reasoning.clone();
+            if reasoning.is_some_and(|v| !v.is_string()) {
+                return Err(fail("unsupported", "reasoning_content_type"));
             }
+            reasoning
+        } else {
+            None
+        };
+        if let Some(projected) = projected.as_deref_mut() {
+            let content = if images.is_empty() {
+                content.cloned().unwrap_or(Value::Null)
+            } else {
+                let mut parts = vec![json!({"type":"text","text":content.unwrap()})];
+                parts.extend(images.iter().map(super::images::chat_block));
+                Value::Array(parts)
+            };
+            let mut output =
+                Map::from_iter([("role".into(), role.into()), ("content".into(), content)]);
+            if let Some(id) = tool_result_id {
+                output.insert("tool_call_id".into(), id.into());
+            }
+            if let Some(calls) = projected_calls {
+                output.insert("tool_calls".into(), Value::Array(calls));
+            }
+            if let Some(reasoning) = reasoning {
+                output.insert("reasoning_content".into(), reasoning.clone());
+            }
+            projected.push(Value::Object(output));
+        } else {
+            // All these keys except content already had to be present to be
+            // counted. Extras (including private image inputs) would be dropped.
+            canonical &= content.is_some()
+                && message.len()
+                    == 2 + usize::from(tool_result_id.is_some())
+                        + usize::from(tool_calls.is_some())
+                        + usize::from(reasoning.is_some());
         }
-        projected.push(output);
     }
     if !pending.is_empty() {
         return Err(fail("protocol", "unresolved_tool_results"));
     }
-    Ok(projected)
+    if !canonical {
+        return Err(fail("unsupported", "noncanonical_request_body"));
+    }
+    Ok(())
 }
 
 #[derive(Default)]

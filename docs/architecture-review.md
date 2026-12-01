@@ -23,7 +23,7 @@
 | 维度 | 必须保留（真护城河） | 过度防御（自伤型偏执，优先砍/放宽） | 过度设计（体量远超产品阶段） |
 | --- | --- | --- | --- |
 | **1. 存储与持久化** | SQLite WAL 事务、`0700`/`0600` 权限、写后 `fsync`、尾行截断隔离（`quarantine_tail`） | 启动 `reconcile()` 仍对所有历史会话重扫 JSONL 重算 SHA-256；[索引只修不一致的会话](#startup-event-index)，[已确认日志的重复同步已省去](#startup-journal-sync)。[稳定日志分页已消除重复扫描](#live-journal-pages)，短龄代际保护保留；下载边界单列于 [DEF-CORE-03 / 06](defects.md#def-core-06-download) | SQLite + 外部 JSONL 双权威源逼出两阶段账本、哈希链与 4,451 行停机物理删会话“核弹钥匙仪式”；只读列表里挂不释放 1 字节空间的 90 天逻辑归档清扫（直接引爆 `DEF-CORE-01`） |
-| **2. Provider 与续接** | 有界 SSE 解析、超时重试隔离、多轮工具调用透传上游 `thinking`/`encrypted_content` | `chat.rs:1456` 在发包前把几 MB 请求体再 `build_request()` 重拼一遍做深度 `!=` 自审（引爆 `DEF-RT-02`）；`responses/anthropic` 续接用闭世界白名单拒收任何未知字段（上游一加新字段就炸） | 仅“回传思考块”就堆出 2,600+ LOC、7 套 `reasoning-v1..v7` 契约与 4 档 `profile_version`，同时衍生 `DEF-RT-02/03/05/06` 四连 P1 |
+| **2. Provider 与续接** | 有界 SSE 解析、超时重试隔离、多轮工具调用透传上游 `thinking`/`encrypted_content` | [Chat 发包不再重复物化请求](#chat-request-admission)，仍校验裸 JSON 与配置；`responses/anthropic` 续接用闭世界白名单拒收任何未知字段（上游一加新字段就炸） | 仅“回传思考块”就堆出 2,600+ LOC、7 套 `reasoning-v1..v7` 契约与 4 档 `profile_version`，同时衍生 `DEF-RT-02/03/05/06` 四连 P1 |
 | **3. 沙箱、预览与 SSH** | Linux `bwrap` 无网只读隔离、`cap-std` 防软链逃逸、凭据路径保护、隔离文档解析 worker | 在已有无网 `bwrap` 沙箱里还写死 Poppler `"23.12.0"` 与 LibreOffice `26.8.2.2` + 40 位 git `buildid`（[converter.rs:123-124](../src/pdf_preview/converter.rs#L123-L124)），且 `safe_bundle_tree` 扫 25,000 文件并拒 `.so` 软链（引爆 `DEF-TOOL-07`）；把宿主机 `PATH` 当单路径查 `..` 误杀正常命令（[backend.rs:1012-1026](../src/tools/backend.rs#L1012-L1026)）；保护集多处重复查锁 | 自研 SFTP v3 编解码 + 将每次 SSH 读取结果哈希绑定进跨会话污点图（3,694 LOC），间接导致 `DEF-KB-01` 锁死会话 |
 | **4. 知识库与历史授权** | Workspace / Global 两级笔记 + FTS5 全文搜索 + 模型改全局知识需人工确认 | 单机单操作员环境下造 6 版本 `AccessAudit` + 95 行巨型布尔校验 + 全局锁内传递污点 DFS（[history_access.rs:223-553](../src/storage/history_access.rs#L223-L553)），因为旧会话贴过一张图就永久禁止新会话引用其文本历史；配额爆表后又造有损 JSON 裁剪器 `_pa_ledger`（引爆 `DEF-KB-02`） | 48 个 Rust 模块 + 6,373 行 `kb.mjs`：把本地笔记做成了带两套多阶段合并状态机、模型二次整理、关系图谱、3 张配额表的企业级 ETL 治理引擎 |
 | **5. Team 多智能体** | 从主会话派生独立上下文子任务并汇总结果，支持取消与并发限额 | 为子成员用 SQLite 重抄了一套崩溃回放与工具许可状态机（`recover_team_dispatches_inner` 单函数 550 LOC），还套三阶段投递表与独立唤醒表 | 单进程单 SQLite 锁里硬造“带租约过期、UUID lock_token、乐观锁和审计历史的分布式黑板”（16 张表、9,355 行 `storage/team.rs`），LLM 自己都常忘锁协议 |
@@ -39,7 +39,7 @@
 - `DEF-GATE-02`（147 vs 149 能力计数必败） → 直接删除 `expected_count` 魔数与源码字面量元测试；中期将 180 个能力收敛为 ~15 个模块开关。
 - `DEF-CORE-01`（读列表偷写归档工作区） → 立刻从读路径摘除 90 天逻辑转态清扫；可评估是否完全去掉不释放磁盘的自动转态。
 - [`DEF-CORE-03`](defects.md#def-core-03) / [`DEF-CORE-06`](defects.md#def-core-06)（下载重哈希与导出重复扫描） → 已验收。普通资产、文档 Grant 与[临时包下载](defects.md#def-core-06-download)共用分块校验；会话导出按一次经验证的日志捕获快照，锁外读取依赖，保留发布审计与离线校验。
-- `DEF-RT-02` / `03` / `05` / `06`（思考与续接四连 P1） → 统一 `auxiliary_provider_config()`、成员剥离推理配置、删除二次默认解析与运行时双构包自审。
+- `DEF-RT-02` / `03` / `05` / `06`（思考与续接四连 P1） → 统一 `auxiliary_provider_config()`、成员剥离推理配置、删除二次默认解析；[Chat 发包复验不再重复构包](#chat-request-admission)。
 - `DEF-TOOL-07`（Poppler / LibreOffice 版本锁死） → 取消精确补丁号与 git `buildid` 钉死，改为最低兼容版本 + 启动探测。
 - `DEF-KB-02`（`_pa_ledger` 有损裁剪破坏整理恢复） → 弃用假装业务对象的有损 JSON 投影，恢复只存最小实体 ID。
 - [`DEF-UI-02`](defects.md#def-ui-02) / `04` / `05` / `06` → 取消 WebSocket 一刀切断连、合并重复修订号校验与读写能力拆分。
@@ -54,9 +54,15 @@
 
 1. **放宽外部预览版本与库链接（已落实）**：[DEF-TOOL-07](defects.md) 已去除默认的 Poppler / LibreOffice 精确版本与 build ID 钉死。Office bundle 的配置扫描与预览前复核共用[同目录相对共享库链接规则](development.md#office-preview-plugin)，只读断网隔离不变；[Office 真机完整验收仍待测](implementation/todo.md#real-acceptance-readiness)。
 2. **修复 `PATH` 误杀 & 放宽无网沙箱白名单（已落实）**：不再把宿主机 `PATH` 当单路径查 `..`。经验证的 Linux Bubblewrap 工作区沙箱接受[系统 Cargo 的 `test` / `build` / `check`](../src/tools/backend/workspace_sandbox/linux.rs#L62-L76) 不写 `--offline`，显式 `--offline` / `--locked` 仍可用；[断网启动](../src/tools/backend/workspace_sandbox/linux.rs#L104-L122)、[只读写入审批与无隔离的人审闸门](../src/tools/backend/host.rs#L1043-L1084)及验证脚本的离线要求不变。
-3. **按证据放宽上游续接 & 删除运行时双构包自审**：已兼容[Anthropic 的普通工具直调附注](implementation/provider-notes.md#anthropic-continuation)。其余新增字段须先用协议夹具证明可安全忽略或保真透传，不放宽签名、密文、工具路由及冻结载体校验。发包前的二次 `build_request()` 对比仍待单独核验与移除。
+3. **按证据放宽上游续接 & 删除运行时双构包自审**：已兼容[Anthropic 的普通工具直调附注](implementation/provider-notes.md#anthropic-continuation)。其余新增字段须先用协议夹具证明可安全忽略或保真透传，不放宽签名、密文、工具路由及冻结载体校验。[Chat 发包前的整包重建和深比较已移除](#chat-request-admission)，裸 JSON 拒绝边界不变。
 4. **解放启动 `reconcile()` 与日志读取**：[已确认日志不再重复同步](#startup-journal-sync)，[一致的事件索引不再重写](#startup-event-index)；[会话分页复用稳定的已验证日志](#live-journal-pages)，真实代际碰撞的防护保留。
 5. **清理脆弱测试断言与 14 个废弃 RPC 别名**：删掉所有 `len(caps) == N`、`expected_count` 魔数、元测试源码正则，以及 `src/core.rs` 的 14 个旧 Team 别名。
+
+<a id="chat-request-admission"></a>
+
+**Chat 发包校验（已落实）**：OpenAI Chat Completions / DeepSeek 的[裸 JSON 发包入口](../src/providers/chat.rs#L1376-L1416)仍在传输前检查请求。构建和验证共用[顶层设置](../src/providers/chat.rs#L991-L1064)、[工具规则](../src/providers/chat.rs#L1605-L1637)与[消息遍历](../src/providers/chat.rs#L1661-L1830)；验证只借用正文和工具数据，不构造第二份请求或深比较整包。配置匹配、图像大小和格式、工具结果配对、原始推理文本及实时许可检查保留；Responses / Anthropic 的续接判断不变。
+
+[本地发包夹具](../tests/unit/providers/chat.rs#L1057-L1111)在改动前后均确认超过 1 MiB 的冻结请求与实际 POST 逐字节一致；[裸请求夹具](../tests/unit/providers/chat.rs#L443-L555)确认 15 类不规范改动在连接前仍被拒绝，辅助配置匹配时仍须通过传输许可。未引入额外协议类型或持久标记。
 
 <a id="startup-journal-sync"></a>
 

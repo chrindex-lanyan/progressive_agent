@@ -440,6 +440,120 @@ fn unsupported_content_tools_and_roles_are_not_silently_projected() {
     );
 }
 
+#[tokio::test]
+async fn raw_chat_rejects_modified_settings_and_noncanonical_payloads_before_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = local_client(format!("http://{}/v1", listener.local_addr().unwrap()));
+    let history = [
+        json!({"role":"user", "content":"test"}),
+        json!({"role":"assistant", "content":null, "reasoning_content":" \nkeep\t ", "tool_calls":[call("one")]}),
+        json!({"role":"tool", "content":"done", "tool_call_id":"one"}),
+    ];
+    let body = client.build_request(&history, &tools()).unwrap();
+    let noncanonical = "noncanonical_request_body";
+    for (pointer, key, replacement, code) in [
+        ("", "model", Some(json!("another-model")), noncanonical),
+        ("", "max_tokens", Some(json!(256)), noncanonical),
+        (
+            "",
+            "thinking",
+            Some(json!({"type":"disabled"})),
+            noncanonical,
+        ),
+        (
+            "",
+            "stream_options",
+            Some(json!({"include_usage":false})),
+            noncanonical,
+        ),
+        ("", "extra", Some(Value::Null), noncanonical),
+        ("", "tools", Some(json!([])), noncanonical),
+        (
+            "/messages/0",
+            "usage",
+            Some(json!({"total_tokens":1})),
+            noncanonical,
+        ),
+        ("/messages/0", "tool_calls", Some(Value::Null), noncanonical),
+        ("/messages/1", "content", None, noncanonical),
+        (
+            "/messages/1/tool_calls/0",
+            "index",
+            Some(json!(0)),
+            noncanonical,
+        ),
+        (
+            "/messages/1/tool_calls/0/function",
+            "extra",
+            Some(Value::Null),
+            noncanonical,
+        ),
+        (
+            "/messages/1/tool_calls/0/function",
+            "arguments",
+            Some(json!({})),
+            "arguments_must_be_string",
+        ),
+        (
+            "/messages/1",
+            "reasoning_content",
+            Some(Value::Null),
+            "incompatible_history_missing_reasoning",
+        ),
+        (
+            "/messages/2",
+            "tool_call_id",
+            Some(json!("orphan")),
+            "orphan_or_duplicate_tool_result",
+        ),
+        (
+            "/tools/0/function",
+            "strict",
+            Some(json!(true)),
+            "unknown_tool_definition_field",
+        ),
+    ] {
+        let mut changed = body.clone();
+        let object = changed
+            .pointer_mut(pointer)
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        if let Some(value) = replacement {
+            object.insert(key.into(), value);
+        } else {
+            object.remove(key);
+        }
+        let error = client
+            .complete(changed, CancellationToken::new(), None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), code, "{pointer}/{key}");
+    }
+    let other = client
+        .with_generation_config(ProviderConfig {
+            thinking: Some(false),
+            reasoning_effort: Some("none".into()),
+            ..client.config.clone()
+        })
+        .unwrap();
+    let auxiliary = other.build_request(&history, &tools()).unwrap();
+    assert_eq!(other.validate_body(&body).unwrap_err().code(), noncanonical);
+    let gate = || Err(ProviderError::admission_refused());
+    let error = other
+        .complete_with_admission(auxiliary, CancellationToken::new(), None, Some(&gate))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), "model_admission_refused");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
 #[test]
 fn interleaved_calls_keep_full_identities_and_exact_raw_arguments() {
     let mut collector = Collector::new(Profile::DeepSeek);
@@ -952,11 +1066,33 @@ async fn loopback_success_has_one_canonical_post_and_usage_tail() {
     ));
     let (base, server) = serve_once(200, bytes, "").await;
     let adapter = local_client(base);
-    let body = adapter
-        .build_request(&[json!({ "role": "user", "content": "fixture" })], &[])
-        .unwrap();
+    let content = "图 块".repeat(150_000);
+    let reasoning = " \n original reasoning\t ";
+    let history = [
+        json!({"role":"user", "content":content}),
+        json!({"role":"assistant", "reasoning_content":reasoning, "tool_calls":[call("one")], "usage":{"total_tokens":9}}),
+        json!({"role":"tool", "content":"ok", "tool_call_id":"one", "core_status":"local"}),
+    ];
+    let tools = tools();
+    let body = adapter.build_request(&history, &tools).unwrap();
+    let expected = json!({
+        "model":"deepseek-flash",
+        "messages":[
+            {"role":"user", "content":content},
+            {"role":"assistant", "content":null, "tool_calls":[call("one")], "reasoning_content":reasoning},
+            {"role":"tool", "content":"ok", "tool_call_id":"one"}
+        ],
+        "stream":true, "n":1, "stream_options":{"include_usage":true},
+        "max_tokens":128000, "tools":tools, "tool_choice":"auto"
+    });
+    let expected_bytes = serde_json::to_vec(&expected).unwrap();
+    assert!(expected_bytes.len() > 1024 * 1024);
+    assert!(
+        serde_json::to_vec(&body).unwrap() == expected_bytes,
+        "frozen body differs"
+    );
     let completion = adapter
-        .complete(body.clone(), CancellationToken::new(), None)
+        .complete(body, CancellationToken::new(), None)
         .await
         .unwrap();
     assert_eq!(completion.message["content"], "ok");
@@ -968,9 +1104,9 @@ async fn loopback_success_has_one_canonical_post_and_usage_tail() {
         .position(|part| part == b"\r\n\r\n")
         .unwrap()
         + 4;
-    assert_eq!(
-        serde_json::from_slice::<Value>(&request[end..]).unwrap(),
-        body
+    assert!(
+        request[end..] == expected_bytes,
+        "POST differed from the frozen body"
     );
 }
 

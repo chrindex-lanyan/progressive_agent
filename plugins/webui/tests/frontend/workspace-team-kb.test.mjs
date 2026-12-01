@@ -3074,6 +3074,51 @@ async function waitRelationReady(view) {
   return view.relationEditorState();
 }
 
+test('opening or switching a KB item reports clearing only edited candidate drafts', async t => {
+  const setup = relationFixture(t);
+  const {f, calls} = setup;
+  const view = createKbView(f.state, {rpc:f.rpc, onStatus:message => { f.node('settings-kb-status').textContent = message; }});
+  const editor = (field, control) => f.node('settings-kb-candidate-' + field + '-' + control);
+  const checkStatus = dirty => {
+    assert.match(editor('evidence', 'status').textContent, dirty === 'evidence' ? /证据草稿已清空/ : /^未启用证据修改/);
+    assert.match(editor('relations', 'status').textContent, dirty === 'relations' ? /关系草稿已清空/ : /^未启用关系修改/);
+    assert.doesNotMatch(f.node('settings-kb-graph-status').textContent, /草稿已清空/);
+    for (const field of ['evidence', 'relations']) {
+      assert.equal(editor(field, 'enable').checked, false);
+      assert.equal(editor(field, 'rows').hidden, true);
+      assert.equal(editor(field, 'rows').children.length, 0);
+    }
+  };
+  assert.equal(await view.load(), true); await waitReview(view);
+  await openRelationTarget(f);
+  checkStatus(null);
+
+  for (const dirty of [null, 'evidence', 'relations']) {
+    for (const field of ['evidence', 'relations']) {
+      const checkbox = editor(field, 'enable'); checkbox.checked = true; checkbox.onchange();
+    }
+    await waitRelationReady(view);
+    assert.equal(evidenceRows(f).length, 1);
+    assert.equal(relationRows(f).length, 2);
+    if (dirty === 'evidence') {
+      const remove = descendants(evidenceRows(f)[0]).find(node => node.tagName === 'BUTTON' && node.textContent === '移除该证据行');
+      assert.ok(remove); remove.onclick();
+      assert.equal(evidenceRows(f).length, 0, 'an empty replacement can still be an edit');
+    } else if (dirty === 'relations') {
+      const note = relationField(relationRows(f)[0], 'process_note');
+      note.value = 'unsubmitted draft'; note.oninput();
+    }
+    const before = calls.length;
+    descendants(f.node('settings-kb-items')).filter(node => node.tagName === 'BUTTON' && node.textContent === '打开详情')[1].onclick();
+    for (let i = 0; i < 40 && f.node('settings-kb-item-title').value !== 'Other endpoint'; i++) await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(f.node('settings-kb-item-title').value, 'Other endpoint');
+    assert.deepEqual(calls.slice(before).map(call => call.method), ['kb.item.get']);
+    checkStatus(dirty);
+    await openRelationTarget(f);
+    checkStatus(null);
+  }
+});
+
 test('relation candidate uses selected outgoing relations, omits unchanged, preserves IDs and supports explicit []', async t => {
   const setup = relationFixture(t);
   const view = createKbView(setup.f.state, {rpc:setup.f.rpc, onStatus:(message) => { setup.f.node('settings-kb-status').textContent = message; }});

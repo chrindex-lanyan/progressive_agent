@@ -10,8 +10,8 @@
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（3 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（3 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（11 项）** | **11** |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（2 项） | 3 |
+| **合计** | **0** | **0** | **6** | **5 组（10 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -73,9 +73,9 @@
 - **位置**：[src/storage/kb.rs:5619,5853-5892](../src/storage/kb.rs#L5853-L5892)、[src/storage/kb_quota.rs:301-314](../src/storage/kb_quota.rs#L301-L314)
 - **修复方案（`S`–`M`）**：`RELEASE merge_unit` 前校验配额，超额回滚 savepoint 并落库 `partial`（或随 `S-2` 退役合并引擎与配额表）。
 
-#### `[P3] DEF-UI-07` 残余清理项（3 项）
-- **`Quick Fix`**（2 项）：[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化。
-- **待 `S-2` 取舍**（1 项）：[容量摘要](../plugins/webui/static/views/kb.mjs#L494-L504)与[合并预览](../plugins/webui/static/views/kb.mjs#L3886-L3896)的百分比依赖字节配额。若按[S-2 瘦身范围](tier3-slimming-plan.md)退役，随对应 PR 验收，不另改显示；明确保留时再统一格式。
+#### `[P3] DEF-UI-07` 残余清理项（2 项）
+- **`Quick Fix`**（1 项）：[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化。
+- **待 `S-2` 取舍**（1 项）：[容量摘要](../plugins/webui/static/views/kb.mjs#L494-L504)与[合并预览](../plugins/webui/static/views/kb.mjs#L3888-L3897)的百分比依赖字节配额。若按[S-2 瘦身范围](tier3-slimming-plan.md)退役，随对应 PR 验收，不另改显示；明确保留时再统一格式。
 
 ---
 
@@ -160,7 +160,12 @@
 
 <a id="def-ui-07-search-score"></a>
 
-- **`DEF-UI-07`（P3，KB 搜索分值）**：[搜索卡片](../plugins/webui/static/views/kb.mjs#L4541-L4555)最多显示 4 位有效数字，保留负号、零值和小分值；缺值显示 `—`。[点击搜索回归](../plugins/webui/tests/frontend/kb-confidence.test.mjs#L613-L625)验证只改变显示，不改 Core 分值或结果顺序。容量和合并百分比单独待 `S-2` 取舍。
+- **`DEF-UI-07`（P3，KB 搜索分值）**：[搜索卡片](../plugins/webui/static/views/kb.mjs#L4543-L4557)最多显示 4 位有效数字，保留负号、零值和小分值；缺值显示 `—`。[点击搜索回归](../plugins/webui/tests/frontend/kb-confidence.test.mjs#L613-L625)验证只改变显示，不改 Core 分值或结果顺序。容量和合并百分比单独待 `S-2` 取舍。
+
+<a id="def-ui-07-kb-draft-reset-feedback"></a>
+
+- **`DEF-UI-07`（P3，KB 草稿清空提示）**：[证据](../plugins/webui/static/views/kb.mjs#L836-L839)与[关系](../plugins/webui/static/views/kb.mjs#L1078-L1083)仍无条件重置，但只在该草稿有未提交编辑时显示清空提示。[条目切换](../plugins/webui/static/views/kb.mjs#L5130-L5172)保留读前失效、读后重新绑定和实际丢弃的提示，关系图不再显示草稿反馈。
+  - [回归](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L3077-L3120)和隔离 Firefox 验证首次打开、已启用但未编辑、删空证据行和修改关系后切换；切换仅读取，不提交提案、不改 active 记录。
 
 ### Wave 2：Core 会话与 Workbench
 

@@ -834,7 +834,8 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   }
   function nextEvidenceUid() { return 'ev' + (++evidenceDraftSeq); }
   function resetEvidenceCandidateDraft(message = '') {
-    evidenceDraftEnabled = false; evidenceDraftRows = []; evidenceDraftDirty = false; evidenceDraftMessage = message;
+    evidenceDraftMessage = evidenceDraftDirty ? message : '';
+    evidenceDraftEnabled = false; evidenceDraftRows = []; evidenceDraftDirty = false;
   }
   function syncEvidenceDraftFromActive(message = '') {
     evidenceDraftRows = evidenceActiveRows().map(ev => ({uid:nextEvidenceUid(), id:ev.id, ...evidenceFields(ev)}));
@@ -1075,7 +1076,8 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     relationContextToken++; relationEndpointCache.clear(); relationEndpointPending.clear();
   }
   function resetRelationCandidateDraft(message = '') {
-    relationDraftEnabled = false; relationDraftRows = []; relationDraftDirty = false; relationDraftMessage = message;
+    relationDraftMessage = relationDraftDirty ? message : '';
+    relationDraftEnabled = false; relationDraftRows = []; relationDraftDirty = false;
     relationCollectionReady = false; relationCollectionLoading = false; relationCollectionError = '';
     resetRelationEndpointCache();
   }
@@ -5125,10 +5127,10 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       if (current(request)) { busy = null; render(); }
     }
   }
-  function clearItemDrafts(message) {
-    resetGraphState(message);
-    resetEvidenceCandidateDraft(message);
-    resetRelationCandidateDraft(message);
+  function clearItemDrafts(reason) {
+    resetGraphState(reason + '。');
+    resetEvidenceCandidateDraft(reason + '；证据草稿已清空，需重新显式启用。');
+    resetRelationCandidateDraft(reason + '；关系草稿已清空，需重新显式启用。');
   }
   function selectionCurrent(request, expectedScope, expectedSession, id) {
     return request === selectionSequence && scope === expectedScope
@@ -5141,7 +5143,10 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     resetRevisionPager(); resetIncidentPager('正在读取条目…');
     const historyRequest = revisionSequence, request = ++selectionSequence, authority = historyContextKey();
     const expectedScope = scope, expectedSession = state.session?.id ?? null;
-    if ((selected?.id ?? null) !== id) clearItemDrafts('选中条目已变化；证据/关系草稿已清空，需重新显式启用。');
+    const targetChanged = (selected?.id ?? null) !== id;
+    if (targetChanged) clearItemDrafts('选中条目已变化');
+    const discardedEvidence = targetChanged ? evidenceDraftMessage : '';
+    const discardedRelations = targetChanged ? relationDraftMessage : '';
     renderConfidenceHistory();
     setStatus('正在读取条目…');
     try {
@@ -5153,12 +5158,17 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
           confidenceContext = null; historyItem = null; historyBinding = null; resetRevisionPager();
         }
         incidentContext = null; resetIncidentPager();
-        clearItemDrafts('条目响应 scope/id 校验失败；已选择项和证据/关系草稿已清空，禁止用旧 target+draft 提交。');
+        clearItemDrafts('条目响应 scope/id 校验失败；已清除选择，禁止使用旧条目提交');
         render();
         setStatus('条目读取响应未通过 scope/id 校验；已 fail closed，清除选择与草稿，不会自动重试。', 'is-error');
         return false;
       }
-      if ((selected?.id ?? null) !== id) clearItemDrafts('绑定新条目；证据/关系草稿已清空。');
+      if ((selected?.id ?? null) !== id) {
+        clearItemDrafts('绑定新条目');
+        // Clear any edits made during the read without losing the earlier discard notice.
+        evidenceDraftMessage ||= discardedEvidence;
+        relationDraftMessage ||= discardedRelations;
+      }
       selected = result.item;
       // An independent history choice made after this request remains selected.
       if (historyRequest === revisionSequence) {
@@ -5662,7 +5672,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       busy = null;
       if (proposal) { resetProposalDetail(); await loadProposals({reset:true}); }
       else { selected = null; confidenceContext = null; historyItem = null; historyBinding = null; incidentContext = null;
-        resetRevisionPager(); resetIncidentPager(); clearItemDrafts('条目已归档。');
+        resetRevisionPager(); resetIncidentPager(); clearItemDrafts('条目已归档');
         itemOffset = 0; searchHits = []; searchTotal = 0; searchOffset = 0; await reloadItems({reset:true}); }
       if (applicable()) setStatus('已归档。可在归档筛选中查询。', 'is-ok');
     } catch (error) {
@@ -5679,7 +5689,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     ++selectionSequence; ++reviewSequence;
     selected = null; resetProposalDetail();
     confidenceContext = null; historyItem = null; historyBinding = null; incidentContext = null;
-    resetRevisionPager(); resetIncidentPager(); clearItemDrafts('归档筛选已变化。');
+    resetRevisionPager(); resetIncidentPager(); clearItemDrafts('归档筛选已变化');
     itemOffset = 0; searchOffset = 0; searchHits = []; searchTotal = 0;
     await reloadItems({reset:true});
     if (proposalReadSupported()) await loadProposals({reset:true});

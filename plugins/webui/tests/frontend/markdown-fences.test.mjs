@@ -70,6 +70,44 @@ test('a list fence cannot consume the next sibling or a following outer fence',(
   assert.equal(tags(tree,'LI')[1].textContent,'sibling');
 });
 
+test('Tab-indented code and a mixed-indentation closer stay inside the persisted list item',()=>{
+  const content=['- item','  ```text','\tplain <sample>\tvalue','\t\tmore',' \t```','  after','- sibling'].join('\n');
+  const article=messageNode(doc,{event_id:'tab-fence',message:{role:'assistant',content}});
+  const tree=article.childNodes.find(node=>node.className==='markdown');
+  assert.deepEqual(tree.children.map(node=>node.tagName),['UL']);
+  const [first,second]=tree.children[0].children;
+  assert.deepEqual(tags(first,'PRE').map(node=>node.textContent),['  plain <sample>\tvalue\n  \tmore']);
+  assert.equal(tags(first,'P')[0].textContent,'after');
+  assert.equal(second.textContent,'sibling');
+  assert.equal(tags(tree,'SAMPLE').length,0);
+});
+
+test('mixed-indentation fence boundaries use the nested item content column',()=>{
+  const tree=markdown(doc,['1. outer','   - child','    \t```text','\t\t\tliteral',' \t \t```',
+    '     after','   - peer','2. next'].join('\n'));
+  const [outer,next]=tree.children[0].children;
+  const [child,peer]=tags(outer,'UL')[0].children;
+  assert.deepEqual(tags(child,'PRE').map(node=>node.textContent),['\tliteral']);
+  assert.equal(tags(child,'P')[0].textContent,'after');
+  assert.equal(peer.textContent,'peer');
+  assert.equal(next.textContent,'next');
+});
+
+test('Tab after the list marker sets the boundary at the next tab stop',()=>{
+  const tree=markdown(doc,['   -\t```text','\t\t\tkeep','       outside','- sibling'].join('\n'));
+  assert.deepEqual(tree.children.map(node=>node.tagName),['UL','P','UL']);
+  assert.deepEqual(tags(tree.children[0],'PRE').map(node=>node.textContent),['\tkeep']);
+  assert.equal(tree.children[1].textContent,'       outside');
+  assert.equal(tree.children[2].textContent,'sibling');
+});
+
+test('at document root a leading Tab does not open or close a fence',()=>{
+  const tree=markdown(doc,['```text','\t```','\tliteral','```','','\t```text','\tordinary'].join('\n'));
+  assert.deepEqual(tree.children.map(node=>node.tagName),['PRE','P','P']);
+  assert.equal(tree.children[0].textContent,'\t```\n\tliteral');
+  assert.equal(tree.children[1].textContent,'\t```text');
+});
+
 test('live preview still renders the complete source as plain text',()=>{
   const box=doc.createElement('div'), live=doc.createElement('pre'), thoughtBox=doc.createElement('details');
   const thinking=doc.createElement('pre'), meta=doc.createElement('span');

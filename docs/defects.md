@@ -10,8 +10,8 @@
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（3 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（4 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（12 项）** | **11** |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（3 项） | 3 |
+| **合计** | **0** | **0** | **6** | **5 组（11 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -73,8 +73,8 @@
 - **位置**：[src/storage/kb.rs:5619,5853-5892](../src/storage/kb.rs#L5853-L5892)、[src/storage/kb_quota.rs:301-314](../src/storage/kb_quota.rs#L301-L314)
 - **修复方案（`S`–`M`）**：`RELEASE merge_unit` 前校验配额，超额回滚 savepoint 并落库 `partial`（或随 `S-2` 退役合并引擎与配额表）。
 
-#### `[P3] DEF-UI-07` 残余清理项（4 项）
-- **`Quick Fix`**（3 项）：[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[围栏缩进扫描](../plugins/webui/static/renderers/safe.mjs#L146-L162) 修复 Tab 缩进代码围栏截断。
+#### `[P3] DEF-UI-07` 残余清理项（3 项）
+- **`Quick Fix`**（2 项）：[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化。
 - **待 `S-2` 取舍**（1 项）：[容量摘要](../plugins/webui/static/views/kb.mjs#L494-L504)与[合并预览](../plugins/webui/static/views/kb.mjs#L3886-L3896)的百分比依赖字节配额。若按[S-2 瘦身范围](tier3-slimming-plan.md)退役，随对应 PR 验收，不另改显示；明确保留时再统一格式。
 
 ---
@@ -278,7 +278,11 @@
 
 <a id="def-ui-07-loose-ordered-list"></a>
 
-- **`DEF-UI-07`（P3，松散有序列表）**：[列表栈](../plugins/webui/static/renderers/safe.mjs#L210-L229)记住各层下一个显示编号；空行后的连续编号复用同一列表，显式跳号仍开始新列表。[回归](../plugins/webui/tests/frontend/markdown-fences.test.mjs#L100-L125)覆盖嵌套、围栏归属和原有重启行为。原文、纯 DOM 渲染和预算不变；Tab 缩进围栏独立待修。
+- **`DEF-UI-07`（P3，松散有序列表）**：[列表栈](../plugins/webui/static/renderers/safe.mjs#L224-L243)记住各层下一个显示编号；空行后的连续编号复用同一列表，显式跳号仍开始新列表。[回归](../plugins/webui/tests/frontend/markdown-fences.test.mjs#L138-L163)覆盖嵌套、围栏归属和原有重启行为。原文、纯 DOM 渲染和预算不变。
+
+<a id="def-ui-07-tab-fence"></a>
+
+- **`DEF-UI-07`（P3，Tab 缩进围栏）**：[缩进扫描和围栏](../plugins/webui/static/renderers/safe.mjs#L146-L174)统一按四列 Tab 停靠位判断归属；只剥离结构缩进，保留未被剥离的 Tab，消息原文不变。[回归](../plugins/webui/tests/frontend/markdown-fences.test.mjs#L73-L109)覆盖混合缩进、嵌套、标记后 Tab、不吞后续项和根层边界。隔离 Firefox 重载持久回复后结构和代码文本保持一致；纯 DOM、节点预算与 CSP 不变。
 
 ### Wave 2：WebUI 首屏
 

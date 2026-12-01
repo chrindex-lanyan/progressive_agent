@@ -1032,7 +1032,7 @@ impl Engine {
                 .await;
         }
         let hash = digest(&encode(&(super::team_messaging::SEND, &args.content))?);
-        self.record_prepared(step_index, slot, &hash, "allow", "none")
+        self.record_prepared(step_index, slot, &hash, "allow", "unknown")
             .await?;
         self.control()?;
         self.record_started(step_index, slot).await?;

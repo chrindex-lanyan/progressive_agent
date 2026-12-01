@@ -604,7 +604,7 @@ team.task.redispatch 为独立 capability，最多初次加一次重派。只有
 
 团队消息只允许同一团队内 leader 与成员之间的点对点传递。成员与成员互发、发给自身、没有明确接收方以及广播均不属于当前能力，入口直接拒绝，不靠提示词约束；operator 省略 sender 的代理发送仍要求明确 worker 接收方。
 
-RPC `team.message.send` 保留 operator（省略 sender）→ worker 的代理语义；成员→leader 必须提供非 nil `operation_id`，同一操作幂等绑定消息与 leader 输入，重复异参或跨业务 ID 冲突拒绝。模型工具面使用 `team.message.send`（wire `team_message_send`）：leader 必须给 `member_id` 与 `content`，worker 只接受 `content` 并固定发给本团队 leader；成员不得指定其他成员、自身或空接收方，跨团队 ID 按不存在处理。
+RPC `team.message.send` 保留 operator（省略 sender）→ worker 的代理语义；成员→leader 必须提供非 nil `operation_id`，同一操作幂等绑定消息与 leader 输入，重复异参或跨业务 ID 冲突拒绝。模型工具面使用 `team.message.send`（wire `team_message_send`）：leader 必须给 `member_id` 与 `content`，worker 只接受 `content` 并固定发给本团队 leader；成员不得指定其他成员、自身或空接收方，跨团队 ID 按不存在处理。成员发信的 `prepared`/`started` 审计记录 `effect=unknown`（写入尚未确认）；消息与 leader 输入提交后才可记为 `confirmed`，确定拒绝或分派前中断仍记为 `none`。
 
 `team.member.wait`（wire `team_member_wait`）只进入主模型工具表，参数恰好二选一 `message_id`/`run_id`；两者都缺、都给出或为 nil 都拒绝。`message_id` 只接受本团队 leader/operator 发给成员的持久消息，`run_id` 只接受本团队成员的运行；跨团队 ID 按不存在处理。`timeout_ms` 限定 1～120000，缺省 30000。等待挂在当前 turn：不发起新的模型请求、不另开主轮，也不阻塞其他成员。目标在 `queued`/`running` 时继续等待；终态返回 `status`、目标 ID、`member_id`、`injected_at`、有界且不可信的 `untrusted_text` 与 `error_code`；超时返回 `timed_out` 和目标的最近状态。超时只结束等待，不取消成员；leader 也可以不等待，继续其他工作，成员完成后按完成通知收尾。
 

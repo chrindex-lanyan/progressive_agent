@@ -4507,13 +4507,26 @@ async fn running_member_can_reply_by_tool_to_a_stopped_leader() {
             "Return the finding to the leader.",
         )
         .await;
-    Connection::open(f.data.join("storage.sqlite3"))
-        .unwrap()
+    let setup = Connection::open(f.data.join("storage.sqlite3")).unwrap();
+    setup
         .execute(
             "INSERT INTO session_team_modes(session_id,enabled) VALUES (?1,1)",
             [session.to_string()],
         )
         .unwrap();
+    // Capture the transient prepared row in this fixture without timing a poll.
+    setup
+        .execute_batch(
+            "CREATE TABLE test_member_message_prepare (call_id TEXT, effect TEXT);
+             CREATE TRIGGER test_observe_member_message_prepare
+             AFTER UPDATE OF status ON team_member_tool_calls
+             WHEN NEW.tool_name='team.message.send' AND NEW.status='prepared'
+             BEGIN
+                 INSERT INTO test_member_message_prepare VALUES (NEW.id, NEW.effect);
+             END;",
+        )
+        .unwrap();
+    drop(setup);
     let gate = f.mock.push_gated(calls_message(vec![call(
         "member-reply",
         "team_message_send",
@@ -4569,6 +4582,15 @@ async fn running_member_can_reply_by_tool_to_a_stopped_leader() {
                 )
                 .unwrap();
             if call == ("result".into(), "confirmed".into()) {
+                let prepared_effect: String = f
+                    .db()
+                    .query_row(
+                        "SELECT effect FROM test_member_message_prepare WHERE call_id=?1",
+                        [reply["id"].as_str().unwrap()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(prepared_effect, "unknown");
                 observed = true;
                 break;
             }

@@ -8,10 +8,10 @@
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
-| 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（4 项） | 5 |
+| 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（3 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（5 项） | 1 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（9 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（22 项）** | **11** |
+| **合计** | **0** | **0** | **6** | **5 组（21 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -51,8 +51,7 @@
 - **位置**：[src/runtime/team_coordinator.rs:195-198,742-761,791-817](../src/runtime/team_coordinator.rs#L742-L761)
 - **修复方案（`M`）**：锁外预解析 `ActiveModel` 并在 `TeamActivity` 暴露最近跳过原因（或随 `S-3` 移除）。
 
-#### `[P3] DEF-RT-18` 有效清理项（4 项）
-- **`Quick Fix`**（1 项）：[team_tools.rs:980](../src/runtime/team_tools.rs#L980) 审计 `effect` 修正。
+#### `[P3] DEF-RT-18` 延后项（3 项）
 - **`Defer`**（3 项）：`TA-005` 黑板共享读锁、`TA-006` 成员暂停/更新/删除接口、[runner.rs:1144,1214](../src/runtime/runner.rs#L1144) 抢占白耗 `rounds_started`。
 
 ---
@@ -131,6 +130,10 @@
 <a id="def-rt-18-foreground-job-notice"></a>
 
 - **`DEF-RT-18`（P3，前台作业通知）**：[作业结算](../src/jobs.rs#L702-L734)复用前台回执分支：终态走原前台工具结果时，不再写入 `job_completion` 或额外唤醒会话。[临界交接回归](../src/jobs.rs#L1321-L1381)确认终态、审计和完整输出仍保留；[Runtime 回环](../tests/unit/runtime/job_notifications.rs#L6-L80)确认后台交接后仍由完成通知实际唤醒模型，命令不重跑。见[作业契约](implementation/sessions.md#jobs)。
+
+<a id="def-rt-18-member-message-effect"></a>
+
+- **`DEF-RT-18`（P3，成员发信审计）**：[成员发信](../src/runtime/team_tools.rs#L1034-L1038)在准备阶段记录 `effect=unknown`，不把待确认的写入标为 `none`。[回环回归](../tests/team_tools.rs#L4497-L4611)读取同一调用的持久准备态和 `result/confirmed`，并确认主会话实际消费消息。发送权限、确定失败的 `none` 和停止唤醒边界不变，见[发信契约](implementation/m1-contract.md#team-p2p)。
 
 ### Wave 2：KB 与历史授权
 

@@ -2,7 +2,9 @@ use super::IngressRevision::{Effective, Rejected};
 use super::*;
 use crate::config::IngressConfig;
 use serde_json::{Value, json};
+use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
 
 fn private_root() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
@@ -13,6 +15,11 @@ fn private_root() -> tempfile::TempDir {
     )
     .unwrap();
     root
+}
+
+fn write_overlay_fixture(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 fn base() -> IngressConfig {
@@ -274,7 +281,7 @@ fn toml_transport_survives_legacy_overlays_ui_saves_and_resets() {
         },
     );
     let legacy = json!({"version": 1, "revision": 1, "ingress": {"name": "legacy"}});
-    publish(&data, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+    write_overlay_fixture(&owner.path(), &serde_json::to_vec(&legacy).unwrap());
     let (effective, source, warning) = owner.startup();
     assert_eq!(effective.name, "legacy");
     assert_eq!(effective.transport, IngressTransport::Loopback);
@@ -292,7 +299,10 @@ fn toml_transport_survives_legacy_overlays_ui_saves_and_resets() {
     let other_owner = IngressSettings::new(&data, base());
     let mut attempted_override = persisted;
     attempted_override["ingress"]["transport"] = json!("loopback");
-    publish(&data, &serde_json::to_vec(&attempted_override).unwrap()).unwrap();
+    write_overlay_fixture(
+        &owner.path(),
+        &serde_json::to_vec(&attempted_override).unwrap(),
+    );
     assert_eq!(
         other_owner.load().unwrap().unwrap().ingress.transport,
         IngressTransport::Stdio
@@ -303,7 +313,7 @@ fn toml_transport_survives_legacy_overlays_ui_saves_and_resets() {
     let (effective, source, _) = owner.startup();
     assert_eq!(source, IngressSource::Config);
     assert_eq!(effective.transport, IngressTransport::Loopback);
-    publish(&data, b"not json").unwrap();
+    write_overlay_fixture(&owner.path(), b"not json");
     let (effective, source, warning) = owner.startup();
     assert_eq!(source, IngressSource::Config);
     assert_eq!(effective.transport, IngressTransport::Loopback);
@@ -329,7 +339,7 @@ fn overlays_reject_reserved_transport_environment_on_save_and_load() {
         assert!(!owner.path().exists());
 
         let file = json!({"version": 1, "revision": 1, "ingress": ingress});
-        publish(&data, &serde_json::to_vec(&file).unwrap()).unwrap();
+        write_overlay_fixture(&owner.path(), &serde_json::to_vec(&file).unwrap());
         let error = owner.load().err().unwrap();
         assert_eq!(error.kind(), "reserved_environment");
         assert_eq!(error.rejected_revision(), Some(1));
@@ -352,7 +362,7 @@ fn rejected_overlay_save_requires_the_matching_rejected_revision() {
     let owner = IngressSettings::new(&data, base());
     let original = json!({"version": 1, "revision": 7, "ingress": {"env_allowlist": [ENV]}});
     let bytes = serde_json::to_vec(&original).unwrap();
-    publish(&data, &bytes).unwrap();
+    write_overlay_fixture(&owner.path(), &bytes);
 
     assert!(matches!(owner.save(&base(), None), Err(SaveError::File(_))));
     assert!(matches!(
@@ -385,7 +395,7 @@ fn rejected_overlay_recovery_cannot_touch_a_recreated_effective_overlay() {
     let data = root.path().join("data");
     let owner = IngressSettings::new(&data, base());
     let original = json!({"version": 1, "revision": 1, "ingress": {"config": {"token_env": ENV}}});
-    publish(&data, &serde_json::to_vec(&original).unwrap()).unwrap();
+    write_overlay_fixture(&owner.path(), &serde_json::to_vec(&original).unwrap());
     let rejected = owner.load().err().unwrap().rejected_revision().unwrap();
     let expected = Some(Rejected { rejected });
     assert!(matches!(
@@ -436,7 +446,7 @@ fn invalid_or_insecure_files_have_no_recovery_revision() {
             &json!({"version": version, "revision": revision, "ingress": ingress}),
         )
         .unwrap();
-        publish(&data, &bytes).unwrap();
+        write_overlay_fixture(&owner.path(), &bytes);
         fs::set_permissions(owner.path(), fs::Permissions::from_mode(mode)).unwrap();
         let error = owner.load().err().unwrap();
         assert_eq!(error.kind(), kind);

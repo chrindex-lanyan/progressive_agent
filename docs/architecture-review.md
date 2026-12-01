@@ -86,7 +86,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 2. **本地 IPC 帧上限 1 MiB → 16 MiB（或附件直写临时文件传句柄）**：合并图片/文档 12 个分块上传 RPC，大幅删减窗口与字节裁剪样板代码。
 3. **取消受管本地子进程的 Loopback HMAC 握手**：Linux 本地子进程统一走继承 stdio 管道或 `0600` UDS，直接省掉 690 行 TCP+HMAC 仪式。
 4. **跨会话授权去“单人传递污点 DFS”**：改为清晰的一层显式授权（用户允许会话 C 读 B 即放行），彻底摆脱 6 版本审计与“贴过图就永久禁引用”的荒谬限制。已单独处理 [DEF-KB-04](defects.md#def-kb-04) 的失败副作用，不改变此处的权限与审计取舍。
-5. **合并重复基建**：原生文件与文档工具的 `Protection` 检查已共用[锁外有效快照（DEF-TOOL-10）](defects.md#def-tool-10)；把 4 套版本化 Settings Overlay 收敛为单一泛型 `SettingsStore<T>`；[许可证清单替代评估：当前不替换](development.md#license-generator-assessment)；将 9,995 行 `browser_smoke_webui.py` 拆回核心用户旅程端到端测试。
+5. **合并重复基建**：原生文件与文档工具的 `Protection` 检查已共用[锁外有效快照（DEF-TOOL-10）](defects.md#def-tool-10)；四套设置已[共用文件读写](#settings-overlay-file-io)，各自的版本与冲突策略保留；[许可证清单替代评估：当前不替换](development.md#license-generator-assessment)；将 9,995 行 `browser_smoke_webui.py` 拆回核心用户旅程端到端测试。
+
+<a id="settings-overlay-file-io"></a>
+
+**四套设置覆盖文件的 I/O（已落实）**：Harness、Ingress、Workspace 与 Provider 共用[私有读取、字节上限、原子发布及幂等重置](../src/settings_file.rs#L39-L110)，生产实现净减 255 行。各自仍决定 JSON 迁移、修订冲突、损坏恢复和生效时机，不强套泛型存储层；[冲突回执清理](defects.md#p3-def-core-07-有效清理项3-项)保持延后。
+- Provider 的[修订摘要](../src/provider_settings.rs#L483-L534)以同一次读取并验证的原始字节为准，不重读或重序列化；发布后目录同步失败仍走[持久性不确定隔离](../src/runtime/settings.rs#L322-L343)。[Workbench 独立覆盖文件](../src/workspaces/settings.rs#L204-L249)保留其目录句柄、锁和发布保护。
+- [Provider 临时目录回归](../tests/unit/providers/settings.rs#L318-L339)验证重命名前失败不会修改目标或留下中间文件，[旧格式回归](../tests/unit/providers/settings.rs#L163-L200)验证内存迁移不改原文件与修订摘要。四套保存、重置、拒绝输入及 CAS 的设置回归在收敛前后均通过。
 
 - **预期收益**：净减 **~15,000–25,000 LOC** 生产代码（含测试脚本约 **~40,000+ LOC**），RPC 降至 ~120 以内。
 

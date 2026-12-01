@@ -6,15 +6,13 @@
 //! stored only as configured but are never logged or used in diagnostics.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::config::IngressConfig;
+use crate::settings_file;
 
 pub const SETTINGS_FILE: &str = "ingress-settings.json";
 pub const SETTINGS_VERSION: u32 = 1;
@@ -75,6 +73,12 @@ impl fmt::Display for SettingsError {
 }
 
 impl std::error::Error for SettingsError {}
+
+impl From<settings_file::Error> for SettingsError {
+    fn from(error: settings_file::Error) -> Self {
+        Self::new(error.kind_without_durability())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ValidationError {
@@ -223,30 +227,9 @@ impl IngressSettings {
     }
 
     pub fn load(&self) -> Result<Option<IngressSettingsFile>, SettingsError> {
-        let path = self.path();
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(SettingsError::new("unreadable")),
+        let Some(bytes) = settings_file::read(&self.path(), MAX_SETTINGS_BYTES)? else {
+            return Ok(None);
         };
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return Err(SettingsError::new("insecure"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
-                return Err(SettingsError::new("insecure"));
-            }
-        }
-        let length = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
-        if length > MAX_SETTINGS_BYTES {
-            return Err(SettingsError::new("oversized"));
-        }
-        let bytes = fs::read(&path).map_err(|_| SettingsError::new("unreadable"))?;
-        if bytes.len() > MAX_SETTINGS_BYTES {
-            return Err(SettingsError::new("oversized"));
-        }
         let mut file: IngressSettingsFile =
             serde_json::from_slice(&bytes).map_err(|_| SettingsError::new("invalid"))?;
         if file.version != SETTINGS_VERSION || file.revision == 0 {
@@ -325,10 +308,14 @@ impl IngressSettings {
         };
         let bytes = serde_json::to_vec_pretty(&file)
             .map_err(|_| SaveError::File(SettingsError::new("invalid")))?;
-        if bytes.len() > MAX_SETTINGS_BYTES {
-            return Err(SaveError::File(SettingsError::new("oversized")));
-        }
-        publish(&self.data_dir, &bytes).map_err(SaveError::File)?;
+        settings_file::publish(
+            &self.data_dir,
+            SETTINGS_FILE,
+            TEMPORARY_PREFIX,
+            MAX_SETTINGS_BYTES,
+            &bytes,
+        )
+        .map_err(|error| SaveError::File(error.into()))?;
         Ok(file)
     }
 
@@ -345,11 +332,8 @@ impl IngressSettings {
                 return Err(ResetError::Conflict(current.number()));
             }
         }
-        match fs::remove_file(self.path()) {
-            Ok(()) => sync_dir(&self.data_dir).map_err(ResetError::File),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(ResetError::File(SettingsError::new("write_failed"))),
-        }
+        settings_file::reset(&self.data_dir, SETTINGS_FILE)
+            .map_err(|error| ResetError::File(error.into()))
     }
 }
 
@@ -475,90 +459,6 @@ fn unsafe_ingress_environment(name: &str) -> bool {
         "BUNDLE_", "NPM_",
     ];
     EXACT.contains(&upper.as_str()) || PREFIXES.iter().any(|prefix| upper.starts_with(prefix))
-}
-
-fn publish(data_dir: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
-    ensure_private_dir(data_dir)?;
-    let target = data_dir.join(SETTINGS_FILE);
-    let temporary = data_dir.join(format!("{TEMPORARY_PREFIX}{}", Uuid::new_v4()));
-    let result = write_private(&temporary, bytes)
-        .and_then(|()| {
-            fs::rename(&temporary, &target).map_err(|_| SettingsError::new("write_failed"))
-        })
-        .and_then(|()| sync_dir(data_dir));
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|_| SettingsError::new("write_failed"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|_| SettingsError::new("write_failed"))?;
-    }
-    file.write_all(bytes)
-        .map_err(|_| SettingsError::new("write_failed"))?;
-    file.sync_all()
-        .map_err(|_| SettingsError::new("write_failed"))?;
-    Ok(())
-}
-
-fn ensure_private_dir(path: &Path) -> Result<(), SettingsError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(SettingsError::new("insecure"));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if metadata.mode() & 0o077 != 0 {
-                    return Err(SettingsError::new("insecure"));
-                }
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder
-                .create(path)
-                .map_err(|_| SettingsError::new("write_failed"))
-        }
-        Err(_) => Err(SettingsError::new("unreadable")),
-    }
-}
-
-fn sync_dir(path: &Path) -> Result<(), SettingsError> {
-    #[cfg(unix)]
-    {
-        File::open(path)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|_| SettingsError::new("write_failed"))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
 }
 
 #[cfg(test)]

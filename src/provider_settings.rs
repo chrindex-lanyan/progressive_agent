@@ -11,14 +11,14 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::providers::catalog::{ContextWindowSource, MaxOutputSource, ProviderCatalog};
+use crate::settings_file::{self, ensure_private_dir, sync_dir, write_private};
 
 /// File name relative to the storage data directory. Clients receive only this
 /// name; a resolved filesystem path is never part of an RPC payload.
@@ -77,6 +77,12 @@ impl fmt::Display for SettingsError {
 }
 
 impl std::error::Error for SettingsError {}
+
+impl From<settings_file::Error> for SettingsError {
+    fn from(error: settings_file::Error) -> Self {
+        Self::new(error.kind())
+    }
+}
 
 /// Resolve an existing reference, or stage a missing ordinary suffix under its
 /// nearest existing ancestor. Dangling aliases and other lookup failures must
@@ -393,7 +399,7 @@ impl ProviderSettings {
         ensure_private_dir(&directory)?;
         write_private(target, key.as_bytes())?;
         sync_dir(&directory)?;
-        sync_dir(&self.data_dir)
+        sync_dir(&self.data_dir).map_err(Into::into)
     }
 
     /// True when this provider's managed key file exists and is a non-empty,
@@ -470,7 +476,7 @@ impl ProviderSettings {
                 Err(_) => return Err(SettingsError::new("write_failed")),
             }
         }
-        sync_dir(&directory)
+        sync_dir(&directory).map_err(Into::into)
     }
 
     /// Stable content-addressed revision used by settings CAS and the UI.
@@ -482,14 +488,10 @@ impl ProviderSettings {
     /// hashed and prefixed with `config:`. The prefix also guarantees that an
     /// overlay digest can never be confused with the configured baseline.
     pub fn revision(&self) -> Result<String, SettingsError> {
-        match self.load() {
+        match self.load_overlay() {
             // Startup also rejects a semantically invalid overlay and keeps the
             // configured catalog, so such a file is not an effective revision.
-            Ok(Some(catalog)) if catalog.validate().is_ok() => {
-                let bytes = fs::read(self.path()).map_err(|_| SettingsError::new("unreadable"))?;
-                if bytes.len() > MAX_SETTINGS_BYTES {
-                    return Err(SettingsError::new("oversized"));
-                }
+            Ok(Some((catalog, bytes))) if catalog.validate().is_ok() => {
                 Ok(format!("{:x}", Sha256::digest(&bytes)))
             }
             // A rejected (malformed, insecure, or semantically invalid) file is
@@ -513,27 +515,19 @@ impl ProviderSettings {
     /// catalog; startup must fall back to the base catalog. The caller decides
     /// whether to log and whether to keep the rejected file.
     pub fn load(&self) -> Result<Option<ProviderCatalog>, SettingsError> {
-        let path = self.path();
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(SettingsError::new("unreadable")),
+        Ok(self.load_overlay()?.map(|(catalog, _)| catalog))
+    }
+
+    fn load_overlay(&self) -> Result<Option<(ProviderCatalog, Vec<u8>)>, SettingsError> {
+        let Some(bytes) = settings_file::read(&self.path(), MAX_SETTINGS_BYTES)? else {
+            return Ok(None);
         };
-        check_private_file(&path, &metadata)?;
-        let length = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
-        if length > MAX_SETTINGS_BYTES {
-            return Err(SettingsError::new("oversized"));
-        }
-        let bytes = fs::read(&path).map_err(|_| SettingsError::new("unreadable"))?;
-        if bytes.len() > MAX_SETTINGS_BYTES {
-            return Err(SettingsError::new("oversized"));
-        }
         // Strict deserialization: unknown fields, duplicate keys and secret-like
         // additions are rejected instead of being carried into the runtime.
         let mut catalog: ProviderCatalog =
             serde_json::from_slice(&bytes).map_err(|_| SettingsError::new("invalid"))?;
         catalog.downgrade_loaded_legacy_search_allow();
-        Ok(Some(catalog))
+        Ok(Some((catalog, bytes)))
     }
 
     /// Validates, then atomically publishes the catalog as a private file.
@@ -553,37 +547,20 @@ impl ProviderSettings {
         let bytes = persisted_value(catalog)
             .and_then(|value| serde_json::to_vec_pretty(&value))
             .map_err(|_| SettingsError::new("invalid"))?;
-        if bytes.len() > MAX_SETTINGS_BYTES {
-            return Err(SettingsError::new("oversized"));
-        }
-        ensure_private_dir(&self.data_dir)?;
-        let target = self.path();
-        let temporary = self
-            .data_dir
-            .join(format!("{TEMPORARY_PREFIX}{}", Uuid::new_v4()));
-        let result = write_private(&temporary, &bytes)
-            .and_then(|()| {
-                fs::rename(&temporary, &target).map_err(|_| SettingsError::new("write_failed"))
-            })
-            .and_then(|()| {
-                sync_dir(&self.data_dir).map_err(|_| SettingsError::new("durability_unknown"))
-            });
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result.map(|()| format!("{:x}", Sha256::digest(&bytes)))
+        settings_file::publish(
+            &self.data_dir,
+            SETTINGS_FILE,
+            TEMPORARY_PREFIX,
+            MAX_SETTINGS_BYTES,
+            &bytes,
+        )?;
+        Ok(format!("{:x}", Sha256::digest(&bytes)))
     }
 
     /// Removes the overlay, restoring the base catalog. Idempotent: a missing
     /// file already means "use the configured catalog".
     pub fn reset(&self) -> Result<(), SettingsError> {
-        match fs::remove_file(self.path()) {
-            Ok(()) => {
-                sync_dir(&self.data_dir).map_err(|_| SettingsError::new("durability_unknown"))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(SettingsError::new("write_failed")),
-        }
+        settings_file::reset(&self.data_dir, SETTINGS_FILE).map_err(Into::into)
     }
 }
 
@@ -605,91 +582,6 @@ fn is_managed_key_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         && generation.is_none_or(uuid_name)
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|_| SettingsError::new("write_failed"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Explicit mode even if a future umask or platform option could differ.
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|_| SettingsError::new("write_failed"))?;
-    }
-    file.write_all(bytes)
-        .map_err(|_| SettingsError::new("write_failed"))?;
-    file.sync_all()
-        .map_err(|_| SettingsError::new("write_failed"))?;
-    Ok(())
-}
-
-fn check_private_file(path: &Path, metadata: &fs::Metadata) -> Result<(), SettingsError> {
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(SettingsError::new("insecure"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
-            return Err(SettingsError::new("insecure"));
-        }
-    }
-    let _ = path;
-    Ok(())
-}
-
-fn ensure_private_dir(path: &Path) -> Result<(), SettingsError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(SettingsError::new("insecure"));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if metadata.mode() & 0o077 != 0 {
-                    return Err(SettingsError::new("insecure"));
-                }
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder
-                .create(path)
-                .map_err(|_| SettingsError::new("write_failed"))
-        }
-        Err(_) => Err(SettingsError::new("unreadable")),
-    }
-}
-
-fn sync_dir(path: &Path) -> Result<(), SettingsError> {
-    #[cfg(unix)]
-    {
-        File::open(path)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|_| SettingsError::new("write_failed"))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
 }
 
 #[cfg(test)]

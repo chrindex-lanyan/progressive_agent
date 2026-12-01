@@ -40,6 +40,7 @@ pub mod runtime;
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 #[path = "tools/backend/workspace_sandbox/launch_fds.rs"]
 mod sandbox_launch_fds;
+mod settings_file;
 pub mod skills;
 pub mod storage;
 pub mod team;

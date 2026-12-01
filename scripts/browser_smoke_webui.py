@@ -3545,6 +3545,41 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             && document.querySelector('#usage-cumulative-cost').textContent.includes('费用未知');
         })()""")
 
+    def read_fixture_team_member(label, session_id, member_id, spec, *, idle=False):
+        ui.navigate_panel('#settings-team-members')
+        refresh_mark = ui.js('return window.smokeObservations.rpc.length;')
+        ui.click('#settings-team-refresh')
+        return ui.check(label, """(() => {
+          const expected=""" + json.dumps({'id': member_id, 'session_id': session_id, **spec, 'idle': idle}) + """;
+          const rpc=window.smokeObservations.rpc;
+          const calls=rpc.slice(""" + str(refresh_mark) + """).filter(c=>c.method.startsWith('team.'));
+          const get=calls.findLast(c=>c.method==='team.get'&&c.result), data=get?.result;
+          const member=data?.members?.find(m=>m.id===expected.id);
+          const panel=document.querySelector('#settings-team-members-details');
+          const row=[...(panel?.querySelectorAll('#settings-team-members > .settings-team-member')||[])]
+            .find(row=>[...row.querySelectorAll(':scope > p.hint')].some(meta=>
+              meta.textContent==='id：'+expected.id+' · revision：'+member?.revision));
+          if (get?.http!==200 || get.params.session_id!==expected.session_id || data?.session_id!==expected.session_id
+              || data.team?.root_session_id!==expected.session_id || member?.role!=='member'
+              || member.team_id!==data.team.id || member.name!==expected.name || member.context!==expected.context
+              || !panel?.open || panel.hidden || !row?.getClientRects().length
+              || row.querySelector('strong')?.textContent!==member.name
+              || row.querySelector('.settings-team-context')?.textContent!==member.context
+              || panel.querySelector('#settings-team-member-name,#settings-team-member-context,#settings-team-member-create')
+              || rpc.some(c=>c.method==='team.member.create')
+              || !calls.every(c=>c.params?.session_id===expected.session_id
+                && ['team.get','team.message.list'].includes(c.method))) return false;
+          if (expected.idle) {
+            const activity=data.activity?.members?.find(m=>m.member_id===expected.id);
+            const badge=row.querySelector('.settings-team-member-activity');
+            if (member.status!=='active' || activity?.state!=='idle'
+                || activity.active_dispatch_id!==null || activity.active_run_id!==null
+                || ![...row.querySelectorAll('.settings-team-member-head > .badge')].some(b=>b.textContent==='活跃')
+                || badge?.textContent!=='活动：空闲' || !badge.getClientRects().length) return false;
+          }
+          return data;
+        })()""")
+
     # Harness settings center is only exercised against a real core that advertises
     # all three harness.settings capabilities. Without it this is an explicit skip,
     # not a fake pass. The block reads first, then saves one harmless runtime value
@@ -3873,46 +3908,12 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                     auto?'由 Core coordinator 决定':'不会立即自动执行'].every(fact=>note.textContent.includes(fact))
                 && !rpc.some(c=>c.method==='team.completion.list');
             })()""")
-        def read_fixture_team_member(label, member_id, spec, *, idle=False):
-            ui.navigate_panel('#settings-team-members')
-            refresh_mark = ui.js('return window.smokeObservations.rpc.length;')
-            ui.click('#settings-team-refresh')
-            return ui.check(label, """(() => {
-              const expected=""" + json.dumps({'id': member_id, **scope, **spec, 'idle': idle}) + """;
-              const rpc=window.smokeObservations.rpc;
-              const calls=rpc.slice(""" + str(refresh_mark) + """).filter(c=>c.method.startsWith('team.'));
-              const get=calls.findLast(c=>c.method==='team.get'&&c.result), data=get?.result;
-              const member=data?.members?.find(m=>m.id===expected.id);
-              const panel=document.querySelector('#settings-team-members-details');
-              const row=[...(panel?.querySelectorAll('#settings-team-members > .settings-team-member')||[])]
-                .find(row=>[...row.querySelectorAll(':scope > p.hint')].some(meta=>
-                  meta.textContent==='id：'+expected.id+' · revision：'+member?.revision));
-              if (get?.http!==200 || get.params.session_id!==expected.session_id || data?.session_id!==expected.session_id
-                  || data.team?.root_session_id!==expected.session_id || member?.role!=='member'
-                  || member.team_id!==data.team.id || member.name!==expected.name || member.context!==expected.context
-                  || !panel?.open || panel.hidden || !row?.getClientRects().length
-                  || row.querySelector('strong')?.textContent!==member.name
-                  || row.querySelector('.settings-team-context')?.textContent!==member.context
-                  || panel.querySelector('#settings-team-member-name,#settings-team-member-context,#settings-team-member-create')
-                  || rpc.some(c=>c.method==='team.member.create')
-                  || !calls.every(c=>c.params?.session_id===expected.session_id
-                    && ['team.get','team.message.list'].includes(c.method))) return false;
-              if (expected.idle) {
-                const activity=data.activity?.members?.find(m=>m.member_id===expected.id);
-                const badge=row.querySelector('.settings-team-member-activity');
-                if (member.status!=='active' || activity?.state!=='idle'
-                    || activity.active_dispatch_id!==null || activity.active_run_id!==null
-                    || ![...row.querySelectorAll('.settings-team-member-head > .badge')].some(b=>b.textContent==='活跃')
-                    || badge?.textContent!=='活动：空闲' || !badge.getClientRects().length) return false;
-              }
-              return data;
-            })()""")
-
         # Create only fixture data; the Team member list has no creation form.
         report['stage'] = 'seed Team member in the isolated Core fixture'
         member_spec = {'name': 'Smoke member', 'context': 'Smoke single-turn member; no automatic dispatch.'}
         member_id = api.rpc('team.member.create', {**scope, **member_spec})['id']
-        read_fixture_team_member('fixture member is read back in the read-only Team panel', member_id, member_spec)
+        read_fixture_team_member('fixture member is read back in the read-only Team panel',
+                                 scope['session_id'], member_id, member_spec)
         if 'team.completion.list' in caps_now:
             ui.click('#settings-team-completion-refresh')
             base.wait_for('v10 completion list empty state', lambda: ui.js(
@@ -4447,7 +4448,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             auto_member = api.rpc('team.member.create', {**scope, **auto_member_spec})
             auto_member_id = auto_member['id']
             auto_member_view = read_fixture_team_member('auto terminal fixture member is active and idle',
-                                                        auto_member_id, auto_member_spec, idle=True)
+                                                        scope['session_id'], auto_member_id, auto_member_spec, idle=True)
             durable_members = api.rpc('team.member.list', scope)
             base.require(auto_member in durable_members and auto_member_view['members'] == durable_members
                          and [m for m in durable_members if m['id'] != auto_member_id] == before_auto_member['members']
@@ -8541,6 +8542,7 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
     else:
         report['kb_export'] = {'skipped': 'kb.export capability absent'}
 
+    fixture_endpoint = endpoint
     if 'plugin.status' in caps_now and 'plugin.restart' in caps_now:
         ui.report['stage'] = 'explicit restart: reopen ingress status'
         ui.open_workspace_settings(js=True)
@@ -8637,6 +8639,7 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
             && !!p.instance_id && p.instance_id!==""" + json.dumps(old_instance) + """;
         })()""")
 
+        fixture_endpoint = new_endpoint
         report['plugin_restart'] = {
             'old_instance': old_instance,
             'new_instance': new_instance,
@@ -9158,40 +9161,53 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
         "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='system.info'&&x.result)?.result??null;"))
     report['checks'].append(report['stage'])
     if message_wake_capable:
+        with fixture.lock:
+            wake_counts = (fixture.count, fixture.attempts, fixture.probes)
         ui.report['stage'] = 'message wake: create isolated idle session'
         ui.select('#session-lifecycle-filter', 'active')
         ui.type('#session-title', 'Browser message wake')
+        wake_create_mark = ui.js('return window.smokeObservations.rpc.length;')
         ui.click('#create-session-btn')
-        base.wait_for('message wake isolated session selected', lambda: ui.js(
-            "return document.querySelector('#chat-title')?.textContent==='Browser message wake';"))
-        wake_session_id = ui.js(
-            "return document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId;")
-        ui.panel('#session-team-panel')
-        base.wait_for('message wake team panel shown', lambda: ui.js(
-            "return document.querySelector('#session-team-panel').hidden===false;"))
-        ui.js("document.querySelector('#settings-team-members-details').open=true;return true;")
-        ui.type('#settings-team-member-name', 'Message wake sender')
-        ui.type('#settings-team-member-context', 'Smoke direct member-to-leader sender; no autonomous producer.')
-        ui.click('#settings-team-member-create')
-        base.wait_for('message wake sender appears', lambda: ui.js(
-            "return document.querySelector('#settings-team-members').textContent.includes('Message wake sender');"))
-        wake_member_id = ui.js(
-            "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.member.create'&&x.result)?.result?.id;")
-        ui.click('#settings-team-refresh')
-        base.wait_for('message wake team.get loaded', lambda: ui.js(
-            "return !!window.smokeObservations.rpc.filter(x=>x.method==='team.get'&&x.result).at(-1);"))
-        wake_team = ui.js(
-            "const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.get'&&x.result);"
-            "return get?.result||null;")
-        base.require(isinstance(wake_team, dict) and isinstance(wake_team.get('leader'), dict),
-                     'message wake team/leader unavailable')
-        wake_leader_id = wake_team['leader']['id']
-        wake_team_id = wake_team['team']['id']
-        ui.check('message wake capability is additive and does not claim await/auto wake', """(() => {
-          const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.get'&&x.result);
-          const caps=get?.result?.capabilities||{};
-          return caps.message_wake===true && caps.await===false && caps.auto_wake===false;
+        wake_session_id = ui.check('message wake uses the newly created idle session', """(() => {
+          const calls=window.smokeObservations.rpc.slice(""" + str(wake_create_mark) + """).filter(c=>c.method==='session.create');
+          const made=calls[0], sid=document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId;
+          return calls.length===1 && made.http===200 && made.result?.status==='idle' && sid && made.result.id===sid
+            && made.params?.title==='Browser message wake' && document.querySelector('#chat-title')?.textContent==='Browser message wake'
+            ? sid : false;
         })()""")
+        # The owned ingress may have changed ports during the explicit restart above.
+        wake_api = api if fixture_endpoint == endpoint else Api(fixture_endpoint, token)
+        wake_scope = {'session_id': wake_session_id}
+        wake_empty = wake_api.rpc('team.get', wake_scope)
+        base.require(wake_empty['session_id'] == wake_session_id and wake_empty['team'] is None
+                     and wake_empty['members'] == wake_empty['tasks'] == [],
+                     'wake sender must be seeded in the new session, before any team or tasks exist')
+        ui.report['stage'] = 'message wake: seed dedicated sender in the isolated Core fixture'
+        wake_spec = {'name': 'Message wake sender', 'context': 'Smoke direct member-to-leader sender; no autonomous producer.'}
+        wake_sender = wake_api.rpc('team.member.create', {**wake_scope, **wake_spec})
+        wake_member_id = wake_sender['id']
+        wake_team = read_fixture_team_member('message wake sender is active and idle in the read-only Team panel',
+                                             wake_session_id, wake_member_id, wake_spec, idle=True)
+        wake_leader = wake_team['leader']
+        wake_team_id = wake_team['team']['id']
+        base.require(wake_leader and wake_leader.get('id') and wake_leader['id'] != wake_member_id
+                     and wake_leader.get('role') == 'leader' and wake_leader.get('team_id') == wake_team_id
+                     and wake_team['members'] == wake_api.rpc('team.member.list', wake_scope)
+                     and [m for m in wake_team['members'] if m['role'] == 'member'] == [wake_sender]
+                     and wake_team['tasks'] == wake_empty['tasks']
+                     and all(wake_team['activity'][k] == wake_empty['activity'][k] == []
+                             for k in ('active_dispatches', 'active_runs', 'recent_completions')),
+                     'wake sender preparation did not match the stored team or changed queue/activity')
+        wake_leader_id = wake_leader['id']
+        wake_caps = wake_team['capabilities']
+        base.require(wake_caps.get('message_wake') is True and wake_caps.get('await') is False
+                     and wake_caps.get('auto_wake') is False,
+                     'direct message wake must not imply await or general auto wake')
+        ui.check('message wake team shows the same leader', """(() => {
+          const leader=document.querySelector('#settings-team-leader');
+          return leader?.getClientRects().length>0 && leader.textContent==="""
+                 + json.dumps('负责人：' + wake_leader['name'] + ' · ' + wake_leader_id) + ";})()")
+
         def raw_rpc(method, params, rpc_id):
             return ui.driver.execute_async_script(
                 "const done=arguments[arguments.length-1];"
@@ -9281,8 +9297,17 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
         base.require(isinstance(wake_state_before, dict)
                      and isinstance(wake_state_before.get('result', {}).get('runs'), list),
                      'message wake pre-state unavailable')
-        wake_runs_before = [run.get('id') for run in wake_state_before['result']['runs']]
+        wake_initial_state = wake_state_before['result']
+        wake_runs_before = [run.get('id') for run in wake_initial_state['runs']]
+        base.require(wake_initial_state['session']['id'] == wake_session_id and not wake_runs_before
+                     and wake_initial_state['inputs'] == [],
+                     'wake sender preparation must leave the new leader idle with no input queued')
         with fixture.lock:
+            base.require((fixture.count, fixture.attempts, fixture.probes) == wake_counts,
+                         'wake sender preparation called the model or probe')
+            report['message_wake_sender'] = {'session_id': wake_session_id, 'team_id': wake_team_id,
+                                             'member_id': wake_member_id, 'leader_id': wake_leader_id,
+                                             'after_ingress_restart': fixture_endpoint != endpoint}
             fixture.message_wake_text = base.MESSAGE_WAKE_TEXT
             fixture.message_wake_second_text = base.MESSAGE_WAKE_MALICIOUS_TEXT
             fixture.message_wake_sender_id = wake_member_id

@@ -98,12 +98,12 @@ fn journal_cache_live_windows_share_the_verified_file_and_detect_in_place_change
     assert_eq!(next, "3");
     assert_eq!(tail[0].event_id, head.event_id);
     assert_eq!(journal_scan_count_for_test() - before, 1);
-    let (events, next, more) = store.event_observation_after(session, 1, 1).unwrap();
+    let (events, next, more) = store.event_page(session, 1, 1, true).unwrap();
     assert_eq!(
         (next.as_str(), more, events[0].event_id),
         ("2", true, older.event_id)
     );
-    let (empty, next, more) = store.event_observation_after(session, 3, 1).unwrap();
+    let (empty, next, more) = store.event_page(session, 3, 1, true).unwrap();
     assert!(empty.is_empty());
     assert_eq!((next.as_str(), more), ("3", false));
     assert_eq!(
@@ -132,7 +132,7 @@ fn journal_cache_live_windows_share_the_verified_file_and_detect_in_place_change
     file.write_all(bytes.as_bytes()).unwrap();
     file.set_times(std::fs::FileTimes::new().set_modified(mtime))
         .unwrap();
-    let error = store.event_observation_after(session, 3, 1).unwrap_err();
+    let error = store.event_page(session, 3, 1, true).unwrap_err();
     assert_eq!(error.code, crate::wire::STORAGE_ERROR);
 }
 
@@ -173,15 +173,24 @@ fn journal_cache_live_windows_keep_title_and_append_index_checks() {
     let temp = tempfile::tempdir().unwrap();
     let mut store = open_store(&temp);
     let session = store
-        .create_session(Uuid::new_v4(), "expected title")
+        .create_session(Uuid::new_v4(), "original title")
         .unwrap()
         .id;
+    store
+        .rename_session_title(
+            session,
+            Uuid::new_v4(),
+            "original title",
+            "expected title",
+            now_timestamp(),
+        )
+        .unwrap();
     append_audit(&mut store, session, "first");
     store.clear_journal_caches();
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let before = journal_scan_count_for_test();
-    assert_eq!(store.event_tail(session, 1).unwrap().1, "2");
-    assert_eq!(store.event_tail(session, 1).unwrap().1, "2");
+    assert_eq!(store.event_tail(session, 1).unwrap().1, "3");
+    assert_eq!(store.event_tail(session, 1).unwrap().1, "3");
     assert_eq!(journal_scan_count_for_test() - before, 1);
 
     // The title projection lives outside the journal receipt. A warm read
@@ -202,7 +211,7 @@ fn journal_cache_live_windows_keep_title_and_append_index_checks() {
     );
     assert_eq!(journal_scan_count_for_test() - before, 2);
     set_title(&store, "expected title");
-    assert_eq!(store.event_tail(session, 1).unwrap().1, "2");
+    assert_eq!(store.event_tail(session, 1).unwrap().1, "3");
 
     // Warming observation alone cannot authorize incremental indexing: the
     // next append still rebuilds the derived index as on the original cold path.
@@ -216,11 +225,11 @@ fn journal_cache_live_windows_keep_title_and_append_index_checks() {
     let prior_appends = store.journal_full_scan_count();
     let appended = append_audit(&mut store, session, "second");
     assert_eq!(store.journal_full_scan_count(), prior_appends + 1);
-    assert_eq!(indexed_rows(&store, session), 3);
-    let (events, next, more) = store.event_observation_after(session, 2, 1).unwrap();
+    assert_eq!(indexed_rows(&store, session), 4);
+    let (events, next, more) = store.event_page(session, 3, 1, true).unwrap();
     assert_eq!(
         (events[0].event_id, next.as_str(), more),
-        (appended.event_id, "3", false)
+        (appended.event_id, "4", false)
     );
 }
 

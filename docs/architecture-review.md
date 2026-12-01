@@ -22,7 +22,7 @@
 
 | 维度 | 必须保留（真护城河） | 过度防御（自伤型偏执，优先砍/放宽） | 过度设计（体量远超产品阶段） |
 | --- | --- | --- | --- |
-| **1. 存储与持久化** | SQLite WAL 事务、`0700`/`0600` 权限、写后 `fsync`、尾行截断隔离（`quarantine_tail`） | 启动 `reconcile()` 仍对所有历史会话重扫 JSONL 重算 SHA-256；[索引只修不一致的会话](#startup-event-index)，[已确认日志的重复同步已省去](#startup-journal-sync)。读分页与下载每块重扫/重算整文件哈希 + `ctime < 1s` 禁缓存（[journal.rs:10-47,295-336](../src/storage/journal.rs#L10-L47)） | SQLite + 外部 JSONL 双权威源逼出两阶段账本、哈希链与 4,451 行停机物理删会话“核弹钥匙仪式”；只读列表里挂不释放 1 字节空间的 90 天逻辑归档清扫（直接引爆 `DEF-CORE-01`） |
+| **1. 存储与持久化** | SQLite WAL 事务、`0700`/`0600` 权限、写后 `fsync`、尾行截断隔离（`quarantine_tail`） | 启动 `reconcile()` 仍对所有历史会话重扫 JSONL 重算 SHA-256；[索引只修不一致的会话](#startup-event-index)，[已确认日志的重复同步已省去](#startup-journal-sync)。[稳定日志分页已消除重复扫描](#live-journal-pages)，短龄代际保护保留；下载边界单列于 [DEF-CORE-03 / 06](defects.md#def-core-06-download) | SQLite + 外部 JSONL 双权威源逼出两阶段账本、哈希链与 4,451 行停机物理删会话“核弹钥匙仪式”；只读列表里挂不释放 1 字节空间的 90 天逻辑归档清扫（直接引爆 `DEF-CORE-01`） |
 | **2. Provider 与续接** | 有界 SSE 解析、超时重试隔离、多轮工具调用透传上游 `thinking`/`encrypted_content` | `chat.rs:1456` 在发包前把几 MB 请求体再 `build_request()` 重拼一遍做深度 `!=` 自审（引爆 `DEF-RT-02`）；`responses/anthropic` 续接用闭世界白名单拒收任何未知字段（上游一加新字段就炸） | 仅“回传思考块”就堆出 2,600+ LOC、7 套 `reasoning-v1..v7` 契约与 4 档 `profile_version`，同时衍生 `DEF-RT-02/03/05/06` 四连 P1 |
 | **3. 沙箱、预览与 SSH** | Linux `bwrap` 无网只读隔离、`cap-std` 防软链逃逸、凭据路径保护、隔离文档解析 worker | 在已有无网 `bwrap` 沙箱里还写死 Poppler `"23.12.0"` 与 LibreOffice `26.8.2.2` + 40 位 git `buildid`（[converter.rs:123-124](../src/pdf_preview/converter.rs#L123-L124)），且 `safe_bundle_tree` 扫 25,000 文件并拒 `.so` 软链（引爆 `DEF-TOOL-07`）；把宿主机 `PATH` 当单路径查 `..` 误杀正常命令（[backend.rs:1012-1026](../src/tools/backend.rs#L1012-L1026)）；保护集多处重复查锁 | 自研 SFTP v3 编解码 + 将每次 SSH 读取结果哈希绑定进跨会话污点图（3,694 LOC），间接导致 `DEF-KB-01` 锁死会话 |
 | **4. 知识库与历史授权** | Workspace / Global 两级笔记 + FTS5 全文搜索 + 模型改全局知识需人工确认 | 单机单操作员环境下造 6 版本 `AccessAudit` + 95 行巨型布尔校验 + 全局锁内传递污点 DFS（[history_access.rs:223-553](../src/storage/history_access.rs#L223-L553)），因为旧会话贴过一张图就永久禁止新会话引用其文本历史；配额爆表后又造有损 JSON 裁剪器 `_pa_ledger`（引爆 `DEF-KB-02`） | 48 个 Rust 模块 + 6,373 行 `kb.mjs`：把本地笔记做成了带两套多阶段合并状态机、模型二次整理、关系图谱、3 张配额表的企业级 ETL 治理引擎 |
@@ -55,7 +55,7 @@
 1. **放宽外部预览版本与库链接（已落实）**：[DEF-TOOL-07](defects.md) 已去除默认的 Poppler / LibreOffice 精确版本与 build ID 钉死。Office bundle 的配置扫描与预览前复核共用[同目录相对共享库链接规则](development.md#office-preview-plugin)，只读断网隔离不变；[Office 真机完整验收仍待测](implementation/todo.md#real-acceptance-readiness)。
 2. **修复 `PATH` 误杀 & 放宽无网沙箱白名单（已落实）**：不再把宿主机 `PATH` 当单路径查 `..`。经验证的 Linux Bubblewrap 工作区沙箱接受[系统 Cargo 的 `test` / `build` / `check`](../src/tools/backend/workspace_sandbox/linux.rs#L62-L76) 不写 `--offline`，显式 `--offline` / `--locked` 仍可用；[断网启动](../src/tools/backend/workspace_sandbox/linux.rs#L104-L122)、[只读写入审批与无隔离的人审闸门](../src/tools/backend/host.rs#L1043-L1084)及验证脚本的离线要求不变。
 3. **按证据放宽上游续接 & 删除运行时双构包自审**：已兼容[Anthropic 的普通工具直调附注](implementation/provider-notes.md#anthropic-continuation)。其余新增字段须先用协议夹具证明可安全忽略或保真透传，不放宽签名、密文、工具路由及冻结载体校验。发包前的二次 `build_request()` 对比仍待单独核验与移除。
-4. **解放启动 `reconcile()` 与日志读取**：[已确认日志不再重复同步](#startup-journal-sync)，[一致的事件索引不再重写](#startup-event-index)；`ctime < 1s` 禁缓存和读分页重复校验仍分别待核验。
+4. **解放启动 `reconcile()` 与日志读取**：[已确认日志不再重复同步](#startup-journal-sync)，[一致的事件索引不再重写](#startup-event-index)；[会话分页复用稳定的已验证日志](#live-journal-pages)，真实代际碰撞的防护保留。
 5. **清理脆弱测试断言与 14 个废弃 RPC 别名**：删掉所有 `len(caps) == N`、`expected_count` 魔数、元测试源码正则，以及 `src/core.rs` 的 14 个旧 Team 别名。
 
 <a id="startup-journal-sync"></a>
@@ -64,7 +64,13 @@
 
 <a id="startup-event-index"></a>
 
-**启动事件索引（已落实）**：[启动恢复](../src/storage.rs#L848-L902)仍逐会话校验日志和跨日志事件 ID；[索引对照](../src/storage/journal.rs#L1635-L1736)复用这次扫描，按序号逐行匹配事件 ID 和会话归属，不增加持久标记或第二份索引。干净重开 12 条索引记录时，[禁止该表增、删、改的回归](../tests/unit/storage/observation.rs#L186-L213)仍通过，且日志只扫一次；[缺失索引](../tests/unit/storage/observation.rs#L88-L129)和[同数错归属、坏序号、缓存孤儿行](../tests/unit/storage/observation.rs#L215-L283)仍可恢复。真实跨日志冲突仍在[接受冲突日志尾之前拒绝启动](../tests/unit/storage/observation.rs#L285-L321)，非索引外键错误也仍拒绝启动。回执、标题投影和日志尾恢复仍保留。
+**启动事件索引（已落实）**：[启动恢复](../src/storage.rs#L848-L902)仍逐会话校验日志和跨日志事件 ID；[索引对照](../src/storage/journal.rs#L1657-L1758)复用这次扫描，按序号逐行匹配事件 ID 和会话归属，不增加持久标记或第二份索引。干净重开 12 条索引记录时，[禁止该表增、删、改的回归](../tests/unit/storage/observation.rs#L186-L213)仍通过，且日志只扫一次；[缺失索引](../tests/unit/storage/observation.rs#L88-L129)和[同数错归属、坏序号、缓存孤儿行](../tests/unit/storage/observation.rs#L215-L283)仍可恢复。真实跨日志冲突仍在[接受冲突日志尾之前拒绝启动](../tests/unit/storage/observation.rs#L285-L321)，非索引外键错误也仍拒绝启动。回执、标题投影和日志尾恢复仍保留。
+
+<a id="live-journal-pages"></a>
+
+**稳定日志分页（已落实）**：[普通和有字节窗的前向页](../src/core.rs#L4653-L4675)共用现有的[有界日志缓存](../src/storage/journal.rs#L549-L646)，不改各模式的返回字段、游标或上限。稳定 Linux 日志的[四次同代际 RPC](../tests/unit/core/session_history.rs#L348-L429)从四次完整扫描降为一次；后续页复用同一次完整验证，热读直接从[已提交标题位置](../src/storage/journal.rs#L250-L335)核对当前标题，不再逐页重折叠。文件代际或回执不匹配时不走缓存，校验过程中确认变化则拒绝；文件被截断时即使游标已到尾部也须拒绝。[标题不符](../tests/unit/storage/journal_cache.rs#L170-L234)仍失败，读缓存不会授权增量追加。
+
+Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际元数据相同，故[短龄 `ctime` 保护](../src/storage/journal.rs#L16-L38)不是可直接删除的冗余；近期代际、不适用或超出已有缓存预算仍走完整扫描。不新增持久化、缓存副本或协议字段；恢复、回放和显式物理读取不变，下载与[延后的单条预览切卡](defects.md)另计。
 
 - **预期收益**：净减 **~2,000–3,500 LOC** 生产代码（+ 3,000–5,000 测试噪音），立刻消除升级宿主机/上游 API 必挂隐患，启动与长会话读取提速 10× 以上。
 

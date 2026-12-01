@@ -4658,17 +4658,10 @@ impl Core {
                 tokio::task::spawn_blocking(move || {
                     let mut store = store.lock().map_err(|_| internal())?;
                     let (events, next, more) = match cursor {
-                        JournalCursor::After(after) if args.window => {
-                            let (events, next, more) =
-                                store.event_observation_after(args.session_id, after, limit)?;
-                            (events, next, Some(more))
-                        }
                         JournalCursor::After(after) => {
-                            let events = store.events(args.session_id, after, limit)?;
-                            let next = events
-                                .last()
-                                .map_or_else(|| after.to_string(), |e| e.seq.clone());
-                            (events, next, None)
+                            let (events, next, more) =
+                                store.event_page(args.session_id, after, limit, args.window)?;
+                            (events, next, args.window.then_some(more))
                         }
                         JournalCursor::Tail => {
                             let (events, next) = store.event_tail(args.session_id, limit)?;

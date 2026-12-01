@@ -30,19 +30,19 @@ fn observation_tail_checks_every_record_and_retains_a_contiguous_byte_window() {
         ["4", "5"]
     );
     assert_eq!(store.event_tail(session, 1).unwrap().0[0].seq, "5");
-    let (first, next, more) = store.event_observation_after(session, 1, 10).unwrap();
+    let (first, next, more) = store.event_page(session, 1, 10, true).unwrap();
     assert_eq!(
         first.iter().map(|e| e.seq.as_str()).collect::<Vec<_>>(),
         ["2", "3"]
     );
     assert_eq!((next.as_str(), more), ("3", true));
-    let (rest, next, more) = store.event_observation_after(session, 3, 10).unwrap();
+    let (rest, next, more) = store.event_page(session, 3, 10, true).unwrap();
     assert_eq!(
         rest.iter().map(|e| e.seq.as_str()).collect::<Vec<_>>(),
         ["4", "5"]
     );
     assert_eq!((next.as_str(), more), ("5", false));
-    let (empty, next, more) = store.event_observation_after(session, 100, 1).unwrap();
+    let (empty, next, more) = store.event_page(session, 100, 1, true).unwrap();
     assert!(empty.is_empty());
     assert_eq!((next.as_str(), more), ("100", false));
 
@@ -80,7 +80,7 @@ fn observation_tail_checks_every_record_and_retains_a_contiguous_byte_window() {
         }),
         AppendOutcome::Committed(_)
     ));
-    let (oversized, next, more) = store.event_observation_after(session, 5, 10).unwrap();
+    let (oversized, next, more) = store.event_page(session, 5, 10, true).unwrap();
     assert_eq!(oversized.len(), 1);
     assert_eq!((next.as_str(), more), ("6", false));
 }

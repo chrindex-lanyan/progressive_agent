@@ -254,8 +254,8 @@ pub(super) struct CommittedBoundary {
     // Same shape as the durable receipt so both can be compared directly.
     head: Option<(u64, String, String)>,
     chain: String,
-    // Derived predicate kept body-free so a common query stays O(1).
-    title_event: bool,
+    // Position of the latest verified title, or the creation event at zero.
+    title_offset: u64,
 }
 
 /// The digest `validate_event` already proved for this record. Schema-2 events
@@ -280,8 +280,12 @@ fn chain_step(previous: &str, event: &JournalEvent) -> Result<String> {
 /// Fold a verified journal into its durable boundary.
 pub(super) fn boundary_for(events: &[JournalEvent]) -> Result<CommittedBoundary> {
     let mut chain = CHAIN_SEED.to_string();
-    for event in events {
+    let mut title_offset = 0;
+    for (offset, event) in events.iter().enumerate() {
         chain = chain_step(&chain, event)?;
+        if event.kind == TITLE_EVENT {
+            title_offset = offset as u64;
+        }
     }
     let head = events
         .last()
@@ -297,7 +301,7 @@ pub(super) fn boundary_for(events: &[JournalEvent]) -> Result<CommittedBoundary>
         count: events.len() as u64,
         head,
         chain,
-        title_event: events.iter().any(|event| event.kind == TITLE_EVENT),
+        title_offset,
     })
 }
 
@@ -313,8 +317,19 @@ impl CommittedBoundary {
             event.event_id.to_string(),
             committed_digest(event)?,
         ));
-        self.title_event |= event.kind == TITLE_EVENT;
+        if event.kind == TITLE_EVENT {
+            self.title_offset = self.count - 1;
+        }
         Ok(())
+    }
+
+    fn title<'a>(&self, events: &'a [JournalEvent]) -> Option<&'a str> {
+        let event = events.get(usize::try_from(self.title_offset).ok()?)?;
+        if self.title_offset == 0 {
+            event.payload["session"]["title"].as_str()
+        } else {
+            event.payload["title"].as_str()
+        }
     }
 }
 
@@ -533,7 +548,7 @@ impl Storage {
 
     /// Borrow a verified prefix only for the live UI projections. A warm read
     /// still proves the file generation, creation, durable receipt and committed
-    /// boundary. Replay, audit and execution callers keep their physical reads.
+    /// boundary. Explicit on-disk audit, replay and execution keep physical reads.
     pub(crate) fn with_live_observation<T>(
         &mut self,
         session_id: Uuid,
@@ -583,7 +598,11 @@ impl Storage {
         if let Some(index) = matched.filter(|&index| {
             let entry = &self.journal_cache[index];
             entry.live_verified
-                && projected_session_title(&entry.events).is_ok_and(|title| title == session.title)
+                && self
+                    .boundaries
+                    .get(&session_id)
+                    .and_then(|boundary| boundary.title(&entry.events))
+                    == Some(session.title.as_str())
         }) {
             let entry = self.journal_cache.remove(index);
             self.journal_cache.push(entry);
@@ -721,14 +740,15 @@ impl Storage {
         })
     }
 
-    /// Opt-in live observation, separate from the original forward/audit API.
-    /// Never skip a record that would exceed the window; the cursor advances
-    /// only through delivered rows, with one large first record still allowed.
-    pub(crate) fn event_observation_after(
+    /// Forward client pages share one verified snapshot. Only the opt-in window
+    /// adds a byte cap; its cursor advances through delivered rows, never over
+    /// an omitted row. One large first record is still allowed.
+    pub(crate) fn event_page(
         &mut self,
         session: Uuid,
         after: u64,
         limit: usize,
+        window: bool,
     ) -> std::result::Result<(Vec<JournalEvent>, String, bool), RpcError> {
         if !(1..=MAX_EVENTS).contains(&limit) {
             return Err(RpcError::invalid_params(
@@ -741,9 +761,11 @@ impl Storage {
             let mut bytes = 0;
             let mut events = Vec::new();
             for event in journal[start..].iter().take(limit) {
-                bytes += serde_json::to_vec(event).map_err(storage_error)?.len();
-                if !events.is_empty() && bytes > OBSERVATION_BYTES {
-                    break;
+                if window {
+                    bytes += serde_json::to_vec(event).map_err(storage_error)?.len();
+                    if !events.is_empty() && bytes > OBSERVATION_BYTES {
+                        break;
+                    }
                 }
                 events.push(event.clone());
             }
@@ -1629,7 +1651,7 @@ impl Storage {
             .ok_or_else(|| storage_error("session has no verified durable boundary"))?;
         Ok(
             operation.is_some_and(|operation| automatic_title_enabled(&operation.event))
-                && !boundary.title_event,
+                && boundary.title_offset == 0,
         )
     }
 

@@ -344,6 +344,90 @@ async fn transcript_preview_rejects_noncanonical_versioned_original() {
     assert_eq!(error.code, wire::CONFLICT);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn stable_session_event_pages_share_one_verified_scan() {
+    use crate::storage::journal_scan_count_for_test;
+
+    // All RPC reads and the thread-local scan counter run on the same worker.
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    executor.block_on(async {
+        let (temp, core, session) = setup();
+        core.initialized();
+        for _ in 0..2 {
+            append(
+                &core,
+                session,
+                "audit.note",
+                json!({"text":"x".repeat(270_000)}),
+            );
+        }
+        // Exercise a generation outside the coarse timestamp protection window.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let before = tokio::task::spawn_blocking(journal_scan_count_for_test)
+            .await
+            .unwrap();
+        let far = u64::MAX.to_string();
+        for (after, limit, more, expected, next) in [
+            ("0", 1, None, &["1"][..], "1"),
+            ("1", 2, None, &["2", "3"], "3"),
+            ("1", 2, Some(true), &["2"], "2"),
+            (far.as_str(), 2, None, &[], far.as_str()),
+        ] {
+            let mut params = json!({"session_id":session,"after_seq":after,"limit":limit});
+            if more.is_some() {
+                params["window"] = json!(true);
+            }
+            let result = core.business("session.events", params).await.unwrap();
+            let seqs: Vec<_> = result["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["seq"].as_str().unwrap())
+                .collect();
+            assert_eq!(seqs, expected);
+            assert_eq!(result["next_seq"], next);
+            assert_eq!(result.get("has_more").and_then(Value::as_bool), more);
+        }
+        let after = tokio::task::spawn_blocking(journal_scan_count_for_test)
+            .await
+            .unwrap();
+        assert_eq!(
+            after - before,
+            1,
+            "stable pages should share one physical scan"
+        );
+
+        let path = temp
+            .path()
+            .join("data/sessions")
+            .join(session.to_string())
+            .join("events.jsonl");
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        let error = core
+            .business(
+                "session.events",
+                json!({"session_id":session,"after_seq":far}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, wire::STORAGE_ERROR);
+        let failed = tokio::task::spawn_blocking(journal_scan_count_for_test)
+            .await
+            .unwrap();
+        assert_eq!(
+            failed - after,
+            1,
+            "a changed file must be rechecked even for an empty page"
+        );
+    });
+}
+
 #[tokio::test]
 async fn session_event_pages_reject_unsubstantiated_reasoning_compatibility() {
     for metadata in [

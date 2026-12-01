@@ -42,7 +42,8 @@ from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
 from browser_smoke_team_activity import exercise_idle_team_stop, exercise_narrow_team_activity
 from browser_smoke_team_auto_dispatch import (
-    exercise_auto_success_readback, exercise_auto_terminal_member, save_ready_auto_task,
+    check_narrow_team_terminal_cards, exercise_auto_success_readback,
+    exercise_auto_terminal_member, save_ready_auto_task,
 )
 from browser_smoke_team_blackboard import exercise_team_blackboard
 from browser_smoke_team_overview import exercise_initial_team_reads, exercise_team_overview
@@ -3473,58 +3474,10 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             ui.js("document.querySelector('#settings-team-activity-details').scrollIntoView({block:'start'});return true;")
             time.sleep(0.2)
             ui.snapshot(output, 'desktop-dialog-team-auto-terminal', 1440, 1000, verify=False)
-            def check_narrow_team_terminal_cards(name, team_read, completion_read, *, task_id, run_id, task_label):
-                observed_team = team_read['result']
-                completion_rows = completion_read['result']
-                task = next(t for t in observed_team['tasks'] if t['id'] == task_id)
-                completion = next(row for row in completion_rows if row['task_id'] == task_id)
-                notice_id = completion['notice_input_id']
-                base.require(team_read['http'] == completion_read['http'] == 200
-                             and team_read['params']['session_id'] == completion_read['params']['session_id']
-                             == observed_team['session_id'] == scope['session_id']
-                             and task['owner_member_id'] is None and completion['run_id'] == run_id
-                             and notice_id == completion['id']
-                             and completion in observed_team['activity']['recent_completions'],
-                             name + ': cards do not share the scoped task, run and durable completion')
-                task_selector = '[data-task-id=' + json.dumps(task_id) + ']'
-                completion_selector = '[data-notice-input-id=' + json.dumps(notice_id) + ']'
-                task_text = {
-                    '.settings-team-task-head > strong': task['subject'],
-                    '.settings-team-task-head > .badge': task_label,
-                    '.settings-team-task-assignment': 'assignment auto',
-                    ':scope > .hint': f'id：{task_id} · revision：{task["revision"]} · owner：未指定',
-                }
-                completion_text = {
-                    '.settings-team-activity-head > .badge': completion['status'],
-                    ':scope > .hint': f' · run：{run_id} · task：{task_id} · created：',
-                    '.settings-team-activity-summary': completion['summary'],
-                    '.settings-team-completion-notice': f'通知入队登记 notice_input_id={notice_id}'
-                        '（仅证明通知已保存并排队；不代表已注入、已消费或服务商已执行',
-                }
-                if completion['error_kind'] or completion['error_code']:
-                    completion_text['.settings-team-completion-readonly + p.hint'] = (
-                        f'error kind：{completion["error_kind"] or "无"} · code：{completion["error_code"] or "无"}')
-                checks = []
-                for role, host, row, text in (
-                    ('task', '#settings-team-tasks', task_selector, task_text),
-                    ('activity', '#settings-team-activity-completions', completion_selector, completion_text),
-                    ('completion', '#settings-team-completion-list', completion_selector, completion_text),
-                ):
-                    card_matches = """Object.entries(""" + json.dumps(text) + """).every(([selector,value])=>{
-                      const e=card.querySelector(selector);
-                      return e?.getClientRects().length>0 && getComputedStyle(e).visibility==='visible'
-                        && e.textContent.includes(value);
-                    })"""
-                    checks.append((f'{name}-{role}', f'438px {completion["status"]} Team {role} card is visible and contained',
-                                   host, row, card_matches))
-                shots, team_reads = capture_narrow_team_cards(observed_team, checks)
-                base.require(api.rpc('team.completion.list', {**scope, 'limit': 50}) == completion_rows,
-                             name + ': layout changed the durable completion list')
-                cards = {role: shots[f'{name}-{role}'] for role in ('task', 'activity', 'completion')}
-                return task, completion, {'cards': cards, 'team_reads': team_reads}
 
             (auto_success_task_after, auto_success_completion_row,
              report['auto_terminal_narrow']) = check_narrow_team_terminal_cards(
+                api, scope, capture_narrow_team_cards,
                 'narrow-dialog-team-auto-terminal', auto_success_team_get, auto_success_completion_list,
                 task_id=auto_task_id, run_id=auto_success_run_id, task_label='已完成')
             time.sleep(0.2)
@@ -3835,6 +3788,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             time.sleep(0.2)
             ui.snapshot(output, 'desktop-dialog-team-auto-failure-completion', 1440, 1000, verify=False)
             _, _, report['auto_failure_narrow'] = check_narrow_team_terminal_cards(
+                api, scope, capture_narrow_team_cards,
                 'narrow-dialog-team-auto-failure', failure_team_get_after_settle, failure_completion_after_settle,
                 task_id=auto_failure_task_id, run_id=failure_run_id, task_label='阻塞')
             time.sleep(0.2)

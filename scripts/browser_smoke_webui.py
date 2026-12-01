@@ -306,6 +306,12 @@ class Browser:
     def open_workspace_settings(self, *, js=False):
         (self.menu_click_js if js else self.menu_click)('#settings-btn')
 
+    def set_settings_scroll(self, top):
+        actual = self.js("""const body=document.querySelector('#settings-dialog > .settings-body');
+          body.scrollTop=arguments[0];return body.scrollTop;""", top)
+        base.require(abs(actual - top) < 1, f'settings body did not scroll to {top}: {actual}')
+        return actual
+
     def menu_click(self, selector):
         self.report['stage'] = 'menu click ' + selector
         self.open_menu()
@@ -3113,7 +3119,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
               return tab.width>0 && tab.left>=strip.left-1 && tab.right<=strip.right+1;
             })()""")
             ui.check('settings body scroll resets to top on tab switch (' + name + '-' + tab + ')', """(() => {
-              return document.querySelector('.settings-body').scrollTop===0
+              const body=document.querySelector('#settings-dialog > .settings-body');
+              return body.clientHeight>0 && body.scrollTop===0
                 && !document.querySelector('#settings-center-note').textContent.includes('write-only')
                 && !document.querySelector('#settings-center-note').textContent.includes('TOML/ENV');
             })()""")
@@ -3244,10 +3251,10 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         ui.driver.set_window_rect(width=420, height=900)
         ui.check('420px settings dialog has no horizontal overflow', """(() => {
           const dialog=document.querySelector('#settings-dialog');
-          const body=document.querySelector('.settings-body');
+          const body=dialog.querySelector(':scope > .settings-body');
           return dialog.getBoundingClientRect().width<=window.innerWidth
             && dialog.scrollWidth<=dialog.clientWidth+1
-            && body.scrollWidth<=body.clientWidth+1
+            && body.clientWidth>0 && body.scrollWidth<=body.clientWidth+1
             && document.documentElement.scrollWidth<=document.documentElement.clientWidth+1;
         })()""")
         ui.driver.set_window_rect(width=1440, height=1000)
@@ -3287,7 +3294,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         ui.click('#' + preset_id.removesuffix('-plugin') + '-web_search')
         ui.click('#settings-tab-runtime')
         ui.click('#settings-tab-provider')
-        ui.js("document.querySelector('.settings-body').scrollTop=120;return true;")
+        provider_scroll_top = ui.set_settings_scroll(120)
         ui.click('#settings-close')
         ui.check('close keeps configuration draft without a confirmation', "!document.querySelector('#settings-dialog').open")
         ui.open_workspace_settings()
@@ -3301,7 +3308,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         ui.check('reopen preserves real provider expansion and scroll position', """(() => {
           const card=[...document.querySelectorAll('#settings-providers .settings-provider')].at(-1);
           return !!card && !card.querySelector('.settings-provider-body').hidden
-            && document.querySelector('.settings-body').scrollTop===120
+            && document.querySelector('#settings-dialog > .settings-body').scrollTop===""" + json.dumps(provider_scroll_top) + """
             && document.querySelector('#settings-dialog').open;
         })()""")
         ui.schedule_click('#settings-discard')
@@ -7703,18 +7710,18 @@ for(const suffix of ['-vision','-vision_enabled']){
   const input=model.querySelector('input[id$="'+suffix+'"]');input.checked=false;
   input.dispatchEvent(new Event('change',{bubbles:true}));
 }
-document.querySelector('.settings-body').scrollTop=120;
 return true;""")
                 # Correcting the rejected values can return to the saved draft.
                 # Make a real edit before testing the next write on that revision.
                 set_provider_name('Corrected provider')
+                provider_scroll_top = ui.set_settings_scroll(120)
                 ui.click('#settings-save')
                 wait_status('已保存服务商设置')
                 ui.check('corrected default saves without reload and preserves settings layout', """(() => {
                   const card=document.querySelector('#settings-providers .settings-provider');
                   return document.querySelector('#settings-status').classList.contains('is-ok')
                     && !card.querySelector('.settings-provider-body').hidden
-                    && document.querySelector('.settings-body').scrollTop===120
+                    && document.querySelector('#settings-dialog > .settings-body').scrollTop===""" + json.dumps(provider_scroll_top) + """
                     && document.querySelector('#settings-dialog').open;
                 })()""")
 
@@ -7759,9 +7766,9 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
                          "document.querySelector('#settings-default-provider').value==='legacy'&&document.querySelector('#settings-default-model').value==='default'")
                 ui.driver.set_window_rect(width=420, height=900); time.sleep(0.35)
                 ui.check('420px default Provider/model editor stays contained after consecutive saves', """(() => {
-                  const dialog=document.querySelector('#settings-dialog'),body=document.querySelector('.settings-body');
+                  const dialog=document.querySelector('#settings-dialog'),body=dialog.querySelector(':scope > .settings-body');
                   return dialog.open && dialog.getBoundingClientRect().width<=window.innerWidth
-                    && dialog.scrollWidth<=dialog.clientWidth+1 && body.scrollWidth<=body.clientWidth+1
+                    && dialog.scrollWidth<=dialog.clientWidth+1 && body.clientWidth>0 && body.scrollWidth<=body.clientWidth+1
                     && document.documentElement.scrollWidth<=document.documentElement.clientWidth+1
                     && document.querySelector('#settings-default-provider').value==='legacy'
                     && document.querySelector('#settings-default-model').value==='default';
@@ -7935,7 +7942,7 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
                 "return document.querySelector('#settings-panel-system').hidden===false"
                 "&&document.querySelector('#settings-system-data-dir').textContent!=='不可得';"))
             ui.check('420px settings dialog fits viewport with scrollable body', """(() => {
-              const d=document.querySelector('#settings-dialog'),body=document.querySelector('.settings-body');
+              const d=document.querySelector('#settings-dialog'),body=d.querySelector(':scope > .settings-body');
               const dr=d.getBoundingClientRect();
               return d.open===true && dr.height<=window.innerHeight && dr.width<=window.innerWidth
                 && getComputedStyle(body).overflowY==='auto'

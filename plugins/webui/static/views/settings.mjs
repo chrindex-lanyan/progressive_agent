@@ -902,6 +902,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   const pendingKeys = new Map(), clearCredentialKeys = new Set(), newProviderKeys = new Map();
   const collapsedProviders = new Set(), collapsedModels = new Set();
   const doc = globalThis.document;
+  const settingsScrollBody = () => doc?.querySelector?.('#settings-dialog > .settings-body');
   const callGlobalOrScoped = (method, params, timeout) => callGlobalOrScopedRpc(state, rpc, method, params, timeout, SETTINGS_CAPABILITIES);
   function systemRenderSignature() {
     const workspaceDir = typeof state.workspaceLifecycle?.workspace_dir === 'string'
@@ -2313,7 +2314,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       if (!current(request)) return;
       if (fresh) {
         try {
-          const body = doc?.querySelector?.('.settings-body');
+          const body = settingsScrollBody();
           const scrollTop = body?.scrollTop ?? 0;
           const freshCatalog = editableFrom(fresh, 'provider.settings.get');
           applyProviderDiagnostics(fresh);
@@ -2403,7 +2404,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     }
   }
   function scrollSettingsTop() {
-    const body = doc?.querySelector?.('.settings-body');
+    const body = settingsScrollBody();
     if (body) body.scrollTop = 0;
   }
   function collapseFeedback() {

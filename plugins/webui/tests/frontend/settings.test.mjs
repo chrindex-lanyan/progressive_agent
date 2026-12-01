@@ -94,7 +94,8 @@ function fixture(t, handler = defaultHandler, {capabilities = [...SETTINGS_CAPAB
       return created;
     },
     createTextNode: value => new Node('#text', String(value)),
-    querySelector: selector => selector === '.settings-body' ? node('settings-body') : null,
+    querySelector: selector => selector === '#settings-dialog > .settings-body' ? node('settings-body')
+      : selector === '.settings-body' ? node('team-observer-body') : null,
     getElementById: id => {
       if (nodes.has(id)) return nodes.get(id);
       for (const root of nodes.values()) {
@@ -1565,8 +1566,16 @@ test('provider save preserves expansion and scroll when catalog keys are rebuilt
   const nodes = () => descendants(f.node('settings-providers'));
   nodes().find(node => node.id === 'settings-provider-' + key + '-toggle').onclick();
   f.view.updateProviderField(key, 'name', 'Changed provider');
-  f.node('settings-body').scrollTop = 180;
+  const scroller = f.node('settings-body'), list = f.node('settings-providers');
+  scroller.scrollTop = 180;
+  const replaceChildren = list.replaceChildren;
+  list.replaceChildren = function (...children) {
+    replaceChildren.apply(this, children);
+    // Replacing the cards can clamp the browser's scroll before layout returns.
+    scroller.scrollTop = 0;
+  };
   await f.view.save();
+  list.replaceChildren = replaceChildren;
   const freshKey = f.view.draft().providers[0].key;
   assert.notEqual(freshKey, key, 'the post-save editable catalog rebuilds local keys');
   assert.equal(nodes().find(node => node.id === 'settings-provider-body-' + freshKey).hidden, false);
@@ -1972,13 +1981,17 @@ test('bottom provider collapse preserves DOM edits, active settings tab and focu
 
 test('collapseAll closes a newly expanded provider and reports the collapsed state', async t => {
   const f = fixture(t);
-  await f.view.load();
+  await f.view.open();
   f.view.addProvider();
   const key = f.view.draft().providers.at(-1).key;
   const body = () => globalThis.document.getElementById('settings-provider-body-' + key);
   assert.equal(body().hidden, false);
+  f.node('settings-body').scrollTop = 120;
+  f.node('team-observer-body').scrollTop = 40;
   f.view.collapseAll();
   assert.equal(body().hidden, true);
+  assert.equal(f.node('settings-body').scrollTop, 0);
+  assert.equal(f.node('team-observer-body').scrollTop, 40);
   assert.match(f.node('settings-status').textContent, /已收起/);
 });
 

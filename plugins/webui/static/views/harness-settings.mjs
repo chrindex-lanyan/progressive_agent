@@ -159,6 +159,12 @@ export function fromHarnessResponse(response) {
   };
 }
 
+function promptValue(item) {
+  if (!item || item.mode === 'inherit') return null;
+  if (item.mode === 'empty') return '';
+  return textOf(item.text);
+}
+
 export function toHarnessSettings(draft) {
   const original = plain(draft.original) ? draft.original : {};
   const originalRuntime = plain(original.runtime) ? original.runtime : {};
@@ -173,12 +179,6 @@ export function toHarnessSettings(draft) {
       env_allowlist: envList(executor.envText),
     };
   }
-  const promptValue = level => {
-    const item = draft.prompts?.[level] ?? {mode: 'inherit', text: ''};
-    if (item.mode === 'inherit') return null;
-    if (item.mode === 'empty') return '';
-    return textOf(item.text);
-  };
   const runtime = draft.runtime ?? {};
   const compaction = runtime.compaction ?? {};
   const compactionPayload = {
@@ -249,7 +249,7 @@ export function toHarnessSettings(draft) {
   }
   const prompts = {
     ...(plain(original.prompts) ? clone(original.prompts) : {}),
-    global: promptValue('global'), workspace: promptValue('workspace'),
+    global: promptValue(draft.prompts?.global), workspace: promptValue(draft.prompts?.workspace),
   };
   const tools = {
     ...(plain(original.tools) ? clone(original.tools) : {}),
@@ -472,8 +472,11 @@ function ingressText(readOnly) {
 
 export function createHarnessView(state, {rpc, onError = fallbackOnError, onStatus = (text, kind) => status('settings-status', text, kind),
   onDirty = () => {}, onBusyChange = () => {}, onRender = () => {}} = {}) {
-  let response = null, draft = null, loaded = false, dirty = false, busy = null, requestSequence = 0, revision = null;
-  let runtimeUnlocked = false, runtimeDirty = false;
+  let response = null, draft = null, loaded = false, busy = null, requestSequence = 0, revision = null;
+  let runtimeUnlocked = false, runtimeDirty = false, nonRuntimeDirty = false;
+  let runtimeBaseline = null, nonRuntimeBaseline = null;
+  const nonRuntimeSignature = draft => JSON.stringify([promptValue(draft.prompts.global), promptValue(draft.prompts.workspace), draft.tools]);
+  const isDirty = () => runtimeDirty || nonRuntimeDirty;
   const runtimeFields = [], skillExtraControls = [];
   const runtimeToggle = $('settings-runtime-edit-toggle');
   const expandedExecutors = new Set();
@@ -481,7 +484,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   const doc = globalThis.document;
   const callGlobalOrScoped = (method, params, timeout) => callGlobalOrScopedRpc(state, rpc, method, params, timeout, HARNESS_CAPABILITIES);
   const setStatus = (text, kind) => onStatus(text, kind);
-  function notify() { renderRuntimeEditing(); onBusyChange(); onDirty(dirty); }
+  function notify() { renderRuntimeEditing(); onBusyChange(); onDirty(isDirty()); }
   const SCHEMA_FIELD_IDS = {
     ...Object.fromEntries(Object.entries(REMINDER_FIELDS).map(([field, {id}]) => ['runtime.' + field, id])),
     'runtime.max_steps': 'settings-runtime-max-steps',
@@ -530,8 +533,9 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   function current(request) { return request === requestSequence && state.authenticated; }
   function markDirty(runtime = false) {
     if (!draft) return;
-    if (runtime) runtimeDirty = true;
-    dirty = true; onDirty(true);
+    if (runtime) runtimeDirty = JSON.stringify(draft.runtime) !== runtimeBaseline;
+    else nonRuntimeDirty = nonRuntimeSignature(draft) !== nonRuntimeBaseline;
+    onBusyChange(); onDirty(isDirty());
   }
   function canUnlockRuntime() { return loaded && !busy && harnessSupported(state); }
   function runtimeEditable() { return runtimeUnlocked && canUnlockRuntime(); }
@@ -670,8 +674,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   function restoreBuiltin(level) {
     if (!draft || busy) return;
     draft.prompts[level] = {mode: 'inherit', text: ''};
-    dirty = true; onDirty(true); renderPrompt(level);
-    setStatus(level === 'global'
+    markDirty(); renderPrompt(level);
+    setStatus(!nonRuntimeDirty ? '' : level === 'global'
       ? '已选择全局使用内置提示；点击“保存提示词”后生效。'
       : '已选择工作区跟随全局提示；点击“保存提示词”后生效。');
   }
@@ -1157,8 +1161,11 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   }
   function applyResponse(result, retainedRuntime = null) {
     response = result; draft = fromHarnessResponse(result); loaded = true; expandedExecutors.clear();
+    runtimeBaseline = JSON.stringify(draft.runtime);
+    nonRuntimeBaseline = nonRuntimeSignature(draft);
     if (retainedRuntime) draft.runtime = retainedRuntime;
-    dirty = runtimeDirty = retainedRuntime !== null;
+    runtimeDirty = retainedRuntime !== null && JSON.stringify(retainedRuntime) !== runtimeBaseline;
+    nonRuntimeDirty = false;
     revision = Number.isSafeInteger(result.revision) && result.revision >= 0 ? result.revision : null;
     applySchema(result.schema); render(); notify();
   }
@@ -1298,8 +1305,9 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     if (draft) renderExecutors();
   }
   function clear() {
-    requestSequence++; busy = null; response = null; draft = null; loaded = false; dirty = false; revision = null; expandedExecutors.clear();
-    runtimeUnlocked = runtimeDirty = false;
+    requestSequence++; busy = null; response = null; draft = null; loaded = false; revision = null; expandedExecutors.clear();
+    runtimeUnlocked = runtimeDirty = nonRuntimeDirty = false;
+    runtimeBaseline = nonRuntimeBaseline = null;
     skillsSequence++; skillsBusy = false; skillsSnapshot = null; skillsSnapshotSession = null;
     skillsBodies.clear(); skillsBodyBusy.clear();
     setSkillStatus('');
@@ -1324,7 +1332,9 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   return {render, renderSystem, renderSkillDiagnostics, load, save, reset, clear, collapseDetails, refreshDetectedExecutors,
     toggleRuntimeEditing, lockRuntime: () => setRuntimeUnlocked(false), isRuntimeUnlocked: () => runtimeUnlocked,
     isDetectedSupported: () => executorDiscoverySupported(state),
-    isLoaded: () => loaded, isDirty: () => dirty,
+    isLoaded: () => loaded, isDirty,
+    hasChangesToSave: () => nonRuntimeDirty || (runtimeUnlocked && runtimeDirty)
+      || (Array.isArray(response?.warnings) && response.warnings.includes('settings_file_invalid')),
     isBusy: () => busy !== null, draft: () => draft, response: () => response};
 }
 
@@ -1464,7 +1474,7 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
   const callGlobalOrScoped = (method, params, timeout) => ingressDomain(state) === 'host' && typeof rpc?.host === 'function'
     ? rpc.host('workbench.' + method, params, timeout)
     : rpc.call(method, params, timeout);
-  let response = null, draft = null, loaded = false, dirty = false, busy = null, sequence = 0;
+  let response = null, draft = null, baseline = null, loaded = false, dirty = false, busy = null, sequence = 0;
   const fieldIds = {
     name: 'settings-ingress-name', command: 'settings-ingress-command', argsJson: 'settings-ingress-args',
     cwd: 'settings-ingress-cwd', envText: 'settings-ingress-env',
@@ -1477,11 +1487,15 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
   function current(request) { return request === sequence && state.authenticated; }
   function notify() { onBusyChange(); onDirty(dirty); }
   function setStatus(text, kind = '') { onStatus(text, kind); }
-  function markDirty() { if (!draft || busy) return; dirty = true; notify(); }
   function bind() {
     for (const [key, id] of Object.entries(fieldIds)) {
       const node = $(id); if (!node) continue;
-      node.oninput = () => { if (!draft || busy) return; draft[key] = node.value; markDirty(); };
+      node.oninput = () => {
+        if (!draft || busy) return;
+        draft[key] = node.value;
+        dirty = Object.keys(draft).some(field => draft[field] !== baseline[field]);
+        notify();
+      };
     }
   }
   function renderCurrent() {
@@ -1530,7 +1544,8 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
   }
   function apply(result) {
     response = fromIngressResponse(result);
-    draft = ingressDraftFrom(response);
+    baseline = ingressDraftFrom(response);
+    draft = {...baseline};
     loaded = true; dirty = false; render(); notify();
   }
   async function load() {
@@ -1602,7 +1617,7 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
     } finally { if (current(request)) { busy = null; notify(); } }
   }
   function clear() {
-    sequence++; busy = null; response = null; draft = null; loaded = false; dirty = false;
+    sequence++; busy = null; response = draft = baseline = null; loaded = false; dirty = false;
     render(); notify();
   }
   bind();

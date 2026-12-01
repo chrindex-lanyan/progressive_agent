@@ -208,12 +208,42 @@ test('reconnection clears adapter support and ignores late settings reads from t
   assert.ok(f.calls.every(call=>call.method==='provider.settings.get'));
 });
 
+test('Provider save follows edits, reverts, and pending write-only credentials', async t => {
+  const f = fixture(t, defaultHandler, {capabilities: [...SETTINGS_CAPABILITIES, 'provider.settings.credentials']});
+  await f.view.open();
+  const save = f.node('settings-save'), key = f.view.draft().providers[0].key;
+  const fields = descendants(f.node('settings-providers'));
+  const name = fields.find(node => node.id === 'settings-provider-' + key + '-name');
+  const apiKey = fields.find(node => node.id === 'settings-provider-' + key + '-api-key');
+  const original = name.value;
+  assert.equal(save.disabled, true, 'an unchanged catalog cannot be saved');
+  assert.equal(f.node('settings-reset').disabled, false, 'reset is a separate operation');
+  name.value = 'Edited provider'; name.oninput({target:name});
+  assert.equal(save.disabled, false);
+  name.value = original; name.oninput({target:name});
+  assert.equal(save.disabled, true);
+  apiKey.value = 'synthetic-one-time-key'; apiKey.oninput({target:apiKey});
+  assert.equal(save.disabled, false, 'credential-only changes still enable save');
+  apiKey.value = ''; apiKey.oninput({target:apiKey});
+  assert.equal(save.disabled, true);
+  assert.equal(f.view.hasDirty(), false);
+  assert.deepEqual(f.calls.map(call => call.method), ['provider.settings.get']);
+});
+
 test('provider settings show actionable cleanup warnings from Core', async t => {
   const f = fixture(t, method => ({...defaultHandler(method), warnings:['provider_key_cleanup_pending']}));
   await f.view.open();
   assert.equal(f.node('settings-provider-warnings').hidden, false);
   assert.match(f.node('settings-provider-warnings').textContent, /当前配置已生效/);
   assert.match(f.node('settings-provider-warnings').textContent, /再次保存或重置/);
+  assert.equal(f.node('settings-save').disabled, false, 'the existing cleanup retry can save an unchanged catalog');
+});
+
+test('the fallback catalog can overwrite a known invalid settings file', async t => {
+  const f = fixture(t, method => ({...defaultHandler(method), warnings:['provider_settings_file_invalid']}));
+  await f.view.open();
+  assert.equal(f.view.hasDirty(), false);
+  assert.equal(f.node('settings-save').disabled, false, 'the warned recovery write is not a no-op');
 });
 
 test('committed cleanup warnings survive a failed settings refresh after save or reset', async t => {
@@ -1234,8 +1264,10 @@ test('Provider reset requires a fresh editable snapshot after committed or uncer
     assert.deepEqual(f.calls.filter(call => call.method !== 'provider.settings.get').map(call => call.method), ['provider.settings.reset']);
     allowRead = true;
     await f.view.load();
-    assert.equal(f.node('settings-save').disabled, false);
+    assert.equal(f.node('settings-save').disabled, true);
     assert.equal(f.node('settings-reset').disabled, false);
+    f.view.updateProviderField(f.view.draft().providers[0].key, 'name', 'Next edit');
+    assert.equal(f.node('settings-save').disabled, false);
     await f.view.save();
     const save = f.calls.findLast(call => call.method === 'provider.settings.save');
     assert.equal(save.params.expected_revision, 'fresh');
@@ -2179,6 +2211,8 @@ for (const error of [Object.assign(new Error('private'), {status: 503}), new Typ
     assert.deepEqual(f.calls.filter(call => call.method !== 'provider.settings.get').map(call => call.method), ['provider.settings.save']);
     blockRead = false; revision = 'rev:2';
     await f.view.load();
+    assert.equal(f.node('settings-save').disabled, true);
+    f.view.updateProviderField(f.view.draft().providers[0].key, 'name', 'Next edit');
     assert.equal(f.node('settings-save').disabled, false);
     await f.view.save();
     assert.equal(f.calls.at(-1).params.expected_revision, 'rev:2');
@@ -2287,9 +2321,11 @@ test('provider save and reset report the committed read-back wait before the aut
     assert.match(f.node('settings-status').textContent, SUCCESS_COPY[action]);
     assert.match(credentialSummaryNode(f).textContent, /环境变量：PA_PROVIDER_API_KEY/, 'the summary comes from the authoritative catalog');
     assertNoPendingClaim(f, 'the authoritative summary keeps no pending claim');
-    assert.equal(f.node('settings-save').disabled, false);
+    assert.equal(f.node('settings-save').disabled, true);
     assert.equal(f.node('settings-reset').disabled, false);
     if (action === 'save') {
+      f.view.updateProviderField(f.view.draft().providers[0].key, 'name', 'Next edit');
+      assert.equal(f.node('settings-save').disabled, false);
       await f.view.save();
       assert.equal(f.calls.filter(call => call.method === 'provider.settings.save').at(-1).params.expected_revision, 'rev:fresh');
     }

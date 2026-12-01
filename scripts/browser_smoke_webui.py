@@ -7976,6 +7976,9 @@ for(const suffix of ['-vision','-vision_enabled']){
 }
 document.querySelector('.settings-body').scrollTop=120;
 return true;""")
+                # Correcting the rejected values can return to the saved draft.
+                # Make a real edit before testing the next write on that revision.
+                set_provider_name('Corrected provider')
                 ui.click('#settings-save')
                 wait_status('已保存服务商设置')
                 ui.check('corrected default saves without reload and preserves settings layout', """(() => {

@@ -27,6 +27,7 @@ def exercise(driver, endpoint, token, _workspace, _downloads, _core, _temp, fixt
     ui.check('default provider settings still load',
              "!document.querySelector('#settings-panel-provider').hidden"
              "&&!!document.querySelector('#settings-providers .settings-provider')")
+    ui.check('unchanged provider draft cannot be saved', "document.querySelector('#settings-save').disabled")
     evidence['provider'] = resources(ui)
     base.require(not ui.js("return window.smokeObservations.rpc.some(c=>"
                            "['harness.settings.','ingress.settings.','plugin.status'].some(prefix=>c.method.startsWith(prefix)));"),
@@ -41,9 +42,18 @@ def exercise(driver, endpoint, token, _workspace, _downloads, _core, _temp, fixt
     evidence['runtime'] = resources(ui)
     changed = '34' if original != '34' else '35'
     ui.click('#settings-runtime-edit-toggle')
-    ui.js("const field=" + field + ";field.value=arguments[0];"
-          "field.dispatchEvent(new Event('input',{bubbles:true}));", changed)
+    save_disabled = "document.querySelector('#settings-save').disabled"
+    ui.check('unlocking a clean runtime draft does not enable save', save_disabled)
+    set_steps = ("const field=" + field + ";field.value=arguments[0];"
+                 "field.dispatchEvent(new Event('input',{bubbles:true}));")
+    ui.js(set_steps, changed)
+    ui.check('editing enables runtime save', '!' + save_disabled)
+    ui.js(set_steps, original)
+    ui.check('reverting to the loaded runtime value disables save', save_disabled)
+    ui.js("document.querySelector('#settings-save').click();")
+    ui.js(set_steps, changed)
     ui.click('#settings-tab-prompts')
+    ui.check('locked runtime changes cannot be saved from clean prompts', save_disabled)
     ui.click('#settings-tab-runtime')
     ui.check('switching sections locks runtime and keeps its unsaved draft',
              field + ".readOnly&&" + field + ".value===" + json.dumps(changed)
@@ -58,7 +68,8 @@ def exercise(driver, endpoint, token, _workspace, _downloads, _core, _temp, fixt
       return saves.length===1&&Number.isSafeInteger(get?.result.revision)
         &&save.params.expected_revision===get.result.revision
         &&save.result?.effective?.runtime?.max_steps===Number(""" + json.dumps(changed) + """)
-        &&note.classList.contains('is-ok')&&note.textContent.includes('已保存');
+        &&note.classList.contains('is-ok')&&note.textContent.includes('已保存')
+        &&document.querySelector('#settings-save').disabled;
     })()""")
     ui.click('#settings-reload')
     ui.check('explicit reload reads the persisted setting',

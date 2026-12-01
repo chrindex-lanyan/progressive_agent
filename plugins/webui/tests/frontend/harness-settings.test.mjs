@@ -604,7 +604,11 @@ test('prompt help explains choices without changing wire values', () => {
 });
 
 test('default prompt actions remain draft-only and save null rather than an empty string', async t => {
-  const f = fixture(t);
+  const f = fixture(t, (method, params) => {
+    const result = defaultHandler(method, params);
+    if (method === 'harness.settings.get') result.effective.prompts = {global: 'Custom prompt', workspace: ''};
+    return result;
+  });
   await f.view.load();
   f.node('settings-prompt-global-builtin').onclick();
   assert.match(f.node('settings-status').textContent, /全局使用内置提示.*保存提示词/);

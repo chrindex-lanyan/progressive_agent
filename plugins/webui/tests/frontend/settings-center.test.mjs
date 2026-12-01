@@ -144,10 +144,15 @@ test('both capability groups expose tabs and route provider/harness operations',
   assert.equal(f.node('settings-panel-runtime').hidden, false);
   assert.equal(f.node('settings-tab-runtime').getAttribute('aria-selected'), 'true');
   f.node('settings-runtime-edit-toggle').onclick();
-  assert.equal(f.node('settings-save').disabled, false);
-  f.node('settings-runtime-max-steps').value = '33';
-  f.node('settings-runtime-max-steps').oninput();
+  const save = f.node('settings-save'), steps = f.node('settings-runtime-max-steps');
+  assert.equal(save.disabled, true, 'unlocking is not an edit');
+  steps.value = '33'; steps.oninput();
+  assert.equal(save.disabled, false);
+  steps.value = '32'; steps.oninput();
+  assert.equal(save.disabled, true, 'restoring the loaded value removes the edit');
+  steps.value = '33'; steps.oninput();
   await f.view.save();
+  assert.equal(save.disabled, true);
   assert.equal(f.calls.length, 3);
   assert.equal(f.calls[2].method, 'harness.settings.save');
   assert.equal(f.calls[2].params.settings.runtime.max_steps, 33);
@@ -350,17 +355,34 @@ test('runtime is read-only by default but still reads settings and session skill
   assert.equal(node('settings-runtime-max-steps').readOnly, false);
   assert.equal(node('settings-cumulative-prices').readOnly, false);
   assert.equal(node('settings-policy-scenario').disabled, false);
-  assert.equal(node('settings-save').disabled, false);
+  assert.equal(node('settings-save').disabled, true);
   assert.equal(node('settings-reset').disabled, false);
   assert.equal(node('settings-add-skill-extra').disabled, false);
   const [unlockedAlias] = descendants(node('settings-skills-extra-list')).filter(n => n.tagName === 'INPUT');
   assert.equal(unlockedAlias.readOnly, false);
   unlockedAlias.value = 'renamed'; unlockedAlias.oninput();
   assert.equal(f.view.harnessDraft().runtime.skills.extra[0].alias, 'renamed');
+  assert.equal(node('settings-save').disabled, false);
   toggle.onclick();
   assert.equal(unlockedAlias.readOnly, true);
   assert.equal(node('settings-save').disabled, true);
   assert.match(node('settings-runtime-edit-status').textContent, /未保存的草稿/);
+});
+
+test('known rejected Harness and ingress files retain their recovery save', async t => {
+  const f = fixture(t, [...HARNESS_CAPABILITIES, ...INGRESS_CAPABILITIES], method => {
+    if (method === 'harness.settings.get') return {...structuredClone(harnessGet), warnings:['settings_file_invalid']};
+    if (method === 'ingress.settings.get') return {effective:{}, source:'config', revision_token:{rejected:'2'}};
+  });
+  await f.view.open('runtime');
+  const save = f.node('settings-save');
+  assert.equal(save.disabled, true, 'the runtime lock still applies');
+  f.node('settings-runtime-edit-toggle').onclick();
+  assert.equal(f.view.hasDirty(), false);
+  assert.equal(save.disabled, false);
+  await f.view.selectTab('ingress');
+  assert.equal(f.view.hasDirty(), false);
+  assert.equal(save.disabled, false);
 });
 
 test('saving prompts carries the saved runtime values, not a locked runtime draft', async t => {
@@ -374,9 +396,11 @@ test('saving prompts carries the saved runtime values, not a locked runtime draf
   toggle.onclick();
   steps.value = ''; steps.oninput(); // The unsaved Runtime draft is invalid on purpose.
   f.view.selectTab('prompts');
-  assert.equal(node('settings-save').disabled, false);
+  assert.equal(node('settings-save').disabled, true, 'a locked runtime draft alone cannot be submitted');
   node('settings-prompt-global-mode').value = 'empty'; node('settings-prompt-global-mode').onchange();
+  assert.equal(node('settings-save').disabled, false);
   await f.view.save();
+  assert.equal(node('settings-save').disabled, true, 'the retained runtime draft is still locked');
   assert.equal(f.calls[1].method, 'harness.settings.save');
   assert.equal(f.calls[1].params.expected_revision, 7);
   assert.equal(f.calls[1].params.settings.runtime.max_steps, 32);
@@ -705,7 +729,18 @@ test('prompts and tools tabs cannot bypass the runtime lock via whole-file harne
   for (const tab of ['prompts', 'tools']) {
     f.view.selectTab(tab);
     await settle();
-    assert.equal(f.node('settings-save').disabled, false, tab + ' save remains allowed');
+    const save = f.node('settings-save');
+    assert.equal(save.disabled, true, tab + ' has no changes yet');
+    const input = f.node(tab === 'prompts' ? 'settings-prompt-global-mode' : 'settings-tools-timeout-ms');
+    const initial = input.value, change = tab === 'prompts' ? input.onchange : input.oninput;
+    input.value = tab === 'prompts' ? 'custom' : '30001'; change();
+    if (tab === 'prompts') {
+      const prompt = f.node('settings-prompt-global');
+      prompt.value = 'Local draft'; prompt.oninput();
+    }
+    assert.equal(save.disabled, false, tab + ' saves actual edits');
+    input.value = initial; change();
+    assert.equal(save.disabled, true, tab + ' is clean after reverting');
     assert.equal(f.node('settings-reset').disabled, true, tab + ' reset must require runtime unlock');
     assert.equal(
       f.node('settings-reset').title,
@@ -867,9 +902,15 @@ test('multi-RPC domains never split host reads from scoped writes', async t => {
   f.node('settings-prompt-global-mode').onchange();
   await f.view.save();
   await f.view.selectTab('ingress');
-  f.node('settings-ingress-name').value = 'scoped-ingress';
-  f.node('settings-ingress-name').oninput();
+  const save = f.node('settings-save'), name = f.node('settings-ingress-name');
+  assert.equal(save.disabled, true);
+  name.value = 'scoped-ingress'; name.oninput();
+  assert.equal(save.disabled, false);
+  name.value = 'webui'; name.oninput();
+  assert.equal(save.disabled, true);
+  name.value = 'scoped-ingress'; name.oninput();
   await f.view.save();
+  assert.equal(save.disabled, true);
   assert.deepEqual(hostCalls, [], 'partial host capabilities must not intercept reads when worker owns full domain');
   assert.deepEqual(
     f.calls.map(call => call.method),

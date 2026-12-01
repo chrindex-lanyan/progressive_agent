@@ -1014,7 +1014,6 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     node.textContent = parts.join(' · ');
   }
   function renderDirty() { updateDirtyLine(); }
-  function markDirty() { dirty = true; updateDirtyLine(); }
   function updateDirtyLine() {
     const unsaved = {global: globalSettings.hasDirty(), provider: !!(loaded && dirty), ingress: ingress?.isDirty() ?? false};
     for (const tab of ['runtime','prompts','tools']) unsaved[tab] = harness?.isDirty() ?? false;
@@ -1061,13 +1060,17 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       if (useProvider) {
         enabled = busy === null;
         if (operation !== 'get') enabled = enabled && loaded && !!draft && !providerRefreshRequired;
+        // The warned recovery writes can change persisted state even with an unchanged catalog.
+        if (operation === 'save') enabled = enabled && (dirty || providerWarnings.includes('provider_settings_file_invalid')
+          || providerWarnings.includes('provider_key_cleanup_pending'));
       } else if (useIngress && ingress) {
         enabled = ingressOperationSupported(state, operation) && !ingress.isBusy();
-        if (operation === 'save') enabled = enabled && ingress.isLoaded() && !!ingress.draft();
+        if (operation === 'save') enabled = enabled && ingress.isLoaded() && !!ingress.draft()
+          && (ingress.isDirty() || !!ingress.response()?.expected_revision?.rejected);
         if (operation === 'reset') enabled = enabled && ingress.isLoaded();
       } else if (useHarness && harness) {
         enabled = !harness.isBusy();
-        if (operation === 'save') enabled = enabled && canWriteHarnessTab() && harness.isLoaded() && !!harness.draft();
+        if (operation === 'save') enabled = enabled && canWriteHarnessTab() && harness.isLoaded() && harness.hasChangesToSave();
         if (operation === 'reset') enabled = enabled && canResetHarnessTab() && harness.isLoaded();
       }
       node.disabled = !enabled;
@@ -1497,22 +1500,21 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       return false;
     }
     collapsedProviders.delete(provider.key);
-    markDirty();
+    recomputeDirty();
     closeDiscovery({silent: true});
-    renderProviders(); renderDefaults(); syncButtons();
+    renderProviders(); renderDefaults();
     status('settings-status', '已把 ' + added + ' 个候选模型加入本地草稿（未保存，未改变默认选择或 revision）。'
       + (skipped ? '已跳过 ' + skipped + ' 个重复项。' : '') + ' 请检查后点击“保存服务商”。', 'is-ok');
     return true;
   }
-  function signature() {
-    try { return JSON.stringify(toEditableCatalog(draft)); } catch { return null; }
-  }
+  // Compare form values without parsing or collapsing invalid edits into a save payload.
+  function signature() { return JSON.stringify(draft); }
   function setBaseline() { baseline = signature(); }
   function recomputeDirty() {
     if (!draft) { dirty = false; }
     else if (baseline === null) dirty = true;
     else dirty = signature() !== baseline || pendingKeys.size > 0 || clearCredentialKeys.size > 0;
-    updateDirtyLine();
+    renderDirty(); syncButtons();
   }
   function forgetSecrets() {
     pendingKeys.clear(); clearCredentialKeys.clear();
@@ -1647,7 +1649,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     }
     provider.web_search_policy = checked ? {mode: 'allow', binding_sha256: review.binding_sha256} : null;
     syncSearchPolicyControl(provider);
-    markDirty();
+    recomputeDirty();
   }
   function updateProviderField(providerKey, field, value) {
     if (busy) return;
@@ -1681,7 +1683,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       const summary = $('settings-provider-' + provider.key + '-credential-summary');
       if (summary) summary.textContent = credentialSummary(provider);
     }
-    markDirty();
+    recomputeDirty();
     if (field === 'name') renderDefaults();
     if (field === 'profile' || field === 'web_search') renderProviders();
   }
@@ -1719,7 +1721,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       model[field] = String(value ?? '');
       if (field === 'label') renderDefaults();
     }
-    markDirty();
+    recomputeDirty();
   }
   function providerNode(provider) {
     const card = el(doc, 'section', 'settings-provider');
@@ -1807,7 +1809,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         else pendingKeys.delete(provider.key);
         const note = $('settings-provider-' + provider.key + '-credential-summary');
         if (note) note.textContent = credentialSummary(provider);
-        markDirty();
+        recomputeDirty();
       },
       {type: 'password', placeholder: '直接粘贴 API 密钥（服务端私有文件 0600，不回显）',
        hint: credentialsAvailable()
@@ -1958,7 +1960,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       update:value=>{
         model.thinking=value.enabled; model.thinking_levels=value.levels.join(', ');
         model.thinking_level_mapText=formatJson(value.map); model.default_thinking_level=value.defaultLevel;
-        markDirty();
+        recomputeDirty();
       },
     }));
     const advanced = el(doc, 'details', 'settings-advanced');
@@ -2028,14 +2030,14 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     clearCredentialKeys.delete(providerKey);
     collapsedProviders.delete(providerKey);
     if (draft.default?.provider_id === removed.id) draft.default = meta?.defaultBefore ?? null;
-    recomputeDirty(); renderProviders(); renderDefaults(); syncButtons();
+    recomputeDirty(); renderProviders(); renderDefaults();
     status('settings-status', '已取消新增；未写入服务端。', 'is-ok');
   }
   function clearProviderCredentials(providerKey) {
     if (busy || !credentialsAvailable()) return;
     pendingKeys.delete(providerKey);
     clearCredentialKeys.add(providerKey);
-    markDirty();
+    recomputeDirty();
     renderProviders();
     status('settings-status', '保存时将清除该服务商已保存的密钥；不会删除外部文件。', 'is-ok');
   }
@@ -2083,7 +2085,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     for (const model of provider.models) collapsedModels.delete(model.key);
     draft.providers.push(provider);
     if (!draft.default) draft.default = {provider_id: provider.id, model_id: provider.models[0].id};
-    markDirty(); renderProviders(); renderDefaults(); syncButtons();
+    recomputeDirty(); renderProviders(); renderDefaults();
     const input = $('settings-provider-' + provider.key + '-id');
     input?.focus?.(); input?.select?.();
   }
@@ -2099,7 +2101,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const model = emptyModelDraft(providerDefaults.model, modelId, nextKey('m'));
     provider.models.push(model);
     collapsedModels.delete(model.key);
-    markDirty(); renderProviders(); renderDefaults(); syncButtons();
+    recomputeDirty(); renderProviders(); renderDefaults();
     const input = $('settings-model-' + model.key + '-id');
     input?.focus?.(); input?.select?.();
   }
@@ -2111,7 +2113,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const [removed] = draft.providers.splice(index, 1);
     newProviderKeys.delete(providerKey); pendingKeys.delete(providerKey); clearCredentialKeys.delete(providerKey); collapsedProviders.delete(providerKey);
     if (draft.default?.provider_id === removed.id) draft.default = null;
-    markDirty(); renderProviders(); renderDefaults(); syncButtons();
+    recomputeDirty(); renderProviders(); renderDefaults();
   }
   function deleteModel(providerKey, modelKey) {
     if (busy || !draft) return;
@@ -2120,7 +2122,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (!provider || index < 0) return;
     const [removed] = provider.models.splice(index, 1);
     if (draft.default?.provider_id === provider.id && draft.default?.model_id === removed.id) draft.default = null;
-    markDirty(); renderProviders(); renderDefaults(); syncButtons();
+    recomputeDirty(); renderProviders(); renderDefaults();
   }
   function defaultProviderChanged() {
     if (busy || !draft) return;
@@ -2131,14 +2133,14 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       const model = provider?.models.find(item => item.enabled) ?? provider?.models[0];
       draft.default = provider && model ? {provider_id: providerId, model_id: model.id} : null;
     }
-    markDirty(); renderDefaults();
+    recomputeDirty(); renderDefaults();
   }
   function defaultModelChanged() {
     if (busy || !draft) return;
     const providerId = $('settings-default-provider')?.value ?? '';
     const modelId = $('settings-default-model')?.value ?? '';
     draft.default = providerId && modelId ? {provider_id: providerId, model_id: modelId} : null;
-    markDirty();
+    recomputeDirty();
   }
   function editableFrom(result, method) {
     if (!plain(result)) throw new Error(method + ' 响应必须是 JSON 对象');

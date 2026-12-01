@@ -10,8 +10,8 @@
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（3 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（7 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（15 项）** | **11** |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（6 项） | 3 |
+| **合计** | **0** | **0** | **6** | **5 组（14 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -73,8 +73,8 @@
 - **位置**：[src/storage/kb.rs:5619,5853-5892](../src/storage/kb.rs#L5853-L5892)、[src/storage/kb_quota.rs:301-314](../src/storage/kb_quota.rs#L301-L314)
 - **修复方案（`S`–`M`）**：`RELEASE merge_unit` 前校验配额，超额回滚 savepoint 并落库 `partial`（或随 `S-2` 退役合并引擎与配额表）。
 
-#### `[P3] DEF-UI-07` 残余清理项（7 项）
-- **`Quick Fix`**（全部 7 项）：[settings.mjs:1017-1028](../plugins/webui/static/views/settings.mjs#L1017-L1028) 未改草稿禁保存；[kb.mjs:510,3900,4555](../plugins/webui/static/views/kb.mjs#L510) 格式化百分比与 score；[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[actions.mjs:361-370](../plugins/webui/static/actions.mjs#L361-L370) 对账落库后清除旧超时横幅；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
+#### `[P3] DEF-UI-07` 残余清理项（6 项）
+- **`Quick Fix`**（全部 6 项）：[kb.mjs:510,3900,4555](../plugins/webui/static/views/kb.mjs#L510) 格式化百分比与 score；[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[actions.mjs:361-370](../plugins/webui/static/actions.mjs#L361-L370) 对账落库后清除旧超时横幅；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
 
 ---
 
@@ -241,6 +241,13 @@
 
 - **`DEF-UI-07`（P3，同源窗口边界）**：单工作区和 Workbench 的[共用响应中间件](../plugins/webui/src/transport.rs#L733-L758)设置 `Cross-Origin-Opener-Policy: same-origin`，切断跨源 opener 关系。CSP、同源 Token 登录及页内预览不变，[外链](../plugins/webui/static/renderers/safe.mjs#L120)仍使用 `noopener noreferrer`。
   - [单工作区 HTTP 回归](../plugins/webui/tests/http.rs#L262-L273)和 [Workbench 回归](../plugins/webui/tests/workbench_host.rs#L368-L412)覆盖页面响应头和各自登录路径。隔离 Firefox 从另一回环来源打开单工作区 WebUI，确认 opener 被断开、仍能登录且刷新不丢会话。
+
+### Wave 2：WebUI 设置
+
+<a id="def-ui-07-clean-settings"></a>
+
+- **`DEF-UI-07`（P3，未改草稿禁保存）**：[设置中心](../plugins/webui/static/views/settings.mjs#L1056-L1074)按可提交改动启停保存。改回已读值、保存并回读后重新禁用；锁定的运行参数草稿不会让其他无修改的 Harness 页签可保存。凭据变更、明确的持久设置修复、重新读取和恢复启动配置仍可操作，RPC 不变。
+  - [设置中心回归](../plugins/webui/tests/frontend/settings-center.test.mjs#L128-L158)和[隔离 Firefox 旅程](../scripts/browser_smoke_settings_loading.py#L26-L79)验证真实编辑、撤回及仅一次实际保存；重新读取显示已持久化的值。
 
 ### Wave 2：WebUI 实时连接
 

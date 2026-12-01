@@ -273,12 +273,13 @@ class BrowserSmokeFixtureTests(unittest.TestCase):
 class BrowserSmokeWebuiSourceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        self.team_overview_source = (ROOT / "scripts" / "browser_smoke_team_overview.py").read_text(encoding="utf-8")
 
     def test_team_capability_booleans_are_injected_not_raw_python(self) -> None:
-        self.assertIn("team_tools_capability = 'team.member.tools' in caps_now", self.source)
-        self.assertIn('caps.tools===""" + json.dumps(team_tools_capability)', self.source)
-        self.assertIn("const completionAdvertised=\"\"\" + json.dumps('team.completion.wake' in caps_now)", self.source)
-        self.assertNotIn("caps.tools==='team.member.tools' in caps_now", self.source)
+        self.assertIn("team_tools_capability = 'team.member.tools' in caps_now", self.team_overview_source)
+        self.assertIn('caps.tools===""" + json.dumps(team_tools_capability)', self.team_overview_source)
+        self.assertIn("const completionAdvertised=\"\"\" + json.dumps('team.completion.wake' in caps_now)", self.team_overview_source)
+        self.assertNotIn("caps.tools==='team.member.tools' in caps_now", self.source + self.team_overview_source)
 
     def test_effect_none_assertion_is_static_visible(self) -> None:
         source = (ROOT / "scripts" / "browser_smoke.py").read_text(encoding="utf-8")
@@ -423,10 +424,10 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "'autonomous_member_producer': False",
         ]:
             self.assertIn(needle, source)
-        self.assertNotIn("member.autonomous", source)
-        self.assertNotIn("#settings-team-messages img,script", source)
-        self.assertNotIn("#transcript-list img,script", source)
-        self.assertNotIn("#queue-list img,script", source)
+        self.assertNotIn("member.autonomous", source + self.team_overview_source)
+        self.assertNotIn("#settings-team-messages img,script", source + self.team_overview_source)
+        self.assertNotIn("#transcript-list img,script", source + self.team_overview_source)
+        self.assertNotIn("#queue-list img,script", source + self.team_overview_source)
         wake = source[source.index("# Direct member->leader message wake v1."):]
         self.assertNotIn("time.sleep", wake)
         self.assertNotIn("team.message.notify", wake)
@@ -454,7 +455,7 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             self.source,
         )
         harness_source = (ROOT / "scripts" / "browser_smoke_harness_settings.py").read_text(encoding="utf-8")
-        self.assertNotIn("ui.click('#settings-tab-team')", self.source + harness_source)
+        self.assertNotIn("ui.click('#settings-tab-team')", self.source + self.team_overview_source + harness_source)
         self.assertIn("settings contains no team tab or team panel", harness_source)
 
 
@@ -621,6 +622,7 @@ class BrowserCompletionFixtureTests(unittest.TestCase):
 class BrowserCompletionSourceTests(unittest.TestCase):
     def test_completion_browser_contract_is_explicit(self) -> None:
         source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        overview_source = (ROOT / "scripts" / "browser_smoke_team_overview.py").read_text(encoding="utf-8")
         for needle in [
             "auto success leader completion notice provider request",
             "auto failure leader completion notice provider request",
@@ -629,13 +631,13 @@ class BrowserCompletionSourceTests(unittest.TestCase):
             "row.notice_input_id===row.id",
             "expected_requests = 16 if os.environ.get('PA_SMOKE_DEEP') == '1' else 14",
             "仅证明通知已保存并排队",
-            'caps.completion_wake===completionAdvertised',
             "main report does not bind both completion IDs, notice inputs and request stages",
             "'completion_id': auto_success_completion_row['id']",
             "'notice_input_id': persisted_failure_after_row.get('notice_input_id')",
         ]:
             self.assertIn(needle, source)
-        self.assertNotIn("'team.completion.wake' not in \"\"\" + json.dumps(caps_now)", source)
+        self.assertIn('caps.completion_wake===completionAdvertised', overview_source)
+        self.assertNotIn("'team.completion.wake' not in \"\"\" + json.dumps(caps_now)", source + overview_source)
 
 
 if __name__ == "__main__":

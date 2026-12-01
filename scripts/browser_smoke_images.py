@@ -197,7 +197,7 @@ def exercise_uploads(ui, owned, downloads, output, report, observe, fixture, ori
     fixture_rpc(ui, prefix + 'begin', {**binding, **refs['cancelled']})
     fixture_rpc(ui, prefix + 'chunk', {**binding, 'offset': 0,
                                       'data_base64': base64.b64encode(interrupted[:49152]).decode()})
-    ui.driver.navigate(ui.js('return location.href;'))
+    ui.driver.refresh()
     observe(ui)
     observe_uploads(ui)
     ui.check('reload reuses selected session with no automatic upload listing', """(() => {

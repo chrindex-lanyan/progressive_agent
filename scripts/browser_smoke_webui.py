@@ -3893,21 +3893,35 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             && !panel.querySelector('#settings-team-message-sender,#settings-team-message-content,#settings-team-message-send')
             && !rpc.some(c=>['team.message.send','team.member.invoke'].includes(c.method));
         })()""")
-        ui.js("document.querySelector('#settings-team-tasks-details').open=true;return true;")
-        ui.type('#settings-team-task-subject', 'Smoke team task')
-        ui.type('#settings-team-task-description', 'Smoke durable queue task; no automatic claim.')
-        ui.click('#settings-team-task-save')
-        base.wait_for('team task listed', lambda: ui.js(
-            "return document.querySelector('#settings-team-tasks').textContent.includes('Smoke team task');"))
-        ui.check('team task saves to the internal queue without starting work', """(() => {
-          const save=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.task.save'&&x.result);
-          return !!save && save.params.task.subject==='Smoke team task'
-            && !Object.hasOwn(save.params.task,'status') && !Object.hasOwn(save.params.task,'priority')
-            && !Object.hasOwn(save.params.task,'assignment_mode')
-            && !Object.hasOwn(save.params.task,'clear_owner') && !Object.hasOwn(save.params.task,'clear_blocked_by')
-            && document.querySelector('#settings-team-tasks').textContent.includes('team task')
-            && !window.smokeObservations.rpc.some(x=>x.method==='team.member.invoke');
+        # Omit dispatch/owner fields so the real Core applies its manual queue defaults.
+        report['stage'] = 'seed a basic Team queue task in the isolated Core fixture'
+        queue_task_spec = {'subject': 'Smoke team task', 'description': 'Smoke durable queue task; no automatic claim.'}
+        queued_task = api.rpc('team.task.save', {**scope, 'task': queue_task_spec})
+        expected_queue_task = dict(queue_task_spec, status='pending', assignment_mode='manual', priority=0, owner_member_id=None)
+        base.require(all(queued_task[k] == v for k, v in expected_queue_task.items()),
+                     'Team queue save did not return the manual pending defaults')
+        ui.navigate_panel('#settings-team-tasks')
+        ui.click('#settings-team-refresh')
+        ui.check('fixture task stays pending and manual in the read-only Team queue', """(() => {
+          const expected=""" + json.dumps(dict(expected_queue_task, id=queued_task['id'],
+                                           team_id=queued_task['team_id'], revision=queued_task['revision'])) + """;
+          const session=""" + json.dumps(scope['session_id']) + """;
+          const rpc=window.smokeObservations.rpc;
+          const get=rpc.findLast(c=>c.method==='team.get'&&c.result);
+          const team=get?.result;
+          const task=Array.isArray(team?.tasks) && team.tasks.find(t=>t.id===expected.id);
+          const list=document.querySelector('#settings-team-tasks'), panel=list?.closest('details');
+          const row=[...(list?.querySelectorAll(':scope > [data-task-id]')||[])].find(r=>r.dataset.taskId===expected.id);
+          return get?.params?.session_id===session && team?.session_id===session && team.team?.id===expected.team_id
+            && Object.entries(expected).every(([k,v])=>task?.[k]===v)
+            && panel?.open===true && !panel.hidden && row?.getClientRects().length>0
+            && row.querySelector('strong')?.textContent===task.subject
+            && row.querySelector('.settings-team-task-description')?.textContent===task.description
+            && row.querySelector('.settings-team-task-head > .badge')?.textContent==='待处理'
+            && !panel.querySelector('#settings-team-task-subject,#settings-team-task-description,#settings-team-task-save,#settings-team-claim-next')
+            && !rpc.some(c=>['team.task.save','team.task.claim_next','team.member.invoke'].includes(c.method));
         })()""")
+        base.require(fixture.count == expected_requests, 'basic Team queue task unexpectedly called the model provider')
         if 'team.completion.list' in caps_now:
             team_model_before = fixture.count
             ui.type('#settings-team-task-subject', 'Smoke auto blocked task')

@@ -10,8 +10,8 @@
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（3 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（5 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（13 项）** | **11** |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（4 项） | 3 |
+| **合计** | **0** | **0** | **6** | **5 组（12 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -73,8 +73,8 @@
 - **位置**：[src/storage/kb.rs:5619,5853-5892](../src/storage/kb.rs#L5853-L5892)、[src/storage/kb_quota.rs:301-314](../src/storage/kb_quota.rs#L301-L314)
 - **修复方案（`S`–`M`）**：`RELEASE merge_unit` 前校验配额，超额回滚 savepoint 并落库 `partial`（或随 `S-2` 退役合并引擎与配额表）。
 
-#### `[P3] DEF-UI-07` 残余清理项（5 项）
-- **`Quick Fix`**（4 项）：[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
+#### `[P3] DEF-UI-07` 残余清理项（4 项）
+- **`Quick Fix`**（3 项）：[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
 - **待 `S-2` 取舍**（1 项）：[容量摘要](../plugins/webui/static/views/kb.mjs#L494-L504)与[合并预览](../plugins/webui/static/views/kb.mjs#L3886-L3896)的百分比依赖字节配额。若按[S-2 瘦身范围](tier3-slimming-plan.md)退役，随对应 PR 验收，不另改显示；明确保留时再统一格式。
 
 ---
@@ -150,7 +150,7 @@
 - **`DEF-KB-07`（P2，`KB-008`）**：三个归档与审核行为已验证，见[接口契约](implementation/m1-contract.md#归档合并与导出)。
   - [历史查询回归](../tests/unit/kb_revision_query.rs#L99)确认归档遵守 `revision_retention`，重复归档不再产生修订。
   - 条目归档与提案创建[共用待审判定](../src/storage/kb.rs#L2999-L3012)；[双作用域回归](../tests/unit/kb.rs#L8813)确认有未归档待审提案时返回 `kb_proposal_pending`，条目、提案、审计不变，处理后可归档。
-  - [提案审批](../src/storage/kb.rs#L4196-L4204)区分遗留已归档与缺失目标。[临时库](../tests/unit/kb.rs#L8929)确认前者返回 `kb_item_archived` 且不写入，仍可拒绝；后者和[已批准回放](../tests/unit/kb.rs#L8903-L8908)维持原行为。[WebUI 回归](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L750)确认中文提示、拒绝可用且不自动重试。
+  - [提案审批](../src/storage/kb.rs#L4196-L4204)区分遗留已归档与缺失目标。[临时库](../tests/unit/kb.rs#L8929)确认前者返回 `kb_item_archived` 且不写入，仍可拒绝；后者和[已批准回放](../tests/unit/kb.rs#L8903-L8908)维持原行为。[WebUI 回归](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L688)确认中文提示、拒绝可用且不自动重试。
 - **`DEF-KB-08`（P2，`KB-010/011`）**：[条目](../src/storage/kb.rs#L11991-L12033)和[变更提案](../src/storage/kb.rs#L12191-L12231)快照透传已有 `archived` 布尔值，保留独立的 `status` 和原有导出范围。[Core 下载回归](../tests/kb_export.rs#L753)确认同一条目和提案归档前为 `false`、归档后仍在 ZIP 中且为 `true`；[导出契约](implementation/m1-contract.md#kb-export)已明确此字段。
 
 <a id="def-ui-07-retired-kb-help-names"></a>
@@ -233,12 +233,12 @@
 <a id="def-ui-01"></a>
 
 - **`DEF-UI-01` 反代来源子项（P2）**：单工作区和 Workbench [共用限速来源解析](../plugins/webui/src/transport.rs#L671-L703)。默认按实际 TCP 对端；显式信任代理后，按可信代理链确认的客户端分别计数，成功只清除本来源记录。依赖与边界见[反代部署说明](design/api-transports-20261031.md#webui-trusted-proxies)。
-  - [单工作区 HTTP 回归](../plugins/webui/tests/http.rs#L530-L580)与 [Workbench 回归](../plugins/webui/tests/workbench_host.rs#L910-L957)确认同代理下另一来源能登录、原来源仍返回 429；Workbench 关闭信任时仍按 TCP 对端共享限速。[来源解析回归](../plugins/webui/tests/unit/mod.rs#L61-L98)确认未知对端、冲突或无效转发头不能改变限速键。
+  - [单工作区 HTTP 回归](../plugins/webui/tests/http.rs#L531-L581)与 [Workbench 回归](../plugins/webui/tests/workbench_host.rs#L910-L957)确认同代理下另一来源能登录、原来源仍返回 429；Workbench 关闭信任时仍按 TCP 对端共享限速。[来源解析回归](../plugins/webui/tests/unit/mod.rs#L61-L98)确认未知对端、冲突或无效转发头不能改变限速键。
 
 <a id="def-ui-01-capacity"></a>
 
 - **`DEF-UI-01` 满表保护子项（P2）**：两个登录入口的[共用限速器](../plugins/webui/src/login_limiter.rs#L54-L83)先清除过期项，满表只替换未锁定的最早记录。全部锁定时，新来源在 Token 校验前收到原有的 429，`Retry-After` 按最早到期窗口计算。窗口、并发预留和成功清零不变，见[登录契约](design/api-transports-20261031.md#implementation-differences)。
-  - [容量回归](../plugins/webui/tests/unit/mod.rs#L241-L275)覆盖在混合状态下保留旧锁、全锁定时拒绝新来源和窗口到期后恢复；[HTTP 回归](../plugins/webui/tests/http.rs#L544-L557)确认原有 429 与重试提示不回显 Token。
+  - [容量回归](../plugins/webui/tests/unit/mod.rs#L241-L275)覆盖在混合状态下保留旧锁、全锁定时拒绝新来源和窗口到期后恢复；[HTTP 回归](../plugins/webui/tests/http.rs#L545-L558)确认原有 429 与重试提示不回显 Token。
 
 ### Wave 2：WebUI 窗口边界
 
@@ -252,7 +252,12 @@
 <a id="def-ui-07-clean-settings"></a>
 
 - **`DEF-UI-07`（P3，未改草稿禁保存）**：[设置中心](../plugins/webui/static/views/settings.mjs#L1056-L1074)按可提交改动启停保存。改回已读值、保存并回读后重新禁用；锁定的运行参数草稿不会让其他无修改的 Harness 页签可保存。凭据变更、明确的持久设置修复、重新读取和恢复启动配置仍可操作，RPC 不变。
-  - [设置中心回归](../plugins/webui/tests/frontend/settings-center.test.mjs#L128-L158)和[隔离 Firefox 旅程](../scripts/browser_smoke_settings_loading.py#L26-L79)验证真实编辑、撤回及仅一次实际保存；重新读取显示已持久化的值。
+  - [设置中心回归](../plugins/webui/tests/frontend/settings-center.test.mjs#L127-L157)和[隔离 Firefox 旅程](../scripts/browser_smoke_settings_loading.py#L26-L79)验证真实编辑、撤回及仅一次实际保存；重新读取显示已持久化的值。
+
+<a id="def-ui-07-unused-workspace-asset"></a>
+
+- **`DEF-UI-07`（P3，无消费者的旧工作区设置模块）**：从 WebUI 移除未被引用的旧目录编辑器及其嵌入；[HTTP 回归](../plugins/webui/tests/http.rs#L382-L400)确认旧静态网址返回 `404`。嵌入净减 10,159 字节，启动依赖不变；隔离 Firefox 仍可读到当前工作区目录并刷新管理状态，不请求旧模块。
+  - 保留[旧独立 Core 配置 RPC](design/requirements-reference.md#api-workspace)；[临时 Core 回归](../tests/m2_harness_settings.rs#L1166)仍验证保存和恢复只在重启后生效。[设置中心回归](../plugins/webui/tests/frontend/settings-center.test.mjs#L643-L651)仍确认仅声明旧能力时不会露出可写设置。
 
 ### Wave 2：WebUI 实时连接
 

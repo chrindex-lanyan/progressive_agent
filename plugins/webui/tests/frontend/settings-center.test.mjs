@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createState,HARNESS_CAPABILITIES,harnessSupported,INGRESS_CAPABILITIES,ingressSupported,ingressOperationSupported} from '../../static/state.mjs';
 import {createSettingsView, settingsSupported, SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
-import {WORKSPACE_CAPABILITIES} from '../../static/views/workspace-settings.mjs';
 import {KB_CAPABILITIES,KB_REVIEW_READ,KB_REVIEW_WRITE} from '../../static/views/kb.mjs';
 import {Node, descendants} from './fake-dom.mjs';
 
@@ -642,7 +641,7 @@ test('production settings tab switch reloads the KB queue after session change a
 });
 
 test('legacy workspace directory capability alone exposes no writable settings', t => {
-  const f=fixture(t,WORKSPACE_CAPABILITIES);
+  const f=fixture(t,['workspace.settings.get','workspace.settings.save','workspace.settings.reset']);
   f.view.sync();
   assert.equal(f.node('settings-btn').hidden,true);
   f.view.open();

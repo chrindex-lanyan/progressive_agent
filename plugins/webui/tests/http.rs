@@ -384,13 +384,14 @@ async fn embedded_assets_headers_and_auth_recovery_work_in_a_foreign_directory()
         "/static/state.sqlite",
         "/static/%2e%2e/state.sqlite",
         "/static/missing.mjs",
+        "/static/views/workspace-settings.mjs",
     ] {
         let response = client
             .get(format!("{endpoint}{path}"))
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 404);
+        assert_eq!(response.status(), 404, "{path}");
         assert_eq!(
             response.headers()["cache-control"],
             "no-store",

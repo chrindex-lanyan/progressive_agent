@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Node,descendants} from './fake-dom.mjs';
 import {createState,TEAM_CAPABILITIES,teamSupported,pluginStatusSupported} from '../../static/state.mjs';
-import {createWorkspaceView,workspaceSupported,WORKSPACE_CAPABILITIES,validateWorkspaceDir} from '../../static/views/workspace-settings.mjs';
 import {createTeamView} from '../../static/views/team.mjs';
 import {createKbView,kbSupported,KB_CAPABILITIES,KB_REVIEW_READ,KB_REVIEW_WRITE,KB_MERGE,KB_MERGE_APPLY} from '../../static/views/kb.mjs';
 import {readFileSync} from 'node:fs';
@@ -69,67 +68,6 @@ test('active settings tab scrolls inside the strip without moving the page', () 
   const left = {hidden:false, getBoundingClientRect:() => ({left:-20, right:80, width:100})};
   assert.equal(scrollTabIntoStrip(strip, left), true);
   assert.equal(strip.scrollLeft, 80);
-});
-
-test('workspace settings are RPC-only, restart-only and CAS guarded', async t => {
-  const f = fixture(t, WORKSPACE_CAPABILITIES, (method, params) => {
-    if (method === 'workspace.settings.get') return {effective:{workspace_dir:'/srv/base'}, current:{workspace_dir:'/srv/base'},
-      source:'config', revision:0, restart_required:true, warnings:[], limits:{max_path_bytes:8192}, apply:{workspace:'restart_required'}};
-    if (method === 'workspace.settings.save') return {effective:{workspace_dir:params.workspace_dir}, current:{workspace_dir:'/srv/base'},
-      source:'settings', revision:1, restart_required:true, warnings:[], limits:{max_path_bytes:8192}, apply:{workspace:'restart_required'}};
-    if (method === 'workspace.settings.reset') return {effective:{workspace_dir:'/srv/base'}, current:{workspace_dir:'/srv/base'},
-      source:'config', revision:0, restart_required:true, warnings:[], limits:{max_path_bytes:8192}, apply:{workspace:'restart_required'}};
-    throw new Error('unexpected ' + method);
-  });
-  assert.equal(workspaceSupported(f.state), true);
-  const view = createWorkspaceView(f.state, {rpc:f.rpc, onStatus:(_text, _kind) => {}});
-  await view.load();
-  assert.equal(f.node('settings-workspace-effective').textContent, '/srv/base');
-  assert.equal(f.node('settings-workspace-current').textContent, '/srv/base');
-  f.node('settings-workspace-dir').value = '/srv/next';
-  f.node('settings-workspace-dir').oninput();
-  assert.equal(view.hasDirty(), true);
-  await view.save();
-  const save = f.calls.find(call => call.method === 'workspace.settings.save');
-  assert.deepEqual(save.params, {workspace_dir:'/srv/next', expected_revision:0});
-  assert.equal(f.node('settings-workspace-current').textContent, '/srv/base');
-  assert.equal(f.node('settings-workspace-effective').textContent, '/srv/next');
-  assert.match(f.node('settings-workspace-pending').textContent, /重启/);
-  await view.reset();
-  assert.equal(f.calls.filter(call => call.method === 'workspace.settings.reset')[0].params.expected_revision, 1);
-  assert.equal(f.node('settings-workspace-effective').textContent, '/srv/base');
-  assert.deepEqual(validateWorkspaceDir('relative/path'), ['工作区目录必须是 Core 主机上的绝对路径']);
-  assert.deepEqual(validateWorkspaceDir('/srv/ok'), []);
-});
-
-test('workspace configuration conflicts are not mislabeled as another-window revision writes', async t => {
-  let mode = 'configuration';
-  const statuses = [];
-  const f = fixture(t, WORKSPACE_CAPABILITIES, (method, params) => {
-    if (method === 'workspace.settings.get') return {effective:{workspace_dir:'/srv/base'}, current:{workspace_dir:'/srv/base'},
-      source:'config', revision:3, restart_required:true, warnings:[], limits:{max_path_bytes:8192}, apply:{workspace:'restart_required'}};
-    if (method === 'workspace.settings.save') {
-      const error = new Error(mode === 'configuration' ? 'workspace rejected by policy' : 'workspace revision changed');
-      error.code = -32020;
-      error.data = {code: mode === 'configuration' ? 'workspace_unavailable' : 'workspace_settings_revision_mismatch'};
-      throw error;
-    }
-    throw new Error('unexpected ' + method);
-  });
-  const view = createWorkspaceView(f.state, {rpc:f.rpc, onStatus:(text, kind) => {
-    statuses.push({text, kind}); f.node('settings-workspace-status').textContent = text;
-  }});
-  await view.load();
-  f.node('settings-workspace-dir').value = '/srv/next';
-  f.node('settings-workspace-dir').oninput();
-  assert.equal(await view.save(), false);
-  assert.match(f.node('settings-workspace-status').textContent, /workspace rejected by policy/);
-  assert.doesNotMatch(f.node('settings-workspace-status').textContent, /其他窗口/);
-  assert.equal(view.hasDirty(), true);
-  mode = 'revision';
-  assert.equal(await view.save(), false);
-  assert.match(f.node('settings-workspace-status').textContent, /其他窗口/);
-  assert.equal(f.node('settings-workspace-dir').value, '/srv/next');
 });
 
 test('plugin status renders read-only snapshots and never synthesizes lifecycle controls', async t => {

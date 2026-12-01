@@ -154,9 +154,17 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-team-blackboard-journey"></a>
 
-**默认 Team 共享黑板（已拆出）**：[独立片段](../scripts/browser_smoke_team_blackboard.py#L8-L85)原样承载隔离夹具的持锁写入、原生只读刷新／历史查询、前后对账和释放锁，主入口净减 75 行。[调用点](../scripts/browser_smoke_webui.py#L3374-L3376)仍在个人计划之后、空闲成员停止之前。保留未公告历史能力时的原分支；不改变产品、协议或 [DEF-RT-15／DEF-RT-18 的既有状态](defects.md#23-runtimeprovider-协议上下文压缩与团队def-rt)。早期的只读修复与能力缺失实测见[原验收](#browser-smoke-team-blackboard-read)。
+**默认 Team 共享黑板（已拆出）**：[独立片段](../scripts/browser_smoke_team_blackboard.py#L8-L94)在拆分时原样承载隔离夹具的持锁写入、原生只读刷新／历史查询、前后对账和释放锁，主入口净减 75 行。[调用点](../scripts/browser_smoke_webui.py#L3388-L3395)仍在个人计划之后、空闲成员停止之前。保留未公告历史能力时的原分支；不改变产品、协议或 [DEF-RT-15／DEF-RT-18 的既有状态](defects.md#23-runtimeprovider-协议上下文压缩与团队def-rt)。早期的只读修复与能力缺失实测见[原验收](#browser-smoke-team-blackboard-read)。
 
 - 同一套 Core/WebUI 的隔离 Firefox 前后各通过 519 项（黑板 3 项）；归一化临时 ID 后，检查顺序、99 张截图的名称、顺序和尺寸一致。浏览器只发同会话的 `team.get`、`team.message.list` 和一次按 key 的 `team.board.history`，同一条目的修订 1 正文和修订 2 相对链接与认证回执一致；无写入、无链接目标请求。查询前后锁、条目、队列和活动不变；隔离客户端释放后，下一次既有读回确认为零锁且条目、队列和活动未变（锁数 1→1→0）。本段无模型／探测增量，全程 16 次合成尝试（一次预期 503）、2 次探测，无页面或清理错误。52 项脚本单测通过；有无历史能力的脚本分支用替身对照，未运行旧 Core 或深测。
+
+<a id="browser-smoke-team-blackboard-passive-reads"></a>
+
+**黑板观察窗口的后台只读同步（已修复）**：三份较早的默认 Firefox 失败记录均在成功的黑板历史请求后采集到同一批[会话后台对账](../plugins/webui/static/events.mjs#L208-L249)读请求。旧断言使用全页 RPC 切片，这些读请求一旦进入窗口便使其失败。[现只读断言](../scripts/browser_smoke_team_blackboard.py#L72-L88)在原 Team 读方法之外，仅额外接纳这 10 个明确只读方法；不按命名前缀或后缀放行，不忽略非 Team 写入或未知方法。`ssh.connections.list` 只列举[本地已配置元数据](../src/core.rs#L2277-L2285)，不建立连接。历史仍须公告能力、按会话及 key 精确核对；原生刷新、资源计时的 `/rpc` 和零相对链接加载、前后快照及锁释放检查均保留。未改产品、夹具、超时或 DEF-RT-15／18 的状态。
+
+- 聚焦回环 Firefox 通过原生黑板三项：观测到 5 条同会话 Team 只读 RPC 与 12 条同期后台读，按 key 的历史只读一次；无相对链接目标请求、模型请求、探测或页面错误。独立读回确认条目、队列、活动不变，锁数 `1→1→0`。同一快照上两版都接受干净读；重放两个较早失败记录中一致的 52 条方法记录（10 种后台只读），只有新版通过。黑板写入、获取锁、`session.submit`、未知 `.get`、未公告的历史调用以及相对链接资源六种反例仍拒绝。重放及负例只替换断言读取的临时遥测，不额外发 RPC 或请求资源。
+
+- 用同一套隔离 Core/WebUI 按原入口运行默认 Firefox，一次通过全部 519 项；与既有通过基线相比，99 张截图的名称、顺序和尺寸一致。黑板仍为第 265–267 项，前后个人计划、空闲停止及后续资料库审批和证据检查均通过；保存修订仍为 438×611。全程 16 次合成尝试（一次预期 503）、2 次探测，无页面或清理错误。52 项脚本单测通过，未运行旧 Core 或深测。
 
 <a id="browser-smoke-team-idle-stop-journey"></a>
 
@@ -242,7 +250,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 - 两次隔离 Firefox 在各自原始流程均通过外部编辑与陈旧审批两条内建检查。规范化临时 ID 和时间后，三次写尝试的顺序、参数与回执一致：创建同一条目的正文待审候选（`base_revision=2`），更新 active（`expected_revision=2`），再原生点击批准（提案 `expected_revision=1`）。三次均为 HTTP 200，最后一次返回 JSON-RPC `kb_proposal_base_mismatch`、`current_revision=3`，无成功结果或重试。每侧 19 次独立认证只读确认 active 及正式历史 `2→3` 只来自显式编辑，失败后标题、正文和历史不变，候选仍待审（base 2／rev 1），前序已批准、已拒绝提案不变。页面提示重新读取并禁用批准，重读入口仍可用；聚焦未做后续清理，无模型请求或探测。采证脚本的附加点击计数和后台只读分类各有误报，保留其失败报告，前后对照使用原始回执和快照。
 
-- 同一套隔离 Core/WebUI 的完整默认 Firefox 与既有基线各通过 519 项，99 张截图的名称、顺序和尺寸一致，保存修订仍为 438×611。第 315–316 项仍位于显式拒绝与第 317 项证据能力门之间；后续原生重读、拒绝清理与证据新增、修改、省略、清空均通过。两次完整尝试停在更早的 Team 黑板检查；最终复验仍运行原判定，且仅在失败时采样的诊断未触发。成功的完整运行仍为 16 次合成尝试（一次预期 503）、2 次探测，无页面或清理错误。52 项脚本单测通过；未运行旧 Core 或深测。
+- 同一套隔离 Core/WebUI 的完整默认 Firefox 与既有基线各通过 519 项，99 张截图的名称、顺序和尺寸一致，保存修订仍为 438×611。第 315–316 项仍位于显式拒绝与第 317 项证据能力门之间；后续原生重读、拒绝清理与证据新增、修改、省略、清空均通过。两次完整尝试停在更早的 [Team 黑板观察检查](#browser-smoke-team-blackboard-passive-reads)；最终复验仍运行原判定，且仅在失败时采样的诊断未触发。成功的完整运行仍为 16 次合成尝试（一次预期 503）、2 次探测，无页面或清理错误。52 项脚本单测通过；未运行旧 Core 或深测。
 
 <a id="browser-smoke-model-binding"></a>
 
@@ -424,7 +432,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-team-blackboard-read"></a>
 
-**Team 共享黑板只读烟测（已修复）**：[默认步骤](../scripts/browser_smoke_team_blackboard.py#L8-L85)只在隔离夹具中持锁准备同一条目的修订 1（正文）和修订 2（合成相对链接），遵循 [Core 的正文／链接互斥合同](../src/storage/team.rs#L3429-L3447)。Firefox 原生打开[现行只读面板](../plugins/webui/static/index.html#L113-L121)并刷新，核对当前会话的条目、修订、锁展示和不可点击的相对链接；[历史按钮](../plugins/webui/static/views/team.mjs#L796-L807)仅在能力存在时用当前会话和 key 查询，页面历史与独立回执完全一致。不改产品界面、协议或锁规则。
+**Team 共享黑板只读烟测（已修复）**：[默认步骤](../scripts/browser_smoke_team_blackboard.py#L8-L94)只在隔离夹具中持锁准备同一条目的修订 1（正文）和修订 2（合成相对链接），遵循 [Core 的正文／链接互斥合同](../src/storage/team.rs#L3429-L3447)。Firefox 原生打开[现行只读面板](../plugins/webui/static/index.html#L113-L121)并刷新，核对当前会话的条目、修订、锁展示和不可点击的相对链接；[历史按钮](../plugins/webui/static/views/team.mjs#L796-L807)仅在能力存在时用当前会话和 key 查询，页面历史与独立回执完全一致。不改产品界面、协议或锁规则。
 - 聚焦回环 Firefox 通过 9 项：展开、刷新和查看历史都是原生点击，浏览器仅发 `team.get`、`team.message.list`、`team.board.history`，相对链接目标零请求。查询前后现有租约、队列、历史、条目和活动不变，隔离客户端随后释放本轮夹具锁；另一会话仍为空，零模型尝试、探测或页面错误。7 个反例均拒绝，含错会话／key、写控件、可点击链接、错误历史、额外写 RPC 和目标资源加载。仅从能力回执移除历史能力的对照也通过 9 项：按钮禁用且不发历史请求。52 项 Python 烟测测试及[既有 Core 黑板租约回归](../tests/team_vertical.rs#L163-L251)通过。
 - 当时原样默认回环 Firefox 通过 266 项并完成黑板检查，随后停在[空闲成员停止的旧确认步骤](#browser-smoke-team-idle-stop)：[现行成员卡](../plugins/webui/static/views/team.mjs#L295-L341)没有旧停止按钮，未发 `team.member.stop`。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
 

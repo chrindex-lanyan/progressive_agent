@@ -69,7 +69,16 @@ def exercise_team_blackboard(ui, report, api, scope, caps_now, fixture, expected
     else:
         ui.check('Team blackboard history is disabled when not advertised',
                  "document.querySelector('#settings-team-board-history').disabled&&document.querySelector('#settings-team-board-history-result').hidden")
-    allowed_reads = ['team.get', 'team.message.list'] + (['team.board.history'] if history_supported else [])
+    # Session reconciliation can interleave with the blackboard clicks.
+    # Keep this list explicit so unexpected RPCs still fail the check.
+    allowed_reads = [
+        'team.get', 'team.message.list',
+        'session.state', 'session.plan.get', 'workspace.get', 'grant.list',
+        'question.list', 'approval.window', 'ssh.connections.list',
+        'session.events', 'session.transcript', 'job.list',
+    ]
+    if history_supported:
+        allowed_reads.append('team.board.history')
     ui.check('Team blackboard only reads and never loads the relative link', """(() => {
           const calls=window.smokeObservations.rpc.slice(""" + str(board_mark) + """);
           const resources=performance.getEntriesByType('resource');

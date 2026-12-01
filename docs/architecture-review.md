@@ -155,7 +155,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-runtime-unlock"></a>
 
-**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_webui.py#L3541-L3556)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_webui.py#L3697-L3730)与[恢复](../scripts/browser_smoke_webui.py#L7639-L7649)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
+**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_webui.py#L3541-L3556)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_webui.py#L3697-L3730)与[恢复](../scripts/browser_smoke_webui.py#L7607-L7617)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
 - 原样默认回环 Firefox 通过 239 项，包括 `document` 场景选择、带 `expected_revision=0` 且无凭据的唯一 Harness 保存、保存回执修订 `1`、表单一致和窄屏检查。随后停在[提示词注入说明旧断言](#browser-smoke-prompt-injection)，未到晚段恢复。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
 - 聚焦回环 Firefox 复用同一默认读取、保存、恢复语句，通过 15 项。显式重新读取确认保存修订 `1` 的运行参数、场景、阈值和预算；切页后重新锁定，解锁后以 `expected_revision=1` 恢复，再读取确认修订 `0`、`source=config`、无覆盖及初始值。共一次保存、一次恢复，零模型请求、探测或页面错误。完整默认及目录拆分前后对照仍未验收。
 
@@ -263,13 +263,23 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-team-ready-auto"></a>
 
-**首次就绪 auto 任务准入烟测（已修复）**：[默认步骤](../scripts/browser_smoke_webui.py#L4425-L4459)先配置回环合成响应，再由认证隔离夹具向同会话提交一次 `team.task.save`，显式设置 `auto` 和空依赖，省略状态和负责人。按 HTTP／JSON-RPC ID 对账真实回执（`pending`、修订 0、无主）；[原生队列刷新](../scripts/browser_smoke_webui.py#L3912-L3948)按同 Team、同会话及任务 ID 对账当前卡片。考虑 [Core 在保存后通知协调器](../src/core.rs#L3829-L3837)，读回可仍为初始态，也可已由专用成员接手（修订 1），或已成功完成并清空负责人（修订 2）。其他任务不变，浏览器只发同会话读取，不恢复表单或显式 invoke；[后续旅程证据](../scripts/browser_smoke_webui.py#L4592-L4602)沿用真实夹具回执，不改产品或协议。
+**首次就绪 auto 任务准入烟测（已修复）**：[默认步骤](../scripts/browser_smoke_webui.py#L4454-L4465)先配置回环合成响应，再由[认证隔离夹具](../scripts/browser_smoke_webui.py#L4425-L4452)向同会话提交一次 `team.task.save`，显式设置 `auto` 和空依赖，省略状态和负责人。按 HTTP／JSON-RPC ID 对账真实回执（`pending`、修订 0、无主）；[原生队列刷新](../scripts/browser_smoke_webui.py#L3912-L3948)按同 Team、同会话及任务 ID 对账当前卡片。考虑 [Core 在保存后通知协调器](../src/core.rs#L3829-L3837)，读回可仍为初始态，也可已由专用成员接手（修订 1），或已成功完成并清空负责人（修订 2）。其他任务不变，浏览器只发同会话读取，不恢复表单或显式 invoke；[后续旅程证据](../scripts/browser_smoke_webui.py#L4598-L4608)沿用真实夹具回执，不改产品或协议。
 - 聚焦回环 Firefox 通过 8 项：暂缓合成响应时同 ID 页面实见「进行中」与预期负责人，释放后读回「已完成」。11 个受控反例均拒绝，含错会话／ID、依赖或分配错误、旧修订、错负责人、隐藏卡片和浏览器写入。仅一次保存、一次派发／run、一次完成；两次回环模型请求（成员执行和领导只读通知），无探测、拒绝、流错误或页面错误。52 项 Python 烟测测试通过。
-- 原样默认回环 Firefox 通过 277 项，首次刷新时任务已是修订 2，仍验证了成员执行和领导只读通知，以及唯一持久完成记录。七次合成模型尝试、一次探测，无拒绝、流错误或页面错误。下一实际停点在[受控 503 场景的第二条自动任务旧表单](../scripts/browser_smoke_webui.py#L4721-L4745)：再次读取已移除的状态控件，尚未提交第二条或触发 503。晚段恢复、完整默认和目录拆分前后对照仍未验收。
+- 当时原样默认回环 Firefox 通过 277 项，首次刷新已读回修订 2，并验证成员执行、领导只读通知和唯一持久完成记录。七次合成模型尝试、一次探测，无拒绝、流错误或页面错误；随后在[受控 503 的第二条自动任务](#browser-smoke-team-auto-failure-admission)触及已移除的状态控件，尚未提交或触发 503。
+
+<a id="browser-smoke-team-auto-failure-admission"></a>
+
+**受控 503 的第二条自动任务准入烟测（已修复）**：[默认步骤](../scripts/browser_smoke_webui.py#L4723-L4742)先为同一专用成员配置受控 503，再复用[首条任务的认证保存和原生读回](../scripts/browser_smoke_webui.py#L4425-L4452)，只提交一次第二条 `auto` 任务。真实回执为无主 `pending`、修订 0、空依赖；同 Team／会话及同 ID 的卡片可已认领（同成员，修订 1），或按 [Core 失败规则](../src/storage/team.rs#L6702-L6720)已阻塞（无主，修订 2），不接受成功完成或错误修订。其他任务含先前成功行保持不变，浏览器只发同会话读取；[持久烟测证据](../scripts/browser_smoke_webui.py#L5165-L5170)仍使用真实回执。未改产品、协议或后续失败结算。
+- 聚焦回环 Firefox 通过 8 项：暂缓一次受控响应时实见「进行中」及负责人，释放真实回环 503 后实见同 ID「阻塞」且无主。12 个受控反例均拒绝，含错 Team／会话／ID、成功态替代失败态、错误修订或负责人、隐藏卡片以及浏览器写入。第二条恰一次保存、一次派发／run、一次持久失败完成；首条成功记录与其他会话不变。两条任务共四次回环模型尝试（各自的成员执行与领导只读通知），无探测、拒绝、流错误或页面错误。52 项 Python 烟测测试通过。
+- 原样默认回环 Firefox 通过 288 项：第二条首次刷新时已阻塞、修订 2；原失败结算、唯一失败完成、早先成功记录及两次领导只读通知均通过，九次合成模型尝试含恰一次预期 503，另有一次探测，无额外拒绝、流错误、页面或清理错误。下一实际停点是[已移除的成员工具复选框](../scripts/browser_smoke_webui.py#L5295-L5329)，15 秒断言超时，未进入显式成员调用；晚段恢复、完整默认和目录拆分对照仍未验收。
 
 <a id="browser-smoke-team-auto-terminal-width"></a>
 
-另一个独立验收缺口：[非空完成卡片旧窄屏断言](../scripts/browser_smoke_webui.py#L4613-L4662)接受至 500px，本次实际截图为 500×814，不能作为 438px 实证。它不同于已校准的[阻塞任务卡片](#browser-smoke-team-narrow-read)和[活动／完成空态](#browser-smoke-team-narrow-activity)。
+另一个独立验收缺口：[首条成功的非空完成卡片旧窄屏断言](../scripts/browser_smoke_webui.py#L4619-L4668)接受至 500px，实际截图为 500×814，不能作为 438px 实证。它不同于已校准的[阻塞任务卡片](#browser-smoke-team-narrow-read)和[活动／完成空态](#browser-smoke-team-narrow-activity)。
+
+<a id="browser-smoke-team-auto-failure-width"></a>
+
+[第二条自动任务的失败场景旧窄屏断言](../scripts/browser_smoke_webui.py#L4982-L5065)也接受至 500px：阻塞任务、近期活动和持久失败完成三张截图均为 500×814，分别仍待真实 438px 实证。与[成功卡片](#browser-smoke-team-auto-terminal-width)共用窄屏校准及对账方式，不重复验证已经通过的 503 结算。
 
 - **预期收益**：净减 **~15,000–25,000 LOC** 生产代码（含测试脚本约 **~40,000+ LOC**），RPC 降至 ~120 以内。
 

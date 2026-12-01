@@ -4422,41 +4422,47 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 base.require(fixture.count == fixture.attempts == expected_requests,
                              'auto member preparation unexpectedly called the model provider')
 
+            def save_ready_auto_task(label, subject, description, before_tasks, *, terminal_status, terminal_label):
+                task_spec = {'subject': subject, 'description': description, 'assignment_mode': 'auto', 'blocked_by': []}
+                task_save = {'jsonrpc': '2.0', 'id': uuid4().hex, 'method': 'team.task.save',
+                             'params': {**scope, 'task': task_spec}}
+                read_mark = ui.js('return window.smokeObservations.rpc.length;')
+                http, reply = api.post('/rpc', task_save)
+                base.require(http == 200 and isinstance(reply, dict) and reply.get('jsonrpc') == '2.0'
+                             and reply.get('id') == task_save['id'] and 'error' not in reply
+                             and isinstance(reply.get('result'), dict),
+                             label + ': save did not return a correlated success')
+                task = reply['result']
+                task_id, revision = task['id'], task['revision']
+                expected = dict(task_spec, status='pending', owner_member_id=None, revision=0, tools=False,
+                                team_id=auto_member['team_id'])
+                # The coordinator may claim or settle the task before a browser read returns.
+                view = check_team_queue_task(label, task, expected, '待处理', later=(
+                    ({'status': 'in_progress', 'owner_member_id': auto_member_id, 'revision': revision + 1}, '进行中'),
+                    ({'status': terminal_status, 'revision': revision + 2}, terminal_label),
+                ))
+                base.require([t for t in view['tasks'] if t['id'] != task_id] == before_tasks
+                             and ui.js("return window.smokeObservations.rpc.slice(arguments[0])"
+                                       ".filter(c=>c.method.startsWith('team.')).every(c=>c.params?.session_id===arguments[1]"
+                                       "&&['team.get','team.message.list'].includes(c.method));", read_mark, scope['session_id']),
+                             label + ': changed another task or the browser wrote to the Team queue')
+                return {
+                    'task_save_rpc': {**task_save, **reply, 'http': http, 'source': 'isolated_fixture'},
+                    'observed_task': next(t for t in view['tasks'] if t['id'] == task_id),
+                }
+
             with fixture.lock:
                 fixture.auto_member_context = base.AUTO_MEMBER_CONTEXT
                 fixture.auto_task_input = base.AUTO_TASK_SUBJECT + "\n\n" + base.AUTO_TASK_DESCRIPTION
             report['stage'] = 'save the first ready auto task in the isolated Core fixture'
-            task_spec = {'subject': base.AUTO_TASK_SUBJECT, 'description': base.AUTO_TASK_DESCRIPTION,
-                         'assignment_mode': 'auto', 'blocked_by': []}
-            task_save = {'jsonrpc': '2.0', 'id': uuid4().hex, 'method': 'team.task.save',
-                         'params': {**scope, 'task': task_spec}}
-            auto_read_mark = ui.js('return window.smokeObservations.rpc.length;')
-            http, reply = api.post('/rpc', task_save)
-            base.require(http == 200 and isinstance(reply, dict) and reply.get('jsonrpc') == '2.0'
-                         and reply.get('id') == task_save['id'] and 'error' not in reply
-                         and isinstance(reply.get('result'), dict),
-                         'ready auto task save did not return a correlated success')
-            auto_success_task_save = {**task_save, **reply, 'http': http, 'source': 'isolated_fixture'}
-            auto_task = reply['result']
-            auto_task_id, auto_task_revision = auto_task['id'], auto_task['revision']
-            expected_auto_task = dict(task_spec, status='pending', owner_member_id=None, revision=0, tools=False,
-                                      team_id=auto_member['team_id'])
-            # The coordinator may claim or finish the task before a browser read returns.
-            auto_queue_view = check_team_queue_task(
+            success_admission = save_ready_auto_task(
                 'ready auto task saves unowned and reads back by id in the Team queue',
-                auto_task, expected_auto_task, '待处理', later=(
-                    ({'status': 'in_progress', 'owner_member_id': auto_member_id, 'revision': auto_task_revision + 1}, '进行中'),
-                    ({'status': 'completed', 'revision': auto_task_revision + 2}, '已完成'),
-                ))
-            base.require([t for t in auto_queue_view['tasks'] if t['id'] != auto_task_id] == auto_member_view['tasks']
-                         and ui.js("return window.smokeObservations.rpc.slice(arguments[0])"
-                                   ".filter(c=>c.method.startsWith('team.')).every(c=>c.params?.session_id===arguments[1]"
-                                   "&&['team.get','team.message.list'].includes(c.method));", auto_read_mark, scope['session_id']),
-                         'ready auto task changed another task or the browser wrote to the Team queue')
-            report['auto_terminal_admission'] = {
-                'task_save_rpc': auto_success_task_save,
-                'observed_task': next(t for t in auto_queue_view['tasks'] if t['id'] == auto_task_id),
-            }
+                base.AUTO_TASK_SUBJECT, base.AUTO_TASK_DESCRIPTION, auto_member_view['tasks'],
+                terminal_status='completed', terminal_label='已完成')
+            auto_success_task_save = success_admission['task_save_rpc']
+            auto_task = auto_success_task_save['result']
+            auto_task_id, auto_task_revision = auto_task['id'], auto_task['revision']
+            report['auto_terminal_admission'] = success_admission
 
             base.wait_for('auto terminal member provider request',
                           lambda: fixture.count >= 6 and fixture.auto_body_verified)
@@ -4714,15 +4720,10 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 'evidence': auto_evidence_ref,
                 'boundaries': boundaries,
             }
-            # Deterministic expected-provider-failure terminal: the SAME idle
-            # member runs a second unblocked auto task created through visible
-            # UI. Request eight is verified and answered 503 once; Core must
-            # block the task, fail one completion and never redispatch.
+            # Arm the same member's second task before saving; request eight gets one 503.
             with fixture.lock:
                 fixture.auto_failure_task_input = base.AUTO_FAILURE_TASK_INPUT
-            # The earlier visible UI scenario legitimately claims a manual task
-            # for another member. Compare before/after counts instead of
-            # rejecting any historical team.task.claim_next call.
+            # Keep the before/after counters for the existing failure terminal evidence.
             failure_claim_next_before = ui.js(
                 "return window.smokeObservations.rpc.filter(x=>x.method==='team.task.claim_next').length;")
             failure_member_invoke_before = ui.js(
@@ -4730,48 +4731,15 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             base.require(isinstance(failure_claim_next_before, int)
                          and isinstance(failure_member_invoke_before, int),
                          'auto failure RPC baseline counters missing')
-            ui.js("document.querySelector('#settings-team-tasks-details').open=true;return true;")
-            ui.js("const cancel=document.querySelector('#settings-team-task-cancel');if(cancel)cancel.click();return true;")
-            ui.js("const s=document.querySelector('#settings-team-task-status');s.value='';s.dispatchEvent(new Event('change',{bubbles:true}));"
-                  "const o=document.querySelector('#settings-team-task-owner');o.value='';o.dispatchEvent(new Event('change',{bubbles:true}));"
-                  "const b=document.querySelector('#settings-team-task-blocked');b.value='';b.dispatchEvent(new Event('input',{bubbles:true}));return true;")
-            ui.js("const s=document.querySelector('#settings-team-task-assignment-mode');s.value='auto';"
-                  "s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-            ui.type('#settings-team-task-subject', base.AUTO_FAILURE_TASK_SUBJECT)
-            ui.type('#settings-team-task-description', base.AUTO_FAILURE_TASK_DESCRIPTION)
-            ui.navigate_panel('#settings-team-task-save')
-            ui.js("document.querySelector('#settings-team-task-save').scrollIntoView({block:'center'});return true;")
-            ui.click('#settings-team-task-save')
-            base.wait_for('auto failure task saved', lambda: ui.js(
-                "return window.smokeObservations.rpc.some(x=>x.method==='team.task.save'&&x.result"
-                "&&x.params.task.subject===" + json.dumps(base.AUTO_FAILURE_TASK_SUBJECT)
-                + "&&x.params.task.assignment_mode==='auto');"))
-            auto_failure_task_id = ui.js(
-                "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.task.save'"
-                "&&x.result&&x.params.task.subject===" + json.dumps(base.AUTO_FAILURE_TASK_SUBJECT) + ")?.result?.id;")
-            auto_failure_task_revision = ui.js(
-                "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.task.save'"
-                "&&x.result&&x.params.task.subject===" + json.dumps(base.AUTO_FAILURE_TASK_SUBJECT) + ")?.result?.revision;")
-            auto_failure_task_save = ui.js(
-                "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.task.save'"
-                "&&x.result&&x.params.task.subject===" + json.dumps(base.AUTO_FAILURE_TASK_SUBJECT) + ");")
-            base.require(isinstance(auto_failure_task_save, dict),
-                         'auto failure raw task.save evidence missing')
-            ui.check('auto failure task is pending, unowned and not blocked_by', """(() => {
-              const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.task.save'&&x.result
-                &&x.params.task.subject==""" + json.dumps(base.AUTO_FAILURE_TASK_SUBJECT) + """);
-              const task=call?.params?.task||{};
-              return !!call && !!""" + json.dumps(auto_failure_task_id) + """
-                && task.assignment_mode==='auto'
-                && !Object.hasOwn(task,'status') && !Object.hasOwn(task,'owner_member_id')
-                && Array.isArray(task.blocked_by) && task.blocked_by.length===0
-                && !Object.hasOwn(task,'clear_blocked_by')
-                && call.result.assignment_mode==='auto' && call.result.status==='pending'
-                && call.result.owner_member_id===null
-                && Array.isArray(call.result.blocked_by) && call.result.blocked_by.length===0
-                && document.querySelector('#settings-team-tasks').textContent.includes(""" + json.dumps(base.AUTO_FAILURE_TASK_SUBJECT) + """)
-                && !window.smokeObservations.rpc.some(x=>x.method==='team.member.invoke');
-            })()""")
+            report['stage'] = 'save the second ready auto task in the isolated 503 fixture'
+            failure_admission = save_ready_auto_task(
+                '503 auto task saves unowned and reads back by id in the Team queue',
+                base.AUTO_FAILURE_TASK_SUBJECT, base.AUTO_FAILURE_TASK_DESCRIPTION,
+                auto_success_team_get['result']['tasks'], terminal_status='blocked', terminal_label='阻塞')
+            auto_failure_task_save = failure_admission['task_save_rpc']
+            auto_failure_task = auto_failure_task_save['result']
+            auto_failure_task_id, auto_failure_task_revision = auto_failure_task['id'], auto_failure_task['revision']
+            report['auto_failure_admission'] = failure_admission
             base.wait_for('auto failure member provider request', lambda: fixture.count >= 8
                           and fixture.auto_failure_body_verified and fixture.auto_failure_sent == 1)
             base.require(fixture.count >= 8, 'auto failure task did not produce its member provider request')

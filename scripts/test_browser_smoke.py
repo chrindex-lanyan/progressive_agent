@@ -350,12 +350,8 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "blocked manual task returns to pending without starting execution",
             "old Core blocks blocked to pending locally and asks for an upgrade",
             "task_redispatch_forbidden",
-            "438px redispatch note has no horizontal overflow",
-            "long modern redispatch note visible after reopening blocked task",
-            "modern 438 note carries admission copy and keeps pending enabled",
-            "old Core 438 note has no modern safe-redispatch copy and pending is disabled",
-            "reopening blocked task leaves team state unchanged",
-            "reopening an existing blocked task called the provider",
+            "narrow blocked Team task is read back without writing",
+            "438px read-only Team card fits without horizontal overflow",
         ]:
             self.assertIn(needle, source)
 

@@ -3999,7 +3999,6 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             base.require(busy_snapshot['tasks'] == claim_snapshot['tasks'], 'rejected Team queue claim changed tasks')
         # M5 redispatch is a capability for team.task.save, not a separate RPC.
         redispatch_capable = 'team.task.redispatch' in caps_now
-        redispatch_provider_before = fixture.count
 
         def create_smoke_redispatch_task(subject, status):
             ui.type('#settings-team-task-subject', subject)
@@ -4090,54 +4089,42 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             base.require(snapshot['tasks'] == before_forbidden, f'rejected {forbidden_status} transitions changed the queue')
         report['task_redispatch_forbidden'] = 'six Core status_not_blocked refusals; read-only queue unchanged'
 
-        # 438px screenshot: reopen an existing blocked task without a save so the
-        # long redispatch note (not the short new-task note) is visible.
-        narrow_mutations = "return window.smokeObservations.rpc.filter(x=>['team.task.save','team.task.claim_next','team.member.invoke'].includes(x.method)).length;"
-        narrow_rpc_before = ui.js(narrow_mutations)
-        blocked_subject = 'Smoke auto blocked task' if redispatch_capable else 'Smoke redispatch old core'
-        opened_blocked = ui.js("const card=[...document.querySelectorAll('#settings-team-tasks .settings-team-task')].find(x=>x.textContent.includes(" + json.dumps(blocked_subject) + "));const b=card?.querySelector('button');b?.click();return !!b;")
-        if not opened_blocked:
-            opened_blocked = ui.js("const card=[...document.querySelectorAll('#settings-team-tasks .settings-team-task')].find(x=>x.textContent.includes('阻塞'));const b=card?.querySelector('button');b?.click();return !!b;")
-        base.require(opened_blocked, 'no existing blocked task available for the 438px redispatch note screenshot')
-        if redispatch_capable:
-            ui.js("const s=document.querySelector('#settings-team-task-status');s.value='pending';s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-            base.wait_for('long modern redispatch note visible after reopening blocked task', lambda: ui.js(
-                "const note=document.querySelector('#settings-team-task-redispatch-note');"
-                "return note.textContent.includes('申请重新入队')&&note.textContent.includes('仅防误点');"))
-            ui.check('modern 438 note carries admission copy and keeps pending enabled', """(() => {
-              const note=document.querySelector('#settings-team-task-redispatch-note');
-              return note.textContent.includes('Core 校验')
-                && document.querySelector('#settings-team-task-status-pending').disabled===false;
-            })()""")
-        else:
-            base.wait_for('old Core 438 note copy visible after reopening blocked task', lambda: ui.js(
-                "const note=document.querySelector('#settings-team-task-redispatch-note');"
-                "return note.textContent.includes('未声明 team.task.redispatch');"))
-            ui.check('old Core 438 note has no modern safe-redispatch copy and pending is disabled', """(() => {
-              const note=document.querySelector('#settings-team-task-redispatch-note');
-              return note.textContent.includes('未声明 team.task.redispatch')
-                && note.textContent.includes('本地阻止')
-                && !note.textContent.includes('申请重新入队')
-                && !note.textContent.includes('仅防误点')
-                && document.querySelector('#settings-team-task-status-pending').disabled===true;
-            })()""")
-        narrow_rpc_after = ui.js(narrow_mutations)
-        ui.check('reopening blocked task leaves team state unchanged', str(narrow_rpc_after) + "===" + str(narrow_rpc_before))
-        base.require(fixture.count == redispatch_provider_before, 'reopening an existing blocked task called the provider')
-        # 438px note copy must wrap without horizontal overflow.
+        # Render an existing blocked row, not the retired task editor.
+        report['stage'] = 'read the existing Team queue for the 438px view'
+        before_narrow = api.rpc('team.task.list', scope)
+        narrow_task = next((task for task in before_narrow if task['status'] == 'blocked'), None)
+        base.require(narrow_task is not None, 'no existing blocked Team task for the narrow view')
         ui.driver.set_window_rect(width=438, height=900)
-        ui.navigate_panel('#settings-team-task-redispatch-note')
-        ui.js("document.querySelector('#settings-team-task-redispatch-note').scrollIntoView({block:'start'});return true;")
-        time.sleep(0.2)
-        ui.check('438px redispatch note has no horizontal overflow', """(() => {
-          const note=document.querySelector('#settings-team-task-redispatch-note');
-          return note.scrollWidth<=note.clientWidth+1
-            && document.documentElement.scrollWidth<=window.innerWidth+1;
+        # Headless Firefox may clamp the window; exercise the actual CSS viewport.
+        native_width = ui.js('return window.innerWidth;')
+        if native_width != 438:
+            # Gecko quantizes zoom; 584px at 4/3 yields an exact 438 CSS px.
+            ui.driver.set_window_rect(width=584, height=900)
+            ui.set_page_zoom(4 / 3)
+        after_narrow = check_idle_team_queue_task('narrow blocked Team task is read back without writing',
+                                                  narrow_task, {'status': 'blocked'}, '阻塞')
+        base.require(after_narrow['tasks'] == before_narrow, 'narrow Team refresh changed the queue')
+        row_selector = '#settings-team-tasks > [data-task-id=' + json.dumps(narrow_task['id']) + ']'
+        ui.js("document.querySelector(arguments[0]).scrollIntoView({block:'center',inline:'nearest'});", row_selector)
+        identity = f'id：{narrow_task["id"]} · revision：{narrow_task["revision"]} · owner：'
+        ui.check('438px read-only Team card fits without horizontal overflow', """(() => {
+          const row=document.querySelector(""" + json.dumps(row_selector) + """);
+          const drawer=row?.closest('#inspector'), bounds=drawer?.getBoundingClientRect();
+          const rect=row?.getBoundingClientRect(), page=document.documentElement;
+          const hint=row?.querySelector(':scope > .hint');
+          return innerWidth===438 && bounds && rect?.width>0 && rect.height>0
+            && rect.left>=bounds.left-1 && rect.right<=Math.min(bounds.right,page.clientWidth)+1
+            && rect.top>=Math.max(0,bounds.top)-1 && rect.bottom<=Math.min(innerHeight,bounds.bottom)+1
+            && row.scrollWidth<=row.clientWidth+1 && drawer.scrollWidth<=drawer.clientWidth+1
+            && page.scrollWidth<=page.clientWidth+1
+            && hint?.getClientRects().length>0 && getComputedStyle(hint).visibility==='visible'
+            && hint.textContent.startsWith(""" + json.dumps(identity) + """)
+            && !row.querySelector('button,input,select,textarea');
         })()""")
-        ui.snapshot(output, 'narrow-dialog-team-redispatch', 438, 900, verify=False)
+        ui.snapshot(output, 'narrow-dialog-team-redispatch', 438, 900, preserve_scroll=True)
+        if native_width != 438:
+            ui.set_page_zoom(1)
         ui.driver.set_window_rect(width=1440, height=1000)
-        ui.click('#settings-team-task-cancel')
-        time.sleep(0.2)
         ui.panel('#task-panel')
         ui.check('the personal plan is separate, read-only and does not write reminder settings', """(() => {
           const panel=document.querySelector('#task-panel'),team=document.querySelector('#session-team-panel');
@@ -9599,6 +9586,7 @@ def main():
     active_modes = {key for key, value in os.environ.items() if value == '1'
                     and key.startswith('PA_SMOKE_') and not key.startswith('PA_SMOKE_EXPECT_')
                     and key not in {'PA_SMOKE_TOTAL_DEADLINE', 'PA_SMOKE_INGRESS_LOOPBACK'}}
+    default_journey = active_modes <= {'PA_SMOKE_DEEP', 'PA_SMOKE_DISCOVERY_STRESS'}
     if active_modes & session_modes and len(active_modes) > 1:
         parser.error('run the requested session scenario separately: ' + ', '.join(sorted(active_modes)))
     output = (args.output or base.ROOT / 'tmp' / ('ui-smoke-webui-' + time.strftime('%Y%m%d-%H%M%S'))).resolve()
@@ -9617,8 +9605,8 @@ def main():
             if skills_fixture_enabled() and '--config' in argv:
                 # Only the owned Core sees the temporary HOME containing user skills.
                 env = {**env, 'HOME': str(Path(cwd) / 'home')}
-            if active_modes & {ACTIVITY_STATUS_MODE, FORM_ALIGNMENT_MODE, SEARCH_ALLOW_MODE} and '--marionette' in argv:
-                # Allow browser-level adjustments only in this smoke's isolated Firefox.
+            if '--marionette' in argv and (default_journey or active_modes & {ACTIVITY_STATUS_MODE, FORM_ALIGNMENT_MODE, SEARCH_ALLOW_MODE}):
+                # Viewport calibration uses only this smoke's isolated Firefox.
                 argv = [*argv, '--remote-allow-system-access']
             super().__init__(argv, cwd, env)
 
@@ -9708,7 +9696,7 @@ def main():
 
         base.write_config = write_config_with_session_controls
     if (jobs_fixture_enabled() or skills_fixture_enabled() or ACTIVITY_STATUS_MODE in active_modes
-            or active_modes <= {'PA_SMOKE_DEEP', 'PA_SMOKE_DISCOVERY_STRESS'}):
+            or default_journey):
         write_scenario_config = base.write_config
 
         def write_config_with_fixed_request_sequence(temp, core, mock_port, ingress=None):

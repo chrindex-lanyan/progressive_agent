@@ -155,7 +155,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-runtime-unlock"></a>
 
-**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_webui.py#L3541-L3556)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_webui.py#L3697-L3730)与[恢复](../scripts/browser_smoke_webui.py#L7545-L7555)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
+**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_webui.py#L3541-L3556)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_webui.py#L3697-L3730)与[恢复](../scripts/browser_smoke_webui.py#L7532-L7542)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
 - 原样默认回环 Firefox 通过 239 项，包括 `document` 场景选择、带 `expected_revision=0` 且无凭据的唯一 Harness 保存、保存回执修订 `1`、表单一致和窄屏检查。随后停在[提示词注入说明旧断言](#browser-smoke-prompt-injection)，未到晚段恢复。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
 - 聚焦回环 Firefox 复用同一默认读取、保存、恢复语句，通过 15 项。显式重新读取确认保存修订 `1` 的运行参数、场景、阈值和预算；切页后重新锁定，解锁后以 `expected_revision=1` 恢复，再读取确认修订 `0`、`source=config`、无覆盖及初始值。共一次保存、一次恢复，零模型请求、探测或页面错误。完整默认及目录拆分前后对照仍未验收。
 
@@ -227,9 +227,15 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-team-status-guard"></a>
 
-**Team 禁止状态回退烟测（已修复）**：[同一准入矩阵](../scripts/browser_smoke_webui.py#L4056-L4091)在隔离会话准备 `completed`／`cancelled` 手动任务，复用已有负责人但无执行的 `in_progress` 认领任务，以原 ID 和当前修订各尝试 `pending`／`blocked`。逐一核对相关 JSON-RPC 2.0 回执，无 `result`，[Core `CONFLICT` 和结构化原因](../src/storage/team.rs#L604-L613)必须是 `team_task_redispatch_denied`／`status_not_blocked`。复用原生只读刷新与完整列表对账，不模拟旧编辑器或客户端拒绝文案，不改产品或协议。
+**Team 禁止状态回退烟测（已修复）**：[同一准入矩阵](../scripts/browser_smoke_webui.py#L4055-L4090)在隔离会话准备 `completed`／`cancelled` 手动任务，复用已有负责人但无执行的 `in_progress` 认领任务，以原 ID 和当前修订各尝试 `pending`／`blocked`。逐一核对相关 JSON-RPC 2.0 回执，无 `result`，[Core `CONFLICT` 和结构化原因](../src/storage/team.rs#L604-L613)必须是 `team_task_redispatch_denied`／`status_not_blocked`。复用原生只读刷新与完整列表对账，不模拟旧编辑器或客户端拒绝文案，不改产品或协议。
 - 聚焦回环 Firefox 通过 8 项。六个真实请求均返回同一原因；独立 `team.task.list` 在每次拒绝后与请求前完全一致，同状态、ID、负责人和修订；三次原生刷新仅发读请求，已有阻塞 auto、其他会话及负责人输入不变。无派发、运行、完成、模型尝试或页面错误。10 个回执反例（含版本／ID 不符、泛冲突、旧修订、附带 `result`、错误子原因）均被拒绝；52 项 Python 测试通过，[既有 Core 六种组合回归](../tests/unit/storage/tests.rs#L6452-L6555)无需改动。
-- 原样默认回环 Firefox 通过 257 项，越过六种状态拒绝；随后停在[438px 旧 Redispatch 说明场景](../scripts/browser_smoke_webui.py#L4093-L4101)：阻塞任务仍可只读显示，卡片已无旧编辑按钮，未进入窄屏检查。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误；晚段恢复、完整默认和目录拆分前后对照仍未验收。
+- 当时原样默认回环 Firefox 通过 257 项，越过六种状态拒绝；随后停在[438px 窄屏烟测](#browser-smoke-team-narrow-read)的旧编辑器开启步骤：阻塞任务仍可读，但卡片已无旧编辑按钮。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
+
+<a id="browser-smoke-team-narrow-read"></a>
+
+**438px Team 阻塞任务只读烟测（已修复）**：[默认窄屏步骤](../scripts/browser_smoke_webui.py#L4092-L4127)复用已存的阻塞任务与[现行只读卡片](../plugins/webui/static/views/team.mjs#L506-L535)。原生导航、刷新后对账同会话任务列表，校验状态、派发标签和可见的 ID／修订，而非打开已退役的编辑器。无头 Firefox 将请求的 438px 窗口钳到 500px 时，只在本次独占回环 Firefox 校准缩放，断言实际 CSS 宽度严格等于 438，再捕获画面并恢复桌面设置。不改产品、协议或个人任务步骤。
+- 聚焦回环 Firefox 通过 7 项，实际 CSS 视口 438px，页面／抽屉／卡片的可视宽度与滚动宽度分别为 438／438、429／429、396／396，卡片完整落在抽屉内，截图 438×611。五类反例均拒绝：较宽视口、隐藏卡片、卡片溢出、隐藏 ID／修订、错误修订。一次原生刷新仅发 `team.get`／`team.message.list`；独立队列读取、活动及领导会话输入不变，无派发、运行、完成、模型尝试或探测。52 项 Python 烟测测试通过。
+- 原样默认回环 Firefox 通过 263 项，越过实际 438px 卡片及随后未改动的个人计划检查；停在[共享黑板的旧获取锁按钮](../scripts/browser_smoke_webui.py#L4157-L4177)。[现行面板](../plugins/webui/static/index.html#L113-L121)只展示黑板并查询历史，不提供获取／保存／释放锁的控件；该段未进入黑板写入。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误；晚段恢复、完整默认和目录拆分前后对照仍未验收。
 
 - **预期收益**：净减 **~15,000–25,000 LOC** 生产代码（含测试脚本约 **~40,000+ LOC**），RPC 降至 ~120 以内。
 

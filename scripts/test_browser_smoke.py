@@ -345,9 +345,7 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "settings-team-task-status-pending",
             "create_smoke_redispatch_task",
             "open_smoke_redispatch_task",
-            "status_not_blocked",
             "old Core blocks blocked to pending locally and asks for an upgrade",
-            "task_redispatch_forbidden",
             "narrow blocked Team task is read back without writing",
             "438px read-only Team card fits without horizontal overflow",
         ]:
@@ -357,6 +355,8 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "Smoke redispatch blocked",
             "fresh manual redispatch task starts blocked and unowned",
             "blocked manual task returns to pending without starting execution",
+            "status_not_blocked",
+            "task_redispatch_forbidden",
         ]:
             self.assertIn(needle, queue_source)
 

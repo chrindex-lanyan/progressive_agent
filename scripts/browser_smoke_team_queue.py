@@ -95,3 +95,43 @@ def exercise_team_queue_redispatch(api, scope, report, check_idle_team_queue_tas
     check_idle_team_queue_task('blocked manual task returns to pending without starting execution',
                                pending_task, expected_pending, '待处理')
     report['task_redispatch'] = 'blocked→pending via revision-checked team.task.save; read-only refresh without execution'
+
+
+def exercise_team_queue_forbidden_transitions(api, scope, report, check_idle_team_queue_task,
+                                              member_id, existing_claim) -> None:
+    for forbidden_status, status_label in (('completed', '已完成'), ('cancelled', '取消'), ('in_progress', '进行中')):
+        report['stage'] = f'prepare isolated {forbidden_status} Team task'
+        if forbidden_status == 'in_progress' and existing_claim is not None:
+            # Reuse the owned claim: a member cannot hold two in-progress tasks.
+            source_task, expected_source = existing_claim
+        else:
+            source_spec = {
+                'subject': 'Smoke forbidden ' + forbidden_status,
+                'description': 'Manual queue fixture for the status transition guard.',
+                'status': forbidden_status,
+                'owner_member_id': member_id if forbidden_status == 'in_progress' else None,
+            }
+            source_task = api.rpc('team.task.save', {**scope, 'task': source_spec})
+            expected_source = dict(source_spec, assignment_mode='manual')
+        before_forbidden = api.rpc('team.task.list', scope)
+        for forbidden_target in ('pending', 'blocked'):
+            transition = f'{forbidden_status} to {forbidden_target}'
+            report['stage'] = f'reject Team task transition {transition}'
+            request_id = uuid4().hex
+            http, reply = api.post('/rpc', {
+                'jsonrpc': '2.0', 'id': request_id, 'method': 'team.task.save',
+                'params': {**scope, 'expected_revision': source_task['revision'],
+                           'task': {'id': source_task['id'], 'subject': source_task['subject'],
+                                    'status': forbidden_target}},
+            })
+            error = reply.get('error') if isinstance(reply, dict) else None
+            data = error.get('data') if isinstance(error, dict) else None
+            base.require(http == 200 and isinstance(data, dict)
+                         and reply.get('jsonrpc') == '2.0' and reply.get('id') == request_id and 'result' not in reply
+                         and error.get('code') == -32020 and data.get('code') == 'team_task_redispatch_denied'
+                         and data.get('reasons') == ['status_not_blocked'],
+                         f'{transition} did not return the Team task status conflict')
+        snapshot = check_idle_team_queue_task(f'{forbidden_status} stays unchanged after both forbidden transitions',
+                                              source_task, expected_source, status_label)
+        base.require(snapshot['tasks'] == before_forbidden, f'rejected {forbidden_status} transitions changed the queue')
+    report['task_redispatch_forbidden'] = 'six Core status_not_blocked refusals; read-only queue unchanged'

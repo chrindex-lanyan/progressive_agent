@@ -36,6 +36,7 @@ from browser_smoke_kb_workspace import (
     exercise_kb_workspace_first_approval,
     exercise_kb_workspace_rejection,
     exercise_kb_workspace_saved_revision,
+    exercise_kb_workspace_stale_approval,
 )
 from browser_smoke_provider_continuation import (
     MODES as PROVIDER_CONTINUATION_MODES,
@@ -3831,39 +3832,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             item_id = exercise_kb_workspace_first_approval(ui, item_updates_before_review)
             exercise_kb_workspace_saved_revision(ui, output)
             exercise_kb_workspace_rejection(ui, item_updates_before_review)
-            ui.js("const e=document.querySelector('#settings-kb-item-body');e.value='Smoke KB body external pending.';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
-            ui.type('#settings-kb-proposal-reason', 'Smoke review external CAS')
-            ui.click('#settings-kb-proposal-create')
-            base.wait_for('kb external candidate created', lambda: ui.js(
-                "return window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.create'&&x.result).length>=3;"))
-            ui.js("const t=document.querySelector('#settings-kb-item-title');t.value='Smoke knowledge item external';t.dispatchEvent(new Event('input',{bubbles:true}));const e=document.querySelector('#settings-kb-item-body');e.value='External active body';e.dispatchEvent(new Event('input',{bubbles:true}));return true;")
-            ui.click('#settings-kb-item-update')
-            base.wait_for('external active edit bumps item revision', lambda: ui.js(
-                "return window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update'&&x.result).length===" + str(item_updates_before_review + 1) + ";"))
-            base.wait_for('external active edit completed', lambda: ui.js(
-                "return window.smokeObservations.rpc.some(x=>x.method==='kb.item.update'&&x.result&&x.result.item.title==='Smoke knowledge item external');"))
-            ui.check('external active edit is a real base revision change', """(() => {
-              const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.update'&&x.result);
-              const approved=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.approve'&&x.result);
-              return !!call && !!approved && call.result.item.title==='Smoke knowledge item external'
-                && call.params.expected_revision===approved.result.item.revision
-                && call.result.item.revision===approved.result.item.revision+1;
-            })()""")
-            ui.click('#settings-kb-review-approve')
-            base.wait_for('kb stale proposal approve rejected', lambda: ui.js(
-                "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.approve'&&x.error);"))
-            for _ in range(40):
-                if ui.js("return document.querySelector('#settings-kb-review-approve').disabled===true;"):
-                    break
-                time.sleep(0.05)
-            ui.check('stale proposal CAS blocks approval, keeps active and requires reread', """(() => {
-              const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.approve'&&x.error);
-              return !!call && call.error.data?.code==='kb_proposal_base_mismatch'
-                && document.querySelector('#settings-kb-status').textContent.includes('revision')
-                && document.querySelector('#settings-kb-review-detail-status').textContent.includes('重新读取')
-                && document.querySelector('#settings-kb-review-approve').disabled===true
-                && window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update').length===""" + str(item_updates_before_review + 1) + """;
-            })()""")
+            exercise_kb_workspace_stale_approval(ui, item_updates_before_review)
             ui.check('kb evidence candidate editor is exactly gated by summary proposal_candidate_fields', """(() => {
               const summary=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.observe.summary'&&x.result);
               const supported=!!summary&&Array.isArray(summary.result.proposal_candidate_fields)&&summary.result.proposal_candidate_fields.includes('evidence');

@@ -41,7 +41,7 @@ from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE,
                                             exercise_goal, exercise_thinking,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
 from browser_smoke_team_overview import exercise_initial_team_reads, exercise_team_overview
-from browser_smoke_team_queue import create_basic_team_task, exercise_blocked_team_task
+from browser_smoke_team_queue import create_basic_team_task, exercise_blocked_team_task, exercise_team_queue_claim
 from browser_smoke_usage import exercise_history_usage
 
 # Required operator capabilities for this fixture; unrelated additions are allowed.
@@ -3306,34 +3306,14 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                              label + ': unexpectedly called the model provider')
             return snapshot
 
+        edited_task = None
         if 'team.completion.list' in caps_now:
             team_model_before = fixture.count
             edited_task = exercise_blocked_team_task(api, scope, report, check_idle_team_queue_task)
         if 'team.task.claim_next' in caps_now:
-            report['stage'] = 'claim the manual Team queue task once in the isolated Core fixture'
-            claim_params = {**scope, 'member_id': member_id}
-            claimed_task = api.rpc('team.task.claim_next', claim_params)
-            expected_claim = dict(expected_queue_task, id=queued_task['id'], team_id=queued_task['team_id'],
-                                  revision=queued_task['revision'] + 1, status='in_progress', owner_member_id=member_id)
-            claim_snapshot = check_idle_team_queue_task('queue claim is explicit and never starts a member or tool loop',
-                                                        claimed_task, expected_claim, '进行中')
-            if 'team.completion.list' in caps_now:
-                base.require(edited_task in claim_snapshot['tasks'], 'manual queue claim changed the blocked auto task')
-            report['stage'] = 'reject a second Team queue claim for the same member'
-            busy_id = uuid4().hex
-            busy_http, busy_reply = api.post('/rpc', {
-                'jsonrpc': '2.0', 'id': busy_id, 'method': 'team.task.claim_next', 'params': claim_params,
-            })
-            busy_error = busy_reply.get('error') if isinstance(busy_reply, dict) else None
-            # Wire CONFLICT (-32020) also covers other refusals; require the in-progress-task reason.
-            base.require(busy_http == 200 and isinstance(busy_error, dict)
-                         and busy_reply.get('jsonrpc') == '2.0' and busy_reply.get('id') == busy_id
-                         and 'result' not in busy_reply and busy_error.get('code') == -32020
-                         and busy_error.get('message') == 'team member already has an in-progress task',
-                         'second Team queue claim did not return the in-progress-task conflict')
-            busy_snapshot = check_idle_team_queue_task('second queue claim is rejected and the read-only queue stays unchanged',
-                                                       claimed_task, expected_claim, '进行中')
-            base.require(busy_snapshot['tasks'] == claim_snapshot['tasks'], 'rejected Team queue claim changed tasks')
+            claimed_task, expected_claim = exercise_team_queue_claim(
+                api, scope, report, check_idle_team_queue_task,
+                member_id, queued_task, expected_queue_task, edited_task)
         # M5 redispatch is a capability for team.task.save, not a separate RPC.
         redispatch_capable = 'team.task.redispatch' in caps_now
 

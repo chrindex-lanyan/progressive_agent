@@ -9,9 +9,9 @@
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（3 项） | 5 |
-| 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（4 项） | 1 |
+| 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（3 项） | 1 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（9 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（20 项）** | **11** |
+| **合计** | **0** | **0** | **6** | **5 组（19 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -58,8 +58,8 @@
 
 ### 2.4 工具、沙箱与插件（`DEF-TOOL`）
 
-#### `[P3] DEF-TOOL-11` 残余清理项（4 项）
-- **`Quick Fix`**（3 项）：[ssh_readonly.rs:417](../src/tools/backend/ssh_readonly.rs#L417) `Exec` 改 `LogLevel=ERROR`；[skills.rs:33,454-468](../src/skills.rs#L454-L468) 拒 `"."`/`".."` 并修注释；[protection.rs:206-217](../src/tools/backend/protection.rs#L206-L217) 改传 `&[(PathBuf, PathBuf)]`。
+#### `[P3] DEF-TOOL-11` 残余清理项（3 项）
+- **`Quick Fix`**（2 项）：[skills.rs:33,454-468](../src/skills.rs#L454-L468) 拒 `"."`/`".."` 并修注释；[protection.rs:206-217](../src/tools/backend/protection.rs#L206-L217) 改传 `&[(PathBuf, PathBuf)]`。
 - **`Defer`**（1 项）：[plugins/python-documents/run.py:1009](../plugins/python-documents/run.py#L1009) C 级 fd 1 重定向。
 
 ---
@@ -201,6 +201,13 @@
 
 - **`DEF-TOOL-11`（P3，沙箱探测）**：[按范围探测](../src/tools/backend/workspace_sandbox/linux.rs#L191-L237)复用实际 Bash 启动回执，隔离 Bash 验证 `--ro-bind-data`，只读视图另验 `--ro-bind-fd`；非 Bash 不依赖回执。[预检](../src/tools/backend/workspace_sandbox/linux.rs#L240-L294)只缓存成功，本次失败仍拒绝，后续可重探；固定启动器、期限与回收不变。详见[本地命令隔离](implementation/workspace-tools.md#workspace-command-sandbox)。
   - [探测回归](../src/tools/backend/workspace_sandbox/linux.rs#L313-L370)覆盖挂载选项分离、启动失败、非零退出与无回执后重新探测，以及成功后复用结果。[批执行回归](../tests/unit/tools/bash_sandbox.rs#L151-L192)覆盖隔离不可用时拒绝只读和可写 Bash。
+
+### Wave 2：SSH 诊断
+
+<a id="def-tool-11-ssh-exec-logging"></a>
+
+- **`DEF-TOOL-11`（P3，SSH Exec 诊断）**：[SSH 启动参数](../src/tools/backend/ssh_readonly.rs#L373-L425)仅对 `ssh.exec` 使用 `LogLevel=ERROR`，错误仍经原有有界 `stderr` 返回。SFTP 保持 `QUIET`；授权、主机密钥核验和结果契约不变。
+  - [本地 Exec 夹具](../tests/unit/tools/ssh_readonly.rs#L408-L445)核验只传错误日志级别且错误诊断和退出码进入结果；[SFTP 夹具](../tests/unit/tools/ssh_readonly.rs#L314-L406)继续核验静默级别与固定参数。未连接真实 SSH 目标。
 
 ### Wave 2：WebUI 登录
 

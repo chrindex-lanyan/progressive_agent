@@ -31,7 +31,11 @@ from browser_smoke_anthropic_thinking import (MODE as ANTHROPIC_THINKING_DISPLAY
                                               exercise_thinking_display, write_config as write_anthropic_display_config)
 from browser_smoke_catalog_settings import exercise_catalog_settings
 from browser_smoke_harness_settings import exercise_harness_settings, reset_harness_settings
-from browser_smoke_kb_workspace import exercise_kb_workspace_basics, exercise_kb_workspace_first_approval
+from browser_smoke_kb_workspace import (
+    exercise_kb_workspace_basics,
+    exercise_kb_workspace_first_approval,
+    exercise_kb_workspace_saved_revision,
+)
 from browser_smoke_provider_continuation import (
     MODES as PROVIDER_CONTINUATION_MODES,
     exercise_provider_continuation_settings,
@@ -3823,40 +3827,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         item_updates_before_review = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update').length;")
         if 'kb.proposals' in caps_now:
             item_id = exercise_kb_workspace_first_approval(ui, item_updates_before_review)
-            ui.check('saved revision detail starts idle after an approval', "document.querySelector('#settings-kb-revision-detail').hidden&&window.smokeObservations.rpc.filter(x=>x.method==='kb.revision.get').length===0")
-            ui.js("const b=[...document.querySelectorAll('#settings-kb-confidence-rows [data-revision-detail-id]')].at(-1);if(b)b.click();return !!b;")
-            base.wait_for('approved saved revision detail', lambda: ui.js(
-                "return !document.querySelector('#settings-kb-revision-detail').hidden&&document.querySelector('#settings-kb-revision-detail-changes').textContent.includes('Smoke KB body candidate approved.');"))
-            ui.check('saved approval detail uses recorded before and after with an applied-version reference', """(() => {
-              const detail=window.smokeObservations.rpc.filter(x=>x.method==='kb.revision.get'&&x.result).at(-1).result;
-              const approval=window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.approve'&&x.result).at(-1).result;
-              return detail.coverage==='recorded_changes'&&detail.changes.state==='inline'
-                &&detail.changes.value.body.before==='Smoke KB body for search.'
-                &&detail.changes.value.body.after==='Smoke KB body candidate approved.'
-                &&detail.reviews.relationship==='applied_version_reference'
-                &&detail.reviews.entries.some(r=>r.proposal_id===approval.proposal.id&&r.applied_revision===detail.revision.seq)
-                &&document.querySelector('#settings-kb-revision-detail-reviews').textContent.includes('不能据此认定')
-                &&window.smokeObservations.rpc.filter(x=>x.method==='kb.revision.content').length===0;
-            })()""")
-            ui.click('#settings-kb-revision-detail-read')
-            base.wait_for('approved revision original text fragment', lambda: ui.js(
-                "return document.querySelector('#settings-kb-revision-detail-content').textContent.includes('Smoke KB body candidate approved.');"))
-            ui.check('saved revision original text binds the exact record fingerprint and byte range', """(() => {
-              const get=window.smokeObservations.rpc.filter(x=>x.method==='kb.revision.get'&&x.result).at(-1);
-              const part=window.smokeObservations.rpc.filter(x=>x.method==='kb.revision.content'&&x.result).at(-1);
-              return part.params.revision_id===get.result.revision.id&&part.params.fingerprint.sha256===get.result.changes.fingerprint.sha256
-                &&part.result.eof&&part.result.next_offset===new TextEncoder().encode(part.result.text).length
-                &&JSON.parse(part.result.text).body.after==='Smoke KB body candidate approved.'
-                &&document.querySelector('#settings-kb-revision-detail-next').disabled;
-            })()""")
-            ui.driver.set_window_rect(width=438, height=900)
-            ui.navigate_panel('#settings-kb-revision-detail')
-            ui.js("document.querySelector('#settings-kb-revision-detail').scrollIntoView({block:'start'});return true;")
-            ui.check('saved revision detail fits a narrow viewport', "document.documentElement.scrollWidth<=window.innerWidth+1&&document.querySelector('#settings-kb-revision-detail').scrollWidth<=document.querySelector('#settings-kb-revision-detail').clientWidth+1")
-            ui.snapshot(output, 'narrow-dialog-kb-saved-revision', 438, 900, verify=False)
-            ui.driver.set_window_rect(width=1440, height=1000)
-            ui.click('#settings-kb-revision-detail-close')
-            ui.check('closing saved revision detail clears rendered content', "document.querySelector('#settings-kb-revision-detail').hidden&&document.querySelector('#settings-kb-revision-detail-changes').textContent===''&&document.querySelector('#settings-kb-revision-detail-content').textContent===''")
+            exercise_kb_workspace_saved_revision(ui, output)
             ui.js("const e=document.querySelector('#settings-kb-item-body');e.value='Smoke KB body rejected.';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
             ui.type('#settings-kb-proposal-reason', 'Smoke review reject reason')
             ui.click('#settings-kb-proposal-create')

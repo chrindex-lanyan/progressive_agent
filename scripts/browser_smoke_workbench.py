@@ -463,7 +463,7 @@ def exercise_local_overlay(driver, api, endpoint, token, parent, project, siblin
               "document.querySelector('#usage-source').textContent.includes('预算来源：跟随模型') && "
               "document.querySelector('#usage-source').textContent.includes('人工输入上限：未设置') && "
               "document.querySelector('#usage-source').textContent.includes('上下文窗口：模型声明') && "
-              "document.querySelector('#usage-source').textContent.includes('最大输出 256000（模型声明）') && "
+              "document.querySelector('#usage-source').textContent.includes('最大输出 25.6万（256,000）（模型声明）') && "
               "!/model_window|declared|default_fallback/.test(document.querySelector('#usage-source').textContent)")
     ui.panel('#model-panel')
     ui.type('#composer-input', 'local overlay primary probe')

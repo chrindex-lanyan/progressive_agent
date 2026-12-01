@@ -107,7 +107,12 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 <a id="browser-smoke-model-binding"></a>
 
 **模型绑定烟测（已对齐）**：[默认 WebUI](../scripts/browser_smoke_webui.py#L2839-L2845)和[工作台](../scripts/browser_smoke_workbench.py#L456-L460)改按[现有显示契约](../plugins/webui/tests/frontend/model-binding.test.mjs#L43-L80)验证可见模型名与 `title` 中的服务商、请求模型和内部 ID，不再要求可见文案为 `provider / model`。保留选择器、就绪、[保存后持久化及合成请求核验](../scripts/browser_smoke_workbench.py#L483-L506)；不改产品显示。
-- 回环 Firefox 证实原脚本两入口均停在旧绑定断言；修后默认入口通过绑定与就绪、工作台通过默认模型绑定。单次聚焦诊断仅隔离原有用量断言，实测工作台默认与备用模型、保存后内部 ID 和两次合成请求的模型名均正确。完整默认烟测当时停在[提示词输入竞态](#browser-smoke-prompt-input)，完整工作台仍停在用量数值展示断言；两道门禁都保留。
+- 回环 Firefox 证实原脚本两入口均停在旧绑定断言；修后默认入口通过绑定与就绪、工作台通过默认模型绑定。单次聚焦诊断仅隔离原有用量断言，实测工作台默认与备用模型、保存后内部 ID 和两次合成请求的模型名均正确。完整默认烟测当时停在[提示词输入竞态](#browser-smoke-prompt-input)，工作台当时停在用量数值展示断言；后续见[工作台用量来源验收](#browser-smoke-workbench-usage-provenance)。
+
+<a id="browser-smoke-workbench-usage-provenance"></a>
+
+**工作台用量来源烟测（已对齐）**：[原入口](../scripts/browser_smoke_workbench.py#L451-L467)按[现有用量渲染](../plugins/webui/static/views/usage.mjs#L249-L272)核对 `最大输出 25.6万（256,000）（模型声明）`，同时要求缩写、精确值和来源。保留 Core 预算数值及来源、人工上限未设置、上下文来源、禁止显示协议枚举的检查；不改产品或[默认 WebUI 用量烟测](#browser-smoke-usage-counts)。
+- 使用同一 Core/WebUI 二进制的隔离回环 Firefox：改前工作台原入口在该断言处超时；改后通过用量检查，并完成同一流程的默认模型、备用模型持久化及各自合成请求。随后在新建工作台的[工作区行内「+」显示校验](../scripts/browser_smoke_workbench.py#L399-L414)停于 `unnamed session displayed without a form`；这是独立停点，工作台全程尚未通过。
 
 <a id="browser-smoke-prompt-input"></a>
 

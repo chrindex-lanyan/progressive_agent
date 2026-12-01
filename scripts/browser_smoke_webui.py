@@ -3012,21 +3012,29 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     with fixture.lock:
         base.require(fixture.rejected == 0 and fixture.errors == 0 and fixture.probe_rejected == 0, 'fixture errors or rejected requests')
     ui.check('page and observed RPC errors zero', "window.smokeObservations.errors===0&&!window.smokeObservations.rpc.some(x=>x.error||x.transportError)")
+    # The shell shares a gutter, but prose is centered inside the scrollport
+    # and limited to the visual guide's 47rem reading measure.
+    measure_alignment = """(() => {
+      const scroll=document.querySelector('#conversation-scroll');
+      const reader=document.querySelector('#transcript-list')?.getBoundingClientRect();
+      if(!scroll||!reader)return null;
+      const style=getComputedStyle(scroll), paddingLeft=parseFloat(style.paddingLeft);
+      const contentLeft=scroll.getBoundingClientRect().left+scroll.clientLeft+paddingLeft;
+      const contentWidth=scroll.clientWidth-paddingLeft-parseFloat(style.paddingRight);
+      const expectedWidth=Math.min(contentWidth,47*parseFloat(getComputedStyle(document.documentElement).fontSize));
+      const expectedLeft=contentLeft+(contentWidth-expectedWidth)/2;
+      const shell=Object.fromEntries(['.chat-header > div','#composer-input','.composer-controls']
+        .map(s=>[s,document.querySelector(s)?.getBoundingClientRect().left??null]));
+      const lefts=[contentLeft,...Object.values(shell)];
+      const aligned=expectedWidth>0&&lefts.every(Number.isFinite)&&Math.max(...lefts)-Math.min(...lefts)<=1
+        &&Math.abs(reader.left-expectedLeft)<=1&&Math.abs(reader.width-expectedWidth)<=1;
+      return {...shell,'#transcript-list':reader.left,content_left:contentLeft,content_width:contentWidth,
+        reading_width:reader.width,expected_reading_left:expectedLeft,expected_reading_width:expectedWidth,aligned};
+    })()"""
     for name, width, height in [('desktop',1440,1000),('narrow',420,900)]:
         ui.snapshot(output, name, width, height, verify=True)
-        ui.report.setdefault('alignment', {})[name] = ui.js("""return (() => {
-          const lefts={};
-          for(const s of ['.chat-header > div','#transcript-list','#composer-input','.composer-controls']){
-            const e=document.querySelector(s);lefts[s]=e?Math.round(e.getBoundingClientRect().left*10)/10:null;
-          }
-          return lefts;
-        })()""")
-        ui.check(name + ' uses one horizontal spacing rhythm', """(() => {
-          const lefts=['.chat-header > div','#transcript-list','#composer-input','.composer-controls']
-            .map(s=>document.querySelector(s)?.getBoundingClientRect().left)
-            .filter(x=>typeof x==='number');
-          return lefts.length===4 && Math.max(...lefts)-Math.min(...lefts)<=1;
-        })()""")
+        ui.report.setdefault('alignment', {})[name] = ui.js('return ' + measure_alignment + ';')
+        ui.check(name + ' uses one horizontal spacing rhythm', measure_alignment + '?.aligned===true')
         ui.panel('#activity-details')
         ui.report.setdefault('session_pulse_probe', {})[name] = ui.js("""return (()=>{
           const pulse=document.querySelector('#session-pulse'), composer=document.querySelector('#composer-form');

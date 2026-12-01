@@ -3610,10 +3610,17 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             document.querySelector('#settings-system-source').textContent!=='不可得';
         })()""")
         ui.check('harness settings system shows baseline/override semantics', """(() => {
-          const overridden=document.querySelector('#settings-system-overridden').textContent;
-          const semantics=document.querySelector('#settings-system-semantics').textContent;
-          return overridden.includes('相对启动基线') && semantics.includes('全量替换') &&
-            semantics.includes('reset');
+          const panel=document.querySelector('#settings-panel-system');
+          const get=window.smokeObservations.rpc.findLast(x=>x.method==='harness.settings.get'&&x.result)?.result;
+          if(!panel||panel.hidden||get?.semantics?.save!=='full_replace'||get.semantics.reset!=='restore_startup_baseline'
+            ||!Array.isArray(get.overridden))return false;
+          const labels={runtime:'运行参数',prompts:'系统提示',tools:'工具'};
+          if(!get.overridden.every(section=>Object.hasOwn(labels,section)))return false;
+          const overridden=get.overridden.length ? get.overridden.map(section=>labels[section]).join(' · ')
+            : '无（当前设置与启动配置一致）';
+          return panel.querySelector('#settings-system-overridden')?.textContent.trim()==='相对启动基线已覆盖：'+overridden
+            && panel.querySelector('#settings-system-semantics')?.textContent.trim()===
+              '保存会完整替换运行参数、系统提示和工具设置；恢复会重新使用启动时的 TOML 和环境变量配置。';
         })()""")
         ui.click('#settings-tab-tools')
         ui.check('executor cards default collapsed and fold independently', """(() => {

@@ -145,7 +145,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 **Harness 设置页签烟测（已修复）**：[默认直连 Core 的断言](../scripts/browser_smoke_webui.py#L3515-L3540)从成功的 `system.info` 按[现有页签规则](../plugins/webui/static/views/settings.mjs#L2465-L2516)核对具名、可用页签，不将 Team 或工作区设置公告当作独立页签，也不把 Workbench 宿主的通用页计入。保留未公告 Harness 能力时跳过、对话框已打开、`aria-selected` 和非凭据面板不出现密码框的边界；不改产品或步骤。
 - 回环 Firefox 实测有八个可用页签：服务商与模型、接入插件、运行参数、提示词、工具、已归档工作区、资料库、系统；通用页隐藏并禁用，旧公式却要求 10 个。十六个受控对照符合预期，包括同数目错页签、重复 ID、错误暴露或禁用、错误选中状态、密码框、仅 `plugin.status` 的接入页与不全的归档/资料库能力组。诊断后还原页面和只读回执副本，未新增 RPC。
-- 原样默认回环 Firefox 共通过 226 项，越过页签、Harness 读取无写入和系统页只读检查；仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。随后停在[系统页保存/恢复说明](../scripts/browser_smoke_webui.py#L3612-L3617)：同次 Core 回执为 `full_replace` / `restore_startup_baseline`，页面显示「保存会完整替换」和「恢复会重新使用启动时的 TOML 和环境变量配置」，旧断言仍找「全量替换」和 `reset`。截至此处没有 Harness 保存或重置；说明断言另验，目录拆分前后对照仍未完成。
+- 原样默认回环 Firefox 共通过 226 项，越过页签、Harness 读取无写入和系统页只读检查；仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。当时随后停在[系统页保存／恢复说明旧断言](#browser-smoke-harness-semantics)。
+
+<a id="browser-smoke-harness-semantics"></a>
+
+**系统页保存／恢复说明烟测（已修复）**：[断言](../scripts/browser_smoke_webui.py#L3612-L3624)核对可见系统页与最新成功的 `harness.settings.get`：`full_replace` 对应完整替换运行参数、系统提示和工具设置，`restore_startup_baseline` 对应重新使用启动时的 TOML 和环境变量；`overridden` 对应具名覆盖项或无覆盖。不把协议枚举当作页面文案，不改产品和读写顺序，也不新增 RPC。
+- 隔离回环 Firefox 实测修订 `0`、覆盖项 `[]`，页面为「相对启动基线已覆盖：无（当前设置与启动配置一致）」和当前[保存／恢复说明](../plugins/webui/static/views/harness-settings.mjs#L1065-L1069)；旧断言仍要求「全量替换」和 `reset`。16 个受控对照符合预期，含回执缺失、语义错误或互换、错覆盖名和面板隐藏，也确认后续失败回执不替代成功回执、非空覆盖按名称比对；实际 DOM 和观察副本均还原。
+- 原样默认 Firefox 共通过 232 项，越过系统说明、执行器折叠和检测、添加时采用发现结果及数值边界。随后在[选择运行场景](../scripts/browser_smoke_webui.py#L3679-L3696)超时，截图显示该页仍明确「已锁定」、有[解锁入口](../plugins/webui/static/index.html#L288-L290)；没有 Harness 保存或重置。合成模型请求仍为五次，探测一次，零拒绝、流错误或页面错误。解锁交互另验，目录拆分前后对照仍待完成。
 
 - **预期收益**：净减 **~15,000–25,000 LOC** 生产代码（含测试脚本约 **~40,000+ LOC**），RPC 降至 ~120 以内。
 

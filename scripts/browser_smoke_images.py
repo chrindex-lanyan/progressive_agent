@@ -429,7 +429,19 @@ def exercise_images(ui, endpoint, token, workspace, downloads, output, report, o
     ui.click('#composer-attachment-image')
     ui.type('#composer-input', 'Describe this original image.')
     ui.click('#send-btn')
-    ui.check('image input requires explicit model activation and keeps draft', "document.querySelector('#chat-status').classList.contains('is-error')&&document.querySelector('#chat-status').textContent.includes('not activated')&&document.querySelector('#composer-images').value==='images/original.png'&&document.querySelector('#composer-input').value==='Describe this original image.'")
+    ui.check('image input requires explicit model activation and keeps draft', """(() => {
+      const status=document.querySelector('#chat-status');
+      const calls=window.smokeObservations.rpc.filter(x=>x.method==='session.submit');
+      const submit=calls[0];
+      return status.classList.contains('is-error')
+        &&status.textContent==='操作未完成，请重试；若反复失败，请查看 Core 日志。；没有自动重试。'
+        &&calls.length===1&&submit.http===200&&submit.error?.code===-32602
+        &&submit.error.message==='selected model has not activated image input'&&submit.result===undefined
+        &&submit.params.images?.length===1&&submit.params.images[0].path==='images/original.png'
+        &&submit.params.text==='Describe this original image.'
+        &&document.querySelector('#composer-images').value==='images/original.png'
+        &&document.querySelector('#composer-input').value==='Describe this original image.';
+    })()""")
     with fixture.lock:
         base.require(fixture.count == 0, 'inactive vision reached provider')
     ui.menu_click('#settings-btn')

@@ -123,7 +123,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 **提示词输入烟测（已修复）**：会话恢复对账后，输入控件可能仍短暂禁用。[键入助手](../scripts/browser_smoke_webui.py#L348-L356)只复用原有有界等待，等元素启用后按原文发送 WebDriver 键入，不要求文件选择控件有可见布局盒。[顺序回归](../scripts/test_browser_smoke_webui.py#L24-L45)在旧助手上会因抢先键入失败；不改产品、既有断言或视觉边界。
 - 未加诊断的回环 Firefox 默认入口通过 12 项提示词相关检查，覆盖重连保留草稿、原文与尾空格、追加生效来源、清除恢复继承；三次 `session.prompt.set` 参数与回执逐字核对，未触发额外模型请求或探测。窄屏截图实测宽 500 px。当时完整默认入口随后停在[旧桌面对齐断言](#browser-smoke-horizontal-spacing)，未到目录设置段。
-- 已启用视觉的临时回环夹具通过原生 PNG 选择及原字节摘要检查，未发送消息或模型请求。完整图片模式在改动前后均停在未启用视觉的拒绝提示断言，Core 均拒绝提交且模型请求为零；单独处理该门禁，不将这次聚焦选择视为完整上传旅程通过。
+- 已启用视觉的临时回环夹具通过原生 PNG 选择及原字节摘要检查，未发送消息或模型请求。当时完整上传模式仍停在[未启用视觉的拒绝检查](#browser-smoke-inactive-image-submit)，聚焦选择不等于完整上传旅程通过。
+
+<a id="browser-smoke-inactive-image-submit"></a>
+
+**视觉未启用的图片提交（已验收）**：[烟测关口](../scripts/browser_smoke_images.py#L432-L446)分别验证[界面通用失败提示](../plugins/webui/static/rpc.mjs#L87-L113)与[Core 精确拒绝](../src/runtime/controls.rs#L225-L239)：激活前恰一次 `session.submit`，HTTP 200、JSON-RPC `-32602`，原因为 `selected model has not activated image input`，无成功回执或模型调用。提交的正文和单张图片路径必须与输入框内保留的原值均一致。只改此只读判定，显式激活、零模型请求和上传检查不变。
+- 同一 Core/WebUI 二进制的隔离 Firefox 中，旧版上传在此误报；真实拒绝、正文与图片草稿均已存在。修后两种图片模式都通过拒绝检查与显式激活；路径图片模式完整通过 15 项，保留重试操作 ID，预览和下载仍使用原字节，仅一次合成模型请求。
+- 本地上传随后停在[能力徽标与选择器启用检查](../scripts/browser_smoke_images.py#L128-L140)（已通过 7 项），尚未发起任何上传 RPC 或模型调用。完整上传未验收，该停点单独跟踪。
 
 <a id="browser-smoke-horizontal-spacing"></a>
 

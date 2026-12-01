@@ -41,7 +41,7 @@ from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE,
                                             exercise_goal, exercise_personal_plan, exercise_thinking,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
 from browser_smoke_team_activity import exercise_idle_team_stop, exercise_narrow_team_activity
-from browser_smoke_team_auto_dispatch import exercise_auto_terminal_member
+from browser_smoke_team_auto_dispatch import exercise_auto_terminal_member, save_ready_auto_task
 from browser_smoke_team_blackboard import exercise_team_blackboard
 from browser_smoke_team_overview import exercise_initial_team_reads, exercise_team_overview
 from browser_smoke_team_queue import (
@@ -3444,40 +3444,12 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             auto_member, auto_member_id, auto_member_view = exercise_auto_terminal_member(
                 api, scope, report, fixture, expected_requests, read_fixture_team_member)
 
-            def save_ready_auto_task(label, subject, description, before_tasks, *, terminal_status, terminal_label):
-                task_spec = {'subject': subject, 'description': description, 'assignment_mode': 'auto', 'blocked_by': []}
-                task_save = {'jsonrpc': '2.0', 'id': uuid4().hex, 'method': 'team.task.save',
-                             'params': {**scope, 'task': task_spec}}
-                read_mark = ui.js('return window.smokeObservations.rpc.length;')
-                http, reply = api.post('/rpc', task_save)
-                base.require(http == 200 and isinstance(reply, dict) and reply.get('jsonrpc') == '2.0'
-                             and reply.get('id') == task_save['id'] and 'error' not in reply
-                             and isinstance(reply.get('result'), dict),
-                             label + ': save did not return a correlated success')
-                task = reply['result']
-                task_id, revision = task['id'], task['revision']
-                expected = dict(task_spec, status='pending', owner_member_id=None, revision=0, tools=False,
-                                team_id=auto_member['team_id'])
-                # The coordinator may claim or settle the task before a browser read returns.
-                view = check_team_queue_task(label, scope['session_id'], task, expected, '待处理', later=(
-                    ({'status': 'in_progress', 'owner_member_id': auto_member_id, 'revision': revision + 1}, '进行中'),
-                    ({'status': terminal_status, 'revision': revision + 2}, terminal_label),
-                ))
-                base.require([t for t in view['tasks'] if t['id'] != task_id] == before_tasks
-                             and ui.js("return window.smokeObservations.rpc.slice(arguments[0])"
-                                       ".filter(c=>c.method.startsWith('team.')).every(c=>c.params?.session_id===arguments[1]"
-                                       "&&['team.get','team.message.list'].includes(c.method));", read_mark, scope['session_id']),
-                             label + ': changed another task or the browser wrote to the Team queue')
-                return {
-                    'task_save_rpc': {**task_save, **reply, 'http': http, 'source': 'isolated_fixture'},
-                    'observed_task': next(t for t in view['tasks'] if t['id'] == task_id),
-                }
-
             with fixture.lock:
                 fixture.auto_member_context = base.AUTO_MEMBER_CONTEXT
                 fixture.auto_task_input = base.AUTO_TASK_SUBJECT + "\n\n" + base.AUTO_TASK_DESCRIPTION
             report['stage'] = 'save the first ready auto task in the isolated Core fixture'
             success_admission = save_ready_auto_task(
+                ui, api, scope, check_team_queue_task, auto_member,
                 'ready auto task saves unowned and reads back by id in the Team queue',
                 base.AUTO_TASK_SUBJECT, base.AUTO_TASK_DESCRIPTION, auto_member_view['tasks'],
                 terminal_status='completed', terminal_label='已完成')
@@ -3752,6 +3724,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                          'auto failure RPC baseline counters missing')
             report['stage'] = 'save the second ready auto task in the isolated 503 fixture'
             failure_admission = save_ready_auto_task(
+                ui, api, scope, check_team_queue_task, auto_member,
                 '503 auto task saves unowned and reads back by id in the Team queue',
                 base.AUTO_FAILURE_TASK_SUBJECT, base.AUTO_FAILURE_TASK_DESCRIPTION,
                 auto_success_team_get['result']['tasks'], terminal_status='blocked', terminal_label='阻塞')

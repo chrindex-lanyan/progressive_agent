@@ -10,8 +10,8 @@
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（3 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（9 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（17 项）** | **11** |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（8 项） | 3 |
+| **合计** | **0** | **0** | **6** | **5 组（16 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -73,8 +73,8 @@
 - **位置**：[src/storage/kb.rs:5619,5853-5892](../src/storage/kb.rs#L5853-L5892)、[src/storage/kb_quota.rs:301-314](../src/storage/kb_quota.rs#L301-L314)
 - **修复方案（`S`–`M`）**：`RELEASE merge_unit` 前校验配额，超额回滚 savepoint 并落库 `partial`（或随 `S-2` 退役合并引擎与配额表）。
 
-#### `[P3] DEF-UI-07` 残余清理项（9 项）
-- **`Quick Fix`**（全部 9 项）：[src/runtime.rs:2930,2936](../src/runtime.rs#L2930) 删已退役 `kb_*_delete`；[transport.rs:733-754](../plugins/webui/src/transport.rs#L733-L754) 补 `Cross-Origin-Opener-Policy: same-origin`；[settings.mjs:1017-1028](../plugins/webui/static/views/settings.mjs#L1017-L1028) 未改草稿禁保存；[kb.mjs:510,3900,4555](../plugins/webui/static/views/kb.mjs#L510) 格式化百分比与 score；[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[actions.mjs:361-370](../plugins/webui/static/actions.mjs#L361-L370) 对账落库后清除旧超时横幅；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
+#### `[P3] DEF-UI-07` 残余清理项（8 项）
+- **`Quick Fix`**（全部 8 项）：[transport.rs:733-754](../plugins/webui/src/transport.rs#L733-L754) 补 `Cross-Origin-Opener-Policy: same-origin`；[settings.mjs:1017-1028](../plugins/webui/static/views/settings.mjs#L1017-L1028) 未改草稿禁保存；[kb.mjs:510,3900,4555](../plugins/webui/static/views/kb.mjs#L510) 格式化百分比与 score；[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[actions.mjs:361-370](../plugins/webui/static/actions.mjs#L361-L370) 对账落库后清除旧超时横幅；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
 
 ---
 
@@ -151,6 +151,11 @@
   - 条目归档与提案创建[共用待审判定](../src/storage/kb.rs#L2999-L3012)；[双作用域回归](../tests/unit/kb.rs#L8813)确认有未归档待审提案时返回 `kb_proposal_pending`，条目、提案、审计不变，处理后可归档。
   - [提案审批](../src/storage/kb.rs#L4196-L4204)区分遗留已归档与缺失目标。[临时库](../tests/unit/kb.rs#L8929)确认前者返回 `kb_item_archived` 且不写入，仍可拒绝；后者和[已批准回放](../tests/unit/kb.rs#L8903-L8908)维持原行为。[WebUI 回归](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L750)确认中文提示、拒绝可用且不自动重试。
 - **`DEF-KB-08`（P2，`KB-010/011`）**：[条目](../src/storage/kb.rs#L11991-L12033)和[变更提案](../src/storage/kb.rs#L12191-L12231)快照透传已有 `archived` 布尔值，保留独立的 `status` 和原有导出范围。[Core 下载回归](../tests/kb_export.rs#L753)确认同一条目和提案归档前为 `false`、归档后仍在 ZIP 中且为 `true`；[导出契约](implementation/m1-contract.md#kb-export)已明确此字段。
+
+<a id="def-ui-07-retired-kb-help-names"></a>
+
+- **`DEF-UI-07`（P3，已退役 KB 模型工具名）**：仅从[运行时旧帮助参数白名单](../src/runtime.rs#L2910-L2955)移除 `kb_item_delete`、`kb_global_item_delete`，不再把它们当成可查帮助的名称。继续保留[历史回放身份核验](../src/runtime.rs#L2668-L2678)所用映射及操作者 `kb.item.delete` RPC；[模型能力边界](implementation/m1-contract.md#kb-model-tools)不变。
+  - [帮助参数回归](../tests/unit/runtime/kb_tools.rs#L132-L159)确认未知名称被拒绝、查阅有效 KB 工具帮助和两条历史映射不变。[模型回归](../tests/unit/runtime/kb_model_delete.rs#L3-L57)仍禁止模型直接删除，[人工 RPC 回归](../tests/unit/kb_item_delete.rs#L11-L82)仍能删除临时条目并幂等回放。
 
 ### Wave 2：Core 会话与 Workbench
 

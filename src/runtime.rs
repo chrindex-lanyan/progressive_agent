@@ -2937,13 +2937,11 @@ fn decode_wire_arguments(name: &str, mut arguments: Value) -> Result<Value, Tool
                         | "kb_proposal_create"
                         | "kb_category_list"
                         | "kb_proposal_create_new"
-                        | "kb_item_delete"
                         | "kb_global_search"
                         | "kb_global_item_get"
                         | "kb_global_category_list"
                         | "kb_global_proposal_create"
                         | "kb_global_proposal_create_new"
-                        | "kb_global_item_delete"
                         | "user_question"
                         | "help"
                 ) {

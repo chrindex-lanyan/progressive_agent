@@ -138,6 +138,7 @@ fn kb_wire_aliases_are_injective_and_help_decodes_canonical_names() {
         ("kb_category_list", "kb.category.list"),
         ("kb_proposal_create_new", "kb.proposal.create_new"),
         ("kb_item_delete", "kb.item.delete"),
+        ("kb_global_item_delete", "kb.global.item.delete"),
     ] {
         assert_eq!(wire_tool_name(core), wire);
         assert_eq!(core_tool_name(wire), core);
@@ -150,6 +151,11 @@ fn kb_wire_aliases_are_injective_and_help_decodes_canonical_names() {
         .unwrap(),
         json!({"names":["kb.search","kb.item.get","kb.proposal.create"]})
     );
+    for retired in ["kb_item_delete", "kb_global_item_delete"] {
+        let error = decode_wire_arguments("help", json!({"names":[retired]})).unwrap_err();
+        assert_eq!(error.code, "unknown_tool");
+        assert!(error.format_error);
+    }
 }
 
 #[tokio::test]

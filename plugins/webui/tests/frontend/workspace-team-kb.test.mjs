@@ -7,6 +7,7 @@ import {createKbView,kbSupported,KB_CAPABILITIES,KB_REVIEW_READ,KB_REVIEW_WRITE,
 import {readFileSync} from 'node:fs';
 import {createPluginStatusView,pluginRestartSupported,pluginRestartAvailable} from '../../static/views/plugin-status.mjs';
 import {scrollTabIntoStrip} from '../../static/views/settings.mjs';
+import {formatLocalTime} from '../../static/time.mjs';
 import {candidateFixtures,candidateContentFixtures,candidatePlanFixture,candidateMappedPlanFixture,candidateReviewFixtures,candidateApplyFixture,candidateId,candidateSummary} from './kb-merge-candidate-fixtures.mjs';
 import {ORGANIZATION_CAPABILITIES,ORGANIZE,ORGANIZATION_GET,ORGANIZATION_LIST} from '../../static/views/kb-organization.mjs';
 import {organizationRecord,completedOrganization,organizationPage,organizationSelection} from './kb-organization-fixtures.mjs';
@@ -2791,6 +2792,7 @@ test('evidence candidate editor defaults off, sends exact replacement set, stabl
   assert.equal(await view.load(), true);
   await waitReview(view);
   await openFirstItem(setup.f);
+  assert.ok(setup.f.node('settings-kb-evidence').textContent.includes('captured：' + formatLocalTime(setup.evidence[0].captured_at)));
   assert.equal(setup.f.node('settings-kb-candidate-evidence').hidden, false);
   assert.equal(setup.f.node('settings-kb-candidate-evidence-enable').checked, false);
   assert.match(setup.f.node('settings-kb-candidate-evidence-status').textContent, /未启用|已清空/);
@@ -2810,6 +2812,7 @@ test('evidence candidate editor defaults off, sends exact replacement set, stabl
   let rows = evidenceRows(setup.f);
   assert.equal(rows.length, 2);
   const first = rows[0];
+  assert.equal(rowField(first, 'captured_at').value, setup.evidence[0].captured_at);
   const locator = rowField(first, 'locator');
   locator.value = 'changed locator one'; locator.oninput();
   setup.f.node('settings-kb-candidate-evidence-add').onclick();
@@ -2899,6 +2902,8 @@ test('evidence candidate diff is ID-based, order-insensitive, new rows always ad
   const diff = setup.f.node('settings-kb-review-diff').textContent;
   assert.match(diff, /active 3 条 · candidate 3 条/);
   assert.match(diff, /added 1 · modified 1 · removed 1 · unchanged 1/);
+  assert.ok(diff.includes('captured=' + formatLocalTime(candidateEvidence[0].captured_at)));
+  assert.ok(diff.includes('captured=' + formatLocalTime(active[1].captured_at)));
   assert.match(diff, /added · 新增（无持久 ID）/);
   assert.match(diff, /modified · id 不变/);
   assert.match(diff, /unchanged/);

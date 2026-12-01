@@ -363,7 +363,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       li.append(head);
       li.append(el(document, 'p', '', message.content));
       if (message.status === 'delivered') li.append(el(document, 'p', 'hint', '已收（不代表已处理）'));
-      if (message.injected_at) li.append(el(document, 'p', 'hint', '已注入：' + message.injected_at));
+      if (message.injected_at) li.append(el(document, 'p', 'hint', '已注入：' + (formatLocalTime(message.injected_at) ?? message.injected_at)));
       if (message.consumed_by) li.append(el(document, 'p', 'hint', '消费步骤：' + message.consumed_by));
       if (message.run_id) li.append(el(document, 'p', 'hint', '成员运行：' + message.run_id));
       if (!message.recipient_member_id) {

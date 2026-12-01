@@ -10,8 +10,8 @@
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（3 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（2 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（10 项）** | **11** |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（1 项） | 3 |
+| **合计** | **0** | **0** | **6** | **5 组（9 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -73,8 +73,7 @@
 - **位置**：[src/storage/kb.rs:5619,5853-5892](../src/storage/kb.rs#L5853-L5892)、[src/storage/kb_quota.rs:301-314](../src/storage/kb_quota.rs#L301-L314)
 - **修复方案（`S`–`M`）**：`RELEASE merge_unit` 前校验配额，超额回滚 savepoint 并落库 `partial`（或随 `S-2` 退役合并引擎与配额表）。
 
-#### `[P3] DEF-UI-07` 残余清理项（2 项）
-- **`Quick Fix`**（1 项）：[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化。
+#### `[P3] DEF-UI-07` 残余清理项（1 项）
 - **待 `S-2` 取舍**（1 项）：[容量摘要](../plugins/webui/static/views/kb.mjs#L494-L504)与[合并预览](../plugins/webui/static/views/kb.mjs#L3888-L3897)的百分比依赖字节配额。若按[S-2 瘦身范围](tier3-slimming-plan.md)退役，随对应 PR 验收，不另改显示；明确保留时再统一格式。
 
 ---
@@ -166,6 +165,11 @@
 
 - **`DEF-UI-07`（P3，KB 草稿清空提示）**：[证据](../plugins/webui/static/views/kb.mjs#L836-L839)与[关系](../plugins/webui/static/views/kb.mjs#L1078-L1083)仍无条件重置，但只在该草稿有未提交编辑时显示清空提示。[条目切换](../plugins/webui/static/views/kb.mjs#L5130-L5172)保留读前失效、读后重新绑定和实际丢弃的提示，关系图不再显示草稿反馈。
   - [回归](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L3077-L3120)和隔离 Firefox 验证首次打开、已启用但未编辑、删空证据行和修改关系后切换；切换仅读取，不提交提案、不改 active 记录。
+
+<a id="def-ui-07-kb-team-local-time"></a>
+
+- **`DEF-UI-07`（P3，KB 与 Team 时间）**：[条目证据卡](../plugins/webui/static/views/kb.mjs#L2821-L2825)、[提案证据差异](../plugins/webui/static/views/kb.mjs#L1028-L1033)和[团队消息注入回执](../plugins/webui/static/views/team.mjs#L362-L368)复用[既有本地时间格式](../plugins/webui/static/time.mjs#L6-L15)。只改有效时间的显示，保留缺值和旧值回退、原始证据编辑值及未注入状态。
+  - [证据卡和编辑器](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L2789-L2816)、[提案差异](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L2881-L2908)和[消息回执](../plugins/webui/tests/frontend/team-message-wake.test.mjs#L122-L137)的非 UTC 回归覆盖显示、编辑原值和未注入不显示。修订时间原已本地化，不改待 `S-2` 取舍的合并视图。
 
 ### Wave 2：Core 会话与 Workbench
 

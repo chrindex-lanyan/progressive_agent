@@ -1028,7 +1028,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     function rowLine(prefix, row, why = '') {
       const rowKey='evidence/'+(evidenceTextOrdinal++);
       card.append(el(document,'p','hint',prefix+(why?' · '+why:'')+' · id='+text(row.id,'（无 ID）')
-        +' · kind='+text(row.kind)+' · captured='+text(row.captured_at,'（无）')));
+        +' · kind='+text(row.kind)+' · captured='+(formatLocalTime(row.captured_at) ?? text(row.captured_at,'（无）'))));
       for(const field of ['locator','excerpt'])reviewTextPages.append(document,card,rowKey+'/'+field,
         field+'=',text(row[field],'（无）'),{previewLimit:1000,label:'证据 '+prefix+' '+field});
     }
@@ -2822,7 +2822,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
         const li = el(document, 'li', 'card');
         li.append(el(document, 'strong', '', text(ev.kind) + ' · ' + text(ev.locator)));
         if (ev.excerpt) li.append(el(document, 'p', '', ev.excerpt));
-        li.append(el(document, 'p', 'hint', 'id：' + ev.id + ' · captured：' + text(ev.captured_at)));
+        li.append(el(document, 'p', 'hint', 'id：' + ev.id + ' · captured：' + (formatLocalTime(ev.captured_at) ?? text(ev.captured_at))));
         const remove = el(document, 'button', 'danger', '移除 evidence');
         remove.type = 'button'; remove.disabled = archived();
         remove.onclick = () => { if (archiveBlocked()) return; void removeEvidence(ev.id); };

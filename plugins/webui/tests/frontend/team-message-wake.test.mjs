@@ -5,6 +5,7 @@ import {Node,descendants} from './fake-dom.mjs';
 import {createState,TEAM_CAPABILITIES} from '../../static/state.mjs';
 import {createTeamView,TEAM_MESSAGE_WAKE_CAPABILITY,teamMessageWakeStatus,teamMessageWakeSupported} from '../../static/views/team.mjs';
 import {messageNode} from '../../static/renderers/messages.mjs';
+import {formatLocalTime} from '../../static/time.mjs';
 
 const WAKE = TEAM_MESSAGE_WAKE_CAPABILITY;
 const BASE_CAPS = [...TEAM_CAPABILITIES];
@@ -128,7 +129,7 @@ test('worker-directed receipts show only evidence returned by the server', async
   await f.view.load();
   const [leaderNote, operatorNote] = f.node('settings-team-messages').children;
   assert.equal(leaderNote.getAttribute('data-message-direction'), 'worker-directed');
-  for (const value of ['已注入：' + injected_at, '消费步骤：' + consumed_by, '成员运行：' + run_id]) {
+  for (const value of ['已注入：' + formatLocalTime(injected_at), '消费步骤：' + consumed_by, '成员运行：' + run_id]) {
     assert.ok(leaderNote.textContent.includes(value));
   }
   assert.match(operatorNote.textContent, /操作者\/外部/);

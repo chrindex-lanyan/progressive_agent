@@ -12,7 +12,7 @@
 1. **先 `S-3`（Team → Subagent）**：`src/storage/team.rs` 与 `team_tools.rs` 直接反向依赖 `kb_change_proposals`、`event_index`、`business_audits`；`workspaces*.rs`/`host.rs` 遍布 Team 启动钩子。若先做 `S-1`，离线迁移器会白白迁移 17 张即将删除的 Team 表；若先做 `S-2`，必须先解开 Team 对 KB 提案表的引用。
    - **关键防误删预警**：主会话的 **Plan / Tasknode**（`session_plans`、`plan_items`、`tasknode_*`）当前寄生在 `src/storage/team.rs`（L3641–3952, L8767–8850）与 `src/team.rs` 中！**第一步（`PR-1`）必须先无损抽离到 `src/plan.rs` + `src/storage/plan.rs`**，再删除 Team。
 2. **再 `S-2`（KB 瘦身）**：`kb_quota.rs` 在 16 张 KB 表上挂了 **50 个 SQLite Trigger**，`kb_organization` 耦合内容寻址资产。先做 `S-2` 可把 KB 表从 21 张压到 9 张、Trigger 归零，再定义 `S-1` 的干净基线 Schema。
-3. **再 `S-1`（SQLite 单源化，退役 JSONL 双写）**：目前打开每个工作区仍会跑 `reconcile()` 全量重扫 JSONL 并重建索引（[已省去已确认日志的重复同步](architecture-review.md#startup-journal-sync)），并常驻最高 64 MiB `journal_cache` + 8 MiB `history_index`，且 `workspaces.rs` 需 `JOIN operations` 过滤未完成双写。先完成 `S-1`，`Storage::open` 降到 **< 10 ms、数 MB 内存**，单进程多工作区切换才能丝滑无负担。
+3. **再 `S-1`（SQLite 单源化，退役 JSONL 双写）**：目前打开每个工作区仍会跑 `reconcile()` 全量重扫 JSONL（[只修复不一致的事件索引](architecture-review.md#startup-event-index)，并[省去已确认日志的重复同步](architecture-review.md#startup-journal-sync)），并常驻最高 64 MiB `journal_cache` + 8 MiB `history_index`，且 `workspaces.rs` 需 `JOIN operations` 过滤未完成双写。先完成 `S-1`，`Storage::open` 降到 **< 10 ms、数 MB 内存**，单进程多工作区切换才能丝滑无负担。
 4. **最后 `S-4`（Core + WebUI 单进程 `--webui`）**：抽出 `CoreBackend` trait 将嵌入式 Axum 直接接到内存 `Arc<Core>` 与进程内 `WorkspaceManager`，彻底退役 3 进程跳板、1 MiB NDJSON 帧限制与 690 行 Loopback HMAC（连带移除 `ring` 依赖）。
 
 ---

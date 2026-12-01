@@ -156,6 +156,170 @@ fn startup_does_not_require_a_writable_acknowledged_journal() {
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
+fn index_rows(store: &Storage) -> Vec<(String, String, String)> {
+    let mut statement = store
+        .db
+        .prepare(
+            "SELECT event_id,session_id,seq FROM event_index ORDER BY session_id,length(seq),seq",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn append_index_note(store: &mut Storage, session: Uuid) -> JournalEvent {
+    let AppendOutcome::Committed(event) = store.append(EventDraft {
+        event_id: Uuid::new_v4(),
+        session_id: session,
+        kind: "audit.note".into(),
+        created_at: now_timestamp(),
+        payload: json!({}),
+    }) else {
+        panic!("test journal append did not commit");
+    };
+    event
+}
+
+#[test]
+fn startup_keeps_verified_index_rows_without_writing_them() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let data = root.path().join("data");
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let session = store.create_session(Uuid::new_v4(), "intact").unwrap().id;
+    for _ in 2..=12 {
+        append_index_note(&mut store, session);
+    }
+    let expected = index_rows(&store);
+    for action in ["INSERT", "UPDATE", "DELETE"] {
+        store
+            .db
+            .execute_batch(&format!(
+                "CREATE TRIGGER reject_index_{action} BEFORE {action} ON event_index
+             BEGIN SELECT RAISE(ABORT, 'clean event index rewritten'); END;"
+            ))
+            .unwrap();
+    }
+    drop(store);
+
+    let before = crate::storage::journal_scan_count_for_test();
+    let store = Storage::open(&data, &workspace).unwrap();
+    assert_eq!(crate::storage::journal_scan_count_for_test() - before, 1);
+    assert_eq!(index_rows(&store), expected);
+}
+
+#[test]
+fn startup_repairs_wrong_owners_bad_sequences_and_orphaned_index_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let data = root.path().join("data");
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let mut sessions = ["one", "two", "three"]
+        .map(|title| store.create_session(Uuid::new_v4(), title).unwrap().id);
+    sessions.sort_unstable();
+    let [first, second, third] = sessions.map(|session| append_index_note(&mut store, session));
+    let expected = index_rows(&store);
+    // Same row counts and same sequences, but two IDs are owned by the wrong
+    // session. The first session must be repairable while the second still has its ID.
+    for (event, session, seq) in [
+        (&first, second.session_id, "99"),
+        (&second, first.session_id, "2"),
+        (&first, second.session_id, "2"),
+    ] {
+        store
+            .db
+            .execute(
+                "UPDATE event_index SET session_id=?1,seq=?2 WHERE event_id=?3",
+                params![session.to_string(), seq, event.event_id.to_string()],
+            )
+            .unwrap();
+    }
+    store
+        .db
+        .execute(
+            "UPDATE event_index SET seq=X'32' WHERE event_id=?1",
+            [third.event_id.to_string()],
+        )
+        .unwrap();
+    let absent = Uuid::new_v4().to_string();
+    store.db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,'1')",
+            params![Uuid::new_v4().to_string(), absent],
+        )
+        .unwrap();
+    drop(store);
+
+    let before = crate::storage::journal_scan_count_for_test();
+    let store = Storage::open(&data, &workspace).unwrap();
+    assert_eq!(
+        crate::storage::journal_scan_count_for_test() - before,
+        sessions.len()
+    );
+    assert_eq!(index_rows(&store), expected);
+
+    // The cache-only exception must not relax checks on authoritative SQL.
+    store.db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE journal_heads SET session_id=?1 WHERE session_id=?2",
+            params![absent, third.session_id.to_string()],
+        )
+        .unwrap();
+    drop(store);
+    let error = Storage::open(&data, &workspace).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("database foreign key violation"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn startup_rejects_cross_journal_id_reuse_before_accepting_the_conflicting_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let data = root.path().join("data");
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let mut sessions =
+        ["one", "two"].map(|title| store.create_session(Uuid::new_v4(), title).unwrap().id);
+    sessions.sort_unstable();
+    let [first, second] = sessions;
+    let mut duplicate = append_index_note(&mut store, first);
+    duplicate.session_id = second;
+    duplicate.checksum = Some(event_digest(&duplicate).unwrap());
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(store.journal_path(second))
+        .unwrap();
+    writeln!(file, "{}", serde_json::to_string(&duplicate).unwrap()).unwrap();
+    drop(file);
+    drop(store);
+
+    let error = Storage::open(&data, &workspace).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("duplicate event identity across journals"),
+        "{error:#}"
+    );
+    let db = Connection::open(data.join(DATABASE_NAME)).unwrap();
+    let receipt: u64 = db
+        .query_row(
+            "SELECT seq FROM journal_heads WHERE session_id=?1",
+            [second.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(receipt, 1);
+}
+
 /// Opt-in local timing, not a CI threshold. Only generated events are used.
 #[test]
 #[ignore = "synthetic wall-clock storage timings; run explicitly with --nocapture"]

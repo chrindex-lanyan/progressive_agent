@@ -811,7 +811,7 @@ impl Storage {
                 ));
             }
             // An identity owned by any other session can never be rebound; the
-            // derived index is rebuilt at open and written with every receipt.
+            // derived index is checked at open and updated with every append.
             if self
                 .indexed_event_owner(draft.event_id)
                 .map_err(storage_error)?
@@ -914,7 +914,12 @@ impl Storage {
             file.flush()?;
             file.sync_all()?;
             sync_dir(path.parent().context("journal parent missing")?)?;
-            self.index_verified(&journal, cache_hit)?;
+            let update = if cache_hit {
+                IndexUpdate::Append
+            } else {
+                IndexUpdate::Replace
+            };
+            self.index_verified(&journal, update)?;
             Ok(())
         })();
         match result {
@@ -1628,69 +1633,108 @@ impl Storage {
         )
     }
 
-    /// Rebuild the derived index from a verified journal. `incremental` is only
-    /// set for a journal that came from the bounded cache and therefore differs
-    /// from the durable receipt by exactly one new event: the old rows are kept
-    /// and only sequences past the receipt are inserted. Everything else keeps
-    /// the full delete-and-reinsert path.
+    /// Commit projections of a verified journal. Only startup compares and repairs
+    /// stale ownership; a live write still inserts strictly, never rebinding IDs.
     pub(super) fn index_verified(
         &mut self,
         journal: &[JournalEvent],
-        incremental: bool,
+        update: IndexUpdate,
     ) -> Result<()> {
         let last = journal.last().context("cannot index empty history")?;
         let title = projected_session_title(journal)?;
         let digest = event_digest(last)?;
         let seq: i64 = last.seq.parse()?;
+        let session_id = last.session_id.to_string();
         let tx = self.db.transaction()?;
-        let prior: Option<u64> = tx
-            .query_row(
-                "SELECT seq FROM journal_heads WHERE session_id=?1",
-                [last.session_id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if incremental {
-            // A cached journal was verified at receipt `prior` and one event was
-            // appended, so this must be the whole difference. Anything else
-            // fails closed instead of silently leaving index rows missing.
-            ensure!(
-                prior.is_none_or(|prior| journal.len() as u64 == prior + 1),
-                "incremental index requires exactly one new event"
-            );
-        } else {
-            tx.execute(
-                "DELETE FROM event_index WHERE session_id=?1",
-                [last.session_id.to_string()],
-            )?;
-        }
-        {
-            let mut insert = tx.prepare_cached(
-                "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,?3)",
-            )?;
+        let reconciling = matches!(update, IndexUpdate::Reconcile);
+        if !reconciling || !event_index_matches(&tx, &session_id, journal)? {
+            let prior = if matches!(update, IndexUpdate::Append) {
+                let prior: Option<u64> = tx
+                    .query_row(
+                        "SELECT seq FROM journal_heads WHERE session_id=?1",
+                        [&session_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                // A cached prefix can differ from its receipt by just one event.
+                ensure!(
+                    prior.is_none_or(|prior| journal.len() as u64 == prior + 1),
+                    "incremental index requires exactly one new event"
+                );
+                prior
+            } else {
+                tx.execute("DELETE FROM event_index WHERE session_id=?1", [&session_id])?;
+                None
+            };
+            let sql = if reconciling {
+                // The verified logs, not the old index, decide ownership. An
+                // index row may still point at a session not yet reconciled.
+                "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,?3)
+                 ON CONFLICT(event_id) DO UPDATE SET session_id=excluded.session_id,seq=excluded.seq"
+            } else {
+                "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,?3)"
+            };
+            let mut insert = tx.prepare_cached(sql)?;
             for event in journal {
                 let event_seq: u64 = event.seq.parse()?;
-                if incremental && prior.is_some_and(|prior| event_seq <= prior) {
+                if prior.is_some_and(|prior| event_seq <= prior) {
                     continue;
                 }
-                insert.execute(params![
-                    event.event_id.to_string(),
-                    event.session_id.to_string(),
-                    event.seq
-                ])?;
+                insert.execute(params![event.event_id.to_string(), session_id, event.seq])?;
             }
         }
         tx.execute("INSERT INTO journal_heads(session_id,seq,event_id,digest) VALUES (?1,?2,?3,?4)
             ON CONFLICT(session_id) DO UPDATE SET seq=excluded.seq,event_id=excluded.event_id,digest=excluded.digest",
-            params![last.session_id.to_string(), seq, last.event_id.to_string(), digest])?;
+            params![session_id, seq, last.event_id.to_string(), digest])?;
         // Both model and operator title events use the same verified projection.
         tx.execute(
             "UPDATE sessions SET title=?1 WHERE id=?2 AND title<>?1",
-            params![title, last.session_id.to_string()],
+            params![title, session_id],
         )?;
         tx.commit()?;
         Ok(())
     }
+}
+
+pub(super) enum IndexUpdate {
+    Replace,
+    Append,
+    Reconcile,
+}
+
+fn event_index_matches(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    journal: &[JournalEvent],
+) -> Result<bool> {
+    use rusqlite::types::ValueRef;
+
+    // The verified journal has contiguous sequences, and the index has a
+    // UNIQUE(session_id,seq) constraint. Compare without sorting or buffering rows.
+    let mut select =
+        tx.prepare_cached("SELECT event_id,seq FROM event_index WHERE session_id=?1")?;
+    let mut rows = select.query([session_id])?;
+    let mut matched = 0;
+    let mut id_buffer = Uuid::encode_buffer();
+    while let Some(row) = rows.next()? {
+        let Ok(seq) = row.get_ref(1)?.as_str() else {
+            return Ok(false);
+        };
+        let Some(event) = seq
+            .parse::<usize>()
+            .ok()
+            .and_then(|seq| seq.checked_sub(1))
+            .and_then(|pos| journal.get(pos))
+        else {
+            return Ok(false);
+        };
+        let event_id = event.event_id.hyphenated().encode_lower(&mut id_buffer);
+        if seq != event.seq.as_str() || row.get_ref(0)? != ValueRef::Text(event_id.as_bytes()) {
+            return Ok(false);
+        }
+        matched += 1;
+    }
+    Ok(matched == journal.len())
 }
 
 #[cfg(test)]

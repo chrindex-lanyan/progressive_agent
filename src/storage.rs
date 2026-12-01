@@ -768,13 +768,17 @@ impl Storage {
     }
 
     fn finish_operation(&mut self, operation: &Operation) -> Result<SessionInfo> {
-        self.finish_operation_journal(operation)?;
+        self.finish_operation_journal(operation, None)?;
         Ok(serde_json::from_value(
             operation.event.payload["session"].clone(),
         )?)
     }
 
-    fn finish_operation_journal(&mut self, operation: &Operation) -> Result<Vec<JournalEvent>> {
+    fn finish_operation_journal(
+        &mut self,
+        operation: &Operation,
+        startup_ids: Option<&mut HashSet<Uuid>>,
+    ) -> Result<()> {
         let session = self
             .find_session(operation.session_id)?
             .context("operation has no session")?;
@@ -818,6 +822,15 @@ impl Storage {
             sync_dir(&self.data_dir.join("sessions"))?;
             sync_dir(&self.data_dir)?;
         }
+        let index_update = if let Some(seen) = startup_ids {
+            ensure!(
+                journal.iter().all(|event| seen.insert(event.event_id)),
+                "duplicate event identity across journals"
+            );
+            journal::IndexUpdate::Reconcile
+        } else {
+            journal::IndexUpdate::Replace
+        };
         if prepared {
             let tx = self.db.transaction()?;
             ensure!(tx.execute(
@@ -826,29 +839,44 @@ impl Storage {
             )? == 1, "prepared operation disappeared");
             tx.commit()?;
         }
-        self.index_verified(&journal, false)?;
+        self.index_verified(&journal, index_update)?;
         self.boundaries
             .insert(session.id, journal::boundary_for(&journal)?);
-        Ok(journal)
+        Ok(())
     }
 
     fn reconcile(&mut self) -> Result<()> {
         self.history_index.clear();
         ensure!(!self.db.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN session_retirements r ON r.session_id=s.id)",[],|r|r.get::<_,bool>(0))?, "retired session reappeared in live state");
-        // Even missing/stale cache rows are disposable. Check authoritative SQL only
-        // after discarding them; a cache FK error must not masquerade as lost history.
-        {
-            let tx = self.db.transaction()?;
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS event_index (
+        self.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS event_index (
                 event_id TEXT PRIMARY KEY NOT NULL,
                 session_id TEXT NOT NULL REFERENCES sessions(id),
-                seq TEXT NOT NULL, UNIQUE(session_id,seq)); DELETE FROM event_index;",
+                seq TEXT NOT NULL, UNIQUE(session_id,seq));",
+        )?;
+        // Only the derived index may have disposable orphans. All authoritative
+        // FK violations still prevent opening, even if cache rows are also bad.
+        let orphaned_index = {
+            let mut check = self.db.prepare("PRAGMA foreign_key_check")?;
+            let mut violations = check.query([])?;
+            let mut orphaned_index = false;
+            while let Some(row) = violations.next()? {
+                ensure!(
+                    row.get::<_, String>(0)? == "event_index",
+                    "database foreign key violation"
+                );
+                orphaned_index = true;
+            }
+            orphaned_index
+        };
+        if orphaned_index {
+            self.db.execute(
+                "DELETE FROM event_index WHERE NOT EXISTS (
+                     SELECT 1 FROM sessions WHERE sessions.id=event_index.session_id
+                 )",
+                [],
             )?;
-            tx.commit()?;
         }
-        let foreign_key_violation = self.db.prepare("PRAGMA foreign_key_check")?.exists([])?;
-        ensure!(!foreign_key_violation, "database foreign key violation");
         let sessions = {
             let mut statement = self.db.prepare(
                 "SELECT id, workspace_id, title, status, created_at, updated_at, interactive FROM sessions ORDER BY id"
@@ -868,14 +896,7 @@ impl Storage {
             let operation = self
                 .operation_for_session(session.id)?
                 .context("session has no creation operation")?;
-            // Reuse the verified (and possibly repaired) journal that just built
-            // the index and committed boundary; do not reopen every log twice.
-            for event in self.finish_operation_journal(&operation)? {
-                ensure!(
-                    global_ids.insert(event.event_id),
-                    "duplicate event identity across journals"
-                );
-            }
+            self.finish_operation_journal(&operation, Some(&mut global_ids))?;
         }
         self.reconcile_business_audits()?;
         self.recover_background_jobs()?;

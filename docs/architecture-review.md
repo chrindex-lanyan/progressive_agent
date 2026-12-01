@@ -155,7 +155,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-runtime-unlock"></a>
 
-**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_webui.py#L3541-L3556)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_webui.py#L3697-L3730)与[恢复](../scripts/browser_smoke_webui.py#L7520-L7530)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
+**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_webui.py#L3541-L3556)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_webui.py#L3697-L3730)与[恢复](../scripts/browser_smoke_webui.py#L7521-L7531)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
 - 原样默认回环 Firefox 通过 239 项，包括 `document` 场景选择、带 `expected_revision=0` 且无凭据的唯一 Harness 保存、保存回执修订 `1`、表单一致和窄屏检查。随后停在[提示词注入说明旧断言](#browser-smoke-prompt-injection)，未到晚段恢复。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
 - 聚焦回环 Firefox 复用同一默认读取、保存、恢复语句，通过 15 项。显式重新读取确认保存修订 `1` 的运行参数、场景、阈值和预算；切页后重新锁定，解锁后以 `expected_revision=1` 恢复，再读取确认修订 `0`、`source=config`、无覆盖及初始值。共一次保存、一次恢复，零模型请求、探测或页面错误。完整默认及目录拆分前后对照仍未验收。
 
@@ -181,7 +181,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 **Team 成员只读展示烟测（已修复）**：[默认步骤](../scripts/browser_smoke_webui.py#L3838-L3861)复用已有认证回环夹具，仅在当前临时会话通过 `team.member.create` 创建一次。需要时原生展开[现行成员区](../plugins/webui/static/index.html#L87-L91)并刷新：将 `team.get` 的请求、响应和团队根会话与夹具会话比对，再以创建回执 ID 核对可见成员的姓名及上下文。没有旧创建表单，也没有浏览器创建请求；不改产品、RPC 或已通过的活动区和显式完成读取。
 - 聚焦回环 Firefox 通过 8 项：创建前无成员，刷新后显示负责人与同 ID 的 `Smoke member`；独立 `team.member.list` 读回该成员，另一临时会话仍为空。18 个受控判定核对会话／成员错配、卡片缺失或关闭、旧表单和浏览器写入，观察副本与 DOM 均还原。浏览器的 Team 请求只有两轮 `team.get`／`team.message.list` 和一次显式完成读取，无模型请求或页面错误；原有[Core 创建与持久化回归](../tests/team_invoke.rs#L286-L315)通过。
-- 原样默认回环 Firefox 通过 246 项，越过成员与显式完成记录读取。之后日志为 `JavascriptException`；聚焦执行下一条[旧消息发送步骤](../scripts/browser_smoke_webui.py#L3876-L3894)，复现已移除的 `#settings-team-message-sender` 导致 `s is null`，未发消息请求。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误；晚段恢复、完整默认及目录拆分前后对照仍未验收。
+- 当时原样默认回环 Firefox 通过 246 项，越过成员与显式完成记录读取，随后报 `JavascriptException`；聚焦原语句确认是已移除的 `#settings-team-message-sender` 导致 `s is null`，未发消息请求。见[消息只读刷新烟测](#browser-smoke-team-messages-read)。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
+
+<a id="browser-smoke-team-messages-read"></a>
+
+**Team 消息只读刷新烟测（已修复）**：[默认步骤](../scripts/browser_smoke_webui.py#L3876-L3895)原生展开[消息列表](../plugins/webui/static/index.html#L109-L112)并刷新，要求当前会话新发 `team.message.list`、`limit=100` 和直接数组回执；核对真实空态或逐条可见正文，不出现旧发送表单，不发浏览器发送或成员调用。Core [拒绝无收件人发送](../src/storage/team.rs#L1883-L1933)，合法的成员投递可能[启动成员](../src/runtime/team_coordinator.rs#L163-L188)，所以不在活跃的默认会话加夹具写入或改停止状态。
+- 聚焦回环 Firefox 通过 10 项、16 个受控判定。消息为空时一次显式刷新返回 `[]`，显示「暂无团队消息」。另确认同一临时会话已停止且不再恢复，隔离客户端仅发一条负责人→已有成员消息；落库 ID、显式发送者、收件人及正文与回执一致。消息通知只引起一次只读刷新；再原生刷新，显示 `worker-directed` 路由、正文与「已收（不代表已处理）」，无注入或消费凭据。负责人输入不变，无成员运行、模型请求或页面错误。既有[Core 投递回归](../tests/team_vertical.rs#L1006-L1069)和[前端消息路由回归](../plugins/webui/tests/frontend/team-message-wake.test.mjs#L105-L137)通过。
+- 原样默认回环 Firefox 通过 247 项，越过消息刷新；下一处是[基础任务保存旧表单](../scripts/browser_smoke_webui.py#L3896-L3910)，等待 `#settings-team-task-subject` 超时。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误；晚段恢复、完整默认及目录拆分前后对照仍未验收。
 
 - **预期收益**：净减 **~15,000–25,000 LOC** 生产代码（含测试脚本约 **~40,000+ LOC**），RPC 降至 ~120 以内。
 

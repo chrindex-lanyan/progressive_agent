@@ -3873,24 +3873,25 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 && document.querySelector('#settings-team-completion-list').textContent.includes('当前没有持久 completion')
                 && !window.smokeObservations.rpc.some(x=>['team.member.invoke','team.task.claim_next','team.task.save','team.member.stop'].includes(x.method));
             })()""")
-        ui.js("document.querySelector('#settings-team-messages-details').open=true;return true;")
-        ui.js("const s=document.querySelector('#settings-team-message-sender');s.value=" + json.dumps(member_id) + ";s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-        ui.type('#settings-team-message-content', 'Smoke team message')
-        ui.click('#settings-team-message-send')
-        base.wait_for('team message listed', lambda: ui.js(
-            "return document.querySelector('#settings-team-messages').textContent.includes('Smoke team message');"))
-        ui.check('team message is explicit and does not auto-invoke a member', """(() => {
-          const send=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.message.send'&&x.result);
-          return !!send && send.params.content==='Smoke team message' && !!send.params.sender_member_id
-            && !window.smokeObservations.rpc.some(x=>x.method==='team.member.invoke');
-        })()""")
+        # Sending into this live fixture could wake a member; only read here.
+        message_reads_before = ui.js("return window.smokeObservations.rpc.filter(c=>c.method==='team.message.list').length;")
+        ui.navigate_panel('#settings-team-messages')
         ui.click('#settings-team-refresh')
-        base.wait_for('team messages reload from direct array response', lambda: ui.js(
-            "return Array.isArray([...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.message.list'&&x.result)?.result)&&document.querySelector('#settings-team-messages').textContent.includes('Smoke team message');"))
-        ui.check('team.message.list array response is rendered after reload', """(() => {
-          const last=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.message.list'&&x.result)?.result;
-          return Array.isArray(last) && last.some(m=>m.content==='Smoke team message')
-            && document.querySelector('#settings-team-messages').textContent.includes('Smoke team message');
+        ui.check('Team messages reload from a scoped read-only array', """(() => {
+          const rpc=window.smokeObservations.rpc;
+          const reads=rpc.filter(c=>c.method==='team.message.list');
+          const last=reads.at(-1), rows=last?.result;
+          const list=document.querySelector('#settings-team-messages');
+          const panel=list?.closest('details');
+          if (reads.length<=""" + str(message_reads_before) + """ || !Array.isArray(rows)
+              || last.params?.session_id!==""" + json.dumps(scope['session_id']) + """ || last.params.limit!==100
+              || !panel?.open || panel.hidden || !list.getClientRects().length) return false;
+          const cards=[...list.querySelectorAll(':scope > .settings-team-message')];
+          return cards.length===rows.length
+            && (rows.length===0 ? list.querySelector(':scope > .empty')?.textContent==='暂无团队消息。'
+              : cards.every((card,i)=>card.querySelector(':scope > p:not(.hint)')?.textContent===rows.at(-1-i).content))
+            && !panel.querySelector('#settings-team-message-sender,#settings-team-message-content,#settings-team-message-send')
+            && !rpc.some(c=>['team.message.send','team.member.invoke'].includes(c.method));
         })()""")
         ui.js("document.querySelector('#settings-team-tasks-details').open=true;return true;")
         ui.type('#settings-team-task-subject', 'Smoke team task')

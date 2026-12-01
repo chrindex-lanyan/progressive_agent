@@ -9781,70 +9781,82 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
                                            'canonical_input': manual_input, 'tools': manual_task['tools'],
                                            'after_ingress_restart': fixture_endpoint != endpoint}
 
-        ui.js("document.querySelector('#settings-team-members-details').open=true;return true;")
-        ui.select('#settings-team-invoke-member', manual_member_id)
-        base.wait_for('manual task selector lists the owned task', lambda: ui.js(
-            "const s=document.querySelector('#settings-team-task-invoke-select');"
-            "return !!s&&!s.disabled&&[...s.options].some(o=>o.value===" + json.dumps(manual_task_id) + ");"))
-        ui.select('#settings-team-task-invoke-select', manual_task_id)
-        ui.check('manual task selection locks exact canonical input and tools', """(() => {
-          const input=document.querySelector('#settings-team-invoke-input');
-          const tools=document.querySelector('#settings-team-invoke-tools');
-          const note=document.querySelector('#settings-team-task-invoke-note');
-          return !!input && input.readOnly===true && input.value===""" + json.dumps(manual_input) + """
-            && !!tools && tools.checked===false && tools.disabled===true
-            && !!note && note.textContent.includes('rev ')
-            && note.textContent.includes('canonical task_input')
-            && note.textContent.includes('best-effort 唤醒 leader');
-        })()""")
-        ui.check('manual task selector excludes auto and non-owned work', """(() => {
-          const select=document.querySelector('#settings-team-task-invoke-select');
-          const values=[...select.options].map(o=>o.value);
-          return values.filter(Boolean).length===1 && values.includes(""" + json.dumps(manual_task_id) + """);
-        })()""")
-        ui.navigate_panel('#settings-team-task-invoke-select')
-        ui.js("document.querySelector('#settings-team-task-invoke-select').scrollIntoView({block:'center'});return true;")
-        ui.snapshot(output, 'desktop-dialog-manual-task-invoke', 1440, 1000, verify=False)
-        ui.driver.set_window_rect(width=438, height=900)
-        base.wait_for('manual task narrow viewport', lambda: ui.js("return window.innerWidth<=500;"))
-        ui.snapshot(output, 'narrow-dialog-manual-task-invoke', 438, 900, verify=False)
-        ui.check('438px manual task controls remain contained', """(() => {
-          const field=document.querySelector('#settings-team-task-invoke-field');
-          return window.innerWidth<=500 && !!field && !field.hidden
-            && field.getBoundingClientRect().width>0
-            && field.scrollWidth<=field.clientWidth+1
-            && document.documentElement.scrollWidth<=window.innerWidth+1;
-        })()""")
-        ui.driver.set_window_rect(width=1440, height=1000)
-        base.wait_for('manual task desktop viewport restored', lambda: ui.js("return window.innerWidth>1000;"))
-
-        fresh_before = ui.js(
-            "return window.smokeObservations.rpc.filter(x=>x.method==='team.get'&&x.result).length;")
+        report['stage'] = 'invoke the admitted manual task once in the isolated Core fixture'
+        base.require(ui.js("return document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId;")
+                     == wake_session_id and wake_api.rpc('team.get', wake_scope) == admitted_team,
+                     'manual task, revision, member or selected Team changed before invocation')
+        manual_call_mark = ui.js('return window.smokeObservations.rpc.length;')
         with fixture.lock:
             fixture.manual_task_input = manual_input
             fixture.manual_member_context = manual_member_context
             fixture.manual_task_id = manual_task_id
             fixture.manual_member_id = manual_member_id
-        ui.click('#settings-team-invoke')
-        base.wait_for('manual task invocation completed through visible UI', lambda: ui.js(
-            "return window.smokeObservations.rpc.some(x=>x.method==='team.member.invoke'&&x.result"
-            "&&x.params.task_id===" + json.dumps(manual_task_id)
-            + "&&x.result.content===" + json.dumps(base.MANUAL_TASK_FINAL) + ");"))
-        ui.check('manual task invoke fresh-reads and sends the exact bound identity', """(() => {
-          const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.member.invoke'&&x.result
-            &&x.params.task_id===""" + json.dumps(manual_task_id) + """);
-          const run=call?.result?.run||{};
-          return !!call && call.params.member_id===""" + json.dumps(manual_member_id) + """
-            && call.params.input===""" + json.dumps(manual_input) + """
-            && call.params.tools===false && call.params.task_id===""" + json.dumps(manual_task_id) + """
-            && run.task_id===""" + json.dumps(manual_task_id) + """ && run.dispatch_id===null
-            && run.status==='completed' && call.result.content===""" + json.dumps(base.MANUAL_TASK_FINAL) + """
-            && window.smokeObservations.rpc.filter(x=>x.method==='team.get'&&x.result).length>""" + str(fresh_before) + """;
-        })()""")
+        manual_call = wake_api.rpc('team.member.invoke', {**wake_scope, 'member_id': manual_member_id,
+                                                         'task_id': manual_task_id, 'input': manual_input, 'tools': False})
+        manual_run = manual_call['run']
+        manual_run_id = manual_run['id']
+        base.require(isinstance(manual_run_id, str) and bool(manual_run_id) and manual_call['invocation_id'] == manual_run_id
+                     and manual_call['member_id'] == manual_run['member_id'] == manual_member_id
+                     and manual_run['team_id'] == wake_team_id and manual_run['task_id'] == manual_task_id
+                     and manual_run['attempt'] == 1 and manual_run['dispatch_id'] is None
+                     and manual_run['input'] == manual_input and manual_call['tools'] is manual_run['tools'] is False
+                     and manual_call['mode'] == 'single_turn' and manual_call['outcome'] == manual_run['status'] == 'completed'
+                     and manual_call['content'] == manual_run['output'] == base.MANUAL_TASK_FINAL,
+                     'manual invocation did not return the scoped single-turn task run')
         with fixture.lock:
-            base.require(fixture.manual_task_body_verified
-                         and fixture.rejected == 0 and fixture.errors == 0,
+            base.require(fixture.manual_task_body_verified and fixture.rejected == fixture.errors == 0,
                          'manual task Provider body or fixture errors differ')
+
+        ui.click(f'.team-member-observe[data-member-id="{manual_member_id}"]')
+        ui.check('manual task observer reads the sole bound run and exact messages without writing', """(() => {
+          const expected=""" + json.dumps({**wake_scope, 'member_id': manual_member_id, 'task_id': manual_task_id,
+                                              'run_id': manual_run_id, 'input': manual_input, 'output': base.MANUAL_TASK_FINAL}) + """;
+          const calls=window.smokeObservations.rpc.slice(""" + str(manual_call_mark) + """).filter(c=>c.method.startsWith('team.'));
+          const read=calls.findLast(c=>c.method==='team.member.observe'&&c.result), view=read?.result, run=view?.runs?.[0];
+          const dialog=document.querySelector('#team-member-observer');
+          const history=view?.history?.messages;
+          const bodies=dialog?.querySelectorAll('#team-observer-history .team-observer-message');
+          const cards=dialog?.querySelectorAll('#team-observer-runs > .card'), card=cards?.[0];
+          const meta=card?.querySelector(':scope > p.hint');
+          const visible=e=>e?.getClientRects().length>0 && getComputedStyle(e).visibility==='visible';
+          return read?.http===200 && view.session_id===expected.session_id && view.member?.id===expected.member_id
+            && read.params.limit===64 && !Object.hasOwn(read.params,'before_message_id') && view.history?.before_message_id===null
+            && view.runs?.length===1 && run.run_id===expected.run_id && run.task_id===expected.task_id
+            && run.status==='completed' && run.dispatch_id===null && view.tools?.length===0
+            && dialog?.open && dialog.querySelector('#team-observer-member').value===expected.member_id
+            && cards.length===1 && visible(meta) && card.querySelector('strong')?.textContent==='已完成'
+            && meta.textContent==='运行：'+run.run_id+' · 任务：'+run.task_id+' · 派发：不可得'
+            && history?.length===2 && bodies.length===2 && ['user','assistant'].every(role=>history.some((m,i)=>
+              m.role===role && m.truncated===false && m.content===(role==='user'?expected.input:expected.output)
+              && visible(bodies[i]) && bodies[i].textContent===m.content))
+            && !dialog.querySelector('input,textarea,[contenteditable=true]')
+            && !document.querySelector('#settings-team-invoke,#settings-team-invoke-member,#settings-team-task-invoke-select')
+            && calls.every(c=>c.params?.session_id===expected.session_id && (['team.get','team.message.list'].includes(c.method)
+              || (c.method==='team.member.observe' && c.params.member_id===expected.member_id)));
+        })()""")
+        ui.snapshot(output, 'desktop-dialog-manual-task-observer', 1440, 1000, verify=False)
+        zoomed = set_narrow_team_viewport()
+        ui.js("document.querySelector('#team-observer-runs > .card').scrollIntoView({block:'center'});return true;")
+        ui.check('438px manual task observer remains contained', """(() => {
+          const dialog=document.querySelector('#team-member-observer[open]');
+          const card=dialog?.querySelector('#team-observer-runs > .card'), box=card?.getBoundingClientRect();
+          return innerWidth===438 && box?.width>0 && box.left>=0 && box.right<=innerWidth
+            && box.bottom>0 && box.top<innerHeight && card.scrollWidth<=card.clientWidth+1
+            && dialog.querySelector('.settings-body').scrollWidth<=dialog.querySelector('.settings-body').clientWidth+1
+            && document.documentElement.scrollWidth<=innerWidth+1;
+        })()""")
+        ui.snapshot(output, 'narrow-dialog-manual-task-observer', 438, 900, preserve_scroll=True)
+        if zoomed:
+            ui.set_page_zoom(1)
+        ui.driver.set_window_rect(width=1440, height=1000)
+        base.wait_for('manual task desktop viewport restored', lambda: ui.js("return window.innerWidth>1000;"))
+        ui.click('#team-observer-close')
+        ui.click('#settings-team-refresh')
+        report['manual_task_call'] = {**wake_scope, 'team_id': wake_team_id, 'member_id': manual_member_id,
+                                      'task_id': manual_task_id, 'task_revision_at_invoke': manual_task_revision,
+                                      'run_id': manual_run_id, 'attempt': manual_run['attempt'], 'dispatch_id': None,
+                                      'invocation_source': 'isolated_fixture', 'tools': manual_run['tools'],
+                                      'observer_width': 438, 'after_ingress_restart': fixture_endpoint != endpoint}
         def manual_notice_ready():
             with fixture.lock:
                 return fixture.manual_completion_body_verified and isinstance(
@@ -9853,6 +9865,8 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
         count(expected_requests + 2,
               'manual task invoke and completion wake add exactly two Provider requests',
               1 + discovery_probes)
+        with fixture.lock:
+            base.require(fixture.attempts == manual_counts[1] + 2, 'manual task member or leader request retried')
         expected_requests += 2
         base.wait_for('manual completion leader response rendered', lambda: ui.js(
             "return document.querySelector('#transcript-list').textContent.includes("
@@ -9893,8 +9907,8 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
           const gets=window.smokeObservations.rpc.filter(x=>x.method==='team.get'&&x.result);
           const task=gets.at(-1).result.tasks.find(t=>t.id===""" + json.dumps(manual_task_id) + """);
           return !!task && task.revision===""" + str(manual_task_revision + 1) + """
-            && window.smokeObservations.rpc.filter(x=>x.method==='team.member.invoke'
-              &&x.params.task_id===""" + json.dumps(manual_task_id) + """).length===1;
+            && !window.smokeObservations.rpc.slice(""" + str(manual_call_mark) + """)
+              .some(x=>['team.member.invoke','team.task.save','team.task.claim_next'].includes(x.method));
         })()""")
         report['manual_task_invoke'] = {
             'capability': 'team.member.task_invoke',
@@ -9915,7 +9929,7 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
             'leader_read_only': True,
             'leader_input_consumed': True,
             'fresh_team_get': True,
-            'canonical_input_locked': True,
+            'canonical_input_verified': True,
             'tools': False,
             'narrow_438': True,
             'real_provider_calls': 0,

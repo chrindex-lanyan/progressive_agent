@@ -358,19 +358,23 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
     def test_manual_task_browser_contract_is_present_and_scoped(self) -> None:
         for needle in [
             "if 'team.member.task_invoke' in caps_now:",
-            "manual task selection locks exact canonical input and tools",
-            "manual task invoke fresh-reads and sends the exact bound identity",
+            "manual task, revision, member or selected Team changed before invocation",
+            "manual task observer reads the sole bound run and exact messages without writing",
             "manual task completion links the independent durable notice",
             "manual task invoke and completion wake add exactly two Provider requests",
+            "manual task member or leader request retried",
             "manual_inputs[0].get('origin') == 'team_manual_completion'",
             "'manual_notice_version': 1,",
             "run.dispatch_id===null",
             "row.notice_input_id=",
-            "narrow-dialog-manual-task-invoke",
+            "narrow-dialog-manual-task-observer",
             "'real_provider_calls': 0",
         ]:
             self.assertIn(needle, self.source)
         manual = self.source[self.source.index("if 'team.member.task_invoke' in caps_now:"):]
+        self.assertEqual(manual.count("wake_api.rpc('team.member.invoke',"), 1)
+        self.assertNotIn("ui.select('#settings-team-invoke-member'", manual)
+        self.assertNotIn("ui.click('#settings-team-invoke'", manual)
         self.assertNotIn("team.completion.wake", manual)
         self.assertNotIn("time.sleep", manual)
 

@@ -1,0 +1,277 @@
+"""Browser smoke checks for the Harness settings center."""
+
+import json
+
+import browser_smoke as base
+
+
+def exercise_harness_settings(ui, output, report, caps_now):
+    ui.open_workspace_settings()
+    ui.check('harness settings center exposes capability-gated tabs', """(() => {
+          const dialog=document.querySelector('#settings-dialog');
+          const nav=dialog?.querySelector('#settings-tabs');
+          if(!dialog?.open||!nav||nav.hidden)return false;
+          // The default smoke connects directly to Core, not to a Workbench host.
+          const caps=new Set(window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result.capabilities);
+          const hasAll=(...required)=>required.every(cap=>caps.has(cap));
+          const expected=['runtime','prompts','tools','system'];
+          if(hasAll('provider.settings.get','provider.settings.save','provider.settings.reset'))expected.push('provider');
+          if(caps.has('ingress.settings.get')||caps.has('plugin.status'))expected.push('ingress');
+          if(hasAll('workspace.get','workspace.list','workspace.archive','workspace.restore'))expected.push('archive');
+          if(hasAll('kb.observe','kb.categories','kb.tags','kb.items','kb.evidence','kb.relations','kb.revisions','kb.search','grant.manage'))expected.push('kb');
+          const tabs=[...nav.querySelectorAll('.settings-tab')], visible=tabs.filter(tab=>!tab.hidden);
+          const selected=visible.map(tab=>tab.getAttribute('aria-selected'));
+          return visible.length===expected.length &&
+            expected.every(name=>visible.some(tab=>tab.id==='settings-tab-'+name)) &&
+            tabs.every(tab=>tab.disabled===tab.hidden) &&
+            selected.every(value=>value==='true'||value==='false') && selected.filter(value=>value==='true').length===1 &&
+            !dialog.querySelector('#settings-panel-runtime input[type=password],#settings-panel-approval input[type=password],#settings-panel-prompts input[type=password],#settings-panel-tools input[type=password],#settings-panel-system input[type=password]');
+        })()""")
+    runtime_locked = (
+        "!document.querySelector('#settings-panel-runtime').hidden && "
+        "document.querySelector('#settings-runtime-max-steps').readOnly && "
+        "document.querySelector('#settings-policy-scenario').disabled && "
+        "document.querySelector('#settings-save').disabled && document.querySelector('#settings-reset').disabled"
+    )
+    ui.js("window.confirm=()=>true;return true;")
+    ui.click('#settings-tab-runtime')
+    ui.check('harness settings get loads runtime without writes', """(() => {
+          const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='harness.settings.get'&&x.result);
+          const writes=window.smokeObservations.rpc.filter(x=>x.method==='harness.settings.save'||x.method==='harness.settings.reset');
+          return !!get && get.result.effective && (""" + runtime_locked + """) &&
+            document.querySelector('#settings-runtime-max-steps').value.length>0 &&
+            writes.length===0 && window.smokeObservations.errors===0 &&
+            !window.smokeObservations.rpc.some(x=>x.error||x.transportError);
+        })()""")
+    ui.check('harness settings exposes the independent L2 toggle', """(() => {
+          const toggle=document.querySelector('#settings-compaction-l2-enabled');
+          const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='harness.settings.get'&&x.result);
+          const effective=get?.result?.effective?.runtime?.compaction?.l2_enabled;
+          const expected=typeof effective==='boolean'?effective:true;
+          return !!toggle && toggle.type==='checkbox' && toggle.checked===expected
+            && !!document.querySelector('label[for="settings-compaction-l2-enabled"]')
+            && document.querySelector('label[for="settings-compaction-l2-enabled"]').textContent.includes('L2');
+        })()""")
+    runtime_original = ui.js("return document.querySelector('#settings-runtime-max-steps').value;")
+    ui.check('failure help threshold follows Core defaults and bounds', """(() => {
+          const threshold=document.querySelector('#settings-failure-help-threshold');
+          return !document.querySelector('#settings-failure-help').hidden && threshold.value==='5'
+            && threshold.min==='1' && threshold.max==='100';
+        })()""")
+    ui.check('context scenario controls follow defaults and Core bounds', """(() => {
+          const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='harness.settings.get'&&x.result);
+          const policy=get?.result?.effective?.runtime?.context_policy;
+          const threshold=document.querySelector('#settings-policy-threshold');
+          return !document.querySelector('#settings-context-policy').hidden && policy?.scenario==='off'
+            && document.querySelector('#settings-policy-scenario').value==='off'
+            && document.querySelector('#settings-policy-explain').checked && threshold.value===''
+            && threshold.min==='1024' && threshold.max==='16777216';
+        })()""")
+    ui.check('cumulative budget form follows Core schema and fixture limits', """(() => {
+          const section=document.querySelector('#settings-cumulative');
+          const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='harness.settings.get'&&x.result);
+          const budget=get?.result?.effective?.runtime?.cumulative;
+          return !!section && !section.hidden && budget?.max_requests===1000000 && budget?.max_tokens===null
+            && document.querySelector('#settings-cumulative-requests').value==='1000000'
+            && document.querySelector('#settings-cumulative-tokens').value===''
+            && JSON.parse(document.querySelector('#settings-cumulative-prices').value).length===0;
+        })()""")
+    ui.snapshot(output, 'desktop-cumulative-budget', 1440, 1000, follow_bottom=False)
+    ui.driver.set_window_rect(width=438, height=900)
+    base.wait_for('cumulative budget narrow viewport', lambda: ui.js('return window.innerWidth<=500;'))
+    ui.js("document.querySelector('#settings-cumulative').scrollIntoView({block:'start'});return true;")
+    ui.check('cumulative budget limits are visible and contained at measured narrow viewport', """(() => {
+          const section=document.querySelector('#settings-cumulative');
+          const area=section.closest('.settings-body').getBoundingClientRect();
+          return window.innerWidth<=500 && section.scrollWidth<=section.clientWidth+1
+            && document.documentElement.scrollWidth<=window.innerWidth+1
+            && ['#settings-cumulative-requests','#settings-cumulative-tokens'].every(s=>{
+              const r=document.querySelector(s).getBoundingClientRect();
+              return r.width>=160 && r.left>=area.left && r.right<=area.right+1
+                && r.top>=area.top && r.bottom<=area.bottom;
+            });
+        })()""")
+    report['cumulative_budget'] = {'narrow_inner_width': ui.js('return window.innerWidth;'),
+                                   'real_provider_calls': 0}
+    ui.snapshot(output, 'narrow-cumulative-budget', 438, 900, follow_bottom=False)
+    ui.driver.set_window_rect(width=1440, height=1000)
+    revision_before = ui.js("return document.querySelector('#settings-system-revision').textContent;")
+    ui.click('#settings-tab-system')
+    ui.check('harness settings system shows revision and read-only facts', """(() => {
+          const revision=document.querySelector('#settings-system-revision').textContent;
+          const data=document.querySelector('#settings-system-data-dir').textContent;
+          const workspace=document.querySelector('#settings-system-workspace-dir').textContent;
+          return /^\\d+$/.test(revision) && data!=='不可得' && workspace!=='不可得' &&
+            document.querySelector('#settings-system-source').textContent!=='不可得';
+        })()""")
+    ui.check('harness settings system shows baseline/override semantics', """(() => {
+          const panel=document.querySelector('#settings-panel-system');
+          const get=window.smokeObservations.rpc.findLast(x=>x.method==='harness.settings.get'&&x.result)?.result;
+          if(!panel||panel.hidden||get?.semantics?.save!=='full_replace'||get.semantics.reset!=='restore_startup_baseline'
+            ||!Array.isArray(get.overridden))return false;
+          const labels={runtime:'运行参数',prompts:'系统提示',tools:'工具'};
+          if(!get.overridden.every(section=>Object.hasOwn(labels,section)))return false;
+          const overridden=get.overridden.length ? get.overridden.map(section=>labels[section]).join(' · ')
+            : '无（当前设置与启动配置一致）';
+          return panel.querySelector('#settings-system-overridden')?.textContent.trim()==='相对启动基线已覆盖：'+overridden
+            && panel.querySelector('#settings-system-semantics')?.textContent.trim()===
+              '保存会完整替换运行参数、系统提示和工具设置；恢复会重新使用启动时的 TOML 和环境变量配置。';
+        })()""")
+    ui.click('#settings-tab-tools')
+    ui.check('executor cards default collapsed and fold independently', """(() => {
+          const card=document.querySelector('#settings-tools-executors .settings-executor');
+          if(!card)return false;
+          const pick=()=>({toggle:document.querySelector('#settings-tools-executors .settings-executor-toggle'),
+            body:document.querySelector('#settings-tools-executors .settings-executor-body')});
+          let item=pick();
+          const initial=item.body.hidden===true&&item.toggle.getAttribute('aria-expanded')==='false';
+          item.toggle.click();
+          item=pick();
+          const expanded=item.body.hidden===false&&item.toggle.getAttribute('aria-expanded')==='true';
+          item.toggle.click();
+          item=pick();
+          return initial&&expanded&&item.body.hidden===true;
+        })()""")
+    if 'tool.executors.discover' in caps_now:
+        base.wait_for('detected executors listed', lambda: ui.js(
+            "return document.querySelectorAll('#settings-detected-executors-list .settings-detected-item').length>0;"))
+        ui.check('tools page shows read-only detected executors without overwriting explicit settings', """(() => {
+              const section=document.querySelector('#settings-detected-executors');
+              const items=[...section.querySelectorAll('.settings-detected-item')];
+              return !section.hidden && items.length>0
+                && items.every(item=>!!item.querySelector('strong')?.textContent
+                  && !!item.querySelector('.settings-detected-program')?.textContent
+                  && /运行时检测|显式配置/.test(item.textContent))
+                && section.querySelectorAll('input,textarea,select').length===0;
+            })()""")
+        report['detected_executors'] = {'rows': ui.js("return document.querySelectorAll('#settings-detected-executors-list .settings-detected-item').length;"), 'write': 'none'}
+    else:
+        report['checks'].append('detected executors skipped (tool.executors.discover not advertised)')
+    if 'tool.executors.discover' in caps_now:
+        ui.click('#settings-add-executor')
+        base.wait_for('new executor form rendered', lambda: ui.js(
+            "return document.querySelectorAll('#settings-tools-executors .settings-executor').length>0;"))
+        ui.check('new executor comes from discovery (python3 preferred), not hardcoded PATH', """(() => {
+              const discover=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='tool.executors.discover'&&x.result);
+              const items=discover?.result?.executors||[];
+              const preferred=items.find(x=>x.name==='python3')||items[0]||{};
+              const cards=[...document.querySelectorAll('#settings-tools-executors .settings-executor')];
+              const card=cards.at(-1);
+              const name=card?.querySelector('input[id$="-name"]');
+              const program=card?.querySelector('input[id$="-program"]');
+              const env=card?.querySelector('textarea[id$="-env"]');
+              return !!card && name?.value===(preferred.name??'')
+                && program?.value===(preferred.program??'')
+                && env?.value==='';
+            })()""")
+        ui.js("const cards=[...document.querySelectorAll('#settings-tools-executors .settings-executor')];cards.at(-1).querySelector('.settings-delete').click();return true;")
+    ui.click('#settings-collapse-all')
+    ui.check('settings collapse-all also closes executor bodies', """(() => {
+          const cards=[...document.querySelectorAll('#settings-tools-executors .settings-executor')];
+          return cards.every(card=>card.querySelector('.settings-executor-body').hidden===true)
+            && [...document.querySelectorAll('#settings-dialog details:not([data-tab-panel])')].every(d=>d.open===false);
+        })()""")
+    ui.click('#settings-tab-runtime')
+    ui.check('server schema drives numeric input bounds', """(() => {
+          const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='harness.settings.get'&&x.result);
+          const fields=get?.result?.schema?.fields||{};
+          const maxSteps=document.querySelector('#settings-runtime-max-steps');
+          const timeout=document.querySelector('#settings-tools-timeout-ms');
+          return !!fields['runtime.max_steps'] && !!fields['tools.timeout_ms']
+            && maxSteps.min===String(fields['runtime.max_steps'].min)
+            && maxSteps.max===String(fields['runtime.max_steps'].max)
+            && timeout.max===String(fields['tools.timeout_ms'].max)
+            && maxSteps.title.length>0;
+        })()""")
+    ui.check('runtime is locked before Harness save', runtime_locked)
+    ui.click('#settings-runtime-edit-toggle')
+    ui.check('explicit unlock enables runtime editing',
+             "!document.querySelector('#settings-runtime-max-steps').readOnly && "
+             "!document.querySelector('#settings-runtime-max-steps').disabled && "
+             "!document.querySelector('#settings-policy-scenario').disabled")
+    ui.js("const e=document.querySelector('#settings-runtime-max-steps');e.value='34';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
+    ui.select('#settings-policy-scenario', 'document')
+    ui.js("const e=document.querySelector('#settings-failure-help-threshold');e.value='2';e.dispatchEvent(new Event('input',{bubbles:true}));return true;")
+    ui.js("const e=document.querySelector('#settings-policy-threshold');e.value='8192';e.dispatchEvent(new Event('input',{bubbles:true}));const c=document.querySelector('#settings-policy-explain');c.checked=false;c.dispatchEvent(new Event('change',{bubbles:true}));return true;")
+    ui.js("for (const [id,value] of [['settings-cumulative-requests','100000'],['settings-cumulative-tokens','1000000000']]) { const e=document.getElementById(id); e.value=value; e.dispatchEvent(new Event('input',{bubbles:true})); } return true;")
+    ui.click('#settings-save')
+    ui.check('harness settings save sends expected_revision without secrets', """(() => {
+          const save=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='harness.settings.save'&&x.result);
+          const s=save?.params?.settings;
+          return !!save && Number.isSafeInteger(save.params.expected_revision) && save.params.expected_revision>=0 &&
+            !!s && Object.keys(s).sort().join(',')==='prompts,runtime,tools' &&
+            s.runtime?.max_steps===34 && s.runtime?.cumulative?.max_requests===100000 && s.runtime?.cumulative?.max_tokens===1000000000 && Array.isArray(s.tools?.executors)===false &&
+            !JSON.stringify(s).match(/api_key|secret|password/i) &&
+            document.querySelector('#settings-status').classList.contains('is-ok') &&
+            document.querySelector('#settings-status').textContent.includes('已保存');
+        })()""")
+    ui.check('scenario settings save preserves typed values and reloaded form', """(() => {
+          const save=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='harness.settings.save'&&x.result);
+          const p=save?.params?.settings?.runtime?.context_policy;
+          return p?.scenario==='document' && p.explain_read_scope===false && p.inspection_reasoning_bytes===8192
+            && document.querySelector('#settings-policy-scenario').value==='document'
+            && document.querySelector('#settings-policy-threshold').value==='8192';
+        })()""")
+    ui.check('failure help threshold saves an integer and reloads', """(() => {
+          const save=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='harness.settings.save'&&x.result);
+          return save?.params?.settings?.runtime?.tool_failure_help_threshold===2
+            && document.querySelector('#settings-failure-help-threshold').value==='2';
+        })()""")
+    ui.js("document.querySelector('#settings-context-policy').scrollIntoView({block:'start'});return true;")
+    ui.snapshot(output, 'desktop-context-policy', 1440, 1000, verify=False)
+    ui.driver.set_window_rect(width=438, height=900)
+    base.wait_for('context policy narrow viewport', lambda: ui.js('return window.innerWidth<=500;'))
+    ui.js("document.querySelector('#settings-context-policy').scrollIntoView({block:'start'});return true;")
+    ui.check('scenario controls fit narrow settings panel', """(() => {
+          const area=document.querySelector('#settings-context-policy').closest('.settings-body').getBoundingClientRect();
+          return ['settings-policy-scenario','settings-policy-threshold'].every(id=>{
+            const r=document.getElementById(id).getBoundingClientRect();return r.width>0&&r.left>=area.left&&r.right<=area.right;
+          });
+        })()""")
+    ui.snapshot(output, 'narrow-context-policy', 438, 900, verify=False)
+    ui.driver.set_window_rect(width=1440, height=1000)
+    ui.click('#settings-tab-prompts')
+    ui.navigate_panel('#settings-builtin-prompt')
+    ui.check('prompt tab shows Core builtin prompt and injection facts', r"""(() => {
+          const response=window.smokeObservations.rpc.findLast(call=>call.result &&
+            ['harness.settings.get','harness.settings.save','harness.settings.reset'].includes(call.method))?.result;
+          const panel=document.querySelector('#settings-panel-prompts');
+          const details=panel?.querySelector('#settings-builtin-prompt-details');
+          const pre=details?.querySelector('#settings-builtin-prompt');
+          const facts=details?.querySelector('#settings-builtin-prompt-capabilities');
+          const note=facts?.textContent||'';
+          const caps=response?.prompt_capabilities, shownCaps=note.split(/[^a-z0-9_]+/i);
+          return panel?.hidden===false && details?.open===true
+            && pre?.getClientRects().length>0 && facts?.getClientRects().length>0
+            && typeof response?.builtin_prompt==='string' && response.builtin_prompt.trim().length>0
+            && pre.textContent===response.builtin_prompt
+            && Array.isArray(caps) && ['tool_schemas','system_context_v1'].every(cap=>caps.includes(cap)&&shownCaps.includes(cap))
+            && /工具定义\s*与当前上下文由 Core 在每次请求中注入/.test(note)
+            && note.includes('本页不编辑、重建或授权工具')
+            && !!panel.querySelector('#settings-prompt-global-builtin')
+            && !!panel.querySelector('#settings-prompt-workspace-builtin');
+        })()""")
+    ui.check('settings does not expose or call a legacy workspace selector', """(() => {
+          const retired=['#workspace-entry','#settings-workspace-dir','#settings-workspace-save'];
+          return retired.every(selector=>!document.querySelector(selector)) &&
+            !window.smokeObservations.rpc.some(x=>x.method?.startsWith('workspace.settings.'));
+        })()""")
+    ui.check('settings contains no team tab or team panel',
+             "!document.querySelector('#settings-tab-team,#settings-panel-team,#settings-dialog #session-team-panel') && !document.querySelector('#settings-team-tabs')")
+    ui.click('#settings-close')
+    return runtime_locked, runtime_original, revision_before
+
+
+def reset_harness_settings(ui, runtime_locked: str, runtime_original: str) -> None:
+    ui.click('#settings-tab-runtime')
+    ui.check('runtime is locked before Harness reset', runtime_locked)
+    ui.click('#settings-runtime-edit-toggle')
+    ui.click('#settings-reset')
+    ui.check('harness settings reset restores startup config', """(() => {
+          const s=document.querySelector('#settings-status');
+          return s.classList.contains('is-ok') && s.textContent.includes('已恢复') &&
+            document.querySelector('#settings-system-source').textContent.includes('服务端启动配置') &&
+            document.querySelector('#settings-runtime-max-steps').value===""" + json.dumps(runtime_original) + """ &&
+            document.querySelector('#settings-restart-banner').hidden;
+        })()""")
+    ui.click('#settings-close')

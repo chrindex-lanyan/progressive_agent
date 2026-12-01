@@ -453,8 +453,9 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "            ui.panel('#session-team-panel')",
             self.source,
         )
-        self.assertNotIn("ui.click('#settings-tab-team')", self.source)
-        self.assertIn("settings contains no team tab or team panel", self.source)
+        harness_source = (ROOT / "scripts" / "browser_smoke_harness_settings.py").read_text(encoding="utf-8")
+        self.assertNotIn("ui.click('#settings-tab-team')", self.source + harness_source)
+        self.assertIn("settings contains no team tab or team panel", harness_source)
 
 
 def completion_body(status: str) -> dict:

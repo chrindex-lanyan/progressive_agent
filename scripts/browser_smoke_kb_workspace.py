@@ -217,3 +217,34 @@ def exercise_kb_workspace_saved_revision(ui, output):
     ui.check('closing saved revision detail clears rendered content', "document.querySelector('#settings-kb-revision-detail').hidden&&document.querySelector('#settings-kb-revision-detail-changes').textContent===''&&document.querySelector('#settings-kb-revision-detail-content').textContent===''")
     base.require(not ui.js("return window.smokeObservations.rpc.slice(arguments[0]).some(c=>c.method.startsWith('kb.'));", mark),
                  'saved revision viewport capture or close called KB RPC')
+
+
+def exercise_kb_workspace_rejection(ui, item_updates_before_review: int) -> None:
+    ui.js("const e=document.querySelector('#settings-kb-item-body');e.value='Smoke KB body rejected.';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
+    ui.type('#settings-kb-proposal-reason', 'Smoke review reject reason')
+    ui.click('#settings-kb-proposal-create')
+    base.wait_for('kb reject candidate created', lambda: ui.js(
+        "return window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.create'&&x.result).length>=2;"))
+    base.wait_for('kb review idle after reject candidate create', lambda: ui.js(
+        "return !document.querySelector('#settings-kb-review-refresh').disabled;"))
+    ui.click('#settings-kb-review-refresh')
+    base.wait_for('kb reject pending card listed', lambda: ui.js(
+        "return !!document.querySelector('#settings-kb-review-list') && document.querySelector('#settings-kb-review-list').textContent.includes('Smoke review reject reason');"))
+    ui.js("const card=[...document.querySelectorAll('#settings-kb-review-list li')].find(li=>li.textContent.includes('Smoke review reject reason'));if(card)card.querySelector('button').click();return !!card;")
+    base.wait_for('kb reject proposal selected and enabled', lambda: ui.js(
+        "const b=document.querySelector('#settings-kb-review-reject');const e=document.querySelector('#settings-kb-review-reject-reason');return !!b&&!b.hidden&&!b.disabled&&!!e&&e.getClientRects().length>0;"))
+    ui.type('#settings-kb-review-reject-reason', 'Smoke review rejected')
+    ui.click('#settings-kb-review-reject')
+    base.wait_for('kb proposal rejected', lambda: ui.js(
+        "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.reject'&&x.result);"))
+    ui.check('kb reject uses proposal CAS and leaves active unchanged', """(() => {
+              const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.reject'&&x.result);
+              const create=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.create'&&x.result&&x.params.reason==='Smoke review reject reason');
+              return !!call && call.params.scope==='workspace'
+                && call.params.proposal_id===create.result.proposal.id
+                && call.params.expected_revision===create.result.proposal.revision
+                && call.params.reason==='Smoke review rejected'
+                && call.result.proposal.status==='rejected'
+                && document.querySelector('#settings-kb-item-detail-json').textContent.includes('Smoke KB body candidate approved.')
+                && window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update').length===""" + str(item_updates_before_review) + """;
+            })()""")

@@ -34,6 +34,7 @@ from browser_smoke_harness_settings import exercise_harness_settings, reset_harn
 from browser_smoke_kb_workspace import (
     exercise_kb_workspace_basics,
     exercise_kb_workspace_first_approval,
+    exercise_kb_workspace_first_evidence_approval,
     exercise_kb_workspace_rejection,
     exercise_kb_workspace_saved_revision,
     exercise_kb_workspace_stale_approval,
@@ -3840,37 +3841,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
               return !!box && (supported ? box.hidden===false : box.hidden===true);
             })()""")
             if ui.js("const s=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.observe.summary'&&x.result);return !!s&&Array.isArray(s.result.proposal_candidate_fields)&&s.result.proposal_candidate_fields.includes('evidence');"):
-                pending_gets = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.get'&&x.result).length;")
-                ui.click('#settings-kb-review-reload-proposal')
-                base.wait_for('kb evidence scenario reloads stale pending proposal', lambda: ui.js(
-                    "return window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.get'&&x.result).length>" + str(pending_gets) + ";"))
-                ui.type('#settings-kb-review-reject-reason', 'Smoke evidence pending cleanup')
-                ui.click('#settings-kb-review-reject')
-                base.wait_for('kb evidence scenario clears stale pending proposal', lambda: ui.js(
-                    "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.reject'&&x.result&&x.params.reason==='Smoke evidence pending cleanup');"))
-                ui.js("const c=document.querySelector('#settings-kb-candidate-evidence-enable');c.checked=true;c.dispatchEvent(new Event('change',{bubbles:true}));return c.checked;")
-                ui.js("document.querySelector('#settings-kb-candidate-evidence-add').click();const row=[...document.querySelectorAll('#settings-kb-candidate-evidence-rows li')].at(-1);const set=(f,v)=>{const e=row.querySelector('[data-evidence-field=\\\"'+f+'\\\"]');e.value=v;e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));};set('kind','url');set('locator','https://example.test/smoke-evidence');set('excerpt','Smoke evidence excerpt');set('captured_at','2026-11-03T12:00:00Z');return row.textContent;")
-                ui.type('#settings-kb-proposal-reason', 'Smoke evidence candidate')
-                ui.click('#settings-kb-proposal-create')
-                base.wait_for('kb evidence candidate created', lambda: ui.js(
-                    "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.create'&&x.result&&x.result.proposal.candidate&&Array.isArray(x.result.proposal.candidate.evidence)&&x.result.proposal.candidate.evidence.length===1);"))
-                ui.check('kb evidence candidate sends new row without browser ID', """(() => {
-                  const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.create'&&x.result&&Array.isArray(x.result.proposal.candidate?.evidence));
-                  const row=call&&call.params.candidate.evidence[0];
-                  return !!row && !Object.hasOwn(row,'id') && row.kind==='url' && row.locator==='https://example.test/smoke-evidence'
-                    && row.captured_at==='2026-11-03T12:00:00Z'
-                    && window.smokeObservations.rpc.filter(x=>x.method==='kb.evidence.add'||x.method==='kb.evidence.remove').length===0
-                    && window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update').length===""" + str(item_updates_before_review + 1) + """;
-                })()""")
-                ui.click('#settings-kb-review-approve')
-                base.wait_for('kb evidence candidate approved', lambda: ui.js(
-                    "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.approve'&&x.result&&x.result.proposal.id===[...window.smokeObservations.rpc].reverse().find(y=>y.method==='kb.proposal.create'&&y.result&&Array.isArray(y.result.proposal.candidate?.evidence))?.result?.proposal?.id);"))
-                ui.check('kb evidence approve applies active evidence without direct evidence RPC', """(() => {
-                  const approve=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.approve'&&x.result);
-                  return !!approve && Array.isArray(approve.result.item?.evidence) && approve.result.item.evidence.length===1
-                    && approve.result.item.evidence[0].locator==='https://example.test/smoke-evidence'
-                    && window.smokeObservations.rpc.filter(x=>x.method==='kb.evidence.add'||x.method==='kb.evidence.remove').length===0;
-                })()""")
+                exercise_kb_workspace_first_evidence_approval(ui, item_updates_before_review)
                 ui.js("const e=document.querySelector('#settings-kb-candidate-evidence-enable');e.checked=true;e.dispatchEvent(new Event('change',{bubbles:true}));return true;")
                 ui.js("const row=[...document.querySelectorAll('#settings-kb-candidate-evidence-rows li')][0];const e=row.querySelector('[data-evidence-field=\\\"locator\\\"]');e.value='https://example.test/smoke-evidence-modified';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
                 ui.navigate_panel('#settings-kb-candidate-evidence')

@@ -10,8 +10,8 @@
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（3 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（1 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（9 项）** | **11** |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 1 | 1 组（1 项） | 2 |
+| **合计** | **0** | **0** | **5** | **5 组（9 项）** | **10** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -68,10 +68,6 @@
 #### `[P2] DEF-KB-06` `KB-004` 旧库既有账本积压从不在启动时裁剪 `［S-2 退役］`
 - **位置**：[src/storage/kb.rs:80-98,10965,11044](../src/storage/kb.rs#L80-L98)
 - **修复方案（`S`）**：活跃工作区/全局 scope 启动时执行一次有界裁剪（或随 `S-2` 直接退役 `kb_audits`/`kb_ops`）。
-
-#### `[P2] DEF-KB-09` KB 合并应用提交阶段触发配额超限时卡死在 `applying` `［S-2 退役］`
-- **位置**：[src/storage/kb.rs:5619,5853-5892](../src/storage/kb.rs#L5853-L5892)、[src/storage/kb_quota.rs:301-314](../src/storage/kb_quota.rs#L301-L314)
-- **修复方案（`S`–`M`）**：`RELEASE merge_unit` 前校验配额，超额回滚 savepoint 并落库 `partial`（或随 `S-2` 退役合并引擎与配额表）。
 
 #### `[P3] DEF-UI-07` 残余清理项（1 项）
 - **待 `S-2` 取舍**（1 项）：[容量摘要](../plugins/webui/static/views/kb.mjs#L494-L504)与[合并预览](../plugins/webui/static/views/kb.mjs#L3888-L3897)的百分比依赖字节配额。若按[S-2 瘦身范围](tier3-slimming-plan.md)退役，随对应 PR 验收，不另改显示；明确保留时再统一格式。
@@ -151,6 +147,11 @@
   - 条目归档与提案创建[共用待审判定](../src/storage/kb.rs#L2999-L3012)；[双作用域回归](../tests/unit/kb.rs#L8813)确认有未归档待审提案时返回 `kb_proposal_pending`，条目、提案、审计不变，处理后可归档。
   - [提案审批](../src/storage/kb.rs#L4196-L4204)区分遗留已归档与缺失目标。[临时库](../tests/unit/kb.rs#L8929)确认前者返回 `kb_item_archived` 且不写入，仍可拒绝；后者和[已批准回放](../tests/unit/kb.rs#L8903-L8908)维持原行为。[WebUI 回归](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L688)确认中文提示、拒绝可用且不自动重试。
 - **`DEF-KB-08`（P2，`KB-010/011`）**：[条目](../src/storage/kb.rs#L11991-L12033)和[变更提案](../src/storage/kb.rs#L12191-L12231)快照透传已有 `archived` 布尔值，保留独立的 `status` 和原有导出范围。[Core 下载回归](../tests/kb_export.rs#L753)确认同一条目和提案归档前为 `false`、归档后仍在 ZIP 中且为 `true`；[导出契约](implementation/m1-contract.md#kb-export)已明确此字段。
+
+<a id="def-kb-09"></a>
+
+- **`DEF-KB-09`（P2）**：旧版 `kb.merge.apply` 在[单元保存点](../src/storage/kb.rs#L5793-L5864)释放前复用[同一字节配额判定](../src/storage/kb_quota.rs#L303-L329)。拒绝时回滚本单元的全部写入，同一事务仅记录任务 `partial` 与单元失败码；原文本上限、已提交单元和普通写入的配额规则不变。
+  - [临时库回归](../tests/unit/kb_merge_groups.rs#L478-L536)确认全局目标或工作区来源满额均返回并保存 `kb_storage_quota_exceeded`，目标内容、修订、证据与用量不变，取消并恢复额度后可重新规划应用。继续沿用[合并契约](implementation/m1-contract.md#kb-merge)；[S-2 的合并与配额退役](tier3-slimming-plan.md#22-s-2kb-回归轻量双层笔记--fts5--人工审批写入21-表--50-trigger--9-表0-trigger)仍按原计划取舍。
 
 <a id="def-ui-07-retired-kb-help-names"></a>
 

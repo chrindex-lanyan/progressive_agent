@@ -476,6 +476,66 @@ fn merge_group_size_failure_rolls_back_every_member_evidence_and_target_revision
 }
 
 #[test]
+fn merge_group_storage_quota_rolls_back_and_persists_partial() {
+    for full_scope in [KbScope::Global, KbScope::Workspace] {
+        let f = fixture();
+        let category = f.category("Quota rollback", None).0;
+        let a = f.item(category, "A", "replacement body", "active").0;
+        let b = f.item(category, "B", "extra content", "active").0;
+        f.ok(
+            "kb.evidence.add",
+            json!({"item_id":b,"kind":"manual","locator":"quota fixture","excerpt":"new evidence"}),
+        );
+        let target = global_item(&f, "Target", "original");
+        f.ok("grant.grant", json!({"scopes":["read"]}));
+        let target_args = json!({"scope":"global","id":target});
+        let before = f.ok("kb.item.get", target_args.clone());
+        let usage = f.service.storage_usage(KbScope::Global).unwrap();
+        let original_limit = f.service.storage_usage(full_scope).unwrap().limit_bytes;
+        let request = group_request(&[a, b], a, target, 1);
+        let plan = f.ok("kb.merge.plan", request.clone());
+        let id = &plan["job"]["id"];
+        let apply_args = json!({"job_id":id,"plan_digest":plan["plan_digest"],"confirm":true});
+        let result =
+            f.service
+                .kb_test_merge_apply_with_after_start_hook(SUBJECT, apply_args, &|| {
+                    // The plan and applying state are already durable. Only the next
+                    // unit should see the tighter byte quota, not the older text limit.
+                    let used = f.service.storage_usage(full_scope).unwrap().estimated_bytes;
+                    f.service.set_storage_limit(full_scope, used).unwrap();
+                });
+        let stored = f.ok("kb.merge.get", json!({"job_id":id}));
+        assert_eq!(
+            stored["job"]["status"], "partial",
+            "{full_scope:?}: {result:?}"
+        );
+        assert_eq!(result.unwrap()["job"], stored["job"]);
+        assert_eq!(stored["job"]["error"]["code"], "kb_storage_quota_exceeded");
+        let units = stored["job"]["units"].as_array().unwrap();
+        assert_eq!(units.len(), 2);
+        assert!(units.iter().all(|unit| unit["status"] == "failed"
+            && unit["error"]["code"] == "kb_storage_quota_exceeded"
+            && unit["applied_revision"].is_null()));
+        assert_eq!(f.ok("kb.item.get", target_args.clone()), before);
+        let after = f.service.storage_usage(KbScope::Global).unwrap();
+        assert_eq!(after.estimated_bytes, usage.estimated_bytes);
+        assert_eq!(after.ledger_bytes, usage.ledger_bytes);
+
+        let cancelled = f.ok(
+            "kb.merge.cancel",
+            json!({"job_id":id,"expected_revision":stored["job"]["revision"]}),
+        );
+        assert_eq!(cancelled["job"]["status"], "cancelled");
+        f.service
+            .set_storage_limit(full_scope, original_limit)
+            .unwrap();
+        let retry = f.ok("kb.merge.plan", request);
+        assert_eq!(apply(&f, &retry)["job"]["status"], "completed");
+        assert_eq!(f.ok("kb.item.get", target_args)["item"]["revision"], 2);
+    }
+}
+
+#[test]
 fn merge_group_source_and_target_changes_reject_whole_group_before_writes() {
     for change_source in [false, true] {
         let f = fixture();

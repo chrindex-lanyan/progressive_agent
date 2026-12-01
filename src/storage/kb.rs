@@ -5601,12 +5601,17 @@ impl Storage {
         let source_id = source_id.to_string();
         let gate = (workspace_id == self.workspace_id).then(|| self.workspace_gate());
         let actor = actor.to_owned();
-        let tx = quota::begin(&mut self.db)?;
+        // Only the unit writes content. Control updates to an existing job
+        // must remain writable even when its source has no quota headroom.
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
         let job = merge_job(&tx, &source_id, job_id)?;
         merge_candidate_plan::require_active_job(&job)?;
         if job.status != "applying" && job.status != "partial" {
             let value = merge_apply_response(&tx, &job)?;
-            tx.commit()?;
+            tx.commit().map_err(storage_error)?;
             return Ok(value);
         }
         let _source_maintenance =
@@ -5622,7 +5627,7 @@ impl Storage {
                     )?;
                     let job = merge_job(&tx, &source_id, job_id)?;
                     let value = merge_apply_response(&tx, &job)?;
-                    tx.commit()?;
+                    tx.commit().map_err(storage_error)?;
                     return Ok(value);
                 }
                 Err(error) => return Err(error),
@@ -5639,7 +5644,7 @@ impl Storage {
             )?;
             let job = merge_job(&tx, &source_id, job_id)?;
             let value = merge_apply_response(&tx, &job)?;
-            tx.commit()?;
+            tx.commit().map_err(storage_error)?;
             return Ok(value);
         }
         if job.cancel_requested != 0 {
@@ -5652,7 +5657,7 @@ impl Storage {
             merge_update_job_state(&tx, job_id, "cancelled", None, true)?;
             let job = merge_job(&tx, &source_id, job_id)?;
             let value = merge_apply_response(&tx, &job)?;
-            tx.commit()?;
+            tx.commit().map_err(storage_error)?;
             return Ok(value);
         }
         let units = merge_units_for_job(&tx, job_id)?;
@@ -5676,7 +5681,7 @@ impl Storage {
                 )?;
                 let job = merge_job(&tx, &source_id, job_id)?;
                 let value = merge_apply_response(&tx, &job)?;
-                tx.commit()?;
+                tx.commit().map_err(storage_error)?;
                 return Ok(value);
             }
             Err(error) if merge_error_code(&error) == "kb_merge_source_policy_stale" => {
@@ -5689,7 +5694,7 @@ impl Storage {
                 )?;
                 let job = merge_job(&tx, &source_id, job_id)?;
                 let value = merge_apply_response(&tx, &job)?;
-                tx.commit()?;
+                tx.commit().map_err(storage_error)?;
                 return Ok(value);
             }
             Err(error) => return Err(error),
@@ -5700,7 +5705,7 @@ impl Storage {
         {
             let code = merge_error_code(&error);
             merge_update_job_state(&tx, job_id, "conflict", Some(&code), true)?;
-            tx.commit()?;
+            tx.commit().map_err(storage_error)?;
             return Err(error);
         }
         let unit = tx
@@ -5738,7 +5743,7 @@ impl Storage {
                 )?;
                 let job = merge_job(&tx, &source_id, job_id)?;
                 let value = merge_apply_response(&tx, &job)?;
-                tx.commit()?;
+                tx.commit().map_err(storage_error)?;
                 return Ok(value);
             }
         }
@@ -5776,7 +5781,7 @@ impl Storage {
             )?;
             let job = merge_job(&tx, &source_id, job_id)?;
             let value = merge_apply_response(&tx, &job)?;
-            tx.commit()?;
+            tx.commit().map_err(storage_error)?;
             return Ok(value);
         };
 
@@ -5786,6 +5791,7 @@ impl Storage {
             None
         };
         let before = usage_bytes(&tx, &job.target_scope_id.to_string()).map_err(storage_error)?;
+        let quota_before = quota::usage(&tx).map_err(storage_error)?;
         tx.execute_batch("SAVEPOINT merge_unit")
             .map_err(storage_error)?;
         let target_scope_id = job.target_scope_id.to_string();
@@ -5823,29 +5829,19 @@ impl Storage {
             ),
             _ => Err(internal()),
         };
-        let committed = match result {
+        let failure = match result {
             Ok(()) => {
                 let after = usage_bytes(&tx, &target_scope_id).map_err(storage_error)?;
                 match enforce_total_growth(before, after, limits, KbScope::Global) {
-                    Ok(()) => {
-                        tx.execute_batch("RELEASE merge_unit")
-                            .map_err(storage_error)?;
-                        Ok(())
-                    }
-                    Err(error) => {
-                        tx.execute_batch("ROLLBACK TO merge_unit; RELEASE merge_unit")
-                            .map_err(storage_error)?;
-                        Err(error)
-                    }
+                    Ok(()) => quota::growth_error(&tx, &quota_before).map_err(storage_error)?,
+                    Err(error) => Some(error),
                 }
             }
-            Err(error) => {
-                tx.execute_batch("ROLLBACK TO merge_unit; RELEASE merge_unit")
-                    .map_err(storage_error)?;
-                Err(error)
-            }
+            Err(error) => Some(error),
         };
-        if let Err(error) = committed {
+        if let Some(error) = failure {
+            tx.execute_batch("ROLLBACK TO merge_unit; RELEASE merge_unit")
+                .map_err(storage_error)?;
             let code = merge_error_code(&error);
             let status = merge_failure_status(&code);
             if let Some(group) = &group {
@@ -5858,10 +5854,13 @@ impl Storage {
                 merge_update_unit(&tx, unit.id, status, None, Some(&code))?;
             }
             merge_update_job_state(&tx, job_id, "partial", Some(&code), false)?;
+        } else {
+            tx.execute_batch("RELEASE merge_unit")
+                .map_err(storage_error)?;
         }
         let job = merge_job(&tx, &source_id, job_id)?;
         let value = merge_apply_response(&tx, &job)?;
-        tx.commit()?;
+        tx.commit().map_err(storage_error)?;
         Ok(value)
     }
 

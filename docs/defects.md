@@ -10,8 +10,8 @@
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（3 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（6 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（14 项）** | **11** |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（5 项） | 3 |
+| **合计** | **0** | **0** | **6** | **5 组（13 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -73,8 +73,8 @@
 - **位置**：[src/storage/kb.rs:5619,5853-5892](../src/storage/kb.rs#L5853-L5892)、[src/storage/kb_quota.rs:301-314](../src/storage/kb_quota.rs#L301-L314)
 - **修复方案（`S`–`M`）**：`RELEASE merge_unit` 前校验配额，超额回滚 savepoint 并落库 `partial`（或随 `S-2` 退役合并引擎与配额表）。
 
-#### `[P3] DEF-UI-07` 残余清理项（6 项）
-- **`Quick Fix`**（5 项）：[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[actions.mjs:361-370](../plugins/webui/static/actions.mjs#L361-L370) 对账落库后清除旧超时横幅；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
+#### `[P3] DEF-UI-07` 残余清理项（5 项）
+- **`Quick Fix`**（4 项）：[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
 - **待 `S-2` 取舍**（1 项）：[容量摘要](../plugins/webui/static/views/kb.mjs#L494-L504)与[合并预览](../plugins/webui/static/views/kb.mjs#L3886-L3896)的百分比依赖字节配额。若按[S-2 瘦身范围](tier3-slimming-plan.md)退役，随对应 PR 验收，不另改显示；明确保留时再统一格式。
 
 ---
@@ -263,6 +263,11 @@
   - **广播滞后**：[原生回归](../plugins/webui/tests/workbench_host.rs#L714)验证窗口保留 256 条，客户端先收到 `events.lagged`（`params.skipped` 为跳过条数），再收保留的事件。[浏览器对账](../plugins/webui/static/events.mjs#L367-L372)按当前工作区和会话重读持久状态，不重连、不用通知推进游标。
   - **批总超时**：两种接入的 HTTP/WS [桥接等待](../plugins/webui/src/transport.rs#L952-L976)保留逐项预算相加，批次封顶 300 秒，单项预算不变。[暂停时钟回归](../plugins/webui/tests/unit/mod.rs#L748)验证原批只转发一次、超时后可读回；超时不取消 Core 执行或回滚写入。批次[不承诺事务](requirement/spec-20261031.md#fr-sys-13)，写请求超时应先核对再决定是否重试。
   - **退出清理**：保留已有待处理 RPC 清理。Workbench [订阅](../plugins/webui/src/workbench_bridge.rs#L18-L44)在最后一个 WebUI 监听退出时移除本地通道，订阅被拒绝也会清理，不再等下次订阅扫表。[配对 socket 回归](../plugins/webui/src/workbench_bridge.rs#L308)验证空通道释放；[原生多标签回归](../plugins/webui/tests/workbench_host.rs#L480-L523)验证同工作区的其他标签仍收事件、HTTP 登录保持。Core 私有连接与上游订阅仍按登录管理，不随单个 WebSocket 退出。
+
+<a id="def-ui-07-submit-timeout"></a>
+
+- **`DEF-UI-07`（P3，发送超时横幅）**：[对账](../plugins/webui/static/actions.mjs#L381-L392)读到同一 `input_operation_id` 的持久用户消息后，只清除该发送留下的超时横幅；[记录先到](../plugins/webui/static/actions.mjs#L129-L135)也不会被迟到的超时提示覆盖。其他操作的错误与附件发送的核对规则不变。
+  - [回归](../plugins/webui/tests/frontend/operation-feedback.test.mjs#L52-L99)覆盖两种抵达顺序、同内容但不同操作标识的消息、文案相同的其他超时，以及已确认后另一操作报错的情况。隔离 Firefox 丢弃一次成功入队的回执，恢复后持久消息仅出现一条，原草稿和旧横幅清除，未重复提交。
 
 ### Wave 2：WebUI 首屏
 

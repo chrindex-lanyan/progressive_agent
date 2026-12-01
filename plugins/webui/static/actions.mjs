@@ -47,16 +47,26 @@ export function confirmLogout(state,dirty,confirm){
 }
 
 export function createActions({state,rpc,render,refresh,loadSessions,onError,imageUploads=null,documentUploads=null,feedback=null,confirm=message=>globalThis.confirm?.(message)===true}) {
+  let inputTimeout=null;
+  function clearInputBanner(node){
+    const banner=$('chat-status');
+    // Status writes replace the text node even if the new error says the same thing.
+    if(node&&banner.childNodes[0]===node){
+      banner.title='';status('chat-status','');
+    }
+  }
   async function action(method,params,{target='chat-status',busy='action',operation=false,accept=null,reject=null,observe=null,project=true,lifecycleChange=false,message='操作已记录；不会自动恢复运行'}={}) {
     if(!state.session||state.busy.has(busy))return;
     if(!state.capabilities.has(method))return status(target,'服务端未声明 '+method+' 能力','is-error');
     const ctx=context(state);state.busy.add(busy);if(lifecycleChange)state.busy.add('lifecycle');render();
+    let submittingNode;
     try{
       if(typeof params==='function'){
         params=await params(ctx);
         if(!params||!current(state,ctx))return;
       }
       status(target,'正在提交… 不会自动重试');
+      submittingNode=$(target).childNodes[0];
       const result=await rpc.call(method,{session_id:ctx.session_id,...(operation?{operation_id:typeof operation==='string'?operation:operationId()}:{}),...params});
       observe?.(result);
       if(!current(state,ctx))return;
@@ -67,7 +77,10 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         else if(result?.metadata&&state.data)state.data.metadata=result.metadata;
       }
       if(accept)accept(result);status(target,typeof message==='function'?message(result):message,'is-ok');refresh();return result;
-    }catch(error){observe?.(null,error);if(current(state,ctx)){reject?.(error);onError(error,target);}}
+    }catch(error){
+      observe?.(null,error);
+      if(current(state,ctx)){if(reject)reject(error,target,submittingNode);else onError(error,target);}
+    }
     finally{if(current(state,ctx)){state.busy.delete(busy);if(lifecycleChange)state.busy.delete('lifecycle');render();}}
   }
   function submitDraft(pending,retry=false){
@@ -104,7 +117,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         // composer instead of dropping focus to BODY (WDC-006).
         $('composer-input').focus?.();
       },
-      reject(error){
+      reject(error,target,submittingNode){
         // Only definite pre-admission failures release the frozen retry.
         const definite=definitivelyRejected(error);
         if(feedback)refresh();
@@ -113,6 +126,13 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
           imageUploads?.reject?.(session,pending.uploadMetadata);
           documentUploads?.reject?.(session,pending.documentMetadata);
         }
+        const timedOut=!pending.hasUploads&&error?.code==='timeout';
+        // If timeline reconciliation already removed this send, do not paint an obsolete error.
+        if(timedOut&&state.pendingSubmissions.get(session)!==pending){
+          clearInputBanner(submittingNode);return;
+        }
+        onError(error,target);
+        if(timedOut)inputTimeout={operation:pending.operation,node:$(target).childNodes[0]};
       },
     });
   }
@@ -226,7 +246,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         return prefix+(budget_exhausted?'核对时会话未手动暂停，但预算已耗尽；本次未启动运行。'
           :'核对时会话未暂停；本次未恢复或启动运行。');
       },
-      reject:()=>refresh()});
+      reject(error,target){refresh();onError(error,target);}});
   }
   async function lifecycle(kind){const e=eligibility(state);if(!e.manage||!['archive','restore','delete'].includes(kind)||(kind==='archive'&&!e.active)||(kind==='restore'&&e.active)||(kind==='delete'&&e.life==='deleted'))return;if(kind==='delete'&&$('delete-confirm').hidden)return;
     return action('session.'+kind,{}, {operation:true,lifecycleChange:true,target:'management-status',accept(){ $('delete-confirm').hidden=true;loadSessions();},message:kind==='restore'?'会话已恢复；仍需显式 Resume，停止、预算与 unknown 不会自动清除':'生命周期操作已记录'});
@@ -363,6 +383,9 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     if(!pending||pending.hasUploads)return;
     for(const row of state.messages.values())if(row.type==='user.message'&&row.input_operation_id===pending.operation){
       state.pendingSubmissions.delete(session);
+      if(inputTimeout?.operation===pending.operation){
+        clearInputBanner(inputTimeout.node);inputTimeout=null;
+      }
       if($('composer-input').value===pending.text){$('composer-input').value='';state.drafts.set(session,'');}
       if($('composer-images')?.value===pending.paths){$('composer-images').value='';state.imageDrafts.set(session,'');}
       return;

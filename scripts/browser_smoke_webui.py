@@ -31,7 +31,7 @@ from browser_smoke_anthropic_thinking import (MODE as ANTHROPIC_THINKING_DISPLAY
                                               exercise_thinking_display, write_config as write_anthropic_display_config)
 from browser_smoke_catalog_settings import exercise_catalog_settings
 from browser_smoke_harness_settings import exercise_harness_settings, reset_harness_settings
-from browser_smoke_kb_workspace import exercise_kb_workspace_basics
+from browser_smoke_kb_workspace import exercise_kb_workspace_basics, exercise_kb_workspace_first_approval
 from browser_smoke_provider_continuation import (
     MODES as PROVIDER_CONTINUATION_MODES,
     exercise_provider_continuation_settings,
@@ -3822,65 +3822,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         ui.js("document.querySelector('#settings-kb-review-details').open=true;return true;")
         item_updates_before_review = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update').length;")
         if 'kb.proposals' in caps_now:
-            base.wait_for('kb proposal queue loaded', lambda: ui.js(
-                "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.list'&&x.result);"))
-            ui.check('kb review capability is independent and queue is available', """(() => {
-              const note=document.querySelector('#settings-kb-review-capability-note').textContent;
-              return note.includes('kb.proposals') && note.includes('kb.review')
-                && document.querySelector('#settings-kb-review-details').hidden===false
-                && !document.querySelector('#settings-kb-review-list').textContent.includes('localStorage');
-            })()""")
-            item_id = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.get'&&x.result)?.result?.item?.id;")
-            item_revision = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.get'&&x.result)?.result?.item?.revision;")
-            ui.js("const e=document.querySelector('#settings-kb-item-body');e.value='Smoke KB body candidate approved.';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
-            ui.type('#settings-kb-proposal-reason', 'Smoke review reason')
-            ui.click('#settings-kb-proposal-create')
-            base.wait_for('kb pending proposal created', lambda: ui.js(
-                "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.create'&&x.result);"))
-            ui.check('kb proposal create sends only changed candidate fields without digest', """(() => {
-              const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.create'&&x.result);
-              const candidate=call?.params?.candidate||{};
-              return !!call && call.params.scope==='workspace'
-                && call.params.target_item_id===""" + json.dumps(item_id) + """
-                && call.params.base_revision===""" + str(item_revision) + """
-                && JSON.stringify(Object.keys(candidate).sort())==='["body"]'
-                && candidate.body==='Smoke KB body candidate approved.'
-                && call.params.reason==='Smoke review reason';
-            })()""")
-            ui.check('kb proposal create omits expected revision and digest', """(() => {
-              const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.create'&&x.result);
-              return !!call && !Object.hasOwn(call.params,'expected_revision') && !Object.hasOwn(call.params,'candidate_digest');
-            })()""")
-            ui.check('kb proposal create leaves active item JSON unchanged', """(() => {
-              return document.querySelector('#settings-kb-item-detail-json').textContent.includes('Smoke KB body for search.');
-            })()""")
-            ui.check('kb proposal create does not call kb.item.update', """(() => {
-              return window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update').length===""" + str(item_updates_before_review) + """;
-            })()""")
-            ui.check('pending proposal leaves active item and search data readable', """(() => {
-              const panel=document.querySelector('#settings-panel-kb');
-              return panel.textContent.includes('Smoke knowledge item')
-                && document.querySelector('#settings-kb-review-list').textContent.includes('待审')
-                && document.querySelector('#settings-kb-review-detail').hidden===false;
-            })()""")
-            ui.check('review detail shows candidate diff against current active value', """(() => {
-              const diff=document.querySelector('#settings-kb-review-diff').textContent;
-              return diff.includes('正文') && diff.includes('当前：Smoke KB body for search.')
-                && diff.includes('候选：Smoke KB body candidate approved.');
-            })()""")
-            ui.click('#settings-kb-review-approve')
-            base.wait_for('kb proposal approved', lambda: ui.js(
-                "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.approve'&&x.result);"))
-            ui.check('kb approve uses proposal revision and refreshes active without item.update', """(() => {
-              const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.approve'&&x.result);
-              const create=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.create'&&x.result);
-              return !!call && call.params.scope==='workspace'
-                && call.params.proposal_id===create.result.proposal.id
-                && call.params.expected_revision===create.result.proposal.revision
-                && call.result.item.body==='Smoke KB body candidate approved.'
-                && document.querySelector('#settings-kb-item-body').value==='Smoke KB body candidate approved.'
-                && window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update').length===""" + str(item_updates_before_review) + """;
-            })()""")
+            item_id = exercise_kb_workspace_first_approval(ui, item_updates_before_review)
             ui.check('saved revision detail starts idle after an approval', "document.querySelector('#settings-kb-revision-detail').hidden&&window.smokeObservations.rpc.filter(x=>x.method==='kb.revision.get').length===0")
             ui.js("const b=[...document.querySelectorAll('#settings-kb-confidence-rows [data-revision-detail-id]')].at(-1);if(b)b.click();return !!b;")
             base.wait_for('approved saved revision detail', lambda: ui.js(

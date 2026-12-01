@@ -1,4 +1,4 @@
-"""Default workspace KB basics driven by the isolated browser smoke."""
+"""Default workspace KB journeys driven by the isolated browser smoke."""
 
 import json
 
@@ -90,3 +90,66 @@ def exercise_kb_workspace_basics(ui):
     base.wait_for('kb tagged item update completed', lambda: ui.js(
         "return document.querySelector('#settings-kb-status').textContent.includes('条目已更新');"))
     return category_id, tag_id
+
+
+def exercise_kb_workspace_first_approval(ui, item_updates_before_review):
+    base.wait_for('kb proposal queue loaded', lambda: ui.js(
+        "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.list'&&x.result);"))
+    ui.check('kb review capability is independent and queue is available', """(() => {
+              const note=document.querySelector('#settings-kb-review-capability-note').textContent;
+              return note.includes('kb.proposals') && note.includes('kb.review')
+                && document.querySelector('#settings-kb-review-details').hidden===false
+                && !document.querySelector('#settings-kb-review-list').textContent.includes('localStorage');
+            })()""")
+    item_id = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.get'&&x.result)?.result?.item?.id;")
+    item_revision = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.get'&&x.result)?.result?.item?.revision;")
+    ui.js("const e=document.querySelector('#settings-kb-item-body');e.value='Smoke KB body candidate approved.';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
+    ui.type('#settings-kb-proposal-reason', 'Smoke review reason')
+    ui.click('#settings-kb-proposal-create')
+    base.wait_for('kb pending proposal created', lambda: ui.js(
+        "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.create'&&x.result);"))
+    ui.check('kb proposal create sends only changed candidate fields without digest', """(() => {
+              const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.create'&&x.result);
+              const candidate=call?.params?.candidate||{};
+              return !!call && call.params.scope==='workspace'
+                && call.params.target_item_id===""" + json.dumps(item_id) + """
+                && call.params.base_revision===""" + str(item_revision) + """
+                && JSON.stringify(Object.keys(candidate).sort())==='["body"]'
+                && candidate.body==='Smoke KB body candidate approved.'
+                && call.params.reason==='Smoke review reason';
+            })()""")
+    ui.check('kb proposal create omits expected revision and digest', """(() => {
+              const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.create'&&x.result);
+              return !!call && !Object.hasOwn(call.params,'expected_revision') && !Object.hasOwn(call.params,'candidate_digest');
+            })()""")
+    ui.check('kb proposal create leaves active item JSON unchanged', """(() => {
+              return document.querySelector('#settings-kb-item-detail-json').textContent.includes('Smoke KB body for search.');
+            })()""")
+    ui.check('kb proposal create does not call kb.item.update', """(() => {
+              return window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update').length===""" + str(item_updates_before_review) + """;
+            })()""")
+    ui.check('pending proposal leaves active item and search data readable', """(() => {
+              const panel=document.querySelector('#settings-panel-kb');
+              return panel.textContent.includes('Smoke knowledge item')
+                && document.querySelector('#settings-kb-review-list').textContent.includes('待审')
+                && document.querySelector('#settings-kb-review-detail').hidden===false;
+            })()""")
+    ui.check('review detail shows candidate diff against current active value', """(() => {
+              const diff=document.querySelector('#settings-kb-review-diff').textContent;
+              return diff.includes('正文') && diff.includes('当前：Smoke KB body for search.')
+                && diff.includes('候选：Smoke KB body candidate approved.');
+            })()""")
+    ui.click('#settings-kb-review-approve')
+    base.wait_for('kb proposal approved', lambda: ui.js(
+        "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.approve'&&x.result);"))
+    ui.check('kb approve uses proposal revision and refreshes active without item.update', """(() => {
+              const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.approve'&&x.result);
+              const create=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.create'&&x.result);
+              return !!call && call.params.scope==='workspace'
+                && call.params.proposal_id===create.result.proposal.id
+                && call.params.expected_revision===create.result.proposal.revision
+                && call.result.item.body==='Smoke KB body candidate approved.'
+                && document.querySelector('#settings-kb-item-body').value==='Smoke KB body candidate approved.'
+                && window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update').length===""" + str(item_updates_before_review) + """;
+            })()""")
+    return item_id

@@ -197,9 +197,15 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-team-blocked-auto"></a>
 
-**Team 阻塞 auto 首次保存烟测（已修复）**：[能力分支](../scripts/browser_smoke_webui.py#L3932-L3949)用同会话隔离 Core 一次提交 `status=blocked` 与 `assignment_mode=auto`，从不先写成 pending。[候选筛选](../src/storage/team.rs#L7425-L7433)与[事务准入](../src/storage/team.rs#L7705-L7713)都要求 pending 才能自动派发。复用[基础队列读回](../scripts/browser_smoke_webui.py#L3896-L3922)，用原生刷新后的新 `team.get` 对账 ID／修订、可见「阻塞」及 `assignment auto`，同时验证 coordinator 可用但没有派发、运行、完成或新增模型尝试。不恢复写控件，不改产品或 RPC。
+**Team 阻塞 auto 首次保存烟测（已修复）**：[首次保存](../scripts/browser_smoke_webui.py#L3932-L3954)用同会话隔离 Core 一次提交 `status=blocked` 与 `assignment_mode=auto`，从不先写成 pending。[候选筛选](../src/storage/team.rs#L7425-L7433)与[事务准入](../src/storage/team.rs#L7705-L7713)都要求 pending 才能自动派发。复用[基础队列读回](../scripts/browser_smoke_webui.py#L3896-L3922)，用原生刷新后的新 `team.get` 对账 ID／修订、可见「阻塞」及 `assignment auto`，同时验证 coordinator 可用但没有派发、运行、完成或新增模型尝试。不恢复写控件，不改产品或 RPC。
 - 聚焦回环 Firefox 通过 7 项和 25 个受控判定。首次回执为 `blocked/auto`、修订 0、无负责人；独立 `team.task.list` 读回同一行，基础待办不变、另一会话仍为空。原生展开和刷新只发读请求；活动成员可用但负责人输入不变，派发／运行／完成均为零，无模型尝试或页面错误。反例覆盖旧或错会话回执、状态／标签错误、隐藏行、意外浏览器写入及非空活动；[Core 手动准入回归](../tests/team_invoke.rs#L3610-L3634)仍覆盖阻塞 auto 不可按手动路径执行。
-- 原样默认回环 Firefox 通过 249 项，越过阻塞 auto 创建；[旧编辑／保留字段步骤](../scripts/browser_smoke_webui.py#L3950-L3966)随后访问已移除的 `#settings-team-task-assignment-mode` 的 `.value`，以 `JavascriptException` 停止。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误；晚段恢复、完整默认及目录拆分前后对照仍未验收。
+- 当时原样默认回环 Firefox 通过 249 项，越过阻塞 auto 创建；[编辑保留旧步骤](#browser-smoke-team-auto-edit)接着访问已移除的 `#settings-team-task-assignment-mode`，以 `JavascriptException` 停止。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
+
+<a id="browser-smoke-team-auto-edit"></a>
+
+**Team 阻塞任务编辑保留烟测（已修复）**：[默认更新](../scripts/browser_smoke_webui.py#L3956-L3966)用首次保存的同一任务 ID 和 `expected_revision`，显式保持 `status=blocked`，完全省略 `assignment_mode`。[Core](../src/storage/team.rs#L2788-L2800)从事务中的原任务保留派发方式，按[修订检查和更新](../src/storage/team.rs#L2903-L2927)推进一版。复用原生队列刷新与阻塞活动断言：回执、同一会话的最新快照和可见「阻塞」／`assignment auto` 一致，无派发、运行、完成或模型尝试。不恢复编辑器，不改产品或 RPC。
+- 聚焦回环 Firefox 通过 8 项，另验证 15 个浏览器对照和 4 个回执反例。真实请求的 `task` 对象只含 ID、标题、描述和 `blocked` 状态，修订由 0 到 1；同一 ID／团队仍为 `blocked/auto`、无负责人。带旧修订的隔离对照被 Core 拒绝，独立 `team.task.list` 读回未变，基础待办和另一会话未受影响。浏览器原生刷新只读，负责人输入、活动和模型尝试无变化；[已有存储修订回归](../tests/team_vertical.rs#L100-L151)仍通过。
+- 原样默认回环 Firefox 通过 250 项并越过该更新；随后在[首次显式认领旧步骤](../scripts/browser_smoke_webui.py#L3967-L3977)设置已移除的 `#settings-team-claim-member` 时出现 `JavascriptException`，未发认领。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误；晚段恢复、完整默认及目录拆分前后对照仍未验收。
 
 - **预期收益**：净减 **~15,000–25,000 LOC** 生产代码（含测试脚本约 **~40,000+ LOC**），RPC 降至 ~120 以内。
 

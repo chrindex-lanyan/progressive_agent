@@ -3931,6 +3931,17 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         base.require(fixture.count == expected_requests, 'basic Team queue task unexpectedly called the model provider')
         if 'team.completion.list' in caps_now:
             team_model_before = fixture.count
+
+            def check_idle_blocked_task(label, saved, expected):
+                snapshot = check_team_queue_task(label, saved, expected, '阻塞')
+                base.require(snapshot['capabilities']['auto_dispatch'] is True
+                             and all(snapshot['activity'][key] == []
+                                     for key in ('active_dispatches', 'active_runs', 'recent_completions')),
+                             label + ': blocked auto task must stay idle even with auto dispatch available')
+                with fixture.lock:
+                    base.require((fixture.count, fixture.attempts) == (team_model_before, expected_requests),
+                                 label + ': unexpectedly called the model provider')
+
             report['stage'] = 'seed an already blocked auto Team task in the isolated Core fixture'
             blocked_task_spec = {
                 'subject': 'Smoke auto blocked task',
@@ -3938,32 +3949,21 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 'status': 'blocked', 'assignment_mode': 'auto',
             }
             blocked_task = api.rpc('team.task.save', {**scope, 'task': blocked_task_spec})
-            blocked_snapshot = check_team_queue_task('explicit auto eligibility stays blocked in the read-only Team queue',
-                                                     blocked_task, dict(blocked_task_spec, owner_member_id=None), '阻塞')
-            base.require(blocked_snapshot['capabilities']['auto_dispatch'] is True
-                         and all(blocked_snapshot['activity'][key] == []
-                                 for key in ('active_dispatches', 'active_runs', 'recent_completions')),
-                         'blocked auto task must stay idle even with auto dispatch available')
-            with fixture.lock:
-                base.require((fixture.count, fixture.attempts) == (team_model_before, expected_requests),
-                             'blocked auto task unexpectedly called the model provider')
-            ui.js("const card=[...document.querySelectorAll('#settings-team-tasks .settings-team-task')].find(x=>x.textContent.includes('Smoke auto blocked task'));const b=card?.querySelector('button');b?.click();return !!b;")
-            ui.check('editing auto starts with preserve rather than replaying auto', """(() => {
-              return document.querySelector('#settings-team-task-assignment-mode').value===''
-                && document.querySelector('#settings-team-task-assignment-note').textContent.includes('服务端当前 assignment_mode：auto');
-            })()""")
-            ui.click('#settings-team-task-save')
-            base.wait_for('auto edit preserves assignment without resending field', lambda: ui.js(
-                "return window.smokeObservations.rpc.filter(x=>x.method==='team.task.save'&&x.result).length>=3&&document.querySelector('#settings-team-tasks').textContent.includes('assignment auto');"))
-            ui.check('auto edit save omits assignment and preserves blocked eligibility', """(() => {
-              const calls=window.smokeObservations.rpc.filter(x=>x.method==='team.task.save'&&x.result);
-              const call=calls.at(-1);
-              return !!call && call.params.task.status==='blocked'
-                && !Object.hasOwn(call.params.task,'assignment_mode')
-                && document.querySelector('#settings-team-tasks').textContent.includes('assignment auto')
-                && !window.smokeObservations.rpc.some(x=>x.method==='team.member.invoke');
-            })()""")
-            base.require(fixture.count == team_model_before, 'auto edit unexpectedly called the model provider')
+            expected_blocked_task = dict(blocked_task_spec, owner_member_id=None)
+            check_idle_blocked_task('explicit auto eligibility stays blocked in the read-only Team queue',
+                                    blocked_task, expected_blocked_task)
+
+            # Update the same task without replaying its stored assignment_mode.
+            report['stage'] = 'edit the blocked Team task without an assignment field'
+            edited_task = api.rpc('team.task.save', {
+                **scope, 'expected_revision': blocked_task['revision'],
+                'task': {'id': blocked_task['id'], 'subject': blocked_task_spec['subject'],
+                         'description': blocked_task_spec['description'], 'status': 'blocked'},
+            })
+            expected_edited_task = dict(expected_blocked_task, id=blocked_task['id'], team_id=blocked_task['team_id'],
+                                       revision=blocked_task['revision'] + 1)
+            check_idle_blocked_task('auto edit omits assignment and preserves blocked eligibility',
+                                    edited_task, expected_edited_task)
         if 'team.task.claim_next' in caps_now:
             ui.js("const s=document.querySelector('#settings-team-claim-member');s.value=" + json.dumps(member_id) + ";s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
             ui.click('#settings-team-claim-next')

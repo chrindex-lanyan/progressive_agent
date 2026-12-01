@@ -2945,6 +2945,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     reason = 'Allow only this fake fixture command'
     ui.type('.approval-actions textarea', reason)
     ui.inspect_pending_approval()
+    decision_mark = ui.js('return window.smokeObservations.rpc.length;')
     ui.click('button[aria-label="允许当前待审批操作"]')
     base.wait_for('unknown marker exists', lambda: marker.is_file() and marker.stat().st_size > 0)
     marker_bytes, marker_mtime = marker.read_bytes(), marker.stat().st_mtime_ns
@@ -2960,12 +2961,49 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     ui.check('original unknown timeout result is reaped', unknown)
     manual = api.rpc('session.state', {'session_id': sid2})['approval_state']['evaluations']
     base.require(any(row['source'] == 'human' for row in manual), 'command did not record the human approval source')
-    ui.check('historical approval details start collapsed', "!!document.querySelector('#approvals-list details.approval-raw')&&!document.querySelector('#approvals-list details.approval-raw').open")
-    ui.check('no decision note in the summary', "!document.querySelector('#approvals-list').textContent.includes(" + json.dumps(reason) + ')')
-    history_review = '#approvals-list details[data-approval-key^="history:"]'
+    # Check public history facts during the existing visit, before inspecting sensitive detail.
+    approved_id = ui.check('human command approval has a matching settled Core receipt', """(() => {
+      const sid=""" + json.dumps(sid2) + """;
+      const calls=window.smokeObservations.rpc.slice(""" + str(decision_mark) + """).filter(c=>c.method==='approval.decide');
+      const get=calls[0], a=get?.result?.approval;
+      return calls.length===1 && get.http===200 && get.params?.approved===true && get.params.session_id===sid
+        && a?.id && a.id===get.params.approval_id && a.session_id===sid && a.source==='human' && a.status==='approved'
+        && a.request?.risk==='manual' && a.request.tool==='command.execute' ? a.id : false;
+    })()""")
+    history_review = '#approvals-list details[data-approval-key=' + json.dumps('history:' + approved_id) + ']'
+    history_record = 'const d=document.querySelector(' + json.dumps(history_review) + ');'
+    history_mark = ui.js('return window.smokeObservations.rpc.length;')
+    history_reads = 'const calls=window.smokeObservations.rpc.slice(' + str(history_mark) + ');'
+    ui.check('matching approval history starts collapsed with a public summary', '(() => {' + history_record + """
+      const summary=d?.querySelector(':scope > summary');
+      const selected=document.querySelector('#session-list .session-item.is-selected');
+      return selected?.dataset.sessionId===""" + json.dumps(sid2) + """ && d?.open===false
+        && summary?.getClientRects().length>0 && getComputedStyle(summary).visibility==='visible'
+        && summary.textContent==='运行命令 · 人工审批 · 已允许'
+        && !document.querySelector('#approvals-list').textContent.includes(""" + json.dumps(reason) + """);
+    })()""")
     ui.click(history_review + ' > summary')
-    ui.click(history_review + ' button')
-    ui.check('explicit history inspection reveals the decision note', "document.querySelector('#approvals-list').textContent.includes(" + json.dumps(reason) + ')')
+    ui.check('native approval history disclosure shows public facts without inspecting', '(() => {' + history_record + history_reads + """
+      const facts=[...(d?.querySelectorAll(':scope > .approval-facts')??[])];
+      return d?.open===true && facts.some(row=>row.getClientRects().length>0 && getComputedStyle(row).visibility==='visible'
+          && row.textContent==='风险：仅人工 · 来源：人工审批 · 状态：已允许 · 工具：command.execute')
+        && d.querySelector('.approval-operation')?.childElementCount===0
+        && !d.querySelector('pre,textarea,[data-decision]') && !document.querySelector('#approvals-list .approval-json')
+        && !calls.some(c=>c.method==='approval.inspect'||c.method==='approval.decide');
+    })()""")
+    ui.click(history_review + ' > button')
+    ui.check('explicit history inspection only reads the matching decision note', '(() => {' + history_record + history_reads + """
+      const ids=""" + json.dumps({'session_id': sid2, 'approval_id': approved_id}) + """;
+      const reads=calls.filter(c=>c.method==='approval.inspect');
+      const get=reads[0], result=get?.result, reason=""" + json.dumps(reason) + """;
+      const note=[...(d?.querySelectorAll('.approval-operation > .approval-facts')??[])].find(row=>row.textContent==='审批备注：'+reason);
+      return d?.open===true && reads.length===1 && get.http===200 && result?.can_allow===false
+        && Object.entries(ids).every(([key,value])=>get.params?.[key]===value&&result[key]===value)
+        && result.display?.decision_note===reason && note?.getClientRects().length>0 && getComputedStyle(note).visibility==='visible'
+        && !d.querySelector('pre:not(.approval-command),textarea,[data-decision]') && !document.querySelector('#approvals-list .approval-json')
+        && !calls.some(c=>c.method==='approval.decide');
+    })()""")
+    report['approval_history'] = {'session_id': sid2, 'approval_id': approved_id, 'explicit_inspections': 1}
     no_review_rpc = "!window.smokeObservations.rpc.some(x=>x.method?.startsWith('tool.verification.'))"
     review_writes = "window.smokeObservations.rpc.filter(x=>x.method==='tool.verification.acknowledge'||x.method==='tool.verification.submit')"
     acknowledge = '#tool-outcome-acknowledge-btn'
@@ -7745,16 +7783,6 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             'runtime_max_steps_saved': 34,
             'writes': {'save': 1, 'reset': 1},
         }
-    ui.check('approval UI keeps human facts without raw JSON', """(() => {
-      const items=[...document.querySelectorAll('#approvals-list .approval-item')];
-      if(!items.length)return false;
-      const item=items.find(node=>node.querySelector('.approval-meta'));
-      const raw=item?.querySelector('details.approval-raw');
-      return !!raw?.querySelector('summary')?.textContent.trim() &&
-        item.querySelector('.approval-summary')?.textContent.startsWith('工具：') &&
-        [...item.querySelectorAll('.approval-facts')].some(p=>p.textContent.startsWith('风险：')) &&
-        !document.querySelector('#approvals-list .approval-json');
-    })()""")
     ui.check('session hash is current and secret-free', """(() => {
       const selected=document.querySelector('#session-list .session-item.is-selected');
       const id=selected?.dataset.sessionId;

@@ -3471,19 +3471,28 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         base.require((fixture.count, fixture.probes) == requests_before_compact,
                      'typed /compact sent a model/probe request')
     report['compact'] = {'path': 'typed /compact', 'status': 'queued', 'model_requests': 0}
-    usage_observed = ui.js("return !document.querySelector('#usage-body').hidden || window.smokeObservations.rpc.some(x=>x.method==='session.state'&&x.result&&x.result.usage);")
+    current_usage = """(() => {
+      const sid=document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId;
+      return sid&&window.smokeObservations.rpc.findLast(x=>x.method==='session.state'&&x.result?.session?.id===sid)?.result.usage;
+    })()"""
+    usage_observed = ui.js("return !document.querySelector('#usage-body').hidden || Boolean(" + current_usage + ");")
     if not usage_observed:
         report['checks'].append('usage panel values not advertised (skipped)')
         report['usage'] = 'session.state.usage not advertised; skipped'
     else:
         ui.check('usage panel reflects observed session.state usage', """(() => {
-          const body=document.querySelector('#usage-body');
-          const requests=document.querySelector('#usage-requests').textContent;
-          const missing=document.querySelector('#usage-missing').textContent;
-          return !body.hidden && /^模型响应：\\d+$/.test(requests) &&
-            /^缺少可用用量数据的响应：\\d+$/.test(missing) &&
-            ['#usage-last-input','#usage-estimated-input','#usage-remaining','#usage-total']
-              .every(s=>document.querySelector(s)?.textContent?.length>0);
+          const body=document.querySelector('#usage-body'),usage=""" + current_usage + """;
+          if(body.hidden||!usage)return false;
+          const countMatches=(selector,label,value)=>{
+            if(!Number.isSafeInteger(value)||value<0)return false;
+            const formatted=value<10000 ? String(value) :
+              value.toLocaleString('zh-CN',{notation:'compact',maximumFractionDigits:2})+'（'+value.toLocaleString('en-US')+'）';
+            return body.querySelector(selector)?.textContent===label+formatted;
+          };
+          return countMatches('#usage-requests','模型响应：',usage.requests)
+            && countMatches('#usage-missing','缺少可用用量数据 的响应：',usage.missing_usage)
+            && ['#usage-last-input','#usage-estimated-input','#usage-remaining','#usage-total']
+              .every(s=>body.querySelector(s)?.textContent?.length>0);
         })()""")
         ui.panel('#usage-panel')
         ui.check('usage panel metrics readable', "['#usage-last-input','#usage-estimated-input','#usage-remaining','#usage-total'].every(s=>{const e=document.querySelector(s);if(!e)return false;const r=e.getBoundingClientRect();return r.width>=40&&r.height>=12&&getComputedStyle(e).fontSize!=='0px';})")

@@ -3580,6 +3580,45 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
           return data;
         })()""")
 
+    def check_team_queue_task(label, session_id, receipt, expected, status_label, *, later=()):
+        base.require(receipt is not None and all(receipt[k] == v for k, v in expected.items()),
+                     label + ': unexpected Team task receipt')
+        expected = dict(expected, id=receipt['id'], team_id=receipt['team_id'], revision=receipt['revision'])
+        views = [(expected, status_label)] + [(dict(expected, **changes), badge) for changes, badge in later]
+        ui.navigate_panel('#settings-team-tasks')
+        refresh_mark = ui.js('return window.smokeObservations.rpc.length;')
+        ui.click('#settings-team-refresh')
+        return ui.check(label, """(() => {
+          const views=""" + json.dumps(views) + """, [initial]=views[0];
+          const session=""" + json.dumps(session_id) + """;
+          const showAssignment=""" + json.dumps('team.completion.list' in caps_now) + """;
+          const rpc=window.smokeObservations.rpc;
+          const reads=rpc.slice(""" + str(refresh_mark) + """).filter(c=>c.method.startsWith('team.'));
+          const get=reads.findLast(c=>c.method==='team.get'&&c.result), team=get?.result;
+          const task=Array.isArray(team?.tasks) && team.tasks.find(t=>t.id===initial.id);
+          const view=task && views.find(([fields])=>Object.entries(fields).every(([k,v])=>Array.isArray(v)
+            ? Array.isArray(task[k]) && task[k].length===v.length && v.every((x,i)=>task[k][i]===x)
+            : task[k]===v));
+          const list=document.querySelector('#settings-team-tasks'), panel=list?.closest('details');
+          const row=[...(list?.querySelectorAll(':scope > [data-task-id]')||[])].find(r=>r.dataset.taskId===initial.id);
+          const owner=team?.members?.find(m=>m.id===task?.owner_member_id);
+          const hint=row?.querySelector(':scope > p.hint'), description=row?.querySelector('.settings-team-task-description');
+          return (get?.http===200 && get.params?.session_id===session && team?.session_id===session
+            && team.team?.id===initial.team_id && team.team?.root_session_id===session && view
+            && panel?.open===true && !panel.hidden && row?.getClientRects().length>0
+            && row.querySelector('strong')?.textContent===task.subject
+            && description?.getClientRects().length>0 && description.textContent===task.description
+            && row.querySelector('.settings-team-task-head > .badge')?.textContent===view[1]
+            && (!showAssignment || row.querySelector('.settings-team-task-assignment')?.textContent==='assignment '+task.assignment_mode)
+            && hint?.getClientRects().length>0 && (!task.owner_member_id || owner)
+            && hint.textContent==='id：'+task.id+' · revision：'+task.revision+' · owner：'+(owner?.name ?? '未指定')
+            && !row.querySelector('button,input,select,textarea')
+            && !panel.querySelector('#settings-team-task-subject,#settings-team-task-description,#settings-team-task-save,'
+                +'#settings-team-task-assignment-mode,#settings-team-claim-member,#settings-team-claim-next')
+            && reads.every(c=>c.params?.session_id===session && ['team.get','team.message.list'].includes(c.method))
+            && !rpc.some(c=>['team.task.save','team.task.claim_next','team.member.invoke'].includes(c.method))) ? team : false;
+        })()""")
+
     # Harness settings center is only exercised against a real core that advertises
     # all three harness.settings capabilities. Without it this is an explicit skip,
     # not a fake pass. The block reads first, then saves one harmless runtime value
@@ -3948,55 +3987,17 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             && !panel.querySelector('#settings-team-message-sender,#settings-team-message-content,#settings-team-message-send')
             && !rpc.some(c=>['team.message.send','team.member.invoke'].includes(c.method));
         })()""")
-        def check_team_queue_task(label, receipt, expected, status_label, *, later=()):
-            base.require(receipt is not None and all(receipt[k] == v for k, v in expected.items()),
-                         label + ': unexpected Team task receipt')
-            expected = dict(expected, id=receipt['id'], team_id=receipt['team_id'], revision=receipt['revision'])
-            views = [(expected, status_label)] + [(dict(expected, **changes), badge) for changes, badge in later]
-            ui.navigate_panel('#settings-team-tasks')
-            reads_before = ui.js("return window.smokeObservations.rpc.filter(c=>c.method==='team.get'&&c.result).length;")
-            ui.click('#settings-team-refresh')
-            return ui.check(label, """(() => {
-              const views=""" + json.dumps(views) + """, [initial]=views[0];
-              const session=""" + json.dumps(scope['session_id']) + """;
-              const showAssignment=""" + json.dumps('team.completion.list' in caps_now) + """;
-              const rpc=window.smokeObservations.rpc;
-              const reads=rpc.filter(c=>c.method==='team.get'&&c.result);
-              const get=reads.at(-1), team=get?.result;
-              const task=Array.isArray(team?.tasks) && team.tasks.find(t=>t.id===initial.id);
-              const view=task && views.find(([fields])=>Object.entries(fields).every(([k,v])=>Array.isArray(v)
-                ? Array.isArray(task[k]) && task[k].length===v.length && v.every((x,i)=>task[k][i]===x)
-                : task[k]===v));
-              const list=document.querySelector('#settings-team-tasks'), panel=list?.closest('details');
-              const row=[...(list?.querySelectorAll(':scope > [data-task-id]')||[])].find(r=>r.dataset.taskId===initial.id);
-              const owner=team?.members?.find(m=>m.id===task?.owner_member_id);
-              const hint=row?.querySelector(':scope > p.hint');
-              return (reads.length>""" + str(reads_before) + """ && get?.http===200 && get.params?.session_id===session
-                && team?.session_id===session && team.team?.id===initial.team_id && view
-                && panel?.open===true && !panel.hidden && row?.getClientRects().length>0
-                && row.querySelector('strong')?.textContent===task.subject
-                && row.querySelector('.settings-team-task-description')?.textContent===task.description
-                && row.querySelector('.settings-team-task-head > .badge')?.textContent===view[1]
-                && (!showAssignment || row.querySelector('.settings-team-task-assignment')?.textContent==='assignment '+task.assignment_mode)
-                && hint?.getClientRects().length>0 && (!task.owner_member_id || owner)
-                && hint.textContent==='id：'+task.id+' · revision：'+task.revision+' · owner：'+(owner?.name ?? '未指定')
-                && !row.querySelector('button,input,select,textarea')
-                && !panel.querySelector('#settings-team-task-subject,#settings-team-task-description,#settings-team-task-save,'
-                    +'#settings-team-claim-member,#settings-team-claim-next')
-                && !rpc.some(c=>['team.task.save','team.task.claim_next','team.member.invoke'].includes(c.method))) ? team : false;
-            })()""")
-
         # Omit dispatch/owner fields so the real Core applies its manual queue defaults.
         report['stage'] = 'seed a basic Team queue task in the isolated Core fixture'
         queue_task_spec = {'subject': 'Smoke team task', 'description': 'Smoke durable queue task; no automatic claim.'}
         queued_task = api.rpc('team.task.save', {**scope, 'task': queue_task_spec})
         expected_queue_task = dict(queue_task_spec, status='pending', assignment_mode='manual', priority=0, owner_member_id=None)
         check_team_queue_task('fixture task stays pending and manual in the read-only Team queue',
-                              queued_task, expected_queue_task, '待处理')
+                              scope['session_id'], queued_task, expected_queue_task, '待处理')
         base.require(fixture.count == expected_requests, 'basic Team queue task unexpectedly called the model provider')
 
         def check_idle_team_queue_task(label, receipt, expected, status_label):
-            snapshot = check_team_queue_task(label, receipt, expected, status_label)
+            snapshot = check_team_queue_task(label, scope['session_id'], receipt, expected, status_label)
             if 'team.completion.list' in caps_now:
                 base.require(snapshot['capabilities']['auto_dispatch'] is True, label + ': auto dispatch is unavailable')
             base.require(all(snapshot['activity'][key] == []
@@ -4476,7 +4477,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 expected = dict(task_spec, status='pending', owner_member_id=None, revision=0, tools=False,
                                 team_id=auto_member['team_id'])
                 # The coordinator may claim or settle the task before a browser read returns.
-                view = check_team_queue_task(label, task, expected, '待处理', later=(
+                view = check_team_queue_task(label, scope['session_id'], task, expected, '待处理', later=(
                     ({'status': 'in_progress', 'owner_member_id': auto_member_id, 'revision': revision + 1}, '进行中'),
                     ({'status': terminal_status, 'revision': revision + 2}, terminal_label),
                 ))
@@ -9747,35 +9748,38 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
                                         'team_revision': manual_team['team']['revision'],
                                         'after_ingress_restart': fixture_endpoint != endpoint}
 
+        report['stage'] = 'manual task: save one owned task in the isolated Core fixture'
         manual_subject = 'Browser manual task'
         manual_description = '  Keep canonical whitespace  '
         manual_input = manual_subject + '\n\n' + manual_description
-        ui.js("document.querySelector('#settings-team-tasks-details').open=true;"
-              "const cancel=document.querySelector('#settings-team-task-cancel');if(cancel)cancel.click();return true;")
-        # New tasks default to manual; the form intentionally has no redundant
-        # explicit-manual choice until an existing task is edited.
-        ui.select('#settings-team-task-assignment-mode', '')
-        ui.select('#settings-team-task-status', 'in_progress')
-        ui.select('#settings-team-task-owner', manual_member_id)
-        ui.js("const box=document.querySelector('#settings-team-task-tools');if(box)box.checked=false;return true;")
-        ui.type('#settings-team-task-subject', manual_subject)
-        ui.type('#settings-team-task-description', manual_description)
-        ui.click('#settings-team-task-save')
-        base.wait_for('manual owned in-progress task saved', lambda: ui.js(
-            "return window.smokeObservations.rpc.some(x=>x.method==='team.task.save'&&x.result"
-            "&&x.params.task.subject===" + json.dumps(manual_subject)
-            + "&&x.params.task.status==='in_progress'"
-            + "&&x.result.assignment_mode==='manual'"
-            + "&&x.params.task.owner_member_id===" + json.dumps(manual_member_id) + ");"))
-        manual_task_id = ui.js(
-            "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.task.save'"
-            "&&x.result&&x.params.task.subject===" + json.dumps(manual_subject) + ")?.result?.id;")
-        manual_task_revision = ui.js(
-            "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.task.save'"
-            "&&x.result&&x.params.task.subject===" + json.dumps(manual_subject) + ")?.result?.revision;")
-        base.require(isinstance(manual_task_id, str) and isinstance(manual_task_revision, int),
-                     'manual task id/revision missing')
+        # Admission alone reserves the task; Core defaults to manual and tools off.
+        manual_task_spec = {'subject': manual_subject, 'description': manual_description,
+                            'status': 'in_progress', 'owner_member_id': manual_member_id}
+        manual_task = wake_api.rpc('team.task.save', {**wake_scope, 'task': manual_task_spec})
+        manual_task_id, manual_task_revision = manual_task['id'], manual_task['revision']
+        admitted_team = check_team_queue_task('manual owned task is in progress in the read-only Team queue',
+                                             wake_session_id, manual_task,
+                                             dict(manual_task_spec, team_id=wake_team_id, assignment_mode='manual',
+                                                  tools=False, blocked_by=[], write_scopes=[], priority=0, revision=0),
+                                             '进行中')
+        admitted_tasks = wake_api.rpc('team.task.list', wake_scope)
+        base.require([task for task in admitted_tasks if task['id'] == manual_task_id] == [manual_task]
+                     and [task for task in admitted_tasks if task['id'] != manual_task_id] == manual_team['tasks']
+                     and admitted_team == dict(manual_team, tasks=admitted_tasks,
+                                               team=dict(manual_team['team'], revision=manual_team['team']['revision'] + 1)),
+                     'manual task admission changed more than the single task and Team revision')
+        base.require(read_manual_work() == manual_work_before,
+                     'manual task admission changed messages, inputs, runs or completions')
+        with fixture.lock:
+            base.require((fixture.count, fixture.attempts, fixture.probes) == manual_counts,
+                         'manual task admission contacted the model or probe')
         count(expected_requests, 'manual task admission performs no Provider request', 1 + discovery_probes)
+        report['manual_task_admission'] = {**wake_scope, 'team_id': wake_team_id, 'member_id': manual_member_id,
+                                           'task_id': manual_task_id, 'task_revision': manual_task_revision,
+                                           'team_revision': admitted_team['team']['revision'],
+                                           'assignment_mode': manual_task['assignment_mode'], 'status': manual_task['status'],
+                                           'canonical_input': manual_input, 'tools': manual_task['tools'],
+                                           'after_ingress_restart': fixture_endpoint != endpoint}
 
         ui.js("document.querySelector('#settings-team-members-details').open=true;return true;")
         ui.select('#settings-team-invoke-member', manual_member_id)

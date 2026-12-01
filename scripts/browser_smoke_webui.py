@@ -4616,57 +4616,94 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             ui.js("document.querySelector('#settings-team-activity-details').scrollIntoView({block:'start'});return true;")
             time.sleep(0.2)
             ui.snapshot(output, 'desktop-dialog-team-auto-terminal', 1440, 1000, verify=False)
-            ui.driver.set_window_rect(width=438, height=900)
-            ui.navigate_panel('#settings-team-activity-details')
-            ui.js("document.querySelector('#settings-team-activity-details').scrollIntoView({block:'start'});return true;")
-            time.sleep(0.2)
-            ui.snapshot(output, 'narrow-dialog-team-auto-terminal', 438, 900, verify=False)
-            ui.check('438px task and completion cards are contained in their disclosures', """(() => {
-              const viewport=window.innerWidth;
-              const details=document.querySelector('#settings-team-activity-details');
-              const tasks=document.querySelector('#settings-team-tasks-details');
-              const taskList=document.querySelector('#settings-team-tasks');
-              const completionList=document.querySelector('#settings-team-completion-list');
-              const activityList=document.querySelector('#settings-team-activity-completions');
-              const id=""" + json.dumps(auto_task_id) + """;
-              const run=""" + json.dumps(auto_success_run_id) + """;
-              const taskCard=[...taskList.querySelectorAll('.settings-team-task')]
-                .find(x=>x.dataset.taskId===id);
-              const completionCard=[...completionList.querySelectorAll('.settings-team-completion')]
-                .find(x=>(x.textContent||'').includes(run));
-              const activityCard=[...activityList.querySelectorAll('.settings-team-completion')]
-                .find(x=>(x.textContent||'').includes(run));
-              const reveal=card=>{
-                const pane=card.closest('details');
-                if(pane && !pane.open) pane.querySelector(':scope > summary').click();
-              };
-              const within=(card,host)=>{
-                reveal(card);
-                const r=card.getBoundingClientRect(), h=host.getBoundingClientRect();
-                return card.getClientRects().length>0 && r.width>0 && r.height>0
-                  && r.left>=h.left-1 && r.right<=h.right+1;
-              };
-              return viewport<=500
-                && !!taskCard && !!completionCard && !!activityCard
-                && within(taskCard,taskList) && within(completionCard,completionList)
-                && within(activityCard,activityList)
-                && [taskCard,completionCard,activityCard].every(card=>{
-                  reveal(card);
-                  const r=card.getBoundingClientRect();
-                  return r.left>=-1 && r.right<=viewport+1;
-                })
-                && details.scrollWidth<=details.clientWidth+1
-                && tasks.scrollWidth<=tasks.clientWidth+1
-                && document.documentElement.scrollWidth<=viewport+1
-                && (tasks.textContent||'').includes(""" + json.dumps(base.AUTO_TASK_SUBJECT) + """)
-                && (taskCard.textContent||'').includes('已完成')
-                && (taskCard.textContent||'').includes('owner：未指定')
-                && (completionCard.textContent||'').includes(""" + json.dumps(base.AUTO_FINAL) + """)
-                && (completionCard.textContent||'').includes('通知入队登记')
-                && (completionCard.textContent||'').includes('仅证明通知已保存并排队')
-                && (activityList.textContent||'').includes(""" + json.dumps(base.AUTO_FINAL) + """);
-            })()""")
-            ui.driver.set_window_rect(width=1440, height=1000)
+            def check_narrow_team_terminal_cards(name, task, completion, task_label):
+                task_selector = '[data-task-id=' + json.dumps(task['id']) + ']'
+                completion_selector = '[data-notice-input-id=' + json.dumps(completion['id']) + ']'
+                task_text = {
+                    '.settings-team-task-head > strong': task['subject'],
+                    '.settings-team-task-head > .badge': task_label,
+                    '.settings-team-task-assignment': 'assignment auto',
+                    ':scope > .hint': f'id：{task["id"]} · revision：{task["revision"]} · owner：未指定',
+                }
+                completion_text = {
+                    '.settings-team-activity-head > .badge': completion['status'],
+                    ':scope > .hint': f' · run：{completion["run_id"]} · task：{task["id"]} · created：',
+                    '.settings-team-activity-summary': completion['summary'],
+                    '.settings-team-completion-notice': f'通知入队登记 notice_input_id={completion["id"]}'
+                        '（仅证明通知已保存并排队；不代表已注入、已消费或服务商已执行',
+                }
+                desktop_width = ui.js('return innerWidth;')
+                zoomed = set_narrow_team_viewport()
+                cards = {}
+                try:
+                    for role, host, row, text in (
+                        ('task', '#settings-team-tasks', task_selector, task_text),
+                        ('activity', '#settings-team-activity-completions', completion_selector, completion_text),
+                        ('completion', '#settings-team-completion-list', completion_selector, completion_text),
+                    ):
+                        ui.navigate_panel(host)
+                        expected = {'selector': host + ' > ' + row, 'text': text}
+                        geometry = ui.check(f'438px {completion["status"]} Team {role} card is visible and contained', """(() => {
+                          const expected=""" + json.dumps(expected) + """;
+                          const card=document.querySelector(expected.selector), list=card?.parentElement;
+                          const pane=list?.closest('details'), drawer=card?.closest('#inspector'), page=document.documentElement;
+                          const fits=e=>e?.clientWidth>0 && e.scrollWidth<=e.clientWidth+1;
+                          if (innerWidth!==438 || !matchMedia('(width: 438px)').matches || !pane?.open
+                              || ![page,drawer,pane,list,card].every(fits) || card.matches('.is-stale')
+                              || card.querySelector('button,input,select,textarea')) return false;
+                          if (!Object.entries(expected.text).every(([selector,value])=>{
+                            const e=card.querySelector(selector);
+                            return e?.getClientRects().length>0 && getComputedStyle(e).visibility==='visible'
+                              && e.textContent.includes(value);
+                          })) return false;
+                          card.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+                          const r=card.getBoundingClientRect(), h=list.getBoundingClientRect(), d=drawer.getBoundingClientRect();
+                          if (!(r.width>0 && r.height>0 && r.left>=Math.max(h.left,d.left+drawer.clientLeft,0)-1
+                              && r.right<=Math.min(h.right,d.left+drawer.clientLeft+drawer.clientWidth,page.clientWidth)+1
+                              && r.top>=Math.max(0,d.top)-1 && r.bottom<=Math.min(innerHeight,d.bottom)+1)) return false;
+                          const widths=e=>[e.clientWidth,e.scrollWidth];
+                          return {viewport:[innerWidth,innerHeight], page:widths(page), drawer:widths(drawer), card:widths(card)};
+                        })()""")
+                        image = f'{name}-{role}'
+                        ui.snapshot(output, image, 438, 900, preserve_scroll=True)
+                        png = (output / (image + '.png')).read_bytes()
+                        size = [int.from_bytes(png[i:i + 4], 'big') for i in (16, 20)]
+                        base.require(png[12:16] == b'IHDR' and size == geometry['viewport'],
+                                     image + ': PNG dimensions differ from measured viewport')
+                        cards[role] = {**geometry, 'png': size}
+                finally:
+                    if zoomed:
+                        ui.set_page_zoom(1)
+                    ui.driver.set_window_rect(width=1440, height=1000)
+                base.require(ui.js('return innerWidth;') == desktop_width, 'Team narrow layout did not restore desktop width')
+                return cards
+
+            auto_success_task_after = next(
+                task for task in auto_success_team_get['result']['tasks']
+                if task['id'] == auto_task_id)
+            auto_success_completion_row = next(
+                row for row in auto_success_completion_list['result']
+                if row['task_id'] == auto_task_id)
+            observed_team = auto_success_team_get['result']
+            base.require(auto_success_team_get['http'] == auto_success_completion_list['http'] == 200
+                         and auto_success_team_get['params']['session_id'] == auto_success_completion_list['params']['session_id']
+                         == observed_team['session_id'] == scope['session_id']
+                         and auto_success_completion_row['run_id'] == auto_success_run_id
+                         and auto_success_completion_row in observed_team['activity']['recent_completions'],
+                         'successful Team cards do not share the scoped run and durable completion')
+            narrow_mark = ui.js('return window.smokeObservations.rpc.length;')
+            narrow_cards = check_narrow_team_terminal_cards('narrow-dialog-team-auto-terminal', auto_success_task_after,
+                                                             auto_success_completion_row, '已完成')
+            narrow_calls = ui.js("return window.smokeObservations.rpc.slice(arguments[0]).filter(c=>c.method.startsWith('team.'));",
+                                 narrow_mark)
+            base.require(all(c['method'] in ('team.get', 'team.message.list', 'team.completion.list')
+                             and c['params']['session_id'] == scope['session_id'] for c in narrow_calls),
+                         'narrow terminal cards caused a Team write or an unscoped read')
+            after_narrow_terminal = api.rpc('team.get', scope)
+            base.require(all(after_narrow_terminal[k] == observed_team[k] for k in ('tasks', 'activity'))
+                         and api.rpc('team.completion.list', {**scope, 'limit': 50}) == auto_success_completion_list['result'],
+                         'narrow terminal cards changed the durable queue, activity or completion list')
+            report['auto_terminal_narrow'] = {'cards': narrow_cards, 'team_reads': [c['method'] for c in narrow_calls]}
             time.sleep(0.2)
             expected_requests = 7
             count(7, 'auto terminal member and leader completion exactly seven POST and one GET', 1)
@@ -4678,12 +4715,6 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 auto_success_probes = fixture.probes
             base.require(auto_success_model_requests == 7 and auto_success_probes == 1,
                          'auto terminal fixture counters changed')
-            auto_success_task_after = next(
-                task for task in auto_success_team_get['result']['tasks']
-                if task['id'] == auto_task_id)
-            auto_success_completion_row = next(
-                row for row in auto_success_completion_list['result']
-                if row['task_id'] == auto_task_id)
             auto_success_completion_event = next(
                 event for event in auto_events if event['kind'] == 'completion')
             report['auto_terminal'] = {

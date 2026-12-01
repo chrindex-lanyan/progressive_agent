@@ -1297,17 +1297,28 @@ impl Collector {
                 self.open.insert(index, OpenBlock::Text);
             }
             Some("tool_use") => {
+                // The direct caller marker describes the existing tool path.
+                // Do not discard execution context from any other caller.
+                let direct_caller =
+                    block
+                        .get("caller")
+                        .and_then(Value::as_object)
+                        .is_some_and(|caller| {
+                            caller.len() == 1
+                                && caller.get("type").is_some_and(|kind| kind == "direct")
+                        });
+                let allowed: &[&str] = if direct_caller {
+                    &["type", "id", "name", "input", "caller"]
+                } else {
+                    &["type", "id", "name", "input"]
+                };
                 if self.continuation.is_some() {
-                    only_keys(
-                        block,
-                        &["type", "id", "name", "input"],
-                        "continuation_unknown_field",
-                    )?;
+                    only_keys(block, allowed, "continuation_unknown_field")?;
                     if !block.get("input").is_some_and(Value::is_object) {
                         return Err(fail("protocol", "tool_arguments_must_be_object"));
                     }
                 } else {
-                    only_or_null_keys(block, &["type", "id", "name", "input"])?;
+                    only_or_null_keys(block, allowed)?;
                 }
                 let id = nonempty_string(block.get("id"), "missing_tool_use_id")?;
                 if !self.call_ids.insert(id.to_owned()) {

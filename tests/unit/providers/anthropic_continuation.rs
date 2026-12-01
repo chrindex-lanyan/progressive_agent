@@ -54,10 +54,19 @@ fn stream(content: &[Value]) -> Vec<SseEvent> {
                 visible(""),
                 vec![json!({"type":"text_delta","text":block["text"]})],
             ),
-            "tool_use" => (
-                json!({"type":"tool_use","id":block["id"],"name":block["name"],"input":{}}),
-                vec![json!({"type":"input_json_delta","partial_json":block["input"].to_string()})],
-            ),
+            "tool_use" => {
+                let mut start =
+                    json!({"type":"tool_use","id":block["id"],"name":block["name"],"input":{}});
+                if let Some(caller) = block.get("caller") {
+                    start["caller"] = caller.clone();
+                }
+                (
+                    start,
+                    vec![
+                        json!({"type":"input_json_delta","partial_json":block["input"].to_string()}),
+                    ],
+                )
+            }
             _ => (block.clone(), vec![]),
         };
         events.push(event(
@@ -82,6 +91,55 @@ fn collect(config: &ProviderConfig, body: &Value, content: Vec<Value>) -> Comple
     match collector.complete() {
         Ok(done) => done,
         Err(error) => panic!("{error}"),
+    }
+}
+
+#[test]
+fn anthropic_direct_caller_metadata_keeps_normal_tool_replay() {
+    let plain = ProviderConfig {
+        anthropic_thinking: None,
+        reasoning_effort: None,
+        ..config()
+    };
+    for config in [config(), plain] {
+        let mut messages = history();
+        let body = build_request(&config, &messages, &tools()).unwrap();
+        let thought = thinking("private reasoning", "OPAQUE_SIGNATURE");
+        let baseline = collect(&config, &body, vec![thought.clone(), tool()]);
+        let with_caller = |caller: Value| {
+            let mut called = tool();
+            called["caller"] = caller;
+            let mut collector = Collector::for_request(&config, &body)?;
+            for frame in stream(&[thought.clone(), called]) {
+                collector.event(&frame)?;
+            }
+            collector.complete()
+        };
+
+        // The official SDK SSE tool-use fixture includes this direct caller object.
+        let reply = with_caller(json!({"type":"direct"})).unwrap();
+        assert_eq!(reply.message, baseline.message);
+        messages.extend([
+            reply.message,
+            json!({"role":"tool","tool_call_id":"call_1","content":"result"}),
+        ]);
+        let next = build_request(&config, &messages, &tools()).unwrap();
+        let replay = if config.anthropic_thinking.is_some() {
+            vec![thought.clone(), tool()]
+        } else {
+            vec![tool()]
+        };
+        assert_eq!(next["messages"][1]["content"], json!(replay));
+        assert_eq!(next["messages"][2]["content"][0]["tool_use_id"], "call_1");
+        validate_body(&config, &next).unwrap();
+
+        for caller in [
+            json!({"type":"code_execution_20260120","tool_id":"srvtoolu_fixture"}),
+            json!({"type":"direct","tool_id":"srvtoolu_fixture"}),
+            json!("direct"),
+        ] {
+            assert!(with_caller(caller).is_err());
+        }
     }
 }
 

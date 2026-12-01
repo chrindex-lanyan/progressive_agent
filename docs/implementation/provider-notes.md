@@ -138,6 +138,8 @@ v4～v7 的 request_instructions 保留原 instructions。项目 AGENTS、会话
 
 请求使用顶层 system、必需 max_tokens、交替消息、`input_schema` 和 `tool_use/tool_result`，流式响应按 Messages SSE 校验。认证使用独立 API key 头与固定版本头。
 
+[Anthropic SDK 的公开 SSE 夹具](https://github.com/anthropics/anthropic-sdk-python/blob/4de03c2ddc247084770a04a203d2e71666a6ad37/tests/lib/streaming/fixtures/tool_use_response.txt) 中，普通 `tool_use` 起始块携带 `caller: {"type":"direct"}`。文本和签名模式都把这个精确附注视为已有的直接工具调用，不存储、不回传该附注。非直调来源或带额外语义的 `caller` 对象仍拒绝；调用 ID、参数、签名、脱敏块和冻结请求的校验不变。
+
 未配置 `anthropic_thinking` 时保持文本模式，请求不增加思考字段。网关主动发出的已识别 thinking 块不会写入答复或回放载体；未知的内容类型仍拒绝。assistant-first 历史使用非空白 `(empty)` 协议占位；L2 摘要仅允许精确固定 reasoning marker 与 summary prefix 的组合移除静态 metadata，不能借此丢弃模型思考状态。usage 只保留实际观察到的组件，缺失字段保持未知。
 
 签名续接须明确配置模式。目录模式声明 thinking、挡位和默认挡位，并在 thinking_level_map 的选中项设置 anthropic_thinking；旧式 ProviderConfig 直接设置该字段。设置页“高级模型配置”的映射示例：

@@ -7640,38 +7640,91 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             && kb.length>0 && kb.every(item=>item.open===false);
         })()""")
         if 'ingress.settings.get' in caps_now:
+            plugin_mark = ui.js('return window.smokeObservations.rpc.length;')
             ui.click('#settings-tab-ingress')
+            plugin_help = '#settings-plugin-status-placeholder [aria-controls="settings-plugin-status-help"]'
+            ui.click(plugin_help)
+            ui.check('native plugin help explains the read-only view without adding an operation', """(() => {
+              const box=document.querySelector('#settings-plugin-status-placeholder');
+              const help=box?.querySelector('#settings-plugin-status-help');
+              const trigger=box?.querySelector('button[data-field-help][aria-controls="settings-plugin-status-help"]');
+              const operations=[...(box?.querySelectorAll('button')||[])].filter(b=>b!==trigger);
+              return box?.closest('details')?.open===true && trigger?.getAttribute('aria-expanded')==='true'
+                && help?.hidden===false && help.getClientRects().length>0 && getComputedStyle(help).visibility==='visible'
+                && help.getAttribute('role')==='note' && help.textContent.includes('重启次数耗尽后进入失败终态')
+                && help.textContent.includes('已由 Core 脱敏')
+                && operations.map(b=>b.id).sort().join(',')==='settings-plugin-status-refresh,settings-plugin-status-restart'
+                && operations.every(b=>!/(安装|升级|marketplace|停止|移除)/i.test(b.textContent))
+                && !box.closest('#settings-panel-ingress')?.querySelector('[data-plugin-lifecycle]');
+            })()""")
+            # A pinned note can cover the refresh button in the scrolled viewport.
+            ui.click(plugin_help)
+            status_reply = None
             if 'plugin.status' in caps_now:
-                base.wait_for('plugin status loaded', lambda: ui.js(
-                    "return window.smokeObservations.rpc.some(x=>x.method==='plugin.status'&&x.result);"))
-                ui.check('plugin status is read-only, honest and exposes only refresh plus explicit restart', """(() => {
-                  const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='plugin.status'&&x.result);
-                  const box=document.querySelector('#settings-plugin-status-placeholder');
-                  const text=box?.textContent||'';
-                  return !!get && get.result.read_only===true && Array.isArray(get.result.plugins)
-                    && ['starting','running','restarting','stopped','failed'].includes(get.result.state)
-                    && text.includes('只读') && text.includes('已由 Core 脱敏') && text.includes('重启次数耗尽后进入失败终态')
-                    && (get.result.state!=='failed' || get.result.plugins.length===0)
-                    && (get.result.restart_attempt==null || document.querySelector('#settings-plugin-status-summary').textContent.includes('重启次数'))
-                    && document.querySelectorAll('#settings-plugin-status-placeholder button').length===2
-                    && [...document.querySelectorAll('#settings-plugin-status-placeholder button')]
-                      .every(b=>!/(安装|升级|marketplace|停止|移除)/.test(b.textContent))
-                    && !text.match(/marketplace\\s*(安装|升级)/)
-                    && document.querySelectorAll('#settings-panel-ingress [data-plugin-lifecycle]').length===0;
-                })()""")
-                if 'plugin.restart' in caps_now:
-                    ui.check('plugin status exposes an explicit restart control and no install/upgrade/marketplace/stop/remove control',
-                             "(() => { const buttons=[...document.querySelectorAll('#settings-plugin-status-placeholder button')];"
-                             "const restart=document.querySelector('#settings-plugin-status-restart');"
-                             "return buttons.length===2 && !!restart && restart.hidden===false"
-                             "&& buttons.every(b=>!/(安装|升级|marketplace|停止|移除)/.test(b.textContent)); })()")
+                base.wait_for('initial plugin status is ready for an explicit refresh', lambda: ui.js(
+                    "return window.smokeObservations.rpc.some(c=>c.method==='plugin.status'&&c.http===200&&c.result)"
+                    "&&!document.querySelector('#settings-plugin-status-refresh').disabled;"))
+                refresh_mark = ui.js('return window.smokeObservations.rpc.length;')
+                ui.click('#settings-plugin-status-refresh')
+                status_reply = ui.check('fresh plugin status projects the current read-only snapshot and restart eligibility', """(() => {
+                  const calls=window.smokeObservations.rpc.slice(""" + str(refresh_mark) + """).filter(c=>c.method==='plugin.status');
+                  const get=calls[0], s=get?.result, canRestart=""" + json.dumps('plugin.restart' in caps_now) + """;
+                  const phases={starting:'启动中',running:'运行中',restarting:'重启中',stopped:'已停止',failed:'失败'};
+                  const summary=document.querySelector('#settings-plugin-status-summary');
+                  const list=document.querySelector('#settings-plugin-list');
+                  const refresh=document.querySelector('#settings-plugin-status-refresh');
+                  const restart=document.querySelector('#settings-plugin-status-restart');
+                  const note=document.querySelector('#settings-plugin-status-note');
+                  const visible=e=>e?.getClientRects().length>0 && getComputedStyle(e).visibility==='visible';
+                  if (calls.length!==1 || get.http!==200 || !get.params || Object.keys(get.params).length!==0
+                      || s?.read_only!==true || !Object.hasOwn(phases,s.state) || !Array.isArray(s.plugins)
+                      || !visible(summary) || !summary.textContent.startsWith('状态：'+phases[s.state])
+                      || !summary.textContent.includes('只读快照：是')
+                      || (s.restart_attempt!=null&&!summary.textContent.includes('重启次数：'+s.restart_attempt))
+                      || !note?.classList.contains('is-ok') || !visible(refresh) || refresh.disabled
+                      || !restart || restart.hidden!==!canRestart || Boolean(visible(restart))!==canRestart
+                      || restart.disabled!==!(canRestart && s.restart_supported===true)) return false;
+                  const cards=list.querySelectorAll(':scope > .settings-plugin-item');
+                  if (cards.length!==s.plugins.length || (s.state==='failed' && cards.length!==0)) return false;
+                  if (!cards.length) {
+                    const empty=list.querySelector(':scope > .empty');
+                    const copy=s.state==='failed'?'插件重启次数已耗尽，当前无可用插件，不会自动重试。'
+                      :'插件尚未就绪时列表可能为空；这里只显示当前托管插件。';
+                    return s.state!=='running' && visible(empty) && empty.textContent.startsWith(copy)
+                      && !list.textContent.includes('接入地址：') ? get : false;
+                  }
+                  const fallback='不可得（已脱敏）';
+                  return s.plugins.every((plugin,i)=>{
+                    const row=cards[i], {endpoint,authentication}=plugin;
+                    return typeof plugin.instance_id==='string' && plugin.instance_id.length>0 && visible(row)
+                      && plugin.state===s.state && row.querySelector('strong')?.textContent===(plugin.name??plugin.instance_id)
+                      && [...row.querySelectorAll('.badge')].some(b=>b.textContent===phases[s.state])
+                      && row.textContent.includes('实例标识：'+plugin.instance_id+' · 重启次数：'+plugin.restart_attempt)
+                      && (endpoint==null || (typeof endpoint==='string' && !/[@?#\x00-\x1f\x7f-\x9f]/.test(endpoint)))
+                      && (authentication==null || (typeof authentication==='string' && /^[a-z0-9_.-]{1,64}$/i.test(authentication))
+                        || authentication==='<authentication label unavailable>')
+                      && row.textContent.includes('已由 Core 脱敏')
+                      && row.textContent.includes('接入地址：'+(endpoint??fallback)+' · 认证方式：'+(authentication??fallback));
+                  }) ? get : false;
+                })()""")['result']
             else:
-                ui.check('plugin status is an honest placeholder when the RPC is not advertised', """(() => {
-                  const box=document.querySelector('#settings-plugin-status-placeholder');
-                  const text=box?.textContent||'';
-                  return !!box && text.includes('Core 不支持读取插件状态')
-                    && document.querySelectorAll('#settings-panel-ingress [data-plugin-lifecycle]').length===0;
+                ui.check('unsupported plugin status is visible without offering refresh or restart', """(() => {
+                  const summary=document.querySelector('#settings-plugin-status-summary');
+                  const refresh=document.querySelector('#settings-plugin-status-refresh');
+                  const restart=document.querySelector('#settings-plugin-status-restart');
+                  return summary?.getClientRects().length>0 && summary.textContent==='Core 不支持读取插件状态。'
+                    && refresh?.disabled===true && restart?.hidden===true && restart.disabled;
                 })()""")
+            plugin_calls = ui.js("return window.smokeObservations.rpc.slice(arguments[0]).map(c=>c.method)"
+                                  ".filter(m=>m.startsWith('plugin.')||m.startsWith('ingress.'));", plugin_mark)
+            base.require(all(m in ('ingress.info', 'ingress.settings.get', 'plugin.status') for m in plugin_calls)
+                         and ('plugin.status' in plugin_calls) == (status_reply is not None),
+                         'read-only plugin status sent a lifecycle action, write or unsupported status request')
+            report['plugin_status_read'] = {
+                'state': status_reply['state'] if status_reply is not None else 'unsupported',
+                'instance_ids': [p['instance_id'] for p in status_reply['plugins']] if status_reply is not None else [],
+                'explicit_refresh_reads': int(status_reply is not None), 'methods': plugin_calls,
+            }
         ui.click('#settings-tab-runtime')
         ui.check('runtime is locked before Harness reset', runtime_locked)
         ui.click('#settings-runtime-edit-toggle')

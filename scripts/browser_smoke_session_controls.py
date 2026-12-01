@@ -774,3 +774,35 @@ def exercise_chrome_prune(ui, endpoint, token, workspace, downloads, fixture, re
     report['chrome_prune'] = {'audit_events': len(entries), 'unknown_blocked': True,
                               'same_session_continued': True, 'original_tool_not_replayed': True,
                               'loopback_requests': 2}
+
+
+def exercise_personal_plan(ui, output, caps_now):
+    ui.panel('#task-panel')
+    ui.check('the personal plan is separate, read-only and does not write reminder settings', """(() => {
+          const panel=document.querySelector('#task-panel'),team=document.querySelector('#session-team-panel');
+          return panel.open && !team.contains(panel) && panel.textContent.includes('主模型维护')
+            && !panel.querySelector('input,button,textarea,select')
+            && !window.smokeObservations.rpc.some(x=>['session.plan.set','tasknode.set','task.plan.set','tasknode.reminder.configure'].includes(x.method));
+        })()""")
+    if 'session.plan.get' in caps_now:
+        ui.check('task page and bar reflect the same scoped durable snapshot', """(() => {
+              const session=document.querySelector('#session-list .is-selected')?.dataset.sessionId;
+              const get=window.smokeObservations.rpc.findLast(x=>x.method==='session.plan.get'&&x.params.session_id===session&&x.result);
+              const plan=get?.result,items=document.querySelector('#task-plan-items'),bar=document.querySelector('#task-plan-bar');
+              return plan?.session_id===session && Array.isArray(plan.items) && items.children.length===plan.items.length
+                && document.querySelector('#task-plan-rows').children.length===plan.items.length && bar.hidden===(plan.items.length===0)
+                && !document.querySelector('#task-plan-metadata').hidden;
+            })()""")
+        ui.click('#task-plan-metadata > summary')
+        ui.check('reminder metadata is read-only', "document.querySelector('#task-plan-metadata').open&&document.querySelector('#task-plan-interval').textContent.includes('提醒周期：')")
+    else:
+        ui.check('old Core does not request the unavailable personal plan', "document.querySelector('#task-plan-bar').hidden&&document.querySelector('#task-plan-status').textContent.includes('未提供')&&!window.smokeObservations.rpc.some(x=>x.method==='session.plan.get')")
+    ui.snapshot(output, 'desktop-session-personal-plan', 1440, 1000, verify=False)
+    ui.driver.set_window_rect(width=438, height=900)
+    ui.check('narrow personal task page has no horizontal overflow', """(() => {
+          const panel=document.querySelector('#task-panel'),inspector=document.querySelector('#inspector');
+          return innerWidth<=500 && panel.getClientRects().length && panel.scrollWidth<=panel.clientWidth+1
+            && inspector.scrollWidth<=inspector.clientWidth+1 && document.documentElement.scrollWidth<=innerWidth+1;
+        })()""")
+    ui.snapshot(output, 'narrow-session-personal-plan', 438, 900, verify=False)
+    ui.driver.set_window_rect(width=1440, height=1000)

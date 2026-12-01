@@ -38,7 +38,7 @@ from browser_smoke_provider_continuation import (
 from browser_smoke_search_allow import exercise_search_allow
 from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE, CHROME_PRUNE_MODE, GOAL_MODE, THINKING_MODE,
                                             exercise_approval_dock, exercise_automatic_title, exercise_chrome_prune,
-                                            exercise_goal, exercise_thinking,
+                                            exercise_goal, exercise_personal_plan, exercise_thinking,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
 from browser_smoke_team_overview import exercise_initial_team_reads, exercise_team_overview
 from browser_smoke_team_queue import (
@@ -3369,35 +3369,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
 
         exercise_narrow_team_queue(ui, output, report, api, scope,
                                    check_idle_team_queue_task, set_narrow_team_viewport)
-        ui.panel('#task-panel')
-        ui.check('the personal plan is separate, read-only and does not write reminder settings', """(() => {
-          const panel=document.querySelector('#task-panel'),team=document.querySelector('#session-team-panel');
-          return panel.open && !team.contains(panel) && panel.textContent.includes('主模型维护')
-            && !panel.querySelector('input,button,textarea,select')
-            && !window.smokeObservations.rpc.some(x=>['session.plan.set','tasknode.set','task.plan.set','tasknode.reminder.configure'].includes(x.method));
-        })()""")
-        if 'session.plan.get' in caps_now:
-            ui.check('task page and bar reflect the same scoped durable snapshot', """(() => {
-              const session=document.querySelector('#session-list .is-selected')?.dataset.sessionId;
-              const get=window.smokeObservations.rpc.findLast(x=>x.method==='session.plan.get'&&x.params.session_id===session&&x.result);
-              const plan=get?.result,items=document.querySelector('#task-plan-items'),bar=document.querySelector('#task-plan-bar');
-              return plan?.session_id===session && Array.isArray(plan.items) && items.children.length===plan.items.length
-                && document.querySelector('#task-plan-rows').children.length===plan.items.length && bar.hidden===(plan.items.length===0)
-                && !document.querySelector('#task-plan-metadata').hidden;
-            })()""")
-            ui.click('#task-plan-metadata > summary')
-            ui.check('reminder metadata is read-only', "document.querySelector('#task-plan-metadata').open&&document.querySelector('#task-plan-interval').textContent.includes('提醒周期：')")
-        else:
-            ui.check('old Core does not request the unavailable personal plan', "document.querySelector('#task-plan-bar').hidden&&document.querySelector('#task-plan-status').textContent.includes('未提供')&&!window.smokeObservations.rpc.some(x=>x.method==='session.plan.get')")
-        ui.snapshot(output, 'desktop-session-personal-plan', 1440, 1000, verify=False)
-        ui.driver.set_window_rect(width=438, height=900)
-        ui.check('narrow personal task page has no horizontal overflow', """(() => {
-          const panel=document.querySelector('#task-panel'),inspector=document.querySelector('#inspector');
-          return innerWidth<=500 && panel.getClientRects().length && panel.scrollWidth<=panel.clientWidth+1
-            && inspector.scrollWidth<=inspector.clientWidth+1 && document.documentElement.scrollWidth<=innerWidth+1;
-        })()""")
-        ui.snapshot(output, 'narrow-session-personal-plan', 438, 900, verify=False)
-        ui.driver.set_window_rect(width=1440, height=1000)
+        exercise_personal_plan(ui, output, caps_now)
         # Only the isolated client writes the fixture; the browser reads a live lease.
         report['stage'] = 'seed the isolated Team blackboard fixture'
         board_scope = {**scope, 'key': 'smoke-board'}

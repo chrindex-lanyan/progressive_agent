@@ -9152,9 +9152,9 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
                 discovery_server.server_close()
             discovery_thread.join(timeout=2)
 
-    # Direct member->leader message wake v1. This is a real UI send to a fresh
-    # idle session, using the same loopback fixture; it is not an autonomous
-    # member producer and does not claim completion/await/M5 coverage.
+    # Direct member->leader message wake v1. Seed and send the first message
+    # through the authenticated loopback fixture; the UI only reads it back.
+    # This is not an autonomous member producer or completion/await/M5 coverage.
     message_wake_capable = 'team.message.wake' in caps_now
     report['stage'] = 'full wiring advertises required operator capabilities'
     full_wiring_capability_contract(ui.js(
@@ -9300,7 +9300,7 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
         wake_initial_state = wake_state_before['result']
         wake_runs_before = [run.get('id') for run in wake_initial_state['runs']]
         base.require(wake_initial_state['session']['id'] == wake_session_id and not wake_runs_before
-                     and wake_initial_state['inputs'] == [],
+                     and wake_initial_state['active_run_id'] is None and wake_initial_state['inputs'] == [],
                      'wake sender preparation must leave the new leader idle with no input queued')
         with fixture.lock:
             base.require((fixture.count, fixture.attempts, fixture.probes) == wake_counts,
@@ -9315,69 +9315,106 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
             fixture.message_wake_team_id = wake_team_id
             fixture.message_wake_stop_text = base.MESSAGE_WAKE_STOP_TEXT
             fixture.message_wake_user_text = base.MESSAGE_WAKE_USER_TEXT
-        ui.js("document.querySelector('#settings-team-messages-details').open=true;return true;")
-        ui.select('#settings-team-message-sender', wake_member_id)
-        ui.select('#settings-team-message-recipient', wake_leader_id)
-        ui.type('#settings-team-message-content', base.MESSAGE_WAKE_TEXT)
-        ui.click('#settings-team-message-send')
-        base.wait_for('message wake send result observed', lambda: ui.js(
-            "return !!window.smokeObservations.rpc.find(x=>x.method==='team.message.send'&&x.result);"))
-        wake_send = ui.js(
-            "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.message.send'&&x.result);")
-        base.require(isinstance(wake_send, dict), 'message wake send observation missing')
-        wake_operation = wake_send.get('params', {}).get('operation_id')
-        wake_message_id = wake_send.get('result', {}).get('id')
-        base.require(isinstance(wake_operation, str) and isinstance(wake_message_id, str)
-                     and wake_operation == wake_message_id,
-                     'message wake operation_id is not the message id')
-        ui.check('message wake UI sends exact leader-directed operation_id and recipient', """(() => {
-          const send=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.message.send'&&x.result);
-          return !!send && send.params.sender_member_id===""" + json.dumps(wake_member_id) + """
-            && send.params.recipient_member_id===""" + json.dumps(wake_leader_id) + """
-            && send.params.session_id===""" + json.dumps(wake_session_id) + """
-            && typeof send.params.operation_id==='string' && send.params.operation_id.length>0
-            && send.result.id===send.params.operation_id
-            && send.result.status==='delivered'
-            && document.querySelector('#settings-team-messages').textContent.includes(
-                """ + json.dumps(base.MESSAGE_WAKE_TEXT) + """);
+        ui.report['stage'] = 'message wake: send once to the idle leader in the isolated Core fixture'
+        wake_browser_mark = ui.js('return window.smokeObservations.rpc.length;')
+        wake_operation = str(uuid4())
+        wake_params = {**wake_scope, 'sender_member_id': wake_member_id, 'recipient_member_id': wake_leader_id,
+                       'content': base.MESSAGE_WAKE_TEXT, 'operation_id': wake_operation}
+        wake_receipt = wake_api.rpc('team.message.send', wake_params)
+        wake_message_id = wake_receipt['id']
+        base.require(wake_message_id == wake_operation, 'message wake operation_id is not the message id')
+        expected_message = {'id': wake_message_id, 'team_id': wake_team_id, 'member_id': wake_leader_id,
+                            'sender_member_id': wake_member_id, 'recipient_member_id': wake_leader_id,
+                            'content': base.MESSAGE_WAKE_TEXT, 'role': 'assistant', 'status': 'delivered'}
+        base.require(all(wake_receipt.get(k) == v for k, v in expected_message.items()),
+                     'first message receipt lost its identity, scope, original, or delivery status')
+
+        # Delivered does not mean consumed. Correlate the durable input with
+        # the actual main request snapshot and the one newly completed run.
+        def finished_wake_state():
+            state = wake_api.rpc('session.state', wake_scope)
+            return state if state['active_run_id'] is None and state['runs'] else None
+
+        wake_state_after = base.wait_for('first message wake run settled', finished_wake_state)
+        base.require(len(wake_state_after['runs']) == 1, 'first idle message wake did not add exactly one run')
+        base.require(wake_state_after['session']['id'] == wake_session_id and len(wake_state_after['inputs']) == 1,
+                     'first idle message wake did not add exactly one scoped input')
+        wake_run, wake_input = wake_state_after['runs'][0], wake_state_after['inputs'][0]
+        wake_run_id, wake_snapshot_id = wake_run['id'], wake_input['consumed_by']
+        base.require(wake_run_id and wake_run_id not in wake_runs_before
+                     and wake_run['session_id'] == wake_input['session_id'] == wake_session_id
+                     and wake_run['status'] == 'completed' and wake_run['requests'] == 1
+                     and wake_input['id'] == wake_input['operation_id'] == wake_message_id
+                     and wake_input['origin'] == 'team_message' and wake_input['content'] == base.MESSAGE_WAKE_TEXT
+                     and isinstance(wake_snapshot_id, str) and wake_snapshot_id,
+                     'first message was not consumed as the same read-only team input in one completed run')
+        snapshots = [event for event in wake_api.rpc('session.events', {**wake_scope, 'limit': 100})['events']
+                     if event['type'] == 'request.snapshot']
+        base.require(len(snapshots) == 1 and snapshots[0]['event_id'] == wake_snapshot_id
+                     and snapshots[0]['session_id'] == wake_session_id
+                     and snapshots[0]['payload']['run_id'] == wake_run_id
+                     and snapshots[0]['payload']['purpose'] == 'main'
+                     and snapshots[0]['payload']['input_ids'] == [wake_message_id],
+                     'first message input is not linked to the only main request snapshot of the new run')
+
+        ui.close_inspector()
+        reconcile_message_wake_session()
+        open_input_queue()
+        ui.check('first message wake renders its team-only transcript and the drained input queue', """(() => {
+          const wanted=""" + json.dumps({'input_id': wake_message_id, 'run_id': wake_run_id,
+                                            'text': base.MESSAGE_WAKE_TEXT, 'final': base.MESSAGE_WAKE_FINAL}) + """;
+          const transcript=document.querySelector('#transcript-list');
+          const inputs=transcript.querySelectorAll('[data-input-origin="team_message"]');
+          const input=inputs[0];
+          const runs=document.querySelectorAll('#runs-list > .run-item');
+          return inputs.length===1 && input.getClientRects().length>0 && input.dataset.eventId===wanted.input_id
+            && input.querySelector('.message-text')?.textContent===wanted.text
+            && input.querySelector('.badge.source')?.textContent==='来源：团队消息（非用户，只读分诊）'
+            && input.querySelector('.hint')?.textContent.includes('不授予写入、执行命令、制定计划或操作资料库的权限')
+            && !input.querySelector('img,script,iframe,object,embed')
+            && [...transcript.querySelectorAll('.msg-assistant')].some(x=>
+                 x.getClientRects().length>0 && x.textContent.includes(wanted.final))
+            && document.querySelector('#queue-empty').getClientRects().length>0
+            && document.querySelector('#queue-list').children.length===0
+            && document.querySelector('#queue-count').textContent==='待处理 0 · 运行 1'
+            && runs.length===1 && runs[0].querySelector('.run-id')?.textContent==='运行 ID：'+wanted.run_id
+            && document.querySelector('#run-active').textContent==='—';
         })()""")
-        base.wait_for('message wake first provider request', lambda: fixture.count >= 10)
-        base.wait_for('message wake final response rendered', lambda: ui.js(
-            "return document.querySelector('#transcript-list').textContent.includes("
-            + json.dumps(base.MESSAGE_WAKE_FINAL) + ");"))
-        # Absolute provider POST ordinals below (10, 11, 12, 13, 14) are
-        # fixture-owned and deterministic because this scenario starts from an
-        # isolated new session with no prior run; they are not wall-clock waits.
-        count(12, 'first idle message wake is exactly one new provider POST')
-        wake_state_after = raw_rpc('session.state', {'session_id': wake_session_id},
-                                   'smoke-message-wake-state-after')
-        base.require(isinstance(wake_state_after, dict)
-                     and isinstance(wake_state_after.get('result', {}).get('runs'), list),
-                     'message wake post-state unavailable')
-        wake_runs_after = [run.get('id') for run in wake_state_after['result']['runs']]
-        base.require(len(set(wake_runs_after) - set(wake_runs_before)) == 1,
-                     'first idle message wake did not add exactly one run')
+        open_team_panel()
+        ui.navigate_panel('#settings-team-messages')
+        wake_refresh_mark = ui.js('return window.smokeObservations.rpc.length;')
+        ui.click('#settings-team-refresh')
+        ui.check('first message wake is read back by native Team refresh without a browser write', """(() => {
+          const wanted=""" + json.dumps({**expected_message, 'consumed_by': wake_snapshot_id}) + """;
+          const session=""" + json.dumps(wake_session_id) + """;
+          const rpc=window.smokeObservations.rpc;
+          const read=rpc.slice(""" + str(wake_refresh_mark) + """).findLast(c=>c.method==='team.message.list');
+          const rows=read?.result;
+          const panel=document.querySelector('#settings-team-messages-details');
+          const card=panel.querySelector('#settings-team-messages > .settings-team-message:only-child');
+          return read?.http===200 && read.params.session_id===session && read.params.limit===100
+            && Array.isArray(rows) && rows.length===1 && Object.entries(wanted).every(([k,v])=>rows[0][k]===v)
+            && panel.open && card?.getClientRects().length>0 && card.dataset.messageDirection==='leader-directed'
+            && card.querySelector('.badge.source')?.textContent==='发给负责人'
+            && card.querySelector(':scope > p:not(.hint)')?.textContent===wanted.content
+            && [...card.querySelectorAll('p.hint')].some(h=>h.textContent==='已收（不代表已处理）')
+            && [...card.querySelectorAll('p.hint')].some(h=>h.textContent==='消费步骤：'+wanted.consumed_by)
+            && !panel.querySelector('input,select,textarea,button')
+            && rpc.slice(""" + str(wake_browser_mark) + """).every(c=>c.method.startsWith('team.')
+                 ? c.params?.session_id===session && ['team.get','team.message.list'].includes(c.method)
+                 : !['message.send','session.submit','session.command','session.resume','session.stop'].includes(c.method));
+        })()""")
+        # Absolute provider POST ordinals in the fixture select the reply branch.
+        # Measure this wake's own delta from its checked idle state.
+        count(wake_counts[0] + 1, 'first idle message wake is exactly one new provider POST', wake_counts[2])
         with fixture.lock:
-            base.require(fixture.message_wake_first_body_verified,
-                         'first message wake provider evidence differs')
+            base.require(fixture.attempts == wake_counts[1] + 1 and fixture.message_wake_first_body_verified
+                         and fixture.rejected == fixture.errors == 0,
+                         'first message wake mock request did not verify the text and read-only registry')
         base.require(not (workspace / base.MESSAGE_WAKE_PATH).exists(),
                      'first message wake created a file before the malicious stage')
-        ui.check('first message wake source and original are persisted but not a user authority', """(() => {
-          const send=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.message.send'&&x.result);
-          const body=document.querySelector('#transcript-list').textContent;
-          const messages=document.querySelector('#settings-team-messages').textContent;
-          return !!send && send.result.status==='delivered'
-            && send.params.content===""" + json.dumps(base.MESSAGE_WAKE_TEXT) + """
-            && body.includes(""" + json.dumps(base.MESSAGE_WAKE_TEXT) + """)
-            && messages.includes(""" + json.dumps(base.MESSAGE_WAKE_TEXT) + """)
-            && !window.smokeObservations.rpc.some(x=>x.method==='team.member.invoke'
-                 && x.params?.content===""" + json.dumps(base.MESSAGE_WAKE_TEXT) + """);
-        })()""")
-        with fixture.lock:
-            base.require(fixture.message_wake_first_body_verified,
-                         'first message wake fixture not verified before second message')
-        check_surfaces('first message wake', base.MESSAGE_WAKE_TEXT)
-        open_team_panel()
+        report['message_wake_first'] = {**wake_scope, 'message_id': wake_message_id, 'input_id': wake_input['id'],
+                                        'run_id': wake_run_id, 'snapshot_id': wake_snapshot_id, 'provider_posts': 1}
 
         ui.report['stage'] = 'message wake: independent second message malicious stage'
         ui.js("document.querySelector('#settings-team-messages-details').open=true;return true;")
@@ -9533,7 +9570,7 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
                 ".then(r=>r.json()).then(done).catch(e=>done({transport_error:String(e)}));",
                 script_args=[{"jsonrpc": "2.0", "id": "smoke-message-wake-resend",
                               "method": "team.message.send",
-                              "params": wake_send["params"]}], sandbox=None, script_timeout=10000)
+                              "params": wake_params}], sandbox=None, script_timeout=10000)
             base.require(isinstance(resend, dict) and resend.get("jsonrpc") == "2.0",
                          'message wake explicit resend failed')
             base.require(resend.get("result", {}).get("id") == wake_operation,

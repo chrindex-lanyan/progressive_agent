@@ -3039,30 +3039,36 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         ui.report.setdefault('session_pulse_probe', {})[name] = ui.js("""return (()=>{
           const pulse=document.querySelector('#session-pulse'), composer=document.querySelector('#composer-form');
           if(!pulse||!composer)return null;
-          const box=node=>{const r=node.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};};
+          const footer=composer.querySelector('.composer-footer'), send=footer?.querySelector('#send-btn');
+          const box=node=>{if(!node)return null;const r=node.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};};
           return {viewport:[innerWidth,innerHeight],pulse:box(pulse),shown:!pulse.hidden,composer:box(composer),
+            footer:box(footer),send:box(send),footer_scroll:footer?[footer.clientWidth,footer.scrollWidth]:null,
             metrics:[...pulse.querySelectorAll('.pulse-metric')].map(n=>({box:box(n),value:n.textContent.trim()})),
-            runs:document.querySelectorAll('#runs-list .run-item').length, scroll:[pulse.clientWidth,pulse.scrollWidth],
+            runs:document.querySelector('#activity-details').querySelectorAll('#runs-list .run-item').length,
+            scroll:[pulse.clientWidth,pulse.scrollWidth],
             tps:document.querySelector('#pulse-tps-metric')?.title, context:document.querySelector('#pulse-context-metric')?.title};
         })()""")
-        ui.check(name + ' session metrics stay inside the activity page without horizontal overflow', """(() => {
-          const pulse=document.querySelector('#session-pulse'),panel=document.querySelector('#activity-details');
-          if(!pulse||pulse.hidden||!panel.open)return false;
-          const pr=pulse.getBoundingClientRect(),cr=panel.getBoundingClientRect();
+        ui.check(name + ' session metrics fit the composer footer beside send without horizontal overflow', """(() => {
+          const footer=document.querySelector('#composer-form .composer-footer');
+          const pulse=footer?.querySelector(':scope > #session-pulse'), send=footer?.querySelector('#send-btn');
+          const panel=document.querySelector('#activity-details');
+          if(!pulse||pulse.hidden||!send||!panel?.open)return false;
+          const pr=pulse.getBoundingClientRect(),fr=footer.getBoundingClientRect(),sr=send.getBoundingClientRect();
           const metrics=[...pulse.querySelectorAll('.pulse-metric')];
           const values=['pulse-rounds','pulse-steps','pulse-tps','pulse-total-tokens','pulse-cache-rate','pulse-context']
-            .map(id=>document.querySelector('#'+id)?.textContent?.trim());
-          const runs=document.querySelectorAll('#runs-list .run-item').length;
+            .map(id=>pulse.querySelector('#'+id)?.textContent?.trim());
+          const runs=panel.querySelectorAll('#runs-list .run-item').length;
           const rects=metrics.map(e=>e.getBoundingClientRect());
           const rows=new Set(rects.map(r=>Math.round(r.top)));
           // Measure the wrapped metrics rather than require a particular CSS layout implementation.
-          return panel.contains(pulse) && pr.width>0 && pr.left>=cr.left-1 && pr.right<=cr.right+1
+          return pr.width>0 && pr.left>=fr.left-1 && pr.right<=fr.right+1 && pr.top>=fr.top-1 && pr.bottom<=fr.bottom+1
+            && sr.width>0 && pr.right<=sr.left+1 && footer.scrollWidth<=footer.clientWidth+1
             && pulse.scrollWidth<=pulse.clientWidth+1 && metrics.length===6
-            && rects.every(r=>r.width>0&&r.height>=12&&r.left>=pr.left-1&&r.right<=pr.right+1&&r.bottom<=pr.bottom+1)
+            && rects.every(r=>r.width>0&&r.height>=12&&r.left>=pr.left-1&&r.right<=pr.right+1&&r.top>=pr.top-1&&r.bottom<=pr.bottom+1)
             && rows.size<=4
             && values.every(Boolean) && Number(values[0].replaceAll(',',''))===runs && /^[0-9]+$/.test(values[1].replaceAll(',',''))
-            && /TPS|输出速率/.test(document.querySelector('#pulse-tps-metric').title)
-            && document.querySelector('#pulse-context-metric').title.includes('上下文');
+            && /TPS|输出速率/.test(pulse.querySelector('#pulse-tps-metric')?.title)
+            && pulse.querySelector('#pulse-context-metric')?.title.includes('上下文');
         })()""")
         ui.report.setdefault('session_pulse', {})[name] = ui.js("""return (() => {
           const pulse=document.querySelector('#session-pulse'),r=pulse.getBoundingClientRect();

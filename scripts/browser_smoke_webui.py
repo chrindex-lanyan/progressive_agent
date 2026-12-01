@@ -3835,30 +3835,46 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                     auto?'由 Core coordinator 决定':'不会立即自动执行'].every(fact=>note.textContent.includes(fact))
                 && !rpc.some(c=>c.method==='team.completion.list');
             })()""")
+        def read_fixture_team_member(label, member_id, spec, *, idle=False):
+            ui.navigate_panel('#settings-team-members')
+            refresh_mark = ui.js('return window.smokeObservations.rpc.length;')
+            ui.click('#settings-team-refresh')
+            return ui.check(label, """(() => {
+              const expected=""" + json.dumps({'id': member_id, **scope, **spec, 'idle': idle}) + """;
+              const rpc=window.smokeObservations.rpc;
+              const calls=rpc.slice(""" + str(refresh_mark) + """).filter(c=>c.method.startsWith('team.'));
+              const get=calls.findLast(c=>c.method==='team.get'&&c.result), data=get?.result;
+              const member=data?.members?.find(m=>m.id===expected.id);
+              const panel=document.querySelector('#settings-team-members-details');
+              const row=[...(panel?.querySelectorAll('#settings-team-members > .settings-team-member')||[])]
+                .find(row=>[...row.querySelectorAll(':scope > p.hint')].some(meta=>
+                  meta.textContent==='id：'+expected.id+' · revision：'+member?.revision));
+              if (get?.http!==200 || get.params.session_id!==expected.session_id || data?.session_id!==expected.session_id
+                  || data.team?.root_session_id!==expected.session_id || member?.role!=='member'
+                  || member.team_id!==data.team.id || member.name!==expected.name || member.context!==expected.context
+                  || !panel?.open || panel.hidden || !row?.getClientRects().length
+                  || row.querySelector('strong')?.textContent!==member.name
+                  || row.querySelector('.settings-team-context')?.textContent!==member.context
+                  || panel.querySelector('#settings-team-member-name,#settings-team-member-context,#settings-team-member-create')
+                  || rpc.some(c=>c.method==='team.member.create')
+                  || !calls.every(c=>c.params?.session_id===expected.session_id
+                    && ['team.get','team.message.list'].includes(c.method))) return false;
+              if (expected.idle) {
+                const activity=data.activity?.members?.find(m=>m.member_id===expected.id);
+                const badge=row.querySelector('.settings-team-member-activity');
+                if (member.status!=='active' || activity?.state!=='idle'
+                    || activity.active_dispatch_id!==null || activity.active_run_id!==null
+                    || ![...row.querySelectorAll('.settings-team-member-head > .badge')].some(b=>b.textContent==='活跃')
+                    || badge?.textContent!=='活动：空闲' || !badge.getClientRects().length) return false;
+              }
+              return data;
+            })()""")
+
         # Create only fixture data; the Team member list has no creation form.
         report['stage'] = 'seed Team member in the isolated Core fixture'
         member_spec = {'name': 'Smoke member', 'context': 'Smoke single-turn member; no automatic dispatch.'}
         member_id = api.rpc('team.member.create', {**scope, **member_spec})['id']
-        ui.navigate_panel('#settings-team-members')
-        ui.click('#settings-team-refresh')
-        ui.check('fixture member is read back in the read-only Team panel', """(() => {
-          const expected=""" + json.dumps({'id': member_id, **scope, **member_spec}) + """;
-          const rpc=window.smokeObservations.rpc;
-          const get=rpc.findLast(c=>c.method==='team.get'&&c.result);
-          const data=get?.result;
-          const member=data?.members?.find(m=>m.id===expected.id);
-          const panel=document.querySelector('#settings-team-members-details');
-          const row=[...(panel?.querySelectorAll('#settings-team-members > .settings-team-member')||[])]
-            .find(row=>row.textContent.includes(expected.id));
-          return get?.params?.session_id===expected.session_id && data?.session_id===expected.session_id
-            && data.team?.root_session_id===expected.session_id && member?.role==='member'
-            && member.team_id===data.team.id && member.name===expected.name && member.context===expected.context
-            && panel?.open===true && !panel.hidden && row?.getClientRects().length>0
-            && row.querySelector('strong')?.textContent===member.name
-            && row.querySelector('.settings-team-context')?.textContent===member.context
-            && !panel.querySelector('#settings-team-member-name,#settings-team-member-context,#settings-team-member-create')
-            && !rpc.some(c=>c.method==='team.member.create');
-        })()""")
+        read_fixture_team_member('fixture member is read back in the read-only Team panel', member_id, member_spec)
         if 'team.completion.list' in caps_now:
             ui.click('#settings-team-completion-refresh')
             base.wait_for('v10 completion list empty state', lambda: ui.js(
@@ -4383,28 +4399,24 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             # (leader completion notice), then atomically move
             # the task to completed/owner NULL and publish one additive
             # task_status=completed activity frame.
-            member_creates_before = ui.js(
-                "return window.smokeObservations.rpc.filter(x=>x.method==='team.member.create'&&x.result).length;")
-            ui.js("document.querySelector('#settings-team-members-details').open=true;return true;")
-            ui.type('#settings-team-member-name', base.AUTO_MEMBER_NAME)
-            ui.type('#settings-team-member-context', base.AUTO_MEMBER_CONTEXT)
-            ui.click('#settings-team-member-create')
-            base.wait_for('auto terminal member appears', lambda: ui.js(
-                "return [...document.querySelectorAll('#settings-team-members .settings-team-member')]"
-                ".some(x=>x.textContent.includes(" + json.dumps(base.AUTO_MEMBER_NAME) + "));"))
-            auto_member_id = ui.js(
-                "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.member.create'"
-                "&&x.result&&x.result.name===" + json.dumps(base.AUTO_MEMBER_NAME) + ")?.result?.id;")
-            ui.check('auto terminal member is a real idle UI create', """(() => {
-              const calls=window.smokeObservations.rpc.filter(x=>x.method==='team.member.create'&&x.result);
-              const member=calls.at(-1)?.result;
-              return calls.length===""" + str(member_creates_before + 1) + """
-                && member?.name===""" + json.dumps(base.AUTO_MEMBER_NAME) + """
-                && member?.role==='member' && member?.status==='active'
-                && !!""" + json.dumps(auto_member_id) + """
-                && !window.smokeObservations.rpc.some(x=>x.method==='team.member.invoke');
-            })()""")
-            base.require(fixture.count == 5, 'new auto member unexpectedly called the model provider')
+            report['stage'] = 'seed the idle auto terminal member in the isolated Core fixture'
+            before_auto_member = api.rpc('team.get', scope)
+            auto_member_spec = {'name': base.AUTO_MEMBER_NAME, 'context': base.AUTO_MEMBER_CONTEXT}
+            auto_member = api.rpc('team.member.create', {**scope, **auto_member_spec})
+            auto_member_id = auto_member['id']
+            auto_member_view = read_fixture_team_member('auto terminal fixture member is active and idle',
+                                                        auto_member_id, auto_member_spec, idle=True)
+            durable_members = api.rpc('team.member.list', scope)
+            base.require(auto_member in durable_members and auto_member_view['members'] == durable_members
+                         and [m for m in durable_members if m['id'] != auto_member_id] == before_auto_member['members']
+                         and auto_member_view['tasks'] == before_auto_member['tasks']
+                         and all(auto_member_view['activity'][k] == before_auto_member['activity'][k] == []
+                                 for k in ('active_dispatches', 'active_runs', 'recent_completions'))
+                         and api.rpc('team.completion.list', {**scope, 'limit': 50}) == [],
+                         'auto member preparation changed more than the isolated idle member')
+            with fixture.lock:
+                base.require(fixture.count == fixture.attempts == expected_requests,
+                             'auto member preparation unexpectedly called the model provider')
 
             with fixture.lock:
                 fixture.auto_member_context = base.AUTO_MEMBER_CONTEXT

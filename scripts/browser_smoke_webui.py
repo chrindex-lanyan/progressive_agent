@@ -3742,15 +3742,25 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         ui.snapshot(output, 'narrow-context-policy', 438, 900, verify=False)
         ui.driver.set_window_rect(width=1440, height=1000)
         ui.click('#settings-tab-prompts')
-        ui.check('prompt tab shows Core builtin prompt and injection facts', """(() => {
-          const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='harness.settings.get'&&x.result);
-          const pre=document.querySelector('#settings-builtin-prompt');
-          const caps=get?.result?.prompt_capabilities||[];
-          return !!get?.result?.builtin_prompt && !!pre && pre.textContent===get.result.builtin_prompt
-            && caps.includes('tool_schemas') && caps.includes('system_context_v1')
-            && document.querySelector('#settings-builtin-prompt-capabilities').textContent.includes('工具 schema')
-            && !!document.querySelector('#settings-prompt-global-builtin')
-            && !!document.querySelector('#settings-prompt-workspace-builtin');
+        ui.navigate_panel('#settings-builtin-prompt')
+        ui.check('prompt tab shows Core builtin prompt and injection facts', r"""(() => {
+          const response=window.smokeObservations.rpc.findLast(call=>call.result &&
+            ['harness.settings.get','harness.settings.save','harness.settings.reset'].includes(call.method))?.result;
+          const panel=document.querySelector('#settings-panel-prompts');
+          const details=panel?.querySelector('#settings-builtin-prompt-details');
+          const pre=details?.querySelector('#settings-builtin-prompt');
+          const facts=details?.querySelector('#settings-builtin-prompt-capabilities');
+          const note=facts?.textContent||'';
+          const caps=response?.prompt_capabilities, shownCaps=note.split(/[^a-z0-9_]+/i);
+          return panel?.hidden===false && details?.open===true
+            && pre?.getClientRects().length>0 && facts?.getClientRects().length>0
+            && typeof response?.builtin_prompt==='string' && response.builtin_prompt.trim().length>0
+            && pre.textContent===response.builtin_prompt
+            && Array.isArray(caps) && ['tool_schemas','system_context_v1'].every(cap=>caps.includes(cap)&&shownCaps.includes(cap))
+            && /工具定义\s*与当前上下文由 Core 在每次请求中注入/.test(note)
+            && note.includes('本页不编辑、重建或授权工具')
+            && !!panel.querySelector('#settings-prompt-global-builtin')
+            && !!panel.querySelector('#settings-prompt-workspace-builtin');
         })()""")
         ui.check('settings does not expose or call a legacy workspace selector', """(() => {
           const retired=['#workspace-entry','#settings-workspace-dir','#settings-workspace-save'];

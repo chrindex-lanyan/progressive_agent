@@ -3848,16 +3848,32 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 ui.js("document.querySelector('#settings-kb-items-details').open=true;document.querySelector('#settings-kb-candidate-evidence').scrollIntoView({block:'start'});return true;")
                 time.sleep(0.2)
                 ui.snapshot(output, 'desktop-dialog-kb-evidence-editor', 1440, 1000, verify=False)
-                ui.snapshot(output, 'narrow-dialog-kb-evidence-editor', 438, 900, verify=False)
-                ui.check('438px populated evidence rows contain all fields without overflow', """(() => {
-                  const box=document.querySelector('#settings-kb-candidate-evidence');
-                  const rows=[...document.querySelectorAll('#settings-kb-candidate-evidence-rows li')];
-                  const fields=rows.flatMap(row=>[...row.querySelectorAll('input,select,textarea')]);
-                  return !box.hidden && rows.length===1 && fields.length===4
-                    && fields.every(node=>{const r=node.getBoundingClientRect();return r.width>0&&r.left>=-1&&r.right<=window.innerWidth+1;})
-                    && box.scrollWidth<=box.clientWidth+1 && document.documentElement.scrollWidth<=window.innerWidth+1;
-                })()""")
-                ui.driver.set_window_rect(width=1440, height=1000)
+                zoomed = ui.set_438px_viewport()
+                try:
+                    measured = ui.check('438px populated evidence rows contain all fields without overflow', """(() => {
+                      const box=document.querySelector('#settings-kb-candidate-evidence');
+                      const body=box.closest('.settings-body'), page=document.documentElement;
+                      const rows=[...document.querySelectorAll('#settings-kb-candidate-evidence-rows li')];
+                      const fits=e=>e.clientWidth>0&&e.scrollWidth<=e.clientWidth+1;
+                      if(innerWidth!==438||!matchMedia('(width: 438px)').matches||box.hidden
+                        ||rows.length!==1||![page,body,box].every(fits))return false;
+                      const grid=rows[0].querySelector('.settings-grid');
+                      const fields=[...grid.querySelectorAll('input,select,textarea')];
+                      grid.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+                      const b=body.getBoundingClientRect();
+                      return fields.length===4&&fields.every(node=>{
+                        const r=node.getBoundingClientRect();
+                        return r.width>0&&r.height>0&&r.left>=Math.max(0,b.left)-1
+                          &&r.right<=Math.min(innerWidth,b.left+body.clientWidth)+1
+                          &&r.top>=Math.max(0,b.top)-1&&r.bottom<=Math.min(innerHeight,b.top+body.clientHeight)+1;
+                      })&&[innerWidth,innerHeight];
+                    })()""")
+                    ui.snapshot(output, 'narrow-dialog-kb-evidence-editor', 438, 900,
+                                preserve_scroll=True, expected_size=measured)
+                finally:
+                    if zoomed:
+                        ui.set_page_zoom(1)
+                    ui.driver.set_window_rect(width=1440, height=1000)
                 time.sleep(0.2)
                 ui.type('#settings-kb-proposal-reason', 'Smoke evidence modify')
                 ui.click('#settings-kb-proposal-create')

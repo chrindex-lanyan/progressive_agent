@@ -216,13 +216,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-workspace-basics-journey"></a>
 
-**默认工作区资料库基础旅程（已拆出）**：[基础助手](../scripts/browser_smoke_kb_workspace.py#L9-L93)原样承载原生资料库首读、分类创建／CAS 改名／空父级移动、标签创建与条目创建／打开／更新，主入口净减 81 行。[调用点](../scripts/browser_smoke_webui.py#L3828-L3832)仍紧接 Team，原样把分类／标签 ID 交还[后续列表及搜索](../scripts/browser_smoke_webui.py#L4018-L4052)。不动审核、全局资料库和按需加载场景，不加夹具、校验层或兼容模式；不改产品与 [S-2 的 KB 保留范围](tier3-slimming-plan.md)。
+**默认工作区资料库基础旅程（已拆出）**：[基础助手](../scripts/browser_smoke_kb_workspace.py#L9-L93)原样承载原生资料库首读、分类创建／CAS 改名／空父级移动、标签创建与条目创建／打开／更新，主入口净减 81 行。[调用点](../scripts/browser_smoke_webui.py#L3828-L3832)仍紧接 Team，原样把分类／标签 ID 交还[后续列表及搜索](../scripts/browser_smoke_webui.py#L4034-L4068)。不动审核、全局资料库和按需加载场景，不加夹具、校验层或兼容模式；不改产品与 [S-2 的 KB 保留范围](tier3-slimming-plan.md)。
 
 - 同一套 Core/WebUI 的完整默认 Firefox 前后各通过 519 项（本段连续 6 项），99 张截图的名称、顺序和尺寸一致。后续审核、分类／标签过滤及按标签搜索仍通过。聚焦回环前后各通过 9 项（含 3 项准备）；归一化临时 ID 后，37 条工作区 KB RPC 的方法、顺序与参数一致，均为 HTTP 200，只有原 6 次写请求。同一分类按实际 CAS 回执修订 `1→2→3`（移动请求指定空父级，分类原已在根）；创建条目省略 `confidence`，读回默认 `0.5`，提交未改内容的更新后修订仍为 `1`。原生页面显示标签名，编辑字段和写请求仍使用同一标签 UUID；三次独立认证只读确认分类、标签及条目与浏览器回执一致。聚焦无合成模型请求、探测、页面或清理错误；完整默认仍为 16 次合成尝试（含一次预期 503）及 2 次探测。52 项脚本单测通过，未运行旧 Core 或深测。
 
 <a id="browser-smoke-kb-workspace-first-approval-journey"></a>
 
-**默认工作区资料库首条审核（已拆出）**：[首条提案助手](../scripts/browser_smoke_kb_workspace.py#L96-L156)原样承载队列读回、正文候选差异和原生批准，主入口净减 58 行。[能力门和原计数基线](../scripts/browser_smoke_webui.py#L3830-L3833)留在原位；助手交还同一条目 ID，后面的[关系场景](../scripts/browser_smoke_webui.py#L4982-L4986)继续用它。[修订详情](#browser-smoke-kb-workspace-saved-revision-journey)、[显式拒绝](#browser-smoke-kb-workspace-rejection-journey)、[陈旧审批](#browser-smoke-kb-workspace-stale-approval-journey)和证据等仍按原顺序运行。未增加校验、夹具或兼容分支，不改产品或人工审核边界。
+**默认工作区资料库首条审核（已拆出）**：[首条提案助手](../scripts/browser_smoke_kb_workspace.py#L96-L156)原样承载队列读回、正文候选差异和原生批准，主入口净减 58 行。[能力门和原计数基线](../scripts/browser_smoke_webui.py#L3830-L3833)留在原位；助手交还同一条目 ID，后面的[关系场景](../scripts/browser_smoke_webui.py#L4998-L5002)继续用它。[修订详情](#browser-smoke-kb-workspace-saved-revision-journey)、[显式拒绝](#browser-smoke-kb-workspace-rejection-journey)、[陈旧审批](#browser-smoke-kb-workspace-stale-approval-journey)和证据等仍按原顺序运行。未增加校验、夹具或兼容分支，不改产品或人工审核边界。
 
 - 同一套隔离 Core/WebUI 的默认 Firefox 前后各通过 519 项（本段连续 8 项）；99 张截图的名称、顺序和尺寸一致，后续保存的修订详情、拒绝、陈旧审批及关系仍通过。两次聚焦各通过 17 项（含 9 项准备）；审核窗口仅有工作区的 `kb.proposal.create` 和 `kb.proposal.approve`，均为 HTTP 200。创建用 `base_revision=1`，只提交正文候选，不发 `expected_revision` 或 `candidate_digest`；独立认证读回确认待审时 active 条目完整不变，审核区渲染当前与候选正文。原生点击按提案 `expected_revision=1` 批准，独立读回与浏览器回执相符：同一 active 条目 `1→2`，提案 `pending_review→approved`、`applied_revision=2`，Core 摘要不变；页面状态与编辑字段读回新值，无额外 `kb.item.update`。聚焦无模型请求或探测；整程仍为 16 次合成尝试（含一次预期 503）、2 次探测，前后均无页面或清理错误。52 项脚本单测通过；未运行旧 Core 或深测。
 
@@ -254,11 +254,20 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-workspace-first-evidence-journey"></a>
 
-**默认工作区资料库首条证据审批（已拆出）**：[首条证据助手](../scripts/browser_smoke_kb_workspace.py#L290-L321)原样承载重读并拒绝陈旧待审提案、添加一条不带 ID 的证据候选、原生批准，主入口净减 29 行。[`kb.proposals` 下的证据能力检查与分支](../scripts/browser_smoke_webui.py#L3837-L3844)仍根据 `kb.observe.summary.proposal_candidate_fields` 决定入口；未公告时仍走原有分支。[修改、省略、清空、恢复标题和证据截图](../scripts/browser_smoke_webui.py#L3845-L3924)以及[重选同一已拒绝记录](../scripts/browser_smoke_webui.py#L3925-L3933)仍在主入口。保留[证据候选由原生审批应用、ID 由 Core 分配](implementation/m1-contract.md#kb-proposals)的边界；不改产品、S-2、夹具、等待或校验。
+**默认工作区资料库首条证据审批（已拆出）**：[首条证据助手](../scripts/browser_smoke_kb_workspace.py#L290-L321)原样承载重读并拒绝陈旧待审提案、添加一条不带 ID 的证据候选、原生批准，主入口净减 29 行。[`kb.proposals` 下的证据能力检查与分支](../scripts/browser_smoke_webui.py#L3837-L3844)仍根据 `kb.observe.summary.proposal_candidate_fields` 决定入口；未公告时仍走原有分支。[修改、省略、清空、恢复标题和证据截图](../scripts/browser_smoke_webui.py#L3845-L3940)以及[重选同一已拒绝记录](../scripts/browser_smoke_webui.py#L3941-L3949)仍在主入口。保留[证据候选由原生审批应用、ID 由 Core 分配](implementation/m1-contract.md#kb-proposals)的边界；不改产品、S-2、夹具、等待或校验。
 
 - 同一套隔离 Core/WebUI 的聚焦前后各通过两条目标检查。各有一次原生浏览器重读及 17 次独立认证读取：同一陈旧候选仍为 base 2／rev 1／待审，随后按提案修订拒绝为 rev 2，未应用。目标阶段只有 `kb.proposal.reject → kb.proposal.create → kb.proposal.approve` 三次写入，均为 HTTP 200；无 `kb.item.update` 或直接证据写入。创建以 active 修订 3 为基准，仅提交一行 `kind`、`locator`、`excerpt`、`captured_at`（固定采集时间），不带证据 ID。拒绝与候选待审期间 active 和三条正式历史不变；原生批准后 Core 给唯一证据行分配 UUID，批准回执与独立回读一致，active 仅 `3→4` 并新增一条正式历史。两侧归一化回执和五阶段快照一致，无模型请求、探测、页面或清理错误。
 
-- 完整默认 Firefox 对照复用同一 Core/WebUI 的已通过基线，前后各通过 519 项，99 张截图的名称、顺序和尺寸一致。首条证据仍为第 318–319 项，第 317 项能力门与第 320–333 项下游断言均通过，Team 黑板读取覆盖也不变。保存修订截图仍为 438×611；证据编辑器现有窄屏 PNG 为 500×814，桌面 PNG 为 1440×914。合成夹具仍为 16 次尝试（一次预期 503）、2 次探测，无页面或清理错误。52 项脚本单测通过；未运行旧 Core 或深测。
+- 完整默认 Firefox 对照复用同一 Core/WebUI 的已通过基线，前后各通过 519 项，99 张截图的名称、顺序和尺寸一致。首条证据仍为第 318–319 项，第 317 项能力门与第 320–333 项下游断言均通过，Team 黑板读取覆盖也不变。保存修订截图仍为 438×611；当时证据编辑器窄屏 PNG 为 500×814（[随后校正](#browser-smoke-kb-evidence-editor-438)），桌面 PNG 为 1440×914。合成夹具仍为 16 次尝试（一次预期 503）、2 次探测，无页面或清理错误。52 项脚本单测通过；未运行旧 Core 或深测。
+
+<a id="browser-smoke-kb-evidence-editor-438"></a>
+
+**已填充证据编辑器的真实 438px 取景**：[本段](../scripts/browser_smoke_webui.py#L3851-L3877)复用[Firefox 视口校准](../scripts/browser_smoke_webui.py#L242-L250)，通过 `innerWidth` 和 `matchMedia` 验证实际为 438 CSS px。在设置面板内将已填充行的控件区居中，检查四个表单控件都在可见区域内，主文档、面板和编辑器无横溢；[截图](../scripts/browser_smoke_webui.py#L428-L449)保留滚位并用实测视口核对 PNG 头，随后恢复桌面。只修这一张已填充编辑器的窄屏取景，不动另外两张资料库窄屏图、候选的提交／审批、产品 CSS 或[视觉红线](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
+
+- 同一套隔离 Core/WebUI 的聚焦前后各通过 28 项（27 项准备、1 项目标）。旧检查虽通过，实测视口及 PNG 同为 500×814，精确 438px 媒体查询不成立。一次校准后按整行居中的试跑测到 438 CSS px，但最后一格被面板底边裁切，检查正确拒绝且未写图。改为居中控件区后，取景实测为 438×611、精确媒体查询成立，四个控件横向无裁切、纵向均在面板范围内，截图前后滚位不变。11 个受控断言反例（含旧宽度、横溢与实测裁切）均被拒绝。
+- 两侧均恢复 1440×914 和缩放 1，同一行仍保留只改 locator 的四个草稿值。每侧四次独立认证读回确认 active 修订 4 的 Core 证据 ID、原 locator 和四条正式历史均不变。取景段无浏览器 `kb.*` 调用；聚焦无模型请求、探测、页面或清理错误。
+
+- 完整默认 Firefox 与同二进制的已通过基线各为 519 项、99 张截图，检查及图名顺序不变。第 320 项现在真正覆盖 438px；只有已填充编辑器这一张 PNG 从 500×814 改为 438×611。保存修订仍为 438×611，后续证据和评审详情两张窄屏图仍为 500×814；原证据能力、同 ID 修改／审批、省略、清空及后续读回均通过。合成夹具 16 次尝试（一次预期 503）、2 次探测，无页面或清理错误。52 项脚本单测通过；未运行旧 Core 或深测。
 
 <a id="browser-smoke-model-binding"></a>
 

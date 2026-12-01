@@ -30,7 +30,8 @@ pub const MANIFEST_PATH: &str = "SKILL.md";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SkillSettings {
-    /// alias -> root path. Relative paths are resolved against the workspace.
+    /// Aliases map to absolute skill roots. Startup config anchors relative
+    /// paths to the directory containing the config file.
     pub extra_dirs: BTreeMap<String, PathBuf>,
     /// Canonical source-qualified skill IDs that must not enter a new catalog.
     pub disabled: BTreeSet<String>,
@@ -452,7 +453,7 @@ fn id_name(id: &str) -> Option<&str> {
 }
 
 fn valid_skill_name(value: &str) -> bool {
-    !value.is_empty()
+    !matches!(value, "" | "." | "..")
         && value.len() <= MAX_SKILL_NAME_BYTES
         && value
             .bytes()

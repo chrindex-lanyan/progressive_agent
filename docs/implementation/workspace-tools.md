@@ -340,7 +340,7 @@ file.write/file.edit/command.execute 在 intent/审批前重载冻结 scopes + �
 
 来源为 `$HOME/.agents/skills`、workspace/.agents/skills 和 runtime.skills.extra_dirs 的命名绝对根。仅扫描直接 `<name>/SKILL.md`；根重叠诊断并省略重复根。ID 为 user:name、project:name、extra.alias:name；bare name 仅在唯一时可用，同名返回候选，不暗中选择优先级。
 
-runtime.skills.disabled 使用限定 ID；extra_dirs 最多 8 个。name/alias 最多 64 字节，允许 ASCII 字母、数字、点、下划线、连字符；路径不含控制字符。启动配置相对 extra 路径以配置文件目录锚定，运行 API 要求绝对路径。配置更新只影响下一 Step。
+runtime.skills.disabled 使用限定 ID；extra_dirs 最多 8 个。name/alias 最多 64 字节，允许 ASCII 字母、数字、点、下划线、连字符，但技能名不能恰好为 `.` 或 `..`；路径不含控制字符。启动配置相对 extra 路径以配置文件目录锚定，运行 API 要求绝对路径。配置更新只影响下一 Step。
 
 | 资源 | 上限 |
 | --- | --- |

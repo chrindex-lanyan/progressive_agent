@@ -372,6 +372,9 @@ async fn attach_forwards_http_and_ws_on_one_private_stream_per_login() {
     let socket = temp.path().join("workspaces.sock");
     let (mut gui, url) = attach(&socket).await;
     let browser = browser();
+    let page = browser.get(format!("{url}/")).send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    assert_eq!(page.headers()["cross-origin-opener-policy"], "same-origin");
     let version: Value = browser
         .get(format!("{url}/version"))
         .send()

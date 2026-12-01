@@ -265,6 +265,12 @@ async fn embedded_assets_headers_and_auth_recovery_work_in_a_foreign_directory()
             "{}",
             asset.path
         );
+        assert_eq!(
+            response.headers()["cross-origin-opener-policy"],
+            "same-origin",
+            "{}",
+            asset.path
+        );
         let csp = header(&response, "content-security-policy");
         asset_csp.get_or_insert_with(|| csp.clone());
         for expected in [

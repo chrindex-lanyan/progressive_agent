@@ -44,6 +44,7 @@ from browser_smoke_team_overview import exercise_initial_team_reads, exercise_te
 from browser_smoke_team_queue import (
     create_basic_team_task, exercise_blocked_team_task, exercise_team_queue_claim,
     exercise_team_queue_forbidden_transitions, exercise_team_queue_redispatch,
+    exercise_narrow_team_queue,
 )
 from browser_smoke_usage import exercise_history_usage
 
@@ -3366,36 +3367,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 ui.set_page_zoom(4 / 3)
             return zoomed
 
-        # Render an existing blocked row, not the retired task editor.
-        report['stage'] = 'read the existing Team queue for the 438px view'
-        before_narrow = api.rpc('team.task.list', scope)
-        narrow_task = next((task for task in before_narrow if task['status'] == 'blocked'), None)
-        base.require(narrow_task is not None, 'no existing blocked Team task for the narrow view')
-        zoomed = set_narrow_team_viewport()
-        after_narrow = check_idle_team_queue_task('narrow blocked Team task is read back without writing',
-                                                  narrow_task, {'status': 'blocked'}, '阻塞')
-        base.require(after_narrow['tasks'] == before_narrow, 'narrow Team refresh changed the queue')
-        row_selector = '#settings-team-tasks > [data-task-id=' + json.dumps(narrow_task['id']) + ']'
-        ui.js("document.querySelector(arguments[0]).scrollIntoView({block:'center',inline:'nearest'});", row_selector)
-        identity = f'id：{narrow_task["id"]} · revision：{narrow_task["revision"]} · owner：'
-        ui.check('438px read-only Team card fits without horizontal overflow', """(() => {
-          const row=document.querySelector(""" + json.dumps(row_selector) + """);
-          const drawer=row?.closest('#inspector'), bounds=drawer?.getBoundingClientRect();
-          const rect=row?.getBoundingClientRect(), page=document.documentElement;
-          const hint=row?.querySelector(':scope > .hint');
-          return innerWidth===438 && bounds && rect?.width>0 && rect.height>0
-            && rect.left>=bounds.left-1 && rect.right<=Math.min(bounds.right,page.clientWidth)+1
-            && rect.top>=Math.max(0,bounds.top)-1 && rect.bottom<=Math.min(innerHeight,bounds.bottom)+1
-            && row.scrollWidth<=row.clientWidth+1 && drawer.scrollWidth<=drawer.clientWidth+1
-            && page.scrollWidth<=page.clientWidth+1
-            && hint?.getClientRects().length>0 && getComputedStyle(hint).visibility==='visible'
-            && hint.textContent.startsWith(""" + json.dumps(identity) + """)
-            && !row.querySelector('button,input,select,textarea');
-        })()""")
-        ui.snapshot(output, 'narrow-dialog-team-redispatch', 438, 900, preserve_scroll=True)
-        if zoomed:
-            ui.set_page_zoom(1)
-        ui.driver.set_window_rect(width=1440, height=1000)
+        exercise_narrow_team_queue(ui, output, report, api, scope,
+                                   check_idle_team_queue_task, set_narrow_team_viewport)
         ui.panel('#task-panel')
         ui.check('the personal plan is separate, read-only and does not write reminder settings', """(() => {
           const panel=document.querySelector('#task-panel'),team=document.querySelector('#session-team-panel');

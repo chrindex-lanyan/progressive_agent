@@ -346,8 +346,6 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "create_smoke_redispatch_task",
             "open_smoke_redispatch_task",
             "old Core blocks blocked to pending locally and asks for an upgrade",
-            "narrow blocked Team task is read back without writing",
-            "438px read-only Team card fits without horizontal overflow",
         ]:
             self.assertIn(needle, source)
         queue_source = (ROOT / "scripts" / "browser_smoke_team_queue.py").read_text(encoding="utf-8")
@@ -357,6 +355,8 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "blocked manual task returns to pending without starting execution",
             "status_not_blocked",
             "task_redispatch_forbidden",
+            "narrow blocked Team task is read back without writing",
+            "438px read-only Team card fits without horizontal overflow",
         ]:
             self.assertIn(needle, queue_source)
 

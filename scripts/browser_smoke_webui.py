@@ -4,7 +4,7 @@ requests plus real auto-success and expected-503 failure terminal requests gated
 the team v10 UI).
 
 No build, install, real account or provider. Temporary state and evidence stay
-under tmp/ui-smoke-webui-*. RPC is observed, never invoked instead of UI actions.
+under tmp/ui-smoke-webui-*. Direct RPC only prepares or verifies fixture state.
 """
 
 import argparse
@@ -3835,14 +3835,30 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                     auto?'由 Core coordinator 决定':'不会立即自动执行'].every(fact=>note.textContent.includes(fact))
                 && !rpc.some(c=>c.method==='team.completion.list');
             })()""")
-        ui.js("document.querySelector('#settings-team-members-details').open=true;return true;")
-        ui.type('#settings-team-member-name', 'Smoke member')
-        ui.type('#settings-team-member-context', 'Smoke single-turn member; no automatic dispatch.')
-        ui.click('#settings-team-member-create')
-        base.wait_for('team member appears', lambda: ui.js(
-            "return document.querySelectorAll('#settings-team-members .settings-team-member').length>0;"))
-        member_id = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.member.create'&&x.result)?.result?.id;")
-        ui.check('team member create is persisted through RPC', "!!" + json.dumps(member_id) + "&&document.querySelector('#settings-team-members').textContent.includes('Smoke member')&&window.smokeObservations.rpc.filter(x=>x.method==='team.member.create').length===1")
+        # Create only fixture data; the Team member list has no creation form.
+        report['stage'] = 'seed Team member in the isolated Core fixture'
+        member_spec = {'name': 'Smoke member', 'context': 'Smoke single-turn member; no automatic dispatch.'}
+        member_id = api.rpc('team.member.create', {**scope, **member_spec})['id']
+        ui.navigate_panel('#settings-team-members')
+        ui.click('#settings-team-refresh')
+        ui.check('fixture member is read back in the read-only Team panel', """(() => {
+          const expected=""" + json.dumps({'id': member_id, **scope, **member_spec}) + """;
+          const rpc=window.smokeObservations.rpc;
+          const get=rpc.findLast(c=>c.method==='team.get'&&c.result);
+          const data=get?.result;
+          const member=data?.members?.find(m=>m.id===expected.id);
+          const panel=document.querySelector('#settings-team-members-details');
+          const row=[...(panel?.querySelectorAll('#settings-team-members > .settings-team-member')||[])]
+            .find(row=>row.textContent.includes(expected.id));
+          return get?.params?.session_id===expected.session_id && data?.session_id===expected.session_id
+            && data.team?.root_session_id===expected.session_id && member?.role==='member'
+            && member.team_id===data.team.id && member.name===expected.name && member.context===expected.context
+            && panel?.open===true && !panel.hidden && row?.getClientRects().length>0
+            && row.querySelector('strong')?.textContent===member.name
+            && row.querySelector('.settings-team-context')?.textContent===member.context
+            && !panel.querySelector('#settings-team-member-name,#settings-team-member-context,#settings-team-member-create')
+            && !rpc.some(c=>c.method==='team.member.create');
+        })()""")
         if 'team.completion.list' in caps_now:
             ui.click('#settings-team-completion-refresh')
             base.wait_for('v10 completion list empty state', lambda: ui.js(

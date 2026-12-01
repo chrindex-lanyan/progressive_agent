@@ -345,7 +345,7 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "create_smoke_redispatch_task",
             "open_smoke_redispatch_task",
             "Smoke redispatch blocked",
-            "Smoke forbidden ",
+            "status_not_blocked",
             "fresh manual redispatch task starts blocked and unowned",
             "blocked manual task returns to pending without starting execution",
             "old Core blocks blocked to pending locally and asks for an upgrade",

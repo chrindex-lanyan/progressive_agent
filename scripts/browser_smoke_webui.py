@@ -4053,24 +4053,42 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             ui.click('#settings-team-task-cancel')
             report['task_redispatch'] = 'old Core blocked locally; no team.task.save and no provider call'
 
-        for forbidden_status in ('completed', 'cancelled', 'in_progress'):
-            subject = 'Smoke forbidden ' + forbidden_status
-            create_smoke_redispatch_task(subject, forbidden_status)
-            base.require(fixture.count == redispatch_provider_before, 'creating a forbidden-status task called the provider')
-            open_smoke_redispatch_task(subject)
+        for forbidden_status, status_label in (('completed', '已完成'), ('cancelled', '取消'), ('in_progress', '进行中')):
+            report['stage'] = f'prepare isolated {forbidden_status} Team task'
+            if forbidden_status == 'in_progress' and 'team.task.claim_next' in caps_now:
+                # Reuse the owned claim: a member cannot hold two in-progress tasks.
+                source_task, expected_source = claimed_task, expected_claim
+            else:
+                source_spec = {
+                    'subject': 'Smoke forbidden ' + forbidden_status,
+                    'description': 'Manual queue fixture for the status transition guard.',
+                    'status': forbidden_status,
+                    'owner_member_id': member_id if forbidden_status == 'in_progress' else None,
+                }
+                source_task = api.rpc('team.task.save', {**scope, 'task': source_spec})
+                expected_source = dict(source_spec, assignment_mode='manual')
+            before_forbidden = api.rpc('team.task.list', scope)
             for forbidden_target in ('pending', 'blocked'):
-                ui.js("const s=document.querySelector('#settings-team-task-status');s.value=" + json.dumps(forbidden_target) + ";s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-                ui.check('UI disables ' + forbidden_status + ' to ' + forbidden_target + ' option', json.dumps(ui.js("return document.querySelector('#settings-team-task-status-" + forbidden_target + "').disabled === true")))
-                before_forbidden = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='team.task.save').length;")
-                ui.js("document.querySelector('#settings-team-task-save').onclick();return true;")
-                base.wait_for('forbidden ' + forbidden_status + ' to ' + forbidden_target + ' local status', lambda: ui.js(
-                    "return document.querySelector('#settings-team-status').textContent.includes('不能改为 blocked 或 pending');"))
-                after_forbidden = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='team.task.save').length;")
-                ui.check('UI blocks ' + forbidden_status + ' to ' + forbidden_target + ' locally', str(after_forbidden) + "===" + str(before_forbidden) + " && document.querySelector('#settings-team-task-status-" + forbidden_target + "').disabled===true && document.querySelector('#settings-team-status').textContent.includes('不能改为 blocked 或 pending')")
-            ui.check('terminal task note states blocked and pending are both forbidden', "document.querySelector('#settings-team-task-redispatch-note').textContent.includes('两段也不能绕过')")
-            ui.click('#settings-team-task-cancel')
-        base.require(fixture.count == redispatch_provider_before, 'forbidden status UI checks unexpectedly called the provider')
-        report['task_redispatch_forbidden'] = 'completed/cancelled/in_progress to blocked/pending blocked locally with zero team.task.save RPC and zero provider calls'
+                transition = f'{forbidden_status} to {forbidden_target}'
+                report['stage'] = f'reject Team task transition {transition}'
+                request_id = uuid4().hex
+                http, reply = api.post('/rpc', {
+                    'jsonrpc': '2.0', 'id': request_id, 'method': 'team.task.save',
+                    'params': {**scope, 'expected_revision': source_task['revision'],
+                               'task': {'id': source_task['id'], 'subject': source_task['subject'],
+                                        'status': forbidden_target}},
+                })
+                error = reply.get('error') if isinstance(reply, dict) else None
+                data = error.get('data') if isinstance(error, dict) else None
+                base.require(http == 200 and isinstance(data, dict)
+                             and reply.get('jsonrpc') == '2.0' and reply.get('id') == request_id and 'result' not in reply
+                             and error.get('code') == -32020 and data.get('code') == 'team_task_redispatch_denied'
+                             and data.get('reasons') == ['status_not_blocked'],
+                             f'{transition} did not return the Team task status conflict')
+            snapshot = check_idle_team_queue_task(f'{forbidden_status} stays unchanged after both forbidden transitions',
+                                                  source_task, expected_source, status_label)
+            base.require(snapshot['tasks'] == before_forbidden, f'rejected {forbidden_status} transitions changed the queue')
+        report['task_redispatch_forbidden'] = 'six Core status_not_blocked refusals; read-only queue unchanged'
 
         # 438px screenshot: reopen an existing blocked task without a save so the
         # long redispatch note (not the short new-task note) is visible.

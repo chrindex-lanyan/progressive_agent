@@ -3974,24 +3974,29 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                                        edited_task, expected_edited_task, '阻塞')
         if 'team.task.claim_next' in caps_now:
             report['stage'] = 'claim the manual Team queue task once in the isolated Core fixture'
-            claimed_task = api.rpc('team.task.claim_next', {**scope, 'member_id': member_id})
+            claim_params = {**scope, 'member_id': member_id}
+            claimed_task = api.rpc('team.task.claim_next', claim_params)
             expected_claim = dict(expected_queue_task, id=queued_task['id'], team_id=queued_task['team_id'],
                                   revision=queued_task['revision'] + 1, status='in_progress', owner_member_id=member_id)
             claim_snapshot = check_idle_team_queue_task('queue claim is explicit and never starts a member or tool loop',
                                                         claimed_task, expected_claim, '进行中')
             if 'team.completion.list' in caps_now:
                 base.require(edited_task in claim_snapshot['tasks'], 'manual queue claim changed the blocked auto task')
-            ui.click('#settings-team-claim-next')
-            base.wait_for('second claim reports member busy conflict', lambda: ui.js(
-                "return [...window.smokeObservations.rpc].some(x=>x.method==='team.task.claim_next'&&x.error)&&document.querySelector('#settings-team-status').textContent.includes('已有进行中的任务');"))
-            ui.check('second claim shows busy conflict without claiming or invoking again', """(() => {
-              const claims=window.smokeObservations.rpc.filter(x=>x.method==='team.task.claim_next');
-              const last=claims.at(-1);
-              return claims.length===2 && !!last.error
-                && document.querySelector('#settings-team-status').classList.contains('is-error')
-                && document.querySelector('#settings-team-status').textContent.includes('不会自动完成或释放')
-                && !window.smokeObservations.rpc.some(x=>x.method==='team.member.invoke');
-            })()""")
+            report['stage'] = 'reject a second Team queue claim for the same member'
+            busy_id = uuid4().hex
+            busy_http, busy_reply = api.post('/rpc', {
+                'jsonrpc': '2.0', 'id': busy_id, 'method': 'team.task.claim_next', 'params': claim_params,
+            })
+            busy_error = busy_reply.get('error') if isinstance(busy_reply, dict) else None
+            # Wire CONFLICT (-32020) also covers other refusals; require the in-progress-task reason.
+            base.require(busy_http == 200 and isinstance(busy_error, dict)
+                         and busy_reply.get('jsonrpc') == '2.0' and busy_reply.get('id') == busy_id
+                         and 'result' not in busy_reply and busy_error.get('code') == -32020
+                         and busy_error.get('message') == 'team member already has an in-progress task',
+                         'second Team queue claim did not return the in-progress-task conflict')
+            busy_snapshot = check_idle_team_queue_task('second queue claim is rejected and the read-only queue stays unchanged',
+                                                       claimed_task, expected_claim, '进行中')
+            base.require(busy_snapshot['tasks'] == claim_snapshot['tasks'], 'rejected Team queue claim changed tasks')
         # M5 safe redispatch admission UI. Real Core, no manual DB writes and no
         # provider calls: tasks are created through team.task.save only.
         redispatch_capable = 'team.task.redispatch' in caps_now

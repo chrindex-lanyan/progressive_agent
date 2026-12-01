@@ -1050,6 +1050,9 @@ total_timeout_ms = 10000
 '''.replace("CORE", json.dumps(str(ingress if ingress is not None else core.with_name("webui")))).replace("PORT", str(mock_port))
     if os.environ.get('PA_SMOKE_INGRESS_LOOPBACK') == '1':
         config = config.replace('[ingress]\n', '[ingress]\ntransport = "loopback"\n', 1)
+    if os.environ.get('PA_SMOKE_IMAGE_UPLOADS') == '1':
+        # Three original images and the full tool registry exceed the default fixture input budget.
+        config = config.replace('context_budget_tokens = 131072', 'context_budget_tokens = 163840', 1)
     if os.environ.get('PA_SMOKE_DOCUMENT_UPLOADS') == '1':
         config = config.replace('approval_timeout_seconds = 30', 'approval_timeout_seconds = 90')
         config = config.replace('max_turn_seconds = 60', 'max_turn_seconds = 120')

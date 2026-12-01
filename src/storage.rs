@@ -783,21 +783,14 @@ impl Storage {
         let directory = path.parent().context("journal has no parent")?;
         private_dir(directory)?;
         let protected = self.protected_seq(session.id, operation)?;
-        let mut journal = scan_journal(
-            &path,
-            session.id,
-            true,
-            &operation.event,
-            protected,
-            self.journal_head(session.id)?,
-        )?;
+        let head = self.journal_head(session.id)?;
+        let acknowledged_seq = head.as_ref().map(|(seq, _, _)| *seq);
+        let mut journal = scan_journal(&path, session.id, true, &operation.event, protected, head)?;
         self.verify_head(session.id, &journal)?;
         verify_events(&journal, operation)?;
-        if journal.is_empty() {
-            ensure!(
-                operation.state == "prepared",
-                "completed operation is missing its durable event"
-            );
+        let prepared = operation.state == "prepared";
+        let file = if journal.is_empty() {
+            ensure!(prepared, "completed operation is missing its durable event");
             let mut line = serde_json::to_vec(&operation.event)?;
             line.push(b'\n');
             ensure!(
@@ -809,17 +802,23 @@ impl Storage {
             // previously validated body. The journal is empty in this branch.
             file.seek(SeekFrom::End(0))?;
             file.write_all(&line)?;
-            file.sync_all()?;
             journal.push(operation.event.clone());
+            Some(file)
+        } else if operation.state != "completed" || acknowledged_seq != Some(journal.len() as u64) {
+            // Creation or the journal tail may still owe a durability barrier.
+            Some(private_file(&path)?)
         } else {
-            // A prior append may have had an uncertain sync: repeat every
-            // barrier after verifying its body, without appending it again.
-            private_file(&path)?.sync_all()?;
+            // The verified receipt already covers the entire journal. Any
+            // partial-tail quarantine performed by the scanner synced itself.
+            None
+        };
+        if let Some(file) = file {
+            file.sync_all()?;
+            sync_dir(directory)?;
+            sync_dir(&self.data_dir.join("sessions"))?;
+            sync_dir(&self.data_dir)?;
         }
-        sync_dir(directory)?;
-        sync_dir(&self.data_dir.join("sessions"))?;
-        sync_dir(&self.data_dir)?;
-        if operation.state == "prepared" {
+        if prepared {
             let tx = self.db.transaction()?;
             ensure!(tx.execute(
                 "UPDATE operations SET state='completed' WHERE operation_id=?1 AND state='prepared'",

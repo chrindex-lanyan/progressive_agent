@@ -128,6 +128,34 @@ fn startup_reconciles_each_journal_once_and_rebuilds_the_complete_index() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn startup_does_not_require_a_writable_acknowledged_journal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let data = root.path().join("data");
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let session = store
+        .create_session(Uuid::new_v4(), "acknowledged")
+        .unwrap()
+        .id;
+    let path = store.journal_path(session);
+    let bytes = fs::read(&path).unwrap();
+    drop(store);
+
+    // A verified, durable journal is only read on reopen. The SQLite
+    // store remains writable and recovery is still available to other logs.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+    let store = Storage::open(&data, &workspace).unwrap();
+    let history = store.events(session, 0, 100).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].kind, "session.created");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
 /// Opt-in local timing, not a CI threshold. Only generated events are used.
 #[test]
 #[ignore = "synthetic wall-clock storage timings; run explicitly with --nocapture"]

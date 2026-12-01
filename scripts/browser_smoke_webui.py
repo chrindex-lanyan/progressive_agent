@@ -40,6 +40,7 @@ from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE,
                                             exercise_approval_dock, exercise_automatic_title, exercise_chrome_prune,
                                             exercise_goal, exercise_personal_plan, exercise_thinking,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
+from browser_smoke_team_blackboard import exercise_team_blackboard
 from browser_smoke_team_overview import exercise_initial_team_reads, exercise_team_overview
 from browser_smoke_team_queue import (
     create_basic_team_task, exercise_blocked_team_task, exercise_team_queue_claim,
@@ -3370,83 +3371,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         exercise_narrow_team_queue(ui, output, report, api, scope,
                                    check_idle_team_queue_task, set_narrow_team_viewport)
         exercise_personal_plan(ui, output, caps_now)
-        # Only the isolated client writes the fixture; the browser reads a live lease.
-        report['stage'] = 'seed the isolated Team blackboard fixture'
-        board_scope = {**scope, 'key': 'smoke-board'}
-        board_link = 'smoke-board-reference.txt'
-        board_lock = api.rpc('team.board.acquire', board_scope)
-        board_write = {**board_scope, 'lock_token': board_lock['lock_token']}
-        first = api.rpc('team.board.put', {**board_write, 'expected_revision': 0, 'text': 'Smoke board text'})
-        entry = api.rpc('team.board.put', {**board_write, 'expected_revision': first['revision'], 'relative_link': board_link})
-        before_board = api.rpc('team.get', scope)
-        # The durable entry keeps its original creation timestamp on update.
-        stored_entry = {**entry, 'created_at': first['created_at']}
-        base.require(first['id'] == entry['id'] and (first['revision'], entry['revision']) == (1, 2)
-                     and entry['text'] is None and entry['relative_link'] == board_link
-                     and stored_entry in before_board['board']['entries'] and board_lock in before_board['board']['locks'],
-                     'blackboard fixture did not preserve its entry and live lease')
-        history_supported = 'team.board.history' in caps_now
-        before_history = api.rpc('team.board.history', board_scope) if history_supported else None
-        if history_supported:
-            base.require([(h['revision'], h['operation'], h['text'], h['relative_link']) for h in before_history]
-                         == [(1, 'created', 'Smoke board text', None), (2, 'updated', None, board_link)],
-                         'blackboard fixture did not retain both historical readings')
-        # Reset test telemetry, not the page state, so resource timing covers this interaction.
-        board_mark = ui.js('performance.clearResourceTimings();return window.smokeObservations.rpc.length;')
-        ui.navigate_panel('#settings-team-board')
-        ui.click('#settings-team-refresh')
-        displayed_board = ui.check('Team blackboard displays the scoped entry and lock without write controls', """(() => {
-          const expected=""" + json.dumps(board_scope) + """;
-          const reads=window.smokeObservations.rpc.slice(""" + str(board_mark) + """);
-          const get=reads.findLast(c=>c.method==='team.get'&&c.result), data=get?.result;
-          const board=data?.board, entry=board?.entries?.find(e=>e.key===expected.key);
-          const list=document.querySelector('#settings-team-board'), details=list.closest('details');
-          const row=[...list.querySelectorAll('.settings-team-board-entry')]
-            .find(e=>e.querySelector('strong')?.textContent===expected.key);
-          const lock=[...list.querySelectorAll('.settings-team-board-lock > strong')]
-            .find(e=>e.textContent==='锁：'+expected.key);
-          const link=[...(row?.querySelectorAll('p.hint')||[])]
-            .find(e=>e.textContent==='link：'+entry?.relative_link);
-          const controls=[...details.querySelectorAll('button,input,textarea,select,a[href]')].map(e=>e.id).sort();
-          return (get?.http===200 && get.params.session_id===expected.session_id && data?.session_id===expected.session_id
-            && details.open && row?.getClientRects().length>0 && lock?.getClientRects().length>0 && entry
-            && row.querySelector('p.hint')?.textContent.startsWith('revision '+entry.revision+' · ')
-            && (row.querySelector('p:not(.hint)')?.textContent??null)===entry.text && link?.getClientRects().length>0
-            && controls.join(',')==='settings-team-board-history,settings-team-board-key') ? board : false;
-        })()""")
-        base.require(displayed_board == before_board['board'], 'browser read a different blackboard snapshot')
-        if history_supported:
-            ui.type('#settings-team-board-key', board_scope['key'])
-            ui.click('#settings-team-board-history')
-            displayed_history = ui.check('Team blackboard history renders the exact scoped read', """(() => {
-              const expected=""" + json.dumps(board_scope) + """;
-              const calls=window.smokeObservations.rpc.slice(""" + str(board_mark) + """).filter(c=>c.method==='team.board.history');
-              const call=calls[0], out=document.querySelector('#settings-team-board-history-result');
-              return (calls.length===1 && call.http===200 && Object.keys(call.params).sort().join(',')==='key,session_id'
-                && call.params.session_id===expected.session_id && call.params.key===expected.key
-                && Array.isArray(call.result) && !out.hidden && out.getClientRects().length>0
-                && out.textContent===JSON.stringify(call.result,null,2)
-                && document.querySelector('#settings-team-status').classList.contains('is-ok')) ? call.result : false;
-            })()""")
-            base.require(displayed_history == before_history == api.rpc('team.board.history', board_scope),
-                         'blackboard history changed or did not match the independent read')
-        else:
-            ui.check('Team blackboard history is disabled when not advertised',
-                     "document.querySelector('#settings-team-board-history').disabled&&document.querySelector('#settings-team-board-history-result').hidden")
-        allowed_reads = ['team.get', 'team.message.list'] + (['team.board.history'] if history_supported else [])
-        ui.check('Team blackboard only reads and never loads the relative link', """(() => {
-          const calls=window.smokeObservations.rpc.slice(""" + str(board_mark) + """);
-          const resources=performance.getEntriesByType('resource');
-          return calls.every(c=>""" + json.dumps(allowed_reads) + """.includes(c.method))
-            && resources.some(e=>new URL(e.name).pathname==='/rpc')
-            && !resources.some(e=>e.name.includes(""" + json.dumps(board_link) + """));
-        })()""")
-        after_board = api.rpc('team.get', scope)
-        base.require(all(after_board.get(k) == before_board.get(k) for k in ('board', 'tasks', 'activity')),
-                     'blackboard queries changed the board, Team queue or activity')
-        with fixture.lock:
-            base.require(fixture.count == fixture.attempts == expected_requests, 'blackboard queries called the model provider')
-        api.rpc('team.board.release', {**board_scope, 'lock_token': board_lock['lock_token']})
+        exercise_team_blackboard(ui, report, api, scope, caps_now, fixture, expected_requests)
         if 'team.completion.list' in caps_now:
             base.require({'team.task.claim_next', 'team.member.stop'} <= set(caps_now),
                          'the idle-stop fixture requires manual claim and member stop')

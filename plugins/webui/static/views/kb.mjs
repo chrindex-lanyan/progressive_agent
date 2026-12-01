@@ -39,6 +39,7 @@ const EVIDENCE_KINDS = Object.freeze(['file', 'url', 'session', 'tool_output', '
 const RELATION_TYPES = Object.freeze(['causal', 'composition', 'dependency', 'association', 'evolution']);
 const RELATION_DIRECTIONS = Object.freeze(['forward', 'reverse', 'bidirectional']);
 const DEFAULT_RELATION_CONFIDENCE = 0.5;
+const searchScoreFormat = new Intl.NumberFormat('zh-CN', {maximumSignificantDigits:4, useGrouping:false});
 function text(value, fallback = '') { return typeof value === 'string' ? value : value === undefined || value === null ? fallback : String(value); }
 function plain(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
 function list(value) { return Array.isArray(value) ? value : []; }
@@ -4546,7 +4547,8 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       if (hit.archived) li.append(el(document, 'span', 'badge', '已归档'));
       li.append(el(document, 'p', '', hit.snippet));
       appendReadSummary(document, li, hit, {relations:true});
-      li.append(el(document, 'p', 'hint', 'id：' + hit.id + ' · score ' + text(hit.score) + ' · tags ' + list(hit.tags).join('、')));
+      const score = Number.isFinite(hit.score) ? searchScoreFormat.format(hit.score) : '—';
+      li.append(el(document, 'p', 'hint', 'id：' + hit.id + ' · score ' + score + ' · tags ' + list(hit.tags).join('、')));
       const open = el(document, 'button', '', '打开条目');
       open.type = 'button'; open.onclick = () => void selectItem(hit.id);
       li.append(open);

@@ -74,7 +74,8 @@
 - **修复方案（`S`–`M`）**：`RELEASE merge_unit` 前校验配额，超额回滚 savepoint 并落库 `partial`（或随 `S-2` 退役合并引擎与配额表）。
 
 #### `[P3] DEF-UI-07` 残余清理项（6 项）
-- **`Quick Fix`**（全部 6 项）：[kb.mjs:510,3900,4555](../plugins/webui/static/views/kb.mjs#L510) 格式化百分比与 score；[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[actions.mjs:361-370](../plugins/webui/static/actions.mjs#L361-L370) 对账落库后清除旧超时横幅；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
+- **`Quick Fix`**（5 项）：[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[assets.rs:350-353](../plugins/webui/src/assets.rs#L350-L353) 移除死模块 `views/workspace-settings.mjs` 嵌入；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[actions.mjs:361-370](../plugins/webui/static/actions.mjs#L361-L370) 对账落库后清除旧超时横幅；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
+- **待 `S-2` 取舍**（1 项）：[容量摘要](../plugins/webui/static/views/kb.mjs#L494-L504)与[合并预览](../plugins/webui/static/views/kb.mjs#L3886-L3896)的百分比依赖字节配额。若按[S-2 瘦身范围](tier3-slimming-plan.md)退役，随对应 PR 验收，不另改显示；明确保留时再统一格式。
 
 ---
 
@@ -156,6 +157,10 @@
 
 - **`DEF-UI-07`（P3，已退役 KB 模型工具名）**：仅从[运行时旧帮助参数白名单](../src/runtime.rs#L2910-L2955)移除 `kb_item_delete`、`kb_global_item_delete`，不再把它们当成可查帮助的名称。继续保留[历史回放身份核验](../src/runtime.rs#L2668-L2678)所用映射及操作者 `kb.item.delete` RPC；[模型能力边界](implementation/m1-contract.md#kb-model-tools)不变。
   - [帮助参数回归](../tests/unit/runtime/kb_tools.rs#L132-L159)确认未知名称被拒绝、查阅有效 KB 工具帮助和两条历史映射不变。[模型回归](../tests/unit/runtime/kb_model_delete.rs#L3-L57)仍禁止模型直接删除，[人工 RPC 回归](../tests/unit/kb_item_delete.rs#L11-L82)仍能删除临时条目并幂等回放。
+
+<a id="def-ui-07-search-score"></a>
+
+- **`DEF-UI-07`（P3，KB 搜索分值）**：[搜索卡片](../plugins/webui/static/views/kb.mjs#L4541-L4555)最多显示 4 位有效数字，保留负号、零值和小分值；缺值显示 `—`。[点击搜索回归](../plugins/webui/tests/frontend/kb-confidence.test.mjs#L613-L625)验证只改变显示，不改 Core 分值或结果顺序。容量和合并百分比单独待 `S-2` 取舍。
 
 ### Wave 2：Core 会话与 Workbench
 

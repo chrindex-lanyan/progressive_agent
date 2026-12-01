@@ -631,13 +631,13 @@ class BrowserCompletionSourceTests(unittest.TestCase):
         for needle in [
             "auto success leader completion notice provider request",
             "fixture.count >= 6 and fixture.auto_body_verified",
+            "auto failure leader completion notice provider request",
+            "fixture.count >= 8",
             "row.notice_input_id===row.id",
             "仅证明通知已保存并排队",
         ]:
             self.assertIn(needle, auto_dispatch_source)
         for needle in [
-            "auto failure leader completion notice provider request",
-            "fixture.count >= 8",
             "expected_requests = 16 if os.environ.get('PA_SMOKE_DEEP') == '1' else 14",
             "main report does not bind both completion IDs, notice inputs and request stages",
             "'completion_id': auto_success_completion_row['id']",

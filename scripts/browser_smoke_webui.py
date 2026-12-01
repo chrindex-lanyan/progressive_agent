@@ -4434,6 +4434,56 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                          'Team layout changed its durable queue or activity')
             with fixture.lock:
                 base.require(fixture.count == fixture.attempts == team_model_before, 'Team layout called the model provider')
+
+        def capture_narrow_team_cards(observed_team, checks):
+            narrow_mark = ui.js('return window.smokeObservations.rpc.length;')
+            with fixture.lock:
+                counts_before = (fixture.count, fixture.attempts, fixture.probes)
+            desktop_width = ui.js('return innerWidth;')
+            zoomed = set_narrow_team_viewport()
+            cards = {}
+            try:
+                for image, label, host, row, card_matches in checks:
+                    ui.navigate_panel(host)
+                    geometry = ui.check(label, """(() => {
+                      const card=document.querySelector(""" + json.dumps(host + ' > ' + row) + """), list=card?.parentElement;
+                      const pane=list?.closest('details'), drawer=card?.closest('#inspector'), page=document.documentElement;
+                      const fits=e=>e?.clientWidth>0 && e.scrollWidth<=e.clientWidth+1;
+                      if (innerWidth!==438 || !matchMedia('(width: 438px)').matches || !pane?.open
+                          || ![page,drawer,pane,list.parentElement,list,card].every(fits) || card.matches('.is-stale')
+                          || card.querySelector('button,input,select,textarea') || !(""" + card_matches + """)) return false;
+                      card.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+                      const r=card.getBoundingClientRect(), h=list.getBoundingClientRect(), d=drawer.getBoundingClientRect();
+                      if (!(r.width>0 && r.height>0 && r.left>=Math.max(h.left,d.left+drawer.clientLeft,0)-1
+                          && r.right<=Math.min(h.right,d.left+drawer.clientLeft+drawer.clientWidth,page.clientWidth)+1
+                          && r.top>=Math.max(0,d.top)-1 && r.bottom<=Math.min(innerHeight,d.bottom)+1)) return false;
+                      const widths=e=>[e.clientWidth,e.scrollWidth];
+                      return {viewport:[innerWidth,innerHeight], page:widths(page), drawer:widths(drawer), card:widths(card)};
+                    })()""")
+                    ui.snapshot(output, image, 438, 900, preserve_scroll=True)
+                    png = (output / (image + '.png')).read_bytes()
+                    size = [int.from_bytes(png[i:i + 4], 'big') for i in (16, 20)]
+                    base.require(png[12:16] == b'IHDR' and size == geometry['viewport'],
+                                 image + ': PNG dimensions differ from measured viewport')
+                    cards[image] = {**geometry, 'png': size}
+            finally:
+                if zoomed:
+                    ui.set_page_zoom(1)
+                ui.driver.set_window_rect(width=1440, height=1000)
+            base.require(ui.js('return innerWidth;') == desktop_width, 'Team narrow layout did not restore desktop width')
+            narrow_calls = ui.js("return window.smokeObservations.rpc.slice(arguments[0]).filter(c=>c.method.startsWith('team.'));",
+                                 narrow_mark)
+            base.require(all(c['method'] in ('team.get', 'team.message.list', 'team.completion.list')
+                             and c['params']['session_id'] == scope['session_id'] for c in narrow_calls),
+                         'Team narrow layout caused a Team write or an unscoped read')
+            after_layout = api.rpc('team.get', scope)
+            base.require(all(after_layout[k] == observed_team[k] for k in ('tasks', 'activity')),
+                         'Team narrow layout changed the durable queue or activity')
+            with fixture.lock:
+                base.require((fixture.count, fixture.attempts, fixture.probes) == counts_before,
+                             'Team narrow layout caused a model request or probe')
+            return cards, [c['method'] for c in narrow_calls]
+
         if 'team.completion.list' in caps_now:
             base.require(ui.js("return window.smokeObservations.teamActivityHook===true"),
                          'team.activity JSON observer is unavailable')
@@ -4687,66 +4737,24 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 if completion['error_kind'] or completion['error_code']:
                     completion_text['.settings-team-completion-readonly + p.hint'] = (
                         f'error kind：{completion["error_kind"] or "无"} · code：{completion["error_code"] or "无"}')
-                narrow_mark = ui.js('return window.smokeObservations.rpc.length;')
-                with fixture.lock:
-                    counts_before = (fixture.count, fixture.attempts, fixture.probes)
-                desktop_width = ui.js('return innerWidth;')
-                zoomed = set_narrow_team_viewport()
-                cards = {}
-                try:
-                    for role, host, row, text in (
-                        ('task', '#settings-team-tasks', task_selector, task_text),
-                        ('activity', '#settings-team-activity-completions', completion_selector, completion_text),
-                        ('completion', '#settings-team-completion-list', completion_selector, completion_text),
-                    ):
-                        ui.navigate_panel(host)
-                        expected = {'selector': host + ' > ' + row, 'text': text}
-                        geometry = ui.check(f'438px {completion["status"]} Team {role} card is visible and contained', """(() => {
-                          const expected=""" + json.dumps(expected) + """;
-                          const card=document.querySelector(expected.selector), list=card?.parentElement;
-                          const pane=list?.closest('details'), drawer=card?.closest('#inspector'), page=document.documentElement;
-                          const fits=e=>e?.clientWidth>0 && e.scrollWidth<=e.clientWidth+1;
-                          if (innerWidth!==438 || !matchMedia('(width: 438px)').matches || !pane?.open
-                              || ![page,drawer,pane,list,card].every(fits) || card.matches('.is-stale')
-                              || card.querySelector('button,input,select,textarea')) return false;
-                          if (!Object.entries(expected.text).every(([selector,value])=>{
-                            const e=card.querySelector(selector);
-                            return e?.getClientRects().length>0 && getComputedStyle(e).visibility==='visible'
-                              && e.textContent.includes(value);
-                          })) return false;
-                          card.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
-                          const r=card.getBoundingClientRect(), h=list.getBoundingClientRect(), d=drawer.getBoundingClientRect();
-                          if (!(r.width>0 && r.height>0 && r.left>=Math.max(h.left,d.left+drawer.clientLeft,0)-1
-                              && r.right<=Math.min(h.right,d.left+drawer.clientLeft+drawer.clientWidth,page.clientWidth)+1
-                              && r.top>=Math.max(0,d.top)-1 && r.bottom<=Math.min(innerHeight,d.bottom)+1)) return false;
-                          const widths=e=>[e.clientWidth,e.scrollWidth];
-                          return {viewport:[innerWidth,innerHeight], page:widths(page), drawer:widths(drawer), card:widths(card)};
-                        })()""")
-                        image = f'{name}-{role}'
-                        ui.snapshot(output, image, 438, 900, preserve_scroll=True)
-                        png = (output / (image + '.png')).read_bytes()
-                        size = [int.from_bytes(png[i:i + 4], 'big') for i in (16, 20)]
-                        base.require(png[12:16] == b'IHDR' and size == geometry['viewport'],
-                                     image + ': PNG dimensions differ from measured viewport')
-                        cards[role] = {**geometry, 'png': size}
-                finally:
-                    if zoomed:
-                        ui.set_page_zoom(1)
-                    ui.driver.set_window_rect(width=1440, height=1000)
-                base.require(ui.js('return innerWidth;') == desktop_width, 'Team narrow layout did not restore desktop width')
-                narrow_calls = ui.js("return window.smokeObservations.rpc.slice(arguments[0]).filter(c=>c.method.startsWith('team.'));",
-                                     narrow_mark)
-                base.require(all(c['method'] in ('team.get', 'team.message.list', 'team.completion.list')
-                                 and c['params']['session_id'] == scope['session_id'] for c in narrow_calls),
-                             name + ': layout caused a Team write or an unscoped read')
-                after_layout = api.rpc('team.get', scope)
-                base.require(all(after_layout[k] == observed_team[k] for k in ('tasks', 'activity'))
-                             and api.rpc('team.completion.list', {**scope, 'limit': 50}) == completion_rows,
-                             name + ': layout changed the durable queue, activity or completion list')
-                with fixture.lock:
-                    base.require((fixture.count, fixture.attempts, fixture.probes) == counts_before,
-                                 name + ': layout caused a model request or probe')
-                return task, completion, {'cards': cards, 'team_reads': [c['method'] for c in narrow_calls]}
+                checks = []
+                for role, host, row, text in (
+                    ('task', '#settings-team-tasks', task_selector, task_text),
+                    ('activity', '#settings-team-activity-completions', completion_selector, completion_text),
+                    ('completion', '#settings-team-completion-list', completion_selector, completion_text),
+                ):
+                    card_matches = """Object.entries(""" + json.dumps(text) + """).every(([selector,value])=>{
+                      const e=card.querySelector(selector);
+                      return e?.getClientRects().length>0 && getComputedStyle(e).visibility==='visible'
+                        && e.textContent.includes(value);
+                    })"""
+                    checks.append((f'{name}-{role}', f'438px {completion["status"]} Team {role} card is visible and contained',
+                                   host, row, card_matches))
+                shots, team_reads = capture_narrow_team_cards(observed_team, checks)
+                base.require(api.rpc('team.completion.list', {**scope, 'limit': 50}) == completion_rows,
+                             name + ': layout changed the durable completion list')
+                cards = {role: shots[f'{name}-{role}'] for role in ('task', 'activity', 'completion')}
+                return task, completion, {'cards': cards, 'team_reads': team_reads}
 
             (auto_success_task_after, auto_success_completion_row,
              report['auto_terminal_narrow']) = check_narrow_team_terminal_cards(
@@ -5344,6 +5352,16 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                              and fixture.member_tool_second_body_verified and fixture.rejected == fixture.errors == 0,
                              'member tool request evidence or fixture errors differ')
 
+            tool_card_matches = """(card, memberName, tool) => {
+              const head=card?.querySelector('.settings-team-activity-head');
+              const title=head?.querySelector('strong'), badge=head?.querySelector('.badge');
+              const meta=card?.querySelector(':scope > p.hint');
+              const visible=e=>e?.getClientRects().length>0 && getComputedStyle(e).visibility==='visible';
+              return [card,head,title,badge,meta].every(visible) && title.textContent==='工具 '+tool.tool_name
+                && badge.textContent===tool.status
+                && meta.textContent==='member：'+memberName+' · run：'+tool.run_id+' · step：'+tool.step_index+' · effect：'+tool.effect
+                && !/doc[.]txt|after/.test(card.textContent) && !card.querySelector('button,input,select,textarea');
+            }"""
             ui.navigate_panel('#settings-team-activity-tools-section')
             activity_mark = ui.js('return window.smokeObservations.rpc.length;')
             ui.click('#settings-team-activity-refresh')
@@ -5355,9 +5373,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
               const member=team?.members?.find(m=>m.id===expected.member_id);
               const section=document.querySelector('#settings-team-activity-tools-section');
               const cards=section?.querySelectorAll('#settings-team-activity-tools > .settings-team-tool-row');
-              const card=cards?.[0], head=card?.querySelector('.settings-team-activity-head');
-              const meta=card?.querySelector(':scope > p.hint');
-              const visible=e=>e?.getClientRects().length>0 && getComputedStyle(e).visibility==='visible';
+              const matchesToolCard=""" + tool_card_matches + """;
               const metadataKeys=['id','team_id','member_id','run_id','step_index','provider_tool_id','tool_name',
                 'status','risk','effect','format_error','created_at','started_at','finished_at'];
               return get?.http===200 && get.params?.session_id===expected.session_id && team?.session_id===expected.session_id
@@ -5366,15 +5382,12 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 && tool.run_id===expected.run_id && tool.tool_name==='file.read' && tool.status==='result' && tool.effect==='none'
                 && Number.isSafeInteger(tool.step_index) && Object.keys(tool).every(k=>metadataKeys.includes(k))
                 && !/doc[.]txt|after/.test(JSON.stringify(rows)) && section?.closest('details')?.open===true
-                && cards?.length===1 && visible(card) && visible(head) && visible(meta)
-                && head.querySelector('strong')?.textContent==='工具 '+tool.tool_name
-                && head.querySelector('.badge')?.textContent===tool.status
-                && meta.textContent==='member：'+member.name+' · run：'+tool.run_id+' · step：'+tool.step_index+' · effect：'+tool.effect
-                && !/doc[.]txt|after/.test(card.textContent) && !card.querySelector('button,input,select,textarea') ? get : false;
+                && cards?.length===1 && matchesToolCard(cards[0], member.name, tool) ? get : false;
             })()""")
             browser_tool_calls = ui.js("return window.smokeObservations.rpc.slice(arguments[0]).filter(c=>c.method.startsWith('team.'));",
                                        tools_mark)
             after_tools = tool_get['result']
+            tool = after_tools['activity']['recent_tools'][0]
             completions = after_tools['activity']['recent_completions']
             own_completion = [row for row in completions if row['id'] == completion_id]
             expected_completion = dict(run_id=run_id, member_id=auto_member_id, task_id=None, notice_input_id=None,
@@ -5395,25 +5408,19 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 'kb_registry_only_in_firefox': True,
                 'kb_execution_evidence': 'Rust team_tools integration; no browser-only execution claim',
                 'proposal_registry': 'pending_review only; active unchanged; no member approve/reject',
-                'activity_content_free': True, 'activity_tool': after_tools['activity']['recent_tools'][0],
+                'activity_content_free': True, 'activity_tool': tool,
                 'browser_team_reads': [c['method'] for c in browser_tool_calls], 'real_provider_calls': 0,
             }
-            # This legacy geometry check is not a calibrated 438px acceptance.
             ui.js("document.querySelector('#settings-team-activity-tools-section').scrollIntoView({block:'start'});return true;")
             ui.snapshot(output, 'desktop-dialog-team-member-tools', 1440, 1000, verify=False)
-            ui.driver.set_window_rect(width=438, height=900)
-            time.sleep(0.2)
-            ui.snapshot(output, 'narrow-dialog-team-member-tools', 438, 900, verify=False)
-            report['member_tools']['legacy_activity_viewport_width'] = ui.js('return innerWidth;')
-            ui.check('legacy narrow member tool activity stays contained', """(() => {
-              const section=document.querySelector('#settings-team-activity-tools-section');
-              const list=document.querySelector('#settings-team-activity-tools');
-              return window.innerWidth<=500 && !!section && !section.hidden && !!list
-                && list.getBoundingClientRect().width>0
-                && section.scrollWidth<=section.clientWidth+1
-                && document.documentElement.scrollWidth<=window.innerWidth+1;
-            })()""")
-            ui.driver.set_window_rect(width=1440, height=1000)
+            image = 'narrow-dialog-team-member-tools'
+            tool_member_name = next(m['name'] for m in after_tools['members'] if m['id'] == tool['member_id'])
+            tool_matches = f'({tool_card_matches})(card, {json.dumps(tool_member_name)}, {json.dumps(tool)})'
+            shots, team_reads = capture_narrow_team_cards(after_tools, [
+                (image, '438px Team member tool card is visible and contained', '#settings-team-activity-tools',
+                 '.settings-team-tool-row', tool_matches),
+            ])
+            report['member_tools']['narrow_activity'] = {**shots[image], 'team_reads': team_reads}
             time.sleep(0.2)
         ui.close_inspector()
         ui.open_workspace_settings(js=True)

@@ -3893,9 +3893,10 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             && !panel.querySelector('#settings-team-message-sender,#settings-team-message-content,#settings-team-message-send')
             && !rpc.some(c=>['team.message.send','team.member.invoke'].includes(c.method));
         })()""")
-        def check_team_queue_task(label, saved, expected, status_label):
-            base.require(all(saved[k] == v for k, v in expected.items()), label + ': unexpected Team save receipt')
-            expected = dict(expected, id=saved['id'], team_id=saved['team_id'], revision=saved['revision'])
+        def check_team_queue_task(label, receipt, expected, status_label):
+            base.require(receipt is not None and all(receipt[k] == v for k, v in expected.items()),
+                         label + ': unexpected Team task receipt')
+            expected = dict(expected, id=receipt['id'], team_id=receipt['team_id'], revision=receipt['revision'])
             ui.navigate_panel('#settings-team-tasks')
             reads_before = ui.js("return window.smokeObservations.rpc.filter(c=>c.method==='team.get'&&c.result).length;")
             ui.click('#settings-team-refresh')
@@ -3909,6 +3910,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
               const task=Array.isArray(team?.tasks) && team.tasks.find(t=>t.id===expected.id);
               const list=document.querySelector('#settings-team-tasks'), panel=list?.closest('details');
               const row=[...(list?.querySelectorAll(':scope > [data-task-id]')||[])].find(r=>r.dataset.taskId===expected.id);
+              const owner=team?.members?.find(m=>m.id===expected.owner_member_id);
+              const hint=row?.querySelector(':scope > p.hint');
               return (reads.length>""" + str(reads_before) + """ && get?.params?.session_id===session
                 && team?.session_id===session && team.team?.id===expected.team_id
                 && Object.entries(expected).every(([k,v])=>task?.[k]===v)
@@ -3917,7 +3920,10 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 && row.querySelector('.settings-team-task-description')?.textContent===task.description
                 && row.querySelector('.settings-team-task-head > .badge')?.textContent===""" + json.dumps(status_label) + """
                 && (!showAssignment || row.querySelector('.settings-team-task-assignment')?.textContent==='assignment '+task.assignment_mode)
-                && !panel.querySelector('#settings-team-task-subject,#settings-team-task-description,#settings-team-task-save,#settings-team-claim-next')
+                && (!expected.owner_member_id || (owner && hint?.getClientRects().length>0
+                    && hint.textContent==='id：'+task.id+' · revision：'+task.revision+' · owner：'+owner.name))
+                && !panel.querySelector('#settings-team-task-subject,#settings-team-task-description,#settings-team-task-save,'
+                    +'#settings-team-claim-member,#settings-team-claim-next')
                 && !rpc.some(c=>['team.task.save','team.task.claim_next','team.member.invoke'].includes(c.method))) ? team : false;
             })()""")
 
@@ -3929,19 +3935,21 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         check_team_queue_task('fixture task stays pending and manual in the read-only Team queue',
                               queued_task, expected_queue_task, '待处理')
         base.require(fixture.count == expected_requests, 'basic Team queue task unexpectedly called the model provider')
+
+        def check_idle_team_queue_task(label, receipt, expected, status_label):
+            snapshot = check_team_queue_task(label, receipt, expected, status_label)
+            if 'team.completion.list' in caps_now:
+                base.require(snapshot['capabilities']['auto_dispatch'] is True, label + ': auto dispatch is unavailable')
+            base.require(all(snapshot['activity'][key] == []
+                             for key in ('active_dispatches', 'active_runs', 'recent_completions')),
+                         label + ': unexpectedly started Team activity')
+            with fixture.lock:
+                base.require(fixture.count == fixture.attempts == expected_requests,
+                             label + ': unexpectedly called the model provider')
+            return snapshot
+
         if 'team.completion.list' in caps_now:
             team_model_before = fixture.count
-
-            def check_idle_blocked_task(label, saved, expected):
-                snapshot = check_team_queue_task(label, saved, expected, '阻塞')
-                base.require(snapshot['capabilities']['auto_dispatch'] is True
-                             and all(snapshot['activity'][key] == []
-                                     for key in ('active_dispatches', 'active_runs', 'recent_completions')),
-                             label + ': blocked auto task must stay idle even with auto dispatch available')
-                with fixture.lock:
-                    base.require((fixture.count, fixture.attempts) == (team_model_before, expected_requests),
-                                 label + ': unexpectedly called the model provider')
-
             report['stage'] = 'seed an already blocked auto Team task in the isolated Core fixture'
             blocked_task_spec = {
                 'subject': 'Smoke auto blocked task',
@@ -3950,8 +3958,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             }
             blocked_task = api.rpc('team.task.save', {**scope, 'task': blocked_task_spec})
             expected_blocked_task = dict(blocked_task_spec, owner_member_id=None)
-            check_idle_blocked_task('explicit auto eligibility stays blocked in the read-only Team queue',
-                                    blocked_task, expected_blocked_task)
+            check_idle_team_queue_task('explicit auto eligibility stays blocked in the read-only Team queue',
+                                       blocked_task, expected_blocked_task, '阻塞')
 
             # Update the same task without replaying its stored assignment_mode.
             report['stage'] = 'edit the blocked Team task without an assignment field'
@@ -3962,19 +3970,17 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             })
             expected_edited_task = dict(expected_blocked_task, id=blocked_task['id'], team_id=blocked_task['team_id'],
                                        revision=blocked_task['revision'] + 1)
-            check_idle_blocked_task('auto edit omits assignment and preserves blocked eligibility',
-                                    edited_task, expected_edited_task)
+            check_idle_team_queue_task('auto edit omits assignment and preserves blocked eligibility',
+                                       edited_task, expected_edited_task, '阻塞')
         if 'team.task.claim_next' in caps_now:
-            ui.js("const s=document.querySelector('#settings-team-claim-member');s.value=" + json.dumps(member_id) + ";s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-            ui.click('#settings-team-claim-next')
-            base.wait_for('explicit team queue claim', lambda: ui.js(
-                "return window.smokeObservations.rpc.some(x=>x.method==='team.task.claim_next'&&x.result);"))
-            ui.check('queue claim is explicit and never starts a member or tool loop', """(() => {
-              const claim=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.task.claim_next'&&x.result);
-              return !!claim && claim.params.member_id===""" + json.dumps(member_id) + """
-                && document.querySelector('#settings-team-status').textContent.includes('已显式认领')
-                && !window.smokeObservations.rpc.some(x=>x.method==='team.member.invoke');
-            })()""")
+            report['stage'] = 'claim the manual Team queue task once in the isolated Core fixture'
+            claimed_task = api.rpc('team.task.claim_next', {**scope, 'member_id': member_id})
+            expected_claim = dict(expected_queue_task, id=queued_task['id'], team_id=queued_task['team_id'],
+                                  revision=queued_task['revision'] + 1, status='in_progress', owner_member_id=member_id)
+            claim_snapshot = check_idle_team_queue_task('queue claim is explicit and never starts a member or tool loop',
+                                                        claimed_task, expected_claim, '进行中')
+            if 'team.completion.list' in caps_now:
+                base.require(edited_task in claim_snapshot['tasks'], 'manual queue claim changed the blocked auto task')
             ui.click('#settings-team-claim-next')
             base.wait_for('second claim reports member busy conflict', lambda: ui.js(
                 "return [...window.smokeObservations.rpc].some(x=>x.method==='team.task.claim_next'&&x.error)&&document.querySelector('#settings-team-status').textContent.includes('已有进行中的任务');"))

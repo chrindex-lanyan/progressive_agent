@@ -81,7 +81,7 @@ fn workbench_pin_allows_private_and_reserved_paths_but_not_a_retarget() {
     candidate.providers.get_mut("alpha").unwrap().api_key_file = path.to_str().unwrap().into();
     let mut settings = ProviderSettings::new(&data, candidate.clone());
     settings
-        .pin_workbench_credentials(&[path.clone(), previous.join("reserved-fixture")], None)
+        .pin_workbench_credentials(&[(path.clone(), previous.join("reserved-fixture"))], None)
         .unwrap();
     assert!(settings.check_workbench_credentials(&candidate).is_ok());
     fs::remove_file(&alias).unwrap();

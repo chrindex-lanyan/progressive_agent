@@ -935,7 +935,10 @@ mod unsupported {
             Ok(())
         }
         #[doc(hidden)]
-        pub fn reserve_workbench_credentials(&self, _: &[PathBuf]) -> Result<(), ToolError> {
+        pub fn reserve_workbench_credentials(
+            &self,
+            _: &[(PathBuf, PathBuf)],
+        ) -> Result<(), ToolError> {
             Ok(())
         }
         pub(crate) fn stage_credential_protection<'a>(

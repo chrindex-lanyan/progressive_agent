@@ -198,15 +198,15 @@ impl ProviderSettings {
     #[doc(hidden)]
     pub fn pin_workbench_credentials(
         &mut self,
-        reserved_files: &[PathBuf],
+        reserved_pairs: &[(PathBuf, PathBuf)],
         registry: Option<&Path>,
     ) -> std::io::Result<()> {
         use crate::providers::catalog::MAX_PROVIDERS;
-        if reserved_files.len() > MAX_PROVIDERS * 4
-            || !reserved_files.len().is_multiple_of(2)
-            || reserved_files
-                .iter()
-                .any(|path| !valid_workbench_reference_name(path))
+        if reserved_pairs.len() > MAX_PROVIDERS * 2
+            || reserved_pairs.iter().any(|(original, registered)| {
+                !valid_workbench_reference_name(original)
+                    || !valid_workbench_reference_name(registered)
+            })
         {
             return Err(std::io::Error::other(
                 "invalid workbench credential reservations",
@@ -228,9 +228,9 @@ impl ProviderSettings {
         self.workbench_credentials = Some(std::sync::Arc::new(WorkbenchCredentials {
             data,
             registry,
-            reserved_files: reserved_files
-                .chunks_exact(2)
-                .map(|pair| credential_reference_binding(&pair[0], &pair[1]))
+            reserved_files: reserved_pairs
+                .iter()
+                .map(|(original, registered)| credential_reference_binding(original, registered))
                 .collect(),
         }));
         Ok(())

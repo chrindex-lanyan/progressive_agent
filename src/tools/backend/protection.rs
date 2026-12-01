@@ -203,10 +203,13 @@ impl ToolHost {
     /// The supervisor already verified both names. A reservation remains an
     /// exclusion even after the reference is retired or absent from new catalogs.
     #[doc(hidden)]
-    pub fn reserve_workbench_credentials(&self, paths: &[PathBuf]) -> Result<(), ToolError> {
-        let entries = paths.chunks_exact(2).map(|pair| ProtectedPath {
-            original: pair[0].clone(),
-            registered: pair[1].clone(),
+    pub fn reserve_workbench_credentials(
+        &self,
+        paths: &[(PathBuf, PathBuf)],
+    ) -> Result<(), ToolError> {
+        let entries = paths.iter().map(|(original, registered)| ProtectedPath {
+            original: original.clone(),
+            registered: registered.clone(),
             kind: ProtectionKind::Reservation,
         });
         self.inner

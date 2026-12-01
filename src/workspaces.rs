@@ -294,7 +294,7 @@ struct Host {
     ingress: HostIngressState,
     provider_gen: AtomicU64,
     harness_gen: AtomicU64,
-    credential_reservations: BTreeSet<(PathBuf, PathBuf)>,
+    credential_reservations: Vec<(PathBuf, PathBuf)>,
     remove_env: Vec<String>,
     slots: Mutex<HashMap<Uuid, Arc<Slot>>>,
     operations: Arc<Semaphore>,
@@ -1365,11 +1365,8 @@ pub async fn run(
     let base_catalog = base_config.effective_catalog()?;
     let mut provider_owner =
         crate::provider_settings::ProviderSettings::new(host_settings_dir.clone(), base_catalog);
-    let reserved_flat: Vec<PathBuf> = credential_reservations
-        .iter()
-        .flat_map(|(original, target)| [original.clone(), target.clone()])
-        .collect();
-    provider_owner.pin_workbench_credentials(&reserved_flat, Some(&registry.data))?;
+    let credential_reservations: Vec<_> = credential_reservations.into_iter().collect();
+    provider_owner.pin_workbench_credentials(&credential_reservations, Some(&registry.data))?;
     let (startup_catalog, startup_catalog_source) = provider_owner.startup();
     provider_owner
         .check_workbench_credentials(&startup_catalog)

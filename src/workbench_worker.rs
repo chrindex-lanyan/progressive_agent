@@ -498,7 +498,7 @@ pub struct Pipes {
 
 impl Pipes {
     #[doc(hidden)]
-    pub async fn read_credential_reservations(&mut self) -> Result<Vec<PathBuf>> {
+    pub async fn read_credential_reservations(&mut self) -> Result<Vec<(PathBuf, PathBuf)>> {
         #[cfg(target_os = "linux")]
         {
             Ok(credential_frame::read(&mut self.input).await?)

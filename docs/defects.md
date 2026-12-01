@@ -9,9 +9,9 @@
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（3 项） | 5 |
-| 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（2 项） | 1 |
+| 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（1 项） | 1 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（9 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（18 项）** | **11** |
+| **合计** | **0** | **0** | **6** | **5 组（17 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -58,8 +58,7 @@
 
 ### 2.4 工具、沙箱与插件（`DEF-TOOL`）
 
-#### `[P3] DEF-TOOL-11` 残余清理项（2 项）
-- **`Quick Fix`**（1 项）：[protection.rs:206-217](../src/tools/backend/protection.rs#L206-L217) 改传 `&[(PathBuf, PathBuf)]`。
+#### `[P3] DEF-TOOL-11` 延后项（1 项）
 - **`Defer`**（1 项）：[plugins/python-documents/run.py:1009](../plugins/python-documents/run.py#L1009) C 级 fd 1 重定向。
 
 ---
@@ -194,6 +193,11 @@
 
 - **`DEF-TOOL-10`（P2）**：[文件与文档路径解析](../src/tools/backend.rs#L846-L876)和[目录扫描准入](../src/tools/backend/files.rs#L233-L253)共用[有效保护快照](../src/tools/backend/protection.rs#L163-L185)。保留原引用及登记目标，锁外解析当前凭据引用；`file.list`、`file.glob`、`file.search` 各自在一次扫描内复用快照，不逐条重新解析。原有句柄核验、工作区边界和 OS 沙箱不变。
   - [临时工作区回归](../tests/unit/tools/tests.rs#L273-L324)确认引用变更后拒绝已准备的文件读取和文档预检，查询仅返回普通文件，不读取受保护内容。[目录准入回归](../tests/unit/tools/tests.rs#L326-L355)确认受保护的扫描起点不会被枚举。
+
+<a id="def-tool-11-reservation-pairs"></a>
+
+- **`DEF-TOOL-11`（P3，凭据预留路径对）**：[私有 worker 预留帧](../src/workbench_worker/credential_frame.rs#L33-L92)保留相同的字节格式和限额，内部直接解码为原引用与登记目标的路径对。[Provider 校验](../src/provider_settings.rs#L199-L235)和 [ToolHost 登记](../src/tools/backend/protection.rs#L206-L220)借用对切片，不再打平后切块；原排序去重、[有效保护快照](#def-tool-10)及拒绝边界不变。
+  - [帧回归](../src/workbench_worker/credential_frame.rs#L98-L148)核验原字节、非 UTF-8 路径与后续 RPC 不被吞读；[本地 worker 回归](../tests/native_workspace_service.rs#L240-L432)确认允许已预留引用，拒绝迟到引用，并保护原引用和登记目标两侧。
 
 <a id="def-tool-11-skill-name"></a>
 

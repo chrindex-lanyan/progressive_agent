@@ -1,8 +1,8 @@
 //! One bounded binary preface on the existing private worker stdin pipe.
 use crate::providers::catalog::{MAX_KEY_FILE_BYTES, MAX_PROVIDERS};
-use std::{collections::BTreeSet, io, os::unix::ffi::OsStrExt, path::PathBuf};
 #[cfg(target_os = "linux")]
 use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+use std::{io, os::unix::ffi::OsStrExt, path::PathBuf};
 #[cfg(target_os = "linux")]
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -30,7 +30,7 @@ fn append_length(frame: &mut Vec<u8>, len: usize) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn encode(pairs: &BTreeSet<(PathBuf, PathBuf)>) -> io::Result<Vec<u8>> {
+pub(crate) fn encode(pairs: &[(PathBuf, PathBuf)]) -> io::Result<Vec<u8>> {
     if pairs.is_empty() || pairs.len() > MAX_PAIRS {
         return Err(invalid());
     }
@@ -52,32 +52,43 @@ pub(crate) fn encode(pairs: &BTreeSet<(PathBuf, PathBuf)>) -> io::Result<Vec<u8>
 }
 
 #[cfg(target_os = "linux")]
-pub(super) async fn read(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<PathBuf>> {
+pub(super) async fn read(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Vec<(PathBuf, PathBuf)>> {
     let count = reader.read_u32().await.map_err(|_| invalid())? as usize;
     if count == 0 || count > MAX_PAIRS {
         return Err(invalid());
     }
-    let mut paths = Vec::with_capacity(count * 2);
+    let mut pairs = Vec::with_capacity(count);
     let mut total = 0;
     for _ in 0..count {
-        for limit in [MAX_KEY_FILE_BYTES, MAX_REGISTERED_BYTES] {
-            let len = reader.read_u32().await.map_err(|_| invalid())? as usize;
-            charge(&mut total, len, limit)?;
-            let mut bytes = vec![0; len];
-            // Read exactly the advertised bytes: subsequent RPC bytes stay
-            // on the pipe for the normal line codec.
-            reader.read_exact(&mut bytes).await.map_err(|_| invalid())?;
-            if bytes.contains(&0) {
-                return Err(invalid());
-            }
-            let path = PathBuf::from(OsString::from_vec(bytes));
-            if !crate::provider_settings::valid_workbench_reference_name(&path) {
-                return Err(invalid());
-            }
-            paths.push(path);
-        }
+        let original = read_path(reader, &mut total, MAX_KEY_FILE_BYTES).await?;
+        let registered = read_path(reader, &mut total, MAX_REGISTERED_BYTES).await?;
+        pairs.push((original, registered));
     }
-    Ok(paths)
+    Ok(pairs)
+}
+
+#[cfg(target_os = "linux")]
+async fn read_path(
+    reader: &mut (impl AsyncRead + Unpin),
+    total: &mut usize,
+    limit: usize,
+) -> io::Result<PathBuf> {
+    let len = reader.read_u32().await.map_err(|_| invalid())? as usize;
+    charge(total, len, limit)?;
+    let mut bytes = vec![0; len];
+    // Read exactly the advertised bytes: subsequent RPC bytes stay on the pipe
+    // for the normal line codec.
+    reader.read_exact(&mut bytes).await.map_err(|_| invalid())?;
+    if bytes.contains(&0) {
+        return Err(invalid());
+    }
+    let path = PathBuf::from(OsString::from_vec(bytes));
+    if !crate::provider_settings::valid_workbench_reference_name(&path) {
+        return Err(invalid());
+    }
+    Ok(path)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -87,7 +98,11 @@ mod tests {
     #[tokio::test]
     async fn credential_preface_rejects_oversized_and_incomplete_input() {
         let pair = (PathBuf::from("/original"), PathBuf::from("/registered"));
-        let complete = encode(&BTreeSet::from([pair])).unwrap();
+        let complete = encode(&[pair]).unwrap();
+        assert_eq!(
+            complete.as_slice(),
+            b"\0\0\0\x01\0\0\0\x09/original\0\0\0\x0b/registered"
+        );
         for cut in 0..complete.len() {
             assert!(read(&mut &complete[..cut]).await.is_err());
         }
@@ -104,7 +119,7 @@ mod tests {
 
     #[tokio::test]
     async fn credential_preface_preserves_native_paths_beyond_argv_budget() {
-        let pairs: BTreeSet<_> = (0..MAX_PAIRS)
+        let pairs: Vec<_> = (0..MAX_PAIRS)
             .map(|index| {
                 let mut original = format!("/fixture/{index}/");
                 while original.len() < 4080 {
@@ -128,14 +143,7 @@ mod tests {
         assert!(frame.len() - 4 + MAX_PAIRS * (32 + 2 - 8) > 2 * 1024 * 1024);
         frame.extend_from_slice(b"next rpc frame\n");
         let mut input = frame.as_slice();
-        let paths = read(&mut input).await.unwrap();
-        assert_eq!(
-            paths,
-            pairs
-                .into_iter()
-                .flat_map(|(a, b)| [a, b])
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(read(&mut input).await.unwrap(), pairs);
         assert_eq!(input, b"next rpc frame\n");
     }
 }

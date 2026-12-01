@@ -1,5 +1,7 @@
 """Default browser smoke checks for the Team auto-dispatch journey."""
 
+import json
+import time
 from uuid import uuid4
 
 import browser_smoke as base
@@ -56,3 +58,151 @@ def save_ready_auto_task(ui, api, scope, check_team_queue_task, auto_member, lab
         'task_save_rpc': {**task_save, **reply, 'http': http, 'source': 'isolated_fixture'},
         'observed_task': next(t for t in view['tasks'] if t['id'] == task_id),
     }
+
+
+def exercise_auto_success_readback(ui, fixture, auto_member_id, auto_task_id, auto_task_revision,
+                                   auto_success_task_save):
+    base.wait_for('auto terminal member provider request',
+                  lambda: fixture.count >= 6 and fixture.auto_body_verified)
+    base.require(fixture.count >= 6, 'auto terminal task did not produce its member provider request')
+    base.require(fixture.auto_body_verified, 'auto terminal member request did not match the persona/task contract')
+
+    completed_query = ("return window.smokeObservations.rpc.some(x=>x.method==='team.get'&&x.result"
+                       "&&x.result.tasks.some(t=>t.id===" + json.dumps(auto_task_id)
+                       + "&&t.status==='completed'&&t.owner_member_id===null));")
+    if not ui.js(completed_query):
+        ui.click('#settings-team-refresh')
+    base.wait_for('auto terminal task terminal state reloaded', lambda: ui.js(completed_query))
+    base.wait_for('auto terminal additive task_status completion event', lambda: ui.js(
+        "return window.smokeObservations.teamActivityHook===true"
+        "&&window.smokeObservations.teamActivity.some(x=>x.kind==='completion'&&x.status==='completed'"
+        "&&x.task_status==='completed'&&x.task_id===" + json.dumps(auto_task_id) + ");"))
+    base.wait_for('auto success leader completion notice provider request', lambda: (
+        fixture.count == 7 and fixture.auto_completion_body_verified))
+    base.require(fixture.auto_completion_body_verified,
+                 'auto success did not produce a verified read-only leader completion request')
+
+    completion_reads_before = ui.js(
+        "return window.smokeObservations.rpc.filter(x=>x.method==='team.completion.list'&&x.result).length;")
+    ui.click('#settings-team-completion-refresh')
+    base.wait_for('auto terminal completion list read', lambda: ui.js(
+        "return window.smokeObservations.rpc.filter(x=>x.method==='team.completion.list'&&x.result).length>"
+        + str(completion_reads_before)
+        + "&&window.smokeObservations.rpc.filter(x=>x.method==='team.completion.list'&&x.result)"
+        ".at(-1).result.some(r=>r.task_id===" + json.dumps(auto_task_id) + ");"))
+    if not ui.js("return document.querySelector('#settings-team-messages').textContent.includes("
+                 + json.dumps(base.AUTO_FINAL) + ");"):
+        ui.click('#settings-team-refresh')
+    base.wait_for('auto terminal non-empty member response visible', lambda: ui.js(
+        "return document.querySelector('#settings-team-messages').textContent.includes("
+        + json.dumps(base.AUTO_FINAL) + ");"))
+
+    expected_revision = int(auto_task_revision) + 2
+    ui.check('auto terminal task completed with owner cleared and one completion row', """(() => {
+              const id=""" + json.dumps(auto_task_id) + """;
+              const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.get'&&x.result
+                &&x.result.tasks.some(t=>t.id===id));
+              const task=get?.result?.tasks?.find(t=>t.id===id);
+              const rows=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.completion.list'&&x.result)?.result||[];
+              const row=rows.find(r=>r.task_id===id);
+              const card=[...document.querySelectorAll('#settings-team-tasks .settings-team-task')].find(x=>x.dataset.taskId===id);
+              return !!task && task.status==='completed' && task.owner_member_id===null
+                && task.revision===""" + str(expected_revision) + """
+                && !!row && row.status==='completed' && row.summary===""" + json.dumps(base.AUTO_FINAL) + """
+                && row.notice_input_id===row.id
+                && rows.filter(r=>r.task_id===id).length===1
+                && !!card && card.textContent.includes('已完成') && card.textContent.includes('owner：未指定')
+                && document.querySelector('#settings-team-completion-list').textContent.includes(""" + json.dumps(base.AUTO_FINAL) + """)
+                && document.querySelector('#settings-team-completion-list').textContent.includes('通知入队登记')
+                && document.querySelector('#settings-team-messages').textContent.includes(""" + json.dumps(base.AUTO_FINAL) + """)
+                && document.querySelector('#settings-team-activity-event').textContent.includes('kind=completion')
+                && document.querySelector('#settings-team-activity-event').textContent.includes('status=completed');
+            })()""")
+    ui.check('auto terminal activity has one dispatch and one additive task_status completion', """(() => {
+              const id=""" + json.dumps(auto_task_id) + """;
+              const member=""" + json.dumps(auto_member_id) + """;
+              const events=window.smokeObservations.teamActivity.filter(x=>x.task_id===id);
+              const dispatch=events.filter(x=>x.kind==='dispatch');
+              const completion=events.filter(x=>x.kind==='completion');
+              return window.smokeObservations.teamActivityHook===true
+                && dispatch.length===1 && dispatch[0].status==='running' && dispatch[0].task_id===id
+                && completion.length===1 && completion[0].status==='completed'
+                && completion[0].task_status==='completed'
+                && completion[0].task_id===id && completion[0].run_id===dispatch[0].run_id
+                && completion[0].member_id===member
+                && completion[0].dispatch_id===dispatch[0].dispatch_id;
+            })()""")
+    time.sleep(0.8)
+    base.require(fixture.count == 7 and fixture.auto_body_verified
+                 and fixture.auto_completion_body_verified,
+                 'auto terminal task redispatched or its member/leader completion requests changed')
+    ui.check('auto terminal task has no duplicate dispatch or completion', """(() => {
+              const id=""" + json.dumps(auto_task_id) + """;
+              const events=window.smokeObservations.teamActivity.filter(x=>x.task_id===id);
+              const rows=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.completion.list'&&x.result)?.result||[];
+              return window.smokeObservations.teamActivityHook===true
+                && events.filter(x=>x.kind==='dispatch').length===1
+                && events.filter(x=>x.kind==='completion').length===1
+                && rows.filter(r=>r.task_id===id).length===1
+                && !window.smokeObservations.rpc.some(x=>x.method==='team.member.invoke');
+            })()""")
+    ui.check('auto terminal completion is bound in team.get activity and no run remains active', """(() => {
+              const id=""" + json.dumps(auto_task_id) + """;
+              const member=""" + json.dumps(auto_member_id) + """;
+              const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.get'&&x.result
+                &&x.result.tasks.some(t=>t.id===id));
+              const task=get?.result?.tasks?.find(t=>t.id===id);
+              const activity=get?.result?.activity||{};
+              const recent=Array.isArray(activity.recent_completions)?activity.recent_completions:[];
+              const row=recent.find(r=>r.task_id===id);
+              const events=window.smokeObservations.teamActivity.filter(x=>x.task_id===id);
+              const dispatch=events.filter(x=>x.kind==='dispatch');
+              const completion=events.filter(x=>x.kind==='completion');
+              return !!task && task.status==='completed' && task.owner_member_id===null
+                && Array.isArray(activity.active_dispatches) && activity.active_dispatches.length===0
+                && Array.isArray(activity.active_runs) && activity.active_runs.length===0
+                && recent.length===1 && !!row && row.status==='completed'
+                && row.member_id===member && row.task_id===id
+                && dispatch.length===1 && completion.length===1
+                && row.run_id===dispatch[0].run_id
+                && completion[0].run_id===row.run_id
+                && completion[0].dispatch_id===dispatch[0].dispatch_id
+                && document.querySelector('#settings-team-activity-completions').textContent.includes(""" + json.dumps(base.AUTO_FINAL) + """);
+            })()""")
+    auto_success_counts = ui.js("""return (() => {
+              const id=""" + json.dumps(auto_task_id) + """;
+              const events=window.smokeObservations.teamActivity.filter(x=>x.task_id===id);
+              const rows=[...window.smokeObservations.rpc].reverse().find(
+                x=>x.method==='team.completion.list'&&x.result)?.result||[];
+              return {dispatch:events.filter(x=>x.kind==='dispatch').length,
+                completion:events.filter(x=>x.kind==='completion').length,
+                completion_rows:rows.filter(r=>r.task_id===id).length,
+                total_rows:rows.length,
+                claim_next:window.smokeObservations.rpc.filter(x=>x.method==='team.task.claim_next').length,
+                member_invoke:window.smokeObservations.rpc.filter(x=>x.method==='team.member.invoke').length};
+            })()""")
+    base.require(isinstance(auto_success_counts, dict)
+                 and auto_success_counts.get('dispatch') == 1
+                 and auto_success_counts.get('completion') == 1
+                 and auto_success_counts.get('completion_rows') == 1
+                 and auto_success_counts.get('total_rows') == 1
+                 and auto_success_counts.get('member_invoke') == 0,
+                 'auto terminal observed counters differ from one completion')
+    auto_success_run_id = ui.js(
+        "return window.smokeObservations.teamActivity.filter(x=>x.kind==='dispatch'"
+        "&&x.task_id===" + json.dumps(auto_task_id) + ")[0]?.run_id;")
+    base.require(isinstance(auto_success_run_id, str) and bool(auto_success_run_id),
+                 'auto terminal dispatch run id missing')
+    # Capture raw browser reads/activity now, alongside the fixture save
+    # already recorded above, before a later observe() resets the browser log.
+    auto_success_team_get = ui.js(
+        "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.get'&&x.result"
+        "&&x.result.tasks.some(t=>t.id===" + json.dumps(auto_task_id) + "));")
+    auto_success_completion_list = ui.js(
+        "return [...window.smokeObservations.rpc].reverse().find("
+        "x=>x.method==='team.completion.list'&&x.result);")
+    base.require(all(isinstance(item, dict) for item in
+                     (auto_success_task_save, auto_success_team_get, auto_success_completion_list)),
+                 'auto terminal raw RPC evidence capture missing')
+    return (expected_revision, auto_success_counts, auto_success_run_id,
+            auto_success_team_get, auto_success_completion_list)

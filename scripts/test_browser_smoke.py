@@ -627,12 +627,16 @@ class BrowserCompletionSourceTests(unittest.TestCase):
     def test_completion_browser_contract_is_explicit(self) -> None:
         source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
         overview_source = (ROOT / "scripts" / "browser_smoke_team_overview.py").read_text(encoding="utf-8")
+        success_source = (ROOT / "scripts" / "browser_smoke_team_auto_dispatch.py").read_text(encoding="utf-8")
         for needle in [
             "auto success leader completion notice provider request",
-            "auto failure leader completion notice provider request",
             "fixture.count >= 6 and fixture.auto_body_verified",
-            "fixture.count >= 8",
             "row.notice_input_id===row.id",
+        ]:
+            self.assertIn(needle, success_source)
+        for needle in [
+            "auto failure leader completion notice provider request",
+            "fixture.count >= 8",
             "expected_requests = 16 if os.environ.get('PA_SMOKE_DEEP') == '1' else 14",
             "仅证明通知已保存并排队",
             "main report does not bind both completion IDs, notice inputs and request stages",
@@ -641,7 +645,7 @@ class BrowserCompletionSourceTests(unittest.TestCase):
         ]:
             self.assertIn(needle, source)
         self.assertIn('caps.completion_wake===completionAdvertised', overview_source)
-        self.assertNotIn("'team.completion.wake' not in \"\"\" + json.dumps(caps_now)", source + overview_source)
+        self.assertNotIn("'team.completion.wake' not in \"\"\" + json.dumps(caps_now)", source + overview_source + success_source)
 
 
 if __name__ == "__main__":

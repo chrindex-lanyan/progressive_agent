@@ -395,7 +395,7 @@ def choose_project(ui, parent, path):
     ui.click('#workbench-directory-confirm')
 
 
-def new_session(ui, api, wid):
+def new_session(ui, api, wid, *, expect_timestamped_title=False):
     previous = {row['id'] for row in api.sessions(wid)}
     ui.click(workspace_row(wid) + ' button[data-workspace-new-session]')
 
@@ -404,13 +404,15 @@ def new_session(ui, api, wid):
         return sid if scope == wid and sid and sid not in previous else None
 
     sid = base.wait_for('one row-plus click creates and opens its workspace session', created)
-    # Row-plus leaves the title unset so the automatic naming tool can be offered.
-    base.wait_for('unnamed session displayed without a form', lambda: ui.js(
-        "return document.querySelector('#workbench-current')?.dataset.workspaceId === arguments[0] && "
-        "document.querySelector('#chat-title').textContent === 'Untitled' && "
-        "!document.querySelector('#composer-input').disabled;", wid))
+    # A known model can name the session; the empty Workbench's first row-plus
+    # uses a local timestamp instead. Check the expected path, not either title.
+    title = base.wait_for('new session shows its default title and ready composer', lambda: ui.js(
+        "const title=document.querySelector('#chat-title').textContent;"
+        "const expected=arguments[1] ? /^新会话 (?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$/.test(title) : title==='Untitled';"
+        "return expected && document.querySelector('#workbench-current')?.dataset.workspaceId===arguments[0] && "
+        "!document.querySelector('#composer-input').disabled && title;", wid, expect_timestamped_title))
     rows = {row['id']: row for row in api.sessions(wid)}
-    base.require(set(rows) - previous == {sid} and rows[sid]['title'] == 'Untitled',
+    base.require(set(rows) - previous == {sid} and rows[sid]['title'] == title,
                  'row plus must create exactly one default-title session in the clicked workspace')
     assert_no_flat_sessions(ui)
     return sid
@@ -606,7 +608,7 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
                  'the top-level plus must leave the active route alone and create zero sessions')
     assert_sessions_in_branch(ui, aid, [])
     wa = api.rpc('workspace.get', workspace=aid)['workspace']
-    a_session = new_session(ui, api, aid)
+    a_session = new_session(ui, api, aid, expect_timestamped_title=True)
     assert_sessions_in_branch(ui, aid, [a_session])
     a_hash = ui.js('return location.hash')
     base.require(route(ui) == (aid, a_session), 'deep link must carry both IDs')

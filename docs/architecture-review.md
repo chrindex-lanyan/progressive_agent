@@ -86,13 +86,18 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 2. **本地 IPC 帧上限 1 MiB → 16 MiB（或附件直写临时文件传句柄）**：合并图片/文档 12 个分块上传 RPC，大幅删减窗口与字节裁剪样板代码。
 3. **取消受管本地子进程的 Loopback HMAC 握手**：Linux 本地子进程统一走继承 stdio 管道或 `0600` UDS，直接省掉 690 行 TCP+HMAC 仪式。
 4. **跨会话授权去“单人传递污点 DFS”**：改为清晰的一层显式授权（用户允许会话 C 读 B 即放行），彻底摆脱 6 版本审计与“贴过图就永久禁引用”的荒谬限制。已单独处理 [DEF-KB-04](defects.md#def-kb-04) 的失败副作用，不改变此处的权限与审计取舍。
-5. **合并重复基建**：原生文件与文档工具的 `Protection` 检查已共用[锁外有效快照（DEF-TOOL-10）](defects.md#def-tool-10)；四套设置已[共用文件读写](#settings-overlay-file-io)，各自的版本与冲突策略保留；[许可证清单替代评估：当前不替换](development.md#license-generator-assessment)；将 9,995 行 `browser_smoke_webui.py` 拆回核心用户旅程端到端测试。
+5. **合并重复基建**：原生文件与文档工具的 `Protection` 检查已共用[锁外有效快照（DEF-TOOL-10）](defects.md#def-tool-10)；四套设置已[共用文件读写](#settings-overlay-file-io)，各自的版本与冲突策略保留；[许可证清单替代评估：当前不替换](development.md#license-generator-assessment)；按[核心用户旅程](#browser-smoke-journeys)分步拆分浏览器烟测。
 
 <a id="settings-overlay-file-io"></a>
 
 **四套设置覆盖文件的 I/O（已落实）**：Harness、Ingress、Workspace 与 Provider 共用[私有读取、字节上限、原子发布及幂等重置](../src/settings_file.rs#L39-L110)，生产实现净减 255 行。各自仍决定 JSON 迁移、修订冲突、损坏恢复和生效时机，不强套泛型存储层；[冲突回执清理](defects.md#p3-def-core-07-有效清理项3-项)保持延后。
 - Provider 的[修订摘要](../src/provider_settings.rs#L483-L534)以同一次读取并验证的原始字节为准，不重读或重序列化；发布后目录同步失败仍走[持久性不确定隔离](../src/runtime/settings.rs#L322-L343)。[Workbench 独立覆盖文件](../src/workspaces/settings.rs#L204-L249)保留其目录句柄、锁和发布保护。
 - [Provider 临时目录回归](../tests/unit/providers/settings.rs#L318-L339)验证重命名前失败不会修改目标或留下中间文件，[旧格式回归](../tests/unit/providers/settings.rs#L163-L200)验证内存迁移不改原文件与修订摘要。四套保存、重置、拒绝输入及 CAS 的设置回归在收敛前后均通过。
+
+<a id="browser-smoke-journeys"></a>
+
+**浏览器烟测按旅程拆分（进行中）**：[Search Allow](../scripts/browser_smoke_search_allow.py) 已单独拆出。[Provider 续接设置](../scripts/browser_smoke_provider_continuation.py#L9-L58) 现独立承载 Responses 动态工具、思考挡位更新、未加密推理回放、能力矩阵和 Anthropic Thinking 五个既有模式；主脚本从 9,869 行降至 9,569 行，默认旅程仍[复用动态工具检查](../scripts/browser_smoke_webui.py#L3335)。其余默认旅程拆分仍待处理；不改产品、模式优先级、隔离夹具或 [WebUI 烟测约束](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
+- 同一套 Core/WebUI 二进制在隔离回环夹具上运行真实 Firefox，拆分前后五个模式均通过：105 项检查的名称与顺序、14 张截图的名称与尺寸、39 条设置与会话思考挡位 RPC 的顺序及归一化参数和回执一致。无模型请求或 Provider 探测；脚本请求的窄窗宽度为 438，实际窄屏截图宽 500 px，不把它视为 438 或 360 CSS px 的验证。
 
 - **预期收益**：净减 **~15,000–25,000 LOC** 生产代码（含测试脚本约 **~40,000+ LOC**），RPC 降至 ~120 以内。
 

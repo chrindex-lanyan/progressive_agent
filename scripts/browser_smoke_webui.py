@@ -3997,11 +3997,9 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             busy_snapshot = check_idle_team_queue_task('second queue claim is rejected and the read-only queue stays unchanged',
                                                        claimed_task, expected_claim, '进行中')
             base.require(busy_snapshot['tasks'] == claim_snapshot['tasks'], 'rejected Team queue claim changed tasks')
-        # M5 safe redispatch admission UI. Real Core, no manual DB writes and no
-        # provider calls: tasks are created through team.task.save only.
+        # M5 redispatch is a capability for team.task.save, not a separate RPC.
         redispatch_capable = 'team.task.redispatch' in caps_now
         redispatch_provider_before = fixture.count
-        redispatch_claim_before = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='team.task.claim_next').length;")
 
         def create_smoke_redispatch_task(subject, status):
             ui.type('#settings-team-task-subject', subject)
@@ -4015,51 +4013,28 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             ui.js("const card=[...document.querySelectorAll('#settings-team-tasks .settings-team-task')].find(x=>x.textContent.includes(" + json.dumps(subject) + "));const b=card?.querySelector('button');b?.click();return !!b;")
 
         if redispatch_capable:
-            create_smoke_redispatch_task('Smoke redispatch blocked', 'blocked')
-            open_smoke_redispatch_task('Smoke redispatch blocked')
-            ui.js("const s=document.querySelector('#settings-team-task-status');s.value='pending';s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-            ui.check('blocked to pending explains admission and confirmation is not proof', """(() => {
-              const note=document.querySelector('#settings-team-task-redispatch-note');
-              const pending=document.querySelector('#settings-team-task-status-pending');
-              return !pending.disabled && note.textContent.includes('申请重新入队')
-                && note.textContent.includes('仅防误点')
-                && note.textContent.includes('不是服务端放行证明')
-                && note.textContent.includes('Core 校验');
-            })()""")
-            safe_save_before = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='team.task.save').length;")
-            ui.js("window.__smokeRedispatchConfirm=window.confirm;window.__smokeRedispatchText='';"
-                  "window.confirm=(text)=>{window.__smokeRedispatchText=String(text||'');return true;};return true;")
-            ui.click('#settings-team-task-save')
-            base.wait_for('blocked task redispatched to pending', lambda: ui.js(
-                "return window.smokeObservations.rpc.filter(x=>x.method==='team.task.save').length>" + str(safe_save_before) + ";"))
-            base.wait_for('redispatch success copy after Core accepted', lambda: ui.js(
-                "const s=document.querySelector('#settings-team-status');"
-                "return s.textContent.includes('Core 已接收 blocked→pending admission 请求')"
-                "&&s.textContent.includes('不构成安全证明')&&s.textContent.includes('不会自动重试');"))
-            base.wait_for('redispatched task pending in list', lambda: ui.js(
-                "const card=[...document.querySelectorAll('#settings-team-tasks .settings-team-task')].find(x=>x.textContent.includes('Smoke redispatch blocked'));"
-                "return !!card && card.textContent.includes('待处理');"))
-            ui.check('blocked to pending sends exact save without a confirm proof or optimistic bypass', """(() => {
-              const calls=window.smokeObservations.rpc.filter(x=>x.method==='team.task.save'&&x.result);
-              const call=calls.at(-1);
-              const task=call?.result?.task || call?.result || {};
-              return !!call && call.params.task.id!==undefined
-                && call.params.task.status==='pending'
-                && !Object.hasOwn(call.params,'confirm') && !Object.hasOwn(call.params.task,'confirm')
-                && !Object.hasOwn(call.params.task,'force')
-                && task.status==='pending'
-                && window.__smokeRedispatchText.includes('仅用于防误点')
-                && window.__smokeRedispatchText.includes('不是安全证明')
-                && document.querySelector('#settings-team-status').textContent.includes('不构成安全证明')
-                && !document.querySelector('#settings-team-status').textContent.includes('安全重派成功');
-            })()""")
-            base.require(fixture.count == redispatch_provider_before, 'redispatch UI unexpectedly called the provider')
-            ui.js("if(window.__smokeRedispatchConfirm){window.confirm=window.__smokeRedispatchConfirm;}window.__smokeRedispatchConfirm=null;window.__smokeRedispatchText='';return true;")
-            report['task_redispatch'] = 'blocked→pending saved through team.task.save; confirm captured; no confirm field, manual claim, provider call or optimistic bypass'
-            ui.check('redispatch capability path made no manual claim or provider request', """(() => {
-              return !window.smokeObservations.rpc.some(x=>x.method==='team.member.invoke')
-                && window.smokeObservations.rpc.filter(x=>x.method==='team.task.claim_next').length===""" + str(redispatch_claim_before) + """;
-            })()""")
+            report['stage'] = 'seed a fresh blocked manual Team task for admission'
+            redispatch_task_spec = {
+                'subject': 'Smoke redispatch blocked',
+                'description': 'Manual queue admission without execution history.',
+                'status': 'blocked',
+            }
+            redispatch_task = api.rpc('team.task.save', {**scope, 'task': redispatch_task_spec})
+            expected_redispatch = dict(redispatch_task_spec, assignment_mode='manual', owner_member_id=None)
+            check_idle_team_queue_task('fresh manual redispatch task starts blocked and unowned',
+                                       redispatch_task, expected_redispatch, '阻塞')
+
+            # Request admission, not execution; there is no confirm proof or force field.
+            report['stage'] = 'admit the same blocked manual Team task back to pending'
+            pending_task = api.rpc('team.task.save', {
+                **scope, 'expected_revision': redispatch_task['revision'],
+                'task': {'id': redispatch_task['id'], 'subject': redispatch_task_spec['subject'], 'status': 'pending'},
+            })
+            expected_pending = dict(expected_redispatch, id=redispatch_task['id'], team_id=redispatch_task['team_id'],
+                                    revision=redispatch_task['revision'] + 1, status='pending')
+            check_idle_team_queue_task('blocked manual task returns to pending without starting execution',
+                                       pending_task, expected_pending, '待处理')
+            report['task_redispatch'] = 'blocked→pending via revision-checked team.task.save; read-only refresh without execution'
         else:
             create_smoke_redispatch_task('Smoke redispatch old core', 'blocked')
             open_smoke_redispatch_task('Smoke redispatch old core')

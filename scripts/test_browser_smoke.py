@@ -336,21 +336,18 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         self.assertIn("'actor_source':'first row of the explicit unfiltered proposal.create list'", source)
         self.assertNotIn("q.params.actor==='operator'", source)
 
-    def test_m5_redispatch_ui_smoke_contract_is_present(self) -> None:
+    def test_m5_redispatch_smoke_contract_is_present(self) -> None:
         source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
         for needle in [
             "team.task.redispatch",
             "settings-team-task-redispatch-note",
             "settings-team-task-status-pending",
-            "window.__smokeRedispatchConfirm",
             "create_smoke_redispatch_task",
             "open_smoke_redispatch_task",
             "Smoke redispatch blocked",
             "Smoke forbidden ",
-            "window.__smokeRedispatchConfirm",
-            "window.confirm=window.__smokeRedispatchConfirm",
-            "window.__smokeRedispatchText=''",
-            "blocked to pending sends exact save without a confirm proof",
+            "fresh manual redispatch task starts blocked and unowned",
+            "blocked manual task returns to pending without starting execution",
             "old Core blocks blocked to pending locally and asks for an upgrade",
             "task_redispatch_forbidden",
             "438px redispatch note has no horizontal overflow",

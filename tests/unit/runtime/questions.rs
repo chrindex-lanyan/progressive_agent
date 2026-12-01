@@ -250,9 +250,13 @@ async fn review_answer_waiting_for_storage_cannot_cross_question_deadline() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(1100)).await;
     gate.release.notify_one();
-    let response = answer.await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), answer)
+        .await
+        .unwrap()
+        .unwrap();
     done(&f).await;
     assert_eq!(response["accepted"], false);
+    assert_eq!(response["effective"], false);
     assert_eq!(response["late"], true);
     assert!(question(&f, id).await["answer"].is_null());
     assert_eq!(question(&f, id).await["status"], "expired");
@@ -260,6 +264,77 @@ async fn review_answer_waiting_for_storage_cannot_cross_question_deadline() {
     let tools = tool_messages(&requests[1]);
     assert_eq!(tools[0]["result"]["code"], "needs_input");
     assert_eq!(tools[0]["result"]["reason"], "timeout");
+}
+
+#[tokio::test]
+async fn question_answer_accepted_before_deadline_is_effective_after_deadline() {
+    let f = fixture(
+        vec![
+            question_call("commit-before-deadline", 30),
+            text("answer received"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    let gate = Arc::new(ModelAdmissionGate {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    *f.runtime.question_answer_gate.lock().unwrap() = Some(gate.clone());
+    submit(&f).await;
+    let id = question_id(&pending_question(&f).await);
+    let runtime = f.runtime.clone();
+    let session = f.session;
+    let answer = tokio::spawn(async move {
+        runtime
+            .answer_question(session, id, Uuid::new_v4(), json!({"text":"in time"}))
+            .await
+            .unwrap()
+    });
+    // Let the Store commit, then pause before delivery to the waiting owner.
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    let committed = question(&f, id).await;
+    assert_eq!(committed["status"], "answered");
+    {
+        let mut coordinator = f.runtime.lock();
+        let waiting = coordinator
+            .sessions
+            .get_mut(&f.session)
+            .unwrap()
+            .owner
+            .as_mut()
+            .unwrap()
+            .question_waiting
+            .as_mut()
+            .unwrap();
+        // Move the delivery-side cutoff to now without a wall-clock sleep.
+        waiting.deadline = std::time::Instant::now();
+    }
+    gate.release.notify_one();
+    let response = answer.await.unwrap();
+    assert_eq!(response["accepted"], true);
+    assert_eq!(response["effective"], true);
+    assert_eq!(response["late"], false);
+    assert_eq!(
+        response["answer"]["answer_id"],
+        committed["answer"]["answer_id"]
+    );
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let tools = tool_messages(&requests[1]);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["result"]["code"], "answered");
+    assert_eq!(
+        tools[0]["result"]["answer_id"],
+        response["answer"]["answer_id"]
+    );
 }
 
 #[tokio::test]

@@ -399,7 +399,7 @@ Core 正常运行中的新作业结算时，终态与不超过 4 KiB 的通知�
 
 首次有效回答返回 accepted/effective 和唯一 answer_id；同 operation/规范化答案幂等，同问题相同答案可返回 already_answered，不同答案或 operation 复用冲突。曾因创建竞态记 late 的相同 operation 可在同一问题仍有效时重新求值；关闭的问题不会复活。迟到、停止或 Owner/Run/Step 不匹配返回 accepted=false/late=true/effective=false，答案正文不持久化。
 
-question_gate 串行化创建/安装、回答/取消、关闭与停止；等待不持全局锁，暂停 turn 活跃计时。deadline_utc 和单调 Instant 来自同一创建点，取得 Store 锁后再次检查期限；排队跨过截止时间不能写入答案。回答不写普通 inputs、不创建 permit、不 kick 新 run。pending 在重启时关闭为 interrupted；不重新等待或重放回答。
+question_gate 串行化创建/安装、回答/取消、关闭与停止；等待不持全局锁，暂停 turn 活跃计时。deadline_utc 和单调 Instant 来自同一创建点。回答在取得 Store 锁后判定一次截止时间：排队跨过截止时间不能写入答案；已经接受的回答只核对等待者仍有效，不因随后跨过截止而失效。回答不写普通 inputs、不创建 permit、不 kick 新 run。pending 在重启时关闭为 interrupted；不重新等待或重放回答。
 
 question.requested/answered/closed 是 control_evidence，进入 full bundle；验证 interactive、答案身份及工具调用关联，回放不调用 Provider/工具。WebUI 使用 Core 选项 ID、安全文本节点和稳定 operation；刷新/重连对账，旧 list 不能覆盖本地终态，切会话清空草稿。网络失败不自动重试；取消、超时和中断分别显示。
 

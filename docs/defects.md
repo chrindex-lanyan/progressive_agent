@@ -8,10 +8,10 @@
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
-| 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（6 项） | 5 |
+| 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（5 项） | 5 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（5 项） | 1 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（9 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（24 项）** | **11** |
+| **合计** | **0** | **0** | **6** | **5 组（23 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -51,8 +51,8 @@
 - **位置**：[src/runtime/team_coordinator.rs:195-198,742-761,791-817](../src/runtime/team_coordinator.rs#L742-L761)
 - **修复方案（`M`）**：锁外预解析 `ActiveModel` 并在 `TeamActivity` 暴露最近跳过原因（或随 `S-3` 移除）。
 
-#### `[P3] DEF-RT-18` 有效清理项（6 项）
-- **`Quick Fix`**（3 项）：[questions.rs:407,472-479](../src/runtime/questions.rs#L472-L479) 截止临界点一次判定；[jobs.rs:478-503,706-725](../src/jobs.rs#L478-L503) 已有前台回复跳过多余 `job_completion` 唤醒；[team_tools.rs:980](../src/runtime/team_tools.rs#L980) 审计 `effect` 修正。
+#### `[P3] DEF-RT-18` 有效清理项（5 项）
+- **`Quick Fix`**（2 项）：[jobs.rs:478-503,706-725](../src/jobs.rs#L478-L503) 已有前台回复跳过多余 `job_completion` 唤醒；[team_tools.rs:980](../src/runtime/team_tools.rs#L980) 审计 `effect` 修正。
 - **`Defer`**（3 项）：`TA-005` 黑板共享读锁、`TA-006` 成员暂停/更新/删除接口、[runner.rs:1144,1214](../src/runtime/runner.rs#L1144) 抢占白耗 `rounds_started`。
 
 ---
@@ -123,6 +123,10 @@
 <a id="def-rt-18-discovery-cap"></a>
 
 - **`DEF-RT-18`（P3，模型发现条数）**：[页内去重](../src/providers/discovery.rs#L381-L407)只在遇到额外的唯一模型时按条数标截断；[Anthropic 翻页](../src/providers/discovery.rs#L341-L361)在满额且上游声明还有后页时标截断，不多发 GET。[单页回归](../tests/unit/providers/discovery.rs#L1072-L1096)和[分页回归](../tests/unit/providers/discovery.rs#L921-L944)确认确切的 1024 条、尾端重复项、超额及满额但仍有后页的区别。原有字节、页数与安全边界不变，见[发现限额](implementation/provider-notes.md#model-discovery-limits)。
+
+<a id="def-rt-18-question-deadline"></a>
+
+- **`DEF-RT-18`（P3，提问截止）**：[回答](../src/runtime/questions.rs#L466-L486)取得 Store 锁后只判定一次截止时间；已接受的回答[交付](../src/runtime/questions.rs#L390-L421)时仍核对活动等待者，不再用时钟推翻之前的判定。[截止前后两侧回归](../tests/unit/runtime/questions.rs#L217-L338)确认晚于截止提交不持久化答案，截止前已提交的答案仍返回 `effective=true` 并以同一 `answer_id` 交给模型。见[结构化提问契约](implementation/sessions.md#questions)。
 
 ### Wave 2：KB 与历史授权
 

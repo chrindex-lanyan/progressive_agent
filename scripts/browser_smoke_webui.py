@@ -3538,12 +3538,18 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             selected.every(value=>value==='true'||value==='false') && selected.filter(value=>value==='true').length===1 &&
             !dialog.querySelector('#settings-panel-runtime input[type=password],#settings-panel-approval input[type=password],#settings-panel-prompts input[type=password],#settings-panel-tools input[type=password],#settings-panel-system input[type=password]');
         })()""")
+        runtime_locked = (
+            "!document.querySelector('#settings-panel-runtime').hidden && "
+            "document.querySelector('#settings-runtime-max-steps').readOnly && "
+            "document.querySelector('#settings-policy-scenario').disabled && "
+            "document.querySelector('#settings-save').disabled && document.querySelector('#settings-reset').disabled"
+        )
         ui.js("window.confirm=()=>true;return true;")
         ui.click('#settings-tab-runtime')
         ui.check('harness settings get loads runtime without writes', """(() => {
           const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='harness.settings.get'&&x.result);
           const writes=window.smokeObservations.rpc.filter(x=>x.method==='harness.settings.save'||x.method==='harness.settings.reset');
-          return !!get && get.result.effective && !document.querySelector('#settings-panel-runtime').hidden &&
+          return !!get && get.result.effective && (""" + runtime_locked + """) &&
             document.querySelector('#settings-runtime-max-steps').value.length>0 &&
             writes.length===0 && window.smokeObservations.errors===0 &&
             !window.smokeObservations.rpc.some(x=>x.error||x.transportError);
@@ -3688,6 +3694,12 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             && timeout.max===String(fields['tools.timeout_ms'].max)
             && maxSteps.title.length>0;
         })()""")
+        ui.check('runtime is locked before Harness save', runtime_locked)
+        ui.click('#settings-runtime-edit-toggle')
+        ui.check('explicit unlock enables runtime editing',
+                 "!document.querySelector('#settings-runtime-max-steps').readOnly && "
+                 "!document.querySelector('#settings-runtime-max-steps').disabled && "
+                 "!document.querySelector('#settings-policy-scenario').disabled")
         ui.js("const e=document.querySelector('#settings-runtime-max-steps');e.value='34';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
         ui.select('#settings-policy-scenario', 'document')
         ui.js("const e=document.querySelector('#settings-failure-help-threshold');e.value='2';e.dispatchEvent(new Event('input',{bubbles:true}));return true;")
@@ -7447,6 +7459,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                     && document.querySelectorAll('#settings-panel-ingress [data-plugin-lifecycle]').length===0;
                 })()""")
         ui.click('#settings-tab-runtime')
+        ui.check('runtime is locked before Harness reset', runtime_locked)
+        ui.click('#settings-runtime-edit-toggle')
         ui.click('#settings-reset')
         ui.check('harness settings reset restores startup config', """(() => {
           const s=document.querySelector('#settings-status');

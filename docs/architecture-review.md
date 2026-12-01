@@ -149,9 +149,15 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-harness-semantics"></a>
 
-**系统页保存／恢复说明烟测（已修复）**：[断言](../scripts/browser_smoke_webui.py#L3612-L3624)核对可见系统页与最新成功的 `harness.settings.get`：`full_replace` 对应完整替换运行参数、系统提示和工具设置，`restore_startup_baseline` 对应重新使用启动时的 TOML 和环境变量；`overridden` 对应具名覆盖项或无覆盖。不把协议枚举当作页面文案，不改产品和读写顺序，也不新增 RPC。
+**系统页保存／恢复说明烟测（已修复）**：[断言](../scripts/browser_smoke_webui.py#L3618-L3630)核对可见系统页与最新成功的 `harness.settings.get`：`full_replace` 对应完整替换运行参数、系统提示和工具设置，`restore_startup_baseline` 对应重新使用启动时的 TOML 和环境变量；`overridden` 对应具名覆盖项或无覆盖。不把协议枚举当作页面文案，不改产品和读写顺序，也不新增 RPC。
 - 隔离回环 Firefox 实测修订 `0`、覆盖项 `[]`，页面为「相对启动基线已覆盖：无（当前设置与启动配置一致）」和当前[保存／恢复说明](../plugins/webui/static/views/harness-settings.mjs#L1065-L1069)；旧断言仍要求「全量替换」和 `reset`。16 个受控对照符合预期，含回执缺失、语义错误或互换、错覆盖名和面板隐藏，也确认后续失败回执不替代成功回执、非空覆盖按名称比对；实际 DOM 和观察副本均还原。
-- 原样默认 Firefox 共通过 232 项，越过系统说明、执行器折叠和检测、添加时采用发现结果及数值边界。随后在[选择运行场景](../scripts/browser_smoke_webui.py#L3679-L3696)超时，截图显示该页仍明确「已锁定」、有[解锁入口](../plugins/webui/static/index.html#L288-L290)；没有 Harness 保存或重置。合成模型请求仍为五次，探测一次，零拒绝、流错误或页面错误。解锁交互另验，目录拆分前后对照仍待完成。
+- 当时原样默认 Firefox 共通过 232 项，越过系统说明、执行器折叠和检测、添加时采用发现结果及数值边界。随后在锁定状态下选择运行场景超时，尚无 Harness 保存或恢复；该交互见[运行参数解锁烟测](#browser-smoke-runtime-unlock)。
+
+<a id="browser-smoke-runtime-unlock"></a>
+
+**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_webui.py#L3541-L3556)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_webui.py#L3697-L3730)与[恢复](../scripts/browser_smoke_webui.py#L7461-L7471)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
+- 原样默认回环 Firefox 通过 239 项，包括 `document` 场景选择、带 `expected_revision=0` 且无凭据的唯一 Harness 保存、保存回执修订 `1`、表单一致和窄屏检查。随后停在[提示词注入说明旧断言](../scripts/browser_smoke_webui.py#L3745-L3754)，未到晚段恢复。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
+- 聚焦回环 Firefox 复用同一默认读取、保存、恢复语句，通过 15 项。显式重新读取确认保存修订 `1` 的运行参数、场景、阈值和预算；切页后重新锁定，解锁后以 `expected_revision=1` 恢复，再读取确认修订 `0`、`source=config`、无覆盖及初始值。共一次保存、一次恢复，零模型请求、探测或页面错误。完整默认及目录拆分前后对照仍未验收。
 
 - **预期收益**：净减 **~15,000–25,000 LOC** 生产代码（含测试脚本约 **~40,000+ LOC**），RPC 降至 ~120 以内。
 

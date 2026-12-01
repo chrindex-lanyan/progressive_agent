@@ -21,6 +21,30 @@ import browser_smoke_input_document_previews as input_previews  # noqa: E402
 import browser_smoke_webui as webui  # noqa: E402
 
 
+class BrowserTypingTests(unittest.TestCase):
+    def test_type_waits_for_enabled_control_before_sending_exact_keys(self):
+        selector, text = '#prompt-override', ' 原文\n保留尾空格  '
+        ready, events = iter((False, True)), []
+
+        def inspect(_script, current_selector):
+            self.assertEqual(current_selector, selector)
+            enabled = next(ready)
+            events.append(('enabled', enabled))
+            return enabled
+
+        field = SimpleNamespace(send_keys=lambda value: events.append(('keys', value)))
+        driver = SimpleNamespace(find_element=lambda *_: field)
+        ui = webui.Browser(driver, {})
+        by = SimpleNamespace(By=SimpleNamespace(CSS_SELECTOR='css selector'))
+        with (
+            patch.dict(sys.modules, {'marionette_driver.by': by}),
+            patch.object(ui, 'navigate_panel'),
+            patch.object(ui, 'js', side_effect=inspect),
+        ):
+            ui.type(selector, text)
+        self.assertEqual(events, [('enabled', False), ('enabled', True), ('keys', text)])
+
+
 class BrowserTaskLayoutTests(unittest.TestCase):
     def test_activity_actions_and_personal_plan_use_session_tool_tabs(self):
         source = (ROOT / 'scripts/browser_smoke_webui.py').read_text(encoding='utf-8')

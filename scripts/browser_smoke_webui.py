@@ -343,6 +343,10 @@ class Browser:
         self.navigate_panel(selector)
         from marionette_driver.by import By
         self.report['stage'] = 'type ' + selector
+        # A restored session may render before the action releases its controls.
+        # Native file selection may send keys to a file input without a layout box.
+        base.wait_for(self.report['stage'], lambda: self.js(
+            'const e=document.querySelector(arguments[0]);return !!e&&!e.disabled;', selector))
         self.driver.find_element(By.CSS_SELECTOR, selector).send_keys(text)
 
     def select(self, selector, value):

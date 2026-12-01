@@ -3773,24 +3773,36 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         ui.panel('#session-team-panel')
         base.wait_for('team panel loaded', lambda: ui.js(
             "return window.smokeObservations.rpc.some(x=>x.method==='team.get'&&x.result);"))
+        team_help = '#session-team-panel > details.settings-help'
+        if ui.js('return document.querySelector(arguments[0])?.open===false;', team_help):
+            ui.click(team_help + ' > summary')
         team_tools_capability = 'team.member.tools' in caps_now
-        team_notice = 'await/通用 auto_wake 仍不可用' if team_tools_capability else '通用 auto_wake/await 仍不可用'
         ui.check('team panel exposes explicit capabilities and queue semantics', """(() => {
-          const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.get'&&x.result);
+          const get=window.smokeObservations.rpc.findLast(x=>x.method==='team.get'&&x.result);
           const caps=get?.result?.capabilities||{};
+          const completionAdvertised=""" + json.dumps('team.completion.wake' in caps_now) + """;
           const panel=document.querySelector('#session-team-panel');
-          return !!get && caps.single_turn===true && caps.tools===""" + json.dumps(team_tools_capability) + """
+          const note=panel?.querySelector('#settings-team-capabilities');
+          const facts=(note?.textContent||'').split(' · ');
+          const completion=facts.find(fact=>fact.startsWith('完成通知唤醒 '))||'';
+          return !!get && panel?.open===true && !panel.hidden
+            && note?.closest('details')?.open===true && note.getClientRects().length>0
+            && caps.single_turn===true && caps.tools===""" + json.dumps(team_tools_capability) + """
             && caps.auto_dispatch===""" + json.dumps('team.completion.list' in caps_now) + """ && caps.queue_stealing===true
             && caps.await===false && caps.auto_wake===false
-            && caps.completion_wake===""" + json.dumps('team.completion.wake' in caps_now) + """
+            && caps.completion_wake===completionAdvertised
             && caps.task_invoke===""" + json.dumps('team.member.task_invoke' in caps_now) + """
-            && panel.textContent.includes(""" + json.dumps(team_notice) + """)
-            && (""" + json.dumps('team.completion.wake' not in caps_now) + """
-                || panel.textContent.includes('完成通知唤醒 是'))
+            && facts.includes('await 否') && facts.some(fact=>fact.startsWith('自动唤醒 否（通用 auto_wake'))
+            && (completionAdvertised
+              ? completion.startsWith('完成通知唤醒 是（')
+                && completion.includes('仅自动派发的 completed/failed 终态通知')
+                && completion.includes('不保证 runtime 激活或立即执行') && completion.includes('不保证 Provider 执行')
+                && completion.includes('与通用 auto_wake 独立')
+              : completion.startsWith('完成通知唤醒 否（') && completion.includes('不声称完成通知唤醒'))
             && !panel.querySelector('#task-plan-items,#task-plan-bar') && !!document.querySelector('#task-panel')
-            && !!document.querySelector('#settings-team-board-details')
-            && !!document.querySelector('#settings-team-task-save')
-            && !!document.querySelector('#settings-team-claim-next');
+            && !!panel.querySelector('#settings-team-tasks-details #settings-team-tasks')
+            && !!panel.querySelector('#settings-team-board-details #settings-team-board')
+            && !panel.querySelector('#settings-team-task-save,#settings-team-claim-next');
         })()""")
         if 'team.completion.list' in caps_now:
             ui.js("document.querySelector('#settings-team-activity-details').open=true;return true;")

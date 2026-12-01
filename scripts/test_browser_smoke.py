@@ -274,11 +274,10 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
 
-    def test_capability_boolean_and_notice_are_injected_not_raw_python(self) -> None:
+    def test_team_capability_booleans_are_injected_not_raw_python(self) -> None:
         self.assertIn("team_tools_capability = 'team.member.tools' in caps_now", self.source)
-        self.assertIn("team_notice = 'await/通用 auto_wake 仍不可用' if team_tools_capability else '通用 auto_wake/await 仍不可用'", self.source)
         self.assertIn('caps.tools===""" + json.dumps(team_tools_capability)', self.source)
-        self.assertIn('panel.textContent.includes(""" + json.dumps(team_notice)', self.source)
+        self.assertIn("const completionAdvertised=\"\"\" + json.dumps('team.completion.wake' in caps_now)", self.source)
         self.assertNotIn("caps.tools==='team.member.tools' in caps_now", self.source)
 
     def test_effect_none_assertion_is_static_visible(self) -> None:
@@ -632,7 +631,7 @@ class BrowserCompletionSourceTests(unittest.TestCase):
             "row.notice_input_id===row.id",
             "expected_requests = 16 if os.environ.get('PA_SMOKE_DEEP') == '1' else 14",
             "仅证明通知已保存并排队",
-            "json.dumps('team.completion.wake' not in caps_now)",
+            'caps.completion_wake===completionAdvertised',
             "main report does not bind both completion IDs, notice inputs and request stages",
             "'completion_id': auto_success_completion_row['id']",
             "'notice_input_id': persisted_failure_after_row.get('notice_input_id')",

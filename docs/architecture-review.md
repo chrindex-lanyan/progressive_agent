@@ -155,7 +155,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-runtime-unlock"></a>
 
-**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_webui.py#L3541-L3556)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_webui.py#L3697-L3730)与[恢复](../scripts/browser_smoke_webui.py#L7471-L7481)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
+**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_webui.py#L3541-L3556)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_webui.py#L3697-L3730)与[恢复](../scripts/browser_smoke_webui.py#L7483-L7493)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
 - 原样默认回环 Firefox 通过 239 项，包括 `document` 场景选择、带 `expected_revision=0` 且无凭据的唯一 Harness 保存、保存回执修订 `1`、表单一致和窄屏检查。随后停在[提示词注入说明旧断言](#browser-smoke-prompt-injection)，未到晚段恢复。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
 - 聚焦回环 Firefox 复用同一默认读取、保存、恢复语句，通过 15 项。显式重新读取确认保存修订 `1` 的运行参数、场景、阈值和预算；切页后重新锁定，解锁后以 `expected_revision=1` 恢复，再读取确认修订 `0`、`source=config`、无覆盖及初始值。共一次保存、一次恢复，零模型请求、探测或页面错误。完整默认及目录拆分前后对照仍未验收。
 
@@ -163,7 +163,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 **提示词页注入说明烟测（已修复）**：[断言](../scripts/browser_smoke_webui.py#L3744-L3764)使用现有原生展开路径，将可见、非空的内置提示正文逐字与最新成功 Harness 设置回执比对；保留 `tool_schemas`、`system_context_v1` 和全局／工作区按钮检查。核对[现行说明](../plugins/webui/static/views/harness-settings.mjs#L663-L672)中 Core 每次请求注入工具定义和当前上下文、本页不编辑、重建或授权工具，不再匹配「工具 schema」。不改产品或业务读写顺序，与[会话提示词输入](#browser-smoke-prompt-input)分开验收。
 - 聚焦回环 Firefox 使用真实 `harness.settings.get`，展开后的 717 字符正文与修订 `0` 回执一致。改前旧断言仍拒绝；修改后 21 个受控对照符合预期，包括关闭或隐藏、正文不符、回执或页面能力缺失、注入方／频次／授权边界错误及丢失按钮；后续失败回执不覆盖成功值。对照还原观察副本和 DOM，没有新增业务写入、模型请求、探测或页面错误。
-- 原样默认回环 Firefox 通过 242 项，包括提示词页、无旧工作区选择入口、设置中心不含 Team。随后停在[会话 Team 能力与队列语义断言](../scripts/browser_smoke_webui.py#L3773-L3794)，完整默认和晚段恢复未到达，目录拆分对照仍待验收。夹具仍为五次合成模型请求、一次探测，零拒绝、流错误或页面错误。
+- 原样默认回环 Firefox 通过 242 项，包括提示词页、无旧工作区选择入口、设置中心不含 Team。随后停在[会话 Team 能力与队列语义断言](#browser-smoke-team-capabilities)，完整默认和晚段恢复未到达，目录拆分对照仍待验收。夹具仍为五次合成模型请求、一次探测，零拒绝、流错误或页面错误。
+
+<a id="browser-smoke-team-capabilities"></a>
+
+**会话 Team 能力与队列烟测（已修复）**：[断言](../scripts/browser_smoke_webui.py#L3773-L3806)原生展开「使用说明」，保留 `team.get` 和 `system.info` 的能力一致性、队列抢单及个人计划分离检查。分别验证 `await` 和通用唤醒不可用，完成通知只覆盖自动派发的终态，不保证激活或执行。保留可读的任务列表和黑板，检查面板未暴露旧保存／认领按钮；不改[任务 RPC 与队列合同](implementation/m1-contract.md#team-current)、产品或后续业务步骤。
+- 隔离回环 Firefox 实测能力相符，旧断言既匹配已失效的合并文案，又要求现行只读面板没有的写控件。修后 24 个受控对照符合预期，包括两侧单边公告、错误执行保证、关闭或隐藏、个人计划混入、缺任务列表/黑板、旧写按钮重现。观察副本与 DOM 均还原；打开 Team 只见 `team.get` 和 `team.message.list`，展开说明不增 RPC，无模型请求、探测或页面错误。
+- 原样默认回环 Firefox 通过 243 项，进入活动区后因[旧 assignment 编辑控件断言](../scripts/browser_smoke_webui.py#L3807-L3816)读取空节点而停止；仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。晚段恢复、完整默认及目录拆分对照未验收。原有[Core 队列集成测试](../tests/team_invoke.rs#L576-L614)验证保存、领取、忙成员拒绝及不可抢已领任务；未改 RPC 覆盖。
 
 - **预期收益**：净减 **~15,000–25,000 LOC** 生产代码（含测试脚本约 **~40,000+ LOC**），RPC 降至 ~120 以内。
 

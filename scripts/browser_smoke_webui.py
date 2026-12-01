@@ -5325,68 +5325,119 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 'main report does not bind both completion IDs, notice inputs and request stages')
         if 'team.member.tools' in caps_now and 'team.completion.list' in caps_now:
             ui.panel('#session-team-panel')
-            ui.js("document.querySelector('#settings-team-members-details').open=true;return true;")
-            ui.check('member read-only tools checkbox is visible and defaults off', """(() => {
-              const field=document.querySelector('#settings-team-invoke-tools-field');
-              const input=document.querySelector('#settings-team-invoke-tools');
-              return !!field && !field.hidden && !!input && !input.disabled && input.checked===false;
-            })()""")
-            if 'team.member.kb_proposal' in caps_now:
-                ui.check('member pending KB proposal copy is explicit and not approval', """(() => {
-                  const notice=document.querySelector('#settings-team-notice')?.textContent||'';
-                  const label=document.querySelector('label[for="settings-team-invoke-tools"]')?.textContent||'';
-                  const heading=document.querySelector('#settings-team-activity-tools-section > h4')?.textContent||'';
-                  return notice.includes('pending_review') && notice.includes('active 知识不变')
-                    && notice.includes('不表示已批准') && notice.includes('成员无 approve/reject 工具')
-                    && label.includes('成员工具循环') && !label.includes('只读工具循环')
-                    && heading.includes('KB 检索 / 待审核提案');
-                })()""")
-            ui.select('#settings-team-invoke-member', auto_member_id)
-            member_tool_input = 'Browser member read-only tool request'
-            with fixture.lock:
-                fixture.member_tool_input = member_tool_input
-            ui.type('#settings-team-invoke-input', member_tool_input)
-            ui.click('#settings-team-invoke-tools')
-            ui.check('member tools checkbox is explicitly selected', "document.querySelector('#settings-team-invoke-tools').checked===true")
-            ui.click('#settings-team-invoke')
-            base.wait_for('member tool loop completed through the UI', lambda: ui.js(
-                "const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.member.invoke'&&x.result);"
-                "return !!call&&call.result.mode==='tool_loop'&&call.result.content==='Browser member tool complete';"))
-            ui.check('member tool invocation sends explicit tools and reports durable counters', """(() => {
-              const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.member.invoke'&&x.result);
-              const run=call?.result?.run||{};
-              return !!call && call.params.tools===true && call.params.member_id===""" + json.dumps(auto_member_id) + """
-                && call.result.tools===true && run.steps_used===2 && run.requests_used===2 && run.tools_used===1
-                && document.querySelector('#settings-team-invoke-summary').textContent.includes('mode=tool_loop')
-                && document.querySelector('#settings-team-invoke-summary').textContent.includes('steps_used=2');
-            })()""")
-            expected_requests = 11
-            count(11, 'member read-only tools add exactly two provider requests', 1)
-            with fixture.lock:
-                base.require(fixture.member_tool_first_body_verified
-                             and fixture.member_tool_second_body_verified
-                             and fixture.rejected == 0 and fixture.errors == 0,
-                             'member tool request evidence or fixture errors differ')
+            if ui.js('return document.querySelector(arguments[0])?.open===false;', team_help):
+                ui.click(team_help + ' > summary')
+            tools_mark = ui.js('return window.smokeObservations.rpc.length;')
             ui.click('#settings-team-refresh')
-            base.wait_for('member tool activity reloaded', lambda: ui.js(
-                "const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.get'&&x.result);"
-                "return !!get&&get.result.activity.recent_tools.some(x=>x.tool_name==='file.read'&&x.status==='result');"))
-            ui.check('recent member tools are content-free metadata only', """(() => {
-              const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.get'&&x.result);
-              const rows=get?.result?.activity?.recent_tools||[];
-              const text=JSON.stringify(rows);
-              return rows.length===1 && rows[0].tool_name==='file.read' && rows[0].status==='result'
-                && Number.isSafeInteger(rows[0].step_index) && !text.includes('doc.txt') && !text.includes('after')
-                && !['arguments_raw','result_json','request_json','response_json','limits_json'].some(key=>text.includes(key));
+            member_tool_scope = {**scope, 'member_id': auto_member_id, 'team_id': auto_member['team_id']}
+            before_tools = ui.check('Team has a scoped tool-capable member and the panel only observes', """(() => {
+              const expected=""" + json.dumps(member_tool_scope) + """;
+              const proposal=""" + json.dumps('team.member.kb_proposal' in caps_now) + """;
+              const get=window.smokeObservations.rpc.slice(""" + str(tools_mark) + """).findLast(c=>c.method==='team.get'&&c.result);
+              const team=get?.result, caps=team?.capabilities, panel=document.querySelector('#session-team-panel');
+              const note=panel?.querySelector('#settings-team-capabilities');
+              const member=team?.members?.find(m=>m.id===expected.member_id);
+              const activity=team?.activity?.members?.find(m=>m.member_id===expected.member_id);
+              return get?.http===200 && get.params?.session_id===expected.session_id && team?.session_id===expected.session_id
+                && team.team?.id===expected.team_id && team.team.root_session_id===expected.session_id
+                && member?.team_id===expected.team_id && member.role==='member' && member.status==='active' && activity?.state==='idle'
+                && caps?.tools===true && note?.getClientRects().length>0 && getComputedStyle(note).visibility==='visible'
+                && note.textContent.includes('工具 是（仅展示运行记录）') && note.textContent.endsWith('本页仅供观察。')
+                && (!proposal || (caps.kb_proposal===true && note.textContent.includes(
+                    'KB 待审核提案 是（仅 pending_review；active 知识不变；无成员审批工具）')))
+                && !panel.querySelector('#settings-team-invoke,#settings-team-invoke-tools,#settings-team-invoke-summary') ? team : false;
             })()""")
+            # Explicitly drive the existing Core RPC from the isolated fixture, not the observer UI.
+            member_tool_input = 'Browser member read-only tool request'
+            tool_requests_before = expected_requests
+            with fixture.lock:
+                base.require(fixture.count == tool_requests_before, 'member tool fixture started at the wrong Provider stage')
+                tool_attempts_before = fixture.attempts
+                fixture.member_tool_input = member_tool_input
+            report['stage'] = 'explicitly invoke the isolated Team member with tools'
+            tool_params = {**scope, 'member_id': auto_member_id, 'input': member_tool_input, 'tools': True}
+            invocation = api.rpc('team.member.invoke', tool_params)
+            run = invocation['run']
+            run_id, completion_id = run['id'], invocation['completion_id']
+            base.require(isinstance(run_id, str) and bool(run_id) and invocation['invocation_id'] == run_id
+                         and isinstance(completion_id, str) and bool(completion_id)
+                         and invocation['member_id'] == run['member_id'] == auto_member_id
+                         and run['team_id'] == member_tool_scope['team_id'] and run['input'] == member_tool_input
+                         and run['task_id'] is None and run['dispatch_id'] is None
+                         and run['status'] == invocation['outcome'] == 'completed' and invocation['mode'] == 'tool_loop'
+                         and invocation['content'] == 'Browser member tool complete'
+                         and invocation['tools'] is run['tools'] is True
+                         and (run['steps_used'], run['requests_used'], run['tools_used']) == (2, 2, 1),
+                         'member tool invocation did not return the scoped, completed 2/2/1 run')
+            expected_requests += 2
+            count(expected_requests, 'member read-only tools add exactly two provider requests', 1)
+            with fixture.lock:
+                base.require(fixture.attempts == tool_attempts_before + 2 and fixture.member_tool_first_body_verified
+                             and fixture.member_tool_second_body_verified and fixture.rejected == fixture.errors == 0,
+                             'member tool request evidence or fixture errors differ')
+
             ui.navigate_panel('#settings-team-activity-tools-section')
-            ui.js("document.querySelector('#settings-team-activity-details').open=true;"
-                  "document.querySelector('#settings-team-activity-tools-section').scrollIntoView({block:'start'});return true;")
+            activity_mark = ui.js('return window.smokeObservations.rpc.length;')
+            ui.click('#settings-team-activity-refresh')
+            tool_get = ui.check('fresh Team tool activity shows only metadata for the same read-only run', """(() => {
+              const expected=""" + json.dumps({**member_tool_scope, 'run_id': run_id}) + """;
+              const get=window.smokeObservations.rpc.slice(""" + str(activity_mark) + """)
+                .findLast(c=>c.method==='team.get'&&c.result);
+              const team=get?.result, rows=team?.activity?.recent_tools, tool=rows?.[0];
+              const member=team?.members?.find(m=>m.id===expected.member_id);
+              const section=document.querySelector('#settings-team-activity-tools-section');
+              const cards=section?.querySelectorAll('#settings-team-activity-tools > .settings-team-tool-row');
+              const card=cards?.[0], head=card?.querySelector('.settings-team-activity-head');
+              const meta=card?.querySelector(':scope > p.hint');
+              const visible=e=>e?.getClientRects().length>0 && getComputedStyle(e).visibility==='visible';
+              const metadataKeys=['id','team_id','member_id','run_id','step_index','provider_tool_id','tool_name',
+                'status','risk','effect','format_error','created_at','started_at','finished_at'];
+              return get?.http===200 && get.params?.session_id===expected.session_id && team?.session_id===expected.session_id
+                && team.team?.id===expected.team_id && team.team.root_session_id===expected.session_id && member?.team_id===expected.team_id
+                && rows?.length===1 && tool.team_id===expected.team_id && tool.member_id===expected.member_id
+                && tool.run_id===expected.run_id && tool.tool_name==='file.read' && tool.status==='result' && tool.effect==='none'
+                && Number.isSafeInteger(tool.step_index) && Object.keys(tool).every(k=>metadataKeys.includes(k))
+                && !/doc[.]txt|after/.test(JSON.stringify(rows)) && section?.closest('details')?.open===true
+                && cards?.length===1 && visible(card) && visible(head) && visible(meta)
+                && head.querySelector('strong')?.textContent==='工具 '+tool.tool_name
+                && head.querySelector('.badge')?.textContent===tool.status
+                && meta.textContent==='member：'+member.name+' · run：'+tool.run_id+' · step：'+tool.step_index+' · effect：'+tool.effect
+                && !/doc[.]txt|after/.test(card.textContent) && !card.querySelector('button,input,select,textarea') ? get : false;
+            })()""")
+            browser_tool_calls = ui.js("return window.smokeObservations.rpc.slice(arguments[0]).filter(c=>c.method.startsWith('team.'));",
+                                       tools_mark)
+            after_tools = tool_get['result']
+            completions = after_tools['activity']['recent_completions']
+            own_completion = [row for row in completions if row['id'] == completion_id]
+            expected_completion = dict(run_id=run_id, member_id=auto_member_id, task_id=None, notice_input_id=None,
+                                       status='completed', summary=invocation['content'])
+            base.require(all(c['method'] in ('team.get', 'team.message.list', 'team.completion.list')
+                             and c['params']['session_id'] == scope['session_id'] for c in browser_tool_calls)
+                         and after_tools['tasks'] == before_tools['tasks']
+                         and all(after_tools['activity'][key] == before_tools['activity'][key]
+                                 for key in ('active_dispatches', 'active_runs'))
+                         and len(own_completion) == 1 and all(own_completion[0].get(k) == v for k, v in expected_completion.items())
+                         and [row for row in completions if row['id'] != completion_id] == before_tools['activity']['recent_completions'],
+                         'member tool observation changed other task activity, wrote Team state, or lost the scoped completion')
+            report['member_tools'] = {
+                'capability': 'team.member.tools', 'explicit_tools': tool_params['tools'],
+                'invocation_source': 'isolated_fixture', 'session_id': scope['session_id'], 'member_id': auto_member_id,
+                'provider_requests': expected_requests - tool_requests_before, 'run_id': run_id, 'completion_id': completion_id,
+                'steps_used': run['steps_used'], 'requests_used': run['requests_used'], 'tools_used': run['tools_used'],
+                'kb_registry_only_in_firefox': True,
+                'kb_execution_evidence': 'Rust team_tools integration; no browser-only execution claim',
+                'proposal_registry': 'pending_review only; active unchanged; no member approve/reject',
+                'activity_content_free': True, 'activity_tool': after_tools['activity']['recent_tools'][0],
+                'browser_team_reads': [c['method'] for c in browser_tool_calls], 'real_provider_calls': 0,
+            }
+            # This legacy geometry check is not a calibrated 438px acceptance.
+            ui.js("document.querySelector('#settings-team-activity-tools-section').scrollIntoView({block:'start'});return true;")
             ui.snapshot(output, 'desktop-dialog-team-member-tools', 1440, 1000, verify=False)
             ui.driver.set_window_rect(width=438, height=900)
             time.sleep(0.2)
             ui.snapshot(output, 'narrow-dialog-team-member-tools', 438, 900, verify=False)
-            ui.check('438px member tool controls and activity stay contained', """(() => {
+            report['member_tools']['legacy_activity_viewport_width'] = ui.js('return innerWidth;')
+            ui.check('legacy narrow member tool activity stays contained', """(() => {
               const section=document.querySelector('#settings-team-activity-tools-section');
               const list=document.querySelector('#settings-team-activity-tools');
               return window.innerWidth<=500 && !!section && !section.hidden && !!list
@@ -5396,20 +5447,6 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             })()""")
             ui.driver.set_window_rect(width=1440, height=1000)
             time.sleep(0.2)
-            member_tool_rpc = ui.js(
-                "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.member.invoke'&&x.result);")
-            report['member_tools'] = {
-                'capability': 'team.member.tools', 'explicit_tools': True,
-                'provider_requests': 2, 'run_id': member_tool_rpc['result']['run']['id'],
-                'steps_used': 2, 'requests_used': 2, 'tools_used': 1,
-                'allowed_tools': ['file.read', 'file.list', 'help', 'kb.search', 'kb.item.get',
-                                  'kb.proposal.create'],
-                'kb_registry_only_in_firefox': True,
-                'kb_execution_evidence': 'Rust team_tools integration; no browser-only execution claim',
-                'proposal_registry': 'pending_review only; active unchanged; no member approve/reject',
-                'activity_content_free': True, 'narrow_438': True,
-                'real_provider_calls': 0,
-            }
         ui.close_inspector()
         ui.open_workspace_settings(js=True)
         ui.click('#settings-tab-kb')

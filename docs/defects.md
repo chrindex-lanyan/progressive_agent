@@ -74,7 +74,7 @@
 - **修复方案（`S`–`M`）**：`RELEASE merge_unit` 前校验配额，超额回滚 savepoint 并落库 `partial`（或随 `S-2` 退役合并引擎与配额表）。
 
 #### `[P3] DEF-UI-07` 残余清理项（4 项）
-- **`Quick Fix`**（3 项）：[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[renderers/safe.mjs:146,216-222](../plugins/webui/static/renderers/safe.mjs#L216-L222) 修复松散有序列表拆分与 Tab 缩进代码围栏截断。
+- **`Quick Fix`**（3 项）：[kb.mjs:842-844,1083-1087](../plugins/webui/static/views/kb.mjs#L842-L844) 未改动不弹“草稿已清空”；[kb.mjs:1036,2829](../plugins/webui/static/views/kb.mjs#L1036) 与 [team.mjs:371](../plugins/webui/static/views/team.mjs#L371) 补本地时区格式化；[围栏缩进扫描](../plugins/webui/static/renderers/safe.mjs#L146-L162) 修复 Tab 缩进代码围栏截断。
 - **待 `S-2` 取舍**（1 项）：[容量摘要](../plugins/webui/static/views/kb.mjs#L494-L504)与[合并预览](../plugins/webui/static/views/kb.mjs#L3886-L3896)的百分比依赖字节配额。若按[S-2 瘦身范围](tier3-slimming-plan.md)退役，随对应 PR 验收，不另改显示；明确保留时再统一格式。
 
 ---
@@ -273,6 +273,12 @@
 
 - **`DEF-UI-07`（P3，发送超时横幅）**：[对账](../plugins/webui/static/actions.mjs#L381-L392)读到同一 `input_operation_id` 的持久用户消息后，只清除该发送留下的超时横幅；[记录先到](../plugins/webui/static/actions.mjs#L129-L135)也不会被迟到的超时提示覆盖。其他操作的错误与附件发送的核对规则不变。
   - [回归](../plugins/webui/tests/frontend/operation-feedback.test.mjs#L52-L99)覆盖两种抵达顺序、同内容但不同操作标识的消息、文案相同的其他超时，以及已确认后另一操作报错的情况。隔离 Firefox 丢弃一次成功入队的回执，恢复后持久消息仅出现一条，原草稿和旧横幅清除，未重复提交。
+
+### Wave 2：WebUI 消息渲染
+
+<a id="def-ui-07-loose-ordered-list"></a>
+
+- **`DEF-UI-07`（P3，松散有序列表）**：[列表栈](../plugins/webui/static/renderers/safe.mjs#L210-L229)记住各层下一个显示编号；空行后的连续编号复用同一列表，显式跳号仍开始新列表。[回归](../plugins/webui/tests/frontend/markdown-fences.test.mjs#L100-L125)覆盖嵌套、围栏归属和原有重启行为。原文、纯 DOM 渲染和预算不变；Tab 缩进围栏独立待修。
 
 ### Wave 2：WebUI 首屏
 

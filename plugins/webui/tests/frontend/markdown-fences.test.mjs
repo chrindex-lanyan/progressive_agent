@@ -104,6 +104,26 @@ test('a blank line preserves an ordered-list restart without breaking a followin
   assert.equal(tags(tree.childNodes[1],'PRE')[0].textContent,'fixture');
 });
 
+test('blank lines continue the displayed numbering in persisted assistant Markdown',()=>{
+  const fence='```';
+  const content=['3. prepare','17. check','','5. verify','','   '+fence+'text','   fixture','   '+fence,'','6. done'].join('\n');
+  const article=messageNode(doc,{event_id:'loose',message:{role:'assistant',content}});
+  const tree=article.childNodes.find(node=>node.className==='markdown');
+  assert.deepEqual(tree.childNodes.map(node=>[node.tagName,node.getAttribute('start')]),[['OL','3']]);
+  const items=tree.childNodes[0].childNodes;
+  assert.equal(items.length,4);
+  assert.deepEqual(items.map(node=>node.childNodes[0].textContent),['prepare','check','verify','done']);
+  assert.deepEqual(items.map(node=>tags(node,'PRE').map(pre=>pre.textContent)),[[],[],['fixture'],[]]);
+});
+
+test('nested ordered lists have independent continuation numbering across blank lines',()=>{
+  const tree=markdown(doc,['3. outer','','   9. child one','','   10. child two','','4. next'].join('\n'));
+  const lists=tags(tree,'OL');
+  assert.deepEqual(lists.map(list=>[list.getAttribute('start'),list.children.length]),[['3',2],['9',2]]);
+  assert.ok(lists[0].children[0].children.includes(lists[1]));
+  assert.equal(lists[0].children[1].textContent,'next');
+});
+
 test('a list-marker fence near the node budget falls back with its source intact',()=>{
   const before=Array((MAX_NODES-8)/2).fill('line');
   const source=['- ```text','  fixture','  ```'].join('\n');

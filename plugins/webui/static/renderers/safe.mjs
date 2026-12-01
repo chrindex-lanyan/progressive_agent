@@ -211,19 +211,20 @@ export function markdown(doc,value,{codeHighlight=true}={}) {
       const [,padding,marker,start,spacing,label]=item;
       const kind=marker.at(-1);
       const contentIndent=base+padding.length+marker.length+spacing.length;
-      // Honor an explicit ordered restart after a blank line without losing
-      // the current item for a following indented paragraph or fence.
-      const orderedRestart=afterBlank&&start!==undefined;
-      let list=!orderedRestart&&lists[depth]?.kind===kind?lists[depth].list:null;
+      const previous=lists[depth], number=start===undefined?undefined:Number(start);
+      // A blank line only restarts numbering if the marker differs from the next displayed number.
+      const orderedRestart=afterBlank&&number!==undefined&&number!==previous?.nextNumber;
+      let list=!orderedRestart&&previous?.kind===kind?previous.list:null;
+      const renderedNumber=list?previous.nextNumber:number;
       if(itemFence&&budget.count+(list?1:2)+3>formatLimit){appendRemainder(i);break;}
       if(!list) {
-        list=el(doc,start?'ol':'ul');
-        if(start)list.setAttribute('start',String(Number(start)));
+        list=el(doc,number===undefined?'ul':'ol');
+        if(number!==undefined)list.setAttribute('start',String(number));
         parent.append(list);budget.count++;
       }
       const li=el(doc,'li');list.append(li);budget.count++;
       lists.length=depth+1;
-      lists[depth]={kind,list,item:li,contentIndent};
+      lists[depth]={kind,list,item:li,contentIndent,nextNumber:renderedNumber===undefined?undefined:renderedNumber+1};
       if(itemFence)i=appendFence(li,i,itemFence,contentIndent);
       else {inline(doc,li,label,budget);i++;}
       continue;

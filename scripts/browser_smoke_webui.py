@@ -40,6 +40,7 @@ from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE,
                                             exercise_approval_dock, exercise_automatic_title, exercise_chrome_prune,
                                             exercise_goal, exercise_personal_plan, exercise_thinking,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
+from browser_smoke_team_activity import exercise_idle_team_stop
 from browser_smoke_team_blackboard import exercise_team_blackboard
 from browser_smoke_team_overview import exercise_initial_team_reads, exercise_team_overview
 from browser_smoke_team_queue import (
@@ -3375,87 +3376,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         if 'team.completion.list' in caps_now:
             base.require({'team.task.claim_next', 'team.member.stop'} <= set(caps_now),
                          'the idle-stop fixture requires manual claim and member stop')
-            ui.navigate_panel('#settings-team-completion-refresh')
-            base.require(ui.js('return window.smokeObservations.teamActivityHook===true'),
-                         'team.activity JSON observer is unavailable')
-            report['stage'] = 'check the idle member and its claim before stopping'
-            stop_scope = {**scope, 'member_id': member_id}
-            completion_scope = {**scope, 'limit': 50}
-            before_stop = api.rpc('team.get', scope)
-            before_member = next(m for m in before_stop['members'] if m['id'] == member_id)
-            activity_keys = ('active_dispatches', 'active_runs', 'recent_completions')
-            base.require(before_member['status'] == 'active'
-                         and any(m['member_id'] == member_id and m['state'] == 'idle' for m in before_stop['activity']['members'])
-                         and all(before_stop['activity'][k] == [] for k in activity_keys)
-                         and claimed_task in before_stop['tasks'] and edited_task in before_stop['tasks']
-                         and api.rpc('team.completion.list', completion_scope) == [],
-                         'the fixture member must have only a manual claim and no run or completion')
-            rpc_mark, event_mark = ui.js('const o=window.smokeObservations;return [o.rpc.length,o.teamActivity.length];')
-            report['stage'] = 'stop the idle Team member once in the isolated Core fixture'
-            stopped = api.rpc('team.member.stop', stop_scope)
-            base.require(stopped['id'] == member_id and stopped['team_id'] == before_member['team_id']
-                         and stopped['status'] == 'stopped' and stopped['revision'] == before_member['revision'] + 1,
-                         'idle stop did not stop the same member at the next revision')
-            released_task = dict(claimed_task, status='pending', owner_member_id=None, revision=claimed_task['revision'] + 1)
-            after_stop = ui.check('idle Team stop invalidates and reads back the scoped activity', """(() => {
-              const expected=""" + json.dumps({**stop_scope, 'member_revision': stopped['revision'],
-                                                   'released_id': released_task['id'], 'released_revision': released_task['revision'],
-                                                   'blocked_id': edited_task['id'], 'blocked_revision': edited_task['revision']}) + """;
-              const observations=window.smokeObservations;
-              const events=observations.teamActivity.slice(""" + str(event_mark) + """).filter(e=>
-                e.session_id===expected.session_id&&e.member_id===expected.member_id&&e.kind==='completion');
-              const event=events[0];
-              const calls=observations.rpc.slice(""" + str(rpc_mark) + """);
-              const get=calls.findLast(c=>c.method==='team.get'&&c.result), data=get?.result, activity=data?.activity;
-              const member=data?.members?.find(m=>m.id===expected.member_id);
-              const memberRow=[...document.querySelectorAll('#settings-team-members > .settings-team-member')].find(row=>
-                [...row.querySelectorAll('p.hint')].some(h=>h.textContent==='id：'+expected.member_id+' · revision：'+expected.member_revision));
-              const panel=document.querySelector('#settings-team-activity-details'), note=panel.querySelector('#settings-team-activity-event');
-              const tasks=[...document.querySelectorAll('#settings-team-tasks > [data-task-id]')];
-              const taskRead=(id,revision,status)=>{
-                const row=tasks.find(e=>e.dataset.taskId===id);
-                return row?.getClientRects().length>0 && row.querySelector('.settings-team-task-head > .badge')?.textContent===status
-                  && row.querySelector('p.hint')?.textContent==='id：'+id+' · revision：'+revision+' · owner：未指定';
-              };
-              return (events.length===1 && event.status==='stopped' && event.run_id===null && event.task_id===null && event.dispatch_id===null
-                && get?.http===200 && get.params.session_id===expected.session_id && data?.session_id===expected.session_id
-                && member?.status==='stopped' && member.revision===expected.member_revision && memberRow?.getClientRects().length>0
-                && memberRow.querySelector('.settings-team-member-activity')?.textContent==='活动：已停止'
-                && panel.open && !note.hidden && note.textContent.includes('kind=completion，status=stopped')
-                && note.textContent.includes('仅作失效通知') && note.textContent.includes('不把事件内容当业务真源')
-                && ['active_dispatches','active_runs','recent_completions'].every(k=>Array.isArray(activity?.[k])&&activity[k].length===0)
-                && taskRead(expected.released_id,expected.released_revision,'待处理')
-                && taskRead(expected.blocked_id,expected.blocked_revision,'阻塞')) ? data : false;
-            })()""")
-            durable_tasks = api.rpc('team.task.list', scope)
-            released = next((t for t in durable_tasks if t['id'] == claimed_task['id']), None)
-            base.require(released is not None and released == dict(released_task, updated_at=released['updated_at'])
-                         and [t for t in durable_tasks if t['id'] != claimed_task['id']]
-                         == [t for t in before_stop['tasks'] if t['id'] != claimed_task['id']]
-                         and after_stop['tasks'] == durable_tasks
-                         and stopped in after_stop['members'] and stopped in api.rpc('team.member.list', scope),
-                         'idle stop did not release just the manual claim or the read-back disagreed')
-            messages = api.rpc('team.message.list', {**scope, 'limit': 100})
-            release_messages = [m for m in messages if m['member_id'] == member_id and m['role'] == 'system'
-                                and claimed_task['id'] in m['content'] and 'returned to pending by member stop' in m['content']]
-            base.require(len(release_messages) == 1 and release_messages[0]['status'] == 'delivered',
-                         'idle stop did not persist its claim-return reason')
-            ui.click('#settings-team-completion-refresh')
-            ui.check('idle Team stop has no durable completion and the browser only reads', """(() => {
-              const session=""" + json.dumps(scope['session_id']) + """;
-              const calls=window.smokeObservations.rpc.slice(""" + str(rpc_mark) + """);
-              const reads=calls.filter(c=>c.method==='team.completion.list');
-              const call=reads[0];
-              return reads.length===1 && call.http===200 && call.params.limit===50
-                && Array.isArray(call.result) && call.result.length===0
-                && document.querySelector('#settings-team-completion-status').classList.contains('is-ok')
-                && document.querySelector('#settings-team-completion-list').textContent.includes('当前没有持久 completion')
-                && calls.filter(c=>c.method.startsWith('team.')).every(c=>c.params.session_id===session
-                  && ['team.get','team.message.list','team.completion.list'].includes(c.method));
-            })()""")
-            base.require(api.rpc('team.completion.list', completion_scope) == [], 'idle stop persisted a completion without a run')
-            with fixture.lock:
-                base.require(fixture.count == fixture.attempts == team_model_before, 'idle stop called the model provider')
+            released, durable_tasks, after_stop = exercise_idle_team_stop(
+                ui, report, api, scope, fixture, team_model_before, member_id, claimed_task, edited_task)
             layout_mark = ui.js('return window.smokeObservations.rpc.length;')
             ui.navigate_panel('#settings-team-completion-list')
             ui.js("document.querySelector('#settings-team-activity-details').scrollIntoView({block:'start'});return true;")

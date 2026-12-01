@@ -96,7 +96,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-journeys"></a>
 
-**浏览器烟测按旅程拆分（进行中）**：[Search Allow](../scripts/browser_smoke_search_allow.py) 已单独拆出。[Provider 续接设置](../scripts/browser_smoke_provider_continuation.py#L9-L58) 现独立承载 Responses 动态工具、思考挡位更新、未加密推理回放、能力矩阵和 Anthropic Thinking 五个既有模式；主脚本从 9,869 行降至 9,569 行，默认旅程仍[复用动态工具检查](../scripts/browser_smoke_catalog_settings.py#L227)。[默认目录设置](#browser-smoke-catalog-settings)、[历史／用量](#browser-smoke-history-usage)、[Harness 设置](#browser-smoke-harness-settings-journey)、[Team 只读概览](#browser-smoke-team-overview-journey)、[Team 初次入队与阻塞编辑](#browser-smoke-team-queue-admission-journey)、[Team 认领与忙拒绝](#browser-smoke-team-queue-claim-journey)、[Team 正向重新入队](#browser-smoke-team-redispatch-journey)、[Team 禁止状态回退](#browser-smoke-team-status-guard-journey)、[Team 438px 只读队列](#browser-smoke-team-narrow-journey)、[个人计划只读旅程](#browser-smoke-personal-plan-journey)及[Team 共享黑板](#browser-smoke-team-blackboard-journey)也已拆出，其余默认旅程仍待处理；不改产品、模式优先级、隔离夹具或 [WebUI 烟测约束](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
+**浏览器烟测按旅程拆分（进行中）**：[Search Allow](../scripts/browser_smoke_search_allow.py) 已单独拆出。[Provider 续接设置](../scripts/browser_smoke_provider_continuation.py#L9-L58) 现独立承载 Responses 动态工具、思考挡位更新、未加密推理回放、能力矩阵和 Anthropic Thinking 五个既有模式；主脚本从 9,869 行降至 9,569 行，默认旅程仍[复用动态工具检查](../scripts/browser_smoke_catalog_settings.py#L227)。[默认目录设置](#browser-smoke-catalog-settings)、[历史／用量](#browser-smoke-history-usage)、[Harness 设置](#browser-smoke-harness-settings-journey)、[Team 只读概览](#browser-smoke-team-overview-journey)、[Team 初次入队与阻塞编辑](#browser-smoke-team-queue-admission-journey)、[Team 认领与忙拒绝](#browser-smoke-team-queue-claim-journey)、[Team 正向重新入队](#browser-smoke-team-redispatch-journey)、[Team 禁止状态回退](#browser-smoke-team-status-guard-journey)、[Team 438px 只读队列](#browser-smoke-team-narrow-journey)、[个人计划只读旅程](#browser-smoke-personal-plan-journey)、[Team 共享黑板](#browser-smoke-team-blackboard-journey)及[Team 空闲停止](#browser-smoke-team-idle-stop-journey)也已拆出，其余默认旅程仍待处理；不改产品、模式优先级、隔离夹具或 [WebUI 烟测约束](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
 - 同一套 Core/WebUI 二进制在隔离回环夹具上运行真实 Firefox，拆分前后五个模式均通过：105 项检查的名称与顺序、14 张截图的名称与尺寸、39 条设置与会话思考挡位 RPC 的顺序及归一化参数和回执一致。无模型请求或 Provider 探测；脚本请求的窄窗宽度为 438，实际窄屏截图宽 500 px，不把它视为 438 或 360 CSS px 的验证。
 
 <a id="browser-smoke-catalog-settings"></a>
@@ -142,21 +142,27 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-team-narrow-journey"></a>
 
-**默认 Team 438px 只读队列（已拆出）**：[队列模块](../scripts/browser_smoke_team_queue.py#L141-L172)原样承载阻塞任务读回、实际 CSS 宽度和边界断言、保留滚动的截图与桌面恢复，主入口净减 27 行。[共享校准](../scripts/browser_smoke_webui.py#L3361-L3372)及其余调用原样保留；两条[既有源码断言](../scripts/test_browser_smoke.py#L340-L361)跟随代码。个人计划、后续 Team 窄屏和深测不变。
+**默认 Team 438px 只读队列（已拆出）**：[队列模块](../scripts/browser_smoke_team_queue.py#L141-L172)原样承载阻塞任务读回、实际 CSS 宽度和边界断言、保留滚动的截图与桌面恢复，主入口净减 27 行。[共享校准](../scripts/browser_smoke_webui.py#L3362-L3373)及其余调用原样保留；两条[既有源码断言](../scripts/test_browser_smoke.py#L340-L361)跟随代码。个人计划、后续 Team 窄屏和深测不变。
 
 - 同一套 Core/WebUI 前后各通过 519 项（本段 2 项）；归一化临时 ID 后，检查名称和顺序以及 99 张截图的名称、顺序和尺寸一致。实际 CSS 视口为 438×611，页面、抽屉、卡片的可视宽分别为 438、429、396 px，且各自等于滚动宽；阻塞卡片完整可见，无横向溢出。438×611 截图保留滚动，随后恢复桌面实际视口 1440×914 和原缩放。同会话唯一一次认证 `team.task.list` 与原生刷新读到同一完整队列；页面只发 `team.get` 和 `team.message.list`，无写入、无活动，本段模型请求、尝试和探测计数不变。全程 16 次合成尝试（含一次预期 503）、2 次探测，无页面或清理错误。52 项脚本单测通过；未验收旧 Core 或深测。
 
 <a id="browser-smoke-personal-plan-journey"></a>
 
-**默认个人计划只读旅程（已拆出）**：[会话控制模块](../scripts/browser_smoke_session_controls.py#L779-L808)原样承载任务页与页首条的同会话快照检查、只读提醒元数据、未公告能力分支，以及两张既有截图和窗口恢复；主入口净减 28 行。[调用](../scripts/browser_smoke_webui.py#L3371-L3374)仍在 Team 窄屏之后、共享黑板之前，并传入同一能力快照。[源码合同](../scripts/test_browser_smoke_webui.py#L48-L63)保留个人计划和活动各自的原生标签入口，也继续禁止旧控件。未改产品、协议或布局阈值。
+**默认个人计划只读旅程（已拆出）**：[会话控制模块](../scripts/browser_smoke_session_controls.py#L779-L808)原样承载任务页与页首条的同会话快照检查、只读提醒元数据、未公告能力分支，以及两张既有截图和窗口恢复；主入口净减 28 行。[调用](../scripts/browser_smoke_webui.py#L3372-L3375)仍在 Team 窄屏之后、共享黑板之前，并传入同一能力快照。[源码合同](../scripts/test_browser_smoke_webui.py#L48-L63)保留个人计划和活动各自的原生标签入口，也继续禁止旧控件。未改产品、协议或布局阈值。
 
 - 同一套 Core/WebUI 的隔离 Firefox 前后各通过 519 项（本段 4 项）；归一化临时 ID 后，检查名称和顺序、99 张截图的名称、顺序和尺寸一致。当前会话已有的 `session.plan.get` 回执为修订 0、0 项、提醒周期 600 秒；任务页显示空态，页首条隐藏，原生展开可见只读提醒。进入、展开、截图均未新增 RPC 或合成模型／探测请求。实际视口及图片为桌面 1440×914、窄屏 500×814（请求 438px，不等于实测）；页面、抽屉、面板均无横向溢出，随后恢复桌面。全程 16 次合成尝试（一次预期 503）、2 次探测，无页面或清理错误。52 项脚本单测及 12 项既有计划视图单测通过；能力缺失分支另做等价步骤对照，未运行旧 Core 或深测。
 
 <a id="browser-smoke-team-blackboard-journey"></a>
 
-**默认 Team 共享黑板（已拆出）**：[独立片段](../scripts/browser_smoke_team_blackboard.py#L8-L85)原样承载隔离夹具的持锁写入、原生只读刷新／历史查询、前后对账和释放锁，主入口净减 75 行。[调用点](../scripts/browser_smoke_webui.py#L3373-L3375)仍在个人计划之后、空闲成员停止之前。保留未公告历史能力时的原分支；不改变产品、协议或 [DEF-RT-15／DEF-RT-18 的既有状态](defects.md#23-runtimeprovider-协议上下文压缩与团队def-rt)。早期的只读修复与能力缺失实测见[原验收](#browser-smoke-team-blackboard-read)。
+**默认 Team 共享黑板（已拆出）**：[独立片段](../scripts/browser_smoke_team_blackboard.py#L8-L85)原样承载隔离夹具的持锁写入、原生只读刷新／历史查询、前后对账和释放锁，主入口净减 75 行。[调用点](../scripts/browser_smoke_webui.py#L3374-L3376)仍在个人计划之后、空闲成员停止之前。保留未公告历史能力时的原分支；不改变产品、协议或 [DEF-RT-15／DEF-RT-18 的既有状态](defects.md#23-runtimeprovider-协议上下文压缩与团队def-rt)。早期的只读修复与能力缺失实测见[原验收](#browser-smoke-team-blackboard-read)。
 
 - 同一套 Core/WebUI 的隔离 Firefox 前后各通过 519 项（黑板 3 项）；归一化临时 ID 后，检查顺序、99 张截图的名称、顺序和尺寸一致。浏览器只发同会话的 `team.get`、`team.message.list` 和一次按 key 的 `team.board.history`，同一条目的修订 1 正文和修订 2 相对链接与认证回执一致；无写入、无链接目标请求。查询前后锁、条目、队列和活动不变；隔离客户端释放后，下一次既有读回确认为零锁且条目、队列和活动未变（锁数 1→1→0）。本段无模型／探测增量，全程 16 次合成尝试（一次预期 503）、2 次探测，无页面或清理错误。52 项脚本单测通过；有无历史能力的脚本分支用替身对照，未运行旧 Core 或深测。
+
+<a id="browser-smoke-team-idle-stop-journey"></a>
+
+**默认 Team 空闲停止（已拆出）**：[活动模块](../scripts/browser_smoke_team_activity.py#L8-L91)原样承载空闲成员停止、仅认领任务的归还、失效后的自动读回和空完成历史，主入口净减 78 行。[原能力门](../scripts/browser_smoke_webui.py#L3376-L3380)保持完成查询、认领和停止要求；原样交回已归还任务、持久队列、浏览器活动快照供[既有 438px 检查](#browser-smoke-team-narrow-activity)使用。保留[原验收](#browser-smoke-team-idle-stop)的产品语义，不触及[延后的成员暂停／更新／删除](defects.md#23-runtimeprovider-协议上下文压缩与团队def-rt)。
+
+- 同一套 Core/WebUI 的隔离 Firefox 前后各通过 519 项（本段 2 项）；归一化临时 ID 后，检查名称与顺序、99 张截图的名称／顺序／尺寸一致。隔离客户端只停止一次同会话空闲成员，成员修订加一；同一手动任务修订 1→2，从进行中归还为无主待处理，其他行（含阻塞 auto）完全不变，恰一条已交付的归还系统消息。浏览器收到同成员的 `completion/stopped` 失效通知，不含 run／task／dispatch ID，随后自动读取；显式历史和认证前后读回均为空，没有持久 completion 或浏览器写入。下游桌面 1440×914、窄屏 438×611 的原检查和截图保持不变。本段无模型／探测增量；全程 16 次合成尝试（一次预期 503）、2 次探测，无页面或清理错误。52 项脚本单测通过，未实跑旧 Core 或深测。
 
 <a id="browser-smoke-model-binding"></a>
 
@@ -344,13 +350,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-team-idle-stop"></a>
 
-**Team 空闲成员停止后的只读观察烟测（已修复）**：[默认步骤](../scripts/browser_smoke_webui.py#L3375-L3458)用认证隔离夹具只停止一次当前会话内无活动 run／dispatch 的成员。[Core 既有规则](../src/storage/team.rs#L1749-L1849)归还该成员的仅认领任务：同 ID 从 `in_progress` 变为 `pending`，负责人清空、修订加一，并写归还原因；已阻塞 auto 和其他任务不变。验证浏览器自动读取而非打开旧停止确认；`completion/stopped` 广播只是[失效通知](../plugins/webui/static/views/team.mjs#L691-L710)，不等于新增持久 completion。不改 Core、产品或公开协议。
+**Team 空闲成员停止后的只读观察烟测（已修复）**：[默认步骤](../scripts/browser_smoke_team_activity.py#L8-L91)用认证隔离夹具只停止一次当前会话内无活动 run／dispatch 的成员。[Core 既有规则](../src/storage/team.rs#L1749-L1849)归还该成员的仅认领任务：同 ID 从 `in_progress` 变为 `pending`，负责人清空、修订加一，并写归还原因；已阻塞 auto 和其他任务不变。验证浏览器自动读取而非打开旧停止确认；`completion/stopped` 广播只是[失效通知](../plugins/webui/static/views/team.mjs#L691-L710)，不等于新增持久 completion。不改 Core、产品或公开协议。
 - 聚焦回环 Firefox 通过 7 项。一次真实停止使成员从 `active` 变 `stopped`，手动任务修订 1→2，独立读回恰一条归还系统消息、阻塞 auto／同会话另一认领行及其他会话不变。收到一个无 run／task／dispatch ID 的同会话通知，自动刷新后页面反映停止与归还状态；原生点击读取完成历史仍为空。浏览器只发 `team.get`／`team.message.list`／`team.completion.list`，零新增模型尝试、探测或页面错误。六个受控反例均拒绝，含错会话、带 run 的通知、旧修订／负责人、伪造完成行和浏览器停止调用。52 项 Python 测试和[仅认领归还](../tests/unit/storage/tests.rs#L5849-L5917)／[停止通知](../tests/unit/core/team_observation.rs#L142-L180)两项既有 Rust 回归通过。
 - 当时原样默认回环 Firefox 通过 268 项并越过空闲停止，随后在[窄屏活动与派发标签烟测](#browser-smoke-team-narrow-activity)读取已移除的分配表单时失败；旧截图实际是 500×814。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
 
 <a id="browser-smoke-team-narrow-activity"></a>
 
-**438px Team 活动、完成空态与派发标签烟测（已修复）**：[默认步骤](../scripts/browser_smoke_webui.py#L4109-L4163)复用[阻塞卡片的视口校准](../scripts/browser_smoke_webui.py#L3879-L3887)，校验真实 438px CSS 视口。分别滚动到[现行只读活动面板](../plugins/webui/static/index.html#L95-L107)、同会话任务的 `assignment manual`／`assignment auto` 标签与完成空态，逐个验证可读且无横向溢出；任务按持久 ID 与 `team.get` 对账，空态须与成功返回空列表的 `team.completion.list` 一致。不恢复旧分配表单，不改产品或协议。
+**438px Team 活动、完成空态与派发标签烟测（已修复）**：[默认步骤](../scripts/browser_smoke_webui.py#L3381-L3435)复用[阻塞卡片的视口校准](../scripts/browser_smoke_webui.py#L3362-L3370)，校验真实 438px CSS 视口。分别滚动到[现行只读活动面板](../plugins/webui/static/index.html#L95-L107)、同会话任务的 `assignment manual`／`assignment auto` 标签与完成空态，逐个验证可读且无横向溢出；任务按持久 ID 与 `team.get` 对账，空态须与成功返回空列表的 `team.completion.list` 一致。不恢复旧分配表单，不改产品或协议。
 - 聚焦回环 Firefox 通过 6 项：页面／抽屉／两个区块的可视与滚动宽度为 438／438、429／429、397／397，保留完成区滚动位置的截图为 438×611，随后恢复桌面视口。7 个反例均拒绝，含宽屏、关闭活动区、不可见空态／标签、错误标签、横向溢出及错会话。布局检查期间浏览器无 Team RPC，队列、活动、领导会话输入及其他会话不变，无模型尝试、探测或页面错误。52 项 Python 烟测测试通过。
 - 当时原样默认回环 Firefox 通过 269 项，阻塞卡片和活动区截图均为 438×611；下一处[自动派发专用成员准备](#browser-smoke-team-auto-member)等待已移除的 `#settings-team-member-name`，尚未创建该成员或启动 auto 派发。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
 

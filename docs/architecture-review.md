@@ -155,7 +155,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-runtime-unlock"></a>
 
-**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_webui.py#L3541-L3556)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_webui.py#L3697-L3730)与[恢复](../scripts/browser_smoke_webui.py#L7483-L7493)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
+**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_webui.py#L3541-L3556)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_webui.py#L3697-L3730)与[恢复](../scripts/browser_smoke_webui.py#L7504-L7514)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
 - 原样默认回环 Firefox 通过 239 项，包括 `document` 场景选择、带 `expected_revision=0` 且无凭据的唯一 Harness 保存、保存回执修订 `1`、表单一致和窄屏检查。随后停在[提示词注入说明旧断言](#browser-smoke-prompt-injection)，未到晚段恢复。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
 - 聚焦回环 Firefox 复用同一默认读取、保存、恢复语句，通过 15 项。显式重新读取确认保存修订 `1` 的运行参数、场景、阈值和预算；切页后重新锁定，解锁后以 `expected_revision=1` 恢复，再读取确认修订 `0`、`source=config`、无覆盖及初始值。共一次保存、一次恢复，零模型请求、探测或页面错误。完整默认及目录拆分前后对照仍未验收。
 
@@ -169,7 +169,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 **会话 Team 能力与队列烟测（已修复）**：[断言](../scripts/browser_smoke_webui.py#L3773-L3806)原生展开「使用说明」，保留 `team.get` 和 `system.info` 的能力一致性、队列抢单及个人计划分离检查。分别验证 `await` 和通用唤醒不可用，完成通知只覆盖自动派发的终态，不保证激活或执行。保留可读的任务列表和黑板，检查面板未暴露旧保存／认领按钮；不改[任务 RPC 与队列合同](implementation/m1-contract.md#team-current)、产品或后续业务步骤。
 - 隔离回环 Firefox 实测能力相符，旧断言既匹配已失效的合并文案，又要求现行只读面板没有的写控件。修后 24 个受控对照符合预期，包括两侧单边公告、错误执行保证、关闭或隐藏、个人计划混入、缺任务列表/黑板、旧写按钮重现。观察副本与 DOM 均还原；打开 Team 只见 `team.get` 和 `team.message.list`，展开说明不增 RPC，无模型请求、探测或页面错误。
-- 原样默认回环 Firefox 通过 243 项，进入活动区后因[旧 assignment 编辑控件断言](../scripts/browser_smoke_webui.py#L3807-L3816)读取空节点而停止；仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。晚段恢复、完整默认及目录拆分对照未验收。原有[Core 队列集成测试](../tests/team_invoke.rs#L576-L614)验证保存、领取、忙成员拒绝及不可抢已领任务；未改 RPC 覆盖。
+- 当时原样默认回环 Firefox 通过 243 项，进入活动区后因旧 assignment 编辑控件断言读取空节点而停止；见下方[活动区与派发标签烟测](#browser-smoke-team-activity)。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。原有[Core 队列集成测试](../tests/team_invoke.rs#L576-L614)验证保存、领取、忙成员拒绝及不可抢已领任务；未改 RPC 覆盖。
+
+<a id="browser-smoke-team-activity"></a>
+
+**Team 活动区与派发标签烟测（已修复）**：[断言](../scripts/browser_smoke_webui.py#L3807-L3837)仅在 `system.info` 公告 `team.completion.list` 时原生展开活动区，核对[快照来源、完成记录显式入口和派发说明](../plugins/webui/static/views/team.mjs#L409-L425)：`auto_dispatch` 对应最新成功 `team.get`，是否执行由 Core coordinator 决定，展开不读取完成列表。以[现有任务行](../plugins/webui/static/views/team.mjs#L503-L529)和回执逐 ID 比对，只显示 `manual`／`auto` 或未知值提示；无字段不造标签，空列表不造任务，不恢复编辑器或改变任何产品／RPC 行为。
+- 聚焦回环 Firefox 通过 10 项，新会话显示活动快照和真实空任务列表，展开前后均只有 `team.get`、`team.message.list`。单独由回环夹具预置一条 `manual` 待办后读回正确标签；23 个受控判定涵盖关闭／隐藏、误导性派发说明、自动读、缺失／错误标签和旧编辑器，观察副本与 DOM 均还原。最后原生点击[显式读取](../scripts/browser_smoke_webui.py#L3846-L3859)，仅对当前会话发一次 `limit=50` 请求，返回 `[]` 并展示如实空态；无浏览器 Team 写入、模型请求或页面错误。
+- 原样默认回环 Firefox 通过 244 项，已越过活动区断言；下一处是[旧成员创建表单步骤](../scripts/browser_smoke_webui.py#L3838-L3845)，等待 `#settings-team-member-name` 超时。现行[成员区](../plugins/webui/static/index.html#L87-L91)只有负责人及成员列表。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误；晚段恢复、完整默认及目录拆分前后对照仍未验收。
 
 - **预期收益**：净减 **~15,000–25,000 LOC** 生产代码（含测试脚本约 **~40,000+ LOC**），RPC 降至 ~120 以内。
 

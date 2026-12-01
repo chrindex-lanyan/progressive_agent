@@ -3805,14 +3805,35 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             && !panel.querySelector('#settings-team-task-save,#settings-team-claim-next');
         })()""")
         if 'team.completion.list' in caps_now:
-            ui.js("document.querySelector('#settings-team-activity-details').open=true;return true;")
-            ui.check('v10 activity and assignment UI are visible without changing base team capabilities', """(() => {
+            ui.navigate_panel('#settings-team-activity-note')
+            ui.check('v10 activity and assignment labels are read-only', """(() => {
+              const rpc=window.smokeObservations.rpc;
+              const snapshot=rpc.findLast(c=>c.method==='team.get'&&c.result)?.result;
               const details=document.querySelector('#settings-team-activity-details');
-              const assignment=document.querySelector('#settings-team-task-assignment-field');
-              return details.hidden===false && assignment.hidden===false
-                && document.querySelector('#settings-team-task-assignment-mode').value===''
-                && document.querySelector('#settings-team-activity-note').textContent.includes('auto_dispatch=')
-                && !window.smokeObservations.rpc.some(x=>x.method==='team.completion.list');
+              const note=details?.querySelector('#settings-team-activity-note');
+              const read=details?.querySelector('#settings-team-completion-refresh');
+              const list=document.querySelector('#settings-team-tasks');
+              const tasks=snapshot?.tasks;
+              if (!details?.open || details.hidden || !note?.getClientRects().length
+                  || !read?.getClientRects().length || read.hidden || read.disabled
+                  || !list || !Array.isArray(tasks)) return false;
+              const rows=[...list.querySelectorAll(':scope > [data-task-id]')];
+              const assignmentsMatch=rows.length===tasks.length && tasks.every(task=>{
+                const row=rows.find(r=>r.dataset.taskId===task.id);
+                if (!row) return false;
+                const badge=row.querySelector('.settings-team-task-assignment');
+                if (!Object.hasOwn(task,'assignment_mode')) return !badge;
+                return ['manual','auto'].includes(task.assignment_mode)
+                  ? badge?.textContent==='assignment '+task.assignment_mode
+                  : badge?.textContent==='assignment_mode 不可识别';
+              });
+              const auto=snapshot.capabilities?.auto_dispatch===true;
+              return assignmentsMatch
+                && (tasks.length>0 || (!!list.querySelector(':scope > .empty') && !list.querySelector('.settings-team-task-assignment')))
+                && !document.querySelector('#settings-team-task-assignment-field,#settings-team-task-assignment-mode')
+                && ['只读','team.get.activity','team.completion.list','auto_dispatch='+auto+'；',
+                    auto?'由 Core coordinator 决定':'不会立即自动执行'].every(fact=>note.textContent.includes(fact))
+                && !rpc.some(c=>c.method==='team.completion.list');
             })()""")
         ui.js("document.querySelector('#settings-team-members-details').open=true;return true;")
         ui.type('#settings-team-member-name', 'Smoke member')

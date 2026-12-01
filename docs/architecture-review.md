@@ -96,13 +96,18 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-journeys"></a>
 
-**浏览器烟测按旅程拆分（进行中）**：[Search Allow](../scripts/browser_smoke_search_allow.py) 已单独拆出。[Provider 续接设置](../scripts/browser_smoke_provider_continuation.py#L9-L58) 现独立承载 Responses 动态工具、思考挡位更新、未加密推理回放、能力矩阵和 Anthropic Thinking 五个既有模式；主脚本从 9,869 行降至 9,569 行，默认旅程仍[复用动态工具检查](../scripts/browser_smoke_catalog_settings.py#L227)。[默认目录设置](#browser-smoke-catalog-settings)也已拆出，其他默认旅程仍待处理；不改产品、模式优先级、隔离夹具或 [WebUI 烟测约束](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
+**浏览器烟测按旅程拆分（进行中）**：[Search Allow](../scripts/browser_smoke_search_allow.py) 已单独拆出。[Provider 续接设置](../scripts/browser_smoke_provider_continuation.py#L9-L58) 现独立承载 Responses 动态工具、思考挡位更新、未加密推理回放、能力矩阵和 Anthropic Thinking 五个既有模式；主脚本从 9,869 行降至 9,569 行，默认旅程仍[复用动态工具检查](../scripts/browser_smoke_catalog_settings.py#L227)。[默认目录设置](#browser-smoke-catalog-settings)与[历史／用量](#browser-smoke-history-usage)也已拆出，其余默认旅程仍待处理；不改产品、模式优先级、隔离夹具或 [WebUI 烟测约束](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
 - 同一套 Core/WebUI 二进制在隔离回环夹具上运行真实 Firefox，拆分前后五个模式均通过：105 项检查的名称与顺序、14 张截图的名称与尺寸、39 条设置与会话思考挡位 RPC 的顺序及归一化参数和回执一致。无模型请求或 Provider 探测；脚本请求的窄窗宽度为 438，实际窄屏截图宽 500 px，不把它视为 438 或 360 CSS px 的验证。
 
 <a id="browser-smoke-catalog-settings"></a>
 
-**默认目录设置旅程（已拆出）**：[调用点](../scripts/browser_smoke_webui.py#L3181-L3197)仍在历史／用量检查之前，保留 `provider.settings.get/save/reset` 入口能力门。[目录旅程](../scripts/browser_smoke_catalog_settings.py#L9-L282)保留草稿、丢弃、保存后重读及重置，并在[复用动态工具旅程之后](../scripts/browser_smoke_catalog_settings.py#L227-L261)读取同一时点的能力快照；保留 Ingress 独立能力门和只读核验，并把该快照交回后续检查。不改产品、协议、默认顺序或夹具。
+**默认目录设置旅程（已拆出）**：[调用点](../scripts/browser_smoke_webui.py#L3182-L3194)仍在历史／用量检查之前，保留 `provider.settings.get/save/reset` 入口能力门。[目录旅程](../scripts/browser_smoke_catalog_settings.py#L9-L282)保留草稿、丢弃、保存后重读及重置，并在[复用动态工具旅程之后](../scripts/browser_smoke_catalog_settings.py#L227-L261)读取同一时点的能力快照；保留 Ingress 独立能力门和只读核验，并把该快照交回后续检查。不改产品、协议、默认顺序或夹具。
 - 无可选开关的隔离回环 Firefox，使用同一 Core/WebUI 二进制，拆分前后均完整通过 519 项（含目录 45 项），检查名称和顺序一致。只读留存的 14 条目录 RPC（Provider 七次读取、三次保存和两次重置；Ingress 两次读取、零写入）的顺序、归一化参数和回执一致。99 张截图的顺序、名称和尺寸一致；设置窄窗截图实测 500×814，不把请求的 420 px 当作实测宽度。目录结束处累计仍为五次合成模型 POST、一次探测 GET，目录操作没有新增；完整默认仍为 16 次合成尝试（含恰一次预期 503）、两次探测，零额外拒绝、流、页面或清理错误。52 项聚焦单测通过；深测和旧 Core 兼容性未在本切片验证。
+
+<a id="browser-smoke-history-usage"></a>
+
+**默认历史与用量旅程（已拆出）**：[新模块](../scripts/browser_smoke_usage.py#L6-L88)原样承载历史事件读取入口、只读用量和输入 `/compact` 的检查，主入口净减 80 行。[调用](../scripts/browser_smoke_webui.py#L3192-L3196)仍在目录设置之后、Harness／Team 之前，复用相同夹具和计数回调；未公告用量的跳过、可选历史入口及产品行为均不变。
+- 同一 Core/WebUI 二进制的默认隔离 Firefox 拆分前后均通过 519 项（本段 9 项）；归一化每次运行的临时会话／授权 ID 后，检查名称与顺序一致，99 张截图的顺序、名称及尺寸一致。只读观测同一会话的用量回执（2 次模型响应、其中 2 次缺用量）与界面相符，恰一次 `session.command` 返回 `queued=true`、`control_only=true`，不发 `session.submit`。本段前后累计均为 5 次合成 POST、1 次探测；完整默认仍为 16 次合成尝试（一次预期 503）、2 次探测，零页面或清理错误。52 项脚本单测通过，未验收深测或旧 Core。
 
 <a id="browser-smoke-model-binding"></a>
 
@@ -176,13 +181,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-read-only-usage"></a>
 
-**用量面板只读烟测（已修复）**：[只读断言](../scripts/browser_smoke_webui.py#L3198-L3212)只允许指向本面板估算 `note` 的现有 `type=button` 说明控件，仍拒绝表单和其它控件；保留主体/空态、警告 `status` 与模型/探测计数。不改产品或默认步骤顺序。
+**用量面板只读烟测（已修复）**：[只读断言](../scripts/browser_smoke_usage.py#L12-L26)只允许指向本面板估算 `note` 的现有 `type=button` 说明控件，仍拒绝表单和其它控件；保留主体/空态、警告 `status` 与模型/探测计数。不改产品或默认步骤顺序。
 - 未加诊断的回环 Firefox 越过只读门禁，并通过用量压缩投影和键入 `/compact` 仅排队控制指令的检查；夹具仍为五次合成模型请求、一次探测，无拒绝或流错误。聚焦实测原生点击展开、Escape 仅关闭说明，观察到新增 RPC 为零；额外按钮、输入、空表单、提交按钮类型、错误关联目标五个反例均被拒绝，缺用量空态仍通过。
 - 当时完整默认入口随后停在[用量计数旧断言](#browser-smoke-usage-counts)。
 
 <a id="browser-smoke-usage-counts"></a>
 
-**用量响应计数烟测（已修复）**：[计数断言](../scripts/browser_smoke_webui.py#L3240-L3262)以选中会话最新成功的 `session.state` 为准，逐项比较 `requests`、`missing_usage` 与当前标签和数值，保留[万级缩写与括号内精确值](../plugins/webui/tests/frontend/usage.test.mjs#L453-L461)。该会话未返回用量且面板主体隐藏时仍明确跳过；不会用其他会话或该会话的旧回执补值，不改产品和已验证的只读路径。
+**用量响应计数烟测（已修复）**：[计数断言](../scripts/browser_smoke_usage.py#L54-L76)以选中会话最新成功的 `session.state` 为准，逐项比较 `requests`、`missing_usage` 与当前标签和数值，保留[万级缩写与括号内精确值](../plugins/webui/tests/frontend/usage.test.mjs#L453-L461)。该会话未返回用量且面板主体隐藏时仍明确跳过；不会用其他会话或该会话的旧回执补值，不改产品和已验证的只读路径。
 - 聚焦回环 Firefox 读到真正的 Core 回执 `2 / 2`，页面为「模型响应：2」和「缺少可用用量数据 的响应：2」；旧正则误拒后者的空格。十二个临时诊断符合预期，包括任一计数或标签错误、仅有其他会话回执、被较新的回执替换、缺失数据时跳过，以及万元级缩写和精确值分别出错。诊断没有发出额外 RPC，数据和 DOM 在同一检查内还原。
 - 未加诊断的默认回环 Firefox 通过计数、指标可读、零页面/RPC 错误和累计用量，共通过 218 项；`/compact` 仍只排队，不增加请求。夹具总计五次合成模型请求、一次探测，无拒绝或流错误。当时随后停在 [Harness 设置页签旧断言](#browser-smoke-harness-tabs)；工作台最大输出及来源是另一项，不在此改动。
 

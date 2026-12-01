@@ -96,8 +96,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-journeys"></a>
 
-**浏览器烟测按旅程拆分（进行中）**：[Search Allow](../scripts/browser_smoke_search_allow.py) 已单独拆出。[Provider 续接设置](../scripts/browser_smoke_provider_continuation.py#L9-L58) 现独立承载 Responses 动态工具、思考挡位更新、未加密推理回放、能力矩阵和 Anthropic Thinking 五个既有模式；主脚本从 9,869 行降至 9,569 行，默认旅程仍[复用动态工具检查](../scripts/browser_smoke_webui.py#L3335)。其余默认旅程拆分仍待处理；不改产品、模式优先级、隔离夹具或 [WebUI 烟测约束](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
+**浏览器烟测按旅程拆分（进行中）**：[Search Allow](../scripts/browser_smoke_search_allow.py) 已单独拆出。[Provider 续接设置](../scripts/browser_smoke_provider_continuation.py#L9-L58) 现独立承载 Responses 动态工具、思考挡位更新、未加密推理回放、能力矩阵和 Anthropic Thinking 五个既有模式；主脚本从 9,869 行降至 9,569 行，默认旅程仍[复用动态工具检查](../scripts/browser_smoke_webui.py#L3346)。其余默认旅程拆分仍待处理；不改产品、模式优先级、隔离夹具或 [WebUI 烟测约束](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
 - 同一套 Core/WebUI 二进制在隔离回环夹具上运行真实 Firefox，拆分前后五个模式均通过：105 项检查的名称与顺序、14 张截图的名称与尺寸、39 条设置与会话思考挡位 RPC 的顺序及归一化参数和回执一致。无模型请求或 Provider 探测；脚本请求的窄窗宽度为 438，实际窄屏截图宽 500 px，不把它视为 438 或 360 CSS px 的验证。
+
+<a id="browser-smoke-model-binding"></a>
+
+**模型绑定烟测（已对齐）**：[默认 WebUI](../scripts/browser_smoke_webui.py#L2829-L2835)和[工作台](../scripts/browser_smoke_workbench.py#L456-L460)改按[现有显示契约](../plugins/webui/tests/frontend/model-binding.test.mjs#L43-L80)验证可见模型名与 `title` 中的服务商、请求模型和内部 ID，不再要求可见文案为 `provider / model`。保留选择器、就绪、[保存后持久化及合成请求核验](../scripts/browser_smoke_workbench.py#L483-L506)；不改产品显示。
+- 回环 Firefox 证实原脚本两入口均停在旧绑定断言；修后默认入口通过绑定与就绪、工作台通过默认模型绑定。单次聚焦诊断仅隔离原有用量断言，实测工作台默认与备用模型、保存后内部 ID 和两次合成请求的模型名均正确。完整默认烟测仍停在提示词输入不可交互，完整工作台烟测仍停在用量数值展示断言；未移除这两道门禁，也未验收尚未到达的默认目录设置段。
 
 - **预期收益**：净减 **~15,000–25,000 LOC** 生产代码（含测试脚本约 **~40,000+ LOC**），RPC 降至 ~120 以内。
 

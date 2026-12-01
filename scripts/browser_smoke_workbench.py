@@ -30,7 +30,7 @@ from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_ope
 from uuid import UUID, uuid4
 
 import browser_smoke as base
-from browser_smoke_webui import Browser, observe
+from browser_smoke_webui import Browser, model_binding_matches, observe
 
 
 class Model(BaseHTTPRequestHandler):
@@ -454,8 +454,10 @@ def exercise_local_overlay(driver, api, endpoint, token, parent, project, siblin
                  and budget['context_window_source'] == 'declared'
                  and budget['max_output_tokens'] == 256000 and budget['max_output_source'] == 'declared',
                  'with no redundant Core setting, live limits and provenance must come from the selected model')
+    provider_diagnostic = f'服务商：Saved overlay provider（{LOCAL_PROVIDER}）'
     condition(ui, 'default workspace binds its on-disk default model',
-              "document.querySelector('#model-binding').textContent === " + json.dumps(LOCAL_PROVIDER + ' / ' + LOCAL_PRIMARY))
+              model_binding_matches('Saved primary',
+                                    f'{provider_diagnostic} · 请求模型：overlay-primary-wire · 模型 ID：{LOCAL_PRIMARY}'))
     ui.panel('#usage-panel')
     condition(ui, 'usage translates effective limits and provenance without exposing wire enums',
               "document.querySelector('#usage-source').textContent.includes('预算来源：跟随模型') && "
@@ -489,7 +491,8 @@ def exercise_local_overlay(driver, api, endpoint, token, parent, project, siblin
     ui.select('#model-select', LOCAL_ALTERNATE)
     ui.click('#model-save-btn')
     condition(ui, 'sibling session visibly binds the selected overlay model',
-              "document.querySelector('#model-binding').textContent === " + json.dumps(LOCAL_PROVIDER + ' / ' + LOCAL_ALTERNATE))
+              model_binding_matches('Saved alternate',
+                                    f'{provider_diagnostic} · 请求模型：overlay-alternate-wire · 模型 ID：{LOCAL_ALTERNATE}'))
     state = api.rpc('session.state', {'session_id': sid}, sid_workspace)
     selection = state['metadata']['selection']
     base.require((selection['provider_id'], selection['model_id']) == (LOCAL_PROVIDER, LOCAL_ALTERNATE),

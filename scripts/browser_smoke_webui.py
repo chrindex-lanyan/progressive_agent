@@ -187,6 +187,12 @@ def questions_fixture_enabled():
 
 
 
+def model_binding_matches(label, diagnostic):
+    return ("(() => {const binding=document.querySelector('#model-binding');"
+            f"return binding?.textContent==={json.dumps(label)}&&binding.title==={json.dumps(diagnostic)};"
+            "})()")
+
+
 class Browser:
     def __init__(self, driver, report):
         self.driver, self.report = driver, report
@@ -2821,7 +2827,12 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     count(3, 'lifecycle operations no model request')
 
     ui.panel('#model-panel')
-    ui.check('legacy binding and model readiness', "document.querySelector('#model-provider').value==='legacy'&&document.querySelector('#model-select').value==='default'&&document.querySelector('#model-binding').textContent==='legacy / default'&&document.querySelector('#model-state').textContent.includes('就绪：是')")
+    binding_matches = model_binding_matches(
+        'browser-fixture', '服务商：Legacy provider（legacy） · 请求模型：browser-fixture · 模型 ID：default')
+    ui.check('legacy binding and model readiness',
+             "document.querySelector('#model-provider').value==='legacy'&&"
+             "document.querySelector('#model-select').value==='default'&&"
+             f"{binding_matches}&&document.querySelector('#model-state').textContent.includes('就绪：是')")
     ui.check('single workspace shown', "document.querySelector('#model-workspace').textContent!=='—'&&document.querySelector('#model-workspace-line').textContent.includes('唯一当前工作区')")
     ui.check('legacy harness budget note explicit', "!document.querySelector('#model-context-note').hidden&&document.querySelector('#model-context-note').textContent.includes('不是模型的真实上下文能力')")
     ui.type('#prompt-override', base.PROMPT_TEXT)

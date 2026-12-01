@@ -63,7 +63,8 @@ pub(in crate::tools::backend) fn scope(
         invocation,
         (
             Some("/usr/bin/cargo"),
-            ["test" | "build" | "check", "--offline"]
+            ["test" | "build" | "check"]
+                | ["test" | "build" | "check", "--offline" | "--locked"]
                 | ["test" | "build" | "check", "--offline", "--locked"]
                 | ["test" | "build" | "check", "--locked", "--offline"]
         ) | (
@@ -908,6 +909,31 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_launch_uses_private_network_namespace() {
+        if !available() {
+            eprintln!("skipped: no verified local OS sandbox on this platform");
+            return;
+        }
+        let host = std::fs::read_link("/proc/self/ns/net").unwrap();
+        let output = base()
+            .unwrap()
+            // Mount proc only in the test to observe the namespace, with no network traffic.
+            .args([
+                "--proc",
+                "/proc",
+                "--",
+                "/usr/bin/readlink",
+                "/proc/self/ns/net",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let namespace = std::str::from_utf8(&output.stdout).unwrap().trim();
+        assert!(namespace.starts_with("net:["), "{namespace}");
+        assert_ne!(namespace, host.to_str().unwrap());
+    }
 
     #[test]
     fn bash_03_receipt_requires_bash_and_closes_its_private_high_fd() {

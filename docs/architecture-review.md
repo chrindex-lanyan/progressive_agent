@@ -155,7 +155,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-runtime-unlock"></a>
 
-**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_webui.py#L3541-L3556)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_webui.py#L3697-L3730)与[恢复](../scripts/browser_smoke_webui.py#L7588-L7598)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
+**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_webui.py#L3541-L3556)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_webui.py#L3697-L3730)与[恢复](../scripts/browser_smoke_webui.py#L7590-L7600)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
 - 原样默认回环 Firefox 通过 239 项，包括 `document` 场景选择、带 `expected_revision=0` 且无凭据的唯一 Harness 保存、保存回执修订 `1`、表单一致和窄屏检查。随后停在[提示词注入说明旧断言](#browser-smoke-prompt-injection)，未到晚段恢复。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
 - 聚焦回环 Firefox 复用同一默认读取、保存、恢复语句，通过 15 项。显式重新读取确认保存修订 `1` 的运行参数、场景、阈值和预算；切页后重新锁定，解锁后以 `expected_revision=1` 恢复，再读取确认修订 `0`、`source=config`、无覆盖及初始值。共一次保存、一次恢复，零模型请求、探测或页面错误。完整默认及目录拆分前后对照仍未验收。
 
@@ -241,7 +241,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 **Team 共享黑板只读烟测（已修复）**：[默认步骤](../scripts/browser_smoke_webui.py#L4157-L4233)只在隔离夹具中持锁准备同一条目的修订 1（正文）和修订 2（合成相对链接），遵循 [Core 的正文／链接互斥合同](../src/storage/team.rs#L3429-L3447)。Firefox 原生打开[现行只读面板](../plugins/webui/static/index.html#L113-L121)并刷新，核对当前会话的条目、修订、锁展示和不可点击的相对链接；[历史按钮](../plugins/webui/static/views/team.mjs#L796-L807)仅在能力存在时用当前会话和 key 查询，页面历史与独立回执完全一致。不改产品界面、协议或锁规则。
 - 聚焦回环 Firefox 通过 9 项：展开、刷新和查看历史都是原生点击，浏览器仅发 `team.get`、`team.message.list`、`team.board.history`，相对链接目标零请求。查询前后现有租约、队列、历史、条目和活动不变，隔离客户端随后释放本轮夹具锁；另一会话仍为空，零模型尝试、探测或页面错误。7 个反例均拒绝，含错会话／key、写控件、可点击链接、错误历史、额外写 RPC 和目标资源加载。仅从能力回执移除历史能力的对照也通过 9 项：按钮禁用且不发历史请求。52 项 Python 烟测测试及[既有 Core 黑板租约回归](../tests/team_vertical.rs#L163-L251)通过。
-- 原样默认回环 Firefox 通过 266 项并完成黑板检查，随后停在[空闲成员停止的旧确认步骤](../scripts/browser_smoke_webui.py#L4234-L4262)：[现行成员卡](../plugins/webui/static/views/team.mjs#L295-L341)没有旧停止按钮，未发 `team.member.stop`。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误；晚段恢复、完整默认和目录拆分前后对照仍未验收。
+- 当时原样默认回环 Firefox 通过 266 项并完成黑板检查，随后停在[空闲成员停止的旧确认步骤](#browser-smoke-team-idle-stop)：[现行成员卡](../plugins/webui/static/views/team.mjs#L295-L341)没有旧停止按钮，未发 `team.member.stop`。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
+
+<a id="browser-smoke-team-idle-stop"></a>
+
+**Team 空闲成员停止后的只读观察烟测（已修复）**：[默认步骤](../scripts/browser_smoke_webui.py#L4234-L4317)用认证隔离夹具只停止一次当前会话内无活动 run／dispatch 的成员。[Core 既有规则](../src/storage/team.rs#L1749-L1849)归还该成员的仅认领任务：同 ID 从 `in_progress` 变为 `pending`，负责人清空、修订加一，并写归还原因；已阻塞 auto 和其他任务不变。验证浏览器自动读取而非打开旧停止确认；`completion/stopped` 广播只是[失效通知](../plugins/webui/static/views/team.mjs#L691-L710)，不等于新增持久 completion。不改 Core、产品或公开协议。
+- 聚焦回环 Firefox 通过 7 项。一次真实停止使成员从 `active` 变 `stopped`，手动任务修订 1→2，独立读回恰一条归还系统消息、阻塞 auto／同会话另一认领行及其他会话不变。收到一个无 run／task／dispatch ID 的同会话通知，自动刷新后页面反映停止与归还状态；原生点击读取完成历史仍为空。浏览器只发 `team.get`／`team.message.list`／`team.completion.list`，零新增模型尝试、探测或页面错误。六个受控反例均拒绝，含错会话、带 run 的通知、旧修订／负责人、伪造完成行和浏览器停止调用。52 项 Python 测试和[仅认领归还](../tests/unit/storage/tests.rs#L5849-L5917)／[停止通知](../tests/unit/core/team_observation.rs#L142-L180)两项既有 Rust 回归通过。
+- 原样默认回环 Firefox 通过 268 项并越过空闲停止；随后在[未改动的窄屏活动与派发标签断言](../scripts/browser_smoke_webui.py#L4318-L4337)读取已移除的分配表单节点而失败。该段名义 438px 的截图实际是 500×814，尚未验收真实窄屏。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误；晚段恢复、完整默认和目录拆分前后对照仍未验收。
 
 - **预期收益**：净减 **~15,000–25,000 LOC** 生产代码（含测试脚本约 **~40,000+ LOC**），RPC 降至 ~120 以内。
 

@@ -9,9 +9,9 @@
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
 | 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（3 项） | 5 |
-| 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（5 项） | 1 |
+| 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（4 项） | 1 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 2 | 1 组（9 项） | 3 |
-| **合计** | **0** | **0** | **6** | **5 组（21 项）** | **11** |
+| **合计** | **0** | **0** | **6** | **5 组（20 项）** | **11** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -58,8 +58,8 @@
 
 ### 2.4 工具、沙箱与插件（`DEF-TOOL`）
 
-#### `[P3] DEF-TOOL-11` 残余清理项（5 项）
-- **`Quick Fix`**（4 项）：[workspace_sandbox/linux.rs:191-267,392-411](../src/tools/backend/workspace_sandbox/linux.rs#L191-L267) `probe(false)` 补测 `--ro-bind-data` 且不永久锁死瞬态错误；[ssh_readonly.rs:417](../src/tools/backend/ssh_readonly.rs#L417) `Exec` 改 `LogLevel=ERROR`；[skills.rs:33,454-468](../src/skills.rs#L454-L468) 拒 `"."`/`".."` 并修注释；[protection.rs:206-217](../src/tools/backend/protection.rs#L206-L217) 改传 `&[(PathBuf, PathBuf)]`。
+#### `[P3] DEF-TOOL-11` 残余清理项（4 项）
+- **`Quick Fix`**（3 项）：[ssh_readonly.rs:417](../src/tools/backend/ssh_readonly.rs#L417) `Exec` 改 `LogLevel=ERROR`；[skills.rs:33,454-468](../src/skills.rs#L454-L468) 拒 `"."`/`".."` 并修注释；[protection.rs:206-217](../src/tools/backend/protection.rs#L206-L217) 改传 `&[(PathBuf, PathBuf)]`。
 - **`Defer`**（1 项）：[plugins/python-documents/run.py:1009](../plugins/python-documents/run.py#L1009) C 级 fd 1 重定向。
 
 ---
@@ -194,6 +194,13 @@
 
 - **`DEF-TOOL-10`（P2）**：[文件与文档路径解析](../src/tools/backend.rs#L846-L876)和[目录扫描准入](../src/tools/backend/files.rs#L233-L253)共用[有效保护快照](../src/tools/backend/protection.rs#L163-L185)。保留原引用及登记目标，锁外解析当前凭据引用；`file.list`、`file.glob`、`file.search` 各自在一次扫描内复用快照，不逐条重新解析。原有句柄核验、工作区边界和 OS 沙箱不变。
   - [临时工作区回归](../tests/unit/tools/tests.rs#L273-L324)确认引用变更后拒绝已准备的文件读取和文档预检，查询仅返回普通文件，不读取受保护内容。[目录准入回归](../tests/unit/tools/tests.rs#L326-L355)确认受保护的扫描起点不会被枚举。
+
+### Wave 2：本地命令隔离
+
+<a id="def-tool-11-sandbox-probe"></a>
+
+- **`DEF-TOOL-11`（P3，沙箱探测）**：[按范围探测](../src/tools/backend/workspace_sandbox/linux.rs#L191-L237)复用实际 Bash 启动回执，隔离 Bash 验证 `--ro-bind-data`，只读视图另验 `--ro-bind-fd`；非 Bash 不依赖回执。[预检](../src/tools/backend/workspace_sandbox/linux.rs#L240-L294)只缓存成功，本次失败仍拒绝，后续可重探；固定启动器、期限与回收不变。详见[本地命令隔离](implementation/workspace-tools.md#workspace-command-sandbox)。
+  - [探测回归](../src/tools/backend/workspace_sandbox/linux.rs#L313-L370)覆盖挂载选项分离、启动失败、非零退出与无回执后重新探测，以及成功后复用结果。[批执行回归](../tests/unit/tools/bash_sandbox.rs#L151-L192)覆盖隔离不可用时拒绝只读和可写 Bash。
 
 ### Wave 2：WebUI 登录
 

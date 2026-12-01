@@ -17,7 +17,7 @@ Linux 本地 `command.execute` 和 `job.start` 只有实际隔离成功准备且
 | `read-only` | 过滤后的只读视图，只挂载检查通过的顶层文件及子树。省略 Git 元数据、保护路径所在入口、顶层符号链接、含敏感项、多链接文件、特殊对象或子挂载的入口。不是完整 checkout，不承诺可运行 `git status`。 |
 | `workspace-write` | 通过检查的主工作区作为可写挂载；生成、改名、构建和清理不按命令名字逐项放行。普通 checkout 的根 `.git` 是工作区的一部分，同样可写并接受树检查。工作树的外部 gitdir 不会随之挂载。若整根因保护项或布局不能挂载，可为明确传入且单独通过检查的子目录使用仅 `cwd` 可写的范围；父目录和兄弟目录不会挂载。 |
 
-整根挂载时项目根是 `/workspace`；仅 `cwd` 可写时该目录是 `/workspace`。工具 `cwd` 用工作区相对路径，脚本从当前目录使用相对路径；原生文件工具仍以主工作区根为基点。根扫描达到自身时限时，仍可在原调用期限内独立核验显式子目录。无法验证所选边界、只读视图过滤掉所选 `cwd`、或 bwrap 不可用时直接返回实际错误；不会用只读挂载冒充可写执行，也不会改走无隔离的宿主命令。只读视图需要 bwrap `--ro-bind-fd`（[上游 0.10.0](https://github.com/containers/bubblewrap/blob/v0.10.0/bubblewrap.c) 已提供，按实际能力探测），可写 Bash 不依赖这一只读视图选项。
+整根挂载时项目根是 `/workspace`；仅 `cwd` 可写时该目录是 `/workspace`。工具 `cwd` 用工作区相对路径，脚本从当前目录使用相对路径；原生文件工具仍以主工作区根为基点。根扫描达到自身时限时，仍可在原调用期限内独立核验显式子目录。无法验证所选边界、只读视图过滤掉所选 `cwd`、或 bwrap 不可用时直接返回实际错误；不会用只读挂载冒充可写执行，也不会改走无隔离的宿主命令。只读视图需要 bwrap `--ro-bind-fd`（[上游 0.10.0](https://github.com/containers/bubblewrap/blob/v0.10.0/bubblewrap.c) 已提供，按实际能力探测），可写 Bash 不依赖这一只读视图选项。 两种隔离 Bash 都用固定探针验证 `--ro-bind-data` 挂入的启动回执。预检只缓存成功；本次探测失败不放行该隔离计划，后续调用可重新探测。
 
 单独注册的 Git、Make、Ninja、Cargo 执行器、旧的无显式模式、附加根及 `danger-full-access` 保持各自原有范围和审批。范围检查有并发、时间和数量上限，启动前重新检查。`command.execute` 和 `job.start` 的隔离 Bash 均用独立启动回执；收到回执后普通非零退出及已确认输出作为业务失败交回模型。无回执为 `workspace_sandbox_execution_unconfirmed`，信号与退出值无法区分为 `workspace_sandbox_exit_status_ambiguous`；超时、开始后的取消、输出或回收未确认仍按未知效果处理。不为其它既有隔离范围加此回执要求。
 

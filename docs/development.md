@@ -420,6 +420,21 @@ python3 scripts/license_inventory.py --check
 python3 scripts/license_inventory.py --export target/third-party-licenses.tar.gz
 ~~~
 
+<a id="license-generator-assessment"></a>
+
+### 8.1 生成器替代评估
+
+**当前不替换，也不维护第二套发布材料流程。** 现有[生成器](../scripts/license_inventory.py#L11-L31)不只做 SPDX 许可策略判定：它按锁定的离线 resolve 图覆盖普通、开发和构建 registry 依赖，保留逐包原文、精确版本的审核来源与 SHA-256，提供[只读校验](../scripts/license_inventory.py#L1330-L1406)和[校验后不覆盖导出](../scripts/license_inventory.py#L1422-L1458)。[发布清单](../scripts/pack_release.py#L1191-L1200)继续指向这一个生成入口。
+
+| 候选 | 能交付的材料 | 与现有交付的差异 |
+| --- | --- | --- |
+| `cargo-about` | [JSON／Handlebars 许可报告](https://embarkstudios.github.io/cargo-about/cli/generate/output.html)，含许可证文本和依赖归属 | [按配置优先级满足 SPDX 表达式](https://embarkstudios.github.io/cargo-about/cli/generate/config.html#the-accepted-field)，如 `MIT OR Apache-2.0` 可只取一个；[离线模式](https://embarkstudios.github.io/cargo-about/cli/generate/index.html#--offline)不会获取外部仓库原文。报告不能直接替代逐包保存的原文与本地审核补充；公开 CLI 未提供等价的只读校验与防覆盖归档。 |
+| `cargo-deny` | [许可策略检查](https://embarkstudios.github.io/cargo-deny/checks/licenses/index.html)和[依赖许可列表](https://embarkstudios.github.io/cargo-deny/cli/list.html) | 可识别或检查许可表达式，但列表不交付逐包原文字节、来源与摘要索引，也不校验或导出当前材料。 |
+
+本次用真实锁定图离线生成并复查：292 个 registry 依赖、492 份原文、5 项已审核补充，待人工复核为零；归档中 494 个文件与清单及摘要一致。51 项库存与打包回归通过（含[锁定图](../scripts/test_license_inventory.py#L512-L564)和[发布契约](../scripts/test_pack_release.py#L140-L163)）。候选比较基于公开 CLI 契约，未安装或运行候选。
+
+重新评估前，须有固定版本、可离线获取的单一替代流程，在同一锁定图上交付等价的原文、审核来源、只读校验与防覆盖归档，并保持发布清单契约；能删除旧实现且净减维护成本才替换。
+
 ---
 
 <a id="code-layout"></a>

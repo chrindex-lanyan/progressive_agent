@@ -66,7 +66,7 @@
 2. **本地 IPC 帧上限 1 MiB → 16 MiB（或附件直写临时文件传句柄）**：合并图片/文档 12 个分块上传 RPC，大幅删减窗口与字节裁剪样板代码。
 3. **取消受管本地子进程的 Loopback HMAC 握手**：Linux 本地子进程统一走继承 stdio 管道或 `0600` UDS，直接省掉 690 行 TCP+HMAC 仪式。
 4. **跨会话授权去“单人传递污点 DFS”**：改为清晰的一层显式授权（用户允许会话 C 读 B 即放行），彻底摆脱 6 版本审计与“贴过图就永久禁引用”的荒谬限制。已单独处理 [DEF-KB-04](defects.md#def-kb-04) 的失败副作用，不改变此处的权限与审计取舍。
-5. **合并重复基建**：原生文件与文档工具的 `Protection` 检查已共用[锁外有效快照（DEF-TOOL-10）](defects.md#def-tool-10)；把 4 套版本化 Settings Overlay 收敛为单一泛型 `SettingsStore<T>`；用 `cargo-about`/`cargo-deny` 替代 1,504 行自研 `license_inventory.py`；将 9,995 行 `browser_smoke_webui.py` 拆回核心用户旅程端到端测试。
+5. **合并重复基建**：原生文件与文档工具的 `Protection` 检查已共用[锁外有效快照（DEF-TOOL-10）](defects.md#def-tool-10)；把 4 套版本化 Settings Overlay 收敛为单一泛型 `SettingsStore<T>`；[许可证清单替代评估：当前不替换](development.md#license-generator-assessment)；将 9,995 行 `browser_smoke_webui.py` 拆回核心用户旅程端到端测试。
 
 - **预期收益**：净减 **~15,000–25,000 LOC** 生产代码（含测试脚本约 **~40,000+ LOC**），RPC 降至 ~120 以内。
 

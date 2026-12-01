@@ -70,3 +70,28 @@ def exercise_team_queue_claim(api, scope, report, check_idle_team_queue_task,
                                                claimed_task, expected_claim, '进行中')
     base.require(busy_snapshot['tasks'] == claim_snapshot['tasks'], 'rejected Team queue claim changed tasks')
     return claimed_task, expected_claim
+
+
+def exercise_team_queue_redispatch(api, scope, report, check_idle_team_queue_task):
+    report['stage'] = 'seed a fresh blocked manual Team task for admission'
+    redispatch_task_spec = {
+        'subject': 'Smoke redispatch blocked',
+        'description': 'Manual queue admission without execution history.',
+        'status': 'blocked',
+    }
+    redispatch_task = api.rpc('team.task.save', {**scope, 'task': redispatch_task_spec})
+    expected_redispatch = dict(redispatch_task_spec, assignment_mode='manual', owner_member_id=None)
+    check_idle_team_queue_task('fresh manual redispatch task starts blocked and unowned',
+                               redispatch_task, expected_redispatch, '阻塞')
+
+    # Request admission, not execution; there is no confirm proof or force field.
+    report['stage'] = 'admit the same blocked manual Team task back to pending'
+    pending_task = api.rpc('team.task.save', {
+        **scope, 'expected_revision': redispatch_task['revision'],
+        'task': {'id': redispatch_task['id'], 'subject': redispatch_task_spec['subject'], 'status': 'pending'},
+    })
+    expected_pending = dict(expected_redispatch, id=redispatch_task['id'], team_id=redispatch_task['team_id'],
+                            revision=redispatch_task['revision'] + 1, status='pending')
+    check_idle_team_queue_task('blocked manual task returns to pending without starting execution',
+                               pending_task, expected_pending, '待处理')
+    report['task_redispatch'] = 'blocked→pending via revision-checked team.task.save; read-only refresh without execution'

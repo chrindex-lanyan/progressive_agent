@@ -644,5 +644,47 @@ class BrowserPluginStatusReadTests(unittest.TestCase):
                 self.exercise(caps, methods)
 
 
+class ModelDiscoveryEntryTests(unittest.TestCase):
+    provider = ['provider.settings.' + op for op in ('get', 'save', 'reset')]
+    discover = 'provider.models.discover'
+
+    def test_skip_is_reported_without_touching_the_ui(self):
+        missing = 'provider.models.discover not advertised'
+        no_tab = 'provider settings tab unavailable'
+        for caps, message in (([], missing), (self.provider, missing), ([self.discover], no_tab),
+                              ([self.discover, 'plugin.status'], no_tab),
+                              ([self.discover, *self.provider[:-1], 'workbench.provider.settings.reset'], no_tab)):
+            with self.subTest(caps=caps):
+                ui, report = Mock(), {'checks': []}
+                self.assertFalse(catalog_settings.enter_model_discovery(ui, caps, report))
+                self.assertEqual(ui.mock_calls, [])
+                self.assertEqual(report['provider_model_discovery']['skipped'], message)
+                self.assertEqual(report['checks'], ['provider model discovery skipped (' + message + ')'])
+
+    def test_only_clicks_the_provider_tab_when_there_is_a_strip(self):
+        for extra, already_open in (([], False), (['plugin.status'], False), (['plugin.status'], True)):
+            with self.subTest(extra=extra, already_open=already_open):
+                ui, report = Mock(), {'checks': []}
+                ui.js.side_effect = [already_open, True]  # Dialog state, then loaded Provider panel.
+                self.assertTrue(catalog_settings.enter_model_discovery(ui, [*self.provider, self.discover, *extra], report))
+                if already_open:
+                    ui.open_workspace_settings.assert_not_called()
+                else:
+                    ui.open_workspace_settings.assert_called_once_with()
+                if extra:
+                    ui.click.assert_called_once_with('#settings-tab-provider')
+                else:
+                    ui.click.assert_not_called()
+                self.assertNotIn('provider_model_discovery', report)
+
+    def test_unreachable_advertised_entry_fails_instead_of_recording_a_skip(self):
+        ui, report = Mock(), {'checks': []}
+        ui.js.return_value = False  # A closed dialog must be reachable via the menu.
+        ui.open_workspace_settings.side_effect = RuntimeError('entry hidden')
+        with self.assertRaisesRegex(RuntimeError, 'entry hidden'):
+            catalog_settings.enter_model_discovery(ui, [*self.provider, self.discover], report)
+        self.assertNotIn('provider_model_discovery', report)
+
+
 if __name__ == "__main__":
     unittest.main()

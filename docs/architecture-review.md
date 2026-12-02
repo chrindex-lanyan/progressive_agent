@@ -135,6 +135,12 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 - [入口路由单测](../scripts/test_browser_smoke_webui.py#L542-L597)覆盖九组能力以及损坏或缺失的公告。隔离 Firefox 另用当前开发组合，仅缩减页面收到的公告，实测仅 Harness、仅插件状态、仅资料库、仅归档和无设置域。仅 Harness 时读到 `harness.settings.get`；仅状态时读到 `plugin.status`，未出现接入设置读写。五组均无 Provider 目录读写、模型请求或探测；此处只验设置入口，不是旧 Core、Workbench 或缺能力的整轮兼容性测试。
 - 未改产品、协议或运行模式。与上轮同一二进制的默认隔离 Firefox 报告相比，523 项检查同序通过，99 张截图名称、顺序和尺寸一致（未比像素），仍为八个设置页签、一次 Harness 保存和一次恢复。夹具记录 16 次合成模型请求（含一次预期 503）和 2 次探测，无页面或清理错误。
 
+<a id="browser-smoke-model-discovery-entry"></a>
+
+**默认模型发现入口（已修复）**：[发现旅程](../scripts/browser_smoke_webui.py#L4816-L4826)从当前连接读取能力。缺少 `provider.models.discover` 或缺少完整的直连 Provider 设置页时，[入口判断](../scripts/browser_smoke_catalog_settings.py#L485-L512)分别记录原因，不创建发现夹具；其他设置页可见不能代替 Provider 页。条件满足后，找不到入口或目录卡片会让检查失败，不记作跳过。
+- [路由回归](../scripts/test_browser_smoke_webui.py#L647-L687)及隔离 Firefox 的七组入口验证覆盖了两类旧误判：公告发现但只有 Harness 设置；公告发现但 Provider 设置能力不全、只有 Ingress 页。四组跳过均没有触发 Provider 目录或发现调用。三组可进入场景分别验证只有 Provider 时不点隐藏导航、从 Ingress 关闭后重开、以及对话框仍停在 Ingress 时直接切页。七组均无模型请求或探测；这是当前开发组合的公告裁剪，不是旧 Core 或 Workbench 全程兼容性验证。
+- 同一对 Core/WebUI 二进制的默认 Firefox 流程在重启并重新登录后通过。对照上轮，523 项检查同序、99 张截图同名同序同尺寸；发现报告仍是 5 次显式 RPC、草稿目标 4 次回环管理 GET、已保存目标另 1 次 GET，零推理 POST、零自动保存，目录与凭据文件未变。全程没有页面或清理错误。
+
 <a id="browser-smoke-history-usage"></a>
 
 **默认历史与用量旅程（已拆出）**：[新模块](../scripts/browser_smoke_usage.py#L6-L88)原样承载历史事件读取入口、只读用量和输入 `/compact` 的检查，主入口净减 80 行。[调用](../scripts/browser_smoke_webui.py#L3202-L3204)仍在目录设置之后、Harness／Team 之前，复用相同夹具和计数回调；未公告用量的跳过、可选历史入口及产品行为均不变。

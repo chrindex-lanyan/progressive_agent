@@ -29,7 +29,8 @@ from uuid import uuid4
 import browser_smoke as base
 from browser_smoke_anthropic_thinking import (MODE as ANTHROPIC_THINKING_DISPLAY_MODE, AnthropicFixture,
                                               exercise_thinking_display, write_config as write_anthropic_display_config)
-from browser_smoke_catalog_settings import exercise_plugin_status_read, exercise_settings_entry, observed_capabilities
+from browser_smoke_catalog_settings import (enter_model_discovery, exercise_plugin_status_read, exercise_settings_entry,
+                                           observed_capabilities)
 from browser_smoke_harness_settings import exercise_harness_settings, exercise_kb_collapse, reset_harness_settings
 from browser_smoke_kb_archive import exercise_kb_archive
 from browser_smoke_kb_graph_relations import (
@@ -4817,19 +4818,7 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
     discovery_probes = 0
     # A restart may have replaced the client and its observed system.info.
     caps_now = observed_capabilities(ui)
-    discovery_settings_entry = ui.js(
-        "const button=document.querySelector('#settings-btn');return !!button&&!button.hidden;")
-    if 'provider.models.discover' not in caps_now or not discovery_settings_entry:
-        report['provider_model_discovery'] = {
-            'skipped': ('provider.models.discover not advertised'
-                        if 'provider.models.discover' not in caps_now
-                        else 'provider settings entry unavailable'),
-            'reason': 'old Core disables only discovery; provider settings were already exercised above',
-        }
-        report['checks'].append(
-            'provider model discovery skipped (provider.models.discover not advertised)')
-    else:
-        ui.report['stage'] = 'provider model discovery'
+    if enter_model_discovery(ui, caps_now, report):
         discovery_key = 'fake-discovery-' + secrets.token_hex(18)
         discovery_server = DiscoveryFixture()
         discovery_thread = threading.Thread(target=discovery_server.serve_forever,
@@ -4891,11 +4880,6 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
                      + str(expected + 1))
 
         try:
-            ui.driver.set_window_rect(width=1440, height=1000)
-            ui.open_workspace_settings(js=True)
-            ui.click('#settings-tab-provider')
-            base.wait_for('provider discovery settings loaded', lambda: ui.js(
-                "return document.querySelectorAll('#settings-providers .settings-provider').length>=1;"))
             providers_before = ui.js(
                 "return document.querySelectorAll('#settings-providers .settings-provider').length;")
             default_before = ui.js(

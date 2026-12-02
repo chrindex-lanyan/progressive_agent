@@ -123,9 +123,7 @@ def exercise_catalog_settings(ui, fixture, report, count, caps_now, tabs):
         })()""")
     models_before = ui.js("return document.querySelector('#model-provider').options.length;")
     ui.open_menu()
-    ui.open_workspace_settings()
-    if len(tabs) > 1:
-        ui.js("document.querySelector('#settings-tab-provider').click();return true;")
+    open_provider_settings(ui, tabs)
     ui.check('provider settings dialog loaded editable catalog', """(() => {
           const d=document.querySelector('#settings-dialog');
           const source=document.querySelector('#settings-source').textContent;
@@ -482,3 +480,33 @@ def exercise_plugin_status_read(ui, caps_now, report):
         'instance_ids': [p['instance_id'] for p in status_reply['plugins']] if status_reply is not None else [],
         'explicit_refresh_reads': int(status_reply is not None), 'methods': plugin_calls,
     }
+
+
+def open_provider_settings(ui, tabs):
+    # The restart check can leave the dialog open on Ingress.
+    if not ui.js("return document.querySelector('#settings-dialog').open;"):
+        ui.open_workspace_settings()
+    if len(tabs) > 1:  # A sole Provider page is already active; the strip is hidden.
+        ui.click('#settings-tab-provider')
+
+
+def enter_model_discovery(ui, caps, report):
+    """Enter the direct Provider page before starting any discovery fixture."""
+    tabs = direct_settings_tabs(caps)
+    if 'provider.models.discover' not in caps:
+        skipped = 'provider.models.discover not advertised'
+    elif 'provider' not in tabs:
+        skipped = 'provider settings tab unavailable'
+    else:
+        report['stage'] = 'provider model discovery'
+        ui.driver.set_window_rect(width=1440, height=1000)
+        open_provider_settings(ui, tabs)
+        base.wait_for('provider discovery settings loaded', lambda: ui.js("""return (
+          document.querySelector('#settings-dialog').open && !document.querySelector('#settings-panel-provider').hidden
+          && document.querySelector('#settings-providers .settings-provider') !== null);"""))
+        return True
+    report['provider_model_discovery'] = {
+        'skipped': skipped, 'reason': 'requires provider.models.discover and the Provider settings tab',
+    }
+    report['checks'].append('provider model discovery skipped (' + skipped + ')')
+    return False

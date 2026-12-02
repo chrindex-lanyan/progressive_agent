@@ -374,3 +374,23 @@ def exercise_kb_workspace_evidence_modification(ui, output):
                   return calls.length>=2 && calls.at(-1).result.item.evidence[0].locator==='https://example.test/smoke-evidence-modified'
                     && calls.at(-1).result.item.revision===calls.at(-2).result.item.revision+1;
                 })()""")
+
+
+def exercise_kb_workspace_evidence_omission(ui):
+    ui.js("const e=document.querySelector('#settings-kb-item-title');e.value='Smoke evidence omission';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
+    ui.type('#settings-kb-proposal-reason', 'Smoke evidence omission')
+    ui.click('#settings-kb-proposal-create')
+    base.wait_for('kb evidence omission candidate created', lambda: ui.js(
+        "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.create'&&x.result&&x.result.proposal.reason==='Smoke evidence omission');"))
+    ui.check('kb evidence omission never sends candidate evidence', """(() => {
+                  const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.create'&&x.result&&x.result.proposal.reason==='Smoke evidence omission');
+                  return !!call && !Object.hasOwn(call.params.candidate,'evidence');
+                })()""")
+    ui.click('#settings-kb-review-approve')
+    base.wait_for('kb evidence omission approved', lambda: ui.js(
+        "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.approve'&&x.result&&x.result.proposal.reason==='Smoke evidence omission');"))
+    ui.check('kb evidence omission approval preserves active evidence', """(() => {
+                  const approve=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.approve'&&x.result&&x.result.proposal.reason==='Smoke evidence omission');
+                  return !!approve && Array.isArray(approve.result.item?.evidence) && approve.result.item.evidence.length===1
+                    && approve.result.item.evidence[0].locator==='https://example.test/smoke-evidence-modified';
+                })()""")

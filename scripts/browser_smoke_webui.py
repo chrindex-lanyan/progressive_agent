@@ -34,6 +34,7 @@ from browser_smoke_harness_settings import exercise_harness_settings, reset_harn
 from browser_smoke_kb_workspace import (
     exercise_kb_workspace_basics,
     exercise_kb_workspace_evidence_modification,
+    exercise_kb_workspace_evidence_omission,
     exercise_kb_workspace_first_approval,
     exercise_kb_workspace_first_evidence_approval,
     exercise_kb_workspace_rejection,
@@ -3844,23 +3845,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             if ui.js("const s=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.observe.summary'&&x.result);return !!s&&Array.isArray(s.result.proposal_candidate_fields)&&s.result.proposal_candidate_fields.includes('evidence');"):
                 exercise_kb_workspace_first_evidence_approval(ui, item_updates_before_review)
                 exercise_kb_workspace_evidence_modification(ui, output)
-                ui.js("const e=document.querySelector('#settings-kb-item-title');e.value='Smoke evidence omission';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
-                ui.type('#settings-kb-proposal-reason', 'Smoke evidence omission')
-                ui.click('#settings-kb-proposal-create')
-                base.wait_for('kb evidence omission candidate created', lambda: ui.js(
-                    "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.create'&&x.result&&x.result.proposal.reason==='Smoke evidence omission');"))
-                ui.check('kb evidence omission never sends candidate evidence', """(() => {
-                  const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.create'&&x.result&&x.result.proposal.reason==='Smoke evidence omission');
-                  return !!call && !Object.hasOwn(call.params.candidate,'evidence');
-                })()""")
-                ui.click('#settings-kb-review-approve')
-                base.wait_for('kb evidence omission approved', lambda: ui.js(
-                    "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.approve'&&x.result&&x.result.proposal.reason==='Smoke evidence omission');"))
-                ui.check('kb evidence omission approval preserves active evidence', """(() => {
-                  const approve=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.approve'&&x.result&&x.result.proposal.reason==='Smoke evidence omission');
-                  return !!approve && Array.isArray(approve.result.item?.evidence) && approve.result.item.evidence.length===1
-                    && approve.result.item.evidence[0].locator==='https://example.test/smoke-evidence-modified';
-                })()""")
+                exercise_kb_workspace_evidence_omission(ui)
                 ui.js("const e=document.querySelector('#settings-kb-candidate-evidence-enable');e.checked=true;e.dispatchEvent(new Event('change',{bubbles:true}));const buttons=[...document.querySelectorAll('#settings-kb-candidate-evidence-rows button')].filter(b=>b.textContent==='移除该证据行');buttons[0]?.click();return true;")
                 ui.type('#settings-kb-proposal-reason', 'Smoke evidence clear all')
                 ui.click('#settings-kb-proposal-create')

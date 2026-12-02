@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import browser_smoke_artifacts as artifacts  # noqa: E402
+import browser_smoke_catalog_settings as catalog_settings  # noqa: E402
 import browser_smoke_input_document_previews as input_previews  # noqa: E402
 import browser_smoke_webui as webui  # noqa: E402
 from browser_smoke_kb_layout import snapshot_kb_438  # noqa: E402
@@ -536,6 +537,53 @@ class BrowserQuestionsFixtureTests(unittest.TestCase):
         self.assertIn("elif jobs_fixture_enabled():", source)
         self.assertIn("elif questions_fixture_enabled():", source)
         self.assertNotIn("PA_SMOKE_QUESTIONS = '1'", source)
+
+
+class BrowserPluginStatusReadTests(unittest.TestCase):
+    """The Ingress read journey enters on either read capability and never writes."""
+
+    STATUS = {'state': 'running', 'plugins': [{'instance_id': 'smoke-plugin'}]}
+
+    def exercise(self, caps, methods):
+        ui = Mock()
+        ui.check.return_value = {'result': dict(self.STATUS)}
+        ui.js.side_effect = lambda *call: list(methods) if len(call) > 1 else 0
+        report = {}
+        with patch.object(catalog_settings.base, 'wait_for') as wait:
+            catalog_settings.exercise_plugin_status_read(ui, list(caps), report)
+        return ui, report, wait
+
+    def test_capability_combinations_enter_skip_and_report_a_read(self):
+        table = (
+            ([], [], None, 0),
+            (['ingress.settings.get'], ['ingress.settings.get'], 'unsupported', 0),
+            (['plugin.status'], ['plugin.status', 'plugin.status'], 'running', 1),
+            (['ingress.settings.get', 'plugin.status'],
+             ['ingress.settings.get', 'plugin.status', 'plugin.status'], 'running', 1),
+        )
+        for caps, methods, state, refreshes in table:
+            with self.subTest(caps=caps):
+                ui, report, wait = self.exercise(caps, methods)
+                if state is None:
+                    self.assertEqual((report, ui.click.call_args_list, ui.js.call_args_list), ({}, [], []))
+                    wait.assert_not_called()
+                    continue
+                self.assertEqual(ui.click.call_args_list[0].args, ('#settings-tab-ingress',))
+                self.assertEqual(sum(call.args == ('#settings-plugin-status-refresh',)
+                                     for call in ui.click.call_args_list), refreshes)
+                self.assertEqual(report['plugin_status_read'], {
+                    'state': state, 'instance_ids': ['smoke-plugin'] if refreshes else [],
+                    'explicit_refresh_reads': refreshes, 'methods': methods})
+                self.assertEqual(wait.call_count, refreshes)
+
+    def test_read_only_allowlist_rejects_mixed_or_lifecycle_observations(self):
+        for caps, methods in (
+            (['plugin.status'], ['plugin.status', 'ingress.settings.get']),
+            (['ingress.settings.get', 'plugin.status'], ['plugin.status', 'plugin.restart']),
+        ):
+            with self.subTest(methods=methods), self.assertRaisesRegex(
+                    catalog_settings.base.Failure, 'lifecycle action'):
+                self.exercise(caps, methods)
 
 
 if __name__ == "__main__":

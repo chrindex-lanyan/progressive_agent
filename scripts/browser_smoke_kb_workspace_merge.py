@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import browser_smoke as base
+from browser_smoke_kb_layout import snapshot_kb_438
 
 
 def exercise_kb_workspace_merge_jobs(ui: Any, output: Path) -> tuple[str, str]:
@@ -56,20 +57,11 @@ def exercise_kb_workspace_merge_jobs(ui: Any, output: Path) -> tuple[str, str]:
     ui.js("document.querySelector('#settings-kb-merge-details').scrollIntoView({block:'start'});return true;")
     time.sleep(0.2)
     ui.snapshot(output, 'desktop-dialog-kb-merge-plan', 1440, 1000, verify=False)
-    ui.driver.set_window_rect(width=438, height=900)
-    ui.navigate_panel('#settings-kb-merge-details')
-    ui.js("const s=document.querySelector('#settings-tabs'),b=document.querySelector('#settings-tab-kb');const sr=s.getBoundingClientRect(),br=b.getBoundingClientRect();if(br.right>sr.right)s.scrollLeft+=br.right-sr.right;else if(br.left<sr.left)s.scrollLeft-=sr.left-br.left;document.querySelector('#settings-kb-merge-details').scrollIntoView({block:'start'});return true;")
-    time.sleep(0.2)
-    ui.snapshot(output, 'narrow-dialog-kb-merge-plan', 438, 900, verify=False)
-    ui.check('narrow merge plan has no horizontal overflow', """(() => {
-          const details=document.querySelector('#settings-kb-merge-details');
-          return details.scrollWidth<=details.clientWidth+1
-            && document.documentElement.scrollWidth<=window.innerWidth+1
-            && document.querySelector('#settings-kb-merge-units').textContent.includes('source_ref')
-            && document.querySelector('#settings-kb-merge-mappings').textContent.includes('source_key');
-        })()""")
-    ui.driver.set_window_rect(width=1440, height=1000)
-    time.sleep(0.2)
+    snapshot_kb_438(
+        ui, output, 'narrow-dialog-kb-merge-plan', 'narrow merge plan has no horizontal overflow',
+        '#settings-kb-merge-units .settings-kb-merge-unit', '#settings-kb-merge-details',
+        "target.textContent.includes('source_ref') && target.textContent.includes('计划 target_id')"
+        " && document.querySelector('#settings-kb-merge-mappings').textContent.includes('source_key')")
     ui.click('#settings-kb-merge-apply')
     base.wait_for('merge apply denied without write grant', lambda: ui.js(
         "return window.smokeObservations.rpc.some(x=>x.method==='kb.merge.apply'&&x.error);"))
@@ -112,13 +104,10 @@ def exercise_kb_workspace_merge_jobs(ui: Any, output: Path) -> tuple[str, str]:
     ui.js("document.querySelector('#settings-kb-merge-job-meta').scrollIntoView({block:'start'});return true;")
     time.sleep(0.2)
     ui.snapshot(output, 'desktop-dialog-kb-merge-completed', 1440, 1000, verify=False)
-    ui.driver.set_window_rect(width=438, height=900)
-    ui.navigate_panel('#settings-kb-merge-job-meta')
-    ui.js("const s=document.querySelector('#settings-tabs'),b=document.querySelector('#settings-tab-kb');const sr=s.getBoundingClientRect(),br=b.getBoundingClientRect();if(br.right>sr.right)s.scrollLeft+=br.right-sr.right;else if(br.left<sr.left)s.scrollLeft-=sr.left-br.left;document.querySelector('#settings-kb-merge-job-meta').scrollIntoView({block:'start'});return true;")
-    time.sleep(0.2)
-    ui.snapshot(output, 'narrow-dialog-kb-merge-completed', 438, 900, verify=False)
-    ui.driver.set_window_rect(width=1440, height=1000)
-    time.sleep(0.2)
+    snapshot_kb_438(
+        ui, output, 'narrow-dialog-kb-merge-completed', 'narrow merge shows the completed job',
+        '#settings-kb-merge-job-meta', '#settings-kb-merge-details',
+        "target.textContent.includes('job_id '+" + json.dumps(first_merge_job) + "+' · status completed')")
     apply_requests_before = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.merge.apply').length;")
     ui.js("document.querySelector('#settings-kb-merge-apply').onclick();return true;")
     time.sleep(0.3)
@@ -158,17 +147,10 @@ def exercise_kb_workspace_merge_jobs(ui: Any, output: Path) -> tuple[str, str]:
     ui.js("document.querySelector('#settings-kb-merge-job-meta').scrollIntoView({block:'start'});return true;")
     time.sleep(0.2)
     ui.snapshot(output, 'desktop-dialog-kb-merge-cancelled', 1440, 1000, verify=False)
-    ui.driver.set_window_rect(width=438, height=900)
-    ui.navigate_panel('#settings-kb-merge-job-meta')
-    ui.js("const s=document.querySelector('#settings-tabs'),b=document.querySelector('#settings-tab-kb');const sr=s.getBoundingClientRect(),br=b.getBoundingClientRect();if(br.right>sr.right)s.scrollLeft+=br.right-sr.right;else if(br.left<sr.left)s.scrollLeft-=sr.left-br.left;document.querySelector('#settings-kb-merge-job-meta').scrollIntoView({block:'start'});return true;")
-    time.sleep(0.2)
-    ui.snapshot(output, 'narrow-dialog-kb-merge-cancelled', 438, 900, verify=False)
-    ui.check('narrow merge job status and source unchanged text is reachable', """(() => {
-          const meta=document.querySelector('#settings-kb-merge-job-meta');
-          const rect=meta.getBoundingClientRect();
-          return meta.textContent.includes('status cancelled') && rect.top<window.innerHeight
-            && rect.bottom>0 && rect.left>=-1 && rect.right<=window.innerWidth+1;
-        })()""")
+    snapshot_kb_438(
+        ui, output, 'narrow-dialog-kb-merge-cancelled', 'narrow merge job status and source unchanged text is reachable',
+        '#settings-kb-merge-job-meta', '#settings-kb-merge-details',
+        "target.textContent.includes('job_id '+" + json.dumps(second_cancel_job) + "+' · status cancelled')")
     second_cancel_digest = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.merge.plan'&&x.result).result.plan_digest;")
     selected_read = False
     for _ in range(20):
@@ -228,15 +210,17 @@ def exercise_kb_workspace_merge_jobs(ui: Any, output: Path) -> tuple[str, str]:
     ui.js("document.querySelector('#settings-kb-merge-jobs').scrollIntoView({block:'start'});return true;")
     time.sleep(0.2)
     ui.snapshot(output, 'desktop-dialog-kb-merge-list-get', 1440, 1000, verify=False)
-    ui.driver.set_window_rect(width=438, height=900)
-    ui.navigate_panel('#settings-kb-merge-jobs')
-    ui.js("const s=document.querySelector('#settings-tabs'),b=document.querySelector('#settings-tab-kb');const sr=s.getBoundingClientRect(),br=b.getBoundingClientRect();if(br.right>sr.right)s.scrollLeft+=br.right-sr.right;else if(br.left<sr.left)s.scrollLeft-=sr.left-br.left;document.querySelector('#settings-kb-merge-jobs').scrollIntoView({block:'start'});return true;")
-    time.sleep(0.2)
-    ui.snapshot(output, 'narrow-dialog-kb-merge-list-get', 438, 900, verify=False)
-    ui.check('narrow merge list/get evidence has no horizontal overflow', """(() => {
-          const jobs=document.querySelector('#settings-kb-merge-jobs');
-          return jobs.scrollWidth<=jobs.clientWidth+1
-            && document.documentElement.scrollWidth<=window.innerWidth+1
-            && jobs.textContent.includes(""" + json.dumps(second_cancel_job) + """);
+    # Frame the listed job we actually opened, not a second copy of its detail screenshot.
+    card_index = ui.js("const cards=[...document.querySelector('#settings-kb-merge-jobs').children];"
+                       "return 1+cards.findIndex(card=>card.textContent.includes(" + json.dumps(second_cancel_job) + "));")
+    assert card_index, 'opened merge job must remain listed'
+    snapshot_kb_438(
+        ui, output, 'narrow-dialog-kb-merge-list-get', 'narrow merge list/get evidence has no horizontal overflow',
+        f'#settings-kb-merge-jobs > :nth-child({card_index})', '#settings-kb-merge-details', """(() => {
+          const jobs=target.parentElement, meta=document.querySelector('#settings-kb-merge-job-meta');
+          const id=""" + json.dumps(second_cancel_job) + """;
+          return jobs.scrollWidth<=jobs.clientWidth+1 && target.textContent.includes('job_id '+id)
+            && target.querySelector('strong')?.textContent.includes('cancelled') && target.querySelector('button')
+            && meta.textContent.includes('job_id '+id+' · status cancelled');
         })()""")
     return initial_merge_source_digest, second_cancel_job

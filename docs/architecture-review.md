@@ -96,7 +96,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-journeys"></a>
 
-**浏览器烟测按旅程拆分（进行中）**：[Search Allow](../scripts/browser_smoke_search_allow.py) 已单独拆出。[Provider 续接设置](../scripts/browser_smoke_provider_continuation.py#L9-L58) 现独立承载 Responses 动态工具、思考挡位更新、未加密推理回放、能力矩阵和 Anthropic Thinking 五个既有模式；主脚本从 9,869 行降至 9,569 行，默认旅程仍[复用动态工具检查](../scripts/browser_smoke_catalog_settings.py#L227)。[默认目录设置](#browser-smoke-catalog-settings)、[历史／用量](#browser-smoke-history-usage)、[Harness 设置](#browser-smoke-harness-settings-journey)、[Team 只读概览](#browser-smoke-team-overview-journey)、[Team 初次入队与阻塞编辑](#browser-smoke-team-queue-admission-journey)、[Team 认领与忙拒绝](#browser-smoke-team-queue-claim-journey)、[Team 正向重新入队](#browser-smoke-team-redispatch-journey)、[Team 禁止状态回退](#browser-smoke-team-status-guard-journey)、[Team 438px 只读队列](#browser-smoke-team-narrow-journey)、[个人计划只读旅程](#browser-smoke-personal-plan-journey)、[Team 共享黑板](#browser-smoke-team-blackboard-journey)、[Team 空闲停止](#browser-smoke-team-idle-stop-journey)、[Team 438px 活动区](#browser-smoke-team-narrow-activity-journey)、[Team 自动派发专用成员](#browser-smoke-team-auto-member-journey)、[Team 共享自动准入](#browser-smoke-team-auto-admission-journey)、[Team 自动成功读回](#browser-smoke-team-auto-success-journey)、[Team 438px 终态卡片](#browser-smoke-team-auto-narrow-journey)、[Team 受控 503 终态读回](#browser-smoke-team-auto-failure-readback-journey)、[Team 显式成员工具与活动](#browser-smoke-team-member-tool-journey)、[工作区资料库基础旅程](#browser-smoke-kb-workspace-basics-journey)、[工作区资料库首条审核](#browser-smoke-kb-workspace-first-approval-journey)、[工作区资料库保存修订](#browser-smoke-kb-workspace-saved-revision-journey)、[工作区资料库显式拒绝](#browser-smoke-kb-workspace-rejection-journey)、[工作区资料库陈旧审批](#browser-smoke-kb-workspace-stale-approval-journey)、[工作区资料库首条证据审批](#browser-smoke-kb-workspace-first-evidence-journey)、[工作区资料库同 ID 证据修改审批](#browser-smoke-kb-workspace-evidence-modification-journey)、[工作区资料库省略证据的审批](#browser-smoke-kb-workspace-evidence-omission-journey)、[工作区资料库显式清空证据的审批](#browser-smoke-kb-workspace-evidence-clear-journey)、[清空后的标题恢复](#browser-smoke-kb-workspace-title-restore-journey)、[已拒绝提案的重选](#browser-smoke-kb-workspace-rejected-reselect-journey)、[公共审核取景](#browser-smoke-kb-review-layout-journey)、[空证据取景](#browser-smoke-kb-empty-evidence-layout-journey)、[标签列表取景](#browser-smoke-kb-tagged-list-layout-journey)及[分页、过滤与搜索](#browser-smoke-kb-filtered-search-journey)也已拆出，其余默认旅程仍待处理；不改产品、模式优先级、隔离夹具或 [WebUI 烟测约束](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
+**浏览器烟测按旅程拆分（进行中）**：[Search Allow](../scripts/browser_smoke_search_allow.py) 已单独拆出。[Provider 续接设置](../scripts/browser_smoke_provider_continuation.py#L9-L58) 现独立承载 Responses 动态工具、思考挡位更新、未加密推理回放、能力矩阵和 Anthropic Thinking 五个既有模式；主脚本从 9,869 行降至 9,569 行，默认旅程仍[复用动态工具检查](../scripts/browser_smoke_catalog_settings.py#L227)。[默认目录设置](#browser-smoke-catalog-settings)、[历史／用量](#browser-smoke-history-usage)、[Harness 设置](#browser-smoke-harness-settings-journey)、[Team 只读概览](#browser-smoke-team-overview-journey)、[Team 初次入队与阻塞编辑](#browser-smoke-team-queue-admission-journey)、[Team 认领与忙拒绝](#browser-smoke-team-queue-claim-journey)、[Team 正向重新入队](#browser-smoke-team-redispatch-journey)、[Team 禁止状态回退](#browser-smoke-team-status-guard-journey)、[Team 438px 只读队列](#browser-smoke-team-narrow-journey)、[个人计划只读旅程](#browser-smoke-personal-plan-journey)、[Team 共享黑板](#browser-smoke-team-blackboard-journey)、[Team 空闲停止](#browser-smoke-team-idle-stop-journey)、[Team 438px 活动区](#browser-smoke-team-narrow-activity-journey)、[Team 自动派发专用成员](#browser-smoke-team-auto-member-journey)、[Team 共享自动准入](#browser-smoke-team-auto-admission-journey)、[Team 自动成功读回](#browser-smoke-team-auto-success-journey)、[Team 438px 终态卡片](#browser-smoke-team-auto-narrow-journey)、[Team 受控 503 终态读回](#browser-smoke-team-auto-failure-readback-journey)、[Team 显式成员工具与活动](#browser-smoke-team-member-tool-journey)、[工作区资料库基础旅程](#browser-smoke-kb-workspace-basics-journey)、[工作区资料库首条审核](#browser-smoke-kb-workspace-first-approval-journey)、[工作区资料库保存修订](#browser-smoke-kb-workspace-saved-revision-journey)、[工作区资料库显式拒绝](#browser-smoke-kb-workspace-rejection-journey)、[工作区资料库陈旧审批](#browser-smoke-kb-workspace-stale-approval-journey)、[工作区资料库首条证据审批](#browser-smoke-kb-workspace-first-evidence-journey)、[工作区资料库同 ID 证据修改审批](#browser-smoke-kb-workspace-evidence-modification-journey)、[工作区资料库省略证据的审批](#browser-smoke-kb-workspace-evidence-omission-journey)、[工作区资料库显式清空证据的审批](#browser-smoke-kb-workspace-evidence-clear-journey)、[清空后的标题恢复](#browser-smoke-kb-workspace-title-restore-journey)、[已拒绝提案的重选](#browser-smoke-kb-workspace-rejected-reselect-journey)、[公共审核取景](#browser-smoke-kb-review-layout-journey)、[空证据取景](#browser-smoke-kb-empty-evidence-layout-journey)、[标签列表取景](#browser-smoke-kb-tagged-list-layout-journey)、[分页、过滤与搜索](#browser-smoke-kb-filtered-search-journey)及[关联关系快照与分页](#browser-smoke-kb-incidents-journey)也已拆出，其余默认旅程仍待处理；不改产品、模式优先级、隔离夹具或 [WebUI 烟测约束](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
 - 同一套 Core/WebUI 二进制在隔离回环夹具上运行真实 Firefox，拆分前后五个模式均通过：105 项检查的名称与顺序、14 张截图的名称与尺寸、39 条设置与会话思考挡位 RPC 的顺序及归一化参数和回执一致。无模型请求或 Provider 探测；脚本请求的窄窗宽度为 438，实际窄屏截图宽 500 px，不把它视为 438 或 360 CSS px 的验证。
 
 <a id="browser-smoke-catalog-settings"></a>
@@ -216,7 +216,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-workspace-basics-journey"></a>
 
-**默认工作区资料库基础旅程（已拆出）**：[基础助手](../scripts/browser_smoke_kb_workspace.py#L9-L93)原样承载原生资料库首读、分类创建／CAS 改名／空父级移动、标签创建与条目创建／打开／更新，主入口净减 81 行。[调用点](../scripts/browser_smoke_webui.py#L3830-L3834)仍紧接 Team，原样把分类／标签 ID 交还[后续列表及搜索](../scripts/browser_smoke_webui.py#L3969-L4003)。不动审核、全局资料库和按需加载场景，不加夹具、校验层或兼容模式；不改产品与 [S-2 的 KB 保留范围](tier3-slimming-plan.md)。
+**默认工作区资料库基础旅程（已拆出）**：[基础助手](../scripts/browser_smoke_kb_workspace.py#L9-L93)原样承载原生资料库首读、分类创建／CAS 改名／空父级移动、标签创建与条目创建／打开／更新，主入口净减 81 行。[调用点](../scripts/browser_smoke_webui.py#L3842)仍紧接 Team，原样把分类／标签 ID 交还[后续列表及搜索](#browser-smoke-kb-filtered-search-journey)。不动审核、全局资料库和按需加载场景，不加夹具、校验层或兼容模式；不改产品与 [S-2 的 KB 保留范围](tier3-slimming-plan.md)。
 
 - 同一套 Core/WebUI 的完整默认 Firefox 前后各通过 519 项（本段连续 6 项），99 张截图的名称、顺序和尺寸一致。后续审核、分类／标签过滤及按标签搜索仍通过。聚焦回环前后各通过 9 项（含 3 项准备）；归一化临时 ID 后，37 条工作区 KB RPC 的方法、顺序与参数一致，均为 HTTP 200，只有原 6 次写请求。同一分类按实际 CAS 回执修订 `1→2→3`（移动请求指定空父级，分类原已在根）；创建条目省略 `confidence`，读回默认 `0.5`，提交未改内容的更新后修订仍为 `1`。原生页面显示标签名，编辑字段和写请求仍使用同一标签 UUID；三次独立认证只读确认分类、标签及条目与浏览器回执一致。聚焦无合成模型请求、探测、页面或清理错误；完整默认仍为 16 次合成尝试（含一次预期 503）及 2 次探测。52 项脚本单测通过，未运行旧 Core 或深测。
 
@@ -363,7 +363,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-tagged-list-layout-journey"></a>
 
-**默认工作区资料库标签列表取景（已拆出）**：[列表助手](../scripts/browser_smoke_kb_workspace.py#L526-L561)原样承载桌面列表图、既有的真实 438px 检查和列表窄图，再恢复桌面。主入口净减 33 行；[原位调用](../scripts/browser_smoke_webui.py#L3880-L3883)仍在两张非列表取景之后，分页前等待留在主入口。未增断言、重试或兼容层，不改列表数据、产品、隔离夹具或后续过滤和搜索。
+**默认工作区资料库标签列表取景（已拆出）**：[列表助手](../scripts/browser_smoke_kb_workspace.py#L526-L561)原样承载桌面列表图、既有的真实 438px 检查和列表窄图，再恢复桌面。主入口净减 33 行；[原位调用](../scripts/browser_smoke_webui.py#L3885-L3888)仍在两张非列表取景之后，分页前等待留在主入口。未增断言、重试或兼容层，不改列表数据、产品、隔离夹具或后续过滤和搜索。
 
 - 复用上一轮完成校正后的同哈希、仅回环 Firefox 聚焦原件，改后直接调用真实助手。两侧各通过 38 项检查、产出 12 张图；桌面列表和窄屏列表仍为 1440×914、438×611，另一张非列表标签窄图仍是 500×814。原生列表卡片的 ID 对应所选条目，标题、标签和「打开详情」可见、可达且无横溢。两侧的两次列表截图均不改各自滚位，恢复 1440×914；500px、缺标签和详情按钮不可达三个反例仍被拒绝，受控失败也复位。
 
@@ -373,11 +373,19 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-filtered-search-journey"></a>
 
-**默认工作区资料库分页、过滤与搜索**：[资料库烟测模块](../scripts/browser_smoke_kb_workspace.py#L564-L609)现负责验证每页条数、标签与分类过滤，以及按标签搜索。四项检查与五处等待原样保留；[主入口](../scripts/browser_smoke_webui.py#L3882-L3885)仍在列表取景恢复桌面并等待 0.2 秒后运行这段检查，然后才建立图谱夹具。不改产品、RPC 或截图。
+**默认工作区资料库分页、过滤与搜索**：[资料库烟测模块](../scripts/browser_smoke_kb_workspace.py#L564-L609)现负责验证每页条数、标签与分类过滤，以及按标签搜索。四项检查与五处等待原样保留；[主入口](../scripts/browser_smoke_webui.py#L3886-L3889)仍在列表取景恢复桌面并等待 0.2 秒后运行这段检查，然后才建立图谱夹具。不改产品、RPC 或截图。
 
 仅回环的 Firefox 对照中，拆分前后均依次发出三次 `kb.item.list`（每页 10 条、加标签 ID、保留标签并加分类 ID）和一次 `kb.search`；目标区间没有其他请求。过滤后的详情仍可用，按同一标签搜索命中同一条目，列表和搜索均显示「第 1–1 / 共 1 条」，前后页按钮均禁用。每侧在操作前后分别读回条目、列表、标签、分类与历史，五份结果逐值不变。
 
 复用前一版已通过的默认 Firefox 报告；同一组封存二进制只运行一次改后旅程。第 331–334 项仍是上述四项检查。归一化临时 ID 后，全部 520 项检查的名称与顺序、99 张截图的名称、顺序与尺寸一致（未比较像素）；无页面或清理错误。52 项脚本单测通过。本批未运行旧 Core、Office 或深测。
+
+<a id="browser-smoke-kb-incidents-journey"></a>
+
+**默认工作区资料库关联关系**：[快照场景](../scripts/browser_smoke_kb_incidents.py#L12-L166)打开有三条关系的条目，对照详情快照和显式查询中的方向与排序。[分页场景](../scripts/browser_smoke_kb_incidents.py#L169-L344)用 21 条关系验证跨页、按逻辑方向过滤，以及另一个标签页写入后如何清空旧页并重新读取。[主入口](../scripts/browser_smoke_webui.py#L3947-L3951)按原顺序调用这两段；后续历史修订与图谱浏览仍使用原有的三个条目 ID。
+
+复用上一版默认 Firefox 报告，整批只跑一次改后默认旅程。两版第 335–358 项均通过：三条直接关系的角色与顺序吻合；21 条关系分为 20＋1 两页；筛选入边得到 14 条；同伴写入后旧页清空、翻页禁用，显式刷新从第一页重读。RPC 次数由原断言在操作窗口内核对，结束页证据不是整段调用日志。
+
+本段七张截图中，三张桌面图为 1440×914，四张窄图为 500×814；请求宽度 438 不作为实测覆盖。52 项相关脚本单测通过，未运行 Office、旧 Core 或深测。
 
 <a id="browser-smoke-model-binding"></a>
 

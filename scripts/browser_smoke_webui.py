@@ -37,6 +37,7 @@ from browser_smoke_kb_workspace import (
     exercise_kb_workspace_evidence_clear,
     exercise_kb_workspace_evidence_modification,
     exercise_kb_workspace_evidence_omission,
+    exercise_kb_workspace_filtered_list_and_search,
     exercise_kb_workspace_first_approval,
     exercise_kb_workspace_first_evidence_approval,
     exercise_kb_workspace_rejection,
@@ -3880,51 +3881,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         ui.snapshot(output, 'narrow-dialog-kb-tagged', 438, 900, verify=False)
         exercise_kb_workspace_tagged_list_layout(ui, output)
         time.sleep(0.2)
-        ui.js("const s=document.querySelector('#settings-kb-item-page-size');s.value='10';s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-        base.wait_for('kb item page size applied', lambda: ui.js(
-            "return [...window.smokeObservations.rpc].some(x=>x.method==='kb.item.list'&&x.params.limit===10);"))
-        ui.check('kb item page size and boundaries come from response total', """(() => {
-          const list=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.list'&&x.result);
-          const info=document.querySelector('#settings-kb-item-page-info').textContent;
-          return !!list && list.result.total>=1 && list.params.limit===10
-            && /1–1/.test(info) && document.querySelector('#settings-kb-item-prev').disabled
-            && document.querySelector('#settings-kb-item-next').disabled;
-        })()""")
-        ui.type('#settings-kb-item-tag-filter', 'smoke-tag')
-        ui.click('#settings-kb-item-filter-apply')
-        base.wait_for('kb item tag filter applies UUID', lambda: ui.js(
-            "return [...window.smokeObservations.rpc].some(x=>x.method==='kb.item.list'&&x.params.tag_ids?.length);"))
-        ui.check('kb item tag filter submits the selected tag UUID', """(() => {
-          const list=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.list'&&x.result);
-          return !!list && JSON.stringify(list.params.tag_ids)===JSON.stringify([""" + json.dumps(tag_id) + """]);
-        })()""")
-        ui.js("const s=document.querySelector('#settings-kb-item-filter-category');s.value=" + json.dumps(category_id) + ";s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-        base.wait_for('kb item category filter applies', lambda: ui.js(
-            "return [...window.smokeObservations.rpc].some(x=>x.method==='kb.item.list'&&x.params.category_id);"))
-        ui.check('kb item category filter is explicit and keeps the current item usable', """(() => {
-          const list=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.list'&&x.result);
-          return !!list && list.params.category_id===""" + json.dumps(category_id) + """
-            && document.querySelector('#settings-kb-item-detail').hidden===false;
-        })()""")
-        base.wait_for('kb item filters settled', lambda: ui.js(
-            "return document.querySelector('#settings-kb-status').textContent.includes('条目页已读取');"))
-        ui.js("document.querySelector('#settings-kb-search-details').open=true;return true;")
-        ui.type('#settings-kb-search-query', 'Smoke knowledge')
-        ui.type('#settings-kb-search-tag-filter', 'smoke-tag')
-        ui.js("const s=document.querySelector('#settings-kb-search-page-size');s.value='10';s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-        ui.click('#settings-kb-search')
-        base.wait_for('kb search results appear', lambda: ui.js(
-            "return document.querySelector('#settings-kb-search-results').textContent.includes('Smoke knowledge item');"))
-        ui.check('kb search uses UUID tag filter, page size and returns a hit', """(() => {
-          const search=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.search'&&x.result);
-          return !!search && search.params.scope==='workspace' && search.result.hits.length>0
-            && JSON.stringify(search.params.tag_ids)===JSON.stringify([""" + json.dumps(tag_id) + """])
-            && search.params.limit===10
-            && document.querySelector('#settings-kb-search-page-info').textContent.includes('共 1 条')
-            && document.querySelector('#settings-kb-search-prev').disabled
-            && document.querySelector('#settings-kb-search-next').disabled
-            && !document.querySelector('#settings-panel-kb').textContent.includes('localStorage');
-        })()""")
+        exercise_kb_workspace_filtered_list_and_search(ui, tag_id, category_id)
         def graph_create_item(title):
             ui.js("""(() => {
               const set=(id,value)=>{const e=document.querySelector(id);if(e){e.value=value;e.dispatchEvent(new Event('input',{bubbles:true}));}};

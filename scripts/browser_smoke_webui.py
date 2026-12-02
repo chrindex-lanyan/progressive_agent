@@ -39,6 +39,7 @@ from browser_smoke_kb_workspace import (
     exercise_kb_workspace_first_approval,
     exercise_kb_workspace_first_evidence_approval,
     exercise_kb_workspace_rejection,
+    exercise_kb_workspace_reselect_rejected_proposal,
     exercise_kb_workspace_restore_title_after_evidence_clear,
     exercise_kb_workspace_saved_revision,
     exercise_kb_workspace_stale_approval,
@@ -3850,15 +3851,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 exercise_kb_workspace_evidence_omission(ui)
                 exercise_kb_workspace_evidence_clear(ui, item_updates_before_review)
                 exercise_kb_workspace_restore_title_after_evidence_clear(ui, output)
-                # The stale pending proposal was rejected to unblock evidence creates.
-                # Re-select its durable rejected record for the existing narrow
-                # detail checks instead of expecting the old pending selection.
-                ui.js("const s=document.querySelector('#settings-kb-review-status-filter');s.value='rejected';s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-                base.wait_for('evidence scenario lists rejected external proposal', lambda: ui.js(
-                    "return document.querySelector('#settings-kb-review-list').textContent.includes('Smoke review external CAS');"))
-                ui.js("const card=[...document.querySelectorAll('#settings-kb-review-list li')].find(li=>li.textContent.includes('Smoke review external CAS'));if(card)card.querySelector('button').click();return !!card;")
-                base.wait_for('evidence scenario restores rejected external proposal detail', lambda: ui.js(
-                    "return document.querySelector('#settings-kb-review-detail').hidden===false&&document.querySelector('#settings-kb-review-diff').textContent.includes('候选：Smoke KB body external pending.');"))
+                exercise_kb_workspace_reselect_rejected_proposal(ui)
             else:
                 ui.check('old Core without evidence candidate field hides editor and base KB remains usable', """(() => {
                   return document.querySelector('#settings-kb-candidate-evidence').hidden===true

@@ -427,3 +427,15 @@ def exercise_kb_workspace_restore_title_after_evidence_clear(ui, output):
     ui.js("document.querySelector('#settings-kb-items-details').open=true;document.querySelector('#settings-kb-candidate-evidence').scrollIntoView({block:'start'});return true;")
     time.sleep(0.2)
     ui.snapshot(output, 'desktop-dialog-kb-evidence', 1440, 1000, verify=False)
+
+
+def exercise_kb_workspace_reselect_rejected_proposal(ui):
+    # The stale pending proposal was rejected to unblock evidence creates.
+    # Re-select its durable rejected record for the existing narrow
+    # detail checks instead of expecting the old pending selection.
+    ui.js("const s=document.querySelector('#settings-kb-review-status-filter');s.value='rejected';s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
+    base.wait_for('evidence scenario lists rejected external proposal', lambda: ui.js(
+        "return document.querySelector('#settings-kb-review-list').textContent.includes('Smoke review external CAS');"))
+    ui.js("const card=[...document.querySelectorAll('#settings-kb-review-list li')].find(li=>li.textContent.includes('Smoke review external CAS'));if(card)card.querySelector('button').click();return !!card;")
+    base.wait_for('evidence scenario restores rejected external proposal detail', lambda: ui.js(
+        "return document.querySelector('#settings-kb-review-detail').hidden===false&&document.querySelector('#settings-kb-review-diff').textContent.includes('候选：Smoke KB body external pending.');"))

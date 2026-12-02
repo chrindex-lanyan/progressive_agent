@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import browser_smoke_artifacts as artifacts  # noqa: E402
 import browser_smoke_catalog_settings as catalog_settings  # noqa: E402
+import browser_smoke_conversation_layout as conversation_layout  # noqa: E402
 import browser_smoke_input_document_previews as input_previews  # noqa: E402
 import browser_smoke_webui as webui  # noqa: E402
 from browser_smoke_kb_layout import snapshot_kb_438, snapshot_settings_438  # noqa: E402
@@ -726,6 +727,55 @@ class BrowserPluginRestartTests(unittest.TestCase):
                 endpoint = catalog_settings.exercise_plugin_restart(ui, caps, 'old', None, None, None)
                 self.assertEqual(endpoint, 'old')
                 self.assertEqual(ui.report, {'plugin_restart': {'skipped': 'plugin.status/plugin.restart capability absent'}})
+
+
+class ConversationLayoutCaptureTests(unittest.TestCase):
+    def test_narrow_zoom_is_only_used_for_clamped_windows(self):
+        for width, outer in ((420, 560), (438, 584)):
+            for native in (True, False):
+                with self.subTest(width=width, native=native):
+                    ui = webui.Browser(Mock(), {})
+                    with (patch.object(ui, 'js', return_value=width if native else 500),
+                          patch.object(ui, 'set_page_zoom') as zoom):
+                        changed = ui.set_438px_viewport() if width == 438 else ui.set_narrow_viewport(width)
+                    self.assertEqual(changed, not native)
+                    self.assertEqual([call.kwargs for call in ui.driver.set_window_rect.call_args_list],
+                                     [{'width': w, 'height': 900} for w in ([width] if native else [width, outer])])
+                    if native:
+                        zoom.assert_not_called()
+                    else:
+                        zoom.assert_called_once_with(4 / 3)
+
+    def test_measured_frame_follows_conversation_without_resizing_or_saving_wrong_png(self):
+        ui = webui.Browser(Mock(), {'screenshots': []})
+        # A 1x1 PNG is a valid image, but cannot substantiate a 420px layout.
+        ui.driver.screenshot.return_value = ('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8'
+                                             '/x8AAwMCAO+jWZkAAAAASUVORK5CYII=')
+        with tempfile.TemporaryDirectory() as directory, patch.object(ui, 'js') as scroll:
+            with self.assertRaisesRegex(webui.base.Failure, 'PNG dimensions differ'):
+                ui.snapshot(Path(directory), 'narrow', 420, 900, expected_size=[420, 611])
+            self.assertFalse((Path(directory) / 'narrow.png').exists())
+        ui.driver.set_window_rect.assert_not_called()
+        scroll.assert_called_once()
+        self.assertIn('scrollTop=e.scrollHeight', scroll.call_args.args[0])
+        self.assertIs(scroll.call_args.args[1], True)
+        ui.driver.screenshot.assert_called_once_with(format='base64', full=False)
+        self.assertEqual(ui.report['screenshots'], [])
+
+    def test_failed_inspector_frame_restores_zoom_and_desktop(self):
+        ui = Mock()
+        ui.report = {}
+        ui.set_narrow_viewport.return_value = True
+        sizes = iter(([420, 613], [420, 611]))
+        ui.js.side_effect = lambda script: next(sizes) if "matchMedia('(width: 420px)')" in script else None
+        ui.snapshot.side_effect = [None, None, None, RuntimeError('inspector frame failed')]
+        with self.assertRaisesRegex(RuntimeError, 'inspector frame failed'):
+            conversation_layout.exercise_conversation_layout(ui, None)
+        calls = ui.snapshot.call_args_list
+        self.assertEqual([c.args[1] for c in calls], ['desktop', 'desktop-settings', 'narrow', 'narrow-settings'])
+        self.assertEqual([c.kwargs['expected_size'] for c in calls], [None, None, [420, 613], [420, 611]])
+        ui.set_page_zoom.assert_called_once_with(1)
+        ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
 
 
 if __name__ == "__main__":

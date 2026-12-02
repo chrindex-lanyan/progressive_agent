@@ -41,6 +41,7 @@ from browser_smoke_kb_incidents import (
     exercise_kb_incident_pagination,
     exercise_kb_incident_snapshot,
 )
+from browser_smoke_kb_peer_grants import exercise_kb_peer_grants
 from browser_smoke_kb_workspace import (
     exercise_kb_workspace_basics,
     exercise_kb_workspace_empty_evidence_layout,
@@ -3971,84 +3972,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         exercise_kb_archive(ui, output, caps_now, second_cancel_job, report)
         exercise_kb_workspace_merge_update(
             ui, output, graph_grand_id, initial_merge_source_digest, graph_select_item)
-        # A second real tab shares the login cookie and client reference, but
-        # owns its own KB cache. Observe actual Core frames without fabricating
-        # events, requests or application state.
-        revocation_primary = ui.driver.current_window_handle
-        ui.driver.execute_script("window.open(arguments[0], '_blank');", script_args=[endpoint])
-        base.wait_for('peer Grant tab created', lambda: len(ui.driver.window_handles) == 2)
-        revocation_peer = next(handle for handle in ui.driver.window_handles if handle != revocation_primary)
-        ui.driver.switch_to_window(revocation_peer)
-        base.wait_for('peer Grant tab authenticated', lambda: ui.js(
-            "return document.querySelector('#app-view')&&!document.querySelector('#app-view').hidden;"))
-        observe(ui)
-        ui.open_workspace_settings(js=True)
-        ui.click('#settings-tab-kb')
-        base.wait_for('peer workspace KB ready', lambda: ui.js(
-            "return document.querySelector('#settings-kb-summary').textContent.includes('workspace')&&!document.querySelector('#settings-kb-refresh').disabled;"))
-        ui.select('#settings-kb-scope', 'global')
-        base.wait_for('peer global item ready', lambda: ui.js(
-            "return document.querySelector('#settings-kb-items').textContent.includes('Graph grand');"))
-        graph_select_item('Graph grand')
-        ui.check('peer tab holds its own global body copy', "document.querySelector('#settings-kb-item-body').value==='Graph body for Graph grand updated by conservative merge'")
-        ui.type('#settings-kb-item-body', ' unsaved peer edit')
-        with fixture.lock:
-            revocation_requests_before = fixture.count
-        ui.driver.switch_to_window(revocation_primary)
-        current_read_grant = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='grant.list'&&x.result)?.result.grants.find(x=>x.scope==='read')?.grant_id;")
-        base.require(isinstance(current_read_grant, str), 'global read grant must be observed before revocation')
-        ui.select('#settings-kb-grant-select', current_read_grant)
-        ui.click('#settings-kb-grant-revoke')
-        base.wait_for('global body read grant revoked', lambda: ui.js(
-            "return window.smokeObservations.rpc.some(x=>x.method==='grant.revoke'&&x.result?.revoked&&x.params.grant_id===" + json.dumps(current_read_grant) + ");"))
-        ui.check('revocation purges global body summary list and copied edit fields', """(() => {
-          return document.querySelector('#settings-kb-summary').textContent==='尚未读取。'
-            && !document.querySelector('#settings-kb-items').textContent.includes('Graph grand')
-            && document.querySelector('#settings-kb-item-detail-json').textContent===''
-            && document.querySelector('#settings-kb-item-body').value===''
-            && document.querySelector('#settings-kb-item-title').value===''
-            && document.querySelector('#settings-kb-item-detail').hidden;
-        })()""")
-        ui.driver.switch_to_window(revocation_peer)
-        ui.check('peer tab receives the actual client Grant revocation event', "window.smokeObservations.grantEvents.some(e=>e.grant_id===" + json.dumps(current_read_grant) + "&&e.scope==='read'&&e.target==='global')")
-        ui.check('peer revocation clears body and unsaved copies without another mutation', """(() => {
-          return document.querySelector('#settings-kb-summary').textContent==='尚未读取。'
-            && !document.querySelector('#settings-kb-items').textContent.includes('Graph grand')
-            && document.querySelector('#settings-kb-item-detail-json').textContent===''
-            && document.querySelector('#settings-kb-item-body').value===''
-            && document.querySelector('#settings-kb-item-title').value===''
-            && document.querySelector('#settings-kb-item-detail').hidden
-            && !window.smokeObservations.rpc.some(x=>x.method==='grant.revoke'||x.method==='grant.grant');
-        })()""")
-        ui.js("document.querySelector('#settings-kb-summary').scrollIntoView({block:'start'});return true;")
-        ui.snapshot(output, 'desktop-dialog-kb-peer-revoked', 1440, 1000, follow_bottom=False)
-        ui.snapshot(output, 'narrow-dialog-kb-peer-revoked', 438, 900, follow_bottom=False)
-        ui.driver.close()
-        ui.driver.switch_to_window(revocation_primary)
-        count(revocation_requests_before, 'two-window revocation adds no model requests')
-        ui.js("document.querySelector('#settings-kb-grants').scrollIntoView({block:'start'});return true;")
-        ui.snapshot(output, 'desktop-dialog-kb-revoked', 1440, 1000, follow_bottom=False)
-        ui.snapshot(output, 'narrow-dialog-kb-revoked', 438, 900, follow_bottom=False)
-        ui.click('#settings-kb-grant-read')
-        ui.check('regrant read leaves old body cleared until explicit refresh', """(() => {
-          const grants=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='grant.list'&&x.result)?.result.grants||[];
-          return grants.some(x=>x.scope==='read')&&!document.querySelector('#settings-kb-refresh').disabled
-            && document.querySelector('#settings-kb-item-detail-json').textContent===''
-            && document.querySelector('#settings-kb-item-body').value==='';
-        })()""")
-        ui.click('#settings-kb-refresh')
-        report['grant_revocation'] = {'global_body_cleared':True, 'copied_fields_cleared':True,
-                                    'merge_cache_cleared':True, 'explicit_regrant_refresh':True,
-                                    'peer_notification_received':True, 'peer_copies_cleared':True,
-                                    'peer_mutations':0, 'model_request_delta':0,
-                                    'real_provider_calls':0}
-        base.wait_for('merge target global visible', lambda: ui.js(
-            "return document.querySelector('#settings-kb-summary').textContent.includes('global')&&document.querySelector('#settings-kb-items').textContent.includes('Graph root');"))
-        ui.check('merge target global contains created items while merge is hidden outside workspace', """(() => {
-          return document.querySelector('#settings-kb-merge-details').hidden===true
-            && document.querySelector('#settings-kb-items').textContent.includes('Graph root')
-            && !window.smokeObservations.rpc.some(x=>x.method==='kb.merge.plan'&&x.params.source_scope!=='workspace');
-        })()""")
+        exercise_kb_peer_grants(
+            ui, output, endpoint, fixture, observe, graph_select_item, count, report)
         ui.click('#settings-collapse-all')
         ui.check('collapse-all folds help and advanced details while retaining active tabs', """(() => {
           const details=[...document.querySelectorAll('#settings-dialog details:not([data-tab-panel])')];

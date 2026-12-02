@@ -85,7 +85,7 @@ from browser_smoke_team_queue import (
     exercise_team_queue_forbidden_transitions, exercise_team_queue_redispatch,
     exercise_narrow_team_queue,
 )
-from browser_smoke_usage import capture_history_body, exercise_history_usage
+from browser_smoke_usage import capture_history_body, exercise_history_usage, exercise_session_replay
 
 # Required operator capabilities for this fixture; unrelated additions are allowed.
 FULL_WIRING_REQUIRED_CAPABILITIES = (
@@ -2726,18 +2726,6 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         ui.click('#session-list .session-item[data-session-id="' + sid + '"]')
         ui.check('selected session ' + sid, "document.querySelector('#session-list .is-selected')?.dataset.sessionId===" + json.dumps(sid))
 
-    def replay(n, requests):
-        ui.panel('#export-panel')
-        before = (workspace / 'doc.txt').stat().st_mtime_ns
-        ui.click('#replay-btn')
-        ui.check(str(n) + ' matching read-only replay snapshots', "(()=>{const r=document.querySelector('#replay-result'),items=[...r.querySelectorAll('.replay-item')];return items.length===" + str(n) + "&&items.every(x=>x.querySelector('.badge')?.textContent==='匹配：是')&&['可回放：是','已访问网络：否','已调用工具：否'].every(t=>[...r.querySelectorAll('.replay-summary .badge')].some(b=>b.textContent===t));})()")
-        ui.check('replay RPC preserves boolean evidence', """(() => {
-          const replay=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='session.replay'&&x.result)?.result;
-          return replay?.replayable===true&&replay.network_called===false&&replay.tools_called===false
-            &&replay.requests?.length===""" + str(n) + """&&replay.requests.every(x=>x.matches===true);
-        })()""")
-        count(requests, 'replay has no model side effects')
-        base.require((workspace / 'doc.txt').stat().st_mtime_ns == before, 'replay modified fixture')
 
     def export(mode):
         ui.panel('#export-panel')
@@ -2857,7 +2845,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     ui.panel('#model-panel')
     ui.check('highlight stays enabled without a redundant local switch', "!document.querySelector('#code-highlight')&&document.querySelector('.msg-assistant pre code')?.textContent===" + json.dumps(base.CODE) + "&&document.querySelectorAll('.code-keyword').length>0")
     doc_bytes, doc_mtime = (workspace / 'doc.txt').read_bytes(), (workspace / 'doc.txt').stat().st_mtime_ns
-    replay(3, 3)
+    exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)
     full, result = export('full')
     rr = result.get('replay', {})
     base.require(rr.get('network_called') is False and rr.get('tools_called') is False and len(rr.get('requests', [])) == 3 and all(x.get('matches') is True for x in rr['requests']), 'full offline replay mismatch')
@@ -2948,7 +2936,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     ui.check('manual GET probe JSON confirms no inference', "(()=>{try{const r=JSON.parse(document.querySelector('#model-probe-result').textContent);return r.reachable===true&&r.inference_called===false&&JSON.stringify(r).includes('browser-fixture');}catch{return false;}})()")
     count(3, 'probe exactly one GET no POST', 1)
     stopped('probe keeps stopped')
-    replay(3, 3)
+    exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)
     metadata, mr = export('metadata_only')
     base.assert_metadata_layout(metadata, sid1)
     mrr = mr.get('replay', {})
@@ -2956,7 +2944,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     base.require(mrr.get('replayable') is False and mrr.get('redacted') is True and mrr.get('network_called') is False and mrr.get('tools_called') is False and mrr.get('execution_authority') is False, 'metadata-only must not replay')
     base.require(full.read_bytes() == full_bytes, 'metadata export changed full archive')
     report['checks'].append('metadata-only decoded layout and offline non-replayability')
-    replay(3, 3)
+    exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)
 
     ui.close_inspector()
     ui.select('#session-lifecycle-filter', 'active')
@@ -3114,7 +3102,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     ui.check('first session tool history intact', "document.querySelectorAll('.msg-tool').length===2")
     base.require((workspace / 'doc.txt').read_bytes() == doc_bytes and (workspace / 'doc.txt').stat().st_mtime_ns == doc_mtime, 'first session file changed')
     reselect(sid2)
-    replay(2, 5)
+    exercise_session_replay(ui, sid2, 2, workspace, fixture, expected_posts=5)
     ui.close_inspector()
     count(5, 'final exactly five POST and one GET', 1)
     with fixture.lock:

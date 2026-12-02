@@ -111,3 +111,46 @@ def capture_history_body(ui, output):
         })(""" + json.dumps(base.FIRST_INPUT) + ')')
         ui.snapshot(output, 'history-body-narrow', 438, 900, preserve_scroll=True, expected_size=measured)
         ui.report['history_body_viewport'] = measured
+
+
+def exercise_session_replay(ui, session_id, n, workspace, fixture, *, expected_posts):
+    ui.panel('#export-panel')
+    doc = workspace / 'doc.txt'
+    mtime = doc.stat().st_mtime_ns
+    with fixture.lock:
+        attempts, probes, rejected_probes = fixture.attempts, fixture.probes, fixture.probe_rejected
+    start = ui.js('return window.smokeObservations.rpc.length;')
+    ui.click('#replay-btn')
+    reply = ui.check(f'{n} matching read-only replay snapshots', """(([start, sid, n]) => {
+      const calls=window.smokeObservations.rpc.slice(start).filter(c=>c.method==='session.replay');
+      if(calls.length!==1)return false;
+      const call=calls[0], r=call.result;
+      if(call.http!==200 || call.error || call.params?.session_id!==sid || r?.session_id!==sid
+        || !Array.isArray(r.requests) || r.requests.length!==n)return false;
+      const root=document.querySelector('#replay-result'), rows=root.querySelectorAll('.replay-item');
+      const badges=[...root.querySelectorAll('.replay-summary .badge')].map(b=>b.textContent);
+      if(rows.length!==n || !['可回放：是','已访问网络：否','已调用工具：否'].every(s=>badges.includes(s)))return false;
+      const match=r.requests.every(({snapshot_event_id:id,rebuilt_sha256:sha},i)=>{
+        const row=rows[i];
+        return typeof id==='string' && id.length>0 && /^[0-9a-f]{64}$/.test(sha)
+          && row.querySelector('.badge')?.textContent==='匹配：是'
+          && [...row.querySelectorAll('p')].some(p=>p.textContent==='快照事件 ID：'+id)
+          && row.querySelector('.replay-sha')?.textContent==='重建 SHA-256：'+sha;
+      });
+      return match && {rpc_id:call.id, result:r};
+    })(""" + json.dumps([start, session_id, n]) + ')')
+    result = reply['result']
+    label = 'replay RPC preserves boolean evidence'
+    base.require(result.get('replayable') is True and result.get('network_called') is False
+                 and result.get('tools_called') is False and all(q.get('matches') is True for q in result['requests']), label)
+    ui.report['checks'].append(label)
+    label = 'replay has no model side effects'
+    with fixture.lock:
+        base.require((fixture.count, fixture.attempts, fixture.probes, fixture.probe_rejected)
+                     == (expected_posts, attempts, probes, rejected_probes), label)
+    base.require(doc.stat().st_mtime_ns == mtime, 'replay modified fixture')
+    ui.report['checks'].append(label)
+    ui.report.setdefault('session_replays', []).append({
+        'rpc_id': reply['rpc_id'], 'session_id': session_id,
+        'snapshots': [{'event_id': q['snapshot_event_id'], 'sha256': q['rebuilt_sha256']} for q in result['requests']],
+    })

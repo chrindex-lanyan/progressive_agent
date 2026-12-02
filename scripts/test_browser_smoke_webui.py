@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import browser_smoke_artifacts as artifacts  # noqa: E402
 import browser_smoke_input_document_previews as input_previews  # noqa: E402
 import browser_smoke_webui as webui  # noqa: E402
+from browser_smoke_kb_history_audit import snapshot_kb_history_audit_438  # noqa: E402
 
 
 class BrowserTypingTests(unittest.TestCase):
@@ -63,7 +64,7 @@ class BrowserKbCaptureTests(unittest.TestCase):
         ):
             output = Path(directory)
             with self.assertRaisesRegex(webui.base.Failure, 'PNG dimensions differ'):
-                webui.snapshot_kb_history_audit_438(ui, output, 'narrow', 'layout', '#info', 'section', 'true')
+                snapshot_kb_history_audit_438(ui, output, 'narrow', 'layout', '#info', 'section', 'true')
             self.assertFalse((output / 'narrow.png').exists())
         self.assertEqual(ui.report['screenshots'], [])
         driver.screenshot.assert_called_once_with(format='base64', full=False)

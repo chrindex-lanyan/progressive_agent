@@ -316,7 +316,7 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
 
 
     def test_kb_audit_actor_filter_smoke_contract_is_present(self) -> None:
-        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        source = (ROOT / "scripts" / "browser_smoke_kb_history_audit.py").read_text(encoding="utf-8")
         for needle in [
             "'kb.audit.actor_filter' in caps_now and 'kb.audit.list' in caps_now",
             "settings-kb-audit-actor",

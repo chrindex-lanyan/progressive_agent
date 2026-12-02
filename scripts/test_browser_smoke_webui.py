@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import browser_smoke_artifacts as artifacts  # noqa: E402
 import browser_smoke_catalog_settings as catalog_settings  # noqa: E402
 import browser_smoke_conversation_layout as conversation_layout  # noqa: E402
+import browser_smoke_harness_settings as harness_settings  # noqa: E402
 import browser_smoke_input_document_previews as input_previews  # noqa: E402
 import browser_smoke_session_model as session_model  # noqa: E402
 import browser_smoke_skill_selection as skill_selection  # noqa: E402
@@ -903,6 +904,24 @@ class SkillViewportTests(unittest.TestCase):
             webui.capture_skill_settings_layout(ui, None)
         self.assertNotIn('narrow_438', ui.report['skills'])
         ui.set_page_zoom.assert_called_once_with(1)
+        ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
+
+
+class BudgetViewportTests(unittest.TestCase):
+    def test_both_limits_share_one_measured_frame_and_report(self) -> None:
+        ui = Mock()
+        ui.check.return_value = [438, 579]  # Height comes from this viewport, not the window request.
+        report = harness_settings.capture_cumulative_budget(ui, None)
+        ui.check.assert_called_once()
+        self.assertEqual(ui.set_narrow_viewport.call_args.args, (438,))
+        desktop, narrow = ui.snapshot.call_args_list
+        self.assertEqual(desktop.args, (None, 'desktop-cumulative-budget', 1440, 1000))
+        self.assertFalse(desktop.kwargs['follow_bottom'])
+        self.assertEqual(narrow.args, (None, 'narrow-cumulative-budget', 438, 900))
+        self.assertTrue(narrow.kwargs['preserve_scroll'])
+        self.assertEqual(narrow.kwargs['expected_size'], report['narrow_viewport'])
+        self.assertEqual(report['narrow_viewport'], [438, 579])
+        self.assertEqual(report['narrow_inner_width'], 438)
         ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
 
 

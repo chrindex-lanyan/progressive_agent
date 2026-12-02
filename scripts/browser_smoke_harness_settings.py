@@ -77,25 +77,7 @@ def exercise_harness_settings(ui, output, report, caps_now, settings_tabs):
             && document.querySelector('#settings-cumulative-tokens').value===''
             && JSON.parse(document.querySelector('#settings-cumulative-prices').value).length===0;
         })()""")
-    ui.snapshot(output, 'desktop-cumulative-budget', 1440, 1000, follow_bottom=False)
-    ui.driver.set_window_rect(width=438, height=900)
-    base.wait_for('cumulative budget narrow viewport', lambda: ui.js('return window.innerWidth<=500;'))
-    ui.js("document.querySelector('#settings-cumulative').scrollIntoView({block:'start'});return true;")
-    ui.check('cumulative budget limits are visible and contained at measured narrow viewport', """(() => {
-          const section=document.querySelector('#settings-cumulative');
-          const area=section.closest('.settings-body').getBoundingClientRect();
-          return window.innerWidth<=500 && section.scrollWidth<=section.clientWidth+1
-            && document.documentElement.scrollWidth<=window.innerWidth+1
-            && ['#settings-cumulative-requests','#settings-cumulative-tokens'].every(s=>{
-              const r=document.querySelector(s).getBoundingClientRect();
-              return r.width>=160 && r.left>=area.left && r.right<=area.right+1
-                && r.top>=area.top && r.bottom<=area.bottom;
-            });
-        })()""")
-    report['cumulative_budget'] = {'narrow_inner_width': ui.js('return window.innerWidth;'),
-                                   'real_provider_calls': 0}
-    ui.snapshot(output, 'narrow-cumulative-budget', 438, 900, follow_bottom=False)
-    ui.driver.set_window_rect(width=1440, height=1000)
+    report['cumulative_budget'] = capture_cumulative_budget(ui, output)
     revision_before = ui.js("return document.querySelector('#settings-system-revision').textContent;")
     ui.click('#settings-tab-system')
     ui.check('harness settings system shows revision and read-only facts', """(() => {
@@ -377,3 +359,22 @@ def capture_skill_settings_layout(ui: Browser, output: Path) -> int:
     skills.update(narrow_viewports=[source, form], narrow_widths=widths, narrow_438=widths == [438, 438])
     base.require(skills['narrow_438'], f'expected both skill-mode views at 438 CSS px, observed {widths}')
     return reopened
+
+
+def capture_cumulative_budget(ui: Browser, output: Path) -> dict:
+    """Keep both budget limits visible in the same measured settings frame."""
+    ui.snapshot(output, 'desktop-cumulative-budget', 1440, 1000, follow_bottom=False)
+    with narrow_viewport(ui, 438):
+        size = capture_438_target(
+            ui, output, 'narrow-cumulative-budget',
+            'cumulative budget limits are visible and contained at measured narrow viewport',
+            '#settings-cumulative > .settings-grid', '#settings-cumulative', """
+            [['requests','1000000'],['tokens','']].every(([key,value])=>{
+              const field=target.querySelector('#settings-cumulative-'+key);
+              if(!field?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})||field.value!==value)return false;
+              const r=field.getBoundingClientRect();
+              return r.width>=160 && r.height>0 && r.left>=targetRect.left && r.right<=targetRect.right+1
+                && r.top>=targetRect.top && r.bottom<=targetRect.bottom+1
+                && field.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+            })""")
+    return {'narrow_inner_width': size[0], 'narrow_viewport': size, 'real_provider_calls': 0}

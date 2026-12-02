@@ -415,3 +415,15 @@ def exercise_kb_workspace_evidence_clear(ui, item_updates_before_review):
                   return !!call && window.smokeObservations.rpc.filter(x=>x.method==='kb.evidence.add'||x.method==='kb.evidence.remove').length===0
                     && window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update').length===""" + str(item_updates_before_review + 1) + """;
                 })()""")
+
+
+def exercise_kb_workspace_restore_title_after_evidence_clear(ui, output):
+    ui.js("const e=document.querySelector('#settings-kb-item-title');e.value='Smoke knowledge item external';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
+    ui.click('#settings-kb-item-update')
+    base.wait_for('evidence scenario restores searchable active title', lambda: ui.js(
+        "return window.smokeObservations.rpc.some(x=>x.method==='kb.item.update'&&x.result&&x.result.item.title==='Smoke knowledge item external'&&Array.isArray(x.result.item.evidence)&&x.result.item.evidence.length===0);"))
+    ui.js("const c=document.querySelector('#settings-kb-candidate-evidence-enable');if(c&&!c.checked){c.checked=true;c.dispatchEvent(new Event('change',{bubbles:true}));}return true;")
+    ui.navigate_panel('#settings-kb-candidate-evidence')
+    ui.js("document.querySelector('#settings-kb-items-details').open=true;document.querySelector('#settings-kb-candidate-evidence').scrollIntoView({block:'start'});return true;")
+    time.sleep(0.2)
+    ui.snapshot(output, 'desktop-dialog-kb-evidence', 1440, 1000, verify=False)

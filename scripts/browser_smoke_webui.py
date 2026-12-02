@@ -39,6 +39,7 @@ from browser_smoke_kb_workspace import (
     exercise_kb_workspace_first_approval,
     exercise_kb_workspace_first_evidence_approval,
     exercise_kb_workspace_rejection,
+    exercise_kb_workspace_restore_title_after_evidence_clear,
     exercise_kb_workspace_saved_revision,
     exercise_kb_workspace_stale_approval,
 )
@@ -3848,15 +3849,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 exercise_kb_workspace_evidence_modification(ui, output)
                 exercise_kb_workspace_evidence_omission(ui)
                 exercise_kb_workspace_evidence_clear(ui, item_updates_before_review)
-                ui.js("const e=document.querySelector('#settings-kb-item-title');e.value='Smoke knowledge item external';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
-                ui.click('#settings-kb-item-update')
-                base.wait_for('evidence scenario restores searchable active title', lambda: ui.js(
-                    "return window.smokeObservations.rpc.some(x=>x.method==='kb.item.update'&&x.result&&x.result.item.title==='Smoke knowledge item external'&&Array.isArray(x.result.item.evidence)&&x.result.item.evidence.length===0);"))
-                ui.js("const c=document.querySelector('#settings-kb-candidate-evidence-enable');if(c&&!c.checked){c.checked=true;c.dispatchEvent(new Event('change',{bubbles:true}));}return true;")
-                ui.navigate_panel('#settings-kb-candidate-evidence')
-                ui.js("document.querySelector('#settings-kb-items-details').open=true;document.querySelector('#settings-kb-candidate-evidence').scrollIntoView({block:'start'});return true;")
-                time.sleep(0.2)
-                ui.snapshot(output, 'desktop-dialog-kb-evidence', 1440, 1000, verify=False)
+                exercise_kb_workspace_restore_title_after_evidence_clear(ui, output)
                 # The stale pending proposal was rejected to unblock evidence creates.
                 # Re-select its durable rejected record for the existing narrow
                 # detail checks instead of expecting the old pending selection.

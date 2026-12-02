@@ -207,19 +207,7 @@ def exercise_harness_settings(ui, output, report, caps_now, settings_tabs):
           return save?.params?.settings?.runtime?.tool_failure_help_threshold===2
             && document.querySelector('#settings-failure-help-threshold').value==='2';
         })()""")
-    ui.js("document.querySelector('#settings-context-policy').scrollIntoView({block:'start'});return true;")
-    ui.snapshot(output, 'desktop-context-policy', 1440, 1000, verify=False)
-    ui.driver.set_window_rect(width=438, height=900)
-    base.wait_for('context policy narrow viewport', lambda: ui.js('return window.innerWidth<=500;'))
-    ui.js("document.querySelector('#settings-context-policy').scrollIntoView({block:'start'});return true;")
-    ui.check('scenario controls fit narrow settings panel', """(() => {
-          const area=document.querySelector('#settings-context-policy').closest('.settings-body').getBoundingClientRect();
-          return ['settings-policy-scenario','settings-policy-threshold'].every(id=>{
-            const r=document.getElementById(id).getBoundingClientRect();return r.width>0&&r.left>=area.left&&r.right<=area.right;
-          });
-        })()""")
-    ui.snapshot(output, 'narrow-context-policy', 438, 900, verify=False)
-    ui.driver.set_window_rect(width=1440, height=1000)
+    report['context_policy_layout'] = capture_context_policy(ui, output)
     ui.click('#settings-tab-prompts')
     ui.navigate_panel('#settings-builtin-prompt')
     ui.check('prompt tab shows Core builtin prompt and injection facts', r"""(() => {
@@ -361,20 +349,35 @@ def capture_skill_settings_layout(ui: Browser, output: Path) -> int:
     return reopened
 
 
-def capture_cumulative_budget(ui: Browser, output: Path) -> dict:
-    """Keep both budget limits visible in the same measured settings frame."""
-    ui.snapshot(output, 'desktop-cumulative-budget', 1440, 1000, follow_bottom=False)
+def _capture_settings_grid(ui: Browser, output: Path, name: str, label: str, section: str,
+                           fields: dict[str, str]) -> list[int]:
+    """Scroll once; every named field must show its expected value within the same frame."""
     with narrow_viewport(ui, 438):
-        size = capture_438_target(
-            ui, output, 'narrow-cumulative-budget',
-            'cumulative budget limits are visible and contained at measured narrow viewport',
-            '#settings-cumulative > .settings-grid', '#settings-cumulative', """
-            [['requests','1000000'],['tokens','']].every(([key,value])=>{
-              const field=target.querySelector('#settings-cumulative-'+key);
+        return capture_438_target(
+            ui, output, name, label, section + ' > .settings-grid', section,
+            json.dumps(list(fields.items())) + """.every(([selector,value])=>{
+              const field=target.querySelector(selector);
               if(!field?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})||field.value!==value)return false;
               const r=field.getBoundingClientRect();
               return r.width>=160 && r.height>0 && r.left>=targetRect.left && r.right<=targetRect.right+1
                 && r.top>=targetRect.top && r.bottom<=targetRect.bottom+1
                 && field.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
             })""")
+
+
+def capture_cumulative_budget(ui: Browser, output: Path) -> dict:
+    ui.snapshot(output, 'desktop-cumulative-budget', 1440, 1000, follow_bottom=False)
+    size = _capture_settings_grid(
+        ui, output, 'narrow-cumulative-budget',
+        'cumulative budget limits are visible and contained at measured narrow viewport', '#settings-cumulative',
+        {'#settings-cumulative-requests': '1000000', '#settings-cumulative-tokens': ''})
     return {'narrow_inner_width': size[0], 'narrow_viewport': size, 'real_provider_calls': 0}
+
+
+def capture_context_policy(ui: Browser, output: Path) -> dict:
+    ui.js("document.querySelector('#settings-context-policy').scrollIntoView({block:'start'});return true;")
+    ui.snapshot(output, 'desktop-context-policy', 1440, 1000, verify=False)
+    size = _capture_settings_grid(
+        ui, output, 'narrow-context-policy', 'scenario controls fit narrow settings panel',
+        '#settings-context-policy', {'#settings-policy-scenario': 'document', '#settings-policy-threshold': '8192'})
+    return {'narrow_viewport': size}

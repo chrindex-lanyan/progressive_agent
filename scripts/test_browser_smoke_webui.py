@@ -907,21 +907,41 @@ class SkillViewportTests(unittest.TestCase):
         ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
 
 
-class BudgetViewportTests(unittest.TestCase):
-    def test_both_limits_share_one_measured_frame_and_report(self) -> None:
+class HarnessGridViewportTests(unittest.TestCase):
+    def test_saved_fields_share_one_measured_frame_and_report(self) -> None:
+        cases = [
+            (harness_settings.capture_cumulative_budget, 'cumulative-budget', {'follow_bottom': False},
+             {'#settings-cumulative-requests': '1000000', '#settings-cumulative-tokens': ''}),
+            (harness_settings.capture_context_policy, 'context-policy', {'verify': False},
+             {'#settings-policy-scenario': 'document', '#settings-policy-threshold': '8192'}),
+        ]
+        for capture, name, desktop_options, fields in cases:
+            with self.subTest(name=name):
+                ui = Mock()
+                ui.check.return_value = [438, 579]  # Measured, not the requested outer height.
+                report = capture(ui, None)
+                ui.check.assert_called_once()
+                for pair in fields.items():
+                    self.assertIn(json.dumps(pair), ui.check.call_args.args[1])
+                ui.set_narrow_viewport.assert_called_once_with(438)
+                desktop, narrow = ui.snapshot.call_args_list
+                self.assertEqual(desktop.args, (None, 'desktop-' + name, 1440, 1000))
+                self.assertEqual(desktop.kwargs, desktop_options)
+                self.assertEqual(narrow.args, (None, 'narrow-' + name, 438, 900))
+                self.assertTrue(narrow.kwargs['preserve_scroll'])
+                self.assertEqual(narrow.kwargs['expected_size'], report['narrow_viewport'])
+                self.assertEqual(report['narrow_viewport'], [438, 579])
+                if name == 'cumulative-budget':
+                    self.assertEqual(report['narrow_inner_width'], 438)
+                ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
+
+    def test_clipped_scenario_does_not_capture_a_narrow_frame(self) -> None:
         ui = Mock()
-        ui.check.return_value = [438, 579]  # Height comes from this viewport, not the window request.
-        report = harness_settings.capture_cumulative_budget(ui, None)
-        ui.check.assert_called_once()
-        self.assertEqual(ui.set_narrow_viewport.call_args.args, (438,))
-        desktop, narrow = ui.snapshot.call_args_list
-        self.assertEqual(desktop.args, (None, 'desktop-cumulative-budget', 1440, 1000))
-        self.assertFalse(desktop.kwargs['follow_bottom'])
-        self.assertEqual(narrow.args, (None, 'narrow-cumulative-budget', 438, 900))
-        self.assertTrue(narrow.kwargs['preserve_scroll'])
-        self.assertEqual(narrow.kwargs['expected_size'], report['narrow_viewport'])
-        self.assertEqual(report['narrow_viewport'], [438, 579])
-        self.assertEqual(report['narrow_inner_width'], 438)
+        ui.check.side_effect = webui.base.Failure('scenario controls fit narrow settings panel')
+        with self.assertRaisesRegex(webui.base.Failure, 'scenario controls'):
+            harness_settings.capture_context_policy(ui, None)
+        ui.snapshot.assert_called_once_with(None, 'desktop-context-policy', 1440, 1000, verify=False)
+        ui.set_page_zoom.assert_called_once_with(1)
         ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
 
 

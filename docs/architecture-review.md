@@ -82,11 +82,19 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 ### Tier 2：中等结构收敛（低～中风险，大幅压低长期维护成本）
 
-1. **180 能力旗标 → ~15 模块级开关**：利用 Core/WebUI 同仓同版发布前提，按模块（`kb`、`team`、`ssh`、`pdf_preview`、`office_preview`、`workbench` 等）收敛能力协商。
+1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。
 2. **本地 IPC 帧上限 1 MiB → 16 MiB（或附件直写临时文件传句柄）**：合并图片/文档 12 个分块上传 RPC，大幅删减窗口与字节裁剪样板代码。
 3. **取消受管本地子进程的 Loopback HMAC 握手**：Linux 本地子进程统一走继承 stdio 管道或 `0600` UDS，直接省掉 690 行 TCP+HMAC 仪式。
 4. **跨会话授权去“单人传递污点 DFS”**：改为清晰的一层显式授权（用户允许会话 C 读 B 即放行），彻底摆脱 6 版本审计与“贴过图就永久禁引用”的荒谬限制。已单独处理 [DEF-KB-04](defects.md#def-kb-04) 的失败副作用，不改变此处的权限与审计取舍。
 5. **合并重复基建**：原生文件与文档工具的 `Protection` 检查已共用[锁外有效快照（DEF-TOOL-10）](defects.md#def-tool-10)；四套设置已[共用文件读写](#settings-overlay-file-io)，各自的版本与冲突策略保留；[许可证清单替代评估：当前不替换](development.md#license-generator-assessment)；按[核心用户旅程](#browser-smoke-journeys)分步拆分浏览器烟测。
+
+<a id="settings-capability-compatibility"></a>
+
+**能力协商的发布与兼容边界（以设置页为例）**
+
+- **默认发行包**：[打包器](../scripts/pack_release.py#L858-L888)核对 Core 与 WebUI 各自的 Cargo 目标，一次构建；两件[装入同一发行目录](../scripts/pack_release.py#L949-L957)。[包版本](development.md#versioning)来自可达 Git 标签或显式 RC。操作者仍可[显式指定接入命令](requirement/spec-20261031.md#fr-sys-18)，不能据包名断言运行中的两端一定配套。三个模拟打包用例核对了[原生 WebUI 随包、目标归属正确](../scripts/test_pack_release.py#L223-L246)及[缺 WebUI 不出包](../scripts/test_pack_release.py#L190-L195)；它们不是[实际 RC 归档验收](development.md#rc-acceptance)。
+- **设置页行为**：复用[默认 Firefox 的八个实测页签](#browser-smoke-harness-tabs)，只证明该开发二进制组合直连 Core。五个前端夹具另核对：[仅 Provider、仅 Harness 或两者均无](../plugins/webui/tests/frontend/settings-center.test.mjs#L426-L460)时只读取可用域或不发请求；[工作台未开工作区](../plugins/webui/tests/frontend/settings-center.test.mjs#L758-L789)时可走宿主发现，但资料库仍禁用；[宿主仅有读取、工作区仅有保存与重置](../plugins/webui/tests/frontend/settings-center.test.mjs#L848-L865)时不得拼成可写域，工作区具备整组能力时[读写都走工作区](../plugins/webui/tests/frontend/settings-center.test.mjs#L890-L921)。这些是模拟能力组合，不是真实旧版配对。
+- **取舍**：[未公告 Harness 能力须隐藏入口](requirement/spec-20261031.md#fr-sys-19)。可合并同一作用域内语义相同的前端判断；须保留只读与可写、宿主与工作区的区别。若要更改公开能力公告或下线 RPC，先明确需要支持哪些版本及混用方向，再用对应二进制验收。当前证据既未给出最低兼容版本，也不批准退役。
 
 <a id="settings-overlay-file-io"></a>
 

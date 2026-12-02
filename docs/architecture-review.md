@@ -262,9 +262,17 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-deep-settings-diagnostics"></a>
 
-**设置深测：诊断回执不收集浏览器原文。** 仅在 `PA_SMOKE_DEEP=1` 时运行。两个重复采集器原先会把 URL、窗口句柄、原生弹框文字或驱动错误带入报告。现在[四个检查点共用同一采集器](../scripts/browser_smoke_harness_settings.py#L392-L404)：只记固定标签、窗口数、是否实际关闭了弹框、设置对话框是否打开；探针失败也不收集异常正文。[阻塞回执](../scripts/browser_smoke_webui.py#L3942-L3945)只记 `blocked` 和固定阶段，不复制可能含表单值的操作描述。此约束限于这两个诊断出口，不代表其他日志和业务回执已审计。
+**设置深测：诊断回执不收集浏览器原文。** 仅在 `PA_SMOKE_DEEP=1` 时运行。两个重复采集器原先会把 URL、窗口句柄、原生弹框文字或驱动错误带入报告。现在[四个检查点共用同一采集器](../scripts/browser_smoke_harness_settings.py#L393-L405)：只记固定标签、窗口数、是否实际关闭了弹框、设置对话框是否打开；探针失败也不收集异常正文。[阻塞回执](../scripts/browser_smoke_webui.py#L3874-L3877)只记 `blocked` 和固定阶段，不复制可能含表单值的操作描述。此约束限于这两个诊断出口，不代表其他日志和业务回执已审计。
 
-[离线回归](../scripts/test_browser_smoke_webui.py#L1021-L1077)覆盖探针异常及非布尔返回。四种受控中断中，旧版两个出口均出现合成标记，新版均无；隔离 Firefox 的原生确认框仍只被取消一次。**完整深测未通过**：同一对 Core/WebUI 二进制上，旧版在等待设置保存时阻塞，新版记为 `harness conflict`，两次最终都在点击资料库页签时退出 1。未将已登记的检查条数当作通过数；默认模式复用既有基线，未重跑。
+[离线回归](../scripts/test_browser_smoke_webui.py#L1022-L1078)覆盖探针异常及非布尔返回。四种受控中断中，旧版两个出口均出现合成标记，新版均无；隔离 Firefox 的原生确认框仍只被取消一次。**当时的完整深测未通过**：同一对 Core/WebUI 二进制上，旧版在等待设置保存时阻塞，新版记为 `harness conflict`，两次最终都在点击资料库页签时退出 1。[双窗口 Harness 冲突](#browser-smoke-deep-harness-conflict)在后续单独验收。未将已登记的检查条数当作通过数；默认模式复用既有基线，未重跑。
+
+<a id="browser-smoke-deep-harness-conflict"></a>
+
+**两个窗口编辑 Harness 运行参数**。旧深测直接改只读输入框，第二个窗口等不到可用的保存按钮。现在[冲突旅程](../scripts/browser_smoke_harness_settings.py#L452)先核对两个窗口读到相同的锁定版本，再分别点击“解锁编辑”、展开高级参数、用键盘改值。第二个窗口只通过原窗口打开并完成认证；[退出时](../scripts/browser_smoke_harness_settings.py#L408-L449)只关闭已识别的新窗口，再切回原窗口。不能唯一识别时不猜测，也不关闭候选窗口。
+
+隔离 Firefox 实测：两窗从修订 0 开始；B 保存最大步数 35 得到修订 1；A 用旧修订提交 36，被 Core 以 `settings_revision_mismatch` 拒绝，草稿仍为 36。A 显式重读见到 35，再提交得到修订 2，最后经原生确认恢复到启动值和修订 0。A 的这四次操作没有重试或多余写入。聚焦运行没有模型请求或探测，B 内人为中断后也回到 A。[离线回归](../scripts/test_browser_smoke_webui.py#L1081-L1184)覆盖认证或操作失败、窗口不唯一、关闭失败，以及版本读取诊断不会误报开窗或切页失败。未改产品的读写门禁。
+
+同二进制的完整深测越过了 Harness 和 Provider 双窗口冲突检查，随后在 `provider defaults` 阶段记为 `blocked`；外层继续到 Team 消息发送者选择器超时，进程退出 1。**完整深测未通过**，这些后续阶段不在本项验收范围。默认模式仍沿用先前通过的基线。
 
 <a id="browser-smoke-harness-save-revision"></a>
 

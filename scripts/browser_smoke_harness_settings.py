@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -402,3 +403,133 @@ def record_deep_settings_context(ui: Browser, label: str) -> None:
         if isinstance(opened, bool):
             info['dialog_open'] = opened
     ui.report.setdefault('deep_debug', []).append(info)
+
+
+@contextmanager
+def second_settings_tab(ui: Browser, endpoint: str) -> Iterator[None]:
+    """Run in a uniquely identified, authenticated peer tab and return to the opener."""
+    driver = ui.driver
+    primary = driver.current_window_handle
+    existing = set(driver.window_handles) | {primary}
+    peer: str | None = None
+
+    def find_peer() -> str | None:
+        opened = set(driver.window_handles) - existing
+        if len(opened) > 1:
+            raise base.Failure('second settings tab created: ambiguous new windows')
+        return next(iter(opened), None)
+
+    failed = False
+    try:
+        # Keep the opener so the peer inherits the session storage used for login.
+        driver.execute_script("window.open(arguments[0], '_blank');", script_args=[endpoint])
+        peer = base.wait_for('second settings tab created', find_peer)
+        driver.switch_to_window(peer)
+        base.wait_for('second settings tab authenticated', lambda: ui.js(
+            "return document.querySelector('#app-view')&&!document.querySelector('#app-view').hidden"
+            "&&document.querySelector('#settings-btn')&&!document.querySelector('#settings-btn').hidden;"))
+        yield
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        cleanup_error = None
+        try:
+            if peer is not None and peer in driver.window_handles:
+                driver.switch_to_window(peer)
+                driver.close()
+        except Exception:
+            cleanup_error = 'second settings tab cleanup failed'
+        finally:
+            try:
+                driver.switch_to_window(primary)
+            except Exception:
+                cleanup_error = 'second settings tab: failed to restore the original window'
+        if cleanup_error is not None and not failed:
+            raise base.Failure(cleanup_error)
+
+
+def exercise_deep_harness_conflict(ui: Browser, endpoint: str, ensure_tab) -> dict:
+    """B advances the saved revision; A must explicitly reread before it can write."""
+    field = '#settings-runtime-max-steps'
+    revision = "document.querySelector('#settings-system-revision').textContent"
+
+    def open_runtime():
+        ui.open_workspace_settings(js=True)
+        ensure_tab('runtime')
+
+    def locked_snapshot(window):
+        return ui.check(window + ' loads a locked Harness revision', """(() => {
+          const steps=document.querySelector('#settings-runtime-max-steps');
+          const rev=""" + revision + """;
+          return !document.querySelector('#settings-panel-runtime').hidden && steps.readOnly && steps.value &&
+            document.querySelector('#settings-status').classList.contains('is-ok') &&
+            document.querySelector('#settings-save').disabled && document.querySelector('#settings-reset').disabled &&
+            /^[0-9]+$/.test(rev) && Number.isSafeInteger(Number(rev)) && [Number(rev),steps.value];
+        })()""")
+
+    def set_steps(value):
+        from marionette_driver.by import By
+
+        ui.navigate_panel(field)  # Numeric limits are inside a collapsed disclosure.
+        base.wait_for('runtime limit is visible and editable', lambda: ui.js(
+            'const e=document.querySelector(arguments[0]);return e&&!e.readOnly&&!e.disabled&&e.getClientRects().length>0;', field))
+        control = ui.driver.find_element(By.CSS_SELECTOR, field)
+        control.clear()
+        control.send_keys(value)
+
+    open_runtime()
+    try:
+        before, original = locked_snapshot('A')
+    except Exception:
+        record_deep_settings_context(ui, 'A harness revision wait failed')
+        raise
+    with second_settings_tab(ui, endpoint):
+        open_runtime()
+        base.require(locked_snapshot('B') == [before, original], 'B did not load the same Harness revision as A')
+        ui.click('#settings-runtime-edit-toggle')
+        set_steps('35')
+        ui.click('#settings-save')
+        ui.check('B saves the runtime change at the next Harness revision',
+                 revision + '===' + json.dumps(str(before + 1)) + "&&document.querySelector('#settings-runtime-max-steps').value==='35'"
+                 "&&document.querySelector('#settings-status').textContent.includes('已保存 Harness 设置')")
+
+    start = ui.js('return window.smokeObservations.rpc.length;')
+    ui.click('#settings-runtime-edit-toggle')
+    set_steps('36')
+    ui.click('#settings-save')
+    ui.check('stale harness save is rejected and keeps the draft', """(() => {
+      const s=document.querySelector('#settings-status');
+      return s.classList.contains('is-error') && s.textContent.includes('设置已在其他窗口更新')
+        && document.querySelector('#settings-runtime-max-steps').value==='36'
+        && document.querySelector('#settings-dirty').textContent.includes('未保存');
+    })()""")
+    ui.click('#settings-reload')
+    ui.check('harness reload adopts the newer revision', revision + '===' + json.dumps(str(before + 1)) +
+             "&&document.querySelector('#settings-runtime-max-steps').value==='35'&&document.querySelector('#settings-status').classList.contains('is-ok')")
+    set_steps('36')
+    ui.click('#settings-save')
+    ui.check('harness save after reload succeeds with the new revision', revision + '===' + json.dumps(str(before + 2)) +
+             "&&document.querySelector('#settings-runtime-max-steps').value==='36'&&document.querySelector('#settings-status').classList.contains('is-ok')"
+             "&&document.querySelector('#settings-status').textContent.includes('已保存 Harness 设置')")
+    ui.schedule_click('#settings-reset')
+    ui.take_alert(accept=True)
+    ui.check('harness reset after conflict restores the startup config', """(() => {
+      const s=document.querySelector('#settings-status');
+      return s.classList.contains('is-ok') && s.textContent.includes('已恢复服务端启动 Harness 配置') &&
+        document.querySelector('#settings-runtime-max-steps').value===""" + json.dumps(original) + """ &&
+        document.querySelector('#settings-system-source').textContent.includes('服务端启动配置') &&
+        document.querySelector('#settings-restart-banner').hidden;
+    })()""")
+    # A's observation starts after B closed. Ignore background polling, not extra Harness calls.
+    ui.check('Harness conflict has one rejection, one explicit reread, one save and one reset', """(([start,r]) => {
+      const calls=window.smokeObservations.rpc.slice(start).filter(x=>x.method.startsWith('harness.settings.'));
+      const [stale,read,save,reset]=calls;
+      return calls.map(x=>x.method).join(',')==='harness.settings.save,harness.settings.get,harness.settings.save,harness.settings.reset'
+        && stale.params.expected_revision===r && stale.params.settings.runtime.max_steps===36
+        && stale.error?.code===-32020 && stale.error.data?.code==='settings_revision_mismatch' && stale.error.data.current_revision===r+1
+        && read.result?.revision===r+1 && read.result.effective.runtime.max_steps===35
+        && save.params.expected_revision===r+1 && save.params.settings.runtime.max_steps===36 && save.result?.revision===r+2
+        && reset.params.expected_revision===r+2 && reset.result?.revision===0;
+    })(""" + json.dumps([start, before]) + ')')
+    return {'revision_before': str(before), 'draft_after_conflict': '36'}

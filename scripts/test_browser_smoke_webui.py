@@ -11,6 +11,7 @@ import tomllib
 import uuid
 import unittest
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -1075,6 +1076,112 @@ class DeepSettingsContextTests(unittest.TestCase):
                 self.assertEqual(len(rows), 1)
                 self.assert_debug_row(rows[0], label, None, False, None)
                 self.assertNotIn('canary-', json.dumps(rows))
+
+
+class DeepHarnessRevisionTests(unittest.TestCase):
+    def test_only_a_failed_revision_wait_records_the_revision_diagnostic(self):
+        for step in ('open_workspace_settings', 'ensure_tab', 'check'):
+            with self.subTest(step=step), patch.object(harness_settings, 'record_deep_settings_context') as record:
+                ui = Mock()
+                getattr(ui, step).side_effect = RuntimeError('fixture interruption')
+                with self.assertRaisesRegex(RuntimeError, 'fixture interruption'):
+                    harness_settings.exercise_deep_harness_conflict(ui, 'fixture', ui.ensure_tab)
+                if step == 'check':
+                    record.assert_called_once_with(ui, 'A harness revision wait failed')
+                else:
+                    record.assert_not_called()
+
+
+class SecondSettingsTabTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.endpoint = 'https://example.invalid/canary-url'
+        self.primary = 'canary-primary'
+        self.peer = 'canary-peer'
+        self.old = 'canary-old'
+        self.driver = Mock(current_window_handle=self.primary, window_handles=[self.old, self.primary])
+        self.driver.switch_to_window.side_effect = self.switch_window
+        self.driver.execute_script.side_effect = self.open_window
+        self.driver.close.side_effect = self.close_window
+        self.ui = Mock(driver=self.driver)
+        self.ui.js.side_effect = [False, True]
+        self.opened = [self.peer]
+        waiter = patch.object(harness_settings.base, 'wait_for', side_effect=self.wait_for)
+        self.addCleanup(waiter.stop)
+        waiter.start()
+
+    def switch_window(self, handle: str) -> None:
+        self.assertIn(handle, self.driver.window_handles)
+        self.driver.current_window_handle = handle
+
+    def open_window(self, script: str, *, script_args: list[str]) -> None:
+        self.assertEqual(script, "window.open(arguments[0], '_blank');")
+        self.assertEqual(script_args, [self.endpoint])
+        self.assertEqual(self.driver.current_window_handle, self.primary)
+
+    def close_window(self) -> None:
+        self.assertEqual(self.driver.current_window_handle, self.peer)
+        self.driver.window_handles.remove(self.peer)
+
+    def wait_for(self, label: str, predicate: Callable[[], str | bool | None]) -> str | bool | None:
+        if label == 'second settings tab created':
+            self.assertIsNone(predicate())
+            self.driver.window_handles[:0] = self.opened
+        else:
+            self.assertEqual(label, 'second settings tab authenticated')
+            self.assertEqual(self.driver.current_window_handle, self.peer)
+            self.assertFalse(predicate())
+        return predicate()
+
+    def assert_restored(self) -> None:
+        self.assertEqual(self.driver.current_window_handle, self.primary)
+        self.assertEqual(self.driver.window_handles, [self.old, self.primary])
+        self.driver.close.assert_called_once_with()
+        self.driver.navigate.assert_not_called()
+
+    def test_waits_for_new_authenticated_tab_and_closes_only_it(self) -> None:
+        with harness_settings.second_settings_tab(self.ui, self.endpoint):
+            self.assertEqual(self.driver.current_window_handle, self.peer)
+            self.assertEqual(self.ui.js.call_count, 2)
+            for selector in ('#app-view', '#settings-btn'):
+                self.assertIn(selector, self.ui.js.call_args.args[0])
+            self.driver.switch_to_window(self.old)
+        self.assert_restored()
+
+    def test_authentication_error_closes_peer_before_returning_primary(self) -> None:
+        failure = webui.base.Failure('second settings tab authenticated: deadline')
+        self.ui.js.side_effect = [False, failure]
+        with self.assertRaises(webui.base.Failure) as raised:
+            with harness_settings.second_settings_tab(self.ui, self.endpoint):
+                self.fail('unauthenticated peer reached the body')
+        self.assertIs(raised.exception, failure)
+        self.assert_restored()
+
+    def test_body_error_closes_peer_before_returning_primary(self) -> None:
+        failure = RuntimeError('settings step failed')
+        with self.assertRaises(RuntimeError) as raised:
+            with harness_settings.second_settings_tab(self.ui, self.endpoint):
+                raise failure
+        self.assertIs(raised.exception, failure)
+        self.assert_restored()
+
+    def test_ambiguous_windows_are_neither_selected_nor_closed(self) -> None:
+        self.opened.append('canary-unrelated')
+        with self.assertRaisesRegex(webui.base.Failure, 'ambiguous new windows') as raised:
+            with harness_settings.second_settings_tab(self.ui, self.endpoint):
+                self.fail('ambiguous peer reached the body')
+        self.assertNotIn('canary-', str(raised.exception))
+        self.driver.switch_to_window.assert_called_once_with(self.primary)
+        self.driver.close.assert_not_called()
+        self.ui.js.assert_not_called()
+
+    def test_close_error_still_restores_primary_without_leaking_driver_details(self) -> None:
+        self.driver.close.side_effect = RuntimeError(self.peer + self.endpoint)
+        with self.assertRaisesRegex(webui.base.Failure, 'cleanup failed') as raised:
+            with harness_settings.second_settings_tab(self.ui, self.endpoint):
+                pass
+        self.assertNotIn('canary-', str(raised.exception))
+        self.assertIsNone(raised.exception.__context__)
+        self.assertEqual(self.driver.current_window_handle, self.primary)
 
 
 if __name__ == "__main__":

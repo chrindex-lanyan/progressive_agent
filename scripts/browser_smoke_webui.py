@@ -34,8 +34,9 @@ from browser_smoke_catalog_settings import (enter_model_discovery, exercise_plug
                                            exercise_settings_entry, observed_capabilities)
 from browser_smoke_conversation_layout import exercise_conversation_layout
 from browser_smoke_harness_settings import (capture_skill_settings_layout, check_skill_settings_reads,
-                                            exercise_harness_settings, exercise_kb_collapse, open_skill_settings,
-                                            record_deep_settings_context, reset_harness_settings)
+                                            exercise_deep_harness_conflict, exercise_harness_settings, exercise_kb_collapse,
+                                            open_skill_settings, record_deep_settings_context, reset_harness_settings,
+                                            second_settings_tab)
 from browser_smoke_kb_archive import exercise_kb_archive
 from browser_smoke_kb_export import exercise_kb_export
 from browser_smoke_kb_graph_relations import (
@@ -3511,22 +3512,6 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 if not selected:
                     click_js(selector)
 
-            def open_second_tab():
-                first = ui.driver.current_window_handle
-                ui.driver.execute_script("window.open(arguments[0], '_blank');", script_args=[endpoint])
-                base.wait_for('second settings tab created', lambda: len(ui.driver.window_handles) == 2)
-                second = next(handle for handle in ui.driver.window_handles if handle != first)
-                ui.driver.switch_to_window(second)
-                base.wait_for('second settings tab authenticated', lambda: ui.js(
-                    "return document.querySelector('#app-view')&&!document.querySelector('#app-view').hidden"
-                    "&&document.querySelector('#settings-btn')&&!document.querySelector('#settings-btn').hidden;"))
-                return first, second
-
-            def close_second_tab(first):
-                ui.driver.close()
-                ui.driver.switch_to_window(first)
-                time.sleep(0.25)
-
             def provider_name():
                 return ui.js("const e=document.querySelector('#settings-providers input[id$=\"-name\"]');return e?e.value:null;")
 
@@ -3536,59 +3521,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 return ui.js(script)
 
             deep_phase = 'harness conflict'
-            # A loads harness revision R; B saves R+1; A's stale save must conflict.
-            ui.open_workspace_settings(js=True)
-            ensure_tab('runtime')
-            try:
-                base.wait_for('A harness revision loaded', lambda: ui.js(
-                    "return document.querySelector('#settings-runtime-max-steps').value.length>0"
-                    "&&document.querySelector('#settings-status').classList.contains('is-ok');"))
-            except Exception:
-                record_deep_settings_context(ui, 'A harness revision wait failed')
-                raise
-            a_harness_rev = ui.js("return document.querySelector('#settings-system-revision').textContent;")
-            a_harness_original = ui.js("return document.querySelector('#settings-runtime-max-steps').value;")
-            a_handle, b_handle = open_second_tab()
-            ui.open_workspace_settings(js=True)
-            ensure_tab('runtime')
-            base.wait_for('B harness revision loaded', lambda: ui.js(
-                "return document.querySelector('#settings-runtime-max-steps').value.length>0"
-                "&&document.querySelector('#settings-panel-runtime').hidden===false;"))
-            set_input('#settings-runtime-max-steps', '35')
-            click_js('#settings-save')
-            wait_status('已保存 Harness 设置')
-            close_second_tab(a_handle)
-            set_input('#settings-runtime-max-steps', '36')
-            click_js('#settings-save')
-            ui.check('stale harness save is rejected and keeps the draft', """(() => {
-              const s=document.querySelector('#settings-status');
-              return s.classList.contains('is-error') && s.textContent.includes('设置已在其他窗口更新')
-                && document.querySelector('#settings-runtime-max-steps').value==='36'
-                && document.querySelector('#settings-dirty').textContent.includes('未保存');
-            })()""")
-            click_js('#settings-reload')
-            ui.check('harness reload adopts the newer revision', """(() => {
-              const s=document.querySelector('#settings-status');
-              return s.classList.contains('is-ok') && document.querySelector('#settings-runtime-max-steps').value==='35'
-                && document.querySelector('#settings-system-revision').textContent!==""" + json.dumps(a_harness_rev) + """;
-            })()""")
-            set_input('#settings-runtime-max-steps', '36')
-            click_js('#settings-save')
-            wait_status('已保存 Harness 设置')
-            ui.check('harness save after reload succeeds with the new revision',
-                     "document.querySelector('#settings-runtime-max-steps').value==='36'"
-                     "&&document.querySelector('#settings-status').classList.contains('is-ok')")
-            ui.schedule_click('#settings-reset')
-            ui.take_alert(accept=True)
-            wait_status('已恢复服务端启动 Harness 配置')
-            ui.check('harness reset after conflict restores the startup config', """(() => {
-              const s=document.querySelector('#settings-status');
-              return s.classList.contains('is-ok') && s.textContent.includes('已恢复')
-                && document.querySelector('#settings-runtime-max-steps').value===""" + json.dumps(a_harness_original) + """
-                && document.querySelector('#settings-system-source').textContent.includes('服务端启动配置')
-                && document.querySelector('#settings-restart-banner').hidden;
-            })()""")
-            deep['harness_conflict'] = {'revision_before': a_harness_rev, 'draft_after_conflict': '36'}
+            deep['harness_conflict'] = exercise_deep_harness_conflict(ui, endpoint, ensure_tab)
 
             deep_phase = 'provider conflict'
             # Provider CAS is content-addressed. The scenario is gated on the backend
@@ -3601,14 +3534,13 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             provider_revision = ui.js("const e=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='provider.settings.get'&&x.result);return e?.result?.revision;")
             provider_original = provider_name()
             if isinstance(provider_revision, str) and provider_revision:
-                a_handle, b_handle = open_second_tab()
-                ui.open_workspace_settings(js=True)
-                base.wait_for('B provider panel loaded', lambda: ui.js(
-                    "return document.querySelectorAll('#settings-providers .settings-provider').length>0;"))
-                set_provider_name('B conflict provider')
-                click_js('#settings-save')
-                wait_status('已保存服务商设置')
-                close_second_tab(a_handle)
+                with second_settings_tab(ui, endpoint):
+                    ui.open_workspace_settings(js=True)
+                    base.wait_for('B provider panel loaded', lambda: ui.js(
+                        "return document.querySelectorAll('#settings-providers .settings-provider').length>0;"))
+                    set_provider_name('B conflict provider')
+                    click_js('#settings-save')
+                    wait_status('已保存服务商设置')
                 set_provider_name('A stale provider')
                 click_js('#settings-save')
                 ui.check('stale provider save is rejected and keeps the draft', """(() => {

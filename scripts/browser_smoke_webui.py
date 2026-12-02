@@ -259,9 +259,6 @@ class Browser:
             self.set_page_zoom(4 / 3)
         return zoomed
 
-    def set_438px_viewport(self):
-        return self.set_narrow_viewport(438)
-
     def check(self, label, expression):
         self.report['stage'] = label
         result = base.wait_for(label, lambda: self.js('return (' + expression + ');'))

@@ -28,7 +28,8 @@ def layout_frames(ui, output, *, narrow):
 
 
 @contextmanager
-def narrow_viewport(ui, width):
+def narrow_viewport(ui, width, *, restore_window=(1440, 1000)):
+    """Reset zoom if needed and leave the requested outer window for the next step."""
     zoomed = True  # Setup may fail after changing Firefox's zoom.
     try:
         zoomed = ui.set_narrow_viewport(width)
@@ -38,7 +39,7 @@ def narrow_viewport(ui, width):
             if zoomed:
                 ui.set_page_zoom(1)
         finally:
-            ui.driver.set_window_rect(width=1440, height=1000)
+            ui.driver.set_window_rect(width=restore_window[0], height=restore_window[1])
 
 
 def capture_438_target(ui, output, name, label, target_selector, section_selector, condition, *,

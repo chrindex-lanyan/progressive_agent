@@ -4,6 +4,7 @@ import json
 import time
 
 import browser_smoke as base
+from browser_smoke_viewport import narrow_viewport
 
 
 def exercise_kb_workspace_basics(ui):
@@ -186,8 +187,7 @@ def exercise_kb_workspace_saved_revision(ui, output):
     viewport = 'return [innerWidth,innerHeight];'
     desktop = ui.js(viewport)
     mark = ui.js('return window.smokeObservations.rpc.length;')
-    zoomed = ui.set_438px_viewport()
-    try:
+    with narrow_viewport(ui, 438):
         ui.navigate_panel('#settings-kb-revision-detail')
         measured = ui.check('438px saved revision detail and original are readable', """(() => {
           const detail=document.querySelector('#settings-kb-revision-detail');
@@ -209,10 +209,6 @@ def exercise_kb_workspace_saved_revision(ui, output):
             &&readable(changes)&&readable(original)&&[innerWidth,innerHeight];
         })()""")
         ui.snapshot(output, 'narrow-dialog-kb-saved-revision', 438, 900, preserve_scroll=True, expected_size=measured)
-    finally:
-        if zoomed:
-            ui.set_page_zoom(1)
-        ui.driver.set_window_rect(width=1440, height=1000)
     base.wait_for('saved revision desktop viewport restored', lambda: ui.js(viewport) == desktop)
     ui.click('#settings-kb-revision-detail-close')
     ui.check('closing saved revision detail clears rendered content', "document.querySelector('#settings-kb-revision-detail').hidden&&document.querySelector('#settings-kb-revision-detail-changes').textContent===''&&document.querySelector('#settings-kb-revision-detail-content').textContent===''")
@@ -328,8 +324,7 @@ def exercise_kb_workspace_evidence_modification(ui, output):
     ui.js("document.querySelector('#settings-kb-items-details').open=true;document.querySelector('#settings-kb-candidate-evidence').scrollIntoView({block:'start'});return true;")
     time.sleep(0.2)
     ui.snapshot(output, 'desktop-dialog-kb-evidence-editor', 1440, 1000, verify=False)
-    zoomed = ui.set_438px_viewport()
-    try:
+    with narrow_viewport(ui, 438):
         measured = ui.check('438px populated evidence rows contain all fields without overflow', """(() => {
                       const box=document.querySelector('#settings-kb-candidate-evidence');
                       const body=box.closest('.settings-body'), page=document.documentElement;
@@ -350,10 +345,6 @@ def exercise_kb_workspace_evidence_modification(ui, output):
                     })()""")
         ui.snapshot(output, 'narrow-dialog-kb-evidence-editor', 438, 900,
                     preserve_scroll=True, expected_size=measured)
-    finally:
-        if zoomed:
-            ui.set_page_zoom(1)
-        ui.driver.set_window_rect(width=1440, height=1000)
     time.sleep(0.2)
     ui.type('#settings-kb-proposal-reason', 'Smoke evidence modify')
     ui.click('#settings-kb-proposal-create')
@@ -446,8 +437,8 @@ def exercise_kb_workspace_review_layout(ui, output):
     ui.js("document.querySelector('#settings-kb-review-details').scrollIntoView({block:'start'});return true;")
     time.sleep(0.2)
     ui.snapshot(output, 'desktop-dialog-kb-review', 1440, 1000, verify=False)
-    zoomed = ui.set_438px_viewport()
-    try:
+    # Hand off the narrow outer window to the following evidence view.
+    with narrow_viewport(ui, 438, restore_window=(438, 900)):
         ui.navigate_panel('#settings-kb-review-details')
         ui.js("const s=document.querySelector('#settings-tabs'),b=document.querySelector('#settings-tab-kb');const sr=s.getBoundingClientRect(),br=b.getBoundingClientRect();if(br.right>sr.right)s.scrollLeft+=br.right-sr.right;else if(br.left<sr.left)s.scrollLeft-=sr.left-br.left;return true;")
         queue_size = ui.check('narrow review queue/detail has no horizontal overflow', """(() => {
@@ -481,16 +472,10 @@ def exercise_kb_workspace_review_layout(ui, output):
                 &&card.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))&&[innerWidth,innerHeight];
             })()""")
         ui.snapshot(output, 'narrow-dialog-kb-review-detail', 438, 900, preserve_scroll=True, expected_size=detail_size)
-    finally:
-        # Keep the existing narrow window for the subsequent evidence and item views.
-        if zoomed:
-            ui.set_page_zoom(1)
-        ui.driver.set_window_rect(width=438, height=900)
 
 
 def exercise_kb_workspace_empty_evidence_layout(ui, output, evidence_candidate_supported):
-    zoomed = ui.set_438px_viewport()
-    try:
+    with narrow_viewport(ui, 438):
         ui.navigate_panel('#settings-kb-candidate-evidence')
         measured = ui.check('narrow evidence candidate editor has no horizontal overflow', """((supported) => {
               const viewport=window.innerWidth, size=[viewport,innerHeight];
@@ -517,10 +502,6 @@ def exercise_kb_workspace_empty_evidence_layout(ui, output, evidence_candidate_s
                 &&contained&&reachable&&size;
             })(""" + json.dumps(evidence_candidate_supported) + ')')
         ui.snapshot(output, 'narrow-dialog-kb-evidence', 438, 900, preserve_scroll=True, expected_size=measured)
-    finally:
-        if zoomed:
-            ui.set_page_zoom(1)
-        ui.driver.set_window_rect(width=1440, height=1000)
 
 
 def exercise_kb_workspace_tagged_list_layout(ui, output):
@@ -529,8 +510,7 @@ def exercise_kb_workspace_tagged_list_layout(ui, output):
     ui.js("document.querySelector('#settings-kb-items').scrollIntoView({block:'start'});return true;")
     time.sleep(0.2)
     ui.snapshot(output, 'desktop-dialog-kb-tagged-list', 1440, 1000, verify=False)
-    zoomed = ui.set_438px_viewport()
-    try:
+    with narrow_viewport(ui, 438):
         ui.navigate_panel('#settings-kb-items')
         ui.js("const s=document.querySelector('#settings-tabs'),b=document.querySelector('#settings-tab-kb');const sr=s.getBoundingClientRect(),br=b.getBoundingClientRect();if(br.right>sr.right)s.scrollLeft+=br.right-sr.right;else if(br.left<sr.left)s.scrollLeft-=sr.left-br.left;return true;")
         measured = ui.check('438px tagged KB item list keeps the title, tag and detail action visible', """(() => {
@@ -555,10 +535,6 @@ def exercise_kb_workspace_tagged_list_layout(ui, output):
                 })&&[innerWidth,innerHeight];
             })()""")
         ui.snapshot(output, 'narrow-dialog-kb-tagged-list', 438, 900, preserve_scroll=True, expected_size=measured)
-    finally:
-        if zoomed:
-            ui.set_page_zoom(1)
-        ui.driver.set_window_rect(width=1440, height=1000)
 
 
 def exercise_kb_workspace_filtered_list_and_search(ui, tag_id, category_id):

@@ -13,7 +13,7 @@ import unittest
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -23,6 +23,7 @@ import browser_smoke_catalog_settings as catalog_settings  # noqa: E402
 import browser_smoke_conversation_layout as conversation_layout  # noqa: E402
 import browser_smoke_harness_settings as harness_settings  # noqa: E402
 import browser_smoke_input_document_previews as input_previews  # noqa: E402
+import browser_smoke_kb_workspace as kb_workspace  # noqa: E402
 import browser_smoke_session_model as session_model  # noqa: E402
 import browser_smoke_skill_selection as skill_selection  # noqa: E402
 import browser_smoke_webui as webui  # noqa: E402
@@ -63,10 +64,11 @@ CLAMPED_PNG = (
 class BrowserSettingsCaptureTests(unittest.TestCase):
     def test_standalone_dialog_captures_the_measured_viewport_without_tab_navigation(self):
         ui = Mock()
-        ui.set_438px_viewport.return_value = False  # Native 438px, no zoom to undo.
+        ui.set_narrow_viewport.return_value = False  # Native 438px, no zoom to undo.
         ui.check.return_value = [438, 707]
         size = snapshot_settings_438(ui, None, 'narrow', 'layout', '#row', '#list', 'true')
         self.assertEqual(size, [438, 707])
+        ui.set_narrow_viewport.assert_called_once_with(438)
         ui.navigate_panel.assert_not_called()
         ui.js.assert_not_called()  # Do not scroll a tab behind the modal.
         ui.snapshot.assert_called_once_with(None, 'narrow', 438, 900, verify=False, preserve_scroll=True, expected_size=size)
@@ -83,7 +85,7 @@ class BrowserSettingsCaptureTests(unittest.TestCase):
 
     def test_viewport_setup_failure_restores_zoom_and_desktop(self) -> None:
         ui = Mock()
-        ui.set_438px_viewport.side_effect = RuntimeError('setup failed')
+        ui.set_narrow_viewport.side_effect = RuntimeError('setup failed')
         with self.assertRaisesRegex(RuntimeError, 'setup failed'):
             snapshot_kb_438(ui, None, 'narrow', 'layout', '#info', 'section', 'true')
         ui.set_page_zoom.assert_called_once_with(1)
@@ -96,7 +98,7 @@ class BrowserSettingsCaptureTests(unittest.TestCase):
         ui = webui.Browser(driver, {'screenshots': []})
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch.object(ui, 'set_438px_viewport', return_value=True),
+            patch.object(ui, 'set_narrow_viewport', return_value=True),
             patch.object(ui, 'navigate_panel'), patch.object(ui, 'js'),
             patch.object(ui, 'check', return_value=[438, 610]),
             patch.object(ui, 'set_page_zoom') as zoom,
@@ -793,7 +795,7 @@ class ConversationLayoutCaptureTests(unittest.TestCase):
                     ui = webui.Browser(Mock(), {})
                     with (patch.object(ui, 'js', return_value=width if native else 500),
                           patch.object(ui, 'set_page_zoom') as zoom):
-                        changed = ui.set_438px_viewport() if width == 438 else ui.set_narrow_viewport(width)
+                        changed = ui.set_narrow_viewport(width)
                     self.assertEqual(changed, not native)
                     self.assertEqual([call.kwargs for call in ui.driver.set_window_rect.call_args_list],
                                      [{'width': w, 'height': 900} for w in ([width] if native else [width, outer])])
@@ -976,6 +978,44 @@ class TeamViewportTests(unittest.TestCase):
             webui.exercise_narrow_team_activity(self.ui, None, Mock(), {}, Mock(), 0, task, task, [], {})
         self.assertIs(raised.exception, self.failure)
         self.assert_desktop_restored()
+
+
+class KbWorkspaceViewportTests(unittest.TestCase):
+    @patch.object(kb_workspace.time, 'sleep')
+    def test_review_hands_narrow_window_to_evidence(self, _sleep: Mock) -> None:
+        for zoomed in (False, True):
+            with self.subTest(zoomed=zoomed):
+                ui = Mock()
+                ui.set_narrow_viewport.return_value = zoomed
+                for exercise, args, window in (
+                    (kb_workspace.exercise_kb_workspace_review_layout, (), (438, 900)),
+                    (kb_workspace.exercise_kb_workspace_empty_evidence_layout, (True,), (1440, 1000)),
+                ):
+                    exercise(ui, None, *args)
+                    ui.set_narrow_viewport.assert_called_once_with(438)
+                    self.assertEqual(ui.set_page_zoom.call_args_list, [call(1)] if zoomed else [])
+                    ui.driver.set_window_rect.assert_called_once_with(width=window[0], height=window[1])
+                    ui.reset_mock()
+
+    @patch.object(kb_workspace.time, 'sleep')
+    def test_failures_propagate_after_requesting_the_exit_window(self, _sleep: Mock) -> None:
+        for exercise, args, window in (
+            (kb_workspace.exercise_kb_workspace_review_layout, (), (438, 900)),
+            (kb_workspace.exercise_kb_workspace_empty_evidence_layout, (True,), (1440, 1000)),
+        ):
+            for stage in ('set_narrow_viewport', 'check', 'set_page_zoom'):
+                with self.subTest(exercise=exercise.__name__, stage=stage):
+                    ui = Mock()
+                    ui.set_narrow_viewport.return_value = True
+                    failure = RuntimeError(stage)
+                    getattr(ui, stage).side_effect = failure
+                    with self.assertRaises(RuntimeError) as raised:
+                        exercise(ui, None, *args)
+                    self.assertIs(raised.exception, failure)
+                    ui.set_narrow_viewport.assert_called_once_with(438)
+                    self.assertEqual(ui.mock_calls[-2:], [
+                        call.set_page_zoom(1), call.driver.set_window_rect(width=window[0], height=window[1]),
+                    ])
 
 
 if __name__ == "__main__":

@@ -486,3 +486,38 @@ def exercise_kb_workspace_review_layout(ui, output):
         if zoomed:
             ui.set_page_zoom(1)
         ui.driver.set_window_rect(width=438, height=900)
+
+
+def exercise_kb_workspace_empty_evidence_layout(ui, output, evidence_candidate_supported):
+    zoomed = ui.set_438px_viewport()
+    try:
+        ui.navigate_panel('#settings-kb-candidate-evidence')
+        measured = ui.check('narrow evidence candidate editor has no horizontal overflow', """((supported) => {
+              const viewport=window.innerWidth, size=[viewport,innerHeight];
+              if(viewport!==438||!matchMedia('(width: 438px)').matches) return false;
+              const box=document.querySelector('#settings-kb-candidate-evidence');
+              if(!supported) return box.hidden&&size;
+              const empty=box.querySelector('#settings-kb-candidate-evidence-rows > .empty');
+              if(box.hidden||!empty) return false;
+              box.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+              const pane=box.closest('.settings-body'), b=pane.getBoundingClientRect();
+              const contained=[...box.querySelectorAll('p,button,ul,li,input,textarea,select,label')].every(node=>{
+                const r=node.getBoundingClientRect(); return r.width===0 || (r.left>=-1 && r.right<=viewport+1);
+              });
+              const controls=['enable','add','reset'].map(action=>box.querySelector('#settings-kb-candidate-evidence-'+action));
+              const reachable=[empty,...controls].every(node=>{
+                if(!node||node.disabled)return false;
+                const r=node.getBoundingClientRect();
+                return r.width>0&&r.height>0
+                  &&r.left>=Math.max(0,b.left)-1&&r.right<=Math.min(viewport,b.left+pane.clientWidth)+1
+                  &&r.top>=Math.max(0,b.top)-1&&r.bottom<=Math.min(innerHeight,b.top+pane.clientHeight)+1
+                  &&node.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+              });
+              return [document.documentElement,pane,box].every(node=>node.scrollWidth<=node.clientWidth+1)
+                &&contained&&reachable&&size;
+            })(""" + json.dumps(evidence_candidate_supported) + ')')
+        ui.snapshot(output, 'narrow-dialog-kb-evidence', 438, 900, preserve_scroll=True, expected_size=measured)
+    finally:
+        if zoomed:
+            ui.set_page_zoom(1)
+        ui.driver.set_window_rect(width=1440, height=1000)

@@ -945,5 +945,38 @@ class HarnessGridViewportTests(unittest.TestCase):
         ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
 
 
+class TeamViewportTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ui = Mock()
+        self.ui.set_narrow_viewport.return_value = True
+        self.failure = RuntimeError('narrow Team step failed')
+
+    def fail_in_narrow_view(self, *_args: object) -> None:
+        self.ui.set_narrow_viewport.assert_called_once_with(438)
+        self.ui.set_page_zoom.assert_not_called()
+        self.ui.driver.set_window_rect.assert_not_called()
+        raise self.failure
+
+    def assert_desktop_restored(self) -> None:
+        self.ui.set_page_zoom.assert_called_once_with(1)
+        self.ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
+
+    def test_queue_read_failure_restores_desktop(self) -> None:
+        api = Mock()
+        api.rpc.return_value = [{'status': 'blocked'}]
+        with self.assertRaises(RuntimeError) as raised:
+            webui.exercise_narrow_team_queue(self.ui, None, {}, api, {}, self.fail_in_narrow_view)
+        self.assertIs(raised.exception, self.failure)
+        self.assert_desktop_restored()
+
+    def test_activity_layout_failure_restores_desktop(self) -> None:
+        self.ui.check.side_effect = self.fail_in_narrow_view
+        task = {'id': 'blocked', 'assignment_mode': 'manual'}
+        with self.assertRaises(RuntimeError) as raised:
+            webui.exercise_narrow_team_activity(self.ui, None, Mock(), {}, Mock(), 0, task, task, [], {})
+        self.assertIs(raised.exception, self.failure)
+        self.assert_desktop_restored()
+
+
 if __name__ == "__main__":
     unittest.main()

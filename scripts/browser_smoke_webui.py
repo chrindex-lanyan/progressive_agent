@@ -94,6 +94,7 @@ from browser_smoke_team_queue import (
     exercise_narrow_team_queue,
 )
 from browser_smoke_usage import capture_history_body, exercise_history_usage, exercise_session_replay
+from browser_smoke_viewport import narrow_viewport
 
 # Required operator capabilities for this fixture; unrelated additions are allowed.
 FULL_WIRING_REQUIRED_CAPABILITIES = (
@@ -2897,7 +2898,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         )
 
         exercise_narrow_team_queue(ui, output, report, api, scope,
-                                   check_idle_team_queue_task, ui.set_438px_viewport)
+                                   check_idle_team_queue_task)
         exercise_personal_plan(ui, output, caps_now)
         exercise_team_blackboard(ui, report, api, scope, caps_now, fixture, expected_requests)
         if 'team.completion.list' in caps_now:
@@ -2907,16 +2908,15 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 ui, report, api, scope, fixture, team_model_before, member_id, claimed_task, edited_task)
             exercise_narrow_team_activity(
                 ui, output, api, scope, fixture, team_model_before,
-                released, edited_task, durable_tasks, after_stop, ui.set_438px_viewport)
+                released, edited_task, durable_tasks, after_stop)
 
         def capture_narrow_team_cards(observed_team, checks):
             narrow_mark = ui.js('return window.smokeObservations.rpc.length;')
             with fixture.lock:
                 counts_before = (fixture.count, fixture.attempts, fixture.probes)
             desktop_width = ui.js('return innerWidth;')
-            zoomed = ui.set_438px_viewport()
             cards = {}
-            try:
+            with narrow_viewport(ui, 438):
                 for image, label, host, row, card_matches in checks:
                     ui.navigate_panel(host)
                     geometry = ui.check(label, """(() => {
@@ -2936,10 +2936,6 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                     })()""")
                     ui.snapshot(output, image, 438, 900, preserve_scroll=True, expected_size=geometry['viewport'])
                     cards[image] = {**geometry, 'png': geometry['viewport']}
-            finally:
-                if zoomed:
-                    ui.set_page_zoom(1)
-                ui.driver.set_window_rect(width=1440, height=1000)
             base.require(ui.js('return innerWidth;') == desktop_width, 'Team narrow layout did not restore desktop width')
             narrow_calls = ui.js("return window.smokeObservations.rpc.slice(arguments[0]).filter(c=>c.method.startsWith('team.'));",
                                  narrow_mark)

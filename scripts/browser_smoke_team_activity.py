@@ -3,6 +3,7 @@
 import json
 
 import browser_smoke as base
+from browser_smoke_viewport import narrow_viewport
 
 
 def exercise_idle_team_stop(ui, report, api, scope, fixture, team_model_before,
@@ -92,16 +93,15 @@ def exercise_idle_team_stop(ui, report, api, scope, fixture, team_model_before,
 
 
 def exercise_narrow_team_activity(ui, output, api, scope, fixture, team_model_before,
-                                  released, edited_task, durable_tasks, after_stop,
-                                  set_narrow_team_viewport) -> None:
+                                  released, edited_task, durable_tasks, after_stop) -> None:
     layout_mark = ui.js('return window.smokeObservations.rpc.length;')
     ui.navigate_panel('#settings-team-completion-list')
     ui.js("document.querySelector('#settings-team-activity-details').scrollIntoView({block:'start'});return true;")
     ui.snapshot(output, 'desktop-dialog-team-activity', 1440, 1000, verify=False)
-    zoomed = set_narrow_team_viewport()
-    ui.navigate_panel('#settings-team-tasks')
-    assignments = {task['id']: task['assignment_mode'] for task in (released, edited_task)}
-    ui.check('438px Team activity, completion empty state and assignment badges fit', """(() => {
+    with narrow_viewport(ui, 438):
+        ui.navigate_panel('#settings-team-tasks')
+        assignments = {task['id']: task['assignment_mode'] for task in (released, edited_task)}
+        ui.check('438px Team activity, completion empty state and assignment badges fit', """(() => {
               const expected=""" + json.dumps({**scope, 'assignments': assignments}) + """;
               const calls=window.smokeObservations.rpc;
               const get=calls.findLast(c=>c.method==='team.get'&&c.result);
@@ -136,10 +136,7 @@ def exercise_narrow_team_activity(ui, output, api, scope, fixture, team_model_be
                 })
                 && empty?.textContent.startsWith('当前没有持久 completion') && readable(empty);
             })()""")
-    ui.snapshot(output, 'narrow-dialog-team-activity', 438, 900, preserve_scroll=True)
-    if zoomed:
-        ui.set_page_zoom(1)
-    ui.driver.set_window_rect(width=1440, height=1000)
+        ui.snapshot(output, 'narrow-dialog-team-activity', 438, 900, preserve_scroll=True)
     layout_calls = ui.js("return window.smokeObservations.rpc.slice(arguments[0]).filter(c=>c.method.startsWith('team.'));", layout_mark)
     base.require(all(c['method'] in ('team.get', 'team.message.list', 'team.completion.list')
                      and c['params']['session_id'] == scope['session_id'] for c in layout_calls),

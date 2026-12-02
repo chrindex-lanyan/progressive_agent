@@ -4,6 +4,7 @@ import json
 from uuid import uuid4
 
 import browser_smoke as base
+from browser_smoke_viewport import narrow_viewport
 
 
 def create_basic_team_task(api, scope, report, check_team_queue_task, fixture, expected_requests):
@@ -139,20 +140,20 @@ def exercise_team_queue_forbidden_transitions(api, scope, report, check_idle_tea
 
 
 def exercise_narrow_team_queue(ui, output, report, api, scope,
-                               check_idle_team_queue_task, set_narrow_team_viewport) -> None:
+                               check_idle_team_queue_task) -> None:
     # Render an existing blocked row, not the retired task editor.
     report['stage'] = 'read the existing Team queue for the 438px view'
     before_narrow = api.rpc('team.task.list', scope)
     narrow_task = next((task for task in before_narrow if task['status'] == 'blocked'), None)
     base.require(narrow_task is not None, 'no existing blocked Team task for the narrow view')
-    zoomed = set_narrow_team_viewport()
-    after_narrow = check_idle_team_queue_task('narrow blocked Team task is read back without writing',
-                                              narrow_task, {'status': 'blocked'}, '阻塞')
-    base.require(after_narrow['tasks'] == before_narrow, 'narrow Team refresh changed the queue')
-    row_selector = '#settings-team-tasks > [data-task-id=' + json.dumps(narrow_task['id']) + ']'
-    ui.js("document.querySelector(arguments[0]).scrollIntoView({block:'center',inline:'nearest'});", row_selector)
-    identity = f'id：{narrow_task["id"]} · revision：{narrow_task["revision"]} · owner：'
-    ui.check('438px read-only Team card fits without horizontal overflow', """(() => {
+    with narrow_viewport(ui, 438):
+        after_narrow = check_idle_team_queue_task('narrow blocked Team task is read back without writing',
+                                                  narrow_task, {'status': 'blocked'}, '阻塞')
+        base.require(after_narrow['tasks'] == before_narrow, 'narrow Team refresh changed the queue')
+        row_selector = '#settings-team-tasks > [data-task-id=' + json.dumps(narrow_task['id']) + ']'
+        ui.js("document.querySelector(arguments[0]).scrollIntoView({block:'center',inline:'nearest'});", row_selector)
+        identity = f'id：{narrow_task["id"]} · revision：{narrow_task["revision"]} · owner：'
+        ui.check('438px read-only Team card fits without horizontal overflow', """(() => {
           const row=document.querySelector(""" + json.dumps(row_selector) + """);
           const drawer=row?.closest('#inspector'), bounds=drawer?.getBoundingClientRect();
           const rect=row?.getBoundingClientRect(), page=document.documentElement;
@@ -166,7 +167,4 @@ def exercise_narrow_team_queue(ui, output, report, api, scope,
             && hint.textContent.startsWith(""" + json.dumps(identity) + """)
             && !row.querySelector('button,input,select,textarea');
         })()""")
-    ui.snapshot(output, 'narrow-dialog-team-redispatch', 438, 900, preserve_scroll=True)
-    if zoomed:
-        ui.set_page_zoom(1)
-    ui.driver.set_window_rect(width=1440, height=1000)
+        ui.snapshot(output, 'narrow-dialog-team-redispatch', 438, 900, preserve_scroll=True)

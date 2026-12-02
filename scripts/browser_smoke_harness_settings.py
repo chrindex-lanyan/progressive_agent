@@ -78,14 +78,13 @@ def exercise_harness_settings(ui, output, report, caps_now, settings_tabs):
             && JSON.parse(document.querySelector('#settings-cumulative-prices').value).length===0;
         })()""")
     report['cumulative_budget'] = capture_cumulative_budget(ui, output)
-    revision_before = ui.js("return document.querySelector('#settings-system-revision').textContent;")
     ui.click('#settings-tab-system')
-    ui.check('harness settings system shows revision and read-only facts', """(() => {
+    revision_before = ui.check('harness settings system shows revision and read-only facts', """(() => {
           const revision=document.querySelector('#settings-system-revision').textContent;
           const data=document.querySelector('#settings-system-data-dir').textContent;
           const workspace=document.querySelector('#settings-system-workspace-dir').textContent;
           return /^\\d+$/.test(revision) && data!=='不可得' && workspace!=='不可得' &&
-            document.querySelector('#settings-system-source').textContent!=='不可得';
+            document.querySelector('#settings-system-source').textContent!=='不可得' && revision;
         })()""")
     ui.check('harness settings system shows baseline/override semantics', """(() => {
           const panel=document.querySelector('#settings-panel-system');
@@ -184,17 +183,23 @@ def exercise_harness_settings(ui, output, report, caps_now, settings_tabs):
     ui.js("const e=document.querySelector('#settings-failure-help-threshold');e.value='2';e.dispatchEvent(new Event('input',{bubbles:true}));return true;")
     ui.js("const e=document.querySelector('#settings-policy-threshold');e.value='8192';e.dispatchEvent(new Event('input',{bubbles:true}));const c=document.querySelector('#settings-policy-explain');c.checked=false;c.dispatchEvent(new Event('change',{bubbles:true}));return true;")
     ui.js("for (const [id,value] of [['settings-cumulative-requests','100000'],['settings-cumulative-tokens','1000000000']]) { const e=document.getElementById(id); e.value=value; e.dispatchEvent(new Event('input',{bubbles:true})); } return true;")
+    start = ui.js('return window.smokeObservations.rpc.length;')
     ui.click('#settings-save')
-    ui.check('harness settings save sends expected_revision without secrets', """(() => {
-          const save=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='harness.settings.save'&&x.result);
-          const s=save?.params?.settings;
-          return !!save && Number.isSafeInteger(save.params.expected_revision) && save.params.expected_revision>=0 &&
+    save_receipt = ui.check('harness settings save sends expected_revision without secrets', """(([start,before]) => {
+          const calls=window.smokeObservations.rpc.slice(start).filter(c=>c.method==='harness.settings.save');
+          if(calls.length!==1)return false;
+          const save=calls[0], expected=save.params?.expected_revision, revision=save.result?.revision, s=save.params?.settings;
+          return Number.isSafeInteger(save.id) && save.http===200 && !save.error && !save.transportError &&
+            Number.isSafeInteger(expected) && expected>=0 && String(expected)===before &&
+            Number.isSafeInteger(revision) && revision===expected+1 &&
+            document.querySelector('#settings-system-revision').textContent===String(revision) &&
             !!s && Object.keys(s).sort().join(',')==='prompts,runtime,tools' &&
             s.runtime?.max_steps===34 && s.runtime?.cumulative?.max_requests===100000 && s.runtime?.cumulative?.max_tokens===1000000000 && Array.isArray(s.tools?.executors)===false &&
             !JSON.stringify(s).match(/api_key|secret|password/i) &&
             document.querySelector('#settings-status').classList.contains('is-ok') &&
-            document.querySelector('#settings-status').textContent.includes('已保存');
-        })()""")
+            document.querySelector('#settings-status').textContent.includes('已保存') &&
+            {rpc_id:save.id,expected_revision:expected,revision};
+        })(""" + json.dumps([start, revision_before]) + ')')
     ui.check('scenario settings save preserves typed values and reloaded form', """(() => {
           const save=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='harness.settings.save'&&x.result);
           const p=save?.params?.settings?.runtime?.context_policy;
@@ -237,7 +242,7 @@ def exercise_harness_settings(ui, output, report, caps_now, settings_tabs):
     ui.check('settings contains no team tab or team panel',
              "!document.querySelector('#settings-tab-team,#settings-panel-team,#settings-dialog #session-team-panel') && !document.querySelector('#settings-team-tabs')")
     ui.click('#settings-close')
-    return runtime_locked, runtime_original, revision_before, tab_count
+    return runtime_locked, runtime_original, save_receipt, tab_count
 
 
 def exercise_kb_collapse(ui):

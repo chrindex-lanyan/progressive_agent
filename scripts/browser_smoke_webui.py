@@ -2823,7 +2823,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         report['checks'].append('harness settings browser check skipped (capabilities not advertised)')
         report['harness_settings'] = 'capabilities not advertised; skipped'
     else:
-        runtime_locked, runtime_original, revision_before, tab_count = exercise_harness_settings(
+        runtime_locked, runtime_original, save_receipt, tab_count = exercise_harness_settings(
             ui, output, report, caps_now, settings_tabs)
         team_help = '#session-team-panel > details.settings-help'
         exercise_team_overview(ui, caps_now, team_help)
@@ -3470,7 +3470,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         report['harness_settings'] = {
             'tabs': tab_count,
             'read_only_load': True,
-            'saved_revision': revision_before,
+            'saved_revision': str(save_receipt['revision']),
+            'save_receipt': save_receipt,
             'runtime_max_steps_saved': 34,
             'writes': {'save': 1, 'reset': 1},
         }

@@ -24,8 +24,8 @@
 | --- | --- | --- | --- |
 | **1. 存储与持久化** | SQLite WAL 事务、`0700`/`0600` 权限、写后 `fsync`、尾行截断隔离（`quarantine_tail`） | 启动 `reconcile()` 仍对所有历史会话重扫 JSONL 重算 SHA-256；[索引只修不一致的会话](#startup-event-index)，[已确认日志的重复同步已省去](#startup-journal-sync)。[稳定日志分页已消除重复扫描](#live-journal-pages)，短龄代际保护保留；下载边界单列于 [DEF-CORE-03 / 06](defects.md#def-core-06-download) | SQLite + 外部 JSONL 双权威源逼出两阶段账本、哈希链与 4,451 行停机物理删会话“核弹钥匙仪式”；只读列表里挂不释放 1 字节空间的 90 天逻辑归档清扫（直接引爆 `DEF-CORE-01`） |
 | **2. Provider 与续接** | 有界 SSE 解析、超时重试隔离、多轮工具调用透传上游 `thinking`/`encrypted_content` | [Chat 发包不再重复物化请求](#chat-request-admission)，仍校验裸 JSON 与配置；`responses/anthropic` 续接用闭世界白名单拒收任何未知字段（上游一加新字段就炸） | 仅“回传思考块”就堆出 2,600+ LOC、7 套 `reasoning-v1..v7` 契约与 4 档 `profile_version`，同时衍生 `DEF-RT-02/03/05/06` 四连 P1 |
-| **3. 沙箱、预览与 SSH** | Linux `bwrap` 无网只读隔离、`cap-std` 防软链逃逸、凭据路径保护、隔离文档解析 worker | 在已有无网 `bwrap` 沙箱里还写死 Poppler `"23.12.0"` 与 LibreOffice `26.8.2.2` + 40 位 git `buildid`（[converter.rs:123-124](../src/pdf_preview/converter.rs#L123-L124)），且 `safe_bundle_tree` 扫 25,000 文件并拒 `.so` 软链（引爆 `DEF-TOOL-07`）；把宿主机 `PATH` 当单路径查 `..` 误杀正常命令（[backend.rs:1012-1026](../src/tools/backend.rs#L1012-L1026)）；保护集多处重复查锁 | 自研 SFTP v3 编解码 + 将每次 SSH 读取结果哈希绑定进跨会话污点图（3,694 LOC），间接导致 `DEF-KB-01` 锁死会话 |
-| **4. 知识库与历史授权** | Workspace / Global 两级笔记 + FTS5 全文搜索 + 模型改全局知识需人工确认 | 单机单操作员环境下造 6 版本 `AccessAudit` + 95 行巨型布尔校验 + 全局锁内传递污点 DFS（[history_access.rs:223-553](../src/storage/history_access.rs#L223-L553)），因为旧会话贴过一张图就永久禁止新会话引用其文本历史；配额爆表后又造有损 JSON 裁剪器 `_pa_ledger`（引爆 `DEF-KB-02`） | 48 个 Rust 模块 + 6,373 行 `kb.mjs`：把本地笔记做成了带两套多阶段合并状态机、模型二次整理、关系图谱、3 张配额表的企业级 ETL 治理引擎 |
+| **3. 沙箱、预览与 SSH** | Linux `bwrap` 无网只读隔离、`cap-std` 防软链逃逸、凭据路径保护、隔离文档解析 worker | 在已有无网 `bwrap` 沙箱里还写死 Poppler `"23.12.0"` 与 LibreOffice `26.8.2.2` + 40 位 git `buildid`（[converter.rs:123-124](../src/pdf_preview/converter.rs#L123-L124)），且 `safe_bundle_tree` 扫 25,000 文件并拒 `.so` 软链（引爆 `DEF-TOOL-07`）；把宿主机 `PATH` 当单路径查 `..` 误杀正常命令（[backend.rs:1012-1026](../src/tools/backend.rs#L1012-L1026)）；保护集多处重复查锁 | 自研 SFTP v3 编解码 + 将每次 SSH 读取结果哈希绑定进跨会话污点图（3,694 LOC），曾触发 `DEF-KB-01`；现已[在写入消费方审计前拒绝传递](../tests/unit/storage/history_access.rs#L543-L558) |
+| **4. 知识库与历史授权** | Workspace / Global 两级笔记 + FTS5 全文搜索 + 模型改全局知识需人工确认 | 读取其他会话正文时，在存储锁内校验已记录的来源并[遍历间接依赖](../src/storage/history_access.rs#L491-L553)；能否用直接授权替代，取决于[间接来源的授权规则](#history-grant-decision)；配额爆表后又造有损 JSON 裁剪器 `_pa_ledger`（引爆 `DEF-KB-02`） | 48 个 Rust 模块 + 6,373 行 `kb.mjs`：把本地笔记做成了带两套多阶段合并状态机、模型二次整理、关系图谱、3 张配额表的企业级 ETL 治理引擎 |
 | **5. Team 多智能体** | 从主会话派生独立上下文子任务并汇总结果，支持取消与并发限额 | 为子成员用 SQLite 重抄了一套崩溃回放与工具许可状态机（`recover_team_dispatches_inner` 单函数 550 LOC），还套三阶段投递表与独立唤醒表 | 单进程单 SQLite 锁里硬造“带租约过期、UUID lock_token、乐观锁和审计历史的分布式黑板”（16 张表、9,355 行 `storage/team.rs`），LLM 自己都常忘锁协议 |
 | **6. 协议与传输面** | Core/WebUI 故障隔离、HTTP Token 鉴权、登录限流、合理请求体防 OOM | 受管入口可选[回环传输](#managed-loopback-retirement)，此时 stdin 只用于引导，不是已可复用的业务管道；本地 IPC 帧上限 **1 MiB**；图片和文档各有 6 个上传 RPC，但[共用分块传输与暂存实现](#attachment-upload-transport)；WebSocket 遇单请求拥塞/滞后直接断连（`DEF-UI-02`） | 同仓同版发布的 Core 与 WebUI 维护 **180 个粒状能力旗标**与[14 个仍可调用的兼容短名](tier3-slimming-plan.md#pr-0-compatibility)；单请求经过双层进程跳板 3–4 次序列化 |
 | **7. 验证与脚本** | 存储崩溃恢复、沙箱防逃逸、核心用户旅程端到端烟测 | 审计时烟测硬编码 `len(caps) == 142`、`expected_count = 147` 与 `schema == 35`，还为 9,995 行烟测脚本写了正则反查源码的“元测试”（直接引爆 `DEF-GATE-01/02`） | `scripts/` 目录高达 3.7 万行手写标准库 Python（含 9,995 行巨型单文件烟测、23 个拆分烟测、1,504 行自研许可证审计器） |
@@ -85,8 +85,22 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。
 2. **附件上传：当前保留分块协议**。现有双进程路径可以传送整件编码后超过单帧的附件。[容量与取舍](#attachment-upload-transport)区分了放宽帧、临时文件句柄和 S-4 进程内直调；本项不下线公开 RPC。
 3. **受管入口：保留可选 Loopback 握手**。只有替代路径通过验收且兼容范围得到确认，才按[退役条件](#managed-loopback-retirement)删除。
-4. **跨会话授权去“单人传递污点 DFS”**：改为清晰的一层显式授权（用户允许会话 C 读 B 即放行），彻底摆脱 6 版本审计与“贴过图就永久禁引用”的荒谬限制。已单独处理 [DEF-KB-04](defects.md#def-kb-04) 的失败副作用，不改变此处的权限与审计取舍。
+4. **跨会话历史：保留现有来源检查**。直接授权是否应覆盖间接来源，仍是[待产品决定的问题](#history-grant-decision)，不是删除检查的指令。
 5. **合并重复基建**：原生文件与文档工具的 `Protection` 检查已共用[锁外有效快照（DEF-TOOL-10）](defects.md#def-tool-10)；四套设置已[共用文件读写](#settings-overlay-file-io)，各自的版本与冲突策略保留；[许可证清单替代评估：当前不替换](development.md#license-generator-assessment)；按[核心用户旅程](#browser-smoke-journeys)分步拆分浏览器烟测。
+
+<a id="history-grant-decision"></a>
+
+**跨会话历史：直接授权是否覆盖间接来源？** 下表针对主模型读取其他会话的历史，不是操作者在界面搜索正文。完整规则见[现行授权契约](implementation/sessions.md#history-grants)。
+
+| 场景 | 当前行为 |
+| --- | --- |
+| B 读过 A 的工具文本产物，C 想读 B 的正文 | C 除了读 B 正文，还须有读 A 产物的权限。读 A 正文不能替代；撤销 A 的产物权限后，C 后续使用已读内容也受限。见[同工作区回归](../tests/unit/storage/session_artifacts.rs#L587-L627)。 |
+| 本次读取涉及其他工作区的来源 | 每个外部来源每次新内容读取都须有人工确认；只列已授权来源元数据不消耗次数。用完一次不等于撤权，也不能据此再读下一页。见[逐次读取与撤权](../tests/unit/history_access_cross_workspace.rs#L65-L101)。 |
+| 来源会话含图片 | [用户直接提交的附图](../src/projection.rs#L174-L190)本身不禁止引用正文；[正文读取](../src/storage/session_history.rs#L238-L260)返回文字，不授予图片字节。模型用 `root.image.read` 读取的[主根或附加根图片](../src/history_access.rs#L121-L139)不同：若来源链含已核实的这类图片、附加根文档或远程 SSH 依赖，连正文也[不能跨会话读取](../src/storage/history_access.rs#L509-L529)。 |
+
+**决定前不改授权。** 须先明确：允许 C 读 B 是否也允许使用来自 A 的内容？若随后撤销 A 的权限，C 已读入的内容还能否用于后续请求？分别确定同工作区和跨工作区的规则，再用允许、拒绝、撤权和重启用例验收。
+
+兼容旧记录时，[审计只恢复来源依赖](../tests/unit/storage/session_artifacts.rs#L707-L735)，不恢复有效授权；同工作区显式授予的会话级正文权限[另有持久登记](../src/storage/history_access.rs#L28-L69)。[DEF-KB-04](defects.md#def-kb-04) 修复的是失败读取留下依赖的问题，不改变授权范围，也不退回最终检查已消耗的跨工作区读取次数。
 
 <a id="settings-capability-compatibility"></a>
 

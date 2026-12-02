@@ -7,11 +7,13 @@ from pathlib import Path
 from types import SimpleNamespace
 import threading
 import unittest
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import browser_smoke  # noqa: E402
+from browser_smoke_kb_archive import exercise_kb_archive  # noqa: E402
 
 
 def schema(name: str) -> dict:
@@ -292,9 +294,11 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         self.assertIn('read.get("effect") == "read"', jobs)
 
     def test_kb_archive_restore_smoke_contract_is_present(self) -> None:
-        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        source = (ROOT / "scripts" / "browser_smoke_kb_archive.py").read_text(encoding="utf-8")
+        self.assertIn("exercise_kb_archive(ui, output, caps_now, second_cancel_job, report)", self.source)
+        self.assertNotIn("settings-kb-merge-preview').disabled===true", source)
         for needle in [
-            "kb_archive_capable = 'kb.scope.archive' in caps_now",
+            "if 'kb.scope.archive' not in caps_now:",
             "window.__smokeKbArchiveText",
             "settings-kb-archive-banner",
             "settings-kb-archive-actions",
@@ -383,18 +387,17 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         self.assertNotIn("team.completion.wake", manual)
         self.assertNotIn("time.sleep", manual)
 
-    def test_kb_archive_confirm_stub_is_restored_and_merge_reads_are_not_disabled(self) -> None:
-        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
-        self.assertIn(
-            "if(window.__smokeKbArchiveConfirm){window.confirm=window.__smokeKbArchiveConfirm;}",
-            source)
-        self.assertIn("window.__smokeKbArchiveConfirm=null;window.__smokeKbArchiveText=''", source)
-        self.assertIn("archived merge preview/list/get/open are readable", source)
-        self.assertIn("archived merge reads add no plan/apply/cancel RPC", source)
-        self.assertNotIn("settings-kb-merge-preview').disabled===true", source)
-        history = source[source.index("# KB-local archive seam v1."):]
-        restore_at = history.index("window.confirm=window.__smokeKbArchiveConfirm")
-        self.assertLess(restore_at, history.index("ui.driver.set_window_rect(width=1440, height=1000)", restore_at))
+    def test_kb_archive_restores_confirm_even_when_the_click_fails(self) -> None:
+        ui = Mock()
+        ui.js.return_value = 0
+        ui.click.side_effect = RuntimeError("archive click failed")
+        with self.assertRaisesRegex(RuntimeError, "archive click failed"):
+            exercise_kb_archive(ui, ROOT, ['kb.scope.archive'], 'unused-job', {})
+        ui.click.assert_called_once_with('#settings-kb-archive')
+        scripts = [args[0] for args, _ in ui.js.call_args_list]
+        self.assertTrue(any('window.__smokeKbArchiveConfirm=window.confirm' in js for js in scripts[:-1]))
+        self.assertIn('window.confirm=window.__smokeKbArchiveConfirm', scripts[-1])
+        self.assertIn("window.__smokeKbArchiveConfirm=null;window.__smokeKbArchiveText=''", scripts[-1])
 
     def test_message_wake_browser_contract_is_present_and_not_overclaimed(self) -> None:
         source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")

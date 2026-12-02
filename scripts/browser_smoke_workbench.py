@@ -30,7 +30,8 @@ from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_ope
 from uuid import UUID, uuid4
 
 import browser_smoke as base
-from browser_smoke_webui import Browser, model_binding_matches, observe
+from browser_smoke_session_model import model_binding_matches
+from browser_smoke_webui import Browser, observe
 
 
 class Model(BaseHTTPRequestHandler):

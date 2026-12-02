@@ -72,6 +72,7 @@ from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE,
                                             exercise_approval_dock, exercise_automatic_title, exercise_chrome_prune,
                                             exercise_goal, exercise_personal_plan, exercise_thinking,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
+from browser_smoke_session_model import exercise_session_model
 from browser_smoke_team_activity import exercise_idle_team_stop, exercise_member_tools, exercise_narrow_team_activity
 from browser_smoke_team_auto_dispatch import (
     check_narrow_team_terminal_cards, exercise_auto_failure_readback, exercise_auto_success_readback,
@@ -230,14 +231,6 @@ def jobs_fixture_enabled():
 
 def questions_fixture_enabled():
     return os.environ.get(QUESTIONS_ENV) == '1'
-
-
-
-
-def model_binding_matches(label, diagnostic):
-    return ("(() => {const binding=document.querySelector('#model-binding');"
-            f"return binding?.textContent==={json.dumps(label)}&&binding.title==={json.dumps(diagnostic)};"
-            "})()")
 
 
 class Browser:
@@ -2741,12 +2734,6 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         report.setdefault('offline', {})[mode] = result
         return archive, result
 
-    def refresh():
-        n = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='session.state'&&x.result).length;")
-        ui.close_inspector()
-        ui.menu_click('#reconnect-btn')
-        ui.check('real reconnect reconciled session', "window.smokeObservations.rpc.filter(x=>x.method==='session.state'&&x.result).length>" + str(n))
-
     ui.driver.set_window_rect(width=1440, height=1000)
     ui.driver.navigate(endpoint)
     ui.check('login form', "!!document.querySelector('#token-input')")
@@ -2888,54 +2875,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     stopped('delete restore does not resume')
     count(3, 'lifecycle operations no model request')
 
-    ui.panel('#model-panel')
-    binding_matches = model_binding_matches(
-        'browser-fixture', '服务商：Legacy provider（legacy） · 请求模型：browser-fixture · 模型 ID：default')
-    ui.check('legacy binding and model readiness',
-             "document.querySelector('#model-provider').value==='legacy'&&"
-             "document.querySelector('#model-select').value==='default'&&"
-             f"{binding_matches}&&document.querySelector('#model-state').textContent.includes('就绪：是')")
-    ui.check('single workspace shown', "document.querySelector('#model-workspace').textContent!=='—'&&document.querySelector('#model-workspace-line').textContent.includes('唯一当前工作区')")
-    ui.check('legacy harness budget note explicit', "!document.querySelector('#model-context-note').hidden&&document.querySelector('#model-context-note').textContent.includes('不是模型的真实上下文能力')")
-    ui.type('#prompt-override', base.PROMPT_TEXT)
-    ui.check('prompt dirty exact draft', "document.querySelector('#prompt-override').value===" + json.dumps(base.PROMPT_TEXT) + "&&document.querySelector('#prompt-dirty').textContent.includes('未保存')")
-    refresh()
-    ui.panel('#model-panel')
-    ui.check('dirty prompt survives reconciliation', "document.querySelector('#prompt-override').value===" + json.dumps(base.PROMPT_TEXT) + "&&document.querySelector('#prompt-dirty').textContent.includes('未保存')")
-    ui.click('#prompt-save-btn')
-    ui.check('prompt save sends exact original and persists', "window.smokeObservations.rpc.some(x=>x.method==='session.prompt.set'&&x.params.prompt===" + json.dumps(base.PROMPT_TEXT) + "&&!Object.hasOwn(x.params,'mode')&&x.result?.metadata?.system_prompt===" + json.dumps(base.PROMPT_TEXT) + ")&&document.querySelector('#prompt-dirty').textContent.includes('已保存')")
-    refresh()
-    ui.panel('#model-panel')
-    ui.check('saved prompt survives server reconciliation', "document.querySelector('#prompt-override').value===" + json.dumps(base.PROMPT_TEXT))
-    append_extra = '\nBROWSER-APPEND 原文  '
-    append_prompt = base.PROMPT_TEXT + append_extra
-    ui.select('#prompt-mode', 'append')
-    ui.type('#prompt-override', append_extra)
-    refresh()
-    ui.panel('#model-panel')
-    ui.check('append mode and exact body survive reconciliation as dirty drafts', "document.querySelector('#prompt-mode').value==='append'&&document.querySelector('#prompt-override').value===" + json.dumps(append_prompt) + "&&document.querySelector('#prompt-dirty').textContent.includes('未保存')")
-    ui.click('#prompt-save-btn')
-    ui.check('prompt append persists server mode body and effective source without inference', "window.smokeObservations.rpc.some(x=>x.method==='session.prompt.set'&&x.params.mode==='append'&&x.params.prompt===" + json.dumps(append_prompt) + "&&x.result?.metadata?.prompt_mode==='append'&&x.result?.metadata?.system_prompt===" + json.dumps(append_prompt) + ")&&document.querySelector('#prompt-mode').value==='append'&&document.querySelector('#prompt-dirty').textContent.includes('追加')&&document.querySelector('#model-config-prompt_source').textContent==='会话追加'")
-    refresh()
-    ui.panel('#model-panel')
-    ui.check('saved append mode and body survive server reconciliation', "document.querySelector('#prompt-mode').value==='append'&&document.querySelector('#prompt-override').value===" + json.dumps(append_prompt) + "&&document.querySelector('#model-config-prompt_source').textContent==='会话追加'")
-    ui.snapshot(output, 'desktop-prompt-append', 1440, 1000)
-    ui.driver.set_window_rect(width=420, height=900)
-    base.wait_for('append panel narrow viewport', lambda: ui.js('return window.innerWidth<=500;'))
-    ui.check('420px prompt append controls remain contained', "document.querySelector('#prompt-mode').getBoundingClientRect().width>0&&document.querySelector('#prompt-override').getBoundingClientRect().width>0&&document.querySelector('#model-panel').scrollWidth<=document.querySelector('#model-panel').clientWidth+1&&document.documentElement.scrollWidth<=window.innerWidth+1")
-    ui.snapshot(output, 'narrow-prompt-append', 420, 900)
-    ui.driver.set_window_rect(width=1440, height=1000)
-    base.wait_for('append panel desktop viewport restored', lambda: ui.js('return window.innerWidth>1000;'))
-    ui.click('#prompt-clear-btn')
-    ui.check('prompt clear null restores inheritance', "window.smokeObservations.rpc.some(x=>x.method==='session.prompt.set'&&x.params.prompt===null&&x.result?.metadata?.system_prompt===null&&x.result?.metadata?.prompt_mode==='override')&&document.querySelector('#prompt-override').value===''&&document.querySelector('#prompt-dirty').textContent.includes('继承')")
-    ui.click('#model-save-btn')
-    ui.check('model selection persisted', "window.smokeObservations.rpc.some(x=>x.method==='session.model.select'&&x.params.selection.provider_id==='legacy'&&x.params.selection.model_id==='default'&&x.result)&&document.querySelector('#model-status').classList.contains('is-ok')")
-    stopped('model and prompt settings keep stopped')
-    count(3, 'settings do not resume or infer', 0)
-    ui.click('#model-probe-btn')
-    ui.check('manual GET probe JSON confirms no inference', "(()=>{try{const r=JSON.parse(document.querySelector('#model-probe-result').textContent);return r.reachable===true&&r.inference_called===false&&JSON.stringify(r).includes('browser-fixture');}catch{return false;}})()")
-    count(3, 'probe exactly one GET no POST', 1)
-    stopped('probe keeps stopped')
+    exercise_session_model(ui, output, stopped, count)
     exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)
     metadata, mr = export('metadata_only')
     base.assert_metadata_layout(metadata, sid1)

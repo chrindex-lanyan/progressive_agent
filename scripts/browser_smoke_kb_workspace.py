@@ -562,48 +562,49 @@ def exercise_kb_workspace_tagged_list_layout(ui, output):
 
 
 def exercise_kb_workspace_filtered_list_and_search(ui, tag_id, category_id):
+    selected = ui.js("return document.querySelector('#settings-kb-item-filter').value;")
+
+    def cursor():
+        return ui.js("return window.smokeObservations.rpc.length;")
+
+    def check_page(label, start, *, tags=(), category=None, search=False):
+        expected = dict(start=start, id=selected, tags=tags, category=category, search=search)
+        ui.check(label, """(e => {
+          const calls=window.smokeObservations.rpc.slice(e.start).filter(x=>['kb.item.list','kb.search'].includes(x.method));
+          if(calls.length!==1)return false;
+          const {method,params:p,result:r,http,error}=calls[0];
+          if(method!==(e.search?'kb.search':'kb.item.list')||http!==200||error||!r||!p)return false;
+          if(p.scope!=='workspace'||p.limit!==10||(p.offset??0)!==0||(p.category_id??null)!==e.category
+            ||JSON.stringify(p.tag_ids??[])!==JSON.stringify(e.tags)||(e.search&&p.query!=='Smoke knowledge'))return false;
+          const rows=e.search?r.hits:r.items;
+          if(r.scope!=='workspace'||r.offset!==0||r.limit!==10||r.total!==1||rows?.length!==1
+            ||!e.id||rows[0]?.id!==e.id||!rows[0].title?.startsWith('Smoke knowledge item'))return false;
+          const $=id=>document.querySelector('#settings-kb-'+id);
+          const page=e.search?'search':'item';
+          const cards=$(e.search?'search-results':'items').querySelectorAll(':scope > li');
+          if(cards.length!==1||cards[0].querySelector('strong')?.textContent!==rows[0].title
+            ||$(page+'-page-info').textContent!=='第 1–1 / 共 1 条 · 当前页 1 条'
+            ||!$(page+'-prev').disabled||!$(page+'-next').disabled)return false;
+          if(e.search)return [...cards[0].querySelectorAll('p.hint')].some(n=>n.textContent.startsWith('id：'+e.id+' ·'))
+            &&!document.querySelector('#settings-panel-kb').textContent.includes('localStorage');
+          return cards[0].dataset.itemId===e.id && $('item-filter').value===e.id
+            &&(!e.category||(!$('item-detail').hidden&&$('status').textContent.includes('条目页已读取')));
+        })(""" + json.dumps(expected) + ')')
+
+    start = cursor()
     ui.js("const s=document.querySelector('#settings-kb-item-page-size');s.value='10';s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-    base.wait_for('kb item page size applied', lambda: ui.js(
-        "return [...window.smokeObservations.rpc].some(x=>x.method==='kb.item.list'&&x.params.limit===10);"))
-    ui.check('kb item page size and boundaries come from response total', """(() => {
-          const list=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.list'&&x.result);
-          const info=document.querySelector('#settings-kb-item-page-info').textContent;
-          return !!list && list.result.total>=1 && list.params.limit===10
-            && /1–1/.test(info) && document.querySelector('#settings-kb-item-prev').disabled
-            && document.querySelector('#settings-kb-item-next').disabled;
-        })()""")
+    check_page('kb item page size and boundaries come from response total', start)
     ui.type('#settings-kb-item-tag-filter', 'smoke-tag')
+    start = cursor()
     ui.click('#settings-kb-item-filter-apply')
-    base.wait_for('kb item tag filter applies UUID', lambda: ui.js(
-        "return [...window.smokeObservations.rpc].some(x=>x.method==='kb.item.list'&&x.params.tag_ids?.length);"))
-    ui.check('kb item tag filter submits the selected tag UUID', """(() => {
-          const list=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.list'&&x.result);
-          return !!list && JSON.stringify(list.params.tag_ids)===JSON.stringify([""" + json.dumps(tag_id) + """]);
-        })()""")
+    check_page('kb item tag filter submits the selected tag UUID', start, tags=[tag_id])
+    start = cursor()
     ui.js("const s=document.querySelector('#settings-kb-item-filter-category');s.value=" + json.dumps(category_id) + ";s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-    base.wait_for('kb item category filter applies', lambda: ui.js(
-        "return [...window.smokeObservations.rpc].some(x=>x.method==='kb.item.list'&&x.params.category_id);"))
-    ui.check('kb item category filter is explicit and keeps the current item usable', """(() => {
-          const list=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.list'&&x.result);
-          return !!list && list.params.category_id===""" + json.dumps(category_id) + """
-            && document.querySelector('#settings-kb-item-detail').hidden===false;
-        })()""")
-    base.wait_for('kb item filters settled', lambda: ui.js(
-        "return document.querySelector('#settings-kb-status').textContent.includes('条目页已读取');"))
+    check_page('kb item category filter is explicit and keeps the current item usable', start, tags=[tag_id], category=category_id)
     ui.js("document.querySelector('#settings-kb-search-details').open=true;return true;")
     ui.type('#settings-kb-search-query', 'Smoke knowledge')
     ui.type('#settings-kb-search-tag-filter', 'smoke-tag')
     ui.js("const s=document.querySelector('#settings-kb-search-page-size');s.value='10';s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
+    start = cursor()
     ui.click('#settings-kb-search')
-    base.wait_for('kb search results appear', lambda: ui.js(
-        "return document.querySelector('#settings-kb-search-results').textContent.includes('Smoke knowledge item');"))
-    ui.check('kb search uses UUID tag filter, page size and returns a hit', """(() => {
-          const search=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.search'&&x.result);
-          return !!search && search.params.scope==='workspace' && search.result.hits.length>0
-            && JSON.stringify(search.params.tag_ids)===JSON.stringify([""" + json.dumps(tag_id) + """])
-            && search.params.limit===10
-            && document.querySelector('#settings-kb-search-page-info').textContent.includes('共 1 条')
-            && document.querySelector('#settings-kb-search-prev').disabled
-            && document.querySelector('#settings-kb-search-next').disabled
-            && !document.querySelector('#settings-panel-kb').textContent.includes('localStorage');
-        })()""")
+    check_page('kb search uses UUID tag filter, page size and returns a hit', start, tags=[tag_id], search=True)

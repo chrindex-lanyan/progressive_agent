@@ -72,6 +72,7 @@ from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE,
                                             exercise_approval_dock, exercise_automatic_title, exercise_chrome_prune,
                                             exercise_goal, exercise_personal_plan, exercise_thinking,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
+from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
 from browser_smoke_session_model import exercise_session_model
 from browser_smoke_team_activity import exercise_idle_team_stop, exercise_member_tools, exercise_narrow_team_activity
 from browser_smoke_team_auto_dispatch import (
@@ -2720,20 +2721,6 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         ui.check('selected session ' + sid, "document.querySelector('#session-list .is-selected')?.dataset.sessionId===" + json.dumps(sid))
 
 
-    def export(mode):
-        ui.panel('#export-panel')
-        ui.click('#export-btn')
-        ui.check('export options available', "!document.querySelector('#export-options').hidden&&!document.querySelector('#export-start-btn').disabled")
-        ui.select('#export-mode', mode)
-        existing = set(downloads.glob('*.zip'))
-        ui.click('#export-start-btn')
-        ui.check(mode + ' browser digest verified', "document.querySelector('#export-status').classList.contains('is-ok')&&document.querySelector('#export-status').textContent.includes('sha256 校验通过')")
-        archive = base.wait_for(mode + ' ZIP downloaded', lambda: next((p for p in downloads.glob('*.zip') if p not in existing and base.zipfile.is_zipfile(p) and not list(downloads.glob('*.part'))), None))
-        result = base.verify_archive(core, temp, archive)
-        base.require(result.get('verified') is True and result.get('execution_authority') is False, 'offline verification or authority mismatch')
-        report.setdefault('offline', {})[mode] = result
-        return archive, result
-
     ui.driver.set_window_rect(width=1440, height=1000)
     ui.driver.navigate(endpoint)
     ui.check('login form', "!!document.querySelector('#token-input')")
@@ -2832,12 +2819,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     ui.panel('#model-panel')
     ui.check('highlight stays enabled without a redundant local switch', "!document.querySelector('#code-highlight')&&document.querySelector('.msg-assistant pre code')?.textContent===" + json.dumps(base.CODE) + "&&document.querySelectorAll('.code-keyword').length>0")
     doc_bytes, doc_mtime = (workspace / 'doc.txt').read_bytes(), (workspace / 'doc.txt').stat().st_mtime_ns
-    exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)
-    full, result = export('full')
-    rr = result.get('replay', {})
-    base.require(rr.get('network_called') is False and rr.get('tools_called') is False and len(rr.get('requests', [])) == 3 and all(x.get('matches') is True for x in rr['requests']), 'full offline replay mismatch')
-    full_bytes = full.read_bytes()
-    report['checks'].append('full download and offline three matches')
+    snapshots = exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)
+    full_export = exercise_full_export(ui, sid1, downloads, core, temp, snapshots)
 
     ui.close_inspector()
     inputs = ui.js("return document.querySelectorAll('.msg-user').length;")
@@ -2877,13 +2860,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
 
     exercise_session_model(ui, output, stopped, count)
     exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)
-    metadata, mr = export('metadata_only')
-    base.assert_metadata_layout(metadata, sid1)
-    mrr = mr.get('replay', {})
-    base.require(metadata.name.endswith('-redacted.zip') and mr.get('redacted') is True and mr.get('network_called') is False and mr.get('tools_called') is False, 'metadata export identity or side effects')
-    base.require(mrr.get('replayable') is False and mrr.get('redacted') is True and mrr.get('network_called') is False and mrr.get('tools_called') is False and mrr.get('execution_authority') is False, 'metadata-only must not replay')
-    base.require(full.read_bytes() == full_bytes, 'metadata export changed full archive')
-    report['checks'].append('metadata-only decoded layout and offline non-replayability')
+    exercise_metadata_export(ui, sid1, downloads, core, temp, full_export)
     exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)
 
     ui.close_inspector()

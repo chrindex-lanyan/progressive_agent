@@ -150,7 +150,8 @@ def exercise_session_replay(ui, session_id, n, workspace, fixture, *, expected_p
                      == (expected_posts, attempts, probes, rejected_probes), label)
     base.require(doc.stat().st_mtime_ns == mtime, 'replay modified fixture')
     ui.report['checks'].append(label)
+    snapshots = [{'event_id': q['snapshot_event_id'], 'sha256': q['rebuilt_sha256']} for q in result['requests']]
     ui.report.setdefault('session_replays', []).append({
-        'rpc_id': reply['rpc_id'], 'session_id': session_id,
-        'snapshots': [{'event_id': q['snapshot_event_id'], 'sha256': q['rebuilt_sha256']} for q in result['requests']],
+        'rpc_id': reply['rpc_id'], 'session_id': session_id, 'snapshots': snapshots,
     })
+    return snapshots

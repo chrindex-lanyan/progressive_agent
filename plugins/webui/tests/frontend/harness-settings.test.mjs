@@ -811,6 +811,37 @@ test('skill snapshot lists sources, loaded skills and reads a body only on deman
   assert.equal(f.calls.filter(call => call.method === 'harness.settings.save').length, 0);
 });
 
+test('loaded skills share display checks for one render, not for a later click', async t => {
+  const catalog = 'session.skills', read = 'session.skills.read';
+  const f = fixture(t, method => {
+    if (method === 'harness.settings.get') return clone(getResult);
+    if (method === catalog) return clone(skillSnapshot);
+    throw new Error('Unexpected RPC ' + method);
+  }, {capabilities: [...HARNESS_CAPABILITIES, catalog, read]});
+  f.state.session = {id: 'session-1'};
+  await f.view.load();
+  f.node('settings-skills-loaded-refresh').onclick(); await tick();
+
+  const caps = f.state.capabilities, checks = [];
+  const has = caps.has.bind(caps);
+  caps.has = method => {
+    if (method === catalog || method === read) checks.push(method);
+    return has(method);
+  };
+  f.view.render();
+  assert.deepEqual(checks.sort(), [catalog, read]);
+  const buttons = () => descendants(f.node('settings-skills-entries')).filter(n => n.id?.startsWith('settings-skill-body-'));
+  assert.deepEqual(buttons().map(b => b.disabled), [false, false]);
+  const calls = f.calls.length;
+  caps.delete(read);
+  buttons()[0].onclick(); // Still enabled in the old DOM; the action must recheck.
+  await tick();
+  assert.equal(f.calls.length, calls);
+  f.view.render();
+  assert.deepEqual(buttons().map(b => b.disabled), [true, true]);
+  assert.equal(f.node('settings-skills-loaded-refresh').disabled, false);
+});
+
 test('skill snapshot stays read-only without the capability, the session, or the body read', async t => {
   // No capability at all: the panel explains why and never calls RPC.
   const bare = fixture(t);

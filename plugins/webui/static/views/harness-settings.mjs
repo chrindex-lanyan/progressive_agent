@@ -3,7 +3,7 @@
 import {el} from '../renderers/safe.mjs';
 import {$,status} from './dom.mjs';
 import {describeSkillConfiguration} from './skills.mjs';
-import {HARNESS_CAPABILITIES,displayedHarnessCapabilities,harnessSupported,ingressDomain,ingressOperationSupported,hasGlobalOrScopedCapability} from '../state.mjs';
+import {HARNESS_CAPABILITIES,displayedHarnessCapabilities,harnessSupported,ingressDomain,ingressOperationSupported,hasGlobalOrScopedCapability,hasScopedCapability} from '../state.mjs';
 import {callGlobalOrScopedRpc,isRevisionConflict} from '../rpc.mjs';
 
 export const PROMPT_MAX_BYTES = 128 * 1024;
@@ -880,16 +880,10 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const id = state?.session?.id;
     return typeof id === 'string' && id ? id : null;
   }
-  function skillsCatalogSupported() {
-    return state?.authenticated === true && !(state?.workbench && !state?.workspaceId) && state.capabilities?.has?.(SKILLS_CATALOG) === true;
-  }
-  function skillsReadSupported() {
-    return state?.authenticated === true && !(state?.workbench && !state?.workspaceId) && state.capabilities?.has?.(SKILLS_READ) === true;
-  }
-  function skillsNote() {
+  const skillsSupported = method => state?.authenticated === true && hasScopedCapability(state, method);
+  function skillsNote(session, canList) {
     if (state?.workbench && !state?.workspaceId) return '请先在左侧打开工作区并选择会话，再读取该会话实际加载的技能快照；上方全局技能目录与停用列表可直接编辑。';
-    if (!skillsCatalogSupported()) return '当前 Core 未声明 session.skills；界面无法列出已加载技能。升级 Core 后可只读查看。';
-    const session = skillsSession();
+    if (!canList) return '当前 Core 未声明 session.skills；界面无法列出已加载技能。升级 Core 后可只读查看。';
     if (!session) return '先在左侧选择一个会话，再读取 Core 为该会话实际加载的技能来源、列表与正文。只读快照；不执行脚本，也不改变 /skill 选择。';
     if (!skillsSnapshot || skillsSnapshotSession !== session) return '读取会话「' + session + '」实际加载的技能来源、列表与正文。只读快照；不改变 /skill 选择，不执行脚本。';
     return '会话「' + session + '」的技能快照；「来源」「已加载」只反映本次读取，尚未发出的请求不受影响。';
@@ -938,6 +932,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       host.append(el(doc, 'li', 'empty', '没有可展示的技能。检查来源目录下是否存在 <name>/SKILL.md。'));
       return;
     }
+    const canRead = skillsSupported(SKILLS_READ);
     for (const entry of entries) {
       const id = textOf(entry?.id), name = textOf(entry?.name), source = textOf(entry?.source);
       const item = el(doc, 'li', 'settings-skill-loaded');
@@ -953,7 +948,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       if (Number.isSafeInteger(entry?.bytes)) meta.push(entry.bytes + ' 字节');
       item.append(el(doc, 'p', 'hint', meta.join(' · ')));
       const body = skillsBodies.get(id);
-      if (!skillsReadSupported()) {
+      if (!canRead) {
         item.append(el(doc, 'p', 'hint', '当前 Core 未声明 session.skills.read；只能查看名称与描述。'));
       } else if (body) {
         item.append(el(doc, 'pre', 'settings-prompt-view settings-skill-body', body));
@@ -962,7 +957,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       const button = el(doc, 'button', '', body ? '收起正文' : '查看正文');
       button.type = 'button';
       button.id = 'settings-skill-body-' + id;
-      button.disabled = !skillsReadSupported() || skillsBodyBusy.has(id);
+      button.disabled = !canRead || skillsBodyBusy.has(id);
       button.onclick = () => body ? (skillsBodies.delete(id), renderSkillEntries(snapshot)) : void loadSkillBody(id);
       actions.append(button);
       item.append(actions);
@@ -975,12 +970,13 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   }
   function renderLoadedSkills() {
     const refresh = $('settings-skills-loaded-refresh');
-    const snapshot = skillsSnapshotSession === skillsSession() ? skillsSnapshot : null;
+    const session = skillsSession(), canList = skillsSupported(SKILLS_CATALOG);
+    const snapshot = skillsSnapshotSession === session ? skillsSnapshot : null;
     if (refresh) {
-      refresh.disabled = !skillsCatalogSupported() || !skillsSession() || skillsBusy;
+      refresh.disabled = !canList || !session || skillsBusy;
       refresh.textContent = skillsBusy ? '正在读取…' : '读取当前会话技能';
     }
-    setText('settings-skills-loaded-note', skillsNote());
+    setText('settings-skills-loaded-note', skillsNote(session, canList));
     if (!snapshot) {
       setHidden('settings-skills-sources-section', true);
       setHidden('settings-skills-entries-section', true);
@@ -991,7 +987,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   }
   async function loadSkillCatalog({quiet = false} = {}) {
     const session = skillsSession();
-    if (!skillsCatalogSupported() || !session || skillsBusy) return;
+    if (!skillsSupported(SKILLS_CATALOG) || !session || skillsBusy) return;
     const request = ++skillsSequence;
     skillsBusy = true; renderLoadedSkills(); if (!quiet) setSkillStatus('正在读取技能快照… 不会自动重试。');
     try {
@@ -1011,7 +1007,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   }
   async function loadSkillBody(id) {
     const session = skillsSession();
-    if (!skillsReadSupported() || !session || !id || skillsBodyBusy.has(id)) return;
+    if (!skillsSupported(SKILLS_READ) || !session || !id || skillsBodyBusy.has(id)) return;
     skillsBodyBusy.add(id); renderLoadedSkills();
     try {
       const result = await rpc.call(SKILLS_READ, {session_id: session, id});

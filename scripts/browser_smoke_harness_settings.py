@@ -165,11 +165,18 @@ def exercise_harness_settings(ui, output, report, caps_now):
                 && env?.value==='';
             })()""")
         ui.js("const cards=[...document.querySelectorAll('#settings-tools-executors .settings-executor')];cards.at(-1).querySelector('.settings-delete').click();return true;")
+    ui.click('#settings-tools-executors .settings-executor-toggle[aria-expanded="false"]')
+    opened = ui.js("""const toggle=document.querySelector('#settings-tools-executors [aria-expanded="true"]');
+          const body=document.getElementById(toggle?.getAttribute('aria-controls'));
+          return body?.getClientRects().length ? body.id : null;""")
+    base.require(opened, 'executor body must be expanded before collapse-all')
     ui.click('#settings-collapse-all')
     ui.check('settings collapse-all also closes executor bodies', """(() => {
           const cards=[...document.querySelectorAll('#settings-tools-executors .settings-executor')];
-          return cards.every(card=>card.querySelector('.settings-executor-body').hidden===true)
-            && [...document.querySelectorAll('#settings-dialog details:not([data-tab-panel])')].every(d=>d.open===false);
+          return document.getElementById(""" + json.dumps(opened) + """)?.hidden===true
+            && cards.length>0 && cards.every(card=>card.querySelector('.settings-executor-body')?.hidden===true
+              && card.querySelector('.settings-executor-toggle')?.getAttribute('aria-expanded')==='false')
+            && !document.querySelector('#settings-dialog details[open]:not([data-tab-panel])');
         })()""")
     ui.click('#settings-tab-runtime')
     ui.check('server schema drives numeric input bounds', """(() => {
@@ -260,6 +267,27 @@ def exercise_harness_settings(ui, output, report, caps_now):
              "!document.querySelector('#settings-tab-team,#settings-panel-team,#settings-dialog #session-team-panel') && !document.querySelector('#settings-team-tabs')")
     ui.click('#settings-close')
     return runtime_locked, runtime_original, revision_before, tab_count
+
+
+def exercise_kb_collapse(ui):
+    # Open ordinary help beside a selected KB subtab; the latter is also a <details>.
+    ui.navigate_panel('#settings-kb-grant-read')
+    help_box = '#settings-panel-kb > details.settings-help'
+    if not ui.js('return document.querySelector(arguments[0])?.open;', help_box):
+        ui.click(help_box + ' > summary')
+    selected = """[['settings-tabs','settings-panel-kb'],['settings-kb-tabs','settings-kb-grants-details']]
+        .every(([nav,id])=>{
+          const tabs=document.querySelectorAll('#'+nav+' [role="tab"][aria-selected="true"]');
+          const panel=document.getElementById(id);
+          return tabs.length===1 && tabs[0].getAttribute('aria-controls')===id && tabs[0].getClientRects().length>0
+            && panel?.getClientRects().length>0 && (!panel.matches('details') || panel.open);
+        })"""
+    base.require(ui.js('return (' + selected + ') && document.querySelector(arguments[0])?.open;', help_box),
+                 'KB help must be expanded beside the selected grants tab before collapse-all')
+    ui.click('#settings-collapse-all')
+    ui.check('collapse-all folds help and advanced details while retaining active tabs',
+             '(' + selected + ') && document.querySelector(' + json.dumps(help_box) + ')?.open===false'
+             " && !document.querySelector('#settings-dialog details[open]:not([data-tab-panel])')")
 
 
 def reset_harness_settings(ui, runtime_locked: str, runtime_original: str) -> None:

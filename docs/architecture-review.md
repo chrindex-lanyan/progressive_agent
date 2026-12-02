@@ -136,7 +136,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-harness-settings-journey"></a>
 
-**默认 Harness 设置旅程（已拆出）**：[设置模块](../scripts/browser_smoke_harness_settings.py#L8-L277)原样承载两处既有浏览器交互，主入口净减 261 行。[能力门和读取／保存](../scripts/browser_smoke_webui.py#L3327-L3339)仍在 Team 之前；[恢复、计数与报告](../scripts/browser_smoke_webui.py#L3984-L3993)仍在资料库和接入检查之后。拆分时两段的断言、JS 字面量和截图参数保持一致（后续[页签计数修正](#browser-smoke-harness-tabs)）；不改显式跳过、产品或深测。[Team 披露单测](../scripts/test_browser_smoke.py#L450-L458)仍覆盖主脚本与移出的代码。
+**默认 Harness 设置旅程（已拆出）**：拆分时将两处既有浏览器交互移到[设置模块](../scripts/browser_smoke_harness_settings.py#L8-L305)，主入口净减 261 行。[能力门和读取／保存](../scripts/browser_smoke_webui.py#L3327-L3339)仍在 Team 之前；[恢复、计数与报告](../scripts/browser_smoke_webui.py#L3978-L3987)仍在资料库和接入检查之后。拆分时两段的断言、JS 字面量和截图参数保持一致（后续已修正[页签计数](#browser-smoke-harness-tabs)和[收起详情的验证](#browser-smoke-settings-collapse)）；不改显式跳过、产品或深测。[Team 披露单测](../scripts/test_browser_smoke.py#L458-L466)仍覆盖主脚本与移出的代码。
 - 同一 Core/WebUI 二进制的默认隔离 Firefox 前后各通过 519 项（Harness 早段 24 项、晚段含计数 3 项）；归一化每次的临时会话／授权 ID 后检查名称与顺序相同，99 张截图的顺序、名称与尺寸相同。八个实测页签、内置提示词与回执一致；一次读取及执行器发现后，以期望修订 0 保存到 1，晚段以期望修订 1 恢复到 0，运行参数与启动基线相同。保存和恢复两段均未新增合成模型请求或探测；默认全程仍为 16 次合成尝试（一次预期 503）、2 次探测，零页面或清理错误。预算与场景两张窄图实测 500×814，不计作 438 px 覆盖；52 项脚本单测通过，未运行深测或旧 Core。
 
 <a id="browser-smoke-team-overview-journey"></a>
@@ -575,7 +575,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 **Harness 设置页签烟测（已修复）**：[默认直连 Core 的断言](../scripts/browser_smoke_harness_settings.py#L9-L29)从成功的 `system.info` 按[现有页签规则](../plugins/webui/static/views/settings.mjs#L2465-L2516)核对具名、可用页签，不将 Team 或工作区设置公告当作独立页签，也不把 Workbench 宿主的通用页计入。保留未公告 Harness 能力时跳过、对话框已打开、`aria-selected` 和非凭据面板不出现密码框的边界；不改产品或步骤。
 - 回环 Firefox 实测有八个可用页签：服务商与模型、接入插件、运行参数、提示词、工具、已归档工作区、资料库、系统；通用页隐藏并禁用，旧公式却要求 10 个。十六个受控对照符合预期，包括同数目错页签、重复 ID、错误暴露或禁用、错误选中状态、密码框、仅 `plugin.status` 的接入页与不全的归档/资料库能力组。诊断后还原页面和只读回执副本，未新增 RPC。
 - 原样默认回环 Firefox 共通过 226 项，越过页签、Harness 读取无写入和系统页只读检查；仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。当时随后停在[系统页保存／恢复说明旧断言](#browser-smoke-harness-semantics)。
-- **报告计数**：旧报告把 `harness_settings.tabs` 固定写成 `6`。现在只有具名页签、禁用及选中状态、密码框检查全部通过，才把同一份 DOM 的可见页签数交给[报告](../scripts/browser_smoke_webui.py#L3985-L3993)，不再查询页面。隔离 Firefox 的第 220 项返回整数 `8`；与上轮报告相比，Harness 其余字段相同（一次保存、一次恢复），523 项检查同序通过，99 张截图的名称、顺序和尺寸不变。离线执行原断言另验证四页和五页均按实计数，同数错页签、双选或出现密码框仍会失败；这些变体不是旧 Core 实测。
+- **报告计数**：旧报告把 `harness_settings.tabs` 固定写成 `6`。现在只有具名页签、禁用及选中状态、密码框检查全部通过，才把同一份 DOM 的可见页签数交给[报告](../scripts/browser_smoke_webui.py#L3979-L3987)，不再查询页面。隔离 Firefox 的第 220 项返回整数 `8`；与上轮报告相比，Harness 其余字段相同（一次保存、一次恢复），523 项检查同序通过，99 张截图的名称、顺序和尺寸不变。离线执行原断言另验证四页和五页均按实计数，同数错页签、双选或出现密码框仍会失败；这些变体不是旧 Core 实测。
+
+<a id="browser-smoke-settings-collapse"></a>
+
+**设置「收起详情」**：原断言只检查点击后的关闭状态。[工具页](../scripts/browser_smoke_harness_settings.py#L168-L180)现在先展开执行器并记录可见正文的 ID，再核对同一正文已隐藏、所有卡片的按钮均报收起。[资料库页](../scripts/browser_smoke_harness_settings.py#L272-L290)先打开使用说明；点击后，普通详情均已关闭，外层「资料库」与内层「授权」仍各自唯一选中，关联面板可见，授权面板仍展开。此操作不点击授权按钮。另在离线 Firefox 合成页面运行同一资料库断言：正常折叠通过；说明未收起、内层失选或双选、外层指错面板、授权面板关闭或隐藏，六种情况均未通过。
+
+复用同一 Core/WebUI 组合和上次默认报告；隔离 Firefox 的第 232、448 项通过。全程 523 项同序、99 张图的名称与尺寸不变，Harness 仍只保存一次、恢复一次。夹具仍为 16 次模拟模型请求、2 次探测，无页面或清理错误；未比较像素，未改产品。
 
 <a id="browser-smoke-harness-semantics"></a>
 
@@ -585,13 +591,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-runtime-unlock"></a>
 
-**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_harness_settings.py#L30-L45)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_harness_settings.py#L186-L219)与[恢复](../scripts/browser_smoke_harness_settings.py#L265-L277)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
+**运行参数解锁烟测（已修复）**：[首次读取](../scripts/browser_smoke_harness_settings.py#L30-L45)核对运行参数可读、字段与写按钮仍锁定、无 Harness 写入；回到运行页时，[保存](../scripts/browser_smoke_harness_settings.py#L193-L226)与[恢复](../scripts/browser_smoke_harness_settings.py#L293-L305)都先验证仍锁定，再原生点击「解锁编辑」。保留原场景、类型、保存回执和恢复启动配置断言，不改产品锁、协议或夹具。
 - 原样默认回环 Firefox 通过 239 项，包括 `document` 场景选择、带 `expected_revision=0` 且无凭据的唯一 Harness 保存、保存回执修订 `1`、表单一致和窄屏检查。随后停在[提示词注入说明旧断言](#browser-smoke-prompt-injection)，未到晚段恢复。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
 - 聚焦回环 Firefox 复用同一默认读取、保存、恢复语句，通过 15 项。显式重新读取确认保存修订 `1` 的运行参数、场景、阈值和预算；切页后重新锁定，解锁后以 `expected_revision=1` 恢复，再读取确认修订 `0`、`source=config`、无覆盖及初始值。共一次保存、一次恢复，零模型请求、探测或页面错误。后续默认实跑见[目录设置拆分对照](#browser-smoke-catalog-settings)。
 
 <a id="browser-smoke-prompt-injection"></a>
 
-**提示词页注入说明烟测（已修复）**：[断言](../scripts/browser_smoke_harness_settings.py#L233-L253)使用现有原生展开路径，将可见、非空的内置提示正文逐字与最新成功 Harness 设置回执比对；保留 `tool_schemas`、`system_context_v1` 和全局／工作区按钮检查。核对[现行说明](../plugins/webui/static/views/harness-settings.mjs#L663-L672)中 Core 每次请求注入工具定义和当前上下文、本页不编辑、重建或授权工具，不再匹配「工具 schema」。不改产品或业务读写顺序，与[会话提示词输入](#browser-smoke-prompt-input)分开验收。
+**提示词页注入说明烟测（已修复）**：[断言](../scripts/browser_smoke_harness_settings.py#L240-L260)使用现有原生展开路径，将可见、非空的内置提示正文逐字与最新成功 Harness 设置回执比对；保留 `tool_schemas`、`system_context_v1` 和全局／工作区按钮检查。核对[现行说明](../plugins/webui/static/views/harness-settings.mjs#L663-L672)中 Core 每次请求注入工具定义和当前上下文、本页不编辑、重建或授权工具，不再匹配「工具 schema」。不改产品或业务读写顺序，与[会话提示词输入](#browser-smoke-prompt-input)分开验收。
 - 聚焦回环 Firefox 使用真实 `harness.settings.get`，展开后的 717 字符正文与修订 `0` 回执一致。改前旧断言仍拒绝；修改后 21 个受控对照符合预期，包括关闭或隐藏、正文不符、回执或页面能力缺失、注入方／频次／授权边界错误及丢失按钮；后续失败回执不覆盖成功值。对照还原观察副本和 DOM，没有新增业务写入、模型请求、探测或页面错误。
 - 原样默认回环 Firefox 通过 242 项，包括提示词页、无旧工作区选择入口、设置中心不含 Team。随后停在[会话 Team 能力与队列语义断言](#browser-smoke-team-capabilities)，完整默认和晚段恢复未到达，目录拆分对照仍待验收。夹具仍为五次合成模型请求、一次探测，零拒绝、流错误或页面错误。
 
@@ -731,9 +737,9 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 **插件真实状态只读烟测（已修复）**：旧断言在「全部折叠」后仍按恰有两个按钮判断，而[只读披露](../plugins/webui/static/index.html#L408)还包含说明按钮。[现行只读旅程](../scripts/browser_smoke_catalog_settings.py#L285-L378)原生展开、核对并关闭说明，再点击刷新；对账该次点击唯一成功的空参 `plugin.status` 回执，核对当前阶段、同一实例、Core 脱敏后的地址／认证标签和失败空态。重启入口仅在 Core 公告能力时可见，并由最新快照决定是否可用；本段不点重启，也不发送接入配置写入或其他生命周期请求。不改产品、协议或后续场景。
 - 聚焦隔离回环 Firefox 通过 6 项，14 个受控反例均拒绝（含过期或错误回执、旧实例、隐藏披露、无权重启、额外操作及含私密成分的地址／认证标签）。独立读回证明实例、阶段和接入配置不变。另用四种浏览器响应对照核实未公告状态、未公告重启、快照禁止重启和「运行中 → 失败」清除旧地址；它们只验证页面，不代表 Core 实际重启或失败。聚焦均零模型调用、探测或页面错误；52 项 Python 烟测单测通过。
-- 当时原样默认回环 Firefox 通过 449 项。插件为「运行中」，实测显式刷新恰一次；接着通过[晚段 Harness 解锁与恢复](../scripts/browser_smoke_harness_settings.py#L265-L277)，共一次保存和一次恢复，未增加模型调用或探测。全程 11 次合成模型尝试（含既有一次受控 503）及一次探测，无额外拒绝、流错误或页面错误；随后停在[审批历史事实断言](#browser-smoke-approval-history-facts)。
+- 当时原样默认回环 Firefox 通过 449 项。插件为「运行中」，实测显式刷新恰一次；接着通过[晚段 Harness 解锁与恢复](../scripts/browser_smoke_harness_settings.py#L293-L305)，共一次保存和一次恢复，未增加模型调用或探测。全程 11 次合成模型尝试（含既有一次受控 503）及一次探测，无额外拒绝、流错误或页面错误；随后停在[审批历史事实断言](#browser-smoke-approval-history-facts)。
 
-- **默认旅程拆分与能力修正**：[主入口](../scripts/browser_smoke_webui.py#L3977-L3986)在折叠设置后调用既有接入设置模块，再恢复 Harness 配置。[产品页签](../plugins/webui/static/views/settings.mjs#L2465-L2474)在能读接入配置或能读插件状态时都会出现，但旧烟测只认前者。现在该步骤在仅有 `plugin.status` 时也打开说明并显式刷新，不允许夹带接入配置请求；只有 `ingress.settings.get` 时只检查“不支持”，两者皆无则不进入、不写结果。[分支单测](../scripts/test_browser_smoke_webui.py#L542-L586)覆盖四种能力组合，并验证仅有状态能力时夹带接入配置读取、或显式刷新时夹带重启动作都会使检查失败；这些分支并未用旧 Core 或工作台实测。
+- **默认旅程拆分与能力修正**：[主入口](../scripts/browser_smoke_webui.py#L3977-L3980)在折叠设置后调用既有接入设置模块，再恢复 Harness 配置。[产品页签](../plugins/webui/static/views/settings.mjs#L2465-L2474)在能读接入配置或能读插件状态时都会出现，但旧烟测只认前者。现在该步骤在仅有 `plugin.status` 时也打开说明并显式刷新，不允许夹带接入配置请求；只有 `ingress.settings.get` 时只检查“不支持”，两者皆无则不进入、不写结果。[分支单测](../scripts/test_browser_smoke_webui.py#L542-L586)覆盖四种能力组合，并验证仅有状态能力时夹带接入配置读取、或显式刷新时夹带重启动作都会使检查失败；这些分支并未用旧 Core 或工作台实测。
 - 复用上轮报告和同一套二进制；改后隔离 Firefox 的第 449、450 项核对说明与状态。该段仅观测到一次显式 `plugin.status` 读取，返回的运行中实例 ID 与晚段重启前的实例一致。全程 523 项检查同序通过，99 张图名称、顺序和尺寸不变（未比像素），无页面或清理错误。56 项相关脚本单测通过；未改产品，未运行 Office。
 
 <a id="browser-smoke-approval-history-facts"></a>

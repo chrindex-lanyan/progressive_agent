@@ -30,7 +30,7 @@ import browser_smoke as base
 from browser_smoke_anthropic_thinking import (MODE as ANTHROPIC_THINKING_DISPLAY_MODE, AnthropicFixture,
                                               exercise_thinking_display, write_config as write_anthropic_display_config)
 from browser_smoke_catalog_settings import exercise_catalog_settings, exercise_plugin_status_read
-from browser_smoke_harness_settings import exercise_harness_settings, reset_harness_settings
+from browser_smoke_harness_settings import exercise_harness_settings, exercise_kb_collapse, reset_harness_settings
 from browser_smoke_kb_archive import exercise_kb_archive
 from browser_smoke_kb_graph_relations import (
     exercise_kb_candidate_relations,
@@ -3974,13 +3974,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             ui, output, graph_grand_id, initial_merge_source_digest, graph_select_item)
         exercise_kb_peer_grants(
             ui, output, endpoint, fixture, observe, graph_select_item, count, report)
-        ui.click('#settings-collapse-all')
-        ui.check('collapse-all folds help and advanced details while retaining active tabs', """(() => {
-          const details=[...document.querySelectorAll('#settings-dialog details:not([data-tab-panel])')];
-          const kb=[...document.querySelectorAll('#settings-panel-kb details:not([data-tab-panel])')];
-          return details.length>0 && details.every(item=>item.open===false)
-            && kb.length>0 && kb.every(item=>item.open===false);
-        })()""")
+        exercise_kb_collapse(ui)
         exercise_plugin_status_read(ui, caps_now, report)
         reset_harness_settings(ui, runtime_locked, runtime_original)
         count(expected_requests, 'harness settings read/save/reset did not call model or probe', 1)

@@ -319,3 +319,58 @@ def exercise_kb_workspace_first_evidence_approval(ui, item_updates_before_review
                     && approve.result.item.evidence[0].locator==='https://example.test/smoke-evidence'
                     && window.smokeObservations.rpc.filter(x=>x.method==='kb.evidence.add'||x.method==='kb.evidence.remove').length===0;
                 })()""")
+
+
+def exercise_kb_workspace_evidence_modification(ui, output):
+    ui.js("const e=document.querySelector('#settings-kb-candidate-evidence-enable');e.checked=true;e.dispatchEvent(new Event('change',{bubbles:true}));return true;")
+    ui.js("const row=[...document.querySelectorAll('#settings-kb-candidate-evidence-rows li')][0];const e=row.querySelector('[data-evidence-field=\\\"locator\\\"]');e.value='https://example.test/smoke-evidence-modified';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
+    ui.navigate_panel('#settings-kb-candidate-evidence')
+    ui.js("document.querySelector('#settings-kb-items-details').open=true;document.querySelector('#settings-kb-candidate-evidence').scrollIntoView({block:'start'});return true;")
+    time.sleep(0.2)
+    ui.snapshot(output, 'desktop-dialog-kb-evidence-editor', 1440, 1000, verify=False)
+    zoomed = ui.set_438px_viewport()
+    try:
+        measured = ui.check('438px populated evidence rows contain all fields without overflow', """(() => {
+                      const box=document.querySelector('#settings-kb-candidate-evidence');
+                      const body=box.closest('.settings-body'), page=document.documentElement;
+                      const rows=[...document.querySelectorAll('#settings-kb-candidate-evidence-rows li')];
+                      const fits=e=>e.clientWidth>0&&e.scrollWidth<=e.clientWidth+1;
+                      if(innerWidth!==438||!matchMedia('(width: 438px)').matches||box.hidden
+                        ||rows.length!==1||![page,body,box].every(fits))return false;
+                      const grid=rows[0].querySelector('.settings-grid');
+                      const fields=[...grid.querySelectorAll('input,select,textarea')];
+                      grid.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+                      const b=body.getBoundingClientRect();
+                      return fields.length===4&&fields.every(node=>{
+                        const r=node.getBoundingClientRect();
+                        return r.width>0&&r.height>0&&r.left>=Math.max(0,b.left)-1
+                          &&r.right<=Math.min(innerWidth,b.left+body.clientWidth)+1
+                          &&r.top>=Math.max(0,b.top)-1&&r.bottom<=Math.min(innerHeight,b.top+body.clientHeight)+1;
+                      })&&[innerWidth,innerHeight];
+                    })()""")
+        ui.snapshot(output, 'narrow-dialog-kb-evidence-editor', 438, 900,
+                    preserve_scroll=True, expected_size=measured)
+    finally:
+        if zoomed:
+            ui.set_page_zoom(1)
+        ui.driver.set_window_rect(width=1440, height=1000)
+    time.sleep(0.2)
+    ui.type('#settings-kb-proposal-reason', 'Smoke evidence modify')
+    ui.click('#settings-kb-proposal-create')
+    base.wait_for('kb evidence modify candidate created', lambda: ui.js(
+        "return window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.create'&&x.result&&Array.isArray(x.result.proposal.candidate?.evidence)&&x.result.proposal.candidate.evidence.length===1).length>=2;"))
+    ui.check('kb evidence modify keeps the Core-assigned ID', """(() => {
+                  const calls=window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.create'&&x.result&&Array.isArray(x.result.proposal.candidate?.evidence)&&x.result.proposal.candidate.evidence.length===1);
+                  const previous=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.approve'&&x.result&&Array.isArray(x.result.item?.evidence));
+                  const row=calls.at(-1)?.params.candidate.evidence[0];
+                  return !!row && !!row.id && row.id===previous?.result?.item?.evidence?.[0]?.id
+                    && row.locator==='https://example.test/smoke-evidence-modified';
+                })()""")
+    ui.click('#settings-kb-review-approve')
+    base.wait_for('kb evidence modify approved', lambda: ui.js(
+        "return window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.approve'&&x.result&&Array.isArray(x.result.item?.evidence)).length>=2;"))
+    ui.check('kb evidence modify approval increments item revision once', """(() => {
+                  const calls=window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.approve'&&x.result&&Array.isArray(x.result.item?.evidence));
+                  return calls.length>=2 && calls.at(-1).result.item.evidence[0].locator==='https://example.test/smoke-evidence-modified'
+                    && calls.at(-1).result.item.revision===calls.at(-2).result.item.revision+1;
+                })()""")

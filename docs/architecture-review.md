@@ -27,7 +27,7 @@
 | **3. 沙箱、预览与 SSH** | Linux `bwrap` 无网只读隔离、`cap-std` 防软链逃逸、凭据路径保护、隔离文档解析 worker | 在已有无网 `bwrap` 沙箱里还写死 Poppler `"23.12.0"` 与 LibreOffice `26.8.2.2` + 40 位 git `buildid`（[converter.rs:123-124](../src/pdf_preview/converter.rs#L123-L124)），且 `safe_bundle_tree` 扫 25,000 文件并拒 `.so` 软链（引爆 `DEF-TOOL-07`）；把宿主机 `PATH` 当单路径查 `..` 误杀正常命令（[backend.rs:1012-1026](../src/tools/backend.rs#L1012-L1026)）；保护集多处重复查锁 | 自研 SFTP v3 编解码 + 将每次 SSH 读取结果哈希绑定进跨会话污点图（3,694 LOC），间接导致 `DEF-KB-01` 锁死会话 |
 | **4. 知识库与历史授权** | Workspace / Global 两级笔记 + FTS5 全文搜索 + 模型改全局知识需人工确认 | 单机单操作员环境下造 6 版本 `AccessAudit` + 95 行巨型布尔校验 + 全局锁内传递污点 DFS（[history_access.rs:223-553](../src/storage/history_access.rs#L223-L553)），因为旧会话贴过一张图就永久禁止新会话引用其文本历史；配额爆表后又造有损 JSON 裁剪器 `_pa_ledger`（引爆 `DEF-KB-02`） | 48 个 Rust 模块 + 6,373 行 `kb.mjs`：把本地笔记做成了带两套多阶段合并状态机、模型二次整理、关系图谱、3 张配额表的企业级 ETL 治理引擎 |
 | **5. Team 多智能体** | 从主会话派生独立上下文子任务并汇总结果，支持取消与并发限额 | 为子成员用 SQLite 重抄了一套崩溃回放与工具许可状态机（`recover_team_dispatches_inner` 单函数 550 LOC），还套三阶段投递表与独立唤醒表 | 单进程单 SQLite 锁里硬造“带租约过期、UUID lock_token、乐观锁和审计历史的分布式黑板”（16 张表、9,355 行 `storage/team.rs`），LLM 自己都常忘锁协议 |
-| **6. 协议与传输面** | Core/WebUI 故障隔离、HTTP Token 鉴权、登录限流、合理请求体防 OOM | 对父进程亲自拉起、已通 stdin 管道的本地 WebUI 子进程搞 690 行双向 HMAC-SHA256 挑战-响应；本地 IPC 死卡 **1 MiB** 帧天花板，逼出 12 个分块上传 RPC、多套滑动窗口与字节裁剪器；WebSocket 遇单请求拥塞/滞后直接断连（`DEF-UI-02`） | 同仓同版发布的 Core 与 WebUI 维护 **180 个粒状能力旗标**与 14 个废弃旧别名；单请求经过双层进程跳板 3–4 次序列化 |
+| **6. 协议与传输面** | Core/WebUI 故障隔离、HTTP Token 鉴权、登录限流、合理请求体防 OOM | 对父进程亲自拉起、已通 stdin 管道的本地 WebUI 子进程搞 690 行双向 HMAC-SHA256 挑战-响应；本地 IPC 帧上限 **1 MiB**；图片和文档各有 6 个上传 RPC，但[共用分块传输与暂存实现](#attachment-upload-transport)；WebSocket 遇单请求拥塞/滞后直接断连（`DEF-UI-02`） | 同仓同版发布的 Core 与 WebUI 维护 **180 个粒状能力旗标**与 14 个废弃旧别名；单请求经过双层进程跳板 3–4 次序列化 |
 | **7. 验证与脚本** | 存储崩溃恢复、沙箱防逃逸、核心用户旅程端到端烟测 | 烟测硬编码 `len(caps) == 142`、`expected_count = 147` 与 `schema == 35`，还为 9,995 行烟测脚本写了正则反查源码的“元测试”（直接引爆 `DEF-GATE-01/02`） | `scripts/` 目录高达 3.7 万行手写标准库 Python（含 9,995 行巨型单文件烟测、23 个拆分烟测、1,504 行自研许可证审计器） |
 
 ---
@@ -83,7 +83,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 ### Tier 2：中等结构收敛（低～中风险，大幅压低长期维护成本）
 
 1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。
-2. **本地 IPC 帧上限 1 MiB → 16 MiB（或附件直写临时文件传句柄）**：合并图片/文档 12 个分块上传 RPC，大幅删减窗口与字节裁剪样板代码。
+2. **附件上传：当前保留分块协议**。现有双进程路径可以传送整件编码后超过单帧的附件。[容量与取舍](#attachment-upload-transport)区分了放宽帧、临时文件句柄和 S-4 进程内直调；本项不下线公开 RPC。
 3. **取消受管本地子进程的 Loopback HMAC 握手**：Linux 本地子进程统一走继承 stdio 管道或 `0600` UDS，直接省掉 690 行 TCP+HMAC 仪式。
 4. **跨会话授权去“单人传递污点 DFS”**：改为清晰的一层显式授权（用户允许会话 C 读 B 即放行），彻底摆脱 6 版本审计与“贴过图就永久禁引用”的荒谬限制。已单独处理 [DEF-KB-04](defects.md#def-kb-04) 的失败副作用，不改变此处的权限与审计取舍。
 5. **合并重复基建**：原生文件与文档工具的 `Protection` 检查已共用[锁外有效快照（DEF-TOOL-10）](defects.md#def-tool-10)；四套设置已[共用文件读写](#settings-overlay-file-io)，各自的版本与冲突策略保留；[许可证清单替代评估：当前不替换](development.md#license-generator-assessment)；按[核心用户旅程](#browser-smoke-journeys)分步拆分浏览器烟测。
@@ -96,6 +96,14 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 - **设置页行为**：复用[默认 Firefox 的八个实测页签](#browser-smoke-harness-tabs)，只证明该开发二进制组合直连 Core。五个前端夹具另核对：[仅 Provider、仅 Harness 或两者均无](../plugins/webui/tests/frontend/settings-center.test.mjs#L426-L460)时只读取可用域或不发请求；[工作台未开工作区](../plugins/webui/tests/frontend/settings-center.test.mjs#L758-L789)时可走宿主发现，但资料库仍禁用；[宿主仅有读取、工作区仅有保存与重置](../plugins/webui/tests/frontend/settings-center.test.mjs#L879-L896)时不得拼成可写域，工作区具备整组能力时[读写都走工作区](../plugins/webui/tests/frontend/settings-center.test.mjs#L921-L952)。这些是模拟能力组合，不是真实旧版配对。
 - **系统页协议明细**：[显示内容](../plugins/webui/static/views/harness-settings.mjs#L1047-L1057)与[刷新判断](../plugins/webui/static/views/settings.mjs#L907-L917)共用[同一份方法列表](../plugins/webui/static/state.mjs#L51-L61)，不扫描整份能力公告。新增未知方法或未采用的域变化时，[已展开的明细保留原节点](../plugins/webui/tests/frontend/settings-center.test.mjs#L848-L876)；实际少一个方法时更新，不从另一域补齐。这份列表不用于授权或选择 RPC。
 - **取舍**：[未公告 Harness 能力须隐藏入口](requirement/spec-20261031.md#fr-sys-19)。可合并同一作用域内语义相同的前端判断；须保留只读与可写、宿主与工作区的区别。若要更改公开能力公告或下线 RPC，先明确需要支持哪些版本及混用方向，再用对应二进制验收。当前证据既未给出最低兼容版本，也不批准退役。
+
+<a id="attachment-upload-transport"></a>
+
+**附件上传：现有传输为何保留分块**
+
+- **帧不是文件。** [单图上限 1 MiB](../src/images.rs#L15-L18)；文档须有可用校验器，[按配置公告单份上限](../src/tools/backend/host.rs#L493-L496)，[最高 8 MiB](../src/tools/backend/documents.rs#L10)。8 MiB 原文的 Base64 已有 11,184,812 字节，未计 JSON。当前[两类上传各公告六个方法](../src/core.rs#L2655-L2688)，但只有 `chunk` 传正文；浏览器[按回执偏移逐块发送](../plugins/webui/static/upload-drafts.mjs#L145-L170)，Core [共用块校验](../src/image_uploads.rs#L198-L225)及[按所有者核对偏移和重传内容的暂存逻辑](../src/image_uploads.rs#L462-L486)。提高帧上限不会自动取消 48 KiB 的原始块约定，也不会替代草稿恢复和取消。
+- **实测的是临时上传，不是吞吐量。** 在仅回环的 Firefox 和真实 Core/WebUI 上选择 600×500 的 RGB PNG（900,638 字节，整图 Base64 为 1,200,852 字节，已超过 1 MiB）。19 个块的偏移和已收字节均连续；最大块的 Base64 为 65,536 字节。Core 完成校验后返回的 SHA-256 与原图相同，随后显式取消。选图至取消没有提交输入或生成持久资产，模型请求和探测均为零。此项不代替[断点恢复](#browser-smoke-image-upload-reload)、文档验证或 Office 验收。
+- **替代方案的门槛。** 单份 8 MiB 文档的编码量能放进 16 MiB，但直接改[共享帧常量](../crates/plugin-protocol/src/lib.rs#L9-L12)也会放宽 [HTTP 请求体](../plugins/webui/src/transport.rs#L1535-L1539)和 [WebSocket 消息](../plugins/webui/src/transport.rs#L1012-L1017)；若仅改[内部进程桥](../src/host.rs#L699-L706)，浏览器入口仍有限制。临时文件句柄则要另行保证所有者与工作区绑定、取消及异常退出后的清理。保留进程桥时，先量出往返耗时或峰值内存瓶颈，再比较最小改法；不并建第二套上传路径。若按依赖顺序选定 S-4，由 [PR-11](tier3-slimming-plan.md#3-分-12-个独立-pr-的实施序列与-gono-go-门禁)另验多工作区大附件直调、原字节完整性及未提交隔离，不以本次图片实测代替。
 
 <a id="settings-overlay-file-io"></a>
 

@@ -70,7 +70,7 @@
 | `S-1` | `PR-8` | `Storage` 切换至 `v100` SQLite `events` 单源 + `events_fts`；旧库 fail-closed 引导迁移 | 写入中 kill 崩溃恢复测试通过；1 万事件分页 <5ms；打开工作区 <10ms | 用 `.v36.bak-*` 一键换回旧版 |
 | `S-1` | `PR-9` | 删除 9 个 JSONL/核弹删会话存储文件，升级 `offline_backup/3`，新增 `export-jsonl` / `--purge-session` | `offline_backup` 往返 + `--asset-gc` 不误删活跃附件 + 全仓测试通过 | `git revert` |
 | `S-4` | `PR-10` | 抽出 `CoreBackend` trait，将 `pa-webui` 解耦为可嵌入库函数 | `plugins/webui/tests/http.rs` + 全部前端 `node --test` + 内存 Mock 集成测试全绿 | `git revert` |
-| `S-4` | `PR-11` | 实现进程内 `WorkspaceManager` 与默认 `--webui` / `--headless` 模式 | 多工作区切换、审批/流式推送、大附件上传烟测通过；运行进程数降为 1 | 暂留 `--legacy-external-ingress` 一周期兜底 |
+| `S-4` | `PR-11` | 实现进程内 `WorkspaceManager` 与默认 `--webui` / `--headless` 模式 | 多工作区切换、审批/流式推送、大附件直调烟测通过（对照[现行分块基线](architecture-review.md#attachment-upload-transport)）；运行进程数降为 1 | 暂留 `--legacy-external-ingress` 一周期兜底 |
 | `S-4` | `PR-12` | 删除进程桥与 Loopback HMAC 遗迹，卸载 `crates/plugin-protocol` 的 `ring` 依赖 | `cargo tree` 确认移除 `ring`；`clippy` 零告警；打包与端到端烟测全绿 | `git revert` |
 
 ---

@@ -449,3 +449,74 @@ def _exercise_audit_detail(ui: Any, output: Path, report: dict[str, Any]) -> Non
                   document.querySelector('#settings-kb-audit-details').open=false;
                   return true;
                 })()""")
+
+
+def exercise_kb_confidence_snapshot(ui: Any, output: Path) -> None:
+    """Inspect a selected item's detail snapshot without reading paginated history."""
+    ui.open_workspace_settings(js=True)
+    ui.click('#settings-tab-kb')
+    ui.js("const s=document.querySelector('#settings-kb-scope');s.value='workspace';"
+          "s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
+    base.wait_for('KB item list for confidence timeline', lambda: ui.js(
+        "return (document.querySelector('#settings-kb-items')?.textContent||'').includes('Smoke knowledge item external');"))
+    selection = ui.js("""const li=[...document.querySelectorAll('#settings-kb-items .settings-kb-item')]
+      .find(row=>row.querySelector('strong')?.textContent==='Smoke knowledge item external');
+      const button=li?.querySelector('button'), id=li?.dataset.itemId;
+      if(!button||!id)return null;
+      const start=window.smokeObservations.rpc.length;
+      button.click();return [start,id];""")
+    base.require(selection, 'KB confidence target item button was not found/clicked')
+    confidence_start, confidence_id = selection
+    expected_revisions = base.wait_for('KB confidence target item detail response', lambda: ui.js("""
+      const [start,id]=arguments;
+      const call=window.smokeObservations.rpc.slice(start).find(x=>x.method==='kb.item.get'
+        && x.params?.scope==='workspace' && x.params.id===id);
+      const item=call?.result?.item;
+      return call?.result?.scope==='workspace' && item?.id===id && item.title==='Smoke knowledge item external'
+        ? item.revisions : null;""", confidence_start, confidence_id))
+    ui.check('KB confidence current detail is the selected target',
+             "document.querySelector('#settings-kb-item-title').value==='Smoke knowledge item external'"
+             "&&document.querySelector('#settings-kb-history-target').textContent.includes(" + json.dumps(confidence_id) + ")")
+    base.wait_for('KB confidence timeline populated', lambda: ui.js(
+        "return document.querySelectorAll('#settings-kb-confidence-rows [data-rev-seq]').length>0;"))
+    valid_revisions = [row for row in expected_revisions
+                       if isinstance(row.get('confidence_before'), (int, float))
+                       and isinstance(row.get('confidence_after'), (int, float))
+                       and 0 <= row['confidence_before'] <= 1 and 0 <= row['confidence_after'] <= 1]
+    valid_revisions.sort(key=lambda row: row['seq'])
+    dom_revisions = ui.js("return [...document.querySelectorAll('#settings-kb-confidence-rows [data-rev-seq]')]"
+        ".map(e=>({seq:Number(e.dataset.revSeq),before:Number(e.dataset.confidenceBefore),"
+        "after:Number(e.dataset.confidenceAfter),delta:Number(e.dataset.confidenceDelta),"
+        "text:e.textContent}));")
+    base.require(len(dom_revisions) == len(valid_revisions), 'KB confidence timeline row count mismatch')
+    up = down = flat = 0
+    for dom, expected in zip(dom_revisions, valid_revisions):
+        before, after = expected['confidence_before'], expected['confidence_after']
+        delta = after - before
+        base.require(dom['seq'] == expected['seq']
+                     and abs(dom['before'] - before) < 1e-9
+                     and abs(dom['after'] - after) < 1e-9
+                     and abs(dom['delta'] - delta) < 1e-9,
+                     'KB confidence timeline value/order mismatch')
+        base.require(str(expected['seq']) in dom['text']
+                     and expected.get('change_summary', '') in dom['text'],
+                     'KB confidence timeline text mismatch')
+        if delta > 0: up += 1
+        elif delta < 0: down += 1
+        else: flat += 1
+    ui.check('KB confidence timeline summary matches valid revisions', """(() => {
+      const s=document.querySelector('#settings-kb-confidence-summary')?.textContent||'';
+      return s.includes('有效记录 """ + str(len(valid_revisions)) + """ 条')
+        &&s.includes('上升 """ + str(up) + """')&&s.includes('下降 """ + str(down) + """')
+        &&s.includes('持平 """ + str(flat) + """')&&s.includes('不宣称全量历史');
+    })()""")
+    ui.check('KB confidence timeline uses existing item revisions without another history RPC',
+             "document.querySelector('#settings-kb-confidence-history').dataset.historySource==='kb.item.get'"
+             f"&&!window.smokeObservations.rpc.slice({confidence_start}).some(x=>x.method.startsWith('kb.revision.'))")
+    ui.snapshot(output, 'desktop-dialog-kb-confidence', 1440, 1000)
+    snapshot_kb_438(
+        ui, output, 'narrow-dialog-kb-confidence', '438px confidence revision row is visible and fits',
+        f'#settings-kb-confidence-rows > li[data-rev-seq="{valid_revisions[0]["seq"]}"]',
+        '#settings-kb-confidence-history',
+        "section.dataset.historySource==='kb.item.get' && target.scrollWidth<=target.clientWidth+1",
+        verify=True)

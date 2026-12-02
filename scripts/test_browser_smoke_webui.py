@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import sys
@@ -21,6 +22,7 @@ import browser_smoke_catalog_settings as catalog_settings  # noqa: E402
 import browser_smoke_conversation_layout as conversation_layout  # noqa: E402
 import browser_smoke_input_document_previews as input_previews  # noqa: E402
 import browser_smoke_session_model as session_model  # noqa: E402
+import browser_smoke_skill_selection as skill_selection  # noqa: E402
 import browser_smoke_webui as webui  # noqa: E402
 from browser_smoke_kb_layout import snapshot_kb_438, snapshot_settings_438  # noqa: E402
 
@@ -354,30 +356,39 @@ class BrowserSkillsFixtureTests(unittest.TestCase):
             self.assertIn("[runtime.skills.extra_dirs]", text)
             self.assertIn('team = "' + str(roots["extra"]) + '"', text)
 
-    def test_focused_firefox_path_covers_live_selection_clear_and_frozen_snapshot(self) -> None:
+    def test_focused_firefox_path_uses_selection_and_keeps_settings_reads_separate(self) -> None:
         source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
         for needle in (
-            "PA_SMOKE_SKILLS",
-            "def install_skills_fixture",
-            "def append_skills_config",
-            "def exercise_skills",
-            "type_skill('/skill project:demo')",
-            "api.rpc('session.skills', scope)",
-            "api.rpc('session.state', scope)['skills']",
-            "/skill demo",
-            "/skill project:demo",
-            "/skill clear",
-            "last_main_request_snapshot",
-            "PROJECT-BODY-V1",
-            "skills snapshot must be unavailable before a main request",
-            "Core live metadata should change without changing frozen snapshot",
-            "#settings-skills-disabled",
-            "#settings-skills-diagnostic-scope",
+            "PA_SMOKE_SKILLS", "def install_skills_fixture", "def append_skills_config", "def exercise_skills",
+            "exercise_skill_selection(ui, endpoint, token, sid, Path(workspace), fixture)",
+            "#settings-skills-disabled", "#settings-skills-diagnostic-scope",
             "skills panel only reads the catalog and never selects or executes",
             "!rpc.some(x=>x.method==='session.skills.read')",
         ):
             self.assertIn(needle, source)
         self.assertNotIn("tmp/deepseek.test-api-key.txt", source)
+
+    def test_skill_clear_requires_an_explicit_null(self) -> None:
+        result = dict(command='/skill', queued=True, selection_only=True, selected_id=None,
+                      applies='next_step', effect='none', selection_event_id='clear-event')
+        self.assertEqual(skill_selection._selection_event({'result': result}, None), 'clear-event')
+        del result['selected_id']
+        with self.assertRaises(KeyError):
+            skill_selection._selection_event({'result': result}, None)
+
+    def test_frozen_skill_requires_reselection_event_and_only_its_body(self) -> None:
+        rendered = 'project:demo\n' + skill_selection.SKILLS_PROJECT_BODY_V1
+        frozen = dict(available=True, source='last_main_request_snapshot', snapshot_event_id='snapshot',
+                      selection_event_id='second', catalog={'selection': {'id': 'project:demo'}},
+                      rendered=rendered, rendered_sha256=hashlib.sha256(rendered.encode()).hexdigest())
+        skill_selection._check_frozen(frozen, 'second')
+        for wrong in ('first', 'clear', 'snapshot'):
+            with self.subTest(wrong=wrong), self.assertRaises(webui.base.Failure):
+                skill_selection._check_frozen(frozen, wrong)
+        for body in (skill_selection.SKILLS_USER_BODY, skill_selection.SKILLS_EXTRA_BODY, skill_selection.SKILLS_PROJECT_BODY_V2):
+            mixed = rendered + '\n' + body
+            with self.subTest(body=body), self.assertRaises(webui.base.Failure):
+                skill_selection._check_frozen(dict(frozen, rendered=mixed, rendered_sha256=hashlib.sha256(mixed.encode()).hexdigest()), 'second')
 
     def test_default_smoke_stays_unchanged_unless_opted_in(self) -> None:
         source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")

@@ -69,6 +69,8 @@ from browser_smoke_provider_continuation import (
     exercise_provider_continuation_settings,
 )
 from browser_smoke_search_allow import exercise_search_allow
+from browser_smoke_skill_selection import (SKILLS_EXTRA_BODY, SKILLS_PROJECT_BODY_V1, SKILLS_USER_BODY,
+                                          exercise_skill_selection, skills_manifest)
 from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE, CHROME_PRUNE_MODE, GOAL_MODE, THINKING_MODE,
                                             exercise_approval_dock, exercise_automatic_title, exercise_chrome_prune,
                                             exercise_goal, exercise_personal_plan, exercise_thinking,
@@ -169,21 +171,6 @@ QUESTIONS_ENV = 'PA_SMOKE_QUESTIONS'
 ACTIVITY_STATUS_MODE = 'PA_SMOKE_ACTIVITY_STATUS'
 FORM_ALIGNMENT_MODE = 'PA_SMOKE_FORM_ALIGNMENT'
 SEARCH_ALLOW_MODE = 'PA_SMOKE_SEARCH_ALLOW'
-SKILLS_PROJECT_BODY_V1 = 'PROJECT-BODY-V1 browser fixture'
-SKILLS_PROJECT_BODY_V2 = 'PROJECT-BODY-V2 browser fixture'
-SKILLS_USER_BODY = 'USER-BODY browser fixture'
-SKILLS_EXTRA_BODY = 'EXTRA-BODY browser fixture'
-
-
-def skills_manifest(description, body, name='demo'):
-    return (
-        '---\n'
-        'name: ' + name + '\n'
-        'description: ' + json.dumps(description) + '\n'
-        '---\n'
-        + body + '\n'
-    )
-
 
 def install_skills_fixture(temp):
     """Create only temporary user/project/extra skills roots and return paths."""
@@ -1087,120 +1074,7 @@ def exercise_skills(ui, endpoint, token, workspace, downloads, core, temp, fixtu
     base.require(isinstance(sid, str) and sid, 'skills session id missing')
     report['skills'] = {'session_id': sid}
 
-    # Live catalog, source-qualified same-name entries and disabled filtering.
-    from browser_smoke_workbench import Api
-    api = Api(endpoint, token)
-    scope = {'session_id': sid}
-
-    def catalog():
-        return api.rpc('session.skills', scope)
-
-    def frozen_skills():
-        return api.rpc('session.state', scope)['skills']
-
-    def type_skill(command):
-        ui.type('#composer-input', command)
-        ui.click('#send-btn')
-
-    ui.check('session has no skills panel or catalog request',
-             "!document.querySelector('#skills-panel,[data-panel-target=skills-panel]')"
-             "&&!window.smokeObservations.rpc.some(x=>x.method==='session.skills')")
-    live = catalog()
-    live_entries = live.get('catalog', {}).get('entries', [])
-    by_id = {entry.get('id'): entry for entry in live_entries}
-    base.require(set(by_id) == {'user:demo', 'project:demo', 'extra.team:demo'},
-                 'live source-qualified ids differ')
-    base.require(all(entry.get('name') == 'demo' for entry in live_entries),
-                 'same-name fixture names differ')
-    base.require('extra.team:hidden' in live['catalog'].get('disabled', []),
-                 'disabled extra skill missing')
-    base.require(not any(entry.get('id') == 'extra.team:hidden' for entry in live_entries),
-                 'disabled extra skill leaked into entries')
-    report['skills']['live_entries'] = [entry.get('id') for entry in live_entries]
-    report['skills']['disabled'] = live['catalog'].get('disabled', [])
-    count_before = fixture.count
-
-    # Before any main request the frozen snapshot is explicitly unavailable.
-    initial = frozen_skills()
-    base.require(initial.get('available') is False and initial.get('reason') == 'no_main_request',
-                 'skills snapshot must be unavailable before a main request')
-
-    # Ambiguous bare name is a server refusal; it must not submit or start a run.
-    ui.type('#composer-input', '/skill demo')
-    ui.click('#send-btn')
-    base.wait_for('ambiguous skill command observed', lambda: ui.js(
-        "return window.smokeObservations.rpc.some(x=>x.method==='session.command'&&x.error);"))
-    ambiguous = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='session.command'&&x.error);")
-    base.require(ambiguous.get('error', {}).get('data', {}).get('code') == 'ambiguous',
-                 'ambiguous skill refusal code differs')
-    base.require(fixture.count == count_before, 'ambiguous skill invoked the provider')
-    ui.check('ambiguous skill keeps the session and never becomes submit', """(() => {
-      return window.smokeObservations.rpc.filter(x=>x.method==='session.submit').length===0
-        && document.querySelector('#session-list .is-selected')?.dataset.sessionId===""" + json.dumps(sid) + """
-        && !document.querySelector('#composer-input').disabled;
-    })()""")
-    ui.js("const e=document.querySelector('#composer-input');e.value='';e.dispatchEvent(new Event('input',{bubbles:true}));return true;")
-
-    # Canonical selection through the composer.
-    type_skill('/skill project:demo')
-    base.wait_for('canonical skill selection observed', lambda: ui.js(
-        "return window.smokeObservations.rpc.some(x=>x.method==='session.command'&&x.result&&x.params.command==='/skill project:demo');"))
-    selected = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='session.command'&&x.result&&x.params.command==='/skill project:demo');")
-    base.require(selected.get('result', {}).get('selected_id') == 'project:demo', 'canonical selected_id differs')
-    base.require(selected.get('result', {}).get('selection_only') is True
-                 and selected.get('result', {}).get('queued') is True
-                 and selected.get('result', {}).get('applies') == 'next_step',
-                 'canonical selection response differs')
-    base.require(selected.get('result', {}).get('command') == '/skill', 'canonical command marker differs')
-    ui.check('canonical selection does not submit a model request',
-             "!window.smokeObservations.rpc.some(x=>x.method==='session.submit')")
-    base.require(fixture.count == count_before, 'canonical selection invoked the provider')
-
-    base.require(catalog().get('selected_id') == 'project:demo', 'Core catalog lost selection')
-    type_skill('/skill clear')
-    base.wait_for('skills clear observed', lambda: ui.js(
-        "return window.smokeObservations.rpc.some(x=>x.method==='session.command'&&x.result&&x.params.command==='/skill clear');"))
-    cleared = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='session.command'&&x.result&&x.params.command==='/skill clear');")
-    base.require(cleared['result'].get('selected_id') is None, 'clear selected_id differs')
-    base.require(catalog().get('selected_id') is None, 'clear did not remove live selection')
-    base.require(fixture.count == count_before, 'clear invoked the provider')
-
-    # Select project again; the first main request must freeze current skills.
-    type_skill('/skill project:demo')
-    base.wait_for('second canonical selection observed', lambda: ui.js(
-        "return window.smokeObservations.rpc.filter(x=>x.method==='session.command'&&x.result&&x.params.command==='/skill project:demo').length>=2;"))
-    ui.type('#composer-input', base.FIRST_INPUT)
-    ui.click('#send-btn')
-    base.wait_for('skills first main request approval', lambda: ui.js(
-        "return !!document.querySelector('button[aria-label=\"允许当前待审批操作\"]');"))
-    ui.type('.approval-actions textarea', 'Allow fixture write after skill snapshot')
-    ui.inspect_pending_approval()
-    ui.click('button[aria-label="允许当前待审批操作"]')
-    base.wait_for('skills first main request completed', lambda: ui.js(
-        "return document.querySelector('#run-active').textContent==='—';"))
-    base.require(fixture.count == 3, 'skills selected main request provider count differs')
-    report['checks'].append('skills selected main request uses exactly the fixture provider')
-
-    frozen = frozen_skills()
-    snapshot = frozen.get('rendered', '')
-    base.require(frozen.get('available') is True and frozen.get('source') == 'last_main_request_snapshot'
-                 and frozen.get('snapshot_event_id') and frozen.get('selection_event_id')
-                 and frozen.get('rendered_sha256') == hashlib.sha256(snapshot.encode()).hexdigest()
-                 and 'project:demo' in snapshot and SKILLS_PROJECT_BODY_V1 in snapshot,
-                 'Core frozen snapshot metadata or rendered skill differs')
-    report['skills']['snapshot_v1'] = {
-        'contains_selected_probe': SKILLS_PROJECT_BODY_V1 in snapshot,
-        'selection_event_id': frozen['selection_event_id'],
-        'rendered_chars': len(snapshot),
-    }
-
-    project_manifest = Path(workspace) / '.agents' / 'skills' / 'demo' / 'SKILL.md'
-    project_manifest.write_text(skills_manifest('PROJECT-INDEX-V2', SKILLS_PROJECT_BODY_V2), encoding='utf-8')
-    base.require(any(e['id'] == 'project:demo' and e['description'] == 'PROJECT-INDEX-V2'
-                     for e in catalog()['catalog']['entries']) and frozen_skills() == frozen,
-                 'Core live metadata should change without changing frozen snapshot')
-    base.require(not (Path(workspace) / 'skill-executed').exists(), 'skill script executed during UI flow')
-    report['skills']['snapshot_frozen_after_live_edit'] = True
+    exercise_skill_selection(ui, endpoint, token, sid, Path(workspace), fixture)
 
     # Settings/session surfaces are still intact after skills operations.
     ui.open_workspace_settings(js=True)

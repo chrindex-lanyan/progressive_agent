@@ -1,29 +1,15 @@
 """Check the settled conversation, composer metrics and model inspector at both default widths."""
 
-import browser_smoke as base
+from browser_smoke_viewport import layout_frames
 
 
 def exercise_conversation_layout(ui, output):
-    _exercise_layout(ui, output, 'desktop', 1440, 1000)
-    zoomed = True  # Setup can fail after changing Firefox's zoom.
-    try:
-        zoomed = ui.set_narrow_viewport(420)
-        _exercise_layout(ui, output, 'narrow', 420, 900)
-    finally:
-        try:
-            if zoomed:
-                ui.set_page_zoom(1)
-        finally:
-            ui.driver.set_window_rect(width=1440, height=1000)
+    for name in ('desktop', 'narrow'):
+        with layout_frames(ui, output, narrow=name == 'narrow') as capture:
+            _exercise_layout(ui, name, capture)
 
 
-def _exercise_layout(ui, output, name, width, height):
-    def capture(image, *, verify=False):
-        measured = None
-        if name == 'narrow':
-            measured = base.wait_for(image + ' exact CSS viewport', lambda: ui.js(
-                "return innerWidth===420 && matchMedia('(width: 420px)').matches && [innerWidth,innerHeight];"))
-        ui.snapshot(output, image, width, height, verify=verify, expected_size=measured)
+def _exercise_layout(ui, name, capture):
 
     # The shell shares a gutter, but prose is centered inside the scrollport
     # and limited to the visual guide's 47rem reading measure.

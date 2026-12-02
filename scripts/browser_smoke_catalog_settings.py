@@ -6,6 +6,7 @@ import time
 
 import browser_smoke as base
 from browser_smoke_provider_continuation import exercise_dynamic_tools_settings
+from browser_smoke_viewport import layout_frames
 
 
 def direct_settings_tabs(caps):
@@ -65,51 +66,79 @@ def exercise_settings_entry(ui, output, fixture, report, count):
 
 def exercise_settings_layouts(ui, output, caps_now, tabs):
     layout_tabs = [tab for tab in ('provider', 'runtime', 'kb', 'ingress') if tab in tabs] or ['archive']
-    for name, width, height in [('desktop-dialog',1440,1000),('narrow-dialog',420,900)]:
-        ui.driver.set_window_rect(width=width, height=height)
-        time.sleep(0.2)
-        ui.open_workspace_settings()
-        time.sleep(0.5)
-        ui.snapshot(output, name, width, height, verify=False)
-        for tab in layout_tabs:
-            ui.check('settings tab is available (' + tab + ')', "(()=>{const tab=document.querySelector('#settings-tab-" + tab + "');return !!tab&&!tab.hidden&&!tab.disabled;})()")
-            if len(tabs) == 1:
-                ui.check('single settings panel opens without a tab strip (' + name + '-' + tab + ')',
-                         "document.querySelector('#settings-tabs').hidden && "
-                         "document.querySelector('#settings-tab-" + tab + "').getAttribute('aria-selected')==='true' && "
-                         "!document.querySelector('#settings-panel-" + tab + "').hidden")
-            else:
-                ui.js("document.querySelector('#settings-tab-" + tab + "').click(); return true;")
-                time.sleep(0.35)
-                ui.check('active settings tab stays inside the horizontal strip (' + name + '-' + tab + ')', """(() => {
-                  const strip=document.querySelector('#settings-tabs').getBoundingClientRect();
-                  const button=document.querySelector('#settings-tab-""" + tab + """');
-                  const panel=document.getElementById(button.getAttribute('aria-controls'));
-                  const rect=button.getBoundingClientRect();
-                  return button.getAttribute('aria-selected')==='true' && panel?.hidden===false
-                    && rect.width>0 && rect.left>=strip.left-1 && rect.right<=strip.right+1;
-                })()""")
-                ui.check('settings body scroll resets to top on tab switch (' + name + '-' + tab + ')', """(() => {
-                  const body=document.querySelector('#settings-dialog > .settings-body');
-                  return body.clientHeight>0 && body.scrollTop===0
-                    && !document.querySelector('#settings-center-note').textContent.includes('write-only')
-                    && !document.querySelector('#settings-center-note').textContent.includes('TOML/ENV');
-                })()""")
-            if tab == 'ingress' and 'ingress.settings.get' in caps_now:
-                ui.check('plugin editable form is reachable while read-only details are folded (' + name + ')', """(() => {
-                  const read=document.querySelector('#settings-ingress-readonly-details');
-                  const form=document.querySelector('#settings-ingress-name');
-                  return !!read && read.open===false && !!form && form.getBoundingClientRect().height>0;
-                })()""")
-            elif tab == 'ingress':
-                ui.check('status-only plugin panel exposes no settings actions (' + name + ')', """(() => {
-                  const read=document.querySelector('#settings-ingress-readonly-details');
-                  return !document.querySelector('#settings-panel-ingress').hidden && read?.open===false
-                    && !!read.querySelector('#settings-plugin-status-placeholder')
-                    && ['save','reset','reload'].every(id=>document.querySelector('#settings-'+id).hidden);
-                })()""")
-            ui.snapshot(output, name + '-' + tab, width, height, verify=False)
-        ui.click('#settings-close')
+    for name in ('desktop-dialog', 'narrow-dialog'):
+        narrow = name == 'narrow-dialog'
+        with layout_frames(ui, output, narrow=narrow) as capture:
+            _exercise_settings_layout(ui, name, tabs, layout_tabs, caps_now, narrow, capture)
+
+
+def _exercise_settings_layout(ui, name, tabs, layout_tabs, caps_now, narrow, capture):
+    def snapshot(tab=None):
+        image = name if tab is None else name + '-' + tab
+        if not narrow:
+            capture(image)
+            return
+        # Reopening settings need not select Provider. Observe the active panel;
+        # only named tab frames must match a particular panel.
+        panel = ui.check(image + ' shows its settings panel inside the viewport', """(() => {
+          const dialog=document.querySelector('#settings-dialog[open]');
+          const button=dialog?.querySelector('#settings-tabs [aria-selected="true"]');
+          const panel=document.getElementById(button?.getAttribute('aria-controls'));
+          if (!panel || !dialog.contains(panel) || !panel.checkVisibility()) return false;
+          const r=dialog.getBoundingClientRect(), b=dialog.querySelector('.settings-body').getBoundingClientRect();
+          const p=panel.getBoundingClientRect(), selected=button.id.slice('settings-tab-'.length);
+          const expected=""" + json.dumps(tab) + """;
+          return (!expected || selected===expected) && r.width>0 && r.height>0 && r.left>=-1 && r.top>=-1
+            && r.right<=innerWidth+1 && r.bottom<=innerHeight+1
+            && Math.min(b.right,p.right)>Math.max(b.left,p.left) && Math.min(b.bottom,p.bottom)>Math.max(b.top,p.top)
+            && selected;
+        })()""")
+        size = capture(image)
+        ui.report.setdefault('settings_layout_frames', {})[image] = {'tab': panel, 'viewport': size}
+
+    time.sleep(0.2)
+    ui.open_workspace_settings()
+    time.sleep(0.5)
+    snapshot()
+    for tab in layout_tabs:
+        ui.check('settings tab is available (' + tab + ')', "(()=>{const tab=document.querySelector('#settings-tab-" + tab + "');return !!tab&&!tab.hidden&&!tab.disabled;})()")
+        if len(tabs) == 1:
+            ui.check('single settings panel opens without a tab strip (' + name + '-' + tab + ')',
+                     "document.querySelector('#settings-tabs').hidden && "
+                     "document.querySelector('#settings-tab-" + tab + "').getAttribute('aria-selected')==='true' && "
+                     "!document.querySelector('#settings-panel-" + tab + "').hidden")
+        else:
+            ui.js("document.querySelector('#settings-tab-" + tab + "').click(); return true;")
+            time.sleep(0.35)
+            ui.check('active settings tab stays inside the horizontal strip (' + name + '-' + tab + ')', """(() => {
+              const strip=document.querySelector('#settings-tabs').getBoundingClientRect();
+              const button=document.querySelector('#settings-tab-""" + tab + """');
+              const panel=document.getElementById(button.getAttribute('aria-controls'));
+              const rect=button.getBoundingClientRect();
+              return button.getAttribute('aria-selected')==='true' && panel?.hidden===false
+                && rect.width>0 && rect.left>=strip.left-1 && rect.right<=strip.right+1;
+            })()""")
+            ui.check('settings body scroll resets to top on tab switch (' + name + '-' + tab + ')', """(() => {
+              const body=document.querySelector('#settings-dialog > .settings-body');
+              return body.clientHeight>0 && body.scrollTop===0
+                && !document.querySelector('#settings-center-note').textContent.includes('write-only')
+                && !document.querySelector('#settings-center-note').textContent.includes('TOML/ENV');
+            })()""")
+        if tab == 'ingress' and 'ingress.settings.get' in caps_now:
+            ui.check('plugin editable form is reachable while read-only details are folded (' + name + ')', """(() => {
+              const read=document.querySelector('#settings-ingress-readonly-details');
+              const form=document.querySelector('#settings-ingress-name');
+              return !!read && read.open===false && !!form && form.getBoundingClientRect().height>0;
+            })()""")
+        elif tab == 'ingress':
+            ui.check('status-only plugin panel exposes no settings actions (' + name + ')', """(() => {
+              const read=document.querySelector('#settings-ingress-readonly-details');
+              return !document.querySelector('#settings-panel-ingress').hidden && read?.open===false
+                && !!read.querySelector('#settings-plugin-status-placeholder')
+                && ['save','reset','reload'].every(id=>document.querySelector('#settings-'+id).hidden);
+            })()""")
+        snapshot(tab)
+    ui.click('#settings-close')
 
 
 def exercise_catalog_settings(ui, fixture, report, count, caps_now, tabs):

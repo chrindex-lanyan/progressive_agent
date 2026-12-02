@@ -582,18 +582,24 @@ class DirectSettingsEntryTests(unittest.TestCase):
         ):
             with self.subTest(advertised=advertised):
                 ui, report, output, fixture, count = Mock(), {}, Path('.'), Mock(), Mock()
-                # First JS call reads system.info; only actual multi-tab switches may follow.
+                ui.report = report
                 switches = 2 * len(visits) if len(expected) > 1 else 0
-                ui.js.side_effect = [advertised] + [True] * switches
+                route_calls = iter([advertised] + [True] * switches)
+                dimensions = [[420, 590 + i] for i in range(1 + len(visits))] if visits else []
+                sizes = iter(dimensions)
+                ui.js.side_effect = lambda script: (next(sizes) if 'matchMedia' in script else next(route_calls))
                 with patch.object(catalog_settings.time, 'sleep'), patch.object(
                         catalog_settings, 'exercise_catalog_settings') as catalog:
                     caps, tabs = catalog_settings.exercise_settings_entry(ui, output, fixture, report, count)
                 self.assertEqual(caps, advertised)  # Includes non-settings capabilities for later checks.
                 self.assertEqual(tabs, expected)
-                self.assertEqual(ui.js.call_count, 1 + switches)
+                self.assertEqual(ui.js.call_count, 1 + switches + len(dimensions))
                 names = [c.args[1] for c in ui.snapshot.call_args_list]
                 views = ('desktop-dialog', 'narrow-dialog') if visits else ()
                 self.assertEqual(names, [shot for view in views for shot in [view, *(view+'-'+tab for tab in visits)]])
+                self.assertEqual([c.kwargs['expected_size'] for c in ui.snapshot.call_args_list],
+                                 [None] * len(dimensions) + dimensions)
+                self.assertEqual([f['viewport'] for f in report.get('settings_layout_frames', {}).values()], dimensions)
                 self.assertEqual(ui.open_workspace_settings.call_count, 2 if visits else 0)
                 labels = [c.args[0] for c in ui.check.call_args_list]
                 self.assertEqual(sum(label.startswith('single settings panel') for label in labels),
@@ -775,7 +781,21 @@ class ConversationLayoutCaptureTests(unittest.TestCase):
         self.assertEqual([c.args[1] for c in calls], ['desktop', 'desktop-settings', 'narrow', 'narrow-settings'])
         self.assertEqual([c.kwargs['expected_size'] for c in calls], [None, None, [420, 613], [420, 611]])
         ui.set_page_zoom.assert_called_once_with(1)
-        ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
+        self.assertEqual([c.kwargs for c in ui.driver.set_window_rect.call_args_list],
+                         [{'width': 1440, 'height': 1000}] * 2)  # Desktop entry and narrow cleanup.
+
+    def test_failed_settings_png_is_not_recorded_and_restores_desktop(self):
+        ui = Mock()
+        ui.report = {}
+        ui.js.return_value = [420, 611]
+        ui.check.return_value = 'archive'
+        ui.set_narrow_viewport.return_value = True
+        ui.snapshot.side_effect = [None, None, None, webui.base.Failure('PNG dimensions differ')]
+        with patch.object(catalog_settings.time, 'sleep'), self.assertRaisesRegex(webui.base.Failure, 'PNG dimensions'):
+            catalog_settings.exercise_settings_layouts(ui, None, [], ['archive'])
+        self.assertEqual(ui.report['settings_layout_frames'], {'narrow-dialog': {'viewport': [420, 611], 'tab': 'archive'}})
+        ui.set_page_zoom.assert_called_once_with(1)
+        self.assertEqual(ui.driver.set_window_rect.call_args.kwargs, {'width': 1440, 'height': 1000})
 
 
 if __name__ == "__main__":

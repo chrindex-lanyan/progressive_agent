@@ -27,8 +27,8 @@
 | **3. 沙箱、预览与 SSH** | Linux `bwrap` 无网只读隔离、`cap-std` 防软链逃逸、凭据路径保护、隔离文档解析 worker | 在已有无网 `bwrap` 沙箱里还写死 Poppler `"23.12.0"` 与 LibreOffice `26.8.2.2` + 40 位 git `buildid`（[converter.rs:123-124](../src/pdf_preview/converter.rs#L123-L124)），且 `safe_bundle_tree` 扫 25,000 文件并拒 `.so` 软链（引爆 `DEF-TOOL-07`）；把宿主机 `PATH` 当单路径查 `..` 误杀正常命令（[backend.rs:1012-1026](../src/tools/backend.rs#L1012-L1026)）；保护集多处重复查锁 | 自研 SFTP v3 编解码 + 将每次 SSH 读取结果哈希绑定进跨会话污点图（3,694 LOC），间接导致 `DEF-KB-01` 锁死会话 |
 | **4. 知识库与历史授权** | Workspace / Global 两级笔记 + FTS5 全文搜索 + 模型改全局知识需人工确认 | 单机单操作员环境下造 6 版本 `AccessAudit` + 95 行巨型布尔校验 + 全局锁内传递污点 DFS（[history_access.rs:223-553](../src/storage/history_access.rs#L223-L553)），因为旧会话贴过一张图就永久禁止新会话引用其文本历史；配额爆表后又造有损 JSON 裁剪器 `_pa_ledger`（引爆 `DEF-KB-02`） | 48 个 Rust 模块 + 6,373 行 `kb.mjs`：把本地笔记做成了带两套多阶段合并状态机、模型二次整理、关系图谱、3 张配额表的企业级 ETL 治理引擎 |
 | **5. Team 多智能体** | 从主会话派生独立上下文子任务并汇总结果，支持取消与并发限额 | 为子成员用 SQLite 重抄了一套崩溃回放与工具许可状态机（`recover_team_dispatches_inner` 单函数 550 LOC），还套三阶段投递表与独立唤醒表 | 单进程单 SQLite 锁里硬造“带租约过期、UUID lock_token、乐观锁和审计历史的分布式黑板”（16 张表、9,355 行 `storage/team.rs`），LLM 自己都常忘锁协议 |
-| **6. 协议与传输面** | Core/WebUI 故障隔离、HTTP Token 鉴权、登录限流、合理请求体防 OOM | 受管入口可选[回环传输](#managed-loopback-retirement)，此时 stdin 只用于引导，不是已可复用的业务管道；本地 IPC 帧上限 **1 MiB**；图片和文档各有 6 个上传 RPC，但[共用分块传输与暂存实现](#attachment-upload-transport)；WebSocket 遇单请求拥塞/滞后直接断连（`DEF-UI-02`） | 同仓同版发布的 Core 与 WebUI 维护 **180 个粒状能力旗标**与 14 个废弃旧别名；单请求经过双层进程跳板 3–4 次序列化 |
-| **7. 验证与脚本** | 存储崩溃恢复、沙箱防逃逸、核心用户旅程端到端烟测 | 烟测硬编码 `len(caps) == 142`、`expected_count = 147` 与 `schema == 35`，还为 9,995 行烟测脚本写了正则反查源码的“元测试”（直接引爆 `DEF-GATE-01/02`） | `scripts/` 目录高达 3.7 万行手写标准库 Python（含 9,995 行巨型单文件烟测、23 个拆分烟测、1,504 行自研许可证审计器） |
+| **6. 协议与传输面** | Core/WebUI 故障隔离、HTTP Token 鉴权、登录限流、合理请求体防 OOM | 受管入口可选[回环传输](#managed-loopback-retirement)，此时 stdin 只用于引导，不是已可复用的业务管道；本地 IPC 帧上限 **1 MiB**；图片和文档各有 6 个上传 RPC，但[共用分块传输与暂存实现](#attachment-upload-transport)；WebSocket 遇单请求拥塞/滞后直接断连（`DEF-UI-02`） | 同仓同版发布的 Core 与 WebUI 维护 **180 个粒状能力旗标**与[14 个仍可调用的兼容短名](tier3-slimming-plan.md#pr-0-compatibility)；单请求经过双层进程跳板 3–4 次序列化 |
+| **7. 验证与脚本** | 存储崩溃恢复、沙箱防逃逸、核心用户旅程端到端烟测 | 审计时烟测硬编码 `len(caps) == 142`、`expected_count = 147` 与 `schema == 35`，还为 9,995 行烟测脚本写了正则反查源码的“元测试”（直接引爆 `DEF-GATE-01/02`） | `scripts/` 目录高达 3.7 万行手写标准库 Python（含 9,995 行巨型单文件烟测、23 个拆分烟测、1,504 行自研许可证审计器） |
 
 ---
 
@@ -36,7 +36,7 @@
 
 以下 [缺陷清单](defects.md) 中的问题，**靠“删减或放宽过度防御”就能根治，切忌再打补丁**：
 
-- `DEF-GATE-02`（147 vs 149 能力计数必败） → 直接删除 `expected_count` 魔数与源码字面量元测试；中期将 180 个能力收敛为 ~15 个模块开关。
+- `DEF-GATE-02`（147 vs 149 能力计数必败） → [固定能力总数和源码字面量计数断言已移除](defects.md#已清零的全部-p022与-p11212)。把 180 个能力收敛为约 15 个模块开关是另一项兼容性取舍，不是本次修复。
 - `DEF-CORE-01`（读列表偷写归档工作区） → 立刻从读路径摘除 90 天逻辑转态清扫；可评估是否完全去掉不释放磁盘的自动转态。
 - [`DEF-CORE-03`](defects.md#def-core-03) / [`DEF-CORE-06`](defects.md#def-core-06)（下载重哈希与导出重复扫描） → 已验收。普通资产、文档 Grant 与[临时包下载](defects.md#def-core-06-download)共用分块校验；会话导出按一次经验证的日志捕获快照，锁外读取依赖，保留发布审计与离线校验。
 - `DEF-RT-02` / `03` / `05` / `06`（思考与续接四连 P1） → 统一 `auxiliary_provider_config()`、成员剥离推理配置、删除二次默认解析；[Chat 发包复验不再重复构包](#chat-request-admission)。
@@ -56,7 +56,7 @@
 2. **修复 `PATH` 误杀 & 放宽无网沙箱白名单（已落实）**：不再把宿主机 `PATH` 当单路径查 `..`。经验证的 Linux Bubblewrap 工作区沙箱接受[系统 Cargo 的 `test` / `build` / `check`](../src/tools/backend/workspace_sandbox/linux.rs#L62-L76) 不写 `--offline`，显式 `--offline` / `--locked` 仍可用；[断网启动](../src/tools/backend/workspace_sandbox/linux.rs#L104-L122)、[只读写入审批与无隔离的人审闸门](../src/tools/backend/host.rs#L1043-L1084)及验证脚本的离线要求不变。
 3. **按证据放宽上游续接 & 删除运行时双构包自审**：已兼容[Anthropic 的普通工具直调附注](implementation/provider-notes.md#anthropic-continuation)。其余新增字段须先用协议夹具证明可安全忽略或保真透传，不放宽签名、密文、工具路由及冻结载体校验。[Chat 发包前的整包重建和深比较已移除](#chat-request-admission)，裸 JSON 拒绝边界不变。
 4. **解放启动 `reconcile()` 与日志读取**：[已确认日志不再重复同步](#startup-journal-sync)，[一致的事件索引不再重写](#startup-event-index)；[会话分页复用稳定的已验证日志](#live-journal-pages)，真实代际碰撞的防护保留。
-5. **清理脆弱测试断言与 14 个废弃 RPC 别名**：删掉所有 `len(caps) == N`、`expected_count` 魔数、元测试源码正则，以及 `src/core.rs` 的 14 个旧 Team 别名。
+5. **计数断言已清理，兼容短名待决**：不再按固定能力总数判定兼容性。现有 14 个短名不随测试清理删除；何时可退役、须保留哪些正式方法，见 [PR-0 兼容门禁](tier3-slimming-plan.md#pr-0-compatibility)。
 
 <a id="chat-request-admission"></a>
 

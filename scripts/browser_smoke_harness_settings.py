@@ -5,20 +5,13 @@ import json
 import browser_smoke as base
 
 
-def exercise_harness_settings(ui, output, report, caps_now):
+def exercise_harness_settings(ui, output, report, caps_now, settings_tabs):
     ui.open_workspace_settings()
     tab_count = ui.check('harness settings center exposes capability-gated tabs', """(() => {
           const dialog=document.querySelector('#settings-dialog');
           const nav=dialog?.querySelector('#settings-tabs');
           if(!dialog?.open||!nav||nav.hidden)return false;
-          // The default smoke connects directly to Core, not to a Workbench host.
-          const caps=new Set(window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result.capabilities);
-          const hasAll=(...required)=>required.every(cap=>caps.has(cap));
-          const expected=['runtime','prompts','tools','system'];
-          if(hasAll('provider.settings.get','provider.settings.save','provider.settings.reset'))expected.push('provider');
-          if(caps.has('ingress.settings.get')||caps.has('plugin.status'))expected.push('ingress');
-          if(hasAll('workspace.get','workspace.list','workspace.archive','workspace.restore'))expected.push('archive');
-          if(hasAll('kb.observe','kb.categories','kb.tags','kb.items','kb.evidence','kb.relations','kb.revisions','kb.search','grant.manage'))expected.push('kb');
+          const expected=""" + json.dumps(settings_tabs) + """;
           const tabs=[...nav.querySelectorAll('.settings-tab')], visible=tabs.filter(tab=>!tab.hidden);
           const selected=visible.map(tab=>tab.getAttribute('aria-selected'));
           return visible.length===expected.length &&

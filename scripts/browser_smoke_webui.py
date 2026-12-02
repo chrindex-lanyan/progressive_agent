@@ -29,7 +29,7 @@ from uuid import uuid4
 import browser_smoke as base
 from browser_smoke_anthropic_thinking import (MODE as ANTHROPIC_THINKING_DISPLAY_MODE, AnthropicFixture,
                                               exercise_thinking_display, write_config as write_anthropic_display_config)
-from browser_smoke_catalog_settings import exercise_catalog_settings, exercise_plugin_status_read
+from browser_smoke_catalog_settings import exercise_plugin_status_read, exercise_settings_entry, observed_capabilities
 from browser_smoke_harness_settings import exercise_harness_settings, exercise_kb_collapse, reset_harness_settings
 from browser_smoke_kb_archive import exercise_kb_archive
 from browser_smoke_kb_graph_relations import (
@@ -3199,54 +3199,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             })()""")
         ui.snapshot(output, name + '-settings', width, height, verify=False)
         ui.close_inspector()
-    for name, width, height in [('desktop-dialog',1440,1000),('narrow-dialog',420,900)]:
-        ui.driver.set_window_rect(width=width, height=height)
-        time.sleep(0.2)
-        ui.open_workspace_settings()
-        time.sleep(0.5)
-        ui.snapshot(output, name, width, height, verify=False)
-        for tab in ('provider', 'runtime', 'kb', 'ingress'):
-            ui.check('settings tab is available (' + tab + ')', "(()=>{const tab=document.querySelector('#settings-tab-" + tab + "');return !!tab&&!tab.hidden&&!tab.disabled;})()")
-            ui.js("document.querySelector('#settings-tab-" + tab + "').click(); return true;")
-            time.sleep(0.35)
-            ui.check('active settings tab stays inside the horizontal strip (' + name + '-' + tab + ')', """(() => {
-              const strip=document.querySelector('#settings-tabs').getBoundingClientRect();
-              const tab=document.querySelector('#settings-tab-""" + tab + """').getBoundingClientRect();
-              return tab.width>0 && tab.left>=strip.left-1 && tab.right<=strip.right+1;
-            })()""")
-            ui.check('settings body scroll resets to top on tab switch (' + name + '-' + tab + ')', """(() => {
-              const body=document.querySelector('#settings-dialog > .settings-body');
-              return body.clientHeight>0 && body.scrollTop===0
-                && !document.querySelector('#settings-center-note').textContent.includes('write-only')
-                && !document.querySelector('#settings-center-note').textContent.includes('TOML/ENV');
-            })()""")
-            if tab == 'ingress':
-                ui.check('plugin editable form is reachable while read-only details are folded (' + name + ')', """(() => {
-                  const read=document.querySelector('#settings-ingress-readonly-details');
-                  const form=document.querySelector('#settings-ingress-name');
-                  return !!read && read.open===false && !!form && form.getBoundingClientRect().height>0;
-                })()""")
-            ui.snapshot(output, name + '-' + tab, width, height, verify=False)
-        ui.click('#settings-close')
-    ui.driver.set_window_rect(width=420, height=900)
-    time.sleep(0.3)
-    ui.check('narrow app menu does not cover the composer', """(() => {
-      const b=document.querySelector('#app-menu-btn').getBoundingClientRect();
-      const c=document.querySelector('#composer-form').getBoundingClientRect();
-      return b.height>0 && (b.bottom<=c.top+1 || b.right<=c.left+1);
-    })()""")
-
-    # Keep the Provider gate at its original entry point. Only the supported
-    # journey supplies the capability snapshot used by later checks.
-    settings_capable = ui.js(
-        "return ['provider.settings.get','provider.settings.save','provider.settings.reset']"
-        ".every(c=>(window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result.capabilities||[]).includes(c));")
-    if not settings_capable:
-        ui.check('provider settings entry hidden without capability',
-                 "!document.querySelector('#settings-btn')||document.querySelector('#settings-btn').hidden")
-        report['provider_settings'] = 'capabilities not advertised; skipped'
-    else:
-        caps_now = exercise_catalog_settings(ui, fixture, report, count)
+    caps_now, settings_tabs = exercise_settings_entry(ui, output, fixture, report, count)
 
     exercise_history_usage(ui, fixture, report, count)
 
@@ -3329,13 +3282,12 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     # not a fake pass. The block reads first, then saves one harmless runtime value
     # in this smoke's temporary data dir and resets to the startup config. It never
     # changes tools, prompts, provider credentials or the live session.
-    harness_available = ui.js("return ['harness.settings.get','harness.settings.save','harness.settings.reset'].every(c=>(window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result.capabilities||[]).includes(c))")
-    if not harness_available:
+    if 'runtime' not in settings_tabs:
         report['checks'].append('harness settings browser check skipped (capabilities not advertised)')
         report['harness_settings'] = 'capabilities not advertised; skipped'
     else:
         runtime_locked, runtime_original, revision_before, tab_count = exercise_harness_settings(
-            ui, output, report, caps_now)
+            ui, output, report, caps_now, settings_tabs)
         team_help = '#session-team-panel > details.settings-help'
         exercise_team_overview(ui, caps_now, team_help)
         # Create only fixture data; the Team member list has no creation form.
@@ -4522,7 +4474,6 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
     else:
         report['deep'] = 'skipped (PA_SMOKE_DEEP not set)'
 
-    caps_now = locals().get('caps_now', '')
     if 'kb.export' in caps_now:
         ui.report['stage'] = 'KB export: workspace sensitive archive'
         ui.open_workspace_settings(js=True)
@@ -4864,13 +4815,14 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
     # Provider model discovery: independent capability, explicit management GETs
     # only, one-time draft key, candidates that stay local until "加入草稿".
     discovery_probes = 0
-    discovery_caps = ui.js("return (window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result.capabilities||[]);")
+    # A restart may have replaced the client and its observed system.info.
+    caps_now = observed_capabilities(ui)
     discovery_settings_entry = ui.js(
         "const button=document.querySelector('#settings-btn');return !!button&&!button.hidden;")
-    if 'provider.models.discover' not in discovery_caps or not discovery_settings_entry:
+    if 'provider.models.discover' not in caps_now or not discovery_settings_entry:
         report['provider_model_discovery'] = {
             'skipped': ('provider.models.discover not advertised'
-                        if 'provider.models.discover' not in discovery_caps
+                        if 'provider.models.discover' not in caps_now
                         else 'provider settings entry unavailable'),
             'reason': 'old Core disables only discovery; provider settings were already exercised above',
         }

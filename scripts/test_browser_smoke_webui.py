@@ -539,6 +539,64 @@ class BrowserQuestionsFixtureTests(unittest.TestCase):
         self.assertNotIn("PA_SMOKE_QUESTIONS = '1'", source)
 
 
+class DirectSettingsEntryTests(unittest.TestCase):
+    def test_routes_layout_and_catalog_from_one_observed_snapshot(self):
+        provider = ['provider.settings.' + op for op in ('get', 'save', 'reset')]
+        harness = ['harness.settings.' + op for op in ('get', 'save', 'reset')]
+        runtime = ['runtime', 'prompts', 'tools', 'system']
+        archive = ['workspace.' + op for op in ('get', 'list', 'archive', 'restore')]
+        kb = ['kb.' + op for op in ('observe', 'categories', 'tags', 'items', 'evidence',
+                                    'relations', 'revisions', 'search')] + ['grant.manage']
+        for advertised, expected, visits in (
+            ([], [], []),
+            (provider[:-1] + harness[:-1] + archive[:-1] + kb[:-1] + ['workbench.settings.get'], [], []),
+            (harness + ['team.member.tools'], runtime, ['runtime']),
+            (provider, ['provider'], ['provider']),
+            (['plugin.status'], ['ingress'], ['ingress']),
+            (['ingress.settings.get'], ['ingress'], ['ingress']),
+            (archive, ['archive'], ['archive']), (kb, ['kb'], ['kb']),
+            (provider + harness + ['plugin.status'] + kb + archive,
+             ['provider', 'ingress', 'runtime', 'prompts', 'tools', 'archive', 'kb', 'system'],
+             ['provider', 'runtime', 'kb', 'ingress']),
+        ):
+            with self.subTest(advertised=advertised):
+                ui, report, output, fixture, count = Mock(), {}, Path('.'), Mock(), Mock()
+                # First JS call reads system.info; only actual multi-tab switches may follow.
+                switches = 2 * len(visits) if len(expected) > 1 else 0
+                ui.js.side_effect = [advertised] + [True] * switches
+                with patch.object(catalog_settings.time, 'sleep'), patch.object(
+                        catalog_settings, 'exercise_catalog_settings') as catalog:
+                    caps, tabs = catalog_settings.exercise_settings_entry(ui, output, fixture, report, count)
+                self.assertEqual(caps, advertised)  # Includes non-settings capabilities for later checks.
+                self.assertEqual(tabs, expected)
+                self.assertEqual(ui.js.call_count, 1 + switches)
+                names = [c.args[1] for c in ui.snapshot.call_args_list]
+                views = ('desktop-dialog', 'narrow-dialog') if visits else ()
+                self.assertEqual(names, [shot for view in views for shot in [view, *(view+'-'+tab for tab in visits)]])
+                self.assertEqual(ui.open_workspace_settings.call_count, 2 if visits else 0)
+                labels = [c.args[0] for c in ui.check.call_args_list]
+                self.assertEqual(sum(label.startswith('single settings panel') for label in labels),
+                                 2 if len(tabs) == 1 else 0)
+                self.assertEqual(sum(label.startswith('status-only plugin panel') for label in labels),
+                                 2 if 'ingress' in tabs and 'ingress.settings.get' not in caps else 0)
+                if 'provider' in tabs:
+                    catalog.assert_called_once_with(ui, fixture, report, count, caps, tabs)
+                else:
+                    catalog.assert_not_called()
+                    self.assertEqual(report['provider_settings'], 'capabilities not advertised; skipped')
+                    self.assertIn('shared settings entry available without Provider catalog' if tabs else
+                                  'settings entry hidden without any settings capability', labels)
+
+    def test_missing_or_malformed_snapshot_is_not_an_empty_announcement(self):
+        for malformed in (None, 'plugin.status', ['plugin.status', None]):
+            with self.subTest(malformed=malformed):
+                ui = Mock()
+                ui.js.return_value = malformed
+                with self.assertRaisesRegex(catalog_settings.base.Failure, 'system.info capabilities'):
+                    catalog_settings.exercise_settings_entry(ui, Path('.'), None, {}, None)
+                ui.open_workspace_settings.assert_not_called()
+
+
 class BrowserPluginStatusReadTests(unittest.TestCase):
     """The Ingress read journey enters on either read capability and never writes."""
 

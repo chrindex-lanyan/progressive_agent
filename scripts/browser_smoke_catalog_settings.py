@@ -1,12 +1,117 @@
-"""Provider catalog and read-only Ingress settings in the default Firefox journey."""
+"""Direct settings entry, Provider catalog and read-only Ingress checks in Firefox."""
 
 import json
+import time
 
 import browser_smoke as base
 from browser_smoke_provider_continuation import exercise_dynamic_tools_settings
 
 
-def exercise_catalog_settings(ui, fixture, report, count):
+def direct_settings_tabs(caps):
+    """Expected pages for an authenticated direct Core, never Workbench host pages."""
+    caps = set(caps)
+    tabs = []
+    if {'provider.settings.get', 'provider.settings.save', 'provider.settings.reset'} <= caps:
+        tabs.append('provider')
+    if {'ingress.settings.get', 'plugin.status'} & caps:
+        tabs.append('ingress')
+    harness = {'harness.settings.get', 'harness.settings.save', 'harness.settings.reset'} <= caps
+    if harness:
+        tabs.extend(('runtime', 'prompts', 'tools'))
+    if {'workspace.get', 'workspace.list', 'workspace.archive', 'workspace.restore'} <= caps:
+        tabs.append('archive')
+    if {'kb.observe', 'kb.categories', 'kb.tags', 'kb.items', 'kb.evidence',
+        'kb.relations', 'kb.revisions', 'kb.search', 'grant.manage'} <= caps:
+        tabs.append('kb')
+    if harness:
+        tabs.append('system')
+    return tabs
+
+
+def observed_capabilities(ui):
+    caps_now = ui.js("return window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result.capabilities ?? null;")
+    base.require(isinstance(caps_now, list) and all(isinstance(c, str) for c in caps_now),
+                 'missing or malformed system.info capabilities on current connection')
+    return caps_now
+
+
+def exercise_settings_entry(ui, output, fixture, report, count):
+    caps_now = observed_capabilities(ui)
+    tabs = direct_settings_tabs(caps_now)
+    if tabs:
+        exercise_settings_layouts(ui, output, caps_now, tabs)
+    ui.driver.set_window_rect(width=420, height=900)
+    time.sleep(0.3)
+    ui.check('narrow app menu does not cover the composer', """(() => {
+      const b=document.querySelector('#app-menu-btn').getBoundingClientRect();
+      const c=document.querySelector('#composer-form').getBoundingClientRect();
+      return b.height>0 && (b.bottom<=c.top+1 || b.right<=c.left+1);
+    })()""")
+    if 'provider' in tabs:
+        exercise_catalog_settings(ui, fixture, report, count, caps_now, tabs)
+    else:
+        if tabs:
+            ui.check('shared settings entry available without Provider catalog', """(() => {
+              const entry=document.querySelector('#settings-btn'), tab=document.querySelector('#settings-tab-provider');
+              return !!entry && !entry.hidden && !entry.disabled && !!tab && tab.hidden && tab.disabled;
+            })()""")
+        else:
+            ui.check('settings entry hidden without any settings capability',
+                     "document.querySelector('#settings-btn').hidden && document.querySelector('#settings-btn').disabled")
+        report['provider_settings'] = 'capabilities not advertised; skipped'
+    return caps_now, tabs
+
+
+def exercise_settings_layouts(ui, output, caps_now, tabs):
+    layout_tabs = [tab for tab in ('provider', 'runtime', 'kb', 'ingress') if tab in tabs] or ['archive']
+    for name, width, height in [('desktop-dialog',1440,1000),('narrow-dialog',420,900)]:
+        ui.driver.set_window_rect(width=width, height=height)
+        time.sleep(0.2)
+        ui.open_workspace_settings()
+        time.sleep(0.5)
+        ui.snapshot(output, name, width, height, verify=False)
+        for tab in layout_tabs:
+            ui.check('settings tab is available (' + tab + ')', "(()=>{const tab=document.querySelector('#settings-tab-" + tab + "');return !!tab&&!tab.hidden&&!tab.disabled;})()")
+            if len(tabs) == 1:
+                ui.check('single settings panel opens without a tab strip (' + name + '-' + tab + ')',
+                         "document.querySelector('#settings-tabs').hidden && "
+                         "document.querySelector('#settings-tab-" + tab + "').getAttribute('aria-selected')==='true' && "
+                         "!document.querySelector('#settings-panel-" + tab + "').hidden")
+            else:
+                ui.js("document.querySelector('#settings-tab-" + tab + "').click(); return true;")
+                time.sleep(0.35)
+                ui.check('active settings tab stays inside the horizontal strip (' + name + '-' + tab + ')', """(() => {
+                  const strip=document.querySelector('#settings-tabs').getBoundingClientRect();
+                  const button=document.querySelector('#settings-tab-""" + tab + """');
+                  const panel=document.getElementById(button.getAttribute('aria-controls'));
+                  const rect=button.getBoundingClientRect();
+                  return button.getAttribute('aria-selected')==='true' && panel?.hidden===false
+                    && rect.width>0 && rect.left>=strip.left-1 && rect.right<=strip.right+1;
+                })()""")
+                ui.check('settings body scroll resets to top on tab switch (' + name + '-' + tab + ')', """(() => {
+                  const body=document.querySelector('#settings-dialog > .settings-body');
+                  return body.clientHeight>0 && body.scrollTop===0
+                    && !document.querySelector('#settings-center-note').textContent.includes('write-only')
+                    && !document.querySelector('#settings-center-note').textContent.includes('TOML/ENV');
+                })()""")
+            if tab == 'ingress' and 'ingress.settings.get' in caps_now:
+                ui.check('plugin editable form is reachable while read-only details are folded (' + name + ')', """(() => {
+                  const read=document.querySelector('#settings-ingress-readonly-details');
+                  const form=document.querySelector('#settings-ingress-name');
+                  return !!read && read.open===false && !!form && form.getBoundingClientRect().height>0;
+                })()""")
+            elif tab == 'ingress':
+                ui.check('status-only plugin panel exposes no settings actions (' + name + ')', """(() => {
+                  const read=document.querySelector('#settings-ingress-readonly-details');
+                  return !document.querySelector('#settings-panel-ingress').hidden && read?.open===false
+                    && !!read.querySelector('#settings-plugin-status-placeholder')
+                    && ['save','reset','reload'].every(id=>document.querySelector('#settings-'+id).hidden);
+                })()""")
+            ui.snapshot(output, name + '-' + tab, width, height, verify=False)
+        ui.click('#settings-close')
+
+
+def exercise_catalog_settings(ui, fixture, report, count, caps_now, tabs):
     ui.driver.set_window_rect(width=1440, height=1000)
     ui.open_menu()
     ui.check('provider settings entry visible and accessible', """(() => {
@@ -19,7 +124,8 @@ def exercise_catalog_settings(ui, fixture, report, count):
     models_before = ui.js("return document.querySelector('#model-provider').options.length;")
     ui.open_menu()
     ui.open_workspace_settings()
-    ui.js("document.querySelector('#settings-tab-provider').click();return true;")
+    if len(tabs) > 1:
+        ui.js("document.querySelector('#settings-tab-provider').click();return true;")
     ui.check('provider settings dialog loaded editable catalog', """(() => {
           const d=document.querySelector('#settings-dialog');
           const source=document.querySelector('#settings-source').textContent;
@@ -148,8 +254,10 @@ def exercise_catalog_settings(ui, fixture, report, count):
     preset_id = ui.js("return window.__presetDraftId;")
     ui.select('#' + preset_id, 'deepseek')
     ui.click('#' + preset_id.removesuffix('-plugin') + '-web_search')
-    ui.click('#settings-tab-runtime')
-    ui.click('#settings-tab-provider')
+    other = next((tab for tab in ('runtime', 'ingress', 'kb', 'archive') if tab in tabs), None)
+    if other:
+        ui.click('#settings-tab-' + other)
+        ui.click('#settings-tab-provider')
     provider_scroll_top = ui.set_settings_scroll(120)
     ui.click('#settings-close')
     ui.check('close keeps configuration draft without a confirmation', "!document.querySelector('#settings-dialog').open")
@@ -225,7 +333,6 @@ def exercise_catalog_settings(ui, fixture, report, count):
             document.querySelector('#settings-source').textContent.includes('provider-catalog.json');
         })()""")
     exercise_dynamic_tools_settings(ui, report)
-    caps_now = ui.js("return (window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result.capabilities||[]);")
     if 'ingress.settings.get' in caps_now:
         ui.click('#settings-tab-ingress')
         base.wait_for('ingress settings current card loaded', lambda: ui.js(
@@ -279,7 +386,6 @@ def exercise_catalog_settings(ui, fixture, report, count):
         'providers_after_save': providers_before + 1,
         'source': 'config then settings then config; reset restored selectors',
     }
-    return caps_now
 
 
 def exercise_plugin_status_read(ui, caps_now, report):

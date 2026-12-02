@@ -45,6 +45,7 @@ from browser_smoke_kb_workspace import (
     exercise_kb_workspace_review_layout,
     exercise_kb_workspace_saved_revision,
     exercise_kb_workspace_stale_approval,
+    exercise_kb_workspace_tagged_list_layout,
 )
 from browser_smoke_provider_continuation import (
     MODES as PROVIDER_CONTINUATION_MODES,
@@ -3877,41 +3878,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         ui.js("const s=document.querySelector('#settings-tabs'),b=document.querySelector('#settings-tab-kb');const sr=s.getBoundingClientRect(),br=b.getBoundingClientRect();if(br.right>sr.right)s.scrollLeft+=br.right-sr.right;else if(br.left<sr.left)s.scrollLeft-=sr.left-br.left;return true;")
         time.sleep(0.2)
         ui.snapshot(output, 'narrow-dialog-kb-tagged', 438, 900, verify=False)
-        ui.driver.set_window_rect(width=1440, height=1000)
-        ui.navigate_panel('#settings-kb-items')
-        ui.js("document.querySelector('#settings-kb-items').scrollIntoView({block:'start'});return true;")
-        time.sleep(0.2)
-        ui.snapshot(output, 'desktop-dialog-kb-tagged-list', 1440, 1000, verify=False)
-        zoomed = ui.set_438px_viewport()
-        try:
-            ui.navigate_panel('#settings-kb-items')
-            ui.js("const s=document.querySelector('#settings-tabs'),b=document.querySelector('#settings-tab-kb');const sr=s.getBoundingClientRect(),br=b.getBoundingClientRect();if(br.right>sr.right)s.scrollLeft+=br.right-sr.right;else if(br.left<sr.left)s.scrollLeft-=sr.left-br.left;return true;")
-            measured = ui.check('438px tagged KB item list keeps the title, tag and detail action visible', """(() => {
-              if(innerWidth!==438||!matchMedia('(width: 438px)').matches)return false;
-              const list=document.querySelector('#settings-kb-items');
-              const selected=document.querySelector('#settings-kb-item-filter').value;
-              const card=[...list.querySelectorAll('li[data-item-id]')].find(row=>row.dataset.itemId===selected);
-              if(!card)return false;
-              const title=card.querySelector('strong');
-              const tag=[...card.querySelectorAll('p.hint')].find(node=>node.textContent==='tags：smoke-tag');
-              const open=[...card.querySelectorAll('.actions button')].find(node=>node.textContent==='打开详情');
-              if(!title?.textContent.startsWith('Smoke knowledge item')||!tag||!open||open.disabled)return false;
-              card.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
-              const pane=list.closest('.settings-body'), b=pane.getBoundingClientRect();
-              return [document.documentElement,pane,list,card].every(node=>node.scrollWidth<=node.clientWidth+1)
-                &&[card,title,tag,open].every(node=>{
-                  const r=node.getBoundingClientRect();
-                  return r.width>0&&r.height>0
-                    &&r.left>=Math.max(0,b.left)-1&&r.right<=Math.min(innerWidth,b.left+pane.clientWidth)+1
-                    &&r.top>=Math.max(0,b.top)-1&&r.bottom<=Math.min(innerHeight,b.top+pane.clientHeight)+1
-                    &&node.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
-                })&&[innerWidth,innerHeight];
-            })()""")
-            ui.snapshot(output, 'narrow-dialog-kb-tagged-list', 438, 900, preserve_scroll=True, expected_size=measured)
-        finally:
-            if zoomed:
-                ui.set_page_zoom(1)
-            ui.driver.set_window_rect(width=1440, height=1000)
+        exercise_kb_workspace_tagged_list_layout(ui, output)
         time.sleep(0.2)
         ui.js("const s=document.querySelector('#settings-kb-item-page-size');s.value='10';s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
         base.wait_for('kb item page size applied', lambda: ui.js(

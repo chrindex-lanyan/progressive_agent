@@ -63,6 +63,7 @@ from browser_smoke_kb_workspace import (
     exercise_kb_workspace_review_layout,
     exercise_kb_workspace_saved_revision,
     exercise_kb_workspace_stale_approval,
+    exercise_kb_workspace_tagged_editor_layout,
     exercise_kb_workspace_tagged_list_layout,
 )
 from browser_smoke_kb_workspace_merge import exercise_kb_workspace_merge_jobs, exercise_kb_workspace_merge_update
@@ -3367,12 +3368,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             })()""")
         exercise_kb_workspace_review_layout(ui, output)
         exercise_kb_workspace_empty_evidence_layout(ui, output, evidence_candidate_supported)
-        time.sleep(0.2)
-        ui.snapshot(output, 'desktop-dialog-kb-tagged', 1440, 1000, verify=False)
-        ui.driver.set_window_rect(width=438, height=900)
-        ui.js("const s=document.querySelector('#settings-tabs'),b=document.querySelector('#settings-tab-kb');const sr=s.getBoundingClientRect(),br=b.getBoundingClientRect();if(br.right>sr.right)s.scrollLeft+=br.right-sr.right;else if(br.left<sr.left)s.scrollLeft-=sr.left-br.left;return true;")
-        time.sleep(0.2)
-        ui.snapshot(output, 'narrow-dialog-kb-tagged', 438, 900, verify=False)
+        exercise_kb_workspace_tagged_editor_layout(ui, output, tag_id)
         exercise_kb_workspace_tagged_list_layout(ui, output)
         time.sleep(0.2)
         exercise_kb_workspace_filtered_list_and_search(ui, tag_id, category_id)

@@ -4,7 +4,8 @@ import json
 import time
 
 import browser_smoke as base
-from browser_smoke_viewport import narrow_viewport
+from browser_smoke_kb_layout import snapshot_kb_438
+from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 
 def exercise_kb_workspace_basics(ui):
@@ -584,3 +585,20 @@ def exercise_kb_workspace_filtered_list_and_search(ui, tag_id, category_id):
     start = cursor()
     ui.click('#settings-kb-search')
     check_page('kb search uses UUID tag filter, page size and returns a hit', start, tags=[tag_id], search=True)
+
+
+def exercise_kb_workspace_tagged_editor_layout(ui, output, tag_id):
+    """Frame the assigned tag in the open item editor, not the preceding evidence form."""
+    field = '#settings-kb-item-tags'
+    section = '#settings-kb-items-details'
+    condition = """section.open && section.querySelector('#settings-kb-item-filter').value!==''
+        && !target.disabled && !target.readOnly && target.value!=='' && target.value===""" + json.dumps(tag_id) + """
+        && target.labels[0]?.textContent.includes('标签') && visibleInPane(target.labels[0])"""
+    start = ui.js("return window.smokeObservations.rpc.length;")
+    ui.navigate_panel(field)
+    capture_viewport_target(ui, output, 'desktop-dialog-kb-tagged', 'desktop KB tagged item editor shows assigned tag',
+                            field, section, condition, window_size=(1440, 1000))
+    snapshot_kb_438(ui, output, 'narrow-dialog-kb-tagged', '438px KB tagged item editor shows assigned tag',
+                    field, section, condition)
+    base.require(ui.js("return !window.smokeObservations.rpc.slice(arguments[0]).some(x=>x.method.startsWith('kb.'));", start),
+                 'tagged editor captures must not issue KB requests')

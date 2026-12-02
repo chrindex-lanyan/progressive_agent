@@ -1,6 +1,6 @@
 """Measured narrow-viewport captures for settings dialogs, including workspace KB."""
 
-from browser_smoke_viewport import capture_438_target, narrow_viewport
+from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 
 def snapshot_settings_438(ui, output, name, label, target_selector, section_selector, condition, *, tab_selector=None, verify=False):
@@ -9,7 +9,7 @@ def snapshot_settings_438(ui, output, name, label, target_selector, section_sele
         if tab_selector is not None:
             ui.navigate_panel(target_selector)
             ui.js("document.querySelector(arguments[0]).scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});", tab_selector)
-        return capture_438_target(ui, output, name, label, target_selector, section_selector, condition,
+        return capture_viewport_target(ui, output, name, label, target_selector, section_selector, condition,
                                   verify=verify)
 
 

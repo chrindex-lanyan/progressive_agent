@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import browser_smoke as base
-from browser_smoke_viewport import capture_438_target, narrow_viewport
+from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 if TYPE_CHECKING:
     from browser_smoke_webui import Browser
@@ -332,7 +332,7 @@ def capture_skill_settings_layout(ui: Browser, output: Path) -> int:
     """Capture the inspector source and cached skills form in one exact 438px viewport."""
     skills = ui.report['skills']
     with narrow_viewport(ui, 438):
-        source = capture_438_target(
+        source = capture_viewport_target(
             ui, output, 'narrow-dialog-configuration', 'configuration source visible at 438 CSS px',
             '#model-config-source', '#model-config-diagnostics',
             "target.textContent.includes('session.state.configuration')", pane_selector='#inspector')
@@ -344,7 +344,7 @@ def capture_skill_settings_layout(ui: Browser, output: Path) -> int:
         })()""")
         ui.close_inspector()
         reopened = open_skill_settings(ui, cached=True)
-        form = capture_438_target(
+        form = capture_viewport_target(
             ui, output, 'narrow-dialog-skills', 'runtime skills field visible at 438 CSS px',
             '#settings-skills-disabled', '#settings-skills-advanced',
             "section.open && target.value.includes('extra.team:hidden')")
@@ -358,7 +358,7 @@ def _capture_settings_grid(ui: Browser, output: Path, name: str, label: str, sec
                            fields: dict[str, str]) -> list[int]:
     """Scroll once; every named field must show its expected value within the same frame."""
     with narrow_viewport(ui, 438):
-        return capture_438_target(
+        return capture_viewport_target(
             ui, output, name, label, section + ' > .settings-grid', section,
             json.dumps(list(fields.items())) + """.every(([selector,value])=>{
               const field=target.querySelector(selector);

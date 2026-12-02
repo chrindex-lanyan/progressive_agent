@@ -42,22 +42,23 @@ def narrow_viewport(ui, width, *, restore_window=(1440, 1000)):
             ui.driver.set_window_rect(width=restore_window[0], height=restore_window[1])
 
 
-def capture_438_target(ui, output, name, label, target_selector, section_selector, condition, *,
-                       pane_selector='.settings-body', verify=False):
-    """Measure a visible target, then capture that same frame in an already narrow viewport."""
-    measured = ui.check(label, """((selector, sectionSelector, paneSelector) => {
-      if(innerWidth!==438||!matchMedia('(width: 438px)').matches)return false;
+def capture_viewport_target(ui, output, name, label, target_selector, section_selector, condition, *,
+                            window_size=(438, 900), pane_selector='.settings-body', verify=False):
+    """Measure the target at the requested CSS width and capture that frame without resizing."""
+    width, height = window_size
+    measured = ui.check(label, """((selector, sectionSelector, paneSelector, width) => {
+      if(innerWidth!==width||!matchMedia('(width: '+width+'px)').matches)return false;
       const target=document.querySelector(selector), section=target?.closest(sectionSelector);
       const pane=section?.closest(paneSelector);
       if(!pane||!target.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))return false;
       target.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
       const targetRect=target.getBoundingClientRect(), paneRect=pane.getBoundingClientRect();
+      const visibleInPane=(node,r=node?.getBoundingClientRect())=>!!r&&r.width>0&&r.height>0
+        &&r.left>=Math.max(0,paneRect.left)-1&&r.right<=Math.min(innerWidth,paneRect.left+pane.clientWidth)+1
+        &&r.top>=Math.max(0,paneRect.top)-1&&r.bottom<=Math.min(innerHeight,paneRect.top+pane.clientHeight)+1
+        &&node.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
       return [document.documentElement,pane,section].every(n=>n.scrollWidth<=n.clientWidth+1)
-        &&targetRect.width>0&&targetRect.height>0
-        &&targetRect.left>=Math.max(0,paneRect.left)-1&&targetRect.right<=Math.min(innerWidth,paneRect.left+pane.clientWidth)+1
-        &&targetRect.top>=Math.max(0,paneRect.top)-1&&targetRect.bottom<=Math.min(innerHeight,paneRect.top+pane.clientHeight)+1
-        &&target.contains(document.elementFromPoint(targetRect.x+targetRect.width/2,targetRect.y+targetRect.height/2))
-        &&(""" + condition + """)&&[innerWidth,innerHeight];
-    })(""" + json.dumps(target_selector) + ',' + json.dumps(section_selector) + ',' + json.dumps(pane_selector) + ')')
-    ui.snapshot(output, name, 438, 900, verify=verify, preserve_scroll=True, expected_size=measured)
+        &&visibleInPane(target,targetRect)&&(""" + condition + """)&&[innerWidth,innerHeight];
+    })(""" + ','.join(map(json.dumps, (target_selector, section_selector, pane_selector, width))) + ')')
+    ui.snapshot(output, name, width, height, verify=verify, preserve_scroll=True, expected_size=measured)
     return measured

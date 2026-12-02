@@ -983,7 +983,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         const options = {rpc, onError, onDirty: renderDirty, onBusyChange: syncButtons};
         if (tab === 'kb') kb = view.createKbView(state, {rpc});
         else if (tab === 'ingress') {
-          ingress = view.createIngressView(state, options);
+          ingress = view.createIngressView(state, {...options, onStatus: (text, kind) => {
+            if (activeTab === 'ingress') status('settings-status', text, kind);
+          }});
           pluginStatus = plugin.createPluginStatusView(state, {rpc});
         } else harness = view.createHarnessView(state, {...options,
           onRender: () => { lastSystemSignature = systemRenderSignature(); }});
@@ -2709,6 +2711,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       syncButtons();
     }
     if (!tabs.includes('kb')) kb?.clear();
+    ingress?.syncSource();
     // Ingress settings can keep the tab visible after plugin.status is revoked.
     if (!pluginStatusAvailable()) pluginStatus?.clear();
     if (discoveryCapabilityChanged && draft) renderProviders();

@@ -3,7 +3,7 @@
 import {el} from '../renderers/safe.mjs';
 import {$,status} from './dom.mjs';
 import {describeSkillConfiguration} from './skills.mjs';
-import {HARNESS_CAPABILITIES,displayedHarnessCapabilities,harnessSupported,ingressDomain,ingressSupported,ingressOperationSupported,hasGlobalOrScopedCapability} from '../state.mjs';
+import {HARNESS_CAPABILITIES,displayedHarnessCapabilities,harnessSupported,ingressDomain,ingressOperationSupported,hasGlobalOrScopedCapability} from '../state.mjs';
 import {callGlobalOrScopedRpc,isRevisionConflict} from '../rpc.mjs';
 
 export const PROMPT_MAX_BYTES = 128 * 1024;
@@ -1470,9 +1470,18 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
   onStatus = (text, kind) => status('settings-status', text, kind),
   onDirty = () => {}, onBusyChange = () => {}} = {}) {
   const doc = globalThis.document;
-  const callGlobalOrScoped = (method, params, timeout) => ingressDomain(state) === 'host' && typeof rpc?.host === 'function'
-    ? rpc.host('workbench.' + method, params, timeout)
-    : rpc.call(method, params, timeout);
+  // A revision and its draft belong to the endpoint that served the read.
+  let owner = null;
+  function readSource() {
+    const domain = ingressDomain(state);
+    return domain === 'scoped' && state.workbench ? 'workspace:' + state.workspaceId : domain;
+  }
+  function syncSource() {
+    if (owner === null || owner === readSource()) return false;
+    clear();
+    setStatus('插件设置的读取来源已变更；旧草稿和版本已清除，请重新读取。');
+    return true;
+  }
   let response = null, draft = null, baseline = null, loaded = false, dirty = false, busy = null, sequence = 0;
   const fieldIds = {
     name: 'settings-ingress-name', command: 'settings-ingress-command', argsJson: 'settings-ingress-args',
@@ -1483,7 +1492,7 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
   };
   const setValue = (id, value) => { const node = $(id); if (node && node.value !== String(value)) node.value = String(value); };
   const setText = (id, value) => { const node = $(id); if (node) node.textContent = value; };
-  function current(request) { return request === sequence && state.authenticated; }
+  function current(request) { return request === sequence && owner !== null && !syncSource(); }
   function notify() { onBusyChange(); onDirty(dirty); }
   function setStatus(text, kind = '') { onStatus(text, kind); }
   function bind() {
@@ -1547,25 +1556,45 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
     draft = {...baseline};
     loaded = true; dirty = false; render(); notify();
   }
-  async function load() {
-    if (!ingressSupported(state) || busy) return;
-    busy = 'load'; notify(); setStatus('正在读取插件启动设置… 不会自动重试。');
+  async function send(operation, params, pending, success, failed = error => onError(error, 'settings-status')) {
     const request = ++sequence;
+    busy = operation; notify(); setStatus(pending);
     try {
-      const result = await callGlobalOrScoped('ingress.settings.get', {});
+      // Recheck after confirmation/notifications, then dispatch only to the bound source.
+      if (!current(request)) return;
+      if (operation !== 'get' && !ingressOperationSupported(state, operation)) {
+        setStatus('插件设置写入能力已变更；请求未发送。', 'is-error'); return;
+      }
+      const method = 'ingress.settings.' + operation;
+      const result = owner === 'host' ? await rpc.host('workbench.' + method, params) : await rpc.call(method, params);
       if (!current(request)) return;
       apply(result);
-      setStatus('已读取插件设置；当前进程信息只读，参数与环境变量值不显示。', 'is-ok');
-    } catch (error) { if (current(request)) onError(error, 'settings-status'); }
+      setStatus(success, 'is-ok');
+    } catch (error) { if (current(request)) failed(error); }
     finally { if (current(request)) { busy = null; notify(); } }
+  }
+  async function load() {
+    syncSource();
+    if (busy) return;
+    owner = readSource();
+    if (!owner) return;
+    return send('get', {}, '正在读取插件启动设置… 不会自动重试。',
+      '已读取插件设置；当前进程信息只读，参数与环境变量值不显示。');
   }
   function checkedRevision() {
     const revision = response?.expected_revision ?? null;
     if (revision === null) setStatus('插件设置版本不可用；请重新读取后再试（未发送）。', 'is-error');
     return revision;
   }
+  function confirmWrite(question, cancelled) {
+    const request = sequence;
+    const confirmed = typeof globalThis.confirm !== 'function' || globalThis.confirm(question);
+    if (!current(request)) return false;
+    if (!confirmed && cancelled) setStatus(cancelled);
+    return confirmed;
+  }
   async function save() {
-    if (!ingressOperationSupported(state, 'save') || busy) return;
+    if (syncSource() || !ingressOperationSupported(state, 'save') || busy) return;
     if (!loaded || !draft) { setStatus('请先读取插件设置再保存。', 'is-error'); return; }
     const expectedRevision = checkedRevision();
     if (expectedRevision === null) return;
@@ -1574,54 +1603,35 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
     catch (error) { setStatus(String(error.message ?? error), 'is-error'); return; }
     const errors = validateIngressPayload(params);
     if (errors.length) { setStatus('本地校验未通过：' + errors.slice(0, 6).join('；') + '（未发送）', 'is-error'); return; }
-    if (typeof globalThis.confirm === 'function'
-        && !globalThis.confirm('修改插件启动命令/参数会扩大执行面，保存后需重启 Core 才生效。继续保存？')) {
-      setStatus('已取消保存；插件草稿仍保留。'); return;
-    }
+    if (!confirmWrite('修改插件启动命令/参数会扩大执行面，保存后需重启 Core 才生效。继续保存？',
+      '已取消保存；插件草稿仍保留。')) return;
     params.expected_revision = expectedRevision;
-    busy = 'save'; notify(); setStatus('正在保存插件设置… 不会自动重试。');
-    const request = ++sequence;
-    try {
-      const result = await callGlobalOrScoped('ingress.settings.save', params);
-      if (!current(request)) return;
-      apply(result);
-      setStatus('已保存插件启动设置；当前进程未改变，必须重启 Core 后才生效。', 'is-ok');
-    } catch (error) {
-      if (!current(request)) return;
-      if (isRevisionConflict(error)) setStatus('插件设置已在其他窗口更新；请“重新读取”后再保存，草稿保留。', 'is-error');
-      else if (error?.code === -32602 && error?.data?.field) setStatus('插件设置校验失败：' + ingressFieldLabel(error.data.field) + '（' + String(error.data.code ?? 'invalid') + '）；草稿保留，未热应用。', 'is-error');
-      else onError(error, 'settings-status');
-    } finally { if (current(request)) { busy = null; notify(); } }
+    return send('save', params, '正在保存插件设置… 不会自动重试。',
+      '已保存插件启动设置；当前进程未改变，必须重启 Core 后才生效。', error => {
+        if (isRevisionConflict(error)) setStatus('插件设置已在其他窗口更新；请“重新读取”后再保存，草稿保留。', 'is-error');
+        else if (error?.code === -32602 && error?.data?.field) setStatus('插件设置校验失败：' + ingressFieldLabel(error.data.field) + '（' + String(error.data.code ?? 'invalid') + '）；草稿保留，未热应用。', 'is-error');
+        else onError(error, 'settings-status');
+      });
   }
   async function reset() {
-    if (!ingressOperationSupported(state, 'reset') || busy) return;
+    if (syncSource() || !ingressOperationSupported(state, 'reset') || busy) return;
     if (!loaded) { setStatus('请先读取插件设置再恢复启动配置。', 'is-error'); return; }
     const expectedRevision = checkedRevision();
     if (expectedRevision === null) return;
-    if (typeof globalThis.confirm === 'function'
-        && !globalThis.confirm('恢复启动配置会删除已保存的插件设置；当前进程不变，需重启 Core 后才生效。继续恢复？')) return;
-    const params = {};
-    params.expected_revision = expectedRevision;
-    busy = 'reset'; notify(); setStatus('正在恢复插件启动配置… 不会自动重试。');
-    const request = ++sequence;
-    try {
-      const result = await callGlobalOrScoped('ingress.settings.reset', params);
-      if (!current(request)) return;
-      apply(result);
-      setStatus('已恢复启动配置；当前进程未改变，需重启 Core 后才生效。', 'is-ok');
-    } catch (error) {
-      if (!current(request)) return;
-      if (isRevisionConflict(error)) setStatus('插件设置已在其他窗口更新；请重新读取后再恢复。', 'is-error');
-      else onError(error, 'settings-status');
-    } finally { if (current(request)) { busy = null; notify(); } }
+    if (!confirmWrite('恢复启动配置会删除已保存的插件设置；当前进程不变，需重启 Core 后才生效。继续恢复？')) return;
+    return send('reset', {expected_revision: expectedRevision}, '正在恢复插件启动配置… 不会自动重试。',
+      '已恢复启动配置；当前进程未改变，需重启 Core 后才生效。', error => {
+        if (isRevisionConflict(error)) setStatus('插件设置已在其他窗口更新；请重新读取后再恢复。', 'is-error');
+        else onError(error, 'settings-status');
+      });
   }
   function clear() {
-    sequence++; busy = null; response = draft = baseline = null; loaded = false; dirty = false;
+    sequence++; owner = null; busy = null; response = draft = baseline = null; loaded = false; dirty = false;
     render(); notify();
   }
   bind();
   render();
-  return {load, save, reset, render, clear, isLoaded: () => loaded, isDirty: () => dirty,
+  return {load, save, reset, render, clear, syncSource, isLoaded: () => loaded, isDirty: () => dirty,
     isBusy: () => busy !== null, draft: () => draft, response: () => response};
 }
 

@@ -137,15 +137,12 @@ test('logout accepts a real empty 204; login and business RPC still require JSON
   await assert.rejects(denied.logout(), error => error.status === 401);
 });
 
-test('settings save/reset carry expected_revision for every domain', () => {
+// Ingress is covered at the RPC boundary in ingress.test.mjs (both mutations,
+// exact revision tokens and no write without a revision), not by its call syntax.
+test('provider and harness save/reset assign expected_revision before dispatch', () => {
   const families = [
     ['views/settings.mjs', ['provider.settings.save', 'provider.settings.reset']],
-    ['views/harness-settings.mjs', [
-      'harness.settings.save',
-      'harness.settings.reset',
-      'ingress.settings.save',
-      'ingress.settings.reset',
-    ]],
+    ['views/harness-settings.mjs', ['harness.settings.save', 'harness.settings.reset']],
   ];
   for (const [name, methods] of families) {
     const source = module(name).source;

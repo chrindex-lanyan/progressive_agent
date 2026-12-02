@@ -82,7 +82,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 ### Tier 2：中等结构收敛（低～中风险，大幅压低长期维护成本）
 
-1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。[设置中心单次刷新](#settings-sync-tabs)已合并重复判断，不跨刷新缓存。
+1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。[设置中心单次刷新](#settings-sync-tabs)已合并重复判断，不跨刷新缓存；[接入设置的草稿与修订](#ingress-read-source)不跨读取来源复用。
 2. **附件上传：当前保留分块协议**。现有双进程路径可以传送整件编码后超过单帧的附件。[容量与取舍](#attachment-upload-transport)区分了放宽帧、临时文件句柄和 S-4 进程内直调；本项不下线公开 RPC。
 3. **受管入口：保留可选 Loopback 握手**。只有替代路径通过验收且兼容范围得到确认，才按[退役条件](#managed-loopback-retirement)删除。
 4. **跨会话历史：保留现有来源检查**。直接授权是否应覆盖间接来源，仍是[待产品决定的问题](#history-grant-decision)，不是删除检查的指令。
@@ -113,9 +113,15 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="settings-sync-tabs"></a>
 
-**设置中心的单次能力刷新（已收敛）**：[页签列表](../plugins/webui/static/views/settings.mjs#L2463-L2474)在一次同步刷新内只生成一次。[入口显示、Provider／资料库清理和导航渲染](../plugins/webui/static/views/settings.mjs#L2680-L2726)共用这份结果。接入设置与插件状态共用一个页签，却不是同一项能力：[撤销 `plugin.status` 的回归](../plugins/webui/tests/frontend/settings-center.test.mjs#L814-L841)确认接入页仍打开、原状态被清空，即使随后恢复能力，先前请求的迟到结果也不能重新显示；显式重读才能显示新状态。页签列表不跨刷新保存，[读、保存与重置](../plugins/webui/static/views/settings.mjs#L2728-L2755)仍按当下能力判断。
+**设置中心的单次能力刷新（已收敛）**：[页签列表](../plugins/webui/static/views/settings.mjs#L2465-L2477)在一次同步刷新内只生成一次。[入口显示、Provider／资料库清理和导航渲染](../plugins/webui/static/views/settings.mjs#L2682-L2729)共用这份结果。接入设置与插件状态共用一个页签，却不是同一项能力：[撤销 `plugin.status` 的回归](../plugins/webui/tests/frontend/settings-center.test.mjs#L814-L841)确认接入页仍打开、原状态被清空，即使随后恢复能力，先前请求的迟到结果也不能重新显示；显式重读才能显示新状态。页签列表不跨刷新保存，[读、保存与重置](../plugins/webui/static/views/settings.mjs#L2731-L2757)仍按当下能力判断。
 
 在同一 Node 前端夹具中依次切换 11 组直连和工作台公告。前后入口、活动页、页签及面板的显隐、读写按钮状态一致，关闭弹窗时的每次刷新均为零 RPC。夹具统计的能力集合查询次数在直连完整配置下由 124 降为 84，宿主与工作区能力不完整且分属两端时由 69 降为 34；这是单次刷新的查询量，不是耗时或公开方法数。本项未改公告或宿主／工作区路由，未验证真实旧版配对。
+
+<a id="ingress-read-source"></a>
+
+**接入设置的草稿与修订属于读取来源**。工作台可以向宿主或当前工作区读取接入设置。两端的修订号不能互换：[来源变化或失去读取能力](../plugins/webui/static/views/harness-settings.mjs#L1473-L1485)时，清除旧表单和修订。已发出的写请求不会因此撤回，但[共用的收发检查](../plugins/webui/static/views/harness-settings.mjs#L1559-L1583)不让迟到回复重新填表，也不自动重试。只撤销同一来源的写能力时，保留草稿。这个边界不改变公开方法、修订比较规则或重连策略。
+
+[设置中心夹具](../plugins/webui/tests/frontend/settings-center.test.mjs#L989-L1056)验证两种变化：保留插件状态时撤销再恢复接入读取，只有显式重读会填表；从工作区切到宿主后，重读前保存与重置均为零 RPC，重读后两次操作分别使用宿主修订 17、18。[切换工作区后迟到的保存回复](../plugins/webui/tests/frontend/ingress.test.mjs#L295-L312)即使早于页面刷新，也不能填入新工作区。这些切换在内存夹具中验证；配套新 WebUI 的默认 Firefox 旅程另验了 530 项检查与 99 张图的顺序和尺寸，未测试真实旧版组合。
 
 <a id="attachment-upload-transport"></a>
 

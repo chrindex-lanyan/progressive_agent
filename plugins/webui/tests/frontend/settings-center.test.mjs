@@ -980,3 +980,77 @@ test('multi-RPC domains never split host reads from scoped writes', async t => {
     ],
   );
 });
+
+function ingressSnapshot(name, revision) {
+  return {effective: {name, command: null, args: [], cwd: null, env_allowlist: [],
+    startup_timeout_ms: 5000, shutdown_timeout_ms: 3000, restart_attempts: 2, config: {}}, revision};
+}
+
+test('ingress read revocation clears the form and rejects a late get without dropping plugin status', async t => {
+  let result = ingressSnapshot('old', 2);
+  const f = fixture(t, [...INGRESS_CAPABILITIES, 'plugin.status'], method => {
+    if (method === 'ingress.settings.get') return result;
+    if (method === 'plugin.status') return {plugins: [{name: 'live-plugin', state: 'running'}]};
+  });
+  await f.view.open('ingress');
+  const name = f.node('settings-ingress-name'), list = f.node('settings-plugin-list');
+  assert.equal(name.value, 'old');
+  const deferred = Promise.withResolvers();
+  result = deferred.promise;
+  const pending = f.view.load();
+  await settle();
+  const reads = () => f.calls.filter(c => c.method === 'ingress.settings.get').length;
+  assert.equal(reads(), 2);
+  f.state.capabilities.delete('ingress.settings.get'); f.view.sync();
+  assert.equal(name.value, '');
+  assert.equal(f.view.ingressDraft(), null);
+  assert.equal(f.node('settings-panel-ingress').hidden, false);
+  assert.match(list.textContent, /live-plugin/);
+  f.state.capabilities.add('ingress.settings.get'); f.view.sync();
+  deferred.resolve(ingressSnapshot('late', 3)); await pending;
+  assert.equal(name.value, '');
+  assert.equal(reads(), 2);
+  result = ingressSnapshot('fresh', 4); await f.view.load();
+  assert.equal(name.value, 'fresh');
+  assert.equal(reads(), 3);
+  assert.match(list.textContent, /live-plugin/);
+  assert.equal(f.calls.filter(c => c.method === 'plugin.status').length, 1);
+  name.value = 'same-source-draft'; name.oninput();
+  f.state.capabilities.delete('ingress.settings.save'); f.view.sync();
+  assert.equal(f.node('settings-save').disabled, true);
+  f.state.capabilities.add('ingress.settings.save'); f.view.sync();
+  assert.equal(f.node('settings-save').disabled, false);
+  assert.equal(name.value, 'same-source-draft');
+  assert.equal(reads(), 3);
+});
+
+test('ingress read source switch blocks stale workspace writes until explicit host get', async t => {
+  const f = fixture(t, INGRESS_CAPABILITIES, method => {
+    if (method === 'ingress.settings.get') return ingressSnapshot('worker', 7);
+  });
+  f.state.workbench = true; f.state.workspaceId = 'ws-1';
+  f.state.hostCapabilities = new Set(['workbench.ingress.settings.get']);
+  const host = [];
+  f.rpc.host = async (method, params) => {
+    host.push({method, params});
+    return ingressSnapshot(params.ingress?.name ?? 'host', method.endsWith('.get') ? 17 : 18);
+  };
+  await f.view.open('ingress');
+  const name = f.node('settings-ingress-name');
+  assert.equal(name.value, 'worker');
+  name.value = 'worker-draft'; name.oninput();
+  assert.equal(f.view.hasDirty(), true);
+  f.state.hostCapabilities = new Set(INGRESS_CAPABILITIES.map(cap => 'workbench.' + cap));
+  f.view.sync(); await f.view.save(); await f.view.reset();
+  assert.deepEqual(host, []);
+  assert.deepEqual(f.calls.map(c => c.method), ['ingress.settings.get']);
+  assert.equal(name.value, '');
+  assert.equal(f.view.hasDirty(), false);
+  await f.view.load(); assert.equal(name.value, 'host');
+  name.value = 'host-draft'; name.oninput(); await f.view.save(); await f.view.reset();
+  assert.deepEqual(host.map(c => c.method), ['workbench.ingress.settings.get', 'workbench.ingress.settings.save', 'workbench.ingress.settings.reset']);
+  assert.equal(host[1].params.ingress.name, 'host-draft');
+  assert.equal(host[1].params.expected_revision, 17);
+  assert.equal(host[2].params.expected_revision, 18);
+  assert.deepEqual(f.errors, []);
+});

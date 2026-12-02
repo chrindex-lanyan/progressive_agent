@@ -20,7 +20,7 @@ import browser_smoke_artifacts as artifacts  # noqa: E402
 import browser_smoke_catalog_settings as catalog_settings  # noqa: E402
 import browser_smoke_input_document_previews as input_previews  # noqa: E402
 import browser_smoke_webui as webui  # noqa: E402
-from browser_smoke_kb_layout import snapshot_kb_438  # noqa: E402
+from browser_smoke_kb_layout import snapshot_kb_438, snapshot_settings_438  # noqa: E402
 
 
 class BrowserTypingTests(unittest.TestCase):
@@ -52,7 +52,7 @@ class BrowserSettingsCaptureTests(unittest.TestCase):
         ui = Mock()
         ui.set_438px_viewport.return_value = False  # Native 438px, no zoom to undo.
         ui.check.return_value = [438, 707]
-        size = webui.snapshot_settings_438(ui, None, 'narrow', 'layout', '#row', '#list', 'true')
+        size = snapshot_settings_438(ui, None, 'narrow', 'layout', '#row', '#list', 'true')
         self.assertEqual(size, [438, 707])
         ui.navigate_panel.assert_not_called()
         ui.js.assert_not_called()  # Do not scroll a tab behind the modal.

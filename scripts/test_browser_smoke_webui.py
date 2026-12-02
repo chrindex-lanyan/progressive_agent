@@ -56,9 +56,17 @@ class BrowserSettingsCaptureTests(unittest.TestCase):
         self.assertEqual(size, [438, 707])
         ui.navigate_panel.assert_not_called()
         ui.js.assert_not_called()  # Do not scroll a tab behind the modal.
-        ui.snapshot.assert_called_once_with(None, 'narrow', 438, 900, preserve_scroll=True, expected_size=size)
+        ui.snapshot.assert_called_once_with(None, 'narrow', 438, 900, verify=False, preserve_scroll=True, expected_size=size)
         ui.set_page_zoom.assert_not_called()
         ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
+
+    def test_kb_capture_can_keep_generic_viewport_checks_on_the_measured_frame(self):
+        ui = Mock()
+        ui.check.return_value = [438, 611]
+        size = snapshot_kb_438(ui, None, 'narrow', 'layout', '#download', 'details', 'true', verify=True)
+        ui.snapshot.assert_called_once_with(None, 'narrow', 438, 900, verify=True,
+                                            preserve_scroll=True, expected_size=size)
+        self.assertEqual(size, [438, 611])
 
     def test_viewport_setup_failure_restores_zoom_and_desktop(self) -> None:
         ui = Mock()

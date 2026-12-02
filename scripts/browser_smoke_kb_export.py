@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import browser_smoke as base
+from browser_smoke_kb_layout import snapshot_kb_438
 
 
 def exercise_kb_export(ui: Any, workspace: Path, downloads: Path, output: Path, report: dict[str, Any]) -> None:
@@ -160,7 +161,8 @@ def exercise_kb_export(ui: Any, workspace: Path, downloads: Path, output: Path, 
         'automatic_upload': False,
     }
     ui.snapshot(output, 'desktop-dialog-kb-export', 1440, 1000)
-    ui.snapshot(output, 'narrow-dialog-kb-export', 438, 900, verify=True)
-    # Leave the subsequent plugin-restart scenario at its original desktop
-    # viewport; the ingress tab is intentionally outside the narrow tab strip.
-    ui.driver.set_window_rect(width=1440, height=1000)
+    report['kb_export']['narrow_viewport_css_px'] = snapshot_kb_438(
+        ui, output, 'narrow-dialog-kb-export', '438px ready export download button is visible and fits',
+        '#settings-kb-export-download', '#settings-kb-export-details',
+        "section.open && !target.disabled && target.scrollWidth<=target.clientWidth+1",
+        verify=True)

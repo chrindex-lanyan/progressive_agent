@@ -3,7 +3,7 @@
 import json
 
 
-def snapshot_settings_438(ui, output, name, label, target_selector, section_selector, condition, *, tab_selector=None):
+def snapshot_settings_438(ui, output, name, label, target_selector, section_selector, condition, *, tab_selector=None, verify=False):
     """Capture a visible settings target without resizing or scrolling again after measurement."""
     zoomed = True  # Setup may fail after changing the Firefox viewport.
     try:
@@ -25,7 +25,7 @@ def snapshot_settings_438(ui, output, name, label, target_selector, section_sele
             &&target.contains(document.elementFromPoint(targetRect.x+targetRect.width/2,targetRect.y+targetRect.height/2))
             &&(""" + condition + """)&&[innerWidth,innerHeight];
         })(""" + json.dumps(target_selector) + ',' + json.dumps(section_selector) + ')')
-        ui.snapshot(output, name, 438, 900, preserve_scroll=True, expected_size=measured)
+        ui.snapshot(output, name, 438, 900, verify=verify, preserve_scroll=True, expected_size=measured)
         return measured
     finally:
         try:
@@ -35,6 +35,6 @@ def snapshot_settings_438(ui, output, name, label, target_selector, section_sele
             ui.driver.set_window_rect(width=1440, height=1000)
 
 
-def snapshot_kb_438(ui, output, name, label, target_selector, section_selector, condition):
+def snapshot_kb_438(ui, output, name, label, target_selector, section_selector, condition, *, verify=False):
     return snapshot_settings_438(ui, output, name, label, target_selector, section_selector, condition,
-                                 tab_selector='#settings-tab-kb')
+                                 tab_selector='#settings-tab-kb', verify=verify)

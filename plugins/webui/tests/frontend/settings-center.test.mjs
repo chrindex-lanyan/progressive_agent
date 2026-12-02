@@ -811,6 +811,35 @@ test('ingress status note never stays stuck when plugin.status is unavailable in
   );
 });
 
+test('revoking plugin.status invalidates snapshots while ingress settings keep the tab open', async t => {
+  const snapshot = name => ({plugins: [{name, state: 'running'}]});
+  let response = snapshot('old-plugin');
+  const f = fixture(t, [...INGRESS_CAPABILITIES, 'plugin.status'], method => {
+    if (method === 'plugin.status') return response;
+    if (method === 'ingress.settings.get') return {effective: {name: 'webui'}, revision: 1};
+  });
+  await f.view.open('ingress');
+  const list = f.node('settings-plugin-list');
+  assert.match(list.textContent, /old-plugin/);
+
+  let finish;
+  response = new Promise(resolve => { finish = resolve; });
+  const pending = f.view.pluginStatusView.load();
+  f.state.capabilities.delete('plugin.status');
+  f.view.sync();
+  assert.equal(f.node('settings-panel-ingress').hidden, false);
+  assert.doesNotMatch(list.textContent, /old-plugin/);
+
+  f.state.capabilities.add('plugin.status');
+  f.view.sync();
+  finish(snapshot('late-plugin'));
+  assert.equal(await pending, false);
+  assert.doesNotMatch(list.textContent, /old-plugin|late-plugin/);
+  response = snapshot('fresh-plugin');
+  assert.equal(await f.view.pluginStatusView.load(), true);
+  assert.match(list.textContent, /fresh-plugin/);
+});
+
 test('system tab distinguishes loading/unavailable/unopened workspace and preserves open protocol details across unrelated syncs', async t => {
   const withoutDir = structuredClone(harnessGet);
   withoutDir.read_only.workspace_dir = null;

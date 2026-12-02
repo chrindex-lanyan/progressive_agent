@@ -82,7 +82,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 ### Tier 2：中等结构收敛（低～中风险，大幅压低长期维护成本）
 
-1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。
+1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。[设置中心单次刷新](#settings-sync-tabs)已合并重复判断，不跨刷新缓存。
 2. **附件上传：当前保留分块协议**。现有双进程路径可以传送整件编码后超过单帧的附件。[容量与取舍](#attachment-upload-transport)区分了放宽帧、临时文件句柄和 S-4 进程内直调；本项不下线公开 RPC。
 3. **受管入口：保留可选 Loopback 握手**。只有替代路径通过验收且兼容范围得到确认，才按[退役条件](#managed-loopback-retirement)删除。
 4. **跨会话历史：保留现有来源检查**。直接授权是否应覆盖间接来源，仍是[待产品决定的问题](#history-grant-decision)，不是删除检查的指令。
@@ -107,9 +107,15 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 **能力协商的发布与兼容边界（以设置页为例）**
 
 - **默认发行包**：[打包器](../scripts/pack_release.py#L858-L888)核对 Core 与 WebUI 各自的 Cargo 目标，一次构建；两件[装入同一发行目录](../scripts/pack_release.py#L949-L957)。[包版本](development.md#versioning)来自可达 Git 标签或显式 RC。操作者仍可[显式指定接入命令](requirement/spec-20261031.md#fr-sys-18)，不能据包名断言运行中的两端一定配套。三个模拟打包用例核对了[原生 WebUI 随包、目标归属正确](../scripts/test_pack_release.py#L223-L246)及[缺 WebUI 不出包](../scripts/test_pack_release.py#L190-L195)；它们不是[实际 RC 归档验收](development.md#rc-acceptance)。
-- **设置页行为**：复用[默认 Firefox 的八个实测页签](#browser-smoke-harness-tabs)，只证明该开发二进制组合直连 Core。五个前端夹具另核对：[仅 Provider、仅 Harness 或两者均无](../plugins/webui/tests/frontend/settings-center.test.mjs#L426-L460)时只读取可用域或不发请求；[工作台未开工作区](../plugins/webui/tests/frontend/settings-center.test.mjs#L758-L789)时可走宿主发现，但资料库仍禁用；[宿主仅有读取、工作区仅有保存与重置](../plugins/webui/tests/frontend/settings-center.test.mjs#L879-L896)时不得拼成可写域，工作区具备整组能力时[读写都走工作区](../plugins/webui/tests/frontend/settings-center.test.mjs#L921-L952)。这些是模拟能力组合，不是真实旧版配对。
-- **系统页协议明细**：[显示内容](../plugins/webui/static/views/harness-settings.mjs#L1047-L1057)与[刷新判断](../plugins/webui/static/views/settings.mjs#L907-L917)共用[同一份方法列表](../plugins/webui/static/state.mjs#L51-L61)，不扫描整份能力公告。新增未知方法或未采用的域变化时，[已展开的明细保留原节点](../plugins/webui/tests/frontend/settings-center.test.mjs#L848-L876)；实际少一个方法时更新，不从另一域补齐。这份列表不用于授权或选择 RPC。
+- **设置页行为**：复用[默认 Firefox 的八个实测页签](#browser-smoke-harness-tabs)，只证明该开发二进制组合直连 Core。五个前端夹具另核对：[仅 Provider、仅 Harness 或两者均无](../plugins/webui/tests/frontend/settings-center.test.mjs#L426-L460)时只读取可用域或不发请求；[工作台未开工作区](../plugins/webui/tests/frontend/settings-center.test.mjs#L758-L789)时可走宿主发现，但资料库仍禁用；[宿主仅有读取、工作区仅有保存与重置](../plugins/webui/tests/frontend/settings-center.test.mjs#L908-L925)时不得拼成可写域，工作区具备整组能力时[读写都走工作区](../plugins/webui/tests/frontend/settings-center.test.mjs#L950-L981)。这些是模拟能力组合，不是真实旧版配对。
+- **系统页协议明细**：[显示内容](../plugins/webui/static/views/harness-settings.mjs#L1047-L1057)与[刷新判断](../plugins/webui/static/views/settings.mjs#L907-L917)共用[同一份方法列表](../plugins/webui/static/state.mjs#L51-L61)，不扫描整份能力公告。新增未知方法或未采用的域变化时，[已展开的明细保留原节点](../plugins/webui/tests/frontend/settings-center.test.mjs#L877-L906)；实际少一个方法时更新，不从另一域补齐。这份列表不用于授权或选择 RPC。
 - **取舍**：[未公告 Harness 能力须隐藏入口](requirement/spec-20261031.md#fr-sys-19)。可合并同一作用域内语义相同的前端判断；须保留只读与可写、宿主与工作区的区别。若要更改公开能力公告或下线 RPC，先明确需要支持哪些版本及混用方向，再用对应二进制验收。当前证据既未给出最低兼容版本，也不批准退役。
+
+<a id="settings-sync-tabs"></a>
+
+**设置中心的单次能力刷新（已收敛）**：[页签列表](../plugins/webui/static/views/settings.mjs#L2463-L2474)在一次同步刷新内只生成一次。[入口显示、Provider／资料库清理和导航渲染](../plugins/webui/static/views/settings.mjs#L2680-L2726)共用这份结果。接入设置与插件状态共用一个页签，却不是同一项能力：[撤销 `plugin.status` 的回归](../plugins/webui/tests/frontend/settings-center.test.mjs#L814-L841)确认接入页仍打开、原状态被清空，即使随后恢复能力，先前请求的迟到结果也不能重新显示；显式重读才能显示新状态。页签列表不跨刷新保存，[读、保存与重置](../plugins/webui/static/views/settings.mjs#L2728-L2755)仍按当下能力判断。
+
+在同一 Node 前端夹具中依次切换 11 组直连和工作台公告。前后入口、活动页、页签及面板的显隐、读写按钮状态一致，关闭弹窗时的每次刷新均为零 RPC。夹具统计的能力集合查询次数在直连完整配置下由 124 降为 84，宿主与工作区能力不完整且分属两端时由 69 降为 34；这是单次刷新的查询量，不是耗时或公开方法数。本项未改公告或宿主／工作区路由，未验证真实旧版配对。
 
 <a id="attachment-upload-transport"></a>
 

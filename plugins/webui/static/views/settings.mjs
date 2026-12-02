@@ -2465,10 +2465,11 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (globalSettings.available()) tabs.push('global');
     if (supported()) tabs.push('provider');
     if (ingressAvailable() || pluginStatusAvailable()) tabs.push('ingress');
-    if (harnessAvailable()) tabs.push('runtime', 'prompts', 'tools');
+    const hasHarness = harnessAvailable();
+    if (hasHarness) tabs.push('runtime', 'prompts', 'tools');
     if (archiveAvailable()) tabs.push('archive');
     if (kbAvailable()) tabs.push('kb');
-    if (harnessAvailable()) tabs.push('system');
+    if (hasHarness) tabs.push('system');
     return tabs;
   }
   const TAB_IDS = {global: 'settings-tab-global', provider: 'settings-tab-provider', ingress: 'settings-tab-ingress', runtime: 'settings-tab-runtime',
@@ -2479,8 +2480,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     archive: 'settings-panel-archive', kb: 'settings-panel-kb'};
   const TAB_TITLES = {global: '通用设置', provider: '服务商与模型', ingress: '接入插件', runtime: '运行参数',
     prompts: '提示词', tools: '工具', system: '系统', archive: '已归档工作区', kb: '资料库'};
-  function renderTabs() {
-    const tabs = availableTabs();
+  function renderTabs(tabs = availableTabs()) {
     if (!tabs.includes(activeTab)) activeTab = tabs.includes('provider') ? 'provider' : tabs[0] ?? 'provider';
     if (activeTab !== 'runtime') harness?.lockRuntime();
     const entry = $('settings-btn');
@@ -2677,11 +2677,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       invalidatePendingDiscovery('连接已重建；等待中的模型发现结果已忽略，请重新显式开始。不会自动重试。');
     }
     lastConnectionEpoch = connectionEpoch;
-    const providerAvailable = supported();
-    const kbCaps = kbAvailable();
-    const pluginCaps = pluginStatusAvailable();
-    const available = availableTabs().length > 0;
-    if (!available) {
+    const tabs = availableTabs();
+    if (!tabs.length) {
       if (isOpen()) close(true);
       // Capabilities can disappear after a Core restart/upgrade. Invalidate any
       // in-flight provider get as well as clearing the current generation.
@@ -2693,10 +2690,10 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       providerDefaults = null; providerLimits = null; adapterCapabilities = null; savedProviderTargets = new Map();
       if (discovery) closeDiscovery({silent: true});
       activeTab = 'provider';
-      renderTabs();
+      renderTabs(tabs);
       return;
     }
-    if (!providerAvailable) {
+    if (!tabs.includes('provider')) {
       // Provider capabilities can disappear alone after a Core restart/rollback
       // while harness/ingress remain available. Provider defaults/limits and the
       // draft belong to that Core generation and must not survive it; an
@@ -2711,8 +2708,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       $('settings-providers')?.replaceChildren();
       syncButtons();
     }
-    if (!kbCaps) kb?.clear();
-    if (!pluginCaps) pluginStatus?.clear();
+    if (!tabs.includes('kb')) kb?.clear();
+    // Ingress settings can keep the tab visible after plugin.status is revoked.
+    if (!pluginStatusAvailable()) pluginStatus?.clear();
     if (discoveryCapabilityChanged && draft) renderProviders();
     if (harness?.isLoaded()) {
       const nextSystemSignature = systemRenderSignature();
@@ -2724,7 +2722,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     } else {
       lastSystemSignature = null;
     }
-    renderTabs();
+    renderTabs(tabs);
     kb?.syncSession(activeTab === 'kb');
   }
   async function load() {

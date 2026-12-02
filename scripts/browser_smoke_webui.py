@@ -35,7 +35,7 @@ from browser_smoke_catalog_settings import (enter_model_discovery, exercise_plug
 from browser_smoke_conversation_layout import exercise_conversation_layout
 from browser_smoke_harness_settings import (capture_skill_settings_layout, check_skill_settings_reads,
                                             exercise_harness_settings, exercise_kb_collapse, open_skill_settings,
-                                            reset_harness_settings)
+                                            record_deep_settings_context, reset_harness_settings)
 from browser_smoke_kb_archive import exercise_kb_archive
 from browser_smoke_kb_export import exercise_kb_export
 from browser_smoke_kb_graph_relations import (
@@ -3472,45 +3472,17 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     })()""")
 
     if deep_enabled:
+        deep_phase = 'restore native confirm'
         try:
             # Deep real-browser settings scenarios. These checks are appended after the
             # historical 125 so the original sequence stays unchanged.
-            def debug_context(label):
-                info = {'label': label, 'stage': report.get('stage')}
-                try:
-                    info['url'] = ui.driver.current_url
-                except Exception as error:
-                    info['url_error'] = type(error).__name__ + ': ' + str(error)
-                try:
-                    info['url_via_js'] = ui.js('return location.href;')
-                except Exception as error:
-                    info['url_via_js_error'] = type(error).__name__ + ': ' + str(error)
-                try:
-                    info['handles'] = len(ui.driver.window_handles)
-                    info['current_handle'] = ui.driver.current_window_handle
-                except Exception as error:
-                    info['handles_error'] = type(error).__name__ + ': ' + str(error)
-                try:
-                    alert = ui.driver.switch_to_alert()
-                    info['alert_text'] = alert.text
-                    alert.dismiss()
-                except Exception:
-                    info['alert_text'] = None
-                try:
-                    info['dialog_open'] = ui.js(
-                        "return document.querySelector('#settings-dialog')?.open ?? null;")
-                except Exception as error:
-                    info['dialog_probe_error'] = type(error).__name__ + ': ' + str(error)
-                report.setdefault('deep_debug', []).append(info)
-                return info
-
-            ui.report['stage'] = 'restore native confirm'
-            debug_context('before restore native confirm')
+            ui.report['stage'] = deep_phase
+            record_deep_settings_context(ui, 'before restore native confirm')
             try:
                 ui.js("if(window.__smokeNativeConfirm)window.confirm=window.__smokeNativeConfirm;return typeof window.confirm;")
-            except Exception as error:
-                debug_context('restore native confirm failed')
-                raise RuntimeError('restore native confirm: ' + type(error).__name__ + ': ' + str(error)) from error
+            except Exception:
+                record_deep_settings_context(ui, 'restore native confirm failed')
+                raise
             deep = {'native_confirm_restored': True}
 
             def set_input(selector, value):
@@ -3525,52 +3497,17 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             def click_js(selector):
                 ui.report['stage'] = 'deep js click ' + selector
                 check = "const e=document.querySelector(" + json.dumps(selector) + ");return !!e&&!e.disabled&&e.getClientRects().length>0;"
-                try:
-                    base.wait_for('deep click ' + selector, lambda: ui.js(check))
-                except Exception as error:
-                    raise RuntimeError('deep js click ' + selector + ' wait failed: ' + type(error).__name__ + ': ' + str(error)) from error
-                try:
-                    ui.js("const e=document.querySelector(" + json.dumps(selector) + ");if(e)e.click();return true;")
-                except Exception as error:
-                    raise RuntimeError('deep js click ' + selector + ' action failed: ' + type(error).__name__ + ': ' + str(error)) from error
-
-            def context_info(label):
-                info = {'label': label, 'stage': report.get('stage')}
-                try:
-                    info['url'] = ui.driver.current_url
-                except Exception as error:
-                    info['url_error'] = type(error).__name__ + ': ' + str(error)
-                try:
-                    info['url_via_js'] = ui.js('return location.href;')
-                except Exception as error:
-                    info['url_via_js_error'] = type(error).__name__ + ': ' + str(error)
-                try:
-                    info['handles'] = len(ui.driver.window_handles)
-                    info['current_handle'] = ui.driver.current_window_handle
-                except Exception as error:
-                    info['handles_error'] = type(error).__name__ + ': ' + str(error)
-                try:
-                    alert = ui.driver.switch_to_alert()
-                    info['alert_text'] = alert.text
-                    alert.dismiss()
-                except Exception:
-                    info['alert_text'] = None
-                try:
-                    info['dialog_open'] = ui.js(
-                        "return document.querySelector('#settings-dialog')?.open ?? null;")
-                except Exception as error:
-                    info['dialog_probe_error'] = type(error).__name__ + ': ' + str(error)
-                report.setdefault('deep_debug', []).append(info)
-                return info
+                base.wait_for('deep click ' + selector, lambda: ui.js(check))
+                ui.js("const e=document.querySelector(" + json.dumps(selector) + ");if(e)e.click();return true;")
 
             def ensure_tab(tab):
                 selector = '#settings-tab-' + tab
                 check = "const e=document.querySelector(" + json.dumps(selector) + ");return !!e&&e.getAttribute('aria-selected')==='true';"
                 try:
                     selected = ui.js(check)
-                except Exception as error:
-                    context_info('ensure_tab ' + tab)
-                    raise RuntimeError('ensure_tab ' + tab + ': ' + type(error).__name__ + ': ' + str(error)) from error
+                except Exception:
+                    record_deep_settings_context(ui, 'ensure tab failed')
+                    raise
                 if not selected:
                     click_js(selector)
 
@@ -3598,6 +3535,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                           "e.value=" + json.dumps(str(value)) + ";e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
                 return ui.js(script)
 
+            deep_phase = 'harness conflict'
             # A loads harness revision R; B saves R+1; A's stale save must conflict.
             ui.open_workspace_settings(js=True)
             ensure_tab('runtime')
@@ -3605,9 +3543,9 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 base.wait_for('A harness revision loaded', lambda: ui.js(
                     "return document.querySelector('#settings-runtime-max-steps').value.length>0"
                     "&&document.querySelector('#settings-status').classList.contains('is-ok');"))
-            except Exception as error:
-                debug_context('A harness revision wait failed')
-                raise RuntimeError('A harness revision wait: ' + type(error).__name__ + ': ' + str(error)) from error
+            except Exception:
+                record_deep_settings_context(ui, 'A harness revision wait failed')
+                raise
             a_harness_rev = ui.js("return document.querySelector('#settings-system-revision').textContent;")
             a_harness_original = ui.js("return document.querySelector('#settings-runtime-max-steps').value;")
             a_handle, b_handle = open_second_tab()
@@ -3652,6 +3590,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             })()""")
             deep['harness_conflict'] = {'revision_before': a_harness_rev, 'draft_after_conflict': '36'}
 
+            deep_phase = 'provider conflict'
             # Provider CAS is content-addressed. The scenario is gated on the backend
             # returning a revision; if an older core omits it, this is an explicit skip.
             ensure_tab('provider')
@@ -3693,6 +3632,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 ui.check('provider reset after conflict restores the startup catalog',
                          "document.querySelector('#settings-providers input[id$=\"-name\"]').value===" + json.dumps(provider_original) + ""
                          "&&document.querySelector('#settings-source').textContent.includes('provider-catalog.json')")
+                deep_phase = 'provider defaults'
                 # Domain validation failures also use CONFLICT. They must not be
                 # mislabeled as an other-window revision mismatch.
                 ui.js("""window.__providerDefaultRevision=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='provider.settings.get'&&x.result)?.result?.revision;
@@ -3815,6 +3755,7 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
                 report['checks'].append('provider settings revision conflict skipped (backend revision absent)')
                 deep['provider_conflict'] = 'skipped: backend revision absent'
 
+            deep_phase = 'tools restart'
             # Tools save requires a second, explicit confirmation; the restart banner is
             # rendered outside the Tools panel and must survive tab switches.
             ensure_tab('tools')
@@ -3847,6 +3788,7 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
                      "&&document.querySelector('#settings-tools-timeout-ms').value===" + json.dumps(tools_original) + "")
             deep['tools_restart'] = {'native_confirmation': bool(tools_alert), 'banner': True}
 
+            deep_phase = 'dirty guards'
             # Navigation and close retain drafts. Only explicit discard confirms.
             ensure_tab('runtime')
             set_input('#settings-runtime-max-steps', '37')
@@ -3892,6 +3834,7 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
             deep['dirty_guards'] = {'logout_cancel':bool(logout_alert),'backdrop_kept_draft':True,'discard_cancel':bool(discard_cancel), 'discard_accept':bool(discard_accept),
                                     'draft_kept_after_close':True, 'beforeunload_native_prompt':'not automatable in headless Firefox'}
 
+            deep_phase = 'session refresh'
             # Refresh the real page: #session=<uuid> must restore the selected session,
             # with the same control/read-only state and a usable list/chat.
             ui.js("const d=document.querySelector('#settings-dialog');if(d.open)d.close();")
@@ -3937,6 +3880,7 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
             deep['refresh'] = {'session_id': session_id, 'readonly_before': readonly_before,
                                'readonly_after': readonly_after}
 
+            deep_phase = 'mobile layout'
             # 420px load and desktop→420 resize: drawer must not cover the chat; the
             # settings dialog must remain inside the viewport with a scrollable body.
             ui.driver.set_window_rect(width=420, height=900)
@@ -3985,6 +3929,7 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
             ui.driver.set_window_rect(width=1440, height=1000)
             deep['mobile'] = {'load_width': 420, 'resized_from_desktop': True, 'rotation': '844x390'}
 
+            deep_phase = 'approval countdown'
             def countdown_seconds(text):
                 match = re.search(r'剩余 (\d+) 秒', text or '')
                 return int(match.group(1)) if match else None
@@ -3994,9 +3939,9 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
                      "true" if before_seconds is not None and after_seconds is not None and after_seconds < before_seconds else "false")
             deep['approval_countdown'] = {'before': countdown_before, 'after': countdown_after}
             report['deep'] = deep
-        except Exception as error:
-            report['deep'] = {'status': 'blocked', 'stage': report.get('stage'),
-                                'error': type(error).__name__ + ': ' + str(error)[:1000]}
+        except Exception:
+            # Stage may include form values; keep only the source-defined phase.
+            report['deep'] = {'status': 'blocked', 'stage': deep_phase}
             report.setdefault('checks', []).append('deep scenario blocked (see report.deep)')
     else:
         report['deep'] = 'skipped (PA_SMOKE_DEEP not set)'

@@ -260,6 +260,12 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 **默认 Harness 设置旅程（已拆出）**：拆分时将两处既有浏览器交互移到[设置模块](../scripts/browser_smoke_harness_settings.py#L16-L281)，主入口净减 261 行。[能力门和读取／保存](../scripts/browser_smoke_webui.py#L2822-L2829)仍在 Team 之前；[恢复、计数与报告](../scripts/browser_smoke_webui.py#L3466-L3477)仍在资料库和接入检查之后。拆分时两段的断言、JS 字面量和截图参数保持一致（后续已修正[页签计数](#browser-smoke-harness-tabs)和[收起详情的验证](#browser-smoke-settings-collapse)）；不改显式跳过、产品或深测。[Team 披露单测](../scripts/test_browser_smoke.py#L458-L466)仍覆盖主脚本与移出的代码。
 - 同一 Core/WebUI 二进制的默认隔离 Firefox 前后各通过 519 项（Harness 早段 24 项、晚段含计数 3 项）；归一化每次的临时会话／授权 ID 后检查名称与顺序相同，99 张截图的顺序、名称与尺寸相同。八个实测页签、内置提示词与回执一致；一次读取及执行器发现后，以期望修订 0 保存到 1，晚段以期望修订 1 恢复到 0，运行参数与启动基线相同。保存和恢复两段均未新增合成模型请求或探测；默认全程仍为 16 次合成尝试（一次预期 503）、2 次探测，零页面或清理错误。拆分当时，预算与场景两张窄图实测 500×814；后续分别验收了[累计预算](#browser-smoke-cumulative-budget-width)与[保存后的场景设置](#browser-smoke-context-policy-width)。52 项脚本单测通过，未运行深测或旧 Core。
 
+<a id="browser-smoke-deep-settings-diagnostics"></a>
+
+**设置深测：诊断回执不收集浏览器原文。** 仅在 `PA_SMOKE_DEEP=1` 时运行。两个重复采集器原先会把 URL、窗口句柄、原生弹框文字或驱动错误带入报告。现在[四个检查点共用同一采集器](../scripts/browser_smoke_harness_settings.py#L392-L404)：只记固定标签、窗口数、是否实际关闭了弹框、设置对话框是否打开；探针失败也不收集异常正文。[阻塞回执](../scripts/browser_smoke_webui.py#L3942-L3945)只记 `blocked` 和固定阶段，不复制可能含表单值的操作描述。此约束限于这两个诊断出口，不代表其他日志和业务回执已审计。
+
+[离线回归](../scripts/test_browser_smoke_webui.py#L1021-L1077)覆盖探针异常及非布尔返回。四种受控中断中，旧版两个出口均出现合成标记，新版均无；隔离 Firefox 的原生确认框仍只被取消一次。**完整深测未通过**：同一对 Core/WebUI 二进制上，旧版在等待设置保存时阻塞，新版记为 `harness conflict`，两次最终都在点击资料库页签时退出 1。未将已登记的检查条数当作通过数；默认模式复用既有基线，未重跑。
+
 <a id="browser-smoke-harness-save-revision"></a>
 
 **默认报告的保存修订**：旧报告把保存前的页面版本写进了 `saved_revision`。[保存检查](../scripts/browser_smoke_harness_settings.py#L186-L202)现在只接受点击后发出的唯一一次保存：请求的预期版本须与保存前页面一致，成功回执须递增一版，保存后页面须显示该版本。[报告](../scripts/browser_smoke_webui.py#L3470-L3477)沿用字符串字段，并另存请求编号、预期版本和回执版本，不复制设置正文。默认隔离 Firefox 实测从 0 保存到 1，报告为 `"1"`。与同二进制的前次报告相比，530 项检查同序通过，99 张 PNG 同名同序同尺寸（未比像素）。离线合成样本从 7 保存到 8；旧回执、重复或未完成请求、错误响应、版本不一致等 17 个反例均被拒绝。此处证明的是保存，不用保存回执推断恢复结果。

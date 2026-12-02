@@ -1018,5 +1018,64 @@ class KbWorkspaceViewportTests(unittest.TestCase):
                     ])
 
 
+class DeepSettingsContextTests(unittest.TestCase):
+    def assert_debug_row(
+        self, row: dict[str, object], label: str, windows: int | None,
+        dismissed: bool, dialog: bool | None,
+    ) -> None:
+        self.assertEqual(row, {
+            'label': label,
+            'window_count': windows,
+            'alert_dismissed': dismissed,
+            'dialog_open': dialog,
+        })
+        # Dict equality alone accepts True == 1 and False == 0.
+        self.assertIs(type(row['window_count']), type(windows))
+        self.assertIs(row['alert_dismissed'], dismissed)
+        self.assertIs(row['dialog_open'], dialog)
+
+    def test_appends_only_structural_context_and_dismisses_native_alert_once(self) -> None:
+        alert = SimpleNamespace(text='canary-alert-text', dismiss=Mock())
+        driver = SimpleNamespace(
+            window_handles=['canary-handle-one', 'canary-handle-two'],
+            current_window_handle='canary-handle-one',
+            current_url='https://example.invalid/canary-driver-url',
+            switch_to_alert=Mock(side_effect=[alert, RuntimeError('canary-no-alert')]),
+        )
+        dialog_open = iter((True, False))
+
+        def js(script: str) -> bool | str:
+            if 'location.href' in script:
+                return 'https://example.invalid/canary-js-url'
+            return next(dialog_open)
+
+        ui = SimpleNamespace(driver=driver, js=js, report={'stage': 'canary-report-stage'})
+        harness_settings.record_deep_settings_context(ui, 'before restore native confirm')
+        harness_settings.record_deep_settings_context(ui, 'restore native confirm failed')
+
+        rows = ui.report['deep_debug']
+        self.assertEqual(len(rows), 2)
+        self.assert_debug_row(rows[0], 'before restore native confirm', 2, True, True)
+        self.assert_debug_row(rows[1], 'restore native confirm failed', 2, False, False)
+        alert.dismiss.assert_called_once_with()
+        self.assertNotIn('canary-', json.dumps(rows))
+
+    def test_missing_failed_and_non_boolean_probes_record_no_raw_details(self) -> None:
+        driver = Mock()
+        type(driver).window_handles = property(Mock(side_effect=RuntimeError('canary-window-error')))
+        driver.switch_to_alert.side_effect = RuntimeError('canary-native-alert-error')
+        for result in (None, 'canary-unexpected-dialog', 1, RuntimeError('canary-dialog-error')):
+            with self.subTest(result=result):
+                js = Mock(side_effect=[result])
+                ui = SimpleNamespace(driver=driver, js=js, report={'stage': 'canary-report-stage'})
+                label = 'before restore native confirm'
+                harness_settings.record_deep_settings_context(ui, label)
+
+                rows = ui.report['deep_debug']
+                self.assertEqual(len(rows), 1)
+                self.assert_debug_row(rows[0], label, None, False, None)
+                self.assertNotIn('canary-', json.dumps(rows))
+
+
 if __name__ == "__main__":
     unittest.main()

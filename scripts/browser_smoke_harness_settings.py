@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -386,3 +387,18 @@ def capture_context_policy(ui: Browser, output: Path) -> dict:
         ui, output, 'narrow-context-policy', 'scenario controls fit narrow settings panel',
         '#settings-context-policy', {'#settings-policy-scenario': 'document', '#settings-policy-threshold': '8192'})
     return {'narrow_viewport': size}
+
+
+def record_deep_settings_context(ui: Browser, label: str) -> None:
+    """Use a fixed checkpoint label; browser strings do not belong in this receipt."""
+    info = {'label': label, 'window_count': None, 'alert_dismissed': False, 'dialog_open': None}
+    with suppress(Exception):
+        info['window_count'] = len(ui.driver.window_handles)
+    with suppress(Exception):
+        ui.driver.switch_to_alert().dismiss()
+        info['alert_dismissed'] = True
+    with suppress(Exception):
+        opened = ui.js("return document.querySelector('#settings-dialog')?.open ?? null;")
+        if isinstance(opened, bool):
+            info['dialog_open'] = opened
+    ui.report.setdefault('deep_debug', []).append(info)

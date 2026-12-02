@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import browser_smoke as base
+from browser_smoke_viewport import capture_438_target, narrow_viewport
 
 if TYPE_CHECKING:
     from browser_smoke_webui import Browser
@@ -349,3 +351,29 @@ def check_skill_settings_reads(ui: Browser, start: int, *, cached: bool) -> None
     phase = 'reopened' if cached else 'first'
     skills.setdefault('panel_visits', {})[phase] = {'start': start, 'end': start + len(methods), 'catalog_rpc_ids': ids}
     ui.report['checks'].append(phase + ' skill settings visit is read-only')
+
+
+def capture_skill_settings_layout(ui: Browser, output: Path) -> int:
+    """Capture the inspector source and cached skills form in one exact 438px viewport."""
+    skills = ui.report['skills']
+    with narrow_viewport(ui, 438):
+        source = capture_438_target(
+            ui, output, 'narrow-dialog-configuration', 'configuration source visible at 438 CSS px',
+            '#model-config-source', '#model-config-diagnostics',
+            "target.textContent.includes('session.state.configuration')", pane_selector='#inspector')
+        skills['narrow_metrics'] = ui.js("""return (() => {
+          const panel=document.querySelector('#model-config-diagnostics');
+          return {innerWidth:window.innerWidth, docScroll:document.documentElement.scrollWidth,
+            docClient:document.documentElement.clientWidth, configScroll:panel?.scrollWidth,
+            configClient:panel?.clientWidth, source:document.querySelector('#model-config-source').textContent};
+        })()""")
+        ui.close_inspector()
+        reopened = open_skill_settings(ui, cached=True)
+        form = capture_438_target(
+            ui, output, 'narrow-dialog-skills', 'runtime skills field visible at 438 CSS px',
+            '#settings-skills-disabled', '#settings-skills-advanced',
+            "section.open && target.value.includes('extra.team:hidden')")
+    widths = [source[0], form[0]]
+    skills.update(narrow_viewports=[source, form], narrow_widths=widths, narrow_438=widths == [438, 438])
+    base.require(skills['narrow_438'], f'expected both skill-mode views at 438 CSS px, observed {widths}')
+    return reopened

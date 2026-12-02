@@ -166,9 +166,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-skill-panel-reads"></a>
 
-**技能设置：首次打开与缓存重开（H-02 子项）**。旧烟测把整页的请求都算到设置面板，误计了此前四次技能命令和一次普通提交。现在[每次打开前记录请求位置](../scripts/browser_smoke_harness_settings.py#L307-L327)，并[逐次核对实际发出的请求](../scripts/browser_smoke_harness_settings.py#L330-L351)。隔离 Firefox 首次展开时，除两次设置读取外，恰有一次当前会话的 `session.skills` 成功回执，选择事件与前一步重选一致。普通关闭后在同一会话重开，显示相同的三个条目和项目技能的 V2 描述，没有新增 RPC。两次都未读正文、提交工作或保存设置，也没有新增模型请求、探测或临时脚本标记。[显式点开正文的检查](#skills-render-capabilities)仍使用既有实证。
+**技能设置：首次打开与缓存重开（H-02 子项）**。旧烟测把整页的请求都算到设置面板，误计了此前四次技能命令和一次普通提交。现在[每次打开前记录请求位置](../scripts/browser_smoke_harness_settings.py#L309-L329)，并[逐次核对实际发出的请求](../scripts/browser_smoke_harness_settings.py#L332-L353)。隔离 Firefox 首次展开时，除两次设置读取外，恰有一次当前会话的 `session.skills` 成功回执，选择事件与前一步重选一致。普通关闭后在同一会话重开，显示相同的三个条目和项目技能的 V2 描述，没有再次请求技能目录。页面后台的会话轮询单独计数。两次都未读正文、提交工作或保存设置，也没有新增模型请求、探测或临时脚本标记。[显式点开正文的检查](#skills-render-capabilities)仍使用既有实证。
 
-**完整技能模式仍未通过窄屏验收。** 两个窄图请求 438 px，实测均为 500 CSS px，PNG 均为 500×814。[报告按实测值判定](../scripts/browser_smoke_webui.py#L1183-L1196)，不再把无横向溢出等同于验过 438 px。本项没有调整取景或产品布局。
+<a id="browser-smoke-skill-narrow-frames"></a>
+
+**技能模式的两张 438 px 窄图（H-02 子项，已验收）**。上次烟测向 Firefox 请求 438 px 外窗，实际两张 PNG 都是 500×814。使用同一对 Core/WebUI 二进制，[在同一次窄屏会话中逐张取景](../scripts/browser_smoke_harness_settings.py#L356-L379)：先在模型检查器中核对配置来源 `session.state.configuration`，再在缓存重开的技能设置中核对禁用项 `extra.team:hidden`。[每张截图](../scripts/browser_smoke_viewport.py#L44-L62)都要求目标完整位于视口和自身滚动容器内、中心无遮挡、页面及容器无横向溢出，且 PNG 原始宽高与该帧实测值相符。
+
+隔离 Firefox 的技能专用模式通过：两张窄图均为 **438×611**，恢复后的桌面图为 **1440×914**。配置来源所在区域可用宽与滚动宽均为 397 px；重开时只有后台状态读取，没有技能目录请求。三次模型请求均由本地夹具处理，探测为零。未改产品布局；本项不覆盖其他分辨率、旧版 Core 或真实 Provider。
 
 <a id="browser-smoke-conversation-layout-journey"></a>
 
@@ -213,7 +217,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-model-discovery-width"></a>
 
-**模型发现候选的 438px 取景（已校正）**：上轮默认报告把请求的外窗宽度当作 438px 覆盖，但发现窄图实际是 500×814。[候选布局检查](../scripts/browser_smoke_model_discovery.py#L195-L205)现在对准含长模型名的真实候选行，验证两条候选没有横向溢出、长行完整可见且未被遮挡。[共享取景助手](../scripts/browser_smoke_kb_layout.py#L6-L40)使用同一次 CSS 视口宽高核对 PNG，独立弹窗不滚动背后的资料库页签；[回归测试](../scripts/test_browser_smoke_webui.py#L50-L94)覆盖尺寸不符时不登记截图、失败时恢复桌面。
+**模型发现候选的 438px 取景（已校正）**：上轮默认报告把请求的外窗宽度当作 438px 覆盖，但发现窄图实际是 500×814。[候选布局检查](../scripts/browser_smoke_model_discovery.py#L195-L205)现在对准含长模型名的真实候选行，验证两条候选没有横向溢出、长行完整可见且未被遮挡。[共享取景助手](../scripts/browser_smoke_kb_layout.py#L6-L26)使用同一次 CSS 视口宽高核对 PNG，独立弹窗不滚动背后的资料库页签；[回归测试](../scripts/test_browser_smoke_webui.py#L50-L94)覆盖尺寸不符时不登记截图、失败时恢复桌面。
 - 同一对二进制、仅回环的默认 Firefox 实测视口与新图均为 **438×611**，两条候选可见，长模型名完整换行。523 项检查同序通过，99 张截图同名同序，仅此图尺寸变化；桌面发现图仍为 1440×914（未要求像素一致）。发现仍为 5 次显式 RPC，零推理 POST、零自动保存；未启用发现压力模式，不据此推断大批候选的窄屏布局。
 
 <a id="browser-smoke-kb-confidence-snapshot"></a>
@@ -535,7 +539,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 **修订历史与审计的 438px 取景**：旧默认 Firefox 报告将审计详情标为 `narrow_438: true`，但修订历史第二页、审计列表第一页、按 actor 筛选的列表及单条审计详情四张 PNG 原件均为 500×814。设置浏览器外窗宽度不能证明页面或截图宽度。这里的四张图与上节的关联关系截图不是同一批。
 
-[共享取景代码](../scripts/browser_smoke_kb_layout.py#L6-L35)现在要求 CSS 视口恰为 438px，并在截取当前视口前检查目标未被裁切或遮挡。只有 PNG 两维与当次 DOM 实测一致才登记截图；审计详情的布尔标志也来自这次测量。
+[共享取景代码](../scripts/browser_smoke_viewport.py#L44-L62)现在要求 CSS 视口恰为 438px，并在截取当前视口前检查目标未被裁切或遮挡。只有 PNG 两维与当次 DOM 实测一致才登记截图；审计详情的布尔标志也来自这次测量。
 
 复用旧报告，只跑一次改后默认 Firefox。四张新图均为 **438×611**，分别看得见保留的第 21–22 条修订、第 1/2 页审计列表、已填写的 actor 精确筛选框，以及详情中 digest 覆盖范围的说明。520 项检查同序通过，99 张图的名称和顺序一致，其他 95 张尺寸不变（未比像素）。53 项脚本单测通过，包括[旧尺寸 PNG 被拒绝后仍恢复桌面](../scripts/test_browser_smoke_webui.py#L72-L94)。未改产品或能力门，未运行旧 Core、Office 或深测。
 
@@ -577,7 +581,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-merge-layout-width"></a>
 
-**合并任务的 438px 取景**：上轮四张窄图实为 500×814；其中计划图只拍到授权说明和来源设置，没有拍到计划单元。现在四处都用[共享取景助手](../scripts/browser_smoke_kb_layout.py#L6-L35)核对 CSS 视口、目标的可见范围和 PNG 的实际宽高。[计划图](../scripts/browser_smoke_kb_workspace_merge.py#L60-L64)对准含来源和计划目标的单元；完成与取消图分别对准对应任务 ID 的终态。重新授权后，[列表图](../scripts/browser_smoke_kb_workspace_merge.py#L198-L225)对准显式打开的那张卡，并核对详情仍是同一取消任务，不依赖列表顺序。
+**合并任务的 438px 取景**：上轮四张窄图实为 500×814；其中计划图只拍到授权说明和来源设置，没有拍到计划单元。现在四处都用[共享取景助手](../scripts/browser_smoke_viewport.py#L44-L62)核对 CSS 视口、目标的可见范围和 PNG 的实际宽高。[计划图](../scripts/browser_smoke_kb_workspace_merge.py#L60-L64)对准含来源和计划目标的单元；完成与取消图分别对准对应任务 ID 的终态。重新授权后，[列表图](../scripts/browser_smoke_kb_workspace_merge.py#L198-L225)对准显式打开的那张卡，并核对详情仍是同一取消任务，不依赖列表顺序。
 
 复用上轮报告，仅跑一次改后隔离 Firefox。第 75、77、79、81 张原图均为 **438×611**：计划单元可读到 `source_ref` 和计划 `target_id`；完成任务显示 `applied 40`，取消任务显示 `skipped 40`；重新授权后，列表卡显示同一取消任务的 ID 和“打开任务”按钮。新增第 410 项完成态窄窗检查，原 520 项仍同序通过。99 张图名称、顺序不变，其他 95 张尺寸不变（未比像素）；54 项脚本单测通过，无页面或清理错误。未改产品，未运行旧 Core 或 Office。
 

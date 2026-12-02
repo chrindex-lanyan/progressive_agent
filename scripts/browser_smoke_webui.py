@@ -33,8 +33,9 @@ from browser_smoke_approval_recovery import exercise_approval_recovery
 from browser_smoke_catalog_settings import (enter_model_discovery, exercise_plugin_restart, exercise_plugin_status_read,
                                            exercise_settings_entry, observed_capabilities)
 from browser_smoke_conversation_layout import exercise_conversation_layout
-from browser_smoke_harness_settings import (check_skill_settings_reads, exercise_harness_settings, exercise_kb_collapse,
-                                            open_skill_settings, reset_harness_settings)
+from browser_smoke_harness_settings import (capture_skill_settings_layout, check_skill_settings_reads,
+                                            exercise_harness_settings, exercise_kb_collapse, open_skill_settings,
+                                            reset_harness_settings)
 from browser_smoke_kb_archive import exercise_kb_archive
 from browser_smoke_kb_export import exercise_kb_export
 from browser_smoke_kb_graph_relations import (
@@ -1153,34 +1154,8 @@ def exercise_skills(ui, endpoint, token, workspace, downloads, core, temp, fixtu
     report['checks'].append('computed configuration fields and capabilities')
     if not ui.js("return document.querySelector('#model-diagnostics').open;"):
         ui.click('#model-diagnostics > summary')
-    ui.js("document.querySelector('#model-diagnostics').scrollIntoView({block:'start'});return true;")
-
-    ui.driver.set_window_rect(width=438, height=900)
-    base.wait_for('diagnostics narrow viewport', lambda: ui.js("return window.innerWidth<=500;"))
-    ui.snapshot(output, 'narrow-dialog-configuration', 438, 900, verify=False)
-    narrow_metrics = ui.js("""return (() => {
-      const panel=document.querySelector('#model-config-diagnostics');
-      return {innerWidth:window.innerWidth, docScroll:document.documentElement.scrollWidth,
-        docClient:document.documentElement.clientWidth, configScroll:panel?.scrollWidth,
-        configClient:panel?.clientWidth, source:document.querySelector('#model-config-source').textContent};
-    })()""")
-    report['skills']['narrow_metrics'] = narrow_metrics
-    ui.check('configuration diagnostics has no horizontal overflow at the observed width', """(() => {
-      const panel=document.querySelector('#model-config-diagnostics');
-      return window.innerWidth<=500 && !!panel
-        && panel.scrollWidth<=panel.clientWidth+1
-        && document.documentElement.scrollWidth<=window.innerWidth+1
-        && document.querySelector('#model-config-source').textContent.includes('session.state.configuration');
-    })()""")
-    ui.close_inspector()
-    reopened = open_skill_settings(ui, cached=True)
-    ui.snapshot(output, 'narrow-dialog-skills', 438, 900, verify=False)
-    ui.check('runtime skills form has no horizontal overflow at the observed width', """(() => {
-      const panel=document.querySelector('#settings-skills-advanced');
-      return panel.open && panel.clientWidth>0 && panel.scrollWidth<=panel.clientWidth+1
-        && document.documentElement.scrollWidth<=window.innerWidth+1;
-    })()""")
-    skills_width = ui.js('return window.innerWidth;')
+    report['stage'] = 'skills narrow viewport evidence'
+    reopened = capture_skill_settings_layout(ui, output)
     ui.snapshot(output, 'desktop-dialog-skills', 1440, 1000, verify=False)
     check_skill_settings_reads(ui, reopened, cached=True)
     base.require(fixture.count == fixture.attempts == report['skills']['model_requests']
@@ -1189,11 +1164,6 @@ def exercise_skills(ui, endpoint, token, workspace, downloads, core, temp, fixtu
     marker = (Path(workspace) / 'skill-executed').exists()
     base.require(not marker, 'temporary skill script marker appeared during settings visits')
     report['skills']['script_executed'] = marker
-    widths = [narrow_metrics['innerWidth'], skills_width]
-    report['skills']['narrow_widths'] = widths
-    report['skills']['narrow_438'] = widths == [438, 438]
-    report['stage'] = 'skills narrow viewport evidence'
-    base.require(report['skills']['narrow_438'], f'expected both skill-mode views at 438 CSS px, observed {widths}')
     report['checks'].extend([
         'skills live source-qualified metadata',
         'skills disabled list',
@@ -4664,7 +4634,8 @@ def main():
             if skills_fixture_enabled() and '--config' in argv:
                 # Only the owned Core sees the temporary HOME containing user skills.
                 env = {**env, 'HOME': str(Path(cwd) / 'home')}
-            if '--marionette' in argv and (default_journey or active_modes & {ACTIVITY_STATUS_MODE, FORM_ALIGNMENT_MODE, SEARCH_ALLOW_MODE}):
+            if '--marionette' in argv and (default_journey or active_modes & {
+                    ACTIVITY_STATUS_MODE, FORM_ALIGNMENT_MODE, SEARCH_ALLOW_MODE, SKILLS_ENV}):
                 # Viewport calibration uses only this smoke's isolated Firefox.
                 argv = [*argv, '--remote-allow-system-access']
             super().__init__(argv, cwd, env)

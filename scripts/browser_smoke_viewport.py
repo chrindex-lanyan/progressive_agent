@@ -1,5 +1,6 @@
 """Desktop and measured narrow frames for the default Firefox layout journeys."""
 
+import json
 from contextlib import contextmanager
 
 import browser_smoke as base
@@ -38,3 +39,24 @@ def narrow_viewport(ui, width):
                 ui.set_page_zoom(1)
         finally:
             ui.driver.set_window_rect(width=1440, height=1000)
+
+
+def capture_438_target(ui, output, name, label, target_selector, section_selector, condition, *,
+                       pane_selector='.settings-body', verify=False):
+    """Measure a visible target, then capture that same frame in an already narrow viewport."""
+    measured = ui.check(label, """((selector, sectionSelector, paneSelector) => {
+      if(innerWidth!==438||!matchMedia('(width: 438px)').matches)return false;
+      const target=document.querySelector(selector), section=target?.closest(sectionSelector);
+      const pane=section?.closest(paneSelector);
+      if(!pane||!target.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))return false;
+      target.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+      const targetRect=target.getBoundingClientRect(), paneRect=pane.getBoundingClientRect();
+      return [document.documentElement,pane,section].every(n=>n.scrollWidth<=n.clientWidth+1)
+        &&targetRect.width>0&&targetRect.height>0
+        &&targetRect.left>=Math.max(0,paneRect.left)-1&&targetRect.right<=Math.min(innerWidth,paneRect.left+pane.clientWidth)+1
+        &&targetRect.top>=Math.max(0,paneRect.top)-1&&targetRect.bottom<=Math.min(innerHeight,paneRect.top+pane.clientHeight)+1
+        &&target.contains(document.elementFromPoint(targetRect.x+targetRect.width/2,targetRect.y+targetRect.height/2))
+        &&(""" + condition + """)&&[innerWidth,innerHeight];
+    })(""" + json.dumps(target_selector) + ',' + json.dumps(section_selector) + ',' + json.dumps(pane_selector) + ')')
+    ui.snapshot(output, name, 438, 900, verify=verify, preserve_scroll=True, expected_size=measured)
+    return measured

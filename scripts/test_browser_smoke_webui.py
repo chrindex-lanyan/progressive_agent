@@ -871,5 +871,40 @@ class ConversationLayoutCaptureTests(unittest.TestCase):
         self.assertEqual(ui.driver.set_window_rect.call_args.kwargs, {'width': 1440, 'height': 1000})
 
 
+class SkillViewportTests(unittest.TestCase):
+    def test_inspector_and_form_use_their_own_measured_frames(self) -> None:
+        ui = Mock(report={'skills': {}})
+        first, second = [438, 601], [438, 611]
+        ui.check.side_effect = [first, second]
+        with patch('browser_smoke_harness_settings.open_skill_settings', return_value=73) as reopen:
+            self.assertEqual(webui.capture_skill_settings_layout(ui, None), 73)
+        reopen.assert_called_once_with(ui, cached=True)
+        ui.set_narrow_viewport.assert_called_once_with(438)
+        self.assertEqual([call.args[1] for call in ui.snapshot.call_args_list],
+                         ['narrow-dialog-configuration', 'narrow-dialog-skills'])
+        self.assertEqual([call.kwargs for call in ui.snapshot.call_args_list], [
+            {'verify': False, 'preserve_scroll': True, 'expected_size': size} for size in (first, second)])
+        source, form = [call.args[1] for call in ui.check.call_args_list]
+        for value in ('#model-config-source', '#inspector', 'session.state.configuration'):
+            self.assertIn(value, source)
+        for value in ('#settings-skills-disabled', '.settings-body', 'extra.team:hidden'):
+            self.assertIn(value, form)
+        self.assertEqual(ui.report['skills']['narrow_viewports'], [first, second])
+        self.assertTrue(ui.report['skills']['narrow_438'])
+        ui.set_page_zoom.assert_called_once_with(1)
+        ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
+
+    def test_second_png_failure_restores_desktop_without_certifying_pair(self) -> None:
+        ui = Mock(report={'skills': {}})
+        ui.check.side_effect = [[438, 601], [438, 611]]
+        ui.snapshot.side_effect = [None, webui.base.Failure('PNG dimensions differ')]
+        with patch('browser_smoke_harness_settings.open_skill_settings'), self.assertRaisesRegex(
+                webui.base.Failure, 'PNG dimensions differ'):
+            webui.capture_skill_settings_layout(ui, None)
+        self.assertNotIn('narrow_438', ui.report['skills'])
+        ui.set_page_zoom.assert_called_once_with(1)
+        ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
+
+
 if __name__ == "__main__":
     unittest.main()

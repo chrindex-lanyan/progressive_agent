@@ -58,7 +58,7 @@ from browser_smoke_kb_workspace import (
     exercise_kb_workspace_stale_approval,
     exercise_kb_workspace_tagged_list_layout,
 )
-from browser_smoke_kb_workspace_merge import exercise_kb_workspace_merge_jobs
+from browser_smoke_kb_workspace_merge import exercise_kb_workspace_merge_jobs, exercise_kb_workspace_merge_update
 from browser_smoke_provider_continuation import (
     MODES as PROVIDER_CONTINUATION_MODES,
     exercise_provider_continuation_settings,
@@ -3969,152 +3969,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             })()""")
         initial_merge_source_digest, second_cancel_job = exercise_kb_workspace_merge_jobs(ui, output)
         exercise_kb_archive(ui, output, caps_now, second_cancel_job, report)
-        ui.driver.set_window_rect(width=1440, height=1000)
-        time.sleep(0.2)
-        ui.click('#settings-kb-merge-preview')
-        base.wait_for('merge preview after cancel still unchanged source', lambda: ui.js(
-            "return window.smokeObservations.rpc.filter(x=>x.method==='kb.merge.preview'&&x.result).length>=3;"))
-        ui.check('merge cancel keeps source workspace digest unchanged', """(() => {
-          const calls=window.smokeObservations.rpc.filter(x=>x.method==='kb.merge.preview'&&x.result);
-          return calls.at(-1).result.source_digest===""" + json.dumps(initial_merge_source_digest) + """;
-        })()""")
-        ui.js("const s=document.querySelector('#settings-kb-scope');s.value='global';s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-        base.wait_for('merge update target global visible', lambda: ui.js(
-            "return document.querySelector('#settings-kb-summary').textContent.includes('global')&&document.querySelector('#settings-kb-items').textContent.includes('Graph grand');"))
-        graph_select_item('Graph grand')
-        merge_update_target_id = ui.js(
-            "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.get'&&x.result&&x.params.scope==='global').result.item.id;")
-        ui.check('merge update target is the Core-created global Graph grand', """(() => {
-          const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.get'&&x.result&&x.params.scope==='global');
-          return !!get && get.result.item.id===""" + json.dumps(merge_update_target_id) + """
-            && get.result.item.id!==""" + json.dumps(graph_grand_id) + """
-            && get.result.item.title==='Graph grand';
-        })()""")
-        ui.js("""(() => {
-          const set=(id,value)=>{const e=document.querySelector(id);e.value=value;e.dispatchEvent(new Event('input',{bubbles:true}));};
-          set('#settings-kb-evidence-kind','url');
-          set('#settings-kb-evidence-locator','https://example.test/global-independent-evidence');
-          set('#settings-kb-evidence-excerpt','Global independent evidence must survive conservative update');return true;
-        })()""")
-        ui.click('#settings-kb-evidence-add')
-        base.wait_for('global independent evidence added before update', lambda: ui.js(
-            "return window.smokeObservations.rpc.some(x=>x.method==='kb.evidence.add'&&x.result&&x.params.scope==='global'&&x.params.locator==='https://example.test/global-independent-evidence');"))
-        base.wait_for('global detail refresh reflects the evidence write revision', lambda: ui.js("""return (() => {
-          const added=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.evidence.add'&&x.result&&x.params.scope==='global'&&x.params.locator==='https://example.test/global-independent-evidence');
-          const detail=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.get'&&x.result&&x.params.scope==='global'&&x.params.id===added?.params.item_id);
-          return !!added && !!detail && detail.result.item.revision===added.result.revision;
-        })()"""))
-        merge_update_base_revision = ui.js(
-            "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.get'&&x.result&&x.params.scope==='global'&&x.params.id===" + json.dumps(merge_update_target_id) + ").result.item.revision;")
-        ui.js("const s=document.querySelector('#settings-kb-scope');s.value='workspace';s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-        base.wait_for('merge update source workspace visible', lambda: ui.js(
-            "return document.querySelector('#settings-kb-summary').textContent.includes('workspace')&&document.querySelector('#settings-kb-items').textContent.includes('Graph grand');"))
-        graph_select_item('Graph grand')
-        ui.js("const e=document.querySelector('#settings-kb-item-body');e.value='Graph body for Graph grand updated by conservative merge';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
-        ui.click('#settings-kb-item-update')
-        base.wait_for('merge update source body changed', lambda: ui.js(
-            "return window.smokeObservations.rpc.some(x=>x.method==='kb.item.update'&&x.result&&x.result.item.id===" + json.dumps(graph_grand_id) + "&&x.result.item.body==='Graph body for Graph grand updated by conservative merge');"))
-        ui.js("""(() => {
-          const set=(id,value)=>{const e=document.querySelector(id);e.value=value;e.dispatchEvent(new Event('input',{bubbles:true}));};
-          set('#settings-kb-evidence-kind','url');
-          set('#settings-kb-evidence-locator','https://example.test/source-update-evidence');
-          set('#settings-kb-evidence-excerpt','Source evidence added after the original create-only merge');return true;
-        })()""")
-        ui.click('#settings-kb-evidence-add')
-        base.wait_for('merge update source evidence added', lambda: ui.js(
-            "return window.smokeObservations.rpc.some(x=>x.method==='kb.evidence.add'&&x.result&&x.params.scope==='workspace'&&x.params.item_id===" + json.dumps(graph_grand_id) + "&&x.params.locator==='https://example.test/source-update-evidence');"))
-        base.wait_for('merge update capability discovered', lambda: ui.js(
-            "const s=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.observe.summary'&&x.result);return !!s&&s.result.merge_update_modes?.includes('conservative_v1')&&!document.querySelector('#settings-kb-merge-update').hidden;"))
-        ui.click('#settings-kb-merge-update-enable')
-        ui.check('merge update explicit opt-in is visible and checked', """(() => {
-          const box=document.querySelector('#settings-kb-merge-update-enable');
-          return box.checked===true && document.querySelector('#settings-kb-merge-update').hidden===false
-            && document.querySelector('#settings-kb-merge-update-note').textContent.includes('源删除不传播');
-        })()""")
-        ui.click('#settings-kb-merge-preview')
-        base.wait_for('conservative merge update preview completed', lambda: ui.js(
-            "return window.smokeObservations.rpc.some(x=>x.method==='kb.merge.preview'&&x.result&&x.params.update&&Object.keys(x.params.update).length===0);"))
-        ui.check('merge update preview sends update empty object with read grant and reports update actions', """(() => {
-          const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.merge.preview'&&x.result);
-          return !!call && Object.keys(call.params).sort().join(',')==='source_scope,update'
-            && call.params.source_scope==='workspace' && call.result.target_scope==='global'
-            && Object.keys(call.params.update).length===0 && call.result.source_digest!==""" + json.dumps(initial_merge_source_digest) + """
-            && call.result.actions.update>0 && call.result.actions.conflict===0
-            && !Object.hasOwn(call.params,'item_mappings');
-        })()""")
-        merge_update_source_digest = ui.js(
-            "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.merge.preview'&&x.result).result.source_digest;")
-        ui.click('#settings-kb-merge-plan')
-        base.wait_for('conservative merge update plan completed', lambda: ui.js(
-            "return window.smokeObservations.rpc.some(x=>x.method==='kb.merge.plan'&&x.result&&x.params.update&&Object.keys(x.params.update).length===0);"))
-        ui.check('merge update plan binds historical target and exact base revision without local mappings', """(() => {
-          const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.merge.plan'&&x.result);
-          const unit=call?.result.units.find(u=>u.kind==='item'&&u.source_ref===""" + json.dumps(graph_grand_id) + """);
-          return !!call && Object.keys(call.params).sort().join(',')==='expected_source_digest,source_scope,target_scope,update'
-            && call.params.expected_source_digest===""" + json.dumps(merge_update_source_digest) + """
-            && Object.keys(call.params.update).length===0 && !Object.hasOwn(call.params,'item_mappings')
-            && call.result.actions.update>0 && call.result.actions.conflict===0
-            && !!unit && unit.kind==='item' && unit.action==='update'
-            && unit.target_id===""" + json.dumps(merge_update_target_id) + """
-            && unit.base_target_revision===""" + json.dumps(merge_update_base_revision) + """
-            && document.querySelector('#settings-kb-merge-plan-meta').textContent.includes('update')
-            && document.querySelector('#settings-kb-merge-units').textContent.includes('base_target_revision');
-        })()""")
-        merge_update_job = ui.js(
-            "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.merge.plan'&&x.result).result.job.id;")
-        merge_update_digest = ui.js(
-            "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.merge.plan'&&x.result).result.plan_digest;")
-        ui.navigate_panel('#settings-kb-merge-plan-meta')
-        ui.js("document.querySelector('#settings-kb-merge-plan-meta').scrollIntoView({block:'start'});return true;")
-        time.sleep(0.2)
-        ui.snapshot(output, 'desktop-dialog-kb-merge-update-plan', 1440, 1000, verify=False)
-        ui.driver.set_window_rect(width=438, height=900)
-        ui.navigate_panel('#settings-kb-merge-plan-meta')
-        ui.js("const s=document.querySelector('#settings-tabs'),b=document.querySelector('#settings-tab-kb');const sr=s.getBoundingClientRect(),br=b.getBoundingClientRect();if(br.right>sr.right)s.scrollLeft+=br.right-sr.right;else if(br.left<sr.left)s.scrollLeft-=sr.left-br.left;document.querySelector('#settings-kb-merge-plan-meta').scrollIntoView({block:'start'});return true;")
-        time.sleep(0.2)
-        ui.snapshot(output, 'narrow-dialog-kb-merge-update-plan', 438, 900, verify=False)
-        ui.check('438px populated merge update plan exposes CAS and actions without overflow', """(() => {
-          const details=document.querySelector('#settings-kb-merge-details');
-          const units=document.querySelector('#settings-kb-merge-units');
-          return details.scrollWidth<=details.clientWidth+1 && units.scrollWidth<=units.clientWidth+1
-            && document.documentElement.scrollWidth<=window.innerWidth+1
-            && document.querySelector('#settings-kb-merge-plan-meta').textContent.includes('update')
-            && units.textContent.includes('base_target_revision') && units.textContent.includes('update');
-        })()""")
-        ui.driver.set_window_rect(width=1440, height=1000)
-        time.sleep(0.2)
-        ui.click('#settings-kb-merge-apply')
-        base.wait_for('conservative merge update apply completed', lambda: ui.js(
-            "const a=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.merge.apply'&&x.result&&x.params.job_id===" + json.dumps(merge_update_job) + ");return !!a&&a.result.job.status==='completed';"))
-        ui.check('merge update apply uses only Core job id and plan digest', """(() => {
-          const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.merge.apply'&&x.result);
-          return !!call && Object.keys(call.params).sort().join(',')==='confirm,job_id,plan_digest'
-            && call.params.job_id===""" + json.dumps(merge_update_job) + """
-            && call.params.plan_digest===""" + json.dumps(merge_update_digest) + """
-            && call.params.confirm===true && call.result.job.status==='completed'
-            && call.result.job.plan_digest===call.params.plan_digest
-            && !Object.hasOwn(call.params,'item_mappings') && !Object.hasOwn(call.params,'update');
-        })()""")
-        ui.js("const s=document.querySelector('#settings-kb-scope');s.value='global';s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
-        base.wait_for('updated global Graph grand visible', lambda: ui.js(
-            "return document.querySelector('#settings-kb-items').textContent.includes('Graph grand');"))
-        graph_select_item('Graph grand')
-        base.wait_for('updated global Graph grand detail loaded', lambda: ui.js(
-            "const g=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.get'&&x.result&&x.params.scope==='global');return !!g&&g.result.item.body==='Graph body for Graph grand updated by conservative merge';"))
-        ui.check('conservative update preserves target identity and independent evidence with one revision increment', """(() => {
-          const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.get'&&x.result&&x.params.scope==='global');
-          const evidence=get?.result.item.evidence||[];
-          return !!get && get.result.item.id===""" + json.dumps(merge_update_target_id) + """
-            && get.result.item.revision===""" + json.dumps(merge_update_base_revision) + """+1
-            && get.result.item.body==='Graph body for Graph grand updated by conservative merge'
-            && evidence.length===2
-            && evidence.some(e=>e.locator==='https://example.test/global-independent-evidence')
-            && evidence.some(e=>e.locator==='https://example.test/source-update-evidence');
-        })()""")
-        ui.check('merge update leaves no browser-authored item mapping anywhere', """(() => {
-          return window.smokeObservations.rpc.filter(x=>x.method==='kb.merge.preview'||x.method==='kb.merge.plan'||x.method==='kb.merge.apply')
-            .every(x=>!Object.hasOwn(x.params??{},'item_mappings'));
-        })()""")
+        exercise_kb_workspace_merge_update(
+            ui, output, graph_grand_id, initial_merge_source_digest, graph_select_item)
         # A second real tab shares the login cookie and client reference, but
         # owns its own KB cache. Observe actual Core frames without fabricating
         # events, requests or application state.

@@ -111,7 +111,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-harness-settings-journey"></a>
 
-**默认 Harness 设置旅程（已拆出）**：[设置模块](../scripts/browser_smoke_harness_settings.py#L8-L277)原样承载两处既有浏览器交互，主入口净减 261 行。[能力门和读取／保存](../scripts/browser_smoke_webui.py#L3272-L3283)仍在 Team 之前；[恢复、计数与报告](../scripts/browser_smoke_webui.py#L7004-L7015)仍在资料库和接入检查之后。两段的断言、JS 字面量和截图参数保持一致；不改显式跳过、产品或深测。[Team 披露单测](../scripts/test_browser_smoke.py#L450-L458)仍覆盖主脚本与移出的代码。
+**默认 Harness 设置旅程（已拆出）**：[设置模块](../scripts/browser_smoke_harness_settings.py#L8-L277)原样承载两处既有浏览器交互，主入口净减 261 行。[能力门和读取／保存](../scripts/browser_smoke_webui.py#L3327-L3339)仍在 Team 之前；[恢复、计数与报告](../scripts/browser_smoke_webui.py#L3984-L3993)仍在资料库和接入检查之后。拆分时两段的断言、JS 字面量和截图参数保持一致（后续[页签计数修正](#browser-smoke-harness-tabs)）；不改显式跳过、产品或深测。[Team 披露单测](../scripts/test_browser_smoke.py#L450-L458)仍覆盖主脚本与移出的代码。
 - 同一 Core/WebUI 二进制的默认隔离 Firefox 前后各通过 519 项（Harness 早段 24 项、晚段含计数 3 项）；归一化每次的临时会话／授权 ID 后检查名称与顺序相同，99 张截图的顺序、名称与尺寸相同。八个实测页签、内置提示词与回执一致；一次读取及执行器发现后，以期望修订 0 保存到 1，晚段以期望修订 1 恢复到 0，运行参数与启动基线相同。保存和恢复两段均未新增合成模型请求或探测；默认全程仍为 16 次合成尝试（一次预期 503）、2 次探测，零页面或清理错误。预算与场景两张窄图实测 500×814，不计作 438 px 覆盖；52 项脚本单测通过，未运行深测或旧 Core。
 
 <a id="browser-smoke-team-overview-journey"></a>
@@ -550,6 +550,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 **Harness 设置页签烟测（已修复）**：[默认直连 Core 的断言](../scripts/browser_smoke_harness_settings.py#L9-L29)从成功的 `system.info` 按[现有页签规则](../plugins/webui/static/views/settings.mjs#L2465-L2516)核对具名、可用页签，不将 Team 或工作区设置公告当作独立页签，也不把 Workbench 宿主的通用页计入。保留未公告 Harness 能力时跳过、对话框已打开、`aria-selected` 和非凭据面板不出现密码框的边界；不改产品或步骤。
 - 回环 Firefox 实测有八个可用页签：服务商与模型、接入插件、运行参数、提示词、工具、已归档工作区、资料库、系统；通用页隐藏并禁用，旧公式却要求 10 个。十六个受控对照符合预期，包括同数目错页签、重复 ID、错误暴露或禁用、错误选中状态、密码框、仅 `plugin.status` 的接入页与不全的归档/资料库能力组。诊断后还原页面和只读回执副本，未新增 RPC。
 - 原样默认回环 Firefox 共通过 226 项，越过页签、Harness 读取无写入和系统页只读检查；仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。当时随后停在[系统页保存／恢复说明旧断言](#browser-smoke-harness-semantics)。
+- **报告计数**：旧报告把 `harness_settings.tabs` 固定写成 `6`。现在只有具名页签、禁用及选中状态、密码框检查全部通过，才把同一份 DOM 的可见页签数交给[报告](../scripts/browser_smoke_webui.py#L3985-L3993)，不再查询页面。隔离 Firefox 的第 220 项返回整数 `8`；与上轮报告相比，Harness 其余字段相同（一次保存、一次恢复），523 项检查同序通过，99 张截图的名称、顺序和尺寸不变。离线执行原断言另验证四页和五页均按实计数，同数错页签、双选或出现密码框仍会失败；这些变体不是旧 Core 实测。
 
 <a id="browser-smoke-harness-semantics"></a>
 

@@ -7,7 +7,7 @@ import browser_smoke as base
 
 def exercise_harness_settings(ui, output, report, caps_now):
     ui.open_workspace_settings()
-    ui.check('harness settings center exposes capability-gated tabs', """(() => {
+    tab_count = ui.check('harness settings center exposes capability-gated tabs', """(() => {
           const dialog=document.querySelector('#settings-dialog');
           const nav=dialog?.querySelector('#settings-tabs');
           if(!dialog?.open||!nav||nav.hidden)return false;
@@ -25,7 +25,7 @@ def exercise_harness_settings(ui, output, report, caps_now):
             expected.every(name=>visible.some(tab=>tab.id==='settings-tab-'+name)) &&
             tabs.every(tab=>tab.disabled===tab.hidden) &&
             selected.every(value=>value==='true'||value==='false') && selected.filter(value=>value==='true').length===1 &&
-            !dialog.querySelector('#settings-panel-runtime input[type=password],#settings-panel-approval input[type=password],#settings-panel-prompts input[type=password],#settings-panel-tools input[type=password],#settings-panel-system input[type=password]');
+            !dialog.querySelector('#settings-panel-runtime input[type=password],#settings-panel-approval input[type=password],#settings-panel-prompts input[type=password],#settings-panel-tools input[type=password],#settings-panel-system input[type=password]') && visible.length;
         })()""")
     runtime_locked = (
         "!document.querySelector('#settings-panel-runtime').hidden && "
@@ -259,7 +259,7 @@ def exercise_harness_settings(ui, output, report, caps_now):
     ui.check('settings contains no team tab or team panel',
              "!document.querySelector('#settings-tab-team,#settings-panel-team,#settings-dialog #session-team-panel') && !document.querySelector('#settings-team-tabs')")
     ui.click('#settings-close')
-    return runtime_locked, runtime_original, revision_before
+    return runtime_locked, runtime_original, revision_before, tab_count
 
 
 def reset_harness_settings(ui, runtime_locked: str, runtime_original: str) -> None:

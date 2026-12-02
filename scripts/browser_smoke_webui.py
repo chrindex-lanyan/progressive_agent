@@ -4485,23 +4485,26 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
               "s.dispatchEvent(new Event('change',{bubbles:true}));return s.value;")
         base.wait_for('KB item list for confidence timeline', lambda: ui.js(
             "return (document.querySelector('#settings-kb-items')?.textContent||'').includes('Smoke knowledge item external');"))
-        revision_list_calls_before = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.revision.list').length;")
-        item_get_calls_before = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.item.get').length;")
-        clicked_confidence_item = ui.js("const li=[...document.querySelectorAll('#settings-kb-items .settings-kb-item')]"
-              ".find(x=>x.textContent.includes('Smoke knowledge item external'));"
-              "const b=li?.querySelector('button');if(b)b.click();return !!b;")
-        base.require(clicked_confidence_item is True, 'KB confidence target item button was not found/clicked')
-        base.wait_for('KB confidence target item detail response', lambda: ui.js(
-            "const all=window.smokeObservations.rpc.filter(x=>x.method==='kb.item.get'&&x.result);"
-            "const target=all.filter(x=>x.result.item&&x.result.item.title==='Smoke knowledge item external');"
-            "return all.length>" + str(item_get_calls_before) + "&&target.length>0;"))
+        selection = ui.js("""const li=[...document.querySelectorAll('#settings-kb-items .settings-kb-item')]
+          .find(row=>row.querySelector('strong')?.textContent==='Smoke knowledge item external');
+          const button=li?.querySelector('button'), id=li?.dataset.itemId;
+          if(!button||!id)return null;
+          const start=window.smokeObservations.rpc.length;
+          button.click();return [start,id];""")
+        base.require(selection, 'KB confidence target item button was not found/clicked')
+        confidence_start, confidence_id = selection
+        expected_revisions = base.wait_for('KB confidence target item detail response', lambda: ui.js("""
+          const [start,id]=arguments;
+          const call=window.smokeObservations.rpc.slice(start).find(x=>x.method==='kb.item.get'
+            && x.params?.scope==='workspace' && x.params.id===id);
+          const item=call?.result?.item;
+          return call?.result?.scope==='workspace' && item?.id===id && item.title==='Smoke knowledge item external'
+            ? item.revisions : null;""", confidence_start, confidence_id))
         ui.check('KB confidence current detail is the selected target',
-                 "document.querySelector('#settings-kb-item-title').value==='Smoke knowledge item external'")
+                 "document.querySelector('#settings-kb-item-title').value==='Smoke knowledge item external'"
+                 "&&document.querySelector('#settings-kb-history-target').textContent.includes(" + json.dumps(confidence_id) + ")")
         base.wait_for('KB confidence timeline populated', lambda: ui.js(
             "return document.querySelectorAll('#settings-kb-confidence-rows [data-rev-seq]').length>0;"))
-        selected_confidence = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>"
-            "x.method==='kb.item.get'&&x.result&&x.result.item&&x.result.item.title==='Smoke knowledge item external');")
-        expected_revisions = selected_confidence['result']['item'].get('revisions') or []
         valid_revisions = [row for row in expected_revisions
                            if isinstance(row.get('confidence_before'), (int, float))
                            and isinstance(row.get('confidence_after'), (int, float))
@@ -4534,8 +4537,8 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
             &&s.includes('持平 """ + str(flat) + """')&&s.includes('不宣称全量历史');
         })()""")
         ui.check('KB confidence timeline uses existing item revisions without another history RPC',
-                 "window.smokeObservations.rpc.filter(x=>x.method==='kb.revision.list').length==="
-                 + str(revision_list_calls_before))
+                 "document.querySelector('#settings-kb-confidence-history').dataset.historySource==='kb.item.get'"
+                 f"&&!window.smokeObservations.rpc.slice({confidence_start}).some(x=>x.method.startsWith('kb.revision.'))")
         ui.snapshot(output, 'desktop-dialog-kb-confidence', 1440, 1000)
         ui.snapshot(output, 'narrow-dialog-kb-confidence', 438, 900, verify=True)
         ui.driver.set_window_rect(width=1440, height=1000)

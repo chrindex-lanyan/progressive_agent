@@ -131,24 +131,29 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-settings-entry"></a>
 
-**默认直连设置入口（已修复）**：[布局和目录](../scripts/browser_smoke_catalog_settings.py#L10-L112)在打开对话框前，从当前连接成功的 `system.info` 读取能力；缺失或格式错误会报错，而不是当作空公告。没有可用设置域才要求共享入口隐藏并禁用。只有一个页签时检查选中且面板可见，不点击隐藏的导航；多页签时只切换已公告的页并等待关联面板可见。[Harness](../scripts/browser_smoke_webui.py#L3285-L3292)使用同一快照，不依赖目录是否执行；后段在[可能重启换端点后](../scripts/browser_smoke_webui.py#L4667-L4669)重新读取当前连接公告。
+**默认直连设置入口（已修复）**：[布局和目录](../scripts/browser_smoke_catalog_settings.py#L10-L112)在打开对话框前，从当前连接成功的 `system.info` 读取能力；缺失或格式错误会报错，而不是当作空公告。没有可用设置域才要求共享入口隐藏并禁用。只有一个页签时检查选中且面板可见，不点击隐藏的导航；多页签时只切换已公告的页并等待关联面板可见。[Harness](../scripts/browser_smoke_webui.py#L3285-L3292)使用同一快照，不依赖目录是否执行；后段在[可能重启换端点后](../scripts/browser_smoke_webui.py#L4670-L4672)重新读取当前连接公告。
 - [入口路由单测](../scripts/test_browser_smoke_webui.py#L554-L609)覆盖九组能力以及损坏或缺失的公告。隔离 Firefox 另用当前开发组合，仅缩减页面收到的公告，实测仅 Harness、仅插件状态、仅资料库、仅归档和无设置域。仅 Harness 时读到 `harness.settings.get`；仅状态时读到 `plugin.status`，未出现接入设置读写。五组均无 Provider 目录读写、模型请求或探测；此处只验设置入口，不是旧 Core、Workbench 或缺能力的整轮兼容性测试。
 - 未改产品、协议或运行模式。与上轮同一二进制的默认隔离 Firefox 报告相比，523 项检查同序通过，99 张截图名称、顺序和尺寸一致（未比像素），仍为八个设置页签、一次 Harness 保存和一次恢复。夹具记录 16 次合成模型请求（含一次预期 503）和 2 次探测，无页面或清理错误。
 
 <a id="browser-smoke-model-discovery-entry"></a>
 
-**默认模型发现入口（已修复）**：[发现旅程](../scripts/browser_smoke_webui.py#L4664-L4673)从当前连接读取能力。缺少 `provider.models.discover` 或缺少完整的直连 Provider 设置页时，[入口判断](../scripts/browser_smoke_catalog_settings.py#L485-L512)分别记录原因，不创建发现夹具；其他设置页可见不能代替 Provider 页。条件满足后，找不到入口或目录卡片会让检查失败，不记作跳过。
+**默认模型发现入口（已修复）**：[发现旅程](../scripts/browser_smoke_webui.py#L4667-L4676)从当前连接读取能力。缺少 `provider.models.discover` 或缺少完整的直连 Provider 设置页时，[入口判断](../scripts/browser_smoke_catalog_settings.py#L485-L512)分别记录原因，不创建发现夹具；其他设置页可见不能代替 Provider 页。条件满足后，找不到入口或目录卡片会让检查失败，不记作跳过。
 - [路由回归](../scripts/test_browser_smoke_webui.py#L659-L698)及隔离 Firefox 的七组入口验证覆盖了两类旧误判：公告发现但只有 Harness 设置；公告发现但 Provider 设置能力不全、只有 Ingress 页。四组跳过均没有触发 Provider 目录或发现调用。三组可进入场景分别验证只有 Provider 时不点隐藏导航、从 Ingress 关闭后重开、以及对话框仍停在 Ingress 时直接切页。七组均无模型请求或探测；这是当前开发组合的公告裁剪，不是旧 Core 或 Workbench 全程兼容性验证。
 - 同一对 Core/WebUI 二进制的默认 Firefox 流程在重启并重新登录后通过。对照上轮，523 项检查同序、99 张截图同名同序同尺寸；发现报告仍是 5 次显式 RPC、草稿目标 4 次回环管理 GET、已保存目标另 1 次 GET，零推理 POST、零自动保存，目录与凭据文件未变。全程没有页面或清理错误。
 
 <a id="browser-smoke-model-discovery-width"></a>
 
-**模型发现候选的 438px 取景（已校正）**：上轮默认报告把请求的外窗宽度当作 438px 覆盖，但发现窄图实际是 500×814。[候选布局检查](../scripts/browser_smoke_webui.py#L4856-L4867)现在对准含长模型名的真实候选行，验证两条候选没有横向溢出、长行完整可见且未被遮挡。[共享取景助手](../scripts/browser_smoke_kb_layout.py#L6-L40)使用同一次 CSS 视口宽高核对 PNG，独立弹窗不滚动背后的资料库页签；[回归测试](../scripts/test_browser_smoke_webui.py#L50-L94)覆盖尺寸不符时不登记截图、失败时恢复桌面。
+**模型发现候选的 438px 取景（已校正）**：上轮默认报告把请求的外窗宽度当作 438px 覆盖，但发现窄图实际是 500×814。[候选布局检查](../scripts/browser_smoke_webui.py#L4859-L4870)现在对准含长模型名的真实候选行，验证两条候选没有横向溢出、长行完整可见且未被遮挡。[共享取景助手](../scripts/browser_smoke_kb_layout.py#L6-L40)使用同一次 CSS 视口宽高核对 PNG，独立弹窗不滚动背后的资料库页签；[回归测试](../scripts/test_browser_smoke_webui.py#L50-L94)覆盖尺寸不符时不登记截图、失败时恢复桌面。
 - 同一对二进制、仅回环的默认 Firefox 实测视口与新图均为 **438×611**，两条候选可见，长模型名完整换行。523 项检查同序通过，99 张截图同名同序，仅此图尺寸变化；桌面发现图仍为 1440×914（未要求像素一致）。发现仍为 5 次显式 RPC，零推理 POST、零自动保存；未启用发现压力模式，不据此推断大批候选的窄屏布局。
+
+<a id="browser-smoke-kb-confidence-snapshot"></a>
+
+**条目详情的置信度快照**：打开条目时，时间线应来自这次 `kb.item.get` 返回的修订，不应自动读取[分页历史](#browser-smoke-kb-history-audit-journey)。旧烟测会匹配点击前的同名回执，且只统计 `kb.revision.list`。[修正后的检查](../scripts/browser_smoke_webui.py#L4488-L4541)从点击时开始观察，核对本次请求、响应的工作区和条目 ID，再用返回的修订与界面逐行比对；本段出现任何 `kb.revision.*` 请求都不能通过。
+- 隔离 Firefox 中，同一条目此前已有 9 次详情回执；本次新回执的 14 条修订与界面逐行吻合，未发起历史读取。与上轮相比，524 项检查同序通过，99 张截图同名同序同尺寸。32 组合成输入另验证了旧回执、错误 ID 或作用域不能冒充新详情，额外历史请求也不能漏报。这里只验默认详情快照，不代表完整历史或旧 Core 兼容性。
 
 <a id="browser-smoke-kb-export-journey"></a>
 
-**工作区资料库显式导出（已拆出）**：[导出旅程](../scripts/browser_smoke_kb_export.py#L12-L168)从读取导出选项开始，到下载核验、第二次显式导出并恢复桌面为止。主脚本净减 153 行；能力判断、前置置信度检查、[调用及缺能力时的跳过](../scripts/browser_smoke_webui.py#L4539-L4546)仍在插件重启之前。
+**工作区资料库显式导出（已拆出）**：[导出旅程](../scripts/browser_smoke_kb_export.py#L12-L168)从读取导出选项开始，到下载核验、第二次显式导出并恢复桌面为止。主脚本净减 153 行；能力判断、[前置置信度快照检查](#browser-smoke-kb-confidence-snapshot)、[调用及缺能力时的跳过](../scripts/browser_smoke_webui.py#L4542-L4547)仍在插件重启之前。
 - 同一对二进制、仅回环的默认 Firefox 对照中，523 项检查同序通过，99 张截图同名、同序、同尺寸。取消确认未发起导出；两次确认生成不同的操作 ID 和导出 ID，均到达 `ready`。第一份下载与本次服务端临时 ZIP（`0600`）的字节和 SHA-256 一致，清单内七类 JSONL 的条数与摘要均吻合。拆分时的导出窄图实测为 500×814，而非请求的 438px。
 - **导出就绪后的窄屏取景（已校正）**：[下载按钮检查](../scripts/browser_smoke_kb_export.py#L163-L168)现在以实际 CSS 视口取景：按钮启用、完整可见，中心未被遮挡。默认 Firefox 中视口和 PNG 均为 **438×611**，随后恢复桌面 1440×914。原 523 项检查同序保留，新增这一项；99 张截图仍同名同序，仅导出窄图尺寸变化。取景不触发下载；两次导出均就绪，仍只下载第一份且一次取完，不作多页下载或完整备份验收。
 

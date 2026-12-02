@@ -4,6 +4,7 @@ import ast
 import hashlib
 import json
 import os
+import shlex
 import sys
 import tempfile
 import tomllib
@@ -327,7 +328,7 @@ class BrowserSkillsFixtureTests(unittest.TestCase):
         self.assertEqual(observations["viewports"][-1], {"width": 1440, "height": 1000})
 
     def test_install_skills_fixture_uses_only_temporary_roots(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(prefix="skill's space ") as directory:
             roots = webui.install_skills_fixture(directory)
             self.assertEqual(roots["project"], Path(directory) / "workspace/.agents/skills")
             self.assertEqual(roots["user"], Path(directory) / "home/.agents/skills")
@@ -342,6 +343,8 @@ class BrowserSkillsFixtureTests(unittest.TestCase):
                 self.assertIn(body, manifest)
             self.assertTrue((roots["extra"] / "hidden/SKILL.md").is_file())
             self.assertTrue((roots["project"] / "demo/references/example.md").is_file())
+            marker_command = (roots['project'] / 'demo/scripts/run.sh').read_text().splitlines()[1]
+            self.assertEqual(shlex.split(marker_command), ['printf', 'executed', '>', str(Path(directory).resolve() / 'workspace/skill-executed')])
 
     def test_append_skills_config_is_bounded_and_source_qualified(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -362,11 +365,42 @@ class BrowserSkillsFixtureTests(unittest.TestCase):
             "PA_SMOKE_SKILLS", "def install_skills_fixture", "def append_skills_config", "def exercise_skills",
             "exercise_skill_selection(ui, endpoint, token, sid, Path(workspace), fixture)",
             "#settings-skills-disabled", "#settings-skills-diagnostic-scope",
-            "skills panel only reads the catalog and never selects or executes",
-            "!rpc.some(x=>x.method==='session.skills.read')",
+            "check_skill_settings_reads(ui, first_open, cached=False)",
+            "check_skill_settings_reads(ui, reopened, cached=True)",
         ):
             self.assertIn(needle, source)
         self.assertNotIn("tmp/deepseek.test-api-key.txt", source)
+
+    def test_skill_settings_windows_count_requests_at_emission(self) -> None:
+        before = ['session.command', 'session.submit', 'session.skills.read']
+        receipt = dict(id=25, http=200, params={'session_id': 'sid'}, result={
+            'source': 'live_catalog', 'selected_id': 'project:demo', 'selection_event_id': 'last',
+        })
+
+        def visit(methods, *, cached=False, call=None):
+            ui = Mock(report={'skills': {'session_id': 'sid', 'snapshot_v1': {'selection_event_id': 'last'}}, 'checks': []})
+            ui.js.side_effect = [before + methods, receipt if call is None else call]
+            webui.check_skill_settings_reads(ui, len(before), cached=cached)
+            if cached:
+                self.assertEqual(ui.js.call_count, 1)
+            else:
+                self.assertEqual(ui.js.call_args.args[1], len(before) + methods.index('session.skills'))
+            return ui.report['skills']['panel_visits']['reopened' if cached else 'first']['catalog_rpc_ids']
+
+        reads = ['harness.settings.get', 'session.skills', 'session.state']
+        self.assertEqual(visit(reads), [25])
+        self.assertEqual(visit(['session.state'], cached=True), [])
+        for bad, cached in (([], False), (reads + ['session.skills'], False), (reads, True)):
+            with self.subTest(bad=bad, cached=cached), self.assertRaises(webui.base.Failure):
+                visit(bad, cached=cached)
+        for method in ('session.skills.read', 'session.command', 'session.submit', 'harness.settings.save', 'harness.settings.reset'):
+            for cached in (False, True):
+                with self.subTest(method=method, cached=cached), self.assertRaises(webui.base.Failure):
+                    visit(([] if cached else reads) + [method], cached=cached)
+        for override in ({'http': None}, {'error': {'code': -1}}, {'params': {'session_id': 'other'}},
+                         {'result': dict(receipt['result'], selection_event_id='old')}):
+            with self.subTest(override=override), self.assertRaises(webui.base.Failure):
+                visit(reads, call={**receipt, **override})
 
     def test_skill_clear_requires_an_explicit_null(self) -> None:
         result = dict(command='/skill', queued=True, selection_only=True, selected_id=None,

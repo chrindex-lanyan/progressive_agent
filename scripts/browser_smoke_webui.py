@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import tempfile
 import threading
@@ -32,7 +33,8 @@ from browser_smoke_approval_recovery import exercise_approval_recovery
 from browser_smoke_catalog_settings import (enter_model_discovery, exercise_plugin_restart, exercise_plugin_status_read,
                                            exercise_settings_entry, observed_capabilities)
 from browser_smoke_conversation_layout import exercise_conversation_layout
-from browser_smoke_harness_settings import exercise_harness_settings, exercise_kb_collapse, reset_harness_settings
+from browser_smoke_harness_settings import (check_skill_settings_reads, exercise_harness_settings, exercise_kb_collapse,
+                                            open_skill_settings, reset_harness_settings)
 from browser_smoke_kb_archive import exercise_kb_archive
 from browser_smoke_kb_export import exercise_kb_export
 from browser_smoke_kb_graph_relations import (
@@ -188,7 +190,7 @@ def install_skills_fixture(temp):
         'PROJECT-RESOURCE-V1', encoding='utf-8')
     (project_root / 'demo' / 'scripts').mkdir(parents=True, exist_ok=True)
     (project_root / 'demo' / 'scripts' / 'run.sh').write_text(
-        '#!/bin/sh\nprintf executed > ../../../skill-executed\n', encoding='utf-8')
+        '#!/bin/sh\nprintf executed > ' + shlex.quote(str(workspace.resolve() / 'skill-executed')) + '\n', encoding='utf-8')
     (user_root / 'demo' / 'SKILL.md').write_text(
         skills_manifest('USER-INDEX <img src=x onerror=window.__smokeSkillsXss=1>', SKILLS_USER_BODY),
         encoding='utf-8')
@@ -1077,10 +1079,7 @@ def exercise_skills(ui, endpoint, token, workspace, downloads, core, temp, fixtu
     exercise_skill_selection(ui, endpoint, token, sid, Path(workspace), fixture)
 
     # Settings/session surfaces are still intact after skills operations.
-    ui.open_workspace_settings(js=True)
-    base.wait_for('skills settings opens', lambda: ui.js("return document.querySelector('#settings-dialog')?.open===true;"))
-    ui.click('#settings-tab-runtime')
-    ui.navigate_panel('#settings-skills-disabled')
+    first_open = open_skill_settings(ui, cached=False)
     ui.check('runtime settings exposes configured skills', """(() => {
       const fields=document.querySelector('#settings-skills-fields');
       return fields?.getClientRects().length>0
@@ -1095,6 +1094,8 @@ def exercise_skills(ui, endpoint, token, workspace, downloads, core, temp, fixtu
     ui.click('#settings-close')
     base.wait_for('skills settings closes', lambda: ui.js("return document.querySelector('#settings-dialog')?.open!==true;"))
     ui.check('skills operations preserve selected session', "document.querySelector('#session-list .is-selected')?.dataset.sessionId===" + json.dumps(sid))
+
+    check_skill_settings_reads(ui, first_open, cached=False)
 
     # The contract itself is already in the session.state response; no new RPC.
     state_call = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='session.state'&&x.result);")
@@ -1164,7 +1165,7 @@ def exercise_skills(ui, endpoint, token, workspace, downloads, core, temp, fixtu
         configClient:panel?.clientWidth, source:document.querySelector('#model-config-source').textContent};
     })()""")
     report['skills']['narrow_metrics'] = narrow_metrics
-    ui.check('configuration diagnostics at 438 has no horizontal overflow', """(() => {
+    ui.check('configuration diagnostics has no horizontal overflow at the observed width', """(() => {
       const panel=document.querySelector('#model-config-diagnostics');
       return window.innerWidth<=500 && !!panel
         && panel.scrollWidth<=panel.clientWidth+1
@@ -1172,29 +1173,27 @@ def exercise_skills(ui, endpoint, token, workspace, downloads, core, temp, fixtu
         && document.querySelector('#model-config-source').textContent.includes('session.state.configuration');
     })()""")
     ui.close_inspector()
-    ui.open_workspace_settings(js=True)
-    ui.click('#settings-tab-runtime')
-    ui.navigate_panel('#settings-skills-disabled')
+    reopened = open_skill_settings(ui, cached=True)
     ui.snapshot(output, 'narrow-dialog-skills', 438, 900, verify=False)
-    ui.check('runtime skills form at 438 has no horizontal overflow', """(() => {
+    ui.check('runtime skills form has no horizontal overflow at the observed width', """(() => {
       const panel=document.querySelector('#settings-skills-advanced');
       return panel.open && panel.clientWidth>0 && panel.scrollWidth<=panel.clientWidth+1
         && document.documentElement.scrollWidth<=window.innerWidth+1;
     })()""")
+    skills_width = ui.js('return window.innerWidth;')
     ui.snapshot(output, 'desktop-dialog-skills', 1440, 1000, verify=False)
-    # Opening the runtime skills panel may read the live catalog, but it must
-    # never select a skill, read a body eagerly, execute a script or submit work.
-    ui.check('skills panel only reads the catalog and never selects or executes', """(() => {
-      const rpc=window.smokeObservations.rpc;
-      const reads=rpc.filter(x=>x.method==='session.skills');
-      return reads.length<=1
-        && !rpc.some(x=>x.method==='session.skills.read')
-        && !rpc.some(x=>x.method==='session.command'||x.method==='session.submit');
-    })()""")
-    report['skills']['narrow_438'] = True
-    report['skills']['script_executed'] = False
-    report['skills']['model_requests'] = fixture.count
-    base.require(fixture.rejected == 0 and fixture.errors == 0, 'skills fixture rejected/stream-error')
+    check_skill_settings_reads(ui, reopened, cached=True)
+    base.require(fixture.count == fixture.attempts == report['skills']['model_requests']
+                 and fixture.rejected == fixture.errors == fixture.probes == fixture.probe_rejected == 0,
+                 'settings visits invoked the provider')
+    marker = (Path(workspace) / 'skill-executed').exists()
+    base.require(not marker, 'temporary skill script marker appeared during settings visits')
+    report['skills']['script_executed'] = marker
+    widths = [narrow_metrics['innerWidth'], skills_width]
+    report['skills']['narrow_widths'] = widths
+    report['skills']['narrow_438'] = widths == [438, 438]
+    report['stage'] = 'skills narrow viewport evidence'
+    base.require(report['skills']['narrow_438'], f'expected both skill-mode views at 438 CSS px, observed {widths}')
     report['checks'].extend([
         'skills live source-qualified metadata',
         'skills disabled list',

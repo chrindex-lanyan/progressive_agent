@@ -162,7 +162,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 [冻结断言](../scripts/browser_smoke_skill_selection.py#L117-L137)要求快照引用**最后一次重选的事件**，不是首次选择、清除或快照自身的 ID。三个同名技能中，冻结正文只含项目版本 V1，散列与正文一致。临时项目清单改为 V2 后，实时目录显示新描述；再次读取的整份冻结快照保持不变。
 
-本项不代表完整技能模式通过：后续设置面板的只读断言统计了整页生命周期，把之前有意发送的命令和普通消息也算进面板操作；请求 438 px 时实测宽度为 500 CSS px，也不记为窄屏验收。[设置列表的独立读回](#skills-render-capabilities)不替代这两项。
+首轮冻结不证明设置面板只读；[首次打开与缓存重开](#browser-smoke-skill-panel-reads)单独验收。
+
+<a id="browser-smoke-skill-panel-reads"></a>
+
+**技能设置：首次打开与缓存重开（H-02 子项）**。旧烟测把整页的请求都算到设置面板，误计了此前四次技能命令和一次普通提交。现在[每次打开前记录请求位置](../scripts/browser_smoke_harness_settings.py#L307-L327)，并[逐次核对实际发出的请求](../scripts/browser_smoke_harness_settings.py#L330-L351)。隔离 Firefox 首次展开时，除两次设置读取外，恰有一次当前会话的 `session.skills` 成功回执，选择事件与前一步重选一致。普通关闭后在同一会话重开，显示相同的三个条目和项目技能的 V2 描述，没有新增 RPC。两次都未读正文、提交工作或保存设置，也没有新增模型请求、探测或临时脚本标记。[显式点开正文的检查](#skills-render-capabilities)仍使用既有实证。
+
+**完整技能模式仍未通过窄屏验收。** 两个窄图请求 438 px，实测均为 500 CSS px，PNG 均为 500×814。[报告按实测值判定](../scripts/browser_smoke_webui.py#L1183-L1196)，不再把无横向溢出等同于验过 438 px。本项没有调整取景或产品布局。
 
 <a id="browser-smoke-conversation-layout-journey"></a>
 

@@ -1,8 +1,14 @@
 """Browser smoke checks for the Harness settings center."""
 
+from __future__ import annotations
+
 import json
+from typing import TYPE_CHECKING
 
 import browser_smoke as base
+
+if TYPE_CHECKING:
+    from browser_smoke_webui import Browser
 
 
 def exercise_harness_settings(ui, output, report, caps_now, settings_tabs):
@@ -296,3 +302,50 @@ def reset_harness_settings(ui, runtime_locked: str, runtime_original: str) -> No
             document.querySelector('#settings-restart-banner').hidden;
         })()""")
     ui.click('#settings-close')
+
+
+def open_skill_settings(ui: Browser, *, cached: bool) -> int:
+    """Bookmark this dialog visit before any UI action; wait for its live V2 catalog."""
+    start = ui.js('return window.smokeObservations.rpc.length;')
+    ui.open_workspace_settings(js=True)
+    ui.check('skills settings opens', "document.querySelector('#settings-dialog')?.open===true")
+    ui.click('#settings-tab-runtime')
+    if not cached:
+        ui.check('no skill catalog fetched before first disclosure',
+                 "!document.querySelector('#settings-skills-advanced').open"
+                 "&&!window.smokeObservations.rpc.some(c=>c.method==='session.skills')")
+    ui.navigate_panel('#settings-skills-disabled')
+    phase = 'reopened' if cached else 'first'
+    ui.check(phase + ' settings visit displays live project metadata without bodies', """(() => {
+      const rows=[...document.querySelectorAll('#settings-skills-entries li[data-skill-id]')];
+      const project=rows.find(row=>row.dataset.skillId==='project:demo');
+      return rows.map(row=>row.dataset.skillId).sort().join(',')==='extra.team:demo,project:demo,user:demo'
+        && rows.every(row=>row.getClientRects().length>0) && project.textContent.includes('PROJECT-INDEX-V2')
+        && document.querySelector('#settings-skills-selection').textContent.includes('已选：project:demo')
+        && !document.querySelector('#settings-skills-entries .settings-skill-body');
+    })()""")
+    return start
+
+
+def check_skill_settings_reads(ui: Browser, start: int, *, cached: bool) -> None:
+    """Count emitted calls (including pending/failed ones), not just successful replies."""
+    methods = ui.js('return window.smokeObservations.rpc.map(c=>c.method);')[start:]
+    # Opening settings and the ongoing session poll can interleave these passive reads.
+    passive = {'provider.settings.get', 'harness.settings.get', 'session.state', 'session.plan.get',
+               'workspace.get', 'question.list', 'grant.list', 'approval.window', 'ssh.connections.list',
+               'session.events', 'session.transcript', 'job.list'}
+    panel = [method for method in methods if method not in passive]
+    base.require(panel == ([] if cached else ['session.skills']), f'unexpected skill panel requests: {panel}')
+    skills = ui.report['skills']
+    ids = []
+    if not cached:
+        call = ui.js('return window.smokeObservations.rpc[arguments[0]];', start + methods.index('session.skills'))
+        result = call.get('result') or {}
+        base.require(call.get('http') == 200 and not call.get('error') and call['params'] == {'session_id': skills['session_id']}
+                     and result.get('source') == 'live_catalog' and result.get('selected_id') == 'project:demo'
+                     and result.get('selection_event_id') == skills['snapshot_v1']['selection_event_id'],
+                     'skill panel did not receive the current session and selection')
+        ids.append(call['id'])
+    phase = 'reopened' if cached else 'first'
+    skills.setdefault('panel_visits', {})[phase] = {'start': start, 'end': start + len(methods), 'catalog_rpc_ids': ids}
+    ui.report['checks'].append(phase + ' skill settings visit is read-only')

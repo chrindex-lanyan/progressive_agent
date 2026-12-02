@@ -42,6 +42,7 @@ from browser_smoke_kb_incidents import (
     exercise_kb_incident_pagination,
     exercise_kb_incident_snapshot,
 )
+from browser_smoke_kb_layout import snapshot_settings_438
 from browser_smoke_kb_peer_grants import exercise_kb_peer_grants
 from browser_smoke_kb_workspace import (
     exercise_kb_workspace_basics,
@@ -5005,19 +5006,17 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
                 && window.__smokeDiscoveryXss===undefined
                 && list.textContent.includes('wire_model');
             })()""")
-            ui.driver.set_window_rect(width=438, height=900)
-            ui.check('438px discovery dialog contains long candidates without overflow', """(() => {
-              const dialog=document.querySelector('#settings-discovery-dialog');
-              const body=dialog.querySelector('.settings-body');
-              const items=[...document.querySelectorAll('#settings-discovery-list .settings-discovery-item')];
-              return dialog.getBoundingClientRect().width<=window.innerWidth
-                && dialog.scrollWidth<=dialog.clientWidth+1
-                && body.scrollWidth<=body.clientWidth+1
-                && items.every(item=>item.scrollWidth<=item.clientWidth+1)
-                && document.documentElement.scrollWidth<=document.documentElement.clientWidth+1;
-            })()""")
-            ui.snapshot(output, 'narrow-dialog-provider-discovery', 438, 900, verify=False)
-            ui.driver.set_window_rect(width=1440, height=1000)
+            discovery_size = snapshot_settings_438(
+                ui, output, 'narrow-dialog-provider-discovery', '438px discovery dialog contains long candidates without overflow',
+                '#settings-discovery-dialog[open] .settings-discovery-item:first-child', '#settings-discovery-list',
+                """(() => {
+                  const dialog=pane.closest('dialog'), list=section.getBoundingClientRect();
+                  const items=[...section.querySelectorAll('.settings-discovery-item')];
+                  return target.querySelector('.settings-discovery-fact code')?.textContent==='long-model-'+'x'.repeat(90)
+                    && items.length===2 && items.every(item=>item.scrollWidth<=item.clientWidth+1)
+                    && dialog.getBoundingClientRect().width<=innerWidth && dialog.scrollWidth<=dialog.clientWidth+1
+                    && targetRect.top>=list.top-1 && targetRect.bottom<=list.top+section.clientHeight+1;
+                })()""")
             ui.snapshot(output, 'desktop-dialog-provider-discovery', 1440, 1000, verify=False)
             selected_candidates = ui.js(
                 "const boxes=[...document.querySelectorAll("
@@ -5276,7 +5275,8 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
                 'management_error': True,
                 'local_cancel_late_ignored': True,
                 'stress': stress_report,
-                'narrow_438': True,
+                'narrow_438': discovery_size[0] == 438,
+                'narrow_viewport_css_px': discovery_size,
                 'xss_elements': 0,
                 'explicit_discovery_rpcs': 7 if stress_enabled else 5,
                 'loopback_management_gets': loopback_management_gets,

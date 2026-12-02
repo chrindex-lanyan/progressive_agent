@@ -47,7 +47,19 @@ class BrowserTypingTests(unittest.TestCase):
         self.assertEqual(events, [('enabled', False), ('enabled', True), ('keys', text)])
 
 
-class BrowserKbCaptureTests(unittest.TestCase):
+class BrowserSettingsCaptureTests(unittest.TestCase):
+    def test_standalone_dialog_captures_the_measured_viewport_without_tab_navigation(self):
+        ui = Mock()
+        ui.set_438px_viewport.return_value = False  # Native 438px, no zoom to undo.
+        ui.check.return_value = [438, 707]
+        size = webui.snapshot_settings_438(ui, None, 'narrow', 'layout', '#row', '#list', 'true')
+        self.assertEqual(size, [438, 707])
+        ui.navigate_panel.assert_not_called()
+        ui.js.assert_not_called()  # Do not scroll a tab behind the modal.
+        ui.snapshot.assert_called_once_with(None, 'narrow', 438, 900, preserve_scroll=True, expected_size=size)
+        ui.set_page_zoom.assert_not_called()
+        ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
+
     def test_viewport_setup_failure_restores_zoom_and_desktop(self) -> None:
         ui = Mock()
         ui.set_438px_viewport.side_effect = RuntimeError('setup failed')

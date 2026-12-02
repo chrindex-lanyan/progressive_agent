@@ -41,6 +41,7 @@ from browser_smoke_kb_workspace import (
     exercise_kb_workspace_rejection,
     exercise_kb_workspace_reselect_rejected_proposal,
     exercise_kb_workspace_restore_title_after_evidence_clear,
+    exercise_kb_workspace_review_layout,
     exercise_kb_workspace_saved_revision,
     exercise_kb_workspace_stale_approval,
 )
@@ -3865,50 +3866,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 && document.querySelector('#settings-kb-items').textContent.includes('Smoke knowledge item')
                 && !window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.list');
             })()""")
-        ui.navigate_panel('#settings-kb-review-details')
-        ui.js("document.querySelector('#settings-kb-review-details').scrollIntoView({block:'start'});return true;")
-        time.sleep(0.2)
-        ui.snapshot(output, 'desktop-dialog-kb-review', 1440, 1000, verify=False)
-        zoomed = ui.set_438px_viewport()
-        try:
-            ui.navigate_panel('#settings-kb-review-details')
-            ui.js("const s=document.querySelector('#settings-tabs'),b=document.querySelector('#settings-tab-kb');const sr=s.getBoundingClientRect(),br=b.getBoundingClientRect();if(br.right>sr.right)s.scrollLeft+=br.right-sr.right;else if(br.left<sr.left)s.scrollLeft-=sr.left-br.left;return true;")
-            queue_size = ui.check('narrow review queue/detail has no horizontal overflow', """(() => {
-              const details=document.querySelector('#settings-kb-review-details');
-              const pane=details.closest('.settings-body'), page=document.documentElement;
-              const cards=document.querySelectorAll('#settings-kb-review-list > li');
-              const card=[...cards].find(li=>li.textContent.includes('Smoke review external CAS'));
-              if(innerWidth!==438||!matchMedia('(width: 438px)').matches||!details.open||!card)return false;
-              card.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
-              const r=card.getBoundingClientRect(), b=pane.getBoundingClientRect();
-              const contained=[...details.querySelectorAll('p,pre,button,ul,li,input,textarea')].every(node=>{
-                const rect=node.getBoundingClientRect(); return rect.width===0||(rect.left>=-1&&rect.right<=innerWidth+1);
-              });
-              return [page,pane,details].every(node=>node.scrollWidth<=node.clientWidth+1)&&contained
-                &&r.width>0&&r.height>0&&r.top>=Math.max(0,b.top)-1&&r.bottom<=Math.min(innerHeight,b.bottom)+1
-                &&card.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))&&[innerWidth,innerHeight];
-            })()""")
-            ui.snapshot(output, 'narrow-dialog-kb-review', 438, 900, preserve_scroll=True, expected_size=queue_size)
-            ui.navigate_panel('#settings-kb-review-diff')
-            detail_size = ui.check('narrow selected review detail/diff is visible and reachable', """(() => {
-              const detail=document.querySelector('#settings-kb-review-detail');
-              const diff=document.querySelector('#settings-kb-review-diff');
-              const card=[...diff.querySelectorAll('.settings-kb-proposal-diff')].find(node=>
-                node.textContent.includes('候选：Smoke KB body external pending.'));
-              if(innerWidth!==438||!matchMedia('(width: 438px)').matches||detail.hidden||!card)return false;
-              card.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
-              const rect=diff.getBoundingClientRect(), r=card.getBoundingClientRect();
-              const b=detail.closest('.settings-body').getBoundingClientRect();
-              return rect.left>=-1&&rect.right<=innerWidth+1&&r.width>0&&r.height>0
-                &&r.top>=Math.max(0,b.top)-1&&r.bottom<=Math.min(innerHeight,b.bottom)+1
-                &&card.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))&&[innerWidth,innerHeight];
-            })()""")
-            ui.snapshot(output, 'narrow-dialog-kb-review-detail', 438, 900, preserve_scroll=True, expected_size=detail_size)
-        finally:
-            # Keep the existing narrow window for the subsequent evidence and item views.
-            if zoomed:
-                ui.set_page_zoom(1)
-            ui.driver.set_window_rect(width=438, height=900)
+        exercise_kb_workspace_review_layout(ui, output)
         ui.check('narrow evidence candidate editor has no horizontal overflow', """(() => {
           const box=document.querySelector('#settings-kb-candidate-evidence');
           if(!box || box.hidden) return true;

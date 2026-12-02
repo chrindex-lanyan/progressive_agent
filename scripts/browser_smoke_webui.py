@@ -33,6 +33,7 @@ from browser_smoke_catalog_settings import exercise_catalog_settings
 from browser_smoke_harness_settings import exercise_harness_settings, reset_harness_settings
 from browser_smoke_kb_workspace import (
     exercise_kb_workspace_basics,
+    exercise_kb_workspace_evidence_clear,
     exercise_kb_workspace_evidence_modification,
     exercise_kb_workspace_evidence_omission,
     exercise_kb_workspace_first_approval,
@@ -3846,24 +3847,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 exercise_kb_workspace_first_evidence_approval(ui, item_updates_before_review)
                 exercise_kb_workspace_evidence_modification(ui, output)
                 exercise_kb_workspace_evidence_omission(ui)
-                ui.js("const e=document.querySelector('#settings-kb-candidate-evidence-enable');e.checked=true;e.dispatchEvent(new Event('change',{bubbles:true}));const buttons=[...document.querySelectorAll('#settings-kb-candidate-evidence-rows button')].filter(b=>b.textContent==='移除该证据行');buttons[0]?.click();return true;")
-                ui.type('#settings-kb-proposal-reason', 'Smoke evidence clear all')
-                ui.click('#settings-kb-proposal-create')
-                base.wait_for('kb evidence clear candidate created', lambda: ui.js(
-                    "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.create'&&x.result&&Array.isArray(x.result.proposal.candidate?.evidence)&&x.result.proposal.candidate.evidence.length===0);"))
-                ui.check('kb evidence clear-all sends explicit empty array', """(() => {
-                  const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.create'&&x.result&&Array.isArray(x.result.proposal.candidate?.evidence));
-                  return !!call && Array.isArray(call.params.candidate.evidence) && call.params.candidate.evidence.length===0
-                    && window.smokeObservations.rpc.filter(x=>x.method==='kb.evidence.add'||x.method==='kb.evidence.remove').length===0;
-                })()""")
-                ui.click('#settings-kb-review-approve')
-                base.wait_for('kb evidence clear approved', lambda: ui.js(
-                    "return window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.approve'&&x.result&&Array.isArray(x.result.item?.evidence)&&x.result.item.evidence.length===0).length>=1;"))
-                ui.check('kb evidence clear approval leaves no active evidence and still no direct write', """(() => {
-                  const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.approve'&&x.result&&Array.isArray(x.result.item?.evidence)&&x.result.item.evidence.length===0);
-                  return !!call && window.smokeObservations.rpc.filter(x=>x.method==='kb.evidence.add'||x.method==='kb.evidence.remove').length===0
-                    && window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update').length===""" + str(item_updates_before_review + 1) + """;
-                })()""")
+                exercise_kb_workspace_evidence_clear(ui, item_updates_before_review)
                 ui.js("const e=document.querySelector('#settings-kb-item-title');e.value='Smoke knowledge item external';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
                 ui.click('#settings-kb-item-update')
                 base.wait_for('evidence scenario restores searchable active title', lambda: ui.js(

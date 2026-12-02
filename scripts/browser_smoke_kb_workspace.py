@@ -394,3 +394,24 @@ def exercise_kb_workspace_evidence_omission(ui):
                   return !!approve && Array.isArray(approve.result.item?.evidence) && approve.result.item.evidence.length===1
                     && approve.result.item.evidence[0].locator==='https://example.test/smoke-evidence-modified';
                 })()""")
+
+
+def exercise_kb_workspace_evidence_clear(ui, item_updates_before_review):
+    ui.js("const e=document.querySelector('#settings-kb-candidate-evidence-enable');e.checked=true;e.dispatchEvent(new Event('change',{bubbles:true}));const buttons=[...document.querySelectorAll('#settings-kb-candidate-evidence-rows button')].filter(b=>b.textContent==='移除该证据行');buttons[0]?.click();return true;")
+    ui.type('#settings-kb-proposal-reason', 'Smoke evidence clear all')
+    ui.click('#settings-kb-proposal-create')
+    base.wait_for('kb evidence clear candidate created', lambda: ui.js(
+        "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.create'&&x.result&&Array.isArray(x.result.proposal.candidate?.evidence)&&x.result.proposal.candidate.evidence.length===0);"))
+    ui.check('kb evidence clear-all sends explicit empty array', """(() => {
+                  const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.create'&&x.result&&Array.isArray(x.result.proposal.candidate?.evidence));
+                  return !!call && Array.isArray(call.params.candidate.evidence) && call.params.candidate.evidence.length===0
+                    && window.smokeObservations.rpc.filter(x=>x.method==='kb.evidence.add'||x.method==='kb.evidence.remove').length===0;
+                })()""")
+    ui.click('#settings-kb-review-approve')
+    base.wait_for('kb evidence clear approved', lambda: ui.js(
+        "return window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.approve'&&x.result&&Array.isArray(x.result.item?.evidence)&&x.result.item.evidence.length===0).length>=1;"))
+    ui.check('kb evidence clear approval leaves no active evidence and still no direct write', """(() => {
+                  const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.approve'&&x.result&&Array.isArray(x.result.item?.evidence)&&x.result.item.evidence.length===0);
+                  return !!call && window.smokeObservations.rpc.filter(x=>x.method==='kb.evidence.add'||x.method==='kb.evidence.remove').length===0
+                    && window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update').length===""" + str(item_updates_before_review + 1) + """;
+                })()""")

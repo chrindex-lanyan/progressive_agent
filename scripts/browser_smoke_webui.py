@@ -29,8 +29,8 @@ from uuid import uuid4
 import browser_smoke as base
 from browser_smoke_anthropic_thinking import (MODE as ANTHROPIC_THINKING_DISPLAY_MODE, AnthropicFixture,
                                               exercise_thinking_display, write_config as write_anthropic_display_config)
-from browser_smoke_catalog_settings import (enter_model_discovery, exercise_plugin_status_read, exercise_settings_entry,
-                                           observed_capabilities)
+from browser_smoke_catalog_settings import (enter_model_discovery, exercise_plugin_restart, exercise_plugin_status_read,
+                                           exercise_settings_entry, observed_capabilities)
 from browser_smoke_harness_settings import exercise_harness_settings, exercise_kb_collapse, reset_harness_settings
 from browser_smoke_kb_archive import exercise_kb_archive
 from browser_smoke_kb_export import exercise_kb_export
@@ -4485,123 +4485,7 @@ return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
     else:
         report['kb_export'] = {'skipped': 'kb.export capability absent'}
 
-    fixture_endpoint = endpoint
-    if 'plugin.status' in caps_now and 'plugin.restart' in caps_now:
-        ui.report['stage'] = 'explicit restart: reopen ingress status'
-        ui.open_workspace_settings(js=True)
-        ui.click('#settings-tab-ingress')
-        ui.js("const d=document.querySelector('#settings-ingress-readonly-details');"
-              "if(d){d.open=true;d.scrollIntoView({block:'start'});}return true;")
-        base.wait_for('restart control ready', lambda: ui.js(
-            "const b=document.querySelector('#settings-plugin-status-restart');"
-            "return !!b&&b.hidden===false&&!b.disabled;"))
-        old_status = ui.js("return (()=>{const c=[...window.smokeObservations.rpc].reverse()"
-                           ".find(x=>x.method==='plugin.status'&&x.result);return c?c.result:null;})()")
-        base.require(isinstance(old_status, dict), 'old plugin.status response missing')
-        old_plugins = old_status.get('plugins') or []
-        base.require(bool(old_plugins) and isinstance(old_plugins[0], dict), 'old plugin instance missing')
-        old_instance = old_plugins[0].get('instance_id')
-        base.require(isinstance(old_instance, str) and bool(old_instance), 'old plugin instance id missing')
-        base.require(old_status.get('restart_attempt') == 0, 'restart_attempts=0 precondition not observed')
-
-        restart_before = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='plugin.restart').length;")
-        ui.js("window.__smokeRestartConfirm=window.confirm;window.__smokeRestartConfirmText='';"
-              "window.confirm=(text)=>{window.__smokeRestartConfirmText=String(text??'');return false;};return true;")
-        ui.click('#settings-plugin-status-restart')
-        base.wait_for('restart cancellation reported', lambda: ui.js(
-            "return (document.querySelector('#settings-plugin-status-note')?.textContent||'').includes('已取消');"))
-        restart_after_cancel = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='plugin.restart').length;")
-        ui.check('explicit restart cancel sends zero RPC', "window.smokeObservations.rpc.filter(x=>x.method==='plugin.restart').length==="
-                 + str(restart_before))
-        ui.check('explicit restart confirmation describes disconnect and no auto reconnect',
-                 "window.__smokeRestartConfirmText.includes('重启当前托管')"
-                 "&&window.__smokeRestartConfirmText.includes('不会自动重连')")
-        ui.js("window.confirm=()=>true;return true;")
-
-        ui.click('#settings-plugin-status-restart')
-        base.wait_for('explicit restart accepted RPC', lambda: ui.js(
-            "return window.smokeObservations.rpc.some(x=>x.method==='plugin.restart'&&x.result&&x.result.accepted===true);"))
-        accepted_calls = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='plugin.restart'&&x.result&&x.result.accepted===true).length;")
-        ui.check('explicit restart sends exactly one confirm:true and accepted result', """(() => {
-          const calls=window.smokeObservations.rpc.filter(x=>x.method==='plugin.restart'&&x.result&&x.result.accepted===true);
-          return calls.length===""" + str(restart_before + 1) + """
-            && calls[0].params && Object.keys(calls[0].params).join(',')==='confirm'
-            && calls[0].params.confirm===true;
-        })()""")
-        ui.check('accepted restart is not treated as new running',
-                 "(() => { const n=document.querySelector('#settings-plugin-status-restart-note');"
-                 "const s=document.querySelector('#settings-plugin-status-summary');"
-                 "return !!n&&!n.hidden&&n.textContent.includes('已接受重启请求')"
-                 "&&!!s&&s.textContent.includes('重启已接受'); })()")
-
-        base.wait_for('old ingress notification connection dropped', lambda: ui.js(
-            "const s=document.querySelector('#connection-status')?.textContent||'';"
-            "return s.includes('通知已断开')||s.includes('通知连接异常');"))
-
-        def new_endpoint_from_core_log():
-            path = output / 'core-backend.log'
-            try:
-                log_text = path.read_text(encoding='utf-8', errors='replace')
-            except OSError:
-                return None
-            endpoints = re.findall(r'ingress restarted; endpoint=(http://127\.0\.0\.1:[0-9]+)', log_text)
-            return next((value for value in reversed(endpoints) if value != endpoint), None)
-
-        new_endpoint = base.wait_for('core log reports new ingress endpoint', new_endpoint_from_core_log)
-        base.require(isinstance(new_endpoint, str) and new_endpoint != endpoint,
-                     'core log did not report a different new ingress endpoint')
-
-        ui.report['stage'] = 'explicit restart: re-login new ingress'
-        ui.driver.navigate(new_endpoint)
-        base.wait_for('new ingress login form', lambda: ui.js("return !!document.querySelector('#token-input');"))
-        observe(ui)
-        ui.type('#token-input', token)
-        ui.click('#login-btn')
-        base.wait_for('new client logged in', lambda: ui.js(
-            "return document.querySelector('#app-view')&&!document.querySelector('#app-view').hidden;"))
-        ui.check('new ingress login creates a connected client', "document.querySelector('#connection-status').textContent.includes('已连接')")
-
-        ui.open_workspace_settings(js=True)
-        ui.click('#settings-tab-ingress')
-        base.wait_for('new ingress plugin status loaded', lambda: ui.js(
-            "return window.smokeObservations.rpc.some(x=>x.method==='plugin.status'&&x.result);"))
-        new_status = ui.js("return (()=>{const c=[...window.smokeObservations.rpc].reverse()"
-                           ".find(x=>x.method==='plugin.status'&&x.result);return c?c.result:null;})()")
-        base.require(isinstance(new_status, dict), 'new plugin.status response missing')
-        new_plugins = new_status.get('plugins') or []
-        base.require(bool(new_plugins) and isinstance(new_plugins[0], dict), 'new plugin instance missing')
-        new_instance = new_plugins[0].get('instance_id')
-        base.require(isinstance(new_instance, str) and bool(new_instance), 'new plugin instance id missing')
-        base.require(new_instance != old_instance, 'restart did not create a different ingress instance')
-        base.require(new_status.get('state') == 'running', 'new ingress is not running')
-        base.require(new_status.get('restart_supported') is True, 'new ingress does not advertise restart_supported=true')
-        ui.check('new ingress is a different running instance with restart_supported', """(() => {
-          const s=window.smokeObservations.rpc.filter(x=>x.method==='plugin.status'&&x.result).at(-1)?.result||{};
-          const p=(s.plugins||[])[0]||{};
-          return s.state==='running' && s.restart_supported===true
-            && !!p.instance_id && p.instance_id!==""" + json.dumps(old_instance) + """;
-        })()""")
-
-        fixture_endpoint = new_endpoint
-        report['plugin_restart'] = {
-            'old_instance': old_instance,
-            'new_instance': new_instance,
-            'instance_changed': new_instance != old_instance,
-            'cancel_rpc_calls': restart_after_cancel - restart_before,
-            'cancel_confirmation_shown': True,
-            'accepted_rpc_calls': accepted_calls,
-            'accepted': True,
-            'restart_attempt_zero': old_status.get('restart_attempt') == 0,
-            'accepted_not_running': True,
-            'old_connection_closed': True,
-            'new_endpoint_from_core_log': True,
-            'new_endpoint_differs': True,
-            'relogin_new_client': True,
-            'new_state': new_status.get('state'),
-            'restart_supported': new_status.get('restart_supported'),
-        }
-    else:
-        report['plugin_restart'] = {'skipped': 'plugin.status/plugin.restart capability absent'}
+    fixture_endpoint = exercise_plugin_restart(ui, caps_now, endpoint, token, output, observe)
 
     # Provider model discovery: independent capability, explicit management GETs
     # only, one-time draft key, candidates that stay local until "加入草稿".

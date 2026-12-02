@@ -1,6 +1,7 @@
-"""Direct settings entry, Provider catalog and read-only Ingress checks in Firefox."""
+"""Direct settings entry, Provider catalog and managed Ingress checks in Firefox."""
 
 import json
+import re
 import time
 
 import browser_smoke as base
@@ -510,3 +511,134 @@ def enter_model_discovery(ui, caps, report):
     }
     report['checks'].append('provider model discovery skipped (' + skipped + ')')
     return False
+
+
+def require_single_confirmed_restart(calls):
+    base.require(len(calls) == 1, f'expected one plugin.restart request, observed {len(calls)}')
+    call = calls[0]
+    params = call.get('params')
+    base.require(isinstance(params, dict) and set(params) == {'confirm'} and params['confirm'] is True,
+                 'plugin.restart must send only confirm:true')
+    result = call.get('result')
+    base.require(call.get('http') == 200 and call.get('error') is None
+                 and isinstance(result, dict) and result.get('accepted') is True,
+                 'plugin.restart did not return an accepted success response')
+
+
+def exercise_plugin_restart(ui, caps, endpoint, token, output, observe):
+    """Restart the fixture Ingress only on confirmation; return the endpoint for later journeys."""
+    report = ui.report
+    if not {'plugin.status', 'plugin.restart'} <= set(caps):
+        report['plugin_restart'] = {'skipped': 'plugin.status/plugin.restart capability absent'}
+        return endpoint
+
+    ui.report['stage'] = 'explicit restart: reopen ingress status'
+    ui.open_workspace_settings(js=True)
+    ui.click('#settings-tab-ingress')
+    ui.js("const d=document.querySelector('#settings-ingress-readonly-details');"
+          "if(d){d.open=true;d.scrollIntoView({block:'start'});}return true;")
+    base.wait_for('restart control ready', lambda: ui.js(
+        "const b=document.querySelector('#settings-plugin-status-restart');"
+        "return !!b&&b.hidden===false&&!b.disabled;"))
+
+    def current_instance():
+        status = base.wait_for('current plugin.status snapshot', lambda: ui.js(
+            "return window.smokeObservations.rpc.filter(c=>c.method==='plugin.status'&&c.result).at(-1)?.result;"))
+        plugins = status.get('plugins') or []
+        instance = plugins[0].get('instance_id') if plugins and isinstance(plugins[0], dict) else None
+        base.require(isinstance(instance, str) and bool(instance), 'plugin.status lacks an instance id')
+        return status, instance
+
+    old_status, old_instance = current_instance()
+    base.require(old_status.get('restart_attempt') == 0, 'restart_attempts=0 precondition not observed')
+
+    # The observer records a request before decoding its response. Keep pending and
+    # failed attempts: counting only accepted replies would hide a double submit.
+    mark = ui.js('return window.smokeObservations.rpc.length;')
+
+    def restart_calls():
+        return ui.js("return window.smokeObservations.rpc.slice(arguments[0]).filter(c=>c.method==='plugin.restart');", mark)
+
+    ui.js("window.__smokeRestartConfirmText='';"
+          "window.confirm=(text)=>{window.__smokeRestartConfirmText=String(text??'');return false;};")
+    ui.click('#settings-plugin-status-restart')
+    base.wait_for('restart cancellation reported', lambda: ui.js(
+        "return (document.querySelector('#settings-plugin-status-note')?.textContent||'').includes('已取消');"))
+    cancel_count = len(restart_calls())
+    base.require(cancel_count == 0, 'cancelled restart issued an RPC')
+    report['checks'].append('explicit restart cancel sends zero RPC')
+    ui.check('explicit restart confirmation describes disconnect and no auto reconnect',
+             "window.__smokeRestartConfirmText.includes('重启当前托管')"
+             "&&window.__smokeRestartConfirmText.includes('不会自动重连')")
+    ui.js("window.confirm=()=>true;")
+    ui.click('#settings-plugin-status-restart')
+    ui.check('accepted restart is not treated as new running',
+             "(() => { const n=document.querySelector('#settings-plugin-status-restart-note');"
+             "const s=document.querySelector('#settings-plugin-status-summary');"
+             "return !!n&&!n.hidden&&n.textContent.includes('已接受重启请求')"
+             "&&!!s&&s.textContent.includes('重启已接受'); })()")
+
+    base.wait_for('old ingress notification connection dropped', lambda: ui.js(
+        "const s=document.querySelector('#connection-status')?.textContent||'';"
+        "return s.includes('通知已断开')||s.includes('通知连接异常');"))
+
+    def new_endpoint_from_core_log():
+        path = output / 'core-backend.log'
+        try:
+            log_text = path.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            return None
+        endpoints = re.findall(r'ingress restarted; endpoint=(http://127\.0\.0\.1:[0-9]+)', log_text)
+        return next((value for value in reversed(endpoints) if value != endpoint), None)
+
+    new_endpoint = base.wait_for('core log reports new ingress endpoint', new_endpoint_from_core_log)
+    base.require(isinstance(new_endpoint, str) and new_endpoint != endpoint,
+                 'core log did not report a different new ingress endpoint')
+
+    # This is the last observation on the old page. The UI and old WebSocket have
+    # settled and the Core has published its replacement endpoint.
+    calls = restart_calls()
+    require_single_confirmed_restart(calls)
+    report['checks'].append('explicit restart sends exactly one confirm:true and accepted result')
+
+    ui.report['stage'] = 'explicit restart: re-login new ingress'
+    ui.driver.navigate(new_endpoint)
+    base.wait_for('new ingress login form', lambda: ui.js("return !!document.querySelector('#token-input');"))
+    observe(ui)
+    ui.type('#token-input', token)
+    ui.click('#login-btn')
+    base.wait_for('new client logged in', lambda: ui.js(
+        "return document.querySelector('#app-view')&&!document.querySelector('#app-view').hidden;"))
+    ui.check('new ingress login creates a connected client', "document.querySelector('#connection-status').textContent.includes('已连接')")
+
+    ui.open_workspace_settings(js=True)
+    ui.click('#settings-tab-ingress')
+    new_status, new_instance = current_instance()
+    base.require(new_instance != old_instance, 'restart did not create a different ingress instance')
+    base.require(new_status.get('state') == 'running', 'new ingress is not running')
+    base.require(new_status.get('restart_supported') is True, 'new ingress does not advertise restart_supported=true')
+    ui.check('new ingress is a different running instance with restart_supported',
+             "document.querySelector('#settings-plugin-status-summary')?.textContent.startsWith('状态：运行中')"
+             "&&document.querySelector('#settings-plugin-list .settings-plugin-item')?.textContent.includes("
+             + json.dumps('实例标识：' + new_instance + ' ·') + ")"
+             "&&document.querySelector('#settings-plugin-status-restart')?.disabled===false")
+
+    report['plugin_restart'] = {
+        'old_instance': old_instance,
+        'new_instance': new_instance,
+        'instance_changed': new_instance != old_instance,
+        'cancel_rpc_calls': cancel_count,
+        'cancel_confirmation_shown': True,
+        'confirm_rpc_calls': len(calls),
+        'accepted_rpc_calls': len(calls),
+        'accepted': True,
+        'restart_attempt_zero': old_status.get('restart_attempt') == 0,
+        'accepted_not_running': True,
+        'old_connection_closed': True,
+        'new_endpoint_from_core_log': True,
+        'new_endpoint_differs': True,
+        'relogin_new_client': True,
+        'new_state': new_status.get('state'),
+        'restart_supported': new_status.get('restart_supported'),
+    }
+    return new_endpoint

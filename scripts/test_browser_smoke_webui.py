@@ -706,5 +706,27 @@ class ModelDiscoveryEntryTests(unittest.TestCase):
         self.assertNotIn('provider_model_discovery', report)
 
 
+class BrowserPluginRestartTests(unittest.TestCase):
+    def test_only_one_confirmed_success_counts(self):
+        check = catalog_settings.require_single_confirmed_restart
+        sent = {'params': {'confirm': True}}
+        accepted = {**sent, 'http': 200, 'result': {'accepted': True}}
+        failed = {**sent, 'http': 200, 'error': {'message': 'restart rejected'}}
+        check([accepted])
+        for calls in ([], [accepted, accepted], [accepted, sent], [failed, accepted], [sent], [failed],
+                      [{**accepted, 'http': 503}], [{**accepted, 'result': {'accepted': False}}],
+                      [{**accepted, 'params': {'confirm': 1}}], [{**accepted, 'params': {'confirm': True, 'extra': 1}}]):
+            with self.subTest(calls=calls), self.assertRaises(webui.base.Failure):
+                check(calls)
+
+    def test_missing_either_capability_keeps_endpoint_without_browser_action(self):
+        for caps in (set(), {'plugin.status'}, {'plugin.restart'}):
+            ui = SimpleNamespace(report={})
+            with self.subTest(caps=caps):
+                endpoint = catalog_settings.exercise_plugin_restart(ui, caps, 'old', None, None, None)
+                self.assertEqual(endpoint, 'old')
+                self.assertEqual(ui.report, {'plugin_restart': {'skipped': 'plugin.status/plugin.restart capability absent'}})
+
+
 if __name__ == "__main__":
     unittest.main()

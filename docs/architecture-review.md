@@ -204,8 +204,14 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-history-usage"></a>
 
-**默认历史与用量旅程（已拆出）**：[新模块](../scripts/browser_smoke_usage.py#L6-L88)原样承载历史事件读取入口、只读用量和输入 `/compact` 的检查，主入口净减 80 行。[调用](../scripts/browser_smoke_webui.py#L3127-L3129)仍在目录设置之后、Harness／Team 之前，复用相同夹具和计数回调；未公告用量的跳过、可选历史入口及产品行为均不变。
+**默认历史与用量旅程（已拆出）**：[历史与用量模块](../scripts/browser_smoke_usage.py#L9-L91)原样承载历史事件读取入口、只读用量和输入 `/compact` 的检查，主入口净减 80 行。[调用](../scripts/browser_smoke_webui.py#L3126)仍在目录设置之后、Harness／Team 之前，复用相同夹具和计数回调；未公告用量的跳过、可选历史入口及产品行为均不变。
 - 同一 Core/WebUI 二进制的默认隔离 Firefox 拆分前后均通过 519 项（本段 9 项）；归一化每次运行的临时会话／授权 ID 后，检查名称与顺序一致，99 张截图的顺序、名称及尺寸一致。只读观测同一会话的用量回执（2 次模型响应、其中 2 次缺用量）与界面相符，恰一次 `session.command` 返回 `queued=true`、`control_only=true`，不发 `session.submit`。本段前后累计均为 5 次合成 POST、1 次探测；完整默认仍为 16 次合成尝试（一次预期 503）、2 次探测，零页面或清理错误。52 项脚本单测通过，未验收深测或旧 Core。
+
+<a id="browser-smoke-history-body-width"></a>
+
+**会话历史正文的 438px 取景**：默认流程先搜索助手回复，再搜索用户输入；[读回校验](../scripts/browser_smoke_webui.py#L2837-L2856)核对原文（含首尾空白）及来源指纹。原窄图请求 438px，Firefox 实际保存的是 500×814。[历史正文取景](../scripts/browser_smoke_usage.py#L94-L113)现在把同一段用户原文滚入检查器，核对内容、水平边界及可见位置，再用同次测量的视口宽高核对 PNG。尺寸不符不保存窄图、不登记视口，[回归测试](../scripts/test_browser_smoke_webui.py#L790-L809)还验证了失败后恢复桌面。
+
+复用上轮默认报告，相同二进制只跑一次改后 Firefox。第二张图的 CSS 视口与 PNG 均为 **438×611**，用户原文可见；桌面图仍为 1440×914。530 项检查同序通过，99 张图同名同序，仅第二张尺寸变化（未比较像素）。历史搜索和读回未新增模型调用；没有页面或清理错误。未改产品，未运行旧 Core、Office 或深测。
 
 <a id="browser-smoke-harness-settings-journey"></a>
 
@@ -471,7 +477,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-filtered-search-journey"></a>
 
-**默认工作区资料库分页、过滤与搜索**：[资料库烟测模块](../scripts/browser_smoke_kb_workspace.py#L564-L610)验证每页条数、标签与分类过滤，以及按标签搜索。[主入口](../scripts/browser_smoke_webui.py#L3771-L3775)在列表取景恢复桌面后运行这四项检查，然后才建立图谱夹具。
+**默认工作区资料库分页、过滤与搜索**：[资料库烟测模块](../scripts/browser_smoke_kb_workspace.py#L564-L610)验证每页条数、标签与分类过滤，以及按标签搜索。[主入口](../scripts/browser_smoke_webui.py#L3768-L3772)在列表取景恢复桌面后运行这四项检查，然后才建立图谱夹具。
 
 最初从主入口拆出这段旅程时，仅回环的 Firefox 对照中，两版均依次发出三次 `kb.item.list`（每页 10 条、加标签 ID、保留标签并加分类 ID）和一次 `kb.search`。每侧在操作前后分别读回条目、列表、标签、分类与历史，五份结果逐值不变。当时的默认报告为 520 项、99 图。
 

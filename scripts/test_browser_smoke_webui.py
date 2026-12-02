@@ -48,6 +48,13 @@ class BrowserTypingTests(unittest.TestCase):
         self.assertEqual(events, [('enabled', False), ('enabled', True), ('keys', text)])
 
 
+# Valid 500×814 monochrome PNG: the size formerly accepted as 438 CSS pixels.
+CLAMPED_PNG = (
+    'iVBORw0KGgoAAAANSUhEUgAAAfQAAAMuAQAAAADHl8xHAAAASElEQVR42u3BAQEAAACCIP+vbkhAAQAA'
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwZMuAAAGwsFwwAAAAAElFTkSuQmCC'
+)
+
+
 class BrowserSettingsCaptureTests(unittest.TestCase):
     def test_standalone_dialog_captures_the_measured_viewport_without_tab_navigation(self):
         ui = Mock()
@@ -80,11 +87,7 @@ class BrowserSettingsCaptureTests(unittest.TestCase):
 
     def test_mismatched_png_is_not_recorded_and_restores_desktop(self) -> None:
         driver = Mock()
-        # Valid 500×814 monochrome PNG: the size formerly accepted as 438 CSS pixels.
-        driver.screenshot.return_value = (
-            'iVBORw0KGgoAAAANSUhEUgAAAfQAAAMuAQAAAADHl8xHAAAASElEQVR42u3BAQEAAACCIP+vbkhAAQAA'
-            'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwZMuAAAGwsFwwAAAAAElFTkSuQmCC'
-        )
+        driver.screenshot.return_value = CLAMPED_PNG
         ui = webui.Browser(driver, {'screenshots': []})
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -783,6 +786,27 @@ class ConversationLayoutCaptureTests(unittest.TestCase):
         ui.set_page_zoom.assert_called_once_with(1)
         self.assertEqual([c.kwargs for c in ui.driver.set_window_rect.call_args_list],
                          [{'width': 1440, 'height': 1000}] * 2)  # Desktop entry and narrow cleanup.
+
+    def test_history_capture_rejects_clamped_png_without_recording_its_viewport(self):
+        driver = Mock()
+        driver.screenshot.return_value = CLAMPED_PNG
+        ui = webui.Browser(driver, {'screenshots': []})
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(webui.base, 'ROOT', Path(directory)),
+              patch.object(ui, 'js') as scroll,
+              patch.object(ui, 'check', return_value=[438, 611]),
+              patch.object(ui, 'set_narrow_viewport', return_value=True) as narrow,
+              patch.object(ui, 'set_page_zoom') as zoom):
+            with self.assertRaisesRegex(webui.base.Failure, 'PNG dimensions differ'):
+                webui.capture_history_body(ui, Path(directory))
+            self.assertFalse((Path(directory) / 'history-body-narrow.png').exists())
+        self.assertEqual(ui.report, {'screenshots': ['history-body-desktop.png']})
+        narrow.assert_called_once_with(438)
+        zoom.assert_called_once_with(1)
+        scroll.assert_called_once()  # Only the desktop capture scrolls after its layout is set.
+        self.assertEqual([c.kwargs['full'] for c in driver.screenshot.call_args_list], [True, False])
+        self.assertEqual([c.kwargs for c in driver.set_window_rect.call_args_list],
+                         [{'width': 1440, 'height': 1000}] * 2)
 
     def test_failed_settings_png_is_not_recorded_and_restores_desktop(self):
         ui = Mock()

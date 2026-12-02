@@ -85,7 +85,7 @@ from browser_smoke_team_queue import (
     exercise_team_queue_forbidden_transitions, exercise_team_queue_redispatch,
     exercise_narrow_team_queue,
 )
-from browser_smoke_usage import exercise_history_usage
+from browser_smoke_usage import capture_history_body, exercise_history_usage
 
 # Required operator capabilities for this fixture; unrelated additions are allowed.
 FULL_WIRING_REQUIRED_CAPABILITIES = (
@@ -2852,10 +2852,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
       const hit=search?.result?.matches?.[0];
       return !!hit&&read?.params?.event_id===hit.event_id&&read.params.expected_text_sha256===hit.text_sha256;
     })()""")
-    ui.snapshot(output, 'history-body-desktop', 1440, 1000, follow_bottom=False)
-    ui.snapshot(output, 'history-body-narrow', 438, 900, follow_bottom=False)
-    ui.check('history body panel fits narrow viewport', "document.documentElement.scrollWidth<=window.innerWidth&&document.querySelector('#history-query').getBoundingClientRect().right<=window.innerWidth")
-    ui.driver.set_window_rect(width=1440, height=1000)
+    capture_history_body(ui, output)
     count(3, 'history search and read make no model requests')
     ui.panel('#model-panel')
     ui.check('highlight stays enabled without a redundant local switch', "!document.querySelector('#code-highlight')&&document.querySelector('.msg-assistant pre code')?.textContent===" + json.dumps(base.CODE) + "&&document.querySelectorAll('.code-keyword').length>0")

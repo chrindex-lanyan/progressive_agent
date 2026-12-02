@@ -1,6 +1,9 @@
 """History and usage checks in the default Firefox journey."""
 
+import json
+
 import browser_smoke as base
+from browser_smoke_viewport import narrow_viewport
 
 
 def exercise_history_usage(ui, fixture, report, count):
@@ -86,3 +89,25 @@ def exercise_history_usage(ui, fixture, report, count):
             && document.querySelector('#usage-cumulative-tokens').textContent.includes('预留/估算')
             && document.querySelector('#usage-cumulative-cost').textContent.includes('费用未知');
         })()""")
+
+
+def capture_history_body(ui, output):
+    ui.snapshot(output, 'history-body-desktop', 1440, 1000, follow_bottom=False)
+    with narrow_viewport(ui, 438):
+        measured = ui.check('history body panel fits narrow viewport', """(expected => {
+          const panel=document.querySelector('#history-panel'), pane=panel.closest('#inspector');
+          const query=panel.querySelector('#history-query'), body=panel.querySelector('#history-read-text');
+          if(innerWidth!==438 || !matchMedia('(width: 438px)').matches || body.textContent!==expected
+            || !body.checkVisibility({checkVisibilityCSS:true,checkOpacity:true}))return false;
+          body.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+          const r=body.getBoundingClientRect(), q=query.getBoundingClientRect(), p=pane.getBoundingClientRect();
+          const left=Math.max(0,p.left), right=Math.min(innerWidth,p.right);
+          return [document.documentElement,pane,panel,body].every(e=>e.scrollWidth<=e.clientWidth+1)
+            && q.width>0 && q.left>=left-1 && q.right<=right+1
+            && r.width>0 && r.height>0 && r.left>=left-1 && r.right<=right+1
+            && r.top>=Math.max(0,p.top)-1 && r.bottom<=Math.min(innerHeight,p.bottom)+1
+            && body.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))
+            && [innerWidth,innerHeight];
+        })(""" + json.dumps(base.FIRST_INPUT) + ')')
+        ui.snapshot(output, 'history-body-narrow', 438, 900, preserve_scroll=True, expected_size=measured)
+        ui.report['history_body_viewport'] = measured

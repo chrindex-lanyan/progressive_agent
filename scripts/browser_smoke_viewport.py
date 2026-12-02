@@ -1,4 +1,4 @@
-"""Desktop and measured 420 CSS-pixel frames for the default Firefox layout journeys."""
+"""Desktop and measured narrow frames for the default Firefox layout journeys."""
 
 from contextlib import contextmanager
 
@@ -22,10 +22,16 @@ def layout_frames(ui, output, *, narrow):
         yield capture
         return
 
+    with narrow_viewport(ui, width):
+        yield capture
+
+
+@contextmanager
+def narrow_viewport(ui, width):
     zoomed = True  # Setup may fail after changing Firefox's zoom.
     try:
         zoomed = ui.set_narrow_viewport(width)
-        yield capture
+        yield
     finally:
         try:
             if zoomed:

@@ -51,6 +51,11 @@ export function hasGlobalOrScopedCapability(state, method) {
 export const HARNESS_CAPABILITIES = Object.freeze([
   'harness.settings.get', 'harness.settings.save', 'harness.settings.reset',
 ]);
+// Methods shown in the system panel, not an authorization check.
+export function displayedHarnessCapabilities(state) {
+  return hasHostCapabilities(state, HARNESS_CAPABILITIES) ? HARNESS_CAPABILITIES
+    : HARNESS_CAPABILITIES.filter(cap => hasScopedCapability(state, cap));
+}
 export function harnessSupported(state) {
   return hasGlobalOrScopedCapabilities(state, HARNESS_CAPABILITIES);
 }

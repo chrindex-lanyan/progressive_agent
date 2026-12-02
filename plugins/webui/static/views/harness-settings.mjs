@@ -3,7 +3,7 @@
 import {el} from '../renderers/safe.mjs';
 import {$,status} from './dom.mjs';
 import {describeSkillConfiguration} from './skills.mjs';
-import {HARNESS_CAPABILITIES,harnessSupported,ingressDomain,ingressSupported,ingressOperationSupported,hasGlobalOrScopedCapability,hasHostCapability,hasHostCapabilities,hasScopedCapability} from '../state.mjs';
+import {HARNESS_CAPABILITIES,displayedHarnessCapabilities,harnessSupported,ingressDomain,ingressSupported,ingressOperationSupported,hasGlobalOrScopedCapability} from '../state.mjs';
 import {callGlobalOrScopedRpc,isRevisionConflict} from '../rpc.mjs';
 
 export const PROMPT_MAX_BYTES = 128 * 1024;
@@ -1047,8 +1047,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const caps = $('settings-system-capabilities');
     if (caps) {
       const wasOpen = (caps.querySelector?.('details') ?? caps.children?.find?.(child => child.tagName === 'DETAILS'))?.open === true;
-      const useHost = hasHostCapabilities(state, HARNESS_CAPABILITIES);
-      const supported = HARNESS_CAPABILITIES.filter(cap => useHost ? hasHostCapability(state, cap) : hasScopedCapability(state, cap));
+      const supported = displayedHarnessCapabilities(state);
       const labels = ['读取设置', '保存设置', '恢复启动配置'];
       caps.textContent = supported.map(cap => labels[HARNESS_CAPABILITIES.indexOf(cap)]).join(' · ') || '不可得';
       if (supported.length) {

@@ -3,7 +3,7 @@
 // optional credential-file PATHS; secrets never enter the catalog summary.
 import {el} from '../renderers/safe.mjs';
 import {$,status,option} from './dom.mjs';
-import {harnessSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities,kbSupported,KB_MERGE} from '../state.mjs';
+import {displayedHarnessCapabilities,harnessSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities,kbSupported,KB_MERGE} from '../state.mjs';
 import {callGlobalOrScopedRpc,isRevisionConflict} from '../rpc.mjs';
 import {createWorkspaceLifecycle,workspaceLifecycleSupported,createWorkspaceArchive} from './workspace-lifecycle.mjs';
 import {createPanelTabs} from './tabs.mjs';
@@ -907,11 +907,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   function systemRenderSignature() {
     const workspaceDir = typeof state.workspaceLifecycle?.workspace_dir === 'string'
       ? state.workspaceLifecycle.workspace_dir : '';
-    const scopedCaps = [...(state.capabilities ?? [])].filter(cap => cap.startsWith('harness.settings.')).sort().join(',');
-    const hostCaps = [...(state.hostCapabilities ?? [])].filter(cap => cap.startsWith('workbench.harness.settings.')).sort().join(',');
     return JSON.stringify([
       workspaceDir,
-      scopedCaps + '|' + hostCaps,
+      displayedHarnessCapabilities(state),
       Boolean(state.workspaceLifecycleLoading),
       Boolean(state.workbench),
       state.workspaceId ?? null,

@@ -845,6 +845,37 @@ test('system tab distinguishes loading/unavailable/unopened workspace and preser
   assert.strictEqual(caps.children.find(child => child.tagName === 'DETAILS'), afterDirDetails);
 });
 
+test('system protocol details track only the displayed harness settings methods', async t => {
+  const f = fixture(t, [...HARNESS_CAPABILITIES, ...SETTINGS_CAPABILITIES]);
+  f.state.workbench = true;
+  f.state.workspaceId = 'ws-1';
+  await f.view.open('system');
+  const details = () => f.node('settings-system-capabilities').children.find(child => child.tagName === 'DETAILS');
+  const original = details();
+  assert.equal(original.textContent, '协议明细harness.settings.get · harness.settings.save · harness.settings.reset');
+  original.open = true;
+  const syncUnchanged = () => {
+    f.view.sync();
+    assert.strictEqual(details(), original);
+    assert.equal(original.open, true);
+  };
+  f.state.capabilities.add('harness.settings.export');
+  syncUnchanged();
+  f.state.capabilities.delete('harness.settings.export');
+  syncUnchanged();
+  // Same three methods now come from the host; changes in the unused scope do not matter.
+  f.state.hostCapabilities = new Set(HARNESS_CAPABILITIES.map(cap => 'workbench.' + cap));
+  syncUnchanged();
+  f.state.capabilities.delete('harness.settings.reset');
+  syncUnchanged();
+  // Fall back to the scoped list without borrowing the host's remaining reset method.
+  f.state.hostCapabilities = new Set(['workbench.harness.settings.reset']);
+  f.view.sync();
+  assert.equal(details().textContent, '协议明细harness.settings.get · harness.settings.save');
+  assert.equal(details().open, true);
+  assert.deepEqual(f.calls.map(call => call.method), ['harness.settings.get']);
+});
+
 test('multi-RPC domains never split host reads from scoped writes', async t => {
   // Partial host (get-only) + partial worker (save/reset-only) cannot form a combined domain.
   const split = createState();

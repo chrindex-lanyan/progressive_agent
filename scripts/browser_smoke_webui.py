@@ -36,6 +36,7 @@ from browser_smoke_kb_incidents import (
     exercise_kb_incident_pagination,
     exercise_kb_incident_snapshot,
 )
+from browser_smoke_kb_layout import snapshot_kb_438
 from browser_smoke_kb_workspace import (
     exercise_kb_workspace_basics,
     exercise_kb_workspace_empty_evidence_layout,
@@ -4026,30 +4027,39 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         ui.js("document.querySelector('#settings-kb-graph-edges').scrollIntoView({block:'start'});return true;")
         time.sleep(0.2)
         ui.snapshot(output, 'desktop-dialog-kb-graph-edges', 1440, 1000, verify=False)
-        ui.driver.set_window_rect(width=438, height=900)
-        ui.navigate_panel('#settings-kb-graph-details')
-        ui.js("const s=document.querySelector('#settings-tabs'),b=document.querySelector('#settings-tab-kb');const sr=s.getBoundingClientRect(),br=b.getBoundingClientRect();if(br.right>sr.right)s.scrollLeft+=br.right-sr.right;else if(br.left<sr.left)s.scrollLeft-=sr.left-br.left;document.querySelector('#settings-kb-graph-details').scrollIntoView({block:'start'});return true;")
-        time.sleep(0.2)
-        ui.snapshot(output, 'narrow-dialog-kb-graph', 438, 900, verify=False)
-        ui.check('narrow graph and edge list have no horizontal overflow', """(() => {
-          const details=document.querySelector('#settings-kb-graph-details');
-          const viewport=window.innerWidth;
-          return details.scrollWidth<=details.clientWidth+1
-            && document.documentElement.scrollWidth<=viewport+1
-            && document.querySelector('#settings-kb-graph-svg svg')
-            && document.querySelector('#settings-kb-graph-edges').textContent.includes('reverse');
-        })()""")
-        ui.navigate_panel('#settings-kb-graph-edges')
-        ui.js("document.querySelector('#settings-kb-graph-edges').scrollIntoView({block:'start'});return true;")
-        time.sleep(0.2)
-        ui.snapshot(output, 'narrow-dialog-kb-graph-edges', 438, 900, verify=False)
-        ui.check('narrow graph edge list is visible after scrolling', """(() => {
-          const edges=document.querySelector('#settings-kb-graph-edges');
-          const rect=edges.getBoundingClientRect();
-          return edges.textContent.includes('from：') && edges.textContent.includes('reverse')
-            && rect.top<window.innerHeight && rect.bottom>0 && rect.left>=-1 && rect.right<=window.innerWidth+1;
-        })()""")
-        ui.driver.set_window_rect(width=1440, height=1000)
+        snapshot_kb_438(
+            ui, output, 'narrow-dialog-kb-graph', 'narrow graph and edge list have no horizontal overflow',
+            '#settings-kb-graph-svg svg', '#settings-kb-graph-details', """(() => {
+              const painted=(node,paint)=>{
+                if(!node)return false;
+                const box=node.getBoundingClientRect(), style=getComputedStyle(node);
+                return box.width>0 && box.height>0 && box.left>=targetRect.left-1 && box.right<=targetRect.right+1
+                  && box.top>=targetRect.top-1 && box.bottom<=targetRect.bottom+1 && style.visibility==='visible'
+                  && Number(style.opacity)>0 && style[paint]!=='none';
+              };
+              const labels=[...target.querySelectorAll('g[data-node-id] > text')];
+              const arrow=target.querySelector('path[data-logical-direction="reverse"]');
+              return ['Graph root','Graph child','Graph grand'].every(name=>
+                  labels.some(text=>text.textContent===name && painted(text,'fill')))
+                && painted(arrow,'stroke') && arrow.getTotalLength()>0
+                && arrow.getAttribute('marker-start')==='url(#kb-graph-arrow)'
+                && target.querySelector('marker#kb-graph-arrow > path')?.getAttribute('d')?.trim()
+                && document.querySelector('#settings-kb-graph-edges').textContent.includes('reverse');
+            })()""")
+        # The graph response defines the row order; select the reverse card by its rendered heading.
+        reverse_row = ui.js("""return [...document.querySelector('#settings-kb-graph-edges').children]
+            .findIndex(row=>row.querySelector('strong')?.textContent==='association · reverse')+1;""")
+        snapshot_kb_438(
+            ui, output, 'narrow-dialog-kb-graph-edges', 'narrow graph edge list is visible after scrolling',
+            f'#settings-kb-graph-edges > li:nth-child({reverse_row})', '#settings-kb-graph-edges', """(() => {
+              const list=section.getBoundingClientRect(), heading=target.querySelector('strong');
+              const [stored,logical]=target.querySelectorAll('p.hint');
+              return [heading,stored,logical].every(node=>node?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))
+                && heading.innerText==='association · reverse' && stored.innerText.startsWith('from：')
+                && stored.innerText.includes('（Graph grand）→ to：') && stored.innerText.endsWith('（Graph child）')
+                && logical.innerText==='逻辑方向：Graph child → Graph grand'
+                && list.left>=-1 && list.right<=innerWidth+1 && list.top<innerHeight && list.bottom>0;
+            })()""")
         time.sleep(0.2)
         ui.js("""(() => {
           const group=[...document.querySelectorAll('#settings-kb-graph-svg g[data-node-id]')].find(g=>g.getAttribute('data-node-id')===""" + json.dumps(graph_grand_id) + """);
@@ -4120,16 +4130,22 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             ui.js("document.querySelector('#settings-kb-items-details').open=true;document.querySelector('#settings-kb-candidate-relations').scrollIntoView({block:'start'});return true;")
             time.sleep(0.2)
             ui.snapshot(output, 'desktop-dialog-kb-relation-editor', 1440, 1000, verify=False)
-            ui.snapshot(output, 'narrow-dialog-kb-relation-editor', 438, 900, verify=False)
-            ui.check('438px populated relation editor has all fields without overflow', """(() => {
-              const box=document.querySelector('#settings-kb-candidate-relations');
-              const rows=[...document.querySelectorAll('#settings-kb-candidate-relations-rows li')];
-              const fields=rows.flatMap(row=>[...row.querySelectorAll('input,select,textarea')]);
-              return !box.hidden && rows.length===1 && fields.length===8
-                && fields.every(node=>{const r=node.getBoundingClientRect();return r.width>0&&r.left>=-1&&r.right<=window.innerWidth+1;})
-                && box.scrollWidth<=box.clientWidth+1 && document.documentElement.scrollWidth<=window.innerWidth+1;
-            })()""")
-            ui.driver.set_window_rect(width=1440, height=1000)
+            snapshot_kb_438(
+                ui, output, 'narrow-dialog-kb-relation-editor', '438px populated relation editor has all fields without overflow',
+                '#settings-kb-candidate-relations-rows textarea[data-relation-field="process_note"]',
+                '#settings-kb-candidate-relations', """(() => {
+                  const rows=section.querySelectorAll('#settings-kb-candidate-relations-rows > li');
+                  if(section.hidden || rows.length!==1 || !rows[0].contains(target))return false;
+                  const fields=[...rows[0].querySelectorAll('input,select,textarea')];
+                  const names=fields.map(node=>node.matches('.settings-kb-relation-base')?'base':node.dataset.relationField);
+                  return !target.disabled && target.value==='Smoke relation process modified' && fields.length===8
+                    && names.sort().join(',')==='base,confidence,direction,evidence_ids,process_note,relation_type,structure_note,to_item_id'
+                    && fields.every(node=>{
+                      const box=node.getBoundingClientRect();
+                      return node.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && box.width>0 && box.height>0
+                        && box.left>=Math.max(0,paneRect.left)-1 && box.right<=Math.min(innerWidth,paneRect.left+pane.clientWidth)+1;
+                    });
+                })()""")
             time.sleep(0.2)
             ui.type('#settings-kb-proposal-reason', 'Smoke relation modify')
             ui.click('#settings-kb-proposal-create')

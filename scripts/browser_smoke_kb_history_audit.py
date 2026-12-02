@@ -6,34 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import browser_smoke as base
-
-
-def snapshot_kb_history_audit_438(ui, output, name, label, target_selector, section_selector, condition):
-    """Capture the visible history/audit evidence, not a resized full-page image."""
-    zoomed = ui.set_438px_viewport()
-    try:
-        ui.navigate_panel(target_selector)
-        ui.js("document.querySelector('#settings-tab-kb').scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});")
-        measured = ui.check(label, """((selector, sectionSelector) => {
-          if(innerWidth!==438||!matchMedia('(width: 438px)').matches)return false;
-          const target=document.querySelector(selector), section=target?.closest(sectionSelector);
-          const pane=section?.closest('.settings-body');
-          if(!pane||!target.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))return false;
-          target.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
-          const r=target.getBoundingClientRect(), b=pane.getBoundingClientRect();
-          return [document.documentElement,pane,section].every(n=>n.scrollWidth<=n.clientWidth+1)
-            &&r.width>0&&r.height>0
-            &&r.left>=Math.max(0,b.left)-1&&r.right<=Math.min(innerWidth,b.left+pane.clientWidth)+1
-            &&r.top>=Math.max(0,b.top)-1&&r.bottom<=Math.min(innerHeight,b.top+pane.clientHeight)+1
-            &&target.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))
-            &&(""" + condition + """)&&[innerWidth,innerHeight];
-        })(""" + json.dumps(target_selector) + ',' + json.dumps(section_selector) + ')')
-        ui.snapshot(output, name, 438, 900, preserve_scroll=True, expected_size=measured)
-        return measured
-    finally:
-        if zoomed:
-            ui.set_page_zoom(1)
-        ui.driver.set_window_rect(width=1440, height=1000)
+from browser_smoke_kb_layout import snapshot_kb_438
 
 
 def exercise_kb_history_audit(
@@ -94,7 +67,7 @@ def _exercise_retained_history(ui: Any, output: Path) -> None:
             &&document.querySelector('#settings-kb-revision-next').disabled
             &&!document.querySelector('#settings-kb-revision-prev').disabled;
         })()""")
-    snapshot_kb_history_audit_438(
+    snapshot_kb_438(
         ui, output, 'narrow-dialog-kb-retained-history', 'retained history page fits the measured narrow viewport',
         '#settings-kb-revision-page-info', '#settings-kb-revision-pager',
         "target.textContent.includes('当前保留') && document.querySelector('#settings-kb-revision-next').disabled")
@@ -188,7 +161,7 @@ def _exercise_audit_pagination(ui: Any, output: Path, pager_root_id: str, audit_
             })()""".replace('PAGER_ROOT', json.dumps(pager_root_id)))
     audit_calls_page1 = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.audit.list').length;")
     ui.check('kb audit page1 added exactly one query and no item.get/relation.list RPC', str(audit_calls_page1) + "===1 && " + str(ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.item.get'&&x.result).length;")) + "===" + str(audit_item_get_before) + " && " + str(ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.relation.list'&&x.result).length;")) + "===" + str(audit_relation_list_before))
-    snapshot_kb_history_audit_438(
+    snapshot_kb_438(
         ui, output, 'narrow-dialog-kb-audit-paged', 'narrow audit page1 has no horizontal overflow',
         '#settings-kb-audit-page-info', '#settings-kb-audit-details',
         "target.textContent.includes('第 1/2 页') && document.querySelectorAll('#settings-kb-audits > li[data-audit-id]').length===20")
@@ -312,7 +285,7 @@ def _exercise_audit_actor_filter(ui: Any, output: Path, report: dict[str, Any]) 
                     && document.querySelector('#settings-kb-audit-summary').textContent.includes('actor='+window.__smokeKbAuditActor);
                 })()""")
     ui.snapshot(output, 'desktop-dialog-kb-audit-actor', 1440, 1000, verify=False)
-    snapshot_kb_history_audit_438(
+    snapshot_kb_438(
         ui, output, 'narrow-dialog-kb-audit-actor', 'narrow observed actor filter page stays contained',
         '#settings-kb-audit-actor', '#settings-kb-audit-details', """(() => {
                       const rows=[...document.querySelectorAll('#settings-kb-audits > li[data-audit-id]')];
@@ -442,7 +415,7 @@ def _exercise_audit_detail(ui: Any, output: Path, report: dict[str, Any]) -> Non
     ui.navigate_panel('#settings-kb-audit-detail')
     ui.js("document.querySelector('#settings-kb-audit-detail').scrollIntoView({block:'start'});return true;")
     ui.snapshot(output, 'desktop-dialog-kb-audit-detail', 1440, 1000, verify=False)
-    audit_detail_size = snapshot_kb_history_audit_438(
+    audit_detail_size = snapshot_kb_438(
         ui, output, 'narrow-dialog-kb-audit-detail', 'narrow proposal audit detail stays contained without download controls',
         '#settings-kb-audit-detail-integrity', '#settings-kb-audit-detail',
         "target.textContent.includes('id / operation_id / created_at 不在 digest 内')"

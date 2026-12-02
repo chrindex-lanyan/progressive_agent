@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import browser_smoke_artifacts as artifacts  # noqa: E402
 import browser_smoke_input_document_previews as input_previews  # noqa: E402
 import browser_smoke_webui as webui  # noqa: E402
-from browser_smoke_kb_history_audit import snapshot_kb_history_audit_438  # noqa: E402
+from browser_smoke_kb_layout import snapshot_kb_438  # noqa: E402
 
 
 class BrowserTypingTests(unittest.TestCase):
@@ -47,6 +47,15 @@ class BrowserTypingTests(unittest.TestCase):
 
 
 class BrowserKbCaptureTests(unittest.TestCase):
+    def test_viewport_setup_failure_restores_zoom_and_desktop(self) -> None:
+        ui = Mock()
+        ui.set_438px_viewport.side_effect = RuntimeError('setup failed')
+        with self.assertRaisesRegex(RuntimeError, 'setup failed'):
+            snapshot_kb_438(ui, None, 'narrow', 'layout', '#info', 'section', 'true')
+        ui.set_page_zoom.assert_called_once_with(1)
+        ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
+        ui.snapshot.assert_not_called()
+
     def test_mismatched_png_is_not_recorded_and_restores_desktop(self) -> None:
         driver = Mock()
         # Valid 500×814 monochrome PNG: the size formerly accepted as 438 CSS pixels.
@@ -64,7 +73,7 @@ class BrowserKbCaptureTests(unittest.TestCase):
         ):
             output = Path(directory)
             with self.assertRaisesRegex(webui.base.Failure, 'PNG dimensions differ'):
-                snapshot_kb_history_audit_438(ui, output, 'narrow', 'layout', '#info', 'section', 'true')
+                snapshot_kb_438(ui, output, 'narrow', 'layout', '#info', 'section', 'true')
             self.assertFalse((output / 'narrow.png').exists())
         self.assertEqual(ui.report['screenshots'], [])
         driver.screenshot.assert_called_once_with(format='base64', full=False)

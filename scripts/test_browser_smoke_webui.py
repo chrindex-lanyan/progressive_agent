@@ -11,7 +11,7 @@ import unittest
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -43,6 +43,32 @@ class BrowserTypingTests(unittest.TestCase):
         ):
             ui.type(selector, text)
         self.assertEqual(events, [('enabled', False), ('enabled', True), ('keys', text)])
+
+
+class BrowserKbCaptureTests(unittest.TestCase):
+    def test_mismatched_png_is_not_recorded_and_restores_desktop(self) -> None:
+        driver = Mock()
+        # Valid 500×814 monochrome PNG: the size formerly accepted as 438 CSS pixels.
+        driver.screenshot.return_value = (
+            'iVBORw0KGgoAAAANSUhEUgAAAfQAAAMuAQAAAADHl8xHAAAASElEQVR42u3BAQEAAACCIP+vbkhAAQAA'
+            'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwZMuAAAGwsFwwAAAAAElFTkSuQmCC'
+        )
+        ui = webui.Browser(driver, {'screenshots': []})
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(ui, 'set_438px_viewport', return_value=True),
+            patch.object(ui, 'navigate_panel'), patch.object(ui, 'js'),
+            patch.object(ui, 'check', return_value=[438, 610]),
+            patch.object(ui, 'set_page_zoom') as zoom,
+        ):
+            output = Path(directory)
+            with self.assertRaisesRegex(webui.base.Failure, 'PNG dimensions differ'):
+                webui.snapshot_kb_history_audit_438(ui, output, 'narrow', 'layout', '#info', 'section', 'true')
+            self.assertFalse((output / 'narrow.png').exists())
+        self.assertEqual(ui.report['screenshots'], [])
+        driver.screenshot.assert_called_once_with(format='base64', full=False)
+        zoom.assert_called_once_with(1)
+        driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
 
 
 class BrowserTaskLayoutTests(unittest.TestCase):

@@ -462,6 +462,34 @@ class Browser:
         self.report['screenshots'].append(str(path.relative_to(base.ROOT)))
 
 
+def snapshot_kb_history_audit_438(ui, output, name, label, target_selector, section_selector, condition):
+    """Capture the visible history/audit evidence, not a resized full-page image."""
+    zoomed = ui.set_438px_viewport()
+    try:
+        ui.navigate_panel(target_selector)
+        ui.js("document.querySelector('#settings-tab-kb').scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});")
+        measured = ui.check(label, """((selector, sectionSelector) => {
+          if(innerWidth!==438||!matchMedia('(width: 438px)').matches)return false;
+          const target=document.querySelector(selector), section=target?.closest(sectionSelector);
+          const pane=section?.closest('.settings-body');
+          if(!pane||!target.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))return false;
+          target.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+          const r=target.getBoundingClientRect(), b=pane.getBoundingClientRect();
+          return [document.documentElement,pane,section].every(n=>n.scrollWidth<=n.clientWidth+1)
+            &&r.width>0&&r.height>0
+            &&r.left>=Math.max(0,b.left)-1&&r.right<=Math.min(innerWidth,b.left+pane.clientWidth)+1
+            &&r.top>=Math.max(0,b.top)-1&&r.bottom<=Math.min(innerHeight,b.top+pane.clientHeight)+1
+            &&target.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))
+            &&(""" + condition + """)&&[innerWidth,innerHeight];
+        })(""" + json.dumps(target_selector) + ',' + json.dumps(section_selector) + ')')
+        ui.snapshot(output, name, 438, 900, preserve_scroll=True, expected_size=measured)
+        return measured
+    finally:
+        if zoomed:
+            ui.set_page_zoom(1)
+        ui.driver.set_window_rect(width=1440, height=1000)
+
+
 def near_limit_discovery_models():
     """858 valid rows whose bounded input produces an oversized untrimmed report."""
     return [
@@ -3978,12 +4006,10 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             &&document.querySelector('#settings-kb-revision-next').disabled
             &&!document.querySelector('#settings-kb-revision-prev').disabled;
         })()""")
-        ui.driver.set_window_rect(width=438, height=900)
-        ui.navigate_panel('#settings-kb-confidence-history')
-        ui.js("document.querySelector('#settings-kb-confidence-history').scrollIntoView({block:'start'});return true;")
-        ui.check('retained history page fits the measured narrow viewport', "document.documentElement.scrollWidth<=window.innerWidth+1&&document.querySelector('#settings-kb-revision-pager').scrollWidth<=document.querySelector('#settings-kb-revision-pager').clientWidth+1")
-        ui.snapshot(output, 'narrow-dialog-kb-retained-history', 438, 900, verify=False)
-        ui.driver.set_window_rect(width=1440, height=1000)
+        snapshot_kb_history_audit_438(
+            ui, output, 'narrow-dialog-kb-retained-history', 'retained history page fits the measured narrow viewport',
+            '#settings-kb-revision-page-info', '#settings-kb-revision-pager',
+            "target.textContent.includes('当前保留') && document.querySelector('#settings-kb-revision-next').disabled")
         ui.click('#settings-kb-confidence-rows > li[data-rev-seq="1"] [data-revision-detail-id]')
         base.wait_for('creation saved revision detail', lambda: ui.js(
             "return document.querySelector('#settings-kb-revision-detail-summary').textContent.includes('版本 1')&&!document.querySelector('#settings-kb-revision-detail-reload').disabled;"))
@@ -4086,18 +4112,10 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             })()""".replace('PAGER_ROOT', json.dumps(pager_root_id)))
             audit_calls_page1 = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.audit.list').length;")
             ui.check('kb audit page1 added exactly one query and no item.get/relation.list RPC', str(audit_calls_page1) + "===1 && " + str(ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.item.get'&&x.result).length;")) + "===" + str(audit_item_get_before) + " && " + str(ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.relation.list'&&x.result).length;")) + "===" + str(audit_relation_list_before))
-            ui.driver.set_window_rect(width=438, height=900)
-            ui.navigate_panel('#settings-kb-audit-details')
-            ui.js("const s=document.querySelector('#settings-tabs'),b=document.querySelector('#settings-tab-kb');const sr=s.getBoundingClientRect(),br=b.getBoundingClientRect();if(br.right>sr.right)s.scrollLeft+=br.right-sr.right;else if(br.left<sr.left)s.scrollLeft-=sr.left-br.left;document.querySelector('#settings-kb-audit-details').scrollIntoView({block:'start'});return true;")
-            time.sleep(0.2)
-            ui.check('narrow audit page1 has no horizontal overflow', """(() => {
-              const sec=document.querySelector('#settings-kb-audit-details');
-              return document.documentElement.scrollWidth<=window.innerWidth+1
-                && sec.scrollWidth<=sec.clientWidth+1
-                && document.querySelectorAll('#settings-kb-audits > li[data-audit-id]').length===20;
-            })()""")
-            ui.snapshot(output, 'narrow-dialog-kb-audit-paged', 438, 900, verify=False)
-            ui.driver.set_window_rect(width=1440, height=1000)
+            snapshot_kb_history_audit_438(
+                ui, output, 'narrow-dialog-kb-audit-paged', 'narrow audit page1 has no horizontal overflow',
+                '#settings-kb-audit-page-info', '#settings-kb-audit-details',
+                "target.textContent.includes('第 1/2 页') && document.querySelectorAll('#settings-kb-audits > li[data-audit-id]').length===20")
             time.sleep(0.2)
             ui.click('#settings-kb-audit-next')
             base.wait_for('kb audit page2 rendered', lambda: ui.js(
@@ -4216,19 +4234,13 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                     && document.querySelector('#settings-kb-audit-summary').textContent.includes('actor='+window.__smokeKbAuditActor);
                 })()""")
                 ui.snapshot(output, 'desktop-dialog-kb-audit-actor', 1440, 1000, verify=False)
-                ui.driver.set_window_rect(width=438, height=900)
-                ui.navigate_panel('#settings-kb-audit-details')
-                ui.js("document.querySelector('#settings-kb-audit-details').scrollIntoView({block:'start'});return true;")
-                time.sleep(0.2)
-                ui.check('narrow observed actor filter page stays contained', """(() => {
-                  const sec=document.querySelector('#settings-kb-audit-details');
-                  const rows=[...document.querySelectorAll('#settings-kb-audits > li[data-audit-id]')];
-                  return window.innerWidth<=500 && sec.scrollWidth<=sec.clientWidth+1
-                    && document.documentElement.scrollWidth<=window.innerWidth+1
-                    && rows.length>0 && rows.every(r=>r.getAttribute('data-audit-actor')===window.__smokeKbAuditActor);
-                })()""")
-                ui.snapshot(output, 'narrow-dialog-kb-audit-actor', 438, 900, verify=False)
-                ui.driver.set_window_rect(width=1440, height=1000)
+                snapshot_kb_history_audit_438(
+                    ui, output, 'narrow-dialog-kb-audit-actor', 'narrow observed actor filter page stays contained',
+                    '#settings-kb-audit-actor', '#settings-kb-audit-details', """(() => {
+                      const rows=[...document.querySelectorAll('#settings-kb-audits > li[data-audit-id]')];
+                      return target.value===window.__smokeKbAuditActor && rows.length>0
+                        && rows.every(r=>r.getAttribute('data-audit-actor')===window.__smokeKbAuditActor);
+                    })()""")
                 time.sleep(0.2)
                 ui.js("""(() => {
                   const e=document.querySelector('#settings-kb-audit-actor');
@@ -4350,16 +4362,11 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 ui.navigate_panel('#settings-kb-audit-detail')
                 ui.js("document.querySelector('#settings-kb-audit-detail').scrollIntoView({block:'start'});return true;")
                 ui.snapshot(output, 'desktop-dialog-kb-audit-detail', 1440, 1000, verify=False)
-                ui.driver.set_window_rect(width=438, height=900)
-                time.sleep(0.2)
-                ui.check('narrow proposal audit detail stays contained without download controls', """(() => {
-                  const detail=document.querySelector('#settings-kb-audit-detail');
-                  return window.innerWidth<=500 && detail.scrollWidth<=detail.clientWidth+1
-                    && document.documentElement.scrollWidth<=window.innerWidth+1
-                    && !detail.querySelector('a[download],input[type=password],script,img,iframe,object,embed');
-                })()""")
-                ui.snapshot(output, 'narrow-dialog-kb-audit-detail', 438, 900, verify=False)
-                ui.driver.set_window_rect(width=1440, height=1000)
+                audit_detail_size = snapshot_kb_history_audit_438(
+                    ui, output, 'narrow-dialog-kb-audit-detail', 'narrow proposal audit detail stays contained without download controls',
+                    '#settings-kb-audit-detail-integrity', '#settings-kb-audit-detail',
+                    "target.textContent.includes('id / operation_id / created_at 不在 digest 内')"
+                    " && !section.querySelector('a[download],input[type=password],script,img,iframe,object,embed')")
                 time.sleep(0.2)
                 ui.click('#settings-kb-audit-refresh')
                 ui.check('audit list refresh closes detail and never auto reopens it', """(() => {
@@ -4381,7 +4388,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                     'unsupported_relation_get_calls':audit_detail_unsupported_get_calls,
                     'export_handles':audit_detail_export_handles,
                     'registry_only_legacy_mismatch':'Node frontend suite; no old binary',
-                    'narrow_438':True, 'real_provider_calls':0,
+                    'narrow_438':audit_detail_size[0] == 438, 'real_provider_calls':0,
                 }
                 ui.js("""(() => {
                   const action=document.querySelector('#settings-kb-audit-action');

@@ -13,7 +13,7 @@
    - **关键防误删预警**：主会话的 **Plan / Tasknode**（`session_plans`、`plan_items`、`tasknode_*`）当前寄生在 `src/storage/team.rs`（L3641–3952, L8767–8850）与 `src/team.rs` 中！**第一步（`PR-1`）必须先无损抽离到 `src/plan.rs` + `src/storage/plan.rs`**，再删除 Team。
 2. **再 `S-2`（KB 瘦身）**：`kb_quota.rs` 在 16 张 KB 表上挂了 **50 个 SQLite Trigger**，`kb_organization` 耦合内容寻址资产。先做 `S-2` 可把 KB 表从 21 张压到 9 张、Trigger 归零，再定义 `S-1` 的干净基线 Schema。
 3. **再 `S-1`（SQLite 单源化，退役 JSONL 双写）**：目前打开每个工作区仍会跑 `reconcile()` 全量重扫 JSONL（[只修复不一致的事件索引](architecture-review.md#startup-event-index)，并[省去已确认日志的重复同步](architecture-review.md#startup-journal-sync)），并常驻最高 64 MiB `journal_cache` + 8 MiB `history_index`，且 `workspaces.rs` 需 `JOIN operations` 过滤未完成双写。先完成 `S-1`，`Storage::open` 降到 **< 10 ms、数 MB 内存**，单进程多工作区切换才能丝滑无负担。
-4. **最后 `S-4`（Core + WebUI 单进程 `--webui`）**：抽出 `CoreBackend` trait 将嵌入式 Axum 直接接到内存 `Arc<Core>` 与进程内 `WorkspaceManager`，彻底退役 3 进程跳板、1 MiB NDJSON 帧限制与 690 行 Loopback HMAC（连带移除 `ring` 依赖）。
+4. **最后 `S-4`（Core + WebUI 单进程 `--webui`）**：抽出 `CoreBackend` trait 将嵌入式 Axum 直接接到内存 `Arc<Core>` 与进程内 `WorkspaceManager`，彻底退役 3 进程跳板、1 MiB NDJSON 帧限制与受管 Loopback HMAC（移除协议包对 `ring` 的直接依赖）。
 
 ---
 
@@ -50,7 +50,7 @@
 ### 2.4 `S-4`：Core + WebUI 单进程化（`--webui` 嵌入式 Axum）
 
 - **核心抽象**：在 `crates/plugin-protocol/src/lib.rs` 定义 `CoreBackend` trait（`open_client`、`close_client`、`dispatch(client, workspace, request)`、`subscribe(client, workspace) -> broadcast::Receiver<Value>`）；根 `Cargo.toml` 新增默认特性 `webui = ["dep:pa-webui"]`。
-- **直接删除**：`crates/plugin-protocol/src/loopback.rs`（移除 `ring` 依赖）、`src/host_loopback.rs`、`plugins/webui/src/{loopback,workbench_bridge}.rs`、`src/workbench_worker.rs`、`src/credential_frame.rs`、`src/workspaces/{bridge,worker,socket,strict_json}.rs`、`src/host.rs` 及 5 个桥接测试文件。
+- **PR-12 拟退役**：满足[受管入口退役条件](architecture-review.md#managed-loopback-retirement)后，移除 `crates/plugin-protocol/src/loopback.rs`、`src/host_loopback.rs` 与 `plugins/webui/src/loopback.rs`。其余进程桥须分别确认其使用方已有替代或获准退役：`plugins/webui/src/workbench_bridge.rs`、`src/workbench_worker.rs`、`src/credential_frame.rs`、`src/workspaces/{bridge,worker,socket,strict_json}.rs`、`src/host.rs` 及 5 个桥接测试文件。
 - **进程内多工作区托管**：`WorkspaceManager` 直接托管 `HashMap<Uuid, Arc<Core>>`（带 LRU 上限如常驻 4 个）；每个工作区仍持有独立 `Storage`、`instance.lock`、`ToolHost`（`cap-std` + `bwrap`），复用 `workspaces/registry.rs` 的 `allowed_roots` 与 `dev/ino` 校验；Axum 外层挂 `CatchPanicLayer`，对外继续提供标准鉴权 HTTP `/rpc` + WebSocket `/ws`（兼顾 `--headless` 与未来第三方客户端），彻底摆脱 1 MiB IPC 帧天花板与 3–4 次重复 JSON 序列化。
 
 ---
@@ -71,7 +71,7 @@
 | `S-1` | `PR-9` | 删除 9 个 JSONL/核弹删会话存储文件，升级 `offline_backup/3`，新增 `export-jsonl` / `--purge-session` | `offline_backup` 往返 + `--asset-gc` 不误删活跃附件 + 全仓测试通过 | `git revert` |
 | `S-4` | `PR-10` | 抽出 `CoreBackend` trait，将 `pa-webui` 解耦为可嵌入库函数 | `plugins/webui/tests/http.rs` + 全部前端 `node --test` + 内存 Mock 集成测试全绿 | `git revert` |
 | `S-4` | `PR-11` | 实现进程内 `WorkspaceManager` 与默认 `--webui` / `--headless` 模式 | 多工作区切换、审批/流式推送、大附件直调烟测通过（对照[现行分块基线](architecture-review.md#attachment-upload-transport)）；运行进程数降为 1 | 暂留 `--legacy-external-ingress` 一周期兜底 |
-| `S-4` | `PR-12` | 删除进程桥与 Loopback HMAC 遗迹，卸载 `crates/plugin-protocol` 的 `ring` 依赖 | `cargo tree` 确认移除 `ring`；`clippy` 零告警；打包与端到端烟测全绿 | `git revert` |
+| `S-4` | `PR-12` | 删除进程桥与 Loopback HMAC 遗迹，卸载 `crates/plugin-protocol` 的 `ring` 依赖 | PR-11 回滚期结束、旧入口兼容决策确认；`cargo tree --locked -p pa-plugin-protocol -e normal --depth 1` 不含 `ring`（不删除 [Core HTTPS](../Cargo.toml#L30) 的 TLS 间接依赖）；`clippy` 零告警；打包与端到端烟测全绿 | `git revert` |
 
 ---
 

@@ -21,11 +21,20 @@
 
 ### 2.1 `S-3`：Team 多智能体 → 轻量 Subagent（17 表 → 1 表，31 RPC 臂 → 4 RPC）
 
-- **直接删除**：`src/team_dispatch.rs`、`src/storage/{team_delivery,team_observation}.rs`、`src/runtime/{team_coordinator,team_messaging,team_runs,team_tools,team}.rs`；剥离 Plan 后删除 `src/storage/team.rs`（9,355 LOC）与 `src/team.rs`（1,247 LOC）；前端删 `team-observer.mjs` 并将 `team.mjs` 重写为 ~250 LOC `subagent.mjs`；删 19 个 Team 专属测试/烟测文件（~16,094 LOC）。
+- **拟退役（未批准）**：只有 PR-0 放行、操作者明确旧 Team 功能取舍、PR-1 无损抽出 Plan/Tasknode 且 PR-2 替代路径验收后，才可按[在途工作门禁](#s3-team-retirement)放行以下拟议变更：移除 `src/team_dispatch.rs`、`src/storage/{team_delivery,team_observation}.rs`、`src/runtime/{team_coordinator,team_messaging,team_runs,team_tools,team}.rs` 及已剥离 Plan/Tasknode 的 `src/storage/team.rs`（9,355 LOC）与 `src/team.rs`（1,247 LOC）；前端删 `team-observer.mjs` 并将 `team.mjs` 重写为 ~250 LOC `subagent.mjs`；删 19 个 Team 专属测试/烟测文件（~16,094 LOC）。
 - **轻量替代设计**：
-  - 仅 1 张表 `subagent_runs(id, session_id, parent_run_id, parent_call_id, title, prompt, model_selection_json, status, output, error_code, error_message, usage_json, steps_used, created_at, finished_at)`；重启恢复缩减为一行 SQL（`UPDATE subagent_runs SET status='failed', error_code='interrupted_by_restart' WHERE status='running'`），替代 550 LOC `recover_team_dispatches_inner`。
+  - 仅 1 张表 `subagent_runs(id, session_id, parent_run_id, parent_call_id, title, prompt, model_selection_json, status, output, error_code, error_message, usage_json, steps_used, created_at, finished_at)`；拟在重启时仅将**新表**中的 `running` 记为 `failed / interrupted_by_restart`。这不处理旧 Team 的派发、成员运行、消息或完成通知，也不是旧任务迁移策略。
   - 新增 `src/runtime/subagent.rs`（~350 LOC）：主会话 LLM 仅暴露 `subagent.run({ title, prompt, model?, max_steps? })`，直接复用主 Runtime 的 Provider、SSE 与 `ToolHost` 只读工具子集，通过 `Arc<Semaphore>`（默认并发 4）和挂载在父会话 `CancellationToken` 下的子 Token 实现自动级联取消。
   - 客户端 RPC 收敛为 4 个：`subagent.run`、`subagent.list`、`subagent.get`、`subagent.cancel`。
+
+<a id="s3-team-retirement"></a>
+
+**PR-3 切换与回退（均待验收）**。旧协调器[停机超时](../src/runtime/team_coordinator.rs#L119-L142)可能留下活动记录，待下次启动恢复；进程已停不等于队列已清。已有断言分别核对[恢复产生 `orphaned` 完成记录、任务变为无主 `blocked`](../tests/team_invoke.rs#L1839-L1855)，以及[会话已停止且预算耗尽或待复核时，定向消息已保存但未消费、模型调用为零](../tests/team_invoke.rs#L2869-L2924)；两者都不能代替切换验收。
+
+| 决策点 | 放行条件；不满足则 No-Go |
+| --- | --- |
+| 退役旧 Team | 停止接收新工作，按工作区核对未结任务（含待派发、仅认领）、在途派发与成员运行、未处理的定向消息和完成通知。逐项确认已结清，或已按操作者批准的处置保全且可追溯。通知已入队不等于已消费；结果或[工具效果未知](../src/storage/team.rs#L8366-L8395)时不重放。不擅自取消、迁移或把旧任务重发给 subagent。 |
+| 回滚并重新启用旧协调器 | 先停新路径并核对切换后由谁接手、哪些工作已执行或仍待处理，再决定是否启用旧版。旧版[先恢复再启动](../src/host.rs#L148-L151)，就绪后可[重新唤醒待派任务和消息](../src/core.rs#L1233-L1268)。若不能证明不会漏单、重复执行或重复投递，就保持停用；`git revert`、保留旧表或源码搜索无残留都不是放行证据。 |
 
 ### 2.2 `S-2`：KB 回归轻量双层笔记 + FTS5 + 人工审批写入（21 表 + 50 Trigger → 9 表、0 Trigger）
 
@@ -84,7 +93,7 @@
 | 前置 | `PR-0` | 能力计数断言已清理；兼容短名待决 | 先满足[短名退役门禁](#pr-0-compatibility)，再要求 `cargo test --workspace` 和脚本单测全绿 | 单独回退短名退役提交，保留已验收的烟测修复 |
 | `S-3` | `PR-1` | 无损抽离 `Plan/Tasknode` 出 `team.rs` → `src/plan.rs` + `src/storage/plan.rs` | `plan` / `tasknode` 全量测试通过，零行为变化 | `git revert` |
 | `S-3` | `PR-2` | 新增轻量 `subagent_runs`、`src/runtime/subagent.rs`、4 RPC 与 `subagent.mjs` | 并发上限(4)、父 stop 级联取消、只读工具边界、重启收口测试通过 | 关开关或 `git revert` |
-| `S-3` | `PR-3` | 删除重型 Team 后端/前端/19 测试文件，清理 `workspaces/host` Team 钩子 | `rg "board_locks\|TeamCoordinator" src/` 为 0；全仓 Rust + 前端单测全绿 | `git revert`（旧表暂未 drop） |
+| `S-3` | `PR-3` | 仅退役获准替代的 Team 后端、前端、专属测试及 `workspaces/host` 钩子 | 用隔离夹具演练[在途切换与回退](#s3-team-retirement)，核对未结与已处理事项不漏不重；验证新工作区及运行时不再通过旧入口接单或唤醒。检索区分可执行入口与[历史 DDL](../src/storage/open.rs#L231-L241)、只读识别及兼容校验，不要求表名零匹配；全仓 Rust + 前端单测全绿 | 暂留旧表；即使已回退代码，也须通过回退门禁才能启动旧版 |
 | `S-2` | `PR-4` | 删除 KB 两套合并状态机与模型整理（27 Rust + 11 JS + 40+ 测试） | 笔记/分类/标签/提案/FTS5 测试全绿 | `git revert` |
 | `S-2` | `PR-5` | 删除图谱/证据/配额 50 Trigger，放宽三要素约束，落盘旧证据折叠迁移 | 真实旧库迁移测试：笔记文本 0 丢失、FTS5 搜到原证据、Trigger 归零 | 自动留底 `kb-legacy-relations-backup.json` |
 | `S-2` | `PR-6` | 精简 `storage/kb.rs`、`src/kb.rs`、`kb.mjs` 与 `kb_export.rs`，退役 `kb_audits`/`kb_ops` | WebUI 创建/搜索/审批提案/导出端到端烟测全绿 | `git revert` |

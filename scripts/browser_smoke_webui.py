@@ -415,6 +415,27 @@ class Browser:
         self.report['stage'] = 'scheduled click ' + selector
         self.js("setTimeout(()=>{const e=document.querySelector(" + json.dumps(selector) + ");if(e)e.click();},60);")
 
+    def click_with_native_confirmation(self, selector: str, *, accept: bool, expected_text: str) -> int:
+        """Restore the captured browser confirm for this click only; return its RPC cursor."""
+        cursor = self.js("""
+          const o=window.smokeObservations;
+          if(typeof window.__smokeNativeConfirm!=='function'||!Array.isArray(o?.rpc))return null;
+          o.previousSmokeConfirm=window.confirm;
+          window.confirm=window.__smokeNativeConfirm;
+          return o.rpc.length;
+        """)
+        base.require(type(cursor) is int and cursor >= 0, 'native confirmation unavailable')
+        try:
+            self.click(selector)
+            self.take_alert(accept=accept, expected_text=expected_text)
+        finally:
+            self.js("""
+              const o=window.smokeObservations;
+              window.confirm=o.previousSmokeConfirm;
+              delete o.previousSmokeConfirm;
+            """)
+        return cursor
+
     def take_alert(self, accept=False, timeout=10, *, expected_text=None):
         from marionette_driver.errors import NoAlertPresentException
         deadline = time.monotonic() + timeout

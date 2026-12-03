@@ -14,26 +14,7 @@ _EXPORT_WARNING = ('导出当前 workspace 知识库的敏感原文归档？归�
 
 
 def _confirm_export(ui: Any, *, accept: bool) -> int:
-    # Other smoke actions may have left a stub. Use the reference captured at page load
-    # for just this action, then restore whatever the surrounding journey was using.
-    cursor = ui.js("""
-      const o=window.smokeObservations;
-      if(typeof window.__smokeNativeConfirm!=='function')return null;
-      o.previousKbExportConfirm=window.confirm;
-      window.confirm=window.__smokeNativeConfirm;
-      return o.rpc.length;
-    """)
-    base.require(type(cursor) is int and cursor >= 0, 'KB export native confirmation unavailable')
-    try:
-        ui.click('#settings-kb-export-start')
-        ui.take_alert(accept=accept, expected_text=_EXPORT_WARNING)
-    finally:
-        ui.js("""
-          const o=window.smokeObservations;
-          window.confirm=o.previousKbExportConfirm;
-          delete o.previousKbExportConfirm;
-        """)
-    return cursor
+    return ui.click_with_native_confirmation('#settings-kb-export-start', accept=accept, expected_text=_EXPORT_WARNING)
 
 
 def _export_calls(ui: Any, cursor: int) -> list[dict[str, Any]]:

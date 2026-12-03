@@ -13,7 +13,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import browser_smoke  # noqa: E402
-from browser_smoke_kb_archive import exercise_kb_archive  # noqa: E402
 
 
 def schema(name: str) -> dict:
@@ -381,7 +380,8 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         self.assertNotIn("settings-kb-merge-preview').disabled===true", source)
         for needle in [
             "if 'kb.scope.archive' not in caps_now:",
-            "window.__smokeKbArchiveText",
+            "expected_text=_ARCHIVE_WARNING",
+            "expected_text=_RESTORE_WARNING",
             "settings-kb-archive-banner",
             "settings-kb-archive-actions",
             "settings-kb-restore",
@@ -391,12 +391,11 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "scope.restore",
             "summary and readonly banner applied after reread",
             "write_disabled_archive",
-            "window.confirm=window.__smokeKbArchiveConfirm",
-            "window.__smokeKbArchiveText=''",
             "archived merge preview/list/get/open are readable",
             "archived merge reads add no plan/apply/cancel RPC",
         ]:
             self.assertIn(needle, source)
+        self.assertNotIn("window.confirm", source)
         self.assertIn("archive controls hidden and zero RPC checked", source)
         self.assertIn("kb.audit.list not advertised so audit row check skipped", source)
 
@@ -469,18 +468,6 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         self.assertNotIn("ui.click('#settings-team-invoke'", manual)
         self.assertNotIn("team.completion.wake", manual)
         self.assertNotIn("time.sleep", manual)
-
-    def test_kb_archive_restores_confirm_even_when_the_click_fails(self) -> None:
-        ui = Mock()
-        ui.js.return_value = 0
-        ui.click.side_effect = RuntimeError("archive click failed")
-        with self.assertRaisesRegex(RuntimeError, "archive click failed"):
-            exercise_kb_archive(ui, ROOT, ['kb.scope.archive'], 'unused-job', {})
-        ui.click.assert_called_once_with('#settings-kb-archive')
-        scripts = [args[0] for args, _ in ui.js.call_args_list]
-        self.assertTrue(any('window.__smokeKbArchiveConfirm=window.confirm' in js for js in scripts[:-1]))
-        self.assertIn('window.confirm=window.__smokeKbArchiveConfirm', scripts[-1])
-        self.assertIn("window.__smokeKbArchiveConfirm=null;window.__smokeKbArchiveText=''", scripts[-1])
 
     def test_message_wake_browser_contract_is_present_and_not_overclaimed(self) -> None:
         source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")

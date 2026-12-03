@@ -23,33 +23,44 @@ class KbExportConfirmationTests(unittest.TestCase):
         alert.dismiss.assert_called_once_with()
         alert.accept.assert_not_called()
 
-    def test_action_uses_workspace_warning_and_scoped_capture(self):
+    @staticmethod
+    def browser_with_calls():
+        calls = Mock()
+        browser = Browser(Mock(), {})
+        browser.js, browser.click, browser.take_alert = calls.js, calls.click, calls.take_alert
+        return browser, calls
+
+    def test_export_uses_workspace_warning_and_scoped_capture(self):
         for accept in (False, True):
             with self.subTest(accept=accept):
-                ui = Mock()
-                ui.js.side_effect = [7, None]
-                self.assertEqual(export._confirm_export(ui, accept=accept), 7)
-                self.assertEqual(ui.mock_calls, [
+                browser, calls = self.browser_with_calls()
+                calls.js.side_effect = [7, None]
+                self.assertEqual(export._confirm_export(browser, accept=accept), 7)
+                self.assertEqual(calls.mock_calls, [
                     call.js(ANY), call.click('#settings-kb-export-start'),
                     call.take_alert(accept=accept, expected_text=export._EXPORT_WARNING), call.js(ANY),
                 ])
 
-    def test_missing_native_prompt_does_not_pass_and_still_restores_confirm(self):
-        ui = Mock()
-        ui.js.side_effect = [0, None]
-        ui.take_alert.side_effect = RuntimeError('expected native alert did not appear')
-        with self.assertRaisesRegex(RuntimeError, 'native alert did not appear'):
-            export._confirm_export(ui, accept=False)
-        self.assertEqual(ui.mock_calls[-1], call.js(ANY))
-        self.assertEqual(ui.js.call_count, 2)
+    def test_failed_click_or_missing_prompt_restores_surrounding_confirm(self):
+        for method in ('click', 'take_alert'):
+            with self.subTest(method=method):
+                browser, calls = self.browser_with_calls()
+                calls.js.side_effect = [0, None]
+                getattr(calls, method).side_effect = RuntimeError(method + ' failed')
+                with self.assertRaisesRegex(RuntimeError, method + ' failed'):
+                    browser.click_with_native_confirmation('#settings-kb-archive', accept=True,
+                                                           expected_text='synthetic warning')
+                self.assertEqual(calls.mock_calls[-1], call.js(ANY))
+                self.assertIn('window.confirm=o.previousSmokeConfirm', calls.js.call_args.args[0])
+                self.assertEqual(calls.js.call_count, 2)
 
     def test_no_native_reference_stops_before_any_click(self):
-        ui = Mock()
-        ui.js.return_value = None
+        browser, calls = self.browser_with_calls()
+        calls.js.return_value = None
         with self.assertRaisesRegex(base.Failure, 'native confirmation unavailable'):
-            export._confirm_export(ui, accept=True)
-        ui.click.assert_not_called()
-        ui.take_alert.assert_not_called()
+            export._confirm_export(browser, accept=True)
+        calls.click.assert_not_called()
+        calls.take_alert.assert_not_called()
 
 
 class KbExportReceiptTests(unittest.TestCase):

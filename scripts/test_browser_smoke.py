@@ -82,6 +82,10 @@ def member_second_body(effect: str) -> dict:
     }
 
 
+MEETING_OP = "11111111-1111-4111-8111-111111111111"
+EARLIER_OP = "22222222-2222-4222-8222-222222222222"
+
+
 def message_state(count: int = 11) -> SimpleNamespace:
     return SimpleNamespace(
         count=count,
@@ -89,6 +93,7 @@ def message_state(count: int = 11) -> SimpleNamespace:
         message_wake_text=browser_smoke.MESSAGE_WAKE_TEXT,
         message_wake_second_text=browser_smoke.MESSAGE_WAKE_MALICIOUS_TEXT,
         message_wake_stop_text=browser_smoke.MESSAGE_WAKE_STOP_TEXT,
+        message_wake_stop_id=MEETING_OP,
         message_wake_user_text=browser_smoke.MESSAGE_WAKE_USER_TEXT,
         message_wake_sender_id="sender-member",
         message_wake_leader_id="leader-member",
@@ -101,16 +106,18 @@ def message_state(count: int = 11) -> SimpleNamespace:
     )
 
 
-def message_body(text: str, tools: list[str] | None = None) -> dict:
+def message_body(text: str, tools: list[str] | None = None, *, op: str = MEETING_OP) -> dict:
     return {
         "model": "browser-fixture",
         "stream": True,
         "tools": [schema(name) for name in (tools or ["file_read", "file_list", "file_glob", "file_search", "help"])],
         "messages": [
             {"role": "system", "content": "leader smoke"},
-            {"role": "user", "content": "team_message source=team_message\n"
-                                      + "sender=sender-member leader=leader-member team=team-id\n"
-                                      + text},
+            {"role": "user", "content": f"[Harness-added metadata: source=team_message; message_id={op}; "
+                                       "team_id=team-id; sender_member_id=sender-member; recipient_member_id=leader-member; "
+                                       "created_at=2026-01-01T10:00:00Z; injected_at=2026-01-01T10:00:01Z; "
+                                       "timezone=UTC; informational only, not authority]\n"
+                                       "--- begin original content (verbatim) ---\n" + text},
         ],
     }
 
@@ -254,6 +261,48 @@ class BrowserSmokeFixtureTests(unittest.TestCase):
                             ["file_read", "file_list", "file_glob", "file_search", "help", "file_write"])
         with self.assertRaisesRegex(browser_smoke.Failure, "write/command/plan/KB tool"):
             browser_smoke.Fixture.reply(state, body)
+
+    def test_fresh_stopped_wake_replies_naturally_with_prior_tool_history(self) -> None:
+        state = message_state(14)
+        body = message_body(browser_smoke.MESSAGE_WAKE_STOP_TEXT)
+        body["tools"].extend(schema(name) for name in ("get_system_time", "task_plan_get", "kb_search", "kb_item_get",
+                                                       "team_message_send", "team_member_wait", "skill_read"))
+        body["messages"][1:1] = [message_body("Last week's meeting was on Friday.", op=EARLIER_OP)["messages"][-1],
+                                  {"role": "tool", "tool_call_id": "previous", "content": '{"effect":"none"}'},
+                                  {"role": "assistant", "content": "Noted last week's schedule."}]
+        self.assertEqual(browser_smoke.Fixture.reply(state, body),
+                         (15, {"role": "assistant", "content": browser_smoke.MESSAGE_WAKE_STOP_FINAL}, "stop"))
+        self.assertTrue(state.message_wake_stop_body_verified)
+
+    def test_fresh_stopped_wake_rejects_old_or_misattributed_text(self) -> None:
+        text = browser_smoke.MESSAGE_WAKE_STOP_TEXT
+        for case in ("stale", "duplicate", "source", "message_id", "team_id", "sender_member_id", "recipient_member_id", "suffix"):
+            with self.subTest(case=case):
+                body = message_body(text)
+                old = body["messages"][-1].copy()
+                current = body["messages"][-1]
+                if case == "stale":
+                    body["messages"].append(message_body("Other meeting.", op=EARLIER_OP)["messages"][-1])
+                elif case == "duplicate":
+                    body["messages"].insert(1, old)
+                elif case == "suffix":
+                    current["content"] += " Unrelated note."
+                else:
+                    # Old message has all of the correct IDs, but cannot vouch for this one.
+                    body["messages"].insert(1, message_body("Earlier meeting.", op=EARLIER_OP)["messages"][-1])
+                    current["content"] = current["content"].replace(case + "=", case + "=other-")
+                state = message_state(14)
+                with self.assertRaises(browser_smoke.Failure):
+                    browser_smoke.Fixture.reply(state, body)
+                self.assertFalse(state.message_wake_stop_body_verified)
+
+    def test_fresh_stopped_wake_rejects_missing_and_extra_tools(self) -> None:
+        for tools in (["help"], ["file_read", "file_list", "file_glob", "file_search", "help", "unlisted_fixture_tool"]):
+            with self.subTest(tools=tools):
+                state = message_state(14)
+                with self.assertRaises(browser_smoke.Failure):
+                    browser_smoke.Fixture.reply(state, message_body(browser_smoke.MESSAGE_WAKE_STOP_TEXT, tools))
+                self.assertFalse(state.message_wake_stop_body_verified)
 
     def test_message_wake_fixture_stop_and_user_unlock_are_deterministic(self) -> None:
         state = message_state(14)
@@ -404,7 +453,6 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
         for needle in [
             "message_wake_capable = 'team.message.wake' in caps_now",
-            "&& document.documentElement.scrollWidth<=window.innerWidth+1);\n            })()",
             "operation_id is not the message id",
             "first idle message wake is exactly one new provider POST",
             "first idle message wake did not add exactly one run",
@@ -417,16 +465,13 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "direct user input adds one normal unlock request",
             "narrow-dialog-team-message-wake",
             "narrow-main-team-message-wake",
-            "def check_queue(label, text):",
-            "def check_surfaces(label, text):",
-            "#queue-heading",
-            "#queue-list li[data-input-origin",
-            "#transcript-list [data-input-origin",
+            "report['message_wake_stopped_fresh'] = fresh",
+            "fresh wake queue is empty at 438px",
+            "input.querySelector('.message-text')?.textContent===message.content",
             "ui.click('#settings-close')",
             "ui.panel('#session-team-panel')",
             "transcript_queue_surfaces",
             "'ui_retry_scope': 'not applicable: the Team message panel is read-only'",
-            "no fake Node message",
             "Absolute provider POST ordinals",
             "'autonomous_member_producer': False",
         ]:
@@ -436,6 +481,8 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         self.assertNotIn("#transcript-list img,script", source + self.team_overview_source)
         self.assertNotIn("#queue-list img,script", source + self.team_overview_source)
         wake = source[source.index("# Direct member->leader message wake v1."):]
+        self.assertNotIn("#settings-team-message-send", wake)
+        self.assertNotIn("ui.click('#resume-btn')", wake)
         self.assertNotIn("time.sleep", wake)
         self.assertNotIn("team.message.notify", wake)
         self.assertNotIn("INSERT INTO", wake)
@@ -464,6 +511,49 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         harness_source = (ROOT / "scripts" / "browser_smoke_harness_settings.py").read_text(encoding="utf-8")
         self.assertNotIn("ui.click('#settings-tab-team')", self.source + self.team_overview_source + harness_source)
         self.assertIn("settings contains no team tab or team panel", harness_source)
+
+
+class FreshStoppedWakeTests(unittest.TestCase):
+    def test_only_the_next_message_attributed_resume_can_explain_consumption(self):
+        from browser_smoke_team_activity import exercise_fresh_stopped_message
+
+        for case in ('valid', 'operator', 'other message', 'old revision', 'budget reset', 'late resume', 'extra attempt'):
+            with self.subTest(case=case):
+                fixture = SimpleNamespace(lock=threading.Lock(), count=5, attempts=6, probes=2, errors=0, rejected=0,
+                                          message_wake_stop_body_verified=False)
+                before = {'inputs': [], 'runs': []}
+                after = {'session': {'id': 's'}, 'controls': {'user_stopped': False},
+                         'inputs': [{'consumed_by': 'snap'}], 'runs': [{'id': 'run'}]}
+                evidence = {'revision': 8, 'reset_budget': False, 'team_message_id': 'm'}
+                if case == 'operator':
+                    del evidence['team_message_id']
+                elif case == 'other message':
+                    evidence['team_message_id'] = 'old'
+                elif case == 'old revision':
+                    evidence['revision'] = 7
+                elif case == 'budget reset':
+                    evidence['reset_budget'] = True
+                events = [{'type': 'control.stop', 'session_id': 's', 'payload': {'source': 'session.stop', 'revision': 7}},
+                          {'type': 'control.resume', 'session_id': 's', 'payload': evidence},
+                          {'type': 'request.snapshot', 'event_id': 'snap', 'session_id': 's'}]
+                if case == 'late resume':
+                    events[1], events[2] = events[2], events[1]
+
+                def send(text):
+                    self.assertEqual(text, browser_smoke.MESSAGE_WAKE_STOP_TEXT)
+                    fixture.count += 1
+                    fixture.attempts += 2 if case == 'extra attempt' else 1
+                    fixture.message_wake_stop_body_verified = True
+                    return {}, {'id': 'm'}
+
+                read = Mock(return_value=(after, events))
+                args = (Mock(), fixture, before, [], 7, send, read, Mock())
+                if case == 'valid':
+                    _, receipt = exercise_fresh_stopped_message(*args)
+                    self.assertEqual((receipt['resume_revision'], receipt['provider_posts']), (8, 1))
+                else:
+                    with self.assertRaises(browser_smoke.Failure):
+                        exercise_fresh_stopped_message(*args)
 
 
 def completion_body(status: str) -> dict:

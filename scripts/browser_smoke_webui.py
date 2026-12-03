@@ -82,7 +82,7 @@ from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
 from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
 from browser_smoke_session_model import exercise_session_model
-from browser_smoke_team_activity import (exercise_idle_team_stop, exercise_member_tools, exercise_narrow_team_activity,
+from browser_smoke_team_activity import (exercise_fresh_stopped_message, exercise_idle_team_stop, exercise_member_tools, exercise_narrow_team_activity,
                                          replay_consumed_team_message)
 from browser_smoke_team_auto_dispatch import (
     check_narrow_team_terminal_cards, exercise_auto_failure_readback, exercise_auto_success_readback,
@@ -97,7 +97,7 @@ from browser_smoke_team_queue import (
     exercise_narrow_team_queue,
 )
 from browser_smoke_usage import capture_history_body, exercise_history_usage, exercise_session_replay
-from browser_smoke_viewport import narrow_viewport
+from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 # Required operator capabilities for this fixture; unrelated additions are allowed.
 FULL_WIRING_REQUIRED_CAPABILITIES = (
@@ -3846,60 +3846,6 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         def open_input_queue():
             ui.panel('#activity-details')
 
-        def check_queue(label, text):
-            # Activity-page input queue: team_message origin, bounded text,
-            # and no injected elements. This is the real Core-backed input list.
-            ui.close_inspector()
-            reconcile_message_wake_session()
-            open_input_queue()
-            prefix = text[:220]
-            base.wait_for(label + ' queue item', lambda: ui.js(
-                "const prefix=" + json.dumps(prefix) + ";"
-                "return [...document.querySelectorAll('#queue-list li[data-input-origin=\"team_message\"]')]"
-                ".some(li=>li.textContent.includes(prefix));"))
-            ui.check(label + ' input queue source/text is safe', """(() => {
-              const prefix=""" + json.dumps(prefix) + """;
-              const rows=[...document.querySelectorAll('#queue-list li[data-input-origin="team_message"]')];
-              const row=rows.find(li=>li.textContent.includes(prefix));
-              return !!row
-                && row.querySelector('.queue-summary')?.textContent.includes(prefix)
-                && row.querySelector('.badge')?.textContent.includes('团队消息')
-                && row.querySelector('.queue-meta')?.textContent.includes('团队消息来源')
-                && !row.querySelector('img,script,iframe,object,embed')
-                && typeof window.__smokeMessageWakeXss==='undefined';
-            })()""")
-
-        def check_surfaces(label, text):
-            # Real transcript + real workspace input queue, both refreshed through
-            # the sidebar selection click; no fake Node message or team-list-only
-            # proxy is used for this P2/P1 evidence.
-            ui.close_inspector()
-            reconcile_message_wake_session()
-            open_input_queue()
-            prefix = text[:220]
-            base.wait_for(label + ' transcript and queue', lambda: ui.js(
-                "const prefix=" + json.dumps(prefix) + "; const full=" + json.dumps(text) + ";"
-                "const transcript=[...document.querySelectorAll('#transcript-list "
-                "[data-input-origin=\"team_message\"]')].some(x=>x.textContent.includes(full));"
-                "const queue=[...document.querySelectorAll('#queue-list li[data-input-origin=\"team_message\"]')]"
-                ".some(x=>x.textContent.includes(prefix));"
-                "return transcript && queue;"))
-            ui.check(label + ' transcript/queue source/original/XSS is text', """(() => {
-              const full=""" + json.dumps(text) + """;
-              const prefix=""" + json.dumps(prefix) + """;
-              const articles=[...document.querySelectorAll('#transcript-list [data-input-origin="team_message"]')];
-              const article=articles.find(x=>x.textContent.includes(full));
-              const rows=[...document.querySelectorAll('#queue-list li[data-input-origin="team_message"]')];
-              const queue=rows.find(x=>x.textContent.includes(prefix));
-              return !!article && !!queue
-                && article.querySelector('.badge.source')?.textContent.includes('团队消息')
-                && article.querySelector('.message-text')?.textContent.includes(full)
-                && queue.querySelector('.queue-summary')?.textContent.includes(prefix)
-                && queue.querySelector('.queue-meta')?.textContent.includes('团队消息来源')
-                && !article.querySelector('img,script,iframe,object,embed')
-                && !queue.querySelector('img,script,iframe,object,embed')
-                && typeof window.__smokeMessageWakeXss==='undefined';
-            })()""")
 
         wake_state_before = raw_rpc('session.state', {'session_id': wake_session_id},
                                     'smoke-message-wake-state-before')
@@ -3927,6 +3873,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         def send_wake_message(text):
             params = {**wake_scope, 'sender_member_id': wake_member_id, 'recipient_member_id': wake_leader_id,
                       'content': text, 'operation_id': str(uuid4())}
+            if text == base.MESSAGE_WAKE_STOP_TEXT:
+                fixture.message_wake_stop_id = params['operation_id']
             receipt = wake_api.rpc('team.message.send', params)
             base.require(receipt['id'] == params['operation_id'], 'message wake operation_id is not the message id')
             expected = {'id': receipt['id'], 'team_id': wake_team_id, 'member_id': wake_leader_id,
@@ -4126,102 +4074,25 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                              'replay attempted a model request or probe')
             report['message_wake_stopped_replay'] = {**replay, 'new_model_attempts': 0, 'new_probes': 0}
 
-            ui.report['stage'] = 'message wake deep: legacy stopped send'
-            ui.panel('#session-team-panel')
-            base.wait_for('message wake deep stopped team panel', lambda: ui.js(
-                "return document.querySelector('#session-team-panel').hidden===false;"))
-            ui.js("document.querySelector('#settings-team-messages-details').open=true;return true;")
-            ui.select('#settings-team-message-sender', wake_member_id)
-            ui.select('#settings-team-message-recipient', wake_leader_id)
-            ui.type('#settings-team-message-content', base.MESSAGE_WAKE_STOP_TEXT)
-            ui.click('#settings-team-message-send')
-            base.wait_for('stopped message wake persisted', lambda: ui.js(
-                "return !!window.smokeObservations.rpc.find(x=>x.method==='team.message.send'&&x.result"
-                "&&x.params.content===" + json.dumps(base.MESSAGE_WAKE_STOP_TEXT) + ");"))
-            ui.check('stopped message wake renders literal XSS text without execution', """(() => {
-              const box=document.querySelector('#settings-team-messages');
-              const text=box.textContent;
-              return text.includes(""" + json.dumps(base.MESSAGE_WAKE_STOP_TEXT) + """)
-                && !box.querySelector('img,script,a[href^="javascript:"]')
-                && typeof window.__smokeMessageWakeXss==='undefined';
-            })()""")
-            ui.driver.set_window_rect(width=438, height=900)
-            base.wait_for('message wake settings at 438px', lambda: ui.js(
-                "return window.innerWidth<=500;"))
-            ui.report['message_wake_438_debug'] = ui.js("""return {
-              inner:window.innerWidth,
-              run:document.querySelector('#run-active').textContent.trim(),
-              chips:document.querySelector('#control-chips').textContent,
-              listScroll:document.querySelector('#settings-team-messages').scrollWidth,
-              listClient:document.querySelector('#settings-team-messages').clientWidth,
-              documentScroll:document.documentElement.scrollWidth,
-              panelScroll:document.querySelector('#session-team-panel').scrollWidth,
-              panelClient:document.querySelector('#session-team-panel').clientWidth
-            };""")
-            ui.check('message wake controls stay within 438px and do not auto-resume', """(() => {
-              return (window.innerWidth<=500
-                // Stopped direct submissions may still queue durably; do not
-                // require composer disablement. No owner may auto-resume.
-                && document.querySelector('#run-active').textContent.trim()==='—'
-                && document.querySelector('#control-chips').textContent.includes('用户停止：是')
-                && document.querySelector('#settings-team-messages').scrollWidth
-                   <= document.querySelector('#settings-team-messages').clientWidth+1
-                && document.documentElement.scrollWidth<=window.innerWidth+1);
-            })()""")
-            ui.snapshot(output, 'narrow-dialog-team-message-wake', 438, 900, verify=False)
-            ui.report['message_wake_438_after_snapshot'] = ui.js("""return {
-              inner:window.innerWidth,
-              panel:!!document.querySelector('#session-team-panel'),
-              panelScroll:document.querySelector('#session-team-panel')?.scrollWidth,
-              panelClient:document.querySelector('#session-team-panel')?.clientWidth,
-              documentScroll:document.documentElement.scrollWidth,
-              injected:!!document.querySelector('#settings-team-messages img,#settings-team-messages script'),
-              xss:typeof window.__smokeMessageWakeXss
-            };""")
-            ui.check('438 message wake XSS/long text has no horizontal overflow', """(() => {
-              const panel=document.querySelector('#session-team-panel');
-              return window.innerWidth<=500 && !!panel
-                && panel.scrollWidth<=panel.clientWidth+1
-                && document.documentElement.scrollWidth<=window.innerWidth+1
-                && !document.querySelector('#settings-team-messages img,#settings-team-messages script')
-                && typeof window.__smokeMessageWakeXss==='undefined';
-            })()""")
-            ui.driver.set_window_rect(width=1440, height=1000)
-            base.wait_for('message wake deep settings restored to desktop', lambda: ui.js(
-                "return window.innerWidth>1000;"))
-            check_queue('stopped message wake pending', base.MESSAGE_WAKE_STOP_TEXT)
-            count(14, 'stopped message wake creates no provider request')
-            ui.driver.set_window_rect(width=438, height=900)
-            base.wait_for('message wake transcript/queue at 438px', lambda: ui.js(
-                "return window.innerWidth<=500;"))
-            ui.panel('#activity-details')
-            ui.check('438 transcript/queue are reachable and do not overflow', """(() => {
-              const rows=[...document.querySelectorAll('#queue-list li[data-input-origin="team_message"]')];
-              const scroll=document.querySelector('#conversation-scroll');
-              return window.innerWidth<=500
-                && document.querySelector('#queue-heading').getClientRects().length>0
-                && rows.some(row=>row.getClientRects().length>0)
-                && !!document.querySelector('#transcript-list [data-input-origin="team_message"]')
-                && scroll.scrollWidth<=scroll.clientWidth+1
-                && document.documentElement.scrollWidth<=window.innerWidth+1
-                && !document.querySelector('#transcript-list :is(img,script,iframe,object,embed)')
-                && !document.querySelector('#queue-list :is(img,script,iframe,object,embed)')
-                && typeof window.__smokeMessageWakeXss==='undefined';
-            })()""")
-            ui.snapshot(output, 'narrow-main-team-message-wake', 438, 900, verify=False)
-            ui.driver.set_window_rect(width=1440, height=1000)
-            base.wait_for('message wake transcript/queue restored to desktop', lambda: ui.js(
-                "return window.innerWidth>1000;"))
-            ui.click('#resume-btn')
-            base.wait_for('message wake deep resume request', lambda: fixture.count >= 13)
-            base.wait_for('stopped message wake resumed read-only final', lambda: ui.js(
-                "return document.querySelector('#transcript-list').textContent.includes("
-                + json.dumps(base.MESSAGE_WAKE_STOP_FINAL) + ");"))
-            count(15, 'explicit resume adds exactly one read-only team request')
-            with fixture.lock:
-                base.require(fixture.message_wake_stop_body_verified,
-                             'stopped message wake resume evidence differs')
-            check_surfaces('resumed stopped message wake', base.MESSAGE_WAKE_STOP_TEXT)
+            ui.report['stage'] = 'message wake deep: new directed message after Stop'
+            fresh_message, fresh = exercise_fresh_stopped_message(
+                ui, fixture, second_state, [wake_message, second_message], replay['stop_revision'],
+                send_wake_message, read_completed_wake, check_completed_wake_surfaces)
+            report['message_wake_stopped_fresh'] = fresh
+
+            # Keep the two responsive views, but show the consumed message, not a fictitious pending input.
+            with narrow_viewport(ui, 438):
+                text_matches = 'target.textContent===' + json.dumps(fresh_message['content'])
+                capture_viewport_target(ui, output, 'narrow-dialog-team-message-wake', 'fresh message on narrow Team panel',
+                                        '#settings-team-messages > .settings-team-message:first-child > p:not(.hint)',
+                                        '#settings-team-messages', text_matches, pane_selector='#inspector')
+                open_input_queue()
+                ui.check('fresh wake queue is empty at 438px', "innerWidth===438 && document.querySelector('#queue-empty').checkVisibility()"
+                         " && !document.querySelector('#queue-list').children.length")
+                ui.close_inspector()
+                article = '[data-input-origin="team_message"][data-event-id=' + json.dumps(fresh_message['id']) + ']'
+                capture_viewport_target(ui, output, 'narrow-main-team-message-wake', 'fresh message in narrow transcript',
+                                        article + ' .message-text', article, text_matches, pane_selector='#conversation-scroll')
             ui.report['stage'] = 'message wake deep: direct user unlocks normal registry'
             ui.type('#composer-input', base.MESSAGE_WAKE_USER_TEXT)
             ui.click('#send-btn')
@@ -4242,11 +4113,11 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             base.wait_for('message wake final desktop layout', lambda: ui.js(
                 "return window.innerWidth>1000;"))
             wake_details = {
-                'stopped_send_provider_posts': 0,
-                'resume_provider_posts': 1,
+                'stopped_send_provider_posts': fresh['provider_posts'],
+                'resume_provider_posts': 0,  # No operator resume.
                 'direct_user_unlock_provider_posts': 1,
                 'operation_resend_idempotent': True,
-                'xss_literal': True,
+                'xss_literal': False,  # Ordinary text only; this journey is not an XSS test.
                 'narrow_438': True,
                 'narrow_main_438': True,
             }

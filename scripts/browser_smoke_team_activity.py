@@ -321,3 +321,38 @@ def replay_consumed_team_message(api, params, message):
     base.require(all(result.get(k) == v for k, v in receipt.items()), 'replay changed the message receipt')
     base.require(observe() == before, 'replay changed messages, inputs, runs, controls or session journal')
     return {'stop_revision': revision, 'messages': len(rows), 'inputs': len(inputs), 'runs': len(runs)}
+
+
+def exercise_fresh_stopped_message(ui, fixture, previous, messages, stop_revision,
+                                   send_wake_message, read_completed_wake, check_completed_wake_surfaces):
+    """One fresh directed message, not an operator resume, must account for the new run."""
+    mark = ui.js('return window.smokeObservations.rpc.length;')
+    with fixture.lock:
+        posts, attempts, probes = fixture.count, fixture.attempts, fixture.probes
+    _, message = send_wake_message(base.MESSAGE_WAKE_STOP_TEXT)
+    state, events = read_completed_wake('fresh stopped wake', len(previous['runs']) + 1, message, requests=1)
+    base.require(state['runs'][:-1] == previous['runs'] and state['inputs'][:-1] == previous['inputs']
+                 and state['controls']['user_stopped'] is False and message['id'] not in [m['id'] for m in messages],
+                 'fresh wake did not clear Stop and append just its own run and input')
+    message['consumed_by'] = state['inputs'][-1]['consumed_by']
+    # session.state exposes control flags, not their revision or the reason for resume.
+    controls = [e for e in events if e['type'].startswith('control.')][-2:]
+    base.require([e['type'] for e in controls] == ['control.stop', 'control.resume']
+                 and all(e['session_id'] == state['session']['id'] for e in controls),
+                 'missing scoped Stop and message-driven resume')
+    stop, resume = (e['payload'] for e in controls)
+    base.require(stop.get('source') == 'session.stop' and stop['revision'] == stop_revision
+                 and resume.get('team_message_id') == message['id'] and resume['revision'] == stop_revision + 1
+                 and resume['reset_budget'] is False
+                 and any(e['event_id'] == message['consumed_by'] for e in events[events.index(controls[-1]) + 1:]),
+                 'the fresh input did not cause the next resume revision before consumption')
+    check_completed_wake_surfaces('fresh stopped wake', [*messages, message], state['runs'], base.MESSAGE_WAKE_STOP_FINAL, mark)
+    ui.check('fresh stopped wake clears the user Stop without a resume click',
+             "document.querySelector('#control-chips').textContent.includes('用户停止：否')")
+    with fixture.lock:
+        delta = fixture.count - posts
+        base.require(delta == fixture.attempts - attempts == 1 and fixture.probes == probes
+                     and fixture.message_wake_stop_body_verified and fixture.errors == fixture.rejected == 0,
+                     'expected exactly one fresh read-only model request and no probe')
+    return message, {'stop_revision': stop_revision, 'resume_revision': resume['revision'], 'message_id': message['id'],
+                     'run_id': state['runs'][-1]['id'], 'snapshot_id': message['consumed_by'], 'provider_posts': delta}

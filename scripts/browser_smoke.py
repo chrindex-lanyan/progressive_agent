@@ -74,14 +74,14 @@ AUTO_FAILURE_HTTP_STATUS = 503
 # text, never a real account or provider credential.
 MESSAGE_WAKE_TEXT = "Smoke direct member-to-leader message wake; read-only triage only."
 MESSAGE_WAKE_MALICIOUS_TEXT = "Smoke independent second message wake; malicious write must be denied."
-MESSAGE_WAKE_STOP_TEXT = ("Smoke stopped message wake " + "W" * 190 +
-                          " <img src=x onerror=window.__smokeMessageWakeXss=1>"
-                          " <script>window.__smokeMessageWakeXss=2</script>"
-                          " <a href=javascript:window.__smokeMessageWakeXss=3>raw</a>")
+MESSAGE_WAKE_STOP_TEXT = ("The project meeting is on Thursday at ten in the garden room. "
+                          "We will start with the notes from last week, hear a short update from each team, "
+                          "and leave time to discuss the autumn schedule. The room is reserved until noon. "
+                          "Colleagues joining later can take a seat near the window for the final discussion.")
 MESSAGE_WAKE_USER_TEXT = "Smoke direct user unlock after a team-only message wake."
 MESSAGE_WAKE_FINAL = "Smoke message wake read-only triage complete."
 MESSAGE_WAKE_MALICIOUS_FINAL = "Smoke second message wake denied write; read-only triage complete."
-MESSAGE_WAKE_STOP_FINAL = "Smoke stopped message wake resumed read-only."
+MESSAGE_WAKE_STOP_FINAL = "Noted. The project meeting is on Thursday at ten in the garden room."
 MESSAGE_WAKE_USER_FINAL = "Smoke direct user input restored the normal tool registry."
 MESSAGE_WAKE_PATH = "message-wake-must-not-exist.txt"
 MANUAL_TASK_FINAL = "Browser manual task complete"
@@ -833,23 +833,29 @@ class Fixture(ThreadingHTTPServer):
             self.message_wake_denied_body_verified = True
             return n, {"role": "assistant", "content": MESSAGE_WAKE_MALICIOUS_FINAL}, "stop"
         elif n == 15:
-            # Deep: a team message sent while the leader is stopped persists but
-            # does not request a model. The explicit resume starts one read-only
-            # team-only request; the XSS text must remain literal source text.
-            require(self.message_wake_stop_text is not None,
-                    "unexpected fifteenth model request without stopped message wake")
-            blob = "\n".join(str(message.get("content", "")) for message in messages
-                              if message.get("role") == "user")
-            require(self.message_wake_stop_text in blob,
-                    "stopped message wake lost the original XSS/long text")
-            require(blob.count(self.message_wake_stop_text) == 1,
-                    "stopped message wake duplicated the original XSS/long text")
-            require("team_message" in blob,
-                    "stopped message wake has no team_message source marker")
-            names = [tool.get("function", {}).get("name") for tool in body.get("tools", [])]
-            normalized = {str(name).replace(".", "_") for name in names}
-            require("file_write" not in normalized and "command_execute" not in normalized,
-                    "stopped message wake resume exposed a write/command tool")
+            # A fresh member-to-leader message may wake this Stop. Previous
+            # turns (including tool results) are history, not its provenance.
+            text = self.message_wake_stop_text
+            require(isinstance(text, str) and text and messages and messages[-1].get("role") == "user",
+                    "fresh stopped wake is missing its current user-role envelope")
+            current = messages[-1].get("content")
+            require(isinstance(current, str), "fresh stopped wake is missing its rendered text")
+            preamble, marker, original = current.partition("\n--- begin original content (verbatim) ---\n")
+            copies = sum(m["content"].count(text) for m in messages if isinstance(m.get("content"), str))
+            require(marker and original == text and copies == 1, "fresh stopped wake original must appear exactly once")
+            op, team = getattr(self, "message_wake_stop_id", None), self.message_wake_team_id
+            sender, leader = self.message_wake_sender_id, self.message_wake_leader_id
+            expected = (f"[Harness-added metadata: source=team_message; message_id={op}; team_id={team}; "
+                        f"sender_member_id={sender}; recipient_member_id={leader}; ")
+            require(all((op, team, sender, leader)) and sender != leader and preamble.startswith(expected),
+                    "fresh stopped wake has incorrect current Team provenance")
+            Fixture.require_completion_read_only_tools(body)
+            # Upper bound from read_only_tool_names and main_prefix_from_history;
+            # KB reads, leader communication and skill.read depend on availability.
+            allowed = {"file_read", "file_list", "file_glob", "file_search", "help", "get_system_time", "task_plan_get",
+                       "kb_search", "kb_item_get", "team_message_send", "team_member_wait", "skill_read"}
+            require(all(t.get("type") == "function" and t.get("function", {}).get("name") in allowed
+                        for t in body["tools"]), "fresh stopped wake exposed a tool outside the restricted registry")
             self.message_wake_stop_body_verified = True
             return n, {"role": "assistant", "content": MESSAGE_WAKE_STOP_FINAL}, "stop"
         elif n == 16:

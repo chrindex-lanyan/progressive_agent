@@ -113,9 +113,9 @@ def capture_history_body(ui, output):
         ui.report['history_body_viewport'] = measured
 
 
-def exercise_session_replay(ui, session_id, n, workspace, fixture, *, expected_posts):
+def exercise_session_replay(ui, session_id, n, workspace, fixture, *, expected_posts, fixture_name: str = 'doc.txt'):
     ui.panel('#export-panel')
-    doc = workspace / 'doc.txt'
+    doc = workspace / fixture_name
     mtime = doc.stat().st_mtime_ns
     with fixture.lock:
         attempts, probes, rejected_probes = fixture.attempts, fixture.probes, fixture.probe_rejected
@@ -130,6 +130,8 @@ def exercise_session_replay(ui, session_id, n, workspace, fixture, *, expected_p
       const root=document.querySelector('#replay-result'), rows=root.querySelectorAll('.replay-item');
       const badges=[...root.querySelectorAll('.replay-summary .badge')].map(b=>b.textContent);
       if(rows.length!==n || !['可回放：是','已访问网络：否','已调用工具：否'].every(s=>badges.includes(s)))return false;
+      if(n===0 && ![...root.querySelectorAll('p.hint')].some(p=>p.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})
+        && p.textContent==='没有请求快照，未进行逐请求比对'))return false;
       const match=r.requests.every(({snapshot_event_id:id,rebuilt_sha256:sha},i)=>{
         const row=rows[i];
         return typeof id==='string' && id.length>0 && /^[0-9a-f]{64}$/.test(sha)

@@ -565,12 +565,9 @@ class BrowserInputDocumentPreviewFixtureTests(unittest.TestCase):
 
 class BrowserQuestionsFixtureTests(unittest.TestCase):
     def test_questions_firefox_path_is_opt_in_and_covers_real_boundaries(self) -> None:
-        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        journey = (ROOT / "scripts" / "browser_smoke_questions.py").read_text(encoding="utf-8")
         fixture = (ROOT / "scripts" / "browser_smoke.py").read_text(encoding="utf-8")
         for needle in (
-            "PA_SMOKE_QUESTIONS",
-            "def questions_fixture_enabled",
-            "elif questions_fixture_enabled():",
             "def exercise_questions",
             "b.click();b.click()",
             "if(!card)return false;",
@@ -584,7 +581,7 @@ class BrowserQuestionsFixtureTests(unittest.TestCase):
             "narrow_actual_px",
             "follow_bottom=False",
         ):
-            self.assertIn(needle, source)
+            self.assertIn(needle, journey)
         self.assertIn("context_budget_tokens = 131072", fixture)
         self.assertIn('if os.environ.get("PA_SMOKE_QUESTIONS") == "1":', fixture)
         self.assertIn("def reply_questions", fixture)
@@ -593,7 +590,7 @@ class BrowserQuestionsFixtureTests(unittest.TestCase):
         self.assertIn("unexpected additional questions fixture request", fixture)
 
     def test_question_smoke_python_sources_parse(self) -> None:
-        for name in ("browser_smoke.py", "browser_smoke_webui.py", "test_browser_smoke_webui.py"):
+        for name in ("browser_smoke.py", "browser_smoke_webui.py", "browser_smoke_questions.py", "test_browser_smoke_webui.py"):
             path = ROOT / "scripts" / name
             source = path.read_text(encoding="utf-8")
             with warnings.catch_warnings():
@@ -602,12 +599,22 @@ class BrowserQuestionsFixtureTests(unittest.TestCase):
                 compile(source, str(path), "exec")
 
     def test_questions_opt_in_does_not_replace_default_smoke(self) -> None:
-        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
-        self.assertIn("else:\n            exercise_ui", source)
-        self.assertIn("if skills_fixture_enabled():", source)
-        self.assertIn("elif jobs_fixture_enabled():", source)
-        self.assertIn("elif questions_fixture_enabled():", source)
-        self.assertNotIn("PA_SMOKE_QUESTIONS = '1'", source)
+        endpoint, token, fixture = 'http://fixture.invalid', 'token', object()
+        with tempfile.TemporaryDirectory() as directory, patch.object(webui.Browser, 'js', return_value={}):
+            root = Path(directory)
+            for enabled in (False, True):
+                env = {'PA_SMOKE_QUESTIONS': '1'} if enabled else {}
+                with (self.subTest(enabled=enabled), patch.dict(os.environ, env, clear=True),
+                      patch.object(webui, 'exercise_ui', autospec=True) as default,
+                      patch.object(webui, 'exercise_questions', autospec=True) as questions):
+                    report = {'stage': 'dispatch'}
+                    webui.exercise(Mock(), endpoint, token, root, root, None, root, fixture, root, report)
+                    if enabled:
+                        questions.assert_called_once_with(ANY, endpoint, token, fixture, root, report, webui.observe)
+                        default.assert_not_called()
+                    else:
+                        default.assert_called_once()
+                        questions.assert_not_called()
 
 
 class DirectSettingsEntryTests(unittest.TestCase):

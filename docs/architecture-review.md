@@ -133,6 +133,8 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 10 组合成场景的控件、文案与 RPC 前后一致；同一 Core 分别配对改前、改后 WebUI，隔离 Firefox 的[归档恢复旅程](../scripts/browser_smoke_workspace_lifecycle.py#L9-L120)均通过 29 项检查，4 张截图同名同序同尺寸，无模型请求或探测。不改变能力公告或服务端授权，不据此推断跨版本兼容。
 
+**设置同步不再替换未变化的工作区身份卡片。** [身份列表](../plugins/webui/static/views/workspace-lifecycle.mjs#L76-L86)只在容器、行数组和筛选条件都未变化时保留原节点，不复用权限判断。收到新列表时，[即使条数相同也会更新路径和修订号](../plugins/webui/tests/frontend/workspace-lifecycle.test.mjs#L335-L346)。在 80 个身份、64 个活动项的合成目录中，一次数据不变的同步从新建 64 张卡片、替换整表 1 次降为两者均 0；这是 DOM 操作数，不是耗时。17 个前后对照步骤中显示内容、管理控件状态和 RPC 一致，包括切换筛选、更换容器、通知失效、权限撤销与重连。隔离 Firefox 的归档恢复与上一基线均通过 29 项检查。
+
 <a id="skills-render-capabilities"></a>
 
 **已加载技能：显示时复用，点击时重查。** [目录的刷新按钮和提示](../plugins/webui/static/views/harness-settings.mjs#L971-L987)共用本次渲染的目录能力判断；[非空列表](../plugins/webui/static/views/harness-settings.mjs#L932-L962)只查一次正文能力，空列表不查。[实际读取](../plugins/webui/static/views/harness-settings.mjs#L988-L1014)仍分开判断两种能力，且只认当前工作区。比如正文能力撤销后，即使点击[尚未重绘的按钮](../plugins/webui/tests/frontend/harness-settings.test.mjs#L814-L843)，也不会发正文 RPC；目录仍可用。

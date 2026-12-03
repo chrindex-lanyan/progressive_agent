@@ -18,7 +18,7 @@ const label = value => value === 'archived' ? '已归档' : '活动';
 
 export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOpenMerge = () => false, onOpenMerge = () => false, onStatus = (message, kind) => { if ($('workspace-lifecycle-status')) status('workspace-lifecycle-status',message,kind); }} = {}) {
   let generation = 0, connection = state.connectionEpoch, reading = null, mutation = null, stale = true, rows = [], filter = 'active', placeholderStatus = true;
-  let directorySignature = '';
+  let directorySignature = '', renderedIdentities = null;
   const readable = () => workspaceStateSupported(state);
   const supported = () => workspaceLifecycleSupported(state);
   function clear({loading = false} = {}) {
@@ -74,12 +74,16 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
       knownSection.hidden = !directories.length;
     }
     const list = $('workspace-lifecycle-list');
-    if (list) list.replaceChildren(...rows.filter(row=>filter==='all'||row.lifecycle===filter).map(row => {
+    if (!list) { renderedIdentities = null; return; }
+    // List reads and invalidations always replace the rows array, never mutate it.
+    if (renderedIdentities?.list === list && renderedIdentities.rows === rows && renderedIdentities.filter === filter) return;
+    list.replaceChildren(...rows.filter(row=>filter==='all'||row.lifecycle===filter).map(row => {
       const item = el(document,'li','card');
       item.append(el(document,'strong','',label(row.lifecycle) + (row.current ? ' · 当前工作区' : '')),
         el(document,'p','history-reference',row.workspace_dir),el(document,'p','hint',`ID：${row.workspace_id} · 修订 ${row.revision}`));
       return item;
     }));
+    renderedIdentities = {list,rows,filter};
   }
   function accept(value, forceNotify = false) {
     const workspace = parseWorkspace(value,true), previous = state.workspaceLifecycle;

@@ -331,3 +331,16 @@ test('losing admin lifecycle capabilities mid-flight does not wedge refresh or w
   assert.equal(f.state.workspaceLifecycle.lifecycle,'active','stale dropped list read cannot clobber newer state');
   assert.equal(f.state.workspaceLifecycleLoading,false);
 });
+
+test('workspace identity cards survive sync but reflect a fresh directory list',async t=>{
+  const f=fixture(t),list=f.node('workspace-lifecycle-list');
+  assert.equal(await f.view.refresh({list:true}),true);
+  const card=list.children[0];
+  f.view.sync();
+  assert.equal(list.children[0],card,'an unchanged list keeps its card');
+  f.set({...item('active',2),workspace_dir:'/updated-project'});
+  assert.equal(await f.view.refresh({list:true}),true);
+  assert.notEqual(list.children[0],card);
+  assert.match(list.textContent,/\/updated-project/);
+  assert.match(list.textContent,/修订 2/);
+});

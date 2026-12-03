@@ -1,7 +1,7 @@
 # Tier 3 战略瘦身可执行工程蓝图（`S-1`～`S-4`）
 
 > 规划基线：[Wave 1 修复前审计快照](README.md#pre-gitcode-history)（总代码 440,316 LOC、67 张 SQLite 活表 / 36 步迁移、209 客户端 RPC / 220 总 RPC、180 能力标识）。
-> 本蓝图与 [架构评审：过度防御与过度设计](architecture-review.md) 配套，给出可分 PR 独立落地、零数据丢失、可一键回滚的工程实施方案；与 Wave 1 缺陷修复完全解耦，按 `PR-0`～`PR-12` 顺序推进。
+> 本蓝图与 [架构评审：过度防御与过度设计](architecture-review.md) 配套，给出可独立验收的 PR 计划；零数据丢失是放行条件，代码回退不等于[存储回退](#s1-offline-cutover)；与 Wave 1 缺陷修复完全解耦，按 `PR-0`～`PR-12` 顺序推进。
 
 ---
 
@@ -43,9 +43,22 @@
   - `events(session_id, seq, event_id UNIQUE, schema_version, type, impact, created_at, payload_json, checksum, visible_role, visible_text)` 使用 `PRIMARY KEY (session_id, seq) WITHOUT ROWID` 聚簇索引（游标分页纯 B-Tree 顺序扫描 `O(log N + K)`），配 `events_fts`（FTS5 trigram）替代内存 `history_index`。
   - `session.create` 与 `archive/delete/restore` 在单个 SQLite `IMMEDIATE` 事务内原子写入元数据与事件，**永不存在两阶段中间态**；物理删除仅对 `lifecycle='deleted'` 且无活动运行的会话执行 `DELETE FROM sessions WHERE id=?1`（`ON DELETE CASCADE`），孤儿资产通过 `--asset-gc` 扫描 SQLite 引用清理。
   - **导出 100% 向前兼容**：`bundle.rs` 改为从 SQLite 流式生成 ZIP 内 `events.jsonl`，`--verify-export` 格式零变化；另提供 `progressive-agent export-jsonl` 供随时命令行查看裸 JSONL。
-- **零损一次性离线迁移器 `progressive-agent migrate-storage`（`v23..=v36` → `v100 Clean Baseline`）**：
-  - 严格 Copy-On-Write：先锁 `<OLD>/instance.lock` 校验未运行 → 流式读取旧 `events.jsonl`（含尾行隔离报告）→ 支持 `--dry-run` 零写入预检 → 在同分区 `0700` staging 目录构造全新 `v100` SQLite 库、迁移保留表与 `assets/`/settings → 强校验 Gate（`integrity_check` + `foreign_key_check` + 逐表计数 + 每会话末条 `(seq, event_id, checksum)` 与源 JSONL 严格一致 + `AssetRef` 存在性）→ 校验全过才原子切换目录并保留 `<OLD>.v36.bak-<ts>`，任何异常源目录毫发无损、随时一条 `mv` 回滚。
-  - `open.rs` 遇到旧版 `1..=36` 库直接 fail-closed 提示运行 `migrate-storage`，绝不静默改坏旧数据；`scripts/offline_backup.py` 同步升级为 `offline-backup/3`。
+
+<a id="s1-offline-cutover"></a>
+
+**S-1 离线切换与回退门禁（拟议，未放行）**。只有 PR-0 放行、S-3 和 S-2 完成，且操作者确认裸 JSONL 使用方、停机窗口和恢复方案后，才进入 S-1。当前[数据库版本为 36](../src/storage.rs#L37-L39)，[停机备份](implementation/kb-reuse.md#offline-backup)使用 `offline-backup/2`；它们不提供 v100 迁移或反向转换。
+
+- **哪些旧库能迁？** PR-7 拟将 `v23..=v36` 转为 v100。新目录初始化与打开原生 v100 不属于迁移。对已有旧库，未来的打开路径只为经夹具验收的源版本提示 `migrate-storage`；范围外（含 `v1..=v22`）、无法识别或损坏的库原样保留，不自动升级，也不提示运行不适用的命令。
+- **何时能切换？** 停机并取得与 Core 相同的独占锁；目录换名期间也不得让新写入者打开任一目录。`--dry-run` 只读，不调用会[建文件、启用 WAL 并迁移 schema](../src/storage/open.rs#L1261-L1298)的正常打开路径。正式迁移在同一文件系统的私有 staging（`0700`）中构造新库，不就地改源。
+- **怎样证明迁全了？** 除 `integrity_check`、`foreign_key_check` 和逐表计数外，须核对保留数据的逻辑内容（含已提交但未 checkpoint 的 WAL）、每个会话的完整事件序列及校验值、资产引用及文件摘要。尾行损坏或任何不符均报告并停止，不截断源文件。全部通过才可原子发布，保留能核对身份、**实际源版本**和切换点的原库；切换中断若不能确认哪个目录已生效，两边都不开放写入。
+
+| 切换状态 | 无损回退条件 |
+| --- | --- |
+| 发布前失败 | 旧库仍为权威；不以未发布的 staging 替换它。 |
+| 已发布，仍在停写窗口 | 确认两端停机、原库身份及切换点吻合，并证明新库自发布后无持久写入，再保留新目录、用匹配的旧版恢复原库。“没有用户操作”不是证明。 |
+| 新库已有持久写入，或写入情况未知 | **禁止用旧快照覆盖新库**。保留两端、停写；只能采用已验证能保留新增数据的恢复方案。仅改元数据时事件数和末条事件也可能不变；它们不能证明可回退，`git revert` 也不会回退数据。 |
+
+开放 v100 写入前，必须用合成夹具验证其完整备份能恢复到新目录；若这依赖 PR-9 的 `offline-backup/3`，PR-8 保持离线，不按上线验收。会话导出可验证兼容性，但[不能代替完整备份](implementation/kb-reuse.md#保存内容与排除边界)。夹具通过也不构成真实库迁移授权。
 
 ### 2.4 `S-4`：Core + WebUI 单进程化（`--webui` 嵌入式 Axum）
 
@@ -75,9 +88,9 @@
 | `S-2` | `PR-4` | 删除 KB 两套合并状态机与模型整理（27 Rust + 11 JS + 40+ 测试） | 笔记/分类/标签/提案/FTS5 测试全绿 | `git revert` |
 | `S-2` | `PR-5` | 删除图谱/证据/配额 50 Trigger，放宽三要素约束，落盘旧证据折叠迁移 | 真实旧库迁移测试：笔记文本 0 丢失、FTS5 搜到原证据、Trigger 归零 | 自动留底 `kb-legacy-relations-backup.json` |
 | `S-2` | `PR-6` | 精简 `storage/kb.rs`、`src/kb.rs`、`kb.mjs` 与 `kb_export.rs`，退役 `kb_audits`/`kb_ops` | WebUI 创建/搜索/审批提案/导出端到端烟测全绿 | `git revert` |
-| `S-1` | `PR-7` | 新增离线迁移器 `migrate-storage`（仅增不破，含 `--dry-run` 与故障注入） | 复杂 v36 夹具迁移→校验→`--verify-export` 100% 一致；中断时源目录零改动 | 纯新增命令 |
-| `S-1` | `PR-8` | `Storage` 切换至 `v100` SQLite `events` 单源 + `events_fts`；旧库 fail-closed 引导迁移 | 写入中 kill 崩溃恢复测试通过；1 万事件分页 <5ms；打开工作区 <10ms | 用 `.v36.bak-*` 一键换回旧版 |
-| `S-1` | `PR-9` | 删除 9 个 JSONL/核弹删会话存储文件，升级 `offline_backup/3`，新增 `export-jsonl` / `--purge-session` | `offline_backup` 往返 + `--asset-gc` 不误删活跃附件 + 全仓测试通过 | `git revert` |
+| `S-1` | `PR-7` | 新增离线迁移器，不改日常打开路径 | 仅用合成旧库：逐版覆盖拟支持的 `v23..=v36`，保留复杂 v36 夹具；低于下界、未知版本、持锁、损坏及 staging 不等价均拒绝发布。验 `--dry-run` 零写入、切换前中断不改源库、迁移前后导出一致且 `--verify-export` 通过 | 撤回新增命令；不触动源库 |
+| `S-1` | `PR-8` | `Storage` 切换至 `v100` SQLite `events` 单源 + `events_fts` | 夹具演练发布中断、停写回切；新库仅改元数据、新增事件、写入情况未知时均须拒绝旧快照回退。保留写中崩溃恢复、1 万事件分页 <5ms、打开工作区 <10ms 门禁 | 按[切换状态](#s1-offline-cutover)处置，不覆盖新写 |
+| `S-1` | `PR-9` | 退役旧双写文件，升级 `offline-backup/3`，新增 `export-jsonl` / `--purge-session` | 分别验证 v100 完整备份往返、旧备份兼容路径、`--asset-gc` 不误删活跃附件及全仓回归 | `git revert` 只回退代码，不能还原已清理的数据；数据恢复须用经验证的备份 |
 | `S-4` | `PR-10` | 抽出 `CoreBackend` trait，将 `pa-webui` 解耦为可嵌入库函数 | `plugins/webui/tests/http.rs` + 全部前端 `node --test` + 内存 Mock 集成测试全绿 | `git revert` |
 | `S-4` | `PR-11` | 实现进程内 `WorkspaceManager` 与默认 `--webui` / `--headless` 模式 | 多工作区切换、审批/流式推送、大附件直调烟测通过（对照[现行分块基线](architecture-review.md#attachment-upload-transport)）；运行进程数降为 1 | 暂留 `--legacy-external-ingress` 一周期兜底 |
 | `S-4` | `PR-12` | 删除进程桥与 Loopback HMAC 遗迹，卸载 `crates/plugin-protocol` 的 `ring` 依赖 | PR-11 回滚期结束、旧入口兼容决策确认；`cargo tree --locked -p pa-plugin-protocol -e normal --depth 1` 不含 `ring`（不删除 [Core HTTPS](../Cargo.toml#L30) 的 TLS 间接依赖）；`clippy` 零告警；打包与端到端烟测全绿 | `git revert` |
@@ -105,5 +118,5 @@
 2. **凭据与认证安全**：凭据绝不落 SQLite/日志/前端 DOM；WebUI 保留 HTTP Token 常时间比对、`HttpOnly/SameSite=Strict` Cookie、Origin/Host 防 CSRF、严格 CSP 与登录限流。
 3. **写操作审批边界**：危险工具、工作区外操作、SSH 与模型修改全局 KB 依然必须经显式人工确认或明确授权。
 4. **崩溃原子性与权限**：SQLite `WAL + synchronous=FULL + foreign_keys=ON`，数据目录 `0700`、库文件 `0600`、独占 `instance.lock`。
-5. **存量数据零丢失**：任何旧版 `data_dir` 均通过只读校验 + staging 复制 + 强比对 Gate + 原子切目录迁移，保留 `.v36.bak-*` 随时一键回滚。
+5. **存量数据零丢失**：只发布经验证等价的迁移结果；未支持的旧库原样保留。旧快照不含切换后的新写；是否能恢复旧库以 [S-1 离线切换门禁](#s1-offline-cutover)为准。
 6. **导出兼容**：`session.export` 产出的标准 ZIP 与 `--verify-export` 验签机制全程向前兼容。

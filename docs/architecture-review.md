@@ -352,9 +352,15 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-history-body-width"></a>
 
-**会话历史正文的 438px 取景**：默认流程先搜索助手回复，再搜索用户输入；[读回校验](../scripts/browser_smoke_webui.py#L2799-L2817)核对原文（含首尾空白）及来源指纹。原窄图请求 438px，Firefox 实际保存的是 500×814。[历史正文取景](../scripts/browser_smoke_usage.py#L94-L113)现在把同一段用户原文滚入检查器，核对内容、水平边界及可见位置，再用同次测量的视口宽高核对 PNG。尺寸不符不保存窄图、不登记视口，[回归测试](../scripts/test_browser_smoke_webui.py#L791-L813)还验证了失败后恢复桌面。
+**会话历史正文的 438px 取景**：默认流程先搜索助手回复，再搜索用户输入；[读回校验](../scripts/browser_smoke_session_history.py#L18-L92)核对原文（含首尾空白）及来源指纹。原窄图请求 438px，Firefox 实际保存的是 500×814。[历史正文取景](../scripts/browser_smoke_usage.py#L94-L113)现在把同一段用户原文滚入检查器，核对内容、水平边界及可见位置，再用同次测量的视口宽高核对 PNG。尺寸不符不保存窄图、不登记视口，[回归测试](../scripts/test_browser_smoke_webui.py#L1081)还验证了失败后恢复桌面。
 
 复用上轮默认报告，相同二进制只跑一次改后 Firefox。第二张图的 CSS 视口与 PNG 均为 **438×611**，用户原文可见；桌面图仍为 1440×914。530 项检查同序通过，99 张图同名同序，仅第二张尺寸变化（未比较像素）。历史搜索和读回未新增模型调用；没有页面或清理错误。未改产品，未运行旧 Core、Office 或深测。
+
+<a id="browser-smoke-default-session-actions"></a>
+
+**默认会话操作：回执必须属于这次原生点击。** 历史搜索与原文读取各自在[目标点击发生时](../scripts/browser_smoke_webui.py#L335-L363)开始计数。助手、用户各需一笔新搜索和一笔新读取；[校验](../scripts/browser_smoke_session_history.py#L18-L92)把当前会话、关键词、点中的事件、非空 SHA-256 以及界面原文串起来。[回收站检查](../scripts/browser_smoke_webui.py#L1646-L1676)要求实际确认前没有任何会话生命周期写入，取消后独立读回的元数据不变；确认后只认本次会话的一笔成功删除，并与存储读回对账。失败或未完成的请求也计入窗口，保留恢复后不自动运行的检查。
+
+[离线回归](../scripts/test_browser_smoke_webui.py#L852)覆盖旧回执、错主体、错事件、缺指纹、额外请求及实际点击前排队的写入。默认隔离 Firefox 完整通过 532 项检查，99 张图；历史正文窄图的 CSS 视口和 PNG 都是 **438×611**。两次搜索和两次读取未增加模型请求或探测；默认全程 16 次合成模型尝试、2 次探测、零页面错误。没有改产品或授权；没有重跑旧版 Core、Office 或完整深测。
 
 <a id="browser-smoke-session-replay-receipts"></a>
 

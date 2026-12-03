@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -81,6 +82,7 @@ from browser_smoke_session_controls import (ACTIVITY_STATUS_MODE, APPROVAL_DOCK_
                                             exercise_automatic_title, exercise_chrome_prune, exercise_goal,
                                             exercise_personal_plan, exercise_send_failure, exercise_thinking)
 from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
+from browser_smoke_session_history import exercise_current_session_history
 from browser_smoke_session_model import exercise_session_model
 from browser_smoke_settings_layout import FORM_ALIGNMENT_MODE, exercise_form_alignment
 from browser_smoke_team_activity import (exercise_direct_user_followup, exercise_fresh_stopped_message, exercise_idle_team_stop,
@@ -329,6 +331,36 @@ class Browser:
             self.driver.find_element(By.CSS_SELECTOR, selector).click()
         except Exception as error:
             raise RuntimeError('click ' + selector + ' failed: ' + type(error).__name__ + ': ' + str(error)) from error
+
+    def click_with_rpc_cursor(self, selector: str, *, data_key: str | None = None) -> tuple[int, str | None]:
+        # Capture before the page handler, not before WebDriver waits for the element.
+        self.js("""
+          const [selector,key]=arguments;
+          let sample=null;
+          function capture(event){
+            const target=event.isTrusted && event.target?.closest?.(selector);
+            if(!target)return;
+            window.removeEventListener('click',capture,true);
+            sample=[window.smokeObservations.rpc.length,key===null ? null : (target.dataset[key]??null)];
+          }
+          window.addEventListener('click',capture,true);
+          window.__smokeTakeClickCursor=()=>{
+            window.removeEventListener('click',capture,true);
+            delete window.__smokeTakeClickCursor;
+            return sample;
+          };
+        """, selector, data_key)
+        take = 'return window.__smokeTakeClickCursor?.()??null;'
+        try:
+            self.click(selector)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                self.js(take)
+            raise
+        sample = self.js(take)
+        base.require(sample is not None, 'native click not observed for ' + selector)
+        cursor, value = sample
+        return cursor, value
 
     def js_click(self, selector):
         # Dynamic lists may rerender between find_element and click; click the
@@ -1595,6 +1627,55 @@ def exercise_jobs(ui, endpoint, token, workspace, downloads, core, temp, fixture
     ])
 
 
+def require_single_confirmed_delete(writes: list[dict[str, Any]], session_id: str) -> dict[str, Any]:
+    base.require(len(writes) == 1, 'delete confirmation must send exactly one session lifecycle request')
+    call = writes[0]
+    params, result = call.get('params') or {}, call.get('result') or {}
+    operation, metadata = result.get('operation') or {}, result.get('metadata') or {}
+    operation_id = params.get('operation_id')
+    base.require(call['method'] == 'session.delete' and call.get('http') == 200
+                 and not call.get('error') and not call.get('transportError')
+                 and params.get('session_id') == result.get('session_id') == session_id
+                 and operation.get('session_id') == metadata.get('session_id') == session_id
+                 and isinstance(operation_id, str) and bool(operation_id) and operation.get('operation_id') == operation_id
+                 and operation.get('action') == {'type': 'delete'} and metadata.get('lifecycle') == 'deleted',
+                 'delete confirmation requires a successful receipt for the same session and operation')
+    return metadata
+
+
+def exercise_delete_confirmation(ui: Browser, session_id: str,
+                                 read_metadata: Callable[[], dict[str, Any]]) -> None:
+    def lifecycle_writes(start: int, end: int | None = None) -> list[dict[str, Any]]:
+        return ui.js('return window.smokeObservations.rpc.slice(arguments[0],arguments[1]??undefined)'
+                     '.filter(c=>arguments[2].includes(c.method));',
+                     start, end, ['session.archive', 'session.delete', 'session.restore'])
+
+    before = read_metadata()
+    base.require(before.get('session_id') == session_id and before.get('lifecycle') == 'active'
+                 and type(before.get('revision')) is int, 'delete cancellation needs an active scoped baseline')
+    cancel_start, _ = ui.click_with_rpc_cursor('#delete-btn')
+    ui.check('delete requires confirmation', "!document.querySelector('#delete-confirm').hidden&&document.querySelector('#manage-lifecycle').textContent==='活跃'")
+    ui.click('#delete-cancel-btn')
+    ui.check('delete cancellation unchanged', "document.querySelector('#delete-confirm').hidden&&document.querySelector('#manage-lifecycle').textContent==='活跃'")
+    after_cancel = read_metadata()
+    base.require(not lifecycle_writes(cancel_start), 'delete cancellation issued a session lifecycle write')
+    base.require(after_cancel == before, 'delete cancellation changed stored session metadata')
+
+    ui.click('#delete-btn')
+    base.require(not lifecycle_writes(cancel_start), 'opening the delete confirmation issued a session lifecycle write')
+    confirm_start, _ = ui.click_with_rpc_cursor('#delete-confirm-btn')
+    base.require(not lifecycle_writes(cancel_start, confirm_start),
+                 'session lifecycle write issued before the native delete confirmation click')
+    ui.check('lifecycle deleted', "document.querySelector('#manage-lifecycle').textContent==='已删除'")
+    ui.check('deleted read-only', "document.querySelector('#composer-input').disabled")
+    # The page can receive the lifecycle notification before the HTTP reply arrives.
+    base.wait_for('delete confirmation RPC reply', lambda: any(
+        'http' in call or call.get('transportError') for call in lifecycle_writes(confirm_start)))
+    after_confirm = read_metadata()
+    receipt = require_single_confirmed_delete(lifecycle_writes(confirm_start), session_id)
+    base.require(after_confirm == receipt, 'confirmed delete receipt differs from stored session metadata')
+
+
 def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report):
     deep_enabled = os.environ.get('PA_SMOKE_DEEP') == '1'
     expected_requests = 5
@@ -1701,26 +1782,9 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     ui.check('raw input whitespace exact in DOM', "[...document.querySelectorAll('.msg-user .message-text')].some(e=>e.textContent===" + json.dumps(base.FIRST_INPUT) + ')')
     ui.check('safe Markdown literal HTML and safe links', r"""(()=>{const r=document.querySelector('#transcript-list'),o=window.smokeObservations;return document.scripts.length===o.scripts&&document.images.length===o.images&&!r.querySelector('script,img,iframe,object,embed')&&![...document.querySelectorAll('[href]')].some(e=>/^\s*javascript:/i.test(e.getAttribute('href')))&&typeof window.smokeInjected==='undefined'&&r.textContent.includes('<img src="invalid"')&&r.textContent.includes('<script>window.smokeInjected=1</script>')&&r.textContent.includes('javascript:window.smokeInjected=1');})()""")
     ui.check('highlight keeps exact code text', "document.querySelector('.msg-assistant pre code')?.textContent===" + json.dumps(base.CODE) + "&&document.querySelectorAll('.code-keyword').length>0")
-    ui.panel('#history-panel')
-    ui.type('#history-query', 'Browser smoke complete')
-    ui.click('#history-search')
-    ui.check('history body search returns visible assistant source', "document.querySelectorAll('#history-results li').length===1&&document.querySelector('#history-results').textContent.includes('助手')&&document.querySelector('#history-results').textContent.includes('<img src=')")
-    ui.click('#history-results button[data-history-event]')
-    ui.check('history event read preserves exact raw assistant text safely', "document.querySelector('#history-read-text').textContent===" + json.dumps(base.FINAL) + "&&!document.querySelector('#history-panel img,#history-panel script')")
-    ui.js("const e=document.querySelector('#history-query');e.value='';e.dispatchEvent(new Event('input',{bubbles:true}));return true;")
-    ui.type('#history-query', 'Read doc.txt')
-    ui.click('#history-search')
-    ui.check('history original user text excludes injection envelope', "document.querySelectorAll('#history-results li').length===1&&document.querySelector('#history-results').textContent.includes('用户')&&!document.querySelector('#history-results').textContent.includes('Harness-added metadata')")
-    ui.click('#history-results button[data-history-event]')
-    ui.check('history user event read preserves leading whitespace', "document.querySelector('#history-read-text').textContent===" + json.dumps(base.FIRST_INPUT))
-    ui.check('history read RPC binds the search source fingerprint', """(() => {
-      const search=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='session.search'&&x.result);
-      const read=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='session.event.get'&&x.result);
-      const hit=search?.result?.matches?.[0];
-      return !!hit&&read?.params?.event_id===hit.event_id&&read.params.expected_text_sha256===hit.text_sha256;
-    })()""")
+    exercise_current_session_history(ui, sid1)
     capture_history_body(ui, output)
-    count(3, 'history search and read make no model requests')
+    count(3, 'history search and read make no model requests', 0)
     ui.panel('#model-panel')
     ui.check('highlight stays enabled without a redundant local switch', "!document.querySelector('#code-highlight')&&document.querySelector('.msg-assistant pre code')?.textContent===" + json.dumps(base.CODE) + "&&document.querySelectorAll('.code-keyword').length>0")
     doc_bytes, doc_mtime = (workspace / 'doc.txt').read_bytes(), (workspace / 'doc.txt').stat().st_mtime_ns
@@ -1750,14 +1814,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     ui.click('#restore-btn')
     lifecycle('active')
     stopped('archive restore does not resume')
-    ui.click('#delete-btn')
-    ui.check('delete requires confirmation', "!document.querySelector('#delete-confirm').hidden&&document.querySelector('#manage-lifecycle').textContent==='活跃'")
-    ui.click('#delete-cancel-btn')
-    ui.check('delete cancellation unchanged', "document.querySelector('#delete-confirm').hidden&&document.querySelector('#manage-lifecycle').textContent==='活跃'")
-    ui.click('#delete-btn')
-    ui.click('#delete-confirm-btn')
-    lifecycle('deleted')
-    ui.check('deleted read-only', "document.querySelector('#composer-input').disabled")
+    exercise_delete_confirmation(ui, sid1, lambda: api.rpc('session.metadata', scope_one))
     ui.click('#restore-btn')
     lifecycle('active')
     stopped('delete restore does not resume')

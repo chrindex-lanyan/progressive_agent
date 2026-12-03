@@ -360,7 +360,7 @@ TMPDIR="$PWD/tmp" python3 -B scripts/check_docs.py
 ~~~bash
 # 默认完整 WebUI 流程
 TMPDIR="$PWD/tmp" tmp/browser-venv/bin/python -B scripts/browser_smoke_webui.py \
-  --core target/debug/progressive-agent --ingress target/debug/webui --output tmp/ui-smoke-default
+  --core target/debug/progressive-agent --ingress target/debug/webui --output tmp/ui-smoke-webui-default
 
 # 多工作区工作台（加 --headless-only 可免 Firefox 只测无 GUI 核心流程）
 TMPDIR="$PWD/tmp" tmp/browser-venv/bin/python -B scripts/browser_smoke_workbench.py

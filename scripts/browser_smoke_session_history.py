@@ -1,10 +1,95 @@
-"""Opt-in journeys for session sidebar navigation and workspace history search."""
+"""Session history checks for the default, sidebar and workspace journeys."""
 
+import hashlib
 import json
+from typing import TYPE_CHECKING, Any
 
 import browser_smoke as base
 from browser_smoke_session_controls import reload_session_document
 from browser_smoke_viewport import capture_viewport_target, narrow_viewport
+
+if TYPE_CHECKING:
+    from browser_smoke_webui import Browser
+
+
+_HISTORY_RPCS = ('session.search', 'session.search.page', 'session.event.get')
+
+
+def _scoped_history_reply(call: dict[str, Any], method: str, session_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    params, result = call.get('params'), call.get('result')
+    if not (call['method'] == method and call.get('http') == 200
+            and not call.get('error') and not call.get('transportError')
+            and isinstance(params, dict) and params.get('session_id') == session_id
+            and isinstance(result, dict) and result.get('session_id') == session_id):
+        raise base.Failure(f'{method}: expected a successful reply for the current session')
+    return params, result
+
+
+def require_current_history_read(
+    rpc: list[dict[str, Any] | None], marks: tuple[int, int, int], *,
+    session_id: str, query: str, role: str, event_id: str, text: str,
+) -> None:
+    search_start, read_start, end = marks
+    searches = [c for c in rpc[search_start:read_start] if c is not None]
+    reads = [c for c in rpc[read_start:end] if c is not None]
+    base.require(len(searches) == len(reads) == 1, 'history click windows need one search and one read')
+    search_params, search = _scoped_history_reply(searches[0], 'session.search', session_id)
+    read_params, read = _scoped_history_reply(reads[0], 'session.event.get', session_id)
+    matches = search.get('matches')
+    base.require(search_params.get('query') == query and isinstance(matches, list) and len(matches) == 1,
+                 'history search did not return one match for the submitted query')
+    hit = matches[0]
+    sha = hashlib.sha256(text.encode('utf-8')).hexdigest()
+    base.require(isinstance(hit, dict) and hit.get('session_id') == session_id and bool(event_id)
+                 and hit.get('event_id') == read_params.get('event_id') == read.get('event_id') == event_id
+                 and hit.get('role') == read.get('role') == role
+                 and hit.get('text_sha256') == read_params.get('expected_text_sha256') == read.get('text_sha256') == sha,
+                 'history match, clicked result and read receipt disagree on source or fingerprint')
+    base.require(read.get('text') == text and read.get('end_of_event') is True,
+                 'history read receipt did not contain the complete displayed original')
+
+
+def exercise_current_session_history(ui: 'Browser', session_id: str) -> None:
+    def search_and_read(query: str, search_check: tuple[str, str], read_label: str,
+                        text: str, *, literal_html: bool = False) -> tuple[int, int, str]:
+        ui.type('#history-query', query)
+        start, _ = ui.click_with_rpc_cursor('#history-search')
+        ui.check(*search_check)
+        read_at, event_id = ui.click_with_rpc_cursor('#history-results button[data-history-event]',
+                                                     data_key='historyEvent')
+        if not event_id:
+            raise base.Failure('history original click did not identify the event')
+        ui.check(read_label, "document.querySelector('#history-read-text')"
+                 ".checkVisibility({checkVisibilityCSS:true,checkOpacity:true})"
+                 "&&document.querySelector('#history-read-text').textContent===" + json.dumps(text)
+                 + ("&&!document.querySelector('#history-panel img,#history-panel script')" if literal_html else ''))
+        return start, read_at, event_id
+
+    ui.panel('#history-panel')
+    assistant_query, user_query = 'Browser smoke complete', 'Read doc.txt'
+    assistant_start, assistant_read, assistant_event = search_and_read(
+        assistant_query, ('history body search returns visible assistant source',
+                          "document.querySelectorAll('#history-results li').length===1"
+                          "&&document.querySelector('#history-results').textContent.includes('助手')"
+                          "&&document.querySelector('#history-results').textContent.includes('<img src=')"),
+        'history event read preserves exact raw assistant text safely', base.FINAL, literal_html=True)
+    ui.js("const e=document.querySelector('#history-query');e.value='';e.dispatchEvent(new Event('input',{bubbles:true}));return true;")
+    user_start, user_read, user_event = search_and_read(
+        user_query, ('history original user text excludes injection envelope',
+                     "document.querySelectorAll('#history-results li').length===1"
+                     "&&document.querySelector('#history-results').textContent.includes('用户')"
+                     "&&!document.querySelector('#history-results').textContent.includes('Harness-added metadata')"),
+        'history user event read preserves leading whitespace', base.FIRST_INPUT)
+
+    label = 'history read RPC binds the search source fingerprint'
+    ui.report['stage'] = label
+    # Preserve emission indices without transferring unrelated RPC payloads.
+    rpc = ui.js('return window.smokeObservations.rpc.map(c=>arguments[0].includes(c.method)?c:null);', list(_HISTORY_RPCS))
+    require_current_history_read(rpc, (assistant_start, assistant_read, user_start), session_id=session_id,
+                                 query=assistant_query, role='assistant', event_id=assistant_event, text=base.FINAL)
+    require_current_history_read(rpc, (user_start, user_read, len(rpc)), session_id=session_id,
+                                 query=user_query, role='user', event_id=user_event, text=base.FIRST_INPUT)
+    ui.report['checks'].append(label)
 
 
 def exercise_history(ui, endpoint, token, fixture, output, report, observe):

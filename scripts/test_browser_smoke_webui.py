@@ -27,6 +27,7 @@ import browser_smoke_harness_settings as harness_settings  # noqa: E402
 import browser_smoke_input_document_previews as input_previews  # noqa: E402
 import browser_smoke_kb_workspace as kb_workspace  # noqa: E402
 import browser_smoke_session_controls as session_controls  # noqa: E402
+import browser_smoke_session_history as session_history  # noqa: E402
 import browser_smoke_session_model as session_model  # noqa: E402
 import browser_smoke_settings_layout as settings_layout  # noqa: E402
 import browser_smoke_skill_selection as skill_selection  # noqa: E402
@@ -56,6 +57,26 @@ class BrowserTypingTests(unittest.TestCase):
         ):
             ui.type(selector, text)
         self.assertEqual(events, [('enabled', False), ('enabled', True), ('keys', text)])
+
+
+class BrowserRpcClickTests(unittest.TestCase):
+    def test_native_click_can_capture_rpc_index_zero_and_target_data(self) -> None:
+        ui = webui.Browser(Mock(), {})
+        with patch.object(ui, 'js', side_effect=[None, [0, 'event']]) as js, patch.object(ui, 'click') as click:
+            self.assertEqual(ui.click_with_rpc_cursor('button[data-history-event]', data_key='historyEvent'), (0, 'event'))
+        click.assert_called_once_with('button[data-history-event]')
+        self.assertEqual(js.call_args_list[0].args[1:], ('button[data-history-event]', 'historyEvent'))
+        self.assertEqual(js.call_count, 2)
+
+    def test_missing_click_fails_and_click_error_still_cleans_up(self) -> None:
+        for error in (None, RuntimeError('native driver failure')):
+            ui = webui.Browser(Mock(), {})
+            expected = webui.base.Failure if error is None else RuntimeError
+            with (self.subTest(error=error), patch.object(ui, 'js', return_value=None) as js,
+                  patch.object(ui, 'click', side_effect=error), self.assertRaises(expected)):
+                ui.click_with_rpc_cursor('#delete-confirm-btn')
+            self.assertEqual(js.call_count, 2)
+            self.assertIn('__smokeTakeClickCursor?.()', js.call_args.args[0])
 
 
 # Valid 500×814 monochrome PNG: the size formerly accepted as 438 CSS pixels.
@@ -814,6 +835,169 @@ class ModelDiscoveryEntryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'entry hidden'):
             catalog_settings.enter_model_discovery(ui, [*self.provider, self.discover], report)
         self.assertNotIn('provider_model_discovery', report)
+
+
+class BrowserCurrentHistoryTests(unittest.TestCase):
+    @staticmethod
+    def receipts(query: str, role: str, event_id: str, text: str) -> tuple[dict, dict]:
+        sha = hashlib.sha256(text.encode('utf-8')).hexdigest()
+        hit = {'session_id': 'current', 'event_id': event_id, 'role': role, 'text_sha256': sha}
+        search = {'method': 'session.search', 'http': 200, 'params': {'session_id': 'current', 'query': query},
+                  'result': {'session_id': 'current', 'matches': [hit]}}
+        read = {'method': 'session.event.get', 'http': 200,
+                'params': {'session_id': 'current', 'event_id': event_id, 'expected_text_sha256': sha},
+                'result': {**hit, 'text': text, 'end_of_event': True}}
+        return search, read
+
+    def test_default_history_pairs_both_native_clicks_with_the_visible_original(self) -> None:
+        assistant = self.receipts('Browser smoke complete', 'assistant', 'assistant-event', webui.base.FINAL)
+        user = self.receipts('Read doc.txt', 'user', 'user-event', webui.base.FIRST_INPUT)
+        ui = Mock(report={'checks': []})
+        ui.click_with_rpc_cursor.side_effect = [(2, None), (4, 'assistant-event'), (5, None), (6, 'user-event')]
+        ui.js.side_effect = [True, [*assistant, assistant[0], None, assistant[1], *user]]
+
+        session_history.exercise_current_session_history(ui, 'current')
+
+        ui.panel.assert_called_once_with('#history-panel')
+        self.assertEqual(ui.type.call_args_list, [call('#history-query', 'Browser smoke complete'),
+                                                  call('#history-query', 'Read doc.txt')])
+        self.assertEqual(ui.click_with_rpc_cursor.call_args_list, [call('#history-search'),
+                         call('#history-results button[data-history-event]', data_key='historyEvent')] * 2)
+        for check_call, text in zip(ui.check.call_args_list[1::2], (webui.base.FINAL, webui.base.FIRST_INPUT), strict=True):
+            self.assertIn('.checkVisibility({checkVisibilityCSS:true,checkOpacity:true})', check_call.args[1])
+            self.assertIn(json.dumps(text), check_call.args[1])
+        self.assertIn("!document.querySelector('#history-panel img,#history-panel script')", ui.check.call_args_list[1].args[1])
+        self.assertEqual(ui.report['checks'], ['history read RPC binds the search source fingerprint'])
+
+    def test_history_rejects_matching_request_emitted_while_waiting_for_native_click(self) -> None:
+        assistant = self.receipts('Browser smoke complete', 'assistant', 'assistant-event', webui.base.FINAL)
+        user = self.receipts('Read doc.txt', 'user', 'user-event', webui.base.FIRST_INPUT)
+        for search_cursor, read_cursor in ((1, 1), (0, 2)):
+            # The same query or event already has a successful receipt, but its request
+            # was emitted before the respective target click, not by that click.
+            ui = Mock(report={'checks': []})
+            ui.click_with_rpc_cursor.side_effect = [(search_cursor, None), (read_cursor, 'assistant-event'),
+                                                    (2, None), (3, 'user-event')]
+            ui.js.side_effect = [True, [*assistant, *user]]
+            with (self.subTest(search_cursor=search_cursor, read_cursor=read_cursor),
+                  self.assertRaisesRegex(webui.base.Failure, 'history click windows')):
+                session_history.exercise_current_session_history(ui, 'current')
+            self.assertEqual(ui.report['checks'], [])
+
+    def test_history_rejects_stale_wrong_or_extra_observations(self) -> None:
+        text = '  中文原文\n '
+        search, read = self.receipts('原文', 'user', 'event', text)
+        pending = {k: read[k] for k in ('method', 'params')}
+        hit = search['result']['matches'][0]
+        search_without_sha = {**search, 'result': {**search['result'], 'matches': [
+            {k: v for k, v in hit.items() if k != 'text_sha256'}]}}
+        read_without_sha = {**read, 'params': {'session_id': 'current', 'event_id': 'event'}}
+        cases = {
+            'only old replies': ([search, read], (2, 2, 2), 'event'),
+            'read emitted before its click': ([search, read], (0, 2, 2), 'event'),
+            'wrong scope method': ([{**search, 'method': 'session.search.page'}, read], (0, 1, 2), 'event'),
+            'wrong search query': ([{**search, 'params': {**search['params'], 'query': 'other'}}, read], (0, 1, 2), 'event'),
+            'wrong request session': ([search, {**read, 'params': {**read['params'], 'session_id': 'peer'}}], (0, 1, 2), 'event'),
+            'wrong receipt session': ([search, {**read, 'result': {**read['result'], 'session_id': 'peer'}}], (0, 1, 2), 'event'),
+            'wrong hit session': ([{**search, 'result': {**search['result'], 'matches': [{**hit, 'session_id': 'peer'}]}},
+                                   read], (0, 1, 2), 'event'),
+            'wrong clicked id': ([search, read], (0, 1, 2), 'other'),
+            'wrong read receipt id': ([search, {**read, 'result': {**read['result'], 'event_id': 'other'}}], (0, 1, 2), 'event'),
+            'missing fingerprint': ([search_without_sha, read_without_sha], (0, 1, 2), 'event'),
+            'extra in-flight search': ([search, {'method': 'session.search'}, read], (0, 2, 3), 'event'),
+            'extra in-flight read': ([search, read, pending], (0, 1, 3), 'event'),
+            'in-flight read only': ([search, pending], (0, 1, 2), 'event'),
+            'failed read': ([search, {**pending, 'http': 200, 'error': {'code': -32000}}], (0, 1, 2), 'event'),
+            'different read text': ([search, {**read, 'result': {**read['result'], 'text': text.strip()}}], (0, 1, 2), 'event'),
+        }
+        for name, (rpc, marks, event_id) in cases.items():
+            with self.subTest(name=name), self.assertRaises(webui.base.Failure):
+                session_history.require_current_history_read(rpc, marks, session_id='current', query='原文',
+                                                             role='user', event_id=event_id, text=text)
+
+
+class BrowserDeleteConfirmationTests(unittest.TestCase):
+    active = {'session_id': 'current', 'lifecycle': 'active', 'revision': 3}
+    deleted = {**active, 'lifecycle': 'deleted', 'revision': 4}
+    sent = {'method': 'session.delete', 'params': {'session_id': 'current', 'operation_id': 'delete-op'}}
+    accepted = {**sent, 'http': 200, 'result': {'session_id': 'current', 'metadata': deleted, 'operation': {
+        'session_id': 'current', 'operation_id': 'delete-op', 'action': {'type': 'delete'},
+    }}}
+
+    def exercise_fixture(self, *, cancel_writes: tuple[dict, ...] = (),
+                         after_cancel: dict | None = None, late_writes: tuple[dict, ...] = (),
+                         emit_confirmation: bool = True) -> tuple[Mock, Mock]:
+        rpc = [self.accepted]  # Earlier observations must not enter either window.
+        ui = Mock()
+
+        def observe(_script, start, end, methods):
+            return [entry for entry in rpc[start:end] if entry['method'] in methods]
+
+        def click(selector):
+            if selector == '#delete-cancel-btn':
+                rpc.extend([{'method': 'session.state'}, *cancel_writes])
+            if selector == '#delete-confirm-btn' and emit_confirmation:
+                rpc.append(self.accepted)
+
+        def click_with_cursor(selector):
+            if selector == '#delete-confirm-btn':
+                rpc.extend(late_writes)
+            cursor = len(rpc)
+            ui.click(selector)
+            return cursor, None
+
+        ui.js.side_effect, ui.click.side_effect = observe, click
+        ui.click_with_rpc_cursor.side_effect = click_with_cursor
+        read = Mock(side_effect=[self.active, self.active if after_cancel is None else after_cancel, self.deleted])
+        return ui, read
+
+    def test_cancel_is_read_only_then_confirm_is_one_new_scoped_delete(self) -> None:
+        ui, read = self.exercise_fixture()
+        with patch.object(webui.base, 'wait_for', side_effect=lambda _label, predicate: self.assertTrue(predicate())):
+            webui.exercise_delete_confirmation(ui, 'current', read)
+        self.assertEqual(ui.click.call_args_list, [call('#delete-btn'), call('#delete-cancel-btn'),
+                                                   call('#delete-btn'), call('#delete-confirm-btn')])
+        self.assertEqual(ui.click_with_rpc_cursor.call_args_list, [call('#delete-btn'), call('#delete-confirm-btn')])
+        self.assertEqual(read.call_count, 3)
+
+    def test_delayed_write_between_reopening_and_confirmation_is_not_the_confirm_receipt(self) -> None:
+        for late in (self.accepted, {'method': 'session.archive', 'params': {'session_id': 'peer'}}):
+            ui, read = self.exercise_fixture(late_writes=(late,), emit_confirmation=False)
+            with (self.subTest(late=late), self.assertRaisesRegex(webui.base.Failure, 'before the native delete'),
+                  patch.object(webui.base, 'wait_for') as wait):
+                webui.exercise_delete_confirmation(ui, 'current', read)
+            ui.click_with_rpc_cursor.assert_called_with('#delete-confirm-btn')
+            wait.assert_not_called()
+            self.assertEqual(read.call_count, 2)
+
+    def test_cancel_rejects_any_lifecycle_write_or_changed_stored_metadata(self) -> None:
+        for writes, after in (
+            ((self.sent,), self.active),
+            (({**self.sent, 'http': 200, 'error': {'code': -32000}},), self.active),
+            (({'method': 'session.archive', 'params': {'session_id': 'peer'}},), self.active),
+            (({'method': 'session.restore', 'params': {'session_id': 'peer'}},), self.active),
+            (({**self.sent, 'params': {**self.sent['params'], 'session_id': 'peer'}},), self.active),
+            ((), {**self.active, 'revision': 4}),
+            ((), self.deleted),
+        ):
+            ui, read = self.exercise_fixture(cancel_writes=writes, after_cancel=after)
+            with self.subTest(writes=writes, after=after), self.assertRaisesRegex(webui.base.Failure, 'delete cancellation'):
+                webui.exercise_delete_confirmation(ui, 'current', read)
+            self.assertEqual(ui.click.call_args_list, [call('#delete-btn'), call('#delete-cancel-btn')])
+
+    def test_confirm_rejects_pending_failed_extra_or_mismatched_receipt(self) -> None:
+        delete = self.accepted
+        result = delete['result']
+        for calls in (
+            [], [self.sent], [delete, self.sent], [delete, {'method': 'session.restore'}],
+            [{**self.sent, 'http': 200, 'error': {'code': -32000}}],
+            [{**delete, 'params': {**self.sent['params'], 'session_id': 'peer'}}],
+            [{**delete, 'result': {**result, 'session_id': 'peer'}}],
+            [{**delete, 'result': {**result, 'operation': {**result['operation'], 'operation_id': 'other'}}}],
+            [{**delete, 'result': {**result, 'metadata': self.active}}],
+        ):
+            with self.subTest(calls=calls), self.assertRaisesRegex(webui.base.Failure, 'delete confirmation'):
+                webui.require_single_confirmed_delete(calls, 'current')
 
 
 class BrowserPluginRestartTests(unittest.TestCase):

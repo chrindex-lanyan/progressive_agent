@@ -533,3 +533,71 @@ def exercise_deep_harness_conflict(ui: Browser, endpoint: str, ensure_tab) -> di
         && reset.params.expected_revision===r+2 && reset.result?.revision===0;
     })(""" + json.dumps([start, before]) + ')')
     return {'revision_before': str(before), 'draft_after_conflict': '36'}
+
+
+def exercise_deep_tools_restart(ui: Browser) -> dict:
+    """A Tools write is pending restart; only an unlocked Runtime page can reset it."""
+    field = '#settings-tools-timeout-ms'
+    ui.click('#settings-tab-tools')
+    start, original = ui.check('tools editor starts at the active startup timeout', """(() => {
+      const rpc=window.smokeObservations.rpc;
+      const r=rpc.findLast(x=>x.method.startsWith('harness.settings.') && x.result)?.result;
+      const t=r?.baseline?.tools?.timeout_ms, e=document.querySelector('#settings-tools-timeout-ms');
+      return r?.source==='config' && r.revision===0 && Number.isSafeInteger(t)
+        && r.effective.tools.timeout_ms===t && r.active.tools.timeout_ms===t && e.value===String(t)
+        && Array.isArray(r.restart_required) && r.restart_required.length===0
+        && e.checkVisibility() && !e.readOnly && !e.disabled && document.querySelector('#settings-restart-banner').hidden
+        && [rpc.length,t];
+    })()""")
+    # One continuous window, including the tab switch and both cancelled confirmations.
+    calls = ('window.smokeObservations.rpc.slice(' + str(start) + ").filter(x=>x.method.startsWith('harness.settings.')||x.method.endsWith('.restart'))")
+
+    def confirm(selector, fragment, *, accept):
+        ui.schedule_click(selector)
+        base.require(fragment in ui.take_alert(accept=accept), 'unexpected native confirmation for ' + selector)
+
+    control = ui.driver.find_element('css selector', field)
+    control.clear()
+    changed = 30000 if original == 30001 else 30001
+    control.send_keys(str(changed))
+    confirm('#settings-save', '需要重启 Core 后才生效', accept=False)
+    ui.check('cancelling tools save keeps the draft and sends no write', calls + ".length===0"
+             "&&document.querySelector('#settings-status').textContent.includes('已取消保存')"
+             "&&document.querySelector('#settings-tools-timeout-ms').value===" + json.dumps(str(changed))
+             + " && !document.querySelector('#settings-save').disabled"
+             "&&document.querySelector('#settings-restart-banner').hidden")
+    confirm('#settings-save', '需要重启 Core 后才生效', accept=True)
+    ui.check('tools save uses native confirmation and shows restart banner', """((rows,t,next) => {
+      const [write]=rows, r=write?.result, banner=document.querySelector('#settings-restart-banner');
+      const status=document.querySelector('#settings-status');
+      return rows.length===1 && write.method==='harness.settings.save' && !write.error && write.params.expected_revision===0
+        && write.params.settings.tools.timeout_ms===next && r?.saved===true && r.revision===1 && r.source==='settings'
+        && r.effective.tools.timeout_ms===next && r.baseline.tools.timeout_ms===t && r.active.tools.timeout_ms===t
+        && r.restart_required?.length===1 && r.restart_required[0]==='tools' && banner.checkVisibility() && banner.textContent.includes('需要重启 Core')
+        && document.querySelector('#settings-tools-timeout-ms').value===String(next) && status.classList.contains('is-ok')
+        && status.textContent.includes('已保存 Harness 设置');
+    })(""" + calls + ',' + json.dumps(original) + ',' + json.dumps(changed) + ')')
+
+    ui.click('#settings-tab-runtime')
+    ui.check('tools restart banner persists across a tab switch', """(() => {
+      const b=document.querySelector('#settings-restart-banner');
+      return b.checkVisibility() && b.textContent.includes('需要重启 Core') && !document.querySelector('#settings-panel-runtime').hidden
+        && document.querySelector('#settings-runtime-max-steps').readOnly && document.querySelector('#settings-reset').disabled;
+    })()""")
+    ui.click('#settings-runtime-edit-toggle')
+    ui.check('explicit runtime unlock enables Harness reset', "!document.querySelector('#settings-runtime-max-steps').readOnly"
+             "&& !document.querySelector('#settings-reset').disabled")
+    confirm('#settings-reset', '恢复服务端启动 Harness 配置', accept=False)
+    ui.check('cancelling tools reset leaves the saved change pending restart', calls + ".length===1"
+             "&&document.querySelector('#settings-system-revision').textContent==='1'"
+             "&&document.querySelector('#settings-restart-banner').checkVisibility()")
+    confirm('#settings-reset', '恢复服务端启动 Harness 配置', accept=True)
+    ui.check('tools reset clears restart banner and restores timeout', """((rows,t) => {
+      const [save,reset]=rows, r=reset?.result, status=document.querySelector('#settings-status');
+      return rows.length===2 && reset.method==='harness.settings.reset' && !reset.error && reset.params.expected_revision===save.result.revision
+        && r?.revision===0 && r.source==='config' && r.effective.tools.timeout_ms===t && r.active.tools.timeout_ms===t
+        && Array.isArray(r.restart_required) && r.restart_required.length===0 && document.querySelector('#settings-restart-banner').hidden
+        && document.querySelector('#settings-tools-timeout-ms').value===String(t) && status.classList.contains('is-ok')
+        && status.textContent.includes('已恢复服务端启动 Harness 配置');
+    })(""" + calls + ',' + json.dumps(original) + ')')
+    return {'native_confirmation': True, 'banner': True}

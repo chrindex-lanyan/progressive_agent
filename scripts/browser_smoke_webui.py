@@ -34,9 +34,9 @@ from browser_smoke_catalog_settings import (enter_model_discovery, exercise_deep
                                            exercise_plugin_status_read, exercise_settings_entry, observed_capabilities)
 from browser_smoke_conversation_layout import exercise_conversation_layout
 from browser_smoke_harness_settings import (capture_skill_settings_layout, check_skill_settings_reads,
-                                            exercise_deep_harness_conflict, exercise_harness_settings, exercise_kb_collapse,
-                                            open_skill_settings, record_deep_settings_context, reset_harness_settings,
-                                            second_settings_tab)
+                                            exercise_deep_harness_conflict, exercise_deep_tools_restart, exercise_harness_settings,
+                                            exercise_kb_collapse, open_skill_settings, record_deep_settings_context,
+                                            reset_harness_settings, second_settings_tab)
 from browser_smoke_kb_archive import exercise_kb_archive
 from browser_smoke_kb_export import exercise_kb_export
 from browser_smoke_kb_graph_relations import (
@@ -3572,37 +3572,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 deep['provider_conflict'] = 'skipped: backend revision absent'
 
             deep_phase = 'tools restart'
-            # Tools save requires a second, explicit confirmation; the restart banner is
-            # rendered outside the Tools panel and must survive tab switches.
-            ensure_tab('tools')
-            base.wait_for('deep tools panel loaded', lambda: ui.js(
-                "return document.querySelector('#settings-tools-timeout-ms').value.length>0;"))
-            tools_original = ui.js("return document.querySelector('#settings-tools-timeout-ms').value;")
-            set_input('#settings-tools-timeout-ms', '30001')
-            ui.schedule_click('#settings-save')
-            tools_alert = ui.take_alert(accept=True)
-            wait_status('已保存 Harness 设置')
-            base.wait_for('tools restart banner visible', lambda: ui.js(
-                "return !document.querySelector('#settings-restart-banner').hidden;"))
-            ui.check('tools save uses native confirmation and shows restart banner', """(() => {
-              const b=document.querySelector('#settings-restart-banner');
-              return !b.hidden && b.textContent.includes('需要重启 Core')
-                && document.querySelector('#settings-tools-timeout-ms').value==='30001'
-                && document.querySelector('#settings-status').classList.contains('is-ok');
-            })()""")
-            ensure_tab('runtime')
-            ui.check('tools restart banner persists across a tab switch', """(() => {
-              const b=document.querySelector('#settings-restart-banner');
-              return !b.hidden && b.textContent.includes('需要重启 Core')
-                && document.querySelector('#settings-panel-runtime').hidden===false;
-            })()""")
-            ui.schedule_click('#settings-reset')
-            ui.take_alert(accept=True)
-            wait_status('已恢复服务端启动 Harness 配置')
-            ui.check('tools reset clears restart banner and restores timeout',
-                     "document.querySelector('#settings-restart-banner').hidden"
-                     "&&document.querySelector('#settings-tools-timeout-ms').value===" + json.dumps(tools_original) + "")
-            deep['tools_restart'] = {'native_confirmation': bool(tools_alert), 'banner': True}
+            deep['tools_restart'] = exercise_deep_tools_restart(ui)
 
             deep_phase = 'dirty guards'
             # Navigation and close retain drafts. Only explicit discard confirms.

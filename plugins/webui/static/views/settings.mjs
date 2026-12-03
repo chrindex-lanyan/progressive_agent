@@ -1724,7 +1724,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     }
     recomputeDirty();
   }
-  function providerNode(provider) {
+  function providerNode(provider, {canEditCredentials, canDiscoverModels}) {
     const card = el(doc, 'section', 'settings-provider');
     card.dataset.providerKey = provider.key;
     const collapsed = collapsedProviders.has(provider.key);
@@ -1758,7 +1758,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     discover.id = fieldId(provider, 'discover');
     discover.setAttribute('aria-haspopup', 'dialog');
     discover.setAttribute('aria-controls', 'settings-discovery-dialog');
-    discover.disabled = !modelDiscoverySupported(state);
+    discover.disabled = !canDiscoverModels;
     discover.title = discover.disabled
       ? '服务端不支持发现模型；服务商设置仍可保存'
       : '显式向该服务商请求模型列表（仅管理 GET；不推理、不自动重试、不自动保存）';
@@ -1777,7 +1777,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       remove.onclick = () => deleteProvider(provider.key);
       actions.append(remove);
     }
-    if (credentialsAvailable()) {
+    if (canEditCredentials) {
       const clear = el(doc, 'button', 'settings-clear-credentials', clearCredentialKeys.has(provider.key) ? '保存时清除密钥' : '清除已保存密钥');
       clear.type = 'button'; clear.id = fieldId(provider, 'clear-credentials');
       clear.onclick = () => clearProviderCredentials(provider.key);
@@ -1813,11 +1813,11 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         recomputeDirty();
       },
       {type: 'password', placeholder: '直接粘贴 API 密钥（服务端私有文件 0600，不回显）',
-       hint: credentialsAvailable()
+       hint: canEditCredentials
          ? 'write-only：只保存到服务端托管文件，成功后清空；空值不覆盖已有凭据。'
          : '当前 Core 不支持托管密钥；直填已禁用。请升级 Core，或继续使用高级环境变量/文件来源。'});
     apiKey.autocomplete = 'new-password';
-    apiKey.disabled = !credentialsAvailable();
+    apiKey.disabled = !canEditCredentials;
     apiKey.value = '';
     for (const [field, label] of [['connect_timeout_ms', '连接超时（毫秒）'],
       ['idle_timeout_ms', '空闲超时（毫秒）'], ['total_timeout_ms', '总超时（毫秒）']]) {
@@ -2050,7 +2050,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     for (const key of [...collapsedProviders]) if (!keys.has(key)) collapsedProviders.delete(key);
     const modelKeys = new Set(draft.providers.flatMap(provider => provider.models.map(model => model.key)));
     for (const key of [...collapsedModels]) if (!modelKeys.has(key)) collapsedModels.delete(key);
-    host.replaceChildren(...draft.providers.map(providerNode));
+    const cardCapabilities = {canEditCredentials: credentialsAvailable(), canDiscoverModels: modelDiscoverySupported(state)};
+    host.replaceChildren(...draft.providers.map(provider => providerNode(provider, cardCapabilities)));
   }
   function renderProviderWarnings() {
     const node = $('settings-provider-warnings'); if (!node) return;

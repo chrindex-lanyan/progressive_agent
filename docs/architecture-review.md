@@ -82,7 +82,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 ### Tier 2：中等结构收敛（低～中风险，大幅压低长期维护成本）
 
-1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。[设置中心单次刷新](#settings-sync-tabs)和[技能列表的单次渲染](#skills-render-capabilities)已合并重复判断，不跨刷新缓存；[接入设置的草稿与修订](#ingress-read-source)不跨读取来源复用。
+1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。[设置中心单次刷新](#settings-sync-tabs)、[服务商卡片](#provider-card-render-capabilities)和[技能列表](#skills-render-capabilities)已分别在一次刷新或渲染内合并重复判断，不跨次缓存；[接入设置的草稿与修订](#ingress-read-source)不跨读取来源复用。
 2. **附件上传：当前保留分块协议**。现有双进程路径可以传送整件编码后超过单帧的附件。[容量与取舍](#attachment-upload-transport)区分了放宽帧、临时文件句柄和 S-4 进程内直调；本项不下线公开 RPC。
 3. **受管入口：保留可选 Loopback 握手**。只有替代路径通过验收且兼容范围得到确认，才按[退役条件](#managed-loopback-retirement)删除。
 4. **跨会话历史：保留现有来源检查**。直接授权是否应覆盖间接来源，仍是[待产品决定的问题](#history-grant-decision)，不是删除检查的指令。
@@ -116,6 +116,12 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 **设置中心的单次能力刷新（已收敛）**：[页签列表](../plugins/webui/static/views/settings.mjs#L2465-L2477)在一次同步刷新内只生成一次。[入口显示、Provider／资料库清理和导航渲染](../plugins/webui/static/views/settings.mjs#L2682-L2729)共用这份结果。接入设置与插件状态共用一个页签，却不是同一项能力：[撤销 `plugin.status` 的回归](../plugins/webui/tests/frontend/settings-center.test.mjs#L814-L841)确认接入页仍打开、原状态被清空，即使随后恢复能力，先前请求的迟到结果也不能重新显示；显式重读才能显示新状态。页签列表不跨刷新保存，[读、保存与重置](../plugins/webui/static/views/settings.mjs#L2731-L2757)仍按当下能力判断。
 
 在同一 Node 前端夹具中依次切换 11 组直连和工作台公告。前后入口、活动页、页签及面板的显隐、读写按钮状态一致，关闭弹窗时的每次刷新均为零 RPC。夹具统计的能力集合查询次数在直连完整配置下由 124 降为 84，宿主与工作区能力不完整且分属两端时由 69 降为 34；这是单次刷新的查询量，不是耗时或公开方法数。本项未改公告或宿主／工作区路由，未验证真实旧版配对。
+
+<a id="provider-card-render-capabilities"></a>
+
+**服务商目录：展示时共用判断，操作时重查。** [非空目录](../plugins/webui/static/views/settings.mjs#L2045-L2055)每次渲染只判断一次模型发现能力、一次托管凭据能力，供所有卡片设置按钮、输入框和提示；空目录不查。两项仍独立，凭据判断保留原读取来源及响应后备。渲染结果不用于授权：[交互回归](../plugins/webui/tests/frontend/settings.test.mjs#L1634-L1661)中，读取响应未单独声明凭据支持时，撤销两项公告后，旧控件不能打开或开始发现，也不能把输入或清除操作记入草稿；再次渲染反映新状态。
+
+11 组合成前端场景中，改前改后的相关控件、文案与 RPC 一致。直连 32 张卡片时，单次渲染的凭据能力集合查询从 **96 次降为 1 次**，发现能力查询从 **32 次降为 1 次**；这是内存查询，不是网络请求或耗时。276 项相关前端测试通过。隔离 Firefox 连接新构建的 WebUI 和回环 Core，实测打开一张卡片，只读目录一次，没有设置写入、模型发现、推理或探测。未改变能力公告；未验证真实旧版配对。
 
 <a id="skills-render-capabilities"></a>
 

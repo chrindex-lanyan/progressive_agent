@@ -1631,6 +1631,35 @@ test('direct API key is write-only, sent in credentials and cleared without DOM 
   assert.equal(JSON.stringify(cleared.params.catalog).includes(secret), false);
 });
 
+test('provider card actions recheck optional capabilities before the next render', async t => {
+  const optional = ['provider.settings.credentials', 'provider.models.discover'];
+  // The get response does not advertise credential support independently of capabilities.
+  const f = fixture(t, defaultHandler, {capabilities: [...SETTINGS_CAPABILITIES, ...optional]});
+  await f.view.open();
+  const prefix = 'settings-provider-' + f.view.draft().providers[0].key + '-';
+  const field = name => descendants(f.node('settings-providers')).find(node => node.id === prefix + name);
+  const input = field('api-key'), clear = field('clear-credentials'), discover = field('discover');
+  assert.equal(input.disabled, false);
+  assert.equal(discover.disabled, false);
+  discover.onclick();
+  assert.equal(f.view.discoveryOpen(), true);
+
+  for (const capability of optional) f.state.capabilities.delete(capability);
+  assert.equal(await f.view.startDiscovery(), false);
+  f.view.cancelDiscovery();
+  discover.onclick();
+  assert.equal(f.view.discoveryOpen(), false);
+  input.value = 'synthetic-input'; input.oninput({target: input});
+  clear.onclick();
+  assert.equal(f.view.hasDirty(), false);
+  assert.deepEqual(f.calls.map(call => call.method), ['provider.settings.get']);
+
+  f.view.collapseAll({quiet: true}); // Rebuild cards without a capability sync or a fresh response.
+  assert.equal(field('api-key').disabled, true);
+  assert.equal(field('clear-credentials'), undefined);
+  assert.equal(field('discover').disabled, true);
+});
+
 test('old Core disables direct key and never sends credentials fields', async t => {
   const f = fixture(t);
   await f.view.load();

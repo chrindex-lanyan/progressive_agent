@@ -25,7 +25,7 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 import browser_smoke as base
@@ -1627,29 +1627,32 @@ def exercise_jobs(ui, endpoint, token, workspace, downloads, core, temp, fixture
     ])
 
 
-def require_single_confirmed_delete(writes: list[dict[str, Any]], session_id: str) -> dict[str, Any]:
-    base.require(len(writes) == 1, 'delete confirmation must send exactly one session lifecycle request')
+def lifecycle_writes(ui: Browser, start: int, end: int | None = None) -> list[dict[str, Any]]:
+    return ui.js('return window.smokeObservations.rpc.slice(arguments[0],arguments[1]??undefined)'
+                 '.filter(c=>arguments[2].includes(c.method));',
+                 start, end, ['session.archive', 'session.delete', 'session.restore'])
+
+
+def require_single_lifecycle_receipt(writes: list[dict[str, Any]], session_id: str, *,
+                                     action: Literal['delete', 'restore']) -> dict[str, Any]:
+    label, expected = ('delete confirmation', 'deleted') if action == 'delete' else ('session restore', 'active')
+    base.require(len(writes) == 1, label + ' must send exactly one session lifecycle request')
     call = writes[0]
     params, result = call.get('params') or {}, call.get('result') or {}
     operation, metadata = result.get('operation') or {}, result.get('metadata') or {}
     operation_id = params.get('operation_id')
-    base.require(call['method'] == 'session.delete' and call.get('http') == 200
+    base.require(call['method'] == 'session.' + action and call.get('http') == 200
                  and not call.get('error') and not call.get('transportError')
                  and params.get('session_id') == result.get('session_id') == session_id
                  and operation.get('session_id') == metadata.get('session_id') == session_id
                  and isinstance(operation_id, str) and bool(operation_id) and operation.get('operation_id') == operation_id
-                 and operation.get('action') == {'type': 'delete'} and metadata.get('lifecycle') == 'deleted',
-                 'delete confirmation requires a successful receipt for the same session and operation')
-    return metadata
+                 and operation.get('action') == {'type': action} and metadata.get('lifecycle') == expected,
+                 label + ' requires a successful receipt for the same session and operation')
+    return result
 
 
 def exercise_delete_confirmation(ui: Browser, session_id: str,
                                  read_metadata: Callable[[], dict[str, Any]]) -> None:
-    def lifecycle_writes(start: int, end: int | None = None) -> list[dict[str, Any]]:
-        return ui.js('return window.smokeObservations.rpc.slice(arguments[0],arguments[1]??undefined)'
-                     '.filter(c=>arguments[2].includes(c.method));',
-                     start, end, ['session.archive', 'session.delete', 'session.restore'])
-
     before = read_metadata()
     base.require(before.get('session_id') == session_id and before.get('lifecycle') == 'active'
                  and type(before.get('revision')) is int, 'delete cancellation needs an active scoped baseline')
@@ -1658,22 +1661,45 @@ def exercise_delete_confirmation(ui: Browser, session_id: str,
     ui.click('#delete-cancel-btn')
     ui.check('delete cancellation unchanged', "document.querySelector('#delete-confirm').hidden&&document.querySelector('#manage-lifecycle').textContent==='活跃'")
     after_cancel = read_metadata()
-    base.require(not lifecycle_writes(cancel_start), 'delete cancellation issued a session lifecycle write')
+    base.require(not lifecycle_writes(ui, cancel_start), 'delete cancellation issued a session lifecycle write')
     base.require(after_cancel == before, 'delete cancellation changed stored session metadata')
 
     ui.click('#delete-btn')
-    base.require(not lifecycle_writes(cancel_start), 'opening the delete confirmation issued a session lifecycle write')
+    base.require(not lifecycle_writes(ui, cancel_start), 'opening the delete confirmation issued a session lifecycle write')
     confirm_start, _ = ui.click_with_rpc_cursor('#delete-confirm-btn')
-    base.require(not lifecycle_writes(cancel_start, confirm_start),
+    base.require(not lifecycle_writes(ui, cancel_start, confirm_start),
                  'session lifecycle write issued before the native delete confirmation click')
     ui.check('lifecycle deleted', "document.querySelector('#manage-lifecycle').textContent==='已删除'")
     ui.check('deleted read-only', "document.querySelector('#composer-input').disabled")
     # The page can receive the lifecycle notification before the HTTP reply arrives.
     base.wait_for('delete confirmation RPC reply', lambda: any(
-        'http' in call or call.get('transportError') for call in lifecycle_writes(confirm_start)))
+        'http' in call or call.get('transportError') for call in lifecycle_writes(ui, confirm_start)))
     after_confirm = read_metadata()
-    receipt = require_single_confirmed_delete(lifecycle_writes(confirm_start), session_id)
-    base.require(after_confirm == receipt, 'confirmed delete receipt differs from stored session metadata')
+    receipt = require_single_lifecycle_receipt(lifecycle_writes(ui, confirm_start), session_id, action='delete')
+    base.require(after_confirm == receipt['metadata'], 'confirmed delete receipt differs from stored session metadata')
+
+
+def exercise_session_restore(ui: Browser, session_id: str, read_state: Callable[[], dict[str, Any]], *,
+                             previous_lifecycle: Literal['archived', 'deleted']) -> None:
+    observed_from = ui.js('return window.smokeObservations.rpc.length;')
+    before = read_state().get('metadata') or {}
+    base.require(before.get('session_id') == session_id and before.get('lifecycle') == previous_lifecycle
+                 and type(before.get('revision')) is int, 'restore needs a scoped inactive baseline')
+    start, _ = ui.click_with_rpc_cursor('#restore-btn')
+    base.require(not lifecycle_writes(ui, observed_from, start), 'session lifecycle write before native restore click')
+    base.wait_for('session restore RPC reply', lambda: any(
+        'http' in call or call.get('transportError') for call in lifecycle_writes(ui, start)))
+    after = read_state()
+    receipt = require_single_lifecycle_receipt(lifecycle_writes(ui, start), session_id, action='restore')
+    metadata = receipt['metadata']
+    base.require(receipt.get('requires_resume') is True and receipt.get('already_recorded', False) is False
+                 and type(metadata.get('revision')) is int and metadata['revision'] == before['revision'] + 1,
+                 'restore needs a new revision with explicit resume still required')
+    base.require(after.get('metadata') == metadata and (after.get('controls') or {}).get('user_stopped') is True
+                 and (after.get('effective_controls') or {}).get('user_stopped') is True
+                 and 'active_run_id' in after and after['active_run_id'] is None,
+                 'restored state must match the receipt and remain stopped without an active run')
+    ui.report['checks'].append('native restore from ' + previous_lifecycle + ' matches stopped stored state')
 
 
 def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report):
@@ -1811,11 +1837,15 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     reselect(sid1)
     ui.panel('#management-panel')
     lifecycle('archived')
-    ui.click('#restore-btn')
+
+    def read_restore_state() -> dict[str, Any]:
+        return api.rpc('session.state', scope_one)
+
+    exercise_session_restore(ui, sid1, read_restore_state, previous_lifecycle='archived')
     lifecycle('active')
     stopped('archive restore does not resume')
     exercise_delete_confirmation(ui, sid1, lambda: api.rpc('session.metadata', scope_one))
-    ui.click('#restore-btn')
+    exercise_session_restore(ui, sid1, read_restore_state, previous_lifecycle='deleted')
     lifecycle('active')
     stopped('delete restore does not resume')
     count(3, 'lifecycle operations no model request')

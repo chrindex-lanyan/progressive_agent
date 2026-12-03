@@ -82,7 +82,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 ### Tier 2：中等结构收敛（低～中风险，大幅压低长期维护成本）
 
-1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。[设置中心单次刷新](#settings-sync-tabs)、[服务商卡片](#provider-card-render-capabilities)、[技能列表](#skills-render-capabilities)和[工作区归档面板](#workspace-lifecycle-render-capabilities)已分别在一次刷新或渲染内合并重复判断，不跨次缓存；[自动化任务列表](#automation-list-focus)也重查能力，但状态未变时保留按钮和焦点。[接入设置的草稿与修订](#ingress-read-source)不跨读取来源复用。
+1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。[设置中心单次刷新](#settings-sync-tabs)、[服务商卡片](#provider-card-render-capabilities)、[技能列表](#skills-render-capabilities)和[工作区归档面板](#workspace-lifecycle-render-capabilities)已分别在一次刷新或渲染内合并重复判断，不跨次缓存；[自动化任务列表](#automation-list-focus)也重查能力，但状态未变时保留按钮和焦点。[通用能力按钮](#generic-capability-paint)只写入发生变化的属性。[接入设置的草稿与修订](#ingress-read-source)不跨读取来源复用。
 2. **附件上传：当前保留分块协议**。现有双进程路径可以传送整件编码后超过单帧的附件。[容量与取舍](#attachment-upload-transport)区分了放宽帧、临时文件句柄和 S-4 进程内直调；本项不下线公开 RPC。
 3. **受管入口：保留可选 Loopback 握手**。只有替代路径通过验收且兼容范围得到确认，才按[退役条件](#managed-loopback-retirement)删除。
 4. **跨会话历史：保留现有来源检查**。直接授权是否应覆盖间接来源，仍是[待产品决定的问题](#history-grant-decision)，不是删除检查的指令。
@@ -142,6 +142,12 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 **自动化任务列表：无关重绘不再打断键盘操作。** 原先在列表中按 Tab 选中按钮后，[页面重绘](../plugins/webui/static/app.mjs#L63)会替换所有任务行，焦点随之丢失。现在[面板](../plugins/webui/static/automations.mjs#L45-L76)每次绘制都重新判断按钮是否可用；若仍是同一批记录、四种行操作的可用状态也没变，就保留原节点。显式刷新读到新记录仍会更新，切会话仍清空旧行和草稿。[回归测试](../plugins/webui/tests/frontend/automations.test.mjs#L60-L88)覆盖撤销查看结果能力、操作进行中和修订冲突；显示状态不代替发请求时的能力检查。
 
 隔离 Firefox 加载实际面板和 32 条只读样本：一次普通重绘从替换 32 行变为零替换，128 个按钮均保留，Tab 选中的按钮仍有焦点。面板的能力集合查询从 140 次降至 5 次，这是内存查询，不是网络请求。对照只读取两批样本，未启动 Core 调度器、创建任务或连接 Provider；不据此判断任务是否按时执行。
+
+<a id="generic-capability-paint"></a>
+
+**通用能力按钮：每次重查声明，只写变化的属性。** [通用绘制](../plugins/webui/static/views/dom.mjs#L6-L17)每次遍历对同一能力只查一次，不跨次缓存。它按按钮当前的禁用状态和提示更新；首次仍显式写入空提示，以免继承父节点的提示。[回归测试](../plugins/webui/tests/frontend/capability-controls.test.mjs#L17-L51)覆盖能力原地变动、新增按钮、更换能力标记和控件被其他视图改写。专属视图仍可进一步禁用按钮，例如已结束的作业不能再等待。
+
+隔离 Firefox 对照包含 19 个模板控件和 64 条合成作业的 128 个按钮。状态未变时，通用遍历对能力集合的查询从 147 次降为 18 次，浏览器记录的 `disabled` / `title` 属性变更从 213 条降为 0；撤销、恢复等待能力时，每次只更新对应的 64 个按钮。这里计数的是通用遍历，不是整页耗时、网络请求或授权检查。
 
 <a id="skills-render-capabilities"></a>
 

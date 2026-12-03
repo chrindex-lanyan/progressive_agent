@@ -97,7 +97,7 @@ from browser_smoke_team_queue import (
     exercise_narrow_team_queue,
 )
 from browser_smoke_usage import capture_history_body, exercise_history_usage, exercise_session_replay
-from browser_smoke_viewport import capture_viewport_target, narrow_viewport
+from browser_smoke_viewport import capture_viewport_target, exercise_deep_mobile_layout, narrow_viewport
 
 # Required operator capabilities for this fixture; unrelated additions are allowed.
 FULL_WIRING_REQUIRED_CAPABILITIES = (
@@ -253,13 +253,20 @@ class Browser:
             self.driver.execute_script("window.gBrowser.selectedBrowser.browsingContext.fullZoom = arguments[0];",
                                        script_args=[scale])
 
-    def set_narrow_viewport(self, width):
+    def set_site_zoom(self, scale):
+        # The isolated profile's native site zoom survives a real reload; reset removes it.
+        with self.driver.using_context(self.driver.CONTEXT_CHROME):
+            self.driver.execute_script('return arguments[0]===1 ? window.FullZoom.reset() : window.FullZoom.setZoom(arguments[0]);',
+                                       script_args=[scale], sandbox=None)
+
+    def set_narrow_viewport(self, width, *, reloadable=False):
         self.driver.set_window_rect(width=width, height=900)
-        # Headless Firefox may clamp the window. Use an exact Gecko zoom step.
         zoomed = self.js('return window.innerWidth;') != width
         if zoomed:
-            self.driver.set_window_rect(width=round(width * 4 / 3), height=900)
-            self.set_page_zoom(4 / 3)
+            # Firefox persists site zoom to two decimals. Use an exact storable factor for reloads.
+            scale, apply = (1.25, self.set_site_zoom) if reloadable else (4 / 3, self.set_page_zoom)
+            self.driver.set_window_rect(width=round(width * scale), height=900)
+            apply(scale)
         return zoomed
 
     def check(self, label, expression):
@@ -3668,53 +3675,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                                'readonly_after': readonly_after}
 
             deep_phase = 'mobile layout'
-            # 420px load and desktop→420 resize: drawer must not cover the chat; the
-            # settings dialog must remain inside the viewport with a scrollable body.
-            ui.driver.set_window_rect(width=420, height=900)
-            ui.driver.navigate(refresh_url)
-            base.wait_for('420 load restored selected session', lambda: ui.js(
-                "return document.querySelector('#app-view')&&!document.querySelector('#app-view').hidden"
-                "&&document.querySelector('#session-list .session-item.is-selected');"))
-            ui.js("window.smokeObservations=window.smokeObservations||{preview:false,previewSeparated:false,queue:false,errors:0,scripts:document.scripts.length,images:document.images.length,rpc:[]};")
-            ui.check('420px load collapses sidebar and keeps chat clear', """(() => {
-              const sidebar=document.querySelector('#session-sidebar'),chat=document.querySelector('#chat-section');
-              const sr=sidebar.getBoundingClientRect(),cr=chat.getBoundingClientRect();
-              const hidden=getComputedStyle(sidebar).display==='none';
-              return sidebar.classList.contains('collapsed') && hidden
-                && document.documentElement.scrollWidth<=document.documentElement.clientWidth+1
-                && cr.left<=1 && cr.width>300;
-            })()""")
-            ui.open_workspace_settings(js=True)
-            ensure_tab('system')
-            base.wait_for('mobile system settings loaded', lambda: ui.js(
-                "return document.querySelector('#settings-panel-system').hidden===false"
-                "&&document.querySelector('#settings-system-data-dir').textContent!=='不可得';"))
-            ui.check('420px settings dialog fits viewport with scrollable body', """(() => {
-              const d=document.querySelector('#settings-dialog'),body=d.querySelector(':scope > .settings-body');
-              const dr=d.getBoundingClientRect();
-              return d.open===true && dr.height<=window.innerHeight && dr.width<=window.innerWidth
-                && getComputedStyle(body).overflowY==='auto'
-                && body.scrollHeight>body.clientHeight;
-            })()""")
-            click_js('#settings-close')
-            ui.driver.set_window_rect(width=1440, height=1000); time.sleep(0.35)
-            ui.driver.set_window_rect(width=420, height=900); time.sleep(0.45)
-            ui.check('desktop-to-420 resize collapses sidebar without covering chat', """(() => {
-              const sidebar=document.querySelector('#session-sidebar'),chat=document.querySelector('#chat-section');
-              const sr=sidebar.getBoundingClientRect(),cr=chat.getBoundingClientRect();
-              return sidebar.classList.contains('collapsed') && getComputedStyle(sidebar).display==='none'
-                && document.documentElement.scrollWidth<=document.documentElement.clientWidth+1
-                && cr.left<=1 && cr.width>300;
-            })()""")
-            ui.driver.set_window_rect(width=844, height=390); time.sleep(0.45)
-            ui.check('rotation to landscape keeps chat usable without horizontal overflow', """(() => {
-              const sidebar=document.querySelector('#session-sidebar'),chat=document.querySelector('#chat-section');
-              const sr=sidebar.getBoundingClientRect(),cr=chat.getBoundingClientRect();
-              return document.documentElement.scrollWidth<=document.documentElement.clientWidth+1
-                && cr.width>300 && (getComputedStyle(sidebar).display==='none'||sr.right<=cr.left+1);
-            })()""")
-            ui.driver.set_window_rect(width=1440, height=1000)
-            deep['mobile'] = {'load_width': 420, 'resized_from_desktop': True, 'rotation': '844x390'}
+            deep['mobile'] = exercise_deep_mobile_layout(ui, refresh_url, session_id, ensure_tab, observe)
 
             deep_phase = 'approval countdown'
             def countdown_seconds(text):

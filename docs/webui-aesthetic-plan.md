@@ -90,5 +90,5 @@
    - `#pending-approval-dock` 紧邻 `#composer-form` 下方（`dock.top >= composer.bottom - 1`）；
    - `#sidebar-resizer`/`#inspector-resizer` 维持 `--sidebar-width: 280px`、`--inspector-width: 360px` 复位；
    - `#settings-compaction-l1-enabled` 保持原生正方形复选框（`|w - h| <= 1`），`.settings-grid-aligned` 保持 `subgrid` 对齐；
-   - 全断点（`1440px`～`360px`）零水平溢出，`#chat-meta` 保持 `animationName === 'none'` 且宽 `>= 160px`。
+   - 全断点（`1440px`～`360px`）零水平溢出，`#chat-meta` 保持 `animationName === 'none'` 且宽 `>= 160px`。[移动布局深测](architecture-review.md#browser-smoke-deep-mobile-viewport)只覆盖其中两个断点，不代替全断点验收。
 4. **CSP 与资产白名单**：不新增外链/内联样式、不改 `transport.rs` CSP、`assets.rs` 零新增条目。

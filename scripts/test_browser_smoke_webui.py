@@ -1217,5 +1217,43 @@ class ProviderDefaultReceiptTests(unittest.TestCase):
                     self.check(rows, action)
 
 
+class DeepMobileViewportTests(unittest.TestCase):
+    def test_reload_uses_site_zoom_only_when_clamped_and_restores_on_error(self):
+        for native in (True, False):
+            with self.subTest(native=native):
+                ui = webui.Browser(Mock(), {})
+                with (patch.object(ui, 'js', return_value=420 if native else 500),
+                      patch.object(ui, 'set_site_zoom') as site, patch.object(ui, 'set_page_zoom') as page,
+                      self.assertRaisesRegex(RuntimeError, 'reload interrupted'),
+                      webui.narrow_viewport(ui, 420, reloadable=True)):
+                    raise RuntimeError('reload interrupted')
+                self.assertEqual(site.call_args_list, [] if native else [call(1.25), call(1)])
+                page.assert_not_called()
+                sizes = [(420, 900)] + ([] if native else [(525, 900)]) + [(1440, 1000)]
+                self.assertEqual(ui.driver.set_window_rect.call_args_list, [call(width=w, height=h) for w, h in sizes])
+
+    def test_landscape_failure_does_not_return_receipt_and_restores_desktop(self):
+        ui = Mock()
+        ui.set_narrow_viewport.return_value = True
+        def js(script, *args):
+            if '[outerHeight,innerHeight]' in script:
+                return [900, 814]
+            if 'innerWidth>1000' in script:
+                return [1440, 914]
+            return True
+        ui.js.side_effect = js
+        ui.check.side_effect = [[420, 651], [420, 651], [420, 611], webui.base.Failure('landscape mismatch')]
+        observe, tab = Mock(), Mock()
+        with self.assertRaisesRegex(webui.base.Failure, 'landscape mismatch'):
+            webui.exercise_deep_mobile_layout(ui, 'http://fixture/#session=s', 's', tab, observe)
+        ui.driver.refresh.assert_called_once_with()
+        observe.assert_called_once_with(ui)
+        tab.assert_called_once_with('system')
+        ui.set_site_zoom.assert_called_once_with(1)
+        ui.set_page_zoom.assert_called_once_with(1)
+        self.assertEqual(ui.driver.set_window_rect.call_args_list,
+                         [call(width=w, height=h) for w, h in [(1440, 1000), (844, 900), (844, 476), (1440, 1000)]])
+
+
 if __name__ == "__main__":
     unittest.main()

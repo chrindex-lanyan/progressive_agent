@@ -7,6 +7,7 @@ import random
 import struct
 import uuid
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 
 import browser_smoke as base
@@ -126,10 +127,14 @@ def replace_draft_text(ui, selector, text):
     ui.type(selector, text)
 
 
-def snapshot_upload_preview(ui, output, preview):
+@contextmanager
+def image_preview_frames(ui, output, preview, *, uploaded):
+    """Capture both measured frames; keep the narrow viewport until the caller exits."""
     def capture(screen, width):
-        name = 'image-upload-' + screen
-        measured = ui.check(name + ' shows the complete original and both controls inside the conversation viewport', """((selector,width) => {
+        name = ('image-upload-' if uploaded else 'image-input-') + screen
+        label = (name + ' shows the complete original and both controls inside the conversation viewport'
+                 if uploaded else 'image ' + screen + ' fits without overflow')
+        measured = ui.check(label, """((selector,width) => {
           const panel=document.querySelector(selector), scroll=panel?.closest('#conversation-scroll');
           if(!scroll||innerWidth!==width||!matchMedia('(width: '+width+'px)').matches)return false;
           panel.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
@@ -157,7 +162,7 @@ def snapshot_upload_preview(ui, output, preview):
     with narrow_viewport(ui, 438):
         # Keep the original portrait window height without undoing width calibration.
         ui.driver.set_window_rect(height=1000)
-        return [desktop, capture('narrow', 438)]
+        yield [desktop, capture('narrow', 438)]
 
 
 def exercise_uploads(ui, owned, downloads, output, report, observe, fixture, original):
@@ -364,7 +369,8 @@ def exercise_uploads(ui, owned, downloads, output, report, observe, fixture, ori
           &&x.params.reference?.sha256===arguments[0].sha256&&x.params.reference?.bytes===arguments[0].bytes);""",
                            refs[label]), 'preview did not read the saved upload digest')
         if label == 'png':
-            screenshots.extend(snapshot_upload_preview(ui, output, selected + ' .image-preview'))
+            with image_preview_frames(ui, output, selected + ' .image-preview', uploaded=True) as frames:
+                screenshots.extend(frames)
         link = selected + ' .image-preview a'
         extension = '.png' if label == 'png' else '.jpg'
         filename = 'image-' + refs[label]['sha256'][:12] + extension
@@ -471,26 +477,35 @@ def exercise_images(ui, endpoint, token, workspace, downloads, output, report, o
         return
     ui.click('#send-btn')
     ui.check('image original accepted and model completed', "document.querySelector('#transcript-list').textContent.includes('IMAGE ORIGINAL RECEIVED')&&document.querySelector('#run-active').textContent==='—'")
-    ui.check('image original metadata displayed without automatic fetch', "document.querySelector('#transcript-list .input-image').textContent.includes('images/original.png')&&document.querySelector('#transcript-list .input-image').textContent.includes('160 × 96')&&!document.querySelector('#transcript-list .input-image img')&&!window.smokeObservations.rpc.some(x=>x.method==='session.asset')")
+    event_id = ui.check('image original metadata displayed without automatic fetch', """(() => {
+      const cards=document.querySelectorAll('#transcript-list .input-image'), card=cards[0];
+      return cards.length===1&&card.textContent.includes('images/original.png')&&card.textContent.includes('160 × 96')
+        &&!card.querySelector('img')&&!window.smokeObservations.rpc.some(x=>x.method==='session.asset')
+        &&card.closest('[data-event-id]')?.dataset.eventId;
+    })()""")
+    card = '#transcript-list [data-event-id=' + json.dumps(event_id) + '] .input-image'
     ui.check('image retry keeps operation and clears acknowledged paths', """(() => {const calls=window.smokeObservations.rpc.filter(x=>x.method==='session.submit');return calls.length===2&&calls[0].params.operation_id===calls[1].params.operation_id&&calls[0].error&&calls[1].result&&calls[1].params.images.length===1&&calls[1].params.images[0].path==='images/original.png'&&document.querySelector('#composer-images').value==='';})()""")
     (images / 'original.png').write_bytes(b'changed after acceptance')
-    ui.click('#transcript-list .input-image > button')
-    ui.check('image original preview survives changed workspace file', """(() => {const image=document.querySelector('#transcript-list .input-image img');return image?.complete&&image.naturalWidth===160&&image.naturalHeight===96&&image.src.startsWith('blob:')&&document.querySelector('#transcript-list .input-image').textContent.includes('原图校验通过');})()""")
-    ui.click('#transcript-list .image-preview a')
+    ui.click(card + ' > button')
     filename = 'image-' + hashlib.sha256(original).hexdigest()[:12] + '.png'
+    preview = card + ' .image-preview:has(img[alt="images/original.png"]):has(a[download=' + json.dumps(filename) + '])'
+    ui.check('image original preview survives changed workspace file', """(() => {
+      const panel=document.querySelector(%s), image=panel?.querySelector('img');
+      return image?.complete&&image.naturalWidth===160&&image.naturalHeight===96&&image.src.startsWith('blob:')
+        &&panel.closest('.input-image').textContent.includes('原图校验通过');
+    })()""" % json.dumps(preview))
+    ui.click(preview + ' a')
     target = Path(downloads) / filename
     base.wait_for('original image downloaded', lambda: target.is_file())
     base.require(target.read_bytes() == original, 'download changed original bytes')
     ui.check('image transcript never exposes inline base64', "window.smokeObservations.rpc.filter(x=>x.method==='session.transcript'&&x.result).every(x=>!JSON.stringify(x.result).includes('image_inputs')&&!JSON.stringify(x.result).includes('data_base64'))")
     if not ui.js("return document.querySelector('#composer-attachment-area').hidden;"):
         ui.click('#composer-attachment-toggle')
-    for label, width in [('desktop', 1440), ('narrow', 438)]:
-        ui.driver.set_window_rect(width=width, height=1000)
-        ui.js("document.querySelector('#transcript-list .input-image').scrollIntoView({block:'center'});return true;")
-        ui.snapshot(output, 'image-input-' + label, width, 1000, follow_bottom=False)
-        ui.check('image ' + label + ' fits without overflow', "document.documentElement.scrollWidth<=innerWidth+1&&document.querySelector('#transcript-list .image-preview img').getBoundingClientRect().right<=innerWidth+1")
-    ui.click('#transcript-list .image-preview button')
-    ui.check('image preview closes without changing history', "!document.querySelector('#transcript-list .image-preview img')&&document.querySelector('#transcript-list').textContent.includes('IMAGE ORIGINAL RECEIVED')")
+    with image_preview_frames(ui, output, preview, uploaded=False):
+        ui.click(preview + ' button')
+        ui.check('image preview closes without changing history', """innerWidth===438&&matchMedia('(width: 438px)').matches
+          &&document.querySelector(%s)?.textContent.includes('images/original.png')&&!document.querySelector('#transcript-list .image-preview img')
+          &&document.querySelector('#transcript-list').textContent.includes('IMAGE ORIGINAL RECEIVED')""" % json.dumps(card))
     with fixture.lock:
         base.require(fixture.count == 1 and fixture.image_verified and fixture.errors == 0, 'image loopback verification failed')
     base.require(ui.js('return window.smokeObservations.errors;') == 0, 'image browser error')

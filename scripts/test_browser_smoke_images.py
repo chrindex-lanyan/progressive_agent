@@ -5,13 +5,15 @@ import json
 import os
 import threading
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call, patch
 
 from browser_smoke import Failure
 from browser_smoke_images import (PRIMARY_IMAGE_PATH, PRIMARY_IMAGE_PROMPT, PRIMARY_IMAGE_RESULT,
-                                  image_reply, png_bytes, primary_image_reply, replace_draft_text,
-                                  snapshot_upload_preview, upload_jpeg, upload_png)
+                                  exercise_images, image_preview_frames, image_reply, png_bytes, primary_image_reply,
+                                  replace_draft_text, upload_jpeg, upload_png)
 
 
 def message(parts):
@@ -33,7 +35,9 @@ class BrowserImageFixtureTests(unittest.TestCase):
         sizes = [[1440, 914], [438, 686]]
         ui.check.side_effect = sizes
         preview = '[data-smoke-upload-original="png"] .image-preview'
-        files = snapshot_upload_preview(ui, None, preview)
+        with image_preview_frames(ui, None, preview, uploaded=True) as files:
+            self.assertEqual(ui.mock_calls[-1], call.snapshot(None, 'image-upload-narrow', 438, 1000,
+                                                             preserve_scroll=True, expected_size=sizes[1]))
         names = ['image-upload-desktop', 'image-upload-narrow']
         self.assertEqual(files, [name + '.png' for name in names])
         label = ' shows the complete original and both controls inside the conversation viewport'
@@ -50,6 +54,43 @@ class BrowserImageFixtureTests(unittest.TestCase):
             self.assertIn('innerWidth!==width', expression)
             self.assertIn("matchMedia('(width: '+width+'px)').matches", expression)
             self.assertTrue(expression.endswith(f'({json.dumps(preview)},{width})'))
+
+    def test_path_preview_stays_narrow_through_close_and_restores_on_history_failure(self):
+        ui = Mock()
+        event_id = 'path-event'
+        original = png_bytes()
+        filename = 'image-' + hashlib.sha256(original).hexdigest()[:12] + '.png'
+        def check(label, expression):
+            if label == 'image original metadata displayed without automatic fetch':
+                return event_id
+            if label == 'image preview closes without changing history':
+                raise Failure('history failed')
+            return [438, 686] if label == 'image narrow fits without overflow' else [1440, 914]
+        ui.check.side_effect = check
+        with TemporaryDirectory() as root, patch('browser_smoke_images.base.ROOT', Path(root)), \
+                patch.dict(os.environ, {'PA_SMOKE_IMAGE_UPLOADS': '0'}):
+            workspace = Path(root) / 'tmp' / 'workspace'
+            workspace.mkdir(parents=True)
+            (Path(root) / filename).write_bytes(original)
+            with self.assertRaisesRegex(Failure, 'history failed'):
+                exercise_images(ui, '', '', workspace, root, None, {}, Mock(), SimpleNamespace(lock=threading.Lock(), count=0))
+        close = ui.click.call_args.args[0]
+        self.assertTrue(close.endswith(' button'))
+        self.assertIn(event_id, close)
+        self.assertIn(filename, close)
+        self.assertIn('images/original.png', close)
+        preview = json.dumps(close.removesuffix(' button'))
+        for label, width in [('desktop', 1440), ('narrow', 438)]:
+            check, = [c for c in ui.check.call_args_list if c.args[0] == f'image {label} fits without overflow']
+            self.assertTrue(check.args[1].endswith(f'({preview},{width})'))
+        self.assertEqual(ui.mock_calls[-9:], [
+            call.snapshot(None, 'image-input-desktop', 1440, 1000, preserve_scroll=True, expected_size=[1440, 914]),
+            call.set_narrow_viewport(438), call.driver.set_window_rect(height=1000),
+            call.check('image narrow fits without overflow', ANY),
+            call.snapshot(None, 'image-input-narrow', 438, 1000, preserve_scroll=True, expected_size=[438, 686]),
+            call.click(close), call.check('image preview closes without changing history', ANY),
+            call.set_page_zoom(1), call.driver.set_window_rect(width=1440, height=1000),
+        ])
 
     def test_replace_draft_text_clears_the_restored_value_before_typing(self):
         ui = Mock()

@@ -14,7 +14,7 @@ import warnings
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -366,17 +366,23 @@ class BrowserSkillsFixtureTests(unittest.TestCase):
             self.assertIn("[runtime.skills.extra_dirs]", text)
             self.assertIn('team = "' + str(roots["extra"]) + '"', text)
 
-    def test_focused_firefox_path_uses_selection_and_keeps_settings_reads_separate(self) -> None:
-        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
-        for needle in (
-            "PA_SMOKE_SKILLS", "def install_skills_fixture", "def append_skills_config", "def exercise_skills",
-            "exercise_skill_selection(ui, endpoint, token, sid, Path(workspace), fixture)",
-            "#settings-skills-disabled", "#settings-skills-diagnostic-scope",
-            "check_skill_settings_reads(ui, first_open, cached=False)",
-            "check_skill_settings_reads(ui, reopened, cached=True)",
-        ):
-            self.assertIn(needle, source)
-        self.assertNotIn("tmp/deepseek.test-api-key.txt", source)
+    def test_skills_journey_dispatch_requires_explicit_opt_in(self) -> None:
+        for value in (None, '0', '1'):
+            env = {} if value is None else {'PA_SMOKE_SKILLS': value}
+            with (self.subTest(value=value), tempfile.TemporaryDirectory() as directory,
+                  patch.dict(os.environ, env, clear=True),
+                  patch.object(webui, 'exercise_skills', autospec=True) as skills,
+                  patch.object(webui, 'exercise_ui', autospec=True) as default):
+                root, driver, fixture, report = Path(directory), Mock(), object(), {'stage': 'dispatch'}
+                driver.execute_script.return_value = {}
+                workspace, downloads = root / 'workspace', root / 'downloads'
+                webui.exercise(driver, 'endpoint', 'token', workspace, downloads, 'core', root, fixture, root, report)
+                if value == '1':
+                    default.assert_not_called()
+                    skills.assert_called_once_with(ANY, 'endpoint', 'token', workspace, fixture, root, report, webui.observe)
+                else:
+                    skills.assert_not_called()
+                    default.assert_called_once_with(ANY, 'endpoint', 'token', workspace, downloads, 'core', root, fixture, root, report)
 
     def test_skill_settings_windows_count_requests_at_emission(self) -> None:
         before = ['session.command', 'session.submit', 'session.skills.read']
@@ -387,7 +393,7 @@ class BrowserSkillsFixtureTests(unittest.TestCase):
         def visit(methods, *, cached=False, call=None):
             ui = Mock(report={'skills': {'session_id': 'sid', 'snapshot_v1': {'selection_event_id': 'last'}}, 'checks': []})
             ui.js.side_effect = [before + methods, receipt if call is None else call]
-            webui.check_skill_settings_reads(ui, len(before), cached=cached)
+            harness_settings.check_skill_settings_reads(ui, len(before), cached=cached)
             if cached:
                 self.assertEqual(ui.js.call_count, 1)
             else:
@@ -437,22 +443,10 @@ class BrowserSkillsFixtureTests(unittest.TestCase):
         self.assertIn("else:\n            exercise_ui", source)
         self.assertIn("if skills_fixture_enabled() and '--config' in argv:", source)
 
-    def test_webui_configuration_diagnostics_and_capability_contract(self) -> None:
-        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
-        for needle in (
-            "session.state.configuration",
-            "#model-config-source",
-            "#model-capabilities",
-            "prompt_source",
-            "prompt_bytes",
-            "unavailable_reason",
-            "context_window",
-            "default_thinking_level",
-            "settings_valid",
-        ):
-            self.assertIn(needle, source)
-        self.assertIn("state_call['result']['configuration']", source)
-        self.assertIn("configuration.capabilities missing", source)
+    def test_skills_driver_does_not_reference_local_provider_key_file(self) -> None:
+        for module in (webui, skill_selection):
+            with self.subTest(module=module.__name__):
+                self.assertNotIn("tmp/deepseek.test-api-key.txt", Path(module.__file__).read_text(encoding="utf-8"))
 
     def test_debug_ui_asset_rendering_test_migrated_to_webui(self) -> None:
         source = (ROOT / "scripts" / "test_ui_rendering.js").read_text(encoding="utf-8")
@@ -937,7 +931,7 @@ class SkillViewportTests(unittest.TestCase):
         first, second = [438, 601], [438, 611]
         ui.check.side_effect = [first, second]
         with patch('browser_smoke_harness_settings.open_skill_settings', return_value=73) as reopen:
-            self.assertEqual(webui.capture_skill_settings_layout(ui, None), 73)
+            self.assertEqual(harness_settings.capture_skill_settings_layout(ui, None), 73)
         reopen.assert_called_once_with(ui, cached=True)
         ui.set_narrow_viewport.assert_called_once_with(438)
         self.assertEqual([call.args[1] for call in ui.snapshot.call_args_list],
@@ -960,7 +954,7 @@ class SkillViewportTests(unittest.TestCase):
         ui.snapshot.side_effect = [None, webui.base.Failure('PNG dimensions differ')]
         with patch('browser_smoke_harness_settings.open_skill_settings'), self.assertRaisesRegex(
                 webui.base.Failure, 'PNG dimensions differ'):
-            webui.capture_skill_settings_layout(ui, None)
+            harness_settings.capture_skill_settings_layout(ui, None)
         self.assertNotIn('narrow_438', ui.report['skills'])
         ui.set_page_zoom.assert_called_once_with(1)
         ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)

@@ -180,6 +180,8 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 [冻结断言](../scripts/browser_smoke_skill_selection.py#L117-L137)要求快照引用**最后一次重选的事件**，不是首次选择、清除或快照自身的 ID。三个同名技能中，冻结正文只含项目版本 V1，散列与正文一致。临时项目清单改为 V2 后，实时目录显示新描述；再次读取的整份冻结快照保持不变。
 
+[完整技能旅程](../scripts/browser_smoke_skill_selection.py#L141-L261)现与选择、冻结检查同处一处；主驱动保留临时夹具设置和模式分派。[入口测试](../scripts/test_browser_smoke_webui.py#L369-L390)直接调用分派：未设置或设为 `0` 走默认旅程，只有 `1` 进入技能旅程。归并后用同一对二进制复验，31 项检查同名同序，3 张截图同名同序同尺寸，模型夹具仍收到 3 次请求、零探测。未重跑完整默认旅程。
+
 首轮冻结不证明设置面板只读；[首次打开与缓存重开](#browser-smoke-skill-panel-reads)单独验收。
 
 <a id="browser-smoke-skill-panel-reads"></a>

@@ -35,8 +35,7 @@ from browser_smoke_catalog_settings import (enter_model_discovery, exercise_plug
                                            exercise_plugin_status_read, exercise_settings_entry, observed_capabilities)
 from browser_smoke_conversation_layout import exercise_conversation_layout
 from browser_smoke_deep_settings import exercise_deep_settings
-from browser_smoke_harness_settings import (capture_skill_settings_layout, check_skill_settings_reads, exercise_harness_settings,
-                                            exercise_kb_collapse, open_skill_settings, reset_harness_settings)
+from browser_smoke_harness_settings import exercise_harness_settings, exercise_kb_collapse, reset_harness_settings
 from browser_smoke_kb_archive import exercise_kb_archive
 from browser_smoke_kb_export import exercise_kb_export
 from browser_smoke_kb_graph_relations import (
@@ -75,7 +74,7 @@ from browser_smoke_provider_continuation import (
 )
 from browser_smoke_search_allow import exercise_search_allow
 from browser_smoke_skill_selection import (SKILLS_EXTRA_BODY, SKILLS_PROJECT_BODY_V1, SKILLS_USER_BODY,
-                                          exercise_skill_selection, skills_manifest)
+                                          exercise_skills, skills_manifest)
 from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE, CHROME_PRUNE_MODE, GOAL_MODE, THINKING_MODE,
                                             exercise_approval_dock, exercise_automatic_title, exercise_chrome_prune,
                                             exercise_goal, exercise_personal_plan, exercise_thinking,
@@ -905,7 +904,7 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
             from browser_smoke_kb_history import exercise_kb_history
             exercise_kb_history(ui, endpoint, token, workspace, output, report, observe)
         elif skills_fixture_enabled():
-            exercise_skills(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report)
+            exercise_skills(ui, endpoint, token, workspace, fixture, output, report, observe)
         elif jobs_fixture_enabled():
             exercise_jobs(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report)
         elif questions_fixture_enabled():
@@ -972,129 +971,6 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
             (output / 'browser-evidence.json').write_text(json.dumps(evidence, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
             report['evidence'] = str((output / 'browser-evidence.json').relative_to(base.ROOT))
 
-
-
-def exercise_skills(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report):
-    """Focused real-Core/Firefox H-02 acceptance. Never touches a real provider."""
-    report['boundaries'] = {
-        'provider': 'local loopback mock', 'real_s1': False, 'full_m5': False,
-        'skills_fixture': 'temporary workspace + HOME + extra roots',
-        'old_core_browser': False,
-    }
-    report['stage'] = 'skills: login'
-    ui.driver.set_window_rect(width=1440, height=1000)
-    ui.driver.navigate(endpoint)
-    ui.check('login form', "!!document.querySelector('#token-input')")
-    observe(ui)
-    ui.type('#token-input', token)
-    ui.click('#login-btn')
-    ui.check('skills login and capability', "!document.querySelector('#app-view').hidden && (window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result.capabilities||[]).includes('session.skills')")
-    ui.type('#session-title', 'Skills browser acceptance')
-    ui.click('#create-session-btn')
-    ui.check('skills session created', "document.querySelectorAll('#session-list .session-item').length===1")
-    ui.click('#session-list .session-item')
-    ui.check('skills session selected', "!!document.querySelector('#session-list .is-selected') && !document.querySelector('#composer-input').disabled")
-    sid = ui.js("return document.querySelector('#session-list .is-selected').dataset.sessionId;")
-    base.require(isinstance(sid, str) and sid, 'skills session id missing')
-    report['skills'] = {'session_id': sid}
-
-    exercise_skill_selection(ui, endpoint, token, sid, Path(workspace), fixture)
-
-    # Settings/session surfaces are still intact after skills operations.
-    first_open = open_skill_settings(ui, cached=False)
-    ui.check('runtime settings exposes configured skills', """(() => {
-      const fields=document.querySelector('#settings-skills-fields');
-      return fields?.getClientRects().length>0
-        && document.querySelector('#settings-skills-disabled').value.includes('extra.team:hidden')
-        && [...document.querySelectorAll('#settings-skills-extra-list input')].some(e=>e.value==='team');
-    })()""")
-    ui.click('#settings-skills-advanced details > summary')
-    ui.check('runtime diagnostics scope is visible',
-             "document.querySelector('#settings-skills-diagnostic-scope').getClientRects().length>0"
-             "&&document.querySelector('#settings-skills-diagnostic-scope').textContent.trim().length>0"
-             "&&!document.querySelector('#settings-skills-diagnostics img, #settings-skills-diagnostics script')")
-    ui.click('#settings-close')
-    base.wait_for('skills settings closes', lambda: ui.js("return document.querySelector('#settings-dialog')?.open!==true;"))
-    ui.check('skills operations preserve selected session', "document.querySelector('#session-list .is-selected')?.dataset.sessionId===" + json.dumps(sid))
-
-    check_skill_settings_reads(ui, first_open, cached=False)
-
-    # The contract itself is already in the session.state response; no new RPC.
-    state_call = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='session.state'&&x.result);")
-    contract = state_call['result']['configuration']
-    for key in ('available', 'recovered', 'settings_valid', 'prompt_source', 'prompt_bytes', 'unavailable_reason'):
-        base.require(key in contract, 'session.state.configuration missing ' + key)
-    for key in ('context_window', 'context_window_source', 'max_output_tokens', 'vision', 'thinking', 'thinking_levels', 'default_thinking_level', 'tools'):
-        base.require(key in contract['capabilities'], 'configuration.capabilities missing ' + key)
-    report['skills']['configuration_contract'] = {
-        'available': contract['available'], 'recovered': contract['recovered'],
-        'settings_valid': contract['settings_valid'],
-        'prompt_source': contract['prompt_source'], 'prompt_bytes': contract['prompt_bytes'],
-        'unavailable_reason': contract['unavailable_reason'],
-        'capabilities': sorted(contract['capabilities']),
-    }
-
-    # Current-session computed configuration comes only from the already loaded
-    # session.state.configuration; opening this inspector panel sends no RPC.
-    rpc_count_before = ui.js("return window.smokeObservations.rpc.length;")
-    ui.panel('#model-panel')
-    base.wait_for('computed configuration diagnostics loaded', lambda: ui.js(
-        "return document.querySelector('#model-config-source').textContent.includes('session.state.configuration');"))
-    ui.check('computed configuration fields are complete and text-only', """(() => {
-      const byId=id=>document.querySelector('#model-config-'+id)?.textContent??'';
-      return byId('available')==='true' && byId('recovered')==='true'
-        && byId('settings_valid')==='true'
-        && byId('prompt_source')!=='缺失' && byId('prompt_source').length>0
-        && byId('prompt_bytes')!=='缺失' && /^\\d+$/.test(byId('prompt_bytes'))
-        && (byId('unavailable_reason')==='null（无）'||byId('unavailable_reason')==='缺失')
-        && ['context_window','context_window_source','max_output_tokens','vision','thinking','thinking_levels','default_thinking_level','tools']
-          .every(k=>!!document.querySelector('#model-capabilities [data-capability="'+k+'"]'))
-        && document.querySelectorAll('#model-capabilities [data-capability]').length>=8
-        && !document.querySelector('#model-config-diagnostics img, #model-capabilities img');
-    })()""")
-    configuration = ui.js("""return (() => {
-      const caps={};
-      for(const row of document.querySelectorAll('#model-capabilities [data-capability]'))
-        caps[row.dataset.capability]={text:row.querySelector('dd')?.textContent??'',label:row.querySelector('dt')?.textContent??'',missing:row.dataset.missing};
-      return {source:document.querySelector('#model-config-source').textContent,
-        available:document.querySelector('#model-config-available').textContent,
-        recovered:document.querySelector('#model-config-recovered').textContent,
-        settings_valid:document.querySelector('#model-config-settings_valid').textContent,
-        prompt_source:document.querySelector('#model-config-prompt_source').textContent,
-        prompt_bytes:document.querySelector('#model-config-prompt_bytes').textContent,
-        unavailable_reason:document.querySelector('#model-config-unavailable_reason').textContent,
-        caps};
-    })()""")
-    report['skills']['configuration'] = configuration
-    base.require(configuration['prompt_bytes'].isdigit(), 'prompt_bytes is not a number')
-    base.require(configuration['caps']['context_window']['text'].isdigit(), 'context_window is not shown')
-    base.require(configuration['caps']['tools']['text'] in ('true','false'), 'tools is not shown')
-    base.require(all(value['missing']=='false' for value in configuration['caps'].values()), 'known capability field missing')
-    base.require(ui.js("return window.smokeObservations.rpc.length;") == rpc_count_before,
-                 'computed configuration diagnostics issued a new RPC')
-    report['checks'].append('computed configuration fields and capabilities')
-    if not ui.js("return document.querySelector('#model-diagnostics').open;"):
-        ui.click('#model-diagnostics > summary')
-    report['stage'] = 'skills narrow viewport evidence'
-    reopened = capture_skill_settings_layout(ui, output)
-    ui.snapshot(output, 'desktop-dialog-skills', 1440, 1000, verify=False)
-    check_skill_settings_reads(ui, reopened, cached=True)
-    base.require(fixture.count == fixture.attempts == report['skills']['model_requests']
-                 and fixture.rejected == fixture.errors == fixture.probes == fixture.probe_rejected == 0,
-                 'settings visits invoked the provider')
-    marker = (Path(workspace) / 'skill-executed').exists()
-    base.require(not marker, 'temporary skill script marker appeared during settings visits')
-    report['skills']['script_executed'] = marker
-    report['checks'].extend([
-        'skills live source-qualified metadata',
-        'skills disabled list',
-        'skills ambiguous refusal',
-        'skills canonical select',
-        'skills clear',
-        'skills refresh',
-        'skills frozen snapshot',
-        'skills settings/session preserved',
-    ])
 
 def exercise_questions(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report):
     """Focused real-Core/Firefox H-10 acceptance; loopback model only."""

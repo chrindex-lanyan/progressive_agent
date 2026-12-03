@@ -863,11 +863,19 @@ pub(crate) fn validate_response(
     Ok(())
 }
 
-// In streamed output_text, an explicit null logprobs is an absent placeholder.
+// Only these optional placeholders in streamed completed items mean absence.
 // Validate stored carriers and raw replay requests without this normalization.
-fn strip_null_text_logprobs(item: &mut Value) {
-    if item.get("type").and_then(Value::as_str) != Some("message") {
+fn normalize_streamed_item(item: &mut Value) {
+    let Some(item) = item.as_object_mut() else {
         return;
+    };
+    match item.get("type").and_then(Value::as_str) {
+        Some("reasoning") if item.get("content").is_some_and(Value::is_null) => {
+            item.remove("content");
+            return;
+        }
+        Some("message") => {}
+        _ => return,
     }
     let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) else {
         return;
@@ -989,7 +997,7 @@ impl Stream {
         let state = self.observe(index, id, kind)?;
         if done {
             let mut item = value.clone();
-            strip_null_text_logprobs(&mut item);
+            normalize_streamed_item(&mut item);
             validate_item_shape(&item, false)?;
             if state.done.is_some() {
                 return Err(fail("protocol", "duplicate_output_item"));
@@ -1093,7 +1101,7 @@ impl Stream {
         // Bound the incoming output before discarding optional placeholders.
         validate_output_limit(output)?;
         let mut output = output.clone();
-        output.iter_mut().for_each(strip_null_text_logprobs);
+        output.iter_mut().for_each(normalize_streamed_item);
         project_output(&output, carrier_accepts_unencrypted_output(&self.carrier))?;
         for (index, item) in output.iter().enumerate() {
             if let Some(id) = item["id"].as_str()

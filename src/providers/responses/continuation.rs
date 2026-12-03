@@ -224,7 +224,7 @@ fn validate_item_shape(item: &Value, require_encryption: bool) -> Result<(), Pro
     Ok(())
 }
 
-fn normalized(output: &[Value], accept_unencrypted: bool) -> Result<Value, ProviderError> {
+fn validate_output_limit(output: &[Value]) -> Result<(), ProviderError> {
     if output.is_empty()
         || output.len() > MAX_ITEMS
         || serde_json::to_vec(output)
@@ -234,6 +234,15 @@ fn normalized(output: &[Value], accept_unencrypted: bool) -> Result<Value, Provi
     {
         return Err(fail("protocol", "continuation_limit"));
     }
+    Ok(())
+}
+
+fn normalized(output: &[Value], accept_unencrypted: bool) -> Result<Value, ProviderError> {
+    validate_output_limit(output)?;
+    project_output(output, accept_unencrypted)
+}
+
+fn project_output(output: &[Value], accept_unencrypted: bool) -> Result<Value, ProviderError> {
     let mut ids = HashSet::new();
     let mut call_ids = HashSet::new();
     let mut text = String::new();
@@ -854,6 +863,24 @@ pub(crate) fn validate_response(
     Ok(())
 }
 
+// In streamed output_text, an explicit null logprobs is an absent placeholder.
+// Validate stored carriers and raw replay requests without this normalization.
+fn strip_null_text_logprobs(item: &mut Value) {
+    if item.get("type").and_then(Value::as_str) != Some("message") {
+        return;
+    }
+    let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for part in parts.iter_mut().filter_map(Value::as_object_mut) {
+        if part.get("type").and_then(Value::as_str) == Some("output_text")
+            && part.get("logprobs").is_some_and(Value::is_null)
+        {
+            part.remove("logprobs");
+        }
+    }
+}
+
 // The terminal item controls replay. Some endpoints supply encryption only
 // there, and a function item id may be absent from either envelope. No
 // other field or mutually present identity can change.
@@ -961,11 +988,13 @@ impl Stream {
             .ok_or_else(|| fail("protocol", "continuation_item_identity"))?;
         let state = self.observe(index, id, kind)?;
         if done {
-            validate_item_shape(value, false)?;
+            let mut item = value.clone();
+            strip_null_text_logprobs(&mut item);
+            validate_item_shape(&item, false)?;
             if state.done.is_some() {
                 return Err(fail("protocol", "duplicate_output_item"));
             }
-            state.done = Some(value.clone());
+            state.done = Some(item);
         } else {
             if state.added || state.done.is_some() {
                 return Err(fail("protocol", "duplicate_output_item"));
@@ -1061,7 +1090,11 @@ impl Stream {
             .get("output")
             .and_then(Value::as_array)
             .ok_or_else(|| fail("incomplete", "continuation_output_missing"))?;
-        normalized(output, carrier_accepts_unencrypted_output(&self.carrier))?;
+        // Bound the incoming output before discarding optional placeholders.
+        validate_output_limit(output)?;
+        let mut output = output.clone();
+        output.iter_mut().for_each(strip_null_text_logprobs);
+        project_output(&output, carrier_accepts_unencrypted_output(&self.carrier))?;
         for (index, item) in output.iter().enumerate() {
             if let Some(id) = item["id"].as_str()
                 && self.ids.get(id).is_some_and(|prior| *prior != index as u64)
@@ -1087,7 +1120,7 @@ impl Stream {
                 return Err(fail("protocol", "continuation_output_mismatch"));
             }
         }
-        self.output = Some(output.clone());
+        self.output = Some(output);
         Ok(())
     }
 

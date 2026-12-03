@@ -86,6 +86,8 @@ OpenAI Chat Completions 对选中的挡位发送顶层 `reasoning_effort`；目�
 
 选中受保护的 effort 时，请求发送 `reasoning.effort` 与 `include=["reasoning.encrypted_content"]`，不接受 DeepSeek 式布尔映射。设置页「Responses 推理强度」可直接添加端点支持的标准挡位，也可把自定义名 `careful` 映射到 `medium` 后选为模型默认。会话工具只列出 Core 验证通过的挡位；协议可投影不代表端点能产生可续接密文，实际能力须用工具结果回填后的请求验收，见 [OpenAI reasoning 文档](https://developers.openai.com/api/docs/guides/reasoning)。 当前 PA 不发送 `reasoning.summary`，也不会把 Responses 的 `summary_text` 投影到聊天；回放保留的 `summary` 与加密字段不等同于实时可见的思考正文。
 
+受保护的 Responses 流仅将 `response.output_item.done` 和 `response.completed` 中消息 `output_text` 的 `logprobs:null` 视为省略：它不改变可见文本，不写入续接载体，下一请求也不发送该空值。依据是[阿里云公开流式示例](https://www.alibabacloud.com/help/zh/model-studio/compatibility-with-openai-responses-api#code-block-4)中的字段形状，以及 [OpenAI SDK 的可选 `logprobs`](https://github.com/openai/openai-python/blob/138e3d14c4bff1322e5c96de711e272bebb77cc2/src/openai/types/responses/response_output_text.py)。示例中的正文有删节；离线夹具采用一致的合成正文和密文、工具哨兵，不代表真实端点的加密续接验收。数组（含空数组）原样保留；`annotations:null`、别处的未知字段或完成帧的实际差异仍拒绝。原终态大小上限、载体与裸请求校验不变。
+
 responses_dynamic_tools 和 responses_configuration_updates 是两个独立、默认关闭的模型能力；旧式 ProviderConfig 同样支持。仅用于 Responses 且选中挡位已有 effort 映射。设置页在“高级模型配置”中分别提供动态工具和思考挡位续接开关；新建/发现模型保持关闭，旧 Core 未提供的字段不补写。
 
 对于已验证支持原样回放、但不总是返回密文的 Responses 网关，可在该模型显式设置 `responses_unencrypted_reasoning_replay = true`，或在“高级模型配置”开启对应开关。默认关闭，仅对非 `none` 的推理请求生效；始终保留 `store:false` 并请求密文，不切换服务端历史。完整终态的推理条目缺少或返回 `null` 密文时才放行，按原顺序在同一端点和模型回放；损坏条目、冲突、空串密文与终态缺失仍拒绝。模式绑定到冻结续接记录，启用或关闭后请新建会话。

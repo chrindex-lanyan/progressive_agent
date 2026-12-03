@@ -411,6 +411,147 @@ fn continuation_configuration_updates_preserve_legacy_and_independent_tool_optin
 }
 
 #[test]
+fn continuation_null_text_logprobs_match_absence_in_both_frames() {
+    let config = config();
+    let first = build_request(&config, &history(), &tools()).unwrap();
+    // Published Responses output_text shape, with synthetic text and neighbors.
+    let message = json!({"type":"message","id":"msg_1","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":"checking","annotations":[]}]});
+    let replay = |done_null, terminal_null| {
+        let mut done = message.clone();
+        let mut final_item = message.clone();
+        if done_null {
+            done["content"][0]["logprobs"] = Value::Null;
+        }
+        if terminal_null {
+            final_item["content"][0]["logprobs"] = Value::Null;
+        }
+        let output = vec![reasoning("rs_1"), final_item, call()];
+        let completion = collect(
+            &first,
+            vec![
+                json!({"type":"response.content_part.done","output_index":1,"item_id":"msg_1",
+                    "content_index":0,"part":done["content"][0]}),
+                json!({"type":"response.output_item.done","output_index":1,"item":done}),
+                terminal(output),
+            ],
+        )?;
+        validate_message(&completion.message)?;
+        validate_metadata(&completion.message, &completion.metadata)?;
+        let mut messages = history();
+        messages.extend([
+            completion.message.clone(),
+            json!({"role":"tool","tool_call_id":"call_1","content":"synthetic result"}),
+        ]);
+        let second = build_request(&config, &messages, &tools())?;
+        validate_body(&config, &second)?;
+        Ok::<_, ProviderError>((completion, second))
+    };
+    let (expected, expected_body) = replay(false, false).unwrap();
+    assert_eq!(
+        expected.message[FIELD]["output"],
+        json!([reasoning("rs_1"), message, call()])
+    );
+    assert_eq!(expected.message["content"], "checking");
+    for (done_null, terminal_null) in [(true, false), (false, true), (true, true)] {
+        let (actual, body) = replay(done_null, terminal_null).unwrap();
+        assert_eq!(actual.message, expected.message);
+        assert_eq!(actual.metadata, expected.metadata);
+        assert_eq!(body.to_string(), expected_body.to_string());
+    }
+
+    let mut tampered = expected.message;
+    tampered[FIELD]["output"][1]["content"][0]["logprobs"] = Value::Null;
+    assert_eq!(
+        failed(validate_message(&tampered)).code(),
+        "continuation_content_part"
+    );
+    let mut raw = expected_body;
+    let message_index = first["input"].as_array().unwrap().len() + 1;
+    raw["input"][message_index]["content"][0]["logprobs"] = Value::Null;
+    assert_eq!(
+        failed(validate_body(&config, &raw)).code(),
+        "continuation_content_part"
+    );
+}
+
+#[test]
+fn continuation_null_text_logprobs_do_not_mask_completed_item_differences() {
+    let body = build_request(&config(), &history(), &tools()).unwrap();
+    let replay = |done, final_item| {
+        collect(
+            &body,
+            vec![
+                json!({"type":"response.output_item.done","output_index":0,"item":done}),
+                terminal(vec![final_item]),
+            ],
+        )
+    };
+    let mut null = text("msg_1", "answer");
+    null["content"][0]["logprobs"] = Value::Null;
+    for entries in [
+        json!([]),
+        json!([{"token":"answer","logprob":-0.25,"bytes":[97,110,115,119,101,114],"top_logprobs":[]}]),
+    ] {
+        let mut populated = null.clone();
+        populated["content"][0]["logprobs"] = entries;
+        let completion = replay(populated.clone(), populated.clone()).unwrap();
+        assert_eq!(completion.message[FIELD]["output"][0], populated);
+        for (done, final_item) in [(null.clone(), populated.clone()), (populated, null.clone())] {
+            assert_eq!(
+                failed(replay(done, final_item)).code(),
+                "continuation_output_mismatch"
+            );
+        }
+    }
+    assert_eq!(
+        failed(replay(null.clone(), text("msg_1", "different"))).code(),
+        "continuation_output_mismatch"
+    );
+    for (field, value) in [("logprobs", json!({})), ("annotations", Value::Null)] {
+        let mut invalid = null.clone();
+        invalid["content"][0][field] = value;
+        assert_eq!(
+            failed(replay(invalid.clone(), null.clone())).code(),
+            "continuation_content_part"
+        );
+        assert_eq!(
+            failed(replay(null.clone(), invalid)).code(),
+            "continuation_content_part"
+        );
+    }
+    for mut other in [reasoning("rs_1"), call()] {
+        other["logprobs"] = Value::Null;
+        assert_eq!(
+            failed(collect(&body, vec![terminal(vec![other, null.clone()])])).code(),
+            "continuation_unknown_field"
+        );
+    }
+    let mut missing = reasoning("rs_1");
+    missing["encrypted_content"] = Value::Null;
+    assert_eq!(
+        failed(collect(&body, vec![terminal(vec![null, missing])])).code(),
+        "continuation_encrypted_content_missing"
+    );
+}
+
+#[test]
+fn continuation_null_text_logprobs_count_towards_raw_output_limit() {
+    let body = build_request(&config(), &history(), &tools()).unwrap();
+    let mut visible = text("msg_1", "");
+    let overhead = serde_json::to_vec(std::slice::from_ref(&visible))
+        .unwrap()
+        .len();
+    visible["content"][0]["text"] = json!("x".repeat(MAX_BYTES - overhead));
+    // Removing this field would bring the output back to exactly MAX_BYTES.
+    visible["content"][0]["logprobs"] = Value::Null;
+    assert_eq!(
+        failed(collect(&body, vec![terminal(vec![visible])])).code(),
+        "continuation_limit"
+    );
+}
+
+#[test]
 fn continuation_preserves_complete_order_across_tool_results_and_new_user() {
     let config = config();
     let mut messages = history();

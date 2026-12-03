@@ -54,7 +54,7 @@
 
 1. **放宽外部预览版本与库链接（已落实）**：[DEF-TOOL-07](defects.md) 已去除默认的 Poppler / LibreOffice 精确版本与 build ID 钉死。Office bundle 的配置扫描与预览前复核共用[同目录相对共享库链接规则](development.md#office-preview-plugin)，只读断网隔离不变；[Office 真机完整验收仍待测](implementation/todo.md#real-acceptance-readiness)。
 2. **修复 `PATH` 误杀 & 放宽无网沙箱白名单（已落实）**：不再把宿主机 `PATH` 当单路径查 `..`。经验证的 Linux Bubblewrap 工作区沙箱接受[系统 Cargo 的 `test` / `build` / `check`](../src/tools/backend/workspace_sandbox/linux.rs#L62-L76) 不写 `--offline`，显式 `--offline` / `--locked` 仍可用；[断网启动](../src/tools/backend/workspace_sandbox/linux.rs#L104-L122)、[只读写入审批与无隔离的人审闸门](../src/tools/backend/host.rs#L1043-L1084)及验证脚本的离线要求不变。
-3. **按证据放宽上游续接 & 删除运行时双构包自审**：已兼容 [Anthropic 的普通工具直调附注及文本起始块的空引用](implementation/provider-notes.md#anthropic-continuation)。其余新增字段须先用协议夹具证明可安全忽略或保真透传，不放宽签名、密文、工具路由及冻结载体校验。[Chat 发包前的整包重建和深比较已移除](#chat-request-admission)，裸 JSON 拒绝边界不变。
+3. **按证据放宽上游续接 & 删除运行时双构包自审**：已兼容 [Anthropic 的普通工具直调附注及文本起始块的空引用](implementation/provider-notes.md#anthropic-continuation)，以及 [Responses 完成帧中 `output_text` 的空 `logprobs`](implementation/provider-notes.md#responses-continuation)。其余新增字段须先用协议夹具证明可安全忽略或保真透传，不放宽签名、密文、工具路由及冻结载体校验。[Chat 发包前的整包重建和深比较已移除](#chat-request-admission)，裸 JSON 拒绝边界不变。
 4. **解放启动 `reconcile()` 与日志读取**：[已确认日志不再重复同步](#startup-journal-sync)，[一致的事件索引不再重写](#startup-event-index)；[会话分页复用稳定的已验证日志](#live-journal-pages)，真实代际碰撞的防护保留。
 5. **计数断言已清理，兼容短名待决**：不再按固定能力总数判定兼容性。现有 14 个短名不随测试清理删除；何时可退役、须保留哪些正式方法，见 [PR-0 兼容门禁](tier3-slimming-plan.md#pr-0-compatibility)。
 

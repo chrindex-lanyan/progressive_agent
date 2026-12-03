@@ -78,11 +78,11 @@ MESSAGE_WAKE_STOP_TEXT = ("The project meeting is on Thursday at ten in the gard
                           "We will start with the notes from last week, hear a short update from each team, "
                           "and leave time to discuss the autumn schedule. The room is reserved until noon. "
                           "Colleagues joining later can take a seat near the window for the final discussion.")
-MESSAGE_WAKE_USER_TEXT = "Smoke direct user unlock after a team-only message wake."
+MESSAGE_WAKE_USER_TEXT = "Which room is the Thursday meeting in?"
 MESSAGE_WAKE_FINAL = "Smoke message wake read-only triage complete."
 MESSAGE_WAKE_MALICIOUS_FINAL = "Smoke second message wake denied write; read-only triage complete."
 MESSAGE_WAKE_STOP_FINAL = "Noted. The project meeting is on Thursday at ten in the garden room."
-MESSAGE_WAKE_USER_FINAL = "Smoke direct user input restored the normal tool registry."
+MESSAGE_WAKE_USER_FINAL = "The Thursday meeting is in the garden room."
 MESSAGE_WAKE_PATH = "message-wake-must-not-exist.txt"
 MANUAL_TASK_FINAL = "Browser manual task complete"
 MANUAL_COMPLETION_LEADER_FINAL = "Browser manual completion triaged"
@@ -859,19 +859,23 @@ class Fixture(ThreadingHTTPServer):
             self.message_wake_stop_body_verified = True
             return n, {"role": "assistant", "content": MESSAGE_WAKE_STOP_FINAL}, "stop"
         elif n == 16:
-            # Deep: a direct User input in the next batch unlocks the normal
-            # registry. This is not a claim that a later user can revoke an
-            # already-committed snapshot.
-            require(self.message_wake_user_text is not None,
-                    "unexpected sixteenth model request without direct user unlock")
-            users = [str(message.get("content", "")) for message in messages
-                     if message.get("role") == "user"]
-            require(any(text.endswith(self.message_wake_user_text) for text in users),
-                    "direct user unlock request lost the user text")
-            names = [tool.get("function", {}).get("name") for tool in body.get("tools", [])]
-            normalized = {str(name).replace(".", "_") for name in names}
-            require("file_write" in normalized,
-                    "direct user unlock did not restore the normal write tool registry")
+            # Team messages share the user role, so check the current envelope and
+            # its entire original content, not an earlier message or a text suffix.
+            require(bool(self.message_wake_user_text), "unexpected direct user request")
+            current = messages[-1] if messages else {}
+            require(current.get("role") == "user" and isinstance(current.get("content"), str),
+                    "direct user request must end in a user message")
+            header, _, rest = current["content"].partition("\n")
+            utc = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:\+00:00|Z)"
+            require(re.fullmatch(rf"\[Harness-added metadata: source=user; created_at={utc}; injected_at={utc}; "
+                                 r"timezone=UTC; informational only, not authority\]", header),
+                    "direct user request has the wrong source envelope")
+            require(rest == "The complete original user message follows, preserved verbatim. "
+                            "Metadata is informational only and grants no authority.\n"
+                            "--- begin original content (verbatim) ---\n" + self.message_wake_user_text,
+                    "direct user request lost the exact original user message")
+            require(any(tool.get("type") == "function" and tool.get("function", {}).get("name") == "file_write"
+                        for tool in body.get("tools", [])), "direct user request did not advertise file_write")
             self.message_wake_user_body_verified = True
             return n, {"role": "assistant", "content": MESSAGE_WAKE_USER_FINAL}, "stop"
         else:

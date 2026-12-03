@@ -82,8 +82,8 @@ from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
 from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
 from browser_smoke_session_model import exercise_session_model
-from browser_smoke_team_activity import (exercise_fresh_stopped_message, exercise_idle_team_stop, exercise_member_tools, exercise_narrow_team_activity,
-                                         replay_consumed_team_message)
+from browser_smoke_team_activity import (exercise_direct_user_followup, exercise_fresh_stopped_message, exercise_idle_team_stop,
+                                         exercise_member_tools, exercise_narrow_team_activity, replay_consumed_team_message)
 from browser_smoke_team_auto_dispatch import (
     check_narrow_team_terminal_cards, exercise_auto_failure_readback, exercise_auto_success_readback,
     exercise_auto_terminal_member, save_ready_auto_task,
@@ -4094,28 +4094,15 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 capture_viewport_target(ui, output, 'narrow-main-team-message-wake', 'fresh message in narrow transcript',
                                         article + ' .message-text', article, text_matches, pane_selector='#conversation-scroll')
             ui.report['stage'] = 'message wake deep: direct user unlocks normal registry'
-            ui.type('#composer-input', base.MESSAGE_WAKE_USER_TEXT)
-            ui.click('#send-btn')
-            base.wait_for('direct user unlock provider request', lambda: fixture.count >= 14)
-            base.wait_for('direct user unlock final response', lambda: ui.js(
-                "return document.querySelector('#transcript-list').textContent.includes("
-                + json.dumps(base.MESSAGE_WAKE_USER_FINAL) + ");"))
-            count(16, 'direct user input adds one normal unlock request')
-            with fixture.lock:
-                base.require(fixture.message_wake_user_body_verified,
-                             'direct user unlock evidence differs')
-            ui.check('direct user input wins over team-only classification and unlocks write tools', """(() => {
-              const user=document.querySelector('#transcript-list').textContent;
-              return user.includes(""" + json.dumps(base.MESSAGE_WAKE_USER_TEXT) + """)
-                && document.querySelector('#control-chips').textContent.includes('用户停止：否');
-            })()""")
+            direct = exercise_direct_user_followup(ui, wake_api, wake_scope, fixture, fresh)
+            report['message_wake_direct_user'] = direct
             ui.driver.set_window_rect(width=1440, height=1000)
             base.wait_for('message wake final desktop layout', lambda: ui.js(
                 "return window.innerWidth>1000;"))
             wake_details = {
                 'stopped_send_provider_posts': fresh['provider_posts'],
                 'resume_provider_posts': 0,  # No operator resume.
-                'direct_user_unlock_provider_posts': 1,
+                'direct_user_unlock_provider_posts': direct['provider_posts'],
                 'operation_resend_idempotent': True,
                 'xss_literal': False,  # Ordinary text only; this journey is not an XSS test.
                 'narrow_438': True,

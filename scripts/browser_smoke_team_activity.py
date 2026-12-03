@@ -356,3 +356,85 @@ def exercise_fresh_stopped_message(ui, fixture, previous, messages, stop_revisio
                      'expected exactly one fresh read-only model request and no probe')
     return message, {'stop_revision': stop_revision, 'resume_revision': resume['revision'], 'message_id': message['id'],
                      'run_id': state['runs'][-1]['id'], 'snapshot_id': message['consumed_by'], 'provider_posts': delta}
+
+
+def direct_user_response(before, after, events, receipt):
+    """Tie the browser's submit receipt to the one new, tool-free main response."""
+    session = before['session']['id']
+    base.require(after['session']['id'] == session and after['active_run_id'] is None
+                 and after['controls'] == before['controls'] and after['inputs'][:-1] == before['inputs']
+                 and after['runs'][:-1] == before['runs'], 'direct submit changed earlier inputs, runs or controls')
+    item, run = after['inputs'][-1], after['runs'][-1]
+    base.require(item['session_id'] == run['session_id'] == session and item['id'] == receipt['input_id']
+                 and item['operation_id'] == receipt['operation_id'] and item['content'] == base.MESSAGE_WAKE_USER_TEXT
+                 and item.get('origin', 'user') == 'user' and item['consumed_by']
+                 and all(i['id'] != item['id'] and i['operation_id'] != item['operation_id'] for i in before['inputs'])
+                 and run['status'] == 'completed' and run['requests'] == 1 and run['finished_at'] is not None
+                 and all(r['id'] != run['id'] for r in before['runs']), 'direct submit did not add its own user input and run')
+    # InputRecord omits the default user origin on the wire. Require the explicit journal provenance.
+    injected = [e for e in events if e['event_id'] == item['id'] and e['type'] == 'user.message']
+    base.require(len(injected) == 1 and injected[0]['session_id'] == session
+                 and all(injected[0]['payload'].get(k) == v for k, v in {
+                     'input_id': item['id'], 'operation_id': item['operation_id'], 'origin': 'user'}.items()),
+                 'direct input lacks an explicit user-origin journal event')
+    current = [e for e in events if e['payload'].get('run_id') == run['id']]
+    snapshots = [e for e in current if e['type'] == 'request.snapshot']
+    responses = [e for e in current if e['type'] == 'model.response']
+    base.require(len(snapshots) == len(responses) == 1, 'direct user run needs its own single snapshot and response')
+    snap, response = snapshots[0], responses[0]
+    base.require(snap['session_id'] == response['session_id'] == session and snap['event_id'] == item['consumed_by']
+                 and snap['payload']['input_ids'] == [item['id']] and snap['payload']['purpose'] == 'main'
+                 and response['payload']['purpose'] == 'main' and response['payload']['snapshot_event_id'] == snap['event_id']
+                 and response['payload']['finish_reason'] == 'stop' and response['payload']['call_slots'] == [],
+                 'direct user snapshot or final response is not attributable to the text-only submit')
+    return {**receipt, 'run_id': run['id'], 'snapshot_id': snap['event_id'], 'response_id': response['event_id']}
+
+
+def exercise_direct_user_followup(ui, api, scope, fixture, previous):
+    before = api.rpc('session.state', scope)
+    base.require(before['session']['id'] == scope['session_id'] and before['active_run_id'] is None
+                 and not any(before['controls'].values()) and before['runs'][-1]['id'] == previous['run_id']
+                 and before['inputs'][-1]['id'] == previous['message_id'] and before['inputs'][-1]['origin'] == 'team_message'
+                 and before['inputs'][-1]['consumed_by'] == previous['snapshot_id'], 'expected a settled team-message turn')
+    with fixture.lock:
+        posts, attempts, probes = fixture.count, fixture.attempts, fixture.probes
+        base.require(not fixture.message_wake_user_body_verified, 'direct user evidence predates the browser submit')
+    ui.type('#composer-input', base.MESSAGE_WAKE_USER_TEXT)
+    mark = ui.js('return window.smokeObservations.rpc.length;')
+    ui.click('#send-btn')
+    calls = 'window.smokeObservations.rpc.slice(' + str(mark) + ')'
+    receipt = ui.check('composer sends exactly one scoped direct user input', """(() => {
+      const calls=""" + calls + """.filter(c=>c.method==='session.submit'), c=calls[0], input=c?.result?.input;
+      const session=""" + json.dumps(scope['session_id']) + """, text=""" + json.dumps(base.MESSAGE_WAKE_USER_TEXT) + """;
+      return calls.length===1 && c.http===200 && c.params.session_id===session && c.params.text===text
+        && c.result?.session_id===session && input?.session_id===session && (input.origin===undefined || input.origin==='user') && input.content===text
+        && c.params.operation_id && input.operation_id===c.params.operation_id && input.id
+        ? {operation_id:input.operation_id,input_id:input.id} : false;
+    })()""")
+
+    def settled():
+        state = api.rpc('session.state', scope)
+        return state if (len(state['runs']) > len(before['runs']) and state['active_run_id'] is None
+                         and state['runs'][-1]['finished_at'] is not None) else None
+
+    after = base.wait_for('direct user run settled', settled)
+    events = api.rpc('session.events', {**scope, 'limit': 200})['events']
+    evidence = direct_user_response(before, after, events, receipt)
+    ui.check('transcript identifies this user input and its text-only answer', """(() => {
+      const expected=""" + json.dumps(evidence) + """, calls=""" + calls + """;
+      const rows=[...document.querySelectorAll('#transcript-list [data-event-id]')];
+      const input=rows.find(e=>e.dataset.eventId===expected.input_id), answer=rows.find(e=>e.dataset.eventId===expected.response_id);
+      return input?.getClientRects().length>0 && input.dataset.inputOrigin==='user'
+        && input.querySelector('.badge.source')?.textContent==='来源：用户输入'
+        && input.querySelector('.message-text')?.textContent===""" + json.dumps(base.MESSAGE_WAKE_USER_TEXT) + """
+        && answer?.getClientRects().length>0 && answer.matches('.msg-assistant') && rows.indexOf(input)<rows.indexOf(answer)
+        && answer.querySelector('.markdown')?.textContent===""" + json.dumps(base.MESSAGE_WAKE_USER_FINAL) + """
+        && calls.filter(c=>c.method==='session.submit').length===1
+        && !calls.some(c=>['team.message.send','session.command','session.resume'].includes(c.method));
+    })()""")
+    with fixture.lock:
+        delta = fixture.count - posts
+        base.require(delta == fixture.attempts - attempts == 1 and fixture.probes == probes
+                     and fixture.message_wake_user_body_verified and fixture.errors == fixture.rejected == 0,
+                     'expected one verified direct user request, no retry or probe')
+    return {**evidence, 'provider_posts': delta}

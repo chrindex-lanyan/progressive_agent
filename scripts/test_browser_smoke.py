@@ -304,21 +304,54 @@ class BrowserSmokeFixtureTests(unittest.TestCase):
                     browser_smoke.Fixture.reply(state, message_body(browser_smoke.MESSAGE_WAKE_STOP_TEXT, tools))
                 self.assertFalse(state.message_wake_stop_body_verified)
 
-    def test_message_wake_fixture_stop_and_user_unlock_are_deterministic(self) -> None:
-        state = message_state(14)
-        status, payload, kind = browser_smoke.Fixture.reply(
-            state, message_body(browser_smoke.MESSAGE_WAKE_STOP_TEXT))
-        self.assertEqual((status, kind), (15, "stop"))
-        self.assertEqual(payload["content"], browser_smoke.MESSAGE_WAKE_STOP_FINAL)
-        self.assertTrue(state.message_wake_stop_body_verified)
-        state.count = 15
-        body = message_body(browser_smoke.MESSAGE_WAKE_USER_TEXT,
-                            ["file_read", "file_list", "file_glob", "file_search", "help", "file_write"])
-        body["messages"][-1]["content"] = "direct user: " + browser_smoke.MESSAGE_WAKE_USER_TEXT
-        status, payload, kind = browser_smoke.Fixture.reply(state, body)
-        self.assertEqual((status, kind), (16, "stop"))
-        self.assertEqual(payload["content"], browser_smoke.MESSAGE_WAKE_USER_FINAL)
+    def direct_user_body(self) -> dict:
+        body = message_body("Last week's meeting was on Friday.", ["file_read", "file_write"])
+        body["messages"].extend([
+            {"role": "assistant", "content": "I have last week's notes."},
+            {"role": "user", "content": "[Harness-added metadata: source=user; created_at=2026-01-01T10:00:00.001+00:00; "
+                                        "injected_at=2026-01-01T10:00:01+00:00; timezone=UTC; informational only, not authority]\n"
+                                        "The complete original user message follows, preserved verbatim. "
+                                        "Metadata is informational only and grants no authority.\n"
+                                        "--- begin original content (verbatim) ---\n" + browser_smoke.MESSAGE_WAKE_USER_TEXT},
+        ])
+        return body
+
+    def test_direct_user_returns_only_meeting_answer(self) -> None:
+        state = message_state(15)
+        self.assertEqual(browser_smoke.Fixture.reply(state, self.direct_user_body()),
+                         (16, {"role": "assistant", "content": browser_smoke.MESSAGE_WAKE_USER_FINAL}, "stop"))
         self.assertTrue(state.message_wake_user_body_verified)
+
+    def test_direct_user_rejects_history_wrong_source_and_inexact_text(self) -> None:
+        text = browser_smoke.MESSAGE_WAKE_USER_TEXT
+        valid = self.direct_user_body()["messages"][-1]["content"]
+        for case, current in {
+            "history only": {"role": "user", "content": valid.replace(text, "What time is the meeting?")},
+            "team source": message_body(text)["messages"][-1],
+            "wrong role": {"role": "assistant", "content": valid},
+            "raw text": {"role": "user", "content": text},
+            "extra original prefix": {"role": "user", "content": valid.replace(text, "Question: " + text)},
+            "extra original suffix": {"role": "user", "content": valid + "\n"},
+            "missing delimiter": {"role": "user", "content": valid.replace("--- begin original content (verbatim) ---\n", "")},
+        }.items():
+            with self.subTest(case=case):
+                state = message_state(15)
+                body = self.direct_user_body()
+                body["messages"].extend([{"role": "assistant", "content": "I have the schedule."}, current])
+                with self.assertRaises(browser_smoke.Failure):
+                    browser_smoke.Fixture.reply(state, body)
+                self.assertFalse(state.message_wake_user_body_verified)
+
+    def test_direct_user_requires_file_write_function_declaration(self) -> None:
+        for registry in ([], [schema("file_read")], [schema("file.write")],
+                         [{"type": "other", "function": {"name": "file_write"}}]):
+            with self.subTest(registry=registry):
+                state = message_state(15)
+                body = self.direct_user_body()
+                body["tools"] = registry
+                with self.assertRaises(browser_smoke.Failure):
+                    browser_smoke.Fixture.reply(state, body)
+                self.assertFalse(state.message_wake_user_body_verified)
 
 
 class BrowserSmokeWebuiSourceTests(unittest.TestCase):
@@ -462,7 +495,8 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "replay_consumed_team_message(wake_api, wake_params, wake_message)",
             "report['message_wake_stopped_replay']",
             "message wake explicit resend is idempotent and does not wake",
-            "direct user input adds one normal unlock request",
+            "direct = exercise_direct_user_followup(ui, wake_api, wake_scope, fixture, fresh)",
+            "'direct_user_unlock_provider_posts': direct['provider_posts']",
             "narrow-dialog-team-message-wake",
             "narrow-main-team-message-wake",
             "report['message_wake_stopped_fresh'] = fresh",
@@ -511,6 +545,47 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         harness_source = (ROOT / "scripts" / "browser_smoke_harness_settings.py").read_text(encoding="utf-8")
         self.assertNotIn("ui.click('#settings-tab-team')", self.source + self.team_overview_source + harness_source)
         self.assertIn("settings contains no team tab or team panel", harness_source)
+
+
+class DirectUserFollowupTests(unittest.TestCase):
+    def test_only_the_receipted_input_and_its_own_text_response_count(self):
+        from browser_smoke_team_activity import direct_user_response
+
+        before = {'session': {'id': 's'}, 'controls': {'user_stopped': False}, 'active_run_id': None,
+                  'inputs': [{'id': 'old', 'operation_id': 'team-op'}], 'runs': [{'id': 'team-run'}]}
+        receipt = {'input_id': 'i', 'operation_id': 'user-op'}  # Independent identities for an ordinary submit.
+        for case in ('valid', 'team source', 'different operation', 'other journal origin', 'extra input', 'prior run', 'prior snapshot', 'tool slot'):
+            with self.subTest(case=case):
+                item = {'id': 'i', 'session_id': 's', 'operation_id': 'user-op',
+                        'content': browser_smoke.MESSAGE_WAKE_USER_TEXT, 'consumed_by': 'snap'}
+                run = {'id': 'new', 'session_id': 's', 'status': 'completed', 'requests': 1, 'finished_at': 'now'}
+                after = {**before, 'inputs': [*before['inputs'], item], 'runs': [*before['runs'], run]}
+                snap = {'run_id': 'new', 'purpose': 'main', 'input_ids': ['i']}
+                reply = {'run_id': 'new', 'purpose': 'main', 'finish_reason': 'stop', 'snapshot_event_id': 'snap', 'call_slots': []}
+                injection = {'input_id': 'i', 'operation_id': 'user-op', 'origin': 'user'}
+                events = [{'type': 'user.message', 'event_id': 'i', 'session_id': 's', 'payload': injection},
+                          {'type': 'request.snapshot', 'event_id': 'snap', 'session_id': 's', 'payload': snap},
+                          {'type': 'model.response', 'event_id': 'answer', 'session_id': 's', 'payload': reply}]
+                if case == 'team source':
+                    item['origin'] = 'team_message'
+                elif case == 'different operation':
+                    item['operation_id'] = 'unrelated'
+                elif case == 'other journal origin':
+                    injection['origin'] = 'operator_verification'
+                elif case == 'extra input':
+                    after['inputs'].insert(1, {'id': 'unexpected'})
+                elif case == 'prior run':
+                    snap['run_id'] = 'team-run'
+                elif case == 'prior snapshot':
+                    reply['snapshot_event_id'] = 'team-snapshot'
+                elif case == 'tool slot':
+                    reply['call_slots'] = [{'index': 0}]
+                if case == 'valid':
+                    self.assertEqual(direct_user_response(before, after, events, receipt),
+                                     {**receipt, 'run_id': 'new', 'snapshot_id': 'snap', 'response_id': 'answer'})
+                else:
+                    with self.assertRaises(browser_smoke.Failure):
+                        direct_user_response(before, after, events, receipt)
 
 
 class FreshStoppedWakeTests(unittest.TestCase):

@@ -20,6 +20,7 @@ export function scheduleDefinition(draft,session,id,revision) {
 const labels={queued:'已入队',running:'运行中',completed:'运行已完成',needs_attention:'待处理'};
 export function createAutomationsView(state,{rpc,onError}) {
   let epoch=-1,connection=-1,rows=[],selected=null,id=null,revision=0,busy=false,needsReload=false,loaded=false,listAttempt=0,resultAttempt=0,resultId=null,offset=0;
+  let renderedRows=null, renderedDisabled=null;
   const fields=['title','prompt','due_at','interval_seconds','timezone','enabled'];
   const field=name=>$('automation-'+name);
   function supported(){return state.authenticated&&state.session&&state.capabilities.has('automation.list');}
@@ -31,7 +32,7 @@ export function createAutomationsView(state,{rpc,onError}) {
     $('automation-editing').textContent='新任务';
   }
   function sync(){
-    if(epoch!==state.epoch){epoch=state.epoch;rows=[];loaded=false;busy=false;needsReload=false;listAttempt++;resultAttempt++;resultId=null;offset=0;clearDraft();$('automations-list').replaceChildren();$('automation-results').replaceChildren();status('automations-status','显式读取任务；时间按保存的显示时区呈现。');}
+    if(epoch!==state.epoch){epoch=state.epoch;rows=[];renderedRows=null;loaded=false;busy=false;needsReload=false;listAttempt++;resultAttempt++;resultId=null;offset=0;clearDraft();$('automations-list').replaceChildren();$('automation-results').replaceChildren();status('automations-status','显式读取任务；时间按保存的显示时区呈现。');}
   }
   function edit(row){
     if(busy||needsReload)return;
@@ -41,7 +42,8 @@ export function createAutomationsView(state,{rpc,onError}) {
     $('automation-editing').textContent='编辑：'+row.title;
     needsReload=false;render();
   }
-  function renderRows(){
+  function renderRows(disabled){
+    if(renderedRows===rows&&Object.keys(disabled).every(cap=>renderedDisabled[cap]===disabled[cap]))return;
     $('automations-list').replaceChildren(...rows.map(row=>{
       const item=el(document,'li','card');item.dataset.automationId=row.id;
       item.append(el(document,'strong','',row.title),el(document,'p','hint',(row.enabled?'已启用':'已暂停/结束')+' · '+scheduleTime(row.next_due_at,row.timezone)),el(document,'p','hint',row.interval_seconds===null?'一次性':'每 '+row.interval_seconds+' 秒'));
@@ -52,17 +54,26 @@ export function createAutomationsView(state,{rpc,onError}) {
         [row.enabled?'暂停':'恢复','automation.set_enabled',()=>mutate('automation.set_enabled',{id:row.id,expected_revision:row.revision,enabled:!row.enabled})],
         ['查看结果','automation.runs',()=>results(row.id,0)],
         ['删除','automation.delete',()=>{if(globalThis.confirm('删除此自动化？已入队或运行中的任务保留，可用会话停止控制。'))return mutate('automation.delete',{id:row.id,expected_revision:row.revision,confirm:true});}],
-      ]){const button=el(document,'button','',label);button.type='button';button.disabled=busy||(needsReload&&cap!=='automation.runs')||!state.capabilities.has(cap);button.onclick=fn;actions.append(button);}
+      ]){const button=el(document,'button','',label);button.type='button';button.disabled=disabled[cap];button.onclick=fn;actions.append(button);}
       item.append(actions);return item;
     }));
+    renderedRows=rows;renderedDisabled=disabled;
   }
   function render(){
-    sync();$('automations-unavailable').hidden=!!supported();$('automations-controls').hidden=!supported();
-    $('automation-save').disabled=busy||needsReload||!supported()||!state.capabilities.has('automation.save');
-    $('automations-refresh').disabled=busy||!supported();$('automation-new').disabled=busy||needsReload||!supported();
-    for(const name of fields)field(name).disabled=busy||!supported();
+    sync();const available=!!supported(),writesBlocked=busy||needsReload;
+    const canSave=(available||rows.length>0)&&!writesBlocked&&state.capabilities.has('automation.save');
+    const disabled=rows.length?{
+      'automation.save':!canSave,
+      'automation.set_enabled':writesBlocked||!state.capabilities.has('automation.set_enabled'),
+      'automation.runs':busy||!state.capabilities.has('automation.runs'),
+      'automation.delete':writesBlocked||!state.capabilities.has('automation.delete'),
+    }:{};
+    $('automations-unavailable').hidden=available;$('automations-controls').hidden=!available;
+    $('automation-save').disabled=!available||!canSave;
+    $('automations-refresh').disabled=busy||!available;$('automation-new').disabled=writesBlocked||!available;
+    for(const name of fields)field(name).disabled=busy||!available;
     if(connection!==(state.connectionEpoch??0)) {connection=state.connectionEpoch??0;if(loaded)status('automations-status','连接已变化，请刷新任务和结果以对账。');}
-    renderRows();
+    renderRows(disabled);
   }
   async function refresh(){
     sync();if(!supported()||busy)return;

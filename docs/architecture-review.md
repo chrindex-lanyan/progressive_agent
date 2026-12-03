@@ -82,7 +82,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 ### Tier 2：中等结构收敛（低～中风险，大幅压低长期维护成本）
 
-1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。[设置中心单次刷新](#settings-sync-tabs)、[服务商卡片](#provider-card-render-capabilities)、[技能列表](#skills-render-capabilities)和[工作区归档面板](#workspace-lifecycle-render-capabilities)已分别在一次刷新或渲染内合并重复判断，不跨次缓存；[接入设置的草稿与修订](#ingress-read-source)不跨读取来源复用。
+1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。[设置中心单次刷新](#settings-sync-tabs)、[服务商卡片](#provider-card-render-capabilities)、[技能列表](#skills-render-capabilities)和[工作区归档面板](#workspace-lifecycle-render-capabilities)已分别在一次刷新或渲染内合并重复判断，不跨次缓存；[自动化任务列表](#automation-list-focus)也重查能力，但状态未变时保留按钮和焦点。[接入设置的草稿与修订](#ingress-read-source)不跨读取来源复用。
 2. **附件上传：当前保留分块协议**。现有双进程路径可以传送整件编码后超过单帧的附件。[容量与取舍](#attachment-upload-transport)区分了放宽帧、临时文件句柄和 S-4 进程内直调；本项不下线公开 RPC。
 3. **受管入口：保留可选 Loopback 握手**。只有替代路径通过验收且兼容范围得到确认，才按[退役条件](#managed-loopback-retirement)删除。
 4. **跨会话历史：保留现有来源检查**。直接授权是否应覆盖间接来源，仍是[待产品决定的问题](#history-grant-decision)，不是删除检查的指令。
@@ -136,6 +136,12 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 **设置同步不再替换未变化的工作区身份卡片。** [身份列表](../plugins/webui/static/views/workspace-lifecycle.mjs#L62-L72)只在容器、行数组和筛选条件都未变化时保留原节点，不复用权限判断。收到新列表时，[即使条数相同也会更新路径和修订号](../plugins/webui/tests/frontend/workspace-lifecycle.test.mjs#L342-L353)。在 80 个身份、64 个活动项的合成目录中，一次数据不变的同步从新建 64 张卡片、替换整表 1 次降为两者均 0；这是 DOM 操作数，不是耗时。17 个前后对照步骤中显示内容、管理控件状态和 RPC 一致，包括切换筛选、更换容器、通知失效、权限撤销与重连。隔离 Firefox 的归档恢复与上一基线均通过 29 项检查。
 
 [旧工作区目录编辑器](defects.md#def-ui-07-unused-workspace-asset)移除后，归档面板仍在查找两个不存在的下拉控件节点。现已删除这段选项生成代码，嵌入的 JS 模块减少 830 字节。按发行模板的实际 ID 对照，单次同步对这两个节点的查找从 2 次降为 0；身份卡片、筛选结果和 RPC 不变。[回归测试](../plugins/webui/tests/frontend/workspace-lifecycle.test.mjs#L41-L60)改为核对当前身份的 ID 和路径，以及筛选往返不重读列表，不再为不存在的控件造节点。[工作台的宿主目录浏览](../plugins/webui/static/workbench.mjs#L484-L495)和公开设置 RPC 均保留。
+
+<a id="automation-list-focus"></a>
+
+**自动化任务列表：无关重绘不再打断键盘操作。** 原先在列表中按 Tab 选中按钮后，[页面重绘](../plugins/webui/static/app.mjs#L63)会替换所有任务行，焦点随之丢失。现在[面板](../plugins/webui/static/automations.mjs#L45-L76)每次绘制都重新判断按钮是否可用；若仍是同一批记录、四种行操作的可用状态也没变，就保留原节点。显式刷新读到新记录仍会更新，切会话仍清空旧行和草稿。[回归测试](../plugins/webui/tests/frontend/automations.test.mjs#L60-L88)覆盖撤销查看结果能力、操作进行中和修订冲突；显示状态不代替发请求时的能力检查。
+
+隔离 Firefox 加载实际面板和 32 条只读样本：一次普通重绘从替换 32 行变为零替换，128 个按钮均保留，Tab 选中的按钮仍有焦点。面板的能力集合查询从 140 次降至 5 次，这是内存查询，不是网络请求。对照只读取两批样本，未启动 Core 调度器、创建任务或连接 Provider；不据此判断任务是否按时执行。
 
 <a id="skills-render-capabilities"></a>
 

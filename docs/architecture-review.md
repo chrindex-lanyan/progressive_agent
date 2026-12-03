@@ -846,19 +846,19 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-inactive-image-submit"></a>
 
-**视觉未启用的图片提交（已验收）**：[烟测关口](../scripts/browser_smoke_images.py#L433-L447)分别验证[界面通用失败提示](../plugins/webui/static/rpc.mjs#L87-L113)与[Core 精确拒绝](../src/runtime/controls.rs#L225-L239)：激活前恰一次 `session.submit`，HTTP 200、JSON-RPC `-32602`，原因为 `selected model has not activated image input`，无成功回执或模型调用。提交的正文和单张图片路径必须与输入框内保留的原值均一致。只改此只读判定，显式激活、零模型请求和上传检查不变。
+**视觉未启用的图片提交（已验收）**：[烟测关口](../scripts/browser_smoke_images.py#L441-L457)分别验证[界面通用失败提示](../plugins/webui/static/rpc.mjs#L87-L113)与[Core 精确拒绝](../src/runtime/controls.rs#L225-L239)：激活前恰一次 `session.submit`，HTTP 200、JSON-RPC `-32602`，原因为 `selected model has not activated image input`，无成功回执或模型调用。提交的正文和单张图片路径必须与输入框内保留的原值均一致。只改此只读判定，显式激活、零模型请求和上传检查不变。
 - 同一 Core/WebUI 二进制的隔离 Firefox 中，旧版上传在此误报；真实拒绝、正文与图片草稿均已存在。修后两种图片模式都通过拒绝检查与显式激活；路径图片模式完整通过 15 项，保留重试操作 ID，预览和下载仍使用原字节，仅一次合成模型请求。
 - 当时本地上传随后停在[旧能力徽标与选择器检查](#browser-smoke-image-upload-picker)（已通过 7 项），尚未发起上传 RPC。
 
 <a id="browser-smoke-image-upload-picker"></a>
 
-**本地图片上传的能力与选择器（已验收）**：[烟测](../scripts/browser_smoke_images.py#L134-L141)从已观测到的最近一次成功 `system.info` 回执核对[Core 公告的 7 项能力](../src/core.rs#L2655-L2671)，并要求原生文件选择器可见且启用。只改这一处只读判定，不恢复已移除的徽标，不额外请求或复制产品的上传限制和视觉启用逻辑。
+**本地图片上传的能力与选择器（已验收）**：[烟测](../scripts/browser_smoke_images.py#L169-L176)从已观测到的最近一次成功 `system.info` 回执核对[Core 公告的 7 项能力](../src/core.rs#L2655-L2671)，并要求原生文件选择器可见且启用。只改这一处只读判定，不恢复已移除的徽标，不额外请求或复制产品的上传限制和视觉启用逻辑。
 - 同一 Core/WebUI 二进制的隔离 Firefox 实测：旧检查因找不到徽标误报；即使能力齐全，激活前选择器仍禁用，显式激活后可见且启用。22 个受控对照通过，逐个缺能力及未启用视觉时，实际前端逻辑均不读文件或发起上传。
 - 当时未加诊断的上传旅程通过 17 项，包含无效文件拒绝和真实分块上传取消，随后在[首次重载的图片附件入口](#browser-smoke-image-upload-reload)等待超时；尚未显式查询临时上传，无模型调用。
 
 <a id="browser-smoke-image-upload-reload"></a>
 
-**首次重载后打开图片附件（已验收）**：[上传烟测](../scripts/browser_smoke_images.py#L193-L231)用 WebDriver 原生刷新替代带会话片段的同 URL 导航。旧版隔离 Firefox 的文档时间原点不变，已展开的附件区被旧点击折叠。修后同一会话片段加载新文档（导航类型 `reload`），视觉仍启用，附件区从折叠状态经原有两次原生点击打开；不改超时、产品或其它重载。
+**首次重载后打开图片附件（已验收）**：[上传烟测](../scripts/browser_smoke_images.py#L228-L266)用 WebDriver 原生刷新替代带会话片段的同 URL 导航。旧版隔离 Firefox 的文档时间原点不变，已展开的附件区被旧点击折叠。修后同一会话片段加载新文档（导航类型 `reload`），视觉仍启用，附件区从折叠状态经原有两次原生点击打开；不改超时、产品或其它重载。
 - 点击列表前未见上传查询。显式查询读回同一会话、同一笔 `receiving` 上传（已接收 49,152 字节），经显式丢弃后列表由 1 条变为空；此阶段没有提交或模型调用。原有查询和丢弃断言不变。
 - 当时未加诊断的上传旅程通过 24 项，PNG/JPEG 就绪且混合草稿对账通过；后续[混合图片入队](#browser-smoke-mixed-image-run)得到三图回执，但未触发模型请求。
 
@@ -870,9 +870,17 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-upload-preview-reload"></a>
 
-**原图预览前的第二次真实刷新（已验收）**：[上传烟测](../scripts/browser_smoke_images.py#L297-L312)只将第二处同 URL 导航换成 WebDriver 原生刷新。实测文档时间原点变化、导航类型 `reload`、恢复同一会话片段，附件区自然折叠。原文件删除或改写后仍见三张图的原始元数据，显式预览前没有图片读取、上传列表或新提交。
-- [原有显式预览与下载](../scripts/browser_smoke_images.py#L313-L374)不变：PNG 分两块、JPEG 一块读取；两个下载的完整 SHA-256 与持久原图一致。重载和预览没有新增模型请求，整段只有一次回环模型请求，无重试、探测或页面错误。
+**原图预览前的第二次真实刷新（已验收）**：[上传烟测](../scripts/browser_smoke_images.py#L332-L347)只将第二处同 URL 导航换成 WebDriver 原生刷新。实测文档时间原点变化、导航类型 `reload`、恢复同一会话片段，附件区自然折叠。原文件删除或改写后仍见三张图的原始元数据，显式预览前没有图片读取、上传列表或新提交。
+- [原有显式预览与下载](../scripts/browser_smoke_images.py#L348-L384)不变：PNG 分两块、JPEG 一块读取；两个下载的完整 SHA-256 与持久原图一致。重载和预览没有新增模型请求，整段只有一次回环模型请求，无重试、探测或页面错误。
 - 同一 Core/WebUI 二进制的 `PA_SMOKE_IMAGE_UPLOADS=1` 原样及只读观测均退出 0，完整通过 31 项。原有预览布局断言通过，桌面实测 1440×914，窄屏实测 500×914（请求 438 px，不计作真 438 px 覆盖）；产品、首次刷新和布局断言未改。
+
+<a id="browser-smoke-upload-preview-width"></a>
+
+**上传原图预览的 438 CSS px 窄图。** [先前上传验收](#browser-smoke-upload-preview-reload)的窄图实际为 500×914：旧检查允许宽度不超过 500px，截图还会重新设置外窗。[取景检查](../scripts/browser_smoke_images.py#L129-L160)现在保留原来的 1000px 外窗高度，校准宽度，在同一张消息卡片上检查展开的原图、下载链接和关闭按钮，再保留滚位并按实测视口核对 PNG。
+
+隔离 Firefox 的桌面图为 **1440×914**，窄图为 **438×686**。窄图中三个目标都完整落在会话可视区内，中心可命中，无水平溢出；两张截图前后滚位均未变，下载前已恢复桌面。另在 **438×611** 实测：会话可视区仅高 144px，图片和控件共需 170px，检查拒绝且没有登记窄图通过。短屏不计作通过。
+
+原样上传模式与只读观测均按原顺序通过 31 项检查；两份下载仍与上传原字节一致。每次只有 1 次回环模型请求，无探测。本项不改产品，也不代表单路径图片模式或完整默认烟测重新验收。
 
 <a id="browser-smoke-horizontal-spacing"></a>
 

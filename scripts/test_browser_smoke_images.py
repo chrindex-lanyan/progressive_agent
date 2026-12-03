@@ -6,12 +6,12 @@ import os
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 
 from browser_smoke import Failure
 from browser_smoke_images import (PRIMARY_IMAGE_PATH, PRIMARY_IMAGE_PROMPT, PRIMARY_IMAGE_RESULT,
                                   image_reply, png_bytes, primary_image_reply, replace_draft_text,
-                                  upload_jpeg, upload_png)
+                                  snapshot_upload_preview, upload_jpeg, upload_png)
 
 
 def message(parts):
@@ -26,6 +26,30 @@ def message(parts):
 class BrowserImageFixtureTests(unittest.TestCase):
     def fixture(self):
         return SimpleNamespace(lock=threading.Lock(), image_verified=False)
+
+    def test_only_snapshots_the_selected_preview_at_both_measured_sizes(self):
+        ui = Mock()
+        ui.set_narrow_viewport.return_value = True
+        sizes = [[1440, 914], [438, 686]]
+        ui.check.side_effect = sizes
+        preview = '[data-smoke-upload-original="png"] .image-preview'
+        files = snapshot_upload_preview(ui, None, preview)
+        names = ['image-upload-desktop', 'image-upload-narrow']
+        self.assertEqual(files, [name + '.png' for name in names])
+        label = ' shows the complete original and both controls inside the conversation viewport'
+        self.assertEqual(ui.mock_calls, [
+            call.driver.set_window_rect(width=1440, height=1000), call.check(names[0] + label, ANY),
+            call.snapshot(None, names[0], 1440, 1000, preserve_scroll=True, expected_size=sizes[0]),
+            call.set_narrow_viewport(438), call.driver.set_window_rect(height=1000),
+            call.check(names[1] + label, ANY),
+            call.snapshot(None, names[1], 438, 1000, preserve_scroll=True, expected_size=sizes[1]),
+            call.set_page_zoom(1), call.driver.set_window_rect(width=1440, height=1000),
+        ])
+        for check, (width, _) in zip(ui.check.call_args_list, sizes):
+            expression = check.args[1]
+            self.assertIn('innerWidth!==width', expression)
+            self.assertIn("matchMedia('(width: '+width+'px)').matches", expression)
+            self.assertTrue(expression.endswith(f'({json.dumps(preview)},{width})'))
 
     def test_replace_draft_text_clears_the_restored_value_before_typing(self):
         ui = Mock()

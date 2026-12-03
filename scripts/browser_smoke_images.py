@@ -10,6 +10,7 @@ import zlib
 from pathlib import Path
 
 import browser_smoke as base
+from browser_smoke_viewport import narrow_viewport
 
 
 def png_bytes():
@@ -123,6 +124,40 @@ def check_unsubmitted(ui, fixture, owned, session_id, references):
 def replace_draft_text(ui, selector, text):
     ui.driver.find_element('css selector', selector).clear()
     ui.type(selector, text)
+
+
+def snapshot_upload_preview(ui, output, preview):
+    def capture(screen, width):
+        name = 'image-upload-' + screen
+        measured = ui.check(name + ' shows the complete original and both controls inside the conversation viewport', """((selector,width) => {
+          const panel=document.querySelector(selector), scroll=panel?.closest('#conversation-scroll');
+          if(!scroll||innerWidth!==width||!matchMedia('(width: '+width+'px)').matches)return false;
+          panel.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+          const frame=scroll.getBoundingClientRect();
+          const left=frame.left+scroll.clientLeft, top=frame.top+scroll.clientTop;
+          const clip={left:Math.max(0,left),top:Math.max(0,top),
+            right:Math.min(innerWidth,left+scroll.clientWidth),bottom:Math.min(innerHeight,top+scroll.clientHeight)};
+          const image=panel.querySelector('img'), download=panel.querySelector('a'), close=panel.querySelector('button');
+          const visible=element=>{
+            if(!element||element.disabled)return false;
+            const box=element.getBoundingClientRect();
+            return box.width>0&&box.height>0&&box.left>=clip.left&&box.right<=clip.right
+              &&box.top>=clip.top&&box.bottom<=clip.bottom
+              &&element.contains(document.elementFromPoint((box.left+box.right)/2,(box.top+box.bottom)/2));
+          };
+          return image?.complete&&image.naturalWidth>0&&download?.download&&[image,download,close].every(visible)
+            &&document.documentElement.scrollWidth<=innerWidth+1&&scroll.scrollWidth<=scroll.clientWidth+1
+            &&[innerWidth,innerHeight];
+        })(%s,%d)""" % (json.dumps(preview), width))
+        ui.snapshot(output, name, width, 1000, preserve_scroll=True, expected_size=measured)
+        return name + '.png'
+
+    ui.driver.set_window_rect(width=1440, height=1000)
+    desktop = capture('desktop', 1440)
+    with narrow_viewport(ui, 438):
+        # Keep the original portrait window height without undoing width calibration.
+        ui.driver.set_window_rect(height=1000)
+        return [desktop, capture('narrow', 438)]
 
 
 def exercise_uploads(ui, owned, downloads, output, report, observe, fixture, original):
@@ -329,32 +364,7 @@ def exercise_uploads(ui, owned, downloads, output, report, observe, fixture, ori
           &&x.params.reference?.sha256===arguments[0].sha256&&x.params.reference?.bytes===arguments[0].bytes);""",
                            refs[label]), 'preview did not read the saved upload digest')
         if label == 'png':
-            for screen, width in [('desktop', 1440), ('narrow', 438)]:
-                name = 'image-upload-' + screen
-                ui.driver.set_window_rect(width=width, height=1000)
-                preview = selected + ' .image-preview'
-                ui.js('document.querySelector(arguments[0]).scrollIntoView({block:"center"});', preview)
-                ui.check(name + ' shows the complete original and both controls inside the conversation viewport', """(() => {
-                  const panel=document.querySelector(%s), scroll=panel?.closest('#conversation-scroll');
-                  if(!scroll||!(%s))return false;
-                  const frame=scroll.getBoundingClientRect();
-                  const left=frame.left+scroll.clientLeft, top=frame.top+scroll.clientTop;
-                  const clip={left:Math.max(0,left),top:Math.max(0,top),
-                    right:Math.min(innerWidth,left+scroll.clientWidth),bottom:Math.min(innerHeight,top+scroll.clientHeight)};
-                  const image=panel.querySelector('img'), download=panel.querySelector('a'), close=panel.querySelector('button');
-                  const visible=element=>{
-                    if(!element||element.disabled)return false;
-                    const box=element.getBoundingClientRect();
-                    return box.width>0&&box.height>0&&box.left>=clip.left&&box.right<=clip.right
-                      &&box.top>=clip.top&&box.bottom<=clip.bottom
-                      &&element.contains(document.elementFromPoint((box.left+box.right)/2,(box.top+box.bottom)/2));
-                  };
-                  return image?.complete&&image.naturalWidth>0&&download?.download&&[image,download,close].every(visible)
-                    &&document.documentElement.scrollWidth<=innerWidth+1&&scroll.scrollWidth<=scroll.clientWidth+1;
-                })()""" % (json.dumps(preview), 'innerWidth<=500' if screen == 'narrow' else 'innerWidth>=1200'))
-                ui.snapshot(output, name, width, 1000, follow_bottom=False)
-                screenshots.append(name + '.png')
-            ui.driver.set_window_rect(width=1440, height=1000)
+            screenshots.extend(snapshot_upload_preview(ui, output, selected + ' .image-preview'))
         link = selected + ' .image-preview a'
         extension = '.png' if label == 'png' else '.jpg'
         filename = 'image-' + refs[label]['sha256'][:12] + extension

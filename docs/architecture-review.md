@@ -438,7 +438,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 **离页判断：有草稿时应提示，丢弃后可离页。** [可选烟测](../scripts/browser_smoke_deep_settings.py#L175-L185)用 Firefox 自己的关闭前检查触发浏览器的 `beforeunload` 事件，不显示弹框，也不离开页面。它确认未保存草稿仍在时浏览器不允许静默离页，明确丢弃并读回原设置后才允许。[离线回归](../scripts/test_browser_smoke_deep_settings.py#L144-L169)拒绝相反、缺失或类型不对的判断。
 
-聚焦隔离 Firefox 通过 17 项（含两项准备）。两次检查在同一页面：未保存时，可信离页事件被页面阻止，仍显示草稿 `37`；确认丢弃后，可信离页事件未被阻止，读回修订 `0`、有效步数 `0`。没有设置写入、模型请求、探测或页面错误。当前 Marionette 会自动接受真正的离页弹框；这里没有验收用户在原生弹框中选择“留下”，也没有验收整轮可选深测。
+聚焦隔离 Firefox 通过 17 项（含两项准备）。两次检查在同一页面：未保存时，可信离页事件被页面阻止，仍显示草稿 `37`；确认丢弃后，可信离页事件未被阻止，读回修订 `0`、有效步数 `0`。没有设置写入、模型请求、探测或页面错误。该次使用的[非 BiDi Marionette](https://github.com/mozilla/gecko-dev/blob/master/remote/marionette/driver.sys.mjs#L426-L438)会自动接受真正的离页弹框；这 17 项只验收关闭前判断，不包含用户在原生弹框中选择“留下”或整轮可选深测。
+
+<a id="browser-smoke-native-beforeunload-stay"></a>
+
+**真正重载时，在 Firefox 原生离页弹框选择“留下”。** 另用[隔离启动器](../scripts/browser_smoke.py#L1215-L1294)和 Firefox ESR 153.8.0 聚焦验收，20 项通过。仅此运行在自有 Firefox 进程上启用回环 Remote Agent，创建带 `webSocketUrl` 的会话以保留弹框，仍由 Marionette 操作；Firefox 自己的弹框监听器只记录打开类型和关闭结果。真实键入步数 `37` 后调用 `location.reload()`，触发一次可信且被页面阻止的离页事件。Firefox 记录 `beforeunload` 打开、关闭时 `accepted: false`；地址、文档时间原点、打开的设置框和未保存草稿均不变。
+
+随后只接受应用内独立的“放弃未保存的设置”确认。干净重载没有任何新弹框，产生同一地址的新文档（导航类型 `reload`），重新读取的已保存修订和有效步数仍是 `0`、`0`。前后各观测到一次 Harness 读取，未观测到设置写入或页面错误；合成模型请求和探测均为零。未改变产品或常规烟测；未验收在离页弹框选择“离开”、关闭标签页或跨站导航。
 
 <a id="browser-smoke-deep-harness-conflict"></a>
 

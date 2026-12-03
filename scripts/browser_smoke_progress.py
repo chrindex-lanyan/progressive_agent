@@ -4,6 +4,7 @@ import json
 from uuid import uuid4
 
 import browser_smoke as base
+from browser_smoke_session_controls import reload_selected_session
 from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 
@@ -46,7 +47,8 @@ def exercise_progress(ui, endpoint, token, fixture, output, report, observe):
     ui.check('progress model tool loop completed', "document.querySelector('#transcript-list').textContent.includes('PROGRESS CHECKPOINT RECORDED') && document.querySelector('#run-active').textContent==='—'")
     ui.panel('#progress-panel')
     ui.check('model checkpoint appears as a title, content and time', f"{title}==='Review the next result' && document.querySelector('#progress-overview .progress-content')?.textContent.includes('Model checkpoint') && !!document.querySelector('#progress-overview time[datetime]')")
-    base.require(seed_progress('User revised checkpoint', False)['revision'] == 3, 'legacy CAS disable must remain compatible')
+    saved = seed_progress('User revised checkpoint', False)
+    base.require(saved['revision'] == 3, 'legacy CAS disable must remain compatible')
     ui.check('window refreshes the latest checkpoint without reading history', "document.querySelector('#progress-overview').textContent.includes('User revised checkpoint') && !window.smokeObservations.rpc.some(r=>['session.progress.history','session.progress.save'].includes(r.method))")
     ui.close_inspector()
     ui.type('#composer-input', 'Browser progress disabled check')
@@ -71,25 +73,34 @@ def exercise_progress(ui, endpoint, token, fixture, output, report, observe):
     ui.click(lazy + ' > summary')
     ui.check('collapse releases the long text',
              f"document.querySelector('{lazy}')?.open===false && document.querySelector('{lazy} > pre')?.textContent==='' ")
-    ui.driver.navigate(ui.js('return location.href;'))
-    ui.check('progress reload restores session', "!document.querySelector('#app-view').hidden && !!document.querySelector('#session-list .is-selected')")
-    observe(ui)
+    reload_selected_session(ui, ui.js('return location.href;'), scope['session_id'], observe)
+    ui.check('progress reload restores session',
+             f"document.querySelector('{lazy}')?.open===false && document.querySelector('{lazy} > pre')?.textContent===''"
+             f" && {reads}.length===0")
     ui.panel('#progress-panel')
-    ui.check('progress reload restores the latest report', f"{title}==='User revised checkpoint' && !!document.querySelector('#progress-overview time[datetime]') && !document.querySelector('#progress-maintenance,#progress-provenance,#progress-history')")
+    summary = '#progress-overview > details.progress-card > summary'
+    restored = f"""(target => {{
+      const session={json.dumps(scope['session_id'])};
+      const call=window.smokeObservations.rpc.findLast(c=>c.method==='session.progress.get' && c.params?.session_id===session);
+      const read=call?.result, row=read?.summary, time=target?.querySelector(':scope > time');
+      return document.querySelector('#session-list .is-selected')?.dataset.sessionId===session
+        && call?.http===200 && !call.error && read?.session_id===session && read.scope==='session_main' && read.revision===3
+        && row?.event_id==={json.dumps(saved['event_id'])} && row.revision===3 && row.enabled===false && row.generated_by?.kind==='user'
+        && target?.parentElement.dataset.revision==='3' && target.querySelector(':scope > strong')?.textContent==='User revised checkpoint'
+        && time?.getAttribute('datetime')===row.created_at && !!time?.textContent.trim();
+    }})"""
+    ui.check('progress reload restores the latest report', restored + f"(document.querySelector({json.dumps(summary)}))"
+             + " && !document.querySelector('#progress-maintenance,#progress-provenance,#progress-history')")
     ui.snapshot(output, 'progress-desktop', 1440, 1000, follow_bottom=False)
     with narrow_viewport(ui, 438):
         narrow_size = capture_viewport_target(
             ui, output, 'progress-narrow', 'progress narrow layout and XSS safety',
-            '#progress-overview > details.progress-card > summary', '#progress-panel', """(session => {
-              const card=target.parentElement, title=target.querySelector(':scope > strong'), time=target.querySelector(':scope > time');
-              const read=window.smokeObservations.rpc.findLast(c=>c.method==='session.progress.get')?.result;
-              return document.querySelector('#session-list .is-selected')?.dataset.sessionId===session
-                && read?.session_id===session && read.scope==='session_main' && read.revision===3 && read.summary?.generated_by?.kind==='user'
-                && section.dataset.tabActive==='true' && !card.open && card.dataset.revision==='3'
-                && title?.textContent==='User revised checkpoint' && time?.getAttribute('datetime')?.trim() && time.textContent.trim()
-                && [title,time].every(n=>n.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && visibleInPane(n))
-                && document.documentElement.scrollWidth<=innerWidth && !section.querySelector('#progress-overview img');
-            })(""" + json.dumps(scope['session_id']) + ')', pane_selector='#inspector')
+            summary, '#progress-panel', restored + """(target)
+              && section.dataset.tabActive==='true' && !target.parentElement.open
+              && [target.querySelector(':scope > strong'),target.querySelector(':scope > time')].every(
+                n=>n.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && visibleInPane(n))
+              && document.documentElement.scrollWidth<=innerWidth && !section.querySelector('#progress-overview img')""",
+            pane_selector='#inspector')
     base.require(fixture.count == 4 and fixture.rejected == 0 and fixture.errors == 0,
                  'progress model count or fixture validation differs')
     report['progress'] = {'model_requests': fixture.count, 'user_and_model_updates': True,

@@ -1360,6 +1360,23 @@ class DesktopSessionRefreshTests(unittest.TestCase):
             session_controls.exercise_deep_session_refresh(ui, self.url, self.sid, Mock())
 
 
+class AutomationReloadTests(unittest.TestCase):
+    def test_reexecution_during_reload_fails_before_starting_periodic_case(self):
+        ui, fixture, report = Mock(), SimpleNamespace(count=1), {}
+        url = 'http://fixture.invalid/#session=s1'
+        ui.js.side_effect = lambda script, *_: url if script == 'return location.href;' else 0
+        ui.check.side_effect = lambda label, _: {
+            'automation session created': 's1', 'one-shot saved through real RPC': 'a1',
+            'one-shot result is completed': 'r1',
+        }.get(label, True)
+        with (patch.object(webui, 'reload_selected_session', side_effect=lambda *_: setattr(fixture, 'count', 2)) as reload,
+              self.assertRaisesRegex(webui.base.Failure, 'one-shot executed again after reload')):
+            webui.exercise_automations(ui, 'http://fixture.invalid/', '', None, None, None, None, fixture, None, report)
+        reload.assert_called_once_with(ui, url, 's1', webui.observe)
+        self.assertNotIn(call('#automation-new'), ui.click.call_args_list)
+        self.assertNotIn('automations', report)
+
+
 class DeepVerdictTests(unittest.TestCase):
     def _exercise(self, deep: dict | str, *, requested: bool = True, late_failure: bool = False) -> dict:
         report = {'passed': False, 'stage': 'preflight'}

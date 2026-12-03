@@ -79,7 +79,8 @@ from browser_smoke_skill_selection import (SKILLS_EXTRA_BODY, SKILLS_PROJECT_BOD
 from browser_smoke_session_controls import (ACTIVITY_STATUS_MODE, APPROVAL_DOCK_MODE, AUTO_TITLE_MODE, CHROME_PRUNE_MODE,
                                             GOAL_MODE, THINKING_MODE, exercise_activity_status, exercise_approval_dock,
                                             exercise_automatic_title, exercise_chrome_prune, exercise_goal,
-                                            exercise_personal_plan, exercise_send_failure, exercise_thinking)
+                                            exercise_personal_plan, exercise_send_failure, exercise_thinking,
+                                            reload_selected_session)
 from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
 from browser_smoke_session_model import exercise_session_model
 from browser_smoke_settings_layout import FORM_ALIGNMENT_MODE, exercise_form_alignment
@@ -1407,25 +1408,48 @@ def exercise_automations(ui, endpoint, token, workspace, downloads, core, temp, 
     ui.check('automations capabilities', "!document.querySelector('#app-view').hidden && (window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result.capabilities||[]).includes('automation.save')")
     ui.type('#session-title', 'Automations browser acceptance')
     ui.click('#create-session-btn')
-    ui.check('automation session created', "!!document.querySelector('#session-list .is-selected')")
+    sid = ui.check('automation session created', "document.querySelector('#session-list .is-selected')?.dataset.sessionId")
     ui.panel('#automations-panel')
     ui.type('#automation-title', '<img src=x> once')
     ui.type('#automation-prompt', 'Browser scheduled check')
     ui.js("document.querySelector('#automation-due_at').value='2026-01-01T00:00:00Z'; document.querySelector('#automation-timezone').value='Asia/Shanghai';")
     ui.click('#automation-save')
-    ui.check('one-shot saved through real RPC', "document.querySelector('#automations-list').children.length===1 && !document.querySelector('#automation-save').disabled")
-    first = ui.js("return document.querySelector('#automations-list li').dataset.automationId;")
+    first = ui.check('one-shot saved through real RPC', "document.querySelector('#automations-list').children.length===1 && !document.querySelector('#automation-save').disabled && document.querySelector('#automations-list li')?.dataset.automationId")
     card = '#automations-list [data-automation-id="' + first + '"]'
     ui.check('one-shot model result persisted', "document.querySelector('#transcript-list').textContent.includes('Automation browser result 1') && document.querySelector('#run-active').textContent==='—'")
-    ui.click(card + ' button:nth-child(3)')
-    ui.check('one-shot result is completed', "document.querySelector('#automation-results').textContent.includes('运行已完成')")
+
+    def explicit_read(selector, method):
+        mark = ui.js('return window.smokeObservations.rpc.length;')
+        ui.click(selector)
+        return f'window.smokeObservations.rpc.slice({mark}).findLast(c=>c.method==={json.dumps(method)})'
+
+    def completed_run(label, expected=None):
+        call = explicit_read(card + ' button:nth-child(3)', 'automation.runs')
+        return ui.check(label, """((call,sid,id,expected) => {
+          const result=call?.result,row=result?.runs?.[0];
+          return call?.http===200 && !call.error && call.params?.session_id===sid && call.params.id===id && call.params.offset===0
+            && result?.session_id===sid && result.automation_id===id && result.offset===0 && result.has_more===false
+            && result.runs?.length===1 && row?.session_id===sid && row.automation_id===id && row.status==='completed'
+            && typeof row.run_id==='string' && row.run_id.trim() && (expected===null || row.run_id===expected)
+            && [...document.querySelectorAll('#automation-results p')].some(p=>p.textContent.includes('运行已完成')
+              && p.textContent.endsWith('运行 ID：'+row.run_id)) && row.run_id;
+        })""" + f'({call},{json.dumps(sid)},{json.dumps(first)},{json.dumps(expected)})')
+
+    once_run = completed_run('one-shot result is completed')
     ui.check('automation title is safe text', "!document.querySelector('#automations-list img') && document.querySelector('#automations-list').textContent.includes('<img src=x>')")
-    ui.driver.navigate(ui.js('return location.href;'))
-    ui.check('reload restores selected session', "!document.querySelector('#app-view').hidden && !!document.querySelector('#session-list .is-selected')")
-    observe(ui)
+    base.require(fixture.count == 1, 'one-shot did not execute exactly once before reload')
+    reload_selected_session(ui, ui.js('return location.href;'), sid, observe)
     ui.panel('#automations-panel')
-    ui.click('#automations-refresh')
-    ui.check('reload reconciles one-shot without reexecution', "document.querySelector('#automations-list').children.length===1")
+    call = explicit_read('#automations-refresh', 'automation.list')
+    ui.check('reload restores selected session', """((call,sid,id) => {
+      const rows=call?.result?.automations,row=rows?.[0],cards=document.querySelectorAll('#automations-list li'),card=cards[0];
+      return call?.http===200 && !call.error && call.params?.session_id===sid && call.result?.session_id===sid
+        && rows?.length===1 && row?.session_id===sid && row.id===id && row.title==='<img src=x> once'
+        && row.enabled===false && row.next_due_at===null && row.interval_seconds===null
+        && cards.length===1 && card.dataset.automationId===id && card.querySelector('strong')?.textContent===row.title
+        && card.textContent.includes('已暂停/结束 · 无后续计划') && card.textContent.includes('一次性');
+    })""" + f'({call},{json.dumps(sid)},{json.dumps(first)})')
+    completed_run('reload reconciles one-shot without reexecution', once_run)
     base.require(fixture.count == 1, 'one-shot executed again after reload')
     ui.click('#automation-new')
     ui.type('#automation-title', 'periodic')
@@ -1458,8 +1482,9 @@ def exercise_automations(ui, endpoint, token, workspace, downloads, core, temp, 
     ui.check('automation panel narrow layout', "document.documentElement.scrollWidth<=window.innerWidth && !document.querySelector('#automations-list img')")
     base.require(fixture.count == 2 and fixture.rejected == 0 and fixture.errors == 0,
                  'automation provider count or fixture errors differ')
-    report['automations'] = {'once_id': first, 'periodic_id': periodic, 'model_requests': fixture.count,
-                              'crud': True, 'page_reload': True, 'missed_periods_coalesced': True}
+    report['automations'] = {'session_id': sid, 'once_id': first, 'once_run_id': once_run,
+                             'periodic_id': periodic, 'model_requests': fixture.count,
+                             'crud': True, 'page_reload': True, 'missed_periods_coalesced': True}
 
 
 def exercise_jobs(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report):

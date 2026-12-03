@@ -4,6 +4,7 @@ import json
 
 import browser_smoke as base
 from browser_smoke_session_controls import reload_session_document
+from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 
 def exercise_history(ui, endpoint, token, fixture, output, report, observe):
@@ -176,9 +177,17 @@ def exercise_workspace_history(ui, endpoint, token, fixture, output, report, obs
         &&search.params.session_id===undefined&&!window.smokeObservations.rpc.some(c=>c.method==='grant.grant');
     })()""")
     ui.snapshot(output, 'workspace-history-desktop', 1440, 1000, follow_bottom=False)
-    ui.snapshot(output, 'workspace-history-narrow', 438, 900, follow_bottom=False)
-    ui.check('workspace query controls fit narrow viewport', "document.documentElement.scrollWidth<=window.innerWidth+1&&document.querySelector('#history-scope').getBoundingClientRect().right<=window.innerWidth")
-    ui.driver.set_window_rect(width=1440, height=1000)
+    with narrow_viewport(ui, 438):
+        measured = capture_viewport_target(
+            ui, output, 'workspace-history-narrow', 'workspace query controls fit narrow viewport',
+            '#history-query', '#history-panel', """(() => {
+              const scope=section.querySelector('#history-scope'), lifecycle=section.querySelector('#history-lifecycle');
+              const search=section.querySelector('#history-search');
+              return !pane.hidden && !section.hidden && scope.value==='workspace' && lifecycle.value==='all'
+                && target.value==='Browser smoke complete' && !target.readOnly
+                && [scope,lifecycle,target,search].every(node=>node.matches(':enabled')
+                  && node.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && visibleInPane(node));
+            })()""", pane_selector='#inspector')
     first = ui.driver.current_window_handle
     ui.driver.execute_script("window.open(arguments[0], '_blank');", script_args=[endpoint + '#session=' + source])
     base.wait_for('workspace source peer tab', lambda: len(ui.driver.window_handles) == 2)
@@ -224,4 +233,4 @@ def exercise_workspace_history(ui, endpoint, token, fixture, output, report, obs
     report['workspace_history'] = {'source': source, 'consumer': consumer, 'cross_session': True,
         'source_fingerprint': True, 'peer_lifecycle_invalidation': True, 'archive_filter': True,
         'deleted_excluded': True, 'restored_source': True, 'model_requests': 3,
-        'history_request_delta': 0, 'real_provider_calls': 0}
+        'history_request_delta': 0, 'real_provider_calls': 0, 'narrow_viewport_width': measured[0]}

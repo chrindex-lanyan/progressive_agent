@@ -3,13 +3,16 @@
 import json
 import shutil
 import subprocess
+import sys
 import unittest
-from unittest.mock import Mock, call, patch
+from types import SimpleNamespace
+from unittest.mock import ANY, Mock, call, patch
 
 import browser_smoke_deep_settings as deep
 
 
 RESTORED = 'discard restores saved runtime values on reopening'
+ESCAPE = '\ue00c'
 
 
 def harness_receipt(method: str = 'get', *, revision: int = 0, steps: int | None = 34) -> dict:
@@ -76,8 +79,20 @@ class DirtyGuardsTests(unittest.TestCase):
         def wait_once(label, predicate):
             deep.base.require(predicate(), label)
 
-        with patch.object(deep.base, 'wait_for', side_effect=wait_once):
+        keys = SimpleNamespace(Keys=SimpleNamespace(ESCAPE=ESCAPE))
+        with (patch.dict(sys.modules, {'marionette_driver.keys': keys}),
+              patch.object(deep.base, 'wait_for', side_effect=wait_once)):
             return deep.exercise_deep_dirty_guards(ui, tab)
+
+    def test_escape_uses_browser_keys_then_reopens_and_checks_the_draft(self) -> None:
+        ui, tab = self.browser([harness_receipt()])
+        self.exercise(ui, tab)
+        ui.assert_has_calls([
+            call.type('#settings-close', ESCAPE),
+            call.check('native Escape closes settings', ANY),
+            call.open_workspace_settings(js=True),
+            call.check('reopening after Escape keeps the unsaved runtime draft', ANY),
+        ])
 
     def test_fresh_runtime_read_matches_saved_harness_and_rendered_fields(self) -> None:
         ui, tab = self.browser([harness_receipt()])

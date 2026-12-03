@@ -137,6 +137,8 @@ def exercise_deep_settings(ui, endpoint, output, observe, countdown_before, coun
 
 def exercise_deep_dirty_guards(ui: 'Browser', ensure_tab: Callable[[str], None]) -> dict[str, bool | str]:
     """Closing keeps the draft; discarding reads back the saved Harness without writing."""
+    from marionette_driver.keys import Keys
+
     cursor = 'return window.smokeObservations.rpc.length;'
     start = ui.js(cursor)
     ensure_tab('runtime')
@@ -154,6 +156,7 @@ def exercise_deep_dirty_guards(ui: 'Browser', ensure_tab: Callable[[str], None])
     draft = str(38 if steps == 37 else 37)
     draft_value = "document.querySelector('#settings-runtime-max-steps').value===" + json.dumps(draft)
     opened = "document.querySelector('#settings-dialog').open"
+    open_draft = opened + '&&' + draft_value + "&&document.querySelector('#settings-dirty').textContent.includes('未保存')"
     ui.js("""const field=document.querySelector('#settings-runtime-max-steps');
       field.value=arguments[0];field.dispatchEvent(new Event('input',{bubbles:true}));""", draft)
     ui.click('#settings-tab-prompts')
@@ -164,12 +167,12 @@ def exercise_deep_dirty_guards(ui: 'Browser', ensure_tab: Callable[[str], None])
     ui.check('close retains draft and closes the settings dialog', '!' + opened)
     ui.open_workspace_settings(js=True)
     ensure_tab('runtime')
-    ui.check('reopening restores runtime draft',
-             draft_value + "&&document.querySelector('#settings-dirty').textContent.includes('未保存')")
-    ui.js("document.querySelector('#settings-dialog').dispatchEvent(new Event('cancel',{cancelable:true}));return true;")
-    ui.check('Escape closes while retaining draft', '!' + opened)
+    ui.check('reopening restores runtime draft', open_draft)
+    ui.type('#settings-close', Keys.ESCAPE)
+    ui.check('native Escape closes settings', '!' + opened)
     ui.open_workspace_settings(js=True)
     ensure_tab('runtime')
+    ui.check('reopening after Escape keeps the unsaved runtime draft', open_draft)
     ui.js("document.querySelector('#settings-dialog').click();return true;")
     ui.check('backdrop and border gestures never close the settings editor', opened + '&&' + draft_value)
     ui.click('#settings-close')

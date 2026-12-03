@@ -574,7 +574,7 @@ class BrowserQuestionsFixtureTests(unittest.TestCase):
             "def exercise_questions",
             "b.click();b.click()",
             "if(!card)return false;",
-            "ui.driver.navigate(ui.js('return location.href;'))",
+            "reload_selected_session(ui, ui.js('return location.href;'), sid, observe)",
             '![""" + json.dumps(multi_id) + """,""" + json.dumps(custom_id) + """].includes',
             "refresh restores session and stable answered question",
             "refreshed custom answer is actionable",
@@ -1321,6 +1321,16 @@ class DesktopSessionRefreshTests(unittest.TestCase):
         ui.driver.refresh.assert_called_once_with()
         observe.assert_not_called()
         ui.check.assert_not_called()
+
+    def test_new_document_must_restore_the_original_session(self):
+        ui, observe = Mock(), Mock()
+        ui.js.side_effect = [True, 1000, True, False]  # Original session, old origin, new document, wrong session.
+        with (patch.object(session_controls.base, 'wait_for',
+                           side_effect=lambda label, predicate: webui.base.require(predicate(), label)),
+              self.assertRaisesRegex(webui.base.Failure, 'reload restored selected session')):
+            session_controls.reload_selected_session(ui, self.url, self.sid, observe)
+        ui.driver.refresh.assert_called_once_with()
+        observe.assert_called_once_with(ui)
 
     def test_receipt_uses_the_accepted_controls_sample(self):
         ui, observe = Mock(), Mock()

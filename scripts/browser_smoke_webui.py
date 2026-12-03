@@ -78,7 +78,8 @@ from browser_smoke_skill_selection import (SKILLS_EXTRA_BODY, SKILLS_PROJECT_BOD
 from browser_smoke_session_controls import (ACTIVITY_STATUS_MODE, APPROVAL_DOCK_MODE, AUTO_TITLE_MODE, CHROME_PRUNE_MODE,
                                             GOAL_MODE, THINKING_MODE, exercise_activity_status, exercise_approval_dock,
                                             exercise_automatic_title, exercise_chrome_prune, exercise_goal,
-                                            exercise_personal_plan, exercise_send_failure, exercise_thinking)
+                                            exercise_personal_plan, exercise_send_failure, exercise_thinking,
+                                            reload_selected_session)
 from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
 from browser_smoke_session_model import exercise_session_model
 from browser_smoke_settings_layout import FORM_ALIGNMENT_MODE, exercise_form_alignment
@@ -1030,9 +1031,7 @@ def exercise_questions(ui, endpoint, token, workspace, downloads, core, temp, fi
                       + json.dumps(multi_id) + "&&card.querySelector('.badge')?.textContent==='待回答')?.dataset.questionId;")
     base.require(isinstance(custom_id, str) and custom_id, 'custom question id missing')
 
-    # Reload the exact session URL; navigating to the root would discard #session=<id>.
-    ui.driver.navigate(ui.js('return location.href;'))
-    observe(ui)
+    reload_selected_session(ui, ui.js('return location.href;'), sid, observe)
     ui.check('refresh restores session and stable answered question', """(() => {
       const answered=document.querySelector(""" + json.dumps(multi_card) + """);
       return !document.querySelector('#app-view').hidden&&!!answered

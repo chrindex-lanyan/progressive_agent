@@ -39,11 +39,21 @@
 ### 2.2 `S-2`：KB 回归轻量双层笔记 + FTS5 + 人工审批写入（21 表 + 50 Trigger → 9 表、0 Trigger）
 
 - **坚定保留**：Workspace / Global 双作用域、分类树、标签、笔记 CRUD + 修订历史、受控工作区导入（`cap-std` + `protected_paths`）、SQLite FTS5 全文搜索、模型读 + **模型写经人工审核确认**（`kb_change_proposals`）、单作用域简单导出。
-- **彻底删除**：37 个 Rust 模块（两套 `kb_merge*` 合并状态机、`kb_organization` 模型整理、`relation_graph`/`relation_query`/`evidence_links`、`kb_quota` 3 表与 50 Trigger、`kb_ledger` `_pa_ledger` 有损裁剪器与 `kb_audits`/`kb_ops`）；12 个前端 `kb-merge-*.mjs`/`kb-organization.mjs`/`kb-review-relations.mjs`；58 个重型测试/烟测文件；将 `src/storage/kb.rs`（12,295 → ~2,400 LOC）、`src/kb.rs`（4,573 → ~1,500 LOC）与 `kb.mjs`（6,373 → ~1,600 LOC）大幅瘦身。
-- **存量数据无损迁移**：
+- **拟退役（未批准）**：须先通过 PR-0 和 S-3，由操作者决定是否放弃复杂合并、整理、图谱与配额。拟删 37 个 Rust 模块（两套 `kb_merge*` 合并状态机、`kb_organization` 模型整理、`relation_graph`/`relation_query`/`evidence_links`、`kb_quota` 3 表与 50 Trigger、`kb_ledger` `_pa_ledger` 有损裁剪器与 `kb_audits`/`kb_ops`）；12 个前端 `kb-merge-*.mjs`/`kb-organization.mjs`/`kb-review-relations.mjs`；58 个重型测试/烟测文件；将 `src/storage/kb.rs`（12,295 → ~2,400 LOC）、`src/kb.rs`（4,573 → ~1,500 LOC）与 `kb.mjs`（6,373 → ~1,600 LOC）大幅瘦身。
+- **拟议的新笔记格式与配额**：
   - 放宽 `kb_items` 三要素（`process`/`structure`/`relation_summary`）非空硬约束，新笔记只需 `title + body`，旧列原样保留；
-  - 删除 `kb_evidence`/`kb_relations` 前先写出 `0600` 只读留底 `kb-legacy-relations-backup.json`，并将每条活跃笔记关联的旧证据幂等折叠为 Markdown 附录写回 `body` 后重建 `kb_fts`，**零笔记内容丢失**；
   - 配额改用简单单条文本上限（1 MiB）+ 单 Scope 条目数上限（`COUNT(*)`），彻底清零 50 个 Trigger。
+
+<a id="s2-kb-preservation"></a>
+
+**PR-5：何时可以删除旧证据和关系表？** 仅在 PR-4 通过后，用隔离的合成旧库演练下表；不拿用户库做测试。现有夹具中[草稿直接持有证据](../tests/unit/kb_merge_candidates.rs#L188-L200)，且[恢复的草稿可按 ID 读取，但普通搜索不返回](../tests/kb_tools_vertical.rs#L1589-L1600)。只遍历活跃笔记会漏项；搜索命中也不能证明关系可恢复。下列条件尚待迁移实现验证。
+
+| 验收项 | 放行条件；不满足则保留旧库、不删表 |
+| --- | --- |
+| 原文与引用 | 在一致的停写快照中，按 workspace 身份和 global 分开清点。按[旧表定义](../src/kb.rs#L227-L264)逐字段核对证据、关系及两者的关联，包括证据的所属条目与来源、关系两端和方向。不得遗漏无关联证据的关系，或把同文不同 ID 合为一条。草稿、归档条目和不能折叠的记录须有可逐项读回的去处；保留条目/提案的[状态与独立归档标志](../tests/kb_export.rs#L788-L797)，不为可搜索而恢复可见。 |
+| 正文与检索 | 只把获准折叠的正式证据作为 Markdown 附录追加到所属笔记；保留原正文，重跑不重复追加或增加修订。重建 FTS5 后，应可见的附录能搜到，草稿和未获批候选不进入普通搜索，作用域不串读。超出新上限或对账不符则停止，不截断。 |
+| 修订与审批 | 保留历史修订、[候选原文与审核结果](../tests/kb_export.rs#L583-L616)；不能把待审或已拒候选写入正式正文。正文改变时须记录新修订，不能改写旧提案的基线以绕过[审批时的版本检查](../src/storage/kb.rs#L4194-L4214)。仍引用旧证据或关系的待审提案须有可验证的审核路径，否则不删表。 |
+| 留底与回退 | 私有 `kb-legacy-relations-backup.json`（`0600`）保存结构化原记录及关联，留在原访问边界内，核对来源、摘要并读回比对；它和[单作用域资料导出](../tests/kb_export.rs#L507-L515)都不是整库回滚。切换前先把[完整停机备份](implementation/kb-reuse.md#offline-backup)恢复到新目录，核对源库身份、切换点和上述数据。中断演练须证明发布前不改源、重跑不重复；发布后仅在能证明无新写时才可回切。已有新写或写入情况未知时，保留两端并停写，不以旧备份覆盖。 |
 
 ### 2.3 `S-1`：存储单源化（SQLite `events` 唯一权威源，退役外部 JSONL 双写）
 
@@ -95,7 +105,7 @@
 | `S-3` | `PR-2` | 新增轻量 `subagent_runs`、`src/runtime/subagent.rs`、4 RPC 与 `subagent.mjs` | 并发上限(4)、父 stop 级联取消、只读工具边界、重启收口测试通过 | 关开关或 `git revert` |
 | `S-3` | `PR-3` | 仅退役获准替代的 Team 后端、前端、专属测试及 `workspaces/host` 钩子 | 用隔离夹具演练[在途切换与回退](#s3-team-retirement)，核对未结与已处理事项不漏不重；验证新工作区及运行时不再通过旧入口接单或唤醒。检索区分可执行入口与[历史 DDL](../src/storage/open.rs#L231-L241)、只读识别及兼容校验，不要求表名零匹配；全仓 Rust + 前端单测全绿 | 暂留旧表；即使已回退代码，也须通过回退门禁才能启动旧版 |
 | `S-2` | `PR-4` | 删除 KB 两套合并状态机与模型整理（27 Rust + 11 JS + 40+ 测试） | 笔记/分类/标签/提案/FTS5 测试全绿 | `git revert` |
-| `S-2` | `PR-5` | 删除图谱/证据/配额 50 Trigger，放宽三要素约束，落盘旧证据折叠迁移 | 真实旧库迁移测试：笔记文本 0 丢失、FTS5 搜到原证据、Trigger 归零 | 自动留底 `kb-legacy-relations-backup.json` |
+| `S-2` | `PR-5` | 通过验收后退役图谱、证据表与配额 Trigger，放宽三要素约束 | 合成旧库通过[逐项对账、幂等折叠与恢复演练](#s2-kb-preservation)，再验 FTS5 可见性与配额 Trigger 归零 | 依停写切换点及新写情况决定能否回切；结构化留底不能替代整库恢复 |
 | `S-2` | `PR-6` | 精简 `storage/kb.rs`、`src/kb.rs`、`kb.mjs` 与 `kb_export.rs`，退役 `kb_audits`/`kb_ops` | WebUI 创建/搜索/审批提案/导出端到端烟测全绿 | `git revert` |
 | `S-1` | `PR-7` | 新增离线迁移器，不改日常打开路径 | 仅用合成旧库：逐版覆盖拟支持的 `v23..=v36`，保留复杂 v36 夹具；低于下界、未知版本、持锁、损坏及 staging 不等价均拒绝发布。验 `--dry-run` 零写入、切换前中断不改源库、迁移前后导出一致且 `--verify-export` 通过 | 撤回新增命令；不触动源库 |
 | `S-1` | `PR-8` | `Storage` 切换至 `v100` SQLite `events` 单源 + `events_fts` | 夹具演练发布中断、停写回切；新库仅改元数据、新增事件、写入情况未知时均须拒绝旧快照回退。保留写中崩溃恢复、1 万事件分页 <5ms、打开工作区 <10ms 门禁 | 按[切换状态](#s1-offline-cutover)处置，不覆盖新写 |

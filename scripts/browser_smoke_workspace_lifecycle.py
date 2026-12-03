@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import browser_smoke as base
+from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 
 def exercise_workspace_lifecycle(ui, endpoint, token, workspace, fixture, output, report, observe):
@@ -30,9 +31,15 @@ def exercise_workspace_lifecycle(ui, endpoint, token, workspace, fixture, output
     ui.check('optional prearchive merge entry is available', "!document.querySelector('#workspace-lifecycle-merge').hidden&&!document.querySelector('#workspace-lifecycle-merge').disabled&&document.querySelector('#workspace-lifecycle-merge-help').textContent.includes('也可直接归档')")
     ui.js("document.querySelector('#workspace-lifecycle').scrollIntoView({block:'start'});return true;")
     ui.snapshot(output, 'workspace-prearchive-desktop', 1440, 1000, follow_bottom=False)
-    ui.snapshot(output, 'workspace-prearchive-narrow', 438, 1000, follow_bottom=False)
-    ui.check('optional prearchive actions fit narrow layout', "document.documentElement.scrollWidth<=window.innerWidth+1&&document.querySelector('#session-sidebar').scrollWidth<=document.querySelector('#session-sidebar').clientWidth+1")
-    ui.driver.set_window_rect(width=1440, height=1000)
+    with narrow_viewport(ui, 438):
+        ui.open_workspace_management()
+        prearchive_size = capture_viewport_target(
+            ui, output, 'workspace-prearchive-narrow', 'optional prearchive actions fit narrow layout',
+            '#workspace-lifecycle-merge', '#workspace-lifecycle', """(() => {
+              const archive=section.querySelector('#workspace-lifecycle-archive');
+              return !target.disabled && archive && !archive.disabled
+                && archive.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && visibleInPane(archive);
+            })()""", pane_selector='#session-sidebar')
     before_merge = ui.js("return window.smokeObservations.rpc.length;")
     ui.click('#workspace-lifecycle-merge')
     ui.check('optional entry opens source merge choices', "!document.querySelector('#settings-panel-kb').hidden&&document.querySelector('#settings-kb-merge-details').dataset.tabActive==='true'&&!document.querySelector('#settings-kb-refresh').disabled")
@@ -81,11 +88,19 @@ def exercise_workspace_lifecycle(ui, endpoint, token, workspace, fixture, output
     ui.select('#workspace-lifecycle-filter', 'archived')
     ui.check('workspace archived filter retains original identity', "document.querySelectorAll('#workspace-lifecycle-list li').length===1&&document.querySelector('#workspace-lifecycle-list').textContent.includes("+json.dumps(workspace_id)+")")
     ui.snapshot(output, 'workspace-archived-desktop', 1440, 1000, follow_bottom=False)
-    ui.driver.set_window_rect(width=438, height=1000)
-    ui.js("document.querySelector('#workspace-lifecycle').scrollIntoView({block:'start'});return true;")
-    ui.check('workspace lifecycle narrow layout fits', "document.documentElement.scrollWidth<=window.innerWidth+1&&document.querySelector('#session-sidebar').scrollWidth<=document.querySelector('#session-sidebar').clientWidth+1")
-    ui.snapshot(output, 'workspace-archived-narrow', 438, 1000, follow_bottom=False)
-    ui.driver.set_window_rect(width=1440, height=1000)
+    with narrow_viewport(ui, 438):
+        ui.open_workspace_management()
+        archived_size = capture_viewport_target(
+            ui, output, 'workspace-archived-narrow', 'workspace lifecycle narrow layout fits',
+            '#workspace-lifecycle-list > li.card:only-child', '#workspace-lifecycle', """(() => {
+              const filter=section.querySelector('#workspace-lifecycle-filter'), title=target.querySelector('strong');
+              const identity=target.querySelector('.hint');
+              return filter?.value==='archived' && title?.innerText==='已归档 · 当前工作区'
+                && identity?.innerText==='ID：'+""" + json.dumps(workspace_id) + """+' · 修订 2'
+                && [filter,title,identity].every(node=>node.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})
+                  && visibleInPane(node))
+                && [target,filter,identity].every(node=>node.scrollWidth<=node.clientWidth+1);
+            })()""", pane_selector='#session-sidebar')
     ui.driver.switch_to_window(second)
     ui.check('workspace archive reaches peer without a selected session', "document.querySelector('#create-session-btn').disabled&&document.querySelector('#runtime-notice').textContent.includes('工作区已归档')")
     ui.driver.switch_to_window(first)
@@ -117,4 +132,5 @@ def exercise_workspace_lifecycle(ui, endpoint, token, workspace, fixture, output
     report['workspace_lifecycle'] = {'workspace_id':workspace_id,'session_id':session_id,'revision':3,
         'project_unchanged':True,'kb_retained':True,'peer_without_session':True,'grants_revoked':True,
         'restored_session_stopped':True,'provider_requests':0,'optional_merge_entry':True,
-        'entry_global_reads':0,'entry_mutations':0,'direct_archive_without_merge':True}
+        'entry_global_reads':0,'entry_mutations':0,'direct_archive_without_merge':True,
+        'narrow_viewports':{'prearchive':prearchive_size,'archived':archived_size}}

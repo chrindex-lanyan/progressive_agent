@@ -172,6 +172,19 @@ def click_settings_backdrop(ui: 'Browser') -> None:
     base.require(ui.js(take) is True, 'trusted settings backdrop click not observed')
 
 
+def check_firefox_unload_permission(ui: 'Browser', *, permitted: bool) -> None:
+    """Ask Firefox whether tab close would prompt, without showing a prompt."""
+    label = ('Firefox permits unloading after discarding the draft' if permitted
+             else 'Firefox requires a leave prompt with a settings draft')
+    ui.report['stage'] = label
+    # The tab-close preflight runs native beforeunload handlers without unloading the page.
+    with ui.driver.using_context(ui.driver.CONTEXT_CHROME):
+        actual = ui.js("return window.gBrowser.selectedBrowser.asyncPermitUnload('dontUnload')"
+                       ".then(({permitUnload})=>permitUnload);")
+    base.require(actual is permitted, label)
+    ui.report['checks'].append(label)
+
+
 def exercise_deep_dirty_guards(ui: 'Browser', ensure_tab: Callable[[str], None]) -> dict[str, bool | str]:
     """Closing keeps the draft; discarding reads back the saved Harness without writing."""
     from marionette_driver.keys import Keys
@@ -212,6 +225,8 @@ def exercise_deep_dirty_guards(ui: 'Browser', ensure_tab: Callable[[str], None])
     ui.check('reopening after Escape keeps the unsaved runtime draft', open_draft)
     click_settings_backdrop(ui)
     ui.check('native backdrop click keeps settings open and the runtime draft unsaved', open_draft)
+    check_firefox_unload_permission(ui, permitted=False)
+    ui.check('Firefox unload preflight leaves the unsaved draft intact', open_draft)
     ui.click('#settings-close')
     ui.check('explicit close still closes while retaining configuration draft', '!' + opened)
     ui.open_workspace_settings(js=True)
@@ -249,6 +264,7 @@ def exercise_deep_dirty_guards(ui: 'Browser', ensure_tab: Callable[[str], None])
         return evidence == [revision, steps, str(revision), str(steps)]
 
     base.wait_for(label, restored)
+    check_firefox_unload_permission(ui, permitted=True)
     ui.js("const d=document.querySelector('#settings-dialog');if(d.open)d.close();")
     methods = ui.js('return window.smokeObservations.rpc.slice(arguments[0]).map(c=>c.method);', start)
     base.require(not any(method.endswith(('.settings.save', '.settings.reset')) for method in methods),
@@ -256,7 +272,8 @@ def exercise_deep_dirty_guards(ui: 'Browser', ensure_tab: Callable[[str], None])
     ui.report['checks'].append(label)
     return {'logout_cancel': bool(logout_alert), 'backdrop_kept_draft': True, 'discard_cancel': bool(discard_cancel),
             'discard_accept': bool(discard_accept), 'draft_kept_after_close': True,
-            'beforeunload_native_prompt': 'not automatable in headless Firefox'}
+            'beforeunload_dirty_requires_prompt': True, 'beforeunload_clean_permits_unload': True,
+            'beforeunload_native_prompt': 'not exercised: Marionette implicitly accepts it'}
 
 
 def exercise_deep_mobile_layout(ui, refresh_url, session_id, ensure_tab, observe):

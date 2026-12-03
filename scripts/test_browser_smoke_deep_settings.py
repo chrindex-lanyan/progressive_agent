@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call, patch
 
@@ -12,6 +13,8 @@ import browser_smoke_deep_settings as deep
 
 
 RESTORED = 'discard restores saved runtime values on reopening'
+DIRTY_UNLOAD = 'Firefox requires a leave prompt with a settings draft'
+CLEAN_UNLOAD = 'Firefox permits unloading after discarding the draft'
 ESCAPE = '\ue00c'
 
 
@@ -50,8 +53,12 @@ class BackdropTests(unittest.TestCase):
 
 class DirtyGuardsTests(unittest.TestCase):
     def browser(self, reads: list[dict], *, dom: tuple[str, str] = ('0', '34'),
-                write: dict | None = None, write_on_final_close: bool = False) -> tuple[Mock, Mock]:
+                write: dict | None = None, write_on_final_close: bool = False,
+                unload_verdicts: tuple[object, object] = (False, True)) -> tuple[Mock, Mock]:
         ui = Mock(report={'checks': []})
+        ui.driver.CONTEXT_CHROME = 'chrome'
+        ui.driver.using_context.return_value = nullcontext()
+        verdicts = iter(unload_verdicts)
         # Earlier deep work has already reset Harness; the old get must not count as the discard read.
         rpc = [harness_receipt(), {'method': 'harness.settings.save'}, harness_receipt('reset')]
         ui.take_alert.return_value = 'native confirmation'
@@ -64,6 +71,8 @@ class DirtyGuardsTests(unittest.TestCase):
             return None
 
         def js(script: str, *args: int | str) -> object:
+            if ".asyncPermitUnload('dontUnload')" in script:
+                return next(verdicts)
             if script == 'return window.smokeObservations.rpc.length;':
                 marks.append(len(rpc))
                 return len(rpc)
@@ -131,6 +140,33 @@ class DirtyGuardsTests(unittest.TestCase):
                          [call('#logout-btn'), call('#settings-discard'), call('#settings-discard')])
         self.assertEqual(ui.open_workspace_settings.call_count, 4)
         self.assertEqual(ui.report['checks'][-1], RESTORED)
+
+    def test_native_unload_preflight_surrounds_discard_and_saved_readback(self) -> None:
+        ui, tab = self.browser([harness_receipt()])
+        report = self.exercise(ui, tab)
+        checks = ui.report['checks']
+        draft_intact = 'Firefox unload preflight leaves the unsaved draft intact'
+        self.assertLess(checks.index(DIRTY_UNLOAD), checks.index(draft_intact))
+        self.assertLess(checks.index(draft_intact), checks.index('cancel discard keeps dialog and draft'))
+        self.assertLess(checks.index('explicit discard closes settings'), checks.index(CLEAN_UNLOAD))
+        self.assertEqual(ui.driver.using_context.call_args_list, [call('chrome'), call('chrome')])
+        browser_calls = ui.mock_calls
+        last_preflight = max(i for i, c in enumerate(browser_calls) if c[0] == 'driver.using_context')
+        readback = next(i for i, c in enumerate(browser_calls)
+                        if c[0] == 'js' and "c.method==='harness.settings.get'" in c.args[0])
+        self.assertLess(readback, last_preflight)
+        self.assertTrue(report['beforeunload_dirty_requires_prompt'] and report['beforeunload_clean_permits_unload'])
+        self.assertTrue(report['beforeunload_native_prompt'].startswith('not exercised:'))
+
+    def test_unload_permission_requires_the_correct_native_boolean(self) -> None:
+        for results, failure in (((True, True), DIRTY_UNLOAD), ((None, True), DIRTY_UNLOAD),
+                                 ((0, True), DIRTY_UNLOAD), ((False, False), CLEAN_UNLOAD),
+                                 ((False, 'true'), CLEAN_UNLOAD)):
+            with self.subTest(verdicts=results):
+                ui, tab = self.browser([harness_receipt()], unload_verdicts=results)
+                with self.assertRaisesRegex(deep.base.Failure, failure):
+                    self.exercise(ui, tab)
+                self.assertNotIn(failure, ui.report['checks'])
 
     def test_zero_runtime_steps_pass_the_actual_baseline_and_readback(self) -> None:
         node = shutil.which('node')

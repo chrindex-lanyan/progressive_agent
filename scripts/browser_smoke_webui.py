@@ -78,7 +78,7 @@ from browser_smoke_skill_selection import (SKILLS_EXTRA_BODY, SKILLS_PROJECT_BOD
 from browser_smoke_session_controls import (ACTIVITY_STATUS_MODE, APPROVAL_DOCK_MODE, AUTO_TITLE_MODE, CHROME_PRUNE_MODE,
                                             GOAL_MODE, THINKING_MODE, exercise_activity_status, exercise_approval_dock,
                                             exercise_automatic_title, exercise_chrome_prune, exercise_goal,
-                                            exercise_personal_plan, exercise_thinking)
+                                            exercise_personal_plan, exercise_send_failure, exercise_thinking)
 from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
 from browser_smoke_session_model import exercise_session_model
 from browser_smoke_settings_layout import FORM_ALIGNMENT_MODE, exercise_form_alignment
@@ -885,7 +885,7 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
         elif os.environ.get('PA_SMOKE_WORKSPACE_HISTORY') == '1':
             exercise_workspace_history(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report)
         elif os.environ.get('PA_SMOKE_SEND_FAILURE') == '1':
-            exercise_send_failure(ui, endpoint, token, workspace, fixture, output, report)
+            exercise_send_failure(ui, endpoint, token, fixture, output, report, observe)
         elif os.environ.get('PA_SMOKE_HISTORY') == '1':
             from browser_smoke_session_history import exercise_history
             exercise_history(ui, endpoint, token, fixture, output, report, observe)
@@ -915,7 +915,7 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
         raise
     finally:
         with contextlib.suppress(Exception):
-            evidence = ui.js('return window.smokeObservations;')
+            evidence = report['send_failure'] if 'send_failure' in report else ui.js('return window.smokeObservations;')
             (output / 'browser-evidence.json').write_text(json.dumps(evidence, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
             report['evidence'] = str((output / 'browser-evidence.json').relative_to(base.ROOT))
 
@@ -1805,37 +1805,6 @@ def exercise_workspace_history(ui, endpoint, token, workspace, downloads, core, 
         'source_fingerprint': True, 'peer_lifecycle_invalidation': True, 'archive_filter': True,
         'deleted_excluded': True, 'restored_source': True, 'model_requests': 3,
         'history_request_delta': 0, 'real_provider_calls': 0}
-
-
-def exercise_send_failure(ui, endpoint, token, workspace, fixture, output, report):
-    report['boundaries'] = {'provider': 'local loopback HTTP 401 fixture', 'real_s1': False}
-    ui.driver.set_window_rect(width=1440, height=1000)
-    ui.driver.navigate(endpoint)
-    ui.type('#token-input', token)
-    ui.click('#login-btn')
-    ui.check('independent Core retains sessions without a browser directory override',
-             "!document.querySelector('#app-view').hidden&&!document.querySelector('#workbench-legacy-note').hidden&&"
-             "!document.querySelector('#workspace-entry')&&!document.querySelector('#settings-workspace-dir')")
-    ui.type('#session-title','Send diagnostics')
-    ui.click('#create-session-btn')
-    ui.check('session model ready', "!document.querySelector('#send-btn').disabled")
-    ui.click('#inspector-toggle')
-    ui.check('right sidebar exposes primary tools and collapses extras', "[...document.querySelectorAll('#inspector-nav > [role=tab]')].map(b=>b.textContent).join('、')==='模型、团队、目标、任务、授权'&&document.querySelector('#inspector-nav-task-panel').getClientRects().length>0&&document.querySelector('#inspector-extra-tabs').hidden&&['approvals-panel','activity-details'].every(id=>document.querySelector('#inspector-extra-tabs [aria-controls='+id+']'))")
-    ui.snapshot(output,'session-tools-primary',1440,1000,preserve_scroll=True)
-    ui.click('#inspector-more')
-    ui.check('an extra tool is visible after opening more', "document.querySelector('[data-panel-target=export-panel]').getClientRects().length>0")
-    ui.click('[data-panel-target=export-panel]')
-    ui.check('audit export is in the export panel', "!!document.querySelector('#export-panel #audit-export-btn')&&!document.querySelector('#audit-panel')")
-    ui.click('#inspector-more')
-    ui.check('collapsing extra tools returns to the primary tab', "document.querySelector('#inspector-extra-tabs').hidden&&document.querySelector('#model-panel').dataset.tabActive==='true'")
-    ui.click('#inspector-close')
-    ui.type('#composer-input','Synthetic send diagnostic')
-    ui.click('#send-btn')
-    ui.check('provider failure is visible without opening activities or audit', "!document.querySelector('#activity-details').open&&!document.querySelector('#run-failure-notice').hidden&&document.querySelector('#run-failure-notice').textContent.includes('HTTP 401')&&document.querySelector('#run-failure-notice').textContent.includes('模型服务商拒绝了认证')&&document.querySelector('#chat-meta').textContent.includes('最近运行失败')")
-    ui.check('literal provider response body is not exposed in the failure notice', "!document.querySelector('#run-failure-notice').textContent.includes('SYNTHETIC_PROVIDER_BODY_NOT_FOR_UI')")
-    ui.check('failed send has no stale success and no phantom pending input', "!document.querySelector('#chat-status').textContent.includes('已接受')&&document.querySelector('#queue-count').textContent.includes('待处理 0')")
-    ui.snapshot(output,'send-failure-http-401',1440,1000,preserve_scroll=True)
-    base.require((fixture.attempts,fixture.count,fixture.rejected)==(1,1,0),'unexpected send diagnostic model request count')
 
 
 def exercise_progress(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report):

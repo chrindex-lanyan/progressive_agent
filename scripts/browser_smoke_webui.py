@@ -415,13 +415,16 @@ class Browser:
         self.report['stage'] = 'scheduled click ' + selector
         self.js("setTimeout(()=>{const e=document.querySelector(" + json.dumps(selector) + ");if(e)e.click();},60);")
 
-    def take_alert(self, accept=False, timeout=10):
+    def take_alert(self, accept=False, timeout=10, *, expected_text=None):
         from marionette_driver.errors import NoAlertPresentException
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
                 alert = self.driver.switch_to_alert()
                 text = alert.text
+                if expected_text is not None and text != expected_text:
+                    alert.dismiss()
+                    raise base.Failure('unexpected native confirmation text')
                 if accept:
                     alert.accept()
                 else:

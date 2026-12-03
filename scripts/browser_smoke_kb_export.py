@@ -9,6 +9,58 @@ import browser_smoke as base
 from browser_smoke_kb_layout import snapshot_kb_438
 
 
+_EXPORT_WARNING = ('导出当前 workspace 知识库的敏感原文归档？归档是临时的，不是完整备份，'
+                   '过期或 Core 重启后失效；本页不会自动上传、自动重试或自动下载。继续？')
+
+
+def _confirm_export(ui: Any, *, accept: bool) -> int:
+    # Other smoke actions may have left a stub. Use the reference captured at page load
+    # for just this action, then restore whatever the surrounding journey was using.
+    cursor = ui.js("""
+      const o=window.smokeObservations;
+      if(typeof window.__smokeNativeConfirm!=='function')return null;
+      o.previousKbExportConfirm=window.confirm;
+      window.confirm=window.__smokeNativeConfirm;
+      return o.rpc.length;
+    """)
+    base.require(type(cursor) is int and cursor >= 0, 'KB export native confirmation unavailable')
+    try:
+        ui.click('#settings-kb-export-start')
+        ui.take_alert(accept=accept, expected_text=_EXPORT_WARNING)
+    finally:
+        ui.js("""
+          const o=window.smokeObservations;
+          window.confirm=o.previousKbExportConfirm;
+          delete o.previousKbExportConfirm;
+        """)
+    return cursor
+
+
+def _export_calls(ui: Any, cursor: int) -> list[dict[str, Any]]:
+    return ui.js("return window.smokeObservations.rpc.slice(arguments[0]).filter(x=>x.method==='kb.export');",
+                 cursor)
+
+
+def _read_export_start(ui: Any, cursor: int) -> dict[str, Any]:
+    def completed():
+        calls = _export_calls(ui, cursor)
+        base.require(len(calls) <= 1, 'KB export confirmation sent multiple starts')
+        if calls and (calls[0].get('http') is not None or calls[0].get('transportError')):
+            return calls[0]
+        return None
+
+    receipt = base.wait_for('KB export start response', completed)
+    params, result = receipt.get('params'), receipt.get('result')
+    base.require(receipt.get('http') == 200 and not (receipt.get('error') or receipt.get('transportError'))
+                 and isinstance(params, dict) and isinstance(result, dict)
+                 and params.get('confirm') is True and params.get('scope') == result.get('scope') == 'workspace'
+                 and isinstance(result.get('export_id'), str) and bool(result['export_id'])
+                 and isinstance(result.get('operation_id'), str) and bool(result['operation_id'])
+                 and params.get('operation_id') == result['operation_id'],
+                 'KB export start did not return a fresh scoped receipt')
+    return result
+
+
 def exercise_kb_export(ui: Any, workspace: Path, downloads: Path, output: Path, report: dict[str, Any]) -> None:
     base.wait_for('KB export details available', lambda: ui.js(
         "const d=document.querySelector('#settings-kb-export-details');return !!d&&!d.hidden;"))
@@ -27,31 +79,18 @@ def exercise_kb_export(ui: Any, workspace: Path, downloads: Path, output: Path, 
             &&Number.isSafeInteger(r.settings?.ttl_seconds)&&r.settings.ttl_seconds>0;
         })()""")
 
-    export_calls_before = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.export').length;")
-    ui.js("window.__smokeKbExportConfirm=window.confirm;window.confirm=()=>false;return true;")
-    ui.click('#settings-kb-export-start')
+    export_dir = workspace / '.state' / 'exports'
+    existing_archives, existing = set(export_dir.glob('*.zip')), set(downloads.glob('*.zip'))
+    cancel_cursor = _confirm_export(ui, accept=False)
     base.wait_for('KB export confirmation cancelled', lambda: ui.js(
         "return (document.querySelector('#settings-kb-export-status')?.textContent||'').includes('已取消导出');"))
-    ui.check('KB export cancelled confirmation sends zero RPC',
-             "window.smokeObservations.rpc.filter(x=>x.method==='kb.export').length===" + str(export_calls_before))
-    ui.js("window.confirm=()=>true;return true;")
+    base.require(_export_calls(ui, cancel_cursor) == [], 'cancelled KB export sent a start request')
+    base.require(set(export_dir.glob('*.zip')) == existing_archives and set(downloads.glob('*.zip')) == existing,
+                 'cancelled KB export produced a new ZIP')
+    report['checks'].append('KB export cancelled confirmation sends zero RPC')
 
-    existing = set(downloads.glob('*.zip'))
-    ui.click('#settings-kb-export-start')
-    base.wait_for('KB export start response', lambda: ui.js(
-        "return window.smokeObservations.rpc.some(x=>x.method==='kb.export'&&(x.result||x.error));"))
-    first_start = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.export'&&(x.result||x.error));")
-    base.require(isinstance(first_start, dict) and isinstance(first_start.get('result'), dict),
-                 'KB export start failed')
-    first_result = first_start['result']
-    first_export_id = first_result.get('export_id')
-    first_operation_id = first_result.get('operation_id')
-    base.require(isinstance(first_export_id, str) and isinstance(first_operation_id, str),
-                 'KB export identity missing')
-    base.require(first_start.get('params', {}).get('confirm') is True
-                 and first_start.get('params', {}).get('scope') == 'workspace'
-                 and first_start.get('params', {}).get('operation_id') == first_operation_id,
-                 'KB export start params mismatch')
+    first_result = _read_export_start(ui, _confirm_export(ui, accept=True))
+    first_export_id, first_operation_id = first_result['export_id'], first_result['operation_id']
 
     def wait_kb_export_ready(export_id):
         def probe():
@@ -73,7 +112,7 @@ def exercise_kb_export(ui: Any, workspace: Path, downloads: Path, output: Path, 
                  and isinstance(archive_bytes, int) and archive_bytes > 0
                  and isinstance(archive_sha256, str) and len(archive_sha256) == 64,
                  'KB export ready metadata invalid')
-    server_archive = workspace / '.state' / 'exports' / (first_export_id + '.zip')
+    server_archive = export_dir / (first_export_id + '.zip')
     base.require(server_archive.is_file(), 'KB export server artifact missing')
     base.require(server_archive.stat().st_mode & 0o777 == 0o600,
                  'KB export server artifact is not 0600')
@@ -130,16 +169,12 @@ def exercise_kb_export(ui: Any, workspace: Path, downloads: Path, output: Path, 
           const b=document.querySelector('#settings-kb-export-start');
           return !!b&&!b.disabled&&b.textContent.includes('开始新导出');
         })()""")
-    ui.click('#settings-kb-export-start')
-    base.wait_for('KB export second start response', lambda: ui.js(
-        "return window.smokeObservations.rpc.filter(x=>x.method==='kb.export'&&x.result).length>=2;"))
-    second_start = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.export'&&x.result);")
-    second_result = second_start['result']
-    second_export_id = second_result.get('export_id')
-    base.require(isinstance(second_export_id, str) and second_export_id != first_export_id
-                 and second_result.get('operation_id') != first_operation_id,
+    second_result = _read_export_start(ui, _confirm_export(ui, accept=True))
+    second_export_id = second_result['export_id']
+    base.require(second_export_id != first_export_id and second_result['operation_id'] != first_operation_id,
                  'KB export second operation was not distinct')
     second_ready = wait_kb_export_ready(second_export_id)
+    base.require(len(_export_calls(ui, cancel_cursor)) == 2, 'KB export confirmation flow sent extra starts')
     asset_calls = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.export.asset'&&x.result).length;")
     report['kb_export'] = {
         'scope': 'workspace',
@@ -154,6 +189,10 @@ def exercise_kb_export(ui: Any, workspace: Path, downloads: Path, output: Path, 
         'proposal_statuses': sorted(statuses),
         'active_candidate_evidence_relations': True,
         'cancel_confirmation_rpc_calls': 0,
+        'cancel_confirmation_new_zip': False,
+        'native_confirmation_cancelled': 1,
+        'native_confirmation_accepted': 2,
+        'confirmed_export_rpc_calls': 2,
         'second_export_id_distinct': True,
         'second_operation_id_distinct': True,
         'second_state': second_ready.get('state'),

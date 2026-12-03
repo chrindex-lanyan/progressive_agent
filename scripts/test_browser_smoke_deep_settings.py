@@ -20,6 +20,34 @@ def harness_receipt(method: str = 'get', *, revision: int = 0, steps: int | None
             'result': {'revision': revision, 'effective': {'runtime': {'max_steps': steps}}}}
 
 
+class BackdropTests(unittest.TestCase):
+    def test_pointer_requires_a_hit_point_and_observed_click(self) -> None:
+        for point, hit, error in ((None, False, 'no verified hit point'),
+                                  ([80, 400], False, 'trusted settings backdrop click not observed'),
+                                  ([80, 400], True, None)):
+            with self.subTest(point=point, hit=hit):
+                ui = Mock(report={})
+                ui.js.side_effect = [point, hit]
+                actions = Mock()
+                pointer = actions.return_value.sequence.return_value
+                pointer.pointer_move.return_value = pointer
+                pointer.pointer_down.return_value = pointer
+                pointer.pointer_up.return_value = pointer
+                module = SimpleNamespace(Actions=actions)
+                with patch.dict(sys.modules, {'marionette_driver.marionette': module}):
+                    if error:
+                        with self.assertRaisesRegex(deep.base.Failure, error):
+                            deep.click_settings_backdrop(ui)
+                    else:
+                        deep.click_settings_backdrop(ui)
+                if point is None:
+                    actions.assert_not_called()
+                else:
+                    self.assertEqual(pointer.mock_calls, [call.pointer_move(*point, origin='viewport'),
+                                                          call.pointer_down(), call.pointer_up(), call.perform()])
+                    self.assertIn('__smokeTakeSettingsBackdrop', ui.js.call_args.args[0])
+
+
 class DirtyGuardsTests(unittest.TestCase):
     def browser(self, reads: list[dict], *, dom: tuple[str, str] = ('0', '34'),
                 write: dict | None = None, write_on_final_close: bool = False) -> tuple[Mock, Mock]:
@@ -81,6 +109,7 @@ class DirtyGuardsTests(unittest.TestCase):
 
         keys = SimpleNamespace(Keys=SimpleNamespace(ESCAPE=ESCAPE))
         with (patch.dict(sys.modules, {'marionette_driver.keys': keys}),
+              patch.object(deep, 'click_settings_backdrop', autospec=True),
               patch.object(deep.base, 'wait_for', side_effect=wait_once)):
             return deep.exercise_deep_dirty_guards(ui, tab)
 

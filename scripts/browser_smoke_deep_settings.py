@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 import browser_smoke as base
@@ -135,6 +136,42 @@ def exercise_deep_settings(ui, endpoint, output, observe, countdown_before, coun
         report.setdefault('checks', []).append('deep scenario blocked (see report.deep)')
 
 
+def click_settings_backdrop(ui: 'Browser') -> None:
+    """Require a real pointer click outside the visible modal box."""
+    from marionette_driver.marionette import Actions
+
+    ui.report['stage'] = 'click settings backdrop'
+    point = ui.js("""
+      const dialog=document.querySelector('#settings-dialog');
+      const rect=dialog.getBoundingClientRect();
+      const x=Math.floor(rect.left/2), y=Math.floor((rect.top+rect.bottom)/2);
+      if(!dialog.matches(':modal') || x>=rect.left || document.elementFromPoint(x,y)!==dialog)return null;
+      let hit=false;
+      function record(event){
+        if(event.isTrusted && event.target===dialog && event.button===0 && event.clientX===x && event.clientY===y
+           && dialog.open && x<dialog.getBoundingClientRect().left)hit=true;
+      }
+      dialog.addEventListener('click',record,true);
+      window.__smokeTakeSettingsBackdrop=()=>{
+        dialog.removeEventListener('click',record,true);
+        delete window.__smokeTakeSettingsBackdrop;
+        return hit;
+      };
+      return [x,y];
+    """)
+    base.require(point is not None, 'settings backdrop has no verified hit point')
+    x, y = point
+    take = 'return window.__smokeTakeSettingsBackdrop?.()??false;'
+    try:
+        pointer = Actions(ui.driver).sequence('pointer', 'settings-backdrop', {'pointerType': 'mouse'})
+        pointer.pointer_move(x, y, origin='viewport').pointer_down().pointer_up().perform()
+    except BaseException:
+        with suppress(Exception):
+            ui.js(take)
+        raise
+    base.require(ui.js(take) is True, 'trusted settings backdrop click not observed')
+
+
 def exercise_deep_dirty_guards(ui: 'Browser', ensure_tab: Callable[[str], None]) -> dict[str, bool | str]:
     """Closing keeps the draft; discarding reads back the saved Harness without writing."""
     from marionette_driver.keys import Keys
@@ -173,8 +210,8 @@ def exercise_deep_dirty_guards(ui: 'Browser', ensure_tab: Callable[[str], None])
     ui.open_workspace_settings(js=True)
     ensure_tab('runtime')
     ui.check('reopening after Escape keeps the unsaved runtime draft', open_draft)
-    ui.js("document.querySelector('#settings-dialog').click();return true;")
-    ui.check('backdrop and border gestures never close the settings editor', opened + '&&' + draft_value)
+    click_settings_backdrop(ui)
+    ui.check('native backdrop click keeps settings open and the runtime draft unsaved', open_draft)
     ui.click('#settings-close')
     ui.check('explicit close still closes while retaining configuration draft', '!' + opened)
     ui.open_workspace_settings(js=True)

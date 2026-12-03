@@ -82,6 +82,7 @@ from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
 from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
 from browser_smoke_session_model import exercise_session_model
+from browser_smoke_settings_layout import FORM_ALIGNMENT_MODE, exercise_form_alignment
 from browser_smoke_team_activity import (exercise_direct_user_followup, exercise_fresh_stopped_message, exercise_idle_team_stop,
                                          exercise_member_tools, exercise_narrow_team_activity, replay_consumed_team_message)
 from browser_smoke_team_auto_dispatch import (
@@ -97,7 +98,7 @@ from browser_smoke_team_queue import (
     exercise_narrow_team_queue,
 )
 from browser_smoke_usage import capture_history_body, exercise_history_usage, exercise_session_replay
-from browser_smoke_viewport import capture_viewport_target, narrow_viewport, viewport_target_measurement
+from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 # Required operator capabilities for this fixture; unrelated additions are allowed.
 FULL_WIRING_REQUIRED_CAPABILITIES = (
@@ -176,7 +177,6 @@ SKILLS_ENV = 'PA_SMOKE_SKILLS'
 JOBS_ENV = 'PA_SMOKE_JOBS'
 QUESTIONS_ENV = 'PA_SMOKE_QUESTIONS'
 ACTIVITY_STATUS_MODE = 'PA_SMOKE_ACTIVITY_STATUS'
-FORM_ALIGNMENT_MODE = 'PA_SMOKE_FORM_ALIGNMENT'
 SEARCH_ALLOW_MODE = 'PA_SMOKE_SEARCH_ALLOW'
 
 def install_skills_fixture(temp):
@@ -851,81 +851,6 @@ def exercise_activity_status(ui, endpoint, token, fixture, report):
                                  'reduced_motion': 'Firefox preference, while the same run was active'}
 
 
-def exercise_form_alignment(ui, endpoint, token, fixture, output, report):
-    login_and_create(ui, endpoint, token, observe, 'Form alignment')
-    ui.open_workspace_settings()
-    ui.click('#settings-tab-runtime')
-    dimensions = []
-
-    for width in (1280, 960, 790, 438, 360):
-        with narrow_viewport(ui, width, restore_window=(790, 900)):
-            measurement = viewport_target_measurement(
-                '#settings-panel-runtime .settings-grid-aligned', '#settings-panel-runtime', """(() => {
-                  const a=target.querySelector('#settings-runtime-max-turn-seconds');
-                  const b=target.querySelector('#settings-runtime-context-budget');
-                  if(![a,b].every(n=>n?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&visibleInPane(n)))return false;
-                  const left=a.getBoundingClientRect(), right=b.getBoundingClientRect();
-                  const columns=Math.abs(left.left-right.left)>10, dialog=target.closest('dialog');
-                  const intact=dialog.scrollWidth<=dialog.clientWidth+1&&target.scrollWidth<=target.clientWidth+1;
-                  const aligned=width>700 ? columns&&Math.abs(left.top-right.top)<=1 : !columns&&right.top>=left.bottom-1;
-                  return intact&&aligned&&{width:innerWidth,height:innerHeight,left:left.top,right:right.top,columns,intact};
-                })()""", width=width)
-            dimensions.append(base.wait_for(f'visible aligned budget inputs at {width} CSS px',
-                                            lambda: ui.js('return ' + measurement)))
-    ui.click('#settings-runtime-context-budget-help-trigger')
-    ui.check('opening help preserves same-row input alignment', """(() => {
-      const left=document.querySelector('#settings-runtime-max-turn-seconds').getBoundingClientRect();
-      const right=document.querySelector('#settings-runtime-context-budget').getBoundingClientRect();
-      return !document.querySelector('#settings-runtime-context-budget-help').hidden&&Math.abs(left.top-right.top)<=1;
-    })()""")
-    ui.js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));return true;")
-    ui.check('Escape dismisses field help without closing settings', "document.querySelector('#settings-runtime-context-budget-help').hidden&&document.querySelector('#settings-dialog').open")
-    ui.js("document.querySelector('#settings-compaction-advanced').open=true;return true;")
-    ui.check('advanced compaction checkboxes are grouped and keep native size', """(() => {
-      const a=document.querySelector('#settings-compaction-l1-enabled'),b=document.querySelector('#settings-compaction-l2-enabled');
-      const r=a.getBoundingClientRect();return a.closest('.settings-inline-checks')===b.closest('.settings-inline-checks')
-        &&r.width>0&&Math.abs(r.width-r.height)<=1;
-    })()""")
-    ui.click('#settings-tab-kb')
-    ui.js("document.querySelector('#settings-kb-audit-details').open=true;return true;")
-    ui.check('audit inputs align even with a wrapping UUID label', """(() => {
-      const actor=document.querySelector('#settings-kb-audit-actor'),item=document.querySelector('#settings-kb-audit-item-id');
-      const a=actor.getBoundingClientRect(),b=item.getBoundingClientRect();
-      return a.width>0&&b.width>0&&Math.abs(a.left-b.left)>10&&Math.abs(a.top-b.top)<=1;
-    })()""")
-    ui.driver.set_window_rect(width=1440, height=1000)
-    ui.click('#settings-tab-provider')
-    ui.check('provider switches load from the settings tab',
-             "!!document.querySelector('#settings-providers .settings-provider')")
-    ui.js("""const card=document.querySelector('#settings-providers .settings-provider');
-      if(card.querySelector('.settings-provider-body').hidden)card.querySelector('.settings-provider-toggle').click();
-      return true;""")
-    def capture_switches(name, label, size):
-        return capture_viewport_target(
-            ui, output, name, label, '#settings-providers .settings-provider-body:not([hidden]) .settings-toggle-group',
-            '#settings-panel-provider', """(() => {
-              const rows=[...target.closest('.settings-provider-body').querySelectorAll('.settings-toggle-row')];
-              const dialog=target.closest('dialog');
-              if(!rows.length||dialog.scrollWidth>dialog.clientWidth+1||target.scrollWidth>target.clientWidth+1)return false;
-              const first=rows[0].querySelector('input[type=checkbox]');
-              return !!first&&rows.every(row=>{
-                const input=row.querySelector('input[type=checkbox]'), copy=row.querySelector('.settings-toggle-copy');
-                if(!target.contains(row)||![input,copy].every(n=>n?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&visibleInPane(n)))return false;
-                const r=input.getBoundingClientRect(), c=copy.getBoundingClientRect();
-                return Math.abs(r.right-first.getBoundingClientRect().right)<=1&&r.left>=c.right-1&&c.width>80;
-              });
-            })()""", window_size=size)
-
-    desktop = capture_switches('provider-switches-desktop', 'provider switches share one aligned group', (1440, 1000))
-    with narrow_viewport(ui, 450):
-        narrow = capture_switches('provider-switches-narrow',
-                                  'provider switches stay reachable without horizontal overflow at 450px', (450, 900))
-    assert_model_calls(fixture, 0)
-    report['form_alignment'] = {'budget_geometry': dimensions, 'provider_switch_viewports': {'desktop': desktop, 'narrow': narrow},
-                                'audit_actor_and_item_aligned': True,
-                                'checkbox_native_size': True, 'provider_requests': 0}
-
-
 def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture, output, report):
     base.reject_retired_kb_delete_modes()
     ui = Browser(driver, report)
@@ -935,7 +860,7 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
         elif os.environ.get(SEARCH_ALLOW_MODE) == '1':
             exercise_search_allow(ui, endpoint, token, fixture, output, report, observe)
         elif os.environ.get(FORM_ALIGNMENT_MODE) == '1':
-            exercise_form_alignment(ui, endpoint, token, fixture, output, report)
+            exercise_form_alignment(ui, endpoint, token, fixture, output, report, observe)
         elif os.environ.get(ANTHROPIC_THINKING_DISPLAY_MODE) == '1':
             exercise_thinking_display(ui, endpoint, token, fixture, report, observe)
         elif any(os.environ.get(key) == '1' for key in PROVIDER_CONTINUATION_MODES):

@@ -27,6 +27,7 @@ import browser_smoke_input_document_previews as input_previews  # noqa: E402
 import browser_smoke_kb_workspace as kb_workspace  # noqa: E402
 import browser_smoke_session_controls as session_controls  # noqa: E402
 import browser_smoke_session_model as session_model  # noqa: E402
+import browser_smoke_settings_layout as settings_layout  # noqa: E402
 import browser_smoke_skill_selection as skill_selection  # noqa: E402
 import browser_smoke_viewport as viewport  # noqa: E402
 import browser_smoke_webui as webui  # noqa: E402
@@ -647,7 +648,7 @@ class DirectSettingsEntryTests(unittest.TestCase):
                 dimensions = [[420, 590 + i] for i in range(1 + len(visits))] if visits else []
                 sizes = iter(dimensions)
                 ui.js.side_effect = lambda script: (next(sizes) if 'matchMedia' in script else next(route_calls))
-                with patch.object(catalog_settings.time, 'sleep'), patch.object(
+                with patch.object(settings_layout.time, 'sleep'), patch.object(
                         catalog_settings, 'exercise_catalog_settings') as catalog:
                     caps, tabs = catalog_settings.exercise_settings_entry(ui, output, fixture, report, count)
                 self.assertEqual(caps, advertised)  # Includes non-settings capabilities for later checks.
@@ -696,7 +697,7 @@ class DirectSettingsEntryTests(unittest.TestCase):
                     return 'provider'
 
                 ui.check.side_effect = check
-                with (patch.object(catalog_settings.time, 'sleep'), patch.object(catalog_settings, 'exercise_catalog_settings') as catalog,
+                with (patch.object(settings_layout.time, 'sleep'), patch.object(catalog_settings, 'exercise_catalog_settings') as catalog,
                       self.assertRaisesRegex(catalog_settings.base.Failure, 'menu measurement failed')):
                     catalog_settings.exercise_settings_entry(ui, None, None, report, None)
                 self.assertNotIn('settings_menu_viewport', report)
@@ -913,8 +914,8 @@ class ConversationLayoutCaptureTests(unittest.TestCase):
         ui.check.return_value = 'archive'
         ui.set_narrow_viewport.return_value = True
         ui.snapshot.side_effect = [None, None, None, webui.base.Failure('PNG dimensions differ')]
-        with patch.object(catalog_settings.time, 'sleep'), self.assertRaisesRegex(webui.base.Failure, 'PNG dimensions'):
-            catalog_settings.exercise_settings_layouts(ui, None, [], ['archive'])
+        with patch.object(settings_layout.time, 'sleep'), self.assertRaisesRegex(webui.base.Failure, 'PNG dimensions'):
+            settings_layout.exercise_settings_layouts(ui, None, [], ['archive'])
         self.assertEqual(ui.report['settings_layout_frames'], {'narrow-dialog': {'viewport': [420, 611], 'tab': 'archive'}})
         ui.set_page_zoom.assert_called_once_with(1)
         self.assertEqual(ui.driver.set_window_rect.call_args.kwargs, {'width': 1440, 'height': 1000})

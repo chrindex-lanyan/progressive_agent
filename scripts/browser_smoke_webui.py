@@ -12,6 +12,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -96,7 +97,7 @@ from browser_smoke_team_queue import (
     exercise_narrow_team_queue,
 )
 from browser_smoke_usage import capture_history_body, exercise_history_usage, exercise_session_replay
-from browser_smoke_viewport import capture_viewport_target, narrow_viewport
+from browser_smoke_viewport import capture_viewport_target, narrow_viewport, viewport_target_measurement
 
 # Required operator capabilities for this fixture; unrelated additions are allowed.
 FULL_WIRING_REQUIRED_CAPABILITIES = (
@@ -260,10 +261,14 @@ class Browser:
 
     def set_narrow_viewport(self, width, *, reloadable=False):
         self.driver.set_window_rect(width=width, height=900)
-        zoomed = self.js('return window.innerWidth;') != width
+        native_width = self.js('return window.innerWidth;')
+        zoomed = native_width != width
         if zoomed:
             # Firefox persists site zoom to two decimals. Use an exact storable factor for reloads.
             scale, apply = (1.25, self.set_site_zoom) if reloadable else (4 / 3, self.set_page_zoom)
+            if not reloadable and round(width * scale) < native_width:
+                # At 360px even 4/3 would request less than Firefox's minimum outer width.
+                scale = math.ceil(2 * native_width / width) / 2
             self.driver.set_window_rect(width=round(width * scale), height=900)
             apply(scale)
         return zoomed
@@ -852,36 +857,21 @@ def exercise_form_alignment(ui, endpoint, token, fixture, output, report):
     ui.click('#settings-tab-runtime')
     dimensions = []
 
-    def budget_geometry():
-        return ui.js("""const dialog=document.querySelector('#settings-dialog');
-          const left=document.querySelector('#settings-runtime-max-turn-seconds').getBoundingClientRect();
-          const right=document.querySelector('#settings-runtime-context-budget').getBoundingClientRect();
-          return {width:innerWidth,left:left.top,right:right.top,columns:Math.abs(left.left-right.left)>10,
-            intact:dialog.scrollWidth<=dialog.clientWidth+1&&document.documentElement.scrollWidth<=innerWidth+1};""")
-
-    for width in (1280, 960, 790, 438):
-        ui.driver.set_window_rect(width=width, height=900)
-        values = budget_geometry()
-        base.require(values['intact'], f'settings horizontally overflow at {values}')
-        if width > 700:
-            base.require(values['columns'] and abs(values['left'] - values['right']) <= 1,
-                         f'budget inputs are not aligned at {values}')
-        else:
-            base.require(not values['columns'] and values['right'] > values['left'],
-                         f'budget inputs should stack at {values}')
-        dimensions.append(values)
-    # Firefox enforces a minimum window width. Browser full-page zoom
-    # changes the CSS layout viewport without resizing the host window.
-    ui.set_page_zoom(ui.js("return innerWidth;") / 360)
-    try:
-        base.wait_for('phone-sized CSS viewport', lambda: ui.js('return innerWidth >= 320 && innerWidth < 400;'))
-        values = budget_geometry()
-        base.require(values['intact'] and not values['columns'] and values['right'] > values['left'],
-                     f'budget inputs must stack without overflow at phone size: {values}')
-        dimensions.append(values)
-    finally:
-        ui.set_page_zoom(1)
-    ui.driver.set_window_rect(width=790, height=900)
+    for width in (1280, 960, 790, 438, 360):
+        with narrow_viewport(ui, width, restore_window=(790, 900)):
+            measurement = viewport_target_measurement(
+                '#settings-panel-runtime .settings-grid-aligned', '#settings-panel-runtime', """(() => {
+                  const a=target.querySelector('#settings-runtime-max-turn-seconds');
+                  const b=target.querySelector('#settings-runtime-context-budget');
+                  if(![a,b].every(n=>n?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&visibleInPane(n)))return false;
+                  const left=a.getBoundingClientRect(), right=b.getBoundingClientRect();
+                  const columns=Math.abs(left.left-right.left)>10, dialog=target.closest('dialog');
+                  const intact=dialog.scrollWidth<=dialog.clientWidth+1&&target.scrollWidth<=target.clientWidth+1;
+                  const aligned=width>700 ? columns&&Math.abs(left.top-right.top)<=1 : !columns&&right.top>=left.bottom-1;
+                  return intact&&aligned&&{width:innerWidth,height:innerHeight,left:left.top,right:right.top,columns,intact};
+                })()""", width=width)
+            dimensions.append(base.wait_for(f'visible aligned budget inputs at {width} CSS px',
+                                            lambda: ui.js('return ' + measurement)))
     ui.click('#settings-runtime-context-budget-help-trigger')
     ui.check('opening help preserves same-row input alignment', """(() => {
       const left=document.querySelector('#settings-runtime-max-turn-seconds').getBoundingClientRect();
@@ -910,35 +900,29 @@ def exercise_form_alignment(ui, endpoint, token, fixture, output, report):
     ui.js("""const card=document.querySelector('#settings-providers .settings-provider');
       if(card.querySelector('.settings-provider-body').hidden)card.querySelector('.settings-provider-toggle').click();
       return true;""")
-    ui.check('provider switches share one aligned group', """(() => {
-      const group=document.querySelector('#settings-providers .settings-toggle-group');
-      const rows=[...document.querySelectorAll('#settings-providers .settings-toggle-row')];
-      const switches=rows.map(row=>row.querySelector('input[type=checkbox]'));
-      if(!group||rows.length<1||switches.some(input=>!input))return false;
-      const right=switches[0].getBoundingClientRect().right;
-      return switches.every(input=>Math.abs(input.getBoundingClientRect().right-right)<=1)
-        && rows.every(row=>{
-          const copy=row.querySelector('.settings-toggle-copy').getBoundingClientRect();
-          const input=row.querySelector('input[type=checkbox]').getBoundingClientRect();
-          return input.left>copy.left&&copy.width>80;
-        });
-    })()""")
-    ui.js("document.querySelector('#settings-providers .settings-toggle-group').scrollIntoView({block:'center'});return true;")
-    ui.snapshot(output, 'provider-switches-desktop', 1440, 1000, preserve_scroll=True)
-    ui.driver.set_window_rect(width=450, height=900)
-    ui.js("document.querySelector('#settings-providers .settings-toggle-group').scrollIntoView({block:'center'});return true;")
-    ui.check('provider switches stay reachable without horizontal overflow at 450px', """(() => {
-      const dialog=document.querySelector('#settings-dialog');
-      const group=document.querySelector('#settings-providers .settings-toggle-group');
-      const input=group.querySelector('input[type=checkbox]');
-      const r=input.getBoundingClientRect(), d=dialog.getBoundingClientRect();
-      return innerWidth<=520&&dialog.scrollWidth<=dialog.clientWidth+1
-        &&r.width>0&&r.left>=d.left&&r.right<=Math.min(innerWidth,d.right);
-    })()""")
-    ui.snapshot(output, 'provider-switches-narrow', 450, 900, preserve_scroll=True)
-    ui.driver.set_window_rect(width=1440, height=1000)
+    def capture_switches(name, label, size):
+        return capture_viewport_target(
+            ui, output, name, label, '#settings-providers .settings-provider-body:not([hidden]) .settings-toggle-group',
+            '#settings-panel-provider', """(() => {
+              const rows=[...target.closest('.settings-provider-body').querySelectorAll('.settings-toggle-row')];
+              const dialog=target.closest('dialog');
+              if(!rows.length||dialog.scrollWidth>dialog.clientWidth+1||target.scrollWidth>target.clientWidth+1)return false;
+              const first=rows[0].querySelector('input[type=checkbox]');
+              return !!first&&rows.every(row=>{
+                const input=row.querySelector('input[type=checkbox]'), copy=row.querySelector('.settings-toggle-copy');
+                if(!target.contains(row)||![input,copy].every(n=>n?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&visibleInPane(n)))return false;
+                const r=input.getBoundingClientRect(), c=copy.getBoundingClientRect();
+                return Math.abs(r.right-first.getBoundingClientRect().right)<=1&&r.left>=c.right-1&&c.width>80;
+              });
+            })()""", window_size=size)
+
+    desktop = capture_switches('provider-switches-desktop', 'provider switches share one aligned group', (1440, 1000))
+    with narrow_viewport(ui, 450):
+        narrow = capture_switches('provider-switches-narrow',
+                                  'provider switches stay reachable without horizontal overflow at 450px', (450, 900))
     assert_model_calls(fixture, 0)
-    report['form_alignment'] = {'budget_geometry': dimensions, 'audit_actor_and_item_aligned': True,
+    report['form_alignment'] = {'budget_geometry': dimensions, 'provider_switch_viewports': {'desktop': desktop, 'narrow': narrow},
+                                'audit_actor_and_item_aligned': True,
                                 'checkbox_native_size': True, 'provider_requests': 0}
 
 

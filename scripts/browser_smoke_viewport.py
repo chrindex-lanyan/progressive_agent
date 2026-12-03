@@ -43,11 +43,9 @@ def narrow_viewport(ui, width, *, restore_window=(1440, 1000), reloadable=False)
             ui.driver.set_window_rect(width=restore_window[0], height=restore_window[1])
 
 
-def capture_viewport_target(ui, output, name, label, target_selector, section_selector, condition, *,
-                            window_size=(438, 900), pane_selector='.settings-body', verify=False):
-    """Measure the target at the requested CSS width and capture that frame without resizing."""
-    width, height = window_size
-    measured = ui.check(label, """((selector, sectionSelector, paneSelector, width) => {
+def viewport_target_measurement(target_selector, section_selector, measurement, *, width, pane_selector='.settings-body'):
+    """Evaluate a measurement only for an unobscured target in the exact CSS viewport."""
+    return """((selector, sectionSelector, paneSelector, width) => {
       if(innerWidth!==width||!matchMedia('(width: '+width+'px)').matches)return false;
       const target=document.querySelector(selector), section=target?.closest(sectionSelector);
       const pane=section?.closest(paneSelector);
@@ -59,8 +57,17 @@ def capture_viewport_target(ui, output, name, label, target_selector, section_se
         &&r.top>=Math.max(0,paneRect.top)-1&&r.bottom<=Math.min(innerHeight,paneRect.top+pane.clientHeight)+1
         &&node.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
       return [document.documentElement,pane,section].every(n=>n.scrollWidth<=n.clientWidth+1)
-        &&visibleInPane(target,targetRect)&&(""" + condition + """)&&[innerWidth,innerHeight];
-    })(""" + ','.join(map(json.dumps, (target_selector, section_selector, pane_selector, width))) + ')')
+        &&visibleInPane(target,targetRect)&&(""" + measurement + """);
+    })(""" + ','.join(map(json.dumps, (target_selector, section_selector, pane_selector, width))) + ')'
+
+
+def capture_viewport_target(ui, output, name, label, target_selector, section_selector, condition, *,
+                            window_size=(438, 900), pane_selector='.settings-body', verify=False):
+    """Measure the target at the requested CSS width and capture that frame without resizing."""
+    width, height = window_size
+    measured = ui.check(label, viewport_target_measurement(
+        target_selector, section_selector, '(' + condition + ')&&[innerWidth,innerHeight]',
+        width=width, pane_selector=pane_selector))
     ui.snapshot(output, name, width, height, verify=verify, preserve_scroll=True, expected_size=measured)
     return measured
 

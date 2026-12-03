@@ -807,6 +807,13 @@ class ConversationLayoutCaptureTests(unittest.TestCase):
                     else:
                         zoom.assert_called_once_with(4 / 3)
 
+    def test_phone_zoom_accounts_for_the_minimum_outer_window(self):
+        ui = webui.Browser(Mock(), {})
+        with patch.object(ui, 'js', return_value=500), patch.object(ui, 'set_page_zoom') as zoom:
+            self.assertTrue(ui.set_narrow_viewport(360))
+        outer = ui.driver.set_window_rect.call_args.kwargs['width']
+        self.assertEqual(max(500, outer) / zoom.call_args.args[0], 360)
+
     def test_measured_frame_follows_conversation_without_resizing_or_saving_wrong_png(self):
         ui = webui.Browser(Mock(), {'screenshots': []})
         # A 1x1 PNG is a valid image, but cannot substantiate a 420px layout.

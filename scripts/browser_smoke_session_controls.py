@@ -5,6 +5,7 @@ import threading
 from uuid import uuid4
 
 import browser_smoke as base
+from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 
 GOAL_MODE = 'PA_SMOKE_SESSION_GOAL'
@@ -798,9 +799,6 @@ def exercise_personal_plan(ui, output, caps_now):
     else:
         ui.check('old Core does not request the unavailable personal plan', "document.querySelector('#task-plan-bar').hidden&&document.querySelector('#task-plan-status').textContent.includes('未提供')&&!window.smokeObservations.rpc.some(x=>x.method==='session.plan.get')")
     ui.snapshot(output, 'desktop-session-personal-plan', 1440, 1000, verify=False)
-    # The viewport module imports reload_selected_session from this module.
-    from browser_smoke_viewport import capture_viewport_target, narrow_viewport
-
     with narrow_viewport(ui, 438):
         if 'session.plan.get' in caps_now:
             target = '#task-plan-metadata[open] #task-plan-interval'

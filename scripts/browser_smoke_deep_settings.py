@@ -7,8 +7,8 @@ from browser_smoke_approval_recovery import check_approval_countdown
 from browser_smoke_catalog_settings import exercise_deep_provider_defaults
 from browser_smoke_harness_settings import (exercise_deep_harness_conflict, exercise_deep_tools_restart,
                                            record_deep_settings_context, second_settings_tab)
-from browser_smoke_session_controls import exercise_deep_session_refresh
-from browser_smoke_viewport import exercise_deep_mobile_layout
+from browser_smoke_session_controls import exercise_deep_session_refresh, reload_selected_session
+from browser_smoke_viewport import narrow_viewport
 
 
 def exercise_deep_settings(ui, endpoint, output, observe, countdown_before, countdown_after):
@@ -175,3 +175,62 @@ def exercise_deep_settings(ui, endpoint, output, observe, countdown_before, coun
         # Stage may include form values; keep only the source-defined phase.
         report['deep'] = {'status': 'blocked', 'stage': deep_phase}
         report.setdefault('checks', []).append('deep scenario blocked (see report.deep)')
+
+
+def exercise_deep_mobile_layout(ui, refresh_url, session_id, ensure_tab, observe):
+    """Exercise the same session at measured CSS sizes, including a real narrow page load."""
+
+    frames = {}
+    desktop_window = (1440, 1000)
+    portrait = "innerWidth===420 && matchMedia('(width: 420px)').matches && innerHeight>innerWidth"
+    chat_clear = """(() => {
+      const sidebar=document.querySelector('#session-sidebar'), chat=document.querySelector('#chat-section');
+      const r=chat.getBoundingClientRect();
+      return sidebar.classList.contains('collapsed') && getComputedStyle(sidebar).display==='none'
+        && document.documentElement.scrollWidth<=document.documentElement.clientWidth+1 && r.left<=1 && r.width>300;
+    })()"""
+    with narrow_viewport(ui, 420, reloadable=True):
+        base.wait_for('420 CSS viewport ready before reload', lambda: ui.js('return ' + portrait + ';'))
+        reload_selected_session(ui, refresh_url, session_id, observe)
+        frames['load'] = ui.check('420px load collapses sidebar and keeps chat clear',
+                                  portrait + ' && ' + chat_clear + ' && [innerWidth,innerHeight]')
+
+        ui.open_workspace_settings()
+        ensure_tab('system')
+        frames['settings'] = ui.check('420px settings dialog fits viewport with scrollable body', portrait + """ && (() => {
+          const dialog=document.querySelector('#settings-dialog'), body=dialog.querySelector(':scope > .settings-body');
+          const r=dialog.getBoundingClientRect(), data=document.querySelector('#settings-system-data-dir').textContent.trim();
+          return dialog.open && !document.querySelector('#settings-panel-system').hidden && data && data!=='不可得'
+            && r.width>0 && r.height>0 && r.left>=0 && r.right<=innerWidth && r.top>=0 && r.bottom<=innerHeight
+            && getComputedStyle(body).overflowY==='auto' && body.clientHeight>0 && body.scrollHeight>body.clientHeight
+            && [innerWidth,innerHeight];
+        })()""")
+        ui.click('#settings-close')
+
+    frames['desktop'] = base.wait_for('desktop layout ready before resize', lambda: ui.js("""
+      const sidebar=document.querySelector('#session-sidebar');
+      return innerWidth>1000 && !document.querySelector('#settings-dialog').open
+        && !sidebar.classList.contains('collapsed') && getComputedStyle(sidebar).display!=='none' && [innerWidth,innerHeight];
+    """))
+    try:
+        # The next outer width is the landscape probe, not an intervening desktop frame.
+        with narrow_viewport(ui, 420, restore_window=(844, 900)):
+            frames['resized'] = ui.check('desktop-to-420 resize collapses sidebar without covering chat',
+                                         portrait + ' && ' + chat_clear + ' && [innerWidth,innerHeight]')
+        outer, inner = base.wait_for('landscape width at normal zoom', lambda: ui.js(
+            "return innerWidth===844 && matchMedia('(width: 844px)').matches && [outerHeight,innerHeight];"))
+        ui.driver.set_window_rect(width=844, height=390 + outer - inner)
+        frames['landscape'] = ui.check('rotation to landscape keeps chat usable without horizontal overflow', """(() => {
+          const sidebar=document.querySelector('#session-sidebar'), chat=document.querySelector('#chat-section');
+          const sr=sidebar.getBoundingClientRect(), cr=chat.getBoundingClientRect();
+          return innerWidth===844 && innerHeight===390 && matchMedia('(width: 844px) and (height: 390px)').matches
+            && document.documentElement.scrollWidth<=document.documentElement.clientWidth+1
+            && cr.width>300 && (getComputedStyle(sidebar).display==='none'||sr.right<=cr.left+1) && [innerWidth,innerHeight];
+        })()""")
+    finally:
+        # narrow_viewport restores page zoom, including on failure during setup/checks.
+        ui.driver.set_window_rect(width=desktop_window[0], height=desktop_window[1])
+
+    return {'load_width': frames['load'][0],
+            'resized_from_desktop': frames['desktop'][0] > 1000 and frames['resized'][0] == 420,
+            'rotation': '{}x{}'.format(*frames['landscape']), 'frames': frames}

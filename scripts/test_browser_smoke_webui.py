@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import browser_smoke_artifacts as artifacts  # noqa: E402
 import browser_smoke_catalog_settings as catalog_settings  # noqa: E402
 import browser_smoke_conversation_layout as conversation_layout  # noqa: E402
+import browser_smoke_deep_settings as deep_settings  # noqa: E402
 import browser_smoke_harness_settings as harness_settings  # noqa: E402
 import browser_smoke_input_document_previews as input_previews  # noqa: E402
 import browser_smoke_kb_workspace as kb_workspace  # noqa: E402
@@ -29,7 +30,6 @@ import browser_smoke_session_controls as session_controls  # noqa: E402
 import browser_smoke_session_model as session_model  # noqa: E402
 import browser_smoke_settings_layout as settings_layout  # noqa: E402
 import browser_smoke_skill_selection as skill_selection  # noqa: E402
-import browser_smoke_viewport as viewport  # noqa: E402
 import browser_smoke_webui as webui  # noqa: E402
 from browser_smoke_kb_layout import snapshot_kb_438, snapshot_settings_438  # noqa: E402
 
@@ -1302,7 +1302,7 @@ class DeepMobileViewportTests(unittest.TestCase):
         ui.check.side_effect = [[420, 651], [420, 651], [420, 611], webui.base.Failure('landscape mismatch')]
         observe, tab = Mock(), Mock()
         with self.assertRaisesRegex(webui.base.Failure, 'landscape mismatch'):
-            viewport.exercise_deep_mobile_layout(ui, 'http://fixture/#session=s', 's', tab, observe)
+            deep_settings.exercise_deep_mobile_layout(ui, 'http://fixture/#session=s', 's', tab, observe)
         ui.driver.refresh.assert_called_once_with()
         observe.assert_called_once_with(ui)
         tab.assert_called_once_with('system')

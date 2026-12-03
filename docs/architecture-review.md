@@ -82,7 +82,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 ### Tier 2：中等结构收敛（低～中风险，大幅压低长期维护成本）
 
-1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。[设置中心单次刷新](#settings-sync-tabs)、[服务商卡片](#provider-card-render-capabilities)和[技能列表](#skills-render-capabilities)已分别在一次刷新或渲染内合并重复判断，不跨次缓存；[接入设置的草稿与修订](#ingress-read-source)不跨读取来源复用。
+1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。[设置中心单次刷新](#settings-sync-tabs)、[服务商卡片](#provider-card-render-capabilities)、[技能列表](#skills-render-capabilities)和[工作区归档面板](#workspace-lifecycle-render-capabilities)已分别在一次刷新或渲染内合并重复判断，不跨次缓存；[接入设置的草稿与修订](#ingress-read-source)不跨读取来源复用。
 2. **附件上传：当前保留分块协议**。现有双进程路径可以传送整件编码后超过单帧的附件。[容量与取舍](#attachment-upload-transport)区分了放宽帧、临时文件句柄和 S-4 进程内直调；本项不下线公开 RPC。
 3. **受管入口：保留可选 Loopback 握手**。只有替代路径通过验收且兼容范围得到确认，才按[退役条件](#managed-loopback-retirement)删除。
 4. **跨会话历史：保留现有来源检查**。直接授权是否应覆盖间接来源，仍是[待产品决定的问题](#history-grant-decision)，不是删除检查的指令。
@@ -126,6 +126,12 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 <a id="provider-sync-redraw"></a>
 
 **重连与发现能力同时变化时，服务商目录只重绘一次。** [设置同步](../plugins/webui/static/views/settings.mjs#L2657-L2719)保留原来的重连处理：未保存的草稿仍在，重新读取前不能保存或重置；若模型发现不再可用，已打开的发现弹窗仍会关闭。变化只在于跳过同一次同步中的第二次整目录替换。[回归测试](../plugins/webui/tests/frontend/settings.test.mjs#L1634-L1657)在旧版观测到两次替换，改后为一次。八组合成前端对照中，重连时无论开启还是关闭发现能力，目录替换均从两次降为一次；只变一项仍为一次，两项不变仍为零。草稿、控件状态和提示一致，同步未发 RPC。这不是浏览器耗时测量或旧版配对验证。
+
+<a id="workspace-lifecycle-render-capabilities"></a>
+
+**工作区归档面板：显示时共用，操作时重查。** [一次绘制](../plugins/webui/static/views/workspace-lifecycle.mjs#L39-L64)内，面板、按钮和目录共用管理能力判断；可选合并入口和说明共用可见性判断。完整面板对四项生命周期能力的集合查询从 28 次降到 4 次，合并可用性判断从 2 次降到 1 次。这是内存查询，不是 RPC 或耗时指标。只读状态查询仍不要求管理权限；[入口显示后撤销合并能力](../plugins/webui/tests/frontend/workspace-lifecycle.test.mjs#L152-L167)，点击不会打开合并，直接归档仍可用。
+
+10 组合成场景的控件、文案与 RPC 前后一致；同一 Core 分别配对改前、改后 WebUI，隔离 Firefox 的[归档恢复旅程](../scripts/browser_smoke_workspace_lifecycle.py#L9-L120)均通过 29 项检查，4 张截图同名同序同尺寸，无模型请求或探测。不改变能力公告或服务端授权，不据此推断跨版本兼容。
 
 <a id="skills-render-capabilities"></a>
 

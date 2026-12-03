@@ -150,14 +150,18 @@ test('workspace notifications and periodic reconciliation work in windows withou
 });
 
 test('prearchive merge is optional navigation and direct archive stays independent',async t=>{
-  let available=true;const opened=[];
-  const f=fixture(t,undefined,{canOpenMerge:()=>available,onOpenMerge:expected=>{opened.push(expected);return true;}});
+  let available=true,checks=0;const opened=[];
+  const f=fixture(t,undefined,{canOpenMerge:()=>{checks++;return available;},onOpenMerge:expected=>{opened.push(expected);return true;}});
+  const merge=f.node('workspace-lifecycle-merge'),help=f.node('workspace-lifecycle-merge-help');
   assert.equal(f.view.openMerge(),false,'unread state cannot open');
-  await f.view.refresh();assert.equal(f.node('workspace-lifecycle-merge').hidden,false);
-  const calls=f.calls.length;assert.equal(f.node('workspace-lifecycle-merge').onclick(),true);
+  await f.view.refresh();checks=0;f.view.render();
+  assert.equal(checks,1,'button and help share one availability check per render');
+  assert.equal(merge.hidden,false);assert.equal(help.hidden,false);
+  const calls=f.calls.length;assert.equal(merge.onclick(),true);
   assert.deepEqual(opened,[{workspace_id:id,revision:1}]);assert.equal(f.calls.length,calls);
-  available=false;f.view.render();assert.equal(f.node('workspace-lifecycle-merge').hidden,true);
-  assert.equal(f.view.openMerge(),false);assert.equal(f.node('workspace-lifecycle-archive').disabled,false);
+  available=false;assert.equal(merge.onclick(),false,'a visible entry cannot reuse the earlier permission');
+  assert.equal(merge.hidden,true);assert.equal(help.hidden,true);
+  assert.equal(f.node('workspace-lifecycle-archive').disabled,false);
   assert.equal(await f.view.change('archived'),true);
   assert.equal(f.calls.filter(c=>c.method==='workspace.archive').length,1);
   assert.equal(opened.length,1,'archiving must not invoke or require merge');

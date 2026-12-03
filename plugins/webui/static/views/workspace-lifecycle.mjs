@@ -37,7 +37,8 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
     render();
   }
   function render() {
-    const section = $('workspace-lifecycle'); if (section) section.hidden = !supported();
+    const canManage = supported();
+    const section = $('workspace-lifecycle'); if (section) section.hidden = !canManage;
     const workspace = state.workspaceLifecycle;
     for (const [id,value] of Object.entries({
       'workspace-lifecycle-id': workspace?.workspace_id ?? '尚未读取',
@@ -45,22 +46,22 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
       'workspace-lifecycle-state': workspace ? label(workspace.lifecycle) + (stale ? '（待核对）' : '') : '尚未读取',
       'workspace-lifecycle-revision': workspace?.revision ?? '尚未读取',
     })) { const node = $(id); if (node) node.textContent = String(value); }
-    const disabled = !supported() || stale || !!reading || !!mutation || !workspace;
+    const disabled = !canManage || stale || !!reading || !!mutation || !workspace;
     const archive = $('workspace-lifecycle-archive'), restore = $('workspace-lifecycle-restore');
     if (archive) archive.disabled = disabled || workspace?.lifecycle !== 'active' || !workspace?.execution_available;
     if (restore) restore.disabled = disabled || workspace?.lifecycle !== 'archived';
-    const merge = $('workspace-lifecycle-merge');
+    const merge = $('workspace-lifecycle-merge'), mergeHelp = $('workspace-lifecycle-merge-help');
+    const showMerge = canManage && (merge || mergeHelp) && canOpenMerge();
     if (merge) {
-      merge.hidden = !supported() || !canOpenMerge();
+      merge.hidden = !showMerge;
       merge.disabled = disabled || workspace?.lifecycle !== 'active' || !workspace?.execution_available;
     }
-    const mergeHelp = $('workspace-lifecycle-merge-help');
-    if (mergeHelp) mergeHelp.hidden = !supported() || !canOpenMerge();
-    const refresh = $('workspace-lifecycle-refresh'); if (refresh) refresh.disabled = !supported() || !!reading || !!mutation;
-    const select = $('workspace-lifecycle-filter'); if (select) select.disabled = !supported() || !!reading || !!mutation;
+    if (mergeHelp) mergeHelp.hidden = !showMerge;
+    const refresh = $('workspace-lifecycle-refresh'); if (refresh) refresh.disabled = !canManage || !!reading || !!mutation;
+    const select = $('workspace-lifecycle-filter'); if (select) select.disabled = !canManage || !!reading || !!mutation;
     const known = $('settings-workspace-known'), knownSection = $('workspace-known-directories');
     if (known && knownSection) {
-      const directories = [...new Set((supported() ? rows : []).filter(row => row.path_utf8 && row.workspace_dir).map(row => row.workspace_dir))];
+      const directories = [...new Set((canManage ? rows : []).filter(row => row.path_utf8 && row.workspace_dir).map(row => row.workspace_dir))];
       const signature = JSON.stringify(directories);
       if (signature !== directorySignature) {
         directorySignature = signature;

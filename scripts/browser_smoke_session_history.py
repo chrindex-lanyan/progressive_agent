@@ -68,9 +68,25 @@ def exercise_history(ui, endpoint, token, fixture, output, report, observe):
     ui.check('activity can be closed after scrolling', "document.querySelector('#inspector').hidden&&!document.querySelector('#composer-input').disabled")
     ui.driver.set_window_rect(width=1440, height=1000)
     observe(ui)
+    # Keep the opaque cursor in the page; compare only the ordered calls from this refresh.
+    page_receipts = """(count => {
+      const pages=window.smokeObservations.rpc.filter(r=>r.method==='session.list.page');
+      if(pages.length!==count || !pages.every(r=>r.http===200 && !r.error && r.params?.lifecycle==='active'
+        && r.params.query==='' && r.params.limit===100 && Array.isArray(r.result?.sessions))) return false;
+      const [first,last]=pages, cursor=first.result.next_cursor;
+      return !Object.hasOwn(first.params,'cursor') && first.result.sessions.length===100 && first.result.has_more===true
+        && typeof cursor==='string' && cursor.length>0 && (count===1 || (last.params.cursor===cursor
+          && last.result.sessions.length===3 && last.result.has_more===false && last.result.next_cursor===null));
+    })"""
+    ui.click('#refresh-sessions-btn')
+    ui.check('history refreshed first page offers continuation', page_receipts + '(1)'
+             + " && document.querySelectorAll('#session-list .session-item').length===100"
+             + " && document.querySelector('#sessions-more:enabled')?.hidden===false")
     ui.click('#sessions-more')
-    ui.check('history second page appends all rows and selection', "document.querySelectorAll('#session-list .session-item').length===103&&document.querySelector('#sessions-more').hidden&&!!document.querySelector('#session-list .is-selected')")
-    ui.check('history continuation uses returned server cursor', "window.smokeObservations.rpc.some(x=>x.method==='session.list.page'&&typeof x.params.cursor==='string'&&x.result?.sessions?.length===3)")
+    ui.check('history second page appends all rows and selection',
+             "document.querySelectorAll('#session-list .session-item').length===103 && document.querySelector('#sessions-more').hidden"
+             " && document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId===" + json.dumps(target_id))
+    ui.check('history continuation uses returned server cursor', page_receipts + '(2)')
     ui.js("document.querySelector('#session-sidebar').scrollTop = 1000")
     ui.check('history long list keeps labeled actions visible while scrolling', """(() => {
       const sidebar=document.querySelector('#session-sidebar'),search=document.querySelector('#session-search-toggle');

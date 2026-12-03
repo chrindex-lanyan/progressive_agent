@@ -671,3 +671,131 @@ def exercise_plugin_restart(ui, caps, endpoint, token, output, observe):
         'restart_supported': new_status.get('restart_supported'),
     }
     return new_endpoint
+
+
+def _default_write_revision(calls, previous, target, *, action):
+    """Validate just the catalog calls since the last action, without retaining a catalog."""
+    method = 'reset' if action == 'reset' else 'save'
+    methods = [method] if action == 'reject' else [method, 'get']
+    base.require([row['method'] for row in calls] == methods, 'unexpected Provider settings calls for ' + action)
+    write = calls[0]
+    base.require(bool(previous) and write['expected'] == previous, 'Provider write used the wrong revision')
+    if method == 'save':
+        base.require(write['sent'] == target, 'Provider write sent the wrong default')
+    if action == 'reject':
+        base.require(write['error'] == [-32020, 'chat_vision_configuration'] and not write['revision'],
+                     'expected the Core vision configuration rejection, not a revision conflict')
+        return previous
+    fresh = calls[1]
+    revision = fresh['revision']
+    base.require(isinstance(revision, str) and revision.strip() and revision != previous
+                 and write['revision'] == revision and write['default'] == fresh['default'] == target
+                 and write['error'] is None and fresh['error'] is None,
+                 'Provider write and editable read-back must agree on the new revision and default')
+    return revision
+
+
+def exercise_deep_provider_defaults(ui, output):
+    """One rejected draft, its correction and four consecutive default changes on the fixture catalog."""
+    card = '#settings-providers .settings-provider'
+    model = card + ' .settings-model'
+    profile = card + ' select[id$="-profile"]'
+    boot = ['legacy', 'default']
+    cursor, initial = ui.check('Provider defaults start from the editable startup catalog', """(() => {
+      const rpc=window.smokeObservations.rpc, get=rpc.findLast(x=>x.method==='provider.settings.get'&&x.result);
+      const {revision,catalog}=get?.result??{};
+      return typeof revision==='string' && revision.trim() && catalog?.default?.provider_id==='legacy'
+        && catalog.default.model_id==='default' && [rpc.length,revision];
+    })()""")
+    revision = initial
+
+    def record(action, target):
+        nonlocal cursor, revision
+        # Project only non-secret fields; never bring a transport config or credentials into the report.
+        end, calls = ui.js("""const rpc=window.smokeObservations.rpc, target=d=>d?[d.provider_id,d.model_id]:null;
+          return [rpc.length,rpc.slice(arguments[0]).filter(x=>x.method.startsWith('provider.settings.')).map(x=>({
+            method:x.method.slice('provider.settings.'.length),expected:x.params?.expected_revision??null,
+            sent:target(x.params?.catalog?.default),default:target(x.result?.catalog?.default),revision:x.result?.revision??null,
+            error:x.error?[x.error.code,x.error.data?.code]:null}))];""", cursor)
+        revision = _default_write_revision(calls, revision, target, action=action)
+        cursor = end
+
+    def expand(container, kind):
+        if ui.js('return document.querySelector(arguments[0]).hidden;', container + ' .settings-' + kind + '-body'):
+            ui.click(container + ' .settings-' + kind + '-toggle')
+
+    def save(label, target):
+        ui.click('#settings-save')
+        ui.check(label, """(([p,m]) => {const s=document.querySelector('#settings-status');
+          return s.classList.contains('is-ok') && s.textContent.includes('已重新读取服务端目录')
+            && document.querySelector('#settings-default-provider').value===p
+            && document.querySelector('#settings-default-model').value===m;
+        })(""" + json.dumps(target) + ')')
+        record('save', target)
+
+    expand(card, 'provider')
+    original = ui.js('return document.querySelector(arguments[0]).value;', profile)
+    ui.select(profile, 'deep_seek')
+    expand(model, 'model')
+    vision = [model + ' input[id$="-' + name + '"]' for name in ('vision', 'vision_enabled')]
+    changed = [selector for selector in vision if not ui.js('return document.querySelector(arguments[0]).checked;', selector)]
+    for selector in changed:
+        ui.click(selector)
+    ui.click('#settings-save')
+    ui.check('provider invalid default is a configuration error, not a stale revision', """(() => {
+      const s=document.querySelector('#settings-status'), text=s.textContent;
+      return s.classList.contains('is-error') && text.includes('当前协议不支持的视觉输入')
+        && !text.includes('chat_vision_configuration') && !text.includes('设置已在其他窗口更新')
+        && document.querySelector('#settings-dialog').open && document.querySelector('#settings-dirty').textContent.includes('未保存')
+        && document.querySelector('#settings-providers select[id$="-profile"]').value==='deep_seek'
+        && ['vision','vision_enabled'].every(k=>document.querySelector('.settings-model input[id$="-'+k+'"]').checked);
+    })()""")
+    record('reject', boot)
+
+    for selector in reversed(changed):
+        ui.click(selector)
+    ui.select(profile, original)
+    # Restoring the original controls may leave a clean draft; make a real edit before saving.
+    ui.type(card + ' input[id$="-name"]', ' corrected')
+    top = ui.set_settings_scroll(120)
+    save('corrected default saves without a manual reload', boot)
+    ui.check('corrected default save preserves settings layout', "!document.querySelector('.settings-provider-body').hidden"
+             "&&document.querySelector('#settings-dialog[open] > .settings-body').scrollTop===" + json.dumps(top))
+
+    ui.click(card + ' .settings-models-head button')
+    added_model = ui.check('new default model has its own id', "document.querySelector('.settings-model:last-child input[id$=\"-id\"]').value")
+    base.require(added_model != boot[1], 'expected a new model')
+    ui.select('#settings-default-model', added_model)
+    save('new default model survives save and fresh editable reload', [boot[0], added_model])
+    ui.select('#settings-default-model', boot[1])
+    save('default model can be changed back with the next fresh revision', boot)
+
+    ui.click('#settings-add-provider')
+    added = ui.check('new default Provider has its own model', """(() => {
+      const card=document.querySelector('#settings-providers .settings-provider:last-child');
+      const p=card.querySelector('input[id$="-id"]').value, m=card.querySelector('.settings-model input[id$="-id"]').value;
+      return p && m && p!=='legacy' && [p,m];
+    })()""")
+    ui.select('#settings-default-provider', added[0])
+    save('new default Provider survives save and fresh editable reload', added)
+    ui.select('#settings-default-provider', boot[0])
+    save('default Provider can be changed back with the next fresh revision', boot)
+
+    with layout_frames(ui, output, narrow=True) as capture:
+        ui.check('420px default Provider/model editor stays contained after consecutive saves', """(() => {
+          const dialog=document.querySelector('#settings-dialog'), body=dialog.querySelector(':scope > .settings-body');
+          return innerWidth===420 && dialog.open && dialog.getBoundingClientRect().width<=innerWidth
+            && body.clientWidth>0 && [dialog,body,document.documentElement].every(e=>e.scrollWidth<=e.clientWidth+1)
+            && document.querySelector('#settings-default-provider').value==='legacy'
+            && document.querySelector('#settings-default-model').value==='default';
+        })()""")
+        capture('deep-provider-defaults-420')
+
+    ui.schedule_click('#settings-reset')
+    ui.take_alert(accept=True)
+    ui.check('provider defaults reset restores the startup catalog', "document.querySelector('#settings-status').classList.contains('is-ok')"
+             "&&document.querySelector('#settings-status').textContent.includes('已恢复服务端启动配置')"
+             "&&document.querySelector('#settings-default-provider').value==='legacy' && document.querySelector('#settings-default-model').value==='default'")
+    record('reset', boot)
+    base.require(revision == initial, 'reset did not restore the startup Provider revision')
+    return {'configuration_rejections': 1, 'successful_saves': 5, 'default_model_id': added_model, 'added_provider_id': added[0]}

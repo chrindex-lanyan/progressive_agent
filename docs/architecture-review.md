@@ -262,7 +262,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-deep-settings-diagnostics"></a>
 
-**设置深测：诊断回执不收集浏览器原文。** 仅在 `PA_SMOKE_DEEP=1` 时运行。两个重复采集器原先会把 URL、窗口句柄、原生弹框文字或驱动错误带入报告。现在[四个检查点共用同一采集器](../scripts/browser_smoke_harness_settings.py#L393-L405)：只记固定标签、窗口数、是否实际关闭了弹框、设置对话框是否打开；探针失败也不收集异常正文。[阻塞回执](../scripts/browser_smoke_webui.py#L3874-L3877)只记 `blocked` 和固定阶段，不复制可能含表单值的操作描述。此约束限于这两个诊断出口，不代表其他日志和业务回执已审计。
+**设置深测：诊断回执不收集浏览器原文。** 仅在 `PA_SMOKE_DEEP=1` 时运行。两个重复采集器原先会把 URL、窗口句柄、原生弹框文字或驱动错误带入报告。现在[四个检查点共用同一采集器](../scripts/browser_smoke_harness_settings.py#L393-L405)：只记固定标签、窗口数、是否实际关闭了弹框、设置对话框是否打开；探针失败也不收集异常正文。[阻塞回执](../scripts/browser_smoke_webui.py#L3758-L3761)只记 `blocked` 和固定阶段，不复制可能含表单值的操作描述。此约束限于这两个诊断出口，不代表其他日志和业务回执已审计。
 
 [离线回归](../scripts/test_browser_smoke_webui.py#L1022-L1078)覆盖探针异常及非布尔返回。四种受控中断中，旧版两个出口均出现合成标记，新版均无；隔离 Firefox 的原生确认框仍只被取消一次。**当时的完整深测未通过**：同一对 Core/WebUI 二进制上，旧版在等待设置保存时阻塞，新版记为 `harness conflict`，两次最终都在点击资料库页签时退出 1。[双窗口 Harness 冲突](#browser-smoke-deep-harness-conflict)在后续单独验收。未将已登记的检查条数当作通过数；默认模式复用既有基线，未重跑。
 
@@ -272,7 +272,15 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 隔离 Firefox 实测：两窗从修订 0 开始；B 保存最大步数 35 得到修订 1；A 用旧修订提交 36，被 Core 以 `settings_revision_mismatch` 拒绝，草稿仍为 36。A 显式重读见到 35，再提交得到修订 2，最后经原生确认恢复到启动值和修订 0。A 的这四次操作没有重试或多余写入。聚焦运行没有模型请求或探测，B 内人为中断后也回到 A。[离线回归](../scripts/test_browser_smoke_webui.py#L1081-L1184)覆盖认证或操作失败、窗口不唯一、关闭失败，以及版本读取诊断不会误报开窗或切页失败。未改产品的读写门禁。
 
-同二进制的完整深测越过了 Harness 和 Provider 双窗口冲突检查，随后在 `provider defaults` 阶段记为 `blocked`；外层继续到 Team 消息发送者选择器超时，进程退出 1。**完整深测未通过**，这些后续阶段不在本项验收范围。默认模式仍沿用先前通过的基线。
+当时同二进制的完整深测越过了 Harness 和 Provider 双窗口冲突检查，随后在 [Provider 默认值](#browser-smoke-deep-provider-defaults)阶段记为 `blocked`；外层继续到 Team 消息发送者选择器超时，进程退出 1。**完整深测未通过**，这些后续阶段不在本项验收范围。默认模式仍沿用先前通过的基线。
+
+<a id="browser-smoke-deep-provider-defaults"></a>
+
+**Provider 默认配置：区分服务端拒绝和页面提示。** 旧深测等页面显示内部码 `chat_vision_configuration`，实际 Core 已拒绝保存，WebUI 按设计只显示中文修正建议。现在[深测旅程](../scripts/browser_smoke_catalog_settings.py#L698)通过表单声明并启用视觉能力；分别检查 RPC 的 `-32020 / chat_vision_configuration` 与页面的协议不支持提示。拒绝后仍是同一份草稿，没有自动重试、重新读取或误报其他窗口冲突。
+
+隔离 Firefox 实测：纠正后沿用原修订保存；再先后切换默认模型、切回、切换默认服务商、切回。[每次保存](../scripts/browser_smoke_catalog_settings.py#L676-L695)都只跟一次可编辑目录读取，两次回执的默认项和修订一致，下一次写用该修订。最后经原生确认恢复启动修订与默认项。聚焦测试共一次配置拒绝、五次成功保存和一次恢复，零模型请求或探测；默认值面板的窄窗实测和 PNG 均为 420×611。未更改产品校验或错误文案。
+
+同二进制的完整深测已越过上轮 `provider defaults` 停点；下一段 `tools restart` 记为 `blocked`，外层随后在 Team 消息发送者选择器超时，退出 1。**完整深测仍未通过**；这两个后续停点未在本项中修复。默认流程未改，继续复用既有绿色基线。
 
 <a id="browser-smoke-harness-save-revision"></a>
 

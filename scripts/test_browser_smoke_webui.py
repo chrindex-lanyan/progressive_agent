@@ -1184,5 +1184,38 @@ class SecondSettingsTabTests(unittest.TestCase):
         self.assertEqual(self.driver.current_window_handle, self.primary)
 
 
+class ProviderDefaultReceiptTests(unittest.TestCase):
+    target = ['legacy', 'default']
+
+    def row(self, method, revision=None, **fields):
+        return {'method': method, 'expected': None, 'sent': None, 'default': None, 'revision': revision,
+                'error': None, **fields}
+
+    def check(self, rows, action):
+        return catalog_settings._default_write_revision(rows, 'old', self.target, action=action)
+
+    def test_domain_rejection_does_not_advance_revision_or_read_back(self):
+        rejected = self.row('save', expected='old', sent=self.target, error=[-32020, 'chat_vision_configuration'])
+        self.assertEqual(self.check([rejected], 'reject'), 'old')
+        for changes in ({'error': [-32020, 'settings_revision_mismatch']}, {'error': [-32602, 'chat_vision_configuration']},
+                        {'expected': 'stale'}, {'sent': ['other', 'model']}, {'revision': 'published'}):
+            with self.subTest(changes=changes), self.assertRaises(webui.base.Failure):
+                self.check([dict(rejected, **changes)], 'reject')
+        with self.assertRaises(webui.base.Failure):
+            self.check([rejected, self.row('get', 'old')], 'reject')
+
+    def test_fresh_read_is_bound_to_its_write_revision_and_default(self):
+        for action in ('save', 'reset'):
+            write = self.row(action, 'new', expected='old', sent=self.target if action == 'save' else None, default=self.target)
+            read = self.row('get', 'new', default=self.target)
+            self.assertEqual(self.check([write, read], action), 'new')
+            for rows in ([read, write], [write], [write, read, read], [dict(write, expected='stale'), read],
+                         [dict(write, revision='old'), dict(read, revision='old')], [dict(write, revision=None), read],
+                         [write, dict(read, revision='different')], [write, dict(read, default=['other', 'model'])],
+                         [dict(write, default=None), read], [write, dict(read, error=[-32020, 'conflict'])]):
+                with self.subTest(action=action, rows=rows), self.assertRaises(webui.base.Failure):
+                    self.check(rows, action)
+
+
 if __name__ == "__main__":
     unittest.main()

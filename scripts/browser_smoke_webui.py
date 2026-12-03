@@ -30,8 +30,8 @@ import browser_smoke as base
 from browser_smoke_anthropic_thinking import (MODE as ANTHROPIC_THINKING_DISPLAY_MODE, AnthropicFixture,
                                               exercise_thinking_display, write_config as write_anthropic_display_config)
 from browser_smoke_approval_recovery import exercise_approval_recovery
-from browser_smoke_catalog_settings import (enter_model_discovery, exercise_plugin_restart, exercise_plugin_status_read,
-                                           exercise_settings_entry, observed_capabilities)
+from browser_smoke_catalog_settings import (enter_model_discovery, exercise_deep_provider_defaults, exercise_plugin_restart,
+                                           exercise_plugin_status_read, exercise_settings_entry, observed_capabilities)
 from browser_smoke_conversation_layout import exercise_conversation_layout
 from browser_smoke_harness_settings import (capture_skill_settings_layout, check_skill_settings_reads,
                                             exercise_deep_harness_conflict, exercise_harness_settings, exercise_kb_collapse,
@@ -3565,123 +3565,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                          "document.querySelector('#settings-providers input[id$=\"-name\"]').value===" + json.dumps(provider_original) + ""
                          "&&document.querySelector('#settings-source').textContent.includes('provider-catalog.json')")
                 deep_phase = 'provider defaults'
-                # Domain validation failures also use CONFLICT. They must not be
-                # mislabeled as an other-window revision mismatch.
-                ui.js("""window.__providerDefaultRevision=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='provider.settings.get'&&x.result)?.result?.revision;
-const card=document.querySelector('#settings-providers .settings-provider');
-if(card.querySelector('.settings-provider-body').hidden)card.querySelector('.settings-provider-toggle').click();
-const profile=document.querySelector('#settings-providers select[id$="-profile"]');window.__imageOriginalProfile=profile.value;profile.value='deep_seek';profile.dispatchEvent(new Event('change',{bubbles:true}));
-const model=document.querySelector('#settings-providers .settings-model');
-for(const [suffix,checked] of [['-vision',true],['-vision_enabled',true]]){
-  const input=model.querySelector('input[id$="'+suffix+'"]');
-  if(!input)return false;
-  input.checked=checked;input.dispatchEvent(new Event('change',{bubbles:true}));
-}
-window.__providerDefaultStart=window.smokeObservations.rpc.length;
-return true;""")
-                ui.click('#settings-save')
-                base.wait_for('provider default configuration rejection', lambda: ui.js(
-                    "return document.querySelector('#settings-status').textContent.includes('chat_vision_configuration');"))
-                ui.check('provider invalid default is a configuration error, not a stale revision', """(() => {
-                  const s=document.querySelector('#settings-status');
-                  const entries=window.smokeObservations.rpc.slice(window.__providerDefaultStart);
-                  return s.classList.contains('is-error') && s.textContent.includes('chat_vision_configuration')
-                    && !s.textContent.includes('设置已在其他窗口更新')
-                    && entries.filter(x=>x.method==='provider.settings.save').length===1
-                    && entries.every(x=>x.method!=='provider.settings.get')
-                    && document.querySelector('#settings-dialog').open
-                    && document.querySelector('#settings-dirty').textContent.includes('未保存');
-                })()""")
-                ui.js("""
-const profile=document.querySelector('#settings-providers select[id$="-profile"]');profile.value=window.__imageOriginalProfile;profile.dispatchEvent(new Event('change',{bubbles:true}));
-const model=document.querySelector('#settings-providers .settings-model');
-for(const suffix of ['-vision','-vision_enabled']){
-  const input=model.querySelector('input[id$="'+suffix+'"]');input.checked=false;
-  input.dispatchEvent(new Event('change',{bubbles:true}));
-}
-return true;""")
-                # Correcting the rejected values can return to the saved draft.
-                # Make a real edit before testing the next write on that revision.
-                set_provider_name('Corrected provider')
-                provider_scroll_top = ui.set_settings_scroll(120)
-                ui.click('#settings-save')
-                wait_status('已保存服务商设置')
-                ui.check('corrected default saves without reload and preserves settings layout', """(() => {
-                  const card=document.querySelector('#settings-providers .settings-provider');
-                  return document.querySelector('#settings-status').classList.contains('is-ok')
-                    && !card.querySelector('.settings-provider-body').hidden
-                    && document.querySelector('#settings-dialog > .settings-body').scrollTop===""" + json.dumps(provider_scroll_top) + """
-                    && document.querySelector('#settings-dialog').open;
-                })()""")
-
-                # Change the default model twice, then the default Provider twice.
-                # Every successful save must use the revision from its own fresh GET.
-                ui.click('#settings-providers .settings-provider .settings-models-head button')
-                new_model_id = ui.js("""const models=[...document.querySelectorAll('#settings-providers .settings-provider .settings-model')];
-return models.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
-                base.require(isinstance(new_model_id, str) and bool(new_model_id), 'new default model id')
-                ui.select('#settings-default-model', new_model_id)
-                ui.click('#settings-save')
-                wait_status('已保存服务商设置')
-                ui.check('new default model survives save and fresh editable reload', """(() => {
-                  const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='provider.settings.get'&&x.result);
-                  return get?.result?.catalog?.default?.model_id===""" + json.dumps(new_model_id) + """
-                    && document.querySelector('#settings-default-model').value===""" + json.dumps(new_model_id) + """
-                    && document.querySelector('#settings-default-provider').value==='legacy';
-                })()""")
-                ui.select('#settings-default-model', 'default')
-                ui.click('#settings-save')
-                wait_status('已保存服务商设置')
-                ui.check('default model can be changed back with the next fresh revision',
-                         "document.querySelector('#settings-default-model').value==='default'")
-
-                ui.click('#settings-add-provider')
-                new_provider_id = ui.js("""const cards=[...document.querySelectorAll('#settings-providers .settings-provider')];
-return cards.at(-1)?.querySelector('input[id$="-id"]')?.value;""")
-                base.require(isinstance(new_provider_id, str) and bool(new_provider_id), 'new default Provider id')
-                ui.select('#settings-default-provider', new_provider_id)
-                ui.click('#settings-save')
-                wait_status('已保存服务商设置')
-                ui.check('new default Provider survives save and fresh editable reload', """(() => {
-                  const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='provider.settings.get'&&x.result);
-                  return get?.result?.catalog?.default?.provider_id===""" + json.dumps(new_provider_id) + """
-                    && document.querySelector('#settings-default-provider').value===""" + json.dumps(new_provider_id) + """
-                    && document.querySelector('#settings-default-model').value===get.result.catalog.default.model_id;
-                })()""")
-                ui.select('#settings-default-provider', 'legacy')
-                ui.click('#settings-save')
-                wait_status('已保存服务商设置')
-                ui.check('default Provider can be changed back with the next fresh revision',
-                         "document.querySelector('#settings-default-provider').value==='legacy'&&document.querySelector('#settings-default-model').value==='default'")
-                ui.driver.set_window_rect(width=420, height=900); time.sleep(0.35)
-                ui.check('420px default Provider/model editor stays contained after consecutive saves', """(() => {
-                  const dialog=document.querySelector('#settings-dialog'),body=dialog.querySelector(':scope > .settings-body');
-                  return dialog.open && dialog.getBoundingClientRect().width<=window.innerWidth
-                    && dialog.scrollWidth<=dialog.clientWidth+1 && body.clientWidth>0 && body.scrollWidth<=body.clientWidth+1
-                    && document.documentElement.scrollWidth<=document.documentElement.clientWidth+1
-                    && document.querySelector('#settings-default-provider').value==='legacy'
-                    && document.querySelector('#settings-default-model').value==='default';
-                })()""")
-                ui.snapshot(output, 'deep-provider-defaults-420', 420, 900, verify=False)
-                ui.driver.set_window_rect(width=1440, height=1000); time.sleep(0.25)
-                ui.check('provider configuration rejection preserves revision and consecutive saves advance it', """(() => {
-                  let expected=window.__providerDefaultRevision, rejected=0, succeeded=0, gets=0;
-                  const entries=window.smokeObservations.rpc.slice(window.__providerDefaultStart);
-                  const saves=entries.filter(x=>x.method==='provider.settings.save');
-                  for(const entry of entries){
-                    if(entry.method==='provider.settings.get'&&entry.result){expected=entry.result.revision;gets++;}
-                    if(entry.method==='provider.settings.save'){
-                      if(entry.params.expected_revision!==expected)return false;
-                      if(entry.result)succeeded++;else rejected++;
-                    }
-                  }
-                  return saves.length===6 && rejected===1 && succeeded===5 && gets===5;
-                })()""")
-                deep['provider_default_saves'] = {'configuration_rejections': 1, 'successful_saves': 5,
-                    'default_model_id': new_model_id, 'added_provider_id': new_provider_id}
-                ui.schedule_click('#settings-reset')
-                ui.take_alert(accept=True)
-                wait_status('已恢复服务端启动配置')
+                deep['provider_default_saves'] = exercise_deep_provider_defaults(ui, output)
                 deep['provider_conflict'] = {'revision_before': provider_revision, 'tested': True}
             else:
                 report['checks'].append('provider settings revision conflict skipped (backend revision absent)')

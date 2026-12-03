@@ -1838,19 +1838,19 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     ui.panel('#management-panel')
     lifecycle('archived')
 
-    def read_restore_state() -> dict[str, Any]:
+    def read_session_state() -> dict[str, Any]:
         return api.rpc('session.state', scope_one)
 
-    exercise_session_restore(ui, sid1, read_restore_state, previous_lifecycle='archived')
+    exercise_session_restore(ui, sid1, read_session_state, previous_lifecycle='archived')
     lifecycle('active')
     stopped('archive restore does not resume')
     exercise_delete_confirmation(ui, sid1, lambda: api.rpc('session.metadata', scope_one))
-    exercise_session_restore(ui, sid1, read_restore_state, previous_lifecycle='deleted')
+    exercise_session_restore(ui, sid1, read_session_state, previous_lifecycle='deleted')
     lifecycle('active')
     stopped('delete restore does not resume')
     count(3, 'lifecycle operations no model request')
 
-    exercise_session_model(ui, output, stopped, count)
+    exercise_session_model(ui, output, stopped, count, session_id=sid1, read_state=read_session_state)
     exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)
     exercise_metadata_export(ui, sid1, downloads, core, temp, full_export)
     exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)

@@ -3056,7 +3056,7 @@ def main():
             if skills_fixture_enabled() and '--config' in argv:
                 # Only the owned Core sees the temporary HOME containing user skills.
                 env = {**env, 'HOME': str(Path(cwd) / 'home')}
-            if '--marionette' in argv and (default_journey or active_modes & {
+            if '--marionette' in argv and (default_journey or active_modes == {QUESTIONS_ENV} or active_modes & {
                     ACTIVITY_STATUS_MODE, FORM_ALIGNMENT_MODE, SEARCH_ALLOW_MODE, SKILLS_ENV,
                     'PA_SMOKE_WORKSPACE_LIFECYCLE', 'PA_SMOKE_WORKSPACE_HISTORY', 'PA_SMOKE_PROGRESS'}):
                 # Viewport calibration uses only this smoke's isolated Firefox.

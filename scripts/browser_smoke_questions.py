@@ -4,6 +4,7 @@ import json
 
 import browser_smoke as base
 from browser_smoke_session_controls import reload_selected_session
+from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 
 def exercise_questions(ui, endpoint, token, fixture, output, report, observe):
@@ -55,26 +56,28 @@ def exercise_questions(ui, endpoint, token, fixture, output, report, observe):
     base.require(isinstance(multi_id, str) and multi_id, 'multi question id missing')
     multi_card = '#questions-list .question-card[data-question-id=' + json.dumps(multi_id) + ']'
     ui.snapshot(output, 'desktop-questions-multi', 1440, 1000, follow_bottom=False)
-    ui.driver.set_window_rect(width=438, height=900)
-    base.wait_for('questions narrow viewport', lambda: ui.js('return window.innerWidth<=500;'))
-    narrow_width = ui.js('return window.innerWidth;')
-    base.require(isinstance(narrow_width, int) and 0 < narrow_width <= 500,
-                 'questions narrow viewport width unavailable: ' + repr(narrow_width))
-    ui.js('document.querySelector(arguments[0]).scrollIntoView({block:"start"});return true;', multi_card + ' .question-title')
-    ui.check('question card at measured narrow viewport has no horizontal overflow', """(() => {
-      const card=document.querySelector(""" + json.dumps(multi_card) + """);
-      const area=document.querySelector('#conversation-scroll').getBoundingClientRect();
-      const title=card?.querySelector('.question-title')?.getBoundingClientRect();
-      const first=card?.querySelector('input[type=checkbox]')?.getBoundingClientRect();
-      return window.innerWidth<=500&&!!card&&!!title&&!!first
-        &&title.top>=area.top-1&&title.top<area.bottom&&first.top>=area.top-1&&first.top<area.bottom
-        &&document.documentElement.scrollWidth<=window.innerWidth+1
-        &&card.scrollWidth<=card.clientWidth+1
-        &&[...card.querySelectorAll('button,input,textarea')].every(e=>e.getBoundingClientRect().left>=0
-          &&e.getBoundingClientRect().right<=window.innerWidth+1);
-    })()""")
-    ui.snapshot(output, 'narrow-questions-multi', 438, 900, follow_bottom=False)
-    ui.driver.set_window_rect(width=1440, height=1000)
+    # Match the old 500×814 frame's CSS height so this is a width-only comparison.
+    portrait_height = 814
+    native_dpr = ui.js('return devicePixelRatio;')
+    with narrow_viewport(ui, 438):
+        height, dpr = base.wait_for('questions calibrated width', lambda: ui.js(
+            'return innerWidth===438 && [innerHeight,devicePixelRatio];'))
+        if height != portrait_height:
+            ui.driver.set_window_rect(height=900 + round((portrait_height - height) * dpr / native_dpr))
+        # Center the question text between the heading and the first option, not the tall card.
+        narrow_size = capture_viewport_target(
+            ui, output, 'narrow-questions-multi', 'question card at measured narrow viewport has no horizontal overflow',
+            multi_card + ' .question-text', '.question-card', """((session, height) => {
+              const title=section.querySelector('.question-title');
+              const first=section.querySelector('input[type=checkbox]');
+              const label=first?.closest('label')?.querySelector('.question-option-label');
+              return innerHeight===height && document.querySelector('#session-list .is-selected')?.dataset.sessionId===session
+                &&section.querySelector('.badge')?.textContent==='待回答'
+                &&first?.matches(':enabled:not(:checked)')&&label?.textContent.trim()
+                &&[title,first,label].every(n=>n?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})&&visibleInPane(n))
+                &&[...section.querySelectorAll('button,input,textarea')].every(e=>e.getBoundingClientRect().left>=0
+                  &&e.getBoundingClientRect().right<=innerWidth+1);
+            })(""" + f'{json.dumps(sid)}, {portrait_height})', pane_selector='#conversation-scroll')
     base.wait_for('questions desktop restored', lambda: ui.js('return window.innerWidth>1000;'))
 
     # Native keyboard activation for one checkbox and pointer activation for another.
@@ -199,7 +202,7 @@ def exercise_questions(ui, endpoint, token, fixture, output, report, observe):
         'refresh_reassociated': True, 'late_answer_after_stop_rpc': False,
         'late_and_conflict_coverage': 'Rust storage/runtime; no cross-tab browser claim',
         'approval_rpc': False, 'narrow_requested_px': 438,
-        'narrow_actual_px': narrow_width, 'xss': False,
+        'narrow_actual_px': narrow_size[0], 'xss': False,
     })
     report['checks'].extend([
         'questions native no-default choices', 'questions duplicate click idempotence',

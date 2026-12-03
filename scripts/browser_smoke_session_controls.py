@@ -806,3 +806,39 @@ def exercise_personal_plan(ui, output, caps_now):
         })()""")
     ui.snapshot(output, 'narrow-session-personal-plan', 438, 900, verify=False)
     ui.driver.set_window_rect(width=1440, height=1000)
+
+
+def reload_selected_session(ui, refresh_url, session_id, observe, *, title=None):
+    """Require a new document and the same selected session, not just the same chat title."""
+    selected = ("((url,id) => location.href===new URL(url,location.href).href && location.hash==='#session='+id && "
+                "document.querySelector('#app-view')?.hidden===false && "
+                "document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId===id)"
+                f"({json.dumps(refresh_url)},{json.dumps(session_id)})")
+    def in_session():
+        return ui.js('return ' + selected + ';')
+
+    base.require(in_session(), 'reload must start on the selected session URL')
+    old_document = ui.js('return performance.timeOrigin;')
+    ui.driver.refresh()  # Navigating to the same fragment can leave the document untouched.
+    base.wait_for('new session document', lambda: ui.js(
+        "return performance.timeOrigin!==arguments[0] && performance.getEntriesByType('navigation')[0]?.type==='reload';",
+        old_document))
+    observe(ui)
+    if title is None:
+        base.wait_for('reload restored selected session', in_session)
+    else:
+        ui.check('refresh restores hash session, list and chat',
+                 selected + " && document.querySelector('#chat-title').textContent===" + json.dumps(title))
+
+
+def exercise_deep_session_refresh(ui, refresh_url, session_id, observe):
+    title = ui.js("return document.querySelector('#chat-title').textContent;")
+    controls = """JSON.stringify({composer:document.querySelector('#composer-input').disabled,
+      stop:document.querySelector('#stop-immediate-btn').disabled, resume:document.querySelector('#resume-btn').disabled,
+      archive:document.querySelector('#archive-btn').disabled, restore:document.querySelector('#restore-btn').disabled,
+      delete:document.querySelector('#delete-btn').disabled})"""
+    before = ui.js('return ' + controls + ';')
+    reload_selected_session(ui, refresh_url, session_id, observe, title=title)
+    after = ui.check('refresh preserves control/read-only state',
+                     f'(actual => actual==={json.dumps(before)} && actual)({controls})')
+    return {'session_id': session_id, 'readonly_before': before, 'readonly_after': after}

@@ -78,7 +78,7 @@ from browser_smoke_skill_selection import (SKILLS_EXTRA_BODY, SKILLS_PROJECT_BOD
                                           exercise_skill_selection, skills_manifest)
 from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE, CHROME_PRUNE_MODE, GOAL_MODE, THINKING_MODE,
                                             exercise_approval_dock, exercise_automatic_title, exercise_chrome_prune,
-                                            exercise_goal, exercise_personal_plan, exercise_thinking,
+                                            exercise_deep_session_refresh, exercise_goal, exercise_personal_plan, exercise_thinking,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
 from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
 from browser_smoke_session_model import exercise_session_model
@@ -3629,50 +3629,9 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                                     'draft_kept_after_close':True, 'beforeunload_native_prompt':'not automatable in headless Firefox'}
 
             deep_phase = 'session refresh'
-            # Refresh the real page: #session=<uuid> must restore the selected session,
-            # with the same control/read-only state and a usable list/chat.
-            ui.js("const d=document.querySelector('#settings-dialog');if(d.open)d.close();")
             session_id = ui.js("return document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId;")
-            session_title = ui.js("return document.querySelector('#chat-title').textContent;")
-            readonly_before = ui.js("""return JSON.stringify({
-              composer:document.querySelector('#composer-input').disabled,
-              stop:document.querySelector('#stop-immediate-btn').disabled,
-              resume:document.querySelector('#resume-btn').disabled,
-              archive:document.querySelector('#archive-btn').disabled,
-              restore:document.querySelector('#restore-btn').disabled,
-              delete:document.querySelector('#delete-btn').disabled
-            });""")
             refresh_url = endpoint.split('#')[0].rstrip('/') + '/#session=' + session_id
-            ui.driver.navigate(refresh_url)
-            base.wait_for('refresh restored app view', lambda: ui.js(
-                "return document.querySelector('#app-view')&&!document.querySelector('#app-view').hidden"
-                "&&document.querySelector('#session-list .session-item.is-selected')"
-                "&&document.querySelector('#session-list .session-item.is-selected').dataset.sessionId===" + json.dumps(session_id) + ";"))
-            ui.js("window.smokeObservations=window.smokeObservations||{preview:false,previewSeparated:false,queue:false,errors:0,scripts:document.scripts.length,images:document.images.length,rpc:[]};")
-            readonly_after = ui.js("""return JSON.stringify({
-              composer:document.querySelector('#composer-input').disabled,
-              stop:document.querySelector('#stop-immediate-btn').disabled,
-              resume:document.querySelector('#resume-btn').disabled,
-              archive:document.querySelector('#archive-btn').disabled,
-              restore:document.querySelector('#restore-btn').disabled,
-              delete:document.querySelector('#delete-btn').disabled
-            });""")
-            ui.check('refresh restores hash session, list and chat', """(() => {
-              const selected=document.querySelector('#session-list .session-item.is-selected');
-              return !!selected && selected.dataset.sessionId===""" + json.dumps(session_id) + """
-                && location.hash==='#session='+selected.dataset.sessionId
-                && document.querySelectorAll('#session-list .session-item').length>0
-                && document.querySelector('#chat-title').textContent===""" + json.dumps(session_title) + """;
-            })()""")
-            ui.check('refresh preserves control/read-only state',
-                     "(() => JSON.stringify({composer:document.querySelector('#composer-input').disabled,"
-                     "stop:document.querySelector('#stop-immediate-btn').disabled,"
-                     "resume:document.querySelector('#resume-btn').disabled,"
-                     "archive:document.querySelector('#archive-btn').disabled,"
-                     "restore:document.querySelector('#restore-btn').disabled,"
-                     "delete:document.querySelector('#delete-btn').disabled})===" + json.dumps(readonly_before) + ")()")
-            deep['refresh'] = {'session_id': session_id, 'readonly_before': readonly_before,
-                               'readonly_after': readonly_after}
+            deep['refresh'] = exercise_deep_session_refresh(ui, refresh_url, session_id, observe)
 
             deep_phase = 'mobile layout'
             deep['mobile'] = exercise_deep_mobile_layout(ui, refresh_url, session_id, ensure_tab, observe)

@@ -4,6 +4,7 @@ import json
 from contextlib import contextmanager
 
 import browser_smoke as base
+from browser_smoke_session_controls import reload_selected_session
 
 
 @contextmanager
@@ -78,19 +79,7 @@ def exercise_deep_mobile_layout(ui, refresh_url, session_id, ensure_tab, observe
     })()"""
     with narrow_viewport(ui, 420, reloadable=True):
         base.wait_for('420 CSS viewport ready before reload', lambda: ui.js('return ' + portrait + ';'))
-        base.require(ui.js("return location.href===new URL(arguments[0],location.href).href && "
-                           "location.hash==='#session='+arguments[1];", refresh_url, session_id),
-                     'mobile reload must use the selected session URL')
-        old_document = ui.js('return performance.timeOrigin;')
-        # Re-navigating to the current fragment need not load a new document.
-        ui.driver.refresh()
-        base.wait_for('new mobile session document', lambda: ui.js(
-            "return performance.timeOrigin!==arguments[0] && performance.getEntriesByType('navigation')[0]?.type==='reload';",
-            old_document))
-        observe(ui)
-        base.wait_for('420 load restored selected session', lambda: ui.js(
-            "return document.querySelector('#app-view')?.hidden===false && location.hash==='#session='+arguments[0] "
-            "&& document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId===arguments[0];", session_id))
+        reload_selected_session(ui, refresh_url, session_id, observe)
         frames['load'] = ui.check('420px load collapses sidebar and keeps chat clear',
                                   portrait + ' && ' + chat_clear + ' && [innerWidth,innerHeight]')
 

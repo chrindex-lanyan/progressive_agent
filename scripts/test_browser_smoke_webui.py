@@ -25,6 +25,7 @@ import browser_smoke_conversation_layout as conversation_layout  # noqa: E402
 import browser_smoke_harness_settings as harness_settings  # noqa: E402
 import browser_smoke_input_document_previews as input_previews  # noqa: E402
 import browser_smoke_kb_workspace as kb_workspace  # noqa: E402
+import browser_smoke_session_controls as session_controls  # noqa: E402
 import browser_smoke_session_model as session_model  # noqa: E402
 import browser_smoke_skill_selection as skill_selection  # noqa: E402
 import browser_smoke_webui as webui  # noqa: E402
@@ -1253,6 +1254,44 @@ class DeepMobileViewportTests(unittest.TestCase):
         ui.set_page_zoom.assert_called_once_with(1)
         self.assertEqual(ui.driver.set_window_rect.call_args_list,
                          [call(width=w, height=h) for w, h in [(1440, 1000), (844, 900), (844, 476), (1440, 1000)]])
+
+
+class DesktopSessionRefreshTests(unittest.TestCase):
+    url, sid = 'http://fixture.invalid/#session=sample', 'sample'
+
+    def test_same_document_cannot_install_observer(self):
+        ui, observe = Mock(), Mock()
+        ui.js.side_effect = [True, 1000, False]  # Selected, original time origin, no new document.
+
+        def bounded_wait(label, predicate):
+            webui.base.require(predicate(), label)
+
+        with (patch.object(session_controls.base, 'wait_for', side_effect=bounded_wait),
+              self.assertRaisesRegex(webui.base.Failure, 'new session document')):
+            session_controls.reload_selected_session(ui, self.url, self.sid, observe)
+        ui.driver.refresh.assert_called_once_with()
+        observe.assert_not_called()
+        ui.check.assert_not_called()
+
+    def test_receipt_uses_the_accepted_controls_sample(self):
+        ui, observe = Mock(), Mock()
+        controls = dict(composer=False, stop=True, resume=True, archive=False, restore=True, delete=False)
+        before, accepted = json.dumps(controls), json.dumps(controls)
+        ui.js.side_effect = ['Agenda', before]  # No separate, possibly stale after-read.
+        ui.check.return_value = accepted
+        with patch.object(session_controls, 'reload_selected_session') as reload:
+            receipt = session_controls.exercise_deep_session_refresh(ui, self.url, self.sid, observe)
+        reload.assert_called_once_with(ui, self.url, self.sid, observe, title='Agenda')
+        self.assertEqual(receipt, {'session_id': self.sid, 'readonly_before': before, 'readonly_after': accepted})
+        self.assertIs(receipt['readonly_after'], accepted)
+
+    def test_failed_controls_check_cannot_return_a_receipt(self):
+        ui = Mock()
+        ui.js.side_effect = ['Agenda', '{}']
+        ui.check.side_effect = webui.base.Failure('control mismatch')
+        with (patch.object(session_controls, 'reload_selected_session'),
+              self.assertRaisesRegex(webui.base.Failure, 'control mismatch')):
+            session_controls.exercise_deep_session_refresh(ui, self.url, self.sid, Mock())
 
 
 if __name__ == "__main__":

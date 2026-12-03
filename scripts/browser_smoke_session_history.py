@@ -3,6 +3,7 @@
 import json
 
 import browser_smoke as base
+from browser_smoke_session_controls import reload_session_document
 
 
 def exercise_history(ui, endpoint, token, fixture, output, report, observe):
@@ -24,10 +25,21 @@ def exercise_history(ui, endpoint, token, fixture, output, report, observe):
         ui.check('history created row ' + str(index), "document.querySelector('#chat-title').textContent===" + json.dumps(title) + "&&!document.querySelector('#create-session-btn').disabled")
         if index == 0:
             first_hash = ui.js('return location.hash;')
-    target_hash = ui.js('return location.hash;')
-    ui.check('history first page is bounded and offers continuation', "document.querySelectorAll('#session-list .session-item').length===100&&!document.querySelector('#sessions-more').hidden&&!document.querySelector('#session-list .is-selected')")
-    ui.driver.navigate(ui.js('return location.href;'))
-    ui.check('history reload restores selected session outside first page', "document.querySelector('#chat-title').textContent==='History target 中文 100%_'&&!document.querySelector('#composer-input').disabled&&document.querySelectorAll('#session-list .session-item').length===100")
+    # The open session is outside the list: identify it by the authenticated management field, not a row.
+    off_page_session = """(endpoint => {
+      const id=document.querySelector('#manage-session-id')?.value, url=new URL(endpoint);
+      url.hash='session='+id;
+      const rows=[...document.querySelectorAll('#session-list .session-item')];
+      return id && location.href===url.href && document.querySelector('#app-view')?.hidden===false
+        && document.querySelector('#chat-title')?.textContent==='History target 中文 100%_'
+        && document.querySelector('#composer-input')?.disabled===false && document.querySelector('#sessions-more')?.hidden===false
+        && rows.length===100 && rows.every(row=>row.dataset.sessionId && row.dataset.sessionId!==id)
+        && !document.querySelector('#session-list .is-selected') && id;
+    })(""" + json.dumps(endpoint) + ")"
+    target_id = ui.check('history first page is bounded and offers continuation', off_page_session)
+    target_hash = '#session=' + target_id
+    reload_session_document(ui)
+    ui.check('history reload restores selected session outside first page', off_page_session + '===' + json.dumps(target_id))
     ui.js('location.hash = arguments[0]', first_hash)
     ui.check('history same-page link opens first session', "document.querySelector('#chat-title').textContent==='History row 000'&&!document.querySelector('#composer-input').disabled")
     ui.js('location.hash = arguments[0]', target_hash)

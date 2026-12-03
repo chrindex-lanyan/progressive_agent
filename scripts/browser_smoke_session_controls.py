@@ -808,6 +808,14 @@ def exercise_personal_plan(ui, output, caps_now):
     ui.driver.set_window_rect(width=1440, height=1000)
 
 
+def reload_session_document(ui):
+    old_document = ui.js('return performance.timeOrigin;')
+    ui.driver.refresh()  # Navigating to the same fragment can leave the document untouched.
+    base.wait_for('new session document', lambda: ui.js(
+        "return performance.timeOrigin!==arguments[0] && performance.getEntriesByType('navigation')[0]?.type==='reload';",
+        old_document))
+
+
 def reload_selected_session(ui, refresh_url, session_id, observe, *, title=None):
     """Require a new document and the same selected session, not just the same chat title."""
     selected = ("((url,id) => location.href===new URL(url,location.href).href && location.hash==='#session='+id && "
@@ -818,11 +826,7 @@ def reload_selected_session(ui, refresh_url, session_id, observe, *, title=None)
         return ui.js('return ' + selected + ';')
 
     base.require(in_session(), 'reload must start on the selected session URL')
-    old_document = ui.js('return performance.timeOrigin;')
-    ui.driver.refresh()  # Navigating to the same fragment can leave the document untouched.
-    base.wait_for('new session document', lambda: ui.js(
-        "return performance.timeOrigin!==arguments[0] && performance.getEntriesByType('navigation')[0]?.type==='reload';",
-        old_document))
+    reload_session_document(ui)
     observe(ui)
     if title is None:
         base.wait_for('reload restored selected session', in_session)

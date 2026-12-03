@@ -1631,6 +1631,31 @@ test('direct API key is write-only, sent in credentials and cleared without DOM 
   assert.equal(JSON.stringify(cleared.params.catalog).includes(secret), false);
 });
 
+test('reconnect and discovery revocation redraw retained provider cards just once', async t => {
+  const capability = 'provider.models.discover';
+  const f = fixture(t, defaultHandler, {capabilities: [...SETTINGS_CAPABILITIES, capability]});
+  await f.view.open();
+  const key = f.view.draft().providers[0].key;
+  f.view.updateProviderField(key, 'name', 'Unsaved edit');
+  assert.equal(f.view.openDiscovery(key), true);
+  const list = f.node('settings-providers');
+  const replace = list.replaceChildren.bind(list);
+  let redraws = 0;
+  list.replaceChildren = (...children) => { redraws++; replace(...children); };
+
+  f.state.connectionEpoch++;
+  f.state.capabilities.delete(capability);
+  f.view.sync();
+  assert.equal(redraws, 1);
+  assert.equal(f.view.draft().providers[0].name, 'Unsaved edit');
+  assert.equal(f.view.hasDirty(), true);
+  assert.equal(f.node('settings-save').disabled, true);
+  assert.equal(f.view.discoveryOpen(), false);
+  assert.match(f.node('settings-status').textContent, /发现功能已禁用/);
+  assert.equal(descendants(list).find(n => n.id === 'settings-provider-' + key + '-discover').disabled, true);
+  assert.deepEqual(f.calls.map(c => c.method), ['provider.settings.get']);
+});
+
 test('provider card actions recheck optional capabilities before the next render', async t => {
   const optional = ['provider.settings.credentials', 'provider.models.discover'];
   // The get response does not advertise credential support independently of capabilities.

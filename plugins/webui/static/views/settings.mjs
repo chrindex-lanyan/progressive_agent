@@ -2668,7 +2668,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     }
     lastDiscoveryCapability = discoveryCapability;
     const connectionEpoch = providerEpoch();
-    if (lastConnectionEpoch !== null && lastConnectionEpoch !== connectionEpoch) {
+    const connectionChanged = lastConnectionEpoch !== null && lastConnectionEpoch !== connectionEpoch;
+    if (connectionChanged) {
       harness?.lockRuntime();
       requestSequence++; busy = null;
       adapterCapabilities = null;
@@ -2715,7 +2716,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     ingress?.syncSource();
     // Ingress settings can keep the tab visible after plugin.status is revoked.
     if (!pluginStatusAvailable()) pluginStatus?.clear();
-    if (discoveryCapabilityChanged && draft) renderProviders();
+    if (discoveryCapabilityChanged && !connectionChanged && draft) renderProviders();
     if (harness?.isLoaded()) {
       const nextSystemSignature = systemRenderSignature();
       if (nextSystemSignature !== lastSystemSignature) {

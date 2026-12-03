@@ -292,9 +292,15 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-stopped-team-readonly"></a>
 
-**停止会话的 Team 面板只读；超时不是等待成员选项。** 上次整轮已经走到[停止后的发送步骤](../scripts/browser_smoke_webui.py#L4109-L4125)，等待页面没有的发送者下拉框。[现行面板](../plugins/webui/static/index.html#L109-L112)只有消息列表。使用同一对二进制单独核查：在隔离 Firefox 中创建临时团队并停止负责人会话，即使已公告消息唤醒能力，展开和刷新后也没有发送者、收件人、正文或发送按钮。该窗口内浏览器的 Team 调用只有 `team.get`、`team.message.list`；消息、输入、运行、模型尝试及探测均为零。
+**停止会话的 Team 面板只读；超时不是等待成员选项。** 上次整轮已经走到[停止后的发送步骤](../scripts/browser_smoke_webui.py#L4129-L4139)，等待页面没有的发送者下拉框。[现行面板](../plugins/webui/static/index.html#L109-L112)只有消息列表。使用同一对二进制单独核查：在隔离 Firefox 中创建临时团队并停止负责人会话，即使已公告消息唤醒能力，展开和刷新后也没有发送者、收件人、正文或发送按钮。该窗口内浏览器的 Team 调用只有 `team.get`、`team.message.list`；消息、输入、运行、模型尝试及探测均为零。
 
-[前端回归](../plugins/webui/tests/frontend/team-message-wake.test.mjs#L76-L91)现在用普通消息验证首次加载与刷新都只读，不再模拟已移除的发送表单。[烟测回执](../scripts/browser_smoke_webui.py#L4252-L4287)保留 `ui_retry_scope` 字段，明确页面发送重试不适用；不把 Core 重复操作的幂等性算作页面重试。已对照既有默认报告及深测、无能力两种报告结构，未重跑整轮。**确认的是停点原因和报告范围，不是停止后的投递、恢复或窄屏已通过**；旧深测的发送步骤仍待改。
+[前端回归](../plugins/webui/tests/frontend/team-message-wake.test.mjs#L76-L91)现在用普通消息验证首次加载与刷新都只读，不再模拟已移除的发送表单。[烟测回执](../scripts/browser_smoke_webui.py#L4244-L4279)保留 `ui_retry_scope` 字段，明确页面发送重试不适用；不把 Core 重复操作的幂等性算作页面重试。已对照既有默认报告及深测、无能力两种报告结构，未重跑整轮。**确认的是停点原因和报告范围，不是停止后的投递、恢复或窄屏已通过**；旧深测的发送步骤仍待改。
+
+<a id="browser-smoke-stopped-team-replay"></a>
+
+**已消费的团队消息重投不能解除后来的显式停止。** [ADR-088](design/decision-records.md#adr-088) 区分新消息和旧消息：同队成员新发给负责人的定向消息，可以在本次 Stop 的修订上唤醒一次，权限仍是只读；用原操作编号重投没有这项资格。[深测](../scripts/browser_smoke_webui.py#L4110-L4127)现在在点击停止后，由隔离夹具重投一次，不再从浏览器代发。[重投检查](../scripts/browser_smoke_team_activity.py#L276-L323)先把列表收条与真正消费该输入的主请求快照对应起来，确认显式停止发生在消费之后，而且没有预算耗尽或人工审查干扰；随后核对原收条、消息、输入、运行、控制和会话事件均未变。
+
+隔离 Firefox 聚焦实测：在停止修订 **1** 投递一条普通新消息，产生一次回环模型请求；消息消费后再次点击停止，修订为 **3**。按原编号重投，仍停在修订 **3**，消息、输入、运行各一条，队列为空，模型尝试和探测增量均为零。浏览器刷新只读到 `team.get`、`team.message.list`，没有代发或恢复。此结果不等于整轮深测通过：后续旧步骤仍使用已移除的表单，也错误地预期**新**消息必须等手动恢复；该步骤及窄屏场景仍待更新。
 
 <a id="browser-smoke-harness-save-revision"></a>
 

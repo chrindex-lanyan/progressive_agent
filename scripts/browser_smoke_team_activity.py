@@ -271,3 +271,53 @@ def exercise_member_tools(ui, output, report, api, scope, caps_now, fixture, exp
     ])
     report['member_tools']['narrow_activity'] = {**shots[image], 'team_reads': team_reads}
     return expected_requests
+
+
+def replay_consumed_team_message(api, params, message):
+    """Replay only an already-consumed fixture operation after a later explicit Stop."""
+    scope = {'session_id': params['session_id']}
+    op = params['operation_id']
+    receipt = {'id': op, 'team_id': message['team_id'], 'member_id': params['recipient_member_id'],
+               'sender_member_id': params['sender_member_id'], 'recipient_member_id': params['recipient_member_id'],
+               'content': params['content'], 'status': 'delivered', 'role': 'assistant'}
+    consumed = message['consumed_by']
+    base.require(op and receipt['sender_member_id'] and receipt['recipient_member_id']
+                 and receipt['sender_member_id'] != receipt['recipient_member_id']
+                 and all(message.get(k) == v for k, v in receipt.items()) and isinstance(consumed, str) and consumed,
+                 'expected an identified, consumed member-to-leader message')
+
+    def observe():
+        state = api.rpc('session.state', scope)
+        rows = api.rpc('team.message.list', {**scope, 'limit': 100})
+        events = api.rpc('session.events', {**scope, 'limit': 100})['events']
+        base.require(state['session']['id'] == scope['session_id'] and state['controls']['user_stopped'] is True
+                     and state['controls']['budget_exhausted'] is False and state['controls']['needs_review'] is False
+                     and state['active_run_id'] is None and len(events) < 100 and len(rows) < 100,
+                     'replay requires a stopped, ownerless session and complete fixture history')
+        return rows, state['inputs'], state['runs'], state['controls'], events
+
+    before = observe()
+    rows, inputs, runs, _, events = before
+    same = [row for row in rows if row['id'] == op]
+    items = [item for item in inputs if item['operation_id'] == op]
+    base.require(len(same) == len(items) == 1 and all(same[0].get(k) == v for k, v in message.items())
+                 and all(items[0].get(k) == v for k, v in {**scope, 'id': op, 'content': params['content'],
+                         'origin': 'team_message', 'consumed_by': consumed}.items()),
+                 'replay must match the existing message, input and consumption receipt')
+    snapshots = [i for i, e in enumerate(events) if e['event_id'] == consumed and e['type'] == 'request.snapshot'
+                 and e['session_id'] == scope['session_id'] and e['payload']['purpose'] == 'main'
+                 and op in e['payload']['input_ids']]
+    controls = [(i, e) for i, e in enumerate(events) if e['type'].startswith('control.')]
+    base.require(len(snapshots) == 1 and controls and controls[-1][0] > snapshots[0],
+                 'no later control event after the consumption snapshot')
+    stop = controls[-1][1]
+    revision = stop['payload'].get('revision')
+    base.require(stop['type'] == 'control.stop' and stop['session_id'] == scope['session_id']
+                 and stop['payload'].get('source') == 'session.stop' and type(revision) is int and revision > 0,
+                 'last control event is not an explicit, revisioned Stop')
+
+    receipt['created_at'] = same[0]['created_at']
+    result = api.rpc('team.message.send', params)
+    base.require(all(result.get(k) == v for k, v in receipt.items()), 'replay changed the message receipt')
+    base.require(observe() == before, 'replay changed messages, inputs, runs, controls or session journal')
+    return {'stop_revision': revision, 'messages': len(rows), 'inputs': len(inputs), 'runs': len(runs)}

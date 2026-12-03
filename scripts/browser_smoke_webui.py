@@ -82,7 +82,8 @@ from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE,
                                             assert_model_calls, login_and_create, mock_replies, wait_idle)
 from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
 from browser_smoke_session_model import exercise_session_model
-from browser_smoke_team_activity import exercise_idle_team_stop, exercise_member_tools, exercise_narrow_team_activity
+from browser_smoke_team_activity import (exercise_idle_team_stop, exercise_member_tools, exercise_narrow_team_activity,
+                                         replay_consumed_team_message)
 from browser_smoke_team_auto_dispatch import (
     check_narrow_team_terminal_cards, exercise_auto_failure_readback, exercise_auto_success_readback,
     exercise_auto_terminal_member, save_ready_auto_task,
@@ -4107,11 +4108,25 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         ui.snapshot(output, 'desktop-dialog-team-message-wake', 1440, 1000, verify=False)
 
         if os.environ.get('PA_SMOKE_DEEP') == '1':
-            ui.report['stage'] = 'message wake deep: stopped send persists without model'
+            ui.report['stage'] = 'message wake deep: replay consumed message after Stop'
             ui.close_inspector()
             ui.click('#stop-immediate-btn')
             base.wait_for('message wake deep leader stopped', lambda: ui.js(
                 "return document.querySelector('#control-chips').textContent.includes('用户停止：是');"))
+            replay_mark = ui.js('return window.smokeObservations.rpc.length;')
+            with fixture.lock:
+                replay_counts = (fixture.count, fixture.attempts, fixture.probes)
+            replay = replay_consumed_team_message(wake_api, wake_params, wake_message)
+            check_completed_wake_surfaces('stopped message replay', [wake_message, second_message],
+                                          second_state['runs'], base.MESSAGE_WAKE_MALICIOUS_FINAL, replay_mark)
+            ui.check('message wake explicit resend is idempotent and does not wake',
+                     "document.querySelector('#control-chips').textContent.includes('用户停止：是')")
+            with fixture.lock:
+                base.require((fixture.count, fixture.attempts, fixture.probes) == replay_counts,
+                             'replay attempted a model request or probe')
+            report['message_wake_stopped_replay'] = {**replay, 'new_model_attempts': 0, 'new_probes': 0}
+
+            ui.report['stage'] = 'message wake deep: legacy stopped send'
             ui.panel('#session-team-panel')
             base.wait_for('message wake deep stopped team panel', lambda: ui.js(
                 "return document.querySelector('#session-team-panel').hidden===false;"))
@@ -4207,29 +4222,6 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 base.require(fixture.message_wake_stop_body_verified,
                              'stopped message wake resume evidence differs')
             check_surfaces('resumed stopped message wake', base.MESSAGE_WAKE_STOP_TEXT)
-            # Reusing the operation ID tests Core idempotency, not UI send retries:
-            # the Team message panel is read-only.
-            resend = ui.driver.execute_async_script(
-                "const done=arguments[arguments.length-1];"
-                "fetch('/rpc',{method:'POST',credentials:'same-origin',"
-                "headers:{'Content-Type':'application/json'},"
-                "body:JSON.stringify(arguments[0])})"
-                ".then(r=>r.json()).then(done).catch(e=>done({transport_error:String(e)}));",
-                script_args=[{"jsonrpc": "2.0", "id": "smoke-message-wake-resend",
-                              "method": "team.message.send",
-                              "params": wake_params}], sandbox=None, script_timeout=10000)
-            base.require(isinstance(resend, dict) and resend.get("jsonrpc") == "2.0",
-                         'message wake explicit resend failed')
-            base.require(resend.get("result", {}).get("id") == wake_operation,
-                         'message wake explicit resend changed message identity')
-            count(15, 'message wake explicit resend is idempotent and does not wake')
-            ui.check('message wake explicit resend keeps one message and no auto retry', """(() => {
-              const rows=[...document.querySelectorAll('#settings-team-messages .settings-team-message')];
-              return rows.filter(x=>x.textContent.includes(""" + json.dumps(base.MESSAGE_WAKE_TEXT) + """)).length===1
-                && !window.smokeObservations.rpc.some(x=>x.method==='team.message.send'
-                     && x.params?.content===""" + json.dumps(base.MESSAGE_WAKE_TEXT) + """
-                     && x.result && x.params.operation_id!==""" + json.dumps(wake_operation) + """);
-            })()""")
             ui.report['stage'] = 'message wake deep: direct user unlocks normal registry'
             ui.type('#composer-input', base.MESSAGE_WAKE_USER_TEXT)
             ui.click('#send-btn')

@@ -3358,7 +3358,8 @@ def main():
                 # Only the owned Core sees the temporary HOME containing user skills.
                 env = {**env, 'HOME': str(Path(cwd) / 'home')}
             if '--marionette' in argv and (default_journey or active_modes & {
-                    ACTIVITY_STATUS_MODE, FORM_ALIGNMENT_MODE, SEARCH_ALLOW_MODE, SKILLS_ENV, 'PA_SMOKE_WORKSPACE_LIFECYCLE'}):
+                    ACTIVITY_STATUS_MODE, FORM_ALIGNMENT_MODE, SEARCH_ALLOW_MODE, SKILLS_ENV,
+                    'PA_SMOKE_WORKSPACE_LIFECYCLE', 'PA_SMOKE_PROGRESS'}):
                 # Viewport calibration uses only this smoke's isolated Firefox.
                 argv = [*argv, '--remote-allow-system-access']
             super().__init__(argv, cwd, env)

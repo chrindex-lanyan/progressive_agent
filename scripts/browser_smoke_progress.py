@@ -1,8 +1,10 @@
 """Opt-in browser journey for main-session progress checkpoints."""
 
+import json
 from uuid import uuid4
 
 import browser_smoke as base
+from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 
 def exercise_progress(ui, endpoint, token, fixture, output, report, observe):
@@ -75,9 +77,20 @@ def exercise_progress(ui, endpoint, token, fixture, output, report, observe):
     ui.panel('#progress-panel')
     ui.check('progress reload restores the latest report', f"{title}==='User revised checkpoint' && !!document.querySelector('#progress-overview time[datetime]') && !document.querySelector('#progress-maintenance,#progress-provenance,#progress-history')")
     ui.snapshot(output, 'progress-desktop', 1440, 1000, follow_bottom=False)
-    ui.snapshot(output, 'progress-narrow', 438, 1000, follow_bottom=False)
-    ui.check('progress narrow layout and XSS safety', "document.documentElement.scrollWidth<=window.innerWidth && !document.querySelector('#progress-overview img')")
+    with narrow_viewport(ui, 438):
+        narrow_size = capture_viewport_target(
+            ui, output, 'progress-narrow', 'progress narrow layout and XSS safety',
+            '#progress-overview > details.progress-card > summary', '#progress-panel', """(session => {
+              const card=target.parentElement, title=target.querySelector(':scope > strong'), time=target.querySelector(':scope > time');
+              const read=window.smokeObservations.rpc.findLast(c=>c.method==='session.progress.get')?.result;
+              return document.querySelector('#session-list .is-selected')?.dataset.sessionId===session
+                && read?.session_id===session && read.scope==='session_main' && read.revision===3 && read.summary?.generated_by?.kind==='user'
+                && section.dataset.tabActive==='true' && !card.open && card.dataset.revision==='3'
+                && title?.textContent==='User revised checkpoint' && time?.getAttribute('datetime')?.trim() && time.textContent.trim()
+                && [title,time].every(n=>n.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && visibleInPane(n))
+                && document.documentElement.scrollWidth<=innerWidth && !section.querySelector('#progress-overview img');
+            })(""" + json.dumps(scope['session_id']) + ')', pane_selector='#inspector')
     base.require(fixture.count == 4 and fixture.rejected == 0 and fixture.errors == 0,
                  'progress model count or fixture validation differs')
     report['progress'] = {'model_requests': fixture.count, 'user_and_model_updates': True,
-                          'page_reload': True, 'disabled_injection': True, 'actual_width': ui.js('return window.innerWidth;')}
+                          'page_reload': True, 'disabled_injection': True, 'actual_width': narrow_size[0]}

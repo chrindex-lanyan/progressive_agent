@@ -1292,8 +1292,9 @@ def main():
         driver.timeout.script = 10
         driver.timeout.implicit = 0
         exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture, output, report)
-        report["passed"] = True
-        report["stage"] = "complete"
+        report["passed"] = "error" not in report
+        if report["passed"]:
+            report["stage"] = "complete"
     except Exception as exc:
         # Never print driver errors/tracebacks: they may contain requests or page
         # data. Only fixed status text (bounded) and the page error count survive.

@@ -1294,5 +1294,62 @@ class DesktopSessionRefreshTests(unittest.TestCase):
             session_controls.exercise_deep_session_refresh(ui, self.url, self.sid, Mock())
 
 
+class DeepVerdictTests(unittest.TestCase):
+    def _exercise(self, deep: dict | str, *, requested: bool = True, late_failure: bool = False) -> dict:
+        report = {'passed': False, 'stage': 'preflight'}
+
+        def finish(*args: object) -> None:
+            report.update(deep=deep, stage='later stage')
+            if late_failure:
+                raise RuntimeError('later failure')
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {'PA_SMOKE_DEEP': '1'} if requested else {}, clear=True),
+            patch.object(webui, 'exercise_ui', side_effect=finish) as exercise_ui,
+            patch.object(webui.Browser, 'js', return_value={}),
+            patch.object(webui.Browser, 'snapshot') as snapshot,
+        ):
+            root = Path(directory)
+            args = (Mock(), 'http://fixture.invalid', '', root, root, None, root, None, root, report)
+            if late_failure:
+                with patch('sys.stderr'), self.assertRaisesRegex(RuntimeError, 'later failure'):
+                    webui.exercise(*args)
+                self.assertIn('later failure', report['traceback'])
+            else:
+                webui.exercise(*args)
+                snapshot.assert_not_called()
+                self.assertNotIn('traceback', report)
+                self.assertNotIn('dom', report)
+            exercise_ui.assert_called_once()
+        self.assertEqual(report['deep'], deep)
+        return report
+
+    def test_blocked_uses_deep_stage_and_constant_error_without_diagnostics(self) -> None:
+        errors = []
+        for stage in ('mobile layout', 'approval countdown'):
+            report = self._exercise({'status': 'blocked', 'stage': stage})
+            self.assertFalse(report['passed'])
+            self.assertEqual(report['stage'], stage)
+            self.assertIsInstance(report['error'], str)
+            self.assertTrue(report['error'].strip())
+            errors.append(report['error'])
+        self.assertEqual(errors[0], errors[1])
+
+    def test_success_branch_skip_and_disabled_keep_later_verdict(self) -> None:
+        for requested, deep in ((True, {'native_confirm_restored': True}),
+                                (True, {'provider_conflict': 'skipped: backend revision absent'}),
+                                (False, 'skipped (PA_SMOKE_DEEP not set)')):
+            with self.subTest(deep=deep):
+                report = self._exercise(deep, requested=requested)
+                self.assertNotIn('error', report)
+                self.assertEqual(report['stage'], 'later stage')
+
+    def test_later_exception_keeps_its_own_stage_and_diagnostics(self) -> None:
+        report = self._exercise({'status': 'blocked', 'stage': 'mobile layout'}, late_failure=True)
+        self.assertEqual(report['stage'], 'later stage')
+        self.assertNotIn('error', report)
+
+
 if __name__ == "__main__":
     unittest.main()

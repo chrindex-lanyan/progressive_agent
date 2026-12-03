@@ -1035,6 +1035,10 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
             exercise_history(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report)
         else:
             exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report)
+            # Finish later independent checks first; their exceptions keep their own stage.
+            deep = report.get('deep')
+            if isinstance(deep, dict) and deep.get('status') == 'blocked':
+                report.update(stage=deep['stage'], error='requested deep scenario blocked (see report.deep)')
     except Exception:
         failed_stage = report['stage']
         report['traceback'] = traceback.format_exc()[-12000:]

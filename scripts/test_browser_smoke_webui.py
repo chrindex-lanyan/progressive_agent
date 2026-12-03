@@ -643,8 +643,12 @@ class DirectSettingsEntryTests(unittest.TestCase):
                 ui.report = report
                 ui.set_narrow_viewport.return_value = True
                 ui.check.side_effect = lambda label, _: [420, 607] if label == self.menu_check else True
-                switches = 2 * len(visits) if len(expected) > 1 else 0
-                route_calls = iter([advertised] + [True] * switches)
+                click_tops = [None] * (2 * len(visits)) if len(expected) > 1 else []
+                if click_tops:
+                    click_tops[0] = 73.5  # Reopen a scrolled active page.
+                    if len(visits) == 1:
+                        click_tops[1] = 0  # Still the active page, now at the top.
+                route_calls = iter([advertised] + click_tops)
                 dimensions = [[420, 590 + i] for i in range(1 + len(visits))] if visits else []
                 sizes = iter(dimensions)
                 ui.js.side_effect = lambda script: (next(sizes) if 'matchMedia' in script else next(route_calls))
@@ -653,7 +657,13 @@ class DirectSettingsEntryTests(unittest.TestCase):
                     caps, tabs = catalog_settings.exercise_settings_entry(ui, output, fixture, report, count)
                 self.assertEqual(caps, advertised)  # Includes non-settings capabilities for later checks.
                 self.assertEqual(tabs, expected)
-                self.assertEqual(ui.js.call_count, 1 + switches + len(dimensions))
+                self.assertEqual(ui.js.call_count, 1 + len(click_tops) + len(dimensions))
+                scroll_checks = [c.args for c in ui.check.call_args_list if c.args[0].startswith('settings body ')]
+                self.assertEqual(len(scroll_checks), len(click_tops))
+                for (label, expr), top in zip(scroll_checks, click_tops):
+                    self.assertEqual(label.split(' (')[0], 'settings body scroll resets to top on tab switch'
+                                     if top is None else 'settings body retains scroll on active tab')
+                    self.assertIn(f'body.scrollTop==={0 if top is None else top}', expr)
                 names = [c.args[1] for c in ui.snapshot.call_args_list]
                 views = ('desktop-dialog', 'narrow-dialog') if visits else ()
                 self.assertEqual(names, [shot for view in views for shot in [view, *(view+'-'+tab for tab in visits)]])

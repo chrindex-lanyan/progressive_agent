@@ -69,7 +69,13 @@ def _exercise_settings_layout(ui, name, tabs, layout_tabs, caps_now, narrow, cap
                      "document.querySelector('#settings-tab-" + tab + "').getAttribute('aria-selected')==='true' && "
                      "!document.querySelector('#settings-panel-" + tab + "').hidden")
         else:
-            ui.js("document.querySelector('#settings-tab-" + tab + "').click(); return true;")
+            active_top = ui.js("""
+              const button=document.querySelector('#settings-tab-""" + tab + """');
+              const top=button.getAttribute('aria-selected')==='true'
+                ? document.querySelector('#settings-dialog > .settings-body').scrollTop : null;
+              button.click();
+              return top;
+            """)
             time.sleep(0.35)
             ui.check('active settings tab stays inside the horizontal strip (' + name + '-' + tab + ')', """(() => {
               const strip=document.querySelector('#settings-tabs').getBoundingClientRect();
@@ -79,9 +85,13 @@ def _exercise_settings_layout(ui, name, tabs, layout_tabs, caps_now, narrow, cap
               return button.getAttribute('aria-selected')==='true' && panel?.hidden===false
                 && rect.width>0 && rect.left>=strip.left-1 && rect.right<=strip.right+1;
             })()""")
-            ui.check('settings body scroll resets to top on tab switch (' + name + '-' + tab + ')', """(() => {
+            if active_top is None:
+                label, expected_top = 'settings body scroll resets to top on tab switch', 0
+            else:
+                label, expected_top = 'settings body retains scroll on active tab', active_top
+            ui.check(label + ' (' + name + '-' + tab + ')', """(() => {
               const body=document.querySelector('#settings-dialog > .settings-body');
-              return body.clientHeight>0 && body.scrollTop===0
+              return body.clientHeight>0 && body.scrollTop===""" + json.dumps(expected_top) + """
                 && !document.querySelector('#settings-center-note').textContent.includes('write-only')
                 && !document.querySelector('#settings-center-note').textContent.includes('TOML/ENV');
             })()""")

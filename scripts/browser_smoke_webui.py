@@ -885,7 +885,8 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
         elif os.environ.get('PA_SMOKE_GRANTS') == '1':
             exercise_grants(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report)
         elif os.environ.get('PA_SMOKE_WORKSPACE_HISTORY') == '1':
-            exercise_workspace_history(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report)
+            from browser_smoke_session_history import exercise_workspace_history
+            exercise_workspace_history(ui, endpoint, token, fixture, output, report, observe)
         elif os.environ.get('PA_SMOKE_SEND_FAILURE') == '1':
             exercise_send_failure(ui, endpoint, token, fixture, output, report, observe)
         elif os.environ.get('PA_SMOKE_HISTORY') == '1':
@@ -1595,104 +1596,6 @@ def exercise_grants(ui, endpoint, token, workspace, downloads, core, temp, fixtu
                         'logout_relogin_has_no_grants':True, 'bounded_history_records':4,
                         'explicit_refresh_preserves_draft':True, 'history_without_global_permission':True,
                         'logout_relogin_has_no_history':True, 'model_requests':0}
-
-
-
-def exercise_workspace_history(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report):
-    """Search another session through UI, with lifecycle changes from a peer tab."""
-    report['boundaries'] = {'provider': 'local loopback mock', 'real_s1': False,
-                            'history': 'current workspace user search; model Grants unchanged'}
-    ui.driver.set_window_rect(width=1440, height=1000)
-    ui.driver.navigate(endpoint)
-    ui.check('workspace search login form', "!!document.querySelector('#token-input')")
-    observe(ui)
-    ui.type('#token-input', token)
-    ui.click('#login-btn')
-    ui.check('workspace search capability', "!document.querySelector('#app-view').hidden&&(window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result.capabilities||[]).includes('session.search.page')")
-    ui.type('#session-title', 'Workspace history source')
-    ui.click('#create-session-btn')
-    ui.check('workspace source ready', "document.querySelector('#chat-title').textContent==='Workspace history source'&&!document.querySelector('#composer-input').disabled")
-    source = ui.js("return document.querySelector('#session-list .is-selected').dataset.sessionId;")
-    ui.type('#composer-input', base.FIRST_INPUT)
-    ui.click('#send-btn')
-    ui.panel('#approvals-panel')
-    ui.inspect_pending_approval()
-    ui.check('workspace fixture write awaits explicit approval', "!!document.querySelector('button[aria-label=\"允许当前待审批操作\"]')&&!document.querySelector('button[aria-label=\"允许当前待审批操作\"]').disabled")
-    ui.type('.approval-actions textarea', 'Allow this isolated history fixture write')
-    ui.inspect_pending_approval()
-    ui.click('button[aria-label="允许当前待审批操作"]')
-    ui.check('workspace source contains durable visible body', "document.querySelector('#transcript-list').textContent.includes('Browser smoke complete')&&document.querySelector('#run-active').textContent==='—'")
-    with fixture.lock:
-        base.require(fixture.count == 3, 'workspace history source fixture request count')
-    ui.close_inspector()
-    ui.type('#session-title', 'Workspace history reader')
-    ui.click('#create-session-btn')
-    ui.check('workspace reader is selected without a run', "document.querySelector('#chat-title').textContent==='Workspace history reader'&&!document.querySelector('#composer-input').disabled")
-    consumer = ui.js("return document.querySelector('#session-list .is-selected').dataset.sessionId;")
-    ui.panel('#history-panel')
-    ui.select('#history-scope', 'workspace')
-    ui.type('#history-query', 'Browser smoke complete')
-    ui.click('#history-search')
-    ui.check('workspace query finds another session with original reference', "document.querySelectorAll('#history-results li').length===1&&document.querySelector('#history-results').textContent.includes('Workspace history source')&&document.querySelector('#history-results').textContent.includes(" + json.dumps(source) + ")&&document.querySelector('#chat-title').textContent==='Workspace history reader'")
-    ui.click('#history-results button[data-history-event]')
-    ui.check('workspace read returns the source event body', "document.querySelector('#history-read-text').textContent===" + json.dumps(base.FINAL))
-    ui.check('workspace event read keeps source identity and fingerprint', """(() => {
-      const search=[...window.smokeObservations.rpc].reverse().find(c=>c.method==='session.search.page'&&c.result);
-      const read=[...window.smokeObservations.rpc].reverse().find(c=>c.method==='session.event.get'&&c.result);
-      const hit=search?.result?.matches?.[0];
-      return !!hit&&read.params.session_id===hit.session_id&&read.params.expected_text_sha256===hit.text_sha256
-        &&search.params.session_id===undefined&&!window.smokeObservations.rpc.some(c=>c.method==='grant.grant');
-    })()""")
-    ui.snapshot(output, 'workspace-history-desktop', 1440, 1000, follow_bottom=False)
-    ui.snapshot(output, 'workspace-history-narrow', 438, 900, follow_bottom=False)
-    ui.check('workspace query controls fit narrow viewport', "document.documentElement.scrollWidth<=window.innerWidth+1&&document.querySelector('#history-scope').getBoundingClientRect().right<=window.innerWidth")
-    ui.driver.set_window_rect(width=1440, height=1000)
-    first = ui.driver.current_window_handle
-    ui.driver.execute_script("window.open(arguments[0], '_blank');", script_args=[endpoint + '#session=' + source])
-    base.wait_for('workspace source peer tab', lambda: len(ui.driver.window_handles) == 2)
-    second = next(handle for handle in ui.driver.window_handles if handle != first)
-    ui.driver.switch_to_window(second)
-    ui.check('workspace peer restores source', "document.querySelector('#chat-title').textContent==='Workspace history source'")
-    observe(ui)
-    ui.panel('#management-panel')
-    ui.click('#archive-btn')
-    ui.check('workspace source archived', "document.querySelector('#manage-lifecycle').textContent==='已归档'")
-    ui.driver.switch_to_window(first)
-    ui.check('workspace unselected lifecycle clears cached body and snippets', "document.querySelectorAll('#history-results li').length===0&&document.querySelector('#history-read-text').textContent===''")
-    ui.select('#history-lifecycle', 'active')
-    ui.click('#history-search')
-    ui.check('workspace active filter excludes archive', "document.querySelector('#history-status').textContent.includes('本页找到 0 处')&&document.querySelector('#history-more').hidden")
-    ui.select('#history-lifecycle', 'archived')
-    ui.click('#history-search')
-    ui.check('workspace archive filter can explicitly read preserved history', "document.querySelectorAll('#history-results li').length===1&&document.querySelector('#history-results').textContent.includes(" + json.dumps(source) + ")")
-    ui.click('#history-results button[data-history-event]')
-    ui.check('workspace archived body remains original', "document.querySelector('#history-read-text').textContent===" + json.dumps(base.FINAL))
-    ui.driver.switch_to_window(second)
-    ui.click('#delete-btn')
-    ui.check('workspace source delete needs confirmation', "!document.querySelector('#delete-confirm').hidden")
-    ui.click('#delete-confirm-btn')
-    ui.check('workspace source marked deleted', "document.querySelector('#manage-lifecycle').textContent==='已删除'")
-    ui.driver.switch_to_window(first)
-    ui.check('workspace deleted source clears unselected cached history', "document.querySelectorAll('#history-results li').length===0&&document.querySelector('#history-read-text').textContent===''")
-    ui.select('#history-lifecycle', 'all')
-    ui.click('#history-search')
-    ui.check('workspace all filter never returns deleted body', "document.querySelector('#history-status').textContent.includes('本页找到 0 处')&&document.querySelector('#history-more').hidden")
-    ui.driver.switch_to_window(second)
-    ui.click('#restore-btn')
-    ui.check('workspace explicit source restore keeps it stopped', "document.querySelector('#manage-lifecycle').textContent==='活跃'&&document.querySelector('#control-chips').textContent.includes('用户停止：是')")
-    ui.driver.close()
-    ui.driver.switch_to_window(first)
-    ui.click('#history-search')
-    ui.check('workspace fresh search sees explicitly restored source', "document.querySelectorAll('#history-results li').length===1&&document.querySelector('#history-results').textContent.includes(" + json.dumps(source) + ")")
-    ui.check('workspace UI keeps HTML literal and has no script errors', "window.smokeObservations.errors===0&&!document.querySelector('#history-panel img,#history-panel script')&&document.querySelector('#chat-title').textContent==='Workspace history reader'")
-    base.require(ui.js('return location.hash;') == '#session=' + consumer, 'workspace query changed selected conversation')
-    with fixture.lock:
-        base.require(fixture.count == 3 and fixture.rejected == 0 and fixture.errors == 0,
-                     'workspace user history introduced unexpected model requests')
-    report['workspace_history'] = {'source': source, 'consumer': consumer, 'cross_session': True,
-        'source_fingerprint': True, 'peer_lifecycle_invalidation': True, 'archive_filter': True,
-        'deleted_excluded': True, 'restored_source': True, 'model_requests': 3,
-        'history_request_delta': 0, 'real_provider_calls': 0}
 
 
 def exercise_automations(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report):

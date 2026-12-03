@@ -71,7 +71,7 @@
 - 清理 `styles.css` 四层历史覆盖与全部硬编码冷蓝色（含修复 `DEF-UI-09` KB SVG 深色不可读），落地 Alabaster & Obsidian 双主题令牌及上述全部视觉改造。
 
 ### Phase 2：轻度 HTML / JS 体验收尾
-1. 修复 [harness-settings.mjs:1004-1023](../plugins/webui/static/views/harness-settings.mjs#L1004) 4 处 `setText` 改用 `status()`（恢复技能状态配色）。
+1. [技能目录和正文的读取状态](../plugins/webui/static/views/harness-settings.mjs#L1007-L1038)改用 `status()`（恢复技能状态配色）。
 2. 修复 `DEF-UI-08`：在阻塞加载的 `theme.js` 读取纯 UI 提示用 `sessionStorage` 标记消除刷新/切工作区闪现登录页（附 1500ms 防白屏兜底）。
 3. 联动修复 `DEF-UI-06`（消除登录后“新建会话”闪烁）并在 `theme.js` 加瞬时 `data-theme-switching` 解除 `button { transition: none; }`。
 4. 协同互斥 `#workbench-main-empty` 与 `#transcript-empty` 避免重复空态；可选为代码块补纯 DOM 头部（语言名 + 复制按钮）。

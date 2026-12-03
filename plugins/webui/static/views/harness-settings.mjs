@@ -3,7 +3,7 @@
 import {el} from '../renderers/safe.mjs';
 import {$,status} from './dom.mjs';
 import {describeSkillConfiguration} from './skills.mjs';
-import {HARNESS_CAPABILITIES,displayedHarnessCapabilities,harnessSupported,ingressDomain,ingressOperationSupported,hasGlobalOrScopedCapability,hasScopedCapability} from '../state.mjs';
+import {context,current as currentSession,HARNESS_CAPABILITIES,displayedHarnessCapabilities,harnessSupported,ingressDomain,ingressOperationSupported,hasGlobalOrScopedCapability,hasScopedCapability} from '../state.mjs';
 import {callGlobalOrScopedRpc,isRevisionConflict} from '../rpc.mjs';
 
 export const PROMPT_MAX_BYTES = 128 * 1024;
@@ -871,8 +871,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   const SKILLS_CATALOG = 'session.skills', SKILLS_READ = 'session.skills.read';
   const SKILL_SOURCE_LABELS = {user: '用户', project: '项目'};
   const SKILL_SOURCE_STATE_LABELS = {available: '可读', missing: '目录不存在', invalid: '目录不可用'};
-  let skillsSnapshot = null, skillsSnapshotSession = null, skillsBusy = false, skillsSequence = 0;
-  const skillsBodies = new Map(), skillsBodyBusy = new Set();
+  // A replacement catalog owns fresh bodies and pending reads, even for the same skill IDs.
+  let skillsScope = null, skillsView = null, catalogRead = null;
   const skillSourceLabel = source => Object.hasOwn(SKILL_SOURCE_LABELS, source)
     ? SKILL_SOURCE_LABELS[source] + '（' + source + '）'
     : String(source ?? '未知来源');
@@ -881,11 +881,11 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     return typeof id === 'string' && id ? id : null;
   }
   const skillsSupported = method => state?.authenticated === true && hasScopedCapability(state, method);
-  function skillsNote(session, canList) {
+  function skillsNote(session, canList, view) {
     if (state?.workbench && !state?.workspaceId) return '请先在左侧打开工作区并选择会话，再读取该会话实际加载的技能快照；上方全局技能目录与停用列表可直接编辑。';
     if (!canList) return '当前 Core 未声明 session.skills；界面无法列出已加载技能。升级 Core 后可只读查看。';
     if (!session) return '先在左侧选择一个会话，再读取 Core 为该会话实际加载的技能来源、列表与正文。只读快照；不执行脚本，也不改变 /skill 选择。';
-    if (!skillsSnapshot || skillsSnapshotSession !== session) return '读取会话「' + session + '」实际加载的技能来源、列表与正文。只读快照；不改变 /skill 选择，不执行脚本。';
+    if (!view) return '读取会话「' + session + '」实际加载的技能来源、列表与正文。只读快照；不改变 /skill 选择，不执行脚本。';
     return '会话「' + session + '」的技能快照；「来源」「已加载」只反映本次读取，尚未发出的请求不受影响。';
   }
   function renderSkillSources(snapshot) {
@@ -910,7 +910,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       return item;
     }));
   }
-  function renderSkillEntries(snapshot) {
+  function renderSkillEntries(view) {
+    const {snapshot, bodies, pending} = view;
     const section = $('settings-skills-entries-section'), host = $('settings-skills-entries');
     if (!section || !host) return;
     const catalog = plain(snapshot?.catalog) ? snapshot.catalog : null;
@@ -947,7 +948,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       if (description) meta.push(description);
       if (Number.isSafeInteger(entry?.bytes)) meta.push(entry.bytes + ' 字节');
       item.append(el(doc, 'p', 'hint', meta.join(' · ')));
-      const body = skillsBodies.get(id);
+      const body = bodies.get(id);
       if (!canRead) {
         item.append(el(doc, 'p', 'hint', '当前 Core 未声明 session.skills.read；只能查看名称与描述。'));
       } else if (body) {
@@ -957,8 +958,12 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       const button = el(doc, 'button', '', body ? '收起正文' : '查看正文');
       button.type = 'button';
       button.id = 'settings-skill-body-' + id;
-      button.disabled = !canRead || skillsBodyBusy.has(id);
-      button.onclick = () => body ? (skillsBodies.delete(id), renderSkillEntries(snapshot)) : void loadSkillBody(id);
+      button.disabled = !canRead || pending.has(id);
+      button.onclick = () => {
+        if (view !== skillsView || !view.current()) return;
+        if (body) { bodies.delete(id); renderSkillEntries(view); }
+        else void loadSkillBody(view, id);
+      };
       actions.append(button);
       item.append(actions);
       host.append(item);
@@ -968,62 +973,77 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       if (again && doc?.activeElement !== again) again.focus?.();
     }
   }
+  function discardStaleSkills() {
+    if (!skillsScope || skillsScope()) return false;
+    skillsScope = skillsView = catalogRead = null;
+    setSkillStatus('');
+    return true;
+  }
   function renderLoadedSkills() {
+    discardStaleSkills();
     const refresh = $('settings-skills-loaded-refresh');
     const session = skillsSession(), canList = skillsSupported(SKILLS_CATALOG);
-    const snapshot = skillsSnapshotSession === session ? skillsSnapshot : null;
+    const view = skillsView, skillsBusy = catalogRead !== null;
     if (refresh) {
       refresh.disabled = !canList || !session || skillsBusy;
       refresh.textContent = skillsBusy ? '正在读取…' : '读取当前会话技能';
     }
-    setText('settings-skills-loaded-note', skillsNote(session, canList));
-    if (!snapshot) {
+    setText('settings-skills-loaded-note', skillsNote(session, canList, view));
+    if (!view) {
+      for (const id of ['settings-skills-sources', 'settings-skills-entries', 'settings-skills-selection']) setText(id, '');
       setHidden('settings-skills-sources-section', true);
       setHidden('settings-skills-entries-section', true);
       return;
     }
-    renderSkillSources(snapshot);
-    renderSkillEntries(snapshot);
+    renderSkillSources(view.snapshot);
+    renderSkillEntries(view);
   }
   async function loadSkillCatalog({quiet = false} = {}) {
     const session = skillsSession();
-    if (!skillsSupported(SKILLS_CATALOG) || !session || skillsBusy) return;
-    const request = ++skillsSequence;
-    skillsBusy = true; renderLoadedSkills(); if (!quiet) setSkillStatus('正在读取技能快照… 不会自动重试。');
+    if (!skillsSupported(SKILLS_CATALOG) || !session || catalogRead?.()) return;
+    discardStaleSkills();
+    const ctx = context(state), connection = state.connectionEpoch, workspace = state.workspaceId;
+    const here = () => currentSession(state, ctx) && state.connectionEpoch === connection && state.workspaceId === workspace;
+    skillsScope = catalogRead = here;
+    renderLoadedSkills(); if (!quiet) setSkillStatus('正在读取技能快照… 不会自动重试。');
     try {
       const result = await rpc.call(SKILLS_CATALOG, {session_id: session});
-      if (request !== skillsSequence || !state.authenticated) return;
-      skillsSnapshot = plain(result) ? result : null;
-      skillsSnapshotSession = session;
-      skillsBodies.clear();
+      if (catalogRead !== here || !here() || !skillsSupported(SKILLS_CATALOG)) return;
+      skillsView = plain(result) ? {snapshot: result, current: here, bodies: new Map(), pending: new Set()} : null;
       setSkillStatus('已读取会话技能快照。', 'is-ok');
     } catch (error) {
-      if (request === skillsSequence) {
+      if (catalogRead === here && here() && skillsSupported(SKILLS_CATALOG)) {
         setSkillStatus('读取技能失败：' + String(error?.message ?? error).slice(0, 240) + '；没有自动重试。', 'is-error');
       }
     } finally {
-      if (request === skillsSequence) { skillsBusy = false; renderLoadedSkills(); }
+      if (catalogRead === here) {
+        catalogRead = null;
+        if (here()) renderLoadedSkills();
+      }
     }
   }
-  async function loadSkillBody(id) {
+  async function loadSkillBody(view, id) {
     const session = skillsSession();
-    if (!skillsSupported(SKILLS_READ) || !session || !id || skillsBodyBusy.has(id)) return;
-    skillsBodyBusy.add(id); renderLoadedSkills();
+    if (!skillsSupported(SKILLS_READ) || !session || !id || view.pending.has(id)) return;
+    const live = () => view === skillsView && view.current() && skillsSupported(SKILLS_READ);
+    view.pending.add(id); renderLoadedSkills();
     try {
       const result = await rpc.call(SKILLS_READ, {session_id: session, id});
+      if (!live() || result?.content?.id !== id) return;
       const content = textOf(result?.content?.content);
-      if (skillsSnapshotSession === session && result?.content?.id === id && content) skillsBodies.set(id, content);
+      if (content) view.bodies.set(id, content);
       setSkillStatus(content ? '已读取 ' + id + ' 的正文。' : '该技能没有可展示的正文。', 'is-ok');
     } catch (error) {
-      setSkillStatus('读取 ' + id + ' 失败：' + String(error?.message ?? error).slice(0, 240) + '；没有自动重试。', 'is-error');
+      if (live()) setSkillStatus('读取 ' + id + ' 失败：' + String(error?.message ?? error).slice(0, 240) + '；没有自动重试。', 'is-error');
     } finally {
-      skillsBodyBusy.delete(id); renderLoadedSkills();
+      view.pending.delete(id);
+      if (skillsView === view && view.current()) renderLoadedSkills();
     }
   }
   const skillsRefresh = $('settings-skills-loaded-refresh');
   if (skillsRefresh) skillsRefresh.onclick = () => void loadSkillCatalog();
   const skillsDetails = $('settings-skills-advanced');
-  if (skillsDetails) skillsDetails.ontoggle = () => { if (skillsDetails.open && !skillsSnapshot) void loadSkillCatalog({quiet: true}); };
+  if (skillsDetails) skillsDetails.ontoggle = () => { if (skillsDetails.open && !skillsView?.current()) void loadSkillCatalog({quiet: true}); };
   function renderSystem() {
     setText('settings-system-source', sourceLabel(response?.source));
     setText('settings-system-file', typeof response?.file === 'string' && response.file ? response.file : '不可得');
@@ -1303,8 +1323,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     requestSequence++; busy = null; response = null; draft = null; loaded = false; revision = null; expandedExecutors.clear();
     runtimeUnlocked = runtimeDirty = nonRuntimeDirty = false;
     runtimeBaseline = nonRuntimeBaseline = null;
-    skillsSequence++; skillsBusy = false; skillsSnapshot = null; skillsSnapshotSession = null;
-    skillsBodies.clear(); skillsBodyBusy.clear();
+    skillsScope = skillsView = catalogRead = null;
     setSkillStatus('');
     for (const id of ['settings-reminders-managed', 'settings-clock-notice', 'settings-progress-reminders']) setHidden(id, true);
     renderSkills();
@@ -1325,7 +1344,11 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   if (detectedRefresh) detectedRefresh.onclick = () => void refreshDetectedExecutors();
   renderRuntimeEditing();
   return {render, renderSystem, renderSkillDiagnostics, load, save, reset, clear, collapseDetails, refreshDetectedExecutors,
-    toggleRuntimeEditing, lockRuntime: () => setRuntimeUnlocked(false), isRuntimeUnlocked: () => runtimeUnlocked,
+    toggleRuntimeEditing, lockRuntime: () => {
+      setRuntimeUnlocked(false);
+      // Settings sync locks Runtime on connection changes, too.
+      if (discardStaleSkills()) renderLoadedSkills();
+    }, isRuntimeUnlocked: () => runtimeUnlocked,
     isDetectedSupported: () => executorDiscoverySupported(state),
     isLoaded: () => loaded, isDirty,
     hasChangesToSave: () => nonRuntimeDirty || (runtimeUnlocked && runtimeDirty)

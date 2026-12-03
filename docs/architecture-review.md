@@ -108,7 +108,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 - **默认发行包**：[打包器](../scripts/pack_release.py#L858-L888)核对 Core 与 WebUI 各自的 Cargo 目标，一次构建；两件[装入同一发行目录](../scripts/pack_release.py#L949-L957)。[包版本](development.md#versioning)来自可达 Git 标签或显式 RC。操作者仍可[显式指定接入命令](requirement/spec-20261031.md#fr-sys-18)，不能据包名断言运行中的两端一定配套。三个模拟打包用例核对了[原生 WebUI 随包、目标归属正确](../scripts/test_pack_release.py#L223-L246)及[缺 WebUI 不出包](../scripts/test_pack_release.py#L190-L195)；它们不是[实际 RC 归档验收](development.md#rc-acceptance)。
 - **设置页行为**：复用[默认 Firefox 的八个实测页签](#browser-smoke-harness-tabs)，只证明该开发二进制组合直连 Core。五个前端夹具另核对：[仅 Provider、仅 Harness 或两者均无](../plugins/webui/tests/frontend/settings-center.test.mjs#L426-L460)时只读取可用域或不发请求；[工作台未开工作区](../plugins/webui/tests/frontend/settings-center.test.mjs#L758-L789)时可走宿主发现，但资料库仍禁用；[宿主仅有读取、工作区仅有保存与重置](../plugins/webui/tests/frontend/settings-center.test.mjs#L908-L925)时不得拼成可写域，工作区具备整组能力时[读写都走工作区](../plugins/webui/tests/frontend/settings-center.test.mjs#L950-L981)。这些是模拟能力组合，不是真实旧版配对。
-- **系统页协议明细**：[显示内容](../plugins/webui/static/views/harness-settings.mjs#L1047-L1057)与[刷新判断](../plugins/webui/static/views/settings.mjs#L907-L917)共用[同一份方法列表](../plugins/webui/static/state.mjs#L51-L61)，不扫描整份能力公告。新增未知方法或未采用的域变化时，[已展开的明细保留原节点](../plugins/webui/tests/frontend/settings-center.test.mjs#L877-L906)；实际少一个方法时更新，不从另一域补齐。这份列表不用于授权或选择 RPC。
+- **系统页协议明细**：[显示内容](../plugins/webui/static/views/harness-settings.mjs#L1063-L1075)与[刷新判断](../plugins/webui/static/views/settings.mjs#L907-L917)共用[同一份方法列表](../plugins/webui/static/state.mjs#L51-L61)，不扫描整份能力公告。新增未知方法或未采用的域变化时，[已展开的明细保留原节点](../plugins/webui/tests/frontend/settings-center.test.mjs#L877-L906)；实际少一个方法时更新，不从另一域补齐。这份列表不用于授权或选择 RPC。
 - **取舍**：[未公告 Harness 能力须隐藏入口](requirement/spec-20261031.md#fr-sys-19)。可合并同一作用域内语义相同的前端判断；须保留只读与可写、宿主与工作区的区别。若要更改公开能力公告或下线 RPC，先明确需要支持哪些版本及混用方向，再用对应二进制验收。当前证据既未给出最低兼容版本，也不批准退役。
 
 <a id="settings-sync-tabs"></a>
@@ -151,13 +151,17 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="skills-render-capabilities"></a>
 
-**已加载技能：显示时复用，点击时重查。** [目录的刷新按钮和提示](../plugins/webui/static/views/harness-settings.mjs#L971-L987)共用本次渲染的目录能力判断；[非空列表](../plugins/webui/static/views/harness-settings.mjs#L932-L962)只查一次正文能力，空列表不查。[实际读取](../plugins/webui/static/views/harness-settings.mjs#L988-L1014)仍分开判断两种能力，且只认当前工作区。比如正文能力撤销后，即使点击[尚未重绘的按钮](../plugins/webui/tests/frontend/harness-settings.test.mjs#L814-L843)，也不会发正文 RPC；目录仍可用。
+**已加载技能：显示时复用，点击时重查。** [目录的刷新按钮和提示](../plugins/webui/static/views/harness-settings.mjs#L982-L1000)共用本次渲染的目录能力判断；[非空列表](../plugins/webui/static/views/harness-settings.mjs#L932-L969)只查一次正文能力，空列表不查。[实际读取](../plugins/webui/static/views/harness-settings.mjs#L1001-L1042)仍分开判断两种能力，且只认当前工作区。比如正文能力撤销后，即使点击[尚未重绘的按钮](../plugins/webui/tests/frontend/harness-settings.test.mjs#L975-L1004)，也不会发正文 RPC；目录仍可用。
 
-10 组合成前端场景对照中，文案、按钮状态和发出的 RPC 相同。一次渲染 64 条技能时，目录能力查询从 2 次降为 1 次，正文从 128 次降为 1 次；计数的是集合查询，不是网络请求或耗时。隔离 Firefox 用临时技能目录显示了三个条目：列目录一次，显式展开项目技能才读一次正文，收起不再读取；无模型请求或探测。配套默认 Firefox 与上轮基线的 530 项检查同序，99 张截图同名同序同尺寸（未比像素）。未更改公开能力或服务端授权，未验证旧版配对或在途撤销。
+10 组合成前端场景对照中，文案、按钮状态和发出的 RPC 相同。一次渲染 64 条技能时，目录能力查询从 2 次降为 1 次，正文从 128 次降为 1 次；计数的是集合查询，不是网络请求或耗时。隔离 Firefox 用临时技能目录显示了三个条目：列目录一次，显式展开项目技能才读一次正文，收起不再读取；无模型请求或探测。配套默认 Firefox 与上轮基线的 530 项检查同序，99 张截图同名同序同尺寸（未比像素）。
+
+**正文和在途请求只属于发起时的目录快照。** 成功刷新即使读到同一个技能 ID，也会使用新的正文与忙状态；会话代际、工作区或连接变化后，旧按钮和回执不再生效。[清空](../plugins/webui/static/views/harness-settings.mjs#L1322-L1331)会移除隐藏区域里的正文、来源和选择摘要；同一上下文的普通关闭不清空快照。
+
+以交接基线运行同一组断言，[清空后仍有正文](../plugins/webui/tests/frontend/harness-settings.test.mjs#L812-L818)、[四组旧成功或失败响应](../plugins/webui/tests/frontend/harness-settings.test.mjs#L821-L858)和[从 A 切到 B 再回 A 的旧按钮](../plugins/webui/tests/frontend/harness-settings.test.mjs#L896-L930)均失败。修后使用可控 Promise 验证旧回执不能改变新正文、状态、忙标志或替换新按钮；另验[重连后无需等待旧目录](../plugins/webui/tests/frontend/harness-settings.test.mjs#L860-L894)，以及[目录刷新失败保留有效快照](../plugins/webui/tests/frontend/harness-settings.test.mjs#L932-L973)，同一技能请求去重、不同技能可并发。技能定向 11 项及前端全量 1,525 项通过。此次未重跑浏览器、未验证真实旧版组合或完整的在途撤权行为；没有更改公开能力或服务端授权。
 
 <a id="ingress-read-source"></a>
 
-**接入设置的草稿与修订属于读取来源**。工作台可以向宿主或当前工作区读取接入设置。两端的修订号不能互换：[来源变化或失去读取能力](../plugins/webui/static/views/harness-settings.mjs#L1473-L1485)时，清除旧表单和修订。已发出的写请求不会因此撤回，但[共用的收发检查](../plugins/webui/static/views/harness-settings.mjs#L1559-L1583)不让迟到回复重新填表，也不自动重试。只撤销同一来源的写能力时，保留草稿。这个边界不改变公开方法、修订比较规则或重连策略。
+**接入设置的草稿与修订属于读取来源**。工作台可以向宿主或当前工作区读取接入设置。两端的修订号不能互换：[来源变化或失去读取能力](../plugins/webui/static/views/harness-settings.mjs#L1493-L1503)时，清除旧表单和修订。已发出的写请求不会因此撤回，但[共用的收发检查](../plugins/webui/static/views/harness-settings.mjs#L1578-L1594)不让迟到回复重新填表，也不自动重试。只撤销同一来源的写能力时，保留草稿。这个边界不改变公开方法、修订比较规则或重连策略。
 
 [设置中心夹具](../plugins/webui/tests/frontend/settings-center.test.mjs#L989-L1056)验证两种变化：保留插件状态时撤销再恢复接入读取，只有显式重读会填表；从工作区切到宿主后，重读前保存与重置均为零 RPC，重读后两次操作分别使用宿主修订 17、18。[切换工作区后迟到的保存回复](../plugins/webui/tests/frontend/ingress.test.mjs#L295-L312)即使早于页面刷新，也不能填入新工作区。这些切换在内存夹具中验证；配套新 WebUI 的默认 Firefox 旅程另验了 530 项检查与 99 张图的顺序和尺寸，未测试真实旧版组合。
 
@@ -952,7 +956,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 <a id="browser-smoke-harness-semantics"></a>
 
 **系统页保存／恢复说明烟测（已修复）**：[断言](../scripts/browser_smoke_harness_settings.py#L89-L101)核对可见系统页与最新成功的 `harness.settings.get`：`full_replace` 对应完整替换运行参数、系统提示和工具设置，`restore_startup_baseline` 对应重新使用启动时的 TOML 和环境变量；`overridden` 对应具名覆盖项或无覆盖。不把协议枚举当作页面文案，不改产品和读写顺序，也不新增 RPC。
-- 隔离回环 Firefox 实测修订 `0`、覆盖项 `[]`，页面为「相对启动基线已覆盖：无（当前设置与启动配置一致）」和当前[保存／恢复说明](../plugins/webui/static/views/harness-settings.mjs#L1065-L1069)；旧断言仍要求「全量替换」和 `reset`。16 个受控对照符合预期，含回执缺失、语义错误或互换、错覆盖名和面板隐藏，也确认后续失败回执不替代成功回执、非空覆盖按名称比对；实际 DOM 和观察副本均还原。
+- 隔离回环 Firefox 实测修订 `0`、覆盖项 `[]`，页面为「相对启动基线已覆盖：无（当前设置与启动配置一致）」和当前[保存／恢复说明](../plugins/webui/static/views/harness-settings.mjs#L1080-L1084)；旧断言仍要求「全量替换」和 `reset`。16 个受控对照符合预期，含回执缺失、语义错误或互换、错覆盖名和面板隐藏，也确认后续失败回执不替代成功回执、非空覆盖按名称比对；实际 DOM 和观察副本均还原。
 - 当时原样默认 Firefox 共通过 232 项，越过系统说明、执行器折叠和检测、添加时采用发现结果及数值边界。随后在锁定状态下选择运行场景超时，尚无 Harness 保存或恢复；该交互见[运行参数解锁烟测](#browser-smoke-runtime-unlock)。
 
 <a id="browser-smoke-runtime-unlock"></a>

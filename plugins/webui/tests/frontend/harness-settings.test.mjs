@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {createState,HARNESS_CAPABILITIES,harnessSupported} from '../../static/state.mjs';
+import {createState,HARNESS_CAPABILITIES,harnessSupported,selectSession} from '../../static/state.mjs';
 import {createRpc} from '../../static/rpc.mjs';
 import {createHarnessView, fromHarnessResponse,
   toHarnessSettings, toolsChanged, validateHarness} from '../../static/views/harness-settings.mjs';
@@ -809,6 +809,167 @@ test('skill snapshot lists sources, loaded skills and reads a body only on deman
   descendants(f.node('settings-skills-entries')).find(node => node.id === 'settings-skill-body-project:demo').onclick();
   assert.doesNotMatch(f.node('settings-skills-entries').textContent, /BODY_TEXT/);
   assert.equal(f.calls.filter(call => call.method === 'harness.settings.save').length, 0);
+  descendants(entries).find(node => node.id === 'settings-skill-body-project:demo').onclick();
+  await tick();
+  assert.match(entries.textContent, /BODY_TEXT/);
+  f.view.clear();
+  assert.doesNotMatch(entries.textContent, /BODY_TEXT/, 'clear removes loaded text even from the hidden DOM');
+  assert.equal(f.node('settings-skills-sources').textContent, '');
+  assert.equal(f.node('settings-skills-selection').textContent, '');
+});
+
+for (const boundary of ['clear and reload', 'catalog refresh']) {
+  for (const outcome of ['success', 'failure']) {
+    test('late skill body ' + outcome + ' after ' + boundary + ' does not own the new read', async t => {
+      const id = 'project:demo', reads = [];
+      const f = fixture(t, (method, params) => {
+        if (method === 'session.skills') return clone(skillSnapshot);
+        if (method !== 'session.skills.read') return defaultHandler(method);
+        assert.deepEqual(params, {session_id: 'session-1', id});
+        return new Promise((resolve, reject) => reads.push({resolve, reject}));
+      }, {capabilities: [...HARNESS_CAPABILITIES, 'session.skills', 'session.skills.read']});
+      f.state.session = {id: 'session-1'};
+      const entries = f.node('settings-skills-entries'), status = f.node('settings-skills-loaded-status');
+      const button = () => descendants(entries).find(n => n.id === 'settings-skill-body-' + id);
+      const refresh = async () => { f.node('settings-skills-loaded-refresh').onclick(); await tick(); };
+      const result = content => ({content: {id, content}});
+      await f.view.load();
+      await refresh();
+      button().onclick();
+      assert.equal(button().disabled, true);
+      if (boundary === 'clear and reload') { f.view.clear(); await f.view.load(); }
+      await refresh(); // Same session and same skill in the replacement catalog.
+      assert.equal(reads.length, 1, 'no automatic body reload');
+      if (!button().disabled) button().onclick(); // Only an enabled control can start a new read.
+      const busyButton = button();
+      const before = [status.textContent, status.className];
+      if (outcome === 'success') reads[0].resolve(result('STALE_BODY'));
+      else reads[0].reject(new Error('STALE_FAILURE'));
+      await tick();
+      assert.deepEqual({reads: reads.length, busy: button().disabled, staleBody: entries.textContent.includes('STALE_BODY'),
+        status: [status.textContent, status.className]}, {reads: 2, busy: true, staleBody: false, status: before});
+      assert.equal(button(), busyButton, 'the old finally must not replace the new button');
+      reads[1].resolve(result('CURRENT_BODY'));
+      await tick();
+      assert.match(entries.textContent, /CURRENT_BODY/);
+      assert.equal(button().disabled, false);
+    });
+  }
+}
+
+test('reconnect enables skill catalog refresh while the old request is still pending', async t => {
+  const catalogs = [];
+  const f = fixture(t, (method, params) => {
+    if (method !== 'session.skills') return defaultHandler(method);
+    assert.deepEqual(params, {session_id: 'session-1'});
+    return new Promise(resolve => catalogs.push(resolve));
+  }, {capabilities: [...HARNESS_CAPABILITIES, 'session.skills']});
+  f.state.session = {id: 'session-1'};
+  const entries = f.node('settings-skills-entries'), refresh = f.node('settings-skills-loaded-refresh');
+  const status = f.node('settings-skills-loaded-status');
+  await f.view.load();
+  refresh.onclick();
+  assert.equal(catalogs.length, 1);
+  assert.equal(refresh.disabled, true);
+
+  f.state.connectionEpoch++;
+  f.view.lockRuntime(); // Settings sync locks Runtime on connection changes.
+  assert.equal(refresh.disabled, false, 'reconnect makes refresh available without waiting for the old reply');
+  refresh.onclick();
+  assert.equal(catalogs.length, 2);
+  assert.equal(refresh.disabled, true);
+  const reading = [status.textContent, status.className];
+
+  catalogs[0](clone(skillSnapshot));
+  await tick();
+  assert.equal(entries.textContent, '', 'the old catalog must not appear');
+  assert.deepEqual([status.textContent, status.className], reading);
+  assert.equal(refresh.disabled, true, 'the old reply must not unlock the new refresh');
+
+  catalogs[1](clone(skillSnapshot));
+  await tick();
+  assert.match(entries.textContent, /Project demo/);
+  assert.equal(status.className, 'status is-ok');
+  assert.equal(refresh.disabled, false);
+});
+
+test('an old skill body button sends no RPC after returning to the same session', async t => {
+  const sessionA = {id: 'session-a'}, id = 'project:demo';
+  const f = fixture(t, (method, params) => {
+    if (method === 'session.skills') return clone(skillSnapshot);
+    if (method === 'session.skills.read') return {content: {id: params.id, content: 'CURRENT_BODY'}};
+    return defaultHandler(method);
+  }, {capabilities: [...HARNESS_CAPABILITIES, 'session.skills', 'session.skills.read']});
+  Object.assign(f.state, {workbench: true, workspaceId: 'workspace-1'});
+  selectSession(f.state, sessionA);
+  const entries = f.node('settings-skills-entries'), refresh = f.node('settings-skills-loaded-refresh');
+  const button = () => descendants(entries).find(n => n.id === 'settings-skill-body-' + id);
+  await f.view.load();
+  refresh.onclick();
+  await tick();
+  const oldButton = button();
+  assert.equal(oldButton?.disabled, false, 'the original catalog supplies an enabled body button');
+
+  selectSession(f.state, {id: 'session-b'});
+  selectSession(f.state, sessionA);
+  const before = f.calls.length;
+  // Click before any render or replacement catalog can mask a missing generation check.
+  oldButton.onclick();
+  await tick();
+  assert.equal(f.calls.length, before, 'returning to A must not revive its old button');
+
+  refresh.onclick();
+  await tick();
+  button().onclick();
+  await tick();
+  assert.deepEqual(f.calls.slice(before), [
+    {method: 'session.skills', params: {session_id: sessionA.id}},
+    {method: 'session.skills.read', params: {session_id: sessionA.id, id}},
+  ]);
+  assert.match(entries.textContent, /CURRENT_BODY/);
+});
+
+test('failed skill catalog refresh keeps the snapshot and pending body reads', async t => {
+  const demo = 'project:demo', helper = 'user:helper', resolveBody = new Map();
+  let catalogReads = 0;
+  const f = fixture(t, (method, params) => {
+    if (method === 'session.skills') {
+      if (++catalogReads > 1) throw new Error('CATALOG_REFRESH_FAILED');
+      return clone(skillSnapshot);
+    }
+    if (method === 'session.skills.read') return new Promise(resolve => resolveBody.set(params.id, resolve));
+    return defaultHandler(method);
+  }, {capabilities: [...HARNESS_CAPABILITIES, 'session.skills', 'session.skills.read']});
+  f.state.session = {id: 'session-1'};
+  const entries = f.node('settings-skills-entries'), refresh = f.node('settings-skills-loaded-refresh');
+  const status = f.node('settings-skills-loaded-status');
+  const button = id => descendants(entries).find(n => n.id === 'settings-skill-body-' + id);
+  await f.view.load();
+  refresh.onclick();
+  await tick();
+  assert.equal(button(demo)?.disabled, false, 'the original catalog supplies an enabled body button');
+  button(demo).onclick();
+  const helperButton = button(helper);
+  assert.equal(helperButton.disabled, false, 'a read does not block another skill');
+  helperButton.onclick();
+  helperButton.onclick(); // The old enabled handler is still tied to the same snapshot.
+  assert.deepEqual(f.calls.filter(call => call.method === 'session.skills.read').map(call => call.params.id),
+    [demo, helper], 'different skills read concurrently, but a duplicate click does not send another RPC');
+  resolveBody.get(demo)({content: {id: demo, content: 'CACHED_BODY'}});
+  await tick();
+  assert.match(entries.textContent, /CACHED_BODY/);
+
+  refresh.onclick();
+  await tick();
+  assert.match(status.textContent, /CATALOG_REFRESH_FAILED/);
+  assert.equal(status.className, 'status is-error');
+  assert.equal(f.node('settings-skills-entries-section').hidden, false);
+  assert.match(entries.textContent, /CACHED_BODY/);
+  assert.equal(button(helper).disabled, true);
+  resolveBody.get(helper)({content: {id: helper, content: 'PENDING_BODY'}});
+  await tick();
+  assert.match(entries.textContent, /PENDING_BODY/);
+  assert.equal(button(helper).disabled, false);
 });
 
 test('loaded skills share display checks for one render, not for a later click', async t => {

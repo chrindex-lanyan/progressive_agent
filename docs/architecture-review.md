@@ -381,15 +381,21 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-deep-settings-diagnostics"></a>
 
-**可选设置深测已拆出。** [主驱动](../scripts/browser_smoke_webui.py#L3486-L3491)保留启用判断和跳过回执；仅在 `PA_SMOKE_DEEP=1` 时调用[独立旅程](../scripts/browser_smoke_deep_settings.py#L14-L177)。主驱动从 4,215 行减到 4,053 行。把新函数展开回原处后，语法树一致，含原 JavaScript 字面量。12 组离线回放（未启用、成功、缺少修订及九阶段分别中断）的调用顺序和报告一致。隔离 Firefox 的受控阻塞仍退出 1；未重跑整轮深测。
+**可选设置深测已拆出。** [主驱动](../scripts/browser_smoke_webui.py#L2594)保留启用判断和跳过回执；仅在 `PA_SMOKE_DEEP=1` 时调用[独立旅程](../scripts/browser_smoke_deep_settings.py#L19-L135)。主驱动从 4,215 行减到 4,053 行。把新函数展开回原处后，语法树一致，含原 JavaScript 字面量。12 组离线回放（未启用、成功、缺少修订及九阶段分别中断）的调用顺序和报告一致。隔离 Firefox 的受控阻塞仍退出 1；未重跑整轮深测。
 
-**诊断回执不收集浏览器原文。** 两个重复采集器原先会把 URL、窗口句柄、原生弹框文字或驱动错误带入报告。现在[四个检查点共用同一采集器](../scripts/browser_smoke_harness_settings.py#L393-L405)：只记固定标签、窗口数、是否实际关闭了弹框、设置对话框是否打开；探针失败也不收集异常正文。[阻塞回执](../scripts/browser_smoke_deep_settings.py#L174-L177)只记 `blocked` 和固定阶段，不复制可能含表单值的操作描述。此约束限于这两个诊断出口，不代表其他日志和业务回执已审计。
+**诊断回执不收集浏览器原文。** 两个重复采集器原先会把 URL、窗口句柄、原生弹框文字或驱动错误带入报告。现在[四个检查点共用同一采集器](../scripts/browser_smoke_harness_settings.py#L393-L405)：只记固定标签、窗口数、是否实际关闭了弹框、设置对话框是否打开；探针失败也不收集异常正文。[阻塞回执](../scripts/browser_smoke_deep_settings.py#L132-L135)只记 `blocked` 和固定阶段，不复制可能含表单值的操作描述。此约束限于这两个诊断出口，不代表其他日志和业务回执已审计。
 
 [离线回归](../scripts/test_browser_smoke_webui.py#L1022-L1078)覆盖探针异常及非布尔返回。四种受控中断中，旧版两个出口均出现合成标记，新版均无；隔离 Firefox 的原生确认框仍只被取消一次。**当时的完整深测未通过**：同一对 Core/WebUI 二进制上，旧版在等待设置保存时阻塞，新版记为 `harness conflict`，两次最终都在点击资料库页签时退出 1。[双窗口 Harness 冲突](#browser-smoke-deep-harness-conflict)在后续单独验收。未将已登记的检查条数当作通过数；默认模式复用既有基线，未重跑。
 
 显式请求的深测被阻塞时，后续独立检查仍会执行。若它们成功，[WebUI 入口](../scripts/browser_smoke_webui.py#L1035-L1040)恢复阻塞阶段并登记固定错误；[总入口](../scripts/browser_smoke.py#L1294-L1297)保留失败结论，进程退出 1，不为这次阻塞额外采集异常原文、DOM 或截图。若后续检查本身失败，顶层仍报告后一次失败，原阻塞保留在 `deep` 字段。[回归用例](../scripts/test_browser_smoke_webui.py#L1297-L1351)区分整段阻塞、单项能力跳过和未请求深测。
 
 隔离 Firefox 中注入同一次阻塞，并让后一项独立检查通过：修订前报告成功、退出 0，修订后报告失败、退出 1。未请求深测和回放既有成功分项回执均退出 0；同时注入后段故障时退出 1，并保留后段原因。这里验证的是报告和退出码，不是整轮深测通过。
+
+<a id="browser-smoke-deep-draft-readback"></a>
+
+**可选草稿守卫：确认丢弃后，读回同一份已保存设置。** 旧检查只要求重开后步数不等于草稿值，空值或其他错误值也可能通过。[新检查](../scripts/browser_smoke_deep_settings.py#L138-L219)要求重开后恰一次新的成功读取，修订、有效步数和页面同时回到编辑前的值；全段不得发出保存或恢复请求。普通关闭和取消仍保留草稿。
+
+聚焦隔离 Firefox 的真实启动值为 `0`（不限步数），初次运行暴露了烟测误拒零值。修后 [零值、旧回执、错值和额外写入的离线回归](../scripts/test_browser_smoke_deep_settings.py#L82-L152)通过；Firefox 的 15 项检查也通过：取消仍显示草稿 `37`；初次读取和确认丢弃后的读取均返回修订 `0`、有效步数 `0`。无设置写入、模型请求或探测，不据此判定整轮深测或原生离页提醒通过。
 
 <a id="browser-smoke-deep-harness-conflict"></a>
 

@@ -1,6 +1,8 @@
 """Opt-in Firefox settings journey and its scoped diagnostic receipt."""
 
 import json
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import browser_smoke as base
 from browser_smoke_approval_recovery import check_approval_countdown
@@ -9,6 +11,9 @@ from browser_smoke_harness_settings import (exercise_deep_harness_conflict, exer
                                            record_deep_settings_context, second_settings_tab)
 from browser_smoke_session_controls import exercise_deep_session_refresh, reload_selected_session
 from browser_smoke_viewport import narrow_viewport
+
+if TYPE_CHECKING:
+    from browser_smoke_webui import Browser
 
 
 def exercise_deep_settings(ui, endpoint, output, observe, countdown_before, countdown_after):
@@ -26,10 +31,6 @@ def exercise_deep_settings(ui, endpoint, output, observe, countdown_before, coun
             raise
         deep = {'native_confirm_restored': True}
 
-        def set_input(selector, value):
-            script = ("const e=document.querySelector(" + json.dumps(selector) + ");if(!e)return false;"
-                      "e.value=" + json.dumps(str(value)) + ";e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
-            return ui.js(script)
 
         def wait_status(fragment):
             base.wait_for('deep settings status ' + fragment,
@@ -115,50 +116,7 @@ def exercise_deep_settings(ui, endpoint, output, observe, countdown_before, coun
         deep['tools_restart'] = exercise_deep_tools_restart(ui)
 
         deep_phase = 'dirty guards'
-        # Navigation and close retain drafts. Only explicit discard confirms.
-        ensure_tab('runtime')
-        set_input('#settings-runtime-max-steps', '37')
-        ui.click('#settings-tab-prompts')
-        ui.check('tab navigation keeps runtime draft without confirmation',
-                 "document.querySelector('#settings-tab-prompts').getAttribute('aria-selected')==='true'&&document.querySelector('#settings-runtime-max-steps').value==='37'")
-        ensure_tab('runtime')
-        ui.click('#settings-close')
-        ui.check('close retains draft and closes the settings dialog',
-                 "!document.querySelector('#settings-dialog').open")
-        ui.open_workspace_settings(js=True)
-        ensure_tab('runtime')
-        ui.check('reopening restores runtime draft',
-                 "document.querySelector('#settings-runtime-max-steps').value==='37'&&document.querySelector('#settings-dirty').textContent.includes('未保存')")
-        ui.js("document.querySelector('#settings-dialog').dispatchEvent(new Event('cancel',{cancelable:true}));return true;")
-        ui.check('Escape closes while retaining draft', "!document.querySelector('#settings-dialog').open")
-        ui.open_workspace_settings(js=True)
-        ensure_tab('runtime')
-        ui.js("document.querySelector('#settings-dialog').click();return true;")
-        ui.check('backdrop and border gestures never close the settings editor',
-                 "document.querySelector('#settings-dialog').open&&document.querySelector('#settings-runtime-max-steps').value==='37'")
-        ui.click('#settings-close')
-        ui.check('explicit close still closes while retaining configuration draft', "!document.querySelector('#settings-dialog').open")
-        ui.open_workspace_settings(js=True)
-        ensure_tab('runtime')
-        ui.open_menu()
-        ui.schedule_click('#logout-btn')
-        logout_alert = ui.take_alert(accept=False)
-        ui.check('cancelling logout keeps authentication and unsaved draft',
-                 "!document.querySelector('#app-view').hidden&&document.querySelector('#settings-dialog').open&&document.querySelector('#settings-runtime-max-steps').value==='37'")
-        ui.schedule_click('#settings-discard')
-        discard_cancel = ui.take_alert(accept=False)
-        ui.check('cancel discard keeps dialog and draft',
-                 "document.querySelector('#settings-dialog').open&&document.querySelector('#settings-runtime-max-steps').value==='37'")
-        ui.schedule_click('#settings-discard')
-        discard_accept = ui.take_alert(accept=True)
-        ui.check('explicit discard closes settings', "!document.querySelector('#settings-dialog').open")
-        ui.open_workspace_settings(js=True)
-        ensure_tab('runtime')
-        ui.check('discard restores saved runtime values on reopening',
-                 "document.querySelector('#settings-runtime-max-steps').value!== '37'&&!document.querySelector('#settings-dirty').textContent.includes('未保存')")
-        ui.js("const d=document.querySelector('#settings-dialog');if(d.open)d.close();")
-        deep['dirty_guards'] = {'logout_cancel':bool(logout_alert),'backdrop_kept_draft':True,'discard_cancel':bool(discard_cancel), 'discard_accept':bool(discard_accept),
-                                'draft_kept_after_close':True, 'beforeunload_native_prompt':'not automatable in headless Firefox'}
+        deep['dirty_guards'] = exercise_deep_dirty_guards(ui, ensure_tab)
 
         deep_phase = 'session refresh'
         session_id = ui.js("return document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId;")
@@ -175,6 +133,90 @@ def exercise_deep_settings(ui, endpoint, output, observe, countdown_before, coun
         # Stage may include form values; keep only the source-defined phase.
         report['deep'] = {'status': 'blocked', 'stage': deep_phase}
         report.setdefault('checks', []).append('deep scenario blocked (see report.deep)')
+
+
+def exercise_deep_dirty_guards(ui: 'Browser', ensure_tab: Callable[[str], None]) -> dict[str, bool | str]:
+    """Closing keeps the draft; discarding reads back the saved Harness without writing."""
+    cursor = 'return window.smokeObservations.rpc.length;'
+    start = ui.js(cursor)
+    ensure_tab('runtime')
+    revision, steps = ui.check('runtime draft starts from saved Harness settings', """(() => {
+      const receipt=window.smokeObservations.rpc.findLast(c=>
+        ['harness.settings.get','harness.settings.reset'].includes(c.method));
+      const r=receipt?.result, steps=r?.effective?.runtime?.max_steps;
+      const field=document.querySelector('#settings-runtime-max-steps');
+      return receipt?.http===200 && !receipt.error
+        && Number.isSafeInteger(r?.revision) && r.revision>=0 && Number.isSafeInteger(steps) && steps>=0
+        && document.querySelector('#settings-system-revision').textContent===String(r.revision)
+        && !field.readOnly && !field.disabled && field.value===String(steps)
+        && !document.querySelector('#settings-dirty').textContent.includes('未保存') && [r.revision,steps];
+    })()""")
+    draft = str(38 if steps == 37 else 37)
+    draft_value = "document.querySelector('#settings-runtime-max-steps').value===" + json.dumps(draft)
+    opened = "document.querySelector('#settings-dialog').open"
+    ui.js("""const field=document.querySelector('#settings-runtime-max-steps');
+      field.value=arguments[0];field.dispatchEvent(new Event('input',{bubbles:true}));""", draft)
+    ui.click('#settings-tab-prompts')
+    ui.check('tab navigation keeps runtime draft without confirmation',
+             "document.querySelector('#settings-tab-prompts').getAttribute('aria-selected')==='true'&&" + draft_value)
+    ensure_tab('runtime')
+    ui.click('#settings-close')
+    ui.check('close retains draft and closes the settings dialog', '!' + opened)
+    ui.open_workspace_settings(js=True)
+    ensure_tab('runtime')
+    ui.check('reopening restores runtime draft',
+             draft_value + "&&document.querySelector('#settings-dirty').textContent.includes('未保存')")
+    ui.js("document.querySelector('#settings-dialog').dispatchEvent(new Event('cancel',{cancelable:true}));return true;")
+    ui.check('Escape closes while retaining draft', '!' + opened)
+    ui.open_workspace_settings(js=True)
+    ensure_tab('runtime')
+    ui.js("document.querySelector('#settings-dialog').click();return true;")
+    ui.check('backdrop and border gestures never close the settings editor', opened + '&&' + draft_value)
+    ui.click('#settings-close')
+    ui.check('explicit close still closes while retaining configuration draft', '!' + opened)
+    ui.open_workspace_settings(js=True)
+    ensure_tab('runtime')
+    ui.open_menu()
+    ui.schedule_click('#logout-btn')
+    logout_alert = ui.take_alert(accept=False)
+    ui.check('cancelling logout keeps authentication and unsaved draft',
+             "!document.querySelector('#app-view').hidden&&" + opened + '&&' + draft_value)
+    ui.schedule_click('#settings-discard')
+    discard_cancel = ui.take_alert(accept=False)
+    ui.check('cancel discard keeps dialog and draft', opened + '&&' + draft_value)
+    ui.schedule_click('#settings-discard')
+    discard_accept = ui.take_alert(accept=True)
+    ui.check('explicit discard closes settings', '!' + opened)
+
+    # Discard clears the local Harness cache. Reopening and activating Runtime loads it again.
+    reopen = ui.js(cursor)
+    ui.open_workspace_settings(js=True)
+    ensure_tab('runtime')
+    label = 'discard restores saved runtime values on reopening'
+    ui.report['stage'] = label
+
+    def restored() -> bool:
+        evidence = ui.js("""const reads=window.smokeObservations.rpc.slice(arguments[0])
+          .filter(c=>c.method==='harness.settings.get');
+          const [read]=reads;
+          if(reads.length!==1 || read.http!==200 || read.error)return null;
+          const revision=read.result?.revision, steps=read.result?.effective?.runtime?.max_steps;
+          if(!Number.isSafeInteger(revision) || !Number.isSafeInteger(steps))return null;
+          if(!document.querySelector('#settings-dialog').open || document.querySelector('#settings-panel-runtime').hidden
+              || document.querySelector('#settings-dirty').textContent.includes('未保存'))return null;
+          return [revision,steps,document.querySelector('#settings-system-revision').textContent,
+                  document.querySelector('#settings-runtime-max-steps').value];""", reopen)
+        return evidence == [revision, steps, str(revision), str(steps)]
+
+    base.wait_for(label, restored)
+    ui.js("const d=document.querySelector('#settings-dialog');if(d.open)d.close();")
+    methods = ui.js('return window.smokeObservations.rpc.slice(arguments[0]).map(c=>c.method);', start)
+    base.require(not any(method.endswith(('.settings.save', '.settings.reset')) for method in methods),
+                 'dirty guards sent a configuration write')
+    ui.report['checks'].append(label)
+    return {'logout_cancel': bool(logout_alert), 'backdrop_kept_draft': True, 'discard_cancel': bool(discard_cancel),
+            'discard_accept': bool(discard_accept), 'draft_kept_after_close': True,
+            'beforeunload_native_prompt': 'not automatable in headless Firefox'}
 
 
 def exercise_deep_mobile_layout(ui, refresh_url, session_id, ensure_tab, observe):

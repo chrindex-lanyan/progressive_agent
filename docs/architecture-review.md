@@ -262,7 +262,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-deep-settings-diagnostics"></a>
 
-**设置深测：诊断回执不收集浏览器原文。** 仅在 `PA_SMOKE_DEEP=1` 时运行。两个重复采集器原先会把 URL、窗口句柄、原生弹框文字或驱动错误带入报告。现在[四个检查点共用同一采集器](../scripts/browser_smoke_harness_settings.py#L393-L405)：只记固定标签、窗口数、是否实际关闭了弹框、设置对话框是否打开；探针失败也不收集异常正文。[阻塞回执](../scripts/browser_smoke_webui.py#L3653-L3656)只记 `blocked` 和固定阶段，不复制可能含表单值的操作描述。此约束限于这两个诊断出口，不代表其他日志和业务回执已审计。
+**设置深测：诊断回执不收集浏览器原文。** 仅在 `PA_SMOKE_DEEP=1` 时运行。两个重复采集器原先会把 URL、窗口句柄、原生弹框文字或驱动错误带入报告。现在[四个检查点共用同一采集器](../scripts/browser_smoke_harness_settings.py#L393-L405)：只记固定标签、窗口数、是否实际关闭了弹框、设置对话框是否打开；探针失败也不收集异常正文。[阻塞回执](../scripts/browser_smoke_webui.py#L3646-L3649)只记 `blocked` 和固定阶段，不复制可能含表单值的操作描述。此约束限于这两个诊断出口，不代表其他日志和业务回执已审计。
 
 [离线回归](../scripts/test_browser_smoke_webui.py#L1022-L1078)覆盖探针异常及非布尔返回。四种受控中断中，旧版两个出口均出现合成标记，新版均无；隔离 Firefox 的原生确认框仍只被取消一次。**当时的完整深测未通过**：同一对 Core/WebUI 二进制上，旧版在等待设置保存时阻塞，新版记为 `harness conflict`，两次最终都在点击资料库页签时退出 1。[双窗口 Harness 冲突](#browser-smoke-deep-harness-conflict)在后续单独验收。未将已登记的检查条数当作通过数；默认模式复用既有基线，未重跑。
 
@@ -292,7 +292,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 隔离 Firefox 实测：取消保存后，草稿保留，未发写请求，磁盘上没有覆盖配置。确认保存后，修订从 0 到 1，磁盘超时为 **30001 ms**，Core 回执的运行中超时仍是 **300 ms**，仅工具设置待重启。取消恢复后，磁盘仍是修订 1，提示仍在；确认恢复才移除覆盖配置，页面与回执回到启动值 300 ms，修订归零，提示消失。
 
-使用同一对二进制运行完整烟测并启用深测，可选分支从工具设置走到最后的审批倒计时（30 秒降至 28 秒），不再记录 `deep.status=blocked`。**整轮仍未通过**：随后在 Team 消息发送者选择器超时，退出 1，原因见[停止会话的只读面板核查](#browser-smoke-stopped-team-readonly)。默认流程未改，复用上次 532 项、99 张图的绿色报告。
+使用同一对二进制运行完整烟测并启用深测，可选分支从工具设置走到最后的审批倒计时（当时只比了 30 秒和 28 秒，未核对两次读数的[审批归属](#browser-smoke-approval-recovery)），不再记录 `deep.status=blocked`。**整轮仍未通过**：随后在 Team 消息发送者选择器超时，退出 1，原因见[停止会话的只读面板核查](#browser-smoke-stopped-team-readonly)。默认流程未改，复用上次 532 项、99 张图的绿色报告。
 
 <a id="browser-smoke-deep-session-refresh"></a>
 
@@ -978,15 +978,17 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-approval-history-facts"></a>
 
-**审批历史公开事实烟测（已修复）**：旧晚段断言仍依赖已经不存在的 `.approval-summary`。原样报告实际仍有本会话、同 ID 的人工批准记录。把事实核对并入[已有的原生历史披露](../scripts/browser_smoke_approval_recovery.py#L19-L62)，不再晚段重复进入：用成功 Core 回执定位同一历史卡；折叠标题可见操作、来源和结果，展开可见风险／来源／状态／工具，但不读取操作详情或显示裸审批 JSON。保留现有一次显式 `approval.inspect`，核对请求和回执的会话、审批 ID 与可见备注，结案记录不可再次允许。只改烟测及文档。
+**审批历史公开事实烟测（已修复）**：旧晚段断言仍依赖已经不存在的 `.approval-summary`。原样报告实际仍有本会话、同 ID 的人工批准记录。把事实核对并入[已有的原生历史披露](../scripts/browser_smoke_approval_recovery.py#L41-L84)，不再晚段重复进入：用成功 Core 回执定位同一历史卡；折叠标题可见操作、来源和结果，展开可见风险／来源／状态／工具，但不读取操作详情或显示裸审批 JSON。保留现有一次显式 `approval.inspect`，核对请求和回执的会话、审批 ID 与可见备注，结案记录不可再次允许。只改烟测及文档。
 - 聚焦隔离回环 Firefox 通过 10 项：空会话诚实显示无记录，有记录时只读展示「运行命令 · 人工审批 · 已允许」和「风险：仅人工 · 来源：人工审批 · 状态：已允许 · 工具：command.execute」。20 个受控反例均拒绝，含错会话／审批 ID、隐藏事实、提前读取、裸 JSON、重复读取和重授权；独立读回确认已保存审批、待核验记录和命令标记文件不变。准备记录只用一次合成模型尝试，历史查看无额外模型、探测或审批写入。52 项 Python 烟测单测通过。
 - 当时原样默认回环 Firefox 通过 500 项，越过审批、会话散列、晚段 Harness 恢复和服务商模型发现，随后停在[直接消息唤醒的专用成员准备](#browser-smoke-message-wake-sender)。11 次合成模型尝试（含原有受控 503）、两次探测，无额外拒绝、流错误或页面错误。
 
 <a id="browser-smoke-approval-recovery"></a>
 
-**第二会话：人工审批与未知结果恢复**。[默认旅程](../scripts/browser_smoke_webui.py#L2880-L2891)使用第二会话自己的审批记录；[人工允许](../scripts/browser_smoke_approval_recovery.py#L132-L160)只授权这次夹具命令。超时后保留原始未知结果。[取消确认不留记录；接受确认也不代表命令成功](../scripts/browser_smoke_approval_recovery.py#L65-L103)：此时模型请求仍是四次，只有显式恢复后才发出第五次。恢复后原命令标记的内容和修改时间均未变。[审批历史的披露边界](#browser-smoke-approval-history-facts)不变。
+**第二会话：人工审批与未知结果恢复**。[默认旅程](../scripts/browser_smoke_webui.py#L2735-L2738)使用第二会话自己的审批记录；[人工允许](../scripts/browser_smoke_approval_recovery.py#L154-L182)只授权这次夹具命令。超时后保留原始未知结果。[取消确认不留记录；接受确认也不代表命令成功](../scripts/browser_smoke_approval_recovery.py#L87-L125)：此时模型请求仍是四次，只有显式恢复后才发出第五次。恢复后原命令标记的内容和修改时间均未变。[审批历史的披露边界](#browser-smoke-approval-history-facts)不变。
 
-过去默认和深测都会为倒计时读两次页面、固定等待 2.2 秒，但只有深测检查读数。现在[只在深测采样](../scripts/browser_smoke_approval_recovery.py#L9-L16)，默认不读也不等；[两条分支的单测](../scripts/test_browser_smoke_approval_recovery.py)验证了这一差别，不代表全套深测已运行。除采样以外，拆分前后按调用次序展开的 68 条语句相同（归一会话作用域与报告对象后）。复用相同二进制和上轮基线，隔离默认 Firefox 的 530 项检查同序通过，99 张截图同名同序同尺寸，未比像素；没有改产品授权或恢复行为。
+过去默认和深测都会为倒计时读两次页面、固定等待 2.2 秒，但只有深测检查读数。现在[只在深测采样](../scripts/browser_smoke_approval_recovery.py#L10-L26)，默认不读也不等；[两条分支的单测](../scripts/test_browser_smoke_approval_recovery.py)验证了这一差别，不代表全套深测已运行。除采样以外，拆分前后按调用次序展开的 68 条语句相同（归一会话作用域与报告对象后）。复用相同二进制和上轮基线，隔离默认 Firefox 的 530 项检查同序通过，99 张截图同名同序同尺寸，未比像素；没有改产品授权或恢复行为。
+
+**倒计时必须属于同一条待审批。** 在仅回环的 Firefox 中使用产品审批视图和合成记录：将待审批 A 换成 B、保持截止时间不变，旧检查仍把“剩余 30 秒 → 28 秒”算作通过。现在两次采样都须在预期会话的待审批区找到唯一一条记录；[判定](../scripts/browser_smoke_approval_recovery.py#L29-L38)要求审批标识、截止时间相同且秒数下降，成功回执仍只有两次读数。同一条审批自然走时通过；换审批、改截止时间、换会话、移入历史和出现两条候选均未登记成功。未发送审批决定或模型请求，未重跑整轮深测。
 
 <a id="browser-smoke-message-wake-sender"></a>
 

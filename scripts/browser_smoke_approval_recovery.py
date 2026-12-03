@@ -1,19 +1,41 @@
 """Default Firefox journey: manually approve a fixture command, review its unknown outcome, then resume."""
 
 import json
+import re
 import time
 
 import browser_smoke as base
 
 
-def _sample_countdown(ui, deep):
+def _sample_countdown(ui, deep, session_id):
     # Only the deep report checks the countdown. Do not delay an ordinary approval.
     if not deep:
         return None, None
-    read = "const e=document.querySelector('.approval-item .approval-remaining');return e?e.textContent:null;"
-    before = ui.js(read)
+    read = """
+      const selected=document.querySelectorAll('#session-list .session-item.is-selected');
+      const rows=document.querySelectorAll('#pending-approval-dock:not([hidden]) #pending-approval-list > .approval-item');
+      if(selected.length!==1 || selected[0].dataset.sessionId!==arguments[0] || rows.length!==1)return null;
+      const clocks=rows[0].querySelectorAll('details[data-approval-key^="pending:"] .approval-remaining');
+      if(clocks.length!==1)return null;
+      const clock=clocks[0], key=clock.closest('details[data-approval-key^="pending:"]').dataset.approvalKey;
+      const deadline=clock.dataset.deadlineUtc;
+      return key !== 'pending:' && deadline ? {key,deadline,text:clock.textContent} : null;
+    """
+    before = ui.js(read, session_id)
     time.sleep(2.2)
-    return before, ui.js(read)
+    return before, ui.js(read, session_id)
+
+
+def check_approval_countdown(ui, before, after):
+    # These are historical samples. Polling the page now cannot change either one.
+    label = 'approval countdown advances while pending'
+    ui.report['stage'] = label
+    base.require(before and after and before['key'] == after['key'] and before['deadline'] == after['deadline'],
+                 'approval countdown samples do not identify the same pending approval and deadline')
+    first, last = (re.fullmatch(r'剩余 ([1-9]|[1-5][0-9]) 秒', sample['text']) for sample in (before, after))
+    base.require(first and last and int(last[1]) < int(first[1]), label)
+    ui.report['checks'].append(label)
+    return {'before': before['text'], 'after': after['text']}
 
 
 def _inspect_approval_history(ui, session_id, decision_mark, reason):
@@ -134,7 +156,7 @@ def exercise_approval_recovery(ui, api, scope, workspace, fixture, count, *, dee
     marker = workspace / base.UNKNOWN_MARKER
     base.require(not marker.exists(), 'command executed before approval')
     count(4, 'command approval fourth request')
-    countdown = _sample_countdown(ui, deep)
+    countdown = _sample_countdown(ui, deep, scope['session_id'])
     reason = 'Allow only this fake fixture command'
     ui.type('.approval-actions textarea', reason)
     ui.inspect_pending_approval()

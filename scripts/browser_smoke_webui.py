@@ -29,7 +29,7 @@ from uuid import uuid4
 import browser_smoke as base
 from browser_smoke_anthropic_thinking import (MODE as ANTHROPIC_THINKING_DISPLAY_MODE, AnthropicFixture,
                                               exercise_thinking_display, write_config as write_anthropic_display_config)
-from browser_smoke_approval_recovery import exercise_approval_recovery
+from browser_smoke_approval_recovery import check_approval_countdown, exercise_approval_recovery
 from browser_smoke_catalog_settings import (enter_model_discovery, exercise_deep_provider_defaults, exercise_plugin_restart,
                                            exercise_plugin_status_read, exercise_settings_entry, observed_capabilities)
 from browser_smoke_conversation_layout import exercise_conversation_layout
@@ -3641,14 +3641,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             deep['mobile'] = exercise_deep_mobile_layout(ui, refresh_url, session_id, ensure_tab, observe)
 
             deep_phase = 'approval countdown'
-            def countdown_seconds(text):
-                match = re.search(r'剩余 (\d+) 秒', text or '')
-                return int(match.group(1)) if match else None
-            before_seconds = countdown_seconds(countdown_before)
-            after_seconds = countdown_seconds(countdown_after)
-            ui.check('approval countdown advances while pending',
-                     "true" if before_seconds is not None and after_seconds is not None and after_seconds < before_seconds else "false")
-            deep['approval_countdown'] = {'before': countdown_before, 'after': countdown_after}
+            deep['approval_countdown'] = check_approval_countdown(ui, countdown_before, countdown_after)
             report['deep'] = deep
         except Exception:
             # Stage may include form values; keep only the source-defined phase.

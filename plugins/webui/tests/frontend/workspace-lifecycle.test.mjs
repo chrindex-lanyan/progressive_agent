@@ -38,7 +38,7 @@ test('workspace lifecycle reads and filters identities without interpreting path
   assert.ok(f.calls.every(call=>['workspace.get','workspace.list'].includes(call.method)));
 });
 
-test('opening settings during background state refresh still fetches one complete directory list',async t=>{
+test('opening settings during background state refresh still fetches one complete identity list',async t=>{
   const poll=deferred();let first=true;
   const f=fixture(t,method=>{if(method==='workspace.get'&&first){first=false;return poll.promise;}});
   const quiet=f.view.refresh({quiet:true}), open=f.view.refresh({list:true}), repeat=f.view.refresh({list:true});
@@ -46,10 +46,17 @@ test('opening settings during background state refresh still fetches one complet
   poll.resolve({workspace:item()});
   assert.deepEqual(await Promise.all([quiet,open,repeat]),[true,true,true]);
   assert.equal(f.calls.filter(call=>call.method==='workspace.list').length,1);
-  const candidates=f.node('settings-workspace-known').children.map(n=>n.value);
-  f.node('workspace-lifecycle-filter').value='archived';f.node('workspace-lifecycle-filter').onchange();
-  assert.deepEqual(f.node('settings-workspace-known').children.map(n=>n.value),candidates);
-  assert.equal(f.node('workspace-lifecycle-list').children.length,0);
+  const list=f.node('workspace-lifecycle-list'),filter=f.node('workspace-lifecycle-filter');
+  const assertCurrent=()=>{
+    assert.equal(list.children.length,1);
+    assert.ok(list.textContent.includes(id));
+    assert.ok(list.textContent.includes(item().workspace_dir));
+  };
+  const calls=f.calls.length;
+  assertCurrent();
+  filter.value='archived';filter.onchange();assert.equal(list.children.length,0);
+  filter.value='active';filter.onchange();assertCurrent();
+  assert.equal(f.calls.length,calls,'filtering uses the identities already read');
 });
 
 test('archive and restore use fresh revisions, explicit confirmation and distinct receipts',async t=>{

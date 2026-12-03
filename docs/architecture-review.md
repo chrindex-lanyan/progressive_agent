@@ -129,11 +129,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="workspace-lifecycle-render-capabilities"></a>
 
-**工作区归档面板：显示时共用，操作时重查。** [一次绘制](../plugins/webui/static/views/workspace-lifecycle.mjs#L39-L64)内，面板、按钮和目录共用管理能力判断；可选合并入口和说明共用可见性判断。完整面板对四项生命周期能力的集合查询从 28 次降到 4 次，合并可用性判断从 2 次降到 1 次。这是内存查询，不是 RPC 或耗时指标。只读状态查询仍不要求管理权限；[入口显示后撤销合并能力](../plugins/webui/tests/frontend/workspace-lifecycle.test.mjs#L152-L167)，点击不会打开合并，直接归档仍可用。
+**工作区归档面板：显示时共用，操作时重查。** [一次绘制](../plugins/webui/static/views/workspace-lifecycle.mjs#L39-L61)内，面板、按钮和筛选控件共用管理能力判断；可选合并入口和说明共用可见性判断。完整面板对四项生命周期能力的集合查询从 28 次降到 4 次，合并可用性判断从 2 次降到 1 次。这是内存查询，不是 RPC 或耗时指标。只读状态查询仍不要求管理权限；[入口显示后撤销合并能力](../plugins/webui/tests/frontend/workspace-lifecycle.test.mjs#L159-L174)，点击不会打开合并，直接归档仍可用。
 
 10 组合成场景的控件、文案与 RPC 前后一致；同一 Core 分别配对改前、改后 WebUI，隔离 Firefox 的[归档恢复旅程](../scripts/browser_smoke_workspace_lifecycle.py#L9-L120)均通过 29 项检查，4 张截图同名同序同尺寸，无模型请求或探测。不改变能力公告或服务端授权，不据此推断跨版本兼容。
 
-**设置同步不再替换未变化的工作区身份卡片。** [身份列表](../plugins/webui/static/views/workspace-lifecycle.mjs#L76-L86)只在容器、行数组和筛选条件都未变化时保留原节点，不复用权限判断。收到新列表时，[即使条数相同也会更新路径和修订号](../plugins/webui/tests/frontend/workspace-lifecycle.test.mjs#L335-L346)。在 80 个身份、64 个活动项的合成目录中，一次数据不变的同步从新建 64 张卡片、替换整表 1 次降为两者均 0；这是 DOM 操作数，不是耗时。17 个前后对照步骤中显示内容、管理控件状态和 RPC 一致，包括切换筛选、更换容器、通知失效、权限撤销与重连。隔离 Firefox 的归档恢复与上一基线均通过 29 项检查。
+**设置同步不再替换未变化的工作区身份卡片。** [身份列表](../plugins/webui/static/views/workspace-lifecycle.mjs#L62-L72)只在容器、行数组和筛选条件都未变化时保留原节点，不复用权限判断。收到新列表时，[即使条数相同也会更新路径和修订号](../plugins/webui/tests/frontend/workspace-lifecycle.test.mjs#L342-L353)。在 80 个身份、64 个活动项的合成目录中，一次数据不变的同步从新建 64 张卡片、替换整表 1 次降为两者均 0；这是 DOM 操作数，不是耗时。17 个前后对照步骤中显示内容、管理控件状态和 RPC 一致，包括切换筛选、更换容器、通知失效、权限撤销与重连。隔离 Firefox 的归档恢复与上一基线均通过 29 项检查。
+
+[旧工作区目录编辑器](defects.md#def-ui-07-unused-workspace-asset)移除后，归档面板仍在查找两个不存在的下拉控件节点。现已删除这段选项生成代码，嵌入的 JS 模块减少 830 字节。按发行模板的实际 ID 对照，单次同步对这两个节点的查找从 2 次降为 0；身份卡片、筛选结果和 RPC 不变。[回归测试](../plugins/webui/tests/frontend/workspace-lifecycle.test.mjs#L41-L60)改为核对当前身份的 ID 和路径，以及筛选往返不重读列表，不再为不存在的控件造节点。[工作台的宿主目录浏览](../plugins/webui/static/workbench.mjs#L484-L495)和公开设置 RPC 均保留。
 
 <a id="skills-render-capabilities"></a>
 

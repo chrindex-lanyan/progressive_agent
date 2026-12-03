@@ -18,7 +18,7 @@ const label = value => value === 'archived' ? '已归档' : '活动';
 
 export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOpenMerge = () => false, onOpenMerge = () => false, onStatus = (message, kind) => { if ($('workspace-lifecycle-status')) status('workspace-lifecycle-status',message,kind); }} = {}) {
   let generation = 0, connection = state.connectionEpoch, reading = null, mutation = null, stale = true, rows = [], filter = 'active', placeholderStatus = true;
-  let directorySignature = '', renderedIdentities = null;
+  let renderedIdentities = null;
   const readable = () => workspaceStateSupported(state);
   const supported = () => workspaceLifecycleSupported(state);
   function clear({loading = false} = {}) {
@@ -59,20 +59,6 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
     if (mergeHelp) mergeHelp.hidden = !showMerge;
     const refresh = $('workspace-lifecycle-refresh'); if (refresh) refresh.disabled = !canManage || !!reading || !!mutation;
     const select = $('workspace-lifecycle-filter'); if (select) select.disabled = !canManage || !!reading || !!mutation;
-    const known = $('settings-workspace-known'), knownSection = $('workspace-known-directories');
-    if (known && knownSection) {
-      const directories = [...new Set((canManage ? rows : []).filter(row => row.path_utf8 && row.workspace_dir).map(row => row.workspace_dir))];
-      const signature = JSON.stringify(directories);
-      if (signature !== directorySignature) {
-        directorySignature = signature;
-        const placeholder = el(document, 'option', '', '请选择目录，或在下面输入新路径');
-        placeholder.value = ''; known.replaceChildren(placeholder);
-        for (const path of directories) {
-          const option = el(document, 'option', '', path); option.value = path; known.append(option);
-        }
-      }
-      knownSection.hidden = !directories.length;
-    }
     const list = $('workspace-lifecycle-list');
     if (!list) { renderedIdentities = null; return; }
     // List reads and invalidations always replace the rows array, never mutate it.

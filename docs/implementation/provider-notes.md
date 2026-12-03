@@ -140,6 +140,8 @@ v4～v7 的 request_instructions 保留原 instructions。项目 AGENTS、会话
 
 [Anthropic SDK 的公开 SSE 夹具](https://github.com/anthropics/anthropic-sdk-python/blob/4de03c2ddc247084770a04a203d2e71666a6ad37/tests/lib/streaming/fixtures/tool_use_response.txt) 中，普通 `tool_use` 起始块携带 `caller: {"type":"direct"}`。文本和签名模式都把这个精确附注视为已有的直接工具调用，不存储、不回传该附注。非直调来源或带额外语义的 `caller` 对象仍拒绝；调用 ID、参数、签名、脱敏块和冻结请求的校验不变。
 
+文本起始块的空引用占位可省略：支持 [Anthropic SDK 里的 `citations: null`](https://github.com/anthropics/anthropic-sdk-typescript/blob/9efe3eebf64bd762a34caf362a1cd1a0f0858f92/tests/api-resources/MessageStream.test.ts#L224) 和 [Anthropic 流式录制里的 `citations: []`](https://github.com/pydantic/pydantic-ai/blob/27d8d641f8fa851ba6971f80b26c88811a900235/tests/models/cassettes/test_citations/test_document_citations%5Banthropic-document-stream%5D.yaml#L41)。文本和签名模式都不保存或回传占位；非空引用、畸形值和真实 `citations_delta` 仍不支持。离线回归重放这两种起始块形状，核对载体、签名、脱敏块及后续工具请求不变；未回放包含真实引用的完整录制，也未请求真实端点。
+
 未配置 `anthropic_thinking` 时保持文本模式，请求不增加思考字段。网关主动发出的已识别 thinking 块不会写入答复或回放载体；未知的内容类型仍拒绝。assistant-first 历史使用非空白 `(empty)` 协议占位；L2 摘要仅允许精确固定 reasoning marker 与 summary prefix 的组合移除静态 metadata，不能借此丢弃模型思考状态。usage 只保留实际观察到的组件，缺失字段保持未知。
 
 签名续接须明确配置模式。目录模式声明 thinking、挡位和默认挡位，并在 thinking_level_map 的选中项设置 anthropic_thinking；旧式 ProviderConfig 直接设置该字段。设置页“高级模型配置”的映射示例：

@@ -1280,13 +1280,22 @@ impl Collector {
         )?;
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
+                // No citation data is carried by these upstream text-start placeholders.
+                let empty_citations = block.get("citations").is_some_and(|value| {
+                    value.is_null() || value.as_array().is_some_and(Vec::is_empty)
+                });
+                let allowed: &[&str] = if empty_citations {
+                    &["type", "text", "citations"]
+                } else {
+                    &["type", "text"]
+                };
                 if self.continuation.is_some() {
-                    only_keys(block, &["type", "text"], "continuation_unknown_field")?;
+                    only_keys(block, allowed, "continuation_unknown_field")?;
                     if block.get("text") != Some(&json!("")) {
                         return Err(fail("protocol", "continuation_text_start"));
                     }
                 } else {
-                    only_or_null_keys(block, &["type", "text"])?;
+                    only_or_null_keys(block, allowed)?;
                 }
                 let text = match block.get("text") {
                     None | Some(Value::Null) => String::new(),

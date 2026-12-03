@@ -50,10 +50,16 @@ fn stream(content: &[Value]) -> Vec<SseEvent> {
                     json!({"type":"signature_delta","signature":block["signature"]}),
                 ],
             ),
-            "text" => (
-                visible(""),
-                vec![json!({"type":"text_delta","text":block["text"]})],
-            ),
+            "text" => {
+                let mut start = visible("");
+                if let Some(citations) = block.get("citations") {
+                    start["citations"] = citations.clone();
+                }
+                (
+                    start,
+                    vec![json!({"type":"text_delta","text":block["text"]})],
+                )
+            }
             "tool_use" => {
                 let mut start =
                     json!({"type":"tool_use","id":block["id"],"name":block["name"],"input":{}});
@@ -141,6 +147,89 @@ fn anthropic_direct_caller_metadata_keeps_normal_tool_replay() {
             assert!(with_caller(caller).is_err());
         }
     }
+}
+
+#[test]
+fn anthropic_text_start_empty_citations_do_not_change_replay() {
+    let plain = ProviderConfig {
+        anthropic_thinking: None,
+        reasoning_effort: None,
+        ..config()
+    };
+    let output = vec![
+        thinking("private reasoning", "OPAQUE_SIGNATURE"),
+        json!({"type":"redacted_thinking","data":"OPAQUE_REDACTED"}),
+        visible("before tool"),
+        tool(),
+    ];
+    for config in [config(), plain] {
+        let tools = tools();
+        let body = build_request(&config, &history(), &tools).unwrap();
+        let next_request = |reply: Value| {
+            let mut messages = history();
+            messages.extend([
+                reply,
+                json!({"role":"tool","tool_call_id":"call_1","content":"result"}),
+            ]);
+            build_request(&config, &messages, &tools).unwrap()
+        };
+        let baseline = collect(&config, &body, output.clone());
+        let expected = next_request(baseline.message.clone());
+        let with_citations = |citations: Value| {
+            let mut blocks = output.clone();
+            blocks[2]["citations"] = citations;
+            let mut collector = Collector::for_request(&config, &body)?;
+            consume_events(&mut collector, stream(&blocks), None)?;
+            collector.complete()
+        };
+
+        // Empty text-start shapes in the official SDK fixture and the public Anthropic cassette.
+        for placeholder in [Value::Null, json!([])] {
+            let reply = with_citations(placeholder).unwrap();
+            assert_eq!(reply.message, baseline.message);
+            assert_eq!(reply.metadata, baseline.metadata);
+            if config.anthropic_thinking.is_some() {
+                assert_eq!(reply.message[FIELD]["content"], json!(output));
+                validate_source(&reply.message, &config, &body).unwrap();
+            }
+            let next = next_request(reply.message);
+            assert_eq!(next, expected);
+            assert_eq!(next["messages"][2]["content"][0]["tool_use_id"], "call_1");
+            validate_body(&config, &next).unwrap();
+        }
+        for malformed in [
+            json!([{"type":"char_location"}]),
+            json!([null]),
+            json!({}),
+            json!(false),
+        ] {
+            let error = with_citations(malformed).err().unwrap();
+            let code = if config.anthropic_thinking.is_some() {
+                "continuation_unknown_field"
+            } else {
+                "unknown_content_block_field"
+            };
+            assert_eq!(error.code(), code);
+        }
+    }
+}
+
+#[test]
+fn anthropic_text_start_does_not_enable_citation_deltas() {
+    let config = config();
+    let body = build_request(&config, &history(), &tools()).unwrap();
+    let mut text = visible("cited");
+    text["citations"] = json!([]);
+    let mut frames = stream(&[text]);
+    frames.insert(
+        3,
+        event(json!({"type":"content_block_delta","index":0,"delta":{
+            "type":"citations_delta","citation":{"type":"char_location","cited_text":"source"}
+        }})),
+    );
+    let mut collector = Collector::for_request(&config, &body).unwrap();
+    let error = consume_events(&mut collector, frames, None).unwrap_err();
+    assert_eq!(error.code(), "delta_type");
 }
 
 #[test]

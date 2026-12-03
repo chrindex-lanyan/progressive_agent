@@ -1377,6 +1377,39 @@ class AutomationReloadTests(unittest.TestCase):
         self.assertNotIn('automations', report)
 
 
+class AutomationFrameTests(unittest.TestCase):
+    def test_only_the_measured_periodic_frame_is_reported_and_viewport_is_always_restored(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                ui, fixture, report = Mock(), SimpleNamespace(count=1, rejected=0, errors=0), {}
+                size = [438, 611]
+                ui.js.return_value = 'periodic-id'
+                def check(label, expression):
+                    if label == 'resume coalesces missed periods':
+                        fixture.count = 2
+                    if label == 'automation panel narrow layout':
+                        self.assertIn(json.dumps('#automations-list [data-automation-id="periodic-id"]'), expression)
+                        return size
+                    return 'one-shot-id'
+                ui.check.side_effect = check
+                ui.snapshot.side_effect = [None, RuntimeError('bad PNG') if fail else None]
+                with patch.object(webui, 'reload_selected_session'):
+                    def exercise():
+                        webui.exercise_automations(ui, '', '', None, None, None, None, fixture, None, report)
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, 'bad PNG'):
+                            exercise()
+                        self.assertNotIn('automations', report)
+                    else:
+                        exercise()
+                        self.assertEqual(report['automations']['narrow_size'], size)
+                self.assertEqual(ui.mock_calls[-6:], [
+                    call.snapshot(None, 'automations-desktop', 1440, 1000, follow_bottom=False),
+                    call.set_narrow_viewport(438), call.check('automation panel narrow layout', ANY),
+                    call.snapshot(None, 'automations-narrow', 438, 900, verify=False, preserve_scroll=True, expected_size=size),
+                    call.set_page_zoom(1), call.driver.set_window_rect(width=1440, height=1000)])
+
+
 class DeepVerdictTests(unittest.TestCase):
     def _exercise(self, deep: dict | str, *, requested: bool = True, late_failure: bool = False) -> dict:
         report = {'passed': False, 'stage': 'preflight'}

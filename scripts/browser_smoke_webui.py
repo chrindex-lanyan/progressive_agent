@@ -1478,12 +1478,22 @@ def exercise_automations(ui, endpoint, token, workspace, downloads, core, temp, 
     ui.click(card2 + ' button:nth-child(3)')
     ui.check('periodic has exactly one catch-up receipt', "[...document.querySelectorAll('#automation-results p')].filter(n=>n.textContent.includes('运行已完成')).length===1")
     ui.snapshot(output, 'automations-desktop', 1440, 1000, follow_bottom=False)
-    ui.snapshot(output, 'automations-narrow', 438, 1000, follow_bottom=False)
-    ui.check('automation panel narrow layout', "document.documentElement.scrollWidth<=window.innerWidth && !document.querySelector('#automations-list img')")
+    with narrow_viewport(ui, 438):
+        narrow_size = capture_viewport_target(
+            ui, output, 'automations-narrow', 'automation panel narrow layout', card2, '#automations-panel', """(() => {
+              const list=section.querySelector('#automations-list'), title=target.querySelector(':scope > strong');
+              const [state,interval]=target.querySelectorAll(':scope > p.hint');
+              const result=target.querySelector(':scope > .actions > button:nth-child(3)');
+              return section.dataset.tabActive==='true' && list?.children.length===1 && list.firstElementChild===target
+                && title?.textContent==='periodic edited' && state?.textContent.startsWith('已暂停/结束 · ')
+                && interval?.textContent==='每 60 秒' && result?.textContent==='查看结果' && result.matches(':enabled')
+                && [title,state,interval,result].every(n=>n.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && visibleInPane(n))
+                && target.scrollWidth<=target.clientWidth+1 && document.documentElement.scrollWidth<=innerWidth && !list.querySelector('img');
+            })()""", pane_selector='#inspector')
     base.require(fixture.count == 2 and fixture.rejected == 0 and fixture.errors == 0,
                  'automation provider count or fixture errors differ')
     report['automations'] = {'session_id': sid, 'once_id': first, 'once_run_id': once_run,
-                             'periodic_id': periodic, 'model_requests': fixture.count,
+                             'periodic_id': periodic, 'model_requests': fixture.count, 'narrow_size': narrow_size,
                              'crud': True, 'page_reload': True, 'missed_periods_coalesced': True}
 
 
@@ -3081,7 +3091,8 @@ def main():
             if skills_fixture_enabled() and '--config' in argv:
                 # Only the owned Core sees the temporary HOME containing user skills.
                 env = {**env, 'HOME': str(Path(cwd) / 'home')}
-            if '--marionette' in argv and (default_journey or active_modes in ({QUESTIONS_ENV}, {'PA_SMOKE_IMAGES'}, {'PA_SMOKE_IMAGE_UPLOADS'})
+            if '--marionette' in argv and (default_journey or active_modes in (
+                    {QUESTIONS_ENV}, {'PA_SMOKE_IMAGES'}, {'PA_SMOKE_IMAGE_UPLOADS'}, {'PA_SMOKE_AUTOMATIONS'})
                     or active_modes & {ACTIVITY_STATUS_MODE, FORM_ALIGNMENT_MODE, SEARCH_ALLOW_MODE, SKILLS_ENV,
                                        'PA_SMOKE_WORKSPACE_LIFECYCLE', 'PA_SMOKE_WORKSPACE_HISTORY', 'PA_SMOKE_PROGRESS'}):
                 # Viewport calibration uses only this smoke's isolated Firefox.

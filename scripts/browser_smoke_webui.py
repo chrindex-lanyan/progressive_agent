@@ -75,10 +75,10 @@ from browser_smoke_provider_continuation import (
 from browser_smoke_search_allow import exercise_search_allow
 from browser_smoke_skill_selection import (SKILLS_EXTRA_BODY, SKILLS_PROJECT_BODY_V1, SKILLS_USER_BODY,
                                           exercise_skills, skills_manifest)
-from browser_smoke_session_controls import (APPROVAL_DOCK_MODE, AUTO_TITLE_MODE, CHROME_PRUNE_MODE, GOAL_MODE, THINKING_MODE,
-                                            exercise_approval_dock, exercise_automatic_title, exercise_chrome_prune,
-                                            exercise_goal, exercise_personal_plan, exercise_thinking,
-                                            assert_model_calls, login_and_create, mock_replies, wait_idle)
+from browser_smoke_session_controls import (ACTIVITY_STATUS_MODE, APPROVAL_DOCK_MODE, AUTO_TITLE_MODE, CHROME_PRUNE_MODE,
+                                            GOAL_MODE, THINKING_MODE, exercise_activity_status, exercise_approval_dock,
+                                            exercise_automatic_title, exercise_chrome_prune, exercise_goal,
+                                            exercise_personal_plan, exercise_thinking)
 from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
 from browser_smoke_session_model import exercise_session_model
 from browser_smoke_settings_layout import FORM_ALIGNMENT_MODE, exercise_form_alignment
@@ -175,7 +175,6 @@ def full_wiring_ssh_optional_capabilities(env=None):
 SKILLS_ENV = 'PA_SMOKE_SKILLS'
 JOBS_ENV = 'PA_SMOKE_JOBS'
 QUESTIONS_ENV = 'PA_SMOKE_QUESTIONS'
-ACTIVITY_STATUS_MODE = 'PA_SMOKE_ACTIVITY_STATUS'
 SEARCH_ALLOW_MODE = 'PA_SMOKE_SEARCH_ALLOW'
 
 def install_skills_fixture(temp):
@@ -799,57 +798,6 @@ def exercise_ssh_grants(ui, endpoint, token, workspace, downloads, core, temp, f
                             'screenshots': ['ssh-grant-narrow.png', 'ssh-revoke-narrow.png']}
 
 
-def check_activity_status(ui, state, text, *, in_tools=False, reduced_motion=False):
-    expected = json.dumps({'state': state, 'text': text, 'inTools': in_tools, 'reduced': reduced_motion})
-    ui.check(f'activity {state}: main status and tools visibility', """((expected) => {
-      const header=document.querySelector('#chat-meta'),status=document.querySelector('#activity-state');
-      const inspector=document.querySelector('#inspector'),panel=document.querySelector('#activity-details');
-      const shown=e=>!!e?.getClientRects().length;
-      return shown(header) && (expected.state==='idle'||header.textContent.includes(expected.text))
-        && status?.dataset.state===expected.state && status.textContent===expected.text && inspector.contains(panel)
-        && (shown(status)===expected.inTools) && (!expected.inTools || panel.dataset.tabActive==='true')
-        && matchMedia('(prefers-reduced-motion: reduce)').matches===expected.reduced
-        && getComputedStyle(header).animationName==='none';
-    })(""" + expected + ')')
-
-
-def exercise_activity_status(ui, endpoint, token, fixture, report):
-    release = threading.Event()
-    prompt = 'Activity status browser fixture'
-    mock_replies(fixture, [((prompt,), None)], release)
-    login_and_create(ui, endpoint, token, observe, 'Activity status')
-    motion_pref = 'ui.prefersReducedMotion'
-    ui.driver.set_pref(motion_pref, 0)
-    check_activity_status(ui, 'idle', '空闲')
-    ui.panel('#activity-details')
-    check_activity_status(ui, 'idle', '空闲', in_tools=True)
-    ui.close_inspector()
-
-    try:
-        ui.type('#composer-input', prompt)
-        ui.click('#send-btn')
-        base.wait_for('active run reached the held loopback reply', lambda: fixture.count == 1)
-        check_activity_status(ui, 'running', '运行中')
-        ui.panel('#activity-details')
-        check_activity_status(ui, 'running', '运行中', in_tools=True)
-        ui.close_inspector()
-        ui.driver.set_pref(motion_pref, 1)
-        check_activity_status(ui, 'running', '运行中', reduced_motion=True)
-    finally:
-        release.set()
-    ui.driver.set_pref(motion_pref, 0)
-    wait_idle(ui, 1)
-
-    ui.panel('#activity-details')
-    ui.click('#stop-immediate-btn')
-    check_activity_status(ui, 'stopped', '已停止', in_tools=True)
-    ui.close_inspector()
-    check_activity_status(ui, 'stopped', '已停止')
-    assert_model_calls(fixture, 1)
-    report['activity_status'] = {'source': 'real Core/UI with loopback model', 'loopback_requests': 1,
-                                 'reduced_motion': 'Firefox preference, while the same run was active'}
-
-
 def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture, output, report):
     base.reject_retired_kb_delete_modes()
     ui = Browser(driver, report)
@@ -910,7 +858,7 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
         elif questions_fixture_enabled():
             exercise_questions(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report)
         elif os.environ.get(ACTIVITY_STATUS_MODE) == '1':
-            exercise_activity_status(ui, endpoint, token, fixture, report)
+            exercise_activity_status(ui, endpoint, token, fixture, report, observe)
         elif os.environ.get(CHROME_PRUNE_MODE) == '1':
             exercise_chrome_prune(ui, endpoint, token, Path(workspace), downloads, fixture, report, observe)
         elif os.environ.get(APPROVAL_DOCK_MODE) == '1':

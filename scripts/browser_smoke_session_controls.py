@@ -846,3 +846,57 @@ def exercise_deep_session_refresh(ui, refresh_url, session_id, observe):
     after = ui.check('refresh preserves control/read-only state',
                      f'(actual => actual==={json.dumps(before)} && actual)({controls})')
     return {'session_id': session_id, 'readonly_before': before, 'readonly_after': after}
+
+
+ACTIVITY_STATUS_MODE = 'PA_SMOKE_ACTIVITY_STATUS'
+
+
+def check_activity_status(ui, state, text, *, in_tools=False, reduced_motion=False):
+    expected = json.dumps({'state': state, 'text': text, 'inTools': in_tools, 'reduced': reduced_motion})
+    ui.check(f'activity {state}: main status and tools visibility', """((expected) => {
+      const header=document.querySelector('#chat-meta'),status=document.querySelector('#activity-state');
+      const inspector=document.querySelector('#inspector'),panel=document.querySelector('#activity-details');
+      const shown=e=>!!e?.getClientRects().length;
+      return shown(header) && (expected.state==='idle'||header.textContent.includes(expected.text))
+        && status?.dataset.state===expected.state && status.textContent===expected.text && inspector.contains(panel)
+        && (shown(status)===expected.inTools) && (!expected.inTools || panel.dataset.tabActive==='true')
+        && matchMedia('(prefers-reduced-motion: reduce)').matches===expected.reduced
+        && getComputedStyle(header).animationName==='none';
+    })(""" + expected + ')')
+
+
+def exercise_activity_status(ui, endpoint, token, fixture, report, observe):
+    release = threading.Event()
+    prompt = 'Activity status browser fixture'
+    mock_replies(fixture, [((prompt,), None)], release)
+    login_and_create(ui, endpoint, token, observe, 'Activity status')
+    motion_pref = 'ui.prefersReducedMotion'
+    ui.driver.set_pref(motion_pref, 0)
+    check_activity_status(ui, 'idle', '空闲')
+    ui.panel('#activity-details')
+    check_activity_status(ui, 'idle', '空闲', in_tools=True)
+    ui.close_inspector()
+
+    try:
+        ui.type('#composer-input', prompt)
+        ui.click('#send-btn')
+        base.wait_for('active run reached the held loopback reply', lambda: fixture.count == 1)
+        check_activity_status(ui, 'running', '运行中')
+        ui.panel('#activity-details')
+        check_activity_status(ui, 'running', '运行中', in_tools=True)
+        ui.close_inspector()
+        ui.driver.set_pref(motion_pref, 1)
+        check_activity_status(ui, 'running', '运行中', reduced_motion=True)
+    finally:
+        release.set()
+    ui.driver.set_pref(motion_pref, 0)
+    wait_idle(ui, 1)
+
+    ui.panel('#activity-details')
+    ui.click('#stop-immediate-btn')
+    check_activity_status(ui, 'stopped', '已停止', in_tools=True)
+    ui.close_inspector()
+    check_activity_status(ui, 'stopped', '已停止')
+    assert_model_calls(fixture, 1)
+    report['activity_status'] = {'source': 'real Core/UI with loopback model', 'loopback_requests': 1,
+                                 'reduced_motion': 'Firefox preference, while the same run was active'}

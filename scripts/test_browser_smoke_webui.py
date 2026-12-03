@@ -616,6 +616,8 @@ class BrowserQuestionsFixtureTests(unittest.TestCase):
 
 
 class DirectSettingsEntryTests(unittest.TestCase):
+    menu_check = 'narrow app menu does not cover the composer'
+
     def test_routes_layout_and_catalog_from_one_observed_snapshot(self):
         provider = ['provider.settings.' + op for op in ('get', 'save', 'reset')]
         harness = ['harness.settings.' + op for op in ('get', 'save', 'reset')]
@@ -638,6 +640,8 @@ class DirectSettingsEntryTests(unittest.TestCase):
             with self.subTest(advertised=advertised):
                 ui, report, output, fixture, count = Mock(), {}, Path('.'), Mock(), Mock()
                 ui.report = report
+                ui.set_narrow_viewport.return_value = True
+                ui.check.side_effect = lambda label, _: [420, 607] if label == self.menu_check else True
                 switches = 2 * len(visits) if len(expected) > 1 else 0
                 route_calls = iter([advertised] + [True] * switches)
                 dimensions = [[420, 590 + i] for i in range(1 + len(visits))] if visits else []
@@ -656,6 +660,15 @@ class DirectSettingsEntryTests(unittest.TestCase):
                                  [None] * len(dimensions) + dimensions)
                 self.assertEqual([f['viewport'] for f in report.get('settings_layout_frames', {}).values()], dimensions)
                 self.assertEqual(ui.open_workspace_settings.call_count, 2 if visits else 0)
+                self.assertEqual(report['settings_menu_viewport'], [420, 607])
+                ui.set_narrow_viewport.assert_called_once_with(420)
+                ui.set_page_zoom.assert_called_once_with(1)
+                # No second uncalibrated resize between closing settings and checking the menu.
+                self.assertEqual(ui.driver.set_window_rect.call_args_list,
+                                 [call(width=1440, height=1000)] * (2 if visits else 1))
+                gate, = [i for i, c in enumerate(ui.mock_calls) if c[0] == 'check' and c.args[0] == self.menu_check]
+                self.assertEqual(ui.mock_calls[gate-1], call.click('#settings-close') if visits else call.set_narrow_viewport(420))
+                self.assertEqual(ui.mock_calls[gate+1], call.set_page_zoom(1))
                 labels = [c.args[0] for c in ui.check.call_args_list]
                 self.assertEqual(sum(label.startswith('single settings panel') for label in labels),
                                  2 if len(tabs) == 1 else 0)
@@ -668,6 +681,29 @@ class DirectSettingsEntryTests(unittest.TestCase):
                     self.assertEqual(report['provider_settings'], 'capabilities not advertised; skipped')
                     self.assertIn('shared settings entry available without Provider catalog' if tabs else
                                   'settings entry hidden without any settings capability', labels)
+
+    def test_failed_menu_measurement_restores_desktop_without_a_receipt_or_catalog(self):
+        for caps in ([], ['provider.settings.' + op for op in ('get', 'save', 'reset')]):
+            with self.subTest(caps=caps):
+                ui, report = Mock(), {}
+                ui.report = report
+                ui.set_narrow_viewport.return_value = True
+                ui.js.side_effect = lambda script: [420, 611] if 'matchMedia' in script else caps
+
+                def check(label, _):
+                    if label == self.menu_check:
+                        raise catalog_settings.base.Failure('menu measurement failed')
+                    return 'provider'
+
+                ui.check.side_effect = check
+                with (patch.object(catalog_settings.time, 'sleep'), patch.object(catalog_settings, 'exercise_catalog_settings') as catalog,
+                      self.assertRaisesRegex(catalog_settings.base.Failure, 'menu measurement failed')):
+                    catalog_settings.exercise_settings_entry(ui, None, None, report, None)
+                self.assertNotIn('settings_menu_viewport', report)
+                self.assertNotIn('provider_settings', report)
+                ui.set_page_zoom.assert_called_once_with(1)
+                self.assertEqual(ui.driver.set_window_rect.call_args, call(width=1440, height=1000))
+                catalog.assert_not_called()
 
     def test_missing_or_malformed_snapshot_is_not_an_empty_announcement(self):
         for malformed in (None, 'plugin.status', ['plugin.status', None]):

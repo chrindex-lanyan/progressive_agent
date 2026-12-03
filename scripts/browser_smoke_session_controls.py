@@ -798,14 +798,31 @@ def exercise_personal_plan(ui, output, caps_now):
     else:
         ui.check('old Core does not request the unavailable personal plan', "document.querySelector('#task-plan-bar').hidden&&document.querySelector('#task-plan-status').textContent.includes('未提供')&&!window.smokeObservations.rpc.some(x=>x.method==='session.plan.get')")
     ui.snapshot(output, 'desktop-session-personal-plan', 1440, 1000, verify=False)
-    ui.driver.set_window_rect(width=438, height=900)
-    ui.check('narrow personal task page has no horizontal overflow', """(() => {
-          const panel=document.querySelector('#task-panel'),inspector=document.querySelector('#inspector');
-          return innerWidth<=500 && panel.getClientRects().length && panel.scrollWidth<=panel.clientWidth+1
-            && inspector.scrollWidth<=inspector.clientWidth+1 && document.documentElement.scrollWidth<=innerWidth+1;
-        })()""")
-    ui.snapshot(output, 'narrow-session-personal-plan', 438, 900, verify=False)
-    ui.driver.set_window_rect(width=1440, height=1000)
+    # The viewport module imports reload_selected_session from this module.
+    from browser_smoke_viewport import capture_viewport_target, narrow_viewport
+
+    with narrow_viewport(ui, 438):
+        if 'session.plan.get' in caps_now:
+            target = '#task-plan-metadata[open] #task-plan-interval'
+            condition = """(() => {
+                const session=document.querySelector('#session-list .is-selected')?.dataset.sessionId;
+                const plan=window.smokeObservations.rpc.findLast(x=>x.method==='session.plan.get'
+                  && x.params.session_id===session && x.http===200 && !x.error && x.result)?.result;
+                if (!session || plan?.session_id!==session) return false;
+                const interval=plan.reminder_interval_sec;
+                const expected=!Object.hasOwn(plan,'reminder_interval_sec') ? '不可得（旧 Core）'
+                  : interval==null || interval==='' ? '未记录' : interval+' 秒';
+                return target.textContent==='提醒周期：'+expected;
+            })()"""
+        else:
+            target = '#task-plan-status'
+            condition = """target.textContent.includes('未提供')
+                && !window.smokeObservations.rpc.some(x=>x.method==='session.plan.get')"""
+        capture_viewport_target(ui, output, 'narrow-session-personal-plan',
+                                '438px drawer shows the read-only personal plan without overflow',
+                                target, '#task-panel[open]',
+                                "!section.querySelector('input,button,textarea,select') && " + condition,
+                                pane_selector='#inspector')
 
 
 def reload_session_document(ui):

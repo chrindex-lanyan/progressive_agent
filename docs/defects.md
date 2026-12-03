@@ -170,7 +170,7 @@
 <a id="def-ui-07-kb-team-local-time"></a>
 
 - **`DEF-UI-07`（P3，KB 与 Team 时间）**：[条目证据卡](../plugins/webui/static/views/kb.mjs#L2821-L2825)、[提案证据差异](../plugins/webui/static/views/kb.mjs#L1028-L1033)和[团队消息注入回执](../plugins/webui/static/views/team.mjs#L362-L368)复用[既有本地时间格式](../plugins/webui/static/time.mjs#L6-L15)。只改有效时间的显示，保留缺值和旧值回退、原始证据编辑值及未注入状态。
-  - [证据卡和编辑器](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L2789-L2816)、[提案差异](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L2881-L2908)和[消息回执](../plugins/webui/tests/frontend/team-message-wake.test.mjs#L122-L137)的非 UTC 回归覆盖显示、编辑原值和未注入不显示。修订时间原已本地化，不改待 `S-2` 取舍的合并视图。
+  - [证据卡和编辑器](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L2789-L2816)、[提案差异](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L2881-L2908)和[消息回执](../plugins/webui/tests/frontend/team-message-wake.test.mjs#L93-L108)的非 UTC 回归覆盖显示、编辑原值和未注入不显示。修订时间原已本地化，不改待 `S-2` 取舍的合并视图。
 
 ### Wave 2：Core 会话与 Workbench
 

@@ -288,7 +288,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 隔离 Firefox 实测：取消保存后，草稿保留，未发写请求，磁盘上没有覆盖配置。确认保存后，修订从 0 到 1，磁盘超时为 **30001 ms**，Core 回执的运行中超时仍是 **300 ms**，仅工具设置待重启。取消恢复后，磁盘仍是修订 1，提示仍在；确认恢复才移除覆盖配置，页面与回执回到启动值 300 ms，修订归零，提示消失。
 
-使用同一对二进制运行完整烟测并启用深测，可选分支从工具设置走到最后的审批倒计时（30 秒降至 28 秒），不再记录 `deep.status=blocked`。**整轮仍未通过**：随后在 Team 消息发送者选择器超时，退出 1；此处未定位其原因。默认流程未改，复用上次 532 项、99 张图的绿色报告。
+使用同一对二进制运行完整烟测并启用深测，可选分支从工具设置走到最后的审批倒计时（30 秒降至 28 秒），不再记录 `deep.status=blocked`。**整轮仍未通过**：随后在 Team 消息发送者选择器超时，退出 1，原因见[停止会话的只读面板核查](#browser-smoke-stopped-team-readonly)。默认流程未改，复用上次 532 项、99 张图的绿色报告。
+
+<a id="browser-smoke-stopped-team-readonly"></a>
+
+**停止会话的 Team 面板只读；超时不是等待成员选项。** 上次整轮已经走到[停止后的发送步骤](../scripts/browser_smoke_webui.py#L4109-L4125)，等待页面没有的发送者下拉框。[现行面板](../plugins/webui/static/index.html#L109-L112)只有消息列表。使用同一对二进制单独核查：在隔离 Firefox 中创建临时团队并停止负责人会话，即使已公告消息唤醒能力，展开和刷新后也没有发送者、收件人、正文或发送按钮。该窗口内浏览器的 Team 调用只有 `team.get`、`team.message.list`；消息、输入、运行、模型尝试及探测均为零。
+
+[前端回归](../plugins/webui/tests/frontend/team-message-wake.test.mjs#L76-L91)现在用普通消息验证首次加载与刷新都只读，不再模拟已移除的发送表单。[烟测回执](../scripts/browser_smoke_webui.py#L4252-L4287)保留 `ui_retry_scope` 字段，明确页面发送重试不适用；不把 Core 重复操作的幂等性算作页面重试。已对照既有默认报告及深测、无能力两种报告结构，未重跑整轮。**确认的是停点原因和报告范围，不是停止后的投递、恢复或窄屏已通过**；旧深测的发送步骤仍待改。
 
 <a id="browser-smoke-harness-save-revision"></a>
 
@@ -809,7 +815,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 <a id="browser-smoke-team-messages-read"></a>
 
 **Team 消息只读刷新烟测（已修复）**：[默认步骤](../scripts/browser_smoke_team_overview.py#L90-L109)原生展开[消息列表](../plugins/webui/static/index.html#L109-L112)并刷新，要求当前会话新发 `team.message.list`、`limit=100` 和直接数组回执；核对真实空态或逐条可见正文，不出现旧发送表单，不发浏览器发送或成员调用。Core [拒绝无收件人发送](../src/storage/team.rs#L1883-L1933)，合法的成员投递可能[启动成员](../src/runtime/team_coordinator.rs#L163-L188)，所以不在活跃的默认会话加夹具写入或改停止状态。
-- 聚焦回环 Firefox 通过 10 项、16 个受控判定。消息为空时一次显式刷新返回 `[]`，显示「暂无团队消息」。另确认同一临时会话已停止且不再恢复，隔离客户端仅发一条负责人→已有成员消息；落库 ID、显式发送者、收件人及正文与回执一致。消息通知只引起一次只读刷新；再原生刷新，显示 `worker-directed` 路由、正文与「已收（不代表已处理）」，无注入或消费凭据。负责人输入不变，无成员运行、模型请求或页面错误。既有[Core 投递回归](../tests/team_vertical.rs#L1006-L1069)和[前端消息路由回归](../plugins/webui/tests/frontend/team-message-wake.test.mjs#L105-L137)通过。
+- 聚焦回环 Firefox 通过 10 项、16 个受控判定。消息为空时一次显式刷新返回 `[]`，显示「暂无团队消息」。另确认同一临时会话已停止且不再恢复，隔离客户端仅发一条负责人→已有成员消息；落库 ID、显式发送者、收件人及正文与回执一致。消息通知只引起一次只读刷新；再原生刷新，显示 `worker-directed` 路由、正文与「已收（不代表已处理）」，无注入或消费凭据。负责人输入不变，无成员运行、模型请求或页面错误。既有[Core 投递回归](../tests/team_vertical.rs#L1006-L1069)和[前端消息路由回归](../plugins/webui/tests/frontend/team-message-wake.test.mjs#L59-L108)通过。
 - 当时原样默认回环 Firefox 通过 247 项，越过消息刷新后在旧基础任务表单等待 `#settings-team-task-subject` 超时，见[基础任务只读烟测](#browser-smoke-team-basic-queue)。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
 
 <a id="browser-smoke-team-basic-queue"></a>

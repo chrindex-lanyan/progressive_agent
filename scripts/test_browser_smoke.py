@@ -405,7 +405,6 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         for needle in [
             "message_wake_capable = 'team.message.wake' in caps_now",
             "&& document.documentElement.scrollWidth<=window.innerWidth+1);\n            })()",
-            "settings-team-message-recipient",
             "operation_id is not the message id",
             "first idle message wake is exactly one new provider POST",
             "first idle message wake did not add exactly one run",
@@ -426,7 +425,7 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "ui.click('#settings-close')",
             "ui.panel('#session-team-panel')",
             "transcript_queue_surfaces",
-            "ui_retry_scope",
+            "'ui_retry_scope': 'not applicable: the Team message panel is read-only'",
             "no fake Node message",
             "Absolute provider POST ordinals",
             "'autonomous_member_producer': False",

@@ -4207,12 +4207,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 base.require(fixture.message_wake_stop_body_verified,
                              'stopped message wake resume evidence differs')
             check_surfaces('resumed stopped message wake', base.MESSAGE_WAKE_STOP_TEXT)
-            # Raw RPC resend proves committed idempotency. UI transport failure
-            # and messageOperation retry are covered by the Node
-            # team-message-wake.test.mjs; this browser run does not fabricate a
-            # network failure, and does not call notify/DB directly.
-            # Same operation_id is a real second RPC send. It must return the
-            # original message/input and must not add a provider request.
+            # Reusing the operation ID tests Core idempotency, not UI send retries:
+            # the Team message panel is read-only.
             resend = ui.driver.execute_async_script(
                 "const done=arguments[arguments.length-1];"
                 "fetch('/rpc',{method:'POST',credentials:'same-origin',"
@@ -4253,55 +4249,38 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
             ui.driver.set_window_rect(width=1440, height=1000)
             base.wait_for('message wake final desktop layout', lambda: ui.js(
                 "return window.innerWidth>1000;"))
-            report['message_wake'] = {
-                'capability': 'team.message.wake',
-                'session_id': wake_session_id,
-                'sender_member_id': wake_member_id,
-                'leader_member_id': wake_leader_id,
-                'operation_id': wake_operation,
-                'message_id': wake_message_id,
-                'second_operation_id': second_operation,
-                'second_message_id': second_message_id,
-                'idle_wake_new_runs': 1,
-                'idle_wake_provider_posts': 1,
-                'malicious_stage_provider_posts': 2,
+            wake_details = {
                 'stopped_send_provider_posts': 0,
                 'resume_provider_posts': 1,
                 'direct_user_unlock_provider_posts': 1,
                 'operation_resend_idempotent': True,
-                'team_only_registry_read_only': True,
-                'malicious_write_effect': 'none',
-                'source_and_original_rendered': True,
                 'xss_literal': True,
                 'narrow_438': True,
                 'narrow_main_438': True,
-                'transcript_queue_surfaces': True,
-                'ui_retry_scope': 'node; browser does not fabricate network failure',
-                'autonomous_member_producer': False,
-                'real_provider_calls': 0,
             }
         else:
-            report['message_wake'] = {
-                'capability': 'team.message.wake',
-                'session_id': wake_session_id,
-                'sender_member_id': wake_member_id,
-                'leader_member_id': wake_leader_id,
-                'operation_id': wake_operation,
-                'message_id': wake_message_id,
-                'second_operation_id': second_operation,
-                'second_message_id': second_message_id,
-                'idle_wake_new_runs': 1,
-                'idle_wake_provider_posts': 1,
-                'malicious_stage_provider_posts': 2,
-                'team_only_registry_read_only': True,
-                'malicious_write_effect': 'none',
-                'source_and_original_rendered': True,
-                'transcript_queue_surfaces': True,
-                'ui_retry_scope': 'node; browser does not fabricate network failure',
-                'autonomous_member_producer': False,
-                'deep': False,
-                'real_provider_calls': 0,
-            }
+            wake_details = {'deep': False}
+        report['message_wake'] = {
+            'capability': 'team.message.wake',
+            'session_id': wake_session_id,
+            'sender_member_id': wake_member_id,
+            'leader_member_id': wake_leader_id,
+            'operation_id': wake_operation,
+            'message_id': wake_message_id,
+            'second_operation_id': second_operation,
+            'second_message_id': second_message_id,
+            'idle_wake_new_runs': 1,
+            'idle_wake_provider_posts': 1,
+            'malicious_stage_provider_posts': 2,
+            'team_only_registry_read_only': True,
+            'malicious_write_effect': 'none',
+            'source_and_original_rendered': True,
+            'transcript_queue_surfaces': True,
+            'ui_retry_scope': 'not applicable: the Team message panel is read-only',
+            'autonomous_member_producer': False,
+            'real_provider_calls': 0,
+            **wake_details,
+        }
         expected_requests = 16 if os.environ.get('PA_SMOKE_DEEP') == '1' else 14
     else:
         report['message_wake'] = {'capability': 'team.message.wake', 'available': False,

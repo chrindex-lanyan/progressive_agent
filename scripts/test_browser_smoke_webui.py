@@ -916,6 +916,69 @@ class BrowserCurrentHistoryTests(unittest.TestCase):
                                                              role='user', event_id=event_id, text=text)
 
 
+class BrowserHistoryLinkCancelTests(unittest.TestCase):
+    prompt = '当前系统提示尚未保存。切换会话并放弃这份提示草稿？'
+    lookup = ['session.get', 'other', 200, 'other', False]
+
+    def browser(self, calls):
+        ui = Mock(report={'checks': []})
+        ui.take_alert.return_value = self.prompt
+        ui.js.side_effect = [None, calls]
+        return ui
+
+    def test_dismisses_native_prompt_and_checks_the_same_draft_before_and_after(self):
+        ui = self.browser([self.lookup])
+        result = session_history.exercise_history_link_cancel(ui, 'current', '#session=other')
+        ui.panel.assert_called_once_with('#model-panel')
+        ui.type.assert_called_once_with('#prompt-override', 'synthetic unsaved prompt')
+        ui.take_alert.assert_called_once_with(accept=False)
+        draft_before, draft_after = [c.args[1] for c in ui.check.call_args_list]
+        self.assertEqual(draft_before, draft_after)
+        self.assertIn('#manage-session-id', draft_after)
+        self.assertIn('#prompt-dirty', draft_after)
+        schedule, read = [c.args for c in ui.js.call_args_list]
+        self.assertEqual(schedule[1], '#session=other')
+        self.assertIn('o.historyLinkCursor=o.rpc.length;location.hash=hash;', schedule[0])
+        self.assertNotIn('window.confirm', schedule[0])
+        self.assertEqual(read[1], 'other')
+        self.assertEqual(result, {'source_session_id': 'current', 'requested_session_id': 'other',
+                                  'native_prompt_dismissed': True, 'target_lookups': 1,
+                                  'target_state_reads': 0, 'prompt_writes': 0})
+
+    def test_requires_the_native_prompt_for_this_switch(self):
+        for case in ('missing', 'unrelated'):
+            with self.subTest(case=case):
+                ui = self.browser([self.lookup])
+                if case == 'missing':
+                    ui.take_alert.side_effect = RuntimeError('expected native alert did not appear')
+                else:
+                    ui.take_alert.return_value = 'unrelated confirmation'
+                error = RuntimeError if case == 'missing' else webui.base.Failure
+                with self.assertRaisesRegex(error, 'native (alert|prompt)'):
+                    session_history.exercise_history_link_cancel(ui, 'current', '#session=other')
+                self.assertEqual(ui.check.call_count, 1)
+                self.assertEqual(ui.js.call_count, 1)
+
+    def test_rejects_stale_wrong_or_mutating_link_receipts(self):
+        bad_observations = (None, [], [self.lookup] * 2,
+                            [['session.get', 'peer', 200, 'peer', False]],
+                            [['session.get', 'other', 200, 'peer', False]],
+                            [['session.get', 'other', 200, 'other', True]],
+                            [self.lookup, ['session.state', 'other', 200, 'other', False]],
+                            [self.lookup, ['session.prompt.set', 'current', 200, 'current', False]])
+        for calls in bad_observations:
+            with self.subTest(calls=calls), self.assertRaisesRegex(webui.base.Failure, 'look up the target'):
+                session_history.exercise_history_link_cancel(self.browser(calls), 'current', '#session=other')
+
+    def test_rejects_non_session_or_same_session_links_before_typing(self):
+        for link in ('#settings', '#session=', '#session=current'):
+            ui = self.browser([self.lookup])
+            with self.subTest(link=link), self.assertRaisesRegex(webui.base.Failure, 'distinct session link'):
+                session_history.exercise_history_link_cancel(ui, 'current', link)
+            ui.type.assert_not_called()
+            ui.take_alert.assert_not_called()
+
+
 class BrowserDeleteConfirmationTests(unittest.TestCase):
     active = {'session_id': 'current', 'lifecycle': 'active', 'revision': 3}
     deleted = {**active, 'lifecycle': 'deleted', 'revision': 4}

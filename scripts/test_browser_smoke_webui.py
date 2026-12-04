@@ -142,9 +142,9 @@ class BrowserSettingsCaptureTests(unittest.TestCase):
 
 class BrowserTaskLayoutTests(unittest.TestCase):
     def test_activity_actions_and_personal_plan_use_session_tool_tabs(self):
-        names = ('browser_smoke_webui.py', 'browser_smoke_session_controls.py')
+        names = ('browser_smoke_default_entry.py', 'browser_smoke_session_controls.py', 'browser_smoke_webui.py')
         sources = [(ROOT / 'scripts' / name).read_text(encoding='utf-8') for name in names]
-        entry_calls, control_calls = (
+        entry_calls, control_calls, driver_calls = (
             [(call.func.attr, call.args[0].value) for call in ast.walk(ast.parse(source))
              if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
              and call.args and isinstance(call.args[0], ast.Constant)]
@@ -152,7 +152,7 @@ class BrowserTaskLayoutTests(unittest.TestCase):
         )
         self.assertIn(('panel', '#activity-details'), entry_calls)
         self.assertIn(('panel', '#task-panel'), control_calls)
-        self.assertNotIn(('click', '#queue-heading'), entry_calls + control_calls)
+        self.assertNotIn(('click', '#queue-heading'), entry_calls + control_calls + driver_calls)
         for source in sources:
             self.assertNotIn('.run-dock details', source)
             self.assertNotIn('#settings-team-plan-reminder-save', source)

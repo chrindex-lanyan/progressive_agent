@@ -95,6 +95,10 @@
 
 [Core 派发](../src/core.rs#L3701-L3929)仍接受 13 个 Team 短名和个人计划短名 `plan.get`，它们未在[能力公告](../src/core.rs#L2538-L2555)中列出。既有盘点未发现仓内客户端调用这些短名，外部客户端使用情况未知。
 
+**当前配套构件的实测边界。** 在隔离的单工作区兼容模式，原生 WebUI 经[鉴权 HTTP 入口](../plugins/webui/src/transport.rs#L979-L996)和 `stdio` 桥接 Core：14 个短名均不在 `system.info` 能力表，但 `member.list`、`message.list`、`task.list`、`board.list`、`board.history` 和 `plan.get` 仍可在认证后调用。六组短名和规范名的 JSON 结果一致，`params: {}` 均返回 `-32602`；`plan.get`、`session.plan.get` 和 `tasknode.list` 读到同一份初始空计划。未登录调用 `plan.get` 返回 HTTP 401。
+
+停控临时会话只用规范名准备成员、消息、手动任务与黑板历史，模型请求与探测均为零。其余八个旧写短名、非空计划、多工作区入口、受管 Loopback 桥与混版均未实测。这只能证明该入口当前可受理六个只读短名，不能证明没有外部依赖或已经满足退役条件。
+
 - **未明确批准退役，或决定保留：** 保留兼容入口，不因仓内测试全绿而删除，也不据此放行后续 PR。
 - **明确批准退役后：** 仅移除这 14 个短名，同步纠正规范文档中的旧拼写（如 `member.invoke` → `team.member.invoke`）。逐一验收短名返回 JSON-RPC `-32601`，规范 `team.*` 行为不变，`session.plan.get` 和 `tasknode.list` 仍能读取同一计划；再执行下表的全仓检查。
 

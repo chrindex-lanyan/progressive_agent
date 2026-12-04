@@ -9,8 +9,7 @@
 
 源码级依赖扫描确认了三条硬因果链，顺序不可颠倒：
 
-1. **先 `S-3`（Team → Subagent）**：`src/storage/team.rs` 与 `team_tools.rs` 直接反向依赖 `kb_change_proposals`、`event_index`、`business_audits`；`workspaces*.rs`/`host.rs` 遍布 Team 启动钩子。若先做 `S-1`，离线迁移器会白白迁移 17 张即将删除的 Team 表；若先做 `S-2`，必须先解开 Team 对 KB 提案表的引用。
-   - **关键防误删预警**：主会话的 **Plan / Tasknode**（`session_plans`、`plan_items`、`tasknode_*`）当前寄生在 `src/storage/team.rs`（L3641–3952, L8767–8850）与 `src/team.rs` 中！**第一步（`PR-1`）必须先无损抽离到 `src/plan.rs` + `src/storage/plan.rs`**，再删除 Team。
+1. **先 `S-3`（把个人计划、子代理与共享黑板从旧 Team 分开）**：先验证无损抽离个人 Plan/Tasknode，再验收轻量子代理；默认大黑板单独验收。只有三项均通过且满足[旧 Team 保全门禁](<#s3-team-retirement>)，才考虑退役已被替代并获准移除的功能。后续 `S-2`、`S-1` 以实际还在用的存储依赖为准，不假定某批 Team 表一定会删。
 2. **再 `S-2`（KB 瘦身）**：`kb_quota.rs` 在 16 张 KB 表上挂了 **50 个 SQLite Trigger**，`kb_organization` 耦合内容寻址资产。先做 `S-2` 可把 KB 表从 21 张压到 9 张、Trigger 归零，再定义 `S-1` 的干净基线 Schema。
 3. **再 `S-1`（SQLite 单源化，退役 JSONL 双写）**：目前打开每个工作区仍会跑 `reconcile()` 全量重扫 JSONL（[只修复不一致的事件索引](architecture-review.md#startup-event-index)，并[省去已确认日志的重复同步](architecture-review.md#startup-journal-sync)），并常驻最高 64 MiB `journal_cache` + 8 MiB `history_index`，且 `workspaces.rs` 需 `JOIN operations` 过滤未完成双写。先完成 `S-1`，`Storage::open` 降到 **< 10 ms、数 MB 内存**，单进程多工作区切换才能丝滑无负担。
 4. **最后 `S-4`（Core + WebUI 单进程 `--webui`）**：抽出 `CoreBackend` trait 将嵌入式 Axum 直接接到内存 `Arc<Core>` 与进程内 `WorkspaceManager`，彻底退役 3 进程跳板、1 MiB NDJSON 帧限制与受管 Loopback HMAC（移除协议包对 `ring` 的直接依赖）。
@@ -19,22 +18,24 @@
 
 ## 2. 四大举措精确留删与工程设计
 
-### 2.1 `S-3`：Team 多智能体 → 轻量 Subagent（17 表 → 1 表，31 RPC 臂 → 4 RPC）
+### 2.1 `S-3`：保留个人计划和默认大黑板，以轻量子代理承接新委派
 
-- **拟退役（未批准）**：只有 PR-0 放行、操作者明确旧 Team 功能取舍、PR-1 无损抽出 Plan/Tasknode 且 PR-2 替代路径验收后，才可按[在途工作门禁](#s3-team-retirement)放行以下拟议变更：移除 `src/team_dispatch.rs`、`src/storage/{team_delivery,team_observation}.rs`、`src/runtime/{team_coordinator,team_messaging,team_runs,team_tools,team}.rs` 及已剥离 Plan/Tasknode 的 `src/storage/team.rs`（9,355 LOC）与 `src/team.rs`（1,247 LOC）；前端删 `team-observer.mjs` 并将 `team.mjs` 重写为 ~250 LOC `subagent.mjs`；删 19 个 Team 专属测试/烟测文件（~16,094 LOC）。
-- **轻量替代设计**：
-  - 仅 1 张表 `subagent_runs(id, session_id, parent_run_id, parent_call_id, title, prompt, model_selection_json, status, output, error_code, error_message, usage_json, steps_used, created_at, finished_at)`；拟在重启时仅将**新表**中的 `running` 记为 `failed / interrupted_by_restart`。这不处理旧 Team 的派发、成员运行、消息或完成通知，也不是旧任务迁移策略。
-  - 新增 `src/runtime/subagent.rs`（~350 LOC）：主会话 LLM 仅暴露 `subagent.run({ title, prompt, model?, max_steps? })`，直接复用主 Runtime 的 Provider、SSE 与 `ToolHost` 只读工具子集，通过 `Arc<Semaphore>`（默认并发 4）和挂载在父会话 `CancellationToken` 下的子 Token 实现自动级联取消。
-  - 客户端 RPC 收敛为 4 个：`subagent.run`、`subagent.list`、`subagent.get`、`subagent.cancel`。
+**已确定保留和替代的边界，不是删除授权。** 不按表、RPC 或文件数量预设删减；不改变 UI/Core 分进程、鉴权与工作区隔离。
+
+- **个人 Plan/Tasknode 必留（`PR-1`）**。[计划表和条目](<../src/storage/open.rs#L242-L257>)直接归属会话，与 Team 任务、派发无关。只抽离个人计划的类型、校验、存储与调用依赖，不换表、不改行为。保留模型工具 `task.plan.get/set`、[`session.plan.get`、`tasknode.list` 和提醒配置](<../src/core.rs#L3909-L3928>)的现有契约，节点顺序、依赖、修订、阻塞和完成字段、事件及旧数据都须等价。保留[自停续唤醒](<../src/storage/tasknode.rs#L65-L113>)及[提醒 occurrence](<../src/storage/open.rs#L315-L329>)已有的去重标识，不用计划修订替代它们。复用[工具持久化与修订冲突用例](<../tests/unit/runtime/plan_tools.rs#L115-L252>)和[个人计划只读旅程](<architecture-review.md#browser-smoke-personal-plan-journey>)，只补抽离影响的覆盖，不恢复旧读名。
+- **默认大黑板必留（与子代理分开验收）**。内建模型工具绑定当前运行会话；独立 WebUI 标签用已鉴权、已选区的 RPC 只读同一份 Core 数据，不要求启用 Team 或安装可选插件。[旧黑板三表](<../src/storage/open.rs#L205-L241>)按 Team 存储，与成员、历史及租约关联；[读口](<../src/storage/team.rs#L3293-L3310>)先找 Team，[写口](<../src/storage/team.rs#L3429-L3509>)可创建 Team 且要求租约。因此只复用键/文本校验、修订冲突保护与[安全的只读展示方式](<architecture-review.md#browser-smoke-team-blackboard-journey>)，不套用 Team 身份、快照或租约。先验收文本写入、后续读回、重启后可读及标签同步；切会话或工作区清掉旧板内容，不越权，不自动解引用链接，也不创建 Team 或 leader。旧板条目、历史、租约及归属原样保留：用合成旧数据验证 PA 板不自动混读、同键新写不改旧记录。保持 [WebUI 红线](<webui-aesthetic-plan.md>)；不预设新表数，不复制旧历史，不因展示新增 WebUI 写权限。
+- **轻量子代理只承接新的显式委派（`PR-2`）**。父会话可发起、查状态/取得关联结果、取消；复用现行运行时的有界执行和只读工具权限，父停控可取消子运行。保留可辨认的终态或中断，不自动重放。首版不复制成员池、抢单队列、聊天或消息驱动再运行，也不预定固定 RPC 数或新的状态机。
+- **退役候选，仅限已被替代且获准的主动行为（`PR-3`）**。自动选单/抢单、持久成员调度、定向投递与通知唤醒、旧协调器及关联入口均需逐项确认。保留主会话的停止、预算和复核门槛，以及历史、结果、消费证据和必要的只读回查；不能因停用主动行为就丢弃旧工作。个人计划、轻量替代、默认大黑板都通过后，才可按下列门禁验收退役。
 
 <a id="s3-team-retirement"></a>
 
-**PR-3 切换与回退（均待验收）**。旧协调器[停机超时](../src/runtime/team_coordinator.rs#L119-L142)可能留下活动记录，待下次启动恢复；进程已停不等于队列已清。已有断言分别核对[恢复产生 `orphaned` 完成记录、任务变为无主 `blocked`](../tests/team_invoke.rs#L1839-L1855)，以及[会话已停止且预算耗尽或待复核时，定向消息已保存但未消费、模型调用为零](../tests/team_invoke.rs#L2869-L2924)；两者都不能代替切换验收。
+**PR-3 切换与回退（尚未演练或放行）。** 只用隔离合成夹具。协调器[停机超时](<../src/runtime/team_coordinator.rs#L119-L142>)可能留下活动记录；旧恢复会将某些运行记为 [`orphaned`、关联任务转无主 `blocked`](<../tests/team_invoke.rs#L1839-L1855>)。进程已停不等于工作已结清；恢复状态也不证明工具没产生效果。
 
-| 决策点 | 放行条件；不满足则 No-Go |
+| 决策点 | 放行条件；不满足则不切换 |
 | --- | --- |
-| 退役旧 Team | 停止接收新工作，按工作区核对未结任务（含待派发、仅认领）、在途派发与成员运行、未处理的定向消息和完成通知。逐项确认已结清，或已按操作者批准的处置保全且可追溯。通知已入队不等于已消费；结果或[工具效果未知](../src/storage/team.rs#L8366-L8395)时不重放。不擅自取消、迁移或把旧任务重发给 subagent。 |
-| 回滚并重新启用旧协调器 | 先停新路径并核对切换后由谁接手、哪些工作已执行或仍待处理，再决定是否启用旧版。旧版[先恢复再启动](../src/host.rs#L148-L151)，就绪后可[重新唤醒待派任务和消息](../src/core.rs#L1233-L1268)。若不能证明不会漏单、重复执行或重复投递，就保持停用；`git revert`、保留旧表或源码搜索无残留都不是放行证据。 |
+| 冻结入口，核对旧工作 | 停止接收新工作。按工作区、会话和原 ID 清点[待派发、手工指派、仅认领](<../src/team_dispatch.rs#L25-L65>)、在途派发/成员运行、阻塞待处置；区分只认领与已有执行证据。逐项证实已结清，或有操作者批准且能按原 ID 读回的保全处置。结果或[工具效果未知](<../src/storage/team.rs#L8366-L8395>)时不重放，不擅自取消、迁移或把旧任务交给新子代理。 |
+| 核对结果、定向消息和通知 | 保留任务、运行、原结果与完成记录的关联。按[现有回执](<../src/storage/team_delivery.rs#L575-L624>)分别查成员侧的注入记录（`run_id`、`injected_at`）和主会话侧输入的消费标记（`consumed_by`）；不能用消息已入队推定已消费。夹具须覆盖[结束记录已保存、通知失败或未消费](<../tests/team_invoke.rs#L3185-L3239>)以及[停控、预算或复核阻止唤醒](<../tests/team_invoke.rs#L2869-L2924>)。 |
+| 回退并重新启用旧协调器 | 先停新路径，按原 ID 对账切换后谁接手、哪些已执行或消费、哪些仍待处理，再决定能否启用旧版。旧版[先恢复再启动](<../src/host.rs#L148-L151>)；就绪后[重新扫描、唤醒，部分读取错误会折为空结果](<../src/core.rs#L1233-L1268>)，零唤醒不证明零积压。有缺项、重复风险或效果未知就保留两端、保持停用；代码回退或保留旧表都不能代替对账。 |
 
 ### 2.2 `S-2`：KB 回归轻量双层笔记 + FTS5 + 人工审批写入（21 表 + 50 Trigger → 9 表、0 Trigger）
 
@@ -234,9 +235,10 @@ A 以 `role: "worker"`、B 以 `role: "member"` 各提交**完全相同的名字
 | 阶段 | PR | 范围 | Go / No-Go 验收门禁 | 回滚方式 |
 | --- | --- | --- | --- | --- |
 | 前置 | `PR-0` | 能力计数断言已清理；仅退役 14 个重复拼写 | 先满足[短名退役门禁](#pr-0-compatibility)，再要求 `cargo test --workspace` 和脚本单测全绿 | 单独回退短名退役提交，保留已验收的烟测修复 |
-| `S-3` | `PR-1` | 无损抽离 `Plan/Tasknode` 出 `team.rs` → `src/plan.rs` + `src/storage/plan.rs` | `plan` / `tasknode` 全量测试通过，零行为变化 | `git revert` |
-| `S-3` | `PR-2` | 新增轻量 `subagent_runs`、`src/runtime/subagent.rs`、4 RPC 与 `subagent.mjs` | 并发上限(4)、父 stop 级联取消、只读工具边界、重启收口测试通过 | 关开关或 `git revert` |
-| `S-3` | `PR-3` | 仅退役获准替代的 Team 后端、前端、专属测试及 `workspaces/host` 钩子 | 用隔离夹具演练[在途切换与回退](#s3-team-retirement)，核对未结与已处理事项不漏不重；验证新工作区及运行时不再通过旧入口接单或唤醒。检索区分可执行入口与[历史 DDL](../src/storage/open.rs#L231-L241)、只读识别及兼容校验，不要求表名零匹配；全仓 Rust + 前端单测全绿 | 暂留旧表；即使已回退代码，也须通过回退门禁才能启动旧版 |
+| `S-3` | `PR-1` | 无损抽离个人 Plan/Tasknode，避开 Team 运行和数据退役 | 现有 plan/tasknode 用例通过，合成旧计划的读写、修订冲突、提醒与事件零行为变化；不改 schema 或 RPC | `git revert`；不改数据布局 |
+| `S-3` | `PR-2` | 新工作的轻量子代理路径，不接手旧 Team 队列 | 验证父会话委派和结果关联、有界执行、取消、只读与隔离；重启后能辨认中断且不重放 | 停用新路径；不自动切给旧协调器 |
+| `S-3` | 默认大黑板 | 同批交付内建模型工具和独立于 Team 的 WebUI 标签 | 普通会话无 Team 或可选插件即能写、重读，标签读同一板；切会话/工作区不串，读不触发运行或文件访问，旧黑板原样可读 | 保留两套数据；不以旧数据覆盖新写 |
+| `S-3` | `PR-3` | `PR-1`、`PR-2` 与默认大黑板验收后，只退役已获准且已有替代的主动入口 | 用隔离夹具演练[在途切换与回退](<#s3-team-retirement>)；验证被退役入口不再接单或唤醒，且保留路径仍可读回。区分可执行入口、[历史 DDL](<../src/storage/open.rs#L231-L241>)和保全所需的只读代码，不要求表名零匹配；执行受影响门禁及全仓 Rust、前端回归 | 保留旧数据；必须通过回退门禁才能重新启动协调器 |
 | `S-2` | `PR-4` | 删除 KB 两套合并状态机与模型整理（27 Rust + 11 JS + 40+ 测试） | 笔记/分类/标签/提案/FTS5 测试全绿 | `git revert` |
 | `S-2` | `PR-5` | 通过验收后退役图谱、证据表与配额 Trigger，放宽三要素约束 | 合成旧库通过[逐项对账、幂等折叠与恢复演练](#s2-kb-preservation)，再验 FTS5 可见性与配额 Trigger 归零 | 依停写切换点及新写情况决定能否回切；结构化留底不能替代整库恢复 |
 | `S-2` | `PR-6` | 精简 `storage/kb.rs`、`src/kb.rs`、`kb.mjs` 与 `kb_export.rs`，退役 `kb_audits`/`kb_ops` | WebUI 创建/搜索/审批提案/导出端到端烟测全绿 | `git revert` |
@@ -250,6 +252,8 @@ A 以 `role: "worker"`、B 以 `role: "member"` 各提交**完全相同的名字
 ---
 
 ## 4. 量化目标（Before → After）
+
+下表保留原方案估算；`S-3` 不以减表、减 RPC 或删代码量验收，以[保留、替代和切换条件](<#s3-team-retirement>)为准。
 
 | 指标 | 当前基线 | `S-3` 后 | `S-2` 后 | `S-1` 后 | `S-4` 完成后（目标） |
 | --- | ---: | ---: | ---: | ---: | ---: |

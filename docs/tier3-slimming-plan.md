@@ -97,9 +97,17 @@
 
 **当前配套构件的实测边界。** 在隔离的单工作区兼容模式，原生 WebUI 经[鉴权 HTTP 入口](../plugins/webui/src/transport.rs#L979-L996)和 `stdio` 桥接 Core：14 个短名均不在 `system.info` 能力表，但 `member.list`、`message.list`、`task.list`、`board.list`、`board.history` 和 `plan.get` 仍可在认证后调用。六组短名和规范名的 JSON 结果一致，`params: {}` 均返回 `-32602`；`plan.get`、`session.plan.get` 和 `tasknode.list` 读到同一份初始空计划。未登录调用 `plan.get` 返回 HTTP 401。
 
-停控临时会话只用规范名准备成员、消息、手动任务与黑板历史，模型请求与探测均为零。这六组对照只覆盖上述单工作区入口；八个旧写短名、非空计划、受管 Loopback 桥与混版均未实测。
+这次只读对照用规范名准备停控临时会话的成员、消息、手动任务与黑板历史，模型请求与探测均为零；它没有覆盖旧写名。
 
-**工作台多工作区补证。** 在同一隔离 Core Host 的两个临时 Worker 工作区（A、B），同一已登录客户端经[工作台 WebUI HTTP 入口](../plugins/webui/src/workbench.rs#L248-L283)调用 `plan.get` 和 `session.plan.get`：选择会话所属工作区时，两个方法均返回该会话的同一份初始空计划；双向互换 `X-PA-Workspace` 时，均返回 HTTP 200、JSON-RPC `-32021`（无 `result`）；用 A 的会话 ID 省略选区头时，均返回 HTTP 400。本次只验证这对 RPC 的选区行为，未覆盖多工作区的 `tasknode.list` 与其他短名。两次取证都不能证明没有外部依赖，也不构成退役批准。
+**工作台多工作区补证。** 在同一隔离 Core Host 的两个临时 Worker 工作区（A、B），同一已登录客户端经[工作台 WebUI HTTP 入口](../plugins/webui/src/workbench.rs#L248-L283)调用 `plan.get` 和 `session.plan.get`：选择会话所属工作区时，两个方法均返回该会话的同一份初始空计划；双向互换 `X-PA-Workspace` 时，均返回 HTTP 200、JSON-RPC `-32021`（无 `result`）；用 A 的会话 ID 省略选区头时，均返回 HTTP 400。本次只验证这对 RPC 的选区行为，未覆盖多工作区的 `tasknode.list` 与其他短名。
+
+<a id="pr-0-board-write-compatibility"></a>
+
+**黑板写短名补证。** 沿用同一对 Core/WebUI 构件，经上述单工作区鉴权 HTTP 和 `stdio` 桥，在一个停控的合成会话内，分别用 `board.acquire`、`board.put`、`board.release` 及其 `team.` 规范名编辑两个新键。两组各 8 笔（4 次成功、4 次拒绝，均为 HTTP 200）。[存储读回](../src/storage/team.rs#L3293-L3330)经另一个鉴权客户端确认，同一条目修订从 1 到 2，历史只留下「创建／更新」两条，正文的换行和首尾空白不变，释放后读不到活动锁。
+
+持锁重复申请、提交旧修订、释放后用原锁令牌重写均返回 `-32020`；错令牌释放返回 `-32021`。旧修订冲突报告当前修订 1；四种拒绝均无 `result`，独立读回确认黑板、锁和对应历史不变。三个短名仍不公告；操作前后读回均为停控、无输入和运行。模型请求与探测为零，临时数据已清理。
+
+仍未验证其余五个旧写名、非空计划、受管 Loopback 桥或混版；这些取证不证明没有外部依赖，也不构成退役批准。
 
 - **未明确批准退役，或决定保留：** 保留兼容入口，不因仓内测试全绿而删除，也不据此放行后续 PR。
 - **明确批准退役后：** 仅移除这 14 个短名，同步纠正规范文档中的旧拼写（如 `member.invoke` → `team.member.invoke`）。逐一验收短名返回 JSON-RPC `-32601`，规范 `team.*` 行为不变，`session.plan.get` 和 `tasknode.list` 仍能读取同一计划；再执行下表的全仓检查。

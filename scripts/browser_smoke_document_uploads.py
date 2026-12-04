@@ -8,12 +8,15 @@ import uuid
 from pathlib import Path
 
 import browser_smoke as base
+from browser_smoke_export_assets import archive_calls, verify_asset_pages
 from browser_smoke_images import fixture_rpc, observe_uploads, png_bytes, replace_draft_text, upload_jpeg
+from browser_smoke_session_controls import reload_selected_session
 
 FORMATS = ('docx', 'xlsx', 'pptx', 'pdf')
 DOC = 'session.document_upload.'
 IMAGE = 'session.image_upload.'
 PAGE = 'session.input.documents.page'
+DOWNLOAD_RPCS = ('session.asset', 'session.input.documents.preview')
 HOLD = 'Hold this fixture run at manual approval.'
 MIXED = 'Inspect the original DOCX and XLSX and compare the two images.'
 OTHER = 'Inspect the original PPTX and PDF.'
@@ -112,6 +115,18 @@ def observe_document_uploads(ui, observe):
         }
         return encoded;
       };
+      // Preserve only the length in the observed copy; the actual response stays untouched.
+      const decode=page.Response.prototype.json;
+      page.Response.prototype.json=function(){
+        const pending=decode.apply(this,arguments);
+        pending.then(response=>{
+          const entry=observed.rpc.findLast(row=>row.id===response?.id);
+          if(entry?.method!=='session.asset'||!entry.result||typeof response.result?.data_base64!=='string')return;
+          try{entry.result.decoded_bytes=window.atob(response.result.data_base64).length;}
+          catch(error){entry.result.decoded_bytes=null;}
+        },()=>{});
+        return pending;
+      };
     """)
 
 
@@ -170,8 +185,29 @@ def snapshot_document_download(ui, output, card):
     return screenshots
 
 
+def require_document_pages(calls, prepare_at, ready_at, *, session_id, reference, label):
+    base.require(0 <= prepare_at < ready_at and all(type(c.get('rpc_index')) is int and c['rpc_index'] < ready_at
+                                                    for c in calls),
+                 label + ': asset request was not within the prepare-to-link window')
+    base.require(all(c.get('method') == 'session.asset' and isinstance(c.get('params'), dict)
+                     and 'export_id' not in c['params'] for c in calls),
+                 label + ': preparing an original issued a preview or an export read')
+    return verify_asset_pages(calls, prepare_at, {'session_id': session_id}, reference, label)
+
+
+def download_names(directory):
+    return {path.name for path in directory.iterdir()}
+
+
+def require_download_baseline(directory, expected):
+    base.require(download_names(directory) == expected, 'document download directory changed before the native save click')
+
+
 def exercise_document_uploads(ui, endpoint, token, workspace, downloads, output, report, observe, fixture):
     owned = Path(workspace).resolve()
+    downloads = Path(downloads).resolve()
+    base.require(downloads.parent == owned.parent and downloads.name == 'downloads',
+                 'document downloads must be in the owned fixture directory')
     source = Path(os.environ['PA_DOCUMENT_TEST_FIXTURES']).resolve()
     tmp = (base.ROOT / 'tmp').resolve()
     base.require(owned.name == 'workspace' and owned.is_relative_to(tmp) and source.is_relative_to(tmp),
@@ -197,11 +233,12 @@ def exercise_document_uploads(ui, endpoint, token, workspace, downloads, output,
     ui.type('#token-input', token)
     ui.click('#login-btn')
     ui.check('document upload and durable paging advertised', """(() => {
-      const chips=[...document.querySelectorAll('#capabilities-chips .badge')].map(n=>n.textContent);
-      return ['session.input.document_uploads','session.input.documents.page',
-        'session.document_upload.begin','session.document_upload.chunk','session.document_upload.finish',
-        'session.document_upload.status','session.document_upload.list','session.document_upload.cancel']
-        .every(name=>chips.includes(name));
+      const info=window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.http===200&&!c.error)?.result;
+      return !document.querySelector('#app-view').hidden&&Array.isArray(info?.capabilities)
+        &&['session.input.document_uploads','session.input.documents.page',
+          'session.document_upload.begin','session.document_upload.chunk','session.document_upload.finish',
+          'session.document_upload.status','session.document_upload.list','session.document_upload.cancel']
+          .every(name=>info.capabilities.includes(name));
     })()""")
     ui.type('#session-title', 'Uploaded document originals')
     ui.click('#create-session-btn')
@@ -297,9 +334,12 @@ def exercise_document_uploads(ui, endpoint, token, workspace, downloads, output,
                  'accepted document references do not match four exact originals')
     for fmt in FORMATS:
         (local / ('local-original.' + fmt)).unlink()
-    ui.driver.navigate(ui.js('return location.href;'))
-    observe_document_uploads(ui, observe)
+    old_document = ui.js('return performance.timeOrigin;')
+    reload_selected_session(ui, ui.js('return location.href;'), session,
+                            lambda browser: observe_document_uploads(browser, observe))
+    reloaded = ui.js("return {time_origin:performance.timeOrigin,type:performance.getEntriesByType('navigation')[0]?.type};")
     ui.check('reload shows four document attachments without fetching bytes', """document.querySelectorAll('#transcript-list .input-document').length===4
+      &&!document.querySelector('#transcript-list .input-document a')
       &&!window.smokeObservations.rpc.some(row=>row.method==='session.asset'||row.method==='session.input.documents.page')""")
     ui.click('#composer-attachment-toggle')
     ui.click('#composer-attachment-session-documents')
@@ -308,33 +348,62 @@ def exercise_document_uploads(ui, endpoint, token, workspace, downloads, output,
     ui.click('#session-documents .artifact-actions button:last-of-type')
     ui.check('attachment forms are collapsed before document download snapshots',
              "document.querySelector('#composer-attachment-area').hidden")
-    saved, screenshots = [], []
+    saved, screenshots, transfers = [], [], []
+    saved_names, observe_from = set(), 0
     for entry in attachments:
-        fmt, digest = entry['format'], entry['asset']['sha256']
+        fmt, reference = entry['format'], entry['asset']
         card = '#transcript-list [data-document-id=' + json.dumps(entry['document_id']) + ']'
         ui.check(fmt + ' user attachment offers original download without automatic preview', """(() => {
           const card=document.querySelector(%s);
           return !!card&&card.querySelector(':scope > button').textContent==='准备下载'
+            &&!card.querySelector('a')
             &&!window.smokeObservations.rpc.some(call=>call.method==='session.input.documents.preview');
         })()""" % json.dumps(card))
-        ui.click(card + ' > button')
-        filename = 'document-' + digest[:12] + '.' + fmt
-        ui.check(fmt + ' document original is verified for download',
-                 'document.querySelector(' + json.dumps(card + ' a') + ')?.download===' + json.dumps(filename))
+        require_download_baseline(downloads, saved_names)
+        prepare_at, _ = ui.click_with_rpc_cursor(card + ' > button')
+        filename = 'document-' + reference['sha256'][:12] + '.' + fmt
+        link = card + ' .artifact-actions a'
+        ui.check(fmt + ' document original is verified for download', """(() => {
+          const link=document.querySelector(%s);
+          return link?.download===%s&&link.href.startsWith('blob:');
+        })()""" % (json.dumps(link), json.dumps(filename)))
+        ready_at = ui.js('return window.smokeObservations.rpc.length;')
+        ui.report['stage'] = fmt + ' bind asset pages to native prepare'
+        pages = archive_calls(ui, *DOWNLOAD_RPCS, cursor=observe_from)
+        lengths = require_document_pages(pages, prepare_at, ready_at, session_id=session,
+                                         reference=reference, label=fmt)
         if fmt == 'docx':
             screenshots = snapshot_document_download(ui, output, card)
-        ui.click(card + ' a')
+        ui.report['stage'] = fmt + ' native save requires a fresh file'
+        require_download_baseline(downloads, saved_names)
+        base.require(not archive_calls(ui, *DOWNLOAD_RPCS, cursor=ready_at),
+                     'document link or screenshot issued an additional asset request or preview')
+        save_at, _ = ui.click_with_rpc_cursor(link)
+        base.require(save_at >= ready_at, 'native save did not follow its prepared document link')
         ui.driver.switch_to_window(main_window)
-        path = Path(downloads) / filename
-        base.wait_for(fmt + ' download preserves exact original bytes', lambda: path.is_file() and path.read_bytes() == raw[fmt])
+        path = downloads / filename
+        next_names = saved_names | {filename}
+        base.wait_for(fmt + ' download preserves exact original bytes', lambda: path.is_file() and not path.is_symlink()
+                      and path.read_bytes() == raw[fmt] and download_names(downloads) == next_names)
         ui.click(card + ' .artifact-actions button')
-        saved.append({'document_id': entry['document_id'], 'format': fmt, 'filename': filename, **entry['asset']})
+        ui.check(fmt + ' clear the downloaded document link', '!document.querySelector(' + json.dumps(link) + ')')
+        base.require(not archive_calls(ui, *DOWNLOAD_RPCS, cursor=ready_at),
+                     'saving or closing the document issued another asset request or preview')
+        saved_names, observe_from = next_names, ready_at
+        saved.append({'document_id': entry['document_id'], 'format': fmt, 'filename': filename, **reference})
+        transfers.append({'document_id': entry['document_id'], 'format': fmt, 'page_bytes': lengths,
+                          'asset_request_ids': [p['id'] for p in pages], 'prepare_cursor': prepare_at,
+                          'ready_cursor': ready_at, 'save_cursor': save_at})
     with fixture.lock:
         read = list(fixture.document_verified)
-        base.require(fixture.count == 6 and not fixture.errors and not fixture.rejected, 'document loopback fixture failed')
+        base.require(fixture.count == fixture.attempts == 6
+                     and fixture.errors == fixture.rejected == fixture.probes == fixture.probe_rejected == 0,
+                     'document loopback fixture failed')
     base.require(read == [{key: item[key] for key in ('document_id', 'format', 'sha256', 'bytes')} for item in saved],
                  'tool-read evidence does not match the downloaded four originals')
     base.require(not (owned / 'should-not-exist').exists(), 'denied tool executed')
-    report['document_upload'] = {'downloads': saved, 'model_inspections': read, 'mixed_operation_id': first_record['operation_id'],
+    report['document_upload'] = {'downloads': saved, 'model_inspections': read, 'download_receipts': transfers,
+                                 'mixed_operation_id': first_record['operation_id'],
                                  'rejected_operation_id': rejection['params']['operation_id'], 'both_ready_after_rejection': True,
-                                 'reload_deduplicated': True, 'screenshots': screenshots, 'loopback_requests': 6, 'real_provider_calls': 0}
+                                 'reload_deduplicated': True, 'document_reload': {'before': old_document, **reloaded},
+                                 'screenshots': screenshots, 'loopback_requests': 6, 'real_provider_calls': 0}

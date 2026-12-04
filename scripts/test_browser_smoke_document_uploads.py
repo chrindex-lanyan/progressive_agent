@@ -11,7 +11,10 @@ from uuid import UUID
 
 import browser_smoke as base
 from browser_smoke import Failure
-from browser_smoke_document_uploads import FORMATS, HOLD, MIXED, OTHER, asset, document_upload_reply, png_bytes, upload_jpeg
+from browser_smoke_document_uploads import (
+    FORMATS, HOLD, MIXED, OTHER, asset, document_upload_reply, png_bytes,
+    require_document_pages, require_download_baseline, upload_jpeg,
+)
 
 
 class DocumentBrowserFixtureTests(unittest.TestCase):
@@ -94,6 +97,68 @@ class DocumentBrowserFixtureTests(unittest.TestCase):
             self.assertIn('timeout_ms = 300\n',config)
             self.assertNotIn('preview_bytes = 70000',config)
 
+
+class DocumentOriginalDownloadTests(unittest.TestCase):
+    reference = {'sha256': 'a' * 64, 'bytes': 49_159}
+
+    def pages(self):
+        def reply(index, start, length, eof):
+            return {'rpc_index': index, 'method': 'session.asset', 'http': 200, 'error': None,
+                    'params': {'session_id': 'selected', 'reference': self.reference,
+                               'offset': start, 'limit': 49_152},
+                    'result': {'bytes': self.reference['bytes'], 'decoded_bytes': length,
+                               'next_offset': start + length, 'eof': eof}}
+        return [reply(8, 0, 49_152, False), reply(11, 49_152, 7, True)]
+
+    def check_pages(self, pages, prepare=8, ready=12):
+        return require_document_pages(pages, prepare, ready, session_id='selected',
+                                      reference=self.reference, label='pdf')
+
+    def test_new_prepare_reads_each_contiguous_page_before_link(self):
+        self.assertEqual(self.check_pages(self.pages()), [49_152, 7])
+
+    def test_preexisting_late_or_duplicate_replies_do_not_count(self):
+        first, second = self.pages()
+        for changes in (
+            ([first, second], 9, 12), ([first, second], 8, 11), ([first, first, second], 8, 12),
+            ([], 8, 12),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(Failure):
+                self.check_pages(*changes)
+
+    def test_wrong_session_asset_export_and_preview_are_not_original_pages(self):
+        first, second = self.pages()
+        for changes in ({'session_id': 'another'}, {'reference': {**self.reference, 'sha256': 'b' * 64}},
+                        {'reference': {**self.reference, 'bytes': 15}}, {'export_id': 'archive'}):
+            with self.subTest(changes=changes), self.assertRaises(Failure):
+                self.check_pages([{**first, 'params': {**first['params'], **changes}}, second])
+        with self.assertRaises(Failure):
+            self.check_pages([{**first, 'method': 'session.input.documents.preview'}, second])
+
+    def test_failure_incomplete_or_bad_decoded_length_cannot_prepare(self):
+        first, second = self.pages()
+        for changes in ({'http': 403}, {'error': {'code': -32602}}, {'result': None},
+                        {'result': {**second['result'], 'decoded_bytes': None}},
+                        {'result': {**second['result'], 'decoded_bytes': 6}},
+                        {'result': {**second['result'], 'eof': False}}):
+            with self.subTest(changes=changes), self.assertRaises(Failure):
+                self.check_pages([first, {**second, **changes}])
+        with self.assertRaises(Failure):
+            self.check_pages([first])
+
+    def test_earlier_identical_file_and_partial_download_are_not_fresh(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            previous = 'document-already-verified.docx'
+            (directory / previous).write_bytes(b'known first original')
+            require_download_baseline(directory, {previous})
+            filename = 'document-next-original.pdf'
+            (directory / (filename + '.part')).write_bytes(b'early bytes')
+            with self.assertRaisesRegex(Failure, 'before the native save click'):
+                require_download_baseline(directory, {previous})
+            (directory / (filename + '.part')).rename(directory / filename)
+            with self.assertRaisesRegex(Failure, 'before the native save click'):
+                require_download_baseline(directory, {previous})
 
 
 if __name__ == '__main__':

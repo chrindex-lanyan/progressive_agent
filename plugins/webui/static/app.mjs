@@ -346,25 +346,29 @@ function showAuthenticated(){
 }
 let hostInfoRequest=0;
 async function fetchHostCapabilities(){
-  if(!state.workbench||typeof rpc.host!=='function')return new Set();
   try{
     const info=await rpc.host('workbench.info',{});
-    return new Set(Array.isArray(info?.capabilities)?info.capabilities:[]);
+    const capabilities=info?.capabilities;
+    return Array.isArray(capabilities)&&capabilities.every(method=>typeof method==='string')
+      ?new Set(capabilities):null;
   }catch(error){
     if(error?.status===401)throw error;
-    return new Set();
+    return null;
   }
 }
 async function loadHostInfo(){
   if(!state.authenticated||!state.workbench)return;
-  const ctx=context(state),request=++hostInfoRequest;
+  const request=++hostInfoRequest;
+  // Host advertisements belong to the login, not the selected session.
+  const isCurrent=()=>state.authenticated&&state.workbench&&request===hostInfoRequest;
   try{
     const capabilities=await fetchHostCapabilities();
-    if(!current(state,ctx)||!state.workbench||request!==hostInfoRequest)return;
+    // A failed read is not a new advertisement (even an empty array is).
+    if(!isCurrent()||capabilities===null)return;
     state.hostCapabilities=capabilities;
     render();
   }catch(error){
-    if(current(state,ctx)&&request===hostInfoRequest&&error?.status===401)onError(error);
+    if(isCurrent()&&error?.status===401)onError(error);
   }
 }
 async function authenticated(info,record=null){
@@ -390,7 +394,7 @@ async function bootstrap(){
     workbenchClient.list(),
     fetchHostCapabilities(),
   ]);
-  state.hostCapabilities=hostCapabilities;
+  state.hostCapabilities=hostCapabilities??new Set();
   showAuthenticated();workbenchHydrating=true;
   try{
     const rawHash=location.hash,ctx=context(state);
@@ -574,7 +578,14 @@ $('delete-cancel-btn').onclick=()=>{$('delete-confirm').hidden=true;$('delete-bt
 $('model-provider').onchange=()=>{state.modelDirty=true;workspace.models();};$('model-select').onchange=()=>{state.modelDirty=true;};
 $('model-refresh-catalog-btn').onclick=loadCatalog;$('model-save-btn').onclick=actions.model;$('model-probe-btn').onclick=actions.probe;
 $('thinking-level').onchange=thinking.change;$('thinking-read-btn').onclick=thinking.read;$('thinking-save-btn').onclick=thinking.save;
-const appMenu=createAppMenu({onSettings:()=>settings.open(),onReconnect:()=>{if(workbenchHydrating)return;if(state.workbench&&!state.workspaceId){void workbench.refresh();void loadHostInfo();return;}settings.pluginStatusView?.clear?.();events.reconnect();},onLogout:logout}).bind();
+const appMenu=createAppMenu({onSettings:()=>settings.open(),onReconnect:()=>{
+  if(workbenchHydrating)return;
+  if(state.workbench){
+    void loadHostInfo();
+    if(!state.workspaceId){void workbench.refresh();return;}
+  }
+  settings.pluginStatusView?.clear?.();events.reconnect();
+},onLogout:logout}).bind();
 $('settings-close').onclick=()=>settings.close();$('settings-cancel').onclick=()=>settings.close();$('settings-discard').onclick=()=>settings.discardChanges();$('settings-add-provider').onclick=()=>settings.addProvider();$('settings-save').onclick=()=>settings.save();$('settings-reset').onclick=()=>settings.reset();$('settings-reload').onclick=()=>settings.load();$('settings-default-provider').onchange=()=>settings.defaultProviderChanged();$('settings-default-model').onchange=()=>settings.defaultModelChanged();
 const settingsTabButtons=[...$('settings-tabs').querySelectorAll('.settings-tab')];
 for(const button of settingsTabButtons)button.onclick=()=>settings.selectTab(button.id.slice('settings-tab-'.length));

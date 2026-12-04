@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {filterSessions, createWorkspaceView} from '../../static/views/workspace.mjs';
-import {createState, sessionHash, sessionFromHash} from '../../static/state.mjs';
+import {context, createState, current, ingressSupported, selectSession, sessionHash, sessionFromHash} from '../../static/state.mjs';
+import {createRpc} from '../../static/rpc.mjs';
 import {installFakeDocument} from './fake-document.mjs';
 
 const sessions = [
@@ -162,21 +163,109 @@ test('formal GUI exposes search, status chips, welcome state and settings tabs',
   assert.match(css, /@media\(max-width:700px\)/);
 });
 
-test('menu reconnect clears only the plugin status generation before reconnecting', () => {
+const hostIngress = ['get', 'save', 'reset'].map(operation => 'workbench.ingress.settings.' + operation);
+const settleMenu = () => new Promise(resolve => setImmediate(resolve));
+
+function reconnectFixture({workbench: managed, workspaceId = null}, reply) {
   const app = readFileSync(new URL('../../static/app.mjs', import.meta.url), 'utf8');
-  const match = app.match(/onReconnect\s*:\s*(\(\)\s*=>\s*\{[\s\S]*?\})\s*,\s*onLogout/);
-  assert.ok(match, 'app menu reconnect callback missing');
-  const calls = [];
+  const menu = app.match(/onReconnect\s*:\s*(\(\)\s*=>\s*\{[\s\S]*?\})\s*,\s*onLogout/);
+  const hostInfo = app.match(/let hostInfoRequest\s*=\s*0;/);
+  const authStart = app.indexOf('async function authenticated(', hostInfo?.index);
+  const invalidateOnLogout = app.match(/function logoutLocal\(\)\s*\{\s*(hostInfoRequest[^;\n]*;)/);
+  assert.ok(menu && hostInfo && authStart > hostInfo.index && invalidateOnLogout, 'app menu or host announcement helpers missing');
+  const state = Object.assign(createState(), {authenticated:true, workbench:managed, workspaceId});
+  const calls = [], requests = [];
+  const rpc = createRpc(async (url, options) => {
+    const {id, method, params} = JSON.parse(options.body);
+    requests.push({url, method, params, workspace:options.headers['X-PA-Workspace']});
+    const result = await reply(requests.length);
+    if (typeof result === 'number') return new Response(null, {status:result});
+    return new Response(JSON.stringify({jsonrpc:'2.0', id, result}));
+  }, {workspace:() => state.workbench ? state.workspaceId : undefined});
   const settings = {
     clear: () => calls.push('settings.clear'),
     pluginStatusView: {clear: () => calls.push('pluginStatusView.clear')},
   };
   const events = {reconnect: () => calls.push('events.reconnect')};
-  const callback = Function('settings', 'events', 'state', 'workbenchHydrating', 'return (' + match[1] + ');')(settings, events, {workbench:false}, false);
-  callback();
-  assert.deepEqual(calls, ['pluginStatusView.clear', 'events.reconnect']);
-  assert.equal(calls.includes('settings.clear'), false,
-    'reconnect must not clear the whole settings view or its drafts');
+  const workbench = {refresh: () => calls.push('workbench.refresh')};
+  const functions = Function('settings', 'events', 'state', 'workbenchHydrating', 'workbench', 'rpc',
+    'context', 'current', 'render', 'onError', app.slice(hostInfo.index, authStart)
+    // Run only the real logout ticket invalidation; this fixture has no app DOM.
+    + '\nreturn {reconnect:(' + menu[1] + '),fetchHostCapabilities,invalidateOnLogout:()=>{' + invalidateOnLogout[1] + '}};')(
+    settings, events, state, false, workbench, rpc, context, current, () => {}, assert.fail);
+  return {state, calls, requests, ...functions};
+}
+
+const hostInfoRead = {url:'/rpc', method:'workbench.info', params:{}, workspace:undefined};
+
+test('standalone menu reconnect clears only plugin status and does not read a host announcement', async () => {
+  const f = reconnectFixture({workbench:false}, () => assert.fail('standalone connection read host data'));
+  f.reconnect();
+  await settleMenu();
+  assert.deepEqual(f.calls, ['pluginStatusView.clear', 'events.reconnect']);
+  assert.deepEqual(f.requests, []);
+});
+
+for (const workspaceId of [null, sessions[0].id]) {
+  test(`workbench menu reconnect recovers failed host ingress announcement ${workspaceId ? 'with' : 'without'} selection`, async () => {
+    const f = reconnectFixture({workbench:true, workspaceId}, count => count === 1 ? 502 : {capabilities:hostIngress});
+    f.state.hostCapabilities = (await f.fetchHostCapabilities()) ?? new Set();
+    assert.equal(ingressSupported(f.state), false);
+    f.reconnect();
+    await settleMenu();
+    assert.deepEqual(f.requests, [hostInfoRead, hostInfoRead], 'only unscoped host announcement reads are allowed');
+    assert.equal(ingressSupported(f.state), true);
+    assert.deepEqual(f.calls, workspaceId ? ['pluginStatusView.clear', 'events.reconnect'] : ['workbench.refresh']);
+  });
+}
+
+test('workbench reconnect does not erase known ingress support on failure or malformed announcement', async () => {
+  const replies = [{capabilities:hostIngress}, 502, {}, {capabilities:[]}];
+  const f = reconnectFixture({workbench:true}, count => replies[count - 1]);
+  f.state.hostCapabilities = (await f.fetchHostCapabilities()) ?? new Set();
+  assert.equal(ingressSupported(f.state), true);
+  for (const invalidReply of [502, 'missing capabilities']) {
+    f.reconnect();
+    await settleMenu();
+    assert.equal(ingressSupported(f.state), true, `host capability was erased by ${invalidReply}`);
+  }
+  f.reconnect();
+  await settleMenu();
+  assert.equal(ingressSupported(f.state), false, 'a successful empty array is an announcement');
+  assert.deepEqual(f.requests, Array.from({length:4}, () => hostInfoRead));
+});
+
+test('only the latest host announcement is used, even if the selected session changes while reading it', async () => {
+  let finishOld, finishLatest;
+  const old = new Promise(resolve => {finishOld = resolve;});
+  const latest = new Promise(resolve => {finishLatest = resolve;});
+  const f = reconnectFixture({workbench:true, workspaceId:sessions[0].id}, count => count === 1 ? old : latest);
+  f.reconnect();
+  f.reconnect();
+  assert.deepEqual(f.requests, [hostInfoRead, hostInfoRead]);
+  selectSession(f.state, sessions[1]);
+  finishLatest({capabilities:hostIngress});
+  await settleMenu();
+  assert.equal(ingressSupported(f.state), true);
+  finishOld({capabilities:[]});
+  await settleMenu();
+  assert.equal(ingressSupported(f.state), true, 'older successful reply overwrote the latest announcement');
+});
+
+test('an announcement started before logout cannot overwrite a new login', async () => {
+  let finishOld;
+  const old = new Promise(resolve => {finishOld = resolve;});
+  const f = reconnectFixture({workbench:true}, count => count === 1 ? old : {capabilities:[]});
+  f.reconnect();
+  f.invalidateOnLogout();
+  f.state.authenticated = false;
+  f.state.hostCapabilities.clear();
+  f.state.hostCapabilities = (await f.fetchHostCapabilities()) ?? new Set();
+  f.state.authenticated = true;
+  finishOld({capabilities:hostIngress});
+  await settleMenu();
+  assert.equal(ingressSupported(f.state), false, 'the prior login republished its ingress capability');
+  assert.deepEqual(f.requests, [hostInfoRead, hostInfoRead]);
 });
 
 

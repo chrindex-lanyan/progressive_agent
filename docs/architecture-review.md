@@ -109,7 +109,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 - **默认发行包**：[打包器](../scripts/pack_release.py#L858-L888)核对 Core 与 WebUI 各自的 Cargo 目标，一次构建；两件[装入同一发行目录](../scripts/pack_release.py#L949-L957)。[包版本](development.md#versioning)来自可达 Git 标签或显式 RC。操作者仍可[显式指定接入命令](requirement/spec-20261031.md#fr-sys-18)，不能据包名断言运行中的两端一定配套。三个模拟打包用例核对了[原生 WebUI 随包、目标归属正确](../scripts/test_pack_release.py#L223-L246)及[缺 WebUI 不出包](../scripts/test_pack_release.py#L190-L195)；它们不是[实际 RC 归档验收](development.md#rc-acceptance)。
 - **设置页行为**：复用[默认 Firefox 的八个实测页签](#browser-smoke-harness-tabs)，只证明该开发二进制组合直连 Core。五个前端夹具另核对：[仅 Provider、仅 Harness 或两者均无](../plugins/webui/tests/frontend/settings-center.test.mjs#L426-L460)时只读取可用域或不发请求；[工作台未开工作区](../plugins/webui/tests/frontend/settings-center.test.mjs#L758-L789)时可走宿主发现，但资料库仍禁用；[宿主仅有读取、工作区仅有保存与重置](../plugins/webui/tests/frontend/settings-center.test.mjs#L908-L925)时不得拼成可写域，工作区具备整组能力时[读写都走工作区](../plugins/webui/tests/frontend/settings-center.test.mjs#L950-L981)。这些是模拟能力组合，不是真实旧版配对。
 - **系统页协议明细**：[显示内容](../plugins/webui/static/views/harness-settings.mjs#L1063-L1075)与[刷新判断](../plugins/webui/static/views/settings.mjs#L907-L917)共用[同一份方法列表](../plugins/webui/static/state.mjs#L51-L61)，不扫描整份能力公告。新增未知方法或未采用的域变化时，[已展开的明细保留原节点](../plugins/webui/tests/frontend/settings-center.test.mjs#L877-L906)；实际少一个方法时更新，不从另一域补齐。这份列表不用于授权或选择 RPC。
-- **取舍**：[未公告 Harness 能力须隐藏入口](requirement/spec-20261031.md#fr-sys-19)。可合并同一作用域内语义相同的前端判断；须保留只读与可写、宿主与工作区的区别。若要更改公开能力公告或下线 RPC，先明确需要支持哪些版本及混用方向，再用对应二进制验收。当前证据既未给出最低兼容版本，也不批准退役。
+- **取舍**：[未公告 Harness 能力须隐藏入口](requirement/spec-20261031.md#fr-sys-19)。可合并同一作用域内语义相同的前端判断；须保留只读与可写、宿主与工作区的区别。PA 未发布，按现行构件和真实配置验收，不为假想混版添加协商或把公告当成授权。改变现行公告或退役 RPC 仍须另有使用证据。
+
+<a id="settings-host-capability-recovery"></a>
+
+**手动重连恢复宿主公告。** 工作台启动时，`workbench.info` 一次失败不妨碍选择工作区；但普通 worker [不提供宿主的接入设置](../tests/workbench_worker.rs#L821-L838)，所以不能用工作区的 `system.info` 补齐。现在[工作台手动重连](../plugins/webui/static/app.mjs#L581-L588)无论有无选区都用不带工作区的 `workbench.info` 补读：无选区仍刷新目录，已选仍重新连接通知，直连不读宿主。只有[当前登录的最新有效公告](../plugins/webui/static/app.mjs#L347-L372)才替换宿主集合；读取失败不等于能力撤回，也不把宿主公告并入工作区。没有新增自动写入、重放或权限。[定向回归](../plugins/webui/tests/frontend/gui.test.mjs#L166-L269)覆盖首次 HTTP 502、恢复和有效空公告，以及会话切换、请求先后和退出重登。
+
+隔离 Firefox 用生产静态页面和回环 RPC 夹具走同一条路径：首次公告读取返回 502，已选工作区时手动重连。改前「接入插件」仍隐藏；改后恢复，打开页签只发一次不带工作区的 `workbench.ingress.settings.get`。工作区、会话和未发送草稿保留，无写请求。这不是实连 Core 或混版验证。
 
 <a id="settings-sync-tabs"></a>
 

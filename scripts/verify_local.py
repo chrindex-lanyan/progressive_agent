@@ -38,7 +38,7 @@ def _browser_modules() -> list[str]:
     ]
 
 
-def profile_commands(profile: str) -> list[tuple[str, list[str]]]:
+def profile_commands(profile: str, *, rust_ignored_only: bool = False) -> list[tuple[str, list[str]]]:
     """Return labelled argv lists for one profile without running anything."""
     cargo = _cargo()
     python = _python()
@@ -69,7 +69,7 @@ def profile_commands(profile: str) -> list[tuple[str, list[str]]]:
     if profile == "optional":
         return [
             (
-                "rust include-ignored",
+                "rust ignored only" if rust_ignored_only else "rust include-ignored",
                 [
                     *cargo,
                     "test",
@@ -78,7 +78,7 @@ def profile_commands(profile: str) -> list[tuple[str, list[str]]]:
                     "--workspace",
                     "--all-targets",
                     "--",
-                    "--include-ignored",
+                    "--ignored" if rust_ignored_only else "--include-ignored",
                     "--test-threads=2",
                 ],
             ),
@@ -116,7 +116,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         profiles = selected_profiles(args.profile or ["fast"])
-        steps = [(profile, label, command) for profile in profiles for label, command in profile_commands(profile)]
+        unit_selected = "unit" in profiles
+        if unit_selected and "browser" in profiles:
+            # Unit's script discovery already includes the browser harness tests.
+            profiles.remove("browser")
+            print("[browser] covered by unit (Python script discovery); not run separately", flush=True)
+        steps = [
+            (profile, label, command)
+            for profile in profiles
+            for label, command in profile_commands(profile, rust_ignored_only=unit_selected)
+        ]
     except ValueError as error:
         parser.error(str(error))
 

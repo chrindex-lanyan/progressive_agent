@@ -1,5 +1,8 @@
 import sys
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from unittest.mock import patch
 
 from scripts import verify_local
 
@@ -49,6 +52,50 @@ class VerifyLocalPlanTests(unittest.TestCase):
             verify_local.selected_profiles(["unit", "fast", "unit"]),
             ["unit", "fast"],
         )
+
+    def test_all_dry_run_keeps_coverage_without_duplicate_steps(self):
+        stdout = StringIO()
+        with redirect_stdout(stdout), patch.object(verify_local.subprocess, "run") as run:
+            self.assertEqual(verify_local.main(["--profile", "all", "--dry-run"]), 0)
+        run.assert_not_called()
+        plan = stdout.getvalue()
+        self.assertIn("[browser] covered by unit", plan)
+        self.assertNotIn("[browser] browser harness unit:", plan)
+        self.assertIn("[unit] python scripts:", plan)
+        self.assertIn("[optional] rust ignored only:", plan)
+        self.assertIn("-- --ignored --test-threads=2", plan)
+        self.assertNotIn("--include-ignored", plan)
+        self.assertIn("[optional] pdf preview worker:", plan)
+        self.assertNotIn("[optional-office]", plan)
+        self.assertIn("dry run: 10 steps in 3 profile(s)", plan)
+
+    def test_mixed_run_filters_overlap_even_when_unit_is_last_and_reports_failure(self):
+        def launch(command, **_kwargs):
+            return verify_local.subprocess.CompletedProcess(command, 7 if "--ignored" in command else 0)
+
+        stdout, stderr = StringIO(), StringIO()
+        with (redirect_stdout(stdout), redirect_stderr(stderr),
+              patch.object(verify_local.subprocess, "run", side_effect=launch) as run):
+            status = verify_local.main(["--profile", "browser", "--profile", "optional",
+                                        "--profile", "unit", "--profile", "browser"])
+        expected = [command for _, command in verify_local.profile_commands("optional")]
+        expected[0] = ["--ignored" if arg == "--include-ignored" else arg for arg in expected[0]]
+        expected.extend(command for _, command in verify_local.profile_commands("unit"))
+        self.assertEqual([call.args[0] for call in run.call_args_list], expected)
+        self.assertEqual(status, 1)
+        self.assertIn("rust ignored only: FAILED (7)", stderr.getvalue())
+        self.assertIn("1 of 7 steps failed", stderr.getvalue())
+
+    def test_without_unit_retains_browser_and_inclusive_rust(self):
+        stdout = StringIO()
+        with redirect_stdout(stdout), patch.object(verify_local.subprocess, "run") as run:
+            self.assertEqual(verify_local.main(["--profile", "browser", "--profile", "optional", "--dry-run"]), 0)
+        run.assert_not_called()
+        plan = stdout.getvalue()
+        self.assertIn("[browser] browser harness unit:", plan)
+        self.assertIn("[optional] rust include-ignored:", plan)
+        self.assertIn("-- --include-ignored --test-threads=2", plan)
+        self.assertIn("dry run: 3 steps in 2 profile(s)", plan)
 
     def test_unknown_profile_is_rejected(self):
         with self.assertRaises(ValueError):

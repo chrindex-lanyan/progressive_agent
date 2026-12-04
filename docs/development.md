@@ -318,11 +318,11 @@ TMPDIR="$PWD/tmp" python3 -B scripts/release_rc_acceptance.py \
 TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile fast      # fmt + clippy(-D warnings) + check_docs
 TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile unit      # Rust、WebUI（含静态渲染）、Python（含 DeepSeek 插件）
 TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile browser   # 浏览器烟测脚本自身单测（不启 Firefox）
-TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile optional  # Rust ignored + PDF worker 测试
-TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile all       # 顺序跑完以上四档
+TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile optional  # Rust 含 ignored + PDF worker 测试
+TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile all       # 合并以上四档，重叠用例只跑一次
 ~~~
 
-`--profile` 可重复传入，`--dry-run` 只打印命令。以下两个 Python 插件单测档**只在显式选择时运行**，不随 `optional` 或 `all` 自动启用。
+`--profile` 可重复传入，`--dry-run` 只打印命令。同一计划选了 `unit` 时，Python 脚本发现已覆盖 `browser` 的全部单测，不再独立启动；`optional` 只补跑 Rust 中标记为 `#[ignore]` 的用例，PDF worker 照常运行。单独选择各档的行为不变；`browser` 不启动 Firefox。以下两个 Python 插件单测档**只在显式选择时运行**，不随 `optional` 或 `all` 自动启用。
 
 - `optional-docs`：用已安装依赖的[文档插件虚拟环境](#document-plugin)运行。
 - `optional-office`：需要 Linux `bwrap`、已验证的 LibreOffice bundle、装有 `pypdf` 的 Python，以及原件和编辑件测试夹具（`original.*`、`edited.*`，各有 DOCX、XLSX、PPTX）。bundle 和夹具目录都必须在当前仓库的 `tmp/` 下。

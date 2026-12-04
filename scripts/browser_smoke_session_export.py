@@ -5,6 +5,10 @@ import json
 import zipfile
 
 import browser_smoke as base
+from browser_smoke_export_assets import archive_calls, verify_asset_pages
+
+
+_EXPORT_RPC = ('session.export', 'session.asset')
 
 
 def _sha256(path):
@@ -12,9 +16,20 @@ def _sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def _download_pages(trace, start, receipt):
+    builds = [call for call in trace if call['method'] == 'session.export']
+    base.require(len(builds) == 1 and builds[0]['rpc_index'] >= start and builds[0]['id'] == receipt['rpc_id'],
+                 'session export transfer did not have exactly one build from the trusted click')
+    binding = {'session_id': receipt['session_id'], 'export_id': receipt['operation_id']}
+    reference = {'bytes': receipt['bytes'], 'sha256': receipt['sha256']}
+    return verify_asset_pages([call for call in trace if call['method'] == 'session.asset'],
+                              builds[0]['rpc_index'] + 1, binding, reference, 'session export')
+
+
 def _download(ui, session_id, mode, downloads, core, temp):
-    ui.panel('#export-panel')
     before_options = ui.js('return window.smokeObservations.rpc.length;')
+    existing = set(downloads.glob('*.zip'))
+    ui.panel('#export-panel')
     ui.click('#export-btn')
     ui.check('export options available', """(([start,mode]) => {
       const rpc=window.smokeObservations.rpc.slice(start), opts=rpc.filter(c=>c.method==='session.export.options');
@@ -24,12 +39,16 @@ def _download(ui, session_id, mode, downloads, core, temp):
         && [...document.querySelector('#export-mode').options].some(o=>o.value===mode) && !document.querySelector('#export-start-btn').disabled;
     })(""" + json.dumps([before_options, mode]) + ')')
     ui.select('#export-mode', mode)
-    existing = set(downloads.glob('*.zip'))
-    start = ui.js('return window.smokeObservations.rpc.length;')
-    ui.click('#export-start-btn')
-    receipt = ui.check(mode + ' browser digest verified', """(([before,start,sid,mode]) => {
-      const rpc=window.smokeObservations.rpc, calls=rpc.slice(start).filter(c=>c.method==='session.export');
-      if(calls.length!==1 || rpc.slice(before,start).some(c=>c.method==='session.export'))return false;
+    base.require(not archive_calls(ui, *_EXPORT_RPC, cursor=before_options)
+                 and set(downloads.glob('*.zip')) == existing and not any(downloads.glob('*.part')),
+                 'session export built, read or downloaded while opening or choosing options')
+    start, _ = ui.click_with_rpc_cursor('#export-start-btn')
+    ui.report['stage'] = mode + ' export starts only after the trusted click'
+    base.require(all(call['rpc_index'] >= start for call in archive_calls(ui, *_EXPORT_RPC, cursor=before_options)),
+                 'session export build or asset request preceded the trusted click')
+    receipt = ui.check(mode + ' browser digest verified', """(([start,sid,mode]) => {
+      const calls=window.smokeObservations.rpc.slice(start).filter(c=>c.method==='session.export');
+      if(calls.length!==1)return false;
       const c=calls[0], p=c.params, r=c.result, a=r?.archive, status=document.querySelector('#export-status');
       if(!Number.isSafeInteger(c.id) || c.http!==200 || c.error || p?.session_id!==sid || p.redaction!==mode || typeof p.operation_id!=='string'
         || !p.operation_id || r?.export_id!==p.operation_id || r.redacted!==(mode==='metadata_only')
@@ -37,7 +56,7 @@ def _download(ui, session_id, mode, downloads, core, temp):
         || typeof r.filename!=='string' || !r.filename || !status.classList.contains('is-ok')
         || !status.textContent.includes(r.filename+' · sha256 校验通过 · '+a.bytes+' 字节'))return false;
       return {rpc_id:c.id,session_id:sid,operation_id:p.operation_id,filename:r.filename,bytes:a.bytes,sha256:a.sha256};
-    })(""" + json.dumps([before_options, start, session_id, mode]) + ')')
+    })(""" + json.dumps([start, session_id, mode]) + ')')
 
     def finished_download():
         new = set(downloads.glob('*.zip')) - existing
@@ -49,11 +68,17 @@ def _download(ui, session_id, mode, downloads, core, temp):
     archive = base.wait_for(mode + ' ZIP downloaded', finished_download)
     base.require(archive.name == receipt['filename'] and archive.stat().st_size == receipt['bytes']
                  and _sha256(archive) == receipt['sha256'], 'downloaded session ZIP differs from export receipt')
+    trace = archive_calls(ui, *_EXPORT_RPC, cursor=before_options)
+    lengths = _download_pages(trace, start, receipt)
     result = base.verify_archive(core, temp, archive)
     base.require(result.get('verified') is True and result.get('execution_authority') is False
                  and result.get('session_id') == session_id and result.get('bytes') == receipt['bytes']
                  and result.get('redacted') is (mode == 'metadata_only'), 'offline session export identity or authority mismatch')
-    return archive, result, receipt
+    base.require(archive_calls(ui, *_EXPORT_RPC, cursor=before_options) == trace
+                 and set(downloads.glob('*.zip')) == existing | {archive} and not any(downloads.glob('*.part')),
+                 'session export sent extra requests or downloads during offline verification')
+    base.require(_sha256(archive) == receipt['sha256'], 'session export ZIP changed during offline verification')
+    return archive, result, {**receipt, 'asset_page_bytes': lengths, 'trusted_start': True}
 
 
 def _record(ui, mode, result, receipt, label):

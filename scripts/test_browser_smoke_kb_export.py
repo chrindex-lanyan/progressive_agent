@@ -7,6 +7,7 @@ from unittest.mock import ANY, Mock, call, patch
 
 import browser_smoke as base
 import browser_smoke_kb_export as export
+from browser_smoke_export_assets import verify_asset_pages
 from browser_smoke_webui import Browser
 
 
@@ -107,7 +108,8 @@ class KbExportDownloadTests(unittest.TestCase):
 
     @staticmethod
     def check(pages, total=6):
-        return export._verify_asset_pages(pages, 10, 'first', total, 'a' * 64)
+        return verify_asset_pages(pages, 10, {'scope': 'workspace', 'export_id': 'first'},
+                                  {'bytes': total, 'sha256': 'a' * 64}, 'KB export')
 
     def test_download_accepts_contiguous_single_and_multiple_pages(self):
         self.assertEqual(self.check([self.page(length=6)]), [6])

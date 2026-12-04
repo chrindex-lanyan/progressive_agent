@@ -5,7 +5,55 @@ import time
 from pathlib import Path
 
 import browser_smoke as base
+from browser_smoke_export_assets import archive_calls
 from browser_smoke_viewport import capture_viewport_target, narrow_viewport
+from browser_smoke_workbench import Api
+
+
+_OPERATOR_ACTIONS = ('job.wait', 'job.cancel')
+
+
+def _job_state_matches(job, scope, waiting):
+    if not isinstance(job, dict) or job.get('id') != scope['job_id'] or job.get('session_id') != scope['session_id']:
+        return False
+    result, finished_at = job.get('result'), job.get('finished_at')
+    if waiting:
+        return job.get('status') == 'running' and result is None and finished_at is None
+    return (job.get('status') == 'cancelled' and job.get('reason') == 'user_cancelled'
+            and isinstance(finished_at, str) and bool(finished_at)
+            and isinstance(result, dict) and result.get('reaped') is True)
+
+
+def require_operator_receipt(calls, cursor, method, scope, prior):
+    base.require([call for call in calls if call['rpc_index'] < cursor] == prior,
+                 method + ' issued a request before its trusted click')
+    current = [call for call in calls if call['rpc_index'] >= cursor]
+    base.require(len(current) == 1, method + ' click must send exactly one job operator request')
+    call = current[0]
+    waiting = method == 'job.wait'
+    expected = {**scope, 'timeout_ms': 5000} if waiting else scope
+    result = call.get('result')
+    base.require(call.get('method') == method and call.get('params') == expected
+                 and call.get('http') == 200 and not (call.get('error') or call.get('transportError'))
+                 and isinstance(result, dict) and result.get('timed_out') is waiting
+                 and (waiting or result.get('cancel_requested') is not False)
+                 and _job_state_matches(result.get('job'), scope, waiting),
+                 method + ' requires a successful receipt for the selected job and session')
+    return call
+
+
+def read_operator_action(ui, api, cursor, method, scope, prior):
+    calls = archive_calls(ui, *_OPERATOR_ACTIONS)
+    receipt = require_operator_receipt(calls, cursor, method, scope, prior)
+    reply = api.rpc('job.status', scope)
+    job = reply.get('job') if isinstance(reply, dict) else None
+    waiting = method == 'job.wait'
+    base.require(_job_state_matches(job, scope, waiting)
+                 and job.get('finished_at') == receipt['result']['job'].get('finished_at'),
+                 method + ' receipt differs from the independent job.status readback')
+    return calls, {'method': method, **scope, 'rpc_cursor': cursor, 'rpc_index': receipt['rpc_index'],
+                   'rpc_id': receipt['id'], 'timed_out': waiting, 'readback_status': job['status'],
+                   'reaped': None if waiting else job['result']['reaped']}
 
 
 def exercise_jobs(ui, endpoint, token, workspace, fixture, output, report, observe):
@@ -80,12 +128,15 @@ def exercise_jobs(ui, endpoint, token, workspace, fixture, output, report, obser
                  'job output details caused an unbounded render/refresh loop')
     report['jobs']['idle_output_rpc_delta'] = output_calls_after - output_calls
 
-    ui.click(card + ' .job-actions button[data-cap="job.wait"]')
+    api = Api(endpoint, token)
+    wait_cursor, _ = ui.click_with_rpc_cursor(card + ' .job-actions button[data-cap="job.wait"]')
     ui.check('bounded wait expires without reexecution', """(() => {
       return document.querySelector('#jobs-status').textContent.includes('等待到期')
         &&document.querySelector('#jobs-status').textContent.includes('未重新执行')
         &&document.querySelector(""" + json.dumps(card) + """)?.querySelector('.badge')?.textContent==='运行中';
     })()""")
+    operator_calls, wait_receipt = read_operator_action(
+        ui, api, wait_cursor, 'job.wait', {'session_id': sid, 'job_id': job_id}, [])
     base.require((Path(workspace) / 'browser-job-runs').read_text() == 'run\n',
                  'bounded wait reran the background command')
     list_request_ok = ui.js("""return (() => {
@@ -155,17 +206,16 @@ def exercise_jobs(ui, endpoint, token, workspace, fixture, output, report, obser
     base.require(isinstance(cancel_id, str) and cancel_id, 'cancel browser job id missing')
     report['jobs']['cancel_job_id'] = cancel_id
     cancel_card = '#jobs-list .job-item[data-job-id="' + cancel_id + '"]'
-    ui.click(cancel_card + ' .job-actions button[data-cap="job.cancel"]')
+    cancel_cursor, _ = ui.click_with_rpc_cursor(cancel_card + ' .job-actions button[data-cap="job.cancel"]')
     ui.check('cancel returns terminal and reaped evidence', """(() => {
       const card=document.querySelector(""" + json.dumps(cancel_card) + """);
       return card?.querySelector('.badge')?.textContent==='已取消'&&card?.textContent.includes('进程已回收：是')
         &&document.querySelector('#jobs-status').textContent.includes('取消已结束')
         &&document.querySelector('#jobs-status').textContent.includes('进程已回收：是');
     })()""")
-    ui.check('job.cancel preserves terminal RPC status and reaping evidence', """(() => {
-      const cancel=window.smokeObservations.rpc.find(x=>x.method==='job.cancel'&&x.params.job_id===""" + json.dumps(cancel_id) + """&&x.result);
-      return cancel?.result.timed_out===false&&cancel.result.job?.status==='cancelled'&&cancel.result.job.result?.reaped===true;
-    })()""")
+    operator_calls, cancel_receipt = read_operator_action(
+        ui, api, cancel_cursor, 'job.cancel', {'session_id': sid, 'job_id': cancel_id}, operator_calls)
+    report['checks'].append('job.cancel preserves terminal RPC status and reaping evidence')
     base.require((Path(workspace) / 'browser-job-cancel-runs').read_text() == 'cancel\n',
                  'cancel fixture execution count differs')
     ui.check('jobs browser has no script errors or RPC failures', """(() => {
@@ -176,8 +226,6 @@ def exercise_jobs(ui, endpoint, token, workspace, fixture, output, report, obser
         &&!window.smokeObservations.rpc.some(x=>x.error||x.transportError);
     })()""")
     ui.check('cancel notice turn finished without another human prompt', "document.querySelector('#transcript-list').textContent.includes('JOB MODEL CANCEL NOTICE CONSUMED')&&document.querySelector('#run-active').textContent==='—'")
-    from browser_smoke_workbench import Api
-    api = Api(endpoint, token)
 
     def settled_state():
         state = api.rpc('session.state', {'session_id': sid})
@@ -188,7 +236,10 @@ def exercise_jobs(ui, endpoint, token, workspace, fixture, output, report, obser
     base.require(sorted(row['id'] for row in notices) == sorted([job_id, cancel_id])
                  and all(isinstance(row.get('consumed_by'), str) and row['consumed_by'] for row in notices),
                  'each terminal job must have exactly one consumed job_completion input')
-    base.require(fixture.count == 7, 'jobs fixture model request count differs')
+    base.require(archive_calls(ui, *_OPERATOR_ACTIONS) == operator_calls,
+                 'unexpected wait or cancel request after its operator step')
+    base.require(fixture.count == fixture.attempts == 7 and fixture.probes == 0,
+                 'jobs fixture model request or probe count differs')
     base.require(fixture.rejected == 0 and fixture.errors == 0,
                  'jobs fixture rejected/stream-error')
     report['jobs'].update({
@@ -197,7 +248,7 @@ def exercise_jobs(ui, endpoint, token, workspace, fixture, output, report, obser
         'cancel_reaped': True, 'cancel_notice_consumed_once': True,
         'narrow_438': narrow_size[0] == 438, 'narrow_viewport_css_px': narrow_size,
         'render_refresh_bounded': True, 'xss': False,
-        'operator_rpc_count': 5,
+        'operator_rpc_count': len(operator_calls), 'operator_actions': [wait_receipt, cancel_receipt],
     })
     report['checks'].extend([
         'jobs exact approval', 'jobs model continues after acceptance',

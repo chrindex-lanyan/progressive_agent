@@ -3802,3 +3802,207 @@ fn team_capabilities_kb_proposal_is_additive_and_defaults_false() {
     let old: progressive_agent::team::TeamCapabilities = serde_json::from_value(wire).unwrap();
     assert!(!old.kb_proposal);
 }
+
+#[tokio::test]
+async fn pr3_team_cutover_reconciles_original_ids_and_resumes_only_unstarted_auto_task() {
+    let fixture = fixture().await;
+    fixture.core.disable_skill_user_dir_for_test();
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let worker = fixture.member(session, "runner", None, "runner").await;
+    let assignee = fixture.member(session, "assignee", None, "").await;
+    let claimer = fixture.member(session, "claimer", None, "").await;
+    let assigned = fixture
+        .manual_task(session, assignee, "manual reservation", "", false)
+        .await;
+    let claimable = fixture
+        .call(
+            "team.task.save",
+            json!({"session_id":session,"subject":"claim without execution"}),
+        )
+        .await
+        .unwrap();
+    let claimed = fixture
+        .call(
+            "team.task.claim_next",
+            json!({"session_id":session,"member_id":claimer}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed["id"], claimable["id"]);
+    assert_eq!(claimed["status"], "in_progress");
+    assert_eq!(claimed["owner_member_id"], json!(claimer));
+
+    let gate = fixture.mock.gate_next();
+    let in_flight = fixture
+        .call(
+            "team.task.save",
+            json!({"session_id":session,"subject":"in-flight at cutover","assignment_mode":"auto"}),
+        )
+        .await
+        .unwrap();
+    fixture.wait_count(1).await;
+    // Only one worker can execute; its reply is held by the loopback mock.
+    let approved = fixture
+        .call(
+            "team.task.save",
+            json!({"session_id":session,"subject":"approved unstarted task","assignment_mode":"auto"}),
+        )
+        .await
+        .unwrap();
+    let view = fixture
+        .call("team.get", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let [dispatch] = view["activity"]["active_dispatches"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected the sole in-flight dispatch: {}", view["activity"]);
+    };
+    assert_eq!(dispatch["task_id"], in_flight["id"]);
+    assert_eq!(dispatch["member_id"], json!(worker));
+    assert_eq!(dispatch["status"], "running");
+    let id = |value: &Value| serde_json::from_value::<Uuid>(value.clone()).unwrap();
+    let (in_flight_id, approved_id) = (id(&in_flight["id"]), id(&approved["id"]));
+    let (run_id, dispatch_id) = (id(&dispatch["run_id"]), id(&dispatch["id"]));
+    assert_eq!(fixture.task(session, approved_id).await, approved);
+
+    fixture.core.drain_runtime(Duration::from_secs(2)).await;
+    drop(fixture.core);
+    gate.add_permits(1);
+    let workspace = fixture._temp.path().join("workspace");
+    let mut store = Storage::open(&fixture.data, &workspace).unwrap();
+    assert!(store.completion_list(session, 10).unwrap().is_empty());
+    let report = store.recover_team_dispatches("cutover-fixture").unwrap();
+    assert_eq!((report.orphaned_dispatches, report.orphaned_runs), (1, 1));
+    assert_eq!((report.released_claims, report.completions), (1, 1));
+    let tasks: BTreeMap<_, _> = store
+        .tasks(session)
+        .unwrap()
+        .into_iter()
+        .map(|task| (task.id, task))
+        .collect();
+    assert_eq!(tasks.len(), 4);
+    assert_eq!(json!(tasks[&id(&assigned["id"])]), assigned);
+    assert_eq!(json!(tasks[&approved_id]), approved);
+    let released = &tasks[&id(&claimed["id"])];
+    assert_eq!(released.assignment_mode, "manual");
+    assert_eq!(released.status, "pending");
+    assert_eq!(released.owner_member_id, None);
+    assert_eq!(tasks[&in_flight_id].status, "blocked");
+    assert_eq!(tasks[&in_flight_id].owner_member_id, None);
+    assert!(store.member_runs(session, assignee).unwrap().is_empty());
+    assert!(store.member_runs(session, claimer).unwrap().is_empty());
+    let runs = store.member_runs(session, worker).unwrap();
+    assert_eq!(runs.len(), 1, "approved work has never acquired a run");
+    assert_eq!(runs[0].id, run_id);
+    assert_eq!(runs[0].task_id, Some(in_flight_id));
+    assert_eq!(runs[0].dispatch_id, Some(dispatch_id));
+    assert_eq!(runs[0].error_kind.as_deref(), Some("orphaned"));
+    let completions = store.completion_list(session, 10).unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].run_id, run_id);
+    assert_eq!(completions[0].task_id, Some(in_flight_id));
+    assert_eq!(completions[0].status, "orphaned");
+    assert!(completions[0].notice_input_id.is_none());
+
+    let selection = ModelSelection {
+        provider_id: "mock".into(),
+        model_id: "mock".into(),
+    };
+    assert_eq!(
+        store
+            .auto_dispatch_candidate(session, Some(&selection))
+            .unwrap()
+            .unwrap()
+            .task
+            .id,
+        approved_id
+    );
+    let mut model = ModelDefinition::default();
+    model.wire_model = "mock-wire".into();
+    model.context_window = 32768;
+    model.max_output_tokens = 128;
+    let provider = ProviderDefinition {
+        name: "mock".into(),
+        profile: Profile::OpenAi,
+        base_url: fixture.mock.url.clone(),
+        api_key_env: String::new(),
+        api_key_file: fixture
+            ._temp
+            .path()
+            .join("provider.key")
+            .display()
+            .to_string(),
+        models: BTreeMap::from([("mock".into(), model)]),
+        ..ProviderDefinition::default()
+    };
+    let core = Core::new(store, 8);
+    core.configure_catalog_runtime(
+        Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap()),
+        ProviderCatalog {
+            default: Some(selection),
+            providers: BTreeMap::from([("mock".into(), provider)]),
+        },
+        PromptSettings::default(),
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    core.disable_skill_user_dir_for_test();
+    let report = core.recover_team_dispatches().await.unwrap();
+    assert_eq!((report.orphaned_runs, report.released_claims), (0, 0));
+    core.activate_services().unwrap();
+    core.start_team_coordinator().await.unwrap();
+    assert!(!core.team_dispatch_ready());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fixture.mock.count(), 1, "no new send before initialization");
+    assert!(task_dispatches(&fixture.data, approved_id).is_empty());
+
+    // Only this fixture's reconciled, unstarted auto task is approved to run.
+    // The orphan remains blocked; never requeue it or issue a manual invoke.
+    core.mark_initialized().unwrap();
+    let client = core
+        .handle(fixture.owner, "client.open", json!({"key":"team-invoke"}))
+        .await
+        .unwrap()["client_ref"]
+        .clone();
+    let fixture = Fixture {
+        core,
+        client,
+        ..fixture
+    };
+    fixture
+        .wait_task_status(session, approved_id, "completed")
+        .await;
+    let completed = fixture.task_completions(session, approved_id).await;
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0]["status"], "completed");
+    wait_consumed_input(&fixture, session, id(&completed[0]["notice_input_id"])).await;
+    assert_eq!(
+        fixture.mock.count(),
+        3,
+        "old request, approved request, approved notice"
+    );
+    assert_eq!(fixture.mock.rejected(), 0);
+    assert_eq!(
+        task_dispatches(&fixture.data, in_flight_id),
+        vec![(worker.to_string(), 1)],
+        "no second attempt for the old task"
+    );
+    let db = rusqlite::Connection::open(fixture.data.join("storage.sqlite3")).unwrap();
+    let old_status: String = db
+        .query_row(
+            "SELECT status FROM team_task_dispatches WHERE id=?1 AND task_id=?2",
+            rusqlite::params![dispatch_id.to_string(), in_flight_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(old_status, "orphaned");
+    assert_eq!(
+        fixture.task_completions(session, in_flight_id).await,
+        vec![json!(&completions[0])]
+    );
+}

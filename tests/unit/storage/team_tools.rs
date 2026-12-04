@@ -2860,6 +2860,55 @@ fn startup_recovery_settles_started_kb_interrupted_and_file_unknown() {
 }
 
 #[test]
+fn startup_recovery_preserves_bound_uninjected_delivery_without_requeueing_it() {
+    let (root, mut storage, session, member) = fixture();
+    let message = storage
+        .send_message(session, None, Some(member.id), "synthetic delivery")
+        .unwrap();
+    let (_, candidate) = storage
+        .pending_member_delivery(session, &BTreeSet::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(candidate, message.id);
+    let run = storage
+        .start_member_message_run(
+            session,
+            Uuid::new_v4(),
+            member.id,
+            &selection(),
+            &tool_limits(),
+            message.id,
+        )
+        .unwrap();
+    // Stop after durable admission, with no request or injection recorded.
+    drop(storage);
+    let mut storage =
+        Storage::open(&root.path().join("data"), &root.path().join("workspace")).unwrap();
+    let report = storage.recover_team_dispatches("new epoch").unwrap();
+    assert_eq!(report.orphaned_runs, 1);
+    let delivery = storage
+        .member_wait_result(session, MemberWaitTarget::Message(message.id))
+        .unwrap();
+    assert_eq!(delivery["message_id"], json!(message.id));
+    assert_eq!(delivery["run_id"], json!(run.id));
+    assert_eq!(delivery["status"], "orphaned");
+    assert_eq!(delivery["injected_at"], Value::Null);
+    assert_eq!(storage.message_receipt(message.id).unwrap(), (None, None));
+    assert!(
+        storage
+            .pending_member_delivery_sessions()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        storage
+            .pending_member_delivery(session, &BTreeSet::new())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn kb_member_tool_rows_replay_structurally_without_result_semantics() {
     let (_root, mut storage, session, member) = fixture();
     let run = start_tool(&mut storage, session, member.id);

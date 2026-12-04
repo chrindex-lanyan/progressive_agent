@@ -464,9 +464,14 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-native-beforeunload-stay"></a>
 
-**真正重载时，在 Firefox 原生离页弹框选择“留下”。** 另用[隔离启动器](../scripts/browser_smoke.py#L1215-L1294)和 Firefox ESR 153.8.0 聚焦验收，20 项通过。仅此运行在自有 Firefox 进程上启用回环 Remote Agent，创建带 `webSocketUrl` 的会话以保留弹框，仍由 Marionette 操作；Firefox 自己的弹框监听器只记录打开类型和关闭结果。真实键入步数 `37` 后调用 `location.reload()`，触发一次可信且被页面阻止的离页事件。Firefox 记录 `beforeunload` 打开、关闭时 `accepted: false`；地址、文档时间原点、打开的设置框和未保存草稿均不变。
+**真正重载时，在 Firefox 原生离页弹框选择“留下”。** 另用[隔离启动器](../scripts/browser_smoke.py#L1215-L1294)和 Firefox ESR 153.8.0 聚焦验收，20 项通过。该轮只在自有 Firefox 进程上启用回环 Remote Agent，创建带 `webSocketUrl` 的会话以保留弹框，仍由 Marionette 操作；Firefox 自己的弹框监听器只记录打开类型和关闭结果。真实键入步数 `37` 后调用 `location.reload()`，触发一次可信且被页面阻止的离页事件。Firefox 记录 `beforeunload` 打开、关闭时 `accepted: false`；地址、文档时间原点、打开的设置框和未保存草稿均不变。
 
-随后只接受应用内独立的“放弃未保存的设置”确认。干净重载没有任何新弹框，产生同一地址的新文档（导航类型 `reload`），重新读取的已保存修订和有效步数仍是 `0`、`0`。前后各观测到一次 Harness 读取，未观测到设置写入或页面错误；合成模型请求和探测均为零。未改变产品或常规烟测；未验收在离页弹框选择“离开”、关闭标签页或跨站导航。
+随后只接受应用内独立的“放弃未保存的设置”确认。干净重载没有任何新弹框，产生同一地址的新文档（导航类型 `reload`），重新读取的已保存修订和有效步数仍是 `0`、`0`。前后各观测到一次 Harness 读取，未观测到设置写入或页面错误；合成模型请求和探测均为零。未改变产品或常规烟测；该轮未验收[原生弹框选择“离开”](#browser-smoke-native-beforeunload-leave)、关闭标签页或跨站导航。
+
+<a id="browser-smoke-native-beforeunload-leave"></a>
+
+**真正重载时，在 Firefox 原生离页弹框选择“离开”。** 在当前开发构件上复用[隔离启动器](../scripts/browser_smoke.py#L1271-L1294)另测这一路径，Firefox ESR 153.8.0 通过 19 项。Remote Agent 同样只监听自有 Firefox 的回环端口。可信键入草稿 `37` 后直接请求重载，旧文档的唯一事件样本显示设置仍打开、草稿值和未保存标记仍在，可信 `beforeunload` 被页面阻止。浏览器弹框观察到 `beforeunload` 打开、`accepted: true` 关闭；没有应用内丢弃确认或第二个弹框。事件样本只用本标签页临时存储传过重载，读回后立即删除。
+地址未变，文档时间原点已变，导航类型为 `reload`，设置框未自动重开。认证保留，主动重开后发出一次新的 Harness 读取，成功读回原已保存修订 `0` 和有效步数 `0`，并非草稿 `37`。旧页观测、离页事件样本和新页重新挂观察后的窗口内均未见设置写入或页面错误；回环夹具零模型请求、零探测。只验同址重载的原生接受分支，不重跑“留下”、完整默认或深测，也不涵盖关标签、跨站或常规烟测路径。
 
 <a id="browser-smoke-deep-harness-conflict"></a>
 

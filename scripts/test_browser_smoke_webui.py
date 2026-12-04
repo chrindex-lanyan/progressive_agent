@@ -12,6 +12,8 @@ import uuid
 import unittest
 import warnings
 from collections.abc import Callable
+from contextlib import nullcontext, redirect_stderr
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call, patch
@@ -35,6 +37,113 @@ import browser_smoke_settings_layout as settings_layout  # noqa: E402
 import browser_smoke_skill_selection as skill_selection  # noqa: E402
 import browser_smoke_webui as webui  # noqa: E402
 from browser_smoke_kb_layout import snapshot_kb_438, snapshot_settings_438  # noqa: E402
+
+
+class CoreJourneyModeTests(unittest.TestCase):
+    def test_incompatible_scenarios_fail_before_launch(self):
+        for flag, value in (
+            ('PA_SMOKE_DEEP', '1'), ('PA_SMOKE_DISCOVERY_STRESS', '1'),
+            ('PA_SMOKE_JOBS', '1'), ('PA_SMOKE_EXPECT_OFFICE_PREVIEW', '1'),
+            ('PA_OFFICE_PREVIEW_HOME', '/configured/office'),
+        ):
+            errors = StringIO()
+            with (self.subTest(flag=flag), patch.dict(os.environ, {webui.CORE_JOURNEY_MODE: '1', flag: value}, clear=True),
+                  patch.object(sys, 'argv', ['browser_smoke_webui.py']), patch.object(webui.base, 'main') as launch,
+                  redirect_stderr(errors), self.assertRaises(SystemExit) as exited):
+                webui.main()
+            self.assertEqual(exited.exception.code, 2)
+            self.assertIn(webui.CORE_JOURNEY_MODE + ' must run separately from: ' + flag, errors.getvalue())
+            launch.assert_not_called()
+
+    def test_core_mode_reuses_default_fixture_and_allows_transport_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / 'fixture.toml'
+            config.write_text('', encoding='utf-8')
+            spawn = Mock()
+
+            class FakeOwnedProcess:
+                def __init__(self, *args):
+                    spawn(*args)
+
+            def fake_launch():
+                webui.base.OwnedProcess(['firefox', '--marionette'], directory, {})
+                self.assertEqual(webui.base.write_config(directory, 'core', 1), config)
+                return 0
+
+            env = {webui.CORE_JOURNEY_MODE: '1', 'PA_SMOKE_INGRESS_LOOPBACK': '1', 'PA_SMOKE_TOTAL_DEADLINE': '60'}
+            with (patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', ['browser_smoke_webui.py']),
+                  patch.object(webui.base, 'OwnedProcess', FakeOwnedProcess), patch.object(webui.base, 'tempfile'),
+                  patch.object(webui.base, 'write_config', return_value=config), patch.object(webui.base, 'exercise'),
+                  patch.object(webui.base, 'main', side_effect=fake_launch)):
+                self.assertEqual(webui.main(), 0)
+            spawn.assert_called_once_with(['firefox', '--marionette', '--remote-allow-system-access'], directory, {})
+            self.assertEqual(tomllib.loads(config.read_text(encoding='utf-8')), {
+                'runtime': {'cumulative': {'max_requests': 1000000}},
+            })
+
+    def test_only_core_mode_stops_after_the_shared_conversation_layout(self):
+        reached_settings = RuntimeError('reached next journey')
+        for env, extra_post in (
+            ({webui.CORE_JOURNEY_MODE: '1'}, False), ({webui.CORE_JOURNEY_MODE: '1'}, True),
+            ({}, False), ({'PA_SMOKE_DEEP': '1'}, False),
+        ):
+            core_only = webui.CORE_JOURNEY_MODE in env
+            events = []
+            fixture = SimpleNamespace(lock=nullcontext(), count=0, probes=0, rejected=0, errors=0, probe_rejected=0)
+
+            def recover(*args, deep):
+                fixture.count, fixture.probes = 5, 1
+                return None, None
+
+            def layout(*args):
+                events.append('layout')
+                if extra_post:
+                    fixture.count += 1
+
+            def page_check(label, _script):
+                if label == 'page and observed RPC errors zero':
+                    events.append('no errors')
+
+            fixtures = {name: Mock() for name in (
+                'exercise_current_session_history', 'capture_history_body', 'exercise_session_replay',
+                'exercise_full_export', 'exercise_metadata_export', 'exercise_default_slash_stop',
+                'exercise_default_session_lifecycle', 'exercise_session_model',
+            )}
+            fixtures.update(exercise_default_entry=Mock(return_value='first'),
+                            exercise_default_first_send=Mock(side_effect=lambda *args: setattr(fixture, 'count', 3)),
+                            enter_default_approval_session=Mock(return_value={'session_id': 'second'}),
+                            exercise_approval_recovery=Mock(side_effect=recover),
+                            exercise_conversation_layout=Mock(side_effect=layout),
+                            exercise_settings_entry=Mock(side_effect=reached_settings))
+            with (self.subTest(env=env, extra_post=extra_post), tempfile.TemporaryDirectory() as directory,
+                  patch.dict(os.environ, env, clear=True), patch.multiple(webui, **fixtures),
+                  patch('browser_smoke_workbench.Api')):
+                workspace, report = Path(directory), {'checks': []}
+                (workspace / 'doc.txt').write_text('before', encoding='utf-8')
+                ui = Mock()
+                ui.check.side_effect = page_check
+                args = (ui, 'http://127.0.0.1', 'fixture', workspace, None, None, None, fixture, workspace, report)
+                if core_only:
+                    if extra_post:
+                        with self.assertRaisesRegex(webui.base.Failure, 'unexpected model POST count'):
+                            webui.exercise_ui(*args)
+                        self.assertEqual(events, ['layout'])
+                    else:
+                        webui.exercise_ui(*args)
+                        self.assertIn('final exactly five POST and one GET', report['checks'])
+                        self.assertEqual(events, ['layout', 'no errors'])
+                    self.assertEqual(report['journey'], 'core-conversation')
+                    self.assertIs(report['boundaries']['full_wiring'], False)
+                    fixtures['exercise_settings_entry'].assert_not_called()
+                else:
+                    with self.assertRaises(RuntimeError) as caught:
+                        webui.exercise_ui(*args)
+                    self.assertIs(caught.exception, reached_settings)
+                    self.assertNotIn('journey', report)
+                    self.assertEqual(events, ['no errors', 'layout'])
+                    fixtures['exercise_settings_entry'].assert_called_once()
+                fixtures['exercise_conversation_layout'].assert_called_once_with(args[0], workspace)
+                self.assertEqual(fixtures['exercise_approval_recovery'].call_args.kwargs, {'deep': 'PA_SMOKE_DEEP' in env})
 
 
 class BrowserTypingTests(unittest.TestCase):

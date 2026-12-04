@@ -101,6 +101,8 @@ from browser_smoke_team_queue import (
 from browser_smoke_usage import capture_history_body, exercise_history_usage, exercise_session_replay
 from browser_smoke_viewport import narrow_viewport
 
+CORE_JOURNEY_MODE = 'PA_SMOKE_CORE_JOURNEY'
+
 # Required operator capabilities for this fixture; unrelated additions are allowed.
 FULL_WIRING_REQUIRED_CAPABILITIES = (
     'session.create', 'session.list', 'session.get', 'session.events',
@@ -985,6 +987,7 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
 
 def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report):
     deep_enabled = os.environ.get('PA_SMOKE_DEEP') == '1'
+    core_only = os.environ.get(CORE_JOURNEY_MODE) == '1'
     expected_requests = 5
     # This slice runs only the isolated local mock provider. Keep the report
     # explicit about the coverage it does not claim: no real S1, no legacy
@@ -992,6 +995,9 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     boundaries = {'provider': 'local mock', 'real_s1': False,
                   'old_core_firefox': False, 'full_m5': False}
     report['boundaries'] = boundaries
+    if core_only:
+        report['journey'] = 'core-conversation'
+        boundaries['full_wiring'] = False
 
     def count(expected, label, probes=None):
         report['stage'] = label
@@ -1051,11 +1057,19 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     reselect(sid2)
     exercise_session_replay(ui, sid2, 2, workspace, fixture, expected_posts=5)
     ui.close_inspector()
-    count(5, 'final exactly five POST and one GET', 1)
-    with fixture.lock:
-        base.require(fixture.rejected == 0 and fixture.errors == 0 and fixture.probe_rejected == 0, 'fixture errors or rejected requests')
-    ui.check('page and observed RPC errors zero', "window.smokeObservations.errors===0&&!window.smokeObservations.rpc.some(x=>x.error||x.transportError)")
+    def check_conversation_terminal():
+        count(5, 'final exactly five POST and one GET', 1)
+        with fixture.lock:
+            base.require(fixture.rejected == 0 and fixture.errors == 0 and fixture.probe_rejected == 0,
+                         'fixture errors or rejected requests')
+        ui.check('page and observed RPC errors zero', "window.smokeObservations.errors===0&&!window.smokeObservations.rpc.some(x=>x.error||x.transportError)")
+
+    if not core_only:
+        check_conversation_terminal()
     exercise_conversation_layout(ui, output)
+    if core_only:
+        check_conversation_terminal()
+        return
     caps_now, settings_tabs = exercise_settings_entry(ui, output, fixture, report, count)
 
     exercise_history_usage(ui, fixture, report, count, api=api, session_id=sid2)
@@ -1498,10 +1512,18 @@ def main():
     args, _ = parser.parse_known_args()
     session_modes = {ACTIVITY_STATUS_MODE, ANTHROPIC_THINKING_DISPLAY_MODE, FORM_ALIGNMENT_MODE, APPROVAL_DOCK_MODE,
                      AUTO_TITLE_MODE, CHROME_PRUNE_MODE, GOAL_MODE, THINKING_MODE, 'PA_SMOKE_PRIMARY_IMAGE'}
-    active_modes = {key for key, value in os.environ.items() if value == '1'
-                    and key.startswith('PA_SMOKE_') and not key.startswith('PA_SMOKE_EXPECT_')
-                    and key not in {'PA_SMOKE_TOTAL_DEADLINE', 'PA_SMOKE_INGRESS_LOOPBACK'}}
-    default_journey = active_modes <= {'PA_SMOKE_DEEP', 'PA_SMOKE_DISCOVERY_STRESS'}
+    requested_modes = {key for key, value in os.environ.items() if value == '1'
+                       and key.startswith('PA_SMOKE_')
+                       and key not in {'PA_SMOKE_TOTAL_DEADLINE', 'PA_SMOKE_INGRESS_LOOPBACK'}}
+    active_modes = {key for key in requested_modes if not key.startswith('PA_SMOKE_EXPECT_')}
+    core_only = CORE_JOURNEY_MODE in active_modes
+    if core_only:
+        conflicts = requested_modes - {CORE_JOURNEY_MODE}
+        if os.environ.get('PA_OFFICE_PREVIEW_HOME'):
+            conflicts.add('PA_OFFICE_PREVIEW_HOME')
+        if conflicts:
+            parser.error(CORE_JOURNEY_MODE + ' must run separately from: ' + ', '.join(sorted(conflicts)))
+    uses_default_fixture = core_only or active_modes <= {'PA_SMOKE_DEEP', 'PA_SMOKE_DISCOVERY_STRESS'}
     if active_modes & session_modes and len(active_modes) > 1:
         parser.error('run the requested session scenario separately: ' + ', '.join(sorted(active_modes)))
     output = (args.output or base.ROOT / 'tmp' / ('ui-smoke-webui-' + time.strftime('%Y%m%d-%H%M%S'))).resolve()
@@ -1520,7 +1542,7 @@ def main():
             if skills_fixture_enabled() and '--config' in argv:
                 # Only the owned Core sees the temporary HOME containing user skills.
                 env = {**env, 'HOME': str(Path(cwd) / 'home')}
-            if '--marionette' in argv and (default_journey or active_modes in (
+            if '--marionette' in argv and (uses_default_fixture or active_modes in (
                     {QUESTIONS_ENV}, {'PA_SMOKE_IMAGES'}, {'PA_SMOKE_IMAGE_UPLOADS'}, {'PA_SMOKE_AUTOMATIONS'})
                     or active_modes & {ACTIVITY_STATUS_MODE, FORM_ALIGNMENT_MODE, SEARCH_ALLOW_MODE, SKILLS_ENV, JOBS_ENV,
                                        'PA_SMOKE_WORKSPACE_LIFECYCLE', 'PA_SMOKE_WORKSPACE_HISTORY',
@@ -1615,7 +1637,7 @@ def main():
 
         base.write_config = write_config_with_session_controls
     if (jobs_fixture_enabled() or skills_fixture_enabled() or ACTIVITY_STATUS_MODE in active_modes
-            or default_journey):
+            or uses_default_fixture):
         write_scenario_config = base.write_config
 
         def write_config_with_fixed_request_sequence(temp, core, mock_port, ingress=None):

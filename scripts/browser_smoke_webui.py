@@ -1029,7 +1029,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     ui.panel('#model-panel')
     ui.check('highlight stays enabled without a redundant local switch', "!document.querySelector('#code-highlight')&&document.querySelector('.msg-assistant pre code')?.textContent===" + json.dumps(base.CODE) + "&&document.querySelectorAll('.code-keyword').length>0")
     doc_bytes, doc_mtime = (workspace / 'doc.txt').read_bytes(), (workspace / 'doc.txt').stat().st_mtime_ns
-    snapshots = exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)
+    snapshots = exercise_session_replay(ui, sid1, 3, workspace, fixture, api=api, expected_posts=3)
     full_export = exercise_full_export(ui, sid1, downloads, core, temp, snapshots)
 
     def read_session_state() -> dict[str, Any]:
@@ -1044,9 +1044,9 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                                        reselect=reselect, stopped=stopped, count=count)
 
     exercise_session_model(ui, output, stopped, count, session_id=sid1, read_state=read_session_state)
-    exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)
+    exercise_session_replay(ui, sid1, 3, workspace, fixture, api=api, expected_posts=3)
     exercise_metadata_export(ui, sid1, downloads, core, temp, full_export)
-    exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)
+    exercise_session_replay(ui, sid1, 3, workspace, fixture, api=api, expected_posts=3)
 
     scope = enter_default_approval_session(ui, api, sid1, fixture)
     sid2 = scope['session_id']
@@ -1056,7 +1056,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     ui.check('first session tool history intact', "document.querySelectorAll('.msg-tool').length===2")
     base.require((workspace / 'doc.txt').read_bytes() == doc_bytes and (workspace / 'doc.txt').stat().st_mtime_ns == doc_mtime, 'first session file changed')
     reselect(sid2)
-    exercise_session_replay(ui, sid2, 2, workspace, fixture, expected_posts=5)
+    exercise_session_replay(ui, sid2, 2, workspace, fixture, api=api, expected_posts=5)
     ui.close_inspector()
     def check_conversation_terminal():
         count(5, 'final exactly five POST and one GET', 1)

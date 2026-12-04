@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import browser_smoke as base
@@ -175,47 +177,102 @@ def capture_history_body(ui, output):
         ui.report['history_body_viewport'] = measured
 
 
-def exercise_session_replay(ui, session_id, n, workspace, fixture, *, expected_posts, fixture_name: str = 'doc.txt'):
-    ui.panel('#export-panel')
+def _replay_journal(api: Api, scope: dict[str, str]) -> list[dict[str, Any]]:
+    # These fixtures have fewer than 100 events. Fail closed on a byte- or
+    # count-truncated page rather than treating a partial journal as complete.
+    page = api.rpc('session.events', {**scope, 'after_seq': '0', 'window': True, 'limit': 100})
+    events = page.get('events')
+    base.require(page.get('has_more') is False and isinstance(events, list) and events
+                 and page.get('next_seq') == str(len(events))
+                 and all(event.get('session_id') == scope['session_id'] and event.get('seq') == str(seq)
+                         for seq, event in enumerate(events, 1)),
+                 'replay needs the complete scoped fixture journal from sequence one')
+    return events
+
+
+def exercise_session_replay(ui: Browser, session_id: str, n: int, workspace: Path, fixture: base.Fixture,
+                            *, api: Api, expected_posts: int, fixture_name: str = 'doc.txt') -> list[dict[str, str]]:
+    scope = {'session_id': session_id}
     doc = workspace / fixture_name
-    mtime = doc.stat().st_mtime_ns
-    with fixture.lock:
-        attempts, probes, rejected_probes = fixture.attempts, fixture.probes, fixture.probe_rejected
-    start = ui.js('return window.smokeObservations.rpc.length;')
-    ui.click('#replay-btn')
-    reply = ui.check(f'{n} matching read-only replay snapshots', """(([start, sid, n]) => {
-      const calls=window.smokeObservations.rpc.slice(start).filter(c=>c.method==='session.replay');
-      if(calls.length!==1)return false;
-      const call=calls[0], r=call.result;
-      if(call.http!==200 || call.error || call.params?.session_id!==sid || r?.session_id!==sid
-        || !Array.isArray(r.requests) || r.requests.length!==n)return false;
-      const root=document.querySelector('#replay-result'), rows=root.querySelectorAll('.replay-item');
-      const badges=[...root.querySelectorAll('.replay-summary .badge')].map(b=>b.textContent);
-      if(rows.length!==n || !['可回放：是','已访问网络：否','已调用工具：否'].every(s=>badges.includes(s)))return false;
-      if(n===0 && ![...root.querySelectorAll('p.hint')].some(p=>p.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})
-        && p.textContent==='没有请求快照，未进行逐请求比对'))return false;
-      const match=r.requests.every(({snapshot_event_id:id,rebuilt_sha256:sha},i)=>{
-        const row=rows[i];
-        return typeof id==='string' && id.length>0 && /^[0-9a-f]{64}$/.test(sha)
-          && row.querySelector('.badge')?.textContent==='匹配：是'
-          && [...row.querySelectorAll('p')].some(p=>p.textContent==='快照事件 ID：'+id)
-          && row.querySelector('.replay-sha')?.textContent==='重建 SHA-256：'+sha;
-      });
-      return match && {rpc_id:call.id, result:r};
-    })(""" + json.dumps([start, session_id, n]) + ')')
-    result = reply['result']
-    label = 'replay RPC preserves boolean evidence'
+
+    def file_state():
+        return doc.stat().st_mtime_ns, doc.read_bytes()
+
+    def provider_counts():
+        with fixture.lock:
+            return fixture.count, fixture.attempts, fixture.probes, fixture.probe_rejected
+
+    observed_from = ui.js('return window.smokeObservations.rpc.length;')
+    original_file, counts = file_state(), provider_counts()
+    journal = _replay_journal(api, scope)
+    snapshots = [{'event_id': e['event_id'], 'sha256': (e.get('payload') or {}).get('request_sha256')}
+                 for e in journal if e['type'] == 'request.snapshot']
+    base.require(len(snapshots) == n and all(isinstance(q['event_id'], str) and q['event_id']
+                 and isinstance(q['sha256'], str) and re.fullmatch('[0-9a-f]{64}', q['sha256']) for q in snapshots)
+                 and len({q['event_id'] for q in snapshots}) == n,
+                 'replay fixture must contain the distinct frozen snapshots and digests')
+
+    ui.panel('#export-panel')
+    clicked_at, _ = ui.click_with_rpc_cursor('#replay-btn')
+    base.require(clicked_at >= observed_from, 'replay RPC window changed before the trusted click')
+
+    def observed_replay():
+        end, early, calls = ui.js("""
+          const [start,click]=arguments, rpc=window.smokeObservations.rpc;
+          const isReplay=c=>c.method==='session.replay';
+          return [rpc.length,rpc.slice(start,click).some(isReplay),rpc.slice(click).filter(isReplay)];
+        """, observed_from, clicked_at)
+        base.require(not early, 'session.replay request preceded the trusted click')
+        base.require(len(calls) <= 1, 'native replay must issue exactly one session.replay request')
+        if calls and ('http' in calls[0] or calls[0].get('transportError') is not None):
+            return calls[0], end
+        return None
+
+    rows_label = f'{n} matching read-only replay snapshots'
+    ui.report['stage'] = rows_label
+    call, _ = base.wait_for('receipt from the trusted replay click', observed_replay)
+    result = call.get('result')
+    base.require(call.get('http') == 200 and call.get('error') is None and call.get('transportError') is None
+                 and call.get('params') == scope and isinstance(result, dict) and result.get('session_id') == session_id,
+                 'native replay needs a successful receipt for the selected session')
+    boolean_label = 'replay RPC preserves boolean evidence'
+    requests = result.get('requests')
     base.require(result.get('replayable') is True and result.get('network_called') is False
-                 and result.get('tools_called') is False and all(q.get('matches') is True for q in result['requests']), label)
-    ui.report['checks'].append(label)
-    label = 'replay has no model side effects'
-    with fixture.lock:
-        base.require((fixture.count, fixture.attempts, fixture.probes, fixture.probe_rejected)
-                     == (expected_posts, attempts, probes, rejected_probes), label)
-    base.require(doc.stat().st_mtime_ns == mtime, 'replay modified fixture')
-    ui.report['checks'].append(label)
-    snapshots = [{'event_id': q['snapshot_event_id'], 'sha256': q['rebuilt_sha256']} for q in result['requests']]
+                 and result.get('tools_called') is False and isinstance(requests, list)
+                 and all(isinstance(q, dict) and q.get('matches') is True for q in requests), boolean_label)
+    base.require([{'event_id': q.get('snapshot_event_id'), 'sha256': q.get('rebuilt_sha256')} for q in requests] == snapshots,
+                 'replay receipt does not match the ordered frozen journal snapshots')
+
+    base.wait_for(rows_label, lambda: ui.js("""
+      const [sid,snapshots]=arguments, root=document.querySelector('#replay-result');
+      const visible=e=>e?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
+      // The active session can be absent from the filtered sidebar after restore.
+      if(document.querySelector('#manage-session-id')?.value!==sid
+        || !visible(root) || !document.querySelector('#replay-status.is-ok'))return false;
+      const rows=root.querySelectorAll('.replay-item');
+      const badges=[...root.querySelectorAll('.replay-summary .badge')].filter(visible).map(b=>b.textContent);
+      if(rows.length!==snapshots.length || !['可回放：是','已访问网络：否','已调用工具：否'].every(s=>badges.includes(s)))return false;
+      if(snapshots.length===0 && ![...root.querySelectorAll('p.hint')].some(p=>visible(p)
+        && p.textContent==='没有请求快照，未进行逐请求比对'))return false;
+      return snapshots.every(({event_id:id,sha256:sha},i)=>{
+        const row=rows[i], badge=row.querySelector('.badge'), hash=row.querySelector('.replay-sha');
+        return visible(row) && visible(badge) && badge.textContent==='匹配：是'
+          && [...row.querySelectorAll('p')].some(p=>visible(p) && p.textContent==='快照事件 ID：'+id)
+          && visible(hash) && hash.textContent==='重建 SHA-256：'+sha;
+      });
+    """, session_id, snapshots))
+
+    base.require(_replay_journal(api, scope) == journal, 'read-only replay changed the scoped fixture journal')
+    base.require(file_state() == original_file, 'replay modified fixture')
+    effects_label = 'replay has no model side effects'
+    base.require(counts[0] == expected_posts and provider_counts() == counts, effects_label)
+    readback = observed_replay()
+    base.require(readback is not None and readback[0] == call,
+                 'native replay receipt changed through the independent readback')
+    ui.report['checks'].extend((rows_label, boolean_label, effects_label))
     ui.report.setdefault('session_replays', []).append({
-        'rpc_id': reply['rpc_id'], 'session_id': session_id, 'snapshots': snapshots,
+        'rpc_id': call['id'], 'session_id': session_id, 'snapshots': snapshots,
+        'panel_baseline': observed_from, 'trusted_click_cursor': clicked_at, 'readback_cursor': readback[1],
+        'journal_events': len(journal), 'journal_unchanged': True,
     })
     return snapshots

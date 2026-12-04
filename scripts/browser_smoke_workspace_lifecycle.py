@@ -121,7 +121,9 @@ def exercise_workspace_lifecycle(ui, endpoint, token, workspace, fixture, output
     ui.check('workspace restore does not restore attached authority', "document.querySelectorAll('#root-grant-list li').length===0&&!document.querySelector('#root-grant-create').disabled")
     ui.close_inspector()
     ui.check('workspace restored session remains stopped and idle', "document.querySelector('#control-chips').textContent.includes('用户停止：是')&&document.querySelector('#run-active').textContent==='—'&&!document.querySelector('#resume-btn').disabled")
-    exercise_session_replay(ui, session_id, 0, note.parent, fixture, expected_posts=0, fixture_name=note.name)
+    from browser_smoke_workbench import Api
+    exercise_session_replay(ui, session_id, 0, note.parent, fixture, api=Api(endpoint, token),
+                            expected_posts=0, fixture_name=note.name)
     report['checks'].append('workspace preserved history remains replayable')
     ui.driver.switch_to_window(second)
     ui.check('workspace restore reaches peer without choosing a session', "!document.querySelector('#create-session-btn').disabled&&!document.querySelector('#session-list .is-selected')")

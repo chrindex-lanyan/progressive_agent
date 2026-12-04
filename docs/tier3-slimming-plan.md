@@ -119,6 +119,12 @@
 
 A 的两项顺序、依赖、`done` 完成时间、`blocked` 等待条件和正文留白原样保留，两条 `tasknode.updated` 事件与写入收条相符。查询前后 A 的一条输入、一次已完成运行和 29 条会话事件不变；B 无输入或运行，两条会话事件不变；两边都无在途运行或 Team 任务。自有回环连接前后相同。三次本地模型请求只用于准备 A，读取阶段未新增请求或探测；临时数据已清理，未重跑 `stdio` 或早先的回环矩阵。本次不覆盖重启、多工作区非空计划或混版。
 
+<a id="pr-0-workbench-nonempty-plan"></a>
+
+**手动 Workbench 上的多工作区非空计划补证。** 沿用同一对构件；WebUI 用 `--workbench-connect` 连接自有 Core Host 的私有 Unix 套接字，这不是[受管 Loopback 握手](architecture-review.md#managed-loopback-retirement)。两个 Worker 各有一个合成会话，只有 A 通过计划工具把两项计划从修订 0 写到 1，B 保持修订 0 的空计划。两会话停控后，另一鉴权客户端用 `plan.get`、`session.plan.get` 和 `tasknode.list` 查询：六笔正确选区均为 HTTP 200，A 的完整 JSON 等于本轮工具写入收条，B 的完整 JSON 等于 B 自己的初始空计划。
+
+再用三种读名分别双向错配 `X-PA-Workspace` 与会话 ID：六笔均为 HTTP 200、JSON-RPC `-32021`（`session not found`，无 `result`）；用 A 的会话 ID 调 `tasknode.list` 而省略选区头，返回 HTTP 400。两边的停控状态、输入、运行、Team 任务以及完整会话事件页（A 29 条、B 2 条）前后不变。三次本地模型请求只为准备 A，查询未新增请求或探测。私有套接字和两 Worker 在查询前后没有变更，退出后确认两 Worker 均已结束并清理夹具。未重跑空计划矩阵，不覆盖受管 Workbench 启动、其他短名或混版，也不构成退役批准。
+
 <a id="pr-0-board-write-compatibility"></a>
 
 **黑板写短名补证。** 沿用同一对 Core/WebUI 构件，经上述单工作区鉴权 HTTP 和 `stdio` 桥，在一个停控的合成会话内，分别用 `board.acquire`、`board.put`、`board.release` 及其 `team.` 规范名编辑两个新键。两组各 8 笔（4 次成功、4 次拒绝，均为 HTTP 200）。[存储读回](../src/storage/team.rs#L3293-L3330)经另一个鉴权客户端确认，同一条目修订从 1 到 2，历史只留下「创建／更新」两条，正文的换行和首尾空白不变，释放后读不到活动锁。

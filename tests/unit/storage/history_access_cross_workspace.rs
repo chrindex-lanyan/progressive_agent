@@ -137,6 +137,7 @@ fn cross_workspace_history_read_preserves_public_scope_and_requires_manual_renew
     let grant = f.allow(f.source, ReadTarget::SessionHistory, operation);
     let (sources, metadata_audit) = f.read(HistoryQuery::Sources).unwrap();
     assert_eq!(sources["sources"][0]["workspace_id"], json!(f.foreign));
+    assert_eq!(sources["local_candidates"], json!([]));
     assert_eq!(metadata_audit.payload["version"], 4);
     assert_eq!(
         metadata_audit.payload["cross_read_authorizations"],

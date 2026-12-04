@@ -313,7 +313,8 @@ impl RuntimeService {
             return super::root_tools::call(self, session, run, step, slot, args).await;
         }
         if super::history_tools::NAMES.contains(&slot.name.as_str()) {
-            return super::history_tools::call(self, session, run, step, slot, args).await;
+            return super::history_tools::call(self, session, run, step, slot, snapshot, args)
+                .await;
         }
         if crate::recall::NAMES.contains(&slot.name.as_str()) {
             if !step.settings.compaction.enabled {

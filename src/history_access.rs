@@ -1616,6 +1616,15 @@ impl HistoryAccess {
             .state
             .lock()
             .map_err(|_| denied("grant_registry_unavailable"))?;
+        self.check_consumer_state(&state, workspace, consumer)
+    }
+
+    fn check_consumer_state(
+        &self,
+        state: &State,
+        workspace: Uuid,
+        consumer: Uuid,
+    ) -> Result<(), RpcError> {
         if state.loaded.get(&consumer) != Some(&workspace) {
             return Err(denied("session_history_provenance_unloaded"));
         }
@@ -1623,10 +1632,26 @@ impl HistoryAccess {
             return Err(denied("session_history_lifecycle_pending"));
         }
         if let Some(sources) = state.dependencies.get(&consumer) {
-            self.match_sources(&state, workspace, consumer, sources)
+            self.match_sources(state, workspace, consumer, sources)
                 .map_err(|_| denied("session_history_context_revoked"))?;
         }
         Ok(())
+    }
+
+    /// Storage already holds its worker lock. A catalog-only receipt has no
+    /// admitted sources, but still rechecks the consumer before committing.
+    pub(crate) fn commit_history_catalog<T>(
+        &self,
+        workspace: Uuid,
+        consumer: Uuid,
+        audit: impl FnOnce() -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| denied("grant_registry_unavailable"))?;
+        self.check_consumer_state(&state, workspace, consumer)?;
+        audit()
     }
 
     pub(crate) fn check_loaded_consumer(&self, consumer: Uuid) -> Result<(), RpcError> {

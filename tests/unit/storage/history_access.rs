@@ -974,3 +974,185 @@ fn model_history_omits_core_typed_injections_but_preserves_direct_text_and_refs(
         .unwrap();
     assert_eq!(hit_ids(&after_restart), direct_ids);
 }
+
+#[test]
+fn history_sources_discovers_local_candidates_without_authorizing_reads() {
+    let (root, data, workspace) = setup();
+    let foreign_workspace = root.path().join("foreign-workspace");
+    std::fs::create_dir(&foreign_workspace).unwrap();
+    Storage::open(&data, &foreign_workspace)
+        .unwrap()
+        .create_session(Uuid::new_v4(), "foreign candidate")
+        .unwrap();
+
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let consumer = store.create_session(Uuid::new_v4(), "reader").unwrap();
+    let source = store
+        .create_session(Uuid::new_v4(), "private title")
+        .unwrap();
+    let archived = store
+        .create_session(Uuid::new_v4(), "archived candidate")
+        .unwrap();
+    store
+        .apply_session_action(archived.id, Uuid::new_v4(), SessionAction::Archive)
+        .unwrap();
+    let text = "secret source text";
+    let original = committed(
+        &mut store,
+        draft(
+            source.id,
+            "user.message",
+            json!({"message":{"role":"user","content":text}}),
+        ),
+    );
+    drop(store);
+
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let prepared_operation = Uuid::new_v4();
+    let prepared = store
+        .create_session(prepared_operation, "prepared candidate")
+        .unwrap();
+    // Model the durable interruption after the journal append but before the
+    // creation operation finishes. Do this after open, which repairs such rows.
+    assert_eq!(
+        store
+            .db
+            .execute(
+                "UPDATE operations SET state='prepared' WHERE operation_id=?1",
+                [prepared_operation.to_string()],
+            )
+            .unwrap(),
+        1
+    );
+    let access = HistoryAccess::default();
+    let deps = store.history_dependencies(consumer.id).unwrap();
+    assert!(deps.is_empty());
+    access
+        .load_dependencies(consumer.workspace_id, consumer.id, deps)
+        .unwrap();
+    let run = Uuid::new_v4();
+    let read = |store: &mut Storage, access: &HistoryAccess, run, query| {
+        store.read_session_history(request(consumer.id, run, query), access, &|| Ok(()))
+    };
+    let (listed, audit) = read(&mut store, &access, run, HistoryQuery::Sources).unwrap();
+    assert_eq!(listed["sources"], json!([]));
+    assert_eq!(
+        listed["local_candidates"],
+        json!([{"session_id":source.id,"workspace_id":consumer.workspace_id}])
+    );
+    assert_eq!(listed["local_candidates_truncated"], false);
+    assert!(!listed.to_string().contains(text));
+    assert!(!listed.to_string().contains("private title"));
+    assert_eq!(audit.kind, "audit.note");
+    assert_eq!(audit.payload["action"], "session_history_read");
+    assert_eq!(audit.payload["version"], 2);
+    assert_eq!(audit.payload["method"], "history.sources");
+    assert_eq!(audit.payload["run_id"], json!(run));
+    for field in ["source_permissions", "grant_ids", "source_session_ids"] {
+        assert_eq!(audit.payload[field], json!([]), "{field}");
+    }
+
+    let discovered: Uuid =
+        serde_json::from_value(listed["local_candidates"][0]["session_id"].clone()).unwrap();
+    let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+    let event = || {
+        HistoryQuery::Event(
+            serde_json::from_value(json!({
+                "session_id":discovered,"event_id":original.event_id,"expected_text_sha256":hash
+            }))
+            .unwrap(),
+        )
+    };
+    let artifacts = HistoryQuery::ArtifactList(
+        serde_json::from_value(json!({"session_id":discovered,"cursor":null,"limit":5})).unwrap(),
+    );
+    for query in [search(discovered), event(), artifacts] {
+        assert!(read(&mut store, &access, run, query).is_err());
+    }
+    for _ in 1..4 {
+        read(&mut store, &access, run, HistoryQuery::Sources).unwrap();
+    }
+    assert!(store.history_dependencies(consumer.id).unwrap().is_empty());
+    assert!(!access.has_dependencies(consumer.id));
+
+    drop(store);
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let recovered = HistoryAccess::default();
+    recovered
+        .load_dependencies(
+            consumer.workspace_id,
+            consumer.id,
+            store.history_dependencies(consumer.id).unwrap(),
+        )
+        .unwrap();
+    let quota = read(&mut store, &recovered, run, HistoryQuery::Sources).unwrap_err();
+    assert_eq!(quota.code, crate::wire::CONFLICT);
+    assert_eq!(quota.message, "session history run quota exhausted");
+    assert!(!recovered.has_dependencies(consumer.id));
+    assert!(read(&mut store, &recovered, Uuid::new_v4(), event()).is_err());
+
+    // Reopening completed the interrupted creation, so it is now a candidate
+    // even when another source has an explicit grant.
+    let candidate = store.get_session(prepared.id).unwrap();
+    let (_, grant) = allow(&recovered, &store, consumer.id, discovered);
+    let granted_run = Uuid::new_v4();
+    let (listed, audit) = read(&mut store, &recovered, granted_run, HistoryQuery::Sources).unwrap();
+    assert_eq!(listed["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sources"][0]["session_id"], json!(discovered));
+    assert_eq!(listed["sources"][0]["title"], "private title");
+    assert_eq!(
+        listed["local_candidates"],
+        json!([{"session_id":candidate.id,"workspace_id":consumer.workspace_id}])
+    );
+    let permission = crate::history_access::SourcePermission::history(discovered);
+    assert_eq!(audit.payload["grant_ids"], json!([grant]));
+    assert_eq!(audit.payload["source_session_ids"], json!([discovered]));
+    assert_eq!(audit.payload["source_permissions"], json!([permission]));
+    assert_eq!(
+        store.history_dependencies(consumer.id).unwrap(),
+        [permission].into()
+    );
+    let (found, _) = read(&mut store, &recovered, granted_run, search(discovered)).unwrap();
+    assert_eq!(found["matches"][0]["event_id"], json!(original.event_id));
+    let (found, _) = read(&mut store, &recovered, granted_run, event()).unwrap();
+    assert_eq!(found["text"], text);
+}
+
+#[test]
+fn history_sources_truncates_only_when_local_candidates_exceed_sixteen() {
+    let (_root, data, workspace) = setup();
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let consumer = store.create_session(Uuid::new_v4(), "reader").unwrap();
+    let access = HistoryAccess::default();
+    access
+        .load_dependencies(
+            consumer.workspace_id,
+            consumer.id,
+            store.history_dependencies(consumer.id).unwrap(),
+        )
+        .unwrap();
+    let run = Uuid::new_v4();
+    let mut eligible = std::collections::BTreeSet::new();
+    for count in 1..=17 {
+        let candidate = store.create_session(Uuid::new_v4(), "candidate").unwrap();
+        eligible.insert((candidate.created_at, candidate.id));
+        if count < 16 {
+            continue;
+        }
+        let (listed, _) = store
+            .read_session_history(
+                request(consumer.id, run, HistoryQuery::Sources),
+                &access,
+                &|| Ok(()),
+            )
+            .unwrap();
+        let expected = eligible
+            .iter()
+            .rev()
+            .take(16)
+            .map(|(_, id)| json!({"session_id":id,"workspace_id":consumer.workspace_id}))
+            .collect::<Vec<_>>();
+        assert_eq!(listed["local_candidates"], json!(expected));
+        assert_eq!(listed["local_candidates_truncated"], count > 16);
+    }
+}

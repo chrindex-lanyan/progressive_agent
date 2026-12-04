@@ -7,8 +7,18 @@ pub(super) async fn record_artifact_call(f: &Fixture, run: Uuid, step: &Step, sl
         .snapshot(f.session, run, step, "main", Vec::new(), None)
         .await
         .unwrap();
+    record_call_for_snapshot(f, run, step, snapshot.0, slot).await;
+}
+
+async fn record_call_for_snapshot(
+    f: &Fixture,
+    run: Uuid,
+    step: &Step,
+    snapshot: Uuid,
+    slot: &CallSlot,
+) {
     f.runtime.append(f.session, "model.response", json!({"run_id":run,"step_id":step.id,"purpose":"main",
-        "snapshot_event_id":snapshot.0,"call_slots":[slot],
+        "snapshot_event_id":snapshot,"call_slots":[slot],
         "message":{"role":"assistant","content":null,"tool_calls":[{"id":slot.provider_tool_id,"type":"function","function":{"name":slot.provider_tool_name,"arguments":slot.raw_arguments}}]}})).await.unwrap();
 }
 
@@ -450,6 +460,119 @@ async fn session_history_queued_read_rechecks_revocation_after_start_permit() {
         !history
             .iter()
             .any(|e| e.payload["action"] == "session_history_read")
+    );
+}
+
+#[tokio::test]
+async fn session_history_catalog_requires_owning_main_snapshot_but_no_grant() {
+    let f = fixture(
+        Vec::new(),
+        RuntimeSettings {
+            context_budget_tokens: Some(100_000),
+            ..Default::default()
+        },
+    )
+    .await;
+    // The persisted ReadOnly policy allows this read-only navigation; it
+    // grants neither source text nor artifacts.
+    f.runtime
+        .set_permission_mode(
+            f.session,
+            Uuid::new_v4(),
+            0,
+            crate::permission::PermissionMode::ReadOnly,
+            false,
+        )
+        .await
+        .unwrap();
+    let (run, step) = admission_owner(&f).await;
+    assert!(!step.history_read && !step.artifact_read);
+    let not_offered = f
+        .runtime
+        .snapshot(f.session, run, &step, "main", Vec::new(), None)
+        .await
+        .unwrap();
+    let (access, source, workspace) = source(&f).await;
+    let prefix = f.runtime.main_prefix(f.session, &step).await.unwrap();
+    let history_tools: Vec<_> = prefix
+        .tools
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .filter(|name| name.starts_with("history_"))
+        .collect();
+    assert_eq!(history_tools, ["history_sources"]);
+
+    let catalog_slot = || CallSlot {
+        index: 0,
+        provider_tool_id: Uuid::new_v4().to_string(),
+        call_id: Uuid::new_v4(),
+        primary_result_event_id: Uuid::new_v4(),
+        name: "history.sources".into(),
+        provider_tool_name: "history_sources".into(),
+        raw_arguments: "{}".into(),
+    };
+    let denied = catalog_slot();
+    record_call_for_snapshot(&f, run, &step, not_offered.0, &denied).await;
+    f.runtime
+        .call_from_snapshot(f.session, run, &step, &denied, Some((not_offered.0, false)))
+        .await
+        .unwrap();
+    let step = f.runtime.begin_step(f.session, run).await.unwrap();
+    let main = f
+        .runtime
+        .snapshot(f.session, run, &step, "main", Vec::new(), None)
+        .await
+        .unwrap();
+    let catalog = catalog_slot();
+    record_call_for_snapshot(&f, run, &step, main.0, &catalog).await;
+    f.runtime
+        .call_from_snapshot(f.session, run, &step, &catalog, Some((main.0, false)))
+        .await
+        .unwrap();
+    let next = f.runtime.begin_step(f.session, run).await.unwrap();
+    let main = f
+        .runtime
+        .snapshot(f.session, run, &next, "main", Vec::new(), None)
+        .await
+        .unwrap();
+    let read = slot(source);
+    record_call_for_snapshot(&f, run, &next, main.0, &read).await;
+    f.runtime
+        .call_from_snapshot(f.session, run, &next, &read, Some((main.0, false)))
+        .await
+        .unwrap();
+    let history = events(&f).await;
+    assert_eq!(result(&history, denied.call_id)["status"], "denied");
+    let found = result(&history, catalog.call_id);
+    assert_eq!(found["status"], "completed");
+    assert_eq!(found["result"]["sources"], json!([]));
+    assert_eq!(
+        found["result"]["local_candidates"],
+        json!([{"session_id":source,"workspace_id":workspace}])
+    );
+    assert_eq!(result(&history, read.call_id)["status"], "denied");
+    let audits: Vec<_> = history
+        .iter()
+        .filter(|e| e.payload["action"] == "session_history_read")
+        .collect();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].payload["call_id"], json!(catalog.call_id));
+    assert_eq!(audits[0].payload["grant_ids"], json!([]));
+    assert!(!access.has_dependencies(f.session));
+    assert!(f.mock.requests.lock().unwrap().is_empty());
+
+    f.runtime
+        .lock()
+        .sessions
+        .get_mut(&f.session)
+        .unwrap()
+        .team_read_only = true;
+    let restricted = f.runtime.main_prefix(f.session, &next).await.unwrap();
+    assert!(
+        !restricted
+            .tools
+            .iter()
+            .any(|tool| { tool["function"]["name"] == "history_sources" })
     );
 }
 

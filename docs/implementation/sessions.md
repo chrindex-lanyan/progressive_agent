@@ -183,20 +183,26 @@ R-04 当前范围支持主模型按显式 Grant 读取同一数据目录内其�
 
 跨 workspace 创建还须明确提交 source_workspace_id、confirm=true 和非空 UUID operation_id；source_workspace_id 必须与当前 workspace 不同。省略它仍只允许同 workspace 来源，不根据会话 ID 自动扩大范围。同 workspace 请求不能附带确认或 operation_id。Core 在实际存储工作者上核验来源的 canonical 身份与生命周期，在线读取不切换 Store 身份。
 
-每个跨 workspace Grant 最多保留一次待使用读取授权，以 read_operation_id 表示；用完后保留 Grant，使已经读入的内容仍可进入后续模型请求。每次新搜索、翻页、原文片段、产物列表或产物片段，均须人工提交新的 operation_id。重复同一操作不补充次数，撤销后旧操作不能重建 Grant；待使用时再次确认不叠加次数。每客户端最多记住 128 个不同跨 workspace 确认操作，达到上限后须重新登录；这个操作账本不随最近 128 条变更记录的淘汰而丢失。history.sources 和 history.artifact.sources 只列出已授权元数据，不消耗新的读取次数，但仍检查传递来源并提交审计。
+每个跨 workspace Grant 最多保留一次待使用读取授权，以 read_operation_id 表示；用完后保留 Grant，使已经读入的内容仍可进入后续模型请求。每次新搜索、翻页、原文片段、产物列表或产物片段，均须人工提交新的 operation_id。重复同一操作不补充次数，撤销后旧操作不能重建 Grant；待使用时再次确认不叠加次数。每客户端最多记住 128 个不同跨 workspace 确认操作，达到上限后须重新登录；这个操作账本不随最近 128 条变更记录的淘汰而丢失。`history.sources` 和 `history.artifact.sources` 中已授权来源的元数据不消耗新的跨区读取次数，但仍核对传递来源并提交审计；未授权候选另见[来源发现](#history-source-discovery)。
 
 未指定 `lifetime` 的旧授权只存内存，登出、客户端关闭、接入退出及关机清理授权与本次登录记录。若接入声明 `grant.session_history.session_lifetime`，经认证的人工接入可为同工作区两个活动会话调用 `grant.grant`，额外指定 `lifetime:"session"`，且只能授予 `session_history` 的 `read`。来源工作区 ID、确认次数、工具产物、工作区附加根和成员记录均不属于这一授权。会话级授权持久化，重登、重连、Core 重启不需要重新授予；人工接入可持 grant_id 和 `lifetime:"session"` 撤销，即使创建它的登录已经退出。会话级授权在任一端会话归档、删除或工作区归档时失效，恢复不会重建。生命周期屏障在实际存储工作者上生效；排队的旧授权请求不能跨越生命周期或客户端关闭。模型不能创建或撤销授权，已进入上下文的正文仍按原来源/传递依赖规则复核。
 
 | 模型工具 | 权限与输入 |
 | --- | --- |
-| history.sources | session_history；空对象，列出授权来源会话/工作区 ID 和最多 64 UTF-8 字节标题。 |
+| history.sources | 空对象；`sources` 列出 `session_history` 已授权来源的会话／工作区 ID 和最多 64 UTF-8 字节标题，`local_candidates` 另列未授权的同区候选 ID。 |
 | history.search | session_history；来源 session_id、字面量 query、可选 cursor；limit 默认/最大 5，snippet_bytes 为 64..256，默认 256。 |
 | history.event.get | session_history；来源 session_id、event_id、必填 expected_text_sha256、UTF-8 offset、max_bytes（默认 2048，1..4096）。 |
 | history.artifact.sources | session_artifacts；空对象，仅列出产物授权来源会话及工作区 ID。 |
 | history.artifact.list | session_artifacts；来源 session_id、可选 cursor、limit（默认 5，1..5）；返回事件、产物位置、工具名、指纹、字节数和文本类型。 |
 | history.artifact.get | session_artifacts；来源 session_id、event_id、artifact_index、expected_sha256、UTF-8 offset、max_bytes（默认 2048，1..4096）。 |
 
-wire 名将点替换为下划线，如 history_artifact_get。六个工具共用每 Run 最多 4 次成功读取、16 KiB 序列化结果预算；工作从入队前计时最多 2 秒，并受工具次数、取消及运行时间预算约束。正文搜索和产物列表每页扫描最多 1000 个事件、1 MiB 正文/元数据；验证资产共用 32 MiB 读取上限。产物列表游标绑定工作区、会话及冻结的 journal 截止点，能从同一结果内继续，不纳入后来追加的事件。无进展、无效游标或 UTF-8 切分明确失败。Step 按两类当前授权分别冻结 schema；help 和执行使用同一范围，稍后授予仅影响后续 Step。
+wire 名将点替换为下划线，如 history_artifact_get。六个工具共用每 Run 最多 4 次成功读取、16 KiB 序列化结果预算；工作从入队前计时最多 2 秒，并受工具次数、取消及运行时间预算约束。正文搜索和产物列表每页扫描最多 1000 个事件、1 MiB 正文/元数据；验证资产共用 32 MiB 读取上限。产物列表游标绑定工作区、会话及冻结的 journal 截止点，能从同一结果内继续，不纳入后来追加的事件。无进展、无效游标或 UTF-8 切分明确失败。正文与产物工具仍按两类当前授权分别冻结 schema；help 和执行使用所属主请求的工具范围，稍后授予只影响后续 Step 的正文或产物能力。
+
+<a id="history-source-discovery"></a>
+
+**来源发现不是正文权限。** 新的正常主请求可以在没有任何会话 Grant 时提供 `history.sources`，但不会给原本没有它的受保护续接前缀强加工具；执行核对调用所属主请求快照，而不是只看模型能否使用工具。目录之外的 `history.search`、`history.event.get` 和产物工具仍需现行显式授权。`local_candidates` 只包含当前 canonical 工作区内其他已完成创建且 active 的会话 ID 和工作区 ID，不包含标题、正文或产物；已在 `sources` 中的会话不重复列入。最多列 16 个候选，按创建时间和 ID 倒序，`local_candidates_truncated` 指示还有候选未列出。成员及 Team 只读消息轮不继承此能力。
+
+只有候选、没有已授权来源时，目录仍提交绑定 run/step/call 的 v2 审计并计入历史读取配额，但来源和 Grant 列表为空，不给会话累计来源依赖；重启后只能恢复配额记录，不能据此恢复正文权限。显式来源和跨区逐次正文确认不变。
 
 <a id="history-text-ownership"></a>
 
@@ -208,7 +214,7 @@ wire 名将点替换为下划线，如 history_artifact_get。六个工具共用
 
 **输入来源不等于消息角色。** Team 消息、Team 自动和手工运行完成通知、后台作业完成通知，为在接收会话内续接而使用 `user.message`，不等于接收会话独立提交了正文。模型读其他会话时按持久化的类型排除这四类输入，不按正文标记或角色猜测。`user` 和 `operator_verification` 仍走原正文校验；未标记或未识别类型的记录也不改变原投影校验。这不证明所有 `user` 记录都是即时手输，例如既有定时请求也可以用已保存的用户提示生成该类型。[四类输入回归](../../tests/unit/storage/history_access.rs#L733-L976)使用生产渲染器生成合成记录，从人工检索及缓存预热，到模型搜索、按指纹读取和重开临时库，核对同字节的独立提交仍可读。
 
-人工历史、来源会话自身的上下文与回放、产物路径和现行授权／传递依赖不变。现有切片只隔开自动回读与上述类型化输入，还没有启用同工作区免授予。
+人工历史、来源会话自身的上下文与回放、产物路径和现行授权／传递依赖不变。当前已隔开自动回读与上述类型化输入，并在模型目录中单独提供同区候选；同工作区正文免显式授权尚未启用。
 
 产物仅来自 file.read、command.execute 的主会话 tool.result：必须具有匹配 run/step/call/plan_hash 的 intent 和 started，以及相同 primary_result_event_id。只取 Core 规范化结果顶层 artifacts 中的 text/plain; charset=utf-8 条目；用户/模型正文、嵌套 result.artifacts、迟到结果和成员记录不能声明产物。读取必须同时匹配来源、事件、位置和指纹，journal 和资产读取均固定到授权来源 workspace；缺失或损坏的来源资产不能借用当前 workspace 的同哈希副本。整份资产核验 SHA-256、大小和 UTF-8 后才返回有界片段。产物是保存时的历史文本，不代表当前工作区文件；二进制、Office/PDF、图片和任意资产 hash 入口不在本范围。
 

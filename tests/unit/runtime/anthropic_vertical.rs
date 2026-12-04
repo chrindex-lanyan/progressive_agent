@@ -1637,6 +1637,9 @@ async fn anthropic_protected_legacy_chain_continues_without_web_read_discovery()
     assert!(!super::web_read_tools::legacy_fixture::active(f.session));
 
     reopen_thinking_fixture(&mut f).await;
+    // A live catalog must also leave this admitted tool prefix intact.
+    f.runtime
+        .install_history_access(Arc::new(crate::history_access::HistoryAccess::default()));
     assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
     submit(&f, "continue after web read rollout").await;
     done(&f).await;
@@ -1647,6 +1650,7 @@ async fn anthropic_protected_legacy_chain_continues_without_web_read_discovery()
     let help = tools.iter().find(|tool| tool["name"] == "help").unwrap();
     assert!(help.to_string().contains("file_read"));
     assert!(!requests[1]["tools"].to_string().contains("web_read"));
+    assert!(!requests[1]["tools"].to_string().contains("history_sources"));
     assert!(!requests[1]["tools"].to_string().contains("get_system_time"));
     assert!(!requests[1]["tools"].to_string().contains("subagent_run"));
     assert!(!requests[1]["tools"].to_string().contains("blackboard_"));

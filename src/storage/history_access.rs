@@ -336,6 +336,10 @@ impl Storage {
                     | "kb.global.proposal.create_new"
                     | "kb.global.item.delete"
             );
+            // A catalog with no explicitly granted sources records quota and
+            // result integrity, not any authority to open the listed IDs.
+            let catalog_only =
+                audit.method == "history.sources" && audit.version == 2 && permissions.is_empty();
             if (audit.version == 6) != global_write
                 || if global_write {
                     audit
@@ -345,13 +349,13 @@ impl Storage {
                     audit.write_grant_id.is_some()
                 }
                 || !valid_cross_authorizations(&audit, &permissions)
-                || permissions.is_empty()
+                || (permissions.is_empty() && !catalog_only)
                 || permissions.len() > crate::history_access::MAX_SOURCES_PER_CONSUMER
                 || permissions.iter().collect::<BTreeSet<_>>().len() != permissions.len()
                 || source_ids != audit.source_session_ids.iter().copied().collect()
                 || audit.workspace_id != workspace
                 || audit.consumer_session_id != consumer
-                || (audit.version < 3 && audit.source_session_ids.is_empty())
+                || (audit.version < 3 && audit.source_session_ids.is_empty() && !catalog_only)
                 || permissions
                     .iter()
                     .any(|p| !p.valid_for(workspace, consumer))
@@ -400,7 +404,7 @@ impl Storage {
                 )
                 || (audit.version == 1 && audit.method.starts_with("history.artifact."))
                 || (audit.version < 3 && audit.method.starts_with("root."))
-                || (audit.method.starts_with("history.") && source_ids.is_empty())
+                || (audit.method.starts_with("history.") && source_ids.is_empty() && !catalog_only)
                 || if audit.method == "root.document.inspect" {
                     audit.version != 3
                         || permissions.len() != 1
@@ -441,6 +445,52 @@ impl Storage {
         Ok(audits)
     }
 
+    fn local_history_candidates(
+        &self,
+        consumer: Uuid,
+        granted: &BTreeSet<SourcePermission>,
+        check: &dyn Fn() -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<(Vec<Value>, bool), RpcError> {
+        const LIMIT: usize = 16;
+        // Only this worker's canonical workspace is considered. Session
+        // preparation inserts active rows before creation finishes, so require
+        // a committed creation. Project only IDs, never titles or journal data.
+        let workspace = self.workspace_id;
+        let mut stmt = self
+            .db
+            .prepare_cached(
+                "SELECT s.id FROM sessions s JOIN session_metadata m ON m.session_id=s.id
+                 WHERE s.workspace_id=?1 AND s.id<>?2 AND m.lifecycle='active'
+                   AND EXISTS (SELECT 1 FROM operations o WHERE o.session_id=s.id
+                               AND o.workspace_id=s.workspace_id AND o.state='completed')
+                 ORDER BY s.created_at DESC,s.id DESC LIMIT ?3",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    workspace.to_string(),
+                    consumer.to_string(),
+                    (LIMIT + 1 + granted.len()) as i64
+                ],
+                |row| uuid_column(row, 0),
+            )
+            .map_err(storage_error)?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            check()?;
+            let id = row.map_err(storage_error)?;
+            if granted.iter().any(|source| source.session_id() == Some(id)) {
+                continue;
+            }
+            if candidates.len() == LIMIT {
+                return Ok((candidates, true));
+            }
+            candidates.push(json!({"session_id":id,"workspace_id":workspace}));
+        }
+        Ok((candidates, false))
+    }
+
     /// Runs only on the actual blocking worker. The store mutex keeps the
     /// canonical read and its provenance audit together; no body leaves before
     /// the audit commits. Effective permissions remain exclusively in memory.
@@ -451,7 +501,7 @@ impl Storage {
         check: &dyn Fn() -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<(Value, JournalEvent), RpcError> {
         use crate::history_access::{
-            AUDIT_ACTION, AccessAudit, HistoryQuery, MAX_SOURCES_PER_CONSUMER,
+            AUDIT_ACTION, AccessAudit, AccessGrant, HistoryQuery, MAX_SOURCES_PER_CONSUMER,
         };
         let consumer = context.consumer;
         check()?;
@@ -471,6 +521,7 @@ impl Storage {
             ));
         }
         let target = context.query.target();
+        let catalog = matches!(context.query, HistoryQuery::Sources);
         let content = !matches!(
             context.query,
             HistoryQuery::Sources | HistoryQuery::ArtifactSources
@@ -490,7 +541,11 @@ impl Storage {
         };
         // Authorize roots before inspecting their private provenance metadata.
         let check_sources = |sources: &BTreeSet<_>| {
-            access.check_history_sources(workspace, consumer, sources, content)
+            if catalog && sources.is_empty() {
+                access.check_consumer(workspace, consumer)
+            } else {
+                access.check_history_sources(workspace, consumer, sources, content)
+            }
         };
         check_sources(&roots)?;
         let mut required = roots.clone();
@@ -576,7 +631,14 @@ impl Storage {
                     }
                     rows.push(json!({"session_id":source,"workspace_id":scope,"target":target,"title":&info.title[..end],"title_truncated":end<info.title.len()}));
                 }
-                json!({"sources":rows,"historical_evidence":true,"instruction_authority":"none"})
+                let mut result = json!({"sources":rows,"historical_evidence":true,"instruction_authority":"none"});
+                if catalog {
+                    let (candidates, truncated) =
+                        self.local_history_candidates(consumer, &roots, check)?;
+                    result["local_candidates"] = json!(candidates);
+                    result["local_candidates_truncated"] = json!(truncated);
+                }
+                result
             }
             HistoryQuery::Search(args) => {
                 let scope = source_workspace(args.session_id)?;
@@ -615,55 +677,54 @@ impl Storage {
         }
         let cross = required.iter().any(SourcePermission::is_cross_workspace);
         let global_kb = required.iter().any(SourcePermission::is_global_kb);
-        let event = access.commit_history_read(
-            workspace,
-            consumer,
-            &required,
-            content,
-            |grants, authorizations| {
-                let audit = AccessAudit {
-                    action: AUDIT_ACTION.into(),
-                    version: if global_kb {
-                        5
-                    } else if cross {
-                        4
-                    } else if required.iter().any(|p| p.session_id().is_none()) {
-                        3
-                    } else {
-                        2
-                    },
-                    workspace_id: workspace,
-                    consumer_session_id: consumer,
-                    source_session_ids: grants
-                        .iter()
-                        .filter_map(|grant| grant.source.session_id())
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect(),
-                    source_permissions: Some(required.iter().cloned().collect()),
-                    cross_read_authorizations: (cross || global_kb).then_some(authorizations),
-                    write_grant_id: None,
-                    grant_ids: grants.iter().map(|grant| grant.grant_id).collect(),
-                    run_id: context.run,
-                    step_id: context.step,
-                    call_id: context.call,
-                    method: method.into(),
-                    result_bytes: bytes.len() as u64,
-                    result_sha256: format!("{:x}", Sha256::digest(&bytes)),
-                };
-                match self.append(EventDraft {
-                    event_id: Uuid::new_v4(),
-                    session_id: consumer,
-                    kind: "audit.note".into(),
-                    created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
-                    payload: serde_json::to_value(audit).map_err(storage_error)?,
-                }) {
-                    AppendOutcome::Committed(event) => Ok(event),
-                    AppendOutcome::RejectedBeforeWrite(error)
-                    | AppendOutcome::Indeterminate { error, .. } => Err(error),
-                }
-            },
-        )?;
+        let mut audit = |grants: Vec<AccessGrant>, authorizations| {
+            let audit = AccessAudit {
+                action: AUDIT_ACTION.into(),
+                version: if global_kb {
+                    5
+                } else if cross {
+                    4
+                } else if required.iter().any(|p| p.session_id().is_none()) {
+                    3
+                } else {
+                    2
+                },
+                workspace_id: workspace,
+                consumer_session_id: consumer,
+                source_session_ids: grants
+                    .iter()
+                    .filter_map(|grant| grant.source.session_id())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                source_permissions: Some(required.iter().cloned().collect()),
+                cross_read_authorizations: (cross || global_kb).then_some(authorizations),
+                write_grant_id: None,
+                grant_ids: grants.iter().map(|grant| grant.grant_id).collect(),
+                run_id: context.run,
+                step_id: context.step,
+                call_id: context.call,
+                method: method.into(),
+                result_bytes: bytes.len() as u64,
+                result_sha256: format!("{:x}", Sha256::digest(&bytes)),
+            };
+            match self.append(EventDraft {
+                event_id: Uuid::new_v4(),
+                session_id: consumer,
+                kind: "audit.note".into(),
+                created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
+                payload: serde_json::to_value(audit).map_err(storage_error)?,
+            }) {
+                AppendOutcome::Committed(event) => Ok(event),
+                AppendOutcome::RejectedBeforeWrite(error)
+                | AppendOutcome::Indeterminate { error, .. } => Err(error),
+            }
+        };
+        let event = if catalog && required.is_empty() {
+            access.commit_history_catalog(workspace, consumer, || audit(Vec::new(), Vec::new()))?
+        } else {
+            access.commit_history_read(workspace, consumer, &required, content, audit)?
+        };
         check()?;
         Ok((result, event))
     }

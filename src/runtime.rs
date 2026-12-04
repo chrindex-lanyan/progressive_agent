@@ -57,6 +57,7 @@ pub(crate) mod root_image_tools;
 mod root_rules;
 mod root_tools;
 mod ssh_tools;
+mod subagent;
 pub use progress::CAPABILITIES as PROGRESS_CAPABILITIES;
 mod questions;
 mod recovery;
@@ -2732,6 +2733,7 @@ fn wire_tool_name(name: &str) -> &str {
         "context.event.get" => "context_event_get",
         "progress.get" => "progress_get",
         "goal.get" => "goal_get",
+        subagent::NAME => "subagent_run",
         "team.member.create" => "team_member_create",
         "team.message.send" => "team_message_send",
         "team.member.wait" => "team_member_wait",
@@ -2798,6 +2800,7 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "context_event_get" => "context.event.get",
         "progress_get" => "progress.get",
         "goal_get" => "goal.get",
+        "subagent_run" => subagent::NAME,
         "team_member_create" => "team.member.create",
         "team_message_send" => "team.message.send",
         "team_member_wait" => "team.member.wait",

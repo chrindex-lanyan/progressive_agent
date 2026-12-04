@@ -1648,6 +1648,7 @@ async fn anthropic_protected_legacy_chain_continues_without_web_read_discovery()
     assert!(help.to_string().contains("file_read"));
     assert!(!requests[1]["tools"].to_string().contains("web_read"));
     assert!(!requests[1]["tools"].to_string().contains("get_system_time"));
+    assert!(!requests[1]["tools"].to_string().contains("subagent_run"));
     assert_eq!(requests[0]["system"], requests[1]["system"]);
     assert!(
         !requests[1]["system"]

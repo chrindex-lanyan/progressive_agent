@@ -224,6 +224,7 @@ impl Ledger {
                                 | "context_summary"
                                 | "auto_approval"
                                 | "member"
+                                | "subagent"
                                 | "kb_organization"
                         )
                         || admission.request_bytes == 0

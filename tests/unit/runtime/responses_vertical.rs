@@ -1501,14 +1501,20 @@ async fn team_mode_dynamic_keeps_legacy_help_across_toolless_anchor() {
             .iter()
             .any(|name| name == "team_member_create")
     );
-    assert_eq!(requests[2]["tool_choice"], "none");
     assert!(
-        !requests[3]["tool_choice"]["tools"]
+        help["parameters"]["properties"]["names"]["items"]["enum"]
             .as_array()
             .unwrap()
+            .contains(&json!("subagent_run"))
+    );
+    assert_eq!(requests[2]["tool_choice"], "none");
+    let restored = requests[3]["tool_choice"]["tools"].as_array().unwrap();
+    assert!(
+        !restored
             .iter()
             .any(|tool| tool["name"] == "team_member_create")
     );
+    assert!(restored.iter().any(|tool| tool["name"] == "subagent_run"));
     assert_eq!(
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true

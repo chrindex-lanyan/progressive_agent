@@ -29,6 +29,9 @@ pub(super) struct PrefixLayout {
     /// Exact wire definitions owned by a validated protected response. These
     /// are compatibility data, never the current execution registry.
     frozen_tools: Option<Vec<Value>>,
+    /// A tool-less dynamic Responses turn does not drop earlier definitions.
+    /// Remember whether its protected chain already offered delegation.
+    subagent_in_prefix: bool,
     /// Exact raw prompt bytes (if recorded) and composed system string from the
     /// same validated protected snapshot, used only for compatibility probes.
     frozen_system: Option<(Option<Vec<u8>>, String)>,
@@ -39,6 +42,7 @@ impl PrefixLayout {
         Self {
             title_version: version,
             frozen_tools: None,
+            subagent_in_prefix: true,
             frozen_system: None,
             command_example: prompts::CommandExample::Policy,
             follow_user_language: version != TitleVersion::Legacy,
@@ -157,6 +161,44 @@ enum GateFailure {
 }
 
 impl RuntimeService {
+    pub(super) fn check_step_access(
+        &self,
+        session: Uuid,
+        step: &Step,
+        workspace: Option<Uuid>,
+    ) -> Result<(), chat::ProviderError> {
+        if let (Some(access), Some(workspace)) = (self.history_access.get(), workspace) {
+            if (step.root_write
+                && !access
+                    .roots()
+                    .is_ok_and(|r| r.effects_available(session, false)))
+                || (step.root_execute
+                    && !access
+                        .roots()
+                        .is_ok_and(|r| r.effects_available(session, true)))
+                || (step.root_read && !access.roots_available(session))
+                || (step.root_document_read
+                    && !access
+                        .roots()
+                        .is_ok_and(|roots| roots.document_available(session)))
+                || (step.history_read && !access.available(session))
+                || (step.kb_global_read && !access.model_global_kb_available(session))
+                || (step.kb_global_write && !access.model_global_kb_write_available(session))
+                || (step.artifact_read
+                    && !access.available_for(
+                        session,
+                        crate::history_access::ReadTarget::SessionArtifacts,
+                    ))
+            {
+                return Err(chat::ProviderError::admission_refused());
+            }
+            access
+                .check_consumer(workspace, session)
+                .map_err(|_| chat::ProviderError::admission_refused())?;
+        }
+        Ok(())
+    }
+
     /// The shared session-independent registry. Interval gating and the main
     /// prefix consult the same plan tool entry. The session-aware prefix can
     /// add tools after checking the protected history.
@@ -329,6 +371,16 @@ impl RuntimeService {
         };
         #[cfg(test)]
         let layout = legacy_prefix_fixture::apply(session, layout);
+        // Never add a tool (or its help entry) to a protected prefix that
+        // predates it. New chains freeze their own ordinary main registry.
+        if !read_only
+            && !step.approval_only
+            && step.model.capabilities.tools
+            && layout.subagent_in_prefix
+        {
+            registry.push(subagent::definition());
+            super::extend_help_names(&mut registry, &[subagent::NAME]);
+        }
         let tools = layout.wire_tools(registry.clone());
         #[cfg(test)]
         let tools = legacy_prefix_fixture::apply_tools(session, tools);
@@ -427,6 +479,7 @@ impl RuntimeService {
             .map(|(index, event)| (event.event_id.to_string(), (index, event)))
             .collect();
         let mut latest = None;
+        let mut latest_with_tools = None;
         for (index, response) in history.iter().enumerate().rev().filter(|(_, event)| {
             event.kind == "model.response" && event.payload["purpose"] == "main"
         }) {
@@ -437,6 +490,12 @@ impl RuntimeService {
             else {
                 continue;
             };
+            let has_tools = snapshot.payload["tool_name_mapping"]
+                .as_object()
+                .is_some_and(|mapping| !mapping.is_empty());
+            if latest.is_some() && !has_tools {
+                continue;
+            }
             let Ok(source) = serde_json::from_value::<ProviderConfig>(
                 snapshot.payload["provider_config"].clone(),
             ) else {
@@ -453,13 +512,33 @@ impl RuntimeService {
                 && continuation::validate_response(&message, &source, digest).is_ok()
                 && continuation::validate_config(&message, current).is_ok()
             {
-                latest = Some(snapshot);
-                break;
+                latest.get_or_insert(snapshot);
+                if !current.responses_dynamic_tools {
+                    break;
+                }
+                if has_tools {
+                    latest_with_tools = Some(snapshot);
+                    break;
+                }
             }
         }
         if let Some(latest) = latest {
             layout.title_version = TitleVersion::from_snapshot(store, latest)?;
-            layout.frozen_tools = Some(tool_description::frozen_tools(store, latest)?);
+            let tools = tool_description::frozen_tools(store, latest)?;
+            let earlier_tools = if tools.is_empty() {
+                latest_with_tools
+                    .filter(|snapshot| snapshot.event_id != latest.event_id)
+                    .map(|snapshot| tool_description::frozen_tools(store, snapshot))
+                    .transpose()?
+            } else {
+                None
+            };
+            layout.subagent_in_prefix = earlier_tools
+                .as_deref()
+                .unwrap_or(&tools)
+                .iter()
+                .any(|tool| tool["function"]["name"] == wire_tool_name(subagent::NAME));
+            layout.frozen_tools = Some(tools);
             // An older snapshot may not record the boundary of the composed base.
             layout.follow_user_language = false;
             layout.tool_examples = prompts::ToolExampleLayout::Legacy;
@@ -2558,38 +2637,7 @@ impl RuntimeService {
             let admission = || {
                 self.current(session, run, step.id)
                     .map_err(|_| chat::ProviderError::admission_refused())?;
-                if let (Some(access), Some(workspace)) =
-                    (self.history_access.get(), history_workspace)
-                {
-                    if (step.root_write
-                        && !access
-                            .roots()
-                            .is_ok_and(|r| r.effects_available(session, false)))
-                        || (step.root_execute
-                            && !access
-                                .roots()
-                                .is_ok_and(|r| r.effects_available(session, true)))
-                        || (step.root_read && !access.roots_available(session))
-                        || (step.root_document_read
-                            && !access
-                                .roots()
-                                .is_ok_and(|roots| roots.document_available(session)))
-                        || (step.history_read && !access.available(session))
-                        || (step.kb_global_read && !access.model_global_kb_available(session))
-                        || (step.kb_global_write
-                            && !access.model_global_kb_write_available(session))
-                        || (step.artifact_read
-                            && !access.available_for(
-                                session,
-                                crate::history_access::ReadTarget::SessionArtifacts,
-                            ))
-                    {
-                        return Err(chat::ProviderError::admission_refused());
-                    }
-                    access
-                        .check_consumer(workspace, session)
-                        .map_err(|_| chat::ProviderError::admission_refused())?;
-                }
+                self.check_step_access(session, step, history_workspace)?;
                 if purpose == "main"
                     && let Some((failures, _)) = step.help_reminder
                 {
@@ -2758,13 +2806,16 @@ pub(super) mod legacy_prefix_fixture {
         let version = SESSIONS.lock().unwrap().get(&session).copied();
         if matches!(version, Some(Version::BeforeSystemClock)) {
             let clock = crate::tools::SYSTEM_TIME_TOOL;
-            tools.retain(|tool| tool["function"]["name"] != clock);
+            let delegate = super::wire_tool_name(super::subagent::NAME);
+            tools.retain(|tool| {
+                tool["function"]["name"] != clock && tool["function"]["name"] != delegate
+            });
             for tool in &mut tools {
                 if let Some(names) = tool
                     .pointer_mut("/function/parameters/properties/names/items/enum")
                     .and_then(serde_json::Value::as_array_mut)
                 {
-                    names.retain(|name| name != clock);
+                    names.retain(|name| name != clock && name != delegate);
                     let count = names.len();
                     tool["function"]["parameters"]["properties"]["names"]["maxItems"] =
                         serde_json::json!(count);

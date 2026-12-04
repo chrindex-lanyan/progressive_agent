@@ -46,6 +46,8 @@ mod question_tests;
 mod recall_tests;
 #[path = "state_window.rs"]
 mod state_window_tests;
+mod subagent_run;
+mod subagent_stop;
 #[path = "title_tools.rs"]
 mod title_tool_tests;
 pub(super) mod tool_labels;
@@ -239,14 +241,28 @@ fn schema_aligned_examples_use_required_wire_arguments() {
     assert!(legacy_schema_system.contains(r#"file_read with {"path":"README.md""#));
 }
 
+type HeldMockReply = Arc<Mutex<Option<(usize, Arc<ModelAdmissionGate>)>>>;
+
 #[derive(Clone)]
 struct Mock {
+    hold_reply: HeldMockReply,
     replies: Arc<Mutex<VecDeque<(u16, Value)>>>,
     requests: Arc<Mutex<Vec<Value>>>,
     delay: Arc<Mutex<Option<Duration>>>,
 }
 async fn mock_chat(State(mock): State<Mock>, Json(body): Json<Value>) -> axum::response::Response {
-    mock.requests.lock().unwrap().push(body.clone());
+    let count = {
+        let mut requests = mock.requests.lock().unwrap();
+        requests.push(body.clone());
+        requests.len()
+    };
+    let gate = mock.hold_reply.lock().unwrap().clone();
+    if let Some((index, gate)) = gate
+        && index == count
+    {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
     let delay = *mock.delay.lock().unwrap();
     if let Some(delay) = delay {
         tokio::time::sleep(delay).await;
@@ -355,6 +371,7 @@ async fn fixture_profile_seeded_with_output<T: Send + 'static>(
     seed: impl FnOnce(&std::path::Path) -> T + Send + 'static,
 ) -> (Fixture, T) {
     let mock = Mock {
+        hold_reply: Arc::default(),
         replies: Arc::new(Mutex::new(replies.into())),
         requests: Arc::new(Mutex::new(Vec::new())),
         delay: Arc::new(Mutex::new(None)),
@@ -2443,8 +2460,17 @@ async fn authentication_failure_never_retries() {
 #[tokio::test]
 async fn recovery_settles_all_slots_without_reexecution_and_preserves_unknown() {
     let f = fixture(vec![], RuntimeSettings::default()).await;
-    let message = calls(&[("a", "help", json!({})), ("b", "help", json!({}))]).1;
+    let message = calls(&[
+        (
+            "a",
+            "subagent.run",
+            json!({"task":"Do not replay this fixture"}),
+        ),
+        ("b", "help", json!({})),
+    ])
+    .1;
     let slots = call_slots(&message).unwrap();
+    assert_eq!(slots[0].name, "subagent.run");
     f.runtime
         .append(
             f.session,

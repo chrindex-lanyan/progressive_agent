@@ -209,6 +209,9 @@ impl RuntimeService {
                     .await;
             }
         };
+        if slot.name == super::subagent::NAME {
+            return super::subagent::call(self, session, run, step, slot, snapshot, args).await;
+        }
         if slot.name == super::title_tools::NAME {
             return super::title_tools::call(self, session, run, step, slot, snapshot, args).await;
         }

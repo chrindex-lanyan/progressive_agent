@@ -297,6 +297,32 @@ impl HistoryGrant {
     }
 }
 
+/// The session grant identities available to a Step when it started.
+#[derive(Debug, Default)]
+pub(crate) struct FrozenHistoryGrants {
+    grants: BTreeMap<Uuid, (ReadTarget, Uuid)>,
+}
+
+impl FrozenHistoryGrants {
+    pub(crate) fn history_sources(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.grants.values().filter_map(|(target, source)| {
+            (*target == ReadTarget::SessionHistory).then_some(*source)
+        })
+    }
+
+    pub(crate) fn has_history(&self) -> bool {
+        self.history_sources().next().is_some()
+    }
+
+    pub(crate) fn has_history_source(&self, source: Uuid) -> bool {
+        self.history_sources().any(|id| id == source)
+    }
+
+    fn contains(&self, grant: &HistoryGrant) -> bool {
+        self.grants.get(&grant.grant_id) == Some(&(grant.target, grant.source_session_id))
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct Change {
     event_id: Uuid,
@@ -1060,6 +1086,29 @@ impl HistoryAccess {
         )
     }
 
+    pub(crate) fn freeze_history_grants(
+        &self,
+        consumer: Uuid,
+    ) -> Result<FrozenHistoryGrants, RpcError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| denied("grant_registry_unavailable"))?;
+        if state.fences.contains_key(&consumer) {
+            return Ok(FrozenHistoryGrants::default());
+        }
+        let grants = state
+            .grants
+            .iter()
+            .filter(|g| {
+                g.consumer_session_id == consumer
+                    && !state.fences.contains_key(&g.source_session_id)
+            })
+            .map(|g| (g.grant_id, (g.target, g.source_session_id)))
+            .collect();
+        Ok(FrozenHistoryGrants { grants })
+    }
+
     pub(crate) fn available(&self, consumer: Uuid) -> bool {
         self.available_for(consumer, ReadTarget::SessionHistory)
     }
@@ -1082,11 +1131,22 @@ impl HistoryAccess {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn sources(
         &self,
         workspace: Uuid,
         consumer: Uuid,
         target: ReadTarget,
+    ) -> Result<Vec<SourcePermission>, RpcError> {
+        self.sources_scoped(workspace, consumer, target, None)
+    }
+
+    pub(crate) fn sources_scoped(
+        &self,
+        workspace: Uuid,
+        consumer: Uuid,
+        target: ReadTarget,
+        frozen: Option<&FrozenHistoryGrants>,
     ) -> Result<Vec<SourcePermission>, RpcError> {
         let state = self
             .state
@@ -1103,6 +1163,7 @@ impl HistoryAccess {
                     && g.consumer_session_id == consumer
                     && g.target == target
                     && !state.fences.contains_key(&g.source_session_id)
+                    && frozen.is_none_or(|scope| scope.contains(g))
             })
             .map(HistoryGrant::permission)
             .collect();

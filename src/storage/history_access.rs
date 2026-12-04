@@ -1,7 +1,8 @@
 //! Verified consumed-source provenance and explicitly persisted session grants.
 use super::*;
 use crate::history_access::{
-    HistoryAccess, HistoryGrant, ReadTarget, SourcePermission, WorkspaceTextSource,
+    FrozenHistoryGrants, HistoryAccess, HistoryGrant, ReadTarget, SourcePermission,
+    WorkspaceTextSource,
 };
 use std::collections::BTreeSet;
 
@@ -510,7 +511,7 @@ impl Storage {
     fn local_history_candidates(
         &self,
         consumer: Uuid,
-        granted: &BTreeSet<SourcePermission>,
+        excluded: &BTreeSet<Uuid>,
         check: &dyn Fn() -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<(Vec<Value>, bool), RpcError> {
         const LIMIT: usize = 16;
@@ -533,7 +534,7 @@ impl Storage {
                 params![
                     workspace.to_string(),
                     consumer.to_string(),
-                    (LIMIT + 1 + granted.len()) as i64
+                    (LIMIT + 1 + excluded.len()) as i64
                 ],
                 |row| uuid_column(row, 0),
             )
@@ -542,7 +543,7 @@ impl Storage {
         for row in rows {
             check()?;
             let id = row.map_err(storage_error)?;
-            if granted.iter().any(|source| source.session_id() == Some(id)) {
+            if excluded.contains(&id) {
                 continue;
             }
             if candidates.len() == LIMIT {
@@ -559,7 +560,17 @@ impl Storage {
     pub(crate) fn read_session_history(
         &mut self,
         context: crate::history_access::ReadContext,
-        access: &crate::history_access::HistoryAccess,
+        access: &HistoryAccess,
+        check: &dyn Fn() -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<(Value, JournalEvent), RpcError> {
+        self.read_session_history_scoped(context, access, None, check)
+    }
+
+    pub(crate) fn read_session_history_scoped(
+        &mut self,
+        context: crate::history_access::ReadContext,
+        access: &HistoryAccess,
+        frozen: Option<&FrozenHistoryGrants>,
         check: &dyn Fn() -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<(Value, JournalEvent), RpcError> {
         use crate::history_access::{
@@ -590,7 +601,7 @@ impl Storage {
             HistoryQuery::Sources | HistoryQuery::ArtifactSources
         );
         let root = |session| -> std::result::Result<BTreeSet<_>, RpcError> {
-            Ok([access.source_permission(workspace, consumer, session, target)?].into())
+            Ok([access.source_permission(workspace, consumer, session, target, frozen)?].into())
         };
         let workspace_text_root = |session| -> std::result::Result<BTreeSet<_>, RpcError> {
             let source = WorkspaceTextSource {
@@ -606,7 +617,7 @@ impl Storage {
         };
         let roots: BTreeSet<_> = match &context.query {
             HistoryQuery::Sources | HistoryQuery::ArtifactSources => access
-                .sources(workspace, consumer, target)?
+                .sources_scoped(workspace, consumer, target, frozen)?
                 .into_iter()
                 .collect(),
             HistoryQuery::Search(args) => root(args.session_id)?,
@@ -625,7 +636,7 @@ impl Storage {
             if catalog && sources.is_empty() {
                 access.check_consumer(workspace, consumer)
             } else {
-                access.check_history_sources(workspace, consumer, sources, content)
+                access.check_history_sources(workspace, consumer, sources, content, frozen)
             }
         };
         check_sources(&roots)?;
@@ -723,8 +734,19 @@ impl Storage {
                 }
                 let mut result = json!({"sources":rows,"historical_evidence":true,"instruction_authority":"none"});
                 if catalog {
+                    // A captured target cannot fall back to the workspace
+                    // projection, so even a revoked one is not a candidate.
+                    let excluded = roots
+                        .iter()
+                        .filter_map(SourcePermission::session_id)
+                        .chain(
+                            frozen
+                                .into_iter()
+                                .flat_map(FrozenHistoryGrants::history_sources),
+                        )
+                        .collect();
                     let (candidates, truncated) =
-                        self.local_history_candidates(consumer, &roots, check)?;
+                        self.local_history_candidates(consumer, &excluded, check)?;
                     result["local_candidates"] = json!(candidates);
                     result["local_candidates_truncated"] = json!(truncated);
                 }
@@ -815,7 +837,7 @@ impl Storage {
         let event = if catalog && required.is_empty() {
             access.commit_history_catalog(workspace, consumer, || audit(Vec::new(), Vec::new()))?
         } else {
-            access.commit_history_read(workspace, consumer, &required, content, audit)?
+            access.commit_history_read(workspace, consumer, &required, content, frozen, audit)?
         };
         check()?;
         Ok((result, event))

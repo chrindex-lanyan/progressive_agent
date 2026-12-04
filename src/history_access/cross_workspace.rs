@@ -186,8 +186,9 @@ impl HistoryAccess {
         consumer: Uuid,
         source: Uuid,
         target: ReadTarget,
+        frozen: Option<&FrozenHistoryGrants>,
     ) -> Result<SourcePermission, RpcError> {
-        self.sources(workspace, consumer, target)?
+        self.sources_scoped(workspace, consumer, target, frozen)?
             .into_iter()
             .find(|permission| permission.session_id() == Some(source))
             .ok_or_else(|| denied("session_history_grant_required"))
@@ -201,15 +202,14 @@ impl HistoryAccess {
         consumer: Uuid,
         sources: &BTreeSet<SourcePermission>,
         content: bool,
+        frozen: Option<&FrozenHistoryGrants>,
     ) -> Result<(), RpcError> {
         let state = self
             .state
             .lock()
             .map_err(|_| denied("grant_registry_unavailable"))?;
         let (mut grants, _) = self.check_operation(&state, workspace, consumer, sources, None)?;
-        if content {
-            Self::pending_content_authorizations(&state, workspace, consumer, &mut grants)?;
-        }
+        Self::select_history_grants(&state, workspace, consumer, &mut grants, content, frozen)?;
         Ok(())
     }
 
@@ -222,6 +222,7 @@ impl HistoryAccess {
         consumer: Uuid,
         sources: &BTreeSet<SourcePermission>,
         content: bool,
+        frozen: Option<&FrozenHistoryGrants>,
         audit: impl FnOnce(Vec<AccessGrant>, Vec<CrossReadAuthorization>) -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
         let mut state = self
@@ -230,38 +231,39 @@ impl HistoryAccess {
             .map_err(|_| denied("grant_registry_unavailable"))?;
         let (mut grants, merged) =
             self.check_operation(&state, workspace, consumer, sources, None)?;
-        let mut used = Vec::new();
-        if content {
-            // Check all credits before spending any. A later audit failure
-            // does not refund them; the operator must confirm another read.
-            let pending =
-                Self::pending_content_authorizations(&state, workspace, consumer, &mut grants)?;
-            for (index, authorization) in pending {
-                let before = state.grants[index].clone();
-                state.grants[index].read_operation_id = None;
-                state.record(&before, "read_consumed", before.created_by.to_string());
-                used.push(authorization);
-            }
+        // Check all credits before spending any. A later audit failure
+        // does not refund them; the operator must confirm another read.
+        let pending =
+            Self::select_history_grants(&state, workspace, consumer, &mut grants, content, frozen)?;
+        let mut used = Vec::with_capacity(pending.len());
+        for (index, authorization) in pending {
+            let before = state.grants[index].clone();
+            state.grants[index].read_operation_id = None;
+            state.record(&before, "read_consumed", before.created_by.to_string());
+            used.push(authorization);
         }
         let receipt = audit(grants, used)?;
         state.dependencies.insert(consumer, merged);
         Ok(receipt)
     }
 
-    // check_operation verifies existing dependencies as well, but only the
-    // foreign sources in this read's closure need fresh credits.
-    fn pending_content_authorizations(
+    // check_operation verifies existing dependencies as well, but returns
+    // only the grants in this read's closure for scoped selection.
+    fn select_history_grants(
         state: &State,
         workspace: Uuid,
         consumer: Uuid,
         grants: &mut [AccessGrant],
+        content: bool,
+        frozen: Option<&FrozenHistoryGrants>,
     ) -> Result<Vec<(usize, CrossReadAuthorization)>, RpcError> {
         let mut pending = Vec::new();
         for admitted in grants {
             let SourcePermission::Session(source) = &admitted.source else {
                 continue;
             };
-            if source.source_workspace_id.is_none() {
+            let needs_credit = content && source.source_workspace_id.is_some();
+            if frozen.is_none() && !needs_credit {
                 continue;
             }
             // Multiple creators can grant the same source. Select a current
@@ -274,18 +276,27 @@ impl HistoryAccess {
                     g.workspace_id == workspace
                         && g.consumer_session_id == consumer
                         && g.permission() == admitted.source
-                        && g.read_operation_id.is_some()
+                        && frozen.is_none_or(|scope| scope.contains(g))
+                        && (!needs_credit || g.read_operation_id.is_some())
                 })
-                .ok_or_else(|| denied("cross_workspace_manual_authorization_required"))?;
+                .ok_or_else(|| {
+                    denied(if needs_credit {
+                        "cross_workspace_manual_authorization_required"
+                    } else {
+                        "session_history_grant_required"
+                    })
+                })?;
             admitted.grant_id = grant.grant_id;
-            pending.push((
-                index,
-                CrossReadAuthorization {
-                    source: *source,
-                    grant_id: grant.grant_id,
-                    operation_id: grant.read_operation_id.expect("filtered pending credit"),
-                },
-            ));
+            if needs_credit && let Some(operation_id) = grant.read_operation_id {
+                pending.push((
+                    index,
+                    CrossReadAuthorization {
+                        source: *source,
+                        grant_id: grant.grant_id,
+                        operation_id,
+                    },
+                ));
+            }
         }
         Ok(pending)
     }

@@ -602,6 +602,14 @@ impl RuntimeService {
         } else {
             None
         };
+        let frozen_history: Arc<crate::history_access::FrozenHistoryGrants> = self
+            .history_access
+            .get()
+            .filter(|_| model.capabilities.tools)
+            .map(|access| access.freeze_history_grants(session))
+            .transpose()?
+            .unwrap_or_default()
+            .into();
         let mut c = self.lock();
         let s = c.sessions.get_mut(&session).unwrap();
         // Recheck after any prior lock release; stop linearizes in this domain.
@@ -663,11 +671,8 @@ impl RuntimeService {
                     .history_access
                     .get()
                     .is_some_and(|access| access.model_global_kb_available(session)),
-            history_read: model.capabilities.tools
-                && self
-                    .history_access
-                    .get()
-                    .is_some_and(|access| access.available(session)),
+            history_read: frozen_history.has_history(),
+            frozen_history,
             root_write: model.capabilities.tools
                 && self
                     .history_access

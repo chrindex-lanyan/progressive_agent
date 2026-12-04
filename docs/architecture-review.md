@@ -96,9 +96,9 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 | --- | --- |
 | B 读过 A 的工具文本产物，C 想读 B 的正文 | C 除了读 B 正文，还须有读 A 产物的权限。读 A 正文不能替代；撤销 A 的产物权限后，C 后续使用已读内容也受限。见[同工作区回归](../tests/unit/storage/session_artifacts.rs#L587-L627)。 |
 | 本次读取涉及其他工作区的来源 | 每个外部来源每次新内容读取都须有人工确认；只列已授权来源元数据不消耗次数。用完一次不等于撤权，也不能据此再读下一页。见[逐次读取与撤权](../tests/unit/history_access_cross_workspace.rs#L65-L101)。 |
-| 来源会话含图片 | [用户直接提交的附图](../src/projection.rs#L174-L190)本身不禁止引用正文；[正文读取](../src/storage/session_history.rs#L295-L319)返回文字，不授予图片字节。模型用 `root.image.read` 读取的[主根或附加根图片](../src/history_access.rs#L121-L139)不同：若来源链含已核实的这类图片、附加根文档或远程 SSH 依赖，连正文也[不能跨会话读取](../src/storage/history_access.rs#L563-L584)。 |
+| 来源会话含图片 | [用户直接提交的附图](../src/projection.rs#L174-L190)本身不禁止引用正文；[正文读取](../src/storage/session_history.rs#L295-L319)返回文字，不授予图片字节。模型用 `root.image.read` 读取的[主根或附加根图片](../src/history_access.rs#L121-L139)不同：若来源链含已核实的这类图片、附加根文档或远程 SSH 依赖，显式授权视图也[不能跨会话读取](../src/storage/history_access.rs#L660-L679)。 |
 
-**已定方向，分步验收。** 同工作区最终不要求会话间显式授权；C 读 B 只读 B 的内容，显式写入 B 的文本才有对应副本，引用本身不转移原文。若要读 A 的原文，直接读 A；跨工作区仍须有明确授权。[本批已接通](implementation/sessions.md#history-text-ownership)无显式正文授权的正常主请求：只返回与持久输入记录一致的直接原文，不返回自动回读、定时提示、派生消息或附件；原文审计单独记录来源，不生成 Grant。[来源目录](implementation/sessions.md#history-source-discovery)仍只列额外的同区候选 ID，不承担正文校验。已经冻结显式授权的请求继续走上表的检查；本批未合并视图，也未扩大原文归属。
+**已定方向，分步验收。** 同工作区最终不要求会话间显式授权；C 读 B 只读 B 的内容，显式写入 B 的文本才有对应副本，引用本身不转移原文。若要读 A 的原文，直接读 A；跨工作区仍须有明确授权。正常主请求按目标在[同区原文与显式授权视图](implementation/sessions.md#history-text-ownership)之间选择：一处授权不影响其他同区原文，原文审计只记实际来源，不生成 Grant。[来源目录](implementation/sessions.md#history-source-discovery)只展示该 Step 冻结且仍有效的正文 Grant 和额外的同区候选 ID，不承担正文校验。显式视图维持上表的传递检查，且只接纳已冻结的会话 Grant ID；同一有效跨区 Grant 的逐次人工确认不变。
 
 兼容旧记录时，[审计只恢复来源依赖](../tests/unit/storage/session_artifacts.rs#L707-L735)，不恢复有效授权；同工作区显式授予的会话级正文权限[另有持久登记](../src/storage/history_access.rs#L28-L69)。[DEF-KB-04](defects.md#def-kb-04) 修复的是失败读取留下依赖的问题，不改变授权范围，也不退回最终检查已消耗的跨工作区读取次数。
 

@@ -8,7 +8,7 @@ fn finish_content_read(
     consumer: Uuid,
     sources: &BTreeSet<SourcePermission>,
 ) -> Result<(Vec<AccessGrant>, Vec<CrossReadAuthorization>), RpcError> {
-    access.commit_history_read(workspace, consumer, sources, true, |grants, used| {
+    access.commit_history_read(workspace, consumer, sources, true, None, |grants, used| {
         Ok((grants, used))
     })
 }
@@ -66,14 +66,14 @@ fn cross_workspace_grant_each_content_read_needs_manual_credit_but_context_remai
     let f = Fixture::new();
     assert!(
         f.access
-            .check_history_sources(f.workspace, f.consumer, &f.sources(), true)
+            .check_history_sources(f.workspace, f.consumer, &f.sources(), true, None)
             .is_err()
     );
     let operation = Uuid::new_v4();
     let grant = f.allow(operation);
     assert_eq!(grant.read_operation_id, Some(operation));
     f.access
-        .check_history_sources(f.workspace, f.consumer, &f.sources(), true)
+        .check_history_sources(f.workspace, f.consumer, &f.sources(), true, None)
         .unwrap();
     assert!(!f.access.has_dependencies(f.consumer));
     let (admitted, spent) =
@@ -84,7 +84,7 @@ fn cross_workspace_grant_each_content_read_needs_manual_credit_but_context_remai
     assert_eq!(spent[0].source.source_workspace_id, Some(f.foreign));
     assert!(
         f.access
-            .check_history_sources(f.workspace, f.consumer, &f.sources(), true)
+            .check_history_sources(f.workspace, f.consumer, &f.sources(), true, None)
             .is_err()
     );
     f.access.check_consumer(f.workspace, f.consumer).unwrap();
@@ -119,15 +119,75 @@ fn cross_workspace_grant_each_content_read_needs_manual_credit_but_context_remai
 }
 
 #[test]
+fn frozen_cross_workspace_grants_allow_renewal_but_not_replacement() {
+    let f = Fixture::new();
+    let first_operation = Uuid::new_v4();
+    let first = f.allow(first_operation);
+    let frozen = f.access.freeze_history_grants(f.consumer).unwrap();
+    let sources = f.sources();
+    let read = |scope: &FrozenHistoryGrants| {
+        f.access.commit_history_read(
+            f.workspace,
+            f.consumer,
+            &sources,
+            true,
+            Some(scope),
+            |grants, used| Ok((grants, used)),
+        )
+    };
+    let list = |scope: &FrozenHistoryGrants| {
+        f.access
+            .sources_scoped(
+                f.workspace,
+                f.consumer,
+                ReadTarget::SessionHistory,
+                Some(scope),
+            )
+            .unwrap()
+    };
+
+    assert!(frozen.has_history());
+    assert!(frozen.has_history_source(f.source));
+    assert_eq!(read(&frozen).unwrap().1[0].operation_id, first_operation);
+    assert!(read(&frozen).is_err());
+    assert_eq!(list(&frozen), vec![f.permission()]);
+    let renewed_operation = Uuid::new_v4();
+    assert_eq!(f.allow(renewed_operation).grant_id, first.grant_id);
+    assert_eq!(read(&frozen).unwrap().1[0].operation_id, renewed_operation);
+
+    f.access.revoke(f.creator, first.grant_id).unwrap();
+    let replacement_operation = Uuid::new_v4();
+    let replacement = f.allow(replacement_operation);
+    assert_ne!(first.grant_id, replacement.grant_id);
+    // Earlier dependencies can still pass generic checks, but cannot give
+    // this Step new admissions under an ID absent from its snapshot.
+    f.access.check_consumer(f.workspace, f.consumer).unwrap();
+    assert!(list(&frozen).is_empty());
+    for content in [false, true] {
+        assert!(
+            f.access
+                .check_history_sources(f.workspace, f.consumer, &sources, content, Some(&frozen))
+                .is_err()
+        );
+    }
+    assert!(read(&frozen).is_err());
+    let next = f.access.freeze_history_grants(f.consumer).unwrap();
+    let (grants, used) = read(&next).unwrap();
+    assert_eq!(grants[0].grant_id, replacement.grant_id);
+    assert_eq!(used[0].operation_id, replacement_operation);
+}
+
+#[test]
 fn cross_workspace_grant_all_transitive_credits_are_checked_before_any_are_spent() {
     let f = Fixture::new();
     let second = SourcePermission::in_workspace(
         Uuid::new_v4(),
-        ReadTarget::SessionHistory,
+        ReadTarget::SessionArtifacts,
         Uuid::new_v4(),
         f.workspace,
     );
     f.allow(Uuid::new_v4());
+    let root_only = f.access.freeze_history_grants(f.consumer).unwrap();
     let second_operation = Uuid::new_v4();
     let second_grant = f
         .access
@@ -140,9 +200,24 @@ fn cross_workspace_grant_all_transitive_credits_are_checked_before_any_are_spent
             f.access.prepare_generation().unwrap(),
         )
         .unwrap();
-    finish_content_read(&f.access, f.workspace, f.consumer, &f.sources()).unwrap();
     let both = [f.permission(), second].into();
-    assert!(finish_content_read(&f.access, f.workspace, f.consumer, &both).is_err());
+    let read_both = |scope: &FrozenHistoryGrants| {
+        f.access.commit_history_read(
+            f.workspace,
+            f.consumer,
+            &both,
+            true,
+            Some(scope),
+            |grants, used| Ok((grants, used)),
+        )
+    };
+    // An available credit for a late transitive source is not sufficient.
+    assert!(read_both(&root_only).is_err());
+    assert!(!f.access.has_dependencies(f.consumer));
+    let both_captured = f.access.freeze_history_grants(f.consumer).unwrap();
+    // The denied attempt must not have spent the root's credit.
+    finish_content_read(&f.access, f.workspace, f.consumer, &f.sources()).unwrap();
+    assert!(read_both(&both_captured).is_err());
     assert_eq!(
         f.access
             .state
@@ -156,7 +231,7 @@ fn cross_workspace_grant_all_transitive_credits_are_checked_before_any_are_spent
         Some(second_operation)
     );
     f.allow(Uuid::new_v4());
-    let (_, spent) = finish_content_read(&f.access, f.workspace, f.consumer, &both).unwrap();
+    let (_, spent) = read_both(&both_captured).unwrap();
     assert_eq!(spent.len(), 2);
     assert!(
         f.access
@@ -294,7 +369,7 @@ fn cross_workspace_grant_uses_an_available_creator_and_never_lends_between_scope
     .into();
     assert!(
         f.access
-            .check_history_sources(f.workspace, f.consumer, &artifact, true)
+            .check_history_sources(f.workspace, f.consumer, &artifact, true, None)
             .is_err()
     );
     let different_workspace = [SourcePermission::in_workspace(

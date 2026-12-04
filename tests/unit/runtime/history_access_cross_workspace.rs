@@ -73,15 +73,18 @@ async fn cross_workspace_history_runtime_reads_once_renews_and_preserves_replay_
     let grant = authorize(&access, workspace, foreign, f.session, source, creator);
     let (run, step) = admission_owner(&f).await;
     let first = search(source);
-    record_artifact_call(&f, run, &step, &first).await;
-    f.runtime.call(f.session, run, &step, &first).await.unwrap();
+    let offered = record_artifact_call(&f, run, &step, &first).await;
+    f.runtime
+        .call_from_snapshot(f.session, run, &step, &first, Some((offered, false)))
+        .await
+        .unwrap();
     let initial = result(&events(&f).await, first.call_id);
     assert_eq!(initial["status"], "completed");
     assert!(initial.to_string().contains("source-secret"));
     let denied = search(source);
-    record_artifact_call(&f, run, &step, &denied).await;
+    let offered = record_artifact_call(&f, run, &step, &denied).await;
     f.runtime
-        .call(f.session, run, &step, &denied)
+        .call_from_snapshot(f.session, run, &step, &denied, Some((offered, false)))
         .await
         .unwrap();
     assert_ne!(
@@ -99,8 +102,11 @@ async fn cross_workspace_history_runtime_reads_once_renews_and_preserves_replay_
             .to_string(),
         ..search(source)
     };
-    record_artifact_call(&f, run, &step, &read).await;
-    f.runtime.call(f.session, run, &step, &read).await.unwrap();
+    let offered = record_artifact_call(&f, run, &step, &read).await;
+    f.runtime
+        .call_from_snapshot(f.session, run, &step, &read, Some((offered, false)))
+        .await
+        .unwrap();
     assert_eq!(
         result(&events(&f).await, read.call_id)["status"],
         "completed"
@@ -157,6 +163,19 @@ async fn cross_workspace_history_runtime_reads_once_renews_and_preserves_replay_
             .is_err()
     );
     assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    let replacement = authorize(&access, workspace, foreign, f.session, source, creator);
+    assert_ne!(replacement.grant_id, grant.grant_id);
+    // A new live Grant restores use of already consumed context, not a new
+    // history read on this Step. Provider admission still rechecks live scope.
+    f.runtime
+        .model(f.session, run, &step, &snapshot)
+        .await
+        .unwrap();
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].to_string().contains("source-secret"));
+    }
     assert!(!f.runtime.member_history_allowed(f.session));
 }
 
@@ -168,8 +187,11 @@ async fn cross_workspace_history_runtime_revocation_blocks_main_summary_approval
         let grant = authorize(&access, workspace, foreign, f.session, source, creator);
         let (run, mut step) = admission_owner(&f).await;
         let read = search(source);
-        record_artifact_call(&f, run, &step, &read).await;
-        f.runtime.call(f.session, run, &step, &read).await.unwrap();
+        let offered = record_artifact_call(&f, run, &step, &read).await;
+        f.runtime
+            .call_from_snapshot(f.session, run, &step, &read, Some((offered, false)))
+            .await
+            .unwrap();
         assert_eq!(
             result(&events(&f).await, read.call_id)["status"],
             "completed"

@@ -593,7 +593,8 @@ async fn workspace_roots_runtime_reads_are_frozen_audited_replayable_and_revocab
         .collect();
     assert!(names.contains(&"root_file_read"));
     assert!(!names.contains(&"root_file_write"));
-    assert!(!names.contains(&"history_search"));
+    assert!(names.contains(&"history_search")); // The default owned-text view is independent of the root grant.
+    assert!(!names.contains(&"history_artifact_get"));
     for (name, args, needle) in [
         ("root.sources", json!({}), root.to_str().unwrap()),
         (

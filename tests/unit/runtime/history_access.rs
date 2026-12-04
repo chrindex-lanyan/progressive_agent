@@ -1,13 +1,19 @@
 use super::*;
 use crate::history_access::{HistoryAccess, HistoryGrant};
 
-pub(super) async fn record_artifact_call(f: &Fixture, run: Uuid, step: &Step, slot: &CallSlot) {
+pub(super) async fn record_artifact_call(
+    f: &Fixture,
+    run: Uuid,
+    step: &Step,
+    slot: &CallSlot,
+) -> Uuid {
     let snapshot = f
         .runtime
         .snapshot(f.session, run, step, "main", Vec::new(), None)
         .await
         .unwrap();
     record_call_for_snapshot(f, run, step, snapshot.0, slot).await;
+    snapshot.0
 }
 
 async fn record_call_for_snapshot(
@@ -17,9 +23,35 @@ async fn record_call_for_snapshot(
     snapshot: Uuid,
     slot: &CallSlot,
 ) {
-    f.runtime.append(f.session, "model.response", json!({"run_id":run,"step_id":step.id,"purpose":"main",
-        "snapshot_event_id":snapshot,"call_slots":[slot],
-        "message":{"role":"assistant","content":null,"tool_calls":[{"id":slot.provider_tool_id,"type":"function","function":{"name":slot.provider_tool_name,"arguments":slot.raw_arguments}}]}})).await.unwrap();
+    record_batch_for_snapshot(f, run, step, snapshot, std::slice::from_ref(slot)).await;
+}
+
+async fn record_batch_for_snapshot(
+    f: &Fixture,
+    run: Uuid,
+    step: &Step,
+    snapshot: Uuid,
+    slots: &[CallSlot],
+) {
+    let calls: Vec<_> = slots
+        .iter()
+        .map(|slot| {
+            json!({
+                "id":slot.provider_tool_id,"type":"function",
+                "function":{"name":slot.provider_tool_name,"arguments":slot.raw_arguments},
+            })
+        })
+        .collect();
+    f.runtime
+        .append(
+            f.session,
+            "model.response",
+            json!({"run_id":run,"step_id":step.id,"purpose":"main",
+        "snapshot_event_id":snapshot,"call_slots":slots,
+        "message":{"role":"assistant","content":null,"tool_calls":calls}}),
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -199,6 +231,13 @@ async fn session_artifact_real_file_product_is_scoped_replayable_and_revocable()
 async fn source(f: &Fixture) -> (Arc<HistoryAccess>, Uuid, Uuid) {
     let access = Arc::new(HistoryAccess::default());
     f.runtime.install_history_access(access.clone());
+    let (source, workspace, _) = legacy_source(f).await;
+    (access, source, workspace)
+}
+
+const LEGACY_TEXT: &str = "source-secret 证据";
+
+async fn legacy_source(f: &Fixture) -> (Uuid, Uuid, Uuid) {
     let (source, workspace) = f
         .runtime
         .db(|store| {
@@ -207,15 +246,17 @@ async fn source(f: &Fixture) -> (Arc<HistoryAccess>, Uuid, Uuid) {
         })
         .await
         .unwrap();
+    let event = Uuid::new_v4();
     f.runtime
-        .append(
+        .append_id(
             source,
+            event,
             "user.message",
-            json!({"message":{"role":"user","content":"source-secret 证据"}}),
+            json!({"message":{"role":"user","content":LEGACY_TEXT}}),
         )
         .await
         .unwrap();
-    (access, source, workspace)
+    (source, workspace, event)
 }
 fn allow(access: &HistoryAccess, workspace: Uuid, consumer: Uuid, source: Uuid) -> HistoryGrant {
     access
@@ -257,13 +298,21 @@ async fn session_history_tools_freeze_visibility_and_preserve_replay() {
         },
     )
     .await;
-    let (access, source, workspace) = source(&f).await;
     let (run, old) = admission_owner(&f).await;
     assert!(!old.history_read);
+    let unoffered = f
+        .runtime
+        .snapshot(f.session, run, &old, "main", Vec::new(), None)
+        .await
+        .unwrap();
+    let (access, source, workspace) = source(&f).await;
     allow(&access, workspace, f.session, source);
     let denied = slot(source);
-    record_call(&f, run, &old, &denied).await;
-    f.runtime.call(f.session, run, &old, &denied).await.unwrap();
+    record_call_for_snapshot(&f, run, &old, unoffered.0, &denied).await;
+    f.runtime
+        .call_from_snapshot(f.session, run, &old, &denied, Some((unoffered.0, false)))
+        .await
+        .unwrap();
     assert_eq!(
         result(&events(&f).await, denied.call_id)["status"],
         "denied"
@@ -286,8 +335,11 @@ async fn session_history_tools_freeze_visibility_and_preserve_replay() {
                 .is_some_and(|n| n.starts_with("history_")))
     );
     let read = slot(source);
-    record_call(&f, run, &step, &read).await;
-    f.runtime.call(f.session, run, &step, &read).await.unwrap();
+    let main = record_artifact_call(&f, run, &step, &read).await;
+    f.runtime
+        .call_from_snapshot(f.session, run, &step, &read, Some((main, false)))
+        .await
+        .unwrap();
     let history = events(&f).await;
     assert_eq!(result(&history, read.call_id)["status"], "completed");
     let audit = history
@@ -335,8 +387,20 @@ async fn session_history_revocation_blocks_main_summary_approval_and_members() {
         let grant = allow(&access, workspace, f.session, source);
         let (run, mut step) = admission_owner(&f).await;
         let read = slot(source);
-        record_call(&f, run, &step, &read).await;
-        f.runtime.call(f.session, run, &step, &read).await.unwrap();
+        let main = record_artifact_call(&f, run, &step, &read).await;
+        f.runtime
+            .call_from_snapshot(f.session, run, &step, &read, Some((main, false)))
+            .await
+            .unwrap();
+        assert_eq!(
+            result(&events(&f).await, read.call_id)["status"],
+            "completed"
+        );
+        let pending_main = f
+            .runtime
+            .snapshot(f.session, run, &step, "main", Vec::new(), None)
+            .await
+            .unwrap();
         step.approval_only = purpose == "auto_approval";
         let snapshot = f
             .runtime
@@ -384,9 +448,17 @@ async fn session_history_revocation_blocks_main_summary_approval_and_members() {
                 .is_err()
         );
         assert!(f.mock.requests.lock().unwrap().is_empty());
+        let pending = slot(source);
+        record_call_for_snapshot(&f, run, &step, pending_main.0, &pending).await;
         assert!(
             f.runtime
-                .call(f.session, run, &step, &slot(source))
+                .call_from_snapshot(
+                    f.session,
+                    run,
+                    &step,
+                    &pending,
+                    Some((pending_main.0, false))
+                )
                 .await
                 .is_err()
         );
@@ -443,9 +515,14 @@ async fn session_history_queued_read_rechecks_revocation_after_start_permit() {
     super::super::plan_tools::install_plan_test_gate(gate.clone());
     let read = slot(source);
     let call = read.call_id;
+    let main = record_artifact_call(&f, run, &step, &read).await;
     let runtime = f.runtime.clone();
     let session = f.session;
-    let task = tokio::spawn(async move { runtime.call(session, run, &step, &read).await });
+    let task = tokio::spawn(async move {
+        runtime
+            .call_from_snapshot(session, run, &step, &read, Some((main, false)))
+            .await
+    });
     let _ = tokio::time::timeout(Duration::from_secs(5), gate.entered.acquire())
         .await
         .unwrap()
@@ -505,15 +582,6 @@ async fn session_history_catalog_and_original_text_use_frozen_main_scope() {
         ["history_sources", "history_search", "history_event_get"]
     );
 
-    let catalog_slot = || CallSlot {
-        index: 0,
-        provider_tool_id: Uuid::new_v4().to_string(),
-        call_id: Uuid::new_v4(),
-        primary_result_event_id: Uuid::new_v4(),
-        name: "history.sources".into(),
-        provider_tool_name: "history_sources".into(),
-        raw_arguments: "{}".into(),
-    };
     let denied = catalog_slot();
     record_call_for_snapshot(&f, run, &step, not_offered.0, &denied).await;
     f.runtime
@@ -532,26 +600,7 @@ async fn session_history_catalog_and_original_text_use_frozen_main_scope() {
         .call_from_snapshot(f.session, run, &step, &catalog, Some((main.0, false)))
         .await
         .unwrap();
-    let input = f
-        .runtime
-        .db(move |store| {
-            store.enqueue_input(source, Uuid::new_v4(), "source-secret direct submission")
-        })
-        .await
-        .unwrap();
-    let injected = crate::context::render_injected(
-        input.origin,
-        &input.created_at,
-        &input.created_at,
-        &input.content,
-    )
-    .unwrap();
-    f.runtime.append_id(source, input.id, "user.message", json!({
-        "input_id":input.id, "operation_id":input.operation_id, "step_id":Uuid::new_v4(),
-        "origin":injected.origin, "created_at":injected.created_at, "injected_at":injected.injected_at,
-        "timezone":injected.timezone, "rendering_version":injected.rendering_version,
-        "original_content":injected.original_content, "message":injected.message,
-    })).await.unwrap();
+    let input = append_direct_input(&f, source).await;
     let next = f.runtime.begin_step(f.session, run).await.unwrap();
     let main = f
         .runtime
@@ -579,7 +628,7 @@ async fn session_history_catalog_and_original_text_use_frozen_main_scope() {
     assert_eq!(body["status"], "completed");
     let matches = body["result"]["matches"].as_array().unwrap();
     assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0]["event_id"], json!(input.id));
+    assert_eq!(matches[0]["event_id"], json!(input));
     let audits: Vec<_> = history
         .iter()
         .filter(|e| e.payload["action"] == "session_history_read")
@@ -611,6 +660,117 @@ async fn session_history_catalog_and_original_text_use_frozen_main_scope() {
     }));
 }
 
-async fn record_call(f: &Fixture, run: Uuid, step: &Step, slot: &CallSlot) {
-    f.runtime.append(f.session,"model.response",json!({"run_id":run,"step_id":step.id,"purpose":"main","message":{"role":"assistant","content":null,"tool_calls":[{"id":slot.provider_tool_id,"type":"function","function":{"name":slot.provider_tool_name,"arguments":slot.raw_arguments}}]}})).await.unwrap();
+fn catalog_slot() -> CallSlot {
+    CallSlot {
+        index: 0,
+        provider_tool_id: Uuid::new_v4().to_string(),
+        call_id: Uuid::new_v4(),
+        primary_result_event_id: Uuid::new_v4(),
+        name: "history.sources".into(),
+        provider_tool_name: "history_sources".into(),
+        raw_arguments: "{}".into(),
+    }
+}
+
+async fn append_direct_input(f: &Fixture, source: Uuid) -> Uuid {
+    let input = f
+        .runtime
+        .db(move |store| {
+            store.enqueue_input(source, Uuid::new_v4(), "source-secret direct submission")
+        })
+        .await
+        .unwrap();
+    let injected = crate::context::render_injected(
+        input.origin,
+        &input.created_at,
+        &input.created_at,
+        &input.content,
+    )
+    .unwrap();
+    f.runtime.append_id(source, input.id, "user.message", json!({
+        "input_id":input.id, "operation_id":input.operation_id, "step_id":Uuid::new_v4(),
+        "origin":injected.origin, "created_at":injected.created_at, "injected_at":injected.injected_at,
+        "timezone":injected.timezone, "rendering_version":injected.rendering_version,
+        "original_content":injected.original_content, "message":injected.message,
+    })).await.unwrap();
+    input.id
+}
+
+#[tokio::test]
+async fn session_history_frozen_main_mixes_captured_grants_and_original_text() {
+    let f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    let (access, local, workspace) = source(&f).await;
+    let input = append_direct_input(&f, local).await;
+    let (granted, _, granted_legacy) = legacy_source(&f).await;
+    let (late, _, late_legacy) = legacy_source(&f).await;
+    let (revoked, _, _) = legacy_source(&f).await;
+    append_direct_input(&f, revoked).await;
+    allow(&access, workspace, f.session, granted);
+    let stale_grant = allow(&access, workspace, f.session, revoked);
+    let (run, step) = admission_owner(&f).await;
+    assert!(step.history_read);
+    let main = f
+        .runtime
+        .snapshot(f.session, run, &step, "main", Vec::new(), None)
+        .await
+        .unwrap();
+    allow(&access, workspace, f.session, late);
+    access
+        .revoke(stale_grant.created_by, stale_grant.grant_id)
+        .unwrap();
+    let replacement = allow(&access, workspace, f.session, revoked);
+    assert_ne!(replacement.grant_id, stale_grant.grant_id);
+
+    let mut late_read = slot(late);
+    late_read.name = "history.event.get".into();
+    late_read.provider_tool_name = wire_tool_name(&late_read.name).into();
+    late_read.raw_arguments = json!({
+        "session_id":late,"event_id":late_legacy,
+        "expected_text_sha256":crate::compaction::digest(LEGACY_TEXT.as_bytes()),
+    })
+    .to_string();
+    let mut calls = [
+        slot(local),
+        slot(granted),
+        late_read,
+        slot(revoked),
+        catalog_slot(),
+    ];
+    for (index, slot) in calls.iter_mut().enumerate() {
+        slot.index = index;
+    }
+    record_batch_for_snapshot(&f, run, &step, main.0, &calls).await;
+    for slot in &calls {
+        f.runtime
+            .call_from_snapshot(f.session, run, &step, slot, Some((main.0, false)))
+            .await
+            .unwrap();
+    }
+
+    let history = events(&f).await;
+    let [local_read, granted_read, late_read, revoked_read, catalog] =
+        calls.map(|slot| result(&history, slot.call_id));
+    assert_eq!(local_read["status"], "completed", "{local_read}");
+    let matches = local_read["result"]["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["event_id"], json!(input));
+    assert_eq!(matches[0]["text"], "source-secret direct submission");
+    assert_eq!(granted_read["status"], "completed", "{granted_read}");
+    assert_eq!(
+        granted_read["result"]["matches"][0]["event_id"],
+        json!(granted_legacy)
+    );
+    assert_eq!(granted_read["result"]["matches"][0]["text"], LEGACY_TEXT);
+    assert_eq!(late_read["status"], "failed", "{late_read}");
+    assert_eq!(revoked_read["status"], "failed", "{revoked_read}");
+    assert_eq!(catalog["status"], "completed", "{catalog}");
+    let sources = catalog["result"]["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["session_id"], json!(granted));
+    let candidates = catalog["result"]["local_candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2);
+    for session in [local, late] {
+        assert!(candidates.contains(&json!({"session_id":session,"workspace_id":workspace})));
+    }
+    assert!(f.mock.requests.lock().unwrap().is_empty());
 }

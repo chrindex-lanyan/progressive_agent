@@ -202,7 +202,13 @@ wire 名将点替换为下划线，如 history_artifact_get。六个工具共用
 
 **正文来源视图。** 按授权读取另一个会话时，`history.search` 与 `history.event.get` 不展示来源会话自动保存的 `history.*` 和 `context.search`／`context.event.get` 工具结果。前者按已核验的来源审计所记调用 ID 区分，后者按同一 journal 中的工具意向和调用 ID 区分。过滤早于正文索引、摘录和指纹检查，不会因为人工历史提前读过或提供有效指纹而重现自动回读。用户将相同文字作为新消息提交时，那条消息仍是正文；只提交 ID 或链接只显示这些字面内容，不会带出引用原文。主模型其他正文不靠字面相似性判定为显式副本。
 
-[合成 A→B→C 回归](../../tests/unit/storage/history_access.rs#L166-L338)在人工索引已缓存时核对搜索和逐条读取，并重开临时库确认只有另行提交的正文命中。人工历史、来源会话自身的上下文与回放、产物路径和现行授权／传递依赖不变。此步只隔开自动回读，还没有启用同工作区免授予。
+[合成 A→B→C 回归](../../tests/unit/storage/history_access.rs#L166-L338)在人工索引已缓存时核对搜索和逐条读取，并重开临时库确认只有另行提交的正文命中。
+
+<a id="history-typed-inputs"></a>
+
+**输入来源不等于消息角色。** Team 消息、Team 自动和手工运行完成通知、后台作业完成通知，为在接收会话内续接而使用 `user.message`，不等于接收会话独立提交了正文。模型读其他会话时按持久化的类型排除这四类输入，不按正文标记或角色猜测。`user` 和 `operator_verification` 仍走原正文校验；未标记或未识别类型的记录也不改变原投影校验。这不证明所有 `user` 记录都是即时手输，例如既有定时请求也可以用已保存的用户提示生成该类型。[四类输入回归](../../tests/unit/storage/history_access.rs#L733-L976)使用生产渲染器生成合成记录，从人工检索及缓存预热，到模型搜索、按指纹读取和重开临时库，核对同字节的独立提交仍可读。
+
+人工历史、来源会话自身的上下文与回放、产物路径和现行授权／传递依赖不变。现有切片只隔开自动回读与上述类型化输入，还没有启用同工作区免授予。
 
 产物仅来自 file.read、command.execute 的主会话 tool.result：必须具有匹配 run/step/call/plan_hash 的 intent 和 started，以及相同 primary_result_event_id。只取 Core 规范化结果顶层 artifacts 中的 text/plain; charset=utf-8 条目；用户/模型正文、嵌套 result.artifacts、迟到结果和成员记录不能声明产物。读取必须同时匹配来源、事件、位置和指纹，journal 和资产读取均固定到授权来源 workspace；缺失或损坏的来源资产不能借用当前 workspace 的同哈希副本。整份资产核验 SHA-256、大小和 UTF-8 后才返回有界片段。产物是保存时的历史文本，不代表当前工作区文件；二进制、Office/PDF、图片和任意资产 hash 入口不在本范围。
 

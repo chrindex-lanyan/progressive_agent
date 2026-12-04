@@ -729,3 +729,248 @@ fn cross_session_read_rejects_remote_ssh_provenance_without_corrupting_consumer(
     );
     assert!(store.history_dependencies(consumer).unwrap().is_empty());
 }
+
+#[test]
+fn model_history_omits_core_typed_injections_but_preserves_direct_text_and_refs() {
+    use crate::context::{
+        InjectedMessage, render_completion_injection, render_injected,
+        render_manual_completion_injection, render_team_injection,
+    };
+    use crate::team::{
+        CompletionNoticeSource, CompletionView, ManualCompletionNoticeSource, TeamMessage,
+    };
+    use std::collections::BTreeSet;
+
+    const MARKER: &str = "typed projection marker";
+    const CREATED: &str = "2026-01-01T00:00:00Z";
+    const INJECTED: &str = "2026-01-01T00:00:01Z";
+    let (_root, data, workspace) = setup();
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let b = store.create_session(Uuid::new_v4(), "B").unwrap().id;
+    let c = store.create_session(Uuid::new_v4(), "C").unwrap().id;
+
+    // Persist the same rendering fields and stable input/event IDs as the runner.
+    let append_input =
+        |store: &mut Storage, id: Uuid, operation: Uuid, rendered: &InjectedMessage| {
+            let mut payload = serde_json::to_value(rendered).unwrap();
+            payload["input_id"] = json!(id);
+            payload["operation_id"] = json!(operation);
+            payload["step_id"] = json!(Uuid::new_v4());
+            committed(
+                store,
+                EventDraft {
+                    event_id: id,
+                    session_id: b,
+                    kind: "user.message".into(),
+                    created_at: now_timestamp(),
+                    payload,
+                },
+            );
+        };
+
+    let team_id = Uuid::new_v4();
+    let sender = Uuid::new_v4();
+    let recipient = Uuid::new_v4();
+    let message = TeamMessage {
+        id: Uuid::new_v4(),
+        team_id,
+        member_id: Some(recipient),
+        sender_member_id: Some(sender),
+        recipient_member_id: Some(recipient),
+        role: "assistant".into(),
+        content: format!("{MARKER}: Team message 原文"),
+        status: "delivered".into(),
+        created_at: CREATED.into(),
+    };
+    let completion = |kind| CompletionView {
+        id: Uuid::new_v4(),
+        member_id: sender,
+        run_id: Uuid::new_v4(),
+        task_id: Some(Uuid::new_v4()),
+        status: "completed".into(),
+        summary: format!("{MARKER}: {kind}"),
+        error_kind: None,
+        error_code: None,
+        created_at: CREATED.into(),
+        notice_input_id: None,
+    };
+    let automatic =
+        CompletionNoticeSource::from_completion(team_id, &completion("Team completion")).unwrap();
+    let manual = ManualCompletionNoticeSource::from_completion(
+        team_id,
+        None,
+        1,
+        &completion("manual Team completion"),
+    )
+    .unwrap();
+
+    // This records a synthetic job locally; nothing is run to generate its notice.
+    let job = Uuid::new_v4();
+    store
+        .create_background_job(job, b, json!({"call_id":job}))
+        .unwrap();
+    store.mark_background_running(job).unwrap();
+    store
+        .finish_background_job(
+            job,
+            "completed",
+            "confirmed",
+            Some(MARKER),
+            json!({"reaped":true}),
+            false,
+        )
+        .unwrap();
+    let (finished_at, job_notice) = store.background_job_notice(b, job).unwrap();
+
+    let mut direct = Vec::new();
+    let injected = [
+        (
+            message.id,
+            render_team_injection(&message, CREATED, INJECTED, &message.content).unwrap(),
+        ),
+        (
+            automatic.completion_id,
+            render_completion_injection(&automatic, CREATED, INJECTED, &automatic.notice_content())
+                .unwrap(),
+        ),
+        (
+            manual.completion_id,
+            render_manual_completion_injection(
+                &manual,
+                CREATED,
+                INJECTED,
+                &manual.notice_content(),
+            )
+            .unwrap(),
+        ),
+        (
+            job,
+            render_injected(
+                InputOrigin::JobCompletion,
+                &finished_at,
+                &finished_at,
+                &job_notice,
+            )
+            .unwrap(),
+        ),
+    ];
+    for (id, rendered) in &injected {
+        append_input(&mut store, *id, *id, rendered);
+        // An explicit submission with the same visible bytes is a separate event.
+        let copy = Uuid::new_v4();
+        let authored = render_injected(
+            InputOrigin::User,
+            CREATED,
+            INJECTED,
+            &rendered.original_content,
+        )
+        .unwrap();
+        append_input(&mut store, copy, Uuid::new_v4(), &authored);
+        direct.push((copy, authored.original_content));
+    }
+    let verification = Uuid::new_v4();
+    let verified = render_injected(
+        InputOrigin::OperatorVerification,
+        CREATED,
+        INJECTED,
+        &format!("{MARKER}: operator verification"),
+    )
+    .unwrap();
+    append_input(&mut store, verification, Uuid::new_v4(), &verified);
+    direct.push((verification, verified.original_content));
+
+    // Unmarked journal messages still expose the literal reference, not its target.
+    let literal = format!("{MARKER}: ref:{b}/{}", message.id);
+    let reference = committed(
+        &mut store,
+        draft(
+            b,
+            "user.message",
+            json!({"message":{"role":"user","content":literal}}),
+        ),
+    );
+    direct.push((reference.event_id, literal));
+    let direct_ids = direct.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>();
+
+    let search_args = || serde_json::from_value(json!({"session_id":b,"query":MARKER})).unwrap();
+    let hit_ids = |result: &Value| {
+        result["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| serde_json::from_value::<Uuid>(hit["event_id"].clone()).unwrap())
+            .collect::<BTreeSet<_>>()
+    };
+    let event_args = |id, text: &str| {
+        let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+        serde_json::from_value(json!({"session_id":b,"event_id":id,"expected_text_sha256":hash}))
+            .unwrap()
+    };
+
+    // Public operator queries must still see both sets and warm the shared index.
+    let operator = store.session_search(search_args()).unwrap();
+    let all_ids = direct_ids
+        .iter()
+        .copied()
+        .chain(injected.iter().map(|(id, _)| *id))
+        .collect();
+    assert_eq!(hit_ids(&operator), all_ids);
+    for (id, text) in injected
+        .iter()
+        .map(|(id, item)| (id, &item.original_content))
+        .chain(direct.iter().map(|(id, text)| (id, text)))
+    {
+        let got = store.session_event_get(event_args(*id, text)).unwrap();
+        assert_eq!(got["event_id"], json!(id));
+        assert_eq!(got["text"], json!(text));
+    }
+
+    let access = HistoryAccess::default();
+    allow(&access, &store, c, b);
+    let model_read = |store: &mut Storage, query| {
+        store
+            .read_session_history(request(c, Uuid::new_v4(), query), &access, &|| Ok(()))
+            .map(|(body, _)| body)
+    };
+    let model = model_read(&mut store, HistoryQuery::Search(search_args())).unwrap();
+    for (id, text) in &direct {
+        let got = model_read(&mut store, HistoryQuery::Event(event_args(*id, text))).unwrap();
+        assert_eq!(got["event_id"], json!(id));
+        assert_eq!(got["text"], json!(text));
+    }
+    let exact_leaks: Vec<_> = injected
+        .iter()
+        .filter_map(|(id, item)| {
+            match model_read(
+                &mut store,
+                HistoryQuery::Event(event_args(*id, &item.original_content)),
+            ) {
+                Ok(_) => Some(item.origin),
+                Err(error) => {
+                    assert_eq!(error.code, crate::wire::NOT_FOUND);
+                    assert_eq!(error.message, "visible event not found");
+                    None
+                }
+            }
+        })
+        .collect();
+    assert_eq!(
+        (&hit_ids(&model), exact_leaks),
+        (&direct_ids, Vec::new()),
+        "scoped history.search must return only direct IDs and history.event.get must hide every typed injection even with the right fingerprint",
+    );
+
+    // The typed boundary is in the journal, not in either live reader's cache.
+    drop(store);
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let access = HistoryAccess::default();
+    allow(&access, &store, c, b);
+    let (after_restart, _) = store
+        .read_session_history(
+            request(c, Uuid::new_v4(), HistoryQuery::Search(search_args())),
+            &access,
+            &|| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(hit_ids(&after_restart), direct_ids);
+}

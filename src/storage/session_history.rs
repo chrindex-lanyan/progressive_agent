@@ -1,5 +1,6 @@
 //! Bounded, read-only user history. Event references do not grant execution.
 use super::*;
+use crate::journal::InputOrigin;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -86,14 +87,6 @@ fn role(event: &JournalEvent) -> Option<&'static str> {
     }
 }
 
-fn text_visible(event: &JournalEvent, rehydrated_calls: &BTreeSet<&str>) -> bool {
-    role(event).is_some()
-        && !(event.kind == "tool.result"
-            && event.payload["call_id"]
-                .as_str()
-                .is_some_and(|id| rehydrated_calls.contains(id)))
-}
-
 pub(super) struct Reader<'a> {
     store: &'a Storage,
     control: &'a dyn Fn() -> std::result::Result<(), RpcError>,
@@ -164,6 +157,28 @@ impl<'a> Reader<'a> {
         let result = self.store.verified_journal_controlled(session, &guard);
         self.check()?; // A deadline is not durable corruption.
         result.map_err(storage_error)
+    }
+    fn text_visible(&self, event: &JournalEvent, rehydrated_calls: &BTreeSet<&str>) -> bool {
+        if role(event).is_none() {
+            return false;
+        }
+        if self.source_scope.is_none() {
+            return true;
+        }
+        match event.kind.as_str() {
+            // An injected input can have the user role for replay without being
+            // the receiving session's own submission. Let normal projection
+            // validate any untyped or malformed input rather than guessing.
+            "user.message" => !event
+                .payload
+                .get("origin")
+                .and_then(|origin| InputOrigin::deserialize(origin).ok())
+                .is_some_and(|origin| !origin.is_direct()),
+            "tool.result" => !event.payload["call_id"]
+                .as_str()
+                .is_some_and(|id| rehydrated_calls.contains(id)),
+            _ => true,
+        }
     }
     fn rehydrated_calls<'event>(
         &self,
@@ -422,7 +437,7 @@ impl Storage {
                 break;
             }
             scanned += 1;
-            if !text_visible(event, &rehydrated) {
+            if !reader.text_visible(event, &rehydrated) {
                 if cursor.offset != 0 {
                     return Err(invalid());
                 }
@@ -585,7 +600,7 @@ impl Storage {
         let rehydrated = reader.rehydrated_calls(&history)?;
         let event = history
             .iter()
-            .find(|e| e.event_id == args.event_id && text_visible(e, &rehydrated))
+            .find(|e| e.event_id == args.event_id && reader.text_visible(e, &rehydrated))
             .ok_or_else(|| RpcError::new(NOT_FOUND, "visible event not found"))?;
         let indexed = reader.indexed_text(event)?;
         let text = &*indexed.text;

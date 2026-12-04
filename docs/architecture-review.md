@@ -27,7 +27,7 @@
 | **3. 沙箱、预览与 SSH** | Linux `bwrap` 无网只读隔离、`cap-std` 防软链逃逸、凭据路径保护、隔离文档解析 worker | 在已有无网 `bwrap` 沙箱里还写死 Poppler `"23.12.0"` 与 LibreOffice `26.8.2.2` + 40 位 git `buildid`（[converter.rs:123-124](../src/pdf_preview/converter.rs#L123-L124)），且 `safe_bundle_tree` 扫 25,000 文件并拒 `.so` 软链（引爆 `DEF-TOOL-07`）；把宿主机 `PATH` 当单路径查 `..` 误杀正常命令（[backend.rs:1012-1026](../src/tools/backend.rs#L1012-L1026)）；保护集多处重复查锁 | 自研 SFTP v3 编解码 + 将每次 SSH 读取结果哈希绑定进跨会话污点图（3,694 LOC），曾触发 `DEF-KB-01`；现已[在写入消费方审计前拒绝传递](../tests/unit/storage/history_access.rs#L543-L558) |
 | **4. 知识库与历史授权** | Workspace / Global 两级笔记 + FTS5 全文搜索 + 模型改全局知识需人工确认 | 读取其他会话正文时，在存储锁内校验已记录的来源并[遍历间接依赖](../src/storage/history_access.rs#L491-L553)；能否用直接授权替代，取决于[间接来源的授权规则](#history-grant-decision)；配额爆表后又造有损 JSON 裁剪器 `_pa_ledger`（引爆 `DEF-KB-02`） | 48 个 Rust 模块 + 6,373 行 `kb.mjs`：把本地笔记做成了带两套多阶段合并状态机、模型二次整理、关系图谱、3 张配额表的企业级 ETL 治理引擎 |
 | **5. Team 多智能体** | 从主会话派生独立上下文子任务并汇总结果，支持取消与并发限额 | 为子成员用 SQLite 重抄了一套崩溃回放与工具许可状态机（`recover_team_dispatches_inner` 单函数 550 LOC），还套三阶段投递表与独立唤醒表 | 单进程单 SQLite 锁里硬造“带租约过期、UUID lock_token、乐观锁和审计历史的分布式黑板”（16 张表、9,355 行 `storage/team.rs`），LLM 自己都常忘锁协议 |
-| **6. 协议与传输面** | Core/WebUI 故障隔离、HTTP Token 鉴权、登录限流、合理请求体防 OOM | 受管入口可选[回环传输](#managed-loopback-retirement)，此时 stdin 只用于引导，不是已可复用的业务管道；本地 IPC 帧上限 **1 MiB**；图片和文档各有 6 个上传 RPC，但[共用分块传输与暂存实现](#attachment-upload-transport)；WebSocket 遇单请求拥塞/滞后直接断连（`DEF-UI-02`） | 同仓同版发布的 Core 与 WebUI 维护 **180 个粒状能力旗标**；单请求经过双层进程跳板 3–4 次序列化 |
+| **6. 协议与传输面** | Core/WebUI 分进程、HTTP/WS 鉴权、登录限流、工作区选区和有界消息 | 本地 IPC 帧上限 **1 MiB**；图片和文档各有 6 个上传 RPC，但[共用分块传输与暂存实现](#attachment-upload-transport)；拥塞及滞后的 WebSocket 行为见 `DEF-UI-02` | 同版发布仍有粒状能力旗标；协商另行审查。[现行接入](#separate-process-ingress-review)的控制面、业务路由和 worker 隔离不是同一段转发，不凭跳数判冗余 |
 | **7. 验证与脚本** | 存储崩溃恢复、沙箱防逃逸、核心用户旅程端到端烟测 | 审计时烟测硬编码 `len(caps) == 142`、`expected_count = 147` 与 `schema == 35`，还为 9,995 行烟测脚本写了正则反查源码的“元测试”（直接引爆 `DEF-GATE-01/02`） | `scripts/` 目录高达 3.7 万行手写标准库 Python（含 9,995 行巨型单文件烟测、23 个拆分烟测、1,504 行自研许可证审计器） |
 
 ---
@@ -83,8 +83,8 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 ### Tier 2：中等结构收敛（低～中风险，大幅压低长期维护成本）
 
 1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。[设置中心单次刷新](#settings-sync-tabs)、[服务商卡片](#provider-card-render-capabilities)、[技能列表](#skills-render-capabilities)和[工作区归档面板](#workspace-lifecycle-render-capabilities)已分别在一次刷新或渲染内合并重复判断，不跨次缓存；[自动化任务列表](#automation-list-focus)也重查能力，但状态未变时保留按钮和焦点。[通用能力按钮](#generic-capability-paint)只写入发生变化的属性。[接入设置的草稿与修订](#ingress-read-source)不跨读取来源复用。
-2. **附件上传：当前保留分块协议**。现有双进程路径可以传送整件编码后超过单帧的附件。[容量与取舍](#attachment-upload-transport)区分了放宽帧、临时文件句柄和 S-4 进程内直调；本项不下线公开 RPC。
-3. **受管入口：保留可选 Loopback 握手**。只有替代路径通过验收且兼容范围得到确认，才按[退役条件](#managed-loopback-retirement)删除。
+2. **附件上传：当前保留分块协议**。现有分进程路径可以传送整件编码后超过单帧的附件。[容量与取舍](#attachment-upload-transport)比较放宽帧与临时文件句柄；不下线公开 RPC，不绕过进程边界。
+3. **分进程接入：现有路径保留**。[接入审查](#separate-process-ingress-review)区分默认 stdio、可选 Loopback、显式子进程命令和工作区 socket；换载体不替代浏览器鉴权或工作区隔离。
 4. **跨会话历史：保留现有来源检查**。直接授权是否应覆盖间接来源，仍是[待产品决定的问题](#history-grant-decision)，不是删除检查的指令。
 5. **合并重复基建**：原生文件与文档工具的 `Protection` 检查已共用[锁外有效快照（DEF-TOOL-10）](defects.md#def-tool-10)；四套设置已[共用文件读写](#settings-overlay-file-io)，各自的版本与冲突策略保留；[许可证清单替代评估：当前不替换](development.md#license-generator-assessment)；按[核心用户旅程](#browser-smoke-journeys)分步拆分浏览器烟测。
 
@@ -171,15 +171,41 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 - **帧不是文件。** [单图上限 1 MiB](../src/images.rs#L15-L18)；文档须有可用校验器，[按配置公告单份上限](../src/tools/backend/host.rs#L493-L496)，[最高 8 MiB](../src/tools/backend/documents.rs#L10)。8 MiB 原文的 Base64 已有 11,184,812 字节，未计 JSON。当前[两类上传各公告六个方法](../src/core.rs#L2655-L2688)，但只有 `chunk` 传正文；浏览器[按回执偏移逐块发送](../plugins/webui/static/upload-drafts.mjs#L145-L170)，Core [共用块校验](../src/image_uploads.rs#L198-L225)及[按所有者核对偏移和重传内容的暂存逻辑](../src/image_uploads.rs#L462-L486)。提高帧上限不会自动取消 48 KiB 的原始块约定，也不会替代草稿恢复和取消。
 - **实测的是临时上传，不是吞吐量。** 在仅回环的 Firefox 和真实 Core/WebUI 上选择 600×500 的 RGB PNG（900,638 字节，整图 Base64 为 1,200,852 字节，已超过 1 MiB）。19 个块的偏移和已收字节均连续；最大块的 Base64 为 65,536 字节。Core 完成校验后返回的 SHA-256 与原图相同，随后显式取消。选图至取消没有提交输入或生成持久资产，模型请求和探测均为零。此项不代替[断点恢复](#browser-smoke-image-upload-reload)、文档验证或 Office 验收。
-- **替代方案的门槛。** 单份 8 MiB 文档的编码量能放进 16 MiB，但直接改[共享帧常量](../crates/plugin-protocol/src/lib.rs#L9-L12)也会放宽 [HTTP 请求体](../plugins/webui/src/transport.rs#L1535-L1539)和 [WebSocket 消息](../plugins/webui/src/transport.rs#L1012-L1017)；若仅改[内部进程桥](../src/host.rs#L699-L706)，浏览器入口仍有限制。临时文件句柄则要另行保证所有者与工作区绑定、取消及异常退出后的清理。保留进程桥时，先量出往返耗时或峰值内存瓶颈，再比较最小改法；不并建第二套上传路径。若按依赖顺序选定 S-4，由 [PR-11](tier3-slimming-plan.md#3-分-12-个独立-pr-的实施序列与-gono-go-门禁)另验多工作区大附件直调、原字节完整性及未提交隔离，不以本次图片实测代替。
+- **替代方案的门槛。** 单份 8 MiB 文档的编码量能放进 16 MiB，但直接改[共享帧常量](../crates/plugin-protocol/src/lib.rs#L9-L12)也会放宽 [HTTP 请求体](../plugins/webui/src/transport.rs#L1535-L1539)和 [WebSocket 消息](../plugins/webui/src/transport.rs#L1012-L1017)；若仅改[内部进程桥](../src/host.rs#L699-L706)，浏览器入口仍有限制。临时文件句柄则要另行保证所有者与工作区绑定、取消及异常退出后的清理。保留进程桥时，先量出往返耗时或峰值内存瓶颈，再比较最小改法；不并建第二套上传路径。若实证需要调整分进程载体，须另验受影响入口的大附件原字节完整性、工作区归属和未提交隔离，不能以本次图片实测代替。
+
+<a id="separate-process-ingress-review"></a>
+
+**S-4 分进程接入审查：保留现有路径，不预设简化。** WebUI 与 Core 始终不同进程。先区分三件事：启动的是单工作区还是工作区宿主、宿主和受管子进程怎么通信、真正的业务 RPC 和事件走哪条路。**默认的 `stdio` 是载体默认值，不是单工作区默认值。**
+
+| 入口 | 现行路径与用途 | 取舍 |
+| --- | --- | --- |
+| Linux 普通启动（受管 `stdio`） | [Core 默认启动工作区服务](../src/main.rs#L316-L324)，就绪后[拉起 WebUI](../src/main.rs#L876-L895)。stdin/stdout 用于子进程初始化、关停与存活监测；`/rpc` 和 `/ws` 的业务及订阅另走[私有工作区 socket](../plugins/webui/src/transport.rs#L1551-L1643)，Core 区分宿主方法与需路由到工作区 worker 的请求。 | 保留默认载体和现有工作区路由；停 UI 不等于停 Core。 |
+| 受管 `loopback`（显式启用） | [启动 TOML](../config/example.toml#L180-L205)选择，覆盖设置不能改载体。stdin 只给该子进程一次性引导，之后使用[经双向认证的回环连接](implementation/managed-ingress-loopback.md#传输选择与单一接口)，stdout/stderr 独立排空。在 Workbench 中只换子进程控制载体，私有业务 socket 不变；在独立单工作区中，业务 RPC 和事件也随所选载体传送。 | 保留。隔离 stdout 污染，已有合成子进程的噪声对照；不增加公网入口，不替代浏览器认证，握手失败不回落到 stdio。 |
+| 显式 `[ingress].command` | 覆盖同一个受管入口所执行的程序，仍遵守当前初始化、超时与回收契约；不是第三种载体或外部 attach。默认选择发布包内或 Cargo 邻接的正式 WebUI；在单工作区，命令覆盖不自动授予[正式 WebUI 的 operator 身份](../src/host.rs#L346-L391)。 | 保留[显式启动契约](requirement/spec-20261031.md#fr-sys-18)；没有任意语言、任意外部插件的使用/兼容证明。 |
+| Linux `--headless` / 手动 Workbench | Core 不自动启动 WebUI；[同账号可单独启动 WebUI](development.md#workbench-run)，用 `--workbench-connect` 接入已运行的私有 socket，不读受管引导、不依附受管 UI 子进程的生命周期。`--workspace-rpc` 是[该 socket 的本地命令行客户端](../src/main.rs#L912-L974)，不是 HTTP 服务。 | 保留独立启动、关闭及重连后的原工作区和会话；共享业务路径不等于共享启动监督。 |
+| `--legacy-single-workspace` / 非 Linux 源码分支 | [同版单工作区](../src/main.rs#L316-L335)不建工作区 socket，走[独立 Core 的受管入口](../src/main.rs#L576-L588)：所选管道或认证回环同时承载控制、业务与事件。非 Linux 的无该标志普通启动，须有显式工作区目录、已有库或生效的工作区设置，才落入此拓扑；[多工作区及本地 socket 命令](../src/main.rs#L977-L990)和[手动 WebUI 入口](../plugins/webui/src/transport.rs#L1541-L1548)仅限 Linux。 | 保留现有分支，不把“旧”当作混版兼容。不外推平台承诺：[当前打包只支持 Linux](development.md#targets)，x86_64 GNU/musl 有记录，arm64 只有映射。 |
+
+**启动错误要区分拓扑。** [独立单工作区](../src/host.rs#L142-L151)首次 ingress 启动失败会返回错误；[Linux 工作区宿主](../src/host.rs#L289-L342)已先提供本地服务，UI 失败后会报告、按预算重试，Core 不随之退出。不能把 [FR-SYS-18 的首次 ingress 失败要求](requirement/spec-20261031.md#fr-sys-18)跨拓扑写成现行行为；本次审查不改变任一种错误语义。`--legacy-single-workspace` [帮助文字](../src/main.rs#L33-L38)所说的 stdio 也不是选择器。
+
+**本次隔离补证。** 用同一个 Linux Core 调试构件、两份全新临时目录、同一不可解析的显式 ingress 命令、默认 stdio 和 `restart_attempts = 0`。单工作区退出码为 1、无工作区 socket；Linux 普通启动报 UI 启动失败后，在私有 socket 上仍返回空的 `workbench.list`，最终正常退出并回收 socket。未启动浏览器或工作区 worker，也不把这个用例当成业务恢复测试。
+
+**不能随载体一起移除的职责。**
+
+- **浏览器侧**：WebUI 校验登录 token 和限速；[单工作区](../plugins/webui/src/transport.rs#L981-L1032)与[Workbench](../plugins/webui/src/workbench.rs#L175-L330)的 `/rpc`、`/ws` 要有效会话，按现有规则校验提供的 Origin，按登录会话回收逻辑客户端。受管引导认证和私有 socket 权限都不能替代这层。
+- **工作区侧**：[Core socket](../src/workspaces/socket.rs#L18-L98)校验私有路径与对端 UID，[WebUI 也核验端点身份](../plugins/webui/src/workbench_bridge.rs#L46-L98)；这是同一 OS 账号的信任边界，不是多租户认证。HTTP 的 `X-PA-Workspace` 与 WS 的 `workspace_id` 是路由键，不是授权凭证。Core 仍[校验宿主/工作区方法、工作区及会话归属](../src/workspaces.rs#L927-L1106)，允许根及路径身份也不能挪给浏览器判断。宿主以私有管道启动和[单独回收绑定其工作区的 worker](../src/workspaces/worker.rs#L134-L196)；这不是 ingress 控制管道。
+- **生命周期**：保留帧、队列和在途上限，失败关闭待决请求并回收对应客户和子进程，不能自动重放效果未知的请求。单工作区两载体[共用初始化和有界帧](../src/host.rs#L662-L720)及 WebUI 的[请求关联机制](../plugins/webui/src/transport.rs#L294-L407)；Workbench 的[手动入口](../plugins/webui/src/workbench.rs#L419-L495)和[受管入口](../plugins/webui/src/transport.rs#L1628-L1643)已经复用同一业务服务。不为同一个协议重造桥，也不把职责不同的控制、选区、worker 管道算成重复实现。
 
 <a id="managed-loopback-retirement"></a>
 
-**受管 Loopback 的退役条件（当前不退役）**
+**沿用的证据与简化门禁（本批未改机制，未重跑历史矩阵）。**
 
-- **现状。** 启动 TOML 选择 `stdio`（默认）或 `loopback`。回环模式下 stdout/stderr 与 RPC 分离；握手失败不降级到 stdio。单工作区通过所选通道传业务 RPC；[Linux 托管 Workbench](../plugins/webui/src/transport.rs#L1594-L1646)通过它管理子进程，业务另走私有工作区 socket。[手动接入](development.md#workbench-run)不走这次握手。[已有 Linux 验收](implementation/managed-ingress-loopback.md#本轮验收与剩余边界)证明的是现行路径，不是替代方案。
-- **若保留独立 ingress 进程。** 在单工作区与托管 Workbench 分别验证替代载体能绑定可信子进程、隔离日志与 RPC、重启并回收子进程。用[显式插件命令](requirement/spec-20261031.md#fr-sys-18)和原有 `transport = "loopback"` 启动配置验收产品确认的过渡方式：兼容运行，或明确报错并给出迁移办法；不静默忽略配置或切换载体。
-- **若选定 S-4。** [PR-11](tier3-slimming-plan.md#3-分-12-个独立-pr-的实施序列与-gono-go-门禁)先验收进程内路径，按计划保留 `--legacy-external-ingress` 一个发布周期供回滚。PR-12 删除共用桥之前，须分别确认 `--workbench-connect` 手动接入和[非 Linux 的单工作区入口](../src/main.rs#L316-L335)是否继续支持；仍支持的须在对应平台用发行包验收替代，无明确决定则保留。浏览器 HTTP/WebSocket 鉴权、登录限流和工作区访问控制不因删除内部握手而改变。
+| 已有证据 | 能证明／不能外推 |
+| --- | --- |
+| [受管回环 Linux 验收](implementation/managed-ingress-loopback.md#本轮验收与剩余边界)、[真实单工作区两载体重启夹具](../tests/plugin_restart.rs#L815-L823) | 合成进程的日志分离、握手出错不回落、第一方子进程限时退出；分进程的同版 HTTP 重启及原有 Linux 隔离 Firefox 证据。不是非 Linux、任意第三方后代或受管 Workbench 所有业务与失败组合。 |
+| [受管 stdio 控制/业务分离](../plugins/webui/tests/workbench_host.rs#L754-L830)、[断开本地客户端后真实 worker 仍运行](../tests/native_workspace_service.rs#L1277-L1463) | 前者按假 Core 验证控制只走 stdio、业务走 socket；后者用真实宿主和两个合成工作区验证 native 客户断开后运行继续及重开同 ID；两者不能合算为真实浏览器的 worker 故障验收。 |
+| [真实手动 WebUI 接假 Core](../plugins/webui/tests/workbench_host.rs#L368-L566)、[手动启动与重连说明](development.md#workbench-run) | 校验 HTTP/WS、作用域及事件路由，已有手动重连用法。没有找到同版用真实手动 UI 与双真实 worker 终止 A 后，验证 B 的 HTTP/WS 及运行连续、A 不重投并按原 ID 重开的覆盖。 |
+
+**当前不选任何拆桥或入口退役。** 有实际问题才选最小改动：若涉及受管载体，用同版合成子进程分别验证单工作区与 Workbench 的启动和业务路径、日志分离、初始化拒绝/不降级、关闭回收、断线不重发，并核对显式命令和 TOML 选择不被静默忽略。若涉及工作区 socket/worker，补上上述双工作区故障场景和浏览器缺认证、异源、错/缺选区及登出后旧连接失效。待改变的是对外或部署行为时，先明确影响范围，再用该目标的同版构件验收；不以历史混版矩阵或假想外部客户端作为改动理由。
 
 <a id="settings-overlay-file-io"></a>
 
@@ -1472,4 +1498,4 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 | **S-1 存储单源化** | 取消外部 JSONL 双写，SQLite `events` 表成为唯一权威源，按需导出 JSONL，废除两阶段账本与停机“核弹删会话” | 生产 ~1.0–1.4 万行；测试 ~1.8 万行 | 旧 `data_dir` 需一次性迁移脚本；不能直接用 `cat` 看裸 `.jsonl` |
 | **S-2 KB 回归轻量笔记** | 保留 Workspace/Global 笔记 + FTS5 + 分类标签 + 写入确认；砍掉两套合并状态机、模型整理、图谱与 3 张配额表 | 生产 ~2.0 万行（含 `kb.mjs`）；测试 ~3.5 万行；RPC -40 | 若仍需多人合并治理则保留；即使决定退役，也须先证明[旧证据、关系和审核记录可逐项读回](tier3-slimming-plan.md#s2-kb-preservation)，不能只验搜索命中 |
 | **S-3 Team 降维为 Subagent** | 砍掉黑板租约锁、DAG 抢单、三阶段投递与独立协调器；保留轻量 `subagent.run()` 复用主 Runtime | 生产 ~1.2–1.4 万行；测试 ~1.4 万行；RPC -25 | 需确认放弃并发黑板抢单，并决定如何处置[旧队列、在途运行和未消费通知](tier3-slimming-plan.md#s3-team-retirement)；保留旧表不等于可以安全重启旧协调器 |
-| **S-4 Core + WebUI 单进程化** | 把 Rust Axum WebUI 编译为 Core 可选模块（`--webui`），直调 `Arc<Core>` | ~6,000–8,000 行进程桥与帧转发 | 若未来确定要做多语言外部 Ingress 插件则保留进程外协议 |
+| **S-4 分进程接入** | 保留独立 WebUI 和 Core；[对照现有机制的用途和故障证据](#separate-process-ingress-review)，不预先抽象或移除桥 | 不预估；本批只审查 | 只有具体问题和同版验证支持时，才做不改变鉴权、选区与进程隔离的最小改动 |

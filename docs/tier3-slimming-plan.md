@@ -1,18 +1,18 @@
 # Tier 3 战略瘦身可执行工程蓝图（`S-1`～`S-4`）
 
 > 规划基线：[Wave 1 修复前审计快照](README.md#pre-gitcode-history)（总代码 440,316 LOC、67 张 SQLite 活表 / 36 步迁移、209 客户端 RPC / 220 总 RPC、180 能力标识）。
-> 本蓝图与 [架构评审：过度防御与过度设计](architecture-review.md) 配套，给出可独立验收的 PR 计划；零数据丢失是放行条件，代码回退不等于[存储回退](#s1-offline-cutover)；与 Wave 1 缺陷修复完全解耦，按 `PR-0`～`PR-12` 顺序推进。
+> 本蓝图与 [架构评审：过度防御与过度设计](architecture-review.md) 配套，给出可独立验收的批次；零数据丢失是放行条件，代码回退不等于[存储回退](#s1-offline-cutover)。`PR-0` 是主线前置；[分进程接入审查](<#s4-process-boundary>)独立验收。
 
 ---
 
-## 1. 为什么必须按 `S-3 → S-2 → S-1 → S-4` 顺序执行？
+## 1. 主线依赖与独立接入审查
 
-源码级依赖扫描确认了三条硬因果链，顺序不可颠倒：
+Team 与存储主线按 `S-3 → S-2 → S-1` 推进；不把接入审查绑在存储实现之后：
 
 1. **先 `S-3`（把个人计划、子代理与共享黑板从旧 Team 分开）**：先验证无损抽离个人 Plan/Tasknode，再验收轻量子代理；默认大黑板单独验收。只有三项均通过且满足[旧 Team 保全门禁](<#s3-team-retirement>)，才考虑退役已被替代并获准移除的功能。后续 `S-2`、`S-1` 以实际还在用的存储依赖为准，不假定某批 Team 表一定会删。
 2. **再 `S-2`（KB 瘦身）**：`kb_quota.rs` 在 16 张 KB 表上挂了 **50 个 SQLite Trigger**，`kb_organization` 耦合内容寻址资产。先做 `S-2` 可把 KB 表从 21 张压到 9 张、Trigger 归零，再定义 `S-1` 的干净基线 Schema。
-3. **再 `S-1`（SQLite 单源化，退役 JSONL 双写）**：目前打开每个工作区仍会跑 `reconcile()` 全量重扫 JSONL（[只修复不一致的事件索引](architecture-review.md#startup-event-index)，并[省去已确认日志的重复同步](architecture-review.md#startup-journal-sync)），并常驻最高 64 MiB `journal_cache` + 8 MiB `history_index`，且 `workspaces.rs` 需 `JOIN operations` 过滤未完成双写。先完成 `S-1`，`Storage::open` 降到 **< 10 ms、数 MB 内存**，单进程多工作区切换才能丝滑无负担。
-4. **最后 `S-4`（Core + WebUI 单进程 `--webui`）**：抽出 `CoreBackend` trait 将嵌入式 Axum 直接接到内存 `Arc<Core>` 与进程内 `WorkspaceManager`，彻底退役 3 进程跳板、1 MiB NDJSON 帧限制与受管 Loopback HMAC（移除协议包对 `ring` 的直接依赖）。
+3. **再 `S-1`（会话存储）**：先核实裸 JSONL 的实际消费者和开发期数据场景，确保按需导出。当前仍会在打开工作区时扫描日志（[事件索引修复](architecture-review.md#startup-event-index)与[已确认日志的同步](architecture-review.md#startup-journal-sync)已收敛）；是否改为 SQLite 单源按[离线门禁](<#s1-offline-cutover>)和使用证据决定。
+4. **独立 `S-4`（分进程接入）**：包括默认启动在内，WebUI 与 Core 始终分别运行。不依赖 SQLite 单源，也不以合并进程为目标；只根据[现行路径及故障边界](architecture-review.md#separate-process-ingress-review)判断是否需要最小简化。
 
 ---
 
@@ -95,15 +95,18 @@
 
 开放 v100 写入前，必须用合成夹具验证其完整备份能恢复到新目录；若这依赖 PR-9 的 `offline-backup/3`，PR-8 保持离线，不按上线验收。会话导出可验证兼容性，但[不能代替完整备份](implementation/kb-reuse.md#保存内容与排除边界)。夹具通过也不构成真实库迁移授权。
 
-### 2.4 `S-4`：Core + WebUI 单进程化（`--webui` 嵌入式 Axum）
+<a id="s4-process-boundary"></a>
 
-- **核心抽象**：在 `crates/plugin-protocol/src/lib.rs` 定义 `CoreBackend` trait（`open_client`、`close_client`、`dispatch(client, workspace, request)`、`subscribe(client, workspace) -> broadcast::Receiver<Value>`）；根 `Cargo.toml` 新增默认特性 `webui = ["dep:pa-webui"]`。
-- **PR-12 拟退役**：满足[受管入口退役条件](architecture-review.md#managed-loopback-retirement)后，移除 `crates/plugin-protocol/src/loopback.rs`、`src/host_loopback.rs` 与 `plugins/webui/src/loopback.rs`。其余进程桥须分别确认其使用方已有替代或获准退役：`plugins/webui/src/workbench_bridge.rs`、`src/workbench_worker.rs`、`src/credential_frame.rs`、`src/workspaces/{bridge,worker,socket,strict_json}.rs`、`src/host.rs` 及 5 个桥接测试文件。
-- **进程内多工作区托管**：`WorkspaceManager` 直接托管 `HashMap<Uuid, Arc<Core>>`（带 LRU 上限如常驻 4 个）；每个工作区仍持有独立 `Storage`、`instance.lock`、`ToolHost`（`cap-std` + `bwrap`），复用 `workspaces/registry.rs` 的 `allowed_roots` 与 `dev/ino` 校验；Axum 外层挂 `CatchPanicLayer`，对外继续提供标准鉴权 HTTP `/rpc` + WebSocket `/ws`（兼顾 `--headless` 与未来第三方客户端），彻底摆脱 1 MiB IPC 帧天花板与 3–4 次重复 JSON 序列化。
+### 2.4 `S-4`：审查现行分进程接入
+
+- **硬边界**：包括 Linux 默认工作台在内，WebUI 与 Core 始终不同进程。保留浏览器 HTTP/WS 鉴权、工作区选区与权限、Host 和工作区 worker 的隔离，以及有界传输与断线后的未知结果处置。
+- **审查 `task-15`**：[现行接入矩阵](architecture-review.md#separate-process-ingress-review)区分启动拓扑、受管载体、子进程命令以及私有工作区 socket。相同对外 RPC 不表示内部职责相同；不将 Linux 的隔离验证外推为其他平台或任意外部插件的运行承诺。
+- **条件后续 `task-16`**：只有记录了实际重复、故障或维护成本，才选一项可独立验收的改动；针对受影响入口验证启动、鉴权、选区、断线/恢复，保留未获准改变的配置与入口。不安排 `CoreBackend` 或新桥作为前置，也不设计假想的混版兼容。
+- **仅留档**：原 `PR-10` 预设嵌入抽象已被上述审查取代；原 `PR-11` 单进程内嵌和依赖该方案的 `PR-12` 拆桥已否决，不领取、不作为完成或回退方案。
 
 ---
 
-## 3. 分 12 个独立 PR 的实施序列与 Go/No-Go 门禁
+## 3. 独立批次与 Go/No-Go 门禁
 
 <a id="pr-0-compatibility"></a>
 
@@ -247,7 +250,7 @@ A 以 `role: "worker"`、B 以 `role: "member"` 各提交**完全相同的名字
 
 **PR-0 验收门禁（不以历史取证替代）：** 逐一验收这 14 个短名返回 JSON-RPC `-32601`，规范 `team.*` 行为不变，`session.plan.get` 和 `tasknode.list` 仍能读取同一计划；再执行下表的全仓检查。
 
-| 阶段 | PR | 范围 | Go / No-Go 验收门禁 | 回滚方式 |
+| 阶段 | 批次 | 范围 | Go / No-Go 验收门禁 | 回滚方式 |
 | --- | --- | --- | --- | --- |
 | 前置 | `PR-0` | 能力计数断言已清理；仅退役 14 个重复拼写 | 先满足[短名退役门禁](#pr-0-compatibility)，再要求 `cargo test --workspace` 和脚本单测全绿 | 单独回退短名退役提交，保留已验收的烟测修复 |
 | `S-3` | `PR-1` | 无损抽离个人 Plan/Tasknode，避开 Team 运行和数据退役 | 现有 plan/tasknode 用例通过，合成旧计划的读写、修订冲突、提醒与事件零行为变化；不改 schema 或 RPC | `git revert`；不改数据布局 |
@@ -260,24 +263,22 @@ A 以 `role: "worker"`、B 以 `role: "member"` 各提交**完全相同的名字
 | `S-1` | `PR-7` | 新增离线迁移器，不改日常打开路径 | 仅用合成旧库：逐版覆盖拟支持的 `v23..=v36`，保留复杂 v36 夹具；低于下界、未知版本、持锁、损坏及 staging 不等价均拒绝发布。验 `--dry-run` 零写入、切换前中断不改源库、迁移前后导出一致且 `--verify-export` 通过 | 撤回新增命令；不触动源库 |
 | `S-1` | `PR-8` | `Storage` 切换至 `v100` SQLite `events` 单源 + `events_fts` | 夹具演练发布中断、停写回切；新库仅改元数据、新增事件、写入情况未知时均须拒绝旧快照回退。保留写中崩溃恢复、1 万事件分页 <5ms、打开工作区 <10ms 门禁 | 按[切换状态](#s1-offline-cutover)处置，不覆盖新写 |
 | `S-1` | `PR-9` | 退役旧双写文件，升级 `offline-backup/3`，新增 `export-jsonl` / `--purge-session` | 分别验证 v100 完整备份往返、旧备份兼容路径、`--asset-gc` 不误删活跃附件及全仓回归 | `git revert` 只回退代码，不能还原已清理的数据；数据恢复须用经验证的备份 |
-| `S-4` | `PR-10` | 抽出 `CoreBackend` trait，将 `pa-webui` 解耦为可嵌入库函数 | `plugins/webui/tests/http.rs` + 全部前端 `node --test` + 内存 Mock 集成测试全绿 | `git revert` |
-| `S-4` | `PR-11` | 实现进程内 `WorkspaceManager` 与默认 `--webui` / `--headless` 模式 | 多工作区切换、审批/流式推送、大附件直调烟测通过（对照[现行分块基线](architecture-review.md#attachment-upload-transport)）；运行进程数降为 1 | 暂留 `--legacy-external-ingress` 一周期兜底 |
-| `S-4` | `PR-12` | 删除进程桥与 Loopback HMAC 遗迹，卸载 `crates/plugin-protocol` 的 `ring` 依赖 | PR-11 回滚期结束、旧入口兼容决策确认；`cargo tree --locked -p pa-plugin-protocol -e normal --depth 1` 不含 `ring`（不删除 [Core HTTPS](../Cargo.toml#L30) 的 TLS 间接依赖）；`clippy` 零告警；打包与端到端烟测全绿 | `git revert` |
+| `S-4`（独立） | `task-15` | 核实现行分进程机制和取舍 | [源码、配置与测试逐入口对照](architecture-review.md#separate-process-ingress-review)，区分已证实、未覆盖与未来假设；不改产品 | 仅文档，无运行或数据切换 |
+| `S-4`（条件后续） | `task-16` | 仅按实证做一项最小简化，当前不选改动 | 有明确问题和受影响入口，按[退役门槛](architecture-review.md#managed-loopback-retirement)定向验收并保证 UI/Core 分进程；没有证据则不实施 | 回退该改动或恢复原启动配置，不改数据 |
 
 ---
 
 ## 4. 量化目标（Before → After）
 
-下表保留原方案估算；`S-3` 不以减表、减 RPC 或删代码量验收，以[保留、替代和切换条件](<#s3-team-retirement>)为准。
+下表保留主线原方案估算，不是验收数量。`S-3` 以[保留、替代和切换条件](<#s3-team-retirement>)验收；`S-4` 不设进程数、行数或能力数量目标。
 
-| 指标 | 当前基线 | `S-3` 后 | `S-2` 后 | `S-1` 后 | `S-4` 完成后（目标） |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **生产代码（Rust + WebUI JS）** | ~218,600 | ~201,500 | ~177,000 | ~164,000 | **~155,000（-29%）** |
-| **测试与脚本（`tests/` + `webui/tests/` + `scripts/`）** | ~221,700 | ~203,000 | ~178,000 | ~166,000 | **~161,000（-27%，配合 Tier 2 拆烟测可压至 ~100k）** |
-| **SQLite 活表数（含 FTS 虚表）** | **67**（+50 Trigger） | **51** | **39**（0 Trigger） | **~33–34** | **~33–34（减半）** |
-| **客户端 RPC（总 RPC）** | **209**（220） | ~182 | ~140 | ~135 | **~125（-40%）** |
-| **能力标识（`system.info`）** | **180** | ~155 | ~110 | ~105 | **~15（配合 Tier 2 模块化收敛）** |
-| **多工作区常驻进程数** | 3 + N 个 worker | 3 + N | 3 + N | 3 + N | **1（单进程）** |
+| 指标 | 规划基线 | `S-3` 后 | `S-2` 后 | `S-1` 后 |
+| --- | ---: | ---: | ---: | ---: |
+| **生产代码（Rust + WebUI JS）** | ~218,600 | ~201,500 | ~177,000 | ~164,000 |
+| **测试与脚本（`tests/` + `webui/tests/` + `scripts/`）** | ~221,700 | ~203,000 | ~178,000 | ~166,000 |
+| **SQLite 活表数（含 FTS 虚表）** | **67**（+50 Trigger） | **51** | **39**（0 Trigger） | **~33–34** |
+| **客户端 RPC（总 RPC）** | **209**（220） | ~182 | ~140 | ~135 |
+| **能力标识（`system.info`）** | **180** | ~155 | ~110 | ~105 |
 
 ---
 

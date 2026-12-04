@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable
+from hashlib import sha256
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -13,6 +15,7 @@ from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 if TYPE_CHECKING:
     from browser_smoke_webui import Browser
+    from browser_smoke_workbench import Api
 
 
 GOAL_MODE = 'PA_SMOKE_SESSION_GOAL'
@@ -924,8 +927,8 @@ def exercise_activity_status(ui, endpoint, token, fixture, report, observe):
                                  'reduced_motion': 'Firefox preference, while the same run was active'}
 
 
-def send_failure_evidence(session, prompt, calls):
-    """Return a report-safe verdict only for this click's complete receipt-to-failure chain."""
+def _queued_submit_input(session: str, prompt: str, calls: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Identify the stored input admitted by one ordinary browser submit."""
     submits = [c for c in calls if c['method'] == 'session.submit']
     if len(submits) != 1:
         return None
@@ -936,6 +939,14 @@ def send_failure_evidence(session, prompt, calls):
             and params.get('session_id') == reply.get('session_id') == item.get('session_id') == session
             and params.get('text') == item.get('content') == prompt and item.get('origin', 'user') == 'user'
             and item.get('id') and params.get('operation_id') and item.get('operation_id') == params['operation_id']):
+        return None
+    return item
+
+
+def send_failure_evidence(session, prompt, calls):
+    """Return a report-safe verdict only for this click's complete receipt-to-failure chain."""
+    item = _queued_submit_input(session, prompt, calls)
+    if item is None:
         return None
     reads = [c for c in calls if c.get('http') == 200 and not c.get('error') and c.get('result')
              and c.get('params', {}).get('session_id') == session]
@@ -1095,4 +1106,77 @@ def exercise_default_slash_stop(ui: Browser, session_id: str, read_state: Callab
         'effective_user_stopped': after['effective_controls']['user_stopped'], 'active_run_id': after['active_run_id'],
         'receipt_pending_inputs': window['pending_inputs'],
         'unchanged_input_count': len(inputs), 'unchanged_run_count': len(runs),
+    }
+
+
+def exercise_default_first_send(ui: Browser, api: Api, session_id: str, workspace: Path,
+                                count: Callable[[int, str], None]) -> None:
+    """Bind the first ordinary click to the completed, policy-admitted fixture run."""
+    scope = {'session_id': session_id}
+    prompt = base.FIRST_INPUT
+    observed_from = ui.js('return window.smokeObservations.rpc.length;')
+    before = api.rpc('session.state', scope)
+    base.require(before['session']['id'] == session_id and before['metadata']['lifecycle'] == 'active'
+                 and before['inputs'] == before['runs'] == [] and before['active_run_id'] is None,
+                 'first send needs the new idle session with no input or run')
+    ui.type('#composer-input', prompt)
+    clicked_at, _ = ui.click_with_rpc_cursor('#send-btn')
+
+    def sends(start: int, end: int | None = None) -> list[dict[str, Any]]:
+        return ui.js("return window.smokeObservations.rpc.slice(arguments[0],arguments[1]??undefined)"
+                     ".filter(call=>['session.submit','session.command'].includes(call.method));", start, end)
+
+    base.require(not sends(observed_from, clicked_at), 'submit or command before the native first send click')
+    configuration = api.rpc('session.configuration', scope)
+    base.require(configuration['permission_mode'] == 'workspace-write', 'default session permission is not workspace-write')
+    ui.check('temporary stream separate from durable history', 'window.smokeObservations.previewSeparated')
+    ui.check('first run completed and preview retired', "[...document.querySelectorAll('.msg-assistant h4')].some(x=>x.textContent==='Browser smoke complete')&&document.querySelector('#run-active').textContent==='—'&&document.querySelector('#runs-list').textContent.includes('已完成')&&document.querySelector('#preview-box').hidden")
+    base.require((workspace / 'doc.txt').read_text() == 'after', 'workspace-policy write missing')
+    ui.report['stage'] = 'read back the native first send'
+    base.wait_for('first send RPC reply', lambda: any(
+        'http' in call or call.get('transportError') for call in sends(clicked_at)))
+    state = api.rpc('session.state', scope)
+    journal = api.rpc('session.events', {**scope, 'window': True, 'limit': 100})
+    calls = sends(clicked_at)  # Close the write window before the remaining DOM waits.
+    evaluations = state['approval_state']['evaluations']
+    base.require(state.get('pending_approval_id') is None and len(evaluations) == 1
+                 and evaluations[0]['source'] == 'policy' and evaluations[0]['category'] == 'workspace_builtin_policy'
+                 and evaluations[0]['outcome'] == 'allowed', 'primary-root write did not use policy admission')
+    ui.check('two durable tool results and no user approval',
+             "document.querySelectorAll('.msg-tool').length===2"
+             "&&!window.smokeObservations.rpc.some(x=>x.method==='approval.decide')")
+    count(3, 'default primary-root write did not request AI approval')
+    ui.check('raw input whitespace exact in DOM', "(() => {const rows=document.querySelectorAll('.msg-user .message-text');"
+             "return rows.length===1&&rows[0].textContent===" + json.dumps(prompt) + ';})()')
+
+    ui.report['stage'] = 'match the first submit receipt to its completed run'
+    item = _queued_submit_input(session_id, prompt, calls)
+    base.require(len(calls) == 1 and item is not None and not calls[0].get('transportError'),
+                 'first send requires exactly one successful ordinary submission for this click')
+    inputs, runs = state['inputs'], state['runs']
+    base.require(state['session']['id'] == session_id and state['active_run_id'] is None
+                 and len(inputs) == len(runs) == 1, 'first send must leave this session with one input and one idle run')
+    stored, run = inputs[0], runs[0]
+    base.require(stored['session_id'] == run['session_id'] == session_id and stored['id'] == item['id']
+                 and stored['operation_id'] == item['operation_id'] and stored['content'] == prompt
+                 and stored.get('origin', 'user') == 'user' and run['id'] and stored['consumed_by']
+                 and run['status'] == 'completed' and run['finished_at'] and run['requests'] == 3,
+                 'queued receipt must link the exact stored input to its only completed run')
+    # The consumed_by pointer names a request.snapshot event, not a run.
+    snapshots = [e for e in journal['events'] if e['type'] == 'request.snapshot']
+    base.require(journal.get('has_more') is False and len(snapshots) == run['requests']
+                 and snapshots[0]['event_id'] == stored['consumed_by']
+                 and all(event['session_id'] == session_id and event['payload']['run_id'] == run['id']
+                         and event['payload']['purpose'] == 'main'
+                         and event['payload']['input_ids'] == ([stored['id']] if i == 0 else [])
+                         for i, event in enumerate(snapshots)),
+                 'first submit must be consumed by its completed run’s first main request snapshot')
+    text = stored['content'].encode('utf-8')
+    ui.report['first_send'] = {
+        'session_id': session_id, 'rpc_id': calls[0]['id'], 'http': calls[0]['http'],
+        'writes_before_click': 0, 'writes_through_readback': len(calls),
+        'operation_id': item['operation_id'], 'input_id': stored['id'],
+        'consumed_snapshot_id': stored['consumed_by'], 'completed_run_id': run['id'],
+        'stored_input_count': len(inputs), 'stored_run_count': len(runs), 'active_run_id': state['active_run_id'],
+        'input_utf8_bytes': len(text), 'input_sha256': sha256(text).hexdigest(), 'run_requests': run['requests'],
     }

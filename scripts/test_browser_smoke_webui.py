@@ -1941,5 +1941,158 @@ class DeepVerdictTests(unittest.TestCase):
         self.assertNotIn('error', report)
 
 
+class BrowserFirstSendTests(unittest.TestCase):
+    prompt = webui.base.FIRST_INPUT
+    scope = {'session_id': 'fixture-session'}
+    before = {'session': {'id': scope['session_id']}, 'metadata': {'lifecycle': 'active'},
+              'inputs': [], 'runs': [], 'active_run_id': None}
+    item = {'id': 'input-first', **scope, 'operation_id': 'first-operation', 'content': prompt, 'consumed_by': None}
+    receipt = {'id': 12, 'method': 'session.submit', 'http': 200,
+               'params': {**scope, 'operation_id': item['operation_id'], 'text': prompt},
+               'result': {**scope, 'input': item, 'queued': True}}
+    completed_run = {'id': 'run-first', **scope, 'status': 'completed', 'finished_at': 'finished', 'requests': 3}
+    snapshot = {'type': 'request.snapshot', **scope, 'event_id': 'snapshot-first',
+                'payload': {'run_id': completed_run['id'], 'purpose': 'main', 'input_ids': [item['id']]}}
+    subsequent = {**snapshot['payload'], 'input_ids': []}
+    journal = {'has_more': False, 'events': [snapshot,
+               {**snapshot, 'event_id': 'snapshot-second', 'payload': subsequent},
+               {**snapshot, 'event_id': 'snapshot-third', 'payload': subsequent}]}
+    stored = {**item, 'consumed_by': snapshot['event_id']}
+    after = {**before, 'inputs': [stored], 'runs': [completed_run], 'pending_approval_id': None,
+             'approval_state': {'evaluations': [{'source': 'policy', 'category': 'workspace_builtin_policy',
+                                                 'outcome': 'allowed'}]}}
+
+    def scenario(self, *, early=(), sent=None, during_state=(), during_events=(), after_readback=(),
+                 before=None, after=None, journal=None) -> tuple[Mock, Mock]:
+        observed = [{**self.receipt, 'id': 11}]
+        ui = Mock(report={'checks': []})
+
+        def js(_script, *args):
+            if not args:
+                return len(observed)
+            start, end = args
+            return [c for c in observed[start:end] if c['method'] in ('session.submit', 'session.command')]
+
+        def click(_selector):
+            observed.extend(early)
+            cursor = len(observed)
+            observed.extend((self.receipt,) if sent is None else sent)
+            return cursor, None
+
+        def read_completed():
+            observed.extend(during_state)
+            return self.after if after is None else after
+
+        def read_events():
+            observed.extend(during_events)
+            return self.journal if journal is None else journal
+
+        def check(label, _condition):
+            if label == 'two durable tool results and no user approval':
+                observed.extend(after_readback)
+
+        api = Mock()
+        responses = iter((lambda: self.before if before is None else before,
+                          lambda: {'permission_mode': 'workspace-write'},
+                          read_completed, read_events))
+        api.rpc.side_effect = lambda *args: next(responses)()
+        ui.js.side_effect = js
+        ui.click_with_rpc_cursor.side_effect = click
+        ui.check.side_effect = check
+        return ui, api
+
+    def exercise(self, ui: Mock, api: Mock) -> None:
+        def wait_once(label, condition):
+            webui.base.require(condition(), label)
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(webui.base, 'wait_for', side_effect=wait_once):
+            workspace = Path(temp)
+            (workspace / 'doc.txt').write_text('after', encoding='utf-8')
+            session_controls.exercise_default_first_send(ui, api, self.scope['session_id'], workspace, ui.count)
+
+    def test_current_click_joins_the_raw_receipt_to_the_single_stored_input_and_run(self) -> None:
+        ui, api = self.scenario()
+        self.exercise(ui, api)
+        ui.type.assert_called_once_with('#composer-input', self.prompt)
+        ui.click_with_rpc_cursor.assert_called_once_with('#send-btn')
+        ui.count.assert_called_once_with(3, 'default primary-root write did not request AI approval')
+        self.assertEqual(api.rpc.call_args_list, [call('session.state', self.scope),
+                         call('session.configuration', self.scope), call('session.state', self.scope),
+                         call('session.events', {**self.scope, 'window': True, 'limit': 100})])
+        proof = ui.report['first_send']
+        self.assertEqual((proof['http'], proof['rpc_id'], proof['writes_before_click'], proof['writes_through_readback']),
+                         (200, 12, 0, 1))
+        self.assertEqual((proof['operation_id'], proof['input_id'], proof['completed_run_id']),
+                         (self.item['operation_id'], self.item['id'], self.completed_run['id']))
+        self.assertEqual(proof['consumed_snapshot_id'], self.snapshot['event_id'])
+        self.assertEqual(proof['input_sha256'], hashlib.sha256(self.prompt.encode('utf-8')).hexdigest())
+
+    def test_window_excludes_a_pending_write_after_authenticated_readback(self) -> None:
+        pending = {'method': 'session.submit', 'params': self.receipt['params']}
+        ui, api = self.scenario(after_readback=(pending,))
+        self.exercise(ui, api)
+        self.assertEqual(ui.report['first_send']['writes_through_readback'], 1)
+
+    def test_stale_early_extra_and_unfinished_calls_cannot_prove_the_first_send(self) -> None:
+        pending = {'method': 'session.submit', 'params': self.receipt['params']}
+        for variant in ({'sent': ()}, {'early': (pending,)}, {'sent': (pending,)},
+                        {'sent': (self.receipt, pending)}, {'during_state': (pending,)},
+                        {'during_events': (pending,)},
+                        {'sent': (self.receipt, {'method': 'session.command'})}):
+            ui, api = self.scenario(**variant)
+            with self.subTest(variant=variant), self.assertRaises(webui.base.Failure):
+                self.exercise(ui, api)
+            self.assertNotIn('first_send', ui.report)
+
+    def test_receipt_http_scope_operation_and_wire_whitespace_are_checked(self) -> None:
+        params, reply = self.receipt['params'], self.receipt['result']
+        for changes in ({'http': 409}, {'error': {'code': -32602}}, {'transportError': 'lost'},
+                        {'params': {**params, 'session_id': 'other'}},
+                        {'params': {**params, 'text': self.prompt.strip()}},
+                        {'result': {**reply, 'queued': False}},
+                        {'result': {**reply, 'input': {**self.item, 'operation_id': 'other'}}}):
+            ui, api = self.scenario(sent=({**self.receipt, **changes},))
+            with self.subTest(changes=changes), self.assertRaises(webui.base.Failure):
+                self.exercise(ui, api)
+            self.assertNotIn('first_send', ui.report)
+
+    def test_readback_rejects_a_different_input_or_run_even_with_a_good_receipt(self) -> None:
+        for change in ({'inputs': [{**self.stored, 'content': self.prompt.strip()}]},
+                       {'inputs': [{**self.stored, 'id': 'other'}]},
+                       {'inputs': [{**self.stored, 'operation_id': 'other'}]},
+                       {'inputs': [{**self.stored, 'consumed_by': 'other'}]},
+                       {'inputs': [self.stored, {**self.stored, 'id': 'other'}]},
+                       {'runs': [{**self.completed_run, 'status': 'failed'}]},
+                       {'runs': [{**self.completed_run, 'session_id': 'other'}]},
+                       {'runs': [{**self.completed_run, 'requests': 2}]}, {'active_run_id': self.completed_run['id']},
+                       {'inputs': [self.item], 'runs': [{**self.completed_run, 'id': None}]}):
+            ui, api = self.scenario(after={**self.after, **change})
+            with self.subTest(change=change), self.assertRaises(webui.base.Failure):
+                self.exercise(ui, api)
+            self.assertNotIn('first_send', ui.report)
+
+    def test_journal_must_show_the_matching_consuming_snapshot_and_not_be_truncated(self) -> None:
+        snapshot, second, third = self.journal['events']
+        payload = snapshot['payload']
+        changes = ({'event_id': self.completed_run['id']}, {'session_id': 'other'},
+                   {'payload': {**payload, 'run_id': 'other'}}, {'payload': {**payload, 'purpose': 'summary'}},
+                   {'payload': {**payload, 'input_ids': ['other']}})
+        variants = [{**self.journal, 'events': [{**snapshot, **change}, second, third]} for change in changes]
+        variants.extend(({**self.journal, 'has_more': True},
+                         {**self.journal, 'events': [snapshot, {**second, 'payload': payload}, third]}))
+        for journal in variants:
+            ui, api = self.scenario(journal=journal)
+            with self.subTest(journal=journal), self.assertRaisesRegex(webui.base.Failure, 'request snapshot'):
+                self.exercise(ui, api)
+            self.assertNotIn('first_send', ui.report)
+
+    def test_preexisting_history_does_not_count_as_the_first_send(self) -> None:
+        ui, api = self.scenario(before=self.after)
+        with self.assertRaisesRegex(webui.base.Failure, 'no input or run'):
+            self.exercise(ui, api)
+        ui.click_with_rpc_cursor.assert_not_called()
+        self.assertNotIn('first_send', ui.report)
+
+
 if __name__ == "__main__":
     unittest.main()

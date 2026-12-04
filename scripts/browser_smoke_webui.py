@@ -80,8 +80,8 @@ from browser_smoke_skill_selection import (SKILLS_EXTRA_BODY, SKILLS_PROJECT_BOD
 from browser_smoke_session_controls import (ACTIVITY_STATUS_MODE, APPROVAL_DOCK_MODE, AUTO_TITLE_MODE, CHROME_PRUNE_MODE,
                                             GOAL_MODE, THINKING_MODE, exercise_activity_status, exercise_approval_dock,
                                             exercise_automatic_title, exercise_chrome_prune,
-                                            exercise_default_slash_stop, exercise_goal, exercise_personal_plan,
-                                            exercise_send_failure, exercise_thinking)
+                                            exercise_default_first_send, exercise_default_slash_stop, exercise_goal,
+                                            exercise_personal_plan, exercise_send_failure, exercise_thinking)
 from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
 from browser_smoke_session_history import exercise_current_session_history
 from browser_smoke_session_model import exercise_session_model
@@ -1153,26 +1153,10 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     ui.panel('#activity-details')
     ui.check('expanded activity exposes real queue run and control state', "document.querySelector('#activity-details').open&&document.querySelector('#queue-count').textContent.includes('待处理 0')&&document.querySelector('#queue-count').textContent.includes('运行 0')&&document.querySelector('#stop-boundary-btn').getClientRects().length>0&&document.querySelector('#control-chips').getClientRects().length>0")
     ui.check('activity input queue visible and empty', "document.querySelector('#queue-empty').getClientRects().length>0&&!document.querySelector('#queue-empty').hidden&&document.querySelector('#queue-list').children.length===0")
-    ui.type('#composer-input', base.FIRST_INPUT)
-    ui.click('#send-btn')
     from browser_smoke_workbench import Api
     api = Api(endpoint, token)
     scope_one = {'session_id': sid1}
-    configuration = api.rpc('session.configuration', scope_one)
-    base.require(configuration['permission_mode'] == 'workspace-write', 'default session permission is not workspace-write')
-    ui.check('temporary stream separate from durable history', 'window.smokeObservations.previewSeparated')
-    ui.check('first run completed and preview retired', "[...document.querySelectorAll('.msg-assistant h4')].some(x=>x.textContent==='Browser smoke complete')&&document.querySelector('#run-active').textContent==='—'&&document.querySelector('#runs-list').textContent.includes('已完成')&&document.querySelector('#preview-box').hidden")
-    base.require((workspace / 'doc.txt').read_text() == 'after', 'workspace-policy write missing')
-    state = api.rpc('session.state', scope_one)
-    evaluations = state['approval_state']['evaluations']
-    base.require(state.get('pending_approval_id') is None and len(evaluations) == 1
-                 and evaluations[0]['source'] == 'policy' and evaluations[0]['category'] == 'workspace_builtin_policy'
-                 and evaluations[0]['outcome'] == 'allowed', 'primary-root write did not use policy admission')
-    ui.check('two durable tool results and no user approval',
-             "document.querySelectorAll('.msg-tool').length===2"
-             "&&!window.smokeObservations.rpc.some(x=>x.method==='approval.decide')")
-    count(3, 'default primary-root write did not request AI approval')
-    ui.check('raw input whitespace exact in DOM', "[...document.querySelectorAll('.msg-user .message-text')].some(e=>e.textContent===" + json.dumps(base.FIRST_INPUT) + ')')
+    exercise_default_first_send(ui, api, sid1, workspace, count)
     ui.check('safe Markdown literal HTML and safe links', r"""(()=>{const r=document.querySelector('#transcript-list'),o=window.smokeObservations;return document.scripts.length===o.scripts&&document.images.length===o.images&&!r.querySelector('script,img,iframe,object,embed')&&![...document.querySelectorAll('[href]')].some(e=>/^\s*javascript:/i.test(e.getAttribute('href')))&&typeof window.smokeInjected==='undefined'&&r.textContent.includes('<img src="invalid"')&&r.textContent.includes('<script>window.smokeInjected=1</script>')&&r.textContent.includes('javascript:window.smokeInjected=1');})()""")
     ui.check('highlight keeps exact code text', "document.querySelector('.msg-assistant pre code')?.textContent===" + json.dumps(base.CODE) + "&&document.querySelectorAll('.code-keyword').length>0")
     exercise_current_session_history(ui, sid1)

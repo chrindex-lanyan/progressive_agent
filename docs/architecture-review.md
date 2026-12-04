@@ -194,7 +194,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-default-orchestration"></a>
 
-**默认旅程按需加载。** [Firefox 驱动](../scripts/browser_smoke_webui.py#L576-L583)在选中默认流程或会话快跑时才加载[默认编排](../scripts/browser_smoke_default_journey.py#L43-L445)。同批移动会话前缀、设置与用量、Team／资料库、重启与终检；共用的工作区资料库段也由本模式进入时加载。模式顺序、夹具、能力门、回执、检查点、布局和清理没有改变。上轮拆分时，干净解释器只导入驱动，烟测相关模块由 40 个降至 11 个；这是加载边界对照，不是浏览器耗时基准。搬迁前后编排 AST（规范化注入名和开关后）相同，专项分派和相关离线回归通过；沿用已有 Firefox 证据，不新增默认、专项或深测实跑。
+**默认旅程按需加载。** [Firefox 驱动](../scripts/browser_smoke_webui.py#L576-L583)在选中默认流程或会话快跑时才加载[默认编排](../scripts/browser_smoke_default_journey.py#L42-L449)。同批移动会话前缀、设置与用量、Team／资料库、重启与终检；共用的工作区资料库段也由本模式进入时加载。模式顺序、夹具、能力门、回执、检查点、布局和清理没有改变。上轮拆分时，干净解释器只导入驱动，烟测相关模块由 40 个降至 11 个；这是加载边界对照，不是浏览器耗时基准。搬迁前后编排 AST（规范化注入名和开关后）相同，专项分派和相关离线回归通过；沿用已有 Firefox 证据，不新增默认、专项或深测实跑。
 
 <a id="browser-smoke-shared-clients"></a>
 
@@ -202,7 +202,11 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-owned-firefox-cleanup"></a>
 
-**只清理已确认归属的 Firefox 会话。** 默认烟测与[工作台](../scripts/browser_smoke_workbench.py#L1075-L1085)共用[会话归属检查](../scripts/browser_smoke.py#L1181-L1212)：PID 与规范化后的配置目录都相符，才允许向服务器发送会话删除。启动失败或归属不符时只断开本地连接，不读取页面诊断。清理前取消运行总计时器并屏蔽中断信号，只有已验证会话的远程关闭另设 3 秒上限。[工作台清理](../scripts/browser_smoke_workbench.py#L1166-L1183)也复用[逐个反序停止](../scripts/browser_smoke.py#L1215-L1222)：一个子进程停止报错，不跳过其余进程、本地模型服务或线程的回收，且最终仍报告失败。启动参数、成功旅程及默认报告不变；[离线回归](../scripts/test_browser_smoke_ownership.py)使用替身验证失败边界，不启动浏览器。
+**只清理已确认归属的 Firefox 会话。** 默认烟测与[工作台](../scripts/browser_smoke_workbench.py#L1077-L1087)共用[会话归属检查](../scripts/browser_smoke.py#L1181-L1212)：PID 与规范化后的配置目录都相符，才允许向服务器发送会话删除。启动失败或归属不符时只断开本地连接，不读取页面诊断。清理前取消运行总计时器并屏蔽中断信号，只有已验证会话的远程关闭另设 3 秒上限。[工作台清理](../scripts/browser_smoke_workbench.py#L1168-L1188)也复用[逐个反序停止](../scripts/browser_smoke.py#L1215-L1222)：一个子进程停止报错，不跳过其余进程、本地模型服务或线程的回收，且最终仍报告失败。启动参数、成功旅程及成功报告不变；[离线回归](../scripts/test_browser_smoke_ownership.py)使用替身验证失败边界，不启动浏览器。
+
+<a id="browser-smoke-loopback-fixture-lifecycle"></a>
+
+**回环烟测夹具在启动失败时也收口。** [默认入口](../scripts/browser_smoke.py#L1316-L1322)、[Workbench](../scripts/browser_smoke_workbench.py#L962-L974)和[可选模型发现](../scripts/browser_smoke_default_journey.py#L393-L414)在启动服务线程前接管监听；模型发现仍由原能力门控制。[夹具收口](../scripts/browser_smoke.py#L1225-L1268)保留 50/500 ms 的轮询间隔和 2/3 秒线程等待上限，改为通知退出后再关闭监听，不进入依赖服务循环已启动的阻塞式关闭。Workbench 即使首次配置写入失败，也先释放模型闸门，再清理自有进程和监听；清理错误另行记录，不替换启动、配置或旅程首因。[离线回归](../scripts/test_browser_smoke_fixture_server.py)覆盖真实回环请求、启动失败/迟到、等待超时和双重失败；未重跑 Firefox，不改产品、真实 Provider 或运行时配置。
 
 <a id="browser-smoke-core-journey-mode"></a>
 
@@ -212,7 +216,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-workspace-kb-mode"></a>
 
-**工作区资料库快跑。** `PA_SMOKE_KB_JOURNEY=1` 独立登录后调用[与默认共用的资料库旅程](../scripts/browser_smoke_kb_journey.py#L46-L191)：从条目编辑开始，经过详情分页、历史与审计，到关系图；审核、证据和候选出边审批按[实际声明的能力](#browser-smoke-kb-capability-fixtures)执行。报告标为 `workspace-kb`，在此结束；原[默认入口](../scripts/browser_smoke_default_journey.py#L352-L358)取得同一图谱孙节点 ID 和选条目函数后，继续合并、归档、授权等后续检查。两种快跑的互斥、隔离启动和窄屏能力相同，不改产品能力或布局。用法见[开发文档](development.md#firefox-smoke)。
+**工作区资料库快跑。** `PA_SMOKE_KB_JOURNEY=1` 独立登录后调用[与默认共用的资料库旅程](../scripts/browser_smoke_kb_journey.py#L46-L191)：从条目编辑开始，经过详情分页、历史与审计，到关系图；审核、证据和候选出边审批按[实际声明的能力](#browser-smoke-kb-capability-fixtures)执行。报告标为 `workspace-kb`，在此结束；原[默认入口](../scripts/browser_smoke_default_journey.py#L351-L357)取得同一图谱孙节点 ID 和选条目函数后，继续合并、归档、授权等后续检查。两种快跑的互斥、隔离启动和窄屏能力相同，不改产品能力或布局。用法见[开发文档](development.md#firefox-smoke)。
 
 - 对照留存完整报告（537 项、99 图），用同一对 Core/WebUI 只运行一次隔离资料库快跑：约 42.58 秒、退出 0、116 项检查。其中 111 项对应默认第 305–415 项；第 41–73 张截图的名称、顺序及尺寸一致，未比较像素。主页面和清理均无错误，模型尝试与探测为零；常规授权列表读取照旧，无授权写入。不把此次运行算作默认全程、深测、旧 Core 或合并、归档、授权撤销及导出的验收。
 
@@ -552,7 +556,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 [离线回归](../scripts/test_browser_smoke_webui.py#L1022-L1078)覆盖探针异常及非布尔返回。四种受控中断中，旧版两个出口均出现合成标记，新版均无；隔离 Firefox 的原生确认框仍只被取消一次。**当时的完整深测未通过**：同一对 Core/WebUI 二进制上，旧版在等待设置保存时阻塞，新版记为 `harness conflict`，两次最终都在点击资料库页签时退出 1。[双窗口 Harness 冲突](#browser-smoke-deep-harness-conflict)在后续单独验收。未将已登记的检查条数当作通过数；默认模式复用既有基线，未重跑。
 
-显式请求的深测被阻塞时，后续独立检查仍会执行。若它们成功，[WebUI 入口](../scripts/browser_smoke_webui.py#L547-L550)恢复阻塞阶段并登记固定错误；[总入口](../scripts/browser_smoke.py#L1335-L1338)保留失败结论，进程退出 1，不为这次阻塞额外采集异常原文、DOM 或截图。若后续检查本身失败，顶层仍报告后一次失败，原阻塞保留在 `deep` 字段。[回归用例](../scripts/test_browser_smoke_webui.py#L1297-L1351)区分整段阻塞、单项能力跳过和未请求深测。
+显式请求的深测被阻塞时，后续独立检查仍会执行。若它们成功，[WebUI 入口](../scripts/browser_smoke_webui.py#L547-L550)恢复阻塞阶段并登记固定错误；[总入口](../scripts/browser_smoke.py#L1381-L1384)保留失败结论，进程退出 1，不为这次阻塞额外采集异常原文、DOM 或截图。若后续检查本身失败，顶层仍报告后一次失败，原阻塞保留在 `deep` 字段。[回归用例](../scripts/test_browser_smoke_webui.py#L1297-L1351)区分整段阻塞、单项能力跳过和未请求深测。
 
 隔离 Firefox 中注入同一次阻塞，并让后一项独立检查通过：修订前报告成功、退出 0，修订后报告失败、退出 1。未请求深测和回放既有成功分项回执均退出 0；同时注入后段故障时退出 1，并保留后段原因。这里验证的是报告和退出码，不是整轮深测通过。
 
@@ -587,13 +591,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-native-beforeunload-stay"></a>
 
-**真正重载时，在 Firefox 原生离页弹框选择“留下”。** 另用[隔离启动器](../scripts/browser_smoke.py#L1259-L1335)和 Firefox ESR 153.8.0 聚焦验收，20 项通过。该轮只在自有 Firefox 进程上启用回环 Remote Agent，创建带 `webSocketUrl` 的会话以保留弹框，仍由 Marionette 操作；Firefox 自己的弹框监听器只记录打开类型和关闭结果。真实键入步数 `37` 后调用 `location.reload()`，触发一次可信且被页面阻止的离页事件。Firefox 记录 `beforeunload` 打开、关闭时 `accepted: false`；地址、文档时间原点、打开的设置框和未保存草稿均不变。
+**真正重载时，在 Firefox 原生离页弹框选择“留下”。** 另用[隔离启动器](../scripts/browser_smoke.py#L1305-L1381)和 Firefox ESR 153.8.0 聚焦验收，20 项通过。该轮只在自有 Firefox 进程上启用回环 Remote Agent，创建带 `webSocketUrl` 的会话以保留弹框，仍由 Marionette 操作；Firefox 自己的弹框监听器只记录打开类型和关闭结果。真实键入步数 `37` 后调用 `location.reload()`，触发一次可信且被页面阻止的离页事件。Firefox 记录 `beforeunload` 打开、关闭时 `accepted: false`；地址、文档时间原点、打开的设置框和未保存草稿均不变。
 
 随后只接受应用内独立的“放弃未保存的设置”确认。干净重载没有任何新弹框，产生同一地址的新文档（导航类型 `reload`），重新读取的已保存修订和有效步数仍是 `0`、`0`。前后各观测到一次 Harness 读取，未观测到设置写入或页面错误；合成模型请求和探测均为零。未改变产品或常规烟测；该轮未验收[原生弹框选择“离开”](#browser-smoke-native-beforeunload-leave)、关闭标签页或跨站导航。
 
 <a id="browser-smoke-native-beforeunload-leave"></a>
 
-**真正重载时，在 Firefox 原生离页弹框选择“离开”。** 在当前开发构件上复用[隔离启动器](../scripts/browser_smoke.py#L1315-L1335)另测这一路径，Firefox ESR 153.8.0 通过 19 项。Remote Agent 同样只监听自有 Firefox 的回环端口。可信键入草稿 `37` 后直接请求重载，旧文档的唯一事件样本显示设置仍打开、草稿值和未保存标记仍在，可信 `beforeunload` 被页面阻止。浏览器弹框观察到 `beforeunload` 打开、`accepted: true` 关闭；没有应用内丢弃确认或第二个弹框。事件样本只用本标签页临时存储传过重载，读回后立即删除。
+**真正重载时，在 Firefox 原生离页弹框选择“离开”。** 在当前开发构件上复用[隔离启动器](../scripts/browser_smoke.py#L1361-L1381)另测这一路径，Firefox ESR 153.8.0 通过 19 项。Remote Agent 同样只监听自有 Firefox 的回环端口。可信键入草稿 `37` 后直接请求重载，旧文档的唯一事件样本显示设置仍打开、草稿值和未保存标记仍在，可信 `beforeunload` 被页面阻止。浏览器弹框观察到 `beforeunload` 打开、`accepted: true` 关闭；没有应用内丢弃确认或第二个弹框。事件样本只用本标签页临时存储传过重载，读回后立即删除。
 地址未变，文档时间原点已变，导航类型为 `reload`，设置框未自动重开。认证保留，主动重开后发出一次新的 Harness 读取，成功读回原已保存修订 `0` 和有效步数 `0`，并非草稿 `37`。旧页观测、离页事件样本和新页重新挂观察后的窗口内均未见设置写入或页面错误；回环夹具零模型请求、零探测。只验同址重载的原生接受分支，不重跑“留下”、完整默认或深测，也不涵盖关标签、跨站或常规烟测路径。
 
 <a id="browser-smoke-deep-harness-conflict"></a>

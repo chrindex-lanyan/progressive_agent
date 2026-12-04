@@ -105,8 +105,8 @@ class LauncherCleanupWiringTests(unittest.TestCase):
 
     def test_default_mismatch_does_not_read_page_or_send_delete(self):
         report = {'passed': False, 'stage': 'Firefox readiness'}
-        self.run_browser_phase(base.main, report=report, output=self.directory, fixture=None, temp_handle=None,
-                               old_handlers={}, print=Mock())
+        self.run_browser_phase(base.main, report=report, output=self.directory, fixture=None, fixture_server=None,
+                               temp_handle=None, old_handlers={}, print=Mock())
         self.marionette.assert_called_once_with(host='127.0.0.1', port=6137, socket_timeout=10, startup_timeout=15)
         self.assertEqual(self.events.client.mock_calls, [call.start_session(timeout=15), call.delete_session(send_request=False)])
         self.assertFalse(report['passed'])
@@ -116,14 +116,21 @@ class LauncherCleanupWiringTests(unittest.TestCase):
 
     def test_workbench_mismatch_and_failed_stop_still_close_model(self):
         self.events.firefox.stop.side_effect = OSError('fixture browser stop failure')
+        model_server = base.FixtureServer(self.events.model)
+        self.events.thread.is_alive.side_effect = [True, False]
+        with patch.object(base.threading, 'Thread', return_value=self.events.thread):
+            model_server.start()
+        self.events.reset_mock()
         with self.assertRaisesRegex(Failure, 'workbench owned process cleanup failed') as error:
-            self.run_browser_phase(workbench.main, api=self.events.api, model=self.events.model, thread=self.events.thread)
+            self.run_browser_phase(workbench.main, api=self.events.api, release=self.events.model.release,
+                                   model_server=model_server)
         self.assertIsInstance(error.exception.__context__, Failure)
         self.marionette.assert_called_once_with(host='127.0.0.1', port=6137, socket_timeout=12, startup_timeout=15)
         self.assertEqual(self.events.mock_calls, [
             call.client.start_session(), call.timer(base.signal.ITIMER_REAL, 0),
             call.handlers(base.signal.SIGINT, base.signal.SIG_IGN), call.handlers(base.signal.SIGTERM, base.signal.SIG_IGN),
             call.model.release.set(), call.api.post('/api/logout', {}), call.client.delete_session(send_request=False),
-            call.firefox.stop(), call.core.stop(), call.model.shutdown(), call.model.server_close(), call.thread.join(timeout=3),
+            call.firefox.stop(), call.core.stop(), call.thread.is_alive(), call.thread.join(timeout=3),
+            call.thread.is_alive(), call.model.server_close(),
             call.handlers(base.signal.SIGINT, base.signal.SIG_DFL), call.handlers(base.signal.SIGTERM, base.signal.SIG_DFL),
         ])

@@ -1222,6 +1222,52 @@ def stop_owned_processes(processes):
     return errors
 
 
+class FixtureServer:
+    """Own the listener even if its serving thread cannot start."""
+
+    def __init__(self, server):
+        self.server = server
+        self._thread = None
+        self._stop = threading.Event()
+
+    def start(self, *, poll_interval=0.5):
+        self.server.timeout = poll_interval
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        # BaseServer.shutdown() can block forever if serving never starts.
+        try:
+            while not self._stop.is_set():
+                self.server.handle_request()
+        except (OSError, ValueError):
+            # A stalled worker can resume after close() has closed the listener.
+            if not self._stop.is_set():
+                raise
+
+    def close(self, *, join_timeout):
+        errors = []
+        try:
+            self._stop.set()
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=join_timeout)
+                if thread.is_alive():
+                    errors.append("mock-thread-join")
+        except Failure:
+            raise  # A discovery-stage deadline must still abort the run.
+        except Exception:
+            errors.append("mock-thread-join")
+        finally:
+            try:
+                self.server.server_close()
+            except Failure:
+                raise
+            except Exception:
+                errors.append("mock-server-close")
+        return errors
+
+
 # The browser driver (browser_smoke_webui.py) installs this callable before main().
 exercise = None
 
@@ -1250,7 +1296,7 @@ def main():
     temp_root.mkdir(exist_ok=True)
     output.mkdir(parents=True, exist_ok=True)
     report = {"passed": False, "stage": "preflight", "checks": [], "screenshots": []}
-    processes, fixture, server_thread, driver = [], None, None, None
+    processes, fixture, fixture_server, driver = [], None, None, None
     browser_session = None
     temp_handle = None
     old_handlers = {s: signal.signal(s, interrupted) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)}
@@ -1268,9 +1314,9 @@ def main():
             directory.mkdir(mode=0o700)
         (workspace / "doc.txt").write_text("before", encoding="utf-8")
         token, key = "fake-debug-" + secrets.token_hex(24), "fake-provider-" + secrets.token_hex(24)
-        fixture = Fixture(key)
-        server_thread = threading.Thread(target=fixture.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        server_thread.start()
+        fixture_server = FixtureServer(Fixture(key))
+        fixture = fixture_server.server
+        fixture_server.start(poll_interval=0.05)
         config = write_config(temp, core, fixture.server_port,
                               args.ingress.resolve() if args.ingress is not None else None)
         report["stage"] = "Core readiness"
@@ -1364,19 +1410,16 @@ def main():
                 report["diagnostic_error"] = type(diagnostic_error).__name__
     finally:
         begin_smoke_cleanup()
-        cleanup_errors = []
+        cleanup_errors = report.get("cleanup_errors", [])
         if browser_session is not None:
             try:
                 browser_session.close()
             except Exception:
                 cleanup_errors.append("delete_session")
         cleanup_errors.extend(stop_owned_processes(processes))
+        if fixture_server is not None:
+            cleanup_errors.extend(fixture_server.close(join_timeout=2))
         if fixture is not None:
-            fixture.shutdown()
-            fixture.server_close()
-            server_thread.join(timeout=2)
-            if server_thread.is_alive():
-                cleanup_errors.append("mock-thread-join")
             report["fixture"] = {"model_requests": fixture.count, "model_attempts": fixture.attempts,
                                  "rejected": fixture.rejected,
                                  "stream_errors": fixture.errors, "probes": fixture.probes,

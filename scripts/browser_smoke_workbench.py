@@ -20,6 +20,7 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -958,17 +959,18 @@ def main():
         (a / 'scope.txt').write_text('A_FILE_SENTINEL', encoding='utf-8')
         (b / 'scope.txt').write_text('B_FILE_SENTINEL', encoding='utf-8')
         (projects / 'escape').symlink_to(root / 'elsewhere', target_is_directory=True)
-        model = ThreadingHTTPServer(('127.0.0.1', 0), Model)
-        model.key = 'fixture-' + secrets.token_hex(12)
-        model.started, model.release = threading.Event(), threading.Event()
-        model.rejections, model.requests = [], []
-        thread = threading.Thread(target=model.serve_forever, daemon=True)
-        thread.start()
-        token = 'workbench-' + secrets.token_hex(15)
-        config = private / 'base.toml'
-        put_core_config(config, model.server_port, private)
-        processes, browser_session, api = [], None, None
+        processes, browser_session, api, model_server = [], None, None, None
+        release = threading.Event()
         try:
+            model_server = base.FixtureServer(ThreadingHTTPServer(('127.0.0.1', 0), Model))
+            model = model_server.server
+            model.key = 'fixture-' + secrets.token_hex(12)
+            model.started, model.release = threading.Event(), release
+            model.rejections, model.requests = [], []
+            model_server.start()
+            token = 'workbench-' + secrets.token_hex(15)
+            config = private / 'base.toml'
+            put_core_config(config, model.server_port, private)
             const_env = {'PATH': base.PATH, 'HOME': str(private), 'TMPDIR': str(root)}
             core_env = {**const_env, 'PA_PROVIDER_API_KEY': model.key}
             gui_env = {**const_env, 'PA_DEBUG_UI_TOKEN': token}
@@ -1166,7 +1168,7 @@ def main():
         finally:
             previous_handlers = base.begin_smoke_cleanup()
             try:
-                model.release.set()
+                release.set()
                 if api:
                     with contextlib.suppress(Exception):
                         api.post('/api/logout', {})
@@ -1174,9 +1176,12 @@ def main():
                     with contextlib.suppress(Exception):
                         browser_session.close()
                 cleanup_errors = base.stop_owned_processes(processes)
-                model.shutdown()
-                model.server_close()
-                thread.join(timeout=3)
+                model_errors = model_server.close(join_timeout=3) if model_server is not None else []
+                if model_errors:
+                    diagnostic = 'workbench model fixture cleanup failed: ' + ', '.join(model_errors)
+                    if sys.exc_info()[0] is None and not cleanup_errors:
+                        raise base.Failure(diagnostic)
+                    print(diagnostic, file=sys.stderr)
                 base.require(not cleanup_errors, 'workbench owned process cleanup failed')
             finally:
                 for sig, handler in previous_handlers.items():

@@ -1,8 +1,7 @@
 """The default full-wiring and focused conversation workflow."""
 
-import contextlib
 import json
-import threading
+import sys
 import time
 from typing import Any
 
@@ -397,17 +396,22 @@ def exercise_default_journey(ui, endpoint, token, workspace, downloads, core, te
     # A restart may have replaced the client and its observed system.info.
     caps_now = observed_capabilities(ui)
     if enter_model_discovery(ui, caps_now, report):
-        discovery_server = discovery_fixture()
-        discovery_thread = threading.Thread(target=discovery_server.serve_forever,
-                                            kwargs={'poll_interval': 0.05}, daemon=True)
-        discovery_thread.start()
+        discovery_server = None
         try:
-            discovery_probes = exercise_model_discovery(ui, workspace, output, fixture, discovery_server)
+            discovery_server = base.FixtureServer(discovery_fixture())
+            discovery_server.start(poll_interval=0.05)
+            discovery_probes = exercise_model_discovery(ui, workspace, output, fixture, discovery_server.server)
         finally:
-            with contextlib.suppress(Exception):
-                discovery_server.shutdown()
-                discovery_server.server_close()
-            discovery_thread.join(timeout=2)
+            if discovery_server is not None:
+                already_failing = sys.exc_info()[0] is not None
+                try:
+                    errors = discovery_server.close(join_timeout=2)
+                except base.Failure:
+                    if not already_failing:
+                        raise
+                    errors = ['mock-cleanup-interrupted']
+                if errors:
+                    report.setdefault('cleanup_errors', []).extend('model-discovery:' + error for error in errors)
 
     # Direct member->leader message wake v1. Seed and send the first message
     # through the authenticated loopback fixture; the UI only reads it back.

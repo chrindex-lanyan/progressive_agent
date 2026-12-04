@@ -284,7 +284,7 @@ def exercise_kb_workspace_stale_approval(ui, item_updates_before_review):
             })()""")
 
 
-def exercise_kb_workspace_first_evidence_approval(ui, item_updates_before_review):
+def exercise_kb_workspace_reject_stale_proposal(ui):
     pending_gets = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.get'&&x.result).length;")
     ui.click('#settings-kb-review-reload-proposal')
     base.wait_for('kb evidence scenario reloads stale pending proposal', lambda: ui.js(
@@ -293,6 +293,9 @@ def exercise_kb_workspace_first_evidence_approval(ui, item_updates_before_review
     ui.click('#settings-kb-review-reject')
     base.wait_for('kb evidence scenario clears stale pending proposal', lambda: ui.js(
         "return window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.reject'&&x.result&&x.params.reason==='Smoke evidence pending cleanup');"))
+
+
+def exercise_kb_workspace_first_evidence_approval(ui, item_updates_before_review):
     ui.js("const c=document.querySelector('#settings-kb-candidate-evidence-enable');c.checked=true;c.dispatchEvent(new Event('change',{bubbles:true}));return c.checked;")
     ui.js("document.querySelector('#settings-kb-candidate-evidence-add').click();const row=[...document.querySelectorAll('#settings-kb-candidate-evidence-rows li')].at(-1);const set=(f,v)=>{const e=row.querySelector('[data-evidence-field=\\\"'+f+'\\\"]');e.value=v;e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));};set('kind','url');set('locator','https://example.test/smoke-evidence');set('excerpt','Smoke evidence excerpt');set('captured_at','2026-11-03T12:00:00Z');return row.textContent;")
     ui.type('#settings-kb-proposal-reason', 'Smoke evidence candidate')

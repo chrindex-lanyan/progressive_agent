@@ -25,6 +25,7 @@ from browser_smoke_kb_workspace import (
     exercise_kb_workspace_filtered_list_and_search,
     exercise_kb_workspace_first_approval,
     exercise_kb_workspace_first_evidence_approval,
+    exercise_kb_workspace_reject_stale_proposal,
     exercise_kb_workspace_rejection,
     exercise_kb_workspace_reselect_rejected_proposal,
     exercise_kb_workspace_restore_title_after_evidence_clear,
@@ -36,6 +37,12 @@ from browser_smoke_kb_workspace import (
 )
 
 
+def _workspace_candidate_field(ui: Any, field: str) -> bool:
+    return ui.js("""const summary=window.smokeObservations.rpc.findLast(call=>call.method==='kb.observe.summary'
+          && call.result?.scope==='workspace')?.result;
+        return Array.isArray(summary?.proposal_candidate_fields)&&summary.proposal_candidate_fields.includes(arguments[0]);""", field)
+
+
 def exercise_kb_workspace_journey(
     ui: Any, output: Path, endpoint: str, caps_now: list[str], report: dict[str, Any],
     observe: Callable[[Any], None],
@@ -43,8 +50,9 @@ def exercise_kb_workspace_journey(
     category_id, tag_id = exercise_kb_workspace_basics(ui)
     ui.js("document.querySelector('#settings-kb-review-details').open=true;return true;")
     item_updates_before_review = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update').length;")
-    evidence_candidate_supported = False
-    if 'kb.proposals' in caps_now:
+    proposal_read = 'kb.proposals' in caps_now
+    review_roundtrip = proposal_read and 'kb.review' in caps_now
+    if review_roundtrip:
         item_id = exercise_kb_workspace_first_approval(ui, item_updates_before_review)
         exercise_kb_workspace_saved_revision(ui, output)
         exercise_kb_workspace_rejection(ui, item_updates_before_review)
@@ -55,29 +63,45 @@ def exercise_kb_workspace_journey(
               const box=document.querySelector('#settings-kb-candidate-evidence');
               return !!box && (supported ? box.hidden===false : box.hidden===true);
             })()""")
-        evidence_candidate_supported = ui.js("const s=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.observe.summary'&&x.result);return !!s&&Array.isArray(s.result.proposal_candidate_fields)&&s.result.proposal_candidate_fields.includes('evidence');")
+        evidence_candidate_supported = _workspace_candidate_field(ui, 'evidence')
+        # This stale proposal is also the durable review-layout fixture when the evidence field is absent.
+        exercise_kb_workspace_reject_stale_proposal(ui)
         if evidence_candidate_supported:
             exercise_kb_workspace_first_evidence_approval(ui, item_updates_before_review)
             exercise_kb_workspace_evidence_modification(ui, output)
             exercise_kb_workspace_evidence_omission(ui)
             exercise_kb_workspace_evidence_clear(ui, item_updates_before_review)
             exercise_kb_workspace_restore_title_after_evidence_clear(ui, output)
-            exercise_kb_workspace_reselect_rejected_proposal(ui)
         else:
             ui.check('old Core without evidence candidate field hides editor and base KB remains usable', """(() => {
                   return document.querySelector('#settings-kb-candidate-evidence').hidden===true
                     && document.querySelector('#settings-kb-items').textContent.includes('Smoke knowledge item')
                     && window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.create').every(x=>!Object.hasOwn(x.params?.candidate??{},'evidence'));
                 })()""")
+        exercise_kb_workspace_reselect_rejected_proposal(ui)
+        exercise_kb_workspace_review_layout(ui, output)
+        exercise_kb_workspace_empty_evidence_layout(ui, output, evidence_candidate_supported)
+    elif proposal_read:
+        ui.check('kb proposal queue stays readable without approval controls', """(() => {
+          const list=window.smokeObservations.rpc.findLast(call=>call.method==='kb.proposal.list'
+            && call.params?.scope==='workspace' && call.http===200 && call.result && !call.error);
+          return !!list && !document.querySelector('#settings-kb-review-details').hidden
+            && ['approve','reject'].every(action=>{
+              const button=document.querySelector('#settings-kb-review-'+action);
+              return button?.hidden===true && button.disabled;
+            });
+        })()""")
     else:
         ui.check('old Core hides KB review without disabling base KB', """(() => {
               return document.querySelector('#settings-kb-review-details').hidden===true
                 && document.querySelector('#settings-kb-proposal-from-item').hidden===true
+                && document.querySelector('#settings-kb-candidate-evidence').hidden===true
                 && document.querySelector('#settings-kb-items').textContent.includes('Smoke knowledge item')
                 && !window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.list');
             })()""")
-    exercise_kb_workspace_review_layout(ui, output)
-    exercise_kb_workspace_empty_evidence_layout(ui, output, evidence_candidate_supported)
+    if not review_roundtrip:
+        report['kb_proposal_review'] = {'skipped': 'missing ' + ', '.join(
+            cap for cap in ('kb.proposals', 'kb.review') if cap not in caps_now)}
     exercise_kb_workspace_tagged_editor_layout(ui, output, tag_id)
     exercise_kb_workspace_tagged_list_layout(ui, output)
     time.sleep(0.2)
@@ -144,16 +168,24 @@ def exercise_kb_workspace_journey(
         ui, output, graph_create_item, graph_select_item, graph_create_relation)
     pager_root_id = exercise_kb_incident_pagination(
         ui, output, endpoint, graph_create_item, graph_select_item, graph_create_relation, observe)
-    exercise_kb_history_audit(ui, output, pager_root_id, caps_now, report)
+    exercise_kb_history_audit(ui, output, pager_root_id, caps_now, report, proposal_fixture=review_roundtrip)
 
     exercise_kb_workspace_graph(ui, output, graph_root_id, graph_grand_id, graph_select_item)
-    if ui.js("const s=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.observe.summary'&&x.result);return !!s&&Array.isArray(s.result.proposal_candidate_fields)&&s.result.proposal_candidate_fields.includes('relations');"):
+    relation_candidate_supported = proposal_read and _workspace_candidate_field(ui, 'relations')
+    if review_roundtrip and relation_candidate_supported:
         exercise_kb_candidate_relations(
             ui, output, item_id, graph_create_item, graph_select_item, graph_create_relation)
-    else:
-        ui.check('old Core without relation candidate field hides editor and base KB remains usable', """(() => {
+    elif not relation_candidate_supported:
+        ui.check('without proposal read or relation candidate field, editor stays hidden and base KB remains usable', """(() => {
               const box=document.querySelector('#settings-kb-candidate-relations');
               return !!box && box.hidden===true && document.querySelector('#settings-kb-items').textContent.includes('Smoke knowledge item')
                 && window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.create').every(x=>!Object.hasOwn(x.params?.candidate??{},'relations'));
             })()""")
+    else:
+        ui.check('relation draft editor remains visible without approval capability',
+                 "document.querySelector('#settings-kb-candidate-relations').hidden===false")
+    if not review_roundtrip:
+        allowed_reads = ['kb.proposal.list', 'kb.proposal.get'] if proposal_read else []
+        ui.check('unavailable proposal round-trip sends no proposal writes', """window.smokeObservations.rpc.every(
+            call=>!call.method.startsWith('kb.proposal.')||""" + json.dumps(allowed_reads) + '.includes(call.method))')
     return graph_grand_id, graph_select_item

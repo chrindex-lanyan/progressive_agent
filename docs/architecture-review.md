@@ -200,7 +200,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-workspace-kb-mode"></a>
 
-**工作区资料库快跑。** `PA_SMOKE_KB_JOURNEY=1` 独立登录后调用[与默认共用的资料库旅程](../scripts/browser_smoke_kb_journey.py#L39-L159)：从条目编辑、审核和证据开始，经过详情分页、历史与审计，到关系图及候选出边审批。报告标为 `workspace-kb`，在此结束；原[默认入口](../scripts/browser_smoke_webui.py#L1289-L1298)取得同一图谱孙节点 ID 和选条目函数后，继续合并、归档、授权等后续检查。两种快跑的互斥、隔离启动和窄屏能力相同，不改产品能力或布局。用法见[开发文档](development.md#firefox-smoke)。
+**工作区资料库快跑。** `PA_SMOKE_KB_JOURNEY=1` 独立登录后调用[与默认共用的资料库旅程](../scripts/browser_smoke_kb_journey.py#L46-L191)：从条目编辑开始，经过详情分页、历史与审计，到关系图；审核、证据和候选出边审批按[实际声明的能力](#browser-smoke-kb-capability-fixtures)执行。报告标为 `workspace-kb`，在此结束；原[默认入口](../scripts/browser_smoke_webui.py#L1289-L1298)取得同一图谱孙节点 ID 和选条目函数后，继续合并、归档、授权等后续检查。两种快跑的互斥、隔离启动和窄屏能力相同，不改产品能力或布局。用法见[开发文档](development.md#firefox-smoke)。
 
 - 对照留存完整报告（537 项、99 图），用同一对 Core/WebUI 只运行一次隔离资料库快跑：约 42.58 秒、退出 0、116 项检查。其中 111 项对应默认第 305–415 项；第 41–73 张截图的名称、顺序及尺寸一致，未比较像素。主页面和清理均无错误，模型尝试与探测为零；常规授权列表读取照旧，无授权写入。不把此次运行算作默认全程、深测、旧 Core 或合并、归档、授权撤销及导出的验收。
 
@@ -936,9 +936,9 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-history-audit-journey"></a>
 
-**默认工作区资料库修订历史与元数据审计**：[默认旅程](../scripts/browser_smoke_kb_history_audit.py#L12-L36)的[调用位置](../scripts/browser_smoke_webui.py#L3952-L3958)在关联关系分页后、图谱浏览前。它先从条目详情的 20 条修订快照翻到最早修订，验证缺失的历史正文不会用当前正文补齐，再返回原快照。此处使用界面操作产生的修订，不调用[超大修订专用夹具](../scripts/browser_smoke_kb_history.py)。
+**默认工作区资料库修订历史与元数据审计**：[默认旅程](../scripts/browser_smoke_kb_history_audit.py#L12-L40)的[调用位置](../scripts/browser_smoke_kb_journey.py#L167-L173)在关联关系分页后、图谱浏览前。它先从条目详情的 20 条修订快照翻到最早修订，验证缺失的历史正文不会用当前正文补齐，再返回原快照。此处使用界面操作产生的修订，不调用[超大修订专用夹具](../scripts/browser_smoke_kb_history.py)。
 
-审计按 Core 声明的能力分支：无 `kb.audit.list` 时检查区域隐藏且不发查询；有该能力时显式读取 21 条关系审计，按 20＋1 分页。支持 actor 筛选时，用实际提案审计行的 actor 验证精确匹配、未知值空页和组合条件；支持 `kb.audit.get` 时，验证只有打开、重载才读取单条详情，刷新列表会关闭详情。四张窄屏图继续使用[上述实测取景](#browser-smoke-kb-history-audit-width)。
+审计按 Core 声明的能力分支：无 `kb.audit.list` 时检查区域隐藏且不发查询；有该能力时显式读取 21 条关系审计，按 20＋1 分页。已创建提案夹具且支持 actor 筛选时，用实际提案审计行的 actor 验证精确匹配、未知值空页和组合条件；已创建夹具且支持 `kb.audit.get` 时，验证只有打开、重载才读取单条详情，刷新列表会关闭详情。四张窄屏图继续使用[上述实测取景](#browser-smoke-kb-history-audit-width)。
 
 拆分后只跑一次隔离 Firefox：第 359–385 项覆盖本旅程，第 386 项进入图谱。按实测 actor 单独筛选返回 20 行，未知 actor 返回 0 行，加 `proposal.create` 后返回 7 行；显式打开和重载共发出两次详情读取，不支持的关系行零读取。未声明审计能力的路径仅核对分支与断言等价，未运行旧 Core。
 
@@ -954,9 +954,9 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-graph-relations-journey"></a>
 
-**默认工作区关系图与候选出边审批**：[共用编排](../scripts/browser_smoke_kb_journey.py#L143-L159)在修订审计之后、合并预览之前依次调用两个助手，净减 255 行。[图谱浏览](../scripts/browser_smoke_kb_graph_relations.py#L13-L137)先查一层，变更类型过滤时清掉旧图但不自动请求，再显式查两层；核对拓扑边界、存储方向与 SVG 箭头，点击孙节点会打开同一工作区的条目并清图。
+**默认工作区关系图与候选出边审批**：[共用编排](../scripts/browser_smoke_kb_journey.py#L171-L191)在修订审计之后、合并预览之前依次调用两个助手，净减 255 行。[图谱浏览](../scripts/browser_smoke_kb_graph_relations.py#L13-L137)先查一层，变更类型过滤时清掉旧图但不自动请求，再显式查两层；核对拓扑边界、存储方向与 SVG 箭头，点击孙节点会打开同一工作区的条目并清图。
 
-只有 `kb.observe.summary` 声明候选字段 `relations` 才调用[出边审批](../scripts/browser_smoke_kb_graph_relations.py#L162-L301)。能力判断留在调用处，以免在未启用提案时提前读取尚未赋值的条目 ID。新建边由 Core 分配 ID，同 ID 修改保留创建时间；省略出边集合时保留原边，显式空集合则只移除出边、保留入边。审批后恢复条目标题，再进入合并。未声明该字段时仍检查编辑器隐藏、基础列表可用且提案不含 `relations`；对应的[前端兼容用例](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L3301-L3312)不依赖旧 Core 二进制。
+提案读取 `kb.proposals`、审核 `kb.review` 与 `kb.observe.summary` 的候选字段 `relations` 均满足时才调用[出边审批](../scripts/browser_smoke_kb_graph_relations.py#L162-L301)。能力判断留在调用处，以免在未启用提案时提前读取尚未赋值的条目 ID。新建边由 Core 分配 ID，同 ID 修改保留创建时间；省略出边集合时保留原边，显式空集合则只移除出边、保留入边。审批后恢复条目标题，再进入合并。未声明该字段时仍检查编辑器隐藏、基础列表可用且提案不含 `relations`；对应的[前端兼容用例](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L3301-L3312)不依赖旧 Core 二进制。
 
 初版能通过默认 Firefox，但在未绑定条目 ID 的调用样例中，尚未检查能力就抛出 `UnboundLocalError`。调整后，无提案能力、或有提案但不支持关系字段，两种样例都进入原回退；两项均支持时才调用审批助手。这里验证的是调用顺序，不是旧 Core 整程。
 
@@ -965,6 +965,19 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 **候选关系重绘同步**：[修改和清空](../scripts/browser_smoke_kb_graph_relations.py#L140-L159)在原生启用编辑器后，等待同一工作区端点的新 `kb.item.get` 成功、状态已刷新且对应关系行显示该版本。清空使用该草稿行的唯一标识和原生点击回执，不操作第一张碰巧出现的卡，也不重试点击。列表回填的数字版本与已解码但还未应用的回执都不能通过[回归门](../scripts/test_browser_smoke_kb_graph_relations.py)。
 
 - 同一对二进制、仅回环的聚焦 Firefox 对照中，延迟交付原端点响应：旧代码执行清空时捕获的按钮被真实重绘替换，出现 `StaleElementException`，未产生清空提案。修改后分别延迟修改和清空的响应，旧行均仍显示版本 1，直到真正重绘为 3、4 才继续；只有一次可信移除点击。原四种审批、九项检查和两张取景（1440×914、438×611）保持，最终保留一条入边、无出边，未直写关系（原入边夹具除外）。无模型请求、探测、页面或清理错误。复用既有完整默认报告，未重跑完整默认、旧 Core 或深测。
+
+<a id="browser-smoke-kb-capability-fixtures"></a>
+
+**审核夹具按能力准入。** 用同一对 Core/WebUI 二进制做隔离 Firefox 对照，只在浏览器交付响应前裁剪能力声明，不调整实际 RPC 或授权。旧编排在已验证审核区隐藏后，仍等待不存在的 438 CSS px 审核卡片，15 秒超时。现在只有同时支持提案读取和审核才创建夹具并执行审核取景；缺失夹具的提案审计单独标记跳过，保留独立的关系审计分页。
+
+| 浏览器收到的声明 | 检查 / PNG | 实测 |
+| --- | ---: | --- |
+| 无提案读取和审核 | 70 / 19 | 审核区隐藏，零提案 RPC；基础条目、图谱和关系审计 20＋1 分页通过 |
+| 有提案读取、无审核 | 70 / 19 | 队列可读，审批及拒绝控件隐藏且禁用；仅发一次提案列表读取，关系审计仍通过 |
+| 支持审核、无证据字段 | 108 / 30 | 证据编辑器隐藏，用已拒绝的过期提案完成 438px 审核取景；出边审批和提案审计仍通过 |
+| 完整声明 | 116 / 33 | 与保留的资料库快跑报告对照：检查名归一化临时 ID 后同序，PNG 名称及尺寸同序，提案写请求的操作、原因及回执同序 |
+
+两项单测覆盖六组能力组合及有无提案审计夹具。四次修复后运行均无页面或清理错误、无模型请求或探测。未改产品，未重跑完整默认、旧 Core 二进制、Office 或深测。
 
 <a id="browser-smoke-kb-merge-jobs-journey"></a>
 

@@ -11,6 +11,7 @@ from browser_smoke_kb_layout import snapshot_kb_438
 
 def exercise_kb_history_audit(
     ui: Any, output: Path, pager_root_id: str, caps_now: list[str], report: dict[str, Any],
+    *, proposal_fixture: bool,
 ) -> None:
     _exercise_retained_history(ui, output)
     # Audit metadata is independent: only an advertised kb.audit.list may show
@@ -29,10 +30,13 @@ def exercise_kb_history_audit(
         report['kb_audit'] = 'capability not advertised; section hidden and zero audit RPC checked'
     else:
         _exercise_audit_pagination(ui, output, pager_root_id, audit_calls_before)
-        if 'kb.audit.actor_filter' in caps_now and 'kb.audit.list' in caps_now:
-            _exercise_audit_actor_filter(ui, output, report)
-        if 'kb.audit.get' in caps_now:
-            _exercise_audit_detail(ui, output, report)
+        if proposal_fixture:
+            if 'kb.audit.actor_filter' in caps_now and 'kb.audit.list' in caps_now:
+                _exercise_audit_actor_filter(ui, output, report)
+            if 'kb.audit.get' in caps_now:
+                _exercise_audit_detail(ui, output, report)
+        elif {'kb.audit.actor_filter', 'kb.audit.get'}.intersection(caps_now):
+            report['kb_proposal_audit'] = {'skipped': 'proposal audit fixture not created'}
         report['kb_audit'] = 'UI-created Pager root 21 relation.create audits read as 20/1 pages with strict DOM/RPC comparison'
 
 

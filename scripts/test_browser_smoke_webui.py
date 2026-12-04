@@ -1104,7 +1104,7 @@ class BrowserDeleteConfirmationTests(unittest.TestCase):
                 webui.require_single_lifecycle_receipt(calls, 'current', action='delete')
 
 
-class BrowserSessionRestoreTests(unittest.TestCase):
+class BrowserArchiveRestoreTests(unittest.TestCase):
     active = {'session_id': 'current', 'lifecycle': 'active', 'revision': 5}
     stopped = {'metadata': active, 'controls': {'user_stopped': True},
                'effective_controls': {'user_stopped': True}, 'active_run_id': None}
@@ -1112,10 +1112,16 @@ class BrowserSessionRestoreTests(unittest.TestCase):
                 'http': 200, 'result': {'session_id': 'current', 'metadata': active, 'requires_resume': True,
                                         'operation': {'session_id': 'current', 'operation_id': 'restore-op',
                                                       'action': {'type': 'restore'}}}}
+    archived = {**active, 'lifecycle': 'archived'}
+    archive = {'method': 'session.archive', 'params': {'session_id': 'current', 'operation_id': 'archive-op'},
+               'http': 200, 'result': {'session_id': 'current', 'metadata': archived, 'requires_resume': True,
+                                       'operation': {'session_id': 'current', 'operation_id': 'archive-op',
+                                                     'action': {'type': 'archive'}}}}
 
     def fixture(self, previous: str, *, before_click: tuple[dict, ...] = (),
                 receipts: tuple[dict, ...] | None = None, after: dict | None = None) -> tuple[Mock, Mock]:
-        rpc = [self.accepted]
+        record = self.archive if previous == 'active' else self.accepted
+        rpc = [record]
         ui = Mock(report={'checks': []})
 
         def observe(_script, *args):
@@ -1127,13 +1133,13 @@ class BrowserSessionRestoreTests(unittest.TestCase):
         def click(_selector):
             rpc.extend(before_click)
             cursor = len(rpc)
-            rpc.extend([self.accepted] if receipts is None else receipts)
+            rpc.extend([record] if receipts is None else receipts)
             return cursor, None
 
         ui.js.side_effect = observe
         ui.click_with_rpc_cursor.side_effect = click
         read = Mock(side_effect=[{'metadata': {**self.active, 'lifecycle': previous, 'revision': 4}},
-                                 self.stopped if after is None else after])
+                                 {**self.stopped, 'metadata': record['result']['metadata']} if after is None else after])
         return ui, read
 
     def exercise(self, ui: Mock, read: Mock, previous: str) -> None:
@@ -1141,7 +1147,7 @@ class BrowserSessionRestoreTests(unittest.TestCase):
             webui.base.require(predicate(), label)
 
         with patch.object(webui.base, 'wait_for', side_effect=wait_once):
-            webui.exercise_session_restore(ui, 'current', read, previous_lifecycle=previous)
+            webui.exercise_session_archive_or_restore(ui, 'current', read, previous_lifecycle=previous)
 
     def test_archived_and_deleted_restore_are_bound_to_the_native_click(self) -> None:
         for previous in ('archived', 'deleted'):
@@ -1152,36 +1158,63 @@ class BrowserSessionRestoreTests(unittest.TestCase):
                 self.assertEqual(read.call_count, 2)
                 self.assertEqual(ui.report['checks'], ['native restore from ' + previous + ' matches stopped stored state'])
 
-    def test_previous_or_before_click_receipts_are_not_the_current_restore(self) -> None:
-        for early in ((), (self.accepted,), ({'method': 'session.archive'},)):
-            ui, read = self.fixture('deleted', before_click=early, receipts=())
-            error = 'before native restore click' if early else 'session restore RPC reply'
-            with self.subTest(early=early), self.assertRaisesRegex(webui.base.Failure, error):
-                self.exercise(ui, read, 'deleted')
-            self.assertEqual(ui.report['checks'], [])
+    def test_archive_records_the_new_click_revision_and_independent_stopped_state(self) -> None:
+        ui, read = self.fixture('active')
+        self.exercise(ui, read, 'active')
+        ui.click_with_rpc_cursor.assert_called_once_with('#archive-btn')
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(ui.report, {'checks': ['native archive from active matches stopped stored state'],
+                                     'session_archive': {'session_id': 'current', 'operation_id': 'archive-op',
+                                                         'revision_before': 4, 'revision_after': 5, 'http': 200,
+                                                         'lifecycle': 'archived', 'writes_before_click': 0,
+                                                         'writes_from_click': 1, 'requires_resume': True,
+                                                         'user_stopped': True, 'effective_user_stopped': True,
+                                                         'active_run_id': None}})
 
-    def test_incomplete_duplicate_replayed_or_wrong_scope_restore_is_rejected(self) -> None:
-        accepted = self.accepted
-        result = accepted['result']
-        for receipts in (({'method': 'session.restore'},), (accepted, {'method': 'session.restore'}),
-                         ({**accepted, 'result': {**result, 'requires_resume': False}},),
-                         ({**accepted, 'result': {**result, 'already_recorded': True}},),
-                         ({**accepted, 'result': {**result, 'metadata': {**self.active, 'revision': 4}}},),
-                         ({**accepted, 'params': {**accepted['params'], 'session_id': 'peer'}},)):
-            ui, read = self.fixture('archived', receipts=receipts)
-            with self.subTest(receipts=receipts), self.assertRaises(webui.base.Failure):
-                self.exercise(ui, read, 'archived')
-            self.assertEqual(ui.report['checks'], [])
+    def test_archive_rejects_a_wrong_or_inactive_baseline_before_clicking(self) -> None:
+        for metadata in ({**self.active, 'session_id': 'peer'}, self.archived, {**self.active, 'revision': True}):
+            ui, _ = self.fixture('active')
+            read = Mock(return_value={'metadata': metadata})
+            with self.subTest(metadata=metadata), self.assertRaisesRegex(webui.base.Failure, 'scoped active baseline'):
+                self.exercise(ui, read, 'active')
+            ui.click_with_rpc_cursor.assert_not_called()
+            self.assertEqual(ui.report, {'checks': []})
 
-    def test_restored_stop_and_persisted_metadata_are_checked_independently(self) -> None:
-        for after in ({**self.stopped, 'active_run_id': 'run'},
-                      {**self.stopped, 'controls': {'user_stopped': False}},
-                      {**self.stopped, 'effective_controls': {'user_stopped': False}},
-                      {**self.stopped, 'metadata': {**self.active, 'revision': 6}}):
-            ui, read = self.fixture('archived', after=after)
-            with self.subTest(after=after), self.assertRaisesRegex(webui.base.Failure, 'restored state'):
-                self.exercise(ui, read, 'archived')
-            self.assertEqual(ui.report['checks'], [])
+    def test_previous_or_before_click_receipts_are_not_the_current_transition(self) -> None:
+        for previous, action, receipt in (('active', 'archive', self.archive), ('deleted', 'restore', self.accepted)):
+            for early in ((), (receipt,), ({'method': 'session.delete'},)):
+                ui, read = self.fixture(previous, before_click=early, receipts=(receipt,) if early else ())
+                error = f'before native {action} click' if early else f'session {action} RPC reply'
+                with self.subTest(action=action, early=early), self.assertRaisesRegex(webui.base.Failure, error):
+                    self.exercise(ui, read, previous)
+                self.assertEqual(ui.report, {'checks': []})
+
+    def test_incomplete_duplicate_replayed_or_mismatched_transition_is_rejected(self) -> None:
+        for previous, accepted in (('active', self.archive), ('archived', self.accepted)):
+            result = accepted['result']
+            sent = {'method': accepted['method']}
+            for receipts in ((sent,), (accepted, sent), ({**sent, 'transportError': 'interrupted'},),
+                             ({**accepted, 'result': {**result, 'requires_resume': False}},),
+                             ({**accepted, 'result': {**result, 'already_recorded': True}},),
+                             ({**accepted, 'result': {**result, 'metadata': {**result['metadata'], 'revision': 4}}},),
+                             ({**accepted, 'result': {**result, 'operation': {**result['operation'], 'operation_id': 'other'}}},),
+                             ({**accepted, 'params': {**accepted['params'], 'session_id': 'peer'}},)):
+                ui, read = self.fixture(previous, receipts=receipts)
+                with self.subTest(previous=previous, receipts=receipts), self.assertRaises(webui.base.Failure):
+                    self.exercise(ui, read, previous)
+                self.assertEqual(ui.report, {'checks': []})
+
+    def test_stopped_control_and_persisted_metadata_are_checked_independently(self) -> None:
+        for previous, lifecycle, metadata in (('active', 'archived', self.archived), ('archived', 'restored', self.active)):
+            stopped = {**self.stopped, 'metadata': metadata}
+            for after in ({**stopped, 'active_run_id': 'run'},
+                          {**stopped, 'controls': {'user_stopped': False}},
+                          {**stopped, 'effective_controls': {'user_stopped': False}},
+                          {**stopped, 'metadata': {**metadata, 'revision': 6}}):
+                ui, read = self.fixture(previous, after=after)
+                with self.subTest(previous=previous, after=after), self.assertRaisesRegex(webui.base.Failure, lifecycle + ' state'):
+                    self.exercise(ui, read, previous)
+                self.assertEqual(ui.report, {'checks': []})
 
 
 class BrowserPluginRestartTests(unittest.TestCase):

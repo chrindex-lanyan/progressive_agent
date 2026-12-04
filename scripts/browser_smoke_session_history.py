@@ -15,38 +15,68 @@ if TYPE_CHECKING:
 _HISTORY_RPCS = ('session.search', 'session.search.page', 'session.event.get')
 
 
-def _scoped_history_reply(call: dict[str, Any], method: str, session_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def _history_reply(call: dict[str, Any], method: str) -> tuple[dict[str, Any], dict[str, Any]]:
     params, result = call.get('params'), call.get('result')
-    if not (call['method'] == method and call.get('http') == 200
-            and not call.get('error') and not call.get('transportError')
-            and isinstance(params, dict) and params.get('session_id') == session_id
-            and isinstance(result, dict) and result.get('session_id') == session_id):
-        raise base.Failure(f'{method}: expected a successful reply for the current session')
+    base.require(call.get('method') == method and call.get('http') == 200
+                 and not call.get('error') and not call.get('transportError')
+                 and isinstance(params, dict) and isinstance(result, dict),
+                 f'{method}: expected a successful history reply')
     return params, result
 
 
-def require_current_history_read(
+def require_history_read(
     rpc: list[dict[str, Any] | None], marks: tuple[int, int, int], *,
     session_id: str, query: str, role: str, event_id: str, text: str,
-) -> None:
+    workspace_lifecycle: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    """Bind a visible result click to fresh RPCs; workspace supplies (filter, source lifecycle)."""
     search_start, read_start, end = marks
+    base.require(0 <= search_start < read_start < end <= len(rpc), 'history click windows are out of order')
     searches = [c for c in rpc[search_start:read_start] if c is not None]
     reads = [c for c in rpc[read_start:end] if c is not None]
     base.require(len(searches) == len(reads) == 1, 'history click windows need one search and one read')
-    search_params, search = _scoped_history_reply(searches[0], 'session.search', session_id)
-    read_params, read = _scoped_history_reply(reads[0], 'session.event.get', session_id)
+    method = 'session.search.page' if workspace_lifecycle is not None else 'session.search'
+    search_params, search = _history_reply(searches[0], method)
+    read_params, read = _history_reply(reads[0], 'session.event.get')
+    if workspace_lifecycle is None:
+        base.require(search_params.get('session_id') == search.get('session_id') == session_id,
+                     'history search did not stay in the current session')
+    else:
+        base.require('session_id' not in search_params and search_params.get('lifecycle') == workspace_lifecycle[0],
+                     'history search did not use the requested workspace lifecycle')
     matches = search.get('matches')
     base.require(search_params.get('query') == query and isinstance(matches, list) and len(matches) == 1,
                  'history search did not return one match for the submitted query')
     hit = matches[0]
-    sha = hashlib.sha256(text.encode('utf-8')).hexdigest()
-    base.require(isinstance(hit, dict) and hit.get('session_id') == session_id and bool(event_id)
+    visible_bytes = text.encode('utf-8')
+    sha = hashlib.sha256(visible_bytes).hexdigest()
+    base.require(isinstance(hit, dict) and bool(event_id)
+                 and hit.get('session_id') == read_params.get('session_id') == read.get('session_id') == session_id
                  and hit.get('event_id') == read_params.get('event_id') == read.get('event_id') == event_id
                  and hit.get('role') == read.get('role') == role
                  and hit.get('text_sha256') == read_params.get('expected_text_sha256') == read.get('text_sha256') == sha,
                  'history match, clicked result and read receipt disagree on source or fingerprint')
+    if workspace_lifecycle is not None:
+        base.require(hit.get('session_lifecycle') == workspace_lifecycle[1]
+                     and bool(hit.get('seq')) and hit['seq'] == read.get('seq'),
+                     'workspace history read disagrees with the source lifecycle or sequence')
+        base.require(read_params.get('offset', 0) == read.get('start_offset') == 0
+                     and read.get('next_offset') == len(visible_bytes) and read.get('truncated') is False,
+                     'workspace history read did not cover the complete original byte range')
     base.require(read.get('text') == text and read.get('end_of_event') is True,
                  'history read receipt did not contain the complete displayed original')
+    return read
+
+
+def _read_history_match(ui: 'Browser', label: str, text: str, *, literal_html: bool = False) -> tuple[int, str]:
+    read_at, event_id = ui.click_with_rpc_cursor('#history-results button[data-history-event]', data_key='historyEvent')
+    if not event_id:
+        raise base.Failure('history original click did not identify the event')
+    ui.check(label, "document.querySelector('#history-read-text')"
+             ".checkVisibility({checkVisibilityCSS:true,checkOpacity:true})"
+             "&&document.querySelector('#history-read-text').textContent===" + json.dumps(text)
+             + ("&&!document.querySelector('#history-panel img,#history-panel script')" if literal_html else ''))
+    return read_at, event_id
 
 
 def exercise_current_session_history(ui: 'Browser', session_id: str) -> None:
@@ -55,14 +85,7 @@ def exercise_current_session_history(ui: 'Browser', session_id: str) -> None:
         ui.type('#history-query', query)
         start, _ = ui.click_with_rpc_cursor('#history-search')
         ui.check(*search_check)
-        read_at, event_id = ui.click_with_rpc_cursor('#history-results button[data-history-event]',
-                                                     data_key='historyEvent')
-        if not event_id:
-            raise base.Failure('history original click did not identify the event')
-        ui.check(read_label, "document.querySelector('#history-read-text')"
-                 ".checkVisibility({checkVisibilityCSS:true,checkOpacity:true})"
-                 "&&document.querySelector('#history-read-text').textContent===" + json.dumps(text)
-                 + ("&&!document.querySelector('#history-panel img,#history-panel script')" if literal_html else ''))
+        read_at, event_id = _read_history_match(ui, read_label, text, literal_html=literal_html)
         return start, read_at, event_id
 
     ui.panel('#history-panel')
@@ -85,9 +108,9 @@ def exercise_current_session_history(ui: 'Browser', session_id: str) -> None:
     ui.report['stage'] = label
     # Preserve emission indices without transferring unrelated RPC payloads.
     rpc = ui.js('return window.smokeObservations.rpc.map(c=>arguments[0].includes(c.method)?c:null);', list(_HISTORY_RPCS))
-    require_current_history_read(rpc, (assistant_start, assistant_read, user_start), session_id=session_id,
+    require_history_read(rpc, (assistant_start, assistant_read, user_start), session_id=session_id,
                                  query=assistant_query, role='assistant', event_id=assistant_event, text=base.FINAL)
-    require_current_history_read(rpc, (user_start, user_read, len(rpc)), session_id=session_id,
+    require_history_read(rpc, (user_start, user_read, len(rpc)), session_id=session_id,
                                  query=user_query, role='user', event_id=user_event, text=base.FIRST_INPUT)
     ui.report['checks'].append(label)
 
@@ -280,20 +303,35 @@ def exercise_workspace_history(ui, endpoint, token, fixture, output, report, obs
     ui.click('#create-session-btn')
     ui.check('workspace reader is selected without a run', "document.querySelector('#chat-title').textContent==='Workspace history reader'&&!document.querySelector('#composer-input').disabled")
     consumer = ui.js("return document.querySelector('#session-list .is-selected').dataset.sessionId;")
+    reader_start = ui.js('return window.smokeObservations.rpc.length;')
+    query = 'Browser smoke complete'
+
+    def search_and_read(lifecycle: tuple[str, str], search_check: tuple[str, str],
+                        read_label: str, receipt_label: str) -> dict[str, Any]:
+        search_at, _ = ui.click_with_rpc_cursor('#history-search')
+        ui.check(*search_check)
+        read_at, event_id = _read_history_match(ui, read_label, base.FINAL)
+        ui.report['stage'] = receipt_label
+        # Retain only history calls in the click windows, not source metadata lookups.
+        rpc = ui.js('return window.smokeObservations.rpc.slice(arguments[0])'
+                    '.map(c=>arguments[1].includes(c.method)?c:null);', search_at, list(_HISTORY_RPCS))
+        read = require_history_read(rpc, (0, read_at - search_at, len(rpc)), session_id=source,
+                                    query=query, role='assistant', event_id=event_id, text=base.FINAL,
+                                    workspace_lifecycle=lifecycle)
+        ui.report['checks'].append(receipt_label)
+        return {key: read[key] for key in ('event_id', 'seq', 'text_sha256')}
+
     ui.panel('#history-panel')
     ui.select('#history-scope', 'workspace')
-    ui.type('#history-query', 'Browser smoke complete')
-    ui.click('#history-search')
-    ui.check('workspace query finds another session with original reference', "document.querySelectorAll('#history-results li').length===1&&document.querySelector('#history-results').textContent.includes('Workspace history source')&&document.querySelector('#history-results').textContent.includes(" + json.dumps(source) + ")&&document.querySelector('#chat-title').textContent==='Workspace history reader'")
-    ui.click('#history-results button[data-history-event]')
-    ui.check('workspace read returns the source event body', "document.querySelector('#history-read-text').textContent===" + json.dumps(base.FINAL))
-    ui.check('workspace event read keeps source identity and fingerprint', """(() => {
-      const search=[...window.smokeObservations.rpc].reverse().find(c=>c.method==='session.search.page'&&c.result);
-      const read=[...window.smokeObservations.rpc].reverse().find(c=>c.method==='session.event.get'&&c.result);
-      const hit=search?.result?.matches?.[0];
-      return !!hit&&read.params.session_id===hit.session_id&&read.params.expected_text_sha256===hit.text_sha256
-        &&search.params.session_id===undefined&&!window.smokeObservations.rpc.some(c=>c.method==='grant.grant');
-    })()""")
+    ui.type('#history-query', query)
+    active_read = search_and_read(
+        ('all', 'active'),
+        ('workspace query finds another session with original reference',
+         "document.querySelectorAll('#history-results li').length===1"
+         "&&document.querySelector('#history-results').textContent.includes('Workspace history source')"
+         "&&document.querySelector('#history-results').textContent.includes(" + json.dumps(source) + ")"
+         "&&document.querySelector('#chat-title').textContent==='Workspace history reader'"),
+        'workspace read returns the source event body', 'workspace event read keeps source identity and fingerprint')
     ui.snapshot(output, 'workspace-history-desktop', 1440, 1000, follow_bottom=False)
     with narrow_viewport(ui, 438):
         measured = capture_viewport_target(
@@ -322,10 +360,13 @@ def exercise_workspace_history(ui, endpoint, token, fixture, output, report, obs
     ui.click('#history-search')
     ui.check('workspace active filter excludes archive', "document.querySelector('#history-status').textContent.includes('本页找到 0 处')&&document.querySelector('#history-more').hidden")
     ui.select('#history-lifecycle', 'archived')
-    ui.click('#history-search')
-    ui.check('workspace archive filter can explicitly read preserved history', "document.querySelectorAll('#history-results li').length===1&&document.querySelector('#history-results').textContent.includes(" + json.dumps(source) + ")")
-    ui.click('#history-results button[data-history-event]')
-    ui.check('workspace archived body remains original', "document.querySelector('#history-read-text').textContent===" + json.dumps(base.FINAL))
+    archived_read = search_and_read(
+        ('archived', 'archived'),
+        ('workspace archive filter can explicitly read preserved history',
+         "document.querySelectorAll('#history-results li').length===1"
+         "&&document.querySelector('#history-results').textContent.includes(" + json.dumps(source) + ")"),
+        'workspace archived body remains original', 'workspace archived original has a fresh read receipt')
+    base.require(archived_read == active_read, 'workspace archive read did not return the same original event')
     ui.driver.switch_to_window(second)
     ui.click('#delete-btn')
     ui.check('workspace source delete needs confirmation', "!document.querySelector('#delete-confirm').hidden")
@@ -345,10 +386,15 @@ def exercise_workspace_history(ui, endpoint, token, fixture, output, report, obs
     ui.check('workspace fresh search sees explicitly restored source', "document.querySelectorAll('#history-results li').length===1&&document.querySelector('#history-results').textContent.includes(" + json.dumps(source) + ")")
     ui.check('workspace UI keeps HTML literal and has no script errors', "window.smokeObservations.errors===0&&!document.querySelector('#history-panel img,#history-panel script')&&document.querySelector('#chat-title').textContent==='Workspace history reader'")
     base.require(ui.js('return location.hash;') == '#session=' + consumer, 'workspace query changed selected conversation')
+    base.require(ui.js("const rpc=window.smokeObservations.rpc;"
+                       "return !rpc.some(c=>['grant.grant','grant.revoke'].includes(c.method))"
+                       "&&!rpc.slice(arguments[0]).some(c=>c.method==='session.submit');", reader_start),
+                 'workspace history reader wrote a grant or submitted model input')
     with fixture.lock:
-        base.require(fixture.count == 3 and fixture.rejected == 0 and fixture.errors == 0,
-                     'workspace user history introduced unexpected model requests')
+        base.require(fixture.count == 3 and fixture.probes == 0 and fixture.rejected == 0 and fixture.errors == 0,
+                     'workspace user history introduced unexpected model requests or probes')
     report['workspace_history'] = {'source': source, 'consumer': consumer, 'cross_session': True,
-        'source_fingerprint': True, 'peer_lifecycle_invalidation': True, 'archive_filter': True,
+        'source_fingerprint': True, 'original_reads': {'active': active_read, 'archived': archived_read},
+        'peer_lifecycle_invalidation': True, 'archive_filter': True,
         'deleted_excluded': True, 'restored_source': True, 'model_requests': 3,
         'history_request_delta': 0, 'real_provider_calls': 0, 'narrow_viewport_width': measured[0]}

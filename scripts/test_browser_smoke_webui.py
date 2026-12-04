@@ -913,8 +913,48 @@ class BrowserCurrentHistoryTests(unittest.TestCase):
         }
         for name, (rpc, marks, event_id) in cases.items():
             with self.subTest(name=name), self.assertRaises(webui.base.Failure):
-                session_history.require_current_history_read(rpc, marks, session_id='current', query='原文',
-                                                             role='user', event_id=event_id, text=text)
+                session_history.require_history_read(rpc, marks, session_id='current', query='原文',
+                                                     role='user', event_id=event_id, text=text)
+
+    def test_workspace_history_read_requires_fresh_source_receipts(self) -> None:
+        text, event = '合成归档原文', 'source-event'
+        session_id, query, role = 'source', '归档', 'assistant'
+        sha = hashlib.sha256(text.encode('utf-8')).hexdigest()
+        reference = {'session_id': session_id, 'event_id': event, 'seq': '29', 'role': role, 'text_sha256': sha}
+        search = {'method': 'session.search.page', 'http': 200, 'params': {'query': query, 'lifecycle': 'archived'},
+                  'result': {'workspace_id': 'workspace', 'matches': [{**reference, 'session_lifecycle': 'archived'}]}}
+        read = {'method': 'session.event.get', 'http': 200, 'params': {
+            'session_id': session_id, 'event_id': event, 'offset': 0, 'expected_text_sha256': sha},
+            'result': {**reference, 'text': text, 'end_of_event': True, 'truncated': False,
+                       'start_offset': 0, 'next_offset': len(text.encode('utf-8'))}}
+
+        def validate(rpc, marks=(0, 1, 2), clicked=event):
+            return session_history.require_history_read(
+                rpc, marks, session_id=session_id, query=query, role=role, event_id=clicked, text=text,
+                workspace_lifecycle=('archived', 'archived'))
+        # None stands for legitimate source metadata RPCs in this scope.
+        self.assertEqual(validate([search, read, search, None, read], (2, 4, 5)), read['result'])
+
+        other_event = {**read, 'params': {**read['params'], 'event_id': 'other-event'},
+                       'result': {**read['result'], 'event_id': 'other-event'}}
+        cases = {
+            'same session, body and hash but different read event': ([search, other_event], (0, 1, 2), event),
+            'same event read before clicked': ([search, read, None], (0, 2, 3), event),
+            'only the previously successful archived read': ([search, read, search, None], (2, 3, 4), event),
+            'wrong clicked event': ([search, read], (0, 1, 2), 'other-event'),
+            'workspace request scoped to session': ([{**search, 'params': {**search['params'], 'session_id': None}},
+                                                    read], (0, 1, 2), event),
+            'wrong requested lifecycle': ([{**search, 'params': {**search['params'], 'lifecycle': 'all'}}, read],
+                                          (0, 1, 2), event),
+            'wrong returned lifecycle': ([{**search, 'result': {**search['result'],
+                                           'matches': [{**reference, 'session_lifecycle': 'active'}]}}, read], (0, 1, 2), event),
+            'wrong returned sequence': ([search, {**read, 'result': {**read['result'], 'seq': '30'}}], (0, 1, 2), event),
+            'truncated read': ([search, {**read, 'result': {**read['result'], 'truncated': True}}], (0, 1, 2), event),
+            'second read still in flight': ([search, read, {'method': 'session.event.get'}], (0, 1, 3), event),
+        }
+        for name, (rpc, marks, clicked) in cases.items():
+            with self.subTest(case=name), self.assertRaises(webui.base.Failure):
+                validate(rpc, marks, clicked)
 
 
 class BrowserHistoryLinkCancelTests(unittest.TestCase):

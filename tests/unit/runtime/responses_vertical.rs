@@ -1514,7 +1514,9 @@ async fn team_mode_dynamic_keeps_legacy_help_across_toolless_anchor() {
             .iter()
             .any(|tool| tool["name"] == "team_member_create")
     );
-    assert!(restored.iter().any(|tool| tool["name"] == "subagent_run"));
+    for name in ["subagent_run", "blackboard_get", "blackboard_put"] {
+        assert!(restored.iter().any(|tool| tool["name"] == name), "{name}");
+    }
     assert_eq!(
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true

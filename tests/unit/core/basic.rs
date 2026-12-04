@@ -77,6 +77,87 @@ async fn retired_team_and_plan_rpc_methods_are_not_found() {
 }
 
 #[tokio::test]
+async fn blackboard_read_rpc_is_scoped_and_has_no_write_companion() {
+    const LIST: &str = "session.blackboard.list";
+    async fn open(core: &Core, owner: Uuid) -> Value {
+        core.initialized();
+        core.handle(owner, "client.open", json!({"key":"board-reader"}))
+            .await
+            .unwrap()["client_ref"]
+            .clone()
+    }
+    async fn call(core: &Core, owner: Uuid, client: &Value, name: &str, args: Value) -> Value {
+        core.handle(
+            owner,
+            "rpc.dispatch",
+            json!({"client_ref":client,"request":wire::request(1,name,args)}),
+        )
+        .await
+        .unwrap()["response"]
+            .clone()
+    }
+    let (_a, a) = setup();
+    let (_b, b) = setup();
+    let session = {
+        let mut storage = a.storage.lock().unwrap();
+        let id = storage.create_session(Uuid::new_v4(), "board").unwrap().id;
+        storage
+            .put_blackboard_entry(id, Uuid::new_v4(), "same key", "only A", 0)
+            .unwrap();
+        id
+    };
+    let owner = Uuid::new_v4();
+    let ac = open(&a, owner).await;
+    let bc = open(&b, owner).await;
+    assert!(
+        call(&a, owner, &ac, "system.info", json!({})).await["result"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(LIST))
+    );
+    let args = json!({"session_id":session});
+    assert_eq!(
+        call(&a, owner, &ac, LIST, args.clone()).await["result"],
+        json!({"session_id":session,"entries":[{"key":"same key","text":"only A","revision":1}]})
+    );
+    assert_eq!(
+        call(&b, owner, &bc, LIST, args.clone()).await["error"]["code"],
+        wire::NOT_FOUND
+    );
+    assert_eq!(
+        a.handle(
+            Uuid::new_v4(),
+            "rpc.dispatch",
+            json!({"client_ref":ac,"request":wire::request(1,LIST,args.clone())})
+        )
+        .await
+        .unwrap_err()
+        .code,
+        wire::CLIENT_CLOSED
+    );
+    assert_eq!(
+        call(&a, owner, &ac, "session.blackboard.put", args.clone()).await["error"]["code"],
+        -32601
+    );
+    for (action, readable) in [
+        (crate::journal::SessionAction::Archive, true),
+        (crate::journal::SessionAction::Delete, false),
+    ] {
+        a.storage
+            .lock()
+            .unwrap()
+            .apply_session_action(session, Uuid::new_v4(), action)
+            .unwrap();
+        let reply = call(&a, owner, &ac, LIST, args.clone()).await;
+        if readable {
+            assert_eq!(reply["result"]["entries"][0]["text"], "only A");
+        } else {
+            assert_eq!(reply["error"]["code"], wire::NOT_FOUND);
+        }
+    }
+}
+
+#[tokio::test]
 async fn batch_notifications_and_durable_create() {
     let (_dir, core) = setup();
     core.initialized();

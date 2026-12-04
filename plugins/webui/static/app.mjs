@@ -32,7 +32,7 @@ import {createQuestionsView} from './views/questions.mjs';
 import {$,status,toggleInspector} from './views/dom.mjs';
 import {installFieldHelp} from './views/field-help.mjs';
 import {installPaneResizers} from './layout.mjs';
-import {createTaskPlanView} from './views/task-plan.mjs';
+import {createTaskPlanView,createBlackboardView} from './views/task-plan.mjs';
 import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 installFieldHelp();
@@ -60,7 +60,7 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   }}).bind();
 let rendering=false;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionId();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();kbModelGrants.render();jobs.render();automations.render();progress.render();goal.render();plan.sync();usage.render();settings.sync();syncTeam();syncInspectorHint();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionId();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();kbModelGrants.render();jobs.render();automations.render();progress.render();goal.render();plan.sync();blackboard.sync();usage.render();settings.sync();syncTeam();syncInspectorHint();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
 function onError(error,target='chat-status',{login=false}={}){
   const node=$(target);
   if(node)node.title=errorDiagnostic(error);
@@ -181,6 +181,7 @@ const settings=createSettingsView(state,{rpc,refreshCatalog:()=>{workspace.catal
     }
   }});
 let team,teamImportStarted=false;
+const blackboard=createBlackboardView(state,{rpc,onUnauthorized:onError});
 const plan=createTaskPlanView(state,{rpc,onUnauthorized:onError});
 const jobs=createJobsView(state,{rpc,onChange:render,onError});
 const automations=createAutomationsView(state,{rpc,onError});
@@ -189,7 +190,7 @@ const goal=createGoalView(state,{rpc,onError,onWrite:()=>events.schedule()});
 const events=createEvents({state,rpc,onChange:render,onPreviewChange:workspace.renderPreviewFrame,onError,onConnection:value=>{state.sshConnectionReady=value.startsWith('已连接');$('connection-status').textContent=value;
     // Recovery clears a stale network banner; a still-broken link reports again.
     if(state.sshConnectionReady&&isNetworkUnreachableText($('chat-status').textContent))status('chat-status','');
-    sshGrants.render();syncSessionAuthorization();},onConnectionReady:()=>{team?.reconnectObservation();void settings.workspaceLifecycle.refresh({quiet:true});void refreshConnectionLists();},onTeamActivity:payload=>team?.noteActivity(payload),onWorkspaceChanged:payload=>settings.workspaceLifecycle.note(payload),onHistoryState:payload=>sessionHistory.noteState(payload),onRunActivity:()=>workbench.refreshActivity(state.workspaceId),onDocumentGrantChanged:(payload,options)=>sessionDocuments.noteChanged(payload,options),onTitleChange:()=>void loadSessions(),reconcileHistory:()=>sessionHistory.reconcile(),reconcileWorkspace:()=>settings.workspaceLifecycle.refresh({quiet:true}),onGrantRevoked:payload=>{settings.onGrantRevoked(payload);historyGrants.noteRevoked(payload);rootGrants.noteRevoked(payload);sshGrants.noteRevoked(payload);kbModelGrants.noteRevoked(payload);},reconcileGrants:async()=>{await settings.reconcileGrants();await historyGrants.refresh();await rootGrants.refresh();await sshGrants.refresh({automatic:true});await kbModelGrants.refresh({automatic:true});},onJob:payload=>jobs.note(payload),reconcileJobs:()=>jobs.reconcile(),reconcilePlan:plan.reconcile});
+    sshGrants.render();syncSessionAuthorization();},onConnectionReady:()=>{team?.reconnectObservation();void settings.workspaceLifecycle.refresh({quiet:true});void refreshConnectionLists();},onTeamActivity:payload=>team?.noteActivity(payload),onWorkspaceChanged:payload=>settings.workspaceLifecycle.note(payload),onHistoryState:payload=>sessionHistory.noteState(payload),onRunActivity:()=>workbench.refreshActivity(state.workspaceId),onDocumentGrantChanged:(payload,options)=>sessionDocuments.noteChanged(payload,options),onTitleChange:()=>void loadSessions(),reconcileHistory:()=>sessionHistory.reconcile(),reconcileWorkspace:()=>settings.workspaceLifecycle.refresh({quiet:true}),onGrantRevoked:payload=>{settings.onGrantRevoked(payload);historyGrants.noteRevoked(payload);rootGrants.noteRevoked(payload);sshGrants.noteRevoked(payload);kbModelGrants.noteRevoked(payload);},reconcileGrants:async()=>{await settings.reconcileGrants();await historyGrants.refresh();await rootGrants.refresh();await sshGrants.refresh({automatic:true});await kbModelGrants.refresh({automatic:true});},onJob:payload=>jobs.note(payload),reconcileJobs:()=>jobs.reconcile(),onBlackboardChanged:blackboard.invalidate,reconcilePlan:plan.reconcile});
 const actions=createActions({state,rpc,render,refresh:events.schedule,loadSessions,onError,imageUploads,documentUploads,feedback});
 const thinking=createThinkingControls(state,{rpc,render,onError,refresh:events.schedule});
 const permission=createPermissionControls(state,{rpc,render,onError,refresh:events.schedule});
@@ -435,7 +436,7 @@ function logoutLocal(){
   hostInfoRequest++;
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;
   $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();documentUploads.clear();sessionDocuments.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionId();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';$('composer-document-files').value='';
-  permission.sync();goal.render();plan.sync();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();syncInspectorHint();kbModelGrants.render();
+  permission.sync();goal.render();plan.sync();blackboard.sync();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();syncInspectorHint();kbModelGrants.render();
   $('app-view').hidden=true;$('login-view').hidden=false;$('token-input').value='';$('composer-input').value='';$('prompt-override').value='';
   $('session-search').value='';workspace.search('');navigation.close();sidebar.reset();
   sessionList.clear();
@@ -472,7 +473,7 @@ $('inspector-toggle').onclick=()=>{
 $('inspector-close').onclick=closeInspector;
 const inspectorTabs=createPanelTabs($('inspector-nav'), [
   {id:'model-panel',label:'模型'}, {id:'session-team-panel',label:'团队'},
-  {id:'goal-panel',label:'目标'}, {id:'task-panel',label:'任务'}, {id:'authorization-panel',label:'授权'},
+  {id:'goal-panel',label:'目标'}, {id:'task-panel',label:'任务'}, {id:'blackboard-panel',label:'大黑板'}, {id:'authorization-panel',label:'授权'},
   {id:'approvals-panel',label:'审批',extra:true}, {id:'activity-details',label:'活动',extra:true},
   {id:'usage-panel',label:'用量',extra:true},
   {id:'history-panel',label:'历史搜索',extra:true}, {id:'management-panel',label:'会话管理',extra:true},

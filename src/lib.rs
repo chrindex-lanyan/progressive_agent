@@ -1,5 +1,6 @@
 //! Progressive Agent core and plugin protocol.
 
+pub(crate) mod blackboard;
 pub mod budget;
 pub mod bundle;
 pub mod clients;

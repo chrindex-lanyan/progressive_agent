@@ -30,8 +30,8 @@ pub(super) struct PrefixLayout {
     /// are compatibility data, never the current execution registry.
     frozen_tools: Option<Vec<Value>>,
     /// A tool-less dynamic Responses turn does not drop earlier definitions.
-    /// Remember whether its protected chain already offered delegation.
-    subagent_in_prefix: bool,
+    /// Newly added built-ins may only be registered if this protected chain already offered them.
+    protected_tool_names: Option<HashSet<String>>,
     /// Exact raw prompt bytes (if recorded) and composed system string from the
     /// same validated protected snapshot, used only for compatibility probes.
     frozen_system: Option<(Option<Vec<u8>>, String)>,
@@ -42,7 +42,7 @@ impl PrefixLayout {
         Self {
             title_version: version,
             frozen_tools: None,
-            subagent_in_prefix: true,
+            protected_tool_names: None,
             frozen_system: None,
             command_example: prompts::CommandExample::Policy,
             follow_user_language: version != TitleVersion::Legacy,
@@ -371,15 +371,23 @@ impl RuntimeService {
         };
         #[cfg(test)]
         let layout = legacy_prefix_fixture::apply(session, layout);
-        // Never add a tool (or its help entry) to a protected prefix that
-        // predates it. New chains freeze their own ordinary main registry.
-        if !read_only
-            && !step.approval_only
-            && step.model.capabilities.tools
-            && layout.subagent_in_prefix
-        {
-            registry.push(subagent::definition());
-            super::extend_help_names(&mut registry, &[subagent::NAME]);
+        // Never add these tools (or their help entries) to a protected prefix
+        // that predates them. New chains freeze their own main registry.
+        if !read_only && !step.approval_only && step.model.capabilities.tools {
+            for (name, definition) in [
+                (subagent::NAME, subagent::definition as fn() -> Value),
+                (blackboard_tools::GET, blackboard_tools::get_definition),
+                (blackboard_tools::PUT, blackboard_tools::put_definition),
+            ] {
+                if layout
+                    .protected_tool_names
+                    .as_ref()
+                    .is_none_or(|tools| tools.contains(wire_tool_name(name)))
+                {
+                    registry.push(definition());
+                    super::extend_help_names(&mut registry, &[name]);
+                }
+            }
         }
         let tools = layout.wire_tools(registry.clone());
         #[cfg(test)]
@@ -533,11 +541,14 @@ impl RuntimeService {
             } else {
                 None
             };
-            layout.subagent_in_prefix = earlier_tools
-                .as_deref()
-                .unwrap_or(&tools)
-                .iter()
-                .any(|tool| tool["function"]["name"] == wire_tool_name(subagent::NAME));
+            layout.protected_tool_names = Some(
+                earlier_tools
+                    .as_deref()
+                    .unwrap_or(&tools)
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+                    .collect(),
+            );
             layout.frozen_tools = Some(tools);
             // An older snapshot may not record the boundary of the composed base.
             layout.follow_user_language = false;
@@ -2805,17 +2816,23 @@ pub(super) mod legacy_prefix_fixture {
     ) -> Vec<serde_json::Value> {
         let version = SESSIONS.lock().unwrap().get(&session).copied();
         if matches!(version, Some(Version::BeforeSystemClock)) {
-            let clock = crate::tools::SYSTEM_TIME_TOOL;
-            let delegate = super::wire_tool_name(super::subagent::NAME);
-            tools.retain(|tool| {
-                tool["function"]["name"] != clock && tool["function"]["name"] != delegate
-            });
+            let added_later = [
+                crate::tools::SYSTEM_TIME_TOOL,
+                super::wire_tool_name(super::subagent::NAME),
+                super::wire_tool_name(super::blackboard_tools::GET),
+                super::wire_tool_name(super::blackboard_tools::PUT),
+            ];
+            let prior = |name: &serde_json::Value| {
+                name.as_str()
+                    .is_none_or(|name| !added_later.contains(&name))
+            };
+            tools.retain(|tool| prior(&tool["function"]["name"]));
             for tool in &mut tools {
                 if let Some(names) = tool
                     .pointer_mut("/function/parameters/properties/names/items/enum")
                     .and_then(serde_json::Value::as_array_mut)
                 {
-                    names.retain(|name| name != clock && name != delegate);
+                    names.retain(prior);
                     let count = names.len();
                     tool["function"]["parameters"]["properties"]["names"]["maxItems"] =
                         serde_json::json!(count);

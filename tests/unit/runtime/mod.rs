@@ -23,6 +23,7 @@ mod root_access_tests;
 
 #[path = "automations.rs"]
 mod automation_tests;
+mod blackboard;
 #[path = "budget.rs"]
 mod budget_tests;
 #[path = "context_policy.rs"]
@@ -925,6 +926,10 @@ async fn exists(path: std::path::PathBuf) -> bool {
 async fn reopen_fixture(f: &mut Fixture) {
     f.runtime.shutdown();
     done(f).await;
+    reopen_drained_fixture(f).await;
+}
+
+async fn reopen_drained_fixture(f: &mut Fixture) {
     assert_eq!(f.runtime.leaders.load(Ordering::SeqCst), 0);
     let generation = f.runtime.generation;
     let store = f.runtime.store.clone();

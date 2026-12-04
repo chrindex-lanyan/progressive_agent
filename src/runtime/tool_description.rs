@@ -124,6 +124,25 @@ pub(super) fn frozen_tools(
     .map_err(|_| problem("invalid frozen tool definitions"))
 }
 
+pub(super) fn frozen_main_offers(
+    store: &super::Storage,
+    snapshot: &super::JournalEvent,
+    run: uuid::Uuid,
+    step: uuid::Uuid,
+    name: &str,
+) -> Result<bool, crate::wire::RpcError> {
+    if snapshot.kind != "request.snapshot"
+        || snapshot.payload["purpose"] != "main"
+        || snapshot.payload["run_id"] != serde_json::json!(run)
+        || snapshot.payload["step_id"] != serde_json::json!(step)
+        || snapshot.payload["tool_name_mapping"][super::wire_tool_name(name)] != name
+    {
+        return Ok(false);
+    }
+    let tools = frozen_tools(store, snapshot)?;
+    Ok(super::RuntimeService::tool_name_mapping(&tools) == snapshot.payload["tool_name_mapping"])
+}
+
 pub(super) fn required_for(entry: &Value, name: &str) -> bool {
     entry["function"]["name"]
         .as_str()

@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS team_leader_message_wakes (
 ";
 pub(crate) use attachment_grants::AttachmentGrant;
 mod attachment_grants;
+mod blackboard;
 
 #[derive(Clone, Debug, Default)]
 pub struct VersionedControls {

@@ -54,7 +54,9 @@ test('primary session tabs are wired, and unsupported or read-only Core never wr
   assert.match(html,/<details id="authorization-panel" hidden>/);
   assert.match(html,/<section id="settings-panel-global"[\s\S]*?id="global-settings-ai-approval"/);
   assert.doesNotMatch(html,/goal-(dialog|entry|close)|settings-(open-session-permissions|tab-workspace|panel-workspace)/);
-  assert.match(app,/\{id:'goal-panel',label:'目标'\}, \{id:'task-panel',label:'任务'\}, \{id:'authorization-panel',label:'授权'\}/);
+  for (const [id,label] of [['goal-panel','目标'],['task-panel','任务'],['authorization-panel','授权']]) {
+    assert.ok(app.includes(`{id:'${id}',label:'${label}'}`),id);
+  }
   assert.match(assets,/path: "\/static\/goal\.mjs",[\s\S]+include_str!\("\.\.\/static\/goal\.mjs"\)/);
   assert.match(app,/goal\.render\(\)/);
   for(const [,id] of (await read('../../static/goal.mjs')).matchAll(/\$\('([a-z-]+)'\)/g))assert.ok(html.includes(`id="goal-${id}"`),id);

@@ -182,6 +182,7 @@ pub(crate) fn event_impact(kind: &str) -> Option<&'static str> {
         | "session.title.updated"
         | "session.document_grant.access"
         | "skill.selection"
+        | crate::blackboard::UPDATED_EVENT
         | "progress.updated"
         | "progress.failed"
         | "goal.changed"

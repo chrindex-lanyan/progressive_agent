@@ -250,7 +250,8 @@ test('compact navigation HTML and assets preserve accessible controls and activi
   }
   const app = readFileSync(new URL('../../static/app.mjs', import.meta.url), 'utf8');
   const entries=app.split("createPanelTabs($('inspector-nav'), [")[1].split('], {more:')[0];
-  assert.deepEqual([...entries.matchAll(/{id:'[^']+',label:'([^']+)'}/g)].map(m=>m[1]),['模型','团队','目标','任务','授权']);
+  assert.deepEqual([...entries.matchAll(/{id:'[^']+',label:'([^']+)'}/g)].map(m=>m[1]),['模型','团队','目标','任务','大黑板','授权']);
+  assert.match(html, /<details id="blackboard-panel" hidden>/);
   assert.match(entries,/{id:'approvals-panel',label:'审批',extra:true}/);assert.match(entries,/{id:'activity-details',label:'活动',extra:true}/);
   const transcript=html.indexOf('id="conversation-scroll"'),bar=html.indexOf('id="task-plan-bar"'),composer=html.indexOf('id="composer-form"');
   assert.ok(transcript<bar && bar<composer);assert.ok(!html.includes('id="settings-team-plan-details"'));

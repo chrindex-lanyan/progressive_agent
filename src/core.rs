@@ -2550,6 +2550,7 @@ impl Core {
                     "team.board.put",
                     "team.board.release",
                     "team.board.history",
+                    "session.blackboard.list",
                     "session.plan.get",
                     "tasknode.list",
                     "tasknode.reminder.configure",
@@ -3914,6 +3915,13 @@ impl Core {
                     })
                     .await?;
                 serde_json::to_value(plan).map_err(|_| internal())
+            }
+            "session.blackboard.list" => {
+                let args: SessionId = object(params)?;
+                let board = self
+                    .with_store(move |store| store.blackboard(args.session_id))
+                    .await?;
+                serde_json::to_value(board).map_err(|_| internal())
             }
             "tasknode.list" | "session.plan.get" => {
                 let args: SessionId = object(params)?;

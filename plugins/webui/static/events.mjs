@@ -90,7 +90,7 @@ export function applyQuestionList(state,records,mutation) {
   }
   return true;
 }
-export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onError,onConnection,onConnectionReady=()=>{},onTeamActivity=()=>{},onGrantRevoked=()=>{},onDocumentGrantChanged=()=>{},onWorkspaceChanged=()=>{},onHistoryState=()=>{},onTitleChange=()=>{},onRunActivity=()=>{},reconcileHistory=null,reconcileWorkspace=null,onJob=()=>{},reconcileGrants=null,reconcileJobs=async()=>false,reconcilePlan=null,WebSocketClass=globalThis.WebSocket,location=globalThis.location,clock=globalThis}) {
+export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onError,onConnection,onConnectionReady=()=>{},onTeamActivity=()=>{},onGrantRevoked=()=>{},onDocumentGrantChanged=()=>{},onWorkspaceChanged=()=>{},onHistoryState=()=>{},onTitleChange=()=>{},onRunActivity=()=>{},reconcileHistory=null,reconcileWorkspace=null,onJob=()=>{},reconcileGrants=null,reconcileJobs=async()=>false,reconcilePlan=null,onBlackboardChanged=()=>{},WebSocketClass=globalThis.WebSocket,location=globalThis.location,clock=globalThis}) {
   let socket=null,connected=false,reconnect=null,tick=null,debounce=null,stopped=true;
   let backgroundRead=null, statusRead=null, backgroundRetry=null, statusRetry=null, expired=null;
   let transcriptRead=null, previewHandoff=null, planHint=null;
@@ -368,7 +368,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       if(socket!==ws||!state.authenticated)return;
       let frame;try{frame=JSON.parse(event.data);}catch{return;}
       // A gap is an invalidation hint, not cursor progress or a disconnect.
-      if(frame.method==='events.lagged'){schedule();return;}
+      if(frame.method==='events.lagged'){onBlackboardChanged();schedule();return;}
       const p=frame.params??{};
       if(frame.method==='grant.revoked') {onGrantRevoked(p);return;}
       if(frame.method==='workspace.changed') {onWorkspaceChanged(p);onChange();schedule();return;}
@@ -409,6 +409,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       if(frame.method==='session.event'||frame.method==='session.state'||frame.method==='tasknode.updated') {
         // The raw event cursor only advances on HTTP reads. A newer sequence
         // here is not proof of loss and must not blank the preview mid-handoff.
+        if(frame.method==='session.event'&&p.event?.type==='blackboard.updated')onBlackboardChanged();
         if(frame.method==='tasknode.updated'||(frame.method==='session.event'&&p.event?.type==='tasknode.updated'))planHint={ctx:context(state),connection:state.connectionEpoch};
         if(frame.method==='session.event'&&p.event?.type==='model.response')noteModelResponse(p.event);
         schedule();

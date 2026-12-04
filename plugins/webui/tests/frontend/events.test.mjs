@@ -397,3 +397,11 @@ for(const [label,options] of [['no pending',{pending:null}],['legacy',{method:'a
   f.finishApprovals();await round;
   assert.deepEqual(f.state.approvals,[f.row]);assert.deepEqual(f.state.questions,f.questionResult.questions);
 });
+
+test('only current socket and session durable board notifications invalidate the board',async()=>{
+  let count=0;const f=fixture(null,{onBlackboardChanged:()=>{count++;}});f.controller.start();
+  const ws=f.sockets[0];ws.onopen();const send=(session_id,method,type)=>ws.onmessage({data:JSON.stringify({method,params:{session_id,event:{type}}})});
+  send('other','session.event','blackboard.updated');send('a','blackboard.updated','blackboard.updated');send('a','session.event','other');assert.equal(count,0);
+  send('a','session.event','blackboard.updated');await f.flush();await [...f.intervals.values()][0].fn();assert.equal(count,1);
+  f.controller.reconnect();send('a','session.event','blackboard.updated');assert.equal(count,1);f.controller.stop();
+});

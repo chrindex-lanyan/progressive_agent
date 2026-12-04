@@ -70,6 +70,9 @@
 <p id="task-plan-revision" class="hint"></p><p id="task-plan-interval" class="hint"></p>
 <p id="task-plan-reminded" class="hint"></p><p id="task-plan-checked" class="hint"></p>
 </details></details>
+<details id="blackboard-panel" hidden><summary>大黑板</summary>
+<h3>会话大黑板</h3><p id="blackboard-status" class="hint" role="status"></p>
+<ul id="blackboard-entries" class="cards" aria-label="按键排列的只读条目"></ul></details>
 <details id="activity-details"><summary>活动</summary>
 <div id="queue-heading" class="session-activity-heading"><h3>运行活动</h3><span id="activity-state" class="badge status-chip" data-state="unavailable"><span id="activity-status-label" class="activity-status-label">—</span></span><span id="queue-count" class="run-summary"></span></div>
 <div id="activity-content"><div id="control-chips" class="control-strip"></div><h4>输入队列</h4><p id="queue-empty" class="muted">队列为空</p><ul id="queue-list"></ul><h4>运行记录</h4><p>活动运行 <span id="run-active">—</span></p><ul id="runs-list"></ul><section id="jobs-section" aria-label="非交互后台作业" hidden><div class="section-heading"><h3>后台作业 <span id="jobs-count" class="badge">活动 0 · 历史 0</span></h3><button id="jobs-refresh-btn" type="button" data-cap="job.list">刷新作业</button></div><p class="hint">非交互、无 PTY/stdin；工具结果仅证明接收记录已持久化，业务结果以 job.finished 为准。</p><p id="jobs-refresh-note" class="hint">输出按持久 seq 增量读取；通知不替代 RPC 对账。</p><p id="jobs-status" class="status" role="status" aria-live="polite"></p><p id="jobs-empty" class="empty">暂无后台作业。</p><ul id="jobs-list" class="cards"></ul></section><div class="run-actions"><button id="stop-boundary-btn" data-cap="session.stop">边界停止</button><button id="stop-immediate-btn" data-cap="session.stop" class="danger">立即停止</button><label class="check"><input id="reset-budget" type="checkbox">重置预算</label><button id="resume-btn" data-cap="session.resume">恢复运行</button></div></div>

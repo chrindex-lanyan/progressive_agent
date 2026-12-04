@@ -33,6 +33,7 @@ mod anthropic_vertical_tests;
 mod approval;
 mod automations;
 pub use automations::CAPABILITIES as AUTOMATION_CAPABILITIES;
+mod blackboard_tools;
 mod budget;
 mod controls;
 pub(crate) mod goal_management;
@@ -2734,6 +2735,8 @@ fn wire_tool_name(name: &str) -> &str {
         "progress.get" => "progress_get",
         "goal.get" => "goal_get",
         subagent::NAME => "subagent_run",
+        blackboard_tools::GET => "blackboard_get",
+        blackboard_tools::PUT => "blackboard_put",
         "team.member.create" => "team_member_create",
         "team.message.send" => "team_message_send",
         "team.member.wait" => "team_member_wait",
@@ -2801,6 +2804,8 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "progress_get" => "progress.get",
         "goal_get" => "goal.get",
         "subagent_run" => subagent::NAME,
+        "blackboard_get" => blackboard_tools::GET,
+        "blackboard_put" => blackboard_tools::PUT,
         "team_member_create" => "team.member.create",
         "team_message_send" => "team.message.send",
         "team_member_wait" => "team.member.wait",

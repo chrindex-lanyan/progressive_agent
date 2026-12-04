@@ -4,6 +4,9 @@
 //! remain single provider requests; opt-in member tool-loop runs persist their
 //! canonical steps and tool intent/result evidence. Team delivery and waits
 //! are limited to the leader–member relationship.
+pub use crate::blackboard::{
+    MAX_BOARD_KEY_BYTES, MAX_BOARD_TEXT_BYTES, valid_board_key, valid_board_text,
+};
 use crate::journal::ModelSelection;
 pub use crate::task_validation::acyclic;
 use crate::task_validation::nonempty_bounded;
@@ -85,8 +88,6 @@ pub const MAX_TASK_ATTEMPTS: u32 = 2;
 /// It is deliberately not part of the base team capability group.
 pub const TASK_REDISPATCH_CAPABILITY: &str = "team.task.redispatch";
 pub const MAX_SCOPE_BYTES: usize = 256;
-pub const MAX_BOARD_KEY_BYTES: usize = 128;
-pub const MAX_BOARD_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_BOARD_LINK_BYTES: usize = 4096;
 pub const DEFAULT_BOARD_LOCK_TTL_MS: u64 = 60_000;
 pub const MAX_BOARD_LOCK_TTL_MS: u64 = 3_600_000;
@@ -137,16 +138,6 @@ pub fn valid_task_status(status: &str) -> bool {
 
 pub fn valid_message(content: &str) -> bool {
     nonempty_bounded(content, MAX_MESSAGE_BYTES)
-}
-
-pub fn valid_board_key(key: &str) -> bool {
-    nonempty_bounded(key, MAX_BOARD_KEY_BYTES)
-        && key.trim() == key
-        && !key.chars().any(char::is_control)
-}
-
-pub fn valid_board_text(text: &str) -> bool {
-    !text.is_empty() && text.len() <= MAX_BOARD_TEXT_BYTES && !text.chars().any(|c| c == '\0')
 }
 
 /// A blackboard link is a workspace-relative reference only. It is never fetched.

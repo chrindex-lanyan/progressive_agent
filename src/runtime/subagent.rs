@@ -63,18 +63,10 @@ pub(super) async fn call(
             }) {
                 return Err(problem("delegation slot already used"));
             }
-            let Some(event) = journal.iter().find(|e| {
-                e.event_id == snapshot
-                    && e.kind == "request.snapshot"
-                    && e.payload["purpose"] == "main"
-                    && e.payload["run_id"] == json!(run)
-                    && e.payload["step_id"] == json!(step_id)
-                    && e.payload["tool_name_mapping"]["subagent_run"] == NAME
-            }) else {
+            let Some(event) = journal.iter().find(|e| e.event_id == snapshot) else {
                 return Ok(false);
             };
-            let tools = super::tool_description::frozen_tools(store, event)?;
-            Ok(RuntimeService::tool_name_mapping(&tools) == event.payload["tool_name_mapping"])
+            tool_description::frozen_main_offers(store, event, run, step_id, NAME)
         })
         .await?;
     if !offered {

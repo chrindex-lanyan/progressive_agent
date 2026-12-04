@@ -79,8 +79,9 @@ from browser_smoke_skill_selection import (SKILLS_EXTRA_BODY, SKILLS_PROJECT_BOD
                                           exercise_skills, skills_manifest)
 from browser_smoke_session_controls import (ACTIVITY_STATUS_MODE, APPROVAL_DOCK_MODE, AUTO_TITLE_MODE, CHROME_PRUNE_MODE,
                                             GOAL_MODE, THINKING_MODE, exercise_activity_status, exercise_approval_dock,
-                                            exercise_automatic_title, exercise_chrome_prune, exercise_goal,
-                                            exercise_personal_plan, exercise_send_failure, exercise_thinking)
+                                            exercise_automatic_title, exercise_chrome_prune,
+                                            exercise_default_slash_stop, exercise_goal, exercise_personal_plan,
+                                            exercise_send_failure, exercise_thinking)
 from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
 from browser_smoke_session_history import exercise_current_session_history
 from browser_smoke_session_model import exercise_session_model
@@ -1183,20 +1184,12 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     snapshots = exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)
     full_export = exercise_full_export(ui, sid1, downloads, core, temp, snapshots)
 
-    ui.close_inspector()
-    inputs = ui.js("return document.querySelectorAll('.msg-user').length;")
-    submitted = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='session.submit').length;")
-    queued_ids = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='session.state'&&x.result).at(-1).result.inputs.map(x=>x.id).sort();")
-    ui.type('#composer-input', '  /stop\n')
-    ui.click('#send-btn')
-    stopped('slash stop leaves user stopped')
-    ui.check('slash stop independent of ordinary input', "(()=>{const r=window.smokeObservations.rpc.find(x=>x.method==='session.command')?.result;return r?.control_only===true&&r.queued===false&&JSON.stringify(r.state.inputs.map(x=>x.id).sort())===" + json.dumps(json.dumps(queued_ids, separators=(',', ':'))) + "&&r.state.inputs.every(x=>x.consumed_by!==null)&&window.smokeObservations.rpc.filter(x=>x.method==='session.submit').length===" + str(submitted) + "&&document.querySelectorAll('.msg-user').length===" + str(inputs) + ";})()")
-    count(3, 'slash stop no model request')
-    ui.click('#stop-immediate-btn')
-    stopped('immediate stop idle')
-
     def read_session_state() -> dict[str, Any]:
         return api.rpc('session.state', scope_one)
+
+    ui.close_inspector()
+    exercise_default_slash_stop(ui, sid1, read_session_state, count)
+    stopped('immediate stop idle')
 
     ui.panel('#management-panel')
     exercise_session_archive_or_restore(ui, sid1, read_session_state, previous_lifecycle='active')

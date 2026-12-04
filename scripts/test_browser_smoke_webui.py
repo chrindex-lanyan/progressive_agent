@@ -1217,6 +1217,129 @@ class BrowserArchiveRestoreTests(unittest.TestCase):
                 self.assertEqual(ui.report, {'checks': []})
 
 
+class BrowserSlashStopTests(unittest.TestCase):
+    command = '  /stop\n'
+    baseline = {
+        'metadata': {'session_id': 'current', 'lifecycle': 'active'},
+        'controls': {'user_stopped': False}, 'effective_controls': {'user_stopped': False},
+        'inputs': [{'id': 'input', 'consumed_by': 'run', 'content': 'original'}],
+        'runs': [{'id': 'run', 'status': 'completed'}], 'active_run_id': None,
+    }
+    stopped = {**baseline, 'controls': {'user_stopped': True}, 'effective_controls': {'user_stopped': True},
+               'stop_mode': 'boundary', 'control_persistence_pending': False}
+    receipt_state = {**stopped, 'inputs': [], 'window': {'pending_inputs': 0, 'omitted_inputs': 0}}
+    receipt = {'id': 8, 'method': 'session.command', 'http': 200,
+               'params': {'session_id': 'current', 'command': command},
+               'result': {'command': '/stop', 'control_only': True, 'queued': False, 'state': receipt_state}}
+
+    def fixture(self, *, early=(), calls=None, late=(), before=None, after=None, users_after=1) -> tuple[Mock, Mock]:
+        rpc = [{**self.receipt, 'id': 7}]
+        counts = iter((1, users_after))
+        ui = Mock(report={'checks': []})
+
+        def observe(script, *args):
+            if args:
+                start, end, methods = args
+                return [entry for entry in rpc[start:end] if entry['method'] in methods]
+            return next(counts) if '.msg-user' in script else len(rpc)
+
+        def click(selector):
+            if selector == '#stop-immediate-btn':
+                rpc.extend(late)
+                cursor = len(rpc)
+                rpc.append({'method': 'session.stop'})
+                return cursor, None
+            self.assertEqual(selector, '#send-btn')
+            rpc.extend(early)
+            cursor = len(rpc)
+            rpc.extend([self.receipt] if calls is None else calls)
+            return cursor, None
+
+        ui.js.side_effect = observe
+        ui.click_with_rpc_cursor.side_effect = click
+        return ui, Mock(side_effect=[self.baseline if before is None else before,
+                                     self.stopped if after is None else after])
+
+    def exercise(self, ui: Mock, read: Mock) -> None:
+        def wait_once(label, predicate):
+            webui.base.require(predicate(), label)
+
+        with patch.object(webui.base, 'wait_for', side_effect=wait_once):
+            session_controls.exercise_default_slash_stop(ui, 'current', read, ui.count)
+
+    def test_native_click_binds_a_new_stop_receipt_to_the_independent_readback(self) -> None:
+        ui, read = self.fixture()
+        self.exercise(ui, read)
+        ui.type.assert_called_once_with('#composer-input', self.command)
+        self.assertEqual(ui.click_with_rpc_cursor.call_args_list, [call('#send-btn'), call('#stop-immediate-btn')])
+        ui.count.assert_called_once_with(3, 'slash stop no model request')
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(ui.report['checks'], ['slash stop independent of ordinary input'])
+        evidence = ui.report['slash_stop']
+        self.assertEqual((evidence['rpc_id'], evidence['http'], evidence['session_id']), (8, 200, 'current'))
+        self.assertEqual((evidence['writes_before_click'], evidence['writes_from_click']), (0, 1))
+        self.assertIs(evidence['user_stopped_before'], False)
+        self.assertIs(evidence['user_stopped_after'], True)
+        self.assertEqual(evidence['receipt_pending_inputs'], 0)
+        self.assertIs(evidence['window_closed_at_native_immediate_stop'], True)
+        self.assertEqual((evidence['unchanged_input_count'], evidence['unchanged_run_count']), (1, 1))
+
+    def test_rejects_a_late_control_before_the_next_native_click(self) -> None:
+        ui, read = self.fixture(late=({'method': 'session.stop'},))
+        with self.assertRaisesRegex(webui.base.Failure, 'before the native immediate stop click'):
+            self.exercise(ui, read)
+        self.assertEqual(read.call_count, 2)
+        self.assertNotIn('slash_stop', ui.report)
+
+    def test_old_early_and_additional_control_or_submit_observations_do_not_count(self) -> None:
+        unresolved = {'method': 'session.command', 'params': self.receipt['params']}
+        for label, early, calls in (
+            ('stale only', (), ()), ('before click', (self.receipt,), ()),
+            ('unresolved new command beside stale', (), (unresolved,)),
+            ('duplicate pending', (), (self.receipt, unresolved)),
+            ('submit pending', (), (self.receipt, {'method': 'session.submit'})),
+            ('immediate stop pending', (), (self.receipt, {'method': 'session.stop'})),
+            ('resume pending', (), (self.receipt, {'method': 'session.resume'})),
+        ):
+            ui, read = self.fixture(early=early, calls=calls)
+            with self.subTest(label=label), self.assertRaises(webui.base.Failure):
+                self.exercise(ui, read)
+            self.assertNotIn('slash_stop', ui.report)
+
+    def test_http_exact_command_and_current_session_are_required(self) -> None:
+        result = self.receipt['result']
+        for fields in ({'http': 409}, {'error': {'code': -32602}},
+                       {'params': {'session_id': 'other', 'command': self.command}},
+                       {'params': {'session_id': 'current', 'command': '/stop'}},
+                       {'result': {**result, 'queued': True}},
+                       {'result': {**result, 'state': {**self.receipt_state, 'stop_mode': 'immediate'}}}):
+            ui, read = self.fixture(calls=({**self.receipt, **fields},))
+            with self.subTest(fields=fields), self.assertRaises(webui.base.Failure):
+                self.exercise(ui, read)
+            self.assertNotIn('slash_stop', ui.report)
+
+    def test_reply_queue_and_independent_input_and_run_history_are_checked_separately(self) -> None:
+        changed_input = {**self.stopped, 'inputs': [{**self.stopped['inputs'][0], 'content': 'changed'}]}
+        hidden_queue = {**self.receipt_state, 'window': {'pending_inputs': 1, 'omitted_inputs': 1}}
+        changed_reply = {**self.receipt, 'result': {**self.receipt['result'], 'state': hidden_queue}}
+        for kwargs in ({'calls': (changed_reply,)}, {'after': changed_input},
+                       {'after': {**self.stopped, 'runs': []}}, {'users_after': 2},
+                       {'after': {**self.stopped, 'control_persistence_pending': True}},
+                       {'after': {**self.stopped, 'effective_controls': {'user_stopped': False}}},
+                       {'after': {**self.stopped, 'active_run_id': 'other'}}):
+            ui, read = self.fixture(**kwargs)
+            with self.subTest(kwargs=kwargs), self.assertRaises(webui.base.Failure):
+                self.exercise(ui, read)
+            self.assertNotIn('slash_stop', ui.report)
+
+    def test_an_already_stopped_baseline_cannot_prove_this_click(self) -> None:
+        ui, read = self.fixture(before=self.stopped)
+        with self.assertRaisesRegex(webui.base.Failure, 'before it is stopped'):
+            self.exercise(ui, read)
+        ui.click_with_rpc_cursor.assert_not_called()
+        self.assertNotIn('slash_stop', ui.report)
+
+
 class BrowserPluginRestartTests(unittest.TestCase):
     def test_only_one_confirmed_success_counts(self):
         check = catalog_settings.require_single_confirmed_restart

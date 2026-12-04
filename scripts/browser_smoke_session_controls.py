@@ -1,11 +1,18 @@
 """Focused Firefox scenarios; all writes go through the production controls."""
 
+from __future__ import annotations
+
 import json
 import threading
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import browser_smoke as base
 from browser_smoke_viewport import capture_viewport_target, narrow_viewport
+
+if TYPE_CHECKING:
+    from browser_smoke_webui import Browser
 
 
 GOAL_MODE = 'PA_SMOKE_SESSION_GOAL'
@@ -1012,3 +1019,80 @@ def exercise_send_failure(ui, endpoint, token, fixture, output, report, observe)
     report['send_failure'] = evidence
     ui.snapshot(output,'send-failure-http-401',1440,1000,preserve_scroll=True)
     base.require((fixture.attempts,fixture.count,fixture.rejected)==(1,1,0),'unexpected send diagnostic model request count')
+
+
+def exercise_default_slash_stop(ui: Browser, session_id: str, read_state: Callable[[], dict[str, Any]],
+                                count: Callable[[int, str], None]) -> None:
+    """Verify the idle stop command up to the next explicit immediate-stop click."""
+    def writes(start: int, end: int | None = None) -> list[dict[str, Any]]:
+        return ui.js('return window.smokeObservations.rpc.slice(arguments[0],arguments[1]??undefined)'
+                     '.filter(call=>arguments[2].includes(call.method));',
+                     start, end, ['session.submit', 'session.command', 'session.stop', 'session.resume'])
+
+    observed_from = ui.js('return window.smokeObservations.rpc.length;')
+    before = read_state()
+    inputs, runs = before['inputs'], before['runs']
+    base.require(before['metadata']['session_id'] == session_id and before['metadata']['lifecycle'] == 'active'
+                 and before['controls']['user_stopped'] is False
+                 and before['effective_controls']['user_stopped'] is False and before['active_run_id'] is None
+                 and inputs and all(item['consumed_by'] is not None for item in inputs),
+                 'slash stop needs the active idle session before it is stopped')
+    user_rows = "return document.querySelectorAll('.msg-user').length;"
+    user_count = ui.js(user_rows)
+    command = '  /stop\n'
+    ui.type('#composer-input', command)
+    clicked_at, _ = ui.click_with_rpc_cursor('#send-btn')
+    early = writes(observed_from, clicked_at)
+    base.require(not early, 'session control or submit request before the native slash stop click')
+    ui.check('slash stop leaves user stopped', "document.querySelector('#control-chips').textContent.includes('用户停止：是')")
+
+    label = 'slash stop independent of ordinary input'
+    ui.report['stage'] = label
+    base.wait_for('slash stop RPC reply', lambda: any(
+        'http' in call or call.get('transportError') for call in writes(clicked_at)))
+    after = read_state()
+    base.require(ui.js(user_rows) == user_count, 'slash stop added a user message')
+    calls = writes(clicked_at)
+    base.require(len(calls) == 1 and calls[0]['method'] == 'session.command',
+                 'native slash stop must issue exactly one command and no submit or other control')
+    call = calls[0]
+    reply = call.get('result') or {}
+    base.require(call.get('http') == 200 and not call.get('error') and not call.get('transportError')
+                 and call.get('params') == {'session_id': session_id, 'command': command}
+                 and reply.get('command') == '/stop' and reply.get('control_only') is True and reply.get('queued') is False,
+                 'native slash stop needs a successful, unqueued control receipt for the exact command and session')
+    stopped = reply.get('state') or {}
+    for state in (stopped, after):
+        metadata = state.get('metadata') or {}
+        base.require(metadata.get('session_id') == session_id and metadata.get('lifecycle') == 'active'
+                     and state.get('stop_mode') == 'boundary' and state.get('active_run_id', True) is None
+                     and (state.get('controls') or {}).get('user_stopped') is True
+                     and (state.get('effective_controls') or {}).get('user_stopped') is True
+                     and state.get('control_persistence_pending') is False,
+                     'slash stop receipt and independent readback must show the same idle boundary stop')
+    # The command reply is a bounded state window; only the independent reads
+    # include consumed inputs and can prove their full contents are unchanged.
+    window = stopped.get('window') or {}
+    base.require(stopped.get('inputs') == [] and window.get('pending_inputs') == 0 and window.get('omitted_inputs') == 0,
+                 'slash stop returned pending input')
+    base.require(after.get('inputs') == inputs and stopped.get('runs') == after.get('runs') == runs,
+                 'slash stop changed the existing input or run history')
+    ui.report['checks'].append(label)
+    count(3, 'slash stop no model request')
+    # End just before the next intended control write, including requests that
+    # appeared after the independent readback but before that trusted click.
+    next_click, _ = ui.click_with_rpc_cursor('#stop-immediate-btn')
+    ui.report['stage'] = 'slash stop request window before immediate stop'
+    base.require(writes(clicked_at, next_click) == calls,
+                 'extra session control or submit before the native immediate stop click')
+    ui.report['slash_stop'] = {
+        'session_id': session_id, 'rpc_id': call['id'], 'command': command, 'http': call['http'],
+        'writes_before_click': len(early), 'writes_from_click': len(calls),
+        'window_closed_at_native_immediate_stop': True,
+        'control_only': reply['control_only'], 'queued': reply['queued'],
+        'stop_mode': after['stop_mode'], 'user_stopped_before': before['controls']['user_stopped'],
+        'user_stopped_after': after['controls']['user_stopped'],
+        'effective_user_stopped': after['effective_controls']['user_stopped'], 'active_run_id': after['active_run_id'],
+        'receipt_pending_inputs': window['pending_inputs'],
+        'unchanged_input_count': len(inputs), 'unchanged_run_count': len(runs),
+    }

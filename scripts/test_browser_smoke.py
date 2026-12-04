@@ -470,7 +470,9 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         self.assertNotIn("time.sleep", manual)
 
     def test_message_wake_browser_contract_is_present_and_not_overclaimed(self) -> None:
-        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        start = self.source.index("# Direct member->leader message wake v1.")
+        end = self.source.index("    if 'team.member.task_invoke' in caps_now:", start)
+        wake = self.source[start:end]
         for needle in [
             "message_wake_capable = 'team.message.wake' in caps_now",
             "operation_id is not the message id",
@@ -489,19 +491,22 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "report['message_wake_stopped_fresh'] = fresh",
             "fresh wake queue is empty at 438px",
             "input.querySelector('.message-text')?.textContent===message.content",
-            "ui.click('#settings-close')",
-            "ui.panel('#session-team-panel')",
+            "ui.close_inspector()\n            reconcile_message_wake_session()",
+            "def open_team_panel():\n            ui.panel('#session-team-panel')",
+            "open_team_panel()\n            ui.navigate_panel('#settings-team-messages')",
+            "ui.click('#settings-team-refresh')",
+            "is read back by native Team refresh without a browser write",
             "transcript_queue_surfaces",
             "'ui_retry_scope': 'not applicable: the Team message panel is read-only'",
             "Absolute provider POST ordinals",
             "'autonomous_member_producer': False",
         ]:
-            self.assertIn(needle, source)
-        self.assertNotIn("member.autonomous", source + self.team_overview_source)
-        self.assertNotIn("#settings-team-messages img,script", source + self.team_overview_source)
-        self.assertNotIn("#transcript-list img,script", source + self.team_overview_source)
-        self.assertNotIn("#queue-list img,script", source + self.team_overview_source)
-        wake = source[source.index("# Direct member->leader message wake v1."):]
+            self.assertTrue(needle in wake, f"missing message wake contract: {needle}")
+        self.assertNotIn("member.autonomous", self.source + self.team_overview_source)
+        self.assertNotIn("#settings-team-messages img,script", self.source + self.team_overview_source)
+        self.assertNotIn("#transcript-list img,script", self.source + self.team_overview_source)
+        self.assertNotIn("#queue-list img,script", self.source + self.team_overview_source)
+        self.assertNotIn("ui.click('#settings-close')", wake)
         self.assertNotIn("#settings-team-message-send", wake)
         self.assertNotIn("ui.click('#resume-btn')", wake)
         self.assertNotIn("time.sleep", wake)

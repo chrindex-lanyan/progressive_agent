@@ -136,15 +136,28 @@ def interrupted(signum, _frame):
 class OwnedProcess:
     """Track only PIDs/groups launched here; never search processes by name."""
 
-    def __init__(self, argv, cwd, env):
+    def __init__(self, argv: list[str], cwd: str | Path, env: dict[str, str], *, owned: "list[OwnedProcess]") -> None:
         self.endpoint = None
         self.listening_port = None
+        self.reader: threading.Thread | None = None
         self.process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         start_new_session=True)
         self.pid = self.process.pid  # also the owned process group ID
-        self.reader = threading.Thread(target=self.read_output, daemon=True)
-        self.reader.start()
+        # The launcher's cleanup owns the child even if reader startup fails.
+        owned.append(self)
+        reader_enabled = True
+
+        def drain() -> None:
+            if reader_enabled:
+                self.read_output()
+
+        self.reader = threading.Thread(target=drain, daemon=True)
+        try:
+            self.reader.start()
+        except BaseException:
+            reader_enabled = False  # An interrupted start may have scheduled a late reader.
+            raise
 
     def read_output(self):
         # Drain without retaining or printing logs, credentials, or HTTP headers.
@@ -168,7 +181,7 @@ class OwnedProcess:
         require(observed is None, "owned process exited before readiness")
         return value
 
-    def stop(self):
+    def stop(self) -> None:
         if self.process.returncode is None:
             try:
                 os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -186,8 +199,9 @@ class OwnedProcess:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(self.pid, signal.SIGKILL)
                 self.process.wait(timeout=3)
-        self.reader.join(timeout=2)
-        require(not self.reader.is_alive(), "owned stderr reader failed to join")
+        if self.reader is not None and self.reader.is_alive():
+            self.reader.join(timeout=2)
+            require(not self.reader.is_alive(), "owned stderr reader failed to join")
         self.process.stdout.close()
 
 
@@ -1333,8 +1347,8 @@ def main():
             require(office_home and Path(office_home).is_absolute() and Path(office_home).is_dir(),
                     "Office preview requires an absolute configured converter directory")
             core_env["PA_OFFICE_PREVIEW_HOME"] = office_home
-        core_process = OwnedProcess([str(core), "--legacy-single-workspace", "--config", str(config)], temp, core_env)
-        processes.append(core_process)
+        core_process = OwnedProcess([str(core), "--legacy-single-workspace", "--config", str(config)],
+                                    temp, core_env, owned=processes)
         endpoint = wait_for("Core own loopback endpoint", lambda: core_process.ready(core_process.endpoint))
         if os.environ.get('PA_SMOKE_KB_CROSS_WORKSPACE') == '1':
             # Only this opt-in acceptance changes identity, with the original
@@ -1354,8 +1368,7 @@ def main():
                 config.write_text(text.replace('workspace_dir = "workspace"', 'workspace_dir = "consumer-workspace"'), encoding='utf-8')
                 current = OwnedProcess([str(core), '--legacy-single-workspace', '--config', str(config)], temp,
                                        {'PATH': PATH, 'TMPDIR': str(temp / 'temp'),
-                                        'PA_DEBUG_UI_TOKEN': token, 'PA_PROVIDER_API_KEY': key})
-                processes.append(current)
+                                        'PA_DEBUG_UI_TOKEN': token, 'PA_PROVIDER_API_KEY': key}, owned=processes)
                 return wait_for('new workspace Core endpoint', lambda: current.ready(current.endpoint))
             fixture.restart_cross_workspace_core = restart_cross_workspace_core
         require(stat.S_IMODE((workspace / ".state").stat().st_mode) == 0o700, "Storage directory mode not 0700")
@@ -1370,8 +1383,7 @@ def main():
                        "TMPDIR": str(temp / "temp"), "MOZ_CRASHREPORTER_DISABLE": "1"}
         report["stage"] = "Firefox readiness"
         browser = OwnedProcess([str(firefox), "--headless", "--no-remote", "--profile", str(profile),
-                                "--marionette"], temp, browser_env)
-        processes.append(browser)
+                                "--marionette"], temp, browser_env, owned=processes)
         wait_for("own Firefox Marionette listener", lambda: browser.ready(browser.listening_port == port))
         browser_session = MarionetteSession(Marionette(host="127.0.0.1", port=port, socket_timeout=10, startup_timeout=15))
         driver = browser_session.start(pid=browser.pid, profile=profile, timeout=15)

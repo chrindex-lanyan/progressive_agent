@@ -1,8 +1,66 @@
-"""Focused regression cases for the pre-Grant cross-workspace search gate."""
+"""Focused regressions for cross-workspace search and consumer cleanup."""
+from contextlib import ExitStack
 import hashlib
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import browser_smoke_webui_cross_workspace as cross
+
+
+class CrossWorkspaceConsumerCleanupTests(unittest.TestCase):
+    def test_consumer_remains_in_parent_cleanup_until_stopped(self):
+        for failed_during in ('startup', 'local stop', 'readiness only'):
+            with self.subTest(failed_during=failed_during), tempfile.TemporaryDirectory() as tmp:
+                self.check_consumer_cleanup(Path(tmp), failed_during)
+
+    def check_consumer_cleanup(self, root: Path, failed_during: str) -> None:
+        workspace = root / 'workspace'
+        (workspace / '.state').mkdir(parents=True)
+        (root / 'core.toml').write_text('workspace_dir = "workspace"\ndata_dir = "workspace/.state"\n', encoding='utf-8')
+        (root / 'core-backend.log').touch()
+        report = {'checks': []}
+        ui = Mock(report=report)
+        ui.text.return_value = 'source-workspace'
+        ui.js.return_value = 0
+        source, consumer = Mock(), Mock()
+        parent_owned = [source]
+        failure = cross.base.Failure('fixture startup or readiness failed')
+        if failed_during == 'local stop':
+            consumer.stop.side_effect = [cross.base.Failure('total deadline'), None]
+
+        def start_consumer(argv, cwd, env, *, owned):
+            self.assertIs(owned, parent_owned)
+            owned.append(consumer)
+            if failed_during == 'startup':
+                raise failure
+            return consumer
+
+        events = [{'type': 'user.message', 'seq': 1, 'payload': {'original_content': cross.SOURCE_INPUT}}]
+        with ExitStack() as stack:
+            for name, replacement in {
+                'Browser': Mock(return_value=ui), 'login': Mock(), 'create': Mock(return_value='source'),
+                'submit': Mock(), 'workspace_journal': Mock(return_value=('source-workspace', events)),
+                'click_workspace_search': Mock(return_value=0), 'search_observation': Mock(return_value={'rpc': []}),
+                'require_source_original': Mock(), 'OWNED_CORES': [(source, parent_owned)],
+            }.items():
+                stack.enter_context(patch.object(cross, name, replacement))
+            stack.enter_context(patch.object(cross.history, '_read_history_match', return_value=(0, 'event')))
+            stack.enter_context(patch.object(cross.base, 'OwnedProcess', side_effect=start_consumer))
+            stack.enter_context(patch.object(cross.base, 'wait_for', side_effect=failure))
+            with self.assertRaises(cross.base.Failure) as raised:
+                cross.exercise(Mock(), 'fixture-source', 'fake', workspace, root, 'not-run', root,
+                               Mock(api_key='fake'), root, report)
+        self.assertIs(raised.exception, failure)
+        if failed_during == 'readiness only':
+            self.assertEqual(parent_owned, [source])
+        else:
+            self.assertEqual(parent_owned, [source, consumer])
+        self.assertEqual(report.get('cleanup_errors', []),
+                         ['owned-process-cleanup'] if failed_during == 'local stop' else [])
+        self.assertEqual(cross.base.stop_owned_processes(parent_owned), [])
+        self.assertEqual(consumer.stop.call_count, 2 if failed_during == 'local stop' else 1)
 
 
 class CrossWorkspaceSearchTests(unittest.TestCase):

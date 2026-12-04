@@ -19,7 +19,7 @@ SOURCE_INPUT = "Preserve CROSS-WORKSPACE-SECRET and read doc.txt once."
 SOURCE_TEXT = "CROSS-WORKSPACE-SECRET 工具产物\n" * 3000
 SEARCH_QUERY = "Preserve CROSS-WORKSPACE-SECRET"
 EMPTY_SEARCH_STATUS = "本页找到 0 处 · 已扫描到本次搜索边界"
-OWNED_CORES = []
+OWNED_CORES: list[tuple[base.OwnedProcess, list[base.OwnedProcess]]] = []
 _SEARCH_SIDE_EFFECTS = ("grant.grant", "grant.revoke", "session.submit", "session.resume",
                         "session.command", "provider.test", "provider.models.discover")
 
@@ -232,7 +232,8 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
             json.dumps(ui.js("return window.smokeObservations;"), ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8")
         base.require(len(OWNED_CORES) == 1, "unexpected initial owned Core")
-        OWNED_CORES[0].stop()
+        source_core, owned = OWNED_CORES[0]
+        source_core.stop()
         (output / "core-backend.log").rename(output / "source-core-backend.log")
         consumer_path = Path(temp, "consumer-workspace")
         consumer_path.mkdir(mode=0o700)
@@ -247,7 +248,7 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
         config.write_text(consumer_config, encoding="utf-8")
         next_core = base.OwnedProcess([str(core), "--legacy-single-workspace", "--config", str(config)], temp,
                                      {"PATH": base.PATH, "PA_DEBUG_UI_TOKEN": token,
-                                      "PA_PROVIDER_API_KEY": fixture.api_key})
+                                      "PA_PROVIDER_API_KEY": fixture.api_key}, owned=owned)
         consumer_endpoint = base.wait_for("consumer Core endpoint", lambda: next_core.ready(next_core.endpoint))
         base.require(consumer_endpoint != endpoint, "consumer did not start at a distinct endpoint")
         login(ui, consumer_endpoint, token)
@@ -372,7 +373,11 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
                 json.dumps(ui.js("return window.smokeObservations;"), ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8")
         if next_core is not None:
-            next_core.stop()
+            cleanup_errors = base.stop_owned_processes([next_core])
+            if cleanup_errors:
+                report.setdefault('cleanup_errors', []).extend(cleanup_errors)
+            else:
+                owned.remove(next_core)
 
 
 def main():
@@ -381,10 +386,10 @@ def main():
     original_process = base.OwnedProcess
 
     class TrackedProcess(original_process):
-        def __init__(self, argv, cwd, env):
-            super().__init__(argv, cwd, env)
+        def __init__(self, argv: list[str], cwd: str | Path, env: dict[str, str], *, owned: list[base.OwnedProcess]) -> None:
+            super().__init__(argv, cwd, env, owned=owned)
             if "--config" in argv:
-                OWNED_CORES.append(self)
+                OWNED_CORES.append((self, owned))
 
     base.OwnedProcess = TrackedProcess
     base.Fixture = Fixture

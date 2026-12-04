@@ -982,16 +982,15 @@ def main():
             def launch_core(state):
                 instance = base.OwnedProcess([str(core), '--config', str(config), '--workspace-state', str(state),
                                               '--workspace-allow-root', str(projects), '--workspace-allow-root', str(extra_root),
-                                              '--headless'], root, core_env)
-                processes.append(instance)
+                                              '--headless'], root, core_env, owned=processes)
                 endpoint = state / 'workspaces.sock'
                 base.wait_for('owned headless Core socket', lambda: check_native_endpoint(instance, endpoint))
                 base.require(instance.endpoint is None, 'headless Core must not start a WebUI listener')
                 return instance, endpoint
 
             def launch_gui(core_socket):
-                instance = base.OwnedProcess([str(webui), '--workbench-connect', str(core_socket), '--port', '0'], root, gui_env)
-                processes.append(instance)
+                instance = base.OwnedProcess([str(webui), '--workbench-connect', str(core_socket), '--port', '0'],
+                                             root, gui_env, owned=processes)
                 endpoint = base.wait_for('owned workbench listener', lambda: instance.ready(instance.endpoint))
                 return instance, endpoint, Api(endpoint, token)
 
@@ -1008,12 +1007,11 @@ def main():
 
             def start_default(headless):
                 if headless:
-                    instance = base.OwnedProcess([str(core), '--headless'], launcher, const_env)
+                    instance = base.OwnedProcess([str(core), '--headless'], launcher, const_env, owned=processes)
                 else:
                     ingress = json.dumps({'port': 0, 'bind': '127.0.0.1', 'token_env': 'PA_DEBUG_UI_TOKEN'})
                     instance = OwnedManagedCore([str(core)], launcher,
-                                                {**gui_env, 'PA_INGRESS_CONFIG_JSON': ingress})
-                processes.append(instance)
+                                                {**gui_env, 'PA_INGRESS_CONFIG_JSON': ingress}, owned=processes)
                 base.wait_for('default Core socket', lambda: check_native_endpoint(instance, default_socket))
                 return instance
 
@@ -1080,8 +1078,7 @@ def main():
                 port = reserved.getsockname()[1]
             base.write_profile(profile, downloads, port)
             browser = base.OwnedProcess([str(firefox), '--headless', '--no-remote', '--profile', str(profile),
-                                         '--marionette'], root, {**const_env, 'MOZ_HEADLESS': '1'})
-            processes.append(browser)
+                                         '--marionette'], root, {**const_env, 'MOZ_HEADLESS': '1'}, owned=processes)
             base.wait_for('owned Firefox listener', lambda: browser.ready(browser.listening_port == port))
             browser_session = base.MarionetteSession(Marionette(host='127.0.0.1', port=port, socket_timeout=12, startup_timeout=15))
             driver = browser_session.start(pid=browser.pid, profile=profile)
@@ -1103,9 +1100,9 @@ def main():
             local_project, local_sibling, local_config, local_socket = put_local_overlay_fixture(local_parent, webui, model)
             # Deliberately omit PA_PROVIDER_API_KEY and other provider inputs.
             # The default data directory is the fixture's only Provider source.
-            local_core = OwnedManagedCore([str(core), '--config', 'config/local.toml'], local_project, gui_env)
+            local_core = OwnedManagedCore([str(core), '--config', 'config/local.toml'],
+                                          local_project, gui_env, owned=processes)
             base.require(local_config.is_file(), 'the local layout must have a project-relative TOML')
-            processes.append(local_core)
             base.wait_for('local-layout Core socket', lambda: check_native_endpoint(local_core, local_socket))
             local_endpoint = base.wait_for('local-layout Core-managed Firefox endpoint', lambda: local_core.ready(local_core.endpoint))
             local_api = Api(local_endpoint, token)
@@ -1140,8 +1137,8 @@ def main():
                           f'allowed_roots = {json.dumps([str(projects), str(extra_root)])}\n'
                           f'[ingress]\ncommand = {json.dumps(str(webui))}\n{transport}'
                           '[ingress.config]\nport = 0\nbind = "127.0.0.1"\ntoken_env = "PA_DEBUG_UI_TOKEN"\n')
-            managed = OwnedManagedCore([str(core), '--config', str(config)], root, {**core_env, **gui_env})
-            processes.append(managed)
+            managed = OwnedManagedCore([str(core), '--config', str(config)], root,
+                                       {**core_env, **gui_env}, owned=processes)
             base.wait_for('configured Core socket', lambda: check_native_endpoint(managed, native_socket))
             endpoint = base.wait_for('configured Core-managed WebUI listener', lambda: managed.ready(managed.endpoint))
             with NativeApi(native_socket, managed.pid) as native_api:

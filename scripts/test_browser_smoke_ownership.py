@@ -2,6 +2,7 @@
 
 import ast
 import inspect
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -58,7 +59,81 @@ class MarionetteSessionTests(unittest.TestCase):
         self.client.delete_session.assert_called_once_with(send_request=False)
 
 
+class OwnedProcessStartupTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.owned = []
+        self.spawned = []
+        popen = base.subprocess.Popen
+
+        def spawn(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            self.spawned.append(child)
+            self.addCleanup(self.reap_test_child, child)
+            return child
+
+        self.enterContext(patch.object(base.subprocess, 'Popen', side_effect=spawn))
+
+    @staticmethod
+    def reap_test_child(child):
+        # Fallback if an assertion fails, only for a child spawned by this test.
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=3)
+        child.stdout.close()
+
+    def launch(self, program):
+        return base.OwnedProcess([sys.executable, '-I', '-c', program], self.directory, {}, owned=self.owned)
+
+    def test_reader_setup_failure_leaves_exact_child_owned_and_reapable(self):
+        for step in ('constructor', 'start'):
+            with self.subTest(step=step):
+                self.owned.clear()
+                failure = RuntimeError('fixture reader unavailable')
+                if step == 'constructor':
+                    reject = patch.object(base.threading, 'Thread', side_effect=failure)
+                else:
+                    reject = patch.object(base.threading.Thread, 'start', side_effect=failure)
+                with reject, self.assertRaises(RuntimeError) as raised:
+                    self.launch('import signal; signal.pause()')
+                self.assertIs(raised.exception, failure)
+                self.assertEqual(len(self.owned), 1)
+                child = self.spawned[-1]
+                self.assertIs(self.owned[0].process, child)
+                self.assertEqual(base.os.getpgid(child.pid), child.pid)
+                self.assertEqual(stop_owned_processes(self.owned), [])
+                self.assertIsNotNone(child.returncode)
+                self.assertTrue(child.stdout.closed)
+                with self.assertRaises(ChildProcessError):
+                    base.os.waitid(base.os.P_PID, child.pid, base.os.WEXITED | base.os.WNOHANG | base.os.WNOWAIT)
+
+    def test_successful_reader_still_drains_both_readiness_markers(self):
+        child = self.launch('print("endpoint=http://127.0.0.1:12345"); print("Marionette Listening on port 23456")')
+        self.assertEqual(self.owned, [child])
+        child.reader.join(timeout=2)
+        self.assertEqual(child.endpoint, 'http://127.0.0.1:12345')
+        self.assertEqual(child.listening_port, 23456)
+        self.assertEqual(stop_owned_processes(self.owned), [])
+        self.assertTrue(child.process.stdout.closed)
+
+
 class OwnedProcessCleanupTests(unittest.TestCase):
+    def test_reader_scheduled_after_interrupted_start_does_not_read_closed_pipe(self):
+        child, worker = Mock(pid=42, returncode=0), Mock()
+        worker.start.side_effect = Failure('interrupted by signal')
+        worker.is_alive.return_value = False
+        owned = []
+        with (patch.object(base.subprocess, 'Popen', return_value=child),
+              patch.object(base.threading, 'Thread', return_value=worker) as constructor,
+              patch.object(base.OwnedProcess, 'read_output') as read_output):
+            with self.assertRaisesRegex(Failure, 'interrupted by signal'):
+                base.OwnedProcess(['not launched'], Path(), {}, owned=owned)
+            self.assertEqual(len(owned), 1)
+            self.assertEqual(stop_owned_processes(owned), [])
+            child.stdout.close.assert_called_once_with()
+            worker.join.assert_not_called()
+            constructor.call_args.kwargs['target']()
+            read_output.assert_not_called()
     def test_stop_runs_in_reverse_even_after_multiple_errors(self):
         processes = Mock()
         processes.firefox.stop.side_effect = OSError('fixture browser close failure')

@@ -614,7 +614,7 @@ def main():
 
     # Only log handling is extended; ownership/readiness/deadlines/stop remain base.
     class LoggedProcess(base.OwnedProcess):
-        def __init__(self, argv, cwd, env):
+        def __init__(self, argv: list[str], cwd: str | Path, env: dict[str, str], *, owned: list[base.OwnedProcess]) -> None:
             self.log_path = output / ('core-backend.log' if '--config' in argv else 'firefox.log')
             self.secrets = [env[k] for k in ('PA_DEBUG_UI_TOKEN', 'PA_PROVIDER_API_KEY') if k in env]
             if skills_fixture_enabled() and '--config' in argv:
@@ -627,7 +627,7 @@ def main():
                                        'PA_SMOKE_PROGRESS', 'PA_SMOKE_SESSION_GRANTS', 'PA_SMOKE_GRANTS'}):
                 # Viewport calibration uses only this smoke's isolated Firefox.
                 argv = [*argv, '--remote-allow-system-access']
-            super().__init__(argv, cwd, env)
+            super().__init__(argv, cwd, env, owned=owned)
 
         def read_output(self):
             original = self.process.stdout

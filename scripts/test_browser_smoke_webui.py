@@ -138,11 +138,13 @@ assert workbench.Api is Api and workbench.Browser is Browser and workbench.obser
                 spawn = Mock()
 
                 class FakeOwnedProcess:
-                    def __init__(self, *args):
-                        spawn(*args)
+                    def __init__(self, *args, **kwargs):
+                        spawn(*args, **kwargs)
+
+                owned = []
 
                 def fake_launch():
-                    webui.base.OwnedProcess(['firefox', '--marionette'], directory, {})
+                    webui.base.OwnedProcess(['firefox', '--marionette'], directory, {}, owned=owned)
                     self.assertEqual(webui.base.write_config(directory, 'core', 1), config)
                     return 0
 
@@ -152,7 +154,8 @@ assert workbench.Api is Api and workbench.Browser is Browser and workbench.obser
                       patch.object(webui.base, 'write_config', return_value=config), patch.object(webui.base, 'exercise'),
                       patch.object(webui.base, 'main', side_effect=fake_launch)):
                     self.assertEqual(webui.main(), 0)
-                spawn.assert_called_once_with(['firefox', '--marionette', '--remote-allow-system-access'], directory, {})
+                spawn.assert_called_once_with(['firefox', '--marionette', '--remote-allow-system-access'],
+                                              directory, {}, owned=owned)
                 self.assertEqual(tomllib.loads(config.read_text(encoding='utf-8')), {
                     'runtime': {'cumulative': {'max_requests': 1000000}},
                 })

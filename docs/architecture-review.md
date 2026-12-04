@@ -1254,11 +1254,19 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-approval-recovery"></a>
 
-**第二会话：人工审批与未知结果恢复**。[默认旅程](../scripts/browser_smoke_webui.py#L2735-L2738)使用第二会话自己的审批记录；[人工允许](../scripts/browser_smoke_approval_recovery.py#L154-L182)只授权这次夹具命令。超时后保留原始未知结果。[取消确认不留记录；接受确认也不代表命令成功](../scripts/browser_smoke_approval_recovery.py#L87-L125)：此时模型请求仍是四次，只有显式恢复后才发出第五次。恢复后原命令标记的内容和修改时间均未变。[审批历史的披露边界](#browser-smoke-approval-history-facts)不变。
+**第二会话：人工审批与未知结果恢复**。[默认旅程](../scripts/browser_smoke_webui.py#L1215-L1218)使用第二会话自己的审批记录；[人工允许](../scripts/browser_smoke_approval_recovery.py#L231-L259)只授权这次夹具命令。超时后保留原始未知结果。[取消确认不留记录；接受确认也不代表命令成功](#browser-smoke-native-unknown-acknowledgement)：此时模型请求仍是四次，只有显式恢复后才发出第五次。恢复后原命令标记的内容和修改时间均未变。[审批历史的披露边界](#browser-smoke-approval-history-facts)不变。
 
 过去默认和深测都会为倒计时读两次页面、固定等待 2.2 秒，但只有深测检查读数。现在[只在深测采样](../scripts/browser_smoke_approval_recovery.py#L10-L26)，默认不读也不等；[两条分支的单测](../scripts/test_browser_smoke_approval_recovery.py)验证了这一差别，不代表全套深测已运行。除采样以外，拆分前后按调用次序展开的 68 条语句相同（归一会话作用域与报告对象后）。复用相同二进制和上轮基线，隔离默认 Firefox 的 530 项检查同序通过，99 张截图同名同序同尺寸，未比像素；没有改产品授权或恢复行为。
 
 **倒计时必须属于同一条待审批。** 在仅回环的 Firefox 中使用产品审批视图和合成记录：将待审批 A 换成 B、保持截止时间不变，旧检查仍把“剩余 30 秒 → 28 秒”算作通过。现在两次采样都须在预期会话的待审批区找到唯一一条记录；[判定](../scripts/browser_smoke_approval_recovery.py#L29-L38)要求审批标识、截止时间相同且秒数下降，成功回执仍只有两次读数。同一条审批自然走时通过；换审批、改截止时间、换会话、移入历史和出现两条候选均未登记成功。未发送审批决定或模型请求，未重跑整轮深测。
+
+<a id="browser-smoke-native-unknown-acknowledgement"></a>
+
+**未知工具结果：原生取消不改变状态，接受只保留「未知」。** [确认检查](../scripts/browser_smoke_approval_recovery.py#L87-L180)复用 Firefox 原生确认助手，不再用定时脚本点击。两次均核对同一工具及主结果序号的完整警告；取消窗口只读回同一条待核验项，不发核验写入或停止请求。独立鉴权读回也确认核验列表、输入、活动运行、持久与生效控制均不变。
+
+接受后直到独立读回结束，恰有一笔新 `tool.verification.acknowledge` HTTP 200：会话、调用、主结果和操作 ID 一致，持久记录是 `acknowledged_unknown`，唯一新核验输入尚未消费，会话仍停止。缺失现代回执字段不得由旧字段补齐；[合成用例](../scripts/test_browser_smoke_approval_recovery.py#L58-L206)保留对完整旧形状的检查，不代表旧 Core 已实跑。原断言离线可将其他核验方法、HTTP 失败或错操作误计为通过。
+
+最终同构件隔离 Firefox 退出 0，与保留基线的 537 项检查、99 张 PNG 同名同序同尺寸（未比像素）。取消零写、接受一笔；模型累计仍为四次，显式恢复才发出第五次，原未知结论和命令标记未变。整程 16 次回环模型尝试、2 次探测，无页面或清理错误。只验收默认确认，不改产品、权限或恢复运行语义，不外推到深测。
 
 <a id="browser-smoke-message-wake-sender"></a>
 

@@ -84,34 +84,111 @@ def _inspect_approval_history(ui, session_id, decision_mark, reason):
     ui.report['approval_history'] = {'session_id': session_id, 'approval_id': approved_id, 'explicit_inspections': 1}
 
 
+def _confirm_unknown(ui, api, scope):
+    """Prove that the native decision records exactly one still-unknown outcome."""
+    def observed(start, end=None):
+        return ui.js("return window.smokeObservations.rpc.slice(arguments[0],arguments[1]??undefined)"
+                     ".filter(c=>c.method.startsWith('tool.verification.')||"
+                     "['session.stop','session.resume','session.submit','session.command'].includes(c.method));", start, end)
+
+    start = ui.js('return window.smokeObservations.rpc.length;')
+    method = 'tool.verification.list'
+    pending = api.rpc(method, scope)
+    session = scope['session_id']
+    base.require(pending['session_id'] == session and pending['unresolved_total'] == len(pending['unresolved']) == 1
+                 and pending['verifications_total'] == 0 and pending['verifications'] == [],
+                 'expected one unreviewed result in this session')
+    before = api.rpc('session.state', scope)
+    base.require(before['session']['id'] == session and before['active_run_id'] is None
+                 and before['effective_controls']['needs_review'] is True, 'expected the idle session to need review')
+    call = pending['unresolved'][0]
+    base.require(call['tool'] == 'command.execute' and call['status'] == call['effect'] == 'unknown'
+                 and 'unknown-started' in call['arguments_preview'], 'unexpected unresolved fixture call')
+    warning = (f"共有 1 个待处理结果。将 {call['tool']} #{call['primary_seq']} 仍记为未知（既不认定成功，也不认定未执行）？\n\n"
+               '请先核对受影响的文件或外部系统，不要直接重复该操作。记录不会启动模型或重跑命令。')
+
+    def pending_read(row):
+        return (row['method'] == method and row.get('http') == 200 and not (row.get('error') or row.get('transportError'))
+                and row.get('params') == scope and row.get('result') == pending)
+
+    ui.close_inspector()
+    selector = '#tool-outcome-acknowledge-btn'
+    cancelled_at = ui.click_with_native_confirmation(selector, accept=False, expected_text=warning)
+    ui.check('dismissal records nothing', "document.querySelector('#send-btn').disabled")
+    base.require(api.rpc(method, scope) == pending, 'cancelled acknowledgement changed the stored result')
+    dismissed = api.rpc('session.state', scope)
+    base.require(dismissed['session']['id'] == session
+                 and all(dismissed[k] == before[k] for k in ('active_run_id', 'controls', 'effective_controls', 'inputs')),
+                 'cancelled acknowledgement changed the stored input or controls')
+    cancelled = observed(cancelled_at)
+    base.require(not observed(start, cancelled_at) and len(cancelled) == 1 and pending_read(cancelled[0]),
+                 'cancelled acknowledgement must only read the same pending result')
+
+    accepted_at = ui.click_with_native_confirmation(selector, accept=True, expected_text=warning)
+    base.require(observed(cancelled_at, accepted_at) == cancelled, 'late request before acknowledgement confirmation')
+    ui.check('review cleared but remains stopped', "document.querySelector('#control-chips').textContent.includes('未知结果待处理：否')&&document.querySelector('#control-chips').textContent.includes('用户停止：是')&&!document.querySelector('#resume-btn').disabled")
+    base.wait_for('native acknowledgement response', lambda: any(
+        row.get('http') is not None or row.get('transportError') for row in observed(accepted_at)[1:]))
+    reviewed = api.rpc(method, scope)
+    state = api.rpc('session.state', scope)
+    accepted = observed(accepted_at)
+    ui.report['stage'] = 'match the native acknowledgement to its stored verification'
+    base.require(len(accepted) == 2 and pending_read(accepted[0])
+                 and accepted[1]['method'] == 'tool.verification.acknowledge',
+                 'acceptance must read pending and send exactly one acknowledgement')
+    reply = accepted[1]
+    params, result = reply.get('params') or {}, reply.get('result') or {}
+    record = result.get('verification') or {}
+    keys = {key: call[key] for key in ('call_id', 'primary_event_id')}
+    operation = params.get('operation_id')
+    # Preserve both supported shapes without filling missing modern fields from the legacy envelope.
+    modern = any(k in result for k in ('session_id', 'operation_id', 'controls'))
+    if modern:
+        fresh = (result.get('session_id') == session and result.get('operation_id') == operation
+                 and result.get('already_recorded') is False)
+        receipt_controls = result.get('controls') or {}
+    else:
+        receipt_state = result.get('state') or {}
+        fresh = (receipt_state.get('session', {}).get('id') == session and result.get('requires_resume') is True
+                 and 'already_recorded' not in result)
+        receipt_controls = receipt_state.get('controls') or {}
+    base.require(reply.get('http') == 200 and not (reply.get('error') or reply.get('transportError'))
+                 and isinstance(operation, str) and operation and params == {**scope, **keys, 'operation_id': operation}
+                 and fresh and record.get('session_id') == session
+                 and all(record.get(k) == v for k, v in keys.items()) and record.get('operation_id') == operation
+                 and record.get('resolution') == 'acknowledged_unknown' and record.get('input_id') and record.get('event_id'),
+                 'acknowledgement receipt does not match the pending result and operation')
+    identity = {k: record[k] for k in (*keys, 'operation_id', 'resolution', 'input_id', 'event_id')}
+    stored = reviewed['verifications']
+    base.require(reviewed['session_id'] == session and reviewed['unresolved_total'] == 0 and reviewed['unresolved'] == []
+                 and reviewed['verifications_total'] == len(stored) == 1
+                 and all(stored[0].get(k) == v for k, v in identity.items()),
+                 'stored verification does not match the native acknowledgement receipt')
+    inputs = [item for item in state['inputs'] if item.get('origin') == 'operator_verification']
+    base.require(state['session']['id'] == session and state['active_run_id'] is None
+                 and all(row.get('user_stopped') is True and row.get('needs_review') is False
+                         for row in (receipt_controls, state['controls'], state['effective_controls']))
+                 and type(receipt_controls.get('budget_exhausted')) is bool
+                 and receipt_controls['budget_exhausted'] is state['controls']['budget_exhausted']
+                 and len(inputs) == 1 and inputs[0]['id'] == record['input_id'] and inputs[0]['session_id'] == session
+                 and inputs[0]['operation_id'] == operation and inputs[0]['consumed_by'] is None,
+                 'acknowledgement must only queue the matching verification and leave the session stopped')
+    ui.report['unknown_acknowledgement'] = {
+        'session_id': session, **identity, 'http': reply['http'], 'rpc_id': reply['id'],
+        'cancelled_writes': 0, 'accepted_writes': 1, 'cancelled_state_unchanged': True,
+        'receipt_shape': 'modern' if modern else 'legacy', 'active_run_id': state['active_run_id'], 'user_stopped': True,
+    }
+
+
 def _acknowledge_and_resume(ui, api, scope, fixture, count, unknown):
     no_review_rpc = "!window.smokeObservations.rpc.some(x=>x.method?.startsWith('tool.verification.'))"
     review_writes = "window.smokeObservations.rpc.filter(x=>x.method==='tool.verification.acknowledge'||x.method==='tool.verification.submit')"
-    acknowledge = '#tool-outcome-acknowledge-btn'
     ui.check('unknown outcome blocks send and resume pending explicit action',
              "!document.querySelector('#tool-outcome-notice').hidden"
              "&&document.querySelector('#send-btn').disabled&&document.querySelector('#resume-btn').disabled"
              "&&!document.querySelector('#verification-section,.verification-submit')&&" + no_review_rpc)
     count(4, 'unknown does not auto resume')
-    pending = api.rpc('tool.verification.list', scope)
-    call, = pending['unresolved']
-    base.require(pending['unresolved_total'] == 1 and pending['verifications_total'] == 0
-                 and call['tool'] == 'command.execute' and call['status'] == 'unknown'
-                 and 'unknown-started' in call['arguments_preview'], 'unexpected unresolved fixture call')
-    ui.close_inspector()
-    ui.schedule_click(acknowledge)
-    dismissed = ui.take_alert(accept=False)
-    base.require('command.execute #' + call['primary_seq'] in dismissed and '不认定成功' in dismissed,
-                 'acknowledgement prompt did not identify the unknown result')
-    ui.check('dismissal records nothing', review_writes + ".length===0&&document.querySelector('#send-btn').disabled")
-    ui.schedule_click(acknowledge)
-    ui.take_alert(accept=True)
-    ui.check('review cleared but remains stopped', "document.querySelector('#control-chips').textContent.includes('未知结果待处理：否')&&document.querySelector('#control-chips').textContent.includes('用户停止：是')&&!document.querySelector('#resume-btn').disabled")
-    reviewed = api.rpc('tool.verification.list', scope)
-    record, = reviewed['verifications']
-    base.require(reviewed['unresolved_total'] == 0 and record['call_id'] == call['call_id']
-                 and record['primary_event_id'] == call['primary_event_id']
-                 and record['resolution'] == 'acknowledged_unknown', 'Core did not preserve the unknown result')
+    _confirm_unknown(ui, api, scope)
     count(4, 'acknowledgement alone no model request')
     time.sleep(0.4)
     count(4, 'still idle before explicit resume')

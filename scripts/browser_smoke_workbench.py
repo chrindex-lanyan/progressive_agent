@@ -30,6 +30,7 @@ from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_ope
 from uuid import UUID, uuid4
 
 import browser_smoke as base
+from browser_smoke_session_controls import reload_session_document
 from browser_smoke_session_model import model_binding_matches
 from browser_smoke_webui import Browser, observe
 
@@ -37,6 +38,12 @@ from browser_smoke_webui import Browser, observe
 class Model(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
+
+    def parse_request(self):
+        parsed = super().parse_request()
+        if parsed:
+            self.server.requests.append(self.command)
+        return parsed
 
     def do_POST(self):
         if self.path != '/chat/completions' or self.headers.get('Authorization') != 'Bearer ' + self.server.key:
@@ -433,6 +440,70 @@ def assert_sessions_in_branch(ui, wid, ids):
         panel) == ','.join(sorted(ids)))
 
 
+def workspace_reload_checkpoint(api, scope):
+    wid, sid = scope
+    params = {'session_id': sid}
+    state = api.rpc('session.state', params, wid)
+    session = state['session']
+    base.require((session['workspace_id'], session['id']) == scope and state['active_run_id'] is None
+                 and len(state['inputs']) == len(state['runs']) == 1 and state['runs'][0]['status'] == 'completed',
+                 'workbench reload must read the original workspace and its one completed turn')
+    page = api.rpc('session.transcript', {**params, 'after_seq': '0', 'limit': 128}, wid)
+    base.require(page['session_id'] == sid and page['has_more'] is False and page['late_messages'] == []
+                 and page['late_messages_truncated'] is False and bool(page['messages']),
+                 'workbench reload needs the complete original session transcript')
+    return {key: state[key] for key in ('session', 'inputs', 'runs')} | {'messages': page['messages']}
+
+
+def workspace_reload_view(ui, scope, url, checkpoint):
+    # The selected fixture is one plain user/assistant turn. Use the scoped
+    # API receipt, not a screenshot or a transcript captured only from the DOM.
+    messages = checkpoint['messages']
+    base.require([m['message']['role'] for m in messages] == ['user', 'assistant'],
+                 'expected the original two text messages for the selected workspace')
+    base.require(not any(m.get(key) for m in messages for key in ('display_truncated', 'body_truncated', 'truncated')),
+                 'workbench reload cannot compare truncated text')
+    expected = [[m['message']['role'], m['event_id'], str(m['seq']), m['created_at'],
+                 m.get('display_content', m['message']['content'])] for m in messages]
+    return base.wait_for('original workbench scope and exact durable messages rendered', lambda: ui.js("""
+      const [[wid,sid],url,title,expected]=arguments;
+      const selected=[...document.querySelectorAll('#workbench-list button[data-session-id][aria-current=page]')];
+      if(location.href!==url||document.querySelector('#workbench-current')?.dataset.workspaceId!==wid
+        || selected.length!==1||selected[0].dataset.sessionId!==sid
+        || selected[0].closest('li[data-workspace-id]')?.dataset.workspaceId!==wid
+        || document.querySelector('#composer-input').disabled||document.querySelector('#chat-title').textContent!==title)
+        return null;
+      const rows=[...document.querySelector('#transcript-list').children];
+      if(rows.length!==expected.length)return null;
+      const stamps=rows.map((row,i)=>{
+        if(!row.matches('article.msg-row.msg-'+expected[i][0]))return null;
+        const time=row.querySelector('.msg-head time[datetime]'),label=time?.parentElement.textContent;
+        const sequence=label?.match(/^序号 ([1-9][0-9]*) · /)?.[1];
+        const body=row.querySelector('.message-text,.markdown');
+        const actual=[row.dataset.eventId,sequence,time?.dateTime,body?.textContent];
+        return row.getClientRects().length&&label?.includes(' UTC')&&actual.every((value,j)=>value===expected[i][j+1])
+          ? label : null;
+      });
+      return stamps.every(Boolean)?stamps:null;
+    """, scope, url, checkpoint['session']['title'], expected))
+
+
+def reload_workbench_session(ui, api, model, scope, peer):
+    base.require(route(ui) == scope, 'workbench reload must start on the selected workspace/session URL')
+    url = ui.js('return location.href;')
+    attempts = len(model.requests)
+    opened, other = (workspace_reload_checkpoint(api, item) for item in (scope, peer))
+    stamps = workspace_reload_view(ui, scope, url, opened)
+    reload_session_document(ui)
+    base.require(workspace_reload_view(ui, scope, url, opened) == stamps,
+                 'workbench reload changed the original timestamp or sequence labels')
+    base.require([workspace_reload_checkpoint(api, item) for item in (scope, peer)] == [opened, other],
+                 'workbench reload changed a workspace transcript, session or turn')
+    base.require(len(model.requests) == attempts, 'workbench reload attempted a model request or probe')
+    print(f'PASS: real workbench reload restores {len(stamps)} messages with the peer workspace unchanged', flush=True)
+    return opened['messages'], stamps, other
+
+
 def exercise_local_overlay(driver, api, endpoint, token, parent, project, sibling):
     ui = Browser(driver, {'checks': []})
     driver.navigate(endpoint + '/')
@@ -611,7 +682,6 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
     wa = api.rpc('workspace.get', workspace=aid)['workspace']
     a_session = new_session(ui, api, aid, expect_timestamped_title=True)
     assert_sessions_in_branch(ui, aid, [a_session])
-    a_hash = ui.js('return location.hash')
     base.require(route(ui) == (aid, a_session), 'deep link must carry both IDs')
     browse_project(ui, projects, b)
     temporary = projects.parent / 'elsewhere' / 'project-temporary'
@@ -735,17 +805,7 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
     driver.switch_to_window(first)
     observe_scope(ui, aid, a_session)
 
-    driver.navigate(endpoint + '/' + a_hash)
-    observe_scope(ui, aid, a_session)
-    condition(ui, 'A history still visible after reload',
-              "document.querySelector('#transcript-list').textContent.includes('A_FINISHED')")
-    def transcript_stamps():
-        return ui.js("return Array.from(document.querySelectorAll('#transcript-list .msg-head time[datetime]'), "
-                     "node => [node.dateTime, node.parentElement.textContent]);")
-
-    stamps = transcript_stamps()
-    base.require(len(stamps) >= 2 and all(date and '序号 ' in label and ' UTC' in label for date, label in stamps),
-                 'durable conversation messages must expose both the timestamp and the stable sequence')
+    peer_reload = reload_workbench_session(ui, api, model, (aid, a_session), (bid, b_session))
     if ui.js("return document.querySelector('#inspector-toggle').getAttribute('aria-expanded') !== 'true'"):
         ui.click('#inspector-toggle')
     manage = '[data-panel-target=management-panel]'
@@ -765,12 +825,9 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
     condition(ui, 'edited title is visible on both chat and workspace session row',
               "document.querySelector('#chat-title').textContent === '人工核对标题' && "
               f"document.querySelector({json.dumps(row)})?.textContent.includes('人工核对标题')")
-    driver.navigate(endpoint + a_hash)
-    observe_scope(ui, aid, a_session)
-    condition(ui, 'operator title and history survive reload',
-              "document.querySelector('#chat-title').textContent === '人工核对标题' && "
-              "document.querySelector('#transcript-list').textContent.includes('A_FINISHED')")
-    base.require(transcript_stamps() == stamps, 'timestamps and sequence labels must be identical after reload')
+    renamed_reload = reload_workbench_session(ui, api, model, (aid, a_session), (bid, b_session))
+    base.require(renamed_reload == peer_reload,
+                 'renaming the selected session changed its transcript, stamps or peer workspace')
     base.require(ui.js("return !document.querySelector('#settings-workspace-dir, #workspace-dir-input, #workspace-settings-form') && "
                        "!Array.from(document.querySelectorAll('button')).some(b=>b.textContent.includes('下次启动目录'));"),
                  'legacy settings and top bar must not allow directory selection')
@@ -941,7 +998,7 @@ def main():
         model = ThreadingHTTPServer(('127.0.0.1', 0), Model)
         model.key = 'fixture-' + secrets.token_hex(12)
         model.started, model.release = threading.Event(), threading.Event()
-        model.rejections = []
+        model.rejections, model.requests = [], []
         thread = threading.Thread(target=model.serve_forever, daemon=True)
         thread.start()
         token = 'workbench-' + secrets.token_hex(15)

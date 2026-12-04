@@ -29,6 +29,7 @@ import browser_smoke_kb_workspace as kb_workspace  # noqa: E402
 import browser_smoke_session_controls as session_controls  # noqa: E402
 import browser_smoke_session_grants as session_grants  # noqa: E402
 import browser_smoke_session_history as session_history  # noqa: E402
+import browser_smoke_session_lifecycle as session_lifecycle  # noqa: E402
 import browser_smoke_session_model as session_model  # noqa: E402
 import browser_smoke_settings_layout as settings_layout  # noqa: E402
 import browser_smoke_skill_selection as skill_selection  # noqa: E402
@@ -1058,7 +1059,7 @@ class BrowserDeleteConfirmationTests(unittest.TestCase):
     def test_cancel_is_read_only_then_confirm_is_one_new_scoped_delete(self) -> None:
         ui, read = self.exercise_fixture()
         with patch.object(webui.base, 'wait_for', side_effect=lambda _label, predicate: self.assertTrue(predicate())):
-            webui.exercise_delete_confirmation(ui, 'current', read)
+            session_lifecycle.exercise_delete_confirmation(ui, 'current', read)
         self.assertEqual(ui.click.call_args_list, [call('#delete-btn'), call('#delete-cancel-btn'),
                                                    call('#delete-btn'), call('#delete-confirm-btn')])
         self.assertEqual(ui.click_with_rpc_cursor.call_args_list, [call('#delete-btn'), call('#delete-confirm-btn')])
@@ -1069,7 +1070,7 @@ class BrowserDeleteConfirmationTests(unittest.TestCase):
             ui, read = self.exercise_fixture(late_writes=(late,), emit_confirmation=False)
             with (self.subTest(late=late), self.assertRaisesRegex(webui.base.Failure, 'before the native delete'),
                   patch.object(webui.base, 'wait_for') as wait):
-                webui.exercise_delete_confirmation(ui, 'current', read)
+                session_lifecycle.exercise_delete_confirmation(ui, 'current', read)
             ui.click_with_rpc_cursor.assert_called_with('#delete-confirm-btn')
             wait.assert_not_called()
             self.assertEqual(read.call_count, 2)
@@ -1086,7 +1087,7 @@ class BrowserDeleteConfirmationTests(unittest.TestCase):
         ):
             ui, read = self.exercise_fixture(cancel_writes=writes, after_cancel=after)
             with self.subTest(writes=writes, after=after), self.assertRaisesRegex(webui.base.Failure, 'delete cancellation'):
-                webui.exercise_delete_confirmation(ui, 'current', read)
+                session_lifecycle.exercise_delete_confirmation(ui, 'current', read)
             self.assertEqual(ui.click.call_args_list, [call('#delete-btn'), call('#delete-cancel-btn')])
 
     def test_confirm_rejects_pending_failed_extra_or_mismatched_receipt(self) -> None:
@@ -1101,7 +1102,7 @@ class BrowserDeleteConfirmationTests(unittest.TestCase):
             [{**delete, 'result': {**result, 'metadata': self.active}}],
         ):
             with self.subTest(calls=calls), self.assertRaisesRegex(webui.base.Failure, 'delete confirmation'):
-                webui.require_single_lifecycle_receipt(calls, 'current', action='delete')
+                session_lifecycle.require_single_lifecycle_receipt(calls, 'current', action='delete')
 
 
 class BrowserArchiveRestoreTests(unittest.TestCase):
@@ -1147,7 +1148,7 @@ class BrowserArchiveRestoreTests(unittest.TestCase):
             webui.base.require(predicate(), label)
 
         with patch.object(webui.base, 'wait_for', side_effect=wait_once):
-            webui.exercise_session_archive_or_restore(ui, 'current', read, previous_lifecycle=previous)
+            session_lifecycle.exercise_session_archive_or_restore(ui, 'current', read, previous_lifecycle=previous)
 
     def test_archived_and_deleted_restore_are_bound_to_the_native_click(self) -> None:
         for previous in ('archived', 'deleted'):
@@ -2092,6 +2093,38 @@ class BrowserFirstSendTests(unittest.TestCase):
             self.exercise(ui, api)
         ui.click_with_rpc_cursor.assert_not_called()
         self.assertNotIn('first_send', ui.report)
+
+
+class BrowserSessionLifecycleHandoffTests(unittest.TestCase):
+    def test_archive_delete_and_restore_keep_same_session_and_order(self) -> None:
+        steps = Mock()
+        ui = steps.ui
+        sid = 'first-session'
+        read_state, read_metadata = Mock(), Mock()
+        with (patch.object(session_lifecycle, 'exercise_session_archive_or_restore', steps.archive_or_restore),
+              patch.object(session_lifecycle, 'exercise_delete_confirmation', steps.delete_confirmation)):
+            session_lifecycle.exercise_default_session_lifecycle(
+                ui, sid, read_state, read_metadata, reselect=steps.reselect, stopped=steps.stopped, count=steps.count)
+
+        self.assertEqual(steps.mock_calls, [
+            call.ui.panel('#management-panel'),
+            call.archive_or_restore(ui, sid, read_state, previous_lifecycle='active'),
+            call.ui.check('lifecycle archived', ANY),
+            call.ui.check('archived read-only', ANY),
+            call.ui.close_inspector(),
+            call.ui.select('#session-lifecycle-filter', 'archived'),
+            call.reselect(sid),
+            call.ui.panel('#management-panel'),
+            call.ui.check('lifecycle archived', ANY),
+            call.archive_or_restore(ui, sid, read_state, previous_lifecycle='archived'),
+            call.ui.check('lifecycle active', ANY),
+            call.stopped('archive restore does not resume'),
+            call.delete_confirmation(ui, sid, read_metadata),
+            call.archive_or_restore(ui, sid, read_state, previous_lifecycle='deleted'),
+            call.ui.check('lifecycle active', ANY),
+            call.stopped('delete restore does not resume'),
+            call.count(3, 'lifecycle operations no model request'),
+        ])
 
 
 if __name__ == "__main__":

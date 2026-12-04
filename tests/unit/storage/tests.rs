@@ -5,7 +5,8 @@ mod job_notification_tests;
 mod root_access_tests;
 use super::legacy_schema;
 use crate::kb::KbScope;
-use crate::team::{MemberRun, PlanItemInput, TeamRecoveryReport};
+use crate::plan::PlanItemInput;
+use crate::team::{MemberRun, TeamRecoveryReport};
 use tempfile::TempDir;
 
 #[path = "history_access.rs"]
@@ -419,9 +420,14 @@ fn v5_plan_migrates_to_v9_without_fabricating_blocked_or_completed() {
         )
         .unwrap();
     drop(storage);
-    let storage = Storage::open(&data, &workspace).unwrap();
+    let mut storage = Storage::open(&data, &workspace).unwrap();
     assert_eq!(storage.schema_version(), DATABASE_SCHEMA_VERSION);
     let plan = storage.plan(session).unwrap();
+    let other = storage.create_session(Uuid::new_v4(), "other").unwrap().id;
+    let view = storage.team_view(session).unwrap();
+    assert!(view.team.is_none());
+    assert_eq!(view.plan, plan);
+    assert!(storage.team_view(other).unwrap().plan.items.is_empty());
     assert_eq!(plan.revision, 1);
     assert_eq!(plan.reminder_interval_sec, 600);
     assert!(

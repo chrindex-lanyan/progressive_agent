@@ -2993,7 +2993,7 @@ async fn responses_progress_preserves_periodic_and_self_stop_reminder_order() {
             s.set_plan(
                 session,
                 None,
-                &[crate::team::PlanItemInput {
+                &[crate::plan::PlanItemInput {
                     id: None,
                     title: "continue work".into(),
                     detail: String::new(),
@@ -3405,7 +3405,7 @@ async fn responses_failure_progress_periodic_and_self_stop_reminders_compose() {
             s.set_plan(
                 session,
                 None,
-                &[crate::team::PlanItemInput {
+                &[crate::plan::PlanItemInput {
                     id: None,
                     title: "complete after failures".into(),
                     detail: String::new(),

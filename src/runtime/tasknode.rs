@@ -1,8 +1,8 @@
 //! FR-LOOP-20 self-stop wake scheduling, seed and reminder injection.
 use super::state::TurnOutcome;
 use super::*;
+use crate::plan::{Plan, plan_actionable};
 use crate::storage::{INTERVAL_RULE_ID, TasknodeOccurrence, TasknodeWake};
-use crate::team::{Plan, PlanItem};
 
 #[derive(Clone, Debug)]
 pub(super) struct WakeReminder {
@@ -26,14 +26,6 @@ pub(super) enum WakeInjection {
     None,
     Cancelled,
     Ready(WakeReminder),
-}
-
-pub(super) fn plan_node_actionable(item: &PlanItem) -> bool {
-    crate::team::plan_node_actionable(item)
-}
-
-fn plan_actionable(plan: &Plan) -> bool {
-    plan.items.iter().any(plan_node_actionable)
 }
 
 fn bounded_reminder_text(plan: &Plan) -> String {
@@ -114,7 +106,7 @@ impl RuntimeService {
             return Ok(None);
         }
         let plan = self.db(move |s| s.plan(session)).await?;
-        if !plan_actionable(&plan) {
+        if !plan_actionable(&plan.items) {
             return Ok(None);
         }
         let event_id = Uuid::new_v4();
@@ -242,7 +234,7 @@ impl RuntimeService {
             return Ok(());
         }
         let plan = self.db(move |s| s.plan(session)).await?;
-        if !plan_actionable(&plan) {
+        if !plan_actionable(&plan.items) {
             self.cancel_wake_for_session(session, "plan_not_actionable")
                 .await?;
             return Ok(());
@@ -537,7 +529,7 @@ impl RuntimeService {
         let runs = self.db(move |s| s.list_runs(session)).await?;
         let history = self.history(session).await?;
         let plan = self.db(move |s| s.plan(session)).await?;
-        let actionable = plan_actionable(&plan);
+        let actionable = plan_actionable(&plan.items);
         let controls = self.db(move |s| s.controls(session)).await?;
         let active = self
             .db(move |s| Ok(s.session_metadata(session)?.lifecycle == SessionLifecycle::Active))
@@ -878,7 +870,7 @@ impl RuntimeService {
             return Ok(WakeInjection::Cancelled);
         }
         let plan = self.db(move |s| s.plan(session)).await?;
-        if !plan_actionable(&plan) {
+        if !plan_actionable(&plan.items) {
             self.db(move |s| s.cancel_wake(wake_id, "plan_not_actionable"))
                 .await?;
             clear(self);
@@ -1154,8 +1146,8 @@ impl RuntimeService {
             || metadata["occurrence_id"] != metadata["due_at"]
             || metadata["source_turn_id"] != snapshot.payload["run_id"]
             || metadata["interval_sec"].as_u64().is_none_or(|interval| {
-                !(crate::team::MIN_PLAN_REMINDER_INTERVAL_SEC
-                    ..=crate::team::MAX_PLAN_REMINDER_INTERVAL_SEC)
+                !(crate::plan::MIN_PLAN_REMINDER_INTERVAL_SEC
+                    ..=crate::plan::MAX_PLAN_REMINDER_INTERVAL_SEC)
                     .contains(&interval)
             })
             || metadata["tasknode_revision"].as_u64().is_none()
@@ -1296,13 +1288,13 @@ impl RuntimeService {
         if settled {
             return Ok(None);
         }
-        if !plan_actionable(&plan) {
+        if !plan_actionable(&plan.items) {
             self.cancel_unbound_occurrences(session, &history).await?;
             return Ok(None);
         }
         let interval_sec = plan.reminder_interval_sec;
-        if !(crate::team::MIN_PLAN_REMINDER_INTERVAL_SEC
-            ..=crate::team::MAX_PLAN_REMINDER_INTERVAL_SEC)
+        if !(crate::plan::MIN_PLAN_REMINDER_INTERVAL_SEC
+            ..=crate::plan::MAX_PLAN_REMINDER_INTERVAL_SEC)
             .contains(&interval_sec)
         {
             return Ok(None);

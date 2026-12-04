@@ -955,7 +955,7 @@ async fn anthropic_thinking_progress_failure_periodic_and_self_stop_reminders_co
             store.set_plan(
                 session,
                 None,
-                &[crate::team::PlanItemInput {
+                &[crate::plan::PlanItemInput {
                     id: None,
                     title: "finish after failure".into(),
                     detail: String::new(),

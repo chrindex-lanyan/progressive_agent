@@ -250,6 +250,7 @@ mod workspaces;
 pub(crate) use workspaces::WorkspaceActionArgs;
 mod goal;
 mod open;
+mod plan;
 mod progress;
 pub(crate) use goal::GoalChange;
 mod questions;

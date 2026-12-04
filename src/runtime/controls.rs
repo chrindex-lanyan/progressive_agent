@@ -513,7 +513,7 @@ impl RuntimeService {
                     return Ok((false, false));
                 }
                 let plan = store.plan(session)?;
-                let actionable_plan = crate::team::plan_actionable(&plan.items);
+                let actionable_plan = crate::plan::plan_actionable(&plan.items);
                 // Continuation freezes the progress selection at every main
                 // boundary; an existing selection injects a user message even
                 // when it is disabled. A due clock or progress notice also

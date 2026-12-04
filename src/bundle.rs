@@ -793,8 +793,8 @@ fn validate_snapshot_reminder(
                 || reminder["kind"] != "time"
                 || reminder["timezone"] != "UTC"
                 || !reminder["tasknode_revision"].is_u64()
-                || !(crate::team::MIN_PLAN_REMINDER_INTERVAL_SEC
-                    ..=crate::team::MAX_PLAN_REMINDER_INTERVAL_SEC)
+                || !(crate::plan::MIN_PLAN_REMINDER_INTERVAL_SEC
+                    ..=crate::plan::MAX_PLAN_REMINDER_INTERVAL_SEC)
                     .contains(&interval_sec)
                 || reminder["occurrence_id"].as_str().is_none()
                 || reminder["occurrence_id"] != reminder["due_at"]
@@ -1934,8 +1934,8 @@ fn dependencies(
                             || p["occurrence_id"] != p["due_at"]
                             || p["occurrence_id"].as_str().is_none()
                             || p["occurrence_id"].as_str().is_some_and(str::is_empty)
-                            || !(crate::team::MIN_PLAN_REMINDER_INTERVAL_SEC
-                                ..=crate::team::MAX_PLAN_REMINDER_INTERVAL_SEC)
+                            || !(crate::plan::MIN_PLAN_REMINDER_INTERVAL_SEC
+                                ..=crate::plan::MAX_PLAN_REMINDER_INTERVAL_SEC)
                                 .contains(&interval_sec)
                         {
                             return Err(bad("invalid interval reminder identity"));

@@ -1175,7 +1175,7 @@ impl Core {
     ) -> Result<crate::team::TeamRecoveryReport, RpcError> {
         let process_epoch = self.process_epoch.clone();
         let report = self
-            .with_team_store(move |store| store.recover_team_dispatches(&process_epoch))
+            .with_store(move |store| store.recover_team_dispatches(&process_epoch))
             .await?;
         self.team_recovery_ok.store(true, Ordering::Release);
         Ok(report)
@@ -1510,9 +1510,9 @@ impl Core {
             .ok_or_else(|| RpcError::new(wire::NOT_READY, "model runtime is not configured"))
     }
 
-    /// Team persistence is synchronous SQLite work on the blocking pool; no
+    /// Persistence is synchronous SQLite work on the blocking pool; no
     /// Store lock is ever held across a provider request.
-    async fn with_team_store<T, F>(&self, work: F) -> Result<T, RpcError>
+    async fn with_store<T, F>(&self, work: F) -> Result<T, RpcError>
     where
         T: Send + 'static,
         F: FnOnce(&mut Storage) -> Result<T, RpcError> + Send + 'static,
@@ -1548,7 +1548,7 @@ impl Core {
         } = finalization;
         let runs = self.team_runs.clone();
         let result = self
-            .with_team_store(move |store| {
+            .with_store(move |store| {
                 runs.with_terminal_gate(|| {
                     if let Some(progress) = progress.as_ref() {
                         store.complete_member_run_progress(
@@ -1603,7 +1603,7 @@ impl Core {
         } = finalization;
         let runs = self.team_runs.clone();
         let result = self
-            .with_team_store(move |store| {
+            .with_store(move |store| {
                 runs.with_terminal_gate(|| {
                     if let Some(progress) = progress.as_ref() {
                         store.fail_member_run_progress(
@@ -1672,7 +1672,7 @@ impl Core {
         finish_reason: String,
     ) -> Result<bool, RpcError> {
         let runs = self.team_runs.clone();
-        self.with_team_store(move |store| {
+        self.with_store(move |store| {
             runs.with_terminal_gate(|| {
                 store.record_late_success(session, run_id, member_id, &output, &finish_reason)
             })
@@ -1689,7 +1689,7 @@ impl Core {
         code: String,
     ) -> Result<bool, RpcError> {
         let runs = self.team_runs.clone();
-        self.with_team_store(move |store| {
+        self.with_store(move |store| {
             runs.with_terminal_gate(|| {
                 store.record_late_failure(session, run_id, member_id, &kind, &code)
             })
@@ -2872,7 +2872,7 @@ impl Core {
                 }
                 if method == "workspace.get" {
                     object::<Empty>(params)?;
-                    let workspace = self.with_team_store(|store| store.workspace_info()).await?;
+                    let workspace = self.with_store(|store| store.workspace_info()).await?;
                     let running_session_ids = self
                         .runtime
                         .get()
@@ -2880,7 +2880,7 @@ impl Core {
                     Ok(json!({"workspace":workspace,"running_session_ids":running_session_ids}))
                 } else {
                     let args: ListWorkspaces = object(params)?;
-                    self.with_team_store(move |store| {
+                    self.with_store(move |store| {
                         let lifecycle = match args.lifecycle.as_deref().unwrap_or("active") {
                             "all" => None,
                             value => Some(value),
@@ -2910,7 +2910,7 @@ impl Core {
                 let access = self.history_access.clone();
                 let actor = subject.to_owned();
                 let (response, changed) = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         let transition = store.change_workspace(args, archived, &actor)?;
                         if transition.changed {
                             if let Some(runtime) = runtime {
@@ -3169,7 +3169,7 @@ impl Core {
             }
             document_uploads::PAGE => {
                 let args = object::<crate::storage::input_documents::DocumentsPage>(params)?;
-                self.with_team_store(move |store| store.input_documents_page(args))
+                self.with_store(move |store| store.input_documents_page(args))
                     .await
             }
             attachment_grants::CREATE
@@ -3193,7 +3193,7 @@ impl Core {
                 }
                 self.history_access
                     .start_image_upload_sweeper(self.stopping.clone());
-                self.with_team_store(move |store| {
+                self.with_store(move |store| {
                     let (session, upload) = (args.session_id, args.upload_id);
                     store.require_image_upload_session(session)?;
                     owner.begin_document(args, max_bytes, || {
@@ -3615,7 +3615,7 @@ impl Core {
                 let args: ListTeamCompletions = object(params)?;
                 let limit = args.limit.unwrap_or(50);
                 let completions = self
-                    .with_team_store(move |store| store.completion_list(args.session_id, limit))
+                    .with_store(move |store| store.completion_list(args.session_id, limit))
                     .await?;
                 serde_json::to_value(completions).map_err(|_| internal())
             }
@@ -3642,7 +3642,7 @@ impl Core {
                         .set_session_team_mode(args.session_id, args.enabled)
                         .await?
                 } else {
-                    self.with_team_store(move |store| {
+                    self.with_store(move |store| {
                         RuntimeService::set_team_mode_without_runtime(
                             store,
                             args.session_id,
@@ -3675,7 +3675,7 @@ impl Core {
                 let args: team_observation::Request = object(params)?;
                 let clients = self.clients.clone();
                 let subject = subject.to_owned();
-                self.with_team_store(move |store| {
+                self.with_store(move |store| {
                     let observation = store.observe_team_member(args)?;
                     let result = serde_json::to_value(observation).map_err(|_| internal())?;
                     // The client may have closed while the storage read was in flight.
@@ -3687,7 +3687,7 @@ impl Core {
             "team.get" => {
                 let args: SessionId = object(params)?;
                 let mut view = self
-                    .with_team_store(move |store| store.team_view(args.session_id))
+                    .with_store(move |store| store.team_view(args.session_id))
                     .await?;
                 view.capabilities.auto_dispatch = self.team_dispatch_ready();
                 view.capabilities.tools = self.member_tools_ready();
@@ -3711,7 +3711,7 @@ impl Core {
                     self.runtime()?.validate_selection(selection)?;
                 }
                 let member = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         store.create_member(
                             args.session_id,
                             &args.name,
@@ -3726,7 +3726,7 @@ impl Core {
             "team.member.list" => {
                 let args: SessionId = object(params)?;
                 let members = self
-                    .with_team_store(move |store| store.members(args.session_id))
+                    .with_store(move |store| store.members(args.session_id))
                     .await?;
                 serde_json::to_value(members).map_err(|_| internal())
             }
@@ -3736,7 +3736,7 @@ impl Core {
                 let member_id = args.member_id;
                 let runs = self.team_runs.clone();
                 let (member, changed) = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         runs.with_terminal_gate(|| {
                             let outcome = store.stop_member_with_change(session_id, member_id)?;
                             // A registered invocation may not yet have a durable run row.
@@ -3763,7 +3763,7 @@ impl Core {
                 let args: SendTeamMessage = object(params)?;
                 let session_id = args.session_id;
                 let outcome = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         store.send_message_with_operation(
                             args.session_id,
                             args.sender_member_id,
@@ -3805,7 +3805,7 @@ impl Core {
                 let args: ListTeamMessages = object(params)?;
                 let limit = args.limit.unwrap_or(100);
                 let messages = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         store
                             .messages(args.session_id, args.member_id, limit)?
                             .into_iter()
@@ -3829,9 +3829,7 @@ impl Core {
             "team.task.save" => {
                 let (session_id, task, expected_revision) = save_team_task_args(params)?;
                 let task = self
-                    .with_team_store(move |store| {
-                        store.save_task(session_id, &task, expected_revision)
-                    })
+                    .with_store(move |store| store.save_task(session_id, &task, expected_revision))
                     .await?;
                 self.notify_team_session(session_id);
                 serde_json::to_value(task).map_err(|_| internal())
@@ -3839,30 +3837,28 @@ impl Core {
             "team.task.list" => {
                 let args: SessionId = object(params)?;
                 let tasks = self
-                    .with_team_store(move |store| store.tasks(args.session_id))
+                    .with_store(move |store| store.tasks(args.session_id))
                     .await?;
                 serde_json::to_value(tasks).map_err(|_| internal())
             }
             "team.task.claim_next" => {
                 let args: TeamMemberRef = object(params)?;
                 let task = self
-                    .with_team_store(move |store| {
-                        store.claim_next_task(args.session_id, args.member_id)
-                    })
+                    .with_store(move |store| store.claim_next_task(args.session_id, args.member_id))
                     .await?;
                 serde_json::to_value(task).map_err(|_| internal())
             }
             "team.board.list" => {
                 let args: SessionId = object(params)?;
                 let board = self
-                    .with_team_store(move |store| store.board(args.session_id))
+                    .with_store(move |store| store.board(args.session_id))
                     .await?;
                 serde_json::to_value(board).map_err(|_| internal())
             }
             "team.board.acquire" => {
                 let args: AcquireBoardLock = object(params)?;
                 let lock = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         store.acquire_board_lock(
                             args.session_id,
                             &args.key,
@@ -3876,7 +3872,7 @@ impl Core {
             "team.board.put" => {
                 let args: PutBoardEntry = object(params)?;
                 let entry = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         store.put_board_entry(
                             args.session_id,
                             &args.key,
@@ -3893,7 +3889,7 @@ impl Core {
             "team.board.release" => {
                 let args: ReleaseBoardLock = object(params)?;
                 let lock = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         store.release_board_lock(args.session_id, &args.key, args.lock_token)
                     })
                     .await?;
@@ -3902,14 +3898,14 @@ impl Core {
             "team.board.history" => {
                 let args: BoardHistoryRef = object(params)?;
                 let history = self
-                    .with_team_store(move |store| store.board_history(args.session_id, &args.key))
+                    .with_store(move |store| store.board_history(args.session_id, &args.key))
                     .await?;
                 serde_json::to_value(history).map_err(|_| internal())
             }
             "tasknode.reminder.configure" => {
                 let args: ConfigureReminder = object(params)?;
                 let plan = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         store.configure_plan_reminder(
                             args.session_id,
                             args.interval_sec,
@@ -3922,7 +3918,7 @@ impl Core {
             "tasknode.list" | "session.plan.get" => {
                 let args: SessionId = object(params)?;
                 let plan = self
-                    .with_team_store(move |store| store.plan(args.session_id))
+                    .with_store(move |store| store.plan(args.session_id))
                     .await?;
                 serde_json::to_value(plan).map_err(|_| internal())
             }

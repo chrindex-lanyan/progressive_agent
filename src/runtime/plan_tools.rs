@@ -15,11 +15,11 @@ use uuid::Uuid;
 
 use super::RuntimeService;
 use super::state::{CallSlot, Step};
-use crate::storage::ControlFlag;
-use crate::team::{
+use crate::plan::{
     MAX_PLAN_BLOCKED_BYTES, MAX_PLAN_DEPENDENCIES, MAX_PLAN_DETAIL_BYTES, MAX_PLAN_ITEMS,
     MAX_PLAN_TITLE_BYTES,
 };
+use crate::storage::ControlFlag;
 use crate::tools::ToolOutcome;
 use crate::wire::RpcError;
 
@@ -771,7 +771,7 @@ struct PlanGetArgs {}
 #[serde(deny_unknown_fields)]
 struct PlanSetArgs {
     expected_revision: u64,
-    items: Vec<crate::team::PlanItemInput>,
+    items: Vec<crate::plan::PlanItemInput>,
 }
 
 pub(super) async fn call_plan_tool(
@@ -835,7 +835,7 @@ pub(super) async fn call_plan_tool(
         execute(runtime, session, run, step, slot, &plan_hash, args).await;
     let layer_failure = outcome.status == "failed";
     let audited_plan = if slot.name == "task.plan.set" && outcome.status == "completed" {
-        serde_json::from_value::<crate::team::Plan>(outcome.result.clone()).ok()
+        serde_json::from_value::<crate::plan::Plan>(outcome.result.clone()).ok()
     } else {
         None
     };
@@ -855,8 +855,8 @@ pub(super) async fn call_plan_tool(
 async fn audit_tasknode(
     runtime: &std::sync::Arc<RuntimeService>,
     session: Uuid,
-    old: Option<&crate::team::Plan>,
-    plan: &crate::team::Plan,
+    old: Option<&crate::plan::Plan>,
+    plan: &crate::plan::Plan,
 ) {
     let mut counts = std::collections::BTreeMap::new();
     counts.insert("total", plan.items.len() as u64);
@@ -1112,7 +1112,7 @@ fn interrupted(code: &str) -> ToolOutcome {
     }
 }
 
-fn success(effect: &str, plan: crate::team::Plan) -> ToolOutcome {
+fn success(effect: &str, plan: crate::plan::Plan) -> ToolOutcome {
     ToolOutcome {
         status: "completed".into(),
         result: serde_json::to_value(plan)

@@ -662,8 +662,8 @@ fn bound_reminders_iter<'a>(
                 || reminder["trigger"] != "interval"
                 || reminder["kind"] != "time"
                 || reminder["timezone"] != "UTC"
-                || !(crate::team::MIN_PLAN_REMINDER_INTERVAL_SEC
-                    ..=crate::team::MAX_PLAN_REMINDER_INTERVAL_SEC)
+                || !(crate::plan::MIN_PLAN_REMINDER_INTERVAL_SEC
+                    ..=crate::plan::MAX_PLAN_REMINDER_INTERVAL_SEC)
                     .contains(&interval_sec)
                 || reminder["tasknode_revision"].as_u64().is_none()
                 || reminder["text"]

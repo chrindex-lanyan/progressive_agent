@@ -1,5 +1,5 @@
 use super::*;
-use crate::team::PlanItemInput;
+use crate::plan::PlanItemInput;
 
 fn plan_item(title: &str, status: &str) -> PlanItemInput {
     PlanItemInput {
@@ -737,7 +737,7 @@ async fn prepare_failure_after_auxiliary_preparation_leaves_no_orphan_reminder()
 
 #[test]
 fn legacy_blocked_missing_fields_is_actionable_but_complete_blocked_is_not() {
-    let legacy = crate::team::PlanItem {
+    let legacy = crate::plan::PlanItem {
         id: Uuid::new_v4(),
         title: "legacy blocked".into(),
         detail: String::new(),
@@ -753,16 +753,16 @@ fn legacy_blocked_missing_fields_is_actionable_but_complete_blocked_is_not() {
         completed_at: None,
     };
     assert!(
-        crate::runtime::tasknode::plan_node_actionable(&legacy),
+        crate::plan::plan_node_actionable(&legacy),
         "a blocked row missing the three repair fields remains actionable"
     );
-    let complete = crate::team::PlanItem {
+    let complete = crate::plan::PlanItem {
         blocked_reason: Some("waiting for review".into()),
         waiting_for: Some("review".into()),
         unblock_condition: Some("review recorded".into()),
         ..legacy
     };
-    assert!(!crate::runtime::tasknode::plan_node_actionable(&complete));
+    assert!(!crate::plan::plan_node_actionable(&complete));
 }
 
 #[tokio::test]
@@ -1706,7 +1706,7 @@ async fn stop_after_reserve_resume_delivers_same_due_exactly_once() {
 fn interval_reminder_text_stays_within_budget_with_omission_marker() {
     let session = Uuid::new_v4();
     let items = (0..40)
-        .map(|index| crate::team::PlanItem {
+        .map(|index| crate::plan::PlanItem {
             id: Uuid::new_v4(),
             title: format!("{index}-{}", "x".repeat(300)),
             detail: String::new(),
@@ -1722,7 +1722,7 @@ fn interval_reminder_text_stays_within_budget_with_omission_marker() {
             completed_at: None,
         })
         .collect();
-    let plan = crate::team::Plan {
+    let plan = crate::plan::Plan {
         session_id: session,
         revision: 3,
         reminder_interval_sec: 600,

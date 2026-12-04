@@ -12,7 +12,7 @@ import browser_smoke as base
 from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 if TYPE_CHECKING:
-    from browser_smoke_webui import Browser
+    from browser_smoke_browser import Browser
 
 
 def exercise_harness_settings(ui, output, report, caps_now, settings_tabs):

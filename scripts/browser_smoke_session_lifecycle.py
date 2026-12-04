@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import browser_smoke as base
 
 if TYPE_CHECKING:
-    from browser_smoke_webui import Browser
+    from browser_smoke_browser import Browser
 
 
 def lifecycle_writes(ui: Browser, start: int, end: int | None = None) -> list[dict[str, Any]]:

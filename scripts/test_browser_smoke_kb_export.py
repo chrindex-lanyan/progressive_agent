@@ -7,8 +7,8 @@ from unittest.mock import ANY, Mock, call, patch
 
 import browser_smoke as base
 import browser_smoke_kb_export as export
+from browser_smoke_browser import Browser
 from browser_smoke_export_assets import verify_asset_pages
-from browser_smoke_webui import Browser
 
 
 class KbExportConfirmationTests(unittest.TestCase):

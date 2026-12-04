@@ -12,7 +12,7 @@ import browser_smoke as base
 from browser_smoke_viewport import narrow_viewport
 
 if TYPE_CHECKING:
-    from browser_smoke_webui import Browser
+    from browser_smoke_browser import Browser
 
 
 def model_binding_matches(label, diagnostic):

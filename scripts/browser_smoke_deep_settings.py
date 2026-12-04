@@ -14,7 +14,7 @@ from browser_smoke_session_controls import exercise_deep_session_refresh, reload
 from browser_smoke_viewport import narrow_viewport
 
 if TYPE_CHECKING:
-    from browser_smoke_webui import Browser
+    from browser_smoke_browser import Browser
 
 
 def exercise_deep_settings(ui, endpoint, output, observe, countdown_before, countdown_after):

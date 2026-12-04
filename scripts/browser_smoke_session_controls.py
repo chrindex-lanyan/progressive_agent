@@ -14,8 +14,8 @@ import browser_smoke as base
 from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 if TYPE_CHECKING:
-    from browser_smoke_webui import Browser
-    from browser_smoke_workbench import Api
+    from browser_smoke_browser import Browser
+    from browser_smoke_api import Api
 
 
 GOAL_MODE = 'PA_SMOKE_SESSION_GOAL'
@@ -360,7 +360,7 @@ def exercise_approval_dock(ui, endpoint, token, workspace, fixture, report, obse
         return n, {'role': 'assistant', 'content': reply_text}, 'stop'
 
     fixture.reply = reply
-    from browser_smoke_workbench import Api
+    from browser_smoke_api import Api
     session_id = login_and_create(ui, endpoint, token, observe, '底部审批夹具')
     ui.check('topbar navigation and menu are equal compact icon buttons', """(() => {
         const nav=document.querySelector('#sidebar-toggle'), menu=document.querySelector('#app-menu-btn');

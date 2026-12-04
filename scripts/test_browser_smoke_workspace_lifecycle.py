@@ -4,8 +4,9 @@ import unittest
 from copy import deepcopy
 from unittest.mock import Mock, call, patch
 
-import browser_smoke_webui as webui
 import browser_smoke_workspace_lifecycle as lifecycle
+from browser_smoke import Failure
+from browser_smoke_browser import Browser
 
 
 _OPERATION = '178f4e44-e593-4c52-b207-b06451eba838'
@@ -121,7 +122,7 @@ class NativeConfirmationCursorTests(unittest.TestCase):
     warning = lifecycle._WARNINGS['restore']
 
     def test_validated_modal_closes_before_returning_trusted_cursor(self):
-        ui = webui.Browser(Mock(), {})
+        ui = Browser(Mock(), {})
         trace = []
 
         def inspect(script, *_):
@@ -145,7 +146,7 @@ class NativeConfirmationCursorTests(unittest.TestCase):
         self.assertEqual(trace, ['preflight', 'arm', 'click', 'modal', 'sample', 'restore confirm'])
 
     def test_without_opt_in_the_native_helper_preserves_existing_cursor(self):
-        ui = webui.Browser(Mock(), {})
+        ui = Browser(Mock(), {})
         with (patch.object(ui, 'js', side_effect=[8, None]) as js, patch.object(ui, 'click') as click,
               patch.object(ui, 'take_alert') as modal, patch.object(ui, 'click_with_rpc_cursor') as trusted):
             self.assertEqual(ui.click_with_native_confirmation(self.selector, accept=True, expected_text=self.warning), 8)
@@ -155,10 +156,10 @@ class NativeConfirmationCursorTests(unittest.TestCase):
         self.assertIn('delete o.previousSmokeConfirm', js.call_args.args[0])
 
     def test_dialog_error_disarms_trusted_capture_and_restores_confirm(self):
-        ui = webui.Browser(Mock(), {})
+        ui = Browser(Mock(), {})
         with (patch.object(ui, 'js', side_effect=[8, None, None, None]) as js, patch.object(ui, 'click'),
-              patch.object(ui, 'take_alert', side_effect=webui.base.Failure('wrong dialog')),
-              self.assertRaisesRegex(webui.base.Failure, 'wrong dialog')):
+              patch.object(ui, 'take_alert', side_effect=Failure('wrong dialog')),
+              self.assertRaisesRegex(Failure, 'wrong dialog')):
             ui.click_with_native_confirmation(self.selector, accept=True, expected_text=self.warning, trusted_cursor=True)
         self.assertIn('__smokeTakeClickCursor?.()', js.call_args_list[-2].args[0])
         self.assertIn('delete o.previousSmokeConfirm', js.call_args_list[-1].args[0])

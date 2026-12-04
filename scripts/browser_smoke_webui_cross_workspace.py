@@ -12,8 +12,8 @@ import traceback
 
 import browser_smoke as base
 import browser_smoke_session_history as history
-import browser_smoke_webui as webui
-from browser_smoke_workbench import Api
+from browser_smoke_api import Api
+from browser_smoke_browser import Browser, observe
 
 SOURCE_INPUT = "Preserve CROSS-WORKSPACE-SECRET and read doc.txt once."
 SOURCE_TEXT = "CROSS-WORKSPACE-SECRET 工具产物\n" * 3000
@@ -75,7 +75,7 @@ class Fixture(base.Fixture):
 def login(ui, endpoint, token):
     ui.driver.navigate(endpoint)
     ui.check("cross-workspace login form", "!!document.querySelector('#token-input')")
-    webui.observe(ui)
+    observe(ui)
     ui.type("#token-input", token)
     ui.click("#login-btn")
     ui.check("cross-workspace login ready",
@@ -195,7 +195,7 @@ def require_empty_history(view):
 
 
 def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture, output, report):
-    ui = webui.Browser(driver, report)
+    ui = Browser(driver, report)
     next_core = None
     report["boundaries"] = {"provider": "local loopback mock", "real_s1": False,
                             "grants": "canonical foreign workspace, each fresh read manually confirmed"}
@@ -376,6 +376,8 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
 
 
 def main():
+    import browser_smoke_webui as webui
+
     original_process = base.OwnedProcess
 
     class TrackedProcess(original_process):

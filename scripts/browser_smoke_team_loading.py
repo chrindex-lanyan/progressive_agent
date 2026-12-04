@@ -10,7 +10,7 @@ import sys
 
 import browser_smoke as base
 from browser_smoke_session_controls import assert_model_calls, login_and_create
-from browser_smoke_webui import Browser, observe
+from browser_smoke_browser import Browser, observe
 
 
 def expect_team_read(ui, session):

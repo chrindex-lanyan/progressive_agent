@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, TypedDict
 import browser_smoke as base
 
 if TYPE_CHECKING:
-    from browser_smoke_webui import Browser
+    from browser_smoke_browser import Browser
 
 
 class _EscapeEvidence(TypedDict):

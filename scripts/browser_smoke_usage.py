@@ -12,8 +12,8 @@ import browser_smoke as base
 from browser_smoke_viewport import narrow_viewport
 
 if TYPE_CHECKING:
-    from browser_smoke_webui import Browser
-    from browser_smoke_workbench import Api
+    from browser_smoke_browser import Browser
+    from browser_smoke_api import Api
 
 
 def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str, Any],

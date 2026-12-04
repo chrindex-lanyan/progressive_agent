@@ -355,14 +355,15 @@ class BrowserSmokeFixtureTests(unittest.TestCase):
 
 class BrowserSmokeWebuiSourceTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        self.driver_source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        self.default_source = (ROOT / "scripts" / "browser_smoke_default_journey.py").read_text(encoding="utf-8")
         self.team_overview_source = (ROOT / "scripts" / "browser_smoke_team_overview.py").read_text(encoding="utf-8")
 
     def test_team_capability_booleans_are_injected_not_raw_python(self) -> None:
         self.assertIn("team_tools_capability = 'team.member.tools' in caps_now", self.team_overview_source)
         self.assertIn('caps.tools===""" + json.dumps(team_tools_capability)', self.team_overview_source)
         self.assertIn("const completionAdvertised=\"\"\" + json.dumps('team.completion.wake' in caps_now)", self.team_overview_source)
-        self.assertNotIn("caps.tools==='team.member.tools' in caps_now", self.source + self.team_overview_source)
+        self.assertNotIn("caps.tools==='team.member.tools' in caps_now", self.driver_source + self.default_source + self.team_overview_source)
 
     def test_effect_none_assertion_is_static_visible(self) -> None:
         source = (ROOT / "scripts" / "browser_smoke.py").read_text(encoding="utf-8")
@@ -376,7 +377,7 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
 
     def test_kb_archive_restore_smoke_contract_is_present(self) -> None:
         source = (ROOT / "scripts" / "browser_smoke_kb_archive.py").read_text(encoding="utf-8")
-        self.assertIn("exercise_kb_archive(ui, output, caps_now, second_cancel_job, report)", self.source)
+        self.assertIn("exercise_kb_archive(ui, output, caps_now, second_cancel_job, report)", self.default_source)
         self.assertNotIn("settings-kb-merge-preview').disabled===true", source)
         for needle in [
             "if 'kb.scope.archive' not in caps_now:",
@@ -423,7 +424,7 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         self.assertNotIn("q.params.actor==='operator'", source)
 
     def test_m5_redispatch_smoke_contract_is_present(self) -> None:
-        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        source = self.default_source
         for needle in [
             "team.task.redispatch",
             "settings-team-task-redispatch-note",
@@ -447,7 +448,7 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
 
     def test_manual_task_browser_contract_is_present_and_scoped(self) -> None:
         self.assertIn("if 'team.member.task_invoke' in caps_now:\n"
-                      "        expected_requests = exercise_manual_task(", self.source)
+                      "        expected_requests = exercise_manual_task(", self.default_source)
         manual = (ROOT / "scripts" / "browser_smoke_team_manual_task.py").read_text(encoding="utf-8")
         for needle in [
             "manual task, revision, member or selected Team changed before invocation",
@@ -470,10 +471,10 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         self.assertNotIn("time.sleep", manual)
 
     def test_message_wake_browser_contract_is_present_and_not_overclaimed(self) -> None:
-        start = self.source.index("    message_wake_capable = 'team.message.wake' in caps_now")
-        end = self.source.index("    if 'team.member.task_invoke' in caps_now:", start)
-        dispatch = self.source[start:end]
-        self.assertLess(dispatch.index("full_wiring_capability_contract("), dispatch.index("if message_wake_capable:"))
+        start = self.default_source.index("    message_wake_capable = 'team.message.wake' in caps_now")
+        end = self.default_source.index("    if 'team.member.task_invoke' in caps_now:", start)
+        dispatch = self.default_source[start:end]
+        self.assertLess(dispatch.index("\n    capability_contract(ui.js("), dispatch.index("if message_wake_capable:"))
         self.assertIn("if message_wake_capable:\n"
                       "        wake_api, wake_team, raw_rpc, expected_requests = exercise_message_wake(", dispatch)
         self.assertIn("lambda: api if fixture_endpoint == endpoint else Api(fixture_endpoint, token)", dispatch)
@@ -510,7 +511,7 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "'autonomous_member_producer': False",
         ]:
             self.assertTrue(needle in wake, f"missing message wake contract: {needle}")
-        team_source = self.source + self.team_overview_source + wake
+        team_source = self.driver_source + self.default_source + self.team_overview_source + wake
         self.assertNotIn("member.autonomous", team_source)
         self.assertNotIn("#settings-team-messages img,script", team_source)
         self.assertNotIn("#transcript-list img,script", team_source)
@@ -541,10 +542,10 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         self.assertIn(
             "if 'team.member.tools' in caps_now and 'team.completion.list' in caps_now:\n"
             "            ui.panel('#session-team-panel')",
-            self.source,
+            self.default_source,
         )
         harness_source = (ROOT / "scripts" / "browser_smoke_harness_settings.py").read_text(encoding="utf-8")
-        self.assertNotIn("ui.click('#settings-tab-team')", self.source + self.team_overview_source + harness_source)
+        self.assertNotIn("ui.click('#settings-tab-team')", self.driver_source + self.default_source + self.team_overview_source + harness_source)
         self.assertIn("settings contains no team tab or team panel", harness_source)
 
 
@@ -794,7 +795,8 @@ class BrowserCompletionFixtureTests(unittest.TestCase):
 
 class BrowserCompletionSourceTests(unittest.TestCase):
     def test_completion_browser_contract_is_explicit(self) -> None:
-        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        driver_source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
+        source = (ROOT / "scripts" / "browser_smoke_default_journey.py").read_text(encoding="utf-8")
         overview_source = (ROOT / "scripts" / "browser_smoke_team_overview.py").read_text(encoding="utf-8")
         auto_dispatch_source = (ROOT / "scripts" / "browser_smoke_team_auto_dispatch.py").read_text(encoding="utf-8")
         for needle in [
@@ -816,7 +818,7 @@ class BrowserCompletionSourceTests(unittest.TestCase):
                       "          'final provider baseline after auto terminal, failure and discovery scenarios',",
                       source)
         self.assertIn('caps.completion_wake===completionAdvertised', overview_source)
-        self.assertNotIn("'team.completion.wake' not in \"\"\" + json.dumps(caps_now)", source + overview_source + auto_dispatch_source)
+        self.assertNotIn("'team.completion.wake' not in \"\"\" + json.dumps(caps_now)", driver_source + source + overview_source + auto_dispatch_source)
 
 
 if __name__ == "__main__":

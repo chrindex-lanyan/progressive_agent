@@ -194,7 +194,11 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-default-orchestration"></a>
 
-**默认旅程按需加载。** [Firefox 驱动](../scripts/browser_smoke_webui.py#L972-L979)在选中默认流程或会话快跑时才加载[默认编排](../scripts/browser_smoke_default_journey.py#L43-L445)。同批移动会话前缀、设置与用量、Team／资料库、重启与终检；共用的工作区资料库段也由本模式进入时加载。模式顺序、夹具、能力门、回执、检查点、布局和清理没有改变。干净解释器只导入驱动时，烟测相关模块由 40 个降至 11 个；这是加载边界对照，不是浏览器耗时基准。搬迁前后编排 AST（规范化注入名和开关后）相同，专项分派和相关离线回归通过；沿用已有 Firefox 证据，不新增默认、专项或深测实跑。
+**默认旅程按需加载。** [Firefox 驱动](../scripts/browser_smoke_webui.py#L576-L583)在选中默认流程或会话快跑时才加载[默认编排](../scripts/browser_smoke_default_journey.py#L43-L445)。同批移动会话前缀、设置与用量、Team／资料库、重启与终检；共用的工作区资料库段也由本模式进入时加载。模式顺序、夹具、能力门、回执、检查点、布局和清理没有改变。上轮拆分时，干净解释器只导入驱动，烟测相关模块由 40 个降至 11 个；这是加载边界对照，不是浏览器耗时基准。搬迁前后编排 AST（规范化注入名和开关后）相同，专项分派和相关离线回归通过；沿用已有 Firefox 证据，不新增默认、专项或深测实跑。
+
+<a id="browser-smoke-shared-clients"></a>
+
+**烟测客户端不反向加载入口。** WebUI、工作台和跨工作区旅程共用[浏览器适配器与观察器](../scripts/browser_smoke_browser.py)；[独立鉴权 HTTP 客户端](../scripts/browser_smoke_api.py)不加载浏览器适配器，可由自动化等旅程直接导入。跨工作区仅在执行入口时复用 WebUI 控制器。干净解释器中，仅导入自动化旅程加载的烟测模块从 15 个降至 6 个，不再加载任一主入口；工作台从 13 个降至 7 个，不再加载 WebUI 主入口。三个定义及其 JavaScript 保持原样；保留默认旅程原有源码判据并改查现模块。验证冷导入、入口交接和离线回归，复用既有 Firefox 证据。
 
 <a id="browser-smoke-core-journey-mode"></a>
 
@@ -210,7 +214,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 [完整可选深测联跑](#browser-smoke-deep-integration)另在当前开发配对验收；它不是单独拆出的烟测模式，也不替代其他模式的验收。
 
-**主会话进度汇报。** `PA_SMOKE_PROGRESS=1` 从[原分派位置](../scripts/browser_smoke_webui.py#L873-L875)进入[独立旅程](../scripts/browser_smoke_progress.py)。旧烟测在第一条人工汇报处超时：浏览器已读到修订 1，但测试仍在查找 `h4`。现在人工、模型及重载后的标题都从[可展开卡片的摘要](../plugins/webui/static/progress.mjs#L57-L68)读取；正文、时间和不生成图片节点的检查保留。
+**主会话进度汇报。** `PA_SMOKE_PROGRESS=1` 从[原分派位置](../scripts/browser_smoke_webui.py#L519-L521)进入[独立旅程](../scripts/browser_smoke_progress.py)。旧烟测在第一条人工汇报处超时：浏览器已读到修订 1，但测试仍在查找 `h4`。现在人工、模型及重载后的标题都从[可展开卡片的摘要](../plugins/webui/static/progress.mjs#L57-L68)读取；正文、时间和不生成图片节点的检查保留。
 - 同一对 Core/WebUI 在隔离 Firefox 中对照：仅改正三处标题定位的旧入口与迁出后的旅程均按同一顺序通过 21 项检查，包括禁用后的模型输入、长回复向下分页、向上补读和折叠释放。两次均读到修订 3，有 4 个回环模型请求、0 次探测；当时跳转到相同片段，未证明浏览器换了文档。两张截图分别为 1440×914 和 500×914，不算 438 CSS px 验收。默认旅程和产品未改。
 - **进度汇报的 438 CSS px 窄图。** [窄屏取景](../scripts/browser_smoke_progress.py#L94-L103)核对原会话与人工汇报修订 3，并要求折叠摘要的标题和时间完整可见、未被遮挡；这里显示的是上次保存的汇报，不代表重新生成。PNG 从 500×914 校正为实测 **438×611**，桌面图仍为 1440×914。对照上一轮同版基线，21 项检查同名同序通过，仍为 4 次回环模型请求、0 次探测。隔离 Firefox 的 8 个负例均未通过新检查：旧检查也会拒绝多余图片，但会放过错误宽度、旧修订、错标题、空时间、隐藏时间、模态遮挡和已展开的摘要。
 
@@ -231,7 +235,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-automation-journey"></a>
 
-**自动化烟测按需加载。** 只有 `PA_SMOKE_AUTOMATIONS=1` 选中[该分支](../scripts/browser_smoke_webui.py#L918-L920)时，主驱动才加载[自动化旅程](../scripts/browser_smoke_automations.py)。旅程接收观察器，不再接收未使用的工作区、下载目录、Core 句柄和临时目录。回环模型夹具仍由原入口管理；[一次性任务刷新](#browser-smoke-automation-reload)与[周期任务窄图](#browser-smoke-automation-card-width)沿用原验收口径。
+**自动化烟测按需加载。** 只有 `PA_SMOKE_AUTOMATIONS=1` 选中[该分支](../scripts/browser_smoke_webui.py#L522-L524)时，主驱动才加载[自动化旅程](../scripts/browser_smoke_automations.py)。旅程接收观察器，不再接收未使用的工作区、下载目录、Core 句柄和临时目录。回环模型夹具仍由原入口管理；[一次性任务刷新](#browser-smoke-automation-reload)与[周期任务窄图](#browser-smoke-automation-card-width)沿用原验收口径。
 - 主驱动从 3,207 行减至 3,105 行；这是职责迁移，不是删除功能。复用拆分前同一对 Core/WebUI 的隔离 Firefox 报告：17 项检查同名同序，重载后的 14 次自动化 RPC 顺序、归一化参数及关键回执一致；截图仍为 1440×914 和 438×611。两轮均为 2 次回环模型请求、0 次探测。
 
 <a id="browser-smoke-automation-delete-receipt"></a>
@@ -242,7 +246,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-jobs-journey"></a>
 
-**后台作业烟测按需加载。** 只有 `PA_SMOKE_JOBS=1` 的[原分支](../scripts/browser_smoke_webui.py#L927-L929)选中时才加载[独立作业旅程](../scripts/browser_smoke_jobs.py#L59)，主驱动净减 199 行。原人工审批、增量读取、有界等待、取消与回收、两条持久完成通知的读回保留。旧断言只要求宽度不超过 500 px，却把窄图报告为 438 px；原图实为 500×814。[现在](../scripts/browser_smoke_jobs.py#L158-L167)用共享助手确认 **438 CSS px**，滚动至同一运行中作业，核对增量输出标题及等待、取消控件完整可见；截图与实测视口都为 **438×611**，随后恢复桌面。
+**后台作业烟测按需加载。** 只有 `PA_SMOKE_JOBS=1` 的[原分支](../scripts/browser_smoke_webui.py#L502-L504)选中时才加载[独立作业旅程](../scripts/browser_smoke_jobs.py#L59)，主驱动净减 199 行。原人工审批、增量读取、有界等待、取消与回收、两条持久完成通知的读回保留。旧断言只要求宽度不超过 500 px，却把窄图报告为 438 px；原图实为 500×814。[现在](../scripts/browser_smoke_jobs.py#L158-L167)用共享助手确认 **438 CSS px**，滚动至同一运行中作业，核对增量输出标题及等待、取消控件完整可见；截图与实测视口都为 **438×611**，随后恢复桌面。
 - 使用同一对 Core/WebUI 的隔离 Firefox，对照原版与改后作业专项，共 28 项同名同序；三张图名称、顺序不变，两个桌面图仍为 1440×914。每轮一次等待返回「运行中、已到期」，一次取消返回「已取消、已回收」，对应各自作业；两条终态事件均确认已回收。均为七次回环模型请求、无探测，原有错误及清理检查通过。最终同时设置 `PA_SMOKE_JOBS=1` 与 `PA_SMOKE_DEEP=1`，仍只运行作业专项。校准仅用于带 Marionette 的烟测自有临时 Firefox；未另跑默认或深测，也未验收真实服务或旧 Core。
 
 <a id="browser-smoke-job-operator-receipts"></a>
@@ -253,12 +257,12 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-session-grants-journey"></a>
 
-**本地会话授权烟测按需加载。** `PA_SMOKE_SESSION_GRANTS=1` 的[原分支](../scripts/browser_smoke_webui.py#L939-L941)加载[双标签页旅程](../scripts/browser_smoke_session_grants.py#L203)，主驱动净减 371 行；历史正文、工具文本产物、附加根与文档/图像权限仍按原独立作用域测试。[历史、附加根](../scripts/browser_smoke_session_grants.py#L247-L276)和[执行权限](../scripts/browser_smoke_session_grants.py#L354-L360)的取景原请求 438 px，实际均为 500 px；现在核对同一授权面板的实际控件、命中位置及无横向溢出，CSS 视口和 PNG 均为 **438×611**。三张桌面图及原文档/图像三张窄图尺寸不变。
+**本地会话授权烟测按需加载。** `PA_SMOKE_SESSION_GRANTS=1` 的[原分支](../scripts/browser_smoke_webui.py#L528-L530)加载[双标签页旅程](../scripts/browser_smoke_session_grants.py#L203)，主驱动净减 371 行；历史正文、工具文本产物、附加根与文档/图像权限仍按原独立作用域测试。[历史、附加根](../scripts/browser_smoke_session_grants.py#L247-L276)和[执行权限](../scripts/browser_smoke_session_grants.py#L354-L360)的取景原请求 438 px，实际均为 500 px；现在核对同一授权面板的实际控件、命中位置及无横向溢出，CSS 视口和 PNG 均为 **438×611**。三张桌面图及原文档/图像三张窄图尺寸不变。
 - 同一对 Core/WebUI 的隔离 Firefox 前后 78 项检查、9 张图同名同序；10 次授予、9 次显式撤销的作用域、对象和成功回执一致。改后[第二个标签页](../scripts/browser_smoke_session_grants.py#L331-L336)不发授权写入，收到与前 3 笔确认撤销的授权 ID、接收会话相符的私有事件，保留已有草稿。重登录后的三种授权和记录均为空；两轮零模型请求、零探测。最终与 `PA_SMOKE_DEEP=1` 同开仍走会话授权，不另跑深测或默认。只验证隔离 UI，不改变[历史授权待决语义](#history-grant-decision)，不覆盖跨工作区或真实服务。
 
 <a id="browser-smoke-global-grants-journey"></a>
 
-**全局资料库客户端授权烟测按需加载。** `PA_SMOKE_GRANTS=1` 由[原分支](../scripts/browser_smoke_webui.py#L945-L947)加载[独立旅程](../scripts/browser_smoke_global_grants.py#L30)，主驱动净减 96 行。使用相同 Core/WebUI 构件的隔离 Firefox，保留原 30 项顺序（归一化临时 ID），新增副页窄屏检查。授予仍是一次请求中的读、写两项，按写→读分别撤销：副页收到同 ID 的事件，撤写保留草稿，撤读清空全局内容和草稿。重登录不继承授权或记录，两轮零会话、零模型请求、零探测。
+**全局资料库客户端授权烟测按需加载。** `PA_SMOKE_GRANTS=1` 由[原分支](../scripts/browser_smoke_webui.py#L534-L536)加载[独立旅程](../scripts/browser_smoke_global_grants.py#L30)，主驱动净减 96 行。使用相同 Core/WebUI 构件的隔离 Firefox，保留原 30 项顺序（归一化临时 ID），新增副页窄屏检查。授予仍是一次请求中的读、写两项，按写→读分别撤销：副页收到同 ID 的事件，撤写保留草稿，撤读清空全局内容和草稿。重登录不继承授权或记录，两轮零会话、零模型请求、零探测。
 - 旧断言可能采用点击之前的列表。[现在](../scripts/browser_smoke_global_grants.py#L9-L27)只验原生点击边界后的第一条 `grant.list`：HTTP 200、无有效授权、四条历史与两笔原授权 ID 一致；[副页证据](../scripts/browser_smoke_global_grants.py#L102-L126)在关页前采集，观察区间只见 `grant.list`，无资料库读取或授权写入。离线执行原、新断言，五种原来误过的陈旧、错配或非当前登录保留回执现被拒绝。
 - [两张窄图](../scripts/browser_smoke_global_grants.py#L108-L119)由 500×814 改成实测 **438×611**，核对可见的最新撤读记录及仍选中全局范围的清空态，两张桌面图尺寸不变。最终与 `PA_SMOKE_DEEP=1` 同开仍走该专项，不另跑默认或深测；只验证[当前登录的客户端授权](implementation/kb-reuse.md#两级范围与-grant)，不改产品、模型授权或跨客户端规则。
 
@@ -275,13 +279,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-workspace-lifecycle-receipts"></a>
 
-**工作区归档与恢复：同一次原生确认、回执和独立读回。** [隔离旅程](../scripts/browser_smoke_workspace_lifecycle.py#L57-L88)使用真实按钮和各自完整的原生警告；归档、恢复都先取消，取消窗口不能有生命周期写入，独立只读客户端须仍看到原状态。在[可信点击的捕获阶段](../scripts/browser_smoke_webui.py#L312-L343)设置请求游标，拒绝早到写入；确认后各只允许一笔成功写入，绑定同一目录和工作区、不同操作 ID、预期修订及新修订（1 → 2 → 3）。需要手工恢复，由回执和原会话的停止状态分别检查。独立 `workspace.get` 与回执一致；[不选会话的副标签页](../scripts/browser_smoke_workspace_lifecycle.py#L197-L226)自动读回同一工作区的两次新修订，且没有写入。这里不测重启后的恢复或通知投递次数。
+**工作区归档与恢复：同一次原生确认、回执和独立读回。** [隔离旅程](../scripts/browser_smoke_workspace_lifecycle.py#L57-L88)使用真实按钮和各自完整的原生警告；归档、恢复都先取消，取消窗口不能有生命周期写入，独立只读客户端须仍看到原状态。在[可信点击的捕获阶段](../scripts/browser_smoke_browser.py#L115-L146)设置请求游标，拒绝早到写入；确认后各只允许一笔成功写入，绑定同一目录和工作区、不同操作 ID、预期修订及新修订（1 → 2 → 3）。需要手工恢复，由回执和原会话的停止状态分别检查。独立 `workspace.get` 与回执一致；[不选会话的副标签页](../scripts/browser_smoke_workspace_lifecycle.py#L197-L226)自动读回同一工作区的两次新修订，且没有写入。这里不测重启后的恢复或通知投递次数。
 
 同一对构件的正常 Firefox 路径通过 33 项，旧 32 项保序，新增恢复取消；四张截图同名同尺寸（桌面 1440×914、窄屏 438×611）。两种实跑反例均让旧判定退出 0、新判定拒绝：一是重复发送成功的恢复操作，两笔收到相同幂等回执；二是在按下鼠标时先发出唯一恢复请求，随后真实点击并接受弹框但不再发送。后者在提前采样的版本仍通过，改为可信点击采样后明确拒绝。12 项定向测试通过；保持临时项目文件、资料、原会话只读回放和附加目录撤权的原有检查。无模型尝试或探测；不改产品、授权策略、默认旅程或 Office。
 
 <a id="browser-smoke-workbench-scoped-reload"></a>
 
-**多工作区工作台：两处刷新都须换成新文档。** [原浏览器旅程](../scripts/browser_smoke_workbench.py#L802-L830)先关闭 B 标签回到 A 会话，稍后在 A 改名。旧版两次导航到相同地址都通过，但文档时间原点没变，且旧文档本就带有 `reload` 类型。两处现在共享[真实刷新与读回](../scripts/browser_smoke_workbench.py#L443-L504)，要求时间原点变化，恢复原完整地址、工作区、唯一选中的会话和已保存标题，不能靠标题或导航类型单独判定。
+**多工作区工作台：两处刷新都须换成新文档。** [原浏览器旅程](../scripts/browser_smoke_workbench.py#L765-L793)先关闭 B 标签回到 A 会话，稍后在 A 改名。旧版两次导航到相同地址都通过，但文档时间原点没变，且旧文档本就带有 `reload` 类型。两处现在共享[真实刷新与读回](../scripts/browser_smoke_workbench.py#L406-L467)，要求时间原点变化，恢复原完整地址、工作区、唯一选中的会话和已保存标题，不能靠标题或导航类型单独判定。
 
 每次刷新前后分别鉴权读取 A、B 各自的会话状态和完整转录。A 的两条纯文本按事件 ID、序号、原始时间和未截断正文，与转录区全部直属行逐条核对；B 可以显示在侧栏，但不能被选中或混入 A 的消息。两个窗口内输入、已完成运行和转录不变，回环模型端点无新增请求。中间允许既有的 A 改名；改名后的标题可恢复，原消息与时间标签及 B 的读回仍一致。
 
@@ -353,7 +357,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-conversation-layout-journey"></a>
 
-**对话与模型检查器布局（已拆出并校正窄屏取景）**：[主流程](../scripts/browser_smoke_webui.py#L3121-L3129)在五次合成请求和一次探测结束后、默认设置之前进入[布局旅程](../scripts/browser_smoke_conversation_layout.py#L6-L12)。旧 Firefox 收到 420×900 的外窗请求，两张窄图却都是 500×814。现在主对话和打开模型检查器的画面各自等待实际 CSS 宽度为 420，再用[同次实测宽高核对 PNG](../scripts/browser_smoke_webui.py#L455-L479)；保留原有对话跟底，尺寸不符不登记，结束或失败均恢复桌面窗口。[回归测试](../scripts/test_browser_smoke_webui.py#L738-L785)覆盖原生与受限窗口、两次独立测量、尺寸不符和异常还原。
+**对话与模型检查器布局（已拆出并校正窄屏取景）**：[主流程](../scripts/browser_smoke_webui.py#L3121-L3129)在五次合成请求和一次探测结束后、默认设置之前进入[布局旅程](../scripts/browser_smoke_conversation_layout.py#L6-L12)。旧 Firefox 收到 420×900 的外窗请求，两张窄图却都是 500×814。现在主对话和打开模型检查器的画面各自等待实际 CSS 宽度为 420，再用[同次实测宽高核对 PNG](../scripts/browser_smoke_browser.py#L315-L323)；保留原有对话跟底，尺寸不符不登记，结束或失败均恢复桌面窗口。[回归测试](../scripts/test_browser_smoke_webui.py#L738-L785)覆盖原生与受限窗口、两次独立测量、尺寸不符和异常还原。
 - 同一对 Core/WebUI 二进制、仅回环的默认 Firefox：两张窄图的 CSS 视口与 PNG 均为 **420×611**。正文宽 383 px，按可用空间居中；页脚可用宽与滚动宽均为 392 px，六项指标均位于发送按钮旁，没有横向溢出。桌面两图仍为 1440×914，正文宽 752 px。[共同留白与阅读宽度](#browser-smoke-horizontal-spacing)、[页脚指标](#browser-smoke-composer-pulse)、模型控件可读和齿轮不遮挡字段的检查均保留。
 - 对照前次报告，525 项检查同序通过，99 张图同名同序，只有这两张尺寸改变（未比像素）；当时设置中心的窄图仍是 500×814，见[后续独立校正](#browser-smoke-settings-layout-width)。全程 16 次合成模型请求（含一次预期 503）、两次探测，零页面或清理错误；未改产品布局，未连接真实 Provider。
 
@@ -390,7 +394,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 仅运行设置布局段的隔离 Firefox：改前、改后均为 35 项同序检查，10 张 PNG 同名同序同尺寸；改后菜单实测 **420×611**。同一布局函数接收空页签时，不开弹窗、不截图，仍测得 420×611。保留 500px 宽，或在正确宽度把菜单移到输入区，两种反例都失败且不写成功尺寸，退出后均恢复桌面。15 项相关单测通过；未进入 Provider 目录操作，未发模型请求或探测，不据此验收整条默认旅程或旧 Core。
 
-**布局脚本归属（task-127）**：[默认对话框](../scripts/browser_smoke_settings_layout.py#L14-L112)和[表单对齐专测](#browser-smoke-form-alignment-width)现共用一个模块，但仍是两个独立入口。[默认入口](../scripts/browser_smoke_catalog_settings.py#L40-L56)按能力选择页签并决定是否继续目录业务；[专测入口](../scripts/browser_smoke_webui.py#L862-L863)只在显式开启时传入原观察器。三个函数体（含 JS）和运行依赖对照迁移前一致，19 项聚焦单测通过。
+**布局脚本归属（task-127）**：[默认对话框](../scripts/browser_smoke_settings_layout.py#L14-L112)和[表单对齐专测](#browser-smoke-form-alignment-width)现共用一个模块，但仍是两个独立入口。[默认入口](../scripts/browser_smoke_catalog_settings.py#L40-L56)按能力选择页签并决定是否继续目录业务；[专测入口](../scripts/browser_smoke_webui.py#L455-L456)只在显式开启时传入原观察器。三个函数体（含 JS）和运行依赖对照迁移前一致，19 项聚焦单测通过。
 
 同一对二进制的隔离 Firefox 中，表单段 10 项同序通过，五档几何与两张 PNG 的名称、尺寸不变。试验性地从表单末页直接接默认段时，首个 Provider 页的滚动复位断言未通过；不把这次串联记作成功。按原前置条件从新会话只运行默认布局段，35 项检查和 10 张 PNG 的名称、顺序、尺寸与上轮一致，关窗后菜单仍为 420×611。未比像素，未进入目录写操作；两次均无模型请求或探测，未重跑整条默认旅程。
 
@@ -429,13 +433,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-export-native-confirm"></a>
 
-**敏感归档导出：等待真实原生警告才允许确认。** 旧导出烟测用固定返回值替代弹框。[导出动作](../scripts/browser_smoke_kb_export.py#L12-L17)只在真实点击导出按钮时[启用原生确认](../scripts/browser_smoke_webui.py#L398-L426)，要求警告确实说明是当前工作区的敏感原文、临时归档且不是完整备份；[不匹配的弹框会取消而非接受](../scripts/browser_smoke_webui.py#L428-L446)。选择取消没有发出启动请求，服务端和下载目录均未新增 ZIP。两次接受各收到一笔与本次工作区和操作 ID 匹配的成功回执，均就绪；仍只下载第一份，与服务端 ZIP 的字节及 SHA-256 一致。
+**敏感归档导出：等待真实原生警告才允许确认。** 旧导出烟测用固定返回值替代弹框。[导出动作](../scripts/browser_smoke_kb_export.py#L12-L17)只在真实点击导出按钮时[启用原生确认](../scripts/browser_smoke_browser.py#L201-L229)，要求警告确实说明是当前工作区的敏感原文、临时归档且不是完整备份；[不匹配的弹框会取消而非接受](../scripts/browser_smoke_browser.py#L231-L249)。选择取消没有发出启动请求，服务端和下载目录均未新增 ZIP。两次接受各收到一笔与本次工作区和操作 ID 匹配的成功回执，均就绪；仍只下载第一份，与服务端 ZIP 的字节及 SHA-256 一致。
 
 隔离 Firefox 默认旅程通过 536 项检查；对照既有默认报告，忽略临时 ID 后同名同序，99 张图的名称、顺序和尺寸不变，仍为 16 次合成模型请求和 2 次探测。另用同一开发配对验证：固定返回取消仍满足旧检查，但新检查拒绝无弹框；实际出现的不相关确认也被取消，两者均未产生导出请求或新 ZIP。[离线回归](../scripts/test_browser_smoke_kb_export.py)还拒绝重复启动和串范围／操作的回执。只验收工作区临时归档的启动确认，未改产品、授权或布局，不算全局导出、进行中取消、多页下载或备份恢复验收。
 
 <a id="browser-smoke-kb-export-download-receipt"></a>
 
-**敏感归档：必须在真实点击后读取同一份 ZIP。** 旧门禁只核对最终文件。在隔离 Firefox 中让第一份归档就绪时提前下载，再拦截真实按钮点击的页面处理；旧报告仍通过。新的[下载检查](../scripts/browser_smoke_kb_export.py#L101-L126)在点击前拒绝任何资产请求或新文件，并用[可信点击游标](../scripts/browser_smoke_webui.py#L312-L343)排除预检和点击之间的提前读取。[分块校验](../scripts/browser_smoke_export_assets.py#L14-L39)要求每笔成功回执属于同一工作区、导出 ID、摘要及大小，偏移连续且最后一块才到 EOF。[观察器](../scripts/browser_smoke_webui.py#L645-L666)只记解码长度，不把 ZIP 的 Base64 留在浏览器证据里，不改变页面收到的响应。
+**敏感归档：必须在真实点击后读取同一份 ZIP。** 旧门禁只核对最终文件。在隔离 Firefox 中让第一份归档就绪时提前下载，再拦截真实按钮点击的页面处理；旧报告仍通过。新的[下载检查](../scripts/browser_smoke_kb_export.py#L101-L126)在点击前拒绝任何资产请求或新文件，并用[可信点击游标](../scripts/browser_smoke_browser.py#L115-L146)排除预检和点击之间的提前读取。[分块校验](../scripts/browser_smoke_export_assets.py#L14-L39)要求每笔成功回执属于同一工作区、导出 ID、摘要及大小，偏移连续且最后一块才到 EOF。[观察器](../scripts/browser_smoke_browser.py#L385-L391)只记解码长度，不把 ZIP 的 Base64 留在浏览器证据里，不改变页面收到的响应。
 
 - 同样的提前下载反例改后在真实点击前被拒（退出 1）。聚焦 Firefox 用合成正文生成 78,747 字节 ZIP，按 **65,536＋13,211** 字节两页下载；正文逐字节还原，ZIP 与服务端文件及摘要一致，第二份归档就绪和取景后没有额外资产请求或下载。两次隔离探针及旧反例均无模型请求、探测、页面或清理错误。
 - 同构件的默认 Firefox 退出 0，一页读完 11,936 字节。对照留存默认报告，原 537 项检查同序（归一化临时 ID），加两项下载约束共 539 项；99 张 PNG 同名、同序、同尺寸，导出窄图仍为 438×611。两次原生接受、一次取消、ZIP 清单核验及全程 16 次回环模型请求、2 次探测不变。11 项定向单测通过。仅验当前隔离工作区导出；未改产品，未运行完整深测、真实旧 Core、Office、全局导出或备份恢复。
@@ -459,7 +463,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-default-session-actions"></a>
 
-**默认会话操作：回执必须属于这次原生点击。** 历史搜索与原文读取各自在[目标点击发生时](../scripts/browser_smoke_webui.py#L335-L363)开始计数。助手、用户各需一笔新搜索和一笔新读取；[校验](../scripts/browser_smoke_session_history.py#L18-L115)把当前会话、关键词、点中的事件、非空 SHA-256 以及界面原文串起来。[回收站删除检查](../scripts/browser_smoke_session_lifecycle.py#L40-L65)要求实际确认前没有任何会话生命周期写入，取消后独立读回的元数据不变；确认后只认本次会话的一笔成功删除，并与存储读回对账。失败或未完成的请求也计入窗口，保留恢复后不自动运行的检查。
+**默认会话操作：回执必须属于这次原生点击。** 历史搜索与原文读取各自在[目标点击发生时](../scripts/browser_smoke_browser.py#L115-L146)开始计数。助手、用户各需一笔新搜索和一笔新读取；[校验](../scripts/browser_smoke_session_history.py#L18-L115)把当前会话、关键词、点中的事件、非空 SHA-256 以及界面原文串起来。[回收站删除检查](../scripts/browser_smoke_session_lifecycle.py#L40-L65)要求实际确认前没有任何会话生命周期写入，取消后独立读回的元数据不变；确认后只认本次会话的一笔成功删除，并与存储读回对账。失败或未完成的请求也计入窗口，保留恢复后不自动运行的检查。
 
 [历史搜索](../scripts/test_browser_smoke_webui.py#L842-L960)和[取消／确认删除](../scripts/test_browser_smoke_webui.py#L1024-L1106)的离线回归覆盖旧回执、错主体、错事件、缺指纹、额外请求及实际点击前排队的写入。默认隔离 Firefox 完整通过 532 项检查，99 张图；历史正文窄图的 CSS 视口和 PNG 都是 **438×611**。两次搜索和两次读取未增加模型请求或探测；默认全程 16 次合成模型尝试、2 次探测、零页面错误。没有改产品或授权；没有重跑旧版 Core、Office 或完整深测。
 
@@ -544,7 +548,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 [离线回归](../scripts/test_browser_smoke_webui.py#L1022-L1078)覆盖探针异常及非布尔返回。四种受控中断中，旧版两个出口均出现合成标记，新版均无；隔离 Firefox 的原生确认框仍只被取消一次。**当时的完整深测未通过**：同一对 Core/WebUI 二进制上，旧版在等待设置保存时阻塞，新版记为 `harness conflict`，两次最终都在点击资料库页签时退出 1。[双窗口 Harness 冲突](#browser-smoke-deep-harness-conflict)在后续单独验收。未将已登记的检查条数当作通过数；默认模式复用既有基线，未重跑。
 
-显式请求的深测被阻塞时，后续独立检查仍会执行。若它们成功，[WebUI 入口](../scripts/browser_smoke_webui.py#L955-L960)恢复阻塞阶段并登记固定错误；[总入口](../scripts/browser_smoke.py#L1294-L1297)保留失败结论，进程退出 1，不为这次阻塞额外采集异常原文、DOM 或截图。若后续检查本身失败，顶层仍报告后一次失败，原阻塞保留在 `deep` 字段。[回归用例](../scripts/test_browser_smoke_webui.py#L1297-L1351)区分整段阻塞、单项能力跳过和未请求深测。
+显式请求的深测被阻塞时，后续独立检查仍会执行。若它们成功，[WebUI 入口](../scripts/browser_smoke_webui.py#L547-L550)恢复阻塞阶段并登记固定错误；[总入口](../scripts/browser_smoke.py#L1294-L1297)保留失败结论，进程退出 1，不为这次阻塞额外采集异常原文、DOM 或截图。若后续检查本身失败，顶层仍报告后一次失败，原阻塞保留在 `deep` 字段。[回归用例](../scripts/test_browser_smoke_webui.py#L1297-L1351)区分整段阻塞、单项能力跳过和未请求深测。
 
 隔离 Firefox 中注入同一次阻塞，并让后一项独立检查通过：修订前报告成功、退出 0，修订后报告失败、退出 1。未请求深测和回放既有成功分项回执均退出 0；同时注入后段故障时退出 1，并保留后段原因。这里验证的是报告和退出码，不是整轮深测通过。
 
@@ -716,7 +720,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-team-viewport-restore"></a>
 
-**Team 窄屏取景失败后恢复桌面**：[只读队列](#browser-smoke-team-narrow-journey)、[空闲活动](#browser-smoke-team-narrow-activity-journey)和主驱动内的[卡片回调 `capture_narrow_team_cards`](../scripts/browser_smoke_default_journey.py#L300-L338)都用 [`narrow_viewport`](../scripts/browser_smoke_viewport.py#L30-L42)。它调用 [`Browser.set_narrow_viewport`](../scripts/browser_smoke_webui.py#L261-L273)校准实际 CSS 宽度；退出时按需还原缩放，即使还原报错也尝试恢复 1440×1000 外窗。修复前，前两处取景失败会跳过恢复，卡片批次在设置窄屏或还原缩放时报错也可能留下窄窗；修复不把失败取景记为通过。
+**Team 窄屏取景失败后恢复桌面**：[只读队列](#browser-smoke-team-narrow-journey)、[空闲活动](#browser-smoke-team-narrow-activity-journey)和主驱动内的[卡片回调 `capture_narrow_team_cards`](../scripts/browser_smoke_default_journey.py#L300-L338)都用 [`narrow_viewport`](../scripts/browser_smoke_viewport.py#L30-L42)。它调用 [`Browser.set_narrow_viewport`](../scripts/browser_smoke_browser.py#L43-L55)校准实际 CSS 宽度；退出时按需还原缩放，即使还原报错也尝试恢复 1440×1000 外窗。修复前，前两处取景失败会跳过恢复，卡片批次在设置窄屏或还原缩放时报错也可能留下窄窗；修复不把失败取景记为通过。
 
 [故障回归](../scripts/test_browser_smoke_webui.py#L1008-L1038)分别中断队列读取和活动布局检查，验证原异常传出、缩放与桌面窗口均还原。卡片回调另经离线故障注入。复用同二进制的前次默认报告，隔离 Firefox 的 530 项检查同序通过，99 张 PNG 同名同序同尺寸，其中 9 张 Team 窄图均为 438×611（未比像素）。本项只改烟测，不改 Team 派发或产品布局。
 
@@ -816,7 +820,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-saved-revision-438"></a>
 
-**保存修订的真实 438px 取景（已修正）**：[本段取景](../scripts/browser_smoke_kb_workspace.py#L187-L216)共用 Team 已有的 [Firefox 视口校准](../scripts/browser_smoke_webui.py#L241-L249)；直接请求 438px 被 Headless Firefox 钳到 500px 时，584px 外窗配合 4/3 的浏览器缩放得到实际 438 CSS px。分别滚动到保存的正文差异与原文，验证两处可读、页面与详情无横溢；[保留原文滚位的 PNG](../scripts/browser_smoke_webui.py#L427-L448)用实际视口核对字节头。退出恢复桌面并关闭清空，此过程不读写资料库。不改产品 CSS、协议或[布局红线](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
+**保存修订的真实 438px 取景（已修正）**：[本段取景](../scripts/browser_smoke_kb_workspace.py#L187-L216)共用 Team 已有的 [Firefox 视口校准](../scripts/browser_smoke_browser.py#L43-L55)；直接请求 438px 被 Headless Firefox 钳到 500px 时，584px 外窗配合 4/3 的浏览器缩放得到实际 438 CSS px。分别滚动到保存的正文差异与原文，验证两处可读、页面与详情无横溢；[保留原文滚位的 PNG](../scripts/browser_smoke_browser.py#L299-L323)用实际视口核对字节头。退出恢复桌面并关闭清空，此过程不读写资料库。不改产品 CSS、协议或[布局红线](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
 
 - 同一套隔离 Core/WebUI 的完整默认 Firefox 前后各通过 519 项，99 张截图的名称和顺序一致；只有本段第 312 项检查和对应 PNG 的尺寸有意改变（500×814 → 438×611），已验收的 Team 窄屏及后续旅程不变。聚焦通过 22 项：`matchMedia` 验证实际 438 CSS px，正文差异与 91 字节原文各在可读的滚位，无横溢；截图保留原文滚位，预期宽度错误设为 500px 时拒绝落图。取景与关闭零新增 KB RPC；先前显式详情／原文读取仍各一次，独立读回确认两次回执、条目和提案未变。恢复 1440×914 的实际桌面视口，关闭清空。聚焦零模型请求和探测；整程仍为 16 次合成尝试（一次预期 503）、2 次探测，无页面或清理错误。52 项脚本单测通过，未运行旧 Core 或深测。
 
@@ -844,7 +848,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-evidence-editor-438"></a>
 
-**已填充证据编辑器的真实 438px 取景**：[本段](../scripts/browser_smoke_kb_workspace.py#L327-L348)复用[Firefox 视口校准](../scripts/browser_smoke_webui.py#L244-L252)，通过 `innerWidth` 和 `matchMedia` 验证实际为 438 CSS px。在设置面板内将已填充行的控件区居中，检查四个表单控件都在可见区域内，主文档、面板和编辑器无横溢；[截图](../scripts/browser_smoke_webui.py#L430-L451)保留滚位并用实测视口核对 PNG 头，随后恢复桌面。只修这一张已填充编辑器的窄屏取景，不动另外两张资料库窄屏图、候选的提交／审批、产品 CSS 或[视觉红线](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
+**已填充证据编辑器的真实 438px 取景**：[本段](../scripts/browser_smoke_kb_workspace.py#L327-L348)复用[Firefox 视口校准](../scripts/browser_smoke_browser.py#L43-L55)，通过 `innerWidth` 和 `matchMedia` 验证实际为 438 CSS px。在设置面板内将已填充行的控件区居中，检查四个表单控件都在可见区域内，主文档、面板和编辑器无横溢；[截图](../scripts/browser_smoke_browser.py#L299-L323)保留滚位并用实测视口核对 PNG 头，随后恢复桌面。只修这一张已填充编辑器的窄屏取景，不动另外两张资料库窄屏图、候选的提交／审批、产品 CSS 或[视觉红线](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
 
 - 同一套隔离 Core/WebUI 的聚焦前后各通过 28 项（27 项准备、1 项目标）。旧检查虽通过，实测视口及 PNG 同为 500×814，精确 438px 媒体查询不成立。一次校准后按整行居中的试跑测到 438 CSS px，但最后一格被面板底边裁切，检查正确拒绝且未写图。改为居中控件区后，取景实测为 438×611、精确媒体查询成立，四个控件横向无裁切、纵向均在面板范围内，截图前后滚位不变。11 个受控断言反例（含旧宽度、横溢与实测裁切）均被拒绝。
 - 两侧均恢复 1440×914 和缩放 1，同一行仍保留只改 locator 的四个草稿值。每侧四次独立认证读回确认 active 修订 4 的 Core 证据 ID、原 locator 和四条正式历史均不变。取景段无浏览器 `kb.*` 调用；聚焦无模型请求、探测、页面或清理错误。
@@ -895,7 +899,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-review-438"></a>
 
-**工作区资料库审核队列与详情的真实 438px 取景（已校正）**：[公共审核段](#browser-smoke-kb-review-layout-journey)复用[既有 Firefox 视口校准](../scripts/browser_smoke_webui.py#L242-L255)。两条原检查现在要求 `innerWidth` 和精确媒体查询都为 438 CSS px；在设置面板内分别定位同一已拒绝提案的队列卡片与正文差异，保留无横溢检查。PNG 保留滚位，与实测视口校对；退出该段后恢复后续证据和条目取景使用的原窄窗。不改产品 CSS、能力门、读写或[视觉红线](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
+**工作区资料库审核队列与详情的真实 438px 取景（已校正）**：[公共审核段](#browser-smoke-kb-review-layout-journey)复用[既有 Firefox 视口校准](../scripts/browser_smoke_browser.py#L43-L55)。两条原检查现在要求 `innerWidth` 和精确媒体查询都为 438 CSS px；在设置面板内分别定位同一已拒绝提案的队列卡片与正文差异，保留无横溢检查。PNG 保留滚位，与实测视口校对；退出该段后恢复后续证据和条目取景使用的原窄窗。不改产品 CSS、能力门、读写或[视觉红线](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
 
 - 同哈希、仅回环的聚焦 Firefox 前后各通过 34 项准备检查及原 2 项目标检查。旧检查虽通过，两张图和实际视口均为 500×814，精确媒体查询不成立；改后两图均为 438×611，目标卡片及当前／候选正文均在设置面板可见范围内，中心命中且截图不改变滚位。将视口恢复为 500×814 后，两条新断言都拒绝。桌面图仍为 1440×914。
 
@@ -921,7 +925,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-empty-evidence-438"></a>
 
-**工作区资料库空证据候选的真实 438px 取景（已校正）**：[审核之后的空态取景](#browser-smoke-kb-empty-evidence-layout-journey)复用[既有 Firefox 视口校准](../scripts/browser_smoke_webui.py#L248-L256)，按实测尺寸截图并保留滚位，再恢复后续桌面取景。保留原检查和图名，验证无横溢，以及空草稿行和启用、添加、重置三个原生控件在面板内可见、可达。沿用上游已判明的能力：不支持时要求编辑器隐藏，不做空态几何检查。不改产品、能力门、已填充编辑器、审核或条目列表取景。
+**工作区资料库空证据候选的真实 438px 取景（已校正）**：[审核之后的空态取景](#browser-smoke-kb-empty-evidence-layout-journey)复用[既有 Firefox 视口校准](../scripts/browser_smoke_browser.py#L43-L55)，按实测尺寸截图并保留滚位，再恢复后续桌面取景。保留原检查和图名，验证无横溢，以及空草稿行和启用、添加、重置三个原生控件在面板内可见、可达。沿用上游已判明的能力：不支持时要求编辑器隐藏，不做空态几何检查。不改产品、能力门、已填充编辑器、审核或条目列表取景。
 
 - 同哈希、仅回环的聚焦 Firefox 前后各通过 34 项准备、2 项审核取景和原 1 项空态检查。旧检查在实际 500×814、空态尚不可见时也通过，随后的 PNG 仍为 500×814；新版在实际 438 CSS px 且精确媒体查询匹配时通过，空行及控件中心均命中，PNG 为 438×611，截图未改变滚位。两侧均恢复 1440×914。新版拒绝 500px、支持时隐藏／缺空行／禁用添加和不支持却可见；受控的隐藏分支通过，不等同于旧 Core 全流程验收。
 
@@ -947,7 +951,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-tagged-list-438"></a>
 
-**工作区资料库标签列表的真实 438px 取景（已校正）**：[窄屏列表段](../scripts/browser_smoke_kb_workspace.py#L513-L537)复用[既有 Firefox 视口校准](../scripts/browser_smoke_webui.py#L248-L256)，用一项检查把已选条目 ID 绑定到[原生列表卡片](../plugins/webui/static/views/kb.mjs#L790-L813)，验证标题、标签名和「打开详情」在面板内可见、可达且无横溢。保留滚位，按实测尺寸核对同名 PNG，再恢复桌面。两张桌面图、另一张非列表标签窄图及后续分页、过滤和搜索原样保留；不为取景点击条目，不改产品或[视觉红线](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
+**工作区资料库标签列表的真实 438px 取景（已校正）**：[窄屏列表段](../scripts/browser_smoke_kb_workspace.py#L513-L537)复用[既有 Firefox 视口校准](../scripts/browser_smoke_browser.py#L43-L55)，用一项检查把已选条目 ID 绑定到[原生列表卡片](../plugins/webui/static/views/kb.mjs#L790-L813)，验证标题、标签名和「打开详情」在面板内可见、可达且无横溢。保留滚位，按实测尺寸核对同名 PNG，再恢复桌面。两张桌面图、另一张非列表标签窄图及后续分页、过滤和搜索原样保留；不为取景点击条目，不改产品或[视觉红线](webui-aesthetic-plan.md#绝不可触碰的-4-条测试--烟测契约红线)。
 
 - 同哈希、仅回环 Firefox 聚焦原样前后对照，原 37 项准备及前置检查均通过。旧列表取景实际为 500×814，精确 438px 媒体查询不匹配；改后仅新增该布局检查，卡片、标题、普通标签名和按钮都在面板内且中心命中，实测与 PNG 均为 438×611，截图不改滚位。两侧都恢复 1440×914；新断言拒绝 500px、缺标签和详情按钮不可达三个反例，受控失败后仍正常复位。
 
@@ -1058,7 +1062,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 复用上轮基线，仅运行一次改后隔离 Firefox。第 421–427 项覆盖归档至恢复审计；第 83 张[归档窄图](../scripts/browser_smoke_kb_archive.py#L109-L125)从 500×814 修正为 **438×611**，只读提示和可点击的恢复按钮同时完整可见。438 CSS px 与 PNG 宽高均实测，不再固定填报。521 项检查、99 张图的名称和顺序均未变，其他 98 张尺寸未变（未比像素），无页面或清理错误。54 项脚本单测和 15 项同版前端归档测试通过；前端用本机 Node 单进程执行，未运行旧 Core 或 Office。
 
-**归档与恢复不再自动同意。** 两个动作与[敏感归档导出](#browser-smoke-kb-export-native-confirm)共用[原生确认助手](../scripts/browser_smoke_webui.py#L398-L426)，移除横跨归档、只读检查和恢复的无条件同意替身。真实按钮分别等到各自的完整警告才接受；各自只允许一个 HTTP 200 回执，回执须匹配 workspace 和本次操作 ID。回读、审计、无能力分支和窄屏检查保留。
+**归档与恢复不再自动同意。** 两个动作与[敏感归档导出](#browser-smoke-kb-export-native-confirm)共用[原生确认助手](../scripts/browser_smoke_browser.py#L201-L229)，移除横跨归档、只读检查和恢复的无条件同意替身。真实按钮分别等到各自的完整警告才接受；各自只允许一个 HTTP 200 回执，回执须匹配 workspace 和本次操作 ID。回读、审计、无能力分支和窄屏检查保留。
 
 - 同一套临时 Core/WebUI 和隔离 Firefox 中执行旧版的原断言：它在不显示原生弹框的情况下仍通过并归档一次。用固定返回拒绝的替身制造无弹框时，新版不把它计作确认，且这次未写入；真正取消归档或恢复也不发送生命周期写入，界面状态不变。四次按钮点击均为可信事件，探针没有模型请求或探测。
 - 改后默认隔离 Firefox 通过 536 项，对照留存报告，归一化临时 ID 后顺序一致，99 张截图同名同序同尺寸，归档窄图仍为 438×611。既有导出的原生取消一次、确认两次与 ZIP 校验保留；默认全程仍为 16 次合成模型请求、2 次探测。两轮 Core 构件不同，此处是报告结构比对，不是同构件重跑。未改产品或权限，不算整个工作区生命周期、全局资料库或旧 Core 验收。
@@ -1098,7 +1102,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-prompt-input"></a>
 
-**提示词输入烟测（已修复）**：会话恢复对账后，输入控件可能仍短暂禁用。[键入助手](../scripts/browser_smoke_webui.py#L348-L356)只复用原有有界等待，等元素启用后按原文发送 WebDriver 键入，不要求文件选择控件有可见布局盒。[顺序回归](../scripts/test_browser_smoke_webui.py#L24-L45)在旧助手上会因抢先键入失败；不改产品、既有断言或视觉边界。
+**提示词输入烟测（已修复）**：会话恢复对账后，输入控件可能仍短暂禁用。[键入助手](../scripts/browser_smoke_browser.py#L251-L259)只复用原有有界等待，等元素启用后按原文发送 WebDriver 键入，不要求文件选择控件有可见布局盒。[顺序回归](../scripts/test_browser_smoke_webui.py#L24-L45)在旧助手上会因抢先键入失败；不改产品、既有断言或视觉边界。
 - 未加诊断的回环 Firefox 默认入口通过 12 项提示词相关检查，覆盖重连保留草稿、原文与尾空格、追加生效来源、清除恢复继承；三次 `session.prompt.set` 参数与回执逐字核对，未触发额外模型请求或探测。窄屏截图实测宽 500 px。当时完整默认入口随后停在[旧桌面对齐断言](#browser-smoke-horizontal-spacing)，未到目录设置段。
 - 已启用视觉的临时回环夹具通过原生 PNG 选择及原字节摘要检查，未发送消息或模型请求。当时完整上传模式仍停在[未启用视觉的拒绝检查](#browser-smoke-inactive-image-submit)，聚焦选择不等于完整上传旅程通过。
 
@@ -1176,7 +1180,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-settings-scroll"></a>
 
-**设置中心滚动作用域（已修复）**：保存回读和切换/收起时的复位[定位设置中心自身滚动区](../plugins/webui/static/views/settings.mjs#L904-L905)。默认及深度烟测同样只测实际滚动区；[记录写后实测位置](../scripts/browser_smoke_webui.py#L309-L313)，再与[重开位置精确比较](../scripts/browser_smoke_catalog_settings.py#L204-L220)，不把 Firefox 亚像素量化当作位置变化。不改重开、草稿或密钥处理。
+**设置中心滚动作用域（已修复）**：保存回读和切换/收起时的复位[定位设置中心自身滚动区](../plugins/webui/static/views/settings.mjs#L904-L905)。默认及深度烟测同样只测实际滚动区；[记录写后实测位置](../scripts/browser_smoke_browser.py#L179-L183)，再与[重开位置精确比较](../scripts/browser_smoke_catalog_settings.py#L204-L220)，不把 Firefox 亚像素量化当作位置变化。不改重开、草稿或密钥处理。
 - 修前真实 Firefox 证实全局选择器命中[关闭的团队观察弹窗](../plugins/webui/static/index.html#L229-L231)，读写结果都是 0；在真正的设置区写入 120，写后和重开后实测均为 119.933 px。[回读重绘回归](../plugins/webui/tests/frontend/settings.test.mjs#L1562-L1586)和[收起复位回归](../plugins/webui/tests/frontend/settings.test.mjs#L1982-L1996)均修前失败、修后通过。
 - 重建 WebUI 后，原样默认回环 Firefox 通过八个桌面/实际 500 px 窄屏页签复位检查，以及目录草稿、放弃确认、保存回读、重置、动态工具和 Ingress 表单检查。聚焦实测切页从 317 px 回到 0，保存回读保持 120 px，重开位置变化和窄屏滚动区多出 2 px 均被检出。夹具仍为五次合成模型请求、一次探测，无拒绝或流错误。
 - 当时完整默认入口随后停在[用量页旧只读断言](#browser-smoke-read-only-usage)。
@@ -1310,7 +1314,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-team-narrow-activity"></a>
 
-**438px Team 活动、完成空态与派发标签烟测（已修复）**：[默认步骤](../scripts/browser_smoke_team_activity.py#L95-L148)复用[阻塞卡片的视口校准](../scripts/browser_smoke_webui.py#L239-L247)，校验真实 438px CSS 视口。分别滚动到[现行只读活动面板](../plugins/webui/static/index.html#L95-L107)、同会话任务的 `assignment manual`／`assignment auto` 标签与完成空态，逐个验证可读且无横向溢出；任务按持久 ID 与 `team.get` 对账，空态须与成功返回空列表的 `team.completion.list` 一致。不恢复旧分配表单，不改产品或协议。
+**438px Team 活动、完成空态与派发标签烟测（已修复）**：[默认步骤](../scripts/browser_smoke_team_activity.py#L95-L148)复用[阻塞卡片的视口校准](../scripts/browser_smoke_browser.py#L43-L55)，校验真实 438px CSS 视口。分别滚动到[现行只读活动面板](../plugins/webui/static/index.html#L95-L107)、同会话任务的 `assignment manual`／`assignment auto` 标签与完成空态，逐个验证可读且无横向溢出；任务按持久 ID 与 `team.get` 对账，空态须与成功返回空列表的 `team.completion.list` 一致。不恢复旧分配表单，不改产品或协议。
 - 聚焦回环 Firefox 通过 6 项：页面／抽屉／两个区块的可视与滚动宽度为 438／438、429／429、397／397，保留完成区滚动位置的截图为 438×611，随后恢复桌面视口。7 个反例均拒绝，含宽屏、关闭活动区、不可见空态／标签、错误标签、横向溢出及错会话。布局检查期间浏览器无 Team RPC，队列、活动、领导会话输入及其他会话不变，无模型尝试、探测或页面错误。52 项 Python 烟测测试通过。
 - 当时原样默认回环 Firefox 通过 269 项，阻塞卡片和活动区截图均为 438×611；下一处[自动派发专用成员准备](#browser-smoke-team-auto-member)等待已移除的 `#settings-team-member-name`，尚未创建该成员或启动 auto 派发。仍为五次合成模型请求、一次探测，无拒绝、流错误或页面错误。
 

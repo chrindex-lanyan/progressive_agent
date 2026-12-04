@@ -24,7 +24,7 @@ def exercise_progress(ui, endpoint, token, fixture, output, report, observe):
     ui.check('progress session created', "!!document.querySelector('#session-list .is-selected')")
     ui.panel('#progress-panel')
     ui.check('progress empty state with no editorial controls', "document.querySelector('#progress-overview').textContent.includes('还没有进展汇报') && !document.querySelector('#progress-maintenance,#progress-provenance,#progress-history')")
-    from browser_smoke_workbench import Api
+    from browser_smoke_api import Api
     api = Api(endpoint, token)
     scope = {'session_id': ui.js("return document.querySelector('#session-list .is-selected')?.dataset.sessionId;")}
 

@@ -3,7 +3,7 @@ import json
 from uuid import uuid4
 
 import browser_smoke as base
-from browser_smoke_workbench import Api
+from browser_smoke_api import Api
 
 
 def member_observation_reply(n, body):

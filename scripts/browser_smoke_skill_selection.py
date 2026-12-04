@@ -10,7 +10,7 @@ import browser_smoke as base
 from browser_smoke_harness_settings import capture_skill_settings_layout, check_skill_settings_reads, open_skill_settings
 
 if TYPE_CHECKING:
-    from browser_smoke_webui import Browser
+    from browser_smoke_browser import Browser
 
 
 SKILLS_PROJECT_BODY_V1 = 'PROJECT-BODY-V1 browser fixture'
@@ -53,7 +53,7 @@ def _check_frozen(frozen: dict, reselected: str) -> None:
 
 def exercise_skill_selection(ui: Browser, endpoint: str, token: str, sid: str,
                              workspace: Path, fixture: base.Fixture) -> None:
-    from browser_smoke_workbench import Api
+    from browser_smoke_api import Api
 
     api = Api(endpoint, token)
     scope = {'session_id': sid}

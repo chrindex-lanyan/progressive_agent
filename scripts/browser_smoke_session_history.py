@@ -9,7 +9,7 @@ from browser_smoke_session_controls import reload_session_document
 from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 
 if TYPE_CHECKING:
-    from browser_smoke_webui import Browser
+    from browser_smoke_browser import Browser
 
 
 _HISTORY_RPCS = ('session.search', 'session.search.page', 'session.event.get')
@@ -289,7 +289,7 @@ def exercise_workspace_history(ui, endpoint, token, fixture, output, report, obs
     ui.type('#composer-input', base.FIRST_INPUT)
     ui.click('#send-btn')
     ui.check('workspace source contains durable visible body', "document.querySelector('#transcript-list').textContent.includes('Browser smoke complete')&&document.querySelector('#run-active').textContent==='—'")
-    from browser_smoke_workbench import Api
+    from browser_smoke_api import Api
     state = Api(endpoint, token).rpc('session.state', {'session_id': source})
     evaluations = state['approval_state']['evaluations']
     base.require(state['session']['id'] == source and state['configuration']['permission_mode'] == 'workspace-write'

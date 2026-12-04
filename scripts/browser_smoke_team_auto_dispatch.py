@@ -12,8 +12,8 @@ from uuid import uuid4
 import browser_smoke as base
 
 if TYPE_CHECKING:
-    from browser_smoke_webui import Browser
-    from browser_smoke_workbench import Api
+    from browser_smoke_browser import Browser
+    from browser_smoke_api import Api
 
 
 def exercise_auto_terminal_member(api, scope, report, fixture, expected_requests, read_fixture_team_member):

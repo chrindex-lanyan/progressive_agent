@@ -8,7 +8,7 @@ import browser_smoke as base
 from browser_smoke_export_assets import archive_calls
 from browser_smoke_usage import exercise_session_replay
 from browser_smoke_viewport import capture_viewport_target, narrow_viewport
-from browser_smoke_workbench import Api
+from browser_smoke_api import Api
 
 
 _WORKSPACE_WRITES = ('workspace.archive', 'workspace.restore')

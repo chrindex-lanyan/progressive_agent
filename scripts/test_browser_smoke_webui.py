@@ -60,7 +60,8 @@ import browser_smoke_webui as webui
 
 def assert_isolated():
     for module in ('browser_smoke_default_journey', 'browser_smoke_default_entry',
-                   'browser_smoke_approval_recovery', 'browser_smoke_team_auto_dispatch', 'browser_smoke_kb_archive'):
+                   'browser_smoke_approval_recovery', 'browser_smoke_team_auto_dispatch',
+                   'browser_smoke_kb_archive', 'browser_smoke_workbench'):
         assert module not in sys.modules, module
 
 assert_isolated()
@@ -73,6 +74,31 @@ with (TemporaryDirectory() as temporary,
     webui.exercise('driver', 'endpoint', 'token', None, None, None, None, fixture, output, report)
     automation.assert_called_once_with(browser.return_value, 'endpoint', 'token', fixture, output, report, webui.observe)
 assert_isolated()
+"""
+        process = subprocess.run([sys.executable, '-B', '-c', program], cwd=ROOT / 'scripts',
+                                 capture_output=True, text=True, timeout=15)
+        self.assertEqual(process.returncode, 0, process.stderr)
+
+    def test_shared_clients_do_not_load_entrypoints(self):
+        program = """
+import sys
+import browser_smoke_automations as automation
+from browser_smoke_api import Api
+
+for module in ('browser_smoke_workbench', 'browser_smoke_webui', 'browser_smoke_browser'):
+    assert module not in sys.modules, module
+assert automation.Api is Api
+
+import browser_smoke_webui_cross_workspace as cross_workspace
+from browser_smoke_browser import Browser, observe
+
+for module in ('browser_smoke_workbench', 'browser_smoke_webui'):
+    assert module not in sys.modules, module
+assert cross_workspace.Api is Api and cross_workspace.Browser is Browser and cross_workspace.observe is observe
+
+import browser_smoke_workbench as workbench
+assert 'browser_smoke_webui' not in sys.modules
+assert workbench.Api is Api and workbench.Browser is Browser and workbench.observe is observe
 """
         process = subprocess.run([sys.executable, '-B', '-c', program], cwd=ROOT / 'scripts',
                                  capture_output=True, text=True, timeout=15)
@@ -167,7 +193,7 @@ assert_isolated()
                             exercise_settings_entry=Mock(side_effect=reached_settings))
             with (self.subTest(env=env, extra_post=extra_post), tempfile.TemporaryDirectory() as directory,
                   patch.dict(os.environ, env, clear=True), patch.multiple(default_journey, **fixtures),
-                  patch('browser_smoke_workbench.Api')):
+                  patch('browser_smoke_api.Api')):
                 workspace, report = Path(directory), {'checks': []}
                 (workspace / 'doc.txt').write_text('before', encoding='utf-8')
                 ui = Mock()

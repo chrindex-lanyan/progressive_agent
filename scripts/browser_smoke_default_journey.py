@@ -70,7 +70,7 @@ def exercise_default_journey(ui, endpoint, token, workspace, downloads, core, te
         ui.check('selected session ' + sid, "document.querySelector('#session-list .is-selected')?.dataset.sessionId===" + json.dumps(sid))
 
     sid1 = exercise_default_entry(ui, endpoint, token, observe, count)
-    from browser_smoke_workbench import Api
+    from browser_smoke_api import Api
     api = Api(endpoint, token)
     scope_one = {'session_id': sid1}
     exercise_default_first_send(ui, api, sid1, workspace, count)

@@ -42,6 +42,40 @@ def _read_export_start(ui: Any, cursor: int) -> dict[str, Any]:
     return result
 
 
+def _asset_pages(ui: Any) -> list[dict[str, Any]]:
+    return ui.js("""return window.smokeObservations.rpc.flatMap((call,index)=>
+        call.method==='kb.export.asset'?[{...call,rpc_index:index}]:[]);""")
+
+
+def _verify_asset_pages(pages: list[dict[str, Any]], cursor: int, export_id: str,
+                        archive_bytes: int, archive_sha256: str) -> list[int]:
+    base.require(bool(pages), 'KB export download has no asset request')
+    reference = {'sha256': archive_sha256, 'bytes': archive_bytes}
+    offset, last_index = 0, cursor - 1
+    lengths = []
+    for page in pages:
+        index, params, result = page.get('rpc_index'), page.get('params'), page.get('result')
+        base.require(type(index) is int and index > last_index,
+                     'KB export asset request preceded the trusted download click or was out of order')
+        base.require(page.get('http') == 200 and not (page.get('error') or page.get('transportError'))
+                     and isinstance(params, dict) and isinstance(result, dict)
+                     and params.get('scope') == 'workspace' and params.get('export_id') == export_id
+                     and params.get('reference') == reference,
+                     'KB export asset request lacks a successful receipt for the confirmed archive')
+        size, limit, end = result.get('decoded_bytes'), params.get('limit'), result.get('next_offset')
+        base.require(type(limit) is int and 1 <= limit <= 65_536
+                     and type(size) is int and 0 < size <= limit
+                     and type(params.get('offset')) is int and params['offset'] == offset
+                     and type(result.get('bytes')) is int and result['bytes'] == archive_bytes
+                     and type(end) is int and end == offset + size and end <= archive_bytes
+                     and result.get('eof') is (end == archive_bytes),
+                     'KB export asset pages are not a contiguous bounded download with final EOF')
+        lengths.append(size)
+        offset, last_index = end, index
+    base.require(offset == archive_bytes, 'KB export asset pages do not cover the archive')
+    return lengths
+
+
 def exercise_kb_export(ui: Any, workspace: Path, downloads: Path, output: Path, report: dict[str, Any]) -> None:
     base.wait_for('KB export details available', lambda: ui.js(
         "const d=document.querySelector('#settings-kb-export-details');return !!d&&!d.hidden;"))
@@ -98,14 +132,28 @@ def exercise_kb_export(ui: Any, workspace: Path, downloads: Path, output: Path, 
     base.require(server_archive.stat().st_mode & 0o777 == 0o600,
                  'KB export server artifact is not 0600')
 
-    ui.click('#settings-kb-export-download')
-    downloaded = base.wait_for('KB export ZIP downloaded', lambda: next(
-        (p for p in downloads.glob('*.zip') if p not in existing and base.zipfile.is_zipfile(p)
-         and not list(downloads.glob('*.part'))), None))
-    base.require(hashlib.sha256(downloaded.read_bytes()).hexdigest() == archive_sha256,
-                 'KB export browser digest mismatch')
-    base.require(downloaded.read_bytes() == server_archive.read_bytes(),
-                 'KB export paged browser bytes differ from server artifact')
+    def new_downloads():
+        return set(downloads.glob('*.zip')) - existing
+
+    report['stage'] = 'KB export does not download before the explicit click'
+    base.require(not _asset_pages(ui) and not new_downloads() and not list(downloads.glob('*.part')),
+                 'KB export began downloading before the explicit click')
+    download_cursor, _ = ui.click_with_rpc_cursor('#settings-kb-export-download')
+
+    def completed_zip():
+        paths = new_downloads()
+        base.require(len(paths) <= 1, 'KB export click downloaded more than one ZIP')
+        path = next(iter(paths), None)
+        return path if path and not list(downloads.glob('*.part')) and base.zipfile.is_zipfile(path) else None
+
+    downloaded = base.wait_for('KB export ZIP downloaded', completed_zip)
+    report['stage'] = 'KB export click downloaded exactly the confirmed archive'
+    pages = _asset_pages(ui)
+    page_bytes = _verify_asset_pages(pages, download_cursor, first_export_id, archive_bytes, archive_sha256)
+    raw = downloaded.read_bytes()
+    base.require(len(raw) == archive_bytes and hashlib.sha256(raw).hexdigest() == archive_sha256,
+                 'KB export browser size or digest mismatch')
+    base.require(raw == server_archive.read_bytes(), 'KB export paged browser bytes differ from server artifact')
     with base.zipfile.ZipFile(downloaded) as bundle:
         names = set(bundle.namelist())
         required = {'manifest.json','categories.jsonl','tags.jsonl','items.jsonl',
@@ -145,6 +193,7 @@ def exercise_kb_export(ui: Any, workspace: Path, downloads: Path, output: Path, 
                      for row in proposals), 'KB export candidate relations missing')
     base.require(bool(records['revisions.jsonl']) and bool(records['relations.jsonl']),
                  'KB export revisions or relations missing')
+    report['checks'].append(report['stage'])
 
     ui.check('KB export ready offers an explicit new export', """(() => {
           const b=document.querySelector('#settings-kb-export-start');
@@ -156,7 +205,16 @@ def exercise_kb_export(ui: Any, workspace: Path, downloads: Path, output: Path, 
                  'KB export second operation was not distinct')
     second_ready = wait_kb_export_ready(second_export_id)
     base.require(len(_export_calls(ui, cancel_cursor)) == 2, 'KB export confirmation flow sent extra starts')
-    asset_calls = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.export.asset'&&x.result).length;")
+    ui.snapshot(output, 'desktop-dialog-kb-export', 1440, 1000)
+    narrow = snapshot_kb_438(
+        ui, output, 'narrow-dialog-kb-export', '438px ready export download button is visible and fits',
+        '#settings-kb-export-download', '#settings-kb-export-details',
+        "section.open && !target.disabled && target.scrollWidth<=target.clientWidth+1",
+        verify=True)
+    report['stage'] = 'KB export second ready and layout do not download another archive'
+    base.require(_asset_pages(ui) == pages and new_downloads() == {downloaded}
+                 and not list(downloads.glob('*.part')), 'KB export sent extra asset requests or downloaded again')
+    report['checks'].append(report['stage'])
     report['kb_export'] = {
         'scope': 'workspace',
         'format': first_ready.get('format'),
@@ -165,8 +223,11 @@ def exercise_kb_export(ui: Any, workspace: Path, downloads: Path, output: Path, 
         'sha256_verified': True,
         'server_file_0600': True,
         'paged_bytes_match_server': True,
-        'asset_calls': asset_calls,
-        'multi_page': asset_calls > 1,
+        'asset_calls': len(pages),
+        'asset_page_bytes': page_bytes,
+        'multi_page': len(pages) > 1,
+        'trusted_download_click': True,
+        'second_export_asset_calls': 0,
         'proposal_statuses': sorted(statuses),
         'active_candidate_evidence_relations': True,
         'cancel_confirmation_rpc_calls': 0,
@@ -179,10 +240,5 @@ def exercise_kb_export(ui: Any, workspace: Path, downloads: Path, output: Path, 
         'second_state': second_ready.get('state'),
         'not_full_backup': True,
         'automatic_upload': False,
+        'narrow_viewport_css_px': narrow,
     }
-    ui.snapshot(output, 'desktop-dialog-kb-export', 1440, 1000)
-    report['kb_export']['narrow_viewport_css_px'] = snapshot_kb_438(
-        ui, output, 'narrow-dialog-kb-export', '438px ready export download button is visible and fits',
-        '#settings-kb-export-download', '#settings-kb-export-details',
-        "section.open && !target.disabled && target.scrollWidth<=target.clientWidth+1",
-        verify=True)

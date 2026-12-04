@@ -651,6 +651,13 @@ def observe(ui):
             entry.http=http;
             entry.result=entry.method==='session.asset'&&snapshot
               ?{...snapshot,data_base64:'[temporary archive bytes omitted]'}:snapshot;
+            if(entry.method==='kb.export.asset'&&snapshot){
+              // Record page length for the download receipt without retaining the sensitive ZIP.
+              const {data_base64,...metadata}=snapshot;
+              let decoded_bytes=null;
+              try{if(typeof data_base64==='string')decoded_bytes=window.atob(data_base64).length;}catch{}
+              entry.result={...metadata,decoded_bytes};
+            }
             entry.error=r.error;pendingRequests.delete(r.id);
           }
         }},()=>{});

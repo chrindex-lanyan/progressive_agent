@@ -96,5 +96,57 @@ class KbExportReceiptTests(unittest.TestCase):
                     export._read_export_start(ui, 0)
 
 
+class KbExportDownloadTests(unittest.TestCase):
+    @staticmethod
+    def page(index=10, offset=0, length=4, total=6):
+        end = offset + length
+        return {'rpc_index': index, 'http': 200,
+                'params': {'scope': 'workspace', 'export_id': 'first', 'reference': {'bytes': total, 'sha256': 'a' * 64},
+                           'offset': offset, 'limit': 65_536},
+                'result': {'bytes': total, 'decoded_bytes': length, 'next_offset': end, 'eof': end == total}}
+
+    @staticmethod
+    def check(pages, total=6):
+        return export._verify_asset_pages(pages, 10, 'first', total, 'a' * 64)
+
+    def test_download_accepts_contiguous_single_and_multiple_pages(self):
+        self.assertEqual(self.check([self.page(length=6)]), [6])
+        self.assertEqual(self.check([self.page(), self.page(index=13, offset=4, length=2)]), [4, 2])
+
+    def test_implicit_or_duplicate_requests_fail_even_when_the_zip_matches(self):
+        correct = self.page(length=6)
+        with self.assertRaisesRegex(base.Failure, 'no asset request'):
+            self.check([])
+        for pages in ([{**correct, 'rpc_index': 9}], [correct, correct],
+                      [{'rpc_index': 8, 'http': 503}, correct]):
+            with self.subTest(pages=pages), self.assertRaisesRegex(base.Failure, 'before|preceded|out of order'):
+                self.check(pages)
+
+    def test_failed_pending_or_wrong_archive_pages_are_not_confirmation(self):
+        correct = self.page(length=6)
+        changes = ({'http': None}, {'http': 503}, {'error': {'code': -32602}}, {'transportError': 'fixture failed'},
+                   {'params': {**correct['params'], 'scope': 'global'}},
+                   {'params': {**correct['params'], 'export_id': 'second'}},
+                   {'params': {**correct['params'], 'reference': {'bytes': 6, 'sha256': 'b' * 64}}})
+        for change in changes:
+            with (self.subTest(change=change),
+                  self.assertRaisesRegex(base.Failure, 'successful receipt for the confirmed archive')):
+                self.check([{**correct, **change}])
+
+    def test_ranges_byte_counts_and_eof_cannot_be_inferred_from_the_local_file(self):
+        front = self.page()
+        tail = self.page(index=13, offset=4, length=2)
+        changes = ({'params': {**tail['params'], 'offset': 3}}, {'params': {**tail['params'], 'limit': 1}},
+                   {'result': {**tail['result'], 'bytes': 7}}, {'result': {**tail['result'], 'decoded_bytes': None}},
+                   {'result': {**tail['result'], 'next_offset': 5}}, {'result': {**tail['result'], 'eof': False}})
+        for change in changes:
+            with self.subTest(change=change), self.assertRaisesRegex(base.Failure, 'contiguous bounded download'):
+                self.check([front, {**tail, **change}])
+        with self.assertRaisesRegex(base.Failure, 'contiguous bounded download'):
+            self.check([{**front, 'result': {**front['result'], 'eof': True}}, tail])
+        with self.assertRaisesRegex(base.Failure, 'do not cover the archive'):
+            self.check([front])
+
+
 if __name__ == '__main__':
     unittest.main()

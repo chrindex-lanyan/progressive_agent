@@ -27,6 +27,7 @@ import browser_smoke_harness_settings as harness_settings  # noqa: E402
 import browser_smoke_input_document_previews as input_previews  # noqa: E402
 import browser_smoke_kb_workspace as kb_workspace  # noqa: E402
 import browser_smoke_session_controls as session_controls  # noqa: E402
+import browser_smoke_session_grants as session_grants  # noqa: E402
 import browser_smoke_session_history as session_history  # noqa: E402
 import browser_smoke_session_model as session_model  # noqa: E402
 import browser_smoke_settings_layout as settings_layout  # noqa: E402
@@ -317,7 +318,7 @@ class BrowserSkillsFixtureTests(unittest.TestCase):
         )
         png = b'\x89PNG\r\n\x1a\n' + bytes(4) + b'IHDR' + (450).to_bytes(4, 'big') + (814).to_bytes(4, 'big')
         with patch.object(Path, "read_bytes", return_value=png):
-            result = webui.exercise_root_image_grant(
+            result = session_grants.exercise_root_image_grant(
                 ui, Path("unused-screenshot-fixture"), str(uuid.UUID(int=4)), Path("/attached")
             )
         self.assertEqual((result["window_width"], result["window_height"]), (450, 900))

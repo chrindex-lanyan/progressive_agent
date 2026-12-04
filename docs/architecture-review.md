@@ -1278,11 +1278,17 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-approval-recovery"></a>
 
-**第二会话：人工审批与未知结果恢复**。[默认旅程](../scripts/browser_smoke_webui.py#L1057-L1060)使用第二会话自己的审批记录；[人工允许](../scripts/browser_smoke_approval_recovery.py#L231-L259)只授权这次夹具命令。超时后保留原始未知结果。[取消确认不留记录；接受确认也不代表命令成功](#browser-smoke-native-unknown-acknowledgement)：此时模型请求仍是四次，只有显式恢复后才发出第五次。恢复后原命令标记的内容和修改时间均未变。[审批历史的披露边界](#browser-smoke-approval-history-facts)不变。
+**第二会话：人工审批与未知结果恢复**。[默认旅程](../scripts/browser_smoke_webui.py#L1044-L1046)使用第二会话自己的审批记录；[人工允许](../scripts/browser_smoke_approval_recovery.py#L231-L259)只授权这次夹具命令。超时后保留原始未知结果。[取消确认不留记录；接受确认也不代表命令成功](#browser-smoke-native-unknown-acknowledgement)：此时模型请求仍是四次，只有显式恢复后才发出第五次。恢复后原命令标记的内容和修改时间均未变。[审批历史的披露边界](#browser-smoke-approval-history-facts)不变。
 
 过去默认和深测都会为倒计时读两次页面、固定等待 2.2 秒，但只有深测检查读数。现在[只在深测采样](../scripts/browser_smoke_approval_recovery.py#L10-L26)，默认不读也不等；[两条分支的单测](../scripts/test_browser_smoke_approval_recovery.py)验证了这一差别，不代表全套深测已运行。除采样以外，拆分前后按调用次序展开的 68 条语句相同（归一会话作用域与报告对象后）。复用相同二进制和上轮基线，隔离默认 Firefox 的 530 项检查同序通过，99 张截图同名同序同尺寸，未比像素；没有改产品授权或恢复行为。
 
 **倒计时必须属于同一条待审批。** 在仅回环的 Firefox 中使用产品审批视图和合成记录：将待审批 A 换成 B、保持截止时间不变，旧检查仍把“剩余 30 秒 → 28 秒”算作通过。现在两次采样都须在预期会话的待审批区找到唯一一条记录；[判定](../scripts/browser_smoke_approval_recovery.py#L29-L38)要求审批标识、截止时间相同且秒数下降，成功回执仍只有两次读数。同一条审批自然走时通过；换审批、改截止时间、换会话、移入历史和出现两条候选均未登记成功。未发送审批决定或模型请求，未重跑整轮深测。
+
+<a id="browser-smoke-default-approval-entry"></a>
+
+**默认审批入口：第二会话必须来自本次原生新建。** 原先只看列表数量和标题，无法把新会话与当前点击对上。[审批入口](../scripts/browser_smoke_approval_recovery.py#L263-L363)从创建点击前观察到独立鉴权读回结束。点击前另用不筛生命周期的完整列表确认只有第一会话，避免把复用操作编号的幂等回执当成新建；新建、提交、运行控制、生命周期或审批决定在点击前均未观测到写入，点击后这组方法中仅有一笔 HTTP 200 `session.create`。所选行及 URL 的会话 ID 必须等于返回记录；新会话空闲、无输入或运行，完整日志只有一条序号 `1` 的 `session.created`，其操作编号与[创建请求](../src/storage.rs#L588-L610)对上。第一会话的元数据、输入、运行和持久／生效停控不变，才把新会话交给原审批旅程。
+
+首次实测后，独立复核用旧操作编号重放复现漏判；补上点击前列表后，只跑一次修正版默认 Firefox，不重跑保留基线。入口未新增回环模型请求或探测，随后审批与 `/compact` 的会话 ID 都与新建回执一致。对照保留基线，537 项检查同名同序，99 张 PNG 同名同序同尺寸（未比像素）；全程仍为 16 次合成模型尝试、2 次探测，未发现页面或清理错误。[定向测试](../scripts/test_browser_smoke_approval_recovery.py#L208-L344)覆盖已存在会话的重放、截断列表、提前或额外写入、未决回执、错会话／事件和意外副作用。只改烟测，不改变产品创建、审批权限、模式或布局，也不据此验收深测。
 
 <a id="browser-smoke-native-unknown-acknowledgement"></a>
 

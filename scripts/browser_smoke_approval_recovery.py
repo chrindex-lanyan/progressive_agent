@@ -258,3 +258,106 @@ def exercise_approval_recovery(ui, api, scope, workspace, fixture, count, *, dee
     base.require(marker.read_bytes() == marker_bytes and marker.stat().st_mtime_ns == marker_mtime, 'unknown command was retried or marker rewritten')
     ui.report['checks'].append('fifth request exact fixture contract and marker unchanged')
     return countdown
+
+
+_APPROVAL_ENTRY_TITLE = 'Browser unknown fixture'
+_APPROVAL_ENTRY_WRITES = ('session.create', 'session.submit', 'session.command', 'session.stop', 'session.resume',
+                          'session.archive', 'session.delete', 'session.restore', 'approval.decide')
+
+
+def _approval_entry_writes(ui, start, end=None):
+    return ui.js('return window.smokeObservations.rpc.slice(arguments[0],arguments[1]??undefined)'
+                 '.filter(c=>arguments[2].includes(c.method));', start, end, list(_APPROVAL_ENTRY_WRITES))
+
+
+def _require_approval_entry_creation(writes, session_id, state, page):
+    base.require(len(writes) == 1, 'the approval session click must issue exactly one creation request')
+    call = writes[0]
+    params, result = call.get('params') or {}, call.get('result') or {}
+    operation = params.get('operation_id')
+    base.require(call['method'] == 'session.create' and call.get('id') is not None and call.get('http') == 200
+                 and not (call.get('error') or call.get('transportError'))
+                 and params.get('title') == result.get('title') == _APPROVAL_ENTRY_TITLE
+                 and result.get('id') == session_id and isinstance(operation, str) and bool(operation),
+                 'the native create receipt must identify the second session and its operation')
+    base.require(state.get('session') == result and result.get('status') == 'idle'
+                 and (state.get('metadata') or {}).get('lifecycle') == 'active'
+                 and (state.get('controls') or {}).get('user_stopped') is False
+                 and 'active_run_id' in state and state['active_run_id'] is None
+                 and state.get('inputs') == state.get('runs') == [],
+                 'the new approval session must be independently idle without inputs or runs')
+    events = page.get('events') or []
+    base.require(page.get('has_more') is False and page.get('next_seq') == '1' and len(events) == 1,
+                 'the second session must have a complete journal with just the creation event')
+    event = events[0]
+    payload = event.get('payload') or {}
+    base.require(event.get('type') == 'session.created' and event.get('seq') == '1'
+                 and event.get('session_id') == session_id and event.get('event_id')
+                 and payload.get('operation_id') == operation and payload.get('session') == result,
+                 'the persisted creation must match the native request, result and selected session')
+    return {'session_id': session_id, 'rpc_id': call['id'], 'http': call['http'],
+            'operation_id': operation, 'event_id': event['event_id'], 'creation_events': len(events),
+            'inputs': len(state['inputs']), 'runs': len(state['runs']), 'active_run_id': state['active_run_id']}
+
+
+def enter_default_approval_session(ui, api, first_session_id, fixture):
+    """Open an independent empty session before the existing approval journey submits."""
+    def provider_counts():
+        with fixture.lock:
+            return fixture.count, fixture.attempts, fixture.probes, fixture.probe_rejected
+
+    observed_from = ui.js('return window.smokeObservations.rpc.length;')
+    model_before = provider_counts()
+    first_scope = {'session_id': first_session_id}
+    before = api.rpc('session.state', first_scope)
+    base.require((before.get('session') or {}).get('id') == first_session_id
+                 and (before.get('controls') or {}).get('user_stopped') is True
+                 and (before.get('effective_controls') or {}).get('user_stopped') is True
+                 and 'active_run_id' in before and before['active_run_id'] is None,
+                 'creating the approval session requires the stopped first session baseline')
+    ui.close_inspector()
+    ui.select('#session-lifecycle-filter', 'active')
+    ui.type('#session-title', _APPROVAL_ENTRY_TITLE)
+    # A successful idempotent replay also returns the original session and creation event.
+    listing = api.rpc('session.list.page', {'lifecycle': 'all', 'limit': 2})
+    existing = listing.get('sessions')
+    base.require(listing.get('has_more') is False and listing.get('next_cursor', '') is None
+                 and isinstance(existing, list) and len(existing) == 1
+                 and isinstance(existing[0], dict) and existing[0].get('id') == first_session_id,
+                 'only the first session may exist before the approval session click')
+    start, _ = ui.click_with_rpc_cursor('#create-session-btn')
+    base.require(not _approval_entry_writes(ui, observed_from, start),
+                 'unexpected session or approval write before the native creation click')
+    session_id = ui.check('second session created and selected', """(() => {
+      const rows=[...document.querySelectorAll('#session-list .session-item')];
+      const active=rows.filter(row=>row.classList.contains('is-selected'));
+      const first=""" + json.dumps(first_session_id) + """, id=active[0]?.dataset.sessionId;
+      return rows.length===2 && active.length===1 && rows.some(row=>row.dataset.sessionId===first)
+        && id && id!==first && location.hash==='#session='+id
+        && document.querySelector('#chat-title').textContent===""" + json.dumps(_APPROVAL_ENTRY_TITLE) + """
+        && !document.querySelector('#composer-input').disabled && id;
+    })()""")
+    ui.check('composer advertises typed /compact without a persistent compact button', """(() => {
+      const composer=document.querySelector('#composer-input');
+      const note=document.querySelector('#composer-note')?.textContent||'';
+      return !document.querySelector('#compact-btn') && !document.querySelector('#compact-status')
+        && composer?.getAttribute('aria-describedby')?.split(/\\s+/).includes('composer-note')
+        && note.includes('/compact') && note.includes('下一次发送前执行');
+    })()""")
+    base.require(isinstance(session_id, str) and bool(session_id) and session_id != first_session_id,
+                 'second session id not distinct')
+    scope = {'session_id': session_id}
+    state = api.rpc('session.state', scope)
+    page = api.rpc('session.events', {**scope, 'after_seq': '0', 'limit': 10, 'window': True})
+    after = api.rpc('session.state', first_scope)
+    fields = ('session', 'metadata', 'inputs', 'runs', 'controls', 'effective_controls', 'active_run_id')
+    base.require(all(key in before and key in after and before[key] == after[key] for key in fields),
+                 'creating the approval session changed the stopped first session')
+    writes = _approval_entry_writes(ui, start)
+    proof = _require_approval_entry_creation(writes, session_id, state, page)
+    base.require(provider_counts() == model_before, 'creating the approval session called the model or probe')
+    ui.report['default_approval_entry'] = {**proof, 'first_session_id': first_session_id,
+                                          'first_stopped_state_unchanged': True, 'sessions_before_click': len(existing),
+                                          'writes_before_click': 0, 'writes_through_readback': len(writes), 'provider_counts_unchanged': True}
+    ui.report['compact'] = {'path': 'typed /compact', 'status': 'not exercised yet'}
+    return scope

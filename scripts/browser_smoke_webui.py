@@ -30,7 +30,7 @@ from uuid import uuid4
 import browser_smoke as base
 from browser_smoke_anthropic_thinking import (MODE as ANTHROPIC_THINKING_DISPLAY_MODE, AnthropicFixture,
                                               exercise_thinking_display, write_config as write_anthropic_display_config)
-from browser_smoke_approval_recovery import exercise_approval_recovery
+from browser_smoke_approval_recovery import enter_default_approval_session, exercise_approval_recovery
 from browser_smoke_catalog_settings import (enter_model_discovery, exercise_plugin_restart,
                                            exercise_plugin_status_read, exercise_settings_entry, observed_capabilities)
 from browser_smoke_conversation_layout import exercise_conversation_layout
@@ -1041,22 +1041,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     exercise_metadata_export(ui, sid1, downloads, core, temp, full_export)
     exercise_session_replay(ui, sid1, 3, workspace, fixture, expected_posts=3)
 
-    ui.close_inspector()
-    ui.select('#session-lifecycle-filter', 'active')
-    ui.type('#session-title', 'Browser unknown fixture')
-    ui.click('#create-session-btn')
-    ui.check('second session created and selected', "document.querySelectorAll('#session-list .session-item').length===2&&document.querySelector('#chat-title').textContent==='Browser unknown fixture'&&!document.querySelector('#composer-input').disabled")
-    ui.check('composer advertises typed /compact without a persistent compact button', """(() => {
-      const composer=document.querySelector('#composer-input');
-      const note=document.querySelector('#composer-note')?.textContent||'';
-      return !document.querySelector('#compact-btn') && !document.querySelector('#compact-status')
-        && composer?.getAttribute('aria-describedby')?.split(/\\s+/).includes('composer-note')
-        && note.includes('/compact') && note.includes('下一次发送前执行');
-    })()""")
-    report['compact'] = {'path': 'typed /compact', 'status': 'not exercised yet'}
-    sid2 = ui.js("return document.querySelector('#session-list .is-selected').dataset.sessionId;")
-    base.require(sid1 != sid2, 'second session id not distinct')
-    scope = {'session_id': sid2}
+    scope = enter_default_approval_session(ui, api, sid1, fixture)
+    sid2 = scope['session_id']
     countdown_before, countdown_after = exercise_approval_recovery(ui, api, scope, workspace, fixture, count, deep=deep_enabled)
     reselect(sid1)
     stopped('first session still stopped')

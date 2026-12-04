@@ -24,7 +24,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 import browser_smoke as base
@@ -309,7 +309,8 @@ class Browser:
         except Exception as error:
             raise RuntimeError('click ' + selector + ' failed: ' + type(error).__name__ + ': ' + str(error)) from error
 
-    def click_with_rpc_cursor(self, selector: str, *, data_key: str | None = None) -> tuple[int, str | None]:
+    def click_with_rpc_cursor(self, selector: str, *, data_key: str | None = None,
+                              after_click: Callable[[], None] | None = None) -> tuple[int, str | None]:
         # Capture before the page handler, not before WebDriver waits for the element.
         self.js("""
           const [selector,key]=arguments;
@@ -330,6 +331,8 @@ class Browser:
         take = 'return window.__smokeTakeClickCursor?.()??null;'
         try:
             self.click(selector)
+            if after_click is not None:
+                after_click()
         except BaseException:
             with contextlib.suppress(Exception):
                 self.js(take)
@@ -392,8 +395,9 @@ class Browser:
         self.report['stage'] = 'scheduled click ' + selector
         self.js("setTimeout(()=>{const e=document.querySelector(" + json.dumps(selector) + ");if(e)e.click();},60);")
 
-    def click_with_native_confirmation(self, selector: str, *, accept: bool, expected_text: str) -> int:
-        """Restore the captured browser confirm for this click only; return its RPC cursor."""
+    def click_with_native_confirmation(self, selector: str, *, accept: bool, expected_text: str,
+                                       trusted_cursor: bool = False) -> int:
+        """Restore the native confirm for this click; optionally sample at the trusted event."""
         cursor = self.js("""
           const o=window.smokeObservations;
           if(typeof window.__smokeNativeConfirm!=='function'||!Array.isArray(o?.rpc))return null;
@@ -402,9 +406,17 @@ class Browser:
           return o.rpc.length;
         """)
         base.require(type(cursor) is int and cursor >= 0, 'native confirmation unavailable')
-        try:
-            self.click(selector)
+
+        def finish_confirmation():
             self.take_alert(accept=accept, expected_text=expected_text)
+
+        try:
+            if trusted_cursor:
+                # Close the dialog before WebDriver asks for the captured event sample.
+                cursor, _ = self.click_with_rpc_cursor(selector, after_click=finish_confirmation)
+            else:
+                self.click(selector)
+                finish_confirmation()
         finally:
             self.js("""
               const o=window.smokeObservations;

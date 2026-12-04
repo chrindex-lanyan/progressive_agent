@@ -470,11 +470,19 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         self.assertNotIn("time.sleep", manual)
 
     def test_message_wake_browser_contract_is_present_and_not_overclaimed(self) -> None:
-        start = self.source.index("# Direct member->leader message wake v1.")
+        start = self.source.index("    message_wake_capable = 'team.message.wake' in caps_now")
         end = self.source.index("    if 'team.member.task_invoke' in caps_now:", start)
-        wake = self.source[start:end]
+        dispatch = self.source[start:end]
+        self.assertLess(dispatch.index("full_wiring_capability_contract("), dispatch.index("if message_wake_capable:"))
+        self.assertIn("if message_wake_capable:\n"
+                      "        wake_api, wake_team, raw_rpc, expected_requests = exercise_message_wake(", dispatch)
+        self.assertIn("lambda: api if fixture_endpoint == endpoint else Api(fixture_endpoint, token)", dispatch)
+        self.assertIn("deep=deep_enabled, after_ingress_restart=fixture_endpoint != endpoint", dispatch)
+        self.assertIn("'capability': 'team.message.wake', 'available': False", dispatch)
+        wake = (ROOT / "scripts" / "browser_smoke_team_message_wake.py").read_text(encoding="utf-8")
         for needle in [
-            "message_wake_capable = 'team.message.wake' in caps_now",
+            "expected_requests = 16 if deep else 14",
+            "return wake_api, wake_team, raw_rpc, expected_requests",
             "operation_id is not the message id",
             "first idle message wake is exactly one new provider POST",
             "first idle message wake did not add exactly one run",
@@ -491,9 +499,9 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "report['message_wake_stopped_fresh'] = fresh",
             "fresh wake queue is empty at 438px",
             "input.querySelector('.message-text')?.textContent===message.content",
-            "ui.close_inspector()\n            reconcile_message_wake_session()",
-            "def open_team_panel():\n            ui.panel('#session-team-panel')",
-            "open_team_panel()\n            ui.navigate_panel('#settings-team-messages')",
+            "ui.close_inspector()\n        reconcile_message_wake_session()",
+            "def open_team_panel():\n        ui.panel('#session-team-panel')",
+            "open_team_panel()\n        ui.navigate_panel('#settings-team-messages')",
             "ui.click('#settings-team-refresh')",
             "is read back by native Team refresh without a browser write",
             "transcript_queue_surfaces",
@@ -502,10 +510,11 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "'autonomous_member_producer': False",
         ]:
             self.assertTrue(needle in wake, f"missing message wake contract: {needle}")
-        self.assertNotIn("member.autonomous", self.source + self.team_overview_source)
-        self.assertNotIn("#settings-team-messages img,script", self.source + self.team_overview_source)
-        self.assertNotIn("#transcript-list img,script", self.source + self.team_overview_source)
-        self.assertNotIn("#queue-list img,script", self.source + self.team_overview_source)
+        team_source = self.source + self.team_overview_source + wake
+        self.assertNotIn("member.autonomous", team_source)
+        self.assertNotIn("#settings-team-messages img,script", team_source)
+        self.assertNotIn("#transcript-list img,script", team_source)
+        self.assertNotIn("#queue-list img,script", team_source)
         self.assertNotIn("ui.click('#settings-close')", wake)
         self.assertNotIn("#settings-team-message-send", wake)
         self.assertNotIn("ui.click('#resume-btn')", wake)
@@ -798,7 +807,7 @@ class BrowserCompletionSourceTests(unittest.TestCase):
         ]:
             self.assertIn(needle, auto_dispatch_source)
         for needle in [
-            "expected_requests = 16 if os.environ.get('PA_SMOKE_DEEP') == '1' else 14",
+            "count(expected_requests,\n          'final provider baseline after auto terminal, failure and discovery scenarios',",
             "main report does not bind both completion IDs, notice inputs and request stages",
             "'completion_id': auto_success_completion_row['id']",
             "'notice_input_id': persisted_failure_after_row.get('notice_input_id')",

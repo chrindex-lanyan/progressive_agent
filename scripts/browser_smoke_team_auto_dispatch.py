@@ -1,10 +1,19 @@
 """Default browser smoke checks for the Team auto-dispatch journey."""
 
+from __future__ import annotations
+
 import json
 import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import browser_smoke as base
+
+if TYPE_CHECKING:
+    from browser_smoke_webui import Browser
+    from browser_smoke_workbench import Api
 
 
 def exercise_auto_terminal_member(api, scope, report, fixture, expected_requests, read_fixture_team_member):
@@ -482,3 +491,399 @@ def exercise_auto_failure_readback(ui, fixture, auto_failure_task_id, auto_failu
     return (failure_expected_revision, failure_run_id, failure_dispatch_id,
             failure_team_get_before_settle, failure_completion_before_settle, failure_completion_row_before_settle,
             failure_team_get_after_settle, failure_completion_after_settle)
+
+
+def exercise_auto_terminal_journey(
+    ui: Browser,
+    output: Path,
+    api: Api,
+    scope: dict[str, str],
+    fixture: base.Fixture,
+    expected_requests: int,
+    *,
+    read_fixture_team_member: Callable[..., dict[str, Any]],
+    check_team_queue_task: Callable[..., dict[str, Any]],
+    capture_narrow_team_cards: Callable[
+        [dict[str, Any], list[tuple[str, str, str, str, str]]], tuple[dict[str, Any], list[str]]
+    ],
+    count: Callable[[int, str, int], None],
+) -> tuple[dict[str, Any], str, int]:
+    """Read both automatic terminals, persist evidence, and hand off the shared member and POST baseline."""
+    report = ui.report
+    boundaries = report['boundaries']
+    auto_evidence_ref = str((output / 'team-auto-evidence.json').relative_to(base.ROOT))
+    base.require(ui.js("return window.smokeObservations.teamActivityHook===true"),
+                 'team.activity JSON observer is unavailable')
+    # Real auto-dispatch terminal loop: the coordinator must admit this
+    # unblocked auto task, issue the sixth (member) Provider request with
+    # member persona + task input and no tool data, followed by the seventh
+    # (leader completion notice), then atomically move
+    # the task to completed/owner NULL and publish one additive
+    # task_status=completed activity frame.
+    auto_member, auto_member_id, auto_member_view = exercise_auto_terminal_member(
+        api, scope, report, fixture, expected_requests, read_fixture_team_member)
+
+    with fixture.lock:
+        fixture.auto_member_context = base.AUTO_MEMBER_CONTEXT
+        fixture.auto_task_input = base.AUTO_TASK_SUBJECT + "\n\n" + base.AUTO_TASK_DESCRIPTION
+    report['stage'] = 'save the first ready auto task in the isolated Core fixture'
+    success_admission = save_ready_auto_task(
+        ui, api, scope, check_team_queue_task, auto_member,
+        'ready auto task saves unowned and reads back by id in the Team queue',
+        base.AUTO_TASK_SUBJECT, base.AUTO_TASK_DESCRIPTION, auto_member_view['tasks'],
+        terminal_status='completed', terminal_label='已完成')
+    auto_success_task_save = success_admission['task_save_rpc']
+    auto_task = auto_success_task_save['result']
+    auto_task_id, auto_task_revision = auto_task['id'], auto_task['revision']
+    report['auto_terminal_admission'] = success_admission
+
+    (expected_revision, auto_success_counts, auto_success_run_id,
+     auto_success_team_get, auto_success_completion_list) = exercise_auto_success_readback(
+        ui, fixture, auto_member_id, auto_task_id, auto_task_revision, auto_success_task_save)
+    ui.navigate_panel('#settings-team-tasks-details')
+    ui.js("document.querySelector('#settings-team-tasks-details').open=true;"
+          "document.querySelector('#settings-team-activity-details').open=true;"
+          "document.querySelector('#settings-team-tasks-details').scrollIntoView({block:'start'});return true;")
+    time.sleep(0.2)
+    ui.snapshot(output, 'desktop-dialog-team-auto-terminal-task', 1440, 1000, verify=False)
+    ui.navigate_panel('#settings-team-activity-details')
+    ui.js("document.querySelector('#settings-team-activity-details').scrollIntoView({block:'start'});return true;")
+    time.sleep(0.2)
+    ui.snapshot(output, 'desktop-dialog-team-auto-terminal', 1440, 1000, verify=False)
+
+    (auto_success_task_after, auto_success_completion_row,
+     report['auto_terminal_narrow']) = check_narrow_team_terminal_cards(
+        api, scope, capture_narrow_team_cards,
+        'narrow-dialog-team-auto-terminal', auto_success_team_get, auto_success_completion_list,
+        task_id=auto_task_id, run_id=auto_success_run_id, task_label='已完成')
+    time.sleep(0.2)
+    expected_requests = 7
+    count(7, 'auto terminal member and leader completion exactly seven POST and one GET', 1)
+    auto_events = ui.js(
+        "return window.smokeObservations.teamActivity.filter(x=>x.task_id==="
+        + json.dumps(auto_task_id) + ");")
+    with fixture.lock:
+        auto_success_model_requests = fixture.count
+        auto_success_probes = fixture.probes
+    base.require(auto_success_model_requests == 7 and auto_success_probes == 1,
+                 'auto terminal fixture counters changed')
+    auto_success_completion_event = next(
+        event for event in auto_events if event['kind'] == 'completion')
+    report['auto_terminal'] = {
+        'member': base.AUTO_MEMBER_NAME, 'member_id': auto_member_id,
+        'task_id': auto_task_id,
+        'task_status': auto_success_task_after['status'],
+        'owner_member_id': auto_success_task_after['owner_member_id'],
+        'task_revision_initial': auto_task_revision,
+        'task_revision_final': auto_success_task_after['revision'],
+        'revision_delta': int(auto_success_task_after['revision']) - int(auto_task_revision),
+        'completion_status': auto_success_completion_row['status'],
+        'completion_id': auto_success_completion_row['id'],
+        'notice_input_id': auto_success_completion_row.get('notice_input_id'),
+        'completion_notice': {
+          'provider_request': 7,
+          'status': 'completed',
+          'summary': base.AUTO_FINAL,
+          'read_only_registry': fixture.auto_completion_body_verified,
+          'leader_response': base.AUTO_COMPLETION_LEADER_FINAL,
+        },
+        'activity_task_status': auto_success_completion_event['task_status'],
+        'events': auto_events,
+        'model_requests': auto_success_model_requests,
+        'probes': auto_success_probes,
+        'dispatch_events': auto_success_counts['dispatch'],
+        'completion_events': auto_success_counts['completion'],
+        'completion_rows': auto_success_counts['completion_rows'],
+        'completion_list_rows_total': auto_success_counts['total_rows'],
+        'claim_next_calls_before_failure': auto_success_counts['claim_next'],
+        'member_invoke_calls': auto_success_counts['member_invoke'],
+        'duplicate_dispatch': not (auto_success_counts['dispatch'] == 1
+                                   and auto_success_counts['completion'] == 1
+                                   and auto_success_counts['completion_rows'] == 1),
+        'evidence': auto_evidence_ref,
+        'boundaries': boundaries,
+    }
+    # Arm the same member's second task before saving; request eight gets one 503.
+    with fixture.lock:
+        fixture.auto_failure_task_input = base.AUTO_FAILURE_TASK_INPUT
+    # Keep the before/after counters for the existing failure terminal evidence.
+    failure_claim_next_before = ui.js(
+        "return window.smokeObservations.rpc.filter(x=>x.method==='team.task.claim_next').length;")
+    failure_member_invoke_before = ui.js(
+        "return window.smokeObservations.rpc.filter(x=>x.method==='team.member.invoke').length;")
+    base.require(isinstance(failure_claim_next_before, int)
+                 and isinstance(failure_member_invoke_before, int),
+                 'auto failure RPC baseline counters missing')
+    report['stage'] = 'save the second ready auto task in the isolated 503 fixture'
+    failure_admission = save_ready_auto_task(
+        ui, api, scope, check_team_queue_task, auto_member,
+        '503 auto task saves unowned and reads back by id in the Team queue',
+        base.AUTO_FAILURE_TASK_SUBJECT, base.AUTO_FAILURE_TASK_DESCRIPTION,
+        auto_success_team_get['result']['tasks'], terminal_status='blocked', terminal_label='阻塞')
+    auto_failure_task_save = failure_admission['task_save_rpc']
+    auto_failure_task = auto_failure_task_save['result']
+    auto_failure_task_id, auto_failure_task_revision = auto_failure_task['id'], auto_failure_task['revision']
+    report['auto_failure_admission'] = failure_admission
+    (failure_expected_revision, failure_run_id, failure_dispatch_id,
+     failure_team_get_before_settle, failure_completion_before_settle, failure_completion_row_before_settle,
+     failure_team_get_after_settle, failure_completion_after_settle) = exercise_auto_failure_readback(
+        ui, fixture, auto_failure_task_id, auto_failure_task_revision, auto_task_id, auto_member_id,
+        failure_claim_next_before, failure_member_invoke_before)
+    ui.navigate_panel('#settings-team-tasks-details')
+    ui.js("document.querySelector('#settings-team-tasks-details').open=true;"
+          "document.querySelector('#settings-team-activity-details').open=true;"
+          "document.querySelector('#settings-team-tasks-details').scrollIntoView({block:'start'});return true;")
+    time.sleep(0.2)
+    ui.check('desktop auto failure task completion and activity have no horizontal overflow', """(() => {
+              const details=document.querySelector('#settings-team-activity-details');
+              const tasks=document.querySelector('#settings-team-tasks-details');
+              return details.scrollWidth<=details.clientWidth+1 && tasks.scrollWidth<=tasks.clientWidth+1
+                && document.documentElement.scrollWidth<=window.innerWidth+1
+                && tasks.textContent.includes(""" + json.dumps(base.AUTO_FAILURE_TASK_SUBJECT) + """)
+                && document.querySelector('#settings-team-completion-list').textContent.includes('error kind：http')
+                && document.querySelector('#settings-team-activity-event').textContent.includes('status=failed');
+            })()""")
+    ui.snapshot(output, 'desktop-dialog-team-auto-failure-task', 1440, 1000, verify=False)
+    ui.navigate_panel('#settings-team-activity-details')
+    ui.js("document.querySelector('#settings-team-activity-details').scrollIntoView({block:'start'});return true;")
+    time.sleep(0.2)
+    ui.snapshot(output, 'desktop-dialog-team-auto-failure', 1440, 1000, verify=False)
+    ui.navigate_panel('#settings-team-completion-list')
+    ui.js("document.querySelector('#settings-team-completion-list').scrollIntoView({block:'start'});return true;")
+    time.sleep(0.2)
+    ui.snapshot(output, 'desktop-dialog-team-auto-failure-completion', 1440, 1000, verify=False)
+    _, _, report['auto_failure_narrow'] = check_narrow_team_terminal_cards(
+        api, scope, capture_narrow_team_cards,
+        'narrow-dialog-team-auto-failure', failure_team_get_after_settle, failure_completion_after_settle,
+        task_id=auto_failure_task_id, run_id=failure_run_id, task_label='阻塞')
+    time.sleep(0.2)
+    expected_requests = 9
+    count(9, 'auto failure member and both completion notices exactly nine POST and one GET', 1)
+    with fixture.lock:
+        base.require(fixture.auto_failure_sent == 1 and fixture.auto_failure_body_verified
+                     and fixture.rejected == 0 and fixture.errors == 0
+                     and fixture.probe_rejected == 0,
+                     'auto failure fixture counters or expected 503 changed')
+    auto_failure_events = ui.js(
+        "return window.smokeObservations.teamActivity.filter(x=>x.task_id==="
+        + json.dumps(auto_failure_task_id) + ");")
+    auto_failure_counts = ui.js("""return (() => {
+              const id=""" + json.dumps(auto_failure_task_id) + """;
+              const events=window.smokeObservations.teamActivity.filter(x=>x.task_id===id);
+              const rows=[...window.smokeObservations.rpc].reverse().find(
+                x=>x.method==='team.completion.list'&&x.result)?.result||[];
+              return {dispatch:events.filter(x=>x.kind==='dispatch').length,
+                completion:events.filter(x=>x.kind==='completion').length,
+                completion_rows:rows.filter(r=>r.task_id===id).length,
+                total_rows:rows.length,
+                claim_next:window.smokeObservations.rpc.filter(x=>x.method==='team.task.claim_next').length,
+                member_invoke:window.smokeObservations.rpc.filter(x=>x.method==='team.member.invoke').length};
+            })()""")
+    with fixture.lock:
+        auto_failure_model_requests = fixture.count
+        auto_failure_probes = fixture.probes
+        auto_failure_sent = fixture.auto_failure_sent
+        auto_failure_body_verified = fixture.auto_failure_body_verified
+        auto_failure_completion_body_verified = fixture.auto_failure_completion_body_verified
+    base.require(isinstance(auto_failure_counts, dict)
+                 and auto_failure_counts.get('dispatch') == 1
+                 and auto_failure_counts.get('completion') == 1
+                 and auto_failure_counts.get('completion_rows') == 1
+                 and auto_failure_counts.get('total_rows') == 2
+                 and auto_failure_counts.get('claim_next') == failure_claim_next_before
+                 and auto_failure_counts.get('member_invoke') == failure_member_invoke_before
+                 and auto_failure_model_requests == 9
+                 and auto_failure_probes == 1
+                 and auto_failure_sent == 1 and auto_failure_body_verified is True
+                 and auto_failure_completion_body_verified is True,
+                 'auto failure observed counters differ from one failed completion')
+    completion_rows_before_settle = len(failure_completion_before_settle['result'])
+    auto_rpc_summary = ui.js("""return {
+              member_invoke:window.smokeObservations.rpc.filter(x=>x.method==='team.member.invoke').length,
+              claim_next:window.smokeObservations.rpc.filter(x=>x.method==='team.task.claim_next').length,
+              task_save:window.smokeObservations.rpc.filter(x=>x.method==='team.task.save').length,
+              completion_list:window.smokeObservations.rpc.filter(x=>x.method==='team.completion.list'&&x.result).length,
+              member_create:window.smokeObservations.rpc.filter(x=>x.method==='team.member.create'&&x.result).length
+            };""")
+    base.require(isinstance(auto_rpc_summary, dict)
+                 and auto_rpc_summary.get('member_invoke') == failure_member_invoke_before
+                 and auto_rpc_summary.get('member_invoke') == auto_failure_counts['member_invoke']
+                 and auto_rpc_summary.get('claim_next') == failure_claim_next_before
+                 and auto_rpc_summary.get('claim_next') == auto_failure_counts['claim_next'],
+                 'auto raw RPC summary counters changed')
+    auto_evidence = {
+        'format': 'team-auto-evidence-v1',
+        'scope': 'auto success terminal + expected-provider-503 failure terminal',
+        'captured_before': ('plugin restart / observe() reset; this artifact, not the '
+                            'final report summary, is the raw early-scenario evidence'),
+        'boundaries': boundaries,
+        'rpc_summary': auto_rpc_summary,
+        'success': {
+            'member_name': base.AUTO_MEMBER_NAME,
+            'member_id': auto_member_id,
+            'task_subject': base.AUTO_TASK_SUBJECT,
+            'task_id': auto_task_id,
+            'task_revision_initial': auto_task_revision,
+            'task_revision_final': expected_revision,
+            'completion_status': 'completed',
+            'task_save_rpc': auto_success_task_save,
+            'team_get_rpc': auto_success_team_get,
+            'completion_list_rpc': auto_success_completion_list,
+            'completion_notice': {
+                'provider_request': 7,
+                'notice_input_id': auto_success_completion_row.get('notice_input_id'),
+                'read_only_registry': fixture.auto_completion_body_verified,
+                'leader_response': base.AUTO_COMPLETION_LEADER_FINAL,
+            },
+            'team_activity': auto_events,
+        },
+        'failure': {
+            'member_name': base.AUTO_MEMBER_NAME,
+            'member_id': auto_member_id,
+            'task_subject': base.AUTO_FAILURE_TASK_SUBJECT,
+            'task_id': auto_failure_task_id,
+            'task_revision_initial': auto_failure_task_revision,
+            'task_revision_final': failure_expected_revision,
+            'expected_http_status': 503,
+            'auto_failure_sent': auto_failure_sent,
+            'auto_failure_body_verified': auto_failure_body_verified,
+            'completion_id': failure_completion_row_before_settle['id'],
+            'notice_input_id': failure_completion_row_before_settle.get('notice_input_id'),
+            'completion_notice': {
+                'provider_request': 9,
+                'read_only_registry': auto_failure_completion_body_verified,
+                'leader_response': base.AUTO_FAILURE_COMPLETION_LEADER_FINAL,
+            },
+            'completion_run_id': failure_run_id,
+            'dispatch_id': failure_dispatch_id,
+            'task_save_rpc': auto_failure_task_save,
+            'team_get_before_settle_rpc': failure_team_get_before_settle,
+            'team_get_after_settle_rpc': failure_team_get_after_settle,
+            'completion_list_before_settle_rpc': failure_completion_before_settle,
+            'completion_list_after_settle_rpc': failure_completion_after_settle,
+            'team_activity': auto_failure_events,
+        },
+    }
+    evidence_path = output / 'team-auto-evidence.json'
+    evidence_path.write_text(
+        json.dumps(auto_evidence, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    base.require(evidence_path.is_file() and evidence_path.stat().st_size > 0,
+                 'auto evidence artifact was not persisted before plugin restart')
+    persisted = json.loads(evidence_path.read_text(encoding='utf-8'))
+    persisted_failure_rows = persisted['failure']['completion_list_after_settle_rpc']['result']
+    persisted_failure_activity = persisted['failure']['team_get_after_settle_rpc']['result']['activity']
+    persisted_success_row = next(
+        row for row in persisted['success']['completion_list_rpc']['result']
+        if row['task_id'] == auto_task_id)
+    persisted_failure_before_row = next(
+        row for row in persisted['failure']['completion_list_before_settle_rpc']['result']
+        if row['task_id'] == auto_failure_task_id)
+    persisted_failure_after_row = next(
+        row for row in persisted_failure_rows if row['task_id'] == auto_failure_task_id)
+    persisted_failure_task = next(
+        task for task in persisted['failure']['team_get_after_settle_rpc']['result']['tasks']
+        if task['id'] == auto_failure_task_id)
+    persisted_failure_completion_event = next(
+        event for event in persisted['failure']['team_activity']
+        if event['kind'] == 'completion')
+    persisted_success_task = next(
+        task for task in persisted['success']['team_get_rpc']['result']['tasks']
+        if task['id'] == auto_task_id)
+    base.require(persisted.get('format') == 'team-auto-evidence-v1'
+                 and persisted['success']['task_save_rpc']['result']['id'] == auto_task_id
+                 and any(t.get('id') == auto_task_id
+                         for t in persisted['success']['team_get_rpc']['result']['tasks'])
+                 and persisted['failure']['task_save_rpc']['result']['id'] == auto_failure_task_id
+                 and persisted['failure']['task_save_rpc']['result']['status'] == 'pending'
+                 and persisted['failure']['task_save_rpc']['result']['owner_member_id'] is None
+                 and persisted_success_task['status'] == 'completed'
+                 and persisted_success_task['owner_member_id'] is None
+                 and persisted_success_task['revision'] == expected_revision
+                 and persisted_success_row['member_id'] == auto_member_id
+                 and persisted_success_row['run_id'] == auto_success_run_id
+                 and persisted_success_row['status'] == 'completed'
+                 and persisted_success_row['notice_input_id'] == persisted_success_row['id']
+                 and persisted['success']['completion_notice']['notice_input_id'] == persisted_success_row['id']
+                 and persisted_failure_before_row['id'] == persisted_failure_after_row['id']
+                 and persisted_failure_before_row['run_id'] == persisted_failure_after_row['run_id']
+                 and persisted_failure_after_row['member_id'] == auto_member_id
+                 and persisted_failure_after_row['run_id'] == failure_run_id
+                 and persisted_failure_after_row['status'] == 'failed'
+                 and persisted_failure_after_row['notice_input_id'] == persisted_failure_after_row['id']
+                 and persisted['failure']['notice_input_id'] == persisted_failure_after_row['id']
+                 and persisted_failure_task['status'] == 'blocked'
+                 and persisted_failure_task['owner_member_id'] is None
+                 and persisted_failure_task['revision'] == failure_expected_revision
+                 and persisted_failure_completion_event['dispatch_id'] == failure_dispatch_id
+                 and persisted_failure_completion_event['run_id'] == failure_run_id
+                 and persisted_failure_completion_event['task_id'] == auto_failure_task_id
+                 and persisted_failure_completion_event['member_id'] == auto_member_id
+                 and persisted_failure_completion_event['task_status'] == 'blocked'
+                 and persisted['rpc_summary']['member_invoke'] == failure_member_invoke_before
+                 and persisted['rpc_summary']['member_invoke'] == auto_failure_counts['member_invoke']
+                 and persisted['rpc_summary']['claim_next'] == failure_claim_next_before
+                 and persisted['rpc_summary']['claim_next'] == auto_failure_counts['claim_next']
+                 and persisted_failure_activity['active_dispatches'] == []
+                 and persisted_failure_activity['active_runs'] == []
+                 and len(persisted_failure_activity['recent_completions']) == 2,
+                 'auto evidence artifact does not contain the raw success/failure observations')
+    report['auto_evidence'] = auto_evidence_ref
+    report['auto_evidence_bytes'] = evidence_path.stat().st_size
+    report['auto_failure'] = {
+        'member': base.AUTO_MEMBER_NAME, 'member_id': auto_member_id,
+        'task_id': auto_failure_task_id,
+        'task_status': persisted_failure_task['status'],
+        'owner_member_id': persisted_failure_task['owner_member_id'],
+        'task_revision_initial': auto_failure_task_revision,
+        'task_revision_final': persisted_failure_task['revision'],
+        'revision_delta': int(persisted_failure_task['revision']) - int(auto_failure_task_revision),
+        'completion_status': persisted_failure_after_row['status'],
+        'activity_task_status': persisted_failure_completion_event['task_status'],
+        'completion_id': persisted_failure_after_row['id'],
+        'notice_input_id': persisted_failure_after_row.get('notice_input_id'),
+        'completion_notice': {
+          'provider_request': 9,
+          'status': 'failed',
+          'summary': persisted_failure_after_row['summary'],
+          'read_only_registry': auto_failure_completion_body_verified,
+          'leader_response': base.AUTO_FAILURE_COMPLETION_LEADER_FINAL,
+        },
+        'completion_run_id': failure_run_id,
+        'completion_dispatch_id': failure_dispatch_id,
+        'completion_summary': persisted_failure_after_row['summary'],
+        'completion_error_kind': persisted_failure_after_row['error_kind'],
+        'completion_error_code': persisted_failure_after_row['error_code'],
+        'expected_http_status': base.AUTO_FAILURE_HTTP_STATUS,
+        'auto_failure_sent': auto_failure_sent,
+        'auto_failure_body_verified': auto_failure_body_verified,
+        'events': auto_failure_events,
+        'dispatch_events': auto_failure_counts['dispatch'],
+        'completion_events': auto_failure_counts['completion'],
+        'completion_rows': auto_failure_counts['completion_rows'],
+        'completion_list_rows_before_settle': completion_rows_before_settle,
+        'completion_list_rows_after_settle': auto_failure_counts['total_rows'],
+        'no_duplicate_persisted_completion': (auto_failure_counts['completion_rows'] == 1
+                                              and completion_rows_before_settle == 2),
+        'claim_next_calls_before': failure_claim_next_before,
+        'claim_next_calls_after': auto_failure_counts['claim_next'],
+        'claim_next_delta': auto_failure_counts['claim_next'] - failure_claim_next_before,
+        'member_invoke_calls_before': failure_member_invoke_before,
+        'member_invoke_calls_after': auto_failure_counts['member_invoke'],
+        'member_invoke_delta': auto_failure_counts['member_invoke'] - failure_member_invoke_before,
+        'provider_requests_after_settle': auto_failure_model_requests,
+        'model_requests': auto_failure_model_requests,
+        'probes': auto_failure_probes,
+        'duplicate_dispatch': not (auto_failure_counts['dispatch'] == 1
+                                   and auto_failure_counts['completion'] == 1
+                                   and auto_failure_counts['completion_rows'] == 1),
+        'evidence': auto_evidence_ref,
+        'boundaries': boundaries,
+    }
+    base.require(
+        report['auto_terminal']['completion_id'] == report['auto_terminal']['notice_input_id']
+        and report['auto_terminal']['completion_notice']['provider_request'] == 7
+        and report['auto_failure']['completion_id'] == report['auto_failure']['notice_input_id']
+        and report['auto_failure']['completion_notice']['provider_request'] == 9
+        and report['auto_failure']['completion_notice']['read_only_registry'] is True,
+        'main report does not bind both completion IDs, notice inputs and request stages')
+    return auto_member, auto_member_id, expected_requests

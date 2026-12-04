@@ -804,15 +804,17 @@ class BrowserCompletionSourceTests(unittest.TestCase):
             "fixture.count >= 8",
             "row.notice_input_id===row.id",
             "仅证明通知已保存并排队",
-        ]:
-            self.assertIn(needle, auto_dispatch_source)
-        for needle in [
-            "count(expected_requests,\n          'final provider baseline after auto terminal, failure and discovery scenarios',",
             "main report does not bind both completion IDs, notice inputs and request stages",
             "'completion_id': auto_success_completion_row['id']",
             "'notice_input_id': persisted_failure_after_row.get('notice_input_id')",
         ]:
-            self.assertIn(needle, source)
+            self.assertIn(needle, auto_dispatch_source)
+        self.assertIn("if 'team.completion.list' in caps_now:\n"
+                      "            auto_member, auto_member_id, expected_requests = exercise_auto_terminal_journey(",
+                      source)
+        self.assertIn("count(expected_requests,\n"
+                      "          'final provider baseline after auto terminal, failure and discovery scenarios',",
+                      source)
         self.assertIn('caps.completion_wake===completionAdvertised', overview_source)
         self.assertNotIn("'team.completion.wake' not in \"\"\" + json.dumps(caps_now)", source + overview_source + auto_dispatch_source)
 

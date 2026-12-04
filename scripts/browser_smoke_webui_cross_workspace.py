@@ -7,14 +7,21 @@ import json
 import os
 from pathlib import Path
 import sys
+import tomllib
 import traceback
 
 import browser_smoke as base
+import browser_smoke_session_history as history
 import browser_smoke_webui as webui
+from browser_smoke_workbench import Api
 
 SOURCE_INPUT = "Preserve CROSS-WORKSPACE-SECRET and read doc.txt once."
 SOURCE_TEXT = "CROSS-WORKSPACE-SECRET 工具产物\n" * 3000
+SEARCH_QUERY = "Preserve CROSS-WORKSPACE-SECRET"
+EMPTY_SEARCH_STATUS = "本页找到 0 处 · 已扫描到本次搜索边界"
 OWNED_CORES = []
+_SEARCH_SIDE_EFFECTS = ("grant.grant", "grant.revoke", "session.submit", "session.resume",
+                        "session.command", "provider.test", "provider.models.discover")
 
 
 class Fixture(base.Fixture):
@@ -106,6 +113,87 @@ def confirm_read(ui, selector, source, workspace, accept=True):
     ui.report["checks"].append("native confirmation " + ("accepted" if accept else "cancelled"))
 
 
+def workspace_journal(endpoint, token, path, session_id):
+    """Read the fixture identity and cutoff independently of the search response."""
+    api = Api(endpoint, token)
+    workspace = api.rpc("workspace.get")["workspace"]
+    state = api.rpc("session.state", {"session_id": session_id, "window": True})
+    base.require(workspace["workspace_dir"] == str(Path(path).resolve())
+                 and workspace["workspace_id"] == state["session"]["workspace_id"]
+                 and state["session"]["id"] == session_id and state["active_run_id"] is None,
+                 "fixture session is not idle in the expected workspace")
+    journal = api.rpc("session.events", {"session_id": session_id, "limit": 100, "window": True})
+    events = journal["events"]
+    base.require(journal["has_more"] is False and events and journal["next_seq"] == events[-1]["seq"]
+                 and all(e["session_id"] == session_id for e in events), "fixture journal was not read to its cutoff")
+    return workspace["workspace_id"], events
+
+
+def click_workspace_search(ui):
+    ui.panel("#history-panel")
+    ui.select("#history-scope", "workspace")
+    ui.type("#history-query", SEARCH_QUERY)
+    mark, _ = ui.click_with_rpc_cursor("#history-search")
+    return mark
+
+
+def search_observation(ui, begin):
+    return ui.js("""
+      const [begin,methods]=arguments;
+      const element=name=>document.getElementById('history-'+name);
+      return {
+        rpc:window.smokeObservations.rpc.slice(begin).map(c=>methods.includes(c.method)?c:null),
+        view:{result_nodes:element('results').childNodes.length, result_text:element('results').textContent,
+          reader:['read-text','read-reference','read-status'].map(name=>element(name).textContent),
+          visible_actions:['more','read-start','read-more'].filter(name=>!element(name).hidden)}
+      };
+    """, begin, [*history._HISTORY_RPCS, *_SEARCH_SIDE_EFFECTS])
+
+
+def require_workspace_page(rpc, click_at, *, workspace_id, session_id, cutoff, read_at=None):
+    end = len(rpc) if read_at is None else read_at
+    base.require(0 <= click_at <= end <= len(rpc), "workspace search click window is out of order")
+    base.require(not any(c and c.get("method") in _SEARCH_SIDE_EFFECTS for c in rpc),
+                 "pre-Grant history search issued a model, probe or Grant request")
+    history_calls = [c if c and c.get("method") in history._HISTORY_RPCS else None for c in rpc]
+    base.require(not any(history_calls[:click_at]), "workspace history request preceded the native search click")
+    calls = [c for c in history_calls[click_at:end] if c is not None]
+    base.require(len(calls) == 1, "native workspace search must issue exactly one history request before any read")
+    call = calls[0]
+    params, page = history._history_reply(call, "session.search.page")
+    base.require(params == {"lifecycle": "all", "query": SEARCH_QUERY, "case_mode": "ascii_insensitive",
+                            "limit": 20, "snippet_bytes": 512}, "workspace search did not send the requested first page")
+    base.require(page.get("workspace_id") == workspace_id and page.get("source_cutoffs") == {session_id: cutoff}
+                 and page.get("scanned_sessions") == 1 and page.get("scanned_events") == int(cutoff),
+                 "workspace search page did not scan only the local fixture journal to its cutoff")
+    base.require(page.get("text_version") == "visible_text_v1" and page.get("historical_evidence") is True
+                 and page.get("instruction_authority") == "none" and page.get("has_more") is False
+                 and "next_cursor" in page and page["next_cursor"] is None
+                 and "limit_reason" in page and page["limit_reason"] is None,
+                 "workspace search did not return a complete historical evidence page")
+    matches = page.get("matches")
+    base.require(isinstance(matches, list) and len(matches) == (0 if read_at is None else 1),
+                 "workspace search returned an unexpected number of matches")
+    return {"request_id": call["id"], "workspace_id": workspace_id, "source_cutoffs": page["source_cutoffs"],
+            "scanned_events": page["scanned_events"], "matches": len(matches), "has_more": False}, history_calls
+
+
+def require_source_original(rpc, click_at, read_at, clicked, *, workspace_id, event, cutoff):
+    page, calls = require_workspace_page(rpc, click_at, workspace_id=workspace_id,
+                                         session_id=event["session_id"], cutoff=cutoff, read_at=read_at)
+    base.require(clicked == event["event_id"], "clicked result did not identify the source journal event")
+    original = history.require_history_read(calls, (click_at, read_at, len(calls)), session_id=event["session_id"],
+                                            query=SEARCH_QUERY, role="user", event_id=clicked, text=SOURCE_INPUT,
+                                            workspace_lifecycle=("all", "active"))
+    base.require(original["seq"] == event["seq"], "original receipt did not match the source journal sequence")
+    return {"page": page, "original": {key: original[key] for key in ("event_id", "seq", "text_sha256", "next_offset")}}
+
+
+def require_empty_history(view):
+    base.require(view == {"result_nodes": 0, "result_text": "", "reader": ["", "", ""], "visible_actions": []},
+                 "consumer history left search results, original text/reference/status or continuation controls")
+
+
 def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture, output, report):
     ui = webui.Browser(driver, report)
     next_core = None
@@ -122,8 +210,24 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
         ui.open_workspace_management()
         ui.check("source canonical workspace identity",
                  "/^[a-f0-9-]{36}$/.test(document.querySelector('#workspace-lifecycle-id').textContent)")
-        foreign = ui.text("#workspace-lifecycle-id")
+        foreign, source_events = workspace_journal(endpoint, token, workspace, source)
+        base.require(ui.text("#workspace-lifecycle-id") == foreign, "source UI and Core workspace identities differ")
+        originals = [e for e in source_events if e["type"] == "user.message"
+                     and e["payload"].get("original_content") == SOURCE_INPUT]
+        base.require(len(originals) == 1, "expected exactly one durable fixture user event")
         ui.close_workspace_management()
+        begin = ui.js("return window.smokeObservations.rpc.length;")
+        click_at = click_workspace_search(ui)
+        ui.check("source workspace search displays one user result",
+                 "document.querySelectorAll('#history-results li').length===1"
+                 "&&document.querySelector('#history-results strong')?.textContent.startsWith('用户 · 序号 ')"
+                 "&&document.querySelector('#history-results pre')?.textContent.includes(" + json.dumps(SEARCH_QUERY) + ")")
+        read_at, clicked = history._read_history_match(ui, "source workspace displays the exact original", SOURCE_INPUT)
+        ui.report["stage"] = "bind source search and read to its journal event"
+        source_proof = require_source_original(search_observation(ui, begin)["rpc"], click_at - begin, read_at - begin,
+                                               clicked, workspace_id=foreign, event=originals[0],
+                                               cutoff=source_events[-1]["seq"])
+        ui.report["checks"].append(ui.report["stage"])
         (output / "source-browser-evidence.json").write_text(
             json.dumps(ui.js("return window.smokeObservations;"), ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8")
@@ -135,22 +239,45 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
         original = Path(temp, "core.toml").read_text(encoding="utf-8")
         base.require(original.count('workspace_dir = "workspace"') == 1, "fixture workspace configuration changed")
         config = Path(temp, "consumer-core.toml")
-        config.write_text(original.replace('workspace_dir = "workspace"',
-                                            'workspace_dir = "consumer-workspace"'), encoding="utf-8")
+        consumer_config = original.replace('workspace_dir = "workspace"', 'workspace_dir = "consumer-workspace"')
+        shared_data_dir = Path(temp, tomllib.loads(original)["data_dir"]).resolve()
+        base.require(shared_data_dir == Path(temp, tomllib.loads(consumer_config)["data_dir"]).resolve()
+                     == Path(workspace, ".state").resolve() and shared_data_dir.is_dir(),
+                     "the two temporary Cores must share the source fixture DataDir")
+        config.write_text(consumer_config, encoding="utf-8")
         next_core = base.OwnedProcess([str(core), "--legacy-single-workspace", "--config", str(config)], temp,
                                      {"PATH": base.PATH, "PA_DEBUG_UI_TOKEN": token,
                                       "PA_PROVIDER_API_KEY": fixture.api_key})
-        endpoint = base.wait_for("consumer Core endpoint", lambda: next_core.ready(next_core.endpoint))
-        login(ui, endpoint, token)
+        consumer_endpoint = base.wait_for("consumer Core endpoint", lambda: next_core.ready(next_core.endpoint))
+        base.require(consumer_endpoint != endpoint, "consumer did not start at a distinct endpoint")
+        login(ui, consumer_endpoint, token)
         consumer = create(ui, "Cross workspace reader")
+        local, consumer_events = workspace_journal(consumer_endpoint, token, consumer_path, consumer)
+        base.require(local and local != foreign and consumer != source
+                     and [e["type"] for e in consumer_events] == ["session.created"],
+                     "expected a different canonical workspace with a newly created consumer session")
         ui.check("current catalog excludes foreign source",
                  "!document.querySelector('#session-list').textContent.includes('Cross workspace source')")
-        ui.panel("#history-panel")
-        ui.select("#history-scope", "workspace")
-        ui.type("#history-query", "CROSS-WORKSPACE-SECRET")
-        ui.click("#history-search")
-        ui.check("manual workspace search excludes foreign source",
-                 "window.smokeObservations.rpc.some(c=>c.method==='session.search.page'&&c.result?.matches?.length===0)")
+        click_at = click_workspace_search(ui)
+        ui.check("consumer workspace search paints the completed empty page",
+                 "document.querySelector('#history-status').textContent===" + json.dumps(EMPTY_SEARCH_STATUS)
+                 + "&&document.querySelector('#history-status').checkVisibility({checkVisibilityCSS:true,checkOpacity:true})"
+                 "&&!document.querySelector('#history-search').disabled")
+        ui.report["stage"] = "bind the empty consumer page to its native click and local cutoff"
+        # B has a fresh observation stream; include everything from login through the empty paint.
+        observed = search_observation(ui, 0)
+        consumer_page, _ = require_workspace_page(observed["rpc"], click_at, workspace_id=local,
+                                                  session_id=consumer, cutoff=consumer_events[-1]["seq"])
+        require_empty_history(observed["view"])
+        with fixture.lock:
+            base.require(fixture.count == fixture.attempts == 2
+                         and fixture.probes == fixture.probe_rejected == fixture.rejected == fixture.errors == 0,
+                         "pre-Grant search added work beyond the two source fixture requests")
+        ui.report["checks"].append(ui.report["stage"])
+        report["cross_workspace_user_search"] = {"query": SEARCH_QUERY, "source": source_proof,
+                                                  "consumer": consumer_page, "consumer_reader_empty": True,
+                                                  "same_data_directory": True, "source_model_requests": 2,
+                                                  "added_model_attempts": 0, "probes": 0}
         ui.panel("#authorization-panel")
         ui.js("document.querySelector('#history-grants').open=true;return true;")
         ui.check("cross-workspace capability enables explicit source input",

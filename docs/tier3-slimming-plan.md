@@ -125,7 +125,13 @@
 
 随后用旧写名停止正确配对的 A 成员：成员修订从 0 到 1，原任务修订从 1 到 2，由 `in_progress` 退回无主 `pending`，只新增一条说明归还原因的系统消息。规范名原样重试返回同一成员回执，未再次改修订或写消息；四笔请求每次读回，B 都保留原认领。两队均无在途运行或派发，持久完成列表为空；主会话保持停控、无输入和运行，模型请求及探测为零，临时数据已清理。本次没有重跑[规范名的浏览器停止烟测](architecture-review.md#browser-smoke-team-idle-stop)，也不验证活动成员取消、黑板锁、投递队列或事件通知。
 
-仍未实测其余两个旧写名（`member.create`、`member.invoke`）、非空计划、受管 Loopback 桥或混版；这些取证不证明没有外部依赖，也不构成退役批准。
+<a id="pr-0-member-create-admission"></a>
+
+**成员创建旧写名补证。** 沿用同一对构件，经隔离单工作区的鉴权 HTTP／`stdio` 入口，在一个停控、尚未建队的合成会话对照两种写名。旧 `member.create` 用 `member_name`／`persona`，规范 `team.member.create` 用 `name`／`context`。两种写名各请求一次 `role: "leader"`，均返回 JSON-RPC `-32602`（`created team members must use role member`，无 `result`）；另一鉴权客户端确认会话仍无 Team 和成员。
+
+旧名以 `role: "worker"` 成功创建一个普通 `member`，规范名以 `role: "member"` 创建另一个，同队、均为 `active`、成员修订均为 0；建队后始终只有一个内置负责人。用另一写名提交已占用的名字和不同的上下文，两次均返回 `-32020`（`team member name already exists`，无 `result`）；完整名单、负责人和队修订不变。六笔均为 HTTP 200，独立读回复核两个成功成员的上下文（含换行、制表符和首尾空白）原样保存。主会话仍停控、无输入或运行；模型请求与探测为零，临时数据已清理。只验证这两种参数形状下的角色与顺序重名行为，不涉及成员上限、模型选择或并发创建。
+
+旧写名尚未实测 `member.invoke`，也未实测非空计划、受管 Loopback 桥或混版；这些取证不证明没有外部依赖，也不构成退役批准。
 
 - **未明确批准退役，或决定保留：** 保留兼容入口，不因仓内测试全绿而删除，也不据此放行后续 PR。
 - **明确批准退役后：** 仅移除这 14 个短名，同步纠正规范文档中的旧拼写（如 `member.invoke` → `team.member.invoke`）。逐一验收短名返回 JSON-RPC `-32601`，规范 `team.*` 行为不变，`session.plan.get` 和 `tasknode.list` 仍能读取同一计划；再执行下表的全仓检查。

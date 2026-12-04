@@ -27,7 +27,7 @@
 | **3. 沙箱、预览与 SSH** | Linux `bwrap` 无网只读隔离、`cap-std` 防软链逃逸、凭据路径保护、隔离文档解析 worker | 在已有无网 `bwrap` 沙箱里还写死 Poppler `"23.12.0"` 与 LibreOffice `26.8.2.2` + 40 位 git `buildid`（[converter.rs:123-124](../src/pdf_preview/converter.rs#L123-L124)），且 `safe_bundle_tree` 扫 25,000 文件并拒 `.so` 软链（引爆 `DEF-TOOL-07`）；把宿主机 `PATH` 当单路径查 `..` 误杀正常命令（[backend.rs:1012-1026](../src/tools/backend.rs#L1012-L1026)）；保护集多处重复查锁 | 自研 SFTP v3 编解码 + 将每次 SSH 读取结果哈希绑定进跨会话污点图（3,694 LOC），曾触发 `DEF-KB-01`；现已[在写入消费方审计前拒绝传递](../tests/unit/storage/history_access.rs#L543-L558) |
 | **4. 知识库与历史授权** | Workspace / Global 两级笔记 + FTS5 全文搜索 + 模型改全局知识需人工确认 | 读取其他会话正文时，在存储锁内校验已记录的来源并[遍历间接依赖](../src/storage/history_access.rs#L491-L553)；能否用直接授权替代，取决于[间接来源的授权规则](#history-grant-decision)；配额爆表后又造有损 JSON 裁剪器 `_pa_ledger`（引爆 `DEF-KB-02`） | 48 个 Rust 模块 + 6,373 行 `kb.mjs`：把本地笔记做成了带两套多阶段合并状态机、模型二次整理、关系图谱、3 张配额表的企业级 ETL 治理引擎 |
 | **5. Team 多智能体** | 从主会话派生独立上下文子任务并汇总结果，支持取消与并发限额 | 为子成员用 SQLite 重抄了一套崩溃回放与工具许可状态机（`recover_team_dispatches_inner` 单函数 550 LOC），还套三阶段投递表与独立唤醒表 | 单进程单 SQLite 锁里硬造“带租约过期、UUID lock_token、乐观锁和审计历史的分布式黑板”（16 张表、9,355 行 `storage/team.rs`），LLM 自己都常忘锁协议 |
-| **6. 协议与传输面** | Core/WebUI 故障隔离、HTTP Token 鉴权、登录限流、合理请求体防 OOM | 受管入口可选[回环传输](#managed-loopback-retirement)，此时 stdin 只用于引导，不是已可复用的业务管道；本地 IPC 帧上限 **1 MiB**；图片和文档各有 6 个上传 RPC，但[共用分块传输与暂存实现](#attachment-upload-transport)；WebSocket 遇单请求拥塞/滞后直接断连（`DEF-UI-02`） | 同仓同版发布的 Core 与 WebUI 维护 **180 个粒状能力旗标**与[14 个仍可调用的兼容短名](tier3-slimming-plan.md#pr-0-compatibility)；单请求经过双层进程跳板 3–4 次序列化 |
+| **6. 协议与传输面** | Core/WebUI 故障隔离、HTTP Token 鉴权、登录限流、合理请求体防 OOM | 受管入口可选[回环传输](#managed-loopback-retirement)，此时 stdin 只用于引导，不是已可复用的业务管道；本地 IPC 帧上限 **1 MiB**；图片和文档各有 6 个上传 RPC，但[共用分块传输与暂存实现](#attachment-upload-transport)；WebSocket 遇单请求拥塞/滞后直接断连（`DEF-UI-02`） | 同仓同版发布的 Core 与 WebUI 维护 **180 个粒状能力旗标**；单请求经过双层进程跳板 3–4 次序列化 |
 | **7. 验证与脚本** | 存储崩溃恢复、沙箱防逃逸、核心用户旅程端到端烟测 | 审计时烟测硬编码 `len(caps) == 142`、`expected_count = 147` 与 `schema == 35`，还为 9,995 行烟测脚本写了正则反查源码的“元测试”（直接引爆 `DEF-GATE-01/02`） | `scripts/` 目录高达 3.7 万行手写标准库 Python（含 9,995 行巨型单文件烟测、23 个拆分烟测、1,504 行自研许可证审计器） |
 
 ---
@@ -56,7 +56,7 @@
 2. **修复 `PATH` 误杀 & 放宽无网沙箱白名单（已落实）**：不再把宿主机 `PATH` 当单路径查 `..`。经验证的 Linux Bubblewrap 工作区沙箱接受[系统 Cargo 的 `test` / `build` / `check`](../src/tools/backend/workspace_sandbox/linux.rs#L62-L76) 不写 `--offline`，显式 `--offline` / `--locked` 仍可用；[断网启动](../src/tools/backend/workspace_sandbox/linux.rs#L104-L122)、[只读写入审批与无隔离的人审闸门](../src/tools/backend/host.rs#L1043-L1084)及验证脚本的离线要求不变。
 3. **按证据放宽上游续接 & 删除运行时双构包自审**：已兼容 [Anthropic 的普通工具直调附注及文本起始块的空引用](implementation/provider-notes.md#anthropic-continuation)，以及 [Responses 完成帧中 `output_text.logprobs` 和 `reasoning.content` 的 `null` 占位](implementation/provider-notes.md#responses-continuation)。其余新增字段须先用协议夹具证明可安全忽略或保真透传，不放宽签名、密文、工具路由及冻结载体校验。[Chat 发包前的整包重建和深比较已移除](#chat-request-admission)，裸 JSON 拒绝边界不变。
 4. **解放启动 `reconcile()` 与日志读取**：[已确认日志不再重复同步](#startup-journal-sync)，[一致的事件索引不再重写](#startup-event-index)；[会话分页复用稳定的已验证日志](#live-journal-pages)，真实代际碰撞的防护保留。
-5. **计数断言已清理，兼容短名待决**：不再按固定能力总数判定兼容性。现有 14 个短名不随测试清理删除；何时可退役、须保留哪些正式方法，见 [PR-0 兼容门禁](tier3-slimming-plan.md#pr-0-compatibility)。
+5. **计数断言已清理，RPC 使用规范名**：不再按固定能力总数判定兼容性。[PR-0 仅删除 14 个重复拼写，保留规范方法和原有行为](tier3-slimming-plan.md#pr-0-compatibility)。
 
 <a id="chat-request-admission"></a>
 

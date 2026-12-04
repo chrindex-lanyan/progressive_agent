@@ -1002,7 +1002,7 @@ Linux默认正式 Rust WebUI 是唯一预置 Web UI，采用配置口令/Token�
 **说明**
 
 - 团队、成员、消息、任务、黑板与个人 plan 持久化在 SQLite（[当前存储契约](../implementation/m1-contract.md#storage)）；团队懒创建，一个会话一个 leader，成员上限 32；
-- `member.invoke` 支持显式 `tools`（默认 false）：tools=false/省略为 legacy 真实单轮无工具；tools=true 走独立 `team.member.tools` 门的成员工具循环；文件/KB 读取只读，pending proposal 由 T-37 独立能力发现；manual/auto 统一 token/finalizer/late/completion，持久化 run 与消息；leader 不能经此调用；成员停止或已有 running run 时拒绝；manual 终态 notify；
+- `team.member.invoke` 支持显式 `tools`（默认 false）：tools=false/省略为 legacy 真实单轮无工具；tools=true 走独立 `team.member.tools` 门的成员工具循环；文件/KB 读取只读，pending proposal 由 T-37 独立能力发现；manual/auto 统一 token/finalizer/late/completion，持久化 run 与消息；leader 不能经此调用；成员停止或已有 running run 时拒绝；manual 终态 notify；
 - **Team 只读工具循环 Stage1（当前，已完成 Linux 验收；完整 M5 未完成）**：`team.member.tools` 独立 gate，仅在 recovery 通过、非 stopping、runtime active 且 schema≥12 时广告；
 
   `system.info.capabilities` 与 `team.get.capabilities.tools` 同源，基础 `TEAM_CAPABILITIES` 不变。`team.task.save` 也显式 `tools`，创建默认 false、更新省略保留；
@@ -1073,14 +1073,14 @@ Linux默认正式 Rust WebUI 是唯一预置 Web UI，采用配置口令/Token�
 
   startup parking 跳过 active dispatch/running run，orphan/一致性 recovery 原语义不变；active 分支用 cfg(test) cleanup 后 hook 验证，不存在生产 same-epoch 特判。
 
-  task.save pending、auto candidate、dispatch admission、startup repair 均走同一 admission；startup 将不安全 pending 幂等转 blocked，safe no-history 保持 pending。
+  team.task.save pending、auto candidate、dispatch admission、startup repair 均走同一 admission；startup 将不安全 pending 幂等转 blocked，safe no-history 保持 pending。
 
   manual claim 仅 no-history，任何历史 `manual_history_unsupported`；manual invoke 不绑定 dispatch attempt（残余），不能作为重派路径。auto candidate 先过滤 unsafe pending；
 
   coordinator 仅在 dispatch Ok(None)（admission/CAS 拒绝）时排除该任务并 continue，candidate/dispatch storage/join error 均停止；manual success/failure 终态均 notify coordinator。
 
   失败不自动 pending/重派，完整 M5/await/takeover 未完成。
-- **T-32a task-linked manual invoke（当前局部切片）**：`member.invoke` 可选 `task_id` 由独立 `team.member.task_invoke`/`team.get.capabilities.task_invoke` 门控，完整 wiring 88→89；
+- **T-32a task-linked manual invoke（当前局部切片）**：`team.member.invoke` 可选 `task_id` 由独立 `team.member.task_invoke`/`team.get.capabilities.task_invoke` 门控，完整 wiring 88→89；
 
   无 task_id 的旧调用不变。仅 manual+in_progress+owner=member、canonical input/tools 精确匹配、无历史与活动执行的任务可在 start-run 同一 IMMEDIATE 内绑定，run.task_id=Some、dispatch_id=NULL、attempt=1；
 

@@ -91,11 +91,13 @@
 
 <a id="pr-0-compatibility"></a>
 
-**PR-0 的兼容决策（待操作者确认）**：固定能力总数的断言[已清理](defects.md#已清零的全部-p022与-p11212)；[烟测](../scripts/browser_smoke_capabilities.py#L90-L146)仍校验存储版本、必需能力和重复项。这项已交付，不等于 RPC 短名可以下线。
+**PR-0 的决定：保留行为，只删除第二种拼写。** PA 尚未发布，操作者已批准退役 13 个 Team 短名和个人计划短名 `plan.get`，不保留历史兼容入口。固定能力总数的断言[已清理](defects.md#已清零的全部-p022与-p11212)；[烟测](../scripts/browser_smoke_capabilities.py#L90-L146)仍校验存储版本、必需能力和重复项。
 
-[Core 派发](../src/core.rs#L3701-L3929)仍接受 13 个 Team 短名和个人计划短名 `plan.get`，它们未在[能力公告](../src/core.rs#L2538-L2555)中列出。既有盘点未发现仓内客户端调用这些短名，外部客户端使用情况未知。
+调用方只需改 JSON-RPC 的 `method`：原 Team 短名加 `team.` 前缀（如 `member.invoke` → `team.member.invoke`）；读个人计划改用 `session.plan.get`，`tasknode.list` 仍可读取同一计划。参数、权限和结果不变；旧名返回 `-32601`（方法不存在）。
 
-**当前配套构件的实测边界。** 在隔离的单工作区兼容模式，原生 WebUI 经[鉴权 HTTP 入口](../plugins/webui/src/transport.rs#L979-L996)和 `stdio` 桥接 Core：14 个短名均不在 `system.info` 能力表，但 `member.list`、`message.list`、`task.list`、`board.list`、`board.history` 和 `plan.get` 仍可在认证后调用。六组短名和规范名的 JSON 结果一致，`params: {}` 均返回 `-32602`；`plan.get`、`session.plan.get` 和 `tasknode.list` 读到同一份初始空计划。未登录调用 `plan.get` 返回 HTTP 401。
+**退役前的冻结取证。** 以下 `stdio`、受管 Loopback、手动 Workbench 与混版记录中的方法名、请求和结果均为当时构件的实测，不是当前调用示例或外部版本支持承诺。
+
+**当时配套构件的实测边界。** 在隔离的单工作区兼容模式，原生 WebUI 经[鉴权 HTTP 入口](../plugins/webui/src/transport.rs#L979-L996)和 `stdio` 桥接 Core：14 个短名均不在 `system.info` 能力表，但 `member.list`、`message.list`、`task.list`、`board.list`、`board.history` 和 `plan.get` 仍可在认证后调用。六组短名和规范名的 JSON 结果一致，`params: {}` 均返回 `-32602`；`plan.get`、`session.plan.get` 和 `tasknode.list` 读到同一份初始空计划。未登录调用 `plan.get` 返回 HTTP 401。
 
 这次只读对照用规范名准备停控临时会话的成员、消息、手动任务与黑板历史，模型请求与探测均为零；它没有覆盖旧写名。
 
@@ -225,14 +227,13 @@ A 以 `role: "worker"`、B 以 `role: "member"` 各提交**完全相同的名字
 
 四笔调用均为 HTTP 200；自有回环连接前后相同，只有两次本地模型请求，零探测，临时数据已清理，未重跑 `stdio` 或早先的回环矩阵。本次不验证任务关联、工具循环、在途取消或失败重试。
 
-至此，14 个短名在同构件、单工作区的鉴权 HTTP 下，已有 `stdio` 和受管 Loopback 两种入口各自的受控实测场景；三种读计划名在两种入口均已对照各自夹具的非空写入收条。这些场景不覆盖所有请求形状；混版仅补证[较新 Core 搭历史 WebUI](#pr-0-mixed-loopback-plan)与[历史 Core 搭较新 WebUI](#pr-0-reverse-mixed-loopback-plan)各一次计划读取，其他混版路径与外部客户端依赖仍未知。这些取证不构成退役批准。
+至此，14 个短名在同构件、单工作区的鉴权 HTTP 下，已有 `stdio` 和受管 Loopback 两种入口各自的受控实测场景；三种读计划名在两种入口均已对照各自夹具的非空写入收条。这些场景不覆盖所有请求形状；混版仅补证[较新 Core 搭历史 WebUI](#pr-0-mixed-loopback-plan)与[历史 Core 搭较新 WebUI](#pr-0-reverse-mixed-loopback-plan)各一次计划读取，其他混版路径与外部客户端依赖仍未知。
 
-- **未明确批准退役，或决定保留：** 保留兼容入口，不因仓内测试全绿而删除，也不据此放行后续 PR。
-- **明确批准退役后：** 仅移除这 14 个短名，同步纠正规范文档中的旧拼写（如 `member.invoke` → `team.member.invoke`）。逐一验收短名返回 JSON-RPC `-32601`，规范 `team.*` 行为不变，`session.plan.get` 和 `tasknode.list` 仍能读取同一计划；再执行下表的全仓检查。
+**PR-0 验收门禁（不以历史取证替代）：** 逐一验收这 14 个短名返回 JSON-RPC `-32601`，规范 `team.*` 行为不变，`session.plan.get` 和 `tasknode.list` 仍能读取同一计划；再执行下表的全仓检查。
 
 | 阶段 | PR | 范围 | Go / No-Go 验收门禁 | 回滚方式 |
 | --- | --- | --- | --- | --- |
-| 前置 | `PR-0` | 能力计数断言已清理；兼容短名待决 | 先满足[短名退役门禁](#pr-0-compatibility)，再要求 `cargo test --workspace` 和脚本单测全绿 | 单独回退短名退役提交，保留已验收的烟测修复 |
+| 前置 | `PR-0` | 能力计数断言已清理；仅退役 14 个重复拼写 | 先满足[短名退役门禁](#pr-0-compatibility)，再要求 `cargo test --workspace` 和脚本单测全绿 | 单独回退短名退役提交，保留已验收的烟测修复 |
 | `S-3` | `PR-1` | 无损抽离 `Plan/Tasknode` 出 `team.rs` → `src/plan.rs` + `src/storage/plan.rs` | `plan` / `tasknode` 全量测试通过，零行为变化 | `git revert` |
 | `S-3` | `PR-2` | 新增轻量 `subagent_runs`、`src/runtime/subagent.rs`、4 RPC 与 `subagent.mjs` | 并发上限(4)、父 stop 级联取消、只读工具边界、重启收口测试通过 | 关开关或 `git revert` |
 | `S-3` | `PR-3` | 仅退役获准替代的 Team 后端、前端、专属测试及 `workspaces/host` 钩子 | 用隔离夹具演练[在途切换与回退](#s3-team-retirement)，核对未结与已处理事项不漏不重；验证新工作区及运行时不再通过旧入口接单或唤醒。检索区分可执行入口与[历史 DDL](../src/storage/open.rs#L231-L241)、只读识别及兼容校验，不要求表名零匹配；全仓 Rust + 前端单测全绿 | 暂留旧表；即使已回退代码，也须通过回退门禁才能启动旧版 |

@@ -550,7 +550,7 @@ actor_filter 是独立 system.info capability。actor 缺省不筛选，显式 n
 
 team.member.invoke 与 team.task.save 的 tools 默认 false；assignment_mode 默认 manual，只有显式 auto 才入队。team.task.claim_next 是内部显式 manual 队列：只领取 assignment_mode=manual、无 owner 的 pending 任务；assignment_mode=auto 的任务由自动派发器处理，claim_next 返回 null，直接 claim_task 返回 team_task_not_claimable。owner reservation 不自动派发。task/message/run/dispatch 在同一 IMMEDIATE 准入，mark_dispatch_running 成功才调用 Provider。
 
-claim_next/claim_task 在同一 IMMEDIATE 事务为 in_progress+owner 行写入 schema 34 的 team_task_claims 持久标记。启动恢复只释放同时满足 status=in_progress、owner 非空、marker 的 team/member 与任务行一致、且没有任何 team_member_runs 或 team_task_dispatches 行的任务：回 pending、清 owner、revision+1、删除 marker，并写一条 team system 消息。没有 marker 的合法预留（操作者先 save 为 in_progress+owner，再 member.invoke）绝不释放；有 run/dispatch 的行按既有 orphan/blocked 恢复处理。任务完成、失败/blocked、取消、释放或换 owner 时删除 marker；标记写入与任务 CAS、标记删除与终态写入都在同一事务内。
+claim_next/claim_task 在同一 IMMEDIATE 事务为 in_progress+owner 行写入 schema 34 的 team_task_claims 持久标记。启动恢复只释放同时满足 status=in_progress、owner 非空、marker 的 team/member 与任务行一致、且没有任何 team_member_runs 或 team_task_dispatches 行的任务：回 pending、清 owner、revision+1、删除 marker，并写一条 team system 消息。没有 marker 的合法预留（操作者先用 team.task.save 保存为 in_progress+owner，再调用 team.member.invoke）绝不释放；有 run/dispatch 的行按既有 orphan/blocked 恢复处理。任务完成、失败/blocked、取消、释放或换 owner 时删除 marker；标记写入与任务 CAS、标记删除与终态写入都在同一事务内。
 
 自动派发和绑定任务的手动运行共用 finalizer：首次成功将 in_progress+同 owner 的 task 转 completed，失败/停止/重启 orphan 转 blocked，清 owner 并 revision+1。CAS 只匹配 status/owner，外部已变任务不覆盖；task-less、late、重复 finalizer 不改 task 或重复通知。终态 dispatch 只能补 late evidence，不复活 run/completion。失败不自动重派，leader 须显式保存任务。
 
@@ -590,7 +590,7 @@ unknown 使成员 run 失败、task blocked，不设置主会话 NeedsReview、�
 
 team.member.invoke 的可选 task_id 只接受同 team、manual、in_progress、owner=member 的任务，input 必须逐字节等于 canonical task_input，tools 一致，且无先前执行历史和活动 run/dispatch。成员须 active、非 leader、无其他 running run；全部条件在写 user message/run 的同一 IMMEDIATE 内重查。
 
-手动绑定 run.task_id 有值、dispatch_id=NULL、attempt=1，开始不改变 task；成功/失败按上述 finalizer 结算。运行中拒绝 task.save，执行后不允许原手动任务重试/重派，须创建新任务。RPC 不接 expected task revision，UI revision 比较只作 stale 提示，不能代替权威事务校验。
+手动绑定 run.task_id 有值、dispatch_id=NULL、attempt=1，开始不改变 task；成功/失败按上述 finalizer 结算。运行中拒绝 team.task.save，执行后不允许原手动任务重试/重派，须创建新任务。RPC 不接 expected task revision，UI revision 比较只作 stale 提示，不能代替权威事务校验。
 
 <a id="team-redispatch"></a>
 

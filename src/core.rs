@@ -3698,7 +3698,7 @@ impl Core {
                 view.capabilities.kb_proposal = self.member_kb_proposal_ready();
                 serde_json::to_value(view).map_err(|_| internal())
             }
-            "team.member.create" | "member.create" => {
+            "team.member.create" => {
                 let args: CreateTeamMember = object(params)?;
                 if let Some(role) = args.role.as_deref()
                     && !matches!(role, "member" | "worker")
@@ -3723,14 +3723,14 @@ impl Core {
                 self.notify_team_session(args.session_id);
                 serde_json::to_value(member).map_err(|_| internal())
             }
-            "team.member.list" | "member.list" => {
+            "team.member.list" => {
                 let args: SessionId = object(params)?;
                 let members = self
                     .with_team_store(move |store| store.members(args.session_id))
                     .await?;
                 serde_json::to_value(members).map_err(|_| internal())
             }
-            "team.member.stop" | "member.stop" => {
+            "team.member.stop" => {
                 let args: TeamMemberRef = object(params)?;
                 let session_id = args.session_id;
                 let member_id = args.member_id;
@@ -3759,7 +3759,7 @@ impl Core {
                 }
                 serde_json::to_value(member).map_err(|_| internal())
             }
-            "team.message.send" | "message.send" => {
+            "team.message.send" => {
                 let args: SendTeamMessage = object(params)?;
                 let session_id = args.session_id;
                 let outcome = self
@@ -3801,7 +3801,7 @@ impl Core {
                 }
                 serde_json::to_value(outcome.message).map_err(|_| internal())
             }
-            "team.message.list" | "message.list" => {
+            "team.message.list" => {
                 let args: ListTeamMessages = object(params)?;
                 let limit = args.limit.unwrap_or(100);
                 let messages = self
@@ -3826,7 +3826,7 @@ impl Core {
                     .await?;
                 Ok(Value::Array(messages))
             }
-            "team.task.save" | "task.save" => {
+            "team.task.save" => {
                 let (session_id, task, expected_revision) = save_team_task_args(params)?;
                 let task = self
                     .with_team_store(move |store| {
@@ -3836,7 +3836,7 @@ impl Core {
                 self.notify_team_session(session_id);
                 serde_json::to_value(task).map_err(|_| internal())
             }
-            "team.task.list" | "task.list" => {
+            "team.task.list" => {
                 let args: SessionId = object(params)?;
                 let tasks = self
                     .with_team_store(move |store| store.tasks(args.session_id))
@@ -3852,14 +3852,14 @@ impl Core {
                     .await?;
                 serde_json::to_value(task).map_err(|_| internal())
             }
-            "team.board.list" | "board.list" => {
+            "team.board.list" => {
                 let args: SessionId = object(params)?;
                 let board = self
                     .with_team_store(move |store| store.board(args.session_id))
                     .await?;
                 serde_json::to_value(board).map_err(|_| internal())
             }
-            "team.board.acquire" | "board.acquire" => {
+            "team.board.acquire" => {
                 let args: AcquireBoardLock = object(params)?;
                 let lock = self
                     .with_team_store(move |store| {
@@ -3873,7 +3873,7 @@ impl Core {
                     .await?;
                 serde_json::to_value(lock).map_err(|_| internal())
             }
-            "team.board.put" | "board.put" => {
+            "team.board.put" => {
                 let args: PutBoardEntry = object(params)?;
                 let entry = self
                     .with_team_store(move |store| {
@@ -3890,7 +3890,7 @@ impl Core {
                     .await?;
                 serde_json::to_value(entry).map_err(|_| internal())
             }
-            "team.board.release" | "board.release" => {
+            "team.board.release" => {
                 let args: ReleaseBoardLock = object(params)?;
                 let lock = self
                     .with_team_store(move |store| {
@@ -3899,7 +3899,7 @@ impl Core {
                     .await?;
                 serde_json::to_value(lock).map_err(|_| internal())
             }
-            "team.board.history" | "board.history" => {
+            "team.board.history" => {
                 let args: BoardHistoryRef = object(params)?;
                 let history = self
                     .with_team_store(move |store| store.board_history(args.session_id, &args.key))
@@ -3919,14 +3919,14 @@ impl Core {
                     .await?;
                 serde_json::to_value(plan).map_err(|_| internal())
             }
-            "tasknode.list" | "session.plan.get" | "plan.get" => {
+            "tasknode.list" | "session.plan.get" => {
                 let args: SessionId = object(params)?;
                 let plan = self
                     .with_team_store(move |store| store.plan(args.session_id))
                     .await?;
                 serde_json::to_value(plan).map_err(|_| internal())
             }
-            "team.member.invoke" | "member.invoke" => {
+            "team.member.invoke" => {
                 let args: InvokeTeamMember = object(params)?;
                 if !crate::team::valid_message(&args.input) {
                     return Err(RpcError::invalid_params(
@@ -3963,7 +3963,7 @@ impl Core {
                 if member.role == crate::team::MEMBER_ROLE_LEADER {
                     return Err(RpcError::new(
                         wire::CONFLICT,
-                        "the leader is driven by the session runtime, not member.invoke",
+                        "the leader is driven by the session runtime, not team.member.invoke",
                     ));
                 }
                 if member.status != crate::team::MEMBER_STATUS_ACTIVE {

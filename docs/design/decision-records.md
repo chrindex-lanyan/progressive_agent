@@ -39,7 +39,7 @@
 | [ADR-076](<#adr-076>) immediate注入不可用时明确转下一合法step | 现行 |
 | [ADR-077](<#adr-077>) 自动派发 finalizer 的任务终态闭环 | 现行 |
 | [ADR-078](<#adr-078>) 中断的 task-linked auto dispatch 转 blocked-for-review | 现行 |
-| [ADR-079](<#adr-079>) task-linked manual member.invoke 的任务绑定与结算 | 现行 |
+| [ADR-079](<#adr-079>) task-linked manual team.member.invoke 的任务绑定与结算 | 现行 |
 | [ADR-080](<#adr-080>) task-linked manual completion 的独立通知与 leader 唤醒 | 现行 |
 | [ADR-081](<#adr-081>) Team 成员 workspace KB 只读工具与 interrupted 恢复边界 | 现行 |
 | [ADR-082](<#adr-082>) Team 成员 pending KB proposal 与 schema v16 effect confirmed | 现行 |
@@ -1573,13 +1573,13 @@
 
 <a id="adr-079"></a>
 
-## ADR-079 task-linked manual member.invoke 的任务绑定与结算
+## ADR-079 task-linked manual team.member.invoke 的任务绑定与结算
 
 > **当前效力：现行（2026-11-05，T-32a 局部切片）** · 显式 task-linked manual run 使用 task=Some、dispatch=NULL；首次正常成功/失败/停止/孤儿路径结算任务，task-less manual 仍保持 ADR-077/078 的 neutral 边界。补充/依据：[ADR-077](<#adr-077>)、[ADR-078](<#adr-078>)、[ADR-080](<#adr-080>)
 
 - **日期**：2026-11-05。
 - **状态**：已接受（T-32a 仅实施 lifecycle envelope，当时不做 manual notice/wake；后续独立通知由 ADR-080 补充）。
-- **API 与能力**：`team.member.invoke` 增加可选 `task_id`，省略时保持旧 task-less 调用。独立 `team.member.task_invoke` 与 `TeamCapabilities.task_invoke` 同源，readiness 为 recovery 通过、非 stopping、runtime active、schema≥14；完整 wiring 88→89，schema 与 canonical auto completion notice v1 不变。旧 Core/双侧能力不一致时 UI 不发送新字段。
+- **API 与能力**：`team.member.invoke` 增加可选 `task_id`，省略时仍可调用成员而不绑定任务。独立 `team.member.task_invoke` 与 `TeamCapabilities.task_invoke` 同源，readiness 为 recovery 通过、非 stopping、runtime active、schema≥14；完整 wiring 88→89，schema 与 canonical auto completion notice v1 不变。旧 Core/双侧能力不一致时 UI 不发送新字段。
 - **事务准入**：只允许同 team 的 manual、in_progress、owner=member 任务，canonical `task_input(subject,description)==input`、task.tools==args.tools、无 dispatch/run/completion/tool 历史、无活动 run/dispatch；member 必须 active、role=member、非 leader 且无 running run。tools=true 另需 member tools readiness 与模型支持。上述检查与 user message/run 插入在同一 SQLite IMMEDIATE 内完成；run.attempt=1、dispatch_id=NULL，不创建 dispatch，启动不改变任务字段。auto task 一律拒绝手动绑定。
 - **结算**：首次正常成功将任务 best-effort CAS 为 completed/owner NULL/revision+1；Provider/tool failure、stop 与 startup orphan 转为 blocked/owner NULL/revision+1。legacy single-turn 与 tool progress finalizer 均覆盖；stop/recovery 结算工具证据，late complete/fail progress 不复活、不重复 bump。CAS 只匹配同 team、in_progress、owner=member；外部已变任务不覆盖，run/completion 仍落库。manual orphan 不计 dispatch orphan。
 - **运行中与历史**：task-linked manual run running 时 TaskSave 保守拒绝整次保存并返回 `team_task_busy`。任何 dispatch/run/completion/tool 历史均不忽略；history-bearing manual task 禁止再次 invoke、pending 或 claim，返回含 `manual_history_unsupported` 的错误。失败/stop/orphan 后 leader 新建任务，不在同一 task 上 retry/redispatch，auto candidate/admission 不放宽。

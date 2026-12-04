@@ -39,6 +39,44 @@ async fn ready_and_client_boundary() {
     assert!(core.is_ready()); // Runtime ingress loss does not reset startup.
 }
 #[tokio::test]
+async fn retired_team_and_plan_rpc_methods_are_not_found() {
+    let (_dir, core) = setup();
+    core.initialized();
+    let owner = Uuid::new_v4();
+    let client = core
+        .handle(owner, "client.open", json!({"key":"a"}))
+        .await
+        .unwrap()["client_ref"]
+        .clone();
+    for method in [
+        "member.list",
+        "message.list",
+        "task.list",
+        "board.list",
+        "board.history",
+        "board.acquire",
+        "board.put",
+        "board.release",
+        "message.send",
+        "task.save",
+        "member.stop",
+        "member.create",
+        "member.invoke",
+        "plan.get",
+    ] {
+        let output = core
+            .handle(
+                owner,
+                "rpc.dispatch",
+                json!({"client_ref":client,"request":wire::request(1, method, json!({}))}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output["response"]["error"]["code"], -32601, "{method}");
+    }
+}
+
+#[tokio::test]
 async fn batch_notifications_and_durable_create() {
     let (_dir, core) = setup();
     core.initialized();

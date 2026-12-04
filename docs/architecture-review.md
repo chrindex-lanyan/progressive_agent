@@ -434,9 +434,15 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-default-entry"></a>
 
-**默认登录与首个会话就绪（已拆出）**：[入口](../scripts/browser_smoke_default_entry.py#L12-L68)保留登录前安装观察、登录清空令牌、能力读回、顶部的唯一设置入口、侧栏新建和搜索互斥、草稿与焦点、活动面板及空队列的原有顺序和断言。两个 Escape 仍是合成事件，不作为实键验收。[主驱动](../scripts/browser_smoke_webui.py#L1012-L1016)接回同一会话 ID，再用原独立鉴权客户端验首发。搬移 53 行、33 条语句，展开后完整驱动解析树相同，主驱动净减 52 行；[交接回归](../scripts/test_browser_smoke_default_entry.py#L9-L53)固定顺序及启动零模型／探测门禁，[原布局门禁](../scripts/test_browser_smoke_webui.py#L143-L158)仍检查主驱动及拆出的模块。
+**默认登录与首个会话就绪（已拆出）**：[入口](../scripts/browser_smoke_default_entry.py#L64-L131)保留登录前安装观察、登录清空令牌、能力读回、顶部的唯一设置入口、侧栏新建和搜索互斥、草稿与焦点、活动面板及空队列的原有顺序。拆分时两次 Escape 仍是合成事件，后续见[实键验收](#browser-smoke-default-native-escape)。[主驱动](../scripts/browser_smoke_webui.py#L1012-L1016)接回同一会话 ID，再用原独立鉴权客户端验首发。该次拆分搬移 53 行、33 条语句，展开后完整驱动解析树相同，主驱动净减 52 行；[交接回归](../scripts/test_browser_smoke_default_entry.py#L14-L67)固定顺序及启动零模型／探测门禁，[原布局门禁](../scripts/test_browser_smoke_webui.py#L143-L158)仍检查主驱动及拆出的模块。
 
 沿用保留基线，同一对 Core/WebUI 构件只跑一次改后默认 Firefox。开场 16 项及相邻 2 项首发交接同序通过，首发仍属于同一会话：一条输入、一次完成运行（三次合成模型请求）。全程 537 项同名同序，99 张 PNG 同名同序同尺寸（未比像素），16 次回环模型尝试、2 次探测，无页面或清理错误。未改产品、权限、布局或可选模式。
+
+<a id="browser-smoke-default-native-escape"></a>
+
+**默认入口实键 Escape：关闭面板并归还焦点。** [烟测助手](../scripts/browser_smoke_default_entry.py#L22-L61)不替用户重新聚焦：在开放面板内验证当前焦点，由 Marionette 原生按下和释放 Escape，先于产品处理器观察且只接受一笔可信、仍在原焦点的按键。菜单仍沿用原打开方式；[两处检查](../scripts/browser_smoke_default_entry.py#L86-L114)要求面板关闭、展开属性复位，焦点分别回到菜单齿轮和搜索图标，搜索关闭后新建面板仍折叠且草稿逐字不变。[离线反例](../scripts/test_browser_smoke_default_entry.py#L70-L140)拒绝缺失、合成、错目标及重复事件；安装、按键或取回报错时只尝试补清理，保留原错误，不重按键。
+
+同构件隔离 Firefox 退出 0，实际记录菜单「设置」→「工作台菜单」、搜索输入→搜索图标。复用拆分后基线不重跑：开场 16 项及首发交接 2 项同序，启动零模型请求／探测，首发仍为同一会话一条输入、一次完成运行（3 次请求）；全程 537 项同名同序、99 张 PNG 同名同序同尺寸（未比像素）、16 次回环模型尝试、2 次探测，零页面或清理错误。仅修改默认入口的两处 Escape 烟测，不改产品、权限、布局或模式。
 
 <a id="browser-smoke-default-first-send"></a>
 

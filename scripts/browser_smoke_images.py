@@ -72,6 +72,13 @@ def observe_uploads(ui):
       page.Response.prototype.json=function(){
         return decode.apply(this,arguments).then(response=>{
           const entry=observed.rpc.findLast(row=>row.id===response?.id);
+          if(entry?.method.startsWith('session.image_upload.')&&entry.result){
+            // Preserve an unexpected payload field for shape validation, but
+            // never write its value from the observer copy to smoke evidence.
+            const mask=row=>{if(row&&Object.hasOwn(row,'data_base64'))row.data_base64='[temporary image bytes omitted]';};
+            mask(entry.result);
+            if(Array.isArray(entry.result.uploads))entry.result.uploads.forEach(mask);
+          }
           if(window.smokeHoldUploadChunk&&entry?.method==='session.image_upload.chunk'&&response.result){
             window.smokeHoldUploadChunk=false;
             observed.heldUpload=entry.params.upload_id;
@@ -83,15 +90,30 @@ def observe_uploads(ui):
     """)
 
 
-def fixture_rpc(ui, method, params):
-    response = ui.driver.execute_async_script("""
+def fixture_exchange(ui, method, params):
+    rpc_id = 'upload-fixture-' + str(uuid.uuid4())
+    exchange = ui.driver.execute_async_script("""
       const done=arguments[arguments.length-1];
       fetch('/rpc',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify(arguments[0])}).then(r=>r.json()).then(done).catch(()=>done(null));
-    """, script_args=[{'jsonrpc': '2.0', 'id': 'upload-fixture-' + str(uuid.uuid4()),
-                       'method': method, 'params': params}], sandbox=None, script_timeout=10000)
-    base.require(response and isinstance(response.get('result'), dict), 'temporary upload fixture RPC failed: ' + method)
-    return response['result']
+        body:JSON.stringify(arguments[0])})
+        .then(async r=>({http:r.status,reply:await r.json()})).then(done).catch(()=>done(null));
+    """, script_args=[{'jsonrpc': '2.0', 'id': rpc_id, 'method': method, 'params': params}],
+        sandbox=None, script_timeout=10000)
+    return rpc_id, (exchange or {}).get('http'), (exchange or {}).get('reply')
+
+
+def fixture_receipt(ui, method, params):
+    rpc_id, http, reply = fixture_exchange(ui, method, params)
+    base.require(isinstance(reply, dict) and reply.get('jsonrpc') == '2.0' and reply.get('id') == rpc_id
+                 and successful_image_rpc({**reply, 'http': http})
+                 and isinstance(reply.get('result'), dict), 'temporary upload fixture RPC failed: ' + method)
+    return rpc_id, reply['result']
+
+
+def fixture_rpc(ui, method, params):
+    _, _, reply = fixture_exchange(ui, method, params)
+    base.require(reply and isinstance(reply.get('result'), dict), 'temporary upload fixture RPC failed: ' + method)
+    return reply['result']
 
 
 def upload_calls(ui, method, upload_id=None):
@@ -106,6 +128,84 @@ def wait_upload(ui, method, upload_id):
                          lambda: next((call for call in upload_calls(ui, method, upload_id) if call.get('result')), None))
 
 
+def image_recovery_requests(ui, start):
+    return ui.js("""
+      const start=arguments[0], rpc=window.smokeObservations.rpc;
+      return [rpc.length,rpc.slice(start).flatMap((call,i)=>
+        call.method.startsWith('session.image_upload.')
+          || ['session.submit','session.command','session.asset'].includes(call.method)
+          ? [{...call,rpc_index:start+i}] : [])];
+    """, start)
+
+
+def image_receiving_status(status, receiving):
+    expires = status.get('expires_in_ms') if isinstance(status, dict) else None
+    return (type(expires) is int and expires > 0
+            and type(status.get('received')) is int and type(status.get('bytes')) is int
+            and {key: value for key, value in status.items() if key != 'expires_in_ms'} == receiving)
+
+
+def image_recovery_listing(result, receiving=None):
+    if not isinstance(result, dict) or result.keys() != {'uploads'} or not isinstance(result['uploads'], list):
+        return False
+    uploads = result['uploads']
+    return uploads == [] if receiving is None else len(uploads) == 1 and image_receiving_status(uploads[0], receiving)
+
+
+def successful_image_rpc(call):
+    return call.get('http') == 200 and call.get('error') is None and call.get('transportError') is None
+
+
+def require_receiving_setup(calls, binding, reference, first_bytes):
+    base.require(len(calls) == 2, 'temporary setup must only begin and receive the first scoped image chunk')
+    expected = [('begin', {**binding, **reference}, 0),
+                ('chunk', {**binding, 'offset': 0, 'encoded_bytes': 4 * ((first_bytes + 2) // 3)}, first_bytes)]
+    for call, (method, params, received) in zip(calls, expected):
+        base.require(successful_image_rpc(call) and call.get('method') == 'session.image_upload.' + method
+                     and call.get('params') == params
+                     and image_receiving_status(call.get('result'), {**binding, **reference, 'state': 'receiving',
+                                                                    'received': received}),
+                     'temporary setup must only begin and receive the first scoped image chunk')
+    return [call['id'] for call in calls]
+
+
+def exercise_image_recovery_action(ui, selector, label, *, start, method, params, displayed, receiving=None):
+    """Bind one scoped recovery action and its rendered state to the native button."""
+    clicked_at, _ = ui.click_with_rpc_cursor(selector)
+    ui.report['stage'] = label
+
+    def receipt():
+        end, calls = image_recovery_requests(ui, start)
+        base.require(start <= clicked_at <= end, 'image recovery observation window changed')
+        base.require(all(call['rpc_index'] >= clicked_at for call in calls),
+                     'image recovery request preceded its trusted click')
+        base.require(len(calls) <= 1, 'image recovery action issued extra upload, submit or asset requests')
+        if calls:
+            call = calls[0]
+            base.require(call.get('method') == 'session.image_upload.' + method and call.get('params') == params,
+                         'image recovery call has the wrong method or scope')
+            if 'http' in call or call.get('transportError') is not None:
+                return call, end
+        return None
+
+    call, _ = base.wait_for(label + ' receipt', receipt)
+    result = call.get('result')
+    base.require(successful_image_rpc(call)
+                 and (image_recovery_listing(result, receiving) if method == 'list'
+                      else result == {'cancelled': True, 'state': 'cancelled'} and result['cancelled'] is True),
+                 'image recovery did not acknowledge the expected temporary upload state')
+    base.wait_for(label, lambda: ui.js('return (' + displayed + ');'))
+    final = receipt()
+    base.require(final is not None and final[0] == call, 'image recovery receipt changed before it was painted')
+    ui.report['checks'].append(label)
+    evidence = {'method': method, 'params': params, 'rpc_id': call['id'], 'window': [start, clicked_at, final[1]]}
+    if method == 'list':
+        evidence['uploads'] = [] if receiving is None else [receiving]
+    else:
+        evidence['state'] = 'cancelled'
+    return evidence
+
+
 def stored_image(owned, asset):
     return list((owned / '.state' / 'assets').glob('*/' + asset['sha256']))
 
@@ -113,13 +213,16 @@ def stored_image(owned, asset):
 def check_unsubmitted(ui, fixture, owned, session_id, references):
     # Both business state and the owned test store must remain untouched.
     state = fixture_rpc(ui, 'session.state', {'session_id': session_id})
-    base.require(not state.get('inputs'), 'an upload-only action added an input')
+    base.require(state.get('session', {}).get('id') == session_id and state.get('inputs') == []
+                 and state.get('runs') == [] and 'active_run_id' in state and state['active_run_id'] is None,
+                 'an upload-only action changed the session input or run state')
     ui.check('temporary upload does not add a user transcript image',
              "!document.querySelector('#transcript-list .input-image')")
     for reference in references:
         base.require(not stored_image(owned, reference), 'temporary or rejected bytes entered durable assets')
     with fixture.lock:
-        base.require(fixture.count == 0, 'upload preparation reached the provider')
+        base.require((fixture.count, fixture.attempts, fixture.probes, fixture.probe_rejected) == (0, 0, 0, 0),
+                     'upload preparation attempted a model request or probe')
 
 
 def replace_draft_text(ui, selector, text):
@@ -210,33 +313,55 @@ def exercise_uploads(ui, owned, downloads, output, report, observe, fixture, ori
     ui.check('rejected PNG is removed from the draft', "!document.querySelector('#composer-image-upload-list li')")
     check_unsubmitted(ui, fixture, owned, session_id, refs.values())
 
+    recovery_checks = report['image_recovery'] = {'before_reload': [], 'after_reload': []}
+    empty_recovery = """(() => {
+      const view=document.querySelector('#composer-upload-recovery');
+      return !view.hidden && view.querySelector('#composer-upload-recovery-status').textContent==='没有未提交图片。'
+        && !view.querySelector('#composer-upload-recovery-list li') && !document.querySelector('#composer-image-upload-list li');
+    })()"""
+    first_chunk = interrupted[:49152]
+    selection_start = ui.js('return window.smokeObservations.rpc.length;')
     ui.js('window.smokeHoldUploadChunk=true;return true;')
     ui.type(upload_form, str(files / 'cancelled.png'))
     cancelled_id = base.wait_for('first real upload chunk reply held',
                                  lambda: ui.js('return window.smokeObservations.heldUpload;'))
-    ui.click(rows + ' li button:last-of-type')
-    cancelled = wait_upload(ui, 'cancel', cancelled_id)
-    base.require(cancelled['result'] == {'cancelled': True, 'state': 'cancelled'},
-                 'explicit removal did not cancel the receiving image')
+    cancelled_binding = {'session_id': session_id, 'upload_id': cancelled_id}
+    start, calls = image_recovery_requests(ui, selection_start)
+    recovery_checks['receiving_selection'] = {
+        'window': [selection_start, start],
+        'rpc_ids': require_receiving_setup(calls, cancelled_binding, refs['cancelled'], len(first_chunk)),
+    }
+    cancelled = exercise_image_recovery_action(
+        ui, rows + ' li button:last-of-type', 'only the receiving image is cancelled while its chunk reply is held',
+        start=start, method='cancel', params=cancelled_binding,
+        displayed="!document.querySelector('#composer-image-upload-list li')")
+    recovery_checks['before_reload'].append(cancelled)
     ui.js('window.smokeReleaseUploadChunk();return true;')
-    ui.click(open_list)
-    ui.check('cancelled image is absent from an explicitly refreshed list', """(() => {
-      const list=window.smokeObservations.rpc.findLast(x=>x.method==='session.image_upload.list'&&x.result);
-      return list?.result.uploads.length===0
-        &&document.querySelector('#composer-upload-recovery-status').textContent.includes('没有未提交图片')
-        &&!document.querySelector('#composer-image-upload-list li');
-    })()""")
-    base.require(len(upload_calls(ui, 'chunk', cancelled_id)) == 1 and not upload_calls(ui, 'finish', cancelled_id),
-                 'a late chunk response resumed the cancelled upload')
+    empty = exercise_image_recovery_action(
+        ui, open_list, 'cancelled image is absent from an explicitly refreshed list',
+        start=cancelled['window'][-1], method='list', params={}, displayed=empty_recovery)
+    recovery_checks['before_reload'].append(empty)
     check_unsubmitted(ui, fixture, owned, session_id, refs.values())
+    end, calls = image_recovery_requests(ui, start)
+    base.require([c['id'] for c in calls] == [cancelled['rpc_id'], empty['rpc_id']],
+                 'unexpected image request through the cancelled upload readback')
+    recovery_checks['before_reload_end'] = end
 
     # Create a real receiving record on the same logical client outside this
     # page's draft manager. It models a previous page/tab whose cleanup never ran.
     orphan_id = str(uuid.uuid4())
     binding = {'session_id': session_id, 'upload_id': orphan_id}
-    fixture_rpc(ui, prefix + 'begin', {**binding, **refs['cancelled']})
-    fixture_rpc(ui, prefix + 'chunk', {**binding, 'offset': 0,
-                                      'data_base64': base64.b64encode(interrupted[:49152]).decode()})
+    receiving = {**binding, **refs['cancelled'], 'state': 'receiving', 'received': len(first_chunk)}
+    begin_id, begun = fixture_receipt(ui, prefix + 'begin', {**binding, **refs['cancelled']})
+    base.require(image_receiving_status(begun, {**receiving, 'received': 0}), 'recovery fixture did not begin receiving')
+    chunk_id, partial = fixture_receipt(ui, prefix + 'chunk', {**binding, 'offset': 0,
+                                       'data_base64': base64.b64encode(first_chunk).decode()})
+    base.require(image_receiving_status(partial, receiving), 'recovery fixture did not receive only its first chunk')
+    # The driver sandbox's direct fetch is not an application RPC. Verify its
+    # replies above, and separately forbid page upload/submit/asset calls during setup.
+    handoff_end, calls = image_recovery_requests(ui, end)
+    base.require(not calls, 'unexpected page image request during recovery fixture setup')
+    recovery_checks['reload_fixture'] = {'window': [end, handoff_end], 'rpc_ids': [begin_id, chunk_id]}
     ui.driver.refresh()
     observe(ui)
     observe_uploads(ui)
@@ -248,27 +373,33 @@ def exercise_uploads(ui, owned, downloads, output, report, observe, fixture, ori
     })()""" % json.dumps(session_id))
     ui.click('#composer-attachment-toggle')
     ui.click('#composer-attachment-image')
-    ui.click(open_list)
-    ui.check('receiving image survives reload and can only be discarded explicitly', """(() => {
-      const list=window.smokeObservations.rpc.findLast(x=>x.method==='session.image_upload.list'&&x.result);
-      const row=document.querySelector('#composer-upload-recovery-list li');
-      return list?.result.uploads.length===1&&list.result.uploads[0].upload_id===%s
-        &&list.result.uploads[0].session_id===%s&&list.result.uploads[0].state==='receiving'
-        &&list.result.uploads[0].received===49152&&row?.textContent.includes('已接收 49152')
-        &&row.querySelectorAll('button').length===1&&row.querySelector('button').textContent==='丢弃临时图片';
-    })()""" % (json.dumps(orphan_id), json.dumps(session_id)))
-    ui.click(recovery + ' li button')
-    orphan_cancel = wait_upload(ui, 'cancel', orphan_id)
-    base.require(orphan_cancel['result'] == {'cancelled': True, 'state': 'cancelled'},
-                 'reloaded page did not clear the orphan receiving upload')
-    ui.click(open_list)
-    ui.check('refresh confirms orphan upload removal', """(() => {
-      const list=window.smokeObservations.rpc.filter(x=>x.method==='session.image_upload.list'&&x.result);
-      return list.length===2&&list.at(-1).result.uploads.length===0
-        &&!document.querySelector('#composer-upload-recovery-list li');
-    })()""")
+    listed = exercise_image_recovery_action(
+        ui, open_list, 'receiving image survives reload and can only be discarded explicitly',
+        start=0, method='list', params={},
+        receiving=receiving,
+        displayed="""(() => {
+          const row=document.querySelector('#composer-upload-recovery:not([hidden]) #composer-upload-recovery-list li:only-child');
+          const buttons=row?.querySelectorAll('button'), button=buttons?.[0];
+          return row?.checkVisibility() && row.textContent.includes('当前会话') && row.textContent.includes('已接收 49152')
+            && buttons.length===1 && button.checkVisibility() && !button.disabled && button.textContent==='丢弃临时图片';
+        })()""")
+    recovery_checks['after_reload'].append(listed)
+    orphan_cancel = exercise_image_recovery_action(
+        ui, recovery + ' li button', 'native discard clears the same recovered temporary image',
+        start=listed['window'][-1], method='cancel', params=binding,
+        displayed="""document.querySelector('#composer-upload-recovery-status').textContent==='已移除临时图片。'
+          && !document.querySelector('#composer-upload-recovery-list li')""")
+    recovery_checks['after_reload'].append(orphan_cancel)
+    cleared = exercise_image_recovery_action(
+        ui, open_list, 'refresh confirms orphan upload removal',
+        start=orphan_cancel['window'][-1], method='list', params={}, displayed=empty_recovery)
+    recovery_checks['after_reload'].append(cleared)
     ui.click('#composer-upload-recovery-close')
     check_unsubmitted(ui, fixture, owned, session_id, refs.values())
+    end, calls = image_recovery_requests(ui, 0)
+    base.require([c['id'] for c in calls] == [listed['rpc_id'], orphan_cancel['rpc_id'], cleared['rpc_id']],
+                 'unexpected image request through the recovered upload readback')
+    recovery_checks['after_reload_end'] = end
 
     workspace_image = 'images/original.png'
     message = 'Describe the ordered original images.'
@@ -390,8 +521,8 @@ def exercise_uploads(ui, owned, downloads, output, report, observe, fixture, ori
     base.require(ui.js('return window.smokeObservations.errors;') == 0, 'image upload browser error')
     report['image_upload'] = {'images': expected_images, 'uploads': uploaded, 'operation_id': operation,
                               'event_id': event['event_id'], 'submit_rpc_id': submitted[0]['id'],
-                              'cancelled_upload_id': cancelled_id, 'cancel_rpc_id': cancelled['id'],
-                              'orphan_upload_id': orphan_id, 'orphan_cancel_rpc_id': orphan_cancel['id'],
+                              'cancelled_upload_id': cancelled_id, 'cancel_rpc_id': cancelled['rpc_id'],
+                              'orphan_upload_id': orphan_id, 'orphan_cancel_rpc_id': orphan_cancel['rpc_id'],
                               'reload_previewed': previewed, 'screenshots': screenshots,
                               'no_assets_before_submit': True,
                               'rejected_and_cancelled_not_durable': True, 'provider': 'loopback',

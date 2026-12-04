@@ -364,6 +364,10 @@ TMPDIR="$PWD/tmp" python3 -B scripts/check_docs.py
 TMPDIR="$PWD/tmp" PA_SMOKE_CORE_JOURNEY=1 tmp/browser-venv/bin/python -B scripts/browser_smoke_webui.py \
   --core target/debug/progressive-agent --ingress target/debug/webui --output tmp/ui-smoke-webui-core
 
+# 同批只改工作区资料库编辑、审核、证据、分页、审计或图谱
+TMPDIR="$PWD/tmp" PA_SMOKE_KB_JOURNEY=1 tmp/browser-venv/bin/python -B scripts/browser_smoke_webui.py \
+  --core target/debug/progressive-agent --ingress target/debug/webui --output tmp/ui-smoke-webui-kb
+
 # 默认完整 WebUI 流程（跨域、共享入口或发布相关验证按影响选用）
 TMPDIR="$PWD/tmp" tmp/browser-venv/bin/python -B scripts/browser_smoke_webui.py \
   --core target/debug/progressive-agent --ingress target/debug/webui --output tmp/ui-smoke-webui-default
@@ -372,7 +376,11 @@ TMPDIR="$PWD/tmp" tmp/browser-venv/bin/python -B scripts/browser_smoke_webui.py 
 TMPDIR="$PWD/tmp" tmp/browser-venv/bin/python -B scripts/browser_smoke_workbench.py
 ~~~
 
-[会话主路径快跑](architecture-review.md#browser-smoke-core-journey-mode)使用默认流程的同一前缀，报告标为 `journey: core-conversation`。它不验证设置中心、用量面板、Team、资料库、模型发现或重启，也不替代完整或深测。不要与其他场景、可选能力预期或 Office 转换器配置混用；既有传输和超时选项可用。若同一批已用相同构件跑过覆盖该前缀的默认流程，不再另跑快跑。
+[会话主路径快跑](architecture-review.md#browser-smoke-core-journey-mode)使用默认流程的同一前缀，报告标为 `journey: core-conversation`。它不验证设置中心、用量面板、Team、资料库、模型发现或重启。
+
+[工作区资料库快跑](architecture-review.md#browser-smoke-workspace-kb-mode)使用默认流程中的条目、审核、证据、查询分页、审计及关系图段，报告标为 `journey: workspace-kb`。它不覆盖合并、归档、授权撤销、导出，也不生成会话回复。
+
+两种快跑均不替代完整或深测，不能彼此混用，也不能叠加其他场景、可选能力预期或 Office 转换器配置；既有传输和超时选项可用。若同一批已用相同构件跑过覆盖目标旅程的默认流程，不再另跑快跑。
 
 专项场景通过环境变量切换（均走本地模拟 Provider，不发真实网络请求），常用开关：`PA_SMOKE_SESSION_GOAL=1`、`PA_SMOKE_SESSION_THINKING=1`、`PA_SMOKE_PRIMARY_IMAGE=1`、`PA_SMOKE_ARTIFACTS=1`、`PA_SMOKE_IMAGE_UPLOADS=1`、`PA_SMOKE_DOCUMENT_UPLOADS=1`、`PA_SMOKE_INPUT_DOCUMENT_PREVIEWS=1`、`PA_SMOKE_OFFICE_PREVIEW=1`、`PA_SMOKE_JOBS=1`、`PA_SMOKE_AUTOMATIONS=1`、`PA_SMOKE_QUESTIONS=1`、`PA_SMOKE_MEMBER_OBSERVATION=1`。
 

@@ -39,34 +39,9 @@ from browser_smoke_default_entry import exercise_default_entry
 from browser_smoke_harness_settings import exercise_harness_settings, exercise_kb_collapse, reset_harness_settings
 from browser_smoke_kb_archive import exercise_kb_archive
 from browser_smoke_kb_export import exercise_kb_export
-from browser_smoke_kb_graph_relations import (
-    exercise_kb_candidate_relations,
-    exercise_kb_workspace_graph,
-)
-from browser_smoke_kb_history_audit import exercise_kb_confidence_snapshot, exercise_kb_history_audit
-from browser_smoke_kb_incidents import (
-    exercise_kb_incident_pagination,
-    exercise_kb_incident_snapshot,
-)
+from browser_smoke_kb_history_audit import exercise_kb_confidence_snapshot
+from browser_smoke_kb_journey import exercise_kb_workspace_journey
 from browser_smoke_kb_peer_grants import exercise_kb_peer_grants
-from browser_smoke_kb_workspace import (
-    exercise_kb_workspace_basics,
-    exercise_kb_workspace_empty_evidence_layout,
-    exercise_kb_workspace_evidence_clear,
-    exercise_kb_workspace_evidence_modification,
-    exercise_kb_workspace_evidence_omission,
-    exercise_kb_workspace_filtered_list_and_search,
-    exercise_kb_workspace_first_approval,
-    exercise_kb_workspace_first_evidence_approval,
-    exercise_kb_workspace_rejection,
-    exercise_kb_workspace_reselect_rejected_proposal,
-    exercise_kb_workspace_restore_title_after_evidence_clear,
-    exercise_kb_workspace_review_layout,
-    exercise_kb_workspace_saved_revision,
-    exercise_kb_workspace_stale_approval,
-    exercise_kb_workspace_tagged_editor_layout,
-    exercise_kb_workspace_tagged_list_layout,
-)
 from browser_smoke_kb_workspace_merge import exercise_kb_workspace_merge_jobs, exercise_kb_workspace_merge_update
 from browser_smoke_model_discovery import exercise_model_discovery
 from browser_smoke_provider_continuation import (
@@ -81,7 +56,7 @@ from browser_smoke_session_controls import (ACTIVITY_STATUS_MODE, APPROVAL_DOCK_
                                             GOAL_MODE, THINKING_MODE, exercise_activity_status, exercise_approval_dock,
                                             exercise_automatic_title, exercise_chrome_prune,
                                             exercise_default_first_send, exercise_default_slash_stop, exercise_goal,
-                                            exercise_personal_plan, exercise_send_failure, exercise_thinking)
+                                            exercise_personal_plan, exercise_send_failure, exercise_thinking, login_and_create)
 from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
 from browser_smoke_session_history import exercise_current_session_history
 from browser_smoke_session_lifecycle import exercise_default_session_lifecycle
@@ -102,6 +77,7 @@ from browser_smoke_usage import capture_history_body, exercise_history_usage, ex
 from browser_smoke_viewport import narrow_viewport
 
 CORE_JOURNEY_MODE = 'PA_SMOKE_CORE_JOURNEY'
+KB_JOURNEY_MODE = 'PA_SMOKE_KB_JOURNEY'
 
 # Required operator capabilities for this fixture; unrelated additions are allowed.
 FULL_WIRING_REQUIRED_CAPABILITIES = (
@@ -856,11 +832,27 @@ def exercise_ssh_grants(ui, endpoint, token, workspace, downloads, core, temp, f
                             'screenshots': ['ssh-grant-narrow.png', 'ssh-revoke-narrow.png']}
 
 
+def exercise_focused_workspace_kb(ui, endpoint, token, fixture, output, report):
+    report['journey'] = 'workspace-kb'
+    report['boundaries'] = {'provider': 'local mock', 'real_s1': False, 'old_core_firefox': False,
+                            'full_wiring': False, 'merge_archive_export': False}
+    login_and_create(ui, endpoint, token, observe, 'Workspace KB smoke fixture')
+    exercise_kb_workspace_journey(ui, output, endpoint, observed_capabilities(ui), report, observe)
+    report['stage'] = 'workspace KB makes zero model requests or probes'
+    with fixture.lock:
+        base.require((fixture.count, fixture.attempts, fixture.rejected, fixture.errors,
+                      fixture.probes, fixture.probe_rejected) == (0, 0, 0, 0, 0, 0), report['stage'])
+    report['checks'].append(report['stage'])
+    ui.check('workspace KB main tab has no page errors', 'window.smokeObservations.errors===0')
+
+
 def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture, output, report):
     base.reject_retired_kb_delete_modes()
     ui = Browser(driver, report)
     try:
-        if ssh_grants_fixture_enabled():
+        if os.environ.get(KB_JOURNEY_MODE) == '1':
+            exercise_focused_workspace_kb(ui, endpoint, token, fixture, output, report)
+        elif ssh_grants_fixture_enabled():
             exercise_ssh_grants(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report)
         elif os.environ.get(SEARCH_ALLOW_MODE) == '1':
             exercise_search_allow(ui, endpoint, token, fixture, output, report, observe)
@@ -1295,122 +1287,8 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
                 count, team_help, auto_member, auto_member_id, capture_narrow_team_cards)
             time.sleep(0.2)
         ui.close_inspector()
-        category_id, tag_id = exercise_kb_workspace_basics(ui)
-        ui.js("document.querySelector('#settings-kb-review-details').open=true;return true;")
-        item_updates_before_review = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.item.update').length;")
-        evidence_candidate_supported = False
-        if 'kb.proposals' in caps_now:
-            item_id = exercise_kb_workspace_first_approval(ui, item_updates_before_review)
-            exercise_kb_workspace_saved_revision(ui, output)
-            exercise_kb_workspace_rejection(ui, item_updates_before_review)
-            exercise_kb_workspace_stale_approval(ui, item_updates_before_review)
-            ui.check('kb evidence candidate editor is exactly gated by summary proposal_candidate_fields', """(() => {
-              const summary=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.observe.summary'&&x.result);
-              const supported=!!summary&&Array.isArray(summary.result.proposal_candidate_fields)&&summary.result.proposal_candidate_fields.includes('evidence');
-              const box=document.querySelector('#settings-kb-candidate-evidence');
-              return !!box && (supported ? box.hidden===false : box.hidden===true);
-            })()""")
-            evidence_candidate_supported = ui.js("const s=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.observe.summary'&&x.result);return !!s&&Array.isArray(s.result.proposal_candidate_fields)&&s.result.proposal_candidate_fields.includes('evidence');")
-            if evidence_candidate_supported:
-                exercise_kb_workspace_first_evidence_approval(ui, item_updates_before_review)
-                exercise_kb_workspace_evidence_modification(ui, output)
-                exercise_kb_workspace_evidence_omission(ui)
-                exercise_kb_workspace_evidence_clear(ui, item_updates_before_review)
-                exercise_kb_workspace_restore_title_after_evidence_clear(ui, output)
-                exercise_kb_workspace_reselect_rejected_proposal(ui)
-            else:
-                ui.check('old Core without evidence candidate field hides editor and base KB remains usable', """(() => {
-                  return document.querySelector('#settings-kb-candidate-evidence').hidden===true
-                    && document.querySelector('#settings-kb-items').textContent.includes('Smoke knowledge item')
-                    && window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.create').every(x=>!Object.hasOwn(x.params?.candidate??{},'evidence'));
-                })()""")
-        else:
-            ui.check('old Core hides KB review without disabling base KB', """(() => {
-              return document.querySelector('#settings-kb-review-details').hidden===true
-                && document.querySelector('#settings-kb-proposal-from-item').hidden===true
-                && document.querySelector('#settings-kb-items').textContent.includes('Smoke knowledge item')
-                && !window.smokeObservations.rpc.some(x=>x.method==='kb.proposal.list');
-            })()""")
-        exercise_kb_workspace_review_layout(ui, output)
-        exercise_kb_workspace_empty_evidence_layout(ui, output, evidence_candidate_supported)
-        exercise_kb_workspace_tagged_editor_layout(ui, output, tag_id)
-        exercise_kb_workspace_tagged_list_layout(ui, output)
-        time.sleep(0.2)
-        exercise_kb_workspace_filtered_list_and_search(ui, tag_id, category_id)
-        def graph_create_item(title):
-            ui.js("""(() => {
-              const set=(id,value)=>{const e=document.querySelector(id);if(e){e.value=value;e.dispatchEvent(new Event('input',{bubbles:true}));}};
-              set('#settings-kb-item-title', TITLE);
-              set('#settings-kb-item-body', 'Graph body for ' + TITLE);
-              set('#settings-kb-item-process', 'Graph process');
-              set('#settings-kb-item-structure', 'Graph structure');
-              set('#settings-kb-item-relation', 'Graph relation summary');
-              set('#settings-kb-item-tags', 'smoke-tag');
-              set('#settings-kb-item-labels', '');
-              const s=document.querySelector('#settings-kb-item-status');if(s){s.value='active';s.dispatchEvent(new Event('change',{bubbles:true}));}
-              const c=document.querySelector('#settings-kb-item-category');if(c){c.value=CATEGORY;c.dispatchEvent(new Event('change',{bubbles:true}));}
-              return true;
-            })()""".replace('TITLE', json.dumps(title)).replace('CATEGORY', json.dumps(category_id)))
-            before = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.item.create'&&x.result).length;")
-            ui.click('#settings-kb-item-create')
-            base.wait_for('graph item created ' + title, lambda: ui.js(
-                "return window.smokeObservations.rpc.filter(x=>x.method==='kb.item.create'&&x.result).length>" + str(before) + ";"))
-            item_id = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.item.create'&&x.result)?.result?.item?.id;")
-            base.wait_for('graph item listed ' + title, lambda: ui.js(
-                "return document.querySelector('#settings-kb-items').textContent.includes(" + json.dumps(title) + ");"))
-            return item_id
-        def graph_select_item(title):
-            base.wait_for('graph item list idle before ' + title, lambda: ui.js(
-                "return document.querySelector('#settings-kb-item-create').disabled===false;"))
-            before = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.item.get'&&x.result).length;")
-            ui.js("""(() => {
-              const cards=[...document.querySelectorAll('#settings-kb-items li')];
-              const card=cards.find(li=>li.textContent.includes(TITLE));
-              const button=card?[...card.querySelectorAll('button')].find(x=>x.textContent==='打开详情'):null;
-              if(button)button.click();
-              return !!button;
-            })()""".replace('TITLE', json.dumps(title)))
-            base.wait_for('graph item selected ' + title, lambda: ui.js("""return (() => {
-              const calls=window.smokeObservations.rpc.filter(x=>x.method==='kb.item.get'&&x.result);
-              const get=calls[BEFORE];
-              let selected=null;
-              try { selected=JSON.parse(document.querySelector('#settings-kb-item-detail-json').textContent); } catch {}
-              return calls.length>BEFORE && !!get && !!selected && get.result.item.title===TITLE
-                && get.params.scope===document.querySelector('#settings-kb-scope').value
-                && selected.id===get.result.item.id && selected.revision===get.result.item.revision
-                && document.querySelector('#settings-kb-item-title').value===TITLE;
-            })()""".replace('TITLE', json.dumps(title)).replace('BEFORE', str(before))))
-        def graph_create_relation(source, target_id, relation_type, direction):
-            graph_select_item(source)
-            ui.js("""(() => {
-              const target=document.querySelector('#settings-kb-relation-to');target.value=TARGET;target.dispatchEvent(new Event('change',{bubbles:true}));
-              const type=document.querySelector('#settings-kb-relation-type');type.value=TYPE;type.dispatchEvent(new Event('change',{bubbles:true}));
-              const dir=document.querySelector('#settings-kb-relation-direction');dir.value=DIR;dir.dispatchEvent(new Event('change',{bubbles:true}));
-              const p=document.querySelector('#settings-kb-relation-process');p.value='Graph relation process';p.dispatchEvent(new Event('input',{bubbles:true}));
-              const s=document.querySelector('#settings-kb-relation-structure');s.value='Graph relation structure';s.dispatchEvent(new Event('input',{bubbles:true}));
-              return true;
-            })()""".replace('TARGET', json.dumps(target_id)).replace('TYPE', json.dumps(relation_type)).replace('DIR', json.dumps(direction)))
-            before = ui.js("return window.smokeObservations.rpc.filter(x=>x.method==='kb.relation.create'&&x.result).length;")
-            ui.click('#settings-kb-relation-create')
-            base.wait_for('graph relation created ' + source + ' ' + relation_type, lambda: ui.js(
-                "return window.smokeObservations.rpc.filter(x=>x.method==='kb.relation.create'&&x.result).length>" + str(before) + ";"))
-            return ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.relation.create'&&x.result)?.result?.relation?.id;")
-        graph_root_id, graph_grand_id = exercise_kb_incident_snapshot(
-            ui, output, graph_create_item, graph_select_item, graph_create_relation)
-        pager_root_id = exercise_kb_incident_pagination(
-            ui, output, endpoint, graph_create_item, graph_select_item, graph_create_relation, observe)
-        exercise_kb_history_audit(ui, output, pager_root_id, caps_now, report)
-
-        exercise_kb_workspace_graph(ui, output, graph_root_id, graph_grand_id, graph_select_item)
-        if ui.js("const s=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.observe.summary'&&x.result);return !!s&&Array.isArray(s.result.proposal_candidate_fields)&&s.result.proposal_candidate_fields.includes('relations');"):
-            exercise_kb_candidate_relations(
-                ui, output, item_id, graph_create_item, graph_select_item, graph_create_relation)
-        else:
-            ui.check('old Core without relation candidate field hides editor and base KB remains usable', """(() => {
-              const box=document.querySelector('#settings-kb-candidate-relations');
-              return !!box && box.hidden===true && document.querySelector('#settings-kb-items').textContent.includes('Smoke knowledge item')
-                && window.smokeObservations.rpc.filter(x=>x.method==='kb.proposal.create').every(x=>!Object.hasOwn(x.params?.candidate??{},'relations'));
-            })()""")
+        graph_grand_id, graph_select_item = exercise_kb_workspace_journey(
+            ui, output, endpoint, caps_now, report, observe)
         initial_merge_source_digest, second_cancel_job = exercise_kb_workspace_merge_jobs(ui, output)
         exercise_kb_archive(ui, output, caps_now, second_cancel_job, report)
         exercise_kb_workspace_merge_update(
@@ -1516,14 +1394,14 @@ def main():
                        and key.startswith('PA_SMOKE_')
                        and key not in {'PA_SMOKE_TOTAL_DEADLINE', 'PA_SMOKE_INGRESS_LOOPBACK'}}
     active_modes = {key for key in requested_modes if not key.startswith('PA_SMOKE_EXPECT_')}
-    core_only = CORE_JOURNEY_MODE in active_modes
-    if core_only:
-        conflicts = requested_modes - {CORE_JOURNEY_MODE}
+    focused_modes = active_modes & {CORE_JOURNEY_MODE, KB_JOURNEY_MODE}
+    for mode in sorted(focused_modes):
+        conflicts = requested_modes - {mode}
         if os.environ.get('PA_OFFICE_PREVIEW_HOME'):
             conflicts.add('PA_OFFICE_PREVIEW_HOME')
         if conflicts:
-            parser.error(CORE_JOURNEY_MODE + ' must run separately from: ' + ', '.join(sorted(conflicts)))
-    uses_default_fixture = core_only or active_modes <= {'PA_SMOKE_DEEP', 'PA_SMOKE_DISCOVERY_STRESS'}
+            parser.error(mode + ' must run separately from: ' + ', '.join(sorted(conflicts)))
+    uses_default_fixture = bool(focused_modes) or active_modes <= {'PA_SMOKE_DEEP', 'PA_SMOKE_DISCOVERY_STRESS'}
     if active_modes & session_modes and len(active_modes) > 1:
         parser.error('run the requested session scenario separately: ' + ', '.join(sorted(active_modes)))
     output = (args.output or base.ROOT / 'tmp' / ('ui-smoke-webui-' + time.strftime('%Y%m%d-%H%M%S'))).resolve()

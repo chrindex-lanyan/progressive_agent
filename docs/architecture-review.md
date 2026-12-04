@@ -198,6 +198,12 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 - 用[默认审批入口验收](#browser-smoke-default-approval-entry)的同一对二进制，仅跑一次隔离快跑：退出 0、耗时 20.46 秒，143 项检查对应留存完整报告的同一前缀（全程 537 项；仅快跑的两条终态核对改在布局后），8 张图的名称、顺序和尺寸一致（全程 99 张，未比较像素）。5 次本地模拟模型请求、1 次探测，页面与清理无错误。三项定向回归和集中复核通过；未重跑默认全程或深测，未修改产品。
 
+<a id="browser-smoke-workspace-kb-mode"></a>
+
+**工作区资料库快跑。** `PA_SMOKE_KB_JOURNEY=1` 独立登录后调用[与默认共用的资料库旅程](../scripts/browser_smoke_kb_journey.py#L39-L159)：从条目编辑、审核和证据开始，经过详情分页、历史与审计，到关系图及候选出边审批。报告标为 `workspace-kb`，在此结束；原[默认入口](../scripts/browser_smoke_webui.py#L1289-L1298)取得同一图谱孙节点 ID 和选条目函数后，继续合并、归档、授权等后续检查。两种快跑的互斥、隔离启动和窄屏能力相同，不改产品能力或布局。用法见[开发文档](development.md#firefox-smoke)。
+
+- 对照留存完整报告（537 项、99 图），用同一对 Core/WebUI 只运行一次隔离资料库快跑：约 42.58 秒、退出 0、116 项检查。其中 111 项对应默认第 305–415 项；第 41–73 张截图的名称、顺序及尺寸一致，未比较像素。主页面和清理均无错误，模型尝试与探测为零；常规授权列表读取照旧，无授权写入。不把此次运行算作默认全程、深测、旧 Core 或合并、归档、授权撤销及导出的验收。
+
 [完整可选深测联跑](#browser-smoke-deep-integration)另在当前开发配对验收；它不是单独拆出的烟测模式，也不替代其他模式的验收。
 
 **主会话进度汇报。** `PA_SMOKE_PROGRESS=1` 从[原分派位置](../scripts/browser_smoke_webui.py#L873-L875)进入[独立旅程](../scripts/browser_smoke_progress.py)。旧烟测在第一条人工汇报处超时：浏览器已读到修订 1，但测试仍在查找 `h4`。现在人工、模型及重载后的标题都从[可展开卡片的摘要](../plugins/webui/static/progress.mjs#L57-L68)读取；正文、时间和不生成图片节点的检查保留。
@@ -948,7 +954,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-kb-graph-relations-journey"></a>
 
-**默认工作区关系图与候选出边审批**：[主入口](../scripts/browser_smoke_webui.py#L1404-L1413)在修订审计之后、合并预览之前依次调用两个助手，净减 255 行。[图谱浏览](../scripts/browser_smoke_kb_graph_relations.py#L13-L137)先查一层，变更类型过滤时清掉旧图但不自动请求，再显式查两层；核对拓扑边界、存储方向与 SVG 箭头，点击孙节点会打开同一工作区的条目并清图。
+**默认工作区关系图与候选出边审批**：[共用编排](../scripts/browser_smoke_kb_journey.py#L143-L159)在修订审计之后、合并预览之前依次调用两个助手，净减 255 行。[图谱浏览](../scripts/browser_smoke_kb_graph_relations.py#L13-L137)先查一层，变更类型过滤时清掉旧图但不自动请求，再显式查两层；核对拓扑边界、存储方向与 SVG 箭头，点击孙节点会打开同一工作区的条目并清图。
 
 只有 `kb.observe.summary` 声明候选字段 `relations` 才调用[出边审批](../scripts/browser_smoke_kb_graph_relations.py#L162-L301)。能力判断留在调用处，以免在未启用提案时提前读取尚未赋值的条目 ID。新建边由 Core 分配 ID，同 ID 修改保留创建时间；省略出边集合时保留原边，显式空集合则只移除出边、保留入边。审批后恢复条目标题，再进入合并。未声明该字段时仍检查编辑器隐藏、基础列表可用且提案不含 `relations`；对应的[前端兼容用例](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L3301-L3312)不依赖旧 Core 二进制。
 

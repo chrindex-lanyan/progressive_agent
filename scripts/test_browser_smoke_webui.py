@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shlex
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -25,8 +26,10 @@ import browser_smoke_artifacts as artifacts  # noqa: E402
 import browser_smoke_catalog_settings as catalog_settings  # noqa: E402
 import browser_smoke_conversation_layout as conversation_layout  # noqa: E402
 import browser_smoke_deep_settings as deep_settings  # noqa: E402
+import browser_smoke_default_journey as default_journey  # noqa: E402
 import browser_smoke_harness_settings as harness_settings  # noqa: E402
 import browser_smoke_input_document_previews as input_previews  # noqa: E402
+import browser_smoke_kb_journey as kb_journey  # noqa: E402
 import browser_smoke_kb_workspace as kb_workspace  # noqa: E402
 import browser_smoke_session_controls as session_controls  # noqa: E402
 import browser_smoke_session_grants as session_grants  # noqa: E402
@@ -37,9 +40,53 @@ import browser_smoke_settings_layout as settings_layout  # noqa: E402
 import browser_smoke_skill_selection as skill_selection  # noqa: E402
 import browser_smoke_webui as webui  # noqa: E402
 from browser_smoke_kb_layout import snapshot_kb_438, snapshot_settings_438  # noqa: E402
+from browser_smoke_team_activity import exercise_narrow_team_activity  # noqa: E402
+from browser_smoke_team_queue import exercise_narrow_team_queue  # noqa: E402
+from browser_smoke_usage import capture_history_body  # noqa: E402
+from browser_smoke_viewport import narrow_viewport  # noqa: E402
 
 
 class FocusedJourneyModeTests(unittest.TestCase):
+    def test_opt_in_dispatch_does_not_load_default_workflow(self):
+        # The other tests import the workflow to mock its steps; start a clean
+        # interpreter to exercise the driver's actual lazy import boundary.
+        program = """
+import os
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+import browser_smoke_webui as webui
+
+def assert_isolated():
+    for module in ('browser_smoke_default_journey', 'browser_smoke_default_entry',
+                   'browser_smoke_approval_recovery', 'browser_smoke_team_auto_dispatch', 'browser_smoke_kb_archive'):
+        assert module not in sys.modules, module
+
+assert_isolated()
+with (TemporaryDirectory() as temporary,
+      patch.dict(os.environ, {'PA_SMOKE_AUTOMATIONS': '1', 'PA_SMOKE_DEEP': '1'}, clear=True),
+      patch.object(webui, 'Browser', return_value=Mock()) as browser,
+      patch('browser_smoke_automations.exercise_automations') as automation):
+    browser.return_value.js.return_value = {}
+    output, report, fixture = Path(temporary), {}, Mock()
+    webui.exercise('driver', 'endpoint', 'token', None, None, None, None, fixture, output, report)
+    automation.assert_called_once_with(browser.return_value, 'endpoint', 'token', fixture, output, report, webui.observe)
+assert_isolated()
+"""
+        process = subprocess.run([sys.executable, '-B', '-c', program], cwd=ROOT / 'scripts',
+                                 capture_output=True, text=True, timeout=15)
+        self.assertEqual(process.returncode, 0, process.stderr)
+
+    def test_default_driver_passes_its_existing_boundaries_to_the_workflow(self):
+        args = tuple(object() for _ in range(10))
+        with (patch.dict(os.environ, {'PA_SMOKE_DEEP': '1'}, clear=True),
+              patch.object(default_journey, 'exercise_default_journey') as workflow):
+            self.assertIs(webui.exercise_ui(*args), workflow.return_value)
+        workflow.assert_called_once_with(*args, deep_enabled=True, core_only=False, observe=webui.observe,
+                                         discovery_fixture=webui.DiscoveryFixture,
+                                         capability_contract=webui.full_wiring_capability_contract)
+
     def test_incompatible_scenarios_fail_before_launch(self):
         for mode in (webui.CORE_JOURNEY_MODE, webui.KB_JOURNEY_MODE):
             for flag, value in (
@@ -119,7 +166,7 @@ class FocusedJourneyModeTests(unittest.TestCase):
                             exercise_conversation_layout=Mock(side_effect=layout),
                             exercise_settings_entry=Mock(side_effect=reached_settings))
             with (self.subTest(env=env, extra_post=extra_post), tempfile.TemporaryDirectory() as directory,
-                  patch.dict(os.environ, env, clear=True), patch.multiple(webui, **fixtures),
+                  patch.dict(os.environ, env, clear=True), patch.multiple(default_journey, **fixtures),
                   patch('browser_smoke_workbench.Api')):
                 workspace, report = Path(directory), {'checks': []}
                 (workspace / 'doc.txt').write_text('before', encoding='utf-8')
@@ -175,9 +222,9 @@ class WorkspaceKbJourneyModeTests(unittest.TestCase):
                 if unexpected:
                     setattr(fixture, unexpected, 1)
 
-            with (self.subTest(unexpected=unexpected), patch.multiple(webui,
-                  login_and_create=Mock(), observed_capabilities=Mock(return_value=caps),
-                  exercise_kb_workspace_journey=Mock(side_effect=run_workspace))):
+            with (self.subTest(unexpected=unexpected), patch.object(webui, 'login_and_create') as login,
+                  patch.object(catalog_settings, 'observed_capabilities', return_value=caps) as capabilities,
+                  patch.object(kb_journey, 'exercise_kb_workspace_journey', side_effect=run_workspace) as journey):
                 args = (ui, 'endpoint', 'token', fixture, output, report)
                 if unexpected:
                     with self.assertRaisesRegex(webui.base.Failure, 'zero model requests or probes'):
@@ -187,10 +234,9 @@ class WorkspaceKbJourneyModeTests(unittest.TestCase):
                     webui.exercise_focused_workspace_kb(*args)
                     ui.check.assert_called_once_with('workspace KB main tab has no page errors',
                                                     'window.smokeObservations.errors===0')
-                webui.login_and_create.assert_called_once_with(ui, 'endpoint', 'token', webui.observe,
-                                                             'Workspace KB smoke fixture')
-                webui.observed_capabilities.assert_called_once_with(ui)
-                webui.exercise_kb_workspace_journey.assert_called_once_with(ui, output, 'endpoint', caps, report, webui.observe)
+                login.assert_called_once_with(ui, 'endpoint', 'token', webui.observe, 'Workspace KB smoke fixture')
+                capabilities.assert_called_once_with(ui)
+                journey.assert_called_once_with(ui, output, 'endpoint', caps, report, webui.observe)
             self.assertEqual(report['journey'], 'workspace-kb')
             self.assertIs(report['boundaries']['full_wiring'], False)
             self.assertIs(report['boundaries']['merge_archive_export'], False)
@@ -1581,7 +1627,7 @@ class ConversationLayoutCaptureTests(unittest.TestCase):
 
     def test_editor_and_history_captures_reject_clamped_png_and_restore_desktop(self):
         for capture, args, width, desktop, narrow_name in (
-            (webui.capture_history_body, (), 438, 'history-body-desktop', 'history-body-narrow'),
+            (capture_history_body, (), 438, 'history-body-desktop', 'history-body-narrow'),
             (session_model.capture_prompt_append, ('append body',), 420, 'desktop-prompt-append', 'narrow-prompt-append'),
         ):
             with self.subTest(width=width), tempfile.TemporaryDirectory() as directory:
@@ -1710,7 +1756,7 @@ class TeamViewportTests(unittest.TestCase):
         api = Mock()
         api.rpc.return_value = [{'status': 'blocked'}]
         with self.assertRaises(RuntimeError) as raised:
-            webui.exercise_narrow_team_queue(self.ui, None, {}, api, {}, self.fail_in_narrow_view)
+            exercise_narrow_team_queue(self.ui, None, {}, api, {}, self.fail_in_narrow_view)
         self.assertIs(raised.exception, self.failure)
         self.assert_desktop_restored()
 
@@ -1718,7 +1764,7 @@ class TeamViewportTests(unittest.TestCase):
         self.ui.check.side_effect = self.fail_in_narrow_view
         task = {'id': 'blocked', 'assignment_mode': 'manual'}
         with self.assertRaises(RuntimeError) as raised:
-            webui.exercise_narrow_team_activity(self.ui, None, Mock(), {}, Mock(), 0, task, task, [], {})
+            exercise_narrow_team_activity(self.ui, None, Mock(), {}, Mock(), 0, task, task, [], {})
         self.assertIs(raised.exception, self.failure)
         self.assert_desktop_restored()
 
@@ -1967,7 +2013,7 @@ class DeepMobileViewportTests(unittest.TestCase):
                 with (patch.object(ui, 'js', return_value=420 if native else 500),
                       patch.object(ui, 'set_site_zoom') as site, patch.object(ui, 'set_page_zoom') as page,
                       self.assertRaisesRegex(RuntimeError, 'reload interrupted'),
-                      webui.narrow_viewport(ui, 420, reloadable=True)):
+                      narrow_viewport(ui, 420, reloadable=True)):
                     raise RuntimeError('reload interrupted')
                 self.assertEqual(site.call_args_list, [] if native else [call(1.25), call(1)])
                 page.assert_not_called()

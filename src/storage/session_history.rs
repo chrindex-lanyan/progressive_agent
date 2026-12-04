@@ -2,6 +2,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 const TEXT_VERSION: &str = "visible_text_v1";
@@ -85,6 +86,14 @@ fn role(event: &JournalEvent) -> Option<&'static str> {
     }
 }
 
+fn text_visible(event: &JournalEvent, rehydrated_calls: &BTreeSet<&str>) -> bool {
+    role(event).is_some()
+        && !(event.kind == "tool.result"
+            && event.payload["call_id"]
+                .as_str()
+                .is_some_and(|id| rehydrated_calls.contains(id)))
+}
+
 pub(super) struct Reader<'a> {
     store: &'a Storage,
     control: &'a dyn Fn() -> std::result::Result<(), RpcError>,
@@ -155,6 +164,41 @@ impl<'a> Reader<'a> {
         let result = self.store.verified_journal_controlled(session, &guard);
         self.check()?; // A deadline is not durable corruption.
         result.map_err(storage_error)
+    }
+    fn rehydrated_calls<'event>(
+        &self,
+        history: &'event [JournalEvent],
+    ) -> std::result::Result<BTreeSet<&'event str>, RpcError> {
+        let mut calls = BTreeSet::new();
+        if self.source_scope.is_none() {
+            return Ok(calls); // Leave operator history unfiltered.
+        }
+        for event in history {
+            self.check()?;
+            let payload = &event.payload;
+            let automatic_read = match event.kind.as_str() {
+                // Admitted source audits were checked before constructing this reader.
+                "audit.note" => {
+                    payload["action"] == crate::history_access::AUDIT_ACTION
+                        && payload["method"]
+                            .as_str()
+                            .is_some_and(|name| name.starts_with("history."))
+                }
+                // Local recall can return a prior history tool result under a new call ID.
+                // It requires a matching intent before it can produce evidence.
+                "tool.intent" => payload["plan"]["name"]
+                    .as_str()
+                    .is_some_and(|name| crate::recall::NAMES.contains(&name)),
+                _ => false,
+            };
+            if automatic_read {
+                let id = payload["call_id"]
+                    .as_str()
+                    .ok_or_else(|| limited("missing history read call identity"))?;
+                calls.insert(id);
+            }
+        }
+        Ok(calls)
     }
     pub(super) fn asset(&self, reference: &AssetRef) -> std::result::Result<Vec<u8>, RpcError> {
         self.check()?;
@@ -313,6 +357,7 @@ impl Storage {
             return Err(invalid());
         }
         let history = reader.history(args.session_id)?;
+        let rehydrated = reader.rehydrated_calls(&history)?;
         let head = history.last().ok_or_else(invalid)?;
         let mut cursor = if let Some(encoded) = args.cursor {
             if encoded.len() > 4096 {
@@ -377,7 +422,7 @@ impl Storage {
                 break;
             }
             scanned += 1;
-            if role(event).is_none() {
+            if !text_visible(event, &rehydrated) {
                 if cursor.offset != 0 {
                     return Err(invalid());
                 }
@@ -537,9 +582,10 @@ impl Storage {
             return Err(invalid());
         }
         let history = reader.history(args.session_id)?;
+        let rehydrated = reader.rehydrated_calls(&history)?;
         let event = history
             .iter()
-            .find(|e| e.event_id == args.event_id && role(e).is_some())
+            .find(|e| e.event_id == args.event_id && text_visible(e, &rehydrated))
             .ok_or_else(|| RpcError::new(NOT_FOUND, "visible event not found"))?;
         let indexed = reader.indexed_text(event)?;
         let text = &*indexed.text;

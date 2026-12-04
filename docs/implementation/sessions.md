@@ -198,6 +198,12 @@ R-04 当前范围支持主模型按显式 Grant 读取同一数据目录内其�
 
 wire 名将点替换为下划线，如 history_artifact_get。六个工具共用每 Run 最多 4 次成功读取、16 KiB 序列化结果预算；工作从入队前计时最多 2 秒，并受工具次数、取消及运行时间预算约束。正文搜索和产物列表每页扫描最多 1000 个事件、1 MiB 正文/元数据；验证资产共用 32 MiB 读取上限。产物列表游标绑定工作区、会话及冻结的 journal 截止点，能从同一结果内继续，不纳入后来追加的事件。无进展、无效游标或 UTF-8 切分明确失败。Step 按两类当前授权分别冻结 schema；help 和执行使用同一范围，稍后授予仅影响后续 Step。
 
+<a id="history-text-ownership"></a>
+
+**正文来源视图。** 按授权读取另一个会话时，`history.search` 与 `history.event.get` 不展示来源会话自动保存的 `history.*` 和 `context.search`／`context.event.get` 工具结果。前者按已核验的来源审计所记调用 ID 区分，后者按同一 journal 中的工具意向和调用 ID 区分。过滤早于正文索引、摘录和指纹检查，不会因为人工历史提前读过或提供有效指纹而重现自动回读。用户将相同文字作为新消息提交时，那条消息仍是正文；只提交 ID 或链接只显示这些字面内容，不会带出引用原文。主模型其他正文不靠字面相似性判定为显式副本。
+
+[合成 A→B→C 回归](../../tests/unit/storage/history_access.rs#L166-L338)在人工索引已缓存时核对搜索和逐条读取，并重开临时库确认只有另行提交的正文命中。人工历史、来源会话自身的上下文与回放、产物路径和现行授权／传递依赖不变。此步只隔开自动回读，还没有启用同工作区免授予。
+
 产物仅来自 file.read、command.execute 的主会话 tool.result：必须具有匹配 run/step/call/plan_hash 的 intent 和 started，以及相同 primary_result_event_id。只取 Core 规范化结果顶层 artifacts 中的 text/plain; charset=utf-8 条目；用户/模型正文、嵌套 result.artifacts、迟到结果和成员记录不能声明产物。读取必须同时匹配来源、事件、位置和指纹，journal 和资产读取均固定到授权来源 workspace；缺失或损坏的来源资产不能借用当前 workspace 的同哈希副本。整份资产核验 SHA-256、大小和 UTF-8 后才返回有界片段。产物是保存时的历史文本，不代表当前工作区文件；二进制、Office/PDF、图片和任意资产 hash 入口不在本范围。
 
 每次读取在实际存储工作者上同时检查新来源和此前已读来源的全部权限，正文返回前提交 audit.note/action=session_history_read，记录来源、权限类型、实际 Grant ID、run/step/call、方法、结果大小和 SHA-256。v2 增加 source_permissions，同时保留 source_session_ids；v1 记录按正文权限恢复依赖。v3 可携带附加根依赖，source_session_ids 只保留会话来源。附加根文档读取使用独立文档来源，仅由 root.document.inspect 发布。恢复、压缩与后续请求需要有效文档授权，普通根读取无法替代，跨会话传递暂未开放；根工具与 root.instructions 的规则冻结/拒绝展示均先记录来源，不消耗六种历史工具的 4 次/16 KiB 配额。跨 workspace 使用 v4：source_permissions 中明确记录来源 workspace，cross_read_authorizations 绑定本次各外部来源的 Grant ID 与 operation_id；元数据枚举的该数组为空。v1～v3 不接受外部来源或单次授权字段。未知版本、类型、重复或不匹配来源拒绝。沿用 action 名，使旧版本遇到不支持的记录时拒绝继续，而非遗漏新权限。审计不保存可恢复授权；取消、超时、损坏证据或提交失败不暴露结果。来源预检不更新内存依赖；只有确认审计已提交才登记新依赖，随后取消返回也保留已确认的审计与依赖。已经通过最终准入的有界读取可结束，撤权后的新读取拒绝。

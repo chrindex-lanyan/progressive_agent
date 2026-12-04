@@ -164,6 +164,178 @@ fn session_history_transitive_reads_require_each_source_and_survive_cycles() {
 }
 
 #[test]
+fn model_history_does_not_republish_another_sessions_read_as_a_copy() {
+    let (_root, data, workspace) = setup();
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let a = store.create_session(Uuid::new_v4(), "A").unwrap().id;
+    let b = store.create_session(Uuid::new_v4(), "B").unwrap().id;
+    let c = store.create_session(Uuid::new_v4(), "C").unwrap().id;
+    let original = committed(
+        &mut store,
+        draft(
+            a,
+            "user.message",
+            json!({"message":{"role":"user","content":"secret 原文"}}),
+        ),
+    );
+    let access = HistoryAccess::default();
+    allow(&access, &store, b, a);
+    let mut imported = Vec::new();
+    let mut record_result = |store: &mut Storage, call: Uuid, body: Value, as_asset: bool| {
+        let message = json!({"role":"tool","tool_call_id":call,
+            "content":json!({"status":"completed","effect":"read","result":body,"artifacts":[]}).to_string()});
+        let mut payload = json!({"call_id":call,"status":"completed","effect":"read"});
+        if as_asset {
+            payload["message_asset"] = json!(
+                store
+                    .put_asset(&serde_json::to_vec(&message).unwrap())
+                    .unwrap()
+            );
+        } else {
+            payload["message"] = message;
+        }
+        imported.push(committed(store, draft(b, "tool.result", payload)).event_id);
+    };
+    for as_asset in [false, true] {
+        let read = request(b, Uuid::new_v4(), search(a));
+        let call = read.call;
+        let (body, _) = store
+            .read_session_history(read, &access, &|| Ok(()))
+            .unwrap();
+        assert_eq!(body["matches"][0]["event_id"], json!(original.event_id));
+        record_result(&mut store, call, body, as_asset);
+    }
+    // The same text can be hydrated again by B's native recall under another call ID.
+    // Only its persisted intent/result boundary is needed for this projection test.
+    for name in crate::recall::NAMES {
+        let call = Uuid::new_v4();
+        committed(
+            &mut store,
+            draft(
+                b,
+                "tool.intent",
+                json!({"call_id":call,
+            "plan":{"call_id":call,"name":name}}),
+            ),
+        );
+        record_result(&mut store, call, json!({"text":"secret 原文"}), false);
+    }
+    let pointer = format!("Reference to {a}/{}", original.event_id);
+    let reference = committed(
+        &mut store,
+        draft(
+            b,
+            "user.message",
+            json!({"message":{"role":"user","content":pointer}}),
+        ),
+    );
+    let ordinary = committed(
+        &mut store,
+        draft(
+            b,
+            "tool.result",
+            json!({"call_id":Uuid::new_v4(),
+            "message":{"role":"tool","content":"ordinary B output"}}),
+        ),
+    );
+
+    // Authenticated operator reads still work and prime the shared text index.
+    let HistoryQuery::Search(args) = search(b) else {
+        unreachable!()
+    };
+    let operator = store.session_search(args).unwrap();
+    assert!(imported.iter().all(|id| {
+        operator["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["event_id"] == json!(id))
+    }));
+    let from_b = |store: &mut Storage, access: &HistoryAccess, query| {
+        store
+            .read_session_history(request(c, Uuid::new_v4(), query), access, &|| Ok(()))
+            .map(|(result, _)| result)
+    };
+    let read_event = |event_id, hash: &Value| {
+        serde_json::from_value(
+            json!({"session_id":b,"event_id":event_id,"expected_text_sha256":hash}),
+        )
+        .unwrap()
+    };
+    allow(&access, &store, c, b);
+    // An authorized ancestor is still not an implicit copy owned by B.
+    allow(&access, &store, c, a);
+    assert_eq!(
+        from_b(&mut store, &access, search(b)).unwrap()["matches"],
+        json!([])
+    );
+    for id in &imported {
+        let hit = operator["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["event_id"] == json!(id))
+            .unwrap();
+        assert!(
+            store
+                .session_event_get(read_event(*id, &hit["text_sha256"]))
+                .is_ok()
+        );
+        assert_eq!(
+            from_b(
+                &mut store,
+                &access,
+                HistoryQuery::Event(read_event(*id, &hit["text_sha256"]))
+            )
+            .unwrap_err()
+            .message,
+            "visible event not found"
+        );
+    }
+    for (text, event) in [
+        (pointer.as_str(), reference.event_id),
+        ("ordinary B output", ordinary.event_id),
+    ] {
+        let query = HistoryQuery::Search(
+            serde_json::from_value(json!({"session_id":b,"query":text})).unwrap(),
+        );
+        let result = from_b(&mut store, &access, query).unwrap();
+        assert_eq!(result["matches"][0]["event_id"], json!(event));
+        assert_eq!(result["matches"][0]["text"], text);
+    }
+    let direct_a = from_b(&mut store, &access, search(a)).unwrap();
+    assert_eq!(direct_a["matches"][0]["event_id"], json!(original.event_id));
+
+    // A separately submitted copy is real B text, even with identical bytes.
+    let copy = committed(
+        &mut store,
+        draft(
+            b,
+            "user.message",
+            json!({"message":{"role":"user","content":"secret 原文"}}),
+        ),
+    );
+    drop(store);
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let access = HistoryAccess::default();
+    allow(&access, &store, c, b);
+    allow(&access, &store, c, a);
+    let result = from_b(&mut store, &access, search(b)).unwrap();
+    let hits = result["matches"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["event_id"], json!(copy.event_id));
+    assert_eq!(
+        from_b(
+            &mut store,
+            &access,
+            HistoryQuery::Event(read_event(copy.event_id, &hits[0]["text_sha256"]))
+        )
+        .unwrap()["text"],
+        "secret 原文"
+    );
+}
+
+#[test]
 fn session_history_cancel_quota_fingerprint_and_invalid_audit_fail_closed() {
     let (_root, data, workspace) = setup();
     let mut store = Storage::open(&data, &workspace).unwrap();

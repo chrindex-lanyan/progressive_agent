@@ -85,12 +85,12 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 1. **按模块收敛能力协商**（`kb`、`team`、`ssh`、预览、`workbench` 等）：180 → ~15 是设计方向，不是验收数量。先[区分配套发包与跨版本兼容](#settings-capability-compatibility)，不凭同仓发布撤掉公开能力。[设置中心单次刷新](#settings-sync-tabs)、[服务商卡片](#provider-card-render-capabilities)、[技能列表](#skills-render-capabilities)和[工作区归档面板](#workspace-lifecycle-render-capabilities)已分别在一次刷新或渲染内合并重复判断，不跨次缓存；[自动化任务列表](#automation-list-focus)也重查能力，但状态未变时保留按钮和焦点。[通用能力按钮](#generic-capability-paint)只写入发生变化的属性。[接入设置的草稿与修订](#ingress-read-source)不跨读取来源复用。
 2. **附件上传：当前保留分块协议**。现有分进程路径可以传送整件编码后超过单帧的附件。[容量与取舍](#attachment-upload-transport)比较放宽帧与临时文件句柄；不下线公开 RPC，不绕过进程边界。
 3. **分进程接入：现有路径保留**。[接入审查](#separate-process-ingress-review)区分默认 stdio、可选 Loopback、显式子进程命令和工作区 socket；换载体不替代浏览器鉴权或工作区隔离。
-4. **跨会话历史：按已定归属拆分发现与读取**。[模型可发现同工作区候选](implementation/sessions.md#history-source-discovery)，正文和产物仍按[当前来源检查](#history-grant-decision)，不能用候选或引用替代授权。
+4. **跨会话历史：按已定归属拆分发现与读取**。[模型可发现同区候选](implementation/sessions.md#history-source-discovery)并[读取经核验的直接原文](implementation/sessions.md#history-text-ownership)。候选和引用不转移任何正文或产物；显式授权视图保留[原来源检查](#history-grant-decision)。
 5. **合并重复基建**：原生文件与文档工具的 `Protection` 检查已共用[锁外有效快照（DEF-TOOL-10）](defects.md#def-tool-10)；四套设置已[共用文件读写](#settings-overlay-file-io)，各自的版本与冲突策略保留；[许可证清单替代评估：当前不替换](development.md#license-generator-assessment)；按[核心用户旅程](#browser-smoke-journeys)分步拆分浏览器烟测。
 
 <a id="history-grant-decision"></a>
 
-**跨会话历史：直接授权是否覆盖间接来源？** 下表针对主模型读取其他会话的历史，不是操作者在界面搜索正文。完整规则见[现行授权契约](implementation/sessions.md#history-grants)。
+**跨会话历史：直接授权是否覆盖间接来源？** 下表针对主模型的显式授权视图，不是同区原文直读，也不是操作者在界面搜索正文。完整规则见[现行授权契约](implementation/sessions.md#history-grants)。
 
 | 场景 | 当前行为 |
 | --- | --- |
@@ -98,7 +98,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 | 本次读取涉及其他工作区的来源 | 每个外部来源每次新内容读取都须有人工确认；只列已授权来源元数据不消耗次数。用完一次不等于撤权，也不能据此再读下一页。见[逐次读取与撤权](../tests/unit/history_access_cross_workspace.rs#L65-L101)。 |
 | 来源会话含图片 | [用户直接提交的附图](../src/projection.rs#L174-L190)本身不禁止引用正文；[正文读取](../src/storage/session_history.rs#L295-L319)返回文字，不授予图片字节。模型用 `root.image.read` 读取的[主根或附加根图片](../src/history_access.rs#L121-L139)不同：若来源链含已核实的这类图片、附加根文档或远程 SSH 依赖，连正文也[不能跨会话读取](../src/storage/history_access.rs#L563-L584)。 |
 
-**已定方向，分步验收。** 同工作区最终不要求会话间显式授权；C 读 B 只读 B 的内容，显式写入 B 的文本才有对应副本，引用本身不转移原文。若要读 A 的原文，直接读 A；跨工作区仍须有明确授权。[正文来源视图](implementation/sessions.md#history-text-ownership)先排除自动回读和本会话自动回看产生的工具文本，以及[带类型的 Team／作业输入](implementation/sessions.md#history-typed-inputs)，不据此撤掉上表的授权、撤权或其他来源检查。[模型来源目录](implementation/sessions.md#history-source-discovery)另列同区候选 ID，不返回未授权标题或正文，也不登记来源权限。
+**已定方向，分步验收。** 同工作区最终不要求会话间显式授权；C 读 B 只读 B 的内容，显式写入 B 的文本才有对应副本，引用本身不转移原文。若要读 A 的原文，直接读 A；跨工作区仍须有明确授权。[本批已接通](implementation/sessions.md#history-text-ownership)无显式正文授权的正常主请求：只返回与持久输入记录一致的直接原文，不返回自动回读、定时提示、派生消息或附件；原文审计单独记录来源，不生成 Grant。[来源目录](implementation/sessions.md#history-source-discovery)仍只列额外的同区候选 ID，不承担正文校验。已经冻结显式授权的请求继续走上表的检查；本批未合并视图，也未扩大原文归属。
 
 兼容旧记录时，[审计只恢复来源依赖](../tests/unit/storage/session_artifacts.rs#L707-L735)，不恢复有效授权；同工作区显式授予的会话级正文权限[另有持久登记](../src/storage/history_access.rs#L28-L69)。[DEF-KB-04](defects.md#def-kb-04) 修复的是失败读取留下依赖的问题，不改变授权范围，也不退回最终检查已消耗的跨工作区读取次数。
 

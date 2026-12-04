@@ -371,19 +371,22 @@ impl RuntimeService {
         };
         #[cfg(test)]
         let layout = legacy_prefix_fixture::apply(session, layout);
-        // No text grant is needed for navigation. Do not add a new wire tool
-        // to a protected prefix, or re-add the definition already offered
-        // by the regular grant-backed history registry.
-        if !read_only
-            && !step.history_read
-            && super::history_tools::catalog_available(self, step)
-            && layout
-                .protected_tool_names
-                .as_ref()
-                .is_none_or(|tools| tools.contains(wire_tool_name(super::history_tools::SOURCES)))
-        {
-            registry.push(super::history_tools::sources_definition());
-            super::extend_help_names(&mut registry, &[super::history_tools::SOURCES]);
+        // A normal step without grants has a narrower, owned-text view.
+        // Never add names to a protected prefix that did not offer them.
+        if !read_only && !step.history_read && super::history_tools::text_available(self, step) {
+            for (name, definition) in super::history_tools::TEXT_NAMES
+                .into_iter()
+                .zip(super::history_tools::text_definitions())
+            {
+                if layout
+                    .protected_tool_names
+                    .as_ref()
+                    .is_none_or(|tools| tools.contains(wire_tool_name(name)))
+                {
+                    registry.push(definition);
+                    super::extend_help_names(&mut registry, &[name]);
+                }
+            }
         }
         // Never add these tools (or their help entries) to a protected prefix
         // that predates them. New chains freeze their own main registry.

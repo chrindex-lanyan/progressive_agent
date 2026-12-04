@@ -25,12 +25,8 @@ impl KbService {
         let mut store = self.store()?;
         check()?;
         store.require_workspace_active()?;
-        let workspace = store.get_session(request.consumer)?.workspace_id;
+        let workspace = store.ensure_history_access_dependencies(access, request.consumer)?;
         store.validate_history_grant_source(request.consumer, workspace)?;
-        if !access.dependencies_loaded(request.consumer) {
-            let sources = store.history_dependencies(request.consumer)?;
-            access.load_dependencies(workspace, request.consumer, sources)?;
-        }
         let source = GlobalKbSource {
             global_scope_id: store.kb_scope_id(KbScope::Global)?,
         };
@@ -114,15 +110,8 @@ impl KbService {
         let mut store = self.store()?;
         check()?;
         store.require_workspace_active()?;
-        let workspace = store.get_session(request.consumer)?.workspace_id;
+        let workspace = store.ensure_history_access_dependencies(access, request.consumer)?;
         store.validate_history_grant_source(request.consumer, workspace)?;
-        if !access.dependencies_loaded(request.consumer) {
-            access.load_dependencies(
-                workspace,
-                request.consumer,
-                store.history_dependencies(request.consumer)?,
-            )?;
-        }
         let source = GlobalKbSource {
             global_scope_id: store.kb_scope_id(KbScope::Global)?,
         };

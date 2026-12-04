@@ -243,6 +243,7 @@ pub use automations::{Automation, AutomationRun, SaveAutomation};
 mod budget;
 mod business;
 mod history_access;
+pub(crate) use history_access::WorkspaceTextWitness;
 mod jobs;
 mod journal;
 mod kb;

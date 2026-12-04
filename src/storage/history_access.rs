@@ -1,7 +1,18 @@
 //! Verified consumed-source provenance and explicitly persisted session grants.
 use super::*;
-use crate::history_access::{HistoryGrant, ReadTarget, SourcePermission};
+use crate::history_access::{
+    HistoryAccess, HistoryGrant, ReadTarget, SourcePermission, WorkspaceTextSource,
+};
 use std::collections::BTreeSet;
+
+/// Created only by the canonical worker after verifying the live source.
+pub(crate) struct WorkspaceTextWitness(WorkspaceTextSource);
+
+impl WorkspaceTextWitness {
+    pub(crate) fn source(self) -> WorkspaceTextSource {
+        self.0
+    }
+}
 
 pub(crate) const SESSION_HISTORY_GRANTS_SCHEMA: &str = "
     CREATE TABLE session_history_grants (
@@ -149,6 +160,46 @@ impl Storage {
         workspace: Uuid,
     ) -> std::result::Result<(), RpcError> {
         self.require_active_in_workspace(source, workspace)
+    }
+
+    /// Load verified provenance and restore any live, grant-free text scope.
+    /// The caller holds the canonical Storage worker's lock.
+    pub(crate) fn ensure_history_access_dependencies(
+        &self,
+        access: &HistoryAccess,
+        consumer: Uuid,
+    ) -> std::result::Result<Uuid, RpcError> {
+        let workspace = self.get_session(consumer)?.workspace_id;
+        if !access.dependencies_loaded(consumer) {
+            access.load_dependencies(workspace, consumer, self.history_dependencies(consumer)?)?;
+        }
+        for source in access.unconfirmed_workspace_text_sources(consumer)? {
+            self.confirm_workspace_text_source(access, source)?;
+        }
+        Ok(workspace)
+    }
+
+    fn confirm_workspace_text_source(
+        &self,
+        access: &HistoryAccess,
+        source: WorkspaceTextSource,
+    ) -> std::result::Result<(), RpcError> {
+        let unavailable = || RpcError::new(CONFLICT, "workspace text source unavailable");
+        if source.workspace_id != self.workspace_id {
+            return Err(unavailable());
+        }
+        let session = source.workspace_text_session_id;
+        self.require_active(session)?;
+        if !self
+            .operation_for_session(session)
+            .map_err(storage_error)?
+            .is_some_and(|creation| {
+                creation.workspace_id == self.workspace_id && creation.state == "completed"
+            })
+        {
+            return Err(unavailable());
+        }
+        access.confirm_workspace_text_source(WorkspaceTextWitness(source))
     }
 
     pub(crate) fn history_dependencies(
@@ -340,6 +391,11 @@ impl Storage {
             // result integrity, not any authority to open the listed IDs.
             let catalog_only =
                 audit.method == "history.sources" && audit.version == 2 && permissions.is_empty();
+            let grant_count = permissions
+                .iter()
+                .filter(|p| !p.is_workspace_text())
+                .count();
+            let own_text_only = grant_count == 0 && !permissions.is_empty();
             if (audit.version == 6) != global_write
                 || if global_write {
                     audit
@@ -370,7 +426,13 @@ impl Storage {
                     .len()
                     != audit.source_session_ids.len()
                 || audit.source_session_ids.len() > crate::history_access::MAX_SOURCES_PER_CONSUMER
-                || audit.grant_ids.len() != permissions.len()
+                || audit.grant_ids.len() != grant_count
+                || (own_text_only
+                    && (permissions.len() != 1
+                        || !matches!(
+                            audit.method.as_str(),
+                            "history.search" | "history.event.get"
+                        )))
                 || audit.grant_ids.iter().collect::<BTreeSet<_>>().len() != audit.grant_ids.len()
                 || audit.grant_ids.iter().any(Uuid::is_nil)
                 || [audit.run_id, audit.step_id, audit.call_id]
@@ -502,6 +564,7 @@ impl Storage {
     ) -> std::result::Result<(Value, JournalEvent), RpcError> {
         use crate::history_access::{
             AUDIT_ACTION, AccessAudit, AccessGrant, HistoryQuery, MAX_SOURCES_PER_CONSUMER,
+            WorkspaceTextQuery,
         };
         let consumer = context.consumer;
         check()?;
@@ -529,6 +592,18 @@ impl Storage {
         let root = |session| -> std::result::Result<BTreeSet<_>, RpcError> {
             Ok([access.source_permission(workspace, consumer, session, target)?].into())
         };
+        let workspace_text_root = |session| -> std::result::Result<BTreeSet<_>, RpcError> {
+            let source = WorkspaceTextSource {
+                workspace_id: workspace,
+                workspace_text_session_id: session,
+            };
+            let permission = SourcePermission::WorkspaceText(source);
+            if !permission.valid_for(workspace, consumer) {
+                return Err(RpcError::new(CONFLICT, "workspace text source unavailable"));
+            }
+            self.confirm_workspace_text_source(access, source)?;
+            Ok([permission].into())
+        };
         let roots: BTreeSet<_> = match &context.query {
             HistoryQuery::Sources | HistoryQuery::ArtifactSources => access
                 .sources(workspace, consumer, target)?
@@ -536,6 +611,12 @@ impl Storage {
                 .collect(),
             HistoryQuery::Search(args) => root(args.session_id)?,
             HistoryQuery::Event(args) => root(args.session_id)?,
+            HistoryQuery::WorkspaceText(WorkspaceTextQuery::Search(args)) => {
+                workspace_text_root(args.session_id)?
+            }
+            HistoryQuery::WorkspaceText(WorkspaceTextQuery::Event(args)) => {
+                workspace_text_root(args.session_id)?
+            }
             HistoryQuery::ArtifactList(args) => root(args.session_id)?,
             HistoryQuery::ArtifactGet(args) => root(args.session_id)?,
         };
@@ -549,8 +630,12 @@ impl Storage {
         };
         check_sources(&roots)?;
         let mut required = roots.clone();
+        // The owned-text projection returns only submitted originals. It
+        // cannot expose context previously imported by that source, so its
+        // own read dependencies do not become dependencies of this operation.
         let mut pending: Vec<_> = roots
             .iter()
+            .filter(|p| !p.is_workspace_text())
             .filter_map(|p| p.session_id().zip(p.source_workspace(workspace)))
             .collect();
         let mut visited = BTreeSet::new();
@@ -591,17 +676,21 @@ impl Storage {
                     }
                     continue;
                 }
-                let source_id = dependency
+                if required.contains(&dependency) {
+                    continue;
+                }
+                if required.len() == MAX_SOURCES_PER_CONSUMER {
+                    return Err(RpcError::new(CONFLICT, "session history source limit"));
+                }
+                if let SourcePermission::WorkspaceText(source) = dependency {
+                    self.confirm_workspace_text_source(access, source)?;
+                } else if let Some(id) = dependency
                     .session_id()
-                    .zip(dependency.source_workspace(workspace));
-                if required.insert(dependency)
-                    && let Some(id) = source_id
+                    .zip(dependency.source_workspace(workspace))
                 {
                     pending.push(id);
                 }
-                if required.len() > MAX_SOURCES_PER_CONSUMER {
-                    return Err(RpcError::new(CONFLICT, "session history source limit"));
-                }
+                required.insert(dependency);
             }
         }
         check()?;
@@ -613,6 +702,7 @@ impl Storage {
                 .and_then(|p| p.source_workspace(workspace))
                 .ok_or_else(|| RpcError::new(CONFLICT, "source scope is unavailable"))
         };
+        let workspace_text_only = matches!(context.query, HistoryQuery::WorkspaceText(_));
         let result = match context.query {
             HistoryQuery::Sources | HistoryQuery::ArtifactSources => {
                 let mut rows = Vec::new();
@@ -640,13 +730,15 @@ impl Storage {
                 }
                 result
             }
-            HistoryQuery::Search(args) => {
+            HistoryQuery::Search(args)
+            | HistoryQuery::WorkspaceText(WorkspaceTextQuery::Search(args)) => {
                 let scope = source_workspace(args.session_id)?;
-                self.session_search_in_workspace(args, scope, check)?
+                self.session_search_in_workspace(args, scope, check, workspace_text_only)?
             }
-            HistoryQuery::Event(args) => {
+            HistoryQuery::Event(args)
+            | HistoryQuery::WorkspaceText(WorkspaceTextQuery::Event(args)) => {
                 let scope = source_workspace(args.session_id)?;
-                self.session_event_get_in_workspace(args, scope, check)?
+                self.session_event_get_in_workspace(args, scope, check, workspace_text_only)?
             }
             HistoryQuery::ArtifactList(args) => {
                 let scope = source_workspace(args.session_id)?;
@@ -691,9 +783,9 @@ impl Storage {
                 },
                 workspace_id: workspace,
                 consumer_session_id: consumer,
-                source_session_ids: grants
+                source_session_ids: required
                     .iter()
-                    .filter_map(|grant| grant.source.session_id())
+                    .filter_map(SourcePermission::session_id)
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect(),

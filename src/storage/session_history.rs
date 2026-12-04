@@ -92,6 +92,7 @@ pub(super) struct Reader<'a> {
     control: &'a dyn Fn() -> std::result::Result<(), RpcError>,
     deadline: Instant,
     source_scope: Option<(Uuid, Uuid)>,
+    workspace_text_only: bool,
     bytes: Cell<usize>,
     cache: RefCell<HashMap<String, Vec<u8>>>,
 }
@@ -105,6 +106,7 @@ impl<'a> Reader<'a> {
             control,
             deadline: Instant::now() + Duration::from_secs(2),
             source_scope: None,
+            workspace_text_only: false,
             bytes: Cell::new(0),
             cache: RefCell::new(HashMap::new()),
         }
@@ -158,6 +160,10 @@ impl<'a> Reader<'a> {
         self.check()?; // A deadline is not durable corruption.
         result.map_err(storage_error)
     }
+    fn cursor_version(&self) -> u32 {
+        if self.workspace_text_only { 2 } else { 1 }
+    }
+
     fn text_visible(&self, event: &JournalEvent, rehydrated_calls: &BTreeSet<&str>) -> bool {
         if role(event).is_none() {
             return false;
@@ -185,8 +191,8 @@ impl<'a> Reader<'a> {
         history: &'event [JournalEvent],
     ) -> std::result::Result<BTreeSet<&'event str>, RpcError> {
         let mut calls = BTreeSet::new();
-        if self.source_scope.is_none() {
-            return Ok(calls); // Leave operator history unfiltered.
+        if self.source_scope.is_none() || self.workspace_text_only {
+            return Ok(calls); // Only the broader scoped projection needs this filter.
         }
         for event in history {
             self.check()?;
@@ -240,6 +246,90 @@ impl<'a> Reader<'a> {
     }
     pub(super) fn text(&self, event: &JournalEvent) -> std::result::Result<String, RpcError> {
         visible_text(event, &|reference| self.asset(reference))
+    }
+
+    fn readable_text(
+        &self,
+        event: &JournalEvent,
+        rehydrated: &BTreeSet<&str>,
+    ) -> std::result::Result<Option<Arc<history_index::VisibleText>>, RpcError> {
+        if self.workspace_text_only {
+            self.indexed_workspace_text(event)
+        } else if self.text_visible(event, rehydrated) {
+            self.indexed_text(event).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn indexed_workspace_text(
+        &self,
+        event: &JournalEvent,
+    ) -> std::result::Result<Option<Arc<history_index::VisibleText>>, RpcError> {
+        self.check()?;
+        if event.kind != "user.message" {
+            return Ok(None);
+        }
+        let payload = &event.payload;
+        let origin = payload
+            .get("origin")
+            .and_then(|origin| InputOrigin::deserialize(origin).ok());
+        // The runner uses the input ID as the event ID. Direct submissions and
+        // operator verification allocate a separate input ID; scheduled inputs
+        // use the same ID for both, even if copied without automation_runs.
+        let operation = payload["operation_id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok());
+        if payload["rendering_version"] != 1
+            || !origin.is_some_and(|origin| origin.is_direct())
+            || event.event_id.is_nil()
+            || payload["input_id"] != json!(event.event_id)
+            || !operation.is_some_and(|id| !id.is_nil() && id != event.event_id)
+            || payload.get("message").is_some() == payload.get("message_asset").is_some()
+        {
+            return Ok(None);
+        }
+        if !self
+            .store
+            .direct_goal_input(event.session_id, event.event_id)?
+        {
+            return Ok(None);
+        }
+        // Journal-only copies cannot establish positive submission provenance.
+        // A newly appended event may still be awaiting its consumption mark.
+        let submitted: Option<String> = self.store.db.query_row(
+            "SELECT content FROM inputs WHERE session_id=?1 AND id=?2 AND operation_id=?3 AND origin=?4 AND created_at=?5",
+            rusqlite::params![
+                event.session_id.to_string(),
+                event.event_id.to_string(),
+                payload["operation_id"].as_str(),
+                payload["origin"].as_str(),
+                payload["created_at"].as_str(),
+            ],
+            |row| row.get(0),
+        ).optional().map_err(storage_error)?;
+        let Some(submitted) = submitted else {
+            return Ok(None);
+        };
+        // Do not consult or populate the broader cache. Authenticate the
+        // frozen rendering and original UTF-8 (inline or verified asset)
+        // before constructing any searchable text or its fingerprint.
+        let (message, original) = crate::projection::message_and_original_from_reader(
+            &|reference| self.asset(reference),
+            event,
+        )?;
+        if message["role"] != "user" {
+            return Err(limited("invalid visible history role"));
+        }
+        let text = original.ok_or_else(|| limited("missing original user text"))?;
+        if text != submitted {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(history_index::VisibleText::build(
+            text,
+            Vec::new(),
+            &|| self.check(),
+        )?)))
     }
 
     fn indexed_text(
@@ -348,8 +438,10 @@ impl Storage {
         args: SearchSession,
         workspace: Uuid,
         control: &dyn Fn() -> std::result::Result<(), RpcError>,
+        workspace_text_only: bool,
     ) -> std::result::Result<Value, RpcError> {
-        let reader = Reader::for_source(self, workspace, args.session_id, control);
+        let mut reader = Reader::for_source(self, workspace, args.session_id, control);
+        reader.workspace_text_only = workspace_text_only;
         self.session_search_with_reader(args, &reader, MAX_SCAN_EVENTS, SCAN_BYTES)
     }
 
@@ -380,7 +472,7 @@ impl Storage {
             }
             let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
             let cursor: SearchCursor = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-            if cursor.version != 1
+            if cursor.version != reader.cursor_version()
                 || cursor.session_id != args.session_id
                 || cursor.workspace_id != reader.workspace_id()
                 || cursor.query != args.query
@@ -391,7 +483,7 @@ impl Storage {
             cursor
         } else {
             SearchCursor {
-                version: 1,
+                version: reader.cursor_version(),
                 session_id: args.session_id,
                 workspace_id: reader.workspace_id(),
                 query: args.query.clone(),
@@ -437,15 +529,15 @@ impl Storage {
                 break;
             }
             scanned += 1;
-            if !reader.text_visible(event, &rehydrated) {
-                if cursor.offset != 0 {
-                    return Err(invalid());
+            let indexed = match reader.readable_text(event, &rehydrated) {
+                Ok(Some(text)) => text,
+                Ok(None) => {
+                    if cursor.offset != 0 {
+                        return Err(invalid());
+                    }
+                    cursor.next_seq = (seq + 1).to_string();
+                    continue;
                 }
-                cursor.next_seq = (seq + 1).to_string();
-                continue;
-            }
-            let indexed = match reader.indexed_text(event) {
-                Ok(text) => text,
                 Err(error)
                     if matches!(
                         error.message.as_str(),
@@ -575,8 +667,10 @@ impl Storage {
         args: ReadSessionEvent,
         workspace: Uuid,
         control: &dyn Fn() -> std::result::Result<(), RpcError>,
+        workspace_text_only: bool,
     ) -> std::result::Result<Value, RpcError> {
-        let reader = Reader::for_source(self, workspace, args.session_id, control);
+        let mut reader = Reader::for_source(self, workspace, args.session_id, control);
+        reader.workspace_text_only = workspace_text_only;
         self.session_event_get_with_reader(args, &reader)
     }
 
@@ -600,9 +694,11 @@ impl Storage {
         let rehydrated = reader.rehydrated_calls(&history)?;
         let event = history
             .iter()
-            .find(|e| e.event_id == args.event_id && reader.text_visible(e, &rehydrated))
+            .find(|event| event.event_id == args.event_id)
             .ok_or_else(|| RpcError::new(NOT_FOUND, "visible event not found"))?;
-        let indexed = reader.indexed_text(event)?;
+        let indexed = reader
+            .readable_text(event, &rehydrated)?
+            .ok_or_else(|| RpcError::new(NOT_FOUND, "visible event not found"))?;
         let text = &*indexed.text;
         let mut value = reference(event, &indexed);
         if args

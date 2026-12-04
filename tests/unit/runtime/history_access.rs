@@ -96,7 +96,7 @@ async fn session_artifact_real_file_product_is_scoped_replayable_and_revocable()
         .filter_map(|v| v["function"]["name"].as_str())
         .collect();
     assert!(names.contains(&"history_artifact_get"));
-    assert!(!names.contains(&"history_search"));
+    assert!(names.contains(&"history_search")); // Only original workspace text, independently of the artifact grant.
     let sources = make_slot("history.artifact.sources", json!({}));
     record_artifact_call(&f, run, &step, &sources).await;
     f.runtime
@@ -464,7 +464,7 @@ async fn session_history_queued_read_rechecks_revocation_after_start_permit() {
 }
 
 #[tokio::test]
-async fn session_history_catalog_requires_owning_main_snapshot_but_no_grant() {
+async fn session_history_catalog_and_original_text_use_frozen_main_scope() {
     let f = fixture(
         Vec::new(),
         RuntimeSettings {
@@ -473,8 +473,8 @@ async fn session_history_catalog_requires_owning_main_snapshot_but_no_grant() {
         },
     )
     .await;
-    // The persisted ReadOnly policy allows this read-only navigation; it
-    // grants neither source text nor artifacts.
+    // The persisted ReadOnly policy allows the grant-free original-text view;
+    // it does not create an explicit history or artifact grant.
     f.runtime
         .set_permission_mode(
             f.session,
@@ -500,7 +500,10 @@ async fn session_history_catalog_requires_owning_main_snapshot_but_no_grant() {
         .filter_map(|tool| tool["function"]["name"].as_str())
         .filter(|name| name.starts_with("history_"))
         .collect();
-    assert_eq!(history_tools, ["history_sources"]);
+    assert_eq!(
+        history_tools,
+        ["history_sources", "history_search", "history_event_get"]
+    );
 
     let catalog_slot = || CallSlot {
         index: 0,
@@ -529,12 +532,34 @@ async fn session_history_catalog_requires_owning_main_snapshot_but_no_grant() {
         .call_from_snapshot(f.session, run, &step, &catalog, Some((main.0, false)))
         .await
         .unwrap();
+    let input = f
+        .runtime
+        .db(move |store| {
+            store.enqueue_input(source, Uuid::new_v4(), "source-secret direct submission")
+        })
+        .await
+        .unwrap();
+    let injected = crate::context::render_injected(
+        input.origin,
+        &input.created_at,
+        &input.created_at,
+        &input.content,
+    )
+    .unwrap();
+    f.runtime.append_id(source, input.id, "user.message", json!({
+        "input_id":input.id, "operation_id":input.operation_id, "step_id":Uuid::new_v4(),
+        "origin":injected.origin, "created_at":injected.created_at, "injected_at":injected.injected_at,
+        "timezone":injected.timezone, "rendering_version":injected.rendering_version,
+        "original_content":injected.original_content, "message":injected.message,
+    })).await.unwrap();
     let next = f.runtime.begin_step(f.session, run).await.unwrap();
     let main = f
         .runtime
         .snapshot(f.session, run, &next, "main", Vec::new(), None)
         .await
         .unwrap();
+    // This new grant must not widen the view of the already frozen step.
+    allow(&access, workspace, f.session, source);
     let read = slot(source);
     record_call_for_snapshot(&f, run, &next, main.0, &read).await;
     f.runtime
@@ -550,15 +575,26 @@ async fn session_history_catalog_requires_owning_main_snapshot_but_no_grant() {
         found["result"]["local_candidates"],
         json!([{"session_id":source,"workspace_id":workspace}])
     );
-    assert_eq!(result(&history, read.call_id)["status"], "denied");
+    let body = result(&history, read.call_id);
+    assert_eq!(body["status"], "completed");
+    let matches = body["result"]["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["event_id"], json!(input.id));
     let audits: Vec<_> = history
         .iter()
         .filter(|e| e.payload["action"] == "session_history_read")
         .collect();
-    assert_eq!(audits.len(), 1);
+    assert_eq!(audits.len(), 2);
     assert_eq!(audits[0].payload["call_id"], json!(catalog.call_id));
-    assert_eq!(audits[0].payload["grant_ids"], json!([]));
-    assert!(!access.has_dependencies(f.session));
+    assert_eq!(audits[0].payload["source_session_ids"], json!([]));
+    assert_eq!(audits[1].payload["call_id"], json!(read.call_id));
+    assert_eq!(audits[1].payload["source_session_ids"], json!([source]));
+    assert!(
+        audits
+            .iter()
+            .all(|audit| audit.payload["grant_ids"] == json!([]))
+    );
+    assert!(access.has_dependencies(f.session));
     assert!(f.mock.requests.lock().unwrap().is_empty());
 
     f.runtime
@@ -568,12 +604,11 @@ async fn session_history_catalog_requires_owning_main_snapshot_but_no_grant() {
         .unwrap()
         .team_read_only = true;
     let restricted = f.runtime.main_prefix(f.session, &next).await.unwrap();
-    assert!(
-        !restricted
-            .tools
-            .iter()
-            .any(|tool| { tool["function"]["name"] == "history_sources" })
-    );
+    assert!(!restricted.tools.iter().any(|tool| {
+        tool["function"]["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("history_"))
+    }));
 }
 
 async fn record_call(f: &Fixture, run: Uuid, step: &Step, slot: &CallSlot) {

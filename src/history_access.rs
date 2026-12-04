@@ -96,10 +96,20 @@ enum RootImageAccess {
     ImageRead,
 }
 
+/// Provenance of the source session's own submitted text, not its imported
+/// context, artifacts, or the holder of an explicit grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceTextSource {
+    pub(crate) workspace_id: Uuid,
+    pub(crate) workspace_text_session_id: Uuid,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum SourcePermission {
     Session(SessionSource),
+    WorkspaceText(WorkspaceTextSource),
     Root(RootSource),
     RootDocument(RootDocumentSource),
     RootImage(RootImageSource),
@@ -168,6 +178,7 @@ impl SourcePermission {
     pub(crate) fn source_workspace(&self, current: Uuid) -> Option<Uuid> {
         match self {
             Self::Session(s) => Some(s.source_workspace_id.unwrap_or(current)),
+            Self::WorkspaceText(s) => Some(s.workspace_id),
             Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
@@ -183,7 +194,14 @@ impl SourcePermission {
                 s.source_workspace_id.unwrap_or(origin),
                 consumer_workspace,
             ),
-            Self::Root(_)
+            Self::WorkspaceText(s) if s.workspace_id != consumer_workspace => Self::in_workspace(
+                s.workspace_text_session_id,
+                ReadTarget::SessionHistory,
+                s.workspace_id,
+                consumer_workspace,
+            ),
+            Self::WorkspaceText(_)
+            | Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
             | Self::GlobalKb(_)
@@ -196,6 +214,7 @@ impl SourcePermission {
     pub(crate) fn session_id(&self) -> Option<Uuid> {
         match self {
             Self::Session(s) => Some(s.session_id),
+            Self::WorkspaceText(s) => Some(s.workspace_text_session_id),
             Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
@@ -211,6 +230,12 @@ impl SourcePermission {
                     && s.session_id != consumer
                     && s.source_workspace_id
                         .is_none_or(|source| !source.is_nil() && source != workspace)
+            }
+            Self::WorkspaceText(s) => {
+                !workspace.is_nil()
+                    && s.workspace_id == workspace
+                    && !s.workspace_text_session_id.is_nil()
+                    && s.workspace_text_session_id != consumer
             }
             Self::Root(r) => r.valid_for(workspace),
             Self::RootDocument(source) => source.root.valid_for(workspace),
@@ -228,6 +253,10 @@ impl SourcePermission {
     #[cfg(test)]
     pub(crate) fn history(session_id: Uuid) -> Self {
         Self::new(session_id, ReadTarget::SessionHistory)
+    }
+
+    pub(crate) fn is_workspace_text(&self) -> bool {
+        matches!(self, Self::WorkspaceText(_))
     }
 
     pub(crate) fn is_global_kb(&self) -> bool {
@@ -290,6 +319,7 @@ struct State {
     cross_operations: BTreeMap<Uuid, BTreeMap<Uuid, cross_workspace::IssuedGrant>>,
     changes: BTreeMap<Uuid, Changes>,
     dependencies: BTreeMap<Uuid, BTreeSet<SourcePermission>>,
+    workspace_text_sources: BTreeSet<WorkspaceTextSource>,
     loaded: BTreeMap<Uuid, Uuid>,
     fences: BTreeMap<Uuid, usize>,
     pdf_previews: pdf_preview::Registry,
@@ -1487,6 +1517,14 @@ impl HistoryAccess {
                         source: SourcePermission::Session(*source),
                     });
                 }
+                SourcePermission::WorkspaceText(source) => {
+                    if source.workspace_id != workspace
+                        || state.fences.contains_key(&source.workspace_text_session_id)
+                        || !state.workspace_text_sources.contains(source)
+                    {
+                        return Err(denied("workspace_text_source_unavailable"));
+                    }
+                }
                 SourcePermission::Root(root) => {
                     roots.insert(
                         RootPermission {
@@ -1564,6 +1602,48 @@ impl HistoryAccess {
             );
         }
         Ok(grants)
+    }
+
+    /// Only Storage can supply the live proof. A journal receipt can name a
+    /// dependency, but cannot populate this set or bypass a lifecycle fence.
+    pub(crate) fn confirm_workspace_text_source(
+        &self,
+        witness: crate::storage::WorkspaceTextWitness,
+    ) -> Result<(), RpcError> {
+        let source = witness.source();
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| denied("grant_registry_unavailable"))?;
+        if state.fences.contains_key(&source.workspace_text_session_id) {
+            return Err(denied("session_history_lifecycle_pending"));
+        }
+        state.workspace_text_sources.insert(source);
+        Ok(())
+    }
+
+    pub(crate) fn unconfirmed_workspace_text_sources(
+        &self,
+        consumer: Uuid,
+    ) -> Result<Vec<WorkspaceTextSource>, RpcError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| denied("grant_registry_unavailable"))?;
+        Ok(state
+            .dependencies
+            .get(&consumer)
+            .into_iter()
+            .flatten()
+            .filter_map(|source| match source {
+                SourcePermission::WorkspaceText(source)
+                    if !state.workspace_text_sources.contains(source) =>
+                {
+                    Some(*source)
+                }
+                _ => None,
+            })
+            .collect())
     }
 
     pub(crate) fn dependencies_loaded(&self, consumer: Uuid) -> bool {
@@ -1938,6 +2018,9 @@ impl LifecycleFence {
         state.grants.retain(|g| {
             g.consumer_session_id != self.session && g.source_session_id != self.session
         });
+        state
+            .workspace_text_sources
+            .retain(|s| s.workspace_text_session_id != self.session);
         for grant in &removed {
             if grant.lifetime.is_none() || state.changes.contains_key(&grant.created_by) {
                 state.record(grant, "revoked", "core:session_lifecycle".into());
@@ -2070,10 +2153,16 @@ pub(crate) enum HistoryQuery {
     Sources,
     Search(crate::storage::SearchSession),
     Event(crate::storage::ReadSessionEvent),
+    WorkspaceText(WorkspaceTextQuery),
     ArtifactSources,
     ArtifactList(crate::storage::ListSessionArtifacts),
     ArtifactGet(crate::storage::ReadSessionArtifact),
 }
+pub(crate) enum WorkspaceTextQuery {
+    Search(crate::storage::SearchSession),
+    Event(crate::storage::ReadSessionEvent),
+}
+
 impl HistoryQuery {
     pub(crate) fn target(&self) -> ReadTarget {
         match self {
@@ -2086,8 +2175,12 @@ impl HistoryQuery {
     pub(crate) fn method(&self) -> &'static str {
         match self {
             Self::Sources => "history.sources",
-            Self::Search(_) => "history.search",
-            Self::Event(_) => "history.event.get",
+            Self::Search(_) | Self::WorkspaceText(WorkspaceTextQuery::Search(_)) => {
+                "history.search"
+            }
+            Self::Event(_) | Self::WorkspaceText(WorkspaceTextQuery::Event(_)) => {
+                "history.event.get"
+            }
             Self::ArtifactSources => "history.artifact.sources",
             Self::ArtifactList(_) => "history.artifact.list",
             Self::ArtifactGet(_) => "history.artifact.get",

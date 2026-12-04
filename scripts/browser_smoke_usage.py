@@ -1,12 +1,21 @@
 """History and usage checks in the default Firefox journey."""
 
+from __future__ import annotations
+
 import json
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 import browser_smoke as base
 from browser_smoke_viewport import narrow_viewport
 
+if TYPE_CHECKING:
+    from browser_smoke_webui import Browser
+    from browser_smoke_workbench import Api
 
-def exercise_history_usage(ui, fixture, report, count):
+
+def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str, Any],
+                           count: Callable[[int, str, int], None], *, api: Api, session_id: str) -> None:
     ui.check('history keeps event reading without the retired selection reader', """(() => {
       const read=document.querySelector('#history-panel #history-read-text');
       return read?.tagName==='PRE'
@@ -35,25 +44,7 @@ def exercise_history_usage(ui, fixture, report, count):
         && (hidden || ['usage-compaction-mode','usage-compaction-covered','usage-compaction-l1','usage-compaction-l2','usage-compaction-keep']
           .every(id=>document.querySelector('#'+id)?.textContent?.length>0));
     })()""")
-    # All scripted model/probe requests are done. Type /compact through the
-    # ordinary composer; it must queue control-only, not send inference or remain
-    # as a persistent button, and no later send occurs.
-    with fixture.lock:
-        requests_before_compact = (fixture.count, fixture.probes)
-    ui.type('#composer-input', '/compact')
-    ui.click('#send-btn')
-    base.wait_for('typed /compact settled', lambda: ui.js(
-        "return window.smokeObservations.rpc.some(x=>x.method==='session.command'&&x.params?.command==='/compact'&&(x.result||x.error));"))
-    ui.check('typed /compact queues control-only without auto-send or model request', """(() => {
-      const cmd=window.smokeObservations.rpc.filter(x=>x.method==='session.command'&&x.params?.command==='/compact').at(-1);
-      return !!cmd?.result && cmd.result.control_only===true && cmd.result.queued===true
-        && cmd.params?.session_id && document.querySelector('#composer-input').value===''
-        && !document.querySelector('#compact-btn') && window.smokeObservations.errors===0;
-    })()""")
-    with fixture.lock:
-        base.require((fixture.count, fixture.probes) == requests_before_compact,
-                     'typed /compact sent a model/probe request')
-    report['compact'] = {'path': 'typed /compact', 'status': 'queued', 'model_requests': 0}
+    _exercise_typed_compact(ui, api, session_id, fixture)
     current_usage = """(() => {
       const sid=document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId;
       return sid&&window.smokeObservations.rpc.findLast(x=>x.method==='session.state'&&x.result?.session?.id===sid)?.result.usage;
@@ -89,6 +80,77 @@ def exercise_history_usage(ui, fixture, report, count):
             && document.querySelector('#usage-cumulative-tokens').textContent.includes('预留/估算')
             && document.querySelector('#usage-cumulative-cost').textContent.includes('费用未知');
         })()""")
+
+
+def _exercise_typed_compact(ui: Browser, api: Api, session_id: str, fixture: base.Fixture) -> None:
+    """Require one newly queued control command without consuming it."""
+    def provider_counts() -> tuple[int, int, int, int]:
+        with fixture.lock:
+            return fixture.attempts, fixture.count, fixture.probes, fixture.probe_rejected
+
+    scope = {'session_id': session_id}
+    journal = {**scope, 'window': True, 'limit': 100}
+    label = 'typed /compact queues control-only without auto-send or model request'
+    requests = provider_counts()
+    observed_from = ui.js('return window.smokeObservations.rpc.length;')
+    before = api.rpc('session.state', scope)
+    before_events = api.rpc('session.events', journal)
+    base.require(before['session']['id'] == session_id and before['metadata']['lifecycle'] == 'active'
+                 and before['active_run_id'] is None and before_events.get('has_more') is False,
+                 'typed /compact needs the active idle session and its complete fixture journal')
+
+    command = '/compact'
+    ui.type('#composer-input', command)
+    clicked_at, _ = ui.click_with_rpc_cursor('#send-btn')
+    ui.report['stage'] = label
+    base.wait_for('typed /compact clears the same composer', lambda: ui.js("""
+      return document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId===arguments[0]
+        && document.querySelector('#composer-input').value==='' && !document.querySelector('#compact-btn')
+        && window.smokeObservations.errors===0;
+    """, session_id))
+    after = api.rpc('session.state', scope)
+    after_events = api.rpc('session.events', journal)
+    early, calls = ui.js("""
+      const [start,click]=arguments, rpc=window.smokeObservations.rpc;
+      const isWrite=c=>['session.submit','session.command','session.stop','session.resume'].includes(c.method);
+      return [rpc.slice(start,click).filter(isWrite),rpc.slice(click).filter(isWrite)];
+    """, observed_from, clicked_at)
+    base.require(not early, 'session control or submit request before the native /compact click')
+    base.require(len(calls) == 1, 'native /compact must issue exactly one command and no submit or other control')
+    call = calls[0]
+    reply = call.get('result') or {}
+    base.require(call['method'] == 'session.command' and call.get('http') == 200
+                 and call.get('error') is None and call.get('transportError') is None
+                 and call.get('params') == {**scope, 'command': command} and reply.get('command') == command
+                 and reply.get('control_only') is True and reply.get('queued') is True
+                 and reply.get('pending') is True and reply.get('already_queued') is False,
+                 'native /compact needs a successful new pending receipt for this session')
+
+    events, previous = after_events['events'], before_events['events']
+    base.require(after_events.get('has_more') is False and len(events) == len(previous) + 1 and events[:-1] == previous,
+                 'typed /compact must append exactly one event to the same complete journal')
+    audit = events[-1]
+    event_id = audit.get('event_id')
+    base.require(audit.get('session_id') == session_id and audit.get('type') == 'audit.note'
+                 and (audit.get('payload') or {}).get('action') == 'manual_compact_requested'
+                 and isinstance(event_id, str) and bool(event_id) and all(e['event_id'] != event_id for e in previous),
+                 'typed /compact needs a new manual_compact_requested audit event for this session')
+    unchanged = ('metadata', 'inputs', 'runs', 'controls', 'effective_controls',
+                 'stop_mode', 'stop_after_step_id', 'control_persistence_pending')
+    base.require(after['session']['id'] == session_id and after['active_run_id'] is None
+                 and all(after[key] == before[key] for key in unchanged),
+                 'typed /compact changed session state, input, or run history')
+    base.require(provider_counts() == requests, 'typed /compact sent a model/probe request')
+    ui.report['compact'] = {
+        'path': 'typed /compact', 'status': 'queued', 'session_id': session_id, 'rpc_id': call['id'], 'http': call['http'],
+        'control_only': reply['control_only'], 'queued': reply['queued'], 'pending': reply['pending'],
+        'already_queued': reply['already_queued'], 'writes_before_click': len(early), 'writes_through_readback': len(calls),
+        'audit_event_id': event_id, 'journal_events_before': len(previous), 'journal_events_after': len(events),
+        'unchanged_input_count': len(after['inputs']), 'unchanged_run_count': len(after['runs']),
+        'active_run_id': after['active_run_id'], 'control_state_unchanged': True,
+        'model_requests': 0, 'model_attempts': 0, 'probes': 0,
+    }
+    ui.report['checks'].append(label)
 
 
 def capture_history_body(ui, output):

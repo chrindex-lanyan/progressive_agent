@@ -1105,7 +1105,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
         && composer?.getAttribute('aria-describedby')?.split(/\\s+/).includes('composer-note')
         && note.includes('/compact') && note.includes('下一次发送前执行');
     })()""")
-    report['compact'] = {'path': 'typed /compact', 'status': 'deferred until all fixture model requests are observed'}
+    report['compact'] = {'path': 'typed /compact', 'status': 'not exercised yet'}
     sid2 = ui.js("return document.querySelector('#session-list .is-selected').dataset.sessionId;")
     base.require(sid1 != sid2, 'second session id not distinct')
     scope = {'session_id': sid2}
@@ -1124,7 +1124,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     exercise_conversation_layout(ui, output)
     caps_now, settings_tabs = exercise_settings_entry(ui, output, fixture, report, count)
 
-    exercise_history_usage(ui, fixture, report, count)
+    exercise_history_usage(ui, fixture, report, count, api=api, session_id=sid2)
 
     def read_fixture_team_member(label, session_id, member_id, spec, *, idle=False):
         ui.navigate_panel('#settings-team-members')

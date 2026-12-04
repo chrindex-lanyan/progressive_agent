@@ -90,6 +90,10 @@ OpenAI Chat Completions 对选中的挡位发送顶层 `reasoning_effort`；目�
 
 同一流入口也将推理条目的 `content:null` 视为省略。依据是[阶跃星辰公开 SSE 示例](https://platform.stepfun.com/docs/zh/api-reference/responses/responses-create.md)的两种完成帧，以及 [OpenAI SDK 的可选推理正文](https://github.com/openai/openai-python/blob/138e3d14c4bff1322e5c96de711e272bebb77cc2/src/openai/types/responses/response_reasoning_item.py#L48-L49)。示例未返回密文；离线严格模式使用合成密文，并单独验证原有缺密文兼容开关。空占位不会进入续接载体或下一次请求；推理正文数组（含空数组）、摘要、密文与工具项仍按原规则保留和校验。默认仍拒绝缺失密文，大小上限仍按未归一化的终态计算，已存载体和裸请求不接纳这个空占位。
 
+<a id="responses-reasoning-preview-parts"></a>
+
+[阶跃星辰公开流式示例](https://platform.stepfun.com/docs/zh/api-reference/responses/responses-create.md)中的 `response.reasoning_part.added` 和 `response.reasoning_part.done` 是 `reasoning_text` 的分段预览。受保护的 Responses 流将这两个包裹名按已有预览规则处理：正文须为字符串，分段索引有界，条目 ID、输出位置和类型必须一致，条目完成后的迟到预览仍拒绝。这些分片不显示在聊天、不进入续接载体或下一请求；完整终态仍是唯一回放来源，密文要求、工具路由和终态对账不变。示例未提供密文，不代表严格模式可按无密文续接。
+
 responses_dynamic_tools 和 responses_configuration_updates 是两个独立、默认关闭的模型能力；旧式 ProviderConfig 同样支持。仅用于 Responses 且选中挡位已有 effort 映射。设置页在“高级模型配置”中分别提供动态工具和思考挡位续接开关；新建/发现模型保持关闭，旧 Core 未提供的字段不补写。
 
 对于已验证支持原样回放、但不总是返回密文的 Responses 网关，可在该模型显式设置 `responses_unencrypted_reasoning_replay = true`，或在“高级模型配置”开启对应开关。默认关闭，仅对非 `none` 的推理请求生效；始终保留 `store:false` 并请求密文，不切换服务端历史。完整终态的推理条目缺少或返回 `null` 密文时才放行，按原顺序在同一端点和模型回放；损坏条目、冲突、空串密文与终态缺失仍拒绝。模式绑定到冻结续接记录，启用或关闭后请新建会话。

@@ -911,6 +911,21 @@ fn same_completed_item(done: &Value, final_item: &Value) -> bool {
             .all(|(name, value)| name == optional_field || final_item.get(name) == Some(value))
 }
 
+fn validate_reasoning_preview_part(
+    root: &Map<String, Value>,
+    part: &Map<String, Value>,
+) -> Result<(), ProviderError> {
+    if root
+        .get("content_index")
+        .and_then(Value::as_u64)
+        .is_none_or(|index| index >= MAX_ITEMS as u64)
+        || !part.get("text").is_some_and(Value::is_string)
+    {
+        return Err(fail("protocol", "continuation_content_part"));
+    }
+    Ok(())
+}
+
 struct ItemState {
     id: Option<String>,
     kind: String,
@@ -1017,28 +1032,26 @@ impl Stream {
         kind: &str,
         root: &Map<String, Value>,
     ) -> Result<(), ProviderError> {
-        if !matches!(
-            kind,
+        match kind {
+            "response.reasoning_part.added" | "response.reasoning_part.done" => {
+                let part = root
+                    .get("part")
+                    .and_then(Value::as_object)
+                    .filter(|part| {
+                        part.get("type").and_then(Value::as_str) == Some("reasoning_text")
+                    })
+                    .ok_or_else(|| fail("unsupported", "continuation_content_part"))?;
+                validate_reasoning_preview_part(root, part)?;
+            }
             "response.reasoning_summary_part.added"
-                | "response.reasoning_summary_part.done"
-                | "response.reasoning_summary_text.delta"
-                | "response.reasoning_summary_text.done"
-                | "response.reasoning_text.delta"
-                | "response.reasoning_text.done"
-        ) {
-            return Err(fail("unsupported", "response_continuation_not_supported"));
+            | "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_text.done" => {}
+            _ => return Err(fail("unsupported", "response_continuation_not_supported")),
         }
-        let id = identity(root, "item_id")?;
-        let index = root
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| fail("protocol", "continuation_item_identity"))?;
-        let state = self.observe(index, Some(id), "reasoning")?;
-        if state.done.is_some() {
-            return Err(fail("protocol", "continuation_event_after_done"));
-        }
-        // The complete item, never a streamed preview, is replay authority.
-        Ok(())
+        self.observe_preview(root, "reasoning")
     }
 
     pub(super) fn content_event(
@@ -1056,14 +1069,7 @@ impl Stream {
                 match part.get("type").and_then(Value::as_str) {
                     Some("output_text") => "message",
                     Some("reasoning_text") => {
-                        if root
-                            .get("content_index")
-                            .and_then(Value::as_u64)
-                            .is_none_or(|index| index >= MAX_ITEMS as u64)
-                            || !part.get("text").is_some_and(Value::is_string)
-                        {
-                            return Err(fail("protocol", "continuation_content_part"));
-                        }
+                        validate_reasoning_preview_part(root, part)?;
                         "reasoning"
                     }
                     _ => return Err(fail("unsupported", "continuation_content_part")),
@@ -1081,6 +1087,15 @@ impl Stream {
             }
             _ => return Ok(()),
         };
+        self.observe_preview(root, item_kind)
+    }
+
+    // The complete item, never a streamed preview, is replay authority.
+    fn observe_preview(
+        &mut self,
+        root: &Map<String, Value>,
+        item_kind: &str,
+    ) -> Result<(), ProviderError> {
         let id = identity(root, "item_id")?;
         let index = root
             .get("output_index")

@@ -69,7 +69,18 @@ fn unencrypted_reasoning_replay_is_opt_in_and_bound_to_the_session() {
     unencrypted["content"] = json!([{"type":"reasoning_text","text":"DO_NOT_LOG_REASONING"}]);
     let event = terminal(vec![unencrypted.clone(), call()]);
     assert_eq!(
-        failed(collect_with_config(&strict, &first, vec![event.clone()])).code(),
+        failed(collect_with_config(
+            &strict,
+            &first,
+            vec![
+                json!({"type":"response.reasoning_part.added","output_index":0,"item_id":"rs_compat",
+                    "content_index":0,"part":{"type":"reasoning_text","text":""}}),
+                json!({"type":"response.reasoning_part.done","output_index":0,"item_id":"rs_compat",
+                    "content_index":0,"part":{"type":"reasoning_text","text":"not terminal authority"}}),
+                event.clone(),
+            ],
+        ))
+        .code(),
         "continuation_encrypted_content_missing"
     );
     let completion = collect_with_config(&compat, &first, vec![event]).unwrap();
@@ -1022,44 +1033,63 @@ fn continuation_rejects_reasoning_part_identity_conflicts() {
     let body = build_request(&config(), &history(), &tools()).unwrap();
     let item = reasoning("rs_1");
     let added = json!({"type":"response.output_item.added","output_index":0,"item":item});
-    let part = json!({"type":"response.content_part.done","output_index":0,"item_id":"rs_1",
-        "content_index":0,"part":{"type":"reasoning_text","text":"PRIVATE_PART"}});
-    for (path, value, code) in [
-        ("/item_id", json!("rs_other"), "continuation_item_identity"),
-        ("/item_id", Value::Null, "continuation_item_identity"),
-        ("/output_index", json!(1), "continuation_item_identity"),
-        (
-            "/output_index",
-            json!(MAX_ITEMS),
-            "continuation_item_identity",
-        ),
-        (
-            "/part/type",
-            json!("output_text"),
-            "continuation_item_identity",
-        ),
-        (
-            "/part/type",
-            json!("future_type"),
-            "continuation_content_part",
-        ),
+    let other_kind = json!({"type":"response.output_item.added","output_index":0,"item":text("rs_1", "visible")});
+    let done = json!({"type":"response.output_item.done","output_index":0,"item":item});
+    for kind in [
+        "response.content_part.done",
+        "response.reasoning_part.added",
+        "response.reasoning_part.done",
     ] {
-        let mut invalid = part.clone();
-        *invalid.pointer_mut(path).unwrap() = value;
-        let error = failed(collect(&body, vec![added.clone(), invalid]));
-        assert_eq!(error.code(), code, "{path}");
-        assert!(
-            !error
-                .partial()
-                .unwrap()
-                .to_string()
-                .contains("PRIVATE_PART")
+        let part = json!({"type":kind,"output_index":0,"item_id":"rs_1","content_index":0,
+            "part":{"type":"reasoning_text","text":"PRIVATE_PART"}});
+        for (path, value) in [
+            ("/item_id", json!("rs_other")),
+            ("/item_id", Value::Null),
+            ("/output_index", json!(1)),
+            ("/output_index", json!(MAX_ITEMS)),
+        ] {
+            let mut invalid = part.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            let error = failed(collect(&body, vec![added.clone(), invalid]));
+            assert_eq!(error.code(), "continuation_item_identity", "{kind}: {path}");
+            assert!(
+                !error
+                    .partial()
+                    .unwrap()
+                    .to_string()
+                    .contains("PRIVATE_PART")
+            );
+        }
+        let (prefix, conflict) = if kind == "response.content_part.done" {
+            let mut conflict = part.clone();
+            conflict["part"]["type"] = json!("output_text");
+            (added.clone(), conflict)
+        } else {
+            (other_kind.clone(), part.clone())
+        };
+        assert_eq!(
+            failed(collect(&body, vec![prefix, conflict])).code(),
+            "continuation_item_identity",
+            "{kind}"
+        );
+        assert_eq!(
+            failed(collect(&body, vec![added.clone(), done.clone(), part])).code(),
+            "continuation_event_after_done",
+            "{kind}"
         );
     }
-    let done = json!({"type":"response.output_item.done","output_index":0,"item":item});
-    assert_eq!(
-        failed(collect(&body, vec![added, done, part])).code(),
-        "continuation_event_after_done"
+
+    let unknown = json!({"type":"response.reasoning_part.updated","output_index":0,"item_id":"rs_1",
+        "content_index":0,"part":{"type":"reasoning_text","text":"PRIVATE_PART"}});
+    let error = failed(collect(&body, vec![added, unknown]));
+    assert_eq!(error.kind(), "unsupported");
+    assert_eq!(error.code(), "response_continuation_not_supported");
+    assert!(
+        !error
+            .partial()
+            .unwrap()
+            .to_string()
+            .contains("PRIVATE_PART")
     );
 }
 
@@ -1069,21 +1099,33 @@ fn continuation_rejects_malformed_reasoning_part_frames_before_valid_terminal() 
     let mut item = reasoning("rs_1");
     item["content"] = json!([{"type":"reasoning_text","text":"terminal reasoning"}]);
     let completed = terminal(vec![item, text("msg_1", "answer")]);
-    for kind in ["response.content_part.added", "response.content_part.done"] {
+    for (kind, wrong_type) in [
+        ("response.content_part.added", "future_type"),
+        ("response.content_part.done", "future_type"),
+        ("response.reasoning_part.added", "output_text"),
+        ("response.reasoning_part.done", "output_text"),
+    ] {
         let part = json!({"type":kind,"item_id":"rs_1","output_index":0,"content_index":0,
             "part":{"type":"reasoning_text","text":"PRIVATE_PREVIEW"}});
-        for (field, value) in [
-            ("content_index", None),
-            ("content_index", Some(json!(-1))),
-            ("content_index", Some(json!(MAX_ITEMS))),
-            ("content_index", Some(json!(0.5))),
-            ("content_index", Some(json!("0"))),
-            ("text", None),
-            ("text", Some(Value::Null)),
-            ("text", Some(json!({"private":"PRIVATE_PREVIEW"}))),
+        for (field, value, error_kind) in [
+            ("part", None, "unsupported"),
+            ("type", None, "unsupported"),
+            ("type", Some(json!(wrong_type)), "unsupported"),
+            ("content_index", None, "protocol"),
+            ("content_index", Some(json!(-1)), "protocol"),
+            ("content_index", Some(json!(MAX_ITEMS)), "protocol"),
+            ("content_index", Some(json!(0.5)), "protocol"),
+            ("content_index", Some(json!("0")), "protocol"),
+            ("text", None, "protocol"),
+            ("text", Some(Value::Null), "protocol"),
+            (
+                "text",
+                Some(json!({"private":"PRIVATE_PREVIEW"})),
+                "protocol",
+            ),
         ] {
             let mut malformed = part.clone();
-            let fields = if field == "text" {
+            let fields = if matches!(field, "type" | "text") {
                 malformed["part"].as_object_mut().unwrap()
             } else {
                 malformed.as_object_mut().unwrap()
@@ -1098,6 +1140,7 @@ fn continuation_rejects_malformed_reasoning_part_frames_before_valid_terminal() 
             }
             let error = failed(collect(&body, vec![malformed, completed.clone()]));
             assert_eq!(error.code(), "continuation_content_part", "{kind}: {field}");
+            assert_eq!(error.kind(), error_kind, "{kind}: {field}");
             assert!(
                 !error
                     .partial()

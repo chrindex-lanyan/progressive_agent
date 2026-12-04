@@ -105,6 +105,11 @@ fn message_output(text: &str) -> Value {
     })
 }
 
+fn reasoning_part(kind: &str, text: &str) -> Value {
+    json!({"type":kind,"output_index":0,"item_id":"rs_step","content_index":0,
+        "part":{"type":"reasoning_text","text":text}})
+}
+
 #[test]
 fn stream_unsupported_output_items_never_become_successful_completions() {
     for (kind, code) in [
@@ -146,18 +151,22 @@ fn stream_unsupported_output_items_never_become_successful_completions() {
 
 #[test]
 fn stream_reasoning_events_fail_closed_but_extension_heartbeats_remain_compatible() {
-    for kind in [
+    let private = "PRIVATE_REASONING_SENTINEL";
+    let other_reasoning = [
         "response.reasoning_summary_part.added",
         "response.reasoning_summary_text.delta",
         "response.reasoning_summary_text.done",
         "response.reasoning_text.delta",
         "response.reasoning_text.done",
-    ] {
+    ]
+    .into_iter()
+    .map(|kind| json!({"type":kind,"delta":private}));
+    for frame in other_reasoning.chain([
+        reasoning_part("response.reasoning_part.added", private),
+        reasoning_part("response.reasoning_part.done", private),
+    ]) {
         let error = collect(vec![
-            event(
-                None,
-                json!({"type":kind,"delta":"PRIVATE_REASONING_SENTINEL"}),
-            ),
+            event(None, frame),
             completed(json!([message_output("visible")]), usage()),
         ])
         .unwrap_failure();
@@ -1666,6 +1675,71 @@ async fn loopback_posts_canonical_body_and_completes_on_terminal_without_eof() {
         serde_json::from_slice::<Value>(&request[end..]).unwrap(),
         body
     );
+}
+
+#[tokio::test]
+async fn loopback_reasoning_parts_are_preview_only_and_replay_terminal_output() {
+    let reasoning = json!({"type":"reasoning","id":"rs_step","status":"completed","summary":[],
+        "content":[{"type":"reasoning_text","text":"TERMINAL_REASONING"}],
+        "encrypted_content":"TERMINAL_CIPHERTEXT"});
+    let mut before_terminal = reasoning.clone();
+    before_terminal
+        .as_object_mut()
+        .unwrap()
+        .remove("encrypted_content");
+    let output = json!([reasoning, message_output("visible")]);
+    let stream = sse_bytes(&[
+        json!({"type":"response.output_item.added","output_index":0,
+            "item":{"type":"reasoning","id":"rs_step","status":"in_progress","summary":[]}}),
+        reasoning_part("response.reasoning_part.added", "PRIVATE_PART_ADDED"),
+        json!({"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_step",
+            "content_index":0,"delta":"PRIVATE_DELTA"}),
+        json!({"type":"response.reasoning_text.done","output_index":0,"item_id":"rs_step",
+            "content_index":0,"text":"PRIVATE_TEXT_DONE"}),
+        reasoning_part("response.reasoning_part.done", "PRIVATE_PART_DONE"),
+        json!({"type":"response.output_item.done","output_index":0,"item":before_terminal}),
+        json!({"type":"response.output_text.delta","output_index":1,"item_id":"msg_test",
+            "content_index":0,"delta":"visible"}),
+        json!({"type":"response.completed","response":{"id":"resp_step","status":"completed",
+            "output":output,"usage":usage()}}),
+    ]);
+    let (base_url, server) = serve_once(200, stream, "text/event-stream", "").await;
+    let config = ProviderConfig {
+        reasoning_effort: Some("medium".into()),
+        ..local_client(base_url).config.clone()
+    };
+    let adapter = ChatClient::new(config, "fake-loopback-secret".into()).unwrap();
+    let mut messages = vec![system(), user("first turn")];
+    let body = adapter.build_request(&messages, &[]).unwrap();
+    let (sender, mut previews) = tokio::sync::mpsc::channel(16);
+    let completion = adapter
+        .complete(body.clone(), CancellationToken::new(), Some(sender))
+        .await
+        .unwrap();
+    let empty = json!({"type":"preview","message":{"role":"assistant","content":null}});
+    let visible = json!({"type":"preview","message":{"role":"assistant","content":"visible"}});
+    let mut last = None;
+    while let Ok(preview) = previews.try_recv() {
+        assert!(preview == empty || preview == visible, "{preview}");
+        last = Some(preview);
+    }
+    assert_eq!(last, Some(visible));
+    assert_eq!(completion.message["content"], "visible");
+    assert_eq!(completion.message[continuation::FIELD]["output"], output);
+    assert!(!completion.message.to_string().contains("PRIVATE_"));
+
+    let post = String::from_utf8(server.await.unwrap()).unwrap();
+    let (head, sent) = post.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("POST /v1/responses HTTP/1.1\r\n"));
+    assert_eq!(serde_json::from_str::<Value>(sent).unwrap(), body);
+    let next = user("next turn");
+    messages.extend([completion.message, next]);
+    let replay = adapter.build_request(&messages, &[]).unwrap();
+    let mut expected = body["input"].as_array().unwrap().clone();
+    expected.extend(output.as_array().unwrap().iter().cloned());
+    expected.push(json!({"type":"message","role":"user","content":[{"type":"input_text","text":"next turn"}]}));
+    assert_eq!(replay["input"], json!(expected));
+    assert!(!replay.to_string().contains("PRIVATE_"));
 }
 
 #[tokio::test]

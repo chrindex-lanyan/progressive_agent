@@ -200,6 +200,10 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 **烟测客户端不反向加载入口。** WebUI、工作台和跨工作区旅程共用[浏览器适配器与观察器](../scripts/browser_smoke_browser.py)；[独立鉴权 HTTP 客户端](../scripts/browser_smoke_api.py)不加载浏览器适配器，可由自动化等旅程直接导入。跨工作区仅在执行入口时复用 WebUI 控制器。干净解释器中，仅导入自动化旅程加载的烟测模块从 15 个降至 6 个，不再加载任一主入口；工作台从 13 个降至 7 个，不再加载 WebUI 主入口。三个定义及其 JavaScript 保持原样；保留默认旅程原有源码判据并改查现模块。验证冷导入、入口交接和离线回归，复用既有 Firefox 证据。
 
+<a id="browser-smoke-owned-firefox-cleanup"></a>
+
+**只清理已确认归属的 Firefox 会话。** 默认烟测与[工作台](../scripts/browser_smoke_workbench.py#L1075-L1085)共用[会话归属检查](../scripts/browser_smoke.py#L1181-L1212)：PID 与规范化后的配置目录都相符，才允许向服务器发送会话删除。启动失败或归属不符时只断开本地连接，不读取页面诊断。清理前取消运行总计时器并屏蔽中断信号，只有已验证会话的远程关闭另设 3 秒上限。[工作台清理](../scripts/browser_smoke_workbench.py#L1166-L1183)也复用[逐个反序停止](../scripts/browser_smoke.py#L1215-L1222)：一个子进程停止报错，不跳过其余进程、本地模型服务或线程的回收，且最终仍报告失败。启动参数、成功旅程及默认报告不变；[离线回归](../scripts/test_browser_smoke_ownership.py)使用替身验证失败边界，不启动浏览器。
+
 <a id="browser-smoke-core-journey-mode"></a>
 
 **会话主路径快跑。** `PA_SMOKE_CORE_JOURNEY=1` 从同一个 Firefox 驱动走默认流程的登录、会话首发、历史和回放、导出、停止与恢复、会话设置、审批与未知结果恢复、桌面／窄屏对话与检查器检查，完成布局后、进入设置中心前核对最终 Provider 次数、夹具和页面／RPC 错误，再退出；复用默认的本地夹具、判定、采证与退出清理。报告标为 `core-conversation`、`boundaries.full_wiring: false`，不覆盖默认后缀和可选深测。不传开关时保留原完整流程和既有深测。用法见[开发文档](development.md#firefox-smoke)。
@@ -548,7 +552,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 [离线回归](../scripts/test_browser_smoke_webui.py#L1022-L1078)覆盖探针异常及非布尔返回。四种受控中断中，旧版两个出口均出现合成标记，新版均无；隔离 Firefox 的原生确认框仍只被取消一次。**当时的完整深测未通过**：同一对 Core/WebUI 二进制上，旧版在等待设置保存时阻塞，新版记为 `harness conflict`，两次最终都在点击资料库页签时退出 1。[双窗口 Harness 冲突](#browser-smoke-deep-harness-conflict)在后续单独验收。未将已登记的检查条数当作通过数；默认模式复用既有基线，未重跑。
 
-显式请求的深测被阻塞时，后续独立检查仍会执行。若它们成功，[WebUI 入口](../scripts/browser_smoke_webui.py#L547-L550)恢复阻塞阶段并登记固定错误；[总入口](../scripts/browser_smoke.py#L1294-L1297)保留失败结论，进程退出 1，不为这次阻塞额外采集异常原文、DOM 或截图。若后续检查本身失败，顶层仍报告后一次失败，原阻塞保留在 `deep` 字段。[回归用例](../scripts/test_browser_smoke_webui.py#L1297-L1351)区分整段阻塞、单项能力跳过和未请求深测。
+显式请求的深测被阻塞时，后续独立检查仍会执行。若它们成功，[WebUI 入口](../scripts/browser_smoke_webui.py#L547-L550)恢复阻塞阶段并登记固定错误；[总入口](../scripts/browser_smoke.py#L1335-L1338)保留失败结论，进程退出 1，不为这次阻塞额外采集异常原文、DOM 或截图。若后续检查本身失败，顶层仍报告后一次失败，原阻塞保留在 `deep` 字段。[回归用例](../scripts/test_browser_smoke_webui.py#L1297-L1351)区分整段阻塞、单项能力跳过和未请求深测。
 
 隔离 Firefox 中注入同一次阻塞，并让后一项独立检查通过：修订前报告成功、退出 0，修订后报告失败、退出 1。未请求深测和回放既有成功分项回执均退出 0；同时注入后段故障时退出 1，并保留后段原因。这里验证的是报告和退出码，不是整轮深测通过。
 
@@ -583,13 +587,13 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 <a id="browser-smoke-native-beforeunload-stay"></a>
 
-**真正重载时，在 Firefox 原生离页弹框选择“留下”。** 另用[隔离启动器](../scripts/browser_smoke.py#L1215-L1294)和 Firefox ESR 153.8.0 聚焦验收，20 项通过。该轮只在自有 Firefox 进程上启用回环 Remote Agent，创建带 `webSocketUrl` 的会话以保留弹框，仍由 Marionette 操作；Firefox 自己的弹框监听器只记录打开类型和关闭结果。真实键入步数 `37` 后调用 `location.reload()`，触发一次可信且被页面阻止的离页事件。Firefox 记录 `beforeunload` 打开、关闭时 `accepted: false`；地址、文档时间原点、打开的设置框和未保存草稿均不变。
+**真正重载时，在 Firefox 原生离页弹框选择“留下”。** 另用[隔离启动器](../scripts/browser_smoke.py#L1259-L1335)和 Firefox ESR 153.8.0 聚焦验收，20 项通过。该轮只在自有 Firefox 进程上启用回环 Remote Agent，创建带 `webSocketUrl` 的会话以保留弹框，仍由 Marionette 操作；Firefox 自己的弹框监听器只记录打开类型和关闭结果。真实键入步数 `37` 后调用 `location.reload()`，触发一次可信且被页面阻止的离页事件。Firefox 记录 `beforeunload` 打开、关闭时 `accepted: false`；地址、文档时间原点、打开的设置框和未保存草稿均不变。
 
 随后只接受应用内独立的“放弃未保存的设置”确认。干净重载没有任何新弹框，产生同一地址的新文档（导航类型 `reload`），重新读取的已保存修订和有效步数仍是 `0`、`0`。前后各观测到一次 Harness 读取，未观测到设置写入或页面错误；合成模型请求和探测均为零。未改变产品或常规烟测；该轮未验收[原生弹框选择“离开”](#browser-smoke-native-beforeunload-leave)、关闭标签页或跨站导航。
 
 <a id="browser-smoke-native-beforeunload-leave"></a>
 
-**真正重载时，在 Firefox 原生离页弹框选择“离开”。** 在当前开发构件上复用[隔离启动器](../scripts/browser_smoke.py#L1271-L1294)另测这一路径，Firefox ESR 153.8.0 通过 19 项。Remote Agent 同样只监听自有 Firefox 的回环端口。可信键入草稿 `37` 后直接请求重载，旧文档的唯一事件样本显示设置仍打开、草稿值和未保存标记仍在，可信 `beforeunload` 被页面阻止。浏览器弹框观察到 `beforeunload` 打开、`accepted: true` 关闭；没有应用内丢弃确认或第二个弹框。事件样本只用本标签页临时存储传过重载，读回后立即删除。
+**真正重载时，在 Firefox 原生离页弹框选择“离开”。** 在当前开发构件上复用[隔离启动器](../scripts/browser_smoke.py#L1315-L1335)另测这一路径，Firefox ESR 153.8.0 通过 19 项。Remote Agent 同样只监听自有 Firefox 的回环端口。可信键入草稿 `37` 后直接请求重载，旧文档的唯一事件样本显示设置仍打开、草稿值和未保存标记仍在，可信 `beforeunload` 被页面阻止。浏览器弹框观察到 `beforeunload` 打开、`accepted: true` 关闭；没有应用内丢弃确认或第二个弹框。事件样本只用本标签页临时存储传过重载，读回后立即删除。
 地址未变，文档时间原点已变，导航类型为 `reload`，设置框未自动重开。认证保留，主动重开后发出一次新的 Harness 读取，成功读回原已保存修订 `0` 和有效步数 `0`，并非草稿 `37`。旧页观测、离页事件样本和新页重新挂观察后的窗口内均未见设置写入或页面错误；回环夹具零模型请求、零探测。只验同址重载的原生接受分支，不重跑“留下”、完整默认或深测，也不涵盖关标签、跨站或常规烟测路径。
 
 <a id="browser-smoke-deep-harness-conflict"></a>

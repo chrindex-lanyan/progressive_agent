@@ -1178,6 +1178,50 @@ def assert_metadata_layout(archive, session_id):
     reject_content_keys(summary)
 
 
+class MarionetteSession:
+    """Only a verified session may send the server-side delete command."""
+
+    def __init__(self, driver):
+        self._driver = driver
+        self._owns_session = False
+
+    def start(self, *, pid, profile, **options):
+        self._owns_session = False
+        caps = self._driver.start_session(**options)
+        require(caps.get("moz:processID") == pid, "Marionette PID does not match owned Firefox")
+        actual_profile = caps.get("moz:profile")
+        require(isinstance(actual_profile, str) and actual_profile
+                and Path(actual_profile).resolve() == profile.resolve(), "Marionette profile not owned")
+        self._owns_session = True
+        return self._driver
+
+    def close(self):
+        """Close in the cleanup phase, after the run's total alarm is cancelled."""
+        owned, self._owns_session = self._owns_session, False
+        if owned:
+            signal.setitimer(signal.ITIMER_REAL, 3)
+        try:
+            self._driver.delete_session(send_request=owned)
+        finally:
+            if owned:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def begin_smoke_cleanup():
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    return {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+
+def stop_owned_processes(processes):
+    errors = []
+    for process in reversed(processes):
+        try:
+            process.stop()
+        except Exception:
+            errors.append("owned-process-cleanup")
+    return errors
+
+
 # The browser driver (browser_smoke_webui.py) installs this callable before main().
 exercise = None
 
@@ -1207,7 +1251,7 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     report = {"passed": False, "stage": "preflight", "checks": [], "screenshots": []}
     processes, fixture, server_thread, driver = [], None, None, None
-    owned_session = False
+    browser_session = None
     temp_handle = None
     old_handlers = {s: signal.signal(s, interrupted) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)}
     signal.setitimer(signal.ITIMER_REAL, TOTAL_DEADLINE)
@@ -1283,11 +1327,8 @@ def main():
                                 "--marionette"], temp, browser_env)
         processes.append(browser)
         wait_for("own Firefox Marionette listener", lambda: browser.ready(browser.listening_port == port))
-        driver = Marionette(host="127.0.0.1", port=port, socket_timeout=10, startup_timeout=15)
-        caps = driver.start_session(timeout=15)
-        require(caps.get("moz:processID") == browser.pid, "Marionette PID does not match owned Firefox")
-        require(Path(caps.get("moz:profile", "")).resolve() == profile.resolve(), "Marionette profile not owned")
-        owned_session = True
+        browser_session = MarionetteSession(Marionette(host="127.0.0.1", port=port, socket_timeout=10, startup_timeout=15))
+        driver = browser_session.start(pid=browser.pid, profile=profile, timeout=15)
         driver.timeout.page_load = 15
         driver.timeout.script = 10
         driver.timeout.implicit = 0
@@ -1299,7 +1340,7 @@ def main():
         # Never print driver errors/tracebacks: they may contain requests or page
         # data. Only fixed status text (bounded) and the page error count survive.
         report["error"] = str(exc) if isinstance(exc, Failure) else type(exc).__name__
-        if driver is not None and owned_session:
+        if driver is not None:
             try:
                 raw = driver.execute_script('''return (() => {
                   const ids=['sessions-status','chat-status','control-status','management-status',
@@ -1322,24 +1363,14 @@ def main():
             except Exception as diagnostic_error:
                 report["diagnostic_error"] = type(diagnostic_error).__name__
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(sig, signal.SIG_IGN)
+        begin_smoke_cleanup()
         cleanup_errors = []
-        if driver is not None:
-            # A hard per-operation alarm also bounds a broken transport at cleanup.
+        if browser_session is not None:
             try:
-                signal.setitimer(signal.ITIMER_REAL, 3)
-                driver.delete_session(send_request=owned_session)
+                browser_session.close()
             except Exception:
                 cleanup_errors.append("delete_session")
-            finally:
-                signal.setitimer(signal.ITIMER_REAL, 0)
-        for process in reversed(processes):
-            try:
-                process.stop()
-            except Exception:
-                cleanup_errors.append("owned-process-cleanup")
+        cleanup_errors.extend(stop_owned_processes(processes))
         if fixture is not None:
             fixture.shutdown()
             fixture.server_close()

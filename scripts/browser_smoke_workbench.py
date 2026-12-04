@@ -967,7 +967,7 @@ def main():
         token = 'workbench-' + secrets.token_hex(15)
         config = private / 'base.toml'
         put_core_config(config, model.server_port, private)
-        processes, driver, api = [], None, None
+        processes, browser_session, api = [], None, None
         try:
             const_env = {'PATH': base.PATH, 'HOME': str(private), 'TMPDIR': str(root)}
             core_env = {**const_env, 'PA_PROVIDER_API_KEY': model.key}
@@ -1081,10 +1081,8 @@ def main():
                                          '--marionette'], root, {**const_env, 'MOZ_HEADLESS': '1'})
             processes.append(browser)
             base.wait_for('owned Firefox listener', lambda: browser.ready(browser.listening_port == port))
-            driver = Marionette(host='127.0.0.1', port=port, socket_timeout=12, startup_timeout=15)
-            caps = driver.start_session()
-            base.require(caps.get('moz:processID') == browser.pid and Path(caps['moz:profile']).resolve() == profile,
-                         'Marionette must address only the owned Firefox')
+            browser_session = base.MarionetteSession(Marionette(host='127.0.0.1', port=port, socket_timeout=12, startup_timeout=15))
+            driver = browser_session.start(pid=browser.pid, profile=profile)
             default_managed = start_default(False)
             default_http = base.wait_for('ordinary no-config WebUI', lambda: default_managed.ready(default_managed.endpoint))
             driver.navigate(default_http + '/')
@@ -1166,19 +1164,23 @@ def main():
                                  'a Firefox-created session must appear in the same scoped headless API')
             print('PASS: Firefox empty workspace tree, row-plus sessions, retries, tool scope and archive')
         finally:
-            model.release.set()
-            if api:
-                with contextlib.suppress(Exception):
-                    api.post('/api/logout', {})
-            if driver:
-                with contextlib.suppress(Exception):
-                    driver.delete_session()
-            for process in reversed(processes):
-                process.stop()
-            model.shutdown()
-            model.server_close()
-            thread.join(timeout=3)
-    signal.setitimer(signal.ITIMER_REAL, 0)
+            previous_handlers = base.begin_smoke_cleanup()
+            try:
+                model.release.set()
+                if api:
+                    with contextlib.suppress(Exception):
+                        api.post('/api/logout', {})
+                if browser_session is not None:
+                    with contextlib.suppress(Exception):
+                        browser_session.close()
+                cleanup_errors = base.stop_owned_processes(processes)
+                model.shutdown()
+                model.server_close()
+                thread.join(timeout=3)
+                base.require(not cleanup_errors, 'workbench owned process cleanup failed')
+            finally:
+                for sig, handler in previous_handlers.items():
+                    signal.signal(sig, handler)
 
 
 if __name__ == '__main__':

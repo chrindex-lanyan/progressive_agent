@@ -7,6 +7,7 @@ from typing import Any
 
 import browser_smoke as base
 from browser_smoke_approval_recovery import enter_default_approval_session, exercise_approval_recovery
+from browser_smoke_capabilities import full_wiring_capability_contract
 from browser_smoke_catalog_settings import (enter_model_discovery, exercise_plugin_restart,
                                            exercise_plugin_status_read, exercise_settings_entry, observed_capabilities)
 from browser_smoke_conversation_layout import exercise_conversation_layout
@@ -19,7 +20,7 @@ from browser_smoke_kb_history_audit import exercise_kb_confidence_snapshot
 from browser_smoke_kb_journey import exercise_kb_workspace_journey
 from browser_smoke_kb_peer_grants import exercise_kb_peer_grants
 from browser_smoke_kb_workspace_merge import exercise_kb_workspace_merge_jobs, exercise_kb_workspace_merge_update
-from browser_smoke_model_discovery import exercise_model_discovery
+from browser_smoke_model_discovery import DiscoveryFixture, exercise_model_discovery
 from browser_smoke_session_controls import exercise_default_first_send, exercise_default_slash_stop, exercise_personal_plan
 from browser_smoke_session_export import exercise_full_export, exercise_metadata_export
 from browser_smoke_session_history import exercise_current_session_history
@@ -40,7 +41,7 @@ from browser_smoke_viewport import narrow_viewport
 
 
 def exercise_default_journey(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report,
-                             *, deep_enabled, core_only, observe, discovery_fixture, capability_contract):
+                             *, deep_enabled, core_only, observe):
     expected_requests = 5
     # This slice runs only the isolated local mock provider. Keep the report
     # explicit about the coverage it does not claim: no real S1, no legacy
@@ -398,7 +399,7 @@ def exercise_default_journey(ui, endpoint, token, workspace, downloads, core, te
     if enter_model_discovery(ui, caps_now, report):
         discovery_server = None
         try:
-            discovery_server = base.FixtureServer(discovery_fixture())
+            discovery_server = base.FixtureServer(DiscoveryFixture())
             discovery_server.start(poll_interval=0.05)
             discovery_probes = exercise_model_discovery(ui, workspace, output, fixture, discovery_server.server)
         finally:
@@ -418,7 +419,7 @@ def exercise_default_journey(ui, endpoint, token, workspace, downloads, core, te
     # This is not an autonomous member producer or completion/await/M5 coverage.
     message_wake_capable = 'team.message.wake' in caps_now
     report['stage'] = 'full wiring advertises required operator capabilities'
-    capability_contract(ui.js(
+    full_wiring_capability_contract(ui.js(
         "return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='system.info'&&x.result)?.result??null;"))
     report['checks'].append(report['stage'])
     if message_wake_capable:

@@ -91,7 +91,7 @@
 
 <a id="pr-0-compatibility"></a>
 
-**PR-0 的兼容决策（待操作者确认）**：固定能力总数的断言[已清理](defects.md#已清零的全部-p022与-p11212)；[烟测](../scripts/browser_smoke_webui.py#L645-L701)仍校验存储版本、必需能力和重复项。这项已交付，不等于 RPC 短名可以下线。
+**PR-0 的兼容决策（待操作者确认）**：固定能力总数的断言[已清理](defects.md#已清零的全部-p022与-p11212)；[烟测](../scripts/browser_smoke_capabilities.py#L90-L146)仍校验存储版本、必需能力和重复项。这项已交付，不等于 RPC 短名可以下线。
 
 [Core 派发](../src/core.rs#L3701-L3929)仍接受 13 个 Team 短名和个人计划短名 `plan.get`，它们未在[能力公告](../src/core.rs#L2538-L2555)中列出。既有盘点未发现仓内客户端调用这些短名，外部客户端使用情况未知。
 

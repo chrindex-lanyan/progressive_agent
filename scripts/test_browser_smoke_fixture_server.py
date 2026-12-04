@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 import browser_smoke as base
 import browser_smoke_default_journey as journey
 import browser_smoke_workbench as workbench
+from browser_smoke_model_discovery import DiscoveryFixture
 
 
 class LoopbackHandler(BaseHTTPRequestHandler):
@@ -71,6 +72,27 @@ class FixtureServerTests(unittest.TestCase):
                 self.assertEqual(fixture.close(join_timeout=2), [])
             self.assertEqual(listener.timeout, 0.05)
             self.assertEqual(listener.socket.fileno(), -1)
+
+    def test_discovery_fixture_preserves_management_get_and_rejected_inference(self):
+        server = DiscoveryFixture()
+        fixture = base.FixtureServer(server)
+        try:
+            fixture.start(poll_interval=0.05)
+            with contextlib.closing(HTTPConnection('127.0.0.1', server.server_port, timeout=2)) as client:
+                client.request('GET', '/empty/models', headers={'Authorization': 'Bearer fake-discovery-regression'})
+                with client.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(json.load(response), {'object': 'list', 'data': []})
+                client.request('POST', '/v1/chat/completions')
+                with client.getresponse() as response:
+                    self.assertEqual(response.status, 405)
+                    self.assertEqual(response.read(), b'')
+        finally:
+            self.assertEqual(fixture.close(join_timeout=2), [])
+        with server.lock:
+            self.assertEqual(server.requests, [('/empty/models', 'Bearer fake-discovery-regression')])
+            self.assertEqual(server.media_calls, 1)
+        self.assertEqual(server.socket.fileno(), -1)
 
     def test_stalled_poll_cannot_keep_close_waiting(self):
         entered, resume, returned = (base.threading.Event() for _ in range(3))
@@ -206,7 +228,7 @@ class FixtureLauncherFailureTests(unittest.TestCase):
             server.server_close.side_effect = OSError('socket close failed')
             expected = 'model-discovery:mock-server-close'
         namespace = dict(base=base, sys=sys, ui=Mock(), caps_now={'model.discovery'}, report={},
-                         enter_model_discovery=Mock(return_value=True), discovery_fixture=Mock(return_value=server),
+                         enter_model_discovery=Mock(return_value=True), DiscoveryFixture=Mock(return_value=server),
                          exercise_model_discovery=exercise, workspace=self.root, output=self.root, fixture=Mock())
         with (patch.object(base.threading, 'Thread', return_value=thread),
               self.assertRaisesRegex(RuntimeError, 'worker unavailable')):

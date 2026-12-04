@@ -13,17 +13,13 @@ import contextlib
 import hashlib
 import json
 import os
-import re
 import shlex
 import sys
 import tempfile
-import threading
 import time
 import traceback
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 from uuid import uuid4
 
 import browser_smoke as base
@@ -46,78 +42,6 @@ from browser_smoke_settings_layout import FORM_ALIGNMENT_MODE, exercise_form_ali
 
 CORE_JOURNEY_MODE = 'PA_SMOKE_CORE_JOURNEY'
 KB_JOURNEY_MODE = 'PA_SMOKE_KB_JOURNEY'
-
-# Required operator capabilities for this fixture; unrelated additions are allowed.
-FULL_WIRING_REQUIRED_CAPABILITIES = (
-    'session.create', 'session.list', 'session.get', 'session.events',
-    'session.submit', 'session.command', 'session.stop', 'session.resume',
-    'session.state', 'session.metadata', 'session.archive', 'session.delete',
-    'session.restore', 'tool.verification.list', 'tool.verification.submit',
-    'session.transcript', 'session.replay', 'session.export',
-    'session.export.options', 'session.export.cancel', 'session.export.status',
-    'session.asset', 'approval.list', 'approval.decide', 'provider.info',
-    'provider.catalog', 'provider.test', 'provider.settings.get',
-    'provider.settings.save', 'provider.settings.reset', 'session.configuration',
-    'session.model.select', 'session.prompt.set', 'team.get', 'team.member.create',
-    'team.member.list', 'team.member.stop', 'team.member.invoke',
-    'team.message.send', 'team.message.list', 'team.task.save', 'team.task.list',
-    'team.task.claim_next', 'team.board.list', 'team.board.acquire',
-    'team.board.put', 'team.board.release', 'team.board.history', 'session.plan.get',
-    'tasknode.list', 'tasknode.reminder.configure', 'team.task.redispatch',
-    'provider.settings.credentials', 'team.member.tools', 'team.member.kb_proposal',
-    'provider.models.discover',
-    'tool.executors.discover', 'plugin.status', 'plugin.restart',
-    'team.completion.list', 'ingress.info', 'ingress.settings.get',
-    'ingress.settings.save', 'ingress.settings.reset', 'workspace.settings.get',
-    'workspace.settings.save', 'workspace.settings.reset', 'kb.observe',
-    'kb.categories', 'kb.tags', 'kb.items', 'kb.evidence', 'kb.relations',
-    'kb.revisions', 'kb.search', 'kb.proposals', 'kb.review', 'kb.merge',
-    'kb.merge.apply', 'grant.manage', 'kb.relation.incidents', 'kb.audit.list',
-    'kb.scope.archive', 'kb.export', 'kb.audit.get', 'harness.settings.get',
-    'harness.settings.save', 'harness.settings.reset',
-    'approval.inspect', 'approval.window',
-    'automation.delete', 'automation.list', 'automation.runs',
-    'automation.save', 'automation.set_enabled',
-    'grant.cross_workspace', 'grant.model_global_kb', 'grant.model_global_kb.write',
-    'grant.session_artifacts', 'grant.session_history', 'grant.session_history.session_lifetime',
-    'grant.workspace_roots',
-    'job.cancel', 'job.list', 'job.output', 'job.status', 'job.wait',
-    'kb.audit.actor_filter',
-    'kb.merge.candidate.active', 'kb.merge.candidate.apply', 'kb.merge.candidate.content',
-    'kb.merge.candidate.edits', 'kb.merge.candidate.list', 'kb.merge.candidate.organize',
-    'kb.merge.candidate.organize.cancel', 'kb.merge.candidate.organize.get',
-    'kb.merge.candidate.organize.list', 'kb.merge.candidate.plan', 'kb.merge.candidate.preview',
-    'kb.merge.candidate.review', 'kb.merge.candidate.review.content',
-    'kb.merge.collection.query', 'kb.merge.source.items', 'kb.merge.sources',
-    'kb.model_global.implicit_read', 'kb.relation.graph', 'kb.relation.query',
-    'kb.revision.content', 'kb.revision.get', 'kb.revision.query',
-    'question.answer', 'question.cancel', 'question.list',
-    'session.document_grant', 'session.event.get',
-    'session.goal.create', 'session.goal.get', 'session.goal.update',
-    'session.input.images', 'session.list.page', 'session.permission.set',
-    'session.progress.get', 'session.progress.history', 'session.progress.save',
-    'session.search', 'session.search.page', 'session.settings.live',
-    'session.skills', 'session.skills.read', 'session.state.window',
-    'session.thinking.set', 'session.title.set',
-    'session.transcript.artifacts', 'session.transcript.preview', 'session.transcript.window',
-    'team.completion.wake', 'team.manual_completion.wake', 'team.member.observe',
-    'team.member.task_invoke', 'team.message.wake', 'team.mode.set',
-    'tool.verification.acknowledge',
-    'workspace.archive', 'workspace.get', 'workspace.list', 'workspace.restore',
-)
-
-SSH_OPTIONAL_CAPABILITIES = (
-    ('ssh.exec', 'PA_SMOKE_EXPECT_SSH_EXEC'),
-    ('ssh.write', 'PA_SMOKE_EXPECT_SSH_WRITE'),
-)
-
-
-def full_wiring_ssh_optional_capabilities(env=None):
-    source_env = os.environ if env is None else env
-    return {
-        cap for cap, env_name in SSH_OPTIONAL_CAPABILITIES
-        if source_env.get(env_name) == '1'
-    }
 
 # Focused, opt-in H-02 acceptance: no effect on the default full smoke.
 SKILLS_ENV = 'PA_SMOKE_SKILLS'
@@ -175,160 +99,6 @@ def questions_fixture_enabled():
     return os.environ.get(QUESTIONS_ENV) == '1'
 
 
-def near_limit_discovery_models():
-    """858 valid rows whose bounded input produces an oversized untrimmed report."""
-    return [
-        {'id': '"' * 128 + 'a' * 124 + f'{index:04d}',
-         'display_name': '"' * 256 + 'b' * 252 + f'{index:04d}'}
-        for index in range(858)
-    ]
-
-
-class DiscoveryFixture(ThreadingHTTPServer):
-    """Ephemeral loopback management endpoint for provider.models.discover.
-
-    It records separate management GET and inference POST counts, so the smoke
-    can prove discovery never falls back to provider.test or inference. All
-    requests are 127.0.0.1 only; no external provider or DNS is used.
-    """
-
-    daemon_threads = True
-    block_on_close = False
-
-    def __init__(self):
-        super().__init__(("127.0.0.1", 0), DiscoveryHandler)
-        self.lock = threading.Lock()
-        self.requests = []
-        self.media_calls = 0
-        self.near_limit_body_bytes = 0
-
-
-class DiscoveryHandler(BaseHTTPRequestHandler):
-    def log_message(self, *_args):
-        pass
-
-    def do_POST(self):
-        with self.server.lock:
-            self.server.media_calls += 1
-        self.send_response(405)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-    def do_GET(self):
-        self.connection.settimeout(5)
-        with self.server.lock:
-            self.server.requests.append(
-                (self.path, self.headers.get("Authorization", "")))
-        if self.path.endswith("/slow/models"):
-            time.sleep(1.5)
-        slow_page = None
-        if self.path.startswith("/slow-pages/models"):
-            match = re.search(r'[?&]after_id=([0-9]+)(?:&|$)', self.path)
-            slow_page = int(match.group(1)) + 1 if match else 1
-            # Seven responsive pages exceed the old 30 s Bridge timeout while
-            # remaining below Core's 30 s idle and 120 s total discovery bounds.
-            time.sleep(5)
-        if self.path.endswith("/error/models"):
-            self.send_response(500)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        if slow_page is not None:
-            payload = {'data': [{'id': f'slow-page-model-{slow_page}'}],
-                       'has_more': slow_page < 7}
-            if slow_page < 7:
-                payload['last_id'] = str(slow_page)
-        elif self.path.endswith("/near-limit/models"):
-            payload = {'object': 'list', 'data': near_limit_discovery_models()}
-        elif self.path.endswith("/empty/models"):
-            payload = {"object": "list", "data": []}
-        else:
-            payload = {"object": "list", "data": [
-                {"id": "long-model-" + "x" * 90,
-                 "display_name": "<img src=x onerror=window.__smokeDiscoveryXss=1>"},
-                {"id": "second-model",
-                 "display_name": "<script>alert(1)</script>"},
-            ]}
-        body = json.dumps(payload, separators=(',', ':')).encode()
-        if self.path.endswith("/near-limit/models"):
-            with self.server.lock:
-                self.server.near_limit_body_bytes = len(body)
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            self.wfile.write(body)
-
-
-SSH_HUMAN_CAPABILITIES = ('grant.remote_ssh', 'ssh.connections.list')
-
-# The full-wiring gate tracks the live Core schema instead of a historical
-# baseline. Keep this single value in lockstep with src/storage.rs
-# DATABASE_SCHEMA_VERSION: the gate rejects an old Core and an unreviewed
-# future schema alike, and reports both actual and expected.
-FULL_WIRING_STORAGE_SCHEMA = 36
-
-
-def full_wiring_storage_contract(info):
-    """Require the live Core storage schema and its exact R08 SSH grant contract."""
-    if not isinstance(info, dict):
-        raise ValueError('full wiring requires a system.info object; actual ' + repr(info))
-    schema = info.get('schema_version')
-    if type(schema) is not int:
-        raise ValueError('full wiring requires an integer storage schema; actual '
-                         + repr(schema) + ', expected integer ' + str(FULL_WIRING_STORAGE_SCHEMA))
-    caps = info.get('capabilities')
-    if not isinstance(caps, list) or any(not isinstance(cap, str) for cap in caps):
-        raise ValueError('full wiring requires a capability string list')
-    if schema != FULL_WIRING_STORAGE_SCHEMA:
-        raise ValueError('unsupported full wiring storage schema; actual ' + str(schema)
-                         + ', expected ' + str(FULL_WIRING_STORAGE_SCHEMA) + ' (current Core schema)')
-    if any(caps.count(cap) != 1 for cap in SSH_HUMAN_CAPABILITIES):
-        raise ValueError('schema ' + str(schema)
-                         + ' requires both exact SSH human capabilities once; actual ' + repr(caps))
-    return schema, SSH_HUMAN_CAPABILITIES
-
-
-def full_wiring_capability_contract(info: dict[str, Any], env: dict[str, str] | None = None) -> None:
-    """Check the observed operator response, including opt-in capability groups."""
-    from browser_smoke_input_document_previews import PREVIEW, preview_capability
-
-    _, ssh_human_caps = full_wiring_storage_contract(info)
-    caps = set(info['capabilities'])
-    base.require(len(caps) == len(info['capabilities']), 'duplicate full wiring capabilities')
-    settings = os.environ if env is None else env
-    ssh_optional = full_wiring_ssh_optional_capabilities(settings)
-    unexpected_ssh = (caps & {cap for cap, _ in SSH_OPTIONAL_CAPABILITIES}) - ssh_optional
-    base.require(not unexpected_ssh, f'unexpected optional SSH capabilities: {sorted(unexpected_ssh)}')
-    required = {*FULL_WIRING_REQUIRED_CAPABILITIES, *ssh_human_caps, *ssh_optional}
-
-    office = 'session.artifact.office_preview'
-    office_expected = settings.get('PA_SMOKE_EXPECT_OFFICE_PREVIEW') == '1' or office in caps
-    if office_expected:
-        required.add(office)
-    pdf = {'session.artifact.preview', 'session.artifact.preview.cancel'}
-    pdf_expected = office_expected or settings.get('PA_SMOKE_EXPECT_PDF_PREVIEW') == '1' or bool(pdf & caps)
-    if pdf_expected:
-        required.update(pdf)
-
-    upload_actions = ('begin', 'chunk', 'finish', 'status', 'cancel', 'list')
-    images = {'session.input.image_uploads', *('session.image_upload.' + method for method in upload_actions)}
-    if settings.get('PA_SMOKE_EXPECT_IMAGE_UPLOADS') == '1' or images & caps:
-        required.update(images)
-    documents = {'session.input.document_uploads', *('session.document_upload.' + method for method in upload_actions)}
-    if settings.get('PA_SMOKE_EXPECT_DOCUMENT_UPLOADS') == '1' or documents & caps:
-        required.update(documents)
-        required.add('session.input.documents.page')
-
-    input_preview_expected = settings.get('PA_SMOKE_EXPECT_INPUT_DOCUMENT_PREVIEWS') == '1' or PREVIEW in caps
-    base.require(not input_preview_expected or pdf_expected, 'input document previews require the PDF renderer')
-    missing = required - caps
-    base.require(not missing, f'missing full wiring capabilities: {sorted(missing)}')
-    base.require(preview_capability(info, input_preview_expected, office_expected),
-                 'input document preview capability payload differs')
-
-
 def ssh_grants_fixture_enabled():
     return os.environ.get('PA_SMOKE_SSH_GRANTS') == '1'
 
@@ -357,6 +127,9 @@ def install_ssh_grants_fixture(temp, config):
 
 def exercise_ssh_grants(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report):
     """Real Core grant RPC and production UI; never submit a model or SSH call."""
+    from browser_smoke_capabilities import (FULL_WIRING_STORAGE_SCHEMA, SSH_HUMAN_CAPABILITIES,
+                                            full_wiring_storage_contract)
+
     report['stage'] = 'SSH account read grants'
     with fixture.lock:
         before = (fixture.count, fixture.probes)
@@ -579,7 +352,7 @@ def exercise_ui(ui, endpoint, token, workspace, downloads, core, temp, fixture, 
     return exercise_default_journey(
         ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report,
         deep_enabled=os.environ.get('PA_SMOKE_DEEP') == '1', core_only=os.environ.get(CORE_JOURNEY_MODE) == '1',
-        observe=observe, discovery_fixture=DiscoveryFixture, capability_contract=full_wiring_capability_contract,
+        observe=observe,
     )
 
 

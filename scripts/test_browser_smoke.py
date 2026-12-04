@@ -474,7 +474,7 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         start = self.default_source.index("    message_wake_capable = 'team.message.wake' in caps_now")
         end = self.default_source.index("    if 'team.member.task_invoke' in caps_now:", start)
         dispatch = self.default_source[start:end]
-        self.assertLess(dispatch.index("\n    capability_contract(ui.js("), dispatch.index("if message_wake_capable:"))
+        self.assertLess(dispatch.index("\n    full_wiring_capability_contract(ui.js("), dispatch.index("if message_wake_capable:"))
         self.assertIn("if message_wake_capable:\n"
                       "        wake_api, wake_team, raw_rpc, expected_requests = exercise_message_wake(", dispatch)
         self.assertIn("lambda: api if fixture_endpoint == endpoint else Api(fixture_endpoint, token)", dispatch)

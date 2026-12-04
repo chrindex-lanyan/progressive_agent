@@ -1,9 +1,13 @@
 """Firefox model discovery: saved and draft targets, explicit candidates, and cancellation."""
 
+import contextlib
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 import secrets
+import threading
 import time
 
 import browser_smoke as base
@@ -470,3 +474,89 @@ def exercise_model_discovery(ui, workspace, output, fixture, discovery_server):
         'real_provider_calls': 0,
     }
     return saved_management_gets
+
+
+def near_limit_discovery_models():
+    """858 valid rows whose bounded input produces an oversized untrimmed report."""
+    return [
+        {'id': '"' * 128 + 'a' * 124 + f'{index:04d}',
+         'display_name': '"' * 256 + 'b' * 252 + f'{index:04d}'}
+        for index in range(858)
+    ]
+
+
+class DiscoveryFixture(ThreadingHTTPServer):
+    """Ephemeral loopback management endpoint for provider.models.discover.
+
+    It records separate management GET and inference POST counts, so the smoke
+    can prove discovery never falls back to provider.test or inference. All
+    requests are 127.0.0.1 only; no external provider or DNS is used.
+    """
+
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), DiscoveryHandler)
+        self.lock = threading.Lock()
+        self.requests = []
+        self.media_calls = 0
+        self.near_limit_body_bytes = 0
+
+
+class DiscoveryHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        with self.server.lock:
+            self.server.media_calls += 1
+        self.send_response(405)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        self.connection.settimeout(5)
+        with self.server.lock:
+            self.server.requests.append(
+                (self.path, self.headers.get("Authorization", "")))
+        if self.path.endswith("/slow/models"):
+            time.sleep(1.5)
+        slow_page = None
+        if self.path.startswith("/slow-pages/models"):
+            match = re.search(r'[?&]after_id=([0-9]+)(?:&|$)', self.path)
+            slow_page = int(match.group(1)) + 1 if match else 1
+            # Seven responsive pages exceed the old 30 s Bridge timeout while
+            # remaining below Core's 30 s idle and 120 s total discovery bounds.
+            time.sleep(5)
+        if self.path.endswith("/error/models"):
+            self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if slow_page is not None:
+            payload = {'data': [{'id': f'slow-page-model-{slow_page}'}],
+                       'has_more': slow_page < 7}
+            if slow_page < 7:
+                payload['last_id'] = str(slow_page)
+        elif self.path.endswith("/near-limit/models"):
+            payload = {'object': 'list', 'data': near_limit_discovery_models()}
+        elif self.path.endswith("/empty/models"):
+            payload = {"object": "list", "data": []}
+        else:
+            payload = {"object": "list", "data": [
+                {"id": "long-model-" + "x" * 90,
+                 "display_name": "<img src=x onerror=window.__smokeDiscoveryXss=1>"},
+                {"id": "second-model",
+                 "display_name": "<script>alert(1)</script>"},
+            ]}
+        body = json.dumps(payload, separators=(',', ':')).encode()
+        if self.path.endswith("/near-limit/models"):
+            with self.server.lock:
+                self.server.near_limit_body_bytes = len(body)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(body)

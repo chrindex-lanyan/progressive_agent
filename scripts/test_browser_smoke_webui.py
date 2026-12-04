@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import browser_smoke_artifacts as artifacts  # noqa: E402
+import browser_smoke_capabilities as capability_checks  # noqa: E402
 import browser_smoke_catalog_settings as catalog_settings  # noqa: E402
 import browser_smoke_conversation_layout as conversation_layout  # noqa: E402
 import browser_smoke_deep_settings as deep_settings  # noqa: E402
@@ -61,7 +62,8 @@ import browser_smoke_webui as webui
 def assert_isolated():
     for module in ('browser_smoke_default_journey', 'browser_smoke_default_entry',
                    'browser_smoke_approval_recovery', 'browser_smoke_team_auto_dispatch',
-                   'browser_smoke_kb_archive', 'browser_smoke_workbench'):
+                   'browser_smoke_kb_archive', 'browser_smoke_workbench',
+                   'browser_smoke_capabilities', 'browser_smoke_model_discovery'):
         assert module not in sys.modules, module
 
 assert_isolated()
@@ -109,9 +111,7 @@ assert workbench.Api is Api and workbench.Browser is Browser and workbench.obser
         with (patch.dict(os.environ, {'PA_SMOKE_DEEP': '1'}, clear=True),
               patch.object(default_journey, 'exercise_default_journey') as workflow):
             self.assertIs(webui.exercise_ui(*args), workflow.return_value)
-        workflow.assert_called_once_with(*args, deep_enabled=True, core_only=False, observe=webui.observe,
-                                         discovery_fixture=webui.DiscoveryFixture,
-                                         capability_contract=webui.full_wiring_capability_contract)
+        workflow.assert_called_once_with(*args, deep_enabled=True, core_only=False, observe=webui.observe)
 
     def test_incompatible_scenarios_fail_before_launch(self):
         for mode in (webui.CORE_JOURNEY_MODE, webui.KB_JOURNEY_MODE):
@@ -396,10 +396,10 @@ class BrowserTaskLayoutTests(unittest.TestCase):
 class BrowserFullWiringTests(unittest.TestCase):
     def setUp(self) -> None:
         self.info = {
-            'schema_version': webui.FULL_WIRING_STORAGE_SCHEMA,
-            'capabilities': [*webui.FULL_WIRING_REQUIRED_CAPABILITIES, *webui.SSH_HUMAN_CAPABILITIES],
+            'schema_version': capability_checks.FULL_WIRING_STORAGE_SCHEMA,
+            'capabilities': [*capability_checks.FULL_WIRING_REQUIRED_CAPABILITIES, *capability_checks.SSH_HUMAN_CAPABILITIES],
         }
-        self.check = webui.full_wiring_capability_contract
+        self.check = capability_checks.full_wiring_capability_contract
 
     def test_additive_capability_passes_but_missing_and_duplicate_do_not(self) -> None:
         caps = self.info['capabilities']
@@ -462,11 +462,11 @@ class BrowserFullWiringTests(unittest.TestCase):
 
 class BrowserSshGrantsTests(unittest.TestCase):
     def test_full_wiring_requires_current_supported_schema_and_r08_contract(self):
-        pair = list(webui.SSH_HUMAN_CAPABILITIES)
-        current = webui.FULL_WIRING_STORAGE_SCHEMA
+        pair = list(capability_checks.SSH_HUMAN_CAPABILITIES)
+        current = capability_checks.FULL_WIRING_STORAGE_SCHEMA
         self.assertEqual(pair, ['grant.remote_ssh', 'ssh.connections.list'])
         self.assertEqual(
-            webui.full_wiring_storage_contract(
+            capability_checks.full_wiring_storage_contract(
                 {'schema_version': current, 'capabilities': ['session.create', *pair]}),
             (current, tuple(pair)))
         for invalid in [
@@ -478,9 +478,9 @@ class BrowserSshGrantsTests(unittest.TestCase):
             for caps in ([], pair[:1], pair[1:], [*pair, pair[0]], [*pair, pair[1]], ['ssh.sources'], None, [1, *pair])
         ]:
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                webui.full_wiring_storage_contract(invalid)
+                capability_checks.full_wiring_storage_contract(invalid)
         with self.assertRaisesRegex(ValueError, f'actual {current + 1}, expected {current}'):
-            webui.full_wiring_storage_contract(
+            capability_checks.full_wiring_storage_contract(
                 {'schema_version': current + 1, 'capabilities': pair})
 
     def test_ssh_fixture_is_public_metadata_and_no_run_sentinel(self):
@@ -507,8 +507,8 @@ class BrowserSshGrantsTests(unittest.TestCase):
         ui = SimpleNamespace(
             driver=SimpleNamespace(set_window_rect=lambda **kw: None, navigate=lambda _: None),
             type=lambda *a: None, click=clicks.append, panel=panels.append,
-            js=lambda *a: {'schema_version': webui.FULL_WIRING_STORAGE_SCHEMA,
-                          'capabilities': list(webui.SSH_HUMAN_CAPABILITIES)},
+            js=lambda *a: {'schema_version': capability_checks.FULL_WIRING_STORAGE_SCHEMA,
+                          'capabilities': list(capability_checks.SSH_HUMAN_CAPABILITIES)},
             check=lambda *a: checks.append(a),
             snapshot=lambda *a, **kw: snapshots.append((a, kw)))
         fixture = SimpleNamespace(lock=threading.Lock(), count=0, probes=0)
@@ -818,7 +818,8 @@ class BrowserInputDocumentPreviewFixtureTests(unittest.TestCase):
         dispatch = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
         self.assertIn("input document previews require their own fixture scenario", runner)
         self.assertIn("elif os.environ.get('PA_SMOKE_INPUT_DOCUMENT_PREVIEWS') == '1':", dispatch)
-        self.assertIn("PA_SMOKE_EXPECT_INPUT_DOCUMENT_PREVIEWS", dispatch)
+        contract = (ROOT / "scripts" / "browser_smoke_capabilities.py").read_text(encoding="utf-8")
+        self.assertIn("settings.get('PA_SMOKE_EXPECT_INPUT_DOCUMENT_PREVIEWS')", contract)
 
 
 class BrowserQuestionsFixtureTests(unittest.TestCase):

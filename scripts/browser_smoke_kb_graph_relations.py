@@ -137,6 +137,28 @@ def exercise_kb_workspace_graph(
         })()""")
 
 
+def _open_existing_relation_draft(ui: Any, relation_id: str, endpoint_id: str) -> str:
+    cursor, _ = ui.click_with_rpc_cursor('#settings-kb-candidate-relations-enable')
+    # The list revision can already look valid. Wait for this toggle's item.get
+    # and the ready status written in the same render that replaces the draft row.
+    uid = base.wait_for('existing relation row rendered from fresh endpoint detail', lambda: ui.js("""
+        const [cursor, relationId, endpointId]=arguments;
+        const reply=window.smokeObservations.rpc.slice(cursor).findLast(call=>call.method==='kb.item.get'
+          && call.params?.scope==='workspace' && call.params.id===endpointId);
+        const revision=reply?.result?.item?.revision;
+        if(reply?.http!==200 || reply.error || reply.result?.scope!=='workspace'
+          || reply.result.item?.id!==endpointId || !Number.isSafeInteger(revision))return null;
+        if(!document.querySelector('#settings-kb-candidate-relations-status')?.textContent.startsWith('已启用：'))return null;
+        const rows=[...document.querySelectorAll('#settings-kb-candidate-relations-rows > li[data-relation-uid]')]
+          .filter(row=>row.querySelector('strong')?.textContent.endsWith(' · id '+relationId));
+        if(rows.length!==1)return null;
+        const row=rows[0];
+        return row.querySelector('[data-relation-field="to_item_id"]')?.value===endpointId
+          && row.querySelector('.settings-kb-relation-base')?.value===String(revision) ? row.dataset.relationUid : null;
+    """, cursor, relation_id, endpoint_id))
+    return f'#settings-kb-candidate-relations-rows > li[data-relation-uid={json.dumps(uid)}]'
+
+
 def exercise_kb_candidate_relations(
     ui: Any, output: Path, item_id: str, graph_create_item: Callable[[str], str],
     graph_select_item: Callable[[str], None],
@@ -188,12 +210,9 @@ def exercise_kb_candidate_relations(
             })()""")
     relation_id = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.approve'&&x.result&&x.result.proposal.reason==='Smoke relation candidate').result.item.relations.find(r=>r.from_item_id===" + json.dumps(item_id) + ").id;")
     relation_created_at = ui.js("return [...window.smokeObservations.rpc].reverse().find(x=>x.method==='kb.proposal.approve'&&x.result&&x.result.proposal.reason==='Smoke relation candidate').result.item.relations.find(r=>r.from_item_id===" + json.dumps(item_id) + ").created_at;")
-    ui.click('#settings-kb-candidate-relations-enable')
-    base.wait_for('relation existing row loaded for modify', lambda: ui.js(
-        "return document.querySelector('#settings-kb-candidate-relations-rows').textContent.includes(" + json.dumps(relation_id) + ");"))
-    ui.js("const row=document.querySelector('#settings-kb-candidate-relations-rows li');const e=row.querySelector('[data-relation-field=\"process_note\"]');e.value='Smoke relation process modified';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;")
-    base.wait_for('relation modify endpoint revision loaded', lambda: ui.js(
-        "const e=document.querySelector('#settings-kb-candidate-relations-rows li .settings-kb-relation-base');return !!e&&/^\\d+$/.test(e.value);"))
+    row = _open_existing_relation_draft(ui, relation_id, relation_endpoint_id)
+    ui.js("""const e=document.querySelector(arguments[0]).querySelector('[data-relation-field="process_note"]');
+          e.value='Smoke relation process modified';e.dispatchEvent(new Event('input',{bubbles:true}));return e.value;""", row)
     ui.navigate_panel('#settings-kb-candidate-relations')
     ui.js("document.querySelector('#settings-kb-items-details').open=true;document.querySelector('#settings-kb-candidate-relations').scrollIntoView({block:'start'});return true;")
     time.sleep(0.2)
@@ -254,10 +273,8 @@ def exercise_kb_candidate_relations(
               return approve.result.item.relations.some(r=>r.id===""" + json.dumps(relation_id) + """&&r.direction==='reverse')
                 && approve.result.item.relations.some(r=>r.from_item_id===""" + json.dumps(relation_endpoint_id) + """&&r.to_item_id===""" + json.dumps(item_id) + """);
             })()""")
-    ui.click('#settings-kb-candidate-relations-enable')
-    base.wait_for('relation row loaded for clear', lambda: ui.js(
-        "return document.querySelector('#settings-kb-candidate-relations-rows').textContent.includes(" + json.dumps(relation_id) + ");"))
-    ui.click('#settings-kb-candidate-relations-rows li button')
+    row = _open_existing_relation_draft(ui, relation_id, relation_endpoint_id)
+    ui.click_with_rpc_cursor(row + ' > button')
     ui.type('#settings-kb-proposal-reason', 'Smoke relation clear')
     ui.click('#settings-kb-proposal-create')
     base.wait_for('relation clear candidate created', lambda: ui.js(

@@ -942,19 +942,23 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 **关系图、边列表与候选编辑器的窄屏取景**：旧默认报告第 70、71、73 张 PNG 均为 500×814。图谱两项检查只核对当时视口是否横溢，编辑器检查虽标注 `438px`，也没有断言实际宽度。旧编辑器图能看到关系类型和方向，但本次修改的 `process_note` 在可见区域下方。三张图不能作为 438px 的证据。与[修订历史和审计](#browser-smoke-kb-history-audit-width)一样，验收以 CSS 视口和截图原件为准，而非浏览器外窗宽度。
 
-[图谱取景](../scripts/browser_smoke_kb_graph_relations.py#L92-L124)分别对准有节点和箭头的 SVG、显示存储端点和逻辑方向的反向关系卡；[编辑器取景](../scripts/browser_smoke_kb_graph_relations.py#L201-L216)对准已修改的字段，并检查该行八个具名字段均未横向越界，不要求八个字段在一屏内同时可见。
+[图谱取景](../scripts/browser_smoke_kb_graph_relations.py#L92-L124)分别对准有节点和箭头的 SVG、显示存储端点和逻辑方向的反向关系卡；[编辑器取景](../scripts/browser_smoke_kb_graph_relations.py#L220-L235)对准已修改的字段，并检查该行八个具名字段均未横向越界，不要求八个字段在一屏内同时可见。
 
 复用上轮报告，只跑一次改后隔离 Firefox。三张原图均为 **438×611**：图中能辨认根、子、孙三个节点和箭头；反向边卡同时显示存储方向 `Graph grand → Graph child` 和相反的逻辑方向；编辑器可读到修改值 `Smoke relation process modified`。520 项检查同序通过，99 张图同名同序，其他 96 张尺寸不变（未比像素）。54 项相关脚本单测通过，无页面或清理错误。仅改烟测，未运行旧 Core、Office 或深测。
 
 <a id="browser-smoke-kb-graph-relations-journey"></a>
 
-**默认工作区关系图与候选出边审批**：[主入口](../scripts/browser_smoke_webui.py#L3956-L3969)在修订审计之后、合并预览之前依次调用两个助手，净减 255 行。[图谱浏览](../scripts/browser_smoke_kb_graph_relations.py#L13-L137)先查一层，变更类型过滤时清掉旧图但不自动请求，再显式查两层；核对拓扑边界、存储方向与 SVG 箭头，点击孙节点会打开同一工作区的条目并清图。
+**默认工作区关系图与候选出边审批**：[主入口](../scripts/browser_smoke_webui.py#L1404-L1413)在修订审计之后、合并预览之前依次调用两个助手，净减 255 行。[图谱浏览](../scripts/browser_smoke_kb_graph_relations.py#L13-L137)先查一层，变更类型过滤时清掉旧图但不自动请求，再显式查两层；核对拓扑边界、存储方向与 SVG 箭头，点击孙节点会打开同一工作区的条目并清图。
 
-只有 `kb.observe.summary` 声明候选字段 `relations` 才调用[出边审批](../scripts/browser_smoke_kb_graph_relations.py#L140-L284)。能力判断留在调用处，以免在未启用提案时提前读取尚未赋值的条目 ID。新建边由 Core 分配 ID，同 ID 修改保留创建时间；省略出边集合时保留原边，显式空集合则只移除出边、保留入边。审批后恢复条目标题，再进入合并。未声明该字段时仍检查编辑器隐藏、基础列表可用且提案不含 `relations`；对应的[前端兼容用例](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L3301-L3312)不依赖旧 Core 二进制。
+只有 `kb.observe.summary` 声明候选字段 `relations` 才调用[出边审批](../scripts/browser_smoke_kb_graph_relations.py#L162-L301)。能力判断留在调用处，以免在未启用提案时提前读取尚未赋值的条目 ID。新建边由 Core 分配 ID，同 ID 修改保留创建时间；省略出边集合时保留原边，显式空集合则只移除出边、保留入边。审批后恢复条目标题，再进入合并。未声明该字段时仍检查编辑器隐藏、基础列表可用且提案不含 `relations`；对应的[前端兼容用例](../plugins/webui/tests/frontend/workspace-team-kb.test.mjs#L3301-L3312)不依赖旧 Core 二进制。
 
 初版能通过默认 Firefox，但在未绑定条目 ID 的调用样例中，尚未检查能力就抛出 `UnboundLocalError`。调整后，无提案能力、或有提案但不支持关系字段，两种样例都进入原回退；两项均支持时才调用审批助手。这里验证的是调用顺序，不是旧 Core 整程。
 
 最终版与上轮隔离报告对照：本段为第 386–403 项检查、第 68–73 张截图；三张桌面图均为 1440×914，三张窄图仍为 438×611。全程 520 项检查同序通过；99 张 PNG 的名称、顺序与尺寸一致（未比像素），无页面或清理错误。54 项相关单测通过。未改产品，未运行旧 Core、Office 或深测。
+
+**候选关系重绘同步**：[修改和清空](../scripts/browser_smoke_kb_graph_relations.py#L140-L159)在原生启用编辑器后，等待同一工作区端点的新 `kb.item.get` 成功、状态已刷新且对应关系行显示该版本。清空使用该草稿行的唯一标识和原生点击回执，不操作第一张碰巧出现的卡，也不重试点击。列表回填的数字版本与已解码但还未应用的回执都不能通过[回归门](../scripts/test_browser_smoke_kb_graph_relations.py)。
+
+- 同一对二进制、仅回环的聚焦 Firefox 对照中，延迟交付原端点响应：旧代码执行清空时捕获的按钮被真实重绘替换，出现 `StaleElementException`，未产生清空提案。修改后分别延迟修改和清空的响应，旧行均仍显示版本 1，直到真正重绘为 3、4 才继续；只有一次可信移除点击。原四种审批、九项检查和两张取景（1440×914、438×611）保持，最终保留一条入边、无出边，未直写关系（原入边夹具除外）。无模型请求、探测、页面或清理错误。复用既有完整默认报告，未重跑完整默认、旧 Core 或深测。
 
 <a id="browser-smoke-kb-merge-jobs-journey"></a>
 

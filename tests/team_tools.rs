@@ -4582,12 +4582,16 @@ async fn running_member_can_reply_by_tool_to_a_stopped_leader() {
         )
         .unwrap();
     drop(setup);
+    let team = f
+        .call("team.get", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let leader_id = team["leader"]["id"].as_str().unwrap();
+    let finding = "Member finding: the note is correct.";
     let gate = f.mock.push_gated(calls_message(vec![call(
         "member-reply",
         "team_message_send",
-        json!({
-            "content":"Member finding: the note is correct.",
-        }),
+        json!({"content":finding}),
     )]));
     f.call(
         "team.message.send",
@@ -4614,7 +4618,7 @@ async fn running_member_can_reply_by_tool_to_a_stopped_leader() {
     assert_eq!(stopped["controls"]["user_stopped"], true);
     gate.add_permits(1);
 
-    let mut observed = false;
+    let mut leader_tools = None;
     for _ in 0..200 {
         let messages = f
             .call("team.message.list", json!({"session_id":session}))
@@ -4624,38 +4628,65 @@ async fn running_member_can_reply_by_tool_to_a_stopped_leader() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|m| m["content"] == "Member finding: the note is correct.");
+            .find(|m| m["content"] == finding);
         if let Some(reply) = reply.filter(|m| m["consumed_by"].is_string()) {
             assert_eq!(reply["sender_member_id"], json!(member));
-            assert!(reply["recipient_member_id"].is_string());
+            assert_eq!(reply["recipient_member_id"], leader_id);
+            let reply_id = reply["id"].as_str().unwrap();
             let call: (String, String) = f
                 .db()
                 .query_row(
                     "SELECT status,effect FROM team_member_tool_calls WHERE id=?1",
-                    [reply["id"].as_str().unwrap()],
+                    [reply_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .unwrap();
-            if call == ("result".into(), "confirmed".into()) {
+            let header = format!(
+                "[Harness-added metadata: source=team_message; message_id={reply_id}; team_id={}; sender_member_id={member}; recipient_member_id={leader_id};",
+                reply["team_id"].as_str().unwrap()
+            );
+            // Consumption is committed before sending; the member's follow-up
+            // may reach the mock before the leader's request does.
+            if call == ("result".into(), "confirmed".into())
+                && let Some(request) = (1..f.mock.count()).map(|i| f.mock.request(i)).find(|req| {
+                    req["messages"].as_array().unwrap().iter().any(|message| {
+                        message["role"] == "user"
+                            && message["content"].as_str().is_some_and(|text| {
+                                text.starts_with(&header) && text.ends_with(finding)
+                            })
+                    })
+                })
+            {
                 let prepared_effect: String = f
                     .db()
                     .query_row(
                         "SELECT effect FROM test_member_message_prepare WHERE call_id=?1",
-                        [reply["id"].as_str().unwrap()],
+                        [reply_id],
                         |row| row.get(0),
                     )
                     .unwrap();
                 assert_eq!(prepared_effect, "unknown");
-                observed = true;
+                leader_tools = Some(tool_names(&request["tools"]));
                 break;
             }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(
-        observed,
-        "member tool must commit and the stopped leader must consume its reply"
-    );
+    let leader_tools = leader_tools.expect("the committed reply must reach the leader request");
+    assert!(leader_tools.iter().any(|name| name == "file_read"));
+    assert!(leader_tools.iter().any(|name| name == "task_plan_get"));
+    for name in [
+        "file_write",
+        "file_edit",
+        "command_execute",
+        "task_plan_set",
+        "kb_proposal_create",
+    ] {
+        assert!(
+            !leader_tools.iter().any(|tool| tool == name),
+            "reply exposed {name}"
+        );
+    }
     let state = f
         .call("session.state", json!({"session_id":session}))
         .await

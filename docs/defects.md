@@ -128,7 +128,7 @@
 
 <a id="def-rt-18-member-message-effect"></a>
 
-- **`DEF-RT-18`（P3，成员发信审计）**：[成员发信](../src/runtime/team_tools.rs#L1034-L1038)在准备阶段记录 `effect=unknown`，不把待确认的写入标为 `none`。[回环回归](../tests/team_tools.rs#L4552-L4664)读取同一调用的持久准备态和 `result/confirmed`，并确认主会话实际消费消息。发送权限、确定失败的 `none` 和停止唤醒边界不变，见[发信契约](implementation/m1-contract.md#team-p2p)。
+- **`DEF-RT-18`（P3，成员发信审计）**：[成员发信](../src/runtime/team_tools.rs#L1034-L1038)在准备阶段记录 `effect=unknown`，不把待确认的写入标为 `none`。[回环回归](../tests/team_tools.rs#L4552-L4695)读取同一调用的持久准备态和 `result/confirmed`，并按同一 ID 确认消息进入只读主请求。发送权限、确定失败的 `none` 和停止唤醒边界不变，见[发信契约](implementation/m1-contract.md#team-p2p)。
 
 ### Wave 2：KB 与历史授权
 

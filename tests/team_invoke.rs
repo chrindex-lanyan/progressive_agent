@@ -3853,6 +3853,23 @@ async fn pr3_team_cutover_reconciles_original_ids_and_resumes_only_unstarted_aut
         )
         .await
         .unwrap();
+    let waiting = fixture
+        .call(
+            "team.task.save",
+            json!({
+                "session_id":session,"subject":"wait on unfinished dependency","assignment_mode":"auto",
+                "priority":100,"blocked_by":[in_flight["id"]],
+            }),
+        )
+        .await
+        .unwrap();
+    for queued in [&approved, &waiting] {
+        assert_eq!(queued["status"], "pending");
+        assert_eq!(queued["assignment_mode"], "auto");
+        assert_eq!(queued["owner_member_id"], Value::Null);
+    }
+    assert_eq!(waiting["blocked_by"], json!([in_flight["id"]]));
+    assert_eq!(waiting["priority"], 100);
     let view = fixture
         .call("team.get", json!({"session_id":session}))
         .await
@@ -3868,7 +3885,11 @@ async fn pr3_team_cutover_reconciles_original_ids_and_resumes_only_unstarted_aut
     assert_eq!(dispatch["member_id"], json!(worker));
     assert_eq!(dispatch["status"], "running");
     let id = |value: &Value| serde_json::from_value::<Uuid>(value.clone()).unwrap();
-    let (in_flight_id, approved_id) = (id(&in_flight["id"]), id(&approved["id"]));
+    let (in_flight_id, approved_id, waiting_id) = (
+        id(&in_flight["id"]),
+        id(&approved["id"]),
+        id(&waiting["id"]),
+    );
     let (run_id, dispatch_id) = (id(&dispatch["run_id"]), id(&dispatch["id"]));
     assert_eq!(fixture.task(session, approved_id).await, approved);
 
@@ -3887,9 +3908,10 @@ async fn pr3_team_cutover_reconciles_original_ids_and_resumes_only_unstarted_aut
         .into_iter()
         .map(|task| (task.id, task))
         .collect();
-    assert_eq!(tasks.len(), 4);
+    assert_eq!(tasks.len(), 5);
     assert_eq!(json!(tasks[&id(&assigned["id"])]), assigned);
     assert_eq!(json!(tasks[&approved_id]), approved);
+    assert_eq!(json!(tasks[&waiting_id]), waiting);
     let released = &tasks[&id(&claimed["id"])];
     assert_eq!(released.assignment_mode, "manual");
     assert_eq!(released.status, "pending");
@@ -3962,10 +3984,12 @@ async fn pr3_team_cutover_reconciles_original_ids_and_resumes_only_unstarted_aut
     assert!(!core.team_dispatch_ready());
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(fixture.mock.count(), 1, "no new send before initialization");
-    assert!(task_dispatches(&fixture.data, approved_id).is_empty());
+    for pending in [approved_id, waiting_id] {
+        assert!(task_dispatches(&fixture.data, pending).is_empty());
+    }
 
-    // Only this fixture's reconciled, unstarted auto task is approved to run.
-    // The orphan remains blocked; never requeue it or issue a manual invoke.
+    // Only the dependency-ready auto task can run in this fixture. The orphan
+    // remains blocked, so the higher-priority dependent task stays queued.
     core.mark_initialized().unwrap();
     let client = core
         .handle(fixture.owner, "client.open", json!({"key":"team-invoke"}))
@@ -3984,6 +4008,19 @@ async fn pr3_team_cutover_reconciles_original_ids_and_resumes_only_unstarted_aut
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0]["status"], "completed");
     wait_consumed_input(&fixture, session, id(&completed[0]["notice_input_id"])).await;
+    assert_eq!(
+        task_dispatches(&fixture.data, approved_id),
+        vec![(completed[0]["member_id"].as_str().unwrap().to_owned(), 1)],
+        "the original queued task received exactly its first attempt"
+    );
+    assert_eq!(fixture.task(session, waiting_id).await, waiting);
+    assert!(task_dispatches(&fixture.data, waiting_id).is_empty());
+    assert!(
+        fixture
+            .task_completions(session, waiting_id)
+            .await
+            .is_empty()
+    );
     assert_eq!(
         fixture.mock.count(),
         3,

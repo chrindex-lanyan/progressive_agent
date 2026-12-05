@@ -4778,3 +4778,230 @@ async fn pr3_claim_intake_rehearsal_keeps_original_claim_readable() {
         "queue_stealing in system.info and team.get must reflect the intake route"
     );
 }
+
+#[tokio::test]
+async fn pr3_queued_member_delivery_survives_restart_and_respects_stop() {
+    use progressive_agent::team::MemberWaitTarget;
+
+    let fixture = fixture().await;
+    fixture.core.disable_skill_user_dir_for_test();
+    fixture.core.recover_team_dispatches().await.unwrap();
+    fixture.core.mark_initialized().unwrap();
+    assert!(!fixture.core.team_dispatch_ready());
+
+    // The cold scan's single inbox worker receives session IDs in sorted order.
+    // Observe the runnable sample after the stopped session's admission check.
+    let mut sessions = [fixture.session().await, fixture.session().await];
+    sessions.sort_unstable();
+    let [stopped_session, ready_session] = sessions;
+    let accept = async |session, content| {
+        let member = fixture.member(session, "recipient", None, "").await;
+        let id = Uuid::new_v4();
+        let accepted = fixture
+            .call(
+                "team.message.send",
+                json!({"session_id":session,"recipient_member_id":member,
+                    "operation_id":id,"content":content}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted["id"], json!(id));
+        assert_eq!(accepted["recipient_member_id"], json!(member));
+        assert_eq!(accepted["status"], "delivered");
+        (member, id, accepted)
+    };
+    let (stopped_member, stopped_id, stopped_ack) = accept(stopped_session, "still waiting").await;
+    let (ready_member, ready_id, ready_ack) = accept(ready_session, "first delivery").await;
+    let stopped = fixture
+        .call(
+            "session.stop",
+            json!({"session_id":stopped_session,"mode":"immediate"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped["controls"]["user_stopped"], true);
+    let workspace_id = fixture
+        .call("session.get", json!({"session_id":ready_session}))
+        .await
+        .unwrap()["workspace_id"]
+        .clone();
+    assert_eq!(fixture.mock.count(), 0);
+    fixture.core.drain_runtime(Duration::from_secs(2)).await;
+    drop(fixture.core);
+
+    let workspace = fixture._temp.path().join("workspace");
+    let key_path = fixture._temp.path().join("provider.key");
+    let store = Storage::open(&fixture.data, &workspace).unwrap();
+    let original = |store: &Storage, session, member, id, accepted: &Value| {
+        assert_eq!(
+            json!(store.get_session(session).unwrap().workspace_id),
+            workspace_id
+        );
+        let message = store
+            .messages(session, Some(member), 10)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("the original accepted message");
+        assert_eq!(json!(message), *accepted);
+    };
+    let queued = |store: &Storage, session, member, id, accepted: &Value| {
+        original(store, session, member, id, accepted);
+        // Unlike message_receipt, the wait lookup requires the delivery row
+        // and distinguishes an unbound row from a bound, uninjected delivery.
+        let wait = store
+            .member_wait_result(session, MemberWaitTarget::Message(id))
+            .unwrap();
+        assert_eq!(wait["status"], "queued");
+        assert_eq!(wait["message_id"], json!(id));
+        assert_eq!(wait["member_id"], json!(member));
+        assert!(wait["run_id"].is_null());
+        assert!(wait["injected_at"].is_null());
+        assert!(store.member_runs(session, member).unwrap().is_empty());
+        assert!(store.completion_list(session, 10).unwrap().is_empty());
+    };
+    queued(
+        &store,
+        stopped_session,
+        stopped_member,
+        stopped_id,
+        &stopped_ack,
+    );
+    queued(&store, ready_session, ready_member, ready_id, &ready_ack);
+    let stopped_before = store.controls_versioned(stopped_session).unwrap();
+    assert!(stopped_before.controls.user_stopped);
+    assert_eq!(store.pending_member_delivery_sessions().unwrap(), sessions);
+    assert!(
+        store
+            .pending_member_delivery(stopped_session, &Default::default())
+            .unwrap()
+            .is_none()
+    );
+
+    let core = Core::new(store, 8);
+    core.configure_catalog_runtime(
+        Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap()),
+        mock_catalog(&fixture.mock, &key_path, false),
+        PromptSettings::default(),
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    core.disable_skill_user_dir_for_test();
+    let report = core.recover_team_dispatches().await.unwrap();
+    assert_eq!(
+        (
+            report.orphaned_runs,
+            report.orphaned_dispatches,
+            report.completions
+        ),
+        (0, 0, 0)
+    );
+    core.activate_services().unwrap();
+    core.start_team_coordinator().await.unwrap();
+    assert!(!core.team_dispatch_ready());
+    assert_eq!(fixture.mock.count(), 0);
+    for member in [ready_member, stopped_member] {
+        assert_eq!(member_run_count(&fixture.data, member), 0);
+    }
+
+    // This is the same-build startup behavior, not per-record cutover approval.
+    // No caller resubmits either original message.
+    core.mark_initialized().unwrap();
+    let client = core
+        .handle(fixture.owner, "client.open", json!({"key":"team-invoke"}))
+        .await
+        .unwrap()["client_ref"]
+        .clone();
+    let fixture = Fixture {
+        core,
+        client,
+        ..fixture
+    };
+    let completion = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let rows = fixture
+                .call("team.completion.list", json!({"session_id":ready_session}))
+                .await
+                .unwrap();
+            if let [completion] = rows.as_array().unwrap().as_slice() {
+                break completion.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("one completion for the original queued delivery");
+    assert_eq!(completion["status"], "completed");
+    assert_eq!(completion["member_id"], json!(ready_member));
+    fixture.core.drain_runtime(Duration::from_secs(2)).await;
+    drop(fixture.core);
+    let store = Storage::open(&fixture.data, &workspace).unwrap();
+    queued(
+        &store,
+        stopped_session,
+        stopped_member,
+        stopped_id,
+        &stopped_ack,
+    );
+    let stopped_after = store.controls_versioned(stopped_session).unwrap();
+    assert!(stopped_after.controls.user_stopped);
+    assert_eq!(stopped_after.revision, stopped_before.revision);
+    original(&store, ready_session, ready_member, ready_id, &ready_ack);
+    let runs = store.member_runs(ready_session, ready_member).unwrap();
+    let [run] = runs.as_slice() else {
+        panic!("expected one first run: {runs:?}")
+    };
+    assert_eq!(run.status, "completed");
+    assert_eq!(json!(run.id), completion["run_id"]);
+    assert_eq!((run.task_id, run.dispatch_id), (None, None));
+    assert_eq!((run.steps_used, run.requests_used), (1, 1));
+    let (bound_run, injected_at) = store.message_receipt(ready_id).unwrap();
+    assert_eq!(bound_run, Some(run.id));
+    let injected_at = injected_at.expect("durable first injection");
+    assert!(
+        store
+            .pending_member_delivery(ready_session, &Default::default())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.pending_member_delivery_sessions().unwrap(),
+        vec![stopped_session]
+    );
+
+    // The existing completion notice can reach the leader as a separate
+    // request. Count operator-to-worker headers instead of all model requests.
+    let requests = fixture.mock.state.requests.lock().unwrap();
+    let mut member_requests = requests.iter().filter_map(|request| {
+        let text = request["messages"]
+            .as_array()?
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["content"].as_str())
+            .find(|text| {
+                text.starts_with("[Harness-added metadata: source=team_message; message_id=")
+                    && text
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .contains("; sender_member_id=operator;")
+            })?;
+        Some((request, text))
+    });
+    let (request, text) = member_requests
+        .next()
+        .expect("the original message reached the mock");
+    assert!(member_requests.next().is_none());
+    assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
+    let header = text.lines().next().unwrap();
+    assert!(header.contains(&format!("message_id={ready_id};")));
+    assert!(header.contains(&format!(
+        "; team_id={};",
+        ready_ack["team_id"].as_str().unwrap()
+    )));
+    assert!(header.contains(&format!("; member_id={ready_member};")));
+    assert!(header.contains(&format!("; injected_at={injected_at};")));
+    assert!(text.ends_with("first delivery"));
+    assert_eq!(fixture.mock.rejected(), 0);
+}

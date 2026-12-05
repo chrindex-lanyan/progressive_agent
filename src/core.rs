@@ -1418,7 +1418,7 @@ impl Core {
             let remaining = timeout.saturating_sub(start.elapsed());
             if !coordinator.shutdown(remaining).await {
                 log::warn!(
-                    "team coordinator provider drain exceeded shutdown budget; active rows remain for recovery"
+                    "team coordinator drain exceeded shutdown budget; active rows remain for recovery"
                 );
             }
         }

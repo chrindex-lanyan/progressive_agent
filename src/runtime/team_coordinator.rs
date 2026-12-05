@@ -35,7 +35,7 @@ pub struct TeamCoordinator {
     events: tokio::sync::broadcast::Sender<serde_json::Value>,
     recent_skips: Mutex<VecDeque<(Uuid, DispatchSkipView)>>,
     process_epoch: String,
-    sender: mpsc::UnboundedSender<Uuid>,
+    sender: mpsc::UnboundedSender<Option<Uuid>>,
     worker: AsyncMutex<Option<JoinHandle<()>>>,
     providers: Arc<AsyncMutex<JoinSet<()>>>,
     stopping: Arc<AtomicBool>,
@@ -133,7 +133,7 @@ impl TeamCoordinator {
     }
 
     pub fn notify(&self, session: Uuid) {
-        let _ = self.sender.send(session);
+        let _ = self.sender.send(Some(session));
     }
 
     #[cfg(debug_assertions)]
@@ -157,7 +157,9 @@ impl TeamCoordinator {
     /// makes both worker and provider-task event gates false immediately; it
     /// does not wait for a provider or perform any database write.
     pub fn begin_shutdown(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
+        if !self.stopping.swap(true, Ordering::SeqCst) {
+            let _ = self.sender.send(None);
+        }
         self.dispatch_ready.store(false, Ordering::SeqCst);
         self.activity_ready.store(false, Ordering::SeqCst);
     }
@@ -184,18 +186,25 @@ impl TeamCoordinator {
 
     /// Drain within the caller's remaining shutdown budget. On timeout the
     /// provider JoinSet is aborted; active DB rows remain for startup recovery.
-    /// Return true only when every provider task completed within budget.
+    /// A worker inside a blocking storage operation must finish that operation
+    /// before a successful drain can hand the instance lock to another owner.
     pub async fn shutdown(&self, budget: Duration) -> bool {
         let deadline = Instant::now() + budget;
         self.begin_shutdown();
-        if let Some(handle) = self.worker.lock().await.take() {
+        let mut drained = true;
+        if let Some(mut handle) = self.worker.lock().await.take()
+            && tokio::time::timeout_at(deadline, &mut handle)
+                .await
+                .is_err()
+        {
             handle.abort();
             let _ = handle.await;
+            drained = false;
         }
         let mut providers = self.providers.lock().await;
         loop {
             if providers.is_empty() {
-                return true;
+                return drained;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -212,7 +221,7 @@ impl TeamCoordinator {
                 Ok(Some(Err(error))) => {
                     log::warn!("team provider task ended abnormally: {error}");
                 }
-                Ok(None) => return true,
+                Ok(None) => return drained,
                 Err(_) => {
                     providers.abort_all();
                     while let Some(result) = providers.try_join_next() {
@@ -345,7 +354,7 @@ impl TeamCoordinator {
         run_id: Uuid,
         messages: Vec<serde_json::Value>,
         token: CancellationToken,
-        sender: mpsc::UnboundedSender<Uuid>,
+        sender: mpsc::UnboundedSender<Option<Uuid>>,
         invocation: ProviderInvocation,
         message_wake: bool,
     ) -> bool {
@@ -627,7 +636,7 @@ impl TeamCoordinator {
                     );
                 }
             }
-            let _ = sender.send(session);
+            let _ = sender.send(Some(session));
         });
         drop(providers);
         true
@@ -649,9 +658,9 @@ fn with_terminal_storage<T>(
 
 async fn worker(
     weak: std::sync::Weak<TeamCoordinator>,
-    mut receiver: mpsc::UnboundedReceiver<Uuid>,
+    mut receiver: mpsc::UnboundedReceiver<Option<Uuid>>,
 ) {
-    while let Some(session) = receiver.recv().await {
+    while let Some(session) = receiver.recv().await.flatten() {
         let Some(coordinator) = weak.upgrade() else {
             break;
         };
@@ -1153,8 +1162,31 @@ mod tests {
         assert!(coordinator.activity_ready.load(Ordering::SeqCst));
         coordinator.set_readiness(true, true);
         coordinator.runs.begin_shutdown();
+        let storage = coordinator.storage.clone();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let (finished, observed) = tokio::sync::oneshot::channel();
+        *coordinator.worker.lock().await = Some(tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                let _store = storage.lock().unwrap();
+                entered.send(()).unwrap();
+                resume.blocking_recv().unwrap();
+            })
+            .await
+            .unwrap();
+            finished.send(()).unwrap();
+        }));
+        started.await.unwrap();
         let start = std::time::Instant::now();
-        assert!(!coordinator.shutdown(Duration::from_millis(50)).await);
+        let (drained, ()) = tokio::join!(biased;
+            coordinator.shutdown(Duration::from_millis(50)),
+            async { release.send(()).unwrap() }
+        );
+        assert!(!drained);
+        assert!(
+            observed.await.is_ok(),
+            "shutdown detached an in-flight storage operation"
+        );
         assert!(
             start.elapsed() < Duration::from_millis(500),
             "drain exceeded budget: {:?}",

@@ -155,7 +155,7 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    fixture_with_leader_tools(false).await
+    seeded_fixture(false, |_| {}).await
 }
 
 fn mock_catalog(mock: &Mock, key_path: &std::path::Path, leader_tools: bool) -> ProviderCatalog {
@@ -193,7 +193,7 @@ fn mock_catalog(mock: &Mock, key_path: &std::path::Path, leader_tools: bool) -> 
     }
 }
 
-async fn fixture_with_leader_tools(leader_tools: bool) -> Fixture {
+async fn seeded_fixture(leader_tools: bool, seed: impl FnOnce(&mut Storage)) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
     let workspace = temp.path().join("workspace");
@@ -202,13 +202,13 @@ async fn fixture_with_leader_tools(leader_tools: bool) -> Fixture {
     std::fs::write(&key_path, KEY).unwrap();
     std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mock = Mock::new().await;
-    let catalog = mock_catalog(&mock, &key_path, leader_tools);
-    let store = Storage::open(&data, &workspace).unwrap();
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    seed(&mut store);
     let tools = Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap());
     let core = Core::new(store, 8);
     core.configure_catalog_runtime(
         tools,
-        catalog,
+        mock_catalog(&mock, &key_path, leader_tools),
         PromptSettings::default(),
         RuntimeSettings::default(),
     )
@@ -3033,7 +3033,7 @@ fn assert_one_completion_event(fixture_events: &Value, completion_id: Uuid) {
 
 #[tokio::test]
 async fn auto_completion_notice_survives_notify_failure_and_wakes_read_only_leader_once() {
-    let fixture = fixture_with_leader_tools(true).await;
+    let fixture = seeded_fixture(true, |_| {}).await;
     fixture.start_team().await;
     let session = fixture.session().await;
     fixture.member(session, "alpha", None, "alpha").await;
@@ -3168,7 +3168,7 @@ async fn auto_failure_completion_notice_reaches_leader_without_redispatch() {
 
 #[tokio::test]
 async fn t35_manual_notice_survives_notify_failure_and_later_task_edits() {
-    let fixture = fixture_with_leader_tools(true).await;
+    let fixture = seeded_fixture(true, |_| {}).await;
     fixture.start_team().await;
     let session = fixture.session().await;
     let member = fixture.member(session, "alpha", None, "alpha").await;
@@ -4502,4 +4502,167 @@ async fn pr3_unconfirmed_auto_response_cannot_be_redispatched() {
     );
     assert_eq!(task_dispatches(&fixture.data, task_id), dispatches);
     assert_eq!(fixture.mock.count(), 2, "no second member request");
+}
+
+#[tokio::test]
+async fn pr3_claim_intake_rehearsal_keeps_original_claim_readable() {
+    // Only the assertion changes; build the candidate without the claim route
+    // and capability in an isolated source copy, not by disabling the fixture.
+    let frozen = std::env::var_os("PA_TEST_CLAIM_NEXT_REMOVED").is_some_and(|value| value == "1");
+    // Prepare a previously accepted claim through the old storage transaction
+    // before Core takes ownership. Do not run recovery on this fixture: its
+    // handling of existing claims is a distinct cutover decision.
+    let mut previous = None;
+    let fixture = seeded_fixture(false, |store| {
+        let session = store
+            .create_session(Uuid::new_v4(), "old claim")
+            .unwrap()
+            .id;
+        let prior_owner = store
+            .create_member(session, "prior owner", None, "")
+            .unwrap()
+            .id;
+        let task = serde_json::from_value(json!({"subject":"previously claimed"})).unwrap();
+        let saved = store.save_task(session, &task, None).unwrap();
+        let old_claim = store
+            .claim_next_task(session, prior_owner)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_claim.id, saved.id);
+        previous = Some((session, prior_owner, old_claim));
+    })
+    .await;
+    let (session, prior_owner, old_claim) = previous.unwrap();
+    let old_id = old_claim.id;
+    let info = fixture.call("system.info", json!({})).await.unwrap();
+    let capabilities = info["capabilities"].as_array().unwrap();
+    for retained in ["team.task.save", "team.task.list", "team.task.redispatch"] {
+        assert!(
+            capabilities.contains(&json!(retained)),
+            "missing {retained}"
+        );
+    }
+    assert_eq!(info["team"]["auto_dispatch"], false);
+    let idle = fixture.member(session, "next worker", None, "").await;
+    let ready = fixture
+        .call(
+            "team.task.save",
+            json!({"session_id":session,"subject":"eligible and unclaimed"}),
+        )
+        .await
+        .unwrap();
+    let ready_id: Uuid = serde_json::from_value(ready["id"].clone()).unwrap();
+    assert_eq!(ready["status"], "pending");
+    assert_eq!(ready["assignment_mode"], "manual");
+    assert_eq!(ready["owner_member_id"], Value::Null);
+    let other_session = fixture.session().await;
+    let other = fixture
+        .call(
+            "team.task.save",
+            json!({"session_id":other_session,"subject":"other team","priority":100}),
+        )
+        .await
+        .unwrap();
+    let other_id: Uuid = serde_json::from_value(other["id"].clone()).unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        fixture.data.join("storage.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let marker = |task_id: Uuid| -> Option<(String, String, String)> {
+        rusqlite::OptionalExtension::optional(db.query_row(
+            "SELECT team_id,member_id,claimed_at FROM team_task_claims WHERE task_id=?1",
+            [task_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ))
+        .unwrap()
+    };
+    let old_marker = marker(old_id).expect("durable old claim marker");
+    assert_eq!(old_marker.1, prior_owner.to_string());
+    assert!(marker(ready_id).is_none());
+    let session_params = json!({"session_id":session});
+    let before = fixture
+        .call("team.task.list", session_params.clone())
+        .await
+        .unwrap();
+    assert_eq!(before.as_array().unwrap().len(), 2);
+    let params = json!({
+        "client_ref":fixture.client,
+        "request":[
+            wire::request(71, "team.task.claim_next", json!({"session_id":session,"member_id":idle})),
+            wire::request(72, "team.task.list", session_params),
+        ]
+    });
+    let unauthenticated = fixture
+        .core
+        .handle(Uuid::new_v4(), "rpc.dispatch", params.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(unauthenticated.code, wire::CLIENT_CLOSED);
+    let response = fixture
+        .core
+        .handle(fixture.owner, "rpc.dispatch", params)
+        .await
+        .unwrap();
+    let [claim, readback] = response["response"].as_array().unwrap().as_slice() else {
+        panic!("expected two authenticated replies: {response}");
+    };
+    assert_eq!(claim["jsonrpc"], "2.0");
+    assert_eq!(claim["id"], 71);
+    assert_eq!(readback["jsonrpc"], "2.0");
+    assert_eq!(readback["id"], 72);
+    assert!(readback.get("error").is_none());
+    if frozen {
+        assert_eq!(claim["error"]["code"], -32601);
+        assert!(claim.get("result").is_none());
+        assert_eq!(readback["result"], before);
+        assert!(marker(ready_id).is_none());
+    } else {
+        assert!(claim.get("error").is_none());
+        assert_eq!(claim["result"]["id"], ready["id"]);
+        assert_eq!(claim["result"]["status"], "in_progress");
+        assert_eq!(claim["result"]["owner_member_id"], json!(idle));
+        assert_eq!(
+            claim["result"]["revision"],
+            ready["revision"].as_u64().unwrap() + 1
+        );
+        assert_eq!(readback["result"].as_array().unwrap().len(), 2);
+        assert_eq!(marker(ready_id).unwrap().1, idle.to_string());
+    }
+    assert_eq!(
+        capabilities.contains(&json!("team.task.claim_next")),
+        !frozen
+    );
+    assert_eq!(fixture.task(session, old_id).await, json!(old_claim));
+    assert_eq!(marker(old_id), Some(old_marker));
+    assert_eq!(fixture.task(other_session, other_id).await, other);
+    assert!(marker(other_id).is_none());
+    for task_id in [old_id, ready_id, other_id] {
+        assert!(task_dispatches(&fixture.data, task_id).is_empty());
+    }
+    for member in [prior_owner, idle] {
+        assert_eq!(member_run_count(&fixture.data, member), 0);
+    }
+    let completions: i64 = db
+        .query_row("SELECT count(*) FROM team_completions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(completions, 0);
+    assert_eq!(fixture.mock.count(), 0);
+    assert_eq!(fixture.mock.rejected(), 0);
+
+    let view = fixture
+        .call("team.get", json!({"session_id":session}))
+        .await
+        .unwrap();
+    assert_eq!(view["capabilities"]["auto_dispatch"], false);
+    assert_eq!(
+        (
+            &info["team"]["queue_stealing"],
+            &view["capabilities"]["queue_stealing"],
+        ),
+        (&json!(!frozen), &json!(!frozen)),
+        "queue_stealing in system.info and team.get must reflect the intake route"
+    );
 }

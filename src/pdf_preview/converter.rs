@@ -390,7 +390,7 @@ mod linux {
                 return false;
             }
         }
-        if !bundle_library(program.join("libmergedlo.so")).is_some_and(|meta| meta.len() > 0) {
+        if bundle_library(program.join("libmergedlo.so")).is_none_or(|meta| meta.len() == 0) {
             return false;
         }
         let Ok(file) = fs::OpenOptions::new()

@@ -175,11 +175,11 @@ impl<'a> Reader<'a> {
             // An injected input can have the user role for replay without being
             // the receiving session's own submission. Let normal projection
             // validate any untyped or malformed input rather than guessing.
-            "user.message" => !event
+            "user.message" => event
                 .payload
                 .get("origin")
                 .and_then(|origin| InputOrigin::deserialize(origin).ok())
-                .is_some_and(|origin| !origin.is_direct()),
+                .is_none_or(|origin| origin.is_direct()),
             "tool.result" => !event.payload["call_id"]
                 .as_str()
                 .is_some_and(|id| rehydrated_calls.contains(id)),

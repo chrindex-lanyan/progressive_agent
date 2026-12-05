@@ -1439,9 +1439,11 @@ impl Storage {
             &self.journal_path(session_id),
             session_id,
             false,
-            &operation.event,
-            self.protected_seq(session_id, &operation)?,
-            self.journal_head(session_id)?,
+            JournalBoundary {
+                expected: &operation.event,
+                protected_seq: self.protected_seq(session_id, &operation)?,
+                protected_head: self.journal_head(session_id)?,
+            },
             check,
             observe,
         )?;

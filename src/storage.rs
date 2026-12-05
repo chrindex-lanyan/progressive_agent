@@ -1830,9 +1830,11 @@ fn scan_journal(
         path,
         session_id,
         repair_tail,
-        expected,
-        protected_seq,
-        protected_head,
+        JournalBoundary {
+            expected,
+            protected_seq,
+            protected_head,
+        },
         &|| Ok(()),
         |_, _| {},
     )
@@ -1852,9 +1854,7 @@ fn scan_journal_controlled(
     path: &Path,
     session_id: Uuid,
     repair_tail: bool,
-    expected: &JournalEvent,
-    protected_seq: u64,
-    protected_head: Option<(u64, String, String)>,
+    boundary: JournalBoundary<'_>,
     check: &dyn Fn() -> Result<()>,
     mut observe: impl FnMut(u64, &JournalEvent),
 ) -> Result<Vec<JournalEvent>> {
@@ -1866,11 +1866,7 @@ fn scan_journal_controlled(
         path,
         session_id,
         repair_tail,
-        JournalBoundary {
-            expected,
-            protected_seq,
-            protected_head,
-        },
+        boundary,
         check,
         |offset, event| {
             ensure!(

@@ -100,6 +100,8 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 **已定方向，分步验收。** 同工作区最终不要求会话间显式授权；C 读 B 只读 B 的内容，显式写入 B 的文本才有对应副本，引用本身不转移原文。若要读 A 的原文，直接读 A；跨工作区仍须有明确授权。正常主请求按目标在[同区原文与显式授权视图](implementation/sessions.md#history-text-ownership)之间选择：一处授权不影响其他同区原文，原文审计只记实际来源，不生成 Grant。[来源目录](implementation/sessions.md#history-source-discovery)只展示该 Step 冻结且仍有效的正文 Grant 和额外的同区候选 ID，不承担正文校验。显式视图维持上表的传递检查，且只接纳已冻结的会话 Grant ID；同一有效跨区 Grant 的逐次人工确认不变。
 
+[现有显式副本入口](implementation/sessions.md#history-explicit-copy)是把文字作为接收会话的新输入发送，不是读取、复制到剪贴板或传入源 ID。[RPC 到模型工具的回归](../tests/unit/core/session_history.rs#L1071)区分只提交引用和另行提交原文：即使两处正文字节与指纹相同，读取仍以各自的会话和事件身份为准。
+
 兼容旧记录时，[审计只恢复来源依赖](../tests/unit/storage/session_artifacts.rs#L707-L735)，不恢复有效授权；同工作区显式授予的会话级正文权限[另有持久登记](../src/storage/history_access.rs#L28-L69)。[DEF-KB-04](defects.md#def-kb-04) 修复的是失败读取留下依赖的问题，不改变授权范围，也不退回最终检查已消耗的跨工作区读取次数。
 
 <a id="settings-capability-compatibility"></a>

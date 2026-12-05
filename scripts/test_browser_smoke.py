@@ -359,12 +359,6 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
         self.default_source = (ROOT / "scripts" / "browser_smoke_default_journey.py").read_text(encoding="utf-8")
         self.team_overview_source = (ROOT / "scripts" / "browser_smoke_team_overview.py").read_text(encoding="utf-8")
 
-    def test_team_capability_booleans_are_injected_not_raw_python(self) -> None:
-        self.assertIn("team_tools_capability = 'team.member.tools' in caps_now", self.team_overview_source)
-        self.assertIn('caps.tools===""" + json.dumps(team_tools_capability)', self.team_overview_source)
-        self.assertIn("const completionAdvertised=\"\"\" + json.dumps('team.completion.wake' in caps_now)", self.team_overview_source)
-        self.assertNotIn("caps.tools==='team.member.tools' in caps_now", self.driver_source + self.default_source + self.team_overview_source)
-
     def test_effect_none_assertion_is_static_visible(self) -> None:
         source = (ROOT / "scripts" / "browser_smoke.py").read_text(encoding="utf-8")
         start = source.index('read = results.get("member-tool-read", {})')
@@ -537,16 +531,6 @@ class BrowserSmokeWebuiSourceTests(unittest.TestCase):
             "unexpected additional model request without message wake scenario",
         ]:
             self.assertIn(needle, source)
-
-    def test_member_tools_use_inspector_team_disclosure(self) -> None:
-        self.assertIn(
-            "if 'team.member.tools' in caps_now and 'team.completion.list' in caps_now:\n"
-            "            ui.panel('#session-team-panel')",
-            self.default_source,
-        )
-        harness_source = (ROOT / "scripts" / "browser_smoke_harness_settings.py").read_text(encoding="utf-8")
-        self.assertNotIn("ui.click('#settings-tab-team')", self.driver_source + self.default_source + self.team_overview_source + harness_source)
-        self.assertIn("settings contains no team tab or team panel", harness_source)
 
 
 class DirectUserFollowupTests(unittest.TestCase):

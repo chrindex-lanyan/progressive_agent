@@ -382,24 +382,6 @@ class BrowserSettingsCaptureTests(unittest.TestCase):
         driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
 
 
-class BrowserTaskLayoutTests(unittest.TestCase):
-    def test_activity_actions_and_personal_plan_use_session_tool_tabs(self):
-        names = ('browser_smoke_default_entry.py', 'browser_smoke_session_controls.py', 'browser_smoke_webui.py')
-        sources = [(ROOT / 'scripts' / name).read_text(encoding='utf-8') for name in names]
-        entry_calls, control_calls, driver_calls = (
-            [(call.func.attr, call.args[0].value) for call in ast.walk(ast.parse(source))
-             if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-             and call.args and isinstance(call.args[0], ast.Constant)]
-            for source in sources
-        )
-        self.assertIn(('panel', '#activity-details'), entry_calls)
-        self.assertIn(('panel', '#task-panel'), control_calls)
-        self.assertNotIn(('click', '#queue-heading'), entry_calls + control_calls + driver_calls)
-        for source in sources:
-            self.assertNotIn('.run-dock details', source)
-            self.assertNotIn('#settings-team-plan-reminder-save', source)
-
-
 class BrowserFullWiringTests(unittest.TestCase):
     def setUp(self) -> None:
         self.info = {

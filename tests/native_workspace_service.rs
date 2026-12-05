@@ -13,7 +13,7 @@ use progressive_agent::{
     journal::{AppendOutcome, EventDraft},
     progress::Document,
     provider_settings::{ProviderSettings, SETTINGS_FILE},
-    storage::Storage,
+    storage::{Storage, StorageSettings},
     wire,
     workspaces::{self, DefaultWorkspace, Options},
 };
@@ -884,13 +884,43 @@ async fn global_reminders_reach_existing_and_new_workers_and_preserve_model_auth
     restarted.close().await;
 }
 
+// Only inspect children of this fixture. A Tokio worker thread may own the child.
+fn observation_worker_proc(store_dir: &Path) -> PathBuf {
+    for thread in fs::read_dir("/proc/self/task").unwrap().flatten() {
+        let Ok(children) = fs::read_to_string(thread.path().join("children")) else {
+            continue;
+        };
+        for pid in children.split_whitespace() {
+            let proc = Path::new("/proc").join(pid);
+            if let Ok(args) = fs::read(proc.join("cmdline"))
+                && args
+                    .split(|&byte| byte == 0)
+                    .any(|arg| arg == store_dir.as_os_str().as_encoded_bytes())
+            {
+                return proc;
+            }
+        }
+    }
+    panic!(
+        "could not locate the child worker for {}",
+        store_dir.display()
+    );
+}
+
 // Measure the same three reads made by an idle WebUI. "cold" below is the
 // first RPC of each kind after worker startup, not a dropped OS page cache.
 #[tokio::test]
-#[ignore = "manual Linux worker latency benchmark with a 12 MiB synthetic journal"]
+#[ignore = "manual Linux worker memory and latency measurements with a synthetic journal"]
 async fn benchmark_idle_session_observations() {
     const NOTE_BYTES: usize = 256 * 1024;
-    const NOTES: usize = 48;
+    let memory_notes = std::env::var("PA_BENCH_WINDOW_NOTES")
+        .ok()
+        .map(|n| n.parse::<usize>().expect("positive PA_BENCH_WINDOW_NOTES"));
+    let notes = memory_notes.unwrap_or(48);
+    assert!(
+        notes >= 3,
+        "memory fixture needs three notes for forward paging"
+    );
     let f = Fixture::new("http://127.0.0.1:9");
     let service = f.start().await;
     let mut client = Client::connect(&service).await;
@@ -907,11 +937,21 @@ async fn benchmark_idle_session_observations() {
     let workspace_id: Uuid = serde_json::from_value(workspace.clone()).unwrap();
     let session_id: Uuid = serde_json::from_value(session.clone()).unwrap();
     let store_dir = f.state.join("workers").join(workspace_id.to_string());
-    let mut store = Storage::open_fixed_workspace(&store_dir, &f.a, workspace_id).unwrap();
+    // Keep fixture generation out of the worker measurement. The measured
+    // worker reopens with its own ordinary storage-cache configuration.
+    let mut store = Storage::open_fixed_workspace_with_settings(
+        &store_dir,
+        &f.a,
+        workspace_id,
+        StorageSettings {
+            journal_cache_max_bytes: 128 * 1024 * 1024,
+        },
+    )
+    .unwrap();
     let note = "n".repeat(NOTE_BYTES);
     let created_at = chrono::Utc::now().to_rfc3339();
     let mut head = String::new();
-    for index in 0..NOTES {
+    for index in 0..notes {
         match store.append(EventDraft {
             event_id: Uuid::new_v4(),
             session_id,
@@ -931,14 +971,87 @@ async fn benchmark_idle_session_observations() {
             .join("events.jsonl"),
     )
     .len();
-    assert!(journal_bytes >= (NOTES * NOTE_BYTES) as u64);
+    assert!(journal_bytes >= (notes * NOTE_BYTES) as u64);
     println!("idle observation benchmark: {journal_bytes}B, committed seq {head}");
 
-    let service = f.start().await;
+    if memory_notes.is_some() {
+        // Let the Linux one-second file-generation guard expire before measuring
+        // stable cold and warm reads, independently of fixture generation speed.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let mut options = f.options();
+    if let Some(path) = std::env::var_os("PA_BENCH_CORE") {
+        options.core = fs::canonicalize(path).expect("PA_BENCH_CORE executable");
+    }
+    let service = Fixture::start_options(options).await;
     let mut client = Client::connect(&service).await;
     client
         .success(None, "workbench.open", json!({"workspace_id":workspace}))
         .await;
+    if memory_notes.is_some() {
+        let worker = observation_worker_proc(&store_dir);
+        let status = || fs::read_to_string(worker.join("status")).unwrap();
+        let counter = |text: &str, key: &str| -> u64 {
+            text.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let read_bytes = || counter(&fs::read_to_string(worker.join("io")).unwrap(), "rchar:");
+        let baseline = status();
+        println!(
+            "worker ready: rss_kib={} startup_hwm_kib={}",
+            counter(&baseline, "VmRSS:"),
+            counter(&baseline, "VmHWM:")
+        );
+        for (phase, after, expected_seq) in [
+            ("tail", None, notes + 1),
+            ("first", Some("1"), 2),
+            ("repeat", Some("1"), 2),
+            ("next", Some("2"), 3),
+        ] {
+            let mut params = json!({"session_id":session,"limit":32});
+            if let Some(cursor) = after {
+                params["after_seq"] = json!(cursor);
+                params["window"] = json!(true);
+            } else {
+                params["tail"] = json!(true);
+            }
+            // Linux clear_refs=5 resets only this worker's RSS high-water mark.
+            fs::write(worker.join("clear_refs"), "5").unwrap();
+            let before = counter(&status(), "VmRSS:");
+            let bytes = read_bytes();
+            let start = Instant::now();
+            let page = client
+                .success(Some(&workspace), "session.events", params)
+                .await;
+            let elapsed = start.elapsed();
+            let end = status();
+            println!(
+                "{phase}: before_kib={before} peak_kib={} end_kib={} rchar_bytes={} elapsed_ms={:.2}",
+                counter(&end, "VmHWM:"),
+                counter(&end, "VmRSS:"),
+                read_bytes() - bytes,
+                elapsed.as_secs_f64() * 1000.0
+            );
+            // Two 256 KiB notes exceed the 512 KiB page once framed.
+            let page_events = page["events"].as_array().unwrap();
+            assert_eq!(page_events.len(), 1);
+            assert_eq!(page_events[0]["payload"]["index"], expected_seq - 2);
+            assert_eq!(
+                page_events[0]["payload"]["text"].as_str(),
+                Some(note.as_str())
+            );
+            assert_eq!(page["next_seq"], expected_seq.to_string());
+        }
+        drop(client);
+        service.close().await;
+        return;
+    }
     for round in 0..=3 {
         let phase = if round == 0 { "cold" } else { "warm" };
         let start = Instant::now();

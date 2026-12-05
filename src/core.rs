@@ -3694,6 +3694,12 @@ impl Core {
                 let mut view = self
                     .with_store(move |store| store.team_view(args.session_id))
                     .await?;
+                if view.team.is_some()
+                    && let Some(coordinator) = self.team_coordinator.get()
+                {
+                    view.activity.recent_dispatch_skips =
+                        coordinator.recent_dispatch_skips(args.session_id);
+                }
                 view.capabilities.auto_dispatch = self.team_dispatch_ready();
                 view.capabilities.tools = self.member_tools_ready();
                 view.capabilities.message_wake = self.message_wake_ready();

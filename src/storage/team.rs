@@ -8257,6 +8257,7 @@ impl Storage {
             active_runs,
             recent_completions: completion_views,
             recent_tools,
+            recent_dispatch_skips: Vec::new(),
         })
     }
 

@@ -2345,6 +2345,7 @@ async fn m5a_auto_dispatch_all_stale_members_keep_the_task_pending_without_spend
         },
     );
 
+    let mut activity = fixture.core.events();
     let auto = fixture
         .call(
             "team.task.save",
@@ -2353,9 +2354,29 @@ async fn m5a_auto_dispatch_all_stale_members_keep_the_task_pending_without_spend
         .await
         .unwrap();
     let auto_id: Uuid = serde_json::from_value(auto["id"].clone()).unwrap();
-    // Give the coordinator its pass. The point of the fix is that this pass
-    // produces no durable failure row, so there is nothing to wait on.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = activity.recv().await.unwrap();
+            if event["method"] == "team.activity"
+                && event["params"]["kind"] == "dispatch_skip"
+                && event["params"]["session_id"] == json!(session)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("coordinator observed the unavailable candidate");
+    let view = fixture
+        .call("team.get", json!({"session_id":session}))
+        .await
+        .unwrap();
+    assert_eq!(
+        view["activity"]["recent_dispatch_skips"],
+        json!([{
+            "task_id":auto_id, "member_id":alpha, "reason":"configuration/unknown_provider",
+        }])
+    );
     assert_eq!(
         fixture.mock.count(),
         0,

@@ -2,7 +2,7 @@
 //!
 //! It wakes only from an explicit Core notify after a committed state change.
 //! There is no timer, polling loop, idle scan, retry or provider turn loop.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -16,8 +16,12 @@ use uuid::Uuid;
 use super::{ActiveRunRegistry, RuntimeService, RuntimeSettings};
 use crate::providers::registry::ActiveModel;
 use crate::storage::Storage;
-use crate::team::{ASSIGNMENT_MODE_AUTO, AutoDispatchDecision, TeamMessage};
+use crate::team::{
+    ASSIGNMENT_MODE_AUTO, AutoDispatchDecision, AutoDispatchSkip, DispatchSkipView, TeamMessage,
+};
 use crate::wire::{self, RpcError};
+
+const RECENT_SKIP_LIMIT: usize = 32;
 
 enum ProviderInvocation {
     Single(Result<ActiveModel, RpcError>),
@@ -29,6 +33,7 @@ pub struct TeamCoordinator {
     runtime: Option<Arc<RuntimeService>>,
     runs: Arc<ActiveRunRegistry>,
     events: tokio::sync::broadcast::Sender<serde_json::Value>,
+    recent_skips: Mutex<VecDeque<(Uuid, DispatchSkipView)>>,
     process_epoch: String,
     sender: mpsc::UnboundedSender<Uuid>,
     worker: AsyncMutex<Option<JoinHandle<()>>>,
@@ -57,6 +62,7 @@ impl TeamCoordinator {
             runs,
             events,
             process_epoch,
+            recent_skips: Mutex::new(VecDeque::new()),
             sender,
             worker: AsyncMutex::new(None),
             providers: Arc::new(AsyncMutex::new(JoinSet::new())),
@@ -74,6 +80,56 @@ impl TeamCoordinator {
         });
         *coordinator.worker.lock().await = Some(handle);
         Ok(coordinator)
+    }
+
+    pub(crate) fn recent_dispatch_skips(&self, session: Uuid) -> Vec<DispatchSkipView> {
+        self.recent_skips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .filter(|(id, _)| *id == session)
+            .map(|(_, skip)| skip.clone())
+            .collect()
+    }
+
+    fn record_dispatch_skips(&self, session: Uuid, task: Uuid, skipped: &[AutoDispatchSkip]) {
+        if skipped.is_empty() {
+            return;
+        }
+        let mut recent = self.recent_skips.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        for skip in skipped.iter().take(RECENT_SKIP_LIMIT) {
+            if let Some(index) = recent.iter().position(|(id, row)| {
+                *id == session && row.task_id == task && row.member_id == skip.member_id
+            }) {
+                if recent[index].1.reason == skip.reason {
+                    continue;
+                }
+                recent.remove(index);
+            }
+            if recent.len() == RECENT_SKIP_LIMIT {
+                recent.pop_front();
+            }
+            recent.push_back((
+                session,
+                DispatchSkipView {
+                    task_id: task,
+                    member_id: skip.member_id,
+                    reason: skip.reason.clone(),
+                },
+            ));
+            changed = true;
+        }
+        drop(recent);
+        if changed && self.activity_ready.load(Ordering::SeqCst) {
+            let _ = self.events.send(wire::notification(
+                "team.activity",
+                json!({
+                    "session_id":session, "kind":"dispatch_skip", "status":"skipped",
+                }),
+            ));
+        }
     }
 
     pub fn notify(&self, session: Uuid) {
@@ -676,6 +732,9 @@ async fn worker(
                 candidate,
                 skipped,
             } = decision;
+            if let Some(task) = task_id {
+                coordinator.record_dispatch_skips(session, task, &skipped);
+            }
             for skip in &skipped {
                 log::warn!(
                     "team auto dispatch skipped idle member {} with unsupported model selection {}/{} for task {}: {}",
@@ -1077,6 +1136,7 @@ mod tests {
             runs: ActiveRunRegistry::new(),
             events,
             process_epoch: "epoch".into(),
+            recent_skips: Mutex::new(VecDeque::new()),
             sender,
             worker: AsyncMutex::new(None),
             providers: providers.clone(),

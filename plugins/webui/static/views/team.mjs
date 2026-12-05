@@ -420,6 +420,16 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     setText('settings-team-activity-status', activityStatus);
     const event = $('settings-team-activity-event');
     if (event) { event.hidden = !activityEventNote; event.textContent = activityEventNote; }
+    const skipSection = $('settings-team-dispatch-skips');
+    const skipList = $('settings-team-dispatch-skip-list');
+    if (skipSection && skipList) {
+      const rows = !activityError && Array.isArray(activity?.recent_dispatch_skips)
+        ? activity.recent_dispatch_skips.slice(0, 32).filter(row => plain(row)
+          && identifier(row.task_id) && identifier(row.member_id) && typeof row.reason === 'string') : [];
+      skipSection.hidden = rows.length === 0;
+      skipList.replaceChildren(...rows.map(row => el(document, 'li', 'card',
+        '任务 ' + row.task_id + ' · 成员 ' + memberName(row.member_id) + ' · ' + clipped(row.reason, 160))));
+    }
     const dispatches = $('settings-team-activity-dispatches');
     const runs = $('settings-team-activity-runs');
     const recent = $('settings-team-activity-completions');
@@ -694,7 +704,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const observed = observer.noteActivity(payload);
     if ((!completionReadReady() && !toolsEnabled() && !modeSupported()) || !plain(payload) || !state.authenticated) return observed;
     if (payload.session_id !== state.session?.id || payload.session_id !== sessionId || !scopeCurrent()) return observed;
-    if (!['dispatch','run','completion','tool','recovery_required','member','mode','message'].includes(payload.kind)) return observed;
+    if (!['dispatch','dispatch_skip','run','completion','tool','recovery_required','member','mode','message'].includes(payload.kind)) return observed;
     activityStale = true;
     completionGeneration++;
     if (completionLoaded || completionBusy) completionStale = true;

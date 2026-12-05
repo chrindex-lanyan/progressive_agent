@@ -504,9 +504,19 @@ pub struct TeamActivity {
     pub active_dispatches: Vec<DispatchView>,
     pub active_runs: Vec<ActiveRunView>,
     pub recent_completions: Vec<CompletionView>,
+    /// Most recent observed reason per task/member in the current worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_dispatch_skips: Vec<DispatchSkipView>,
     /// Bounded, content-free tool evidence for the activity projection.
     #[serde(default)]
     pub recent_tools: Vec<MemberToolCall>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchSkipView {
+    pub task_id: Uuid,
+    pub member_id: Uuid,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

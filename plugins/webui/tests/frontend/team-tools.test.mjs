@@ -161,6 +161,29 @@ test('recent tools are bounded, sanitized and never show arguments/results/paths
   }
 });
 
+test('a skip notification refreshes the read-only snapshot without dispatching', async t => {
+  let timer;
+  const clock = {setTimeout(fn) { timer = fn; return 1; }, clearTimeout() {}};
+  const skip = {task_id:'task-1', member_id:'m1', reason:'configuration/unknown_provider', arguments:'SECRET'};
+  let skips = [];
+  const f = fixture(t, BASE_CAPS, makeHandler(() => viewData({activity:activity({recent_dispatch_skips:skips})})));
+  const view = createTeamView(f.state, {rpc:f.rpc, onStatus:() => {}, clock});
+  await view.load();
+  view.syncSession(true);
+  const requests = f.calls.length;
+  skips = [skip];
+  assert.equal(view.noteActivity({session_id:'unrelated', kind:'dispatch_skip'}, {active:true}), false);
+  assert.equal(view.noteActivity({session_id:'session-1', kind:'dispatch_skip'}, {active:true}), true);
+  assert.equal(f.calls.length, requests);
+  timer();
+  const list = f.node('settings-team-dispatch-skip-list');
+  await until(() => list.textContent.includes('unknown_provider'), 'candidate skip readback');
+  assert.match(list.textContent, /task-1.*Worker.*configuration\/unknown_provider/);
+  assert.equal(list.textContent.includes('SECRET'), false);
+  assert.equal(f.calls.slice(requests).filter(call => call.method === 'team.get').length, 1);
+  assert.ok(f.calls.slice(requests).every(call => ['team.get','team.message.list'].includes(call.method)));
+});
+
 test('tool activity events only invalidate through the existing 150ms refresh path', async t => {
   let timer = null;
   const clock = {setTimeout(fn, ms) { timer = {fn, ms}; return 1; }, clearTimeout() {}};

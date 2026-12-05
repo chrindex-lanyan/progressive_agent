@@ -4078,3 +4078,61 @@ async fn pr3_manual_task_settles_without_coordinator_but_auto_intake_remains_ope
     assert_eq!(member_run_count(&fixture.data, member), 1);
     assert_eq!(fixture.mock.rejected(), 0);
 }
+
+#[tokio::test]
+async fn m5a_auto_admits_unstarted_manual_task_on_matching_revision() {
+    let fixture = fixture().await;
+    fixture.core.disable_skill_user_dir_for_test();
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let worker = fixture.member(session, "reviewer", None, "").await;
+    let manual = fixture
+        .call(
+            "team.task.save",
+            json!({"session_id":session,"subject":"queued review","description":"check the draft"}),
+        )
+        .await
+        .unwrap();
+    let task_id: Uuid = serde_json::from_value(manual["id"].clone()).unwrap();
+    let revision = manual["revision"].as_u64().unwrap();
+    assert_eq!(manual["assignment_mode"], "manual");
+    assert_eq!(manual["status"], "pending");
+    assert_eq!(manual["owner_member_id"], Value::Null);
+
+    let make_auto = |expected_revision| {
+        fixture.call(
+            "team.task.save",
+            json!({
+                "session_id":session,"id":task_id,"subject":"queued review",
+                "assignment_mode":"auto","expected_revision":expected_revision,
+            }),
+        )
+    };
+    let conflict = make_auto(revision + 1).await.unwrap_err();
+    assert_eq!(conflict.code, wire::CONFLICT);
+    assert_eq!(fixture.task(session, task_id).await, manual);
+    assert!(task_dispatches(&fixture.data, task_id).is_empty());
+
+    let converted = make_auto(revision).await.unwrap();
+    assert_eq!(converted["id"], json!(task_id));
+    assert_eq!(converted["revision"], revision + 1);
+    assert_eq!(converted["assignment_mode"], "auto");
+    assert_eq!(converted["status"], "pending");
+    assert_eq!(converted["description"], manual["description"]);
+
+    let settled = fixture
+        .wait_task_status(session, task_id, "completed")
+        .await;
+    assert_eq!(settled["assignment_mode"], "auto");
+    assert_eq!(settled["revision"], revision + 3);
+    assert_eq!(settled["owner_member_id"], Value::Null);
+    assert_eq!(
+        task_dispatches(&fixture.data, task_id),
+        vec![(worker.to_string(), 1)],
+        "entering the auto queue starts one first attempt for the same task"
+    );
+    let completions = fixture.task_completions(session, task_id).await;
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0]["status"], "completed");
+    assert_eq!(completions[0]["member_id"], json!(worker));
+}

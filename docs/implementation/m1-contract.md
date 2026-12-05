@@ -48,7 +48,7 @@ Linux 提供显式离线入口 `--asset-gc DATA_DIR`，返回版本 1 的保留�
 
 ### 会话保留核验与显式释放
 
-Linux 提供停机入口 `--session-retention DATA_DIR --session-id UUID`，证据可选 `--record-archive FULL_RECORD_ZIP` 或 `--full-backup BACKUP_DIR`，两者互斥。不带 apply 时只读；入口在加载配置前返回，不启动服务、模型或插件。必须持有现有实例锁且业务恢复已完成，原项目目录可以不存在。schema 22 保留单会话只读核验；schema 23 增加释放计划、会话组和持久回执，升级须经正常 Core 启动，离线入口不迁移。命令和测试见[开发指南](../development.md#session-retention)。
+Linux 提供停机入口 `--session-retention DATA_DIR --session-id UUID`，证据可选 `--record-archive FULL_RECORD_ZIP` 或 `--full-backup BACKUP_DIR`，两者互斥。不带 apply 时只读；入口在加载配置前返回，不启动服务、模型或插件。必须取得现有实例锁；[持久操作或业务审计尚未完成](<../../src/storage/retention.rs#L327-L336>)时拒绝核验，不在这里修复。成员运行等已持久化但未结清的执行记录可以读到，报告会把它们列为阻断项。原项目目录可以不存在。schema 22 保留单会话只读核验；schema 23 增加释放计划、会话组和持久回执，升级须经正常 Core 启动，离线入口不迁移。命令和测试见[开发指南](../development.md#session-retention)。
 
 ZIP 须位于源 data 之外，为私有、无符号链接或硬链接的普通文件，至多 16 MiB。先完整验证格式、事件和依赖，再比较当前会话的 UUID、事件边界、projection 及全部必需条目。仅修改 SQLite 控制或其他导出状态也会使旧归档失效；导出时间不参与比较。元数据模式、其他会话、旧版非完整记录、缺依赖、损坏或过期归档均拒绝。显式释放还检查所属数据库行、journal 及传递资产引用是否都被归档保存；普通文本提及、可选诊断或间接资产未保存时要求完整备份。
 

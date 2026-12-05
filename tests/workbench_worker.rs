@@ -1011,13 +1011,42 @@ async fn worker_eof_preserves_confirmed_claim_but_drops_blocked_batch() {
         prompt
     );
 
-    let db = rusqlite::Connection::open_with_flags(
-        f.data_a.join("storage.sqlite3"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
+    let session_id = session.as_str().unwrap();
+    let preflight = |backup: Option<&Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_progressive-agent"));
+        command
+            .env_clear()
+            .current_dir(&f.state)
+            .kill_on_drop(true)
+            .arg("--session-retention")
+            .arg(&f.data_a)
+            .arg("--session-id")
+            .arg(session_id);
+        if let Some(backup) = backup {
+            command.arg("--full-backup").arg(backup);
+        }
+        command
+    };
+    let live = timeout(DEADLINE, preflight(None).output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!live.status.success() && live.stdout.is_empty(), "{live:?}");
+    assert!(
+        String::from_utf8_lossy(&live.stderr).contains("instance lock is held"),
+        "{live:?}"
+    );
+
+    let open = |data: &Path| {
+        rusqlite::Connection::open_with_flags(
+            data.join("storage.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+    };
+    let db = open(&f.data_a);
     let team = confirmed["team_id"].as_str().unwrap();
-    let task = |id: &Value| {
+    let task = |db: &rusqlite::Connection, id: &Value| {
         db.query_row(
             "SELECT t.status,t.assignment_mode,t.owner_member_id,t.revision,t.updated_at,
                     c.team_id,c.member_id,c.claimed_at,
@@ -1039,8 +1068,8 @@ async fn worker_eof_preserves_confirmed_claim_but_drops_blocked_batch() {
         )
         .unwrap()
     };
-    let confirmed_before = task(&confirmed["id"]);
-    let pending_before = task(&pending["id"]);
+    let confirmed_before = task(&db, &confirmed["id"]);
+    let pending_before = task(&db, &pending["id"]);
     for (before, receipt) in [(&confirmed_before, &confirmed), (&pending_before, &pending)] {
         for key in [
             "status",
@@ -1058,21 +1087,24 @@ async fn worker_eof_preserves_confirmed_claim_but_drops_blocked_batch() {
     assert!(confirmed_before["claimed_at"].is_string());
     assert!(pending_before["marker_owner"].is_null());
 
-    let run = || -> (String, String, Option<String>, Option<String>, i64) {
+    let run = |db: &rusqlite::Connection| -> (String, String, Option<String>, Option<String>, i64) {
         db.query_row(
             "SELECT r.id,r.status,r.task_id,r.output,
                     (SELECT count(*) FROM team_completions WHERE run_id=r.id)
-             FROM team_member_runs r WHERE r.team_id=?1 AND r.member_id=?2 AND r.input=?3",
-            rusqlite::params![team, invoked.as_str().unwrap(), prompt],
+             FROM team_member_runs r JOIN teams t ON t.id=r.team_id
+             JOIN sessions s ON s.id=t.root_session_id
+             WHERE r.team_id=?1 AND r.member_id=?2 AND r.input=?3 AND s.id=?4 AND s.workspace_id=?5",
+            rusqlite::params![team, invoked.as_str().unwrap(), prompt, session_id, workspace],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .unwrap()
     };
-    let started = run();
+    let started = run(&db);
     assert_eq!(
         (&*started.1, &started.2, &started.3, started.4),
         ("running", &None, &None, 0)
     );
+    drop(db);
 
     // Same graceful boundary as the supervisor: close the owned input pipe,
     // keep reading output, and require a clean exit without a batch reply.
@@ -1091,10 +1123,59 @@ async fn worker_eof_preserves_confirmed_claim_but_drops_blocked_batch() {
     .expect("worker should exit after EOF without the model reply");
     assert!(status.success(), "{status}");
 
-    // Reconcile the same store by ID without starting Core or recovery again.
-    assert_eq!(task(&confirmed["id"]), confirmed_before);
-    assert_eq!(task(&pending["id"]), pending_before);
-    assert_eq!(run(), started);
+    // The stopped source now allows inspection; proving what the backup holds
+    // must not change or settle any of the old work.
+    let session_log = f
+        .data_a
+        .join("sessions")
+        .join(session_id)
+        .join("events.jsonl");
+    let persisted = || {
+        (
+            fs::read(f.data_a.join("storage.sqlite3")).unwrap(),
+            fs::read(&session_log).unwrap(),
+        )
+    };
+    let before = persisted();
+    let backup = f.state.join("pending-run-backup");
+    let restored = f.state.join("pending-run-restored");
+    offline_backup::copy_stopped_data(&f.data_a, &backup, &restored);
+    let checked = timeout(DEADLINE, preflight(Some(&backup)).output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+    let report: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(report["action"], "inspect");
+    assert_eq!(report["workspace_id"], json!(workspace));
+    assert_eq!(report["session_id"], session);
+    assert_eq!(report["backup"]["full_database_backup"], true);
+    // The CLI verifies data equivalence. Its source inventory fingerprint
+    // also binds filesystem identity and is not the backup's database digest.
+    assert_eq!(report["backup"]["current_data_verified"], true);
+    assert_eq!(report["business_state"]["active_members"], 1);
+    for key in ["active_runs", "active_jobs", "active_dispatches"] {
+        assert_eq!(report["business_state"][key], 0, "{report}");
+    }
+    assert!(
+        report["blockers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("persisted_execution_requires_recovery")),
+        "{report}"
+    );
+    assert_eq!(report["checks_passed"], false);
+    assert_eq!(report["source_mutated"], false);
+    assert_eq!(report["deletion_authority"], false);
+    assert_eq!(persisted(), before);
+
+    // Neither the archive nor the restored copy enters normal startup.
+    for store in [&f.data_a, &restored] {
+        let db = open(store);
+        assert_eq!(task(&db, &confirmed["id"]), confirmed_before);
+        assert_eq!(task(&db, &pending["id"]), pending_before);
+        assert_eq!(run(&db), started);
+    }
     assert!(
         requests.try_recv().is_err(),
         "unexpected second model request"

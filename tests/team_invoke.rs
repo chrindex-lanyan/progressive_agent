@@ -158,16 +158,7 @@ async fn fixture() -> Fixture {
     fixture_with_leader_tools(false).await
 }
 
-async fn fixture_with_leader_tools(leader_tools: bool) -> Fixture {
-    let temp = tempfile::tempdir().unwrap();
-    let data = temp.path().join("data");
-    let workspace = temp.path().join("workspace");
-    std::fs::create_dir(&workspace).unwrap();
-    let key_path = temp.path().join("provider.key");
-    std::fs::write(&key_path, KEY).unwrap();
-    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let mock = Mock::new().await;
-
+fn mock_catalog(mock: &Mock, key_path: &std::path::Path, leader_tools: bool) -> ProviderCatalog {
     let mut provider = ProviderDefinition {
         name: "mock".into(),
         profile: Profile::OpenAi,
@@ -193,13 +184,25 @@ async fn fixture_with_leader_tools(leader_tools: bool) -> Fixture {
     bad_model.context_window = 32768;
     bad_model.tools = false;
     bad.models.insert("bad".into(), bad_model);
-    let catalog = ProviderCatalog {
+    ProviderCatalog {
         default: Some(ModelSelection {
             provider_id: "mock".into(),
             model_id: "mock".into(),
         }),
         providers: BTreeMap::from([("mock".into(), provider), ("bad".into(), bad)]),
-    };
+    }
+}
+
+async fn fixture_with_leader_tools(leader_tools: bool) -> Fixture {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let key_path = temp.path().join("provider.key");
+    std::fs::write(&key_path, KEY).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mock = Mock::new().await;
+    let catalog = mock_catalog(&mock, &key_path, leader_tools);
     let store = Storage::open(&data, &workspace).unwrap();
     let tools = Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap());
     let core = Core::new(store, 8);
@@ -4077,6 +4080,187 @@ async fn pr3_manual_task_settles_without_coordinator_but_auto_intake_remains_ope
     assert!(task_dispatches(&fixture.data, queued_id).is_empty());
     assert_eq!(member_run_count(&fixture.data, member), 1);
     assert_eq!(fixture.mock.rejected(), 0);
+}
+
+#[tokio::test]
+async fn pr3_failed_auto_retry_is_admitted_without_coordinator_and_survives_recovery() {
+    let fixture = fixture().await;
+    fixture.core.disable_skill_user_dir_for_test();
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let selection = ModelSelection {
+        provider_id: "bad".into(),
+        model_id: "bad".into(),
+    };
+    let member = fixture
+        .member(session, "retry worker", Some(selection.clone()), "")
+        .await;
+    let subject = "explicit retry after known rejection";
+    let created = fixture
+        .call(
+            "team.task.save",
+            json!({"session_id":session,"subject":subject,"assignment_mode":"auto"}),
+        )
+        .await
+        .unwrap();
+    let task_id: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
+    let blocked = fixture.wait_task_status(session, task_id, "blocked").await;
+    let completions = fixture.task_completions(session, task_id).await;
+    let [completion] = completions.as_slice() else {
+        panic!("expected exactly one first-attempt completion: {completions:?}");
+    };
+    assert_eq!(completion["status"], "failed");
+    let notice_id: Uuid = serde_json::from_value(completion["notice_input_id"].clone()).unwrap();
+    wait_idle_consumed_message(&fixture, session, &completion["notice_input_id"]).await;
+    let counts = (fixture.mock.count(), fixture.mock.rejected());
+    assert_eq!(
+        counts,
+        (1, 1),
+        "one failed attempt and its settled leader notice"
+    );
+
+    fixture.core.drain_runtime(Duration::from_secs(2)).await;
+    drop(fixture.core);
+    let workspace = fixture._temp.path().join("workspace");
+    let store = Storage::open(&fixture.data, &workspace).unwrap();
+    let runs = store.member_runs(session, member).unwrap();
+    assert_eq!(runs.len(), 1);
+    let run = &runs[0];
+    assert_eq!(run.status, "failed");
+    assert_eq!(
+        run.http_status,
+        Some(401),
+        "loopback rejected the first request"
+    );
+    assert_eq!(run.attempt, 1);
+    assert_eq!(json!(run.id), completion["run_id"]);
+    let dispatches = task_dispatches(&fixture.data, task_id);
+    assert_eq!(dispatches, vec![(member.to_string(), 1)]);
+    let dispatch_id = run.dispatch_id.unwrap();
+    let dispatch_record = |data: &std::path::Path| {
+        rusqlite::Connection::open(data.join("storage.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT run_id,status,created_at,updated_at,finished_at
+                 FROM team_task_dispatches WHERE id=?1 AND task_id=?2",
+                rusqlite::params![dispatch_id.to_string(), task_id.to_string()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let original_dispatch = dispatch_record(&fixture.data);
+    assert_eq!(original_dispatch.0, run.id.to_string());
+    assert_eq!(original_dispatch.1, "failed");
+    let notice_consumer = |store: &Storage| {
+        store
+            .list_inputs(session)
+            .unwrap()
+            .into_iter()
+            .find(|input| input.id == notice_id)
+            .expect("original notice still exists")
+            .consumed_by
+    };
+    let consumed_by = notice_consumer(&store).expect("original notice was consumed");
+
+    // Reopen the same temporary workspace with a configured, active runtime
+    // and an authenticated client, but without starting its Team coordinator.
+    let core = Core::new(store, 8);
+    core.configure_catalog_runtime(
+        Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap()),
+        mock_catalog(
+            &fixture.mock,
+            &fixture._temp.path().join("provider.key"),
+            false,
+        ),
+        PromptSettings::default(),
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    core.disable_skill_user_dir_for_test();
+    core.recover_team_dispatches().await.unwrap();
+    core.activate_services().unwrap();
+    core.mark_initialized().unwrap();
+    let client = core
+        .handle(fixture.owner, "client.open", json!({"key":"team-invoke"}))
+        .await
+        .unwrap()["client_ref"]
+        .clone();
+    let fixture = Fixture {
+        core,
+        client,
+        ..fixture
+    };
+    let info = fixture.call("system.info", json!({})).await.unwrap();
+    assert_eq!(info["team"]["auto_dispatch"], false);
+    assert_eq!(info["team"]["task_invoke"], true);
+    let caps = info["capabilities"].as_array().unwrap();
+    assert!(!caps.contains(&json!("team.auto_dispatch")));
+    assert!(caps.contains(&json!("team.task.redispatch")));
+    assert_eq!(fixture.task(session, task_id).await, blocked);
+    assert_eq!(
+        fixture.task_completions(session, task_id).await,
+        completions
+    );
+
+    let revision = blocked["revision"].as_u64().unwrap();
+    let queued = fixture
+        .call(
+            "team.task.save",
+            json!({
+                "session_id":session, "id":task_id, "expected_revision":revision,
+                "subject":subject, "status":"pending", "assignment_mode":"auto",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued["status"], "pending");
+    assert_eq!(queued["id"], json!(task_id));
+    assert_eq!(queued["owner_member_id"], Value::Null);
+    assert_eq!(queued["revision"], revision + 1);
+    assert_eq!(fixture.task(session, task_id).await, queued);
+    assert_eq!(
+        fixture.task_completions(session, task_id).await,
+        completions
+    );
+
+    // Recovery retains the explicit queue entry as a candidate. Do not start
+    // a coordinator or perform the second attempt after this recovery.
+    fixture.core.drain_runtime(Duration::from_secs(2)).await;
+    drop(fixture.core);
+    let mut store = Storage::open(&fixture.data, &workspace).unwrap();
+    let report = store.recover_team_dispatches("retry-cold-fixture").unwrap();
+    assert_eq!(
+        (
+            report.orphaned_dispatches,
+            report.orphaned_runs,
+            report.completions
+        ),
+        (0, 0, 0)
+    );
+    let candidate = store
+        .auto_dispatch_candidate(session, Some(&selection))
+        .unwrap()
+        .unwrap();
+    assert_eq!(json!(candidate.task), queued);
+    assert_eq!(candidate.member.id, member);
+    assert_eq!(store.member_runs(session, member).unwrap(), runs);
+    assert_eq!(
+        json!(store.completion_list(session, 10).unwrap()),
+        json!(completions)
+    );
+    assert_eq!(task_dispatches(&fixture.data, task_id), dispatches);
+    assert_eq!(dispatch_record(&fixture.data), original_dispatch);
+    assert_eq!(notice_consumer(&store), Some(consumed_by));
+    assert_eq!((fixture.mock.count(), fixture.mock.rejected()), counts);
 }
 
 #[tokio::test]

@@ -126,7 +126,7 @@ export PA_DEBUG_UI_TOKEN
 
 ### 3.3 会话日志缓存预算（`storage.journal_cache_max_bytes`）
 
-每工作区的 `Storage` 默认最多为已校验的事件集合记账 64 MiB（`67108864` 字节），最多缓存 4 个会话。用 `PA_STORAGE_JOURNAL_CACHE_MAX_BYTES` 覆盖预算，设为 `0` 可关闭缓存。小型、版本稳定的 `session.state` 窗口沿用已解码的事件缓存。大于该预算的日志首次仍逐条核验。每个工作区可额外保留最近一份精简状态投影，其序列化内容最多取 512 KiB 与配置预算两者的较小值。稳定文件、创建记录、标题、回执和提交链仍相符时，界面可直接复用投影。控制、运行、输入和审批另按当前状态读取。刚写完、缓存已关闭、投影超过上限或显式请求完整状态时，沿用逐条读取。业务记录、SQL 结果、在途请求和分配器还会影响整个进程的峰值。[状态页与单条正文实测](implementation/harness-memory-and-latency.md#read-path-evidence) · [工作台启动实测](implementation/harness-memory-and-latency.md#core-recovery-evidence)
+每工作区的 `Storage` 默认最多为已校验的事件集合记账 64 MiB（`67108864` 字节），最多缓存 4 个会话。用 `PA_STORAGE_JOURNAL_CACHE_MAX_BYTES` 覆盖预算，设为 `0` 可关闭缓存。`session.state` 窗口借用已为本代日志完成核验的整卷缓存。如果没有现成的读取证明，状态请求逐条核验并只提取所需事实。序列化文件大小可能远小于解码所需内存。每个工作区可额外保留最近一份精简状态投影，其序列化内容最多取 512 KiB 与配置预算两者的较小值。稳定文件、创建记录、标题、回执和提交链仍相符时，界面可直接复用投影。控制、运行、输入和审批另按当前状态读取。刚写完、缓存已关闭、投影超过上限或显式请求完整状态时，沿用逐条读取。业务记录、SQL 结果、在途请求和分配器还会影响整个进程的峰值。[状态页与单条正文实测](implementation/harness-memory-and-latency.md#read-path-evidence) · [工作台启动实测](implementation/harness-memory-and-latency.md#core-recovery-evidence)
 
 工作台对已读到末尾的 `session.transcript` 轮询可复用公开分页的核验结果，并保留空页的游标。[聊天空轮询实测](implementation/harness-memory-and-latency.md#transcript-idle-evidence)
 

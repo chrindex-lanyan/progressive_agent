@@ -8,7 +8,7 @@
 
 ## 1. 一眼看清现状
 
-**Linux x86_64 上已可用于有人监督的个人编码。** 可以从多工作区入口选项目，让主 Agent 改文件、跑测试、审批并回看结果。单文件和跨文件固定任务都已用真实程序和回环模型走通。将它用作主力工具，还要用真实常用模型核实成功率、返工、用时与费用；发布到其他平台另需实机验收。
+**Linux x86_64 上已可用于有人监督的个人编码。** 可以从多工作区入口选项目，让主 Agent 改文件、跑测试、审批并回看结果。单文件和跨文件固定任务都已用真实程序和回环模型走通。作为主力工具还要用真实常用模型核实成功率、返工、用时与费用。同一 Core 连续执行 306 个实际工具回合时，已发现常驻内存持续增长，见[长程测量与已修入口](harness-memory-and-latency.md#long-run-growth)。其他平台另需实机验收。
 
 <a id="goal-board"></a>
 
@@ -28,14 +28,14 @@
 | --- | --- | --- |
 | **首批，已验收公开事件分页** | Core 的 `session.events` 最近页与游标窗口从磁盘分段取数，保留已提交日志的核验 | 在 4 / 80 MiB 的停写会话核对事件、游标和页界，检查窗口外损坏并测量请求期峰值。稳定后重读相邻页的读取量约为 0.51 MiB。见[条件、实测和复跑方法](harness-memory-and-latency.md#core-memory-evidence) |
 | **启动与恢复，已验收五档夹具** | 已提交日志逐条核验，恢复共享一份已核验的会话事实 | 单个 80 MiB 会话、8,193 个小事件、8 个会话共 160 MiB 和有未完运行的场景都通过。[分阶段实测与限制](harness-memory-and-latency.md#core-recovery-evidence) |
-| **状态页与单条原文，已验收** | 状态逐条投影，稳定大卷保留一份有上限的状态事实。审批、输入和控制照常读取。单条原文按 ID 取回 | 80 MiB 停写会话的状态暖读从每次约 84 MB、2.18–2.33 秒降到 323 B、3.47–7.70 毫秒。已核对跨会话淘汰、超限重算、写后刷新、损坏和小卷原有速度。[状态与预览证据](harness-memory-and-latency.md#read-path-evidence) |
+| **状态页与单条原文，已验收** | 状态逐条投影，稳定大卷保留一份有上限的状态事实。审批、输入和控制照常读取。单条原文按 ID 取回 | 80 MiB 停写会话的状态暖读从每次约 84 MB、2.18–2.33 秒降到 323 B、3.47–7.70 毫秒。另在 306 回合的真实混合历史上修正冷读路线，第八次刷新 RSS 从 410,352 降为 67,040 KiB。已核对跨会话淘汰、超限重算、写后刷新、损坏和小卷原有速度。[状态与预览证据](harness-memory-and-latency.md#read-path-evidence) |
 | **聊天窗口追到末尾，已验收** | `session.transcript` 在已读到最后一条时复用公开分页已经核验的日志版本 | 80 MiB 会话的空轮询从每次约 84 MB 降至约 0.3 KB。新增消息、落后游标和晚绑定仍走各自的原有投影。[空轮询证据](harness-memory-and-latency.md#transcript-idle-evidence) |
 | **普通大卷追加** | 缓存关闭或日志超过既有预算时，对于无需全史前置校验的普通事件，从磁盘核验身份、回执和索引，健康索引仅写新尾 | 在同进程连续新增、完全相同重放、冲突重试、索引异常、另有数据库写者和并发换卷时验证真实提交结果。[追加验收](harness-memory-and-latency.md#append-evidence) |
 | **内存与响应后续** | 优先核对聊天非空页、持续写入时的停止与状态刷新，以及模型续跑构建。先用同一 release 进程持续追加并读取混合消息，描出内存增长曲线。随后覆盖完整导出、回放和多个活跃 worker | 在真实入口同时量峰值、冷暖延迟和读量。保持晚绑定、工具来源、模型上下文与既有记录一致。换算容量时分别记录唯一磁盘字节和累计 token。 |
 | **工作台入口与成员链接，已验收** | 设置中心可打开当前工作区的全局资料库。成员链接可恢复父工作区、会话、成员和历史页。宿主设置在各工作区读取同一修订 | 提交 `4691fa1`。真实 Firefox 在两个已打开工作区核对宿主设置及全局资料库读写授权，刷新成员页保留父会话草稿，跨区成员读取被拒绝。零工作区的宿主设置已验证。成员长历史数据见[成员观测](team-observation.md)，TO-03 的逐步用量覆盖与剩余范围见同页 |
-| **下一项工作台功能** | 在成员页打开最近一次运行，按步骤核对已记录的状态、用量和缺失证据 | 从现有成员读权限进入，限定每次返回的条数。切换运行时显示对应记录，旧数据缺字段时按已知情况展示。[成员观测目标](team-observation.md) |
+| **成员运行步骤，已交付** | 操作者可在成员页打开最近十次运行中的一项，查看每一步的准备、回复、失败及已报告用量 | `eb091de` 的 Firefox 走通查看步骤和切换成员，观察新增模型调用为零。深页按索引取 20 条和一条续页依据。全会话汇总及运行包络仍在待办。[成员运行明细](team-observation.md#member-run-steps) |
 | **待确定数据与权限** | 将工作区内的全局资料库迁为宿主共享、支持零工作区编辑；旧库同名条目的归属和迁移规则待定。图片及工具成果逐资产授权、跨区附件与成员主体授权（H-07 / R-04） | 在隔离副本确认同名条目归属和冲突处置后，再做两工作区一致读写和冷恢复。附件逐资产核对来源、目标、撤权及已存副本。扩大历史正文可见范围前确认哪些资料能再次送给模型 |
-| **已知缺陷** | RT-16 已交付派发跳过原因。余 3 项 P2。RT-14 的成员收件在发送失败时可能丢失、RT-15 的旧 Team 黑板响应超帧，联动 S-3；KB-06 的旧账本启动裁剪联动 S-2 | `414dc5e` 的真实 Firefox 显示跳过成员及原因，零额外派发和模型调用。余项从实际收件、帧内可达内容、旧账本边界验收。退役的两个删除烟测桩及其重复测试已清理（`8ae0fdf`），余 4 组共 8 个 P3。[逐项缺陷](../defects.md) |
+| **已知缺陷** | RT-16 已交付派发跳过原因。当前 4 项 P2。RT-19 追踪同一 Core 持续写读时的常驻增长。[持续运行实测](harness-memory-and-latency.md#long-run-growth)。RT-14 的成员收件在发送失败时可能丢失、RT-15 的旧 Team 黑板响应超帧，联动 S-3；KB-06 的旧账本启动裁剪联动 S-2 | `414dc5e` 的真实 Firefox 显示跳过成员及原因，零额外派发和模型调用。余项从实际收件、帧内可达内容、旧账本边界验收。退役的两个删除烟测桩及其重复测试已清理（`8ae0fdf`），余 4 组共 8 个 P3。[逐项缺陷](../defects.md) |
 | **依外部授权验收** | 真实模型固定编码任务及协议与缓存采样、产品 SSH 专用目标验收、可选 Office 转换 | 有专用账号、费用上限或目标授权后跑同组任务，记录补丁、原测试、耗时、返工和费用。SSH 核对范围、写入和撤权。Office 在目标环境验证。[验收条件](#real-acceptance-readiness) |
 | **存量决策按 S-3 → S-2 → S-1** | S-3 确定停写时未消费通知和在途工作的归属，S-2 盘点复杂 KB 功能及旧库，S-1 盘点直接读 JSONL 的实际消费者 | S-3 按原 ID 验证保全与回退，再决定是否停止新领取。S-2 保留双作用域与人工审核。S-1 保留按需导出、验证冷恢复。各阶段的切换须满足各自放行条件。[Tier 3 蓝图](../tier3-slimming-plan.md) |
 | **独立或冻结** | S-4 按现行分进程接入独立核对。公开协议样本、能力协商、会话历史授权、浏览器专项按新证据推进 | 用可复现的调用或真实界面结果验收。成员写权与通用审批、独立 KB 权限、成员/后台 SSH、远端主根和多平台按[完整范围](#next)排期。归档保留细则见第 3.3 节，暂停及取消项见第 6 节 |
@@ -62,7 +62,7 @@
 | 重跑既有内存、延迟和正确性检查 | [tests/native_workspace_service.rs](../../tests/native_workspace_service.rs)（`benchmark_idle_session_observations`，默认测空闲观察延迟，可指定事件数测读窗内存） · [tests/unit/core/session_history.rs](../../tests/unit/core/session_history.rs) · [tests/unit/storage/observation.rs](../../tests/unit/storage/observation.rs) · [tests/unit/storage/journal_cache_budget.rs](../../tests/unit/storage/journal_cache_budget.rs) · [tests/unit/runtime/state_window.rs](../../tests/unit/runtime/state_window.rs) |
 | 对照 DSH 的磁盘读路径 | 本机 `reference/deepseek-harness/`，源码版本 `841f76d3c5`。JSONL 的 `packages/session/session-persistence-jsonl/src/storage.ts` 在 `readCurrent` 中取整份事件再切片，读取实现在同包 `src/index.ts`。SQLite 的 `packages/session/session-persistence-sqlite/src/sqlite.ts` 调用同包 `resources/sql/store/events-in-range.sql` 读序号范围，同包 `src/cold.ts` 解码冷归档时累积事件。这里是源码观察，DSH 实际 RSS 尚未测量 |
 | 执行功能与文档回归 | [scripts/harness_baseline.py](../../scripts/harness_baseline.py) · [scripts/cache_baseline.py](../../scripts/cache_baseline.py) · [scripts/browser_smoke_member_observation.py](../../scripts/browser_smoke_member_observation.py) · [scripts/browser_smoke_workbench.py](../../scripts/browser_smoke_workbench.py) · [scripts/check_docs.py](../../scripts/check_docs.py) |
-| 读本机原始证据 | 启动与恢复 `tmp/core-recovery-20261206-jyd27ywr/summary.csv`，状态与预览 `tmp/core-observations-20261206-wuj7_okl/summary.csv`，成员历史 `tmp/member-history-20261206-_k2rxnq5/summary.json`。追加 `tmp/pa-append-414dc5e-measure/README.md`，状态暖读 `tmp/core-state-cache-20261206-n1l5_95c/`，聊天空轮询 `tmp/transcript-idle-20261206-ejoucsf1/`。每批冻结版本和重跑方法随同目录保存 |
+| 读本机原始证据 | 启动与恢复 `tmp/core-recovery-20261206-jyd27ywr/summary.csv`，状态与预览 `tmp/core-observations-20261206-wuj7_okl/summary.csv`，成员历史 `tmp/member-history-20261206-_k2rxnq5/summary.json`。追加 `tmp/pa-append-414dc5e-measure/README.md`，状态暖读 `tmp/core-state-cache-20261206-n1l5_95c/`，聊天空轮询 `tmp/transcript-idle-20261206-ejoucsf1/`。持续混合任务与分配器证据在 `tmp/core-growth-20261206-ytirjztf/` 和 `tmp/core-heap-20261206-eggxv0i7/`。每批冻结版本和重跑方法随同目录保存 |
 
 ### 长会话的实测入口
 
@@ -135,7 +135,7 @@
 
 | 跟踪项 | 状态 | 已经有什么 | 还缺什么 |
 | --- | --- | --- | --- |
-| **团队只读观测（TO-02b / TO-03）** | 进行中 | `team.member.observe` 双向翻页、实时刷新和可恢复的成员页链接已通过真实 Firefox 验收 | TO-02b 已完成至 65,536 条的[真实浏览器长历史验收](team-observation.md)。TO-03 的最近十次运行已显示逐步用量覆盖与派发轮次，尚缺单次运行的脱敏明细和全会话汇总 |
+| **团队只读观测（TO-02b / TO-03）** | 进行中 | `team.member.observe` 双向翻页、实时刷新和可恢复的成员页链接已通过真实 Firefox 验收 | TO-02b 已完成至 65,536 条的[真实浏览器长历史验收](team-observation.md)。TO-03 的最近十次运行已显示逐步用量覆盖与派发轮次，可按运行翻看已脱敏的步骤。尚缺运行包络以及全会话去重、继承和缺失证据的汇总 |
 | **H-07 附件与成果 / R-04 完整授权** | 部分实现 | 主工作区图片/四格式文档上传、解析、编辑副本、PDF/Office 预览、附加根文档/图片、同工作区单文档跨会话下载、跨工作区正文/文本产物授权 | 图片与工具成果逐资产跨会话授权、模型直接读取已授权附件、成员主体授权、跨工作区附件 |
 | **P-04 / H-15 完整多 Agent 团队** | 冻结扩展 | 成员只读工具（5–11 个）、自动/手动派发、受限重派、点对点消息（leader↔成员）与 `team.member.wait`、共享预算 | 成员写工具与通用审批、白名单外模型逐次确认、成员互发/广播、跨重启 `await/sleep` 与执行权恢复、成员暂停/修改/删除 |
 | **H-08 会话检索 / P-03 完整 KB** | 主会话已齐，成员冻结 | 主会话检索、完整 KB 软件范围、成员只读 KB 与新建/修改待审提案 | 成员全文检索与成员历史模型读取；成员集合候选、成员审核与成员独立全局 KB 授权 |

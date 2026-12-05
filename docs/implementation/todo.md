@@ -8,7 +8,7 @@
 
 ## 1. 一眼看清现状
 
-**Linux x86_64 上已可用于有人监督的个人编码。** 可以从多工作区入口选项目，让主 Agent 改文件、跑测试、审批并回看结果。单文件和跨文件固定任务都已用真实程序和回环模型走通。作为主力工具还要用真实常用模型核实成功率、返工、用时与费用。同一 Core 连续执行 306 个实际工具回合时，已发现常驻内存持续增长，见[长程测量与已修入口](harness-memory-and-latency.md#long-run-growth)。其他平台另需实机验收。
+**Linux x86_64 上已可用于有人监督的个人编码。** 可以从多工作区入口选项目，让主 Agent 改文件、跑测试、审批并回看结果。单文件和跨文件固定任务都已用真实程序和回环模型走通。作为主力工具还要用真实常用模型核实成功率、返工、用时与费用。同一 Core 连续执行 306 个实际工具回合，末段完整回合中位数已从 6.09 降到 3.57 秒，末点空闲 RSS 从 1,196.7 降到 990.4 MiB。新曲线仍随历史增长，见[长程测量与已修入口](harness-memory-and-latency.md#long-run-growth)。其他平台另需实机验收。
 
 <a id="goal-board"></a>
 
@@ -16,7 +16,7 @@
 
 本轮优先解决超长会话中打开工作区、刷新界面和继续写入时的内存增长与等待时间。个人编码工作台应支持累计数十亿至百亿 token 的会话，日常操作只在内存中保有当次所需窗口，较早正文按需从磁盘读取。真实模型任务的交付质量、返工及费用仍是升级为日常主力的另一项验收。[产品需求](../requirement/harness-functional-requirements.md#long-session-memory)
 
-这批代码用回环模型重新完成了单文件修复与跨文件修改。两项任务原测试均成功退出，目标文件内容、审批记录和回放均通过，原始报告在 `tmp/harness-baseline-dev-batch-fbc6fbcd/report.json`。
+这批代码用回环模型重新完成了单文件修复与跨文件修改。两项任务原测试均成功退出，目标文件内容、审批记录和回放均通过，原始报告在 `tmp/harness-baseline-final-7dv3gyv0/report.json`。
 
 工作区通过 `ssh 9700x_vm` 进入，绝对根为 `/home/lanyan/gitcode/progressive_agent`，当前开发分支为 `devel-cxy-scripts`。接手先在该根核对 `git status --short --branch` 和 `git log -1 --oneline`，再按下表选择一个批次。`tmp/progressive-agent-handoff.md` 记录已决定的存量边界，随本机工作区保存。
 
@@ -28,17 +28,19 @@
 | --- | --- | --- |
 | **首批，已验收公开事件分页** | Core 的 `session.events` 最近页与游标窗口从磁盘分段取数，保留已提交日志的核验 | 在 4 / 80 MiB 的停写会话核对事件、游标和页界，检查窗口外损坏并测量请求期峰值。稳定后重读相邻页的读取量约为 0.51 MiB。见[条件、实测和复跑方法](harness-memory-and-latency.md#core-memory-evidence) |
 | **启动与恢复，已验收五档夹具** | 已提交日志逐条核验，恢复共享一份已核验的会话事实 | 单个 80 MiB 会话、8,193 个小事件、8 个会话共 160 MiB 和有未完运行的场景都通过。[分阶段实测与限制](harness-memory-and-latency.md#core-recovery-evidence) |
-| **状态页与单条原文，已验收** | 状态逐条投影，稳定大卷保留一份有上限的状态事实。审批、输入和控制照常读取。单条原文按 ID 取回 | 80 MiB 停写会话的状态暖读从每次约 84 MB、2.18–2.33 秒降到 323 B、3.47–7.70 毫秒。另在 306 回合的真实混合历史上修正冷读路线，第八次刷新 RSS 从 410,352 降为 67,040 KiB。已核对跨会话淘汰、超限重算、写后刷新、损坏和小卷原有速度。[状态与预览证据](harness-memory-and-latency.md#read-path-evidence) |
+| **状态页与单条原文，已验收** | 状态逐条投影，稳定大卷保留一份有上限的状态事实。审批、输入和控制照常读取。单条原文按 ID 取回 | 80 MiB 停写会话的状态暖读从每次约 84 MB、2.18–2.33 秒降到 323 B、3.47–7.70 毫秒。另在 306 回合的真实混合历史上修正冷读路线，第八次刷新 RSS 从 410,352 降为 67,040 KiB。同库重启后 64 次状态刷新，后 32 次 RSS 共增加 16 KiB。已核对跨会话淘汰、超限重算、写后刷新、损坏和小卷原有速度。[状态与预览证据](harness-memory-and-latency.md#read-path-evidence) |
 | **聊天窗口追到末尾，已验收** | `session.transcript` 在已读到最后一条时复用公开分页已经核验的日志版本 | 80 MiB 会话的空轮询从每次约 84 MB 降至约 0.3 KB。新增消息、落后游标和晚绑定仍走各自的原有投影。[空轮询证据](harness-memory-and-latency.md#transcript-idle-evidence) |
-| **普通大卷追加** | 缓存关闭或日志超过既有预算时，对于无需全史前置校验的普通事件，从磁盘核验身份、回执和索引，健康索引仅写新尾 | 在同进程连续新增、完全相同重放、冲突重试、索引异常、另有数据库写者和并发换卷时验证真实提交结果。[追加验收](harness-memory-and-latency.md#append-evidence) |
-| **内存与响应后续** | 优先核对聊天非空页、持续写入时的停止与状态刷新，以及模型续跑构建。先用同一 release 进程持续追加并读取混合消息，描出内存增长曲线。随后覆盖完整导出、回放和多个活跃 worker | 在真实入口同时量峰值、冷暖延迟和读量。保持晚绑定、工具来源、模型上下文与既有记录一致。换算容量时分别记录唯一磁盘字节和累计 token。 |
+| **普通大卷追加，已验收** | 缓存关闭或日志超过既有预算时，对于无需全史前置校验的普通事件，从磁盘核验身份、回执和索引，健康索引仅写新尾 | 在同进程连续新增、完全相同重放、冲突重试、索引异常、另有数据库写者和并发换卷时验证真实提交结果。[追加验收](harness-memory-and-latency.md#append-evidence) |
+| **内存与响应后续** | 优先核对聊天非空页、持续写入时的停止与状态刷新，以及模型续跑构建。已取得同一 release 进程的 306 回合增长曲线。下一步按模型请求和快照构建分解整轮的全史读量。非空聊天页须在同一次扫描中处理引用。之后覆盖完整导出、回放及多个活跃 worker | 在真实入口同时量峰值、冷暖延迟和读量。保持晚绑定、工具来源、模型上下文与既有记录一致。换算容量时分别记录唯一磁盘字节和累计 token。 |
 | **工作台入口与成员链接，已验收** | 设置中心可打开当前工作区的全局资料库。成员链接可恢复父工作区、会话、成员和历史页。宿主设置在各工作区读取同一修订 | 提交 `4691fa1`。真实 Firefox 在两个已打开工作区核对宿主设置及全局资料库读写授权，刷新成员页保留父会话草稿，跨区成员读取被拒绝。零工作区的宿主设置已验证。成员长历史数据见[成员观测](team-observation.md)，TO-03 的逐步用量覆盖与剩余范围见同页 |
 | **成员运行步骤，已交付** | 操作者可在成员页打开最近十次运行中的一项，查看每一步的准备、回复、失败及已报告用量 | `eb091de` 的 Firefox 走通查看步骤和切换成员，观察新增模型调用为零。深页按索引取 20 条和一条续页依据。全会话汇总及运行包络仍在待办。[成员运行明细](team-observation.md#member-run-steps) |
 | **待确定数据与权限** | 将工作区内的全局资料库迁为宿主共享、支持零工作区编辑；旧库同名条目的归属和迁移规则待定。图片及工具成果逐资产授权、跨区附件与成员主体授权（H-07 / R-04） | 在隔离副本确认同名条目归属和冲突处置后，再做两工作区一致读写和冷恢复。附件逐资产核对来源、目标、撤权及已存副本。扩大历史正文可见范围前确认哪些资料能再次送给模型 |
-| **已知缺陷** | RT-16 已交付派发跳过原因。当前 4 项 P2。RT-19 追踪同一 Core 持续写读时的常驻增长。[持续运行实测](harness-memory-and-latency.md#long-run-growth)。RT-14 的成员收件在发送失败时可能丢失、RT-15 的旧 Team 黑板响应超帧，联动 S-3；KB-06 的旧账本启动裁剪联动 S-2 | `414dc5e` 的真实 Firefox 显示跳过成员及原因，零额外派发和模型调用。余项从实际收件、帧内可达内容、旧账本边界验收。退役的两个删除烟测桩及其重复测试已清理（`8ae0fdf`），余 4 组共 8 个 P3。[逐项缺陷](../defects.md) |
+| **已知缺陷** | RT-16 已交付派发跳过原因。当前 4 项 P2。RT-19 追踪同一 Core 持续写读时的常驻增长。[持续运行实测](harness-memory-and-latency.md#long-run-growth)。RT-14 的成员收件在发送失败时可能丢失、RT-15 的旧 Team 黑板响应超帧，联动 S-3；KB-06 的旧账本启动裁剪联动 S-2 | `414dc5e` 的真实 Firefox 显示跳过成员及原因，零额外派发和模型调用。余项从实际收件、帧内可达内容、旧账本边界验收。退役的两个删除烟测桩及其重复测试已清理（`8ae0fdf`）。`cde166f` 再删除 3 条锁定源码拼写、选择器和缩进的断言，真实 Firefox 已覆盖对应操作。余 4 组共 8 个 P3。[逐项缺陷](../defects.md) |
 | **依外部授权验收** | 真实模型固定编码任务及协议与缓存采样、产品 SSH 专用目标验收、可选 Office 转换 | 有专用账号、费用上限或目标授权后跑同组任务，记录补丁、原测试、耗时、返工和费用。SSH 核对范围、写入和撤权。Office 在目标环境验证。[验收条件](#real-acceptance-readiness) |
 | **存量决策按 S-3 → S-2 → S-1** | S-3 确定停写时未消费通知和在途工作的归属，S-2 盘点复杂 KB 功能及旧库，S-1 盘点直接读 JSONL 的实际消费者 | S-3 按原 ID 验证保全与回退，再决定是否停止新领取。S-2 保留双作用域与人工审核。S-1 保留按需导出、验证冷恢复。各阶段的切换须满足各自放行条件。[Tier 3 蓝图](../tier3-slimming-plan.md) |
 | **独立或冻结** | S-4 按现行分进程接入独立核对。公开协议样本、能力协商、会话历史授权、浏览器专项按新证据推进 | 用可复现的调用或真实界面结果验收。成员写权与通用审批、独立 KB 权限、成员/后台 SSH、远端主根和多平台按[完整范围](#next)排期。归档保留细则见第 3.3 节，暂停及取消项见第 6 节 |
+
+下批可并行接两件事。Core 先定位每次实际模型请求为生成上下文和快照分别读取了多少旧数据，以完整回合的延迟和同一进程的增长判断是否保留改动。产品功能优先补齐成员最近运行到对应记录的定位，让操作者能核对某一步为何失败。全会话汇总须区分重试、继承和缺失用量。若已有获准的常用模型和预算，先跑两项固定编码任务，按真实返工情况调整优先级。
 
 ### 每批执行约束
 
@@ -59,6 +61,7 @@
 | 读产品目标、存量决定与历史证据 | [docs/requirement/harness-functional-requirements.md](../requirement/harness-functional-requirements.md) · [docs/architecture-review.md](../architecture-review.md) · [docs/tier3-slimming-plan.md](../tier3-slimming-plan.md) · [docs/implementation/harness-readiness-20261206.md](harness-readiness-20261206.md) · `tmp/progressive-agent-handoff.md` |
 | 查功能契约、缺陷与验收方法 | [docs/implementation/sessions.md](sessions.md) · [docs/design/context-governance-20261031.md](../design/context-governance-20261031.md) · [docs/defects.md](../defects.md) · [docs/development.md](../development.md) |
 | 查 Core 实际读写 | [src/core.rs](../../src/core.rs)（`session.events`） · [src/storage/journal.rs](../../src/storage/journal.rs)（`event_tail`、`event_page`） · [src/storage/journal_pages.rs](../../src/storage/journal_pages.rs)（按需读事件页、逐条核验） · [src/storage/journal_recovery.rs](../../src/storage/journal_recovery.rs)（启动核对与索引修复） · [src/storage.rs](../../src/storage.rs) · [src/storage/open.rs](../../src/storage/open.rs) · [src/runtime.rs](../../src/runtime.rs)（`hydrate`、`state_window`） · [src/runtime/recovery.rs](../../src/runtime/recovery.rs) · [src/exports.rs](../../src/exports.rs) |
+| 查当前模型请求与工作台成员操作 | [src/runtime/runner.rs](../../src/runtime/runner.rs) · [src/context.rs](../../src/context.rs) · [src/storage/team_observation.rs](../../src/storage/team_observation.rs) · [plugins/webui/static/views/team-observer.mjs](../../plugins/webui/static/views/team-observer.mjs) · [成员观测与现有数据范围](team-observation.md#member-run-steps) |
 | 重跑既有内存、延迟和正确性检查 | [tests/native_workspace_service.rs](../../tests/native_workspace_service.rs)（`benchmark_idle_session_observations`，默认测空闲观察延迟，可指定事件数测读窗内存） · [tests/unit/core/session_history.rs](../../tests/unit/core/session_history.rs) · [tests/unit/storage/observation.rs](../../tests/unit/storage/observation.rs) · [tests/unit/storage/journal_cache_budget.rs](../../tests/unit/storage/journal_cache_budget.rs) · [tests/unit/runtime/state_window.rs](../../tests/unit/runtime/state_window.rs) |
 | 对照 DSH 的磁盘读路径 | 本机 `reference/deepseek-harness/`，源码版本 `841f76d3c5`。JSONL 的 `packages/session/session-persistence-jsonl/src/storage.ts` 在 `readCurrent` 中取整份事件再切片，读取实现在同包 `src/index.ts`。SQLite 的 `packages/session/session-persistence-sqlite/src/sqlite.ts` 调用同包 `resources/sql/store/events-in-range.sql` 读序号范围，同包 `src/cold.ts` 解码冷归档时累积事件。这里是源码观察，DSH 实际 RSS 尚未测量 |
 | 执行功能与文档回归 | [scripts/harness_baseline.py](../../scripts/harness_baseline.py) · [scripts/cache_baseline.py](../../scripts/cache_baseline.py) · [scripts/browser_smoke_member_observation.py](../../scripts/browser_smoke_member_observation.py) · [scripts/browser_smoke_workbench.py](../../scripts/browser_smoke_workbench.py) · [scripts/check_docs.py](../../scripts/check_docs.py) |
@@ -74,7 +77,7 @@
 | <a id="transcript-idle-evidence"></a>[聊天记录](harness-memory-and-latency.md#transcript-idle-evidence) | 已到末尾的轮询与非空页的实际占用 |
 | <a id="append-evidence"></a>[大卷追加与停止](harness-memory-and-latency.md#append-evidence) | 八次连续写、重放和实际停止延迟 |
 
-工作区交接时另修复了一次可复现的存储锁延迟释放。团队调度器现在在原停机时限内等正在执行的存储操作完成，再移交实例锁。故意不响应取消的调用仍受原超时控制。`7565073` 的 Rust 工作区 33 个测试目标共 2,893 项通过、22 项忽略，严格 Clippy、格式和 1,539 项前端检查通过。两个固定编码任务均实际改好目标文件并通过原测试。
+工作区交接时曾复现存储锁延迟释放。`7565073` 让调度器在原停机时限内等正在执行的存储操作完成，再移交实例锁。最终产品提交 `cde166f` 的 Rust 格式、严格 Clippy、33 个测试目标均通过，共 2,893 项通过、原有 22 项忽略。前端 1,540 项、Python 脚本 554 项、DeepSeek 插件 9 项通过。成员旅程通过 24 项真实 Firefox 检查，两项固定编码任务均通过原测试、审批与回放核对。原始收据在 `tmp/final-rust-gates-cde166f/summary.json`、`tmp/final-nonrust-7dv3gyv0/summary.json` 和 `tmp/harness-baseline-final-7dv3gyv0/report.json`。脚本首轮有一项分组编码用例退出 5，同期正在重建产品。随后该场景连续四次通过，含完整套件，首次异常原因未复现。
 
 ### 上一批交付（分支基线）
 

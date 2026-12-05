@@ -44,7 +44,7 @@
 
 #### `[P2] DEF-RT-19` 长任务持续写读时 Core 的常驻内存增长
 
-同一个 Linux release worker 在一个会话里反复提交输入、执行真实 `file.read`、取得模型回执并压缩。保持一个活动会话，空闲 RSS 在第 57 回合约 155 MiB、第 118 回合约 278 MiB，仍继续增长。当前任务追踪哪些内存属于业务状态、暂时构建的历史或分配器保留。验收沿用同一负载，同时比对增长曲线、实际读写与回合延迟。[持续运行的测量记录](implementation/harness-memory-and-latency.md#long-run-growth)
+同一个 Linux release worker 在一个会话里反复提交输入、执行真实 `file.read`、取得模型回执并压缩。同一 306 回合负载上，正式修复版的末点空闲 RSS 从 1,196.7 降到 990.4 MiB，末段回合中位耗时从 6.09 降至 3.57 秒。新版在第 118、246、306 回合为 329.1、856.0、990.4 MiB，仍在增长，部分中档状态暖读变慢。当前任务追踪哪些内存属于业务状态、暂时构建的历史或分配器保留。验收沿用同一负载，同时比对增长曲线、实际读写与回合延迟。[持续运行的测量记录](implementation/harness-memory-and-latency.md#long-run-growth)
 
 #### `[P3] DEF-RT-18` 延后项（3 项）
 - **`Defer`**（3 项）：`TA-005` 黑板共享读锁、`TA-006` 成员暂停/更新/删除接口、[runner.rs:1144,1214](../src/runtime/runner.rs#L1144) 抢占白耗 `rounds_started`。

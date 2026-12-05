@@ -4702,16 +4702,14 @@ async fn leader_wait_timeout_leaves_the_child_running_for_background_completion(
         )
         .await
         .unwrap();
-    let run_id: Uuid = serde_json::from_value(
-        listed
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["id"] == delivery["id"])
-            .unwrap()["run_id"]
-            .clone(),
-    )
-    .unwrap();
+    let receipt = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == delivery["id"])
+        .unwrap();
+    assert!(receipt["injected_at"].is_string());
+    let run_id: Uuid = serde_json::from_value(receipt["run_id"].clone()).unwrap();
     f.mock.push(calls_message(vec![call(
         "short-wait",
         "team_member_wait",
@@ -4732,12 +4730,89 @@ async fn leader_wait_timeout_leaves_the_child_running_for_background_completion(
     assert_eq!(result["result"]["status"], "timed_out");
     assert_eq!(result["result"]["target"]["run_id"], json!(run_id));
     assert_eq!(f.run_evidence(run_id)["status"], "running");
+    assert_eq!(
+        f.call("team.completion.list", json!({"session_id":session}))
+            .await
+            .unwrap(),
+        json!([])
+    );
     gate.add_permits(1);
     f.wait_count(4).await;
-    let content = f.mock.request(3)["messages"].to_string();
+
+    let completions = f
+        .call("team.completion.list", json!({"session_id":session}))
+        .await
+        .unwrap();
+    assert_eq!(completions.as_array().unwrap().len(), 1);
+    let completion = &completions[0];
+    assert_eq!(f.run_evidence(run_id)["status"], "completed");
+    assert_eq!(completion["run_id"], json!(run_id));
+    assert_eq!(completion["member_id"], json!(member));
+    assert!(completion["task_id"].is_null());
+    assert_eq!(completion["status"], "completed");
+    assert_eq!(completion["summary"], "Finished after the wait timed out.");
+    let notice_id = completion["id"].as_str().unwrap();
+    assert_ne!(completion["id"], delivery["id"]);
+    assert_eq!(completion["notice_input_id"], notice_id);
+
+    let team = f
+        .call("team.get", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let leader_id = team["leader"]["id"].as_str().unwrap();
+    let messages = f
+        .call(
+            "team.message.list",
+            json!({"session_id":session,"member_id":leader_id}),
+        )
+        .await
+        .unwrap();
+    let notice = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["id"] == notice_id)
+        .expect("completion has a message to the leader");
+    assert_eq!(notice["recipient_member_id"], leader_id);
+    assert_eq!(notice["sender_member_id"], json!(member));
+    let content = notice["content"].as_str().unwrap();
+    let payload: Value = serde_json::from_str(content).unwrap();
+    assert_eq!(payload["kind"], "member_message_completion");
+    assert_eq!(payload["run_id"], completion["run_id"]);
+    assert_eq!(payload["status"], completion["status"]);
+    assert_eq!(payload["untrusted_summary"], completion["summary"]);
+
+    // The next main request reaches the mock only after the input's snapshot commits.
+    let state = f
+        .call("session.state", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let input = state["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|input| input["id"] == notice_id)
+        .expect("completion has a durable main-session input");
+    assert_eq!(input["operation_id"], notice_id);
+    assert_eq!(input["origin"], "team_message");
+    assert_eq!(input["content"], content);
+    assert!(input["consumed_by"].is_string());
+    assert_eq!(notice["consumed_by"], input["consumed_by"]);
+    let request = f.mock.request(3);
+    assert_eq!(request["model"], "team-tools-wire");
+    let header = format!("[Harness-added metadata: source=team_message; message_id={notice_id};");
     assert!(
-        content.contains("member_message_completion")
-            && content.contains("Finished after the wait timed out.")
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with(&header) && text.ends_with(content))
+            }),
+        "the exact completion notice must reach the main request: {request}"
     );
 }
 

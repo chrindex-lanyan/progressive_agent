@@ -10,23 +10,91 @@
 
 **Linux x86_64 上已可用于有人监督的个人编码。** 可以从多工作区入口选项目，让主 Agent 改文件、跑测试、审批并回看结果。单文件和跨文件固定任务都已用真实程序和回环模型走通。将它用作主力工具，还要用真实常用模型核实成功率、返工、用时与费用；发布到其他平台另需实机验收。
 
-## 2. 当前排期与未完成事项
+<a id="goal-board"></a>
 
-| 事项 | 当前已有 | 还要交付或决定 |
+## 2. 持续开发目标板
+
+本轮首先解决超长会话让 Core 随整份历史增长的内存占用。个人编码工作台应支持累计数十亿至百亿 token 的会话，日常操作只在内存中保有当次所需窗口，较早正文按需从磁盘读取。真实模型任务的交付质量、返工及费用仍是升级为日常主力的另一项验收。[产品需求](../requirement/harness-functional-requirements.md#long-session-memory)
+
+工作区通过 `ssh 9700x_vm` 进入，绝对根为 `/home/lanyan/gitcode/progressive_agent`，当前开发分支为 `devel-cxy-scripts`。接手先在该根核对 `git status --short --branch` 和 `git log -1 --oneline`，再按下表选择一个批次。`tmp/progressive-agent-handoff.md` 记录已决定的存量边界，随本机工作区保存。
+
+### 批次与验收
+
+| 优先与依赖 | 交付目标 | 完成标准 |
 | --- | --- | --- |
-| 真实任务与外部环境验收 | 本地固定编码任务、Firefox 主流程和工作台回归，产品 SSH 的本地受控回归 | 用获准模型跑同一组任务并留存补丁、原测试和开销；在专用 SSH 目标验证授权读写和撤权。可选 Office 转换只在实际交付目标上验。前置条件见[真实验收](#real-acceptance-readiness) |
-| 工作区 / 全局资料库 | 工作区「⋯ → 工作区管理 → 打开工作区资料库」，双作用域面板、现行读写授权和模型提案审核 | 设置中心直达全局资料库；宿主共享存储、跨项目一致读写及零工作区可编辑。现有工作区库中的同名全局条目如何迁入，需先确定归属与冲突处理 |
-| 成员只读观测 TO-02b / TO-03 | 可切换成员，逐页向前、向后浏览，亦可一键回最新；阅读使用现有只读接口 | 可恢复深链接、真正长历史的堆占用和首屏延迟；按运行查询步骤及会话汇总的重试、缺失口径。另一个承载面板有需求再做。[成员观测计划](team-observation.md) |
-| 工作台通用设置与交互 | 已有宿主设置、分区配置入口、工作区选取和会话工具 | 按零工作区配置、多个已开工作区读回同版设置逐项核实。布局、图标和反馈按高频使用问题收口。[工作台设计](../design/workspace-host.md) |
-| 附件与历史授权 H-07 / R-04 | 主工作区图片与文档、同区原文读取、跨区来源冻结及撤权 | 图片与工具成果逐资产授权、模型读取已授权附件、跨区附件和成员主体授权。扩大历史正文范围前需确定哪些内容可被再次送给模型 |
-| 已登记的 4 项 P2 | 旧团队、资料库均仍有使用者 | 成员收件在发送失败时可能丢失（RT-14）；旧团队黑板大响应会超 IPC 帧（RT-15）；自动派发跳过原因在 UI 不可见（RT-16）；旧 KB 账本积压未在启动时裁剪（KB-06）。另列 5 组、共 9 个 P3 子项。[缺陷清单](../defects.md) |
-| 存量与架构取舍 S-3 / S-2 / S-1 | 个人计划、默认会话黑板、轻量委派已交付。旧 Team 候选已做合成保全演练 | S-3 须明确停写时未消费通知等存量的归属，按原 ID 核对在途工作并验证回退，之后才有条件停止新领取。S-2 须确认复杂 KB 功能的实际使用和旧库处置；S-1 须盘点直接读取 JSONL 的消费者，保留按需导出并验证恢复。Core、WebUI 和隔离 worker 继续分进程。[取舍与依赖](../tier3-slimming-plan.md) |
-| 冻结及条件性需求 | 主会话编码、成员只读工具、现有审批均可继续使用 | 成员写工具与审批、成员互发及执行恢复、成员全文历史和独立 KB 权限、SSH 成员/后台/远端主根、其他平台见[完整范围](#next)。归档 90 天的产品细节和真实缓存采样见第 3.3 节 |
-| 独立跟踪项 | 已有协议样本、能力协商、历史收回与浏览器旅程各自的验收证据 | 有新增公开样本再补协议适配；仅对可复现的协商重复或能力缺口改动。会话历史扩权待决定，浏览器专项按新增用户行为选跑。长期候选见第 6 节 |
+| **首批，已验收公开事件分页** | Core 的 `session.events` 最近页与游标窗口从磁盘分段取数，保留已提交日志的核验 | 在 4 / 80 MiB 的停写会话核对事件、游标和页界，检查窗口外损坏并测量请求期峰值。稳定后重读相邻页的读取量约为 0.51 MiB。见[条件、实测和复跑方法](#core-memory-evidence) |
+| **内存后续** | 分开处理打开 worker 时的恢复与索引、`session.transcript`、`session.state`、追加事件、模型续跑与上下文构建，以及完整导出/回放 | 先在读多写少和大量小事件两类历史上定位最大的常驻或瞬时分配，按实测影响推进。逐入口验证窗口边界、跨会话总占用、恢复与导出的原有结果。每次注明仍需全量保留或扫描的路径 |
+| **可并行的一批界面功能** | 有工作区时从设置中心直达全局资料库，成员只读观测支持可恢复深链接（TO-02b），核对宿主设置同步 | 两个工作区验证读写授权与草稿。刷新链接后回到原会话、成员与页面。零工作区能修改宿主配置，两个已开工作区读回同版设置。成员长历史另测首屏与堆。TO-03 的逐运行步骤、重试和缺失口径另外验收。[成员观测](team-observation.md) · [工作台设计](../design/workspace-host.md) |
+| **待确定数据与权限** | 全局资料库由宿主共享、零工作区可编辑。图片及工具成果逐资产授权、跨区附件与成员主体授权（H-07 / R-04） | 在隔离副本确认同名条目归属和冲突处置后，再做两工作区一致读写和冷恢复。附件逐资产核对来源、目标、撤权及已存副本。扩大历史正文可见范围前确认哪些资料能再次送给模型 |
+| **按已知影响修复** | 4 项 P2。RT-16 的派发跳过原因可单独呈现。RT-14 的成员收件可能在发送失败时丢失、RT-15 的旧 Team 黑板响应超帧，联动 S-3 取舍，KB-06 的旧账本启动裁剪联动 S-2 | 从实际收件结果、帧内可达内容、UI 原因或账本界限验证对应项。5 组共 9 个 P3 保持各自原状态。[逐项缺陷](../defects.md) |
+| **依外部授权验收** | 真实模型固定编码任务及协议与缓存采样、产品 SSH 专用目标验收、可选 Office 转换 | 有专用账号、费用上限或目标授权后跑同组任务，记录补丁、原测试、耗时、返工和费用。SSH 核对范围、写入和撤权。Office 在目标环境验证。[验收条件](#real-acceptance-readiness) |
+| **存量决策按 S-3 → S-2 → S-1** | S-3 确定停写时未消费通知和在途工作的归属，S-2 盘点复杂 KB 功能及旧库，S-1 盘点直接读 JSONL 的实际消费者 | S-3 按原 ID 验证保全与回退，再决定是否停止新领取。S-2 保留双作用域与人工审核。S-1 保留按需导出、验证冷恢复。各阶段的切换须满足各自放行条件。[Tier 3 蓝图](../tier3-slimming-plan.md) |
+| **独立或冻结** | S-4 按现行分进程接入独立核对。公开协议样本、能力协商、会话历史授权、浏览器专项按新证据推进 | 用可复现的调用或真实界面结果验收。成员写权与通用审批、独立 KB 权限、成员/后台 SSH、远端主根和多平台按[完整范围](#next)排期。归档保留细则见第 3.3 节，暂停及取消项见第 6 节 |
 
-现阶段可独立推进的是有工作区时从设置中心直达全局资料库，以及把成员观测恢复到原会话、成员与分页位置的深链接。两项都可用隔离工作区验收。决定是否日常使用的首要外部证据仍是真实模型完成固定任务的结果。
+<a id="core-memory-evidence"></a>
 
-### 本批交付
+### 公开事件分页的内存验收与实测
+
+产品提交 `5ea3ce9` 将公开事件页改为边核验边取页。在批前版本 `cc7d56a`，首次读取可先将整份日志解码为事件集合，再截取应答。含尾页、游标与日志完整性的 20 项针对性回归，以及真实 Firefox 的 143 项 Core 专项检查已通过。 本批全仓 Rust 测试通过 2,892 项，22 项默认忽略。格式、严格 Clippy 和文档链接检查均通过。
+
+- **功能边界。** `tail: true` 返回最近一页，前向请求从字符串 `after_seq` 所指的已读位置继续。沿用各自的条数限制。最近页和 `window: true` 的前向页沿用 512 KiB 的选页预算，首条合法大事件可独占一页。显式未开启窗口的前向客户端沿用原条数与游标合同。
+- **常驻与临时预算。** 现行单个 `Storage` 的已核验日志缓存默认合计 64 MiB、最多 4 份。首批读取事件正文所需的临时内存应限于选中页、当前已限长的记录及必要缓冲。后续用同一 worker 多会话和多 worker 同时读的两组场景核算缓存、索引及运行时占用，给出每进程及活动进程合计的预算，验证切换后回收旧窗口。
+- **固定夹具。** 在独立临时工作区用 `Storage::append` 写入 16 或 320 条各含 256 KiB 正文的 `audit.note`，另有一条创建事件。两档均停写并等文件版本稳定，再分别启动旧、新工作进程。每次请求上限为 32 条，逐次核对最近页、`after_seq="1"` 的前向页、同页重读与下一页的正文、序号及游标。每页选中一条大事件。
+- **读数方法。** 工作进程就绪时先记 Linux `VmRSS` 和启动至今的 `VmHWM`。每次 RPC 前向 `/proc/<pid>/clear_refs` 写 `5` 重置该进程的高水位，随后记录读前 RSS 与读后高水位，两者之差为这次请求新增的 RSS。用 `/proc/<pid>/io` 的 `rchar` 差衡量进程收到的读取字节，其中可包含操作系统页缓存命中。两档首次尾页新增 RSS 的差暂以 16 MiB 为调查线，这是固定夹具的工程选择。
+
+**工作台实测，2026-12-06。** 用 `b1867a8` 的同一基准程序分别启动 `cc7d56a` 和 `5ea3ce9` 的 Linux 调试构建。下表旧版在左，新版在右，内存单位为 KiB。
+
+| 唯一日志字节（含创建事件） | 工作进程就绪时 RSS | 启动至就绪的峰值 | 首次尾页新增 RSS |
+| --- | ---: | ---: | ---: |
+| 4,200,024 B（17 条） | 57,756 → 60,196 | 58,928 → 61,336 | 6,388 → 1,340 |
+| 83,988,306 B（321 条） | 196,392 → 197,608 | 216,480 → 218,012 | 1,736 → 2,084 |
+
+两档候选版新增 RSS 相差 744 KiB，低于本夹具的 16 MiB 调查线。相同旧版 80 MiB 首次尾页在前一轮曾增加 84,904 KiB，本轮只增加 1,736 KiB。分配器可能复用启动时已驻留的内存，RSS 增量单独无法测出一次请求分配了多少正文。独立的 `--legacy-single-workspace` 入口也观察到旧版读取约 84 MB 时 RSS 只增约 2 MiB。
+
+80 MiB 的首次尾页在两版都读取 83,988,612 B，耗时约 2.64 秒。其后的靠前游标、同页重读和下一页，旧版每次读 83,988,630 B，耗时 2.56–2.72 秒，新版每次读 532,804 B，耗时 19.49–21.56 毫秒。4 MiB 小卷在旧版可留在完整缓存中，原热读只计 324 B，新版按页读 532,804 B。文件持续追加、文件版本尚不稳定、跨会话轮换或跳到很深的游标时，仍可能反复扫描整卷或较长前缀。大量小事件、多会话总预算及累计数十亿至百亿 token 的会话仍待实测。
+
+同一份物理日志分别从两个版本读回。两种规模各四次请求，8 组完整应答（含正文、ID 和游标）的 SHA-256 全部一致。另一独立工作进程在约 80 MiB 的稳定日志上连续读同一页 128 次，所有应答散列相同。第 64、96、128 次的 RSS 为 204,852、205,116、205,116 KiB，这三次高水位都为 206,116 KiB，停读三秒后 RSS 仍为 205,116 KiB。这个读数描述重复访问后半段的占用，长期运行仍待单独验收。本机同一实测目录保存了 `legacy-{before,final}-{16,320}.json` 和 `hot-128.json`。
+
+在仓库根运行以下命令。对比旧版时仍用含此基准的工作树，将 `PA_BENCH_CORE` 指向单独保留的旧版可执行文件。此次原始日志在本机 `tmp/core-memory-20261206-k5f4wvlu/final-{before,after}-{16,320}.log`。 同目录保留复核用的冻结程序、夹具与原始读数，共占磁盘约 465 MiB。
+
+```bash
+cargo build --offline --locked -p progressive_agent --bin progressive-agent
+for notes in 16 320
+do
+    TMPDIR="$PWD/tmp" PA_BENCH_WINDOW_NOTES="$notes" \
+        PA_BENCH_CORE="$PWD/target/debug/progressive-agent" \
+        cargo test --offline --locked -p progressive_agent --test native_workspace_service \
+        benchmark_idle_session_observations -- --ignored --exact --nocapture --test-threads=1
+done
+```
+
+**下一批先处理打开存储。** 临时探针在独立进程中仅调用 `Storage::open`。4,199,904 B 和 83,987,274 B 两份日志的进程起始 RSS 均为 3,460 KiB，打开时峰值分别为 13,056 和 92,580 KiB，返回后 RSS 为 8,752 和 9,172 KiB（168 毫秒、2.54 秒）。本机 `tmp/core-memory-20261206-k5f4wvlu/storage-open-{16,320}.log` 保留原始结果。
+
+worker 在 `src/main.rs` 打开 `Storage` 时，`src/storage/open.rs::open_with_workspace_id` 调用 `reconcile`。其中 `src/storage.rs::finish_operation_journal` 调用 `scan_journal_controlled` 收集整卷事件正文，`reconcile` 另保留所有会话已见事件 ID。接着对已完整提交的普通会话流式核对回执、标题和派生索引，分别复测打开存储与运行时恢复的高水位。复用 `tests/unit/storage/observation.rs` 验证缺失或错归属的索引可修复、同一事件 ID 跨会话重用会在推进回执前被拒绝。沿用创建恢复、持久化屏障和未确认残尾的隔离行为。在同一 4/80 MiB 夹具复测存储打开峰值，另用大量小事件检查 ID 占用。`src/runtime/recovery.rs::recover` 随后仍有完整历史读取，单列其占用与停止、审批、未决调用的恢复结果。
+
+### 每批执行约束
+
+1. **禁止过度防御。** 在不可信输入、权限、磁盘完整性和外部协议边界检查。已有验证结果只在其有效范围内复用，删减重复核验时用原有损坏或撤权用例核对实际结果。
+2. **禁止过度设计。** 从能复现的实际调用路径开始，优先用现有日志、游标、分页和核验机制。新增层、缓存、配置项或存储迁移须对应本批可观察的需求和失效边界。
+3. **禁止过度测试。** 复用既有路径和夹具，新增检查只保护具体行为或已经复现的回归。权限、幂等、未知副作用、恢复完整性继续由能发现对应错误的用例验证。
+4. **批量交付与子智能体分工。** 把可独立验证的改动分给实现、量测或文档子智能体，写入范围互不重叠。主会话接收路径、命令、结果及未覆盖范围。集中审查整批 diff 后统一跑受影响的门禁，通过后在开发分支本地提交，记录下批入口。
+5. **保全用户已决定的行为。** 个人 Plan/Tasknode、默认会话黑板、显式轻量委派继续可用。Core 与 WebUI 分进程，保留鉴权、Host/worker 与工作区隔离。会话原文依来源显式读取，跨区授权、目标冻结及撤权在每次使用时生效。内存回收后仍可按原 ID 查回历史。
+6. **验收环境与数据。** 当前批次使用自建合成库、回环服务与受控进程。真实模型或产品 SSH、旧数据迁改及入口退役各循已有授权和取舍，效果未知的工具调用保留原记录待核对。交接区分本次实测、已有证据、未验和冻结。
+
+### 接手时打开哪些文件
+
+以下路径相对 `/home/lanyan/gitcode/progressive_agent`。先确定入口和对应测试，再按符号查调用方。
+
+| 用途 | 仓库相对路径 |
+| --- | --- |
+| 读产品目标、存量决定与历史证据 | [docs/requirement/harness-functional-requirements.md](../requirement/harness-functional-requirements.md) · [docs/tier3-slimming-plan.md](../tier3-slimming-plan.md) · [docs/implementation/harness-readiness-20261206.md](harness-readiness-20261206.md) · `tmp/progressive-agent-handoff.md` |
+| 查功能契约、缺陷与验收方法 | [docs/implementation/sessions.md](sessions.md) · [docs/design/context-governance-20261031.md](../design/context-governance-20261031.md) · [docs/defects.md](../defects.md) · [docs/development.md](../development.md) |
+| 查 Core 实际读写 | [src/core.rs](../../src/core.rs)（`session.events`） · [src/storage/journal.rs](../../src/storage/journal.rs)（`event_tail`、`event_page`） · [src/storage/journal_pages.rs](../../src/storage/journal_pages.rs)（按需读事件页） · [src/storage.rs](../../src/storage.rs) · [src/storage/open.rs](../../src/storage/open.rs) · [src/runtime.rs](../../src/runtime.rs)（`hydrate`、`state_window`） · [src/runtime/recovery.rs](../../src/runtime/recovery.rs) · [src/exports.rs](../../src/exports.rs) |
+| 重跑既有内存、延迟和正确性检查 | [tests/native_workspace_service.rs](../../tests/native_workspace_service.rs)（`benchmark_idle_session_observations`，默认测空闲观察延迟，可指定事件数测读窗内存） · [tests/unit/core/session_history.rs](../../tests/unit/core/session_history.rs) · [tests/unit/storage/observation.rs](../../tests/unit/storage/observation.rs) · [tests/unit/storage/journal_cache_budget.rs](../../tests/unit/storage/journal_cache_budget.rs) · [tests/unit/runtime/state_window.rs](../../tests/unit/runtime/state_window.rs) |
+| 对照 DSH 的磁盘读路径 | 本机 `reference/deepseek-harness/`，源码版本 `841f76d3c5`。JSONL 的 `packages/session/session-persistence-jsonl/src/storage.ts` 在 `readCurrent` 中取整份事件再切片，读取实现在同包 `src/index.ts`。SQLite 的 `packages/session/session-persistence-sqlite/src/sqlite.ts` 调用同包 `resources/sql/store/events-in-range.sql` 读序号范围，同包 `src/cold.ts` 解码冷归档时累积事件。这里是源码观察，DSH 实际 RSS 尚未测量 |
+| 执行功能与文档回归 | [scripts/harness_baseline.py](../../scripts/harness_baseline.py) · [scripts/cache_baseline.py](../../scripts/cache_baseline.py) · [scripts/browser_smoke_member_observation.py](../../scripts/browser_smoke_member_observation.py) · [scripts/check_docs.py](../../scripts/check_docs.py) |
+
+### 上一批交付（分支基线）
 
 工作区资料库入口和成员历史回翻已进入 WebUI。操作者读取默认黑板改为复用已核验的日志；模型执行与审计继续按原路径核验。自动派发直接处理存储结果，保留实际落库失败后释放运行名额及重试的验证。测试精简集中在硬编码工具总数、源码拼写和拼装启动函数语法树的断言。
 
@@ -35,15 +103,6 @@
 本批代码位于开发分支 `7bbb509`。本机回归使用 Linux x86_64、临时工作区和回环模型。Rust workspace 全部 target 合计 2,892 项通过，22 项按原配置忽略。M1 的 15 项和 KB 端到端的 5 项均通过。前端 1,538 项、脚本 Python 560 项、DeepSeek 插件 9 项通过，Rust 格式与 Clippy 严格检查通过。
 
 真实 Firefox 默认旅程通过 539 项检查。多工作区旅程从 B 的管理菜单打开资料库。成员旅程验证历史翻页和重连，黑板旅程验证模型写入与读回、操作者面板同步及切换会话。两项固定编码任务均完成。真实模型任务和产品 SSH 仍待第 5 节的条件。
-
-### 行动指南
-
-- [架构评审](../architecture-review.md)：先分清必须保留的安全边界与应删减的防御或架构。
-- [缺陷清单](../defects.md)：按现状和影响选择缺陷，尊重已修复、待测与延后状态。
-- [Tier 3 瘦身蓝图](../tier3-slimming-plan.md)：按依赖和验收门槛推进；涉及功能下线或存量迁移时先确认取舍。
-- [WebUI 审美蓝图](../webui-aesthetic-plan.md)：在已落地的双主题上维护体验，不重做已有阶段，不放宽 CSP 或引入构建链。
-
-同一批可以实现多个独立事项，集中审查改动后按真实入口统一验证。按用户可观察的结果记录完成状态，延期和缺真实验收的事项保留各自状态。
 
 ---
 

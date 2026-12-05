@@ -60,10 +60,20 @@ impl Blackboard {
 }
 
 impl Storage {
-    pub(crate) fn blackboard(&self, session: Uuid) -> Result<Blackboard, RpcError> {
+    pub(crate) fn observe_blackboard(&mut self, session: Uuid) -> Result<Blackboard, RpcError> {
+        self.check_blackboard_visible(session)?;
+        self.with_live_observation(session, |_, history| Blackboard::project(session, history))
+    }
+
+    fn check_blackboard_visible(&self, session: Uuid) -> Result<(), RpcError> {
         if self.session_metadata(session)?.lifecycle == SessionLifecycle::Deleted {
             return Err(RpcError::new(NOT_FOUND, "session not found"));
         }
+        Ok(())
+    }
+
+    pub(crate) fn blackboard(&self, session: Uuid) -> Result<Blackboard, RpcError> {
+        self.check_blackboard_visible(session)?;
         Blackboard::project(
             session,
             &self.verified_journal(session).map_err(storage_error)?,
@@ -167,7 +177,7 @@ mod tests {
         drop(store);
         let mut store = Storage::open(&data, &workspace).unwrap();
         assert_eq!(
-            json!(store.blackboard(session).unwrap().entries),
+            json!(store.observe_blackboard(session).unwrap().entries),
             json!([{"key":"a","text":"independent","revision":1},{"key":"z","text":"second","revision":2}])
         );
         assert_eq!(json!(store.team(session).unwrap()), legacy_team);
@@ -192,6 +202,10 @@ mod tests {
             AppendOutcome::Committed(_)
         ));
         assert_eq!(store.blackboard(session).unwrap_err().code, STORAGE_ERROR);
+        assert_eq!(
+            store.observe_blackboard(session).unwrap_err().code,
+            STORAGE_ERROR
+        );
     }
 
     #[test]

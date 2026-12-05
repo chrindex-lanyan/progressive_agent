@@ -3501,9 +3501,13 @@ impl Core {
                     }
                     let (page, bytes) = page?;
                     let end = offset + page.len() as u64;
-                    Ok(json!({"data_base64":base64::engine::general_purpose::STANDARD.encode(page),
-                        "next_offset":end,"eof":end==bytes,"bytes":bytes}))
-                }).await.map_err(|_|internal())?
+                    Ok(
+                        json!({"data_base64":base64::engine::general_purpose::STANDARD.encode(page),
+                        "next_offset":end,"eof":end==bytes,"bytes":bytes}),
+                    )
+                })
+                .await
+                .map_err(|_| internal())?
             }
             "session.replay" => {
                 let args: SessionId = object(params)?;
@@ -3919,7 +3923,7 @@ impl Core {
             "session.blackboard.list" => {
                 let args: SessionId = object(params)?;
                 let board = self
-                    .with_store(move |store| store.blackboard(args.session_id))
+                    .with_store(move |store| store.observe_blackboard(args.session_id))
                     .await?;
                 serde_json::to_value(board).map_err(|_| internal())
             }

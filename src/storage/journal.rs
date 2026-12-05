@@ -777,8 +777,8 @@ impl Storage {
         }
     }
 
-    /// Small stable windows reuse the existing decoded journal. A large window
-    /// may retain its reduced facts after the same version survives the scan.
+    /// Borrow a decoded journal only if a previous operation already proved it.
+    /// A state read otherwise streams its facts without building a whole-log cache.
     pub(crate) fn visit_state_history(
         &mut self,
         session: Uuid,
@@ -788,12 +788,13 @@ impl Storage {
         let mut stable = None;
         if window && self.journal_cache_max_bytes > 0 {
             let path = self.journal_path(session);
-            let meta = fs::symlink_metadata(&path).map_err(storage_error)?;
-            if let Some(file) = transcript_metadata_version(&path, &meta)
+            if let Some(file) = transcript_file_version(&path)
                 .map_err(storage_error)?
                 .filter(TranscriptFileVersion::reusable)
             {
-                if meta.len() <= self.journal_cache_max_bytes as u64 {
+                if self.journal_cache.iter().any(|entry| {
+                    entry.session == session && entry.live_verified && entry.version == file
+                }) {
                     self.with_live_observation(session, |_, journal| {
                         journal.iter().for_each(visit);
                         Ok(())

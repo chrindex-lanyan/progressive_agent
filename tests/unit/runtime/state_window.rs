@@ -4,14 +4,7 @@ use super::*;
 fn runtime_full_history_verifies_one_snapshot_and_rejects_changed_prefix() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
-    let mut store = Storage::open_with_settings(
-        &data,
-        root.path(),
-        crate::storage::StorageSettings {
-            journal_cache_max_bytes: 4096,
-        },
-    )
-    .unwrap();
+    let mut store = Storage::open(&data, root.path()).unwrap();
     let session = store
         .create_session(Uuid::new_v4(), "runtime history")
         .unwrap()
@@ -50,9 +43,21 @@ fn runtime_full_history_verifies_one_snapshot_and_rejects_changed_prefix() {
         .join("events.jsonl");
 
     #[cfg(target_os = "linux")]
+    let serialized = std::fs::metadata(&path).unwrap().len() as usize;
+
+    #[cfg(target_os = "linux")]
     {
-        // A stable large journal can reuse the reduced facts; a full observation
-        // still verifies the source.
+        // The serialized history fits the budget, but its decoded records do not.
+        // A cold state window needs only its own small projection.
+        drop(store);
+        store = Storage::open_with_settings(
+            &data,
+            root.path(),
+            crate::storage::StorageSettings {
+                journal_cache_max_bytes: serialized,
+            },
+        )
+        .unwrap();
         std::thread::sleep(Duration::from_millis(1100));
         let scans = crate::storage::journal_scan_count_for_test();
         for _ in 0..2 {
@@ -102,7 +107,7 @@ fn runtime_full_history_verifies_one_snapshot_and_rejects_changed_prefix() {
                 event_id: latest,
                 kind: "audit.note".into(),
                 created_at: now(),
-                payload: json!({"action":"approval_evaluation","risk_reasons":["a".repeat(8192)]}),
+                payload: json!({"action":"approval_evaluation","risk_reasons":["a".repeat(serialized + 1)]}),
             }),
             AppendOutcome::Committed(_)
         ));

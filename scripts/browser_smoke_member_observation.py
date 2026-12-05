@@ -63,6 +63,8 @@ def exercise_member_observation(ui, endpoint, token, report, observe, fixture):
                  and all(run['step_usage'] is None for run in latest['runs'][1:]),
                  'tool-step coverage or missing single-turn evidence is incorrect')
     api.rpc('team.member.observe', {'session_id': second, 'member_id': members[0]}, denied=True)
+    api.rpc('team.member.observe', dict(common, member_id=members[1], run_id=step_run['run_id']), denied=True)
+    api.rpc('team.member.observe', {'session_id': second, 'member_id': members[0], 'run_id': step_run['run_id']}, denied=True)
     api.rpc('team.member.observe', dict(common, member_id=members[1], before_message_id=cursor), denied=True)
 
     report['stage'] = 'member observation: switch, page, and return'
@@ -85,6 +87,12 @@ def exercise_member_observation(ui, endpoint, token, report, observe, fixture):
              " && q('#team-observer-runs').textContent.includes('逐步用量记录不可得')"
              " && q('#team-observer-runs').textContent.includes('末次结算总 token 未报告')"
              " && q('#team-observer-older')?.getAttribute('aria-disabled')==='false';})()")
+    ui.click('.team-observer-run-steps')
+    ui.check('recorded tool-run step exposes status and explicit missing provider total',
+             "(() => {const steps=document.querySelector('#team-observer-steps');return !steps.hidden"
+             " && steps.textContent.includes('步骤 1 · 已收到回复') && steps.textContent.includes('回执未报告总 token')"
+             " && !steps.textContent.includes('fixture input') && !steps.textContent.includes('fixture answer')"
+             " && document.querySelectorAll('.team-observer-run-steps').length===1;})()")
     ui.click('#team-observer-older')
     ui.check('older history replaces the page', "document.querySelector('#team-observer-history')?.textContent.includes('TO-01 fixture answer 1')"
              " && !document.querySelector('#team-observer-history').textContent.includes('TO-01 fixture answer 4')")
@@ -96,6 +104,8 @@ def exercise_member_observation(ui, endpoint, token, report, observe, fixture):
     ui.select('#team-observer-member', members[1])
     ui.check('member switch isolates histories', "document.querySelector('#team-observer-history')?.textContent.includes('TO-01 fixture answer 5')"
              " && !document.querySelector('#team-observer-history').textContent.includes('TO-01 fixture answer 4')")
+    ui.check('previous member step detail is cleared on switch',
+             "document.querySelector('#team-observer-steps').hidden && !document.querySelector('#team-observer-steps').textContent")
     report['stage'] = 'member observation: live refresh and WebSocket reconnect'
     def invoke(n, member):
         return api.rpc('team.member.invoke', dict(common, member_id=member, input=f'TO-01 fixture input {n}'))['run']['id']
@@ -155,5 +165,5 @@ def exercise_member_observation(ui, endpoint, token, report, observe, fixture):
                      'opening, refreshing or switching observer started execution')
     report['member_observation'] = {'switch_preserved_parent': True, 'scoped_cursor_rejected': True,
                                     'older_page_checked': True, 'fixture_invocations': 7,
-                                    'step_usage_checked': True, 'live_refresh_checked': True, 'reconnect_checked': True, 'deep_link_reload_checked': True,
+                                    'step_usage_checked': True, 'run_steps_checked': True, 'live_refresh_checked': True, 'reconnect_checked': True, 'deep_link_reload_checked': True,
                                     'model_calls_caused_by_observation': 0}

@@ -2559,7 +2559,7 @@ impl Core {
                     capabilities.extend(["team.mode.set", "tool.verification.acknowledge"]);
                 }
                 if operator && Self::observation_client(&self.clients, subject).is_ok() {
-                    capabilities.push(team_observation::METHOD);
+                    capabilities.extend([team_observation::METHOD, "team.member.observe.steps"]);
                 }
                 // System.info-only admission capability; the base team
                 // capability set and schema remain unchanged.

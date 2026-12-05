@@ -10,7 +10,7 @@ const roster = [{id:'leader',name:'Leader',role:'leader'}, {id:'a',name:'Alpha',
 const message = (id, content, truncated = false) => ({id,content,truncated,role:'assistant',created_at:'2026-11-24T04:00:00Z'});
 const dto = ({member='a',session='parent',messages=[],next=null,runs=[],tools=[]}={}) => ({session_id:session,
   member:{id:member,name:roster.find(item=>item.id===member)?.name,status:'active'}, history:{messages,before_message_id:next},runs,tools});
-const ids = ['member','status','freshness','history','runs','tools','older','newer','latest','refresh','close'];
+const ids = ['member','status','freshness','history','runs','tools','older','newer','latest','refresh','close','steps'];
 function fakeClock() {
   let now = 0, id = 0;
   const tasks = new Map();
@@ -80,6 +80,39 @@ test('capability and member gating; opening an archived member reads only that m
   for(const [key,val] of Object.entries(original)) assert.equal(f.state[key],val);
   assert.equal(f.state.drafts.get('parent'),'untouched');
   assert.deepEqual(f.operations.slice(-1).map(item=>item.method),[observe]);
+});
+
+test('read-only steps page keeps exact reported totals, paginates and fences a switched run', async()=>{
+  const f=fixture(); await f.team.load(); f.entry('a').onclick();
+  const runs=[{run_id:'first',step_usage:{prepared:21,reported:1}},{run_id:'second',step_usage:{prepared:1,reported:0}},{run_id:'legacy',step_usage:null}];
+  f.reads[0].resolve(dto({runs})); await settle();
+  const buttons=()=>descendants(f.get('runs')).filter(node=>node.className==='team-observer-run-steps');
+  assert.equal(buttons().length,0); // A Core advertising only the original contract.
+  f.state.capabilities.add(observe+'.steps');
+  f.get('refresh').onclick(); f.reads.at(-1).resolve(dto({runs})); await settle();
+  assert.equal(buttons().length,2);
+  const step=(index,status,reported_total_tokens)=>({index,status,reported_total_tokens,created_at:'2026-11-24T04:00:00Z',completed_at:null});
+  const page=(run_id,steps,next_after_step=null)=>({session_id:'parent',member_id:'a',run_id,steps,next_after_step});
+  const panel=f.get('steps'), control=name=>descendants(panel).find(node=>node.tagName==='BUTTON' && node.textContent===name);
+  buttons()[0].onclick();
+  assert.deepEqual(f.reads.at(-1).params,{session_id:'parent',member_id:'a',run_id:'first',limit:20});
+  f.reads.at(-1).resolve(page('first',[step(1,'responded','18446744073709551615')],1)); await settle();
+  assert.match(panel.textContent,/已收到回复.*回执报告总 token 18446744073709551615/);
+  control('下一页步骤').onclick();
+  assert.equal(f.reads.at(-1).params.after_step,1);
+  f.reads.at(-1).resolve(page('first',[step(2,'prepared',null)])); await settle();
+  assert.match(panel.textContent,/尚无用量回执/); assert.equal(control('下一页步骤'),undefined);
+  control('上一页步骤').onclick(); const late=f.reads.at(-1); assert.equal(late.params.after_step,undefined);
+  buttons()[1].onclick(); assert.equal(f.reads.at(-1),late); // The newest intent shares the one physical RPC slot.
+  late.resolve(page('first',[step(1,'responded','999')])); await settle();
+  assert.equal(f.reads.at(-1).params.run_id,'second');
+  f.reads.at(-1).resolve(page('second',[step(1,'failed',null)])); await settle();
+  assert.match(panel.textContent,/second.*已记录失败.*回执未报告总 token/);
+  assert.doesNotMatch(panel.textContent,/first|999/);
+  control('刷新步骤').onclick(); f.reads.at(-1).reject({code:-32021}); await settle();
+  assert.match(panel.textContent,/不在此成员最近十次/); assert.equal(f.dialog.open,true);
+  control('刷新步骤').onclick(); f.reads.at(-1).reject({status:403}); await settle();
+  assert.equal(f.dialog.open,false); assert.equal(panel.hidden,true); assert.match(f.notices.at(-1),/没有权限/);
 });
 
 test('one page at a time, latest and same-page refresh; exact safe field rendering',async()=>{

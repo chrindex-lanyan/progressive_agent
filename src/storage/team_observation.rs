@@ -20,6 +20,10 @@ pub(crate) struct Request {
     limit: Option<usize>,
     #[serde(default, deserialize_with = "present")]
     before_message_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "present")]
+    run_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "present")]
+    after_step: Option<u32>,
 }
 
 // Optional fields may be omitted, but a supplied value must have the wire type.
@@ -34,10 +38,35 @@ where
 #[derive(Serialize)]
 pub(crate) struct Observation {
     session_id: Uuid,
-    member: Member,
-    history: History,
-    runs: Vec<Run>,
-    tools: Vec<Tool>,
+    #[serde(flatten)]
+    page: Page,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Page {
+    Member {
+        member: Member,
+        history: History,
+        runs: Vec<Run>,
+        tools: Vec<Tool>,
+    },
+    Run {
+        member_id: Uuid,
+        run_id: Uuid,
+        steps: Option<Vec<Step>>,
+        next_after_step: Option<u32>,
+    },
+}
+
+#[derive(Serialize)]
+struct Step {
+    index: u32,
+    status: String,
+    // Decimal text keeps the full reported u64 exact in a browser.
+    reported_total_tokens: Option<String>,
+    created_at: String,
+    completed_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -96,12 +125,23 @@ struct Tool {
 
 impl Storage {
     pub(crate) fn observe_team_member(&self, args: Request) -> Result<Observation, RpcError> {
-        let limit = args.limit.unwrap_or(30);
+        let limit = args
+            .limit
+            .unwrap_or(if args.run_id.is_some() { 20 } else { 30 });
+        if args.after_step == Some(0)
+            || (args.after_step.is_some() && args.run_id.is_none())
+            || (args.run_id.is_some() && args.before_message_id.is_some())
+        {
+            return Err(RpcError::invalid_params(
+                "cursor must match the requested observation page",
+            ));
+        }
         if !(1..=64).contains(&limit) {
             return Err(RpcError::invalid_params("limit must be 1..64"));
         }
         if args.session_id.is_nil()
             || args.member_id.is_nil()
+            || args.run_id.is_some_and(|id| id.is_nil())
             || args.before_message_id.is_some_and(|id| id.is_nil())
         {
             return Err(RpcError::invalid_params("observation IDs must not be nil"));
@@ -138,16 +178,100 @@ impl Storage {
         ).optional().map_err(storage_error)?
             .ok_or_else(|| RpcError::new(NOT_FOUND, "team member not found in session"))?;
 
-        let history =
-            self.observe_team_history(&team_id, &member_id, limit, args.before_message_id)?;
-        let runs = self.observed_team_runs(&team_id, &member_id)?;
-        let tools = self.observed_team_tools(&team_id, &member_id)?;
+        let page = if let Some(run_id) = args.run_id {
+            self.observed_run_steps(
+                &team_id,
+                args.member_id,
+                run_id,
+                args.after_step.unwrap_or(0),
+                limit,
+            )?
+        } else {
+            Page::Member {
+                member,
+                history: self.observe_team_history(
+                    &team_id,
+                    &member_id,
+                    limit,
+                    args.before_message_id,
+                )?,
+                runs: self.observed_team_runs(&team_id, &member_id)?,
+                tools: self.observed_team_tools(&team_id, &member_id)?,
+            }
+        };
         Ok(Observation {
             session_id: args.session_id,
-            member,
-            history,
-            runs,
-            tools,
+            page,
+        })
+    }
+
+    fn observed_run_steps(
+        &self,
+        team: &str,
+        member_id: Uuid,
+        run_id: Uuid,
+        after: u32,
+        limit: usize,
+    ) -> Result<Page, RpcError> {
+        let member = member_id.to_string();
+        let run = run_id.to_string();
+        let tracked: bool = self
+            .db
+            .query_row(
+                "SELECT tools FROM (SELECT id,tools FROM team_member_runs
+               WHERE team_id=?1 AND member_id=?2 ORDER BY created_at DESC,id DESC LIMIT 10)
+             WHERE id=?3",
+                params![team, member, run],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?
+            .ok_or_else(|| RpcError::new(NOT_FOUND, "recent member run not found"))?;
+        let mut next_after_step = None;
+        let steps = if tracked {
+            let mut stmt = self
+                .db
+                .prepare(
+                    "SELECT step_index,CASE WHEN completed_at IS NULL THEN 'prepared'
+                           WHEN error_kind IS NOT NULL OR error_code IS NOT NULL THEN 'failed'
+                           WHEN response_json IS NOT NULL THEN 'responded' ELSE 'unknown' END,
+                    CASE WHEN completed_at IS NOT NULL AND json_valid(usage_json) THEN
+                         CASE WHEN json_type(usage_json,'$.total_tokens')='integer'
+                              THEN usage_json -> '$.total_tokens' END END,created_at,completed_at
+                 FROM team_member_steps INDEXED BY team_member_steps_run
+                 WHERE team_id=?1 AND member_id=?2 AND run_id=?3 AND step_index>?4
+                 ORDER BY step_index LIMIT ?5",
+                )
+                .map_err(storage_error)?;
+            let rows = stmt
+                .query_map(params![team, member, run, after, limit + 1], |row| {
+                    Ok(Step {
+                        index: row.get(0)?,
+                        status: row.get(1)?,
+                        reported_total_tokens: row
+                            .get::<_, Option<String>>(2)?
+                            .filter(|text| serde_json::from_str::<u64>(text).is_ok()),
+                        created_at: row.get(3)?,
+                        completed_at: row.get(4)?,
+                    })
+                })
+                .map_err(storage_error)?;
+            let mut steps = rows
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(storage_error)?;
+            if steps.len() > limit {
+                steps.pop();
+                next_after_step = steps.last().map(|step| step.index);
+            }
+            Some(steps)
+        } else {
+            None
+        };
+        Ok(Page::Run {
+            member_id,
+            run_id,
+            steps,
+            next_after_step,
         })
     }
 

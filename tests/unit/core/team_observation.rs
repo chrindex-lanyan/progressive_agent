@@ -188,13 +188,15 @@ async fn team_observation_core_scope_and_authorization() {
     let args = json!({"session_id":session,"member_id":member});
     for operator in [false, true] {
         let info = f.call("system.info", json!({}), operator).await;
-        assert_eq!(
-            info["result"]["capabilities"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(METHOD)),
-            operator
-        );
+        for capability in [METHOD, "team.member.observe.steps"] {
+            assert_eq!(
+                info["result"]["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(capability)),
+                operator
+            );
+        }
     }
     let no_client = f
         .core
@@ -245,6 +247,10 @@ async fn team_observation_core_scope_and_authorization() {
         json!({"session_id":session,"member_id":member,"limit":null}),
         json!({"session_id":session,"member_id":member,"limit":"1"}),
         json!({"session_id":session,"member_id":member,"before_message_id":null}),
+        json!({"session_id":session,"member_id":member,"after_step":1}),
+        json!({"session_id":session,"member_id":member,"run_id":Uuid::nil()}),
+        json!({"session_id":session,"member_id":member,"run_id":Uuid::new_v4(),"after_step":0}),
+        json!({"session_id":session,"member_id":member,"run_id":Uuid::new_v4(),"before_message_id":Uuid::new_v4()}),
         json!({"session_id":session,"member_id":member,"workspace_id":Uuid::new_v4()}),
     ] {
         assert_eq!(f.call(METHOD, invalid, true).await["error"]["code"], -32602);
@@ -474,8 +480,8 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
     ] {
         f.db.execute(
             "INSERT INTO team_member_steps(id,team_id,member_id,run_id,step_index,request_json,
-            request_sha256,model_selection_json,tools_json,usage_json,created_at,completed_at)
-            VALUES(?1,?2,?3,?4,?5,'REDACT-ME',?6,'{}','[]',?7,?8,?9)",
+            request_sha256,model_selection_json,tools_json,usage_json,created_at,completed_at,response_json,error_kind)
+            VALUES(?1,?2,?3,?4,?5,'REDACT-ME',?6,'{}','[]',?7,?8,?9,?10,?11)",
             params![
                 Uuid::new_v4().to_string(),
                 team.to_string(),
@@ -485,7 +491,9 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
                 "0".repeat(64),
                 usage,
                 AT,
-                completed.then_some(AT)
+                completed.then_some(AT),
+                (completed && (run, step) != (11, 1)).then_some("REDACT-ME"),
+                ((run, step) == (11, 1)).then_some("REDACT-ME")
             ],
         )
         .unwrap();
@@ -521,6 +529,38 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
         json!({"run_id":Uuid::from_u128(12),"name":"test_tool","status":"result","created_at":AT,"finished_at":AT})
     );
     assert!(!result.to_string().contains("REDACT-ME"));
+    let details = |member_id, run, after: Option<u32>| {
+        let mut query = json!({"session_id":session, "member_id":member_id,
+            "run_id":Uuid::from_u128(run), "limit":1});
+        if let Some(index) = after {
+            query["after_step"] = json!(index);
+        }
+        f.call(METHOD, query, true)
+    };
+    for (run, after, index, status, tokens, next, completed) in [
+        (11, None, 1, "failed", None, Some(1), Some(AT)),
+        (11, Some(1), 2, "responded", Some("731"), None, Some(AT)),
+        (12, None, 1, "responded", Some("0"), Some(1), Some(AT)),
+        (12, Some(1), 2, "prepared", None, None, None),
+    ] {
+        assert_eq!(
+            details(member, run, after).await["result"],
+            json!({"session_id":session, "member_id":member, "run_id":Uuid::from_u128(run),
+                "steps":[{"index":index,"status":status,"reported_total_tokens":tokens,
+                          "created_at":AT,"completed_at":completed}],"next_after_step":next})
+        );
+    }
+    assert_eq!(
+        details(member, 10, None).await["result"],
+        json!({"session_id":session,"member_id":member,"run_id":Uuid::from_u128(10),
+               "steps":null,"next_after_step":null})
+    );
+    for (target, run) in [(member, 1), (other, 12)] {
+        assert_eq!(
+            details(target, run, None).await["error"]["code"],
+            wire::NOT_FOUND
+        );
+    }
     let empty = &f.observe(session, other).await["result"];
     assert_eq!(empty["runs"], json!([]));
     assert_eq!(empty["tools"], json!([]));

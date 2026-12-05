@@ -126,9 +126,11 @@ export PA_DEBUG_UI_TOKEN
 
 ### 3.3 会话日志缓存预算（`storage.journal_cache_max_bytes`）
 
-每工作区的 `Storage` 默认最多为已校验的事件集合记账 64 MiB（`67108864` 字节），最多缓存 4 个会话。用 `PA_STORAGE_JOURNAL_CACHE_MAX_BYTES` 覆盖预算，设为 `0` 可关闭缓存。日志追加和 `session.state` 等读取沿用这份缓存，超过预算的单卷会重新完整核验。Core 进程的常驻和峰值另行量测。
+每工作区的 `Storage` 默认最多为已校验的事件集合记账 64 MiB（`67108864` 字节），最多缓存 4 个会话。用 `PA_STORAGE_JOURNAL_CACHE_MAX_BYTES` 覆盖预算，设为 `0` 可关闭缓存。小型、版本稳定的 `session.state` 窗口沿用已解码的事件缓存。大于该预算的日志首次仍逐条核验。每个工作区可额外保留最近一份精简状态投影，其序列化内容最多取 512 KiB 与配置预算两者的较小值。稳定文件、创建记录、标题、回执和提交链仍相符时，界面可直接复用投影。控制、运行、输入和审批另按当前状态读取。刚写完、缓存已关闭、投影超过上限或显式请求完整状态时，沿用逐条读取。业务记录、SQL 结果、在途请求和分配器还会影响整个进程的峰值。[状态页与单条正文实测](implementation/harness-memory-and-latency.md#read-path-evidence) · [工作台启动实测](implementation/harness-memory-and-latency.md#core-recovery-evidence)
 
-公开的 `session.events` 最近页与游标页在首次读取时逐条核验日志，只保留所选页的事件正文。启用缓存时，最近一次读取还会留下该页的两个字节位置。如果文件和提交回执保持稳定，重读该页或顺序翻页可从这些位置读取。跳往较远的游标可能要读取较长的前缀。持续追加的会话会改变文件版本，在文件重新稳定前，追读可能反复扫描整卷。[公开事件分页的复测方法与数字](implementation/todo.md#core-memory-evidence)
+工作台对已读到末尾的 `session.transcript` 轮询可复用公开分页的核验结果，并保留空页的游标。[聊天空轮询实测](implementation/harness-memory-and-latency.md#transcript-idle-evidence)
+
+公开的 `session.events` 最近页与游标页在首次读取时逐条核验日志，只保留所选页的事件正文。启用缓存时，最近一次读取还会留下该页的两个字节位置。如果文件和提交回执保持稳定，重读该页或顺序翻页可从这些位置读取。跳往较远的游标可能要读取较长的前缀。持续追加的会话会改变文件版本，在文件重新稳定前，追读可能反复扫描整卷。[公开事件分页的复测方法与数字](implementation/harness-memory-and-latency.md#core-memory-evidence)
 
 ---
 

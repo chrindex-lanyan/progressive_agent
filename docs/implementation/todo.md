@@ -14,63 +14,30 @@
 
 ## 2. 持续开发目标板
 
-本轮首先解决超长会话让 Core 随整份历史增长的内存占用。个人编码工作台应支持累计数十亿至百亿 token 的会话，日常操作只在内存中保有当次所需窗口，较早正文按需从磁盘读取。真实模型任务的交付质量、返工及费用仍是升级为日常主力的另一项验收。[产品需求](../requirement/harness-functional-requirements.md#long-session-memory)
+本轮优先解决超长会话中打开工作区、刷新界面和继续写入时的内存增长与等待时间。个人编码工作台应支持累计数十亿至百亿 token 的会话，日常操作只在内存中保有当次所需窗口，较早正文按需从磁盘读取。真实模型任务的交付质量、返工及费用仍是升级为日常主力的另一项验收。[产品需求](../requirement/harness-functional-requirements.md#long-session-memory)
+
+这批代码用回环模型重新完成了单文件修复与跨文件修改。两项任务原测试均成功退出，目标文件内容、审批记录和回放均通过，原始报告在 `tmp/harness-baseline-dev-batch-fbc6fbcd/report.json`。
 
 工作区通过 `ssh 9700x_vm` 进入，绝对根为 `/home/lanyan/gitcode/progressive_agent`，当前开发分支为 `devel-cxy-scripts`。接手先在该根核对 `git status --short --branch` 和 `git log -1 --oneline`，再按下表选择一个批次。`tmp/progressive-agent-handoff.md` 记录已决定的存量边界，随本机工作区保存。
 
 ### 批次与验收
 
+从 `f8856be` 继续，已分批交付冷启动、运行时恢复、工作台入口与成员定位。随后批次分别核验状态页和单条正文预览、普通大卷追加、最近成员运行的步骤覆盖，以及工作台持续刷新状态和聊天的等待时间。以下按入口记录证据，涉及旧数据归属与外部账号的事项保留原放行条件。
+
 | 优先与依赖 | 交付目标 | 完成标准 |
 | --- | --- | --- |
-| **首批，已验收公开事件分页** | Core 的 `session.events` 最近页与游标窗口从磁盘分段取数，保留已提交日志的核验 | 在 4 / 80 MiB 的停写会话核对事件、游标和页界，检查窗口外损坏并测量请求期峰值。稳定后重读相邻页的读取量约为 0.51 MiB。见[条件、实测和复跑方法](#core-memory-evidence) |
-| **内存后续** | 分开处理打开 worker 时的恢复与索引、`session.transcript`、`session.state`、追加事件、模型续跑与上下文构建，以及完整导出/回放 | 先在读多写少和大量小事件两类历史上定位最大的常驻或瞬时分配，按实测影响推进。逐入口验证窗口边界、跨会话总占用、恢复与导出的原有结果。每次注明仍需全量保留或扫描的路径 |
-| **可并行的一批界面功能** | 有工作区时从设置中心直达全局资料库，成员只读观测支持可恢复深链接（TO-02b），核对宿主设置同步 | 两个工作区验证读写授权与草稿。刷新链接后回到原会话、成员与页面。零工作区能修改宿主配置，两个已开工作区读回同版设置。成员长历史另测首屏与堆。TO-03 的逐运行步骤、重试和缺失口径另外验收。[成员观测](team-observation.md) · [工作台设计](../design/workspace-host.md) |
-| **待确定数据与权限** | 全局资料库由宿主共享、零工作区可编辑。图片及工具成果逐资产授权、跨区附件与成员主体授权（H-07 / R-04） | 在隔离副本确认同名条目归属和冲突处置后，再做两工作区一致读写和冷恢复。附件逐资产核对来源、目标、撤权及已存副本。扩大历史正文可见范围前确认哪些资料能再次送给模型 |
-| **按已知影响修复** | 4 项 P2。RT-16 的派发跳过原因可单独呈现。RT-14 的成员收件可能在发送失败时丢失、RT-15 的旧 Team 黑板响应超帧，联动 S-3 取舍，KB-06 的旧账本启动裁剪联动 S-2 | 从实际收件结果、帧内可达内容、UI 原因或账本界限验证对应项。5 组共 9 个 P3 保持各自原状态。[逐项缺陷](../defects.md) |
+| **首批，已验收公开事件分页** | Core 的 `session.events` 最近页与游标窗口从磁盘分段取数，保留已提交日志的核验 | 在 4 / 80 MiB 的停写会话核对事件、游标和页界，检查窗口外损坏并测量请求期峰值。稳定后重读相邻页的读取量约为 0.51 MiB。见[条件、实测和复跑方法](harness-memory-and-latency.md#core-memory-evidence) |
+| **启动与恢复，已验收五档夹具** | 已提交日志逐条核验，恢复共享一份已核验的会话事实 | 单个 80 MiB 会话、8,193 个小事件、8 个会话共 160 MiB 和有未完运行的场景都通过。[分阶段实测与限制](harness-memory-and-latency.md#core-recovery-evidence) |
+| **状态页与单条原文，已验收** | 状态逐条投影，稳定大卷保留一份有上限的状态事实。审批、输入和控制照常读取。单条原文按 ID 取回 | 80 MiB 停写会话的状态暖读从每次约 84 MB、2.18–2.33 秒降到 323 B、3.47–7.70 毫秒。已核对跨会话淘汰、超限重算、写后刷新、损坏和小卷原有速度。[状态与预览证据](harness-memory-and-latency.md#read-path-evidence) |
+| **聊天窗口追到末尾，已验收** | `session.transcript` 在已读到最后一条时复用公开分页已经核验的日志版本 | 80 MiB 会话的空轮询从每次约 84 MB 降至约 0.3 KB。新增消息、落后游标和晚绑定仍走各自的原有投影。[空轮询证据](harness-memory-and-latency.md#transcript-idle-evidence) |
+| **普通大卷追加** | 缓存关闭或日志超过既有预算时，对于无需全史前置校验的普通事件，从磁盘核验身份、回执和索引，健康索引仅写新尾 | 在同进程连续新增、完全相同重放、冲突重试、索引异常、另有数据库写者和并发换卷时验证真实提交结果。[追加验收](harness-memory-and-latency.md#append-evidence) |
+| **内存与响应后续** | 优先核对聊天非空页、持续写入时的停止与状态刷新，以及模型续跑构建。随后覆盖完整导出、回放和多个活跃 worker | 在真实入口同时量峰值、冷暖延迟和读量。保持晚绑定、工具来源、模型上下文与既有记录一致。换算容量时分别记录唯一磁盘字节和累计 token。 |
+| **工作台入口与成员链接，已验收** | 设置中心可打开当前工作区的全局资料库。成员链接可恢复父工作区、会话、成员和历史页。宿主设置在各工作区读取同一修订 | 提交 `4691fa1`。真实 Firefox 在两个已打开工作区核对宿主设置及全局资料库读写授权，刷新成员页保留父会话草稿，跨区成员读取被拒绝。零工作区的宿主设置已验证。成员长历史数据见[成员观测](team-observation.md)，TO-03 的逐步用量覆盖与剩余范围见同页 |
+| **待确定数据与权限** | 将工作区内的全局资料库迁为宿主共享、支持零工作区编辑；旧库同名条目的归属和迁移规则待定。图片及工具成果逐资产授权、跨区附件与成员主体授权（H-07 / R-04） | 在隔离副本确认同名条目归属和冲突处置后，再做两工作区一致读写和冷恢复。附件逐资产核对来源、目标、撤权及已存副本。扩大历史正文可见范围前确认哪些资料能再次送给模型 |
+| **已知缺陷** | RT-16 已交付派发跳过原因。余 3 项 P2。RT-14 的成员收件在发送失败时可能丢失、RT-15 的旧 Team 黑板响应超帧，联动 S-3；KB-06 的旧账本启动裁剪联动 S-2 | `414dc5e` 的真实 Firefox 显示跳过成员及原因，零额外派发和模型调用。余项从实际收件、帧内可达内容、旧账本边界验收。退役的两个删除烟测桩及其重复测试已清理（`8ae0fdf`），余 4 组共 8 个 P3。[逐项缺陷](../defects.md) |
 | **依外部授权验收** | 真实模型固定编码任务及协议与缓存采样、产品 SSH 专用目标验收、可选 Office 转换 | 有专用账号、费用上限或目标授权后跑同组任务，记录补丁、原测试、耗时、返工和费用。SSH 核对范围、写入和撤权。Office 在目标环境验证。[验收条件](#real-acceptance-readiness) |
 | **存量决策按 S-3 → S-2 → S-1** | S-3 确定停写时未消费通知和在途工作的归属，S-2 盘点复杂 KB 功能及旧库，S-1 盘点直接读 JSONL 的实际消费者 | S-3 按原 ID 验证保全与回退，再决定是否停止新领取。S-2 保留双作用域与人工审核。S-1 保留按需导出、验证冷恢复。各阶段的切换须满足各自放行条件。[Tier 3 蓝图](../tier3-slimming-plan.md) |
 | **独立或冻结** | S-4 按现行分进程接入独立核对。公开协议样本、能力协商、会话历史授权、浏览器专项按新证据推进 | 用可复现的调用或真实界面结果验收。成员写权与通用审批、独立 KB 权限、成员/后台 SSH、远端主根和多平台按[完整范围](#next)排期。归档保留细则见第 3.3 节，暂停及取消项见第 6 节 |
-
-<a id="core-memory-evidence"></a>
-
-### 公开事件分页的内存验收与实测
-
-产品提交 `5ea3ce9` 将公开事件页改为边核验边取页。在批前版本 `cc7d56a`，首次读取可先将整份日志解码为事件集合，再截取应答。含尾页、游标与日志完整性的 20 项针对性回归，以及真实 Firefox 的 143 项 Core 专项检查已通过。 本批全仓 Rust 测试通过 2,892 项，22 项默认忽略。格式、严格 Clippy 和文档链接检查均通过。
-
-- **功能边界。** `tail: true` 返回最近一页，前向请求从字符串 `after_seq` 所指的已读位置继续。沿用各自的条数限制。最近页和 `window: true` 的前向页沿用 512 KiB 的选页预算，首条合法大事件可独占一页。显式未开启窗口的前向客户端沿用原条数与游标合同。
-- **常驻与临时预算。** 现行单个 `Storage` 的已核验日志缓存默认合计 64 MiB、最多 4 份。首批读取事件正文所需的临时内存应限于选中页、当前已限长的记录及必要缓冲。后续用同一 worker 多会话和多 worker 同时读的两组场景核算缓存、索引及运行时占用，给出每进程及活动进程合计的预算，验证切换后回收旧窗口。
-- **固定夹具。** 在独立临时工作区用 `Storage::append` 写入 16 或 320 条各含 256 KiB 正文的 `audit.note`，另有一条创建事件。两档均停写并等文件版本稳定，再分别启动旧、新工作进程。每次请求上限为 32 条，逐次核对最近页、`after_seq="1"` 的前向页、同页重读与下一页的正文、序号及游标。每页选中一条大事件。
-- **读数方法。** 工作进程就绪时先记 Linux `VmRSS` 和启动至今的 `VmHWM`。每次 RPC 前向 `/proc/<pid>/clear_refs` 写 `5` 重置该进程的高水位，随后记录读前 RSS 与读后高水位，两者之差为这次请求新增的 RSS。用 `/proc/<pid>/io` 的 `rchar` 差衡量进程收到的读取字节，其中可包含操作系统页缓存命中。两档首次尾页新增 RSS 的差暂以 16 MiB 为调查线，这是固定夹具的工程选择。
-
-**工作台实测，2026-12-06。** 用 `b1867a8` 的同一基准程序分别启动 `cc7d56a` 和 `5ea3ce9` 的 Linux 调试构建。下表旧版在左，新版在右，内存单位为 KiB。
-
-| 唯一日志字节（含创建事件） | 工作进程就绪时 RSS | 启动至就绪的峰值 | 首次尾页新增 RSS |
-| --- | ---: | ---: | ---: |
-| 4,200,024 B（17 条） | 57,756 → 60,196 | 58,928 → 61,336 | 6,388 → 1,340 |
-| 83,988,306 B（321 条） | 196,392 → 197,608 | 216,480 → 218,012 | 1,736 → 2,084 |
-
-两档候选版新增 RSS 相差 744 KiB，低于本夹具的 16 MiB 调查线。相同旧版 80 MiB 首次尾页在前一轮曾增加 84,904 KiB，本轮只增加 1,736 KiB。分配器可能复用启动时已驻留的内存，RSS 增量单独无法测出一次请求分配了多少正文。独立的 `--legacy-single-workspace` 入口也观察到旧版读取约 84 MB 时 RSS 只增约 2 MiB。
-
-80 MiB 的首次尾页在两版都读取 83,988,612 B，耗时约 2.64 秒。其后的靠前游标、同页重读和下一页，旧版每次读 83,988,630 B，耗时 2.56–2.72 秒，新版每次读 532,804 B，耗时 19.49–21.56 毫秒。4 MiB 小卷在旧版可留在完整缓存中，原热读只计 324 B，新版按页读 532,804 B。文件持续追加、文件版本尚不稳定、跨会话轮换或跳到很深的游标时，仍可能反复扫描整卷或较长前缀。大量小事件、多会话总预算及累计数十亿至百亿 token 的会话仍待实测。
-
-同一份物理日志分别从两个版本读回。两种规模各四次请求，8 组完整应答（含正文、ID 和游标）的 SHA-256 全部一致。另一独立工作进程在约 80 MiB 的稳定日志上连续读同一页 128 次，所有应答散列相同。第 64、96、128 次的 RSS 为 204,852、205,116、205,116 KiB，这三次高水位都为 206,116 KiB，停读三秒后 RSS 仍为 205,116 KiB。这个读数描述重复访问后半段的占用，长期运行仍待单独验收。本机同一实测目录保存了 `legacy-{before,final}-{16,320}.json` 和 `hot-128.json`。
-
-在仓库根运行以下命令。对比旧版时仍用含此基准的工作树，将 `PA_BENCH_CORE` 指向单独保留的旧版可执行文件。此次原始日志在本机 `tmp/core-memory-20261206-k5f4wvlu/final-{before,after}-{16,320}.log`。 同目录保留复核用的冻结程序、夹具与原始读数，共占磁盘约 465 MiB。
-
-```bash
-cargo build --offline --locked -p progressive_agent --bin progressive-agent
-for notes in 16 320
-do
-    TMPDIR="$PWD/tmp" PA_BENCH_WINDOW_NOTES="$notes" \
-        PA_BENCH_CORE="$PWD/target/debug/progressive-agent" \
-        cargo test --offline --locked -p progressive_agent --test native_workspace_service \
-        benchmark_idle_session_observations -- --ignored --exact --nocapture --test-threads=1
-done
-```
-
-**下一批先处理打开存储。** 临时探针在独立进程中仅调用 `Storage::open`。4,199,904 B 和 83,987,274 B 两份日志的进程起始 RSS 均为 3,460 KiB，打开时峰值分别为 13,056 和 92,580 KiB，返回后 RSS 为 8,752 和 9,172 KiB（168 毫秒、2.54 秒）。本机 `tmp/core-memory-20261206-k5f4wvlu/storage-open-{16,320}.log` 保留原始结果。
-
-worker 在 `src/main.rs` 打开 `Storage` 时，`src/storage/open.rs::open_with_workspace_id` 调用 `reconcile`。其中 `src/storage.rs::finish_operation_journal` 调用 `scan_journal_controlled` 收集整卷事件正文，`reconcile` 另保留所有会话已见事件 ID。接着对已完整提交的普通会话流式核对回执、标题和派生索引，分别复测打开存储与运行时恢复的高水位。复用 `tests/unit/storage/observation.rs` 验证缺失或错归属的索引可修复、同一事件 ID 跨会话重用会在推进回执前被拒绝。沿用创建恢复、持久化屏障和未确认残尾的隔离行为。在同一 4/80 MiB 夹具复测存储打开峰值，另用大量小事件检查 ID 占用。`src/runtime/recovery.rs::recover` 随后仍有完整历史读取，单列其占用与停止、审批、未决调用的恢复结果。
 
 ### 每批执行约束
 
@@ -80,6 +47,7 @@ worker 在 `src/main.rs` 打开 `Storage` 时，`src/storage/open.rs::open_with_
 4. **批量交付与子智能体分工。** 把可独立验证的改动分给实现、量测或文档子智能体，写入范围互不重叠。主会话接收路径、命令、结果及未覆盖范围。集中审查整批 diff 后统一跑受影响的门禁，通过后在开发分支本地提交，记录下批入口。
 5. **保全用户已决定的行为。** 个人 Plan/Tasknode、默认会话黑板、显式轻量委派继续可用。Core 与 WebUI 分进程，保留鉴权、Host/worker 与工作区隔离。会话原文依来源显式读取，跨区授权、目标冻结及撤权在每次使用时生效。内存回收后仍可按原 ID 查回历史。
 6. **验收环境与数据。** 当前批次使用自建合成库、回环服务与受控进程。真实模型或产品 SSH、旧数据迁改及入口退役各循已有授权和取舍，效果未知的工具调用保留原记录待核对。交接区分本次实测、已有证据、未验和冻结。
+7. **内存和响应一起验收。** 对同一份工作集同时记录请求峰值、保留量、冷读与重复读取的延迟及字节数，单列写后刷新与并发的代价。优先改操作者会反复等待的入口。减少常驻而使常用操作明显变慢、或加速小查询却长期保留整卷正文的改动，都要复测后调整。缓存须有明确的复用对象、失效条件与可核算的上限。
 
 ### 接手时打开哪些文件
 
@@ -87,12 +55,23 @@ worker 在 `src/main.rs` 打开 `Storage` 时，`src/storage/open.rs::open_with_
 
 | 用途 | 仓库相对路径 |
 | --- | --- |
-| 读产品目标、存量决定与历史证据 | [docs/requirement/harness-functional-requirements.md](../requirement/harness-functional-requirements.md) · [docs/tier3-slimming-plan.md](../tier3-slimming-plan.md) · [docs/implementation/harness-readiness-20261206.md](harness-readiness-20261206.md) · `tmp/progressive-agent-handoff.md` |
+| 读产品目标、存量决定与历史证据 | [docs/requirement/harness-functional-requirements.md](../requirement/harness-functional-requirements.md) · [docs/architecture-review.md](../architecture-review.md) · [docs/tier3-slimming-plan.md](../tier3-slimming-plan.md) · [docs/implementation/harness-readiness-20261206.md](harness-readiness-20261206.md) · `tmp/progressive-agent-handoff.md` |
 | 查功能契约、缺陷与验收方法 | [docs/implementation/sessions.md](sessions.md) · [docs/design/context-governance-20261031.md](../design/context-governance-20261031.md) · [docs/defects.md](../defects.md) · [docs/development.md](../development.md) |
-| 查 Core 实际读写 | [src/core.rs](../../src/core.rs)（`session.events`） · [src/storage/journal.rs](../../src/storage/journal.rs)（`event_tail`、`event_page`） · [src/storage/journal_pages.rs](../../src/storage/journal_pages.rs)（按需读事件页） · [src/storage.rs](../../src/storage.rs) · [src/storage/open.rs](../../src/storage/open.rs) · [src/runtime.rs](../../src/runtime.rs)（`hydrate`、`state_window`） · [src/runtime/recovery.rs](../../src/runtime/recovery.rs) · [src/exports.rs](../../src/exports.rs) |
+| 查 Core 实际读写 | [src/core.rs](../../src/core.rs)（`session.events`） · [src/storage/journal.rs](../../src/storage/journal.rs)（`event_tail`、`event_page`） · [src/storage/journal_pages.rs](../../src/storage/journal_pages.rs)（按需读事件页、逐条核验） · [src/storage/journal_recovery.rs](../../src/storage/journal_recovery.rs)（启动核对与索引修复） · [src/storage.rs](../../src/storage.rs) · [src/storage/open.rs](../../src/storage/open.rs) · [src/runtime.rs](../../src/runtime.rs)（`hydrate`、`state_window`） · [src/runtime/recovery.rs](../../src/runtime/recovery.rs) · [src/exports.rs](../../src/exports.rs) |
 | 重跑既有内存、延迟和正确性检查 | [tests/native_workspace_service.rs](../../tests/native_workspace_service.rs)（`benchmark_idle_session_observations`，默认测空闲观察延迟，可指定事件数测读窗内存） · [tests/unit/core/session_history.rs](../../tests/unit/core/session_history.rs) · [tests/unit/storage/observation.rs](../../tests/unit/storage/observation.rs) · [tests/unit/storage/journal_cache_budget.rs](../../tests/unit/storage/journal_cache_budget.rs) · [tests/unit/runtime/state_window.rs](../../tests/unit/runtime/state_window.rs) |
 | 对照 DSH 的磁盘读路径 | 本机 `reference/deepseek-harness/`，源码版本 `841f76d3c5`。JSONL 的 `packages/session/session-persistence-jsonl/src/storage.ts` 在 `readCurrent` 中取整份事件再切片，读取实现在同包 `src/index.ts`。SQLite 的 `packages/session/session-persistence-sqlite/src/sqlite.ts` 调用同包 `resources/sql/store/events-in-range.sql` 读序号范围，同包 `src/cold.ts` 解码冷归档时累积事件。这里是源码观察，DSH 实际 RSS 尚未测量 |
-| 执行功能与文档回归 | [scripts/harness_baseline.py](../../scripts/harness_baseline.py) · [scripts/cache_baseline.py](../../scripts/cache_baseline.py) · [scripts/browser_smoke_member_observation.py](../../scripts/browser_smoke_member_observation.py) · [scripts/check_docs.py](../../scripts/check_docs.py) |
+| 执行功能与文档回归 | [scripts/harness_baseline.py](../../scripts/harness_baseline.py) · [scripts/cache_baseline.py](../../scripts/cache_baseline.py) · [scripts/browser_smoke_member_observation.py](../../scripts/browser_smoke_member_observation.py) · [scripts/browser_smoke_workbench.py](../../scripts/browser_smoke_workbench.py) · [scripts/check_docs.py](../../scripts/check_docs.py) |
+| 读本机原始证据 | 启动与恢复 `tmp/core-recovery-20261206-jyd27ywr/summary.csv`，状态与预览 `tmp/core-observations-20261206-wuj7_okl/summary.csv`，成员历史 `tmp/member-history-20261206-_k2rxnq5/summary.json`。追加 `tmp/pa-append-414dc5e-measure/README.md`，状态暖读 `tmp/core-state-cache-20261206-n1l5_95c/`，聊天空轮询 `tmp/transcript-idle-20261206-ejoucsf1/`。每批冻结版本和重跑方法随同目录保存 |
+
+### 长会话的实测入口
+
+| 操作 | 核查内容 |
+| --- | --- |
+| <a id="core-memory-evidence"></a>[公开事件分页](harness-memory-and-latency.md#core-memory-evidence) | 首次核验、重复翻页和游标 |
+| <a id="core-recovery-evidence"></a>[工作台打开与运行时恢复](harness-memory-and-latency.md#core-recovery-evidence) | 五档工作负载、320 MiB 调试与发布构建 |
+| <a id="read-path-evidence"></a>[状态页与单条正文](harness-memory-and-latency.md#read-path-evidence) | 冷读、暖读、写后、跨会话淘汰和来源核验 |
+| <a id="transcript-idle-evidence"></a>[聊天记录](harness-memory-and-latency.md#transcript-idle-evidence) | 已到末尾的轮询与非空页的实际占用 |
+| <a id="append-evidence"></a>[大卷追加与停止](harness-memory-and-latency.md#append-evidence) | 八次连续写、重放和实际停止延迟 |
 
 ### 上一批交付（分支基线）
 
@@ -149,11 +128,11 @@ worker 在 `src/main.rs` 打开 `Storage` 时，`src/storage/open.rs::open_with_
 
 <a id="review-20261117"></a>
 
-> **冻结原则（2026-11-17 确认）**：团队执行扩权与 KB 成员高级扩展**继续冻结**，等待真实模型质量、耗时与费用数据达标后再决定是否继续投入。人工只读成员观测已开放，TO-02b 的双向分页也已交付。
+> **冻结原则（2026-11-17 确认）**：团队执行扩权与 KB 成员高级扩展**继续冻结**，等待真实模型质量、耗时与费用数据达标后再决定是否继续投入。人工只读成员观测已开放，TO-02b 已交付双向分页与可恢复链接。
 
 | 跟踪项 | 状态 | 已经有什么 | 还缺什么 |
 | --- | --- | --- | --- |
-| **团队只读观测（TO-02b / TO-03）** | 进行中 | `team.member.observe` 双向分页只读查看与实时刷新 | 可恢复深链接、长历史首屏延迟及堆占用（TO-02b）、逐步骤精细计量与覆盖率（TO-03） |
+| **团队只读观测（TO-02b / TO-03）** | 进行中 | `team.member.observe` 双向翻页、实时刷新和可恢复的成员页链接已通过真实 Firefox 验收 | TO-02b 已完成至 65,536 条的[真实浏览器长历史验收](team-observation.md)。TO-03 的最近十次运行已显示逐步用量覆盖与派发轮次，尚缺单次运行的脱敏明细和全会话汇总 |
 | **H-07 附件与成果 / R-04 完整授权** | 部分实现 | 主工作区图片/四格式文档上传、解析、编辑副本、PDF/Office 预览、附加根文档/图片、同工作区单文档跨会话下载、跨工作区正文/文本产物授权 | 图片与工具成果逐资产跨会话授权、模型直接读取已授权附件、成员主体授权、跨工作区附件 |
 | **P-04 / H-15 完整多 Agent 团队** | 冻结扩展 | 成员只读工具（5–11 个）、自动/手动派发、受限重派、点对点消息（leader↔成员）与 `team.member.wait`、共享预算 | 成员写工具与通用审批、白名单外模型逐次确认、成员互发/广播、跨重启 `await/sleep` 与执行权恢复、成员暂停/修改/删除 |
 | **H-08 会话检索 / P-03 完整 KB** | 主会话已齐，成员冻结 | 主会话检索、完整 KB 软件范围、成员只读 KB 与新建/修改待审提案 | 成员全文检索与成员历史模型读取；成员集合候选、成员审核与成员独立全局 KB 授权 |

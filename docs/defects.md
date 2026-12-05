@@ -6,12 +6,12 @@
 
 | 域 | P0（门禁/阻断） | P1（高优功能/数据/挂死） | P2（中优缺陷/性能/体验） | P3（有效清理项） | 剩余合计 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
+| 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 0 | 0 |
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
-| 3. Runtime、Provider 与团队 | 0 | 0 | 3 | 1 组（3 项） | 4 |
+| 3. Runtime、Provider 与团队 | 0 | 0 | 2 | 1 组（3 项） | 3 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（1 项） | 1 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 1 | 1 组（1 项） | 2 |
-| **合计** | **0** | **0** | **4** | **5 组（9 项）** | **9** |
+| **合计** | **0** | **0** | **3** | **4 组（8 项）** | **7** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -21,8 +21,7 @@
 
 ### 2.1 构建与验证脚本（`DEF-GATE`）
 
-#### `[P3] DEF-GATE-09` 残余项（1 项）
-- **`Defer`** `scripts/browser_smoke_kb_model_{,global_}delete.py`：10 行已退役防误启用存根，暂留无害。
+当前没有待修的构建与冒烟门禁缺陷。
 
 ---
 
@@ -42,10 +41,6 @@
 #### `[P2] DEF-RT-15` `TA-004` 团队黑板查询无分页，16 条常规或 3 条高转义即超 1 MiB 帧上限 `［S-3 退役］`
 - **位置**：[src/storage/team.rs:3293-3330,3615-3639,8731-8760](../src/storage/team.rs#L3293-L3330)
 - **修复方案（`M`）**：补游标分页与字节上限（或随 `S-3` 移除黑板）。
-
-#### `[P2] DEF-RT-16` `TA-002` 自动派发跳过原因对 UI 不可见 `［S-3 退役］`
-- **已修复并验证（运行时子项）**：无工具自动派发[在落库前、存储锁外准备模型](../src/runtime/team_coordinator.rs#L755-L778)，准备期间若目录换版就重新选人；成功冻结的模型在发送时不重新解析旧凭证，仍走[原发送门禁](../src/runtime/team.rs#L604-L656)。[回环回归](../tests/unit/runtime/mod.rs#L5281-L5434)验证撤下的候选没有运行记录，已落库的候选在目录换版并清理测试凭证后仍只发送一次，按同一任务、派发和运行结算。
-- **剩余**：[候选跳过原因](../src/runtime/team_coordinator.rs#L679-L708)仍在日志中，`TeamActivity` / UI 未改，展示须单独验收。
 
 #### `[P3] DEF-RT-18` 延后项（3 项）
 - **`Defer`**（3 项）：`TA-005` 黑板共享读锁、`TA-006` 成员暂停/更新/删除接口、[runner.rs:1144,1214](../src/runtime/runner.rs#L1144) 抢占白耗 `rounds_started`。
@@ -93,6 +88,13 @@
 - **文档门禁与误报清理**：清理 14 份过期文档、修正 20 处断链与 `THIRD_PARTY_NOTICES.md`，剔除 5 项经核实为误报或过度防御噪音的条目（`deleted` 逻辑回收站可读、`journal_cache_max_bytes` 上限、`PC-002`、`python-deepseek` 重复头名校验、`RpcError deny_unknown_fields`）。
 
 ### Wave 2：Runtime 与上下文压缩
+
+#### `[P2] DEF-RT-16` 自动派发跳过原因已能在工作台查看
+
+- **已修复并验证（运行时子项）**：无工具自动派发[在落库前、存储锁外准备模型](../src/runtime/team_coordinator.rs#L755-L778)，准备期间若目录换版就重新选人；成功冻结的模型在发送时不重新解析旧凭证，仍走[原发送门禁](../src/runtime/team.rs#L604-L656)。[回环回归](../tests/unit/runtime/mod.rs#L5281-L5434)验证撤下的候选没有运行记录，已落库的候选在目录换版并清理测试凭证后仍只发送一次，按同一任务、派发和运行结算。
+- `414dc5e` 将已脱敏的实际原因、任务 ID 与成员 ID 接入 `team.get.activity`。当前 worker 合计保留 32 条，按原因新增或改变的顺序展示；相同会话、任务、成员的相同原因合并，重启后清空。
+- 真实 Firefox 收到 `dispatch_skip` 后重新读取团队，显示成员及 `configuration/unknown_provider`。当时任务仍为 pending，派发、运行、完成及模型请求均为零。真实 Core 回归还核实修正模型选择后才产生首次尝试。本机浏览器结果在 `tmp/ui-smoke-webui-rt16-worker-skip/report.json`。[现有派发用例](../tests/team_invoke.rs) · [活动面板](../plugins/webui/static/views/team.mjs)
+
 
 <a id="def-rt-08"></a>
 
@@ -304,5 +306,7 @@
   - **设置中心**：[运行参数、提示词、工具、系统和接入插件配置](../plugins/webui/static/views/settings.mjs#L2561-L2600)首次进入任一相关页时载入共享模块；实时插件状态仅在进入接入插件页时载入。默认服务商、通用设置、设置菜单与工作区生命周期保持同步可用。[隔离 Firefox 回归](../scripts/browser_smoke_settings_loading.py)的冷启动同源静态请求从 54 降到 51，解码后少 107,847 字节；运行参数首次进入仍锁定，切页保留草稿，显式保存使用已读版本且可重新读取。首次打开插件可读配置和实时状态，不写入、不重启；重开不重复下载。
 
 ### Wave 2：验证入口补齐
+
+- `DEF-GATE-09` 已在 `8ae0fdf` 收口。两个已退役的模型删除资料库冒烟模块仅由各自的重复测试导入，已一并移除。两条公开命令对旧环境开关的启动前拒绝仍由同一个参数化用例覆盖，产品对删除工具的授权继续由现有 Core 用例验证。
 
 - **`DEF-GATE-07`（P2）**：`unit` 现覆盖 WebUI 静态渲染和零额外依赖的 DeepSeek 插件单测。文档与 Office 插件使用独立的 `optional-docs` / `optional-office` 档。已验证调度规则及缺少前置条件时的失败行为；`optional-docs` 已在 Linux x86_64 / Python 3.13.5 的锁定依赖环境通过 50 项单测，[Core 沙箱内的 PDF 选页、旋转与回读](../tests/unit/tools/documents.rs#L862-L953)也已通过。Office **待测**（需 LibreOffice 捆绑包和测试夹具）。见[分层验证命令](development.md#checks)。

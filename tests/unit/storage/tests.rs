@@ -1980,8 +1980,15 @@ fn event_kinds_and_before_write_rejection_do_not_change_history() {
 
 #[test]
 fn index_failure_after_write_is_indeterminate_and_restart_reconciles_once() {
+    for budget in [0, StorageSettings::default().journal_cache_max_bytes] {
+        check_indeterminate_append(budget);
+    }
+}
+
+fn check_indeterminate_append(budget: usize) {
     let (_root, data, workspace) = setup();
     let mut storage = Storage::open(&data, &workspace).unwrap();
+    storage.journal_cache_max_bytes = budget;
     let session = storage
         .create_session(Uuid::new_v4(), "index failure")
         .unwrap();

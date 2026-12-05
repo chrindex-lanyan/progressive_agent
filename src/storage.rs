@@ -1845,12 +1845,12 @@ fn visit_journal(
     boundary: JournalBoundary<'_>,
     check: &dyn Fn() -> Result<()>,
     mut visit: impl FnMut(u64, u64, JournalEvent) -> Result<()>,
-) -> Result<u64> {
+) -> Result<(u64, Option<File>)> {
     #[cfg(test)]
     JOURNAL_SCAN_CALLS.with(|count| count.set(count.get() + 1));
     check()?;
     match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, None)),
         Err(error) => return Err(error.into()),
         Ok(_) => check_private_file(path)?,
     }
@@ -1930,7 +1930,7 @@ fn visit_journal(
         expected_seq > boundary.protected_seq,
         "acknowledged journal suffix is missing"
     );
-    Ok(expected_seq - 1)
+    Ok((expected_seq - 1, Some(reader.into_inner())))
 }
 
 fn quarantine_tail(path: &Path, offset: u64, bytes: &[u8]) -> Result<()> {

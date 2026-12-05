@@ -8,6 +8,9 @@ mod pages;
 mod recovery;
 pub(super) use pages::CheckedEventWindow;
 
+const INDEXED_EVENT: &str =
+    "SELECT EXISTS(SELECT 1 FROM event_index WHERE session_id=?1 AND seq=?2 AND event_id=?3)";
+
 const OBSERVATION_BYTES: usize = 512 * 1024;
 
 // An optimization only for local Linux filesystems. ctime cannot be restored
@@ -842,7 +845,7 @@ impl Storage {
 
     /// Append is synchronous and serialized by the owning Core. No effect is executed here.
     pub fn append(&mut self, draft: EventDraft) -> AppendOutcome {
-        self.append_checked(draft, |_| Ok(()))
+        self.append_impl(draft, true, |_| Ok(()))
     }
 
     /// Check a new event against the same verified prefix that assigns its
@@ -850,6 +853,15 @@ impl Storage {
     pub(crate) fn append_checked(
         &mut self,
         draft: EventDraft,
+        check: impl FnOnce(&[JournalEvent]) -> std::result::Result<(), RpcError>,
+    ) -> AppendOutcome {
+        self.append_impl(draft, false, check)
+    }
+
+    fn append_impl(
+        &mut self,
+        draft: EventDraft,
+        ordinary: bool,
         check: impl FnOnce(&[JournalEvent]) -> std::result::Result<(), RpcError>,
     ) -> AppendOutcome {
         if let Err(error) = self.check_healthy() {
@@ -871,6 +883,19 @@ impl Storage {
                     "invalid event identity, kind, timestamp or payload",
                 ));
             }
+            let path = self.journal_path(draft.session_id);
+            let metadata = fs::symlink_metadata(&path).map_err(storage_error)?;
+            let version = transcript_metadata_version(&path, &metadata).map_err(storage_error)?;
+            if ordinary
+                && draft.kind != TITLE_EVENT
+                && draft.kind != crate::team::MODE_EVENT
+                && self.cached_journal_index(draft.session_id).is_none()
+                && (self.journal_cache_max_bytes == 0
+                    || metadata.len() > self.journal_cache_max_bytes as u64)
+                && let Some(outcome) = self.try_streamed_append(&draft, &path, version.as_ref())?
+            {
+                return Ok((Some(outcome), None));
+            }
             let (mut journal, cache_hit) = self
                 .take_verified_journal_for_append(draft.session_id)
                 .map_err(storage_error)?;
@@ -880,54 +905,17 @@ impl Storage {
                 .iter()
                 .find(|event| event.event_id == draft.event_id)
             {
-                if previous.kind == draft.kind
-                    && previous.created_at == draft.created_at
-                    && previous.payload == draft.payload
-                {
-                    let previous = previous.clone();
-                    // No append occurred. Return the borrowed prefix with its
-                    // original generation and receipt, without restatting a
-                    // possibly externally changed file into a trusted cache.
-                    if let Some(index) = self.cached_journal_index(draft.session_id) {
-                        self.journal_cache[index].events = journal;
-                    }
-                    return Ok((Some(previous), None));
+                if transcript_file_version(&path).map_err(storage_error)? != version {
+                    return Err(RpcError::new(CONFLICT, "journal changed before append"));
                 }
-                return Err(RpcError::new(
-                    CONFLICT,
-                    "event_id already binds a different draft",
-                ));
+                check_append_replay(&draft, previous)?;
+                let previous = previous.clone();
+                if let Some(index) = self.cached_journal_index(draft.session_id) {
+                    self.journal_cache[index].events = journal;
+                }
+                return Ok((Some(AppendOutcome::Committed(previous)), None));
             }
-            // An identity owned by any other session can never be rebound; the
-            // derived index is checked at open and updated with every append.
-            if self
-                .indexed_event_owner(draft.event_id)
-                .map_err(storage_error)?
-                .is_some()
-            {
-                return Err(RpcError::new(
-                    CONFLICT,
-                    "event_id already binds a different draft",
-                ));
-            }
-            if matches!(
-                draft.kind.as_str(),
-                "user.message"
-                    | "budget.opened"
-                    | "budget.admitted"
-                    | "request.snapshot"
-                    | "model.request.started"
-                    | "run.started"
-                    | "goal.changed"
-                    | "goal.round"
-                    | "tool.intent"
-                    | "tool.started"
-                    | "approval.requested"
-                    | "question.requested"
-                    | "control.resume"
-            ) {
-                self.require_active(draft.session_id)?;
-            }
+            self.validate_new_append(&draft)?;
             if draft.kind == crate::team::MODE_EVENT {
                 self.require_active(draft.session_id)?;
                 let (previous, _) =
@@ -944,42 +932,13 @@ impl Storage {
                 title_update(&draft.payload, current, automatic_pending)?;
             }
             check(&journal)?;
-            let seq = (journal.len() as u64)
-                .checked_add(1)
-                .filter(|seq| *seq <= i64::MAX as u64)
-                .ok_or_else(|| storage_error("journal sequence exhausted"))?;
-            let mut event = JournalEvent {
-                schema_version: SCHEMA_VERSION,
-                event_id: draft.event_id,
-                session_id: draft.session_id,
-                seq: seq.to_string(),
-                kind: draft.kind.clone(),
-                created_at: draft.created_at.clone(),
-                payload: draft.payload.clone(),
-                checksum: None,
-            };
-            event.checksum = Some(event_digest(&event).map_err(storage_error)?);
-            let mut line = serde_json::to_vec(&event).map_err(storage_error)?;
-            line.push(b'\n');
-            if line.len() > MAX_LINE_BYTES {
-                return Err(RpcError::invalid_params(
-                    "event exceeds 1 MiB journal line limit",
-                ));
-            }
-            let path = self.journal_path(draft.session_id);
-            check_private_file(&path).map_err(storage_error)?;
-            // Existing journals only: never create a replacement for lost history.
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .map_err(storage_error)?;
-            file.seek(SeekFrom::End(0)).map_err(storage_error)?;
+            let (event, line, file, path) =
+                self.prepare_append_record(&draft, journal.len() as u64, version.as_ref())?;
             journal.push(event.clone());
             Ok((None, Some((event, journal, line, file, path, cache_hit))))
         })();
         let pending = match prepared {
-            Ok((Some(previous), _)) => return AppendOutcome::Committed(previous),
+            Ok((Some(outcome), _)) => return outcome,
             Ok((None, Some(pending))) => pending,
             Ok(_) => unreachable!("append preparation has exactly one outcome"),
             Err(error) => {
@@ -998,39 +957,229 @@ impl Storage {
         let (event, journal, line, mut file, path, cache_hit) = pending;
         let result = (|| -> Result<()> {
             // From this point every error is Indeterminate, including index commit.
-            file.write_all(&line)?;
-            file.flush()?;
-            file.sync_all()?;
-            sync_dir(path.parent().context("journal parent missing")?)?;
+            sync_append(&mut file, &path, &line)?;
             let update = if cache_hit {
                 IndexUpdate::Append
             } else {
                 IndexUpdate::Replace
             };
-            self.index_verified(&journal, update)?;
+            self.index_verified(&journal, update, &path, &file)?;
             Ok(())
         })();
+        self.finish_append_write(event, result, Some((path, journal)))
+    }
+
+    fn validate_new_append(&self, draft: &EventDraft) -> std::result::Result<(), RpcError> {
+        // An identity owned by any other session can never be rebound; the
+        // derived index is checked at open and updated with every append.
+        if self
+            .indexed_event_owner(draft.event_id)
+            .map_err(storage_error)?
+            .is_some()
+        {
+            return Err(RpcError::new(
+                CONFLICT,
+                "event_id already binds a different draft",
+            ));
+        }
+        if matches!(
+            draft.kind.as_str(),
+            "user.message"
+                | "budget.opened"
+                | "budget.admitted"
+                | "request.snapshot"
+                | "model.request.started"
+                | "run.started"
+                | "goal.changed"
+                | "goal.round"
+                | "tool.intent"
+                | "tool.started"
+                | "approval.requested"
+                | "question.requested"
+                | "control.resume"
+        ) {
+            self.require_active(draft.session_id)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_append_record(
+        &self,
+        draft: &EventDraft,
+        count: u64,
+        expected: Option<&TranscriptFileVersion>,
+    ) -> std::result::Result<(JournalEvent, Vec<u8>, File, PathBuf), RpcError> {
+        let seq = count
+            .checked_add(1)
+            .filter(|seq| *seq <= i64::MAX as u64)
+            .ok_or_else(|| storage_error("journal sequence exhausted"))?;
+        let mut event = JournalEvent {
+            schema_version: SCHEMA_VERSION,
+            event_id: draft.event_id,
+            session_id: draft.session_id,
+            seq: seq.to_string(),
+            kind: draft.kind.clone(),
+            created_at: draft.created_at.clone(),
+            payload: draft.payload.clone(),
+            checksum: None,
+        };
+        event.checksum = Some(event_digest(&event).map_err(storage_error)?);
+        let mut line = serde_json::to_vec(&event).map_err(storage_error)?;
+        line.push(b'\n');
+        if line.len() > MAX_LINE_BYTES {
+            return Err(RpcError::invalid_params(
+                "event exceeds 1 MiB journal line limit",
+            ));
+        }
+        let path = self.journal_path(draft.session_id);
+        check_private_file(&path).map_err(storage_error)?;
+        // Existing journals only: never create a replacement for lost history.
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(storage_error)?;
+        confirm_append_file(&path, &file, expected)?;
+        file.seek(SeekFrom::End(0)).map_err(storage_error)?;
+        Ok((event, line, file, path))
+    }
+
+    fn finish_append_write(
+        &mut self,
+        event: JournalEvent,
+        result: Result<()>,
+        cache: Option<(PathBuf, Vec<JournalEvent>)>,
+    ) -> AppendOutcome {
         match result {
             Ok(()) => {
                 self.remember_recent(&event);
-                if self.extend_boundary(draft.session_id, &event).is_err() {
+                if self.extend_boundary(event.session_id, &event).is_err() {
                     // The append is durable. Refuse later reads instead of
                     // publishing a boundary that no longer proves the journal.
                     self.poisoned.store(true, Ordering::Release);
                 }
-                self.refresh_cached_journal_after_append(draft.session_id, &path, &event, journal);
+                if let Some((path, journal)) = cache {
+                    self.refresh_cached_journal_after_append(
+                        event.session_id,
+                        &path,
+                        &event,
+                        journal,
+                    );
+                }
                 AppendOutcome::Committed(event)
             }
             Err(error) => {
-                self.invalidate_journal_cache(draft.session_id);
+                self.invalidate_journal_cache(event.session_id);
                 self.poisoned.store(true, Ordering::Release);
                 AppendOutcome::Indeterminate {
-                    event_id: draft.event_id,
+                    event_id: event.event_id,
                     error: storage_error(error)
-                        .with_data(json!({"event_id": draft.event_id, "certainty": "unknown"})),
+                        .with_data(json!({"event_id": event.event_id, "certainty": "unknown"})),
                 }
             }
         }
+    }
+
+    /// An absent or damaged index/receipt still goes through the existing
+    /// full-prefix repair. A healthy large append retains only a matching retry.
+    fn try_streamed_append(
+        &mut self,
+        draft: &EventDraft,
+        path: &Path,
+        version: Option<&TranscriptFileVersion>,
+    ) -> std::result::Result<Option<AppendOutcome>, RpcError> {
+        let tx = self.db.unchecked_transaction().map_err(storage_error)?;
+        let id = draft.session_id;
+        let head = self.journal_head(id).map_err(storage_error)?;
+        let Some(boundary) = self
+            .boundaries
+            .get(&id)
+            .filter(|b| b.head.is_some() && b.head == head)
+        else {
+            return Ok(None);
+        };
+        let count = boundary.count;
+        let owner = id.to_string();
+        let matches = {
+            let mut indexed = tx.prepare_cached(INDEXED_EVENT);
+            let mut matched = true;
+            let mut previous = None;
+            #[cfg(test)]
+            {
+                self.journal_full_scans += 1;
+            }
+            let read_file = self.visit_observed_file(id, |event| {
+                if event.event_id == draft.event_id {
+                    previous = Some(event.clone());
+                }
+                if matched && let Ok(statement) = &mut indexed {
+                    match statement
+                        .query_row(params![owner, event.seq, event.event_id.to_string()], |r| {
+                            r.get::<_, bool>(0)
+                        }) {
+                        Ok(present) => matched = present,
+                        Err(error) => indexed = Err(error),
+                    }
+                }
+                Ok(())
+            })?;
+            confirm_append_file(path, &read_file, version)?;
+            if let Some(previous) = previous {
+                check_append_replay(draft, &previous)?;
+                return Ok(Some(AppendOutcome::Committed(previous)));
+            }
+            drop(indexed.map_err(storage_error)?);
+            matched
+        };
+        if !matches
+            || tx
+                .query_row(
+                    "SELECT count(*) FROM event_index WHERE session_id=?1",
+                    [&owner],
+                    |r| r.get::<_, u64>(0),
+                )
+                .map_err(storage_error)?
+                != count
+        {
+            return Ok(None);
+        }
+        self.validate_new_append(draft)?;
+        // Claim the writer after read-only replays. SQLite upgrades this exact
+        // snapshot, without changing a row or firing a trigger.
+        match tx.execute("UPDATE journal_heads SET seq=seq WHERE 0", []) {
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                // Another writer or a stale WAL snapshot. The existing append
+                // path rechecks the prefix and classifies its own physical write.
+                return Ok(None);
+            }
+            Err(error) => return Err(storage_error(error)),
+        }
+        let (event, line, mut file, path) = self.prepare_append_record(draft, count, version)?;
+        let result = (|| -> Result<()> {
+            sync_append(&mut file, &path, &line)?;
+            let event_id = event.event_id.to_string();
+            tx.execute(
+                "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,?3)",
+                params![event_id, owner, event.seq],
+            )?;
+            write_journal_projection(
+                &tx,
+                &owner,
+                count + 1,
+                &event_id,
+                &committed_digest(&event)?,
+                None,
+            )?;
+            commit_append(tx, &path, &file)?;
+            Ok(())
+        })();
+        Ok(Some(self.finish_append_write(event, result, None)))
     }
 
     /// Cheap append-only history length used by warm hydrate. The durable
@@ -1729,6 +1878,8 @@ impl Storage {
         &mut self,
         journal: &[JournalEvent],
         update: IndexUpdate,
+        path: &Path,
+        file: &File,
     ) -> Result<()> {
         let last = journal.last().context("cannot index empty history")?;
         let title = projected_session_title(journal)?;
@@ -1736,7 +1887,7 @@ impl Storage {
         let seq: u64 = last.seq.parse()?;
         let session_id = last.session_id.to_string();
         let tx = self.db.transaction()?;
-        let prior = if matches!(update, IndexUpdate::Append) {
+        let to_index = if matches!(update, IndexUpdate::Append) {
             let prior: Option<u64> = tx
                 .query_row(
                     "SELECT seq FROM journal_heads WHERE session_id=?1",
@@ -1749,20 +1900,20 @@ impl Storage {
                 prior.is_none_or(|prior| journal.len() as u64 == prior + 1),
                 "incremental index requires exactly one new event"
             );
-            prior
+            if prior.is_some() {
+                std::slice::from_ref(last)
+            } else {
+                journal
+            }
         } else {
             tx.execute("DELETE FROM event_index WHERE session_id=?1", [&session_id])?;
-            None
+            journal
         };
         {
             let mut insert = tx.prepare_cached(
                 "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,?3)",
             )?;
-            for event in journal {
-                let event_seq: u64 = event.seq.parse()?;
-                if prior.is_some_and(|prior| event_seq <= prior) {
-                    continue;
-                }
+            for event in to_index {
                 insert.execute(params![event.event_id.to_string(), session_id, event.seq])?;
             }
         }
@@ -1772,11 +1923,68 @@ impl Storage {
             seq,
             &last.event_id.to_string(),
             &digest,
-            title,
+            Some(title),
         )?;
-        tx.commit()?;
-        Ok(())
+        commit_append(tx, path, file)
     }
+}
+
+fn check_append_replay(
+    draft: &EventDraft,
+    previous: &JournalEvent,
+) -> std::result::Result<(), RpcError> {
+    if previous.kind == draft.kind
+        && previous.created_at == draft.created_at
+        && previous.payload == draft.payload
+    {
+        Ok(())
+    } else {
+        Err(RpcError::new(
+            CONFLICT,
+            "event_id already binds a different draft",
+        ))
+    }
+}
+
+fn confirm_append_file(
+    path: &Path,
+    file: &File,
+    expected: Option<&TranscriptFileVersion>,
+) -> std::result::Result<(), RpcError> {
+    if visible_append_file(path, file, expected).map_err(storage_error)? {
+        Ok(())
+    } else {
+        Err(RpcError::new(CONFLICT, "journal changed before append"))
+    }
+}
+
+fn commit_append(tx: Transaction<'_>, path: &Path, file: &File) -> Result<()> {
+    ensure!(
+        visible_append_file(path, file, None)?,
+        "journal changed after append"
+    );
+    tx.commit()?;
+    Ok(())
+}
+
+fn visible_append_file(
+    path: &Path,
+    file: &File,
+    expected: Option<&TranscriptFileVersion>,
+) -> Result<bool> {
+    let visible = transcript_file_version(path)?;
+    if expected.is_some() && visible.as_ref() != expected {
+        return Ok(false);
+    }
+    Ok(transcript_metadata_version(path, &file.metadata()?)? == visible)
+}
+
+fn sync_append(file: &mut File, path: &Path, line: &[u8]) -> Result<()> {
+    file.write_all(line)?;
+    file.flush()?;
+    file.sync_all()?;
+    sync_dir(path.parent().context("journal parent missing")?)?;
+    Ok(())
 }
 
 fn write_journal_projection(
@@ -1785,15 +1993,17 @@ fn write_journal_projection(
     seq: u64,
     event_id: &str,
     digest: &str,
-    title: &str,
+    title: Option<&str>,
 ) -> Result<()> {
     tx.execute("INSERT INTO journal_heads(session_id,seq,event_id,digest) VALUES (?1,?2,?3,?4)
         ON CONFLICT(session_id) DO UPDATE SET seq=excluded.seq,event_id=excluded.event_id,digest=excluded.digest",
         params![session, seq, event_id, digest])?;
-    tx.execute(
-        "UPDATE sessions SET title=?1 WHERE id=?2 AND title<>?1",
-        params![title, session],
-    )?;
+    if let Some(title) = title {
+        tx.execute(
+            "UPDATE sessions SET title=?1 WHERE id=?2 AND title<>?1",
+            params![title, session],
+        )?;
+    }
     Ok(())
 }
 

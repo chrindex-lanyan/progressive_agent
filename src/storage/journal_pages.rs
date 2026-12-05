@@ -187,6 +187,7 @@ impl Storage {
                     Ok(())
                 },
             )
+            .map(drop)
         };
         if let Some(proof) = &version {
             self.confirm_observation(&path, session_id, &proof.file, &head)?;
@@ -215,8 +216,16 @@ impl Storage {
     pub(crate) fn visit_observed_journal(
         &self,
         session_id: Uuid,
-        mut visitor: impl FnMut(&JournalEvent) -> std::result::Result<(), RpcError>,
+        visitor: impl FnMut(&JournalEvent) -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<(), RpcError> {
+        self.visit_observed_file(session_id, visitor).map(drop)
+    }
+
+    pub(super) fn visit_observed_file(
+        &self,
+        session_id: Uuid,
+        mut visitor: impl FnMut(&JournalEvent) -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<File, RpcError> {
         let session = self.get_session(session_id)?;
         let operation = self.observed_creation(&session).map_err(storage_error)?;
         let head = self.journal_head(session_id).map_err(storage_error)?;
@@ -226,14 +235,16 @@ impl Storage {
             .context("session has no verified durable boundary")
             .map_err(storage_error)?;
         let mut projection = Ok(());
-        self.visit_committed_records(&session, &operation, &head, committed, |_, _, _, event| {
-            if projection.is_ok() {
-                projection = visitor(&event);
-            }
-            Ok(())
-        })
-        .map_err(storage_error)?;
-        projection
+        let file = self
+            .visit_committed_records(&session, &operation, &head, committed, |_, _, _, event| {
+                if projection.is_ok() {
+                    projection = visitor(&event);
+                }
+                Ok(())
+            })
+            .map_err(storage_error)?;
+        projection?;
+        Ok(file)
     }
 
     fn visit_committed_records(
@@ -243,7 +254,7 @@ impl Storage {
         head: &Option<(u64, String, String)>,
         committed: &CommittedBoundary,
         mut visit: impl FnMut(u64, u64, u64, JournalEvent) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<File> {
         let session_id = session.id;
         let count = committed.count;
         let mut chain = CHAIN_SEED.to_owned();
@@ -254,7 +265,7 @@ impl Storage {
         let mut automatic = automatic_title_enabled(&operation.event);
         let title_through = head.as_ref().map_or(0, |h| h.0);
         let mut seen = 0;
-        let scanned = visit_journal(
+        let (scanned, file) = visit_journal(
             &self.journal_path(session_id),
             session_id,
             false,
@@ -300,6 +311,6 @@ impl Storage {
                         .is_some_and(|s| s.title == title)),
             "session title projection differs from journal receipt"
         );
-        Ok(())
+        file.context("missing committed session journal")
     }
 }

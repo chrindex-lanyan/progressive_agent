@@ -267,6 +267,60 @@ fn cached_body_addresses(store: &Storage, session: Uuid) -> Vec<(Uuid, usize)> {
         .collect()
 }
 
+#[test]
+fn oversized_append_checks_retry_identity_and_repairs_only_stale_index() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store
+        .create_session(Uuid::new_v4(), "large append")
+        .unwrap()
+        .id;
+    store.journal_cache_max_bytes = 1;
+    let first = append_audit(&mut store, session, "before");
+    store
+        .db
+        .execute_batch(
+            "CREATE TRIGGER keep_prefix BEFORE DELETE ON event_index
+        BEGIN SELECT RAISE(ABORT, 'healthy index rewritten'); END;",
+        )
+        .unwrap();
+    let next = append_audit(&mut store, session, "after");
+    assert_eq!(next.seq, "3");
+    assert!(store.journal_cache.is_empty());
+    store.db.execute_batch("DROP TRIGGER keep_prefix").unwrap();
+    store
+        .db
+        .execute(
+            "DELETE FROM event_index WHERE event_id=?1",
+            [first.event_id.to_string()],
+        )
+        .unwrap();
+    let mut retry = EventDraft {
+        event_id: first.event_id,
+        session_id: session,
+        kind: first.kind,
+        created_at: first.created_at,
+        payload: first.payload,
+    };
+    let other = Connection::open(temp.path().join("data/storage.sqlite3")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(
+        matches!(store.append(retry.clone()),AppendOutcome::Committed(found) if found.seq=="2")
+    );
+    assert!(!store.is_poisoned());
+    other.execute_batch("ROLLBACK").unwrap();
+    retry.payload = json!({"tag":"conflict"});
+    assert!(
+        matches!(store.append(retry), AppendOutcome::RejectedBeforeWrite(e) if e.code==CONFLICT)
+    );
+    assert_eq!(append_audit(&mut store, session, "repair").seq, "4");
+    assert_eq!(indexed_rows(&store, session), 4);
+    assert_eq!(
+        store.indexed_event_owner(first.event_id).unwrap(),
+        Some(session)
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn journal_cache_hot_append_reuses_existing_body_allocations() {

@@ -95,9 +95,7 @@ impl Storage {
         let mut protected_title = None;
         let mut replacements = None;
         let file = {
-            let mut indexed = self.db.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM event_index WHERE session_id=?1 AND seq=?2 AND event_id=?3)"
-            )?;
+            let mut indexed = self.db.prepare_cached(INDEXED_EVENT)?;
             let mut observe = |_: u64, _: u64, event: JournalEvent| -> Result<()> {
                 let event_id = event.event_id.to_string();
                 if replacements.is_none()
@@ -124,7 +122,7 @@ impl Storage {
                 }
                 Ok(())
             };
-            let count = visit_journal(
+            let (count, _) = visit_journal(
                 &path,
                 session.id,
                 true,
@@ -200,7 +198,7 @@ impl Storage {
                 .head
                 .as_ref()
                 .context("cannot index empty history")?;
-            write_journal_projection(tx, &id, *seq, event_id, digest, &title)?;
+            write_journal_projection(tx, &id, *seq, event_id, digest, Some(&title))?;
         }
         Ok(boundary)
     }

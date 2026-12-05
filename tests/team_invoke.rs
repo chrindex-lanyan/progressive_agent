@@ -4006,3 +4006,75 @@ async fn pr3_team_cutover_reconciles_original_ids_and_resumes_only_unstarted_aut
         vec![json!(&completions[0])]
     );
 }
+
+#[tokio::test]
+async fn pr3_manual_task_settles_without_coordinator_but_auto_intake_remains_open() {
+    let fixture = fixture().await;
+    fixture.core.disable_skill_user_dir_for_test();
+    fixture.core.recover_team_dispatches().await.unwrap();
+    fixture.core.activate_services().unwrap();
+    // Deliberately leave the coordinator absent while serving normal RPCs.
+    fixture.core.mark_initialized().unwrap();
+    let info = fixture.call("system.info", json!({})).await.unwrap();
+    assert_eq!(info["team"]["auto_dispatch"], false);
+    assert_eq!(info["team"]["task_invoke"], true);
+    let capabilities = info["capabilities"].as_array().unwrap();
+    assert!(!capabilities.contains(&json!("team.auto_dispatch")));
+    assert!(capabilities.contains(&json!("team.member.task_invoke")));
+
+    let session = fixture.session().await;
+    let member = fixture.member(session, "reviewer", None, "").await;
+    let manual = fixture
+        .manual_task(session, member, "manual review", "check the draft", false)
+        .await;
+    let manual_id: Uuid = serde_json::from_value(manual["id"].clone()).unwrap();
+    let queued = fixture
+        .call(
+            "team.task.save",
+            json!({"session_id":session,"subject":"auto stays queued","assignment_mode":"auto"}),
+        )
+        .await
+        .unwrap();
+    let queued_id: Uuid = serde_json::from_value(queued["id"].clone()).unwrap();
+    assert_eq!(queued["assignment_mode"], "auto");
+    assert_eq!(queued["status"], "pending");
+    assert_eq!(fixture.mock.count(), 0);
+
+    let input = progressive_agent::team::task_input("manual review", "check the draft");
+    let invoked = fixture
+        .call(
+            "team.member.invoke",
+            json!({"session_id":session,"member_id":member,"input":input,"task_id":manual_id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invoked["run"]["task_id"], json!(manual_id));
+    assert_eq!(invoked["run"]["dispatch_id"], Value::Null);
+    let settled = fixture.task(session, manual_id).await;
+    assert_eq!(settled["status"], "completed");
+    assert_eq!(settled["owner_member_id"], Value::Null);
+    assert_eq!(
+        settled["revision"],
+        manual["revision"].as_u64().unwrap() + 1
+    );
+    let completions = fixture.task_completions(session, manual_id).await;
+    assert_eq!(completions.len(), 1);
+    let completion = &completions[0];
+    assert_eq!(completion["run_id"], invoked["run"]["id"]);
+    assert_eq!(completion["status"], "completed");
+    let completion_id = serde_json::from_value(completion["id"].clone()).unwrap();
+    wait_consumed_manual_input(&fixture, session, completion_id).await;
+    assert_eq!(
+        fixture.mock.count(),
+        2,
+        "only the manual run and its notice"
+    );
+    assert_manual_completion_leader_request(&fixture.mock.request(1), completion, "completed");
+
+    // Absence of dispatch is not admission control. Even after the retained
+    // route and its notice finish, the newly accepted auto task is untouched.
+    assert_eq!(fixture.task(session, queued_id).await, queued);
+    assert!(task_dispatches(&fixture.data, queued_id).is_empty());
+    assert_eq!(member_run_count(&fixture.data, member), 1);
+    assert_eq!(fixture.mock.rejected(), 0);
+}

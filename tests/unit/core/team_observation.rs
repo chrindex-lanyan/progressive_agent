@@ -781,3 +781,104 @@ async fn team_observation_cold_backup_distinguishes_claim_from_explicit_assignme
         assert_eq!(snapshot(&db, task["id"].as_str().unwrap()), expected);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn team_observation_cold_backup_keeps_uninjected_message_binding() {
+    let f = Fixture::new().await;
+    let (session, team, leader, member, _) = f.seed_team();
+    let send = async |id| {
+        let sent = f
+            .call(
+                "team.message.send",
+                json!({
+                    "session_id":session,"sender_member_id":leader,"recipient_member_id":member,
+                    "operation_id":id,"content":"synthetic member message",
+                }),
+                true,
+            )
+            .await;
+        assert_eq!(sent["result"]["id"], json!(id));
+        assert_eq!(sent["result"]["status"], "delivered");
+        sent["result"].clone()
+    };
+    let [bound_id, queued_id] = [Uuid::new_v4(), Uuid::new_v4()];
+    let bound = send(bound_id).await;
+    let queued = send(queued_id).await;
+    let (workspace, run) = {
+        let mut store = f.core.storage.lock().unwrap();
+        let model = crate::journal::ModelSelection {
+            provider_id: "fixture".into(),
+            model_id: "fixture".into(),
+        };
+        let limits = crate::runtime::RuntimeSettings::default().unattended_limits();
+        let run = store
+            .start_member_message_run(
+                session,
+                Uuid::new_v4(),
+                member,
+                &model,
+                &json!(limits),
+                bound_id,
+            )
+            .unwrap();
+        (store.get_session(session).unwrap().workspace_id, run.id)
+    };
+    // Stop the fixture at durable admission, before preparing any request.
+    assert!(f.core.runtime.get().is_none());
+    let listed = f
+        .call(
+            "team.message.list",
+            json!({"session_id":session,"member_id":member}),
+            true,
+        )
+        .await;
+    let messages = listed["result"].as_array().unwrap();
+    for accepted in [&bound, &queued] {
+        let message = messages
+            .iter()
+            .find(|row| row["id"] == accepted["id"])
+            .unwrap();
+        assert_eq!(message, accepted);
+        assert!(message.get("run_id").is_none());
+        assert!(message.get("injected_at").is_none());
+    }
+
+    let snapshot = |db: &Connection, id: Uuid| {
+        db.query_row(
+            "SELECT msg.content,msg.status,msg.created_at,d.run_id,d.injected_at,r.status,r.requests_used,
+                    EXISTS(SELECT 1 FROM team_member_steps p WHERE p.run_id=r.id),
+                    EXISTS(SELECT 1 FROM team_completions c WHERE c.run_id=r.id),
+                    (SELECT COUNT(*) FROM team_member_runs mr WHERE mr.team_id=t.id AND mr.member_id=m.id)
+             FROM sessions s JOIN teams t ON t.root_session_id=s.id
+             JOIN team_messages msg ON msg.team_id=t.id
+             JOIN team_members m ON m.id=msg.recipient_member_id AND m.id=msg.member_id
+                                 AND m.team_id=t.id AND m.role='member'
+             JOIN team_member_deliveries d ON d.message_id=msg.id
+             LEFT JOIN team_member_runs r ON r.id=d.run_id AND r.team_id=t.id AND r.member_id=m.id
+             WHERE s.workspace_id=?1 AND s.id=?2 AND t.id=?3 AND m.id=?4
+               AND msg.sender_member_id=?5 AND msg.id=?6 AND msg.role='user'",
+            params![workspace.to_string(), session.to_string(), team.to_string(), member.to_string(),
+                leader.to_string(), id.to_string()],
+            |row| Ok((
+                (row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?),
+                (row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?),
+                (row.get::<_, Option<String>>(5)?, row.get::<_, Option<u64>>(6)?,
+                    row.get::<_, bool>(7)?, row.get::<_, bool>(8)?),
+                row.get::<_, u64>(9)?,
+            )),
+        ).unwrap()
+    };
+    let before = [bound_id, queued_id].map(|id| snapshot(&f.db, id));
+    assert_eq!(before[0].1, (Some(run.to_string()), None));
+    assert_eq!(before[0].2, (Some("running".into()), Some(0), false, false));
+    assert_eq!(before[1].1, (None, None));
+    assert_eq!(before[1].2, (None, None, false, false));
+    // Count all runs for this member, not just runs joined to either message.
+    assert_eq!(before[0].3, 1);
+
+    // The restored copy is opened read-only, with no startup recovery to turn
+    // the original running row into an orphaned completion.
+    let (_dir, db) = restore_cold_fixture(f);
+    assert_eq!([bound_id, queued_id].map(|id| snapshot(&db, id)), before);
+}

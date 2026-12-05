@@ -1525,11 +1525,7 @@ impl RuntimeService {
                         None,
                     )
                 };
-                let (history, snapshots) = if window.is_some() {
-                    s.with_live_observation(session, |_, journal| Ok(Self::state_history(journal)))?
-                } else {
-                    Self::state_history(&s.observed_journal(session)?)
-                };
+                let (history, snapshots) = Self::state_history(s, session, window.is_some())?;
                 let evaluations = approval::approval_evaluations(&history);
                 Ok((
                     info,
@@ -1578,7 +1574,11 @@ impl RuntimeService {
 
     /// Keep only the verified facts consumed by state projections, and frozen
     /// artifacts for the latest main snapshot (plus the latest instruction-load error).
-    fn state_history(journal: &[JournalEvent]) -> (Vec<JournalEvent>, Vec<JournalEvent>) {
+    fn state_history(
+        store: &mut Storage,
+        session: Uuid,
+        window: bool,
+    ) -> Result<(Vec<JournalEvent>, Vec<JournalEvent>), RpcError> {
         fn fields(payload: &Value, keys: &[&str]) -> Value {
             Value::Object(
                 keys.iter()
@@ -1610,13 +1610,27 @@ impl RuntimeService {
         let mut snapshot_selection = None;
         let mut last_run = None;
         let mut first_run = None;
-        for (index, event) in journal.iter().enumerate() {
-            let seq = index as u64 + 1; // a verified journal is contiguous and one-based
+        let mut seq = 0_u64;
+        store.visit_state_history(session, window, |event| {
+            seq += 1; // the verified sequence is contiguous and one-based
             let p = &event.payload;
             let payload = match event.kind.as_str() {
                 "request.snapshot" => {
                     if p["purpose"] == "main" {
-                        last_main = Some((seq, event));
+                        last_main = Some((seq, fact(event, fields(p, &[
+                                "purpose",
+                                "projection_version",
+                                "prompt_source",
+                                "system_asset",
+                                "project_instructions_version",
+                                "project_instructions_asset",
+                                "project_instructions_sha256",
+                                "project_instructions",
+                                "skills_version",
+                                "skills_asset",
+                                "skills_sha256",
+                                "skills",
+                            ]))));
                         if let Some(selection) = last_selection.take() {
                             snapshot_selection = Some(selection);
                         }
@@ -1668,30 +1682,30 @@ impl RuntimeService {
                 "budget.opened" | "budget.admitted" | "budget.settled" => p.clone(),
                 "run.started" => {
                     first_run.get_or_insert_with(|| (seq, fact(event, Value::Null)));
-                    continue;
+                    return;
                 }
                 "run.finished" | "run.interrupted" => {
-                    last_run = Some((seq, event.clone()));
+                    last_run = Some((seq, fact(event, p.clone())));
                     if event.kind == "run.interrupted" {
                         Value::Null
                     } else {
-                        continue;
+                        return;
                     }
                 }
                 "goal.changed" | "goal.round" => {
                     last_goal = Some((seq, fact(event, fields(p, &["goal"]))));
-                    continue;
+                    return;
                 }
                 "skill.selection" => {
                     last_selection = Some((seq, fact(event, p.clone())));
-                    continue;
+                    return;
                 }
                 "audit.note" if p["action"] == "project_instructions_unavailable" => {
                     last_instruction_error = Some((
                         seq,
                         fact(event, fields(p, &["action", "project_instructions"])),
                     ));
-                    continue;
+                    return;
                 }
                 "audit.note"
                     if matches!(
@@ -1729,14 +1743,13 @@ impl RuntimeService {
                 }
                 "approval.requested" => Value::Null,
                 "approval.decided" => fields(p, &["approved"]),
-                _ => continue,
+                _ => return,
             };
             history.push((seq, fact(event, payload)));
-        }
+        })?;
         // The last run is needed by cumulative usage, while every interruption
         // also participates in the approval state machine. Do not duplicate it.
         if let Some((seq, event)) = last_run {
-            let event = fact(&event, event.payload.clone());
             match history.binary_search_by_key(&seq, |(seq, _)| *seq) {
                 Ok(index) => history[index].1 = event,
                 Err(index) => history.insert(index, (seq, event)),
@@ -1748,39 +1761,14 @@ impl RuntimeService {
         }
         let mut snapshots: Vec<_> = last_main
             .into_iter()
-            .map(|(seq, event)| {
-                (
-                    seq,
-                    fact(
-                        event,
-                        fields(
-                            &event.payload,
-                            &[
-                                "purpose",
-                                "projection_version",
-                                "prompt_source",
-                                "system_asset",
-                                "project_instructions_version",
-                                "project_instructions_asset",
-                                "project_instructions_sha256",
-                                "project_instructions",
-                                "skills_version",
-                                "skills_asset",
-                                "skills_sha256",
-                                "skills",
-                            ],
-                        ),
-                    ),
-                )
-            })
             .chain(snapshot_selection)
             .chain(last_instruction_error)
             .collect();
         snapshots.sort_unstable_by_key(|(seq, _)| *seq);
-        (
+        Ok((
             history.into_iter().map(|(_, event)| event).collect(),
             snapshots.into_iter().map(|(_, event)| event).collect(),
-        )
+        ))
     }
     /// Queues one manual compaction for the next prepare_main_request. This is
     /// control-only: no model call, no summary text, no synthetic success.

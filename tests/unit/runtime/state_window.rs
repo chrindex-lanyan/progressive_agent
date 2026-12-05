@@ -134,7 +134,7 @@ async fn state_window_matches_legacy_projections_and_counts_all_durable_rows() {
         .runtime
         .db(move |store| {
             let full = all_events(store, session)?;
-            let (lean, snapshots) = RuntimeService::state_history(&full);
+            let (lean, snapshots) = RuntimeService::state_history(store, session, false)?;
             Ok((full, lean, snapshots))
         })
         .await
@@ -230,9 +230,7 @@ async fn state_window_notification_keeps_live_command_approval() {
         .runtime
         .db(move |store| {
             let full = all_events(store, session)?;
-            let lean = store.with_live_observation(session, |_, journal| {
-                Ok(RuntimeService::state_history(journal).0)
-            })?;
+            let (lean, _) = RuntimeService::state_history(store, session, true)?;
             Ok((full, lean))
         })
         .await

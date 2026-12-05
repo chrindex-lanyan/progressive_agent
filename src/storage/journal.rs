@@ -726,6 +726,45 @@ impl Storage {
         }))
     }
 
+    /// State windows can reuse a small stable log's verified cache. A large
+    /// log or an explicit full-state read only retains the projected facts.
+    pub(crate) fn visit_state_history(
+        &mut self,
+        session: Uuid,
+        window: bool,
+        mut visit: impl FnMut(&JournalEvent),
+    ) -> std::result::Result<(), RpcError> {
+        let mut stable = None;
+        if window && self.journal_cache_max_bytes > 0 {
+            let path = self.journal_path(session);
+            let meta = fs::symlink_metadata(&path).map_err(storage_error)?;
+            if let Some(file) = transcript_metadata_version(&path, &meta)
+                .map_err(storage_error)?
+                .filter(TranscriptFileVersion::reusable)
+            {
+                if meta.len() <= self.journal_cache_max_bytes as u64 {
+                    return self.with_live_observation(session, |_, journal| {
+                        journal.iter().for_each(visit);
+                        Ok(())
+                    });
+                }
+                stable = Some((
+                    path,
+                    file,
+                    self.journal_head(session).map_err(storage_error)?,
+                ));
+            }
+        }
+        self.visit_observed_journal(session, |event| {
+            visit(event);
+            Ok(())
+        })?;
+        if let Some((path, file, head)) = stable {
+            self.confirm_observation(&path, session, &file, &head)?;
+        }
+        Ok(())
+    }
+
     /// Snapshot one immutable event and the journal version checked for it.
     /// A warm lookup does no journal decoding or global history iteration.
     pub(crate) fn transcript_event(
@@ -754,11 +793,16 @@ impl Storage {
         };
         let selected = match selected {
             Some(event) => Some(event),
-            None => self
-                .observed_journal(session_id)?
-                .into_iter()
-                .find(|event| event.event_id == event_id)
-                .map(Arc::new),
+            None => {
+                let mut found = None;
+                self.visit_observed_journal(session_id, |event| {
+                    if event.event_id == event_id {
+                        found = Some(Arc::new(event.clone()));
+                    }
+                    Ok(())
+                })?;
+                found
+            }
         };
         let confirmed = transcript_file_version(&path).map_err(storage_error)?;
         if confirmed.as_ref() != generation.as_ref().map(|version| &version.file) {
@@ -1780,15 +1824,41 @@ fn checked_transcript_snapshot_reuses_event_and_revalidates_changed_journal() {
         .unwrap()
         .id;
     let event = store.events(session, 0, 1).unwrap().pop().unwrap().event_id;
+    assert!(matches!(
+        store.append(EventDraft {
+            session_id: session,
+            event_id: Uuid::new_v4(),
+            kind: "audit.note".into(),
+            created_at: now_timestamp(),
+            payload: json!({"text":"after selected event"}),
+        }),
+        AppendOutcome::Committed(_)
+    ));
     // Wait out the deliberately conservative coarse-clock guard once.
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let (cold, version) = store.transcript_event(session, event).unwrap();
     let (warm, _) = store.transcript_event(session, event).unwrap();
     assert!(Arc::ptr_eq(&cold.unwrap(), &warm.unwrap()));
     let path = store.journal_path(session);
+    let replacement = path.with_file_name("replacement.jsonl");
+    fs::copy(&path, &replacement).unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert_eq!(version.verify().unwrap_err().code, CONFLICT);
+    assert_eq!(
+        store
+            .transcript_event(session, event)
+            .unwrap()
+            .0
+            .unwrap()
+            .event_id,
+        event
+    );
     let mut bytes = fs::read(&path).unwrap();
-    bytes[0] = b'[';
+    let suffix = bytes.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+    bytes[suffix] = b'[';
     fs::write(path, bytes).unwrap();
-    assert!(version.verify().is_err());
-    assert!(store.transcript_event(session, event).is_err());
+    assert_eq!(
+        store.transcript_event(session, event).err().unwrap().code,
+        STORAGE_ERROR
+    );
 }

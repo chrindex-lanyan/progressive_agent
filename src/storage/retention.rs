@@ -349,6 +349,7 @@ fn open_offline_inner(data: &Path, require_settled: bool) -> Result<Storage> {
         archive_sweep: None,
         journal_cache: Vec::new(),
         journal_cache_max_bytes: 0,
+        oversized_journal: None,
         #[cfg(test)]
         journal_full_scans: 0,
         #[cfg(test)]

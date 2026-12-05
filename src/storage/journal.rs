@@ -946,7 +946,10 @@ impl Storage {
                 && draft.kind != crate::team::MODE_EVENT
                 && self.cached_journal_index(draft.session_id).is_none()
                 && (self.journal_cache_max_bytes == 0
-                    || metadata.len() > self.journal_cache_max_bytes as u64)
+                    || metadata.len() > self.journal_cache_max_bytes as u64
+                    || self.oversized_journal.is_some_and(|(session, size)| {
+                        session == draft.session_id && metadata.len() >= size
+                    }))
                 && let Some(outcome) = self.try_streamed_append(&draft, &path, version.as_ref())?
             {
                 return Ok((Some(outcome), None));
@@ -1442,6 +1445,7 @@ impl Storage {
     /// the in-memory committed boundary.
     pub(super) fn clear_journal_caches(&mut self) {
         self.journal_cache.clear();
+        self.oversized_journal = None;
         self.event_window = None;
         self.state_history = None;
     }
@@ -1473,7 +1477,11 @@ impl Storage {
             return false;
         };
         let Some(remaining) = self.journal_cache_max_bytes.checked_sub(accounted_bytes) else {
-            // One oversized journal must not evict useful smaller entries.
+            // The physical size alone can underestimate the decoded prefix.
+            #[cfg(target_os = "linux")]
+            {
+                self.oversized_journal = Some((session, version.identity.2));
+            }
             return false;
         };
         // There are at most four entries: summing stored charges is bounded
@@ -1488,6 +1496,9 @@ impl Storage {
                 .is_none_or(|bytes| bytes > remaining)
         {
             self.journal_cache.remove(0);
+        }
+        if self.oversized_journal.is_some_and(|(id, _)| id == session) {
+            self.oversized_journal = None;
         }
         self.journal_cache.push(CachedJournal {
             session,

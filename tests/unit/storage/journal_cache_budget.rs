@@ -129,7 +129,14 @@ fn journal_cache_exact_budget_admits_and_one_byte_less_bypasses() {
     store.journal_cache_max_bytes = bytes - 1;
     assert!(!restore(&mut store, entry));
     assert_eq!(accounted(&store), 0);
-    assert_eq!(store.events(session, 0, 1000).unwrap().len(), 2);
+    assert!(
+        fs::metadata(store.journal_path(session)).unwrap().len()
+            < store.journal_cache_max_bytes as u64
+    );
+    let measured = store.journal_cache_measured_events;
+    append_audit(&mut store, session, "after rejected cache admission");
+    assert_eq!(store.journal_cache_measured_events, measured);
+    assert_eq!(store.events(session, 0, 1000).unwrap().len(), 3);
 }
 
 #[test]

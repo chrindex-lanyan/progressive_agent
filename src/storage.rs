@@ -351,6 +351,8 @@ pub struct Storage {
     // the durable receipt, and are only extended by this Store's own appends.
     journal_cache: Vec<journal::CachedJournal>,
     journal_cache_max_bytes: usize,
+    // Route ordinary appends through streaming after the decoded prefix exceeded the cache.
+    oversized_journal: Option<(Uuid, u64)>,
     #[cfg(test)]
     journal_full_scans: u64,
     #[cfg(test)]

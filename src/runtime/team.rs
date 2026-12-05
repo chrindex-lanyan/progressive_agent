@@ -601,7 +601,7 @@ impl RuntimeService {
         .await
     }
 
-    async fn member_turn_with_model(
+    pub(super) async fn member_turn_with_model(
         &self,
         session: Uuid,
         run: Uuid,

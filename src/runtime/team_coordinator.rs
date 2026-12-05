@@ -13,10 +13,16 @@ use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{ActiveRunRegistry, RuntimeService};
+use super::{ActiveRunRegistry, RuntimeService, RuntimeSettings};
+use crate::providers::registry::ActiveModel;
 use crate::storage::Storage;
 use crate::team::{ASSIGNMENT_MODE_AUTO, AutoDispatchDecision, TeamMessage};
 use crate::wire::{self, RpcError};
+
+enum ProviderInvocation {
+    Single(Result<ActiveModel, RpcError>),
+    Tools(ActiveModel, Box<RuntimeSettings>),
+}
 
 pub struct TeamCoordinator {
     storage: Arc<Mutex<Storage>>,
@@ -30,6 +36,8 @@ pub struct TeamCoordinator {
     stopping: Arc<AtomicBool>,
     dispatch_ready: Arc<AtomicBool>,
     activity_ready: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(super) test_auto_launch_gate: AsyncMutex<()>,
     #[cfg(debug_assertions)]
     test_dispatch_error: Arc<AtomicBool>,
 }
@@ -55,6 +63,8 @@ impl TeamCoordinator {
             stopping: Arc::new(AtomicBool::new(false)),
             dispatch_ready: Arc::new(AtomicBool::new(false)),
             activity_ready: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            test_auto_launch_gate: AsyncMutex::new(()),
             #[cfg(debug_assertions)]
             test_dispatch_error: Arc::new(AtomicBool::new(false)),
         });
@@ -213,8 +223,7 @@ impl TeamCoordinator {
             let storage = self.storage.clone();
             let runs = self.runs.clone();
             let admit_token = token.clone();
-            let selection = model.selection.clone();
-            let run_selection = selection.clone();
+            let run_selection = model.selection.clone();
             let admitted = tokio::task::spawn_blocking(move || {
                 with_terminal_storage(&storage, &runs, |store| {
                     if admit_token.is_cancelled() {
@@ -257,11 +266,10 @@ impl TeamCoordinator {
                     session,
                     member_id,
                     run_id,
-                    selection,
                     messages,
                     token,
                     self.sender.clone(),
-                    Some((model, settings)),
+                    ProviderInvocation::Tools(model, Box::new(settings)),
                     true,
                 )
                 .await
@@ -279,14 +287,10 @@ impl TeamCoordinator {
         session: Uuid,
         member_id: Uuid,
         run_id: Uuid,
-        selection: crate::storage::ModelSelection,
         messages: Vec<serde_json::Value>,
         token: CancellationToken,
         sender: mpsc::UnboundedSender<Uuid>,
-        tool: Option<(
-            crate::providers::registry::ActiveModel,
-            crate::runtime::RuntimeSettings,
-        )>,
+        invocation: ProviderInvocation,
         message_wake: bool,
     ) -> bool {
         let runtime = self.runtime.clone();
@@ -310,14 +314,14 @@ impl TeamCoordinator {
                 runs.unregister(run_id);
                 return;
             }
-            let result = if let Some((model, settings)) = tool {
-                Box::pin(runtime.member_loop(
+            let result = match invocation {
+                ProviderInvocation::Tools(model, settings) => Box::pin(runtime.member_loop(
                     runs.clone(),
                     session,
                     run_id,
                     member_id,
                     model,
-                    settings,
+                    *settings,
                     messages,
                     token.clone(),
                     Some(process_epoch),
@@ -325,13 +329,12 @@ impl TeamCoordinator {
                 ))
                 .await
                 .map(|success| (success.resolved, success.completion, Some(success.progress)))
-                .map_err(|failure| (failure.error, Some(failure.progress)))
-            } else {
-                runtime
-                    .member_turn_with_cancel(session, run_id, &selection, &messages, token.clone())
+                .map_err(|failure| (failure.error, Some(failure.progress))),
+                ProviderInvocation::Single(model) => runtime
+                    .member_turn_with_model(session, run_id, &messages, token.clone(), || model)
                     .await
                     .map(|(resolved, completion)| (resolved, completion, None))
-                    .map_err(|error| (error, None))
+                    .map_err(|error| (error, None)),
             };
             if !runs.is_accepting() {
                 runs.unregister(run_id);
@@ -786,11 +789,11 @@ async fn worker(
             if candidate.task.assignment_mode != ASSIGNMENT_MODE_AUTO {
                 break;
             }
-            // Repeat the catalog check immediately before the dispatch write:
-            // a swap between candidate selection and this point must not become
-            // a provider failure that blocks the task and burns an attempt.
-            // Re-polling lets storage skip this worker and offer the next one.
-            if let Err(error) = runtime.validate_selection(&candidate.selection) {
+            // Recheck against a fresh catalog after the candidate scan. A
+            // selection withdrawn before model preparation is still a skip,
+            // not a failed attempt. Re-poll to find another idle member.
+            let catalog = runtime.registry();
+            if let Err(error) = catalog.catalog().resolve(&candidate.selection) {
                 log::warn!(
                     "team auto dispatch recheck skipped idle member {} for task {}: {error}; task stays pending",
                     candidate.member.id,
@@ -798,7 +801,7 @@ async fn worker(
                 );
                 continue;
             }
-            let (tool, limits) = if candidate.tools {
+            let (invocation, limits) = if candidate.tools {
                 let model = match runtime.member_tool_model(&candidate.selection) {
                     Ok(model) => model,
                     Err(error)
@@ -821,9 +824,34 @@ async fn worker(
                     Ok(limits) => limits,
                     Err(_) => break,
                 };
-                (Some((model, settings)), Some(limits))
+                (
+                    ProviderInvocation::Tools(model, Box::new(settings)),
+                    Some(limits),
+                )
             } else {
-                (None, None)
+                // Resolve credentials and build the client outside storage,
+                // before writing an attempt. Retaining just the catalog would
+                // still rely on an old key file that a reload can prune.
+                let prepared_catalog = catalog.clone();
+                let selection = candidate.selection.clone();
+                let model =
+                    match tokio::task::spawn_blocking(move || prepared_catalog.resolve(&selection))
+                        .await
+                    {
+                        Ok(model) => model,
+                        Err(error) => {
+                            log::warn!("team model preparation did not finish: {error}");
+                            break;
+                        }
+                    };
+                if !Arc::ptr_eq(&catalog, &runtime.registry()) {
+                    // A publication during preparation invalidates this
+                    // candidate before any run or attempt exists.
+                    continue;
+                }
+                // Preserve the single-request path's terminal handling of
+                // genuine preparation failures in the still-current catalog.
+                (ProviderInvocation::Single(model), None)
             };
             let run_id = Uuid::new_v4();
             let dispatch_id = Uuid::new_v4();
@@ -968,6 +996,8 @@ async fn worker(
                     }),
                 ));
             }
+            #[cfg(test)]
+            drop(coordinator.test_auto_launch_gate.lock().await);
             let messages = member_messages(
                 &candidate.member,
                 &candidate.history,
@@ -977,15 +1007,7 @@ async fn worker(
             let sender = coordinator.sender.clone();
             if !coordinator
                 .spawn_provider(
-                    session,
-                    member_id,
-                    run_id,
-                    candidate.selection.clone(),
-                    messages,
-                    token,
-                    sender,
-                    tool,
-                    false,
+                    session, member_id, run_id, messages, token, sender, invocation, false,
                 )
                 .await
             {
@@ -1292,6 +1314,8 @@ mod tests {
             stopping: Arc::new(AtomicBool::new(false)),
             dispatch_ready: Arc::new(AtomicBool::new(true)),
             activity_ready: Arc::new(AtomicBool::new(true)),
+            #[cfg(test)]
+            test_auto_launch_gate: AsyncMutex::new(()),
             #[cfg(debug_assertions)]
             test_dispatch_error: Arc::new(AtomicBool::new(false)),
         };

@@ -43,9 +43,9 @@
 - **位置**：[src/storage/team.rs:3293-3330,3615-3639,8731-8760](../src/storage/team.rs#L3293-L3330)
 - **修复方案（`M`）**：补游标分页与字节上限（或随 `S-3` 移除黑板）。
 
-#### `[P2] DEF-RT-16` `TA-002` `tools=false` 派发存在目录竞态，跳过原因对 UI 不可见 `［S-3 退役］`
-- **位置**：[候选跳过与提交前复核](../src/runtime/team_coordinator.rs#L752-L815)
-- **修复方案（`M`）**：锁外预解析 `ActiveModel` 并在 `TeamActivity` 暴露最近跳过原因（或随 `S-3` 移除）。
+#### `[P2] DEF-RT-16` `TA-002` 自动派发跳过原因对 UI 不可见 `［S-3 退役］`
+- **已修复并验证（运行时子项）**：无工具自动派发[在落库前、存储锁外准备模型](../src/runtime/team_coordinator.rs#L831-L854)，准备期间若目录换版就重新选人；成功冻结的模型在发送时不重新解析旧凭证，仍走[原发送门禁](../src/runtime/team.rs#L604-L656)。[回环回归](../tests/unit/runtime/mod.rs#L5281-L5434)验证撤下的候选没有运行记录，已落库的候选在目录换版并清理测试凭证后仍只发送一次，按同一任务、派发和运行结算。
+- **剩余**：[候选跳过原因](../src/runtime/team_coordinator.rs#L755-L784)仍在日志中，`TeamActivity` / UI 未改，展示须单独验收。
 
 #### `[P3] DEF-RT-18` 延后项（3 项）
 - **`Defer`**（3 项）：`TA-005` 黑板共享读锁、`TA-006` 成员暂停/更新/删除接口、[runner.rs:1144,1214](../src/runtime/runner.rs#L1144) 抢占白耗 `rounds_started`。

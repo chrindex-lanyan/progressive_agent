@@ -5278,6 +5278,161 @@ async fn seed_leader_completion(f: &Fixture) -> Uuid {
         .unwrap()
 }
 
+#[tokio::test]
+async fn no_tool_auto_dispatch_keeps_the_catalog_that_admitted_it() {
+    use crate::providers::catalog::ProviderCatalog;
+    use std::io::Write;
+
+    async fn activity(receiver: &mut broadcast::Receiver<Value>, kind: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = receiver.recv().await.unwrap();
+                if event["method"] == "team.activity" && event["params"]["kind"] == kind {
+                    break event["params"].clone();
+                }
+            }
+        })
+        .await
+        .expect("coordinator activity")
+    }
+
+    let f = fixture(vec![text("frozen catalog answer")], Default::default()).await;
+    let session = f.session;
+    let mut key = tempfile::NamedTempFile::new_in(f._temp.path()).unwrap();
+    key.write_all(b"loopback-test-only").unwrap();
+    let key = key.into_temp_path();
+    let mut catalog = f.runtime.registry().catalog().clone();
+    let selection = catalog.default.clone().unwrap();
+    let provider = catalog.providers.get_mut(&selection.provider_id).unwrap();
+    provider.api_key_env.clear();
+    provider.api_key_file = key.to_str().unwrap().into();
+    let mut withdrawn = provider.clone();
+    withdrawn.api_key_file.clear();
+    withdrawn.api_key_env = "PA_WITHDRAWN_DISPATCH_TEST_KEY".into();
+    let current =
+        Arc::new(ProviderRegistry::with_test_lookup(catalog.clone(), Arc::new(|_| None)).unwrap());
+    let withdrawn_selection = ModelSelection {
+        provider_id: "withdrawn".into(),
+        model_id: selection.model_id.clone(),
+    };
+    catalog
+        .providers
+        .insert(withdrawn_selection.provider_id.clone(), withdrawn);
+    let lookup_runtime = Arc::downgrade(&f.runtime);
+    let registry = ProviderRegistry::with_test_lookup(
+        catalog,
+        Arc::new(move |name| {
+            if name == "PA_WITHDRAWN_DISPATCH_TEST_KEY" {
+                let runtime = lookup_runtime.upgrade().unwrap();
+                assert!(runtime.store.try_lock().is_ok());
+                // The first candidate loses its model during preparation.
+                runtime.install_catalog(current.clone(), CatalogSource::Settings);
+            }
+            None
+        }),
+    )
+    .unwrap();
+    f.runtime
+        .install_catalog(Arc::new(registry), CatalogSource::Config);
+    let worker_selection = selection.clone();
+    let (withdrawn_member, member_id, task_id) = f
+        .runtime
+        .db(move |store| {
+            store.ensure_team(session)?;
+            let first = store.create_member(session, "alpha", Some(&withdrawn_selection), "")?;
+            let member = store.create_member(session, "beta", Some(&worker_selection), "")?;
+            let task = store.save_task(
+                session,
+                &serde_json::from_value(json!({
+                    "subject":"keep admitted model", "assignment_mode":"auto", "tools":false,
+                }))
+                .unwrap(),
+                None,
+            )?;
+            Ok((first.id, member.id, task.id))
+        })
+        .await
+        .unwrap();
+    // Only the coordinator is driven here, without a scheduler activation sweep.
+    f.runtime.ready.store(true, Ordering::SeqCst);
+    let mut events = f.runtime.events.subscribe();
+    let coordinator = TeamCoordinator::start(
+        f.runtime.store.clone(),
+        Some(f.runtime.clone()),
+        ActiveRunRegistry::new(),
+        f.runtime.events.clone(),
+        "catalog-swap".into(),
+    )
+    .await
+    .unwrap();
+    coordinator.set_readiness(true, true);
+    let before_launch = coordinator.test_auto_launch_gate.lock().await;
+    coordinator.notify(session);
+    let dispatch = activity(&mut events, "dispatch").await;
+    assert_eq!(dispatch["session_id"], json!(session));
+    assert_eq!(dispatch["task_id"], json!(task_id));
+    assert_eq!(dispatch["member_id"], json!(member_id));
+    let run_id: Uuid = serde_json::from_value(dispatch["run_id"].clone()).unwrap();
+    let dispatch_id: Uuid = serde_json::from_value(dispatch["dispatch_id"].clone()).unwrap();
+    assert!(
+        f.runtime
+            .db(move |store| store.dispatch_is_running(dispatch_id, run_id, "catalog-swap"))
+            .await
+            .unwrap()
+    );
+    assert!(f.mock.requests.lock().unwrap().is_empty());
+
+    // Publish a second catalog and prune the admitted model's key before
+    // launch; a frozen registry alone would still try to read this file.
+    let empty = ProviderRegistry::new(ProviderCatalog::default()).unwrap();
+    f.runtime
+        .install_catalog(Arc::new(empty), CatalogSource::Settings);
+    key.close().unwrap();
+    assert!(f.runtime.validate_selection(&selection).is_err());
+    drop(before_launch);
+    let completion = activity(&mut events, "completion").await;
+    assert_eq!(completion["dispatch_id"], json!(dispatch_id));
+    assert_eq!(completion["run_id"], json!(run_id));
+    assert_eq!(completion["task_id"], json!(task_id));
+    assert!(coordinator.shutdown(Duration::from_secs(2)).await);
+
+    let (tasks, runs, completions) = f
+        .runtime
+        .db(move |store| {
+            assert!(store.member_runs(session, withdrawn_member)?.is_empty());
+            Ok((
+                store.tasks(session)?,
+                store.member_runs(session, member_id)?,
+                store.completion_list(session, 10)?,
+            ))
+        })
+        .await
+        .unwrap();
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].status,
+        "completed",
+        "settled with {:?}/{:?} after {} model requests",
+        runs[0].error_kind,
+        runs[0].error_code,
+        requests.len()
+    );
+    assert_eq!(tasks[0].status, "completed");
+    assert_eq!(runs[0].dispatch_id, Some(dispatch_id));
+    assert_eq!(runs[0].task_id, Some(task_id));
+    assert_eq!(runs[0].attempt, 1);
+    assert_eq!(runs[0].selection.as_ref(), Some(&selection));
+    assert!(!runs[0].tools);
+    assert_eq!(runs[0].output.as_deref(), Some("frozen catalog answer"));
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].run_id, run_id);
+    assert_eq!(completions[0].status, "completed");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["model"], "runtime-test");
+    assert!(requests[0].get("tools").is_none());
+}
+
 /// Build a task-linked manual completion through the real T-32a admission and
 /// finalizer. The cold leader runtime consumes the resulting independent notice.
 async fn seed_manual_leader_completion(f: &Fixture) -> (Uuid, Uuid) {

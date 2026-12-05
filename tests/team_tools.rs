@@ -4257,6 +4257,22 @@ async fn running_member_consumes_a_leader_message_at_the_next_step_boundary() {
             "tools": true,
         }),
     );
+    let message_id = Uuid::new_v4();
+    let stored_message = async || {
+        fixture
+            .call(
+                "team.message.list",
+                json!({"session_id":session,"member_id":member}),
+            )
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["id"] == json!(message_id))
+            .cloned()
+            .expect("the original member message")
+    };
     let send = async {
         fixture.wait_count(2).await;
         let delivered = fixture
@@ -4266,15 +4282,23 @@ async fn running_member_consumes_a_leader_message_at_the_next_step_boundary() {
                     "session_id": session,
                     "recipient_member_id": member,
                     "content": "also list the workspace",
+                    "operation_id": message_id,
                 }),
             )
             .await
             .expect("a running member accepts a new message");
+        assert_eq!(delivered["id"], json!(message_id));
+        assert_eq!(delivered["recipient_member_id"], json!(member));
+        assert_eq!(delivered["sender_member_id"], Value::Null);
         assert_eq!(delivered["role"], "user");
         assert_eq!(delivered["status"], "delivered");
+        assert!(delivered.get("run_id").is_none());
+        assert!(delivered.get("injected_at").is_none());
+        assert_eq!(stored_message().await, delivered);
         gate.add_permits(1);
+        delivered
     };
-    let (invocation, ()) = tokio::join!(invoke, send);
+    let (invocation, delivered) = tokio::join!(invoke, send);
     let invocation = invocation.expect("member tool run");
     assert_eq!(invocation["content"], "all done");
     assert_eq!(invocation["run"]["status"], "completed");
@@ -4303,25 +4327,24 @@ async fn running_member_consumes_a_leader_message_at_the_next_step_boundary() {
     let injected = messages.last().expect("third request has messages");
     assert_eq!(injected["role"], "user");
     let injected_text = injected["content"].as_str().unwrap();
-    assert!(injected_text.contains("source=team_message"));
-    assert!(injected_text.contains("sender_member_id=operator"));
-    assert!(injected_text.contains("injected_at="));
+    let header = injected_text.lines().next().unwrap();
+    assert!(header.contains("source=team_message;"));
+    assert!(header.contains("sender_member_id=operator;"));
+    assert!(header.contains(&format!("message_id={message_id};")));
+    assert!(header.contains(&format!(
+        "team_id={};",
+        delivered["team_id"].as_str().unwrap()
+    )));
+    assert!(header.contains(&format!("; member_id={member};")));
     assert!(injected_text.ends_with("also list the workspace"));
-    let list = fixture
-        .call(
-            "team.message.list",
-            json!({"session_id":session, "member_id":member}),
-        )
-        .await
-        .unwrap();
-    let receipt = list
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|message| message["content"] == "also list the workspace")
-        .unwrap();
-    assert_eq!(receipt["run_id"], invocation["run"]["id"]);
-    assert!(chrono::DateTime::parse_from_rfc3339(receipt["injected_at"].as_str().unwrap()).is_ok());
+    let receipt = stored_message().await;
+    let injected_at = receipt["injected_at"].as_str().unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(injected_at).is_ok());
+    assert!(header.contains(&format!("injected_at={injected_at};")));
+    let mut expected = delivered;
+    expected["run_id"] = invocation["run"]["id"].clone();
+    expected["injected_at"] = json!(injected_at);
+    assert_eq!(receipt, expected);
     // The injection point is after the complete tool-call/result pair, so the
     // request still has a valid call/result structure ahead of the new message.
     let tool_message = messages
@@ -4441,29 +4464,40 @@ async fn leader_sends_to_stopped_plain_member_and_blocks_until_its_reply() {
         .find(|r| r["model"] == "team-plain-wire")
         .unwrap();
     assert!(child["tools"].as_array().is_none_or(Vec::is_empty));
-    let injected = child["messages"].to_string();
-    assert!(
-        injected.contains("Please proofread this note.")
-            && injected.contains("source=team_message")
-    );
+    let injected = child["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .find(|text| text.starts_with("[Harness-added metadata: source=team_message;"))
+        .expect("the member request contains a directed message");
+    assert!(injected.ends_with("Please proofread this note."));
+    let header = injected.lines().next().unwrap();
     let leader = requests
         .iter()
         .find(|r| r["model"] == "team-tools-wire")
         .unwrap();
     let sent = chat_tool_result(leader, "send-first");
     assert_eq!(sent["result"]["status"], "queued");
-    assert!(Uuid::parse_str(sent["result"]["message_id"].as_str().unwrap()).is_ok());
+    assert_eq!(sent["result"]["member_id"], json!(member));
+    let message_id = sent["result"]["message_id"].as_str().unwrap();
+    assert!(Uuid::parse_str(message_id).is_ok());
+    assert!(header.contains(&format!("message_id={message_id};")));
+    assert!(header.contains(&format!("; member_id={member};")));
+    let members = f
+        .call("team.member.list", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let members = members.as_array().unwrap();
     assert_eq!(
-        f.call("team.member.list", json!({"session_id":session}))
-            .await
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["id"] == json!(member))
-            .unwrap()["status"],
+        members.iter().find(|m| m["id"] == json!(member)).unwrap()["status"],
         "active"
     );
+    let leader_id = members.iter().find(|m| m["role"] == "leader").unwrap()["id"]
+        .as_str()
+        .unwrap();
+    assert!(header.contains(&format!("sender_member_id={leader_id};")));
     // Wait for the durable tool.started record, then prove the provider is not
     // called again while the child is held. The child response—not time—unblocks it.
     let mut started = false;
@@ -4490,8 +4524,29 @@ async fn leader_sends_to_stopped_plain_member_and_blocks_until_its_reply() {
     let result = chat_tool_result(&resumed, "wait-next");
     assert_eq!(result["result"]["status"], "completed");
     assert_eq!(result["result"]["untrusted_text"], "Proofreading result.");
-    assert_eq!(result["result"]["message_id"], sent["result"]["message_id"]);
-    assert!(result["result"]["injected_at"].is_string());
+    assert_eq!(result["result"]["message_id"], message_id);
+    assert_eq!(result["result"]["member_id"], json!(member));
+    let list = f
+        .call(
+            "team.message.list",
+            json!({"session_id":session,"member_id":member}),
+        )
+        .await
+        .unwrap();
+    let receipt = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["id"] == message_id)
+        .unwrap();
+    assert_eq!(receipt["status"], "delivered");
+    assert_eq!(receipt["recipient_member_id"], json!(member));
+    assert_eq!(receipt["sender_member_id"], leader_id);
+    assert!(result["result"]["run_id"].is_string());
+    assert_eq!(receipt["run_id"], result["result"]["run_id"]);
+    let injected_at = receipt["injected_at"].as_str().unwrap();
+    assert_eq!(result["result"]["injected_at"], injected_at);
+    assert!(header.contains(&format!("injected_at={injected_at};")));
 }
 
 #[tokio::test]

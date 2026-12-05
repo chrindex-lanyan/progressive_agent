@@ -48,6 +48,13 @@ from browser_smoke_viewport import narrow_viewport  # noqa: E402
 
 
 class FocusedJourneyModeTests(unittest.TestCase):
+    def test_retired_model_deletion_modes_stop_both_smoke_commands_before_startup(self):
+        for mode in ("PA_SMOKE_KB_MODEL_DELETE", "PA_SMOKE_KB_GLOBAL_DELETE"):
+            for command in (webui.base.main, webui.main):
+                with (self.subTest(mode=mode, command=command), patch.dict(os.environ, {mode: "1"}),
+                      self.assertRaisesRegex(webui.base.Failure, mode + " is retired")):
+                    command()
+
     def test_opt_in_dispatch_does_not_load_default_workflow(self):
         # The other tests import the workflow to mock its steps; start a clean
         # interpreter to exercise the driver's actual lazy import boundary.

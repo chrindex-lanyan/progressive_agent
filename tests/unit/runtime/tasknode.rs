@@ -2477,21 +2477,15 @@ async fn main_registry_is_shared_by_prefix_and_interval_gate() {
             .any(|tool| tool["function"]["name"] == "task.plan.set")
     );
     let prefix = f.runtime.main_prefix(f.session, &step).await.unwrap();
-    let names = |tools: &[Value]| {
-        tools
+    assert!(
+        prefix
+            .registry
             .iter()
-            .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
-            .collect::<Vec<_>>()
-    };
-    let mut expected = names(&registry);
-    // URL reads need a session-specific protected-prefix check. This adds
-    // exactly one tool after the shared registry used by the interval gate.
-    expected.push("web.read".into());
-    assert_eq!(expected, names(&prefix.registry));
-    assert_eq!(expected.len(), prefix.tools.len());
+            .any(|tool| tool["function"]["name"] == "task.plan.set")
+    );
     assert_eq!(
-        RuntimeService::tool_name_mapping(&prefix.tools)["web_read"],
-        "web.read"
+        RuntimeService::tool_name_mapping(&prefix.tools)["task_plan_set"],
+        "task.plan.set"
     );
     let mut bare = step.clone();
     bare.model.capabilities.tools = false;

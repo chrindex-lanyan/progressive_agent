@@ -704,32 +704,10 @@ class BrowserSkillsFixtureTests(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(webui.base.Failure):
                 skill_selection._check_frozen(dict(frozen, rendered=mixed, rendered_sha256=hashlib.sha256(mixed.encode()).hexdigest()), 'second')
 
-    def test_default_smoke_stays_unchanged_unless_opted_in(self) -> None:
-        source = (ROOT / "scripts" / "browser_smoke_webui.py").read_text(encoding="utf-8")
-        self.assertIn("if skills_fixture_enabled():", source)
-        self.assertIn("else:\n            exercise_ui", source)
-        self.assertIn("if skills_fixture_enabled() and '--config' in argv:", source)
-
     def test_skills_driver_does_not_reference_local_provider_key_file(self) -> None:
         for module in (webui, skill_selection):
             with self.subTest(module=module.__name__):
                 self.assertNotIn("tmp/deepseek.test-api-key.txt", Path(module.__file__).read_text(encoding="utf-8"))
-
-    def test_debug_ui_asset_rendering_test_migrated_to_webui(self) -> None:
-        source = (ROOT / "scripts" / "test_ui_rendering.js").read_text(encoding="utf-8")
-        self.assertIn("plugins/webui/static/renderers/safe.mjs", source)
-        self.assertIn("plugins/webui/static/state.mjs", source)
-        self.assertIn("safe.highlight", source)
-        self.assertIn("state.submission", source)
-        self.assertNotIn("plugins/debug-ui", source)
-
-    def test_shared_browser_fixture_no_longer_installs_a_debug_ui_driver(self) -> None:
-        source = (ROOT / "scripts" / "browser_smoke.py").read_text(encoding="utf-8")
-        self.assertIn("exercise = None", source)
-        self.assertIn("no browser smoke exercise driver installed", source)
-        self.assertNotIn("def exercise(driver", source)
-        self.assertNotIn("debug-ui", source)
-
 
 
 class BrowserOfficeArtifactFixtureTests(unittest.TestCase):

@@ -180,6 +180,46 @@ class FixtureLauncherFailureTests(unittest.TestCase):
         self.process.assert_not_called()
         module.Marionette.assert_not_called()
 
+    def test_default_does_not_read_or_close_a_foreign_browser(self):
+        driver = Mock()
+        driver.start_session.return_value = {'moz:processID': -1}
+
+        def launch(argv, cwd, env, *, owned):
+            if '--legacy-single-workspace' in argv:
+                (Path(cwd) / 'workspace/.state').mkdir(mode=0o700)
+            return Mock(pid=42)
+
+        self.process.side_effect = launch
+        argv = ['browser_smoke_webui.py', '--core', str(self.executable), '--firefox', str(self.executable),
+                '--ingress', str(self.executable)]
+        with (patch.object(base, 'ROOT', self.root), patch.object(base, 'exercise', Mock()),
+              patch.object(base, 'wait_for', return_value='http://127.0.0.1:12345'), patch.object(sys, 'argv', argv),
+              patch.dict(sys.modules, {'marionette_driver.marionette': SimpleNamespace(Marionette=Mock(return_value=driver))}),
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(base.main(), 1)
+        driver.execute_script.assert_not_called()
+        driver.delete_session.assert_called_once_with(send_request=False)
+
+    def test_workbench_closes_model_after_process_stop_fails(self) -> None:
+        server = Mock(server_port=12345)
+        child = Mock()
+        child.stop.side_effect = OSError('stop failed')
+
+        def launch(*args, owned, **kwargs):
+            owned.append(child)
+            return child
+        self.process.side_effect = launch
+        argv = ['browser_smoke_workbench.py', '--core', str(self.executable), '--headless-only']
+        with (patch.object(sys, 'argv', argv),
+              patch.object(workbench.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=str(self.root))),
+              patch.object(workbench, 'ThreadingHTTPServer', return_value=server),
+              patch.object(base, 'wait_for', side_effect=base.Failure('readiness failed')),
+              self.assertRaisesRegex(base.Failure, 'workbench owned process cleanup failed')):
+            workbench.main()
+        child.stop.assert_called_once()
+        server.server_close.assert_called_once()
+        self.assertTrue(server.release.is_set())
+
     def test_workbench_config_failure_remains_primary_on_model_cleanup(self):
         for close_failed in (False, True):
             with self.subTest(close_failed=close_failed):

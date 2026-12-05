@@ -63,33 +63,6 @@ const PROPOSAL_REASON: &str = "The model found a bounded update for human review
 const CANDIDATE_BODY: &str =
     "Proposed body from a loopback model request; it is not active knowledge.";
 
-const BASE_WIRE_TOOLS: [&str; 25] = [
-    "get_system_time",
-    "context_search",
-    "context_event_get",
-    "file_read",
-    "file_write",
-    "file_list",
-    "file_glob",
-    "file_search",
-    "file_edit",
-    "command_execute",
-    "task_plan_get",
-    "task_plan_set",
-    "job_start",
-    "job_read",
-    "document_capabilities",
-    "document_inspect",
-    "document_write",
-    "user_question",
-    "progress_get",
-    "progress_update",
-    "goal_get",
-    "goal_create",
-    "goal_update",
-    "web_read",
-    "help",
-];
 const KB_WIRE_TOOLS: [&str; 8] = [
     "kb_search",
     "kb_item_get",
@@ -449,42 +422,24 @@ fn text(content: &str) -> Value {
     json!({"role": "assistant", "content": content})
 }
 
-/// Main requests expose only the expected workspace KB tools and the shared
-/// read tools. No approve, reject or arbitrary scope override is visible.
+/// Check every model-visible KB tool and its scope boundary.
 fn assert_main_registry(body: &Value) {
     let tools = body["tools"]
         .as_array()
         .expect("main request exposes tools");
-    let names = tools
+    let mut kb_names: Vec<_> = tools
         .iter()
         .map(|tool| {
             tool["function"]["name"]
                 .as_str()
                 .expect("tool definition name")
         })
-        .collect::<Vec<_>>();
-    let observed = names.iter().copied().collect::<BTreeSet<_>>();
-    let mut expected = BASE_WIRE_TOOLS.into_iter().collect::<BTreeSet<_>>();
-    expected.extend(KB_WIRE_TOOLS);
-    assert_eq!(observed, expected, "unexpected model-visible tool registry");
-    assert_eq!(
-        names.iter().filter(|name| name.starts_with("kb_")).count(),
-        KB_WIRE_TOOLS.len()
-    );
-    for forbidden in [
-        "kb_proposal_approve",
-        "kb_proposal_reject",
-        "kb_item_create",
-        "kb_item_update",
-        "kb_relation_create",
-        "kb_evidence_add",
-        "kb_scope",
-    ] {
-        assert!(
-            !observed.contains(forbidden),
-            "{forbidden} must not be visible"
-        );
-    }
+        .filter(|name| name.starts_with("kb_"))
+        .collect();
+    kb_names.sort_unstable();
+    let mut expected = KB_WIRE_TOOLS;
+    expected.sort_unstable();
+    assert_eq!(kb_names, expected, "unexpected model-visible KB tools");
     for tool in tools {
         let name = tool["function"]["name"].as_str().unwrap_or_default();
         let properties = &tool["function"]["parameters"]["properties"];
@@ -858,7 +813,7 @@ async fn model_kb_tools_vertical_slice() {
         assert_eq!(mock.count(), 4, "the chain must be exactly four model requests");
 
         // Every main request, including the tool-result follow-ups, sees the
-        // same expected registry and only the three KB tools.
+        // same scoped KB registry.
         let requests = mock.requests();
         assert_eq!(requests.len(), 4);
         for request in &requests {

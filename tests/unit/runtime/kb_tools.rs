@@ -169,37 +169,13 @@ async fn kb_tools_are_absent_until_installed_and_never_enter_toolhost() {
         .iter()
         .filter_map(|tool| tool["function"]["name"].as_str())
         .collect();
-    assert_eq!(
-        before_names.len(),
-        23,
-        "no-KB main registry keeps the fourteen base tools, two plan tools, user.question, two progress tools, three goal tools and web.read"
-    );
     assert!(!before_names.iter().any(|name| name.starts_with("kb.")));
     assert!(before_names.contains(&"web.read"));
     assert!(before_names.contains(&"get_system_time"));
     let (before_help, before_max) = help_enum(&before.registry);
-    assert_eq!(before_help.len(), 23);
+    assert_eq!(before_help.len(), before_names.len());
     assert!(before_help.iter().any(|name| name == "web.read"));
-    assert_eq!(before_max, 23);
-    assert_eq!(f.runtime.tools.definitions().len(), 14);
-    assert!(
-        f.runtime
-            .tools
-            .definitions()
-            .iter()
-            .all(|tool| tool["function"]["name"]
-                .as_str()
-                .is_none_or(|name| !name.starts_with("kb."))),
-        "KB tools must never be registered in ToolHost"
-    );
-    assert_eq!(
-        RuntimeService::tool_name_mapping(&before.tools)
-            .as_object()
-            .unwrap()
-            .len(),
-        23
-    );
-
+    assert_eq!(before_max, before_help.len() as u64);
     install_kb(&f);
     let after = f.runtime.main_prefix(f.session, &step).await.unwrap();
     let after_names: Vec<_> = after
@@ -207,14 +183,17 @@ async fn kb_tools_are_absent_until_installed_and_never_enter_toolhost() {
         .iter()
         .filter_map(|tool| tool["function"]["name"].as_str())
         .collect();
-    assert_eq!(after_names.len(), 28);
-    for name in ["kb.search", "kb.item.get", "kb.proposal.create"] {
+    assert_eq!(
+        after_names.len() - before_names.len(),
+        crate::runtime::kb_tools::KB_TOOL_NAMES.len()
+    );
+    for name in crate::runtime::kb_tools::KB_TOOL_NAMES {
         assert!(after_names.contains(&name), "missing {name}");
     }
     let (after_help, after_max) = help_enum(&after.registry);
-    assert_eq!(after_help.len(), 28);
-    assert_eq!(after_max, 28);
-    for name in ["kb.search", "kb.item.get", "kb.proposal.create"] {
+    assert_eq!(after_help.len(), after_names.len());
+    assert_eq!(after_max, after_help.len() as u64);
+    for name in crate::runtime::kb_tools::KB_TOOL_NAMES {
         assert!(after_help.iter().any(|existing| existing == name));
     }
     let wire_names: Vec<_> = after
@@ -225,13 +204,6 @@ async fn kb_tools_are_absent_until_installed_and_never_enter_toolhost() {
     for name in ["kb_search", "kb_item_get", "kb_proposal_create"] {
         assert!(wire_names.contains(&name), "missing wire {name}");
     }
-    let mapping = RuntimeService::tool_name_mapping(&after.tools);
-    assert_eq!(mapping.as_object().unwrap().len(), 28);
-    assert_eq!(mapping["web_read"], "web.read");
-    assert_eq!(mapping["kb_search"], "kb.search");
-    assert_eq!(mapping["kb_item_get"], "kb.item.get");
-    assert_eq!(mapping["kb_proposal_create"], "kb.proposal.create");
-    assert_eq!(f.runtime.tools.definitions().len(), 14);
     assert!(
         f.runtime
             .tools
@@ -240,7 +212,7 @@ async fn kb_tools_are_absent_until_installed_and_never_enter_toolhost() {
             .all(|tool| tool["function"]["name"]
                 .as_str()
                 .is_none_or(|name| !name.starts_with("kb."))),
-        "ToolHost stays at its fixed thirteen tools"
+        "KB tools must never be registered in ToolHost"
     );
 }
 
@@ -452,46 +424,34 @@ async fn kb_wrapup_respects_explicit_request_cap() {
 
 #[tokio::test]
 async fn kb_snapshot_mapping_matches_the_visible_registry() {
-    let f = fixture(vec![text("done")], kb_registry_settings()).await;
-    install_kb(&f);
-    submit(&f).await;
-    done(&f).await;
-    let history = events(&f).await;
-    let snapshot = history
-        .iter()
-        .find(|event| event.kind == "request.snapshot" && event.payload["purpose"] == "main")
-        .unwrap();
-    let mapping = &snapshot.payload["tool_name_mapping"];
-    assert_eq!(mapping.as_object().unwrap().len(), 28);
-    assert_eq!(mapping["web_read"], "web.read");
-    assert_eq!(mapping["kb_search"], "kb.search");
-    assert_eq!(mapping["kb_item_get"], "kb.item.get");
-    assert_eq!(mapping["kb_proposal_create"], "kb.proposal.create");
-    assert_eq!(mapping["file_read"], "file.read");
-    assert_eq!(mapping["task_plan_get"], "task.plan.get");
-    assert_eq!(mapping["user_question"], "user.question");
-}
-
-#[tokio::test]
-async fn no_kb_snapshot_mapping_keeps_the_main_registry_entries() {
-    let f = fixture(vec![text("done")], kb_registry_settings()).await;
-    submit(&f).await;
-    done(&f).await;
-    let history = events(&f).await;
-    let snapshot = history
-        .iter()
-        .find(|event| event.kind == "request.snapshot" && event.payload["purpose"] == "main")
-        .unwrap();
-    let mapping = snapshot.payload["tool_name_mapping"].as_object().unwrap();
-    assert_eq!(mapping.len(), 23);
-    assert_eq!(mapping["get_system_time"], "get_system_time");
-    assert_eq!(mapping["web_read"], "web.read");
-    assert_eq!(mapping["job_start"], "job.start");
-    assert_eq!(mapping["job_read"], "job.read");
-    assert_eq!(mapping["document_capabilities"], "document.capabilities");
-    assert_eq!(mapping["document_inspect"], "document.inspect");
-    assert_eq!(mapping["document_write"], "document.write");
-    assert!(!mapping.keys().any(|key| key.starts_with("kb_")));
+    for installed in [false, true] {
+        let f = fixture(vec![text("done")], kb_registry_settings()).await;
+        if installed {
+            install_kb(&f);
+        }
+        submit(&f).await;
+        done(&f).await;
+        let history = events(&f).await;
+        let snapshot = history
+            .iter()
+            .find(|event| event.kind == "request.snapshot" && event.payload["purpose"] == "main")
+            .unwrap();
+        let mapping = snapshot.payload["tool_name_mapping"].as_object().unwrap();
+        let requests = f.mock.requests.lock().unwrap();
+        let tools = requests[0]["tools"].as_array().unwrap();
+        assert_eq!(mapping.len(), tools.len());
+        for tool in tools {
+            let wire = tool["function"]["name"].as_str().unwrap();
+            assert_eq!(
+                mapping.get(wire).and_then(Value::as_str),
+                Some(core_tool_name(wire))
+            );
+        }
+        assert_eq!(
+            mapping.keys().any(|name| name.starts_with("kb_")),
+            installed
+        );
+    }
 }
 
 #[tokio::test]

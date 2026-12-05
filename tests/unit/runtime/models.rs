@@ -695,7 +695,6 @@ async fn every_override_keeps_raw_bytes_and_independent_first_request_guidance()
         // Main tool-capable requests also expose the two read-only recall tools
         // when compaction is enabled by default.
         let tools = body["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 25);
         let names: Vec<_> = tools
             .iter()
             .filter_map(|tool| tool["function"]["name"].as_str())

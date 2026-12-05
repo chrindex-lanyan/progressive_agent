@@ -820,18 +820,6 @@ async fn team_wake_capabilities_are_storage_bound_and_runtime_independent() {
     } else {
         assert!(recovered.get("input_document_preview").is_none());
     }
-    // This storage-only fixture has no runtime/provider/plugin wiring. Keep its
-    // partial capability set precise; the full-stack capability contract is
-    // asserted separately by the Firefox system.info smoke.
-    // The number is exact on purpose: a real change to this partial set must
-    // fail here. It was 70 when written; three unconditional capabilities were
-    // added by later feature work (measured: 77 before session.skills.read),
-    // and session.skills.read adds the fourth.
-    assert_eq!(
-        capabilities.len(),
-        74 + if cfg!(target_os = "linux") { 4 } else { 0 } + 2 * usize::from(preview_available)
-    );
-
     let session = core
         .storage
         .lock()

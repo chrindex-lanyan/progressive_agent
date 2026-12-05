@@ -717,6 +717,38 @@ test('prearchive entry preserves loaded KB drafts and never refreshes an existin
   });
 });
 
+test('workspace KB entry preserves the current draft until a scope change is accepted', async t => {
+  const f = fixture(t, KB_CAPABILITIES);
+  f.view.sync();
+  const entry = f.node('workspace-lifecycle-kb');
+  assert.equal(entry.hidden, false);
+  await entry.onclick();
+  assert.equal(f.view.activeTab(), 'kb');
+  assert.equal(f.view.kbView.scope(), 'workspace');
+  await f.view.kbView.selectItem('item-1');
+  f.node('settings-kb-item-body').value = 'unsaved edit';
+  f.view.close();
+  await entry.onclick();
+  assert.equal(f.node('settings-kb-item-body').value, 'unsaved edit');
+  f.node('settings-kb-scope').value = 'global';
+  f.node('settings-kb-scope').onchange();
+  for (let n=0; n<30 && f.view.kbView.isBusy(); n++) await settle();
+  assert.equal(f.view.kbView.isBusy(), false);
+  f.node('settings-kb-item-body').value = 'global draft';
+  f.view.close();
+  const previous = globalThis.confirm;
+  t.after(() => { if (previous) globalThis.confirm = previous; else delete globalThis.confirm; });
+  globalThis.confirm = () => false;
+  await entry.onclick();
+  assert.equal(f.view.kbView.scope(), 'global');
+  assert.equal(f.node('settings-kb-item-body').value, 'global draft');
+  assert.equal(f.view.isOpen(), false);
+  globalThis.confirm = () => true;
+  await entry.onclick();
+  assert.equal(f.view.kbView.scope(), 'workspace');
+  assert.equal(f.view.isOpen(), true);
+});
+
 test('prompts and tools tabs cannot bypass the runtime lock via whole-file harness reset', async t => {
   const f = fixture(t, HARNESS_CAPABILITIES);
   await f.view.open('runtime');

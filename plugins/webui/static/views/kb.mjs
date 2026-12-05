@@ -5604,9 +5604,10 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       'settings-kb-search-query']) setValue(id, '');
     render();
   }
-  $('settings-kb-scope') && ($('settings-kb-scope').onchange = () => {
+  function selectScope(nextScope) {
     clearItemInputs();
-    scope = value('settings-kb-scope') === 'global' ? 'global' : 'workspace';
+    scope = nextScope;
+    setValue('settings-kb-scope', scope);
     confidenceContext = null; historyItem = null; historyBinding = null;
     incidentContext = null;
     resetRevisionPager(); resetIncidentPager();
@@ -5618,7 +5619,11 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     resetArchiveState();
     if (typeof busy === 'string' && (busy.startsWith('relation-delete:') || busy === 'scope-archive')) busy = null;
     resetMergeState('scope 已变化；merge 本地 preview/plan/job 与模式已清空，需重新读取。');
-    render(); void load();
+    render();
+  }
+  $('settings-kb-scope') && ($('settings-kb-scope').onchange = () => {
+    selectScope(value('settings-kb-scope') === 'global' ? 'global' : 'workspace');
+    void load();
   });
   $('settings-kb-refresh') && ($('settings-kb-refresh').onclick = () => void load());
   $('settings-kb-archive') && ($('settings-kb-archive').onclick = () => void changeArchive('archive'));
@@ -5901,7 +5906,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   $('settings-kb-grant-write') && ($('settings-kb-grant-write').onclick = () => void grant(['read', 'write']));
   $('settings-kb-grant-revoke') && ($('settings-kb-grant-revoke').onclick = () => void revoke());
   $('settings-kb-item-filter') && ($('settings-kb-item-filter').onchange = () => void selectItem(value('settings-kb-item-filter')));
-  return {render, load, clear, selectItem, selectHistory, syncSession, revisionDetail, loadGraph, noteGrantRevoked, reconcileGrants, refreshGrants, loadIncidentPage, incidentPageNext, loadRevisionPage, moveRevisionPage,
+  return {render, load, clear, selectScope, selectItem, selectHistory, syncSession, revisionDetail, loadGraph, noteGrantRevoked, reconcileGrants, refreshGrants, loadIncidentPage, incidentPageNext, loadRevisionPage, moveRevisionPage,
     loadAuditPage, readAuditPage, refreshAuditPage, auditPagePrev, auditPageNext, auditPageSizeChanged,
     openAuditDetail, reloadAuditDetail, auditDetail:() => auditDetail,
     auditState: () => ({page:auditPage, attempt:auditAttempt, busy:auditBusy, status:auditStatus,

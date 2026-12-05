@@ -117,8 +117,8 @@ def exercise_member_observation(ui, endpoint, token, report, observe, fixture):
              " && document.querySelector('#team-observer-history')?.textContent.includes('TO-01 fixture answer 1')"
              " && document.querySelector('#team-observer-freshness')?.textContent.includes('有新活动')"
              " && document.querySelector('#team-observer-member')?.value===" + json.dumps(members[0]))
-    ui.click('#team-observer-latest')
-    ui.check('manual latest reads the new durable page and clears the hint', "document.querySelector('#team-observer-history')?.textContent.includes('TO-01 fixture answer 7')"
+    ui.click('#team-observer-newer')
+    ui.check('newer page reads the new durable page and clears the hint', "document.querySelector('#team-observer-history')?.textContent.includes('TO-01 fixture answer 7')"
              " && document.querySelector('#team-observer-freshness')?.hidden")
     ui.driver.set_window_rect(width=410, height=850)
     ui.check('observer is readable at narrow width and contains no composer', "(() => {const d=document.querySelector('#team-member-observer[open]');"

@@ -23,7 +23,7 @@
 <div class="usage-metric"><dt>状态</dt><dd id="workspace-lifecycle-state">尚未读取</dd></div>
 <div class="usage-metric"><dt>修订</dt><dd id="workspace-lifecycle-revision">尚未读取</dd></div>
 </dl>
-<div class="actions"><button id="workspace-lifecycle-refresh" type="button">刷新工作区状态</button><button id="workspace-lifecycle-merge" type="button" hidden disabled>先整理资料（可选）</button><button id="workspace-lifecycle-archive" class="danger" type="button" disabled>归档当前工作区</button><button id="workspace-lifecycle-restore" type="button" disabled>恢复当前工作区</button></div>
+<div class="actions"><button id="workspace-lifecycle-refresh" type="button">刷新工作区状态</button><button id="workspace-lifecycle-kb" type="button" hidden>打开工作区资料库</button><button id="workspace-lifecycle-merge" type="button" hidden disabled>先整理资料（可选）</button><button id="workspace-lifecycle-archive" class="danger" type="button" disabled>归档当前工作区</button><button id="workspace-lifecycle-restore" type="button" disabled>恢复当前工作区</button></div>
 <p id="workspace-lifecycle-merge-help" class="hint" hidden>归档前可选择整理合并到全局资料库，也可直接归档。合并方案须另行审核；已经保存的待审方案需先完成或取消。</p>
 <p id="workspace-lifecycle-status" class="status" role="status" aria-live="polite"></p>
 <details id="workspace-lifecycle-directory"><summary>已登记的工作区</summary><p class="hint authorization-summary">切换身份须先停止 Core，并按工作区身份流程重新登记。<button type="button" class="field-help-trigger" data-field-help aria-label="说明：工作区身份" aria-controls="workspace-identity-help" aria-expanded="false">说明</button></p><span id="workspace-identity-help" class="field-help-panel" role="note" hidden>这里只能管理当前身份。同一路径另建或重选旧身份，需要先停止 Core，使用工作区身份命令选择工作区 ID，再核对启动目录并重启；仅重新选择目录不会取消归档。目录变化时应先离线迁移原有身份。</span><label for="workspace-lifecycle-filter">工作区范围</label><select id="workspace-lifecycle-filter"><option value="active">活动工作区</option><option value="archived">已归档工作区</option><option value="all">全部工作区</option></select><ul id="workspace-lifecycle-list" class="cards"></ul></details>
@@ -233,7 +233,7 @@
   <header class="settings-head"><div><h2 id="team-observer-title">成员子会话</h2><p id="team-observer-note" class="hint">只读观察，不改变主会话或发起运行。</p></div><button id="team-observer-close" type="button" autofocus>关闭</button></header>
   <div class="settings-body">
     <label for="team-observer-member">团队成员</label><select id="team-observer-member"></select>
-    <div class="actions" aria-label="子会话分页"><button id="team-observer-older" type="button">较早一页</button><button id="team-observer-latest" type="button">最新一页</button><button id="team-observer-refresh" type="button">刷新</button></div>
+    <div class="actions" aria-label="子会话分页"><button id="team-observer-older" type="button">较早一页</button><button id="team-observer-newer" type="button">较新一页</button><button id="team-observer-latest" type="button">最新一页</button><button id="team-observer-refresh" type="button">刷新</button></div>
     <p id="team-observer-status" class="status" role="status" aria-live="polite"></p>
     <p id="team-observer-freshness" class="hint" role="status" aria-live="polite" hidden></p>
     <section aria-labelledby="team-observer-history-title"><h3 id="team-observer-history-title">消息 · 最多 64 条／页</h3><ul id="team-observer-history" class="cards"></ul></section>

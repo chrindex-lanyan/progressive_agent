@@ -746,6 +746,12 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
     base.wait_for('management for a previously visited workspace opens for B', lambda: ui.js(
         "return document.querySelector('#workbench-management-dialog')?.open && "
         "document.querySelector('#workspace-lifecycle-id')?.textContent === arguments[0];", wb['workspace_id']))
+    ui.click('#workspace-lifecycle-kb')
+    condition(ui, 'B management opens its workspace knowledge base',
+              "document.querySelector('#settings-dialog').open && !document.querySelector('#settings-panel-kb').hidden"
+              " && document.querySelector('#settings-kb-scope').value === 'workspace' && !document.querySelector('#settings-kb-refresh').disabled")
+    base.require(route(ui) == (bid, b_session), 'reading B knowledge must preserve the selected workspace and session')
+    ui.click('#settings-close')
     ui.click('#workbench-management-close')
     click_session(ui, aid, a_session)
     condition(ui, 'A draft survives opening another branch management',

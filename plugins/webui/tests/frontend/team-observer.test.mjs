@@ -10,7 +10,7 @@ const roster = [{id:'leader',name:'Leader',role:'leader'}, {id:'a',name:'Alpha',
 const message = (id, content, truncated = false) => ({id,content,truncated,role:'assistant',created_at:'2026-11-24T04:00:00Z'});
 const dto = ({member='a',session='parent',messages=[],next=null,runs=[],tools=[]}={}) => ({session_id:session,
   member:{id:member,name:roster.find(item=>item.id===member)?.name,status:'active'}, history:{messages,before_message_id:next},runs,tools});
-const ids = ['member','status','freshness','history','runs','tools','older','latest','refresh','close'];
+const ids = ['member','status','freshness','history','runs','tools','older','newer','latest','refresh','close'];
 function fakeClock() {
   let now = 0, id = 0;
   const tasks = new Map();
@@ -103,10 +103,17 @@ test('one page at a time, latest and same-page refresh; exact safe field renderi
   assert.equal(f.get('older').getAttribute('aria-disabled'),'true');
   const refreshed=f.get('refresh').onclick();
   assert.deepEqual(f.reads[2].params,expected('a','m0'));
-  f.reads[2].resolve(dto({messages:[message('old','refreshed earliest')]})); await refreshed;
-  const latestRead=f.get('latest').onclick();
-  assert.deepEqual(f.reads[3].params,expected('a'));
-  f.reads[3].resolve(dto({messages:[message('new','new latest')]})); await latestRead;
+  f.reads[2].resolve(dto({messages:[message('middle','refreshed page')],next:'middle'})); await refreshed;
+  const oldest=f.get('older').onclick();
+  assert.deepEqual(f.reads.at(-1).params,expected('a','middle'));
+  f.reads.at(-1).resolve(dto({messages:[message('old','earliest')]})); await oldest;
+  const middle=f.get('newer').onclick();
+  assert.deepEqual(f.reads.at(-1).params,expected('a','m0'));
+  f.reads.at(-1).resolve(dto({messages:[message('middle','refreshed page')],next:'middle'})); await middle;
+  const newerRead=f.get('newer').onclick();
+  assert.deepEqual(f.reads.at(-1).params,expected('a'));
+  f.reads.at(-1).resolve(dto({messages:[message('new','new latest')]})); await newerRead;
+  assert.equal(f.get('newer').getAttribute('aria-disabled'),'true');
   assert.match(f.get('history').textContent,/new latest/);
   assert.doesNotMatch(f.get('history').textContent,/earliest/);
   assert.equal(f.get('latest').getAttribute('aria-disabled'),'true');

@@ -916,6 +916,19 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     ]);
   }
   let harness, ingress, pluginStatus, kb;
+  const workspaceKbButton = $('workspace-lifecycle-kb');
+  if (workspaceKbButton) workspaceKbButton.onclick = () => {
+    if (!kbAvailable()) return;
+    if (kb && kb.scope() !== 'workspace') {
+      if (kb.isBusy()) {
+        status('workspace-lifecycle-status', '资料库操作仍在进行中，请稍后再切换。');
+        return;
+      }
+      if (!globalThis.confirm('切换到工作区资料库？当前资料库未保存的编辑将被清空。')) return;
+      kb.selectScope('workspace');
+    }
+    return open('kb', {from:'workspace-lifecycle-kb'});
+  };
   const workspaceLifecycle = createWorkspaceLifecycle(state, {rpc, onChange,
     canOpenMerge: () => kbAvailable() && state.capabilities.has(KB_MERGE),
     onOpenMerge: openWorkspaceMerge});
@@ -2484,6 +2497,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   const TAB_TITLES = {global: '通用设置', provider: '服务商与模型', ingress: '接入插件', runtime: '运行参数',
     prompts: '提示词', tools: '工具', system: '系统', archive: '已归档工作区', kb: '资料库'};
   function renderTabs(tabs = availableTabs()) {
+    if (workspaceKbButton) workspaceKbButton.hidden = !tabs.includes('kb');
     if (!tabs.includes(activeTab)) activeTab = tabs.includes('provider') ? 'provider' : tabs[0] ?? 'provider';
     if (activeTab !== 'runtime') harness?.lockRuntime();
     const entry = $('settings-btn');
@@ -2589,7 +2603,6 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     } else if (tab === 'kb') {
       return withVisiblePanel(tab, () => {
         kb.syncSession(true);
-        kb.render();
         if (!kb.isLoaded() && !kb.isBusy()) return kb.load();
       });
     } else {

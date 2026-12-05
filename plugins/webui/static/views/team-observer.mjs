@@ -21,6 +21,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
   const runs = $('team-observer-runs');
   const tools = $('team-observer-tools');
   const older = $('team-observer-older');
+  const newer = $('team-observer-newer');
   const latest = $('team-observer-latest');
   const refresh = $('team-observer-refresh');
   const closeButton = $('team-observer-close');
@@ -33,6 +34,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
   // `before` describes what is painted; the desired cursor survives a
   // connection change even when the corresponding read has not completed.
   let view = null, inFlight = null, queued = null, timer = null, before = null, next = null, desiredCursor = null;
+  const newerCursors = [];
   let revision = 0, activity = 0, unread = false, waiting = false, stale = false;
   const cap = () => state.capabilities?.has(TEAM_MEMBER_OBSERVE) === true;
   const removed = () => ['deleted','retired'].includes(state.data?.metadata?.lifecycle)
@@ -49,6 +51,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
   function controls() {
     const reading = busy();
     older.setAttribute('aria-disabled', String(reading || !next));
+    newer.setAttribute('aria-disabled', String(reading || newerCursors.length === 0));
     latest.setAttribute('aria-disabled', String(reading || (before === null && desiredCursor === null)));
     refresh.setAttribute('aria-disabled', String(reading));
     history.setAttribute('aria-busy', String(reading));
@@ -87,6 +90,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     const id = view.entry;
     revision++; cancelTimer();
     view = queued = before = next = desiredCursor = null;
+    newerCursors.length = 0;
     activity = 0; waiting = stale = unread = false;
     clearRows(); controls(); select.replaceChildren(); status.textContent = '';
     if (dialog.open) dialog.close();
@@ -204,6 +208,11 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       if (!accepts()) return;
       if (!valid(dto, params)) { failed('子会话响应不符合读取合同。'); return; }
       render(dto);
+      if (cursor === null) newerCursors.length = 0;
+      else if (cursor !== before) {
+        if (cursor === newerCursors.at(-1)) newerCursors.pop();
+        else newerCursors.push(before);
+      }
       before = cursor; next = dto.history.before_message_id;
       waiting = stale = false;
       if (cursor === null && seen === activity) unread = false;
@@ -262,12 +271,14 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       if (!live() || view.member === select.value || !Array.from(select.options).some(item => item.value === select.value)) return;
       view.member = select.value; revision++;
       queued = before = next = desiredCursor = null;
+      newerCursors.length = 0;
       stale = unread = false;
       clearRows(); status.textContent = '正在读取子会话…';
       delay('select', SELECT_DELAY, () => load(null));
       controls();
     };
     older.onclick = () => { if (!busy() && next) return load(next); };
+    newer.onclick = () => { if (!busy() && newerCursors.length) return load(newerCursors.at(-1)); };
     latest.onclick = () => { if (!busy() && (before !== null || desiredCursor !== null)) return load(null); };
     refresh.onclick = () => { if (!busy()) return load(desiredCursor); };
   }

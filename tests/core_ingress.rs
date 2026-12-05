@@ -2,10 +2,10 @@
 //!
 //! Every test owns a private temporary directory, writes its own configuration and
 //! starts the real progressive-agent binary, which in turn starts the real webui
-//! binary. The only network traffic is loopback to the ephemeral port reported by the
-//! core; the only credential is a per-test token injected explicitly into the core
-//! environment. No fixed port, no real credential, no shared data directory and no
-//! production fault switch are used.
+//! binary. Network traffic stays on loopback: the ephemeral ingress port and,
+//! when a model is needed, a test-owned mock. Credentials are synthetic and
+//! injected explicitly. No fixed port, real credential, shared data directory
+//! or production fault switch is used.
 
 mod support;
 
@@ -1640,26 +1640,19 @@ fn stored_team_task(
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn sigterm_drains_admitted_team_claim_before_exit() {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
+fn write_loopback_catalog(config: &Path, listener: &tokio::net::TcpListener, fake_key: &str) {
+    use std::{io::Write, os::unix::fs::PermissionsExt};
 
-    let directory = tempfile::tempdir().unwrap();
-    let config = write_config(directory.path(), CoreConfig::default());
-    let key = directory.path().join("fixture-model.key");
-    fs::write(&key, "synthetic-team-sigterm-key").unwrap();
+    let key = config.with_file_name("fixture-model.key");
+    fs::write(&key, fake_key).unwrap();
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
     writeln!(
-        fs::OpenOptions::new().append(true).open(&config).unwrap(),
+        fs::OpenOptions::new().append(true).open(config).unwrap(),
         r#"
 [catalog]
  default = {{ provider_id = "loopback", model_id = "m" }}
 [catalog.providers.loopback]
- name = "SIGTERM fixture"
+ name = "Loopback fixture"
  profile = "open_ai"
  base_url = "http://{}"
  api_key_env = ""
@@ -1672,6 +1665,17 @@ async fn sigterm_drains_admitted_team_claim_before_exit() {
         serde_json::to_string(&key).unwrap(),
     )
     .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigterm_drains_admitted_team_claim_before_exit() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = write_config(directory.path(), CoreConfig::default());
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    write_loopback_catalog(&config, &listener, "synthetic-team-sigterm-key");
     let (arrivals, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let mock = axum::Router::new().route(
         "/chat/completions",
@@ -2349,4 +2353,302 @@ async fn startup_on_cold_copy_orphans_bound_uninjected_team_message() {
             .is_none()
     );
     assert!(store.pending_member_delivery_sessions().unwrap().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn startup_on_cold_copy_wakes_only_reply_for_current_stop() {
+    use progressive_agent::{
+        prompts::PromptSettings,
+        providers::{catalog::ProviderCatalog, registry::ProviderRegistry},
+        runtime::{RuntimeService, RuntimeSettings, StopMode},
+        storage::Storage,
+        team::TeamMessage,
+        tools::ToolHost,
+    };
+
+    struct Seed {
+        workspace: Uuid,
+        session: Uuid,
+        message: TeamMessage,
+        marker: u64,
+        latest: u64,
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = write_config(root, CoreConfig::default());
+    let source = root.join("data");
+    let workspace = root.join("workspace");
+    let store = Arc::new(Mutex::new(Storage::open(&source, &workspace).unwrap()));
+    // Write real Stop journal evidence without ever activating the seed runtime
+    // or configuring a model. Storage admits the reply but does not kick a run.
+    let runtime = RuntimeService::new_configured(
+        store.clone(),
+        Arc::new(ToolHost::new(&workspace, Default::default()).unwrap()),
+        Arc::new(ProviderRegistry::new(ProviderCatalog::default()).unwrap()),
+        PromptSettings::default(),
+        RuntimeSettings::default(),
+        tokio::sync::broadcast::channel(32).0,
+    );
+    runtime.recover().await.unwrap();
+    let mut seeds = Vec::new();
+    for (content, supersede_stop) in [
+        ("synthetic reply for superseded Stop", true),
+        ("synthetic reply for current Stop", false),
+    ] {
+        // Separate sessions: a legitimately resumed session could drain more
+        // than one queued input, irrespective of what authorized its wake.
+        let (session, member, leader) = {
+            let mut s = store.lock().unwrap();
+            let session = s
+                .create_session(Uuid::new_v4(), "leader reply recovery fixture")
+                .unwrap();
+            s.set_team_mode(session.id, true).unwrap();
+            let member = s.create_member(session.id, "member", None, "").unwrap();
+            let leader = s
+                .members(session.id)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.role == "leader")
+                .unwrap();
+            (session, member.id, leader.id)
+        };
+        runtime.stop(session.id, StopMode::Immediate).await.unwrap();
+        let operation = Uuid::new_v4();
+        let (marker, reply) = {
+            let mut s = store.lock().unwrap();
+            let marker = s.controls_versioned(session.id).unwrap().revision;
+            let reply = s
+                .send_message_with_operation(
+                    session.id,
+                    Some(member),
+                    Some(leader),
+                    content,
+                    Some(operation),
+                )
+                .unwrap();
+            (marker, reply)
+        };
+        assert!(reply.leader_directed);
+        assert_eq!(reply.message.id, operation);
+        if supersede_stop {
+            runtime.stop(session.id, StopMode::Immediate).await.unwrap();
+        }
+        let latest = store
+            .lock()
+            .unwrap()
+            .controls_versioned(session.id)
+            .unwrap()
+            .revision;
+        assert_eq!(latest, marker + u64::from(supersede_stop));
+        seeds.push(Seed {
+            workspace: session.workspace_id,
+            session: session.id,
+            message: reply.message,
+            marker,
+            latest,
+        });
+    }
+    assert!(!runtime.is_active());
+    drop(runtime);
+    drop(store);
+    let [stale, current] = seeds.as_slice() else {
+        unreachable!()
+    };
+
+    let rows = |data: &Path, seed: &Seed| {
+        let db = rusqlite::Connection::open_with_flags(
+            data.join("storage.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT m.content,m.status,i.origin,i.consumed_by,w.stop_revision,c.revision,c.user_stopped,
+                    (SELECT count(*) FROM inputs WHERE session_id=s.id),
+                    (SELECT count(*) FROM team_messages WHERE team_id=t.id),
+                    (SELECT count(*) FROM runs WHERE session_id=s.id),
+                    (SELECT count(*) FROM runs WHERE session_id=s.id AND status='completed' AND requests=1)
+             FROM sessions s JOIN teams t ON t.root_session_id=s.id
+             JOIN team_messages m ON m.team_id=t.id
+             JOIN inputs i ON i.session_id=s.id AND i.id=m.id AND i.operation_id=m.id
+                 AND i.created_at=m.created_at AND i.content=m.content
+             JOIN team_leader_message_wakes w ON w.message_id=m.id
+             JOIN session_controls c ON c.session_id=s.id
+             WHERE s.workspace_id=?1 AND s.id=?2 AND t.id=?3 AND m.id=?4
+                 AND m.sender_member_id=?5 AND m.recipient_member_id=?6 AND m.role='assistant'",
+            rusqlite::params![seed.workspace.to_string(),seed.session.to_string(),seed.message.team_id.to_string(),
+                seed.message.id.to_string(),seed.message.sender_member_id.unwrap().to_string(),
+                seed.message.recipient_member_id.unwrap().to_string()],
+            |r| Ok(json!({
+                "content":r.get::<_, String>(0)?, "status":r.get::<_, String>(1)?,
+                "origin":r.get::<_, String>(2)?, "consumed_by":r.get::<_, Option<String>>(3)?,
+                "marker":r.get::<_, u64>(4)?, "revision":r.get::<_, u64>(5)?, "stopped":r.get::<_, bool>(6)?,
+                "inputs":r.get::<_, u64>(7)?, "messages":r.get::<_, u64>(8)?,
+                "runs":r.get::<_, u64>(9)?, "completed_one_request":r.get::<_, u64>(10)?,
+            })),
+        ).unwrap()
+    };
+    let journal = |data: &Path, seed: &Seed| -> Vec<Value> {
+        fs::read_to_string(
+            data.join("sessions")
+                .join(seed.session.to_string())
+                .join("events.jsonl"),
+        )
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some("control.stop" | "control.resume" | "request.snapshot")
+            )
+        })
+        .collect()
+    };
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    const FAKE_KEY: &str = "synthetic-leader-reply-key";
+    write_loopback_catalog(&config, &listener, FAKE_KEY);
+    let (backup, restored, restore_config) = cold_core_copy(root, &config);
+    let baseline = seeds.iter().map(|seed| {
+        let before = rows(&source, seed);
+        assert_eq!(before, json!({
+            "content":seed.message.content,"status":"delivered","origin":"team_message","consumed_by":null,
+            "marker":seed.marker,"revision":seed.latest,"stopped":true,"inputs":1,"messages":1,
+            "runs":0,"completed_one_request":0,
+        }));
+        let evidence = journal(&source, seed);
+        assert_eq!(evidence.len(), (seed.latest - seed.marker + 1) as usize);
+        for (revision, event) in (seed.marker..=seed.latest).zip(&evidence) {
+            assert_eq!(event["type"], "control.stop");
+            assert_eq!(event["payload"]["source"], "session.stop");
+            assert_eq!(event["payload"]["revision"], revision);
+        }
+        for copy in [&backup, &restored] {
+            assert_eq!(rows(copy, seed), before);
+            assert_eq!(journal(copy, seed), evidence);
+        }
+        (before, evidence)
+    }).collect::<Vec<_>>();
+
+    let (arrivals, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let mock = axum::Router::new().route("/chat/completions", axum::routing::post(
+        move |headers: HeaderMap, axum::Json(request): axum::Json<Value>| async move {
+            assert_eq!(headers["authorization"], format!("Bearer {FAKE_KEY}"));
+            arrivals.send(request).unwrap();
+            let chunk = json!({"id":"fixture","model":"loopback","choices":[{"index":0,
+                "delta":{"role":"assistant","content":"synthetic reply handled"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
+            ([(CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+        },
+    ));
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let token = new_token();
+    let mut core = CoreProcess::spawn(&restore_config, Some(&token), &token);
+    let api = Api::new(&core.wait_ready());
+    let pid = core.pid();
+    assert_ne!(wait_for_owned_plugin(pid, None, READY_TIMEOUT), pid);
+    let request = tokio::time::timeout(IO_TIMEOUT, requests.recv())
+        .await
+        .unwrap_or_else(|_| panic!("current Stop was not woken\n{}", core.logs_text()))
+        .unwrap();
+    let messages = &request["messages"];
+    assert!(
+        messages.as_array().unwrap().iter().any(|row| {
+            let body = row["content"].to_string();
+            body.contains(&current.message.id.to_string())
+                && body.contains(&current.message.content)
+        }),
+        "{messages}"
+    );
+    assert!(!messages.to_string().contains(&stale.message.id.to_string()));
+    assert!(!messages.to_string().contains(&stale.message.content));
+    // Wait for the admitted request to settle, not for a quiet-time guess.
+    tokio::time::timeout(IO_TIMEOUT, async {
+        while rows(&restored, current)["completed_one_request"] != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("current run did not finish\n{}", core.logs_text()));
+    let consumed = rows(&restored, current)["consumed_by"].clone();
+    assert!(consumed.is_string());
+    let cookie = login_cookie(&api, &token).await;
+    for (id, seed) in seeds.iter().enumerate() {
+        let listed = rpc_json(
+            &api,
+            &cookie,
+            &rpc_request(
+                json!(id),
+                "team.message.list",
+                json!({
+                    "session_id":seed.session,"member_id":seed.message.recipient_member_id,
+                }),
+            ),
+        )
+        .await;
+        let mut expected = json!(seed.message);
+        if seed.session == current.session {
+            expected["consumed_by"] = consumed.clone();
+        }
+        assert_eq!(ok_result(&listed), &json!([expected]));
+    }
+    let (mut core, status) = tokio::task::spawn_blocking(move || {
+        let status = core.terminate_and_wait(EXIT_TIMEOUT);
+        (core, status)
+    })
+    .await
+    .unwrap();
+    assert!(
+        status.success(),
+        "restored Core: {status}\n{}",
+        core.logs_text()
+    );
+    core.stop();
+    core.assert_token_hidden();
+    assert_eq!(
+        requests.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    );
+    server.abort();
+
+    for (seed, (before, evidence)) in seeds.iter().zip(&baseline) {
+        for untouched in [&source, &backup] {
+            assert_eq!(&rows(untouched, seed), before);
+            assert_eq!(&journal(untouched, seed), evidence);
+        }
+    }
+    assert_eq!(rows(&restored, stale), baseline[0].0);
+    assert_eq!(journal(&restored, stale), baseline[0].1);
+    let current_log = journal(&restored, current);
+    assert_eq!(current_log.first(), baseline[1].1.first());
+    let [_, resume, snapshot] = current_log.as_slice() else {
+        panic!("{current_log:?}")
+    };
+    assert_eq!(resume["type"], "control.resume");
+    assert_eq!(resume["payload"]["revision"], current.latest + 1);
+    assert_eq!(
+        resume["payload"]["team_message_id"],
+        json!(current.message.id)
+    );
+    assert_eq!(snapshot["type"], "request.snapshot");
+    assert_eq!(
+        snapshot["payload"]["input_ids"],
+        json!([current.message.id])
+    );
+    let event_id = snapshot["event_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let mut expected = baseline[1].0.clone();
+    expected["stopped"] = json!(false);
+    expected["revision"] = json!(current.latest + 1);
+    assert_eq!(consumed, json!(event_id));
+    expected["consumed_by"] = consumed;
+    expected["runs"] = json!(1);
+    expected["completed_one_request"] = json!(1);
+    assert_eq!(rows(&restored, current), expected);
 }

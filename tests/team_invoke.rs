@@ -4172,7 +4172,7 @@ async fn pr3_manual_task_settles_without_coordinator_but_auto_intake_remains_ope
 }
 
 #[tokio::test]
-async fn pr3_failed_auto_retry_is_admitted_without_coordinator_and_survives_recovery() {
+async fn pr3_accepted_auto_retry_survives_recovery_and_dispatches_once() {
     let fixture = fixture().await;
     fixture.core.disable_skill_user_dir_for_test();
     fixture.start_team().await;
@@ -4216,6 +4216,7 @@ async fn pr3_failed_auto_retry_is_admitted_without_coordinator_and_survives_reco
     assert_eq!(runs.len(), 1);
     let run = &runs[0];
     assert_eq!(run.status, "failed");
+    assert!(!run.tools);
     assert_eq!(
         run.http_status,
         Some(401),
@@ -4226,13 +4227,13 @@ async fn pr3_failed_auto_retry_is_admitted_without_coordinator_and_survives_reco
     let dispatches = task_dispatches(&fixture.data, task_id);
     assert_eq!(dispatches, vec![(member.to_string(), 1)]);
     let dispatch_id = run.dispatch_id.unwrap();
-    let dispatch_record = |data: &std::path::Path| {
+    let dispatch_record = |data: &std::path::Path, id: Uuid| {
         rusqlite::Connection::open(data.join("storage.sqlite3"))
             .unwrap()
             .query_row(
                 "SELECT run_id,status,created_at,updated_at,finished_at
                  FROM team_task_dispatches WHERE id=?1 AND task_id=?2",
-                rusqlite::params![dispatch_id.to_string(), task_id.to_string()],
+                rusqlite::params![id.to_string(), task_id.to_string()],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -4245,7 +4246,7 @@ async fn pr3_failed_auto_retry_is_admitted_without_coordinator_and_survives_reco
             )
             .unwrap()
     };
-    let original_dispatch = dispatch_record(&fixture.data);
+    let original_dispatch = dispatch_record(&fixture.data, dispatch_id);
     assert_eq!(original_dispatch.0, run.id.to_string());
     assert_eq!(original_dispatch.1, "failed");
     let notice_consumer = |store: &Storage| {
@@ -4259,30 +4260,33 @@ async fn pr3_failed_auto_retry_is_admitted_without_coordinator_and_survives_reco
     };
     let consumed_by = notice_consumer(&store).expect("original notice was consumed");
 
-    // Reopen the same temporary workspace with a configured, active runtime
-    // and an authenticated client, but without starting its Team coordinator.
-    let core = Core::new(store, 8);
-    core.configure_catalog_runtime(
-        Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap()),
-        mock_catalog(
-            &fixture.mock,
-            &fixture._temp.path().join("provider.key"),
-            false,
-        ),
-        PromptSettings::default(),
-        RuntimeSettings::default(),
-    )
-    .await
-    .unwrap();
-    core.disable_skill_user_dir_for_test();
-    core.recover_team_dispatches().await.unwrap();
-    core.activate_services().unwrap();
-    core.mark_initialized().unwrap();
-    let client = core
-        .handle(fixture.owner, "client.open", json!({"key":"team-invoke"}))
+    let key_path = fixture._temp.path().join("provider.key");
+    let open_core = async |store: Storage, mock: &Mock| {
+        let core = Core::new(store, 8);
+        core.configure_catalog_runtime(
+            Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap()),
+            mock_catalog(mock, &key_path, false),
+            PromptSettings::default(),
+            RuntimeSettings::default(),
+        )
         .await
-        .unwrap()["client_ref"]
-        .clone();
+        .unwrap();
+        core.disable_skill_user_dir_for_test();
+        core.recover_team_dispatches().await.unwrap();
+        core.activate_services().unwrap();
+        core
+    };
+    let open_client = async |core: &Arc<Core>, owner: Uuid| {
+        core.handle(owner, "client.open", json!({"key":"team-invoke"}))
+            .await
+            .unwrap()["client_ref"]
+            .clone()
+    };
+
+    // Accept the retry with an active runtime but no Team coordinator.
+    let core = open_core(store, &fixture.mock).await;
+    core.mark_initialized().unwrap();
+    let client = open_client(&core, fixture.owner).await;
     let fixture = Fixture {
         core,
         client,
@@ -4301,14 +4305,14 @@ async fn pr3_failed_auto_retry_is_admitted_without_coordinator_and_survives_reco
     );
 
     let revision = blocked["revision"].as_u64().unwrap();
+    let enqueue = |revision| {
+        json!({
+            "session_id":session, "id":task_id, "expected_revision":revision,
+            "subject":subject, "status":"pending", "assignment_mode":"auto",
+        })
+    };
     let queued = fixture
-        .call(
-            "team.task.save",
-            json!({
-                "session_id":session, "id":task_id, "expected_revision":revision,
-                "subject":subject, "status":"pending", "assignment_mode":"auto",
-            }),
-        )
+        .call("team.task.save", enqueue(revision))
         .await
         .unwrap();
     assert_eq!(queued["status"], "pending");
@@ -4321,8 +4325,8 @@ async fn pr3_failed_auto_retry_is_admitted_without_coordinator_and_survives_reco
         completions
     );
 
-    // Recovery retains the explicit queue entry as a candidate. Do not start
-    // a coordinator or perform the second attempt after this recovery.
+    // Recovery retains the explicit queue entry as a candidate. Read back the
+    // original state before enabling dispatch on the recovered fixture.
     fixture.core.drain_runtime(Duration::from_secs(2)).await;
     drop(fixture.core);
     let mut store = Storage::open(&fixture.data, &workspace).unwrap();
@@ -4347,9 +4351,80 @@ async fn pr3_failed_auto_retry_is_admitted_without_coordinator_and_survives_reco
         json!(completions)
     );
     assert_eq!(task_dispatches(&fixture.data, task_id), dispatches);
-    assert_eq!(dispatch_record(&fixture.data), original_dispatch);
+    assert_eq!(
+        dispatch_record(&fixture.data, dispatch_id),
+        original_dispatch
+    );
     assert_eq!(notice_consumer(&store), Some(consumed_by));
     assert_eq!((fixture.mock.count(), fixture.mock.rejected()), counts);
+
+    let core = open_core(store, &fixture.mock).await;
+    core.start_team_coordinator().await.unwrap();
+    assert!(!core.team_dispatch_ready());
+    assert_eq!(task_dispatches(&fixture.data, task_id), dispatches);
+    assert_eq!((fixture.mock.count(), fixture.mock.rejected()), counts);
+
+    // Only this fixture enables dispatch; no client submits the retry again.
+    core.mark_initialized().unwrap();
+    let client = open_client(&core, fixture.owner).await;
+    let fixture = Fixture {
+        core,
+        client,
+        ..fixture
+    };
+    fixture.wait_rejected(counts.1 + 1).await;
+    let settled = fixture.wait_task_status(session, task_id, "blocked").await;
+    assert_eq!(settled["owner_member_id"], Value::Null);
+    let revision = settled["revision"].as_u64().unwrap();
+    assert_eq!(revision, queued["revision"].as_u64().unwrap() + 2);
+    let after = fixture.task_completions(session, task_id).await;
+    assert_eq!(after.len(), 2);
+    assert!(after.contains(completion));
+    let retry_completion = after
+        .iter()
+        .find(|entry| entry["id"] != completion["id"])
+        .unwrap();
+    assert_eq!(retry_completion["status"], "failed");
+    assert_ne!(retry_completion["notice_input_id"], json!(notice_id));
+    wait_idle_consumed_message(&fixture, session, &retry_completion["notice_input_id"]).await;
+
+    let denied = fixture
+        .call("team.task.save", enqueue(revision))
+        .await
+        .unwrap_err();
+    let deny_data = denied.data.unwrap();
+    assert_eq!(deny_data["code"], "team_task_redispatch_denied");
+    assert_eq!(deny_data["reasons"], json!(["attempt_limit"]));
+    assert_eq!(fixture.task(session, task_id).await, settled);
+    fixture.core.drain_runtime(Duration::from_secs(2)).await;
+    drop(fixture.core);
+
+    let store = Storage::open(&fixture.data, &workspace).unwrap();
+    let after_runs = store.member_runs(session, member).unwrap();
+    assert_eq!(after_runs.len(), 2);
+    assert!(after_runs.contains(run));
+    let retry = after_runs.iter().find(|entry| entry.attempt == 2).unwrap();
+    assert_eq!(retry.task_id, Some(task_id));
+    assert_eq!(retry.http_status, Some(401));
+    assert_eq!(retry.status, "failed");
+    assert!(!retry.tools);
+    assert_eq!(retry_completion["run_id"], json!(retry.id));
+    let retry_dispatch = dispatch_record(&fixture.data, retry.dispatch_id.unwrap());
+    assert_eq!(retry_dispatch.0, retry.id.to_string());
+    assert_eq!(retry_dispatch.1, "failed");
+    assert_eq!(
+        task_dispatches(&fixture.data, task_id),
+        vec![(member.to_string(), 1), (member.to_string(), 2)]
+    );
+    assert_eq!(
+        dispatch_record(&fixture.data, dispatch_id),
+        original_dispatch
+    );
+    assert_eq!(notice_consumer(&store), Some(consumed_by));
+    assert_eq!(
+        (fixture.mock.count(), fixture.mock.rejected()),
+        (counts.0 + 1, counts.1 + 1)
+    );
 }
 
 #[tokio::test]

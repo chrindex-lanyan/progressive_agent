@@ -77,7 +77,7 @@
 | <a id="transcript-idle-evidence"></a>[聊天记录](harness-memory-and-latency.md#transcript-idle-evidence) | 已到末尾的轮询与非空页的实际占用 |
 | <a id="append-evidence"></a>[大卷追加与停止](harness-memory-and-latency.md#append-evidence) | 八次连续写、重放和实际停止延迟 |
 
-工作区交接时曾复现存储锁延迟释放。`7565073` 让调度器在原停机时限内等正在执行的存储操作完成，再移交实例锁。最终产品提交 `cde166f` 的 Rust 格式、严格 Clippy、33 个测试目标均通过，共 2,893 项通过、原有 22 项忽略。前端 1,540 项、Python 脚本 554 项、DeepSeek 插件 9 项通过。成员旅程通过 24 项真实 Firefox 检查，两项固定编码任务均通过原测试、审批与回放核对。原始收据在 `tmp/final-rust-gates-cde166f/summary.json`、`tmp/final-nonrust-7dv3gyv0/summary.json` 和 `tmp/harness-baseline-final-7dv3gyv0/report.json`。脚本首轮有一项分组编码用例退出 5，同期正在重建产品。随后该场景连续四次通过，含完整套件，首次异常原因未复现。
+工作区交接时曾复现存储锁延迟释放。`7565073` 让调度器在原停机时限内等正在执行的存储操作完成，再移交实例锁。最终产品提交 `cde166f` 的 Rust 格式、严格 Clippy、33 个测试目标均通过，共 2,893 项通过、原有 22 项忽略。前端 1,540 项、Python 脚本 554 项、DeepSeek 插件 9 项通过。成员旅程通过 24 项真实 Firefox 检查，两项固定编码任务均通过原测试、审批与回放核对。原始收据在 `tmp/final-rust-gates-cde166f/summary.json`、`tmp/final-nonrust-7dv3gyv0/summary.json` 和 `tmp/harness-baseline-final-7dv3gyv0/report.json`。脚本首轮有一项分组编码用例退出 5，同期正在重建产品。随后该场景连续四次通过，含完整套件，首次异常原因未复现。 另在可选文档的原生集成中发现旧必填字段断言。`c8dad47` 删除该处重复的结构检查，10 项原生文档集成和两项版本契约均已通过。 复跑入口在 `tmp/final-plugin-env-bb7wz7s9/root-schema-verification.json`。
 
 ### 上一批交付（分支基线）
 
@@ -158,6 +158,7 @@
 | --- | --- |
 | **真实 Provider 固定任务与协议验收**（DeepSeek / OpenAI / Responses / Anthropic 思考与视觉、DeepSeek Search、R-03 M3 出口） | 专用测试账号与密钥引用（安全注入，不入仓库）、确认适用费率与**账号侧硬支出上限**证据、核对并批准版本 4 计划摘要（步骤见 [开发指南](../development.md#real-baseline-operator-checklist)） |
 | **真实 SSH 目标验收**（`read/list/exec/write`） | 专用测试主机与账号、带外核验的主机公钥指纹、显式私钥路径 `identity_file`、允许目录与清理范围（不能拿开发机免密 SSH 冒充产品验收） |
+| **可选 PDF 的 Core RPC** | 真实渲染器已有 9 项 Python 验证。补齐系统 Python 可见的 Poppler 类型库，在正确显示解释器与沙箱程序属主的 Linux 上重跑两个 Core 预览 RPC。本机记录在 `tmp/final-plugin-env-bb7wz7s9/REPORT.md` |
 | **可选 Office 预览完整验收** | 在目标 Linux x86_64 环境部署兼容版本 LibreOffice（`>= 26.8.2`）并配置 `PA_OFFICE_PREVIEW_HOME` |
 
 ---

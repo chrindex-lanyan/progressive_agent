@@ -169,7 +169,7 @@ TMPDIR="$PWD/tmp" PA_DOCUMENT_TEST_PYTHON="$PWD/tmp/document-plugin-env/bin/pyth
 ### 4.2 PDF 单页预览
 
 - 插件目录：`plugins/python-pdf-preview/`，使用系统 `/usr/bin/python3` + `/usr/bin/bwrap`，不共用 `document_python`。
-- 需要系统安装 PyGObject、Cairo/pycairo、字体和 **Poppler GLib `23.12.0` 或更高版本**（默认不再固定补丁版本，见 [DEF-TOOL-07](defects.md)）。
+- 需要系统安装 PyGObject、Cairo/pycairo、字体和 **Poppler GLib `23.12.0` 或更高版本**（默认不再固定补丁版本，见 [DEF-TOOL-07](defects.md)）。 系统解释器须能加载 Poppler 的 GObject 类型库。本机 Debian 对应的包为 `gir1.2-poppler-0.18`。
 
 ~~~bash
 TMPDIR="$PWD/tmp" /usr/bin/python3 -I -B plugins/python-pdf-preview/test_plugin.py

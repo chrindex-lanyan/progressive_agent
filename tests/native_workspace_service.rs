@@ -985,9 +985,11 @@ async fn benchmark_idle_session_observations() {
     }
     let service = Fixture::start_options(options).await;
     let mut client = Client::connect(&service).await;
+    let opening = Instant::now();
     client
         .success(None, "workbench.open", json!({"workspace_id":workspace}))
         .await;
+    let open_elapsed = opening.elapsed();
     if memory_notes.is_some() {
         let worker = observation_worker_proc(&store_dir);
         let status = || fs::read_to_string(worker.join("status")).unwrap();
@@ -1003,10 +1005,25 @@ async fn benchmark_idle_session_observations() {
         };
         let read_bytes = || counter(&fs::read_to_string(worker.join("io")).unwrap(), "rchar:");
         let baseline = status();
+        let io = fs::read_to_string(worker.join("io")).unwrap();
+        // Fields 14 and 15 follow the parenthesized Linux process name.
+        let stat = fs::read_to_string(worker.join("stat")).unwrap();
+        let cpu_ticks: u64 = stat
+            .rsplit_once(") ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .skip(11)
+            .take(2)
+            .map(|field| field.parse::<u64>().unwrap())
+            .sum();
         println!(
-            "worker ready: rss_kib={} startup_hwm_kib={}",
+            "worker ready: rss_kib={} startup_hwm_kib={} open_ms={:.2} rchar_bytes={} physical_read_bytes={} cpu_ticks={cpu_ticks}",
             counter(&baseline, "VmRSS:"),
-            counter(&baseline, "VmHWM:")
+            counter(&baseline, "VmHWM:"),
+            open_elapsed.as_secs_f64() * 1000.0,
+            counter(&io, "rchar:"),
+            counter(&io, "read_bytes:")
         );
         for (phase, after, expected_seq) in [
             ("tail", None, notes + 1),

@@ -437,6 +437,28 @@ struct AdmissionRun {
     finished_at: Option<String>,
     late_outcome: Option<String>,
     late_at: Option<String>,
+    error_kind: Option<String>,
+    error_code: Option<String>,
+    http_status: Option<u16>,
+}
+
+impl AdmissionRun {
+    fn has_confirmed_rejection(&self, completion: &AdmissionCompletion) -> bool {
+        // Local failure settlement isn't proof of the remote outcome. Require
+        // matching durable evidence of a pre-send refusal or a 401, which
+        // explicitly says the request was not applied (RFC 9110 §15.5.2).
+        self.error_kind == completion.error_kind
+            && self.error_code == completion.error_code
+            && matches!(
+                (
+                    self.error_kind.as_deref(),
+                    self.error_code.as_deref(),
+                    self.http_status
+                ),
+                (Some("policy"), Some("model_admission_refused"), None)
+                    | (Some("http"), Some("http_status"), Some(401))
+            )
+    }
 }
 
 #[derive(Debug)]
@@ -455,6 +477,8 @@ struct AdmissionCompletion {
     run_id: String,
     task_id: Option<String>,
     status: String,
+    error_kind: Option<String>,
+    error_code: Option<String>,
 }
 
 fn push_reason(reasons: &mut Vec<&'static str>, reason: &'static str) {
@@ -655,7 +679,7 @@ fn pending_redispatch_reasons(
         let mut stmt = conn
             .prepare(
                 "SELECT id,member_id,task_id,dispatch_id,attempt,status,tools,input,finished_at,
-                        late_outcome,late_at
+                        late_outcome,late_at,error_kind,error_code,http_status
                  FROM team_member_runs
                  WHERE team_id=?1 AND task_id=?2
                  ORDER BY created_at,rowid,id",
@@ -675,6 +699,9 @@ fn pending_redispatch_reasons(
                     finished_at: row.get(8)?,
                     late_outcome: row.get(9)?,
                     late_at: row.get(10)?,
+                    error_kind: row.get(11)?,
+                    error_code: row.get(12)?,
+                    http_status: row.get(13)?,
                 })
             })
             .map_err(storage_error)?;
@@ -712,7 +739,8 @@ fn pending_redispatch_reasons(
     {
         let mut stmt = conn
             .prepare(
-                "SELECT completion.member_id,completion.run_id,completion.task_id,completion.status
+                "SELECT completion.member_id,completion.run_id,completion.task_id,completion.status,
+                        completion.error_kind,completion.error_code
                  FROM team_completions completion
                  WHERE completion.team_id=?1 AND (
                    completion.task_id=?2 OR completion.run_id IN (
@@ -730,6 +758,8 @@ fn pending_redispatch_reasons(
                     run_id: row.get(1)?,
                     task_id: row.get(2)?,
                     status: row.get(3)?,
+                    error_kind: row.get(4)?,
+                    error_code: row.get(5)?,
                 })
             })
             .map_err(storage_error)?;
@@ -790,6 +820,7 @@ fn pending_redispatch_reasons(
             || run.finished_at.is_none()
             || run.late_outcome.is_some()
             || run.late_at.is_some()
+            || (run.tools == 0 && !run.has_confirmed_rejection(completion))
         {
             unknown = true;
         }

@@ -596,7 +596,11 @@ team.member.invoke 的可选 task_id 只接受同 team、manual、in_progress、
 
 ### 受限重派
 
-team.task.redispatch 为独立 capability，最多初次加一次重派。只有完整失败的 auto 历史、tools=false、输入和执行策略未变、owner 为空、无活动/late/tool 历史、run/dispatch/completion 一一对应且 attempts 连续时可重派。手动历史、未知或不完整效果拒绝。保存 pending、候选、派发和 startup repair 共用准入，不能先改 blocked 再绕过终态限制；不安全 pending 在恢复时转 blocked。失败后须显式保存，不自动重派。
+`team.task.redispatch` 是独立能力，不是 RPC。失败后须经 `team.task.save` 使用原 ID 与当前修订显式提交，不自动重派，最多初次加一次。仅允许 `auto`、`tools=false`、无属主或活动执行、输入和执行策略未变的待办。历史中的运行、派发和完成记录须一一对应且尝试号连续，不得有迟到结果或工具历史；手动执行历史不得重派。
+
+`failed` 仅表示本地已结算，不证明请求未被执行。每次运行和对应完成记录的错误类型、代码须一致。当前可核对的拒绝证据仅限明确的发送前拒绝（`policy/model_admission_refused`，无 HTTP 状态），或表示请求因缺少有效凭据而未被应用的 401（`http/http_status`）。超时、断流、其他 HTTP 状态（含 422、429），以及缺失或不一致的证据，均不作为重派依据，返回 `unknown_or_incomplete`。
+
+保存 `pending`、候选扫描、派发事务和启动恢复共用此准入。不合格的无在途 `pending` 项在恢复时转为 `blocked`，保留原 ID 和执行记录，不发新请求。
 
 <a id="team-p2p"></a>
 

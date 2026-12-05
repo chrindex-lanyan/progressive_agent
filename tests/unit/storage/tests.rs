@@ -4295,14 +4295,7 @@ fn m5a_auto_failure_blocks_task_and_only_explicit_requeue_redispatches() {
     assert_eq!(started.owner_member_id, Some(member.id));
 
     let finalized = storage
-        .fail_member_run_v2(
-            session,
-            run.id,
-            member.id,
-            "provider",
-            "http_401",
-            Some(401),
-        )
+        .fail_member_run_v2(session, run.id, member.id, "http", "http_status", Some(401))
         .unwrap();
     assert!(!finalized.late);
     assert_eq!(finalized.completion_status.as_deref(), Some("failed"));
@@ -5352,14 +5345,7 @@ fn m5a_failed_auto_once(
         .unwrap();
     let (task_id, _dispatch_id, run) = m5a_dispatch_one(storage, session, member_id);
     storage
-        .fail_member_run_v2(
-            session,
-            run.id,
-            member_id,
-            "provider",
-            "http_401",
-            Some(401),
-        )
+        .fail_member_run_v2(session, run.id, member_id, "http", "http_status", Some(401))
         .unwrap();
     let task = storage
         .tasks(session)
@@ -5448,8 +5434,8 @@ fn m5a_safe_single_turn_redispatch_uses_attempt_two_then_attempt_limit() {
             session,
             second_run.id,
             member.id,
-            "provider",
-            "http_401",
+            "http",
+            "http_status",
             Some(401),
         )
         .unwrap();
@@ -5635,6 +5621,91 @@ fn m5a_redispatch_rejects_tools_input_policy_owner_and_tool_evidence() {
             .save_task(session, &update, Some(blocked.revision))
             .unwrap_err();
         assert!(m5a_redispatch_reasons(&error).contains(&"policy_changed".to_owned()));
+    }
+}
+
+#[test]
+fn m5a_redispatch_requires_confirmed_rejection_evidence() {
+    for (kind, code, http_status, completion_code, allowed) in [
+        (
+            "policy",
+            "model_admission_refused",
+            None,
+            Some("model_admission_refused"),
+            true,
+        ),
+        ("http", "http_status", Some(401), Some("http_status"), true),
+        ("http", "http_status", Some(422), Some("http_status"), false),
+        ("http", "http_status", Some(429), Some("http_status"), false),
+        ("http", "http_status", Some(408), Some("http_status"), false),
+        ("http", "http_status", Some(503), Some("http_status"), false),
+        ("http", "http_status", None, Some("http_status"), false),
+        ("http", "http_status", Some(401), None, false),
+        (
+            "http",
+            "http_status",
+            Some(401),
+            Some("http_transport"),
+            false,
+        ),
+        (
+            "transport",
+            "http_transport",
+            None,
+            Some("http_transport"),
+            false,
+        ),
+        (
+            "incomplete",
+            "missing_done",
+            None,
+            Some("missing_done"),
+            false,
+        ),
+    ] {
+        let (_root, data, workspace) = setup();
+        let mut storage = Storage::open(&data, &workspace).unwrap();
+        let session = storage
+            .create_session(Uuid::new_v4(), "retry evidence")
+            .unwrap()
+            .id;
+        storage.ensure_team(session).unwrap();
+        let member = storage
+            .create_member(session, "alpha", Some(&m5a_selection()), "")
+            .unwrap();
+        storage
+            .save_task(session, &m5a_auto_task("same input", Vec::new()), None)
+            .unwrap();
+        let (task_id, _, run) = m5a_dispatch_one(&mut storage, session, member.id);
+        storage
+            .fail_member_run_v2(session, run.id, member.id, kind, code, http_status)
+            .unwrap();
+        if completion_code != Some(code) {
+            assert_eq!(
+                storage
+                    .db
+                    .execute(
+                        "UPDATE team_completions SET error_code=?1 WHERE run_id=?2",
+                        params![completion_code, run.id.to_string()],
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        let blocked = storage
+            .tasks(session)
+            .unwrap()
+            .into_iter()
+            .find(|task| task.id == task_id)
+            .unwrap();
+        let result =
+            storage.save_task(session, &m5a_requeue_save(&blocked), Some(blocked.revision));
+        if allowed {
+            assert_eq!(result.unwrap().status, "pending");
+        } else {
+            let error = result.expect_err("failure evidence must be conclusive and consistent");
+            assert_eq!(m5a_redispatch_reasons(&error), ["unknown_or_incomplete"]);
+        }
     }
 }
 

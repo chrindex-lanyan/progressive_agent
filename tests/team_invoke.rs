@@ -4320,3 +4320,134 @@ async fn m5a_auto_admits_unstarted_manual_task_on_matching_revision() {
     assert_eq!(completions[0]["status"], "completed");
     assert_eq!(completions[0]["member_id"], json!(worker));
 }
+
+#[tokio::test]
+async fn pr3_unconfirmed_auto_response_cannot_be_redispatched() {
+    let fixture = fixture().await;
+    fixture.core.disable_skill_user_dir_for_test();
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let selection = ModelSelection {
+        provider_id: "mock".into(),
+        model_id: "mock".into(),
+    };
+    let member = fixture
+        .member(session, "slow worker", Some(selection.clone()), "")
+        .await;
+    // The fixture records the POST before waiting on this gate. Let the client
+    // time out while waiting for headers, without giving it a provider outcome.
+    let _held_response = fixture.mock.gate_next();
+    let subject = "response never confirmed";
+    let initial = fixture
+        .call(
+            "team.task.save",
+            json!({"session_id": session, "subject": subject, "assignment_mode": "auto"}),
+        )
+        .await
+        .unwrap();
+    let task_id: Uuid = serde_json::from_value(initial["id"].clone()).unwrap();
+    let blocked = fixture.wait_task_status(session, task_id, "blocked").await;
+    let revision = blocked["revision"].as_u64().unwrap();
+    let completions = fixture.task_completions(session, task_id).await;
+    let [completion] = completions.as_slice() else {
+        panic!("expected exactly one first-attempt completion: {completions:?}");
+    };
+    assert_eq!(completion["status"], "failed");
+    wait_idle_consumed_message(&fixture, session, &completion["notice_input_id"]).await;
+    assert_eq!(fixture.mock.count(), 2, "first POST and leader notice only");
+    let first_request = fixture.mock.request(0);
+    let messages = first_request["messages"].as_array().unwrap();
+    assert_eq!(messages.last().unwrap()["content"], subject);
+
+    // With the runtime drained, even a regression that accepts this save cannot
+    // send the second request. Exercise the same gate used by the RPC directly.
+    fixture.core.drain_runtime(Duration::from_secs(2)).await;
+    drop(fixture.core);
+    let workspace = fixture._temp.path().join("workspace");
+    let mut store = Storage::open(&fixture.data, &workspace).unwrap();
+    let runs = store.member_runs(session, member).unwrap();
+    let [run] = runs.as_slice() else {
+        panic!("expected one original run: {runs:?}");
+    };
+    assert_eq!(run.status, "failed");
+    assert_eq!(run.error_kind.as_deref(), Some("timeout"));
+    assert_eq!(run.error_code.as_deref(), Some("response_headers_idle"));
+    assert_eq!(run.http_status, None);
+    assert_eq!(run.attempt, 1);
+    assert_eq!(json!(run.id), completion["run_id"]);
+    let dispatches = task_dispatches(&fixture.data, task_id);
+    assert_eq!(dispatches, vec![(member.to_string(), 1)]);
+    let task = |store: &Storage| {
+        store
+            .tasks(session)
+            .unwrap()
+            .into_iter()
+            .find(|task| task.id == task_id)
+            .unwrap()
+    };
+    let save = serde_json::from_value(json!({
+        "id": task_id, "subject": subject, "status": "pending", "assignment_mode": "auto"
+    }))
+    .unwrap();
+    let denied = store
+        .save_task(session, &save, Some(revision))
+        .expect_err("a headers timeout after a received POST is not a confirmed failure");
+    assert_eq!(denied.code, wire::CONFLICT);
+    let data = denied.data.unwrap();
+    assert_eq!(data["code"], "team_task_redispatch_denied");
+    assert_eq!(data["reasons"], json!(["unknown_or_incomplete"]));
+    assert_eq!(json!(task(&store)), blocked);
+
+    // Simulate a pending receipt already written by the old gate. Neither the
+    // read-only candidate scan nor a stale dispatch decision may admit attempt 2.
+    let database = rusqlite::Connection::open(fixture.data.join("storage.sqlite3")).unwrap();
+    assert_eq!(
+        database
+            .execute(
+                "UPDATE team_tasks SET status='pending',revision=revision+1 WHERE id=?1",
+                [task_id.to_string()],
+            )
+            .unwrap(),
+        1
+    );
+    assert!(
+        store
+            .auto_dispatch_candidate(session, Some(&selection))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .dispatch_auto_task(
+                session,
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                "timeout-fixture",
+                task_id,
+                member,
+                revision + 1,
+                &selection,
+                &run.input,
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(task(&store).revision, revision + 1);
+    assert_eq!(task(&store).status, "pending");
+    store.recover_team_dispatches("timeout-recovery").unwrap();
+    let parked = task(&store);
+    assert_eq!(parked.id, task_id);
+    assert_eq!(parked.status, "blocked");
+    assert_eq!(parked.revision, revision + 2);
+    store
+        .recover_team_dispatches("timeout-recovery-again")
+        .unwrap();
+    assert_eq!(json!(task(&store)), json!(parked));
+    assert_eq!(store.member_runs(session, member).unwrap(), runs);
+    assert_eq!(
+        json!(store.completion_list(session, 10).unwrap()),
+        json!(completions)
+    );
+    assert_eq!(task_dispatches(&fixture.data, task_id), dispatches);
+    assert_eq!(fixture.mock.count(), 2, "no second member request");
+}

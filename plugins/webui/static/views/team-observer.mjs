@@ -175,8 +175,9 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       controls();
       return;
     }
-    const page = {run};
+    const page = {run, revision};
     inFlight = stepPage = page;
+    controls();
     const title = el(document, 'h4', '', '运行步骤 · ' + value(run));
     title.tabIndex = -1;
     const status = el(document, 'p', 'hint', '正在读取步骤…');

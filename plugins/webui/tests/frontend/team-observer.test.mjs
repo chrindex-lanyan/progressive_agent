@@ -89,7 +89,8 @@ test('read-only steps page keeps exact reported totals, paginates and fences a s
   const buttons=()=>descendants(f.get('runs')).filter(node=>node.className==='team-observer-run-steps');
   assert.equal(buttons().length,0); // A Core advertising only the original contract.
   f.state.capabilities.add(observe+'.steps');
-  f.get('refresh').onclick(); f.reads.at(-1).resolve(dto({runs})); await settle();
+  const latestPage=dto({runs,messages:[message('current','latest')],next:'current'});
+  f.get('refresh').onclick(); f.reads.at(-1).resolve(latestPage); await settle();
   assert.equal(buttons().length,2);
   const step=(index,status,reported_total_tokens)=>({index,status,reported_total_tokens,created_at:'2026-11-24T04:00:00Z',completed_at:null});
   const page=(run_id,steps,next_after_step=null)=>({session_id:'parent',member_id:'a',run_id,steps,next_after_step});
@@ -103,12 +104,23 @@ test('read-only steps page keeps exact reported totals, paginates and fences a s
   f.reads.at(-1).resolve(page('first',[step(2,'prepared',null)])); await settle();
   assert.match(panel.textContent,/尚无用量回执/); assert.equal(control('下一页步骤'),undefined);
   control('上一页步骤').onclick(); const late=f.reads.at(-1); assert.equal(late.params.after_step,undefined);
+  const olderWhileReading=f.get('older').getAttribute('aria-disabled');
+  f.get('older').onclick();
   buttons()[1].onclick(); assert.equal(f.reads.at(-1),late); // The newest intent shares the one physical RPC slot.
   late.resolve(page('first',[step(1,'responded','999')])); await settle();
   assert.equal(f.reads.at(-1).params.run_id,'second');
   f.reads.at(-1).resolve(page('second',[step(1,'failed',null)])); await settle();
   assert.match(panel.textContent,/second.*已记录失败.*回执未报告总 token/);
   assert.doesNotMatch(panel.textContent,/first|999/);
+  const beforePoll=f.reads.length; f.clock.tick(14_000);
+  assert.equal(f.reads.length,beforePoll+1,'latest member page must still poll after switching runs');
+  assert.deepEqual(f.reads.at(-1).params,expected('a'));
+  assert.equal(olderWhileReading,'true');
+  f.reads.at(-1).resolve(latestPage); await settle();
+  const older=f.get('older').onclick();
+  assert.deepEqual(f.reads.at(-1).params,expected('a','current'));
+  f.reads.at(-1).resolve(dto({runs,messages:[message('past','earlier message')]})); await older;
+  assert.match(f.get('history').textContent,/earlier message/);
   control('刷新步骤').onclick(); f.reads.at(-1).reject({code:-32021}); await settle();
   assert.match(panel.textContent,/不在此成员最近十次/); assert.equal(f.dialog.open,true);
   control('刷新步骤').onclick(); f.reads.at(-1).reject({status:403}); await settle();

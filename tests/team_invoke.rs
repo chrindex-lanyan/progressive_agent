@@ -4027,10 +4027,61 @@ async fn pr3_manual_task_settles_without_coordinator_but_auto_intake_remains_ope
 
     let session = fixture.session().await;
     let member = fixture.member(session, "reviewer", None, "").await;
+    let (subject, description) = ("manual review", "check the draft");
+    let unassigned = fixture
+        .call(
+            "team.task.save",
+            json!({"session_id":session,"subject":subject,"description":description}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unassigned["assignment_mode"], "manual");
+    assert_eq!(unassigned["status"], "pending");
+    assert_eq!(unassigned["owner_member_id"], Value::Null);
+    let manual_id: Uuid = serde_json::from_value(unassigned["id"].clone()).unwrap();
+    // Assign the existing row by revision without taking a queue claim.
     let manual = fixture
-        .manual_task(session, member, "manual review", "check the draft", false)
-        .await;
-    let manual_id: Uuid = serde_json::from_value(manual["id"].clone()).unwrap();
+        .call(
+            "team.task.save",
+            json!({
+                "session_id":session,"id":manual_id,"expected_revision":unassigned["revision"],
+                "subject":subject,"status":"in_progress","owner_member_id":member,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(manual["id"], unassigned["id"]);
+    assert_eq!(manual["assignment_mode"], "manual");
+    assert_eq!(manual["description"], description);
+    assert_eq!(manual["tools"], false);
+    assert_eq!(manual["status"], "in_progress");
+    assert_eq!(manual["owner_member_id"], json!(member));
+    assert_eq!(
+        manual["revision"],
+        unassigned["revision"].as_u64().unwrap() + 1
+    );
+    assert_eq!(fixture.task(session, manual_id).await, manual);
+    let has_claim: bool = rusqlite::Connection::open_with_flags(
+        fixture.data.join("storage.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .query_row(
+        "SELECT EXISTS(SELECT 1 FROM team_task_claims WHERE task_id=?1)",
+        [manual_id.to_string()],
+        |row| row.get(0),
+    )
+    .unwrap();
+    assert!(!has_claim, "explicit assignment is not a queue claim");
+    assert_eq!(member_run_count(&fixture.data, member), 0);
+    assert!(task_dispatches(&fixture.data, manual_id).is_empty());
+    assert!(
+        fixture
+            .task_completions(session, manual_id)
+            .await
+            .is_empty()
+    );
+    assert_eq!(fixture.mock.count(), 0);
     let queued = fixture
         .call(
             "team.task.save",
@@ -4043,7 +4094,7 @@ async fn pr3_manual_task_settles_without_coordinator_but_auto_intake_remains_ope
     assert_eq!(queued["status"], "pending");
     assert_eq!(fixture.mock.count(), 0);
 
-    let input = progressive_agent::team::task_input("manual review", "check the draft");
+    let input = progressive_agent::team::task_input(subject, description);
     let invoked = fixture
         .call(
             "team.member.invoke",
@@ -4078,6 +4129,7 @@ async fn pr3_manual_task_settles_without_coordinator_but_auto_intake_remains_ope
     // route and its notice finish, the newly accepted auto task is untouched.
     assert_eq!(fixture.task(session, queued_id).await, queued);
     assert!(task_dispatches(&fixture.data, queued_id).is_empty());
+    assert!(task_dispatches(&fixture.data, manual_id).is_empty());
     assert_eq!(member_run_count(&fixture.data, member), 1);
     assert_eq!(fixture.mock.rejected(), 0);
 }

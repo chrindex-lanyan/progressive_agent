@@ -1865,6 +1865,52 @@ async fn sigterm_drains_admitted_team_claim_before_exit() {
     server.abort();
 }
 
+/// Back up a stopped fixture and point a new config at its restored data only.
+#[cfg(target_os = "linux")]
+fn cold_core_copy(root: &Path, config: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let source = root.join("data");
+    let backup = root.join("backup");
+    let restored = root.join("restored-data");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/offline_backup.py");
+    for (operation, input_flag, input, output) in [
+        ("backup", "--data-dir", &source, &backup),
+        ("restore", "--backup", &backup, &restored),
+    ] {
+        let result = Command::new("python3")
+            .args(["-I", "-B"])
+            .arg(&script)
+            .args([operation, input_flag])
+            .arg(input)
+            .arg("--output")
+            .arg(output)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{operation}: {result:?}");
+    }
+    for name in [
+        "instance.lock",
+        "storage.sqlite3-wal",
+        "storage.sqlite3-shm",
+    ] {
+        assert!(
+            !restored.join(name).exists(),
+            "restore copied live file {name}"
+        );
+    }
+
+    // Keep the canonical workspace root to select the original workspace ID.
+    let restore_config = root.join("restored.toml");
+    let text = fs::read_to_string(config).unwrap();
+    let rest = text.strip_prefix("data_dir = \"data\"\n").unwrap();
+    fs::write(
+        &restore_config,
+        format!("data_dir = \"restored-data\"\n{rest}"),
+    )
+    .unwrap();
+    (backup, restored, restore_config)
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn startup_on_cold_copy_releases_only_marked_team_claim() {
@@ -1962,8 +2008,6 @@ async fn startup_on_cold_copy_releases_only_marked_team_claim() {
         (tasks, events)
     };
     let source = root.join("data");
-    let backup = root.join("backup");
-    let restored = root.join("restored-data");
     let baseline = snapshot(&source);
     for (row, (receipt, owner)) in baseline
         .0
@@ -1990,46 +2034,9 @@ async fn startup_on_cold_copy_releases_only_marked_team_claim() {
     }
     assert!(baseline.1.is_empty());
 
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/offline_backup.py");
-    for (operation, input_flag, input, output) in [
-        ("backup", "--data-dir", &source, &backup),
-        ("restore", "--backup", &backup, &restored),
-    ] {
-        let result = Command::new("python3")
-            .args(["-I", "-B"])
-            .arg(&script)
-            .args([operation, input_flag])
-            .arg(input)
-            .arg("--output")
-            .arg(output)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{operation}: {result:?}");
-    }
-    for name in [
-        "instance.lock",
-        "storage.sqlite3-wal",
-        "storage.sqlite3-shm",
-    ] {
-        assert!(
-            !restored.join(name).exists(),
-            "restore copied live file {name}"
-        );
-    }
+    let (backup, restored, restore_config) = cold_core_copy(root, &config);
     assert_eq!(snapshot(&backup), baseline);
     assert_eq!(snapshot(&restored), baseline);
-
-    // Keep the same canonical, disposable workspace root to select the original
-    // workspace identity. Only the restored data directory is opened by Core.
-    let restore_config = root.join("restored.toml");
-    let text = fs::read_to_string(config).unwrap();
-    let rest = text.strip_prefix("data_dir = \"data\"\n").unwrap();
-    fs::write(
-        &restore_config,
-        format!("data_dir = \"restored-data\"\n{rest}"),
-    )
-    .unwrap();
     let token = new_token();
     let mut core = CoreProcess::spawn(&restore_config, Some(&token), &token);
     let endpoint = core.wait_ready();
@@ -2085,4 +2092,261 @@ async fn startup_on_cold_copy_releases_only_marked_team_claim() {
     );
     core.stop();
     core.assert_token_hidden();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn startup_on_cold_copy_orphans_bound_uninjected_team_message() {
+    use progressive_agent::{
+        journal::ModelSelection, runtime::RuntimeSettings, storage::Storage, team::MemberWaitTarget,
+    };
+    use std::collections::BTreeSet;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = write_config(root, CoreConfig::default());
+    let source = root.join("data");
+    let workspace = root.join("workspace");
+    // No runtime, Provider or SSH during seeding. Use public Storage operations
+    // for a real eligible delivery and an admitted request-free tool-loop run.
+    let (session, member, message, run) = {
+        let mut store = Storage::open(&source, &workspace).unwrap();
+        let session = store
+            .create_session(Uuid::new_v4(), "bound delivery recovery fixture")
+            .unwrap();
+        store.set_team_mode(session.id, true).unwrap();
+        let member = store.create_member(session.id, "member", None, "").unwrap();
+        let leader = store
+            .members(session.id)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.role == "leader")
+            .unwrap()
+            .id;
+        let message = store
+            .send_message(
+                session.id,
+                Some(leader),
+                Some(member.id),
+                "synthetic team delivery",
+            )
+            .unwrap();
+        let (candidate, trigger) = store
+            .pending_member_delivery(session.id, &BTreeSet::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!((candidate.id, trigger), (member.id, message.id));
+        assert_eq!(
+            store.pending_member_delivery_sessions().unwrap(),
+            vec![session.id]
+        );
+        let selection = ModelSelection {
+            provider_id: "fixture".into(),
+            model_id: "fixture".into(),
+        };
+        let limits = RuntimeSettings {
+            max_steps: 2,
+            max_requests: 2,
+            max_tool_calls: 2,
+            ..RuntimeSettings::default()
+        };
+        let run = store
+            .start_member_tool_run_with_id(
+                session.id,
+                Uuid::new_v4(),
+                member.id,
+                Some(&selection),
+                "synthetic member wake",
+                None,
+                None,
+                &json!(limits),
+            )
+            .unwrap();
+        (session, member, message, run)
+    };
+    let journal =
+        fs::read_to_string(source.join(format!("sessions/{}/events.jsonl", session.id))).unwrap();
+    assert!(journal.lines().any(|line| {
+        let event: Value = serde_json::from_str(line).unwrap();
+        event["type"] == "team.mode.changed"
+            && event["payload"].get("message") == Some(&Value::Null)
+    }));
+    {
+        // Reproduce only the private admission transaction's binding in this
+        // disposable fixture; no request is prepared and no production hook is needed.
+        let db = rusqlite::Connection::open(source.join("storage.sqlite3")).unwrap();
+        db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE team_member_deliveries SET run_id=?1
+             WHERE message_id=?2 AND run_id IS NULL AND injected_at IS NULL",
+                rusqlite::params![run.id.to_string(), message.id.to_string()],
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let snapshot = |data: &Path| {
+        let db = rusqlite::Connection::open_with_flags(
+            data.join("storage.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT m.status AS delivery_status,m.content,d.run_id,d.injected_at,
+                    r.status AS run_status,r.error_kind,r.error_code,r.output,r.finished_at,
+                    r.requests_used,r.steps_used,r.tools_used,
+                    (SELECT count(*) FROM team_member_steps WHERE run_id=r.id) AS steps,
+                    (SELECT count(*) FROM team_member_tool_calls WHERE run_id=r.id) AS tool_calls,
+                    (SELECT count(*) FROM team_member_runs WHERE team_id=t.id) AS runs,
+                    (SELECT count(*) FROM team_task_dispatches WHERE team_id=t.id) AS dispatches,
+                    (SELECT count(*) FROM team_completions WHERE team_id=t.id) AS completions,
+                    (SELECT count(*) FROM inputs WHERE session_id=s.id) AS main_inputs,
+                    (SELECT count(*) FROM team_messages WHERE team_id=t.id
+                       AND recipient_member_id=m.sender_member_id) AS leader_messages,
+                    c.id AS completion_id
+             FROM sessions s JOIN teams t ON t.root_session_id=s.id
+             JOIN team_messages m ON m.team_id=t.id
+             JOIN team_member_deliveries d ON d.message_id=m.id
+             JOIN team_member_runs r ON r.team_id=t.id AND r.member_id=m.recipient_member_id
+               AND r.task_id IS NULL AND r.dispatch_id IS NULL
+             LEFT JOIN team_completions c ON c.run_id=r.id AND c.member_id=r.member_id AND c.team_id=t.id
+             WHERE s.workspace_id=?1 AND s.id=?2 AND t.id=?3
+               AND m.recipient_member_id=?4 AND m.member_id=?4 AND m.id=?5 AND r.id=?6
+               AND m.sender_member_id=?7 AND m.role='user'",
+            rusqlite::params![session.workspace_id.to_string(),session.id.to_string(),member.team_id.to_string(),
+                member.id.to_string(),message.id.to_string(),run.id.to_string(), message.sender_member_id.unwrap().to_string()],
+            |r| Ok(json!({
+                "delivery_status":r.get::<_, String>("delivery_status")?, "content":r.get::<_, String>("content")?,
+                "bound_run":r.get::<_, Option<String>>("run_id")?, "injected_at":r.get::<_, Option<String>>("injected_at")?,
+                "run_status":r.get::<_, String>("run_status")?, "error_kind":r.get::<_, Option<String>>("error_kind")?,
+                "error_code":r.get::<_, Option<String>>("error_code")?, "output":r.get::<_, Option<String>>("output")?,
+                "finished_at":r.get::<_, Option<String>>("finished_at")?,
+                "requests_used":r.get::<_, u64>("requests_used")?, "steps_used":r.get::<_, u64>("steps_used")?,
+                "tools_used":r.get::<_, u64>("tools_used")?, "steps":r.get::<_, u64>("steps")?,
+                "tool_calls":r.get::<_, u64>("tool_calls")?, "runs":r.get::<_, u64>("runs")?,
+                "dispatches":r.get::<_, u64>("dispatches")?, "completions":r.get::<_, u64>("completions")?,
+                "main_inputs":r.get::<_, u64>("main_inputs")?, "leader_messages":r.get::<_, u64>("leader_messages")?,
+                "completion_id":r.get::<_, Option<String>>("completion_id")?,
+            })),
+        ).unwrap()
+    };
+    let before = snapshot(&source);
+    assert_eq!(
+        before,
+        json!({
+            "delivery_status":"delivered", "content":message.content, "bound_run":run.id,"injected_at":null,
+            "run_status":"running", "error_kind":null, "error_code":null,"output":null,"finished_at":null,
+            "requests_used":0,"steps_used":0,"tools_used":0,"steps":0,"tool_calls":0,
+            "runs":1,"dispatches":0,"completions":0,"main_inputs":0,"leader_messages":0,
+            "completion_id":null,
+        })
+    );
+    let (backup, restored, restore_config) = cold_core_copy(root, &config);
+    assert_eq!(snapshot(&backup), before);
+    assert_eq!(snapshot(&restored), before);
+
+    let token = new_token();
+    let mut core = CoreProcess::spawn(&restore_config, Some(&token), &token);
+    let api = Api::new(&core.wait_ready());
+    let pid = core.pid();
+    assert_ne!(wait_for_owned_plugin(pid, None, READY_TIMEOUT), pid);
+    let cookie = login_cookie(&api, &token).await;
+    let listed = rpc_json(
+        &api,
+        &cookie,
+        &rpc_request(
+            json!(1),
+            "team.message.list",
+            json!({
+                "session_id":session.id,"member_id":member.id,
+            }),
+        ),
+    )
+    .await;
+    let delivered = ok_result(&listed)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(message.id))
+        .unwrap();
+    // This public list deliberately does not expose a binding without injection.
+    assert_eq!(delivered, &json!(message));
+    let history = rpc_json(
+        &api,
+        &cookie,
+        &rpc_request(
+            json!(2),
+            "team.completion.list",
+            json!({"session_id":session.id}),
+        ),
+    )
+    .await;
+    let [completion] = ok_result(&history).as_array().unwrap().as_slice() else {
+        panic!("expected just the original run's completion: {history}");
+    };
+    assert_eq!(completion["run_id"], json!(run.id));
+    assert_eq!(completion["member_id"], json!(member.id));
+    assert_eq!(completion["status"], "orphaned");
+    assert_eq!(completion["error_kind"], "orphaned");
+    assert_eq!(completion["error_code"], "startup_recovery");
+    assert!(completion["task_id"].is_null() && completion["notice_input_id"].is_null());
+
+    // Reconcile while still ready; shutdown is not what creates the completion.
+    let after = snapshot(&restored);
+    let mut expected = before.clone();
+    expected["run_status"] = json!("failed");
+    expected["error_kind"] = json!("orphaned");
+    expected["error_code"] = json!("startup_recovery");
+    assert!(
+        after["finished_at"]
+            .as_str()
+            .is_some_and(|at| !at.is_empty())
+    );
+    expected["finished_at"] = after["finished_at"].clone();
+    expected["completions"] = json!(1);
+    let completion_id = completion["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    expected["completion_id"] = json!(completion_id);
+    assert_eq!(after, expected);
+    assert_eq!(snapshot(&source), before);
+    assert_eq!(snapshot(&backup), before);
+    let status = core.terminate_and_wait(EXIT_TIMEOUT);
+    assert!(
+        status.success(),
+        "restored Core: {status}\n{}",
+        core.logs_text()
+    );
+    core.stop();
+    core.assert_token_hidden();
+
+    // Query both real selectors on the stopped copy without invoking recovery
+    // again. They run before model resolution, and the member is no longer busy.
+    let store = Storage::open(&restored, &workspace).unwrap();
+    let controls = store.controls(session.id).unwrap();
+    assert!(!controls.user_stopped && !controls.needs_review && !controls.budget_exhausted);
+    assert!(store.team_mode(session.id).unwrap());
+    let members = store.members(session.id).unwrap();
+    assert_eq!(
+        members
+            .iter()
+            .find(|row| row.id == member.id)
+            .unwrap()
+            .status,
+        "active"
+    );
+    let outcome = store
+        .member_wait_result(session.id, MemberWaitTarget::Message(message.id))
+        .unwrap();
+    assert_eq!(
+        outcome,
+        json!({"message_id":message.id,"member_id":member.id,"run_id":run.id,
+        "status":"orphaned","injected_at":null,"untrusted_text":null,"error_code":"startup_recovery"})
+    );
+    assert!(
+        store
+            .pending_member_delivery(session.id, &BTreeSet::new())
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.pending_member_delivery_sessions().unwrap().is_empty());
 }

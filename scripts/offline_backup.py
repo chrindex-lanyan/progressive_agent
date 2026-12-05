@@ -1201,13 +1201,17 @@ def _verify_root_images(root: Path, files: list[dict], format_version: int) -> i
                             "invalid private journal event")
                 payload = event["payload"]
                 permissions = payload.get("source_permissions")
+                message = payload.get("message", {})
+                if event.get("type") == "team.mode.changed" and message is None:
+                    # A mode change with no tool-visibility notice has no message body.
+                    message = {}
                 if ("root_image" in payload or "root_image_projection" in payload or payload.get("method") == _ROOT_IMAGE_METHOD
                         or isinstance(payload.get("plan"),dict) and payload["plan"].get("name") == _ROOT_IMAGE_METHOD
                         or isinstance(permissions,list) and any(isinstance(row,dict)
                             and row.get("access") == "image_read" for row in permissions)
                         or isinstance(payload.get("call_slots"),list) and any(isinstance(row,dict)
                             and (row.get("name") == _ROOT_IMAGE_METHOD or str(row.get("name","")).startswith("ssh.")) for row in payload["call_slots"])
-                        or "configuration_sha256" in str(payload.get("message",{}).get("content",""))
+                        or "configuration_sha256" in str(message.get("content", ""))
                         or str(payload.get("method","")).startswith("ssh.")
                         or str(payload.get("plan",{}).get("name","")).startswith("ssh.")
                         or isinstance(permissions,list) and any(isinstance(row,dict) and "ssh" in row for row in permissions)):

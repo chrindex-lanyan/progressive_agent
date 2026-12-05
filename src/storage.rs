@@ -353,6 +353,7 @@ pub struct Storage {
     #[cfg(test)]
     journal_cache_measured_events: u64,
     transcript_boundary: Option<journal::CheckedTranscriptBoundary>,
+    event_window: Option<journal::CheckedEventWindow>,
     // Derived visible text only; never persisted or used to admit a read.
     history_index: history_index::HistoryIndex,
 }
@@ -1858,8 +1859,6 @@ fn scan_journal_controlled(
     check: &dyn Fn() -> Result<()>,
     mut observe: impl FnMut(u64, &JournalEvent),
 ) -> Result<Vec<JournalEvent>> {
-    #[cfg(test)]
-    JOURNAL_SCAN_CALLS.with(|count| count.set(count.get() + 1));
     let mut events = Vec::new();
     let mut identities = HashSet::new();
     visit_journal(
@@ -1868,7 +1867,7 @@ fn scan_journal_controlled(
         repair_tail,
         boundary,
         check,
-        |offset, event| {
+        |offset, _, event| {
             ensure!(
                 identities.insert(event.event_id),
                 "duplicate journal event ID"
@@ -1897,8 +1896,10 @@ fn visit_journal(
     repair_tail: bool,
     boundary: JournalBoundary<'_>,
     check: &dyn Fn() -> Result<()>,
-    mut visit: impl FnMut(u64, JournalEvent) -> Result<()>,
+    mut visit: impl FnMut(u64, u64, JournalEvent) -> Result<()>,
 ) -> Result<u64> {
+    #[cfg(test)]
+    JOURNAL_SCAN_CALLS.with(|count| count.set(count.get() + 1));
     check()?;
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -1968,10 +1969,11 @@ fn visit_journal(
                 "acknowledged journal receipt differs from history"
             );
         }
-        visit(offset, event)?;
-        offset = offset
+        let end = offset
             .checked_add(count as u64)
             .context("journal offset overflow")?;
+        visit(offset, end, event)?;
+        offset = end;
         expected_seq = expected_seq
             .checked_add(1)
             .context("journal sequence overflow")?;

@@ -2,6 +2,10 @@
 use super::*;
 use std::collections::VecDeque;
 
+#[path = "journal_pages.rs"]
+mod pages;
+pub(super) use pages::CheckedEventWindow;
+
 const OBSERVATION_BYTES: usize = 512 * 1024;
 
 // An optimization only for local Linux filesystems. ctime cannot be restored
@@ -115,14 +119,26 @@ fn journal_cache_charge(
 
 fn transcript_file_version(path: &Path) -> Result<Option<TranscriptFileVersion>> {
     #[cfg(target_os = "linux")]
+    return transcript_metadata_version(path, &fs::symlink_metadata(path)?);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+fn transcript_metadata_version(
+    path: &Path,
+    m: &fs::Metadata,
+) -> Result<Option<TranscriptFileVersion>> {
+    #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
-        let m = fs::symlink_metadata(path)?;
         ensure!(
             m.is_file() && m.nlink() == 1,
             "invalid transcript journal file"
         );
-        check_mode(&m, path, 0o600)?;
+        check_mode(m, path, 0o600)?;
         Ok(Some(TranscriptFileVersion {
             identity: (
                 m.dev(),
@@ -141,7 +157,7 @@ fn transcript_file_version(path: &Path) -> Result<Option<TranscriptFileVersion>>
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = path;
+        let _ = (path, m);
         Ok(None)
     }
 }
@@ -333,7 +349,11 @@ impl CommittedBoundary {
     }
 }
 
-fn verify_receipt_at(path: &Path, offset: u64, expected: &JournalEvent) -> Result<()> {
+fn observation_changed() -> RpcError {
+    RpcError::new(CONFLICT, "observation journal changed; retry read")
+}
+
+fn open_journal_for_read(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -341,7 +361,11 @@ fn verify_receipt_at(path: &Path, offset: u64, expected: &JournalEvent) -> Resul
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
     }
-    let mut file = options.open(path)?;
+    Ok(options.open(path)?)
+}
+
+fn verify_receipt_at(path: &Path, offset: u64, expected: &JournalEvent) -> Result<()> {
+    let mut file = open_journal_for_read(path)?;
     check_private_file_metadata(path, &file.metadata()?)?;
     file.seek(SeekFrom::Start(offset))?;
     let mut line = Vec::new();
@@ -568,32 +592,8 @@ impl Storage {
             let journal = self.verified_journal(session_id).map_err(storage_error)?;
             return project(self, &journal);
         };
-        let (operation, head) = (|| -> Result<_> {
-            let operation = self
-                .operation_for_session(session_id)?
-                .context("missing creation operation")?;
-            validate_operation(&operation, &session)?;
-            ensure!(
-                operation.state == "completed",
-                "session creation is not committed"
-            );
-            Ok((operation, self.journal_head(session_id)?))
-        })()
-        .map_err(storage_error)?;
-        let confirm = |store: &Self| {
-            if transcript_file_version(&path)
-                .map_err(storage_error)?
-                .as_ref()
-                != Some(&version)
-                || store.journal_head(session_id).map_err(storage_error)? != head
-            {
-                return Err(RpcError::new(
-                    CONFLICT,
-                    "observation journal changed; retry read",
-                ));
-            }
-            Ok(())
-        };
+        let operation = self.observed_creation(&session).map_err(storage_error)?;
+        let head = self.journal_head(session_id).map_err(storage_error)?;
         let matched = self.matching_journal_cache(session_id, &operation, &head, &version);
         if let Some(index) = matched.filter(|&index| {
             let entry = &self.journal_cache[index];
@@ -614,7 +614,7 @@ impl Storage {
                     .expect("recent journal entry")
                     .events,
             );
-            if let Err(error) = confirm(self) {
+            if let Err(error) = self.confirm_observation(&path, session_id, &version, &head) {
                 self.invalidate_journal_cache(session_id);
                 return Err(error);
             }
@@ -630,7 +630,7 @@ impl Storage {
         self.invalidate_journal_cache(session_id);
         let journal = self.verified_journal(session_id).map_err(storage_error)?;
         let result = project(self, &journal)?;
-        confirm(self)?;
+        self.confirm_observation(&path, session_id, &version, &head)?;
         let heap = self.measure_journal_heap(&journal);
         if self.reserve_cached_journal(session_id, version, head, journal.capacity(), heap) {
             let cached = self.journal_cache.last_mut().expect("reserved cache entry");
@@ -641,6 +641,36 @@ impl Storage {
         Ok(result)
     }
 
+    fn observed_creation(&self, session: &SessionInfo) -> Result<Operation> {
+        let operation = self
+            .operation_for_session(session.id)?
+            .context("missing creation operation")?;
+        validate_operation(&operation, session)?;
+        ensure!(
+            operation.state == "completed",
+            "session creation is not committed"
+        );
+        Ok(operation)
+    }
+
+    fn confirm_observation(
+        &self,
+        path: &Path,
+        session: Uuid,
+        file: &TranscriptFileVersion,
+        head: &Option<(u64, String, String)>,
+    ) -> std::result::Result<(), RpcError> {
+        if transcript_file_version(path)
+            .map_err(storage_error)?
+            .as_ref()
+            != Some(file)
+            || &self.journal_head(session).map_err(storage_error)? != head
+        {
+            return Err(observation_changed());
+        }
+        Ok(())
+    }
+
     fn journal_point_version(
         &self,
         session_id: Uuid,
@@ -648,14 +678,7 @@ impl Storage {
     ) -> std::result::Result<Option<JournalPointVersion>, RpcError> {
         let session = self.get_session(session_id)?;
         (|| -> Result<_> {
-            let operation = self
-                .operation_for_session(session_id)?
-                .context("missing creation operation")?;
-            validate_operation(&operation, &session)?;
-            ensure!(
-                operation.state == "completed",
-                "session creation is not committed"
-            );
+            let operation = self.observed_creation(&session)?;
             let Some(file) = transcript_file_version(path)? else {
                 return Ok(None);
             };
@@ -724,25 +747,10 @@ impl Storage {
         session: Uuid,
         limit: usize,
     ) -> std::result::Result<(Vec<JournalEvent>, String), RpcError> {
-        self.with_live_observation(session, |_, journal| {
-            // Keep the newest contiguous records, with one large row allowed.
-            let mut bytes = 0;
-            let mut events = Vec::new();
-            for event in journal.iter().rev().take(limit) {
-                bytes += serde_json::to_vec(event).map_err(storage_error)?.len();
-                if !events.is_empty() && bytes > OBSERVATION_BYTES {
-                    break;
-                }
-                events.push(event.clone());
-            }
-            events.reverse();
-            Ok((events, journal.len().to_string()))
-        })
+        let (events, next, _) = self.read_event_window(session, None, limit, true)?;
+        Ok((events, next))
     }
 
-    /// Forward client pages share one verified snapshot. Only the opt-in window
-    /// adds a byte cap; its cursor advances through delivered rows, never over
-    /// an omitted row. One large first record is still allowed.
     pub(crate) fn event_page(
         &mut self,
         session: Uuid,
@@ -750,28 +758,7 @@ impl Storage {
         limit: usize,
         window: bool,
     ) -> std::result::Result<(Vec<JournalEvent>, String, bool), RpcError> {
-        if !(1..=MAX_EVENTS).contains(&limit) {
-            return Err(RpcError::invalid_params(
-                "events observation limit must be 1..1000",
-            ));
-        }
-        self.with_live_observation(session, |_, journal| {
-            let high_water = journal.len() as u64;
-            let start = after.min(high_water) as usize;
-            let mut bytes = 0;
-            let mut events = Vec::new();
-            for event in journal[start..].iter().take(limit) {
-                if window {
-                    bytes += serde_json::to_vec(event).map_err(storage_error)?.len();
-                    if !events.is_empty() && bytes > OBSERVATION_BYTES {
-                        break;
-                    }
-                }
-                events.push(event.clone());
-            }
-            let next = after + events.len() as u64;
-            Ok((events, next.to_string(), next < high_water))
-        })
+        self.read_event_window(session, Some(after), limit, window)
     }
 
     /// Append is synchronous and serialized by the owning Core. No effect is executed here.
@@ -1172,6 +1159,7 @@ impl Storage {
     /// the in-memory committed boundary.
     pub(super) fn clear_journal_caches(&mut self) {
         self.journal_cache.clear();
+        self.event_window = None;
     }
 
     fn measure_journal_heap(&mut self, events: &[JournalEvent]) -> Option<usize> {

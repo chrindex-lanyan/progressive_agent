@@ -103,9 +103,24 @@ fn journal_cache_live_windows_share_the_verified_file_and_detect_in_place_change
         (next.as_str(), more, events[0].event_id),
         ("2", true, older.event_id)
     );
+    // Retry the previous byte cursor, then resume from its end. The checked
+    // page keeps these positions without repopulating the full append cache.
+    assert_eq!(
+        store.event_page(session, 1, 1, true).unwrap().0[0].event_id,
+        older.event_id
+    );
+    assert_eq!(
+        store.event_page(session, 2, 1, true).unwrap().0[0].event_id,
+        head.event_id
+    );
+    assert!(store.journal_cache.is_empty());
     let (empty, next, more) = store.event_page(session, 3, 1, true).unwrap();
     assert!(empty.is_empty());
     assert_eq!((next.as_str(), more), ("3", false));
+    assert_eq!(
+        store.event_page(session, 2, 1, true).unwrap().0[0].event_id,
+        head.event_id
+    );
     assert_eq!(
         journal_scan_count_for_test() - before,
         1,

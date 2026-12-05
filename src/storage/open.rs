@@ -1327,6 +1327,7 @@ impl Storage {
             #[cfg(test)]
             journal_cache_measured_events: 0,
             transcript_boundary: None,
+            event_window: None,
             history_index: history_index::HistoryIndex::default(),
         };
         storage

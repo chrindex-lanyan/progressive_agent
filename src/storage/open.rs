@@ -1328,6 +1328,7 @@ impl Storage {
             journal_cache_measured_events: 0,
             transcript_boundary: None,
             event_window: None,
+            state_history: None,
             history_index: history_index::HistoryIndex::default(),
         };
         storage

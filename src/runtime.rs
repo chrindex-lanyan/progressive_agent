@@ -1602,6 +1602,9 @@ impl RuntimeService {
                 checksum: None, // projection only; the source was verified
             }
         }
+        if window && let Some(facts) = store.cached_state_history(session)? {
+            return Ok(facts);
+        }
         let mut history = Vec::new();
         let mut last_goal = None;
         let mut last_main = None;
@@ -1611,7 +1614,7 @@ impl RuntimeService {
         let mut last_run = None;
         let mut first_run = None;
         let mut seq = 0_u64;
-        store.visit_state_history(session, window, |event| {
+        let version = store.visit_state_history(session, window, |event| {
             seq += 1; // the verified sequence is contiguous and one-based
             let p = &event.payload;
             let payload = match event.kind.as_str() {
@@ -1765,10 +1768,14 @@ impl RuntimeService {
             .chain(last_instruction_error)
             .collect();
         snapshots.sort_unstable_by_key(|(seq, _)| *seq);
-        Ok((
+        let facts = (
             history.into_iter().map(|(_, event)| event).collect(),
             snapshots.into_iter().map(|(_, event)| event).collect(),
-        ))
+        );
+        if let Some(version) = version {
+            store.remember_state_history(session, version, &facts);
+        }
+        Ok(facts)
     }
     /// Queues one manual compaction for the next prepare_main_request. This is
     /// control-only: no model call, no summary text, no synthetic success.

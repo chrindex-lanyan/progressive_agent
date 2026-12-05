@@ -182,6 +182,13 @@ pub(crate) struct RecoveryVersion {
     chain: String,
 }
 
+pub(super) struct CachedStateHistory {
+    session: Uuid,
+    version: RecoveryVersion,
+    // Store the reduced projection as bytes so the capacity limit includes nested JSON.
+    facts: Box<[u8]>,
+}
+
 pub(super) struct CheckedTranscriptBoundary {
     session: Uuid,
     version: JournalPointVersion,
@@ -729,14 +736,55 @@ impl Storage {
         }))
     }
 
-    /// State windows can reuse a small stable log's verified cache. A large
-    /// log or an explicit full-state read only retains the projected facts.
+    pub(crate) fn cached_state_history(
+        &mut self,
+        session: Uuid,
+    ) -> std::result::Result<Option<StateHistory>, RpcError> {
+        let Some(cached) = self.state_history.as_ref().filter(|c| c.session == session) else {
+            return Ok(None);
+        };
+        if self.recovery_version(session)?.as_ref() != Some(&cached.version) {
+            self.state_history = None;
+            return Ok(None);
+        }
+        let Ok(facts) = serde_json::from_slice(&cached.facts) else {
+            self.state_history = None;
+            return Ok(None);
+        };
+        if self.recovery_version(session)?.as_ref() != Some(&cached.version) {
+            self.state_history = None;
+            return Err(observation_changed());
+        }
+        Ok(Some(facts))
+    }
+
+    pub(crate) fn remember_state_history(
+        &mut self,
+        session: Uuid,
+        version: RecoveryVersion,
+        facts: &StateHistory,
+    ) {
+        let mut bytes = vec![0; self.journal_cache_max_bytes.min(OBSERVATION_BYTES)];
+        let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
+        if serde_json::to_writer(&mut writer, facts).is_ok() {
+            let size = writer.position() as usize;
+            bytes.truncate(size);
+            self.state_history = Some(CachedStateHistory {
+                session,
+                version,
+                facts: bytes.into_boxed_slice(),
+            });
+        }
+    }
+
+    /// Small stable windows reuse the existing decoded journal. A large window
+    /// may retain its reduced facts after the same version survives the scan.
     pub(crate) fn visit_state_history(
         &mut self,
         session: Uuid,
         window: bool,
         mut visit: impl FnMut(&JournalEvent),
-    ) -> std::result::Result<(), RpcError> {
+    ) -> std::result::Result<Option<RecoveryVersion>, RpcError> {
         let mut stable = None;
         if window && self.journal_cache_max_bytes > 0 {
             let path = self.journal_path(session);
@@ -746,15 +794,17 @@ impl Storage {
                 .filter(TranscriptFileVersion::reusable)
             {
                 if meta.len() <= self.journal_cache_max_bytes as u64 {
-                    return self.with_live_observation(session, |_, journal| {
+                    self.with_live_observation(session, |_, journal| {
                         journal.iter().for_each(visit);
                         Ok(())
-                    });
+                    })?;
+                    return Ok(None);
                 }
                 stable = Some((
                     path,
                     file,
                     self.journal_head(session).map_err(storage_error)?,
+                    self.recovery_version(session)?,
                 ));
             }
         }
@@ -762,10 +812,14 @@ impl Storage {
             visit(event);
             Ok(())
         })?;
-        if let Some((path, file, head)) = stable {
+        if let Some((path, file, head, version)) = stable {
             self.confirm_observation(&path, session, &file, &head)?;
+            if version.is_some() && version != self.recovery_version(session)? {
+                return Err(observation_changed());
+            }
+            return Ok(version);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Snapshot one immutable event and the journal version checked for it.
@@ -1388,6 +1442,7 @@ impl Storage {
     pub(super) fn clear_journal_caches(&mut self) {
         self.journal_cache.clear();
         self.event_window = None;
+        self.state_history = None;
     }
 
     fn measure_journal_heap(&mut self, events: &[JournalEvent]) -> Option<usize> {

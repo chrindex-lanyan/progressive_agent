@@ -248,6 +248,7 @@ pub(crate) use history_access::WorkspaceTextWitness;
 mod jobs;
 mod journal;
 pub(crate) use journal::RecoveryVersion;
+pub(crate) type StateHistory = (Vec<JournalEvent>, Vec<JournalEvent>);
 mod kb;
 mod lifecycle;
 mod workspaces;
@@ -356,6 +357,7 @@ pub struct Storage {
     journal_cache_measured_events: u64,
     transcript_boundary: Option<journal::CheckedTranscriptBoundary>,
     event_window: Option<journal::CheckedEventWindow>,
+    state_history: Option<journal::CachedStateHistory>,
     // Derived visible text only; never persisted or used to admit a read.
     history_index: history_index::HistoryIndex,
 }

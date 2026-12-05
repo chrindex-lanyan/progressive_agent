@@ -4780,6 +4780,122 @@ async fn pr3_claim_intake_rehearsal_keeps_original_claim_readable() {
 }
 
 #[tokio::test]
+async fn pr3_current_claim_batch_can_commit_after_core_stops_intake() {
+    let fixture = fixture().await;
+    let session = fixture.session().await;
+    let running_member = fixture.member(session, "invoked", None, "").await;
+    let admitted_claimant = fixture.member(session, "admitted", None, "").await;
+    let new_claimant = fixture.member(session, "new", None, "").await;
+    let pending = fixture
+        .call(
+            "team.task.save",
+            json!({"session_id":session,"subject":"unclaimed manual task"}),
+        )
+        .await
+        .unwrap();
+    let task_id: Uuid = serde_json::from_value(pending["id"].clone()).unwrap();
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["assignment_mode"], "manual");
+    assert_eq!(pending["owner_member_id"], Value::Null);
+
+    let _held_reply = fixture.mock.gate_next();
+    let batch = fixture.core.handle(
+        fixture.owner,
+        "rpc.dispatch",
+        json!({"client_ref":fixture.client,"request":[
+            wire::request(81, "team.member.invoke", json!({
+                "session_id":session,"member_id":running_member,"input":"hold admitted batch"
+            })),
+            wire::request(82, "team.task.claim_next", json!({
+                "session_id":session,"member_id":admitted_claimant
+            })),
+            wire::request(83, "team.task.list", json!({"session_id":session})),
+        ]}),
+    );
+    tokio::pin!(batch);
+    tokio::select! {
+        () = fixture.wait_count(1) => {}
+        early = &mut batch => panic!("batch completed before the stop boundary: {early:?}"),
+    }
+    assert_eq!(
+        fixture.mock.request(0)["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"],
+        "hold admitted batch"
+    );
+    assert_eq!(fixture.task(session, task_id).await, pending);
+
+    // Do not poll the admitted batch again until Core has closed fresh intake.
+    // Shutdown cancels the invocation without releasing the mock reply.
+    fixture.core.begin_shutdown();
+    let rejected = fixture
+        .core
+        .handle(
+            fixture.owner,
+            "rpc.dispatch",
+            json!({"client_ref":fixture.client,"request":wire::request(
+                84, "team.task.claim_next", json!({"session_id":session,"member_id":new_claimant})
+            )}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code, wire::NOT_READY);
+
+    let settled = tokio::time::timeout(Duration::from_secs(2), &mut batch)
+        .await
+        .expect("the admitted batch should settle without the mock reply")
+        .unwrap();
+    let [invocation, claim, readback] = settled["response"].as_array().unwrap().as_slice() else {
+        panic!("expected three replies from the admitted batch: {settled}");
+    };
+    assert_eq!(invocation["id"], 81);
+    assert_eq!(invocation["error"]["code"], wire::NOT_READY);
+    assert!(invocation.get("result").is_none());
+    assert_eq!(claim["id"], 82);
+    assert_eq!(readback["id"], 83);
+    let claimed = &claim["result"];
+    assert_eq!(claimed["id"], json!(task_id));
+    assert_eq!(claimed["team_id"], pending["team_id"]);
+    assert_eq!(claimed["owner_member_id"], json!(admitted_claimant));
+    assert_eq!(claimed["status"], "in_progress");
+    assert_eq!(claimed["assignment_mode"], "manual");
+    assert_eq!(
+        claimed["revision"],
+        pending["revision"].as_u64().unwrap() + 1
+    );
+    assert_eq!(readback["result"], json!([claimed]));
+
+    let db = rusqlite::Connection::open_with_flags(
+        fixture.data.join("storage.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let marker: (String, String) = db
+        .query_row(
+            "SELECT team_id, member_id FROM team_task_claims WHERE task_id=?1",
+            [task_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(marker.0, pending["team_id"].as_str().unwrap());
+    assert_eq!(marker.1, admitted_claimant.to_string());
+    let history: (i64, i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM team_task_dispatches WHERE task_id=?1),
+                    (SELECT count(*) FROM team_member_runs WHERE task_id=?1),
+                    (SELECT count(*) FROM team_completions WHERE task_id=?1)",
+            [task_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(history, (0, 0, 0));
+    assert_eq!(fixture.mock.count(), 1);
+    assert_eq!(fixture.mock.rejected(), 0);
+}
+
+#[tokio::test]
 async fn pr3_queued_member_delivery_survives_restart_and_respects_stop() {
     use progressive_agent::team::MemberWaitTarget;
 

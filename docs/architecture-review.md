@@ -102,6 +102,8 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 
 [现有显式副本入口](implementation/sessions.md#history-explicit-copy)是把文字作为接收会话的新输入发送，不是读取、复制到剪贴板或传入源 ID。[RPC 到模型工具的回归](../tests/unit/core/session_history.rs#L1071)区分只提交引用和另行提交原文：即使两处正文字节与指纹相同，读取仍以各自的会话和事件身份为准。
 
+[授权面板](../plugins/webui/static/index.html#L196-L199)说明同区原文不要求授权，而较宽正文与工具产物分别授权。[混合来源回归](../tests/unit/runtime/history_access.rs#L700)证明较宽视图可以读取默认原文不包含的历史记录，因此不能把原文直读当作退役较宽视图的证据。[浏览器回归](../scripts/browser_smoke_webui_cross_workspace.py)独立验收跨区逐次确认、认证撤权及 Provider 发送前阻断；不改变现有显式视图、产物或会话级授权范围。
+
 兼容旧记录时，[审计只恢复来源依赖](../tests/unit/storage/session_artifacts.rs#L707-L735)，不恢复有效授权；同工作区显式授予的会话级正文权限[另有持久登记](../src/storage/history_access.rs#L28-L69)。[DEF-KB-04](defects.md#def-kb-04) 修复的是失败读取留下依赖的问题，不改变授权范围，也不退回最终检查已消耗的跨工作区读取次数。
 
 <a id="settings-capability-compatibility"></a>

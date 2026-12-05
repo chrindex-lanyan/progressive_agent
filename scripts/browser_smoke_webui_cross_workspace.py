@@ -280,7 +280,26 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
                                                   "same_data_directory": True, "source_model_requests": 2,
                                                   "added_model_attempts": 0, "probes": 0}
         ui.panel("#authorization-panel")
-        ui.js("document.querySelector('#history-grants').open=true;return true;")
+        ui.click("#history-grants > summary")
+        ui.check("history panel distinguishes default originals and explicit ranges",
+                 """(() => {
+                   const summary=document.querySelector('#history-grants .authorization-summary');
+                   return summary.checkVisibility()
+                     &&summary.textContent.includes('其他活动会话的经核验原文无需在此授权')
+                     &&summary.textContent.includes('可见正文和工具文本产物需分别授权');
+                 })()""")
+        ui.click('[aria-controls="history-grant-help"]')
+        ui.check("history help explains fresh cross-workspace reads and revocation",
+                 """(() => {
+                   const help=document.querySelector('#history-grant-help');
+                   return help.checkVisibility()
+                     &&help.textContent.includes('须逐次人工确认')
+                     &&help.textContent.includes('不会擦除先前结果')
+                     &&help.textContent.includes('不会让已选显式正文的旧步骤自动改读默认原文')
+                     &&!window.smokeObservations.rpc.some(c=>c.method==='grant.grant'
+                       ||c.method==='grant.revoke'||c.method==='session.submit');
+                 })()""")
+        ui.click('[aria-controls="history-grant-help"]')
         ui.check("cross-workspace capability enables explicit source input",
                  "!document.querySelector('#history-grant-workspace').disabled")
         ui.type("#history-grant-workspace", foreign)
@@ -328,9 +347,19 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
         ui.click("#history-grant-refresh")
         ui.check("spent history context Grant remains revocable",
                  "document.querySelectorAll('[data-history-grant]').length===1&&!document.querySelector('[data-history-grant]').disabled")
-        ui.js_click("[data-history-grant]")
+        revoke_at, revoked_id = ui.click_with_rpc_cursor("[data-history-grant]", data_key="historyGrant")
         ui.check("foreign history authority revoked",
                  "document.querySelectorAll('#history-grant-list li').length===0&&!document.querySelector('#history-grant-refresh').disabled")
+        revocations = ui.js("return window.smokeObservations.rpc.slice(arguments[0]).filter(c=>c.method==='grant.revoke');",
+                            revoke_at)
+        base.require(bool(revoked_id) and len(revocations) == 1
+                     and revocations[0].get("params") == {"grant_id": revoked_id},
+                     "native revoke did not send the displayed Grant ID exactly once")
+        revocation = revocations[0].get("result", {})
+        base.require(revocation.get("revoked") is True and revocation.get("target") == "session_history"
+                     and revocation.get("grant", {}).get("grant_id") == revoked_id,
+                     "Core did not acknowledge revocation of the displayed history Grant")
+        ui.report["checks"].append("native revoke confirmed by the authenticated Core RPC")
         ui.close_inspector()
         ui.type("#composer-input", "Try to reuse the revoked source context.")
         ui.click("#send-btn")
@@ -350,8 +379,9 @@ def exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture,
                              &&s.payload.run_id===r.id))));
                  })()""")
         with fixture.lock:
-            base.require(fixture.count == 14 and fixture.rejected == 0 and fixture.errors == 0,
-                         "cross-workspace model requests or errors differ")
+            base.require(fixture.count == fixture.attempts == 14
+                         and fixture.rejected == fixture.errors == fixture.probes == fixture.probe_rejected == 0,
+                         "cross-workspace model requests, probes or errors differ")
         ui.menu_click_js("#logout-btn")
         ui.check("logout clears foreign drafts and authorization records",
                  "!document.querySelector('#login-view').hidden&&document.querySelector('#history-grant-workspace').value===''&&document.querySelectorAll('#history-grant-records li').length===0")

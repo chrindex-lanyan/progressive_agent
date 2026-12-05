@@ -925,10 +925,16 @@ def main():
                         default=base.ROOT / 'target/x86_64-unknown-linux-musl/debug/progressive-agent')
     parser.add_argument('--webui', type=Path)
     parser.add_argument('--firefox', type=Path, default=Path('/usr/bin/firefox'))
-    parser.add_argument('--headless-only', action='store_true', help='validate Native Core without WebUI or Firefox binaries')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--worker-fault', action='store_true', help='only exercise isolation and recovery after an owned worker fault')
+    mode.add_argument('--headless-only', action='store_true', help='validate Native Core without WebUI or Firefox binaries')
     parser.add_argument('--fixture-root', type=Path,
                         help='create the isolated fixture under this existing directory inside the real home')
     args = parser.parse_args()
+    if args.worker_fault:
+        from browser_smoke_workbench_worker_fault import FaultModel, WorkerPins, exercise_worker_fault
+        base.require(sys.platform == 'linux' and hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'),
+                     'worker fault mode requires Linux pidfd support')
     core = args.core.resolve(strict=True)
     if args.headless_only:
         executables = (core,)
@@ -961,12 +967,16 @@ def main():
         (projects / 'escape').symlink_to(root / 'elsewhere', target_is_directory=True)
         processes, browser_session, api, model_server = [], None, None, None
         release = threading.Event()
+        worker_pins = WorkerPins() if args.worker_fault else None
         try:
-            model_server = base.FixtureServer(ThreadingHTTPServer(('127.0.0.1', 0), Model))
+            model_server = base.FixtureServer(ThreadingHTTPServer(('127.0.0.1', 0), FaultModel if args.worker_fault else Model))
             model = model_server.server
             model.key = 'fixture-' + secrets.token_hex(12)
             model.started, model.release = threading.Event(), release
             model.rejections, model.requests = [], []
+            if args.worker_fault:
+                model.fault_arrivals = []
+                model.release_b = threading.Event()
             model_server.start()
             token = 'workbench-' + secrets.token_hex(15)
             config = private / 'base.toml'
@@ -993,6 +1003,31 @@ def main():
                                              root, gui_env, owned=processes)
                 endpoint = base.wait_for('owned workbench listener', lambda: instance.ready(instance.endpoint))
                 return instance, endpoint, Api(endpoint, token)
+
+            def launch_browser():
+                with socket.socket() as reserved:
+                    reserved.bind(('127.0.0.1', 0))
+                    port = reserved.getsockname()[1]
+                base.write_profile(profile, downloads, port)
+                browser = base.OwnedProcess([str(firefox), '--headless', '--no-remote', '--profile', str(profile),
+                                             '--marionette'], root, {**const_env, 'MOZ_HEADLESS': '1'}, owned=processes)
+                base.wait_for('owned Firefox listener', lambda: browser.ready(browser.listening_port == port))
+                return browser, port
+
+            def browser_connection(port):
+                return base.MarionetteSession(Marionette(host='127.0.0.1', port=port, socket_timeout=12, startup_timeout=15))
+
+            if args.worker_fault:
+                state = private / 'fault'
+                native, native_socket = launch_core(state)
+                host, endpoint, api = launch_gui(native_socket)
+                browser, port = launch_browser()
+                browser_session = browser_connection(port)
+                driver = browser_session.start(pid=browser.pid, profile=profile)
+                with NativeApi(native_socket, native.pid) as native_api:
+                    exercise_worker_fault(driver, api, native_api, endpoint, token, model, core, native.pid,
+                                          root, state, a, b, config, worker_pins)
+                return
 
             defaults = root / 'd'
             defaults.mkdir()
@@ -1073,14 +1108,8 @@ def main():
                 return
 
             host, endpoint, api = launch_gui(native_socket)
-            with socket.socket() as reserved:
-                reserved.bind(('127.0.0.1', 0))
-                port = reserved.getsockname()[1]
-            base.write_profile(profile, downloads, port)
-            browser = base.OwnedProcess([str(firefox), '--headless', '--no-remote', '--profile', str(profile),
-                                         '--marionette'], root, {**const_env, 'MOZ_HEADLESS': '1'}, owned=processes)
-            base.wait_for('owned Firefox listener', lambda: browser.ready(browser.listening_port == port))
-            browser_session = base.MarionetteSession(Marionette(host='127.0.0.1', port=port, socket_timeout=12, startup_timeout=15))
+            browser, port = launch_browser()
+            browser_session = browser_connection(port)
             driver = browser_session.start(pid=browser.pid, profile=profile)
             default_managed = start_default(False)
             default_http = base.wait_for('ordinary no-config WebUI', lambda: default_managed.ready(default_managed.endpoint))
@@ -1166,14 +1195,22 @@ def main():
             previous_handlers = base.begin_smoke_cleanup()
             try:
                 release.set()
+                if args.worker_fault and model_server is not None:
+                    model_server.server.release_b.set()
                 if api:
                     with contextlib.suppress(Exception):
                         api.post('/api/logout', {})
                 if browser_session is not None:
                     with contextlib.suppress(Exception):
                         browser_session.close()
-                cleanup_errors = base.stop_owned_processes(processes)
-                model_errors = model_server.close(join_timeout=3) if model_server is not None else []
+                try:
+                    cleanup_errors = base.stop_owned_processes(processes)
+                finally:
+                    try:
+                        if worker_pins is not None:
+                            worker_pins.close()
+                    finally:
+                        model_errors = model_server.close(join_timeout=3) if model_server is not None else []
                 if model_errors:
                     diagnostic = 'workbench model fixture cleanup failed: ' + ', '.join(model_errors)
                     if sys.exc_info()[0] is None and not cleanup_errors:

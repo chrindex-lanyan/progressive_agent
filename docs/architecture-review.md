@@ -213,9 +213,15 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 | --- | --- |
 | [受管回环 Linux 验收](implementation/managed-ingress-loopback.md#本轮验收与剩余边界)、[真实单工作区两载体重启夹具](../tests/plugin_restart.rs#L815-L823) | 合成进程的日志分离、握手出错不回落、第一方子进程限时退出；分进程的同版 HTTP 重启及原有 Linux 隔离 Firefox 证据。不是非 Linux、任意第三方后代或受管 Workbench 所有业务与失败组合。 |
 | [受管 stdio 控制/业务分离](../plugins/webui/tests/workbench_host.rs#L754-L830)、[断开本地客户端后真实 worker 仍运行](../tests/native_workspace_service.rs#L1277-L1463) | 前者按假 Core 验证控制只走 stdio、业务走 socket；后者用真实宿主和两个合成工作区验证 native 客户断开后运行继续及重开同 ID；两者不能合算为真实浏览器的 worker 故障验收。 |
-| [真实手动 WebUI 接假 Core](../plugins/webui/tests/workbench_host.rs#L368-L566)、[手动启动与重连说明](development.md#workbench-run) | 校验 HTTP/WS、作用域及事件路由，已有手动重连用法。没有找到同版用真实手动 UI 与双真实 worker 终止 A 后，验证 B 的 HTTP/WS 及运行连续、A 不重投并按原 ID 重开的覆盖。 |
+| [真实手动 WebUI 接假 Core](../plugins/webui/tests/workbench_host.rs#L368-L566)、[手动启动与重连说明](development.md#workbench-run) | 校验 HTTP/WS、作用域及事件路由，已有手动重连用法；不覆盖真实 worker 故障。该缺口由下述同版场景独立验收。 |
 
-**当前不选任何拆桥或入口退役。** 有实际问题才选最小改动：若涉及受管载体，用同版合成子进程分别验证单工作区与 Workbench 的启动和业务路径、日志分离、初始化拒绝/不降级、关闭回收、断线不重发，并核对显式命令和 TOML 选择不被静默忽略。若涉及工作区 socket/worker，补上上述双工作区故障场景和浏览器缺认证、异源、错/缺选区及登出后旧连接失效。待改变的是对外或部署行为时，先明确影响范围，再用该目标的同版构件验收；不以历史混版矩阵或假想外部客户端作为改动理由。
+<a id="manual-workbench-worker-fault"></a>
+
+**手动 Workbench 的双工作区故障隔离。** Linux [聚焦 Firefox 旅程](../scripts/browser_smoke_workbench_worker_fault.py)用 `--worker-fault` 启动临时 `--headless` Core、单独的 `webui --workbench-connect` 和两个真实 worker。两个会话各有一条请求到达回环模型，但尚未完成。按父进程、可执行文件、临时目录和工作区 ID 核对 A 的身份后，仅通过固定的 pidfd 终止 A。A 的查询报告 worker 不可用，且普通查询不会重新启动它。B 保持原 worker 和原运行 ID；故障前由 Firefox 页面另开的、无自动重连的认证 WebSocket 收到 B 的完成帧，并与 HTTP 返回的同一条持久事件逐项相等，界面显示 B 的答复。
+
+显式重开 A 才创建新 worker；原工作区、会话、输入和模型请求快照仍在，原运行留下 `run.interrupted`（`process_restart`），没有重新提交或发起新请求。回环模型在整条旅程只收到 A、B 各一次 POST。该场景另查无登录的 HTTP 请求被拒、缺失/未知选区和用 B 查询 A 会话被拒；[脚本负例](../scripts/test_browser_smoke_workbench_worker_fault.py)防止把身份歧义、PID 复用或 WebSocket 重连算作通过。不据此推断异源、旧登录退出后的连接、其他载体或平台等价；未改产品机制。
+
+**当前不选任何拆桥或入口退役。** 有实际问题才选最小改动：若涉及受管载体，用同版合成子进程分别验证单工作区与 Workbench 的启动和业务路径、日志分离、初始化拒绝/不降级、关闭回收、断线不重发，并核对显式命令和 TOML 选择不被静默忽略。若涉及工作区 socket/worker，保留上述双工作区故障场景，按改动复验浏览器缺认证、异源、错/缺选区及登出后旧连接失效。待改变的是对外或部署行为时，先明确影响范围，再用该目标的同版构件验收；不以历史混版矩阵或假想外部客户端作为改动理由。
 
 <a id="settings-overlay-file-io"></a>
 

@@ -2072,14 +2072,13 @@ impl RuntimeService {
         if !(1..=128).contains(&limit) {
             return Err(RpcError::invalid_params("transcript limit must be 1..128"));
         }
-        self.db(move |store| store.with_live_observation(session, |store, journal| {
-            let size = journal.len() as u64;
-            if let TranscriptCursor::After(after) = cursor && after >= size {
-                // A previously scanned row can become visible only through
-                // newly committed evidence, never on an empty suffix.
-                return Ok(json!({"session_id":session,"messages":[],"next_seq":after.to_string(),"has_more":false,
-                    "late_messages":[],"late_messages_truncated":false}));
+        self.db(move |store| match cursor {
+            TranscriptCursor::After(after) if store.verified_transcript_end(session, after)? => {
+                Ok(json!({"session_id":session,"messages":[],"next_seq":after.to_string(),"has_more":false,
+                    "late_messages":[],"late_messages_truncated":false}))
             }
+            _ => store.with_live_observation(session, |store, journal| {
+            let size = journal.len() as u64;
             let mut window = std::collections::VecDeque::new();
             for event in journal {
                 let seq: u64 = event.seq.parse().expect("verified sequence");
@@ -2228,7 +2227,8 @@ impl RuntimeService {
             }
             Ok(json!({"session_id":session,"messages":messages,"next_seq":after.max(scanned).to_string(),"has_more":scanned<size,
                 "late_messages":late_messages,"late_messages_truncated":late_truncated}))
-        })).await
+            }),
+        }).await
     }
 }
 

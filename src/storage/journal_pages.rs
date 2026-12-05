@@ -97,6 +97,28 @@ impl Window {
 }
 
 impl Storage {
+    /// Only the verified boundary can suggest an empty suffix. Confirm it
+    /// against the live journal, preserving the full-cache path for small sessions.
+    pub(crate) fn verified_transcript_end(
+        &mut self,
+        session: Uuid,
+        after: u64,
+    ) -> std::result::Result<bool, RpcError> {
+        if self
+            .boundaries
+            .get(&session)
+            .is_none_or(|boundary| after < boundary.count)
+        {
+            return Ok(false);
+        }
+        if self.cached_journal_index(session).is_some() {
+            return self
+                .with_live_observation(session, |_, journal| Ok(after >= journal.len() as u64));
+        }
+        let (rows, _, _) = self.read_event_window(session, Some(after), 1, true)?;
+        Ok(rows.is_empty())
+    }
+
     pub(super) fn read_event_window(
         &mut self,
         session_id: Uuid,

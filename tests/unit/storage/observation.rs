@@ -73,6 +73,14 @@ fn observation_tail_checks_every_record_and_retains_a_contiguous_byte_window() {
     )
     .unwrap();
     assert!(store.event_tail(session, 1).is_err());
+    store.clear_journal_caches();
+    assert_eq!(
+        store
+            .verified_transcript_end(session, u64::MAX)
+            .unwrap_err()
+            .code,
+        crate::wire::STORAGE_ERROR
+    );
     // A failed projection must still check the remaining journal before returning its error.
     assert_eq!(projection_error(&store).code, crate::wire::STORAGE_ERROR);
     assert!(store.with_live_observation(session, |_, _| Ok(())).is_err());

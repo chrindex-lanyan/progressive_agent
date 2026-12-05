@@ -50,6 +50,10 @@ Team 与存储主线按 `S-3 → S-2 → S-1` 推进；不把接入审查绑在�
 - [绑定后、未注入即停机的夹具](<../tests/unit/storage/team_tools.rs#L2862-L2910>)按原消息和运行 ID 读出 `orphaned`、无注入回执，且启动扫描不再选择该消息；未重新绑定或补发。[工具恢复夹具](<../tests/unit/storage/team_tools.rs#L2846-L2860>)区分只读 KB 的 `interrupted/none` 与已开始且无回执的文件工具 `unknown`，不重跑工具。[实时投递](<../tests/team_tools.rs#L4230-L4324>)只进入后续请求，不改写已发出的请求。
 - [自动完成通知](<../tests/team_invoke.rs#L3032-L3095>)和[手工完成通知](<../tests/team_invoke.rs#L3185-L3239>)在唤醒失败后仍落盘、未消费；确认输入后重送的是唤醒提示，不是原成员运行。[旧消息和通知不解除新的停控](<../tests/team_invoke.rs#L2800-L2867>)；[新鲜定向消息也不能解除预算限制或待复核](<../tests/team_invoke.rs#L2869-L2924>)。`injected_at` 和 `consumed_by` 证明纳入持久请求，不等于远端收到或执行。
 
+**观察窗口不能替代保全对账。** `team.member.observe` 的[游标只翻成员消息](<../src/storage/team_observation.rs#L14-L23>)；[运行和工具各只显示最近十项](<../src/storage/team_observation.rs#L244-L305>)，工具效果和完整结果不在该观察回执里。旧 ID 不出现在页面，不代表该运行不存在或可以补跑。[会话记录 ZIP](implementation/kb-reuse.md#保存内容与排除边界)也不包含全部团队业务状态；保全要用[完整停机备份](implementation/kb-reuse.md#offline-backup)，在新目录用原归属和 ID 对账。
+
+[同版冷备回归](<../tests/unit/core/team_observation.rs#L471-L473>)只在当前 Core 的临时库造合成历史。确认一条旧成员运行与工具不在观察窗口后，释放源库持有者，以现有工具备份、恢复到全新目录；不启动恢复库，直接只读按原工作区、会话和 ID 对账旧运行、完成记录及工具证据。运行仍是 `failed`，完成记录仍是 `orphaned`，工具效果仍是 `unknown` 且无结果。备份成功既不授予执行权，也不证明切换后没有新写入。
+
 **仍不放行。** 上述是当前 Core 的隔离夹具，不是新旧路径混跑或真实回切。现阶段未验证一个能同时停止旧写入／执行、保留按原 ID 完整读查的切换边界。入单／改派、认领和自动派发、手工成员调用、双向投递与完成唤醒必须逐项确认哪些退役、哪些继续可用，以及已受理记录如何处置。决定和复验之前，不停用、不删入口或旧表，不将旧工作交给新子代理，也不启动仍有未知项的旧路径。
 
 ### 2.2 `S-2`：KB 回归轻量双层笔记 + FTS5 + 人工审批写入（21 表 + 50 Trigger → 9 表、0 Trigger）

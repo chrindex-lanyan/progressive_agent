@@ -33,7 +33,7 @@ from browser_smoke_team_manual_task import exercise_manual_task
 from browser_smoke_team_message_wake import exercise_message_wake
 from browser_smoke_team_overview import exercise_initial_team_reads, exercise_team_overview
 from browser_smoke_team_queue import (
-    create_basic_team_task, exercise_blocked_team_task, exercise_team_queue_claim,
+    create_basic_team_task, exercise_blocked_team_task, exercise_team_queue_assignment, exercise_team_queue_claim,
     exercise_team_queue_forbidden_transitions, exercise_team_queue_redispatch, exercise_narrow_team_queue,
 )
 from browser_smoke_usage import capture_history_body, exercise_history_usage, exercise_session_replay
@@ -241,10 +241,14 @@ def exercise_default_journey(ui, endpoint, token, workspace, downloads, core, te
         if 'team.completion.list' in caps_now:
             team_model_before = fixture.count
             edited_task = exercise_blocked_team_task(api, scope, report, check_idle_team_queue_task)
-        if 'team.task.claim_next' in caps_now:
-            claimed_task, expected_claim = exercise_team_queue_claim(
-                api, scope, report, check_idle_team_queue_task,
-                member_id, queued_task, expected_queue_task, edited_task)
+        from_queue_claim = 'team.task.claim_next' in caps_now
+        owned = None
+        if from_queue_claim:
+            owned = exercise_team_queue_claim(api, scope, report, check_idle_team_queue_task,
+                                              member_id, queued_task, expected_queue_task, edited_task)
+        elif edited_task is not None:
+            owned = exercise_team_queue_assignment(api, scope, report, check_idle_team_queue_task,
+                                                   member_id, queued_task, expected_queue_task, edited_task)
         # M5 redispatch is a capability for team.task.save, not a separate RPC.
         redispatch_capable = 'team.task.redispatch' in caps_now
 
@@ -279,23 +283,21 @@ def exercise_default_journey(ui, endpoint, token, workspace, downloads, core, te
             ui.click('#settings-team-task-cancel')
             report['task_redispatch'] = 'old Core blocked locally; no team.task.save and no provider call'
 
-        exercise_team_queue_forbidden_transitions(
-            api, scope, report, check_idle_team_queue_task, member_id,
-            (claimed_task, expected_claim) if 'team.task.claim_next' in caps_now else None,
-        )
+        exercise_team_queue_forbidden_transitions(api, scope, report, check_idle_team_queue_task, member_id, owned)
 
         exercise_narrow_team_queue(ui, output, report, api, scope,
                                    check_idle_team_queue_task)
         exercise_personal_plan(ui, output, caps_now)
         exercise_team_blackboard(ui, report, api, scope, caps_now, fixture, expected_requests)
         if 'team.completion.list' in caps_now:
-            base.require({'team.task.claim_next', 'team.member.stop'} <= set(caps_now),
-                         'the idle-stop fixture requires manual claim and member stop')
-            released, durable_tasks, after_stop = exercise_idle_team_stop(
-                ui, report, api, scope, fixture, team_model_before, member_id, claimed_task, edited_task)
+            base.require('team.member.stop' in caps_now, 'the idle-stop fixture requires member stop')
+            owned_task, _ = owned
+            task_after_stop, durable_tasks, after_stop = exercise_idle_team_stop(
+                ui, report, api, scope, fixture, team_model_before, member_id, owned_task, edited_task,
+                from_queue_claim=from_queue_claim)
             exercise_narrow_team_activity(
                 ui, output, api, scope, fixture, team_model_before,
-                released, edited_task, durable_tasks, after_stop)
+                task_after_stop, edited_task, durable_tasks, after_stop)
 
         def capture_narrow_team_cards(observed_team, checks):
             narrow_mark = ui.js('return window.smokeObservations.rpc.length;')

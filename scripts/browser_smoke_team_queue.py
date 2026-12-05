@@ -74,6 +74,22 @@ def exercise_team_queue_claim(api, scope, report, check_idle_team_queue_task,
     return claimed_task, expected_claim
 
 
+def exercise_team_queue_assignment(api, scope, report, check_idle_team_queue_task,
+                                   member_id, queued_task, expected_queue_task, edited_task):
+    report['stage'] = 'assign the existing manual Team task by ID in the isolated Core fixture'
+    assigned_task = api.rpc('team.task.save', {
+        **scope, 'expected_revision': queued_task['revision'],
+        'task': {'id': queued_task['id'], 'subject': queued_task['subject'],
+                 'status': 'in_progress', 'owner_member_id': member_id},
+    })
+    expected_assignment = dict(expected_queue_task, id=queued_task['id'], team_id=queued_task['team_id'],
+                               revision=queued_task['revision'] + 1, status='in_progress', owner_member_id=member_id)
+    snapshot = check_idle_team_queue_task('manual Team task is assigned by ID without starting a member',
+                                          assigned_task, expected_assignment, '进行中')
+    base.require(edited_task in snapshot['tasks'], 'explicit assignment changed the blocked auto task')
+    return assigned_task, expected_assignment
+
+
 def exercise_team_queue_redispatch(api, scope, report, check_idle_team_queue_task):
     report['stage'] = 'seed a fresh blocked manual Team task for admission'
     redispatch_task_spec = {
@@ -100,12 +116,12 @@ def exercise_team_queue_redispatch(api, scope, report, check_idle_team_queue_tas
 
 
 def exercise_team_queue_forbidden_transitions(api, scope, report, check_idle_team_queue_task,
-                                              member_id, existing_claim) -> None:
+                                              member_id, existing_owned) -> None:
     for forbidden_status, status_label in (('completed', '已完成'), ('cancelled', '取消'), ('in_progress', '进行中')):
         report['stage'] = f'prepare isolated {forbidden_status} Team task'
-        if forbidden_status == 'in_progress' and existing_claim is not None:
-            # Reuse the owned claim: a member cannot hold two in-progress tasks.
-            source_task, expected_source = existing_claim
+        if forbidden_status == 'in_progress' and existing_owned is not None:
+            # Reuse the owned task: a member cannot hold two in-progress tasks.
+            source_task, expected_source = existing_owned
         else:
             source_spec = {
                 'subject': 'Smoke forbidden ' + forbidden_status,

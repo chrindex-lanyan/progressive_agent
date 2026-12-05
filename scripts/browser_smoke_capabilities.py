@@ -20,7 +20,7 @@ FULL_WIRING_REQUIRED_CAPABILITIES = (
     'session.model.select', 'session.prompt.set', 'team.get', 'team.member.create',
     'team.member.list', 'team.member.stop', 'team.member.invoke',
     'team.message.send', 'team.message.list', 'team.task.save', 'team.task.list',
-    'team.task.claim_next', 'team.board.list', 'team.board.acquire',
+    'team.board.list', 'team.board.acquire',
     'team.board.put', 'team.board.release', 'team.board.history', 'session.plan.get',
     'tasknode.list', 'tasknode.reminder.configure', 'team.task.redispatch',
     'provider.settings.credentials', 'team.member.tools', 'team.member.kb_proposal',

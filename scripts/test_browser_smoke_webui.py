@@ -412,6 +412,15 @@ class BrowserFullWiringTests(unittest.TestCase):
         with self.assertRaisesRegex(webui.base.Failure, 'duplicate'):
             self.check(self.info, env={})
 
+    def test_full_wiring_allows_no_claim_next_but_requires_task_save(self) -> None:
+        caps = [cap for cap in self.info['capabilities'] if cap != 'team.task.claim_next']
+        info = {**self.info, 'capabilities': caps}
+        self.check(info, env={})
+        self.check({**info, 'capabilities': [*caps, 'team.task.claim_next']}, env={})
+        caps.remove('team.task.save')
+        with self.assertRaisesRegex(webui.base.Failure, 'missing.*team.task.save'):
+            self.check(info, env={})
+
     def test_optional_ssh_caps_must_match_explicit_expectations(self) -> None:
         for cap, flag in (('ssh.exec', 'PA_SMOKE_EXPECT_SSH_EXEC'), ('ssh.write', 'PA_SMOKE_EXPECT_SSH_WRITE')):
             with self.subTest(cap=cap):

@@ -13,8 +13,11 @@ def exercise_team_overview(ui, caps_now, team_help):
         ui.click(team_help + ' > summary')
     team_tools_capability = 'team.member.tools' in caps_now
     ui.check('team panel exposes explicit capabilities and queue semantics', """(() => {
-          const get=window.smokeObservations.rpc.findLast(x=>x.method==='team.get'&&x.result);
+          const rpc=window.smokeObservations.rpc;
+          const get=rpc.findLast(x=>x.method==='team.get'&&x.result);
+          const info=rpc.findLast(x=>x.method==='system.info'&&x.result)?.result;
           const caps=get?.result?.capabilities||{};
+          const claimAdvertised=""" + json.dumps('team.task.claim_next' in caps_now) + """;
           const completionAdvertised=""" + json.dumps('team.completion.wake' in caps_now) + """;
           const panel=document.querySelector('#session-team-panel');
           const note=panel?.querySelector('#settings-team-capabilities');
@@ -23,7 +26,8 @@ def exercise_team_overview(ui, caps_now, team_help):
           return !!get && panel?.open===true && !panel.hidden
             && note?.closest('details')?.open===true && note.getClientRects().length>0
             && caps.single_turn===true && caps.tools===""" + json.dumps(team_tools_capability) + """
-            && caps.auto_dispatch===""" + json.dumps('team.completion.list' in caps_now) + """ && caps.queue_stealing===true
+            && caps.auto_dispatch===""" + json.dumps('team.completion.list' in caps_now) + """
+            && caps.queue_stealing===claimAdvertised && info?.team?.queue_stealing===claimAdvertised
             && caps.await===false && caps.auto_wake===false
             && caps.completion_wake===completionAdvertised
             && caps.task_invoke===""" + json.dumps('team.member.task_invoke' in caps_now) + """

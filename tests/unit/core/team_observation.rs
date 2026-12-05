@@ -619,6 +619,12 @@ async fn team_observation_cold_backup_restores_history_outside_recent_window() {
         )
     );
 
+    let (_dir, db) = restore_cold_fixture(f);
+    assert_eq!(old_row(&db), before);
+}
+
+#[cfg(target_os = "linux")]
+fn restore_cold_fixture(f: Fixture) -> (tempfile::TempDir, Connection) {
     // Keep only the temporary root; close both writable connections and the
     // Storage-owned process lock before the offline script acquires its lock.
     let Fixture {
@@ -665,5 +671,113 @@ async fn team_observation_cold_backup_restores_history_outside_recent_window() {
         .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
         .unwrap();
     assert_eq!(version, crate::storage::DATABASE_SCHEMA_VERSION);
-    assert_eq!(old_row(&db), before);
+    (dir, db)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn team_observation_cold_backup_distinguishes_claim_from_explicit_assignment() {
+    let f = Fixture::new().await;
+    let (session, team, _, claimant, assignee) = f.seed_team();
+    let pending = &f
+        .call(
+            "team.task.save",
+            json!({"session_id":session,"subject":"queued manual task"}),
+            true,
+        )
+        .await["result"];
+    let claim = &f
+        .call(
+            "team.task.claim_next",
+            json!({"session_id":session,"member_id":claimant}),
+            true,
+        )
+        .await["result"];
+    assert_eq!(claim["id"], pending["id"]);
+    let unassigned = &f
+        .call(
+            "team.task.save",
+            json!({"session_id":session,"subject":"explicitly assigned task"}),
+            true,
+        )
+        .await["result"];
+    let assigned = &f
+        .call(
+            "team.task.save",
+            json!({
+                "session_id":session,"id":unassigned["id"],"expected_revision":unassigned["revision"],
+                "subject":unassigned["subject"],"status":"in_progress","owner_member_id":assignee,
+            }),
+            true,
+        )
+        .await["result"];
+    assert_eq!(assigned["id"], unassigned["id"]);
+    assert_ne!(claim["id"], assigned["id"]);
+
+    let workspace: String =
+        f.db.query_row(
+            "SELECT workspace_id FROM sessions WHERE id=?1",
+            [session.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let snapshot = |db: &Connection, task_id: &str| {
+        db.query_row(
+            "SELECT q.status,q.assignment_mode,q.owner_member_id,q.revision,
+                    c.team_id,c.member_id,c.claimed_at,
+                    EXISTS(SELECT 1 FROM team_member_runs r WHERE r.task_id=q.id),
+                    EXISTS(SELECT 1 FROM team_task_dispatches d WHERE d.task_id=q.id),
+                    EXISTS(SELECT 1 FROM team_completions k WHERE k.task_id=q.id)
+             FROM sessions s JOIN teams t ON t.root_session_id=s.id
+             JOIN team_tasks q ON q.team_id=t.id
+             LEFT JOIN team_task_claims c ON c.task_id=q.id
+             WHERE s.workspace_id=?1 AND s.id=?2 AND t.id=?3 AND q.id=?4",
+            params![workspace, session.to_string(), team.to_string(), task_id],
+            |row| {
+                Ok((
+                    (
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, u64>(3)?,
+                    ),
+                    (
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                    ),
+                    (
+                        row.get::<_, bool>(7)?,
+                        row.get::<_, bool>(8)?,
+                        row.get::<_, bool>(9)?,
+                    ),
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let tasks = [(claim, claimant), (assigned, assignee)];
+    let before = tasks.map(|(task, owner)| {
+        let evidence = snapshot(&f.db, task["id"].as_str().unwrap());
+        let ((status, mode, member, revision), _, execution) = &evidence;
+        assert_eq!(task["status"], "in_progress");
+        assert_eq!(task["assignment_mode"], "manual");
+        assert_eq!(task["owner_member_id"], json!(owner));
+        assert_eq!(task["status"], status.as_str());
+        assert_eq!(task["assignment_mode"], mode.as_str());
+        assert_eq!(member, &owner.to_string());
+        assert_eq!(task["revision"], *revision);
+        assert_eq!(*execution, (false, false, false));
+        evidence
+    });
+    let (_, (claim_team, claim_member, claimed_at), _) = &before[0];
+    assert_eq!(claim_team.as_deref(), Some(team.to_string().as_str()));
+    assert_eq!(claim_member.as_deref(), Some(claimant.to_string().as_str()));
+    assert!(claimed_at.as_ref().is_some_and(|at| !at.is_empty()));
+    assert_eq!(before[1].1, (None, None, None));
+
+    let (_dir, db) = restore_cold_fixture(f);
+    for ((task, _), expected) in tasks.into_iter().zip(before) {
+        assert_eq!(snapshot(&db, task["id"].as_str().unwrap()), expected);
+    }
 }

@@ -183,6 +183,7 @@ impl TeamCoordinator {
                     .clone()
                     .or(store.session_metadata(session)?.selection)
                     .or(default);
+                drop(store);
                 let model = selection.and_then(|selection| catalog.resolve(&selection).ok());
                 Ok(Some((member, trigger, model)))
             })
@@ -706,23 +707,32 @@ async fn worker(
             let decision = {
                 let storage = coordinator.storage.clone();
                 tokio::task::spawn_blocking(move || {
-                    let store = storage.lock().map_err(|_| {
-                        RpcError::new(wire::STORAGE_ERROR, "team storage is unavailable")
-                    })?;
-                    // The catalog is the only authority on whether a frozen
-                    // member selection still resolves. Passing it into storage
-                    // keeps the per-worker skip loop in one place: a rejected
-                    // worker costs no dispatch, run or attempt row.
-                    store.auto_dispatch_candidate_excluding_checked_for_task(
-                        session,
-                        default_selection.as_ref(),
-                        &excluded,
+                    let choices = {
+                        let store = storage.lock().map_err(|_| team_storage_unavailable())?;
+                        store.auto_dispatch_choices(
+                            session,
+                            default_selection.as_ref(),
+                            &excluded,
+                        )?
+                    };
+                    let Some(choices) = choices else {
+                        return Ok(AutoDispatchDecision::default());
+                    };
+                    // Credentials and client construction must not hold storage.
+                    // Read history only for the first worker that passes this scan.
+                    choices.select(
                         &|selection, tools| {
                             catalog_runtime.validate_selection(selection)?;
                             if tools {
                                 catalog_runtime.member_tool_model(selection)?;
                             }
                             Ok(())
+                        },
+                        |member_id| {
+                            storage
+                                .lock()
+                                .map_err(|_| team_storage_unavailable())?
+                                .member_history(session, member_id)
                         },
                     )
                 })
@@ -1327,5 +1337,120 @@ mod tests {
             .unwrap();
         assert_eq!(task.status, "blocked");
         assert_eq!(task.owner_member_id, None);
+    }
+
+    #[tokio::test]
+    async fn coordinator_prepares_models_without_holding_storage() {
+        use crate::providers::catalog::{ModelDefinition, ProviderCatalog, ProviderDefinition};
+        use crate::providers::chat::Profile;
+        use crate::providers::registry::ProviderRegistry;
+        use crate::storage::ModelSelection;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let mut store = Storage::open(&temp.path().join("data"), &workspace).unwrap();
+        let session = store
+            .create_session(Uuid::new_v4(), "preflight")
+            .unwrap()
+            .id;
+        store.ensure_team(session).unwrap();
+        let mut catalog = ProviderCatalog::default();
+        let members = ["first", "second"].map(|id| {
+            catalog.providers.insert(
+                id.into(),
+                ProviderDefinition {
+                    name: id.into(),
+                    profile: Profile::OpenAi,
+                    base_url: "http://127.0.0.1:1".into(),
+                    api_key_env: format!("PA_TEST_KEY_{}", id.to_uppercase()),
+                    models: [("model".into(), ModelDefinition::default())].into(),
+                    ..ProviderDefinition::default()
+                },
+            );
+            let selection = ModelSelection {
+                provider_id: id.into(),
+                model_id: "model".into(),
+            };
+            store
+                .create_member(session, id, Some(&selection), "")
+                .unwrap()
+                .id
+        });
+        let queued = store
+            .send_message(session, None, Some(members[1]), "queued delivery")
+            .unwrap();
+        let task = store
+            .save_task(
+                session,
+                &serde_json::from_value(json!({
+                    "subject":"queued tools task", "assignment_mode":"auto", "tools":true,
+                }))
+                .unwrap(),
+                None,
+            )
+            .unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let (observed, mut lookups) = mpsc::unbounded_channel();
+        let lookup_store = store.clone();
+        let registry = ProviderRegistry::with_test_lookup(
+            catalog,
+            Arc::new(move |name| {
+                let unlocked = lookup_store.try_lock().is_ok();
+                let _ = observed.send((name.to_owned(), unlocked));
+                // No available credentials, so neither producer sends a request.
+                None
+            }),
+        )
+        .unwrap();
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let runtime = RuntimeService::new_configured(
+            store.clone(),
+            Arc::new(crate::tools::ToolHost::new(&workspace, Default::default()).unwrap()),
+            Arc::new(registry),
+            Default::default(),
+            Default::default(),
+            events.clone(),
+        );
+        runtime.recover().await.unwrap();
+        // Exercise only the coordinator: no activation sweep or scheduler may
+        // race the lock probe.
+        runtime.ready.store(true, Ordering::SeqCst);
+        let coordinator = TeamCoordinator::start(
+            store.clone(),
+            Some(runtime),
+            ActiveRunRegistry::new(),
+            events,
+            "preflight".into(),
+        )
+        .await
+        .unwrap();
+        coordinator.set_readiness(true, true);
+        coordinator.notify(session);
+        let mut calls = Vec::new();
+        for _ in 0..3 {
+            calls.push(
+                tokio::time::timeout(Duration::from_secs(3), lookups.recv())
+                    .await
+                    .expect("a coordinator credential lookup")
+                    .unwrap(),
+            );
+        }
+        assert!(coordinator.shutdown(Duration::from_secs(1)).await);
+        assert_eq!(
+            calls,
+            vec![
+                ("PA_TEST_KEY_SECOND".into(), true), // addressed delivery first
+                ("PA_TEST_KEY_FIRST".into(), true),  // automatic tools task
+                ("PA_TEST_KEY_SECOND".into(), true), // next idle worker on failure
+            ]
+        );
+        let store = store.lock().unwrap();
+        assert_eq!(store.message_receipt(queued.id).unwrap(), (None, None));
+        assert_eq!(store.tasks(session).unwrap(), vec![task]);
+        assert!(store.completion_list(session, 10).unwrap().is_empty());
+        for member in members {
+            assert!(store.member_runs(session, member).unwrap().is_empty());
+        }
     }
 }

@@ -8,10 +8,10 @@
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 1 组（1 项） | 1 |
 | 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
-| 3. Runtime、Provider 与团队 | 0 | 0 | 4 | 1 组（3 项） | 5 |
+| 3. Runtime、Provider 与团队 | 0 | 0 | 3 | 1 组（3 项） | 4 |
 | 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（1 项） | 1 |
 | 5. KB、历史授权与 WebUI | 0 | 0 | 1 | 1 组（1 项） | 2 |
-| **合计** | **0** | **0** | **5** | **5 组（9 项）** | **10** |
+| **合计** | **0** | **0** | **4** | **5 组（9 项）** | **9** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -35,10 +35,6 @@
 
 ### 2.3 Runtime、Provider 协议、上下文压缩与团队（`DEF-RT`）
 
-#### `[P2] DEF-RT-11` 团队协调器在全局 `Storage` 锁内读密钥文件并建 HTTP/TLS 客户端 `［S-3 退役］`
-- **位置**：[src/runtime/team_coordinator.rs:176-188,708-728](../src/runtime/team_coordinator.rs#L708-L728)、[src/runtime/team_tools.rs:60](../src/runtime/team_tools.rs#L60)
-- **修复方案（`S`–`M`）**：锁内仅做纯 `catalog.resolve()` 元数据校验，释放锁后再构建 `ActiveModel`（若推进 `S-3` 则随协调器一起移除）。
-
 #### `[P2] DEF-RT-14` `TA-007` 成员运行中收件发送前即标 `injected_at`，失败或未发会丢消息 `［S-3 退役］`
 - **位置**：[src/runtime/team_tools.rs:304-349,1421-1479](../src/runtime/team_tools.rs#L1421-L1479)、[src/storage/team_delivery.rs:289-362](../src/storage/team_delivery.rs#L289-L362)
 - **修复方案（`M`）**：在 `not_sent` 路径释放未送达的 `injected_at` 并按 `rendered.len()` 计字节（或随 `S-3` 移除）。
@@ -48,7 +44,7 @@
 - **修复方案（`M`）**：补游标分页与字节上限（或随 `S-3` 移除黑板）。
 
 #### `[P2] DEF-RT-16` `TA-002` `tools=false` 派发存在目录竞态，跳过原因对 UI 不可见 `［S-3 退役］`
-- **位置**：[src/runtime/team_coordinator.rs:195-198,742-761,791-817](../src/runtime/team_coordinator.rs#L742-L761)
+- **位置**：[候选跳过与提交前复核](../src/runtime/team_coordinator.rs#L752-L815)
 - **修复方案（`M`）**：锁外预解析 `ActiveModel` 并在 `TeamActivity` 暴露最近跳过原因（或随 `S-3` 移除）。
 
 #### `[P3] DEF-RT-18` 延后项（3 项）
@@ -102,6 +98,10 @@
 
 - **`DEF-RT-08`（P2，`PC-003`）**：四种原生协议的[流内错误](../src/providers/chat.rs#L506-L538)和 [HTTP 429](../src/providers/chat.rs#L548-L592)共用额度标记白名单。429 仅以完整且不超过 4 KiB 的 JSON 判定明确额度耗尽；超限、未知或未读完仍按状态重试，既有诊断字段不变，不记录或回显正文。
   - [流内回归](../tests/unit/runtime/mod.rs#L2308-L2387)与 [HTTP 429 回归](../tests/unit/runtime/mod.rs#L2389-L2430)核对请求次数、冻结请求和审计脱敏；[四协议与边界用例](../tests/unit/providers/chat.rs#L1014-L1153)另覆盖分块超限、截断、时限与取消。见[请求与回放契约](implementation/m1-contract.md#replay)。
+
+<a id="def-rt-11"></a>
+
+- **`DEF-RT-11`（P2）**：协调器的[自动派发候选](../src/runtime/team_coordinator.rs#L704-L738)和[定向收件候选](../src/runtime/team_coordinator.rs#L169-L191)均在释放工作区 `Storage` 锁后查询凭据、构建客户端。自动派发仍按原顺序选首个可用成员，候选失败不产生派发、运行或尝试记录；写入前的模型复查、事务准入与收件绑定不变。[合成凭据回归](../src/runtime/team_coordinator.rs#L1342-L1455)覆盖两条路径和候选回退，不发送模型请求。不涉及 `DEF-RT-16` 的目录竞态或跳过原因展示，不改变 S-3 的投递与唤醒取舍。
 
 <a id="def-rt-17"></a>
 

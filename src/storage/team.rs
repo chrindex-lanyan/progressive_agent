@@ -6947,8 +6947,8 @@ impl Storage {
         )
     }
 
-    /// Check task-specific capabilities while scanning all idle workers for the
-    /// same ready task, before spending any dispatch attempt.
+    /// Check task-specific capabilities while scanning idle workers for the
+    /// same ready task. Callbacks used while holding storage must be pure.
     pub fn auto_dispatch_candidate_excluding_checked_for_task(
         &self,
         session: Uuid,
@@ -6956,24 +6956,42 @@ impl Storage {
         excluded_task_ids: &BTreeSet<Uuid>,
         selection_supported: &dyn Fn(&ModelSelection, bool) -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<AutoDispatchDecision, RpcError> {
+        let Some(choices) =
+            self.auto_dispatch_choices(session, default_selection, excluded_task_ids)?
+        else {
+            return Ok(AutoDispatchDecision::default());
+        };
+        choices.select(selection_supported, |member| {
+            self.member_history(session, member)
+        })
+    }
+
+    /// Snapshot the next ready task and its ordered idle workers. This read
+    /// does not consult credentials, construct clients, or admit a dispatch.
+    pub(crate) fn auto_dispatch_choices(
+        &self,
+        session: Uuid,
+        default_selection: Option<&ModelSelection>,
+        excluded_task_ids: &BTreeSet<Uuid>,
+    ) -> std::result::Result<Option<AutoDispatchChoices>, RpcError> {
         self.require_active(session)?;
         // A workspace restore preserves explicit stop/review/budget pause controls.
         // Stale coordinator notifications must not revive queued member work or
         // burn task retries against guaranteed admission refusals.
         let controls = self.controls(session)?;
         if controls.user_stopped || controls.budget_exhausted || controls.needs_review {
-            return Ok(AutoDispatchDecision::default());
+            return Ok(None);
         }
         let Some(team) = self.team(session)? else {
-            return Ok(AutoDispatchDecision::default());
+            return Ok(None);
         };
         let tasks = self.tasks(session)?;
         if tasks.is_empty() {
-            return Ok(AutoDispatchDecision::default());
+            return Ok(None);
         }
         let members = self.members(session)?;
         if members.is_empty() {
-            return Ok(AutoDispatchDecision::default());
+            return Ok(None);
         }
         let mut unsafe_pending = BTreeSet::new();
         for task in &tasks {
@@ -7134,7 +7152,7 @@ impl Storage {
             .collect();
         let Some(task_view) = crate::team_dispatch::next_ready_task(&task_views, &member_views)
         else {
-            return Ok(AutoDispatchDecision::default());
+            return Ok(None);
         };
         let task_index = task_views
             .iter()
@@ -7142,71 +7160,25 @@ impl Storage {
             .ok_or_else(|| storage_error(TEAM_SCHEMA))?;
         let task = tasks[task_index].clone();
         let session_selection = self.session_metadata(session)?.selection;
-        let mut selected_member = None;
-        let mut skipped = Vec::new();
-        for (index, view) in member_views.iter().enumerate() {
-            if view.role != crate::team_dispatch::MemberRole::Worker
-                || view.status != crate::team_dispatch::MemberStatus::Idle
-                || view.active_run_id.is_some()
-            {
-                continue;
-            }
-            let Some(selection) = members[index]
-                .model_selection
-                .clone()
-                .or_else(|| session_selection.clone())
-                .or_else(|| default_selection.cloned())
-            else {
-                continue;
-            };
-            // Shape and catalog checks are separate on purpose: the first one
-            // is storage's bounded identity rule, the second one is the live
-            // runtime catalog supplied by the caller. Either rejection skips
-            // this worker before any dispatch/run/attempt row exists.
-            if let Err(error) = validate_selection(&selection) {
-                skipped.push(AutoDispatchSkip {
-                    member_id: members[index].id,
-                    selection,
-                    reason: skipped_selection_reason(&error),
-                });
-                continue;
-            }
-            if let Err(error) = selection_supported(&selection, task.tools) {
-                skipped.push(AutoDispatchSkip {
-                    member_id: members[index].id,
-                    selection,
-                    reason: skipped_selection_reason(&error),
-                });
-                continue;
-            }
-            selected_member = Some((index, selection));
-            break;
-        }
-        let Some((member_index, selection)) = selected_member else {
-            return Ok(AutoDispatchDecision {
-                task_id: Some(task.id),
-                candidate: None,
-                skipped,
-            });
-        };
-        let member = members[member_index].clone();
-        let input = task_input(&task.subject, &task.description);
-        if !valid_message(&input) {
-            return Err(RpcError::invalid_params("team task input is too large"));
-        }
-        let history = self.member_history(session, member.id)?;
-        Ok(AutoDispatchDecision {
-            task_id: Some(task.id),
-            candidate: Some(AutoDispatchCandidate {
-                tools: task.tools,
-                task,
-                member,
-                selection,
-                input,
-                history,
-            }),
-            skipped,
-        })
+        let workers = members
+            .into_iter()
+            .zip(member_views)
+            .filter_map(|(member, view)| {
+                if view.role != crate::team_dispatch::MemberRole::Worker
+                    || view.status != crate::team_dispatch::MemberStatus::Idle
+                    || view.active_run_id.is_some()
+                {
+                    return None;
+                }
+                let selection = member
+                    .model_selection
+                    .clone()
+                    .or_else(|| session_selection.clone())
+                    .or_else(|| default_selection.cloned())?;
+                Some((member, selection))
+            })
+            .collect();
+        Ok(Some(AutoDispatchChoices { task, workers }))
     }
 
     /// Legacy auto-dispatch entry point. It stays single-turn for legacy tasks;
@@ -7269,8 +7241,8 @@ impl Storage {
     /// Persists one automatic attempt. The caller must already have resolved
     /// `selection` against the live runtime catalog: storage only enforces the
     /// bounded identity shape here, because the catalog and credentials are
-    /// runtime-owned. The coordinator validates candidate and pre-dispatch
-    /// selections through `auto_dispatch_candidate_excluding_checked`.
+    /// runtime-owned. The coordinator checks the owned choices off-lock and
+    /// rechecks the selected model before calling this admission path.
     #[allow(clippy::too_many_arguments)]
     fn dispatch_auto_task_inner(
         &mut self,
@@ -8391,6 +8363,60 @@ impl Storage {
             plan: self.plan(session)?,
             capabilities: TeamCapabilities::default(),
             activity: self.team_activity(session)?,
+        })
+    }
+}
+
+/// Owned selection inputs so the coordinator can probe models after releasing
+/// the storage mutex. The dispatch transaction still rechecks admission.
+pub(crate) struct AutoDispatchChoices {
+    task: TeamTask,
+    workers: Vec<(TeamMember, ModelSelection)>,
+}
+
+impl AutoDispatchChoices {
+    pub(crate) fn select(
+        self,
+        selection_supported: &dyn Fn(&ModelSelection, bool) -> std::result::Result<(), RpcError>,
+        member_history: impl FnOnce(Uuid) -> std::result::Result<Vec<TeamMessage>, RpcError>,
+    ) -> std::result::Result<AutoDispatchDecision, RpcError> {
+        let Self { task, workers } = self;
+        let mut skipped = Vec::new();
+        for (member, selection) in workers {
+            // Shape and catalog/credential checks are separate. Either rejection
+            // skips this worker before any dispatch, run or attempt is written.
+            if let Err(error) = validate_selection(&selection)
+                .and_then(|()| selection_supported(&selection, task.tools))
+            {
+                skipped.push(AutoDispatchSkip {
+                    member_id: member.id,
+                    selection,
+                    reason: skipped_selection_reason(&error),
+                });
+                continue;
+            }
+            let input = task_input(&task.subject, &task.description);
+            if !valid_message(&input) {
+                return Err(RpcError::invalid_params("team task input is too large"));
+            }
+            let history = member_history(member.id)?;
+            return Ok(AutoDispatchDecision {
+                task_id: Some(task.id),
+                candidate: Some(AutoDispatchCandidate {
+                    tools: task.tools,
+                    task,
+                    member,
+                    selection,
+                    input,
+                    history,
+                }),
+                skipped,
+            });
+        }
+        Ok(AutoDispatchDecision {
+            task_id: Some(task.id),
+            candidate: None,
+            skipped,
         })
     }
 }

@@ -165,7 +165,28 @@ impl Storage {
                 Ok(())
             }
         } else {
-            self.verify_event_window(&session, &operation, &head, committed, wanted, &mut window)
+            self.visit_committed_records(
+                &session,
+                &operation,
+                &head,
+                committed,
+                |before, offset, end, event| {
+                    if before >= wanted && !window.full {
+                        window.include(
+                            Position {
+                                after: before,
+                                offset,
+                            },
+                            Position {
+                                after: before + 1,
+                                offset: end,
+                            },
+                            event,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )
         };
         if let Some(proof) = &version {
             self.confirm_observation(&path, session_id, &proof.file, &head)?;
@@ -189,14 +210,39 @@ impl Storage {
         Ok((rows, cursor.to_string(), after.is_some() && cursor < count))
     }
 
-    fn verify_event_window(
+    /// Visits verified records in order. Callers build a local projection and
+    /// publish it only after the entire journal and committed boundary agree.
+    pub(crate) fn visit_observed_journal(
+        &self,
+        session_id: Uuid,
+        mut visitor: impl FnMut(&JournalEvent) -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<(), RpcError> {
+        let session = self.get_session(session_id)?;
+        let operation = self.observed_creation(&session).map_err(storage_error)?;
+        let head = self.journal_head(session_id).map_err(storage_error)?;
+        let committed = self
+            .boundaries
+            .get(&session_id)
+            .context("session has no verified durable boundary")
+            .map_err(storage_error)?;
+        let mut projection = Ok(());
+        self.visit_committed_records(&session, &operation, &head, committed, |_, _, _, event| {
+            if projection.is_ok() {
+                projection = visitor(&event);
+            }
+            Ok(())
+        })
+        .map_err(storage_error)?;
+        projection
+    }
+
+    fn visit_committed_records(
         &self,
         session: &SessionInfo,
         operation: &Operation,
         head: &Option<(u64, String, String)>,
         committed: &CommittedBoundary,
-        wanted: u64,
-        window: &mut Window,
+        mut visit: impl FnMut(u64, u64, u64, JournalEvent) -> Result<()>,
     ) -> Result<()> {
         let session_id = session.id;
         let count = committed.count;
@@ -219,10 +265,6 @@ impl Storage {
             },
             &|| Ok(()),
             |offset, end, event| {
-                let start = Position {
-                    after: seen,
-                    offset,
-                };
                 seen += 1;
                 chain = chain_step(&chain, &event)?;
                 if seen <= title_through && event.kind == TITLE_EVENT {
@@ -240,17 +282,7 @@ impl Storage {
                         "journal differs from verified durable head"
                     );
                 }
-                if start.after >= wanted && !window.full {
-                    window.include(
-                        start,
-                        Position {
-                            after: seen,
-                            offset: end,
-                        },
-                        event,
-                    )?;
-                }
-                Ok(())
+                visit(seen - 1, offset, end, event)
             },
         )?;
         // The committed chain covers every sequence and ID from the

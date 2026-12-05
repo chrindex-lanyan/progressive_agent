@@ -481,14 +481,27 @@ fn all_events(store: &Storage, session: Uuid) -> Result<Vec<JournalEvent>, RpcEr
     // every page. Recovery needs every event, so verify one complete snapshot.
     store.observed_journal(session)
 }
+struct RecoveredAuthority {
+    version: Option<crate::storage::RecoveryVersion>,
+    read_only: bool,
+    count: usize,
+}
+
 /// Rebuild the session-level read-only boundary from committed user.message
 /// facts. Only a real User/OperatorVerification batch unlocks tools; pure team
 /// batches lock them. Invalid/ambiguous history fails closed before any turn.
-fn team_read_only_from_history(events: &[JournalEvent]) -> Result<bool, RpcError> {
-    use crate::journal::InputOrigin;
-    let invalid = || problem("invalid team message history");
-    let mut last: Option<(Option<Uuid>, bool)> = None;
-    for event in events.iter().filter(|event| event.kind == "user.message") {
+#[derive(Default)]
+struct TeamInputAuthority {
+    last: Option<(Option<Uuid>, bool)>,
+}
+
+impl TeamInputAuthority {
+    fn observe(&mut self, event: &JournalEvent) -> Result<(), RpcError> {
+        use crate::journal::InputOrigin;
+        if event.kind != "user.message" {
+            return Ok(());
+        }
+        let invalid = || problem("invalid team message history");
         let payload = &event.payload;
         let versioned = payload.get("rendering_version").is_some();
         let has_team = payload.get("team_message").is_some();
@@ -504,8 +517,8 @@ fn team_read_only_from_history(events: &[JournalEvent]) -> Result<bool, RpcError
                     return Err(invalid());
                 }
             }
-            last = Some((None, true));
-            continue;
+            self.last = Some((None, true));
+            return Ok(());
         }
         if payload["rendering_version"] != json!(1) {
             return Err(invalid());
@@ -556,7 +569,7 @@ fn team_read_only_from_history(events: &[JournalEvent]) -> Result<bool, RpcError
                 }
                 // Pure JOB batches neither grant authority nor erase a preceding
                 // Team read-only boundary. Other members of this batch decide.
-                continue;
+                return Ok(());
             }
             InputOrigin::User | InputOrigin::OperatorVerification => {
                 if has_team || has_completion || has_manual_completion {
@@ -565,14 +578,28 @@ fn team_read_only_from_history(events: &[JournalEvent]) -> Result<bool, RpcError
                 true
             }
         };
-        match last.as_mut() {
+        match self.last.as_mut() {
             Some((Some(previous), direct_seen)) if *previous == step_id => {
                 *direct_seen |= direct;
             }
-            _ => last = Some((Some(step_id), direct)),
+            _ => self.last = Some((Some(step_id), direct)),
         }
+        Ok(())
     }
-    Ok(last.is_some_and(|(_, direct_seen)| !direct_seen))
+
+    fn read_only(&self) -> bool {
+        self.last.is_some_and(|(_, direct_seen)| !direct_seen)
+    }
+
+    fn read(store: &Storage, session: Uuid) -> Result<(bool, usize), RpcError> {
+        let mut authority = Self::default();
+        let mut count = 0;
+        store.visit_observed_journal(session, |event| {
+            count += 1;
+            authority.observe(event)
+        })?;
+        Ok((authority.read_only(), count))
+    }
 }
 
 fn message_from(store: &Storage, event: &JournalEvent) -> Result<Value, RpcError> {
@@ -1252,6 +1279,14 @@ impl RuntimeService {
         self.db(move |s| all_events(s, session)).await
     }
     async fn hydrate(&self, session: Uuid) -> Result<(), RpcError> {
+        self.hydrate_observed(session, None).await
+    }
+
+    async fn hydrate_observed(
+        &self,
+        session: Uuid,
+        observed: Option<RecoveredAuthority>,
+    ) -> Result<(), RpcError> {
         let _workspace = self.workspace_gate.observe()?;
         let (already_hydrated, revision, cached_history_len) = {
             let c = self.lock();
@@ -1262,22 +1297,32 @@ impl RuntimeService {
                 state.and_then(|s| s.history_len),
             )
         };
+        let recovering = observed.is_some();
+        let read_authority = move |store: &Storage| {
+            if let Some(observed) = observed
+                && recovery::same_journal(store, session, &observed.version)?
+            {
+                return Ok((observed.read_only, observed.count));
+            }
+            TeamInputAuthority::read(store, session)
+        };
         if already_hydrated {
             // Warm hydrate is O(1) when the append-only event count is
             // unchanged. A changed count is revalidated from authoritative
             // user.message facts; invalid history makes the Session
             // unexecutable until a fresh process/recovery can prove history.
-            let event_count = self.db(move |s| s.event_count(session)).await?;
-            if cached_history_len == Some(event_count) {
+            if !recovering
+                && cached_history_len == Some(self.db(move |s| s.event_count(session)).await?)
+            {
                 return Ok(());
             }
             #[cfg(test)]
             if let Some(state) = self.lock().sessions.get_mut(&session) {
                 state.history_scans = state.history_scans.saturating_add(1);
             }
-            let history = self.db(move |s| all_events(s, session)).await?;
-            let read_only = match team_read_only_from_history(&history) {
-                Ok(read_only) => read_only,
+            let boundary = self.db(move |s| read_authority(s)).await;
+            let (read_only, history_len) = match boundary {
+                Ok(boundary) => boundary,
                 Err(error) => {
                     if let Some(state) = self.lock().sessions.get_mut(&session) {
                         state.hydrated = false;
@@ -1289,7 +1334,6 @@ impl RuntimeService {
             };
             // A live owner already owns this boundary; never let an external
             // hydrate race it. An idle Session follows authoritative history.
-            let history_len = history.len();
             if let Some(state) = self.lock().sessions.get_mut(&session) {
                 if state.owner.is_none() {
                     state.team_read_only = read_only;
@@ -1304,12 +1348,12 @@ impl RuntimeService {
         }
         let (controls, metadata, team_read_only, history_len, info) = self
             .db(move |s| {
-                let history = all_events(s, session)?;
+                let (read_only, history_len) = read_authority(s)?;
                 Ok((
                     s.controls_versioned(session)?,
                     s.session_metadata(session)?,
-                    team_read_only_from_history(&history)?,
-                    history.len(),
+                    read_only,
+                    history_len,
                     s.get_session(session)?,
                 ))
             })
@@ -2568,18 +2612,19 @@ fn strict_decision(message: &Value) -> Option<ApprovalDecision> {
     Some(value)
 }
 
-/// Read-only observations; never reconstruct grants, owners or permits.
-fn approval_projection(history: &[JournalEvent]) -> Value {
-    let mut state = json!({"phase":"idle","format_failures":0,"force_manual":false,
-        "last_decision":null,"reason":null,"category":null,"fallback_reason":null,"risk_reasons":[],"recovery_reason":null});
-    let mut formats = 0u32;
-    let mut manual = false;
-    for event in history {
+#[derive(Default)]
+struct ApprovalStreak {
+    formats: u32,
+    manual: bool,
+}
+
+impl ApprovalStreak {
+    fn observe(&mut self, event: &JournalEvent) {
         let p = &event.payload;
         // Only newly recorded resets may break a pre-escalation streak. Older
         // audits retain their historical interpretation and never undo a
         // previously established requirement for human approval.
-        if !manual
+        if !self.manual
             && event.kind == "audit.note"
             && p["action"] == "approval_evaluation"
             && p["format_streak_reset"] == true
@@ -2588,16 +2633,31 @@ fn approval_projection(history: &[JournalEvent]) -> Value {
             && matches!(p["decision"].as_str(), Some("allow" | "deny"))
             && p["category"] != "format_error"
         {
-            formats = 0;
+            self.formats = 0;
         }
         if (event.kind == "tool.result" && p["format_error"] == true)
             || (event.kind == "audit.note"
                 && p["action"] == "approval_evaluation"
                 && p["format_failure"] == true)
         {
-            formats = formats.saturating_add(1);
-            manual |= formats >= 3;
+            self.formats = self.formats.saturating_add(1);
+            self.manual |= self.formats >= 3;
         }
+        if event.kind == "audit.note" && p["action"] == "manual_escalation_cleared" {
+            self.formats = 0;
+            self.manual = false;
+        }
+    }
+}
+
+/// Read-only observations; never reconstruct grants, owners or permits.
+fn approval_projection(history: &[JournalEvent]) -> Value {
+    let mut state = json!({"phase":"idle","format_failures":0,"force_manual":false,
+        "last_decision":null,"reason":null,"category":null,"fallback_reason":null,"risk_reasons":[],"recovery_reason":null});
+    let mut streak = ApprovalStreak::default();
+    for event in history {
+        let p = &event.payload;
+        streak.observe(event);
         if event.kind == "audit.note" && p["action"] == "approval_started" {
             state["phase"] = json!("automatic");
             state["source"] = json!("ai");
@@ -2637,13 +2697,11 @@ fn approval_projection(history: &[JournalEvent]) -> Value {
             });
         }
         if event.kind == "audit.note" && p["action"] == "manual_escalation_cleared" {
-            formats = 0;
-            manual = false;
             state["recovery_reason"] = json!("explicit_human_approval");
         }
     }
-    state["format_failures"] = json!(formats);
-    state["force_manual"] = json!(manual);
+    state["format_failures"] = json!(streak.formats);
+    state["force_manual"] = json!(streak.manual);
     state
 }
 

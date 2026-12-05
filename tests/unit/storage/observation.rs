@@ -46,6 +46,15 @@ fn observation_tail_checks_every_record_and_retains_a_contiguous_byte_window() {
     assert!(empty.is_empty());
     assert_eq!((next.as_str(), more), ("100", false));
 
+    let projection_error = |store: &Storage| {
+        store
+            .visit_observed_journal(session, |_| {
+                Err(RpcError::new(CONFLICT, "projection failed"))
+            })
+            .unwrap_err()
+    };
+    assert_eq!(projection_error(&store).code, CONFLICT);
+
     // A fully framed, checksum-valid change before the window is still invalid.
     let path = store.journal_path(session);
     let original = fs::read_to_string(&path).unwrap();
@@ -64,6 +73,8 @@ fn observation_tail_checks_every_record_and_retains_a_contiguous_byte_window() {
     )
     .unwrap();
     assert!(store.event_tail(session, 1).is_err());
+    // A failed projection must still check the remaining journal before returning its error.
+    assert_eq!(projection_error(&store).code, crate::wire::STORAGE_ERROR);
     assert!(store.with_live_observation(session, |_, _| Ok(())).is_err());
 
     fs::write(&path, original.trim_end_matches('\n')).unwrap();

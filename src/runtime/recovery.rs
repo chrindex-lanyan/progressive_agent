@@ -12,27 +12,66 @@ impl RuntimeService {
         let sessions = self.db(|s| s.list_all_sessions()).await?;
         for info in sessions {
             let session = info.id;
-            // Recovery settlement may raise flags; hydrate their durable baseline first.
-            self.hydrate(session).await?;
-            let history = self.history(session).await?;
-            let ledger = crate::budget::Ledger::from_events(&history).map_err(problem)?;
-            if !ledger.opened {
-                let mut legacy = crate::budget::LegacyUsage::from_history(&history);
-                legacy = self
-                    .db(move |store| {
-                        store.legacy_member_usage(session, &mut legacy)?;
-                        Ok(legacy)
-                    })
-                    .await?;
+            let (version, initial, calls, inputs, legacy) = self
+                .db(move |store| {
+                    let version = store.recovery_version(session)?;
+                    let mut state = RecoveryState::default();
+                    let mut calls = CallEvidence::default();
+                    let mut inputs = crate::storage::InputConsumption::default();
+                    let mut ledger = crate::budget::Ledger::default();
+                    let mut legacy = Some(crate::budget::LegacyRequests::default());
+                    store.visit_observed_journal(session, |event| {
+                        state.observe(event)?;
+                        calls.observe(event);
+                        inputs.observe(event)?;
+                        ledger.observe(event).map_err(problem)?;
+                        if ledger.opened {
+                            legacy = None;
+                        } else if let Some(requests) = &mut legacy {
+                            requests.observe(event);
+                        }
+                        Ok(())
+                    })?;
+                    let legacy = legacy
+                        .map(|requests| {
+                            let mut usage = requests.finish();
+                            store.legacy_member_usage(session, &mut usage)?;
+                            Ok::<_, RpcError>(usage)
+                        })
+                        .transpose()?;
+                    let version = if same_journal(store, session, &version)? {
+                        version
+                    } else {
+                        None
+                    };
+                    Ok((version, state, calls, inputs, legacy))
+                })
+                .await?;
+            // Settlement may raise flags. Hydrate from the already checked direct-user facts.
+            self.hydrate_observed(
+                session,
+                Some(RecoveredAuthority {
+                    version: version.clone(),
+                    read_only: initial.authority.read_only(),
+                    count: initial.count,
+                }),
+            )
+            .await?;
+            if let Some(usage) = legacy {
                 self.legacy_budget
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(session, legacy);
+                    .insert(session, usage);
             }
             // Finish the snapshot -> SQL-consumption crash window without injecting
             // a second user message, or sending a request during recovery.
+            let input_version = version.clone();
             self.db(move |store| {
-                store.reconcile_input_consumption(session)?;
+                if same_journal(store, session, &input_version)? {
+                    store.reconcile_observed_inputs(session, inputs)?;
+                } else {
+                    store.reconcile_input_consumption(session)?;
+                }
                 store.reconcile_job_notice_reads(session)
             })
             .await?;
@@ -61,7 +100,19 @@ impl RuntimeService {
                     .await?;
                 }
             }
-            self.reconcile_calls(session).await?;
+            let call_version = version.clone();
+            let actions = self
+                .db(move |store| {
+                    let evidence = if same_journal(store, session, &call_version)? {
+                        calls
+                    } else {
+                        drop(calls);
+                        CallEvidence::read(store, session)?
+                    };
+                    evidence.actions(store, session)
+                })
+                .await?;
+            self.finish_call_recovery(session, actions).await?;
             let runs = self.db(move |s| s.list_runs(session)).await?;
             for run in runs
                 .into_iter()
@@ -102,54 +153,45 @@ impl RuntimeService {
             // Reconciliation can commit a successful tool result (for example
             // an already answered question). Rebuild counters from those new
             // facts too, on the first recovery pass.
-            let history = self.history(session).await?;
-            let controls = self.db(move |s| s.controls_versioned(session)).await?;
-            let (failures, reminded) = crate::failure_reminder::state(&history)?;
-            let mut formats = 0u32;
-            let mut manual = false;
-            for event in &history {
-                if event.kind == "tool.result" && event.payload["format_error"] == true {
-                    formats = formats.saturating_add(1);
-                    if formats >= 3 {
-                        manual = true;
-                    }
-                }
-                if event.kind == "audit.note"
-                    && event.payload["action"] == "manual_escalation_cleared"
-                {
-                    manual = false;
-                    formats = 0;
-                }
-            }
-            let team_read_only = team_read_only_from_history(&history)?;
+            let (controls, state, failures, reminded) = self
+                .db(move |store| {
+                    let mut state = if same_journal(store, session, &version)? {
+                        initial
+                    } else {
+                        drop(initial);
+                        let mut current = RecoveryState::default();
+                        store.visit_observed_journal(session, |event| current.observe(event))?;
+                        current
+                    };
+                    let (failures, reminded) = std::mem::take(&mut state.reminders)
+                        .finish(|visitor| store.visit_observed_journal(session, visitor))?;
+                    Ok((
+                        store.controls_versioned(session)?,
+                        state,
+                        failures,
+                        reminded,
+                    ))
+                })
+                .await?;
             let mut c = self.lock();
             let s = c.sessions.entry(session).or_default();
             s.revision = controls.revision;
             s.controls = controls.controls;
-            s.team_read_only = team_read_only;
+            s.team_read_only = state.authority.read_only();
             s.hydrated = true;
             s.owner = None;
-            s.previous_process = history.iter().any(|e| e.kind == "request.snapshot");
+            s.previous_process = state.previous_process;
             s.failures = failures;
             s.help_reminded_failures = reminded;
-            let approval = approval_projection(&history);
-            s.format_failures = approval["format_failures"]
-                .as_u64()
-                .unwrap_or(u64::from(formats)) as u32;
-            s.force_manual = approval["force_manual"].as_bool().unwrap_or(manual);
+            s.format_failures = state.streak.formats;
+            s.force_manual = state.streak.manual;
             // SQL revision is the control ordering authority, not journal append order.
             s.control_pending = false;
-            s.stop = None;
-            s.stop_after = None;
-            if s.controls.user_stopped {
-                s.stop = history
-                    .iter()
-                    .rev()
-                    .find(|e| e.kind == "control.stop")
-                    .and_then(|e| serde_json::from_value(e.payload["mode"].clone()).ok())
-                    .or(Some(StopMode::Immediate));
-                s.stop_after = None; // Never restore old finite step eligibility.
-            }
+            s.stop = s
+                .controls
+                .user_stopped
+                .then(|| state.stop.unwrap_or(StopMode::Immediate));
+            s.stop_after = None; // Never restore old finite step eligibility.
         }
         self.recover_automations().await?;
         self.recovered.store(true, Ordering::SeqCst);
@@ -157,85 +199,195 @@ impl RuntimeService {
     }
 
     pub(super) async fn reconcile_calls(&self, session: Uuid) -> Result<(), RpcError> {
-        let history = self.history(session).await?;
-        let verifications = self
-            .db(move |store| store.list_verifications(session))
+        let actions = self
+            .db(move |store| CallEvidence::read(store, session)?.actions(store, session))
             .await?;
-        // Index evidence without interpreting it yet. Conflicts are handled
-        // only when the owning slot is visited, in manifest order.
-        let mut primaries = HashMap::new();
-        let mut started = HashSet::new();
-        for event in &history {
-            match event.kind.as_str() {
-                "tool.result" => {
-                    if let Some(call_id) = event.payload["call_id"].as_str() {
-                        primaries
-                            .entry(call_id)
-                            .and_modify(|entry: &mut (&JournalEvent, bool)| entry.1 = true)
-                            .or_insert((event, false));
-                    }
-                }
-                "tool.started" => {
-                    if let Some(call_id) = event.payload["call_id"].as_str() {
-                        started.insert(call_id);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let verified: HashSet<_> = verifications
-            .into_iter()
-            .map(|record| (record.call_id, record.primary_event_id))
-            .collect();
-        let mut ids = HashSet::new();
-        // Prototype auto-approval responses were audit-only, never main history
-        // or executable manifests (some incorrectly contained tool_calls + []).
-        // Keep main-model manifest validation strict, including missing slots.
-        for response in history
-            .iter()
-            .filter(|e| e.kind == "model.response" && is_history(e))
-        {
-            let response_copy = response.clone();
-            let slots = self.db(move |s| durable_slots(s, &response_copy)).await?;
-            for slot in slots {
-                if !ids.insert(slot.call_id) {
-                    self.poison();
-                    return Err(problem("duplicate durable call slot"));
-                }
-                // Match the canonical slot string exactly, as before; do not
-                // treat other spellings of the same UUID as evidence.
-                let call_id = slot.call_id.to_string();
-                if let Some(&(primary, duplicate)) = primaries.get(call_id.as_str()) {
-                    if duplicate || primary.event_id != slot.primary_result_event_id {
-                        self.poison();
-                        return Err(problem("conflicting primary tool result"));
-                    }
-                    let unknown = primary.payload["effect"] == "unknown"
-                        || matches!(
-                            primary.payload["status"].as_str(),
-                            Some("unknown" | "outcome_unknown")
-                        );
-                    if unknown && !verified.contains(&(slot.call_id, primary.event_id)) {
-                        self.flag(session, ControlFlag::NeedsReview).await?;
-                    }
-                    continue;
-                }
-                if let Some(outcome) = super::questions::reconcile(self, session, &slot).await? {
-                    self.settle(session, &slot, outcome, false, false).await?;
-                    continue;
-                }
-                let started = started.contains(call_id.as_str());
-                let outcome = synthetic(
-                    if started {
-                        "outcome_unknown"
+        self.finish_call_recovery(session, actions).await
+    }
+
+    async fn finish_call_recovery(
+        &self,
+        session: Uuid,
+        actions: Vec<CallRecovery>,
+    ) -> Result<(), RpcError> {
+        for action in actions {
+            match action {
+                CallRecovery::NeedsReview => self.flag(session, ControlFlag::NeedsReview).await?,
+                CallRecovery::Missing(slot, started) => {
+                    let outcome = if let Some(outcome) =
+                        super::questions::reconcile(self, session, &slot).await?
+                    {
+                        outcome
+                    } else if started {
+                        synthetic("outcome_unknown", "unknown")
                     } else {
-                        "interrupted"
-                    },
-                    if started { "unknown" } else { "none" },
-                );
-                self.settle(session, &slot, outcome, false, false).await?;
+                        synthetic("interrupted", "none")
+                    };
+                    self.settle(session, &slot, outcome, false, false).await?;
+                }
+                CallRecovery::InvalidManifest(error) => {
+                    if error.code == STORAGE_ERROR {
+                        self.poison();
+                    }
+                    return Err(error);
+                }
+                CallRecovery::Conflict(reason) => {
+                    self.poison();
+                    return Err(problem(reason));
+                }
             }
         }
         Ok(())
+    }
+}
+
+// A restart can append an interrupted run or settle a tool. Reuse the initial
+// projection only while both the physical journal and its commit receipt still agree.
+pub(super) fn same_journal(
+    store: &Storage,
+    session: Uuid,
+    expected: &Option<crate::storage::RecoveryVersion>,
+) -> Result<bool, RpcError> {
+    let Some(expected) = expected else {
+        return Ok(false);
+    };
+    Ok(store.recovery_version(session)?.as_ref() == Some(expected))
+}
+
+#[derive(Default)]
+struct RecoveryState {
+    authority: TeamInputAuthority,
+    count: usize,
+    previous_process: bool,
+    stop: Option<StopMode>,
+    streak: ApprovalStreak,
+    reminders: crate::failure_reminder::ReminderHistory,
+}
+
+impl RecoveryState {
+    fn observe(&mut self, event: &JournalEvent) -> Result<(), RpcError> {
+        self.count += 1;
+        self.authority.observe(event)?;
+        self.previous_process |= event.kind == "request.snapshot";
+        if event.kind == "control.stop" {
+            self.stop = serde_json::from_value(event.payload["mode"].clone()).ok();
+        }
+        self.streak.observe(event);
+        self.reminders.observe(event);
+        Ok(())
+    }
+}
+
+enum CallRecovery {
+    NeedsReview,
+    Missing(CallSlot, bool),
+    InvalidManifest(RpcError),
+    Conflict(&'static str),
+}
+
+struct PrimaryResult {
+    id: Uuid,
+    duplicate: bool,
+    unknown: bool,
+}
+
+#[derive(Default)]
+struct CallEvidence {
+    primaries: HashMap<String, PrimaryResult>,
+    started: HashSet<String>,
+    has_response: bool,
+}
+
+impl CallEvidence {
+    fn observe(&mut self, event: &JournalEvent) {
+        match event.kind.as_str() {
+            "tool.result" => {
+                if let Some(call) = event.payload["call_id"].as_str() {
+                    self.primaries
+                        .entry(call.to_owned())
+                        .and_modify(|result: &mut PrimaryResult| result.duplicate = true)
+                        .or_insert_with(|| PrimaryResult {
+                            id: event.event_id,
+                            duplicate: false,
+                            unknown: event.payload["effect"] == "unknown"
+                                || matches!(
+                                    event.payload["status"].as_str(),
+                                    Some("unknown" | "outcome_unknown")
+                                ),
+                        });
+                }
+            }
+            "tool.started" => {
+                if let Some(call) = event.payload["call_id"].as_str() {
+                    self.started.insert(call.to_owned());
+                }
+            }
+            "model.response" if is_history(event) => self.has_response = true,
+            _ => {}
+        }
+    }
+
+    fn read(store: &Storage, session: Uuid) -> Result<Self, RpcError> {
+        let mut evidence = Self::default();
+        store.visit_observed_journal(session, |event| {
+            evidence.observe(event);
+            Ok(())
+        })?;
+        Ok(evidence)
+    }
+
+    // Collect only identities and unsettled work. Manifest bodies and already-settled
+    // arguments can be discarded as each response is validated. Earlier slots still
+    // settle before a later invalid manifest or conflicting primary is reported.
+    fn actions(self, store: &Storage, session: Uuid) -> Result<Vec<CallRecovery>, RpcError> {
+        let verified: HashSet<_> = store
+            .list_verifications(session)?
+            .into_iter()
+            .map(|r| (r.call_id, r.primary_event_id))
+            .collect();
+        let mut actions = Vec::new();
+        if !self.has_response {
+            return Ok(actions);
+        }
+        let mut ids = HashSet::new();
+        store.visit_observed_journal(session, |event| {
+            if event.kind != "model.response"
+                || !is_history(event)
+                || matches!(
+                    actions.last(),
+                    Some(CallRecovery::Conflict(_) | CallRecovery::InvalidManifest(_))
+                )
+            {
+                return Ok(());
+            }
+            let slots = match durable_slots(store, event) {
+                Ok(slots) => slots,
+                Err(error) => {
+                    actions.push(CallRecovery::InvalidManifest(error));
+                    return Ok(());
+                }
+            };
+            for slot in slots {
+                if !ids.insert(slot.call_id) {
+                    actions.push(CallRecovery::Conflict("duplicate durable call slot"));
+                    break;
+                }
+                // Non-canonical spellings are not evidence for this slot.
+                let call = slot.call_id.to_string();
+                if let Some(primary) = self.primaries.get(&call) {
+                    if primary.duplicate || primary.id != slot.primary_result_event_id {
+                        actions.push(CallRecovery::Conflict("conflicting primary tool result"));
+                        break;
+                    }
+                    if primary.unknown && !verified.contains(&(slot.call_id, primary.id)) {
+                        actions.push(CallRecovery::NeedsReview);
+                    }
+                } else {
+                    actions.push(CallRecovery::Missing(slot, self.started.contains(&call)));
+                }
+            }
+            Ok(())
+        })?;
+        Ok(actions)
     }
 }

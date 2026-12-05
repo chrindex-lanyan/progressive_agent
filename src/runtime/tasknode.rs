@@ -525,9 +525,43 @@ impl RuntimeService {
     /// is cancelled (unknown/failed) and unbound reminder rows never become
     /// history.
     pub(super) async fn recover_tasknode_wakes(&self, session: Uuid) -> Result<(), RpcError> {
-        let wakes = self.db(move |s| s.list_wakes(session)).await?;
+        let (wakes, snapshots, injected) = self
+            .db(move |store| {
+                let wakes = store.list_wakes(session)?;
+                let mut snapshots = HashMap::new();
+                let mut injected = HashSet::new();
+                let pending: HashMap<_, _> = wakes
+                    .iter()
+                    .filter(|wake| wake.status != "delivered")
+                    .map(|wake| (wake.id, wake))
+                    .collect();
+                if !pending.is_empty() {
+                    let event_ids: HashSet<_> =
+                        pending.values().filter_map(|wake| wake.event_id).collect();
+                    store.visit_observed_journal(session, |event| {
+                        if event.kind == "reminder.injected" && event_ids.contains(&event.event_id)
+                        {
+                            injected.insert(event.event_id);
+                        }
+                        if event.kind == "request.snapshot"
+                            && let Some(wake) = event.payload["reminder"]["wake_id"]
+                                .as_str()
+                                .and_then(|id| Uuid::parse_str(id).ok())
+                                .and_then(|id| pending.get(&id))
+                            && Self::snapshot_binding(std::slice::from_ref(event), wake).is_some()
+                        {
+                            snapshots.entry(wake.id).or_insert_with(|| event.clone());
+                        }
+                        Ok(())
+                    })?;
+                }
+                Ok((wakes, snapshots, injected))
+            })
+            .await?;
+        if wakes.iter().all(|wake| wake.status == "delivered") {
+            return self.db(move |s| s.release_expired_wakes(session)).await;
+        }
         let runs = self.db(move |s| s.list_runs(session)).await?;
-        let history = self.history(session).await?;
         let plan = self.db(move |s| s.plan(session)).await?;
         let actionable = plan_actionable(&plan.items);
         let controls = self.db(move |s| s.controls(session)).await?;
@@ -549,7 +583,7 @@ impl RuntimeService {
                 // Cancellation may race a committed snapshot. The snapshot is
                 // still authoritative: finish its delivery chain instead of
                 // leaving an unbound reminder or a delivery-less history.
-                if let Some(snapshot) = Self::snapshot_binding(&history, &wake)
+                if let Some(snapshot) = snapshots.get(&wake.id)
                     && self
                         .deliver_from_snapshot(session, &wake, snapshot)
                         .await
@@ -561,7 +595,7 @@ impl RuntimeService {
             }
             // A committed auxiliary snapshot is the only authority that can
             // reconstruct/finish reminder delivery without a live runner.
-            if let Some(snapshot) = Self::snapshot_binding(&history, &wake) {
+            if let Some(snapshot) = snapshots.get(&wake.id) {
                 self.deliver_from_snapshot(session, &wake, snapshot).await?;
                 continue;
             }
@@ -595,11 +629,7 @@ impl RuntimeService {
             let Some(run_id) = wake.claimed_run_id else {
                 // No executor ever attached a run. If a reminder was injected,
                 // do not requeue it; otherwise it is safe to release immediately.
-                if wake.event_id.is_some_and(|event_id| {
-                    history.iter().any(|event| {
-                        event.event_id == event_id && event.kind == "reminder.injected"
-                    })
-                }) {
+                if wake.event_id.is_some_and(|id| injected.contains(&id)) {
                     self.db(move |s| s.cancel_wake(wake.id, "state_unknown"))
                         .await?;
                 } else {

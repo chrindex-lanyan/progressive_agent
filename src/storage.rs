@@ -242,10 +242,12 @@ mod automations;
 pub use automations::{Automation, AutomationRun, SaveAutomation};
 mod budget;
 mod business;
+pub(crate) use business::InputConsumption;
 mod history_access;
 pub(crate) use history_access::WorkspaceTextWitness;
 mod jobs;
 mod journal;
+pub(crate) use journal::RecoveryVersion;
 mod kb;
 mod lifecycle;
 mod workspaces;
@@ -772,81 +774,13 @@ impl Storage {
     }
 
     fn finish_operation(&mut self, operation: &Operation) -> Result<SessionInfo> {
-        self.finish_operation_journal(operation, None)?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let boundary = self.finish_operation_journal(operation, &tx, &self.boundaries, false)?;
+        tx.commit()?;
+        self.boundaries.insert(operation.session_id, boundary);
         Ok(serde_json::from_value(
             operation.event.payload["session"].clone(),
         )?)
-    }
-
-    fn finish_operation_journal(
-        &mut self,
-        operation: &Operation,
-        startup_ids: Option<&mut HashSet<Uuid>>,
-    ) -> Result<()> {
-        let session = self
-            .find_session(operation.session_id)?
-            .context("operation has no session")?;
-        validate_operation(operation, &session)?;
-        let path = self.journal_path(session.id);
-        let directory = path.parent().context("journal has no parent")?;
-        private_dir(directory)?;
-        let protected = self.protected_seq(session.id, operation)?;
-        let head = self.journal_head(session.id)?;
-        let acknowledged_seq = head.as_ref().map(|(seq, _, _)| *seq);
-        let mut journal = scan_journal(&path, session.id, true, &operation.event, protected, head)?;
-        self.verify_head(session.id, &journal)?;
-        verify_events(&journal, operation)?;
-        let prepared = operation.state == "prepared";
-        let file = if journal.is_empty() {
-            ensure!(prepared, "completed operation is missing its durable event");
-            let mut line = serde_json::to_vec(&operation.event)?;
-            line.push(b'\n');
-            ensure!(
-                line.len() <= MAX_LINE_BYTES,
-                "event exceeds journal line limit"
-            );
-            let mut file = private_file(&path)?;
-            // The exclusive lock serializes writers; seek never overwrites a
-            // previously validated body. The journal is empty in this branch.
-            file.seek(SeekFrom::End(0))?;
-            file.write_all(&line)?;
-            journal.push(operation.event.clone());
-            Some(file)
-        } else if operation.state != "completed" || acknowledged_seq != Some(journal.len() as u64) {
-            // Creation or the journal tail may still owe a durability barrier.
-            Some(private_file(&path)?)
-        } else {
-            // The verified receipt already covers the entire journal. Any
-            // partial-tail quarantine performed by the scanner synced itself.
-            None
-        };
-        if let Some(file) = file {
-            file.sync_all()?;
-            sync_dir(directory)?;
-            sync_dir(&self.data_dir.join("sessions"))?;
-            sync_dir(&self.data_dir)?;
-        }
-        let index_update = if let Some(seen) = startup_ids {
-            ensure!(
-                journal.iter().all(|event| seen.insert(event.event_id)),
-                "duplicate event identity across journals"
-            );
-            journal::IndexUpdate::Reconcile
-        } else {
-            journal::IndexUpdate::Replace
-        };
-        if prepared {
-            let tx = self.db.transaction()?;
-            ensure!(tx.execute(
-                "UPDATE operations SET state='completed' WHERE operation_id=?1 AND state='prepared'",
-                [operation.id.to_string()],
-            )? == 1, "prepared operation disappeared");
-            tx.commit()?;
-        }
-        self.index_verified(&journal, index_update)?;
-        self.boundaries
-            .insert(session.id, journal::boundary_for(&journal)?);
-        Ok(())
     }
 
     fn reconcile(&mut self) -> Result<()> {
@@ -858,6 +792,14 @@ impl Storage {
                 session_id TEXT NOT NULL REFERENCES sessions(id),
                 seq TEXT NOT NULL, UNIQUE(session_id,seq));",
         )?;
+        // Preparing these conflict targets verifies the uniqueness constraints
+        // used by the streaming check without modifying any existing index row.
+        self.db
+            .prepare(
+                "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,?3)
+            ON CONFLICT(event_id) DO NOTHING ON CONFLICT(session_id,seq) DO NOTHING",
+            )
+            .context("event index requires unique event and session/sequence keys")?;
         // Only the derived index may have disposable orphans. All authoritative
         // FK violations still prevent opening, even if cache rows are also bad.
         let orphaned_index = {
@@ -895,13 +837,19 @@ impl Storage {
             usize::try_from(operation_count)? == sessions.len(),
             "session/operation cardinality mismatch"
         );
-        let mut global_ids = HashSet::new();
+        // The global primary key proves uniqueness of matching physical records
+        // while ownership of already-checked sessions stays fixed on this connection.
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let mut verified = HashMap::new();
         for session in sessions {
             let operation = self
                 .operation_for_session(session.id)?
                 .context("session has no creation operation")?;
-            self.finish_operation_journal(&operation, Some(&mut global_ids))?;
+            let boundary = self.finish_operation_journal(&operation, &tx, &verified, true)?;
+            verified.insert(session.id, boundary);
         }
+        tx.commit()?;
+        self.boundaries = verified;
         self.reconcile_business_audits()?;
         self.recover_background_jobs()?;
         Ok(())

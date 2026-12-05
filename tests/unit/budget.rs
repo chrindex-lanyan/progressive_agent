@@ -168,7 +168,11 @@ fn legacy_retries_summaries_and_unknown_are_not_zero() {
             json!({"snapshot_event_id":snapshot,"status":"ok","usage":{"prompt_tokens":3,"completion_tokens":2}}),
         ),
     ];
-    let legacy = LegacyUsage::from_history(&history);
+    let mut requests = LegacyRequests::default();
+    for event in &history {
+        requests.observe(event);
+    }
+    let legacy = requests.finish();
     assert_eq!(legacy.requests, 2);
     assert_eq!(legacy.reported_tokens, 5);
     assert_eq!(legacy.unknown_usage_requests, 1);

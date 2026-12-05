@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 
 #[path = "journal_pages.rs"]
 mod pages;
+#[path = "journal_recovery.rs"]
+mod recovery;
 pub(super) use pages::CheckedEventWindow;
 
 const OBSERVATION_BYTES: usize = 512 * 1024;
@@ -11,7 +13,7 @@ const OBSERVATION_BYTES: usize = 512 * 1024;
 // An optimization only for local Linux filesystems. ctime cannot be restored
 // by an ordinary writer (unlike mtime); device/inode also bind replacements.
 // Elsewhere always do the physical verification. No session-sized cache.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct TranscriptFileVersion {
     #[cfg(target_os = "linux")]
     identity: (u64, u64, u64, i64, i64, i64, i64, u32, u32, u32, u64),
@@ -162,11 +164,19 @@ fn transcript_metadata_version(
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct JournalPointVersion {
     file: TranscriptFileVersion,
     head: Option<(u64, String, String)>,
     creation_digest: String,
+}
+
+/// Identity of an already verified recovery projection in this process.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RecoveryVersion {
+    point: JournalPointVersion,
+    title: String,
+    chain: String,
 }
 
 pub(super) struct CheckedTranscriptBoundary {
@@ -673,22 +683,47 @@ impl Storage {
 
     fn journal_point_version(
         &self,
-        session_id: Uuid,
+        session: &SessionInfo,
         path: &Path,
     ) -> std::result::Result<Option<JournalPointVersion>, RpcError> {
-        let session = self.get_session(session_id)?;
         (|| -> Result<_> {
-            let operation = self.observed_creation(&session)?;
+            let operation = self.observed_creation(session)?;
             let Some(file) = transcript_file_version(path)? else {
                 return Ok(None);
             };
             Ok(Some(JournalPointVersion {
                 file,
-                head: self.journal_head(session_id)?,
+                head: self.journal_head(session.id)?,
                 creation_digest: committed_digest(&operation.event)?,
             }))
         })()
         .map_err(storage_error)
+    }
+
+    pub(crate) fn recovery_version(
+        &self,
+        session_id: Uuid,
+    ) -> std::result::Result<Option<RecoveryVersion>, RpcError> {
+        let session = self.get_session(session_id)?;
+        let Some(point) = self
+            .journal_point_version(&session, &self.journal_path(session_id))?
+            .filter(|point| point.file.reusable() && point.head.is_some())
+        else {
+            return Ok(None);
+        };
+        let boundary = self
+            .boundaries
+            .get(&session_id)
+            .context("session has no verified durable boundary")
+            .map_err(storage_error)?;
+        if boundary.head != point.head {
+            return Ok(None);
+        }
+        Ok(Some(RecoveryVersion {
+            point,
+            title: session.title,
+            chain: boundary.chain.clone(),
+        }))
     }
 
     /// Snapshot one immutable event and the journal version checked for it.
@@ -699,7 +734,7 @@ impl Storage {
         event_id: Uuid,
     ) -> std::result::Result<(Option<Arc<JournalEvent>>, TranscriptJournalVersion), RpcError> {
         let path = self.journal_path(session_id);
-        let generation = self.journal_point_version(session_id, &path)?;
+        let generation = self.journal_point_version(&self.get_session(session_id)?, &path)?;
         let warm = generation.as_ref().is_some_and(|version| {
             self.transcript_boundary
                 .as_ref()
@@ -1066,7 +1101,7 @@ impl Storage {
             return Ok(None);
         }
         let path = self.journal_path(session);
-        let version = self.journal_point_version(session, &path)?;
+        let version = self.journal_point_version(&self.get_session(session)?, &path)?;
         if let Some((event, offset)) = version.as_ref().and_then(|version| {
             self.recent
                 .borrow()
@@ -1645,8 +1680,7 @@ impl Storage {
         )
     }
 
-    /// Commit projections of a verified journal. Only startup compares and repairs
-    /// stale ownership; a live write still inserts strictly, never rebinding IDs.
+    /// Update the derived index and receipt after a verified live append.
     pub(super) fn index_verified(
         &mut self,
         journal: &[JournalEvent],
@@ -1655,38 +1689,31 @@ impl Storage {
         let last = journal.last().context("cannot index empty history")?;
         let title = projected_session_title(journal)?;
         let digest = event_digest(last)?;
-        let seq: i64 = last.seq.parse()?;
+        let seq: u64 = last.seq.parse()?;
         let session_id = last.session_id.to_string();
         let tx = self.db.transaction()?;
-        let reconciling = matches!(update, IndexUpdate::Reconcile);
-        if !reconciling || !event_index_matches(&tx, &session_id, journal)? {
-            let prior = if matches!(update, IndexUpdate::Append) {
-                let prior: Option<u64> = tx
-                    .query_row(
-                        "SELECT seq FROM journal_heads WHERE session_id=?1",
-                        [&session_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                // A cached prefix can differ from its receipt by just one event.
-                ensure!(
-                    prior.is_none_or(|prior| journal.len() as u64 == prior + 1),
-                    "incremental index requires exactly one new event"
-                );
-                prior
-            } else {
-                tx.execute("DELETE FROM event_index WHERE session_id=?1", [&session_id])?;
-                None
-            };
-            let sql = if reconciling {
-                // The verified logs, not the old index, decide ownership. An
-                // index row may still point at a session not yet reconciled.
-                "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,?3)
-                 ON CONFLICT(event_id) DO UPDATE SET session_id=excluded.session_id,seq=excluded.seq"
-            } else {
-                "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,?3)"
-            };
-            let mut insert = tx.prepare_cached(sql)?;
+        let prior = if matches!(update, IndexUpdate::Append) {
+            let prior: Option<u64> = tx
+                .query_row(
+                    "SELECT seq FROM journal_heads WHERE session_id=?1",
+                    [&session_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            // A cached prefix can differ from its receipt by just one event.
+            ensure!(
+                prior.is_none_or(|prior| journal.len() as u64 == prior + 1),
+                "incremental index requires exactly one new event"
+            );
+            prior
+        } else {
+            tx.execute("DELETE FROM event_index WHERE session_id=?1", [&session_id])?;
+            None
+        };
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,?3)",
+            )?;
             for event in journal {
                 let event_seq: u64 = event.seq.parse()?;
                 if prior.is_some_and(|prior| event_seq <= prior) {
@@ -1695,58 +1722,40 @@ impl Storage {
                 insert.execute(params![event.event_id.to_string(), session_id, event.seq])?;
             }
         }
-        tx.execute("INSERT INTO journal_heads(session_id,seq,event_id,digest) VALUES (?1,?2,?3,?4)
-            ON CONFLICT(session_id) DO UPDATE SET seq=excluded.seq,event_id=excluded.event_id,digest=excluded.digest",
-            params![session_id, seq, last.event_id.to_string(), digest])?;
-        // Both model and operator title events use the same verified projection.
-        tx.execute(
-            "UPDATE sessions SET title=?1 WHERE id=?2 AND title<>?1",
-            params![title, session_id],
+        write_journal_projection(
+            &tx,
+            &session_id,
+            seq,
+            &last.event_id.to_string(),
+            &digest,
+            title,
         )?;
         tx.commit()?;
         Ok(())
     }
 }
 
+fn write_journal_projection(
+    tx: &Transaction<'_>,
+    session: &str,
+    seq: u64,
+    event_id: &str,
+    digest: &str,
+    title: &str,
+) -> Result<()> {
+    tx.execute("INSERT INTO journal_heads(session_id,seq,event_id,digest) VALUES (?1,?2,?3,?4)
+        ON CONFLICT(session_id) DO UPDATE SET seq=excluded.seq,event_id=excluded.event_id,digest=excluded.digest",
+        params![session, seq, event_id, digest])?;
+    tx.execute(
+        "UPDATE sessions SET title=?1 WHERE id=?2 AND title<>?1",
+        params![title, session],
+    )?;
+    Ok(())
+}
+
 pub(super) enum IndexUpdate {
     Replace,
     Append,
-    Reconcile,
-}
-
-fn event_index_matches(
-    tx: &Transaction<'_>,
-    session_id: &str,
-    journal: &[JournalEvent],
-) -> Result<bool> {
-    use rusqlite::types::ValueRef;
-
-    // The verified journal has contiguous sequences, and the index has a
-    // UNIQUE(session_id,seq) constraint. Compare without sorting or buffering rows.
-    let mut select =
-        tx.prepare_cached("SELECT event_id,seq FROM event_index WHERE session_id=?1")?;
-    let mut rows = select.query([session_id])?;
-    let mut matched = 0;
-    let mut id_buffer = Uuid::encode_buffer();
-    while let Some(row) = rows.next()? {
-        let Ok(seq) = row.get_ref(1)?.as_str() else {
-            return Ok(false);
-        };
-        let Some(event) = seq
-            .parse::<usize>()
-            .ok()
-            .and_then(|seq| seq.checked_sub(1))
-            .and_then(|pos| journal.get(pos))
-        else {
-            return Ok(false);
-        };
-        let event_id = event.event_id.hyphenated().encode_lower(&mut id_buffer);
-        if seq != event.seq.as_str() || row.get_ref(0)? != ValueRef::Text(event_id.as_bytes()) {
-            return Ok(false);
-        }
-        matched += 1;
-    }
-    Ok(matched == journal.len())
 }
 
 #[cfg(test)]

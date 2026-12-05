@@ -5070,6 +5070,14 @@ mod tasknode_tests;
 #[path = "web_read_tools.rs"]
 mod web_read_tools_tests;
 
+fn team_read_only_from_history(history: &[JournalEvent]) -> Result<bool, RpcError> {
+    let mut authority = TeamInputAuthority::default();
+    for event in history {
+        authority.observe(event)?;
+    }
+    Ok(authority.read_only())
+}
+
 #[test]
 fn team_read_only_history_matrix_is_fail_closed() {
     fn event(payload: Value) -> JournalEvent {
@@ -6477,6 +6485,18 @@ async fn completion_notice_cold_wake_duplicate_notify_and_resume_stay_read_only(
     f.runtime.activate();
     done(&f).await;
     assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+    // A projection without a matching journal version cannot grant direct-user authority.
+    f.runtime
+        .hydrate_observed(
+            f.session,
+            Some(RecoveredAuthority {
+                version: None,
+                read_only: false,
+                count: 0,
+            }),
+        )
+        .await
+        .unwrap();
     assert!(f.runtime.lock().sessions[&f.session].team_read_only);
     for _ in 0..3 {
         f.runtime.notify_team_input(f.session).await.unwrap();

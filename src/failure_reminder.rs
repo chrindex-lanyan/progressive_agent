@@ -98,70 +98,127 @@ pub(crate) fn frozen_input(payload: &Value) -> Result<Option<Value>, RpcError> {
     }
 }
 
-/// Reconstruct the same per-agent streak and rate limit after a restart.
-/// A prepared snapshot alone is not a delivery. Admission is conservatively
-/// may-send; a durable final-admission refusal cancels that observation.
-pub(crate) fn state(history: &[JournalEvent]) -> Result<(u32, u32), RpcError> {
-    let not_sent: HashSet<_> = history
-        .iter()
-        .filter(|e| e.kind == "audit.note" && e.payload["action"] == "model_not_sent")
-        .filter_map(|e| e.payload["attempt_id"].as_str())
-        .collect();
-    let snapshots: HashMap<_, _> = history
-        .iter()
-        .filter(|e| e.kind == "request.snapshot")
-        .map(|e| (e.event_id.to_string(), e))
-        .collect();
-    let mut counted = HashSet::<Uuid>::new();
-    let (mut failures, mut reminded) = (0u32, 0u32);
-    for event in history {
-        if event.kind == "tool.result" {
-            if let Some(id) = event.payload["call_id"]
-                .as_str()
-                .and_then(|id| Uuid::parse_str(id).ok())
-                && !counted.insert(id)
-            {
-                continue;
-            }
-            if event.payload["tool_layer_failure"] == true {
-                failures = failures.saturating_add(1);
-            } else if event.payload["status"] == "completed" {
-                failures = 0;
-                reminded = 0;
-            }
+struct ReminderSnapshot {
+    session: Uuid,
+    seq: Option<u64>,
+    run: Value,
+    step: Value,
+    record: Result<Record, RpcError>,
+}
+
+#[derive(Default)]
+struct FailureStreak {
+    counted: HashSet<Uuid>,
+    failures: u32,
+    reminded: u32,
+}
+
+impl FailureStreak {
+    fn observe_result(&mut self, event: &JournalEvent) {
+        if event.kind != "tool.result" {
+            return;
         }
-        if event.kind != "model.request.started"
-            || event.payload["attempt_id"]
-                .as_str()
-                .is_some_and(|id| not_sent.contains(id))
-        {
-            continue;
-        }
-        let Some(snapshot) = event.payload["snapshot_event_id"]
+        if let Some(id) = event.payload["call_id"]
             .as_str()
-            .and_then(|id| snapshots.get(id))
-        else {
-            continue;
-        };
-        let Some(record) = frozen(&snapshot.payload)? else {
-            continue;
-        };
-        if event.session_id != snapshot.session_id
-            || event.payload["run_id"] != snapshot.payload["run_id"]
-            || event.payload["step_id"] != snapshot.payload["step_id"]
-            || record.consecutive_failures != failures
-            || event
-                .seq
-                .parse::<u64>()
-                .ok()
-                .zip(snapshot.seq.parse::<u64>().ok())
-                .is_none_or(|(e, s)| e <= s)
+            .and_then(|id| Uuid::parse_str(id).ok())
+            && !self.counted.insert(id)
         {
-            return Err(invalid());
+            return;
         }
-        reminded = reminded.max(record.consecutive_failures);
+        if event.payload["tool_layer_failure"] == true {
+            self.failures = self.failures.saturating_add(1);
+        } else if event.payload["status"] == "completed" {
+            self.failures = 0;
+            self.reminded = 0;
+        }
     }
-    Ok((failures, reminded))
+}
+
+/// Index only the facts that can affect reminder delivery. An admission can
+/// be cancelled by a later model_not_sent audit, so delivery is checked last.
+#[derive(Default)]
+pub(crate) struct ReminderHistory {
+    not_sent: HashSet<String>,
+    snapshots: HashMap<String, ReminderSnapshot>,
+    streak: FailureStreak,
+}
+
+impl ReminderHistory {
+    pub(crate) fn observe(&mut self, event: &JournalEvent) {
+        self.streak.observe_result(event);
+        if event.kind == "audit.note"
+            && event.payload["action"] == "model_not_sent"
+            && let Some(id) = event.payload["attempt_id"].as_str()
+        {
+            self.not_sent.insert(id.to_owned());
+        }
+        if event.kind == "request.snapshot"
+            && let Some(record) = frozen(&event.payload).transpose()
+        {
+            self.snapshots.insert(
+                event.event_id.to_string(),
+                ReminderSnapshot {
+                    session: event.session_id,
+                    seq: event.seq.parse().ok(),
+                    run: event.payload["run_id"].clone(),
+                    step: event.payload["step_id"].clone(),
+                    record,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        revisit: impl FnOnce(
+            &mut dyn FnMut(&JournalEvent) -> Result<(), RpcError>,
+        ) -> Result<(), RpcError>,
+    ) -> Result<(u32, u32), RpcError> {
+        if !self.snapshots.is_empty() {
+            self.streak = FailureStreak::default();
+            revisit(&mut |event| {
+                self.streak.observe_result(event);
+                if event.kind != "model.request.started"
+                    || event.payload["attempt_id"]
+                        .as_str()
+                        .is_some_and(|id| self.not_sent.contains(id))
+                {
+                    return Ok(());
+                }
+                let Some(snapshot) = event.payload["snapshot_event_id"]
+                    .as_str()
+                    .and_then(|id| self.snapshots.get(id))
+                else {
+                    return Ok(());
+                };
+                let record = snapshot.record.as_ref().map_err(Clone::clone)?;
+                if event.session_id != snapshot.session
+                    || event.payload["run_id"] != snapshot.run
+                    || event.payload["step_id"] != snapshot.step
+                    || record.consecutive_failures != self.streak.failures
+                    || event
+                        .seq
+                        .parse::<u64>()
+                        .ok()
+                        .zip(snapshot.seq)
+                        .is_none_or(|(e, s)| e <= s)
+                {
+                    return Err(invalid());
+                }
+                self.streak.reminded = self.streak.reminded.max(record.consecutive_failures);
+                Ok(())
+            })?;
+        }
+        Ok((self.streak.failures, self.streak.reminded))
+    }
+}
+
+pub(crate) fn state(history: &[JournalEvent]) -> Result<(u32, u32), RpcError> {
+    let mut reminders = ReminderHistory::default();
+    for event in history {
+        reminders.observe(event);
+    }
+    reminders.finish(|visitor| history.iter().try_for_each(visitor))
 }
 
 pub(crate) fn validate_snapshot(

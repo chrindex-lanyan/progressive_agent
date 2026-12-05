@@ -5,6 +5,32 @@ use crate::{
     images::{InputImageSource, LoadedImage},
 };
 
+#[derive(Default)]
+pub(crate) struct InputConsumption {
+    expected: HashMap<Uuid, Uuid>,
+}
+
+impl InputConsumption {
+    pub(crate) fn observe(&mut self, snapshot: &JournalEvent) -> std::result::Result<(), RpcError> {
+        if snapshot.kind != "request.snapshot" {
+            return Ok(());
+        }
+        for id in snapshot_input_ids(snapshot)? {
+            if self
+                .expected
+                .insert(id, snapshot.event_id)
+                .is_some_and(|previous| previous != snapshot.event_id)
+            {
+                return Err(RpcError::new(
+                    CONFLICT,
+                    "input appears in conflicting snapshots",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct PreparedAttachmentInput {
     record: InputRecord,
     encoded: String,
@@ -443,26 +469,18 @@ impl Storage {
         &mut self,
         session: Uuid,
     ) -> std::result::Result<(), RpcError> {
-        self.get_session(session)?;
-        let journal = self.verified_journal(session).map_err(storage_error)?;
-        let mut expected = HashMap::new();
-        for snapshot in journal
-            .iter()
-            .filter(|event| event.kind == "request.snapshot")
-        {
-            for id in snapshot_input_ids(snapshot)? {
-                if expected
-                    .insert(id, snapshot.event_id)
-                    .is_some_and(|previous| previous != snapshot.event_id)
-                {
-                    return Err(RpcError::new(
-                        CONFLICT,
-                        "input appears in conflicting snapshots",
-                    ));
-                }
-            }
-        }
+        let mut facts = InputConsumption::default();
+        self.visit_observed_journal(session, |event| facts.observe(event))?;
+        self.reconcile_observed_inputs(session, facts)
+    }
 
+    pub(crate) fn reconcile_observed_inputs(
+        &mut self,
+        session: Uuid,
+        facts: InputConsumption,
+    ) -> std::result::Result<(), RpcError> {
+        self.get_session(session)?;
+        let mut expected = facts.expected;
         let mut pending = Vec::new();
         let mut documents = input_documents::document_rows(&self.db, session, None)?;
         let mut document_consumers = Vec::with_capacity(documents.len());

@@ -219,7 +219,9 @@ fn journal_cache_live_windows_keep_title_and_append_index_checks() {
             )
             .unwrap();
     };
+    let recovery_version = store.recovery_version(session).unwrap().unwrap();
     set_title(&store, "different title");
+    assert!(store.recovery_version(session).unwrap().as_ref() != Some(&recovery_version));
     assert_eq!(
         store.event_tail(session, 1).unwrap_err().code,
         crate::wire::STORAGE_ERROR

@@ -441,6 +441,7 @@ struct Api {
 impl Api {
     fn new(endpoint: &str) -> Self {
         let http = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("HTTP client must build");
@@ -1610,6 +1611,35 @@ token_env = "PA_DEBUG_UI_TOKEN"
 }
 
 #[cfg(target_os = "linux")]
+fn stored_team_task(
+    db: &rusqlite::Connection,
+    workspace: &str,
+    session: &str,
+    team: &str,
+    task: &str,
+) -> Value {
+    db.query_row(
+        "SELECT t.status,t.assignment_mode,t.owner_member_id,t.revision,c.team_id,c.member_id,c.claimed_at,
+                (SELECT count(*) FROM team_task_dispatches WHERE task_id=t.id),
+                (SELECT count(*) FROM team_member_runs WHERE task_id=t.id),
+                (SELECT count(*) FROM team_completions WHERE task_id=t.id)
+         FROM team_tasks t JOIN teams g ON g.id=t.team_id
+         JOIN sessions s ON s.id=g.root_session_id
+         LEFT JOIN team_task_claims c ON c.task_id=t.id
+         WHERE t.id=?1 AND t.team_id=?2 AND s.id=?3 AND s.workspace_id=?4",
+        rusqlite::params![task, team, session, workspace],
+        |r| Ok(json!({
+            "status":r.get::<_, String>(0)?, "assignment_mode":r.get::<_, String>(1)?,
+            "owner_member_id":r.get::<_, Option<String>>(2)?, "revision":r.get::<_, u64>(3)?,
+            "marker_team":r.get::<_, Option<String>>(4)?, "marker_owner":r.get::<_, Option<String>>(5)?,
+            "claimed_at":r.get::<_, Option<String>>(6)?,
+            "history":[r.get::<_, i64>(7)?,r.get::<_, i64>(8)?,r.get::<_, i64>(9)?],
+        })),
+    )
+    .unwrap()
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sigterm_drains_admitted_team_claim_before_exit() {
     use std::io::Write;
@@ -1757,32 +1787,13 @@ async fn sigterm_drains_admitted_team_claim_before_exit() {
         session.as_str().unwrap(),
         created["workspace_id"].as_str().unwrap(),
     );
-    let stored_task = || {
-        db.query_row(
-            "SELECT t.status,t.assignment_mode,t.owner_member_id,t.revision,c.team_id,c.member_id,
-                    (SELECT count(*) FROM team_task_dispatches WHERE task_id=t.id),
-                    (SELECT count(*) FROM team_member_runs WHERE task_id=t.id),
-                    (SELECT count(*) FROM team_completions WHERE task_id=t.id)
-             FROM team_tasks t JOIN teams g ON g.id=t.team_id
-             JOIN sessions s ON s.id=g.root_session_id
-             LEFT JOIN team_task_claims c ON c.task_id=t.id
-             WHERE t.id=?1 AND t.team_id=?2 AND s.id=?3 AND s.workspace_id=?4",
-            rusqlite::params![task_id, team, session_id, workspace_id],
-            |r| Ok(json!({
-                "status":r.get::<_, String>(0)?, "assignment_mode":r.get::<_, String>(1)?,
-                "owner_member_id":r.get::<_, Option<String>>(2)?, "revision":r.get::<_, u64>(3)?,
-                "marker_team":r.get::<_, Option<String>>(4)?, "marker_owner":r.get::<_, Option<String>>(5)?,
-                "history":[r.get::<_, i64>(6)?,r.get::<_, i64>(7)?,r.get::<_, i64>(8)?],
-            })),
-        )
-        .unwrap()
-    };
+    let stored_task = || stored_team_task(&db, workspace_id, session_id, team, task_id);
     let before = stored_task();
     assert_eq!(
         before,
         json!({
             "status":"pending","assignment_mode":"manual","owner_member_id":null,"revision":task["revision"],
-            "marker_team":null,"marker_owner":null,"history":[0,0,0],
+            "marker_team":null,"marker_owner":null,"claimed_at":null,"history":[0,0,0],
         })
     );
     let stored_run = || -> (String, String, Option<String>, Option<String>, i64) {
@@ -1815,12 +1826,14 @@ async fn sigterm_drains_admitted_team_claim_before_exit() {
 
     // Drain may persist the suffix even if the independently stopped ingress cannot reply.
     let claimed = stored_task();
+    let claimed_at = claimed["claimed_at"].as_str().unwrap();
+    assert!(!claimed_at.is_empty());
     assert_eq!(
         claimed,
         json!({
             "status":"in_progress","assignment_mode":"manual","owner_member_id":claimant["id"],
             "revision":before["revision"].as_u64().unwrap()+1,"marker_team":team,
-            "marker_owner":claimant["id"],"history":[0,0,0],
+            "marker_owner":claimant["id"],"claimed_at":claimed_at,"history":[0,0,0],
         })
     );
     assert_eq!(stored_run(), started);
@@ -1850,4 +1863,226 @@ async fn sigterm_drains_admitted_team_claim_before_exit() {
     core.stop();
     core.assert_token_hidden();
     server.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn startup_on_cold_copy_releases_only_marked_team_claim() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    // Deliberately configure no Provider or SSH. All inputs are local, manual tasks.
+    let config = write_config(root, CoreConfig::default());
+    let token = new_token();
+    let mut seed = CoreProcess::spawn(&config, Some(&token), &token);
+    let api = Api::new(&seed.wait_ready());
+    let cookie = login_cookie(&api, &token).await;
+    let call = |id, method: &'static str, params| {
+        let (api, cookie) = (&api, &cookie);
+        async move {
+            ok_result(&rpc_json(api, cookie, &rpc_request(json!(id), method, params)).await).clone()
+        }
+    };
+    let created = call(
+        1,
+        "session.create",
+        json!({"operation_id":Uuid::new_v4(),"title":"cold startup fixture"}),
+    )
+    .await;
+    let session = created["id"].as_str().unwrap();
+    let workspace = created["workspace_id"].as_str().unwrap();
+    let claimant = call(
+        2,
+        "team.member.create",
+        json!({"session_id":session,"name":"claimant"}),
+    )
+    .await;
+    let assignee = call(
+        3,
+        "team.member.create",
+        json!({"session_id":session,"name":"assignee"}),
+    )
+    .await;
+    let pending = call(
+        4,
+        "team.task.save",
+        json!({"session_id":session,"subject":"only a queue claim"}),
+    )
+    .await;
+    let claim = call(
+        5,
+        "team.task.claim_next",
+        json!({"session_id":session,"member_id":claimant["id"]}),
+    )
+    .await;
+    assert_eq!(claim["id"], pending["id"]);
+    let unassigned = call(
+        6,
+        "team.task.save",
+        json!({"session_id":session,"subject":"explicit reservation"}),
+    )
+    .await;
+    let assigned = call(
+        7,
+        "team.task.save",
+        json!({
+            "session_id":session,"id":unassigned["id"],"expected_revision":unassigned["revision"],
+            "subject":unassigned["subject"],"status":"in_progress","owner_member_id":assignee["id"],
+        }),
+    )
+    .await;
+    assert_eq!(assigned["id"], unassigned["id"]);
+    assert_ne!(assigned["id"], claim["id"]);
+    assert_eq!(assigned["team_id"], claim["team_id"]);
+    let status = seed.terminate_and_wait(EXIT_TIMEOUT);
+    assert!(
+        status.success(),
+        "seed Core: {status}\n{}",
+        seed.logs_text()
+    );
+    seed.stop();
+    seed.assert_token_hidden();
+
+    let team = claim["team_id"].as_str().unwrap();
+    let task_ids = [&claim, &assigned].map(|task| task["id"].as_str().unwrap());
+    let snapshot = |data: &Path| {
+        let db = rusqlite::Connection::open_with_flags(
+            data.join("storage.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let tasks = task_ids.map(|id| stored_team_task(&db, workspace, session, team, id));
+        let mut query = db
+            .prepare("SELECT member_id,status,content FROM team_messages WHERE team_id=?1 AND role='system'")
+            .unwrap();
+        let events = query
+            .query_map([team], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(String, String, String)>>>()
+            .unwrap();
+        (tasks, events)
+    };
+    let source = root.join("data");
+    let backup = root.join("backup");
+    let restored = root.join("restored-data");
+    let baseline = snapshot(&source);
+    for (row, (receipt, owner)) in baseline
+        .0
+        .iter()
+        .zip([(&claim, &claimant), (&assigned, &assignee)])
+    {
+        assert_eq!(receipt["owner_member_id"], owner["id"]);
+        assert_eq!(row["status"], "in_progress");
+        assert_eq!(row["assignment_mode"], "manual");
+        for key in ["status", "assignment_mode", "owner_member_id", "revision"] {
+            assert_eq!(row[key], receipt[key]);
+        }
+        assert_eq!(row["history"], json!([0, 0, 0]));
+    }
+    assert_eq!(baseline.0[0]["marker_team"], team);
+    assert_eq!(baseline.0[0]["marker_owner"], claimant["id"]);
+    assert!(
+        baseline.0[0]["claimed_at"]
+            .as_str()
+            .is_some_and(|at| !at.is_empty())
+    );
+    for key in ["marker_team", "marker_owner", "claimed_at"] {
+        assert!(baseline.0[1][key].is_null());
+    }
+    assert!(baseline.1.is_empty());
+
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/offline_backup.py");
+    for (operation, input_flag, input, output) in [
+        ("backup", "--data-dir", &source, &backup),
+        ("restore", "--backup", &backup, &restored),
+    ] {
+        let result = Command::new("python3")
+            .args(["-I", "-B"])
+            .arg(&script)
+            .args([operation, input_flag])
+            .arg(input)
+            .arg("--output")
+            .arg(output)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{operation}: {result:?}");
+    }
+    for name in [
+        "instance.lock",
+        "storage.sqlite3-wal",
+        "storage.sqlite3-shm",
+    ] {
+        assert!(
+            !restored.join(name).exists(),
+            "restore copied live file {name}"
+        );
+    }
+    assert_eq!(snapshot(&backup), baseline);
+    assert_eq!(snapshot(&restored), baseline);
+
+    // Keep the same canonical, disposable workspace root to select the original
+    // workspace identity. Only the restored data directory is opened by Core.
+    let restore_config = root.join("restored.toml");
+    let text = fs::read_to_string(config).unwrap();
+    let rest = text.strip_prefix("data_dir = \"data\"\n").unwrap();
+    fs::write(
+        &restore_config,
+        format!("data_dir = \"restored-data\"\n{rest}"),
+    )
+    .unwrap();
+    let token = new_token();
+    let mut core = CoreProcess::spawn(&restore_config, Some(&token), &token);
+    let endpoint = core.wait_ready();
+    let pid = core.pid();
+    assert_ne!(wait_for_owned_plugin(pid, None, READY_TIMEOUT), pid);
+    let api = Api::new(&endpoint);
+    let cookie = login_cookie(&api, &token).await;
+    let reply = rpc_json(
+        &api,
+        &cookie,
+        &rpc_request(json!(8), "team.task.list", json!({"session_id":session})),
+    )
+    .await;
+
+    // Reconcile while Core is ready and still live: the write came from startup.
+    let (rows, events) = snapshot(&restored);
+    let mut released = baseline.0[0].clone();
+    released["status"] = json!("pending");
+    released["revision"] = json!(claim["revision"].as_u64().unwrap() + 1);
+    for key in [
+        "owner_member_id",
+        "marker_team",
+        "marker_owner",
+        "claimed_at",
+    ] {
+        released[key] = Value::Null;
+    }
+    assert_eq!(rows, [released, baseline.0[1].clone()]);
+    let [(member, status, content)] = events.as_slice() else {
+        panic!("expected one startup recovery event: {events:?}");
+    };
+    assert_eq!(member.as_str(), claimant["id"].as_str().unwrap());
+    assert_eq!(status, "delivered");
+    assert!(content.contains(task_ids[0]) && content.contains("startup recovery"));
+
+    let tasks = ok_result(&reply).as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    let find = |id: &str| tasks.iter().find(|task| task["id"] == id).unwrap();
+    assert_eq!(find(task_ids[1]), &assigned);
+    let current_claim = find(task_ids[0]);
+    assert_eq!(current_claim["team_id"], team);
+    assert_eq!(current_claim["subject"], claim["subject"]);
+    for key in ["status", "assignment_mode", "owner_member_id", "revision"] {
+        assert_eq!(current_claim[key], rows[0][key]);
+    }
+    assert_eq!(snapshot(&source), baseline);
+    assert_eq!(snapshot(&backup), baseline);
+    let status = core.terminate_and_wait(EXIT_TIMEOUT);
+    assert!(
+        status.success(),
+        "restored Core: {status}\n{}",
+        core.logs_text()
+    );
+    core.stop();
+    core.assert_token_hidden();
 }

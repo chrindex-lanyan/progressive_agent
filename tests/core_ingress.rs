@@ -1608,3 +1608,246 @@ token_env = "PA_DEBUG_UI_TOKEN"
     );
     assert!(!stderr.contains("core initialized"), "{stderr}");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigterm_drains_admitted_team_claim_before_exit() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = write_config(directory.path(), CoreConfig::default());
+    let key = directory.path().join("fixture-model.key");
+    fs::write(&key, "synthetic-team-sigterm-key").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&config).unwrap(),
+        r#"
+[catalog]
+ default = {{ provider_id = "loopback", model_id = "m" }}
+[catalog.providers.loopback]
+ name = "SIGTERM fixture"
+ profile = "open_ai"
+ base_url = "http://{}"
+ api_key_env = ""
+ api_key_file = {}
+[catalog.providers.loopback.models.m]
+ wire_model = "loopback"
+ context_window = 32768
+ max_output_tokens = 128"#,
+        listener.local_addr().unwrap(),
+        serde_json::to_string(&key).unwrap(),
+    )
+    .unwrap();
+    let (arrivals, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let mock = axum::Router::new().route(
+        "/chat/completions",
+        axum::routing::post(
+            move |headers: HeaderMap, axum::Json(request): axum::Json<Value>| {
+                assert!(
+                    headers
+                        .get("authorization")
+                        .is_some_and(|value| value == "Bearer synthetic-team-sigterm-key")
+                );
+                arrivals.send(request).unwrap();
+                std::future::pending::<axum::http::StatusCode>()
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let token = new_token();
+    let mut core = CoreProcess::spawn(&config, Some(&token), &token);
+    let endpoint = core.wait_ready();
+    let core_pid = core.pid();
+    assert_ne!(
+        wait_for_owned_plugin(core_pid, None, READY_TIMEOUT),
+        core_pid
+    );
+    let api = Api::new(&endpoint);
+    let cookie = login_cookie(&api, &token).await;
+    let call = |id, method: &'static str, params| {
+        let (api, cookie) = (&api, &cookie);
+        async move {
+            ok_result(&rpc_json(api, cookie, &rpc_request(json!(id), method, params)).await).clone()
+        }
+    };
+    let created = call(
+        1,
+        "session.create",
+        json!({"operation_id":Uuid::new_v4(),"title":"standalone shutdown"}),
+    )
+    .await;
+    let session = &created["id"];
+    let invoked = call(
+        2,
+        "team.member.create",
+        json!({"session_id":session,"name":"invoked"}),
+    )
+    .await;
+    let claimant = call(
+        3,
+        "team.member.create",
+        json!({"session_id":session,"name":"idle claimant"}),
+    )
+    .await;
+    let task = call(
+        4,
+        "team.task.save",
+        json!({"session_id":session,"subject":"eligible manual task"}),
+    )
+    .await;
+    assert_eq!(task["status"], "pending");
+    assert_eq!(task["assignment_mode"], "manual");
+    assert!(task["owner_member_id"].is_null());
+
+    let prompt = "hold this admitted batch before SIGTERM";
+    let batch = json!([
+        rpc_request(
+            json!(5),
+            "team.member.invoke",
+            json!({
+                "session_id":session,"member_id":invoked["id"],"input":prompt
+            })
+        ),
+        rpc_request(
+            json!(6),
+            "team.task.claim_next",
+            json!({
+                "session_id":session,"member_id":claimant["id"]
+            })
+        )
+    ]);
+    let reply = async {
+        // The standard Api::rpc helper requires a response; shutdown may close this one.
+        let response = api
+            .http
+            .post(api.url("/rpc"))
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/json")
+            .body(batch.to_string())
+            .send()
+            .await?;
+        Ok::<_, reqwest::Error>((response.status(), response.bytes().await?))
+    };
+    tokio::pin!(reply);
+    let model_request = tokio::select! {
+        early = &mut reply => panic!("admitted batch replied before shutdown: {early:?}"),
+        arrived = tokio::time::timeout(IO_TIMEOUT, requests.recv()) => arrived.unwrap().unwrap(),
+    };
+    assert_eq!(
+        model_request["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"],
+        prompt
+    );
+
+    let db = rusqlite::Connection::open_with_flags(
+        directory.path().join("data/storage.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (task_id, team, session_id, workspace_id) = (
+        task["id"].as_str().unwrap(),
+        task["team_id"].as_str().unwrap(),
+        session.as_str().unwrap(),
+        created["workspace_id"].as_str().unwrap(),
+    );
+    let stored_task = || {
+        db.query_row(
+            "SELECT t.status,t.assignment_mode,t.owner_member_id,t.revision,c.team_id,c.member_id,
+                    (SELECT count(*) FROM team_task_dispatches WHERE task_id=t.id),
+                    (SELECT count(*) FROM team_member_runs WHERE task_id=t.id),
+                    (SELECT count(*) FROM team_completions WHERE task_id=t.id)
+             FROM team_tasks t JOIN teams g ON g.id=t.team_id
+             JOIN sessions s ON s.id=g.root_session_id
+             LEFT JOIN team_task_claims c ON c.task_id=t.id
+             WHERE t.id=?1 AND t.team_id=?2 AND s.id=?3 AND s.workspace_id=?4",
+            rusqlite::params![task_id, team, session_id, workspace_id],
+            |r| Ok(json!({
+                "status":r.get::<_, String>(0)?, "assignment_mode":r.get::<_, String>(1)?,
+                "owner_member_id":r.get::<_, Option<String>>(2)?, "revision":r.get::<_, u64>(3)?,
+                "marker_team":r.get::<_, Option<String>>(4)?, "marker_owner":r.get::<_, Option<String>>(5)?,
+                "history":[r.get::<_, i64>(6)?,r.get::<_, i64>(7)?,r.get::<_, i64>(8)?],
+            })),
+        )
+        .unwrap()
+    };
+    let before = stored_task();
+    assert_eq!(
+        before,
+        json!({
+            "status":"pending","assignment_mode":"manual","owner_member_id":null,"revision":task["revision"],
+            "marker_team":null,"marker_owner":null,"history":[0,0,0],
+        })
+    );
+    let stored_run = || -> (String, String, Option<String>, Option<String>, i64) {
+        db.query_row(
+            "SELECT r.id,r.status,r.task_id,r.output,
+                    (SELECT count(*) FROM team_completions WHERE run_id=r.id)
+             FROM team_member_runs r WHERE r.team_id=?1 AND r.member_id=?2 AND r.input=?3",
+            rusqlite::params![team, invoked["id"].as_str().unwrap(), prompt],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap()
+    };
+    let started = stored_run();
+    assert_eq!(
+        (&*started.1, &started.2, &started.3, started.4),
+        ("running", &None, &None, 0)
+    );
+
+    let stop = tokio::task::spawn_blocking(move || {
+        let status = core.terminate_and_wait(EXIT_TIMEOUT);
+        (core, status)
+    });
+    let (stopped, receipt) = tokio::join!(stop, tokio::time::timeout(IO_TIMEOUT, &mut reply));
+    let (mut core, status) = stopped.unwrap();
+    assert!(
+        status.success(),
+        "Core did not exit cleanly: {status}\n{}",
+        core.logs_text()
+    );
+
+    // Drain may persist the suffix even if the independently stopped ingress cannot reply.
+    let claimed = stored_task();
+    assert_eq!(
+        claimed,
+        json!({
+            "status":"in_progress","assignment_mode":"manual","owner_member_id":claimant["id"],
+            "revision":before["revision"].as_u64().unwrap()+1,"marker_team":team,
+            "marker_owner":claimant["id"],"history":[0,0,0],
+        })
+    );
+    assert_eq!(stored_run(), started);
+    match receipt.expect("ingress response or disconnect deadline") {
+        Ok((StatusCode::OK, body)) => {
+            let batch: Value = serde_json::from_slice(&body).unwrap();
+            let [invocation, claim] = batch.as_array().unwrap().as_slice() else {
+                panic!("unexpected batch receipt: {batch}");
+            };
+            assert_eq!(invocation["id"], 5);
+            assert!(invocation["error"].is_object());
+            assert_eq!(claim["id"], 6);
+            let receipt = ok_result(claim);
+            assert_eq!(receipt["id"], task["id"]);
+            assert_eq!(receipt["team_id"], task["team_id"]);
+            for key in ["status", "assignment_mode", "owner_member_id", "revision"] {
+                assert_eq!(receipt[key], claimed[key]);
+            }
+        }
+        Ok((code, _)) => assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE),
+        Err(error) => assert!(error.is_request() || error.is_body(), "{error}"),
+    }
+    assert!(
+        requests.try_recv().is_err(),
+        "unexpected second model request"
+    );
+    core.stop();
+    core.assert_token_hidden();
+    server.abort();
+}

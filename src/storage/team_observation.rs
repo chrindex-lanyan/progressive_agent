@@ -68,6 +68,8 @@ struct Run {
     status: String,
     task_id: Option<Uuid>,
     dispatch_id: Option<Uuid>,
+    dispatch_attempt: Option<u64>,
+    step_usage: Option<StepUsage>,
     steps: Option<u64>,
     requests: Option<u64>,
     tool_calls: Option<u64>,
@@ -75,6 +77,12 @@ struct Run {
     usage_tokens: Option<u64>,
     created_at: String,
     finished_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct StepUsage {
+    prepared: u64,
+    reported: u64,
 }
 
 #[derive(Serialize)]
@@ -247,18 +255,38 @@ impl Storage {
         let mut stmt = self
             .db
             .prepare(
-                "SELECT id,status,task_id,dispatch_id,
-                    CASE WHEN limits_json IS NOT NULL OR steps_used>0 THEN steps_used END,
-                    CASE WHEN limits_json IS NOT NULL OR requests_used>0 THEN requests_used END,
-                    CASE WHEN limits_json IS NOT NULL OR tools_used>0 THEN tools_used END,
-                    CASE WHEN active_ms>0 OR (limits_json IS NOT NULL AND finished_at IS NOT NULL)
-                         THEN active_ms END,
-                    CASE WHEN finished_at IS NOT NULL AND json_valid(usage_json) THEN
-                         CASE WHEN json_type(usage_json,'$.total_tokens')='integer'
-                              THEN usage_json -> '$.total_tokens' END END,
-                    created_at,finished_at
-             FROM team_member_runs WHERE team_id=?1 AND member_id=?2
-             ORDER BY created_at DESC,id DESC LIMIT 10",
+                "WITH recent AS (
+                   SELECT id,status,task_id,dispatch_id,
+                     CASE WHEN limits_json IS NOT NULL OR steps_used>0 THEN steps_used END AS steps,
+                     CASE WHEN limits_json IS NOT NULL OR requests_used>0 THEN requests_used END AS requests,
+                     CASE WHEN limits_json IS NOT NULL OR tools_used>0 THEN tools_used END AS tool_calls,
+                     CASE WHEN active_ms>0 OR (limits_json IS NOT NULL AND finished_at IS NOT NULL)
+                          THEN active_ms END AS active_ms,
+                     CASE WHEN finished_at IS NOT NULL AND json_valid(usage_json) THEN
+                          CASE WHEN json_type(usage_json,'$.total_tokens')='integer'
+                               THEN usage_json -> '$.total_tokens' END END AS last_tokens,
+                     created_at,finished_at,tools
+                   FROM team_member_runs WHERE team_id=?1 AND member_id=?2
+                   ORDER BY created_at DESC,id DESC LIMIT 10
+                 ), step_reports AS (
+                   SELECT s.run_id,
+                     CASE WHEN s.completed_at IS NOT NULL AND json_valid(s.usage_json) THEN
+                          CASE WHEN json_type(s.usage_json,'$.total_tokens')='integer'
+                               THEN s.usage_json -> '$.total_tokens' END END AS total
+                   FROM recent r CROSS JOIN team_member_steps AS s INDEXED BY team_member_steps_run
+                     ON s.run_id=r.id AND s.team_id=?1 AND s.member_id=?2
+                 ), coverage AS (
+                   SELECT run_id,COUNT(*) AS prepared,
+                     -- Compare the decimal text because SQLite integers stop at i64::MAX.
+                     COUNT(*) FILTER (WHERE total GLOB '[0-9]*' AND (length(total)<20 OR
+                       (length(total)=20 AND total<='18446744073709551615'))) AS reported
+                   FROM step_reports GROUP BY run_id
+                 )
+                 SELECT r.*,d.attempt,COALESCE(c.prepared,0),COALESCE(c.reported,0)
+                 FROM recent r LEFT JOIN coverage c ON c.run_id=r.id
+                 LEFT JOIN team_task_dispatches d ON d.id=r.dispatch_id AND d.run_id=r.id
+                      AND d.task_id=r.task_id AND d.team_id=?1 AND d.member_id=?2
+                 ORDER BY r.created_at DESC,r.id DESC",
             )
             .map_err(storage_error)?;
         let rows = stmt
@@ -268,6 +296,15 @@ impl Storage {
                     status: row.get(1)?,
                     task_id: optional_uuid_column(row, 2)?,
                     dispatch_id: optional_uuid_column(row, 3)?,
+                    dispatch_attempt: row.get(12)?,
+                    step_usage: if row.get::<_, bool>(11)? {
+                        Some(StepUsage {
+                            prepared: row.get(13)?,
+                            reported: row.get(14)?,
+                        })
+                    } else {
+                        None
+                    },
                     steps: row.get(4)?,
                     requests: row.get(5)?,
                     tool_calls: row.get(6)?,

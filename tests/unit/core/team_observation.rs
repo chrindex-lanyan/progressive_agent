@@ -415,6 +415,8 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
     let (session, team, _, member, other) = f.seed_team();
     let message = Uuid::new_v4();
     f.message(team, member, message, "user", "readable");
+    let task = Uuid::new_v4();
+    let dispatch = Uuid::new_v4();
     for n in 1..=12 {
         let run = Uuid::from_u128(n).to_string();
         let newer_running = n == 12;
@@ -423,12 +425,70 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
         } else {
             Some(r#"{"completion_tokens":0,"private":"REDACT-ME"}"#)
         };
-        f.db.execute("INSERT INTO team_member_runs(id,team_id,member_id,status,input,output,usage_json,user_message_id,created_at,finished_at,steps_used,requests_used,tools_used,active_ms,limits_json)
-            VALUES(?1,?2,?3,?4,'REDACT-ME','REDACT-ME',?5,?6,?7,?8,?9,?9,?9,?10,?11)",
-            params![run,team.to_string(),member.to_string(),if newer_running {"running"} else {"completed"},usage,message.to_string(),AT,(!newer_running).then_some(AT),if n >= 11 {2} else {0},if n == 11 {345} else {0},(n >= 11).then_some("{}")]).unwrap();
+        f.db.execute("INSERT INTO team_member_runs(id,team_id,member_id,status,input,output,usage_json,user_message_id,created_at,finished_at,steps_used,requests_used,tools_used,active_ms,limits_json,tools)
+            VALUES(?1,?2,?3,?4,'REDACT-ME','REDACT-ME',?5,?6,?7,?8,?9,?9,?9,?10,?11,?12)",
+            params![run,team.to_string(),member.to_string(),if newer_running {"running"} else {"completed"},usage,message.to_string(),AT,(!newer_running).then_some(AT),if n >= 11 {2} else {0},if n == 11 {345} else {0},(n >= 11).then_some("{}"),n>=11]).unwrap();
         f.db.execute("INSERT INTO team_member_tool_calls(id,team_id,member_id,run_id,step_index,provider_tool_id,tool_name,arguments_raw,status,result_json,created_at,finished_at)
             VALUES(?1,?2,?3,?1,1,'REDACT-ME','test_tool','REDACT-ME','result','{\"x\":\"REDACT-ME\"}',?4,?4)",
             params![run,team.to_string(),member.to_string(),AT]).unwrap();
+    }
+    let finished_run = Uuid::from_u128(11).to_string();
+    f.db.execute(
+        "INSERT INTO team_tasks(id,team_id,subject,status,created_at,updated_at)
+        VALUES(?1,?2,'test','completed',?3,?3)",
+        params![task.to_string(), team.to_string(), AT],
+    )
+    .unwrap();
+    f.db.execute(
+        "UPDATE team_member_runs SET task_id=?1,dispatch_id=?2,attempt=2 WHERE id=?3",
+        params![task.to_string(), dispatch.to_string(), finished_run],
+    )
+    .unwrap();
+    f.db.execute(
+        "INSERT INTO team_task_dispatches(id,team_id,task_id,member_id,run_id,status,
+        process_epoch,owner_generation,attempt,created_at,updated_at)
+        VALUES(?1,?2,?3,?4,?5,'completed','test',1,2,?6,?6)",
+        params![
+            dispatch.to_string(),
+            team.to_string(),
+            task.to_string(),
+            member.to_string(),
+            finished_run,
+            AT
+        ],
+    )
+    .unwrap();
+
+    // The settled run's last 731-token report is also its final step receipt.
+    // The next run has one zero-token report and one prepared step awaiting a receipt.
+    for (run, step, usage, completed) in [
+        (11, 1, Some(r#"{"total_tokens":-1}"#), true),
+        (
+            11,
+            2,
+            Some(r#"{"total_tokens":731,"private":"REDACT-ME"}"#),
+            true,
+        ),
+        (12, 1, Some(r#"{"total_tokens":0}"#), true),
+        (12, 2, None, false),
+    ] {
+        f.db.execute(
+            "INSERT INTO team_member_steps(id,team_id,member_id,run_id,step_index,request_json,
+            request_sha256,model_selection_json,tools_json,usage_json,created_at,completed_at)
+            VALUES(?1,?2,?3,?4,?5,'REDACT-ME',?6,'{}','[]',?7,?8,?9)",
+            params![
+                Uuid::new_v4().to_string(),
+                team.to_string(),
+                member.to_string(),
+                Uuid::from_u128(run).to_string(),
+                step,
+                "0".repeat(64),
+                usage,
+                AT,
+                completed.then_some(AT)
+            ],
+        )
+        .unwrap();
     }
     let version = || {
         f.db.pragma_query_value(None, "data_version", |row| row.get::<_, u64>(0))
@@ -445,12 +505,16 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
     assert_eq!(runs[0]["status"], "running");
     assert!(runs[0]["active_ms"].is_null());
     assert!(runs[0]["usage_tokens"].is_null());
+    assert_eq!(runs[0]["step_usage"], json!({"prepared":2,"reported":1}));
+    assert!(runs[0]["dispatch_attempt"].is_null());
     assert_eq!(
         runs[1],
-        json!({"run_id":Uuid::from_u128(11),"status":"completed","task_id":null,"dispatch_id":null,
+        json!({"run_id":Uuid::from_u128(11),"status":"completed","task_id":task,"dispatch_id":dispatch,
+        "dispatch_attempt":2,"step_usage":{"prepared":2,"reported":1},
         "steps":2,"requests":2,"tool_calls":2,"active_ms":345,"usage_tokens":731,"created_at":AT,"finished_at":AT})
     );
     assert!(runs[2]["usage_tokens"].is_null());
+    assert!(runs[2]["step_usage"].is_null());
     assert!(runs[2]["steps"].is_null());
     assert_eq!(
         calls[0],

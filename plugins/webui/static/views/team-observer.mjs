@@ -13,6 +13,13 @@ const count = raw => Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : '不�
 const stateLabel = raw => ({active:'活跃',idle:'空闲',busy:'忙碌',running:'运行中',completed:'已完成',failed:'失败',stopped:'已停止',orphaned:'失联'})[raw] ?? value(raw);
 const eligible = member => member?.role === 'member' && typeof member.id === 'string' && !!member.id;
 
+function stepUsageLabel(usage) {
+  if (usage == null) return '逐步用量记录不可得';
+  if (usage.prepared === 0) return '已准备步骤 0';
+  const percent = Math.round(10_000 * usage.reported / usage.prepared) / 100;
+  return '已准备步骤中报告总 token 的比例 ' + count(usage.reported) + '/' + count(usage.prepared) + '（' + percent + '%）';
+}
+
 export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, onPage, clock = globalThis}) {
   const dialog = $('team-member-observer');
   const select = $('team-observer-member');
@@ -153,11 +160,13 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       return item;
     });
     renderRows(runs, dto.runs, '暂无运行记录。', run => row(stateLabel(run.status), [
-      '运行：' + value(run.run_id) + ' · 任务：' + value(run.task_id) + ' · 派发：' + value(run.dispatch_id),
+      '运行：' + value(run.run_id) + ' · 任务：' + value(run.task_id) + ' · 派发：' + value(run.dispatch_id)
+        + (run.dispatch_attempt == null ? '' : ' · 第 ' + count(run.dispatch_attempt) + ' 次任务派发'),
       '创建：' + (formatLocalTime(run.created_at) ?? '不可得') + ' · 结束：' + (formatLocalTime(run.finished_at) ?? '不可得'),
       '步骤：' + count(run.steps) + ' · 请求：' + count(run.requests) + ' · 工具调用：' + count(run.tool_calls)
         + ' · 活跃耗时 (ms)：' + count(run.active_ms),
-      '用量（最后结算报告，非整轮合计）：' + count(run.usage_tokens),
+      stepUsageLabel(run.step_usage),
+      '末次结算总 token ' + (run.usage_tokens != null ? count(run.usage_tokens) : run.finished_at ? '未报告' : '尚无结算记录'),
     ]));
     renderRows(tools, dto.tools, '暂无工具记录。', tool => row(value(tool.name) + ' · ' + stateLabel(tool.status), [
       '运行：' + value(tool.run_id) + ' · 创建：' + (formatLocalTime(tool.created_at) ?? '不可得') + ' · 结束：' + (formatLocalTime(tool.finished_at) ?? '不可得'),

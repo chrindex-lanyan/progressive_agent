@@ -85,13 +85,15 @@ test('capability and member gating; opening an archived member reads only that m
 test('one page at a time, latest and same-page refresh; exact safe field rendering',async()=>{
   const f=fixture(); await f.team.load(); f.entry('a').onclick();
   const latest=Array.from({length:64},(_,i)=>message('m'+i,i===0?'<img src=x onerror=alert(1)>':'latest-'+i,i===0));
-  f.reads[0].resolve(dto({messages:latest,next:'m0',runs:[{run_id:'run',status:'completed',steps:0,requests:null,active_ms:null,usage_tokens:12,input:'PRIVATE'}],
+  f.reads[0].resolve(dto({messages:latest,next:'m0',runs:[{run_id:'run',status:'completed',steps:10_000,requests:10_000,active_ms:null,usage_tokens:12,
+    dispatch_attempt:2,step_usage:{prepared:10_000,reported:9_999},input:'PRIVATE'}, {run_id:'old',steps:0,finished_at:'2026-11-24T04:00:00Z',step_usage:null}],
     tools:[{run_id:'run',name:'kb.search',status:'completed',params:'PRIVATE',output:'PRIVATE'}]})); await settle();
   assert.equal(f.get('history').children.length,64);
   assert.match(f.get('history').textContent,/<img src=x onerror=alert\(1\)>.*正文已截断/);
   assert.equal(descendants(f.get('history')).some(node=>node.tagName==='IMG'),false);
   assert.match(f.get('runs').textContent,/步骤：0 · 请求：不可得 · 工具调用：不可得 · 活跃耗时 \(ms\)：不可得/);
-  assert.match(f.get('runs').textContent,/最后结算报告，非整轮合计）：12/);
+  assert.match(f.get('runs').children[0].textContent,/第 2 次任务派发.*9999\/10000（99\.99%）.*末次结算总 token 12/);
+  assert.match(f.get('runs').children[1].textContent,/逐步用量记录不可得.*末次结算总 token 未报告/);
   assert.match(f.get('tools').textContent,/kb\.search/);
   assert.doesNotMatch(f.get('tools').textContent+f.get('runs').textContent,/PRIVATE/);
   const paged=f.get('older').onclick();

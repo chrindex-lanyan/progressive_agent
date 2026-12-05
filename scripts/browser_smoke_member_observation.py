@@ -12,7 +12,7 @@ def member_observation_reply(n, body):
     last = messages[-1] if messages else {}
     expected = f'TO-01 fixture input {n}'
     base.require(n <= 7 and last.get('role') == 'user' and last.get('content') == expected
-                 and not body.get('tools'), 'unexpected model call in member observation fixture')
+                 and bool(body.get('tools')) == (n == 4), 'unexpected model call in member observation fixture')
     # Enough persisted text for a second page without dozens of model calls.
     content = f'TO-01 fixture answer {n}\n' + ('local data ' * 3100 if n < 5 else 'second member')
     return n, {'role': 'assistant', 'content': content}, 'stop'
@@ -49,7 +49,7 @@ def exercise_member_observation(ui, endpoint, token, report, observe, fixture):
                for name in ['Observer A', 'Observer B']]
     for n in range(1, 6):
         member = members[0 if n < 5 else 1]
-        api.rpc('team.member.invoke', dict(common, member_id=member, input=f'TO-01 fixture input {n}'))
+        api.rpc('team.member.invoke', dict(common, member_id=member, input=f'TO-01 fixture input {n}', tools=n == 4))
     with fixture.lock:
         base.require(fixture.count == 5 and fixture.errors == 0 and fixture.rejected == 0, 'fixture invokes did not complete')
     latest = api.rpc('team.member.observe', dict(common, member_id=members[0]))
@@ -57,6 +57,11 @@ def exercise_member_observation(ui, endpoint, token, report, observe, fixture):
     base.require(cursor and len(latest['runs']) == 4 and latest['runs'][0]['status'] == 'completed'
                  and any(message['truncated'] for message in latest['history']['messages']),
                  'real member observation did not supply run evidence and a clipped, pageable history')
+    step_run = latest['runs'][0]
+    base.require(step_run['step_usage'] == {'prepared': 1, 'reported': 0}
+                 and step_run['usage_tokens'] is None and step_run['dispatch_attempt'] is None
+                 and all(run['step_usage'] is None for run in latest['runs'][1:]),
+                 'tool-step coverage or missing single-turn evidence is incorrect')
     api.rpc('team.member.observe', {'session_id': second, 'member_id': members[0]}, denied=True)
     api.rpc('team.member.observe', dict(common, member_id=members[1], before_message_id=cursor), denied=True)
 
@@ -76,7 +81,9 @@ def exercise_member_observation(ui, endpoint, token, report, observe, fixture):
              "const h=q('#team-observer-history');return !!q('#team-member-observer[open]')"
              " && h?.textContent.includes('TO-01 fixture answer 4') && !h.textContent.includes('TO-01 fixture answer 5')"
              " && h.textContent.includes('正文已截断') && q('#team-observer-runs')?.children.length===4"
-             " && q('#team-observer-runs').textContent.includes('不可得')"
+             " && q('#team-observer-runs').firstElementChild.textContent.includes('0/1（0%）')"
+             " && q('#team-observer-runs').textContent.includes('逐步用量记录不可得')"
+             " && q('#team-observer-runs').textContent.includes('末次结算总 token 未报告')"
              " && q('#team-observer-older')?.getAttribute('aria-disabled')==='false';})()")
     ui.click('#team-observer-older')
     ui.check('older history replaces the page', "document.querySelector('#team-observer-history')?.textContent.includes('TO-01 fixture answer 1')"
@@ -148,5 +155,5 @@ def exercise_member_observation(ui, endpoint, token, report, observe, fixture):
                      'opening, refreshing or switching observer started execution')
     report['member_observation'] = {'switch_preserved_parent': True, 'scoped_cursor_rejected': True,
                                     'older_page_checked': True, 'fixture_invocations': 7,
-                                    'live_refresh_checked': True, 'reconnect_checked': True, 'deep_link_reload_checked': True,
+                                    'step_usage_checked': True, 'live_refresh_checked': True, 'reconnect_checked': True, 'deep_link_reload_checked': True,
                                     'model_calls_caused_by_observation': 0}

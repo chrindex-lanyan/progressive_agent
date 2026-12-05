@@ -33,7 +33,9 @@ struct Arguments {
     /// Run multi-workspace Core without starting its GUI/ingress.
     #[arg(long, conflicts_with_all = ["check_config", "workbench_worker", "verify_export", "asset_gc", "workspace_relocate", "workspace_identities", "session_retention", "workspace_rpc"])]
     headless: bool,
-    /// Compatibility only: start one old-style workspace and ingress over stdio.
+    /// Run a standalone, single-workspace Core with a separate managed ingress.
+    ///
+    /// Its transport follows [ingress].transport (stdio by default; loopback if configured).
     #[arg(long, conflicts_with_all = ["headless", "workspace_state", "workbench_worker", "workspace_rpc", "check_config", "verify_export", "asset_gc", "workspace_relocate", "workspace_identities", "session_retention"])]
     legacy_single_workspace: bool,
     /// Private Core workspace state directory (alternative to the [workspaces] TOML section).

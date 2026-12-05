@@ -195,7 +195,7 @@ Linux 临时文件实验中，2,000 次快速等长写有 1,999 次前后代际�
 | Linux `--headless` / 手动 Workbench | Core 不自动启动 WebUI；[同账号可单独启动 WebUI](development.md#workbench-run)，用 `--workbench-connect` 接入已运行的私有 socket，不读受管引导、不依附受管 UI 子进程的生命周期。`--workspace-rpc` 是[该 socket 的本地命令行客户端](../src/main.rs#L912-L974)，不是 HTTP 服务。 | 保留独立启动、关闭及重连后的原工作区和会话；共享业务路径不等于共享启动监督。 |
 | `--legacy-single-workspace` / 非 Linux 源码分支 | [同版单工作区](../src/main.rs#L316-L335)不建工作区 socket，走[独立 Core 的受管入口](../src/main.rs#L576-L588)：所选管道或认证回环同时承载控制、业务与事件。非 Linux 的无该标志普通启动，须有显式工作区目录、已有库或生效的工作区设置，才落入此拓扑；[多工作区及本地 socket 命令](../src/main.rs#L977-L990)和[手动 WebUI 入口](../plugins/webui/src/transport.rs#L1541-L1548)仅限 Linux。 | 保留现有分支，不把“旧”当作混版兼容。不外推平台承诺：[当前打包只支持 Linux](development.md#targets)，x86_64 GNU/musl 有记录，arm64 只有映射。 |
 
-**启动错误要区分拓扑。** [独立单工作区](../src/host.rs#L142-L151)首次 ingress 启动失败会返回错误；[Linux 工作区宿主](../src/host.rs#L289-L342)已先提供本地服务，UI 失败后会报告、按预算重试，Core 不随之退出。不能把 [FR-SYS-18 的首次 ingress 失败要求](requirement/spec-20261031.md#fr-sys-18)跨拓扑写成现行行为；本次审查不改变任一种错误语义。`--legacy-single-workspace` [帮助文字](../src/main.rs#L33-L38)所说的 stdio 也不是选择器。
+**启动错误要区分拓扑。** [独立单工作区](../src/host.rs#L142-L151)首次 ingress 启动失败会返回错误；[Linux 工作区宿主](../src/host.rs#L289-L342)已先提供本地服务，UI 失败后会报告、按预算重试，Core 不随之退出。不能把 [FR-SYS-18 的首次 ingress 失败要求](requirement/spec-20261031.md#fr-sys-18)跨拓扑写成现行行为；本次审查不改变任一种错误语义。`--legacy-single-workspace` 的[长帮助](../src/main.rs#L36-L40)明确该标志只选单工作区拓扑，受管 ingress 的载体仍由 [`[ingress].transport`](../config/example.toml#L180-L190) 配置。
 
 **本次隔离补证。** 用同一个 Linux Core 调试构件、两份全新临时目录、同一不可解析的显式 ingress 命令、默认 stdio 和 `restart_attempts = 0`。单工作区退出码为 1、无工作区 socket；Linux 普通启动报 UI 启动失败后，在私有 socket 上仍返回空的 `workbench.list`，最终正常退出并回收 socket。未启动浏览器或工作区 worker，也不把这个用例当成业务恢复测试。
 

@@ -717,7 +717,7 @@ test('prearchive entry preserves loaded KB drafts and never refreshes an existin
   });
 });
 
-test('workspace KB entry preserves the current draft until a scope change is accepted', async t => {
+test('settings and workspace KB entries preserve drafts until a scope change is accepted', async t => {
   const f = fixture(t, KB_CAPABILITIES);
   f.view.sync();
   const entry = f.node('workspace-lifecycle-kb');
@@ -730,14 +730,20 @@ test('workspace KB entry preserves the current draft until a scope change is acc
   f.view.close();
   await entry.onclick();
   assert.equal(f.node('settings-kb-item-body').value, 'unsaved edit');
-  f.node('settings-kb-scope').value = 'global';
-  f.node('settings-kb-scope').onchange();
-  for (let n=0; n<30 && f.view.kbView.isBusy(); n++) await settle();
-  assert.equal(f.view.kbView.isBusy(), false);
-  f.node('settings-kb-item-body').value = 'global draft';
-  f.view.close();
+  const globalEntry = f.node('settings-global-kb');
   const previous = globalThis.confirm;
   t.after(() => { if (previous) globalThis.confirm = previous; else delete globalThis.confirm; });
+  globalThis.confirm = () => false;
+  await globalEntry.onclick();
+  assert.equal(f.node('settings-kb-item-body').value, 'unsaved edit');
+  assert.equal(f.view.kbView.scope(), 'workspace');
+  globalThis.confirm = () => true;
+  await globalEntry.onclick();
+  assert.equal(f.view.kbView.scope(), 'global');
+  f.node('settings-kb-item-body').value = 'global draft';
+  await globalEntry.onclick();
+  assert.equal(f.node('settings-kb-item-body').value, 'global draft');
+  f.view.close();
   globalThis.confirm = () => false;
   await entry.onclick();
   assert.equal(f.view.kbView.scope(), 'global');

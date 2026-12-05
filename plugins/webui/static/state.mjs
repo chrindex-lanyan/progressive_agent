@@ -94,6 +94,15 @@ export function pendingApprovalId(s) {
   return id&&!isTerminalApprovalStatus(approvalChecks(s)?.get(id)?.result)?id:null;
 }
 const SESSION_HASH_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function memberPageHash(parent, member, before = null) {
+  if (!parent || !SESSION_HASH_ID.test(member) || (before !== null && !SESSION_HASH_ID.test(before))) return parent;
+  return parent + '&member=' + member.toLowerCase() + (before ? '&before=' + before.toLowerCase() : '');
+}
+export function memberPageFromHash(hash) {
+  const match = /^(#(?:workspace=[^&]+&)?session=[^&]+)&member=([^&]+)(?:&before=([^&]+))?$/i.exec(hash ?? '');
+  if (!match || !SESSION_HASH_ID.test(match[2]) || (match[3] && !SESSION_HASH_ID.test(match[3]))) return null;
+  return {parent:match[1].toLowerCase(), member:match[2].toLowerCase(), before:match[3]?.toLowerCase() ?? null};
+}
 export function sessionHash(id) {
   return typeof id === 'string' && SESSION_HASH_ID.test(id) ? '#session=' + id.toLowerCase() : '';
 }
@@ -103,7 +112,7 @@ export function sessionFromHash(hash, sessions) {
   return sessions.find(session => typeof session?.id === 'string' && session.id.toLowerCase() === wanted) ?? null;
 }
 export function sessionIdFromHash(hash) {
-  const match=/^#session=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(String(hash??''));
+  const match=/^#session=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(memberPageFromHash(hash)?.parent ?? String(hash??''));
   return match?match[1].toLowerCase():null;
 }
 export function selectSession(s,session) {

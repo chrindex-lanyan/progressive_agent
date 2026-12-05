@@ -1,4 +1,4 @@
-import {operationId,sessionIdFromHash} from './state.mjs';
+import {memberPageFromHash,operationId,sessionIdFromHash} from './state.mjs';
 import {humanizeError} from './rpc.mjs';
 import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
@@ -12,7 +12,7 @@ export function workspaceHash(workspace,session){
 }
 
 export function parseWorkspaceHash(hash){
-  const match=/^#workspace=([^&]+)(?:&session=([^&]+))?$/.exec(hash??'');
+  const match=/^#workspace=([^&]+)(?:&session=([^&]+))?$/.exec(memberPageFromHash(hash)?.parent ?? hash ?? '');
   if(!match)return null;
   const workspace=workspaceId(match[1]),session=workspaceId(match[2]);
   return workspace&&(!match[2]||session)?{workspace,session}:null;

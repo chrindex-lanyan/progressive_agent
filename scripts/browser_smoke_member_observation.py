@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import browser_smoke as base
 from browser_smoke_api import Api
+from browser_smoke_session_controls import reload_session_document
 
 
 def member_observation_reply(n, body):
@@ -80,6 +81,9 @@ def exercise_member_observation(ui, endpoint, token, report, observe, fixture):
     ui.click('#team-observer-older')
     ui.check('older history replaces the page', "document.querySelector('#team-observer-history')?.textContent.includes('TO-01 fixture answer 1')"
              " && !document.querySelector('#team-observer-history').textContent.includes('TO-01 fixture answer 4')")
+    older_link = ui.js('return location.href')
+    base.require(older_link.endswith(f'#session={session}&member={members[0]}&before={cursor}'),
+                 'older page link must identify the parent, selected member and its position')
     ui.click('#team-observer-latest')
     ui.check('return to latest page', "document.querySelector('#team-observer-history')?.textContent.includes('TO-01 fixture answer 4')")
     ui.select('#team-observer-member', members[1])
@@ -127,10 +131,22 @@ def exercise_member_observation(ui, endpoint, token, report, observe, fixture):
     ui.check('return keeps parent identity and unsent draft', "!document.querySelector('#team-member-observer[open]')"
              " && document.querySelector('#composer-input')?.value==='Unsent parent draft'"
              " && document.querySelector('#session-list .is-selected')?.dataset.sessionId===" + json.dumps(session))
+    ui.driver.navigate(older_link)
+    reload_session_document(ui)
+    ui.check('reloading the member link restores its parent, member and older page',
+             "location.href === " + json.dumps(older_link)
+             + " && !!document.querySelector('#team-member-observer[open]')"
+             + " && document.querySelector('#team-observer-member').value === " + json.dumps(members[0])
+             + " && document.querySelector('#team-observer-newer').getAttribute('aria-disabled') === 'true'"
+             + " && document.querySelector('#team-observer-latest').getAttribute('aria-disabled') === 'false'"
+             + " && document.querySelector('#session-list .is-selected')?.dataset.sessionId === " + json.dumps(session)
+             + " && document.querySelector('#team-observer-history').textContent.includes('TO-01 fixture answer 1')")
+    ui.click('#team-observer-close')
+    ui.check('closing restored observation returns to the parent URL', 'location.hash === ' + json.dumps(f'#session={session}'))
     with fixture.lock:
         base.require(fixture.count == 7 and fixture.errors == 0 and fixture.rejected == 0,
                      'opening, refreshing or switching observer started execution')
     report['member_observation'] = {'switch_preserved_parent': True, 'scoped_cursor_rejected': True,
                                     'older_page_checked': True, 'fixture_invocations': 7,
-                                    'live_refresh_checked': True, 'reconnect_checked': True,
+                                    'live_refresh_checked': True, 'reconnect_checked': True, 'deep_link_reload_checked': True,
                                     'model_calls_caused_by_observation': 0}

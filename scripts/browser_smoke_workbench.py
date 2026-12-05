@@ -544,7 +544,9 @@ def exercise_local_overlay(driver, api, endpoint, token, parent, project, siblin
                  'sharing the Provider catalog must not share workspace sessions')
 
 
-def open_global_team_default(ui, enabled, workspace_path=None):
+def open_global_team_default(ui, enabled, workspace_path=None, revision=None):
+    if not ui.js("return !!window.smokeObservations"):
+        observe(ui)
     ui.menu_click('#settings-btn')
     if workspace_path is None:
         condition(ui, 'single settings dialog unlocks global settings tabs and gates only kb without an active worker',
@@ -552,7 +554,7 @@ def open_global_team_default(ui, enabled, workspace_path=None):
                   "document.querySelectorAll('#settings-btn').length === 1 && "
                   "document.querySelector('.topbar #settings-btn') && "
                   "!document.querySelector('#session-sidebar #settings-btn,#global-settings-btn,#global-settings-dialog') && "
-                  "!document.querySelector('#settings-no-workspace').hidden && "
+                  "!document.querySelector('#settings-no-workspace').hidden && document.querySelector('#settings-global-kb').hidden && "
                   "['global','provider','ingress','runtime','prompts','tools','archive','system'].every(tab => {"
                   "const button = document.querySelector('#settings-tab-' + tab); return !!button && !button.hidden && !button.disabled;"
                   "}) && !document.querySelector('#settings-tab-kb').hidden && document.querySelector('#settings-tab-kb').disabled")
@@ -568,6 +570,9 @@ def open_global_team_default(ui, enabled, workspace_path=None):
     condition(ui, 'global team default loaded in the settings dialog',
               f"!{field}.disabled && {field}.checked === {json.dumps(enabled)} && "
               f"{field}.closest('dialog').id === 'settings-dialog'")
+    if revision is not None:
+        condition(ui, 'this workspace reads the saved host revision',
+                  f"window.smokeObservations.rpc.findLast(r => r.method === 'workbench.settings.get' && r.result)?.result.revision === {revision}")
     condition(ui, 'global checkbox remains aligned with its label', f"""(() => {{
       const checkbox = {field};
       const label = checkbox.labels[0].getBoundingClientRect(), input = checkbox.getBoundingClientRect();
@@ -599,6 +604,37 @@ def set_global_team_default(ui, api, before, after, workspace_path=None):
     ui.click('#settings-close')
     condition(ui, 'settings closes and restores focus to the top-right menu',
               "!document.querySelector('#settings-dialog').open && document.activeElement.id === 'app-menu-btn'")
+
+
+def check_global_kb_entry(ui, *, write: bool) -> None:
+    start = ui.js('return window.smokeObservations.rpc.length')
+    ui.click('#settings-global-kb')
+    condition(ui, 'global KB opens at the selected worker without granting itself access',
+              "document.querySelector('#settings-kb-scope').value === 'global' && "
+              "!document.querySelector('#settings-kb-refresh').disabled && "
+              "document.querySelector('#settings-kb-grants').textContent.includes('没有 global grant') && "
+              f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='grant.list' && r.result) && "
+              f"!window.smokeObservations.rpc.slice({start}).some(r => r.method==='grant.grant')")
+    ui.click('#settings-kb-grant-write' if write else '#settings-kb-grant-read')
+    condition(ui, 'explicit user grant is confirmed',
+              "window.smokeObservations.rpc.some(r => r.method==='grant.grant' && r.result) && "
+              "document.querySelector('#settings-kb-status').textContent.includes('已授予全局资料') && "
+              "!document.querySelector('#settings-kb-refresh').disabled")
+    ui.click('#settings-kb-refresh')
+    condition(ui, 'explicit refresh reads authorized global metadata',
+              "document.querySelector('#settings-kb-summary').textContent.includes('global') && "
+              "!document.querySelector('#settings-kb-refresh').disabled")
+    ui.type('#settings-kb-category-name', 'Global entry permission check')
+    ui.click('#settings-kb-category-create')
+    if write:
+        condition(ui, 'write-authorized workspace can create a global category',
+                  f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='kb.category.create' && "
+                  "r.params.scope==='global' && r.result)")
+    else:
+        condition(ui, 'read-only global grant rejects the write and preserves the draft',
+                  "document.querySelector('#settings-kb-category-name').value === 'Global entry permission check' && "
+                  f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='kb.category.create' && "
+                  "r.params.scope==='global' && r.error?.data?.code==='kb_grant_denied')")
 
 
 def exercise(driver, api, endpoint, token, projects, a, b, model, config):
@@ -709,6 +745,10 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
     base.require(api.rpc('session.state', {'session_id': a_session}, aid).get('active_run_id'),
                  'opening a session in B must not stop the running A turn')
     set_global_team_default(ui, api, True, False, b)
+    host_revision = api.rpc('workbench.settings.get')['revision']
+    open_global_team_default(ui, False, b, revision=host_revision)
+    check_global_kb_entry(ui, write=True)
+    ui.click('#settings-close')
     base.require(api.rpc('team.get', {'session_id': b_session}, bid)['enabled'] is True,
                  'changing the host default must not change an existing session')
     api.rpc('session.get', {'session_id': a_session}, bid, denied=True)
@@ -733,8 +773,27 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
     condition(ui, 'A draft restored', "document.querySelector('#composer-input').value === 'A isolated draft'")
     condition(ui, 'A final reply persisted and restored',
               "document.querySelector('#transcript-list').textContent.includes('A_FINISHED')")
-    open_global_team_default(ui, False, a)
+    open_global_team_default(ui, False, a, revision=host_revision)
+    check_global_kb_entry(ui, write=False)
     ui.click('#settings-close')
+    member = api.rpc('team.member.create', {'session_id': a_session, 'name': 'Native link',
+                                            'context': 'Read-only observation fixture.'}, aid)['id']
+    api.rpc('team.member.observe', {'session_id': b_session, 'member_id': member}, bid, denied=True)
+    ui.panel('#session-team-panel')
+    entry = f'.team-member-observe[data-member-id="{member}"]'
+    condition(ui, 'A exposes its registered member', f'!!document.querySelector({json.dumps(entry)})')
+    ui.click(entry)
+    member_hash = f'#workspace={aid}&session={a_session}&member={member}'
+    condition(ui, 'opening a member writes its scoped link', 'location.hash === ' + json.dumps(member_hash))
+    reload_session_document(ui)
+    condition(ui, 'workspace member link reloads the same read-only view and parent draft',
+              'location.hash === ' + json.dumps(member_hash)
+              + " && !!document.querySelector('#team-member-observer[open]')"
+              + " && document.querySelector('#team-observer-member').value === " + json.dumps(member)
+              + " && document.querySelector('#team-observer-status').textContent.includes('最新一页')"
+              + " && document.querySelector('#composer-input').value === 'A isolated draft'")
+    ui.click('#team-observer-close')
+    ui.click('#inspector-close')
     ui.click(workspace_row(aid) + ' button[data-workspace-manage]')
     base.wait_for('current branch management opens for A', lambda: ui.js(
         "return document.querySelector('#workbench-management-dialog')?.open && "

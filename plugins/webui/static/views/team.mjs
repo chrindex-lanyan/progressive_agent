@@ -100,7 +100,7 @@ export function teamMessageWakeSupported(state, data) {
   return teamMessageWakeStatus(state, data) === 'ready';
 }
 
-export function createTeamView(state, {rpc, onStatus = (value, kind) => status('settings-team-status', value, kind), onUnauthorized, clock = globalThis} = {}) {
+export function createTeamView(state, {rpc, onStatus = (value, kind) => status('settings-team-status', value, kind), onUnauthorized, onObservationPage, onMembersLoaded, clock = globalThis} = {}) {
   let data = null, messages = [], messagesError = '', loaded = false, busy = null, sequence = 0, sessionId = null;
   let activeAction = null, renderedReadOnly = false;
   let scope = null;
@@ -125,7 +125,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     + ':' + (state.capabilities?.has(TEAM_MEMBER_OBSERVE) ? '1' : '0');
   let completionCapabilitySignature = capabilitySignature();
   const setStatus = (value, kind) => onStatus(value, kind);
-  const observer = createTeamObserver(state, {rpc, onClosedStatus:setStatus, onUnauthorized, clock});
+  const observer = createTeamObserver(state, {rpc, onClosedStatus:setStatus, onUnauthorized, onPage:onObservationPage, clock});
   let observationEntries = false;
   const observationScope = () => scopeCurrent() && sessionId === state.session?.id;
   const observable = member => observationScope() && observer.canOpen(member);
@@ -765,6 +765,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       activity = nextActivity; activityError = nextActivityError;
       activityStale = activityReloadPending;
       apply(view);
+      onMembersLoaded?.();
       let list = [], listError = '';
       if (state.capabilities?.has?.('team.message.list')) try {
         const result = await rpc.call('team.message.list', {session_id: id, limit: 100});
@@ -852,7 +853,13 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   $('settings-team-refresh') && ($('settings-team-refresh').onclick = () => void refresh());
   if ($('settings-team-mode')) $('settings-team-mode').onchange = () => void changeMode();
   $('settings-team-board-history') && ($('settings-team-board-history').onclick = () => void boardHistory());
-  return {render, load, refresh, clear, syncSession, noteActivity, reconnectObservation:observer.reconnect, loadCompletion,
+  function openObservation(member, before) {
+    if (!members().some(item => item.id === member && observable(item))) return false;
+    void observer.open(member, members(), before);
+    return true;
+  }
+  return {render, load, refresh, clear, syncSession, noteActivity, openObservation, closeObservation:observer.close,
+    reconnectObservation:observer.reconnect, loadCompletion,
     hasDirty: () => false, isLoaded: () => loaded, isBusy: () => busy !== null,
     isCompletionBusy: () => completionBusy, activityState: () => activity,
     activityStale: () => activityStale, completionRows: () => completionRows,

@@ -83,6 +83,10 @@ test('empty managed context never connects a worker socket; rollover closes and 
 test('scoped history links and tab-scoped draft persistence do not reuse session IDs across workspaces',()=>{
   assert.equal(workspaceHash(A,S),'#workspace='+A+'&session='+S);
   assert.deepEqual(parseWorkspaceHash(workspaceHash(B,S)),{workspace:B,session:S});
+  const page = workspaceHash(B,S) + '&member=' + A + '&before=' + B;
+  assert.deepEqual(resolveWorkbenchLink(page,[row(A),row(B)]),{workspace:B,session:S});
+  assert.equal(parseWorkspaceHash(page.replace('&before='+B,'&before=wrong')),null);
+  assert.equal(parseWorkspaceHash(workspaceHash(B)+'&member='+A),null);
   assert.deepEqual(parseWorkspaceHash(workspaceHash(A)),{workspace:A,session:null});
   for(const bad of ['#session='+S,'#workspace=bad','#workspace='+A+'&session=bad','#workspace='+A+'&session='+S+'&extra=1'])assert.equal(parseWorkspaceHash(bad),null);
   const storage=()=>{const data=new Map();return {getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value),removeItem:key=>data.delete(key),data};};

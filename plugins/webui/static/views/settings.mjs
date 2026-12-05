@@ -917,18 +917,21 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   }
   let harness, ingress, pluginStatus, kb;
   const workspaceKbButton = $('workspace-lifecycle-kb');
-  if (workspaceKbButton) workspaceKbButton.onclick = () => {
+  const globalKbButton = $('settings-global-kb');
+  function openKbScope(scope, from) {
     if (!kbAvailable()) return;
-    if (kb && kb.scope() !== 'workspace') {
+    if (kb && kb.scope() !== scope) {
       if (kb.isBusy()) {
-        status('workspace-lifecycle-status', '资料库操作仍在进行中，请稍后再切换。');
+        status(isOpen() ? 'settings-status' : 'workspace-lifecycle-status', '资料库操作仍在进行中，请稍后再切换。');
         return;
       }
-      if (!globalThis.confirm('切换到工作区资料库？当前资料库未保存的编辑将被清空。')) return;
-      kb.selectScope('workspace');
+      const label = scope === 'global' ? '全局' : '工作区';
+      if (!globalThis.confirm('切换到' + label + '资料库？当前资料库未保存的编辑将被清空。')) return;
     }
-    return open('kb', {from:'workspace-lifecycle-kb'});
-  };
+    return open('kb', {from, kbScope:scope});
+  }
+  if (workspaceKbButton) workspaceKbButton.onclick = () => openKbScope('workspace', 'workspace-lifecycle-kb');
+  if (globalKbButton) globalKbButton.onclick = () => openKbScope('global', returnFocus);
   const workspaceLifecycle = createWorkspaceLifecycle(state, {rpc, onChange,
     canOpenMerge: () => kbAvailable() && state.capabilities.has(KB_MERGE),
     onOpenMerge: openWorkspaceMerge});
@@ -2498,6 +2501,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     prompts: '提示词', tools: '工具', system: '系统', archive: '已归档工作区', kb: '资料库'};
   function renderTabs(tabs = availableTabs()) {
     if (workspaceKbButton) workspaceKbButton.hidden = !tabs.includes('kb');
+    if (globalKbButton) globalKbButton.hidden = !tabs.includes('kb');
     if (!tabs.includes(activeTab)) activeTab = tabs.includes('provider') ? 'provider' : tabs[0] ?? 'provider';
     if (activeTab !== 'runtime') harness?.lockRuntime();
     const entry = $('settings-btn');
@@ -2577,7 +2581,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     });
     return true;
   }
-  function activateTab(tab) {
+  function activateTab(tab, kbScope) {
     revealActiveTab(tab);
     if (tab === 'global') {
       return globalSettings.activate();
@@ -2602,6 +2606,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       void archive.load();
     } else if (tab === 'kb') {
       return withVisiblePanel(tab, () => {
+        if (kbScope && kb.scope() !== kbScope) kb.selectScope(kbScope);
         kb.syncSession(true);
         if (!kb.isLoaded() && !kb.isBusy()) return kb.load();
       });
@@ -2639,14 +2644,14 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     $('settings-btn')?.setAttribute('aria-expanded', 'true');
     return true;
   }
-  function open(tab, {focus, from = 'app-menu-btn'} = {}) {
+  function open(tab, {focus, from = 'app-menu-btn', kbScope} = {}) {
     if (!ensureAnySupported() || (tab && !availableTabs().includes(tab)) || !openSettingsShell(from)) return;
     if (tab) activeTab = tab;
     else if (!hasOpened && supported()) activeTab = 'provider';
     hasOpened = true;
     if (activeTab === 'provider') renderProviders();
     renderTabs();
-    const pending = activateTab(activeTab);
+    const pending = activateTab(activeTab, kbScope);
     renderDirty();
     if (tab) scrollSettingsTop();
     $(focus ?? 'settings-close')?.focus?.();

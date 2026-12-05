@@ -1,5 +1,5 @@
 import {createPanelTabs} from './views/tabs.mjs';
-import {createState,context,current,operationId,selectSession,activeSession,eligibility,hasUnconfirmedUploadSubmit,sessionHash,sessionFromHash,sessionIdFromHash,teamSupported} from './state.mjs';
+import {createState,context,current,operationId,selectSession,activeSession,eligibility,hasUnconfirmedUploadSubmit,memberPageHash,memberPageFromHash,sessionHash,sessionFromHash,sessionIdFromHash,teamSupported} from './state.mjs';
 import {createSessionList} from './session-list.mjs';
 import {createSessionHistory} from './session-history.mjs';
 import {createHistoryGrants} from './history-grants.mjs';
@@ -207,9 +207,17 @@ const auditExport=createAuditExport({state,rpc,button:$('audit-export-btn'),stat
 function replaceHash(hash){
   if(location.hash!==hash)history.replaceState(null,'',location.pathname+location.search+hash);
 }
+function parentHash(session) {
+  return state.workbench ? workspaceHash(state.workspaceId, session?.id) : sessionHash(session?.id);
+}
+function setObservationPage(session, workspace, member, before) {
+  if (!state.authenticated || state.session?.id !== session || state.workspaceId !== workspace) return;
+  replaceHash(memberPageHash(parentHash(state.session), member, before));
+}
 function rememberSession(session){
   if(state.workbench)workbench.setSession(session?.id??null);
-  replaceHash(state.workbench?workspaceHash(state.workspaceId,session?.id):sessionHash(session?.id));
+  const parent = parentHash(session);
+  if (memberPageFromHash(location.hash)?.parent !== parent) replaceHash(parent);
 }
 function linkedSessionId(){
   if(!state.workbench)return sessionIdFromHash(location.hash);
@@ -262,7 +270,8 @@ function switchWorkspace(row,session,{manage=false,record=null,trigger=null}={})
   try{saveWorkspaceDrafts();}catch{throw new Error('浏览器无法保存当前标签页的草稿；保留原工作区，请先保存草稿或清理浏览器储存空间。');}
   // Tree branches may read their own lists; chat stores and its event stream
   // belong to one document and one selected worker for their full lifetime.
-  const hash=workspaceHash(row.id,session);
+  const parent=workspaceHash(row.id,session);
+  const hash=memberPageFromHash(location.hash)?.parent===parent?location.hash:parent;
   if(location.hash!==hash)history.pushState(manage?{manageWorkspace:row.id}:null,'',location.pathname+location.search+hash);
   else if(manage)history.replaceState({manageWorkspace:row.id},'');
   location.reload();
@@ -322,6 +331,8 @@ async function restoreRememberedSession({more,query}) {
 }
 window.addEventListener('hashchange',()=>{
   if(!state.authenticated)return;
+  team?.closeObservation({restore:false,updateLink:false});
+  if(memberPageFromHash(location.hash)?.parent===parentHash(state.session))syncTeam();
   if(!state.workbench){void openLinkedSession();return;}
   const hash=location.hash,link=workbench.resolveLink(hash);
   if(workbenchHydrating){location.reload();return;}
@@ -425,7 +436,10 @@ async function bootstrap(){
       $('session-title').value=draft.title;
       workbench.setCurrent(row);
       const openManagement=history.state?.manageWorkspace===row.id;
-      if(requestedSession)replaceHash(workspaceHash(row.id,record?.id));
+      if(requestedSession) {
+        const parent = workspaceHash(row.id,record?.id), page = memberPageFromHash(rawHash);
+        replaceHash(memberPageHash(parent, record && page?.member, page?.before));
+      }
       if(openManagement)history.replaceState(null,'');
       await authenticated(info,record);
       if(draftError)onError({status:draftError.status,message:'无法打开会话链接：'+humanizeError(draftError)},'chat-status');
@@ -492,13 +506,26 @@ syncInspectorHint();
 function syncTeam(){
   const panel=$('session-team-panel'),available=teamSupported(state)&&!!state.session?.id;
   if(panel.hidden===available)panel.hidden=!available;
+  const link=memberPageFromHash(location.hash);
+  const requested=link && link.parent===parentHash(state.session) && !$('team-member-observer').open;
+  if(requested && (!available || !state.capabilities.has('team.member.observe'))) {
+    replaceHash(link.parent);status('chat-status','此会话未提供成员观测。','is-error');
+  } else if(requested) {
+    toggleInspector(true);inspectorTabs.select('session-team-panel');
+  }
   const active=available&&panel.open&&!$('inspector').hidden&&!settings.isOpen();
-  if(team){team.syncSession(active);return;}
+  if(team){
+    team.syncSession(active);
+    if(requested && active && team.isLoaded() && !team.openObservation(link.member,link.before)) {
+      replaceHash(link.parent);status('settings-team-status','该成员不属于当前可观测的团队。','is-error');
+    }
+    return;
+  }
   if(!active||teamImportStarted)return;
   teamImportStarted=true;
   status('settings-team-status','正在加载团队面板…');
   void import('./views/team.mjs').then(({createTeamView})=>{
-    team=createTeamView(state,{rpc,onUnauthorized:onError});
+    team=createTeamView(state,{rpc,onUnauthorized:onError,onObservationPage:setObservationPage,onMembersLoaded:syncTeam});
     status('settings-team-status','');
     // Import may finish after the drawer closes or the session changes.
     syncTeam();

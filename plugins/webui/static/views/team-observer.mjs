@@ -13,7 +13,7 @@ const count = raw => Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : '不�
 const stateLabel = raw => ({active:'活跃',idle:'空闲',busy:'忙碌',running:'运行中',completed:'已完成',failed:'失败',stopped:'已停止',orphaned:'失联'})[raw] ?? value(raw);
 const eligible = member => member?.role === 'member' && typeof member.id === 'string' && !!member.id;
 
-export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, clock = globalThis}) {
+export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, onPage, clock = globalThis}) {
   const dialog = $('team-member-observer');
   const select = $('team-observer-member');
   const status = $('team-observer-status');
@@ -85,9 +85,10 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
   function clearRows() {
     for (const list of [history, runs, tools]) list.replaceChildren();
   }
-  function close({restore = true, notice = ''} = {}) {
+  function close({restore = true, notice = '', updateLink = true} = {}) {
     if (!view) return;
     const id = view.entry;
+    if (updateLink) onPage?.(view.context.session_id, view.workspace, null, null);
     revision++; cancelTimer();
     view = queued = before = next = desiredCursor = null;
     newerCursors.length = 0;
@@ -209,11 +210,13 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       if (!valid(dto, params)) { failed('子会话响应不符合读取合同。'); return; }
       render(dto);
       if (cursor === null) newerCursors.length = 0;
-      else if (cursor !== before) {
+      else if (cursor !== before && view.hasPage) {
         if (cursor === newerCursors.at(-1)) newerCursors.pop();
         else newerCursors.push(before);
       }
+      view.hasPage = true;
       before = cursor; next = dto.history.before_message_id;
+      onPage?.(view.context.session_id, view.workspace, view.member, before);
       waiting = stale = false;
       if (cursor === null && seen === activity) unread = false;
       status.textContent = value(dto.member.name) + ' · ' + stateLabel(dto.member.status)
@@ -248,7 +251,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       }
     }
   }
-  function open(id, members) {
+  function open(id, members, cursor = null) {
     if (!supported() || dialog.open) return;
     const roster = members.filter(eligible);
     if (!roster.some(member => member.id === id)) return;
@@ -258,9 +261,9 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       option.value = member.id; select.append(option);
     }
     select.value = id;
-    view = {context:context(state), workspace:state.workspaceId, connection:state.connectionEpoch, entry:id, member:id};
+    view = {context:context(state), workspace:state.workspaceId, connection:state.connectionEpoch, entry:id, member:id, hasPage:false};
     dialog.showModal(); closeButton.focus();
-    return load(null);
+    return load(cursor);
   }
   if (dialog) {
     closeButton.onclick = () => close();
@@ -269,7 +272,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     select.onchange = () => {
       sync();
       if (!live() || view.member === select.value || !Array.from(select.options).some(item => item.value === select.value)) return;
-      view.member = select.value; revision++;
+      view.member = select.value; view.hasPage = false; revision++;
       queued = before = next = desiredCursor = null;
       newerCursors.length = 0;
       stale = unread = false;

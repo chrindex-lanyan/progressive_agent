@@ -44,8 +44,8 @@
 - **修复方案（`M`）**：补游标分页与字节上限（或随 `S-3` 移除黑板）。
 
 #### `[P2] DEF-RT-16` `TA-002` 自动派发跳过原因对 UI 不可见 `［S-3 退役］`
-- **已修复并验证（运行时子项）**：无工具自动派发[在落库前、存储锁外准备模型](../src/runtime/team_coordinator.rs#L831-L854)，准备期间若目录换版就重新选人；成功冻结的模型在发送时不重新解析旧凭证，仍走[原发送门禁](../src/runtime/team.rs#L604-L656)。[回环回归](../tests/unit/runtime/mod.rs#L5281-L5434)验证撤下的候选没有运行记录，已落库的候选在目录换版并清理测试凭证后仍只发送一次，按同一任务、派发和运行结算。
-- **剩余**：[候选跳过原因](../src/runtime/team_coordinator.rs#L755-L784)仍在日志中，`TeamActivity` / UI 未改，展示须单独验收。
+- **已修复并验证（运行时子项）**：无工具自动派发[在落库前、存储锁外准备模型](../src/runtime/team_coordinator.rs#L755-L778)，准备期间若目录换版就重新选人；成功冻结的模型在发送时不重新解析旧凭证，仍走[原发送门禁](../src/runtime/team.rs#L604-L656)。[回环回归](../tests/unit/runtime/mod.rs#L5281-L5434)验证撤下的候选没有运行记录，已落库的候选在目录换版并清理测试凭证后仍只发送一次，按同一任务、派发和运行结算。
+- **剩余**：[候选跳过原因](../src/runtime/team_coordinator.rs#L679-L708)仍在日志中，`TeamActivity` / UI 未改，展示须单独验收。
 
 #### `[P3] DEF-RT-18` 延后项（3 项）
 - **`Defer`**（3 项）：`TA-005` 黑板共享读锁、`TA-006` 成员暂停/更新/删除接口、[runner.rs:1144,1214](../src/runtime/runner.rs#L1144) 抢占白耗 `rounds_started`。
@@ -101,7 +101,7 @@
 
 <a id="def-rt-11"></a>
 
-- **`DEF-RT-11`（P2）**：协调器的[自动派发候选](../src/runtime/team_coordinator.rs#L704-L738)和[定向收件候选](../src/runtime/team_coordinator.rs#L169-L191)均在释放工作区 `Storage` 锁后查询凭据、构建客户端。自动派发仍按原顺序选首个可用成员，候选失败不产生派发、运行或尝试记录；写入前的模型复查、事务准入与收件绑定不变。[合成凭据回归](../src/runtime/team_coordinator.rs#L1342-L1455)覆盖两条路径和候选回退，不发送模型请求。不涉及 `DEF-RT-16` 的目录竞态或跳过原因展示，不改变 S-3 的投递与唤醒取舍。
+- **`DEF-RT-11`（P2）**：协调器的[自动派发候选](../src/runtime/team_coordinator.rs#L631-L665)和[定向收件候选](../src/runtime/team_coordinator.rs#L169-L191)均在释放工作区 `Storage` 锁后查询凭据、构建客户端。自动派发仍按原顺序选首个可用成员，候选失败不产生派发、运行或尝试记录；写入前的模型复查、事务准入与收件绑定不变。[合成凭据回归](../src/runtime/team_coordinator.rs#L1136-L1244)覆盖两条路径和候选回退，不发送模型请求。不涉及 `DEF-RT-16` 的目录竞态或跳过原因展示，不改变 S-3 的投递与唤醒取舍。
 
 <a id="def-rt-17"></a>
 

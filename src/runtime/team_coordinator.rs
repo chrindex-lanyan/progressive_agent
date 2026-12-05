@@ -591,79 +591,6 @@ fn with_terminal_storage<T>(
     runs.with_terminal_gate(|| work(&mut store))
 }
 
-#[derive(Debug, PartialEq)]
-enum WorkerPoll<T> {
-    Value(T),
-    Empty,
-    Error,
-}
-
-/// Classify a blocking storage step without collapsing an error into an empty
-/// queue. The worker must stop on Error and may continue on Empty.
-fn worker_poll<T>(
-    result: Result<Result<Option<T>, RpcError>, tokio::task::JoinError>,
-) -> WorkerPoll<T> {
-    match result {
-        Ok(Ok(Some(value))) => WorkerPoll::Value(value),
-        Ok(Ok(None)) => WorkerPoll::Empty,
-        Ok(Err(_)) | Err(_) => WorkerPoll::Error,
-    }
-}
-
-/// Classify a blocking step whose value is not optional. A storage or join
-/// failure is still a stop and must never look like an empty queue.
-fn worker_poll_value<T>(
-    result: Result<Result<T, RpcError>, tokio::task::JoinError>,
-) -> WorkerPoll<T> {
-    match result {
-        Ok(Ok(value)) => WorkerPoll::Value(value),
-        Ok(Err(_)) | Err(_) => WorkerPoll::Error,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum CandidatePollAction<T> {
-    Continue(T),
-    Stop,
-}
-
-fn handle_candidate_poll<T>(poll: WorkerPoll<T>) -> CandidatePollAction<T> {
-    match poll {
-        WorkerPoll::Value(value) => CandidatePollAction::Continue(value),
-        // No candidate and both storage/join failures stop this worker loop.
-        // They must never be treated as "try another candidate" or dispatch.
-        WorkerPoll::Empty | WorkerPoll::Error => CandidatePollAction::Stop,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum DispatchPollAction<T> {
-    Ready(T),
-    Retry,
-    Stop,
-}
-
-/// Apply the dispatch poll outcome with the loop's cleanup side effect. Empty
-/// means this candidate was refused (retry another one); Error means the loop
-/// must unregister and stop. Keeping both here makes the join-error path
-/// directly executable without fabricating a worker thread panic.
-fn handle_dispatch_poll<T>(
-    poll: WorkerPoll<T>,
-    cleanup: &mut dyn FnMut(),
-) -> DispatchPollAction<T> {
-    match poll {
-        WorkerPoll::Value(value) => DispatchPollAction::Ready(value),
-        WorkerPoll::Empty => {
-            cleanup();
-            DispatchPollAction::Retry
-        }
-        WorkerPoll::Error => {
-            cleanup();
-            DispatchPollAction::Stop
-        }
-    }
-}
-
 async fn worker(
     weak: std::sync::Weak<TeamCoordinator>,
     mut receiver: mpsc::UnboundedReceiver<Uuid>,
@@ -741,11 +668,8 @@ async fn worker(
                 })
                 .await
             };
-            let decision = match handle_candidate_poll(worker_poll_value(decision)) {
-                CandidatePollAction::Continue(decision) => decision,
-                // A storage or join failure stops this worker loop. An empty
-                // queue is carried inside the decision, never as an error.
-                CandidatePollAction::Stop => break,
+            let Ok(Ok(decision)) = decision else {
+                break;
             };
             let AutoDispatchDecision {
                 task_id,
@@ -867,23 +791,7 @@ async fn worker(
                 break;
             }
             #[cfg(debug_assertions)]
-            if coordinator.test_dispatch_error.load(Ordering::SeqCst) {
-                // Inject the same shape as a storage error before dispatch
-                // writes any task/run/dispatch row, so the real unregister/stop
-                // path is exercised and a later notify can recover.
-                let injected: Result<
-                    Result<Option<crate::team::MemberRun>, RpcError>,
-                    tokio::task::JoinError,
-                > = Ok(Err(RpcError::new(
-                    wire::STORAGE_ERROR,
-                    "injected dispatch storage error",
-                )));
-                let action = handle_dispatch_poll(worker_poll(injected), &mut || {
-                    coordinator.runs.unregister(run_id)
-                });
-                debug_assert!(matches!(action, DispatchPollAction::Stop));
-                break;
-            }
+            let inject_dispatch_error = coordinator.test_dispatch_error.load(Ordering::SeqCst);
             let storage = coordinator.storage.clone();
             let process_epoch = coordinator.process_epoch.clone();
             let task_id = candidate.task.id;
@@ -891,6 +799,13 @@ async fn worker(
             let selection_for_run = candidate.selection.clone();
             let input_for_run = candidate.input.clone();
             let dispatched = tokio::task::spawn_blocking(move || {
+                #[cfg(debug_assertions)]
+                if inject_dispatch_error {
+                    return Err(RpcError::new(
+                        wire::STORAGE_ERROR,
+                        "injected dispatch storage error",
+                    ));
+                }
                 let mut store = storage.lock().map_err(|_| {
                     RpcError::new(wire::STORAGE_ERROR, "team storage is unavailable")
                 })?;
@@ -922,21 +837,18 @@ async fn worker(
                 }
             })
             .await;
-            let dispatch_action = handle_dispatch_poll(worker_poll(dispatched), &mut || {
-                coordinator.runs.unregister(run_id);
-            });
-            let _dispatched = match dispatch_action {
-                DispatchPollAction::Ready(dispatched) => dispatched,
-                DispatchPollAction::Retry => {
-                    // Ok(None) means admission or CAS refused this specific
-                    // task. Exclude it for this loop and continue with the next
-                    // safe candidate; a fresh notify can re-evaluate it.
+            match dispatched {
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) => {
+                    coordinator.runs.unregister(run_id);
                     excluded_tool_tasks.insert(task_id);
                     continue;
                 }
-                // Storage and join errors stop this worker loop.
-                DispatchPollAction::Stop => break,
-            };
+                Ok(Err(_)) | Err(_) => {
+                    coordinator.runs.unregister(run_id);
+                    break;
+                }
+            }
             if coordinator.stopping.load(Ordering::SeqCst)
                 || !coordinator.dispatch_ready.load(Ordering::SeqCst)
                 || !coordinator.runs.is_accepting()
@@ -1086,149 +998,6 @@ async fn record_auto_late_failure(
 mod tests {
     use super::*;
     use crate::team::TaskSave;
-
-    #[tokio::test]
-    async fn worker_poll_keeps_empty_distinct_from_storage_and_join_errors() {
-        assert!(matches!(
-            worker_poll::<u8>(Ok(Ok(Some(7)))),
-            WorkerPoll::Value(7)
-        ));
-        assert!(matches!(worker_poll::<u8>(Ok(Ok(None))), WorkerPoll::Empty));
-        assert!(matches!(
-            worker_poll::<u8>(Ok(Err(RpcError::new(
-                wire::STORAGE_ERROR,
-                "storage unavailable"
-            )))),
-            WorkerPoll::Error
-        ));
-        let join_error = tokio::spawn(async { panic!("worker join failure") })
-            .await
-            .expect_err("the spawned task must panic");
-        assert!(matches!(
-            worker_poll::<u8>(Err(join_error)),
-            WorkerPoll::Error
-        ));
-    }
-
-    #[tokio::test]
-    async fn worker_poll_value_never_reports_an_empty_decision() {
-        assert!(matches!(
-            worker_poll_value::<u8>(Ok(Ok(3))),
-            WorkerPoll::Value(3)
-        ));
-        assert!(matches!(
-            worker_poll_value::<u8>(Ok(Err(RpcError::new(
-                wire::STORAGE_ERROR,
-                "storage unavailable"
-            )))),
-            WorkerPoll::Error
-        ));
-        let join_error = tokio::spawn(async { panic!("value join failure") })
-            .await
-            .expect_err("the spawned task must panic");
-        assert!(matches!(
-            worker_poll_value::<u8>(Err(join_error)),
-            WorkerPoll::Error
-        ));
-    }
-
-    #[tokio::test]
-    async fn candidate_poll_controlled_loop_continues_only_for_values_and_stops_on_empty_or_errors()
-    {
-        fn drive<T>(polls: Vec<WorkerPoll<T>>) -> (Vec<T>, bool) {
-            let mut seen = Vec::new();
-            let mut stopped = false;
-            for poll in polls {
-                match handle_candidate_poll(poll) {
-                    CandidatePollAction::Continue(value) => seen.push(value),
-                    CandidatePollAction::Stop => {
-                        stopped = true;
-                        break;
-                    }
-                }
-            }
-            (seen, stopped)
-        }
-
-        assert_eq!(
-            drive(vec![WorkerPoll::Value(1), WorkerPoll::Value(2)]),
-            (vec![1, 2], false),
-            "a Value candidate continues the loop"
-        );
-        assert_eq!(
-            drive(vec![WorkerPoll::Empty, WorkerPoll::Value(3)]),
-            (vec![], true),
-            "Empty stops before any later candidate can be dispatched"
-        );
-        let storage_error = worker_poll::<u8>(Ok(Err(RpcError::new(
-            wire::STORAGE_ERROR,
-            "storage unavailable",
-        ))));
-        assert_eq!(
-            drive(vec![storage_error, WorkerPoll::Value(3)]),
-            (vec![], true),
-            "storage Error stops rather than continuing to dispatch"
-        );
-        let join_error = tokio::spawn(async { panic!("controlled candidate join failure") })
-            .await
-            .expect_err("the controlled candidate task must panic");
-        let join_error = worker_poll::<u8>(Err(join_error));
-        assert_eq!(
-            drive(vec![join_error, WorkerPoll::Value(3)]),
-            (vec![], true),
-            "join Error stops rather than continuing to dispatch"
-        );
-    }
-
-    #[tokio::test]
-    async fn dispatch_poll_controlled_loop_cleans_up_retries_and_stops_for_join_errors() {
-        fn drive<T>(polls: Vec<WorkerPoll<T>>) -> (Vec<T>, usize, bool) {
-            let mut ready = Vec::new();
-            let mut cleanups = 0;
-            let mut stopped = false;
-            for poll in polls {
-                let mut cleanup = || cleanups += 1;
-                match handle_dispatch_poll(poll, &mut cleanup) {
-                    DispatchPollAction::Ready(value) => ready.push(value),
-                    DispatchPollAction::Retry => {}
-                    DispatchPollAction::Stop => {
-                        stopped = true;
-                        break;
-                    }
-                }
-            }
-            (ready, cleanups, stopped)
-        }
-
-        assert_eq!(
-            drive(vec![WorkerPoll::Empty, WorkerPoll::Value(9)]),
-            (vec![9], 1, false)
-        );
-        assert_eq!(
-            drive(vec![
-                WorkerPoll::Empty,
-                WorkerPoll::Error::<u8>,
-                WorkerPoll::Value(10)
-            ]),
-            (vec![], 2, true)
-        );
-        let storage_error = worker_poll::<u8>(Ok(Err(RpcError::new(
-            wire::STORAGE_ERROR,
-            "storage unavailable",
-        ))));
-        assert_eq!(
-            drive(vec![WorkerPoll::Empty, storage_error]),
-            (vec![], 2, true)
-        );
-        let join_error = tokio::spawn(async { panic!("controlled join failure") })
-            .await
-            .expect_err("the controlled task must panic");
-        let join_error = worker_poll::<u8>(Err(join_error));
-        assert_eq!(
-            drive(vec![WorkerPoll::Empty, join_error]),
-            (vec![], 2, true)
-        );
-    }
 
     #[tokio::test]
     async fn shutdown_budget_aborts_a_provider_that_ignores_cancellation() {

@@ -1101,3 +1101,325 @@ async fn worker_eof_preserves_confirmed_claim_but_drops_blocked_batch() {
     );
     server.abort();
 }
+
+#[path = "support/offline_backup.rs"]
+mod offline_backup;
+
+#[tokio::test]
+async fn worker_cold_copy_keeps_completed_member_notice_pending_until_resume() {
+    const MEMBER_OUTPUT: &str = "synthetic worker member result";
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let f = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let (release_member, gate) = tokio::sync::oneshot::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some(gate)));
+    let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let mock = Router::new().route(
+        "/chat/completions",
+        post(
+            move |headers: axum::http::HeaderMap, Json(request): Json<Value>| {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer fake-synthetic-key");
+                let first = gate.lock().unwrap().take();
+                sent.send(request).unwrap();
+                async move {
+                    let text = if let Some(first) = first {
+                        first.await.unwrap();
+                        MEMBER_OUTPUT
+                    } else {
+                        "synthetic leader noticed the result"
+                    };
+                    let end = json!({"id":"worker-notice","model":"loopback","choices":[{"index":0,
+                    "delta":{"role":"assistant","content":text},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {end}\n\ndata: [DONE]\n\n"),
+                    )
+                }
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let mut source = Worker::start(&f, &f.data_a, &f.root_a).await;
+    let workspace = source.ready["workspace_id"].clone();
+    let client = source.open().await;
+    let session = source
+        .result(
+            &client,
+            "session.create",
+            json!({
+                "operation_id":Uuid::new_v4(),"title":"worker completion notice fixture",
+            }),
+        )
+        .await["id"]
+        .clone();
+    source
+        .result(
+            &client,
+            "team.mode.set",
+            json!({"session_id":session,"enabled":true}),
+        )
+        .await;
+    let member = source
+        .result(
+            &client,
+            "team.member.create",
+            json!({
+                "session_id":session,"name":"fixture member",
+            }),
+        )
+        .await;
+    let leader = source
+        .result(&client, "team.member.list", json!({"session_id":session}))
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["role"] == "leader")
+        .unwrap()["id"]
+        .clone();
+    let prompt = "settle this no-task member delivery";
+    let trigger = Uuid::new_v4();
+    let accepted = source
+        .result(
+            &client,
+            "team.message.send",
+            json!({
+                "session_id":session,"sender_member_id":leader,"recipient_member_id":member["id"],
+                "operation_id":trigger,"content":prompt,
+            }),
+        )
+        .await;
+    assert_eq!(accepted["id"], json!(trigger));
+    let member_request = timeout(DEADLINE, requests.recv()).await.unwrap().unwrap();
+    let has_content = |request: &Value, id: &str, text: &str| {
+        request["messages"].as_array().unwrap().iter().any(|m| {
+            let content = m["content"].to_string();
+            content.contains(id) && content.contains(text)
+        })
+    };
+    assert!(
+        has_content(&member_request, &trigger.to_string(), prompt),
+        "{member_request}"
+    );
+    // The sole member request is already admitted. Stop only the main session,
+    // then let the real member response and finalizer produce the notice.
+    source
+        .result(
+            &client,
+            "session.stop",
+            json!({"session_id":session,"mode":"immediate"}),
+        )
+        .await;
+    release_member.send(()).unwrap();
+    let session_arg = json!({"session_id":session});
+    let completion = timeout(DEADLINE, async {
+        loop {
+            let rows = source
+                .result(&client, "team.completion.list", session_arg.clone())
+                .await;
+            if let [completion] = rows.as_array().unwrap().as_slice() {
+                return completion.clone();
+            }
+            assert_eq!(rows, json!([]));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("member completion did not settle");
+    assert_eq!(completion["status"], "completed");
+    assert_eq!(completion["summary"], MEMBER_OUTPUT);
+    assert_eq!(completion["member_id"], member["id"]);
+    assert!(completion["task_id"].is_null());
+    let notice_id = &completion["id"];
+    assert_eq!(&completion["notice_input_id"], notice_id);
+    let notice_args = json!({"session_id":session,"member_id":leader});
+    let notice = source
+        .result(&client, "team.message.list", notice_args.clone())
+        .await;
+    let [notice_row] = notice.as_array().unwrap().as_slice() else {
+        panic!("{notice}")
+    };
+    assert_eq!(&notice_row["id"], notice_id);
+    assert!(notice_row.get("consumed_by").is_none());
+    source.close().await;
+
+    let snapshot = |data: &Path| -> Value {
+        let db = rusqlite::Connection::open_with_flags(
+            data.join("storage.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let evidence: String = db.query_row(
+            "SELECT json_object('run_status',r.status,'run_output',r.output,'run_finished_at',r.finished_at,
+                     'member_requests',r.requests_used,'member_tools',r.tools_used,'injected_at',d.injected_at,
+                     'input_content',i.content,'origin',i.origin,'consumed_by',i.consumed_by,
+                     'revision',g.revision,'stopped',g.user_stopped,
+                     'member_runs',(SELECT count(*) FROM team_member_runs WHERE team_id=t.id),
+                     'completions',(SELECT count(*) FROM team_completions WHERE team_id=t.id),
+                     'inputs',(SELECT count(*) FROM inputs WHERE session_id=s.id),
+                     'wake_markers',(SELECT count(*) FROM team_leader_message_wakes WHERE message_id=i.id),
+                     'leader_runs',(SELECT count(*) FROM runs WHERE session_id=s.id),
+                     'completed_leader_request',(SELECT count(*) FROM runs WHERE session_id=s.id AND status='completed' AND requests=1))
+             FROM sessions s JOIN teams t ON t.root_session_id=s.id
+             JOIN team_member_runs r ON r.team_id=t.id AND r.task_id IS NULL AND r.dispatch_id IS NULL
+             JOIN team_member_deliveries d ON d.run_id=r.id
+             JOIN team_messages original ON original.id=d.message_id AND original.team_id=t.id
+                 AND original.sender_member_id=t.leader_member_id AND original.recipient_member_id=r.member_id
+             JOIN team_completions c ON c.run_id=r.id AND c.team_id=t.id AND c.member_id=r.member_id AND c.status=r.status
+             JOIN team_messages n ON n.id=c.id AND n.team_id=t.id AND n.sender_member_id=r.member_id
+                 AND n.recipient_member_id=t.leader_member_id AND n.created_at=c.created_at
+             JOIN inputs i ON i.id=n.id AND i.operation_id=n.id AND i.session_id=s.id
+                 AND i.content=n.content AND i.created_at=n.created_at
+             JOIN session_controls g ON g.session_id=s.id
+             WHERE s.workspace_id=?1 AND s.id=?2 AND t.id=?3 AND r.member_id=?4
+                 AND original.id=?5 AND r.id=?6 AND n.id=?7",
+            rusqlite::params![workspace.as_str().unwrap(),session.as_str().unwrap(),member["team_id"].as_str().unwrap(),
+                member["id"].as_str().unwrap(),trigger.to_string(),completion["run_id"].as_str().unwrap(),notice_id.as_str().unwrap()],
+            |r| r.get(0),
+        ).unwrap();
+        serde_json::from_str(&evidence).unwrap()
+    };
+    let journal = |data: &Path| -> Vec<Value> {
+        fs::read_to_string(
+            data.join("sessions")
+                .join(session.as_str().unwrap())
+                .join("events.jsonl"),
+        )
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some("control.stop" | "control.resume" | "request.snapshot")
+            )
+        })
+        .collect()
+    };
+    let baseline = snapshot(&f.data_a);
+    assert_eq!(baseline["run_status"], "completed");
+    assert_eq!(baseline["run_output"], MEMBER_OUTPUT);
+    assert!(baseline["run_finished_at"].is_string() && baseline["injected_at"].is_string());
+    assert_eq!(baseline["input_content"], notice_row["content"]);
+    let content: Value = serde_json::from_str(baseline["input_content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["kind"], "member_message_completion");
+    assert_eq!(content["run_id"], completion["run_id"]);
+    assert_eq!(content["untrusted_summary"], MEMBER_OUTPUT);
+    assert_eq!(baseline["origin"], "team_message");
+    assert!(baseline["consumed_by"].is_null());
+    for key in [
+        "stopped",
+        "member_requests",
+        "member_runs",
+        "completions",
+        "inputs",
+    ] {
+        assert_eq!(baseline[key], 1, "{key}: {baseline}");
+    }
+    for key in [
+        "member_tools",
+        "wake_markers",
+        "leader_runs",
+        "completed_leader_request",
+    ] {
+        assert_eq!(baseline[key], 0, "{key}: {baseline}");
+    }
+    let before_log = journal(&f.data_a);
+    let [stop] = before_log.as_slice() else {
+        panic!("{before_log:?}")
+    };
+    assert_eq!(stop["type"], "control.stop");
+    assert_eq!(stop["payload"]["source"], "session.stop");
+    assert_eq!(stop["payload"]["revision"], baseline["revision"]);
+
+    let backup = f.state.join("notice-backup");
+    let restored = f.state.join("workers/notice-restored");
+    offline_backup::copy_stopped_data(&f.data_a, &backup, &restored);
+    for copy in [&backup, &restored] {
+        assert_eq!(snapshot(copy), baseline);
+        assert_eq!(journal(copy), before_log);
+    }
+    let mut worker = Worker::start(&f, &restored, &f.root_a).await;
+    assert_eq!(worker.ready["workspace_id"], workspace);
+    let client = worker.open().await;
+    assert_eq!(
+        worker
+            .result(&client, "team.completion.list", session_arg.clone())
+            .await,
+        json!([completion])
+    );
+    assert_eq!(
+        worker
+            .result(&client, "team.message.list", notice_args.clone())
+            .await,
+        notice
+    );
+    assert_eq!(snapshot(&restored), baseline);
+    assert_eq!(journal(&restored), before_log);
+    assert_eq!(
+        requests.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    );
+
+    // A new operator resume in this isolated fixture is not a re-send of either
+    // the member delivery or the notice. The leader has never made a request.
+    worker.result(&client, "session.resume", session_arg).await;
+    let leader_request = timeout(DEADLINE, requests.recv()).await.unwrap().unwrap();
+    assert!(
+        has_content(&leader_request, notice_id.as_str().unwrap(), MEMBER_OUTPUT),
+        "{leader_request}"
+    );
+    assert!(!leader_request["messages"].to_string().contains(prompt));
+    let consumed = timeout(DEADLINE, async {
+        loop {
+            let state = snapshot(&restored);
+            if state["completed_leader_request"] == 1 {
+                return state["consumed_by"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("leader request did not settle");
+    assert!(consumed.is_string());
+    let mut expected_notice = notice_row.clone();
+    expected_notice["consumed_by"] = consumed.clone();
+    assert_eq!(
+        worker
+            .result(&client, "team.message.list", notice_args)
+            .await,
+        json!([expected_notice])
+    );
+    worker.close().await;
+    assert_eq!(
+        requests.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    );
+    server.abort();
+
+    let after_log = journal(&restored);
+    let [original_stop, resume, request] = after_log.as_slice() else {
+        panic!("{after_log:?}")
+    };
+    assert_eq!(original_stop, stop);
+    let revision = baseline["revision"].as_u64().unwrap() + 1;
+    assert_eq!(resume["type"], "control.resume");
+    assert_eq!(resume["payload"]["revision"], revision);
+    assert!(resume["payload"].get("team_message_id").is_none());
+    assert_eq!(request["type"], "request.snapshot");
+    assert_eq!(request["payload"]["input_ids"], json!([notice_id]));
+    assert_eq!(request["event_id"], consumed);
+    for untouched in [&f.data_a, &backup] {
+        assert_eq!(snapshot(untouched), baseline);
+        assert_eq!(journal(untouched), before_log);
+    }
+    let mut expected = baseline;
+    expected["revision"] = json!(revision);
+    expected["stopped"] = json!(0);
+    expected["consumed_by"] = consumed;
+    expected["leader_runs"] = json!(1);
+    expected["completed_leader_request"] = json!(1);
+    assert_eq!(snapshot(&restored), expected);
+}

@@ -1869,39 +1869,17 @@ async fn sigterm_drains_admitted_team_claim_before_exit() {
     server.abort();
 }
 
+#[cfg(target_os = "linux")]
+#[path = "support/offline_backup.rs"]
+mod offline_backup;
+
 /// Back up a stopped fixture and point a new config at its restored data only.
 #[cfg(target_os = "linux")]
 fn cold_core_copy(root: &Path, config: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let source = root.join("data");
     let backup = root.join("backup");
     let restored = root.join("restored-data");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/offline_backup.py");
-    for (operation, input_flag, input, output) in [
-        ("backup", "--data-dir", &source, &backup),
-        ("restore", "--backup", &backup, &restored),
-    ] {
-        let result = Command::new("python3")
-            .args(["-I", "-B"])
-            .arg(&script)
-            .args([operation, input_flag])
-            .arg(input)
-            .arg("--output")
-            .arg(output)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{operation}: {result:?}");
-    }
-    for name in [
-        "instance.lock",
-        "storage.sqlite3-wal",
-        "storage.sqlite3-shm",
-    ] {
-        assert!(
-            !restored.join(name).exists(),
-            "restore copied live file {name}"
-        );
-    }
+    offline_backup::copy_stopped_data(&source, &backup, &restored);
 
     // Keep the canonical workspace root to select the original workspace ID.
     let restore_config = root.join("restored.toml");

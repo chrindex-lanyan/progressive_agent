@@ -1128,16 +1128,16 @@ class CoreProcess:
             if not entry.isdigit():
                 continue
             try:
-                stat_text = Path("/proc", entry, "stat").read_text(encoding="ascii")
-            except FileNotFoundError:
+                stat_text = Path("/proc", entry, "stat").read_bytes()
+            except (FileNotFoundError, ProcessLookupError):
                 continue
-            except (OSError, UnicodeError) as exc:
+            except OSError as exc:
                 raise AcceptanceError("cannot read /proc process state for owned cleanup") from exc
-            close = stat_text.rfind(")")
+            close = stat_text.rfind(b")")
             fields = stat_text[close + 2:].split() if close >= 0 else []
             if len(fields) < 3:
                 raise AcceptanceError("cannot parse /proc process state for owned cleanup")
-            state, pgrp = fields[0], fields[2]
+            state, pgrp = os.fsdecode(fields[0]), fields[2]
             try:
                 group = int(pgrp)
             except ValueError as exc:

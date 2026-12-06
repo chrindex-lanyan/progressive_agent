@@ -718,6 +718,12 @@ class FakeCore:
 
 
 class CleanupFailureTests(unittest.TestCase):
+    def test_process_group_ignores_name_encoding_and_departed_processes(self) -> None:
+        with mock.patch.object(os, "listdir", return_value=["41", "42"]), mock.patch.object(
+            Path, "read_bytes", side_effect=[ProcessLookupError(), b"42 (task)\xff) S 1 42 42 0"]
+        ):
+            self.assertEqual(acceptance.CoreProcess._group_members(42), {42: "S"})
+
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp(prefix="cleanup-root-"))
         self.addCleanup(lambda: shutil.rmtree(self.root, ignore_errors=True))

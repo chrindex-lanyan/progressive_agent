@@ -118,6 +118,17 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
   const grantLive=entry=>live(entry)&&grantAvailable();
   const crossAvailable=()=>state.workbench&&state.hostCapabilities?.has(CROSS)&&!!state.workspaceId;
   const crossModelAvailable=()=>crossAvailable()&&state.hostCapabilities.has(CROSS+'.model_text');
+  function sourceTool(item){
+    const id=item.source?.source_id;
+    const record=state.messages.get(id)??state.timeline.older?.messages.get(id);
+    const display=record?.type==='tool.result'?record.artifact_display:null;
+    return display?.version===1?display.tool:null;
+  }
+  function crossModelItem(item){
+    if(!crossModelAvailable()||!textOriginal(item))return false;
+    const tool=sourceTool(item);
+    return !tool||tool==='file.read';
+  }
   function release(entry){
     if(entry.prepared?.url)urlApi.revokeObjectURL(entry.prepared.url);
     entry.prepared=null;
@@ -125,7 +136,7 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
   function clear(){if(view)release(view);view=null;rendered='';}
   function sync(){if(view&&(!live(view)||view.grantEnabled!==grantAvailable()))clear();}
   function change(entry){entry.revision++;onChange();}
-  async function grantAction(entry,run,success){
+  async function grantAction(entry,run,success,failure='无法完成授权操作，请刷新列表或手动重试。'){
     if(!grantLive(entry)||entry.grantBusy)return;
     const revision=entry.grantRevision;
     const isCurrent=()=>grantLive(entry)&&entry.grantRevision===revision;
@@ -134,7 +145,7 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
       await run(isCurrent);
       if(isCurrent())entry.grantStatus=success;
     }catch{
-      if(isCurrent()){release(entry);entry.grantStatus='无法完成授权操作，请刷新列表或手动重试。';}
+      if(isCurrent()){release(entry);entry.grantStatus=failure;}
     }finally{
       if(grantLive(entry)){
         entry.grantBusy=false;
@@ -184,7 +195,7 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
   async function createGrant(entry,item,forModel=false){
     if(!grantLive(entry)||entry.grantBusy||!(entry.items.includes(item)||entry.assets?.includes(item))||item.consumed_by===null)return;
     const consumer=entry.recipient.trim().toLowerCase(), source=entry.ctx.session_id;
-    if(forModel&&(!entry.crossWorkspace||!crossModelAvailable()||!textOriginal(item)))return;
+    if(forModel&&(!entry.crossWorkspace||!crossModelItem(item)))return;
     const targetWorkspace=entry.crossWorkspace?entry.targetWorkspace.trim().toLowerCase():null;
     if(entry.crossWorkspace&&(!crossAvailable()||!uploadId(targetWorkspace)||targetWorkspace===entry.workspace)){entry.grantStatus='请输入另一已登记工作区的 UUID。';change(entry);return;}
     if(!uploadId(consumer)||(!entry.crossWorkspace&&consumer===source)){entry.grantStatus='请输入另一活动会话的 UUID。';change(entry);return;}
@@ -209,7 +220,8 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
       // settles. Close the matching draft, but let the refresh own the list.
       if(isCurrent())entry.grants=[...entry.grants.filter(row=>row.grant_id!==grant.grant_id),grant];
       if(entry.grantItem===sourceKey(item)&&entry.recipient.trim().toLowerCase()===consumer){entry.grantItem=null;entry.recipient='';}
-    },forModel?'已允许指定会话的主模型分段读取这份文本一次。':'已授予只读下载权限。');
+    },forModel?'已允许指定会话的主模型分段读取这份文本一次。':'已授予只读下载权限。',
+    forModel?'请核对接收工作区和会话，并选择源主会话直接用 file.read 保存的文本。其他工具的成果可授权单次下载。':undefined);
   }
   const modelItem=item=>state.capabilities.has('grant.session_artifacts.selected')&&(item.document?!!item.consumed_by:
     (item.source?.kind==='input_image'&&['image/png','image/jpeg'].includes(item.media_type))
@@ -305,7 +317,7 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
     const displayed=new Set([...transcript.querySelectorAll('.input-document[data-document-id]')].map(node=>
       key(node.closest('[data-event-id]')?.dataset.eventId,node.dataset.documentId)));
     const signature=JSON.stringify([state.epoch,state.connectionEpoch,state.capabilities.has('session.asset'),
-      inputDocumentPreviewFormats(state),documents,grants,crossModelAvailable(),entry?.revision??null,[...displayed]]);
+      inputDocumentPreviewFormats(state),documents,grants,crossModelAvailable(),entry?.assets?.filter(textOriginal).map(sourceTool),entry?.revision??null,[...displayed]]);
     if(signature===rendered)return;
     rendered=signature;
     const button=(text,action,disabled=false)=>{
@@ -332,15 +344,15 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
             entry.grantItem=sourceKey(item);entry.recipient='';entry.crossWorkspace=false;change(entry);
           }
         },entry.grantBusy));
-        if(crossAvailable())controls.append(button(crossModelAvailable()&&textOriginal(item)?'选择跨工作区授权用途':'授予另一工作区单次下载',()=>{
+        if(crossAvailable())controls.append(button(crossModelItem(item)?'选择跨工作区授权用途':'授予另一工作区单次下载',()=>{
           entry.grantItem=sourceKey(item);entry.recipient='';entry.targetWorkspace='';entry.crossWorkspace=true;entry.confirmationId=operationId();entry.modelConfirmationId=null;change(entry);
         },entry.grantBusy));
       }else{
         if(entry.crossWorkspace){
           const work=el(doc,'input');work.type='text';work.value=entry.targetWorkspace;work.maxLength=80;work.placeholder='接收工作区 UUID';
           work.setAttribute('aria-label','接收工作区 UUID');work.disabled=entry.grantBusy;work.oninput=()=>{entry.targetWorkspace=work.value;};
-          controls.append(el(doc,'p','hint',crossModelAvailable()&&textOriginal(item)
-            ?'请选择用途。模型授权允许指定会话的主模型分段读取这份文本一次，可在共享授权中撤销。'
+          controls.append(el(doc,'p','hint',crossModelItem(item)
+            ?'模型读取仅适用于源主会话直接用 file.read 保存的文本。确认后，接收主模型可分段读完一次，可在共享授权中撤销。'
             :'本次登录限一次下载。请核对接收工作区和会话，退出登录后授权失效。'),work);
         }
         const input=el(doc,'input');input.type='text';input.maxLength=80;input.value=entry.recipient;
@@ -350,7 +362,7 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
         const downloadLabel = entry.crossWorkspace ? '确认跨工作区单次下载' : canShareWithModel ? '仅授权下载' : '确认授权';
         controls.append(input,button(downloadLabel,()=>createGrant(entry,item),entry.grantBusy));
         if(canShareWithModel)controls.append(button('允许接收会话的主模型读取此项',()=>allowModel(entry,item),entry.grantBusy));
-        if(entry.crossWorkspace&&crossModelAvailable()&&textOriginal(item))controls.append(
+        if(entry.crossWorkspace&&crossModelItem(item))controls.append(
           button('允许另一工作区主模型读取此文本一次',()=>createGrant(entry,item,true),entry.grantBusy));
         controls.append(
           button('取消授权编辑',()=>{entry.grantItem=null;entry.recipient='';change(entry);},entry.grantBusy));

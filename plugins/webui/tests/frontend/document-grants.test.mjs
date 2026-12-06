@@ -177,13 +177,14 @@ test('explicitly grant one tool product to the recipient main model from the sou
 test('cross-workspace model text is a single confirmed grant with source identity and no download',async()=>{
   const workspace=id(30),recipient=id(31),asset={source:{kind:'tool_artifact',source_id:INPUT,ordinal:0},
     reference,media_type:'text/plain; charset=utf-8'};
-  let issued=null;
+  let issued=null,rejectOnce=true;
   const f=fixture(SOURCE,(method,params)=>{
     if(method==='session.asset_grant.sources')return {items:[asset],next_cursor:null};
     if(method==='workbench.asset_grant.model_create'){
       assert.deepEqual(params,{source_workspace_id:workspace,source_session_id:SOURCE,consumer_workspace_id:recipient,
         consumer_session_id:CONSUMER,source:asset.source,expected_sha256:reference.sha256,confirmed:true,operation_id:params.operation_id});
       assert.match(params.operation_id,/^[a-f0-9-]{36}$/);
+      if(rejectOnce){rejectOnce=false;throw Error('select a file.read text result');}
       issued={...asset,grant_id:params.operation_id,source_workspace_id:workspace,consumer_workspace_id:recipient,
         source_session_id:SOURCE,consumer_session_id:CONSUMER,lifetime:'model_read_once',created_at:grant.created_at};
       return {grant:issued};
@@ -202,12 +203,22 @@ test('cross-workspace model text is a single confirmed grant with source identit
   f.state.hostCapabilities.add('workbench.asset_grant');f.render();
   await f.click('会话文档');await f.click('查看可共享原图和工具成果');
   assert.equal(f.button('选择跨工作区授权用途'),undefined);
-  f.state.hostCapabilities.add('workbench.asset_grant.model_text');f.render();await f.click('选择跨工作区授权用途');
+  f.state.hostCapabilities.add('workbench.asset_grant.model_text');
+  const result=tool=>({type:'tool.result',artifact_display:{version:1,tool}});
+  f.state.messages.set(INPUT,result('command.execute'));f.render();
+  assert.equal(f.button('选择跨工作区授权用途'),undefined);
+  assert.ok(f.button('授予另一工作区单次下载'));
+  f.state.messages.set(INPUT,result('file.read'));f.render();assert.ok(f.button('选择跨工作区授权用途'));
+  f.state.messages.delete(INPUT);f.render();await f.click('选择跨工作区授权用途');
+  assert.match(f.host.textContent,/仅适用于源主会话直接用 file.read/);
   for(const [name,value] of [['接收工作区 UUID',recipient],['接收会话 UUID',CONSUMER]]){
     const input=descendants(f.host).find(node=>node.getAttribute('aria-label')===name);
     input.value=value;input.oninput();
   }
   assert.equal(issued,null);
+  await f.click('允许另一工作区主模型读取此文本一次');
+  assert.equal(issued,null);
+  assert.match(f.host.textContent,/选择源主会话直接用 file.read 保存的文本/);
   await f.click('允许另一工作区主模型读取此文本一次');
   assert.ok(issued);
   f.state.workspaceId=recipient;selectSession(f.state,{id:CONSUMER});f.state.data={metadata:{lifecycle:'active'}};

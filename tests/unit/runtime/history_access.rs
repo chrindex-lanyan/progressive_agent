@@ -56,6 +56,15 @@ async fn record_batch_for_snapshot(
 
 #[tokio::test]
 async fn session_artifact_real_file_product_is_scoped_replayable_and_revocable() {
+    exercise_artifact_grant(false).await;
+}
+
+#[tokio::test]
+async fn selected_artifact_reaches_model_without_permission_for_other_products() {
+    exercise_artifact_grant(true).await;
+}
+
+async fn exercise_artifact_grant(selected: bool) {
     use crate::history_access::{ReadTarget, SourcePermission};
     let mut f = fixture(
         Vec::new(),
@@ -92,6 +101,26 @@ async fn session_artifact_real_file_product_is_scoped_replayable_and_revocable()
     let produced = result(&events(&f).await, producer.call_id);
     assert_eq!(produced["status"], "completed");
     assert_eq!(produced["artifacts"].as_array().unwrap().len(), 1);
+    let sibling = if selected {
+        std::fs::write(
+            f.workspace.join("sibling.txt"),
+            "ungranted-sibling".repeat(5000),
+        )
+        .unwrap();
+        let other = make_slot("file.read", json!({"path":"sibling.txt"}));
+        record_artifact_call(&f, source_run, &source_step, &other).await;
+        f.runtime
+            .call(source, source_run, &source_step, &other)
+            .await
+            .unwrap();
+        let outcome = result(&events(&f).await, other.call_id);
+        Some((
+            other.primary_result_event_id,
+            outcome["artifacts"][0]["asset"]["sha256"].clone(),
+        ))
+    } else {
+        None
+    };
     let (consumer, workspace) = f
         .runtime
         .db(|store| {
@@ -102,12 +131,18 @@ async fn session_artifact_real_file_product_is_scoped_replayable_and_revocable()
         .unwrap();
     f.session = consumer;
     let (run, old) = admission_owner(&f).await;
+    let mut permission = SourcePermission::new(source, ReadTarget::SessionArtifacts);
+    let selection = json!({"source":{"kind":"tool_artifact","source_id":producer.primary_result_event_id,"ordinal":0},
+        "expected_sha256":produced["artifacts"][0]["asset"]["sha256"]});
+    if selected && let SourcePermission::Session(scope) = &mut permission {
+        scope.selected = Some(serde_json::from_value(selection.clone()).unwrap());
+    }
     let grant = access
         .grant_for(
             Uuid::new_v4(),
             workspace,
             consumer,
-            SourcePermission::new(source, ReadTarget::SessionArtifacts),
+            permission,
             access.prepare_generation().unwrap(),
         )
         .unwrap();
@@ -155,8 +190,25 @@ async fn session_artifact_real_file_product_is_scoped_replayable_and_revocable()
     record_artifact_call(&f, run, &step, &list).await;
     f.runtime.call(consumer, run, &step, &list).await.unwrap();
     let listed = result(&events(&f).await, list.call_id);
-    assert_eq!(listed["status"], "completed");
-    let reference = &listed["result"]["artifacts"][0];
+    let reference = if let Some((id, digest)) = sibling {
+        assert_eq!(listed["status"], "failed");
+        assert_eq!(
+            listed_sources["result"]["sources"][0]["selected"],
+            selection
+        );
+        let other = make_slot(
+            "history.artifact.get",
+            json!({"session_id":source,"event_id":id,
+            "artifact_index":0,"expected_sha256":digest}),
+        );
+        record_artifact_call(&f, run, &step, &other).await;
+        f.runtime.call(consumer, run, &step, &other).await.unwrap();
+        assert_eq!(result(&events(&f).await, other.call_id)["status"], "failed");
+        json!({"event_id":selection["source"]["source_id"],"artifact_index":selection["source"]["ordinal"],"sha256":selection["expected_sha256"]})
+    } else {
+        assert_eq!(listed["status"], "completed");
+        listed["result"]["artifacts"][0].clone()
+    };
     assert_eq!(
         reference["event_id"],
         json!(producer.primary_result_event_id)
@@ -187,6 +239,11 @@ async fn session_artifact_real_file_product_is_scoped_replayable_and_revocable()
         .await
         .unwrap();
     assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    assert!(
+        !f.mock.requests.lock().unwrap()[0]
+            .to_string()
+            .contains("ungranted-sibling")
+    );
     assert!(
         f.mock.requests.lock().unwrap()[0]
             .to_string()

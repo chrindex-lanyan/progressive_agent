@@ -60,11 +60,20 @@ pub(crate) enum ReadTarget {
     SessionArtifacts,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SelectedAsset {
+    pub(crate) source: crate::storage::AssetSourceKey,
+    pub(crate) expected_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionSource {
     pub(crate) session_id: Uuid,
     pub(crate) target: ReadTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) selected: Option<SelectedAsset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) source_workspace_id: Option<Uuid>,
 }
@@ -159,6 +168,7 @@ impl SourcePermission {
         Self::Session(SessionSource {
             session_id,
             target,
+            selected: None,
             source_workspace_id: None,
         })
     }
@@ -171,6 +181,7 @@ impl SourcePermission {
         Self::Session(SessionSource {
             session_id,
             target,
+            selected: None,
             source_workspace_id: (source_workspace != consumer_workspace)
                 .then_some(source_workspace),
         })
@@ -188,12 +199,12 @@ impl SourcePermission {
     }
     pub(crate) fn rebase(&self, origin: Uuid, consumer_workspace: Uuid) -> Self {
         match self {
-            Self::Session(s) => Self::in_workspace(
-                s.session_id,
-                s.target,
-                s.source_workspace_id.unwrap_or(origin),
-                consumer_workspace,
-            ),
+            Self::Session(s) => Self::Session(SessionSource {
+                source_workspace_id: (s.source_workspace_id.unwrap_or(origin)
+                    != consumer_workspace)
+                    .then_some(s.source_workspace_id.unwrap_or(origin)),
+                ..s.clone()
+            }),
             Self::WorkspaceText(s) if s.workspace_id != consumer_workspace => Self::in_workspace(
                 s.workspace_text_session_id,
                 ReadTarget::SessionHistory,
@@ -228,6 +239,13 @@ impl SourcePermission {
                 !workspace.is_nil()
                     && !s.session_id.is_nil()
                     && s.session_id != consumer
+                    && s.selected.as_ref().is_none_or(|item| {
+                        s.target == ReadTarget::SessionArtifacts
+                            && s.source_workspace_id.is_none()
+                            && item.source.ordinal < 128
+                            && !item.source.source_id.is_nil()
+                            && crate::document_uploads::sha256_valid(&item.expected_sha256)
+                    })
                     && s.source_workspace_id
                         .is_none_or(|source| !source.is_nil() && source != workspace)
             }
@@ -272,6 +290,8 @@ pub(crate) struct AccessGrant {
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct HistoryGrant {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) selected: Option<SelectedAsset>,
     pub(crate) target: ReadTarget,
     pub(crate) grant_id: Uuid,
     pub(crate) created_by: Uuid,
@@ -292,6 +312,7 @@ impl HistoryGrant {
         SourcePermission::Session(SessionSource {
             session_id: self.source_session_id,
             target: self.target,
+            selected: self.selected.clone(),
             source_workspace_id: self.source_workspace_id,
         })
     }
@@ -926,7 +947,7 @@ impl HistoryAccess {
         permission: SourcePermission,
         generation: u64,
     ) -> Result<HistoryGrant, RpcError> {
-        let SourcePermission::Session(source) = permission else {
+        let SourcePermission::Session(source) = &permission else {
             return Err(RpcError::invalid_params(
                 "session lifetime requires a history source",
             ));
@@ -968,11 +989,12 @@ impl HistoryAccess {
             return Err(denied("session_history_grant_limit"));
         }
         let mut sources = self.active_sources(&state, workspace, consumer)?;
-        sources.insert(permission);
+        sources.insert(permission.clone());
         if sources.len() > MAX_SOURCES_PER_CONSUMER {
             return Err(denied("session_history_source_limit"));
         }
         let grant = HistoryGrant {
+            selected: None,
             target: source.target,
             grant_id: Uuid::new_v4(),
             created_by: creator,
@@ -1569,13 +1591,14 @@ impl HistoryAccess {
                             g.workspace_id == workspace
                                 && g.consumer_session_id == consumer
                                 && g.source_session_id == source.session_id
+                                && g.selected == source.selected
                                 && g.target == source.target
                                 && g.source_workspace_id == source.source_workspace_id
                         })
                         .ok_or_else(|| denied("session_history_grant_required"))?;
                     grants.push(AccessGrant {
                         grant_id: grant.grant_id,
-                        source: SourcePermission::Session(*source),
+                        source: SourcePermission::Session(source.clone()),
                     });
                 }
                 SourcePermission::WorkspaceText(source) => {

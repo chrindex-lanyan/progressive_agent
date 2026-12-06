@@ -2170,7 +2170,7 @@ impl Core {
                     return Ok(json!({"revoked":true,"grant":grant,"target":grant.target}));
                 }
                 let request: HistoryGrantArgs = object(params)?;
-                if request.lifetime.as_deref() != Some("session") || request.target != "session_history"
+                if request.selected.is_some() || request.lifetime.as_deref() != Some("session") || request.target != "session_history"
                     || request.scopes != ["read"] || request.source_workspace_id.is_some() || request.operation_id.is_some() || request.confirm.is_some()
                 { return Err(RpcError::invalid_params("session lifetime permits only same-workspace session_history read")); }
                 let workspace = store.get_session(request.consumer_session_id)?.workspace_id;
@@ -2183,6 +2183,9 @@ impl Core {
             // guard. A lifecycle fence invalidates this prepared generation.
             let prepared = if method == "grant.grant" && matches!(params["target"].as_str(), Some("session_history" | "session_artifacts")) {
                 if !history_ready { return Err(RpcError::new(wire::NOT_READY, "runtime is unavailable")); }
+                if params.get("selected").is_some_and(Value::is_null) {
+                    return Err(RpcError::invalid_params("selected must identify one asset"));
+                }
                 let args: HistoryGrantArgs = object(params.clone())?;
                 if !matches!(args.target.as_str(), "session_history" | "session_artifacts") || args.scopes.is_empty()
                     || args.scopes.iter().any(|scope| scope != "read")
@@ -2207,6 +2210,16 @@ impl Core {
                 }
                 store.validate_history_grant_source(args.consumer_session_id, workspace)?;
                 store.validate_history_grant_source(args.source_session_id, source_workspace)?;
+                if let Some(item) = &args.selected {
+                    if args.target != "session_artifacts" || args.source_workspace_id.is_some() {
+                        return Err(RpcError::invalid_params("selected assets require a same-workspace model artifact grant"));
+                    }
+                    let (asset, _) = store.verified_asset_source(args.source_session_id, &item.source, &item.expected_sha256,
+                        &|| history.check_document_grant_generation(generation, &[args.consumer_session_id,args.source_session_id]))?;
+                    if asset.media_type != "text/plain; charset=utf-8" {
+                        return Err(RpcError::invalid_params("selected model artifact must contain UTF-8 tool text"));
+                    }
+                }
                 Some((args,creator,workspace,generation))
             } else { None };
             let prepared_root = if method == "grant.grant" && params["target"] == "workspace_root" {
@@ -2309,7 +2322,10 @@ impl Core {
             }
             if let Some((args,creator,workspace,generation)) = prepared {
                 let target = if args.target == "session_artifacts" { crate::history_access::ReadTarget::SessionArtifacts } else { crate::history_access::ReadTarget::SessionHistory };
-                let permission = crate::history_access::SourcePermission::in_workspace(args.source_session_id,target,args.source_workspace_id.unwrap_or(workspace),workspace);
+                let mut permission = crate::history_access::SourcePermission::in_workspace(args.source_session_id,target,args.source_workspace_id.unwrap_or(workspace),workspace);
+                if let crate::history_access::SourcePermission::Session(source) = &mut permission {
+                    source.selected = args.selected;
+                }
                 let grant = if let Some(operation_id) = args.operation_id {
                     history.grant_cross_for(creator,workspace,args.consumer_session_id,permission,operation_id,generation)?
                 } else {
@@ -2620,6 +2636,7 @@ impl Core {
                         capabilities.push(attachment_grants::ASSETS);
                     }
                     capabilities.push("grant.session_artifacts");
+                    capabilities.push("grant.session_artifacts.selected");
                     capabilities.push("grant.cross_workspace");
                     if self.kb.get().is_some() {
                         capabilities.push("grant.model_global_kb");
@@ -4868,6 +4885,7 @@ struct HistoryGrantArgs {
     target: String,
     consumer_session_id: Uuid,
     source_session_id: Uuid,
+    selected: Option<crate::history_access::SelectedAsset>,
     source_workspace_id: Option<Uuid>,
     operation_id: Option<Uuid>,
     confirm: Option<bool>,

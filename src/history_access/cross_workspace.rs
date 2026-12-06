@@ -53,7 +53,7 @@ impl HistoryAccess {
         operation_id: Option<Uuid>,
         prepared: u64,
     ) -> Result<HistoryGrant, RpcError> {
-        let SourcePermission::Session(source) = permission else {
+        let SourcePermission::Session(source) = &permission else {
             return Err(RpcError::invalid_params(
                 "invalid session source permission",
             ));
@@ -152,6 +152,7 @@ impl HistoryAccess {
         } else {
             let grant = HistoryGrant {
                 target: source.target,
+                selected: source.selected.clone(),
                 grant_id: Uuid::new_v4(),
                 created_by: creator,
                 workspace_id: workspace,
@@ -187,10 +188,15 @@ impl HistoryAccess {
         source: Uuid,
         target: ReadTarget,
         frozen: Option<&FrozenHistoryGrants>,
+        artifact: Option<&crate::storage::ReadSessionArtifact>,
     ) -> Result<SourcePermission, RpcError> {
         self.sources_scoped(workspace, consumer, target, frozen)?
             .into_iter()
-            .find(|permission| permission.session_id() == Some(source))
+            .filter(|permission| matches!(permission, SourcePermission::Session(p) if p.session_id == source
+                && p.selected.as_ref().is_none_or(|item| artifact.is_some_and(|args|
+                    item.source.source_id == args.event_id && usize::from(item.source.ordinal) == args.artifact_index
+                        && item.expected_sha256 == args.expected_sha256))))
+            .max_by_key(|p| matches!(p, SourcePermission::Session(s) if s.selected.is_some()))
             .ok_or_else(|| denied("session_history_grant_required"))
     }
 
@@ -291,7 +297,7 @@ impl HistoryAccess {
                 pending.push((
                     index,
                     CrossReadAuthorization {
-                        source: *source,
+                        source: source.clone(),
                         grant_id: grant.grant_id,
                         operation_id,
                     },

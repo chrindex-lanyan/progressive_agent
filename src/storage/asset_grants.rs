@@ -6,7 +6,7 @@ pub(super) const SCHEMA: &str = include_str!("asset_grants.sql");
 use super::attachment_grants::MAX_GRANTS as GRANT_LIMIT;
 type Reply<T> = std::result::Result<T, RpcError>;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AssetSourceKind {
     InputImage,
@@ -20,7 +20,7 @@ impl AssetSourceKind {
         }
     }
 }
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AssetSourceKey {
     pub kind: AssetSourceKind,

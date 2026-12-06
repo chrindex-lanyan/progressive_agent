@@ -13,6 +13,11 @@ function grant(value,target) {
   if(value.source_workspace_id!==undefined&&(!uuid(value.source_workspace_id)||value.source_workspace_id===value.workspace_id))throw Error('跨工作区授权来源无效');
   if(value.read_operation_id!==undefined&&(!value.source_workspace_id||!uuid(value.read_operation_id)))throw Error('跨工作区单次读取授权无效');
   if(value.lifetime!==undefined&&(value.lifetime!=='session'||target!=='session_history'||value.target!=='session_history'||value.source_workspace_id||value.read_operation_id))throw Error('会话有效期授权格式无效');
+  if(value.selected!==undefined){
+    const selected=value.selected,source=selected?.source;
+    if(target!=='session_artifacts'||value.source_workspace_id||source?.kind!=='tool_artifact'||!uuid(source.source_id)
+      ||!Number.isInteger(source.ordinal)||source.ordinal<0||source.ordinal>127||!/^[0-9a-f]{64}$/.test(selected.expected_sha256))throw Error('逐项工具成果授权格式无效');
+  }
   return {...value};
 }
 export function parseHistoryGrants(value,target='session_history') {
@@ -66,6 +71,7 @@ export function createHistoryGrants(state,{rpc,onError,confirm=message=>typeof g
     }));
     $('history-grant-list').replaceChildren(...grants.filter(g=>g.consumer_session_id===state.session?.id).map(g=>{
       const row=el(document,'li','card');row.append(el(document,'p','history-reference',`来源会话：${g.source_session_id}`),el(document,'p','hint',`授权时间：${formatLocalTime(g.created_at)??'不可得'}`));
+      if(g.selected)row.append(el(document,'p','history-reference',`仅此工具成果 · 事件 ${g.selected.source.source_id} · 槽位 ${g.selected.source.ordinal} · SHA-256 ${g.selected.expected_sha256}`));
       if(g.lifetime==='session')row.append(el(document,'p','hint','同工作区会话级授权：登出、重启后继续有效，直到撤销或任一会话或工作区归档、删除。'));
       if(g.source_workspace_id){
         row.append(el(document,'p','history-reference',`来源工作区：${g.source_workspace_id}`),el(document,'p','hint',g.read_operation_id?'一次新内容读取待使用。':'新内容读取需再次手动确认。'));

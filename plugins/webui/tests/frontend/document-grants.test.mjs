@@ -153,3 +153,21 @@ test('WS routes only selected document-grant change notices and rejects stale so
   assert.deepEqual(notices,[[{session_id:CONSUMER}],[{session_id:SOURCE},{participant:true}]]);
   controller.stop();
 });
+
+
+test('explicitly grant one tool product to the recipient main model from the source',async()=>{
+  const asset={source:{kind:'tool_artifact',source_id:INPUT,ordinal:0},reference,media_type:'text/plain; charset=utf-8'};
+  const selected={source:asset.source,expected_sha256:reference.sha256};
+  const f=fixture(SOURCE,(method,params)=>{
+    if(method==='session.asset_grant.sources')return {items:[asset],next_cursor:null};
+    assert.equal(method,'grant.grant');
+    assert.deepEqual(params,{target:'session_artifacts',scopes:['read'],source_session_id:SOURCE,consumer_session_id:CONSUMER,selected});
+    return {grants:[{grant_id:GRANT,source_session_id:SOURCE,consumer_session_id:CONSUMER,selected}]};
+  });
+  f.state.capabilities.add('session.asset_grant');f.state.capabilities.add('grant.session_artifacts.selected');f.render();
+  await f.click('会话文档');await f.click('查看可共享原图和工具成果');await f.click('选择接收会话与授权用途');
+  const input=descendants(f.host).find(node=>node.tagName==='INPUT');input.value=CONSUMER;input.oninput();
+  assert.equal(f.calls.length,1);
+  await f.click('允许接收会话的主模型读取此项');
+  assert.match(f.host.textContent,/已允许接收会话的主模型读取此项/);
+});

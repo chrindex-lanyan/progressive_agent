@@ -54,6 +54,7 @@ impl Storage {
                 params![self.workspace_id.to_string(), limit as i64 + 1],
                 |r| {
                     Ok(HistoryGrant {
+                        selected: None,
                         target: ReadTarget::SessionHistory,
                         grant_id: uuid_column(r, 0)?,
                         workspace_id: uuid_column(r, 1)?,
@@ -133,12 +134,12 @@ fn valid_cross_authorizations(
             SourcePermission::Session(source)
                 if content && source.source_workspace_id.is_some() =>
             {
-                Some(*source)
+                Some(source.clone())
             }
             _ => None,
         })
         .collect();
-    let actual: BTreeSet<_> = authorizations.iter().map(|a| a.source).collect();
+    let actual: BTreeSet<_> = authorizations.iter().map(|a| a.source.clone()).collect();
     actual == expected
         && authorizations.len() == expected.len()
         && authorizations.iter().all(|a| {
@@ -600,9 +601,12 @@ impl Storage {
             context.query,
             HistoryQuery::Sources | HistoryQuery::ArtifactSources
         );
-        let root = |session| -> std::result::Result<BTreeSet<_>, RpcError> {
-            Ok([access.source_permission(workspace, consumer, session, target, frozen)?].into())
-        };
+        let root =
+            |session, artifact| -> std::result::Result<BTreeSet<_>, RpcError> {
+                Ok([access
+                    .source_permission(workspace, consumer, session, target, frozen, artifact)?]
+                .into())
+            };
         let workspace_text_root = |session| -> std::result::Result<BTreeSet<_>, RpcError> {
             let source = WorkspaceTextSource {
                 workspace_id: workspace,
@@ -620,16 +624,16 @@ impl Storage {
                 .sources_scoped(workspace, consumer, target, frozen)?
                 .into_iter()
                 .collect(),
-            HistoryQuery::Search(args) => root(args.session_id)?,
-            HistoryQuery::Event(args) => root(args.session_id)?,
+            HistoryQuery::Search(args) => root(args.session_id, None)?,
+            HistoryQuery::Event(args) => root(args.session_id, None)?,
             HistoryQuery::WorkspaceText(WorkspaceTextQuery::Search(args)) => {
                 workspace_text_root(args.session_id)?
             }
             HistoryQuery::WorkspaceText(WorkspaceTextQuery::Event(args)) => {
                 workspace_text_root(args.session_id)?
             }
-            HistoryQuery::ArtifactList(args) => root(args.session_id)?,
-            HistoryQuery::ArtifactGet(args) => root(args.session_id)?,
+            HistoryQuery::ArtifactList(args) => root(args.session_id, None)?,
+            HistoryQuery::ArtifactGet(args) => root(args.session_id, Some(args))?,
         };
         // Authorize roots before inspecting their private provenance metadata.
         let check_sources = |sources: &BTreeSet<_>| {
@@ -730,7 +734,13 @@ impl Storage {
                     while !info.title.is_char_boundary(end) {
                         end -= 1;
                     }
-                    rows.push(json!({"session_id":source,"workspace_id":scope,"target":target,"title":&info.title[..end],"title_truncated":end<info.title.len()}));
+                    let mut row = json!({"session_id":source,"workspace_id":scope,"target":target,"title":&info.title[..end],"title_truncated":end<info.title.len()});
+                    if let SourcePermission::Session(p) = permission
+                        && let Some(item) = &p.selected
+                    {
+                        row["selected"] = json!(item);
+                    }
+                    rows.push(row);
                 }
                 let mut result = json!({"sources":rows,"historical_evidence":true,"instruction_authority":"none"});
                 if catalog {

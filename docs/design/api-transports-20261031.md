@@ -2,6 +2,8 @@
 
 # 接入协议：插件、业务 RPC 与客户端生命周期
 
+2026-12-07 已取消独立入站 SSH Channel。下文保留当时的接入比较。当前操作入口为 WebUI，出站 SSH 文件及命令工具独立提供。[当前产品范围](../implementation/todo.md#desktop-todo)
+
 本文说明客户端如何进入 Core、请求如何转交，以及认证、连接和业务状态如何分工。业务契约依据[主需求](../requirement/spec-20261031.md)；当前方法与载荷见[接口参考](requirements-reference.md#api-methods)，实现接线见[运行契约](../implementation/m1-contract.md)。
 
 | 项目 | 现行约定 |

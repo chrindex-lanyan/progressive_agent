@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import shutil
 import stat
 import sys
@@ -210,6 +211,7 @@ class ReconciliationTests(unittest.TestCase):
         with self.assertRaisesRegex(reconciliation.BaselineError, "duplicate field"):
             reconciliation.reconcile(encode(self.report), receipt_raw, reconciliation.sha256_bytes(receipt_raw))
 
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW") and os.name == "posix", "publication requires POSIX no-follow reads")
     def test_cli_preserves_inputs_and_refuses_replacements(self) -> None:
         root = Path(tempfile.mkdtemp(prefix="baseline-billing-"))
         self.addCleanup(shutil.rmtree, root)

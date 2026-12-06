@@ -1,6 +1,7 @@
 """Check the fault scenario's evidence gates with no processes or sockets."""
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import signal
 import unittest
@@ -10,6 +11,7 @@ from browser_smoke import Failure
 import browser_smoke_workbench_worker_fault as fault
 
 
+@unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"), "requires Linux pidfds")
 class WorkerPidfdTests(unittest.TestCase):
     target = fault.ProcessIdentity(101, 100, 11, (1000,) * 4, Path('/fixture-core'), (2, 9),
                                    Path('/fixture'), ('/fixture-core', '--workbench-worker'))

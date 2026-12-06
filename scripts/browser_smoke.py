@@ -107,14 +107,15 @@ def reject_retired_kb_delete_modes():
 
 def wait_for(label, predicate, seconds=15):
     started = time.monotonic()
-    remaining, _ = signal.getitimer(signal.ITIMER_REAL)
-    previous = signal.getsignal(signal.SIGALRM)
+    alarm = getattr(signal, "ITIMER_REAL", None)
 
     def expired(_signum, _frame):
         raise Failure(f"{label}: deadline {seconds}s or total budget")
 
-    signal.signal(signal.SIGALRM, expired)
-    signal.setitimer(signal.ITIMER_REAL, min(seconds, remaining) if remaining else seconds)
+    if alarm is not None:
+        remaining, _ = signal.getitimer(alarm)
+        previous = signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(alarm, min(seconds, remaining) if remaining else seconds)
     try:
         while time.monotonic() - started < seconds:
             result = predicate()
@@ -123,10 +124,11 @@ def wait_for(label, predicate, seconds=15):
             time.sleep(0.05)
         raise Failure(f"{label}: deadline {seconds}s")
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-        if remaining > 0:
-            signal.setitimer(signal.ITIMER_REAL, max(0.001, remaining - (time.monotonic() - started)))
+        if alarm is not None:
+            signal.setitimer(alarm, 0)
+            signal.signal(signal.SIGALRM, previous)
+            if remaining > 0:
+                signal.setitimer(alarm, max(0.001, remaining - (time.monotonic() - started)))
 
 
 def interrupted(signum, _frame):

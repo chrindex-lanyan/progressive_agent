@@ -146,6 +146,7 @@ class FixtureServerTests(unittest.TestCase):
         server.server_close.assert_called_once_with()
 
 
+@unittest.skipUnless(sys.platform == "linux", "launchers use Linux process ownership and POSIX alarm cleanup")
 class FixtureLauncherFailureTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -211,7 +212,7 @@ class FixtureLauncherFailureTests(unittest.TestCase):
         self.process.side_effect = launch
         argv = ['browser_smoke_workbench.py', '--core', str(self.executable), '--headless-only']
         with (patch.object(sys, 'argv', argv),
-              patch.object(workbench.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=str(self.root))),
+              patch('pwd.getpwuid', return_value=SimpleNamespace(pw_dir=str(self.root))),
               patch.object(workbench, 'ThreadingHTTPServer', return_value=server),
               patch.object(base, 'wait_for', side_effect=base.Failure('readiness failed')),
               self.assertRaisesRegex(base.Failure, 'workbench owned process cleanup failed')):
@@ -233,7 +234,7 @@ class FixtureLauncherFailureTests(unittest.TestCase):
         thread.is_alive.side_effect = [True, False]
         argv = ['browser_smoke_workbench.py', '--core', str(self.executable), '--headless-only']
         stderr = io.StringIO()
-        with (patch.object(workbench.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=str(self.root))),
+        with (patch('pwd.getpwuid', return_value=SimpleNamespace(pw_dir=str(self.root))),
               patch.object(sys, 'argv', argv), patch.object(workbench, 'ThreadingHTTPServer', return_value=server),
               patch.object(base.threading, 'Thread', return_value=thread),
               patch.object(workbench, 'put_core_config', side_effect=OSError('fixture config failed')),
@@ -247,6 +248,8 @@ class FixtureLauncherFailureTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), 'workbench model fixture cleanup failed: mock-server-close\n' if close_failed else '')
         self.process.assert_not_called()
 
+
+class DiscoveryFailureTests(unittest.TestCase):
     def test_discovery_worker_failure_stays_primary_and_cleanup_is_reported(self):
         for cleanup_interrupted in (False, True):
             with self.subTest(cleanup_interrupted=cleanup_interrupted):
@@ -267,9 +270,10 @@ class FixtureLauncherFailureTests(unittest.TestCase):
         else:
             server.server_close.side_effect = OSError('socket close failed')
             expected = 'model-discovery:mock-server-close'
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         namespace = dict(base=base, sys=sys, ui=Mock(), caps_now={'model.discovery'}, report={},
                          enter_model_discovery=Mock(return_value=True), DiscoveryFixture=Mock(return_value=server),
-                         exercise_model_discovery=exercise, workspace=self.root, output=self.root, fixture=Mock())
+                         exercise_model_discovery=exercise, workspace=root, output=root, fixture=Mock())
         with (patch.object(base.threading, 'Thread', return_value=thread),
               self.assertRaisesRegex(RuntimeError, 'worker unavailable')):
             exec(program, namespace)

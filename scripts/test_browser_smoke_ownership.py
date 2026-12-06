@@ -18,8 +18,9 @@ class MarionetteSessionTests(unittest.TestCase):
         self.client = Mock(spec=['start_session', 'delete_session'])
         self.session = MarionetteSession(self.client)
         self.pid = 52
-        self.timer = self.enterContext(patch.object(base.signal, 'setitimer'))
+        self.timer = self.enterContext(patch.object(base.signal, 'setitimer', create=True))
 
+    @unittest.skipUnless(hasattr(base.signal, "setitimer"), "owned Marionette cleanup uses a POSIX interval timer")
     def test_matching_pid_and_canonical_profile_allow_server_delete(self):
         alias = self.profile.with_name('profile-alias')
         alias.symlink_to(self.profile, target_is_directory=True)
@@ -55,6 +56,7 @@ class MarionetteSessionTests(unittest.TestCase):
         self.client.delete_session.assert_called_once_with(send_request=False)
 
 
+@unittest.skipUnless(hasattr(base.os, "killpg") and hasattr(base.os, "waitid"), "requires process groups and waitid")
 class OwnedProcessStartupTests(unittest.TestCase):
     def setUp(self):
         self.directory = self.enterContext(tempfile.TemporaryDirectory())

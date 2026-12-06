@@ -484,7 +484,7 @@ class BrowserSshGrantsTests(unittest.TestCase):
         import base64
         import hashlib
         import tomllib
-        with tempfile.TemporaryDirectory(dir=ROOT / "tmp") as temp:
+        with tempfile.TemporaryDirectory() as temp:
             config = Path(temp) / 'config.toml'
             config.write_text('', encoding='utf-8')
             fingerprint = webui.install_ssh_grants_fixture(temp, config)
@@ -510,7 +510,7 @@ class BrowserSshGrantsTests(unittest.TestCase):
             snapshot=lambda *a, **kw: snapshots.append((a, kw)))
         fixture = SimpleNamespace(lock=threading.Lock(), count=0, probes=0)
         report = {}
-        with tempfile.TemporaryDirectory(dir=ROOT / "tmp") as temp, patch.object(webui, 'observe'):
+        with tempfile.TemporaryDirectory() as temp, patch.object(webui, 'observe'):
             webui.exercise_ssh_grants(ui, 'http://loopback', 'token', None, None, None,
                                      temp, fixture, Path(temp), report)
         self.assertEqual(panels, ['#authorization-panel'])
@@ -614,12 +614,11 @@ class BrowserSkillsFixtureTests(unittest.TestCase):
             path.write_text("[runtime]\nmax_turn_seconds = 60\n", encoding="utf-8")
             roots = webui.install_skills_fixture(directory)
             webui.append_skills_config(path, roots)
-            text = path.read_text(encoding="utf-8")
-            self.assertEqual(tomllib.loads(text)["runtime"]["max_turn_seconds"], 60)
-            self.assertIn("[runtime.skills]", text)
-            self.assertIn('disabled = ["extra.team:hidden"]', text)
-            self.assertIn("[runtime.skills.extra_dirs]", text)
-            self.assertIn('team = "' + str(roots["extra"]) + '"', text)
+            runtime = tomllib.loads(path.read_text(encoding="utf-8"))["runtime"]
+            self.assertEqual(runtime["max_turn_seconds"], 60)
+            self.assertEqual(runtime["skills"], {
+                "disabled": ["extra.team:hidden"], "extra_dirs": {"team": str(roots["extra"])}
+            })
 
     def test_skills_journey_dispatch_requires_explicit_opt_in(self) -> None:
         for value in (None, '0', '1'):

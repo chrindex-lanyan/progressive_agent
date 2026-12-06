@@ -21,6 +21,7 @@ import io
 import json
 import logging
 import math
+import os
 from pathlib import PurePosixPath
 import sys
 import zipfile
@@ -1034,7 +1035,13 @@ def unique_object(pairs):
 def main():
     logging.disable(logging.CRITICAL)
     resource_limits()
-    protocol_stdout = sys.stdout.buffer
+    # Document libraries can write directly to file descriptor 1.
+    with os.fdopen(os.dup(sys.stdout.fileno()), 'wb') as protocol_stdout:
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        serve(protocol_stdout)
+
+
+def serve(protocol_stdout):
     hello = None
     for ordinal in range(2):
         raw = sys.stdin.buffer.readline(MAX_FRAME + 1)
@@ -1051,30 +1058,27 @@ def main():
             request_id = integer(request['id'], 1, 2)
             if request['jsonrpc'] != '2.0' or request_id != ordinal + 1:
                 refuse('invalid_request')
-            # Libraries may print warnings or diagnostics. Keep their stdout off
-            # the protocol channel, and never reproduce exception/document text.
-            with contextlib.redirect_stdout(sys.stderr):
-                if ordinal == 0:
-                    if request['method'] != 'initialize':
-                        refuse('initialize_required')
-                    closed(request['params'], ('protocol_version',))
-                    if type(request['params']['protocol_version']) is not int or request['params']['protocol_version'] != 1:
-                        refuse('unsupported_protocol')
-                    hello = capabilities()
-                    result = hello
+            if ordinal == 0:
+                if request['method'] != 'initialize':
+                    refuse('initialize_required')
+                closed(request['params'], ('protocol_version',))
+                if type(request['params']['protocol_version']) is not int or request['params']['protocol_version'] != 1:
+                    refuse('unsupported_protocol')
+                hello = capabilities()
+                result = hello
+            else:
+                if hello is None:
+                    refuse('unsupported_operation')
+                if request['method'] == 'document.inspect':
+                    result = inspect(request['params'], hello)
+                elif request['method'] == 'document.validate':
+                    response_limit = 4096
+                    result = validate_document(request['params'], hello)
+                elif request['method'] == 'document.write':
+                    response_limit = MAX_WRITE_FRAME
+                    result = write(request['params'], hello)
                 else:
-                    if hello is None:
-                        refuse('unsupported_operation')
-                    if request['method'] == 'document.inspect':
-                        result = inspect(request['params'], hello)
-                    elif request['method'] == 'document.validate':
-                        response_limit = 4096
-                        result = validate_document(request['params'], hello)
-                    elif request['method'] == 'document.write':
-                        response_limit = MAX_WRITE_FRAME
-                        result = write(request['params'], hello)
-                    else:
-                        refuse('unsupported_operation')
+                    refuse('unsupported_operation')
             response = {'jsonrpc': '2.0', 'id': request_id, 'result': result}
         except Refused as error:
             response = {'jsonrpc': '2.0', 'id': request_id, 'error': {'code': -32000, 'message': 'Document operation refused', 'data': {'code': error.code}}}

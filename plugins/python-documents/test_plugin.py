@@ -220,6 +220,22 @@ class DocumentTests(unittest.TestCase):
             capture_output=True, timeout=10, env={})
         self.assertEqual(json.loads(result.stdout)['error']['data']['code'], 'invalid_request')
 
+    def test_native_library_diagnostics_stay_off_protocol_stdout(self):
+        driver = """import os, runpy, sys
+module = runpy.run_path(sys.argv[1])
+original = module['capabilities']
+def noisy_capabilities():
+    os.write(1, b'native diagnostic')
+    return original()
+module['main'].__globals__['capabilities'] = noisy_capabilities
+module['main']()
+"""
+        proc = subprocess.run([sys.executable, '-I', '-B', '-c', driver, str(SCRIPT)],
+            input=plugin.encode(request('initialize', {'protocol_version': 1})) + b'\n',
+            capture_output=True, timeout=10, check=True)
+        self.assertIn(b'native diagnostic', proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)['result']['protocol_version'], 1)
+
     def test_hash_mismatch_and_paths_urls_are_not_accepted(self):
         body = params('pdf', self.samples['pdf']); body['sha256'] = '0' * 64
         _, replies = call(body)

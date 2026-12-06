@@ -6,7 +6,7 @@ use crate::{
         EditableSettings, HarnessReadOnly, HarnessSettings, HarnessSettingsFile, HarnessSource,
         HarnessStartup, SETTINGS_FILE, SETTINGS_VERSION, overridden_sections, same_tools, schema,
     },
-    image_uploads, pdf_preview,
+    image_uploads,
     provider_settings::{CatalogSource, ProviderSettings},
     providers::catalog::ProviderCatalog,
     providers::chat::{ChatClient, ProviderConfig},
@@ -39,7 +39,6 @@ pub struct Core {
     // Client-private events must never enter the session-wide fan-out channel.
     client_events: broadcast::Sender<wire::CoreEvent>,
     history_access: Arc<crate::history_access::HistoryAccess>,
-    office_preview: OnceLock<Option<pdf_preview::OfficeConverter>>,
     // Compatibility startup baseline for directly hosted ingress (not overlays).
     team_enabled_by_default: bool,
     team_runs: Arc<ActiveRunRegistry>,
@@ -492,7 +491,6 @@ impl Core {
             events,
             client_events,
             history_access,
-            office_preview: OnceLock::new(),
             team_enabled_by_default,
             team_runs,
             team_recovery_ok: AtomicBool::new(false),
@@ -512,22 +510,6 @@ impl Core {
             harness_write: tokio::sync::Mutex::new(()),
         })
     }
-    /// Freezes optional administrator-provided Office conversion at startup.
-    pub fn configure_office_preview(
-        &self,
-        workspace: &std::path::Path,
-        data_dir: &std::path::Path,
-    ) -> Result<(), RpcError> {
-        if self.initialized.load(Ordering::Acquire) {
-            return Err(RpcError::new(wire::CONFLICT, "Core is already initialized"));
-        }
-        self.office_preview
-            .set(pdf_preview::OfficeConverter::from_environment(
-                workspace, data_dir,
-            ))
-            .map_err(|_| RpcError::new(wire::CONFLICT, "Office preview is already configured"))
-    }
-
     /// Installs the startup-only, sanitized ingress description. It carries no
     /// argument or environment values and is never hot-reloadable.
     pub fn configure_ingress(&self, info: IngressInfo) -> Result<(), RpcError> {
@@ -1437,13 +1419,6 @@ impl Core {
         }
         if !self
             .history_access
-            .drain_pdf_previews(timeout.saturating_sub(start.elapsed()))
-            .await
-        {
-            log::warn!("PDF preview cleanup exceeded shutdown budget");
-        }
-        if !self
-            .history_access
             .drain_image_uploads(timeout.saturating_sub(start.elapsed()))
             .await
         {
@@ -2018,12 +1993,6 @@ impl Core {
             .await)
     }
 
-    #[cfg(test)]
-    async fn envelope(&self, input: Value, subject: &str) -> Value {
-        self.envelope_with_access(input, subject, false, self.team_enabled_by_default)
-            .await
-    }
-
     async fn envelope_with_access(
         &self,
         input: Value,
@@ -2036,15 +2005,6 @@ impl Core {
                 return wire::failure(
                     Value::Null,
                     RpcError::new(-32600, "batch must contain 1..64 requests"),
-                );
-            }
-            if items
-                .iter()
-                .any(|item| item["method"].as_str().is_some_and(pdf_preview::is_method))
-            {
-                return wire::failure(
-                    Value::Null,
-                    RpcError::invalid_params("PDF preview RPCs require a single request"),
                 );
             }
             let mut output = Vec::new();
@@ -2079,9 +2039,6 @@ impl Core {
         }
         let id = input.get("id").cloned();
         let method = input["method"].as_str().expect("validated method");
-        if id.as_ref().is_none_or(Value::is_null) && pdf_preview::is_method(method) {
-            return None;
-        }
         let result = self
             .business_request(
                 method,
@@ -2421,19 +2378,6 @@ impl Core {
         Ok(())
     }
 
-    fn check_preview_client(&self, clients: &ClientRegistry, client: Uuid) -> Result<(), RpcError> {
-        if self.stopping.load(Ordering::Acquire) {
-            return Err(pdf_preview::cancelled());
-        }
-        if clients.owner_of(client).is_none() {
-            return Err(RpcError::new(
-                wire::CLIENT_CLOSED,
-                "client reference is closed",
-            ));
-        }
-        Ok(())
-    }
-
     #[cfg(test)]
     async fn business_with_subject(
         &self,
@@ -2589,6 +2533,7 @@ impl Core {
                         "team.mode.set",
                         "tool.verification.acknowledge",
                         "session.disk_usage",
+                        document_uploads::SOURCE,
                     ]);
                 }
                 if operator && Self::observation_client(&self.clients, subject).is_ok() {
@@ -2675,18 +2620,6 @@ impl Core {
                 }
                 if self.runtime.get().is_some() {
                     capabilities.push("session.transcript.artifacts");
-                }
-                if pdf_preview::available_async().await {
-                    let office_ready = self.office_preview.get().is_some_and(Option::is_some);
-                    capabilities.extend([pdf_preview::INPUT_PREVIEW, pdf_preview::CANCEL]);
-                    result["input_document_preview"] =
-                        pdf_preview::input_preview_capabilities(office_ready);
-                    if self.runtime.get().is_some() {
-                        capabilities.push(pdf_preview::PREVIEW);
-                        if office_ready {
-                            capabilities.push(pdf_preview::OFFICE_PREVIEW);
-                        }
-                    }
                 }
                 if cfg!(target_os = "linux") && self.runtime.get().is_some() {
                     capabilities.push("session.input.images");
@@ -3203,6 +3136,17 @@ impl Core {
                     _ => owner.cancel(request),
                 }
             }
+            document_uploads::SOURCE => {
+                if !operator {
+                    return Err(RpcError::new(
+                        wire::NOT_FOUND,
+                        "document source unavailable",
+                    ));
+                }
+                let source = object(params)?;
+                self.with_store(move |store| store.session_document_source(source))
+                    .await
+            }
             document_uploads::PAGE => {
                 let args = object::<crate::storage::input_documents::DocumentsPage>(params)?;
                 self.with_store(move |store| store.input_documents_page(args))
@@ -3436,70 +3380,6 @@ impl Core {
                 self.exports()?
                     .status(args.session_id, args.operation_id)
                     .await
-            }
-            pdf_preview::PREVIEW | pdf_preview::OFFICE_PREVIEW | pdf_preview::INPUT_PREVIEW => {
-                let request = match method {
-                    pdf_preview::INPUT_PREVIEW => {
-                        object::<pdf_preview::InputDocumentPreviewArgs>(params)?.request()?
-                    }
-                    pdf_preview::OFFICE_PREVIEW => object::<pdf_preview::PreviewArgs>(params)?
-                        .request(pdf_preview::PreviewKind::Office)?,
-                    _ => object::<pdf_preview::PreviewArgs>(params)?
-                        .request(pdf_preview::PreviewKind::Pdf)?,
-                };
-                let client = Uuid::parse_str(subject).map_err(|_| {
-                    RpcError::new(
-                        wire::CLIENT_CLOSED,
-                        "document preview requires a registered client",
-                    )
-                })?;
-                if !pdf_preview::available_async().await
-                    || (method != pdf_preview::INPUT_PREVIEW && self.runtime.get().is_none())
-                {
-                    return Err(pdf_preview::unavailable());
-                }
-                let office = self.office_preview.get().and_then(Option::as_ref);
-                let converter = match method {
-                    pdf_preview::OFFICE_PREVIEW => {
-                        Some(office.ok_or_else(pdf_preview::office_unavailable)?.clone())
-                    }
-                    pdf_preview::INPUT_PREVIEW => office.cloned(),
-                    _ => None,
-                };
-                let lease = {
-                    // Client close and ingress reclamation lock clients before lifecycle.
-                    let clients = self.clients.lock().map_err(|_| internal())?;
-                    self.check_preview_client(&clients, client)?;
-                    self.history_access
-                        .begin_preview(client, &request, converter.is_some())?
-                };
-                let (lease, _workspace, result) =
-                    pdf_preview::render(self.storage.clone(), request, lease, converter).await?;
-                {
-                    let clients = self.clients.lock().map_err(|_| internal())?;
-                    self.check_preview_client(&clients, client)?;
-                    lease.finish()?;
-                }
-                Ok(result)
-            }
-            pdf_preview::CANCEL => {
-                let args: pdf_preview::CancelArgs = object(params)?;
-                if args.preview_id.is_nil() {
-                    return Err(RpcError::invalid_params("non-nil PDF preview id required"));
-                }
-                let client = Uuid::parse_str(subject).map_err(|_| {
-                    RpcError::new(
-                        wire::CLIENT_CLOSED,
-                        "PDF preview requires a registered client",
-                    )
-                })?;
-                let cancellation = {
-                    let clients = self.clients.lock().map_err(|_| internal())?;
-                    self.check_preview_client(&clients, client)?;
-                    self.history_access
-                        .cancel_pdf_preview(client, args.preview_id)?
-                };
-                Ok(json!({"cancelled": cancellation.wait().await?}))
             }
             "session.asset" => {
                 use base64::Engine;
@@ -5493,530 +5373,6 @@ mod root_access_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/core/workspaces.rs"]
 mod workspace_tests;
-
-#[cfg(test)]
-mod pdf_preview_rpc_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn pdf_preview_batch_and_notification_never_admit_or_cancel() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let storage = Storage::open(&root.path().join("data"), &workspace).unwrap();
-        let core = Core::new(storage, 4);
-        let instance = Uuid::new_v4();
-        core.initialized();
-        let opened = core
-            .handle(instance, "client.open", json!({"key":"test"}))
-            .await
-            .unwrap();
-        let client: Uuid = serde_json::from_value(opened["client_ref"].clone()).unwrap();
-        let args = pdf_preview::PreviewArgs {
-            preview_id: Uuid::new_v4(),
-            session_id: Uuid::new_v4(),
-            event_id: Uuid::new_v4(),
-            artifact_index: 0,
-            expected_sha256: "a".repeat(64),
-            page: 1,
-        };
-        let cancellation = json!({"preview_id":args.preview_id});
-        let batch = core
-            .envelope(
-                json!([
-                    wire::request(1, pdf_preview::CANCEL, cancellation.clone()),
-                    wire::request(2, pdf_preview::OFFICE_PREVIEW, json!({}))
-                ]),
-                &client.to_string(),
-            )
-            .await;
-        assert_eq!(batch["error"]["code"], -32602);
-        let notification = core
-            .envelope(
-                wire::notification(pdf_preview::CANCEL, cancellation),
-                &client.to_string(),
-            )
-            .await;
-        assert!(notification.is_null());
-        let notification = core
-            .envelope(
-                wire::notification(pdf_preview::OFFICE_PREVIEW, json!({})),
-                &client.to_string(),
-            )
-            .await;
-        assert!(notification.is_null());
-        let lease = core
-            .history_access
-            .begin_preview(
-                client,
-                &args.request(pdf_preview::PreviewKind::Pdf).unwrap(),
-                false,
-            )
-            .unwrap();
-        assert!(lease.check_result().is_ok());
-        core.handle(instance, "client.close", json!({"client_ref":client}))
-            .await
-            .unwrap();
-        assert!(lease.check_result().is_err());
-    }
-
-    #[tokio::test]
-    async fn input_document_preview_shutdown_drains_the_same_registry_without_runtime() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let store = Storage::open(&root.path().join("data"), &workspace).unwrap();
-        let core = Core::new(store, 4);
-        core.initialized();
-        let instance = Uuid::new_v4();
-        let opened = core
-            .handle(
-                instance,
-                "client.open",
-                json!({"key":"shutdown-preview-test"}),
-            )
-            .await
-            .unwrap();
-        let client: Uuid = serde_json::from_value(opened["client_ref"].clone()).unwrap();
-        let wire_args = json!({"preview_id":Uuid::new_v4(),"session_id":Uuid::new_v4(),
-            "document_id":Uuid::new_v4(),"expected_sha256":"a".repeat(64),"page":1});
-        let batch = core
-            .envelope(
-                json!([wire::request(
-                    1,
-                    pdf_preview::INPUT_PREVIEW,
-                    wire_args.clone()
-                )]),
-                &client.to_string(),
-            )
-            .await;
-        assert_eq!(batch["error"]["code"], -32602);
-        let notification = core
-            .envelope(
-                wire::notification(pdf_preview::INPUT_PREVIEW, wire_args.clone()),
-                &client.to_string(),
-            )
-            .await;
-        assert!(notification.is_null());
-        let args: pdf_preview::InputDocumentPreviewArgs =
-            serde_json::from_value(wire_args).unwrap();
-        let request = args.request().unwrap();
-        let lease = core
-            .history_access
-            .begin_preview(client, &request, true)
-            .unwrap();
-        let drain = core.drain_runtime(std::time::Duration::from_secs(1));
-        tokio::pin!(drain);
-        assert!(futures_util::poll!(&mut drain).is_pending());
-        assert!(lease.check_result().is_err());
-        assert!(!core.history_access.pdf_previews_empty());
-        drop(lease);
-        drain.await;
-        assert!(core.history_access.pdf_previews_empty());
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn assert_input_preview_renders_accepted_document(
-        format: crate::document_uploads::DocumentFormat,
-    ) {
-        use crate::document_uploads::{DocumentFormat, LoadedDocument};
-        use base64::Engine as _;
-
-        let fixture = std::path::PathBuf::from(
-            std::env::var_os("PA_DOCUMENT_TEST_FIXTURES").expect("document fixtures"),
-        );
-        let original = std::fs::read(fixture.join(format!("sample.{}", format.as_str()))).unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let data = root.path().join("data");
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let mut store = Storage::open(&data, &workspace).unwrap();
-        let session = store
-            .create_session(Uuid::new_v4(), "accepted original")
-            .unwrap();
-        let other = store
-            .create_session(Uuid::new_v4(), "foreign session")
-            .unwrap();
-        let source = [LoadedDocument {
-            upload_id: Uuid::new_v4(),
-            format,
-            sha256: crate::compaction::digest(&original),
-            bytes: Arc::new(original.clone()),
-        }];
-        let prepared = store
-            .prepare_loaded_attachment_input(session.id, Uuid::new_v4(), "queued", &[], &source)
-            .unwrap();
-        let input = store
-            .persist_loaded_attachment_input(prepared, &[], &source)
-            .unwrap();
-        let document = &input.documents[0];
-        assert!(input.consumed_by.is_none());
-        assert!(
-            store
-                .bind_consumed_input_document(session.id, document.document_id, &|| Ok(()))
-                .is_err()
-        );
-        let journal = data
-            .join("sessions")
-            .join(session.id.to_string())
-            .join("events.jsonl");
-        let before = std::fs::read(&journal).unwrap();
-        let asset_dir = data.join("assets").join(session.workspace_id.to_string());
-        let files = || {
-            std::fs::read_dir(&asset_dir)
-                .unwrap()
-                .map(|entry| {
-                    let entry = entry.unwrap();
-                    (entry.file_name(), std::fs::read(entry.path()).unwrap())
-                })
-                .collect::<BTreeMap<_, _>>()
-        };
-        let assets_before = files();
-        assert_eq!(assets_before.len(), 1);
-        assert_eq!(
-            std::fs::read(asset_dir.join(&document.asset.sha256)).unwrap(),
-            original
-        );
-        let core = Core::new(store, 4);
-        if format != DocumentFormat::Pdf {
-            core.configure_office_preview(&workspace, &data).unwrap();
-        }
-        core.initialized();
-        let instance = Uuid::new_v4();
-        let client = core
-            .handle(
-                instance,
-                "client.open",
-                json!({"key":"accepted-input-preview"}),
-            )
-            .await
-            .unwrap();
-        let request = |id, method, params| json!({"client_ref":client["client_ref"],"request":wire::request(id,method,params)});
-        let info = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(1, "system.info", json!({})),
-            )
-            .await
-            .unwrap();
-        let info = &info["response"]["result"];
-        let caps = info["capabilities"].as_array().unwrap();
-        assert!(
-            caps.contains(&json!(pdf_preview::INPUT_PREVIEW))
-                && caps.contains(&json!(pdf_preview::CANCEL))
-        );
-        assert!(!caps.contains(&json!(pdf_preview::PREVIEW)));
-        assert_eq!(
-            info["input_document_preview"],
-            pdf_preview::input_preview_capabilities(format != DocumentFormat::Pdf)
-        );
-
-        let args = json!({"preview_id":Uuid::new_v4(),"session_id":session.id,"document_id":document.document_id,
-            "expected_sha256":document.asset.sha256,"page":1});
-        for (id, key, value) in [
-            (2, "session_id", json!(other.id)),
-            (3, "document_id", json!(document.upload_id)),
-            (4, "expected_sha256", json!("0".repeat(64))),
-        ] {
-            let mut wrong = args.clone();
-            wrong[key] = value;
-            let response = core
-                .handle(
-                    instance,
-                    "rpc.dispatch",
-                    request(id, pdf_preview::INPUT_PREVIEW, wrong),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                response["response"]["error"]["data"]["code"], "pdf_preview_source_unavailable",
-                "{response}"
-            );
-        }
-        let response = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(5, pdf_preview::INPUT_PREVIEW, args.clone()),
-            )
-            .await
-            .unwrap();
-        assert!(response["response"].get("error").is_none(), "{response}");
-        let result = &response["response"]["result"];
-        assert_eq!(result.as_object().unwrap().len(), 12);
-        for key in ["preview_id", "session_id", "document_id", "page"] {
-            assert_eq!(result[key], args[key]);
-        }
-        assert_eq!(result["source_sha256"], document.asset.sha256);
-        assert_eq!(result["mime"], "image/png");
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(result["data_base64"].as_str().unwrap())
-            .unwrap();
-        let image = crate::images::inspect(&png).unwrap();
-        assert_eq!(result["sha256"], crate::compaction::digest(&png));
-        assert_eq!(result["bytes"], png.len());
-        assert_eq!(result["width"], image.width);
-        assert_eq!(result["height"], image.height);
-        assert_eq!(std::fs::read(&journal).unwrap(), before);
-        assert_eq!(files(), assets_before);
-        {
-            let mut store = core.storage.lock().unwrap();
-            assert_eq!(
-                json!(store.list_inputs(session.id).unwrap()),
-                json!([input])
-            );
-            store
-                .apply_session_action(
-                    session.id,
-                    Uuid::new_v4(),
-                    crate::journal::SessionAction::Archive,
-                )
-                .unwrap();
-        }
-        let denied = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(6, pdf_preview::INPUT_PREVIEW, args),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            denied["response"]["error"]["data"]["code"], "pdf_preview_source_unavailable",
-            "{denied}"
-        );
-        assert_eq!(files(), assets_before);
-        core.drain_runtime(std::time::Duration::from_secs(1)).await;
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore = "requires pinned PDF renderer and PA_DOCUMENT_TEST_FIXTURES"]
-    async fn input_pdf_preview_renders_accepted_pending_original_without_model_runtime() {
-        assert_input_preview_renders_accepted_document(
-            crate::document_uploads::DocumentFormat::Pdf,
-        )
-        .await;
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[tokio::test]
-    #[ignore = "requires pinned Office/PDF renderers, PA_OFFICE_PREVIEW_HOME and PA_DOCUMENT_TEST_FIXTURES"]
-    async fn input_office_preview_renders_accepted_pending_original_without_model_runtime() {
-        assert_input_preview_renders_accepted_document(
-            crate::document_uploads::DocumentFormat::Docx,
-        )
-        .await;
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore = "requires the pinned sandboxed PDF renderer and PA_DOCUMENT_TEST_FIXTURES"]
-    async fn pdf_preview_real_rpc_returns_png_without_persisting_it() {
-        use crate::journal::{AppendOutcome, EventDraft};
-        use base64::Engine as _;
-
-        let fixture = std::path::PathBuf::from(
-            std::env::var_os("PA_DOCUMENT_TEST_FIXTURES").expect("document fixture directory"),
-        );
-        let original = std::fs::read(fixture.join("sample.pdf")).unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        let data = root.path().join("data");
-        std::fs::create_dir(&workspace).unwrap();
-        let mut store = Storage::open(&data, &workspace).unwrap();
-        let session = store.create_session(Uuid::new_v4(), "PDF preview").unwrap();
-        let source = store.put_asset(&original).unwrap();
-        let core = Core::new(store, 4);
-        core.configure_runtime(
-            Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap()),
-            None,
-            None,
-            RuntimeSettings::default(),
-        )
-        .await
-        .unwrap();
-        let (event, call, run, step) = (
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-        );
-        let plan_hash = "a".repeat(64);
-        let payloads = [
-            (
-                Uuid::new_v4(),
-                "tool.intent",
-                json!({"run_id":run,"step_id":step,"call_id":call,"plan_hash":plan_hash,
-                    "plan":{"call_id":call,"name":"document.inspect","plan_hash":plan_hash}}),
-            ),
-            (
-                Uuid::new_v4(),
-                "tool.started",
-                json!({"run_id":run,"step_id":step,"call_id":call,"plan_hash":plan_hash}),
-            ),
-            (
-                event,
-                "tool.result",
-                json!({"call_id":call,"primary_result_event_id":event,
-                "provider_tool_id":"fixture-inspect","status":"completed","effect":"none",
-                "tool_layer_failure":false,"format_error":false,"message":{
-                    "role":"tool","tool_call_id":"fixture-inspect","content":json!({
-                        "status":"completed","effect":"none","result":{
-                            "format":"pdf","source":{"path":"sample.pdf","sha256":source.sha256,
-                                "bytes":source.bytes,"media_type":"application/pdf"}
-                        },
-                        "artifacts":[{"asset":source,"media_type":"application/pdf"}]
-                    }).to_string()
-                }}),
-            ),
-        ];
-        {
-            let mut store = core.storage.lock().unwrap();
-            for (id, kind, payload) in payloads {
-                let append = store.append(EventDraft {
-                    event_id: id,
-                    session_id: session.id,
-                    kind: kind.into(),
-                    created_at: session.created_at.clone(),
-                    payload,
-                });
-                assert!(matches!(append, AppendOutcome::Committed(_)), "{append:?}");
-            }
-        }
-        let journal = data
-            .join("sessions")
-            .join(session.id.to_string())
-            .join("events.jsonl");
-        let before = std::fs::read(&journal).unwrap();
-        let asset_dir = data.join("assets").join(session.workspace_id.to_string());
-        let files = || {
-            std::fs::read_dir(&asset_dir)
-                .unwrap()
-                .map(|entry| {
-                    let entry = entry.unwrap();
-                    (entry.file_name(), std::fs::read(entry.path()).unwrap())
-                })
-                .collect::<BTreeMap<_, _>>()
-        };
-        let assets_before = files();
-        assert_eq!(assets_before.len(), 1);
-        core.initialized();
-        let instance = Uuid::new_v4();
-        let client = core
-            .handle(instance, "client.open", json!({"key":"preview-fixture"}))
-            .await
-            .unwrap()["client_ref"]
-            .clone();
-        let request = |id, method, params| {
-            json!({
-                "client_ref":client,"request":wire::request(id,method,params)
-            })
-        };
-        let info = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(1, "system.info", json!({})),
-            )
-            .await
-            .unwrap();
-        let caps = info["response"]["result"]["capabilities"]
-            .as_array()
-            .unwrap();
-        assert!(caps.contains(&json!(pdf_preview::PREVIEW)));
-        assert!(caps.contains(&json!(pdf_preview::CANCEL)));
-        let preview_id = Uuid::new_v4();
-        let mut args = json!({"preview_id":preview_id,"session_id":session.id,"event_id":event,
-            "artifact_index":0,"expected_sha256":source.sha256,"page":2});
-        let response = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(2, pdf_preview::PREVIEW, args.clone()),
-            )
-            .await
-            .unwrap();
-        assert!(response["response"].get("error").is_none(), "{response}");
-        let result = &response["response"]["result"];
-        for key in [
-            "preview_id",
-            "session_id",
-            "event_id",
-            "artifact_index",
-            "page",
-        ] {
-            assert_eq!(result[key], args[key]);
-        }
-        assert_eq!(result["source_sha256"], source.sha256);
-        assert_eq!(result["pages"], 2);
-        assert_eq!(result["mime"], "image/png");
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(result["data_base64"].as_str().unwrap())
-            .unwrap();
-        let image = crate::images::inspect(&png).unwrap();
-        let digest = crate::compaction::digest(&png);
-        assert_eq!(result["sha256"], digest);
-        assert_eq!(result["bytes"], png.len());
-        assert!(png.len() <= 512 * 1024);
-        assert_eq!(result["width"], image.width);
-        assert_eq!(result["height"], image.height);
-        assert_eq!(image.media_type, "image/png");
-        assert!(!asset_dir.join(&digest).exists());
-
-        let cancelled_id = Uuid::new_v4();
-        let cancelled = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(3, pdf_preview::CANCEL, json!({"preview_id":cancelled_id})),
-            )
-            .await
-            .unwrap();
-        assert_eq!(cancelled["response"]["result"]["cancelled"], true);
-        args["preview_id"] = json!(cancelled_id);
-        let refused = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(4, pdf_preview::PREVIEW, args.clone()),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            refused["response"]["error"]["data"]["code"],
-            "pdf_preview_cancelled"
-        );
-        core.handle(instance, "client.close", json!({"client_ref":client}))
-            .await
-            .unwrap();
-        let closed = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(5, pdf_preview::PREVIEW, args),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(closed.code, wire::CLIENT_CLOSED);
-        assert!(core.history_access.pdf_previews_empty());
-        assert_eq!(std::fs::read(&journal).unwrap(), before);
-        assert_eq!(files(), assets_before);
-
-        let export = crate::bundle::build_export(
-            &core.storage.lock().unwrap(),
-            session.id,
-            Default::default(),
-            &CancellationToken::new(),
-        )
-        .unwrap();
-        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(export.bytes)).unwrap();
-        assert!(zip.by_name(&format!("assets/{}", source.sha256)).is_ok());
-        assert!(zip.by_name(&format!("assets/{digest}")).is_err());
-        core.drain_runtime(std::time::Duration::from_secs(1)).await;
-    }
-}
 
 #[cfg(all(test, target_os = "linux"))]
 mod image_upload_rpc_tests {

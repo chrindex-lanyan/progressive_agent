@@ -51,7 +51,6 @@ const CONNECTION_OUTPUT_LIMIT: usize = 16;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const JOB_CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
-const PAGE_PREVIEW_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 const DISCOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(155);
 const BRIDGE_OFFLINE: i64 = -32099;
 const BRIDGE_TIMEOUT: i64 = -32098;
@@ -1077,16 +1076,6 @@ impl Host {
             if let Some(items) = request.as_array()
                 && items.iter().any(host_intercepted_scoped)
             {
-                if items.iter().any(|item| {
-                    item.get("method")
-                        .and_then(Value::as_str)
-                        .is_some_and(crate::pdf_preview::is_method)
-                }) {
-                    return wire::failure(
-                        Value::Null,
-                        RpcError::invalid_params("PDF preview RPCs require a single request"),
-                    );
-                }
                 let mut responses = Vec::new();
                 for item in items.iter().cloned() {
                     let item_id = request_id(&item);

@@ -124,11 +124,6 @@ impl Bridge {
 pub(super) fn dispatch_timeout(request: &Value) -> Duration {
     let timeout = |item: &Value| match item.get("method").and_then(Value::as_str) {
         Some("provider.models.discover") => DISCOVERY_REQUEST_TIMEOUT,
-        Some(
-            "session.artifact.office_preview"
-            | "session.artifact.preview.cancel"
-            | "session.input.documents.preview",
-        ) => PAGE_PREVIEW_REQUEST_TIMEOUT,
         Some("job.wait" | "job.cancel" | "session.stop") => JOB_CONTROL_REQUEST_TIMEOUT,
         _ => REQUEST_TIMEOUT,
     };

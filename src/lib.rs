@@ -25,7 +25,6 @@ pub mod jobs;
 pub mod journal;
 pub mod kb;
 mod kb_export;
-mod pdf_preview;
 pub mod permission;
 pub mod plan;
 pub mod progress;

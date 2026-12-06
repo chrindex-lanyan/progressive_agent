@@ -5,7 +5,6 @@
 //! before model admission; they never restore a Grant.
 pub(crate) mod managed_text;
 use crate::image_uploads;
-use crate::pdf_preview::{self, Lease, PreviewRequest, Ticket};
 use crate::remote_ssh::{CapturedRemoteSsh, RemoteSshGrant, RemoteSshSource};
 use crate::wire::{self, RpcError};
 use crate::workspace_roots::{
@@ -378,7 +377,6 @@ struct State {
     workspace_text_sources: BTreeSet<WorkspaceTextSource>,
     loaded: BTreeMap<Uuid, Uuid>,
     fences: BTreeMap<Uuid, usize>,
-    pdf_previews: pdf_preview::Registry,
     image_uploads: image_uploads::Registry,
     generation: u64,
 }
@@ -422,7 +420,6 @@ fn denied(code: &'static str) -> RpcError {
 #[derive(Default)]
 pub(crate) struct HistoryAccess {
     state: Mutex<State>,
-    pdf_preview_changed: tokio::sync::Notify,
     image_upload_changed: tokio::sync::Notify,
     image_upload_sweeper: std::sync::atomic::AtomicBool,
     notifications: Option<tokio::sync::broadcast::Sender<wire::CoreEvent>>,
@@ -748,7 +745,6 @@ impl HistoryAccess {
     pub(crate) fn new(notifications: tokio::sync::broadcast::Sender<wire::CoreEvent>) -> Self {
         Self {
             state: Mutex::new(State::default()),
-            pdf_preview_changed: tokio::sync::Notify::new(),
             image_upload_changed: tokio::sync::Notify::new(),
             image_upload_sweeper: std::sync::atomic::AtomicBool::new(false),
             notifications: Some(notifications),
@@ -1859,7 +1855,6 @@ impl HistoryAccess {
     pub(crate) fn clear_client(&self, creator: Uuid) {
         if let Ok(mut state) = self.state.lock() {
             state.managed.retain(|_, grant| grant.creator != creator);
-            state.pdf_previews.clear_client(creator);
             state.image_uploads.clear_client(creator);
             state
                 .grants
@@ -1881,7 +1876,6 @@ impl HistoryAccess {
     pub(crate) fn clear(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.managed.clear();
-            state.pdf_previews.clear();
             state.image_uploads.clear();
             state.grants.clear();
             state.changes.clear();
@@ -1991,104 +1985,6 @@ impl HistoryAccess {
         });
     }
 
-    pub(crate) fn begin_preview(
-        self: &Arc<Self>,
-        client: Uuid,
-        request: &PreviewRequest,
-        office_ready: bool,
-    ) -> Result<Lease, RpcError> {
-        let mut state = self.state.lock().map_err(|_| pdf_preview::unavailable())?;
-        if state.fences.contains_key(&request.session_id) {
-            return Err(pdf_preview::source_unavailable());
-        }
-        let ticket = state.pdf_previews.start(
-            client,
-            request.preview_id,
-            request.session_id,
-            request.wait_budget(office_ready),
-        )?;
-        Ok(Lease::new(self.clone(), ticket))
-    }
-
-    pub(crate) fn cancel_pdf_preview(
-        &self,
-        client: Uuid,
-        id: Uuid,
-    ) -> Result<pdf_preview::Cancellation, RpcError> {
-        self.state
-            .lock()
-            .map_err(|_| pdf_preview::unavailable())?
-            .pdf_previews
-            .cancel(client, id)
-    }
-
-    pub(crate) fn finish_pdf_preview(
-        &self,
-        ticket: &Arc<Ticket>,
-        response_deadline: std::time::Instant,
-    ) -> Result<(), RpcError> {
-        let mut state = self.state.lock().map_err(|_| pdf_preview::unavailable())?;
-        state.pdf_previews.check(ticket, response_deadline)?;
-        state.pdf_previews.release(ticket);
-        self.pdf_preview_changed.notify_waiters();
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn check_pdf_preview(
-        &self,
-        ticket: &Arc<Ticket>,
-        response_deadline: std::time::Instant,
-    ) -> Result<(), RpcError> {
-        self.state
-            .lock()
-            .map_err(|_| pdf_preview::unavailable())?
-            .pdf_previews
-            .check(ticket, response_deadline)
-    }
-
-    pub(crate) fn release_pdf_preview(&self, ticket: &Arc<Ticket>) {
-        if let Ok(mut state) = self.state.lock() {
-            state.pdf_previews.release(ticket);
-            self.pdf_preview_changed.notify_waiters();
-        }
-    }
-
-    pub(crate) fn pdf_previews_empty(&self) -> bool {
-        self.state
-            .lock()
-            .is_ok_and(|state| state.pdf_previews.is_empty())
-    }
-
-    pub(crate) async fn drain_pdf_previews(&self, budget: std::time::Duration) -> bool {
-        self.drain_pdf_previews_with(budget, || async {}).await
-    }
-
-    async fn drain_pdf_previews_with<F, Fut>(
-        &self,
-        budget: std::time::Duration,
-        mut before_await: F,
-    ) -> bool
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = ()>,
-    {
-        tokio::time::timeout(budget, async {
-            loop {
-                let changed = self.pdf_preview_changed.notified();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                if self.pdf_previews_empty() {
-                    break;
-                }
-                before_await().await;
-                changed.await;
-            }
-        })
-        .await
-        .is_ok()
-    }
-
     pub(crate) fn fence(self: &Arc<Self>, session: Uuid) -> Result<LifecycleFence, RpcError> {
         let mut state = self
             .state
@@ -2099,7 +1995,6 @@ impl HistoryAccess {
             .checked_add(1)
             .ok_or_else(|| denied("grant_generation_exhausted"))?;
         *state.fences.entry(session).or_default() += 1;
-        state.pdf_previews.cancel_session(session);
         state.image_uploads.clear_session(session);
         Ok(LifecycleFence {
             access: self.clone(),
@@ -2229,37 +2124,6 @@ mod drain_wakeup_tests {
         assert!(
             drained,
             "drain_image_uploads must observe notifications fired after unlocking state"
-        );
-    }
-
-    #[tokio::test]
-    async fn drain_pdf_previews_does_not_lose_wakeup_between_state_check_and_await() {
-        let access = Arc::new(HistoryAccess::default());
-        let ticket = access
-            .state
-            .lock()
-            .unwrap()
-            .pdf_previews
-            .start(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                Duration::from_secs(5),
-            )
-            .unwrap();
-        let mut ticket = Some(ticket);
-        let access_for_hook = access.clone();
-        let drained = access
-            .drain_pdf_previews_with(Duration::from_millis(100), || {
-                if let Some(t) = ticket.take() {
-                    access_for_hook.release_pdf_preview(&t);
-                }
-                async {}
-            })
-            .await;
-        assert!(
-            drained,
-            "drain_pdf_previews must observe notifications fired after unlocking state"
         );
     }
 }

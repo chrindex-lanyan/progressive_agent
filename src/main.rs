@@ -460,7 +460,6 @@ async fn run(arguments: Arguments) -> Result<()> {
         config.max_clients,
         worker.is_none() && config.runtime.team_enabled_by_default,
     );
-    core.configure_office_preview(&config.workspace_dir, &config.data_dir)?;
     if let Some(owner) = workspace_owner {
         core.configure_workspace_settings(owner, workspace_display)?;
     }

@@ -1,9 +1,8 @@
 use super::*;
+use crate::document_uploads::DocumentFormat;
 use crate::history_access::{
     HistoryAccess, HistoryQuery, ReadContext, ReadTarget, SourcePermission,
 };
-use crate::pdf_preview::{MAX_SOURCE_BYTES, PreviewArgs};
-use crate::pdf_preview::{PreviewKind, SourceFormat};
 use std::collections::BTreeSet;
 
 fn allow(
@@ -736,23 +735,14 @@ fn session_artifact_provenance_reads_v1_but_rejects_unknown_or_ambiguous_v2() {
 }
 
 #[test]
-fn pdf_preview_source_is_bound_to_the_primary_top_level_artifact() {
+fn document_source_is_bound_to_the_primary_top_level_artifact() {
     let (_root, data, workspace) = setup();
     let mut store = Storage::open(&data, &workspace).unwrap();
     let session = store.create_session(Uuid::new_v4(), "PDF").unwrap().id;
     let other = store.create_session(Uuid::new_v4(), "other").unwrap().id;
-    // Source admission only reads immutable bytes. The worker owns PDF parsing.
     let bytes = b"%PDF-1.4\nfixture";
     let entry = artifact(&mut store, bytes, "application/pdf");
     let expected_sha256 = entry["asset"]["sha256"].as_str().unwrap().to_owned();
-    let mut args = PreviewArgs {
-        preview_id: Uuid::new_v4(),
-        session_id: session,
-        event_id: Uuid::nil(),
-        artifact_index: 0,
-        expected_sha256: expected_sha256.clone(),
-        page: 1,
-    };
     let inspect = json!({
         "format":"pdf","source":{"path":"original.pdf","media_type":"application/pdf",
         "sha256":expected_sha256,"bytes":bytes.len()}
@@ -761,7 +751,7 @@ fn pdf_preview_source_is_bound_to_the_primary_top_level_artifact() {
         "format":"pdf","created":true,"sha256":expected_sha256,"size":bytes.len()
     });
     let mut oversized = entry.clone();
-    oversized["asset"]["bytes"] = json!(MAX_SOURCE_BYTES + 1);
+    oversized["asset"]["bytes"] = json!(MAX_ASSET_BYTES + 1);
     let mut forged = inspect.clone();
     forged["source"]["sha256"] = json!("b".repeat(64));
     for (tool, effect, entries, result, accepted) in [
@@ -805,47 +795,31 @@ fn pdf_preview_source_is_bound_to_the_primary_top_level_artifact() {
         ("command.execute", "none", json!([entry]), json!({}), false),
     ] {
         let event = settled_tool_result(&mut store, session, tool, effect, entries, result);
-        args.event_id = event.event_id;
-        let read = store.read_preview_source(&args, PreviewKind::Pdf, &|| Ok(()));
+        let read = |session: Uuid, index: usize, sha: &str| {
+            let args = json!({"session_id":session, "event_id":event.event_id, "artifact_index":index, "expected_sha256":sha});
+            store.session_document_source(serde_json::from_value(args).unwrap())
+        };
+        let resolved = read(session, 0, &expected_sha256);
         if accepted {
-            let (format, read) = read.unwrap();
-            assert_eq!(format, SourceFormat::Pdf);
-            assert_eq!(read.as_slice(), bytes);
-            args.session_id = other;
             assert_eq!(
-                store
-                    .read_preview_source(&args, PreviewKind::Pdf, &|| Ok(()))
-                    .unwrap_err()
-                    .code,
-                NOT_FOUND
+                resolved.unwrap(),
+                json!({"sha256":expected_sha256, "bytes":bytes.len(), "media_type":"application/pdf"})
             );
-            args.session_id = session;
-            args.artifact_index = 1;
-            assert_eq!(
-                store
-                    .read_preview_source(&args, PreviewKind::Pdf, &|| Ok(()))
-                    .unwrap_err()
-                    .code,
-                NOT_FOUND
-            );
-            args.artifact_index = 0;
-            args.expected_sha256 = "b".repeat(64);
-            assert_eq!(
-                store
-                    .read_preview_source(&args, PreviewKind::Pdf, &|| Ok(()))
-                    .unwrap_err()
-                    .code,
-                NOT_FOUND
-            );
-            args.expected_sha256.clone_from(&expected_sha256);
+            for error in [
+                read(other, 0, &expected_sha256).unwrap_err(),
+                read(session, 1, &expected_sha256).unwrap_err(),
+                read(session, 0, &"b".repeat(64)).unwrap_err(),
+            ] {
+                assert_eq!(error.code, NOT_FOUND);
+            }
         } else {
-            assert_eq!(read.unwrap_err().code, NOT_FOUND, "{tool} {effect}");
+            assert_eq!(resolved.unwrap_err().code, NOT_FOUND, "{tool} {effect}");
         }
     }
 }
 
 #[test]
-fn office_preview_derives_format_from_the_saved_primary_artifact() {
+fn document_source_derives_office_format_from_the_saved_primary_artifact() {
     let (_root, data, workspace) = setup();
     let mut store = Storage::open(&data, &workspace).unwrap();
     let session = store
@@ -856,17 +830,17 @@ fn office_preview_derives_format_from_the_saved_primary_artifact() {
         (
             "docx",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            SourceFormat::Docx,
+            DocumentFormat::Docx,
         ),
         (
             "xlsx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            SourceFormat::Xlsx,
+            DocumentFormat::Xlsx,
         ),
         (
             "pptx",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            SourceFormat::Pptx,
+            DocumentFormat::Pptx,
         ),
     ] {
         let original = name.as_bytes();
@@ -894,26 +868,12 @@ fn office_preview_derives_format_from_the_saved_primary_artifact() {
         ] {
             let event =
                 settled_tool_result(&mut store, session, tool, effect, json!([entry]), result);
-            let args = PreviewArgs {
-                preview_id: Uuid::new_v4(),
-                session_id: session,
-                event_id: event.event_id,
-                artifact_index: 0,
-                expected_sha256: sha.clone(),
-                page: 1,
-            };
-            let office = store.read_preview_source(&args, PreviewKind::Office, &|| Ok(()));
+            let office = store.artifact_document_source(session, event.event_id, 0, &sha);
             if accepted {
-                let (resolved, bytes) = office.unwrap();
+                let (asset, resolved) = office.unwrap();
                 assert_eq!(resolved, format);
-                assert_eq!(bytes.as_slice(), original);
-                assert_eq!(
-                    store
-                        .read_preview_source(&args, PreviewKind::Pdf, &|| Ok(()))
-                        .unwrap_err()
-                        .code,
-                    NOT_FOUND
-                );
+                assert_eq!(asset.sha256, sha);
+                assert_eq!(asset.bytes, original.len() as u64);
             } else {
                 assert_eq!(office.unwrap_err().code, NOT_FOUND);
             }

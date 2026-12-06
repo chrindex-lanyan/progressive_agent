@@ -9,6 +9,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub(crate) const CAPABILITY: &str = "session.input.document_uploads";
+pub(crate) const SOURCE: &str = "session.document.source";
 pub(crate) const PAGE: &str = "session.input.documents.page";
 pub(crate) const BEGIN: &str = "session.document_upload.begin";
 pub(crate) const CHUNK: &str = "session.document_upload.chunk";

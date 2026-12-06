@@ -3120,7 +3120,7 @@ async fn scoped_host_intercepted_rejects_malformed_result_and_error_envelopes_wi
 }
 
 #[tokio::test]
-async fn scoped_mixed_batch_rejects_nested_arrays_and_pdf_preview_bypasses() {
+async fn scoped_mixed_batch_rejects_nested_arrays() {
     let fixture = Fixture::new("http://127.0.0.1:9");
     let native = fixture.start().await;
     let mut client = Client::connect(&native).await;
@@ -3187,34 +3187,6 @@ async fn scoped_mixed_batch_rejects_nested_arrays_and_pdf_preview_bypasses() {
         .success(None, "workbench.provider.settings.get", json!({}))
         .await;
     assert_eq!(host_after["revision"], initial["revision"]);
-
-    // 2) Mixed scoped batch containing any PDF preview RPC is rejected whole-batch.
-    for preview_method in [
-        "session.artifact.preview",
-        "session.artifact.office_preview",
-        "session.input.documents.preview",
-        "session.artifact.preview.cancel",
-    ] {
-        let preview_batch = json!([
-            wire::request("ok-1", "provider.settings.get", json!({})),
-            wire::request("pdf-1", preview_method, json!({}))
-        ]);
-        let denied = client
-            .envelope(
-                "workbench.request",
-                json!({"workspace_id": a, "request": preview_batch}),
-            )
-            .await;
-        assert!(denied.get("error").is_none(), "{denied}");
-        assert_eq!(
-            denied["result"]["error"]["code"], -32602,
-            "{preview_method}: {denied}"
-        );
-        assert_eq!(
-            denied["result"]["error"]["message"], "PDF preview RPCs require a single request",
-            "{preview_method}: {denied}"
-        );
-    }
 
     drop(client);
     native.close().await;

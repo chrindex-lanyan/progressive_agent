@@ -1,9 +1,8 @@
 //! Source-bound text artifacts from settled main-session tools, never arbitrary assets.
+use super::input_documents::source_unavailable;
 use super::session_history::Reader;
 use super::*;
-use crate::pdf_preview::{
-    MAX_SOURCE_BYTES, PreviewArgs, PreviewKind, SourceFormat, source_unavailable,
-};
+use crate::document_uploads::DocumentFormat;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 #[derive(Deserialize)]
@@ -467,41 +466,31 @@ fn reference(event: &JournalEvent, index: usize, name: &str, artifact: &Artifact
 }
 
 impl Storage {
-    pub(crate) fn read_preview_source(
+    pub(super) fn artifact_document_source(
         &self,
-        args: &PreviewArgs,
-        kind: PreviewKind,
-        check: &dyn Fn() -> std::result::Result<(), RpcError>,
-    ) -> std::result::Result<(SourceFormat, Vec<u8>), RpcError> {
-        let reader = Reader::new(self, check);
-        reader.check()?;
-        let metadata = self.session_metadata(args.session_id).map_err(|error| {
-            if error.code == NOT_FOUND {
-                source_unavailable()
-            } else {
-                error
-            }
-        })?;
-        if metadata.lifecycle != SessionLifecycle::Active {
-            return Err(source_unavailable());
-        }
-        let history = reader.history(args.session_id)?;
+        session: Uuid,
+        event_id: Uuid,
+        index: usize,
+        expected_sha256: &str,
+    ) -> Result<(AssetRef, DocumentFormat), RpcError> {
+        let reader = Reader::new(self, &|| Ok(()));
+        let history = reader.history(session)?;
         let proven = origins(&history, &|| reader.check(), true)?;
         let tool = proven
-            .get(&args.event_id)
+            .get(&event_id)
             .copied()
             .filter(|tool| matches!(*tool, "document.inspect" | "document.write"))
             .ok_or_else(source_unavailable)?;
         let event = history
             .iter()
-            .find(|event| event.event_id == args.event_id)
+            .find(|event| event.event_id == event_id)
             .ok_or_else(source_unavailable)?;
         let message =
             crate::projection::message_from_reader(&|reference| reader.asset(reference), event)?;
         let envelope = artifact_envelope(event, &message).ok_or_else(source_unavailable)?;
         let projected = projected_artifacts(tool, &envelope);
-        let item = &projected["items"][args.artifact_index];
-        if item["artifact_index"].as_u64() != Some(args.artifact_index as u64)
+        let item = &projected["items"][index];
+        if item["artifact_index"].as_u64() != Some(index as u64)
             || envelope["status"] != "completed"
         {
             return Err(source_unavailable());
@@ -510,16 +499,12 @@ impl Storage {
             serde_json::from_value(item["asset"].clone()).map_err(|_| source_unavailable())?;
         let result = &envelope["result"];
         let media_type = item["media_type"].as_str().ok_or_else(source_unavailable)?;
-        let format = SourceFormat::from_metadata(
-            kind,
-            result["format"].as_str().ok_or_else(source_unavailable)?,
-            media_type,
-        )
-        .ok_or_else(source_unavailable)?;
-        if asset.sha256 != args.expected_sha256
-            || asset.bytes == 0
-            || asset.bytes > MAX_SOURCE_BYTES as u64
-        {
+        let format = result["format"]
+            .as_str()
+            .and_then(DocumentFormat::parse)
+            .filter(|format| format.media_type() == media_type)
+            .ok_or_else(source_unavailable)?;
+        if asset.sha256 != expected_sha256 || asset.bytes == 0 {
             return Err(source_unavailable());
         }
         if tool == "document.inspect" {
@@ -535,7 +520,7 @@ impl Storage {
                 return Err(source_unavailable());
             }
         }
-        Ok((format, reader.asset(&asset)?))
+        Ok((asset, format))
     }
 
     pub(crate) fn session_artifact_list(

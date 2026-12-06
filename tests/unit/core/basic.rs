@@ -5,6 +5,94 @@ fn setup() -> (tempfile::TempDir, Arc<Core>) {
     (dir, Core::new(store, 1))
 }
 #[tokio::test]
+async fn document_source_reads_an_accepted_input_before_it_is_consumed() {
+    use crate::document_uploads::{DocumentFormat, LoadedDocument};
+    use base64::Engine as _;
+
+    let (_dir, core) = setup();
+    let original = b"%PDF-1.4 original";
+    let (session, other, document) = {
+        let mut store = core.storage.lock().unwrap();
+        let session = store.create_session(Uuid::new_v4(), "original").unwrap().id;
+        let other = store.create_session(Uuid::new_v4(), "other").unwrap().id;
+        let uploads = [LoadedDocument {
+            upload_id: Uuid::new_v4(),
+            format: DocumentFormat::Pdf,
+            sha256: crate::compaction::digest(original),
+            bytes: Arc::new(original.to_vec()),
+        }];
+        let prepared = store
+            .prepare_loaded_attachment_input(session, Uuid::new_v4(), "queued", &[], &uploads)
+            .unwrap();
+        let input = store
+            .persist_loaded_attachment_input(prepared, &[], &uploads)
+            .unwrap();
+        assert!(input.consumed_by.is_none());
+        (session, other, input.documents.into_iter().next().unwrap())
+    };
+    let args = json!({"session_id":session, "document_id":document.document_id, "expected_sha256":document.asset.sha256});
+    let result = core
+        .business(document_uploads::SOURCE, args.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        json!({"sha256":document.asset.sha256,"bytes":original.len(),"media_type":"application/pdf"})
+    );
+    let page = core
+        .business(
+            "session.asset",
+            json!({"session_id":session,"reference":document.asset}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(page["data_base64"].as_str().unwrap())
+            .unwrap(),
+        original
+    );
+    for (field, value) in [
+        ("session_id", json!(other)),
+        ("document_id", json!(document.upload_id)),
+        ("expected_sha256", json!("0".repeat(64))),
+    ] {
+        let mut invalid = args.clone();
+        invalid[field] = value;
+        assert_eq!(
+            core.business(document_uploads::SOURCE, invalid)
+                .await
+                .unwrap_err()
+                .code,
+            wire::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        core.business_with_access(document_uploads::SOURCE, args.clone(), "plugin", false)
+            .await
+            .unwrap_err()
+            .code,
+        wire::NOT_FOUND
+    );
+    core.storage
+        .lock()
+        .unwrap()
+        .apply_session_action(
+            session,
+            Uuid::new_v4(),
+            crate::journal::SessionAction::Archive,
+        )
+        .unwrap();
+    assert_eq!(
+        core.business(document_uploads::SOURCE, args)
+            .await
+            .unwrap_err()
+            .code,
+        wire::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn ready_and_client_boundary() {
     let (_dir, core) = setup();
     let owner = Uuid::new_v4();
@@ -813,26 +901,12 @@ async fn team_wake_capabilities_are_storage_bound_and_runtime_independent() {
             .contains(&json!("session.input.documents.page"))
     );
     assert!(recovered.get("document_upload_limits").is_none());
-    let capabilities = recovered["capabilities"].as_array().unwrap();
-    let preview_available = pdf_preview::available();
-    assert_eq!(
-        capabilities.contains(&json!(pdf_preview::INPUT_PREVIEW)),
-        preview_available
+    assert!(
+        recovered["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(document_uploads::SOURCE))
     );
-    assert_eq!(
-        capabilities.contains(&json!(pdf_preview::CANCEL)),
-        preview_available
-    );
-    assert!(!capabilities.contains(&json!(pdf_preview::PREVIEW)));
-    assert!(!capabilities.contains(&json!(pdf_preview::OFFICE_PREVIEW)));
-    if preview_available {
-        assert_eq!(
-            recovered["input_document_preview"],
-            json!({"version":1,"formats":["pdf"]})
-        );
-    } else {
-        assert!(recovered.get("input_document_preview").is_none());
-    }
     let session = core
         .storage
         .lock()

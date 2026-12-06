@@ -6,6 +6,23 @@ use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct DocumentSource {
+    session_id: Uuid,
+    expected_sha256: String,
+    #[serde(default, deserialize_with = "present")]
+    document_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "present")]
+    event_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "present")]
+    artifact_index: Option<usize>,
+}
+
+pub(super) fn source_unavailable() -> RpcError {
+    RpcError::new(NOT_FOUND, "document source unavailable")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DocumentsPage {
     session_id: Uuid,
     #[serde(default, deserialize_with = "present")]
@@ -494,25 +511,34 @@ impl Storage {
 
     /// Operator-only source binding. Acceptance is sufficient even while
     /// this direct user input is queued and has no source journal event.
-    pub(crate) fn read_input_document_preview_source(
+    pub(crate) fn session_document_source(&self, args: DocumentSource) -> Result<Value, RpcError> {
+        let invalid = || RpcError::invalid_params("invalid document source binding");
+        if args.session_id.is_nil() || !document_uploads::sha256_valid(&args.expected_sha256) {
+            return Err(invalid());
+        }
+        self.require_active(args.session_id)
+            .map_err(|error| match error.code {
+                NOT_FOUND | CONFLICT => source_unavailable(),
+                _ => error,
+            })?;
+        let (asset, format) = match (args.document_id, args.event_id, args.artifact_index) {
+            (Some(document), None, None) if !document.is_nil() => {
+                self.input_document_source(args.session_id, document, &args.expected_sha256)?
+            }
+            (None, Some(event), Some(index)) if !event.is_nil() && index < 128 => {
+                self.artifact_document_source(args.session_id, event, index, &args.expected_sha256)?
+            }
+            _ => return Err(invalid()),
+        };
+        Ok(json!({"sha256":asset.sha256, "bytes":asset.bytes, "media_type":format.media_type()}))
+    }
+
+    fn input_document_source(
         &self,
         session: Uuid,
         document: Uuid,
         expected_sha256: &str,
-        check: &dyn Fn() -> std::result::Result<(), RpcError>,
-    ) -> std::result::Result<(DocumentFormat, Vec<u8>), RpcError> {
-        use crate::pdf_preview::{MAX_SOURCE_BYTES, source_unavailable};
-        check()?;
-        self.require_active(session).map_err(|error| {
-            if matches!(error.code, NOT_FOUND | CONFLICT) {
-                source_unavailable()
-            } else {
-                error
-            }
-        })?;
-        if document.is_nil() {
-            return Err(source_unavailable());
-        }
+    ) -> Result<(AssetRef, DocumentFormat), RpcError> {
         let input = self
             .db
             .query_row(
@@ -528,13 +554,9 @@ impl Storage {
         let source = document_rows(&self.db, session, Some(input))?
             .remove(&input)
             .and_then(|items| items.into_iter().find(|item| item.document_id == document))
-            .filter(|item| {
-                item.asset.sha256 == expected_sha256
-                    && (1..=MAX_SOURCE_BYTES as u64).contains(&item.asset.bytes)
-            })
+            .filter(|item| item.asset.sha256 == expected_sha256)
             .ok_or_else(source_unavailable)?;
-        let bytes = self.read_document_asset(&source.asset, check)?;
-        Ok((source.format, bytes))
+        Ok((source.asset, source.format))
     }
 
     pub(crate) fn input_documents_page(

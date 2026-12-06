@@ -111,15 +111,8 @@ impl DiskUsage {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 Err(err) => return Err(err.into()),
             };
-            // Optional diagnostic bodies may have expired; an existing file must match its reference.
-            let size = crate::storage::assets::open_private_asset(&path, &named)?
-                .metadata()?
-                .len();
-            ensure!(
-                size == asset.bytes,
-                "stored asset length differs from its reference"
-            );
-            runtime_bytes += size;
+            crate::storage::assets::check_asset_metadata(&path, &named)?;
+            runtime_bytes += named.len();
             runtime_count += 1;
             Ok(())
         };

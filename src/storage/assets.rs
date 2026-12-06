@@ -309,7 +309,7 @@ fn asset_path(data_dir: &Path, workspace: Uuid, digest: &str) -> Result<PathBuf>
         .join(digest))
 }
 
-pub(super) fn open_private_asset(path: &Path, named: &fs::Metadata) -> Result<File> {
+pub(super) fn check_asset_metadata(path: &Path, named: &fs::Metadata) -> Result<()> {
     check_private_file_metadata(path, named)?;
     // The exact asset workspace and its parent must both be real private directories.
     for directory in path.ancestors().skip(1).take(2) {
@@ -317,6 +317,11 @@ pub(super) fn open_private_asset(path: &Path, named: &fs::Metadata) -> Result<Fi
         ensure!(metadata.is_dir(), "invalid asset directory");
         check_mode(&metadata, directory, 0o700)?;
     }
+    Ok(())
+}
+
+fn open_private_asset(path: &Path, named: &fs::Metadata) -> Result<File> {
+    check_asset_metadata(path, named)?;
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

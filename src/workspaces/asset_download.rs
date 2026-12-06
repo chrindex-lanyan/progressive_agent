@@ -1,6 +1,6 @@
 //! One explicitly selected asset, one receiving session and one authenticated Workbench login.
 use super::*;
-use crate::storage::{AssetSource, AssetSourceKey};
+use crate::storage::{WorkbenchAsset, WorkbenchSource};
 use serde::Serialize;
 
 #[derive(Clone, Deserialize)]
@@ -12,7 +12,7 @@ struct Create {
     source_session_id: Uuid,
     consumer_workspace_id: Uuid,
     consumer_session_id: Uuid,
-    source: AssetSourceKey,
+    source: WorkbenchSource,
     expected_sha256: String,
 }
 #[derive(Deserialize)]
@@ -46,7 +46,7 @@ struct Grant {
     consumer_workspace_id: Uuid,
     consumer_session_id: Uuid,
     #[serde(flatten)]
-    asset: AssetSource,
+    asset: WorkbenchAsset,
     created_at: String,
     lifetime: &'static str,
 }
@@ -75,6 +75,7 @@ pub(super) struct Entry {
     source: Endpoint,
     consumer: Endpoint,
     download: Uuid,
+    evidence: Uuid,
     last_page: Option<(u64, u64, usize)>,
     revoked: bool,
 }
@@ -207,12 +208,14 @@ impl Host {
             ),
             cw.asset_download(&cc, args.consumer_session_id, None, json!({"type":"check"}))
         )?;
-        let asset: AssetSource =
+        let asset: WorkbenchAsset =
             serde_json::from_value(source["asset"].clone()).map_err(|_| offline())?;
         if asset.source != args.source || asset.reference.sha256 != args.expected_sha256 {
             return Err(missing());
         }
         let entry = Entry {
+            evidence: serde_json::from_value(source["evidence_id"].clone())
+                .map_err(|_| offline())?,
             source: Endpoint {
                 worker: sw.instance_id,
                 stamp: stamp(&source)?,
@@ -276,7 +279,7 @@ impl Host {
                 &sc,
                 g.source_session_id,
                 Some(&e.source.stamp),
-                json!({"type":"page","asset":g.asset,"offset":offset,"limit":limit})
+                json!({"type":"page","asset":g.asset,"evidence_id":e.evidence,"offset":offset,"limit":limit})
             )
         )?;
         let source = stamp(&page)?;

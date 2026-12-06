@@ -1,5 +1,8 @@
 """Two private workspace workers, a loopback model, Firefox and real downloaded files."""
+import base64
 import hashlib
+import os
+from pathlib import Path
 import json
 from uuid import uuid4
 
@@ -27,6 +30,29 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
         rows=api.rpc('session.asset_grant.sources',{'session_id':sa},aw)['items']
         return rows if {row['source']['kind'] for row in rows}=={'input_image','tool_artifact'} else None
     rows=base.wait_for('accepted original and real file.read artifact',sources,seconds=40)
+    by_document={}
+    if fixture_dir:=os.environ.get('PA_DOCUMENT_TEST_FIXTURES'):
+        expected={f:(Path(fixture_dir)/('sample.'+f)).read_bytes() for f in ('docx','xlsx','pptx','pdf')}
+        for pair in [('docx','xlsx'),('pptx','pdf')]:
+            uploads=[]
+            for fmt in pair:
+                raw=expected[fmt]
+                upload_id=str(uuid4())
+                identity={'session_id':sa,'upload_id':upload_id}
+                api.rpc('session.document_upload.begin',{**identity,'format':fmt,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()},aw)
+                for start in range(0,len(raw),49152):
+                    api.rpc('session.document_upload.chunk',{**identity,'offset':start,'data_base64':base64.b64encode(raw[start:start+49152]).decode('ascii')},aw)
+                api.rpc('session.document_upload.finish',identity,aw)
+                uploads.append({'upload_id':upload_id})
+            api.rpc('session.submit',{'session_id':sa,'operation_id':str(uuid4()),'text':'synthetic accepted document originals','documents':uploads},aw)
+            def accepted():
+                page=api.rpc('session.input.documents.page',{'session_id':sa,'limit':32},aw)
+                found=[i['document'] for i in page['items'] if i['consumed_by'] and i['document']['format'] in pair]
+                return found if len(found)==2 else None
+            for document in base.wait_for('two accepted document originals',accepted,seconds=40):
+                doc_id=document['document_id']
+                by_document[doc_id]=(document['format'],expected[document['format']])
+                rows.append({'source':{'kind':'input_document','document_id':doc_id},'reference':document['asset'],'media_type':document['media_type']})
     driver.set_window_rect(width=1440,height=1000)
     driver.navigate(endpoint+'/')
     ui.type('#token-input',token)
@@ -43,7 +69,9 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
     def action(label,identity=None):
         ident=json.dumps(identity);label_js=json.dumps(label)
         script="""(()=>{const root=document.querySelector('#session-documents'),id=IDENT;
-          const source=id?[...root.querySelectorAll('p.hint,span.hint')].find(n=>n.textContent.includes(id))?.parentElement:root;
+          const candidates=id?[...root.querySelectorAll('div,article,section')].filter(n=>n.textContent.includes(id)
+            &&[...n.querySelectorAll('button')].some(b=>b.textContent===LABEL)):[];
+          const source=id?candidates.find(n=>!candidates.some(child=>child!==n&&n.contains(child))):root;
           const button=[...(source?.querySelectorAll('button')??[])].find(b=>b.textContent===LABEL);
           return button&&!button.disabled&&button.getClientRects().length?button:null;})()""".replace('IDENT',ident).replace('LABEL',label_js)
         base.wait_for('click '+label+' '+(identity or ''),lambda:ui.js('const b='+script+';if(!b)return false;b.click();return true;'))
@@ -51,7 +79,7 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
     select(aw,sa)
     action('查看可共享原图和工具成果')
     for row in rows:
-        sid=row['source']['source_id']
+        sid=row['source'].get('source_id') or row['source']['document_id']
         action('授予另一工作区单次下载',sid)
         ui.type('#session-documents input[aria-label="接收工作区 UUID"]',bw)
         ui.type('#session-documents input[aria-label="接收会话 UUID"]',sb)
@@ -63,16 +91,21 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
     action('查看共享授权')
     _,_,listing=fixture_exchange(ui,'workbench.asset_grant.list',{'workspace_id':bw,'session_id':sb})
     grants=listing['result']['grants']
-    base.require(len(grants)==2 and all(g['lifetime']=='login_once' for g in grants),'wrong scoped grant list')
+    base.require(len(grants)==len(rows) and all(g['lifetime']=='login_once' for g in grants),'wrong scoped grant list')
     results=[]
     for grant in grants:
-        src=grant['source'];sid=src['source_id'];kind=src['kind']
+        src=grant['source'];sid=src.get('source_id') or src['document_id'];kind=src['kind']
         action('准备下载',sid)
         action('保存到本地',sid)
-        ext='png' if kind=='input_image' else 'txt'
-        path=downloads/f'shared-{kind}-{sid}-{src["ordinal"]+1}.{ext}'
+        if kind=='input_document':
+            ext,expected=by_document[sid]
+            path=downloads/f'shared-document-{sid}.{ext}'
+        else:
+            ext='png' if kind=='input_image' else 'txt'
+            path=downloads/f'shared-{kind}-{sid}-{src["ordinal"]+1}.{ext}'
+            expected=png if kind=='input_image' else text[:grant['reference']['bytes']]
         base.wait_for('cross-workspace saved '+kind,path.is_file)
-        actual=path.read_bytes();expected=png if kind=='input_image' else text[:len(actual)]
+        actual=path.read_bytes()
         base.require(actual==expected and hashlib.sha256(actual).hexdigest()==grant['reference']['sha256'],'different bytes delivered')
         query={'workspace_id':bw,'session_id':sb,'grant_id':grant['grant_id']}
         _,_,used=fixture_exchange(ui,'workbench.asset_grant.read',query)
@@ -82,10 +115,10 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
         action('撤销授权',sid)
         args={'workspace_id':bw,'session_id':sb,'grant_id':grant['grant_id']}
         base.wait_for('cross-workspace revoke denied reads',lambda:(fixture_exchange(ui,'workbench.asset_grant.read',args)[2] or {}).get('error',{}).get('code')==-32021)
-        results.append({'kind':kind,'sha256':grant['reference']['sha256'],'bytes':len(actual),'revoked':True})
+        results.append({'kind':kind,'format':ext,'sha256':grant['reference']['sha256'],'bytes':len(actual),'revoked':True})
     events=api.rpc('session.events',{'session_id':sb,'after_seq':'0','limit':64},bw)['events']
     audits=[e for e in events if e['type']=='session.asset_grant.access']
-    base.require(len(audits)==2 and {e['payload']['grant_id'] for e in audits}=={g['grant_id'] for g in grants},'receiving worker has wrong download receipts')
+    base.require(len(audits)==len(grants) and {e['payload']['grant_id'] for e in audits}=={g['grant_id'] for g in grants},'receiving worker has wrong download receipts')
     image=next(row for row in rows if row['source']['kind']=='input_image')
     create={'source_workspace_id':aw,'source_session_id':sa,'consumer_workspace_id':bw,'consumer_session_id':sb,
             'source':image['source'],'expected_sha256':image['reference']['sha256'],'confirmed':True}

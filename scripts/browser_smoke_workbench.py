@@ -67,6 +67,9 @@ class Model(BaseHTTPRequestHandler):
             marker = 'LOCAL_PRIMARY_CONFIRMED' if is_primary else 'LOCAL_ALTERNATE_CONFIRMED'
             chunks = [({'role': 'assistant', 'content': marker}, None), ({}, 'stop')]
             pause = False
+        elif 'synthetic accepted document originals' in user_content:
+            chunks = [({'role': 'assistant', 'content': 'DOCUMENT_ORIGINALS_ACCEPTED'}, None), ({}, 'stop')]
+            pause = False
         elif 'synthetic A task' in user_content:
             chunks = [({'role': 'assistant', 'content': 'A reply in progress'}, None),
                       ({'content': ' … stream still active'}, None),
@@ -1059,6 +1062,12 @@ def main():
             put_core_config(config, model.server_port, private)
             if args.asset_sharing:
                 config.write_text(config.read_text().replace('profile = "open_ai"', 'profile = "open_ai"\nvision_enabled = true'), encoding='utf-8')
+                python=os.environ.get('PA_DOCUMENT_TEST_PYTHON')
+                if bool(python)!=bool(os.environ.get('PA_DOCUMENT_TEST_FIXTURES')):
+                    raise base.Failure('set both optional document fixture paths to test original PDF and Office uploads')
+                if python:
+                    with config.open('a',encoding='utf-8') as output:
+                        output.write('\n[tools]\ndocument_python = '+json.dumps(str(Path(python).absolute()))+'\n')
             const_env = {'PATH': base.PATH, 'HOME': str(private), 'TMPDIR': str(root)}
             core_env = {**const_env, 'PA_PROVIDER_API_KEY': model.key}
             gui_env = {**const_env, 'PA_DEBUG_UI_TOKEN': token}

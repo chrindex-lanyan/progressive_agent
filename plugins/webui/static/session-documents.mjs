@@ -45,8 +45,10 @@ function validGrant(grant){
 const ASSET_FIELDS=['grant_id','source_session_id','consumer_session_id','source','media_type','reference','created_at'];
 function validAsset(item){
   const source=item?.source,ref=item?.reference;
-  return closed(source,['kind','source_id','ordinal'])&&['input_image','tool_artifact'].includes(source.kind)
-    &&uploadId(source.source_id)&&Number.isInteger(source.ordinal)&&source.ordinal>=0&&source.ordinal<128
+  const document=closed(source,['kind','document_id'])&&source.kind==='input_document'&&uploadId(source.document_id);
+  const indexed=closed(source,['kind','source_id','ordinal'])&&['input_image','tool_artifact'].includes(source.kind)
+    &&uploadId(source.source_id)&&Number.isInteger(source.ordinal)&&source.ordinal>=0&&source.ordinal<128;
+  return (document||indexed)
     &&typeof item.media_type==='string'&&item.media_type.length<=128&&closed(ref,['sha256','bytes'])
     &&typeof ref.sha256==='string'&&/^[0-9a-f]{64}$/.test(ref.sha256)&&Number.isSafeInteger(ref.bytes)&&ref.bytes>=0&&ref.bytes<=16*1024*1024;
 }
@@ -54,7 +56,7 @@ function validAssetGrant(grant,cross=false){
   const fields=cross?[...ASSET_FIELDS,'source_workspace_id','consumer_workspace_id','lifetime']:ASSET_FIELDS;
   return closed(grant,fields)&&(!cross||(crossGrant(grant)&&uploadId(grant.source_workspace_id)&&uploadId(grant.consumer_workspace_id)
     &&grant.source_workspace_id!==grant.consumer_workspace_id))&&['grant_id','source_session_id','consumer_session_id'].every(key=>uploadId(grant[key]))
-    &&(cross||grant.source_session_id!==grant.consumer_session_id)&&validAsset(grant)&&typeof grant.created_at==='string'&&Number.isFinite(Date.parse(grant.created_at));
+    &&(cross||grant.source_session_id!==grant.consumer_session_id)&&validAsset(grant)&&(cross||grant.source.kind!=='input_document')&&typeof grant.created_at==='string'&&Number.isFinite(Date.parse(grant.created_at));
 }
 function checkedGrants(result,session,asset=false,workspace=null){
   if(!closed(result,['grants'])||!Array.isArray(result.grants)||!result.grants.every(grant=>(asset?validAssetGrant(grant,workspace!==null):validGrant(grant))
@@ -62,12 +64,13 @@ function checkedGrants(result,session,asset=false,workspace=null){
     ||new Set(result.grants.map(grant=>grant.grant_id)).size!==result.grants.length)throw Error('授权列表无效');
   return result.grants;
 }
-const sameSource=(a,b)=>a?.kind===b?.kind&&a?.source_id===b?.source_id&&a?.ordinal===b?.ordinal;
+const sameSource=(a,b)=>a?.kind===b?.kind&&a?.source_id===b?.source_id&&a?.ordinal===b?.ordinal&&a?.document_id===b?.document_id;
 const sameGrant=(a,b)=>a&&b&&a.grant_id===b.grant_id&&a.source_session_id===b.source_session_id
   &&a.consumer_session_id===b.consumer_session_id&&a.document_id===b.document_id&&a.format===b.format&&a.created_at===b.created_at
   &&a.lifetime===b.lifetime&&a.source_workspace_id===b.source_workspace_id&&a.consumer_workspace_id===b.consumer_workspace_id
   &&a.media_type===b.media_type&&sameSource(a.source,b.source)&&a.reference.sha256===b.reference.sha256&&a.reference.bytes===b.reference.bytes;
-const label=item=>item.source?(item.source.kind==='input_image'?'原图':'工具成果')+' '+(item.source.ordinal+1)+' · '+item.media_type+' · '+item.source.source_id
+const label=item=>item.source?.kind==='input_document'?'上传原件 · '+item.media_type+' · '+item.source.document_id
+  :item.source?(item.source.kind==='input_image'?'原图':'工具成果')+' '+(item.source.ordinal+1)+' · '+item.media_type+' · '+item.source.source_id
   :item.format.toUpperCase()+' · '+item.document_id;
 const sourceKey=item=>item.source?[item.source.kind,item.source.source_id,item.source.ordinal].join(':'):item.document.document_id;
 const extension=mime=>({'image/png':'png','image/jpeg':'jpg','image/webp':'webp','text/plain; charset=utf-8':'txt','application/pdf':'pdf',
@@ -170,13 +173,17 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
     if(!uploadId(consumer)||(!entry.crossWorkspace&&consumer===source)){entry.grantStatus='请输入另一活动会话的 UUID。';change(entry);return;}
     return grantAction(entry,async isCurrent=>{
       const document=item.document;
+      const selected=item.source??{kind:'input_document',document_id:document.document_id};
+      const reference=item.source?item.reference:document.asset;
       const params={source_session_id:source,consumer_session_id:consumer,
-        ...(item.source?{source:item.source,expected_sha256:item.reference.sha256}:{document_id:document.document_id})};
+        ...(item.source||targetWorkspace?{source:selected,expected_sha256:reference.sha256}:{document_id:document.document_id})};
       const result=targetWorkspace?await rpc.host(CROSS+'.create',{...params,source_workspace_id:entry.workspace,consumer_workspace_id:targetWorkspace,
         confirmed:true,operation_id:entry.confirmationId}):await rpc.call((item.source?ASSETS:GRANT)+'.create',params);
       if(!grantLive(entry))return;
-      const grant=result?.grant,reference=item.source?item.reference:document.asset;
-      const matches=item.source?validAssetGrant(grant,!!targetWorkspace)&&(!targetWorkspace||(grant.source_workspace_id===entry.workspace&&grant.consumer_workspace_id===targetWorkspace))&&sameSource(grant.source,item.source)&&grant.media_type===item.media_type
+      const grant=result?.grant;
+      const matches=item.source||targetWorkspace?validAssetGrant(grant,!!targetWorkspace)&&sameSource(grant.source,selected)
+        &&(!targetWorkspace||(grant.source_workspace_id===entry.workspace&&grant.consumer_workspace_id===targetWorkspace))
+        &&grant.media_type===(item.source?item.media_type:document.media_type)
         :validGrant(grant)&&grant.document_id===document.document_id&&grant.format===document.format;
       if(!closed(result,['grant'])||!matches||grant.source_session_id!==source||grant.consumer_session_id!==consumer
         ||grant.reference.sha256!==reference.sha256||grant.reference.bytes!==reference.bytes)throw Error('创建结果不匹配');
@@ -229,7 +236,8 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
       if(!verified)throw Error('授权已变更');
       entry.prepared.grant=verified;
       const link=el(doc,'a');link.href=entry.prepared.url;
-      link.download=grant.source?'shared-'+grant.source.kind+'-'+grant.source.source_id+'-'+(grant.source.ordinal+1)+'.'+extension(grant.media_type)
+      link.download=grant.source?.kind==='input_document'?'shared-document-'+grant.source.document_id+'.'+extension(grant.media_type)
+        :grant.source?'shared-'+grant.source.kind+'-'+grant.source.source_id+'-'+(grant.source.ordinal+1)+'.'+extension(grant.media_type)
         :'shared-document-'+grant.document_id+'.'+grant.format;
       doc.body.append(link);
       try{link.click();}finally{link.remove();}
@@ -303,7 +311,7 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
             entry.grantItem=sourceKey(item);entry.recipient='';entry.crossWorkspace=false;change(entry);
           }
         },entry.grantBusy));
-        if(item.source&&crossAvailable())controls.append(button('授予另一工作区单次下载',()=>{
+        if(crossAvailable())controls.append(button('授予另一工作区单次下载',()=>{
           entry.grantItem=sourceKey(item);entry.recipient='';entry.targetWorkspace='';entry.crossWorkspace=true;entry.confirmationId=crypto.randomUUID();change(entry);
         },entry.grantBusy));
       }else{

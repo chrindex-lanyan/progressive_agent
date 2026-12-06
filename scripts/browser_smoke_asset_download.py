@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import os
+import threading
 from pathlib import Path
 import json
 from uuid import uuid4
@@ -11,7 +12,129 @@ from browser_smoke_browser import Browser
 from browser_smoke_images import fixture_exchange, upload_png
 
 
-def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
+class ModelTextRead:
+    """A loopback recipient that follows only the source and cursor returned to its model."""
+    def __init__(self, grant, expected, revoke=False):
+        self.grant, self.expected, self.revoke = grant, expected, revoke
+        self.pages = []
+        self.first_page = threading.Event()
+        self.resume = threading.Event()
+
+    @staticmethod
+    def call(name, args, call_id):
+        call = {'index': 0, 'id': call_id, 'type': 'function',
+                'function': {'name': name, 'arguments': json.dumps(args)}}
+        return [({'role':'assistant','tool_calls':[call]}, None), ({}, 'tool_calls')]
+
+    def reply(self, messages, tools):
+        last = messages[-1]
+        if last['role'] == 'user':
+            assert {'history_shared_text_sources','history_shared_text_get'} <= {
+                t['function']['name'] for t in tools}
+            return self.call('history_shared_text_sources', {}, 'shared-sources')
+        assert last['role'] == 'tool'
+        outcome = json.loads(last['content'])
+        if outcome.get('status') != 'completed' and self.revoke and len(self.pages) == 1:
+            return [({'role':'assistant','content':'Shared read was revoked.'}, 'stop')]
+        assert outcome['status'] == 'completed', str(outcome)[:320]
+        value = outcome['result']
+        grant = self.grant
+        if last['tool_call_id'] == 'shared-sources':
+            item, = [row for row in value['sources'] if row['grant_id'] == grant['grant_id']]
+            source = item['source']
+            assert (source['receiving_workspace'],source['receiving_session']) == (grant['consumer_workspace_id'],grant['consumer_session_id'])
+            assert (source['source_workspace'], source['source_session'], source['file_read_event'], source['ordinal'],
+                    source['sha256'], source['bytes'], item['next_offset']) == (
+                grant['source_workspace_id'], grant['source_session_id'], grant['source']['source_id'],
+                grant['source']['ordinal'], grant['reference']['sha256'], len(self.expected),
+                self.pages[-1]['end'] if self.pages else 0)
+            offset = item['next_offset']
+        else:
+            assert (value['workspace_id'], value['session_id'], value['event_id'], value['artifact_index'],
+                    value['sha256'], value['bytes'], value['tool'], value['media_type']) == (
+                grant['source_workspace_id'], grant['source_session_id'], grant['source']['source_id'],
+                grant['source']['ordinal'], grant['reference']['sha256'], len(self.expected),
+                'file.read', 'text/plain; charset=utf-8')
+            start, end = value['offset'], value['end']
+            assert start == (self.pages[-1]['end'] if self.pages else 0) and 0 < end-start <= 4096
+            raw = value['text'].encode('utf-8')
+            assert raw == self.expected[start:end] and len(raw) == end-start
+            self.pages.append({'offset':start,'end':end,'sha256':hashlib.sha256(raw).hexdigest()})
+            if len(self.pages) == 1:
+                self.first_page.set()
+                if self.revoke:
+                    assert self.resume.wait(20), 'revoke did not reach the receiver before the next page'
+            if not value['has_more']:
+                assert value['next_offset'] is None and end == len(self.expected)
+                return [({'role':'assistant','content':'Selected text read complete.'}, 'stop')]
+            assert end < len(self.expected) and value['next_offset'] == end
+            offset = value['next_offset']
+        return self.call('history_shared_text_get', {'grant_id':grant['grant_id'],'offset':offset,'max_bytes':4096},
+                         'shared-page-'+str(offset))
+
+
+def exercise_model_text(ui, api, model, item, expected, aw, bw, sa, sb, select, action):
+    digest = hashlib.sha256(expected).hexdigest()
+    base.require(item['reference']=={'sha256':digest,'bytes':len(expected)},'model test requires the original file.read bytes')
+    source_id = item['source']['source_id']
+    def authorize():
+        select(aw,sa)
+        action('查看可共享原图和工具成果')
+        action('选择跨工作区授权用途',source_id)
+        ui.type('#session-documents input[aria-label="接收工作区 UUID"]',bw)
+        ui.type('#session-documents input[aria-label="接收会话 UUID"]',sb)
+        action('允许另一工作区主模型读取此文本一次',source_id)
+        def listed():
+            reply = fixture_exchange(ui,'workbench.asset_grant.list',{'workspace_id':aw,'session_id':sa,'include_model':True})[2]
+            return next((row for row in (reply or {}).get('result',{}).get('grants',[])
+                         if row.get('lifetime')=='model_read_once' and row['source']==item['source'] and row['consumer_session_id']==sb), None)
+        return base.wait_for('source-side one-read receipt', listed)
+    reports = []
+    for revoke in (False,True):
+        if revoke:
+            sb=api.rpc('session.create',{'operation_id':str(uuid4()),'title':'Revoke a running model read'},bw)['id']
+        grant = authorize()
+        probe = ModelTextRead(grant, expected, revoke)
+        model.shared_text = probe
+        select(bw,sb)
+        action('查看共享授权')
+        ui.check('recipient sees model use and exact source',
+                 "[...document.querySelectorAll('#session-documents .artifact-actions')].some(n=>n.textContent.includes("+
+                 json.dumps(source_id)+")&&n.textContent.includes('主模型单次文本读取')&&!Array.from(n.querySelectorAll('button')).some(b=>b.textContent==='准备下载'))")
+        def last_events():
+            return api.rpc('session.events',{'session_id':sb,'tail':True,'limit':64},bw)['events']
+        def revoke_in_browser():
+            action('撤销授权',source_id)
+            def revoked():
+                reply=fixture_exchange(ui,'workbench.asset_grant.list',{'workspace_id':bw,'session_id':sb,'include_model':True})[2]
+                return all(row['grant_id']!=grant['grant_id'] for row in reply['result']['grants'])
+            base.wait_for('host recorded the model revoke',revoked)
+        anchor = max((int(e['seq']) for e in last_events()), default=0)
+        api.rpc('session.submit',{'session_id':sb,'operation_id':str(uuid4()),'text':'synthetic read selected model text'},bw)
+        if revoke:
+            try:
+                base.wait_for('first page reached the model',probe.first_page.is_set,seconds=20)
+                revoke_in_browser()
+            finally:
+                probe.resume.set()
+        finished=base.wait_for('model text run settled',lambda:next(
+            (e for e in last_events() if int(e['seq'])>anchor and e['type'] in ('run.finished','run.interrupted')),None),seconds=60)
+        if revoke:
+            base.require(len(probe.pages)==1,'recipient reached a later page after revoke')
+        else:
+            base.require(finished['payload']['status']=='completed' and len(probe.pages)>4 and probe.pages[-1]['end']==len(expected),
+                         f'recipient text incomplete: run={finished["payload"]}, pages={probe.pages}, fixture={model.rejections}')
+            revoke_in_browser()
+        _,replayed=api.post('/rpc',{'jsonrpc':'2.0','id':1,'method':'session.replay','params':{'session_id':sb}},bw)
+        error=(replayed or {}).get('error',{});detail=error.get('data',{})
+        base.require(error.get('code')==-32020 and detail.get('section')=='grant'
+                     and detail.get('code') in ('session_history_context_revoked','managed_text_revoked'), 'revoked model source replay: '+str(error))
+        reports.append({'replay_error':detail.get('code'),'grant_id':grant['grant_id'],'source_id':source_id,'sha256':digest,'bytes':len(expected),
+                        'pages':probe.pages,'recipient_runs':1,'revoke_after_first':revoke,'run_status':finished['payload'].get('status'),'run_reason':finished['payload'].get('reason')})
+    return reports
+
+
+def exercise_asset_download(driver, api, endpoint, token, a, b, downloads, model):
     report={'checks':[]}
     ui=Browser(driver,report)
     spaces=[api.rpc('workbench.add',{'directory':str(folder)})['workspace']['id'] for folder in (a,b)]
@@ -20,7 +143,8 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
     aw,bw=spaces
     sa,sb=session
     png=upload_png(1701)
-    text=b'A_FILE_SENTINEL\n'+b'read-only selected data\n'*4500
+    prefix=b'A_FILE_SENTINEL\n'.ljust(4095,b'M')+'🌿'.encode('utf-8')
+    text=(prefix+b'read-only selected data\n'*5000)[:108016]
     (a/'input.png').write_bytes(png)
     (a/'scope.txt').write_bytes(text)
     request={'session_id':sa,'operation_id':str(uuid4()),'text':'synthetic read A scope','images':[{'path':'input.png'}]}
@@ -137,6 +261,8 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
     events=api.rpc('session.events',{'session_id':sb,'after_seq':'0','limit':64},bw)['events']
     audits=[e for e in events if e['type']=='session.asset_grant.access']
     base.require(len(audits)==len(grants) and {e['payload']['grant_id'] for e in audits}=={g['grant_id'] for g in grants},'receiving worker has wrong download receipts')
+    text_item=next(row for row in rows if row['source']['kind']=='tool_artifact')
+    text_reads=exercise_model_text(ui,api,model,text_item,text,aw,bw,sa,sb,select,action) if model_text_enabled else []
     image=next(row for row in rows if row['source']['kind']=='input_image')
     create={'source_workspace_id':aw,'source_session_id':sa,'consumer_workspace_id':bw,'consumer_session_id':sb,
             'source':image['source'],'expected_sha256':image['reference']['sha256'],'confirmed':True}
@@ -150,4 +276,4 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
     for transition in ('archive','restore'):
         api.rpc('session.'+transition,{'session_id':sa,'operation_id':str(uuid4())},aw)
     api.rpc('workbench.asset_grant.read',{'workspace_id':bw,'session_id':sb,'grant_id':before_archive['grant_id']},denied=True)
-    return {'passed':True,'checks':report['checks'],'assets':results,'receiving_audits':len(audits),'second_login_denied':True,'revoked_between_pages':True,'restore_did_not_revive':True}
+    return {'passed':True,'checks':report['checks'],'assets':results,'model_text_reads':text_reads,'receiving_audits':len(audits),'second_login_denied':True,'revoked_between_pages':True,'restore_did_not_revive':True}

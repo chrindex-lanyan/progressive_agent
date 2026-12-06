@@ -56,7 +56,16 @@ class Model(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(n))
         messages = body.get('messages', [])
         user_content = json.dumps(messages[-1].get('content')) if messages and messages[-1].get('role') == 'user' else ''
-        if 'local overlay primary probe' in user_content or 'local overlay alternate probe' in user_content:
+        last_user = next((str(m.get('content','')) for m in reversed(messages) if m.get('role')=='user'), '')
+        if 'synthetic read selected model text' in last_user:
+            try:
+                chunks = self.server.shared_text.reply(messages, body.get('tools',[]))
+            except (AssertionError, KeyError, TypeError, ValueError) as error:
+                self.server.rejections.append('shared text fixture: '+repr(error)[:350])
+                self.send_error(HTTPStatus.UNPROCESSABLE_ENTITY)
+                return
+            pause = False
+        elif 'local overlay primary probe' in user_content or 'local overlay alternate probe' in user_content:
             is_primary = 'local overlay primary probe' in user_content
             expected = 'overlay-primary-wire' if is_primary else 'overlay-alternate-wire'
             if body.get('model') != expected:
@@ -1114,7 +1123,7 @@ def main():
                 browser, port = launch_browser()
                 browser_session = browser_connection(port)
                 driver = browser_session.start(pid=browser.pid, profile=profile)
-                result = exercise_asset_download(driver, api, endpoint, token, a, b, downloads)
+                result = exercise_asset_download(driver, api, endpoint, token, a, b, downloads, model)
                 print(json.dumps(result, ensure_ascii=False, indent=2))
                 return
 

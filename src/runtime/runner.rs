@@ -1147,15 +1147,18 @@ impl RuntimeService {
             } else {
                 (None, None)
             };
-            if let Some(expected) = goal_candidate.take() {
+            let admitted_goal = if let Some(expected) = goal_candidate.take() {
                 if !step.model.capabilities.tools {
                     self.disarm_goal(session);
                     return Ok(TurnOutcome::NoWork);
                 }
-                if !self.admit_goal_round(session, run, &step, expected).await? {
+                let Some(goal) = self.admit_goal_round(session, run, &step, expected).await? else {
                     return Ok(TurnOutcome::NoWork);
-                }
-            }
+                };
+                Some(goal)
+            } else {
+                None
+            };
             self.freeze_main_boundary_context(session, run, &mut step, now())
                 .await?;
             let snapshot = self
@@ -1223,6 +1226,21 @@ impl RuntimeService {
                 })
             };
             if pending_input && !blocked {
+                if let Some(admitted) = admitted_goal {
+                    let step = step.id;
+                    if let Some((_, event)) = self
+                        .db(move |store| {
+                            store.change_goal(
+                                session,
+                                Uuid::new_v4(),
+                                crate::storage::GoalChange::PreemptRound { admitted, step },
+                            )
+                        })
+                        .await?
+                    {
+                        self.emit("session.event", json!({"session_id":session,"event":event}));
+                    }
+                }
                 return Ok(TurnOutcome::NoWork);
             }
             if !human_candidates.is_empty() {

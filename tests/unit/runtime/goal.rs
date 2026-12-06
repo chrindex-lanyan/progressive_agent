@@ -332,6 +332,59 @@ async fn admitted_goal_cannot_adopt_an_independent_human_revision() {
 }
 
 #[tokio::test]
+async fn human_input_after_goal_snapshot_keeps_the_round_available() {
+    let f = fixture(
+        vec![text("Answering the human input.")],
+        RuntimeSettings::default(),
+    )
+    .await;
+    let goal = seed(&f, 1).await;
+    let session = f.session;
+    f.runtime.activate();
+    f.runtime
+        .lock()
+        .sessions
+        .get_mut(&session)
+        .unwrap()
+        .goal_armed = Some(goal.id);
+    let gate = Arc::new(InputBatchGate {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    *f.runtime.pending_input_fence_gate.lock().unwrap() = Some(gate.clone());
+    f.runtime.kick_with_goal(session, Some(goal));
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    let admitted = saved(&f).await;
+    assert_eq!(admitted.rounds_started, 1);
+    f.runtime
+        .db(move |s| {
+            s.change_goal(
+                session,
+                Uuid::new_v4(),
+                GoalChange::Update(Update {
+                    goal_id: admitted.id,
+                    revision: admitted.revision,
+                    action: Action::Pause,
+                    objective: None,
+                    max_rounds: None,
+                    blocked_reason: None,
+                }),
+            )?;
+            s.enqueue_input(session, Uuid::new_v4(), "Handle my new input first")
+        })
+        .await
+        .unwrap();
+    *f.runtime.pending_input_fence_gate.lock().unwrap() = None;
+    gate.release.notify_one();
+    done(&f).await;
+    let actual = saved(&f).await;
+    assert_eq!((actual.phase, actual.rounds_started), (Phase::Paused, 0));
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn goal_admission_does_not_count_stale_or_pending_candidates() {
     let f = fixture(Vec::new(), RuntimeSettings::default()).await;
     let goal = seed(&f, 3).await;

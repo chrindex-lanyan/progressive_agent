@@ -11,6 +11,10 @@ pub(crate) enum GoalChange {
         run: Uuid,
         step: Uuid,
     },
+    PreemptRound {
+        admitted: Goal,
+        step: Uuid,
+    },
     Exhaust {
         expected: Goal,
     },
@@ -40,21 +44,19 @@ impl Storage {
         self.require_active(session)?;
         let current = self.session_goal(session)?;
         let at = chrono::Utc::now().to_rfc3339();
-        let (next, kind, extra) = match change {
-            GoalChange::Create(input) => {
-                (Goal::create(input, current.as_ref())?, "goal.changed", None)
-            }
+        let mut payload = json!({});
+        let (next, kind) = match change {
+            GoalChange::Create(input) => (Goal::create(input, current.as_ref())?, "goal.changed"),
             GoalChange::Propose(input) => {
                 let mut goal = Goal::create(input, current.as_ref())?;
                 goal.phase = crate::goal::Phase::Paused;
-                (goal, "goal.changed", None)
+                (goal, "goal.changed")
             }
             GoalChange::Update(input) => (
                 current
                     .ok_or_else(|| RpcError::new(CONFLICT, "no current session goal"))?
                     .update(input)?,
                 "goal.changed",
-                None,
             ),
             GoalChange::Round {
                 expected,
@@ -66,23 +68,26 @@ impl Storage {
                     return Ok(None);
                 }
                 let next = expected.admit_round()?;
-                let message = next.round_message(&at)?;
-                (next, "goal.round", Some((run, step, message)))
+                payload = json!({"run_id":run, "step_id":step, "injected_at":at,
+                    "message":next.round_message(&at)?});
+                (next, "goal.round")
+            }
+            GoalChange::PreemptRound { admitted, step } => {
+                let Some(goal) = current else { return Ok(None) };
+                let Some(next) = goal.preempt_round(&admitted)? else {
+                    return Ok(None);
+                };
+                payload["preempted_step_id"] = json!(step);
+                (next, "goal.changed")
             }
             GoalChange::Exhaust { expected } => {
                 if current.as_ref() != Some(&expected) {
                     return Ok(None);
                 }
-                (expected.exhaust()?, "goal.changed", None)
+                (expected.exhaust()?, "goal.changed")
             }
         };
-        let mut payload = json!({"goal":next});
-        if let Some((run, step, message)) = extra {
-            payload["run_id"] = json!(run);
-            payload["step_id"] = json!(step);
-            payload["injected_at"] = json!(at);
-            payload["message"] = message;
-        }
+        payload["goal"] = json!(next);
         match self.append(EventDraft {
             session_id: session,
             event_id,

@@ -126,7 +126,7 @@ impl RuntimeService {
         run: Uuid,
         step: &Step,
         expected: Goal,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<Option<Goal>, RpcError> {
         self.wait_control(session, run, step.id).await?;
         let id = step.id;
         let runtime = self.clone();
@@ -178,11 +178,11 @@ impl RuntimeService {
                 Ok(result)
             })
             .await?;
-        let Some((_, event)) = result else {
-            return Ok(false);
+        let Some((goal, event)) = result else {
+            return Ok(None);
         };
         self.emit("session.event", json!({"session_id":session,"event":event}));
-        Ok(true)
+        Ok(Some(goal))
     }
 
     async fn exhaust_goal(self: &Arc<Self>, session: Uuid, expected: Goal) -> Result<(), RpcError> {

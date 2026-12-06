@@ -2391,7 +2391,8 @@ impl RuntimeService {
             let authority = super::root_image_tools::authority(self);
             self.db(move |store| {
                 let _lease = lease;
-                let history = all_events(store, session)?;
+                let history =
+                    super::root_image_tools::snapshot_history(store, session, &image_ids)?;
                 super::root_image_tools::load_projection(
                     &authority, store, session, &history, &image_ids,
                 )

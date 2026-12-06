@@ -252,6 +252,26 @@ fn observe_private_read(session: Uuid) {
     let _ = session;
 }
 
+/// Auxiliary requests select no pixels. Their journal still verifies in full,
+/// and a previous root-image operation still needs its original binding checks.
+pub(super) fn snapshot_history(
+    store: &Storage,
+    session: Uuid,
+    selected: &[Uuid],
+) -> Result<Vec<JournalEvent>, RpcError> {
+    if selected.is_empty() {
+        let mut has_private_evidence = false;
+        store.visit_observed_journal(session, |event| {
+            has_private_evidence |= crate::root_images::has_root_image_evidence(event);
+            Ok(())
+        })?;
+        if !has_private_evidence {
+            return Ok(Vec::new());
+        }
+    }
+    all_events(store, session)
+}
+
 pub(super) fn load_projection(
     authority: &ProjectionAuthority,
     store: &Storage,

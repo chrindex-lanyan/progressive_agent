@@ -64,6 +64,7 @@ class PackTests(unittest.TestCase):
         self.write('.env','NEVER_PACKAGE')
         self.write('.gitignore','release-*/\n*.tar.gz\ntarget*/\nconfig/local.toml\n.progressive-agent/\ntmp/\n.env\n')
         self.write('plugins/python-deepseek/run.py', '# DeepSeek preset fixture\n')
+        self.write('scripts/setup_documents.py', '# Optional document setup fixture\n')
         self.write('plugins/python-documents/run.py', '# Document preset fixture\n')
         self.write('plugins/python-documents/requirements.txt', '# Document environment fixture\n')
         self.write('plugins/python-pdf-preview/run.py', '# PDF preview worker fixture\n')
@@ -161,7 +162,7 @@ else:raise SystemExit(3)
         release=self.release('release');self.assertTrue(release.is_dir());self.assertFalse((self.root/'release-v99.88.77-progressive_agent').exists())
         archive=self.archives();self.assertEqual(len(archive),1);self.assertIn('x86_64-unknown-linux-musl',archive[0].name)
         preview='plugins/python-pdf-preview/run.py'
-        for name in ['progressive-agent','plugins/webui/webui','plugins/python-deepseek/run.py','plugins/python-documents/run.py','plugins/python-documents/requirements.txt',preview,'LICENSE','THIRD_PARTY_NOTICES.md','README.md','MANIFEST.json','SHA256SUMS','config/example.toml']:
+        for name in ['progressive-agent','plugins/webui/webui','scripts/setup_documents.py','plugins/python-deepseek/run.py','plugins/python-documents/run.py','plugins/python-documents/requirements.txt',preview,'LICENSE','THIRD_PARTY_NOTICES.md','README.md','MANIFEST.json','SHA256SUMS','config/example.toml']:
             self.assertTrue((release/name).is_file(),name)
         readme=(release/'README.md').read_text()
         self.assertIn('./progressive-agent --config config/example.toml',readme)

@@ -38,7 +38,7 @@ function documentFormat(mediaType){
   return format==='PDF'||OFFICE_FORMATS.has(format)?format:null;
 }
 function previewSetup(format){
-  return '如需内置预览，请在运行 Core 的主机进入发布包或源码目录，执行 '
+  return '如需内置预览，请在部署预览插件的 Linux 主机进入发布包或源码目录，执行 '
     +'python3 scripts/setup_documents.py '+(format==='PDF'?'pdf':'office')+'，查看所需组件后再确认安装。';
 }
 

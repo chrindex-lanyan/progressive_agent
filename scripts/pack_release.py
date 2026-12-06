@@ -751,6 +751,7 @@ def _collect_package_sources(
     deepseek = _regular_source(root, "plugins/python-deepseek/run.py", root, "DeepSeek preset plugin")
     _record_source(files, "plugins/python-deepseek/run.py", deepseek, _sha256_file(deepseek))
     for relative, label in (
+        ("scripts/setup_documents.py", "Optional document setup"),
         ("plugins/python-documents/run.py", "Document preset plugin"),
         ("plugins/python-documents/requirements.txt", "Document preset dependencies"),
         ("plugins/python-pdf-preview/run.py", "PDF preview renderer"),
@@ -1008,8 +1009,9 @@ def _readme_text(ctx: BuildContext) -> str:
 
 - progressive-agent：核心宿主进程。
 - plugins/python-deepseek/：Python 3 DeepSeek 预置插件，标准库实现模型传输与 Search，使用已有官方 API Key。
-- plugins/python-documents/：独立文档读取插件及锁定依赖清单；依赖由操作者在插件环境显式安装，运行时不安装。可通过 tools.document_python 指定虚拟环境的 Python 路径。
-- plugins/python-pdf-preview/run.py：可选 PDF 单页预览 worker。主机需提供 bubblewrap、系统 Python、Poppler GLib 和 GI/Cairo 绑定，依赖由操作者配置；如需启用可选 Office（DOCX/XLSX/PPTX）单页预览，还需由部署方提供外部 LibreOffice 运行时并通过环境变量 `PA_OFFICE_PREVIEW_HOME` 指定其绝对路径（发布包不内嵌或自动下载这些依赖）。
+- PDF、DOCX、XLSX、PPTX 可在 WebUI 点“下载到本机打开”，由浏览器下载到当前设备，用本机默认应用打开。
+- 内置单页预览按需安装。在运行预览插件的 Linux 主机上执行 `python3 scripts/setup_documents.py pdf` 或 `python3 scripts/setup_documents.py office`，检查命令并确认。PDF 使用 Poppler、GI/Cairo 和 bubblewrap，Office 另外使用 LibreOffice。可通过 `PA_OFFICE_PREVIEW_HOME` 指定兼容的外置 LibreOffice。
+- 模型读取和编辑文档可用 `python3 scripts/setup_documents.py tools` 安装包内清单中的 Python 库。Core 会使用当前账号的插件虚拟环境，`tools.document_python` 可指定其他解释器。
 - plugins/webui/webui：Rust 正式 WebUI 预置插件，静态资源已嵌入可执行文件；这是唯一的预置 UI。
 - config/example.toml：示例配置。
 - LICENSE、THIRD_PARTY_NOTICES.md：项目 MIT 许可与第三方许可生成说明。

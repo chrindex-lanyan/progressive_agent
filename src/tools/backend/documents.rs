@@ -429,6 +429,11 @@ impl Launch {
             .document_python
             .clone()
             .or_else(|| {
+                let python = PathBuf::from(std::env::var_os("HOME")?)
+                    .join(".local/share/progressive-agent/document-tools/bin/python");
+                python.is_file().then_some(python)
+            })
+            .or_else(|| {
                 crate::tools::discovery::discover_env()
                     .into_iter()
                     .find(|item| item.name == "python3")

@@ -120,6 +120,7 @@ mod linux {
 
     const BWRAP: &str = "/usr/bin/bwrap";
     const PYTHON: &str = "/usr/bin/python3";
+    const SYSTEM_OFFICE: &str = "/usr/lib/libreoffice";
     const MIN_LIBREOFFICE_VERSION: (u32, u32, u32) = (26, 8, 2);
     const WORKER: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -321,7 +322,7 @@ mod linux {
         fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && meta.mode() & 0o4022 == 0)
     }
 
-    fn valid_versionrc(content: &str) -> bool {
+    fn valid_versionrc(content: &str, system_package: bool) -> bool {
         let has_section = content.lines().any(|line| line.trim() == "[Version]");
         if !has_section {
             return false;
@@ -340,7 +341,9 @@ mod linux {
         {
             return id == strict;
         }
-        (7..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
+        !id.is_empty()
+            && (system_package
+                || ((7..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())))
     }
 
     fn bundle_library(mut path: PathBuf) -> Option<fs::Metadata> {
@@ -411,7 +414,7 @@ mod linux {
             .read_to_string(&mut version)
             .is_ok()
             && version.len() <= HEADER
-            && valid_versionrc(&version)
+            && valid_versionrc(&version, path == Path::new(SYSTEM_OFFICE))
     }
 
     fn safe_bundle_tree(root: &Path) -> Option<()> {
@@ -467,14 +470,18 @@ mod linux {
         {
             return None;
         }
-        safe_bundle_tree(&path)?;
+        // The distro installation is already mounted read-only under /usr.
+        if path != Path::new(SYSTEM_OFFICE) {
+            safe_bundle_tree(&path)?;
+        }
         Some(path)
     }
 
     pub(super) fn from_environment(workspace: &Path, data_dir: &Path) -> Option<Converter> {
-        let path = PathBuf::from(std::env::var_os("PA_OFFICE_PREVIEW_HOME")?);
+        let path = std::env::var_os("PA_OFFICE_PREVIEW_HOME")
+            .map_or_else(|| PathBuf::from(SYSTEM_OFFICE), PathBuf::from);
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        if !host_available() {
+        if !path.is_dir() || !host_available() {
             return None;
         }
         Some(Converter {
@@ -664,9 +671,15 @@ mod linux {
             return Err(unavailable());
         }
         check_start(&cancel, deadline)?;
+        // Keep distro-relative links under /usr; unpacked bundles get their own bind mount.
+        let mount = if bundle == Path::new(SYSTEM_OFFICE) {
+            "--symlink"
+        } else {
+            "--ro-bind"
+        };
         let mut child = Command::new(BWRAP)
             .args(SANDBOX_ARGS)
-            .arg("--ro-bind")
+            .arg(mount)
             .arg(bundle)
             .args(WORK_ARGS)
             .arg(WORKER)

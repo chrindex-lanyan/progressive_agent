@@ -254,7 +254,14 @@ impl<'a> Reader<'a> {
         rehydrated: &BTreeSet<&str>,
     ) -> std::result::Result<Option<Arc<history_index::VisibleText>>, RpcError> {
         if self.workspace_text_only {
-            self.indexed_workspace_text(event)
+            let Some(text) = self.workspace_text(event)? else {
+                return Ok(None);
+            };
+            Ok(Some(Arc::new(history_index::VisibleText::build(
+                text,
+                Vec::new(),
+                &|| self.check(),
+            )?)))
         } else if self.text_visible(event, rehydrated) {
             self.indexed_text(event).map(Some)
         } else {
@@ -262,10 +269,10 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn indexed_workspace_text(
+    fn workspace_text(
         &self,
         event: &JournalEvent,
-    ) -> std::result::Result<Option<Arc<history_index::VisibleText>>, RpcError> {
+    ) -> std::result::Result<Option<String>, RpcError> {
         self.check()?;
         if event.kind != "user.message" {
             return Ok(None);
@@ -311,9 +318,7 @@ impl<'a> Reader<'a> {
         let Some(submitted) = submitted else {
             return Ok(None);
         };
-        // Do not consult or populate the broader cache. Authenticate the
-        // frozen rendering and original UTF-8 (inline or verified asset)
-        // before constructing any searchable text or its fingerprint.
+        // Verify the frozen rendering and original UTF-8 against the submitted input.
         let (message, original) = crate::projection::message_and_original_from_reader(
             &|reference| self.asset(reference),
             event,
@@ -325,11 +330,8 @@ impl<'a> Reader<'a> {
         if text != submitted {
             return Ok(None);
         }
-        Ok(Some(Arc::new(history_index::VisibleText::build(
-            text,
-            Vec::new(),
-            &|| self.check(),
-        )?)))
+        self.check()?;
+        Ok(Some(text))
     }
 
     fn indexed_text(
@@ -446,9 +448,7 @@ impl Storage {
                 return Err(limited("shared context snapshot changed"));
             }
             let eligible = match role(event) {
-                Some("user") => reader
-                    .indexed_workspace_text(event)?
-                    .map(|v| (v.text.to_string(), "user")),
+                Some("user") => reader.workspace_text(event)?.map(|text| (text, "user")),
                 Some("assistant") if !originals_only => Some((reader.text(event)?, "assistant")),
                 // Tool outcomes can hold private source data. Only their public completion state
                 // is part of a conversation share. No artifact or tool argument is dereferenced.

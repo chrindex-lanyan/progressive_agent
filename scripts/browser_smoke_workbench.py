@@ -1196,7 +1196,7 @@ def main():
             sibling_project = defaults / 'second'
             default_project.mkdir()
             sibling_project.mkdir()
-            default_data = launcher / '.progressive-agent'
+            default_data = private / '.local' / 'state' / 'progressive-agent'
             default_socket = default_data / 'workspaces' / 'workspaces.sock'
 
             def start_default(headless):

@@ -77,7 +77,7 @@ mod linux {
         fs,
         io::Read,
         os::unix::fs::{MetadataExt, OpenOptionsExt},
-        path::PathBuf,
+        path::{Path, PathBuf},
         process::Stdio,
         time::{Duration, Instant},
     };
@@ -285,9 +285,16 @@ mod linux {
             })
     }
 
-    fn worker_path() -> Option<PathBuf> {
-        let exe = std::env::current_exe().ok()?;
+    fn worker_path(exe: &Path) -> Option<PathBuf> {
         let directory = exe.parent()?;
+        if let Some(plugins) = directory.parent()
+            && directory.ends_with("plugins/webui")
+        {
+            let sibling = plugins.join("python-pdf-preview/run.py");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
         let packaged = directory.join(WORKER_PATH);
         if packaged.is_file() {
             return Some(packaged);
@@ -466,7 +473,8 @@ mod linux {
     }
 
     fn freeze_worker() -> Result<String, RpcError> {
-        let path = worker_path().ok_or_else(unavailable)?;
+        let exe = std::env::current_exe().map_err(|_| unavailable())?;
+        let path = worker_path(&exe).ok_or_else(unavailable)?;
         let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -852,6 +860,19 @@ mod linux {
             let mut different = hello();
             different.os_sandbox = true;
             assert!(validate_hello(different).is_err());
+        }
+
+        #[test]
+        fn shipped_worker_is_a_sibling_of_the_webui_plugin() {
+            let root = tempfile::tempdir().unwrap();
+            let worker = root.path().join(WORKER_PATH);
+            fs::create_dir_all(worker.parent().unwrap()).unwrap();
+            fs::write(&worker, b"# packaged worker").unwrap();
+            assert_eq!(
+                worker_path(&root.path().join("plugins/webui/webui")),
+                Some(worker.clone())
+            );
+            assert_eq!(worker_path(&root.path().join("webui")), Some(worker));
         }
 
         #[test]

@@ -41,5 +41,11 @@ test('unknown cost never renders zero and currency labels cannot become markup',
   assert.match(cumulativeView(c).cost,/USD 0.000000/);
   c.cost_estimates=[{currency:'<script>',total:10}];
   assert(!cumulativeView(c).cost.includes('<script>'));
+  const partial={...c,requests:4,not_sent_requests:1,unpriced_requests:1,observed_wall_ms:0,
+    cost_status:'unknown',cost_estimates:[{currency:'USD',known_subtotal:0,total:null},{currency:'CNY',known_subtotal:0.0000004,total:null}]};
+  const view=cumulativeView(partial);
+  assert.match(view.cost,/已知估算小计：USD 0\.000000、CNY 4e-7.*完整费用未知.*有计价依据的请求 2\/3/);
+  assert.match(view.counts,/首个运行或请求登记至末次结束或结算 0 ms/);
+  assert.match(cumulativeView({...partial,unpriced_requests:3,cost_estimates:[]}).cost,/费用未知.*有计价依据的请求 0\/3/);
   assert.equal(cumulativeView(null).visible,false);
 });

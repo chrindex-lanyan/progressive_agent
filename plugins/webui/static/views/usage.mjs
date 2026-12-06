@@ -376,11 +376,33 @@ export function createUsageView(state) {
   return {render};
 }
 
+function cumulativeCost(c) {
+  const complete = c.cost_status === 'estimated';
+  const amounts = [];
+  for (const row of Array.isArray(c.cost_estimates) ? c.cost_estimates : []) {
+    const amount = complete ? row?.total : row?.known_subtotal;
+    if (typeof row?.currency !== 'string' || !/^[A-Z]{3}$/.test(row.currency) || !Number.isFinite(amount) || amount < 0) continue;
+    amounts.push(row.currency + ' ' + (amount > 0 && amount < 0.000001 ? String(amount) : amount.toFixed(6)));
+  }
+  let text = '费用未知：缺少完整用量数据或对应价格。';
+  if (amounts.length) {
+    text = (complete ? '估算费用：' : '已知估算小计：') + amounts.join('、') + '（按请求时单价，非账单）';
+    if (!complete) text += '。完整费用未知。';
+  }
+  const requests = integer(c.requests), unsent = integer(c.not_sent_requests), unpriced = integer(c.unpriced_requests);
+  if (requests !== null && unsent !== null && unpriced !== null) {
+    const eligible = requests - unsent;
+    if (eligible > 0 && unpriced <= eligible) {
+      text += ' 有计价依据的请求 ' + (eligible - unpriced) + '/' + eligible + '（不含未发出）。';
+    }
+  }
+  return text;
+}
+
 export function cumulativeView(value) {
   const c = objectValue(value);
   if (!c) return {visible:false, counts:'', tokens:'', cost:''};
   const limit = v => v === null ? '未设置' : tokenText(v);
-  const cost = Array.isArray(c.cost_estimates) ? c.cost_estimates.filter(v => typeof v?.currency === 'string' && /^[A-Z]{3}$/.test(v.currency) && typeof v.total === 'number' && Number.isFinite(v.total) && v.total >= 0).map(v => v.currency + ' ' + v.total.toFixed(6)).join('；') : '';
   const purposes = {main:'主模型',context_summary:'摘要',auto_approval:'自动审批',member:'团队成员',
     subagent:'子代理',kb_organization:'资料库整理'};
   const registered = objectValue(c.by_purpose);
@@ -392,6 +414,9 @@ export function cumulativeView(value) {
   if (registered) {
     if (breakdown) counts.push('按请求 ID 登记 · ' + breakdown);
     counts.push('失败 ' + tokenText(c.failed_requests) + '，未发出 ' + tokenText(c.not_sent_requests));
+  }
+  if (integer(c.observed_wall_ms) !== null) {
+    counts.push('首个运行或请求登记至末次结束或结算 ' + tokenText(c.observed_wall_ms) + ' ms（含空闲）');
   }
   if (c.recorded_retry_requests != null) {
     counts.push('已登记主模型/自动审批重试 ' + tokenText(c.recorded_retry_requests) + '（已计入请求）。其他用途和旧记录缺少可区分的重试序号。供应方内部传输重试未记录，任务重派见成员运行');
@@ -408,6 +433,6 @@ export function cumulativeView(value) {
     visible:true,
     counts:counts.join('；'),
     tokens:tokens.join('；'),
-    cost:c.cost_status === 'estimated' && cost ? '估算费用：' + cost + '（按请求时单价，非账单）' : '费用未知：缺少完整用量数据 或对应价格。',
+    cost:cumulativeCost(c),
   };
 }

@@ -93,6 +93,8 @@ def exercise_member_observation(ui, endpoint, token, report, observe, fixture):
     ui.check('recorded tool-run step exposes status and explicit missing provider total',
              "(() => {const steps=document.querySelector('#team-observer-steps');return !steps.hidden"
              " && steps.textContent.includes('步骤 1 · 已收到回复') && steps.textContent.includes('回执未报告总 token')"
+             " && steps.textContent.includes('本页已报总 token 小计 不可得（0/1 步有报告）')"
+             " && /准备至回执 [0-9]+ ms/.test(steps.textContent)"
              " && !steps.textContent.includes('fixture input') && !steps.textContent.includes('fixture answer')"
              " && document.querySelectorAll('.team-observer-run-steps').length===1;})()")
     ui.click('#team-observer-older')

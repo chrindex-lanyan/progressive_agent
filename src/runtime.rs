@@ -1270,8 +1270,8 @@ impl RuntimeService {
                         s.append(draft)
                     }
                     Some(AppendGuard::SnapshotSkillSelection(expected)) => s
-                        .append_checked(draft, |history| {
-                            skills::verify_latest_selection(history, *expected)
+                        .append_checking_latest(draft, skills::EVENT_KIND, |latest| {
+                            skills::verify_latest_selection(latest, *expected)
                         }),
                     None => s.append(draft),
                 };

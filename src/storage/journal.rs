@@ -924,24 +924,25 @@ impl Storage {
 
     /// Append is synchronous and serialized by the owning Core. No effect is executed here.
     pub fn append(&mut self, draft: EventDraft) -> AppendOutcome {
-        self.append_impl(draft, true, |_| Ok(()))
+        self.append_impl(draft, None, |_| Ok(()))
     }
 
-    /// Check a new event against the same verified prefix that assigns its
-    /// sequence. An exact idempotent retry is resolved before the precondition.
-    pub(crate) fn append_checked(
+    /// Check the latest event of this kind in the prefix that assigns the new
+    /// sequence. An exact idempotent retry still resolves before this check.
+    pub(crate) fn append_checking_latest(
         &mut self,
         draft: EventDraft,
-        check: impl FnOnce(&[JournalEvent]) -> std::result::Result<(), RpcError>,
+        kind: &str,
+        check: impl Fn(Option<Uuid>) -> std::result::Result<(), RpcError>,
     ) -> AppendOutcome {
-        self.append_impl(draft, false, check)
+        self.append_impl(draft, Some(kind), check)
     }
 
     fn append_impl(
         &mut self,
         draft: EventDraft,
-        ordinary: bool,
-        check: impl FnOnce(&[JournalEvent]) -> std::result::Result<(), RpcError>,
+        latest_kind: Option<&str>,
+        check: impl Fn(Option<Uuid>) -> std::result::Result<(), RpcError>,
     ) -> AppendOutcome {
         if let Err(error) = self.check_healthy() {
             self.invalidate_journal_cache(draft.session_id);
@@ -965,8 +966,7 @@ impl Storage {
             let path = self.journal_path(draft.session_id);
             let metadata = fs::symlink_metadata(&path).map_err(storage_error)?;
             let version = transcript_metadata_version(&path, &metadata).map_err(storage_error)?;
-            if ordinary
-                && draft.kind != TITLE_EVENT
+            if draft.kind != TITLE_EVENT
                 && draft.kind != crate::team::MODE_EVENT
                 && self.cached_journal_index(draft.session_id).is_none()
                 && (self.journal_cache_max_bytes == 0
@@ -974,7 +974,8 @@ impl Storage {
                     || self.oversized_journal.is_some_and(|(session, size)| {
                         session == draft.session_id && metadata.len() >= size
                     }))
-                && let Some(outcome) = self.try_streamed_append(&draft, &path, version.as_ref())?
+                && let Some(outcome) =
+                    self.try_streamed_append(&draft, &path, version.as_ref(), latest_kind, &check)?
             {
                 return Ok((Some(outcome), None));
             }
@@ -1013,7 +1014,12 @@ impl Storage {
                     && !journal.iter().any(|event| event.kind == TITLE_EVENT);
                 title_update(&draft.payload, current, automatic_pending)?;
             }
-            check(&journal)?;
+            check(latest_kind.and_then(|kind| {
+                journal
+                    .iter()
+                    .rfind(|event| event.kind == kind)
+                    .map(|event| event.event_id)
+            }))?;
             let (event, line, file, path) =
                 self.prepare_append_record(&draft, journal.len() as u64, version.as_ref())?;
             journal.push(event.clone());
@@ -1169,6 +1175,8 @@ impl Storage {
         draft: &EventDraft,
         path: &Path,
         version: Option<&TranscriptFileVersion>,
+        latest_kind: Option<&str>,
+        check: &impl Fn(Option<Uuid>) -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<Option<AppendOutcome>, RpcError> {
         let tx = self.db.unchecked_transaction().map_err(storage_error)?;
         let id = draft.session_id;
@@ -1189,6 +1197,7 @@ impl Storage {
             &|reference| self.read_asset(reference),
         );
         let mut witness = super::session_artifacts::CallEvidence::default();
+        let mut latest = None;
         let matches = {
             let mut indexed = tx.prepare_cached(INDEXED_EVENT);
             let mut matched = true;
@@ -1199,6 +1208,9 @@ impl Storage {
             }
             let read_file = self.visit_observed_file(id, |_, _, owned| {
                 let event = &owned;
+                if latest_kind == Some(event.kind.as_str()) {
+                    latest = Some(event.event_id);
+                }
                 if let Some(call) = result_call
                     && super::session_artifacts::event_call(event) == Some(call)
                 {
@@ -1255,6 +1267,7 @@ impl Storage {
             }
             Err(error) => return Err(storage_error(error)),
         }
+        check(latest)?;
         let (event, line, mut file, path) = self.prepare_append_record(draft, count, version)?;
         let result = (|| -> Result<()> {
             sync_append(&mut file, &path, &line)?;

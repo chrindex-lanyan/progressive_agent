@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 pub(super) const TOOL_NAME: &str = "skill.read";
-const EVENT_KIND: &str = "skill.selection";
+pub(super) const EVENT_KIND: &str = "skill.selection";
 pub(super) const SELECTION_CHANGED: &str = "skill_selection_changed";
 const SNAPSHOT_FIELDS: [&str; 4] = ["skills_version", "skills_asset", "skills_sha256", "skills"];
 
@@ -45,7 +45,10 @@ impl StepSkills {
     }
 
     pub(super) fn verify_selection(&self, history: &[JournalEvent]) -> Result<(), RpcError> {
-        verify_latest_selection(history, self.latest_selection_event_id)
+        verify_latest_selection(
+            latest_selection_event_id(history),
+            self.latest_selection_event_id,
+        )
     }
 
     fn permits_resource(&self, content: &SkillContent) -> bool {
@@ -110,10 +113,10 @@ fn latest_selection_event_id(history: &[JournalEvent]) -> Option<Uuid> {
 }
 
 pub(super) fn verify_latest_selection(
-    history: &[JournalEvent],
+    latest: Option<Uuid>,
     expected: Option<Uuid>,
 ) -> Result<(), RpcError> {
-    if latest_selection_event_id(history) != expected {
+    if latest != expected {
         return Err(
             problem("skill selection changed before the request snapshot")
                 .with_data(json!({"reason":SELECTION_CHANGED})),

@@ -1019,7 +1019,29 @@ fn independent_tool_asset_sources_survive_revoke_and_v36_reindex() {
         .persist_loaded_attachment_input(pending, &[image], &[])
         .unwrap();
     let item = json!([{"asset":asset,"media_type":"text/plain; charset=utf-8"}]);
+    let empty = settled_tool_result(
+        &mut store,
+        a,
+        "file.read",
+        "none",
+        json!([]),
+        json!({"text":"small"}),
+    );
+    assert_eq!(
+        session_artifacts::artifact_result_call(
+            &empty.kind,
+            empty.event_id,
+            &empty.payload,
+            &|r| store.read_asset(r)
+        ),
+        None
+    );
     let one = tool_result(&mut store, a, item.clone(), json!({}));
+    assert!(
+        session_artifacts::artifact_result_call(&one.kind, one.event_id, &one.payload, &|r| store
+            .read_asset(r))
+        .is_some()
+    );
     tool_result(&mut store, b, item, json!({}));
     let key = json!({"kind":"tool_artifact","source_id":one.event_id,"ordinal":0});
     // Recreate the last released on-disk schema while retaining the original journals, inputs and CAS.

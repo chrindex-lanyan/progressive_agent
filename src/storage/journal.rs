@@ -1177,8 +1177,12 @@ impl Storage {
         };
         let count = boundary.count;
         let owner = id.to_string();
-        let result_call =
-            super::session_artifacts::result_call(&draft.kind, draft.event_id, &draft.payload);
+        let result_call = super::session_artifacts::artifact_result_call(
+            &draft.kind,
+            draft.event_id,
+            &draft.payload,
+            &|reference| self.read_asset(reference),
+        );
         let mut witness = super::session_artifacts::CallEvidence::default();
         let matches = {
             let mut indexed = tx.prepare_cached(INDEXED_EVENT);
@@ -1987,16 +1991,21 @@ impl Storage {
         let digest = event_digest(last)?;
         let seq: u64 = last.seq.parse()?;
         let session_id = last.session_id.to_string();
-        let tool = super::session_artifacts::result_call(&last.kind, last.event_id, &last.payload)
-            .and_then(|call| {
-                let mut witness = super::session_artifacts::CallEvidence::default();
-                for event in &journal[..journal.len() - 1] {
-                    if super::session_artifacts::event_call(event) == Some(call) {
-                        witness.observe(event, call, true);
-                    }
+        let tool = super::session_artifacts::artifact_result_call(
+            &last.kind,
+            last.event_id,
+            &last.payload,
+            &|reference| self.read_asset(reference),
+        )
+        .and_then(|call| {
+            let mut witness = super::session_artifacts::CallEvidence::default();
+            for event in &journal[..journal.len() - 1] {
+                if super::session_artifacts::event_call(event) == Some(call) {
+                    witness.observe(event, call, true);
                 }
-                witness.observe(last, call, true)
-            });
+            }
+            witness.observe(last, call, true)
+        });
         let assets = self.workspace_assets();
         let tx = self.db.transaction()?;
         let to_index = if matches!(update, IndexUpdate::Append) {

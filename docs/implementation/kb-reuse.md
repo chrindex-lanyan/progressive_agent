@@ -2,6 +2,19 @@
 
 本文维护两级 KB 的提案、审核、复用和停机备份恢复契约。完整 KB/M4、真实 Provider 收益、工作区生命周期和平台交付由 [todo](todo.md) 跟踪；当前验证范围见[验证基线](validation.md)。
 
+
+<a id="host-global-library"></a>
+
+## 宿主共享的全局资料库
+
+工作台在选定任何工作区之前即可从设置中心打开全局资料库。显式授予读取或写入后，分类、条目和搜索直接使用宿主保存的内容。工作区 A 与 B 的全局操作使用同一资料库，自己的笔记、模型授权和工作记录仍属于各自工作区。独立 Core 由本进程管理资料库。Firefox 验收从空宿主创建分类，在两个工作区分别读取同一分类，并验证只读授权的写入结果。
+
+系统升级前，不同工作区可能各有一份名为 global 的旧库。先用仓库冷备工具取得宿主及来源备份，再用下列命令核对。每个来源各传一次 `--source-backup`。报告列出原标识和记录数，同名冲突同时列出双方的来源，条目另列正文摘要。需要生成候选数据库时追加 `--output 新目录`。复跑以已导入备份的摘要识别重复来源，实际切换点由操作者选择。[迁移工具](../../scripts/migrate_host_kb.py) · [冷备工具](../../scripts/offline_backup.py)
+
+```text
+python scripts/migrate_host_kb.py --host-backup HOST_BACKUP --source-backup WORKSPACE_A_BACKUP --source-backup WORKSPACE_B_BACKUP
+```
+
 ## 提案、审核与后续复用
 
 主模型的 KB 工具有 `kb.search`、`kb.item.get`、`kb.proposal.create`、`kb.category.list`、`kb.proposal.create_new`（当前运行时共 5 个；`kb.item.delete` 只在 `#[cfg(test)]` 的历史/测试路径保留，不是运行时模型工具），OpenAI-compatible wire 名称将点替换为下划线。模型新增和修改只创建 pending 提案，不能批准自己的修改；删除已有 active 条目只在历史/测试路径存在且须逐次人工确认，当前运行时模型没有删除工具；参数和边界见[模型工具契约](m1-contract.md#kb-model-tools)。成员开放读取（含分类分页）与已有、新建条目的待审提案；删除、审核和集合候选不开放。

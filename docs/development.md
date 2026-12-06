@@ -318,7 +318,7 @@ TMPDIR="$PWD/tmp" python3 -B scripts/release_rc_acceptance.py \
 
 ### 7.1 一键分层入口（推荐）
 
-[本地验证脚本](../scripts/verify_local.py)提供 4 个常用档和 2 个按需插件档。它只运行已有检查，不装依赖、不连外网。
+通用验证可以从 Linux 或 Windows 原生终端启动。在仓库根目录运行 `python -B scripts/verify_local.py --profile portable`。Linux 上的解释器也可写作 `python3`。这条命令检查文档、全部前端行为、静态渲染、验证工具和 DeepSeek 插件的本机回环协议。本批在两端以 Python 和 Node 26 实跑。Linux Core、工作区子进程、真实 Firefox 的端到端验收仍使用下面的 Linux 入口。若从另一台机器操作，SSH 可直接运行工作区内的 Python 命令。[验证入口](../scripts/verify_local.py)
 
 ~~~bash
 TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile fast      # fmt + clippy(-D warnings) + check_docs

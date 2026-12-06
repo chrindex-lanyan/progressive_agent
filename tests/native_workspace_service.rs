@@ -846,7 +846,18 @@ async fn host_kb_shares_content_and_keeps_client_grants_separate() {
         )
         .await;
     assert_eq!(preview["counts"]["items"], 1);
+    let usage = cli
+        .success(Some(&a), "kb.observe.summary", json!({"scope":"workspace"}))
+        .await;
     let plan = cli.success(Some(&a), "kb.merge.plan", json!({"source_scope":"workspace","target_scope":"global","expected_source_digest":preview["source_digest"]})).await;
+    let after_plan = cli
+        .success(Some(&a), "kb.observe.summary", json!({"scope":"workspace"}))
+        .await;
+    assert!(
+        after_plan["storage"]["estimated_bytes"].as_u64().unwrap()
+            > usage["storage"]["estimated_bytes"].as_u64().unwrap()
+    );
+
     let apply =
         json!({"job_id":plan["job"]["id"],"plan_digest":plan["job"]["plan_digest"],"confirm":true});
     let result = cli.success(Some(&a), "kb.merge.apply", apply.clone()).await;

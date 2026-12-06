@@ -1,4 +1,4 @@
-use super::{KbScope, KbService, RpcError, conflict, internal};
+use super::{KbScope, KbService, RpcError, conflict};
 
 type KbResult<T> = Result<T, RpcError>;
 use serde::{Deserialize, Serialize};
@@ -19,12 +19,21 @@ pub struct KbStorageUsage {
 }
 
 impl KbService {
+    fn quota_store(
+        &self,
+        scope: KbScope,
+    ) -> KbResult<std::sync::MutexGuard<'_, crate::storage::Storage>> {
+        if scope == KbScope::Global
+            && let Some(host) = &self.host_global
+        {
+            return host.store();
+        }
+        self.store()
+    }
+
     /// Returns the estimate and configured capacity for this library.
     pub fn storage_usage(&self, scope: KbScope) -> KbResult<KbStorageUsage> {
-        self.storage
-            .lock()
-            .map_err(|_| internal())?
-            .kb_storage_usage(scope)
+        self.quota_store(scope)?.kb_storage_usage(scope)
     }
 
     /// Trusted host configuration API (not an agent tool or client RPC).
@@ -38,9 +47,6 @@ impl KbService {
                 "KB storage limit must be positive",
             ));
         }
-        self.storage
-            .lock()
-            .map_err(|_| internal())?
-            .kb_set_storage_limit(scope, bytes)
+        self.quota_store(scope)?.kb_set_storage_limit(scope, bytes)
     }
 }

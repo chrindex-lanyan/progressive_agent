@@ -2486,6 +2486,11 @@ impl KbService {
             let workspace = store.kb_ensure_scope(KbScope::Workspace)?;
             if let Some(host) = &host_store {
                 store.host_global_scope_id = Some(host.kb_scope_id(KbScope::Global)?);
+                #[cfg(target_os = "linux")]
+                store.include_host_merge_accounting(host).map_err(|error| {
+                    log::error!("cannot bind knowledge base quota accounting: {error}");
+                    internal()
+                })?;
                 store.kb_prune_open_ledgers([workspace])?;
             } else {
                 let global = store.kb_ensure_scope(KbScope::Global)?;

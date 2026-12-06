@@ -66,7 +66,7 @@ mod revision_detail;
 mod revision_query;
 
 #[path = "kb_ledger.rs"]
-mod ledger;
+pub(super) mod ledger;
 #[path = "kb_quota.rs"]
 pub(super) mod quota;
 

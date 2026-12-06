@@ -577,9 +577,14 @@ async function readSessionDiskUsage(){
   try{
     const usage=await rpc.call('session.disk_usage',{session_id:ctx.session_id});
     if(diskUsageRequest!==ctx||!current(state,ctx))return;
-    status('session-disk-status','已统计 '+diskMiB(usage.estimated_bytes)
-      +' · 日志 '+diskMiB(usage.journal_bytes)+' · 附件与工具成果 '+diskMiB(usage.referenced_asset_bytes)
-      +'（'+usage.referenced_asset_count+' 个文件，已去重）');
+    const partial=usage.runtime_assets_complete===false;
+    const hasRuntime=Object.hasOwn(usage,'runtime_asset_bytes');
+    let text=(partial?'估算下限 ':hasRuntime?'估算合计 ':'日志与附件小计 ')+diskMiB(usage.estimated_bytes)
+      +' · 日志 '+diskMiB(usage.journal_bytes)
+      +' · 附件与工具成果 '+diskMiB(usage.referenced_asset_bytes)+'（'+usage.referenced_asset_count+' 个文件）';
+    if(hasRuntime)text+=' · 模型与运行资产 '+diskMiB(usage.runtime_asset_bytes)+'（'+usage.runtime_asset_count+' 个文件）';
+    if(partial)text+='。本次已扫描 '+diskMiB(usage.scanned_journal_bytes)+' / '+diskMiB(usage.journal_bytes)+' 日志，仍有运行资产未统计。';
+    status('session-disk-status',text);
   }catch(error){
     if(diskUsageRequest===ctx&&current(state,ctx))onError(error,'session-disk-status');
   }finally{

@@ -2323,6 +2323,9 @@ async fn retry_reuses_body_clock_and_counts_new_attempt() {
             .count(),
         2
     );
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["usage"]["cumulative"]["recorded_retry_requests"], 1);
+    assert_eq!(state["usage"]["cumulative"]["requests"], 2);
     let requests = f.mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0], requests[1]);

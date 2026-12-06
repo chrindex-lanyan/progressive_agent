@@ -1682,6 +1682,9 @@ impl RuntimeService {
                         "reused",
                     ],
                 ),
+                "model.request.started" if crate::budget::retry_identity(p).is_some() => {
+                    fields(p, &["attempt_id", "run_id", "attempt"])
+                }
                 "budget.opened" | "budget.admitted" | "budget.settled" => p.clone(),
                 "run.started" => {
                     first_run.get_or_insert_with(|| (seq, fact(event, Value::Null)));

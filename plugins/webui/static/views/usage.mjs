@@ -381,10 +381,33 @@ export function cumulativeView(value) {
   if (!c) return {visible:false, counts:'', tokens:'', cost:''};
   const limit = v => v === null ? '未设置' : tokenText(v);
   const cost = Array.isArray(c.cost_estimates) ? c.cost_estimates.filter(v => typeof v?.currency === 'string' && /^[A-Z]{3}$/.test(v.currency) && typeof v.total === 'number' && Number.isFinite(v.total) && v.total >= 0).map(v => v.currency + ' ' + v.total.toFixed(6)).join('；') : '';
+  const purposes = {main:'主模型',context_summary:'摘要',auto_approval:'自动审批',member:'团队成员',
+    subagent:'子代理',kb_organization:'资料库整理'};
+  const registered = objectValue(c.by_purpose);
+  const breakdown = registered && Object.entries(purposes)
+    .filter(([key]) => Number.isSafeInteger(registered[key]) && registered[key] > 0)
+    .map(([key, label]) => label + ' ' + tokenText(registered[key])).join('、');
+  const counts = ['累计请求 ' + tokenText(c.requests) + ' / ' + limit(c.max_requests),
+    '未结算 ' + tokenText(c.pending_requests)];
+  if (registered) {
+    if (breakdown) counts.push('按请求 ID 登记 · ' + breakdown);
+    counts.push('失败 ' + tokenText(c.failed_requests) + '，未发出 ' + tokenText(c.not_sent_requests));
+  }
+  if (c.recorded_retry_requests != null) {
+    counts.push('已登记主模型/自动审批重试 ' + tokenText(c.recorded_retry_requests) + '（已计入请求）。其他用途和旧记录缺少可区分的重试序号。供应方内部传输重试未记录，任务重派见成员运行');
+  }
+  const tokens = ['已报告词元 ' + tokenText(c.reported_tokens), '预留/估算 ' + tokenText(c.estimated_tokens),
+    '预算计量 ' + tokenText(c.charged_tokens) + ' / ' + limit(c.max_tokens),
+    '用量未知的请求 ' + tokenText(c.unknown_usage_requests)];
+  if (c.legacy_requests != null) {
+    counts.push('启用预算前结转 ' + tokenText(c.legacy_requests) + ' 个请求');
+    if (c.legacy_reported_tokens != null) tokens.push('预算前记录已报告 ' + tokenText(c.legacy_reported_tokens)
+      + ' 词元，用量未知 ' + tokenText(c.legacy_unknown_usage_requests) + ' 个请求');
+  }
   return {
     visible:true,
-    counts:'累计请求 ' + tokenText(c.requests) + ' / ' + limit(c.max_requests) + '（含重试、摘要、审批及成员）；未结算 ' + tokenText(c.pending_requests),
-    tokens:'已报告词元 ' + tokenText(c.reported_tokens) + '；预留/估算 ' + tokenText(c.estimated_tokens) + '；预算计量 ' + tokenText(c.charged_tokens) + ' / ' + limit(c.max_tokens) + '；用量未知的请求 ' + tokenText(c.unknown_usage_requests),
+    counts:counts.join('；'),
+    tokens:tokens.join('；'),
     cost:c.cost_status === 'estimated' && cost ? '估算费用：' + cost + '（按请求时单价，非账单）' : '费用未知：缺少完整用量数据 或对应价格。',
   };
 }

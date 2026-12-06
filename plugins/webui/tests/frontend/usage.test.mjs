@@ -454,13 +454,15 @@ test('large usage counts and cumulative budgets preserve all exact values and cu
   const usage = clone(fullUsage);
   usage.requests=12000;usage.missing_usage=10001;
   usage.budget.configured_context_budget_tokens=1000000;
-  usage.cumulative={requests:12000,max_requests:20000,pending_requests:2,reported_tokens:39736008,estimated_tokens:12000,charged_tokens:39748008,max_tokens:100000000,unknown_usage_requests:1,cost_status:'estimated',cost_estimates:[{currency:'USD',total:12345.123456}]};
+  usage.cumulative={requests:12000,max_requests:20000,pending_requests:2,failed_requests:4,not_sent_requests:2,recorded_retry_requests:6,by_purpose:{main:8,member:3},legacy_requests:11989,legacy_reported_tokens:37,legacy_unknown_usage_requests:1,reported_tokens:39736008,estimated_tokens:12000,charged_tokens:39748008,max_tokens:100000000,unknown_usage_requests:1,cost_status:'estimated',cost_estimates:[{currency:'USD',total:12345.123456}]};
   const f=fixture(t,{usage});
   assert.equal(f.node('usage-requests').textContent,'模型响应：1.2万（12,000）');
   assert.equal(f.node('usage-missing').textContent,'缺少可用用量数据 的响应：1万（10,001）');
   assert.equal(f.node('usage-summary-badge').textContent,'1.2万（12,000） 次');
   assert.ok(f.node('usage-source').textContent.includes('人工输入上限：100万（1,000,000）'));
   assert.ok(f.node('usage-cumulative-counts').textContent.includes('1.2万（12,000） / 2万（20,000）'));
+  assert.match(f.node('usage-cumulative-counts').textContent,/按请求 ID 登记 · 主模型 8、团队成员 3.*失败 4，未发出 2.*重试 6.*缺少可区分的重试序号/);
+  assert.match(f.node('usage-cumulative-tokens').textContent,/预算前记录已报告 37 词元，用量未知 1 个请求/);
   for(const exact of ['39,736,008','12,000','39,748,008','100,000,000'])assert.ok(f.node('usage-cumulative-tokens').textContent.includes('（'+exact+'）'));
   assert.equal(f.node('usage-cumulative-cost').textContent,'估算费用：USD 12345.123456（按请求时单价，非账单）');
 });

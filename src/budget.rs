@@ -196,6 +196,17 @@ pub(crate) struct Settlement {
     pub usage: Option<Value>,
 }
 
+// Only the engine's explicit, zero-based retry ordinal establishes a retry.
+pub(crate) fn retry_identity(payload: &Value) -> Option<(Uuid, Uuid)> {
+    if payload.get("attempt")?.as_u64()? == 0 {
+        return None;
+    }
+    Some((
+        payload.get("attempt_id")?.as_str()?.parse().ok()?,
+        payload.get("run_id")?.as_str()?.parse().ok()?,
+    ))
+}
+
 #[derive(Default)]
 pub(crate) struct Ledger {
     pub opened: bool,
@@ -374,6 +385,20 @@ impl Ledger {
     }
 
     pub(crate) fn projection(&self, settings: &BudgetSettings, history: &[JournalEvent]) -> Value {
+        // Admission and start records have independent identities and may be read
+        // in either order. Count each matching admission once, including replays.
+        let retries = history
+            .iter()
+            .filter(|event| event.kind == "model.request.started")
+            .filter_map(|event| retry_identity(&event.payload))
+            .filter(|(id, run)| {
+                self.requests.get(id).is_some_and(|(admission, _)| {
+                    admission.run_id == *run
+                        && matches!(admission.purpose.as_str(), "main" | "auto_approval")
+                })
+            })
+            .map(|(id, _)| id)
+            .collect::<HashSet<_>>();
         let mut reported = self.legacy.reported_tokens;
         let mut unknown = self.legacy.unknown_usage_requests;
         let mut estimated = 0u64;
@@ -434,7 +459,8 @@ impl Ledger {
             .find(|e| e.kind == "run.finished" || e.kind == "run.interrupted");
         json!({
             "scope":"session_lifetime_including_members", "requests":self.request_count(),
-            "legacy_requests":self.legacy.requests, "reported_tokens":reported,
+            "legacy_requests":self.legacy.requests, "legacy_reported_tokens":self.legacy.reported_tokens,
+            "recorded_retry_requests":retries.len(), "reported_tokens":reported,
             "charged_tokens":self.charged_tokens(), "estimated_tokens":estimated,
             "unknown_usage_requests":unknown, "legacy_unknown_usage_requests":self.legacy.unknown_usage_requests,
             "pending_requests":pending, "failed_requests":failed, "not_sent_requests":not_sent,

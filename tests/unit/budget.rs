@@ -66,6 +66,46 @@ fn concurrent_reservations_and_missing_usage_never_spend_twice() {
 }
 
 #[test]
+fn observed_retries_match_unique_admissions_across_evidence_order() {
+    let mut a = admission();
+    a.max_tokens = None;
+    let mut member = a.clone();
+    member.request_id = Uuid::new_v4();
+    member.purpose = "member".into();
+    let retry = |id, run, ordinal| {
+        event(
+            "model.request.started",
+            json!({"attempt_id":id,"run_id":run,"attempt":ordinal}),
+        )
+    };
+    let mut history = vec![
+        retry(a.request_id, a.run_id, 1),
+        opened(),
+        event("budget.admitted", json!(a)),
+        event("budget.admitted", json!(member)),
+        retry(member.request_id, member.run_id, 1),
+        retry(Uuid::new_v4(), a.run_id, 2),
+        retry(a.request_id, Uuid::new_v4(), 2),
+        event(
+            "model.request.started",
+            json!({"attempt_id":member.request_id}),
+        ),
+    ];
+    let ledger = Ledger::from_events(&history).unwrap();
+    let projection = ledger.projection(&BudgetSettings::default(), &history);
+    assert_eq!(projection["recorded_retry_requests"], 1);
+    assert_eq!(projection["requests"], 2);
+    assert_eq!(projection["charged_tokens"], 240);
+    assert_eq!(projection["by_purpose"], json!({"main":1,"member":1}));
+    let count = |history: &[JournalEvent]| {
+        ledger.projection(&BudgetSettings::default(), history)["recorded_retry_requests"].clone()
+    };
+    assert_eq!(count(&history[1..]), 0);
+    history.push(retry(a.request_id, a.run_id, 1));
+    assert_eq!(count(&history), 1);
+}
+
+#[test]
 fn settlement_releases_reservation_and_frozen_price_is_used() {
     let a = admission();
     let history = vec![

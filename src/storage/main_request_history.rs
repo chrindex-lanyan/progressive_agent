@@ -73,6 +73,7 @@ impl Storage {
         let mut deferred = Vec::new();
         let mut notices = HashSet::new();
         let mut exact = false;
+        let mut recall_runs = HashSet::new();
         let mut file = self.visit_observed_file(session, |offset, end, mut event| {
             if !exact {
                 exact = crate::root_images::has_root_image_evidence(&event)
@@ -84,11 +85,21 @@ impl Storage {
                     || event
                         .payload
                         .get(crate::projection::shared_images::MARKER)
-                        .is_some()
-                    || (event.kind == "tool.intent"
-                        && event.payload["plan"]["name"]
-                            .as_str()
-                            .is_some_and(|name| crate::recall::NAMES.contains(&name)));
+                        .is_some();
+                if event.kind == "tool.intent"
+                    && event.payload["plan"]["name"]
+                        .as_str()
+                        .is_some_and(|name| crate::recall::NAMES.contains(&name))
+                {
+                    if let Some(run) = event.payload["run_id"]
+                        .as_str()
+                        .and_then(|run| Uuid::parse_str(run).ok())
+                    {
+                        recall_runs.insert(run);
+                    } else {
+                        exact = true;
+                    }
+                }
                 if matches!(
                     event.kind.as_str(),
                     crate::context::CLOCK_NOTICE_EVENT | crate::progress::REMINDER_EVENT
@@ -112,25 +123,40 @@ impl Storage {
                 row.restore(&mut file, &mut history[row.index])
                     .map_err(storage_error)?;
             }
-        } else if checkpoint_enabled {
-            // live_checkpoint selects the last main snapshot or a predecessor it names.
-            // Restore that chain alone. The usual projector still authenticates the links,
-            // their order, the exact suffix, covered bytes and request/summary digests.
-            let mut cursor = history
-                .iter()
-                .rposition(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main");
-            while let Some(index) = cursor {
+        } else if checkpoint_enabled || !recall_runs.is_empty() {
+            // A recall view may select an earlier main snapshot only in its own run.
+            // Both it and the live view may name earlier L2 donors across runs.
+            let mut latest = checkpoint_enabled;
+            let mut ancestors = HashSet::new();
+            for index in (0..history.len()).rev() {
+                if !latest && ancestors.is_empty() && recall_runs.is_empty() {
+                    break;
+                }
+                let event = &history[index];
+                let main = event.kind == "request.snapshot" && event.payload["purpose"] == "main";
+                let current = main && std::mem::take(&mut latest);
+                let recalled = main
+                    && !recall_runs.is_empty()
+                    && event.payload["run_id"]
+                        .as_str()
+                        .and_then(|run| Uuid::parse_str(run).ok())
+                        .is_some_and(|run| recall_runs.contains(&run));
+                if !ancestors.remove(&event.event_id) && !current && !recalled {
+                    continue;
+                }
                 if let Ok(row) = deferred.binary_search_by_key(&index, |row| row.index) {
                     deferred[row]
                         .restore(&mut file, &mut history[index])
                         .map_err(storage_error)?;
                 }
-                cursor = history[index]
+                if let Some(parent) = history[index]
                     .payload
                     .get(crate::projection::CHECKPOINT_FIELD)
                     .and_then(Value::as_str)
                     .and_then(|id| Uuid::parse_str(id).ok())
-                    .and_then(|id| history[..index].iter().rposition(|e| e.event_id == id));
+                {
+                    ancestors.insert(parent);
+                }
             }
         }
         Ok(history)

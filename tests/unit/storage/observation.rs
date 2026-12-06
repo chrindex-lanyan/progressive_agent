@@ -480,6 +480,13 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
     let ids = json!([user.event_id, notice.event_id]);
     let mut payload = json!({"purpose":"main","context_event_ids":ids});
     let older = append(&mut store, "request.snapshot", payload.clone());
+    let recall_run = Uuid::new_v4();
+    let target = append(
+        &mut store,
+        "request.snapshot",
+        json!({"purpose":"main","run_id":recall_run,"context_event_ids":ids}),
+    );
+
     let anchor = append(&mut store, "request.snapshot", payload.clone());
     payload[crate::projection::CHECKPOINT_FIELD] = json!(anchor.event_id);
     let next = append(&mut store, "request.snapshot", payload.clone());
@@ -499,6 +506,24 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
     for original in [anchor, next, last] {
         assert_eq!(find(original.event_id).payload, original.payload);
     }
+    assert!(
+        find(summary.event_id)
+            .payload
+            .get("covered_event_ids")
+            .is_none()
+    );
+    append(
+        &mut store,
+        "tool.intent",
+        json!({"run_id":recall_run,"plan":{"name":"context.search"}}),
+    );
+    let scoped = store.main_request_history(session, true).unwrap();
+    let find = |id| scoped.iter().find(|e| e.event_id == id).unwrap();
+    assert_eq!(find(target.event_id).payload, target.payload);
+    assert_eq!(
+        find(older.event_id).payload["context_event_ids"],
+        json!([notice.event_id])
+    );
     assert!(
         find(summary.event_id)
             .payload

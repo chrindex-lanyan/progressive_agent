@@ -1,5 +1,5 @@
 //! Token-authenticated HTTP and managed control transports owned by this preset plugin.
-use crate::login_limiter::LoginLimiter;
+use crate::{document_viewer, login_limiter::LoginLimiter};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -418,6 +418,7 @@ struct Session {
     last_seen: Mutex<Instant>,
     events: broadcast::Sender<Value>,
     closed: CancellationToken,
+    viewer: Arc<document_viewer::Client>,
 }
 struct App {
     bridge: Arc<Bridge>,
@@ -572,6 +573,7 @@ impl App {
             last_seen: Mutex::new(Instant::now()),
             events,
             closed: CancellationToken::new(),
+            viewer: Arc::default(),
         });
         self.sessions
             .lock()
@@ -932,6 +934,17 @@ fn parse_business_request(body: &[u8]) -> Result<Value, Value> {
     Ok(value)
 }
 async fn dispatch(app: Arc<App>, session: Arc<Session>, request: Value) -> Result<Value, RpcError> {
+    document_viewer::dispatch(
+        session.viewer.clone(),
+        None,
+        session.closed.clone(),
+        request,
+        move |request| forward(app.clone(), session.clone(), request),
+    )
+    .await
+}
+
+async fn forward(app: Arc<App>, session: Arc<Session>, request: Value) -> Result<Value, RpcError> {
     if session.closed.is_cancelled() {
         return Err(offline());
     }

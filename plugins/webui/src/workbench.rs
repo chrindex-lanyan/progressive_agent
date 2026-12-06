@@ -16,6 +16,7 @@ const MAX_BROWSER_SESSIONS: usize = 32;
 struct BrowserSession {
     last_seen: Mutex<Instant>,
     closed: CancellationToken,
+    viewer: Arc<document_viewer::Client>,
     connection: tokio::sync::Mutex<Option<Arc<Connection>>>,
 }
 
@@ -134,6 +135,26 @@ async fn dispatch(
     workspace: Option<Uuid>,
     request: Value,
 ) -> Result<Value, RpcError> {
+    if workspace.is_none() {
+        return forward(connection, session, ttl, workspace, request).await;
+    }
+    document_viewer::dispatch(
+        session.viewer.clone(),
+        workspace,
+        session.closed.clone(),
+        request,
+        move |request| forward(connection.clone(), session.clone(), ttl, workspace, request),
+    )
+    .await
+}
+
+async fn forward(
+    connection: Arc<Connection>,
+    session: Arc<BrowserSession>,
+    ttl: Duration,
+    workspace: Option<Uuid>,
+    request: Value,
+) -> Result<Value, RpcError> {
     if !session.alive(ttl, false) {
         return Err(offline());
     }
@@ -219,6 +240,7 @@ async fn login(
     let session = Arc::new(BrowserSession {
         last_seen: Mutex::new(Instant::now()),
         closed,
+        viewer: Arc::default(),
         connection: tokio::sync::Mutex::new(Some(connection)),
     });
     let mut sessions = host.sessions.lock().unwrap();

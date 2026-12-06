@@ -105,6 +105,7 @@ fn fixture_session(seen: Instant) -> Arc<Session> {
         last_seen: Mutex::new(seen),
         events,
         closed: CancellationToken::new(),
+        viewer: Arc::default(),
     })
 }
 

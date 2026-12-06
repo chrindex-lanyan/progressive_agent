@@ -212,23 +212,7 @@ fn document_upload_migrates_schema24_and_pages_stable_inputs_without_provider() 
     let old = store
         .enqueue_input(session, Uuid::new_v4(), "existing text")
         .unwrap();
-    store
-        .db
-        .execute_batch(
-            "DROP TRIGGER attachment_grants_session_inactive;
-        DROP TRIGGER attachment_grants_session_retirement;
-        DROP TRIGGER attachment_grants_workspace_inactive;
-        DROP TABLE attachment_grants;
-        DROP TRIGGER session_history_grants_session_retired;
-        DROP TRIGGER session_history_grants_workspace_retired;
-        DROP TABLE session_history_grants;
-        DROP TABLE session_team_modes;
-        DROP TABLE IF EXISTS team_task_claims;
-        DROP INDEX IF EXISTS team_task_claims_team;
-        DROP TABLE input_documents;
-        DROP INDEX inputs_session_id_identity;
-        PRAGMA user_version=24;",
-        )
+    crate::storage::legacy_schema::demote_schema_to(&store.db, 24, "PRAGMA user_version=24;")
         .unwrap();
     assert!(store.list_inputs(session).unwrap()[0].documents.is_empty());
     drop(store);

@@ -2385,24 +2385,12 @@ fn existing_v12_reopen_backfills_counted_without_changing_legacy_rows() {
             ],
         )
         .unwrap();
-    storage
-        .db
-        .execute_batch(
-            "DROP TRIGGER attachment_grants_session_inactive;
-             DROP TRIGGER attachment_grants_session_retirement;
-             DROP TRIGGER attachment_grants_workspace_inactive;
-             DROP TABLE attachment_grants;
-             DROP INDEX input_documents_sha256;
-             DROP TRIGGER session_history_grants_session_retired;
-             DROP TRIGGER session_history_grants_workspace_retired;
-             DROP TABLE session_history_grants;
-             DROP TABLE session_team_modes;
-             DROP TABLE IF EXISTS team_task_claims;
-             DROP INDEX IF EXISTS team_task_claims_team;
-             ALTER TABLE team_member_tool_calls DROP COLUMN counted;
-             DROP TABLE retired_operation_ids; DROP TABLE session_retirements; DROP TABLE workspace_bindings; DROP INDEX workspaces_one_active_path; DROP TABLE workspace_actions; ALTER TABLE workspaces DROP COLUMN lifecycle; ALTER TABLE workspaces DROP COLUMN revision; ALTER TABLE inputs DROP COLUMN images_json; DROP TABLE IF EXISTS input_documents; DROP INDEX IF EXISTS inputs_session_id_identity; PRAGMA user_version=12;",
-        )
-        .unwrap();
+    crate::storage::legacy_schema::demote_schema_to(
+        &storage.db,
+        12,
+        "ALTER TABLE team_member_tool_calls DROP COLUMN counted; PRAGMA user_version=12;",
+    )
+    .unwrap();
     drop(storage);
 
     let storage =

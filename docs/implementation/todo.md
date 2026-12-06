@@ -14,61 +14,26 @@
 
 ## 2. 持续开发目标板
 
-本轮以 Linux 上能实际承担个人开发任务为目标。先补操作者能用的功能，修复正常任务可遇到的旧库问题，删除只有测试在使用的退役实现。超长会话同时考察常驻量的增长和响应时间。真实项目试用、所选模型的交付质量及费用由操作者亲自判断。
-
-2026-12-07 的产品决定。PDF、Office 和图片的查看归 WebUI 及相应展示插件。默认在浏览器所在设备取得原件，用系统应用打开。内置页面预览是独立选项，安装依赖要由操作者确认。Core 负责会话、来源、读取权限和原件字节，模型需要读取或编辑文档时使用文档工具插件。检查现有预览调度归属时同时看 [WebUI 文档操作](../../plugins/webui/static/artifacts.mjs)、[现有预览 RPC](../../src/pdf_preview.rs) 与 [Python 文档工具](../../plugins/python-documents/run.py)。
-
-团队只读观测已完成。已有回执提供的指标按实际覆盖展示，缺字段显示数据缺失。真实模型的时延、缓存、重试及计费表现归操作者验收。对照本机 `reference/deepseek-harness/packages/subagent/`、`packages/team/`、`packages/deliverables/tool-present/` 后复核附件和团队操作流程。入站 SSH Channel 与 Java Desktop 已取消。
-
-**检查的成本要与错误后果相称。** 持久写入要处理真实会遇到的中断、重试和并发。只读的会话用量估算使用会话范围、固定读取边界、普通文件大小和基本记录检查即可，避免每次显示一个近似值都重做整卷校验。评审重复检查时写明它能防住哪一种实际故障、用户会损失什么以及已有入口是否已经核对。长期内存的设计以当前任务的工作集为准，旧原文留在磁盘。性能判断区分系统页缓存、进程内解码对象和分配器空闲页，也核对响应。关键代码和原理见[Core 的内存取舍](harness-memory-and-latency.md#memory-approach)与[会话统计](sessions.md#disk-usage)。
-
-上一轮集成版 `fada0be` 使用本机回环模型，经真实 Core 完成单文件修复与跨文件修改。两项任务的原测试、审批记录及回放均通过，合计 1.725 秒。完整浏览器回归通过 539 项检查，单项跨区模型读取及其他原件操作通过 64 项检查。原始报告在 `tmp/harness-baseline-step-mq9s725h/report.json`、`tmp/ui-smoke-webui-step-sibling-mq9s725h/report.json` 和 `tmp/active-core-window-mq9s725h/step-cross-six.log`。
-
-最新功能版 `8367419` 的正式 Linux 静态包通过了实际解压、两个编码项目、四种模型协议、重启和会话存储估算。404 轮旧会话从原先的 73.46 MiB 日志小计修正为 295.81 MiB 总估算。同 worker 并发新建会话 18 毫秒。运行时也跳过了空输入消费，两个普通长回合各少做一次约 74 MiB 的读取。包和报告在 `tmp/musl-release-8367419/`，Linux 和 Windows 脚本、公开 RPC 及浏览器的本批证据在 `tmp/personal-linux-followup-dxv1lzsn/`。[启动与可用性](harness-readiness-20261206.md)
-
-工作区通过 `ssh 9700x_vm` 进入，绝对根为 `/home/lanyan/gitcode/progressive_agent`，当前开发分支为 `devel-cxy-scripts`。接手先在该根核对 `git status --short --branch` 和 `git log -1 --oneline`，再按下表选择一个批次。`tmp/progressive-agent-handoff.md` 记录已决定的存量边界，随本机工作区保存。
-
-前一批自 `03164a4` 起交付成员失败定位、用量、收件恢复、日常看板分页与旧资料库启动清理。以下计划以 `728105a` 为本批基线。
-
-前批验证和保留的兼容样例见 `tmp/dev-batch-three-41g944uw/final-checks.json`。`4e0c65f` 是上一轮功能验收点，证据在 `tmp/linux-completion-8975w3_2/final-checks.json`。本轮性能和产品验证在 `tmp/active-core-window-mq9s725h/`、`tmp/active-context-pair-5b991or_/` 与 `tmp/runtime-view-wgxaet8u/REPORT.md`。
+本轮以 Linux 个人编码为目标。在 `ssh 9700x_vm` 的 `/home/lanyan/gitcode/progressive_agent`、`devel-cxy-scripts` 分支开发。先核对 `tmp/progressive-agent-handoff.md` 与本表，再按用户操作成批实现、审查和验收。主线包括文件修改、测试、重启续做和得到可使用的成果。真实项目和真实模型的交付质量、耗时及费用由操作者试用。
 
 ### 当前 Linux 交付计划
 
-本轮基线 `728105a`。Linux 日常开发优先，Windows 原生移植、OpenHarmony 适配及 macOS 历史决定见平台矩阵。用户亲自做真实项目试用。并行实现以下实用功能，汇总复核后回到正式工作台验收。
-
-| 工作 | 用户能验收的结果 | 首要参考 |
+| 状态 | 操作者能做什么 | 当前证据与后续工作 |
 | --- | --- | --- |
-| 原图与工具成果共享 | 已在两个托管工作区用独立 Firefox 登录分别核对 PNG、DOCX、XLSX、PPTX、PDF 和工具文本的逐件下载、撤销及审计。同区接收主模型可从历史工具读取指定文本，用 document.inspect 读指定文档；PNG、JPEG 只在紧随获准读取的视觉请求中带入原像素 | [原件来源](../../src/storage/workbench_assets.rs)、[视觉投影](../../src/projection/shared_images.rs)、[主会话选择](../../src/history_access/selected.rs)、`tmp/h07-asset-sharing-expttbgn/cross-six.json`、`tmp/h07-main-model-sgew/document-public.json` |
-| 宿主共享资料库 | 空工作台及不同工作区已共享同一全局库。跨范围合并、模型整理、旧任务查询与同一范围配额已验收。合并版在两个旧冷备上验证原 ID、私有隔离、同名冲突和重复迁移 | [资料库与旧库](kb-reuse.md#host-global-library)、[迁移入口](../../scripts/migrate_host_kb.py)、`tmp/host-kb-share-3d49c40n/` |
-| 活跃长会话 | 同一 404 轮来源恢复后第三轮峰值由 467 降至 280 MiB，三轮响应中位 9.23 → 8.49 秒。单独优化主快照写入又减少 17%–18% 写系统调用。跟踪同一个进程的长期增长与工具响应 | [恢复和对照](harness-memory-and-latency.md#active-main-history)、`tmp/active-context-pair-5b991or_/`、`tmp/active-core-window-mq9s725h/` |
-| 查看当前会话的存储占用 | 已交付。打开或刷新时汇总日志、附件、工具成果、直接模型与运行资产。按会话去重，超大日志可显示下限。404 轮的正式包查询 280 毫秒，在普通 Firefox 两工作区和重复图片提交的真实文件上均已核对 | [用户需求](../requirement/harness-functional-requirements.md) · [统计口径](sessions.md#disk-usage) · [统计实现](../../src/storage/journal_usage.rs) · [会话工具](../../plugins/webui/static/app.mjs) |
-| 遗留缺陷 | 归档列表和详情的保留期限、设置冲突标记、被新输入抢占的自动目标预算、插件协议输出、KB 比例均已有修复。切换已浏览聊天卡只读对应字节范围 | [缺陷台账](../defects.md)、[目标运行](../../src/runtime/runner.rs)、[预览读数](harness-memory-and-latency.md#switch-transcript-cards) |
-| 验收与删减 | Linux 与 Windows 原生运行同一 `portable` 档。打包命令参数、归档内容与费用核对使用 Python 验证，不依赖 Bash。删除两个和已有包验收重合的用例。Linux 的进程、文件权限、SSH 与发布门禁仍在 Linux 上实跑 | [Python 验证入口](../../scripts/verify_local.py) · [功能需求](../requirement/harness-functional-requirements.md) |
-
-2026-12-06，操作者明确授权这一条跨区模型路径。用户在 A 选择一项 `file.read` 文本成果并确认后，只有 B 的指定主会话可以在这一次逻辑读取中分页取回该成果。分页共用同次确认，保留源文件成果标识、字节范围、总长度和撤销能力。验收在两个真实托管 worker 上进行，核对后续页与原字节、撤销后的结果和两条会话的归属。
-
-长程任务在累计第 389 轮出现的一处中断已修复。旧版对停库副本重复失败，新版连续完成 16 轮，累计 404 轮成功。同一份 306 轮历史的状态和非空聊天页已经逐项比过返回指纹，重复打开非空页约 2.2–2.4 毫秒。现行版本已在旧上限 4,096 条后推进到第二代检查点，并在重启后继续工作。相同活动量下的长程 RSS 趋势仍需跟踪。[状态与聊天页](harness-memory-and-latency.md#mixed-history-pages) [原会话续跑](harness-memory-and-latency.md#long-session-resume)
+| 已交付 | 让模型改项目并验证 | 同一主会话运行原项目测试，读到退出 1 和断言，读取并修改源文件，再运行同一测试读到退出 0。固定双任务另一项覆盖跨文件修改。原项目测试字节保持一致。`tmp/personal-edit-test-4q271epd/revised-two-tasks.json` |
+| 已交付 | 直接在自己的设备打开原件 | Firefox 一键取得 PDF、DOCX、XLSX、PPTX 的原字节、正确后缀和 MIME。浏览器按用户设置在本机打开；切会话取消迟到下载。图片查看沿用浏览器。[附件操作](sessions.md#attachment-workflow) |
+| 本批实现 | 在 WebUI 内按需看一页文档 | WebUI 与展示插件负责选文件、翻页和渲染，依赖经操作者确认安装。Core 负责原件身份、所属会话、访问权限及分页字节。模型解析或编辑文档使用独立文档工具。发布包内 `scripts/setup_documents.py` 分为 `pdf`、`office` 和 `tools` 三种用途。 |
+| 已交付 | 在工作区之间交接一件成果 | 六类原件可由接收者下载。同区主模型可按需读所选材料；用户批准的一项跨区 `file.read` 文本可供指定主模型一次分页读完，撤回后停止后续读取。其他组合等待真实用例。[授权边界](sessions.md#managed-single-text) |
+| 已交付 | 给成员分工并查看结果 | 主会话派任务，成员做事、发消息、交结果，主会话验收；任务板和等待按需使用。用量显示数值及覆盖，缺数据时标明缺失。真实模型表现列入第 5 节。[操作图与 DSH 对照](team-observation.md#team-workflow) |
+| 已交付 | 查看会话磁盘占用 | 会话工具按需估算日志、附件与直接模型/运行资产。404 轮旧会话约 295.81 MiB，正式包查询约 280 毫秒。超时返回已扫描下界。[统计口径](sessions.md#disk-usage) |
+| 已交付 | 共用宿主资料库与各自的私有资料 | 两个工作区与两套旧库副本已核对记录身份和迁移结果。存量生产库的迁移时点由操作者决定。[资料库](kb-reuse.md#host-global-library) |
+| 继续跟踪 RT-19 | 在同一 Core 里长期续做 | 404 轮历史可重启、读旧原文并继续开发。两档相同当前主请求已验证可减少重建工作。固定活动量的长期内存平台仍待证实，同时记录逻辑读和响应。[内存与响应](harness-memory-and-latency.md#memory-approach) |
 
 ### 已验收的交付和接下来的工作
 
-| 状态 | 操作者关心的事 | 验收结果或下一项可验证工作 |
-| --- | --- | --- |
-| 已交付 | A 选择一项 `file.read` 文本，B 的指定主模型在一次授权内接着读 | B 的主会话由回环模型驱动，实机上一轮读完 108,016 字节的 27 页。另一条授权在第 1 页后撤回，第 2 页未进入模型。两端来源、六类人工下载、第二登录和重启均已核对。`tmp/linux-completion-8975w3_2/cross-six-4e0c65f.log` |
-| 已交付 | 对长会话生成可继续推进的摘要 | 已跨过原先固定的 4,096 条来源，第二代检查点重启后再跑 8 个真实文件工具回合。旧原文可按 ID 找回，导出的所有 29 份模型请求均可离线重建。[同库实测与边界](harness-memory-and-latency.md#rolling-checkpoints) |
-| 已交付 | 对很大的会话尝试导出或查询旧导出编号 | 达到既有包上限后释放正文并继续核验。80 MiB 历史的首次峰值约 63 MiB，旧收据查询约 32 MiB，普通小包的字节和原有操作状态保持兼容。[正式构建对照](harness-memory-and-latency.md#bounded-session-export) |
-| 持续跟踪，P2 | 活动窗口不变时的常驻增长和响应 | 已对齐主请求、原文件和近期窗口，比较 306、404 轮来源以及两个同时活动的工作区。过高的物理遍历次数仍会随日志变大而拖慢继续开发。整卷预检、快照、技能冻结与写入需按调用时点核对。[实测](harness-memory-and-latency.md#active-main-history) · [缺陷 RT-19](../defects.md#p2-def-rt-19-长任务持续写读时-core-的常驻内存增长) |
-| 日常维护 | 批量修复，删除重复实现与自证检查 | 已删未用前端导出、重复入口及源码文案断言。最近一批图像、技能、自动化测试净减 18 行，真实浏览器四项行程完成 109 项检查。用原项目测试、真实浏览器交互、Rust 和跨平台 Python 门禁复核。[本批增减与验收](harness-readiness-20261206.md) |
-| 操作者验收或另定范围 | 自有项目和真实模型的交付质量、返工和费用，专用产品 SSH，旧资料切换 | [真实试用条件](#real-acceptance-readiness)列出各自前置。团队扩权、跨区图像/文档模型读取和 Windows Core 见[后续功能](#next)，存量按[已决定的顺序](../tier3-slimming-plan.md)处理。 |
+最新基线、打包位置和证据见[可用性核查](harness-readiness-20261206.md)。下一批集中于 RT-19 有实际开销的读取，以及真实使用反馈指出的工作流缺口。基本检查服务于防止误写、丢更新和错发资料。文件写入保留旧版本冲突处理和落盘同步，正常写完的文件按已同步的 inode 和长度确认。只读的磁盘估算使用固定读取范围和普通文件大小。
 
-加入磁盘统计前的 `fada0be` 使用同一 64k 预算和一个 worker 连续完成 180 轮。第 30～180 轮空闲 RSS 由 131 增至 220 MiB，回合中位由 1.36 增至 2.18 秒，主请求一直在 10～46 条消息间。剩余目标是让 Core 工作集和读取量也随活动窗口收缩。同一 404 轮冻结库中，正常连续追加已能复用刚核验过的前缀。后两轮各少读 12 遍整卷，耗时从 8.05、8.17 秒降至 6.16、6.07 秒。继续用 180 轮同进程比较匿名内存和响应，并核对超出缓存预算后的长期走势。[六段实测及约束](harness-memory-and-latency.md#active-main-history)
-
-进度与时钟检查的候选在 180 轮末点少用 19.05 MiB RSS，其中 18.35 MiB 来自文件驻留。两版匿名内存的增长几乎相同，候选最后 30 轮的中位响应从 2.18 增至 2.33 秒。已撤回这处改动。随后在超过既有 64 MiB 缓存预算的 404 轮来源单独核对大卷收据，交换两版先后顺序，两次均使回合中位耗时增加 20.7%，空闲匿名内存变化不足 0.5 MiB。这项候选也已撤回。[取舍依据](harness-memory-and-latency.md#active-main-history)
-
-压缩预检与正式主快照各按当时的状态处理 `/compact`、技能和即时工具选择。处理普通回合时，已精简旧请求与摘要的来源列表、预算与团队模式读取、写快照前的技能核对以及每步指令/技能冻结。显式找回原文后会恢复对应运行的原始快照和前代检查点。下一次改动须以仍随日志增长的具体调用为依据，保留实际内容、来源及响应指标。[热路径与取舍](harness-memory-and-latency.md#active-main-history)
-
-本批从 `d780e75` 的验收版本出发，改每次主请求实际在内存中保留哪些历史。以相同的普通文件工具任务对照不同的已冷历史规模，同时测完整回合延迟和空闲 RSS。分工和原始样本索引在 `tmp/active-core-window-mq9s725h/plan.md`。
-
-前批的公开事件分页、冷启动、普通追加、状态投影和聊天窗证据集中在[内存与响应报告](harness-memory-and-latency.md)。成员用量和失败定位见[成员观测](team-observation.md#failure-and-usage)，原件和资料库见[会话约定](sessions.md)及[资料库迁移](kb-reuse.md#host-global-library)。较早的证据目录 `tmp/dev-batch-three-41g944uw/` 保留在本机。
+DSH 的参考副本位于 `reference/deepseek-harness/`。对照 `packages/subagent/`、`packages/team/`、`packages/deliverables/tool-present/` 和 `packages/client/file-upload/` 时区分共享工作目录与独立工作区。已取消入站 SSH Channel 和 Java Desktop，出站 SSH 工具继续可用。Windows 原生 Core 后置，macOS 已从目标平台移除。
 
 ### 每批执行约束
 

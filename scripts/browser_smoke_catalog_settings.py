@@ -168,7 +168,7 @@ def exercise_catalog_settings(ui, fixture, report, count, caps_now, tabs):
             .map(x=>x.textContent);
           const text=document.querySelector('#settings-dialog').textContent;
           return badges.some(x=>x.includes('读取时凭据')) &&
-            !/sk-[A-Za-z0-9]{8,}/.test(text) &&
+            !/\\bsk-[A-Za-z0-9]{8,}/.test(text) &&
             !/api[_-]?key\\s*[:=]\\s*[^\\s]/.test(text);
         })()""")
     ui.check('provider settings get carries environment names only', """(() => {

@@ -722,30 +722,32 @@ impl RuntimeService {
 
     /// Auxiliary reminders count toward the request gate but have no history
     /// event ID and must never become an L1/L2 coverage candidate.
-    fn build_main_body(
+    fn measure_main_body(
         step: &Step,
-        history_view: &[Value],
+        messages: &mut Vec<Value>,
         tools: &[Value],
         auxiliary: &[Value],
         failure_reminder: Option<&crate::failure_reminder::Record>,
-    ) -> Result<(Value, Vec<u8>, usize), RpcError> {
+    ) -> Result<(usize, usize), RpcError> {
         let failure_input = failure_reminder
             .map(|record| record.input_message())
             .transpose()?
             .flatten();
-        if auxiliary.is_empty() && step.progress.is_none() && failure_input.is_none() {
-            return Self::build_body(step, history_view, tools);
-        }
-        let mut messages = Vec::with_capacity(history_view.len() + auxiliary.len());
-        messages.extend_from_slice(history_view);
-        if let Some(frozen) = &step.progress {
-            messages.push(crate::progress::message(frozen)?);
-        }
-        if let Some(message) = failure_input {
-            messages.push(message);
-        }
+        let progress = step
+            .progress
+            .as_ref()
+            .map(crate::progress::message)
+            .transpose()?;
+        // These request-only messages count towards the gate. Restore the history
+        // before propagating an encoding error or planning a compression range.
+        let history_len = messages.len();
+        messages.extend(progress);
+        messages.extend(failure_input);
         messages.extend_from_slice(auxiliary);
-        Self::build_body(step, &messages, tools)
+        let measured = Self::build_body(step, messages, tools)
+            .map(|(_, bytes, estimate)| (bytes.len(), estimate));
+        messages.truncate(history_len);
+        measured
     }
 
     fn gate_failure(step: &Step, body_bytes: usize) -> Option<GateFailure> {
@@ -933,26 +935,26 @@ impl RuntimeService {
         let mut view = Vec::with_capacity(context.len() + 1);
         view.push(crate::projection::stable_system_message(&prefix.system));
         view.extend(context);
-        let (_, body_bytes, estimate) = Self::build_main_body(
+        let (body_bytes, estimate) = Self::measure_main_body(
             step,
-            &view,
+            &mut view,
             &prefix.tools,
             auxiliary,
             prefix.failure_reminder.as_ref(),
         )?;
-        let gate = Self::gate_failure(step, body_bytes.len());
+        let gate = Self::gate_failure(step, body_bytes);
         let raw_fits = gate.is_none();
-        let (under_pressure, threshold) = Self::compaction_pressure(step, body_bytes.len());
+        let (under_pressure, threshold) = Self::compaction_pressure(step, body_bytes);
         if raw_fits && !manual && !under_pressure {
             return Ok(None);
         }
         let failure = gate.unwrap_or(GateFailure::Budget);
         let base_detail = json!({
-            "before_body_bytes": body_bytes.len() as u64,
+            "before_body_bytes": body_bytes as u64,
             "before_estimate_tokens": estimate as u64,
-            "pressure_input_tokens": crate::compaction::pressure_input_tokens(body_bytes.len()),
+            "pressure_input_tokens": crate::compaction::pressure_input_tokens(body_bytes),
             "pressure_threshold_tokens": threshold,
-            "input_estimate_tokens": body_bytes.len().saturating_add(256) as u64,
+            "input_estimate_tokens": body_bytes.saturating_add(256) as u64,
             "input_budget_tokens": step.settings.effective_input_budget(step.model.capabilities.context_window) as u64,
             "model_input_window_tokens": step.model.capabilities.context_window,
             "l1": {"applied": 0, "candidates": 0},
@@ -995,21 +997,8 @@ impl RuntimeService {
             };
             return self
                 .prepare_l2(
-                    session,
-                    run,
-                    step,
-                    &prefix,
-                    &ids,
-                    &history,
-                    &sources,
-                    &view,
-                    &l1,
-                    auxiliary,
-                    body_bytes.len(),
-                    estimate,
-                    failure,
-                    manual,
-                    raw_fits,
+                    session, run, step, &prefix, &ids, &history, &sources, &view, &l1, auxiliary,
+                    body_bytes, estimate, failure, manual, raw_fits,
                 )
                 .await;
         }
@@ -1052,9 +1041,9 @@ impl RuntimeService {
             }
             return self.block_context(session, failure, base_detail).await;
         }
-        let (_, after_bytes, after_estimate) = match Self::build_main_body(
+        let (after_bytes, after_estimate) = match Self::measure_main_body(
             step,
-            &transformed,
+            &mut transformed,
             &prefix.tools,
             auxiliary,
             prefix.failure_reminder.as_ref(),
@@ -1063,13 +1052,13 @@ impl RuntimeService {
             Err(_) if raw_fits => return Ok(None),
             Err(_) => return self.block_context(session, failure, base_detail).await,
         };
-        if Self::gate_failure(step, after_bytes.len()).is_some() {
+        if Self::gate_failure(step, after_bytes).is_some() {
             if !settings.l2_enabled {
                 if raw_fits {
                     return Ok(None);
                 }
                 let mut detail = base_detail.clone();
-                detail["after_body_bytes"] = json!(after_bytes.len() as u64);
+                detail["after_body_bytes"] = json!(after_bytes as u64);
                 detail["after_estimate_tokens"] = json!(after_estimate as u64);
                 detail["l2"] = json!({"stage":"disabled"});
                 return self
@@ -1088,7 +1077,7 @@ impl RuntimeService {
                     &transformed,
                     &l1,
                     auxiliary,
-                    body_bytes.len(),
+                    body_bytes,
                     estimate,
                     failure,
                     manual,
@@ -1097,7 +1086,7 @@ impl RuntimeService {
                 .await;
         }
         if settings.l2_enabled
-            && (manual || (raw_fits && Self::compaction_pressure(step, after_bytes.len()).0))
+            && (manual || (raw_fits && Self::compaction_pressure(step, after_bytes).0))
         {
             let pending = self
                 .prepare_l2(
@@ -1111,7 +1100,7 @@ impl RuntimeService {
                     &transformed,
                     &l1,
                     auxiliary,
-                    body_bytes.len(),
+                    body_bytes,
                     estimate,
                     failure,
                     manual,
@@ -1144,8 +1133,8 @@ impl RuntimeService {
             budget_tokens: budget,
             window_tokens: step.model.capabilities.context_window as u64,
             output_reserve_tokens: step.model.config.max_output_tokens as u64,
-            before_body_bytes: body_bytes.len() as u64,
-            after_body_bytes: after_bytes.len() as u64,
+            before_body_bytes: body_bytes as u64,
+            after_body_bytes: after_bytes as u64,
             before_estimate_tokens: estimate as u64,
             after_estimate_tokens: after_estimate as u64,
             estimator: crate::compaction::ESTIMATOR.into(),
@@ -1168,7 +1157,7 @@ impl RuntimeService {
                         session,
                         failure,
                         json!({
-                            "before_body_bytes": body_bytes.len() as u64,
+                            "before_body_bytes": body_bytes as u64,
                             "l1_error": error.code(),
                         }),
                     )
@@ -1184,7 +1173,7 @@ impl RuntimeService {
                         session,
                         failure,
                         json!({
-                            "before_body_bytes": body_bytes.len() as u64,
+                            "before_body_bytes": body_bytes as u64,
                             "l1_error": error.code(),
                         }),
                     )
@@ -1401,15 +1390,15 @@ impl RuntimeService {
                             &step.model.config,
                         )],
                     );
-                    let (_, previous_bytes, _) = Self::build_main_body(
+                    let (previous_bytes, _) = Self::measure_main_body(
                         step,
-                        &previous_view,
+                        &mut previous_view,
                         &prefix.tools,
                         auxiliary,
                         prefix.failure_reminder.as_ref(),
                     )?;
-                    Self::l2_admission(step, before_bytes, previous_bytes.len()).is_err()
-                        || (fallback_raw && Self::compaction_pressure(step, previous_bytes.len()).0)
+                    Self::l2_admission(step, before_bytes, previous_bytes).is_err()
+                        || (fallback_raw && Self::compaction_pressure(step, previous_bytes).0)
                 };
                 if should_advance
                     && let Ok(Some(next)) = Self::fit_l2_input(
@@ -1765,9 +1754,9 @@ impl RuntimeService {
                 &step.model.config,
             )],
         );
-        let (_, after_bytes, after_estimate) = match Self::build_main_body(
+        let (after_bytes, after_estimate) = match Self::measure_main_body(
             step,
-            &final_view,
+            &mut final_view,
             &prefix.tools,
             auxiliary,
             prefix.failure_reminder.as_ref(),
@@ -1792,11 +1781,11 @@ impl RuntimeService {
         let explicit_input_cap = step.settings.context_budget_tokens.map(|cap| cap as u64);
         let fallback_limit =
             crate::compaction::l2_window_fallback_limit(window, explicit_input_cap);
-        let window_fallback = match Self::l2_admission(step, before_body_bytes, after_bytes.len()) {
+        let window_fallback = match Self::l2_admission(step, before_body_bytes, after_bytes) {
             Ok(fallback) => fallback,
             Err(after_failure) => {
                 let mut detail = base_detail.clone();
-                detail["after_body_bytes"] = json!(after_bytes.len() as u64);
+                detail["after_body_bytes"] = json!(after_bytes as u64);
                 detail["after_estimate_tokens"] = json!(after_estimate as u64);
                 detail["l2"] = json!({"stage": "gate", "reason": "still_over_budget"});
                 return self
@@ -1855,7 +1844,7 @@ impl RuntimeService {
             window_tokens: window,
             output_reserve_tokens: u64::from(step.model.config.max_output_tokens),
             before_body_bytes: before_body_bytes as u64,
-            after_body_bytes: after_bytes.len() as u64,
+            after_body_bytes: after_bytes as u64,
             before_estimate_tokens: before_estimate as u64,
             after_estimate_tokens: after_estimate as u64,
             estimator: crate::compaction::ESTIMATOR.into(),

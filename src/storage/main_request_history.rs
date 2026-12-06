@@ -9,7 +9,7 @@ struct Deferred {
 }
 
 impl Deferred {
-    fn original(&self, file: &mut File, record: &JournalEvent) -> Result<JournalEvent> {
+    fn restore(&self, file: &mut File, record: &mut JournalEvent) -> Result<()> {
         file.seek(SeekFrom::Start(self.offset))?;
         let mut bytes = vec![0; self.bytes];
         file.read_exact(&mut bytes)?;
@@ -20,35 +20,8 @@ impl Deferred {
             original.event_id == record.event_id && original.checksum == record.checksum,
             "main history record changed after verification"
         );
-        Ok(original)
-    }
-
-    fn restore(&self, file: &mut File, history: &mut [JournalEvent]) -> Result<()> {
-        history[self.index] = self.original(file, &history[self.index])?;
+        *record = original;
         Ok(())
-    }
-}
-
-// Positions refer to this verified open file only. Replay and export never see the
-// working copy. Each L2 donor consumes the original messages named by its snapshot.
-pub(crate) struct MainHistoryBodies {
-    file: File,
-    rows: Vec<Deferred>,
-}
-
-impl MainHistoryBodies {
-    pub(crate) fn read<'a>(
-        &mut self,
-        event: &'a JournalEvent,
-    ) -> std::result::Result<std::borrow::Cow<'a, JournalEvent>, RpcError> {
-        let seq = event.seq.parse::<usize>().map_err(storage_error)?;
-        match self.rows.binary_search_by_key(&seq, |row| row.index + 1) {
-            Ok(i) => self.rows[i]
-                .original(&mut self.file, event)
-                .map(std::borrow::Cow::Owned)
-                .map_err(storage_error),
-            Err(_) => Ok(std::borrow::Cow::Borrowed(event)),
-        }
     }
 }
 
@@ -95,17 +68,13 @@ impl Storage {
         &self,
         session: Uuid,
         checkpoint_enabled: bool,
-    ) -> std::result::Result<(Vec<JournalEvent>, Option<MainHistoryBodies>), RpcError> {
-        let mut history: Vec<JournalEvent> = Vec::new();
-        let mut bodies: Vec<Deferred> = Vec::new();
-        let mut archived = 0;
-        let mut frozen_progress = false;
+    ) -> std::result::Result<Vec<JournalEvent>, RpcError> {
+        let mut history = Vec::new();
         let mut deferred = Vec::new();
         let mut notices = HashSet::new();
         let mut exact = false;
         let mut file = self.visit_observed_file(session, |offset, end, mut event| {
             if !exact {
-                frozen_progress |= event.payload.get("progress_summary_asset").is_some();
                 exact = crate::root_images::has_root_image_evidence(&event)
                     || crate::remote_ssh_records::has_evidence(&event)
                     || event
@@ -126,30 +95,6 @@ impl Storage {
                 ) {
                     notices.insert(event.event_id);
                 }
-                if checkpoint_enabled && !exact && !frozen_progress {
-                    if matches!(
-                        event.kind.as_str(),
-                        "user.message" | "model.response" | "tool.result"
-                    ) && (event.payload.get("message").is_some()
-                        || event.payload.get("original_content").is_some())
-                    {
-                        bodies.push(Deferred {
-                            index: history.len(),
-                            offset,
-                            bytes: (end - offset) as usize,
-                        });
-                    } else if crate::projection::rolling_checkpoint_source(&event) {
-                        // Only a genuine rolling donor changes the working set. Old or short
-                        // sessions keep their inline messages throughout the observation.
-                        for row in &bodies[archived..] {
-                            if let Some(payload) = history[row.index].payload.as_object_mut() {
-                                payload.remove("message");
-                                payload.remove("original_content");
-                            }
-                        }
-                        archived = bodies.len();
-                    }
-                }
                 if !exact && trim_observation(&mut event, &notices) {
                     deferred.push(Deferred {
                         index: history.len(),
@@ -161,18 +106,10 @@ impl Storage {
             history.push(event);
             Ok(())
         })?;
-        bodies.truncate(archived);
-        // Frozen progress authenticates complete user/tool rows, but does not need
-        // the context lists of unrelated main snapshots.
-        if exact || frozen_progress {
-            for row in bodies.drain(..) {
-                row.restore(&mut file, &mut history)
-                    .map_err(storage_error)?;
-            }
-        }
         if exact {
+            // These proof readers take references to historical snapshots or their original bytes.
             for row in deferred {
-                row.restore(&mut file, &mut history)
+                row.restore(&mut file, &mut history[row.index])
                     .map_err(storage_error)?;
             }
         } else if checkpoint_enabled {
@@ -185,7 +122,7 @@ impl Storage {
             while let Some(index) = cursor {
                 if let Ok(row) = deferred.binary_search_by_key(&index, |row| row.index) {
                     deferred[row]
-                        .restore(&mut file, &mut history)
+                        .restore(&mut file, &mut history[index])
                         .map_err(storage_error)?;
                 }
                 cursor = history[index]
@@ -196,9 +133,6 @@ impl Storage {
                     .and_then(|id| history[..index].iter().rposition(|e| e.event_id == id));
             }
         }
-        Ok((
-            history,
-            (!bodies.is_empty()).then_some(MainHistoryBodies { file, rows: bodies }),
-        ))
+        Ok(history)
     }
 }

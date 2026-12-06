@@ -480,11 +480,7 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
     let ids = json!([user.event_id, notice.event_id]);
     let mut payload = json!({"purpose":"main","context_event_ids":ids});
     let older = append(&mut store, "request.snapshot", payload.clone());
-    let mut source = payload.clone();
-    source["projection_version"] = json!(4);
-    source["context_summary_candidate_event_id"] = json!(Uuid::new_v4());
-    source["context_plan_summary"] = json!({"l2":{"insertion_index":0,"covered":{"count":crate::compaction::MAX_L2_COVERED_MESSAGES/2}}});
-    let anchor = append(&mut store, "request.snapshot", source);
+    let anchor = append(&mut store, "request.snapshot", payload.clone());
     payload[crate::projection::CHECKPOINT_FIELD] = json!(anchor.event_id);
     let next = append(&mut store, "request.snapshot", payload.clone());
     payload[crate::projection::CHECKPOINT_FIELD] = json!(next.event_id);
@@ -494,17 +490,11 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
         "context.summary",
         json!({"covered_event_ids":ids}),
     );
-    let (history, bodies) = store.main_request_history(session, true).unwrap();
+    let history = store.main_request_history(session, true).unwrap();
     let find = |id| history.iter().find(|e| e.event_id == id).unwrap();
     assert_eq!(
         find(older.event_id).payload["context_event_ids"],
         json!([notice.event_id])
-    );
-    let recorded = find(user.event_id);
-    assert!(recorded.payload.get("message").is_none());
-    assert_eq!(
-        bodies.unwrap().read(recorded).unwrap().payload,
-        user.payload
     );
     for original in [anchor, next, last] {
         assert_eq!(find(original.event_id).payload, original.payload);
@@ -517,25 +507,11 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
     );
     append(
         &mut store,
-        "request.snapshot",
-        json!({"purpose":"main","progress_summary_asset":{"sha256":"late-progress"}}),
-    );
-    let (progress, bodies) = store.main_request_history(session, true).unwrap();
-    assert!(bodies.is_none());
-    let find = |id| progress.iter().find(|e| e.event_id == id).unwrap();
-    assert_eq!(find(user.event_id).payload, user.payload);
-    assert_eq!(
-        find(older.event_id).payload["context_event_ids"],
-        json!([notice.event_id])
-    );
-    append(
-        &mut store,
         "tool.intent",
         json!({"plan":{"name":"context.search"}}),
     );
     let original = store.observed_journal(session).unwrap();
-    let (private, bodies) = store.main_request_history(session, true).unwrap();
-    assert!(bodies.is_none());
+    let private = store.main_request_history(session, true).unwrap();
     assert_eq!(
         serde_json::to_value(private).unwrap(),
         serde_json::to_value(original).unwrap()

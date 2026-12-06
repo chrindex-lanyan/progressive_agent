@@ -591,10 +591,16 @@ impl RuntimeService {
         // Freeze the local instruction scopes and skill selection from the same
         // physically verified step-boundary history. Their files and assets
         // are still checked separately, and writes recheck current rules.
-        let history = self.history(session).await?;
+        let (scope_dirs, skill_events) = self
+            .db(move |store| {
+                let mut scope_dirs = Vec::new();
+                let skill_events = skills::step_evidence(store, session, Some(&mut scope_dirs))?;
+                Ok((scope_dirs, skill_events))
+            })
+            .await?;
         let (instructions, instruction_scope_dirs) =
-            instructions::load_for_step(self, session, &history).await?;
-        let skills = skills::load_for_step(self, history, settings.skills.clone()).await?;
+            instructions::load_for_step(self, session, scope_dirs).await?;
+        let skills = skills::load_for_step(self, skill_events, settings.skills.clone()).await?;
         let step_id = Uuid::new_v4();
         let root_instructions = root_rules::load_for_step(self, session, run, step_id).await?;
         let root_image_read = if model.capabilities.tools {

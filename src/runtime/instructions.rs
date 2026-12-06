@@ -44,24 +44,24 @@ pub(super) fn observe(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
     }
 }
 
-pub(super) fn scope_dirs_from_history(events: &[JournalEvent]) -> Result<Vec<PathBuf>, RpcError> {
-    let mut dirs = Vec::new();
-    for event in events {
-        let Some(raw) = event.payload.get("instruction_scopes") else {
-            continue;
-        };
-        let values = raw
-            .as_array()
-            .ok_or_else(|| problem("invalid durable instruction scope"))?;
-        for value in values {
-            let scope: InstructionScope = serde_json::from_value(value.clone())
-                .map_err(|_| problem("invalid durable instruction scope"))?;
-            if let Some(dir) = scope_dir(&scope.dir)? {
-                observe(&mut dirs, dir);
-            }
+pub(super) fn observe_scopes(
+    dirs: &mut Vec<PathBuf>,
+    event: &JournalEvent,
+) -> Result<(), RpcError> {
+    let Some(raw) = event.payload.get("instruction_scopes") else {
+        return Ok(());
+    };
+    let values = raw
+        .as_array()
+        .ok_or_else(|| problem("invalid durable instruction scope"))?;
+    for value in values {
+        let scope: InstructionScope = serde_json::from_value(value.clone())
+            .map_err(|_| problem("invalid durable instruction scope"))?;
+        if let Some(dir) = scope_dir(&scope.dir)? {
+            observe(dirs, dir);
         }
     }
-    Ok(dirs)
+    Ok(())
 }
 
 fn user_source(runtime: &RuntimeService) -> Option<UserInstructionSource> {
@@ -123,9 +123,8 @@ async fn load_with_pruning(
 pub(super) async fn load_for_step(
     runtime: &RuntimeService,
     session: Uuid,
-    history: &[JournalEvent],
+    scope_dirs: Vec<PathBuf>,
 ) -> Result<(InstructionLoad, Vec<PathBuf>), RpcError> {
-    let scope_dirs = scope_dirs_from_history(history)?;
     let (instructions, scope_dirs) =
         load_with_pruning(runtime, scope_dirs, &BTreeSet::new()).await?;
     if !instructions.snapshot().valid {

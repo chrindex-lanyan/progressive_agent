@@ -938,8 +938,9 @@ impl RuntimeService {
             step.skills.verify_selection(&view.2)?;
             Some(view)
         } else {
-            let history = self.history(session).await?;
-            step.skills.verify_selection(&history)?;
+            let expected = step.skills.latest_selection_event_id;
+            self.db(move |store| skills::verify_live_selection(store, session, expected))
+                .await?;
             None
         };
         // A rejected precheck must not consume a queued /compact. In
@@ -2164,9 +2165,11 @@ impl RuntimeService {
             if !can_retry {
                 return result;
             }
-            let history = self.history(session).await?;
+            let skill_events = self
+                .db(move |store| skills::step_evidence(store, session, None))
+                .await?;
             step.skills =
-                skills::load_for_step(self, history, step.settings.skills.clone()).await?;
+                skills::load_for_step(self, skill_events, step.settings.skills.clone()).await?;
             self.wait_control(session, run, step.id).await?;
             retried = true;
         }

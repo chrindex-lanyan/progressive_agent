@@ -238,15 +238,16 @@ impl Storage {
     pub(crate) fn visit_observed_journal(
         &self,
         session_id: Uuid,
-        visitor: impl FnMut(&JournalEvent) -> std::result::Result<(), RpcError>,
+        mut visitor: impl FnMut(&JournalEvent) -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<(), RpcError> {
-        self.visit_observed_file(session_id, visitor).map(drop)
+        self.visit_observed_file(session_id, |_, _, event| visitor(event))
+            .map(drop)
     }
 
     pub(super) fn visit_observed_file(
         &self,
         session_id: Uuid,
-        mut visitor: impl FnMut(&JournalEvent) -> std::result::Result<(), RpcError>,
+        mut visitor: impl FnMut(u64, u64, &JournalEvent) -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<File, RpcError> {
         let session = self.get_session(session_id)?;
         let operation = self.observed_creation(&session).map_err(storage_error)?;
@@ -258,12 +259,18 @@ impl Storage {
             .map_err(storage_error)?;
         let mut projection = Ok(());
         let file = self
-            .visit_committed_records(&session, &operation, &head, committed, |_, _, _, event| {
-                if projection.is_ok() {
-                    projection = visitor(&event);
-                }
-                Ok(())
-            })
+            .visit_committed_records(
+                &session,
+                &operation,
+                &head,
+                committed,
+                |_, offset, end, event| {
+                    if projection.is_ok() {
+                        projection = visitor(offset, end, &event);
+                    }
+                    Ok(())
+                },
+            )
             .map_err(storage_error)?;
         projection?;
         Ok(file)

@@ -192,6 +192,9 @@ pub(super) struct CachedStateHistory {
 pub(super) struct CheckedTranscriptBoundary {
     session: Uuid,
     version: JournalPointVersion,
+    event_id: Uuid,
+    offset: u64,
+    bytes: u64,
     selected: Option<Arc<JournalEvent>>,
 }
 
@@ -832,36 +835,37 @@ impl Storage {
     ) -> std::result::Result<(Option<Arc<JournalEvent>>, TranscriptJournalVersion), RpcError> {
         let path = self.journal_path(session_id);
         let generation = self.journal_point_version(&self.get_session(session_id)?, &path)?;
-        let warm = generation.as_ref().is_some_and(|version| {
-            self.transcript_boundary
-                .as_ref()
-                .is_some_and(|checked| checked.session == session_id && checked.version == *version)
-        });
-        // The warm hit also proves the journal generation, receipt and creation
-        // record are unchanged, so the cached selection is still committed data.
-        let selected = if warm {
-            self.transcript_boundary
-                .as_ref()
-                .and_then(|checked| checked.selected.as_ref())
-                .filter(|event| event.event_id == event_id)
-                .cloned()
+        let hit = generation
+            .as_ref()
+            .and_then(|version| {
+                self.transcript_boundaries.iter().position(|entry| {
+                    entry.session == session_id
+                        && entry.event_id == event_id
+                        && entry.version == *version
+                })
+            })
+            .and_then(|i| self.transcript_boundaries.remove(i));
+        let mut selected = None;
+        if let Some(entry) = hit {
+            let event = match entry.selected {
+                Some(event) => event,
+                None => {
+                    let mut file = File::open(&path).map_err(storage_error)?;
+                    file.seek(SeekFrom::Start(entry.offset))
+                        .map_err(storage_error)?;
+                    let record = BufReader::new(file.take(entry.bytes));
+                    Arc::new(serde_json::from_reader(record).map_err(storage_error)?)
+                }
+            };
+            selected = Some((entry.offset, entry.bytes, event));
         } else {
-            self.transcript_boundary = None;
-            None
-        };
-        let selected = match selected {
-            Some(event) => Some(event),
-            None => {
-                let mut found = None;
-                self.visit_observed_journal(session_id, |event| {
-                    if event.event_id == event_id {
-                        found = Some(Arc::new(event.clone()));
-                    }
-                    Ok(())
-                })?;
-                found
-            }
-        };
+            self.visit_observed_file(session_id, |offset, end, event| {
+                if event.event_id == event_id {
+                    selected = Some((offset, end - offset, Arc::new(event.clone())));
+                }
+                Ok(())
+            })?;
+        }
         let confirmed = transcript_file_version(&path).map_err(storage_error)?;
         if confirmed.as_ref() != generation.as_ref().map(|version| &version.file) {
             return Err(RpcError::new(
@@ -869,14 +873,29 @@ impl Storage {
                 "transcript journal changed; retry preview",
             ));
         }
-        if let Some(version) = generation.filter(|version| version.file.reusable()) {
-            self.transcript_boundary = Some(CheckedTranscriptBoundary {
-                session: session_id,
-                version,
-                selected: selected.clone(),
-            });
-        }
-        Ok((selected, TranscriptJournalVersion(path, confirmed)))
+        let event = selected.map(|(offset, bytes, event)| {
+            if let Some(version) = generation.filter(|version| version.file.reusable()) {
+                // Keep one decoded card. Other recently opened cards need only a
+                // verified byte range to avoid re-reading the entire session.
+                if let Some(previous) = self.transcript_boundaries.back_mut() {
+                    previous.selected = None;
+                }
+                if self.transcript_boundaries.len() == 8 {
+                    self.transcript_boundaries.pop_front();
+                }
+                self.transcript_boundaries
+                    .push_back(CheckedTranscriptBoundary {
+                        session: session_id,
+                        version,
+                        event_id,
+                        offset,
+                        bytes,
+                        selected: Some(event.clone()),
+                    });
+            }
+            event
+        });
+        Ok((event, TranscriptJournalVersion(path, confirmed)))
     }
 
     pub(crate) fn event_tail(
@@ -1169,7 +1188,7 @@ impl Storage {
             {
                 self.journal_full_scans += 1;
             }
-            let read_file = self.visit_observed_file(id, |event| {
+            let read_file = self.visit_observed_file(id, |_, _, event| {
                 if let Some(call) = result_call
                     && super::session_artifacts::event_call(event) == Some(call)
                 {
@@ -2130,10 +2149,11 @@ fn checked_transcript_snapshot_reuses_event_and_revalidates_changed_journal() {
         .unwrap()
         .id;
     let event = store.events(session, 0, 1).unwrap().pop().unwrap().event_id;
+    let second = Uuid::new_v4();
     assert!(matches!(
         store.append(EventDraft {
             session_id: session,
-            event_id: Uuid::new_v4(),
+            event_id: second,
             kind: "audit.note".into(),
             created_at: now_timestamp(),
             payload: json!({"text":"after selected event"}),
@@ -2144,7 +2164,21 @@ fn checked_transcript_snapshot_reuses_event_and_revalidates_changed_journal() {
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let (cold, version) = store.transcript_event(session, event).unwrap();
     let (warm, _) = store.transcript_event(session, event).unwrap();
-    assert!(Arc::ptr_eq(&cold.unwrap(), &warm.unwrap()));
+    let cold = cold.unwrap();
+    assert!(Arc::ptr_eq(&cold, &warm.unwrap()));
+    assert_eq!(
+        store
+            .transcript_event(session, second)
+            .unwrap()
+            .0
+            .unwrap()
+            .event_id,
+        second
+    );
+    let reopened = store.transcript_event(session, event).unwrap().0.unwrap();
+    assert_eq!(reopened.event_id, cold.event_id);
+    assert_eq!(reopened.payload, cold.payload);
+    assert!(!Arc::ptr_eq(&reopened, &cold));
     let path = store.journal_path(session);
     let replacement = path.with_file_name("replacement.jsonl");
     fs::copy(&path, &replacement).unwrap();

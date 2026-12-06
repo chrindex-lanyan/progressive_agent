@@ -361,7 +361,7 @@ pub struct Storage {
     journal_full_scans: u64,
     #[cfg(test)]
     journal_cache_measured_events: u64,
-    transcript_boundary: Option<journal::CheckedTranscriptBoundary>,
+    transcript_boundaries: std::collections::VecDeque<journal::CheckedTranscriptBoundary>,
     event_window: Option<journal::CheckedEventWindow>,
     state_history: Option<journal::CachedStateHistory>,
     // Derived visible text only; never persisted or used to admit a read.

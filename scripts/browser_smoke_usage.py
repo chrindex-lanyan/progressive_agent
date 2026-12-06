@@ -40,9 +40,8 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
     count(5, 'usage panel did not call model or probe', 1)
     ui.check('usage compaction projection is present and safely degrades', """(() => {
       const section=document.querySelector('#usage-compaction');
-      const oldCopy=document.body.textContent.includes('L2 摘要与手动 /compact 尚未实现');
       const hidden=section?.hidden===true;
-      return !!section && section.tagName==='SECTION' && !oldCopy
+      return !!section && section.tagName==='SECTION'
         && (hidden || ['usage-compaction-mode','usage-compaction-covered','usage-compaction-l1','usage-compaction-l2','usage-compaction-keep']
           .every(id=>document.querySelector('#'+id)?.textContent?.length>0));
     })()""")

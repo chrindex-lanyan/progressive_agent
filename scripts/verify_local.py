@@ -18,14 +18,6 @@ STANDARD_PROFILES = ("fast", "unit", "browser", "optional")
 PROFILES = (*STANDARD_PROFILES, "portable", "optional-docs", "optional-office")
 
 
-def _cargo() -> list[str]:
-    return ["cargo"]
-
-
-def _python() -> list[str]:
-    return [sys.executable, "-B"]
-
-
 def _node_tests() -> list[str]:
     # Let Node expand the glob. Enumerating absolute paths exceeds Windows'
     # process command-line limit in deeper checkouts.
@@ -34,14 +26,13 @@ def _node_tests() -> list[str]:
 
 def profile_commands(profile: str, *, rust_ignored_only: bool = False) -> list[tuple[str, list[str]]]:
     """Return labelled argv lists for one profile without running anything."""
-    cargo = _cargo()
-    python = _python()
+    python = [sys.executable, "-B"]
     if profile == "fast":
         return [
-            ("fmt", [*cargo, "fmt", "--all", "--", "--check"]),
+            ("fmt", ["cargo", "fmt", "--all", "--", "--check"]),
             (
                 "clippy",
-                [*cargo, "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"],
+                ["cargo", "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"],
             ),
             ("docs", [*python, str(ROOT / "scripts/check_docs.py")]),
         ]
@@ -60,7 +51,7 @@ def profile_commands(profile: str, *, rust_ignored_only: bool = False) -> list[t
         return [
             (
                 "rust all-targets",
-                [*cargo, "test", "--offline", "--locked", "--workspace", "--all-targets", "--", "--test-threads=2"],
+                ["cargo", "test", "--offline", "--locked", "--workspace", "--all-targets", "--", "--test-threads=2"],
             ),
             *webui,
             ("python scripts", [*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"]),
@@ -75,7 +66,7 @@ def profile_commands(profile: str, *, rust_ignored_only: bool = False) -> list[t
             (
                 "rust ignored only" if rust_ignored_only else "rust include-ignored",
                 [
-                    *cargo,
+                    "cargo",
                     "test",
                     "--offline",
                     "--locked",

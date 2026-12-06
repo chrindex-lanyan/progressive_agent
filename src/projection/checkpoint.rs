@@ -16,6 +16,13 @@ fn checkpoint_source(event: &JournalEvent) -> bool {
         && p["context_summary_candidate_event_id"].is_string()
         && p["context_plan_summary"]["l2"]["insertion_index"] == 0
 }
+pub(crate) fn rolling_checkpoint_source(event: &JournalEvent) -> bool {
+    checkpoint_source(event)
+        && event.payload["context_plan_summary"]["l2"]["covered"]["count"]
+            .as_u64()
+            .is_some_and(|count| count >= (crate::compaction::MAX_L2_COVERED_MESSAGES / 2) as u64)
+}
+
 fn compatible(anchor: &JournalEvent, selection: &Value, config: &Value) -> bool {
     anchor.payload["selection"] == *selection && anchor.payload["provider_config"] == *config
 }
@@ -24,6 +31,7 @@ pub(crate) fn live_checkpoint(
     history: &[JournalEvent],
     selection: &Value,
     config: &ProviderConfig,
+    read_message: &mut ReadMessage<'_>,
 ) -> Result<Option<ContextCheckpoint>, RpcError> {
     if history.len() < crate::compaction::MAX_L2_COVERED_MESSAGES / 2 {
         return Ok(None);
@@ -38,11 +46,7 @@ pub(crate) fn live_checkpoint(
     if !compatible(last, selection, &json!(config)) {
         return Ok(None);
     }
-    let anchor = if checkpoint_source(last)
-        && last.payload["context_plan_summary"]["l2"]["covered"]["count"]
-            .as_u64()
-            .is_some_and(|count| count >= (crate::compaction::MAX_L2_COVERED_MESSAGES / 2) as u64)
-    {
+    let anchor = if rolling_checkpoint_source(last) {
         index
     } else if let Some(value) = last.payload.get(CHECKPOINT_FIELD) {
         let id: Uuid = parse(value.clone())?;
@@ -57,7 +61,7 @@ pub(crate) fn live_checkpoint(
     } else {
         return Ok(None);
     };
-    resolve(read, history, anchor)
+    resolve(read, history, anchor, read_message)
 }
 pub(crate) fn context_checkpoint(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
@@ -90,8 +94,10 @@ pub(crate) fn context_checkpoint(
                 && compatible(e, &p["selection"], &p["provider_config"])
         })
         .ok_or_else(|| problem("missing compatible earlier context checkpoint"))?;
-    let base = resolve(read, prior, index)?
-        .ok_or_else(|| problem("context checkpoint history changed"))?;
+    let base = resolve(read, prior, index, &mut |event| {
+        message_from_reader(read, event)
+    })?
+    .ok_or_else(|| problem("context checkpoint history changed"))?;
     verify_suffix(prior, snapshot, &base)?;
     Ok(Some(base))
 }
@@ -130,6 +136,7 @@ fn resolve(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     history: &[JournalEvent],
     mut index: usize,
+    read_message: &mut ReadMessage<'_>,
 ) -> Result<Option<ContextCheckpoint>, RpcError> {
     let mut chain = Vec::new();
     loop {
@@ -167,8 +174,14 @@ fn resolve(
         if let Some(base) = &checkpoint {
             verify_suffix(&history[..index], row, base)?;
         }
-        let body =
-            project_snapshot_inner(read, row, &history[..=index], None, checkpoint.as_ref())?;
+        let body = project_snapshot_inner(
+            read,
+            row,
+            &history[..=index],
+            None,
+            checkpoint.as_ref(),
+            read_message,
+        )?;
         if p["request_sha256"] != digest(&encode(&body)?) {
             return Err(problem("context checkpoint request digest mismatch"));
         }

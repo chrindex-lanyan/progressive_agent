@@ -2,6 +2,7 @@
 mod checkpoint;
 pub(crate) use checkpoint::{
     CHECKPOINT_FIELD, CHECKPOINT_KIND, ContextCheckpoint, context_checkpoint, live_checkpoint,
+    rolling_checkpoint_source,
 };
 pub(crate) mod shared_images;
 use crate::journal::{AssetRef, JournalEvent};
@@ -1232,8 +1233,17 @@ pub(crate) fn project_snapshot(
     history: &[JournalEvent],
 ) -> Result<Value, RpcError> {
     let checkpoint = context_checkpoint(read, history, snapshot)?;
-    project_snapshot_inner(read, snapshot, history, None, checkpoint.as_ref())
+    project_snapshot_inner(
+        read,
+        snapshot,
+        history,
+        None,
+        checkpoint.as_ref(),
+        &mut |event| message_from_reader(read, event),
+    )
 }
+
+type ReadMessage<'a> = dyn FnMut(&JournalEvent) -> Result<Value, RpcError> + 'a;
 
 fn project_snapshot_inner(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
@@ -1245,6 +1255,7 @@ fn project_snapshot_inner(
         shared_images::Reader<'_>,
     )>,
     checkpoint: Option<&ContextCheckpoint>,
+    read_message: &mut ReadMessage<'_>,
 ) -> Result<Value, RpcError> {
     let p = &snapshot.payload;
     let version = p["projection_version"]
@@ -1336,7 +1347,7 @@ fn project_snapshot_inner(
             return Err(problem("snapshot references future event"));
         }
         crate::recall::validate_frozen(read, event, history)?;
-        let message = message_from_reader(read, event)?;
+        let message = read_message(event)?;
         crate::context_policy::validate_response(event, &message, history)?;
         messages.push(message);
         if version == 4 {
@@ -1872,8 +1883,14 @@ fn replay_events_inner(
         .filter(|event| event.kind == "request.snapshot")
     {
         let checkpoint = context_checkpoint(read, history, snapshot)?;
-        let rebuilt =
-            project_snapshot_inner(read, snapshot, history, private, checkpoint.as_ref())?;
+        let rebuilt = project_snapshot_inner(
+            read,
+            snapshot,
+            history,
+            private,
+            checkpoint.as_ref(),
+            &mut |event| message_from_reader(read, event),
+        )?;
         let hash = digest(&encode(&rebuilt)?);
         let expected = snapshot.payload["request_sha256"]
             .as_str()

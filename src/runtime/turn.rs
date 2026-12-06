@@ -632,8 +632,8 @@ impl RuntimeService {
         let boundary = boundary.map(|(run, step)| (run, step.id, step.clock.clone()));
         let authority_installed = self.history_access.get().is_some();
         self.db(move |s| {
-            let history = if protected_prefix {
-                all_events(s, session)?
+            let (history, mut bodies) = if protected_prefix {
+                (all_events(s, session)?, None)
             } else {
                 s.main_request_history(session, checkpoint_config.is_some())?
             };
@@ -654,16 +654,21 @@ impl RuntimeService {
             if !authority_installed && !ssh.is_empty() {
                 return Err(problem("SSH history authority unavailable"));
             }
+            let mut read_message = |event: &JournalEvent| match &mut bodies {
+                Some(source) => message_from(s, source.read(event)?.as_ref()),
+                None => message_from(s, event),
+            };
             let checkpoint = match &checkpoint_config {
                 Some((selection, config)) => crate::projection::live_checkpoint(
                     &|r| s.read_asset(r),
                     &history,
                     selection,
                     config,
+                    &mut read_message,
                 )?,
                 None => None,
             };
-            let collect =
+            let mut collect =
                 |base: Option<&crate::projection::ContextCheckpoint>| -> Result<_, RpcError> {
                     let mut ids = Vec::new();
                     let mut messages = Vec::new();
@@ -686,7 +691,7 @@ impl RuntimeService {
                                 }))
                     }) {
                         ids.push(event.event_id);
-                        messages.push(message_from(s, event)?);
+                        messages.push(read_message(event)?);
                     }
                     Ok((ids, messages))
                 };

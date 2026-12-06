@@ -2,6 +2,8 @@
 use super::*;
 use std::collections::VecDeque;
 
+#[path = "main_request_history.rs"]
+mod main_request_history;
 #[path = "journal_pages.rs"]
 mod pages;
 #[path = "journal_recovery.rs"]

@@ -627,10 +627,16 @@ impl RuntimeService {
             (step.settings.compaction.enabled && step.settings.compaction.l2_enabled)
                 .then(|| (json!(step.model.selection), step.model.config.clone()))
         });
+        let protected_prefix = boundary
+            .is_some_and(|(_, step)| crate::providers::continuation::enabled(&step.model.config));
         let boundary = boundary.map(|(run, step)| (run, step.id, step.clock.clone()));
         let authority_installed = self.history_access.get().is_some();
         self.db(move |s| {
-            let history = all_events(s, session)?;
+            let history = if protected_prefix {
+                all_events(s, session)?
+            } else {
+                s.main_request_history(session, checkpoint_config.is_some())?
+            };
             let live_history = crate::projection::live_model_history(&history);
             crate::root_images::verify_root_image_bindings(
                 s.get_session(session)?.workspace_id,

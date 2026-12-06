@@ -2106,7 +2106,7 @@ impl RuntimeService {
                 Ok(json!({"session_id":session,"messages":[],"next_seq":after.to_string(),"has_more":false,
                     "late_messages":[],"late_messages_truncated":false}))
             }
-            _ => store.with_live_observation(session, |store, journal| {
+            _ => store.with_transcript_page(session, cursor, limit, operator, |journal, read| {
             let size = journal.len() as u64;
             let mut window = std::collections::VecDeque::new();
             for event in journal {
@@ -2140,7 +2140,7 @@ impl RuntimeService {
             };
             let render = |event: &JournalEvent| -> Result<Value, RpcError> {
                     let (mut original_message, original_user) = crate::projection::message_and_original_from_reader(
-                        &|reference| store.read_asset(reference), event,
+                        read, event,
                     )?;
                     if private_anthropic_thinking(event, &original_message)
                         && let Some(message) = original_message.as_object_mut()
@@ -2554,11 +2554,7 @@ fn transcript_preview_budgets_utf8_and_wire_escapes() {
     assert!(serde_json::to_vec(&escaped).unwrap().len() <= crate::wire::MAX_FRAME_BYTES - 4096);
 }
 
-#[derive(Clone, Copy)]
-enum TranscriptCursor {
-    After(u64),
-    Earlier(Option<u64>),
-}
+use crate::storage::TranscriptCursor;
 
 fn synthetic(code: &str, effect: &str) -> ToolOutcome {
     ToolOutcome {

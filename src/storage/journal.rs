@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 mod pages;
 #[path = "journal_recovery.rs"]
 mod recovery;
-pub(super) use pages::CheckedEventWindow;
+pub(super) use pages::{CheckedEventWindow, CheckedTranscriptPage};
 
 const INDEXED_EVENT: &str =
     "SELECT EXISTS(SELECT 1 FROM event_index WHERE session_id=?1 AND seq=?2 AND event_id=?3)";

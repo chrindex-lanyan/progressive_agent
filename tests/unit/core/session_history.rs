@@ -245,8 +245,27 @@ async fn transcript_oversized_first_row_preserves_wire_cursor_and_tool_identity(
 }
 
 #[tokio::test]
-async fn transcript_preview_verifies_entire_asset_again_after_a_cached_window() {
-    let (temp, core, session) = setup();
+async fn transcript_page_and_preview_recheck_original_asset_after_a_cached_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = Storage::open_with_settings(
+        &temp.path().join("data"),
+        temp.path(),
+        crate::storage::StorageSettings {
+            journal_cache_max_bytes: 192 * 1024,
+        },
+    )
+    .unwrap();
+    let session = store
+        .create_session(Uuid::new_v4(), "source recheck")
+        .unwrap()
+        .id;
+    let core = Core::new(store, 1);
+    append(
+        &core,
+        session,
+        "audit.note",
+        json!({"text":"x".repeat(200 * 1024)}),
+    );
     core.configure_runtime(
         Arc::new(ToolHost::new(temp.path(), Default::default()).unwrap()),
         None,
@@ -283,6 +302,15 @@ async fn transcript_preview_verifies_entire_asset_again_after_a_cached_window() 
     object.insert("message_asset".into(), json!(message_asset));
     object.insert("original_content_asset".into(), json!(original_asset));
     let event = append(&core, session, "user.message", payload);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let page = json!({"session_id":session,"tail":true,"limit":10});
+    for _ in 0..2 {
+        let result = core
+            .business("session.transcript", page.clone())
+            .await
+            .unwrap();
+        assert_eq!(result["messages"][0]["event_id"], json!(event));
+    }
     let params = json!({"session_id":session,"event_id":event,"section":"body"});
     assert_eq!(
         core.business("session.transcript.preview", params.clone())
@@ -300,6 +328,13 @@ async fn transcript_preview_verifies_entire_asset_again_after_a_cached_window() 
     let end = corrupted.len() - 1;
     corrupted[end] ^= 1;
     std::fs::write(path, corrupted).unwrap();
+    assert_eq!(
+        core.business("session.transcript", page)
+            .await
+            .unwrap_err()
+            .code,
+        wire::STORAGE_ERROR,
+    );
     assert_eq!(
         core.business("session.transcript.preview", params)
             .await

@@ -356,6 +356,7 @@ fn open_offline_inner(data: &Path, require_settled: bool) -> Result<Storage> {
         #[cfg(test)]
         journal_cache_measured_events: 0,
         transcript_boundaries: Default::default(),
+        transcript_pages: Default::default(),
         event_window: None,
         state_history: None,
         history_index: history_index::HistoryIndex::default(),

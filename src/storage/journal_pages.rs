@@ -3,6 +3,16 @@
 //! sequential reads without retaining event bodies or indexing every record.
 use super::*;
 
+pub(in crate::storage) struct CheckedTranscriptPage {
+    session: Uuid,
+    cursor: TranscriptCursor,
+    limit: usize,
+    operator: bool,
+    version: RecoveryVersion,
+    bytes: Box<[u8]>,
+    assets: Vec<AssetRef>,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Position {
     after: u64,
@@ -97,6 +107,77 @@ impl Window {
 }
 
 impl Storage {
+    /// Large journals do not fit the decoded journal cache. Keep the two most
+    /// recent rendered pages, verifying their external assets again on every hit.
+    pub(crate) fn with_transcript_page(
+        &mut self,
+        session: Uuid,
+        cursor: TranscriptCursor,
+        limit: usize,
+        operator: bool,
+        project: impl FnOnce(
+            &[JournalEvent],
+            &dyn Fn(&AssetRef) -> std::result::Result<Vec<u8>, RpcError>,
+        ) -> std::result::Result<Value, RpcError>,
+    ) -> std::result::Result<Value, RpcError> {
+        let version =
+            if self.journal_cache_max_bytes > 0 && self.cached_journal_index(session).is_none() {
+                self.recovery_version(session)?
+            } else {
+                None
+            };
+        if let Some(version) = &version
+            && let Some(page) = self.transcript_pages.iter().find(|page| {
+                page.session == session
+                    && page.cursor == cursor
+                    && page.limit == limit
+                    && page.operator == operator
+                    && &page.version == version
+            })
+        {
+            let reader = self.workspace_assets();
+            for reference in &page.assets {
+                reader.verify(reference)?;
+            }
+            if self.recovery_version(session)?.as_ref() != Some(version) {
+                return Err(observation_changed());
+            }
+            return serde_json::from_slice(&page.bytes).map_err(storage_error);
+        }
+
+        let assets = std::cell::RefCell::new(Vec::new());
+        let page = self.with_live_observation(session, |store, journal| {
+            project(journal, &|reference| {
+                let bytes = store.read_asset(reference)?;
+                if version.is_some() {
+                    assets.borrow_mut().push(reference.clone());
+                }
+                Ok(bytes)
+            })
+        })?;
+        if let Some(version) = version
+            && self.cached_journal_index(session).is_none()
+            && self.recovery_version(session)?.as_ref() == Some(&version)
+        {
+            let bytes = serde_json::to_vec(&page).map_err(storage_error)?;
+            if bytes.len() <= OBSERVATION_BYTES.min(self.journal_cache_max_bytes / 2) {
+                if self.transcript_pages.len() == 2 {
+                    self.transcript_pages.pop_front();
+                }
+                self.transcript_pages.push_back(CheckedTranscriptPage {
+                    session,
+                    cursor,
+                    limit,
+                    operator,
+                    version,
+                    bytes: bytes.into_boxed_slice(),
+                    assets: assets.into_inner(),
+                });
+            }
+        }
+        Ok(page)
+    }
+
     /// Only the verified boundary can suggest an empty suffix. Confirm it
     /// against the live journal, preserving the full-cache path for small sessions.
     pub(crate) fn verified_transcript_end(

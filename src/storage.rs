@@ -256,6 +256,12 @@ pub(crate) use history_access::WorkspaceTextWitness;
 mod jobs;
 mod journal;
 pub(crate) use journal::RecoveryVersion;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TranscriptCursor {
+    After(u64),
+    Earlier(Option<u64>),
+}
+
 pub(crate) type StateHistory = (Vec<JournalEvent>, Vec<JournalEvent>);
 mod kb;
 #[cfg(target_os = "linux")]
@@ -370,6 +376,7 @@ pub struct Storage {
     #[cfg(test)]
     journal_cache_measured_events: u64,
     transcript_boundaries: std::collections::VecDeque<journal::CheckedTranscriptBoundary>,
+    transcript_pages: std::collections::VecDeque<journal::CheckedTranscriptPage>,
     event_window: Option<journal::CheckedEventWindow>,
     state_history: Option<journal::CachedStateHistory>,
     // Derived visible text only; never persisted or used to admit a read.

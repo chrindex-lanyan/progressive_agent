@@ -318,7 +318,7 @@ TMPDIR="$PWD/tmp" python3 -B scripts/release_rc_acceptance.py \
 
 ### 7.1 一键分层入口（推荐）
 
-通用验证可以从 Linux 或 Windows 原生终端启动。在仓库根目录运行 `python -B scripts/verify_local.py --profile portable`。Linux 上的解释器也可写作 `python3`。这条命令检查文档、全部前端行为、静态渲染、验证工具和 DeepSeek 插件的本机回环协议。本批在两端以 Python 和 Node 26 实跑。Linux Core、工作区子进程、真实 Firefox 的端到端验收仍使用下面的 Linux 入口。若从另一台机器操作，SSH 可直接运行工作区内的 Python 命令。[验证入口](../scripts/verify_local.py)
+通用验证可以从 Linux 或 Windows 原生终端启动。在仓库根目录运行 `python -B scripts/verify_local.py --profile portable`。Linux 上的解释器也可写作 `python3`。这条命令检查文档、全部前端行为、静态渲染、验证工具和 DeepSeek 插件的本机回环协议。加 `--profile browser` 会在同一条命令中运行浏览器夹具的交互回归。这些断言可在两个平台运行。需要 Linux pidfd、进程组或 Unix 定时器的用例在 Linux 验收，验证真实工作台仍需 Firefox 与本机 Core。两端均以 Python 和 Node 26 实跑。Linux Core、工作区子进程、真实 Firefox 的端到端验收仍使用下面的 Linux 入口。若从另一台机器操作，SSH 可直接运行工作区内的 Python 命令。[验证入口](../scripts/verify_local.py)
 
 ~~~bash
 TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile fast      # fmt + clippy(-D warnings) + check_docs

@@ -56,15 +56,19 @@ const PREVIEW_FIELDS=['preview_id','session_id','source_sha256','page',
 const PNG_HEADER=[137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82];
 const PNG_END=[0,0,0,0,73,69,78,68,174,66,96,130];
 
-export function artifactPreviewAvailable(state,office=false){
-  return state.authenticated&&activeSession(state)
-    &&['session.transcript.artifacts',PDF_PREVIEW_METHOD,CANCEL_METHOD].every(cap=>state.capabilities.has(cap))
+function hasArtifactPreview(state,office){
+  return ['session.transcript.artifacts',PDF_PREVIEW_METHOD,CANCEL_METHOD].every(cap=>state.capabilities.has(cap))
     &&(!office||state.capabilities.has(OFFICE_PREVIEW_METHOD));
+}
+export function artifactPreviewAvailable(state,office=false){
+  return state.authenticated&&activeSession(state)&&hasArtifactPreview(state,office);
 }
 
 export function inputDocumentPreviewFormats(state){
-  if(!state.authenticated||!activeSession(state)||!state.capabilities.has(INPUT_PREVIEW_METHOD)
-    ||!state.capabilities.has(CANCEL_METHOD))return NO_INPUT_FORMATS;
+  return state.authenticated&&activeSession(state)?advertisedDocumentFormats(state):NO_INPUT_FORMATS;
+}
+function advertisedDocumentFormats(state){
+  if(!state.capabilities.has(INPUT_PREVIEW_METHOD)||!state.capabilities.has(CANCEL_METHOD))return NO_INPUT_FORMATS;
   const contract=state.info?.input_document_preview;
   if(!contract||Array.isArray(contract)||typeof contract!=='object'||Object.keys(contract).length!==2
     ||!Object.hasOwn(contract,'version')||contract.version!==1
@@ -168,7 +172,7 @@ function createPagePreviewViews(state,{rpc,urlApi}){
     add(doc,root,ctx,connection,item.asset,{
       format,method:office?OFFICE_PREVIEW_METHOD:PDF_PREVIEW_METHOD,timeout:office?45000:15000,
       identity:{event_id:record.event_id,artifact_index:item.artifact_index},
-      available:()=>artifactPreviewAvailable(state,office),
+      supported:()=>hasArtifactPreview(state,office),
     });
   }
   function addDocument(doc,root,ctx,connection,item){
@@ -176,19 +180,21 @@ function createPagePreviewViews(state,{rpc,urlApi}){
     add(doc,root,ctx,connection,item.asset,{
       format:item.format.toUpperCase(),method:INPUT_PREVIEW_METHOD,timeout:45000,
       identity:{document_id:item.document_id},
-      available:()=>inputDocumentPreviewFormats(state).includes(item.format),
+      supported:()=>advertisedDocumentFormats(state).includes(item.format),
     });
   }
-  function add(doc,root,ctx,connection,asset,{format,method,timeout,identity,available}){
+  function add(doc,root,ctx,connection,asset,{format,method,timeout,identity,supported}){
     if(!UUID.test(ctx.session_id??'')||!positive(asset.bytes,PREVIEW_SOURCE_MAX))return;
-    if(!available()){
-      if(state.authenticated&&activeSession(state)&&state.capabilities.has('session.asset')){
+    if(!supported()){
+      if(state.authenticated&&state.capabilities.has('session.asset')){
         const setup=el(doc,'details','hint');
         setup.append(el(doc,'summary','','如何启用内置预览'),el(doc,'p','',previewSetup(format)));
         root.append(setup);
       }
       return;
     }
+    const available=()=>state.authenticated&&activeSession(state)&&supported();
+    if(!available())return;
     const panel=el(doc,'div','artifact-preview');
     panel.hidden=true;
     const button=(text,handler)=>{

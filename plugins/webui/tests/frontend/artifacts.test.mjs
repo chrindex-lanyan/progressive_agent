@@ -605,6 +605,11 @@ test('input preview capabilities are closed, format-specific and preserve archiv
   const card=input=>f.view.documentNodes(doc,[input])[0];
   assert.ok(find(card(pdf),'预览 PDF'));
   assert.equal(find(card(docx),'预览 DOCX'),undefined);
+  const metadata=f.state.data.metadata;
+  f.state.data.metadata=null;
+  assert.match(card(docx).textContent,/setup_documents\.py office/);
+  assert.doesNotMatch(card(pdf).textContent,/setup_documents\.py pdf/);
+  f.state.data.metadata=metadata;
   for(const contract of [
     null, {version:2,formats:['pdf']}, {version:1,formats:['pdf'],extra:true},
     {version:1,formats:['pdf','docx']}, {version:1,formats:['pdf','pdf','xlsx','pptx']},

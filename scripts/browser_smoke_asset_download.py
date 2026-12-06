@@ -107,7 +107,9 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
             ext='png' if kind=='input_image' else 'txt'
             path=downloads/f'shared-{kind}-{sid}-{src["ordinal"]+1}.{ext}'
             expected=png if kind=='input_image' else text[:grant['reference']['bytes']]
-        base.wait_for('cross-workspace saved '+kind,path.is_file)
+        # Firefox may create the destination before it finishes its .part file.
+        base.wait_for('cross-workspace saved '+kind, lambda: path.is_file()
+                      and path.stat().st_size == len(expected) and not any(downloads.glob('*.part')))
         actual=path.read_bytes()
         base.require(actual==expected and hashlib.sha256(actual).hexdigest()==grant['reference']['sha256'],'different bytes delivered')
         query={'workspace_id':bw,'session_id':sb,'grant_id':grant['grant_id']}

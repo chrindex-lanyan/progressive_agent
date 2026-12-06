@@ -4,6 +4,7 @@ import os
 from typing import Any
 
 import browser_smoke as base
+from offline_backup import MAX_SUPPORTED_USER_VERSION as FULL_WIRING_STORAGE_SCHEMA
 
 
 # Required operator capabilities for this fixture; unrelated additions are allowed.
@@ -79,13 +80,6 @@ def full_wiring_ssh_optional_capabilities(env=None):
     }
 
 SSH_HUMAN_CAPABILITIES = ('grant.remote_ssh', 'ssh.connections.list')
-
-# The full-wiring gate tracks the live Core schema instead of a historical
-# baseline. Keep this single value in lockstep with src/storage.rs
-# DATABASE_SCHEMA_VERSION: the gate rejects an old Core and an unreviewed
-# future schema alike, and reports both actual and expected.
-FULL_WIRING_STORAGE_SCHEMA = 36
-
 
 def full_wiring_storage_contract(info):
     """Require the live Core storage schema and its exact R08 SSH grant contract."""

@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
-import fcntl
 import hashlib
 import json
 import math
@@ -119,6 +118,8 @@ def _source_dir(data_dir: Path) -> Path:
 
 @contextlib.contextmanager
 def _lock_source(data_dir: Path):
+    import fcntl  # The live Core uses a POSIX instance lock.
+
     lock_path = data_dir / LOCK_NAME
     try:
         lock_info = os.lstat(lock_path)

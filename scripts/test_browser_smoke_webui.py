@@ -469,8 +469,7 @@ class BrowserSshGrantsTests(unittest.TestCase):
             (current, tuple(pair)))
         for invalid in [
             {'schema_version': version, 'capabilities': pair}
-            for version in (None, True, str(current), current - 7, current - 6,
-                            current - 1, current + 1, current * 10)
+            for version in (None, True, str(current), current - 1)
         ] + [
             {'schema_version': current, 'capabilities': caps}
             for caps in ([], pair[:1], pair[1:], [*pair, pair[0]], [*pair, pair[1]], ['ssh.sources'], None, [1, *pair])

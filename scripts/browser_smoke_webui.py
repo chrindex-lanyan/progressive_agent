@@ -127,8 +127,7 @@ def install_ssh_grants_fixture(temp, config):
 
 def exercise_ssh_grants(ui, endpoint, token, workspace, downloads, core, temp, fixture, output, report):
     """Real Core grant RPC and production UI; never submit a model or SSH call."""
-    from browser_smoke_capabilities import (FULL_WIRING_STORAGE_SCHEMA, SSH_HUMAN_CAPABILITIES,
-                                            full_wiring_storage_contract)
+    from browser_smoke_capabilities import full_wiring_storage_contract
 
     report['stage'] = 'SSH account read grants'
     with fixture.lock:
@@ -140,9 +139,7 @@ def exercise_ssh_grants(ui, endpoint, token, workspace, downloads, core, temp, f
     ui.click('#login-btn')
     ui.check('SSH login ready', "!document.querySelector('#app-view').hidden")
     ssh_info = ui.js("return window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result??null;")
-    ssh_schema, ssh_caps = full_wiring_storage_contract(ssh_info)
-    base.require(ssh_schema == FULL_WIRING_STORAGE_SCHEMA and ssh_caps == SSH_HUMAN_CAPABILITIES,
-                 'SSH grant mode requires the current supported schema and both exact capabilities')
+    full_wiring_storage_contract(ssh_info)
     ui.type('#session-title', 'SSH consumer')
     ui.click('#create-session-btn')
     ui.check('SSH consumer created', "document.querySelector('#chat-title').textContent==='SSH consumer'")

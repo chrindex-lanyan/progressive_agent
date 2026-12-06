@@ -131,6 +131,7 @@ impl HistoryAccess {
             return if previous.creator == creator
                 && previous.source == source
                 && previous.call == call
+                && previous.route == route
                 && previous.expires == expires
             {
                 Ok(())

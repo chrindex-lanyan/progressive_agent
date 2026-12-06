@@ -37,7 +37,7 @@ impl ManagedTextSource {
             && crate::document_uploads::sha256_valid(&self.sha256)
     }
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ManagedTextRoute {
     pub(crate) socket: PathBuf,

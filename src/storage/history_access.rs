@@ -119,7 +119,7 @@ fn valid_cross_authorizations(
     audit: &crate::history_access::AccessAudit,
     permissions: &[SourcePermission],
 ) -> bool {
-    if audit.version < 4 || audit.version == 7 {
+    if audit.version < 4 || matches!(audit.version, 7 | 8) {
         return audit.cross_read_authorizations.is_none();
     }
     let Some(authorizations) = &audit.cross_read_authorizations else {

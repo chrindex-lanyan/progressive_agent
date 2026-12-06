@@ -302,7 +302,7 @@ async fn transcript_page_and_preview_recheck_original_asset_after_a_cached_read(
     object.insert("message_asset".into(), json!(message_asset));
     object.insert("original_content_asset".into(), json!(original_asset));
     let event = append(&core, session, "user.message", payload);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let page = json!({"session_id":session,"tail":true,"limit":10});
     for _ in 0..2 {
         let result = core

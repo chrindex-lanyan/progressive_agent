@@ -1,6 +1,6 @@
 //! Durable single-agent runtime. Journal facts are not executable permissions.
-//! All storage work runs on the blocking pool; the coordinator protects only
-//! process-local admission metadata, never a transaction, fsync or network wait.
+//! Runtime database calls share one blocking worker. The coordinator holds only
+//! process-local admission state and releases it before disk or network I/O.
 #[cfg(test)]
 use crate::journal::SessionControls;
 use crate::journal::{ModelSelection, SessionLifecycle, SessionMetadata};

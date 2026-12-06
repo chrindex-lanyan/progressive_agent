@@ -4754,8 +4754,17 @@ impl Core {
                     ));
                 }
                 let args: SessionId = object(params)?;
-                self.with_store(move |store| store.session_disk_usage(args.session_id))
-                    .await
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let scan = self
+                    .with_store(move |store| store.prepare_disk_usage(args.session_id))
+                    .await?;
+                let cancel = CancellationToken::new();
+                let _cancel_when_dropped = cancel.clone().drop_guard();
+                tokio::task::spawn_blocking(move || {
+                    scan.measure(|| cancel.is_cancelled() || std::time::Instant::now() >= deadline)
+                })
+                .await
+                .map_err(|_| internal())?
             }
             "session.get" => {
                 let args: SessionId = object(params)?;

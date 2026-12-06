@@ -1423,7 +1423,6 @@ impl Storage {
 }
 
 /// Read a private SQLite snapshot without taking the writer lock or running recovery.
-#[cfg(unix)]
 pub(super) fn open_readonly_database(data_dir: &Path) -> Result<Connection> {
     let db_path = checked_db_path(data_dir)?;
     let db = Connection::open_with_flags(
@@ -1434,7 +1433,6 @@ pub(super) fn open_readonly_database(data_dir: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-#[cfg(unix)]
 fn checked_db_path(data_dir: &Path) -> Result<PathBuf> {
     let metadata = fs::symlink_metadata(data_dir)?;
     ensure!(metadata.is_dir(), "expected a real storage directory");

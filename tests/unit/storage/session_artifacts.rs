@@ -986,6 +986,69 @@ fn observation_artifact_witnesses_handle_results_before_intent_and_duplicates() 
 }
 
 #[test]
+fn disk_usage_reads_only_the_captured_committed_prefix() {
+    let (_root, data, workspace) = setup();
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let session = store.create_session(Uuid::new_v4(), "usage").unwrap().id;
+    let first = store.put_asset(b"first request").unwrap();
+    committed(
+        &mut store,
+        draft(
+            session,
+            "request.snapshot",
+            json!({"request_body_asset":first}),
+        ),
+    );
+    let path = data
+        .join("sessions")
+        .join(session.to_string())
+        .join("events.jsonl");
+    let before = fs::metadata(&path).unwrap().len();
+    let captured = store.prepare_disk_usage(session).unwrap();
+    let later = store.put_asset(b"second request").unwrap();
+    committed(
+        &mut store,
+        draft(
+            session,
+            "request.snapshot",
+            json!({"request_body_asset":later}),
+        ),
+    );
+    let old = captured.measure(|| false).unwrap();
+    assert_eq!(old["runtime_assets_complete"], true);
+    assert_eq!(old["journal_bytes"], before);
+    assert_eq!(old["scanned_journal_bytes"], before);
+    assert_eq!(old["runtime_asset_bytes"], first.bytes);
+    let all = store
+        .prepare_disk_usage(session)
+        .unwrap()
+        .measure(|| false)
+        .unwrap();
+    assert_eq!(all["runtime_asset_bytes"], first.bytes + later.bytes);
+    let mut calls = 0;
+    let partial = store
+        .prepare_disk_usage(session)
+        .unwrap()
+        .measure(|| {
+            calls += 1;
+            calls > 2
+        })
+        .unwrap();
+    assert_eq!(partial["runtime_assets_complete"], false);
+    assert_eq!(partial["scanned_journal_bytes"], before);
+    assert_eq!(partial["runtime_asset_bytes"], first.bytes);
+    assert_eq!(partial["journal_bytes"], all["journal_bytes"]);
+    #[cfg(unix)]
+    {
+        let old = store.prepare_disk_usage(session).unwrap();
+        let other = path.with_extension("previous");
+        fs::rename(&path, &other).unwrap();
+        fs::copy(other, &path).unwrap();
+        assert!(old.measure(|| false).is_err());
+    }
+}
+
+#[test]
 fn independent_tool_asset_sources_survive_revoke_and_v36_reindex() {
     let (_root, data, workspace) = setup();
     let mut store = Storage::open(&data, &workspace).unwrap();
@@ -1076,11 +1139,19 @@ fn independent_tool_asset_sources_survive_revoke_and_v36_reindex() {
             .reference,
         asset
     );
-    let usage = store.session_disk_usage(b).unwrap();
+    let usage = store
+        .prepare_disk_usage(b)
+        .unwrap()
+        .measure(|| false)
+        .unwrap();
     assert_eq!(usage["referenced_asset_count"], 1);
     assert_eq!(usage["referenced_asset_bytes"], asset.bytes);
     assert_eq!(
-        store.session_disk_usage(c).unwrap()["referenced_asset_bytes"],
+        store
+            .prepare_disk_usage(c)
+            .unwrap()
+            .measure(|| false)
+            .unwrap()["referenced_asset_bytes"],
         0
     );
     assert!(store.revoke_asset_grant(c, grant.grant_id).unwrap());

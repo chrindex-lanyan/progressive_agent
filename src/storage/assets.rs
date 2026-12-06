@@ -309,7 +309,7 @@ fn asset_path(data_dir: &Path, workspace: Uuid, digest: &str) -> Result<PathBuf>
         .join(digest))
 }
 
-fn open_private_asset(path: &Path, named: &fs::Metadata) -> Result<File> {
+pub(super) fn open_private_asset(path: &Path, named: &fs::Metadata) -> Result<File> {
     check_private_file_metadata(path, named)?;
     // The exact asset workspace and its parent must both be real private directories.
     for directory in path.ancestors().skip(1).take(2) {

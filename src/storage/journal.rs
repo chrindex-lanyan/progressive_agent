@@ -8,6 +8,8 @@ mod main_request_history;
 mod pages;
 #[path = "journal_recovery.rs"]
 mod recovery;
+#[path = "journal_usage.rs"]
+mod usage;
 pub(super) use pages::{CheckedEventWindow, CheckedTranscriptPage};
 
 const INDEXED_EVENT: &str =

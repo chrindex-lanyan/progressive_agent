@@ -141,7 +141,9 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
         &mut store,
         snapshot,
         "request.snapshot",
-        json!({"purpose":"main","input_ids":[input.id],"step_id":Uuid::new_v4()}),
+        json!({"purpose":"main","input_ids":[input.id],"step_id":Uuid::new_v4(),
+               "request_body_asset": original, "tools_asset": input.documents[0].asset,
+               "context_plan_summary":{"l2":{"summary_asset":null}}}),
     );
     store.consume_inputs(source, &[input.id], snapshot).unwrap();
     let document = &input.documents[0];
@@ -209,7 +211,8 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
         usage["result"],
         json!({"session_id":source, "journal_bytes":journal_bytes,
         "referenced_asset_count":3, "referenced_asset_bytes":asset_bytes,
-        "estimated_bytes":journal_bytes + asset_bytes})
+        "runtime_asset_bytes":original.bytes,"runtime_asset_count":1, "runtime_assets_complete":true,
+        "scanned_journal_bytes":journal_bytes,"estimated_bytes":journal_bytes + asset_bytes + original.bytes})
     );
     let create = json!({"source_session_id":source,"consumer_session_id":consumer,"document_id":document.document_id});
     let ordinary = dispatch(&core, instance, &operator, "system.info", json!({}), false).await;

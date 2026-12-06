@@ -51,6 +51,8 @@
 | 日常维护 | 批量修复，删除重复实现与自证检查 | 已删未用前端导出、重复入口、只对源码或文案作断言的测试。用原项目测试、真实浏览器交互、Rust 和跨平台 Python 门禁复核。[本批增减与验收](harness-readiness-20261206.md) |
 | 操作者验收或另定范围 | 自有项目和真实模型的交付质量、返工和费用，专用产品 SSH，旧资料切换 | [真实试用条件](#real-acceptance-readiness)列出各自前置。团队扩权、跨区图像/文档模型读取和 Windows Core 见[后续功能](#next)，存量按[已决定的顺序](../tier3-slimming-plan.md)处理。 |
 
+当前普通主请求有两次取历史。预检后到达的 `/compact` 留给下一步，正式快照仍核对控制、技能和即时工具状态。直接复用早一步的请求会改变这些操作在何时生效。现有文件版本只在写入稳定后可重用，活跃样本 20 次都未满足。后续如果调整，应把收益对准普通回合的整卷工作集，保留这些操作时序和可从磁盘找回的原文。[主请求与快照](../../src/runtime/turn.rs) · [留待下一步的手工摘要](../../src/runtime.rs) · [取样记录](harness-memory-and-latency.md#rolling-checkpoints)
+
 前批的公开事件分页、冷启动、普通追加、状态投影和聊天窗证据集中在[内存与响应报告](harness-memory-and-latency.md)。成员用量和失败定位见[成员观测](team-observation.md#failure-and-usage)，原件和资料库见[会话约定](sessions.md)及[资料库迁移](kb-reuse.md#host-global-library)。较早的证据目录 `tmp/dev-batch-three-41g944uw/` 保留在本机。
 
 ### 每批执行约束

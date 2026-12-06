@@ -210,6 +210,17 @@ WebUI 的侧栏由服务端按标题/ID 搜索，通过“加载更多”续页�
 
 wire 名将点替换为下划线，如 history_artifact_get。六个工具共用每 Run 最多 4 次成功读取、16 KiB 序列化结果预算；工作从入队前计时最多 2 秒，并受工具次数、取消及运行时间预算约束。正文搜索和产物列表每页扫描最多 1000 个事件、1 MiB 正文/元数据；验证资产共用 32 MiB 读取上限。产物列表游标绑定工作区、会话及冻结的 journal 截止点，能从同一结果内继续，不纳入后来追加的事件。无进展、无效游标或 UTF-8 切分明确失败。产物工具仍按独立的当前授权提供；help 和正文执行受所属主请求约束。Step 冻结正文及其传递来源可使用的会话 Grant ID；新建或撤销后重授的 ID 不会扩大旧 Step 的读取范围。跨工作区仍可对同一个有效的已冻结 Grant 人工确认下一次读取。正文游标不能跨视图使用。
 
+<a id="attachment-workflow"></a>
+
+### 一件附件怎样使用
+
+1. 操作者查看自己的原件，直接在 WebUI 选择文件。图片可在浏览器查看，Office 与 PDF 可下载到当前设备，用系统应用打开。
+2. 当前会话的模型需要某件已登记的材料时，按已有入口显式选中并读取。普通对话继续保留原件来源，正文或图片在需要时才读入。
+3. 另一工作区确实需要这件材料时，操作者选择原件、接收会话和用途。人工接收可以下载已分享原件。若是把一项 `file.read` 文本交给指定主模型，只确认一次，该次读取可以分页，撤回后停止后续读取。
+4. 在同一工作区给成员分工时，可在任务里注明它有权读取的项目路径。成员反馈缺少材料时由主会话补齐。跨工作区模型图像、Office 原件以及成员独立收件均留作有实际案例时的产品决定。
+
+DSH 把普通上传文件的名称、大小和可读路径提供给模型，共享执行环境中的成员可以通过任务文字得到该路径。图片另走视觉内容块，`present` 把当前会话已有文件展示为成果。核对的实现中未发现独立工作区之间按件授权及撤回的入口。参考源码在 `reference/deepseek-harness/packages/llm/llm/src/content.ts`、`reference/deepseek-harness/packages/client/file-upload/src/index.ts` 和 `reference/deepseek-harness/packages/deliverables/tool-present/src/index.ts`。[本项目的原件来源](../../src/storage/asset_grants.rs) · [一次模型读取](#managed-single-text)
+
 <a id="managed-single-text"></a>
 
 ### 逐件交给另一工作区的主模型

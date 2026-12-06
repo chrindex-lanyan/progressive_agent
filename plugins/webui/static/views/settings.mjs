@@ -3,7 +3,7 @@
 // optional credential-file PATHS; secrets never enter the catalog summary.
 import {el} from '../renderers/safe.mjs';
 import {$,status,option} from './dom.mjs';
-import {displayedHarnessCapabilities,harnessSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities,kbSupported,KB_MERGE} from '../state.mjs';
+import {displayedHarnessCapabilities,harnessSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities,hostKbOnly,kbSupported,KB_MERGE} from '../state.mjs';
 import {callGlobalOrScopedRpc,isRevisionConflict} from '../rpc.mjs';
 import {createWorkspaceLifecycle,workspaceLifecycleSupported,createWorkspaceArchive} from './workspace-lifecycle.mjs';
 import {createPanelTabs} from './tabs.mjs';
@@ -919,7 +919,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   const workspaceKbButton = $('workspace-lifecycle-kb');
   const globalKbButton = $('settings-global-kb');
   function openKbScope(scope, from) {
-    if (!kbAvailable()) return;
+    if (!kbAvailable() || (scope === 'workspace' && needsWorkspace())) return;
     if (kb && kb.scope() !== scope) {
       if (kb.isBusy()) {
         status(isOpen() ? 'settings-status' : 'workspace-lifecycle-status', '资料库操作仍在进行中，请稍后再切换。');
@@ -973,7 +973,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   function archiveAvailable() {
     return state.authenticated && (state.workbench ? typeof listWorkbenchArchives === 'function' : workspaceLifecycleSupported(state));
   }
-  function kbAvailable() { return !needsWorkspace() && kbSupported(state); }
+  function kbAvailable() { return kbSupported(state); }
   function tabVisible(tab) { return isOpen() && activeTab === tab && availableTabs().includes(tab); }
   function panelReady(tab) {
     if (tab === 'kb') return !!kb;
@@ -2500,7 +2500,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   const TAB_TITLES = {global: '通用设置', provider: '服务商与模型', ingress: '接入插件', runtime: '运行参数',
     prompts: '提示词', tools: '工具', system: '系统', archive: '已归档工作区', kb: '资料库'};
   function renderTabs(tabs = availableTabs()) {
-    if (workspaceKbButton) workspaceKbButton.hidden = !tabs.includes('kb');
+    if (workspaceKbButton) workspaceKbButton.hidden = needsWorkspace() || !tabs.includes('kb');
     if (globalKbButton) globalKbButton.hidden = !tabs.includes('kb');
     if (!tabs.includes(activeTab)) activeTab = tabs.includes('provider') ? 'provider' : tabs[0] ?? 'provider';
     if (activeTab !== 'runtime') harness?.lockRuntime();
@@ -2517,7 +2517,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         const otherTabs = Object.keys(TAB_IDS).filter(tab => tab !== 'global' && tab !== 'archive');
         const disabledTabs = otherTabs.filter(tab => !tabs.includes(tab));
         const enabledOtherTabs = otherTabs.filter(tab => tabs.includes(tab));
-        workspaceNote.textContent = disabledTabs.length === 1 && disabledTabs[0] === 'kb'
+        workspaceNote.textContent = disabledTabs.length === 0
+          ? '尚未选择工作区。全局设置和全局资料库均可直接打开。'
+          : disabledTabs.length === 1 && disabledTabs[0] === 'kb'
           ? '除「资料库」需在打开工作区后管理外，其余设置均为全局配置，无需打开工作区即可修改。'
           : enabledOtherTabs.length > 0
             ? '尚未选择工作区。当前可用的全局设置可直接修改；其余灰显页面需要先打开工作区。'
@@ -2606,7 +2608,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       void archive.load();
     } else if (tab === 'kb') {
       return withVisiblePanel(tab, () => {
-        if (kbScope && kb.scope() !== kbScope) kb.selectScope(kbScope);
+        const scope = hostKbOnly(state) ? 'global' : kbScope;
+        if (scope && kb.scope() !== scope) kb.selectScope(scope);
         kb.syncSession(true);
         if (!kb.isLoaded() && !kb.isBusy()) return kb.load();
       });

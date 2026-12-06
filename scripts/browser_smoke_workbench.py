@@ -549,15 +549,15 @@ def open_global_team_default(ui, enabled, workspace_path=None, revision=None):
         observe(ui)
     ui.menu_click('#settings-btn')
     if workspace_path is None:
-        condition(ui, 'single settings dialog unlocks global settings tabs and gates only kb without an active worker',
+        condition(ui, 'empty workbench exposes global settings and the shared library',
                   "document.querySelector('#settings-dialog').open && "
                   "document.querySelectorAll('#settings-btn').length === 1 && "
                   "document.querySelector('.topbar #settings-btn') && "
                   "!document.querySelector('#session-sidebar #settings-btn,#global-settings-btn,#global-settings-dialog') && "
-                  "!document.querySelector('#settings-no-workspace').hidden && document.querySelector('#settings-global-kb').hidden && "
+                  "!document.querySelector('#settings-no-workspace').hidden && !document.querySelector('#settings-global-kb').hidden && "
                   "['global','provider','ingress','runtime','prompts','tools','archive','system'].every(tab => {"
                   "const button = document.querySelector('#settings-tab-' + tab); return !!button && !button.hidden && !button.disabled;"
-                  "}) && !document.querySelector('#settings-tab-kb').hidden && document.querySelector('#settings-tab-kb').disabled")
+                  "}) && !document.querySelector('#settings-tab-kb').hidden && !document.querySelector('#settings-tab-kb').disabled")
     else:
         condition(ui, 'workspace settings become editable when a worker is selected',
                   "document.querySelector('#settings-no-workspace').hidden && "
@@ -585,12 +585,11 @@ def set_global_team_default(ui, api, before, after, workspace_path=None):
     open_global_team_default(ui, before, workspace_path)
     ui.click('#global-settings-team-default')
     if workspace_path is None:
-        # Disabled workspace-only kb tab must not take keyboard focus. Returning to the
-        # general settings page must retain the pending edit without reloading its CAS baseline.
-        for source, target, key in [('archive', 'system', 'ArrowRight'), ('system', 'archive', 'ArrowLeft')]:
+        # Keyboard navigation into the host library preserves the pending settings edit.
+        for source, target, key in [('archive', 'kb', 'ArrowRight'), ('kb', 'archive', 'ArrowLeft')]:
             ui.js("const tab = document.querySelector('#settings-tab-' + arguments[0]); tab.focus();"
                   "tab.dispatchEvent(new KeyboardEvent('keydown',{key:arguments[1],bubbles:true,cancelable:true}));", source, key)
-            base.wait_for('settings keyboard skips disabled kb tab', lambda: ui.js(
+            base.wait_for('settings keyboard reaches the host library', lambda: ui.js(
                 "const tab = document.querySelector('#settings-tab-' + arguments[0]);"
                 "return document.activeElement === tab && tab.getAttribute('aria-selected') === 'true';", target))
         ui.click('#settings-tab-global')
@@ -606,34 +605,40 @@ def set_global_team_default(ui, api, before, after, workspace_path=None):
               "!document.querySelector('#settings-dialog').open && document.activeElement.id === 'app-menu-btn'")
 
 
-def check_global_kb_entry(ui, *, write: bool) -> None:
+def check_global_kb_entry(ui, *, write: bool, host: bool = False) -> None:
+    prefix = 'workbench.' if host else ''
+    category = 'Host category from an empty workbench' if host else 'Global entry permission check'
     start = ui.js('return window.smokeObservations.rpc.length')
     ui.click('#settings-global-kb')
-    condition(ui, 'global KB opens at the selected worker without granting itself access',
+    condition(ui, 'global KB opens without granting itself access',
               "document.querySelector('#settings-kb-scope').value === 'global' && "
               "!document.querySelector('#settings-kb-refresh').disabled && "
               "document.querySelector('#settings-kb-grants').textContent.includes('没有 global grant') && "
-              f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='grant.list' && r.result) && "
-              f"!window.smokeObservations.rpc.slice({start}).some(r => r.method==='grant.grant')")
+              f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='{prefix}grant.list' && r.result) && "
+              f"!window.smokeObservations.rpc.slice({start}).some(r => r.method==='{prefix}grant.grant')")
     ui.click('#settings-kb-grant-write' if write else '#settings-kb-grant-read')
     condition(ui, 'explicit user grant is confirmed',
-              "window.smokeObservations.rpc.some(r => r.method==='grant.grant' && r.result) && "
+              f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='{prefix}grant.grant' && r.result) && "
               "document.querySelector('#settings-kb-status').textContent.includes('已授予全局资料') && "
               "!document.querySelector('#settings-kb-refresh').disabled")
     ui.click('#settings-kb-refresh')
     condition(ui, 'explicit refresh reads authorized global metadata',
               "document.querySelector('#settings-kb-summary').textContent.includes('global') && "
               "!document.querySelector('#settings-kb-refresh').disabled")
-    ui.type('#settings-kb-category-name', 'Global entry permission check')
+    if not host:
+        condition(ui, 'worker reads the category created before any workspace existed',
+                  f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='kb.category.list' && "
+                  "r.result?.categories?.some(c => c.name==='Host category from an empty workbench'))")
+    ui.type('#settings-kb-category-name', category)
     ui.click('#settings-kb-category-create')
     if write:
         condition(ui, 'write-authorized workspace can create a global category',
-                  f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='kb.category.create' && "
+                  f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='{prefix}kb.category.create' && "
                   "r.params.scope==='global' && r.result)")
     else:
         condition(ui, 'read-only global grant rejects the write and preserves the draft',
                   "document.querySelector('#settings-kb-category-name').value === 'Global entry permission check' && "
-                  f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='kb.category.create' && "
+                  f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='{prefix}kb.category.create' && "
                   "r.params.scope==='global' && r.error?.data?.code==='kb_grant_denied')")
 
 
@@ -672,6 +677,11 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
     })()""")
     base.require(not workspaces(api) and route(ui) == empty_route,
                  'global settings must work before any workspace is registered')
+    ui.menu_click('#settings-btn')
+    check_global_kb_entry(ui, write=True, host=True)
+    ui.click('#settings-close')
+    base.require(not workspaces(api) and route(ui) == empty_route,
+                 'using the shared library must not create a workspace')
     choose_project(ui, projects, a)
     base.wait_for('workspace A registered', lambda: len(workspaces(api)) == 1)
     aid = workspaces(api)[0]['id']

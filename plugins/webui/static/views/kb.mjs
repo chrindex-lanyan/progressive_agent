@@ -5,7 +5,7 @@ import {formatLocalTime} from '../time.mjs';
 import {appendReadSummary} from './kb-read-summary.mjs';
 import {createReviewTextPages} from './kb-review-text.mjs';
 import {createReviewRelations} from './kb-review-relations.mjs';
-import {operationId,eligibility,kbSupported,KB_MERGE} from '../state.mjs';
+import {operationId,eligibility,hostKbOnly,kbSupported,KB_MERGE} from '../state.mjs';
 import {sha256} from '../sha256.mjs';
 import {$,status,option} from './dom.mjs';
 import {parseGrantHistory,renderGrantHistory} from './grant-history.mjs';
@@ -69,7 +69,8 @@ function confidenceDelta(value) {
 }
 
 export function createKbView(state, {rpc, onStatus = (value, kind) => status('settings-kb-status', value, kind)} = {}) {
-  let scope = 'workspace', summary = null, categories = [], tags = [], items = [], searchHits = [];
+  const initialScope = () => hostKbOnly(state) ? 'global' : 'workspace';
+  let scope = initialScope(), summary = null, categories = [], tags = [], items = [], searchHits = [];
   let selected = null, grants = [], loaded = false, busy = null, sequence = 0;
   let authorityGeneration = 0, grantRequest = 0, grantAction = 0;
   let authorityConnection = state.connectionEpoch;
@@ -138,6 +139,8 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   let archiveCapabilitySignature = state.capabilities?.has?.(KB_SCOPE_ARCHIVE) ? '1' : '0';
   const setStatus = (value, kind) => onStatus(value, kind);
   const transport = rpc;
+  const call = (method, params) => hostKbOnly(state)
+    ? transport.host('workbench.' + method, params) : transport.call(method, params);
   // Responses received under an obsolete client/connection or revoked read
   // authority must not repopulate any KB surface, including merge/export.
   rpc = {...transport, call(method, params = {}) {
@@ -146,12 +149,12 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     const knowledge = method.startsWith('kb.');
     const global = params.scope === 'global' || method.startsWith('kb.merge.')
       || (method.startsWith('kb.export.') && selectedScope === 'global');
-    if (!global) return transport.call(method, params);
+    if (!global) return call(method, params);
     const stillCurrent = () => state.authenticated && connection === state.connectionEpoch
       && epoch === state.epoch && session === (state.session?.id ?? null) && selectedScope === scope
       && (!global || (generation === authorityGeneration && sourceGeneration === sourceAuthorityGeneration));
     return (async () => { try {
-      const result = await transport.call(method, params);
+      const result = await call(method, params);
       if (knowledge && !stillCurrent()) throw Error('授权或上下文已变化；旧响应已丢弃。已发出的写入须显式对账');
       return result;
     } catch (error) {
@@ -4559,6 +4562,8 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     }
   }
   function render() {
+    const scopeField = $('settings-kb-scope');
+    if (scopeField) { scopeField.value = scope; scopeField.disabled = hostKbOnly(state); }
     renderSummary(); renderGrants(); renderCategories(); renderTags(); renderItems(); renderDetail(); renderEvidenceCandidate(); renderRelationCandidate(); renderSearch(); renderReview(); renderAudit(); renderGraph(); renderMerge(); renderArchive();
     kbExport.render();
     renderItemPagination(); renderSearchPagination();
@@ -4598,6 +4603,11 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       'settings-kb-relation-process', 'settings-kb-relation-structure',
       'settings-kb-proposal-reason', 'settings-kb-review-reject-reason']) {
       const node = $(id); if (node) node.disabled = readOnly;
+    }
+    if (hostKbOnly(state)) {
+      for (const id of ['settings-kb-item-import', 'settings-kb-item-import-btn']) {
+        const field = $(id); if (field) field.disabled = true;
+      }
     }
     renderGrantControls();
   }
@@ -5591,14 +5601,14 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   function clear() {
     authorityGeneration++; grantRequest++; grantAction++; clearGrantHistory();
     clearItemInputs();
-    sequence++; scope = 'workspace'; summary = null; categories = []; tags = []; items = []; searchHits = []; selected = null; confidenceContext = null; historyItem = null; historyBinding = null; incidentContext = null; resetRevisionPager(); resetIncidentPager(); resetAudit('已退出或连接已清空；审计元数据本地状态已清空。', {resetInputs:true}); grants = []; loaded = false; busy = null;
+    sequence++; scope = initialScope(); summary = null; categories = []; tags = []; items = []; searchHits = []; selected = null; confidenceContext = null; historyItem = null; historyBinding = null; incidentContext = null; resetRevisionPager(); resetIncidentPager(); resetAudit('已退出或连接已清空；审计元数据本地状态已清空。', {resetInputs:true}); grants = []; loaded = false; busy = null;
     kbExport.clear();
     itemOffset = 0; itemLimitActual = 0; itemTotal = 0; itemPageSize = '';
     itemCategoryFilter = ''; itemTagFilter = [];
     searchOffset = 0; searchLimitActual = 0; searchTotal = 0; searchPageSize = '';
     searchCategoryFilter = ''; searchTagFilter = [];
     resetReviewState(); reviewActive = false; resetGraphState(); resetMergeState(); resetArchiveState();
-    setValue('settings-kb-scope', 'workspace');
+    setValue('settings-kb-scope', scope);
     for (const id of ['settings-kb-item-filter-category', 'settings-kb-item-tag-filter', 'settings-kb-item-page-size',
       'settings-kb-search-category', 'settings-kb-search-tag-filter', 'settings-kb-search-page-size',
       'settings-kb-search-query']) setValue(id, '');
@@ -5606,7 +5616,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   }
   function selectScope(nextScope) {
     clearItemInputs();
-    scope = nextScope;
+    scope = hostKbOnly(state) ? 'global' : nextScope;
     setValue('settings-kb-scope', scope);
     confidenceContext = null; historyItem = null; historyBinding = null;
     incidentContext = null;

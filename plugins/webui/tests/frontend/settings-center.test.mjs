@@ -827,6 +827,38 @@ test('host capabilities route provider discovery and keep kb gated when no works
   assert.equal(f.calls.length, 0);
 });
 
+test('an empty workbench opens the shared library through the host and routes a selected workspace through its worker', async t => {
+  const f = fixture(t, []);
+  f.state.workbench = true;
+  f.view.sync();
+  assert.equal(f.node('settings-global-kb').hidden, true);
+  f.state.hostCapabilities.add('workbench.kb.global');
+  const hostCalls = [];
+  f.rpc.host = (method, params) => {
+    hostCalls.push({method, params});
+    return f.rpc.call(method.slice('workbench.'.length), params);
+  };
+  f.view.sync();
+  assert.equal(f.node('workspace-lifecycle-kb').hidden, true);
+  await f.node('settings-global-kb').onclick();
+  assert.equal(f.view.kbView.scope(), 'global');
+  assert.equal(f.node('settings-kb-scope').disabled, true);
+  assert.equal(f.node('settings-kb-item-import-btn').disabled, true);
+  assert.ok(hostCalls.some(row => row.method === 'workbench.kb.item.list' && row.params.scope === 'global'));
+  assert.equal(hostCalls.some(row => row.method === 'workbench.grant.grant'), false);
+  f.state.workspaceId = 'worker-a';
+  f.state.capabilities = new Set(KB_CAPABILITIES);
+  f.state.connectionEpoch++;
+  f.view.clear();
+  f.view.sync();
+  const count = hostCalls.length;
+  await f.node('workspace-lifecycle-kb').onclick();
+  assert.equal(f.view.kbView.scope(), 'workspace');
+  assert.equal(f.node('settings-kb-scope').disabled, false);
+  assert.equal(hostCalls.length, count);
+  assert.ok(f.calls.some(row => row.method === 'kb.item.list' && row.params.scope === 'workspace'));
+});
+
 test('ingress status note never stays stuck when plugin.status is unavailable in standalone or workbench mode', async t => {
   const ingressResponse = {
     effective: {name: 'webui', command: null, args: [], cwd: null, env_allowlist: ['PATH'],

@@ -123,6 +123,23 @@ impl Storage {
         Ok(id)
     }
 
+    /// Apply the same retention as a normal write to the two scopes opened by the service.
+    pub(crate) fn kb_prune_open_ledgers(&mut self, scopes: [Uuid; 2]) -> KbResult<()> {
+        self.check_healthy()?;
+        let result = (|| {
+            let tx = self.db.transaction().map_err(storage_error)?;
+            for scope in scopes {
+                let id = scope.to_string();
+                if !scope_readonly(&tx, &id)? {
+                    ledger::prune_audits(&tx, &id)?;
+                    ledger::prune_operations(&tx, &id)?;
+                }
+            }
+            tx.commit().map_err(storage_error)
+        })();
+        self.business_result(result)
+    }
+
     pub(crate) fn kb_scope_id(&self, scope: KbScope) -> KbResult<Uuid> {
         self.kb_scope_id_optional(scope)?.ok_or_else(internal)
     }

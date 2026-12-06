@@ -2473,8 +2473,9 @@ impl KbService {
         {
             let mut store = storage.lock().map_err(|_| internal())?;
             store.kb_ensure_schema()?;
-            store.kb_ensure_scope(KbScope::Workspace)?;
-            store.kb_ensure_scope(KbScope::Global)?;
+            let workspace = store.kb_ensure_scope(KbScope::Workspace)?;
+            let global = store.kb_ensure_scope(KbScope::Global)?;
+            store.kb_prune_open_ledgers([workspace, global])?;
             store.kb_refresh_index(KbScope::Workspace)?;
             store.kb_refresh_index(KbScope::Global)?;
         }

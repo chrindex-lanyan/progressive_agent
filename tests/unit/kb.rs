@@ -193,6 +193,51 @@ fn schema_scopes_and_summary_are_idempotent() {
 }
 
 #[test]
+fn opening_prunes_active_kb_ledgers_and_preserves_archived_scopes() {
+    let f = fixture();
+    let db = rusqlite::Connection::open(f._root.path().join("data/storage.sqlite3")).unwrap();
+    // Old stores can exceed today's bounds without making another KB write.
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1026)
+         INSERT INTO kb_audits(id,scope_id,action,actor,result_json,digest,created_at)
+         SELECT printf('%s-%04d',kind,i),scope_id,'item.create','test','{}','d','2020-01-01'
+         FROM kb_scopes CROSS JOIN n;
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<258)
+         INSERT INTO kb_ops(operation_id,scope_id,kind,digest,result_json,created_at)
+         SELECT printf('%s-%04d',kind,i),scope_id,'item.create','d','{}','2020-01-01'
+         FROM kb_scopes CROSS JOIN n;
+         UPDATE kb_scopes SET archived=1 WHERE kind='workspace';",
+    )
+    .unwrap();
+    let counts = |kind: &str| -> (i64, i64) {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM kb_audits a WHERE a.scope_id=s.scope_id),
+                    (SELECT count(*) FROM kb_ops o WHERE o.scope_id=s.scope_id)
+             FROM kb_scopes s WHERE s.kind=?1",
+            [kind],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    let reopen = || {
+        KbService::new(
+            f.storage.clone(),
+            &f.workspace,
+            KbLimits::default(),
+            f.protected_roots.clone(),
+        )
+        .unwrap()
+    };
+    reopen();
+    assert_eq!(counts("workspace"), (1026, 258));
+    assert_eq!(counts("global"), (1024, 256));
+    db.execute("UPDATE kb_scopes SET archived=0 WHERE kind='workspace'", [])
+        .unwrap();
+    reopen();
+    assert_eq!(counts("workspace"), (1024, 256));
+}
+
+#[test]
 fn categories_enforce_depth_uniqueness_cycles_and_cas() {
     let fixture = fixture();
     let (root, root_revision) = fixture.category("Root", None);

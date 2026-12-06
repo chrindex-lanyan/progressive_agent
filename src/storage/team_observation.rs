@@ -54,9 +54,100 @@ enum Page {
     Run {
         member_id: Uuid,
         run_id: Uuid,
+        record: RunRecord,
         steps: Option<Vec<Step>>,
         next_after_step: Option<u32>,
     },
+}
+
+#[derive(Serialize)]
+struct RunRecord {
+    status: String,
+    task_id: Option<Uuid>,
+    dispatch_id: Option<Uuid>,
+    completion_id: Option<Uuid>,
+    created_at: String,
+    finished_at: Option<String>,
+    failure: Option<Failure>,
+}
+
+#[derive(Serialize)]
+struct Failure {
+    record_id: Uuid,
+    kind: Option<String>,
+    code: Option<String>,
+    http_status: Option<u16>,
+}
+
+// Older or imported rows may contain arbitrary text. Only expose known Core
+// classifications; the row ID and timestamp still locate unclassified evidence.
+fn observed_failure(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+    record_id: Uuid,
+) -> rusqlite::Result<Option<Failure>> {
+    let kind: Option<String> = row.get(column)?;
+    let code: Option<String> = row.get(column + 1)?;
+    let status: Option<i64> = row.get(column + 2)?;
+    if kind.is_none() && code.is_none() && status.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Failure {
+        record_id,
+        kind: kind.filter(|v| {
+            matches!(
+                v.as_str(),
+                "budget"
+                    | "cancelled"
+                    | "configuration"
+                    | "http"
+                    | "incomplete"
+                    | "orphaned"
+                    | "policy"
+                    | "protocol"
+                    | "provider"
+                    | "rate_limit"
+                    | "server"
+                    | "timeout"
+                    | "tool"
+                    | "transport"
+                    | "unsupported"
+            )
+        }),
+        code: code.filter(|v| {
+            matches!(
+                v.as_str(),
+                "http_status"
+                    | "http_transport"
+                    | "transport_timeout"
+                    | "total_deadline"
+                    | "stream_idle"
+                    | "response_headers_idle"
+                    | "provider_rate_limit"
+                    | "provider_server_error"
+                    | "provider_error"
+                    | "provider_error_event"
+                    | "member_provider_error"
+                    | "model_admission_refused"
+                    | "member_stopped"
+                    | "cancelled"
+                    | "startup_recovery"
+                    | "member_step_budget"
+                    | "member_request_budget"
+                    | "member_tool_budget"
+                    | "member_context_budget"
+                    | "member_time_budget"
+                    | "member_tool_outcome_unknown"
+                    | "member_empty_output"
+                    | "member_no_text"
+                    | "output_length"
+                    | "restricted_output"
+            )
+        }),
+        http_status: status
+            .filter(|value| (100..=599).contains(value))
+            .map(|value| value as u16),
+    }))
 }
 
 #[derive(Serialize)]
@@ -67,6 +158,8 @@ struct Step {
     reported_total_tokens: Option<String>,
     created_at: String,
     completed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<Failure>,
 }
 
 #[derive(Serialize)]
@@ -215,14 +308,24 @@ impl Storage {
     ) -> Result<Page, RpcError> {
         let member = member_id.to_string();
         let run = run_id.to_string();
-        let tracked: bool = self
+        let (tracked, record) = self
             .db
             .query_row(
-                "SELECT tools FROM (SELECT id,tools FROM team_member_runs
-               WHERE team_id=?1 AND member_id=?2 ORDER BY created_at DESC,id DESC LIMIT 10)
-             WHERE id=?3",
+                "SELECT tools,status,task_id,dispatch_id,created_at,finished_at,error_kind,error_code,http_status,
+                        (SELECT id FROM team_completions WHERE member_id=?2 AND run_id=?3 AND team_id=?1)
+                 FROM team_member_runs WHERE id=?3 AND id IN (
+                       SELECT id FROM team_member_runs WHERE team_id=?1 AND member_id=?2
+                       ORDER BY created_at DESC,id DESC LIMIT 10)",
                 params![team, member, run],
-                |row| row.get(0),
+                |row| Ok((row.get::<_, bool>(0)?, RunRecord {
+                    status: row.get(1)?,
+                    task_id: optional_uuid_column(row, 2)?,
+                    dispatch_id: optional_uuid_column(row, 3)?,
+                    created_at: row.get(4)?,
+                    finished_at: row.get(5)?,
+                    failure: observed_failure(row, 6, run_id)?,
+                        completion_id: optional_uuid_column(row, 9)?,
+                })),
             )
             .optional()
             .map_err(storage_error)?
@@ -237,7 +340,8 @@ impl Storage {
                            WHEN response_json IS NOT NULL THEN 'responded' ELSE 'unknown' END,
                     CASE WHEN completed_at IS NOT NULL AND json_valid(usage_json) THEN
                          CASE WHEN json_type(usage_json,'$.total_tokens')='integer'
-                              THEN usage_json -> '$.total_tokens' END END,created_at,completed_at
+                              THEN usage_json -> '$.total_tokens' END END,created_at,completed_at,
+                    id,error_kind,error_code,http_status
                  FROM team_member_steps INDEXED BY team_member_steps_run
                  WHERE team_id=?1 AND member_id=?2 AND run_id=?3 AND step_index>?4
                  ORDER BY step_index LIMIT ?5",
@@ -253,6 +357,7 @@ impl Storage {
                             .filter(|text| serde_json::from_str::<u64>(text).is_ok()),
                         created_at: row.get(3)?,
                         completed_at: row.get(4)?,
+                        failure: observed_failure(row, 6, uuid_column(row, 5)?)?,
                     })
                 })
                 .map_err(storage_error)?;
@@ -270,6 +375,7 @@ impl Storage {
         Ok(Page::Run {
             member_id,
             run_id,
+            record,
             steps,
             next_after_step,
         })

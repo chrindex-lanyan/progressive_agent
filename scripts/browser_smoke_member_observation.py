@@ -11,8 +11,10 @@ def member_observation_reply(n, body):
     messages = body.get('messages', [])
     last = messages[-1] if messages else {}
     expected = f'TO-01 fixture input {n}'
-    base.require(n <= 7 and last.get('role') == 'user' and last.get('content') == expected
-                 and bool(body.get('tools')) == (n == 4), 'unexpected model call in member observation fixture')
+    base.require(n <= 8 and last.get('role') == 'user' and last.get('content') == expected
+                 and bool(body.get('tools')) == (n in (4, 8)), 'unexpected model call in member observation fixture')
+    if n == 8:
+        return n, {'role': 'assistant', 'content': 'SYNTHETIC_FAILURE_BODY_NOT_FOR_OBSERVER'}, 'length'
     # Enough persisted text for a second page without dozens of model calls.
     content = f'TO-01 fixture answer {n}\n' + ('local data ' * 3100 if n < 5 else 'second member')
     return n, {'role': 'assistant', 'content': content}, 'stop'
@@ -163,7 +165,33 @@ def exercise_member_observation(ui, endpoint, token, report, observe, fixture):
     with fixture.lock:
         base.require(fixture.count == 7 and fixture.errors == 0 and fixture.rejected == 0,
                      'opening, refreshing or switching observer started execution')
+    # An explicit provider failure records both its terminal run and its failed step.
+    status, reply = api.post('/rpc', {'jsonrpc':'2.0', 'id':'failure-evidence', 'method':'team.member.invoke',
+                                'params':dict(common, member_id=members[0], input='TO-01 fixture input 8', tools=True)})
+    error = (reply or {}).get('error', {}).get('data', {})
+    base.require(status == 200 and error.get('code') == 'output_length' and error.get('outcome') == 'failed',
+                 'fixture did not return the expected recorded provider failure')
+    failed_id = error['invocation_id']
+    detail = api.rpc('team.member.observe', dict(common, member_id=members[0], run_id=failed_id))
+    failure = detail['steps'][0]['failure']
+    base.require(detail['record']['completion_id'] == error['completion_id'] and
+                 detail['record']['failure']['record_id'] == failed_id and failure['code'] == 'output_length' and
+                 'SYNTHETIC_FAILURE_BODY_NOT_FOR_OBSERVER' not in json.dumps(detail),
+                 'failed step or terminal run did not match the invocation')
+    ui.panel('#session-team-panel')
+    ui.click(entry)
+    button = '.team-observer-run-steps[data-run="' + failed_id + '"]'
+    ui.check('the failed invocation is available from the recent member runs',
+             'document.querySelector(' + json.dumps(button) + ')?.textContent==="查看失败记录"')
+    ui.click(button)
+    ui.check('the failure opens its recorded completion and step without provider content',
+             "(()=>{const t=document.querySelector('#team-observer-steps')?.textContent??'';"
+             + 'return ' + json.dumps([failed_id, error['completion_id'], failure['record_id'], 'output_length', '步骤回执'])
+             + ".every(v=>t.includes(v)) && !t.includes('SYNTHETIC_FAILURE_BODY_NOT_FOR_OBSERVER');})()")
+    with fixture.lock:
+        base.require(fixture.count == 8 and fixture.errors == 0 and fixture.rejected == 0,
+                     'reading failure evidence caused an extra model call')
     report['member_observation'] = {'switch_preserved_parent': True, 'scoped_cursor_rejected': True,
-                                    'older_page_checked': True, 'fixture_invocations': 7,
+                                    'older_page_checked': True, 'fixture_invocations': 8, 'failure_record_checked': True,
                                     'step_usage_checked': True, 'run_steps_checked': True, 'live_refresh_checked': True, 'reconnect_checked': True, 'deep_link_reload_checked': True,
                                     'model_calls_caused_by_observation': 0}

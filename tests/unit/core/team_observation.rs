@@ -438,6 +438,8 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
             VALUES(?1,?2,?3,?1,1,'REDACT-ME','test_tool','REDACT-ME','result','{\"x\":\"REDACT-ME\"}',?4,?4)",
             params![run,team.to_string(),member.to_string(),AT]).unwrap();
     }
+    f.db.execute("UPDATE team_member_runs SET status='failed',error_kind='http',error_code='http_status',http_status=429 WHERE id=?1",
+        [Uuid::from_u128(10).to_string()]).unwrap();
     let finished_run = Uuid::from_u128(11).to_string();
     f.db.execute(
         "INSERT INTO team_tasks(id,team_id,subject,status,created_at,updated_at)
@@ -468,7 +470,7 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
     // The settled run's last 731-token report is also its final step receipt.
     // The next run has one zero-token report and one prepared step awaiting a receipt.
     for (run, step, usage, completed) in [
-        (11, 1, Some(r#"{"total_tokens":-1}"#), true),
+        (11, 1_u32, Some(r#"{"total_tokens":-1}"#), true),
         (
             11,
             2,
@@ -480,10 +482,10 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
     ] {
         f.db.execute(
             "INSERT INTO team_member_steps(id,team_id,member_id,run_id,step_index,request_json,
-            request_sha256,model_selection_json,tools_json,usage_json,created_at,completed_at,response_json,error_kind)
-            VALUES(?1,?2,?3,?4,?5,'REDACT-ME',?6,'{}','[]',?7,?8,?9,?10,?11)",
+            request_sha256,model_selection_json,tools_json,usage_json,created_at,completed_at,response_json,error_kind,error_code,http_status)
+            VALUES(?1,?2,?3,?4,?5,'REDACT-ME',?6,'{}','[]',?7,?8,?9,?10,?11,?12,?13)",
             params![
-                Uuid::new_v4().to_string(),
+                Uuid::from_u128(run * 100 + u128::from(step)).to_string(),
                 team.to_string(),
                 member.to_string(),
                 Uuid::from_u128(run).to_string(),
@@ -493,7 +495,9 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
                 AT,
                 completed.then_some(AT),
                 (completed && (run, step) != (11, 1)).then_some("REDACT-ME"),
-                ((run, step) == (11, 1)).then_some("REDACT-ME")
+                ((run, step) == (11, 1)).then_some("REDACT-ME"),
+                ((run, step) == (11, 1)).then_some("provider_rate_limit"),
+                ((run, step) == (11, 1)).then_some(429)
             ],
         )
         .unwrap();
@@ -543,17 +547,31 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
         (12, None, 1, "responded", Some("0"), Some(1), Some(AT)),
         (12, Some(1), 2, "prepared", None, None, None),
     ] {
-        assert_eq!(
-            details(member, run, after).await["result"],
-            json!({"session_id":session, "member_id":member, "run_id":Uuid::from_u128(run),
-                "steps":[{"index":index,"status":status,"reported_total_tokens":tokens,
-                          "created_at":AT,"completed_at":completed}],"next_after_step":next})
-        );
+        let detail = &details(member, run, after).await["result"];
+        let mut step = json!({"index":index,"status":status,"reported_total_tokens":tokens,
+                             "created_at":AT,"completed_at":completed});
+        if status == "failed" {
+            step["failure"] = json!({"record_id":Uuid::from_u128(1101),"kind":null,
+                "code":"provider_rate_limit","http_status":429});
+        }
+        assert_eq!(detail["steps"], json!([step]));
+        assert_eq!(detail["next_after_step"], json!(next));
+        assert!(detail["record"]["failure"].is_null());
+        assert!(!detail.to_string().contains("REDACT-ME"));
     }
+    let completed = &details(member, 11, None).await["result"]["record"];
     assert_eq!(
-        details(member, 10, None).await["result"],
-        json!({"session_id":session,"member_id":member,"run_id":Uuid::from_u128(10),
-               "steps":null,"next_after_step":null})
+        completed,
+        &json!({"status":"completed","task_id":task,"dispatch_id":dispatch,
+        "created_at":AT,"finished_at":AT,"completion_id":null,"failure":null})
+    );
+    let legacy = &details(member, 10, None).await["result"];
+    assert!(legacy["steps"].is_null());
+    assert_eq!(legacy["record"]["status"], "failed");
+    assert_eq!(
+        legacy["record"]["failure"],
+        json!({"record_id":Uuid::from_u128(10),
+        "kind":"http","code":"http_status","http_status":429})
     );
     for (target, run) in [(member, 1), (other, 12)] {
         assert_eq!(

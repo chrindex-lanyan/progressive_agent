@@ -13,6 +13,15 @@ const count = raw => Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : '不�
 const stateLabel = raw => ({active:'活跃',idle:'空闲',busy:'忙碌',running:'运行中',completed:'已完成',failed:'失败',stopped:'已停止',orphaned:'失联'})[raw] ?? value(raw);
 const eligible = member => member?.role === 'member' && typeof member.id === 'string' && !!member.id;
 
+const failedRun = status => ['failed','orphaned','stopped'].includes(status);
+
+function failureLines(failure, source) {
+  if (!failure) return [];
+  const evidence = [failure.kind && '类别 ' + value(failure.kind), failure.code && '代码 ' + value(failure.code),
+    failure.http_status != null && 'HTTP ' + count(failure.http_status)].filter(Boolean);
+  return [source + ' · 记录 ID ' + value(failure.record_id), evidence.join(' · ') || '没有可公开的错误分类。'];
+}
+
 function stepUsageLabel(usage) {
   if (usage == null) return '逐步用量记录不可得';
   if (usage.prepared === 0) return '已准备步骤 0';
@@ -180,6 +189,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     controls();
     const title = el(document, 'h4', '', '运行步骤 · ' + value(run));
     title.tabIndex = -1;
+    const record = el(document, 'div', '');
     const status = el(document, 'p', 'hint', '正在读取步骤…');
     status.setAttribute('role', 'status');
     const actions = el(document, 'div', 'actions');
@@ -189,7 +199,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     }));
     const list = el(document, 'ul', 'cards');
     stepPanel.hidden = false;
-    stepPanel.replaceChildren(title, status, list, actions);
+    stepPanel.replaceChildren(title, record, status, list, actions);
     title.focus();
     const params = {session_id:view.context.session_id, member_id:view.member, run_id:run, limit:20};
     if (after !== null) params.after_step = after;
@@ -200,6 +210,17 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       if (dto?.session_id !== params.session_id || dto.member_id !== params.member_id || dto.run_id !== run
         || !(dto.steps === null || (Array.isArray(dto.steps) && dto.steps.length <= params.limit)))
         throw new Error('Unexpected run page');
+      if (dto.record) {
+        const info = dto.record;
+        const lines = ['运行记录 · ' + stateLabel(info.status) + ' · 创建 ' + (formatLocalTime(info.created_at) ?? '不可得')
+          + (info.finished_at ? ' · 结束 ' + (formatLocalTime(info.finished_at) ?? '不可得') : ''),
+          ...(info.task_id ? ['关联任务 ' + value(info.task_id)] : []),
+          ...(info.dispatch_id ? ['关联派发 ' + value(info.dispatch_id)] : []),
+          ...(info.completion_id ? ['关联完成记录 ' + value(info.completion_id)] : []),
+          ...failureLines(info.failure, '运行终态')];
+        if (failedRun(info.status) && !info.failure) lines.push('运行终态未记录错误原因。');
+        for (const line of lines) record.append(el(document, 'p', 'hint', line));
+      }
       status.textContent = dto.steps === null ? '此运行没有逐步记录。' : dto.steps.length ? '' : '此页没有已记录的步骤。';
       const labels = {prepared:'已准备，尚无回执', responded:'已收到回复', failed:'已记录失败', unknown:'回执状态不详'};
       for (const step of dto.steps ?? []) {
@@ -207,6 +228,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
           '准备：' + (formatLocalTime(step.created_at) ?? '不可得') + ' · 回执：' + (formatLocalTime(step.completed_at) ?? '不可得'),
           step.reported_total_tokens != null ? '回执报告总 token ' + value(step.reported_total_tokens)
             : step.status === 'prepared' ? '尚无用量回执' : '回执未报告总 token',
+          ...failureLines(step.failure, '步骤回执'),
         ]));
       }
       if (previous.length) actions.append(action('上一页步骤', () => loadSteps(run, previous.at(-1), previous.slice(0,-1))));
@@ -240,8 +262,8 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
         stepUsageLabel(run.step_usage),
         '末次结算总 token ' + (run.usage_tokens != null ? count(run.usage_tokens) : run.finished_at ? '未报告' : '尚无结算记录'),
       ]);
-      if (run.step_usage?.prepared > 0 && state.capabilities.has('team.member.observe.steps')) {
-        const button = action('查看步骤', () => loadSteps(run.run_id), 'team-observer-run-steps');
+      if ((run.step_usage?.prepared > 0 || failedRun(run.status)) && state.capabilities.has('team.member.observe.steps')) {
+        const button = action(failedRun(run.status) ? '查看失败记录' : '查看步骤', () => loadSteps(run.run_id), 'team-observer-run-steps');
         button.dataset.run = run.run_id;
         item.append(button);
       }

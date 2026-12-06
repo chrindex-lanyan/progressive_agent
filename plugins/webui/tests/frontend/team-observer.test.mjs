@@ -84,14 +84,15 @@ test('capability and member gating; opening an archived member reads only that m
 
 test('read-only steps page keeps exact reported totals, paginates and fences a switched run', async()=>{
   const f=fixture(); await f.team.load(); f.entry('a').onclick();
-  const runs=[{run_id:'first',step_usage:{prepared:21,reported:1}},{run_id:'second',step_usage:{prepared:1,reported:0}},{run_id:'legacy',step_usage:null}];
+  const runs=[{run_id:'first',step_usage:{prepared:21,reported:1}},{run_id:'second',step_usage:{prepared:1,reported:0}},{run_id:'legacy',status:'failed',step_usage:null}];
   f.reads[0].resolve(dto({runs})); await settle();
   const buttons=()=>descendants(f.get('runs')).filter(node=>node.className==='team-observer-run-steps');
   assert.equal(buttons().length,0); // A Core advertising only the original contract.
   f.state.capabilities.add(observe+'.steps');
   const latestPage=dto({runs,messages:[message('current','latest')],next:'current'});
   f.get('refresh').onclick(); f.reads.at(-1).resolve(latestPage); await settle();
-  assert.equal(buttons().length,2);
+  assert.equal(buttons().length,3);
+  assert.equal(buttons()[2].textContent,'查看失败记录');
   const step=(index,status,reported_total_tokens)=>({index,status,reported_total_tokens,created_at:'2026-11-24T04:00:00Z',completed_at:null});
   const page=(run_id,steps,next_after_step=null)=>({session_id:'parent',member_id:'a',run_id,steps,next_after_step});
   const panel=f.get('steps'), control=name=>descendants(panel).find(node=>node.tagName==='BUTTON' && node.textContent===name);
@@ -109,8 +110,11 @@ test('read-only steps page keeps exact reported totals, paginates and fences a s
   buttons()[1].onclick(); assert.equal(f.reads.at(-1),late); // The newest intent shares the one physical RPC slot.
   late.resolve(page('first',[step(1,'responded','999')])); await settle();
   assert.equal(f.reads.at(-1).params.run_id,'second');
-  f.reads.at(-1).resolve(page('second',[step(1,'failed',null)])); await settle();
-  assert.match(panel.textContent,/second.*已记录失败.*回执未报告总 token/);
+  const failure={record_id:'failed-receipt',kind:'http',code:'http_status',http_status:429};
+  f.reads.at(-1).resolve({...page('second',[{...step(1,'failed',null),failure}]),
+    record:{status:'failed',task_id:'task-evidence',failure:{...failure,record_id:'second'}}}); await settle();
+  assert.match(panel.textContent,/运行终态 · 记录 ID second.*已记录失败.*回执未报告总 token/);
+  assert.match(panel.textContent,/关联任务 task-evidence.*步骤回执 · 记录 ID failed-receipt.*http_status.*HTTP 429/);
   assert.doesNotMatch(panel.textContent,/first|999/);
   const beforePoll=f.reads.length; f.clock.tick(14_000);
   assert.equal(f.reads.length,beforePoll+1,'latest member page must still poll after switching runs');

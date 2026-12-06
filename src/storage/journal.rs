@@ -970,10 +970,7 @@ impl Storage {
                 && draft.kind != crate::team::MODE_EVENT
                 && self.cached_journal_index(draft.session_id).is_none()
                 && (self.journal_cache_max_bytes == 0
-                    || metadata.len() > self.journal_cache_max_bytes as u64
-                    || self.oversized_journal.is_some_and(|(session, size)| {
-                        session == draft.session_id && metadata.len() >= size
-                    }))
+                    || self.exceeds_journal_cache_budget(draft.session_id, metadata.len()))
                 && let Some(outcome) =
                     self.try_streamed_append(&draft, &path, version.as_ref(), latest_kind, &check)?
             {
@@ -1475,9 +1472,23 @@ impl Storage {
         event_id: Uuid,
     ) -> std::result::Result<Option<JournalEvent>, RpcError> {
         self.get_session(session_id)?;
+        if self.journal_cache_max_bytes != 0
+            && self.cached_journal_index(session_id).is_none()
+            && fs::symlink_metadata(self.journal_path(session_id))
+                .is_ok_and(|metadata| self.exceeds_journal_cache_budget(session_id, metadata.len()))
+        {
+            return self.visit_export_journal(session_id, Some(event_id), drop);
+        }
         let journal = self.verified_journal(session_id).map_err(storage_error)?;
         self.check_event_owner(session_id, event_id)?;
         Ok(journal.into_iter().find(|event| event.event_id == event_id))
+    }
+
+    fn exceeds_journal_cache_budget(&self, session: Uuid, bytes: u64) -> bool {
+        bytes > self.journal_cache_max_bytes as u64
+            || self
+                .oversized_journal
+                .is_some_and(|(id, size)| id == session && bytes >= size)
     }
 
     fn cached_journal_index(&self, session: Uuid) -> Option<usize> {

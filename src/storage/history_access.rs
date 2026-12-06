@@ -1,5 +1,6 @@
 //! Verified consumed-source provenance and explicitly persisted session grants.
 use super::*;
+use crate::history_access::managed_text::{self, ManagedTextSource};
 use crate::history_access::{
     FrozenHistoryGrants, HistoryAccess, HistoryGrant, ReadTarget, SourcePermission,
     WorkspaceTextSource,
@@ -118,7 +119,7 @@ fn valid_cross_authorizations(
     audit: &crate::history_access::AccessAudit,
     permissions: &[SourcePermission],
 ) -> bool {
-    if audit.version < 4 {
+    if audit.version < 4 || audit.version == 7 {
         return audit.cross_read_authorizations.is_none();
     }
     let Some(authorizations) = &audit.cross_read_authorizations else {
@@ -357,6 +358,12 @@ impl Storage {
                 {
                     permissions.clone()
                 }
+                (Some(permissions), 7)
+                    if audit.method == managed_text::READ
+                        && matches!(permissions.as_slice(), [SourcePermission::ManagedText(_)]) =>
+                {
+                    permissions.clone()
+                }
                 (Some(permissions), 5 | 6)
                     if permissions.iter().any(SourcePermission::is_global_kb) =>
                 {
@@ -369,6 +376,20 @@ impl Storage {
                     ));
                 }
             };
+            let managed_read = audit.method == managed_text::READ;
+            let managed_catalog = audit.method == managed_text::SOURCES;
+            if (audit.version == 7) != managed_read
+                || permissions
+                    .iter()
+                    .any(|p| matches!(p, SourcePermission::ManagedText(_)))
+                    != managed_read
+                || (managed_catalog && (!permissions.is_empty() || audit.version != 2))
+            {
+                return Err(RpcError::new(
+                    CONFLICT,
+                    "managed file evidence provenance invalid",
+                ));
+            }
             let source_ids: BTreeSet<_> = permissions
                 .iter()
                 .filter_map(SourcePermission::session_id)
@@ -391,8 +412,9 @@ impl Storage {
             );
             // A catalog with no explicitly granted sources records quota and
             // result integrity, not any authority to open the listed IDs.
-            let catalog_only =
-                audit.method == "history.sources" && audit.version == 2 && permissions.is_empty();
+            let catalog_only = (audit.method == "history.sources" || managed_catalog)
+                && audit.version == 2
+                && permissions.is_empty();
             let grant_count = permissions
                 .iter()
                 .filter(|p| !p.is_workspace_text())
@@ -445,6 +467,8 @@ impl Storage {
                     "history.sources"
                         | "history.search"
                         | "history.event.get"
+                        | managed_text::SOURCES
+                        | managed_text::READ
                         | "history.artifact.sources"
                         | "history.artifact.list"
                         | "history.artifact.get"
@@ -468,7 +492,10 @@ impl Storage {
                 )
                 || (audit.version == 1 && audit.method.starts_with("history.artifact."))
                 || (audit.version < 3 && audit.method.starts_with("root."))
-                || (audit.method.starts_with("history.") && source_ids.is_empty() && !catalog_only)
+                || (audit.method.starts_with("history.")
+                    && source_ids.is_empty()
+                    && !catalog_only
+                    && !managed_read)
                 || if audit.method == "root.document.inspect" {
                     audit.version != 3
                         || permissions.len() != 1
@@ -565,7 +592,7 @@ impl Storage {
         access: &HistoryAccess,
         check: &dyn Fn() -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<(Value, JournalEvent), RpcError> {
-        self.read_session_history_scoped(context, access, None, None, check)
+        self.read_session_history_scoped(context, access, None, None, None, check)
     }
 
     pub(crate) fn read_session_history_scoped(
@@ -574,6 +601,7 @@ impl Storage {
         access: &HistoryAccess,
         frozen: Option<&FrozenHistoryGrants>,
         visual_budget: Option<usize>,
+        prepared: Option<(ManagedTextSource, Value)>,
         check: &dyn Fn() -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<(Value, JournalEvent), RpcError> {
         use crate::history_access::{
@@ -598,7 +626,14 @@ impl Storage {
             ));
         }
         let target = context.query.target();
-        let catalog = matches!(context.query, HistoryQuery::Sources);
+        let catalog = matches!(
+            context.query,
+            HistoryQuery::Sources | HistoryQuery::ManagedSources
+        );
+        let managed = matches!(
+            context.query,
+            HistoryQuery::ManagedSources | HistoryQuery::ManagedPage(_)
+        );
         let content = !matches!(
             context.query,
             HistoryQuery::Sources | HistoryQuery::ArtifactSources
@@ -634,12 +669,19 @@ impl Storage {
             HistoryQuery::WorkspaceText(WorkspaceTextQuery::Event(args)) => {
                 workspace_text_root(args.session_id)?
             }
+            HistoryQuery::ManagedSources => BTreeSet::new(),
+            HistoryQuery::ManagedPage(_) => {
+                let (source, _) = prepared
+                    .as_ref()
+                    .ok_or_else(|| RpcError::new(CONFLICT, "managed page unavailable"))?;
+                [SourcePermission::ManagedText(source.clone())].into()
+            }
             HistoryQuery::ArtifactList(args) => root(args.session_id, None)?,
             HistoryQuery::ArtifactGet(args) => root(args.session_id, Some(args))?,
         };
         // Authorize roots before inspecting their private provenance metadata.
         let check_sources = |sources: &BTreeSet<_>| {
-            if catalog && sources.is_empty() {
+            if managed || (catalog && sources.is_empty()) {
                 access.check_consumer(workspace, consumer)
             } else {
                 access.check_history_sources(workspace, consumer, sources, content, frozen)
@@ -721,6 +763,7 @@ impl Storage {
         };
         let workspace_text_only = matches!(context.query, HistoryQuery::WorkspaceText(_));
         let receipt = Uuid::new_v4();
+        let mut managed_commit = None;
         let result = match context.query {
             HistoryQuery::Sources | HistoryQuery::ArtifactSources => {
                 let mut rows = Vec::new();
@@ -774,6 +817,21 @@ impl Storage {
             | HistoryQuery::WorkspaceText(WorkspaceTextQuery::Event(args)) => {
                 let scope = source_workspace(args.session_id)?;
                 self.session_event_get_in_workspace(args, scope, check, workspace_text_only)?
+            }
+            HistoryQuery::ManagedSources => access.managed_sources(
+                frozen.ok_or_else(|| RpcError::new(CONFLICT, "managed text snapshot missing"))?,
+                consumer,
+            )?,
+            HistoryQuery::ManagedPage(args) => {
+                let (source, page) =
+                    prepared.ok_or_else(|| RpcError::new(CONFLICT, "managed page unavailable"))?;
+                // The host response and UTF-8 boundary were checked before entering Storage.
+                let end = page["end"]
+                    .as_u64()
+                    .ok_or_else(|| RpcError::new(CONFLICT, "managed page end missing"))?;
+                let eof = end == source.bytes;
+                managed_commit = Some((args.grant_id, source, args.offset as u64, end, eof));
+                page
             }
             HistoryQuery::ArtifactList(args) => {
                 let scope = source_workspace(args.session_id)?;
@@ -845,7 +903,9 @@ impl Storage {
         let mut audit = |grants: Vec<AccessGrant>, authorizations| {
             let audit = AccessAudit {
                 action: AUDIT_ACTION.into(),
-                version: if global_kb {
+                version: if method == managed_text::READ {
+                    7
+                } else if global_kb {
                     5
                 } else if cross {
                     4
@@ -885,7 +945,17 @@ impl Storage {
                 | AppendOutcome::Indeterminate { error, .. } => Err(error),
             }
         };
-        let event = if catalog && required.is_empty() {
+        let event = if let Some((id, source, offset, end, eof)) = managed_commit {
+            access.commit_managed_page(id, &source, offset, end, eof, || {
+                audit(
+                    vec![AccessGrant {
+                        grant_id: id,
+                        source: SourcePermission::ManagedText(source.clone()),
+                    }],
+                    Vec::new(),
+                )
+            })?
+        } else if catalog && required.is_empty() {
             access.commit_history_catalog(workspace, consumer, || audit(Vec::new(), Vec::new()))?
         } else {
             access.commit_history_read(workspace, consumer, &required, content, frozen, audit)?

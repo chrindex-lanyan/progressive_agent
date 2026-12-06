@@ -1095,3 +1095,102 @@ fn independent_tool_asset_sources_survive_revoke_and_v36_reindex() {
         NOT_FOUND
     );
 }
+
+#[test]
+fn managed_pages_share_one_grant_but_its_persisted_dependency_cannot_be_delegated() {
+    use crate::history_access::{
+        ManagedReadArgs,
+        managed_text::{ManagedTextRoute, ManagedTextSource},
+    };
+    let (_root, data, path) = setup();
+    let mut store = Storage::open(&data, &path).unwrap();
+    let info = store.create_session(Uuid::new_v4(), "receiver").unwrap();
+    let other = store.create_session(Uuid::new_v4(), "other").unwrap().id;
+    let source = ManagedTextSource {
+        receiving_workspace: info.workspace_id,
+        receiving_session: info.id,
+        source_workspace: Uuid::new_v4(),
+        source_session: Uuid::new_v4(),
+        file_read_event: Uuid::new_v4(),
+        ordinal: 0,
+        sha256: crate::compaction::digest("好!".as_bytes()),
+        bytes: 4,
+    };
+    let id = Uuid::new_v4();
+    let creator = Uuid::new_v4();
+    let access = HistoryAccess::default();
+    store
+        .ensure_history_access_dependencies(&access, info.id)
+        .unwrap();
+    access
+        .bind_managed_text(
+            creator,
+            source.clone(),
+            ManagedTextRoute {
+                socket: path.join("unused.sock"),
+                host_pid: 1,
+                owner: creator,
+                operation_id: id,
+                workspace_id: info.workspace_id,
+            },
+        )
+        .unwrap();
+    let frozen = access.freeze_history_grants(info.id).unwrap();
+    for (recipient, grant) in [(info.id, Uuid::new_v4()), (other, id)] {
+        let err = access
+            .managed_page(&frozen, recipient, grant, 0, 3)
+            .unwrap_err();
+        assert_eq!(err.data.unwrap()["code"], "managed_text_unavailable");
+    }
+    let run = Uuid::new_v4();
+    for (offset, text, end, next) in [(0, "好", 3, Some(3)), (3, "!", 4, None)] {
+        let page = json!({"text":text,"offset":offset,"end":end,"next_offset":next,"has_more":next.is_some()});
+        let context = ReadContext {
+            consumer: info.id,
+            run,
+            step: Uuid::new_v4(),
+            call: Uuid::new_v4(),
+            query: HistoryQuery::ManagedPage(ManagedReadArgs {
+                grant_id: id,
+                offset,
+                max_bytes: Some(3),
+            }),
+        };
+        let (returned, audit) = store
+            .read_session_history_scoped(
+                context,
+                &access,
+                Some(&frozen),
+                None,
+                Some((source.clone(), page.clone())),
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(returned, page);
+        assert_eq!(audit.payload["version"], 7);
+        assert_eq!(audit.payload["grant_ids"], json!([id]));
+    }
+    assert!(
+        access.managed_sources(&frozen, info.id).unwrap()["sources"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let deps = store.history_dependencies(info.id).unwrap();
+    assert_eq!(
+        deps,
+        BTreeSet::from([SourcePermission::ManagedText(source)])
+    );
+    assert!(
+        access
+            .load_dependencies(info.workspace_id, other, deps.clone())
+            .is_err()
+    );
+    access.revoke_managed_text(creator, id);
+    assert!(access.check_consumer(info.workspace_id, info.id).is_err());
+    let reopened = HistoryAccess::default();
+    reopened
+        .load_dependencies(info.workspace_id, info.id, deps)
+        .unwrap();
+    assert!(reopened.check_consumer(info.workspace_id, info.id).is_err());
+}

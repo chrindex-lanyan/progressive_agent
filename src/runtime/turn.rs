@@ -194,6 +194,7 @@ impl RuntimeService {
             }
             access
                 .check_consumer(workspace, session)
+                .and_then(|()| access.check_managed_sources(session))
                 .map_err(|_| chat::ProviderError::admission_refused())?;
         }
         Ok(())

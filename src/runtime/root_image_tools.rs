@@ -283,8 +283,21 @@ pub(super) fn replay(
     authority: &ProjectionAuthority,
     store: &Storage,
     session: Uuid,
-) -> Result<Value, RpcError> {
+) -> Result<(Value, bool), RpcError> {
     let history = all_events(store, session)?;
+    let managed = history.iter().any(|event| {
+        event.kind == "audit.note"
+            && event.payload["action"] == crate::history_access::AUDIT_ACTION
+            && event.payload["method"] == crate::history_access::managed_text::READ
+    });
+    if managed {
+        let access = authority
+            .access
+            .as_ref()
+            .ok_or_else(|| problem("managed text authority unavailable"))?;
+        let workspace = store.ensure_history_access_dependencies(access, session)?;
+        access.check_consumer(workspace, session)?;
+    }
     let workspace = store.get_session(session)?.workspace_id;
     let needed = crate::projection::required_root_image_sources(
         workspace,
@@ -309,7 +322,7 @@ pub(super) fn replay(
         &|image| authority.read_shared(store, session, image),
     )?;
     check()?;
-    Ok(proof)
+    Ok((proof, managed))
 }
 
 #[derive(serde::Deserialize)]

@@ -3,6 +3,7 @@
 //! Effective permissions and lifecycle fences are process-local. Dependencies
 //! describe already consumed data and must be rehydrated from verified audit
 //! before model admission; they never restore a Grant.
+pub(crate) mod managed_text;
 use crate::image_uploads;
 use crate::pdf_preview::{self, Lease, PreviewRequest, Ticket};
 use crate::remote_ssh::{CapturedRemoteSsh, RemoteSshGrant, RemoteSshSource};
@@ -11,6 +12,7 @@ use crate::workspace_roots::{
     DOCUMENT_READ_TOOL, IMAGE_READ_TOOL, PreparedRoot, RootAccess, RootGrant, RootOperation,
     RootPermission, RootReadPermission, RootSource,
 };
+use managed_text::ManagedTextSource;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -115,6 +117,7 @@ pub(crate) struct WorkspaceTextSource {
 pub(crate) enum SourcePermission {
     Session(SessionSource),
     WorkspaceText(WorkspaceTextSource),
+    ManagedText(ManagedTextSource),
     Root(RootSource),
     RootDocument(RootDocumentSource),
     RootImage(RootImageSource),
@@ -186,6 +189,7 @@ impl SourcePermission {
         match self {
             Self::Session(s) => Some(s.source_workspace_id.unwrap_or(current)),
             Self::WorkspaceText(s) => Some(s.workspace_id),
+            Self::ManagedText(s) => Some(s.source_workspace),
             Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
@@ -208,6 +212,7 @@ impl SourcePermission {
                 consumer_workspace,
             ),
             Self::WorkspaceText(_)
+            | Self::ManagedText(_)
             | Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
@@ -222,6 +227,8 @@ impl SourcePermission {
         match self {
             Self::Session(s) => Some(s.session_id),
             Self::WorkspaceText(s) => Some(s.workspace_text_session_id),
+            // The foreign worker owns that session. It is never a local history lookup.
+            Self::ManagedText(_) => None,
             Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
@@ -250,6 +257,7 @@ impl SourcePermission {
                     && !s.workspace_text_session_id.is_nil()
                     && s.workspace_text_session_id != consumer
             }
+            Self::ManagedText(s) => s.valid(workspace, consumer),
             Self::Root(r) => r.valid_for(workspace),
             Self::RootDocument(source) => source.root.valid_for(workspace),
             Self::RootImage(source) => {
@@ -317,6 +325,7 @@ impl HistoryGrant {
 #[derive(Debug, Default)]
 pub(crate) struct FrozenHistoryGrants {
     grants: BTreeMap<Uuid, (ReadTarget, Uuid)>,
+    managed: BTreeSet<Uuid>,
 }
 
 impl FrozenHistoryGrants {
@@ -332,6 +341,10 @@ impl FrozenHistoryGrants {
 
     pub(crate) fn has_history_source(&self, source: Uuid) -> bool {
         self.history_sources().any(|id| id == source)
+    }
+
+    pub(crate) fn has_managed(&self) -> bool {
+        !self.managed.is_empty()
     }
 
     fn contains(&self, grant: &HistoryGrant) -> bool {
@@ -355,6 +368,7 @@ struct Changes {
 
 #[derive(Default)]
 struct State {
+    managed: BTreeMap<Uuid, managed_text::ManagedGrant>,
     grants: Vec<HistoryGrant>,
     model_kb: global_kb::ModelKbState,
     remote_ssh: crate::remote_ssh::Registry,
@@ -1123,7 +1137,13 @@ impl HistoryAccess {
             })
             .map(|g| (g.grant_id, (g.target, g.source_session_id)))
             .collect();
-        Ok(FrozenHistoryGrants { grants })
+        let managed = state
+            .managed
+            .iter()
+            .filter(|(_, grant)| grant.source.receiving_session == consumer && grant.next.is_some())
+            .map(|(&id, _)| id)
+            .collect();
+        Ok(FrozenHistoryGrants { grants, managed })
     }
 
     pub(crate) fn available(&self, consumer: Uuid) -> bool {
@@ -1596,6 +1616,17 @@ impl HistoryAccess {
                         source: SourcePermission::Session(source.clone()),
                     });
                 }
+                SourcePermission::ManagedText(item) => {
+                    let (&grant_id, _) = state
+                        .managed
+                        .iter()
+                        .find(|(_, grant)| item.valid(workspace, consumer) && grant.source == *item)
+                        .ok_or_else(|| denied("managed_text_revoked"))?;
+                    grants.push(AccessGrant {
+                        grant_id,
+                        source: source.clone(),
+                    });
+                }
                 SourcePermission::WorkspaceText(source) => {
                     if source.workspace_id != workspace
                         || state.fences.contains_key(&source.workspace_text_session_id)
@@ -1827,6 +1858,7 @@ impl HistoryAccess {
 
     pub(crate) fn clear_client(&self, creator: Uuid) {
         if let Ok(mut state) = self.state.lock() {
+            state.managed.retain(|_, grant| grant.creator != creator);
             state.pdf_previews.clear_client(creator);
             state.image_uploads.clear_client(creator);
             state
@@ -1848,6 +1880,7 @@ impl HistoryAccess {
 
     pub(crate) fn clear(&self) {
         if let Ok(mut state) = self.state.lock() {
+            state.managed.clear();
             state.pdf_previews.clear();
             state.image_uploads.clear();
             state.grants.clear();
@@ -2086,6 +2119,9 @@ impl LifecycleFence {
             .state
             .lock()
             .map_err(|_| denied("grant_registry_unavailable"))?;
+        state
+            .managed
+            .retain(|_, grant| grant.source.receiving_session != self.session);
         let removed: Vec<_> = state
             .grants
             .iter()
@@ -2234,9 +2270,20 @@ pub(crate) enum HistoryQuery {
     Event(crate::storage::ReadSessionEvent),
     WorkspaceText(WorkspaceTextQuery),
     ArtifactSources,
+    ManagedSources,
+    ManagedPage(ManagedReadArgs),
     ArtifactList(crate::storage::ListSessionArtifacts),
     ArtifactGet(crate::storage::ReadSessionArtifact),
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManagedReadArgs {
+    pub(crate) grant_id: Uuid,
+    #[serde(default)]
+    pub(crate) offset: usize,
+    pub(crate) max_bytes: Option<usize>,
+}
+
 pub(crate) enum WorkspaceTextQuery {
     Search(crate::storage::SearchSession),
     Event(crate::storage::ReadSessionEvent),
@@ -2260,6 +2307,8 @@ impl HistoryQuery {
             Self::Event(_) | Self::WorkspaceText(WorkspaceTextQuery::Event(_)) => {
                 "history.event.get"
             }
+            Self::ManagedSources => managed_text::SOURCES,
+            Self::ManagedPage(_) => managed_text::READ,
             Self::ArtifactSources => "history.artifact.sources",
             Self::ArtifactList(_) => "history.artifact.list",
             Self::ArtifactGet(_) => "history.artifact.get",

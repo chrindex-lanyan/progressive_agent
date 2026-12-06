@@ -142,10 +142,12 @@ impl RuntimeService {
             snapshot.map_or((None, false), |(id, required)| (Some(id), required));
         self.wait_control(session, run, step.id).await?;
         if let Some(workspace) = self.ensure_history_dependencies(session).await? {
-            self.history_access
+            let access = self
+                .history_access
                 .get()
-                .expect("installed history registry")
-                .check_consumer(workspace, session)?;
+                .expect("installed history registry");
+            access.check_consumer(workspace, session)?;
+            access.check_managed_sources(session)?;
         }
         let exhausted = {
             let c = self.lock();

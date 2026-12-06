@@ -1966,11 +1966,19 @@ impl RuntimeService {
     pub async fn replay(&self, session: Uuid) -> Result<Value, RpcError> {
         let authority = root_image_tools::authority(self);
         let lease = self.workspace_gate.observe()?;
-        self.db(move |store| {
-            let _lease = lease;
-            root_image_tools::replay(&authority, store, session)
-        })
-        .await
+        let (proof, managed) = self
+            .db(move |store| {
+                let _lease = lease;
+                root_image_tools::replay(&authority, store, session)
+            })
+            .await?;
+        if managed {
+            self.history_access
+                .get()
+                .ok_or_else(|| problem("managed text authority unavailable"))?
+                .check_managed_sources(session)?;
+        }
+        Ok(proof)
     }
     pub async fn transcript(
         &self,
@@ -2805,6 +2813,8 @@ fn wire_tool_name(name: &str) -> &str {
         "history.sources" => "history_sources",
         "history.search" => "history_search",
         "history.event.get" => "history_event_get",
+        "history.shared_text.sources" => "history_shared_text_sources",
+        "history.shared_text.get" => "history_shared_text_get",
         "history.artifact.sources" => "history_artifact_sources",
         "history.artifact.list" => "history_artifact_list",
         "history.artifact.get" => "history_artifact_get",
@@ -2874,6 +2884,8 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "history_sources" => "history.sources",
         "history_search" => "history.search",
         "history_event_get" => "history.event.get",
+        "history_shared_text_sources" => "history.shared_text.sources",
+        "history_shared_text_get" => "history.shared_text.get",
         "history_artifact_sources" => "history.artifact.sources",
         "history_artifact_list" => "history.artifact.list",
         "history_artifact_get" => "history.artifact.get",

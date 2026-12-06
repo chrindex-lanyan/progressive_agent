@@ -371,6 +371,7 @@ pub struct Storage {
     journal_cache_max_bytes: usize,
     // Route ordinary appends through streaming after the decoded prefix exceeded the cache.
     oversized_journal: Option<(Uuid, u64)>,
+    verified_large_append: Option<journal::VerifiedLargeAppend>,
     #[cfg(test)]
     journal_full_scans: u64,
     #[cfg(test)]

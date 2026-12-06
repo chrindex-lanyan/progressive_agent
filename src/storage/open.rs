@@ -1362,6 +1362,7 @@ impl Storage {
             journal_cache: Vec::new(),
             journal_cache_max_bytes: settings.journal_cache_max_bytes,
             oversized_journal: None,
+            verified_large_append: None,
             #[cfg(test)]
             journal_full_scans: 0,
             #[cfg(test)]

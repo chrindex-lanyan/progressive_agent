@@ -331,6 +331,21 @@ fn oversized_append_checks_retry_identity_and_repairs_only_stale_index() {
         store.indexed_event_owner(first.event_id).unwrap(),
         Some(session)
     );
+
+    // Re-establish the proof after repair. A separate SQLite writer must
+    // invalidate it even though this connection's total_changes is unchanged.
+    append_audit(&mut store, session, "warm");
+    other
+        .execute(
+            "DELETE FROM event_index WHERE event_id=?1",
+            [next.event_id.to_string()],
+        )
+        .unwrap();
+    append_audit(&mut store, session, "repair external edit");
+    assert_eq!(
+        store.indexed_event_owner(next.event_id).unwrap(),
+        Some(session)
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -450,8 +465,15 @@ fn journal_cache_bounds_sessions_and_keeps_interleaved_ones_warm() {
 #[cfg(target_os = "linux")]
 #[test]
 fn journal_cache_invalidates_on_in_place_journal_change() {
+    for budget in [StorageSettings::default().journal_cache_max_bytes, 1] {
+        check_in_place_journal_change(budget);
+    }
+}
+
+fn check_in_place_journal_change(budget: usize) {
     let temp = tempfile::tempdir().unwrap();
     let mut store = open_store(&temp);
+    store.journal_cache_max_bytes = budget;
     let session = store
         .create_session(Uuid::new_v4(), "cache tamper")
         .unwrap()

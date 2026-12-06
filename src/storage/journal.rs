@@ -60,6 +60,15 @@ impl TranscriptFileVersion {
 // Linux) the cache is never populated or consulted.
 const MAX_CACHED_JOURNALS: usize = 4;
 
+// Last large prefix this connection physically verified and extended. It holds
+// neither event bodies nor an event-id list.
+pub(super) struct VerifiedLargeAppend {
+    session: Uuid,
+    file: TranscriptFileVersion,
+    data_version: i64,
+    changes: u64,
+}
+
 pub(super) struct CachedJournal {
     session: Uuid,
     version: TranscriptFileVersion,
@@ -1198,7 +1207,23 @@ impl Storage {
         );
         let mut witness = super::session_artifacts::CallEvidence::default();
         let mut latest = None;
-        let matches = {
+        // data_version tracks commits by other connections, total_changes
+        // tracks writes (including trigger effects) on this one. The deferred
+        // transaction has already established its snapshot by reading the head.
+        let changes = tx.total_changes();
+        let data_version = version
+            .filter(|_| self.journal_cache_max_bytes != 0)
+            .and_then(|_| {
+                tx.query_row("PRAGMA main.data_version", [], |row| row.get::<_, i64>(0))
+                    .ok()
+            });
+        let reuse = self.verified_large_append.as_ref().is_some_and(|proof| {
+            proof.session == id && Some(&proof.file) == version
+                && Some(proof.data_version) == data_version && proof.changes == changes
+        }) && latest_kind.is_none() && result_call.is_none()
+            // A replay needs its physical body even when SQLite is write-locked.
+            && matches!(self.indexed_event_owner(draft.event_id), Ok(None));
+        if !reuse {
             let mut indexed = tx.prepare_cached(INDEXED_EVENT);
             let mut matched = true;
             let mut previous = None;
@@ -1236,19 +1261,18 @@ impl Storage {
                 return Ok(Some(AppendOutcome::Committed(previous)));
             }
             drop(indexed.map_err(storage_error)?);
-            matched
-        };
-        if !matches
-            || tx
-                .query_row(
-                    "SELECT count(*) FROM event_index WHERE session_id=?1",
-                    [&owner],
-                    |r| r.get::<_, u64>(0),
-                )
-                .map_err(storage_error)?
-                != count
-        {
-            return Ok(None);
+            if !matched
+                || tx
+                    .query_row(
+                        "SELECT count(*) FROM event_index WHERE session_id=?1",
+                        [&owner],
+                        |r| r.get::<_, u64>(0),
+                    )
+                    .map_err(storage_error)?
+                    != count
+            {
+                return Ok(None);
+            }
         }
         self.validate_new_append(draft)?;
         // Claim the writer after read-only replays. SQLite upgrades this exact
@@ -1269,6 +1293,7 @@ impl Storage {
         }
         check(latest)?;
         let (event, line, mut file, path) = self.prepare_append_record(draft, count, version)?;
+        let mut proof = None;
         let result = (|| -> Result<()> {
             sync_append(&mut file, &path, &line)?;
             let event_id = event.event_id.to_string();
@@ -1291,9 +1316,26 @@ impl Storage {
                 &committed_digest(&event)?,
                 None,
             )?;
+            // Exactly the expected index insert and head update may carry the
+            // proof forward. Capture the actual file before SQLite commits.
+            let new_changes = tx.total_changes();
+            if let Some(data_version) = data_version
+                && new_changes.checked_sub(changes) == Some(2)
+                && let Ok(metadata) = file.metadata()
+                && file.stream_position().ok() == Some(metadata.len())
+                && let Ok(Some(file)) = transcript_metadata_version(&path, &metadata)
+            {
+                proof = Some(VerifiedLargeAppend {
+                    session: id,
+                    file,
+                    data_version,
+                    changes: new_changes,
+                });
+            }
             commit_append(tx, &path, &file)?;
             Ok(())
         })();
+        self.verified_large_append = if result.is_ok() { proof } else { None };
         Ok(Some(self.finish_append_write(event, result, None)))
     }
 
@@ -1499,6 +1541,7 @@ impl Storage {
     pub(super) fn clear_journal_caches(&mut self) {
         self.journal_cache.clear();
         self.oversized_journal = None;
+        self.verified_large_append = None;
         self.event_window = None;
         self.state_history = None;
     }

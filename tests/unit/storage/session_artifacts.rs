@@ -1045,7 +1045,8 @@ fn independent_tool_asset_sources_survive_revoke_and_v36_reindex() {
     tool_result(&mut store, b, item, json!({}));
     let key = json!({"kind":"tool_artifact","source_id":one.event_id,"ordinal":0});
     // Recreate the last released on-disk schema while retaining the original journals, inputs and CAS.
-    crate::storage::legacy_schema::demote_schema_to(&store.db, 36, "PRAGMA user_version=36;").unwrap();
+    crate::storage::legacy_schema::demote_schema_to(&store.db, 36, "PRAGMA user_version=36;")
+        .unwrap();
     drop(store);
     let store = Storage::open(&data, &workspace).unwrap();
     assert_eq!(

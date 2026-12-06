@@ -143,7 +143,7 @@ def stage(host: tuple[sqlite3.Connection, dict], sources: list[tuple[sqlite3.Con
             result.commit()
             if result.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise ValueError("staged database failed integrity check")
-        (out / "host-kb-migration.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        (out / "host-kb-migration.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.chmod(out / "host-kb-migration.json", 0o600)
         offline_backup._publish_staging(out, target)
     finally:
@@ -160,16 +160,23 @@ def main() -> int:
     with contextlib.ExitStack() as opened:
         host = open_backup(args.host_backup, opened)
         sources = [open_backup(p, opened) for p in args.source_backup]
-        refs = [data["backup"] for _, data in [host,*sources]]
-        if len(set(refs)) != len(refs):
-            raise ValueError("each backup must be supplied once")
-        seen = set()
+        present = {host[1]["sqlite_sha256"]}
         if host[0].execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workbench_kb_imports'").fetchone():
-            seen = {row[0] for row in host[0].execute("SELECT backup_sha256 FROM workbench_kb_imports")}
-        pending = [(db, data) for db, data in sources if data["sqlite_sha256"] not in seen]
+            present.update(row[0] for row in host[0].execute("SELECT backup_sha256 FROM workbench_kb_imports"))
+        distinct = {}
+        duplicate_sources = []
+        for source in sources:
+            data = source[1]
+            digest = data["sqlite_sha256"]
+            if digest in distinct:
+                duplicate_sources.append(data["backup"])
+            else:
+                distinct[digest] = source
+        pending = [source for digest, source in distinct.items() if digest not in present]
         conflicts = collisions([host, *pending])
         report = {"host": host[1], "sources": [data for _, data in sources], "conflicts": conflicts,
-                  "already_imported": [data["backup"] for _, data in sources if data["sqlite_sha256"] in seen]}
+                  "duplicate_sources": duplicate_sources,
+                  "already_imported": [data["backup"] for _, data in sources if data["sqlite_sha256"] in present]}
         if args.output and not conflicts:
             stage(host, pending, args.output, report)
         print(json.dumps(report, ensure_ascii=False, indent=2))

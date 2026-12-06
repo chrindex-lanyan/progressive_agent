@@ -1307,9 +1307,39 @@ impl Storage {
         )?;
         #[cfg(target_os = "linux")]
         let workspace_root = Some(workspaces::RootBinding::capture(&workspace)?);
-        let mut storage = Self {
+        let mut storage = Self::from_open_connection(
+            db,
+            lock,
+            data_dir,
+            workspace_id,
+            archived,
+            #[cfg(target_os = "linux")]
+            workspace_root,
+            settings,
+        );
+        storage
+            .recover_pending_assets()
+            .context("recover pending assets")?;
+        storage
+            .recover_pending_root_images()
+            .context("recover pending private root images")?;
+        storage.reconcile().context("reconcile session journals")?;
+        Ok(storage)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn from_open_connection(
+        db: Connection,
+        lock: InstanceLock,
+        data_dir: PathBuf,
+        workspace_id: Uuid,
+        archived: bool,
+        #[cfg(target_os = "linux")] workspace_root: Option<workspaces::RootBinding>,
+        settings: StorageSettings,
+    ) -> Self {
+        Self {
             db,
             _lock: lock,
+            host_global_scope_id: None,
             data_dir,
             workspace_id,
             workspace_gate: crate::workspace_gate::WorkspaceGate::new(archived),
@@ -1331,21 +1361,63 @@ impl Storage {
             event_window: None,
             state_history: None,
             history_index: history_index::HistoryIndex::default(),
-        };
-        storage
-            .recover_pending_assets()
-            .context("recover pending assets")?;
-        storage
-            .recover_pending_root_images()
-            .context("recover pending private root images")?;
-        storage.reconcile().context("reconcile session journals")?;
-        Ok(storage)
+        }
+    }
+
+    /// The registry is the only host. Its normal startup checks have finished.
+    /// Hold the same shared lock as workers so an offline exclusive owner waits for all of them.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn allow_host_kb_clients(&self) -> Result<()> {
+        FileExt::try_lock_shared(&self._lock.0).context("publish workbench KB")
+    }
+
+    /// The workbench owns this dedicated database and its instance lock. A worker
+    /// opens only a KB connection; it never migrates or recovers host state.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_shared_kb(data_dir: &Path) -> Result<Self> {
+        let lock_path = data_dir.join("instance.lock");
+        check_private_file(&lock_path)?;
+        let lock = private_file(&lock_path)?;
+        FileExt::try_lock_shared(&lock).context("workbench KB is undergoing maintenance")?;
+        let db_path = checked_db_path(data_dir)?;
+        let db = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        let id = db.query_row("SELECT id FROM workspaces LIMIT 1", [], |row| {
+            uuid_column(row, 0)
+        })?;
+        Ok(Self::from_open_connection(
+            db,
+            InstanceLock(lock),
+            data_dir.into(),
+            id,
+            false,
+            None,
+            StorageSettings {
+                journal_cache_max_bytes: 0,
+            },
+        ))
     }
 }
 
 /// Read a private SQLite snapshot without taking the writer lock or running recovery.
 #[cfg(unix)]
 pub(super) fn open_readonly_database(data_dir: &Path) -> Result<Connection> {
+    let db_path = checked_db_path(data_dir)?;
+    let db = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.pragma_update(None, "trusted_schema", "OFF")?;
+    Ok(db)
+}
+
+#[cfg(unix)]
+fn checked_db_path(data_dir: &Path) -> Result<PathBuf> {
     let metadata = fs::symlink_metadata(data_dir)?;
     ensure!(metadata.is_dir(), "expected a real storage directory");
     check_mode(&metadata, data_dir, 0o700)?;
@@ -1361,10 +1433,5 @@ pub(super) fn open_readonly_database(data_dir: &Path) -> Result<Connection> {
             Err(error) => return Err(error.into()),
         }
     }
-    let db = Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    db.pragma_update(None, "trusted_schema", "OFF")?;
-    Ok(db)
+    Ok(db_path)
 }

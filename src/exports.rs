@@ -494,6 +494,7 @@ impl Drop for TaskLease<'_> {
 
 pub struct ExportService {
     store: Arc<Mutex<Storage>>,
+    global_kb: std::sync::OnceLock<Arc<Mutex<Storage>>>,
     settings: ExportSettings,
     fs: Arc<CacheFs>,
     jobs: Mutex<Registry>,
@@ -530,6 +531,7 @@ impl ExportService {
             workers: Arc::new(Semaphore::new(settings.max_concurrent)),
             readers: Arc::new(Semaphore::new(settings.max_concurrent)),
             store,
+            global_kb: Default::default(),
             settings,
             fs,
             jobs: Mutex::new(Registry::default()),
@@ -852,6 +854,21 @@ impl ExportService {
             State::Terminal { .. } | State::Expiring => Err(unavailable()),
         }
     }
+    pub(crate) fn set_global_kb(&self, store: Arc<Mutex<Storage>>) -> Result<(), RpcError> {
+        self.global_kb.set(store).map_err(|_| {
+            RpcError::new(
+                crate::wire::CONFLICT,
+                "global export source already configured",
+            )
+        })
+    }
+    fn kb_store(&self, scope: KbScope) -> &Arc<Mutex<Storage>> {
+        if scope == KbScope::Global {
+            self.global_kb.get().unwrap_or(&self.store)
+        } else {
+            &self.store
+        }
+    }
     fn execute_kb(&self, job: &Job) -> Result<Ready, RpcError> {
         let kb = job.kb.clone().ok_or_else(storage_error)?;
         let built = (|| {
@@ -859,7 +876,10 @@ impl ExportService {
             self.hooks.checkpoint("before_kb_build");
             job.check_cancel()?;
             let snapshot = {
-                let mut store = self.store.lock().map_err(|_| storage_error())?;
+                let mut store = self
+                    .kb_store(kb.scope)
+                    .lock()
+                    .map_err(|_| storage_error())?;
                 store.kb_export_snapshot(kb.scope)?
             };
             job.check_cancel()?;
@@ -965,7 +985,10 @@ impl ExportService {
         if let Some(counts) = counts {
             result["counts"] = counts.clone();
         }
-        let mut store = self.store.lock().map_err(|_| storage_error())?;
+        let mut store = self
+            .kb_store(kb.scope)
+            .lock()
+            .map_err(|_| storage_error())?;
         store
             .kb_export_audit(kb.scope, job.operation, &kb.subject, &result)
             .map_err(|_| storage_error())

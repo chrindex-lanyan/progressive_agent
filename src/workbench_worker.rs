@@ -255,6 +255,21 @@ impl Binding {
         }
     }
 
+    pub fn open_host_kb(&self, root: Option<&Path>) -> Result<Option<Storage>> {
+        #[cfg(target_os = "linux")]
+        if let Some(root) = root {
+            let directory = self
+                .protected
+                .iter()
+                .find(|d| d.path == root)
+                .context("worker KB requires a protected workbench root")?;
+            directory.recheck(true)?;
+            return Storage::open_shared_kb(&root.join(crate::workspaces::HOST_KB_DIRECTORY))
+                .map(Some);
+        }
+        Ok(None)
+    }
+
     pub fn install_global_settings_reader(&self, core: &Core) -> Result<()> {
         if let Some(reader) = &self.global_settings_reader {
             core.install_workbench_settings(Arc::clone(reader))

@@ -2438,7 +2438,8 @@ pub struct KbService {
     workspace_dir: PathBuf,
     limits: KbLimits,
     protected_roots: Vec<PathBuf>,
-    grants: KbGrants,
+    grants: Arc<KbGrants>,
+    host_global: Option<Box<KbService>>,
     exports: OnceLock<Arc<ExportService>>,
 }
 
@@ -2451,8 +2452,18 @@ impl KbService {
         limits: KbLimits,
         protected_roots: Vec<PathBuf>,
     ) -> Result<Self, RpcError> {
+        Self::with_host_global(storage, workspace_dir.into(), limits, protected_roots, None)
+    }
+
+    pub(crate) fn with_host_global(
+        storage: Arc<Mutex<Storage>>,
+        workspace_dir: PathBuf,
+        limits: KbLimits,
+        protected_roots: Vec<PathBuf>,
+        host_store: Option<Storage>,
+    ) -> Result<Self, RpcError> {
         limits.validate()?;
-        let workspace_dir = std::fs::canonicalize(workspace_dir.into()).map_err(|_| {
+        let workspace_dir = std::fs::canonicalize(workspace_dir).map_err(|_| {
             RpcError::invalid_params("workspace directory is unavailable")
                 .with_data(json!({"section": "kb", "field": "workspace_dir", "code": "kb_workspace_unavailable"}))
         })?;
@@ -2471,19 +2482,93 @@ impl KbService {
             let mut store = storage.lock().map_err(|_| internal())?;
             store.kb_ensure_schema()?;
             let workspace = store.kb_ensure_scope(KbScope::Workspace)?;
-            let global = store.kb_ensure_scope(KbScope::Global)?;
-            store.kb_prune_open_ledgers([workspace, global])?;
+            if let Some(host) = &host_store {
+                store.host_global_scope_id = Some(host.kb_scope_id(KbScope::Global)?);
+                store.kb_prune_open_ledgers([workspace])?;
+            } else {
+                let global = store.kb_ensure_scope(KbScope::Global)?;
+                store.kb_prune_open_ledgers([workspace, global])?;
+                store.kb_refresh_index(KbScope::Global)?;
+            }
             store.kb_refresh_index(KbScope::Workspace)?;
-            store.kb_refresh_index(KbScope::Global)?;
         }
-        Ok(Self {
+        let mut service = Self {
             storage,
             workspace_dir,
             limits,
             protected_roots: canonical_protected_roots,
-            grants: KbGrants::default(),
+            grants: Arc::default(),
+            host_global: None,
             exports: OnceLock::new(),
-        })
+        };
+        if let Some(host) = host_store {
+            service.host_global = Some(Box::new(
+                service.context(Arc::new(Mutex::new(host)), service.grants.clone()),
+            ));
+        }
+        Ok(service)
+    }
+
+    fn context(&self, storage: Arc<Mutex<Storage>>, grants: Arc<KbGrants>) -> Self {
+        Self {
+            storage,
+            workspace_dir: self.workspace_dir.clone(),
+            limits: self.limits,
+            protected_roots: self.protected_roots.clone(),
+            grants,
+            host_global: None,
+            exports: OnceLock::new(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn host_client(&self) -> Self {
+        self.context(self.storage.clone(), Arc::default())
+    }
+
+    fn with_global_store<T>(
+        &self,
+        local: &mut Storage,
+        action: impl FnOnce(&mut Storage) -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        match &self.host_global {
+            Some(host) => action(&mut *host.store()?),
+            None => action(local),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn handle_host(
+        &self,
+        method: &str,
+        params: Value,
+        client: &str,
+    ) -> Result<Value, RpcError> {
+        if matches!(method, "grant.grant" | "grant.list" | "grant.revoke") {
+            return self.handle(method, params, client);
+        }
+        if params.get("scope").and_then(Value::as_str) != Some("global") {
+            return Err(RpcError::invalid_params(
+                "workbench knowledge base requires global scope",
+            ));
+        }
+        let global_content = matches!(method, "kb.observe.summary" | "kb.search")
+            || [
+                "kb.category.",
+                "kb.tag.",
+                "kb.item.",
+                "kb.audit.",
+                "kb.proposal.",
+                "kb.evidence.",
+                "kb.relation.",
+                "kb.revision.",
+            ]
+            .iter()
+            .any(|prefix| method.starts_with(prefix));
+        if !global_content || method == "kb.item.import" {
+            return Err(RpcError::new(-32601, "method requires a workspace"));
+        }
+        self.handle(method, params, client)
     }
 
     pub fn limits(&self) -> KbLimits {
@@ -2497,6 +2582,10 @@ impl KbService {
     /// Installs the process-wide temporary export service. Core may configure
     /// KB and exports in either order and converges through this one-shot slot.
     pub fn install_exports(&self, exports: Arc<ExportService>) -> Result<(), RpcError> {
+        if let Some(host) = &self.host_global {
+            exports.set_global_kb(host.storage.clone())?;
+            host.install_exports(exports.clone())?;
+        }
         self.exports
             .set(exports)
             .map_err(|_| RpcError::new(wire::CONFLICT, "kb export is already configured"))?;
@@ -2848,6 +2937,12 @@ impl KbService {
     }
 
     pub fn handle(&self, method: &str, params: Value, subject: &str) -> Result<Value, RpcError> {
+        if let Some(host) = &self.host_global
+            && params.get("scope").and_then(Value::as_str) == Some("global")
+            && method.starts_with("kb.")
+        {
+            return host.handle(method, params, subject);
+        }
         match method {
             "kb.scope.archive" => self.scope_archive("kb.scope.archive", params, subject, true),
             "kb.scope.restore" => self.scope_archive("kb.scope.restore", params, subject, false),

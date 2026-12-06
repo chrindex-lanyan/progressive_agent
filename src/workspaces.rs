@@ -39,6 +39,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use worker::{Worker, WorkerClient, read_frame};
 
+pub(crate) const HOST_KB_DIRECTORY: &str = "global-kb";
+
 const QUEUE_LIMIT: usize = 128;
 const EVENT_LIMIT: usize = 64;
 const CONNECTION_LIMIT: usize = 64;
@@ -151,6 +153,7 @@ impl Drop for StartingGuard<'_> {
 
 struct Client {
     id: Uuid,
+    global_kb: Arc<crate::kb::KbService>,
     closed: CancellationToken,
     // More than one generation can have a client while a worker is replaced.
     // Use generation identity so cleanup cannot discard a different binding.
@@ -158,9 +161,10 @@ struct Client {
     subscriptions: Mutex<HashMap<Uuid, Arc<Worker>>>,
 }
 impl Client {
-    fn new(closed: CancellationToken) -> Self {
+    fn new(closed: CancellationToken, global_kb: &crate::kb::KbService) -> Self {
         Self {
             id: Uuid::new_v4(),
+            global_kb: Arc::new(global_kb.host_client()),
             closed,
             workers: Mutex::default(),
             subscriptions: Mutex::default(),
@@ -284,6 +288,7 @@ fn discover_host_executors(live_tools: &crate::tools::ToolSettings) -> Value {
 }
 
 struct Host {
+    global_kb: crate::kb::KbService,
     registry: Arc<Registry>,
     settings: Arc<Settings>,
     core: PathBuf,
@@ -503,6 +508,7 @@ impl Host {
     fn workbench_info(&self) -> Value {
         let mut capabilities = vec![
             "workbench.info",
+            "workbench.kb.global",
             "workbench.settings.get",
             "workbench.settings.save",
             "workbench.provider.settings.get",
@@ -880,6 +886,23 @@ impl Host {
     ) -> Result<Value, RpcError> {
         if client.closed.is_cancelled() || self.stop.is_cancelled() {
             return Err(offline());
+        }
+        if let Some(method) = name
+            .strip_prefix("workbench.")
+            .filter(|method| method.starts_with("kb.") || method.starts_with("grant."))
+        {
+            let kb = client.global_kb.clone();
+            let closed = client.closed.clone();
+            let id = client.id.to_string();
+            let method = method.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                if closed.is_cancelled() {
+                    return Err(offline());
+                }
+                kb.handle_host(&method, params, &id)
+            })
+            .await
+            .map_err(|_| storage_unavailable())?;
         }
         if let Some(shared) = name
             .strip_prefix("workbench.")
@@ -1424,7 +1447,17 @@ pub async fn run(
         options.startup_reminders,
     ));
     let (listener, socket) = socket::bind(&registry).await?;
+    let host_data = registry.data.join(HOST_KB_DIRECTORY);
+    let global_store = crate::storage::Storage::open(&host_data, &registry.data)?;
+    global_store.allow_host_kb_clients()?;
+    let global_kb = crate::kb::KbService::new(
+        Arc::new(Mutex::new(global_store)),
+        &registry.data,
+        crate::kb::KbLimits::default(),
+        vec![registry.data.clone()],
+    )?;
     let host = Arc::new(Host {
+        global_kb,
         registry,
         settings,
         core,
@@ -1491,7 +1524,7 @@ fn enqueue(output: &Output, closed: &CancellationToken, frame: Value) -> bool {
 async fn serve(stream: UnixStream, host: Arc<Host>) {
     let (input, mut writer) = stream.into_split();
     let closed = host.stop.child_token();
-    let client = Arc::new(Client::new(closed.clone()));
+    let client = Arc::new(Client::new(closed.clone(), &host.global_kb));
     let (output, mut frames) = mpsc::channel::<Vec<u8>>(CONNECTION_OUTPUT_LIMIT);
     let writer_closed = closed.clone();
     let writer_task = tokio::spawn(async move {

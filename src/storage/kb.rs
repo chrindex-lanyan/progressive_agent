@@ -121,7 +121,10 @@ impl Storage {
     }
 
     /// Apply the same retention as a normal write to the two scopes opened by the service.
-    pub(crate) fn kb_prune_open_ledgers(&mut self, scopes: [Uuid; 2]) -> KbResult<()> {
+    pub(crate) fn kb_prune_open_ledgers(
+        &mut self,
+        scopes: impl IntoIterator<Item = Uuid>,
+    ) -> KbResult<()> {
         self.check_healthy()?;
         let result = (|| {
             let tx = self.db.transaction().map_err(storage_error)?;
@@ -137,6 +140,12 @@ impl Storage {
         self.business_result(result)
     }
 
+    pub(crate) fn effective_global_kb_id(&self) -> KbResult<Uuid> {
+        match self.host_global_scope_id {
+            Some(id) => Ok(id),
+            None => self.kb_scope_id(KbScope::Global),
+        }
+    }
     pub(crate) fn kb_scope_id(&self, scope: KbScope) -> KbResult<Uuid> {
         self.kb_scope_id_optional(scope)?.ok_or_else(internal)
     }

@@ -550,10 +550,16 @@ async fn run(arguments: Arguments) -> Result<()> {
             .filter(|path| path.exists())
             .map(std::path::Path::to_path_buf),
     );
-    core.configure_kb(
+    let host_kb = worker
+        .as_ref()
+        .map(|worker| worker.open_host_kb(arguments.worker_global_settings_dir.as_deref()))
+        .transpose()?
+        .flatten();
+    core.configure_kb_with_host(
         config.workspace_dir.clone(),
         progressive_agent::kb::KbLimits::default(),
         protected_paths,
+        host_kb,
     )?;
     core.configure_catalog_runtime_with_provider_settings(
         Arc::new(tool_host),

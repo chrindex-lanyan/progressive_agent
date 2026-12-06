@@ -331,6 +331,8 @@ pub struct Storage {
     // Drop the connection before releasing the instance lock.
     db: Connection,
     _lock: InstanceLock,
+    /// Shared global KB identity accepted by new grants and session provenance.
+    pub(crate) host_global_scope_id: Option<Uuid>,
     data_dir: PathBuf,
     workspace_id: Uuid,
     workspace_gate: Arc<crate::workspace_gate::WorkspaceGate>,

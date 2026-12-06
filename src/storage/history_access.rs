@@ -374,7 +374,7 @@ impl Storage {
                 .collect();
             for permission in &permissions {
                 if let SourcePermission::GlobalKb(source) = permission
-                    && source.global_scope_id != self.kb_scope_id(crate::kb::KbScope::Global)?
+                    && source.global_scope_id != self.effective_global_kb_id()?
                 {
                     return Err(RpcError::new(
                         CONFLICT,

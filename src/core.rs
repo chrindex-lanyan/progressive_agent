@@ -678,11 +678,22 @@ impl Core {
         limits: crate::kb::KbLimits,
         protected_roots: Vec<std::path::PathBuf>,
     ) -> Result<(), RpcError> {
-        let kb = crate::kb::KbService::new(
+        self.configure_kb_with_host(workspace_dir, limits, protected_roots, None)
+    }
+
+    pub fn configure_kb_with_host(
+        &self,
+        workspace_dir: std::path::PathBuf,
+        limits: crate::kb::KbLimits,
+        protected_roots: Vec<std::path::PathBuf>,
+        host: Option<Storage>,
+    ) -> Result<(), RpcError> {
+        let kb = crate::kb::KbService::with_host_global(
             self.storage.clone(),
             workspace_dir,
             limits,
             protected_roots,
+            host,
         )?;
         let kb = Arc::new(kb);
         self.kb
@@ -2266,7 +2277,7 @@ impl Core {
                 let workspace = store.get_session(args.consumer_session_id)?.workspace_id;
                 store.validate_history_grant_source(args.consumer_session_id, workspace)?;
                 let source = crate::history_access::GlobalKbSource {
-                    global_scope_id: store.kb_scope_id(crate::kb::KbScope::Global)?,
+                    global_scope_id: store.effective_global_kb_id()?,
                 };
                 Some((creator, workspace, args.consumer_session_id, source, generation))
             } else { None };

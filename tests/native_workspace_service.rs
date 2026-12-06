@@ -764,6 +764,106 @@ async fn run_reminder_fixture(
         .await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_kb_shares_content_and_keeps_client_grants_separate() {
+    let f = Fixture::new("http://127.0.0.1:9");
+    let service = f.start().await;
+    let mut cli = Client::connect(&service).await;
+    let scope = json!({"scope":"global"});
+    let grant = json!({"target":"global","scopes":["read","write"]});
+    assert!(
+        cli.success(None, "workbench.list", json!({})).await["workspaces"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        cli.call(None, "workbench.kb.category.list", scope.clone())
+            .await["error"]["data"]["code"],
+        "kb_grant_denied"
+    );
+    cli.success(None, "workbench.grant.grant", grant.clone())
+        .await;
+    cli.success(
+        None,
+        "workbench.kb.category.create",
+        json!({"scope":"global","name":"Host category"}),
+    )
+    .await;
+    let a = cli
+        .success(None, "workbench.add", json!({"directory":f.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let b = cli
+        .success(None, "workbench.add", json!({"directory":f.b}))
+        .await["workspace"]["id"]
+        .clone();
+    for id in [&a, &b] {
+        assert_eq!(
+            cli.call(Some(id), "kb.category.list", scope.clone()).await["error"]["data"]["code"],
+            "kb_grant_denied"
+        );
+        cli.success(Some(id), "grant.grant", grant.clone()).await;
+    }
+    cli.success(
+        Some(&a),
+        "kb.category.create",
+        json!({"scope":"global","name":"Published from A"}),
+    )
+    .await;
+    let expected = cli
+        .success(None, "workbench.kb.category.list", scope.clone())
+        .await["categories"]
+        .clone();
+    assert_eq!(expected.as_array().unwrap().len(), 2);
+    for id in [&a, &b] {
+        assert_eq!(
+            cli.success(Some(id), "kb.category.list", scope.clone())
+                .await["categories"],
+            expected
+        );
+        assert_eq!(
+            cli.success(Some(id), "kb.category.list", json!({"scope":"workspace"}))
+                .await["categories"],
+            json!([])
+        );
+    }
+    let mut other = Client::connect(&service).await;
+    assert_eq!(
+        other
+            .call(None, "workbench.kb.category.list", scope.clone())
+            .await["error"]["data"]["code"],
+        "kb_grant_denied"
+    );
+    assert!(
+        cli.call(
+            None,
+            "workbench.kb.category.list",
+            json!({"scope":"workspace"})
+        )
+        .await
+        .get("error")
+        .is_some()
+    );
+    drop(other);
+    drop(cli);
+    service.close().await;
+    let service = f.start().await;
+    let mut cli = Client::connect(&service).await;
+    assert_eq!(
+        cli.call(None, "workbench.kb.category.list", scope.clone())
+            .await["error"]["data"]["code"],
+        "kb_grant_denied"
+    );
+    cli.success(None, "workbench.grant.grant", grant).await;
+    assert_eq!(
+        cli.success(None, "workbench.kb.category.list", scope).await["categories"],
+        expected
+    );
+    drop(cli);
+    service.close().await;
+}
+
 #[tokio::test]
 async fn global_reminders_reach_existing_and_new_workers_and_preserve_model_authorship() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))

@@ -32,13 +32,6 @@ def _node_tests() -> list[str]:
     return ["node", "--test", "plugins/webui/tests/frontend/*.test.mjs"]
 
 
-def _browser_modules() -> list[str]:
-    return [
-        "scripts." + path.stem
-        for path in sorted((ROOT / "scripts").glob("test_browser_smoke*.py"))
-    ]
-
-
 def profile_commands(profile: str, *, rust_ignored_only: bool = False) -> list[tuple[str, list[str]]]:
     """Return labelled argv lists for one profile without running anything."""
     cargo = _cargo()
@@ -75,7 +68,7 @@ def profile_commands(profile: str, *, rust_ignored_only: bool = False) -> list[t
         ]
     if profile == "browser":
         return [
-            ("browser harness unit", [*python, "-m", "unittest", *_browser_modules()]),
+            ("browser harness unit", [*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_browser_smoke*.py"]),
         ]
     if profile == "optional":
         return [

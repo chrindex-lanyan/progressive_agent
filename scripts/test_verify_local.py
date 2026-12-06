@@ -38,8 +38,7 @@ class VerifyLocalPlanTests(unittest.TestCase):
         commands = verify_local.profile_commands("browser")
         self.assertEqual(len(commands), 1)
         self.assertIn("browser harness unit", commands[0][0])
-        self.assertGreater(len(commands[0][1]), 4)
-        self.assertTrue(all("test_browser_smoke" in part for part in commands[0][1] if part.startswith("scripts.")))
+        self.assertEqual(commands[0][1][-5:], ["discover", "-s", "scripts", "-p", "test_browser_smoke*.py"])
 
     def test_all_expands_in_order_without_enabling_opt_in_profiles(self) -> None:
         standard = ["fast", "unit", "browser", "optional"]

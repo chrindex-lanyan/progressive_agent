@@ -47,6 +47,25 @@ fn prepared_approval_route(
     }
 }
 
+/// Extra Skills roots authorize only `skill.read`; they never widen ordinary
+/// file reads. Reject lexical paths inside a root as well as canonical aliases
+/// in either direction, so a symlink cannot bridge the boundary. Blocking
+/// canonicalization stays on the caller's blocking worker.
+fn extra_skill_root_contains(path: &std::path::Path, roots: &[std::path::PathBuf]) -> bool {
+    if roots.iter().any(|root| path.starts_with(root)) {
+        return true;
+    }
+    let Ok(canonical) = path.canonicalize() else {
+        return false;
+    };
+    roots.iter().any(|root| {
+        canonical.starts_with(root)
+            || root
+                .canonicalize()
+                .is_ok_and(|canonical_root| canonical.starts_with(canonical_root))
+    })
+}
+
 fn document_read_state(cancel: &CancellationToken, deadline: Instant) -> Result<(), RpcError> {
     if cancel.is_cancelled() {
         return Err(problem("document read cancelled"));
@@ -401,9 +420,21 @@ impl RuntimeService {
             && self.tools.outside_workspace(&path)
         {
             let tools = self.tools.clone();
-            match tokio::task::spawn_blocking(move || tools.selected_file_reader(&path))
-                .await
-                .map_err(|_| problem("file read preparation failed"))?
+            let extra_roots = step
+                .settings
+                .skills
+                .extra_dirs
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            match tokio::task::spawn_blocking(move || {
+                if extra_skill_root_contains(&path, &extra_roots) {
+                    return Err(crate::tools::ToolError::new("sensitive_path_denied", false));
+                }
+                tools.selected_file_reader(&path)
+            })
+            .await
+            .map_err(|_| problem("file read preparation failed"))?
             {
                 Ok(reader) => Arc::new(reader),
                 Err(error) => {

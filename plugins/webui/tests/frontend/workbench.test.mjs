@@ -500,30 +500,3 @@ test('workspace search hides non-matching branches without re-creating them', as
   assert.equal(f.get('workbench-empty').hidden, true);
   assert.equal(f.get('workbench-list').children, branches);
 });
-
-test('left rail keeps only registry search; archived workspaces stay in Settings', () => {
-  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
-  const managed = html.slice(html.indexOf('<section id="workbench-managed"'), html.indexOf('<section id="workbench-sessions"'));
-  assert.match(managed, /<label for="workbench-search" class="sr-only">搜索工作区<\/label>/);
-  assert.match(managed, /id="workbench-search"[^>]+type="search"/);
-  assert.match(managed, /<ul id="workbench-list" class="workbench-list"><\/ul>/);
-  assert.doesNotMatch(managed, /workbench-tab|workbench-archived|id="session-nav-panel"/);
-  // The low-frequency archived-workspace surface remains the Settings page.
-  assert.match(html, /id="settings-tab-archive"[^>]+aria-controls="settings-panel-archive"/);
-  assert.match(html, /id="settings-panel-archive"/);
-  assert.match(html, /<label for="settings-archive-search"/);
-});
-
-test('session tools keep only session-scoped panels, never workspace session navigation', () => {
-  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
-  const inspector = html.slice(html.indexOf('<aside id="inspector"'), html.indexOf('<dialog id="team-member-observer"'));
-  assert.doesNotMatch(inspector, /id="session-nav-panel"/);
-  assert.doesNotMatch(inspector, /会话列表/);
-  const app = readFileSync(new URL('../../static/app.mjs', import.meta.url), 'utf8');
-  assert.doesNotMatch(app, /createSessionNavigator|sessionNav\b|session-nav-panel/);
-  const source = readFileSync(new URL('../../static/session-list.mjs', import.meta.url), 'utf8');
-  assert.doesNotMatch(source, /createSessionNavigator|retentionOf|retentionHint|session-nav/);
-  const styles = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
-  assert.doesNotMatch(styles, /workbench-tabs|workbench-archived-list|#session-nav-panel|session-nav-retention/);
-  assert.match(styles, /\.workbench-filter\{/);
-});

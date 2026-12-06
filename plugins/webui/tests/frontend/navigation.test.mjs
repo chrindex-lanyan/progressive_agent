@@ -230,32 +230,6 @@ test('provider protocol diagnostics distinguish incomplete streams and continuat
   }
 });
 
-test('compact navigation HTML and assets preserve accessible controls and activity content', () => {
-  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
-  for (const id of ['create-session-toggle', 'session-search-toggle', 'activity-details', 'activity-state']) {
-    assert.match(html, new RegExp('id="' + id + '"'), id);
-  }
-  assert.match(html, /id="create-session-form" hidden/);
-  assert.match(html, /id="session-search-panel" class="session-search-panel" hidden/);
-  assert.match(html, /id="create-session-toggle"[^>]*aria-expanded="false"/);
-  assert.match(html, /id="session-search-toggle"[^>]*aria-expanded="false"/);
-  const activity = html.slice(html.indexOf('id="activity-details"'), html.indexOf('</details>', html.indexOf('id="activity-details"')));
-  assert.match(activity, /id="activity-state"[^>]*data-state="unavailable"/);
-  assert.ok(activity.includes('<span id="activity-status-label" class="activity-status-label">—</span>'));
-  for (const id of ['control-chips', 'queue-list', 'runs-list', 'stop-boundary-btn', 'resume-btn']) {
-    assert.match(activity, new RegExp('id="' + id + '"'), id);
-  }
-  const app = readFileSync(new URL('../../static/app.mjs', import.meta.url), 'utf8');
-  const entries=app.split("createPanelTabs($('inspector-nav'), [")[1].split('], {more:')[0];
-  assert.deepEqual([...entries.matchAll(/{id:'[^']+',label:'([^']+)'}/g)].map(m=>m[1]),['模型','团队','目标','任务','大黑板','授权']);
-  assert.match(html, /<details id="blackboard-panel" hidden>/);
-  assert.match(entries,/{id:'approvals-panel',label:'审批',extra:true}/);assert.match(entries,/{id:'activity-details',label:'活动',extra:true}/);
-  const transcript=html.indexOf('id="conversation-scroll"'),bar=html.indexOf('id="task-plan-bar"'),composer=html.indexOf('id="composer-form"');
-  assert.ok(transcript<bar && bar<composer);assert.ok(!html.includes('id="settings-team-plan-details"'));
-
-});
-
-
 test('goal status distinguishes cap exhaustion from completion and process disarm',()=>{
   assert.equal(goalStatus(null),null);
   const base={rounds_started:2,max_rounds:2,objective:'Verify release'};

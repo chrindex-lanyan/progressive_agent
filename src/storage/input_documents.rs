@@ -125,13 +125,14 @@ pub(super) fn pending_document_rows(
     db: &Connection,
     session: Uuid,
 ) -> std::result::Result<BTreeMap<Uuid, Vec<InputDocument>>, RpcError> {
+    // Drive the join from the pending queue, independent of the number of old attachments.
     let mut stmt = db
         .prepare_cached(
-            // Start with the pending queue so older attachment metadata is never scanned.
-        "SELECT d.input_id,d.ordinal,d.document_id,d.upload_id,d.format,d.sha256,d.bytes
-         FROM inputs i CROSS JOIN input_documents d
-         WHERE i.session_id=?1 AND i.consumed_by IS NULL AND d.input_id=i.id AND d.session_id=i.session_id
-         ORDER BY i.rowid,d.ordinal",
+            "SELECT d.input_id,d.ordinal,d.document_id,d.upload_id,d.format,d.sha256,d.bytes
+             FROM inputs i CROSS JOIN input_documents d
+             WHERE i.session_id=?1 AND i.consumed_by IS NULL
+               AND d.input_id=i.id AND d.session_id=i.session_id
+             ORDER BY i.rowid,d.ordinal",
         )
         .map_err(storage_error)?;
     collect_documents(stmt.query([session.to_string()]).map_err(storage_error)?)

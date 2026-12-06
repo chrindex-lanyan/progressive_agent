@@ -632,8 +632,8 @@ impl RuntimeService {
         let boundary = boundary.map(|(run, step)| (run, step.id, step.clock.clone()));
         let authority_installed = self.history_access.get().is_some();
         self.db(move |s| {
-            let history = if protected_prefix {
-                all_events(s, session)?
+            let (history, committed_body) = if protected_prefix {
+                (all_events(s, session)?, false)
             } else {
                 s.main_request_history(session, checkpoint_config.is_some())?
             };
@@ -660,6 +660,7 @@ impl RuntimeService {
                     &history,
                     selection,
                     config,
+                    committed_body,
                 )?,
                 None => None,
             };

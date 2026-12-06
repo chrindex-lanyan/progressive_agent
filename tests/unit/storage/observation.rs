@@ -497,7 +497,8 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
         "context.summary",
         json!({"covered_event_ids":ids}),
     );
-    let history = store.main_request_history(session, true).unwrap();
+    let (history, committed_body) = store.main_request_history(session, true).unwrap();
+    assert!(committed_body);
     let find = |id| history.iter().find(|e| e.event_id == id).unwrap();
     assert_eq!(
         find(older.event_id).payload["context_event_ids"],
@@ -517,7 +518,8 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
         "tool.intent",
         json!({"run_id":recall_run,"plan":{"name":"context.search"}}),
     );
-    let scoped = store.main_request_history(session, true).unwrap();
+    let (scoped, committed_body) = store.main_request_history(session, true).unwrap();
+    assert!(!committed_body);
     let find = |id| scoped.iter().find(|e| e.event_id == id).unwrap();
     assert_eq!(find(target.event_id).payload, target.payload);
     assert_eq!(
@@ -536,7 +538,8 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
         json!({"plan":{"name":"context.search"}}),
     );
     let original = store.observed_journal(session).unwrap();
-    let private = store.main_request_history(session, true).unwrap();
+    let (private, committed_body) = store.main_request_history(session, true).unwrap();
+    assert!(!committed_body);
     assert_eq!(
         serde_json::to_value(private).unwrap(),
         serde_json::to_value(original).unwrap()

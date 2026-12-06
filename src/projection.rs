@@ -1235,6 +1235,41 @@ pub(crate) fn project_snapshot(
     project_snapshot_inner(read, snapshot, history, None, checkpoint.as_ref())
 }
 
+fn checked_context_plan(
+    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
+    p: &Value,
+    version: u64,
+) -> Result<crate::compaction::Plan, RpcError> {
+    let format = p["context_plan_format_version"].as_u64().unwrap_or(0);
+    if !crate::compaction::supports_plan_format(version, format)
+        || p.get("context_plan_asset").is_none()
+        || p.get("context_plan_sha256").is_none()
+        || p.get("context_plan_summary").is_none()
+        || p.get("context_estimate_before_tokens").is_none()
+    {
+        return Err(problem("invalid versioned context plan schema"));
+    }
+    let reference: AssetRef = parse(p["context_plan_asset"].clone())?;
+    let bytes = verified_asset(read, &reference)?;
+    if p["context_plan_sha256"] != digest(&bytes) {
+        return Err(problem("context plan digest mismatch"));
+    }
+    let plan = crate::compaction::decode_plan(&bytes)
+        .map_err(|_| problem("invalid frozen context plan"))?;
+    if u64::from(plan.version) != format {
+        return Err(problem("context plan format mismatch"));
+    }
+    if p["context_plan_summary"] != crate::compaction::plan_summary(&plan) {
+        return Err(problem("context plan summary mismatch"));
+    }
+    if p["context_estimate_before_tokens"].as_u64() != Some(plan.gate.before_estimate_tokens)
+        || p["context_estimate_tokens"].as_u64() != Some(plan.gate.after_estimate_tokens)
+    {
+        return Err(problem("context plan estimate mismatch"));
+    }
+    Ok(plan)
+}
+
 fn project_snapshot_inner(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     snapshot: &JournalEvent,
@@ -1361,33 +1396,7 @@ fn project_snapshot_inner(
         messages.extend(auxiliary);
     }
     let plan = if matches!(version, 3 | 4) {
-        let format = p["context_plan_format_version"].as_u64().unwrap_or(0);
-        if !crate::compaction::supports_plan_format(version, format)
-            || p.get("context_plan_asset").is_none()
-            || p.get("context_plan_sha256").is_none()
-            || p.get("context_plan_summary").is_none()
-            || p.get("context_estimate_before_tokens").is_none()
-        {
-            return Err(problem("invalid versioned context plan schema"));
-        }
-        let reference: AssetRef = parse(p["context_plan_asset"].clone())?;
-        let bytes = verified_asset(read, &reference)?;
-        if p["context_plan_sha256"] != digest(&bytes) {
-            return Err(problem("context plan digest mismatch"));
-        }
-        let plan = crate::compaction::decode_plan(&bytes)
-            .map_err(|_| problem("invalid frozen context plan"))?;
-        if u64::from(plan.version) != format {
-            return Err(problem("context plan format mismatch"));
-        }
-        if p["context_plan_summary"] != crate::compaction::plan_summary(&plan) {
-            return Err(problem("context plan summary mismatch"));
-        }
-        if p["context_estimate_before_tokens"].as_u64() != Some(plan.gate.before_estimate_tokens)
-            || p["context_estimate_tokens"].as_u64() != Some(plan.gate.after_estimate_tokens)
-        {
-            return Err(problem("context plan estimate mismatch"));
-        }
+        let plan = checked_context_plan(read, p, version)?;
         for transform in &plan.l1.transforms {
             let index = ids
                 .iter()

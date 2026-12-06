@@ -68,7 +68,7 @@ impl Storage {
         &self,
         session: Uuid,
         checkpoint_enabled: bool,
-    ) -> std::result::Result<Vec<JournalEvent>, RpcError> {
+    ) -> std::result::Result<(Vec<JournalEvent>, bool), RpcError> {
         let mut history = Vec::new();
         let mut deferred = Vec::new();
         let mut notices = HashSet::new();
@@ -159,6 +159,6 @@ impl Storage {
                 }
             }
         }
-        Ok(history)
+        Ok((history, !exact && recall_runs.is_empty()))
     }
 }

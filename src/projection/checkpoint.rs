@@ -24,6 +24,7 @@ pub(crate) fn live_checkpoint(
     history: &[JournalEvent],
     selection: &Value,
     config: &ProviderConfig,
+    committed_body: bool,
 ) -> Result<Option<ContextCheckpoint>, RpcError> {
     if history.len() < crate::compaction::MAX_L2_COVERED_MESSAGES / 2 {
         return Ok(None);
@@ -57,7 +58,7 @@ pub(crate) fn live_checkpoint(
     } else {
         return Ok(None);
     };
-    resolve(read, history, anchor)
+    resolve(read, history, anchor, committed_body)
 }
 pub(crate) fn context_checkpoint(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
@@ -90,7 +91,7 @@ pub(crate) fn context_checkpoint(
                 && compatible(e, &p["selection"], &p["provider_config"])
         })
         .ok_or_else(|| problem("missing compatible earlier context checkpoint"))?;
-    let base = resolve(read, prior, index)?
+    let base = resolve(read, prior, index, false)?
         .ok_or_else(|| problem("context checkpoint history changed"))?;
     verify_suffix(prior, snapshot, &base)?;
     Ok(Some(base))
@@ -130,6 +131,7 @@ fn resolve(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     history: &[JournalEvent],
     mut index: usize,
+    committed_body: bool,
 ) -> Result<Option<ContextCheckpoint>, RpcError> {
     let mut chain = Vec::new();
     loop {
@@ -167,10 +169,36 @@ fn resolve(
         if let Some(base) = &checkpoint {
             verify_suffix(&history[..index], row, base)?;
         }
-        let body =
-            project_snapshot_inner(read, row, &history[..=index], None, checkpoint.as_ref())?;
-        if p["request_sha256"] != digest(&encode(&body)?) {
-            return Err(problem("context checkpoint request digest mismatch"));
+        // A normal live turn can use the wire request the writer already froze.
+        // Old snapshots and explicit replay still reconstruct their source messages.
+        if let Some(body) = p.get("request_body_asset").filter(|_| committed_body) {
+            let body: AssetRef = parse(body.clone())?;
+            if p["request_sha256"] != body.sha256 {
+                return Err(problem("context checkpoint request digest mismatch"));
+            }
+            verified_asset(read, &body)?;
+            let plan = checked_context_plan(read, p, 4)?;
+            let l2 = plan
+                .l2
+                .ok_or_else(|| problem("missing checkpoint summary"))?;
+            let ids = p["context_event_ids"]
+                .as_array()
+                .ok_or_else(|| problem("context checkpoint coverage is incomplete"))?;
+            if !l2
+                .covered
+                .messages
+                .iter()
+                .map(|entry| json!(entry.event_id))
+                .eq(ids.iter().take(l2.covered.messages.len()).cloned())
+            {
+                return Err(problem("context checkpoint coverage is incomplete"));
+            }
+        } else {
+            let body =
+                project_snapshot_inner(read, row, &history[..=index], None, checkpoint.as_ref())?;
+            if p["request_sha256"] != digest(&encode(&body)?) {
+                return Err(problem("context checkpoint request digest mismatch"));
+            }
         }
         let summary = &p["context_plan_summary"]["l2"];
         let last: Uuid = parse(summary["covered"]["last_event_id"].clone())?;

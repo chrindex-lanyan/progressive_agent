@@ -247,6 +247,7 @@ struct Engine {
     expire_before_remaining: bool,
 }
 
+#[derive(Clone)]
 struct InboxBatch {
     ids: Vec<Uuid>,
     injected_at: String,
@@ -370,12 +371,13 @@ impl Engine {
         };
         let mut bytes = 0usize;
         for message in pending {
-            let next = bytes.saturating_add(message.content.len());
+            let rendered = crate::context::render_member_team_content(&message, &batch.injected_at);
+            let next = bytes + rendered.len();
             if bytes != 0 && next > MAX_INBOX_BYTES_PER_STEP {
                 break;
             }
-            self.messages.push(json!({"role":"user","content":
-                crate::context::render_member_team_content(&message, &batch.injected_at)}));
+            self.messages
+                .push(json!({"role":"user","content":rendered}));
             match self.fitting_request(first_wake && batch.ids.is_empty(), 3) {
                 Ok(fitted) => {
                     request = fitted;
@@ -401,6 +403,28 @@ impl Engine {
             ));
         }
         Ok((request, batch))
+    }
+
+    async fn settle_unsent_step(
+        &self,
+        request_id: Uuid,
+        inbox: InboxBatch,
+    ) -> Result<(), RpcError> {
+        let released = if inbox.ids.is_empty() {
+            Ok(())
+        } else {
+            let run_id = self.run_id;
+            self.runtime
+                .db(move |store| {
+                    store.release_unsent_member_deliveries(run_id, &inbox.ids, &inbox.injected_at)
+                })
+                .await
+        };
+        let settled = self
+            .runtime
+            .settle_budget(self.session, request_id, "not_sent", None)
+            .await;
+        released.and(settled)
     }
 
     fn step_error(error: &RpcError) -> MemberStepError {
@@ -1473,10 +1497,8 @@ impl Engine {
                     &request,
                 )
                 .await?;
-            if let Err(error) = self.prepare_step(step_index, &request, inbox).await {
-                self.runtime
-                    .settle_budget(self.session, request_id, "not_sent", None)
-                    .await?;
+            if let Err(error) = self.prepare_step(step_index, &request, inbox.clone()).await {
+                self.settle_unsent_step(request_id, inbox).await?;
                 return Err(error);
             }
             self.steps = self.steps.saturating_add(1);
@@ -1500,9 +1522,7 @@ impl Engine {
             let remaining = match pre_send {
                 Ok(remaining) => remaining,
                 Err(error) => {
-                    self.runtime
-                        .settle_budget(self.session, request_id, "not_sent", None)
-                        .await?;
+                    self.settle_unsent_step(request_id, inbox).await?;
                     return Err(error);
                 }
             };
@@ -1528,18 +1548,13 @@ impl Engine {
             let completion = match result {
                 Ok(Ok(completion)) => completion,
                 Ok(Err(error)) => {
-                    self.runtime
-                        .settle_budget(
-                            self.session,
-                            request_id,
-                            if error.code() == "model_admission_refused" {
-                                "not_sent"
-                            } else {
-                                "failed"
-                            },
-                            None,
-                        )
-                        .await?;
+                    if error.code() == "model_admission_refused" {
+                        self.settle_unsent_step(request_id, inbox).await?;
+                    } else {
+                        self.runtime
+                            .settle_budget(self.session, request_id, "failed", None)
+                            .await?;
+                    }
                     let error = provider_error(error);
                     self.record_step(step_index, None, Some(&error)).await?;
                     return Err(error);
@@ -1821,6 +1836,16 @@ mod tests {
                 &limits,
             )
             .unwrap();
+        // The two UTF-8 bodies fit in 32 KiB, but the two rendered envelopes do not.
+        let text = "收".repeat(5400);
+        let first = store
+            .send_message(session, None, Some(member), &text)
+            .unwrap()
+            .id;
+        let second = store
+            .send_message(session, None, Some(member), &text)
+            .unwrap()
+            .id;
         let config = ProviderConfig {
             profile: chat::Profile::OpenAi,
             base_url: "http://127.0.0.1:9".into(),
@@ -1874,6 +1899,112 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(err.data.unwrap()["code"], "member_time_budget");
+
+        assert_eq!(engine.messages.len(), 3);
+        assert!(
+            engine.messages[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains(&first.to_string())
+        );
+        let progress = engine.progress();
+        runtime
+            .db(move |store| {
+                assert_eq!(store.message_receipt(first)?, (None, None));
+                assert_eq!(
+                    store.member_wait_result(
+                        session,
+                        crate::team::MemberWaitTarget::Message(first)
+                    )?["run_id"],
+                    json!(run_id)
+                );
+                assert_eq!(store.message_receipt(second)?, (None, None));
+                store.fail_member_run_progress(
+                    session,
+                    run_id,
+                    member,
+                    "budget",
+                    "member_time_budget",
+                    None,
+                    &progress,
+                )?;
+                // Only the new, unbound message starts a wake. The refused one can
+                // be picked up with that fresh work, even if its old run is gone.
+                assert_eq!(
+                    store
+                        .pending_member_delivery(session, &Default::default())?
+                        .unwrap()
+                        .1,
+                    second
+                );
+                let next_run = Uuid::new_v4();
+                store.start_member_message_run(
+                    session, next_run, member, &selection, &limits, second,
+                )?;
+                let pending = store.member_step_deliveries(session, member, next_run)?;
+                assert_eq!(
+                    pending.iter().map(|row| row.id).collect::<Vec<_>>(),
+                    [second, first]
+                );
+                // Failing before prepare leaves the bound wake unmarked and eligible
+                // to join the next intentional run. It cannot trigger a wake alone.
+                store.fail_member_run_progress(
+                    session,
+                    next_run,
+                    member,
+                    "budget",
+                    "member_context_budget",
+                    None,
+                    &MemberRunProgress::default(),
+                )?;
+                assert!(
+                    store
+                        .pending_member_delivery(session, &Default::default())?
+                        .is_none()
+                );
+                let fresh = Uuid::new_v4();
+                store.start_member_tool_run_with_id(
+                    session,
+                    fresh,
+                    member,
+                    Some(&selection),
+                    "fresh task",
+                    None,
+                    None,
+                    &limits,
+                )?;
+                let pending = store.member_step_deliveries(session, member, fresh)?;
+                assert_eq!(pending.len(), 2);
+                let ids = pending.iter().map(|row| row.id).collect::<Vec<_>>();
+                let stamp = now();
+                store.prepare_member_step_with_deliveries(
+                    session,
+                    fresh,
+                    member,
+                    1,
+                    &json!({"messages":[]}),
+                    &selection,
+                    &json!([]),
+                    None,
+                    &ids,
+                    &stamp,
+                )?;
+                store.release_unsent_member_deliveries(run_id, &[first], &stamp)?;
+                assert_eq!(
+                    store.message_receipt(first)?,
+                    (Some(fresh), Some(stamp.clone()))
+                );
+                store.stop_member(session, member)?;
+                store.release_unsent_member_deliveries(fresh, &ids, &stamp)?;
+                assert!(
+                    store
+                        .pending_member_delivery(session, &Default::default())?
+                        .is_none()
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
 
         let history = runtime.history(session).await.unwrap();
         let admitted: Vec<_> = history

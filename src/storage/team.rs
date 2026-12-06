@@ -1599,7 +1599,7 @@ impl Storage {
                 .execute(
                     "UPDATE team_messages SET status='failed'
                  WHERE team_id=?1 AND member_id=?2 AND status='delivered'
-                   AND id IN (SELECT message_id FROM team_member_deliveries WHERE run_id IS NULL)",
+                   AND id IN (SELECT message_id FROM team_member_deliveries WHERE injected_at IS NULL)",
                     params![team.id.to_string(), member_id.to_string()],
                 )
                 .map_err(storage_error)?;

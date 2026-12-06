@@ -1094,7 +1094,10 @@ impl RuntimeService {
             ));
         }
         let store = self.store.clone();
+        let handle = tokio::runtime::Handle::current();
         let work = move || {
+            // Some committed controls wake their runner from this callback.
+            let _entered = handle.enter();
             let mut store = store
                 .lock()
                 .map_err(|_| RpcError::new(STORAGE_ERROR, "storage mutex poisoned"))?;

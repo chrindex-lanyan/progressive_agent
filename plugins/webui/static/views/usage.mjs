@@ -64,7 +64,10 @@ function l2Count(compaction, latest, plan) {
     if (Number.isSafeInteger(value) && value >= 0) return value;
     if (Array.isArray(value)) return value.length;
     const object = objectValue(value);
-    if (object) return firstInteger(object.count, object.plans, object.l2_count, object.applied) ?? 1;
+    // plan.l2.count/covered_count describe how many messages the summary
+    // covers, not how many L2 plans ran. The plan itself is one L2 plan;
+    // explicit plan counters win when an older projection provides them.
+    if (object) return firstInteger(object.plans, object.l2_count, object.applied) ?? 1;
     return 0;
   }
   return countOf(compaction.l2 ?? latest.l2 ?? compaction.l2_count);

@@ -249,7 +249,9 @@ test('compaction projection matches task-34 last_summary/plan shape', () => {
       after_estimate_tokens: 400, summary_asset: {sha256: hash, bytes: 99}, usage: {requests: 1}},
     plan: {projection_version: 4, before_estimate_tokens: 1200, after_estimate_tokens: 400,
       l1: {applied: [{}, {}], replaced_bytes: 700},
-      l2: {covered_count: 3, insertion_index: 1, keep_recent_messages: 8,
+      // The Core projection still carries count=covered_count for older
+      // consumers. The UI must not present that coverage as a plan count.
+      l2: {count: 3, covered_count: 3, insertion_index: 1, keep_recent_messages: 8,
         l1_keep_recent_messages: 4, summary_asset: {sha256: hash}}},
   }});
   assert.equal(view.visible, true);

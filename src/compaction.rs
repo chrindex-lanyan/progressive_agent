@@ -1182,7 +1182,8 @@ pub struct PlanMeta {
     pub gate: PlanGate,
 }
 
-/// Chooses L1 transforms in ascending history order. Only `role=tool`
+/// Chooses the highest-savings L1 candidates up to `max_transforms`, then
+/// emits the selected transforms in ascending history order. Only `role=tool`
 /// messages outside the protected set are eligible; the plan never grows the
 /// request and never touches a message that the protected set refuses.
 pub fn plan_l1(
@@ -1205,9 +1206,15 @@ pub fn plan_l1(
         verified_calls,
     )?;
     let threshold = limits.candidate_threshold();
-    let mut transforms = Vec::new();
-    let mut replacements = Vec::new();
-    let mut skipped = Vec::new();
+    struct Candidate<'a> {
+        index: usize,
+        source: &'a MessageSource,
+        tool: String,
+        truncated: TruncatedContent,
+        savings: u64,
+    }
+    let mut candidates_by_savings = Vec::new();
+    let mut pending_skips: Vec<(usize, PlanSkipped)> = Vec::new();
     let mut candidates = 0u32;
     let mut replaced_bytes = 0u64;
     for (index, message) in messages[1..].iter().enumerate() {
@@ -1222,21 +1229,13 @@ pub fn plan_l1(
         }
         candidates = candidates.saturating_add(1);
         if let Some(reason) = protected.reason(index) {
-            if skipped.len() < MAX_TRANSFORMS {
-                skipped.push(PlanSkipped {
+            pending_skips.push((
+                index,
+                PlanSkipped {
                     target_event_id: source.event_id,
                     reason: reason.code().into(),
-                });
-            }
-            continue;
-        }
-        if transforms.len() >= limits.max_transforms {
-            if skipped.len() < MAX_TRANSFORMS {
-                skipped.push(PlanSkipped {
-                    target_event_id: source.event_id,
-                    reason: SKIP_MAX_TRANSFORMS.into(),
-                });
-            }
+                },
+            ));
             continue;
         }
         let tool = protected
@@ -1251,43 +1250,97 @@ pub fn plan_l1(
             limits.preview_bytes,
             limits.head_ratio_pct,
         ) else {
-            skipped.push(PlanSkipped {
-                target_event_id: source.event_id,
-                reason: SKIP_INSUFFICIENT_SAVINGS.into(),
-            });
+            pending_skips.push((
+                index,
+                PlanSkipped {
+                    target_event_id: source.event_id,
+                    reason: SKIP_INSUFFICIENT_SAVINGS.into(),
+                },
+            ));
             continue;
         };
         let savings = content_bytes as u64 - truncated.content.len() as u64;
         if savings < limits.min_savings_bytes as u64 {
-            skipped.push(PlanSkipped {
-                target_event_id: source.event_id,
-                reason: SKIP_INSUFFICIENT_SAVINGS.into(),
-            });
+            pending_skips.push((
+                index,
+                PlanSkipped {
+                    target_event_id: source.event_id,
+                    reason: SKIP_INSUFFICIENT_SAVINGS.into(),
+                },
+            ));
             continue;
         }
-        let replacement_bytes = truncated.content.len() as u64;
+        candidates_by_savings.push(Candidate {
+            index,
+            source,
+            tool,
+            truncated,
+            savings,
+        });
+    }
+
+    // Pick the largest savings first; history order breaks ties so the plan is
+    // deterministic. The selected subset is emitted in history order below.
+    candidates_by_savings.sort_by(|left, right| {
+        right
+            .savings
+            .cmp(&left.savings)
+            .then_with(|| left.index.cmp(&right.index))
+    });
+    let discarded = if candidates_by_savings.len() > limits.max_transforms {
+        candidates_by_savings.split_off(limits.max_transforms)
+    } else {
+        Vec::new()
+    };
+    for candidate in &discarded {
+        pending_skips.push((
+            candidate.index,
+            PlanSkipped {
+                target_event_id: candidate.source.event_id,
+                reason: SKIP_MAX_TRANSFORMS.into(),
+            },
+        ));
+    }
+    candidates_by_savings.sort_by_key(|candidate| candidate.index);
+    pending_skips.sort_by_key(|(index, _)| *index);
+    pending_skips.truncate(MAX_TRANSFORMS);
+    let skipped = pending_skips
+        .into_iter()
+        .map(|(_, skipped)| skipped)
+        .collect::<Vec<_>>();
+
+    let mut transforms = Vec::with_capacity(candidates_by_savings.len());
+    let mut replacements = Vec::with_capacity(candidates_by_savings.len());
+    for candidate in candidates_by_savings {
+        let message = &messages[candidate.index + 1];
+        let replacement_bytes = candidate.truncated.content.len() as u64;
         transforms.push(PlanTransform {
             kind: KIND_TOOL_RESULT_REPLACE.into(),
-            target_event_id: source.event_id,
-            target_seq: source.seq.clone(),
-            tool,
-            call_id: facts.call_id,
+            target_event_id: candidate.source.event_id,
+            target_seq: candidate.source.seq.clone(),
+            tool: candidate.tool,
+            call_id: candidate
+                .source
+                .tool_result
+                .as_ref()
+                .ok_or(PlanError::Structure)?
+                .call_id,
             original_message_sha256: message_sha256(message)?,
-            original_bytes: truncated.original_bytes,
+            original_bytes: candidate.truncated.original_bytes,
             replacement_asset: AssetRef {
-                sha256: digest(truncated.content.as_bytes()),
+                sha256: digest(candidate.truncated.content.as_bytes()),
                 bytes: replacement_bytes,
             },
             replacement_bytes,
             strategy: STRATEGY_HEAD_TAIL.into(),
-            head_bytes: truncated.head_bytes,
-            tail_bytes: truncated.tail_bytes,
-            omitted_bytes: truncated.omitted_bytes,
+            head_bytes: candidate.truncated.head_bytes,
+            tail_bytes: candidate.truncated.tail_bytes,
+            omitted_bytes: candidate.truncated.omitted_bytes,
         });
         replaced_bytes = replaced_bytes.saturating_add(replacement_bytes);
         replacements.push(Replacement {
-            target_event_id: source.event_id,
-            content: truncated.content.into_bytes(),
+            target_event_id: candidate.source.event_id,
+            content: candidate.truncated.content.into_bytes(),
         });
     }
     if transforms.is_empty() {

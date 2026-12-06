@@ -487,6 +487,84 @@ fn plan_l1_is_deterministic_and_bounded() {
 }
 
 #[test]
+fn plan_l1_keeps_large_savings_when_candidates_exceed_max_transforms() {
+    let contents = [4_000usize, 7_000, 12_000, 10_000];
+    let calls = ["call-1", "call-2", "call-3", "call-4"];
+    let mut messages = vec![
+        json!({"role": "system", "content": "system"}),
+        json!({"role": "user", "content": "please"}),
+    ];
+    let mut sources = vec![source("user.message", 1, None)];
+    let mut seq = 2u64;
+    for (index, (call, bytes)) in calls.iter().zip(contents).enumerate() {
+        let call_id = Uuid::new_v4();
+        messages.push(assistant_call(call, "file.read"));
+        let content = format!("{{\"payload\":\"{}\"}}", "x".repeat(bytes));
+        messages.push(tool_message(call, &content));
+        sources.push(source("model.response", seq, None));
+        sources.push(source(
+            "tool.result",
+            seq + 1,
+            Some(facts(call_id, call, "ok", "read")),
+        ));
+        seq += 2;
+        assert_eq!(sources.len(), messages.len() - 1, "pair {index}");
+    }
+    messages.push(json!({"role": "assistant", "content": "done"}));
+    sources.push(source("model.response", seq, None));
+    messages.push(json!({"role": "user", "content": "next"}));
+    sources.push(source("user.message", seq + 1, None));
+
+    // Four large results are candidates, but only two may be transformed. The
+    // fourth tool result is recent (keep_recent_messages = 4) and stays protected.
+    let mut one = limits();
+    one.keep_recent_messages = 4;
+    one.max_transforms = 2;
+    let draft = plan_l1(&messages, &sources, &one, &BTreeSet::new(), &contract())
+        .unwrap()
+        .expect("bounded transforms");
+    assert_eq!(draft.candidates, 4);
+    assert_eq!(draft.transforms.len(), 2);
+    let selected: Vec<Uuid> = draft
+        .transforms
+        .iter()
+        .map(|transform| transform.target_event_id)
+        .collect();
+    // The older 4,000-byte result is skipped in favour of the 7,000- and
+    // 12,000-byte results, still emitted in history order.
+    assert_eq!(selected, vec![sources[4].event_id, sources[6].event_id]);
+    assert!(draft.skipped.iter().any(|skip| {
+        skip.target_event_id == sources[2].event_id && skip.reason == SKIP_MAX_TRANSFORMS
+    }));
+    assert!(draft.skipped.iter().any(|skip| {
+        skip.target_event_id == sources[8].event_id && skip.reason == SKIP_RECENT_WINDOW
+    }));
+    assert!(!selected.contains(&sources[8].event_id));
+
+    let plan = draft
+        .clone()
+        .into_plan(&contract(), meta(50_000, 20_000))
+        .expect("valid plan");
+    assert_eq!(plan.l1.applied, 2);
+    encode_plan(&plan).expect("encodable plan");
+
+    let ids: Vec<Uuid> = sources.iter().map(|source| source.event_id).collect();
+    let mut applied = messages.clone();
+    draft.apply(&mut applied, &ids).unwrap();
+    assert_ne!(applied[5], messages[5]);
+    assert_ne!(applied[7], messages[7]);
+    assert_eq!(
+        applied[3], messages[3],
+        "max-transform skip stays untouched"
+    );
+    assert_eq!(
+        applied[8..],
+        messages[8..],
+        "recent protected window stays untouched"
+    );
+}
+
+#[test]
 fn truncation_respects_utf8_boundaries_and_never_grows() {
     let content = "😀中".repeat(200);
     assert!(content.len() > 1000);

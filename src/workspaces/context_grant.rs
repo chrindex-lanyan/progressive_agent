@@ -1,16 +1,12 @@
 //! Operator approval for a receiving session to read another session through its own worker.
 use super::asset_download::{Endpoint, stamp};
 use super::*;
-use crate::history_access::managed_text::ManagedTextRoute;
+use crate::history_access::{
+    managed_text::ManagedTextRoute,
+    shared_context::{Lifetime, Source},
+};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Lifetime {
-    Once,
-    TenMinutes,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,12 +31,6 @@ struct Revoke {
     workspace_id: Uuid,
     session_id: Uuid,
     grant_id: Uuid,
-}
-
-#[derive(Deserialize)]
-struct Source {
-    source_workspace_id: Uuid,
-    source_session_id: Uuid,
 }
 
 #[derive(Clone, Serialize)]
@@ -114,7 +104,7 @@ impl Host {
             return entry.repeat_approval(&args);
         }
         let (receiver, to) = self.asset_worker(client, args.workspace_id, None).await?;
-        let pending = receiver
+        let mut pending = receiver
             .asset_download(
                 &to,
                 args.session_id,
@@ -126,6 +116,10 @@ impl Host {
             worker: receiver.instance_id,
             stamp: stamp(&pending)?,
         };
+        pending
+            .as_object_mut()
+            .ok_or_else(offline)?
+            .remove("participant");
         let source: Source = serde_json::from_value(pending).map_err(|_| offline())?;
         if source.source_workspace_id == args.workspace_id {
             return Err(RpcError::invalid_params(

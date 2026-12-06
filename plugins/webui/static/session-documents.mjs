@@ -118,15 +118,12 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
   const grantLive=entry=>live(entry)&&grantAvailable();
   const crossAvailable=()=>state.workbench&&state.hostCapabilities?.has(CROSS)&&!!state.workspaceId;
   const crossModelAvailable=()=>crossAvailable()&&state.hostCapabilities.has(CROSS+'.model_text');
-  function sourceTool(item){
-    const id=item.source?.source_id;
-    const record=state.messages.get(id)??state.timeline.older?.messages.get(id);
-    const display=record?.type==='tool.result'?record.artifact_display:null;
-    return display?.version===1?display.tool:null;
-  }
   function crossModelItem(item){
     if(!crossModelAvailable()||!textOriginal(item))return false;
-    const tool=sourceTool(item);
+    const id=item.source.source_id;
+    const record=state.messages.get(id)??state.timeline.older?.messages.get(id);
+    const display=record?.type==='tool.result'?record.artifact_display:null;
+    const tool=display?.version===1?display.tool:null;
     return !tool||tool==='file.read';
   }
   function release(entry){
@@ -225,7 +222,7 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
   }
   const modelItem=item=>state.capabilities.has('grant.session_artifacts.selected')&&(item.document?!!item.consumed_by:
     (item.source?.kind==='input_image'&&['image/png','image/jpeg'].includes(item.media_type))
-    ||(item.source?.kind==='tool_artifact'&&item.media_type==='text/plain; charset=utf-8'));
+    ||textOriginal(item));
   async function allowModel(entry,item){
     if(!grantLive(entry)||entry.grantBusy||!(entry.assets?.includes(item)||entry.items.includes(item))||!modelItem(item))return;
     const consumer=entry.recipient.trim().toLowerCase(),source=entry.ctx.session_id;
@@ -317,7 +314,7 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
     const displayed=new Set([...transcript.querySelectorAll('.input-document[data-document-id]')].map(node=>
       key(node.closest('[data-event-id]')?.dataset.eventId,node.dataset.documentId)));
     const signature=JSON.stringify([state.epoch,state.connectionEpoch,state.capabilities.has('session.asset'),
-      inputDocumentPreviewFormats(state),documents,grants,crossModelAvailable(),entry?.assets?.filter(textOriginal).map(sourceTool),entry?.revision??null,[...displayed]]);
+      inputDocumentPreviewFormats(state),documents,grants,crossModelAvailable(),entry?.assets?.map(crossModelItem),entry?.revision??null,[...displayed]]);
     if(signature===rendered)return;
     rendered=signature;
     const button=(text,action,disabled=false)=>{

@@ -13,7 +13,7 @@
 
 ## 提案、审核与后续复用
 
-主模型的 KB 工具有 `kb.search`、`kb.item.get`、`kb.proposal.create`、`kb.category.list`、`kb.proposal.create_new`（当前运行时共 5 个；`kb.item.delete` 只在 `#[cfg(test)]` 的历史/测试路径保留，不是运行时模型工具），OpenAI-compatible wire 名称将点替换为下划线。模型新增和修改只创建 pending 提案，不能批准自己的修改；删除已有 active 条目只在历史/测试路径存在且须逐次人工确认，当前运行时模型没有删除工具；参数和边界见[模型工具契约](m1-contract.md#kb-model-tools)。成员开放读取（含分类分页）与已有、新建条目的待审提案；删除、审核和集合候选不开放。
+主模型通过 `kb.search`、`kb.item.get` 和 `kb.category.list` 查找资料，通过 `kb.proposal.create` 和 `kb.proposal.create_new` 提交修改或新增提案。待审提案由操作者决定是否发布。操作者仍可在既有人工入口删除条目或查询旧删除回执。成员可读取资料、分页查看分类，并提交已有或新条目的待审提案。各工具的 OpenAI-compatible 名称用下划线替代点号。[模型工具契约](m1-contract.md#kb-model-tools)
 
 1. `kb.proposal.create` 以已有 active item 的当前 revision 为 base；`kb.proposal.create_new` 先查询已有分类，再保存完整候选并预留新 UUID。两者均产生 `pending_review`；已有正文和 revision 不变，新条目在批准前不出现在正式检索中。
 2. 用户通过 `kb.proposal.approve` 审核后，后续会话可检索并引用同一 item id 和新的当前 revision。重复 approve 同一提案不会重复创建或修改 item。

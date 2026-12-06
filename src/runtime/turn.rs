@@ -2587,8 +2587,10 @@ impl RuntimeService {
             audit["main_snapshot_event_id"] = json!(id);
             self.append(session, "context.summary", audit).await?;
         }
-        self.db(move |s| s.consume_inputs(session, &input_ids, id))
-            .await?;
+        if !input_ids.is_empty() {
+            self.db(move |s| s.consume_inputs(session, &input_ids, id))
+                .await?;
+        }
         Ok((id, body))
     }
 

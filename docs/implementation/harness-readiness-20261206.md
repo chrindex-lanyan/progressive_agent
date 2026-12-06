@@ -8,14 +8,14 @@
 | --- | --- | --- |
 | 在工作区修改并验证代码 | 合并版 `b8bd331` 完成两个固定任务。单文件修复只改 `calc.py`，跨文件修改只改 `app.py` 和 `greeting.py`。两组原测试通过，两项合计 2.445 秒，回放不执行工具或模型 | `tmp/harness-baseline-linux-final-8975w3_2/report.json` |
 | 多工作区组织资料 | 空工作台能授权并新建全局分类，A 和 B 能读同一记录。由 A 向宿主发布的条目可从 B 读取，A 的私有资料仍归 A。已有旧库可先在两个冷备副本核对 ID、检索、名称冲突及再次迁移的结果 | `tmp/linux-completion-8975w3_2/kb-workbench-browser-pair.log`、`tmp/linux-completion-8975w3_2/migration-verified.json`、`tmp/host-kb-share-3d49c40n/` |
-| 在两个工作区之间交接原件 | 独立 worker 之间，操作者可把 PNG、真实工具文本及 DOCX、XLSX、PPTX、PDF 原件逐个交给指定接收会话。六项下载的字节与来源一致，第二登录、撤销及来源归档分别核对。主模型有独立的逐件读取入口 | `tmp/h07-asset-sharing-expttbgn/cross-six.json`、`tmp/h07-main-model-sgew/public.json`、`tmp/h07-main-model-sgew/document-public.json` |
+| 在两个工作区之间交接原件 | 独立 worker 之间，操作者可把 PNG、真实工具文本及 DOCX、XLSX、PPTX、PDF 原件逐个交给指定接收会话。六项下载的字节与来源一致，第二登录、撤销及来源归档分别核对。同区主模型可从源文档读取正文，取所选 PNG/JPEG 的实际像素。后续普通回合只保留读过哪件的记录 | `tmp/h07-asset-sharing-expttbgn/cross-six.json`、`tmp/h07-main-model-sgew/public.json`、`tmp/h07-main-model-sgew/document-public.json` |
 | 继续一个长任务 | 同条件 306 个真实工具回合的末点空闲 RSS 为 1,226 → 388 MiB，峰值为 1,311 → 395 MiB，全程回合中位为 1.617 → 1.670 秒。第 118～306 轮仍增加约 1.36 MiB/轮。在约 45 MiB 历史上来回打开两张已读聊天卡，每次从约 48 MB、1.7 秒降为约 25 KB、3～4 毫秒 | [内存与响应实测](harness-memory-and-latency.md#serialized-runtime-store) · [聊天卡实测](harness-memory-and-latency.md#switch-transcript-cards) |
 | 保持任务连续、诊断失败 | 人工输入抢占自动目标轮次时退回预算，后续请求也移除该次自动提示。归档会话在列表和详情展示同一保留期限。个人计划、默认会话黑板和显式轻量委派仍可使用，成员失败可从父会话定位到具体步骤 | [目标与缺陷](../defects.md) · [成员诊断与用量](team-observation.md#failure-and-usage) |
 
 ## 还有哪些影响使用的事项
 
 - 活跃长任务仍需证明在相近负载下有稳定的常驻工作集。306 回合已经能观察到改善，尚无数十亿至百亿 token 规模的稳定曲线。普通读页、写后运行、并发与恢复应分别用实际延迟和增长核对。
-- 两个独立工作区已经能人工交接附件。接收模型按件消费的范围按来源与媒体类型验收。重型 Team 新写权限、成员独立历史主体和后台 SSH 保留原有冻结条件。
+- 两个独立工作区已经能人工交接附件。同区主模型消费已在合并版核验，跨托管工作区的主模型消费正在独立开发。重型 Team 新写权限、成员独立历史主体和后台 SSH 保留原有冻结条件。
 - 真实模型编码质量和产品 SSH 的专用目标需要操作者使用。可选 Core PDF 预览还需要系统可见的 Poppler 类型库，整份 Office 预览需要适配版 LibreOffice。常规 Office/PDF 读取与编辑已有真实文件验收。
 - 若要停用旧 Team 入口或替换旧数据库，先确定现有通知与任务的处置。S-3、S-2、S-1 各阶段的切换与产品日常试用分别推进。支持平台当前以 Linux 为先，Windows 原生 Core 和 OpenHarmony 在后续矩阵中跟踪。
 

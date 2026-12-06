@@ -1474,7 +1474,7 @@ impl RuntimeService {
         }
         let calls = substantive_calls.clone();
         self.db(move |s| {
-            if !s.pending_inputs(session)?.is_empty() {
+            if s.has_pending_inputs(session)? {
                 return Ok(false);
             }
             let mut reads = 0_u64;

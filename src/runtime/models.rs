@@ -745,7 +745,7 @@ impl RuntimeService {
         drop(guard);
         // No controls/permits are reset. Only already-eligible pending input may wake.
         if self
-            .db(move |store| Ok(!store.pending_inputs(session)?.is_empty()))
+            .db(move |store| store.has_pending_inputs(session))
             .await?
         {
             self.kick(session);

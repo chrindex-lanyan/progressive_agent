@@ -500,7 +500,7 @@ impl RuntimeService {
         .then_some(crate::progress::CheckpointBoundary::NextRound);
         let Ok((pending_empty, injectable)) = self
             .db(move |store| {
-                if !store.pending_inputs(session)?.is_empty() {
+                if store.has_pending_inputs(session)? {
                     return Ok((false, false));
                 }
                 let plan = store.plan(session)?;

@@ -63,8 +63,7 @@ impl Storage {
                 run,
                 step,
             } => {
-                if current.as_ref() != Some(&expected) || !self.pending_inputs(session)?.is_empty()
-                {
+                if current.as_ref() != Some(&expected) || self.has_pending_inputs(session)? {
                     return Ok(None);
                 }
                 let next = expected.admit_round()?;

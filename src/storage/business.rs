@@ -322,22 +322,39 @@ impl Storage {
     }
 
     pub fn list_inputs(&self, session: Uuid) -> std::result::Result<Vec<InputRecord>, RpcError> {
+        self.input_records(session, false)
+    }
+
+    fn input_records(
+        &self,
+        session: Uuid,
+        pending_only: bool,
+    ) -> std::result::Result<Vec<InputRecord>, RpcError> {
         self.get_session(session)?;
-        // Offline retention also reads pre-v24 databases without migrating them.
-        let query = if self.schema_version() >= 24 {
-            "SELECT id,session_id,operation_id,content,created_at,consumed_by,origin,images_json FROM inputs WHERE session_id=?1 ORDER BY rowid"
+        // Offline readers can open earlier databases without migrating them.
+        let version = self.schema_version();
+        let images = if version >= 24 { "images_json" } else { "'[]'" };
+        let filter = if pending_only {
+            "AND consumed_by IS NULL"
         } else {
-            "SELECT id,session_id,operation_id,content,created_at,consumed_by,origin,'[]' FROM inputs WHERE session_id=?1 ORDER BY rowid"
+            ""
         };
-        let mut stmt = self.db.prepare(query).map_err(storage_error)?;
-        let rows = stmt
+        let query = format!(
+            "SELECT id,session_id,operation_id,content,created_at,consumed_by,origin,{images}
+             FROM inputs WHERE session_id=?1 {filter} ORDER BY rowid"
+        );
+        let mut stmt = self.db.prepare_cached(&query).map_err(storage_error)?;
+        let mut inputs = stmt
             .query_map([session.to_string()], input_row)
-            .map_err(storage_error)?;
-        let mut inputs = rows
+            .map_err(storage_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?;
-        if self.schema_version() >= 25 {
-            let mut documents = input_documents::document_rows(&self.db, session, None)?;
+        if version >= 25 {
+            let mut documents = if pending_only {
+                input_documents::pending_document_rows(&self.db, session)?
+            } else {
+                input_documents::document_rows(&self.db, session, None)?
+            };
             for input in &mut inputs {
                 input.documents = documents.remove(&input.id).unwrap_or_default();
                 if !input.documents.is_empty() && input.origin != InputOrigin::User {
@@ -390,7 +407,7 @@ impl Storage {
         Ok((inputs, total))
     }
 
-    pub(crate) fn state_pending_question(
+    pub(crate) fn pending_question(
         &self,
         session: Uuid,
     ) -> std::result::Result<Option<super::QuestionRecord>, RpcError> {
@@ -402,23 +419,22 @@ impl Storage {
         id.map(|id| self.find_question(session, id)).transpose()
     }
 
+    pub(crate) fn has_pending_inputs(&self, session: Uuid) -> std::result::Result<bool, RpcError> {
+        self.get_session(session)?;
+        self.db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM inputs WHERE session_id=?1 AND consumed_by IS NULL)",
+            )
+            .map_err(storage_error)?
+            .query_row([session.to_string()], |row| row.get(0))
+            .map_err(storage_error)
+    }
+
     pub fn pending_inputs(&self, session: Uuid) -> std::result::Result<Vec<InputRecord>, RpcError> {
-        // User/operator input keeps its relative order and always precedes
-        // non-direct input. Team messages/completions share stable rowid order.
-        let mut direct = Vec::new();
-        let mut team = Vec::new();
-        for input in self.list_inputs(session)? {
-            if input.consumed_by.is_some() {
-                continue;
-            }
-            if input.origin.is_direct() {
-                direct.push(input);
-            } else {
-                team.push(input);
-            }
-        }
-        direct.extend(team);
-        Ok(direct)
+        let mut inputs = self.input_records(session, true)?;
+        // Direct input precedes team and job notifications, preserving row order in each group.
+        inputs.sort_by_key(|input| !input.origin.is_direct());
+        Ok(inputs)
     }
 
     pub fn consume_inputs(

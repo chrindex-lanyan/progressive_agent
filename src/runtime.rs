@@ -1535,19 +1535,12 @@ impl RuntimeService {
                     let window = json!({"rounds":rounds,"steps":steps,"pending_inputs":pending,
                         "omitted_inputs":pending - inputs.len() as u64,
                         "omitted_runs":rounds - runs.len() as u64});
-                    (
-                        inputs,
-                        runs,
-                        s.state_pending_question(session)?,
-                        Some(window),
-                    )
+                    (inputs, runs, s.pending_question(session)?, Some(window))
                 } else {
                     (
                         s.list_inputs(session)?,
                         s.list_runs(session)?,
-                        s.list_questions(session, 50)?
-                            .into_iter()
-                            .find(|q| q.status == "pending"),
+                        s.pending_question(session)?,
                         None,
                     )
                 };

@@ -68,10 +68,7 @@ impl RuntimeService {
         if outcome != TurnOutcome::NaturalCompleted || status != "completed" || !reconciliation_ok {
             return Ok(None);
         }
-        if !self
-            .db(move |s| Ok(s.pending_inputs(session)?.is_empty()))
-            .await?
-        {
+        if self.db(move |s| s.has_pending_inputs(session)).await? {
             return Ok(None);
         }
         let snapshot = {
@@ -195,9 +192,7 @@ impl RuntimeService {
         if !self.available() {
             return Ok(());
         }
-        let has_pending_input = self
-            .db(move |s| Ok(!s.pending_inputs(session)?.is_empty()))
-            .await?;
+        let has_pending_input = self.db(move |s| s.has_pending_inputs(session)).await?;
         if has_pending_input {
             self.cancel_wake_for_session(session, "pending_user_input")
                 .await?;
@@ -206,12 +201,9 @@ impl RuntimeService {
         }
         let pending_approval = self.db(move |s| s.has_pending_approval(session)).await?;
         let pending_question = self
-            .db(move |s| {
-                Ok(s.list_questions(session, 200)?
-                    .iter()
-                    .any(|question| question.status == "pending"))
-            })
-            .await?;
+            .db(move |s| s.pending_question(session))
+            .await?
+            .is_some();
         if pending_question {
             self.cancel_wake_for_session(session, "pending_question")
                 .await?;
@@ -248,10 +240,7 @@ impl RuntimeService {
             return Ok(());
         }
         // A user submit can win after the first check; pending input always wins.
-        if !self
-            .db(move |s| Ok(s.pending_inputs(session)?.is_empty()))
-            .await?
-        {
+        if self.db(move |s| s.has_pending_inputs(session)).await? {
             self.db(move |s| s.cancel_wake(wake.id, "pending_user_input"))
                 .await?;
             self.kick(session);
@@ -305,10 +294,7 @@ impl RuntimeService {
         {
             return Ok(());
         }
-        if !self
-            .db(move |s| Ok(s.pending_inputs(session)?.is_empty()))
-            .await?
-        {
+        if self.db(move |s| s.has_pending_inputs(session)).await? {
             self.cancel_unsettled_wakes(session, "pending_user_input")
                 .await?;
             self.kick(session);
@@ -406,17 +392,13 @@ impl RuntimeService {
             // A submit may have cancelled the claim after seeing this
             // transient owner, so its earlier kick was a no-op. The user input
             // must not be left ownerless.
-            let pending_input = self
-                .db(move |s| Ok(!s.pending_inputs(session)?.is_empty()))
-                .await?;
+            let pending_input = self.db(move |s| s.has_pending_inputs(session)).await?;
             if pending_input {
                 self.kick(session);
             }
             return Ok(());
         }
-        let pending_input = self
-            .db(move |s| Ok(!s.pending_inputs(session)?.is_empty()))
-            .await?;
+        let pending_input = self.db(move |s| s.has_pending_inputs(session)).await?;
         if pending_input {
             {
                 let mut c = self.lock();
@@ -443,9 +425,7 @@ impl RuntimeService {
                 }))
             })
             .await?;
-        let pending_input = self
-            .db(move |s| Ok(!s.pending_inputs(session)?.is_empty()))
-            .await?;
+        let pending_input = self.db(move |s| s.has_pending_inputs(session)).await?;
         let stopped = {
             let c = self.lock();
             c.sessions.get(&session).is_some_and(|s| {
@@ -494,7 +474,7 @@ impl RuntimeService {
                 return;
             }
             let pending_input = self
-                .db(move |s| Ok(!s.pending_inputs(session)?.is_empty()))
+                .db(move |s| s.has_pending_inputs(session))
                 .await
                 .unwrap_or(false);
             if pending_input {
@@ -849,10 +829,7 @@ impl RuntimeService {
             clear(self);
             return Ok(WakeInjection::Cancelled);
         }
-        if !self
-            .db(move |s| Ok(s.pending_inputs(session)?.is_empty()))
-            .await?
-        {
+        if self.db(move |s| s.has_pending_inputs(session)).await? {
             self.db(move |s| s.cancel_wake(wake_id, "pending_user_input"))
                 .await?;
             clear(self);

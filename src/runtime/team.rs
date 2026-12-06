@@ -502,7 +502,7 @@ impl RuntimeService {
         // A real input can have queued while the management lease blocked its kick.
         // The mode event itself is not an input and cannot open a model turn.
         if matches!(
-            self.db(move |store| Ok(!store.pending_inputs(session)?.is_empty()))
+            self.db(move |store| store.has_pending_inputs(session))
                 .await,
             Ok(true)
         ) {

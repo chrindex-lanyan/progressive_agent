@@ -111,13 +111,35 @@ pub(super) fn document_rows(
         "SELECT input_id,ordinal,document_id,upload_id,format,sha256,bytes
          FROM input_documents WHERE session_id=?1 ORDER BY input_id,ordinal"
     };
-    let mut statement = db.prepare(sql).map_err(storage_error)?;
-    let mut rows = if let Some(input) = input {
+    let mut statement = db.prepare_cached(sql).map_err(storage_error)?;
+    let rows = if let Some(input) = input {
         statement.query(params![session.to_string(), input.to_string()])
     } else {
         statement.query([session.to_string()])
     }
     .map_err(storage_error)?;
+    collect_documents(rows)
+}
+
+pub(super) fn pending_document_rows(
+    db: &Connection,
+    session: Uuid,
+) -> std::result::Result<BTreeMap<Uuid, Vec<InputDocument>>, RpcError> {
+    let mut stmt = db
+        .prepare_cached(
+            // Start with the pending queue so older attachment metadata is never scanned.
+        "SELECT d.input_id,d.ordinal,d.document_id,d.upload_id,d.format,d.sha256,d.bytes
+         FROM inputs i CROSS JOIN input_documents d
+         WHERE i.session_id=?1 AND i.consumed_by IS NULL AND d.input_id=i.id AND d.session_id=i.session_id
+         ORDER BY i.rowid,d.ordinal",
+        )
+        .map_err(storage_error)?;
+    collect_documents(stmt.query([session.to_string()]).map_err(storage_error)?)
+}
+
+fn collect_documents(
+    mut rows: rusqlite::Rows<'_>,
+) -> std::result::Result<BTreeMap<Uuid, Vec<InputDocument>>, RpcError> {
     let mut documents = BTreeMap::<Uuid, Vec<InputDocument>>::new();
     while let Some(row) = rows.next().map_err(storage_error)? {
         let id = canonical_uuid(row, 0).map_err(storage_error)?;

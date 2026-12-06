@@ -75,16 +75,7 @@ impl RuntimeService {
                 store.reconcile_job_notice_reads(session)
             })
             .await?;
-            let pending_questions = self
-                .db(move |store| {
-                    Ok(store
-                        .list_questions(session, 200)?
-                        .into_iter()
-                        .filter(|question| question.status == "pending")
-                        .collect::<Vec<_>>())
-                })
-                .await?;
-            for question in pending_questions {
+            if let Some(question) = self.db(move |s| s.pending_question(session)).await? {
                 let id = question.id;
                 let closed = self
                     .db(move |store| {

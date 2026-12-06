@@ -1305,6 +1305,13 @@ impl Storage {
         );
         db.pragma_update(None, "synchronous", "FULL")?;
         migrate_schema(&mut db, version)?;
+        // These optional indexes only cover live work. Older binaries can use the same database.
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS inputs_pending_by_session
+                 ON inputs(session_id) WHERE consumed_by IS NULL;
+             CREATE INDEX IF NOT EXISTS approvals_pending_by_session
+                 ON approvals(session_id) WHERE status='pending';",
+        )?;
         let path_bytes = workspace.as_os_str().as_encoded_bytes();
         let workspace_id =
             workspace_identity::resolve_binding(&mut db, path_bytes, expected, restrict_existing)?;

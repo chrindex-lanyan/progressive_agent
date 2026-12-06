@@ -1,6 +1,6 @@
 # Progressive Agent 开发完成度与可用性核查
 
-**Linux x86_64 的个人编码主线已经可用，适合由操作者审阅修改、批准操作并核对项目测试。** 核查基于 `9700x_vm:/home/lanyan/gitcode/progressive_agent` 的 `devel-cxy-scripts` 分支，日期为 2026-12-06。单文件和跨文件任务均穿过实际 Core、WebUI、文件工具与原项目测试。模型回复使用回环服务。真实模型在操作者项目上的交付质量、返工和费用由实际使用判断。
+**Linux x86_64 的个人编码主线已经可用，适合由操作者审阅修改、批准操作并核对项目测试。** 核查基于 `9700x_vm:/home/lanyan/gitcode/progressive_agent` 的 `devel-cxy-scripts` 分支，初次核查为 2026-12-06，存储与性能复核为 2026-12-07。单文件和跨文件任务均穿过实际 Core、WebUI、文件工具与原项目测试。模型回复使用回环服务。真实模型在操作者项目上的交付质量、返工和费用由实际使用判断。
 
 Linux 工作台、单 Agent 首期选定的 20 项和主会话资料库均已交付。计划、任务、审批、文件与命令、停止与恢复可以在同一个项目里一起使用。A 授权的一项工具文本可由 B 的指定主会话连续读取 27 页，第一页后可撤回剩余页。当前缺陷台账的 P0、P1 均为零，仍开放的 P2 是长会话的内存增长和响应。团队扩权与下一平台的范围在目标板单列。[选定的日常功能](todo.md#workspace-workbench) · [尚有实现缺口的功能](todo.md#next) · [缺陷台账](../defects.md)
 
@@ -8,18 +8,20 @@ Linux 工作台、单 Agent 首期选定的 20 项和主会话资料库均已交
 
 | 用户操作 | 已经走通的路径 | 直接证据 |
 | --- | --- | --- |
-| 在工作区修改并验证代码 | 集成版 `6fcdbb4` 用回环模型驱动真实工具完成单文件 `calc.py` 修复和 `app.py`、`greeting.py` 跨文件修改。原项目测试通过，两项合计 1.650 秒，回放的模型与工具调用数为零。解压后的 musl 静态包也完成两项原项目测试 | `tmp/harness-baseline-disk-mq9s725h/report.json`、`tmp/musl-release-6fcdbb4/coding-report.json` |
+| 在工作区修改并验证代码 | 解压 `8367419` Linux 静态包后，回环模型驱动真实工具完成单文件 `calc.py` 修复和跨文件 `app.py`、`greeting.py` 修改。两个原项目测试均通过，合计 1.862 秒。四种协议的工具结果均进入下一步模型请求，重启恢复八个会话且回放没有新增网络请求 | `tmp/musl-release-8367419/coding-report.json`、`rc-acceptance.json` · `tmp/empty-snapshot-input-ax_40ix2/final-package-inputs.json` |
 | 选择模型、调用工具、审批和恢复 | 支持 DeepSeek、OpenAI Chat、Responses 和 Anthropic Messages 的会话配置与协议。本地回环验证了工具、批准与拒绝、停止、断线重连和重放。在自有项目比较各服务商的实际质量、时延与费用由操作者完成 | [功能需求](../requirement/harness-functional-requirements.md) · [协议与真实验收](todo.md#real-acceptance-readiness) |
-| 查看会话用了多少磁盘 | 从会话管理展开存储统计，分别显示当前日志、去重后的已登记附件与工具成果，以及小计。GNU 构建对实际旧会话的 73.46 MiB 日志首次查询用时 1.36 毫秒。Firefox 中，普通消息和工具调用未触发查询，打开和刷新各查询一次。静态包内两次提交同一个 387 字节 PNG，附件仍只计一次 | [统计范围](sessions.md#disk-usage) · `tmp/session-disk-usage-_nsnz8bi/public-404.json`、`tmp/musl-release-6fcdbb4/disk-usage-report.json` |
+| 查看会话用了多少磁盘 | 在会话管理中展开或刷新，分别查看日志、附件与工具成果、直接运行资产和估算合计。正式包在真实 404 轮来源上用 280 毫秒返回 295.81 MiB。其中日志 73.46 MiB，直接运行资产 222.35 MiB。扫描中在同一 worker 新建会话用时 18 毫秒。Firefox 的 A、B 两会话分别显示 128,402 和 253,541 字节对应的 MiB 档，图片重复提交只计一次 | [统计口径](sessions.md#disk-usage) · `tmp/personal-linux-followup-dxv1lzsn/public-404.json`、`tmp/musl-release-8367419/disk-usage-report.json` |
 | 多工作区组织资料 | 空工作台能授权并新建全局分类，A 和 B 能读同一记录。由 A 向宿主发布的条目可从 B 读取，A 的私有资料仍归 A。已有旧库可先在两个冷备副本核对 ID、检索、名称冲突及再次迁移的结果 | `tmp/linux-completion-8975w3_2/kb-workbench-browser-pair.log`、`tmp/linux-completion-8975w3_2/migration-verified.json`、`tmp/host-kb-share-3d49c40n/` |
 | 在两个工作区之间交接原件 | 独立 worker 之间，操作者可把 PNG、真实工具文本及 DOCX、XLSX、PPTX、PDF 原件逐个交给指定接收会话。六项下载的字节与来源一致。另在一次授权内，B 的主模型连续读完 A 选中的 108,016 字节工具文本，共 27 页。中途撤销阻止下一页及之后的回放重建。同区主模型可从源文档读取正文，取所选 PNG/JPEG 的实际像素。后续普通回合只保留读过哪件的记录 | `tmp/linux-completion-8975w3_2/cross-six-4e0c65f.log`、`tmp/h07-main-model-sgew/public.json`、`tmp/h07-main-model-sgew/document-public.json` |
 | 继续一个长任务 | 同条件 306 个真实工具回合的末点空闲 RSS 为 1,226 → 388 MiB，峰值为 1,311 → 395 MiB，全程回合中位为 1.617 → 1.670 秒。第 118～306 轮仍增加约 1.36 MiB/轮。在约 45 MiB 历史上来回打开两张已读聊天卡，每次从约 48 MB、1.7 秒降为约 25 KB、3～4 毫秒 | [内存与响应实测](harness-memory-and-latency.md#serialized-runtime-store) · [聊天卡实测](harness-memory-and-latency.md#switch-transcript-cards) |
 | 跨多轮摘要继续工作、核对较早的原文 | 旧上限后的同一会话继续完成 32 个文件工具回合，正常回合中位 1.05 秒。另一份会话重启后继续使用第二代检查点。检查点两侧的原文逐字节匹配，导出离线重建 29/29 份请求 | [多代续接与原文实测](harness-memory-and-latency.md#rolling-checkpoints) |
 | 保持任务连续、诊断失败 | 人工输入抢占自动目标轮次时退回预算，后续请求也移除该次自动提示。归档会话在列表和详情展示同一保留期限。个人计划、默认会话黑板和显式轻量委派仍可使用，成员失败可从父会话定位到具体步骤 | [目标与缺陷](../defects.md) · [成员诊断与用量](team-observation.md#failure-and-usage) |
 
-`6fcdbb4` 的 Linux x86_64 musl 静态候选包在虚拟机 `tmp/musl-release-6fcdbb4/`，归档 SHA-256 为 `a2b717ba33ac4201645a1a0d18dcf8da9030d679a7375af84d93a181d19a764c`。从实际解压目录启动后，四种协议分别完成直接答复和工具回传，重启恢复八个会话，离线回放没有新增网络请求。完整收据在同目录的 `rc-acceptance.json` 和 `package-checks.json`。
+`8367419` 的 Linux x86_64 musl 静态候选包在虚拟机 `tmp/musl-release-8367419/`，归档 SHA-256 为 `69116f5560ba38dac8fcb96705c9607de2001add69868812a32506b8633018f6`。解压后运行 `./progressive-agent --config config/example.toml`。实际包已验收单文件和跨文件修改、四种协议、八会话重启和存储统计。报告在同目录。未使用真实供应商账号。
 
-同一功能提交的 GNU 构建通过 Rust 2,902 项（22 项标记忽略）、Clippy、格式检查与正式 Firefox 539 项检查，99 张截图均落盘，页面错误为零。两工作区原件与模型授权专项通过 64 项，Linux Python 546 项通过。Windows x64 也从同一验收脚本版本运行两个跨平台档位，6 步通过，其中浏览器脚本 308 项、11 项 Linux 专属跳过。完整浏览器首次复跑在含 `disk-mq9s725h` 的临时路径误认出密钥前缀，已修复验收脚本的词边界并在同样的路径复跑通过。收据在 `tmp/ui-smoke-webui-disk-mq9s725h-f/report.json` 和 `tmp/active-core-window-mq9s725h/final-checks.json`。
+最终静态包在正式 Firefox 完成 539 项检查，99 张截图均落盘，页面脚本错误为零。普通两工作区在展开前没有统计调用，展开与刷新各发一次。跨区六种原件专项通过 64 项，含同一次授权内读完 27 页和中途撤销的行为。同一产品提交的 Rust 全工作区共 2,903 项通过、22 项标记忽略，格式检查和 Clippy 通过。Linux Python 共有 544 项通过。原生 Windows 从同一提交运行 `portable` 和 `browser` 两档，6 步通过，308 项浏览器脚本用例中 11 项依赖 Linux 环境。发布命令的参数、归档校验和费用核对已纳入跨平台 Python 档。完整 Linux 主机门禁涉及 Unix 账号、私有文件权限、进程和备份锁，随 Linux 构建验收。[本机验证入口](../../scripts/verify_local.py)
+
+此前 `6fcdbb4` 的 GNU 构建通过 Rust 2,902 项（22 项标记忽略）、Clippy、格式检查与正式 Firefox 539 项检查，99 张截图均落盘，页面错误为零。两工作区原件与模型授权专项通过 64 项，Linux Python 546 项通过。Windows x64 也从同一验收脚本版本运行两个跨平台档位，6 步通过，其中浏览器脚本 308 项、11 项 Linux 专属跳过。完整浏览器首次复跑在含 `disk-mq9s725h` 的临时路径误认出密钥前缀，已修复验收脚本的词边界并在同样的路径复跑通过。收据在 `tmp/ui-smoke-webui-disk-mq9s725h-f/report.json` 和 `tmp/active-core-window-mq9s725h/final-checks.json`。
 
 ## 本批的功能增长与删减
 

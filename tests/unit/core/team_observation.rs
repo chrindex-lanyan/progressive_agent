@@ -417,6 +417,8 @@ async fn team_observation_core_keyset_and_utf8_budgets() {
 
 #[tokio::test]
 async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
+    const FINAL_STEP_USAGE: &str = r#"{"total_tokens":731,"prompt_tokens":700,"completion_tokens":31,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":52,"private":"REDACT-ME"}"#;
+
     let f = Fixture::new().await;
     let (session, team, _, member, other) = f.seed_team();
     let message = Uuid::new_v4();
@@ -427,9 +429,7 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
         let run = Uuid::from_u128(n).to_string();
         let newer_running = n == 12;
         let usage = if n == 11 {
-            Some(
-                r#"{"total_tokens":731,"prompt_tokens":700,"completion_tokens":31,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":52,"private":"REDACT-ME"}"#,
-            )
+            Some(FINAL_STEP_USAGE)
         } else {
             Some(r#"{"completion_tokens":0,"private":"REDACT-ME"}"#)
         };
@@ -478,12 +478,7 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
             Some(r#"{"total_tokens":-1,"prompt_tokens":"12","completion_tokens":-1}"#),
             true,
         ),
-        (
-            11,
-            2,
-            Some(r#"{"total_tokens":731,"private":"REDACT-ME"}"#),
-            true,
-        ),
+        (11, 2, Some(FINAL_STEP_USAGE), true),
         (
             12,
             1,

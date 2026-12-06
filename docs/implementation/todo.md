@@ -14,13 +14,15 @@
 
 ## 2. 持续开发目标板
 
-本轮优先解决超长会话中打开工作区、刷新界面和继续写入时的内存增长与等待时间。个人编码工作台应支持累计数十亿至百亿 token 的会话，日常操作只在内存中保有当次所需窗口，较早正文按需从磁盘读取。真实模型任务的交付质量、返工及费用仍是升级为日常主力的另一项验收。[产品需求](../requirement/harness-functional-requirements.md#long-session-memory)
+本轮以 Linux 上能实际承担个人开发任务为目标。先补操作者能用的功能，修复正常任务可遇到的旧库问题，删除只有测试在使用的退役实现。超长会话同时考察常驻量的增长和响应时间。真实项目试用、所选模型的交付质量及费用由操作者亲自判断。
 
 这批代码用回环模型重新完成了单文件修复与跨文件修改。两项任务原测试均成功退出，目标文件内容、审批记录和回放均通过，原始报告在 `tmp/harness-baseline-final-7dv3gyv0/report.json`。
 
 工作区通过 `ssh 9700x_vm` 进入，绝对根为 `/home/lanyan/gitcode/progressive_agent`，当前开发分支为 `devel-cxy-scripts`。接手先在该根核对 `git status --short --branch` 和 `git log -1 --oneline`，再按下表选择一个批次。`tmp/progressive-agent-handoff.md` 记录已决定的存量边界，随本机工作区保存。
 
 本批从 `03164a4` 开始。优先级依次是让操作者定位成员失败并看懂用量、让已知未发送的成员收件与大黑板可恢复和读取、按现有账本保留规则处理旧资料库的启动积压。并行验证模型构建对同一历史的重复读取，同时记录响应与内存曲线。Windows 原生工作量单独估算，macOS 已移出支持计划。[Windows 原生实测与工期](../design/platform-matrix-20261031.md#windows-effort)
+
+本批产品提交 `bc63f67`。单文件、跨文件两项固定编码任务通过；最终工作区浏览器、看板兼容与恢复结果见[可用性核查](harness-readiness-20261206.md)。全仓验证与 24 个插件用例的正常布局复验记录在 `tmp/dev-batch-three-41g944uw/final-checks.json`。
 
 ### 批次与验收
 
@@ -33,16 +35,23 @@
 | **状态页与单条原文，已验收** | 状态逐条投影，稳定大卷保留一份有上限的状态事实。审批、输入和控制照常读取。单条原文按 ID 取回 | 80 MiB 停写会话的状态暖读从每次约 84 MB、2.18–2.33 秒降到 323 B、3.47–7.70 毫秒。另在 306 回合的真实混合历史上修正冷读路线，第八次刷新 RSS 从 410,352 降为 67,040 KiB。同库重启后 64 次状态刷新，后 32 次 RSS 共增加 16 KiB。已核对跨会话淘汰、超限重算、写后刷新、损坏和小卷原有速度。[状态与预览证据](harness-memory-and-latency.md#read-path-evidence) |
 | **聊天窗口追到末尾，已验收** | `session.transcript` 在已读到最后一条时复用公开分页已经核验的日志版本 | 80 MiB 会话的空轮询从每次约 84 MB 降至约 0.3 KB。新增消息、落后游标和晚绑定仍走各自的原有投影。[空轮询证据](harness-memory-and-latency.md#transcript-idle-evidence) |
 | **普通大卷追加，已验收** | 缓存关闭或日志超过既有预算时，对于无需全史前置校验的普通事件，从磁盘核验身份、回执和索引，健康索引仅写新尾 | 在同进程连续新增、完全相同重放、冲突重试、索引异常、另有数据库写者和并发换卷时验证真实提交结果。[追加验收](harness-memory-and-latency.md#append-evidence) |
-| **内存与响应后续** | 优先核对聊天非空页、持续写入时的停止与状态刷新，以及模型续跑构建。已取得同一 release 进程的 306 回合增长曲线。下一步按模型请求和快照构建分解整轮的全史读量。非空聊天页须在同一次扫描中处理引用。之后覆盖完整导出、回放及多个活跃 worker | 在真实入口同时量峰值、冷暖延迟和读量。保持晚绑定、工具来源、模型上下文与既有记录一致。换算容量时分别记录唯一磁盘字节和累计 token。 |
+| **长任务增长与响应，RT-19 仍开放** | `23162a5` 在一次新鲜的历史核验中判断本轮团队工具，同库继续四回合的逻辑读减少约 3.8%，回合中位约 7.14 秒。单条日志改成流式查询的组合候选在连续 306 回合的末段出现代价，已暂缓 | 下一个性能切片从非空聊天页或实际续跑中选一条，用同规模同配额的历史比操作延迟、读取、峰值及空闲增长。完整导出、回放和多个活跃 worker 分别验收。[采用与暂缓的对照](harness-memory-and-latency.md#team-prefix-dec06) |
 | **工作台入口与成员链接，已验收** | 设置中心可打开当前工作区的全局资料库。成员链接可恢复父工作区、会话、成员和历史页。宿主设置在各工作区读取同一修订 | 提交 `4691fa1`。真实 Firefox 在两个已打开工作区核对宿主设置及全局资料库读写授权，刷新成员页保留父会话草稿，跨区成员读取被拒绝。零工作区的宿主设置已验证。成员长历史数据见[成员观测](team-observation.md)，TO-03 的逐步用量覆盖与剩余范围见同页 |
-| **成员运行步骤，已交付** | 操作者可在成员页打开最近十次运行中的一项，查看每一步的准备、回复、失败及已报告用量 | `eb091de` 的 Firefox 走通查看步骤和切换成员，观察新增模型调用为零。深页按索引取 20 条和一条续页依据。全会话汇总及运行包络仍在待办。[成员运行明细](team-observation.md#member-run-steps) |
-| **待确定数据与权限** | 将工作区内的全局资料库迁为宿主共享、支持零工作区编辑；旧库同名条目的归属和迁移规则待定。图片及工具成果逐资产授权、跨区附件与成员主体授权（H-07 / R-04） | 在隔离副本确认同名条目归属和冲突处置后，再做两工作区一致读写和冷恢复。附件逐资产核对来源、目标、撤权及已存副本。扩大历史正文可见范围前确认哪些资料能再次送给模型 |
-| **已知缺陷** | RT-16 已交付派发跳过原因。当前 4 项 P2。RT-19 追踪同一 Core 持续写读时的常驻增长。[持续运行实测](harness-memory-and-latency.md#long-run-growth)。RT-14 的成员收件在发送失败时可能丢失、RT-15 的旧 Team 黑板响应超帧，联动 S-3；KB-06 的旧账本启动裁剪联动 S-2 | `414dc5e` 的真实 Firefox 显示跳过成员及原因，零额外派发和模型调用。余项从实际收件、帧内可达内容、旧账本边界验收。退役的两个删除烟测桩及其重复测试已清理（`8ae0fdf`）。`cde166f` 再删除 3 条锁定源码拼写、选择器和缩进的断言，真实 Firefox 已覆盖对应操作。余 4 组共 8 个 P3。[逐项缺陷](../defects.md) |
+| **成员运行与整会话用量，已交付** | 成员页能从失败定位到运行、步骤及任务派发。父会话能查看主模型、审批、成员等用途的登记、失败、未发出、旧基线和缺失用量 | `181a99d`、`4ea6c6d`。Firefox 从成员页走到父会话用量页，28 项通过。真实回环 HTTP 503 后重试一次，Core 记录两个请求、一个重试。[数据显示口径](team-observation.md#failure-and-usage) |
+| **需处理的数据与权限** | 单工作区原图逐张授权和撤权、工具成果独立授权、跨区附件与成员主体（H-07 / R-04）。全局资料库迁为宿主共享时还要处理两个旧库的同名条目 | 原图目前没有独立的来源索引，同样内容可同时属于另一会话合法上传或生成的成果。下一片先绑定来源会话、输入和图片序号，验证旧数据与合法同内容副本，再接入授权和撤权。宿主资料库先在副本验证归属、冲突与冷恢复 |
+| **缺陷与删减** | 已验证 RT-14 成员未发送消息复领、RT-15 大板按页穿过真实 worker、KB-06 活跃旧账本打开时裁剪。新旧 Core 配合真实 Firefox 双向翻页，分别通过 22 和 20 项操作。当前登记 1 项 P2（RT-19）与 4 组 P3 | `80c6ce2` 删除只在测试中可达的模型删条目实现及三个专用测试，通过现行人工 RPC 核验旧幂等收据，净减 450 行。`05f0430` 修复验收清理读取带非 ASCII 名称的进程失败。[缺陷清单](../defects.md) · [长程增长](harness-memory-and-latency.md#long-run-growth) |
 | **依外部授权验收** | 真实模型固定编码任务及协议与缓存采样、产品 SSH 专用目标验收、可选 Office 转换 | 有专用账号、费用上限或目标授权后跑同组任务，记录补丁、原测试、耗时、返工和费用。SSH 核对范围、写入和撤权。Office 在目标环境验证。[验收条件](#real-acceptance-readiness) |
 | **存量决策按 S-3 → S-2 → S-1** | S-3 确定停写时未消费通知和在途工作的归属，S-2 盘点复杂 KB 功能及旧库，S-1 盘点直接读 JSONL 的实际消费者 | S-3 按原 ID 验证保全与回退，再决定是否停止新领取。S-2 保留双作用域与人工审核。S-1 保留按需导出、验证冷恢复。各阶段的切换须满足各自放行条件。[Tier 3 蓝图](../tier3-slimming-plan.md) |
 | **独立或冻结** | S-4 按现行分进程接入独立核对。公开协议样本、能力协商、会话历史授权、浏览器专项按新证据推进 | 用可复现的调用或真实界面结果验收。成员写权与通用审批、独立 KB 权限、成员/后台 SSH、远端主根和多平台按[完整范围](#next)排期。归档保留细则见第 3.3 节，暂停及取消项见第 6 节 |
 
 下批可并行接两件事。Core 先定位每次实际模型请求为生成上下文和快照分别读取了多少旧数据，以完整回合的延迟和同一进程的增长判断是否保留改动。产品功能优先补齐成员最近运行到对应记录的定位，让操作者能核对某一步为何失败。全会话汇总须区分重试、继承和缺失用量。真实项目和常用模型由操作者使用后反馈。开发者继续用回环固定任务验证代码、文件、审批和回放。
+
+### 接下来按什么顺序推进
+
+1. **原图与工具成果的来源。** 在测试库给每一张原图绑定来源会话、输入与序号。让历史数据能恢复归属，同内容且独立产生的成果可从合法来源读取，然后交付逐张授权、读取、撤权。当前文档下载授权可用。图片身份与读取索引的核查记录在 `tmp/h07-image-scope-ohge7fgh/evidence.json`。
+2. **活跃长会话。** 保持工作集和进程一致，测一次有内容的聊天翻页或写后续跑，优先消除实际重复读取。记录响应和增长，再决定是否接受改动。其余待验入口见本表。
+3. **共享资料库与平台。** 在两个工作区旧库的副本整理同名条目、归属和恢复规则，形成宿主共享库的迁移样例。Windows 原生按编译、单工作区开发任务、多工作区与发布三档处理。OpenHarmony ARM64 等待 SDK 和目标设备。
+4. **操作者实用验收。** 项目选择、真实模型、可接受的费用和返工由操作者在自己的开发中验证。主线功能与回归可独立继续交付，验收结果用来决定成员扩权、附加服务及长期选项的优先级。
 
 ### 每批执行约束
 
@@ -61,6 +70,8 @@
 | 用途 | 仓库相对路径 |
 | --- | --- |
 | 读产品目标、存量决定与历史证据 | [docs/requirement/harness-functional-requirements.md](../requirement/harness-functional-requirements.md) · [docs/architecture-review.md](../architecture-review.md) · [docs/tier3-slimming-plan.md](../tier3-slimming-plan.md) · [docs/implementation/harness-readiness-20261206.md](harness-readiness-20261206.md) · `tmp/progressive-agent-handoff.md` |
+| 对照系统规格和原生平台 | [docs/requirement/spec-20261031.md](../requirement/spec-20261031.md) · [docs/design/platform-matrix-20261031.md](../design/platform-matrix-20261031.md#windows-effort) · [src/tools.rs](../../src/tools.rs) · [src/workbench_worker.rs](../../src/workbench_worker.rs) |
+| 定位原图、文档授权和资料库账本 | [src/images.rs](../../src/images.rs) · [src/core/attachment_grants.rs](../../src/core/attachment_grants.rs) · [src/storage/attachment_grants.rs](../../src/storage/attachment_grants.rs) · [src/storage/kb_ledger.rs](../../src/storage/kb_ledger.rs) |
 | 查功能契约、缺陷与验收方法 | [docs/implementation/sessions.md](sessions.md) · [docs/design/context-governance-20261031.md](../design/context-governance-20261031.md) · [docs/defects.md](../defects.md) · [docs/development.md](../development.md) |
 | 查 Core 实际读写 | [src/core.rs](../../src/core.rs)（`session.events`） · [src/storage/journal.rs](../../src/storage/journal.rs)（`event_tail`、`event_page`） · [src/storage/journal_pages.rs](../../src/storage/journal_pages.rs)（按需读事件页、逐条核验） · [src/storage/journal_recovery.rs](../../src/storage/journal_recovery.rs)（启动核对与索引修复） · [src/storage.rs](../../src/storage.rs) · [src/storage/open.rs](../../src/storage/open.rs) · [src/runtime.rs](../../src/runtime.rs)（`hydrate`、`state_window`） · [src/runtime/recovery.rs](../../src/runtime/recovery.rs) · [src/exports.rs](../../src/exports.rs) |
 | 查当前模型请求与工作台成员操作 | [src/runtime/runner.rs](../../src/runtime/runner.rs) · [src/context.rs](../../src/context.rs) · [src/storage/team_observation.rs](../../src/storage/team_observation.rs) · [plugins/webui/static/views/team-observer.mjs](../../plugins/webui/static/views/team-observer.mjs) · [成员观测与现有数据范围](team-observation.md#member-run-steps) |
@@ -140,12 +151,12 @@
 
 | 跟踪项 | 状态 | 已经有什么 | 还缺什么 |
 | --- | --- | --- | --- |
-| **团队只读观测（TO-02b / TO-03）** | 进行中 | `team.member.observe` 双向翻页、实时刷新和可恢复的成员页链接已通过真实 Firefox 验收 | TO-02b 已完成至 65,536 条的[真实浏览器长历史验收](team-observation.md)。TO-03 的最近十次运行已显示逐步用量覆盖与派发轮次，可按运行翻看已脱敏的步骤。尚缺运行包络以及全会话去重、继承和缺失证据的汇总 |
+| **团队只读观测（TO-02b / TO-03）** | 日常诊断已交付 | 历史可双向翻页并恢复链接，已在 Firefox 验收到 65,536 条。最近十次运行能定位步骤、任务派发和失败。父会话能显示去重登记、已记录重试、继承和缺失用量。[运行与整会话用量](team-observation.md#failure-and-usage) | 供应商内部重试次数、成员 TPS、缓存命中率及费用只在数据来源足以核对时扩展。真实模型表现由操作者验证 |
 | **H-07 附件与成果 / R-04 完整授权** | 部分实现 | 主工作区图片/四格式文档上传、解析、编辑副本、PDF/Office 预览、附加根文档/图片、同工作区单文档跨会话下载、跨工作区正文/文本产物授权 | 图片与工具成果逐资产跨会话授权、模型直接读取已授权附件、成员主体授权、跨工作区附件 |
 | **P-04 / H-15 完整多 Agent 团队** | 冻结扩展 | 成员只读工具（5–11 个）、自动/手动派发、受限重派、点对点消息（leader↔成员）与 `team.member.wait`、共享预算 | 成员写工具与通用审批、白名单外模型逐次确认、成员互发/广播、跨重启 `await/sleep` 与执行权恢复、成员暂停/修改/删除 |
 | **H-08 会话检索 / P-03 完整 KB** | 主会话已齐，成员冻结 | 主会话检索、完整 KB 软件范围、成员只读 KB 与新建/修改待审提案 | 成员全文检索与成员历史模型读取；成员集合候选、成员审核与成员独立全局 KB 授权 |
 | **R-08 SSH 远程工具** | 主会话已齐 | Linux 主会话显式授权的 `ssh.sources/read/list/exec/write`（`DEF-TOOL-01/02` 已修复） | 成员及后台作业 SSH 接入；远端 SSH 目录直接作为工作区主根（待决扩展，非首版缺陷） |
-| **X-01 跨平台适配** | 长期后置 | Linux x86_64 GNU/musl | Windows x64/MSVC、OpenHarmony ARM64（Office 转换器明确仅支持 Linux x86_64，其余待实机与 SDK 适配） |
+| **X-01 跨平台适配** | Linux 首发，原生移植分期 | Linux x86_64 GNU/musl。Windows x64/MSVC 已在本机编出插件协议库及 WebUI 可执行文件 | Windows Core、文件与命令工具、工作区 worker、插件和发布验收。OpenHarmony ARM64 仍待 SDK 与实机。macOS 已移出目标。[原生平台验证和工期](../design/platform-matrix-20261031.md#windows-effort) |
 | **R-11 SSH Channel / X-02 Java Desktop** | 建议取消 / 极低优 | 仅有通用 RPC 与插件协议 | 入站 SSH Channel 接入；<a id="desktop-todo"></a>Java Swing / JRE 21 桌面端（固定放最后，待正式确认是否移出排期） |
 
 ---

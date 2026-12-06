@@ -1370,6 +1370,7 @@ impl Storage {
             journal_cache_max_bytes: settings.journal_cache_max_bytes,
             oversized_journal: None,
             verified_large_append: None,
+            checked_frames: Default::default(),
             #[cfg(test)]
             journal_full_scans: 0,
             #[cfg(test)]

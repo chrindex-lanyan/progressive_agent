@@ -479,9 +479,15 @@ fn check_in_place_journal_change(budget: usize) {
         .unwrap()
         .id;
     for index in 0..3 {
-        append_audit(&mut store, session, &format!("tamper-{index}"));
+        append_audit(
+            &mut store,
+            session,
+            &format!("tamper-{index}{}", "x".repeat(4096)),
+        );
     }
     assert_eq!(store.journal_full_scan_count(), 1);
+    let missing = Uuid::new_v4();
+    assert!(store.event_status(session, missing).unwrap().is_none());
     // A same-length in-place write only moves ctime; wait out the coarse-clock
     // guard so the changed generation is observable on any filesystem.
     std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -494,6 +500,10 @@ fn check_in_place_journal_change(budget: usize) {
         .unwrap();
     bytes[at] = b'T';
     fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        store.event_status(session, missing).unwrap_err().code,
+        STORAGE_ERROR
+    );
     let outcome = store.append(EventDraft {
         event_id: Uuid::new_v4(),
         session_id: session,

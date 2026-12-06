@@ -401,6 +401,7 @@ impl Storage {
             session_id,
             false,
             JournalBoundary {
+                checked_frames: Some((&self.checked_frames, self.journal_cache_max_bytes)),
                 expected: &operation.event,
                 protected_seq: self.protected_seq(session_id, operation)?,
                 protected_head: head.clone(),

@@ -372,6 +372,7 @@ pub struct Storage {
     // Route ordinary appends through streaming after the decoded prefix exceeded the cache.
     oversized_journal: Option<(Uuid, u64)>,
     verified_large_append: Option<journal::VerifiedLargeAppend>,
+    checked_frames: std::cell::RefCell<CheckedFrames>,
     #[cfg(test)]
     journal_full_scans: u64,
     #[cfg(test)]
@@ -1804,6 +1805,7 @@ fn scan_journal(
         session_id,
         repair_tail,
         JournalBoundary {
+            checked_frames: None,
             expected,
             protected_seq,
             protected_head,
@@ -1852,9 +1854,47 @@ fn scan_journal_controlled(
     Ok(events)
 }
 
+const MIN_CHECKED_FRAME_BYTES: usize = 4096;
+const MAX_CHECKED_FRAMES: usize = 8192;
+
+// Exact physical bytes of expensive rows validated by this worker. These small
+// receipts prove only the row itself, not its ownership, order or committed head.
+#[derive(Default)]
+struct CheckedFrames {
+    session: Option<Uuid>,
+    digests: HashMap<u64, [u8; 32]>,
+}
+
+impl CheckedFrames {
+    fn validate(
+        &mut self,
+        session: Uuid,
+        offset: u64,
+        frame: &[u8],
+        event: &JournalEvent,
+        buffer: &mut Vec<u8>,
+    ) -> Result<()> {
+        if self.session != Some(session) {
+            self.digests.clear();
+            self.session = Some(session);
+        }
+        let previous = self.digests.get(&offset);
+        if previous.is_none() && self.digests.len() >= MAX_CHECKED_FRAMES {
+            return validate_event(event, buffer);
+        }
+        let digest = Sha256::digest(frame).into();
+        if previous != Some(&digest) {
+            validate_event(event, buffer)?;
+            self.digests.insert(offset, digest);
+        }
+        Ok(())
+    }
+}
+
 // The acknowledgement boundary the scanner must preserve: the persisted
 // creation event, the protected sequence, and the optional receipt head.
 struct JournalBoundary<'a> {
+    checked_frames: Option<(&'a std::cell::RefCell<CheckedFrames>, usize)>,
     expected: &'a JournalEvent,
     protected_seq: u64,
     protected_head: Option<(u64, String, String)>,
@@ -1878,7 +1918,14 @@ fn visit_journal(
         Err(error) => return Err(error.into()),
         Ok(_) => check_private_file(path)?,
     }
-    let mut reader = BufReader::new(File::open(path)?);
+    let file = File::open(path)?;
+    let checked_frames = match boundary.checked_frames {
+        Some((frames, budget)) if budget != 0 && file.metadata()?.len() > budget as u64 => {
+            Some(frames)
+        }
+        _ => None,
+    };
+    let mut reader = BufReader::new(file);
     let mut offset = 0_u64;
     let mut expected_seq = 1_u64;
     let mut line = Vec::new();
@@ -1910,7 +1957,15 @@ fn visit_journal(
         }
         let event: JournalEvent = serde_json::from_slice(&line)
             .with_context(|| format!("invalid complete journal line at byte {offset}"))?;
-        validate_event(&event, &mut digest_buffer)?;
+        // Only exact bytes already validated by this process can skip canonical re-encoding.
+        // The sequence, creation, title, durable head and chain are still checked on every visit.
+        if let Some(frames) = checked_frames.filter(|_| line.len() >= MIN_CHECKED_FRAME_BYTES) {
+            frames
+                .borrow_mut()
+                .validate(session_id, offset, &line, &event, &mut digest_buffer)?;
+        } else {
+            validate_event(&event, &mut digest_buffer)?;
+        }
         ensure!(
             event.session_id == session_id && !event.event_id.is_nil(),
             "journal identity mismatch at byte {offset}"

@@ -146,6 +146,7 @@ impl Storage {
                 session.id,
                 true,
                 JournalBoundary {
+                    checked_frames: None,
                     expected: &operation.event,
                     protected_seq: self.protected_seq(session.id, operation)?,
                     protected_head: head.clone(),
@@ -226,6 +227,7 @@ impl Storage {
                 session.id,
                 false,
                 JournalBoundary {
+                    checked_frames: None,
                     expected: &operation.event,
                     protected_seq: self.protected_seq(session.id, operation)?,
                     protected_head: boundary.head.clone(),

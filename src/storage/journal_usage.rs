@@ -69,6 +69,7 @@ impl DiskUsage {
             "PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-1024;
              CREATE TEMP TABLE disk_usage_seen (sha TEXT PRIMARY KEY, size INTEGER NOT NULL) WITHOUT ROWID;",
         )?;
+        let mut referenced_assets_complete = true;
         {
             let mut sources = self.db.prepare("SELECT sha256, bytes FROM input_documents WHERE session_id=?1
                         UNION ALL SELECT sha256, bytes FROM session_asset_sources WHERE session_id=?1")?;
@@ -78,11 +79,11 @@ impl DiskUsage {
                           ON CONFLICT(sha) DO UPDATE SET size=MAX(size,excluded.size)",
             )?;
             while let Some(row) = rows.next()? {
-                ensure!(
-                    !stop(),
-                    "registered attachment count exceeded the storage observation time limit"
-                );
-                register.execute(params![row.get_ref(0)?, row.get_ref(1)?])?;
+                if stop() {
+                    referenced_assets_complete = false;
+                    break;
+                }
+                register.execute(params![row.get_ref(0)?.as_str()?, row.get::<_, u64>(1)?])?;
             }
         }
         let (attachment_count, attachment_bytes): (u64, u64) = self.db.query_row(
@@ -133,7 +134,7 @@ impl DiskUsage {
         let (mut line, mut digest) = (Vec::new(), Vec::new());
         let (mut scanned, mut count) = (0u64, 0u64);
         let mut chain = CHAIN_SEED.to_owned();
-        while count < self.committed.count && !stop() {
+        while referenced_assets_complete && count < self.committed.count && !stop() {
             line.clear();
             let n = (&mut reader)
                 .take((MAX_LINE_BYTES + 1) as u64)
@@ -155,7 +156,7 @@ impl DiskUsage {
             count += 1;
             scanned += n as u64;
         }
-        let complete = count == self.committed.count;
+        let complete = referenced_assets_complete && count == self.committed.count;
         if complete {
             ensure!(
                 scanned == self.journal_bytes && chain == self.committed.chain,
@@ -182,7 +183,7 @@ impl DiskUsage {
             "session_id":self.session, "journal_bytes":self.journal_bytes,
             "referenced_asset_bytes":attachment_bytes,"referenced_asset_count":attachment_count,
             "runtime_asset_bytes":runtime_bytes,"runtime_asset_count":runtime_count,
-            "runtime_assets_complete":complete,"scanned_journal_bytes":scanned,
+            "referenced_assets_complete":referenced_assets_complete, "runtime_assets_complete":complete,"scanned_journal_bytes":scanned,
             "estimated_bytes":self.journal_bytes+attachment_bytes+runtime_bytes
         }))
     }

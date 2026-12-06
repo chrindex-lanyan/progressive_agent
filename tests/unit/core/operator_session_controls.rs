@@ -148,6 +148,25 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
     store.consume_inputs(source, &[input.id], snapshot).unwrap();
     let document = &input.documents[0];
     let asset_reader = store.workspace_assets();
+    let mut counted = 0;
+    let partial = store
+        .prepare_disk_usage(source)
+        .unwrap()
+        .measure(|| {
+            counted += 1;
+            counted > 1
+        })
+        .unwrap();
+    assert_eq!(partial["referenced_assets_complete"], false);
+    assert_eq!(partial["referenced_asset_count"], 1);
+    assert_eq!(partial["runtime_assets_complete"], false);
+    assert_eq!(partial["runtime_asset_bytes"], 0);
+    assert_eq!(partial["scanned_journal_bytes"], 0);
+    assert_eq!(
+        partial["estimated_bytes"].as_u64().unwrap(),
+        partial["journal_bytes"].as_u64().unwrap()
+            + partial["referenced_asset_bytes"].as_u64().unwrap()
+    );
     let core = Core::new(store, 2);
     core.configure_runtime(
         Arc::new(ToolHost::new(dir.path(), Default::default()).unwrap()),
@@ -211,7 +230,7 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
         usage["result"],
         json!({"session_id":source, "journal_bytes":journal_bytes,
         "referenced_asset_count":3, "referenced_asset_bytes":asset_bytes,
-        "runtime_asset_bytes":original.bytes,"runtime_asset_count":1, "runtime_assets_complete":true,
+        "runtime_asset_bytes":original.bytes,"runtime_asset_count":1, "referenced_assets_complete":true, "runtime_assets_complete":true,
         "scanned_journal_bytes":journal_bytes,"estimated_bytes":journal_bytes + asset_bytes + original.bytes})
     );
     let create = json!({"source_session_id":source,"consumer_session_id":consumer,"document_id":document.document_id});

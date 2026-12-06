@@ -178,6 +178,127 @@ fn v2_plan() -> Plan {
 }
 
 #[test]
+fn effective_recent_keep_is_bounded_by_configuration_and_budget() {
+    let mut messages = vec![json!({"role": "system", "content": "system"})];
+    for index in 0..10 {
+        messages.push(json!({"role": "user", "content": format!("message-{index}")}));
+    }
+    // A tiny configured window is already the hard floor.
+    assert_eq!(effective_keep_recent_messages(&messages, 2, 1_000_000), 2);
+    // A generous budget keeps at most the configured window, never more.
+    assert_eq!(effective_keep_recent_messages(&messages, 8, 1_000_000), 8);
+    // No usable budget falls back to the configured value.
+    assert_eq!(effective_keep_recent_messages(&messages, 8, 0), 8);
+
+    let mut large = vec![json!({"role": "system", "content": "system"})];
+    for index in 0..6 {
+        large.push(json!({
+            "role": "user",
+            "content": format!("large-{index}-{}", "x".repeat(10_000)),
+        }));
+    }
+    // Each tail message exceeds 16% of this budget, but two stay protected.
+    let effective = effective_keep_recent_messages(&large, 64, 10_000);
+    assert_eq!(effective, 2);
+    assert!(effective <= 64);
+}
+
+#[test]
+fn effective_keep_protects_the_recent_tool_pair_and_l1_never_edits_it() {
+    let old_call = Uuid::new_v4();
+    let recent_call = Uuid::new_v4();
+    let content = big_content();
+    let messages = vec![
+        json!({"role": "system", "content": "system"}),
+        json!({"role": "user", "content": "old request"}),
+        assistant_call("call-old", "file.read"),
+        tool_message("call-old", &content),
+        json!({"role": "user", "content": "tail one"}),
+        assistant_call("call-recent", "file.read"),
+        tool_message("call-recent", &content),
+        json!({"role": "user", "content": "tail two"}),
+    ];
+    let sources = vec![
+        source("user.message", 1, None),
+        source("model.response", 2, None),
+        source(
+            "tool.result",
+            3,
+            Some(facts(old_call, "call-old", "completed", "read")),
+        ),
+        source("user.message", 4, None),
+        source("model.response", 5, None),
+        source(
+            "tool.result",
+            6,
+            Some(facts(recent_call, "call-recent", "completed", "read")),
+        ),
+        source("user.message", 7, None),
+    ];
+    let effective = effective_keep_recent_messages(&messages, 8, 6);
+    assert_eq!(effective, 2);
+    let mut limits = limits();
+    limits.keep_recent_messages = effective;
+    let draft = plan_l1(&messages, &sources, &limits, &BTreeSet::new(), &contract())
+        .unwrap()
+        .expect("the old tool result remains eligible");
+    assert_eq!(draft.transforms.len(), 1);
+    assert_eq!(draft.transforms[0].target_event_id, sources[2].event_id);
+    assert!(draft.skipped.iter().any(|skip| {
+        skip.target_event_id == sources[5].event_id && skip.reason == SKIP_RECENT_WINDOW
+    }));
+
+    let ids: Vec<Uuid> = sources.iter().map(|source| source.event_id).collect();
+    let mut applied = messages.clone();
+    draft.apply(&mut applied, &ids).unwrap();
+    assert_ne!(applied[3], messages[3], "the old result is compacted");
+    assert_eq!(
+        applied[5..],
+        messages[5..],
+        "the recent tool pair and tail stay byte-identical"
+    );
+}
+
+#[test]
+fn legacy_l1_plan_still_decodes_and_replays() {
+    let view = selectable_view(&big_content());
+    let draft = plan_l1(
+        &view.messages,
+        &view.sources,
+        &limits(),
+        &BTreeSet::new(),
+        &contract(),
+    )
+    .unwrap()
+    .expect("one transform");
+    let plan = draft
+        .clone()
+        .into_plan(&contract(), meta(50_000, 20_000))
+        .unwrap();
+    assert!(plan.l2.is_none(), "L1-only plans carry no L2 keep fields");
+    let decoded = decode_plan(&encode_plan(&plan).unwrap()).unwrap();
+    assert_eq!(decoded, plan);
+
+    let ids: Vec<Uuid> = view.sources.iter().map(|source| source.event_id).collect();
+    let mut applied = view.messages.clone();
+    apply_transforms(&mut applied, &ids, &decoded.l1.transforms, |reference| {
+        draft
+            .replacements
+            .iter()
+            .find(|replacement| {
+                digest(&replacement.content) == reference.sha256
+                    && replacement.content.len() as u64 == reference.bytes
+            })
+            .map(|replacement| replacement.content.clone())
+            .ok_or(PlanError::AssetMismatch)
+    })
+    .unwrap();
+    assert_ne!(applied[3], view.messages[3]);
+    assert_eq!(applied[2], view.messages[2]);
+    assert_eq!(applied[4], view.messages[4]);
+}
+
+#[test]
 fn plan_l1_selects_only_unprotected_tool_results() {
     let view = selectable_view(&big_content());
     let draft = plan_l1(

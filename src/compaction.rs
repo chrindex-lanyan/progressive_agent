@@ -239,6 +239,42 @@ impl L1Limits {
     }
 }
 
+const RECENT_INPUT_BUDGET_PERCENT: usize = 16;
+const MIN_RECENT_KEEP: usize = 2;
+
+/// Derives the effective recent-window size from the configured upper bound
+/// and the current input budget. `messages` is the full main view whose first
+/// element is the system message; history messages are counted from the tail
+/// by their serialized byte size. The existing hard-gate convention treats one
+/// byte as one token, so 16% of the token budget is an approximate byte
+/// budget. The result never exceeds `configured` and never falls below two
+/// messages. A zero budget (no usable window) falls back to `configured`.
+pub(crate) fn effective_keep_recent_messages(
+    messages: &[Value],
+    configured: usize,
+    effective_input_budget: usize,
+) -> usize {
+    if effective_input_budget == 0 || configured <= MIN_RECENT_KEEP {
+        return configured;
+    }
+    let budget_bytes = effective_input_budget.saturating_mul(RECENT_INPUT_BUDGET_PERCENT) / 100;
+    let mut keep = 0usize;
+    let mut bytes = 0usize;
+    for message in messages.iter().skip(1).rev() {
+        if keep >= configured {
+            break;
+        }
+        let message_bytes = serde_json::to_vec(message).map_or(usize::MAX, |encoded| encoded.len());
+        let next = bytes.saturating_add(message_bytes);
+        if keep >= MIN_RECENT_KEEP && next > budget_bytes {
+            break;
+        }
+        bytes = next;
+        keep += 1;
+    }
+    keep.max(MIN_RECENT_KEEP).min(configured)
+}
+
 /// One history message paired with the facts the protected set needs. The
 /// message itself lives in the main view; this is metadata only.
 #[derive(Clone)]

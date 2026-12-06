@@ -152,6 +152,8 @@ struct L1Parts {
     transforms: Vec<crate::compaction::PlanTransform>,
     skipped: Vec<crate::compaction::PlanSkipped>,
     replacements: Vec<(Uuid, Vec<u8>)>,
+    /// Effective recent-window size shared by L1's protected set and L2.
+    keep_recent_messages: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1063,12 +1065,28 @@ impl RuntimeService {
             }
             return Ok(None);
         }
+        // The configured value is an upper bound, not a promise to keep that
+        // many messages. Freeze one effective window at this planning boundary
+        // and feed the same number to L1 and L2.
+        let keep_recent_messages = crate::compaction::effective_keep_recent_messages(
+            &view,
+            settings.l1_keep_recent_messages,
+            step.settings
+                .effective_input_budget(step.model.capabilities.context_window),
+        );
         if (raw_fits && manual) || !settings.l1_enabled {
             // Manual compaction with a fitting raw request (or L1 disabled)
             // skips L1 and asks L2 to summarize the oldest legal prefix. If L2
             // cannot be produced, the untouched raw request is the fallback.
             let (sources, _) = self
-                .l1_plan(session, &ids, &history, &view, settings)
+                .l1_plan(
+                    session,
+                    &ids,
+                    &history,
+                    &view,
+                    settings,
+                    keep_recent_messages,
+                )
                 .await?;
             let l1 = L1Parts {
                 applied: 0,
@@ -1077,6 +1095,7 @@ impl RuntimeService {
                 transforms: Vec::new(),
                 skipped: Vec::new(),
                 replacements: Vec::new(),
+                keep_recent_messages,
             };
             return self
                 .prepare_l2(
@@ -1086,7 +1105,14 @@ impl RuntimeService {
                 .await;
         }
         let (sources, draft) = self
-            .l1_plan(session, &ids, &history, &view, settings)
+            .l1_plan(
+                session,
+                &ids,
+                &history,
+                &view,
+                settings,
+                keep_recent_messages,
+            )
             .await?;
         let l1 = L1Parts {
             applied: draft
@@ -1114,6 +1140,7 @@ impl RuntimeService {
                         .collect()
                 })
                 .unwrap_or_default(),
+            keep_recent_messages,
         };
         let mut transformed = view;
         if let Some(draft) = &draft
@@ -1385,6 +1412,7 @@ impl RuntimeService {
         history: &[JournalEvent],
         sources: &[crate::compaction::MessageSource],
         view: &[Value],
+        keep_recent_messages: usize,
         skipped: &[crate::compaction::PlanSkipped],
         auxiliary: &[Value],
         initial: &L2Input,
@@ -1447,7 +1475,7 @@ impl RuntimeService {
             let Some((mut coverage, new_ends)) = compaction::plan_l2_coverage_after(
                 view,
                 sources,
-                step.settings.compaction.l1_keep_recent_messages,
+                keep_recent_messages,
                 skipped,
                 max_input,
                 prior,
@@ -1527,8 +1555,7 @@ impl RuntimeService {
         manual: bool,
         fallback_raw: bool,
     ) -> Result<Option<PendingCompaction>, RpcError> {
-        let settings = &step.settings.compaction;
-        let keep = settings.l1_keep_recent_messages;
+        let keep = l1.keep_recent_messages;
         let base_detail = json!({
             "before_body_bytes": before_body_bytes as u64,
             "before_estimate_tokens": before_estimate as u64,
@@ -1626,6 +1653,7 @@ impl RuntimeService {
                 &history,
                 sources,
                 &l1_view,
+                l1.keep_recent_messages,
                 &l1.skipped,
                 auxiliary,
                 &initial,
@@ -2044,6 +2072,7 @@ impl RuntimeService {
         history: &[JournalEvent],
         view: &[Value],
         settings: &crate::compaction::CompactionSettings,
+        keep_recent_messages: usize,
     ) -> Result<
         (
             Vec<crate::compaction::MessageSource>,
@@ -2115,9 +2144,10 @@ impl RuntimeService {
             }
         }
         let contract = crate::compaction::chat_completions_v1();
-        let draft =
-            crate::compaction::plan_l1(view, &sources, &settings.l1_limits(), &verified, &contract)
-                .unwrap_or_default();
+        let mut limits = settings.l1_limits();
+        limits.keep_recent_messages = keep_recent_messages;
+        let draft = crate::compaction::plan_l1(view, &sources, &limits, &verified, &contract)
+            .unwrap_or_default();
         Ok((sources, draft))
     }
 

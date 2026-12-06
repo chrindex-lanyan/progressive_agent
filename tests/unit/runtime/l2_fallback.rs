@@ -301,6 +301,52 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
     check_frozen_export(&f);
 }
 
+#[tokio::test]
+async fn l2_plan_uses_the_same_adaptive_recent_keep_as_l1() {
+    let f = summary_window_fixture(vec![
+        l2_reply("shortened adaptive prefix"),
+        text("main after adaptive summary"),
+    ])
+    .await;
+    // The configured window is 3, but the tail already exceeds 16% of the
+    // 256K input budget, so the floor of two is the effective value.
+    for content in [
+        "a".repeat(40_000),
+        "b".repeat(35_000),
+        "\"".repeat(QUOTES),
+        "p".repeat(50_000),
+        "protected two".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    assert_eq!(
+        f.runtime.live_settings().compaction.l1_keep_recent_messages,
+        3
+    );
+    context_turn(&f, "summarize with adaptive keep", true).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    let history = events(&f).await;
+    let summary = context_events(&history, "context.summary")
+        .next()
+        .expect("the bounded summary must fit");
+    assert_eq!(summary.payload["covered_count"], 2);
+    let main = context_events(&history, "request.snapshot")
+        .find(|event| {
+            event.payload["purpose"] == "main"
+                && event.payload.get("context_plan_summary").is_some()
+        })
+        .expect("the main snapshot freezes a plan");
+    let plan = &main.payload["context_plan_summary"];
+    assert_eq!(plan["l2"]["keep_recent_messages"], 2);
+    assert_eq!(plan["l2"]["l1_keep_recent_messages"], 2);
+    check_frozen_export(&f);
+}
+
 const DECLARED_WINDOW: u32 = 1_000_000;
 const NEAR_TAIL: usize = 870_000;
 

@@ -80,13 +80,7 @@ async fn sqlite_upgrade_defaults_pre_permission_sessions_without_rewriting_histo
     let data = temp.path().join("data");
     let workspace = temp.path().join("workspace");
     let db = rusqlite::Connection::open(data.join("storage.sqlite3")).unwrap();
-    db.execute_batch(
-        "ALTER TABLE session_metadata DROP COLUMN permission_mode;
-         DROP TABLE IF EXISTS team_task_claims;
-         DROP INDEX IF EXISTS team_task_claims_team;
-         PRAGMA user_version=32;",
-    )
-    .unwrap();
+    crate::storage::legacy_schema::demote_schema_to(&db, 32, "PRAGMA user_version=32;").unwrap();
     drop(db);
     let storage = Storage::open(&data, &workspace).unwrap();
     let metadata = storage.session_metadata(session).unwrap();

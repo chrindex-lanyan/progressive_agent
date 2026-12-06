@@ -1967,7 +1967,7 @@ fn quarantine_tail(path: &Path, offset: u64, bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 #[path = "../tests/support/legacy_schema.rs"]
-mod legacy_schema;
+pub(crate) mod legacy_schema;
 
 #[cfg(test)]
 #[path = "../tests/unit/storage/tests.rs"]

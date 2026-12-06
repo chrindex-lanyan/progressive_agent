@@ -661,7 +661,8 @@ def check_session_disk_usage(ui, state_dir, wid, sid, asset_bytes, control):
     usage = response.get('result', {})
     journal_bytes = (state_dir / 'workers' / wid / 'sessions' / sid / 'events.jsonl').stat().st_size
     expected = {'session_id': sid, 'journal_bytes': journal_bytes, 'referenced_asset_bytes': asset_bytes,
-                'referenced_asset_count': int(bool(asset_bytes)), 'runtime_assets_complete': True}
+                'referenced_asset_count': int(bool(asset_bytes)), 'referenced_assets_complete': True,
+                'runtime_assets_complete': True}
     base.require(response['params']['session_id'] == sid and all(usage.get(k) == v for k, v in expected.items()),
                  f'storage estimate must match the selected journal and original file: {usage} vs {expected}')
     base.require(usage['runtime_asset_count'] > 0 and usage['runtime_asset_bytes'] > 0,

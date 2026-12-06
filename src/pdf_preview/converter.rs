@@ -672,14 +672,19 @@ mod linux {
         }
         check_start(&cancel, deadline)?;
         // Keep distro-relative links under /usr; unpacked bundles get their own bind mount.
-        let mount = if bundle == Path::new(SYSTEM_OFFICE) {
-            "--symlink"
+        let mut command = Command::new(BWRAP);
+        command.args(SANDBOX_ARGS);
+        if bundle == Path::new(SYSTEM_OFFICE) {
+            command.args([
+                "--ro-bind-try",
+                "/etc/libreoffice",
+                "/etc/libreoffice",
+                "--symlink",
+            ]);
         } else {
-            "--ro-bind"
-        };
-        let mut child = Command::new(BWRAP)
-            .args(SANDBOX_ARGS)
-            .arg(mount)
+            command.arg("--ro-bind");
+        }
+        let mut child = command
             .arg(bundle)
             .args(WORK_ARGS)
             .arg(WORKER)

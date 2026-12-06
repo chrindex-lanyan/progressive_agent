@@ -5585,14 +5585,13 @@ mod document_upload_rpc_tests {
     use base64::Engine as _;
 
     #[tokio::test]
-    #[ignore = "requires PA_DOCUMENT_TEST_PYTHON and PA_DOCUMENT_TEST_FIXTURES"]
     async fn document_upload_real_finish_only_stages_and_queue_survives_core_restart() {
-        let python = std::env::var_os("PA_DOCUMENT_TEST_PYTHON").expect("document test Python");
-        let fixtures = std::path::PathBuf::from(
-            std::env::var_os("PA_DOCUMENT_TEST_FIXTURES").expect("document fixtures"),
-        );
-        let bytes = std::fs::read(fixtures.join("sample.pdf")).unwrap();
-        let sha = crate::compaction::digest(&bytes);
+        let bytes: &[u8] = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] >>\nendobj\n\
+            xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n\
+            trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n184\n%%EOF\n";
+        let sha = crate::compaction::digest(bytes);
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");
         let workspace = root.path().join("workspace");
@@ -5605,7 +5604,7 @@ mod document_upload_rpc_tests {
             .set_control(session.id, crate::journal::ControlFlag::UserStopped, true)
             .unwrap();
         let settings = ToolSettings {
-            document_python: Some(python.into()),
+            document_python: Some(root.path().join("missing-document-python")),
             ..Default::default()
         };
         let tools = Arc::new(ToolHost::new(&workspace, settings).unwrap());

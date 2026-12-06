@@ -252,6 +252,8 @@ mod journal;
 pub(crate) use journal::RecoveryVersion;
 pub(crate) type StateHistory = (Vec<JournalEvent>, Vec<JournalEvent>);
 mod kb;
+#[cfg(target_os = "linux")]
+mod kb_host;
 mod lifecycle;
 mod workspaces;
 pub(crate) use workspaces::WorkspaceActionArgs;

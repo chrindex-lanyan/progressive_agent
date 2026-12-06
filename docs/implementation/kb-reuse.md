@@ -112,6 +112,8 @@ Storage 以规范化绝对路径查找持久化的 UUID 选择；选择为归档
 
 工作台将全局资料保存在注册表目录的 `global-kb/storage.sqlite3`。已选工作区继续用原 `kb.*` 方法并显式提交 `scope:"global"`；当前工作区的 `scope:"workspace"` 数据仍在原库。没有打开工作区时，已认证的工作台客户端用 `workbench.grant.grant` 显式授予 `{"target":"global","scopes":["read","write"]}` 中所需权限，然后调用 `workbench.kb.category.list`、`workbench.kb.item.get` 或其他宿主内容方法。无工作区方法也要求 `scope:"global"`。宿主 Grant、各工作区的客户端 Grant 和模型会话来源授权分别按原身份核验。关闭连接或重启后需要重新授权。
 
+工作区发起的合并从当前工作区读取来源，将新任务、经确认的目标及其收据写入宿主库。模型整理的请求正文、响应文件及预算归属原会话，候选与任务记录由宿主持久化，发布仍需用户确认。旧版工作区保存的合并任务可由原工作区的 `kb.merge.list` 和 `kb.merge.get` 读取；`legacy_target_read_only:true` 表示该计划针对旧全局库。要向当前共享库发布，应重新预览、保存和确认计划。
+
 升级前，旧工作区的 global 数据分别保存在各自的 `storage.sqlite3`。要核对它们，先用本页的 `offline_backup.py backup` 分别备份已停机的各旧数据目录，以及新版工作台初始化过的专用 `global-kb` 目录。使用 `verify` 检查备份。以下命令从仓库根目录执行，所有路径代表操作者的备份副本。
 
 ```sh

@@ -62,6 +62,19 @@ impl RuntimeService {
             })
     }
 
+    async fn organization_receipt<T: Send + 'static>(
+        &self,
+        write: impl FnOnce(&mut Storage) -> Result<T, RpcError> + Send + 'static,
+    ) -> Result<T, RpcError> {
+        let kb = self
+            .kb
+            .get()
+            .cloned()
+            .ok_or_else(|| problem("knowledge base is unavailable"))?;
+        self.db(move |local| kb.with_merge_storage(local, write))
+            .await
+    }
+
     pub(crate) async fn kb_organization_rpc(
         self: &Arc<Self>,
         method: &str,
@@ -89,7 +102,9 @@ impl RuntimeService {
                 })
                 .collect();
             return tokio::task::spawn_blocking(move || {
-                kb.organization_list(&subject, &args, generation, &running)
+                kb.with_merge_service(|view| {
+                    view.organization_list(&subject, &args, generation, &running)
+                })
             })
             .await
             .map_err(|_| problem("organization listing failed"))?;
@@ -150,7 +165,9 @@ impl RuntimeService {
                 let kb = kb.clone();
                 let subject = subject.clone();
                 tokio::task::spawn_blocking(move || {
-                    kb.organization_prepare(&subject, args, generation)
+                    kb.with_merge_service(|view| {
+                        view.organization_prepare(&subject, args, generation)
+                    })
                 })
                 .await
                 .map_err(|_| problem("organization preparation failed"))??
@@ -165,12 +182,14 @@ impl RuntimeService {
                 {
                     let reference = prepared.record.args.reference();
                     let mark = reference.clone();
-                    self.db(move |s| {
+                    self.organization_receipt(move |s| {
                         s.kb_organization_failure(&mark, generation, "kb_organization_interrupted")
                     })
                     .await?;
                     return tokio::task::spawn_blocking(move || {
-                        kb.organization_get(&subject, &reference, generation)
+                        kb.with_merge_service(|view| {
+                            view.organization_get(&subject, &reference, generation)
+                        })
                     })
                     .await
                     .map_err(|_| problem("organization lookup failed"))?;
@@ -197,7 +216,9 @@ impl RuntimeService {
                     let mark = reference.clone();
                     let saved = code.clone();
                     let _ = runtime
-                        .db(move |s| s.kb_organization_failure(&mark, generation, &saved))
+                        .organization_receipt(move |s| {
+                            s.kb_organization_failure(&mark, generation, &saved)
+                        })
                         .await;
                     let _=runtime.append(session,"audit.note",json!({"action":"kb.organization.failed","operation_id":reference.operation_id,"code":code})).await;
                 }
@@ -216,7 +237,9 @@ impl RuntimeService {
                     .get(&reference.operation_id)
                     .is_some_and(|work| work.source_workspace_id == reference.source_workspace_id);
                 tokio::task::spawn_blocking(move || {
-                    kb.organization_status(&subject, &reference, generation, running)
+                    kb.with_merge_service(|view| {
+                        view.organization_status(&subject, &reference, generation, running)
+                    })
                 })
                 .await
                 .map_err(|_| problem("organization lookup failed"))?
@@ -224,7 +247,9 @@ impl RuntimeService {
             "kb.merge.candidate.organize.cancel" => {
                 let operation = reference.operation_id;
                 let value = tokio::task::spawn_blocking(move || {
-                    kb.organization_cancel(&subject, &reference, generation)
+                    kb.with_merge_service(|view| {
+                        view.organization_cancel(&subject, &reference, generation)
+                    })
                 })
                 .await
                 .map_err(|_| problem("organization cancellation failed"))??;
@@ -285,7 +310,7 @@ impl RuntimeService {
             "input_digest":record.input_digest,"request_asset":request_asset,"provider_config":model.config,"tools":false,"automatic_retry":false})).await?;
         let mark = reference.clone();
         let saved = request_asset.clone();
-        self.db(move |s| s.kb_organization_request(&mark, generation, saved))
+        self.organization_receipt(move |s| s.kb_organization_request(&mark, generation, saved))
             .await?;
         self.admit_budget(
             session,
@@ -363,7 +388,7 @@ impl RuntimeService {
             "response_asset":response_asset,"usage":completion.usage,"finish_reason":completion.finish_reason})).await?;
         let mark = reference.clone();
         let saved = response_asset.clone();
-        self.db(move |s| s.kb_organization_response(&mark, generation, saved))
+        self.organization_receipt(move |s| s.kb_organization_response(&mark, generation, saved))
             .await?;
         if cancel.is_cancelled() || !self.organization_allowed(session) {
             return Err(stopped());
@@ -396,19 +421,21 @@ impl RuntimeService {
         let operation = args.operation_id;
         let runtime = self.clone();
         let saved = tokio::task::spawn_blocking(move || {
-            kb.organization_finish(
-                &subject,
-                &reference,
-                generation,
-                edits,
-                response_asset,
-                || {
-                    if cancel.is_cancelled() || !runtime.organization_allowed(session) {
-                        return Err(stopped());
-                    }
-                    Ok(())
-                },
-            )
+            kb.with_merge_service(|view| {
+                view.organization_finish(
+                    &subject,
+                    &reference,
+                    generation,
+                    edits,
+                    response_asset,
+                    || {
+                        if cancel.is_cancelled() || !runtime.organization_allowed(session) {
+                            return Err(stopped());
+                        }
+                        Ok(())
+                    },
+                )
+            })
         })
         .await
         .map_err(|_| problem("organization candidate save failed"))??;

@@ -828,6 +828,45 @@ async fn host_kb_shares_content_and_keeps_client_grants_separate() {
             json!([])
         );
     }
+    let category = cli
+        .success(
+            Some(&a),
+            "kb.category.create",
+            json!({"scope":"workspace","name":"Only in A"}),
+        )
+        .await["category"]["id"]
+        .clone();
+    let original = cli.success(Some(&a), "kb.item.create", json!({"scope":"workspace","category_id":category,
+        "title":"Publish this item","body":"Explicitly shared","process":"p","structure":"s","relation_summary":"r","status":"active"})).await;
+    let preview = cli
+        .success(
+            Some(&a),
+            "kb.merge.preview",
+            json!({"source_scope":"workspace"}),
+        )
+        .await;
+    assert_eq!(preview["counts"]["items"], 1);
+    let plan = cli.success(Some(&a), "kb.merge.plan", json!({"source_scope":"workspace","target_scope":"global","expected_source_digest":preview["source_digest"]})).await;
+    let apply =
+        json!({"job_id":plan["job"]["id"],"plan_digest":plan["job"]["plan_digest"],"confirm":true});
+    let result = cli.success(Some(&a), "kb.merge.apply", apply.clone()).await;
+    assert_eq!(result["job"]["status"], "completed");
+    assert_eq!(
+        cli.success(Some(&a), "kb.merge.apply", apply).await["job"]["counts"]["applied"],
+        1
+    );
+    let records = cli.success(Some(&b), "kb.item.list", scope.clone()).await;
+    assert_eq!(records["items"][0]["title"], "Publish this item");
+    assert_ne!(records["items"][0]["id"], original["item"]["id"]);
+    assert_eq!(
+        cli.success(None, "workbench.kb.item.list", scope.clone())
+            .await,
+        records
+    );
+    let expected = cli
+        .success(None, "workbench.kb.category.list", scope.clone())
+        .await["categories"]
+        .clone();
     let mut other = Client::connect(&service).await;
     assert_eq!(
         other

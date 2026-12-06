@@ -2440,6 +2440,8 @@ pub struct KbService {
     protected_roots: Vec<PathBuf>,
     grants: Arc<KbGrants>,
     host_global: Option<Box<KbService>>,
+    #[cfg(target_os = "linux")]
+    mixed: OnceLock<Box<KbService>>,
     exports: OnceLock<Arc<ExportService>>,
 }
 
@@ -2499,6 +2501,8 @@ impl KbService {
             protected_roots: canonical_protected_roots,
             grants: Arc::default(),
             host_global: None,
+            #[cfg(target_os = "linux")]
+            mixed: OnceLock::new(),
             exports: OnceLock::new(),
         };
         if let Some(host) = host_store {
@@ -2517,6 +2521,8 @@ impl KbService {
             protected_roots: self.protected_roots.clone(),
             grants,
             host_global: None,
+            #[cfg(target_os = "linux")]
+            mixed: OnceLock::new(),
             exports: OnceLock::new(),
         }
     }
@@ -2524,6 +2530,49 @@ impl KbService {
     #[cfg(target_os = "linux")]
     pub(crate) fn host_client(&self) -> Self {
         self.context(self.storage.clone(), Arc::default())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn merge_context<T>(
+        &self,
+        local: &Storage,
+        host: &KbService,
+        action: impl FnOnce(&KbService) -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        // All callers hold this worker's workspace storage mutex, including while
+        // opening the first view and while a reviewed plan is being applied.
+        if self.mixed.get().is_none() {
+            let view = host.store()?.merge_workspace_view(local).map_err(|error| {
+                log::error!("cannot bind workbench KB merge source: {error}");
+                internal()
+            })?;
+            let service = self.context(Arc::new(Mutex::new(view)), self.grants.clone());
+            self.mixed.set(Box::new(service)).map_err(|_| internal())?;
+        }
+        action(self.mixed.get().ok_or_else(internal)?)
+    }
+
+    pub(crate) fn with_merge_service<T>(
+        &self,
+        action: impl FnOnce(&KbService) -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        #[cfg(target_os = "linux")]
+        if let Some(host) = &self.host_global {
+            return self.merge_context(&*self.store()?, host, action);
+        }
+        action(self)
+    }
+
+    pub(crate) fn with_merge_storage<T>(
+        &self,
+        local: &mut Storage,
+        action: impl FnOnce(&mut Storage) -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        #[cfg(target_os = "linux")]
+        if let Some(host) = &self.host_global {
+            return self.merge_context(local, host, |view| action(&mut *view.store()?));
+        }
+        action(local)
     }
 
     fn with_global_store<T>(
@@ -2936,13 +2985,70 @@ impl KbService {
         )
     }
 
+    fn handle_shared_merge(
+        &self,
+        method: &str,
+        params: Value,
+        subject: &str,
+    ) -> Result<Value, RpcError> {
+        if !matches!(method, "kb.merge.get" | "kb.merge.list") {
+            return self.with_merge_service(|view| view.handle_contents(method, params, subject));
+        }
+        let current =
+            self.with_merge_service(|view| view.handle_contents(method, params.clone(), subject));
+        if method == "kb.merge.get" {
+            if current
+                .as_ref()
+                .err()
+                .and_then(|error| error.data.as_ref())
+                .and_then(|data| data["code"].as_str())
+                != Some("kb_merge_not_found")
+            {
+                return current;
+            }
+            let mut old = self.handle_contents(method, params, subject)?;
+            old["job"]["legacy_target_read_only"] = json!(true);
+            return Ok(old);
+        }
+        let mut current = current?;
+        let mut old = self.handle_contents(method, params, subject)?;
+        let archived = old["jobs"].as_array_mut().ok_or_else(internal)?;
+        if !archived.is_empty() {
+            let jobs = current["jobs"].as_array_mut().ok_or_else(internal)?;
+            for mut job in archived.drain(..) {
+                job["legacy_target_read_only"] = json!(true);
+                jobs.push(job);
+            }
+            jobs.sort_by(|a, b| {
+                b["created_at"]
+                    .as_str()
+                    .cmp(&a["created_at"].as_str())
+                    .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+            });
+            current["total"] = json!(jobs.len());
+        }
+        Ok(current)
+    }
+
     pub fn handle(&self, method: &str, params: Value, subject: &str) -> Result<Value, RpcError> {
+        if self.host_global.is_some() && method.starts_with("kb.merge.") {
+            return self.handle_shared_merge(method, params, subject);
+        }
         if let Some(host) = &self.host_global
             && params.get("scope").and_then(Value::as_str) == Some("global")
             && method.starts_with("kb.")
         {
             return host.handle(method, params, subject);
         }
+        self.handle_contents(method, params, subject)
+    }
+
+    fn handle_contents(
+        &self,
+        method: &str,
+        params: Value,
+        subject: &str,
+    ) -> Result<Value, RpcError> {
         match method {
             "kb.scope.archive" => self.scope_archive("kb.scope.archive", params, subject, true),
             "kb.scope.restore" => self.scope_archive("kb.scope.restore", params, subject, false),

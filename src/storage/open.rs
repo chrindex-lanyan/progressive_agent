@@ -1391,14 +1391,21 @@ impl Storage {
         let db_path = checked_db_path(data_dir)?;
         let db = Connection::open_with_flags(
             db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI,
         )?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         db.pragma_update(None, "synchronous", "FULL")?;
-        let id = db.query_row("SELECT id FROM workspaces LIMIT 1", [], |row| {
-            uuid_column(row, 0)
-        })?;
+        let registry = data_dir
+            .parent()
+            .context("missing workbench registry directory")?;
+        let id = db.query_row(
+            "SELECT id FROM workspaces WHERE canonical_path=?1",
+            [registry.as_os_str().as_encoded_bytes()],
+            |row| uuid_column(row, 0),
+        )?;
         Ok(Self::from_open_connection(
             db,
             InstanceLock(lock),

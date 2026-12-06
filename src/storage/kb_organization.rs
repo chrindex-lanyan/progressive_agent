@@ -51,7 +51,7 @@ fn load(conn: &Connection, scope: Uuid, operation: Uuid) -> KbResult<Organizatio
 fn save(tx: &Transaction<'_>, record: &OrganizationRecord) -> KbResult<()> {
     let count = tx
         .execute(
-            "UPDATE kb_ops SET result_json=?3 WHERE operation_id=?1 AND scope_id=?2 AND kind=?4",
+            "UPDATE main.kb_ops SET result_json=?3 WHERE operation_id=?1 AND scope_id=?2 AND kind=?4",
             params![
                 record.args.operation_id.to_string(),
                 record.source_scope_id.to_string(),

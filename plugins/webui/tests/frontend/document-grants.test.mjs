@@ -27,6 +27,8 @@ function fixture(session,handler,{shown=[],page=false}={}){
   const render=()=>manager.render(doc,host,transcript);
   const manager=createSessionDocuments(state,{rpc:{async call(method,params){
     calls.push({method,params});return handler(method,params);
+  },async host(method,params){
+    calls.push({method,params});return handler(method,params);
   }},documentNodes:()=>[doc.createElement('article')],onChange:render,urlApi:{
     createObjectURL(blob){urls.push(blob);return `blob:${urls.length}`;},revokeObjectURL(url){released.push(url);},
   }});
@@ -170,4 +172,48 @@ test('explicitly grant one tool product to the recipient main model from the sou
   assert.equal(f.calls.length,1);
   await f.click('允许接收会话的主模型读取此项');
   assert.match(f.host.textContent,/已允许接收会话的主模型读取此项/);
+});
+
+test('cross-workspace model text is a single confirmed grant with source identity and no download',async()=>{
+  const workspace=id(30),recipient=id(31),asset={source:{kind:'tool_artifact',source_id:INPUT,ordinal:0},
+    reference,media_type:'text/plain; charset=utf-8'};
+  let issued=null;
+  const f=fixture(SOURCE,(method,params)=>{
+    if(method==='session.asset_grant.sources')return {items:[asset],next_cursor:null};
+    if(method==='workbench.asset_grant.model_create'){
+      assert.deepEqual(params,{source_workspace_id:workspace,source_session_id:SOURCE,consumer_workspace_id:recipient,
+        consumer_session_id:CONSUMER,source:asset.source,expected_sha256:reference.sha256,confirmed:true,operation_id:params.operation_id});
+      assert.match(params.operation_id,/^[a-f0-9-]{36}$/);
+      issued={...asset,grant_id:params.operation_id,source_workspace_id:workspace,consumer_workspace_id:recipient,
+        source_session_id:SOURCE,consumer_session_id:CONSUMER,lifetime:'model_read_once',created_at:grant.created_at};
+      return {grant:issued};
+    }
+    if(method==='workbench.asset_grant.list'){
+      assert.deepEqual(params,{workspace_id:recipient,session_id:CONSUMER,with_download_status:true,include_model:true});
+      return {grants:[issued]};
+    }
+    if(method==='workbench.asset_grant.revoke'){
+      assert.deepEqual(params,{workspace_id:recipient,session_id:CONSUMER,grant_id:issued.grant_id});
+      return {revoked:true};
+    }
+    return {grants:[]};
+  });
+  f.state.workbench=true;f.state.capabilities.add('session.asset_grant');
+  f.state.hostCapabilities.add('workbench.asset_grant');f.render();
+  await f.click('会话文档');await f.click('查看可共享原图和工具成果');
+  assert.equal(f.button('选择跨工作区授权用途'),undefined);
+  f.state.hostCapabilities.add('workbench.asset_grant.model_text');f.render();await f.click('选择跨工作区授权用途');
+  for(const [name,value] of [['接收工作区 UUID',recipient],['接收会话 UUID',CONSUMER]]){
+    const input=descendants(f.host).find(node=>node.getAttribute('aria-label')===name);
+    input.value=value;input.oninput();
+  }
+  assert.equal(issued,null);
+  await f.click('允许另一工作区主模型读取此文本一次');
+  assert.ok(issued);
+  f.state.workspaceId=recipient;selectSession(f.state,{id:CONSUMER});f.state.data={metadata:{lifecycle:'active'}};
+  f.state.hostCapabilities.add('workbench.asset_grant.download_status');f.render();await f.click('会话文档');await f.click('查看共享授权');
+  assert.match(f.host.textContent,/主模型单次文本读取/);
+  assert.ok(f.host.textContent.includes(INPUT)&&f.host.textContent.includes(workspace));
+  assert.equal(f.button('准备下载'),undefined);
+  await f.click('撤销授权');assert.equal(f.button('撤销授权'),undefined);
 });

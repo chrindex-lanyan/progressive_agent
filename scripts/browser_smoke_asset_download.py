@@ -81,9 +81,11 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
     # getRandomValues remains available in browsers that omit randomUUID.
     ui.js("const page=window.wrappedJSObject||window; Object.defineProperty(page.crypto,'randomUUID',{configurable:true,value:undefined});")
     ui.check('source sees both download scopes',"document.querySelector('#session-documents').textContent.includes('跨工作区下载限本次登录领取一次')")
+    model_text_enabled='workbench.asset_grant.model_text' in api.rpc('workbench.info',{})['capabilities']
     for row in rows:
         sid=row['source'].get('source_id') or row['source']['document_id']
-        action('授予另一工作区单次下载',sid)
+        text_original=row['source']['kind']=='tool_artifact' and row['media_type']=='text/plain; charset=utf-8'
+        action('选择跨工作区授权用途' if model_text_enabled and text_original else '授予另一工作区单次下载',sid)
         ui.type('#session-documents input[aria-label="接收工作区 UUID"]',bw)
         ui.type('#session-documents input[aria-label="接收会话 UUID"]',sb)
         action('确认跨工作区单次下载',sid)

@@ -64,7 +64,7 @@ Progressive Agent 面向在自己电脑上开发项目的人。操作者在浏�
 
 ## 有相应用途时再启用的能力
 
-多 Agent 的默认操作是主会话分工、成员做事并交回结果、主会话验收。附件按实际使用者和用途选一次。[团队操作图](../implementation/team-observation.md#team-workflow) · [附件操作](../implementation/sessions.md#attachment-workflow)
+多 Agent 团队由主会话向指定成员派发任务并发送消息，成员向主会话提问、回报和交付结果，主会话负责验收。附件按实际使用者和用途选一次。[团队操作图](../implementation/team-observation.md#team-workflow) · [附件操作](../implementation/sessions.md#attachment-workflow)
 
 | 能力 | 用户价值及验收边界 |
 | --- | --- |

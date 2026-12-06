@@ -33,9 +33,11 @@
 
 本次交付的静态包源码为 `b78ae0a`，位于 `tmp/musl-release-b78ae0a/`。完整 Firefox 工作台、四种模型协议和两个编码任务均已在包内程序上通过。[本轮交付与收据](harness-readiness-20261206.md#current-linux-batch)
 
-下一批集中于 RT-19 中耗时最多的历史重建，以及真实使用反馈指出的工作流缺口。收尾核对的两遍读取各约 0.18 秒，压缩预判和正式快照之间允许用户更换技能；两处沿用现有语义。[定位与数据](harness-memory-and-latency.md#musl-long-session)基本检查服务于防止误写、丢更新和错发资料。文件写入保留旧版本冲突处理和落盘同步，正常写完的文件按已同步的 inode 和长度确认。只读的磁盘估算使用固定读取范围和普通文件大小。
+下一批集中于 RT-19 中耗时最多的历史重建，以及真实使用反馈指出的工作流缺口。收尾核对的两遍读取各约 0.18 秒，压缩预判和正式快照之间允许用户更换技能；两处沿用现有语义。[定位与数据](harness-memory-and-latency.md#musl-long-session)
 
-DSH 的参考副本位于 `reference/deepseek-harness/`。对照 `packages/subagent/`、`packages/team/`、`packages/deliverables/tool-present/` 和 `packages/client/file-upload/` 时区分共享工作目录与独立工作区。已取消入站 SSH Channel 和 Java Desktop，出站 SSH 工具继续可用。Windows 原生 Core 后置，macOS 已从目标平台移除。
+基本检查服务于防止误写、丢更新和错发资料。文件写入保留旧版本冲突处理和落盘同步，正常写完的文件按已同步的 inode 和长度确认。只读的磁盘估算使用固定读取范围和普通文件大小。
+
+DSH 的参考副本位于 `reference/deepseek-harness/`。对照 `packages/subagent/`、`packages/team/`、`packages/deliverables/tool-present/` 和 `packages/client/file-upload/` 时区分共享工作目录与独立工作区。已取消成员互发、团队广播、入站 SSH Channel 和 Java Desktop。主会话与单名成员可双向通信，出站 SSH 工具继续可用。Windows 原生 Core 后置，macOS 已从目标平台移除。
 
 ### 每批执行约束
 
@@ -136,7 +138,7 @@ DSH 的参考副本位于 `reference/deepseek-harness/`。对照 `packages/subag
 | 跟踪项 | 状态 | 当前可用的操作 | 后置范围 |
 | --- | --- | --- | --- |
 | **H-07 附件与成果 / R-04 授权** | 当前个人工作流已交付 | 操作者打开原件，主会话按需读材料；确需跨区时点选一件原件、接收会话和用途。已授权的单件文本读取可分页、可撤回。[附件操作及 DSH 对照](sessions.md#attachment-workflow) | 跨区模型图像或 Office 原件、成员独立收件仅在出现实际用例时再选入 |
-| **P-04 / H-15 多 Agent 团队** | 基本分工已交付，扩展当前冻结 | 主会话派任务，成员读取材料、回消息、交结果，主会话整合并验收。并行、任务板和等待按实际需要使用。[操作图与 DSH 对照](team-observation.md#team-workflow) | 成员直接改文件、成员互发或广播、跨重启继续执行及成员生命周期管理仍是独立候选。现有只读派发不依赖这些扩展 |
+| **P-04 / H-15 多 Agent 团队** | 基本分工已交付，扩展当前冻结 | 主会话派任务，成员读取材料、回消息、交结果，主会话整合并验收。并行、任务板和等待按实际需要使用。[操作图与 DSH 对照](team-observation.md#team-workflow) | 成员直接改文件、跨重启继续执行及成员生命周期管理仍是独立候选。现有只读派发不依赖这些扩展 |
 | **H-08 会话检索 / P-03 完整 KB** | 主会话已齐，成员冻结 | 主会话检索、完整 KB 软件范围、成员只读 KB 与新建/修改待审提案 | 成员全文检索与成员历史模型读取；成员集合候选、成员审核与成员独立全局 KB 授权 |
 | **R-08 SSH 远程工具** | 主会话已齐 | Linux 主会话显式授权的 `ssh.sources/read/list/exec/write`（`DEF-TOOL-01/02` 已修复） | 成员及后台作业 SSH 接入；远端 SSH 目录直接作为工作区主根（待决扩展，非首版缺陷） |
 | **X-01 跨平台适配** | Linux 首发，原生移植分期 | Linux x86_64 GNU/musl。Windows x64/MSVC 已在本机编出插件协议库及 WebUI 可执行文件 | Windows Core、文件与命令工具、工作区 worker、插件和发布验收。OpenHarmony ARM64 仍待 SDK 与实机。macOS 已移出目标。[原生平台验证和工期](../design/platform-matrix-20261031.md#windows-effort) |

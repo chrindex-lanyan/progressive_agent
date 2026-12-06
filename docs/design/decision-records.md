@@ -1746,6 +1746,9 @@
 
 - **日期**：2026-11-29。
 - **状态**：已接受方向，分两段落地。点对点方向限制、leader 定向等待、worker 受限消息运行、投递/收条和两方向由新消息唤醒均按此契约实施。
+
+2026-12-07 产品范围已确认。团队消息只有主会话与同队一名成员两个端点。成员互发和团队广播已从待办与验收范围删除。
+
 - **背景**：旧需求写“leader 与成员、成员与成员之间支持点对点与广播”“任何合法新消息均可唤醒主动 sleep 的 leader”“显式停止/暂停只保存并展示通知”。用户明确要求禁止成员互发，只允许同一队 leader 与子成员点对点；无论接收方是否正在运行，新通知要能唤醒；leader 可阻塞等待，也可继续其他工作并在成员完成后获通知。旧句与新方向冲突，继续按旧句验收会同时产生越权通信和错误唤醒。
 - **消息方向**：团队消息只允许同队 leader 与成员之间点对点。成员→成员、发给自身、没有明确接收方和广播均拒绝。RPC `team.message.send` 保留 operator（省略 sender）→ worker 的代理语义；成员→leader 必须带非 nil `operation_id`；模型工具 `team.message.send`（wire `team_message_send`）在 leader 侧必填 `member_id`，在 worker 侧只收 `content` 并固定发 leader。
 - **定向等待**：`team.member.wait`（wire `team_member_wait`）只给主模型，`message_id`/`run_id` 二选一，`timeout_ms` 1～120000、缺省 30000；等待依附当前 turn，不新开主轮、不另发模型请求；超时不取消成员。leader 也可继续其他工作，由完成通知到达。

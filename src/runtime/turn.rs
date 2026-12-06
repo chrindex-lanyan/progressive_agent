@@ -626,7 +626,7 @@ impl RuntimeService {
         let authority_installed = self.history_access.get().is_some();
         self.db(move |s| {
             let history = all_events(s, session)?;
-            let bound = bound_history(&history);
+            let live_history = crate::projection::live_model_history(&history);
             crate::root_images::verify_root_image_bindings(
                 s.get_session(session)?.workspace_id,
                 session,
@@ -646,7 +646,7 @@ impl RuntimeService {
             let mut ids = Vec::new();
             let mut messages = Vec::new();
             for event in history.iter().filter(|event| {
-                is_effective_history(event, &bound)
+                live_history(event)
                     || boundary.as_ref().is_some_and(|(run, step, clock)| {
                         crate::projection::is_pending_periodic_notice(event, *run, *step, clock)
                     })
@@ -654,6 +654,7 @@ impl RuntimeService {
                 ids.push(event.event_id);
                 messages.push(message_from(s, event)?);
             }
+            drop(live_history);
             Ok((ids, messages, history))
         })
         .await

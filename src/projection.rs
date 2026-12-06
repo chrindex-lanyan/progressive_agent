@@ -979,6 +979,23 @@ pub(crate) fn observation_late_history<'a>(
     (candidates, truncated)
 }
 
+/// A snapshot frozen before input preemption remains replayable. Future model
+/// requests omit its unused goal prompt so the human message owns the turn.
+pub(crate) fn live_model_history(history: &[JournalEvent]) -> impl Fn(&JournalEvent) -> bool + '_ {
+    let bound = bound_history(history);
+    let preempted: HashSet<&str> = history
+        .iter()
+        .filter(|event| event.kind == "goal.changed")
+        .filter_map(|event| event.payload["preempted_step_id"].as_str())
+        .collect();
+    move |event| {
+        is_effective_history(event, &bound)
+            && !(event.kind == "goal.round"
+                && event.payload["step_id"]
+                    .as_str()
+                    .is_some_and(|step| preempted.contains(step)))
+    }
+}
 pub(crate) fn is_effective_history(event: &JournalEvent, bound: &HashSet<Uuid>) -> bool {
     if event.kind == "reminder.injected" || is_gated_periodic_notice(event) {
         bound.contains(&event.event_id)

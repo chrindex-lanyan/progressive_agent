@@ -381,7 +381,11 @@ async fn human_input_after_goal_snapshot_keeps_the_round_available() {
     done(&f).await;
     let actual = saved(&f).await;
     assert_eq!((actual.phase, actual.rounds_started), (Phase::Paused, 0));
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let human_request = requests[0]["messages"].to_string();
+    assert!(human_request.contains("Handle my new input first"));
+    assert!(!human_request.contains("continuation round 1 of 1"));
 }
 
 #[tokio::test]

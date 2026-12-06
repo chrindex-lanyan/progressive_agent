@@ -6,33 +6,37 @@
 
 | 用户操作 | 已经走通的路径 | 直接证据 |
 | --- | --- | --- |
-| 在工作区修改并验证代码 | 合并版 `88a56c6` 完成两个固定任务。单文件修复只改 `calc.py`，跨文件修改只改 `app.py` 和 `greeting.py`。两组原测试通过，两项合计 5.406 秒，回放不执行工具或模型 | `tmp/harness-baseline-linux-checkpoint-8975w3_2/report.json` |
+| 在工作区修改并验证代码 | 集成版 `4e0c65f` 完成两个固定任务。单文件修复只改 `calc.py`，跨文件修改只改 `app.py` 和 `greeting.py`。两组原测试通过，两项合计 2.530 秒，回放不执行工具或模型 | `tmp/harness-baseline-linux-final-delivery-8975w3_2/report.json` |
 | 多工作区组织资料 | 空工作台能授权并新建全局分类，A 和 B 能读同一记录。由 A 向宿主发布的条目可从 B 读取，A 的私有资料仍归 A。已有旧库可先在两个冷备副本核对 ID、检索、名称冲突及再次迁移的结果 | `tmp/linux-completion-8975w3_2/kb-workbench-browser-pair.log`、`tmp/linux-completion-8975w3_2/migration-verified.json`、`tmp/host-kb-share-3d49c40n/` |
-| 在两个工作区之间交接原件 | 独立 worker 之间，操作者可把 PNG、真实工具文本及 DOCX、XLSX、PPTX、PDF 原件逐个交给指定接收会话。六项下载的字节与来源一致。另在一次授权内，B 的主模型连续读完 A 选中的 108,016 字节工具文本，共 27 页。中途撤销阻止下一页及之后的回放重建。同区主模型可从源文档读取正文，取所选 PNG/JPEG 的实际像素。后续普通回合只保留读过哪件的记录 | `tmp/linux-completion-8975w3_2/cross-six-88a56c6.log`、`tmp/h07-main-model-sgew/public.json`、`tmp/h07-main-model-sgew/document-public.json` |
+| 在两个工作区之间交接原件 | 独立 worker 之间，操作者可把 PNG、真实工具文本及 DOCX、XLSX、PPTX、PDF 原件逐个交给指定接收会话。六项下载的字节与来源一致。另在一次授权内，B 的主模型连续读完 A 选中的 108,016 字节工具文本，共 27 页。中途撤销阻止下一页及之后的回放重建。同区主模型可从源文档读取正文，取所选 PNG/JPEG 的实际像素。后续普通回合只保留读过哪件的记录 | `tmp/linux-completion-8975w3_2/cross-six-4e0c65f.log`、`tmp/h07-main-model-sgew/public.json`、`tmp/h07-main-model-sgew/document-public.json` |
 | 继续一个长任务 | 同条件 306 个真实工具回合的末点空闲 RSS 为 1,226 → 388 MiB，峰值为 1,311 → 395 MiB，全程回合中位为 1.617 → 1.670 秒。第 118～306 轮仍增加约 1.36 MiB/轮。在约 45 MiB 历史上来回打开两张已读聊天卡，每次从约 48 MB、1.7 秒降为约 25 KB、3～4 毫秒 | [内存与响应实测](harness-memory-and-latency.md#serialized-runtime-store) · [聊天卡实测](harness-memory-and-latency.md#switch-transcript-cards) |
 | 跨多轮摘要继续工作、核对较早的原文 | 旧上限后的同一会话继续完成 32 个文件工具回合，正常回合中位 1.05 秒。另一份会话重启后继续使用第二代检查点。检查点两侧的原文逐字节匹配，导出离线重建 29/29 份请求 | [多代续接与原文实测](harness-memory-and-latency.md#rolling-checkpoints) |
 | 保持任务连续、诊断失败 | 人工输入抢占自动目标轮次时退回预算，后续请求也移除该次自动提示。归档会话在列表和详情展示同一保留期限。个人计划、默认会话黑板和显式轻量委派仍可使用，成员失败可从父会话定位到具体步骤 | [目标与缺陷](../defects.md) · [成员诊断与用量](team-observation.md#failure-and-usage) |
 
 ## 本批的功能增长与删减
 
-截至 `2951dd8`，开发分支与 `main` 的共同起点是 `63175e0`，开发分支独有 507 个提交。按 `git diff --no-renames --numstat` 将路径互斥归类。表中“本批”从 `728105a` 起，源码中的内联测试计入实现，迁移和离线备份计入运维。
+截至 `4e0c65f`，开发分支与 `main` 的共同起点是 `63175e0`，开发分支独有 514 个提交。按 `git diff --no-renames --numstat` 将路径互斥归类。表中“本批”从 `728105a` 起，源码中的内联测试计入实现，迁移和离线备份计入运维。
 
 | 相对范围 | 产品、前端、构建与运维 | 测试与验收 | 文档 | 总净增 |
 | --- | ---: | ---: | ---: | ---: |
-| `main...2951dd8` | +14,588 / −5,576 | +35,026 / −12,138 | +2,936 / −319 | 34,517 行 |
-| `728105a...2951dd8` | +5,322 / −975 | +1,502 / −411 | +212 / −73 | 5,577 行 |
+| `main...4e0c65f` | +14,653 / −5,609 | +35,028 / −12,163 | +2,979 / −321 | 34,567 行 |
+| `728105a...4e0c65f` | +5,405 / −1,026 | +1,506 / −438 | +255 / −75 | 5,627 行 |
 
-全分支的测试与验收净增 22,888 行，占总净增 66.3%。本批测试与验收净增 1,091 行，占 19.6%。已有明显的测试维护负担。本批以可操作的功能和可复现的问题决定去留。原始路径统计保存在 `tmp/linux-completion-8975w3_2/change-size-2951dd8.json`。
+全分支的测试与验收净增 22,865 行，占总净增 66.1%。本批测试与验收净增 1,068 行，占 19.0%。目前增量最大的三个测试文件中，浏览器夹具曾重复检查问题卡源代码里的 18 段文案或语句，已删除这一整组 25 行。真实 Firefox 仍覆盖提问、双击、刷新、超时、停止和 438 像素窄屏。另两组主要覆盖团队任务归还与独立 Core 的冷恢复，直接断言运行或持久化结果，予以保留。原始路径统计为 `tmp/linux-completion-8975w3_2/change-size-4e0c65f.json`。
 
-删除了只供断言调用的前端导出和未用字段表，并将五份成员控制的重复判定合并。旧数据库降版夹具复用同一份表和索引清理，修复了版本升级后出现的真实验收错误。Firefox 的用量核查改为对照 Core 返回的请求数。`afe27dd` 删去 8 个只检查源码、文案或脚本拼写的测试，共 208 行。各自对应的真实浏览器操作继续参与验收。压缩期间也已删去一次整份消息深拷贝，并在等待摘要前释放已核验的历史。[缺陷与修复](../defects.md) · [压缩期间的在途占用](harness-memory-and-latency.md#compaction-in-flight)
+删除了只供断言调用的前端导出和未用字段表，并将五份成员控制的重复判定合并。旧数据库降版夹具复用同一份表和索引清理，修复了版本升级后出现的真实验收错误。Firefox 的用量核查改为对照 Core 返回的请求数。`afe27dd` 删去 8 个只检查源码、文案或脚本拼写的测试，共 208 行。各自对应的真实浏览器操作继续参与验收。分享面板也复用同一个文本资格判断来生成和刷新按钮。压缩期间也已删去一次整份消息深拷贝，并在等待摘要前释放已核验的历史。[缺陷与修复](../defects.md) · [压缩期间的在途占用](harness-memory-and-latency.md#compaction-in-flight)
 
 已有 388 个成功回合的会话曾在生成下一份摘要后停住。修复后从该停库副本又连续运行了 16 个真实文件工具回合，原会话累计 404 次成功，并保留了失败记录。末点空闲 RSS 为 436 MiB，末 8 轮耗时中位数约 9.6 秒。[长会话续跑](harness-memory-and-latency.md#long-session-resume)
 
 ### 批量验收
 
-Linux 的 `88a56c6` 完整工作区 33 个 Rust 测试目标共 2,901 项通过，22 项按各自条件跳过。Rustfmt、严格 Clippy、1,545 项前端检查及 547 项 Python 脚本检查通过。默认 Firefox 在原 180 秒门限内用时 118.536 秒，共 539 项检查和 99 张截图。另有两个真实工作区的 64 项原件与模型验收。模拟工作进程故障时，工作区 A 显式重开后标明进程重启中断，B 同一进程和同一 WebSocket 继续完成任务。可选文档依赖单独部署验收，见下节。
+Linux 集成版 `4e0c65f` 的 33 个 Rust 测试目标共 2,901 项通过，22 项按各自条件跳过。Rustfmt、严格 Clippy、1,545 项前端检查及 546 项 Python 脚本检查通过。优化构建生成 Core 和 WebUI，两个二进制的指纹在 `tmp/linux-completion-8975w3_2/release-4e0c65f/manifest.json`。
 
-首次默认 Firefox 与多项编译和浏览器并行时触到 180 秒总时限，已通过 441 项。独立复跑保留相同二进制、原脚本和原门限。原始结果在 `tmp/ui-smoke-webui-linux-checkpoint-8975w3_2/` 和 `tmp/ui-smoke-webui-linux-checkpoint-rerun-8975w3_2/`。Windows 原生运行同一套 Python `portable`、`browser` 档，六个步骤全部通过。浏览器脚本 309 项中 11 项需要 Linux，实际在 Windows 运行 298 项。Windows 原生 Core 的完成条件见[平台矩阵](../design/platform-matrix-20261031.md#windows-effort)。
+默认 Firefox 在原 180 秒门限内用时 109.976 秒，完成 539 项检查、99 张截图，页面错误为零。两工作区的 64 项原件与模型检查通过，TXT、PNG、DOCX、XLSX、PPTX、PDF 原件均可下载。终止工作区 A 的 worker 后，A 在显式重开时标出中断原因，B 原有进程、运行和 WebSocket 继续完成任务。完整行程见 `tmp/ui-smoke-webui-linux-final-delivery-8975w3_2/report.json`。此前 `88a56c6` 曾在并行编译时触到总时限，同版独立复跑用时 118.536 秒并完成全部检查，两个原始结果均保留。
+
+Windows 原生运行同一 `portable`、`browser` 验收入口，六个步骤全部通过。浏览器脚本 308 项中，297 项实际在 Windows 运行，11 项需要 Linux。Linux 另以真实 Firefox 在 450 和 438 CSS 像素宽度下完成 SSH 授权面板的确认、授予及撤销，没有发出 SSH 连接或模型请求。Windows 原生 Core 的移植和实机验收见[平台矩阵](../design/platform-matrix-20261031.md#windows-effort)。
+
+导出超出单包容量的 80 MiB 会话时，公开操作的峰值从 129 降为 63 MiB，耗时中位数从 274 降为 241 毫秒。重启后只查询一个旧导出编号，峰值从 112 降为 32 MiB。普通小包仍能逐字节还原。[导出占用与耗时](harness-memory-and-latency.md#bounded-session-export)
 
 <a id="optional-office-pdf"></a>
 

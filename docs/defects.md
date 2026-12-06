@@ -63,6 +63,7 @@
 
 ### 2026-12-06 Linux 日常开发入口与数据读取
 
+- **超限导出及旧收据查询已修复。** 80 MiB 历史超出单包格式后按原限额结束，Core 的峰值由 129 降至 63 MiB。正常小包和旧收据状态均通过公开入口核对。[导出实测](implementation/harness-memory-and-latency.md#bounded-session-export)
 - **长会话摘要中断已修复。** 旧版在第 389 次运行生成摘要后超出自身的计划保存上限。用同一停库的独立副本复现后，`b96ebd4` 又完成了 16 次带文件读取的运行。常驻增长与响应问题继续记在 RT-19。[停库和续跑实测](implementation/harness-memory-and-latency.md#long-session-resume)
 
 - 会话列表和详情返回一致的归档时间和保留截止日。设置并发保存冲突返回实际修订标记，可供重新读取和保存使用。[会话生命周期](../src/storage/lifecycle.rs) · [接入设置](../src/core.rs)

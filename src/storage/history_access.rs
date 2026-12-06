@@ -841,8 +841,7 @@ impl Storage {
                 let end = page["end"]
                     .as_u64()
                     .ok_or_else(|| RpcError::new(CONFLICT, "managed page end missing"))?;
-                let eof = end == source.bytes;
-                managed_commit = Some((args.grant_id, source, args.offset as u64, end, eof));
+                managed_commit = Some((args.grant_id, source, args.offset as u64, end));
                 page
             }
             HistoryQuery::ArtifactList(args) => {
@@ -962,8 +961,8 @@ impl Storage {
                 | AppendOutcome::Indeterminate { error, .. } => Err(error),
             }
         };
-        let event = if let Some((id, source, offset, end, eof)) = managed_commit {
-            access.commit_managed_page(id, &source, offset, end, eof, || {
+        let event = if let Some((id, source, offset, end)) = managed_commit {
+            access.commit_managed_page(id, &source, offset, end, || {
                 audit(
                     vec![AccessGrant {
                         grant_id: id,

@@ -204,7 +204,7 @@ impl HistoryAccess {
             .checked_add(length)
             .ok_or_else(|| denied("managed_text_source_mismatch"))? as u64;
         let more = end < grant.source.bytes;
-        if length == 0
+        if !(1..=limit).contains(&length)
             || end > grant.source.bytes
             || page["end"] != end
             || page["has_more"] != more
@@ -220,7 +220,6 @@ impl HistoryAccess {
             || page["bytes"] != grant.source.bytes
             || page["offset"] != offset
             || page["tool"] != "file.read"
-            || page["text"].as_str().is_none_or(|t| t.len() > limit)
         {
             return Err(denied("managed_text_source_mismatch"));
         }
@@ -232,7 +231,6 @@ impl HistoryAccess {
         source: &ManagedTextSource,
         offset: u64,
         end: u64,
-        finish: bool,
         audit: impl FnOnce() -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
         let mut state = self
@@ -252,11 +250,11 @@ impl HistoryAccess {
             .get_mut(&id)
             .filter(|g| g.source == *source && g.next == Some(offset))
             .ok_or_else(|| denied("managed_text_already_used"))?;
-        if end < offset || end > source.bytes || finish != (end == source.bytes) {
+        if end < offset || end > source.bytes {
             return Err(denied("managed_text_source_mismatch"));
         }
         let record = audit()?;
-        grant.next = (!finish).then_some(end);
+        grant.next = (end < source.bytes).then_some(end);
         state.dependencies.insert(source.receiving_session, merged);
         Ok(record)
     }

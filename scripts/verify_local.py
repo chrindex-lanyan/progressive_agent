@@ -44,7 +44,8 @@ def profile_commands(profile: str, *, rust_ignored_only: bool = False) -> list[t
             ("docs", [*python, str(ROOT / "scripts/check_docs.py")]),
             *webui,
             ("python verification tools", [*python, "-m", "unittest", "scripts.test_verify_local",
-                                          "scripts.test_measure_webui_assets", "scripts.test_plugin_boundaries"]),
+                                          "scripts.test_measure_webui_assets", "scripts.test_plugin_boundaries",
+                                          "scripts.test_pack_release.PortablePackTests", "scripts.test_reconcile_baseline_cost"]),
             deepseek,
         ]
     if profile == "unit":

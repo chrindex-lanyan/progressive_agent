@@ -68,6 +68,7 @@ const ADDITIONS: &[(i64, Added)] = &[
     (36, Added::Index("team_member_deliveries_run")),
     (36, Added::Index("team_member_deliveries_pending")),
     (36, Added::Table("team_leader_message_wakes")),
+    (37, Added::Column("journal_heads", "asset_sources_ready")),
     (37, Added::Table("session_asset_sources")),
     (37, Added::Index("session_asset_sources_hash")),
     (37, Added::Index("session_asset_sources_session")),

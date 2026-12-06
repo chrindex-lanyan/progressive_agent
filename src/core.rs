@@ -27,6 +27,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod attachment_grants;
+#[cfg(target_os = "linux")]
+mod workbench_asset_download;
 
 pub struct Core {
     clients: Arc<Mutex<ClientRegistry>>,

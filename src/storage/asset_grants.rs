@@ -27,7 +27,8 @@ pub(crate) struct AssetSourceKey {
     pub source_id: Uuid,
     pub ordinal: u8,
 }
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct AssetSource {
     pub source: AssetSourceKey,
     pub reference: AssetRef,
@@ -111,6 +112,16 @@ impl Storage {
         rows.truncate(16);
         Ok(json!({"items":rows.into_iter().map(|(_,s)|s).collect::<Vec<_>>(),"next_cursor":next}))
     }
+    pub(crate) fn registered_asset_source(
+        &self,
+        source: Uuid,
+        key: &AssetSourceKey,
+        expected: &str,
+    ) -> Reply<AssetSource> {
+        self.require_active(source)?;
+        self.db.query_row(&format!("SELECT {SOURCE_COLS} FROM session_asset_sources a WHERE a.session_id=?1 AND a.kind=?2 AND a.source_id=?3 AND a.ordinal=?4 AND a.sha256=?5 AND {ELIGIBLE}"),
+            params![source.to_string(),key.kind.name(),key.source_id.to_string(),key.ordinal,expected],|r|source_row(r,0)).optional().map_err(storage_error)?.ok_or_else(absent)
+    }
     pub(crate) fn verified_asset_source(
         &self,
         source: Uuid,
@@ -119,9 +130,8 @@ impl Storage {
         check: &dyn Fn() -> Reply<()>,
     ) -> Reply<(AssetSource, Uuid)> {
         check()?;
-        self.require_active(source)?;
         let s = source.to_string();
-        let asset=self.db.query_row(&format!("SELECT {SOURCE_COLS} FROM session_asset_sources a WHERE a.session_id=?1 AND a.kind=?2 AND a.source_id=?3 AND a.ordinal=?4 AND a.sha256=?5 AND {ELIGIBLE}"),params![s,key.kind.name(),key.source_id.to_string(),key.ordinal,expected],|r| source_row(r,0)).optional().map_err(storage_error)?.ok_or_else(absent)?;
+        let asset = self.registered_asset_source(source, key, expected)?;
         let evidence = if key.kind == AssetSourceKind::InputImage {
             let (operation,snapshot,images):(Uuid,Uuid,String)=self.db.query_row("SELECT operation_id,consumed_by,images_json FROM inputs WHERE session_id=?1 AND id=?2 AND origin='user'",params![s,key.source_id.to_string()],|r|Ok((uuid_column(r,0)?,uuid_column(r,1)?,r.get(2)?))).map_err(storage_error)?;
             let images: Value = serde_json::from_str(&images).map_err(storage_error)?;
@@ -383,4 +393,47 @@ pub(super) fn verify_offline(db: &Connection) -> Result<()> {
     let invalid: bool = db.query_row(include_str!("asset_grant_check.sql"), [], |r| r.get(0))?;
     ensure!(!invalid, "invalid asset origin or grant binding");
     Ok(())
+}
+
+/// The existing metadata revision makes ordinary pages a pair of indexed reads. A change to
+/// model settings alone leaves the grant valid. An archive followed by a restore never does.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AssetParticipant {
+    pub workspace_revision: u64,
+    pub session_revision: u64,
+    pub last_transition: Option<Uuid>,
+}
+#[cfg(target_os = "linux")]
+impl Storage {
+    pub(crate) fn asset_participant(
+        &self,
+        session: Uuid,
+        prior: Option<&AssetParticipant>,
+    ) -> Reply<AssetParticipant> {
+        self.require_active(session)?;
+        let (workspace_revision,session_revision):(u64,u64)=self.db.query_row("SELECT w.revision,m.revision FROM workspaces w JOIN sessions s ON s.workspace_id=w.id JOIN session_metadata m ON m.session_id=s.id WHERE s.id=?1 AND w.id=?2 AND w.lifecycle='active' AND m.lifecycle='active'",params![session.to_string(),self.workspace_id.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(storage_error)?.ok_or_else(absent)?;
+        if let Some(prior) = prior {
+            if prior.workspace_revision != workspace_revision {
+                return Err(absent());
+            }
+            if prior.session_revision == session_revision {
+                return Ok(prior.clone());
+            }
+        }
+        let last_transition = if session_revision == 0 {
+            None
+        } else {
+            self.db.query_row("SELECT operation_id FROM business_audits WHERE session_id=?1 AND kind='session_action' AND json_valid(result_json) AND json_extract(result_json,'$.action.type') IN ('archive','restore','delete') ORDER BY rowid DESC LIMIT 1",[session.to_string()],|r|uuid_column(r,0)).optional().map_err(storage_error)?
+        };
+        if prior.is_some_and(|p| p.last_transition != last_transition) {
+            return Err(absent());
+        }
+        Ok(AssetParticipant {
+            workspace_revision,
+            session_revision,
+            last_transition,
+        })
+    }
 }

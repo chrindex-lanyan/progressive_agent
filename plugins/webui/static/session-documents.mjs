@@ -25,7 +25,12 @@ function checkedPage(result,requested){
 }
 
 const GRANT='session.document_grant', ASSETS='session.asset_grant', CHUNK=49152, MAX_BYTES=8*1024*1024;
-const grantMethod=grant=>grant.source?ASSETS:GRANT;
+const CROSS='workbench.asset_grant';
+const crossGrant=grant=>grant?.lifetime==='login_once';
+function grantCall(rpc,grant,operation,params,workspace){
+  if(crossGrant(grant))return rpc.host(CROSS+'.'+operation,{workspace_id:workspace,...params});
+  return rpc.call((grant.source?ASSETS:GRANT)+'.'+operation,params);
+}
 const GRANT_FIELDS=['grant_id','source_session_id','consumer_session_id','document_id','format','reference','created_at'];
 const FORMATS=new Set(['pdf','docx','xlsx','pptx']);
 function validGrant(grant){
@@ -45,19 +50,22 @@ function validAsset(item){
     &&typeof item.media_type==='string'&&item.media_type.length<=128&&closed(ref,['sha256','bytes'])
     &&typeof ref.sha256==='string'&&/^[0-9a-f]{64}$/.test(ref.sha256)&&Number.isSafeInteger(ref.bytes)&&ref.bytes>=0&&ref.bytes<=16*1024*1024;
 }
-function validAssetGrant(grant){
-  return closed(grant,ASSET_FIELDS)&&['grant_id','source_session_id','consumer_session_id'].every(key=>uploadId(grant[key]))
-    &&grant.source_session_id!==grant.consumer_session_id&&validAsset(grant)&&typeof grant.created_at==='string'&&Number.isFinite(Date.parse(grant.created_at));
+function validAssetGrant(grant,cross=false){
+  const fields=cross?[...ASSET_FIELDS,'source_workspace_id','consumer_workspace_id','lifetime']:ASSET_FIELDS;
+  return closed(grant,fields)&&(!cross||(crossGrant(grant)&&uploadId(grant.source_workspace_id)&&uploadId(grant.consumer_workspace_id)
+    &&grant.source_workspace_id!==grant.consumer_workspace_id))&&['grant_id','source_session_id','consumer_session_id'].every(key=>uploadId(grant[key]))
+    &&(cross||grant.source_session_id!==grant.consumer_session_id)&&validAsset(grant)&&typeof grant.created_at==='string'&&Number.isFinite(Date.parse(grant.created_at));
 }
-function checkedGrants(result,session,asset=false){
-  if(!closed(result,['grants'])||!Array.isArray(result.grants)||!result.grants.every(grant=>(asset?validAssetGrant:validGrant)(grant)
-    &&(grant.source_session_id===session||grant.consumer_session_id===session))
+function checkedGrants(result,session,asset=false,workspace=null){
+  if(!closed(result,['grants'])||!Array.isArray(result.grants)||!result.grants.every(grant=>(asset?validAssetGrant(grant,workspace!==null):validGrant(grant))
+    &&((grant.source_session_id===session&&(!workspace||grant.source_workspace_id===workspace))||(grant.consumer_session_id===session&&(!workspace||grant.consumer_workspace_id===workspace))))
     ||new Set(result.grants.map(grant=>grant.grant_id)).size!==result.grants.length)throw Error('授权列表无效');
   return result.grants;
 }
 const sameSource=(a,b)=>a?.kind===b?.kind&&a?.source_id===b?.source_id&&a?.ordinal===b?.ordinal;
 const sameGrant=(a,b)=>a&&b&&a.grant_id===b.grant_id&&a.source_session_id===b.source_session_id
   &&a.consumer_session_id===b.consumer_session_id&&a.document_id===b.document_id&&a.format===b.format&&a.created_at===b.created_at
+  &&a.lifetime===b.lifetime&&a.source_workspace_id===b.source_workspace_id&&a.consumer_workspace_id===b.consumer_workspace_id
   &&a.media_type===b.media_type&&sameSource(a.source,b.source)&&a.reference.sha256===b.reference.sha256&&a.reference.bytes===b.reference.bytes;
 const label=item=>item.source?(item.source.kind==='input_image'?'原图':'工具成果')+' '+(item.source.ordinal+1)+' · '+item.media_type+' · '+item.source.source_id
   :item.format.toUpperCase()+' · '+item.document_id;
@@ -66,14 +74,14 @@ const extension=mime=>({'image/png':'png','image/jpeg':'jpg','image/webp':'webp'
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document':'docx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'xlsx',
   'application/vnd.openxmlformats-officedocument.presentationml.presentation':'pptx'}[mime]??'bin');
 
-async function readGrant(rpc,session,grant,isCurrent){
+async function readGrant(rpc,session,grant,isCurrent,workspace){
   const bytes=new Uint8Array(grant.reference.bytes);
   let offset=0,downloadId=null;
   for(let page=0;!downloadId||offset<bytes.length;page++){
     if(!isCurrent())return null;
     if(page===4096)throw Error('文档分页超过上限');
-    const part=await rpc.call(grantMethod(grant)+'.read',{session_id:session,grant_id:grant.grant_id,offset,limit:CHUNK,
-      ...(downloadId?{download_id:downloadId}:{})});
+    const part=await grantCall(rpc,grant,'read',{session_id:session,grant_id:grant.grant_id,offset,limit:CHUNK,
+      ...(downloadId?{download_id:downloadId}:{})},workspace);
     if(!isCurrent())return null;
     if(!closed(part,['data_base64','next_offset','eof','bytes','download_id'])||part.bytes!==bytes.length
       ||!uploadId(part.download_id)||(downloadId&&part.download_id!==downloadId)
@@ -101,6 +109,7 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
   const live=entry=>view===entry&&current(state,entry.ctx)&&state.connectionEpoch===entry.connection
     &&state.workspaceId===entry.workspace&&(available()||grantAvailable());
   const grantLive=entry=>live(entry)&&grantAvailable();
+  const crossAvailable=()=>state.workbench&&state.hostCapabilities?.has(CROSS)&&!!state.workspaceId;
   function release(entry){
     if(entry.prepared?.url)urlApi.revokeObjectURL(entry.prepared.url);
     entry.prepared=null;
@@ -128,7 +137,10 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
   }
   async function readGrants(session){
     const methods=[GRANT,ASSETS].filter(method=>state.capabilities.has(method));
-    const groups=await Promise.all(methods.map(async method=>checkedGrants(await rpc.call(method+'.list',{session_id:session}),session,method===ASSETS)));
+    const calls=methods.map(async method=>checkedGrants(await rpc.call(method+'.list',{session_id:session}),session,method===ASSETS));
+    if(crossAvailable())calls.push(rpc.host(CROSS+'.list',{workspace_id:state.workspaceId,session_id:session})
+      .then(result=>checkedGrants(result,session,true,state.workspaceId)));
+    const groups=await Promise.all(calls);
     return groups.flat();
   }
   async function loadAssets(entry,next=false){
@@ -153,14 +165,18 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
   async function createGrant(entry,item){
     if(!grantLive(entry)||entry.grantBusy||!(entry.items.includes(item)||entry.assets?.includes(item))||item.consumed_by===null)return;
     const consumer=entry.recipient.trim().toLowerCase(), source=entry.ctx.session_id;
-    if(!uploadId(consumer)||consumer===source){entry.grantStatus='请输入另一活动会话的 UUID。';change(entry);return;}
+    const targetWorkspace=entry.crossWorkspace?entry.targetWorkspace.trim().toLowerCase():null;
+    if(entry.crossWorkspace&&(!crossAvailable()||!uploadId(targetWorkspace)||targetWorkspace===entry.workspace)){entry.grantStatus='请输入另一已登记工作区的 UUID。';change(entry);return;}
+    if(!uploadId(consumer)||(!entry.crossWorkspace&&consumer===source)){entry.grantStatus='请输入另一活动会话的 UUID。';change(entry);return;}
     return grantAction(entry,async isCurrent=>{
       const document=item.document;
-      const result=await rpc.call((item.source?ASSETS:GRANT)+'.create',{source_session_id:source,consumer_session_id:consumer,
-        ...(item.source?{source:item.source,expected_sha256:item.reference.sha256}:{document_id:document.document_id})});
+      const params={source_session_id:source,consumer_session_id:consumer,
+        ...(item.source?{source:item.source,expected_sha256:item.reference.sha256}:{document_id:document.document_id})};
+      const result=targetWorkspace?await rpc.host(CROSS+'.create',{...params,source_workspace_id:entry.workspace,consumer_workspace_id:targetWorkspace,
+        confirmed:true,operation_id:entry.confirmationId}):await rpc.call((item.source?ASSETS:GRANT)+'.create',params);
       if(!grantLive(entry))return;
       const grant=result?.grant,reference=item.source?item.reference:document.asset;
-      const matches=item.source?validAssetGrant(grant)&&sameSource(grant.source,item.source)&&grant.media_type===item.media_type
+      const matches=item.source?validAssetGrant(grant,!!targetWorkspace)&&(!targetWorkspace||(grant.source_workspace_id===entry.workspace&&grant.consumer_workspace_id===targetWorkspace))&&sameSource(grant.source,item.source)&&grant.media_type===item.media_type
         :validGrant(grant)&&grant.document_id===document.document_id&&grant.format===document.format;
       if(!closed(result,['grant'])||!matches||grant.source_session_id!==source||grant.consumer_session_id!==consumer
         ||grant.reference.sha256!==reference.sha256||grant.reference.bytes!==reference.bytes)throw Error('创建结果不匹配');
@@ -189,7 +205,7 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
     if(!grantLive(entry)||entry.grantBusy||!entry.grants.includes(grant))return;
     release(entry);
     return grantAction(entry,async isCurrent=>{
-      const result=await rpc.call(grantMethod(grant)+'.revoke',{session_id:entry.ctx.session_id,grant_id:grant.grant_id});
+      const result=await grantCall(rpc,grant,'revoke',{session_id:entry.ctx.session_id,grant_id:grant.grant_id},entry.workspace);
       if(!closed(result,['revoked'])||typeof result.revoked!=='boolean')throw Error('撤销结果无效');
       if(isCurrent())entry.grants=entry.grants.filter(row=>row!==grant);
     },'授权已不可用；已经保存到本地的文件不会被删除。');
@@ -198,7 +214,7 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
     if(!grantLive(entry)||entry.grantBusy||!entry.grants.includes(grant)||grant.consumer_session_id!==entry.ctx.session_id)return;
     release(entry);
     return grantAction(entry,async isCurrent=>{
-      const bytes=await readGrant(rpc,entry.ctx.session_id,grant,isCurrent);
+      const bytes=await readGrant(rpc,entry.ctx.session_id,grant,isCurrent,entry.workspace);
       if(bytes&&isCurrent())entry.prepared={grant,url:urlApi.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}))};
     },'内容已校验，可保存到本地。');
   }
@@ -284,15 +300,25 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
       if(entry.grantItem!==sourceKey(item)){
         controls.append(button(modelItem(item)?'选择接收会话与授权用途':'授予只读下载',()=>{
           if(grantLive(entry)&&!entry.grantBusy&&(entry.items.includes(item)||entry.assets?.includes(item))){
-            entry.grantItem=sourceKey(item);entry.recipient='';change(entry);
+            entry.grantItem=sourceKey(item);entry.recipient='';entry.crossWorkspace=false;change(entry);
           }
         },entry.grantBusy));
+        if(item.source&&crossAvailable())controls.append(button('授予另一工作区单次下载',()=>{
+          entry.grantItem=sourceKey(item);entry.recipient='';entry.targetWorkspace='';entry.crossWorkspace=true;entry.confirmationId=crypto.randomUUID();change(entry);
+        },entry.grantBusy));
       }else{
+        if(entry.crossWorkspace){
+          const work=el(doc,'input');work.type='text';work.value=entry.targetWorkspace;work.maxLength=80;work.placeholder='接收工作区 UUID';
+          work.setAttribute('aria-label','接收工作区 UUID');work.disabled=entry.grantBusy;work.oninput=()=>{entry.targetWorkspace=work.value;};
+          controls.append(el(doc,'p','hint','本次登录限一次下载。请核对接收工作区和会话，退出登录后授权失效。'),work);
+        }
         const input=el(doc,'input');input.type='text';input.maxLength=80;input.value=entry.recipient;
         input.placeholder='接收会话 UUID';input.setAttribute('aria-label','接收会话 UUID');input.disabled=entry.grantBusy;
         input.oninput=()=>{entry.recipient=input.value;};
-        controls.append(input,button(modelItem(item)?'仅授权下载':'确认授权',()=>createGrant(entry,item),entry.grantBusy));
-        if(modelItem(item))controls.append(button('允许接收会话的主模型读取此项',()=>allowModel(entry,item),entry.grantBusy));
+        const canShareWithModel = !entry.crossWorkspace && modelItem(item);
+        const downloadLabel = entry.crossWorkspace ? '确认跨工作区单次下载' : canShareWithModel ? '仅授权下载' : '确认授权';
+        controls.append(input,button(downloadLabel,()=>createGrant(entry,item),entry.grantBusy));
+        if(canShareWithModel)controls.append(button('允许接收会话的主模型读取此项',()=>allowModel(entry,item),entry.grantBusy));
         controls.append(
           button('取消授权编辑',()=>{entry.grantItem=null;entry.recipient='';change(entry);},entry.grantBusy));
       }
@@ -323,10 +349,11 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
       }
       const grantStatus=el(doc,'p','hint',entry.grantStatus);grantStatus.setAttribute('role','status');grantPanel.append(grantStatus);
       for(const grant of entry.grants){
-        const incoming=grant.consumer_session_id===entry.ctx.session_id;
+        const incoming=grant.consumer_session_id===entry.ctx.session_id&&(!crossGrant(grant)||grant.consumer_workspace_id===entry.workspace);
         const row=el(doc,'div','artifact-actions');
         row.append(el(doc,'span','hint',label(grant)+' · '
-          +(incoming?'来自 '+grant.source_session_id:'授予 '+grant.consumer_session_id)+' · '+grant.reference.bytes+' 字节'));
+           +(incoming?'来自 '+grant.source_session_id:'授予 '+grant.consumer_session_id)+' · '+grant.reference.bytes+' 字节'
+          +(crossGrant(grant)?' · 工作区 '+(incoming?grant.source_workspace_id:grant.consumer_workspace_id)+' · 本次登录单次下载':'' )));
         if(incoming)row.append(entry.prepared?.grant===grant
           ?button('保存到本地',()=>save(doc,entry,grant),entry.grantBusy)
           :button('准备下载',()=>prepare(entry,grant),entry.grantBusy));

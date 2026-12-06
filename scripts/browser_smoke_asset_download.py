@@ -1,0 +1,102 @@
+"""Two private workspace workers, a loopback model, Firefox and real downloaded files."""
+import hashlib
+import json
+from uuid import uuid4
+
+import browser_smoke as base
+from browser_smoke_browser import Browser
+from browser_smoke_images import fixture_exchange, upload_png
+
+
+def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
+    report={'checks':[]}
+    ui=Browser(driver,report)
+    spaces=[api.rpc('workbench.add',{'directory':str(folder)})['workspace']['id'] for folder in (a,b)]
+    session=[api.rpc('session.create',{'operation_id':str(uuid4()),'title':title},wid)['id']
+             for wid,title in zip(spaces,['Shared source','Shared recipient'])]
+    aw,bw=spaces
+    sa,sb=session
+    png=upload_png(1701)
+    text=b'A_FILE_SENTINEL\n'+b'read-only selected data\n'*4500
+    (a/'input.png').write_bytes(png)
+    (a/'scope.txt').write_bytes(text)
+    request={'session_id':sa,'operation_id':str(uuid4()),'text':'synthetic read A scope','images':[{'path':'input.png'}]}
+    _, reply=api.post('/rpc',{'jsonrpc':'2.0','id':1,'method':'session.submit','params':request},aw)
+    base.require('result' in (reply or {}), 'source image submit: '+str((reply or {}).get('error')))
+    def sources():
+        rows=api.rpc('session.asset_grant.sources',{'session_id':sa},aw)['items']
+        return rows if {row['source']['kind'] for row in rows}=={'input_image','tool_artifact'} else None
+    rows=base.wait_for('accepted original and real file.read artifact',sources,seconds=40)
+    driver.set_window_rect(width=1440,height=1000)
+    driver.navigate(endpoint+'/')
+    ui.type('#token-input',token)
+    ui.click('#login-btn')
+    ui.check('workbench login',"!document.querySelector('#app-view').hidden")
+    def select(wid,sid):
+        ui.js('location.hash=arguments[0];', 'workspace='+wid+'&session='+sid)
+        ui.check('selected scoped session '+sid,"document.querySelector('#manage-session-id').value==="+json.dumps(sid)+
+                 "&&!document.querySelector('#composer-input').disabled")
+        if ui.js("return document.querySelector('#composer-attachment-area').hidden;"):
+            ui.click('#composer-attachment-toggle')
+        if ui.js("return document.querySelector('#composer-attachment-session-documents-panel').hidden;"):
+            ui.click('#composer-attachment-session-documents')
+    def action(label,identity=None):
+        ident=json.dumps(identity);label_js=json.dumps(label)
+        script="""(()=>{const root=document.querySelector('#session-documents'),id=IDENT;
+          const source=id?[...root.querySelectorAll('p.hint,span.hint')].find(n=>n.textContent.includes(id))?.parentElement:root;
+          const button=[...(source?.querySelectorAll('button')??[])].find(b=>b.textContent===LABEL);
+          return button&&!button.disabled&&button.getClientRects().length?button:null;})()""".replace('IDENT',ident).replace('LABEL',label_js)
+        base.wait_for('click '+label+' '+(identity or ''),lambda:ui.js('const b='+script+';if(!b)return false;b.click();return true;'))
+        report['checks'].append(label)
+    select(aw,sa)
+    action('查看可共享原图和工具成果')
+    for row in rows:
+        sid=row['source']['source_id']
+        action('授予另一工作区单次下载',sid)
+        ui.type('#session-documents input[aria-label="接收工作区 UUID"]',bw)
+        ui.type('#session-documents input[aria-label="接收会话 UUID"]',sb)
+        action('确认跨工作区单次下载',sid)
+        ui.check('operator sees explicit lifetime',"document.querySelector('#session-documents').textContent.includes('本次登录单次下载')")
+    # An independently authenticated connection has no transfer authority.
+    base.require(api.rpc('workbench.asset_grant.list',{'workspace_id':bw,'session_id':sb})=={'grants':[]},'grant escaped the granting login')
+    select(bw,sb)
+    action('查看共享授权')
+    _,_,listing=fixture_exchange(ui,'workbench.asset_grant.list',{'workspace_id':bw,'session_id':sb})
+    grants=listing['result']['grants']
+    base.require(len(grants)==2 and all(g['lifetime']=='login_once' for g in grants),'wrong scoped grant list')
+    results=[]
+    for grant in grants:
+        src=grant['source'];sid=src['source_id'];kind=src['kind']
+        action('准备下载',sid)
+        action('保存到本地',sid)
+        ext='png' if kind=='input_image' else 'txt'
+        path=downloads/f'shared-{kind}-{sid}-{src["ordinal"]+1}.{ext}'
+        base.wait_for('cross-workspace saved '+kind,path.is_file)
+        actual=path.read_bytes();expected=png if kind=='input_image' else text[:len(actual)]
+        base.require(actual==expected and hashlib.sha256(actual).hexdigest()==grant['reference']['sha256'],'different bytes delivered')
+        query={'workspace_id':bw,'session_id':sb,'grant_id':grant['grant_id']}
+        _,_,used=fixture_exchange(ui,'workbench.asset_grant.read',query)
+        base.require((used or {}).get('error',{}).get('code')==-32021,'completed download restarted')
+        _,other=api.post('/rpc',{'jsonrpc':'2.0','id':1,'method':'workbench.asset_grant.read','params':query})
+        base.require((other or {}).get('error',{}).get('code')==-32021,'other login could read a known grant')
+        action('撤销授权',sid)
+        args={'workspace_id':bw,'session_id':sb,'grant_id':grant['grant_id']}
+        base.wait_for('cross-workspace revoke denied reads',lambda:(fixture_exchange(ui,'workbench.asset_grant.read',args)[2] or {}).get('error',{}).get('code')==-32021)
+        results.append({'kind':kind,'sha256':grant['reference']['sha256'],'bytes':len(actual),'revoked':True})
+    events=api.rpc('session.events',{'session_id':sb,'after_seq':'0','limit':64},bw)['events']
+    audits=[e for e in events if e['type']=='session.asset_grant.access']
+    base.require(len(audits)==2 and {e['payload']['grant_id'] for e in audits}=={g['grant_id'] for g in grants},'receiving worker has wrong download receipts')
+    image=next(row for row in rows if row['source']['kind']=='input_image')
+    create={'source_workspace_id':aw,'source_session_id':sa,'consumer_workspace_id':bw,'consumer_session_id':sb,
+            'source':image['source'],'expected_sha256':image['reference']['sha256'],'confirmed':True}
+    own=api.rpc('workbench.asset_grant.create',{**create,'operation_id':str(uuid4())})['grant']
+    request={'workspace_id':bw,'session_id':sb,'grant_id':own['grant_id']}
+    first=api.rpc('workbench.asset_grant.read',{**request,'limit':3})
+    base.require(first['next_offset']==3 and not first['eof'],'first page was not bounded')
+    base.require(api.rpc('workbench.asset_grant.revoke',request)['revoked'],'could not revoke between pages')
+    api.rpc('workbench.asset_grant.read',{**request,'download_id':first['download_id'],'offset':3},denied=True)
+    before_archive=api.rpc('workbench.asset_grant.create',{**create,'operation_id':str(uuid4())})['grant']
+    for action in ('archive','restore'):
+        api.rpc('session.'+action,{'session_id':sa,'operation_id':str(uuid4())},aw)
+    api.rpc('workbench.asset_grant.read',{'workspace_id':bw,'session_id':sb,'grant_id':before_archive['grant_id']},denied=True)
+    return {'passed':True,'checks':report['checks'],'assets':results,'receiving_audits':len(audits),'second_login_denied':True,'revoked_between_pages':True,'restore_did_not_revive':True}

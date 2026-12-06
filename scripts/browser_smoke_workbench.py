@@ -1001,6 +1001,7 @@ def main():
     parser.add_argument('--webui', type=Path)
     parser.add_argument('--firefox', type=Path, default=Path('/usr/bin/firefox'))
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--asset-sharing', action='store_true', help='exercise one-login asset sharing between two real workspace workers')
     mode.add_argument('--worker-fault', action='store_true', help='only exercise isolation and recovery after an owned worker fault')
     mode.add_argument('--headless-only', action='store_true', help='validate Native Core without WebUI or Firefox binaries')
     parser.add_argument('--fixture-root', type=Path,
@@ -1056,6 +1057,8 @@ def main():
             token = 'workbench-' + secrets.token_hex(15)
             config = private / 'base.toml'
             put_core_config(config, model.server_port, private)
+            if args.asset_sharing:
+                config.write_text(config.read_text().replace('profile = "open_ai"', 'profile = "open_ai"\nvision_enabled = true'), encoding='utf-8')
             const_env = {'PATH': base.PATH, 'HOME': str(private), 'TMPDIR': str(root)}
             core_env = {**const_env, 'PA_PROVIDER_API_KEY': model.key}
             gui_env = {**const_env, 'PA_DEBUG_UI_TOKEN': token}
@@ -1091,6 +1094,17 @@ def main():
 
             def browser_connection(port):
                 return base.MarionetteSession(Marionette(host='127.0.0.1', port=port, socket_timeout=12, startup_timeout=15))
+
+            if args.asset_sharing:
+                from browser_smoke_asset_download import exercise_asset_download
+                native, native_socket = launch_core(private / 'asset-state')
+                host, endpoint, api = launch_gui(native_socket)
+                browser, port = launch_browser()
+                browser_session = browser_connection(port)
+                driver = browser_session.start(pid=browser.pid, profile=profile)
+                result = exercise_asset_download(driver, api, endpoint, token, a, b, downloads)
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                return
 
             if args.worker_fault:
                 state = private / 'fault'

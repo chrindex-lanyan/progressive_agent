@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS team_leader_message_wakes (
 pub(crate) use attachment_grants::DocumentGrantRead;
 mod asset_grants;
 pub(crate) use asset_grants::{AssetGrant, AssetSourceKey};
+#[cfg(target_os = "linux")]
+pub(crate) use asset_grants::{AssetParticipant, AssetSource};
 mod attachment_grants;
 mod blackboard;
 

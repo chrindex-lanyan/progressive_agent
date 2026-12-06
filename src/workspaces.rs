@@ -1,4 +1,5 @@
 //! Core-owned registration and private, same-UID access to fixed-workspace workers.
+mod asset_download;
 mod bridge;
 mod registry;
 mod settings;
@@ -159,6 +160,7 @@ struct Client {
     // Use generation identity so cleanup cannot discard a different binding.
     workers: Mutex<HashMap<Uuid, Arc<Worker>>>,
     subscriptions: Mutex<HashMap<Uuid, Arc<Worker>>>,
+    asset_downloads: Mutex<HashMap<Uuid, asset_download::Entry>>,
 }
 impl Client {
     fn new(closed: CancellationToken, global_kb: &crate::kb::KbService) -> Self {
@@ -168,6 +170,7 @@ impl Client {
             closed,
             workers: Mutex::default(),
             subscriptions: Mutex::default(),
+            asset_downloads: Mutex::default(),
         }
     }
     async fn connect(&self, worker: Arc<Worker>) -> Result<Arc<WorkerClient>, RpcError> {
@@ -509,6 +512,7 @@ impl Host {
         let mut capabilities = vec![
             "workbench.info",
             "workbench.kb.global",
+            "workbench.asset_grant",
             "workbench.settings.get",
             "workbench.settings.save",
             "workbench.provider.settings.get",
@@ -911,6 +915,9 @@ impl Host {
             return self
                 .shared_settings_method(client, shared, params, None)
                 .await;
+        }
+        if let Some(action) = name.strip_prefix("workbench.asset_grant.") {
+            return self.asset_download_method(client, action, params).await;
         }
         match name {
             "workbench.info" => {

@@ -417,6 +417,16 @@ impl Worker {
         }
         Ok(result)
     }
+    pub(super) async fn asset_download(
+        &self,
+        client: &WorkerClient,
+        session: Uuid,
+        prior: Option<&Value>,
+        action: Value,
+    ) -> Result<Value, RpcError> {
+        self.registry.verify(&self.registry.get(self.route_id)?)?;
+        self.bridge.request_with_timeout("workbench.worker.asset_download",json!({"client_ref":client.reference,"session_id":session,"prior":prior,"action":action}),super::REQUEST_TIMEOUT).await
+    }
     pub async fn reload_settings(&self, provider: bool, harness: bool) -> Result<(), RpcError> {
         if self.bridge.stop.is_cancelled() {
             return if self.reaped.is_cancelled() {

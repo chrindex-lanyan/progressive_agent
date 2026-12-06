@@ -762,10 +762,15 @@ async fn serve(
                 let value = if let Err(error) = validation { wire::failure(id, error) } else {
                     let method = packet["method"].as_str().expect("validated worker request");
                     let value = packet.get("params").cloned().unwrap_or_else(|| json!({}));
-                    if method == "workbench.forward" {
+                    if method == "workbench.forward" || method == "workbench.worker.asset_download" {
+                        let asset_download = method == "workbench.worker.asset_download";
                         if pending.len() < WORK_LIMIT {
                             let core = Arc::clone(core);
-                            pending.spawn(async move { response(id, forward(&core, instance, value).await) });
+                            pending.spawn(async move {
+                                #[cfg(target_os="linux")]
+                                if asset_download{return response(id,core.workbench_asset_download(instance,value).await);}
+                                response(id,forward(&core,instance,value).await)
+                            });
                             continue;
                         }
                         wire::failure(id, RpcError::new(-32042, "worker has too many in-flight requests"))

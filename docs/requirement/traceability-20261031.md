@@ -54,6 +54,8 @@
 
 ### 同日补充：后置 Swing Desktop
 
+2026-12-07 操作者取消本项和入站 SSH Channel。以下保留当时决定。[最新范围](../implementation/todo.md#desktop-todo)
+
 **用户明确选择**：跨平台 Desktop 使用 Java Swing（JRE 21），作为插件；发布包随附对应平台 JRE，Debug 不要求随附。优先级极低，只有 Harness Core 和 WebUI 都完善后才能开始。
 
 **当前结论**：技术方案已选定，实施后置；原“Desktop 很可能不做、优先包装 WebUI”的描述由本次选择替代。TUI 保持原候选状态。具体 Desktop 平台、JRE 发行版和打包工具在满足启动条件后核定。

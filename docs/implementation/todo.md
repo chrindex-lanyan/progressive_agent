@@ -16,6 +16,10 @@
 
 本轮以 Linux 上能实际承担个人开发任务为目标。先补操作者能用的功能，修复正常任务可遇到的旧库问题，删除只有测试在使用的退役实现。超长会话同时考察常驻量的增长和响应时间。真实项目试用、所选模型的交付质量及费用由操作者亲自判断。
 
+2026-12-07 的产品决定。PDF、Office 和图片的查看归 WebUI 及相应展示插件。默认在浏览器所在设备取得原件，用系统应用打开。内置页面预览是独立选项，安装依赖要由操作者确认。Core 负责会话、来源、读取权限和原件字节，模型需要读取或编辑文档时使用文档工具插件。检查现有预览调度归属时同时看 [WebUI 文档操作](../../plugins/webui/static/artifacts.mjs)、[现有预览 RPC](../../src/pdf_preview.rs) 与 [Python 文档工具](../../plugins/python-documents/run.py)。
+
+团队只读观测已完成。已有回执提供的指标按实际覆盖展示，缺字段显示数据缺失。真实模型的时延、缓存、重试及计费表现归操作者验收。对照本机 `reference/deepseek-harness/packages/subagent/`、`packages/team/`、`packages/deliverables/tool-present/` 后复核附件和团队操作流程。入站 SSH Channel 与 Java Desktop 已取消。
+
 **检查的成本要与错误后果相称。** 持久写入要处理真实会遇到的中断、重试和并发。只读的会话用量估算使用会话范围、固定读取边界、普通文件大小和基本记录检查即可，避免每次显示一个近似值都重做整卷校验。评审重复检查时写明它能防住哪一种实际故障、用户会损失什么以及已有入口是否已经核对。长期内存的设计以当前任务的工作集为准，旧原文留在磁盘。性能判断区分系统页缓存、进程内解码对象和分配器空闲页，也核对响应。关键代码和原理见[Core 的内存取舍](harness-memory-and-latency.md#memory-approach)与[会话统计](sessions.md#disk-usage)。
 
 上一轮集成版 `fada0be` 使用本机回环模型，经真实 Core 完成单文件修复与跨文件修改。两项任务的原测试、审批记录及回放均通过，合计 1.725 秒。完整浏览器回归通过 539 项检查，单项跨区模型读取及其他原件操作通过 64 项检查。原始报告在 `tmp/harness-baseline-step-mq9s725h/report.json`、`tmp/ui-smoke-webui-step-sibling-mq9s725h/report.json` 和 `tmp/active-core-window-mq9s725h/step-cross-six.log`。
@@ -164,13 +168,11 @@
 
 | 跟踪项 | 状态 | 已经有什么 | 还缺什么 |
 | --- | --- | --- | --- |
-| **团队只读观测（TO-02b / TO-03）** | 日常诊断已交付 | 历史可双向翻页并恢复链接，已在 Firefox 验收到 65,536 条。最近十次运行能定位步骤、任务派发和失败。父会话能显示去重登记、已记录重试、继承和缺失用量。[运行与整会话用量](team-observation.md#failure-and-usage) | 供应商内部重试次数、成员 TPS、缓存命中率及费用只在数据来源足以核对时扩展。真实模型表现由操作者验证 |
 | **H-07 附件与成果 / R-04 完整授权** | 个人工作流已逐件验收 | 跨区人工下载原图、Office/PDF 和工具文本。同区主模型可读获准的文本、文档和视觉原图。两个独立 worker 之间可确认一项 `file.read` 文本，交由指定主模型在一次运行内依次读取。[一次授权的实际行为](sessions.md#managed-single-text) | 跨区主模型接收图像和文档、成员作为独立接收主体，均需各自确定范围 |
 | **P-04 / H-15 完整多 Agent 团队** | 冻结扩展，已复核现有共享读与成员停止行为 | 成员只读工具（5–11 个）、自动/手动派发、受限重派、点对点消息（leader↔成员）与 `team.member.wait`、共享预算 | 成员写工具与通用审批、白名单外模型逐次确认、成员互发/广播、跨重启 `await/sleep` 与执行权恢复、成员暂停/修改/删除 |
 | **H-08 会话检索 / P-03 完整 KB** | 主会话已齐，成员冻结 | 主会话检索、完整 KB 软件范围、成员只读 KB 与新建/修改待审提案 | 成员全文检索与成员历史模型读取；成员集合候选、成员审核与成员独立全局 KB 授权 |
 | **R-08 SSH 远程工具** | 主会话已齐 | Linux 主会话显式授权的 `ssh.sources/read/list/exec/write`（`DEF-TOOL-01/02` 已修复） | 成员及后台作业 SSH 接入；远端 SSH 目录直接作为工作区主根（待决扩展，非首版缺陷） |
 | **X-01 跨平台适配** | Linux 首发，原生移植分期 | Linux x86_64 GNU/musl。Windows x64/MSVC 已在本机编出插件协议库及 WebUI 可执行文件 | Windows Core、文件与命令工具、工作区 worker、插件和发布验收。OpenHarmony ARM64 仍待 SDK 与实机。macOS 已移出目标。[原生平台验证和工期](../design/platform-matrix-20261031.md#windows-effort) |
-| **R-11 SSH Channel / X-02 Java Desktop** | 建议取消 / 极低优 | 仅有通用 RPC 与插件协议 | 入站 SSH Channel 接入；<a id="desktop-todo"></a>Java Swing / JRE 21 桌面端（固定放最后，待正式确认是否移出排期） |
 
 ---
 
@@ -178,16 +180,19 @@
 
 ## 5. 已实现但缺真实验收的项目
 
-真实模型和专用远端的验收由操作者安排。下表也记录了可选 Linux 预览已经走过的部署。
+真实模型和专用远端的验收由操作者安排。内置文档预览的依赖属于选用时的部署事项。
 
 | 项目 | 跑真实测试前需要由操作者确认的条件 |
 | --- | --- |
+| **团队只读观测（TO-02b / TO-03）** | 历史分页、运行定位和用量覆盖已实现。真实供应商返回哪些字段就核对哪些；缺失显示数据缺失，已报告的 0 仍为 0。[成员用量](team-observation.md#failure-and-usage) |
 | **真实 Provider 固定任务与协议验收**（DeepSeek / OpenAI / Responses / Anthropic 思考与视觉、DeepSeek Search、R-03 M3 出口） | 专用测试账号与密钥引用（安全注入，不入仓库）、确认适用费率与**账号侧硬支出上限**证据、核对并批准版本 4 计划摘要（步骤见 [开发指南](../development.md#real-baseline-operator-checklist)） |
 | **真实 SSH 目标验收**（`read/list/exec/write`） | 专用测试主机与账号、带外核验的主机公钥指纹、显式私钥路径 `identity_file`、允许目录与清理范围（不能拿开发机免密 SSH 冒充产品验收） |
-| **可选 PDF 的 Core RPC** | 9 项渲染测试及 2 项真实 Core PNG RPC 已通过。后两项在系统 Python、bwrap 和 Poppler 25.03.0 齐备的临时 Debian UML Linux 环境运行。开发 VM 的裸系统仍需部署类型库。收据 `tmp/office-runtime-1et7cw1r/pdf-rpc.log` |
-| **可选 Office 预览部署** | 真实 Core 已把输入 DOCX 及另存的 DOCX、XLSX、PPTX 转为 PNG。两项 Office RPC 在 CPU 原生临时 Debian 用户态分别用时 2.14 秒、6.00 秒，两个 PDF RPC 共 1.33 秒。普通使用的主机需要部署兼容 LibreOffice、Poppler 类型库并配置 `PA_OFFICE_PREVIEW_HOME`。[实际部署和边界](harness-readiness-20261206.md#optional-office-pdf) |
 
 ---
+
+<a id="desktop-todo"></a>
+
+**已取消。** 2026-12-07 已确认取消 `R-11` 入站 SSH Channel 和 `X-02` Java Swing / JRE 桌面端。普通工作台继续通过 WebUI 进入，出站 `ssh.read/list/exec/write` 仍属已有工具。
 
 ## 6. 暂停候选（有明确需求再重新选入）
 

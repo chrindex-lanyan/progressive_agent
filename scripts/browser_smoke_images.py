@@ -569,9 +569,9 @@ def exercise_shared_original(ui, original, source, event_id, downloads, report):
     select(source)
     open_attachments()
     action('查看可共享原图和工具成果')
-    action('授予只读下载')
+    action('选择接收会话与授权用途')
     ui.type('#session-documents input[aria-label="接收会话 UUID"]', recipient)
-    action('确认授权')
+    action('仅授权下载')
     ui.check('original grant identifies the selected source and recipient',
              "document.querySelector('#session-documents').textContent.includes(" + json.dumps(recipient) + ")")
     select(recipient)

@@ -528,8 +528,13 @@ impl RuntimeService {
             return Ok((false, false, false));
         }
 
+        if !crate::providers::continuation::enabled(config) {
+            let mode = self.db(move |store| store.team_mode(session)).await?;
+            let creation = mode && !read_only;
+            return Ok((creation, creation, dispatch && mode));
+        }
+
         let dynamic = dynamic_team_tools(config);
-        let protected = crate::providers::continuation::enabled(config);
         self.db(move |store| {
             let history = all_events(store, session)?;
             let mode = store.team_mode_from_history(session, &history)?;
@@ -558,7 +563,6 @@ impl RuntimeService {
             };
             let mut communication = dispatch && mode;
             if communication
-                && protected
                 && !dynamic
                 && let Some((snapshot, _)) = protected_main_snapshot(store, &history, |_| true)?
             {

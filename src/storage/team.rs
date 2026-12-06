@@ -8484,9 +8484,14 @@ impl Storage {
     }
 
     pub fn team_mode(&self, session: Uuid) -> std::result::Result<bool, RpcError> {
-        self.get_session(session)?;
-        let history = self.verified_journal(session).map_err(storage_error)?;
-        self.team_mode_from_history(session, &history)
+        let mut latest = None;
+        self.visit_observed_journal(session, |event| {
+            if event.kind == MODE_EVENT {
+                latest = Some(event.clone());
+            }
+            Ok(())
+        })?;
+        self.team_mode_from_history(session, latest.as_slice())
     }
 
     /// The caller has already verified this session journal under the Store lock.

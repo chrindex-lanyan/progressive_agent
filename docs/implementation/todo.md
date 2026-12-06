@@ -8,7 +8,7 @@
 
 ## 1. 一眼看清现状
 
-**Linux x86_64 已可用于有人监督的个人编码。** 单文件与跨文件固定任务都在真实 Core 中完成了改文件、运行原项目测试和读回结果。跨区单项文本与多代会话摘要也通过了正式入口。零工作区可用全局资料库，A/B 两个工作区读到同次写入。306 个真实工具回合的同条件对照中，末点空闲 RSS 由 1,226 降至 388 MiB，全程回合中位耗时由 1.617 到 1.670 秒。长程增长还在，日常主力资格等待操作者用自己的模型与项目验证。[可用性核查](harness-readiness-20261206.md) · [增长与响应](harness-memory-and-latency.md#serialized-runtime-store)
+**Linux x86_64 已可用于有人监督的个人编码。** 当前分支在实际 Core 完成改文件、跑原项目测试和回读结果。A 的单项 `file.read` 文本可授权给 B 的指定主会话，一次读取可分页并可中途撤回。长程工况连续 180 个文件工具回合均成功；从第 30 至 180 轮空闲 RSS 为 131 → 220 MiB，回合中位 1.36 → 2.18 秒。日常主力资格由操作者使用自有项目和模型判断。[可用性核查](harness-readiness-20261206.md) · [长期增长和响应](harness-memory-and-latency.md#active-main-history)
 
 <a id="goal-board"></a>
 
@@ -16,13 +16,13 @@
 
 本轮以 Linux 上能实际承担个人开发任务为目标。先补操作者能用的功能，修复正常任务可遇到的旧库问题，删除只有测试在使用的退役实现。超长会话同时考察常驻量的增长和响应时间。真实项目试用、所选模型的交付质量及费用由操作者亲自判断。
 
-这批代码用回环模型重新完成了单文件修复与跨文件修改。两项任务原测试均成功退出，目标文件内容、审批记录和回放均通过，集成版 `4e0c65f` 的原始报告在 `tmp/harness-baseline-linux-final-delivery-8975w3_2/report.json`。两项合计 2.530 秒。模型答复由本机夹具给出。
+当前集成版 `fada0be` 使用本机回环模型，经真实 Core 完成单文件修复与跨文件修改。两项任务的原测试、审批记录及回放均通过，合计 1.725 秒。完整浏览器回归通过 539 项检查，单项跨区模型读取及其他原件操作通过 64 项检查。原始报告在 `tmp/harness-baseline-step-mq9s725h/report.json`、`tmp/ui-smoke-webui-step-sibling-mq9s725h/report.json` 和 `tmp/active-core-window-mq9s725h/step-cross-six.log`。
 
 工作区通过 `ssh 9700x_vm` 进入，绝对根为 `/home/lanyan/gitcode/progressive_agent`，当前开发分支为 `devel-cxy-scripts`。接手先在该根核对 `git status --short --branch` 和 `git log -1 --oneline`，再按下表选择一个批次。`tmp/progressive-agent-handoff.md` 记录已决定的存量边界，随本机工作区保存。
 
 前一批自 `03164a4` 起交付成员失败定位、用量、收件恢复、日常看板分页与旧资料库启动清理。以下计划以 `728105a` 为本批基线。
 
-前批验证、原始命令与保留的兼容样例见 `tmp/dev-batch-three-41g944uw/final-checks.json`。本批代码验收点为 `4e0c65f`，产物与原始结果在 `tmp/linux-completion-8975w3_2/`，汇总见同目录 `final-checks.json`。关键参考见下文。
+前批验证和保留的兼容样例见 `tmp/dev-batch-three-41g944uw/final-checks.json`。`4e0c65f` 是上一轮功能验收点，证据在 `tmp/linux-completion-8975w3_2/final-checks.json`。本轮性能和产品验证在 `tmp/active-core-window-mq9s725h/`、`tmp/active-context-pair-5b991or_/` 与 `tmp/runtime-view-wgxaet8u/REPORT.md`。
 
 ### 当前 Linux 交付计划
 
@@ -32,7 +32,7 @@
 | --- | --- | --- |
 | 原图与工具成果共享 | 已在两个托管工作区用独立 Firefox 登录分别核对 PNG、DOCX、XLSX、PPTX、PDF 和工具文本的逐件下载、撤销及审计。同区接收主模型可从历史工具读取指定文本，用 document.inspect 读指定文档；PNG、JPEG 只在紧随获准读取的视觉请求中带入原像素 | [原件来源](../../src/storage/workbench_assets.rs)、[视觉投影](../../src/projection/shared_images.rs)、[主会话选择](../../src/history_access/selected.rs)、`tmp/h07-asset-sharing-expttbgn/cross-six.json`、`tmp/h07-main-model-sgew/document-public.json` |
 | 宿主共享资料库 | 空工作台及不同工作区已共享同一全局库。跨范围合并、模型整理、旧任务查询与同一范围配额已验收。合并版在两个旧冷备上验证原 ID、私有隔离、同名冲突和重复迁移 | [资料库与旧库](kb-reuse.md#host-global-library)、[迁移入口](../../scripts/migrate_host_kb.py)、`tmp/host-kb-share-3d49c40n/` |
-| 活跃长会话 | 已减少同一存储负载积累的空闲堆。第 118 至 306 轮末点的平均增量由 4.68 降到 1.36 MiB/轮。剩余目标是工作量不变时常驻量趋稳，并保持交互响应 | [测量报告](harness-memory-and-latency.md#serialized-runtime-store)、`tmp/core-retention-dspw1t4p/results.md` |
+| 活跃长会话 | 同一 404 轮来源恢复后第三轮峰值由 467 降至 280 MiB，三轮响应中位 9.23 → 8.49 秒。单独优化主快照写入又减少 17%–18% 写系统调用。跟踪同一个进程的长期增长与工具响应 | [恢复和对照](harness-memory-and-latency.md#active-main-history)、`tmp/active-context-pair-5b991or_/`、`tmp/active-core-window-mq9s725h/` |
 | 遗留缺陷 | 归档列表和详情的保留期限、设置冲突标记、被新输入抢占的自动目标预算、插件协议输出、KB 比例均已有修复。切换已浏览聊天卡只读对应字节范围 | [缺陷台账](../defects.md)、[目标运行](../../src/runtime/runner.rs)、[预览读数](harness-memory-and-latency.md#switch-transcript-cards) |
 | 验收与删减 | Linux 与 Windows 原生运行同一 `portable` 档。已移除未被产品使用的前端导出和相应的自证断言，保留真实操作验收 | [Python 验证入口](../../scripts/verify_local.py)、[功能需求](../requirement/harness-functional-requirements.md)、`tmp/linux-completion-8975w3_2/` |
 
@@ -47,11 +47,13 @@
 | 已交付 | A 选择一项 `file.read` 文本，B 的指定主模型在一次授权内接着读 | 一个真实模型回合读完 108,016 字节的 27 页。另一条授权在第 1 页后撤回，第 2 页未进入模型。两端来源、六类人工下载、第二登录和重启均已核对。`tmp/linux-completion-8975w3_2/cross-six-4e0c65f.log` |
 | 已交付 | 对长会话生成可继续推进的摘要 | 已跨过原先固定的 4,096 条来源，第二代检查点重启后再跑 8 个真实文件工具回合。旧原文可按 ID 找回，导出的所有 29 份模型请求均可离线重建。[同库实测与边界](harness-memory-and-latency.md#rolling-checkpoints) |
 | 已交付 | 对很大的会话尝试导出或查询旧导出编号 | 达到既有包上限后释放正文并继续核验。80 MiB 历史的首次峰值约 63 MiB，旧收据查询约 32 MiB，普通小包的字节和原有操作状态保持兼容。[正式构建对照](harness-memory-and-latency.md#bounded-session-export) |
-| 持续跟踪，P2 | 活动窗口不变时的常驻增长和响应 | 对增加唯一日志字节的同一进程同时记录 RSS、单轮读量和交互耗时。当前 32 轮同负载末点为 129 MiB，仍能看到增长。下一个主要调用是 `src/runtime/turn.rs` 中的压缩预检与正式快照。团队模式取样占读量 9.3%，可跨调用复用的稳定版本为 0/20，继续保留当前语义。[缺陷 RT-19](../defects.md#p2-def-rt-19-长任务持续写读时-core-的常驻内存增长) |
+| 持续跟踪，P2 | 活动窗口不变时的常驻增长和响应 | 已对齐主请求、原文件和近期窗口，比较 306、404 轮来源以及两个同时活动的工作区。过高的物理遍历次数仍会随日志变大而拖慢继续开发。整卷预检、快照、技能冻结与写入需按调用时点核对。[实测](harness-memory-and-latency.md#active-main-history) · [缺陷 RT-19](../defects.md#p2-def-rt-19-长任务持续写读时-core-的常驻内存增长) |
 | 日常维护 | 批量修复，删除重复实现与自证检查 | 已删未用前端导出、重复入口、只对源码或文案作断言的测试。用原项目测试、真实浏览器交互、Rust 和跨平台 Python 门禁复核。[本批增减与验收](harness-readiness-20261206.md) |
 | 操作者验收或另定范围 | 自有项目和真实模型的交付质量、返工和费用，专用产品 SSH，旧资料切换 | [真实试用条件](#real-acceptance-readiness)列出各自前置。团队扩权、跨区图像/文档模型读取和 Windows Core 见[后续功能](#next)，存量按[已决定的顺序](../tier3-slimming-plan.md)处理。 |
 
-当前普通主请求有两次取历史。预检后到达的 `/compact` 留给下一步，正式快照仍核对控制、技能和即时工具状态。直接复用早一步的请求会改变这些操作在何时生效。现有文件版本只在写入稳定后可重用，活跃样本 20 次都未满足。后续如果调整，应把收益对准普通回合的整卷工作集，保留这些操作时序和可从磁盘找回的原文。[主请求与快照](../../src/runtime/turn.rs) · [留待下一步的手工摘要](../../src/runtime.rs) · [取样记录](harness-memory-and-latency.md#rolling-checkpoints)
+最终版使用同一 64k 预算和一个 worker 连续完成 180 轮。第 30～180 轮空闲 RSS 由 131 增至 220 MiB，回合中位由 1.36 增至 2.18 秒，主请求一直在 10～46 条消息间。剩余目标是让 Core 工作集和读取量也随活动窗口收缩。下批优先核对 `src/storage/main_request_history.rs` 和 `src/storage/journal_pages.rs` 对检查点以前内容的重复遍历。[六段实测及约束](harness-memory-and-latency.md#active-main-history)
+
+压缩预检与正式主快照各按当时的状态处理 `/compact`、技能和即时工具选择。处理普通回合时，已精简旧请求与摘要的来源列表、预算与团队模式读取、写快照前的技能核对以及每步指令/技能冻结。显式找回原文后会恢复对应运行的原始快照和前代检查点。下一次改动须以仍随日志增长的具体调用为依据，保留实际内容、来源及响应指标。[热路径与取舍](harness-memory-and-latency.md#active-main-history)
 
 本批从 `d780e75` 的验收版本出发，改每次主请求实际在内存中保留哪些历史。以相同的普通文件工具任务对照不同的已冷历史规模，同时测完整回合延迟和空闲 RSS。分工和原始样本索引在 `tmp/active-core-window-mq9s725h/plan.md`。
 

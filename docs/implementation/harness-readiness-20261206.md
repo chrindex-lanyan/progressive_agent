@@ -2,11 +2,13 @@
 
 **Linux x86_64 的个人编码主线已经可用，适合由操作者审阅修改、批准操作并核对项目测试。** 核查基于 `9700x_vm:/home/lanyan/gitcode/progressive_agent` 的 `devel-cxy-scripts` 分支，日期为 2026-12-06。单文件和跨文件任务均穿过实际 Core、WebUI、文件工具与原项目测试。模型回复使用回环服务。真实模型在操作者项目上的交付质量、返工和费用由实际使用判断。
 
+本批用受监督的真实开发路径复查了同一个 Linux 分支。会话恢复后普通文件工具仍可工作，404 轮来源的单个 Core 峰值从 467 降至 280 MiB，回合中位耗时从 9.23 降至 8.49 秒。A 授权给 B 指定主模型的一份工具文本，可在同一次逻辑读取内翻完 27 页，第一页后撤回会阻止第二页。[内存与响应](harness-memory-and-latency.md#active-main-history) · [单件授权](sessions.md#managed-single-text)
+
 ## 这批功能能完成什么
 
 | 用户操作 | 已经走通的路径 | 直接证据 |
 | --- | --- | --- |
-| 在工作区修改并验证代码 | 集成版 `4e0c65f` 完成两个固定任务。单文件修复只改 `calc.py`，跨文件修改只改 `app.py` 和 `greeting.py`。两组原测试通过，两项合计 2.530 秒，回放不执行工具或模型 | `tmp/harness-baseline-linux-final-delivery-8975w3_2/report.json` |
+| 在工作区修改并验证代码 | 集成版 `fada0be` 用回环模型驱动真实工具完成单文件 `calc.py` 修复和 `app.py`、`greeting.py` 跨文件修改。原项目测试通过，两项合计 1.725 秒，回放的模型与工具调用数为零 | `tmp/harness-baseline-step-mq9s725h/report.json` |
 | 多工作区组织资料 | 空工作台能授权并新建全局分类，A 和 B 能读同一记录。由 A 向宿主发布的条目可从 B 读取，A 的私有资料仍归 A。已有旧库可先在两个冷备副本核对 ID、检索、名称冲突及再次迁移的结果 | `tmp/linux-completion-8975w3_2/kb-workbench-browser-pair.log`、`tmp/linux-completion-8975w3_2/migration-verified.json`、`tmp/host-kb-share-3d49c40n/` |
 | 在两个工作区之间交接原件 | 独立 worker 之间，操作者可把 PNG、真实工具文本及 DOCX、XLSX、PPTX、PDF 原件逐个交给指定接收会话。六项下载的字节与来源一致。另在一次授权内，B 的主模型连续读完 A 选中的 108,016 字节工具文本，共 27 页。中途撤销阻止下一页及之后的回放重建。同区主模型可从源文档读取正文，取所选 PNG/JPEG 的实际像素。后续普通回合只保留读过哪件的记录 | `tmp/linux-completion-8975w3_2/cross-six-4e0c65f.log`、`tmp/h07-main-model-sgew/public.json`、`tmp/h07-main-model-sgew/document-public.json` |
 | 继续一个长任务 | 同条件 306 个真实工具回合的末点空闲 RSS 为 1,226 → 388 MiB，峰值为 1,311 → 395 MiB，全程回合中位为 1.617 → 1.670 秒。第 118～306 轮仍增加约 1.36 MiB/轮。在约 45 MiB 历史上来回打开两张已读聊天卡，每次从约 48 MB、1.7 秒降为约 25 KB、3～4 毫秒 | [内存与响应实测](harness-memory-and-latency.md#serialized-runtime-store) · [聊天卡实测](harness-memory-and-latency.md#switch-transcript-cards) |
@@ -48,12 +50,20 @@ Windows 原生运行同一 `portable`、`browser` 验收入口，六个步骤全
 
 ## 还有哪些影响使用的事项
 
-- 活跃长任务仍需证明在相近负载下有稳定的常驻工作集。306 回合已经能观察到改善，尚无数十亿至百亿 token 规模的稳定曲线。普通读页、写后运行、并发与恢复应分别用实际延迟和增长核对。
+- 最新构建在 404 轮编码来源上继续处理文件工具。短期复验和 36 轮连续工作都已通过。普通回合仍会重复扫描大量历史，数十亿至百亿 token 的长期平台仍待证实。[分配器与工作集实测](harness-memory-and-latency.md#active-main-history)
 - 两个独立 worker 之间已经能人工交接附件，也能交给指定主模型一份 `file.read` 文本。一次确认在同一个真实模型回合读完 108,016 字节的 27 页。跨区视觉原件、文档原件及成员接收者属于另外的范围。[已交付的逐件读取](sessions.md#managed-single-text)
 - 真实模型编码质量和产品 SSH 的专用目标需要操作者使用。可选 Core PDF 和 Office 预览均已实际输出 PNG，日常使用需在目标 Linux 部署依赖。[部署验证](#optional-office-pdf)
 - 若要停用旧 Team 入口或替换旧数据库，先确定现有通知与任务的处置。S-3、S-2、S-1 各阶段的切换与产品日常试用分别推进。支持平台当前以 Linux 为先，Windows 原生 Core 和 OpenHarmony 在后续矩阵中跟踪。
 
 产品需求、当前缺口及重要路径请分别查阅[功能需求](../requirement/harness-functional-requirements.md)、[持续开发目标板](todo.md#goal-board)、[缺陷清单](../defects.md)和[平台矩阵](../design/platform-matrix-20261031.md#targets)。
+
+## 本轮收尾与删减
+
+`fada0be` 通过 Rust 33 组共 2,902 项、Clippy、两个回环编码任务、Linux 原生 Firefox 539 项检查（99 张截图）以及两工作区共享原件 64 项检查。关闭了重复读取分页文本长度、重复传递“是否末页”的实现，知识库收尾只归并本轮工具事实。原有的技能异常 manifest 恢复用例改走真实读取入口。Windows 本机已用同一份跨平台 Python 入口运行 `portable` 与 `browser` 两档。
+
+普通主请求精简、授权撤销和找回原文有单独的业务对照。逐条回盘恢复旧用户和工具正文的候选因没有可见收益已撤回。从上一轮文档 `d780e75` 到本次实现和定向用例这一段，`src/` 新增 360 行、删除 89 行，`tests/` 新增 117 行、删除 2 行。两组均按文件路径统计。新增用例覆盖原快照祖先、显式回忆、有效选择身份和大卷原子追加。此前已删的 233 行重复检查仍见本页前批记录。
+
+超过 36 轮后继续运行到 180 轮，模型请求仍在相近范围，末点 RSS 220 MiB，最近 30 轮中位用时 2.18 秒。到这一步，工具回合仍然能完成，工作集上限尚待验证。首次浏览器组合把 WebUI 放在另一发布目录，按已安装程序身份的规则，审批检查收到 `approval inspection unavailable`。把相同二进制置于正式同目录布局后，全套浏览器验收通过。Linux 的 Bash/后台命令需要系统 bubblewrap。对话和审计存本地，选入远端模型请求的内容会发给配置的服务商。[Linux 开发指南](../development.md#source) · [内存及响应](harness-memory-and-latency.md#active-main-history)
 
 ## 原始核查与历次复核
 

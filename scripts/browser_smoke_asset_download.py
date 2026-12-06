@@ -60,8 +60,8 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
     ui.check('workbench login',"!document.querySelector('#app-view').hidden")
     def select(wid,sid):
         ui.js('location.hash=arguments[0];', 'workspace='+wid+'&session='+sid)
-        ui.check('selected scoped session '+sid,"document.querySelector('#manage-session-id').value==="+json.dumps(sid)+
-                 "&&!document.querySelector('#composer-input').disabled")
+        ui.check('selected scoped session '+sid,"document.querySelector('#manage-session-id')?.value==="+json.dumps(sid)+
+                 "&&document.querySelector('#composer-input')?.disabled===false&&!!document.querySelector('#composer-attachment-area')")
         if ui.js("return document.querySelector('#composer-attachment-area').hidden;"):
             ui.click('#composer-attachment-toggle')
         if ui.js("return document.querySelector('#composer-attachment-session-documents-panel').hidden;"):
@@ -78,6 +78,9 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
         report['checks'].append(label)
     select(aw,sa)
     action('查看可共享原图和工具成果')
+    # getRandomValues remains available in browsers that omit randomUUID.
+    ui.js("const page=window.wrappedJSObject||window; Object.defineProperty(page.crypto,'randomUUID',{configurable:true,value:undefined});")
+    ui.check('source sees both download scopes',"document.querySelector('#session-documents').textContent.includes('跨工作区下载限本次登录领取一次')")
     for row in rows:
         sid=row['source'].get('source_id') or row['source']['document_id']
         action('授予另一工作区单次下载',sid)
@@ -91,7 +94,7 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
     action('查看共享授权')
     _,_,listing=fixture_exchange(ui,'workbench.asset_grant.list',{'workspace_id':bw,'session_id':sb})
     grants=listing['result']['grants']
-    base.require(len(grants)==len(rows) and all(g['lifetime']=='login_once' for g in grants),'wrong scoped grant list')
+    base.require(len(grants)==len(rows) and all(g['lifetime']=='login_once' and 'can_start' not in g for g in grants),'legacy grant list changed')
     results=[]
     for grant in grants:
         src=grant['source'];sid=src.get('source_id') or src['document_id'];kind=src['kind']
@@ -112,6 +115,17 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
         base.require((used or {}).get('error',{}).get('code')==-32021,'completed download restarted')
         _,other=api.post('/rpc',{'jsonrpc':'2.0','id':1,'method':'workbench.asset_grant.read','params':query})
         base.require((other or {}).get('error',{}).get('code')==-32021,'other login could read a known grant')
+        if not results:
+            action('查看共享授权')
+            ui.check('verified local bytes survive a grant refresh',
+                     "document.querySelector('#session-documents').textContent.includes('授权列表已刷新')&&"
+                     "[...document.querySelectorAll('#session-documents button')].some(b=>b.textContent==='保存到本地'&&!b.disabled)")
+            select(aw,sa)
+            select(bw,sb)
+            action('查看共享授权')
+            ui.check('reopening shows a claimed grant without offering another transfer',
+                     "[...document.querySelectorAll('#session-documents .artifact-actions')].some(n=>n.textContent.includes("
+                     +json.dumps(sid)+")&&n.textContent.includes('已领取')&&[...n.querySelectorAll('button')].every(b=>b.textContent!=='准备下载'))")
         action('撤销授权',sid)
         args={'workspace_id':bw,'session_id':sb,'grant_id':grant['grant_id']}
         base.wait_for('cross-workspace revoke denied reads',lambda:(fixture_exchange(ui,'workbench.asset_grant.read',args)[2] or {}).get('error',{}).get('code')==-32021)
@@ -129,7 +143,7 @@ def exercise_asset_download(driver, api, endpoint, token, a, b, downloads):
     base.require(api.rpc('workbench.asset_grant.revoke',request)['revoked'],'could not revoke between pages')
     api.rpc('workbench.asset_grant.read',{**request,'download_id':first['download_id'],'offset':3},denied=True)
     before_archive=api.rpc('workbench.asset_grant.create',{**create,'operation_id':str(uuid4())})['grant']
-    for action in ('archive','restore'):
-        api.rpc('session.'+action,{'session_id':sa,'operation_id':str(uuid4())},aw)
+    for transition in ('archive','restore'):
+        api.rpc('session.'+transition,{'session_id':sa,'operation_id':str(uuid4())},aw)
     api.rpc('workbench.asset_grant.read',{'workspace_id':bw,'session_id':sb,'grant_id':before_archive['grant_id']},denied=True)
     return {'passed':True,'checks':report['checks'],'assets':results,'receiving_audits':len(audits),'second_login_denied':True,'revoked_between_pages':True,'restore_did_not_revive':True}

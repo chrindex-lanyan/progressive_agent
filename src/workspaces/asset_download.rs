@@ -3,6 +3,8 @@ use super::*;
 use crate::storage::{WorkbenchAsset, WorkbenchSource};
 use serde::Serialize;
 
+const PAGE_BYTES: usize = 49_152;
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
@@ -20,6 +22,8 @@ struct Create {
 struct List {
     workspace_id: Uuid,
     session_id: Uuid,
+    #[serde(default)]
+    with_download_status: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -257,9 +261,9 @@ impl Host {
         let e = Self::live_asset(client, args.grant_id)?;
         let g = &e.grant;
         let offset = args.offset.unwrap_or(0);
-        let limit = args.limit.unwrap_or(49_152);
+        let limit = args.limit.unwrap_or(PAGE_BYTES);
         if (args.workspace_id, args.session_id) != (g.consumer_workspace_id, g.consumer_session_id)
-            || !(1..=49_152).contains(&limit)
+            || !(1..=PAGE_BYTES).contains(&limit)
             || !e.allows_page(offset, limit, args.download_id)
         {
             return Err(missing());
@@ -330,7 +334,7 @@ impl Host {
             }
             "list" => {
                 let args: List = parse(params)?;
-                let entries: Vec<_> = client
+                let mut entries: Vec<_> = client
                     .asset_downloads
                     .lock()
                     .unwrap()
@@ -340,19 +344,24 @@ impl Host {
                     })
                     .cloned()
                     .collect();
+                entries.sort_by(|a, b| {
+                    a.grant
+                        .created_at
+                        .cmp(&b.grant.created_at)
+                        .then(a.grant.grant_id.cmp(&b.grant.grant_id))
+                });
                 let mut grants = Vec::new();
-                for e in entries {
-                    if self.check_asset_participants(client, &e).await.is_ok()
-                        && Self::live_asset(client, e.grant.grant_id).is_ok()
+                for entry in entries {
+                    if self.check_asset_participants(client, &entry).await.is_ok()
+                        && let Ok(current) = Self::live_asset(client, entry.grant.grant_id)
                     {
-                        grants.push(e.grant);
+                        let mut grant = json!(current.grant);
+                        if args.with_download_status {
+                            grant["can_start"] = json!(current.allows_page(0, PAGE_BYTES, None));
+                        }
+                        grants.push(grant);
                     }
                 }
-                grants.sort_by(|a, b| {
-                    a.created_at
-                        .cmp(&b.created_at)
-                        .then(a.grant_id.cmp(&b.grant_id))
-                });
                 Ok(json!({"grants":grants}))
             }
             _ => Err(RpcError::new(

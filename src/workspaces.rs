@@ -513,6 +513,7 @@ impl Host {
             "workbench.info",
             "workbench.kb.global",
             "workbench.asset_grant",
+            "workbench.asset_grant.download_status",
             "workbench.settings.get",
             "workbench.settings.save",
             "workbench.provider.settings.get",

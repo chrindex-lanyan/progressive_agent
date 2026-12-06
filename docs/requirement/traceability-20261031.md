@@ -812,6 +812,8 @@
 
 ### Q-43 四目标平台、Windows架构及musl策略如何限定？
 
+**2026-12-06 平台范围修订。** 操作者将 macOS 移出支持计划。当前三个目标为 Linux x64-musl、Windows x64/MSVC 和 OpenHarmony ARM64-musl。下文保留原始确认。[现行规格](spec-20261031.md#platform-targets)
+
 **用户要求与确认**：用户指定Linux x64-musl、macOS ARM64、Windows、OpenHarmony ARM64-musl，并要求可用处尽量musl；对Windows架构/ABI的询问，用户选择Windows x64/MSVC。
 
 **确认结论**

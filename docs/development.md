@@ -290,7 +290,7 @@ python3 -B scripts/offline_backup.py verify  --backup NEW_DATA
 ### 6.2 目标平台边界
 
 - `./pack.sh linux x86_64`（默认 `x86_64-unknown-linux-musl`）与 `./pack.sh linux-gnu amd64`（`x86_64-unknown-linux-gnu`）已实测；
-- `./pack.sh linux-musl arm64` 仅做了目标映射，需自备交叉工具链并实机验收；Windows / macOS / OpenHarmony 不在当前打包支持范围内。
+- `./pack.sh linux-musl arm64` 仅做了目标映射，需自备交叉工具链并实机验收；Windows x64/MSVC 与 OpenHarmony 仍待原生打包验收。
 
 <a id="rc-acceptance"></a>
 

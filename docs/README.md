@@ -43,7 +43,7 @@
 | [总体设计](design/design-20261031.md) · [M0/M1 核心契约](design/m0-m1-contracts-20261031.md) | 整体架构、模块边界、持久化与崩溃恢复设计目标。 |
 | [接口与数据参考](design/requirements-reference.md) · [接入协议](design/api-transports-20261031.md) | 实体、RPC/事件参考与插件接入分层设计。 |
 | [工作区工作台](design/workspace-host.md) · [配置中心](design/harness-settings-20261102.md) | 多工作区树、全局设置（团队默认/AI 审批/自动提醒）与设置中心分工。 |
-| [上下文治理](design/context-governance-20261031.md) · [平台矩阵](design/platform-matrix-20261031.md) · [覆盖表](design/coverage-20261031.md) | 协议感知的推理保留/压缩设计、四目标平台策略与需求覆盖映射。 |
+| [上下文治理](design/context-governance-20261031.md) · [平台矩阵](design/platform-matrix-20261031.md) · [覆盖表](design/coverage-20261031.md) | 协议感知的推理保留/压缩设计、三目标平台策略与需求覆盖映射。 |
 | [沙箱与审批调研](design/sandbox-approval-20261125.md) · [Arapuca 评估](design/arapuca-evaluation-20261125.md) | 跨平台进程沙箱候选方案调研与 Arapuca 0.2 评估结论（暂不采用）。 |
 | [架构决策记录（ADR）](design/decision-records.md) | 历次关键技术取舍、当前效力与替代关系。 |
 

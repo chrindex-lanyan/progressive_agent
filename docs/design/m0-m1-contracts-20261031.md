@@ -256,7 +256,7 @@ read_snapshot本身是受控读取，不能以“准备”为由先泄漏未授�
 | F-03 | 两个新建者竞争同名目标 | no-clobber，不能后者覆盖前者 |
 | F-04 | 临时写失败、发布后sync/ACK失败、重复恢复 | 确定未提交才保原件结论；不明提交unknown，不自动重写 |
 
-Linux x64-musl优先；macOS ARM64、Windows x64/MSVC、OpenHarmony ARM64-musl及定制rustc按[四目标矩阵](<platform-matrix-20261031.md>)单列验证。具体crate/内核/文件系统/权限语义未由target识别证明。P-06只证明朴素路径算法有反例，不能证明这里的替代实现正确。
+Linux x64-musl优先；Windows x64/MSVC、OpenHarmony ARM64-musl及定制rustc按[三目标矩阵](<platform-matrix-20261031.md>)单列验证。具体crate/内核/文件系统/权限语义未由target识别证明。P-06只证明朴素路径算法有反例，不能证明这里的替代实现正确。
 
 <a id="api"></a>
 

@@ -4,7 +4,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 文档状态 | 2026-11-26 复核后改为**未决调研/设计提案**：沙箱是需求项，但设计未决、排期未定，优先级低于四目标平台适配。具体后端、排期和验收仍待评审；本文不构成施工承诺。 |
+| 文档状态 | 2026-11-26 复核后改为**未决调研/设计提案**：沙箱是需求项，但设计未决、排期未定，优先级低于既定平台适配。具体后端、排期和验收仍待评审；本文不构成施工承诺。 |
 | 需求依据 | [FR-SANDBOX-01](<../requirement/spec-20261031.md#fr-sandbox-01>)、[NFR-COMPAT-01](<../requirement/spec-20261031.md#nfr-compat-01>)、[ADR-019](<decision-records.md#adr-019>)、[UX-23-EXEC](../implementation/todo.md#feedback-20261123)、[ADR-087](<decision-records.md#adr-087>)（未决提议） |
 | 当前实现 | Linux x64 已有窄范围 bwrap 命令白名单；Windows、macOS 和 OpenHarmony 尚无对应后端。见[工作区工具](../implementation/workspace-tools.md#workspace-command-sandbox)。 |
 | 调研对象 | DSH 源码 checkout `4b399c39a6`，工作区路径 `reference/deepseek-harness`。 |
@@ -15,6 +15,8 @@
 > **当前决定（2026-11-26）**：沙箱保留为需求项（[FR-SANDBOX-01](../requirement/spec-20261031.md#fr-sandbox-01)），但设计未决、排期未定，优先级低于 [NFR-COMPAT-01](../requirement/spec-20261031.md#nfr-compat-01) 四目标平台适配。本文后续的 T0/T1、后端建议、阶段和验收均为技术备选，不是排期或交付承诺；Arapuca 评估完成也不触发试点。
 
 <a id="conclusion"></a>
+
+本文包含 11 月的多平台方案对照。2026-12-06 决定将 macOS 移出支持计划，现行适配范围见[平台矩阵](platform-matrix-20261031.md#targets)。
 
 ## 1. 结论与需要纠正的判断
 
@@ -505,7 +507,7 @@ QuickJS-NG 是一个可嵌入的 JavaScript 引擎，可以作为模型生成程
 
 ## 7. 候选技术顺序（未排期）
 
-以下 T0～T3 是**技术依赖分组，不是需求优先级、里程碑或排期承诺**；整体低于四目标平台适配，未获排期前不启动。S0 已完成的 Arapuca 评估也不触发后续步骤。
+以下 T0～T3 是**技术依赖分组，不是需求优先级、里程碑或排期承诺**；整体低于既定平台适配，未获排期前不启动。S0 已完成的 Arapuca 评估也不触发后续步骤。
 
 | 技术分组 | 内容 | 目标/出口 |
 | --- | --- | --- |

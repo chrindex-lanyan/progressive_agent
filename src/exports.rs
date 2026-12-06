@@ -1197,7 +1197,12 @@ impl ExportService {
             let store = self.store.lock().map_err(|_| storage_error())?;
             // Verify the journal once for both the tombstone and the snapshot.
             // A persisted identity is never permission to download again.
-            let journal = match store.journal_for_event_status(job.session, job.operation) {
+            let journal = match bundle::read_export_journal(
+                &store,
+                job.session,
+                Some(job.operation),
+                &job.cancel,
+            ) {
                 Ok(journal) => journal,
                 Err(error) => {
                     drop(store);
@@ -1207,7 +1212,7 @@ impl ExportService {
                     return Err(error);
                 }
             };
-            if let Some(event) = journal.iter().find(|event| event.event_id == job.operation) {
+            if let Some(event) = &journal.previous {
                 return Err(previous_identity(event, job.session, Some(job.options))?);
             }
             #[cfg(test)]

@@ -321,14 +321,35 @@ impl Storage {
         session_id: Uuid,
         mut visitor: impl FnMut(&JournalEvent) -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<(), RpcError> {
-        self.visit_observed_file(session_id, |_, _, event| visitor(event))
+        self.visit_observed_file(session_id, |_, _, event| visitor(&event))
             .map(drop)
+    }
+
+    /// Keeps an operation receipt visible even when the export has exhausted its bundle budget.
+    pub(crate) fn visit_export_journal(
+        &self,
+        session_id: Uuid,
+        operation: Option<Uuid>,
+        mut visit: impl FnMut(JournalEvent),
+    ) -> std::result::Result<Option<JournalEvent>, RpcError> {
+        let mut previous = None;
+        self.visit_observed_file(session_id, |_, _, event| {
+            if operation == Some(event.event_id) {
+                previous = Some(event.clone());
+            }
+            visit(event);
+            Ok(())
+        })?;
+        if let Some(operation) = operation {
+            self.check_event_owner(session_id, operation)?;
+        }
+        Ok(previous)
     }
 
     pub(super) fn visit_observed_file(
         &self,
         session_id: Uuid,
-        mut visitor: impl FnMut(u64, u64, &JournalEvent) -> std::result::Result<(), RpcError>,
+        mut visitor: impl FnMut(u64, u64, JournalEvent) -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<File, RpcError> {
         let session = self.get_session(session_id)?;
         let operation = self.observed_creation(&session).map_err(storage_error)?;
@@ -347,7 +368,7 @@ impl Storage {
                 committed,
                 |_, offset, end, event| {
                     if projection.is_ok() {
-                        projection = visitor(offset, end, &event);
+                        projection = visitor(offset, end, event);
                     }
                     Ok(())
                 },

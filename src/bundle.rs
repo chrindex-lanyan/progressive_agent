@@ -2945,43 +2945,57 @@ pub(crate) struct ExportSnapshot {
     state: Option<State>,
 }
 
-/// Join the caller's verified history with metadata and state rows from the
-/// same serialized store view. The owned snapshot does not include asset
-/// bytes: the build reads and verifies each content-addressed dependency.
+/// Physical verification and operation ownership errors take precedence over the format limit.
+pub(crate) struct ExportJournal {
+    pub(crate) previous: Option<JournalEvent>,
+    contents: Result<(Vec<JournalEvent>, Bounded), RpcError>,
+}
+
+pub(crate) fn read_export_journal(
+    store: &Storage,
+    session: Uuid,
+    operation: Option<Uuid>,
+    cancel: &CancellationToken,
+) -> Result<ExportJournal, RpcError> {
+    let mut contents = Ok((Vec::new(), Bounded::new(MAX_ENTRY_BYTES)));
+    let previous = store.visit_export_journal(session, operation, |event| {
+        let Ok((history, jsonl)) = &mut contents else {
+            return;
+        };
+        let append = || {
+            checkpoint(cancel, "event")?;
+            if history.len() >= MAX_EVENTS {
+                return Err(bad("bundle event count exceeds limit"));
+            }
+            let line = encode(&event)?;
+            if line.len() + 1 > MAX_LINE_BYTES {
+                return Err(bad("bundle journal line exceeds limit"));
+            }
+            jsonl
+                .write_all(&line)
+                .and_then(|_| jsonl.write_all(b"\n"))
+                .map_err(|_| bad("bundle journal exceeds 16 MiB"))?;
+            history.push(event);
+            Ok(())
+        };
+        if let Err(error) = append() {
+            // Release the prefix. Storage still checks the suffix and looks for the operation.
+            contents = Err(error);
+        }
+    })?;
+    Ok(ExportJournal { previous, contents })
+}
+
+/// Join the caller's verified history with state from the same serialized store view.
 pub(crate) fn snapshot_export(
     store: &Storage,
     session: Uuid,
-    events: Vec<JournalEvent>,
+    journal: ExportJournal,
     options: ExportOptions,
     cancel: &CancellationToken,
 ) -> Result<ExportSnapshot, RpcError> {
     let info = read_step(cancel, || store.get_session(session))?;
-    let mut history = Vec::with_capacity(events.len().min(MAX_EVENTS));
-    let mut jsonl = Bounded::new(MAX_ENTRY_BYTES);
-    let mut after = 0;
-    for event in events {
-        checkpoint(cancel, "event")?;
-        if history.len() >= MAX_EVENTS {
-            return Err(bad("bundle event count exceeds limit"));
-        }
-        let line = encode(&event)?;
-        if line.len() + 1 > MAX_LINE_BYTES {
-            return Err(bad("bundle journal line exceeds limit"));
-        }
-        jsonl
-            .write_all(&line)
-            .and_then(|_| jsonl.write_all(b"\n"))
-            .map_err(|_| bad("bundle journal exceeds 16 MiB"))?;
-        let next: u64 = event
-            .seq
-            .parse()
-            .map_err(|_| bad("invalid journal sequence"))?;
-        if next != after + 1 {
-            return Err(bad("non-contiguous export history"));
-        }
-        after = next;
-        history.push(event);
-    }
+    let (history, jsonl) = journal.contents?;
     // State rows are read in the same serialized window as the journal; the
     // bundle therefore never mixes a cutoff history with post-cutoff metadata.
     let state = if options.redaction == RedactionMode::MetadataOnly {
@@ -3055,8 +3069,8 @@ pub fn build_export(
     cancel: &CancellationToken,
 ) -> Result<BuiltExport, RpcError> {
     checkpoint(cancel, "start")?;
-    let events = read_step(cancel, || store.observed_journal(session))?;
-    let snapshot = snapshot_export(store, session, events, options, cancel)?;
+    let journal = read_step(cancel, || read_export_journal(store, session, None, cancel))?;
+    let snapshot = snapshot_export(store, session, journal, options, cancel)?;
     let result = snapshot.build(
         options,
         cancel,

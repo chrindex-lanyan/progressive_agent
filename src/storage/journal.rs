@@ -864,7 +864,7 @@ impl Storage {
         } else {
             self.visit_observed_file(session_id, |offset, end, event| {
                 if event.event_id == event_id {
-                    selected = Some((offset, end - offset, Arc::new(event.clone())));
+                    selected = Some((offset, end - offset, Arc::new(event)));
                 }
                 Ok(())
             })?;
@@ -1195,7 +1195,8 @@ impl Storage {
             {
                 self.journal_full_scans += 1;
             }
-            let read_file = self.visit_observed_file(id, |_, _, event| {
+            let read_file = self.visit_observed_file(id, |_, _, owned| {
+                let event = &owned;
                 if let Some(call) = result_call
                     && super::session_artifacts::event_call(event) == Some(call)
                 {
@@ -1435,15 +1436,11 @@ impl Storage {
         Ok(event)
     }
 
-    /// One verified history for the status check and, when needed, an owned
-    /// export snapshot from the same serialized store view.
-    pub(crate) fn journal_for_event_status(
+    pub(super) fn check_event_owner(
         &self,
         session_id: Uuid,
         event_id: Uuid,
-    ) -> std::result::Result<Vec<JournalEvent>, RpcError> {
-        self.get_session(session_id)?;
-        let journal = self.verified_journal(session_id).map_err(storage_error)?;
+    ) -> std::result::Result<(), RpcError> {
         if self
             .indexed_event_owner(event_id)
             .map_err(storage_error)?
@@ -1454,7 +1451,7 @@ impl Storage {
                 "event_id belongs to another session",
             ));
         }
-        Ok(journal)
+        Ok(())
     }
 
     pub fn event_status(
@@ -1462,10 +1459,10 @@ impl Storage {
         session_id: Uuid,
         event_id: Uuid,
     ) -> std::result::Result<Option<JournalEvent>, RpcError> {
-        Ok(self
-            .journal_for_event_status(session_id, event_id)?
-            .into_iter()
-            .find(|event| event.event_id == event_id))
+        self.get_session(session_id)?;
+        let journal = self.verified_journal(session_id).map_err(storage_error)?;
+        self.check_event_owner(session_id, event_id)?;
+        Ok(journal.into_iter().find(|event| event.event_id == event_id))
     }
 
     fn cached_journal_index(&self, session: Uuid) -> Option<usize> {

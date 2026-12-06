@@ -626,6 +626,14 @@ async fn start(
             command.env(key, value);
         }
     }
+    // A single-workspace preset receives its own scope over the private launch boundary.
+    if operator && workspace_socket.is_none() {
+        command.env("PA_WEBUI_WORKSPACE_ROOT", &config.workspace_dir);
+        command.env("PA_WEBUI_DATA_DIR", &config.data_dir);
+    } else {
+        command.env_remove("PA_WEBUI_WORKSPACE_ROOT");
+        command.env_remove("PA_WEBUI_DATA_DIR");
+    }
     command.env_remove(wire::loopback::ENV);
     // A single-root ingress may not inherit a path to a different managed Core.
     command.env_remove("PA_CORE_WORKSPACE_SOCKET");

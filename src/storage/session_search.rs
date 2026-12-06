@@ -46,6 +46,21 @@ impl Storage {
         Self::read_session_page(&self.db, self.workspace_id, args, Some(self))
     }
 
+    pub(crate) fn archive_fields(
+        &self,
+        id: Uuid,
+        lifecycle: SessionLifecycle,
+        now: chrono::DateTime<Utc>,
+    ) -> std::result::Result<(Option<String>, Option<RetentionStatus>), RpcError> {
+        let archived_at = self.archived_at_for(id, lifecycle)?;
+        let retention = archived_at
+            .as_deref()
+            .map(|at| retention_status(at, ARCHIVE_RETENTION_DAYS, now))
+            .transpose()
+            .map_err(storage_error)?;
+        Ok((archived_at, retention))
+    }
+
     fn read_session_page(
         db: &Connection,
         workspace_id: Uuid,
@@ -171,12 +186,8 @@ impl Storage {
                 // Validate settings with the same decoder as session.metadata, but
                 // never re-query the session or retain its prompt body in the list.
                 let value = Self::session_metadata_from_row(row, 7, info.id)?;
-                let archived_at = store.archived_at_for(info.id, value.lifecycle)?;
-                let retention = archived_at
-                    .as_deref()
-                    .map(|at| retention_status(at, ARCHIVE_RETENTION_DAYS, now))
-                    .transpose()
-                    .map_err(storage_error)?;
+                let (archived_at, retention) =
+                    store.archive_fields(info.id, value.lifecycle, now)?;
                 metadata.insert(info.id.to_string(), json!({"session_id":info.id,"lifecycle":value.lifecycle,
                     "selection":value.selection,"revision":value.revision,"has_prompt_override":value.system_prompt.is_some(),
                     "archived_at":archived_at,"retention":retention}));

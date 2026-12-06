@@ -3293,18 +3293,19 @@ impl Core {
             }
             "session.metadata" => {
                 let args: SessionId = object(params)?;
-                let store = self.storage.clone();
-                tokio::task::spawn_blocking(move || {
-                    serde_json::to_value(
-                        store
-                            .lock()
-                            .map_err(|_| internal())?
-                            .session_metadata(args.session_id)?,
-                    )
-                    .map_err(|_| internal())
+                self.with_store(move |store| {
+                    let metadata = store.session_metadata(args.session_id)?;
+                    let (archived_at, retention) = store.archive_fields(
+                        args.session_id,
+                        metadata.lifecycle,
+                        chrono::Utc::now(),
+                    )?;
+                    let mut value = serde_json::to_value(metadata).map_err(|_| internal())?;
+                    value["archived_at"] = json!(archived_at);
+                    value["retention"] = json!(retention);
+                    Ok(value)
                 })
                 .await
-                .map_err(|_| internal())?
             }
             "session.state" => {
                 let args: ReadSessionState = object(params)?;
@@ -4692,23 +4693,20 @@ impl Core {
             }
             "session.list" => {
                 let args: ListSessions = object(params)?;
-                let limit = bounded_limit(args.limit)?;
-                use crate::journal::SessionLifecycle;
-                let lifecycle = match args.lifecycle.as_deref().unwrap_or("active") {
-                    "active" => Some(SessionLifecycle::Active),
-                    "archived" => Some(SessionLifecycle::Archived),
-                    "deleted" => Some(SessionLifecycle::Deleted),
-                    "all" => None,
-                    _ => return Err(RpcError::invalid_params("unknown lifecycle filter")),
-                };
-                let store = self.storage.clone();
-                tokio::task::spawn_blocking(move||{
-                    let store=store.lock().map_err(|_|internal())?;
-                    let sessions=store.list_sessions_lifecycle(lifecycle)?;let truncated=sessions.len()>limit;
-                    let sessions:Vec<_>=sessions.into_iter().take(limit).collect();let mut metadata=serde_json::Map::new();
-                    for info in &sessions {let value=store.session_metadata(info.id)?;metadata.insert(info.id.to_string(),json!({"session_id":info.id,"lifecycle":value.lifecycle,"selection":value.selection,"revision":value.revision,"has_prompt_override":value.system_prompt.is_some()}));}
-                    Ok(json!({"sessions":sessions,"metadata":metadata,"truncated":truncated}))
-                }).await.map_err(|_|internal())?
+                self.with_store(move |store| {
+                    let mut page = store.session_list_page(crate::storage::ListSessionPage {
+                        limit: args.limit,
+                        lifecycle: args.lifecycle,
+                        query: None,
+                        cursor: None,
+                    })?;
+                    Ok(json!({
+                        "sessions": page["sessions"].take(),
+                        "metadata": page["metadata"].take(),
+                        "truncated": page["has_more"].take(),
+                    }))
+                })
+                .await
             }
             "session.get" => {
                 let args: SessionId = object(params)?;

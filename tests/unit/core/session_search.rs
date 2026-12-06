@@ -266,6 +266,18 @@ async fn archived_at_is_derived_from_the_frozen_archive_action() {
     let entry = &archived["metadata"][ids[0].to_string()];
     assert_eq!(entry["lifecycle"], "archived");
     assert_eq!(entry["archived_at"], json!(frozen));
+    let legacy = core
+        .business("session.list", json!({"lifecycle":"archived"}))
+        .await
+        .unwrap();
+    let detail = core
+        .business("session.metadata", json!({"session_id":ids[0]}))
+        .await
+        .unwrap();
+    assert_eq!(legacy["metadata"][ids[0].to_string()], *entry);
+    assert_eq!(detail["archived_at"], entry["archived_at"]);
+    assert_eq!(detail["retention"], entry["retention"]);
+
     let active = core
         .business("session.list.page", json!({"lifecycle":"active"}))
         .await

@@ -185,6 +185,32 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
         .unwrap()["response"]
             .clone()
     }
+    let usage_method = "session.disk_usage";
+    let params = json!({"session_id":source});
+    let denied = dispatch(
+        &core,
+        instance,
+        &operator,
+        usage_method,
+        params.clone(),
+        false,
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], wire::NOT_FOUND);
+    let usage = dispatch(&core, instance, &operator, usage_method, params, true).await;
+    let journal = dir
+        .path()
+        .join("data/sessions")
+        .join(source.to_string())
+        .join("events.jsonl");
+    let journal_bytes = std::fs::metadata(journal).unwrap().len();
+    let asset_bytes = (png.len() + bytes.len() + b"separate document".len()) as u64;
+    assert_eq!(
+        usage["result"],
+        json!({"session_id":source, "journal_bytes":journal_bytes,
+        "referenced_asset_count":3, "referenced_asset_bytes":asset_bytes,
+        "estimated_bytes":journal_bytes + asset_bytes})
+    );
     let create = json!({"source_session_id":source,"consumer_session_id":consumer,"document_id":document.document_id});
     let ordinary = dispatch(&core, instance, &operator, "system.info", json!({}), false).await;
     assert!(

@@ -477,6 +477,34 @@ impl Storage {
         self.session_in_workspace(id, self.workspace_id)
     }
 
+    pub(crate) fn session_disk_usage(&self, session: Uuid) -> std::result::Result<Value, RpcError> {
+        self.get_session(session)?;
+        let path = self.journal_path(session);
+        let metadata = fs::symlink_metadata(&path).map_err(storage_error)?;
+        check_private_file_metadata(&path, &metadata).map_err(storage_error)?;
+        let journal_bytes = metadata.len();
+        // Only indexed source attachments count. The content-addressed store can
+        // share a file across documents, images, tool results, and sessions.
+        let (asset_count, asset_bytes): (u64, u64) = self
+            .db
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM (
+                SELECT MAX(bytes) AS size FROM (
+                    SELECT sha256, bytes FROM input_documents WHERE session_id=?1
+                    UNION ALL
+                    SELECT sha256, bytes FROM session_asset_sources WHERE session_id=?1
+                ) GROUP BY sha256
+            )",
+                [session.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(storage_error)?;
+        Ok(json!({
+            "session_id": session, "journal_bytes": journal_bytes, "referenced_asset_bytes": asset_bytes,
+            "referenced_asset_count": asset_count, "estimated_bytes": journal_bytes + asset_bytes
+        }))
+    }
+
     // Explicit internal scope; public session APIs keep the opened workspace.
     pub(super) fn session_in_workspace(
         &self,

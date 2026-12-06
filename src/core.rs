@@ -2585,7 +2585,11 @@ impl Core {
                     "tasknode.reminder.configure",
                 ];
                 if operator {
-                    capabilities.extend(["team.mode.set", "tool.verification.acknowledge"]);
+                    capabilities.extend([
+                        "team.mode.set",
+                        "tool.verification.acknowledge",
+                        "session.disk_usage",
+                    ]);
                 }
                 if operator && Self::observation_client(&self.clients, subject).is_ok() {
                     capabilities.extend([team_observation::METHOD, "team.member.observe.steps"]);
@@ -4741,6 +4745,17 @@ impl Core {
                     }))
                 })
                 .await
+            }
+            "session.disk_usage" => {
+                if !operator {
+                    return Err(RpcError::new(
+                        wire::NOT_FOUND,
+                        "session disk usage unavailable",
+                    ));
+                }
+                let args: SessionId = object(params)?;
+                self.with_store(move |store| store.session_disk_usage(args.session_id))
+                    .await
             }
             "session.get" => {
                 let args: SessionId = object(params)?;

@@ -1042,6 +1042,7 @@ fn independent_tool_asset_sources_survive_revoke_and_v36_reindex() {
             .read_asset(r))
         .is_some()
     );
+    tool_result(&mut store, b, item.clone(), json!({}));
     tool_result(&mut store, b, item, json!({}));
     let key = json!({"kind":"tool_artifact","source_id":one.event_id,"ordinal":0});
     // Recreate the last released on-disk schema while retaining the original journals, inputs and CAS.
@@ -1074,6 +1075,13 @@ fn independent_tool_asset_sources_survive_revoke_and_v36_reindex() {
             .asset
             .reference,
         asset
+    );
+    let usage = store.session_disk_usage(b).unwrap();
+    assert_eq!(usage["referenced_asset_count"], 1);
+    assert_eq!(usage["referenced_asset_bytes"], asset.bytes);
+    assert_eq!(
+        store.session_disk_usage(c).unwrap()["referenced_asset_bytes"],
+        0
     );
     assert!(store.revoke_asset_grant(c, grant.grant_id).unwrap());
     assert!(store.asset_grant(c, grant.grant_id).is_err());

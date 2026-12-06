@@ -1,7 +1,7 @@
 //! Private supervisor calls for a human-approved download between two fixed-workspace workers.
 use super::*;
 use crate::history_access::managed_text::{ManagedTextRoute, ManagedTextSource};
-use crate::history_access::shared_context::{Cursor, Lifetime, ReceiptSource, Source};
+use crate::history_access::shared_context::{Cursor, Lifetime, Source};
 use crate::storage::{AssetParticipant, WorkbenchAsset, WorkbenchSource};
 use base64::Engine;
 
@@ -72,16 +72,17 @@ enum Action {
 fn context_unavailable() -> RpcError {
     RpcError::new(wire::CONFLICT, "context approval is no longer pending")
 }
-fn context_approval(
-    store: &Storage,
-    session: Uuid,
-    id: Uuid,
-) -> Result<crate::journal::ApprovalRecord, RpcError> {
-    store
+fn context_approval(store: &Storage, session: Uuid, id: Uuid) -> Result<(Uuid, Source), RpcError> {
+    let record = store
         .approval_in_session(session, id)?
-        .filter(|r| r.status == "pending" && Source::from_plan(&r.request["plan"]).is_some())
-        .ok_or_else(context_unavailable)
+        .filter(|r| r.status == "pending")
+        .ok_or_else(context_unavailable)?;
+    Ok((
+        record.call_id,
+        Source::from_plan(&record.request["plan"]).ok_or_else(context_unavailable)?,
+    ))
 }
+
 fn current_source(
     store: &Storage,
     session: Uuid,
@@ -145,9 +146,7 @@ impl Core {
             match req.action {
                 Action::Check => Ok(json!({"participant":participant})),
                 Action::ContextApproval { approval_id } => {
-                    let record = context_approval(&store, req.session_id, approval_id)?;
-                    let source = Source::from_plan(&record.request["plan"])
-                        .ok_or_else(context_unavailable)?;
+                    let (_, source) = context_approval(&store, req.session_id, approval_id)?;
                     Ok(
                         json!({"participant":participant,"source_workspace_id":source.source_workspace_id,"source_session_id":source.source_session_id}),
                     )
@@ -161,28 +160,24 @@ impl Core {
                     expires_at,
                     ..
                 } => {
-                    let record = context_approval(&store, req.session_id, approval_id)?;
-                    let source = Source {
-                        source_workspace_id,
-                        source_session_id,
-                    };
-                    if Source::from_plan(&record.request["plan"]) != Some(source) {
+                    let (call, recorded) = context_approval(&store, req.session_id, approval_id)?;
+                    if recorded
+                        != (Source {
+                            source_workspace_id,
+                            source_session_id,
+                        })
+                        || route.operation_id != approval_id
+                    {
                         return Err(context_unavailable());
                     }
-                    let source = ReceiptSource {
-                        receiving_workspace: store.get_session(req.session_id)?.workspace_id,
-                        receiving_session: req.session_id,
-                        source,
-                    };
                     check()?;
                     history.bind_context(
                         req.client_ref,
-                        approval_id,
-                        record.call_id,
-                        source,
+                        call,
+                        req.session_id,
+                        recorded,
                         route,
-                        lifetime,
-                        expires_at,
+                        (lifetime, expires_at),
                     )?;
                     Ok(json!({"participant":participant}))
                 }

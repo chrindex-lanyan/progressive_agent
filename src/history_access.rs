@@ -118,7 +118,6 @@ pub(crate) enum SourcePermission {
     Session(SessionSource),
     WorkspaceText(WorkspaceTextSource),
     ManagedText(ManagedTextSource),
-    SharedContext(shared_context::ReceiptSource),
     Root(RootSource),
     RootDocument(RootDocumentSource),
     RootImage(RootImageSource),
@@ -191,7 +190,6 @@ impl SourcePermission {
             Self::Session(s) => Some(s.source_workspace_id.unwrap_or(current)),
             Self::WorkspaceText(s) => Some(s.workspace_id),
             Self::ManagedText(s) => Some(s.source_workspace),
-            Self::SharedContext(s) => Some(s.source.source_workspace_id),
             Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
@@ -215,7 +213,6 @@ impl SourcePermission {
             ),
             Self::WorkspaceText(_)
             | Self::ManagedText(_)
-            | Self::SharedContext(_)
             | Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
@@ -231,7 +228,7 @@ impl SourcePermission {
             Self::Session(s) => Some(s.session_id),
             Self::WorkspaceText(s) => Some(s.workspace_text_session_id),
             // The foreign worker owns that session. It is never a local history lookup.
-            Self::ManagedText(_) | Self::SharedContext(_) => None,
+            Self::ManagedText(_) => None,
             Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
@@ -261,7 +258,6 @@ impl SourcePermission {
                     && s.workspace_text_session_id != consumer
             }
             Self::ManagedText(s) => s.valid(workspace, consumer),
-            Self::SharedContext(s) => s.valid(workspace, consumer),
             Self::Root(r) => r.valid_for(workspace),
             Self::RootDocument(source) => source.root.valid_for(workspace),
             Self::RootImage(source) => {
@@ -1620,12 +1616,6 @@ impl HistoryAccess {
                         source: SourcePermission::Session(source.clone()),
                     });
                 }
-                SourcePermission::SharedContext(receipt) => {
-                    if !receipt.valid(workspace, consumer) {
-                        return Err(denied("shared_context_wrong_recipient"));
-                    }
-                    // This recipient keeps previously delivered text. A fresh page needs a live grant.
-                }
                 SourcePermission::ManagedText(item) => {
                     let (&grant_id, _) = state
                         .managed
@@ -2033,9 +2023,7 @@ impl LifecycleFence {
         state
             .managed
             .retain(|_, grant| grant.source.receiving_session != self.session);
-        state
-            .context
-            .retain(|_, g| g.source.receiving_session != self.session);
+        state.context.retain(|_, g| g.consumer != self.session);
         let removed: Vec<_> = state
             .grants
             .iter()

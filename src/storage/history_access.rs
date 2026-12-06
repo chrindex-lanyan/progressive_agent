@@ -119,7 +119,7 @@ fn valid_cross_authorizations(
     audit: &crate::history_access::AccessAudit,
     permissions: &[SourcePermission],
 ) -> bool {
-    if audit.version < 4 || matches!(audit.version, 7 | 8) {
+    if audit.version < 4 || audit.version == 7 {
         return audit.cross_read_authorizations.is_none();
     }
     let Some(authorizations) = &audit.cross_read_authorizations else {
@@ -358,15 +358,6 @@ impl Storage {
                 {
                     permissions.clone()
                 }
-                (Some(permissions), 8)
-                    if audit.method == crate::history_access::shared_context::GET
-                        && matches!(
-                            permissions.as_slice(),
-                            [SourcePermission::SharedContext(_)]
-                        ) =>
-                {
-                    permissions.clone()
-                }
                 (Some(permissions), 7)
                     if audit.method == managed_text::READ
                         && matches!(permissions.as_slice(), [SourcePermission::ManagedText(_)]) =>
@@ -387,13 +378,7 @@ impl Storage {
             };
             let managed_read = audit.method == managed_text::READ;
             let managed_catalog = audit.method == managed_text::SOURCES;
-            let context_read = audit.method == crate::history_access::shared_context::GET;
-            if (audit.version == 8) != context_read
-                || permissions
-                    .iter()
-                    .any(|p| matches!(p, SourcePermission::SharedContext(_)))
-                    != context_read
-                || (audit.version == 7) != managed_read
+            if (audit.version == 7) != managed_read
                 || permissions
                     .iter()
                     .any(|p| matches!(p, SourcePermission::ManagedText(_)))
@@ -482,7 +467,6 @@ impl Storage {
                     "history.sources"
                         | "history.search"
                         | "history.event.get"
-                        | crate::history_access::shared_context::GET
                         | managed_text::SOURCES
                         | managed_text::READ
                         | "history.artifact.sources"
@@ -511,8 +495,7 @@ impl Storage {
                 || (audit.method.starts_with("history.")
                     && source_ids.is_empty()
                     && !catalog_only
-                    && !managed_read
-                    && !context_read)
+                    && !managed_read)
                 || if audit.method == "root.document.inspect" {
                     audit.version != 3
                         || permissions.len() != 1
@@ -531,7 +514,7 @@ impl Storage {
                 || audit.result_bytes
                     > if audit.method.starts_with("root.") {
                         65536
-                    } else if audit.method == managed_text::READ || context_read {
+                    } else if audit.method == managed_text::READ {
                         managed_text::MAX_REPLY_BYTES
                     } else if audit.method.starts_with("kb.global.") {
                         32768
@@ -645,9 +628,7 @@ impl Storage {
                 && audit.method.starts_with("history.")
                 && !matches!(
                     audit.method.as_str(),
-                    managed_text::SOURCES
-                        | managed_text::READ
-                        | crate::history_access::shared_context::GET
+                    managed_text::SOURCES | managed_text::READ
                 )
             {
                 calls += 1;

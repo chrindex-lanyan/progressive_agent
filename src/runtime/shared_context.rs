@@ -1,8 +1,7 @@
 //! Explicit human approval for one source conversation in another Workbench workspace.
 use super::*;
-use crate::history_access::{AUDIT_ACTION, AccessAudit, SourcePermission, shared_context::*};
+use crate::history_access::shared_context::*;
 use crate::tools::ToolOutcome;
-use sha2::{Digest, Sha256};
 
 pub(super) fn definitions() -> [(&'static str, Value); 2] {
     [
@@ -138,66 +137,20 @@ pub(super) async fn call(
                 .map_err(|_| problem("shared_context_worker_stopped"))?;
             }
             let request = request.ok_or_else(|| problem("invalid_context_cursor"))?;
-            let route = access.clone();
-            let (request, (grant, source, page, next)) = tokio::task::spawn_blocking(move || {
-                let result = route.context_page(session, &request)?;
-                Ok::<_, RpcError>((request, result))
-            })
-            .await
-            .map_err(|_| problem("shared_context_worker_stopped"))??;
             let owner = Arc::downgrade(runtime);
-            let (page, event) = runtime
-                .db(move |store| {
+            tokio::task::spawn_blocking(move || {
+                access.context_page(session, &request, || {
                     if cancel.is_cancelled() {
                         return Err(problem("shared_context_cancelled"));
                     }
                     owner
                         .upgrade()
                         .ok_or_else(|| problem("shared_context_cancelled"))?
-                        .current(session, run, step_id)?;
-                    store.validate_history_grant_source(session, source.receiving_workspace)?;
-                    let bytes = encode(&page)?;
-                    let audit = AccessAudit {
-                        action: AUDIT_ACTION.into(),
-                        version: 8,
-                        workspace_id: source.receiving_workspace,
-                        consumer_session_id: session,
-                        source_session_ids: vec![],
-                        source_permissions: Some(vec![SourcePermission::SharedContext(
-                            source.clone(),
-                        )]),
-                        cross_read_authorizations: None,
-                        grant_ids: vec![grant],
-                        write_grant_id: None,
-                        run_id: run,
-                        step_id,
-                        call_id: id,
-                        method: GET.into(),
-                        result_bytes: bytes.len() as u64,
-                        result_sha256: format!("{:x}", Sha256::digest(&bytes)),
-                    };
-                    let event =
-                        access.commit_context_page(grant, &source, &request, next, || {
-                            let draft = crate::journal::EventDraft {
-                                event_id: Uuid::new_v4(),
-                                session_id: session,
-                                kind: "audit.note".into(),
-                                created_at: Utc::now().to_rfc3339(),
-                                payload: json!(audit),
-                            };
-                            match store.append(draft) {
-                                crate::journal::AppendOutcome::Committed(event) => Ok(event),
-                                crate::journal::AppendOutcome::RejectedBeforeWrite(error)
-                                | crate::journal::AppendOutcome::Indeterminate { error, .. } => {
-                                    Err(error)
-                                }
-                            }
-                        })?;
-                    Ok((page, event))
+                        .current(session, run, step_id)
                 })
-                .await?;
-            runtime.emit("session.event", json!({"session_id":session,"event":event}));
-            Ok(page)
+            })
+            .await
+            .map_err(|_| problem("shared_context_worker_stopped"))?
         },
     )
     .await;

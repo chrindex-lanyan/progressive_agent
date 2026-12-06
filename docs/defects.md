@@ -40,6 +40,8 @@
 
 #### `[P2] DEF-RT-19` 长任务持续写读时 Core 的常驻内存增长
 
+本轮组合修复后，404 轮旧会话的两个暖文件读取回合从 8.15、8.43 秒降至 7.01、7.14 秒，三轮峰值均约 227 MiB。每轮约 1.95 GiB 逻辑读取仍值得改进，十亿级实际使用的持续增长也待验证。[两包同机对照](implementation/harness-memory-and-latency.md#bounded-active-rows)
+
 正式 Linux 静态包从 404 轮历史续做 16 轮。末点空闲匿名内存约 22 MiB，运行峰值约 205 MiB，每轮逻辑读取中位数仍达 2.14 GiB，耗时中位数 8.67 秒。下一步优先减少普通文件工具回合的重复历史读取，同时观察驻留峰值。[正式包的同进程实测](implementation/harness-memory-and-latency.md#musl-long-session)
 
 相同的 306 个真实工具回合上，固定存储线程后，最后一次空闲 RSS 由 1,226 降至 388 MiB，峰值由 1,311 降至 395 MiB。最后 60 回合平均用时由 5.15 降至 5.00 秒。第 118 至 306 轮的平均增量仍有 1.36 MiB/轮。旧的 4,096 条来源上限导致普通运行中断，已用可连续推进的检查点修复。旧上限后的新一组固定负载运行了 32 轮，第 1 至 32 轮空闲 RSS 从 106 增到 129 MiB。后续以普通请求的磁盘读取与更长同负载曲线检验平台期。[新旧二进制、原文和重放核对](implementation/harness-memory-and-latency.md#rolling-checkpoints)[完整测量与边界](implementation/harness-memory-and-latency.md#serialized-runtime-store)

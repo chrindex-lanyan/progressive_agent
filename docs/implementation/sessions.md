@@ -195,7 +195,7 @@ WebUI 的侧栏由服务端按标题/ID 搜索，通过“加载更多”续页�
 
 跨 workspace 创建还须明确提交 source_workspace_id、confirm=true 和非空 UUID operation_id；source_workspace_id 必须与当前 workspace 不同。省略它仍只允许同 workspace 来源，不根据会话 ID 自动扩大范围。同 workspace 请求不能附带确认或 operation_id。Core 在实际存储工作者上核验来源的 canonical 身份与生命周期，在线读取不切换 Store 身份。
 
-每个跨 workspace Grant 最多保留一次待使用读取授权，以 read_operation_id 表示；用完后保留 Grant，使已经读入的内容仍可进入后续模型请求。每次新搜索、翻页、原文片段、产物列表或产物片段，均须人工提交新的 operation_id。重复同一操作不补充次数，撤销后旧操作不能重建 Grant；待使用时再次确认不叠加次数。每客户端最多记住 128 个不同跨 workspace 确认操作，达到上限后须重新登录；这个操作账本不随最近 128 条变更记录的淘汰而丢失。`history.sources` 和 `history.artifact.sources` 中已授权来源的元数据不消耗新的跨区读取次数，但仍核对传递来源并提交审计；未授权候选另见[来源发现](#history-source-discovery)。
+在共用同一存储的旧接入中，每个跨 workspace Grant 最多保留一次待使用读取授权，以 read_operation_id 表示；用完后保留 Grant，使已经读入的内容仍可进入后续模型请求。每次新搜索、翻页、原文片段、产物列表或产物片段，均须人工提交新的 operation_id。重复同一操作不补充次数，撤销后旧操作不能重建 Grant；待使用时再次确认不叠加次数。每客户端最多记住 128 个不同跨 workspace 确认操作，达到上限后须重新登录；这个操作账本不随最近 128 条变更记录的淘汰而丢失。`history.sources` 和 `history.artifact.sources` 中已授权来源的元数据不消耗新的跨区读取次数，但仍核对传递来源并提交审计；未授权候选另见[来源发现](#history-source-discovery)。
 
 未指定 `lifetime` 的旧授权只存内存，登出、客户端关闭、接入退出及关机清理授权与本次登录记录。若接入声明 `grant.session_history.session_lifetime`，经认证的人工接入可为同工作区两个活动会话调用 `grant.grant`，额外指定 `lifetime:"session"`，且只能授予 `session_history` 的 `read`。来源工作区 ID、确认次数、工具产物、工作区附加根和成员记录均不属于这一授权。会话级授权持久化，重登、重连、Core 重启不需要重新授予；人工接入可持 grant_id 和 `lifetime:"session"` 撤销，即使创建它的登录已经退出。会话级授权在任一端会话归档、删除或工作区归档时失效，恢复不会重建。生命周期屏障在实际存储工作者上生效；排队的旧授权请求不能跨越生命周期或客户端关闭。模型不能创建或撤销授权，已进入上下文的正文仍按原来源/传递依赖规则复核。
 
@@ -209,6 +209,14 @@ WebUI 的侧栏由服务端按标题/ID 搜索，通过“加载更多”续页�
 | history.artifact.get | session_artifacts；来源 session_id、event_id、artifact_index、expected_sha256、UTF-8 offset、max_bytes（默认 2048，1..4096）。 |
 
 wire 名将点替换为下划线，如 history_artifact_get。六个工具共用每 Run 最多 4 次成功读取、16 KiB 序列化结果预算；工作从入队前计时最多 2 秒，并受工具次数、取消及运行时间预算约束。正文搜索和产物列表每页扫描最多 1000 个事件、1 MiB 正文/元数据；验证资产共用 32 MiB 读取上限。产物列表游标绑定工作区、会话及冻结的 journal 截止点，能从同一结果内继续，不纳入后来追加的事件。无进展、无效游标或 UTF-8 切分明确失败。产物工具仍按独立的当前授权提供；help 和正文执行受所属主请求约束。Step 冻结正文及其传递来源可使用的会话 Grant ID；新建或撤销后重授的 ID 不会扩大旧 Step 的读取范围。跨工作区仍可对同一个有效的已冻结 Grant 人工确认下一次读取。正文游标不能跨视图使用。
+
+<a id="managed-context-request"></a>
+
+### 在另一个工作区读取一段会话
+
+在接收主会话 B 中给出来源工作区和会话 ID。主模型调用 `history.shared_context.open` 时，聊天区会出现审批卡，显示来源和读方。选择“仅这一次”后，B 可以把此次打开的快照连续读到结尾；下次打开仍会询问。选择“10 分钟内无需再次确认”后，同一 B 还能重新打开同一来源，看到这段时间后来写入的消息。期限从确认时起算。不同的接收会话、不同的来源需要分别确认。
+
+模型通过 `history.shared_context.get` 按游标读取，一次最多 4 KiB 的可见正文，并可取得事件和位置。读取的内容供 B 后续对话使用。快照只包含本次授权的会话，引用的其他会话与文件不会随之展开。拒绝保留在当前审批记录；需要提前收回时，在“会话工具”的读取授权面板刷新并撤销活动项。人工下载已分享原件及旧单件模型文本授权仍可按原入口使用。
 
 <a id="attachment-workflow"></a>
 

@@ -2,7 +2,15 @@
 
 ## 适用范围
 
-本文维护 Linux 本地工作区的文档与成果、附加根、搜索、AGENTS.md 和 Skills 运行契约。它们复用 Core 的准入、快照和回放；只有用户显式创建的附加根授权扩展对应会话的文件/执行范围。平台适配和完整 Team 能力见[todo](todo.md)；基础文件/命令工具见[核心运行契约](m1-contract.md#tools)。
+本文维护 Linux 本地工作区的文档与成果、附加根、搜索、AGENTS.md 和 Skills 运行契约。它们复用 Core 的准入、快照和回放；附加根授权提供对指定目录的列举、搜索或执行能力。主会话还可读取已知完整路径的普通文件。平台适配和完整 Team 能力见[todo](todo.md)；基础文件/命令工具见[核心运行契约](m1-contract.md#tools)。
+
+<a id="ordinary-file-reference"></a>
+
+### 按已知路径读取单个文件
+
+主会话可把已知的完整本机路径交给 `file.read` 或 `document.inspect`，即使文件位于另一个项目目录。相对路径仍以当前工作区为基准。显式提交的 PNG/JPEG 可沿已有图片输入进入视觉请求。读取由 Core 运行账户完成，凭据目录和私有会话存储继续受保护。对单个文件的读取只打开该文件；目录列举、写入和命令各走已有入口。公开 URL 可直接交给 [网页读取](#web-read)，沿宿主的联网和审批设置处理。
+
+本机两个工作区的回环模型试验核对了真实文本、DOCX 正文和 PNG 像素，普通读取均无需跨区审批。`.ssh` 及两个临时 Core 私有库均被拦下。原始结果在 `tmp/known-file-route-9anzw2of/final-ksymdtcb.json`。[文件读取实现](../../src/tools/backend/host.rs)
 
 <a id="workspace-command-sandbox"></a>
 

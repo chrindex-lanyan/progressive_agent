@@ -291,20 +291,18 @@ impl RuntimeService {
         if !read_only && super::title_tools::visible_for_prefix(self, session, step).await? {
             registry.push(super::title_tools::definition());
         }
-        if !read_only && step.model.capabilities.tools {
-            let dynamic = super::team::dynamic_team_tools(&step.model.config);
-            let (creation, help) = self.team_creation_prefix(session, dynamic).await?;
-            if creation {
-                registry.push(super::team::creation_definition());
-            }
-            if help {
-                super::extend_help_names(&mut registry, &[super::team::CREATION_TOOL]);
-            }
+        let (creation, help, team_communication) = if step.model.capabilities.tools {
+            self.team_prefix(session, &step.model.config, read_only)
+                .await?
+        } else {
+            (false, false, false)
+        };
+        if creation {
+            registry.push(super::team::creation_definition());
         }
-        let team_communication = step.model.capabilities.tools
-            && self
-                .team_communication_prefix(session, &step.model.config, history)
-                .await?;
+        if help {
+            super::extend_help_names(&mut registry, &[super::team::CREATION_TOOL]);
+        }
         if team_communication {
             registry.extend([
                 super::team_messaging::send_definition(true),

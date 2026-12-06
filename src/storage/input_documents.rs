@@ -350,11 +350,7 @@ impl Storage {
         }
         // create_run precedes the main tool prefix, so this also covers a
         // protected prefix that is prepared before its durable snapshot.
-        let running:bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=?1 AND status IN ('active','waiting_approval'))",
-            [session.to_string()],|row| row.get(0),
-        ).map_err(storage_error)?;
-        if running {
+        if self.unfinished_run(session)?.is_some() {
             return Err(document_uploads::contract_rejected(
                 "active_run",
                 "请等待当前运行结束后发送首批文档附件",

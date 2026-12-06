@@ -113,11 +113,7 @@ impl RuntimeService {
                 })
                 .await?;
             self.finish_call_recovery(session, actions).await?;
-            let runs = self.db(move |s| s.list_runs(session)).await?;
-            for run in runs
-                .into_iter()
-                .filter(|r| matches!(r.status.as_str(), "active" | "waiting_approval"))
-            {
+            if let Some(run) = self.db(move |s| s.unfinished_run(session)).await? {
                 let id = run.id;
                 self.append(
                     session,
@@ -138,9 +134,8 @@ impl RuntimeService {
             }
             // Settle stale wake claims but never start a continuation here.
             self.recover_tasknode_wakes(session).await?;
-            let approvals = self.db(move |s| s.list_approvals(session)).await?;
-            for approval in approvals.into_iter().filter(|a| a.status == "pending") {
-                let id = approval.id;
+            let pending = self.db(move |s| s.pending_approval_ids(session)).await?;
+            for id in pending {
                 self.db(move |s| s.decide_approval(id, false, "owner generation ended"))
                     .await?;
                 self.append(

@@ -189,13 +189,7 @@ impl RuntimeService {
     pub(super) async fn recover_automations(&self) -> Result<(), RpcError> {
         let pending = self.db(|s| s.automation_recovery_runs()).await?;
         for (session, run) in pending {
-            let completed = self
-                .db(move |s| {
-                    Ok(s.list_runs(session)?
-                        .iter()
-                        .any(|r| r.id == run && r.status == "completed"))
-                })
-                .await?;
+            let completed = self.run_completed(session, run).await?;
             self.finish_automation(
                 session,
                 run,

@@ -222,6 +222,15 @@ impl RuntimeService {
         Ok(Duration::from_secs(o.settings.max_turn_seconds).saturating_sub(o.elapsed()))
     }
 
+    pub(super) async fn run_completed(&self, session: Uuid, run: Uuid) -> Result<bool, RpcError> {
+        self.db(move |store| {
+            Ok(store
+                .run_in_session(session, run)?
+                .is_some_and(|record| record.status == "completed"))
+        })
+        .await
+    }
+
     pub(super) async fn save_run(
         &self,
         session: Uuid,
@@ -323,9 +332,7 @@ impl RuntimeService {
         }
         let requests = self
             .db(move |s| {
-                Ok(s.list_runs(session)?
-                    .into_iter()
-                    .find(|record| record.id == run)
+                Ok(s.run_in_session(session, run)?
                     .map(|record| record.requests))
             })
             .await

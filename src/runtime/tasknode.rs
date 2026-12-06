@@ -204,13 +204,7 @@ impl RuntimeService {
             self.kick(session);
             return Ok(());
         }
-        let pending_approval = self
-            .db(move |s| {
-                Ok(s.list_approvals(session)?
-                    .iter()
-                    .any(|approval| approval.status == "pending"))
-            })
-            .await?;
+        let pending_approval = self.db(move |s| s.has_pending_approval(session)).await?;
         let pending_question = self
             .db(move |s| {
                 Ok(s.list_questions(session, 200)?
@@ -264,13 +258,7 @@ impl RuntimeService {
             return Ok(());
         }
         let source_turn_id = wake.source_turn_id;
-        let source_completed = self
-            .db(move |s| {
-                Ok(s.list_runs(session)?
-                    .iter()
-                    .any(|run| run.id == source_turn_id && run.status == "completed"))
-            })
-            .await?;
+        let source_completed = self.run_completed(session, source_turn_id).await?;
         if !source_completed {
             let id = wake.id;
             self.db(move |s| s.cancel_wake(id, "source_run_not_completed"))
@@ -561,20 +549,13 @@ impl RuntimeService {
         if wakes.iter().all(|wake| wake.status == "delivered") {
             return self.db(move |s| s.release_expired_wakes(session)).await;
         }
-        let runs = self.db(move |s| s.list_runs(session)).await?;
         let plan = self.db(move |s| s.plan(session)).await?;
         let actionable = plan_actionable(&plan.items);
         let controls = self.db(move |s| s.controls(session)).await?;
         let active = self
             .db(move |s| Ok(s.session_metadata(session)?.lifecycle == SessionLifecycle::Active))
             .await?;
-        let pending_approval = self
-            .db(move |s| {
-                Ok(s.list_approvals(session)?
-                    .iter()
-                    .any(|approval| approval.status == "pending"))
-            })
-            .await?;
+        let pending_approval = self.db(move |s| s.has_pending_approval(session)).await?;
         for wake in wakes {
             if wake.status == "delivered" {
                 continue;
@@ -599,9 +580,7 @@ impl RuntimeService {
                 self.deliver_from_snapshot(session, &wake, snapshot).await?;
                 continue;
             }
-            let source_completed = runs
-                .iter()
-                .any(|run| run.id == wake.source_turn_id && run.status == "completed");
+            let source_completed = self.run_completed(session, wake.source_turn_id).await?;
             if !source_completed {
                 self.db(move |s| s.cancel_wake(wake.id, "source_run_not_completed"))
                     .await?;
@@ -637,7 +616,7 @@ impl RuntimeService {
                 }
                 continue;
             };
-            let Some(run) = runs.iter().find(|run| run.id == run_id) else {
+            let Some(run) = self.db(move |s| s.run_in_session(session, run_id)).await? else {
                 self.db(move |s| s.cancel_wake(wake.id, "continuation_run_missing"))
                     .await?;
                 continue;

@@ -677,11 +677,7 @@ impl Storage {
             return Err(RpcError::new(CONFLICT, "run_id belongs to another session"));
         }
         self.require_active(session)?;
-        if self
-            .list_runs(session)?
-            .iter()
-            .any(|run| !terminal_run(&run.status))
-        {
+        if self.unfinished_run(session)?.is_some() {
             return Err(RpcError::new(
                 CONFLICT,
                 "session already has an unfinished run",
@@ -753,6 +749,33 @@ impl Storage {
             params![record.status,steps,requests,record.reason,record.finished_at,run_id.to_string()]
         ).map(|_| record).map_err(storage_error);
         self.business_result(result)
+    }
+
+    pub(crate) fn unfinished_run(
+        &self,
+        session: Uuid,
+    ) -> std::result::Result<Option<RunRecord>, RpcError> {
+        self.db
+            .prepare_cached(
+                "SELECT id,session_id,status,reason,created_at,finished_at,steps,requests
+                 FROM runs WHERE session_id=?1 AND status IN ('active','waiting_approval')",
+            )
+            .map_err(storage_error)?
+            .query_row([session.to_string()], run_row)
+            .optional()
+            .map_err(storage_error)
+    }
+
+    pub(crate) fn run_in_session(
+        &self,
+        session: Uuid,
+        run: Uuid,
+    ) -> std::result::Result<Option<RunRecord>, RpcError> {
+        self.get_session(session)?;
+        Ok(self
+            .find_run(run)
+            .map_err(storage_error)?
+            .filter(|record| record.session_id == session))
     }
 
     pub fn list_runs(&self, session: Uuid) -> std::result::Result<Vec<RunRecord>, RpcError> {
@@ -841,8 +864,14 @@ impl Storage {
     }
 
     pub(super) fn find_run(&self, id: Uuid) -> Result<Option<RunRecord>> {
-        Ok(self.db.query_row("SELECT id,session_id,status,reason,created_at,finished_at,steps,requests FROM runs WHERE id=?1",
-            [id.to_string()], run_row).optional()?)
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT id,session_id,status,reason,created_at,finished_at,steps,requests
+                 FROM runs WHERE id=?1",
+            )?
+            .query_row([id.to_string()], run_row)
+            .optional()?)
     }
 
     pub fn create_approval(
@@ -943,6 +972,36 @@ impl Storage {
             .query_map([session.to_string()], approval_row)
             .map_err(storage_error)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)
+    }
+
+    pub(crate) fn has_pending_approval(
+        &self,
+        session: Uuid,
+    ) -> std::result::Result<bool, RpcError> {
+        self.get_session(session)?;
+        self.db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM approvals WHERE session_id=?1 AND status='pending')",
+            )
+            .map_err(storage_error)?
+            .query_row([session.to_string()], |row| row.get(0))
+            .map_err(storage_error)
+    }
+
+    pub(crate) fn pending_approval_ids(
+        &self,
+        session: Uuid,
+    ) -> std::result::Result<Vec<Uuid>, RpcError> {
+        self.get_session(session)?;
+        self.db
+            .prepare_cached(
+                "SELECT id FROM approvals WHERE session_id=?1 AND status='pending' ORDER BY rowid",
+            )
+            .map_err(storage_error)?
+            .query_map([session.to_string()], |row| uuid_column(row, 0))
+            .map_err(storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)
     }
 

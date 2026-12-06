@@ -223,11 +223,7 @@ impl Storage {
 
     pub(crate) fn require_no_active_run(&self, session: Uuid) -> std::result::Result<(), RpcError> {
         self.get_session(session)?;
-        let active: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=?1 AND status IN ('active','waiting_approval'))",
-            [session.to_string()], |r| r.get(0),
-        ).map_err(storage_error)?;
-        if active {
+        if self.unfinished_run(session)?.is_some() {
             return Err(RpcError::new(
                 CONFLICT,
                 "session has an active or waiting approval run",

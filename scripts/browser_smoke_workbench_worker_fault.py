@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from threading import Event
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
@@ -205,8 +206,10 @@ class BrowserTrace:
     """A separate, real Firefox WebSocket; no reconnection or HTTP-backed trace."""
 
     def __init__(self, ui: Browser, wid: str) -> None:
-        self.ui = ui
-        ui.js('''
+        self.js = partial(
+            ui.driver.execute_script, sandbox='worker-fault-trace', new_sandbox=False, script_timeout=10000,
+        )
+        self.js('''
           const url = new URL('/ws', location.href);
           url.protocol = 'ws:';
           url.searchParams.set('workspace_id', arguments[0]);
@@ -216,14 +219,17 @@ class BrowserTrace:
           socket.addEventListener('close', () => life.push('close'));
           socket.addEventListener('error', () => life.push('error'));
           socket.addEventListener('message', event => frames.push(event.data));
-          Object.defineProperty(window, 'workerFaultReceipt', {value: () => ({
+          Object.defineProperty(globalThis, 'workerFaultReceipt', {value: () => ({
             state: socket.readyState, life, frames,
           })});
-        ''', wid)
-        condition(ui, 'real B observation socket opened', 'window.workerFaultReceipt()?.state === WebSocket.OPEN')
+        ''', script_args=[wid])
+        base.wait_for(
+            'real B observation socket opened',
+            lambda: self.js('return globalThis.workerFaultReceipt().state === WebSocket.OPEN;'),
+        )
 
     def frames(self, sid: str) -> list[str]:
-        trace = self.ui.js('return window.workerFaultReceipt();')
+        trace = self.js('return globalThis.workerFaultReceipt();')
         base.require(trace['state'] == 1 and trace['life'] == ['open'], 'the original B WebSocket disconnected')
         for raw in trace['frames']:
             frame = json.loads(raw)

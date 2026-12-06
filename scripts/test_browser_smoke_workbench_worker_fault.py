@@ -81,8 +81,7 @@ class BrowserTraceTests(unittest.TestCase):
 
     def trace(self, **override):
         trace = fault.BrowserTrace.__new__(fault.BrowserTrace)
-        trace.ui = Mock()
-        trace.ui.js.return_value = {'state': 1, 'life': ['open'], 'frames': [], **override}
+        trace.js = Mock(return_value={'state': 1, 'life': ['open'], 'frames': [], **override})
         return trace
 
     def frame(self, *, outer=None, event=None, method='session.event'):

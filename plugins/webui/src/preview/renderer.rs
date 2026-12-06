@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::wire::RpcError;
+use pa_plugin_protocol::RpcError;
 
 pub(super) struct Renderer;
 
@@ -18,15 +18,6 @@ pub(super) struct Rendered {
 }
 
 impl Renderer {
-    /// Cheap installation check. Each render checks the actual sandbox and worker handshake.
-    #[cfg(test)]
-    pub(super) fn available() -> bool {
-        #[cfg(target_os = "linux")]
-        return linux::available();
-        #[cfg(not(target_os = "linux"))]
-        false
-    }
-
     /// Async installation check that never blocks a Tokio worker thread.
     pub(super) async fn available_async() -> bool {
         #[cfg(target_os = "linux")]
@@ -53,7 +44,7 @@ impl Renderer {
 }
 
 fn error(code: &'static str) -> RpcError {
-    use crate::wire::{CONFLICT, NOT_READY};
+    use pa_plugin_protocol::{CONFLICT, NOT_READY};
     let mut error = match code {
         "pdf_preview_source_mismatch" => RpcError::new(CONFLICT, "PDF preview source changed"),
         "pdf_preview_invalid_pdf" => RpcError::invalid_params("PDF source could not be rendered"),
@@ -96,7 +87,7 @@ mod linux {
     };
     use tokio_util::sync::CancellationToken;
 
-    use crate::wire::{MAX_FRAME_BYTES, RpcError};
+    use pa_plugin_protocol::{MAX_FRAME_BYTES, RpcError};
 
     const BWRAP: &str = "/usr/bin/bwrap";
     const PYTHON: &str = "/usr/bin/python3";
@@ -468,11 +459,6 @@ mod linux {
         PROBE_CACHE.get_or_init(ProbeCache::new)
     }
 
-    #[cfg(test)]
-    pub(super) fn available() -> bool {
-        probe_cache().get_or_probe_sync(Instant::now, probe_available)
-    }
-
     pub(super) async fn available_async() -> bool {
         probe_cache()
             .get_or_probe_async(Instant::now, probe_available)
@@ -483,7 +469,7 @@ mod linux {
         let path = worker_path().ok_or_else(unavailable)?;
         let file = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
             .map_err(|_| unavailable())?;
         let meta = file.metadata().map_err(|_| unavailable())?;
@@ -605,9 +591,31 @@ mod linux {
         {
             return Err(malformed());
         }
-        let image = crate::images::inspect(&bytes).map_err(|_| malformed())?;
-        if image.media_type != "image/png" || image.width != png.width || image.height != png.height
-        {
+        // Decode the complete raster under the page limits, including the final
+        // chunk. A worker cannot append another image or return an animation.
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+        let mut decoder = png::Decoder::new_with_limits(
+            &mut cursor,
+            png::Limits {
+                bytes: 16 * 1024 * 1024,
+            },
+        );
+        decoder.set_ignore_text_chunk(true);
+        decoder.set_ignore_iccp_chunk(true);
+        let mut reader = decoder.read_info().map_err(|_| malformed())?;
+        let size = reader
+            .output_buffer_size()
+            .filter(|&n| n <= LIMITS.pixels as usize * 8)
+            .ok_or_else(malformed)?;
+        let mut pixels = vec![0; size];
+        reader.next_frame(&mut pixels).map_err(|_| malformed())?;
+        reader.finish().map_err(|_| malformed())?;
+        let info = reader.info();
+        if info.animation_control.is_some() || info.frame_control.is_some() {
+            return Err(malformed());
+        }
+        drop(reader);
+        if cursor.position() != bytes.len() as u64 {
             return Err(malformed());
         }
         Ok(Rendered {
@@ -906,6 +914,8 @@ mod linux {
             assert!(validate_png(png(&bytes), &source, 2).is_err());
             // Recomputed digest and unchanged IHDR still cannot pass a truncated PNG.
             assert!(validate_png(png(&bytes[..bytes.len() - 12]), &source, 1).is_err());
+            let joined = [bytes.as_slice(), bytes.as_slice()].concat();
+            assert!(validate_png(png(&joined), &source, 1).is_err());
         }
 
         #[tokio::test(start_paused = true)]

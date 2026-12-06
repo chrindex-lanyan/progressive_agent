@@ -4,7 +4,7 @@ use std::{path::Path, time::Instant};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::wire::{CONFLICT, NOT_READY, RpcError};
+use pa_plugin_protocol::{CONFLICT, NOT_READY, RpcError};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -30,41 +30,29 @@ pub(super) struct Converter {
 impl Converter {
     /// Call once at startup. A configured bundle is administrator-trusted code.
     /// Each conversion verifies the executable's reported version and build.
-    pub(super) fn from_environment(workspace: &Path, data_dir: &Path) -> Option<Self> {
+    pub(super) fn from_environment(roots: Option<(&Path, &Path)>) -> Option<Self> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        return linux::from_environment(workspace, data_dir);
+        return linux::from_environment(roots);
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
-            let _ = (workspace, data_dir);
+            let _ = roots;
             None
         }
     }
 
-    /// Transfers the request's capacity and workspace leases to the supervisor.
-    /// A successful caller takes them back to continue with the PDF renderer.
-    pub(super) async fn convert<G: Send + 'static>(
+    pub(super) async fn convert(
         &self,
         format: OfficeFormat,
         source: Vec<u8>,
         expected_sha256: String,
         cancel: CancellationToken,
         deadline: Instant,
-        lease: G,
-    ) -> Result<(Converted, G), RpcError> {
+    ) -> Result<Converted, RpcError> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        return linux::convert(
-            self,
-            format,
-            source,
-            expected_sha256,
-            cancel,
-            deadline,
-            lease,
-        )
-        .await;
+        return linux::convert(self, format, source, expected_sha256, cancel, deadline).await;
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
-            let _ = (format, source, expected_sha256, cancel, deadline, lease);
+            let _ = (format, source, expected_sha256, cancel, deadline);
             Err(error("office_preview_converter_unavailable"))
         }
     }
@@ -116,7 +104,7 @@ mod linux {
     };
     use tokio_util::sync::CancellationToken;
 
-    use crate::wire::RpcError;
+    use pa_plugin_protocol::RpcError;
 
     const BWRAP: &str = "/usr/bin/bwrap";
     const PYTHON: &str = "/usr/bin/python3";
@@ -124,7 +112,7 @@ mod linux {
     const MIN_LIBREOFFICE_VERSION: (u32, u32, u32) = (26, 8, 2);
     const WORKER: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/plugins/python-office-preview/run.py"
+        "/../python-office-preview/run.py"
     ));
     const HEADER: usize = 4096;
     const MAX_BUNDLE_ENTRIES: usize = 25_000;
@@ -398,7 +386,7 @@ mod linux {
         }
         let Ok(file) = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(program.join("versionrc"))
         else {
             return false;
@@ -417,7 +405,7 @@ mod linux {
             && valid_versionrc(&version, path == Path::new(SYSTEM_OFFICE))
     }
 
-    fn safe_bundle_tree(root: &Path) -> Option<()> {
+    fn safe_bundle_tree(root: &Path, root_owned: bool) -> Option<()> {
         let device = fs::symlink_metadata(root).ok()?.dev();
         let mut directories = vec![(root.to_owned(), 0)];
         let mut total = 0;
@@ -426,7 +414,10 @@ mod linux {
                 let path = entry.ok()?.path();
                 let meta = fs::symlink_metadata(&path).ok()?;
                 total += 1;
-                if total > MAX_BUNDLE_ENTRIES || meta.dev() != device {
+                if total > MAX_BUNDLE_ENTRIES
+                    || meta.dev() != device
+                    || (root_owned && meta.uid() != 0)
+                {
                     return None;
                 }
                 if meta.is_symlink() {
@@ -449,17 +440,33 @@ mod linux {
 
     fn configured_bundle(
         path: PathBuf,
-        workspace: &Path,
-        data_dir: &Path,
+        roots: Option<(&Path, &Path)>,
         home: Option<&Path>,
     ) -> Option<PathBuf> {
         if !path.is_absolute() || fs::canonicalize(&path).ok()? != path || !bundle_build(&path) {
             return None;
         }
-        // Reject bidirectional overlap with writable workspace and data trees.
-        for protected in [workspace, data_dir] {
-            let protected = fs::canonicalize(protected).ok()?;
-            if protected.starts_with(&path) || path.starts_with(&protected) {
+        let system = path == Path::new(SYSTEM_OFFICE);
+        let root_owned = roots.is_none() && !system;
+        if let Some((workspace, data)) = roots {
+            for directory in [workspace, data] {
+                let directory = fs::canonicalize(directory).ok()?;
+                if directory.starts_with(&path) || path.starts_with(&directory) {
+                    return None;
+                }
+            }
+        } else if root_owned {
+            // A standalone viewer cannot establish a private bundle's separation
+            // from a worker. Allow only fixed administrator installation roots
+            // whose complete directory chain and contents are administrator-owned.
+            if ![Path::new("/opt"), Path::new("/usr/local")]
+                .iter()
+                .any(|root| path.starts_with(root) && path != **root)
+                || !path.ancestors().all(|directory| {
+                    fs::symlink_metadata(directory)
+                        .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o4022 == 0)
+                })
+            {
                 return None;
             }
         }
@@ -471,13 +478,13 @@ mod linux {
             return None;
         }
         // The distro installation is already mounted read-only under /usr.
-        if path != Path::new(SYSTEM_OFFICE) {
-            safe_bundle_tree(&path)?;
+        if !system {
+            safe_bundle_tree(&path, root_owned)?;
         }
         Some(path)
     }
 
-    pub(super) fn from_environment(workspace: &Path, data_dir: &Path) -> Option<Converter> {
+    pub(super) fn from_environment(roots: Option<(&Path, &Path)>) -> Option<Converter> {
         let path = std::env::var_os("PA_OFFICE_PREVIEW_HOME")
             .map_or_else(|| PathBuf::from(SYSTEM_OFFICE), PathBuf::from);
         let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -485,7 +492,7 @@ mod linux {
             return None;
         }
         Some(Converter {
-            bundle: configured_bundle(path, workspace, data_dir, home.as_deref())?,
+            bundle: configured_bundle(path, roots, home.as_deref())?,
         })
     }
 
@@ -734,34 +741,29 @@ mod linux {
         result
     }
 
-    async fn supervise<G: Send + 'static>(
+    async fn supervise(
         cancel: CancellationToken,
-        lease: G,
         work: impl Future<Output = Result<Converted, RpcError>> + Send + 'static,
-    ) -> Result<(Converted, G), RpcError> {
+    ) -> Result<Converted, RpcError> {
         let guard = cancel.drop_guard();
-        let result = tokio::spawn(async move { Ok((work.await?, lease)) })
-            .await
-            .map_err(|_| malformed())?;
+        let result = tokio::spawn(work).await.map_err(|_| malformed())?;
         let _ = guard.disarm();
         result
     }
 
-    pub(super) async fn convert<G: Send + 'static>(
+    pub(super) async fn convert(
         converter: &Converter,
         format: OfficeFormat,
         source: Vec<u8>,
         digest: String,
         cancel: CancellationToken,
         deadline: Instant,
-        lease: G,
-    ) -> Result<(Converted, G), RpcError> {
+    ) -> Result<Converted, RpcError> {
         let deadline = deadline.min(Instant::now() + TIME_LIMIT);
         check_start(&cancel, deadline)?;
         let worker_cancel = cancel.child_token();
         supervise(
             worker_cancel.clone(),
-            lease,
             run(
                 converter.bundle.clone(),
                 format,
@@ -821,8 +823,9 @@ mod linux {
             // Placing the bundle under `home` (`root`), outside `workspace` and `data`, succeeds.
             let bundle = root.join("independent-converter");
             make_bundle(&bundle);
+            assert!(configured_bundle(bundle.clone(), None, Some(&root)).is_none());
             assert_eq!(
-                configured_bundle(bundle.clone(), &workspace, &data, Some(&root)),
+                configured_bundle(bundle.clone(), Some((&workspace, &data)), Some(&root)),
                 Some(bundle.clone())
             );
             // Any valid hex git buildid is accepted (no exact commit pin).
@@ -832,48 +835,64 @@ mod linux {
             )
             .unwrap();
             assert_eq!(
-                configured_bundle(bundle.clone(), &workspace, &data, Some(&root)),
+                configured_bundle(bundle.clone(), Some((&workspace, &data)), Some(&root)),
                 Some(bundle.clone())
             );
             // Placing the bundle INSIDE workspace or data_dir MUST be rejected (bidirectional).
             let inside_workspace = workspace.join("inside-converter");
             make_bundle(&inside_workspace);
-            assert!(configured_bundle(inside_workspace, &workspace, &data, Some(&root)).is_none());
-            let inside_data = data.join("inside-converter");
-            make_bundle(&inside_data);
-            assert!(configured_bundle(inside_data, &workspace, &data, Some(&root)).is_none());
-            // Workspace or data_dir being inside the bundle MUST also be rejected.
-            make_bundle(&workspace);
-            assert!(configured_bundle(workspace.clone(), &workspace, &data, None).is_none());
             assert!(
-                configured_bundle(bundle.clone(), &workspace, &bundle.join("share"), None)
+                configured_bundle(inside_workspace, Some((&workspace, &data)), Some(&root))
                     .is_none()
             );
+            let inside_data = data.join("inside-converter");
+            make_bundle(&inside_data);
+            assert!(
+                configured_bundle(inside_data, Some((&workspace, &data)), Some(&root)).is_none()
+            );
+            // Workspace or data_dir being inside the bundle MUST also be rejected.
+            make_bundle(&workspace);
+            assert!(
+                configured_bundle(workspace.clone(), Some((&workspace, &data)), None).is_none()
+            );
+            assert!(
+                configured_bundle(
+                    bundle.clone(),
+                    Some((&workspace, &bundle.join("share"))),
+                    None
+                )
+                .is_none()
+            );
             // Bundle matching or enclosing `home` is rejected.
-            assert!(configured_bundle(bundle.clone(), &workspace, &data, Some(&bundle)).is_none());
-            assert!(configured_bundle("relative".into(), &workspace, &data, None).is_none());
+            assert!(
+                configured_bundle(bundle.clone(), Some((&workspace, &data)), Some(&bundle))
+                    .is_none()
+            );
+            assert!(
+                configured_bundle("relative".into(), Some((&workspace, &data)), None).is_none()
+            );
             let alias = root.join("alias");
             symlink(&bundle, &alias).unwrap();
-            assert!(configured_bundle(alias, &workspace, &data, None).is_none());
+            assert!(configured_bundle(alias, Some((&workspace, &data)), None).is_none());
             let escape = bundle.join("share/escape");
             symlink(&data, &escape).unwrap();
-            assert!(configured_bundle(bundle.clone(), &workspace, &data, None).is_none());
+            assert!(configured_bundle(bundle.clone(), Some((&workspace, &data)), None).is_none());
             fs::remove_file(escape).unwrap();
             // Setuid / setgid bits on bundle executables or helper files MUST be rejected.
             let soffice = bundle.join("program/soffice");
             fs::set_permissions(&soffice, fs::Permissions::from_mode(0o4755)).unwrap();
-            assert!(configured_bundle(bundle.clone(), &workspace, &data, None).is_none());
+            assert!(configured_bundle(bundle.clone(), Some((&workspace, &data)), None).is_none());
             fs::set_permissions(&soffice, fs::Permissions::from_mode(0o2755)).unwrap();
-            assert!(configured_bundle(bundle.clone(), &workspace, &data, None).is_none());
+            assert!(configured_bundle(bundle.clone(), Some((&workspace, &data)), None).is_none());
             fs::set_permissions(&soffice, fs::Permissions::from_mode(0o755)).unwrap();
             let extra = bundle.join("share/helper");
             fs::write(&extra, b"helper").unwrap();
             fs::set_permissions(&extra, fs::Permissions::from_mode(0o2644)).unwrap();
-            assert!(configured_bundle(bundle.clone(), &workspace, &data, None).is_none());
+            assert!(configured_bundle(bundle.clone(), Some((&workspace, &data)), None).is_none());
             fs::remove_file(extra).unwrap();
             // Malformed versionrc is still rejected.
             fs::write(bundle.join("program/versionrc"), "buildid=wrong\n").unwrap();
-            assert!(configured_bundle(bundle, &workspace, &data, None).is_none());
+            assert!(configured_bundle(bundle, Some((&workspace, &data)), None).is_none());
         }
 
         #[test]
@@ -894,7 +913,8 @@ mod linux {
             fs::rename(&library, &contents).unwrap();
             symlink("./libmergedlo.so.1", &library).unwrap();
             symlink("libmergedlo.so.1.2", &soname).unwrap();
-            let accepts = || configured_bundle(bundle.clone(), &workspace, &data, None).is_some();
+            let accepts =
+                || configured_bundle(bundle.clone(), Some((&workspace, &data)), None).is_some();
             assert_eq!(
                 (bundle_build(&bundle), accepts()),
                 (true, true),
@@ -1107,8 +1127,9 @@ mod linux {
             let (stopping_tx, stopping) = oneshot::channel();
             let (finish, cleanup) = oneshot::channel();
             let (lease, mut released) = oneshot::channel::<()>();
-            let caller = tokio::spawn(supervise(cancel.clone(), lease, {
+            let caller = tokio::spawn(supervise(cancel.clone(), {
                 async move {
+                    let _held_resource = lease;
                     started_tx.send(()).unwrap();
                     cancel.cancelled().await;
                     stopping_tx.send(()).unwrap();

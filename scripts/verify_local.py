@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 STANDARD_PROFILES = ("fast", "unit", "browser", "optional")
-PROFILES = (*STANDARD_PROFILES, "optional-docs", "optional-office")
+PROFILES = (*STANDARD_PROFILES, "portable", "optional-docs", "optional-office")
 
 
 def _cargo() -> list[str]:
@@ -27,8 +27,9 @@ def _python() -> list[str]:
 
 
 def _node_tests() -> list[str]:
-    tests = sorted((ROOT / "plugins/webui/tests/frontend").glob("*.test.mjs"))
-    return ["node", "--test", *(str(path) for path in tests)]
+    # Let Node expand the glob. Enumerating absolute paths exceeds Windows'
+    # process command-line limit in deeper checkouts.
+    return ["node", "--test", "plugins/webui/tests/frontend/*.test.mjs"]
 
 
 def _browser_modules() -> list[str]:
@@ -51,16 +52,26 @@ def profile_commands(profile: str, *, rust_ignored_only: bool = False) -> list[t
             ),
             ("docs", [*python, str(ROOT / "scripts/check_docs.py")]),
         ]
+    webui = [("webui frontend", _node_tests()),
+             ("webui rendering", ["node", str(ROOT / "scripts/test_ui_rendering.js")])]
+    deepseek = ("python deepseek plugin", [*python, str(ROOT / "plugins/python-deepseek/test_plugin.py")])
+    if profile == "portable":
+        return [
+            ("docs", [*python, str(ROOT / "scripts/check_docs.py")]),
+            *webui,
+            ("python verification tools", [*python, "-m", "unittest", "scripts.test_verify_local",
+                                          "scripts.test_measure_webui_assets", "scripts.test_plugin_boundaries"]),
+            deepseek,
+        ]
     if profile == "unit":
         return [
             (
                 "rust all-targets",
                 [*cargo, "test", "--offline", "--locked", "--workspace", "--all-targets", "--", "--test-threads=2"],
             ),
-            ("webui frontend", _node_tests()),
-            ("webui rendering", ["node", str(ROOT / "scripts/test_ui_rendering.js")]),
+            *webui,
             ("python scripts", [*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"]),
-            ("python deepseek plugin", [*python, str(ROOT / "plugins/python-deepseek/test_plugin.py")]),
+            deepseek,
         ]
     if profile == "browser":
         return [
@@ -110,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         choices=(*PROFILES, "all"),
         default=None,
-        help="profile to run; repeatable; all excludes opt-in plugin profiles; default fast",
+        help="profile to run; repeatable; portable runs on Linux and Windows; default fast",
     )
     parser.add_argument("--dry-run", action="store_true", help="print commands without running them")
     args = parser.parse_args(argv)

@@ -47,7 +47,7 @@ Bash、项目测试和后台命令从 `/usr/bin/bwrap` 启动。运行账号需�
 - `plugins/webui/`：**唯一预置 Web UI**（Rust 实现，原生 HTML/CSS/JS 编译时嵌入二进制，运行时不依赖 Python 或 Node）。
 - `plugins/python-deepseek/`：Python 3 标准库实现的 DeepSeek 模型传输与网页搜索插件。
 - `plugins/python-documents/`：可选 DOCX/XLSX/PPTX/PDF 解析与编辑插件（独立虚拟环境 + `bwrap` 隔离）。
-- `plugins/python-pdf-preview/` & `plugins/python-office-preview/`：可选单页预览 worker（后者源码在编译期直接嵌入 Core 二进制）。
+- `plugins/python-pdf-preview/` & `plugins/python-office-preview/`：可选单页预览 worker（由 WebUI 插件调用，Office worker 源码编入 WebUI）。
 
 ### 1.3 编译并启动 Debug Core
 
@@ -146,7 +146,7 @@ export PA_DEBUG_UI_TOKEN
 
 ### 4.1 文档插件（DOCX / XLSX / PPTX / PDF 读取、上传校验与副本写入）
 
-- 插件目录：`plugins/python-documents/`，依赖版本见 [requirements.txt](../plugins/python-documents/requirements.txt)。
+- 模型要解析或编辑 DOCX、XLSX、PPTX 或 PDF 时，用运行模型工具的账号执行 `python3 scripts/setup_documents.py tools`，检查依赖清单后确认。默认虚拟环境为 `~/.local/share/progressive-agent/document-tools`。显式的 `tools.document_python` 优先。以下是手工建立隔离开发环境的等价方式。[依赖清单](../plugins/python-documents/requirements.txt)
 - 强制要求 `/usr/bin/bwrap`（root 所有、非符号链接、无 setuid/setgid、不可组/他人写入）与非特权 user/mount/net/PID namespace；虚拟环境解释器底层的真实 Python 须位于 `/usr` 下。
 
 ~~~bash
@@ -170,20 +170,19 @@ TMPDIR="$PWD/tmp" PA_DOCUMENT_TEST_PYTHON="$PWD/tmp/document-plugin-env/bin/pyth
 
 ### 4.2 PDF 单页预览
 
-- 插件目录：`plugins/python-pdf-preview/`，使用系统 `/usr/bin/python3` + `/usr/bin/bwrap`，不共用 `document_python`。
+- 默认从 WebUI 点原件交给本机系统应用打开。仅需要内置逐页预览时，在运行 WebUI 的 Linux 主机执行 `python3 scripts/setup_documents.py pdf`。该命令先列出将安装的组件，确认才执行。Debian 系支持 apt；其他发行版可按提示选对应软件包。
 - 需要系统安装 PyGObject、Cairo/pycairo、字体和 **Poppler GLib `23.12.0` 或更高版本**（默认不再固定补丁版本，见 [DEF-TOOL-07](defects.md)）。 系统解释器须能加载 Poppler 的 GObject 类型库。本机 Debian 对应的包为 `gir1.2-poppler-0.18`。
 
 ~~~bash
 TMPDIR="$PWD/tmp" /usr/bin/python3 -I -B plugins/python-pdf-preview/test_plugin.py
-TMPDIR="$PWD/tmp" PA_DOCUMENT_TEST_FIXTURES="$PWD/tmp/document-fixtures" \
-  cargo test --offline --locked --lib pdf_preview -- --include-ignored --test-threads=2
+cargo test --offline --locked -p pa-webui --lib preview
 ~~~
 
 <a id="office-preview-plugin"></a>
 
 ### 4.3 Office 单页预览（DOCX / XLSX / PPTX）
 
-- 依赖上述 PDF 预览环境；启动 Core 前通过环境变量 `PA_OFFICE_PREVIEW_HOME` 指向管理员解包好的 **LibreOffice `26.8.2` 或更高版本**（Linux x86_64；默认接受 `versionrc` 中 7–64 位十六进制 build ID）的绝对路径。目录不可为符号链接或允许组/他人写入，也请勿放在工作区或数据目录内。
+- 内置 Office 页面预览在 WebUI 主机上复用 PDF 渲染，并使用 LibreOffice 26.8.2 或更新版本。Debian 系运行 `python3 scripts/setup_documents.py office` 并确认后可使用标准 `/usr/lib/libreoffice` 安装。采用自备安装时设置 `PA_OFFICE_PREVIEW_HOME`。宿主管理的 WebUI 还需在 `[ingress].env_allowlist` 加入同名变量，再重启。显式的版本或 build ID 限制也通过该名单传入。共享工作台可用管理员管理的 `/opt` 或 `/usr/local` 下的安装。
 - bundle 中的 `.so` / `.so.*` 可使用同目录的相对链接（可串联，最终须是普通文件）。绝对路径、跨目录或损坏的链接，以及可执行文件入口和配置的软链仍不接受。
 - 详细边界与限额见 [文档与预览契约](implementation/workspace-tools.md#documents)。
 
@@ -479,7 +478,7 @@ python3 scripts/license_inventory.py --export target/third-party-licenses.tar.gz
 | `src/storage.rs`、`src/storage/`、`src/journal.rs` | 单写者 `instance.lock`、SQLite（schema 37）+ 每会话 JSONL（v2）+ 不可变资产、离线维护 |
 | `src/providers/`、`src/provider_settings.rs` | DeepSeek / OpenAI Chat / Responses / Anthropic 四协议适配、SSE 流、续接与模型发现 |
 | `src/compaction.rs`、`src/projection.rs`、`src/bundle.rs`、`src/exports.rs` | L1/L2 上下文压缩、纯冻结回放、Full/Metadata 导出包构建与零信任校验 |
-| `src/tools.rs`、`src/tools/`、`src/web_read.rs`、`src/remote_ssh.rs`、`src/pdf_preview/` | 文件/编辑/搜索/命令、`bwrap` 工作区沙箱、静态网页读取、SSH 工具与文档/页面预览桥 |
+| `src/tools.rs`、`src/tools/`、`src/web_read.rs`、`src/remote_ssh.rs`、`plugins/webui/src/preview/` | 文件/编辑/搜索/命令、`bwrap` 工作区沙箱、静态网页读取、SSH 工具与文档/页面预览桥 |
 | `src/kb.rs`、`src/kb/`、`src/history_access.rs`、`src/history_access/` | 工作区/全局两级知识库、提案合并与跨会话/附加根内存授权 |
 | `plugins/webui/` | 唯一预置 WebUI（Rust HTTP/WS 服务 + 75 个嵌入的原生静态前端文件，无构建链） |
 | `crates/plugin-protocol/` | 共享 JSON-RPC 2.0 协议定义与回环 HMAC 握手（1 MiB 单帧、64 批项上限） |

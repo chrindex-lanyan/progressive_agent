@@ -39,7 +39,7 @@ Linux 本地 `command.execute` 和 `job.start` 只有实际隔离成功准备且
 
 Core 在 session.transcript 的完整消息上生成 artifact_display（version=1、tool、items），再截断正文预览；消息已转存资产时同样有效。仅接纳匹配 intent/started 的主结果及规范化顶层 artifacts，排除用户/模型文本、嵌套引用、成员和迟到结果。每个结果最多 128 个引用，单资产最多 16 MiB。下载名由 Core 生成，未知类型使用 .bin；文档来源路径仅显示。
 
-WebUI 需要 session.transcript.artifacts 与 session.asset 能力。点击“准备下载”后按 48 KiB 分页，核对大小、连续游标、结束标记和整份 SHA-256，再提供下载链接；不自动读取或重试。文本可显式预览至多前 32 KiB。优先用配对 `file.read` 的路径后缀显示基础 Markdown 或 JSON、sh/bash、bat/cmd、PowerShell、Python 的轻量高亮；后缀不可确认时按纯文字显示。这仅改变 WebUI 展示，不影响 Core 校验、下载文件名或字节，不执行文档脚本。PDF 及 Office 另有下述受限页面预览。一次只保留一个下载对象，取消、切换会话、重连、退出、能力降级或卡片移除时释放；迟到响应不能恢复旧内容。
+WebUI 从成果卡或会话附件卡取得选中原件。PDF、DOCX、XLSX、PPTX 点“下载到本机打开”，WebUI 分页取回并核对完整文件，再把带有原格式和扩展名的下载交给操作者的浏览器。浏览器可按本机设置用默认程序打开，也可从下载列表打开。此操作无需文档解析库、Poppler 或 LibreOffice。文本仍可预览前 32 KiB。切换会话、退出或取消时释放浏览器对象。
 
 下载和页面预览面向已登录操作者。[模型历史产物读取](sessions.md#history-grants)继续受独立授权及文本范围限制。[会话文档](sessions.md#document-input)的上传原件可独立下载，也可按配置[预览页面](#input-document-previews)。附加根文档可在主会话[独立授权解析](#attached-root-documents)。附加根图片见[独立图片授权](#attached-root-images)；文档和图片的成员与跨会话授权仍在 H-07。
 
@@ -49,21 +49,21 @@ WebUI 需要 session.transcript.artifacts 与 session.asset 能力。点击“�
 
 渲染依赖就绪时，活动主会话的 PDF 成果卡提供“预览 PDF”，每次显示一页，支持前后页和页码跳转。读取执行时保存的不可变 PDF，不重新打开工作区路径。Office 文件另有可选页面预览。预览用于查看页面，不保证与其他阅读器完全一致；完整内容以下载原件为准。
 
-Core 公开 `session.artifact.preview` 与 `session.artifact.preview.cancel` 两个操作者 RPC，不新增模型工具。预览请求必须包含 `preview_id`、`session_id`、`event_id`、`artifact_index`、`expected_sha256` 和从 1 起算的 `page`。来源须为当前工作区中有效主结果的顶层 PDF 资产：document.inspect 已完成且无写入效果，或 document.write 已确认创建；结果格式、来源、大小与摘要必须一致。任意资产摘要、工作区路径、模型消息或嵌套引用不能充当来源证明。归档/删除会话和不可执行工作区不接受新预览。
+WebUI 在已认证的工作区连接上处理 `session.artifact.preview`、`session.artifact.office_preview`、`session.input.documents.preview` 和取消。WebUI 向同一工作区 Core 调用 `session.document.source`，用会话和上传文档 ID 或工具事件及成果序号确认所选原件，再用 `session.asset` 分页取得字节。Core 提供的来源信息为摘要、字节数与媒体类型。图片查看也由 WebUI 使用普通资产读取完成。
 
-回复返回相同请求绑定、源摘要、页码/总页数、PNG 的尺寸、字节数、摘要及 Base64 数据。Core 与 WebUI 均校验绑定和图片边界；WebUI 只显示 PNG，不嵌入 PDF 阅读器。PNG 仅在本次请求和当前页面中存在，不写入会话日志、持久资产或导出包。
+WebUI 调用独立的 Python 展示 worker，向浏览器返回所选页的 PNG，包含原件与页码、总页数、尺寸和结果摘要。展示完成前再次确认选中的来源仍可读取。页面图只存在于此次查看中。模型理解图片、模型读写文档和操作者查看原件分别使用各自的接口。
 
 | 边界 | 当前限制 |
 | --- | --- |
 | 输入与页面 | PDF 最多 8 MiB、1000 页；每次渲染一页 |
 | 图片 | 最长边 1600 像素、150 万像素、PNG 512 KiB；白底、等比缩放，每点最多 2 像素 |
-| 执行 | 请求期限 10 秒，排队、等待存储锁及读取来源共享其中 2 秒；worker 最多 4 秒 CPU、512 MiB 地址空间、32 个文件描述符，禁止文件写入 |
+| 执行 | PDF 成果请求期限 10 秒，Office 和上传文档请求最多 32 秒。每个有效浏览器登录同时处理一个预览，一个 WebUI 进程同时处理两个。转换和渲染子进程沿用各自的资源限额。 |
 | 并发 | 全局 2 个、每逻辑客户端 1 个；忙时立即返回，不排队、不自动重试 |
 | 协议 | 不接受批量调用或通知；小 JSON 请求头后传有界原始 PDF，PNG 回复小于接入帧上限 |
 
-请求绑定逻辑客户端，取消必须来自同一客户端。先到的取消标记保留至多 10 秒，每客户端最多 4 个、全局 64 个。命中运行中请求时，取消回复等待其释放名额；进程回收和图片校验结束前仍占并发名额，等待超过原期限会返回超时。关闭、换页、切会话、退出、通知断开、能力下降或卡片移除都会立即清图；未结束或结果不明的请求另发取消，迟到回复不能恢复旧图。客户端关闭、接入实例回收、会话生命周期变更及 Core 停机同步取消在途请求。预览期间持有工作区租约，工作区归档返回忙；会话归档则取消对应预览。其他客户端发来的当前会话归档/删除通知会立即撤下页面，迟到的 active 通知不能恢复。
+请求绑定浏览器登录、工作区与选中的会话。换页、切会话、退出或关闭卡片时清除旧页面并取消待处理的任务。WebUI 为先到的取消最多保留 10 秒，每个登录至多 4 条。进行中的任务在展示子进程结束后释放名额。
 
-Linux 渲染桥用固定系统 Python 和 bubblewrap 启动独立 worker，冻结插件源码，清空环境，使用独立用户、挂载、网络和 PID 命名空间；只读挂载系统运行目录及字体，不挂载工作区或用户目录。没有隔离环境时不回退为直接渲染。`system.info` 只做安装入口检查；每次请求握手核对 worker 名称、渲染器/转换器版本与限额，并拒绝 worker 自行声明已具备 OS 沙箱（`os_sandbox=true` 按协议错误处理）。握手中的 `os_sandbox` 字段恒为 `false`，只表示 worker 不自证隔离，不是隔离证据；隔离由 Core 用固定的 bwrap 参数启动并成功建立命名空间保证。依赖或启动未就绪时返回明确失败，下载仍可用。部署见[开发指南](../development.md#pdf-preview-plugin)。
+Linux 的 WebUI 使用系统 Python 和 bubblewrap 启动按页渲染的展示 worker，仅向其提供所需运行目录、字体与选中原件。普通 Core 启动和纯 Core 的 `system.info` 完全独立于展示依赖。WebUI 只在来源读取可用且相应展示插件就绪时向浏览器公布内置预览。
 
 <a id="office-preview"></a>
 
@@ -71,9 +71,9 @@ Linux 渲染桥用固定系统 Python 和 bubblewrap 启动独立 worker，冻�
 
 部署可选转换器后，活动主会话的 DOCX、XLSX、PPTX 成果卡可显式预览一页。预览由格式转换生成，排版、字体和分页可能与原文件不同，完整内容可下载原件。转换失败时仍可下载。
 
-操作者 RPC `session.artifact.office_preview` 沿用 [PDF 预览](#pdf-preview)的请求、PNG 回复、取消和生命周期边界。来源仅接受 `document.inspect` 原件或 `document.write` 已确认创建的顶层 Office 资产。格式从已保存的结果与资产元数据推导，客户端不传 `format` 或 `path`。请求与回复的源摘要始终绑定保存的 OOXML 原件或副本。预览与 PDF 共用每客户端 1 个、全局 2 个名额，单请求最多 32 秒，其中转换最多 20 秒。源文件与中间 PDF 各最多 8 MiB，页面和 PNG 限额沿用 PDF 预览。工作区原路径后续变化不会影响预览来源。
+WebUI 的 `session.artifact.office_preview` 复用选中成果的会话、事件、序号和原件摘要。DOCX、XLSX 和 PPTX 的类型从对应原件确定。读取内容和参数由既有文档操作保存；浏览器可以选择页号。
 
-固定版本转换器在独立隔离进程中把 OOXML 转成中间 PDF，复用 PDF worker 输出 PNG。转换禁用宏执行，拒绝识别到的活动组件和外部关系。中间文件仅留在私有临时区或内存，既不成为会话资产，也不进入导出。预览用于查看页面，不提供 Office 格式保真或文件消毒保证。依赖与启动配置见[开发指南](../development.md#office-preview-plugin)。
+可选的 LibreOffice 转换器在独立进程中生成中间 PDF，PDF worker 再生成 PNG。中间文件只用于本次显示。用 `python3 scripts/setup_documents.py office` 可查看主机安装计划并决定是否执行。[可选依赖](../development.md#office-preview-plugin)
 
 <a id="image-uploads"></a>
 

@@ -61,7 +61,7 @@
 
 因此不能用target_os=linux就把OpenHarmony当桌面Linux，也不能仅用target_env=musl覆盖所有musl体系平台。PlatformBackend需要同时考虑目标ABI与实际能力探测；cfg(unix)不证明文件、锁、进程、权限或路径布局完全相同。
 
-当前[ToolHost](../../src/tools.rs)的条件编译会选中 Linux 分支，是否满足 OHOS 的 ABI、文件和进程要求仍待 SDK 构建与实机验证，不能仅凭未测判为缺实现。[Office 转换器](../../src/pdf_preview/converter.rs)则明确只启用 Linux x86_64，是已确认的组件适配缺口。完整范围仍须保留插件运行依赖。
+当前[ToolHost](../../src/tools.rs)的条件编译会选中 Linux 分支，是否满足 OHOS 的 ABI、文件和进程要求仍待 SDK 构建与实机验证，不能仅凭未测判为缺实现。[Office 转换器](../../plugins/webui/src/preview/converter.rs)则明确只启用 Linux x86_64，是已确认的组件适配缺口。完整范围仍须保留插件运行依赖。
 
 <a id="prerequisites"></a>
 

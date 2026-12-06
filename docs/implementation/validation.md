@@ -96,6 +96,6 @@
 | 范围 | 历史结果（早期 2026-11-21～25 交付批次） | 当前注意 |
 | --- | --- | --- |
 | **Linux x86_64 GNU / musl 显式 RC 归档** | 均完成打包、`readelf` 核验（musl 静态 PIE 无 `PT_INTERP`/`DT_NEEDED`；GNU 依赖 `GLIBC_2.34`）、解包启动、固定双任务模拟基线与 Firefox 回归 | 对应早期提交快照，后续 schema 已升至 36；[DEF-GATE-01/02/05](../defects.md) 已于本轮修复，发布前需按当前提交重新打包验收 |
-| **可选文档插件与 PDF 预览** | 在 Linux x86_64（Python + Poppler 23.12.0 + `bwrap`）下完成文档插件测试、PDF worker 测试、Core ignored 集成与成果/上传 Firefox 专项 | 本轮已放宽 Poppler / LibreOffice 固定版本与 build ID 锁死（`DEF-TOOL-07`），但本机仍未配置 `PA_OFFICE_PREVIEW_HOME` LibreOffice 运行环境，Office 预览完整链路尚未真机实跑 |
+| **可选文档插件与 PDF 预览** | 在 Linux x86_64（Python + Poppler 23.12.0 + `bwrap`）下完成文档插件测试、PDF worker 测试、WebUI 展示引擎及已登录的成果/上传浏览器专项 | 本轮已放宽 Poppler / LibreOffice 固定版本与 build ID 锁死（`DEF-TOOL-07`），但本机仍未配置 `PA_OFFICE_PREVIEW_HOME` LibreOffice 运行环境，Office 预览完整链路尚未真机实跑 |
 | **受限真实 DeepSeek S1** | 早期对 Core 原生传输执行过一次受限实连（管理 GET、单段对话、重启与重置） | 不覆盖 DeepSeek Python 插件、Search、其余 3 种协议、长任务质量或费用基线 |
 | **真实固定任务基线准备** | 已核对公开模型与费率口径，完成版本 4 离线预检与本地模拟执行器验证 | 真实账号授权、硬支出限额与真实执行均为 **0 次**；操作步骤见 [开发指南](../development.md#real-baseline-operator-checklist) |

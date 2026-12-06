@@ -4,6 +4,7 @@
 //! describe already consumed data and must be rehydrated from verified audit
 //! before model admission; they never restore a Grant.
 pub(crate) mod managed_text;
+pub(crate) mod shared_context;
 use crate::image_uploads;
 use crate::remote_ssh::{CapturedRemoteSsh, RemoteSshGrant, RemoteSshSource};
 use crate::wire::{self, RpcError};
@@ -117,6 +118,7 @@ pub(crate) enum SourcePermission {
     Session(SessionSource),
     WorkspaceText(WorkspaceTextSource),
     ManagedText(ManagedTextSource),
+    SharedContext(shared_context::ReceiptSource),
     Root(RootSource),
     RootDocument(RootDocumentSource),
     RootImage(RootImageSource),
@@ -189,6 +191,7 @@ impl SourcePermission {
             Self::Session(s) => Some(s.source_workspace_id.unwrap_or(current)),
             Self::WorkspaceText(s) => Some(s.workspace_id),
             Self::ManagedText(s) => Some(s.source_workspace),
+            Self::SharedContext(s) => Some(s.source.source_workspace_id),
             Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
@@ -212,6 +215,7 @@ impl SourcePermission {
             ),
             Self::WorkspaceText(_)
             | Self::ManagedText(_)
+            | Self::SharedContext(_)
             | Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
@@ -227,7 +231,7 @@ impl SourcePermission {
             Self::Session(s) => Some(s.session_id),
             Self::WorkspaceText(s) => Some(s.workspace_text_session_id),
             // The foreign worker owns that session. It is never a local history lookup.
-            Self::ManagedText(_) => None,
+            Self::ManagedText(_) | Self::SharedContext(_) => None,
             Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
@@ -257,6 +261,7 @@ impl SourcePermission {
                     && s.workspace_text_session_id != consumer
             }
             Self::ManagedText(s) => s.valid(workspace, consumer),
+            Self::SharedContext(s) => s.valid(workspace, consumer),
             Self::Root(r) => r.valid_for(workspace),
             Self::RootDocument(source) => source.root.valid_for(workspace),
             Self::RootImage(source) => {
@@ -368,6 +373,7 @@ struct Changes {
 #[derive(Default)]
 struct State {
     managed: BTreeMap<Uuid, managed_text::ManagedGrant>,
+    context: BTreeMap<Uuid, shared_context::Grant>,
     grants: Vec<HistoryGrant>,
     model_kb: global_kb::ModelKbState,
     remote_ssh: crate::remote_ssh::Registry,
@@ -420,6 +426,7 @@ fn denied(code: &'static str) -> RpcError {
 #[derive(Default)]
 pub(crate) struct HistoryAccess {
     state: Mutex<State>,
+    pub(crate) workbench_route: OnceLock<Uuid>,
     image_upload_changed: tokio::sync::Notify,
     image_upload_sweeper: std::sync::atomic::AtomicBool,
     notifications: Option<tokio::sync::broadcast::Sender<wire::CoreEvent>>,
@@ -745,6 +752,7 @@ impl HistoryAccess {
     pub(crate) fn new(notifications: tokio::sync::broadcast::Sender<wire::CoreEvent>) -> Self {
         Self {
             state: Mutex::new(State::default()),
+            workbench_route: OnceLock::new(),
             image_upload_changed: tokio::sync::Notify::new(),
             image_upload_sweeper: std::sync::atomic::AtomicBool::new(false),
             notifications: Some(notifications),
@@ -1612,6 +1620,12 @@ impl HistoryAccess {
                         source: SourcePermission::Session(source.clone()),
                     });
                 }
+                SourcePermission::SharedContext(receipt) => {
+                    if !receipt.valid(workspace, consumer) {
+                        return Err(denied("shared_context_wrong_recipient"));
+                    }
+                    // This recipient keeps previously delivered text. A fresh page needs a live grant.
+                }
                 SourcePermission::ManagedText(item) => {
                     let (&grant_id, _) = state
                         .managed
@@ -1855,6 +1869,7 @@ impl HistoryAccess {
     pub(crate) fn clear_client(&self, creator: Uuid) {
         if let Ok(mut state) = self.state.lock() {
             state.managed.retain(|_, grant| grant.creator != creator);
+            state.context.retain(|_, grant| grant.creator != creator);
             state.image_uploads.clear_client(creator);
             state
                 .grants
@@ -1876,6 +1891,7 @@ impl HistoryAccess {
     pub(crate) fn clear(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.managed.clear();
+            state.context.clear();
             state.image_uploads.clear();
             state.grants.clear();
             state.changes.clear();
@@ -2017,6 +2033,9 @@ impl LifecycleFence {
         state
             .managed
             .retain(|_, grant| grant.source.receiving_session != self.session);
+        state
+            .context
+            .retain(|_, g| g.source.receiving_session != self.session);
         let removed: Vec<_> = state
             .grants
             .iter()

@@ -314,6 +314,14 @@ impl RuntimeService {
         if super::root_tools::NAMES.contains(&slot.name.as_str()) {
             return super::root_tools::call(self, session, run, step, slot, args).await;
         }
+        if matches!(
+            slot.name.as_str(),
+            crate::history_access::shared_context::OPEN
+                | crate::history_access::shared_context::GET
+        ) {
+            return super::shared_context::call(self, session, run, step, slot, snapshot, args)
+                .await;
+        }
         if super::history_tools::NAMES.contains(&slot.name.as_str()) {
             return super::history_tools::call(self, session, run, step, slot, snapshot, args)
                 .await;

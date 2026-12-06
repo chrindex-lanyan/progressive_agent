@@ -1,6 +1,7 @@
 //! Private supervisor calls for a human-approved download between two fixed-workspace workers.
 use super::*;
 use crate::history_access::managed_text::{ManagedTextRoute, ManagedTextSource};
+use crate::history_access::shared_context::{Cursor, Lifetime, ReceiptSource, Source};
 use crate::storage::{AssetParticipant, WorkbenchAsset, WorkbenchSource};
 use base64::Engine;
 
@@ -21,6 +22,27 @@ enum Action {
         expected_sha256: String,
         #[serde(default)]
         model_text: bool,
+    },
+    ContextApproval {
+        approval_id: Uuid,
+    },
+    ContextBind {
+        approval_id: Uuid,
+        source_workspace_id: Uuid,
+        source_session_id: Uuid,
+        route: ManagedTextRoute,
+        lifetime: Lifetime,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        #[serde(default)]
+        reason: String,
+    },
+    ContextRevoke {
+        grant_id: Uuid,
+    },
+    ContextOpen,
+    ContextPage {
+        through_seq: String,
+        cursor: Cursor,
     },
     ModelBind {
         source: ManagedTextSource,
@@ -47,6 +69,19 @@ enum Action {
         asset: WorkbenchAsset,
     },
 }
+fn context_unavailable() -> RpcError {
+    RpcError::new(wire::CONFLICT, "context approval is no longer pending")
+}
+fn context_approval(
+    store: &Storage,
+    session: Uuid,
+    id: Uuid,
+) -> Result<crate::journal::ApprovalRecord, RpcError> {
+    store
+        .approval_in_session(session, id)?
+        .filter(|r| r.status == "pending" && Source::from_plan(&r.request["plan"]).is_some())
+        .ok_or_else(context_unavailable)
+}
 fn current_source(
     store: &Storage,
     session: Uuid,
@@ -72,6 +107,22 @@ impl Core {
         let history = self.history_access.clone();
         let stopping = self.stopping.clone();
         let generation = history.prepare_generation()?;
+        let binding = if let Action::ContextBind {
+            approval_id,
+            reason,
+            ..
+        } = &req.action
+        {
+            Some((
+                self.runtime()?.clone(),
+                req.client_ref,
+                req.session_id,
+                *approval_id,
+                reason.clone(),
+            ))
+        } else {
+            None
+        };
         let execute = move || -> Result<Value, RpcError> {
             let check = || {
                 if stopping.load(Ordering::Acquire)
@@ -93,6 +144,73 @@ impl Core {
             let participant = store.asset_participant(req.session_id, req.prior.as_ref())?;
             match req.action {
                 Action::Check => Ok(json!({"participant":participant})),
+                Action::ContextApproval { approval_id } => {
+                    let record = context_approval(&store, req.session_id, approval_id)?;
+                    let source = Source::from_plan(&record.request["plan"])
+                        .ok_or_else(context_unavailable)?;
+                    Ok(
+                        json!({"participant":participant,"source_workspace_id":source.source_workspace_id,"source_session_id":source.source_session_id}),
+                    )
+                }
+                Action::ContextBind {
+                    approval_id,
+                    source_workspace_id,
+                    source_session_id,
+                    route,
+                    lifetime,
+                    expires_at,
+                    ..
+                } => {
+                    let record = context_approval(&store, req.session_id, approval_id)?;
+                    let source = Source {
+                        source_workspace_id,
+                        source_session_id,
+                    };
+                    if Source::from_plan(&record.request["plan"]) != Some(source) {
+                        return Err(context_unavailable());
+                    }
+                    let source = ReceiptSource {
+                        receiving_workspace: store.get_session(req.session_id)?.workspace_id,
+                        receiving_session: req.session_id,
+                        source,
+                    };
+                    check()?;
+                    history.bind_context(
+                        req.client_ref,
+                        approval_id,
+                        record.call_id,
+                        source,
+                        route,
+                        lifetime,
+                        expires_at,
+                    )?;
+                    Ok(json!({"participant":participant}))
+                }
+                Action::ContextRevoke { grant_id } => {
+                    history.revoke_context(req.client_ref, grant_id);
+                    Ok(json!({"participant":participant}))
+                }
+                Action::ContextOpen => {
+                    let (_, through_seq) = store.event_tail(req.session_id, 1)?;
+                    check()?;
+                    Ok(json!({"participant":participant,"through_seq":through_seq}))
+                }
+                Action::ContextPage {
+                    through_seq,
+                    cursor,
+                } => {
+                    store.ensure_history_access_dependencies(&history, req.session_id)?;
+                    let originals_only = history.has_dependencies(req.session_id);
+                    let page = store.shared_context_page(
+                        req.session_id,
+                        &through_seq,
+                        &cursor,
+                        originals_only,
+                        &check,
+                    )?;
+                    check()?;
+                    Ok(json!({"participant":participant,"page":page}))
+                }
                 Action::Source {
                     source,
                     expected_sha256,
@@ -217,8 +335,20 @@ impl Core {
                 }
             }
         };
-        tokio::task::spawn_blocking(execute)
+        let reply = tokio::task::spawn_blocking(execute)
             .await
-            .map_err(|_| internal())?
+            .map_err(|_| internal())??;
+        if let Some((runtime, client, session, approval, reason)) = binding {
+            let decision = runtime.approve_context(session, approval, reason).await;
+            if !decision
+                .as_ref()
+                .is_ok_and(|reply| reply["effective"] == true)
+            {
+                self.history_access.revoke_context(client, approval);
+                return Err(context_unavailable());
+            }
+            return decision;
+        }
+        Ok(reply)
     }
 }

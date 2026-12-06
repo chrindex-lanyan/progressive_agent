@@ -405,6 +405,24 @@ impl RuntimeService {
                 }
             }
         }
+        if !read_only
+            && !step.approval_only
+            && step.model.capabilities.tools
+            && self
+                .history_access
+                .get()
+                .is_some_and(|a| a.workbench_route.get().is_some())
+        {
+            for (name, definition) in super::shared_context::definitions() {
+                if layout
+                    .protected_tool_names
+                    .as_ref()
+                    .is_none_or(|names| names.contains(wire_tool_name(name)))
+                {
+                    registry.push(definition);
+                }
+            }
+        }
         let tools = layout.wire_tools(registry.clone());
         #[cfg(test)]
         let tools = legacy_prefix_fixture::apply_tools(session, tools);

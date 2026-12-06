@@ -57,6 +57,7 @@ mod recall_tools;
 pub(crate) mod root_image_tools;
 mod root_rules;
 mod root_tools;
+mod shared_context;
 mod ssh_tools;
 mod subagent;
 pub use progress::CAPABILITIES as PROGRESS_CAPABILITIES;

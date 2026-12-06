@@ -1484,6 +1484,19 @@ impl Core {
         self.begin_shutdown();
     }
 
+    pub(crate) fn bind_workbench_route(&self, workspace: Uuid) -> Result<(), RpcError> {
+        if workspace.is_nil()
+            || *self
+                .history_access
+                .workbench_route
+                .get_or_init(|| workspace)
+                != workspace
+        {
+            return Err(RpcError::invalid_params("worker workspace route changed"));
+        }
+        Ok(())
+    }
+
     /// Install the host-owned settings source before a managed worker activates.
     pub(crate) fn install_workbench_settings(
         &self,

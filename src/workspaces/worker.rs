@@ -407,6 +407,7 @@ impl Worker {
             .request_with_timeout(
                 "workbench.forward",
                 json!(WorkspaceForward {
+                    workspace_id: Some(self.route_id),
                     client_ref: client.reference,
                     request,
                     team_enabled_by_default,

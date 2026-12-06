@@ -47,8 +47,16 @@ pub(crate) struct ManagedTextRoute {
     pub(crate) workspace_id: Uuid,
 }
 impl ManagedTextRoute {
-    #[cfg(target_os = "linux")]
     fn request(&self, range: Option<(usize, usize)>) -> Result<Value, RpcError> {
+        self.supervisor("workbench.worker.model_text", "range", json!(range))
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn supervisor(
+        &self,
+        method: &'static str,
+        key: &'static str,
+        argument: Value,
+    ) -> Result<Value, RpcError> {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::os::unix::net::UnixStream;
         use std::time::Duration;
@@ -73,8 +81,9 @@ impl ManagedTextRoute {
             .set_write_timeout(timeout)
             .map_err(|_| unavailable())?;
         let mut stream = BufReader::new(stream);
-        let request = json!({"jsonrpc":"2.0","id":1,"method":"workbench.worker.model_text",
-            "params":{"owner":self.owner,"operation_id":self.operation_id,"workspace_id":self.workspace_id,"range":range}});
+        let mut request = json!({"jsonrpc":"2.0","id":1,"method":method,
+            "params":{"owner":self.owner,"operation_id":self.operation_id,"workspace_id":self.workspace_id}});
+        request["params"][key] = argument;
         writeln!(stream.get_mut(), "{request}").map_err(|_| unavailable())?;
         let mut line = String::new();
         stream
@@ -88,7 +97,12 @@ impl ManagedTextRoute {
         Ok(reply["result"].take())
     }
     #[cfg(not(target_os = "linux"))]
-    fn request(&self, _range: Option<(usize, usize)>) -> Result<Value, RpcError> {
+    pub(super) fn supervisor(
+        &self,
+        _method: &str,
+        _key: &str,
+        _argument: Value,
+    ) -> Result<Value, RpcError> {
         Err(denied("managed_text_source_unavailable"))
     }
 }

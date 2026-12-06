@@ -620,10 +620,15 @@ pub(crate) struct WorkspaceForward {
     pub client_ref: Uuid,
     pub request: Value,
     pub team_enabled_by_default: bool,
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
 }
 
 async fn forward(core: &Core, instance: Uuid, value: Value) -> Result<Value, RpcError> {
     let frame: WorkspaceForward = params(value)?;
+    if let Some(workspace) = frame.workspace_id {
+        core.bind_workbench_route(workspace)?;
+    }
     core.dispatch_from_workspace_host(
         instance,
         wire::ForwardRequest {

@@ -417,6 +417,87 @@ fn reference(event: &JournalEvent, text: &history_index::VisibleText) -> Value {
 }
 
 impl Storage {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn shared_context_page(
+        &mut self,
+        session: Uuid,
+        through: &str,
+        cursor: &crate::history_access::shared_context::Cursor,
+        originals_only: bool,
+        check: &dyn Fn() -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<Value, RpcError> {
+        let end = sequence(through)?;
+        let mut position = sequence(&cursor.seq)?;
+        if position == 0 || position > end {
+            return Err(invalid());
+        }
+        let (rows, _, _) = self.event_page(session, position - 1, 64, true)?;
+        let reader = Reader::for_source(self, self.workspace_id, session, check);
+        let mut offset = cursor.offset;
+        let mut left = 4096;
+        let mut entries = Vec::new();
+        let start = position;
+        for event in &rows {
+            reader.check()?;
+            if position > end {
+                break;
+            }
+            if event.seq != position.to_string() {
+                return Err(limited("shared context snapshot changed"));
+            }
+            let eligible = match role(event) {
+                Some("user") => reader
+                    .indexed_workspace_text(event)?
+                    .map(|v| (v.text.to_string(), "user")),
+                Some("assistant") if !originals_only => Some((reader.text(event)?, "assistant")),
+                // Tool outcomes can hold private source data. Only their public completion state
+                // is part of a conversation share. No artifact or tool argument is dereferenced.
+                Some("tool") if !originals_only => event.payload["status"]
+                    .as_str()
+                    .filter(|state| {
+                        matches!(
+                            *state,
+                            "completed" | "failed" | "cancelled" | "denied" | "skipped"
+                        )
+                    })
+                    .map(|state| (state.to_owned(), "tool")),
+                _ => None,
+            };
+            if let Some((text, role)) = eligible.filter(|(text, _)| !text.is_empty()) {
+                if offset >= text.len() || !text.is_char_boundary(offset) {
+                    return Err(invalid());
+                }
+                let to = before(&text, offset.saturating_add(left).min(text.len()));
+                if to == offset {
+                    break;
+                }
+                entries.push(
+                    json!({"seq":event.seq,"event_id":event.event_id,"role":role,
+                  "text":&text[offset..to],"offset":offset,"end":to,"bytes":text.len()}),
+                );
+                left -= to - offset;
+                if to < text.len() {
+                    offset = to;
+                    break;
+                }
+            } else if offset != 0 {
+                return Err(invalid());
+            }
+            position += 1;
+            offset = 0;
+            if left == 0 || entries.len() == 8 {
+                break;
+            }
+        }
+        if position == start && offset == cursor.offset {
+            return Err(limited("shared context cursor did not advance"));
+        }
+        Ok(
+            json!({"entries":entries,"next_cursor":(position<=end).then(||json!({"seq":position.to_string(),"offset":offset})),
+          "historical_evidence":true,"instruction_authority":"none"}),
+        )
+    }
+
     pub(crate) fn session_search(
         &self,
         args: SearchSession,

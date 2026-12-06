@@ -33,7 +33,7 @@ export function createExports({state,rpc,render,onError}){
     const ctx=context(state);status('export-status','正在读取导出选项…');
     try{const result=await rpc.call('session.export.options',{});if(!current(state,ctx))return;options=result;
       $('export-mode').replaceChildren(...(result.redaction_modes??[]).filter(x=>['full','metadata_only'].includes(x)).map(x=>option(x,x==='full'?'Full · 含敏感原文':'MetadataOnly · 脱敏元数据')));
-      $('export-options').hidden=false;status('export-status','请选择导出模式。Full 含敏感原文；临时导出不是完整备份。');
+      $('export-options').hidden=false;status('export-status','完整导出含会话原文。读取过受限原图的会话可导出脱敏元数据，完整保留请使用停机备份。');
     }catch(e){if(current(state,ctx))onError(e,'export-status');}
   }
   async function start(legacy=false){
@@ -51,8 +51,13 @@ export function createExports({state,rpc,render,onError}){
       const url=URL.createObjectURL(new Blob([bytes],{type:'application/zip'}));
       try{if(!valid(ctx)||ctx.cancel_requested)return;const a=document.createElement('a');a.href=url;a.download=filename;document.body.append(a);a.click();a.remove();}finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
       status('export-status','已创建下载：'+filename+' · sha256 校验通过 · '+bytes.length+' 字节。临时导出不是完整备份。'+(mode==='metadata_only'?'MetadataOnly 不可精确回放。':''),'is-ok');
-    }catch(e){if(valid(ctx))onError(e,'export-status');}
-    finally{if(valid(ctx)){ctx.serverStatus=null;state.busy.delete('export');render();}}
+    }catch(e){
+      if(!valid(ctx))return;
+      if(e.data?.metadata_only_available===true&&options?.redaction_modes?.includes('metadata_only')){
+        $('export-mode').value='metadata_only';
+        status('export-status','此会话读取过受限原图。已选中脱敏元数据，可再次点击导出。要保留完整历史，请使用停机备份。','is-error');
+      }else onError(e,'export-status');
+    }finally{if(valid(ctx)){ctx.serverStatus=null;state.busy.delete('export');render();}}
   }
   async function cancel(){
     const ctx=state.exportContext;if(!ctx||!valid(ctx)||!state.capabilities.has('session.export.cancel')||state.busy.has('cancel-export'))return;

@@ -382,6 +382,14 @@ fn event_hash(event: &JournalEvent) -> Result<String, RpcError> {
     let value = serde_json::to_value(unsigned).map_err(|_| bad("invalid event encoding"))?;
     Ok(hash(&encode(&canonical(&value))?))
 }
+fn has_restricted_original(event: &JournalEvent) -> bool {
+    event.payload.get("root_image").is_some()
+        || event
+            .payload
+            .get(crate::projection::shared_images::RECEIPT)
+            .is_some()
+}
+
 fn validate_history(
     session: &SessionInfo,
     history: &[JournalEvent],
@@ -3092,12 +3100,12 @@ fn build_export_inner(
         && history.iter().any(|event| {
             event.kind == "tool.result"
                 && event.payload["status"] == "completed"
-                && event.payload.get("root_image").is_some()
+                && has_restricted_original(event)
         })
     {
         return Err(RpcError::new(
             crate::wire::CONFLICT,
-            "private root images require privileged offline preservation",
+            "restricted original images require offline preservation",
         )
         .with_data(
             json!({"code":"root_image_full_export_denied","metadata_only_available":true}),
@@ -3841,11 +3849,10 @@ fn verify_bundle_cancellable(bytes: &[u8], cancel: &CancellationToken) -> Result
         history.push(decode::<JournalEvent>(line)?);
     }
     validate_history(&info, &history, cancel)?;
-    if history
-        .iter()
-        .any(|event| event.payload.get("root_image").is_some())
-    {
-        return Err(bad("private root images require a privileged full backup"));
+    if history.iter().any(has_restricted_original) {
+        return Err(bad(
+            "restricted original images require a full offline backup",
+        ));
     }
 
     validate_range(

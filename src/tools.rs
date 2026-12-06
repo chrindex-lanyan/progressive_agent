@@ -1012,6 +1012,12 @@ mod unsupported {
         ) -> Result<crate::instructions::InstructionLoad, ToolError> {
             Err(ToolError::new("unsupported_platform", false))
         }
+        pub(crate) fn outside_workspace(&self, _: &Path) -> bool {
+            false
+        }
+        pub(crate) fn selected_file_reader(&self, _: &Path) -> Result<Self, ToolError> {
+            Err(err("unsupported_platform"))
+        }
         pub fn workspace_root(&self) -> &Path {
             Path::new("")
         }

@@ -84,7 +84,10 @@ fn add_file_help_tips(tools: &mut [Value]) {
     for tool in tools {
         let tip = match tool["function"]["name"].as_str().map(super::core_tool_name) {
             Some("file.read") => {
-                " For source, request a small start_line/end_line window. If the preview is clipped and next_offset is present, resume with offset=next_offset and limit=end minus next_offset, without line parameters."
+                " The main session can read one ordinary file by its full local path, including a file outside this workspace. For source, request a small start_line/end_line window. If the preview is clipped and next_offset is present, resume with offset=next_offset and limit=end minus next_offset, without line parameters."
+            }
+            Some("document.inspect") => {
+                " The main session can inspect an ordinary document at a known full local path."
             }
             Some("file.list") => " Use this instead of ls to inspect one directory.",
             Some("file.glob") => " Use **/*.rs (not *.rs) to find Rust files recursively.",

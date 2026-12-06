@@ -386,7 +386,33 @@ impl RuntimeService {
         if slot.name == "job.read" {
             return super::job_tools::call(self, session, run, step, slot, args).await;
         }
-        let tools = self.tools.clone();
+        let host = if !step.approval_only
+            && !self.session_team_read_only(session)
+            && matches!(slot.name.as_str(), "file.read" | "document.inspect")
+            && let Some(path) = args["path"].as_str().map(std::path::PathBuf::from)
+            && self.tools.outside_workspace(&path)
+        {
+            let tools = self.tools.clone();
+            match tokio::task::spawn_blocking(move || tools.selected_file_reader(&path))
+                .await
+                .map_err(|_| problem("file read preparation failed"))?
+            {
+                Ok(reader) => Arc::new(reader),
+                Err(error) => {
+                    return self
+                        .settle_tool_rejection(
+                            session,
+                            slot,
+                            error.rejection_result(),
+                            error.format_error,
+                        )
+                        .await;
+                }
+            }
+        } else {
+            self.tools.clone()
+        };
+        let tools = host.clone();
         let call_id = slot.call_id;
         let name = slot.name.clone();
         let prepared = if name == "document.inspect" && args.get("document_id").is_some() {
@@ -474,7 +500,7 @@ impl RuntimeService {
             run,
             step,
             slot,
-            self.tools.clone(),
+            host,
             prepared,
             None,
             help_result,

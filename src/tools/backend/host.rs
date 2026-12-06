@@ -255,6 +255,14 @@ impl ToolHost {
             Vec::new()
         };
         let executor_sources = crate::tools::discovery::merge_discovered(&mut settings, detected);
+        Self::with_root(workspace, settings, executor_sources)
+    }
+
+    fn with_root(
+        workspace: &Path,
+        settings: ToolSettings,
+        executor_sources: BTreeMap<String, &'static str>,
+    ) -> Result<Self, ToolError> {
         // The one ambient operation establishes the trusted root capability.
         // No user file is ever reopened through an ambient absolute path.
         let root_path = std::fs::canonicalize(workspace).map_err(io_error)?;
@@ -267,6 +275,7 @@ impl ToolHost {
         };
         let inner = Arc::new(Inner {
             root_scope: None,
+            selected_read_file: None,
             root_document_read: false,
             root_image_read: false,
             root,
@@ -310,6 +319,44 @@ impl ToolHost {
         &self.inner.root_path
     }
 
+    pub(crate) fn outside_workspace(&self, path: &Path) -> bool {
+        path.is_absolute()
+            && !path.starts_with(&self.inner.root_path)
+            && !path.starts_with(&self.inner.root_alias)
+    }
+
+    /// Bind one known ordinary file, sharing the live credential and harness exclusions.
+    /// This host is used only for a single read. It is never published as a directory source.
+    pub(crate) fn selected_file_reader(&self, path: &Path) -> Result<Self, ToolError> {
+        if self.inner.root_scope.is_some()
+            || self.inner.selected_read_file.is_some()
+            || !self.outside_workspace(path)
+            || path.as_os_str().len() > MAX_PATH
+            || path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
+            return Err(err("outside_workspace"));
+        }
+        check_external_file_path(path)?;
+        let canonical = path.canonicalize().map_err(io_error)?;
+        check_external_file_path(&canonical)?;
+        let protection = self.inner.snapshot_live_protection()?;
+        if protection.contains(path) || protection.contains(&canonical) {
+            return Err(err("harness_path_protected"));
+        }
+        let parent = path.parent().ok_or_else(|| format_err("invalid_path"))?;
+        let mut reader = Self::with_root(
+            parent,
+            self.inner.settings.clone(),
+            self.inner.executor_sources.clone(),
+        )?;
+        let inner = Arc::get_mut(&mut reader.inner).expect("new host is not shared");
+        inner.protection = self.inner.protection.clone();
+        inner.selected_read_file = Some(path.to_path_buf());
+        Ok(reader)
+    }
+
     /// Explicit user image input uses the same confined handles, protected-path
     /// rules and change detection as file.read, without interpreting bytes as text.
     pub(crate) fn read_image_source(
@@ -319,6 +366,18 @@ impl ToolHost {
         source.validate().map_err(format_err)?;
         if self.inner.root_scope.is_some() {
             return Err(err("image_source_requires_main_workspace"));
+        }
+        let path = Path::new(&source.path);
+        if self.outside_workspace(path) {
+            return self.selected_file_reader(path)?.read_image_source(source);
+        }
+        if self
+            .inner
+            .selected_read_file
+            .as_deref()
+            .is_some_and(|selected| selected != path)
+        {
+            return Err(err("outside_workspace"));
         }
         let bound = self
             .inner
@@ -681,6 +740,12 @@ impl ToolHost {
         cancel: &CancellationToken,
         deadline: std::time::Instant,
     ) -> Result<PreparedTool, ToolError> {
+        if let Some(path) = &self.inner.selected_read_file
+            && (!matches!(name, "file.read" | "document.inspect")
+                || arguments["path"].as_str().map(Path::new) != Some(path.as_path()))
+        {
+            return Err(err("outside_workspace"));
+        }
         if self
             .inner
             .root_scope
@@ -1100,7 +1165,11 @@ impl ToolHost {
         summary: String,
     ) -> PreparedTool {
         let (risk, risk_reasons) = plan_policy(&plan);
-        let instruction_scopes = instruction_scopes(&plan);
+        let instruction_scopes = if self.inner.selected_read_file.is_some() {
+            Vec::new()
+        } else {
+            instruction_scopes(&plan)
+        };
         let mut p = PreparedTool {
             call_id,
             name: name.into(),

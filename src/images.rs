@@ -129,10 +129,12 @@ impl ImageSource {
             || self.path.contains(['\\', ':'])
             || self
                 .path
+                .strip_prefix('/')
+                .unwrap_or(&self.path)
                 .split('/')
                 .any(|part| matches!(part, "" | "." | ".."))
         {
-            return Err("image_source_requires_relative_workspace_path");
+            return Err("invalid_image_source_path");
         }
         Ok(())
     }

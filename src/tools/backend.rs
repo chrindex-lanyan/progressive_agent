@@ -151,6 +151,7 @@ async fn wait_deadline(not_after: Option<std::time::Instant>) {
 
 struct Inner {
     root_scope: Option<crate::workspace_roots::RootScope>,
+    selected_read_file: Option<PathBuf>,
     root_document_read: bool,
     root_image_read: bool,
     root: Dir,
@@ -587,6 +588,38 @@ fn check_search_start_path(path: &Path) -> Result<(), ToolError> {
     Ok(())
 }
 
+fn check_external_file_path(path: &Path) -> Result<(), ToolError> {
+    check_sensitive(path)?;
+    if [
+        "/proc",
+        "/sys",
+        "/dev",
+        "/run",
+        "/etc",
+        "/var/lib",
+        "/var/log",
+        "/var/spool",
+    ]
+    .iter()
+    .any(|root| path.starts_with(root))
+    {
+        return Err(err("sensitive_path_denied"));
+    }
+    // Workbenches may live outside this process's own configured data directory.
+    for ancestor in path.ancestors() {
+        if matches!(
+            ancestor.file_name().and_then(|name| name.to_str()),
+            Some(".progressive-agent" | "provider-keys")
+        ) || ancestor.join("instance.lock").is_file()
+            && ancestor.join("storage.sqlite3").is_file()
+            || ancestor.join("registry.lock").is_file() && ancestor.join("registry.json").is_file()
+        {
+            return Err(err("harness_path_protected"));
+        }
+    }
+    Ok(())
+}
+
 fn check_sensitive(path: &Path) -> Result<(), ToolError> {
     for c in path.components() {
         if let Component::Normal(v) = c {
@@ -756,6 +789,9 @@ impl Inner {
         // alias races in addition to cap-std's root-bounded resolution.
         let actual = std::fs::read_link(format!("/proc/self/fd/{fd}"))
             .map_err(|_| err("handle_location_unavailable"))?;
+        if self.selected_read_file.is_some() {
+            check_external_file_path(&actual)?;
+        }
         if self.protection()?.contains(&actual) {
             return Err(err("harness_path_protected"));
         }

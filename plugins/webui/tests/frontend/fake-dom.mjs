@@ -11,6 +11,7 @@ export class Node {
   get children(){return this.childNodes;}
   addEventListener(type,handler){(this.listeners??={})[type]=handler;}
   dispatch(type,event={}){const handler=this.listeners?.[type];return handler?handler(event):undefined;}
+  click(){this.clicked=true;this.onclick?.({preventDefault:()=>{this.clicked=false;}});}
   focus(){this.focused=true;}
   select(){this.selected=true;}
   remove(){this.removed=true;}

@@ -21,7 +21,7 @@ function fixture({bytes=data,handler,media}={}){
   const part=params=>{const end=Math.min(bytes.length,params.offset+params.limit);return {data_base64:bytes.subarray(params.offset,end).toString('base64'),bytes:bytes.length,next_offset:end,eof:end===bytes.length};};
   const view=createArtifactViews(state,{rpc:{async call(method,params){calls.push({method,params});return handler?handler(params,part):part(params);}},
     urlApi:{createObjectURL(blob){created.push(blob);return 'blob:artifact-'+created.length;},revokeObjectURL(url){revoked.push(url);}}});
-  const row=record(bytes,media),root=view.nodes(doc,row)[0],button=find(root,'准备下载');
+  const row=record(bytes,media),root=view.nodes(doc,row)[0],button=find(root,'准备下载')??find(root,'下载到本机打开');
   return {state,calls,created,revoked,view,row,root,button};
 }
 test('download is explicit, paged, hash verified and text preview cannot execute content',async()=>{
@@ -69,9 +69,10 @@ test('published Office and PDF documents download with their Core-generated file
     const [root]=f.view.nodes(doc,f.row);
     assert.ok(root.textContent.includes('已生成的文档 · '+extension.toUpperCase()));
     assert.ok(root.textContent.includes(source_path));
-    await find(root,'准备下载').onclick();
+    await find(root,'下载到本机打开').onclick();
     assert.deepEqual(Buffer.from(await f.created[0].arrayBuffer()),bytes);
-    assert.equal(descendants(root).find(node=>node.tagName==='A').download,filename);
+    const link=descendants(root).find(node=>node.tagName==='A');
+    assert.equal(link.download,filename);assert.equal(link.clicked,true);assert.equal(f.created[0].type,media_type);
   }
 });
 test('forged hash and inconsistent paging never create a download link',async()=>{
@@ -192,9 +193,9 @@ test('explicit PDF preview renders only PNG pages and preserves the immutable do
   assert.deepEqual(Buffer.from(await f.created[0].arrayBuffer()),PNG);
   assert.equal(descendants(f.root).some(node=>['OBJECT','EMBED','IFRAME'].includes(node.tagName)),false);
   assert.equal(find(f.root,'上一页').disabled,true);
-  await find(f.root,'准备下载').onclick();
+  await find(f.root,'下载到本机打开').onclick();
   assert.equal(f.image().alt,'PDF 第 1 页');
-  assert.equal(f.created[1].type,'application/octet-stream');
+  assert.equal(f.created[1].type,'application/pdf');
   assert.deepEqual(Buffer.from(await f.created[1].arrayBuffer()),PDF_DATA);
   assert.equal(f.revoked.length,0);
 
@@ -240,7 +241,7 @@ test('PDF preview requires trusted source metadata and both preview capabilities
     f.state.capabilities.delete(cap);
     const root=f.view.nodes(doc,f.row)[0];
     assert.equal(find(root,'预览 PDF'),undefined);
-    assert.ok(find(root,'准备下载'));
+    assert.ok(find(root,'下载到本机打开'));
     f.state.capabilities.add(cap);
   }
   f.state.capabilities.delete('session.asset');
@@ -470,7 +471,7 @@ test('each Office format uses its original OOXML binding and shares strict PNG h
   for(const format of Object.keys(OFFICE_FORMATS)){
     const row=officeRow(f,format);
     const card=f.view.nodes(doc,row)[0];
-    assert.ok(find(card,'准备下载'));
+    assert.ok(find(card,'下载到本机打开'));
     await find(card,'预览 '+format).onclick();
     assert.equal(f.calls.at(-1).method,OFFICE_PREVIEW);
     assert.equal(f.timeouts.at(-1),45000);
@@ -507,7 +508,8 @@ test('Office capability enables only trusted Office cards and leaves download on
   f.view.sync();
   assert.equal(descendants(card).some(node=>node.tagName==='IMG'),false);
   assert.deepEqual(f.revoked,['blob:test-1']);
-  assert.ok(find(f.view.nodes(doc,row)[0],'准备下载'));
+  const download=f.view.nodes(doc,row)[0];
+  assert.ok(find(download,'下载到本机打开'));assert.match(download.textContent,/setup_documents\.py office/);
   assert.ok(find(f.root,'预览 PDF'));
 });
 
@@ -546,7 +548,7 @@ test('Office converter failure and bad source binding do not create URLs or retr
     assert.equal(f.created.length,0);
     assert.deepEqual(f.calls.map(call=>call.method),[OFFICE_PREVIEW]);
     assert.match(card.textContent,/无法(显示|预览).*XLSX/);
-    assert.ok(find(card,'准备下载'));
+    assert.ok(find(card,'下载到本机打开'));
   }
 });
 
@@ -585,10 +587,10 @@ test('accepted but unconsumed input attachment previews and downloads without a 
   assert.equal(descendants(card).find(node=>node.tagName==='IMG').alt,'PDF 第 1 页');
   assert.equal(f.created[0].type,'image/png');
   assert.deepEqual(Buffer.from(await f.created[0].arrayBuffer()),PNG);
-  await find(card,'准备下载').onclick();
+  await find(card,'下载到本机打开').onclick();
   assert.equal(f.calls[1].method,'session.asset');
   assert.deepEqual(f.calls[1].params.reference,input.asset);
-  assert.equal(f.created[1].type,'application/octet-stream');
+  assert.equal(f.created[1].type,'application/pdf');
   assert.deepEqual(Buffer.from(await f.created[1].arrayBuffer()),PDF_DATA);
   assert.equal(descendants(card).find(node=>node.tagName==='IMG').alt,'PDF 第 1 页');
   await find(card,'下一页').onclick();
@@ -610,7 +612,7 @@ test('input preview capabilities are closed, format-specific and preserve archiv
   ]){
     f.state.info.input_document_preview=contract;
     assert.equal(find(card(pdf),'预览 PDF'),undefined);
-    assert.ok(find(card(pdf),'准备下载'));
+    assert.ok(find(card(pdf),'下载到本机打开'));assert.match(card(pdf).textContent,/setup_documents\.py pdf/);
   }
   f.state.info.input_document_preview={version:1,formats:['pdf','docx','xlsx','pptx']};
   assert.ok(find(card(docx),'预览 DOCX'));
@@ -619,7 +621,7 @@ test('input preview capabilities are closed, format-specific and preserve archiv
   f.state.capabilities.add(PDF_CANCEL);
   f.state.data.metadata.lifecycle='archived';
   assert.equal(find(card(docx),'预览 DOCX'),undefined);
-  assert.ok(find(card(docx),'准备下载'));
+  assert.ok(find(card(docx),'下载到本机打开'));
   assert.equal(f.calls.length,0);
 });
 
@@ -681,7 +683,7 @@ test('losing active input capability cancels an outstanding request and leaves o
   late.resolve(pdfResult(request));
   await pending;
   assert.equal(f.created.length,0);
-  assert.ok(find(f.view.documentNodes(doc,[item])[0],'准备下载'));
+  assert.ok(find(f.view.documentNodes(doc,[item])[0],'下载到本机打开'));
 });
 
 test('queued attachment pager Enter and jump never submit the parent composer draft',async()=>{

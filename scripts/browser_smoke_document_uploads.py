@@ -104,6 +104,13 @@ def observe_document_uploads(ui, observe):
     observe_uploads(ui)
     ui.js("""
       const page=window.wrappedJSObject||window,encode=page.JSON.stringify,observed=window.smokeObservations;
+      const createURL=page.URL.createObjectURL;
+      observed.documentBlobs={};
+      page.URL.createObjectURL=function(blob){
+        const url=createURL.apply(this,arguments);
+        observed.documentBlobs[url]={type:blob.type,bytes:blob.size};
+        return url;
+      };
       page.JSON.stringify=function(value){
         const encoded=encode.apply(this,arguments);
         if(value?.method==='session.document_upload.chunk'){
@@ -355,7 +362,7 @@ def exercise_document_uploads(ui, endpoint, token, workspace, downloads, output,
         card = '#transcript-list [data-document-id=' + json.dumps(entry['document_id']) + ']'
         ui.check(fmt + ' user attachment offers original download without automatic preview', """(() => {
           const card=document.querySelector(%s);
-          return !!card&&card.querySelector(':scope > button').textContent==='准备下载'
+          return !!card&&card.querySelector(':scope > button').textContent==='下载到本机打开'
             &&!card.querySelector('a')
             &&!window.smokeObservations.rpc.some(call=>call.method==='session.input.documents.preview');
         })()""" % json.dumps(card))
@@ -374,12 +381,10 @@ def exercise_document_uploads(ui, endpoint, token, workspace, downloads, output,
                                          reference=reference, label=fmt)
         if fmt == 'docx':
             screenshots = snapshot_document_download(ui, output, card)
-        ui.report['stage'] = fmt + ' native save requires a fresh file'
-        require_download_baseline(downloads, saved_names)
-        base.require(not archive_calls(ui, *DOWNLOAD_RPCS, cursor=ready_at),
-                     'document link or screenshot issued an additional asset request or preview')
-        save_at, _ = ui.click_with_rpc_cursor(link)
-        base.require(save_at >= ready_at, 'native save did not follow its prepared document link')
+        blob = ui.js('return window.smokeObservations.documentBlobs[document.querySelector(arguments[0]).href];', link)
+        base.require(blob == {'type': entry['media_type'], 'bytes': reference['bytes']},
+                     f'local document MIME/size differ for {fmt}: {blob!r}')
+        media_type = blob['type']
         ui.driver.switch_to_window(main_window)
         path = downloads / filename
         next_names = saved_names | {filename}
@@ -390,10 +395,10 @@ def exercise_document_uploads(ui, endpoint, token, workspace, downloads, output,
         base.require(not archive_calls(ui, *DOWNLOAD_RPCS, cursor=ready_at),
                      'saving or closing the document issued another asset request or preview')
         saved_names, observe_from = next_names, ready_at
-        saved.append({'document_id': entry['document_id'], 'format': fmt, 'filename': filename, **reference})
+        saved.append({'document_id': entry['document_id'], 'format': fmt, 'filename': filename, 'media_type': media_type, **reference})
         transfers.append({'document_id': entry['document_id'], 'format': fmt, 'page_bytes': lengths,
                           'asset_request_ids': [p['id'] for p in pages], 'prepare_cursor': prepare_at,
-                          'ready_cursor': ready_at, 'save_cursor': save_at})
+                          'ready_cursor': ready_at})
     with fixture.lock:
         read = list(fixture.document_verified)
         base.require(fixture.count == fixture.attempts == 6

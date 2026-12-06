@@ -82,7 +82,7 @@ def card_selector(scope, item):
 def check_card(ui, selector, fmt):
     ui.check(fmt + ' input card offers explicit preview and original download', """(() => {
       const card=document.querySelector(%s), buttons=card?.querySelectorAll(':scope > button');
-      return buttons?.length===2&&buttons[0].textContent==='准备下载'
+      return buttons?.length===2&&buttons[0].textContent==='下载到本机打开'
         &&buttons[1].textContent===%s&&!buttons[1].disabled;
     })()""" % (json.dumps(selector), json.dumps('预览 ' + fmt.upper())))
 

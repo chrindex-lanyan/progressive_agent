@@ -393,7 +393,7 @@ def exercise_office_preview(ui, output, report, main_window, bindings, expected,
             ui.check(label + ' offers explicit preview and retains download', """(() => {
               const card=document.querySelector(%s);
               const buttons=[...card.querySelectorAll(':scope > button')];
-              return buttons[0]?.textContent==='准备下载'&&buttons.at(-1)?.textContent===%s&&!buttons.at(-1).disabled;
+              return buttons[0]?.textContent==='下载到本机打开'&&buttons.at(-1)?.textContent===%s&&!buttons.at(-1).disabled;
             })()""" % (json.dumps(card), json.dumps('预览 ' + fmt.upper())))
             ui.click(selector)
             page = assert_preview_page(ui, label, event_id, card, binding['session_id'], source, 1, fmt=fmt.upper())
@@ -564,7 +564,8 @@ def exercise_artifacts(ui, endpoint, token, workspace, downloads, output, report
                                "&&x.params.reference?.sha256===arguments[0].sha256"
                                "&&x.params.reference?.bytes===arguments[0].bytes);", generated_assets[label]),
                          'download did not request the saved document reference: ' + label)
-        ui.click(selector + ' a')
+        if label not in FORMATS and label not in writes:
+            ui.click(selector + ' a')
         ui.driver.switch_to_window(main_window)
         target = Path(downloads) / name
         base.wait_for(label + ' downloaded exact original', lambda: target.is_file() and target.read_bytes() == original)

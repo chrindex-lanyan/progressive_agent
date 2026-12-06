@@ -53,6 +53,8 @@
 
 当前普通主请求有两次取历史。预检后到达的 `/compact` 留给下一步，正式快照仍核对控制、技能和即时工具状态。直接复用早一步的请求会改变这些操作在何时生效。现有文件版本只在写入稳定后可重用，活跃样本 20 次都未满足。后续如果调整，应把收益对准普通回合的整卷工作集，保留这些操作时序和可从磁盘找回的原文。[主请求与快照](../../src/runtime/turn.rs) · [留待下一步的手工摘要](../../src/runtime.rs) · [取样记录](harness-memory-and-latency.md#rolling-checkpoints)
 
+本批从 `d780e75` 的验收版本出发，改每次主请求实际在内存中保留哪些历史。以相同的普通文件工具任务对照不同的已冷历史规模，同时测完整回合延迟和空闲 RSS。分工和原始样本索引在 `tmp/active-core-window-mq9s725h/plan.md`。
+
 前批的公开事件分页、冷启动、普通追加、状态投影和聊天窗证据集中在[内存与响应报告](harness-memory-and-latency.md)。成员用量和失败定位见[成员观测](team-observation.md#failure-and-usage)，原件和资料库见[会话约定](sessions.md)及[资料库迁移](kb-reuse.md#host-global-library)。较早的证据目录 `tmp/dev-batch-three-41g944uw/` 保留在本机。
 
 ### 每批执行约束

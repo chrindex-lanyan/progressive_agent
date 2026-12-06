@@ -130,9 +130,8 @@ impl Storage {
         settings: &RuntimeSettings,
         checkpoint_boundary: Option<progress::CheckpointBoundary>,
     ) -> std::result::Result<MainBoundaryContext, RpcError> {
-        // The boundary uses notice bindings and original progress evidence, but never
-        // projects a historical L2 request.
-        let history = self.main_request_history(session, false)?;
+        self.get_session(session)?;
+        let history = self.verified_journal(session).map_err(storage_error)?;
         let delivered = crate::projection::delivered_periodic_notices(&history);
         let last_delivered = |kind: &str| {
             history.iter().rev().find_map(|notice| {

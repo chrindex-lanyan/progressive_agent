@@ -1,5 +1,6 @@
 //! Private supervisor calls for a human-approved download between two fixed-workspace workers.
 use super::*;
+use crate::history_access::managed_text::{ManagedTextRoute, ManagedTextSource};
 use crate::storage::{AssetParticipant, WorkbenchAsset, WorkbenchSource};
 use base64::Engine;
 
@@ -18,6 +19,19 @@ enum Action {
     Source {
         source: WorkbenchSource,
         expected_sha256: String,
+        #[serde(default)]
+        model_text: bool,
+    },
+    ModelBind {
+        source: ManagedTextSource,
+        route: ManagedTextRoute,
+    },
+    ModelRevoke {
+        grant_id: Uuid,
+    },
+    CheckSource {
+        asset: WorkbenchAsset,
+        evidence_id: Uuid,
     },
     Page {
         asset: WorkbenchAsset,
@@ -32,6 +46,19 @@ enum Action {
         source_session_id: Uuid,
         asset: WorkbenchAsset,
     },
+}
+fn current_source(
+    store: &Storage,
+    session: Uuid,
+    asset: &WorkbenchAsset,
+    evidence: Uuid,
+) -> Result<(), RpcError> {
+    let (current, receipt) =
+        store.current_workbench_asset(session, &asset.source, &asset.reference.sha256)?;
+    if current != *asset || receipt != evidence {
+        return Err(RpcError::new(wire::NOT_FOUND, "asset unavailable"));
+    }
+    Ok(())
 }
 impl Core {
     pub(crate) async fn workbench_asset_download(
@@ -69,6 +96,7 @@ impl Core {
                 Action::Source {
                     source,
                     expected_sha256,
+                    model_text,
                 } => {
                     let (asset, evidence) = store.verified_workbench_asset(
                         req.session_id,
@@ -77,7 +105,58 @@ impl Core {
                         &check,
                     )?;
                     check()?;
-                    Ok(json!({"participant":participant,"asset":asset,"evidence_id":evidence}))
+                    let mut result =
+                        json!({"participant":participant,"asset":asset,"evidence_id":evidence});
+                    if model_text {
+                        let WorkbenchSource::Asset(key) = &asset.source else {
+                            return Err(RpcError::invalid_params("select a file.read text result"));
+                        };
+                        if key.kind != crate::storage::AssetSourceKind::ToolArtifact
+                            || asset.media_type != "text/plain; charset=utf-8"
+                            || !store.history_dependencies(req.session_id)?.is_empty()
+                        {
+                            return Err(RpcError::invalid_params(
+                                "a direct file.read result without imported context is required",
+                            ));
+                        }
+                        let page = store.session_artifact_get(
+                            crate::storage::ReadSessionArtifact {
+                                session_id: req.session_id,
+                                event_id: key.source_id,
+                                artifact_index: usize::from(key.ordinal),
+                                expected_sha256,
+                                offset: None,
+                                max_bytes: Some(4096),
+                            },
+                            &check,
+                        )?;
+                        if page["tool"] != "file.read" {
+                            return Err(RpcError::invalid_params("select a file.read text result"));
+                        }
+                        result["file_read_seq"] = page["seq"].clone();
+                        check()?;
+                    }
+                    Ok(result)
+                }
+                Action::ModelBind { source, route } => {
+                    let info = store.get_session(req.session_id)?;
+                    if source.receiving_session != req.session_id
+                        || source.receiving_workspace != info.workspace_id
+                    {
+                        return Err(RpcError::invalid_params("wrong receiving session"));
+                    }
+                    history.bind_managed_text(req.client_ref, source, route)?;
+                    check()?;
+                    Ok(json!({"participant":participant}))
+                }
+                Action::ModelRevoke { grant_id } => {
+                    history.revoke_managed_text(req.client_ref, grant_id);
+                    Ok(json!({"participant":participant}))
+                }
+                Action::CheckSource { asset, evidence_id } => {
+                    current_source(&store, req.session_id, &asset, evidence_id)?;
+                    check()?;
+                    Ok(json!({"participant":participant}))
                 }
                 Action::Page {
                     asset,
@@ -88,18 +167,7 @@ impl Core {
                     if !(1..=49_152).contains(&limit) {
                         return Err(RpcError::invalid_params("invalid asset page"));
                     }
-                    let matches = |s: &Storage| {
-                        let (current, receipt) = s.current_workbench_asset(
-                            req.session_id,
-                            &asset.source,
-                            &asset.reference.sha256,
-                        )?;
-                        if current != asset || receipt != evidence_id {
-                            return Err(RpcError::new(wire::NOT_FOUND, "asset unavailable"));
-                        }
-                        Ok(())
-                    };
-                    matches(&store)?;
+                    current_source(&store, req.session_id, &asset, evidence_id)?;
                     let files = store.workspace_assets();
                     drop(store);
                     let (bytes, size) =
@@ -107,7 +175,7 @@ impl Core {
                     let store = storage.lock().map_err(|_| internal())?;
                     let participant =
                         store.asset_participant(req.session_id, Some(&participant))?;
-                    matches(&store)?;
+                    current_source(&store, req.session_id, &asset, evidence_id)?;
                     check()?;
                     let end = offset + bytes.len() as u64;
                     Ok(

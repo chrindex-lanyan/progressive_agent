@@ -2,6 +2,8 @@
 use super::*;
 use crate::storage::{WorkbenchAsset, WorkbenchSource};
 use serde::Serialize;
+#[path = "asset_model.rs"]
+mod model;
 
 const PAGE_BYTES: usize = 49_152;
 
@@ -24,6 +26,8 @@ struct List {
     session_id: Uuid,
     #[serde(default)]
     with_download_status: bool,
+    #[serde(default)]
+    include_model: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +84,7 @@ pub(super) struct Entry {
     consumer: Endpoint,
     download: Uuid,
     evidence: Uuid,
+    file_read_seq: Option<String>,
     last_page: Option<(u64, u64, usize)>,
     revoked: bool,
 }
@@ -173,7 +178,17 @@ impl Host {
             .cloned()
             .ok_or_else(missing)
     }
-    async fn create_cross_asset(&self, client: &Client, args: Create) -> Result<Value, RpcError> {
+    async fn create_cross_asset(
+        &self,
+        client: &Client,
+        args: Create,
+        model: bool,
+    ) -> Result<Value, RpcError> {
+        let lifetime = if model {
+            "model_read_once"
+        } else {
+            "login_once"
+        };
         if !args.confirmed
             || args.operation_id.is_nil()
             || args.source_workspace_id == args.consumer_workspace_id
@@ -182,16 +197,21 @@ impl Host {
                 "confirm one selected asset and two distinct workspaces",
             ));
         }
-        if let Some(existing) = {
-            client
-                .asset_downloads
-                .lock()
-                .unwrap()
-                .get(&args.operation_id)
-                .cloned()
-        } {
-            if !existing.revoked && existing.grant.matches(&args) {
+        let previous = client
+            .asset_downloads
+            .lock()
+            .unwrap()
+            .get(&args.operation_id)
+            .cloned();
+        if let Some(existing) = previous {
+            if !existing.revoked
+                && existing.grant.lifetime == lifetime
+                && existing.grant.matches(&args)
+            {
                 self.check_asset_participants(client, &existing).await?;
+                if model {
+                    self.bind_model_recipient(client, &existing).await?;
+                }
                 return Ok(json!({"grant":existing.grant}));
             }
             return Err(RpcError::new(
@@ -208,7 +228,7 @@ impl Host {
                 &sc,
                 args.source_session_id,
                 None,
-                json!({"type":"source","source":args.source,"expected_sha256":args.expected_sha256})
+                json!({"type":"source","source":args.source,"expected_sha256":args.expected_sha256,"model_text":model})
             ),
             cw.asset_download(&cc, args.consumer_session_id, None, json!({"type":"check"}))
         )?;
@@ -217,7 +237,18 @@ impl Host {
         if asset.source != args.source || asset.reference.sha256 != args.expected_sha256 {
             return Err(missing());
         }
+        let file_read_seq = if model {
+            Some(
+                source["file_read_seq"]
+                    .as_str()
+                    .ok_or_else(missing)?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
         let entry = Entry {
+            file_read_seq,
             evidence: serde_json::from_value(source["evidence_id"].clone())
                 .map_err(|_| offline())?,
             source: Endpoint {
@@ -236,24 +267,41 @@ impl Host {
                 consumer_session_id: args.consumer_session_id,
                 asset,
                 created_at: chrono::Utc::now().to_rfc3339(),
-                lifetime: "login_once",
+                lifetime,
             },
             download: Uuid::new_v4(),
             last_page: None,
             revoked: false,
         };
         self.check_asset_participants(client, &entry).await?;
-        let mut grants = client.asset_downloads.lock().unwrap();
-        // Keep recognizable operation tombstones until logout, as for the existing per-login cross-workspace confirmations.
-        if grants.len() >= 128 && !grants.contains_key(&args.operation_id) {
-            return Err(RpcError::new(
-                wire::CAPACITY_FULL,
-                "workspace asset confirmation limit reached",
-            ));
-        }
-        let current = grants.entry(args.operation_id).or_insert(entry);
-        if current.revoked || !current.grant.matches(&args) {
-            return Err(missing());
+        let current = {
+            let mut grants = client.asset_downloads.lock().unwrap();
+            // Keep recognizable operation tombstones until logout, as for the existing per-login cross-workspace confirmations.
+            if grants.len() >= 128 && !grants.contains_key(&args.operation_id) {
+                return Err(RpcError::new(
+                    wire::CAPACITY_FULL,
+                    "workspace asset confirmation limit reached",
+                ));
+            }
+            let current = grants.entry(args.operation_id).or_insert(entry);
+            if current.revoked
+                || current.grant.lifetime != lifetime
+                || !current.grant.matches(&args)
+            {
+                return Err(missing());
+            }
+            current.clone()
+        };
+        if model && let Err(error) = self.bind_model_recipient(client, &current).await {
+            if let Some(entry) = client
+                .asset_downloads
+                .lock()
+                .unwrap()
+                .get_mut(&args.operation_id)
+            {
+                entry.revoked = true;
+            }
+            return Err(error);
         }
         Ok(json!({"grant":current.grant}))
     }
@@ -262,7 +310,9 @@ impl Host {
         let g = &e.grant;
         let offset = args.offset.unwrap_or(0);
         let limit = args.limit.unwrap_or(PAGE_BYTES);
-        if (args.workspace_id, args.session_id) != (g.consumer_workspace_id, g.consumer_session_id)
+        if e.file_read_seq.is_some()
+            || (args.workspace_id, args.session_id)
+                != (g.consumer_workspace_id, g.consumer_session_id)
             || !(1..=PAGE_BYTES).contains(&limit)
             || !e.allows_page(offset, limit, args.download_id)
         {
@@ -318,19 +368,25 @@ impl Host {
         params: Value,
     ) -> Result<Value, RpcError> {
         match method {
-            "create" => self.create_cross_asset(client, parse(params)?).await,
+            "create" => self.create_cross_asset(client, parse(params)?, false).await,
+            "model_create" => self.create_cross_asset(client, parse(params)?, true).await,
             "read" => self.read_cross_asset(client, parse(params)?).await,
             "revoke" => {
                 let args: Revoke = parse(params)?;
-                let mut entries = client.asset_downloads.lock().unwrap();
-                let e = entries.get_mut(&args.grant_id).filter(|e| {
-                    !e.revoked && e.grant.participant(args.workspace_id, args.session_id)
-                });
-                let revoked = e.is_some();
-                if let Some(entry) = e {
+                let entry = {
+                    let mut entries = client.asset_downloads.lock().unwrap();
+                    let Some(entry) = entries.get_mut(&args.grant_id).filter(|e| {
+                        !e.revoked && e.grant.participant(args.workspace_id, args.session_id)
+                    }) else {
+                        return Ok(json!({"revoked":false}));
+                    };
                     entry.revoked = true;
+                    entry.clone()
+                };
+                if entry.file_read_seq.is_some() {
+                    self.revoke_model_recipient(client, &entry).await;
                 }
-                Ok(json!({"revoked":revoked}))
+                Ok(json!({"revoked":true}))
             }
             "list" => {
                 let args: List = parse(params)?;
@@ -340,7 +396,9 @@ impl Host {
                     .unwrap()
                     .values()
                     .filter(|e| {
-                        !e.revoked && e.grant.participant(args.workspace_id, args.session_id)
+                        !e.revoked
+                            && (args.include_model || e.file_read_seq.is_none())
+                            && e.grant.participant(args.workspace_id, args.session_id)
                     })
                     .cloned()
                     .collect();
@@ -356,7 +414,7 @@ impl Host {
                         && let Ok(current) = Self::live_asset(client, entry.grant.grant_id)
                     {
                         let mut grant = json!(current.grant);
-                        if args.with_download_status {
+                        if args.with_download_status && current.file_read_seq.is_none() {
                             grant["can_start"] = json!(current.allows_page(0, PAGE_BYTES, None));
                         }
                         grants.push(grant);

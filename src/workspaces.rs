@@ -291,6 +291,7 @@ fn discover_host_executors(live_tools: &crate::tools::ToolSettings) -> Value {
 }
 
 struct Host {
+    clients: Mutex<HashMap<Uuid, std::sync::Weak<Client>>>,
     global_kb: crate::kb::KbService,
     registry: Arc<Registry>,
     settings: Arc<Settings>,
@@ -514,6 +515,7 @@ impl Host {
             "workbench.kb.global",
             "workbench.asset_grant",
             "workbench.asset_grant.download_status",
+            "workbench.asset_grant.model_text",
             "workbench.settings.get",
             "workbench.settings.save",
             "workbench.provider.settings.get",
@@ -1465,6 +1467,7 @@ pub async fn run(
         vec![registry.data.clone()],
     )?;
     let host = Arc::new(Host {
+        clients: Mutex::default(),
         global_kb,
         registry,
         settings,
@@ -1530,9 +1533,18 @@ fn enqueue(output: &Output, closed: &CancellationToken, frame: Value) -> bool {
 }
 
 async fn serve(stream: UnixStream, host: Arc<Host>) {
+    let peer_pid = stream
+        .peer_cred()
+        .ok()
+        .and_then(|p| p.pid())
+        .and_then(|p| u32::try_from(p).ok());
     let (input, mut writer) = stream.into_split();
     let closed = host.stop.child_token();
     let client = Arc::new(Client::new(closed.clone(), &host.global_kb));
+    host.clients
+        .lock()
+        .unwrap()
+        .insert(client.id, Arc::downgrade(&client));
     let (output, mut frames) = mpsc::channel::<Vec<u8>>(CONNECTION_OUTPUT_LIMIT);
     let writer_closed = closed.clone();
     let writer_task = tokio::spawn(async move {
@@ -1606,12 +1618,13 @@ async fn serve(stream: UnixStream, host: Arc<Host>) {
         let output = output.clone();
         requests.spawn(async move {
             let (_local, _global) = (local, global);
-            handle(&host, &client, &output, id, value).await;
+            handle(&host, &client, &output, id, value, peer_pid).await;
         });
     }
     // Closing the stream revokes only this logical client. Accepted worker
     // opens must finish their registration handshake, and close on cancellation.
     closed.cancel();
+    host.clients.lock().unwrap().remove(&client.id);
     drop(reader);
     let _ = writer_task.await;
     let closing = client.close();
@@ -1620,9 +1633,17 @@ async fn serve(stream: UnixStream, host: Arc<Host>) {
     });
 }
 
-async fn handle(host: &Host, client: &Client, output: &Output, id: Value, mut value: Value) {
+async fn handle(
+    host: &Host,
+    client: &Client,
+    output: &Output,
+    id: Value,
+    mut value: Value,
+    peer_pid: Option<u32>,
+) {
     let params = value["params"].take();
     let result = match value["method"].as_str() {
+        Some("workbench.worker.model_text") => host.managed_model_page(peer_pid, params).await,
         Some("workbench.request") => match parse::<Request>(params) {
             Ok(args) => match args.workspace_id.as_deref().map(uuid).transpose() {
                 Ok(scope) => Ok(host.business(client, scope, args.request).await),

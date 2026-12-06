@@ -24,13 +24,14 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct Worker {
+    pub(super) pid: u32,
     pub instance_id: Uuid,
     pub bridge: Arc<Bridge>,
     pub reaped: CancellationToken,
     pub registration_slots: Arc<super::Semaphore>,
     registry: Arc<Registry>,
     route_id: Uuid,
-    core_id: Uuid,
+    pub(super) core_id: Uuid,
     connections: tokio::sync::Mutex<HashMap<Uuid, Arc<WorkerClient>>>,
     subscribed: Mutex<HashMap<Uuid, broadcast::Sender<Value>>>,
     max_clients: usize,
@@ -153,6 +154,7 @@ impl Worker {
         }
         let mut child = command.spawn().map_err(|_| invalid_ready())?;
         let mut writer = child.stdin.take().ok_or_else(invalid_ready)?;
+        let pid = child.id().ok_or_else(invalid_ready)?;
         let mut reader = BufReader::new(child.stdout.take().ok_or_else(invalid_ready)?);
         let (output, mut frames) = mpsc::channel::<OutputFrame>(QUEUE_LIMIT);
         let stop = host.stop.child_token();
@@ -256,6 +258,7 @@ impl Worker {
         };
         let _ = startup_guard.disarm();
         let worker = Arc::new(Self {
+            pid,
             instance_id: Uuid::new_v4(),
             bridge,
             reaped,

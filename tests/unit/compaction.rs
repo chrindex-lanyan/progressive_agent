@@ -594,6 +594,31 @@ fn snapshot_plan_summary_matches_plan_fields() {
 }
 
 #[test]
+fn full_l2_coverage_fits_the_frozen_plan() {
+    let mut plan = v2_plan();
+    let l2 = plan.l2.as_mut().unwrap();
+    let messages: Vec<_> = (0..MAX_L2_COVERED_MESSAGES)
+        .map(|index| PlanCoveredMessage {
+            event_id: Uuid::from_u128(10_000 + index as u128),
+            seq: (u64::MAX - (MAX_L2_COVERED_MESSAGES - index) as u64).to_string(),
+            sha256: digest(&index.to_le_bytes()),
+        })
+        .collect();
+    l2.covered = PlanCovered {
+        count: messages.len() as u32,
+        first_event_id: messages.first().unwrap().event_id,
+        last_event_id: messages.last().unwrap().event_id,
+        digest: covered_digest(&messages).unwrap(),
+        messages,
+    };
+    l2.protected_event_ids = (0..MAX_L2_PROTECTED)
+        .map(|index| Uuid::from_u128(20_000 + index as u128))
+        .collect();
+    let encoded = encode_plan(&plan).unwrap();
+    assert_eq!(decode_plan(&encoded).unwrap(), plan);
+}
+
+#[test]
 fn plan_v2_l2_summary_roundtrips_and_rejects_protected_or_inconsistent_cover() {
     let plan = v2_plan();
     assert_eq!(plan.version, PLAN_FORMAT_VERSION_V2);

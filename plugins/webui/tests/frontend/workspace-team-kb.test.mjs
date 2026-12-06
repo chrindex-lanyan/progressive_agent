@@ -93,7 +93,7 @@ test('kb view loads summary/items and grants global access through RPC only', as
   const f = fixture(t, KB_CAPABILITIES, (method, params) => {
     if (method === 'grant.list') return {grants:[]};
     if (method === 'grant.grant') return {grants:[{grant_id:'grant-1',subject:'client',scope:'read',target:'global',created_at:'now',created_by:'client'}]};
-    if (method === 'kb.observe.summary') return {scope:params.scope,schema_version:5,limits:{},usage:{used_bytes:1,limit_bytes:100,percent:1,warning:false,full:false},counts:{categories:1,tags:0,items:1,active_items:0,draft_items:1,evidence:0,relations:0,revisions:0},warnings:[],capabilities:KB_CAPABILITIES};
+    if (method === 'kb.observe.summary') return {scope:params.scope,schema_version:5,limits:{},usage:{used_bytes:1,limit_bytes:3,percent:100/3,warning:false,full:false},counts:{categories:1,tags:0,items:1,active_items:0,draft_items:1,evidence:0,relations:0,revisions:0},warnings:[],capabilities:KB_CAPABILITIES};
     if (method === 'kb.category.list') return {scope:params.scope,categories:[{id:'cat-1',parent_id:null,name:'Cat',depth:1,revision:1}]};
     if (method === 'kb.tag.list') return {scope:params.scope,tags:[]};
     if (method === 'kb.item.list') return {scope:params.scope,total:1,offset:0,limit:50,items:[{id:'item-1',category_id:'cat-1',title:'Item',status:'draft',confidence:0.5,revision:1,tags:[],related_labels:[]}]};
@@ -102,7 +102,7 @@ test('kb view loads summary/items and grants global access through RPC only', as
   assert.equal(kbSupported(f.state), true);
   const view = createKbView(f.state, {rpc:f.rpc, onStatus:(_text, _kind) => {}});
   assert.equal(await view.load(), true);
-  assert.match(f.node('settings-kb-summary').textContent, /范围：workspace/);
+  assert.match(f.node('settings-kb-summary').textContent, /范围：workspace.*1\/3 字节 \(33\.33%\)/);
   assert.match(f.node('settings-kb-items').textContent, /Item/);
   assert.equal(f.node('settings-kb-grant-read').disabled, false);
   f.node('settings-kb-grant-read').onclick();

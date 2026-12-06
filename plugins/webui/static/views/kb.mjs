@@ -39,7 +39,8 @@ const EVIDENCE_KINDS = Object.freeze(['file', 'url', 'session', 'tool_output', '
 const RELATION_TYPES = Object.freeze(['causal', 'composition', 'dependency', 'association', 'evolution']);
 const RELATION_DIRECTIONS = Object.freeze(['forward', 'reverse', 'bidirectional']);
 const DEFAULT_RELATION_CONFIDENCE = 0.5;
-const searchScoreFormat = new Intl.NumberFormat('zh-CN', {maximumSignificantDigits:4, useGrouping:false});
+const shortNumber = new Intl.NumberFormat('zh-CN', {maximumSignificantDigits:4, useGrouping:false});
+function percentage(value) { return Number.isFinite(value) ? shortNumber.format(value) + '%' : '—'; }
 function text(value, fallback = '') { return typeof value === 'string' ? value : value === undefined || value === null ? fallback : String(value); }
 function plain(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
 function list(value) { return Array.isArray(value) ? value : []; }
@@ -503,7 +504,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       + '（active ' + text(c.active_items, '?') + ' / draft ' + text(c.draft_items, '?') + '）'
       + ' · evidence ' + text(c.evidence, '?') + ' · relations ' + text(c.relations, '?')
       + ' · revisions ' + text(c.revisions, '?')
-      + ' · 用量 ' + text(u.used_bytes, '?') + '/' + text(u.limit_bytes, '?') + ' 字节 (' + text(u.percent, '?') + '%)'
+      + ' · 用量 ' + text(u.used_bytes, '?') + '/' + text(u.limit_bytes, '?') + ' 字节 (' + percentage(u.percent) + ')'
       + (summary.archived === true ? ' · 已归档（只读）' : ''));
     const warning = $('settings-kb-warning');
     if (warning) {
@@ -3897,7 +3898,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
         + '，成员 ' + text(busyValue.active_members, '?') + '，派发 ' + text(busyValue.active_dispatches, '?')
         + '，后台作业 ' + text(busyValue.active_jobs, '?') + '；生成和应用计划时重新检查） · capacity '
         + text(capacity.used_bytes, '?') + '/' + text(capacity.limit_bytes, '?') + ' 字节 ('
-        + text(capacity.percent, '?') + '%)' + actionText);
+        + percentage(capacity.percent) + ')' + actionText);
     } else setText('settings-kb-merge-preview-meta', '尚未 preview active workspace。');
     if (mergePlan) {
       const target = plain(mergePlan.target_snapshot) ? mergePlan.target_snapshot : {};
@@ -4552,7 +4553,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       if (hit.archived) li.append(el(document, 'span', 'badge', '已归档'));
       li.append(el(document, 'p', '', hit.snippet));
       appendReadSummary(document, li, hit, {relations:true});
-      const score = Number.isFinite(hit.score) ? searchScoreFormat.format(hit.score) : '—';
+      const score = Number.isFinite(hit.score) ? shortNumber.format(hit.score) : '—';
       li.append(el(document, 'p', 'hint', 'id：' + hit.id + ' · score ' + score + ' · tags ' + list(hit.tags).join('、')));
       const open = el(document, 'button', '', '打开条目');
       open.type = 'button'; open.onclick = () => void selectItem(hit.id);

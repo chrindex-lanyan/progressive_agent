@@ -1199,8 +1199,13 @@ async fn malformed_completed_body_result_is_ignored_and_resource_needs_a_valid_b
         )
         .await
         .unwrap();
-    let history = f.runtime.history(f.session).await.unwrap();
-    let step = crate::runtime::skills::load_for_step(&f.runtime, history, settings)
+    let session = f.session;
+    let skill_events = f
+        .runtime
+        .db(move |store| skills::step_evidence(store, session, None))
+        .await
+        .unwrap();
+    let step = crate::runtime::skills::load_for_step(&f.runtime, skill_events, settings)
         .await
         .unwrap();
     // The public load_for_step contract remains healthy after the malformed

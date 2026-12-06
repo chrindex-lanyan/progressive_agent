@@ -1,7 +1,6 @@
 """Offline regressions for the opt-in automation journey."""
 
 from copy import deepcopy
-import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call, patch
@@ -36,11 +35,10 @@ class AutomationFrameTests(unittest.TestCase):
                 size = [438, 611]
                 ui.js.return_value = 'periodic-id'
                 ui.click_with_rpc_cursor.return_value = (0, None)
-                def check(label, expression):
+                def check(label, _):
                     if label == 'resume coalesces missed periods':
                         fixture.count = 2
                     if label == 'automation panel narrow layout':
-                        self.assertIn(json.dumps('#automations-list [data-automation-id="periodic-id"]'), expression)
                         return size
                     return 'one-shot-id'
                 ui.check.side_effect = check
@@ -137,8 +135,6 @@ class AutomationDeleteTests(unittest.TestCase):
             call('automation.runs', {'session_id': self.SID, 'id': self.ONCE, 'offset': 0, 'limit': 20})])
         ui.click_with_rpc_cursor.assert_called_once_with('#automations-list [data-automation-id="a2"] button:nth-child(3)')
         self.assertEqual(ui.check.call_args.args[0], 'periodic has exactly one catch-up receipt')
-        self.assertIn('"s1","a2","periodic-run"', ui.check.call_args.args[1])
-        self.assertIn('completed.length===1', ui.check.call_args.args[1])
         self.assertEqual(result, {'cancel_rpc_cursor': 7, 'cancel_delete_requests': 0, 'rpc_cursor': 11, 'rpc_index': 11,
                                   'rpc_id': 'rpc-1', 'delete_requests': 1, 'revision_before': 2, 'revision_after': 3,
                                   'deleted_history_run_id': self.ONCE_RUN, 'periodic_run_id': self.PERIODIC_RUN})

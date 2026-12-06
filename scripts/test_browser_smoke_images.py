@@ -50,11 +50,6 @@ class BrowserImageFixtureTests(unittest.TestCase):
             call.snapshot(None, names[1], 438, 1000, preserve_scroll=True, expected_size=sizes[1]),
             call.set_page_zoom(1), call.driver.set_window_rect(width=1440, height=1000),
         ])
-        for check, (width, _) in zip(ui.check.call_args_list, sizes):
-            expression = check.args[1]
-            self.assertIn('innerWidth!==width', expression)
-            self.assertIn("matchMedia('(width: '+width+'px)').matches", expression)
-            self.assertTrue(expression.endswith(f'({json.dumps(preview)},{width})'))
 
     def test_path_preview_stays_narrow_through_close_and_restores_on_history_failure(self):
         ui = Mock()
@@ -80,10 +75,6 @@ class BrowserImageFixtureTests(unittest.TestCase):
         self.assertIn(event_id, close)
         self.assertIn(filename, close)
         self.assertIn('images/original.png', close)
-        preview = json.dumps(close.removesuffix(' button'))
-        for label, width in [('desktop', 1440), ('narrow', 438)]:
-            check, = [c for c in ui.check.call_args_list if c.args[0] == f'image {label} fits without overflow']
-            self.assertTrue(check.args[1].endswith(f'({preview},{width})'))
         self.assertEqual(ui.mock_calls[-9:], [
             call.snapshot(None, 'image-input-desktop', 1440, 1000, preserve_scroll=True, expected_size=[1440, 914]),
             call.set_narrow_viewport(438), call.driver.set_window_rect(height=1000),

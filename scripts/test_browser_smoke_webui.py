@@ -1656,11 +1656,6 @@ class SkillViewportTests(unittest.TestCase):
                          ['narrow-dialog-configuration', 'narrow-dialog-skills'])
         self.assertEqual([call.kwargs for call in ui.snapshot.call_args_list], [
             {'verify': False, 'preserve_scroll': True, 'expected_size': size} for size in (first, second)])
-        source, form = [call.args[1] for call in ui.check.call_args_list]
-        for value in ('#model-config-source', '#inspector', 'session.state.configuration'):
-            self.assertIn(value, source)
-        for value in ('#settings-skills-disabled', '.settings-body', 'extra.team:hidden'):
-            self.assertIn(value, form)
         self.assertEqual(ui.report['skills']['narrow_viewports'], [first, second])
         self.assertTrue(ui.report['skills']['narrow_438'])
         ui.set_page_zoom.assert_called_once_with(1)

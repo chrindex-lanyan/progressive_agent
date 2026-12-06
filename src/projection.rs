@@ -1290,21 +1290,26 @@ fn project_snapshot_inner(
     });
     let periodic_bound = delivered_periodic_notices(&history[..before_snapshot]);
     let mut messages = vec![frozen_system_message(&system, p, &config)];
+    let mut frozen_history = Vec::new();
+    let mut remaining = history.iter();
     for id in &ids {
-        let event = history
-            .iter()
-            .find(|e| {
-                e.event_id == *id
-                    && if is_gated_periodic_notice(e) {
-                        // Old snapshots may already reference a notice left behind
-                        // by a failed request. Preserve their frozen bytes only.
-                        is_legacy_periodic_notice(e)
-                            || periodic_bound.contains_key(id)
-                            || periodic_snapshot_matches(e, snapshot)
-                    } else {
-                        is_effective_history(e, &bound)
-                    }
-            })
+        let matches = |e: &&JournalEvent| {
+            e.event_id == *id
+                && if is_gated_periodic_notice(e) {
+                    // Old snapshots may already reference a notice left behind
+                    // by a failed request. Preserve their frozen bytes only.
+                    is_legacy_periodic_notice(e)
+                        || periodic_bound.contains_key(id)
+                        || periodic_snapshot_matches(e, snapshot)
+                } else {
+                    is_effective_history(e, &bound)
+                }
+        };
+        // Writers emit the frozen IDs in history order. Older explicit orders
+        // still resolve by ID if the next record precedes this cursor.
+        let event = remaining
+            .find(matches)
+            .or_else(|| history.iter().find(matches))
             .ok_or_else(|| problem("snapshot references missing/non-history event"))?;
         if event.seq.parse::<u64>().unwrap_or(u64::MAX) >= snapshot.seq.parse::<u64>().unwrap_or(0)
         {
@@ -1314,6 +1319,9 @@ fn project_snapshot_inner(
         let message = message_from_reader(read, event)?;
         crate::context_policy::validate_response(event, &message, history)?;
         messages.push(message);
+        if version == 4 {
+            frozen_history.push(event);
+        }
     }
     if let Some(message) = crate::progress::frozen_message(read, snapshot, history)? {
         messages.push(message);
@@ -1410,7 +1418,7 @@ fn project_snapshot_inner(
                 read,
                 l2,
                 &ids,
-                history,
+                &frozen_history,
                 &mut messages,
                 &config,
                 source.as_deref(),
@@ -1619,7 +1627,7 @@ fn apply_l2_context(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     l2: &crate::compaction::PlanL2,
     ids: &[Uuid],
-    history: &[JournalEvent],
+    frozen: &[&JournalEvent],
     messages: &mut Vec<Value>,
     config: &ProviderConfig,
     source: Option<&[L2SummarySource]>,
@@ -1646,16 +1654,15 @@ fn apply_l2_context(
         .ok_or_else(|| problem("L2 coverage touches the protected recent window"))?;
 
     let mut entries = source.as_ref().map(|_| Vec::with_capacity(count));
-    let mut covered_ids = BTreeSet::new();
     for (offset, expected) in covered.messages.iter().enumerate() {
         let id = ids[start + offset];
-        if id != expected.event_id || !covered_ids.insert(id) {
+        if id != expected.event_id {
             return Err(problem("L2 coverage interval mismatch"));
         }
-        let event = history
-            .iter()
-            .find(|event| event.event_id == id && is_history(event))
-            .ok_or_else(|| problem("L2 coverage references missing history"))?;
+        let event = frozen[start + offset];
+        if !is_history(event) {
+            return Err(problem("L2 coverage references missing history"));
+        }
         if event.seq != expected.seq {
             return Err(problem("L2 coverage sequence mismatch"));
         }
@@ -1685,85 +1692,45 @@ fn apply_l2_context(
         }
     }
 
-    for offset in 0..count {
-        let id = ids[start + offset];
-        let event = history
-            .iter()
-            .find(|event| event.event_id == id)
-            .ok_or_else(|| problem("L2 coverage event disappeared"))?;
-        let message = message_from_reader(read, event)?;
-        if event.kind == "tool.result" {
+    // L1 changes only a tool result's content. Assistant call IDs in the
+    // verified message view and provider IDs on result events still match it.
+    let mut calls: HashMap<&str, bool> = HashMap::new();
+    for (index, event) in frozen.iter().enumerate().skip(start) {
+        let inside = index < end;
+        if inside && event.kind == "model.response" {
+            for id in messages[index + 1]["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|call| call["id"].as_str())
+            {
+                calls.insert(id, false);
+            }
+        }
+        if event.kind != "tool.result" {
+            continue;
+        }
+        let provider_id = event.payload["provider_tool_id"].as_str();
+        if inside {
             if !crate::compaction::l2_outcome_is_resolved(
                 event.payload["status"].as_str().unwrap_or(""),
                 event.payload["effect"].as_str().unwrap_or(""),
             ) {
                 return Err(problem("L2 coverage includes a protected unknown effect"));
             }
-            let provider_id = event.payload["provider_tool_id"]
-                .as_str()
-                .ok_or_else(|| problem("L2 tool result has no provider id"))?;
-            let mut paired = false;
-            for earlier in ids[..start + offset].iter().rev() {
-                let Some(candidate) = history
-                    .iter()
-                    .find(|candidate| candidate.event_id == *earlier && is_history(candidate))
-                else {
-                    continue;
-                };
-                if candidate.kind != "model.response" {
-                    continue;
-                }
-                let candidate_message = message_from_reader(read, candidate)?;
-                if candidate_message["tool_calls"]
-                    .as_array()
-                    .is_some_and(|calls| {
-                        calls
-                            .iter()
-                            .any(|call| call["id"].as_str() == Some(provider_id))
-                    })
-                {
-                    if !covered_ids.contains(earlier) {
-                        return Err(problem("L2 coverage breaks a tool call/result pair"));
-                    }
-                    paired = true;
-                    break;
-                }
-            }
-            if !paired {
-                return Err(problem("L2 coverage breaks a tool call/result pair"));
-            }
+            let id = provider_id.ok_or_else(|| problem("L2 tool result has no provider id"))?;
+            let matched = calls
+                .get_mut(id)
+                .ok_or_else(|| problem("L2 coverage breaks a tool call/result pair"))?;
+            *matched = true;
+        } else if provider_id.is_some_and(|id| calls.contains_key(id)) {
+            return Err(problem("L2 coverage breaks a tool call/result pair"));
         }
-        if event.kind == "model.response"
-            && let Some(calls) = message["tool_calls"].as_array()
-        {
-            for call in calls {
-                let Some(call_id) = call["id"].as_str() else {
-                    continue;
-                };
-                let mut results = Vec::new();
-                for later in &ids[start + offset + 1..] {
-                    let Some(candidate) = history
-                        .iter()
-                        .find(|candidate| candidate.event_id == *later && is_history(candidate))
-                    else {
-                        continue;
-                    };
-                    if candidate.kind == "tool.result"
-                        && candidate.payload["provider_tool_id"].as_str() == Some(call_id)
-                    {
-                        results.push(*later);
-                    }
-                }
-                if results.is_empty() {
-                    return Err(problem(
-                        "L2 coverage includes an assistant tool call without results",
-                    ));
-                }
-                if results.iter().any(|id| !covered_ids.contains(id)) {
-                    return Err(problem("L2 coverage breaks a tool call/result pair"));
-                }
-            }
-        }
+    }
+    if calls.values().any(|matched| !matched) {
+        return Err(problem(
+            "L2 coverage includes an assistant tool call without results",
+        ));
     }
 
     if let Some((source, entries)) = source.zip(entries) {

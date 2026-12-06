@@ -43,11 +43,11 @@
 
 ## 原图输入
 
-Linux 主会话接受当前工作区内或[由操作者上传](workspace-tools.md#image-uploads)的 PNG/JPEG 原文件。目录模型须同时声明 vision=true 与激活 vision_enabled=true；旧式 ProviderConfig 可显式设置 vision_enabled=true。OpenAI Chat、Responses 与 Anthropic Messages 支持这一激活，DeepSeek 拒绝。声明不触发自动发现、格式转换、OCR 或端点请求；未选中的不支持配置仍可保存，选择时才拒绝。
+Linux 主会话接受显式指定的 PNG/JPEG 原文件：`path` 可相对主工作区，也可为工作区外完整本机绝对路径；也接受[由操作者上传](workspace-tools.md#image-uploads)的原图。目录模型须同时声明 vision=true 与激活 vision_enabled=true；旧式 ProviderConfig 可显式设置 vision_enabled=true。OpenAI Chat、Responses 与 Anthropic Messages 支持这一激活，DeepSeek 拒绝。声明不触发自动发现、格式转换、OCR 或端点请求；未选中的不支持配置仍可保存，选择时才拒绝。
 
 | 边界 | 规则 |
 | --- | --- |
-| 输入来源 | `session.submit.images` 是有序数组，每项仅含 `path` 或 `upload_id`。路径相对主工作区，使用 /，拒绝绝对路径、网址、..、重复路径、受保护文件和越界链接。上传 ID 绑定当前逻辑客户端及会话。附加根图片见[附加根图片](workspace-tools.md#attached-root-images)；跨会话图片及成员输入另批接入。 |
+| 输入来源 | `session.submit.images` 是有序数组，每项仅含 `path` 或 `upload_id`。`path` 可相对主工作区，也可为工作区外完整本机绝对路径；统一使用 `/`，拒绝网址、空路径、`..`、重复路径、含反斜线或冒号的路径、受保护路径和越界链接。工作区外路径仍要经过普通读取的规范化、符号链接和句柄位置检查，只打开所选的普通文件。上传 ID 绑定当前逻辑客户端及会话。附加根图片见[附加根图片](workspace-tools.md#attached-root-images)；跨会话图片及成员输入另批接入。 |
 | 原图验证 | 按实际字节识别并完整解码。只接受静态 PNG/JPEG，拒绝动画、损坏和截断文件。每张最多 1 MiB、每边最多 4096 像素，工作区文件读取另受 `tools.max_file_bytes` 更低上限约束。单次输入及完整请求含历史均最多 4 张、4 MiB。 |
 | 持久化 | 首次入队保存原字节的 SHA-256 资产和来源、尺寸、MIME，绑定 session、operation 和 input。相同操作及原文、图片来源顺序重试使用首次接受的字节。源路径变更、删除或上传暂存清除后，历史仍使用原资产。 |
 | 协议投影 | 文本在前、图片依提交顺序。Chat 使用 image_url 的内嵌 data URL；Responses 使用 input_image 与 detail=auto；Messages 使用 image/base64 source。拒绝远程 URL、file_id 和未知图片字段。 |

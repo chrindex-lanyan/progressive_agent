@@ -8,7 +8,7 @@
 
 ### 按已知路径读取单个文件
 
-主会话可把已知的完整本机路径交给 `file.read` 或 `document.inspect`，即使文件位于另一个项目目录。相对路径仍以当前工作区为基准。显式提交的 PNG/JPEG 可沿已有图片输入进入视觉请求。读取由 Core 运行账户完成，凭据目录和私有会话存储继续受保护。对单个文件的读取只打开该文件；目录列举、写入和命令各走已有入口。公开 URL 可直接交给 [网页读取](#web-read)，沿宿主的联网和审批设置处理。
+主会话可把已知的完整本机路径交给 `file.read` 或 `document.inspect`，即使文件位于另一个项目目录。相对路径仍以当前工作区为基准。显式提交的 PNG/JPEG 可沿已有图片输入进入视觉请求。读取由 Core 运行账户完成，凭据目录和私有会话存储继续受保护。对单个文件的读取只打开该文件；目录列举、写入和命令各走已有入口。公开 URL 可直接交给 [网页读取](#web-read)，沿宿主的联网和审批设置处理。所有工作区外路径在打开前都会核对词法与规范化路径、受保护路径快照和句柄位置，不是任意读取授权。`runtime.skills.extra_dirs` 是普通读取的明确例外：这些根只为 `skill.read` 提供资源，`file.read` 和 `document.inspect` 不能借工作区外绝对路径读取其内容；词法路径或规范化路径落在根内、以及根内/根外符号链接跨过边界时，返回 `sensitive_path_denied`。其余外部普通文件仍按上述路径读取。
 
 本机两个工作区的回环模型试验核对了真实文本、DOCX 正文和 PNG 像素，普通读取均无需跨区审批。`.ssh` 及两个临时 Core 私有库均被拦下。原始结果在 `tmp/known-file-route-9anzw2of/final-ksymdtcb.json`。[文件读取实现](../../src/tools/backend/host.rs)
 
@@ -366,7 +366,7 @@ session.skills 为只读 RPC（操作员界面用）；模型工具 skill_read�
 
 操作员侧另有两个只读 RPC，都不执行脚本、不扩权、不改变 /skill 选择：session.skills 在原有 catalog 之外返回 sources（每项 source/label/path/state，state 为 available、missing 或 invalid；拿不到绝对路径的来源直接省略），session.skills.read 接受 session_id 与 id，返回同一 SkillContent 形状的 content。两者都从当前 live 设置重新加载目录，不改写会话历史或冻结快照；WebUI 的「运行参数 → 技能」只把它们当只读快照展示。
 
-资源读取须当前显式选择同版本正文，或历史已有同 ID + manifest 摘要的成功正文读取；否则 skill_body_required。资源重新打开检查目录与 manifest，版本变化返回 skill_changed；Step 内首次成功读取按 ID/path 缓存冻结字节。资源路径拒绝绝对路径、反斜杠、空/点/父目录和敏感段，不跟随链接，只接受有界普通 UTF-8 文件。普通 file.read 不因 extra root 获得访问权；脚本仍走原命令审批。
+资源读取须当前显式选择同版本正文，或历史已有同 ID + manifest 摘要的成功正文读取；否则 skill_body_required。资源重新打开检查目录与 manifest，版本变化返回 skill_changed；Step 内首次成功读取按 ID/path 缓存冻结字节。资源路径拒绝绝对路径、反斜杠、空/点/父目录和敏感段，不跟随链接，只接受有界普通 UTF-8 文件。普通 `file.read` 和 `document.inspect` 不因 extra root 获得访问权：只要请求路径词法上位于根内，或请求路径的 canonical 路径位于根本身或根的 canonical 路径内，就在读取前返回 `sensitive_path_denied`。这覆盖根内符号链接指向根外、根外符号链接指向根内的双向别名；检查以当前 Step 冻结的 extra_dirs 为范围，不改变 user/project skill 根或普通外部文件读取。脚本仍走原命令审批。
 
 `skills_version/asset/sha256/skills` 四字段全缺兼容旧快照，部分字段拒绝。wrapper 绑定 catalog、system_offset、selection_event_id；选择引用须是快照前最新合法选择。回放校验 suffix 精确偏移、元数据/正文 hash 和工具结果资格；bundle 另绑定同 Step catalog、模型 call slot 与 snapshot < response < intent < result 顺序。孤立结果、无正文资格资源和错配结果 ID 均拒绝。损坏历史正文不授予资格，可重新合法读取恢复。
 

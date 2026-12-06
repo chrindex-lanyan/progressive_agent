@@ -1,6 +1,6 @@
 # 当前状态与待办
 
-> 更新于 2026-12-07。按操作者可以完成的任务排期。产品验收条件见[功能需求](../requirement/harness-functional-requirements.md)，上轮试用证据见[可用性核查](harness-readiness-20261206.md)，缺陷逐项跟踪见[缺陷清单](../defects.md)。
+> 更新于 2026-12-07（rc.2 收口）。按操作者可以完成的任务排期。产品验收条件见[功能需求](../requirement/harness-functional-requirements.md)，上轮试用证据见[可用性核查](harness-readiness-20261206.md)，缺陷逐项跟踪见[缺陷清单](../defects.md)。
 
 ---
 
@@ -8,7 +8,7 @@
 
 ## 1. 一眼看清现状
 
-**Linux x86_64 可以开始有人监督的个人编码。** 单 Agent 首期选定的 20 项已经落地，从工作区选择、文件修改、项目测试到停止和恢复都可用。资料库和近期成员观测已经交付，两个工作区也能逐件交接原件。A 的一项 `file.read` 文本可由 B 的指定主会话在一次读取中分页取回并可撤销。当前已知 P0、P1 均为零。开放的 P2 为长会话工作集持续增长，团队和其他平台另有已冻结事项。真实模型在你项目上的交付质量、耗时与费用仍由实际使用决定。[功能与缺口](harness-readiness-20261206.md) · [长期增长和响应](harness-memory-and-latency.md#active-main-history)
+**Linux x86_64 可以开始有人监督的个人编码，rc.2 已完成整批交付验收。** 单 Agent 首期选定的 20 项已经落地，从工作区选择、文件修改、项目测试到停止和恢复都可用。资料库和近期成员观测已经交付，两个工作区也能逐件交接原件。A 的一项 `file.read` 文本可由 B 的指定主会话在一次读取中分页取回并可撤销。当前已知 P0、P1 均为零；开放的 P2 仍为 RT-19，团队和其他平台另有已冻结事项。rc.2 产品 HEAD 为 `8dbb3b5`，全量 Rust 33/33 目标 2,896 通过/0 失败/17 忽略，四协议、两项编码、默认 Firefox 539 项和跨区 12 项均通过；旧 `2fd8754` 的 rc.1 首轮 Rust 失败，不能与 rc.2 混写。真实模型在你项目上的交付质量、耗时与费用仍由实际使用决定。[当前整批验收](harness-readiness-20261206.md#2026-12-07-rc2-最终整批验收) · [长期增长和响应](harness-memory-and-latency.md#active-main-history)
 
 <a id="goal-board"></a>
 
@@ -27,23 +27,23 @@
 | 已交付，真实供应商表现待试用 | 给成员分工并查看结果 | 主会话派任务，成员做事、发消息、交结果，主会话验收；任务板和等待按需使用。用量显示数值及覆盖，缺数据时标明缺失。真实模型表现列入第 5 节。[操作图与 DSH 对照](team-observation.md#team-workflow) |
 | 已交付 | 查看会话磁盘占用 | 会话工具按需估算日志、附件与直接模型/运行资产。404 轮旧会话约 295.81 MiB，正式包查询约 280 毫秒。超时返回已扫描下界。[统计口径](sessions.md#disk-usage) |
 | 已交付 | 共用宿主资料库与各自的私有资料 | 两个工作区与两套旧库副本已核对记录身份和迁移结果。存量生产库的迁移时点由操作者决定。[资料库](kb-reuse.md#host-global-library) |
-| 继续跟踪 RT-19 | 在同一 Core 里长期续做 | 正式包从 404 轮历史恢复后再完成 16 轮真实文件读取，末次空闲 RSS 50.9 MiB，高水位 235.7 MiB。每轮仍读约 2.14 GiB，耗时中位 8.67 秒。后续优先减少正常回合的重复读，同时观察长期增长。[内存与响应](harness-memory-and-latency.md#musl-long-session) |
+| 继续跟踪 RT-19 | 在同一 Core 里长期续做 | 旧版 404 轮正式包的 16 轮真实文件读取仍每轮逻辑读约 2.14 GiB、耗时中位 8.67 秒，这是优化前基线。2026-12-07 只读审计把约 26 次整卷读取拆成追加 6 次、主历史 4 次、收据/输入消费 5 次、其它 visitor 9 次，并撤回“删除 settle existing”候选。本批不实施优化，下一步先在当前 HEAD 用 1 个普通回合插桩确认次数，再选最小点查询。[审计结论](harness-memory-and-latency.md#rt19-20261207) |
 
 ### 本轮交付与接手顺序
 
-本轮产品 `2fd8754` 已打包并核对归档清单。格式、严格 Clippy、插件测试及双平台脚本已通过。操作者要求立即交接，最终包的完整 Rust、四协议、两个编码任务、默认 Firefox 和跨区专项复验优先接续。准确收据与路径在 `tmp/progressive-agent-handoff.md`、`tmp/run-working-set-linf1ff6/handoff-checks.json`。
+本轮产品 `8dbb3b5` 已生成 rc.2 归档并完成整批验收：全量 Rust 33/33、四协议/8 会话恢复、编码 2/2、默认 Firefox 539/99/0、跨区 12 项。旧的 `2fd8754` rc.1 归档保留为历史候选，其四协议/编码/浏览器收据仍在，但全量 Rust 首轮 2,619/2/13、只跑了 7/33 目标，不具最终资格，也不含两处修复。当前收据、SHA 和复跑命令见 `tmp/progressive-agent-handoff.md` 与 `tmp/final-release-8dbb3b5/handoff-checks.json`；旧的 `tmp/run-working-set-linf1ff6/handoff-checks.json` 只描述 2fd，不得复用为新包历史。
 
 - **H-07 / R-04 跨区会话读取。** 接收会话按来源工作区和会话发起申请。操作者看到来源与读方，自己选“仅这一次”或“10 分钟内无需再次确认”。单次操作可以连续翻页；十分钟内同一读方可向同一来源发起多次独立读取，期限届满后再次申请。验收覆盖连续翻页、第二次独立读取、到期和另一接收会话。
-- **已交付的普通文件读取。** 两个真实工作区已核对外部文本、DOCX 和显式提交的 PNG 的实际模型输入，9/9 场景通过。证据在 `tmp/known-file-route-9anzw2of/final-ksymdtcb.json`。[操作与边界](workspace-tools.md#ordinary-file-reference) 普通单文件路径沿文件工具读取，包括工作区外的普通文件。操作系统权限、凭据目录和 Core 私有数据的保护继续生效。URL 沿已有网页读取和联网设置处理。文件引用本身无需再申请跨会话授权，文件格式由相应工具处理。
+- **已交付的普通文件读取。** 两个真实工作区已核对外部文本、DOCX 和显式提交的 PNG 的实际模型输入，9/9 场景通过。证据在 `tmp/known-file-route-9anzw2of/final-ksymdtcb.json`。[操作与边界](workspace-tools.md#ordinary-file-reference) 普通单文件路径沿文件工具读取，包括工作区外的普通文件。`runtime.skills.extra_dirs` 是例外：普通 `file.read`/`document.inspect` 只要在词法或 canonical 路径上命中这些技能根，就返回 `sensitive_path_denied`，不能借绝对路径读取技能资源。操作系统权限、凭据目录和 Core 私有数据的保护继续生效。URL 沿已有网页读取和联网设置处理。文件引用本身无需再申请跨会话授权，文件格式由相应工具处理。
 
 - 用已落盘的运行 ID 和未完成索引定位当前运行。重启只结算待审批；任务和模型只查询尚未消费的输入与这些输入的附件。长队列和旧版本的全量导出继续按各自入口核对。代码在 `src/storage/business.rs`、`src/storage/input_documents.rs`、`src/runtime/recovery.rs`。静态包对照和当前批次的原始结果在 `tmp/run-working-set-linf1ff6/`。
 - 新用户从发行目录无参启动，用同一账号跨版本继续工作。已有本地工作台、显式配置和数据路径分别核对。启动代码在 `src/main.rs`，发行说明由 `scripts/pack_release.py` 生成。[安装与选择项目](../../readme.md)
 
 ### 已验收的交付和接下来的工作
 
-本次交付的静态包源码为 `b78ae0a`，位于 `tmp/musl-release-b78ae0a/`。完整 Firefox 工作台、四种模型协议和两个编码任务均已在包内程序上通过。[本轮交付与收据](harness-readiness-20261206.md#current-linux-batch)
+上一批完整验收的静态包源码为 `b78ae0a`，位于 `tmp/musl-release-b78ae0a/`；它保留为历史基线，不是本轮 rc.2。当前 rc.2 静态包源码为 `8dbb3b5`，位于 `tmp/musl-release-8dbb3b5/`，四协议、两个编码任务、默认 Firefox 和跨区专项均已在包内程序上通过。[rc.2 验收](harness-readiness-20261206.md#2026-12-07-rc2-最终整批验收) · [历史批次](harness-readiness-20261206.md#current-linux-batch)
 
-下一批集中于 RT-19 中耗时最多的历史重建，以及真实使用反馈指出的工作流缺口。收尾核对的两遍读取各约 0.18 秒，压缩预判和正式快照之间允许用户更换技能；两处沿用现有语义。[定位与数据](harness-memory-and-latency.md#musl-long-session)
+下一批集中于 RT-19 中耗时最多的历史重建，以及真实使用反馈指出的工作流缺口。2026-12-07 的只读审计只做定位，本批不实施优化；下一步先用一个普通回合在当前 HEAD 插桩确认整卷次数，再评估仅 `settle_inner`、仅 `publication.is_none()` 的专用点查询。收尾核对的两遍读取各约 0.18 秒，压缩预判和正式快照之间允许用户更换技能；两处沿用现有语义。[定位与数据](harness-memory-and-latency.md#musl-long-session) · [审计结论](harness-memory-and-latency.md#rt19-20261207)
 
 基本检查服务于防止误写、丢更新和错发资料。文件写入保留旧版本冲突处理和落盘同步，正常写完的文件按已同步的 inode 和长度确认。只读的磁盘估算使用固定读取范围和普通文件大小。
 

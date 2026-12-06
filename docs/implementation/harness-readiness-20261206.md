@@ -1,14 +1,26 @@
 # Progressive Agent 开发完成度与可用性核查
 
-**Linux x86_64 的个人编码主线已经可用，适合由操作者审阅修改、批准操作并核对项目测试。** 核查基于 `9700x_vm:/home/lanyan/gitcode/progressive_agent` 的 `devel-cxy-scripts` 分支，初次核查为 2026-12-06，存储与性能复核为 2026-12-07。单文件和跨文件任务均穿过实际 Core、WebUI、文件工具与原项目测试。模型回复使用回环服务。真实模型在操作者项目上的交付质量、返工和费用由实际使用判断。
+**Linux x86_64 的个人编码主线已经可用，适合由操作者审阅修改、批准操作并核对项目测试。** 核查基于 `9700x_vm:/home/lanyan/gitcode/progressive_agent` 的 `devel-cxy-scripts` 分支，初次核查为 2026-12-06，rc.2 整批验收及存储与性能复核为 2026-12-07。单文件和跨文件任务均穿过实际 Core、WebUI、文件工具与原项目测试。模型回复使用回环服务。真实模型在操作者项目上的交付质量、返工和费用由实际使用判断。
 
 Linux 工作台、单 Agent 首期选定的 20 项和主会话资料库均已交付。计划、任务、审批、文件与命令、停止与恢复可以在同一个项目里一起使用。A 授权的一项工具文本可由 B 的指定主会话连续读取 27 页，第一页后可撤回剩余页。当前缺陷台账的 P0、P1 均为零，仍开放的 P2 是长会话的内存增长和响应。团队扩权与下一平台的范围在目标板单列。[选定的日常功能](todo.md#workspace-workbench) · [尚有实现缺口的功能](todo.md#next) · [缺陷台账](../defects.md)
 
-### 2026-12-07 迁移时的版本
+### 2026-12-07 rc.2 最终整批验收
 
-开发分支的产品源码 `2fd8754` 已生成静态 Linux RC。主会话支持依完整路径读外部普通文件，跨区会话正文可由操作者选单次或十分钟。两种授权已通过双工作区的开发构建 Firefox 旅程。该 RC 已过格式、严格 Clippy 和跨平台脚本检查。操作者要求立即交接时，全量 Rust 回归止于主库编译，最终归档的四协议、两项编码任务和完整浏览器验收尚待执行。下面标明的 `b78ae0a` 是上一份经过整批验收的产品。当前包、收据及恢复命令见 `tmp/progressive-agent-handoff.md`。
+当前最终候选是 Linux x86_64 musl 归档 `release-v0.2.0-rc.2-progressive_agent-x86_64-unknown-linux-musl.tar.gz`，位于 `tmp/musl-release-8dbb3b5/`，SHA-256 `5a3f4337d19a0238f4b6f71387f36a19b3ac136c5faeb8f0e7a90928eaa81ec1`。归档清单记录产品 HEAD `8dbb3b5`、`dirty=false`、目标 `x86_64-unknown-linux-musl`、版本 `v0.2.0-rc.2`。
+
+整批结果：`cargo fmt` 与严格 Clippy 退出码均为 0；全量 `cargo test --locked --workspace --all-targets --no-fail-fast` 执行 33/33 个目标，2,896 项通过、0 失败、17 项忽略，耗时约 818 秒。归档上的四协议回环验收通过，8 个会话重启恢复；两项固定编码任务 2/2 通过；默认 Firefox 旅程 539 项检查、99 张非空截图、页面脚本错误 0；跨区专项 12 项检查通过，once/ten_minutes/active 各读 2 页，deny 0 页。原始收据在 `tmp/final-rust-20261207/`、`tmp/final-release-8dbb3b5/`、`tmp/harness-baseline-rc2/`、`tmp/final-firefox-8dbb3b5/`，逐项索引见 `tmp/final-release-8dbb3b5/handoff-checks.json`。
+
+Rust 收据记录的仓库 HEAD 是 `71481bf`，但工作树只改了 `src/runtime/tool_loop.rs`、`tests/unit/images.rs`、`tests/unit/runtime/skills.rs` 三处；这同一工作树随后提交为 `3935ae4`（图片测试更新）和 `8dbb3b5`（Skills 边界修复）。所以收据里的 `head` 不是归档 head，归档及四协议报告以 `8dbb3b5` 为准，不能把两者混为一个提交。
+
+旧候选 `2fd8754`/`v0.2.0-rc.1` 的全量 Rust 首轮仅覆盖 7/33 个目标：2,619 项通过、2 项失败、13 项忽略，随后 26 个目标因 fail-fast 跳过。失败是过期图片路径测试和 extra skill root 被普通 `file.read` 绕过。修复前它不能作为最终全量通过版本。旧包的成功收据仍在：归档 `tmp/musl-release-2fd8754/`、四协议 `tmp/final-acceptance-2fd8754/rc-run2-report.json`、编码 `tmp/final-acceptance-2fd8754/coding-run3-report.json` 与 `tmp/harness-baseline-r1/report.json`、Firefox/跨区 `tmp/final-firefox-2fd8754/`，首轮 Rust 失败日志 `tmp/final-rust-2fd8754/`。`rc-run1` 因 Core 启动失败退出 1，不是四协议结果。
+
+### 2026-12-07 rc.1 迁移时的版本（历史，不含修复）
+
+旧候选产品源码 `2fd8754` 已生成静态 Linux RC。主会话支持依完整路径读外部普通文件，跨区会话正文可由操作者选单次或十分钟。两种授权已通过双工作区的开发构建 Firefox 旅程。该 RC 已过格式、严格 Clippy 和跨平台脚本检查。四协议、两项编码和默认 Firefox 后来在旧包上通过（编码成功收据在 `tmp/final-acceptance-2fd8754/coding-run3-report.json` 与 `tmp/harness-baseline-r1/report.json`，均记录仓库 head `71481bf`；该提交在 `2fd` 上只多文档，产品代码相同），但全量 Rust 首轮失败，且不含 `3935ae4`、`8dbb3b5` 修复；下面保存该时点的历史判断，不代表 rc.2。当前包、收据及恢复命令见 `tmp/progressive-agent-handoff.md` 和 `tmp/final-release-8dbb3b5/handoff-checks.json`。
 
 <a id="current-linux-batch"></a>
+
+以下“本轮 Linux 交付”“这批功能能完成什么”“本批的功能增长与删减”和“批量验收”保存 `b78ae0a`、`4e0c65f` 等此前基线的历史证据，不是 rc.2 的新增验收；rc.2 的结论只看上一节。
 
 ## 本轮 Linux 交付
 

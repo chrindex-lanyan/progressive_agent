@@ -73,6 +73,12 @@
 
 ## 3. 本轮已修复并验证记录（2026-11-30）
 
+### 2026-12-07 rc.2 修复与测试维护
+
+- **`DEF-TOOL-12`（P1，extra skill root 普通读取越界）已修复。** `97db1ac` 引入的边界把 `runtime.skills.extra_dirs` 当作可直接读取的目录，普通 `file.read`/`document.inspect` 可用工作区外绝对路径读取技能正文或资源，绕过 `skill.read` 的资源门禁。`8dbb3b5` 在 `src/runtime/tool_loop.rs` 的读取准备前增加根检查：先比较请求路径的词法前缀，再比较请求路径与根的 canonical 路径，覆盖根内路径、根内符号链接指向根外、根外符号链接指向根内三种情况，命中返回 `sensitive_path_denied`；未把根注册进全局 `ToolHost`，也未改变 user/project skill 根。回归用例 `extra_skill_roots_do_not_authorize_ordinary_reads_through_symlinks`（`tests/unit/runtime/skills.rs`）用两组哨兵正文确认两类链接读取都失败且不泄露内容。影响是关闭外部读取越界；其余工作区外普通文件仍按原路径读取，全量 Rust 33/33 目标通过。[修复提交](https://gitcode.com/chrindex/progressive_agent/commit/8dbb3b5) · [Skills 边界](implementation/workspace-tools.md#skills)
+- **测试维护，不是产品缺陷：过期图片路径用例。** 产品已接受显式本机绝对路径，但旧单元测试仍要求拒绝 `/a.png`。`3935ae4` 只把该合法值移入正向集合，并继续拒绝 `../`、`./`、`//`、`a/`、反斜杠、`C:/`、控制字符和空路径；未改 `src/images.rs` 的产品逻辑。它属于测试与现状对齐，不应当作独立产品修复或安全修复。[图片路径边界](implementation/provider-notes.md#image-input)
+- 首轮全量 Rust 在修复前只执行 7/33 个目标，2,619 项通过、2 项失败、13 项忽略；失败即上述两个用例。26 个目标因 fail-fast 跳过，修复后以 `--no-fail-fast` 重跑 33/33，结果 2,896 通过、0 失败、17 忽略。首轮日志和退出码保留在 `tmp/final-rust-2fd8754/`，修复后收据在 `tmp/final-rust-20261207/`。
+
 ### 2026-12-06 Linux 日常开发入口与数据读取
 
 - **超限导出及旧收据查询已修复。** 80 MiB 历史超出单包格式后按原限额结束，Core 的峰值由 129 降至 63 MiB。正常小包和旧收据状态均通过公开入口核对。[导出实测](implementation/harness-memory-and-latency.md#bounded-session-export)

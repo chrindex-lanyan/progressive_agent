@@ -1,0 +1,206 @@
+use super::*;
+
+pub(crate) const CHECKPOINT_FIELD: &str = "context_checkpoint_snapshot_id";
+pub(crate) const CHECKPOINT_KIND: &str = "context.checkpoint";
+pub(crate) struct ContextCheckpoint {
+    pub(crate) snapshot_id: Uuid,
+    pub(crate) last_seq: String,
+    pub(crate) summary: String,
+}
+
+fn checkpoint_source(event: &JournalEvent) -> bool {
+    let p = &event.payload;
+    event.kind == "request.snapshot"
+        && p["purpose"] == "main"
+        && p["projection_version"] == 4
+        && p["context_summary_candidate_event_id"].is_string()
+        && p["context_plan_summary"]["l2"]["insertion_index"] == 0
+}
+fn compatible(anchor: &JournalEvent, selection: &Value, config: &Value) -> bool {
+    anchor.payload["selection"] == *selection && anchor.payload["provider_config"] == *config
+}
+pub(crate) fn live_checkpoint(
+    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
+    history: &[JournalEvent],
+    selection: &Value,
+    config: &ProviderConfig,
+) -> Result<Option<ContextCheckpoint>, RpcError> {
+    if history.len() < crate::compaction::MAX_L2_COVERED_MESSAGES / 2 {
+        return Ok(None);
+    }
+    let Some(index) = history
+        .iter()
+        .rposition(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+    else {
+        return Ok(None);
+    };
+    let last = &history[index];
+    if !compatible(last, selection, &json!(config)) {
+        return Ok(None);
+    }
+    let anchor = if checkpoint_source(last)
+        && last.payload["context_plan_summary"]["l2"]["covered"]["count"]
+            .as_u64()
+            .is_some_and(|count| count >= (crate::compaction::MAX_L2_COVERED_MESSAGES / 2) as u64)
+    {
+        index
+    } else if let Some(value) = last.payload.get(CHECKPOINT_FIELD) {
+        let id: Uuid = parse(value.clone())?;
+        history[..index]
+            .iter()
+            .rposition(|e| {
+                e.event_id == id
+                    && e.session_id == last.session_id
+                    && compatible(e, selection, &last.payload["provider_config"])
+            })
+            .ok_or_else(|| problem("missing earlier context checkpoint"))?
+    } else {
+        return Ok(None);
+    };
+    resolve(read, history, anchor)
+}
+pub(crate) fn context_checkpoint(
+    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
+    history: &[JournalEvent],
+    snapshot: &JournalEvent,
+) -> Result<Option<ContextCheckpoint>, RpcError> {
+    let Some(value) = snapshot.payload.get(CHECKPOINT_FIELD) else {
+        return Ok(None);
+    };
+    let id: Uuid = parse(value.clone())?;
+    let p = &snapshot.payload;
+    let seq: u64 = snapshot
+        .seq
+        .parse()
+        .map_err(|_| problem("invalid checkpoint snapshot sequence"))?;
+    if p["purpose"] != "main"
+        || p["context_event_ids"].get(0) != Some(value)
+        || p.get("root_image_projection").is_some()
+        || p.get(shared_images::MARKER).is_some()
+    {
+        return Err(problem("invalid context checkpoint binding"));
+    }
+    let prior =
+        &history[..history.partition_point(|e| e.seq.parse::<u64>().is_ok_and(|n| n < seq))];
+    let index = prior
+        .iter()
+        .position(|e| {
+            e.event_id == id
+                && e.session_id == snapshot.session_id
+                && compatible(e, &p["selection"], &p["provider_config"])
+        })
+        .ok_or_else(|| problem("missing compatible earlier context checkpoint"))?;
+    let base = resolve(read, prior, index)?
+        .ok_or_else(|| problem("context checkpoint history changed"))?;
+    verify_suffix(prior, snapshot, &base)?;
+    Ok(Some(base))
+}
+
+fn verify_suffix(
+    prior: &[JournalEvent],
+    snapshot: &JournalEvent,
+    base: &ContextCheckpoint,
+) -> Result<(), RpcError> {
+    let p = &snapshot.payload;
+    let cutoff = base
+        .last_seq
+        .parse::<u64>()
+        .map_err(|_| problem("invalid checkpoint cutoff"))?;
+    let selected = p["context_event_ids"]
+        .as_array()
+        .ok_or_else(|| problem("invalid context checkpoint suffix"))?;
+    let live = live_model_history(prior);
+    let run: Uuid = parse(p["run_id"].clone())?;
+    let step: Uuid = parse(p["step_id"].clone())?;
+    let expected = prior.iter().filter(|e| {
+        e.seq.parse::<u64>().is_ok_and(|n| n > cutoff)
+            && (live(e) || is_pending_periodic_notice(e, run, step, &p["step_clock"]))
+    });
+    if !expected
+        .map(|e| json!(e.event_id))
+        .eq(selected.iter().skip(1).cloned())
+    {
+        return Err(problem("context checkpoint suffix does not match history"));
+    }
+    Ok(())
+}
+
+/// Reconstruct every preceding frozen proof iteratively. Only one summary is carried to the next link.
+fn resolve(
+    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
+    history: &[JournalEvent],
+    mut index: usize,
+) -> Result<Option<ContextCheckpoint>, RpcError> {
+    let mut chain = Vec::new();
+    loop {
+        let row = &history[index];
+        if !checkpoint_source(row) {
+            return Err(problem("invalid context checkpoint source"));
+        }
+        chain.push(index);
+        let Some(parent) = row.payload.get(CHECKPOINT_FIELD) else {
+            break;
+        };
+        let id: Uuid = parse(parent.clone())?;
+        if row.payload["context_event_ids"].get(0) != Some(parent) {
+            return Err(problem("context checkpoint identity mismatch"));
+        }
+        index = history[..index]
+            .iter()
+            .rposition(|e| {
+                e.event_id == id
+                    && e.session_id == row.session_id
+                    && compatible(
+                        e,
+                        &row.payload["selection"],
+                        &row.payload["provider_config"],
+                    )
+            })
+            .ok_or_else(|| problem("missing earlier context checkpoint"))?;
+    }
+    let live = live_model_history(history);
+    let mut checkpoint: Option<ContextCheckpoint> = None;
+    let mut after = 0;
+    for index in chain.into_iter().rev() {
+        let row = &history[index];
+        let p = &row.payload;
+        if let Some(base) = &checkpoint {
+            verify_suffix(&history[..index], row, base)?;
+        }
+        let body =
+            project_snapshot_inner(read, row, &history[..=index], None, checkpoint.as_ref())?;
+        if p["request_sha256"] != digest(&encode(&body)?) {
+            return Err(problem("context checkpoint request digest mismatch"));
+        }
+        let summary = &p["context_plan_summary"]["l2"];
+        let last: Uuid = parse(summary["covered"]["last_event_id"].clone())?;
+        let last_pos = history[after..index]
+            .iter()
+            .position(|e| e.event_id == last)
+            .map(|pos| pos + after)
+            .ok_or_else(|| problem("context checkpoint cutoff is missing"))?;
+        let count = summary["covered"]["count"].as_u64().unwrap_or(0) as usize;
+        let ids = p["context_event_ids"]
+            .as_array()
+            .and_then(|v| v.get(usize::from(checkpoint.is_some())..count))
+            .ok_or_else(|| problem("context checkpoint coverage is incomplete"))?;
+        if !history[after..=last_pos]
+            .iter()
+            .filter(|e| live(e))
+            .map(|e| json!(e.event_id))
+            .eq(ids.iter().cloned())
+        {
+            return Ok(None);
+        }
+        let reference = parse(summary["summary_asset"].clone())?;
+        let text = String::from_utf8(verified_asset(read, &reference)?)
+            .map_err(|_| problem("invalid context checkpoint summary"))?;
+        checkpoint = Some(ContextCheckpoint {
+            snapshot_id: row.event_id,
+            last_seq: history[last_pos].seq.clone(),
+            summary: text,
+        });
+        after = last_pos + 1;
+    }
+    Ok(checkpoint)
+}

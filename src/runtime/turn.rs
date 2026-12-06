@@ -623,6 +623,10 @@ impl RuntimeService {
         session: Uuid,
         boundary: Option<(Uuid, &Step)>,
     ) -> Result<(Vec<Uuid>, Vec<Value>, Vec<JournalEvent>), RpcError> {
+        let checkpoint_config = boundary.and_then(|(_, step)| {
+            (step.settings.compaction.enabled && step.settings.compaction.l2_enabled)
+                .then(|| (json!(step.model.selection), step.model.config.clone()))
+        });
         let boundary = boundary.map(|(run, step)| (run, step.id, step.clock.clone()));
         let authority_installed = self.history_access.get().is_some();
         self.db(move |s| {
@@ -644,16 +648,45 @@ impl RuntimeService {
             if !authority_installed && !ssh.is_empty() {
                 return Err(problem("SSH history authority unavailable"));
             }
-            let mut ids = Vec::new();
-            let mut messages = Vec::new();
-            for event in history.iter().filter(|event| {
-                live_history(event)
-                    || boundary.as_ref().is_some_and(|(run, step, clock)| {
-                        crate::projection::is_pending_periodic_notice(event, *run, *step, clock)
-                    })
-            }) {
-                ids.push(event.event_id);
-                messages.push(message_from(s, event)?);
+            let checkpoint = match &checkpoint_config {
+                Some((selection, config)) => crate::projection::live_checkpoint(
+                    &|r| s.read_asset(r),
+                    &history,
+                    selection,
+                    config,
+                )?,
+                None => None,
+            };
+            let collect =
+                |base: Option<&crate::projection::ContextCheckpoint>| -> Result<_, RpcError> {
+                    let mut ids = Vec::new();
+                    let mut messages = Vec::new();
+                    let cutoff = base
+                        .map(|b| b.last_seq.parse::<u64>())
+                        .transpose()
+                        .map_err(|_| problem("invalid checkpoint sequence"))?
+                        .unwrap_or(0);
+                    if let (Some(base), Some((_, config))) = (base, &checkpoint_config) {
+                        ids.push(base.snapshot_id);
+                        messages.push(crate::compaction::l2_summary_message(&base.summary, config));
+                    }
+                    for event in history.iter().filter(|e| {
+                        (cutoff == 0 || e.seq.parse::<u64>().is_ok_and(|n| n > cutoff))
+                            && (live_history(e)
+                                || boundary.as_ref().is_some_and(|(run, step, clock)| {
+                                    crate::projection::is_pending_periodic_notice(
+                                        e, *run, *step, clock,
+                                    )
+                                }))
+                    }) {
+                        ids.push(event.event_id);
+                        messages.push(message_from(s, event)?);
+                    }
+                    Ok((ids, messages))
+                };
+            let (mut ids, mut messages) = collect(checkpoint.as_ref())?;
+            if checkpoint.is_some() && crate::compaction::has_provider_continuation(&messages) {
+                (ids, messages) = collect(None)?;
             }
             drop(live_history);
             Ok((ids, messages, history))
@@ -2002,10 +2035,25 @@ impl RuntimeService {
             } else {
                 None
             };
+            let (seq, kind) = if event.kind == "request.snapshot" {
+                let last: Uuid = serde_json::from_value(
+                    event.payload["context_plan_summary"]["l2"]["covered"]["last_event_id"].clone(),
+                )
+                .map_err(|_| problem("invalid context checkpoint cutoff"))?;
+                let original = events
+                    .get(&last)
+                    .ok_or_else(|| problem("missing context checkpoint cutoff"))?;
+                (
+                    original.seq.clone(),
+                    crate::projection::CHECKPOINT_KIND.into(),
+                )
+            } else {
+                (event.seq.clone(), event.kind.clone())
+            };
             sources.push(crate::compaction::MessageSource {
                 event_id: *id,
-                seq: event.seq.clone(),
-                kind: event.kind.clone(),
+                seq,
+                kind,
                 tool_result,
             });
         }
@@ -2268,6 +2316,14 @@ impl RuntimeService {
         // Build the same full view the planner measured: system at index 0,
         // then one message per frozen context event. apply_transforms maps a
         // target event to messages[index + 1], so it must run on the full view.
+        let checkpoint_id = main_view.as_ref().and_then(|(ids, _, history)| {
+            let id = *ids.first()?;
+            history
+                .iter()
+                .find(|e| e.event_id == id)
+                .filter(|e| e.kind == "request.snapshot")
+                .map(|_| id)
+        });
         let (context_ids, mut messages) = if let Some((ids, context, _history)) = main_view {
             let mut messages = vec![crate::projection::stable_system_message(&prefix.system)];
             messages.extend(context);
@@ -2402,6 +2458,9 @@ impl RuntimeService {
             "tool_name_mapping":Self::tool_name_mapping(&prefix.tools),"context_event_ids":context_ids,
             "input_ids":input_ids,"step_clock":step.clock,"projection_version":projection_version,
             "request_sha256":request_sha256,"context_estimate_tokens":estimate,"context_estimator":crate::compaction::ESTIMATOR});
+        if let Some(id) = checkpoint_id {
+            payload[crate::projection::CHECKPOINT_FIELD] = json!(id);
+        }
         if let Some(marker) = root_image_marker {
             payload[images.marker_name()] = marker;
         } else if let Some(reference) = request_asset {

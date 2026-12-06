@@ -1,4 +1,8 @@
 //! Pure frozen-history reconstruction. No live runtime, execution or network access.
+mod checkpoint;
+pub(crate) use checkpoint::{
+    CHECKPOINT_FIELD, CHECKPOINT_KIND, ContextCheckpoint, context_checkpoint, live_checkpoint,
+};
 pub(crate) mod shared_images;
 use crate::journal::{AssetRef, JournalEvent};
 use crate::providers::chat::{self, ProviderConfig};
@@ -1227,7 +1231,8 @@ pub(crate) fn project_snapshot(
     snapshot: &JournalEvent,
     history: &[JournalEvent],
 ) -> Result<Value, RpcError> {
-    project_snapshot_inner(read, snapshot, history, None)
+    let checkpoint = context_checkpoint(read, history, snapshot)?;
+    project_snapshot_inner(read, snapshot, history, None, checkpoint.as_ref())
 }
 
 fn project_snapshot_inner(
@@ -1239,6 +1244,7 @@ fn project_snapshot_inner(
         RootImageReader<'_>,
         shared_images::Reader<'_>,
     )>,
+    checkpoint: Option<&ContextCheckpoint>,
 ) -> Result<Value, RpcError> {
     let p = &snapshot.payload;
     let version = p["projection_version"]
@@ -1292,7 +1298,21 @@ fn project_snapshot_inner(
     let mut messages = vec![frozen_system_message(&system, p, &config)];
     let mut frozen_history = Vec::new();
     let mut remaining = history.iter();
-    for id in &ids {
+    if let Some(base) = checkpoint {
+        messages.push(crate::compaction::l2_summary_message(
+            &base.summary,
+            &config,
+        ));
+        if version == 4 {
+            frozen_history.push(
+                history
+                    .iter()
+                    .find(|e| e.event_id == base.snapshot_id)
+                    .ok_or_else(|| problem("missing context checkpoint source"))?,
+            );
+        }
+    }
+    for id in ids.iter().skip(usize::from(checkpoint.is_some())) {
         let matches = |e: &&JournalEvent| {
             e.event_id == *id
                 && if is_gated_periodic_notice(e) {
@@ -1322,6 +1342,11 @@ fn project_snapshot_inner(
         if version == 4 {
             frozen_history.push(event);
         }
+    }
+    if checkpoint.is_some() && crate::compaction::has_provider_continuation(&messages) {
+        return Err(problem(
+            "context checkpoint cannot replace opaque model history",
+        ));
     }
     if let Some(message) = crate::progress::frozen_message(read, snapshot, history)? {
         messages.push(message);
@@ -1421,7 +1446,7 @@ fn project_snapshot_inner(
                 &frozen_history,
                 &mut messages,
                 &config,
-                source.as_deref(),
+                (source.as_deref(), checkpoint),
             )?;
         }
         Some(plan)
@@ -1630,7 +1655,7 @@ fn apply_l2_context(
     frozen: &[&JournalEvent],
     messages: &mut Vec<Value>,
     config: &ProviderConfig,
-    source: Option<&[L2SummarySource]>,
+    (source, checkpoint): (Option<&[L2SummarySource]>, Option<&ContextCheckpoint>),
 ) -> Result<(), RpcError> {
     if crate::compaction::has_provider_continuation(messages) {
         return Err(problem(
@@ -1660,10 +1685,14 @@ fn apply_l2_context(
             return Err(problem("L2 coverage interval mismatch"));
         }
         let event = frozen[start + offset];
-        if !is_history(event) {
+        let (seq, kind) = if let Some(base) = checkpoint.filter(|b| b.snapshot_id == id) {
+            (base.last_seq.as_str(), CHECKPOINT_KIND)
+        } else if is_history(event) {
+            (event.seq.as_str(), event.kind.as_str())
+        } else {
             return Err(problem("L2 coverage references missing history"));
-        }
-        if event.seq != expected.seq {
+        };
+        if seq != expected.seq {
             return Err(problem("L2 coverage sequence mismatch"));
         }
         // Coverage digests are computed on the post-L1 view. Applying L1 first
@@ -1678,12 +1707,7 @@ fn apply_l2_context(
             return Err(problem("L2 coverage message digest mismatch"));
         }
         if let Some(entries) = &mut entries {
-            entries.push(crate::compaction::l2_summary_entry(
-                message,
-                id,
-                &event.seq,
-                &event.kind,
-            ));
+            entries.push(crate::compaction::l2_summary_entry(message, id, seq, kind));
         }
     }
     for id in &l2.protected_event_ids {
@@ -1847,7 +1871,9 @@ fn replay_events_inner(
         .iter()
         .filter(|event| event.kind == "request.snapshot")
     {
-        let rebuilt = project_snapshot_inner(read, snapshot, history, private)?;
+        let checkpoint = context_checkpoint(read, history, snapshot)?;
+        let rebuilt =
+            project_snapshot_inner(read, snapshot, history, private, checkpoint.as_ref())?;
         let hash = digest(&encode(&rebuilt)?);
         let expected = snapshot.payload["request_sha256"]
             .as_str()

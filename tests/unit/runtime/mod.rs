@@ -4723,6 +4723,41 @@ async fn manual_compact_forces_l2_on_a_fitting_request_and_replays_v4() {
         usage["compaction"]["last_summary"]["summary_asset"],
         summary.payload["summary_asset"]
     );
+    // A subsequent request can prove its exact suffix from this committed summary.
+    let anchor = history
+        .iter()
+        .find(|e| e.kind == "request.snapshot" && e.payload["projection_version"] == 4)
+        .unwrap();
+    let last: Uuid = serde_json::from_value(
+        anchor.payload["context_plan_summary"]["l2"]["covered"]["last_event_id"].clone(),
+    )
+    .unwrap();
+    let cutoff = history.iter().position(|e| e.event_id == last).unwrap();
+    let live = crate::projection::live_model_history(&history);
+    let mut ids = vec![anchor.event_id];
+    ids.extend(
+        history[cutoff + 1..]
+            .iter()
+            .filter(|e| live(e))
+            .map(|e| e.event_id),
+    );
+    let mut next = anchor.clone();
+    next.event_id = Uuid::new_v4();
+    next.seq = (history.last().unwrap().seq.parse::<u64>().unwrap() + 1).to_string();
+    next.payload[crate::projection::CHECKPOINT_FIELD] = json!(anchor.event_id);
+    next.payload["context_event_ids"] = json!(ids);
+    let store = f.runtime.store.lock().unwrap();
+    let read = |r: &crate::journal::AssetRef| store.read_asset(r);
+    let proof = crate::projection::context_checkpoint(&read, &history, &next)
+        .unwrap()
+        .unwrap();
+    assert_eq!(proof.snapshot_id, anchor.event_id);
+    assert!(proof.summary.contains("manual summary"));
+    next.payload["context_event_ids"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert!(crate::projection::context_checkpoint(&read, &history, &next).is_err());
 }
 
 #[tokio::test]

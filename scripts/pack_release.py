@@ -319,7 +319,7 @@ def _run(
         # Explicit RC path: the caller supplies the version; only a clean
         # exact HEAD is accepted and no tag lookup occurs. Cargo metadata is
         # never consulted.
-        normalized_version, release_version = _normalize_rc_version(rc_version)
+        normalized_version, release_version = normalize_rc_version(rc_version)
         git = _collect_explicit_rc_git_info(root)
         version_source = "explicit_rc"
     plat, flavor = _resolve_platform(plat_arg)
@@ -589,7 +589,7 @@ def _recheck_explicit_rc_head(
         )
 
 
-def _normalize_rc_version(version: str) -> tuple[str, str]:
+def normalize_rc_version(version: str) -> tuple[str, str]:
     """Validate an explicit non-stable semver RC without consulting Cargo.toml."""
     if version.startswith(("v", "V")):
         raise PackError(
@@ -604,19 +604,13 @@ def _normalize_rc_version(version: str) -> tuple[str, str]:
             "X.Y.Z-prerelease (for example 0.2.0-rc.1); Cargo.toml is never "
             "used as the release version."
         )
-    prerelease = match.group(4)
-    if prerelease is None:
+    if match.group(4) is None:
         raise PackError(
             f"explicit RC version {version!r} is stable. --rc-version requires "
             "a non-stable semver prerelease (for example 0.2.0-rc.1); stable "
             "releases must use the reachable-tag path without --rc-version."
         )
-    core = f"{match.group(1)}.{match.group(2)}.{match.group(3)}"
-    normalized = f"{core}-{prerelease}"
-    build = match.group(5)
-    if build is not None:
-        normalized += f"+{build}"
-    return normalized, f"v{normalized}"
+    return version, f"v{version}"
 
 
 def _normalize_tag(tag: str) -> tuple[str, str]:

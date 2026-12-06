@@ -38,13 +38,17 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
 
+if __package__:
+    from . import pack_release
+else:
+    import pack_release
+
 PRODUCT = "progressive_agent"
 EXPECTED_TARGET = "x86_64-unknown-linux-musl"
 RC_TARGET_PLATFORMS = {
     EXPECTED_TARGET: ("linux", "linux-musl"),
     "x86_64-unknown-linux-gnu": ("linux-gnu",),
 }
-VERSION_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
@@ -116,11 +120,10 @@ def _sha256(path: Path) -> str:
 
 
 def normalize_expected_version(value: str) -> tuple[str, str]:
-    match = VERSION_RE.fullmatch(value)
-    if match is None:
-        raise AcceptanceError("expected-version must be a non-stable semver RC such as v0.2.0-rc.1")
-    normalized = value[1:] if value.startswith("v") else value
-    return normalized, "v" + normalized
+    try:
+        return pack_release.normalize_rc_version(value.removeprefix("v"))
+    except pack_release.PackError as error:
+        raise AcceptanceError("expected-version must be a non-stable semver RC such as v0.2.0-rc.1") from error
 
 
 def require_clean_output(path: Path) -> Path:

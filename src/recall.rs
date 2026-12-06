@@ -118,6 +118,8 @@ struct View {
     #[serde(skip)]
     raw: BTreeSet<Uuid>,
     #[serde(skip)]
+    checkpoint_through: Option<u64>,
+    #[serde(skip)]
     l1: BTreeMap<Uuid, (usize, usize, usize)>,
     #[serde(skip)]
     l2: BTreeSet<Uuid>,
@@ -130,8 +132,15 @@ impl View {
             digest(self)?
         ))
     }
-    fn representation(&self, id: Uuid) -> &'static str {
-        if self.l2.contains(&id) {
+    fn representation(&self, source: &Source<'_>) -> &'static str {
+        let id = source.event.event_id;
+        // Source contains only canonical main user, model and tool rows. The checkpoint
+        // verifier proves every such row through this sequence belongs to the summary.
+        if self
+            .checkpoint_through
+            .is_some_and(|through| source.seq <= through)
+            || self.l2.contains(&id)
+        {
             "summary_only"
         } else if self.l1.contains_key(&id) {
             "l1_transformed"
@@ -141,8 +150,9 @@ impl View {
             "not_present"
         }
     }
-    fn range(&self, id: Uuid, text: &str) -> Result<(usize, usize), RpcError> {
-        match self.representation(id) {
+    fn range(&self, source: &Source<'_>, text: &str) -> Result<(usize, usize), RpcError> {
+        let id = source.event.event_id;
+        match self.representation(source) {
             "raw_exact" => Err(fail("event_not_recallable")),
             "l1_transformed" => {
                 let (head, tail, original) = self.l1[&id];
@@ -263,6 +273,9 @@ fn view(
         request_sha256: request.sha256.clone(),
         snapshot_sha256: digest(snapshot)?,
         raw: ids.into_iter().collect(),
+        checkpoint_through: crate::projection::context_checkpoint(read, history, snapshot)?
+            .map(|anchor| seq(&anchor.last_seq))
+            .transpose()?,
         l1: BTreeMap::new(),
         l2: BTreeSet::new(),
     };
@@ -313,6 +326,7 @@ fn view(
 
 #[derive(Clone)]
 struct Source<'a> {
+    seq: u64,
     event: &'a JournalEvent,
     role: &'static str,
     run: Option<Uuid>,
@@ -350,7 +364,11 @@ fn sources<'a>(
     let mut values = Vec::new();
     for event in history.iter().rev() {
         check()?;
-        if event.session_id != view.session_id || seq(&event.seq)? > cutoff {
+        if event.session_id != view.session_id {
+            continue;
+        }
+        let event_seq = seq(&event.seq)?;
+        if event_seq > cutoff {
             continue;
         }
         let (role, intent) = match event.kind.as_str() {
@@ -376,6 +394,7 @@ fn sources<'a>(
         let fields = intent.map_or(&event.payload, |e| &e.payload);
         let step = identity(&fields["step_id"]);
         values.push(Source {
+            seq: event_seq,
             event,
             role,
             run: identity(&fields["run_id"])
@@ -497,7 +516,7 @@ fn validate_search(args: &mut Search, all: &[Source<'_>]) -> Result<(), RpcError
 }
 fn allowed(source: &Source<'_>, args: &Search) -> Result<bool, RpcError> {
     let event = source.event;
-    let number = seq(&event.seq)?;
+    let number = source.seq;
     Ok(
         (args.event_kinds.is_empty() || args.event_kinds.contains(&event.kind))
             && (args.roles.is_empty() || args.roles.iter().any(|r| r == source.role))
@@ -551,7 +570,7 @@ fn boundary_after(text: &str, offset: usize) -> usize {
 fn source_info(source: &Source<'_>, view: &View, text: &str) -> Result<Value, RpcError> {
     Ok(
         json!({"event_id":source.event.event_id,"seq":source.event.seq,"created_at":source.event.created_at,"kind":source.event.kind,"role":source.role,
-        "run_id":source.run,"step_id":source.step,"call_id":source.call,"tool_name":source.tool,"representation":view.representation(source.event.event_id),
+        "run_id":source.run,"step_id":source.step,"call_id":source.call,"tool_name":source.tool,"representation":view.representation(source),
         "source_sha256":digest(source.event)?,"text_sha256":crate::compaction::digest(text.as_bytes())}),
     )
 }
@@ -734,7 +753,7 @@ fn search(
         .transpose()?;
     let eligible = all
         .iter()
-        .filter(|s| view.representation(s.event.event_id) != "raw_exact")
+        .filter(|s| view.representation(s) != "raw_exact")
         .map(|s| allowed(s, &args).map(|yes| yes.then_some(s)))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
@@ -763,7 +782,7 @@ fn search(
     let target = args.limit.saturating_sub(args.neighbor_events).max(1);
     'events: while index < eligible.len() {
         let source = eligible[index];
-        let first = if view.representation(source.event.event_id) == "l1_transformed" {
+        let first = if view.representation(source) == "l1_transformed" {
             view.l1[&source.event.event_id].0
         } else {
             0
@@ -797,7 +816,7 @@ fn search(
             }
             Err(e) => return Err(e),
         };
-        let range = view.range(source.event.event_id, &text)?;
+        let range = view.range(source, &text)?;
         let mut pos = offset.take().unwrap_or(range.0);
         if pos < range.0 || pos > range.1 || !text.is_char_boundary(pos) {
             return Err(fail("recall_cursor_invalid"));
@@ -908,7 +927,7 @@ fn search(
             Err(_) => {}
             Ok(()) => match canonical(read, source) {
                 Ok(text) => {
-                    let range = view.range(source.event.event_id, &text)?;
+                    let range = view.range(source, &text)?;
                     let size = args.snippet_bytes.min(MAX_SCAN - scanned_bytes);
                     if size >= 4 && range.0 < range.1 {
                         let end = boundary_before(&text, (range.0 + size).min(range.1));
@@ -978,11 +997,11 @@ fn get(
         .iter()
         .find(|s| s.event.event_id == args.event_id)
         .ok_or_else(|| fail("event_not_recallable"))?;
-    if view.representation(args.event_id) == "raw_exact" {
+    if view.representation(source) == "raw_exact" {
         return Err(fail("event_not_recallable"));
     }
     let text = canonical(read, source)?;
-    let range = view.range(args.event_id, &text)?;
+    let range = view.range(source, &text)?;
     let start = args.offset.unwrap_or(range.0);
     if start < range.0 || start >= range.1 || !text.is_char_boundary(start) {
         return Err(fail("offset_not_recallable"));
@@ -1203,7 +1222,7 @@ pub(crate) fn validate_frozen(
             .find(|s| s.event.event_id == args.event_id)
             .ok_or_else(|| fail("recall_evidence_invalid"))?;
         let text = canonical(read, source)?;
-        let range = view.range(args.event_id, &text)?;
+        let range = view.range(source, &text)?;
         args.offset = Some(args.offset.unwrap_or(range.0));
         let fingerprint = digest(&json!({"tool":name,"args":args}))?;
         get_args = Some(args);
@@ -1275,7 +1294,7 @@ pub(crate) fn validate_frozen(
                 return Err(fail("recall_evidence_invalid"));
             }
             let text = canonical(read, source)?;
-            let range = view.range(id, &text)?;
+            let range = view.range(source, &text)?;
             let first = number(&hit["snippet_start"])?;
             let end = number(&hit["snippet_end"])?;
             if first < range.0
@@ -1307,7 +1326,7 @@ pub(crate) fn validate_frozen(
                 }
                 let qualified = all
                     .iter()
-                    .filter(|s| view.representation(s.event.event_id) != "raw_exact")
+                    .filter(|s| view.representation(s) != "raw_exact")
                     .map(|s| allowed(s, &args).map(|yes| yes.then_some(s)))
                     .collect::<Result<Vec<_>, _>>()?
                     .into_iter()
@@ -1359,7 +1378,7 @@ pub(crate) fn validate_frozen(
                 ],
             )?;
             let key = (
-                std::cmp::Reverse(seq(&source.event.seq)?),
+                std::cmp::Reverse(source.seq),
                 id,
                 hit["match_start"].as_u64().unwrap_or(first as u64),
             );
@@ -1394,14 +1413,14 @@ pub(crate) fn validate_frozen(
                 .find(|s| {
                     s.event.event_id == cursor.resume.event_id
                         && s.event.seq == cursor.resume.seq
-                        && view.representation(s.event.event_id) != "raw_exact"
+                        && view.representation(s) != "raw_exact"
                 })
                 .ok_or_else(|| fail("recall_cursor_invalid"))?;
             if !allowed(source, &args)? {
                 return Err(fail("recall_cursor_invalid"));
             }
             let text = canonical(read, source)?;
-            let range = view.range(source.event.event_id, &text)?;
+            let range = view.range(source, &text)?;
             let offset = cursor.resume.recall_text_offset;
             if offset < range.0
                 || offset > range.1
@@ -1432,7 +1451,7 @@ pub(crate) fn validate_frozen(
             .find(|s| s.event.event_id == args.event_id)
             .ok_or_else(|| fail("recall_evidence_invalid"))?;
         let text = canonical(read, source)?;
-        let range = view.range(args.event_id, &text)?;
+        let range = view.range(source, &text)?;
         let start = number(&result["start_offset"])?;
         let end = number(&result["next_offset"])?;
         if args.max_bytes == 0

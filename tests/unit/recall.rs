@@ -14,6 +14,7 @@ fn test_view() -> View {
         compaction_plan_digest: None,
         request_sha256: "a".repeat(64),
         snapshot_sha256: "b".repeat(64),
+        checkpoint_through: None,
         raw: BTreeSet::new(),
         l1: BTreeMap::new(),
         l2: BTreeSet::new(),
@@ -99,10 +100,12 @@ fn recall_literal_filters_visible_text_and_excludes_reasoning_auxiliary_and_raw(
         ),
     ];
     v.raw.insert(h[1].event_id);
+    v.checkpoint_through = Some(1);
     let r = run_search(&v, &h, json!({"query":"A.b[Z]"}), &[]);
     assert_eq!(r["match_count"], 2);
     assert_eq!(r["matches"][0]["seq"], "3");
     assert_eq!(r["matches"][1]["seq"], "1");
+    assert_eq!(r["matches"][1]["representation"], "summary_only");
     for query in ["SECRET", "ARG_SECRET", "AUX_SECRET", "SELF_SECRET", "A.*Z"] {
         assert_eq!(
             run_search(&v, &h, json!({"query":query}), &[])["match_count"],

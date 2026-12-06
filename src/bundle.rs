@@ -1471,6 +1471,7 @@ fn dependencies(
                         "tool_name_mapping",
                         "tool_description_version",
                         "context_event_ids",
+                        crate::projection::CHECKPOINT_FIELD,
                         "input_ids",
                         "step_clock",
                         "projection_version",
@@ -1510,6 +1511,13 @@ fn dependencies(
                         "skills",
                     ],
                 )?;
+                let checkpoint =
+                    crate::projection::context_checkpoint(read, &history[..index], event)?;
+                // The anchor stands for prior L2 text only where its declaring snapshot
+                // has been verified. Ordinary snapshot events are never raw history.
+                if let Some(checkpoint) = &checkpoint {
+                    history_ids.insert(checkpoint.snapshot_id);
+                }
                 if !matches!(p["projection_version"].as_u64(), Some(1..=4))
                     || !p["request_sha256"].as_str().is_some_and(valid_hash)
                 {
@@ -1617,7 +1625,11 @@ fn dependencies(
                                 .iter()
                                 .find(|target| target.event_id == expected.event_id)
                                 .ok_or_else(|| bad("L2 coverage target is not exported"))?;
-                            if target.seq != expected.seq
+                            let logical_seq = checkpoint
+                                .as_ref()
+                                .filter(|cp| cp.snapshot_id == target.event_id)
+                                .map_or(target.seq.as_str(), |cp| cp.last_seq.as_str());
+                            if logical_seq != expected.seq
                                 || target.seq.parse::<u64>().unwrap_or(u64::MAX)
                                     >= event.seq.parse::<u64>().unwrap_or(0)
                             {

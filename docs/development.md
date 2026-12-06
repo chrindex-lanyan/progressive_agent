@@ -474,7 +474,7 @@ python3 scripts/license_inventory.py --export target/third-party-licenses.tar.gz
 | `src/host.rs`、`src/host_loopback.rs` | 托管接入插件（WebUI）的 stdio / 认证回环桥接、背压与重启回收 |
 | `src/core.rs`、`src/core/` | 全部 208 个业务 RPC 分发、客户端会话登记、能力声明（`system.info`） |
 | `src/runtime.rs`、`src/runtime/` | Agent 主循环（turn/step）、工具批次、审批、恢复、目标、自动化、进度、团队协调 |
-| `src/storage.rs`、`src/storage/`、`src/journal.rs` | 单写者 `instance.lock`、SQLite（schema 36）+ 每会话 JSONL（v2）+ 不可变资产、离线维护 |
+| `src/storage.rs`、`src/storage/`、`src/journal.rs` | 单写者 `instance.lock`、SQLite（schema 37）+ 每会话 JSONL（v2）+ 不可变资产、离线维护 |
 | `src/providers/`、`src/provider_settings.rs` | DeepSeek / OpenAI Chat / Responses / Anthropic 四协议适配、SSE 流、续接与模型发现 |
 | `src/compaction.rs`、`src/projection.rs`、`src/bundle.rs`、`src/exports.rs` | L1/L2 上下文压缩、纯冻结回放、Full/Metadata 导出包构建与零信任校验 |
 | `src/tools.rs`、`src/tools/`、`src/web_read.rs`、`src/remote_ssh.rs`、`src/pdf_preview/` | 文件/编辑/搜索/命令、`bwrap` 工作区沙箱、静态网页读取、SSH 工具与文档/页面预览桥 |

@@ -1,26 +1,34 @@
 # Progressive Agent 开发完成度与可用性核查
 
-**2026-12-06 · Linux x86_64 · 开发分支 `devel-cxy-scripts`。首次核查基线 `ce2c9e0`，本次续查从 `03164a4` 起。**
+**Linux x86_64 的个人编码主线已经可用，适合由操作者审阅修改、批准操作并核对项目测试。** 核查基于 `9700x_vm:/home/lanyan/gitcode/progressive_agent` 的 `devel-cxy-scripts` 分支，日期为 2026-12-06。单文件和跨文件任务均穿过实际 Core、WebUI、文件工具与原项目测试。模型回复使用回环服务。真实模型在操作者项目上的交付质量、返工和费用由实际使用判断。
 
-**可以开始有监督的个人开发试用。** 当前分支能从浏览器选项目、发任务，经模型协议调用工具，实际修改文件，读取测试结果，并在停止或重连后找回工作。两项固定编码任务、默认 Firefox 旅程和多工作区旅程都在这台 VM 上跑通了。真实模型能否在你的项目上稳定交付、要花多少钱和多少人工返工，仍缺直接证据。
+## 这批功能能完成什么
 
-现在操作者还可以从成员失败定位到任务、运行和步骤，在父会话核对已登记的重试与缺失用量。确认尚未发送的收件可由后续工作重领，较大的旧团队看板可分页恢复阅读。老工作区打开时会按既有规则清理资料库操作账本。前端和 Core 均以临时工作区、真实进程、浏览器和可记录调用次数的本地服务核验。[成员诊断](team-observation.md#failure-and-usage) · [缺陷与验证](../defects.md)
+| 用户操作 | 已经走通的路径 | 直接证据 |
+| --- | --- | --- |
+| 在工作区修改并验证代码 | 合并版 `b8bd331` 完成两个固定任务。单文件修复只改 `calc.py`，跨文件修改只改 `app.py` 和 `greeting.py`。两组原测试通过，两项合计 2.445 秒，回放不执行工具或模型 | `tmp/harness-baseline-linux-final-8975w3_2/report.json` |
+| 多工作区组织资料 | 空工作台能授权并新建全局分类，A 和 B 能读同一记录。由 A 向宿主发布的条目可从 B 读取，A 的私有资料仍归 A。已有旧库可先在两个冷备副本核对 ID、检索、名称冲突及再次迁移的结果 | `tmp/linux-completion-8975w3_2/kb-workbench-browser-pair.log`、`tmp/linux-completion-8975w3_2/migration-verified.json`、`tmp/host-kb-share-3d49c40n/` |
+| 在两个工作区之间交接原件 | 独立 worker 之间，操作者可把 PNG、真实工具文本及 DOCX、XLSX、PPTX、PDF 原件逐个交给指定接收会话。六项下载的字节与来源一致，第二登录、撤销及来源归档分别核对。主模型有独立的逐件读取入口 | `tmp/h07-asset-sharing-expttbgn/cross-six.json`、`tmp/h07-main-model-sgew/public.json`、`tmp/h07-main-model-sgew/document-public.json` |
+| 继续一个长任务 | 同条件 306 个真实工具回合的末点空闲 RSS 为 1,226 → 388 MiB，峰值为 1,311 → 395 MiB，全程回合中位为 1.617 → 1.670 秒。第 118～306 轮仍增加约 1.36 MiB/轮。在约 45 MiB 历史上来回打开两张已读聊天卡，每次从约 48 MB、1.7 秒降为约 25 KB、3～4 毫秒 | [内存与响应实测](harness-memory-and-latency.md#serialized-runtime-store) · [聊天卡实测](harness-memory-and-latency.md#switch-transcript-cards) |
+| 保持任务连续、诊断失败 | 人工输入抢占自动目标轮次时退回预算，后续请求也移除该次自动提示。归档会话在列表和详情展示同一保留期限。个人计划、默认会话黑板和显式轻量委派仍可使用，成员失败可从父会话定位到具体步骤 | [目标与缺陷](../defects.md) · [成员诊断与用量](team-observation.md#failure-and-usage) |
 
-最终产品源码 `bc63f67` 在标准开发输出目录重新构建。两项固定编码任务的真实原测试均退出 0。单文件任务只改 `calc.py`，跨文件任务只改 `app.py` 和 `greeting.py`；原测试文件和其他工作区条目保持校验值。真实 Firefox 在新 Core 验证嵌入页、下一页、上一页、切换会话、同版本的旧修订及失败重试，22 项通过；同一 WebUI 配旧 Core 另通过 20 项，页面观察额外模型调用均为零。本机路径为 `tmp/harness-baseline-final-dev3-41g944uw/report.json` 和 `tmp/legacy-compat-1evmk98h/{native-combined,native-final-legacy}/report.json`。
+## 还有哪些影响使用的事项
 
-本次回归覆盖 33 个 Rust 目标。2,869 项首轮通过，24 项插件用例因测试程序的隔离目录层级超出源码插件查找范围而失败。将同一个二进制放回正常项目层级，24 项全部通过，另有 22 项按仓库标记默认跳过。Rustfmt 和全工作区严格 Clippy 通过，前端 1,541 项、Python 脚本 555 项通过。正式目录里的 Core/WebUI 已用独立临时库重新验证。逐项记录在 `tmp/dev-batch-three-41g944uw/final-checks.json`。
+- 活跃长任务仍需证明在相近负载下有稳定的常驻工作集。306 回合已经能观察到改善，尚无数十亿至百亿 token 规模的稳定曲线。普通读页、写后运行、并发与恢复应分别用实际延迟和增长核对。
+- 两个独立工作区已经能人工交接附件。接收模型按件消费的范围按来源与媒体类型验收。重型 Team 新写权限、成员独立历史主体和后台 SSH 保留原有冻结条件。
+- 真实模型编码质量和产品 SSH 的专用目标需要操作者使用。可选 Core PDF 预览还需要系统可见的 Poppler 类型库，整份 Office 预览需要适配版 LibreOffice。常规 Office/PDF 读取与编辑已有真实文件验收。
+- 若要停用旧 Team 入口或替换旧数据库，先确定现有通知与任务的处置。S-3、S-2、S-1 各阶段的切换与产品日常试用分别推进。支持平台当前以 Linux 为先，Windows 原生 Core 和 OpenHarmony 在后续矩阵中跟踪。
 
-**适用范围。** 当前可用于由操作者掌握仓库、审批和测试结果的 Linux 单工作区编码。真实模型质量和返工量由操作者在自己的项目中评价。持续长任务的常驻增长、原图与成果的逐资产授权及宿主共享资料库迁移继续列在目标板。Windows 原生插件库和 WebUI 已构建，Core、文件工具与工作区进程仍需移植。macOS 已移出支持范围。[功能需求](../requirement/harness-functional-requirements.md) · [平台工期](../design/platform-matrix-20261031.md#windows-effort)
+产品需求、当前缺口及重要路径请分别查阅[功能需求](../requirement/harness-functional-requirements.md)、[持续开发目标板](todo.md#goal-board)、[缺陷清单](../defects.md)和[平台矩阵](../design/platform-matrix-20261031.md#targets)。
 
-**最初核查时，开发重心已偏向旧 Team 的退役验收。** 当时最近十个提交里，1,949 行新增有 1,916 行位于测试目录，主要用于证明旧 Team 切换时各种状态如何保全；而衡量日常开发价值的真实固定任务仍无执行记录。已经交付的产品能力足以支撑试用。把队列清空或把 Team 完整退役当成试用前置，会继续推迟最有价值的反馈。
+## 原始核查与历次复核
 
-本页保存核查时的任务记录和试用结论。后续开发已推进工作台、成员观测和长会话的打开、恢复、读写。后续的同一进程 306 回合测试发现，持续读取文件并产生模型回复时，空闲常驻内存随会话增长。长任务容量仍需独立通过增长和响应验收。[持续开发目标板](todo.md#goal-board) · [长程实测](harness-memory-and-latency.md#long-run-growth)。
+以下保存 `ce2c9e0` 首次审查和其后补验的原始依据。当前可用范围和待办见上文。
 
-在本轮产品提交 `cde166f` 上，单文件任务只改 `calc.py`，跨文件任务只改 `app.py` 和 `greeting.py`。两组原测试均退出 0，审批记录分别为 1、2 笔，离线回放均未发网络请求或执行工具。真实 Firefox 的成员旅程 24 项检查通过。报告分别为本机 `tmp/harness-baseline-final-7dv3gyv0/report.json` 和 `tmp/ui-smoke-webui-final-member-7dv3gyv0/report.json`。
+<details>
+<summary>展开历史基线、增长统计、已修复问题与复跑命令</summary>
 
-上批门禁包括 33 个 Rust 测试目标、完整前端和脚本套件。脚本首次出现一项未能复现的分组用例异常，随后完整套件及该场景的额外复跑均通过。可选文档插件的 50 项和 PDF 真实渲染的 9 项通过。 `c8dad47` 精简一处误用旧会话必填字段的集成断言，随后 10 项原生文档集成全部通过，附加根的 PDF、DOCX 读取、审计及撤权均实际执行。现行与旧版工具契约各自的用例也通过。 这台 VM 的系统 Python 缺少 Poppler 类型库，私有环境里运行的两个 Core PDF 预览 RPC 在能力检查处停止。Office 的握手、输出限额和配置 3 项通过，整份 Office 文件转换仍待兼容套件的目标环境。[本轮测试结果与收据路径](todo.md#goal-board)
-
-## 核查对象与完成状况
+### 首次核查时的分支和功能
 
 工作区为 `9700x_vm:~/gitcode/progressive_agent`。先读了 `tmp/progressive-agent-handoff.md`，核对时工作树干净。在这个仓库里，本地和远端的 `main` 均为 `63175e0`，开发分支本地和远端均为 `ce2c9e0`。合并基点就是 `63175e0`，开发分支领先 388 个提交。`R47/60` 是上一轮自动开发任务的停点，用它计算产品完成率会误判。
 
@@ -31,13 +39,13 @@
 | 个人计划、会话黑板、显式轻量委派 | **替代所需的三项能力已落地** | 个人计划脱离 Team 实现 `2de2bcb`，默认大黑板 `c6fc60d`，单次文本委派 `b512b25`。前两项沿用仓内实现和既验旅程，子代理本次另跑 6 项。14 个重复 RPC 名称已在 `ff529cb` 退役 |
 | 会话历史与权限 | **主要切片已落实，完整议题开放** | 同工作区直接拥有的原文、显式副本和跨区按来源冻结及撤权已有实现与历史验收。会话级宽正文、工具产物和附件有不同权限；更改其可见性仍需产品决定 |
 | 旧 Team 及其退役（S-3 / PR-3） | **现行协作可用，切换未放行** | 具名调用、手工指派、收发消息等仍服务现行行为。新领取 `team.task.claim_next` 仍有实际分派入口。候选只演练过拒绝新领取；停写、在途收敛、按原 ID 全量盘点、存量处置及无损回退尚未整体验收 |
-| 资料库与存储（S-2 / S-1） | **现有功能在用，两项重构待前置** | 双作用域资料库、修订、检索、提案审批、导出及停机备份均有实现。复杂合并等功能的去留、旧库处置和 SQLite 单源化仍待决定。现行 schema 36，蓝图中的 v100 属于提案 |
+| 资料库与存储（S-2 / S-1） | **现有功能在用，两项重构待前置** | 双作用域资料库、修订、检索、提案审批、导出及停机备份均有实现。复杂合并等功能的去留、旧库处置和 SQLite 单源化仍待决定。当时 schema 36，蓝图中的 v100 属于提案 |
 | WebUI / Core 接入（S-4） | **分进程保留，独立审查已做** | 默认受管接入、手动工作台和隔离 worker 有不同职责。已否决单进程内嵌。真实 Firefox 本次验证重连、切换工作区和受管启动 |
 | 其它交付范围 | **按使用场景分开验收** | Linux 上有图片、可选文档插件和显式授权的 SSH 工具。历史报告区分了插件环境、回环和真实目标。其余平台、成员工具扩权、通用跨重启等待等仍属后续或冻结范围 |
 
 产品侧的验收条件见[功能需求](../requirement/harness-functional-requirements.md)。各阶段的保留约定及依赖见 [Tier 3 蓝图](../tier3-slimming-plan.md)，模型实连边界见[历史验证记录](validation.md#baseline)。
 
-## 在当前提交上实际验证了什么
+### 首次核查的现场结果
 
 先从开发工作区离线构建 Core 与 WebUI。测试只使用临时项目、合成输入和回环服务。Firefox 使用独立配置目录，测试时安装的 Marionette 驱动位于临时 Python 环境。
 
@@ -52,7 +60,7 @@
 
 两份机器报告位于本工作区的 `tmp/harness-baseline-20261206-013531-659b8dfc/report.json` 和 `tmp/ui-smoke-webui-readiness-20261206/report.json`。它们属于可清理的临时证据。报告中的程序提交和实测结果记在本文中。此次没有执行全仓门禁、发布包、多平台、真实 Provider、产品 SSH 或真实数据迁移验收。
 
-## 改动增长在哪里
+### 最初核查的增量与测试成本
 
 以下为本仓 `main...ce2c9e0` 的文件差异，一共 306 个文件、增加 40,705 行、删除 14,693 行，净增 26,012 行。按路径互斥归类，拆文件搬过去的代码也会计入增删。
 
@@ -71,7 +79,7 @@ R38 至 R47 的十个提交更集中。新增 1,949 行中有 **1,916 行（98.3
 
 从 `f8856be` 到本轮实现提交 `cde166f`，实现与前端静态资源（含源码内测试）增 2,139 行、删 795 行，测试与验收脚本增 548 行、删 143 行。按 `git diff --no-renames --numstat f8856be cde166f` 逐文件统计，文档另计。这个批次交付了启动与恢复、按需读写、工作台资料库入口和成员运行详情。实际清理了两个退役烟测桩及对应包装测试，并删除三条已由 Firefox 真实操作覆盖的源码文本断言。新加的回归覆盖实际遇到的锁释放、索引修复、缓存越界及快速翻页停更。
 
-## 审查发现与最小改动建议
+### 当时发现的问题与处置
 
 1. **[Blocker] M1 核心回归被完整工具清单挡住。** 模拟模型的首轮断言列死了 33 个工具。当前合法多出的 6 个是轻量委派、大黑板读写和 3 个历史工具，导致模拟服务先失败，后续读写与重启断言失去覆盖。把本用例的前置断言收窄到读写所需工具；权限及禁止工具的断言留在相应角色的测试中。修复后按原名重跑并走到重启后断言。阻断范围是合并前的 M1 验收。[首个失败断言](https://gitcode.com/chrindex/progressive_agent/blob/ce2c9e0a3280e23103eaf76ada6df697f23b2717/tests/m1_application.rs#L742)
 2. **[Blocker] 清理测试能在执行被测行为前失败。** 测试从 Workbench 启动函数取两个 AST 语句，连异常处理和清理块拼成模块，再编译执行。函数体的 `return` 一旦落入这个模块，断言连一次都运行不到。让该测试通过已有进程和会话清理入口观察“关闭失败仍释放模型，陌生 Firefox 不被关闭”，去掉截取函数体的依赖。同类测试还直接断言源码缩进和分支拼写，这些是最先可以精简的对象。阻断范围是 Python 验收脚本。[语法树切片](https://gitcode.com/chrindex/progressive_agent/blob/ce2c9e0a3280e23103eaf76ada6df697f23b2717/scripts/test_browser_smoke_ownership.py#L169) · [源码文本断言](https://gitcode.com/chrindex/progressive_agent/blob/ce2c9e0a3280e23103eaf76ada6df697f23b2717/scripts/test_browser_smoke_webui.py#L709)
@@ -85,13 +93,7 @@ R38 至 R47 的十个提交更集中。新增 1,949 行中有 **1,916 行（98.3
 
 上述 M1 清单与 Python 语法树切片已修复。其后的 M1 用例、脚本门禁和真实 Firefox 旅程已通过，普通黑板读取也已复用核验结果。本节保留当时核查依据。当前执行顺序及复跑入口见[持续开发目标板](todo.md#goal-board)。
 
-## 下一轮的收口条件
-
-1. **开始用。** 在可审阅改动的 Linux 项目上，以主 Agent 为入口试用。Team、KB 瘦身和存储迁移分别管理。把“这次工作因什么没完成”作为新增待办的依据。
-2. **修复两条已复现的验收红灯。** 核对原用户行为和输出，不再随每个新工具扩写无关清单。修后再按合并候选的约定跑门禁。当前可进入分支评审，尚无依据宣告全仓已绿。
-3. **取得真实任务证据后决定是否作为主力。** 专用账号、费用上限和现行授权齐备后，用实际模型做单文件与跨文件任务，比较最终补丁、原测试、返工、用时与费用。若能完成，优先处理使用中确实暴露的问题。若失败，按一次失败区分模型选择、工具执行、审批或恢复的具体原因。[现有真实基线操作约定](../development.md#real-baseline-operator-checklist)
-
-### 复核入口
+### 首次核查的复跑入口
 
 以下命令对应本次核查提交 `ce2c9e0`。后续实现和当前队列见[当前状态与待办](todo.md#status)。Firefox 两项使用已安装 `marionette_driver` 的 Python 解释器；仓库驱动自行创建隔离数据、端口和浏览器配置。固定任务使用 loopback 模式。
 
@@ -106,3 +108,5 @@ cargo test --locked -j 2 -p progressive_agent --lib subagent -- --test-threads=1
 TMPDIR="$PWD/tmp" python3 -B scripts/browser_smoke_webui.py --core target/debug/progressive-agent --ingress target/debug/webui --firefox /usr/bin/firefox
 TMPDIR="$PWD/tmp" python3 -B scripts/browser_smoke_workbench.py --core target/debug/progressive-agent --webui target/debug/webui --firefox /usr/bin/firefox
 ~~~
+
+</details>

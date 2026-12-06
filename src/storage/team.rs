@@ -3279,7 +3279,16 @@ impl Storage {
         session: Uuid,
         after: Option<&str>,
     ) -> std::result::Result<BoardView, RpcError> {
-        if after.is_some_and(|key| !valid_board_key(key)) {
+        self.board_page_with_limit(session, after, crate::wire::MAX_FRAME_BYTES)
+    }
+
+    pub(crate) fn board_page_with_limit(
+        &self,
+        session: Uuid,
+        after: Option<&str>,
+        legacy_bytes: usize,
+    ) -> std::result::Result<BoardView, RpcError> {
+        if after.is_some_and(|key| !key.is_empty() && !valid_board_key(key)) {
             return Err(RpcError::invalid_params("invalid board cursor"));
         }
         self.get_session(session)?;
@@ -3288,6 +3297,30 @@ impl Storage {
         };
         let team = team.id.to_string();
         let now = now_timestamp();
+        if after.is_none() {
+            let full =
+                self.read_board_page(&team, "", &now, crate::wire::MAX_FRAME_BYTES, legacy_bytes)?;
+            if full.next_key.is_none() {
+                return Ok(full);
+            }
+        }
+        self.read_board_page(
+            &team,
+            after.unwrap_or(""),
+            &now,
+            BOARD_PAGE_KEYS,
+            BOARD_PAGE_BYTES.min(legacy_bytes.saturating_sub(2 * MAX_BOARD_KEY_BYTES + 16)),
+        )
+    }
+
+    fn read_board_page(
+        &self,
+        team: &str,
+        after: &str,
+        now: &str,
+        max_keys: usize,
+        max_bytes: usize,
+    ) -> std::result::Result<BoardView, RpcError> {
         // Merge just the two key indexes; fetching bodies after paging avoids
         // sorting dozens of maximum-size texts before the first row is consumed.
         let mut keys = self.db.prepare(
@@ -3310,17 +3343,16 @@ impl Storage {
             )
             .map_err(storage_error)?;
         let rows = keys
-            .query_map(
-                params![team, after.unwrap_or(""), now, BOARD_PAGE_KEYS + 1],
-                |row| row.get::<_, String>(0),
-            )
+            .query_map(params![team, after, now, max_keys + 1], |row| {
+                row.get::<_, String>(0)
+            })
             .map_err(storage_error)?;
         let mut board = BoardView::default();
-        let mut used = 0;
+        let mut used = br#"{"entries":[],"locks":[]}"#.len();
         let mut last = None;
         for (index, key) in rows.enumerate() {
             let key = key.map_err(storage_error)?;
-            if index == BOARD_PAGE_KEYS {
+            if index == max_keys {
                 board.next_key = last;
                 break;
             }
@@ -3332,12 +3364,20 @@ impl Storage {
                 .query_row(params![team, key, now], board_lock_row)
                 .optional()
                 .map_err(storage_error)?;
-            used += serde_json::to_vec(&(&entry, &lock))
-                .map_err(storage_error)?
-                .len();
-            if used > BOARD_PAGE_BYTES {
+            if let Some(ref entry) = entry {
+                used += serde_json::to_vec(entry).map_err(storage_error)?.len()
+                    + usize::from(!board.entries.is_empty());
+            }
+            if let Some(ref lock) = lock {
+                used += serde_json::to_vec(lock).map_err(storage_error)?.len()
+                    + usize::from(!board.locks.is_empty());
+            }
+            if used > max_bytes {
                 if last.is_none() {
-                    return Err(storage_error("board row exceeds the page byte limit"));
+                    return Err(RpcError::new(
+                        crate::wire::RESPONSE_TOO_LARGE,
+                        "board row exceeds the page byte limit",
+                    ));
                 }
                 board.next_key = last;
                 break;
@@ -3637,7 +3677,8 @@ impl Storage {
         session: Uuid,
         key: &str,
     ) -> std::result::Result<Vec<BoardHistoryEntry>, RpcError> {
-        let page = self.board_history_page(session, key, 0)?;
+        let page =
+            self.board_history_with_limit(session, key, None, None, crate::wire::MAX_FRAME_BYTES)?;
         if page.next_revision.is_some() {
             return Err(RpcError::invalid_params(
                 "board history requires paging; start with after_revision=0",
@@ -3653,36 +3694,102 @@ impl Storage {
         key: &str,
         after: u64,
     ) -> std::result::Result<BoardHistoryPage, RpcError> {
-        if !valid_board_key(key) {
-            return Err(RpcError::invalid_params("invalid board key"));
+        self.board_history_with_limit(
+            session,
+            key,
+            Some(after),
+            None,
+            crate::wire::MAX_FRAME_BYTES,
+        )
+    }
+
+    pub(crate) fn board_history_with_limit(
+        &self,
+        session: Uuid,
+        key: &str,
+        after: Option<u64>,
+        after_id: Option<Uuid>,
+        legacy_bytes: usize,
+    ) -> std::result::Result<BoardHistoryPage, RpcError> {
+        if !valid_board_key(key) || (after_id.is_some() && after.is_none()) {
+            return Err(RpcError::invalid_params("invalid board history cursor"));
         }
-        let after = i64::try_from(after)
+        let revision = i64::try_from(after.unwrap_or(0))
             .map_err(|_| RpcError::invalid_params("invalid board revision cursor"))?;
         self.get_session(session)?;
         let Some(team) = self.team(session)? else {
             return Ok(BoardHistoryPage::default());
         };
+        let team = team.id.to_string();
+        let rowid = if let Some(id) = after_id {
+            self.db.query_row(
+                "SELECT rowid FROM board_history WHERE id=?1 AND team_id=?2 AND entry_key=?3 AND revision=?4",
+                params![id.to_string(), team, key, revision], |row| row.get::<_, i64>(0),
+            ).optional().map_err(storage_error)?
+             .ok_or_else(|| RpcError::invalid_params("board history cursor does not match this revision"))?
+        } else if revision == 0 {
+            i64::MIN
+        } else {
+            // Clients using only a revision ask for strictly later revisions.
+            i64::MAX
+        };
+        if after.is_none() {
+            let full = self.read_board_history(
+                &team,
+                key,
+                (revision, rowid),
+                crate::wire::MAX_FRAME_BYTES,
+                legacy_bytes,
+            )?;
+            if full.next_revision.is_none() {
+                return Ok(full);
+            }
+        }
+        self.read_board_history(
+            &team,
+            key,
+            (revision, rowid),
+            BOARD_PAGE_KEYS,
+            BOARD_PAGE_BYTES.min(legacy_bytes.saturating_sub(112)),
+        )
+    }
+
+    fn read_board_history(
+        &self,
+        team: &str,
+        key: &str,
+        cursor: (i64, i64),
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> std::result::Result<BoardHistoryPage, RpcError> {
         let mut stmt = self.db.prepare(
             "SELECT id,team_id,entry_key,revision,text,relative_link,actor_member_id,operation,created_at
-             FROM board_history WHERE team_id=?1 AND entry_key=?2 AND revision>?3 ORDER BY revision LIMIT ?4"
+             FROM board_history WHERE team_id=?1 AND entry_key=?2 AND (revision,rowid)>(?3,?4)
+             ORDER BY revision,rowid LIMIT ?5"
         ).map_err(storage_error)?;
         let rows = stmt
             .query_map(
-                params![team.id.to_string(), key, after, BOARD_PAGE_KEYS + 1],
+                params![team, key, cursor.0, cursor.1, max_rows + 1],
                 board_history_row,
             )
             .map_err(storage_error)?;
         let mut page = BoardHistoryPage::default();
-        let mut used = 0;
+        let mut used = 2; // Array brackets in the original response.
         for row in rows {
             let revision = row.map_err(storage_error)?;
-            used += serde_json::to_vec(&revision).map_err(storage_error)?.len() + 1;
-            if page.revisions.len() == BOARD_PAGE_KEYS || used > BOARD_PAGE_BYTES {
-                let last = page
-                    .revisions
-                    .last()
-                    .ok_or_else(|| storage_error("board revision exceeds the page byte limit"))?;
+            used += serde_json::to_vec(&revision).map_err(storage_error)?.len()
+                + usize::from(!page.revisions.is_empty());
+            if page.revisions.len() == max_rows || used > max_bytes {
+                let last = page.revisions.last().ok_or_else(|| {
+                    RpcError::new(
+                        crate::wire::RESPONSE_TOO_LARGE,
+                        "board revision exceeds the page byte limit",
+                    )
+                })?;
                 page.next_revision = Some(last.revision);
+                if revision.revision == last.revision {
+                    page.next_id = Some(last.id);
+                }
                 break;
             }
             page.revisions.push(revision);
@@ -8444,6 +8551,14 @@ impl Storage {
     }
 
     pub fn team_view(&self, session: Uuid) -> std::result::Result<TeamView, RpcError> {
+        self.team_view_with_board_window(session, false)
+    }
+
+    pub(crate) fn team_view_with_board_window(
+        &self,
+        session: Uuid,
+        board_window: bool,
+    ) -> std::result::Result<TeamView, RpcError> {
         let team = self.team(session)?;
         let members = self.members(session)?;
         let leader = team
@@ -8467,7 +8582,7 @@ impl Storage {
             leader,
             members,
             tasks: self.tasks(session)?,
-            board: self.board(session)?,
+            board: self.board_page(session, board_window.then_some(""))?,
             plan: self.plan(session)?,
             capabilities: TeamCapabilities::default(),
             activity: self.team_activity(session)?,

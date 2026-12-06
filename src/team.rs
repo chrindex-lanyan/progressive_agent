@@ -330,6 +330,8 @@ pub struct BoardView {
 pub struct BoardHistoryPage {
     pub revisions: Vec<BoardHistoryEntry>,
     pub next_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

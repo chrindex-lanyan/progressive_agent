@@ -84,12 +84,13 @@ async fn setup() -> (
 async fn trusted_creation_default_only_initializes_new_operator_sessions() {
     async fn create(core: &Core, operation_id: Uuid, operator: bool, default: bool) -> Uuid {
         let result = core
-            .business_with_session_defaults(
+            .business_request(
                 "session.create",
                 json!({"operation_id":operation_id}),
                 "test",
                 operator,
                 default,
+                None,
             )
             .await
             .unwrap();

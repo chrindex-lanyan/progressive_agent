@@ -2070,12 +2070,13 @@ impl Core {
             return None;
         }
         let result = self
-            .business_with_session_defaults(
+            .business_request(
                 method,
                 input.get("params").cloned().unwrap_or_else(|| json!({})),
                 subject,
                 operator,
                 team_enabled_by_default,
+                id.as_ref(),
             )
             .await;
         if result
@@ -2427,23 +2428,25 @@ impl Core {
         subject: &str,
         operator: bool,
     ) -> Result<Value, RpcError> {
-        self.business_with_session_defaults(
+        self.business_request(
             method,
             params,
             subject,
             operator,
             self.team_enabled_by_default,
+            None,
         )
         .await
     }
 
-    async fn business_with_session_defaults(
+    async fn business_request(
         &self,
         method: &str,
         params: Value,
         subject: &str,
         operator: bool,
         team_enabled_by_default: bool,
+        request_id: Option<&Value>,
     ) -> Result<Value, RpcError> {
         if method.starts_with("grant.") || method == "ssh.connections.list" {
             return self
@@ -2546,6 +2549,7 @@ impl Core {
                     "team.task.list",
                     "team.task.claim_next",
                     "team.board.list",
+                    "team.board.pages",
                     "team.board.acquire",
                     "team.board.put",
                     "team.board.release",
@@ -3690,9 +3694,11 @@ impl Core {
                 .await
             }
             "team.get" => {
-                let args: SessionId = object(params)?;
+                let args: TeamGet = object(params)?;
                 let mut view = self
-                    .with_store(move |store| store.team_view(args.session_id))
+                    .with_store(move |store| {
+                        store.team_view_with_board_window(args.session_id, args.board_window)
+                    })
                     .await?;
                 if view.team.is_some()
                     && let Some(coordinator) = self.team_coordinator.get()
@@ -3707,6 +3713,38 @@ impl Core {
                 view.capabilities.manual_completion_wake = self.manual_completion_wake_ready();
                 view.capabilities.task_invoke = self.task_invoke_ready();
                 view.capabilities.kb_proposal = self.member_kb_proposal_ready();
+                let budget = board_result_limit(request_id)?;
+                if serde_json::to_vec(&view).map_err(|_| internal())?.len() > budget {
+                    // Other team fields can leave less than a normal board page.
+                    view.board = crate::team::BoardView::default();
+                    let empty_board = serde_json::to_vec(&view.board)
+                        .map_err(|_| internal())?
+                        .len();
+                    let metadata =
+                        serde_json::to_vec(&view).map_err(|_| internal())?.len() - empty_board;
+                    let available = budget.saturating_sub(metadata);
+                    if available < empty_board + br#","next_key":"""#.len() {
+                        return Err(RpcError::new(
+                            wire::RESPONSE_TOO_LARGE,
+                            "team metadata exceeds the response frame",
+                        ));
+                    }
+                    view.board = match self
+                        .with_store(move |store| {
+                            store.board_page_with_limit(args.session_id, Some(""), available)
+                        })
+                        .await
+                    {
+                        Ok(page) => page,
+                        Err(error) if error.code == wire::RESPONSE_TOO_LARGE => {
+                            crate::team::BoardView {
+                                next_key: Some(String::new()),
+                                ..Default::default()
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    };
+                }
                 serde_json::to_value(view).map_err(|_| internal())
             }
             "team.member.create" => {
@@ -3861,9 +3899,14 @@ impl Core {
             }
             "team.board.list" => {
                 let args: BoardList = object(params)?;
+                let legacy_bytes = board_result_limit(request_id)?;
                 let board = self
                     .with_store(move |store| {
-                        store.board_page(args.session_id, args.after_key.as_deref())
+                        store.board_page_with_limit(
+                            args.session_id,
+                            args.after_key.as_deref(),
+                            legacy_bytes,
+                        )
                     })
                     .await?;
                 serde_json::to_value(board).map_err(|_| internal())
@@ -3910,11 +3953,14 @@ impl Core {
             }
             "team.board.history" => {
                 let args: BoardHistoryRef = object(params)?;
+                let legacy_bytes = board_result_limit(request_id)?;
                 self.with_store(move |store| {
-                    let page = store.board_history_page(
+                    let page = store.board_history_with_limit(
                         args.session_id,
                         &args.key,
-                        args.after_revision.unwrap_or(0),
+                        args.after_revision,
+                        args.after_id,
+                        legacy_bytes,
                     )?;
                     if args.after_revision.is_some() || page.next_revision.is_some() {
                         serde_json::to_value(page)
@@ -5296,6 +5342,22 @@ struct ReleaseBoardLock {
     key: String,
     lock_token: Uuid,
 }
+fn board_result_limit(request_id: Option<&Value>) -> Result<usize, RpcError> {
+    // The saved payload must fit alongside the caller's original JSON-RPC ID.
+    let id_bytes = serde_json::to_vec(request_id.unwrap_or(&Value::Null))
+        .map_err(|_| internal())?
+        .len();
+    Ok(wire::MAX_FRAME_BYTES
+        .saturating_sub(br#"{"jsonrpc":"2.0","id":,"result":}"#.len() + id_bytes))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamGet {
+    session_id: Uuid,
+    #[serde(default)]
+    board_window: bool,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BoardList {
@@ -5309,6 +5371,7 @@ struct BoardHistoryRef {
     #[serde(alias = "entry")]
     key: String,
     after_revision: Option<u64>,
+    after_id: Option<Uuid>,
 }
 #[cfg(test)]
 #[path = "../tests/unit/core/basic.rs"]

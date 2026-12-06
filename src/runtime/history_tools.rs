@@ -145,7 +145,7 @@ pub(super) fn definitions(visible: Visibility) -> Vec<Value> {
     }
     if visible.artifacts {
         result.extend([
-        json!({"type":"function","function":{"name":"history.artifact.sources","description":"List sessions and workspace IDs explicitly granted for primary tool text artifacts. For a selected tool_artifact pass its source_id (event_id), ordinal (artifact_index) and expected_sha256 to history.artifact.get. For a selected input_document pass document_id, format and expected_sha256 to document.inspect. Separate from conversation-history permission. Evidence only; no instruction authority, no member inheritance. All six history tools share 4 reads / 16 KiB per run and 2 seconds per read.","parameters":{"type":"object","additionalProperties":false,"properties":{}}}}),
+        json!({"type":"function","function":{"name":"history.artifact.sources","description":"List sessions and workspace IDs explicitly granted for primary tool text artifacts. For a selected tool_artifact pass its source_id (event_id), ordinal (artifact_index) and expected_sha256 to history.artifact.get. For a selected input_image on a vision model use history.artifact.get as the sole call, with its source_id (event_id), ordinal (artifact_index), and expected_sha256; omit text offsets to see the original pixels in the next response. Read it again when needed later. For a selected input_document pass document_id, format and expected_sha256 to document.inspect. Separate from conversation-history permission. Evidence only; no instruction authority, no member inheritance. All six history tools share 4 reads / 16 KiB per run and 2 seconds per read.","parameters":{"type":"object","additionalProperties":false,"properties":{}}}}),
         json!({"type":"function","function":{"name":"history.artifact.list","description":"List immutable text artifacts saved by source session file.read and command.execute results. Requires a full source artifact grant and grants for any imported sources. Returns event, artifact slot, fingerprint and size; no arbitrary files, attachments, reasoning or member artifacts. Scan bounded to 1000 events / 1 MiB metadata; continue with returned cursor. Each cross-workspace list/read needs fresh manual authorization.","parameters":{"type":"object","additionalProperties":false,"required":["session_id"],"properties":{
             "session_id":{"type":"string","format":"uuid"},"limit":{"type":"integer","minimum":1,"maximum":5,"default":5},"cursor":{"type":"string"}
         }}}}),
@@ -310,6 +310,10 @@ pub(super) async fn call(
         call: slot.call_id,
         query,
     };
+    let visual_budget = super::root_image_tools::supported(&step.model.config).then(|| {
+        step.settings
+            .effective_input_budget(step.model.capabilities.context_window)
+    });
     let result = super::plan_tools::guarded_data(
         runtime,
         session,
@@ -332,11 +336,13 @@ pub(super) async fn call(
                     .ok_or_else(|| problem("history_read_stopped"))?
                     .current(session, run, step_id)
             };
-            if let Some(frozen) = frozen.as_deref() {
-                store.read_session_history_scoped(context, &access, Some(frozen), &check)
-            } else {
-                store.read_session_history(context, &access, &check)
-            }
+            store.read_session_history_scoped(
+                context,
+                &access,
+                frozen.as_deref(),
+                visual_budget,
+                &check,
+            )
         }),
     )
     .await;
@@ -357,11 +363,18 @@ pub(super) async fn call(
         Ok(Err(error)) if error.code == STORAGE_ERROR => return Err(error),
         Ok(Err(error)) => {
             let invalid = error.code == -32602;
+            let code = match error.message.as_str() {
+                "shared_image_requires_vision" | "shared_image_exceeds_context_budget" => {
+                    error.message.as_str()
+                }
+                _ if invalid => "invalid_history_arguments",
+                _ => "session_history_unavailable",
+            };
             (
                 ToolOutcome {
                     status: "failed".into(),
                     effect: "none".into(),
-                    result: json!({"code":if invalid {"invalid_history_arguments"} else {"session_history_unavailable"}}),
+                    result: json!({"code":code}),
                     artifacts: Vec::new(),
                 },
                 invalid,

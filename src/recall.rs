@@ -236,7 +236,9 @@ fn view(
     verify_request: bool,
 ) -> Result<View, RpcError> {
     let p = &snapshot.payload;
-    if p.get("root_image_projection").is_some() {
+    if p.get("root_image_projection").is_some()
+        || p.get(crate::projection::shared_images::MARKER).is_some()
+    {
         return Err(fail("recall_root_image_context_unsupported"));
     }
     let version = p["projection_version"]

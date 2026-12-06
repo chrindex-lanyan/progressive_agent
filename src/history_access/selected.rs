@@ -6,6 +6,7 @@ use crate::storage::{AssetSourceKey, AssetSourceKind, ReadSessionArtifact, Stora
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SelectedSource {
     ToolArtifact { source_id: Uuid, ordinal: u8 },
+    InputImage { source_id: Uuid, ordinal: u8 },
     InputDocument { document_id: Uuid },
 }
 
@@ -21,7 +22,8 @@ pub(crate) struct SelectedAsset {
 impl SelectedAsset {
     pub(super) fn valid_source(&self) -> bool {
         match self.source {
-            SelectedSource::ToolArtifact { source_id, ordinal } => {
+            SelectedSource::ToolArtifact { source_id, ordinal }
+            | SelectedSource::InputImage { source_id, ordinal } => {
                 !source_id.is_nil() && ordinal < 128 && self.format.is_none()
             }
             SelectedSource::InputDocument { document_id } => {
@@ -31,9 +33,20 @@ impl SelectedAsset {
     }
 
     pub(super) fn matches_artifact(&self, args: &ReadSessionArtifact) -> bool {
-        matches!(self.source, SelectedSource::ToolArtifact {source_id, ordinal}
+        matches!(self.source, SelectedSource::ToolArtifact {source_id, ordinal} | SelectedSource::InputImage {source_id, ordinal}
             if source_id == args.event_id && usize::from(ordinal) == args.artifact_index
                 && self.expected_sha256 == args.expected_sha256)
+    }
+
+    pub(crate) fn image_key(&self) -> Option<AssetSourceKey> {
+        match self.source {
+            SelectedSource::InputImage { source_id, ordinal } => Some(AssetSourceKey {
+                kind: AssetSourceKind::InputImage,
+                source_id,
+                ordinal,
+            }),
+            _ => None,
+        }
     }
 
     pub(crate) fn verify(
@@ -55,6 +68,20 @@ impl SelectedAsset {
                     return Err(RpcError::invalid_params(
                         "selected model artifact must contain UTF-8 tool text",
                     ));
+                }
+            }
+            SelectedSource::InputImage { source_id, ordinal } => {
+                let key = AssetSourceKey {
+                    kind: AssetSourceKind::InputImage,
+                    source_id,
+                    ordinal,
+                };
+                let (asset, _) =
+                    store.verified_asset_source(session, &key, &self.expected_sha256, check)?;
+                if self.format.is_some()
+                    || !matches!(asset.media_type.as_str(), "image/png" | "image/jpeg")
+                {
+                    return Err(RpcError::invalid_params("unsupported original model image"));
                 }
             }
             SelectedSource::InputDocument { document_id } => {

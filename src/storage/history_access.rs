@@ -558,13 +558,14 @@ impl Storage {
     /// Runs only on the actual blocking worker. The store mutex keeps the
     /// canonical read and its provenance audit together; no body leaves before
     /// the audit commits. Effective permissions remain exclusively in memory.
+    #[cfg(test)]
     pub(crate) fn read_session_history(
         &mut self,
         context: crate::history_access::ReadContext,
         access: &HistoryAccess,
         check: &dyn Fn() -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<(Value, JournalEvent), RpcError> {
-        self.read_session_history_scoped(context, access, None, check)
+        self.read_session_history_scoped(context, access, None, None, check)
     }
 
     pub(crate) fn read_session_history_scoped(
@@ -572,6 +573,7 @@ impl Storage {
         context: crate::history_access::ReadContext,
         access: &HistoryAccess,
         frozen: Option<&FrozenHistoryGrants>,
+        visual_budget: Option<usize>,
         check: &dyn Fn() -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<(Value, JournalEvent), RpcError> {
         use crate::history_access::{
@@ -718,6 +720,7 @@ impl Storage {
                 .ok_or_else(|| RpcError::new(CONFLICT, "source scope is unavailable"))
         };
         let workspace_text_only = matches!(context.query, HistoryQuery::WorkspaceText(_));
+        let receipt = Uuid::new_v4();
         let result = match context.query {
             HistoryQuery::Sources | HistoryQuery::ArtifactSources => {
                 let mut rows = Vec::new();
@@ -782,7 +785,45 @@ impl Storage {
             }
             HistoryQuery::ArtifactGet(args) => {
                 let scope = source_workspace(args.session_id)?;
-                if scope == workspace {
+                let image = roots.iter().find_map(|permission| match permission {
+                    SourcePermission::Session(s) => s.selected.as_ref()?.image_key(),
+                    _ => None,
+                });
+                if let Some(key) = image {
+                    if args.offset.is_some() || args.max_bytes.is_some() {
+                        return Err(RpcError::invalid_params(
+                            "an original image requires a vision-enabled model and no text offsets",
+                        ));
+                    }
+                    let (asset, _) = self.verified_asset_source(
+                        args.session_id,
+                        &key,
+                        &args.expected_sha256,
+                        check,
+                    )?;
+                    let cap = visual_budget
+                        .ok_or_else(|| RpcError::new(CONFLICT, "shared_image_requires_vision"))?;
+                    // A single original must at least fit its base64 data and the same
+                    // standard request overhead used by Runtime::gate_failure.
+                    if asset.reference.bytes.div_ceil(3) * 4 + 256 > cap as u64 {
+                        return Err(RpcError::new(
+                            CONFLICT,
+                            "shared_image_exceeds_context_budget",
+                        ));
+                    }
+                    crate::projection::shared_images::check_sole_call(
+                        self,
+                        context.consumer,
+                        context.run,
+                        context.step,
+                        context.call,
+                    )?;
+                    crate::projection::shared_images::original_result(
+                        receipt,
+                        args.session_id,
+                        asset,
+                    )
+                } else if scope == workspace {
                     self.session_artifact_get(args, check)?
                 } else {
                     self.session_artifact_get_in_workspace(args, scope, check)?
@@ -833,7 +874,7 @@ impl Storage {
                 result_sha256: format!("{:x}", Sha256::digest(&bytes)),
             };
             match self.append(EventDraft {
-                event_id: Uuid::new_v4(),
+                event_id: receipt,
                 session_id: consumer,
                 kind: "audit.note".into(),
                 created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),

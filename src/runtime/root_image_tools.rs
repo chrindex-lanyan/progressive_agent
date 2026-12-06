@@ -158,6 +158,58 @@ pub(super) fn authority(runtime: &RuntimeService) -> ProjectionAuthority {
 }
 
 impl ProjectionAuthority {
+    fn read_shared(
+        &self,
+        store: &Storage,
+        session: Uuid,
+        image: &crate::projection::shared_images::OriginalImage,
+    ) -> Result<Vec<u8>, RpcError> {
+        let access = self
+            .access
+            .as_ref()
+            .ok_or_else(|| problem("shared image authority unavailable"))?;
+        let workspace = store.get_session(session)?.workspace_id;
+        let check = || {
+            if !self.workspace.is_active() {
+                return Err(problem("shared image workspace unavailable"));
+            }
+            access.check_consumer(workspace, session)?;
+            if !access
+                .sources_scoped(
+                    workspace,
+                    session,
+                    crate::history_access::ReadTarget::SessionArtifacts,
+                    None,
+                )?
+                .iter()
+                .any(|p| image.matches(p))
+            {
+                return Err(problem("shared image permission required"));
+            }
+            Ok(())
+        };
+        check()?;
+        let generation = access.prepare_generation()?;
+        let (source, _) = store.verified_asset_source(
+            image.source_session_id,
+            &image.source,
+            &image.reference.sha256,
+            &|| {
+                access.check_document_grant_generation(
+                    generation,
+                    &[session, image.source_session_id],
+                )
+            },
+        )?;
+        check()?;
+        if source.reference != image.reference {
+            return Err(problem("shared image source changed"));
+        }
+        let bytes = store.read_asset(&source.reference)?;
+        check()?;
+        Ok(bytes)
+    }
+
     fn check(
         &self,
         store: &Storage,
@@ -223,6 +275,7 @@ pub(super) fn load_projection(
             check()?;
             Ok(bytes)
         },
+        &|image| authority.read_shared(store, session, image),
     )
 }
 
@@ -253,6 +306,7 @@ pub(super) fn replay(
             check()?;
             Ok(bytes)
         },
+        &|image| authority.read_shared(store, session, image),
     )?;
     check()?;
     Ok(proof)

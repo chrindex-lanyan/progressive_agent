@@ -2403,7 +2403,7 @@ impl RuntimeService {
             "input_ids":input_ids,"step_clock":step.clock,"projection_version":projection_version,
             "request_sha256":request_sha256,"context_estimate_tokens":estimate,"context_estimator":crate::compaction::ESTIMATOR});
         if let Some(marker) = root_image_marker {
-            payload["root_image_projection"] = marker;
+            payload[images.marker_name()] = marker;
         } else if let Some(reference) = request_asset {
             payload["request_body_asset"] = json!(reference);
         }

@@ -1108,6 +1108,12 @@ impl RuntimeService {
             "content":serde_json::to_string(&normalized).map_err(|_|problem("result encoding"))?});
         let mut payload = json!({"call_id":slot.call_id,"primary_result_event_id":id,"provider_tool_id":slot.provider_tool_id,
             "status":outcome.status,"effect":outcome.effect,"tool_layer_failure":layer_failure,"format_error":format_error});
+        if slot.name == "history.artifact.get"
+            && outcome.status == "completed"
+            && let Some(receipt) = normalized["result"].get("original_image_receipt")
+        {
+            payload["original_image_receipt"] = receipt.clone();
+        }
         if let Some(scopes) = instruction_scopes {
             payload["instruction_scopes"] = scopes;
         }

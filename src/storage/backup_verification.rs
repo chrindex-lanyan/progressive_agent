@@ -513,13 +513,21 @@ fn verify_private_root_images(
         )
         .map_err(|e| anyhow::anyhow!(e.message))?;
         ssh_verified += ssh.len();
-        if !bindings.is_empty() || !ssh.is_empty() {
+        if !bindings.is_empty()
+            || !ssh.is_empty()
+            || history.iter().any(|e| {
+                e.payload
+                    .get(crate::projection::shared_images::MARKER)
+                    .is_some()
+            })
+        {
             let replay = crate::projection::replay_events_with_root_images(
                 id,
                 session.workspace_id,
                 &history,
                 &read_ordinary,
                 &|bound| Storage::read_private_root_image_at(root, bound, &|| Ok(())),
+                &|image| read_ordinary(&image.reference),
             )
             .map_err(|e| anyhow::anyhow!(e.message))?;
             ensure!(

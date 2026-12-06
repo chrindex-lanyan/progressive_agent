@@ -203,7 +203,8 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
     },'已授予只读下载权限。');
   }
   const modelItem=item=>state.capabilities.has('grant.session_artifacts.selected')&&(item.document?!!item.consumed_by:
-    item.source?.kind==='tool_artifact'&&item.media_type==='text/plain; charset=utf-8');
+    (item.source?.kind==='input_image'&&['image/png','image/jpeg'].includes(item.media_type))
+    ||(item.source?.kind==='tool_artifact'&&item.media_type==='text/plain; charset=utf-8'));
   async function allowModel(entry,item){
     if(!grantLive(entry)||entry.grantBusy||!(entry.assets?.includes(item)||entry.items.includes(item))||!modelItem(item))return;
     const consumer=entry.recipient.trim().toLowerCase(),source=entry.ctx.session_id;

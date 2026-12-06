@@ -816,6 +816,7 @@ fn journals(
                 &history,
                 &|r| storage.read_asset(r),
                 &|bound| Storage::read_private_root_image_at(&storage.data_dir, bound, &|| Ok(())),
+                &|image| storage.read_asset(&image.reference),
             )?;
             ensure!(
                 replay["replayable"] == true,

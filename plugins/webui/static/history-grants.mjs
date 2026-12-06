@@ -15,7 +15,7 @@ function grant(value,target) {
   if(value.lifetime!==undefined&&(value.lifetime!=='session'||target!=='session_history'||value.target!=='session_history'||value.source_workspace_id||value.read_operation_id))throw Error('会话有效期授权格式无效');
   if(value.selected!==undefined){
     const selected=value.selected,source=selected?.source;
-    const item=source?.kind==='tool_artifact'&&uuid(source.source_id)&&Number.isInteger(source.ordinal)&&source.ordinal>=0&&source.ordinal<128;
+    const item=['tool_artifact','input_image'].includes(source?.kind)&&uuid(source.source_id)&&Number.isInteger(source.ordinal)&&source.ordinal>=0&&source.ordinal<128;
     const document=source?.kind==='input_document'&&uuid(source.document_id)&&['docx','xlsx','pptx','pdf'].includes(selected.format);
     if(target!=='session_artifacts'||value.source_workspace_id||!(item||document)||!/^[0-9a-f]{64}$/.test(selected.expected_sha256))throw Error('逐项文档与工具成果授权格式无效');
   }
@@ -74,7 +74,7 @@ export function createHistoryGrants(state,{rpc,onError,confirm=message=>typeof g
       const row=el(document,'li','card');row.append(el(document,'p','history-reference',`来源会话：${g.source_session_id}`),el(document,'p','hint',`授权时间：${formatLocalTime(g.created_at)??'不可得'}`));
       if(g.selected){
         const source=g.selected.source,identity=source.kind==='input_document'
-          ?`仅此 ${g.selected.format.toUpperCase()} 原件 · 文档 ${source.document_id}`:`仅此工具成果 · 事件 ${source.source_id} · 槽位 ${source.ordinal}`;
+          ?`仅此 ${g.selected.format.toUpperCase()} 原件 · 文档 ${source.document_id}`:`${source.kind==='input_image'?'仅此原图 · 输入':'仅此工具成果 · 事件'} ${source.source_id} · 槽位 ${source.ordinal}`;
         row.append(el(document,'p','history-reference',`${identity} · SHA-256 ${g.selected.expected_sha256}`));
       }
       if(g.lifetime==='session')row.append(el(document,'p','hint','同工作区会话级授权：登出、重启后继续有效，直到撤销或任一会话或工作区归档、删除。'));

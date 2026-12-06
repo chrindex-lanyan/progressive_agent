@@ -1467,6 +1467,7 @@ fn dependencies(
                         "step_clock",
                         "projection_version",
                         "root_image_projection",
+                        crate::projection::shared_images::MARKER,
                         "request_body_asset",
                         "request_sha256",
                         "context_estimate_tokens",

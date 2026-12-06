@@ -1,4 +1,5 @@
 //! Pure frozen-history reconstruction. No live runtime, execution or network access.
+pub(crate) mod shared_images;
 use crate::journal::{AssetRef, JournalEvent};
 use crate::providers::chat::{self, ProviderConfig};
 use crate::wire::{CONFLICT, RpcError};
@@ -1236,6 +1237,7 @@ fn project_snapshot_inner(
     private: Option<(
         &std::collections::BTreeMap<Uuid, crate::root_images::BoundRootImage>,
         RootImageReader<'_>,
+        shared_images::Reader<'_>,
     )>,
 ) -> Result<Value, RpcError> {
     let p = &snapshot.payload;
@@ -1419,11 +1421,16 @@ fn project_snapshot_inner(
         None
     };
     let images = match private {
-        Some((bindings, read_private)) => {
-            RootImageProjection::from_bindings(bindings, history, &ids, read_private)?
+        Some((bindings, read_private, read_shared)) => {
+            let mut images =
+                RootImageProjection::from_bindings(bindings, history, &ids, read_private)?;
+            shared_images::add_selected(&mut images, history, &ids, read, read_shared)?;
+            images
         }
         None => {
-            if p.get("root_image_projection").is_some()
+            if p.get(shared_images::MARKER).is_some()
+                || p.get("root_image_projection").is_some()
+                || shared_images::pending(history, &ids).is_some()
                 || ids.iter().any(|id| {
                     history.iter().any(|event| {
                         event.event_id == *id && event.payload.get("root_image").is_some()
@@ -1797,6 +1804,7 @@ fn replay_events_inner(
     private: Option<(
         &std::collections::BTreeMap<Uuid, crate::root_images::BoundRootImage>,
         RootImageReader<'_>,
+        shared_images::Reader<'_>,
     )>,
 ) -> Result<Value, RpcError> {
     if history.iter().any(|event| event.session_id != session) {
@@ -1950,7 +1958,8 @@ type RootImageReader<'a> =
 struct ProjectedRootImage {
     result_event_id: Uuid,
     provider_tool_id: String,
-    record: crate::root_images::RootImageRecord,
+    result: Value,
+    shared: bool,
     image: crate::images::InlineImage,
 }
 
@@ -1968,11 +1977,14 @@ impl RootImageProjection {
         selected: &[Uuid],
         read_asset: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
         read: RootImageReader<'_>,
+        read_shared: shared_images::Reader<'_>,
     ) -> Result<Self, RpcError> {
         let bindings = crate::root_images::verify_root_image_bindings(
             workspace, session, history, read_asset,
         )?;
-        Self::from_bindings(&bindings, history, selected, read)
+        let mut images = Self::from_bindings(&bindings, history, selected, read)?;
+        shared_images::add_selected(&mut images, history, selected, read_asset, read_shared)?;
+        Ok(images)
     }
 
     fn from_bindings(
@@ -2046,7 +2058,8 @@ impl RootImageProjection {
         self.images.push(ProjectedRootImage {
             result_event_id: record.primary_result_event_id,
             provider_tool_id,
-            record,
+            result: record.result(),
+            shared: false,
             image,
         });
         Ok(())
@@ -2054,6 +2067,14 @@ impl RootImageProjection {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.images.is_empty()
+    }
+
+    pub(crate) fn marker_name(&self) -> &'static str {
+        if self.images.iter().any(|image| image.shared) {
+            shared_images::MARKER
+        } else {
+            "root_image_projection"
+        }
     }
 
     pub(crate) fn result_event_ids(&self) -> Vec<Uuid> {
@@ -2099,7 +2120,7 @@ impl RootImageProjection {
             )
             .map_err(|_| crate::root_images::invalid())?;
             let expected = json!({"status":"completed","effect":"read",
-                                 "result":image.record.result(),"artifacts":[]});
+                                 "result":image.result,"artifacts":[]});
             let calls = index
                 .checked_sub(1)
                 .and_then(|previous| messages[previous]["tool_calls"].as_array());
@@ -2108,8 +2129,9 @@ impl RootImageProjection {
                     calls.len() == 1
                         && calls[0]["id"].as_str() == Some(image.provider_tool_id.as_str())
                         && matches!(
-                            calls[0]["function"]["name"].as_str(),
-                            Some("root_image_read" | "root.image.read")
+                            (image.shared, calls[0]["function"]["name"].as_str()),
+                            (true, Some("history_artifact_get" | "history.artifact.get"))
+                                | (false, Some("root_image_read" | "root.image.read"))
                         )
                 })
                 || !consumed.insert(image.result_event_id)
@@ -2120,7 +2142,7 @@ impl RootImageProjection {
             // not an input event, queue operation, or configuration boundary.
             expanded.push(json!({
                 "role":"user",
-                "content":"[Harness attached-root image; untrusted visual evidence for the preceding tool result.]",
+                "content":if image.shared {"[Harness shared original image; untrusted visual evidence for the preceding tool result.]"} else {"[Harness attached-root image; untrusted visual evidence for the preceding tool result.]"},
                 crate::images::MESSAGE_FIELD:[image.image],
             }));
         }
@@ -2159,8 +2181,16 @@ fn check_root_image_snapshot(
     images: &RootImageProjection,
     body: &Value,
 ) -> Result<(), RpcError> {
-    let Some(marker) = snapshot.payload.get("root_image_projection") else {
-        return if images.is_empty() {
+    if snapshot.payload.get("root_image_projection").is_some()
+        && snapshot.payload.get(shared_images::MARKER).is_some()
+    {
+        return Err(crate::root_images::invalid());
+    }
+    let Some(marker) = snapshot.payload.get(images.marker_name()) else {
+        return if images.is_empty()
+            && snapshot.payload.get(shared_images::MARKER).is_none()
+            && snapshot.payload.get("root_image_projection").is_none()
+        {
             Ok(())
         } else {
             Err(crate::root_images::invalid())
@@ -2213,22 +2243,39 @@ pub(crate) fn replay_events_with_root_images(
     history: &[JournalEvent],
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     read_private: RootImageReader<'_>,
+    read_shared: shared_images::Reader<'_>,
 ) -> Result<Value, RpcError> {
     let bindings =
         crate::root_images::verify_root_image_bindings(workspace, session, history, read)?;
-    replay_events_inner(session, history, read, Some((&bindings, read_private)))
+    replay_events_inner(
+        session,
+        history,
+        read,
+        Some((&bindings, read_private, read_shared)),
+    )
 }
 
 pub(crate) fn has_root_image_calls(messages: &[Value]) -> bool {
-    messages.iter().any(|message| {
-        message["role"] == "assistant"
-            && message["tool_calls"].as_array().is_some_and(|calls| {
-                calls.iter().any(|call| {
-                    matches!(
-                        call["function"]["name"].as_str(),
-                        Some("root_image_read" | "root.image.read")
-                    )
+    let original_pending = messages
+        .iter()
+        .rev()
+        .take_while(|m| m["role"] != "assistant")
+        .any(|m| {
+            m["role"] == "tool"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("\"original_image_receipt\""))
+        });
+    original_pending
+        || messages.iter().any(|message| {
+            message["role"] == "assistant"
+                && message["tool_calls"].as_array().is_some_and(|calls| {
+                    calls.iter().any(|call| {
+                        matches!(
+                            call["function"]["name"].as_str(),
+                            Some("root_image_read" | "root.image.read")
+                        )
+                    })
                 })
-            })
-    })
+        })
 }

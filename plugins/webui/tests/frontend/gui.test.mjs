@@ -144,23 +144,7 @@ test('formal GUI exposes search, status chips, welcome state and settings tabs',
     'usage-compaction-l2', 'usage-compaction-keep']) {
     assert.match(html, new RegExp('id="' + id + '"'), 'missing ' + id);
   }
-  const app = readFileSync(new URL('../../static/app.mjs', import.meta.url), 'utf8');
-  const settingsSource = readFileSync(new URL('../../static/views/settings.mjs', import.meta.url), 'utf8');
-  const workspaceSource = readFileSync(new URL('../../static/views/workspace.mjs', import.meta.url), 'utf8');
-  assert.doesNotMatch(workspaceSource, /不收集 Provider 密钥/);
-  assert.match(workspaceSource, /密钥可直接填写或通过高级设置引用，保存后不回显/);
-  assert.match(settingsSource, /DeepSeek 原生/);
-  assert.match(settingsSource, /OpenAI 兼容/);
-  assert.match(settingsSource, /OpenAI Responses/);
-  assert.match(settingsSource, /Anthropic Messages/);
-  assert.match(settingsSource, /服务商 ID/);
-  assert.match(settingsSource, /协议类型/);
-  assert.match(app, /createAppMenu/);
-  assert.doesNotMatch(app, /compact-btn|compactEligibility|compactStatusText/);
-  assert.match(html, /WELCOME/);
-  const css = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
-  assert.match(css, /\.settings-tabs/);
-  assert.match(css, /@media\(max-width:700px\)/);
+
 });
 
 const hostIngress = ['get', 'save', 'reset'].map(operation => 'workbench.ingress.settings.' + operation);

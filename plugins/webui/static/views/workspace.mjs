@@ -303,14 +303,6 @@ export function createPermissionControls(state,{rpc,render,refresh,onError,confi
   return {sync,change};
 }
 
-export const CONFIGURATION_FIELDS = Object.freeze([
-  ['available', 'available'],
-  ['recovered', 'recovered'],
-  ['settings_valid', 'settings_valid'],
-  ['prompt_source', 'prompt_source'],
-  ['prompt_bytes', 'prompt_bytes'],
-  ['unavailable_reason', 'unavailable_reason'],
-]);
 export const MODEL_CAPABILITY_FIELDS = Object.freeze([
   ['context_window', 'context_window'],
   ['context_window_source', 'context_window_source'],
@@ -450,7 +442,6 @@ function runFinishedProviderTags(events, runId) {
   const payload = latestRunFinished(events, runId);
   return payload ? modelFailureTags({kind: payload.provider_kind, code: payload.provider_code}) : '';
 }
-export function modelFailureDiagnostic(events, runId) { return modelFailureTags(latestModelFailure(events,runId)); }
 export function explainRunFailure(run, events) {
   const reasons = {
     budget_exhausted: '运行已达到会话限制。请查看用量和运行设置，再决定是否恢复。',

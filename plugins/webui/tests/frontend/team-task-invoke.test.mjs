@@ -4,7 +4,7 @@ import {Node,descendants} from './fake-dom.mjs';
 import {context,createState,TEAM_CAPABILITIES} from '../../static/state.mjs';
 import {
   createTeamView, TEAM_TASK_INVOKE_CAPABILITY,
-  canonicalTaskInput, teamTaskInvokeStatus, teamTaskInvokeSupported,
+  teamTaskInvokeStatus,
 } from '../../static/views/team.mjs';
 
 const CAP = TEAM_TASK_INVOKE_CAPABILITY;
@@ -119,7 +119,7 @@ function taskValues(f) {
     .filter(node => node.tagName === 'OPTION').map(node => node.value);
 }
 
-test('task invoke capability is independent, tri-state, and canonical task_input does not trim', () => {
+test('task invoke reports its advertised and per-team capability', () => {
   assert.equal(TEAM_CAPABILITIES.includes(CAP), false);
   const sys = {capabilities:new Set([...BASE, CAP])};
   const old = {capabilities:new Set(BASE)};
@@ -129,11 +129,6 @@ test('task invoke capability is independent, tri-state, and canonical task_input
   assert.equal(teamTaskInvokeStatus(sys, {capabilities:{task_invoke:false}}), 'mismatch');
   assert.equal(teamTaskInvokeStatus(sys, {capabilities:{}}), 'mismatch');
   assert.equal(teamTaskInvokeStatus(old, {capabilities:{task_invoke:true}}), 'mismatch');
-  assert.equal(teamTaskInvokeSupported(sys, {capabilities:{task_invoke:true}}), true);
-  assert.equal(teamTaskInvokeSupported(sys, {capabilities:{task_invoke:false}}), false);
-  assert.equal(canonicalTaskInput(' Subject ', ''), ' Subject ');
-  assert.equal(canonicalTaskInput(' Subject ', ' description\n'), ' Subject \n\n description\n');
-  assert.equal(canonicalTaskInput('s', 'd'), 's\n\nd');
 });
 
 

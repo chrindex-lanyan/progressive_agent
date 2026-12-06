@@ -5,7 +5,7 @@ import {createState,TEAM_CAPABILITIES,teamSupported,pluginStatusSupported} from 
 import {createTeamView} from '../../static/views/team.mjs';
 import {createKbView,kbSupported,KB_CAPABILITIES,KB_REVIEW_READ,KB_REVIEW_WRITE,KB_MERGE,KB_MERGE_APPLY} from '../../static/views/kb.mjs';
 import {readFileSync} from 'node:fs';
-import {createPluginStatusView,pluginRestartSupported,pluginRestartAvailable} from '../../static/views/plugin-status.mjs';
+import {createPluginStatusView,pluginRestartSupported} from '../../static/views/plugin-status.mjs';
 import {scrollTabIntoStrip} from '../../static/views/settings.mjs';
 import {formatLocalTime} from '../../static/time.mjs';
 import {candidateFixtures,candidateContentFixtures,candidatePlanFixture,candidateMappedPlanFixture,candidateReviewFixtures,candidateApplyFixture,candidateId,candidateSummary} from './kb-merge-candidate-fixtures.mjs';
@@ -4086,7 +4086,6 @@ test('accepted restart keeps the old snapshot and blocks refresh/restart until c
   assert.equal(pluginRestartSupported(f.state), true);
   const view = createPluginStatusView(f.state, {rpc:f.rpc, onStatus:() => {}});
   assert.equal(await view.load(), true);
-  assert.equal(pluginRestartAvailable(f.state, view.response()), true);
   const button = f.node('settings-plugin-status-restart');
   assert.equal(button.hidden, false);
   assert.equal(button.disabled, false);

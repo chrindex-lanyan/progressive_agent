@@ -31,10 +31,6 @@ export function pluginRestartSupported(state) {
   return pluginStatusSupported(state) && !!state?.capabilities?.has?.(PLUGIN_RESTART_CAPABILITY);
 }
 
-export function pluginRestartAvailable(state, response) {
-  return pluginRestartSupported(state) && response?.restart_supported === true;
-}
-
 export function createPluginStatusView(state, {rpc, onStatus = (value, kind) => status('settings-plugin-status-note', value, kind)} = {}) {
   let response = null, loaded = false, busy = null, sequence = 0, accepted = false;
   const setStatus = (value, kind) => onStatus(value, kind);

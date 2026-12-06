@@ -37,12 +37,15 @@ export function teamToolsEnabled(state, data) {
     && data?.capabilities?.tools === true;
 }
 
+function teamCapabilityStatus(state, data, capability, field) {
+  const announced = state?.capabilities?.has?.(capability) === true;
+  const enabled = data?.capabilities?.[field] === true;
+  if (announced !== enabled) return 'mismatch';
+  return enabled ? 'ready' : 'legacy';
+}
+
 export function teamMemberKbProposalStatus(state, data) {
-  const systemCap = state?.capabilities?.has?.(TEAM_MEMBER_KB_PROPOSAL_CAPABILITY) === true;
-  const teamCap = data?.capabilities?.kb_proposal === true;
-  if (systemCap && teamCap) return 'ready';
-  if (!systemCap && !teamCap) return 'legacy';
-  return 'mismatch';
+  return teamCapabilityStatus(state, data, TEAM_MEMBER_KB_PROPOSAL_CAPABILITY, 'kb_proposal');
 }
 export function teamMemberKbProposalEnabled(state, data) {
   return teamToolsEnabled(state, data) && teamMemberKbProposalStatus(state, data) === 'ready';
@@ -53,51 +56,19 @@ export function taskRedispatchSupported(state) {
 }
 
 export function teamCompletionWakeStatus(state, data) {
-  const systemCap = state?.capabilities?.has?.(TEAM_COMPLETION_WAKE_CAPABILITY) === true;
-  const teamCap = data?.capabilities?.completion_wake === true;
-  if (systemCap && teamCap) return 'ready';
-  if (!systemCap && !teamCap) return 'legacy';
-  return 'mismatch';
-}
-export function teamCompletionWakeSupported(state, data) {
-  return teamCompletionWakeStatus(state, data) === 'ready';
+  return teamCapabilityStatus(state, data, TEAM_COMPLETION_WAKE_CAPABILITY, 'completion_wake');
 }
 
 export function teamManualCompletionWakeStatus(state, data) {
-  const systemCap = state?.capabilities?.has?.(TEAM_MANUAL_COMPLETION_WAKE_CAPABILITY) === true;
-  const teamCap = data?.capabilities?.manual_completion_wake === true;
-  if (systemCap && teamCap) return 'ready';
-  if (!systemCap && !teamCap) return 'legacy';
-  return 'mismatch';
-}
-export function teamManualCompletionWakeSupported(state, data) {
-  return teamManualCompletionWakeStatus(state, data) === 'ready';
+  return teamCapabilityStatus(state, data, TEAM_MANUAL_COMPLETION_WAKE_CAPABILITY, 'manual_completion_wake');
 }
 
-export function canonicalTaskInput(subject, description) {
-  if (typeof subject !== 'string' || typeof description !== 'string') return null;
-  return description === '' ? subject : subject + '\n\n' + description;
-}
 export function teamTaskInvokeStatus(state, data) {
-  const systemCap = state?.capabilities?.has?.(TEAM_TASK_INVOKE_CAPABILITY) === true;
-  const teamCap = data?.capabilities?.task_invoke === true;
-  if (systemCap && teamCap) return 'ready';
-  if (!systemCap && !teamCap) return 'legacy';
-  return 'mismatch';
-}
-export function teamTaskInvokeSupported(state, data) {
-  return teamTaskInvokeStatus(state, data) === 'ready';
+  return teamCapabilityStatus(state, data, TEAM_TASK_INVOKE_CAPABILITY, 'task_invoke');
 }
 
 export function teamMessageWakeStatus(state, data) {
-  const systemCap = state?.capabilities?.has?.(TEAM_MESSAGE_WAKE_CAPABILITY) === true;
-  const teamCap = data?.capabilities?.message_wake === true;
-  if (systemCap && teamCap) return 'ready';
-  if (!systemCap && !teamCap) return 'legacy';
-  return 'mismatch';
-}
-export function teamMessageWakeSupported(state, data) {
-  return teamMessageWakeStatus(state, data) === 'ready';
+  return teamCapabilityStatus(state, data, TEAM_MESSAGE_WAKE_CAPABILITY, 'message_wake');
 }
 
 export function createTeamView(state, {rpc, onStatus = (value, kind) => status('settings-team-status', value, kind), onUnauthorized, onObservationPage, onMembersLoaded, clock = globalThis} = {}) {

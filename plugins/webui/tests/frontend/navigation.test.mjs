@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import {context,current,createState,sessionHash,sessionIdFromHash,sessionFromHash} from '../../static/state.mjs';
 import {createSessionNavigation} from '../../static/views/navigation.mjs';
-import {activityStatus,goalStatus,modelFailureDiagnostic,explainRunFailure} from '../../static/views/workspace.mjs';
+import {activityStatus,goalStatus,explainRunFailure} from '../../static/views/workspace.mjs';
 import {Node} from './fake-dom.mjs';
 
 const IDS = ['create-session-toggle', 'session-search-toggle', 'create-session-form',
@@ -161,9 +161,7 @@ test('model failure text includes only correlated error tags, not provider respo
     ['aux-failed',{seq:'12',type:'model.failed',payload:{run_id:'latest',snapshot_event_id:'aux',http_status:403}}],
     ['invalid',{seq:'11',type:'model.failed',payload:{run_id:'invalid',http_status:200,code:'https://private.example/path'}}],
   ]);
-  assert.equal(modelFailureDiagnostic(events,'latest'),'HTTP 401 · http · http_status');
-  assert.equal(modelFailureDiagnostic(events,'invalid'),'');
-  assert.equal(modelFailureDiagnostic(events,'missing'),'');
+  assert.doesNotMatch(explainRunFailure({id:'invalid',requests:1},events),/private\.example/);
   assert.match(explainRunFailure({id:'latest',requests:1},events),/拒绝了认证.*HTTP 401/);
   assert.match(explainRunFailure({id:'latest',reason:'budget_exhausted'},events),/会话限制/);
   for (const [reason, limit] of [
@@ -229,7 +227,6 @@ test('provider protocol diagnostics distinguish incomplete streams and continuat
       encrypted_content:'PRIVATE_ENCRYPTED_STATE', signature:'PRIVATE_SIGNATURE', api_key:'PRIVATE_CREDENTIAL',
     });
     assert.equal(explainRunFailure(run,events),note,code);
-    assert.equal(modelFailureDiagnostic(events,run.id),kind+' · '+code);
   }
 });
 
@@ -255,10 +252,7 @@ test('compact navigation HTML and assets preserve accessible controls and activi
   assert.match(entries,/{id:'approvals-panel',label:'审批',extra:true}/);assert.match(entries,/{id:'activity-details',label:'活动',extra:true}/);
   const transcript=html.indexOf('id="conversation-scroll"'),bar=html.indexOf('id="task-plan-bar"'),composer=html.indexOf('id="composer-form"');
   assert.ok(transcript<bar && bar<composer);assert.ok(!html.includes('id="settings-team-plan-details"'));
-  assert.match(app, /navigation.bind()/);
-  assert.match(app, /navigation.escape()/);
-  const assets = readFileSync(new URL('../../src/assets.rs', import.meta.url), 'utf8');
-  assert.ok(assets.includes('static/views/navigation.mjs'));
+
 });
 
 

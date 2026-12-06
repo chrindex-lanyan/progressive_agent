@@ -5,7 +5,7 @@ import {createState,TEAM_CAPABILITIES} from '../../static/state.mjs';
 import {
   createTeamView, TEAM_MANUAL_COMPLETION_WAKE_CAPABILITY,
   TEAM_TASK_INVOKE_CAPABILITY, TEAM_COMPLETION_WAKE_CAPABILITY,
-  teamManualCompletionWakeStatus, teamManualCompletionWakeSupported,
+  teamManualCompletionWakeStatus,
 } from '../../static/views/team.mjs';
 
 const MANUAL = TEAM_MANUAL_COMPLETION_WAKE_CAPABILITY;
@@ -72,7 +72,4 @@ test('manual completion wake is independent tri-state and not in base TEAM_CAPAB
   assert.equal(teamManualCompletionWakeStatus(sys, {capabilities:{manual_completion_wake:false}}), 'mismatch');
   assert.equal(teamManualCompletionWakeStatus(sys, {capabilities:{}}), 'mismatch');
   assert.equal(teamManualCompletionWakeStatus(old, {capabilities:{manual_completion_wake:true}}), 'mismatch');
-  assert.equal(teamManualCompletionWakeSupported(sys, {capabilities:{manual_completion_wake:true}}), true);
-  assert.equal(teamManualCompletionWakeSupported(sys, {capabilities:{manual_completion_wake:false}}), false);
-  assert.equal(teamManualCompletionWakeSupported(old, {capabilities:{manual_completion_wake:true}}), false);
 });

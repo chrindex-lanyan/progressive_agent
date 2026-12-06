@@ -23,11 +23,13 @@ use tokio_util::sync::CancellationToken;
 #[command(
     name = "progressive-agent",
     version,
-    about = "Local Agent core with trusted plugin ingress"
+    about = "Start the local coding workbench. On Linux, run without arguments for the WebUI."
 )]
 struct Arguments {
+    /// Load a TOML configuration. Linux first-time setup can use the WebUI instead.
     #[arg(short, long)]
     config: Option<PathBuf>,
+    /// Check the startup configuration without starting the service.
     #[arg(long)]
     check_config: bool,
     /// Run multi-workspace Core without starting its GUI/ingress.
@@ -289,7 +291,6 @@ async fn run(arguments: Arguments) -> Result<()> {
             allowed_roots: arguments.workspace_allow_root.clone(),
         });
     }
-    config.validate()?;
     // The Linux workspaces socket has a hard AF_UNIX pathname budget, but only
     // modes that bind it pay that budget: a legacy single workspace and a
     // workbench worker never create the socket. `--check-config` cannot be
@@ -301,6 +302,27 @@ async fn run(arguments: Arguments) -> Result<()> {
         config.workspaces.is_some(),
         cfg!(target_os = "linux"),
     );
+    #[cfg(target_os = "linux")]
+    if socket_layout == WorkspaceSocketPath::Implicit
+        && config_path.is_none()
+        && !explicit_workspace
+        && std::env::var_os("PA_DATA_DIR").is_none()
+        && !workspace_state_exists(&config.data_dir)?
+    {
+        // Keep established local workbenches in place. A fresh login's state
+        // belongs to the account across release and project directories.
+        let absolute_env = |name| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        };
+        let state = absolute_env("XDG_STATE_HOME")
+            .or_else(|| absolute_env("HOME").map(|home| home.join(".local/state")));
+        if let Some(state) = state {
+            config.data_dir = state.join("progressive-agent");
+        }
+    }
+    config.validate()?;
     config.validate_workspaces_socket_paths(socket_layout)?;
     if arguments.check_config {
         // Advisory only: a model window below the measured empty-history request

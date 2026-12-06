@@ -165,7 +165,7 @@ else:raise SystemExit(3)
         for name in ['progressive-agent','plugins/webui/webui','scripts/setup_documents.py','plugins/python-deepseek/run.py','plugins/python-documents/run.py','plugins/python-documents/requirements.txt',preview,'LICENSE','THIRD_PARTY_NOTICES.md','README.md','MANIFEST.json','SHA256SUMS','config/example.toml']:
             self.assertTrue((release/name).is_file(),name)
         readme=(release/'README.md').read_text()
-        self.assertIn('./progressive-agent --config config/example.toml',readme)
+        self.assertIn('~~~bash\n./progressive-agent\n~~~',readme)
         self.assertIn('ingress-token',readme)
         self.assertIn('WebUI login token:',readme)
         self.assertIn('token file:',readme)

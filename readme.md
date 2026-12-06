@@ -48,9 +48,8 @@ cd "$HOME/.local/opt/release-vX.Y.Z-progressive_agent"
 # 2. 校验文件完整性
 sha256sum -c SHA256SUMS
 
-# 3. 复制一份本地配置并检查格式（不会联网、不会启动服务）
-cp -n config/example.toml config/local.toml
-./progressive-agent --check-config --config config/local.toml
+# 3. 检查默认配置（不会联网、不会启动服务）
+./progressive-agent --check-config
 ~~~
 
 <a id="login"></a>
@@ -58,8 +57,10 @@ cp -n config/example.toml config/local.toml
 ### 2.2 启动并获取登录 Token
 
 ~~~bash
-./progressive-agent --config config/local.toml
+./progressive-agent
 ~~~
+
+Linux 全新无配置工作台保存在 `$XDG_STATE_HOME/progressive-agent`，未设置时保存在 `$HOME/.local/state/progressive-agent`。下次从新版本目录启动，同一账号可以继续原会话。当前启动目录已经有 `.progressive-agent` 时继续使用它。若从旧版包示例或自备 TOML 升级，请先停止旧进程，给新版程序传入原配置的绝对路径，或通过 `PA_DATA_DIR` 指定原数据目录。
 
 启动后终端会打印访问地址（默认 `http://127.0.0.1:8787`），用**同一台机器的浏览器**打开即可。
 
@@ -72,7 +73,7 @@ cp -n config/example.toml config/local.toml
 3. **想自己指定固定 Token**：
    启动前设置环境变量 `PA_DEBUG_UI_TOKEN`（至少 **32 个可打印 ASCII 字符**，例如 `openssl rand -hex 32`；太短会直接拒绝启动）。
 
-> 示例配置默认**不启用任何模型**，所以第一次打开页面不会消耗 API 费用；在终端按 `Ctrl+C` 即可优雅停止。
+登录后先点左栏「＋」选择项目目录，在该项目行点「＋」新建会话；按下一节配置模型后即可发送任务。终端按 `Ctrl+C` 关闭工作台。
 
 ---
 
@@ -104,7 +105,7 @@ cp -n config/example.toml config/local.toml
 
 ### 3.3 用配置文件启动（可选）
 
-如果不想在页面里配，可以在 `config/local.toml` 里取消注释 `[provider]`（单服务商）或 `[catalog]`（多服务商，二者只能选其一）：
+如果偏好 TOML，先将 `config/example.toml` 复制为 `config/local.toml`，将 `data_dir` 指向要继续使用的数据目录绝对路径，再取消注释 `[provider]`（单服务商）或 `[catalog]`（多服务商，二者只能选其一）：
 
 ~~~toml
 [provider]
@@ -130,7 +131,7 @@ export PA_PROVIDER_API_KEY
 ## 4. 界面里有哪些主要功能
 
 - **左侧栏（工作区树）**：点「＋」选择宿主机上的项目目录添加工作区；每个工作区行内的「＋」直接在该工作区新建会话，切换工作区互不串台、后台运行不会中断。
-- **主对话区**：支持流式输出、停止/恢复、附加 PNG/JPEG 原图或 DOCX/XLSX/PPTX/PDF 文档（需配置可选文档插件）、在输入框下方切换当前会话的本地权限模式（`read-only` / 默认 `workspace-write` / `danger-full-access`）。
+- **主对话区**：支持流式输出、停止/恢复、附加 PNG/JPEG 原图或 DOCX/XLSX/PPTX/PDF 文档（原件可直接下载；模型读取或编辑文档可按需安装解析工具）、在输入框下方切换当前会话的本地权限模式（`read-only` / 默认 `workspace-write` / `danger-full-access`）。
 - **右侧「会话工具」**：一级标签为**模型、团队、目标、任务、授权**（附加目录 / SSH / 跨会话历史）；**审批、活动与后台作业、用量、历史搜索、会话管理、导出与回放、自动化、进度看板**收在「更多工具」里；需要你人工审批时，审批卡片会直接出现在聊天区。
 - **右上角 ⚙ → 设置中心**：分 5 组 9 个标签（**通用设置**［默认团队开关、全局 AI 自动审批、全局系统时间/进度提醒］、**服务商与模型**、**接入插件**、**运行参数**［默认锁定防误改］、**提示词**、**工具**、**已归档工作区**、**资料库**、**系统**）；除「资料库」外均可无需打开工作区直接配置。
 

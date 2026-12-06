@@ -78,6 +78,7 @@ Linux 下普通启动**默认启用多工作区**，不需要配 `[workspaces]`�
 /绝对路径/progressive-agent
 ~~~
 
+- **无配置的数据位置**：当前启动目录已有 `.progressive-agent` 时继续使用它。新工作台保存在绝对 `XDG_STATE_HOME` 下的 `progressive-agent`，否则使用 `$HOME/.local/state/progressive-agent`。服务环境未提供这两个绝对目录时沿用原本地位置。显式 TOML 或 `PA_DATA_DIR` 按其配置定位。
 - **首次启动（未配 `workspace_dir` 且数据目录无旧绑定）**：以空工作台启动，不会擅自把当前 shell 目录当项目登记。你在浏览器左栏点「＋」浏览并确认添加项目目录（默认允许浏览当前运行账号的家目录）。
 - **已有旧工作区或显式 `workspace_dir`**：原样复用旧库与原 UUID，不复制、不改绑；默认数据目录中的服务商配置会共享给后续新增的工作区。
 - **自定义可浏览目录**：在 TOML 中配置 `[workspaces]` 的 `data_dir` 与 `allowed_roots`（注意：显式注册表会把 `--config` 所在目录整体列为受保护路径，`allowed_roots` 不能落在里面）。

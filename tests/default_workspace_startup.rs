@@ -109,9 +109,17 @@ fn default_start_browses_without_creating_a_workspace_and_retains_explicit_addit
     let project = fixture.path().join("picked");
     std::fs::create_dir(&launch).unwrap();
     std::fs::create_dir(&project).unwrap();
-    let data = launch.join(".progressive-agent");
+    let next_release = fixture.path().join("next-release");
+    std::fs::create_dir(&next_release).unwrap();
+    let state_home = fixture.path().join("state");
+    let data = state_home.join("progressive-agent");
+    let start_release = |root: &Path| {
+        start_with(root, |cmd| {
+            cmd.env("XDG_STATE_HOME", &state_home);
+        })
+    };
     let workspace = {
-        let mut owned = start(&launch);
+        let mut owned = start_release(&launch);
         let mut conn = connect(&mut owned, &data);
         assert_eq!(
             request(&mut conn, None, "workbench.list", json!({})),
@@ -147,7 +155,8 @@ fn default_start_browses_without_creating_a_workspace_and_retains_explicit_addit
         assert!(added["workspace"]["default"].is_null());
         added["workspace"]["id"].clone()
     };
-    let mut owned = start(&launch);
+    assert!(!launch.join(".progressive-agent").exists());
+    let mut owned = start_release(&next_release);
     let mut conn = connect(&mut owned, &data);
     let listed = request(&mut conn, None, "workbench.list", json!({}));
     assert_eq!(listed["workspaces"].as_array().unwrap().len(), 1);

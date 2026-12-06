@@ -158,12 +158,13 @@ fn image_decoder_rejects_truncation_animation_bad_crc_limits_and_other_formats()
 }
 
 #[test]
-fn image_source_is_an_explicit_portable_relative_workspace_path() {
-    for path in ["images/a.png", "图片/a.jpeg", "a photo.png"] {
+fn image_source_is_an_explicit_portable_relative_or_absolute_path() {
+    for path in ["images/a.png", "图片/a.jpeg", "a photo.png", "/a.png"] {
         ImageSource { path: path.into() }.validate().unwrap();
     }
     for path in [
-        "", "/a.png", "../a.png", "a/../b", "./a.png", "a//b", "C:/a.png", "a\\b", "a\nb", "a/",
+        "", "../a.png", "a/../b", "./a.png", "a//b", "C:/a.png", "a\\b", "a\nb", "a/", "/",
+        "//a.png",
     ] {
         assert!(ImageSource { path: path.into() }.validate().is_err());
     }

@@ -55,14 +55,15 @@ def exercise_team_blackboard(ui, report, api, scope, caps_now, fixture, expected
         ui.type('#settings-team-board-key', board_scope['key'])
         ui.click('#settings-team-board-history')
         displayed_history = ui.check('Team blackboard history renders the exact scoped read', """(() => {
-              const expected=""" + json.dumps(board_scope) + """;
+              const expected=""" + json.dumps({**board_scope, **({'after_revision': 0} if 'team.board.pages' in caps_now else {})}) + """;
               const calls=window.smokeObservations.rpc.slice(""" + str(board_mark) + """).filter(c=>c.method==='team.board.history');
               const call=calls[0], out=document.querySelector('#settings-team-board-history-result');
-              return (calls.length===1 && call.http===200 && Object.keys(call.params).sort().join(',')==='key,session_id'
-                && call.params.session_id===expected.session_id && call.params.key===expected.key
-                && Array.isArray(call.result) && !out.hidden && out.getClientRects().length>0
-                && out.textContent===JSON.stringify(call.result,null,2)
-                && document.querySelector('#settings-team-status').classList.contains('is-ok')) ? call.result : false;
+              const revisions=Array.isArray(call?.result) ? call.result : call?.result?.revisions;
+              return (calls.length===1 && call.http===200 && Object.keys(call.params).sort().join(',')===Object.keys(expected).sort().join(',')
+                && Object.entries(expected).every(([key,value])=>call.params[key]===value)
+                && Array.isArray(revisions) && !out.hidden && out.getClientRects().length>0
+                && out.textContent===JSON.stringify(revisions,null,2)
+                && document.querySelector('#settings-team-status').classList.contains('is-ok')) ? revisions : false;
             })()""")
         base.require(displayed_history == before_history == api.rpc('team.board.history', board_scope),
                      'blackboard history changed or did not match the independent read')

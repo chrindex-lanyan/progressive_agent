@@ -227,26 +227,37 @@ test('team mode fails closed on archived sessions and rejects a delayed save fro
 test('the Team board follows key and revision cursors one page at a time', async t => {
   const row = key => ({key, text:key, revision:1});
   const f = fixture(t, (method, params) => {
-    if (method === 'team.get') return {...snapshot('worker'), board:{entries:[row('first')], locks:[], next_key:'first'}};
+    if (method === 'team.get') { assert.deepEqual(params, {session_id:'A',board_window:true}); return {...snapshot('worker'), board:{entries:[], locks:[], next_key:''}}; }
     if (method === 'team.board.list') {
+      if (params.after_key === '') return {entries:[row('first')],locks:[],next_key:'first'};
       assert.deepEqual(params, {session_id:'A', after_key:'first'});
       return {entries:[row('second')],locks:[]};
     }
     if (method === 'team.board.history') {
-      if (params.after_revision === undefined) return {revisions:[{revision:1}],next_revision:1};
-      assert.deepEqual(params, {session_id:'A', key:'finding', after_revision:1});
+      if (params.after_revision === 0) return {revisions:[{revision:1}],next_revision:1,next_id:'row-id'};
+      assert.deepEqual(params, {session_id:'A', key:'finding', after_revision:1, after_id:'row-id'});
       return {revisions:[{revision:2}],next_revision:null};
     }
     return [];
   });
+  f.state.capabilities.add('team.board.pages');
   f.state.capabilities.add('team.board.list');
   f.state.capabilities.add('team.board.history');
   f.view.syncSession(true); await settle();
   const list = f.node('settings-team-board');
+  const first = descendants(list).find(n => n.id === 'settings-team-board-next');
+  assert.equal(first.textContent, '查看黑板第一页');
+  assert.doesNotMatch(list.textContent, /黑板为空/);
+  first.onclick(); await settle();
+  assert.match(list.textContent, /first/);
+  assert.doesNotMatch(list.textContent, /上一页/);
   const next = descendants(list).find(n => n.textContent === '下一页条目与锁' && n.tagName === 'BUTTON');
   assert.ok(next); next.onclick(); await settle();
   assert.match(list.textContent, /second/);
   assert.doesNotMatch(list.textContent, /first|下一页/);
+  descendants(list).find(n => n.id === 'settings-team-board-previous').onclick(); await settle();
+  assert.match(list.textContent, /first/);
+  assert.doesNotMatch(list.textContent, /second|上一页/);
   f.node('settings-team-board-key').value = 'finding';
   const history = f.node('settings-team-board-history');
   history.onclick(); await settle();
@@ -254,4 +265,6 @@ test('the Team board follows key and revision cursors one page at a time', async
   history.onclick(); await settle();
   assert.equal(history.textContent, '查看历史');
   assert.deepEqual(JSON.parse(f.node('settings-team-board-history-result').textContent), [{revision:2}]);
+  descendants(f.node('settings-team-board-history-pages')).find(n => n.id === 'settings-team-board-history-previous').onclick(); await settle();
+  assert.deepEqual(JSON.parse(f.node('settings-team-board-history-result').textContent), [{revision:1}]);
 });

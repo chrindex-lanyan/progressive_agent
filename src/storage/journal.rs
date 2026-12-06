@@ -12,6 +12,9 @@ const INDEXED_EVENT: &str =
     "SELECT EXISTS(SELECT 1 FROM event_index WHERE session_id=?1 AND seq=?2 AND event_id=?3)";
 
 const OBSERVATION_BYTES: usize = 512 * 1024;
+// Mixed coding histories carry usage for every model step. Keep one reduced
+// state projection per worker; the event page budget is independent.
+const STATE_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 
 // An optimization only for local Linux filesystems. ctime cannot be restored
 // by an ordinary writer (unlike mtime); device/inode also bind replacements.
@@ -767,7 +770,7 @@ impl Storage {
         version: RecoveryVersion,
         facts: &StateHistory,
     ) {
-        let mut bytes = vec![0; self.journal_cache_max_bytes.min(OBSERVATION_BYTES)];
+        let mut bytes = vec![0; self.journal_cache_max_bytes.min(STATE_HISTORY_BYTES)];
         let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
         if serde_json::to_writer(&mut writer, facts).is_ok() {
             let size = writer.position() as usize;

@@ -45,7 +45,7 @@ struct Sources {
 }
 
 enum Download {
-    Document(crate::storage::DocumentGrantRead),
+    Document(Box<crate::storage::DocumentGrantRead>),
     Asset(crate::storage::AssetGrant),
 }
 impl Download {
@@ -250,20 +250,33 @@ impl Core {
                         }).transpose()
                     };
                     let started = receipt(&store)?;
-                    let prepared=if method==READ { Download::Document(store.prepare_document_grant_read(args.session_id,args.grant_id,&||check(&[args.session_id]))?) } else {Download::Asset(store.asset_grant(args.session_id,args.grant_id)?)};
-                    let evidence=prepared.evidence();
-                    let match_receipt=|started:Option<crate::journal::JournalEvent>| {
-                        if let Some(event)=started && evidence.as_object().is_some_and(|fields|fields.iter().any(|(key,value)|event.payload.get(key)!=Some(value))){return Err(unavailable());}
+                    let prepared = if method == READ {
+                        let document = store.prepare_document_grant_read(
+                            args.session_id, args.grant_id, &|| check(&[args.session_id]),
+                        )?;
+                        Download::Document(Box::new(document))
+                    } else {
+                        Download::Asset(store.asset_grant(args.session_id, args.grant_id)?)
+                    };
+                    let evidence = prepared.evidence();
+                    let match_receipt = |started: Option<crate::journal::JournalEvent>| {
+                        if let Some(event) = started && let Some(fields) = evidence.as_object()
+                            && fields.iter().any(|(key, value)| event.payload.get(key) != Some(value))
+                        {
+                            return Err(unavailable());
+                        }
                         Ok(())
                     };
                     match_receipt(started)?;
-                    let sessions=[prepared.source_session(),args.session_id];
+                    let sessions = [prepared.source_session(), args.session_id];
                     let assets = store.workspace_assets();
                     drop(store);
 
                     let page = (|| {
                         check(&sessions)?;
-                        if let Download::Document(d)=&prepared{d.verify_source(&|reference| assets.read(reference))?;}
+                        if let Download::Document(document) = &prepared {
+                            document.verify_source(&|reference| assets.read(reference))?;
+                        }
                         assets.committed_document_page(prepared.reference(), offset as u64, limit, &|| check(&sessions))
                     })();
 
@@ -281,8 +294,10 @@ impl Core {
                         // Audit once per download, not once per packet. Never store a
                         // blob or register a new input/asset reference in the consumer.
                         let event_id = Uuid::new_v4();
-                        let mut payload=evidence;
-                        payload["version"]=json!(1);payload["grant_id"]=json!(args.grant_id);payload["operator_client_binding"]=json!(client_binding(client,event_id));
+                        let mut payload = evidence;
+                        payload["version"] = json!(1);
+                        payload["grant_id"] = json!(args.grant_id);
+                        payload["operator_client_binding"] = json!(client_binding(client, event_id));
                         match store.append(EventDraft {
                             event_id,session_id:args.session_id,kind:audit.into(),created_at:chrono::Utc::now().to_rfc3339(),payload,
                         }) {

@@ -149,9 +149,9 @@ impl Storage {
                 }
                 Ok(())
             })?;
-            if !input_seq
+            if input_seq
                 .zip(snapshot_seq)
-                .is_some_and(|(input, request)| input < request)
+                .is_none_or(|(input, request)| input >= request)
             {
                 return Err(absent());
             }

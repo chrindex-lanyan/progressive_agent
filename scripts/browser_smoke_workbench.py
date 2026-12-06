@@ -13,7 +13,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import pwd
 import secrets
 import signal
 import socket
@@ -1010,6 +1009,8 @@ def main():
     parser.add_argument('--fixture-root', type=Path,
                         help='create the isolated fixture under this existing directory inside the real home')
     args = parser.parse_args()
+    if not sys.platform.startswith('linux'):
+        parser.exit(2, 'The native workbench acceptance requires Linux. Run scripts/verify_local.py --profile portable for shared checks.\n')
     if args.worker_fault:
         from browser_smoke_workbench_worker_fault import FaultModel, WorkerPins, exercise_worker_fault
         base.require(sys.platform == 'linux' and hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'),
@@ -1029,6 +1030,8 @@ def main():
     signal.signal(signal.SIGALRM, base.interrupted)
     signal.setitimer(signal.ITIMER_REAL, base.TOTAL_DEADLINE)
     # The real account home, not the child HOME environment, is the default picker boundary.
+    import pwd
+
     home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
     fixture_root = args.fixture_root.resolve(strict=True) if args.fixture_root else home
     base.require(fixture_root.is_dir() and fixture_root.is_relative_to(home),

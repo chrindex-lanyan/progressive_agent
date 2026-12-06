@@ -160,6 +160,25 @@ enum GateFailure {
     Window,
 }
 
+/// Returns how many leading messages a frozen candidate can contribute as
+/// prior material. A candidate that covers exactly the initial coverage is
+/// still a valid base: the code can summarize the next contiguous span on top
+/// of it instead of discarding a usable summary and failing.
+fn l2_candidate_prior_count(
+    extension: Option<&crate::compaction::L2Extension>,
+    request_sha256: &str,
+    initial_coverage: usize,
+    initial_request_sha256: &str,
+) -> Option<usize> {
+    match extension {
+        Some(extension) if extension.covered as usize >= initial_coverage => {
+            Some(extension.covered as usize)
+        }
+        None if request_sha256 == initial_request_sha256 => Some(initial_coverage),
+        _ => None,
+    }
+}
+
 impl RuntimeService {
     pub(super) fn check_step_access(
         &self,
@@ -1384,15 +1403,12 @@ impl RuntimeService {
             .filter_map(|event| {
                 let candidate: compaction::L2Candidate =
                     serde_json::from_value(event.payload.clone()).ok()?;
-                let count = match candidate.extension {
-                    Some(extension) if extension.covered as usize > initial.coverage.len() => {
-                        extension.covered as usize
-                    }
-                    None if candidate.request_sha256 == initial.request_sha256 => {
-                        initial.coverage.len()
-                    }
-                    _ => return None,
-                };
+                let count = l2_candidate_prior_count(
+                    candidate.extension.as_ref(),
+                    &candidate.request_sha256,
+                    initial.coverage.len(),
+                    &initial.request_sha256,
+                )?;
                 // Require the same frozen provider selection/config. The prior
                 // output is historical input, never a cache hit across transports.
                 let chain = projection::l2_summary_sources(
@@ -3135,5 +3151,50 @@ mod tests {
         assert_eq!(stripped_anthropic.reasoning_effort, None);
         assert!(stripped_anthropic.anthropic_allow_empty_signature);
         assert!(stripped_anthropic.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod l2_candidate_tests {
+    use super::l2_candidate_prior_count;
+    use crate::compaction::L2Extension;
+    use uuid::Uuid;
+
+    #[test]
+    fn equal_coverage_candidate_is_a_valid_prior_base() {
+        let extension = L2Extension {
+            previous_candidate_id: Uuid::nil(),
+            previous_covered: 481,
+            covered: 482,
+        };
+        // This is the boundary from the long-running session: the frozen
+        // candidate already covered all 482 messages selected by the initial
+        // plan, but it must still be usable as prior material for the next
+        // contiguous span. Requiring strictly greater coverage fails closed
+        // even though the candidate is valid.
+        assert_eq!(
+            l2_candidate_prior_count(Some(&extension), "unused", 482, "initial"),
+            Some(482),
+        );
+        assert_eq!(
+            l2_candidate_prior_count(Some(&extension), "unused", 483, "initial"),
+            None,
+        );
+        let larger = L2Extension {
+            covered: 483,
+            ..extension
+        };
+        assert_eq!(
+            l2_candidate_prior_count(Some(&larger), "unused", 482, "initial"),
+            Some(483),
+        );
+        assert_eq!(
+            l2_candidate_prior_count(None, "same", 482, "same"),
+            Some(482),
+        );
+        assert_eq!(
+            l2_candidate_prior_count(None, "different", 482, "same"),
+            None
+        );
     }
 }

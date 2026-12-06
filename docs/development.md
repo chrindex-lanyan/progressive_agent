@@ -191,7 +191,7 @@ cargo test --offline --locked -p pa-webui --lib preview
 
 ## 5. 停机数据维护（备份、清理、重定位与身份选择）
 
-> **铁律**：下面所有维护命令都必须**先停掉 Core 并确认进程已退出**。预览（不带 `--*-apply`）是只读的，核对返回的 `plan_id` 后再带上 `--*-apply PLAN_SHA256` 执行。离线命令不自动迁移数据库（当前 schema **36**）。
+> **铁律**：下面所有维护命令都必须**先停掉 Core 并确认进程已退出**。预览（不带 `--*-apply`）是只读的，核对返回的 `plan_id` 后再带上 `--*-apply PLAN_SHA256` 执行。离线命令按当前程序支持的数据库格式读取，不执行数据库迁移。
 
 <a id="offline-backup"></a>
 

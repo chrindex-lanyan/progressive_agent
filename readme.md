@@ -141,26 +141,16 @@ export PA_PROVIDER_API_KEY
 
 ## 5. 数据位置、升级、卸载与导出校验
 
-### 5.1 数据存在哪？强烈建议单独指定绝对路径
+### 5.1 数据目录
 
-配置文件里的相对路径是相对于**配置文件所在目录**计算的（不是当前终端目录）。`config/example.toml` 默认把数据写在 `../.progressive-agent`（源码或安装目录旁边），且默认注释掉了 `workspace_dir`（Linux 上首次以空工作台启动，再由你在界面里添加项目目录）。
+Linux 无参数启动使用当前账号的工作台，位置见[启动说明](#login)。在设置中心的「系统」页可以核对正在运行的 Core。使用自定义 TOML 时，相对路径从配置文件所在目录解析。示例中的 `data_dir = "../.progressive-agent"` 指向安装目录下的 `.progressive-agent`。
 
-如果你希望以后升级版本时数据不跟着安装目录走，建议第一次启动前就建好独立数据目录（权限必须是 **`0700`**，太宽会被 Core 拒绝）并写绝对路径：
-
-~~~bash
-install -d -m 700 "$HOME/.local/share/progressive-agent"
-~~~
-
-~~~toml
-data_dir = "/home/你的用户名/.local/share/progressive-agent"
-~~~
-
-> **路径长度硬限制**：Linux `Unix socket` 路径上限 107 字节，工作区 socket 会拼在 `<data_dir>/workspaces/workspaces.sock`（多 27 字节），所以 `data_dir` 路径尽量控制在 **80 字节以内**，否则启动会明确报错退出。
+需要指定其他位置时，可让 `data_dir` 指向短的私有绝对路径，例如 `/home/你的用户名/.local/state/progressive-agent`。已有目录应归当前账号所有，权限为 `0700`。Linux 工作台的 socket 位于数据目录下，当前路径格式允许 `data_dir` 最多占 80 字节。
 
 ### 5.2 升级与卸载
 
-- **升级**：`Ctrl+C` 停掉旧进程 → 停机备份 `data_dir`（见 [停机备份命令](docs/development.md#offline-backup)）→ 新包解压到**新目录** → 核对 `config/local.toml` → 跑 `--check-config` → 启动新版本。注意：旧二进制可能打不开升级后的新数据库 schema（当前 schema **36**），回退时要用升级前备份。
-- **卸载**：本软件不写系统服务或注册表。停掉进程后直接删掉解压目录即可；如果 `data_dir` 放在外部目录，删程序不会删你的对话和知识库数据。
+- 升级前按 `Ctrl+C` 停掉旧版并备份数据目录。在新目录解压后，按[启动说明](#login)使用原工作台。使用原 TOML 的安装可以运行 `./progressive-agent --config /原路径/配置.toml --check-config` 核对配置，再去掉最后一个参数启动。降级需要使用升级前的备份。参见[停机备份](docs/development.md#offline-backup)。
+- 卸载前核对数据目录。若原工作台在解压目录下，先停机备份其中的 `.progressive-agent`，再移除程序目录。放在账号状态目录的工作台可以继续保留。
 
 <a id="verify-export"></a>
 

@@ -832,3 +832,25 @@ test('a same-scope summary refresh keeps the automatic inspection without a seco
   assert.equal(rebuilt.querySelector('textarea').value,'draft');
   assert.equal(rebuilt.querySelector('[aria-label="允许当前待审批操作"]').disabled,false);
 });
+
+test('a cross-workspace request shows the two sessions and lets the operator choose the duration',async t=>{
+  const calls=[],source={source_workspace_id:'workspace-a',source_session_id:'session-a'};
+  const f=fixture(t,{
+    decide:(...args)=>calls.push(args),
+    inspectApproval:async id=>({approval_id:id,session_id:'session-1',can_allow:true,display:{arguments:source}}),
+  });
+  f.state.workbench=true;f.state.workspaceId='workspace-b';
+  f.state.capabilities.add('approval.inspect');f.state.hostCapabilities.add('workbench.context_grant');
+  f.state.approvals[0].request={tool:'history.shared_context.open'};
+  f.view();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  const row=firstApproval(f);
+  for(const id of ['workspace-a','session-a','workspace-b','session-1'])assert.ok(row.textContent.includes(id));
+  for(const [label,scope] of [['仅这一次','once'],['10 分钟内无需再次确认','ten_minutes']]){
+    const button=row.querySelector('[aria-label="'+label+'"]');
+    assert.equal(button.disabled,false);button.onclick();
+    assert.deepEqual(calls.at(-1),['approval-1',true,'',scope]);
+  }
+  row.querySelector('[aria-label="拒绝当前待审批操作"]').onclick();
+  assert.deepEqual(calls.at(-1),['approval-1',false,'']);
+});

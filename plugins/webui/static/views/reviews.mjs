@@ -55,10 +55,16 @@ const executionBoundaryLabels = new Map([
   ['bubblewrap_writable_bash_workspace','Bubblewrap 隔离：Bash 可写入挂载到 /workspace 的主工作区（含根 Git 元数据）'],
   ['bubblewrap_writable_bash_cwd_only','Bubblewrap 隔离：Bash 仅可写入挂载到 /workspace 的所选工作目录，不挂载父目录或同级目录'],
 ]);
-function appendApprovalOperation(document, body, a) {
+function appendApprovalOperation(document, body, a, state) {
   const display=a?.display;
   if (!display) return;
   const fact=(label,value)=>body.append(el(document,'p','approval-facts',label+'：'+value));
+  if(display.arguments?.source_workspace_id && display.arguments?.source_session_id) {
+    fact('来源工作区',display.arguments.source_workspace_id);
+    fact('来源会话',display.arguments.source_session_id);
+    fact('接收工作区',state.workspaceId);
+    fact('接收会话',state.session?.title ? state.session.title+' · '+state.session.id : state.session?.id);
+  }
   if(typeof display.description==='string') fact('用途',display.description);
   if(typeof display.decision_note==='string') fact('审批备注',display.decision_note);
   if(display.ssh) {
@@ -256,7 +262,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       inspect.textContent=details.hidden?'展开操作详情':'收起操作详情';
     }
     function present(result){
-      appendApprovalOperation(document,details,result);
+      appendApprovalOperation(document,details,result,state);
       note.textContent=result.can_allow===true?'详情可能含敏感参数，请勿转发。':'审批状态可能已变化；详情仅供查看，允许保持禁用。';
       if(active&&result.can_allow===true)li.dataset.inspected='true';
       if(active){inspect.textContent=details.hidden?'展开操作详情':'收起操作详情';inspect.disabled=false;inspect.onclick=toggle;}
@@ -370,10 +376,11 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     const terminal=paged?historyRows:state.approvals.filter(a=>a.status!=='pending');
     for(const a of [...(activeApproval?[activeApproval]:[]),...terminal]){
       const active=a===activeApproval;
+      const contextRead=approvalTool(a)==='history.shared_context.open';
       // The dock belongs to the pending ID, independent of history display order.
       const key=(active?'pending:':'history:')+a.id, signature=JSON.stringify(a);
       const old=sameApprovalEpoch?approvalRows.get(key):null;
-      if(old&&(active||old.signature===signature)&&old.node.parentNode===(active?pendingList:approvalsList)){
+      if(old&&old.contextRead===contextRead&&(active||old.signature===signature)&&old.node.parentNode===(active?pendingList:approvalsList)){
         // Keep the controls, not the authority of a superseded inspection.
         // A fallback becoming real may hydrate; the reverse transition revokes details.
         if(active){
@@ -396,7 +403,25 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       if(active){
         const actions=el(document,'div','approval-actions');const reason=el(document,'textarea');reason.dataset.id=a.id;reason.value=old?.node.querySelector('textarea')?.value??'';reason.setAttribute('aria-label','审批原因');reason.maxLength=4000;
         actions.append(reason);
-        for(const allowed of [true,false]){const b=el(document,'button',allowed?'primary':'danger',allowed?'允许':'拒绝');b.setAttribute('aria-label',allowed?'允许当前待审批操作':'拒绝当前待审批操作');b.dataset.decision=allowed?'allow':'deny';b.onclick=()=>{if(!b.disabled)decide(a.id,allowed,reason.value);};actions.append(b);}li.append(actions);
+        if(contextRead)actions.append(el(document,'p','hint','一次读取可连续翻页。10 分钟的选择只适用于这里的来源和接收会话。'));
+        function decision(label,allowed,lifetime) {
+          const button=el(document,'button',allowed?'primary':'danger',label);
+          button.dataset.decision=allowed?'allow':'deny';
+          if(lifetime)button.dataset.contextLifetime=lifetime;
+          button.setAttribute('aria-label',lifetime?label:(allowed?'允许当前待审批操作':'拒绝当前待审批操作'));
+          button.onclick=()=>{
+            if(button.disabled)return;
+            if(lifetime)decide(a.id,true,reason.value,lifetime);
+            else decide(a.id,allowed,reason.value);
+          };
+          actions.append(button);
+        }
+        if(contextRead){
+          decision('仅这一次',true,'once');
+          decision('10 分钟内无需再次确认',true,'ten_minutes');
+        } else decision('允许',true);
+        decision('拒绝',false);
+        li.append(actions);
       }
       const times=el(document,'p','approval-times');
       function updateSummary(value){
@@ -414,7 +439,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       updateSummary(a);
       raw.append(el(document,'p','approval-meta','approval_id '+String(a.id??'—')),times);
       li.append(raw);
-      nextApprovals.set(key,{node:li,signature,active,confirmed:active&&!!realPending,mutation:state.approvalMutation,clear,updateSummary,time:historyTime(approvalCreatedAt(a))});
+      nextApprovals.set(key,{node:li,signature,active,contextRead,confirmed:active&&!!realPending,mutation:state.approvalMutation,clear,updateSummary,time:historyTime(approvalCreatedAt(a))});
       if(active)pendingList.append(li);
     }
     for(const [key,row] of approvalRows)if(nextApprovals.get(key)!==row){
@@ -435,7 +460,8 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     }
     for(const row of approvalRows.values())if(row.active)for(const button of row.node.querySelectorAll('button')){
       if(button.dataset.decision){
-        button.disabled=!canDecide||(button.dataset.decision==='allow'&&row.node.dataset.inspected!=='true');
+        const contextUnavailable=button.dataset.contextLifetime&&!state.hostCapabilities.has('workbench.context_grant');
+        button.disabled=!canDecide||contextUnavailable||(button.dataset.decision==='allow'&&row.node.dataset.inspected!=='true');
         // Disabling a focused decision drops browser focus; never redirect it to its opposite.
         if(button===focusBefore&&button.disabled)focusApprovalControl(pending,button.dataset.decision);
         button.dataset.submitting=String(pendingCheck?.inFlight===true&&pendingCheck.approved===(button.dataset.decision==='allow'));

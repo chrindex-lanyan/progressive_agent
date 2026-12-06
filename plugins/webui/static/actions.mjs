@@ -294,7 +294,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
   function cancelQuestion(id){if(!questionActionable(id))return;
     return action('question.cancel',{question_id:id},{busy:'question:'+id,target:'questions-status',accept:acceptQuestion,
       message:result=>result.already_closed===true?'问题已是 '+String(result.question?.status??'终态')+'；未重复取消或伪造答案':'问题已取消；没有伪造答案或自动恢复运行'});}
-  async function decide(id,approved,reason){
+  async function decide(id,approved,reason,contextLifetime){
     let e=eligibility(state),pending=pendingApprovalId(state);
     let scope=approvalScope(state),lifetime=state.approvalChecks;
     let checks=approvalChecks(state,scope);
@@ -342,8 +342,10 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     state.busy.add('action');render();status('approvals-status','正在提交… 不会自动重试');
     const selected=()=>state.authenticated&&state.approvalChecks===lifetime&&approvalScope(state)===scope;
     try {
-      const result=await rpc.call('approval.decide',{session_id:ctx.session_id,approval_id:id,approved,reason,
-        ...state.capabilities.has('approval.window')?{summary:true}:{}});
+      const decision={session_id:ctx.session_id,approval_id:id,reason};
+      const result=contextLifetime&&approved
+        ? await rpc.host('workbench.context_grant.approve',{...decision,workspace_id:state.workspaceId,lifetime:contextLifetime})
+        : await rpc.call('approval.decide',{...decision,approved,...state.capabilities.has('approval.window')?{summary:true}:{}});
       const record=result?.approval;
       if(record?.id!==id||record.status!==(approved?'approved':'denied'))throw Error('审批响应未确认决定');
       feedback?.update(local,result.effective===true?'effective':'recorded');

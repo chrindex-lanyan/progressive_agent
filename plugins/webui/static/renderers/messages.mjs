@@ -79,6 +79,7 @@ const toolLabels=new Map([
   ['command_execute','运行命令'],['job_start','启动后台作业'],['job_read','读取作业输出'],
   ['web_search','搜索网页'],['web_fetch','读取网页'],['kb_search','搜索工作区资料库'],
   ['kb_global_search','搜索全局资料库'],['context_search','搜索会话上下文'],['history_search','搜索历史记录'],
+  ['history_shared_context_open','申请读取另一工作区的会话'],['history_shared_context_get','读取已授权的会话正文'],
 ]);
 const titlePart=(value,limit=72)=>{
   if(typeof value!=='string')return '';

@@ -358,10 +358,13 @@ impl Drop for ActivationSweep {
     }
 }
 
+type RuntimeStoreTask = Box<dyn FnOnce() + Send>;
+
 pub struct RuntimeService {
     // Immutable pre-ledger evidence captured before activation, never reset by resume.
     legacy_budget: Mutex<HashMap<Uuid, crate::budget::LegacyUsage>>,
     store: Arc<Mutex<Storage>>,
+    store_worker: OnceLock<std::sync::mpsc::Sender<RuntimeStoreTask>>,
     tools: Arc<ToolHost>,
     /// Optional explicit user-level AGENTS.md. Unit tests default to none;
     /// production captures only HOME/.agents/AGENTS.md, never model input.
@@ -719,6 +722,7 @@ impl RuntimeService {
             .unwrap_or_else(|e| e.into_inner())
             .workspace_gate();
         Arc::new(Self {
+            store_worker: OnceLock::new(),
             store,
             storage_poisoned,
             transcript_preview_cache: Arc::default(),
@@ -1090,7 +1094,7 @@ impl RuntimeService {
             ));
         }
         let store = self.store.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let work = move || {
             let mut store = store
                 .lock()
                 .map_err(|_| RpcError::new(STORAGE_ERROR, "storage mutex poisoned"))?;
@@ -1101,10 +1105,29 @@ impl RuntimeService {
                 ));
             }
             f(&mut store)
-        })
-        .await
-        .map_err(|_| RpcError::new(STORAGE_ERROR, "storage worker failed"))
-        .and_then(|v| v);
+        };
+        // Storage already serializes these calls. Keep their large, temporary
+        // journal allocations on one thread instead of warming several heaps.
+        let worker = self.store_worker.get_or_init(|| {
+            let (sender, tasks) = std::sync::mpsc::channel::<RuntimeStoreTask>();
+            // A failed spawn drops the receiver and disconnects every reply.
+            let _ = std::thread::Builder::new()
+                .name("pa-runtime-db".into())
+                .spawn(move || {
+                    for task in tasks {
+                        task();
+                    }
+                });
+            sender
+        });
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let _ = worker.send(Box::new(move || {
+            let _ = reply.send(work());
+        }));
+        let result = result
+            .await
+            .map_err(|_| RpcError::new(STORAGE_ERROR, "storage worker failed"))
+            .and_then(|v| v);
         if result
             .as_ref()
             .err()

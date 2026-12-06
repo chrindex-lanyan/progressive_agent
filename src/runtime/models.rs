@@ -45,6 +45,7 @@ impl RuntimeService {
             .unwrap_or_else(|e| e.into_inner())
             .workspace_gate();
         Arc::new(Self {
+            store_worker: OnceLock::new(),
             legacy_budget: Mutex::new(HashMap::new()),
             store,
             storage_poisoned,

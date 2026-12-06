@@ -3,6 +3,7 @@ use super::*;
 use serde_json::Value;
 use std::path::PathBuf;
 
+pub(crate) const MAX_REPLY_BYTES: u64 = 32768;
 pub(crate) const READ: &str = "history.shared_text.get";
 pub(crate) const SOURCES: &str = "history.shared_text.sources";
 
@@ -77,7 +78,7 @@ impl ManagedTextRoute {
         writeln!(stream.get_mut(), "{request}").map_err(|_| unavailable())?;
         let mut line = String::new();
         stream
-            .take(32768)
+            .take(MAX_REPLY_BYTES)
             .read_line(&mut line)
             .map_err(|_| unavailable())?;
         let mut reply: Value = serde_json::from_str(&line).map_err(|_| unavailable())?;

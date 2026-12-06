@@ -1106,6 +1106,7 @@ fn managed_pages_share_one_grant_but_its_persisted_dependency_cannot_be_delegate
     let mut store = Storage::open(&data, &path).unwrap();
     let info = store.create_session(Uuid::new_v4(), "receiver").unwrap();
     let other = store.create_session(Uuid::new_v4(), "other").unwrap().id;
+    let body = "\u{1}".repeat(4096) + "好!xyz";
     let source = ManagedTextSource {
         receiving_workspace: info.workspace_id,
         receiving_session: info.id,
@@ -1113,8 +1114,8 @@ fn managed_pages_share_one_grant_but_its_persisted_dependency_cannot_be_delegate
         source_session: Uuid::new_v4(),
         file_read_event: Uuid::new_v4(),
         ordinal: 0,
-        sha256: crate::compaction::digest("好!".as_bytes()),
-        bytes: 4,
+        sha256: crate::compaction::digest(body.as_bytes()),
+        bytes: body.len() as u64,
     };
     let id = Uuid::new_v4();
     let creator = Uuid::new_v4();
@@ -1143,7 +1144,16 @@ fn managed_pages_share_one_grant_but_its_persisted_dependency_cannot_be_delegate
         assert_eq!(err.data.unwrap()["code"], "managed_text_unavailable");
     }
     let run = Uuid::new_v4();
-    for (offset, text, end, next) in [(0, "好", 3, Some(3)), (3, "!", 4, None)] {
+    for (offset, end) in [
+        (0, 4096),
+        (4096, 4099),
+        (4099, 4100),
+        (4100, 4101),
+        (4101, 4102),
+        (4102, 4103),
+    ] {
+        let text = &body[offset..end];
+        let next = (end < body.len()).then_some(end);
         let page = json!({"text":text,"offset":offset,"end":end,"next_offset":next,"has_more":next.is_some()});
         let context = ReadContext {
             consumer: info.id,
@@ -1153,7 +1163,7 @@ fn managed_pages_share_one_grant_but_its_persisted_dependency_cannot_be_delegate
             query: HistoryQuery::ManagedPage(ManagedReadArgs {
                 grant_id: id,
                 offset,
-                max_bytes: Some(3),
+                max_bytes: Some(end - offset),
             }),
         };
         let (returned, audit) = store
@@ -1169,6 +1179,34 @@ fn managed_pages_share_one_grant_but_its_persisted_dependency_cannot_be_delegate
         assert_eq!(returned, page);
         assert_eq!(audit.payload["version"], 7);
         assert_eq!(audit.payload["grant_ids"], json!([id]));
+        if offset == 4099 {
+            // Legacy whole-session tools retain their own allowance in this same run.
+            for attempt in 0..5 {
+                let query = ReadContext {
+                    consumer: info.id,
+                    run,
+                    step: Uuid::new_v4(),
+                    call: Uuid::new_v4(),
+                    query: HistoryQuery::Sources,
+                };
+                let reply = store.read_session_history_scoped(
+                    query,
+                    &access,
+                    Some(&frozen),
+                    None,
+                    None,
+                    &|| Ok(()),
+                );
+                if attempt < 4 {
+                    reply.unwrap();
+                } else {
+                    assert_eq!(
+                        reply.unwrap_err().message,
+                        "session history run quota exhausted"
+                    );
+                }
+            }
+        }
     }
     assert!(
         access.managed_sources(&frozen, info.id).unwrap()["sources"]

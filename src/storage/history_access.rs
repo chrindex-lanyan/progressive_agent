@@ -514,6 +514,8 @@ impl Storage {
                 || audit.result_bytes
                     > if audit.method.starts_with("root.") {
                         65536
+                    } else if audit.method == managed_text::READ {
+                        managed_text::MAX_REPLY_BYTES
                     } else if audit.method.starts_with("kb.global.") {
                         32768
                     } else {
@@ -614,12 +616,26 @@ impl Storage {
         let workspace = self.get_session(consumer)?.workspace_id;
         access.check_consumer(workspace, consumer)?;
         let method = context.query.method();
+        let managed = matches!(
+            context.query,
+            HistoryQuery::ManagedSources | HistoryQuery::ManagedPage(_)
+        );
         let previous = self.history_access_records(consumer, workspace, check)?;
-        let used: Vec<_> = previous
-            .iter()
-            .filter(|audit| audit.run_id == context.run && audit.method.starts_with("history."))
-            .collect();
-        if used.len() >= 4 || used.iter().map(|audit| audit.result_bytes).sum::<u64>() >= 16384 {
+        let mut calls = 0;
+        let mut used_bytes = 0;
+        for audit in previous {
+            if audit.run_id == context.run
+                && audit.method.starts_with("history.")
+                && !matches!(
+                    audit.method.as_str(),
+                    managed_text::SOURCES | managed_text::READ
+                )
+            {
+                calls += 1;
+                used_bytes += audit.result_bytes;
+            }
+        }
+        if !managed && (calls >= 4 || used_bytes >= 16384) {
             return Err(RpcError::new(
                 CONFLICT,
                 "session history run quota exhausted",
@@ -629,10 +645,6 @@ impl Storage {
         let catalog = matches!(
             context.query,
             HistoryQuery::Sources | HistoryQuery::ManagedSources
-        );
-        let managed = matches!(
-            context.query,
-            HistoryQuery::ManagedSources | HistoryQuery::ManagedPage(_)
         );
         let content = !matches!(
             context.query,
@@ -890,9 +902,14 @@ impl Storage {
         };
         check()?;
         let bytes = serde_json::to_vec(&result).map_err(storage_error)?;
-        if bytes.len() > 16384
-            || used.iter().map(|audit| audit.result_bytes).sum::<u64>() + bytes.len() as u64 > 16384
-        {
+        let remaining = if method == managed_text::READ {
+            managed_text::MAX_REPLY_BYTES
+        } else if managed {
+            16384
+        } else {
+            16384 - used_bytes
+        };
+        if bytes.len() as u64 > remaining {
             return Err(RpcError::new(
                 CONFLICT,
                 "session history result exceeds remaining quota",

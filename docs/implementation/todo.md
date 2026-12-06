@@ -8,7 +8,7 @@
 
 ## 1. 一眼看清现状
 
-**Linux x86_64 已可用于有人监督的个人编码。** 单文件与跨文件固定任务都在真实 Core 中完成了改文件、运行原项目测试和读回结果。零工作区可用全局资料库，A/B 两个工作区读到同次写入。306 个真实工具回合的同条件对照中，末点空闲 RSS 由 1,226 降至 388 MiB，全程回合中位耗时由 1.617 到 1.670 秒。长程增长还在，日常主力资格等待操作者用自己的模型与项目验证。[可用性核查](harness-readiness-20261206.md) · [增长与响应](harness-memory-and-latency.md#serialized-runtime-store)
+**Linux x86_64 已可用于有人监督的个人编码。** 单文件与跨文件固定任务都在真实 Core 中完成了改文件、运行原项目测试和读回结果。跨区单项文本与多代会话摘要也通过了正式入口。零工作区可用全局资料库，A/B 两个工作区读到同次写入。306 个真实工具回合的同条件对照中，末点空闲 RSS 由 1,226 降至 388 MiB，全程回合中位耗时由 1.617 到 1.670 秒。长程增长还在，日常主力资格等待操作者用自己的模型与项目验证。[可用性核查](harness-readiness-20261206.md) · [增长与响应](harness-memory-and-latency.md#serialized-runtime-store)
 
 <a id="goal-board"></a>
 
@@ -16,7 +16,7 @@
 
 本轮以 Linux 上能实际承担个人开发任务为目标。先补操作者能用的功能，修复正常任务可遇到的旧库问题，删除只有测试在使用的退役实现。超长会话同时考察常驻量的增长和响应时间。真实项目试用、所选模型的交付质量及费用由操作者亲自判断。
 
-这批代码用回环模型重新完成了单文件修复与跨文件修改。两项任务原测试均成功退出，目标文件内容、审批记录和回放均通过，当前合并版 `b8bd331` 的原始报告在 `tmp/harness-baseline-linux-final-8975w3_2/report.json`，两项合计 2.445 秒。
+这批代码用回环模型重新完成了单文件修复与跨文件修改。两项任务原测试均成功退出，目标文件内容、审批记录和回放均通过，合并版 `88a56c6` 的原始报告在 `tmp/harness-baseline-linux-checkpoint-8975w3_2/report.json`。两项合计 5.406 秒。模型答复由本机夹具给出。
 
 工作区通过 `ssh 9700x_vm` 进入，绝对根为 `/home/lanyan/gitcode/progressive_agent`，当前开发分支为 `devel-cxy-scripts`。接手先在该根核对 `git status --short --branch` 和 `git log -1 --oneline`，再按下表选择一个批次。`tmp/progressive-agent-handoff.md` 记录已决定的存量边界，随本机工作区保存。
 
@@ -32,22 +32,23 @@
 | --- | --- | --- |
 | 原图与工具成果共享 | 已在两个托管工作区用独立 Firefox 登录分别核对 PNG、DOCX、XLSX、PPTX、PDF 和工具文本的逐件下载、撤销及审计。同区接收主模型可从历史工具读取指定文本，用 document.inspect 读指定文档；PNG、JPEG 只在紧随获准读取的视觉请求中带入原像素 | [原件来源](../../src/storage/workbench_assets.rs)、[视觉投影](../../src/projection/shared_images.rs)、[主会话选择](../../src/history_access/selected.rs)、`tmp/h07-asset-sharing-expttbgn/cross-six.json`、`tmp/h07-main-model-sgew/document-public.json` |
 | 宿主共享资料库 | 空工作台及不同工作区已共享同一全局库。跨范围合并、模型整理、旧任务查询与同一范围配额已验收。合并版在两个旧冷备上验证原 ID、私有隔离、同名冲突和重复迁移 | [资料库与旧库](kb-reuse.md#host-global-library)、[迁移入口](../../scripts/migrate_host_kb.py)、`tmp/host-kb-share-3d49c40n/` |
-| 活跃长会话 | 已减少同一存储负载积累的空闲堆。第 118 至 306 轮末点的平均增量由 4.68 降到 1.36 MiB/轮；剩余目标是工作量不变时常驻量趋稳，并保持交互响应 | [测量报告](harness-memory-and-latency.md#serialized-runtime-store)、`tmp/core-retention-dspw1t4p/results.md` |
+| 活跃长会话 | 已减少同一存储负载积累的空闲堆。第 118 至 306 轮末点的平均增量由 4.68 降到 1.36 MiB/轮。剩余目标是工作量不变时常驻量趋稳，并保持交互响应 | [测量报告](harness-memory-and-latency.md#serialized-runtime-store)、`tmp/core-retention-dspw1t4p/results.md` |
 | 遗留缺陷 | 归档列表和详情的保留期限、设置冲突标记、被新输入抢占的自动目标预算、插件协议输出、KB 比例均已有修复。切换已浏览聊天卡只读对应字节范围 | [缺陷台账](../defects.md)、[目标运行](../../src/runtime/runner.rs)、[预览读数](harness-memory-and-latency.md#switch-transcript-cards) |
 | 验收与删减 | Linux 与 Windows 原生运行同一 `portable` 档。已移除未被产品使用的前端导出和相应的自证断言，保留真实操作验收 | [Python 验证入口](../../scripts/verify_local.py)、[功能需求](../requirement/harness-functional-requirements.md)、`tmp/linux-completion-8975w3_2/` |
 
 2026-12-06，操作者明确授权这一条跨区模型路径。用户在 A 选择一项 `file.read` 文本成果并确认后，只有 B 的指定主会话可以在这一次逻辑读取中分页取回该成果。分页共用同次确认，保留源文件成果标识、字节范围、总长度和撤销能力。验收在两个真实托管 worker 上进行，核对后续页与原字节、撤销后的结果和两条会话的归属。
 
-长程任务在累计第 389 轮出现的一处中断已修复。旧版对停库副本重复失败，新版连续完成 16 轮，累计 404 轮成功。同一份 306 轮历史的状态和非空聊天页已经逐项比过返回指纹，重复打开非空页约 2.2–2.4 毫秒。剩余增长和摘要覆盖上限继续实测。[状态与聊天页](harness-memory-and-latency.md#mixed-history-pages) [原会话续跑](harness-memory-and-latency.md#long-session-resume)
+长程任务在累计第 389 轮出现的一处中断已修复。旧版对停库副本重复失败，新版连续完成 16 轮，累计 404 轮成功。同一份 306 轮历史的状态和非空聊天页已经逐项比过返回指纹，重复打开非空页约 2.2–2.4 毫秒。现行版本已在旧上限 4,096 条后推进到第二代检查点，并在重启后继续工作。相同活动量下的长程 RSS 趋势仍需跟踪。[状态与聊天页](harness-memory-and-latency.md#mixed-history-pages) [原会话续跑](harness-memory-and-latency.md#long-session-resume)
 
-### 接下来的工作与验收条件
+### 已验收的交付和接下来的工作
 
-| 次序 | 本批工作 | 完成的证据 |
+| 状态 | 操作者关心的事 | 验收结果或下一项可验证工作 |
 | --- | --- | --- |
-| 1 | 合并单项文本的完整连续读取。已有真实 Firefox 用一次确认将 108,016 字节交给 B 的一个主模型回合。另一条授权在一页后撤回，阻止后续模型请求及回放 | 合并版两工作区按字节核对 27 页和源 SHA，检查第二接收会话、撤销与普通下载。`tmp/model-text-ui-o_ajxff8/firefox-single-run.log` |
-| 2 | 推进长会话的滚动摘要。4,096 条来源上限会阻止旧摘要继续向前。受保护尾部积累到请求预算后，普通主模型无法继续工作 | 用可复现历史越过真实上限，核对尾部、原始出处、实际请求、旧会话读取、回放和导出。同时记录读取量、RSS 趋势与延迟。`src/compaction.rs`、`src/runtime/turn.rs`、`src/projection.rs`、`src/bundle.rs`、`src/recall.rs` |
-| 3 | 复核修复与代码增量，删掉能由产品行为覆盖的重复实现或断言 | Linux 的 Rust workspace、前端、Python、真实浏览器和固定编码任务整批验收。跨平台脚本在本机 Windows 原生再跑一次。[可用性核查](harness-readiness-20261206.md) |
-| 4 | 操作者在自己的项目验证质量、速度、返工和成本。旧库迁移、成员扩权和目标平台沿用已有决定 | [真实试用条件](#real-acceptance-readiness)、[冻结的功能与平台](#next)、[存量决策顺序](../tier3-slimming-plan.md) |
+| 已交付 | A 选择一项 `file.read` 文本，B 的指定主模型在一次授权内接着读 | 一个真实模型回合读完 108,016 字节的 27 页。另一条授权在第 1 页后撤回，第 2 页未进入模型。两端来源、六类人工下载、第二登录和重启均已核对。`tmp/linux-completion-8975w3_2/cross-six-88a56c6.log` |
+| 已交付 | 对长会话生成可继续推进的摘要 | 已跨过原先固定的 4,096 条来源，第二代检查点重启后再跑 8 个真实文件工具回合。旧原文可按 ID 找回，导出的所有 29 份模型请求均可离线重建。[同库实测与边界](harness-memory-and-latency.md#rolling-checkpoints) |
+| 持续跟踪，P2 | 活动窗口不变时的常驻增长和响应 | 对增加唯一日志字节的同一进程同时记录 RSS、单轮读量和交互耗时。当前 32 轮同负载末点为 129 MiB，仍能看到增长。继续定位普通主模型回合中按整份日志读取的调用，再用相同历史核对收益。[缺陷 RT-19](../defects.md#p2-def-rt-19-长任务持续写读时-core-的常驻内存增长) |
+| 日常维护 | 批量修复，删除重复实现与自证检查 | 已删未用前端导出、重复入口、只对源码或文案作断言的测试。用原项目测试、真实浏览器交互、Rust 和跨平台 Python 门禁复核。[本批增减与验收](harness-readiness-20261206.md) |
+| 操作者验收或另定范围 | 自有项目和真实模型的交付质量、返工和费用，专用产品 SSH，旧资料切换 | [真实试用条件](#real-acceptance-readiness)列出各自前置。团队扩权、跨区图像/文档模型读取和 Windows Core 见[后续功能](#next)，存量按[已决定的顺序](../tier3-slimming-plan.md)处理。 |
 
 前批的公开事件分页、冷启动、普通追加、状态投影和聊天窗证据集中在[内存与响应报告](harness-memory-and-latency.md)。成员用量和失败定位见[成员观测](team-observation.md#failure-and-usage)，原件和资料库见[会话约定](sessions.md)及[资料库迁移](kb-reuse.md#host-global-library)。较早的证据目录 `tmp/dev-batch-three-41g944uw/` 保留在本机。
 
@@ -151,7 +152,7 @@
 | --- | --- | --- | --- |
 | **团队只读观测（TO-02b / TO-03）** | 日常诊断已交付 | 历史可双向翻页并恢复链接，已在 Firefox 验收到 65,536 条。最近十次运行能定位步骤、任务派发和失败。父会话能显示去重登记、已记录重试、继承和缺失用量。[运行与整会话用量](team-observation.md#failure-and-usage) | 供应商内部重试次数、成员 TPS、缓存命中率及费用只在数据来源足以核对时扩展。真实模型表现由操作者验证 |
 | **H-07 附件与成果 / R-04 完整授权** | 个人工作流已逐件验收 | 跨区人工下载原图、Office/PDF 和工具文本。同区主模型可读获准的文本、文档和视觉原图。两个独立 worker 之间可确认一项 `file.read` 文本，交由指定主模型在一次运行内依次读取。[一次授权的实际行为](sessions.md#managed-single-text) | 跨区主模型接收图像和文档、成员作为独立接收主体，均需各自确定范围 |
-| **P-04 / H-15 完整多 Agent 团队** | 冻结扩展 | 成员只读工具（5–11 个）、自动/手动派发、受限重派、点对点消息（leader↔成员）与 `team.member.wait`、共享预算 | 成员写工具与通用审批、白名单外模型逐次确认、成员互发/广播、跨重启 `await/sleep` 与执行权恢复、成员暂停/修改/删除 |
+| **P-04 / H-15 完整多 Agent 团队** | 冻结扩展，已复核现有共享读与成员停止行为 | 成员只读工具（5–11 个）、自动/手动派发、受限重派、点对点消息（leader↔成员）与 `team.member.wait`、共享预算 | 成员写工具与通用审批、白名单外模型逐次确认、成员互发/广播、跨重启 `await/sleep` 与执行权恢复、成员暂停/修改/删除 |
 | **H-08 会话检索 / P-03 完整 KB** | 主会话已齐，成员冻结 | 主会话检索、完整 KB 软件范围、成员只读 KB 与新建/修改待审提案 | 成员全文检索与成员历史模型读取；成员集合候选、成员审核与成员独立全局 KB 授权 |
 | **R-08 SSH 远程工具** | 主会话已齐 | Linux 主会话显式授权的 `ssh.sources/read/list/exec/write`（`DEF-TOOL-01/02` 已修复） | 成员及后台作业 SSH 接入；远端 SSH 目录直接作为工作区主根（待决扩展，非首版缺陷） |
 | **X-01 跨平台适配** | Linux 首发，原生移植分期 | Linux x86_64 GNU/musl。Windows x64/MSVC 已在本机编出插件协议库及 WebUI 可执行文件 | Windows Core、文件与命令工具、工作区 worker、插件和发布验收。OpenHarmony ARM64 仍待 SDK 与实机。macOS 已移出目标。[原生平台验证和工期](../design/platform-matrix-20261031.md#windows-effort) |
@@ -163,7 +164,7 @@
 
 ## 5. 已实现但缺真实验收的项目
 
-以下功能已有完整代码与本地模拟回归，**不是缺代码，而是缺外部真实环境验证**：
+真实模型和专用远端的验收由操作者安排。下表也记录了可选 Linux 预览已经走过的部署。
 
 | 项目 | 跑真实测试前需要由操作者确认的条件 |
 | --- | --- |

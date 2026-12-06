@@ -1382,13 +1382,11 @@ impl RuntimeService {
                 let should_advance = if fallback_raw && manual {
                     true
                 } else {
-                    let mut previous_view = view.to_vec();
-                    previous_view.splice(
-                        1..=count,
-                        [compaction::l2_summary_message(
-                            &verified.rendered,
-                            &step.model.config,
-                        )],
+                    let mut previous_view = compaction::view_with_l2_summary(
+                        view,
+                        count,
+                        &verified.rendered,
+                        &step.model.config,
                     );
                     let (previous_bytes, _) = Self::measure_main_body(
                         step,
@@ -1746,13 +1744,11 @@ impl RuntimeService {
                     Some((completion.finish_reason, completion.usage)),
                 )
             };
-        let mut final_view = l1_view.to_vec();
-        final_view.splice(
-            1..1 + coverage.len(),
-            [crate::compaction::l2_summary_message(
-                &summary,
-                &step.model.config,
-            )],
+        let mut final_view = crate::compaction::view_with_l2_summary(
+            l1_view,
+            coverage.len(),
+            &summary,
+            &step.model.config,
         );
         let (after_bytes, after_estimate) = match Self::measure_main_body(
             step,

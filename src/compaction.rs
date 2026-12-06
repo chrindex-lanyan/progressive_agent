@@ -1106,6 +1106,21 @@ pub(crate) fn l2_summary_input_after(
     Ok(bytes)
 }
 
+/// Builds the live view from the system message, verified summary and remaining tail.
+pub(crate) fn view_with_l2_summary(
+    messages: &[Value],
+    covered: usize,
+    text: &str,
+    config: &crate::providers::chat::ProviderConfig,
+) -> Vec<Value> {
+    let tail = &messages[1 + covered..];
+    let mut view = Vec::with_capacity(2 + tail.len());
+    view.push(messages[0].clone());
+    view.push(l2_summary_message(text, config));
+    view.extend_from_slice(tail);
+    view
+}
+
 /// Inserts a frozen summary at its plan position after verifying the covered
 /// interval and summary bytes. Used by the writer's rebuilt request.
 pub fn apply_l2_summary(

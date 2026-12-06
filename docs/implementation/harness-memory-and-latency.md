@@ -33,6 +33,8 @@
 
 末次空闲 RSS 为 50.9 MiB。这份日志从 73.46 增至 77.84 MiB，实测单轮墙钟中位数 8.67 秒、CPU 中位数 8.67 秒，逻辑读取中位数 2.14 GiB。工作副本在 tmpfs，块设备读入为零。该组结果支持在本档历史继续开发。活跃峰值仍随样本增大，旧历史的重复读取已明显影响响应，十亿至百亿 token 的常驻上限尚待证实。后续优先消除正常回合的大段重复读取，同时复核模型输入、峰值与响应。原始数据在 `tmp/musl404-final-_bvc43f5/summary.json`，运行条件和复核方法见同目录 `REPORT.md`。
 
+普通模型请求的压缩预判和正式快照分别读取主视图，两处之间可以收到停止、技能或工具设置更新。实测四对读取相隔 280–292 毫秒，已有竞态用例在这段间隙更换技能并生效。运行收尾时，`src/runtime/recovery.rs` 在同一个存储闭包中读取两遍。第一遍查已开始及已结算的工具，第二遍核对模型实际要求的调用，处理未知结果和早先遗漏的结算。404 轮的暖回合中，每遍约 74 MiB、0.18 秒。合并一遍对单轮耗时的收益有限，优先级低于正常回合的大段历史重建。调用记录保存在 `tmp/journal-pass-count-s6ycrcen/candidate-spans.json` 与 `tmp/team-prefix-zebi4j7f/profile-raw.log`。
+
 ### 文件留在磁盘，重复读取仍会消耗 CPU
 
 Linux 的普通文件读取经过内核页缓存。用 `read()` 读取时，留在内核的文件页通常不计入 Core 的进程 RSS，读入的用户缓冲区和解码对象计入。`mmap` 建立的文件映射一旦驻留，会体现在进程的文件 RSS 中。容器或 systemd 服务按 cgroup 计费时，文件缓存也可能算入该组。`/proc/PID/io` 的 `rchar` 是逻辑读取量，`read_bytes` 才表示从存储层取回的数据。[Linux 页缓存](https://docs.kernel.org/mm/page_cache.html) · [进程 RSS 字段](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html) · [cgroup 内存统计](https://docs.kernel.org/admin-guide/cgroup-v2.html) · [进程 I/O 字段](https://man7.org/linux/man-pages/man5/proc_pid_io.5.html)

@@ -33,7 +33,7 @@
 
 本次交付的静态包源码为 `b78ae0a`，位于 `tmp/musl-release-b78ae0a/`。完整 Firefox 工作台、四种模型协议和两个编码任务均已在包内程序上通过。[本轮交付与收据](harness-readiness-20261206.md#current-linux-batch)
 
-下一批集中于 RT-19 有实际开销的读取，以及真实使用反馈指出的工作流缺口。基本检查服务于防止误写、丢更新和错发资料。文件写入保留旧版本冲突处理和落盘同步，正常写完的文件按已同步的 inode 和长度确认。只读的磁盘估算使用固定读取范围和普通文件大小。
+下一批集中于 RT-19 中耗时最多的历史重建，以及真实使用反馈指出的工作流缺口。收尾核对的两遍读取各约 0.18 秒，压缩预判和正式快照之间允许用户更换技能；两处沿用现有语义。[定位与数据](harness-memory-and-latency.md#musl-long-session)基本检查服务于防止误写、丢更新和错发资料。文件写入保留旧版本冲突处理和落盘同步，正常写完的文件按已同步的 inode 和长度确认。只读的磁盘估算使用固定读取范围和普通文件大小。
 
 DSH 的参考副本位于 `reference/deepseek-harness/`。对照 `packages/subagent/`、`packages/team/`、`packages/deliverables/tool-present/` 和 `packages/client/file-upload/` 时区分共享工作目录与独立工作区。已取消入站 SSH Channel 和 Java Desktop，出站 SSH 工具继续可用。Windows 原生 Core 后置，macOS 已从目标平台移除。
 

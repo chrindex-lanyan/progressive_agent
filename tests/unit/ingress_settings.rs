@@ -106,7 +106,7 @@ fn overlay_is_private_bounded_and_cas_guarded() {
     second.name = "second".into();
     assert!(matches!(
         owner.save(&second, Some(Effective(0))).err().unwrap(),
-        SaveError::Conflict(1)
+        SaveError::Conflict(Effective(1))
     ));
     assert_eq!(owner.load().unwrap().unwrap().revision, 1);
     assert_eq!(owner.save(&second, Some(Effective(1))).unwrap().revision, 2);
@@ -139,7 +139,7 @@ fn concurrent_clones_share_one_revision_commit() {
     });
     assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
     for result in results.iter().filter(|r| r.is_err()) {
-        assert!(matches!(result, Err(SaveError::Conflict(1))));
+        assert!(matches!(result, Err(SaveError::Conflict(Effective(1)))));
     }
     let saved = owner.load().unwrap().unwrap();
     let winner = results.into_iter().find_map(Result::ok).unwrap();
@@ -168,11 +168,13 @@ fn concurrent_save_and_reset_have_one_cas_winner() {
         (save.join().unwrap(), reset.join().unwrap())
     });
     match (save, reset) {
-        (Ok(saved), Err(ResetError::Conflict(2))) => {
+        (Ok(saved), Err(ResetError::Conflict(Effective(2)))) => {
             assert_eq!(saved.revision, 2);
             assert_eq!(owner.revision().unwrap(), 2);
         }
-        (Err(SaveError::Conflict(0)), Ok(())) => assert_eq!(owner.revision().unwrap(), 0),
+        (Err(SaveError::Conflict(Effective(0))), Ok(())) => {
+            assert_eq!(owner.revision().unwrap(), 0)
+        }
         _ => panic!("save/reset must have exactly one winner"),
     }
 }
@@ -367,11 +369,11 @@ fn rejected_overlay_save_requires_the_matching_rejected_revision() {
     assert!(matches!(owner.save(&base(), None), Err(SaveError::File(_))));
     assert!(matches!(
         owner.save(&base(), Some(Effective(0))),
-        Err(SaveError::Conflict(7))
+        Err(SaveError::Conflict(Rejected { rejected: 7 }))
     ));
     assert!(matches!(
         owner.save(&base(), Some(Rejected { rejected: 6 })),
-        Err(SaveError::Conflict(7))
+        Err(SaveError::Conflict(Rejected { rejected: 7 }))
     ));
     assert_eq!(fs::read(owner.path()).unwrap(), bytes);
 
@@ -400,7 +402,7 @@ fn rejected_overlay_recovery_cannot_touch_a_recreated_effective_overlay() {
     let expected = Some(Rejected { rejected });
     assert!(matches!(
         owner.reset(Some(Effective(0))),
-        Err(ResetError::Conflict(1))
+        Err(ResetError::Conflict(Rejected { rejected: 1 }))
     ));
     owner.reset(expected).unwrap();
     assert!(owner.load().unwrap().is_none());
@@ -418,11 +420,11 @@ fn rejected_overlay_recovery_cannot_touch_a_recreated_effective_overlay() {
     );
     assert!(matches!(
         owner.reset(expected),
-        Err(ResetError::Conflict(1))
+        Err(ResetError::Conflict(Effective(1)))
     ));
     assert!(matches!(
         owner.save(&base(), expected),
-        Err(SaveError::Conflict(1))
+        Err(SaveError::Conflict(Effective(1)))
     ));
     assert_eq!(owner.load().unwrap().unwrap().ingress.name, "other-editor");
 }

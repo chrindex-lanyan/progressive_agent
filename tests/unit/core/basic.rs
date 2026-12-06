@@ -466,6 +466,15 @@ async fn ingress_settings_rpc_recovers_only_the_observed_rejected_overlay() {
         assert_eq!(observed["revision"], 0);
         assert_eq!(observed["rejected_revision"], "1");
         assert_eq!(observed["revision_token"], json!({"rejected": "1"}));
+        let stale = core
+            .business("ingress.settings.reset", json!({"expected_revision":1}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            stale.data.as_ref().unwrap()["current_revision_token"],
+            observed["revision_token"]
+        );
+
         assert_eq!(
             observed["warnings"],
             json!(["ingress_settings_file_reserved_environment"])
@@ -543,6 +552,10 @@ async fn ingress_settings_rpc_recovers_only_the_observed_rejected_overlay() {
             .await
             .unwrap_err();
         assert_eq!(stale_save.code, wire::CONFLICT);
+        assert_eq!(
+            stale_save.data.as_ref().unwrap()["current_revision_token"],
+            changed["revision_token"]
+        );
         let current = core
             .business("ingress.settings.get", json!({}))
             .await

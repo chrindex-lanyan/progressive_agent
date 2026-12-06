@@ -419,6 +419,14 @@ pub(crate) fn render_ingress_settings_view(
     }))
 }
 
+fn ingress_revision_conflict(current: crate::ingress_settings::IngressRevision) -> RpcError {
+    RpcError::new(wire::CONFLICT, "ingress settings revision mismatch").with_data(json!({
+        "code": "ingress_settings_revision_mismatch",
+        "current_revision": current.number(),
+        "current_revision_token": current,
+    }))
+}
+
 pub(crate) fn map_ingress_save_error(error: crate::ingress_settings::SaveError) -> RpcError {
     match error {
         crate::ingress_settings::SaveError::Invalid(error) => {
@@ -428,12 +436,7 @@ pub(crate) fn map_ingress_save_error(error: crate::ingress_settings::SaveError) 
                 "code": error.code(),
             }))
         }
-        crate::ingress_settings::SaveError::Conflict(current) => {
-            RpcError::new(wire::CONFLICT, "ingress settings revision mismatch").with_data(json!({
-                "code": "ingress_settings_revision_mismatch",
-                "current_revision": current,
-            }))
-        }
+        crate::ingress_settings::SaveError::Conflict(current) => ingress_revision_conflict(current),
         crate::ingress_settings::SaveError::File(_) => RpcError::new(
             wire::STORAGE_ERROR,
             "ingress settings could not be persisted",
@@ -444,10 +447,7 @@ pub(crate) fn map_ingress_save_error(error: crate::ingress_settings::SaveError) 
 pub(crate) fn map_ingress_reset_error(error: crate::ingress_settings::ResetError) -> RpcError {
     match error {
         crate::ingress_settings::ResetError::Conflict(current) => {
-            RpcError::new(wire::CONFLICT, "ingress settings revision mismatch").with_data(json!({
-                "code": "ingress_settings_revision_mismatch",
-                "current_revision": current,
-            }))
+            ingress_revision_conflict(current)
         }
         crate::ingress_settings::ResetError::File(_) => {
             RpcError::new(wire::STORAGE_ERROR, "ingress settings could not be reset")

@@ -164,7 +164,7 @@ impl From<IngressRevisionInput> for IngressRevision {
 }
 
 impl IngressRevision {
-    fn number(self) -> u64 {
+    pub(crate) fn number(self) -> u64 {
         match self {
             Self::Effective(revision) | Self::Rejected { rejected: revision } => revision,
         }
@@ -287,7 +287,7 @@ impl IngressSettings {
         let current = self.cas_revision().map_err(SaveError::File)?;
         match (expected_revision, current) {
             (Some(expected), _) if expected != current => {
-                return Err(SaveError::Conflict(current.number()));
+                return Err(SaveError::Conflict(current));
             }
             (None, IngressRevision::Rejected { .. }) => {
                 return Err(SaveError::File(SettingsError::new(RESERVED_ENVIRONMENT)));
@@ -329,7 +329,7 @@ impl IngressSettings {
         if let Some(expected) = expected_revision {
             let current = self.cas_revision().map_err(ResetError::File)?;
             if expected != current {
-                return Err(ResetError::Conflict(current.number()));
+                return Err(ResetError::Conflict(current));
             }
         }
         settings_file::reset(&self.data_dir, SETTINGS_FILE)
@@ -340,13 +340,13 @@ impl IngressSettings {
 #[derive(Debug)]
 pub enum SaveError {
     Invalid(ValidationError),
-    Conflict(u64),
+    Conflict(IngressRevision),
     File(SettingsError),
 }
 
 #[derive(Debug)]
 pub enum ResetError {
-    Conflict(u64),
+    Conflict(IngressRevision),
     File(SettingsError),
 }
 

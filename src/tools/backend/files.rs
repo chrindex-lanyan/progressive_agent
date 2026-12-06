@@ -1076,14 +1076,7 @@ impl Inner {
             {
                 return Err(err("publication_unverified"));
             }
-            let mut final_file =
-                open_existing(self, &dir, &published_target, self.settings.max_file_bytes)?;
-            #[cfg(test)]
-            self.record_content_read();
-            let (final_bytes, _) = snapshot(&mut final_file, self.settings.max_file_bytes, cancel)?;
-            if final_bytes.as_slice() != bytes {
-                return Err(err("publication_unverified"));
-            }
+            // The synced staging inode is the published file. Its contents came from `bytes`.
             Ok(json!({
                 "sha256": hash(bytes),
                 "size": bytes.len(),

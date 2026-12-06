@@ -22,6 +22,11 @@ impl Deferred {
         );
         Ok(original)
     }
+
+    fn restore(&self, file: &mut File, history: &mut [JournalEvent]) -> Result<()> {
+        history[self.index] = self.original(file, &history[self.index])?;
+        Ok(())
+    }
 }
 
 // Positions refer to this verified open file only. Replay and export never see the
@@ -94,13 +99,14 @@ impl Storage {
         let mut history: Vec<JournalEvent> = Vec::new();
         let mut bodies: Vec<Deferred> = Vec::new();
         let mut archived = 0;
+        let mut frozen_progress = false;
         let mut deferred = Vec::new();
         let mut notices = HashSet::new();
         let mut exact = false;
         let mut file = self.visit_observed_file(session, |offset, end, mut event| {
             if !exact {
-                exact = event.payload.get("progress_summary_asset").is_some()
-                    || crate::root_images::has_root_image_evidence(&event)
+                frozen_progress |= event.payload.get("progress_summary_asset").is_some();
+                exact = crate::root_images::has_root_image_evidence(&event)
                     || crate::remote_ssh_records::has_evidence(&event)
                     || event
                         .payload
@@ -120,7 +126,7 @@ impl Storage {
                 ) {
                     notices.insert(event.event_id);
                 }
-                if checkpoint_enabled && !exact {
+                if checkpoint_enabled && !exact && !frozen_progress {
                     if matches!(
                         event.kind.as_str(),
                         "user.message" | "model.response" | "tool.result"
@@ -156,11 +162,17 @@ impl Storage {
             Ok(())
         })?;
         bodies.truncate(archived);
+        // Frozen progress authenticates complete user/tool rows, but does not need
+        // the context lists of unrelated main snapshots.
+        if exact || frozen_progress {
+            for row in bodies.drain(..) {
+                row.restore(&mut file, &mut history)
+                    .map_err(storage_error)?;
+            }
+        }
         if exact {
-            // These proof readers take references to historical snapshots or their original bytes.
-            for row in deferred.into_iter().chain(bodies.drain(..)) {
-                history[row.index] = row
-                    .original(&mut file, &history[row.index])
+            for row in deferred {
+                row.restore(&mut file, &mut history)
                     .map_err(storage_error)?;
             }
         } else if checkpoint_enabled {
@@ -172,8 +184,8 @@ impl Storage {
                 .rposition(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main");
             while let Some(index) = cursor {
                 if let Ok(row) = deferred.binary_search_by_key(&index, |row| row.index) {
-                    history[index] = deferred[row]
-                        .original(&mut file, &history[index])
+                    deferred[row]
+                        .restore(&mut file, &mut history)
                         .map_err(storage_error)?;
                 }
                 cursor = history[index]

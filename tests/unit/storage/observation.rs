@@ -517,6 +517,19 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
     );
     append(
         &mut store,
+        "request.snapshot",
+        json!({"purpose":"main","progress_summary_asset":{"sha256":"late-progress"}}),
+    );
+    let (progress, bodies) = store.main_request_history(session, true).unwrap();
+    assert!(bodies.is_none());
+    let find = |id| progress.iter().find(|e| e.event_id == id).unwrap();
+    assert_eq!(find(user.event_id).payload, user.payload);
+    assert_eq!(
+        find(older.event_id).payload["context_event_ids"],
+        json!([notice.event_id])
+    );
+    append(
+        &mut store,
         "tool.intent",
         json!({"plan":{"name":"context.search"}}),
     );

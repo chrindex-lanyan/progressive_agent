@@ -51,7 +51,7 @@ FULL_WIRING_REQUIRED_CAPABILITIES = (
     'kb.model_global.implicit_read', 'kb.relation.graph', 'kb.relation.query',
     'kb.revision.content', 'kb.revision.get', 'kb.revision.query',
     'question.answer', 'question.cancel', 'question.list',
-    'session.document_grant', 'session.event.get',
+    'session.asset_grant', 'session.document_grant', 'session.event.get',
     'session.goal.create', 'session.goal.get', 'session.goal.update',
     'session.input.images', 'session.list.page', 'session.permission.set',
     'session.progress.get', 'session.progress.history', 'session.progress.save',

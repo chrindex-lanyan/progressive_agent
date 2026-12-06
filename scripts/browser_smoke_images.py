@@ -545,6 +545,55 @@ def image_reply(fixture, n, body):
     return n, {'role': 'assistant', 'content': reply}, 'stop'
 
 
+def exercise_shared_original(ui, original, source, event_id, downloads, report):
+    """The recipient uses the public workbench and receives the original accepted bytes."""
+    ui.driver.set_window_rect(width=1440, height=1000)
+    ui.type('#session-title', 'Shared original recipient')
+    ui.click('#create-session-btn')
+    recipient = ui.check('second session exists for one original',
+        "[...document.querySelectorAll('#session-list [data-session-id]')].find(x=>x.textContent.includes('Shared original recipient'))?.dataset.sessionId")
+    def select(session):
+        selector = '#session-list [data-session-id=' + json.dumps(session) + ']'
+        ui.click(selector)
+        ui.check('selected session for asset operation',
+                 'document.querySelector(%s)?.getAttribute("aria-pressed")==="true"' % json.dumps(selector))
+    def open_attachments():
+        if ui.js("return document.querySelector('#composer-attachment-area').hidden;"):
+            ui.click('#composer-attachment-toggle')
+        if ui.js("return document.querySelector('#composer-attachment-session-documents-panel').hidden;"):
+            ui.click('#composer-attachment-session-documents')
+    def action(label):
+        selector = "[...document.querySelectorAll('#session-documents button')].find(b=>b.textContent===" + json.dumps(label) + ")"
+        ui.check('available workbench control ' + label, '(()=>{const b=' + selector + ';return !!b&&b.getClientRects().length>0&&!b.disabled})()')
+        ui.js('(' + selector + ').click();')
+    select(source)
+    open_attachments()
+    action('查看可共享原图和工具成果')
+    action('授予只读下载')
+    ui.type('#session-documents input[aria-label="接收会话 UUID"]', recipient)
+    action('确认授权')
+    ui.check('original grant identifies the selected source and recipient',
+             "document.querySelector('#session-documents').textContent.includes(" + json.dumps(recipient) + ")")
+    select(recipient)
+    open_attachments()
+    action('查看共享授权')
+    action('准备下载')
+    action('保存到本地')
+    target = Path(downloads) / ('shared-input_image-' + event_id + '-1.png')
+    base.wait_for('shared original saved from recipient', target.is_file)
+    base.require(target.read_bytes() == original, 'shared original bytes differ')
+    [grant] = fixture_rpc(ui, 'session.asset_grant.list', {'session_id': recipient})['grants']
+    base.require(grant['source'] == {'kind':'input_image','source_id':event_id,'ordinal':0}
+                 and grant['reference']==asset_ref(original), 'shared original identity differs')
+    action('撤销授权')
+    ui.check('recipient revoke removes download from view',
+             "![...document.querySelectorAll('#session-documents button')].some(b=>b.textContent==='准备下载'||b.textContent==='保存到本地')")
+    _, _, result = fixture_exchange(ui, 'session.asset_grant.read', {'session_id': recipient, 'grant_id':grant['grant_id']})
+    base.require(result.get('error',{}).get('code') == -32021, 'revoked original still available')
+    report['shared_original']={'source_id':event_id,'ordinal':0,'sha256':asset_ref(original)['sha256'],
+                               'download_bytes':len(original),'revoked':True}
+
+
 def exercise_images(ui, endpoint, token, workspace, downloads, output, report, observe, fixture):
     owned = Path(workspace).resolve()
     base.require(owned.is_relative_to((base.ROOT / 'tmp').resolve()) and owned.name == 'workspace', 'image fixture ownership mismatch')
@@ -642,6 +691,8 @@ def exercise_images(ui, endpoint, token, workspace, downloads, output, report, o
     base.require(ui.js('return window.smokeObservations.errors;') == 0, 'image browser error')
     report['image_input'] = {'original_sha256': hashlib.sha256(original).hexdigest(), 'original_bytes': len(original),
                              'explicit_activation': True, 'retry_operation_preserved': True, 'download_matches': True, 'loopback_requests': 1}
+    source = ui.js("return document.querySelector('#session-list [aria-pressed=true]').dataset.sessionId;")
+    exercise_shared_original(ui, original, source, event_id, downloads, report)
 
 
 PRIMARY_IMAGE_PATH = 'model-read.png'

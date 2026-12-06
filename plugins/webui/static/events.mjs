@@ -372,7 +372,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       const p=frame.params??{};
       if(frame.method==='grant.revoked') {onGrantRevoked(p);return;}
       if(frame.method==='workspace.changed') {onWorkspaceChanged(p);onChange();schedule();return;}
-      if(frame.method==='session.document_grant.changed'){
+      if(frame.method==='session.document_grant.changed'||frame.method==='session.asset_grant.changed'){
         if(Object.keys(p).length===1&&Object.hasOwn(p,'session_id')&&p.session_id===state.session?.id)onDocumentGrantChanged(p);
         return;
       }

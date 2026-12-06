@@ -705,6 +705,9 @@ fn verify_inner(storage: &Storage, path: &Path, compare_current: bool) -> Result
     if version >= 32 {
         super::attachment_grants::verify_offline(&db)?;
     }
+    if version >= 37 {
+        super::asset_grants::verify_offline(&db)?;
+    }
     let archived = retention::database_fingerprint(&db)?;
     if compare_current {
         ensure!(

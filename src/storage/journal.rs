@@ -1158,6 +1158,9 @@ impl Storage {
         };
         let count = boundary.count;
         let owner = id.to_string();
+        let result_call =
+            super::session_artifacts::result_call(&draft.kind, draft.event_id, &draft.payload);
+        let mut witness = super::session_artifacts::CallEvidence::default();
         let matches = {
             let mut indexed = tx.prepare_cached(INDEXED_EVENT);
             let mut matched = true;
@@ -1167,6 +1170,11 @@ impl Storage {
                 self.journal_full_scans += 1;
             }
             let read_file = self.visit_observed_file(id, |event| {
+                if let Some(call) = result_call
+                    && super::session_artifacts::event_call(event) == Some(call)
+                {
+                    witness.observe(event, call, true);
+                }
                 if event.event_id == draft.event_id {
                     previous = Some(event.clone());
                 }
@@ -1226,6 +1234,13 @@ impl Storage {
                 "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,?3)",
                 params![event_id, owner, event.seq],
             )?;
+            if let Some(call) = result_call
+                && let Some(tool) = witness.observe(&event, call, true)
+            {
+                super::asset_grants::record_tool(&tx, &event, tool, &|reference| {
+                    self.read_asset(reference)
+                })?;
+            }
             write_journal_projection(
                 &tx,
                 &owner,
@@ -1953,6 +1968,17 @@ impl Storage {
         let digest = event_digest(last)?;
         let seq: u64 = last.seq.parse()?;
         let session_id = last.session_id.to_string();
+        let tool = super::session_artifacts::result_call(&last.kind, last.event_id, &last.payload)
+            .and_then(|call| {
+                let mut witness = super::session_artifacts::CallEvidence::default();
+                for event in &journal[..journal.len() - 1] {
+                    if super::session_artifacts::event_call(event) == Some(call) {
+                        witness.observe(event, call, true);
+                    }
+                }
+                witness.observe(last, call, true)
+            });
+        let assets = self.workspace_assets();
         let tx = self.db.transaction()?;
         let to_index = if matches!(update, IndexUpdate::Append) {
             let prior: Option<u64> = tx
@@ -1983,6 +2009,9 @@ impl Storage {
             for event in to_index {
                 insert.execute(params![event.event_id.to_string(), session_id, event.seq])?;
             }
+        }
+        if let Some(tool) = tool {
+            super::asset_grants::record_tool(&tx, last, tool, &|reference| assets.read(reference))?;
         }
         write_journal_projection(
             &tx,

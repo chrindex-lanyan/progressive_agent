@@ -86,6 +86,22 @@ impl Storage {
         let head = self.journal_head(session.id)?;
         let acknowledged = head.as_ref().map(|h| h.0);
         let prepared = operation.state == "prepared";
+        let ready = self
+            .db
+            .query_row(
+                "SELECT asset_sources_ready FROM journal_heads WHERE session_id=?1",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        let migrating = (!ready && head.is_some())
+            .then(super::asset_grants::Recovery::new)
+            .transpose()?;
+        let read = |reference: &AssetRef| {
+            self.read_asset_in_workspace_controlled(reference, session.workspace_id, &|| Ok(()))
+                .map_err(storage_error)
+        };
         let mut boundary = boundary_for(&[])?;
         let mut title = operation.event.payload["session"]["title"]
             .as_str()
@@ -97,6 +113,9 @@ impl Storage {
         let file = {
             let mut indexed = self.db.prepare_cached(INDEXED_EVENT)?;
             let mut observe = |_: u64, _: u64, event: JournalEvent| -> Result<()> {
+                if let Some(recovery) = &migrating {
+                    recovery.observe(tx, &event, &read)?;
+                }
                 let event_id = event.event_id.to_string();
                 if replacements.is_none()
                     && !indexed.query_row(params![id, event.seq, event_id], |row| {
@@ -199,6 +218,27 @@ impl Storage {
                 .as_ref()
                 .context("cannot index empty history")?;
             write_journal_projection(tx, &id, *seq, event_id, digest, Some(&title))?;
+        }
+        if ready && acknowledged.is_some_and(|count| count < boundary.count) {
+            let recovery = super::asset_grants::Recovery::new()?;
+            visit_journal(
+                &path,
+                session.id,
+                false,
+                JournalBoundary {
+                    expected: &operation.event,
+                    protected_seq: self.protected_seq(session.id, operation)?,
+                    protected_head: boundary.head.clone(),
+                },
+                &|| Ok(()),
+                &mut |_, _, event| recovery.observe(tx, &event, &read),
+            )?;
+        }
+        if !ready {
+            tx.execute(
+                "UPDATE journal_heads SET asset_sources_ready=1 WHERE session_id=?1",
+                [&id],
+            )?;
         }
         Ok(boundary)
     }

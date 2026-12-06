@@ -2617,6 +2617,7 @@ impl Core {
                         capabilities.extend(["session.title.set", "session.permission.set"]);
                         capabilities.push("grant.session_history.session_lifetime");
                         capabilities.push(attachment_grants::CAPABILITY);
+                        capabilities.push(attachment_grants::ASSETS);
                     }
                     capabilities.push("grant.session_artifacts");
                     capabilities.push("grant.cross_workspace");
@@ -3191,7 +3192,12 @@ impl Core {
             attachment_grants::CREATE
             | attachment_grants::LIST
             | attachment_grants::REVOKE
-            | attachment_grants::READ => {
+            | attachment_grants::READ
+            | attachment_grants::ASSET_CREATE
+            | attachment_grants::ASSET_LIST
+            | attachment_grants::ASSET_REVOKE
+            | attachment_grants::ASSET_READ
+            | attachment_grants::SOURCES => {
                 self.document_grant_rpc(method, params, subject, operator)
                     .await
             }

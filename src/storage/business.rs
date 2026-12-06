@@ -255,6 +255,11 @@ impl Storage {
                 params![record.id.to_string(),record.session_id.to_string(),record.operation_id.to_string(),
                         record.content,record.created_at,encoded],
             ).map_err(storage_error)?;
+            for (ordinal, image) in record.images.iter().enumerate() {
+                tx.execute("INSERT INTO session_asset_sources(session_id,kind,source_id,ordinal,sha256,bytes,media_type)
+                    VALUES (?1,'input_image',?2,?3,?4,?5,?6)",params![record.session_id.to_string(),record.id.to_string(),ordinal,
+                    image.asset.sha256,image.asset.bytes,image.media_type]).map_err(storage_error)?;
+            }
             input_documents::insert(&tx, &record).map_err(storage_error)?;
             tx.commit().map_err(storage_error)?;
             Ok(record)

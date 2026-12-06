@@ -1135,6 +1135,15 @@ pub(super) fn migrate_schema_to(
         tx.execute_batch("PRAGMA user_version=36;")?;
         tx.commit()?;
     }
+    if target_version >= 37 && version < 37 {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(super::asset_grants::SCHEMA)?;
+        tx.execute_batch("ALTER TABLE journal_heads ADD COLUMN asset_sources_ready INTEGER NOT NULL DEFAULT 0 CHECK(asset_sources_ready IN (0,1));")?;
+        tx.execute_batch("INSERT INTO session_asset_sources(session_id,kind,source_id,ordinal,sha256,bytes,media_type)
+            SELECT i.session_id,'input_image',i.id,j.key,j.value->>'$.asset.sha256',j.value->>'$.asset.bytes',j.value->>'$.media_type'
+            FROM inputs i,json_each(i.images_json) j WHERE i.origin='user'; PRAGMA user_version=37;")?;
+        tx.commit()?;
+    }
     Ok(())
 }
 

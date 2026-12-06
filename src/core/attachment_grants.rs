@@ -9,8 +9,16 @@ pub(super) const CREATE: &str = "session.document_grant.create";
 pub(super) const LIST: &str = "session.document_grant.list";
 pub(super) const REVOKE: &str = "session.document_grant.revoke";
 pub(super) const READ: &str = "session.document_grant.read";
+pub(super) const ASSETS: &str = "session.asset_grant";
+pub(super) const ASSET_CREATE: &str = "session.asset_grant.create";
+pub(super) const ASSET_LIST: &str = "session.asset_grant.list";
+pub(super) const ASSET_REVOKE: &str = "session.asset_grant.revoke";
+pub(super) const ASSET_READ: &str = "session.asset_grant.read";
+pub(super) const SOURCES: &str = "session.asset_grant.sources";
+const ASSET_AUDIT: &str = "session.asset_grant.access";
 const AUDIT: &str = "session.document_grant.access";
 const CHANGED: &str = "session.document_grant.changed";
+const ASSET_CHANGED: &str = "session.asset_grant.changed";
 const PAGE_BYTES: usize = 49_152;
 
 #[derive(Deserialize)]
@@ -21,6 +29,57 @@ struct Create {
     document_id: Uuid,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateAsset {
+    source_session_id: Uuid,
+    consumer_session_id: Uuid,
+    source: crate::storage::AssetSourceKey,
+    expected_sha256: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sources {
+    session_id: Uuid,
+    cursor: Option<String>,
+}
+
+enum Download {
+    Document(crate::storage::DocumentGrantRead),
+    Asset(crate::storage::AssetGrant),
+}
+impl Download {
+    fn source_session(&self) -> Uuid {
+        match self {
+            Self::Document(d) => d.grant().source_session_id,
+            Self::Asset(a) => a.source_session_id,
+        }
+    }
+    fn reference(&self) -> &crate::journal::AssetRef {
+        match self {
+            Self::Document(d) => &d.grant().reference,
+            Self::Asset(a) => &a.asset.reference,
+        }
+    }
+    fn evidence(&self) -> Value {
+        match self {
+            Self::Document(d) => {
+                let g = d.grant();
+                json!({"source_session_id":g.source_session_id,"document_id":g.document_id,"document_sha256":g.reference.sha256,"document_bytes":g.reference.bytes})
+            }
+            Self::Asset(g) => {
+                json!({"source_session_id":g.source_session_id,"source":g.asset.source,"sha256":g.asset.reference.sha256,"bytes":g.asset.reference.bytes})
+            }
+        }
+    }
+    fn recheck(&self, store: &Storage) -> Result<(), RpcError> {
+        match self {
+            Self::Document(d) => store.recheck_document_grant_read(d),
+            Self::Asset(g) if store.asset_grant(g.consumer_session_id, g.grant_id)? == *g => Ok(()),
+            Self::Asset(_) => Err(unavailable()),
+        }
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Revoke {
@@ -70,9 +129,9 @@ fn check_client(
     Ok(())
 }
 
-fn notify(events: &broadcast::Sender<Value>, grant: &crate::storage::AttachmentGrant) {
-    for session in [grant.source_session_id, grant.consumer_session_id] {
-        let _ = events.send(wire::notification(CHANGED, json!({"session_id":session})));
+fn notify(events: &broadcast::Sender<Value>, source: Uuid, consumer: Uuid, notice: &str) {
+    for session in [source, consumer] {
+        let _ = events.send(wire::notification(notice, json!({"session_id":session})));
     }
 }
 
@@ -108,37 +167,65 @@ impl Core {
                 check_client(&registry, &stopping, client)?;
             }
             match method.as_str() {
-                CREATE => {
-                    let args: Create = object(params)?;
+                SOURCES => {
+                    let args: Sources = object(params)?;
+                    let cursor = args.cursor.map(|value| {
+                        value.parse::<u64>().ok().filter(|n| *n>0 && n.to_string()==value)
+                            .ok_or_else(|| RpcError::invalid_params("invalid asset cursor"))
+                    }).transpose()?;
+                    let result = store.asset_grant_sources(args.session_id, cursor)?;
                     let registry = clients.lock().map_err(|_| internal())?;
-                    let check = || {
-                        check_client(&registry, &stopping, client)?;
-                        history.check_document_grant_generation(generation, &[args.source_session_id, args.consumer_session_id])
-                    };
-                    let grant = store.create_document_grant(args.source_session_id, args.consumer_session_id,
-                        args.document_id, client, &check)?;
-                    notify(&events, &grant);
-                    Ok(json!({"grant":grant}))
+                    check_client(&registry, &stopping, client)?;
+                    history.check_document_grant_generation(generation, &[args.session_id])?;
+                    Ok(result)
                 }
-                LIST => {
+                CREATE | ASSET_CREATE => {
+                    let registry = clients.lock().map_err(|_| internal())?;
+                    let check = |source, consumer| {
+                        check_client(&registry, &stopping, client)?;
+                        history.check_document_grant_generation(generation, &[source, consumer])
+                    };
+                    let (source, consumer, grant, notice) = if method == CREATE {
+                        let args: Create = object(params)?;
+                        let grant = store.create_document_grant(args.source_session_id, args.consumer_session_id,
+                            args.document_id, client, &|| check(args.source_session_id, args.consumer_session_id))?;
+                        (grant.source_session_id, grant.consumer_session_id, json!(grant), CHANGED)
+                    } else {
+                        let args: CreateAsset = object(params)?;
+                        let grant = store.create_asset_grant(args.source_session_id, args.consumer_session_id,
+                            args.source, &args.expected_sha256, client, &|| check(args.source_session_id, args.consumer_session_id))?;
+                        (grant.source_session_id, grant.consumer_session_id, json!(grant), ASSET_CHANGED)
+                    };
+                    notify(&events, source, consumer, notice);
+                    Ok(json!({"grant": grant}))
+                }
+                LIST | ASSET_LIST => {
                     let args: SessionId = object(params)?;
-                    let grants = store.list_document_grants(args.session_id)?;
+                    let grants = if method == LIST { json!(store.list_document_grants(args.session_id)?) }
+                        else { json!(store.asset_grants(args.session_id)?) };
                     let registry = clients.lock().map_err(|_| internal())?;
                     check_client(&registry, &stopping, client)?;
                     history.check_document_grant_generation(generation, &[args.session_id])?;
                     Ok(json!({"grants":grants}))
                 }
-                REVOKE => {
+                REVOKE | ASSET_REVOKE => {
                     let args: Revoke = object(params)?;
-                    let matching = store.list_document_grants(args.session_id)?.into_iter()
-                        .find(|grant| grant.grant_id == args.grant_id);
                     let registry = clients.lock().map_err(|_| internal())?;
                     check_client(&registry, &stopping, client)?;
-                    let revoked = store.revoke_document_grant(args.session_id, args.grant_id)?;
-                    if revoked && let Some(grant) = matching { notify(&events, &grant); }
+                    let (participants,revoked,notice) = if method == REVOKE {
+                        let matching=store.list_document_grants(args.session_id)?.into_iter().find(|g| g.grant_id==args.grant_id)
+                            .map(|g| (g.source_session_id,g.consumer_session_id));
+                        (matching,store.revoke_document_grant(args.session_id,args.grant_id)?,CHANGED)
+                    } else {
+                        let matching=store.asset_grants(args.session_id)?.into_iter().find(|g| g.grant_id==args.grant_id)
+                            .map(|g| (g.source_session_id,g.consumer_session_id));
+                        (matching,store.revoke_asset_grant(args.session_id,args.grant_id)?,ASSET_CHANGED)
+                    };
+                    if revoked && let Some((source,consumer))=participants { notify(&events,source,consumer,notice); }
                     Ok(json!({"revoked":revoked}))
                 }
-                READ => {
+                READ | ASSET_READ => {
+                    let audit=if method==READ{AUDIT}else{ASSET_AUDIT};
                     let args: Read = object(params)?;
                     let offset = args.offset.unwrap_or(0);
                     let limit = args.limit.unwrap_or(PAGE_BYTES);
@@ -156,44 +243,35 @@ impl Core {
                         args.download_id.map(|id| {
                             store.checked_committed_event_in(args.session_id, id)?
                                 .filter(|event| {
-                                    event.kind == AUDIT && event.payload["grant_id"] == json!(args.grant_id)
+                                    event.kind == audit && event.payload["grant_id"] == json!(args.grant_id)
                                         && event.payload["operator_client_binding"] == client_binding(client, id)
                                 })
                                 .ok_or_else(unavailable)
                         }).transpose()
                     };
                     let started = receipt(&store)?;
-                    let prepared = store.prepare_document_grant_read(
-                        args.session_id, args.grant_id, &|| check(&[args.session_id]),
-                    )?;
-                    let grant = prepared.grant();
-                    let match_receipt = |started: Option<crate::journal::JournalEvent>| {
-                        if started.is_some_and(|event| {
-                            event.payload["source_session_id"] != json!(grant.source_session_id)
-                                || event.payload["document_id"] != json!(grant.document_id)
-                                || event.payload["document_sha256"] != grant.reference.sha256
-                                || event.payload["document_bytes"] != grant.reference.bytes
-                        }) {
-                            return Err(unavailable());
-                        }
+                    let prepared=if method==READ { Download::Document(store.prepare_document_grant_read(args.session_id,args.grant_id,&||check(&[args.session_id]))?) } else {Download::Asset(store.asset_grant(args.session_id,args.grant_id)?)};
+                    let evidence=prepared.evidence();
+                    let match_receipt=|started:Option<crate::journal::JournalEvent>| {
+                        if let Some(event)=started && evidence.as_object().is_some_and(|fields|fields.iter().any(|(key,value)|event.payload.get(key)!=Some(value))){return Err(unavailable());}
                         Ok(())
                     };
                     match_receipt(started)?;
-                    let sessions = [grant.source_session_id, args.session_id];
+                    let sessions=[prepared.source_session(),args.session_id];
                     let assets = store.workspace_assets();
                     drop(store);
 
                     let page = (|| {
                         check(&sessions)?;
-                        prepared.verify_source(&|reference| assets.read(reference))?;
-                        assets.committed_document_page(&grant.reference, offset as u64, limit, &|| check(&sessions))
+                        if let Download::Document(d)=&prepared{d.verify_source(&|reference| assets.read(reference))?;}
+                        assets.committed_document_page(prepared.reference(), offset as u64, limit, &|| check(&sessions))
                     })();
 
                     // The unlocked read is provisional. A revoke or lifecycle
                     // transition can win before these bytes are delivered.
                     let mut store = storage.lock().map_err(|_| internal())?;
                     check(&sessions)?;
-                    store.recheck_document_grant_read(&prepared)?;
+                    prepared.recheck(&store)?;
                     match_receipt(receipt(&store)?)?;
                     let registry = clients.lock().map_err(|_| internal())?;
                     check_client(&registry, &stopping, client)?;
@@ -203,13 +281,10 @@ impl Core {
                         // Audit once per download, not once per packet. Never store a
                         // blob or register a new input/asset reference in the consumer.
                         let event_id = Uuid::new_v4();
+                        let mut payload=evidence;
+                        payload["version"]=json!(1);payload["grant_id"]=json!(args.grant_id);payload["operator_client_binding"]=json!(client_binding(client,event_id));
                         match store.append(EventDraft {
-                            event_id, session_id:args.session_id, kind:AUDIT.into(),
-                            created_at:chrono::Utc::now().to_rfc3339(), payload:json!({
-                                "version":1, "grant_id":args.grant_id, "operator_client_binding":client_binding(client,event_id),
-                                "source_session_id":grant.source_session_id, "document_id":grant.document_id,
-                                "document_sha256":grant.reference.sha256, "document_bytes":grant.reference.bytes,
-                            }),
+                            event_id,session_id:args.session_id,kind:audit.into(),created_at:chrono::Utc::now().to_rfc3339(),payload,
                         }) {
                             AppendOutcome::Committed(_) => event_id,
                             AppendOutcome::RejectedBeforeWrite(error) | AppendOutcome::Indeterminate {error,..} => return Err(error)

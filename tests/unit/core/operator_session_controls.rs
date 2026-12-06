@@ -98,12 +98,24 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
         sha256: crate::compaction::digest(body),
         bytes: Arc::new(body.to_vec()),
     });
+    let png = crate::images::tests::png_bytes(2, 3, false);
+    let image = crate::images::LoadedImage {
+        source: crate::images::InputImageSource::upload(Uuid::new_v4()),
+        info: crate::images::inspect(&png).unwrap(),
+        bytes: Arc::new(png.clone()),
+    };
     let operation = Uuid::new_v4();
     let prepared = store
-        .prepare_loaded_attachment_input(source, operation, "attachment", &[], &docs)
+        .prepare_loaded_attachment_input(
+            source,
+            operation,
+            "attachment",
+            std::slice::from_ref(&image),
+            &docs,
+        )
         .unwrap();
     let input = store
-        .persist_loaded_attachment_input(prepared, &[], &docs)
+        .persist_loaded_attachment_input(prepared, std::slice::from_ref(&image), &docs)
         .unwrap();
     let append = |store: &mut Storage, id, kind: &str, payload| {
         assert!(matches!(
@@ -122,7 +134,7 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
         &mut store,
         input.id,
         "user.message",
-        json!({"input_id":input.id,"operation_id":operation,"step_id":Uuid::new_v4(),"origin":"user","rendering_version":1,"timezone":"UTC","created_at":input.created_at,"original_content_asset":original,"documents":input.documents}),
+        json!({"input_id":input.id,"operation_id":operation,"step_id":Uuid::new_v4(),"origin":"user","rendering_version":1,"timezone":"UTC","created_at":input.created_at,"original_content_asset":original,"documents":input.documents,"images":input.images}),
     );
     let snapshot = Uuid::new_v4();
     append(
@@ -365,6 +377,149 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
         )
         .await["result"]["grants"],
         json!([])
+    );
+
+    let source_page = dispatch(
+        &core,
+        instance,
+        &operator,
+        "session.asset_grant.sources",
+        json!({"session_id":source}),
+        true,
+    )
+    .await;
+    let original = &source_page["result"]["items"][0];
+    assert_eq!(
+        original["source"],
+        json!({"kind":"input_image","source_id":input.id,"ordinal":0})
+    );
+    let create = json!({"source_session_id":source,"consumer_session_id":consumer,"source":original["source"],"expected_sha256":original["reference"]["sha256"]});
+    assert!(
+        dispatch(
+            &core,
+            instance,
+            &operator,
+            "session.asset_grant.create",
+            create.clone(),
+            false
+        )
+        .await
+        .get("error")
+        .is_some()
+    );
+    let grant = dispatch(
+        &core,
+        instance,
+        &operator,
+        "session.asset_grant.create",
+        create.clone(),
+        true,
+    )
+    .await["result"]["grant"]
+        .clone();
+    assert_eq!(grant["source"], original["source"]);
+    let id = &grant["grant_id"];
+    assert_eq!(
+        grant,
+        dispatch(
+            &core,
+            instance,
+            &operator,
+            "session.asset_grant.create",
+            create,
+            true
+        )
+        .await["result"]["grant"]
+    );
+    let read = json!({"session_id":consumer,"grant_id":id,"limit":3});
+    let part = dispatch(
+        &core,
+        instance,
+        &operator,
+        "session.asset_grant.read",
+        read.clone(),
+        true,
+    )
+    .await["result"]
+        .clone();
+    assert_eq!(decode(&part), png[..3]);
+    assert!(
+        dispatch(
+            &core,
+            instance,
+            &operator,
+            "session.asset_grant.read",
+            json!({"session_id":other,"grant_id":id}),
+            true
+        )
+        .await
+        .get("error")
+        .is_some()
+    );
+    assert!(
+        dispatch(
+            &core,
+            instance,
+            &operator,
+            "session.asset",
+            json!({"session_id":consumer,"reference":original["reference"]}),
+            true
+        )
+        .await
+        .get("error")
+        .is_some()
+    );
+    let rest =
+        json!({"session_id":consumer,"grant_id":id,"download_id":part["download_id"],"offset":3});
+    assert_eq!(
+        decode(
+            &dispatch(
+                &core,
+                instance,
+                &operator,
+                "session.asset_grant.read",
+                rest.clone(),
+                true
+            )
+            .await["result"]
+        ),
+        png[3..]
+    );
+    assert_eq!(
+        dispatch(
+            &core,
+            instance,
+            &operator,
+            "session.asset_grant.revoke",
+            json!({"session_id":source,"grant_id":id}),
+            true
+        )
+        .await["result"]["revoked"],
+        true
+    );
+    assert!(
+        dispatch(
+            &core,
+            instance,
+            &operator,
+            "session.asset_grant.read",
+            rest,
+            true
+        )
+        .await
+        .get("error")
+        .is_some()
+    );
+    assert_eq!(
+        core.storage
+            .lock()
+            .unwrap()
+            .events(consumer, 0, 100)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "session.asset_grant.access")
+            .count(),
+        1
     );
 }
 

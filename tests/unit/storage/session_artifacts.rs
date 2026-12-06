@@ -984,3 +984,92 @@ fn observation_artifact_witnesses_handle_results_before_intent_and_duplicates() 
         );
     }
 }
+
+#[test]
+fn independent_tool_asset_sources_survive_revoke_and_v36_reindex() {
+    let (_root, data, workspace) = setup();
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let a = store.create_session(Uuid::new_v4(), "source").unwrap().id;
+    let b = store
+        .create_session(Uuid::new_v4(), "independent")
+        .unwrap()
+        .id;
+    let c = store.create_session(Uuid::new_v4(), "receiver").unwrap().id;
+    let image_owner = store
+        .create_session(Uuid::new_v4(), "independent original")
+        .unwrap()
+        .id;
+    let png = crate::images::tests::png_bytes(2, 3, false);
+    let asset = store.put_asset(&png).unwrap();
+    let image = crate::images::LoadedImage {
+        source: crate::images::InputImageSource::upload(Uuid::new_v4()),
+        info: crate::images::inspect(&png).unwrap(),
+        bytes: Arc::new(png),
+    };
+    let pending = store
+        .prepare_loaded_attachment_input(
+            image_owner,
+            Uuid::new_v4(),
+            "original",
+            std::slice::from_ref(&image),
+            &[],
+        )
+        .unwrap();
+    store
+        .persist_loaded_attachment_input(pending, &[image], &[])
+        .unwrap();
+    let item = json!([{"asset":asset,"media_type":"text/plain; charset=utf-8"}]);
+    let one = tool_result(&mut store, a, item.clone(), json!({}));
+    tool_result(&mut store, b, item, json!({}));
+    let key = json!({"kind":"tool_artifact","source_id":one.event_id,"ordinal":0});
+    // Recreate the last released on-disk schema while retaining the original journals, inputs and CAS.
+    store.db.execute_batch("DROP TRIGGER session_asset_grants_session_inactive;DROP TRIGGER session_asset_grants_retirement;DROP TRIGGER session_asset_grants_workspace_inactive;
+        DROP TABLE session_asset_grants;DROP TABLE session_asset_sources;ALTER TABLE journal_heads DROP COLUMN asset_sources_ready;PRAGMA user_version=36;").unwrap();
+    drop(store);
+    let store = Storage::open(&data, &workspace).unwrap();
+    assert_eq!(
+        store.asset_grant_sources(a, None).unwrap()["items"][0]["source"],
+        key
+    );
+    assert_eq!(
+        store.asset_grant_sources(b, None).unwrap()["items"][0]["reference"],
+        json!(asset)
+    );
+    let grant = store
+        .create_asset_grant(
+            a,
+            c,
+            serde_json::from_value(key).unwrap(),
+            &asset.sha256,
+            Uuid::new_v4(),
+            &|| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .asset_grant(c, grant.grant_id)
+            .unwrap()
+            .asset
+            .reference,
+        asset
+    );
+    assert!(store.revoke_asset_grant(c, grant.grant_id).unwrap());
+    assert!(store.asset_grant(c, grant.grant_id).is_err());
+    assert!(store.check_input_document_asset_scope(b, &asset).is_ok());
+    assert!(
+        store
+            .check_input_document_asset_scope(image_owner, &asset)
+            .is_ok()
+    );
+    assert_eq!(
+        store.asset_grant_sources(image_owner, None).unwrap()["items"],
+        json!([])
+    );
+    assert_eq!(
+        store
+            .check_input_document_asset_scope(c, &asset)
+            .unwrap_err()
+            .code,
+        NOT_FOUND
+    );
+}

@@ -30,6 +30,7 @@ pub(super) fn owned(table: &str, alias: &str) -> Option<String> {
         | "event_index"
         | "inputs"
         | "input_documents"
+        | "session_asset_sources"
         | "journal_heads"
         | "operations"
         | "plan_items"
@@ -478,11 +479,14 @@ fn history_references(
 
 type SchemaObject = super::kb::quota::SchemaObject;
 
-pub(super) fn expected_grant_schema(attachments: bool) -> Result<&'static BTreeSet<SchemaObject>> {
+pub(super) fn expected_grant_schema(version: u32) -> Result<&'static BTreeSet<SchemaObject>> {
     type Cached = std::sync::OnceLock<std::result::Result<BTreeSet<SchemaObject>, String>>;
     static HISTORY: Cached = Cached::new();
     static WITH_ATTACHMENTS: Cached = Cached::new();
-    let expected = if attachments {
+    static WITH_ASSETS: Cached = Cached::new();
+    let expected = if version >= 37 {
+        &WITH_ASSETS
+    } else if version >= 32 {
         &WITH_ATTACHMENTS
     } else {
         &HISTORY
@@ -499,12 +503,13 @@ pub(super) fn expected_grant_schema(attachments: bool) -> Result<&'static BTreeS
                 CREATE TABLE input_documents(sha256 TEXT, session_id TEXT);",
                 )?;
                 db.execute_batch(super::history_access::SESSION_HISTORY_GRANTS_SCHEMA)?;
-                if attachments {
+                if version>=32 {
                     db.execute_batch(super::attachment_grants::SCHEMA)?;
                 }
+                if version>=37 { db.execute_batch(super::asset_grants::SCHEMA)?; }
                 let mut stmt = db.prepare(
                     "SELECT type,name,tbl_name,sql FROM main.sqlite_schema
-                WHERE type='trigger' OR (type='table' AND name IN ('session_history_grants','attachment_grants'))",
+                WHERE type='trigger' OR (type='table' AND name IN ('session_history_grants','attachment_grants','session_asset_grants','session_asset_sources'))",
                 )?;
                 Ok(stmt
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
@@ -560,6 +565,7 @@ fn record_covers(table: &str) -> bool {
             | "journal_heads"
             | "inputs"
             | "input_documents"
+            | "session_asset_sources"
             | "session_controls"
             | "runs"
             | "approvals"
@@ -718,7 +724,7 @@ pub(super) fn inspect_selected(
         &empty
     };
     let expected_history = if storage.schema_version() >= 31 {
-        expected_grant_schema(storage.schema_version() >= 32)?
+        expected_grant_schema(storage.schema_version())?
     } else {
         &empty
     };

@@ -36,7 +36,7 @@ use crate::wire::{CONFLICT, NOT_FOUND, RpcError, STORAGE_ERROR};
 
 // Journal format is independent of SQLite migrations; v1/v2 events stay unchanged.
 pub const SCHEMA_VERSION: u32 = 2;
-pub const DATABASE_SCHEMA_VERSION: u32 = 36;
+pub const DATABASE_SCHEMA_VERSION: u32 = 37;
 /// v36 durable member delivery queue. A row exists only for an already persisted
 /// leader/operator message addressed to a worker; binding to a run and injection
 /// into a request are separate facts.
@@ -56,7 +56,9 @@ CREATE TABLE IF NOT EXISTS team_leader_message_wakes (
     stop_revision INTEGER NOT NULL CHECK (stop_revision > 0)
 );
 ";
-pub(crate) use attachment_grants::AttachmentGrant;
+pub(crate) use attachment_grants::DocumentGrantRead;
+mod asset_grants;
+pub(crate) use asset_grants::{AssetGrant, AssetSourceKey};
 mod attachment_grants;
 mod blackboard;
 

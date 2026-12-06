@@ -2,7 +2,7 @@
 use super::*;
 use crate::document_uploads::DocumentFormat;
 
-const MAX_GRANTS: i64 = 128;
+pub(super) const MAX_GRANTS: i64 = 128;
 type GrantResult<T> = std::result::Result<T, RpcError>;
 
 pub(crate) const SCHEMA: &str = "
@@ -145,7 +145,7 @@ impl Storage {
         let changed = self.db.execute("INSERT INTO attachment_grants
             (grant_id,workspace_id,source_session_id,consumer_session_id,document_id,input_id,consumed_by,format,sha256,bytes,created_by,created_at)
             SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12
-            WHERE (SELECT COUNT(*) FROM attachment_grants WHERE workspace_id=?2)< ?13",
+            WHERE (SELECT COUNT(*) FROM attachment_grants WHERE workspace_id=?2)+(SELECT COUNT(*) FROM session_asset_grants WHERE workspace_id=?2)< ?13",
             params![grant.grant_id.to_string(),workspace_id,source.to_string(),consumer.to_string(),document.to_string(),
                 bound.input_id.to_string(),bound.consumed_by.to_string(),grant.format.as_str(),grant.reference.sha256,
                 grant.reference.bytes,creator.to_string(),grant.created_at,MAX_GRANTS]).map_err(storage_error)?;
@@ -270,9 +270,9 @@ impl Storage {
         reference: &AssetRef,
     ) -> GrantResult<()> {
         let (registered, owned): (bool, bool) = self.db.query_row("SELECT
-            EXISTS(SELECT 1 FROM input_documents WHERE sha256=?1),
+            (EXISTS(SELECT 1 FROM input_documents WHERE sha256=?1) OR EXISTS(SELECT 1 FROM session_asset_sources WHERE sha256=?1)),
             EXISTS(SELECT 1 FROM input_documents d JOIN inputs i ON i.id=d.input_id AND i.session_id=d.session_id
-                WHERE d.sha256=?1 AND d.session_id=?2 AND d.bytes=?3 AND i.origin='user')",
+                WHERE d.sha256=?1 AND d.session_id=?2 AND d.bytes=?3 AND i.origin='user') OR EXISTS(SELECT 1 FROM session_asset_sources WHERE sha256=?1 AND session_id=?2 AND bytes=?3)",
             params![reference.sha256,session.to_string(),reference.bytes], |r| Ok((r.get(0)?,r.get(1)?)),
         ).map_err(storage_error)?;
         if registered {
@@ -287,7 +287,7 @@ impl Storage {
 
 #[cfg(target_os = "linux")]
 pub(super) fn verify_offline(db: &Connection) -> Result<()> {
-    let expected = super::session_dependencies::expected_grant_schema(true)?;
+    let expected = super::session_dependencies::expected_grant_schema(32)?;
     for (kind, name, table, sql) in expected
         .iter()
         .filter(|o| o.1.starts_with("attachment_grants"))

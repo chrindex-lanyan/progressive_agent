@@ -156,6 +156,9 @@ struct Step {
     status: String,
     // Decimal text keeps the full reported u64 exact in a browser.
     reported_total_tokens: Option<String>,
+    reported_prompt_tokens: Option<String>,
+    reported_completion_tokens: Option<String>,
+    reported_cached_tokens: Option<String>,
     created_at: String,
     completed_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -335,26 +338,35 @@ impl Storage {
             let mut stmt = self
                 .db
                 .prepare(
-                    "SELECT step_index,CASE WHEN completed_at IS NULL THEN 'prepared'
-                           WHEN error_kind IS NOT NULL OR error_code IS NOT NULL THEN 'failed'
-                           WHEN response_json IS NOT NULL THEN 'responded' ELSE 'unknown' END,
-                    CASE WHEN completed_at IS NOT NULL AND json_valid(usage_json) THEN
-                         CASE WHEN json_type(usage_json,'$.total_tokens')='integer'
-                              THEN usage_json -> '$.total_tokens' END END,created_at,completed_at,
-                    id,error_kind,error_code,http_status
-                 FROM team_member_steps INDEXED BY team_member_steps_run
-                 WHERE team_id=?1 AND member_id=?2 AND run_id=?3 AND step_index>?4
-                 ORDER BY step_index LIMIT ?5",
+                    "WITH selected AS (
+                       SELECT step_index,created_at,completed_at,id,error_kind,error_code,http_status,
+                              response_json IS NOT NULL AS responded,
+                              CASE WHEN completed_at IS NOT NULL AND json_valid(usage_json) THEN usage_json END AS usage
+                       FROM team_member_steps INDEXED BY team_member_steps_run
+                       WHERE team_id=?1 AND member_id=?2 AND run_id=?3 AND step_index>?4
+                     )
+                     SELECT step_index,CASE WHEN completed_at IS NULL THEN 'prepared'
+                              WHEN error_kind IS NOT NULL OR error_code IS NOT NULL THEN 'failed'
+                              WHEN responded THEN 'responded' ELSE 'unknown' END,
+                            usage -> '$.total_tokens',created_at,completed_at,id,error_kind,error_code,http_status,
+                            usage -> '$.prompt_tokens',usage -> '$.completion_tokens',
+                            usage -> '$.prompt_tokens_details.cached_tokens',usage -> '$.prompt_cache_hit_tokens'
+                     FROM selected ORDER BY step_index LIMIT ?5",
                 )
                 .map_err(storage_error)?;
             let rows = stmt
                 .query_map(params![team, member, run, after, limit + 1], |row| {
+                    let tokens = |index: usize| {
+                        row.get::<_, Option<String>>(index)
+                            .map(|v| v.filter(|text| text.parse::<u64>().is_ok()))
+                    };
                     Ok(Step {
                         index: row.get(0)?,
                         status: row.get(1)?,
-                        reported_total_tokens: row
-                            .get::<_, Option<String>>(2)?
-                            .filter(|text| serde_json::from_str::<u64>(text).is_ok()),
+                        reported_total_tokens: tokens(2)?,
+                        reported_prompt_tokens: tokens(9)?,
+                        reported_completion_tokens: tokens(10)?,
+                        reported_cached_tokens: tokens(11)?.or(tokens(12)?),
                         created_at: row.get(3)?,
                         completed_at: row.get(4)?,
                         failure: observed_failure(row, 6, uuid_column(row, 5)?)?,

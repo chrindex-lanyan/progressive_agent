@@ -99,15 +99,21 @@ test('read-only steps page keeps exact reported totals, paginates and fences a s
   buttons()[0].onclick();
   assert.deepEqual(f.reads.at(-1).params,{session_id:'parent',member_id:'a',run_id:'first',limit:20});
   f.reads.at(-1).resolve(page('first',[
-    {...step(1,'responded','18446744073709551615'),completed_at:'2026-11-24T04:00:00.250Z'},
-    step(2,'responded','2'),step(3,'failed',null)],3)); await settle();
+    {...step(1,'responded','18446744073709551615'),completed_at:'2026-11-24T04:00:00.250Z',
+      reported_prompt_tokens:'100',reported_completion_tokens:'5',reported_cached_tokens:'30'},
+    {...step(2,'responded','2'),reported_prompt_tokens:'300'},step(3,'failed',null)],3)); await settle();
   assert.match(panel.textContent,/本页已报总 token 小计 18446744073709551617（2\/3 步有报告）/);
-  assert.match(panel.textContent,/准备至回执 250 ms/);
+  assert.match(panel.textContent,/本页缓存命中\/输入 token 30\/100（30\.0%），有成对计数 1\/3 步/);
+  assert.match(panel.textContent,/准备至回执 250 ms.*准备至回执的平均输出速率 20\.0 token\/秒/);
   assert.match(panel.textContent,/已收到回复.*回执报告总 token 18446744073709551615/);
   control('下一页步骤').onclick();
   assert.equal(f.reads.at(-1).params.after_step,3);
-  f.reads.at(-1).resolve(page('first',[step(4,'prepared',null),step(5,'responded','0')])); await settle();
+  f.reads.at(-1).resolve(page('first',[step(4,'prepared',null),
+    {...step(5,'responded','0'),reported_prompt_tokens:'12',reported_cached_tokens:'0',reported_completion_tokens:'0',
+      completed_at:'2026-11-24T04:00:01Z'}])); await settle();
   assert.match(panel.textContent,/本页已报总 token 小计 0（1\/2 步有报告）/);
+  assert.match(panel.textContent,/0\/12（0\.0%），有成对计数 1\/2 步/);
+  assert.match(panel.textContent,/准备至回执的平均输出速率 0\.0 token\/秒/);
   assert.match(panel.textContent,/尚无用量回执/); assert.equal(control('下一页步骤'),undefined);
   control('上一页步骤').onclick(); const late=f.reads.at(-1); assert.equal(late.params.after_step,undefined);
   const olderWhileReading=f.get('older').getAttribute('aria-disabled');
@@ -121,6 +127,7 @@ test('read-only steps page keeps exact reported totals, paginates and fences a s
   assert.match(panel.textContent,/运行终态 · 记录 ID second.*已记录失败.*回执未报告总 token/);
   assert.match(panel.textContent,/关联任务 task-evidence.*步骤回执 · 记录 ID failed-receipt.*http_status.*HTTP 429/);
   assert.match(panel.textContent,/本页已报总 token 小计 不可得（0\/1 步有报告）/);
+  assert.match(panel.textContent,/本页缓存命中\/输入 token 不可得，有成对计数 0\/1 步/);
   assert.doesNotMatch(panel.textContent,/first|999/);
   const beforePoll=f.reads.length; f.clock.tick(14_000);
   assert.equal(f.reads.length,beforePoll+1,'latest member page must still poll after switching runs');

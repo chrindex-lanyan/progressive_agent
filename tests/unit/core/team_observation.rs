@@ -427,7 +427,9 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
         let run = Uuid::from_u128(n).to_string();
         let newer_running = n == 12;
         let usage = if n == 11 {
-            Some(r#"{"total_tokens":731,"private":"REDACT-ME"}"#)
+            Some(
+                r#"{"total_tokens":731,"prompt_tokens":700,"completion_tokens":31,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":52,"private":"REDACT-ME"}"#,
+            )
         } else {
             Some(r#"{"completion_tokens":0,"private":"REDACT-ME"}"#)
         };
@@ -470,14 +472,26 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
     // The settled run's last 731-token report is also its final step receipt.
     // The next run has one zero-token report and one prepared step awaiting a receipt.
     for (run, step, usage, completed) in [
-        (11, 1_u32, Some(r#"{"total_tokens":-1}"#), true),
+        (
+            11,
+            1_u32,
+            Some(r#"{"total_tokens":-1,"prompt_tokens":"12","completion_tokens":-1}"#),
+            true,
+        ),
         (
             11,
             2,
             Some(r#"{"total_tokens":731,"private":"REDACT-ME"}"#),
             true,
         ),
-        (12, 1, Some(r#"{"total_tokens":0}"#), true),
+        (
+            12,
+            1,
+            Some(
+                r#"{"total_tokens":0,"completion_tokens":0,"prompt_cache_hit_tokens":18446744073709551615}"#,
+            ),
+            true,
+        ),
         (12, 2, None, false),
     ] {
         f.db.execute(
@@ -549,7 +563,16 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
     ] {
         let detail = &details(member, run, after).await["result"];
         let mut step = json!({"index":index,"status":status,"reported_total_tokens":tokens,
-                             "created_at":AT,"completed_at":completed});
+                             "reported_prompt_tokens":null,"reported_completion_tokens":null,
+                             "reported_cached_tokens":null,"created_at":AT,"completed_at":completed});
+        if (run, index) == (11, 2) {
+            step["reported_prompt_tokens"] = json!("700");
+            step["reported_completion_tokens"] = json!("31");
+            step["reported_cached_tokens"] = json!("0");
+        } else if (run, index) == (12, 1) {
+            step["reported_completion_tokens"] = json!("0");
+            step["reported_cached_tokens"] = json!(u64::MAX.to_string());
+        }
         if status == "failed" {
             step["failure"] = json!({"record_id":Uuid::from_u128(1101),"kind":null,
                 "code":"provider_rate_limit","http_status":429});

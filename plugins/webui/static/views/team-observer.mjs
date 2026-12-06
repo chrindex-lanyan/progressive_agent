@@ -14,6 +14,8 @@ const stateLabel = raw => ({active:'活跃',idle:'空闲',busy:'忙碌',running:
 const eligible = member => member?.role === 'member' && typeof member.id === 'string' && !!member.id;
 
 const failedRun = status => ['failed','orphaned','stopped'].includes(status);
+const receiptCount = raw => typeof raw === 'string' && /^\d{1,20}$/.test(raw) ? BigInt(raw) : null;
+const cacheFraction = (hits, input) => hits + '/' + input + '（' + (Number(hits) * 100 / Number(input)).toFixed(1) + '%）';
 
 function failureLines(failure, source) {
   if (!failure) return [];
@@ -221,29 +223,36 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
         if (failedRun(info.status) && !info.failure) lines.push('运行终态未记录错误原因。');
         for (const line of lines) record.append(el(document, 'p', 'hint', line));
       }
-      let reported = 0, subtotal = 0n;
+      let reported = 0, subtotal = 0n, paired = 0, cacheHits = 0n, cacheInput = 0n;
       const labels = {prepared:'已准备，尚无回执', responded:'已收到回复', failed:'已记录失败', unknown:'回执状态不详'};
       for (const step of dto.steps ?? []) {
-        if (typeof step.reported_total_tokens === 'string' && /^\d{1,20}$/.test(step.reported_total_tokens)) {
-          reported++;
-          subtotal += BigInt(step.reported_total_tokens);
-        }
+        const total = receiptCount(step.reported_total_tokens);
+        const input = receiptCount(step.reported_prompt_tokens), output = receiptCount(step.reported_completion_tokens);
+        const hits = receiptCount(step.reported_cached_tokens);
+        if (total !== null) { reported++; subtotal += total; }
+        const cachePair = hits !== null && input !== null && input > 0n && hits <= input;
+        if (cachePair) { paired++; cacheHits += hits; cacheInput += input; }
         const elapsed = Date.parse(step.completed_at) - Date.parse(step.created_at);
+        const outputRate = elapsed > 0 && output !== null ? (Number(output) * 1000 / elapsed).toFixed(1) + ' token/秒' : '不可得';
         list.append(row('步骤 ' + count(step.index) + ' · ' + (labels[step.status] ?? labels.unknown), [
           '准备：' + (formatLocalTime(step.created_at) ?? '不可得') + ' · 回执：' + (formatLocalTime(step.completed_at) ?? '不可得')
             + (elapsed >= 0 ? ' · 准备至回执 ' + elapsed + ' ms' : ''),
           step.reported_total_tokens != null ? '回执报告总 token ' + value(step.reported_total_tokens)
             : step.status === 'prepared' ? '尚无用量回执' : '回执未报告总 token',
+          '回执输入 ' + (input ?? '未报告') + ' · 输出 ' + (output ?? '未报告') + ' token',
+          '缓存命中/输入 token ' + (cachePair ? cacheFraction(hits, input) : (hits ?? '未报告') + '/' + (input ?? '未报告') + '（比例不可得）'),
+          '准备至回执的平均输出速率 ' + outputRate,
           ...failureLines(step.failure, '步骤回执'),
         ]));
       }
       if (dto.steps?.length) {
         status.textContent = '本页已报总 token 小计 ' + (reported ? subtotal.toString() : '不可得')
-          + '（' + reported + '/' + dto.steps.length + ' 步有报告）。';
+          + '（' + reported + '/' + dto.steps.length + ' 步有报告）。本页缓存命中/输入 token '
+          + (paired ? cacheFraction(cacheHits, cacheInput) : '不可得') + '，有成对计数 ' + paired + '/' + dto.steps.length + ' 步。';
       } else {
         status.textContent = dto.steps === null ? '此运行没有逐步记录。' : '此页没有已记录的步骤。';
       }
-      status.textContent += ' 此页没有成员缓存命中率、输出速率或费用的分项记录。';
+      status.textContent += ' 供应商自身的生成速率与成员单项费用不可得。';
       if (previous.length) actions.append(action('上一页步骤', () => loadSteps(run, previous.at(-1), previous.slice(0,-1))));
       if (Number.isSafeInteger(dto.next_after_step) && dto.next_after_step > (after ?? 0))
         actions.append(action('下一页步骤', () => loadSteps(run, dto.next_after_step, [...previous, after])));

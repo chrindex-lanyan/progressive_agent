@@ -111,28 +111,16 @@ impl Storage {
         rows.truncate(16);
         Ok(json!({"items":rows.into_iter().map(|(_,s)|s).collect::<Vec<_>>(),"next_cursor":next}))
     }
-    pub(crate) fn create_asset_grant(
+    pub(crate) fn verified_asset_source(
         &self,
         source: Uuid,
-        consumer: Uuid,
-        key: AssetSourceKey,
+        key: &AssetSourceKey,
         expected: &str,
-        client: Uuid,
         check: &dyn Fn() -> Reply<()>,
-    ) -> Reply<AssetGrant> {
+    ) -> Reply<(AssetSource, Uuid)> {
         check()?;
-        if source == consumer {
-            return Err(RpcError::invalid_params(
-                "asset grant requires distinct sessions",
-            ));
-        }
         self.require_active(source)?;
-        self.require_active(consumer)?;
-        let (s, c, w) = (
-            source.to_string(),
-            consumer.to_string(),
-            self.workspace_id.to_string(),
-        );
+        let s = source.to_string();
         let asset=self.db.query_row(&format!("SELECT {SOURCE_COLS} FROM session_asset_sources a WHERE a.session_id=?1 AND a.kind=?2 AND a.source_id=?3 AND a.ordinal=?4 AND a.sha256=?5 AND {ELIGIBLE}"),params![s,key.kind.name(),key.source_id.to_string(),key.ordinal,expected],|r| source_row(r,0)).optional().map_err(storage_error)?.ok_or_else(absent)?;
         let evidence = if key.kind == AssetSourceKind::InputImage {
             let (operation,snapshot,images):(Uuid,Uuid,String)=self.db.query_row("SELECT operation_id,consumed_by,images_json FROM inputs WHERE session_id=?1 AND id=?2 AND origin='user'",params![s,key.source_id.to_string()],|r|Ok((uuid_column(r,0)?,uuid_column(r,1)?,r.get(2)?))).map_err(storage_error)?;
@@ -204,6 +192,32 @@ impl Storage {
             }
             key.source_id
         };
+        check()?;
+        Ok((asset, evidence))
+    }
+
+    pub(crate) fn create_asset_grant(
+        &self,
+        source: Uuid,
+        consumer: Uuid,
+        key: AssetSourceKey,
+        expected: &str,
+        client: Uuid,
+        check: &dyn Fn() -> Reply<()>,
+    ) -> Reply<AssetGrant> {
+        check()?;
+        if source == consumer {
+            return Err(RpcError::invalid_params(
+                "asset grant requires distinct sessions",
+            ));
+        }
+        self.require_active(consumer)?;
+        let (s, c, w) = (
+            source.to_string(),
+            consumer.to_string(),
+            self.workspace_id.to_string(),
+        );
+        let (asset, evidence) = self.verified_asset_source(source, &key, expected, check)?;
         let grant_id = Uuid::new_v4();
         let created_at = now_timestamp();
         let existing=self.db.query_row("SELECT grant_id FROM session_asset_grants WHERE source_session_id=?1 AND consumer_session_id=?2 AND kind=?3 AND source_id=?4 AND ordinal=?5",params![s,c,key.kind.name(),key.source_id.to_string(),key.ordinal],|r|uuid_column(r,0)).optional().map_err(storage_error)?;

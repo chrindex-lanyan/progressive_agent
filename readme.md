@@ -24,9 +24,9 @@
 
 | 你的情况 | 直接看哪里 | 需要准备什么 |
 | --- | --- | --- |
-| 拿到编译好的 `.tar.gz` 发布包 | [安装与登录](#install) | Linux x86_64；不需要装 Rust、Node 或 Python（启用 DeepSeek 插件另需系统 Python 3） |
-| 自己从源码编译运行 | [开发与打包指南](docs/development.md#source) | Rust 1.95.0、C 编译器（`build-essential`）、Python 3 |
-| 想管多个项目目录 | [多工作区工作台](docs/development.md#workbench-run) | Linux 默认自带，不需要写配置文件 |
+| 拿到编译好的 `.tar.gz` 发布包 | [安装与登录](#install) | Linux x86_64。执行 Bash、后台命令或项目测试时需系统 `bubblewrap`。DeepSeek 插件另需 Python 3 |
+| 自己从源码编译运行 | [开发与打包指南](docs/development.md#source) | Rust 1.95.0、C 编译器（`build-essential`）、Python 3。运行上述编码命令时同样需 `bubblewrap` |
+| 想管多个项目目录 | [多工作区工作台](docs/development.md#workbench-run) | 多工作区是 Linux 版的默认启动方式 |
 | 遇到报错或想查已知 Bug | [常见问题](#troubleshooting) / [缺陷清单](docs/defects.md) | — |
 
 <a id="install"></a>

@@ -30,12 +30,14 @@
 Debian/Ubuntu 安装示例：
 
 ~~~bash
-sudo apt-get update && sudo apt-get install -y git build-essential musl-tools
+sudo apt-get update && sudo apt-get install -y git build-essential musl-tools bubblewrap
 rustup toolchain install 1.95.0
 rustup target add x86_64-unknown-linux-musl --toolchain 1.95.0
 # 提前缓存依赖以便离线构建
 cargo fetch --locked
 ~~~
+
+Bash、项目测试和后台命令从 `/usr/bin/bwrap` 启动。运行账号需要能创建非特权用户命名空间，系统 bubblewrap 需要支持 `--ro-bind-fd` 与 `--disable-userns`。可以用 `/usr/bin/bwrap --help` 核对这两个参数。只启动工作台或使用普通文件工具可按需准备这项运行依赖。[命令工具实现](../src/tools/backend/workspace_sandbox/linux.rs)
 
 > 不要把本机 `musl-gcc` 强行设为 Rust 最终链接器，保持 [.cargo/config.toml](../.cargo/config.toml) 默认配置即可。
 

@@ -3333,8 +3333,10 @@ impl Core {
                         chrono::Utc::now(),
                     )?;
                     let mut value = serde_json::to_value(metadata).map_err(|_| internal())?;
-                    value["archived_at"] = json!(archived_at);
-                    value["retention"] = json!(retention);
+                    if let Some(at) = archived_at {
+                        value["archived_at"] = json!(at);
+                        value["retention"] = json!(retention);
+                    }
                     Ok(value)
                 })
                 .await

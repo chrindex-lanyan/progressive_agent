@@ -24,9 +24,11 @@ flowchart TD
 | 指派 | 在团队模式下由主会话创建或选定成员。可并行派发彼此独立的任务；有依赖时使用任务板记录负责人、前置任务和状态。成员能使用本次派发实际提供的只读工具。 |
 | 沟通和等待 | 主会话和具名成员可以定向发消息。主会话在等结果时可调用 `team.member.wait`，也可继续处理自己的工作。成员结果、实际派发和失败均可从父会话查看。 |
 | 验收 | 成员交回结果后，主会话决定采用、补问或按现有条件重派。项目文件的修改、项目测试和最终结论由有相应权限的主会话负责。 |
-| 查看用量 | 有提供方回执时展示已报告的数字及覆盖步数；已报告的零显示为零。缺少可计算指标所需的数据时标明缺失。真实供应商的耗时、用量与费用留给实际试用核对。 |
+| 查看用量 | 按当前页实际报告的步骤汇总 token 并显示覆盖数。一次回执同时给出缓存命中与输入 token 时可计算比例。输出数量可配合同一请求的准备至回执墙钟时间显示。缺少分母或回执就标明缺失；已报告的零保留为零。按币种显示有计价依据的会话小计和覆盖数。 |
 
 DSH 的 `subagent` 接收文字任务，立即返回成员名；`send_message` 和 `wait_agent` 负责后续消息和等待。任务板可以记录认领与依赖，改板本身不会投递消息。本项目沿用这一直接的分工方式。工作区内可在 `reference/deepseek-harness/packages/subagent/tool-subagent/src/index.ts`、`reference/deepseek-harness/packages/subagent/tool-subagent-control/src/wait-agent.ts` 和 `reference/deepseek-harness/packages/team/tool-agent-team/src/index.ts` 核对参考实现。[成员入口](../../src/team.rs) · [任务派发](../../src/team_dispatch.rs) · [团队消息](../../src/runtime/team_messaging.rs)
+
+真实 Firefox 的回环用例中，一条成员回执报告输入 100、输出 10 和缓存命中 0，页面显示总计 110、命中 0/100 与已报 1/1 步。会话八份请求中两份有定价依据，已知小计为 0.000120 美元，其余六份费用标为缺失。查看操作没有新增模型调用。原始记录位于 `tmp/personal-web-final-98xnv5dy/RESULTS.json`。
 
 ## 设计对照（2026-11-24）
 

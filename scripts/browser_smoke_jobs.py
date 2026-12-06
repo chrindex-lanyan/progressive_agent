@@ -218,12 +218,18 @@ def exercise_jobs(ui, endpoint, token, workspace, fixture, output, report, obser
     report['checks'].append('job.cancel preserves terminal RPC status and reaping evidence')
     base.require((Path(workspace) / 'browser-job-cancel-runs').read_text() == 'cancel\n',
                  'cancel fixture execution count differs')
+    # Expected default-global KB authorization denial is classified by the guard.
     ui.check('jobs browser has no script errors or RPC failures', """(() => {
       return window.smokeObservations.errors===0
         &&document.scripts.length===window.smokeObservations.scripts
         &&document.images.length===window.smokeObservations.images
         &&typeof window.__smokeJobXss==='undefined'
-        &&!window.smokeObservations.rpc.some(x=>x.error||x.transportError);
+        &&!window.smokeObservations.rpc.some(x=>{
+          const expected=!x.transportError&&x.params?.scope==='global'&&
+            ['kb.observe.summary','kb.category.list','kb.tag.list','kb.item.list'].includes(x.method)&&
+            x.error?.code===-32020&&x.error?.data?.code==='kb_grant_denied';
+          return (x.error||x.transportError)&&!expected;
+        });
     })()""")
     ui.check('cancel notice turn finished without another human prompt', "document.querySelector('#transcript-list').textContent.includes('JOB MODEL CANCEL NOTICE CONSUMED')&&document.querySelector('#run-active').textContent==='—'")
 

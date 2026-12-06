@@ -36,6 +36,9 @@ def exercise_kb_peer_grants(
     observe(ui)
     ui.open_workspace_settings(js=True)
     ui.click('#settings-tab-kb')
+    # The library opens on global now; this peer first verifies workspace
+    # cache isolation, so select that scope before switching to global.
+    ui.select('#settings-kb-scope', 'workspace')
     base.wait_for('peer workspace KB ready', lambda: ui.js(
         "return document.querySelector('#settings-kb-summary').textContent.includes('workspace')&&!document.querySelector('#settings-kb-refresh').disabled;"))
     ui.select('#settings-kb-scope', 'global')

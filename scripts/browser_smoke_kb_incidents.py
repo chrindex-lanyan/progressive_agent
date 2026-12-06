@@ -319,6 +319,9 @@ def exercise_kb_incident_pagination(
     observe(ui)
     ui.open_workspace_settings(js=True)
     ui.click('#settings-tab-kb')
+    # This peer tab writes workspace categories; select the workspace scope
+    # explicitly because the library now opens on global by default.
+    ui.select('#settings-kb-scope', 'workspace')
     base.wait_for('relation query peer KB ready', lambda: ui.js(
         "return document.querySelector('#settings-kb-summary').textContent.includes('workspace')&&!document.querySelector('#settings-kb-category-create').disabled;"))
     ui.type('#settings-kb-category-name', 'Relation query revision marker')

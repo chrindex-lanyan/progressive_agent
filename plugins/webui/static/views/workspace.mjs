@@ -765,9 +765,16 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     }
     rememberScroll();
   }
+  const disclosureOf=node=>{
+    for(let parent=node?.parentElement;parent;parent=parent.parentElement)
+      if(parent.tagName==='DETAILS')return parent;
+    return null;
+  };
   const nestedViewport=target=>{
-    const box=target?.closest?.('details[open] > pre');
-    return box&&!box.hidden?box:null;
+    let box=target;
+    while(box&&box.tagName!=='PRE')box=box.parentElement;
+    if(!box||box.hidden)return null;
+    return disclosureOf(box)?.open?box:null;
   };
   function holdCard(event){
     if(event.button>0)return;
@@ -891,7 +898,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       const rows=transcriptRows(records),next=new Map();
       const active=document.activeElement,focusSelector='button,summary,a[href],[tabindex]';
       const pane=scroller.getBoundingClientRect?.();
-      const reading=reader&&scroller.contains(reader)&&reader.parentElement?.open?reader:null;
+      const reading=reader&&scroller.contains(reader)&&disclosureOf(reader)?.open?reader:null;
       const visible=rect=>rect&&pane&&rect.bottom>pane.top&&rect.top<pane.bottom;
       const readerRect=reading?.getBoundingClientRect?.();
       const anchors=[],rekeyed=new Map(),oldByResult=new Map();
@@ -943,7 +950,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         // row when retention trims the prefix. If none survive, show the
         // start of the remaining window, rather than snapping to its tail.
         const retained=key=>rowsByKey.get(rekeyed.get(key)??key);
-        const anchor=anchors.find(({key,reading})=>retained(key)&&(!reading||scroller.contains(reading)&&reading.parentElement?.open));
+        const anchor=anchors.find(({key,reading})=>retained(key)&&(!reading||scroller.contains(reading)&&disclosureOf(reading)?.open));
         const top=(anchor?.reading??retained(anchor?.key)?.node)?.getBoundingClientRect?.().top;
         if(top!==undefined)scroller.scrollTop+=top-anchor.top;else scroller.scrollTop=0;
       }

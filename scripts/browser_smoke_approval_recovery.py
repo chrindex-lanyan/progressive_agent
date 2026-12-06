@@ -243,10 +243,9 @@ def exercise_approval_recovery(ui, api, scope, workspace, fixture, count, *, dee
     marker_bytes, marker_mtime = marker.read_bytes(), marker.stat().st_mtime_ns
     ui.check('unknown run needs review and is idle', "document.querySelector('#control-chips').textContent.includes('未知结果待处理：是')&&document.querySelector('#run-active').textContent==='—'&&document.querySelector('#runs-list').textContent.includes('needs_review')")
     unknown = """(() => {
-      const results=[...document.querySelectorAll('.tool-card details')]
-        .filter(details=>details.querySelector('summary')?.textContent==='结果');
+      const results=[...document.querySelectorAll('.tool-card .tool-card-content pre[data-tool-part="result"]')];
       if(results.length!==1)return false;
-      const r=JSON.parse(results[0].querySelector('pre')?.textContent||'null');
+      const r=JSON.parse(results[0]?.textContent||'null');
       return r?.status==='unknown'&&r.effect==='unknown'&&r.result?.code==='timeout'
         &&r.result.scripts?.length===1&&r.result.scripts[0].reaped===true;
     })()"""

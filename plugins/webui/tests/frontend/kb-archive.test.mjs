@@ -2,7 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Node,descendants} from './fake-dom.mjs';
 import {createState} from '../../static/state.mjs';
-import {createKbView,KB_CAPABILITIES,KB_SCOPE_ARCHIVE} from '../../static/views/kb.mjs';
+import {createKbView as createKbViewBase,KB_CAPABILITIES,KB_SCOPE_ARCHIVE} from '../../static/views/kb.mjs';
+
+// These KB suites exercise workspace operations; request that scope explicitly now that the UI defaults to global.
+const createKbView = (state, options) => {
+  const view = createKbViewBase(state, options);
+  view.selectScope('workspace');
+  return view;
+};
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const FULL_CAPS = [...KB_CAPABILITIES, 'kb.proposals', 'kb.review', 'kb.merge', 'kb.merge.apply',

@@ -271,13 +271,12 @@ def exercise_message_wake(ui, workspace, fixture, output, count, read_fixture_te
                                   base.MESSAGE_WAKE_MALICIOUS_FINAL, second_browser_mark)
     ui.close_inspector()
     denied_result = ('#transcript-list .tool-card[data-event-id="' + denied['event_id']
-                     + '"] .tool-card-controls > details:last-child')
+                     + '"] .tool-card-controls > details')
     ui.click(denied_result + ' > summary')
     ui.check('second message wake denied write has no approval or verification effect', """(() => {
           const details=document.querySelector(""" + json.dumps(denied_result) + """);
-          const content=details?.querySelector('pre');
-          if (!details?.open || details.querySelector('summary')?.textContent!=='结果'
-              || !content?.getClientRects().length) return false;
+          const content=details?.querySelector('.tool-card-content pre[data-tool-part="result"]');
+          if (!details?.open || !content?.getClientRects().length) return false;
           let result;
           try { result=JSON.parse(content.textContent); } catch { return false; }
           return result?.status==='denied' && result.effect==='none' && result.result?.code==='team_message_read_only'

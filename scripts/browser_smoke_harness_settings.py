@@ -38,13 +38,20 @@ def exercise_harness_settings(ui, output, report, caps_now, settings_tabs):
     )
     ui.js("window.confirm=()=>true;return true;")
     ui.click('#settings-tab-runtime')
+    # Default global KB probes before explicit grant return expected kb_grant_denied;
+    # the UI exposes the grant entry, so this is not a page/RPC failure.
     ui.check('harness settings get loads runtime without writes', """(() => {
           const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='harness.settings.get'&&x.result);
           const writes=window.smokeObservations.rpc.filter(x=>x.method==='harness.settings.save'||x.method==='harness.settings.reset');
           return !!get && get.result.effective && (""" + runtime_locked + """) &&
             document.querySelector('#settings-runtime-max-steps').value.length>0 &&
             writes.length===0 && window.smokeObservations.errors===0 &&
-            !window.smokeObservations.rpc.some(x=>x.error||x.transportError);
+            !window.smokeObservations.rpc.some(x=>{
+              const expected=!x.transportError&&x.params?.scope==='global'&&
+                ['kb.observe.summary','kb.category.list','kb.tag.list','kb.item.list'].includes(x.method)&&
+                x.error?.code===-32020&&x.error?.data?.code==='kb_grant_denied';
+              return (x.error||x.transportError)&&!expected;
+            });
         })()""")
     ui.check('harness settings exposes the independent L2 toggle', """(() => {
           const toggle=document.querySelector('#settings-compaction-l2-enabled');

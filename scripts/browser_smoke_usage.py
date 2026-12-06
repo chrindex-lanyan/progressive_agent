@@ -72,8 +72,15 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
         ui.panel('#usage-panel')
         ui.check('usage panel metrics readable', "['#usage-last-input','#usage-estimated-input','#usage-remaining','#usage-total'].every(s=>{const e=document.querySelector(s);if(!e)return false;const r=e.getBoundingClientRect();return r.width>=40&&r.height>=12&&getComputedStyle(e).fontSize!=='0px';})")
         ui.close_inspector()
+        # Default global KB probes before explicit grant return expected kb_grant_denied;
+        # the UI exposes the grant entry, so this is not a page/RPC failure.
         ui.check('usage panel page and observed RPC errors zero',
-                 "window.smokeObservations.errors===0&&!window.smokeObservations.rpc.some(x=>x.error||x.transportError)")
+                 "window.smokeObservations.errors===0&&!window.smokeObservations.rpc.some(x=>{"
+                 "const expected=!x.transportError&&x.params?.scope==='global'&&"
+                 "['kb.observe.summary','kb.category.list','kb.tag.list','kb.item.list'].includes(x.method)&&"
+                 "x.error?.code===-32020&&x.error?.data?.code==='kb_grant_denied';"
+                 "return (x.error||x.transportError)&&!expected;"
+                 "})")
         report['usage'] = 'rendered observed session.state usage'
         ui.check('cumulative usage distinguishes reported reserved and unknown cost', """(() => {
           const c=document.querySelector('#usage-cumulative');

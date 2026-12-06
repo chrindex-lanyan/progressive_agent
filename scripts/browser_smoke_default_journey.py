@@ -31,6 +31,7 @@ from browser_smoke_team_auto_dispatch import exercise_auto_terminal_journey
 from browser_smoke_team_blackboard import exercise_team_blackboard
 from browser_smoke_team_manual_task import exercise_manual_task
 from browser_smoke_team_message_wake import exercise_message_wake
+from browser_smoke_tool_card import exercise_tool_card_layout
 from browser_smoke_team_overview import exercise_initial_team_reads, exercise_team_overview
 from browser_smoke_team_queue import (
     create_basic_team_task, exercise_blocked_team_task, exercise_team_queue_assignment, exercise_team_queue_claim,
@@ -108,6 +109,7 @@ def exercise_default_journey(ui, endpoint, token, workspace, downloads, core, te
     stopped('first session still stopped')
     ui.check('first session tool history intact', "document.querySelectorAll('.msg-tool').length===2")
     base.require((workspace / 'doc.txt').read_bytes() == doc_bytes and (workspace / 'doc.txt').stat().st_mtime_ns == doc_mtime, 'first session file changed')
+    exercise_tool_card_layout(ui, output)
     reselect(sid2)
     exercise_session_replay(ui, sid2, 2, workspace, fixture, api=api, expected_posts=5)
     ui.close_inspector()
@@ -116,7 +118,15 @@ def exercise_default_journey(ui, endpoint, token, workspace, downloads, core, te
         with fixture.lock:
             base.require(fixture.rejected == 0 and fixture.errors == 0 and fixture.probe_rejected == 0,
                          'fixture errors or rejected requests')
-        ui.check('page and observed RPC errors zero', "window.smokeObservations.errors===0&&!window.smokeObservations.rpc.some(x=>x.error||x.transportError)")
+        # Default global KB probes before explicit grant return expected kb_grant_denied;
+        # the UI exposes the grant entry, so this is not a page/RPC failure.
+        ui.check('page and observed RPC errors zero',
+                 "window.smokeObservations.errors===0&&!window.smokeObservations.rpc.some(x=>{"
+                 "const expected=!x.transportError&&x.params?.scope==='global'&&"
+                 "['kb.observe.summary','kb.category.list','kb.tag.list','kb.item.list'].includes(x.method)&&"
+                 "x.error?.code===-32020&&x.error?.data?.code==='kb_grant_denied';"
+                 "return (x.error||x.transportError)&&!expected;"
+                 "})")
 
     if not core_only:
         check_conversation_terminal()

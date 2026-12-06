@@ -11,8 +11,12 @@ from browser_smoke_viewport import capture_viewport_target, narrow_viewport
 def exercise_kb_workspace_basics(ui):
     ui.open_workspace_settings(js=True)
     ui.click('#settings-tab-kb')
+    # The library now defaults to global; this journey exercises workspace
+    # categories/items, so select that scope explicitly instead of relying on
+    # an implicit workspace default.
+    ui.select('#settings-kb-scope', 'workspace')
     base.wait_for('kb workspace loaded', lambda: ui.js(
-        "return window.smokeObservations.rpc.some(x=>x.method==='kb.observe.summary'&&x.result);"))
+        "return window.smokeObservations.rpc.some(x=>x.method==='kb.observe.summary'&&x.result?.scope==='workspace');"))
     ui.check('kb panel loads summary, categories, tags and items via RPC', """(() => {
           const summary=document.querySelector('#settings-kb-summary').textContent;
           const methods=window.smokeObservations.rpc.map(x=>x.method);

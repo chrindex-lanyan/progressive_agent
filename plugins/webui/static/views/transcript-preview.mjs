@@ -93,7 +93,15 @@ export function createTranscriptPreview(state,root,{rpc,onUnauthorized}){
       if(valid(handle)&&handle.request===request){handle.request=null;fold.setAttribute('aria-busy','false');updateButtons(handle);}
     }
   }
+  const previewUi=node=>typeof node?.className==='string'
+    &&/(?:^|\s)(?:transcript-window-buttons|transcript-preview-status)(?:\s|$)/.test(node.className);
   function bind(doc,fold,body,params){
+    // A late result can change which section owns the one active preview. Keep
+    // the existing details/content nodes and only replace the preview controls.
+    if(active?.fold===fold)release(false);
+    for(const child of [...fold.children])if(previewUi(child))child.remove();
+    fold.setAttribute('aria-busy','false');
+    if(!params){fold.dataset.lazyPreview='false';return;}
     const note=el(doc,'p','hint transcript-preview-status');note.setAttribute('role','status');
     const buttons=el(doc,'div','transcript-window-buttons');buttons.setAttribute('role','group');buttons.setAttribute('aria-label','长内容预览分段');
     const before=el(doc,'button','','更早一段'),after=el(doc,'button','','后一段');before.type=after.type='button';
@@ -115,15 +123,21 @@ export function createTranscriptPreview(state,root,{rpc,onUnauthorized}){
       if(['ArrowUp','PageUp','Home'].includes(event.key))return step('before');
       if(['ArrowDown','PageDown','End'].includes(event.key))return step('after');
     });
-    fold.addEventListener('toggle',()=>{
-      if(!fold.open){if(get())release(false);return;}
+    const begin=()=>{
       if(!available()||!current(state,ctx)||state.workspaceId!==workspace||!root.contains(fold)||get())return;
       release();
       const handle={fold,body,note,buttons,before,after,doc,params,ctx,workspace,connection:state.connectionEpoch,
         request:null,pages:[],failed:null,total:null,lastTop:0,thinking:params.section==='thinking'};
       active=handle;
       return load(handle,'initial');
+    };
+    fold.addEventListener('toggle',()=>{
+      if(!fold.open){if(get())release(false);return;}
+      return begin();
     });
+    // Re-binding a lazy viewport under an already-open disclosure must start
+    // its first read now; a new disclosure is opened later and fires `toggle`.
+    if(fold.open&&!fold.hidden)return begin();
   }
   return {available,bind,sync,release};
 }

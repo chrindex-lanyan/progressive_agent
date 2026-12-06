@@ -4,7 +4,14 @@ import {readFileSync} from 'node:fs';
 import {Node,descendants} from './fake-dom.mjs';
 import {createState} from '../../static/state.mjs';
 import {formatLocalTime} from '../../static/time.mjs';
-import {createKbView,KB_CAPABILITIES,KB_REVISION_QUERY} from '../../static/views/kb.mjs';
+import {createKbView as createKbViewBase,KB_CAPABILITIES,KB_REVISION_QUERY} from '../../static/views/kb.mjs';
+
+// These KB suites exercise workspace operations; request that scope explicitly now that the UI defaults to global.
+const createKbView = (state, options) => {
+  const view = createKbViewBase(state, options);
+  view.selectScope('workspace');
+  return view;
+};
 
 function makeItem(id, revisions) {
   return {id, category_id:'cat-1', title:'Item ' + id, body:'body ' + id,

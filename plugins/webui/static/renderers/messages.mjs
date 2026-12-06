@@ -126,18 +126,58 @@ export function transcriptRows(records) {
   }
   return rows;
 }
-function toolDetails(doc,label,value,key,wasOpen,expand,params,kind) {
-  const details=el(doc,'details','tool-fold');
-  details.dataset.foldKey=key;details.dataset.lazyPreview=String(!!params);details.dataset.foldKind=kind;
-  const box=params?el(doc,'pre','transcript-expanded-text'):
-    typeof value==='object'?codePreview(doc,value,'json'):boundedPre(doc,value);
-  box.setAttribute('tabindex','0');
-  const summaryLabel=params?label+'（展开读取）':label;
-  const summary=el(doc,'summary','fold-icon',summaryLabel);
-  summary.setAttribute('title',summaryLabel);summary.setAttribute('aria-label',summaryLabel);
-  details.append(summary,box);
-  if(params)expand(doc,details,box,params);
-  if(wasOpen)details.open=true;
+function prepareToolBox(doc,oldBox,label,value,params,part,key) {
+  const lazy=!!params;
+  let box=oldBox??(lazy?el(doc,'pre','transcript-expanded-text'):
+    typeof value==='object'?codePreview(doc,value,'json'):boundedPre(doc,value));
+  if(oldBox&&(oldBox.dataset.toolLazy==='true')!==lazy){
+    // The same content node can change between bounded preview and lazy
+    // viewport when a late result appears. Keep the node (and its focus) while
+    // resetting only the presentation owned by the old mode.
+    if(lazy){box.className='transcript-expanded-text';box.textContent='';box.hidden=true;}
+    else{box.className='';box.textContent=clipped(value);box.hidden=false;box.removeAttribute?.('data-preview-viewport');}
+  }
+  box.setAttribute('tabindex','0');box.setAttribute('aria-label',label);
+  box.dataset.toolPart=part;box.dataset.toolKey=key;box.dataset.toolLazy=String(lazy);
+  return box;
+}
+// Paint the one content surface without replacing the persisted nodes that
+// already belong to this card. A late call must slot in beside the result and
+// metadata updates must not take the result viewport, scroll offset or focus
+// away from the reader.
+function paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,callKey,resultKey,callParams,resultParams}) {
+  const oldBoxes=new Map([...content.children]
+    .filter(child=>child.dataset?.toolPart)
+    .map(child=>[child.dataset.toolKey,child]));
+  const callLazy=resultParams?null:callParams;
+  const callBox=call?prepareToolBox(doc,oldBoxes.get(callKey),'调用参数',args,callLazy,'call',callKey):null;
+  const resultBox=hasResult?prepareToolBox(doc,oldBoxes.get(resultKey),'结果',resultValue,resultParams,'result',resultKey):null;
+  const next=[];
+  if(call){
+    next.push(callBox);
+    if(callParams&&resultParams)next.push(el(doc,'span','tool-card-note','参数预览已截断，完整参数不可由此展开。'));
+  }
+  if(hasResult){
+    if(unknown)next.push(el(doc,'span','badge is-warn',unknown));
+    next.push(resultBox);
+  }else next.push(el(doc,'span','tool-card-state','等待结果'));
+  patchChildren(content,next);
+  return resultParams?resultBox:callParams?callBox:null;
+}
+function toolDisclosure(doc,{call,args,resultValue,hasResult,unknown,expand,key,open,callParams,resultParams,callKey,resultKey}) {
+  const details=el(doc,'details','tool-fold tool-card-fold');
+  details.dataset.foldKey=key;
+  const summary=el(doc,'summary','fold-icon');
+  summary.setAttribute('title','展开或收起工具调用详情');
+  summary.setAttribute('aria-label','工具调用详情');
+  const content=el(doc,'div','tool-card-content');
+  const lazyBox=paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,callKey,resultKey,callParams,resultParams});
+  details.append(summary,content);
+  const lazy=resultParams??callParams;
+  details.dataset.lazyPreview=String(!!lazy);
+  details.dataset.lazyParams=JSON.stringify(lazy??null);
+  if(lazy)expand(doc,details,lazyBox,lazy);
+  details.open=open??false;
   return details;
 }
 export function toolCard(doc,{call,source,result,index},options,previous) {
@@ -156,38 +196,54 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
     patchChildren(metadata,stamps);
     patchChildren(header,[label,metadata]);
   }else patchChildren(header,[label]);
-  const sameResult=previous?.dataset.eventId===result?.event_id;
   node.dataset.eventId=result?.event_id??source?.event_id;
-  const oldFolds=new Map([...controls.children].map(fold=>[fold.dataset.foldKey,fold]));
   const expand=options?.expandTranscript;
-  const fold=(section,name,value,unchanged,params)=>{
-    const key=JSON.stringify(section==='result'?[result.event_id,section]:[source?.event_id,index??0,section]),old=oldFolds.get(key);
-    // Keep a viewport for an immutable matching event. If capability changes,
-    // replace the disclosure without automatically requesting a large section.
-    const sameMode=old?.dataset.lazyPreview===String(!!params);
-    return old&&unchanged&&sameMode?old:toolDetails(doc,name,value,key,sameMode&&old.open,expand,params,section);
-  };
-  const sections=[];
-  if(call)sections.push(fold('call','调用命令／参数',args,true,expand&&call.arguments_truncated===true&&source
-    ?{event_id:source.event_id,section:'tool_arguments',tool_call_index:index}:null));
+  const callParams=expand&&call?.arguments_truncated===true&&source
+    ?{event_id:source.event_id,section:'tool_arguments',tool_call_index:index}:null;
+  const resultParams=expand&&result?.body_truncated===true?{event_id:result.event_id,section:'body'}:null;
+  let resultValue,unknown=null;
   if(result){
     const raw=result.display_content??result.message?.content;
     const parsed=jsonOrText(raw);
     // Indenting a fully available JSON string can make it exceed the visual
     // character budget. Prefer the complete compact text over another cut.
-    const value=typeof raw==='string'&&raw.length<=MAX_CHARS&&typeof parsed==='object'&&JSON.stringify(parsed,null,2).length>MAX_CHARS?raw:parsed;
+    resultValue=typeof raw==='string'&&raw.length<=MAX_CHARS&&typeof parsed==='object'&&JSON.stringify(parsed,null,2).length>MAX_CHARS?raw:parsed;
     const effect=options?.toolEffect?.(result.event_id)??parsed?.effect;
     if(result.type==='tool.result'&&effect==='unknown'){
       const code=parsed?.result?.code;
       const reason=code==='timeout'?'执行超时':code==='outcome_unknown'?'未取得最终结果'
         :typeof code==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(code)?code:'';
-      sections.push(el(doc,'span','badge is-warn','结果未确认'+(reason?' · '+reason:'')));
+      unknown='结果未确认'+(reason?' · '+reason:'');
     }
-    sections.push(fold('result','结果',value,sameResult,expand&&result.body_truncated===true
-      ?{event_id:result.event_id,section:'body'}:null));
   }
-  else sections.push(el(doc,'span','tool-card-state','等待结果'));
-  patchChildren(controls,sections);
+  // One disclosure per card. A present result is the stable identity anchor:
+  // a late invocation or late outcome metadata updates the same card instead
+  // of replacing its result viewport, open state, scroll offset or focus.
+  const callKey=JSON.stringify(['call',source?.event_id??null,index??0]);
+  const resultKey=result?JSON.stringify(['result',result.event_id]):null;
+  const toolId=call?.id??result?.message?.tool_call_id;
+  const key=typeof toolId==='string'&&toolId?JSON.stringify(['tool',toolId]):resultKey??callKey;
+  const lazyParams=resultParams??callParams;
+  const lazyKey=JSON.stringify(lazyParams??null);
+  const oldDetails=[...controls.children].find(child=>child.tagName==='DETAILS');
+  const oldContent=[...oldDetails?.children??[]].find(child=>child.className==='tool-card-content');
+  const oldLazyParams=oldDetails?.dataset.lazyParams;
+  const oldLazyPreview=oldDetails?.dataset.lazyPreview==='true';
+  const reuse=!!oldContent&&oldDetails.dataset.foldKey===key;
+  let details;
+  if(reuse){
+    details=oldDetails;
+    const lazyChanged=oldLazyParams!==lazyKey;
+    // Release the old preview before painting any node it owns. A later bind
+    // then starts the new section on the same already-open disclosure.
+    if(oldLazyPreview&&lazyChanged&&expand)expand(doc,details,null,null);
+    const lazyBox=paintToolContent(oldContent,{doc,call,args,resultValue,hasResult:!!result,unknown,callKey,resultKey,callParams,resultParams});
+    if(lazyParams&&lazyChanged)expand(doc,details,lazyBox,lazyParams);
+    details.dataset.foldKey=key;details.dataset.lazyPreview=String(!!lazyParams);details.dataset.lazyParams=lazyKey;
+  }else{
+    details=toolDisclosure(doc,{call,args,resultValue,hasResult:!!result,unknown,expand,key,open:oldDetails?.open,callParams,resultParams,callKey,resultKey});
+  }
+  patchChildren(controls,[details]);
   const body=[header,controls];
   if(result?.type==='tool.result') {
     const fileReadPath=call?.function?.name==='file.read'||call?.function?.name==='file_read'?args?.path:undefined;

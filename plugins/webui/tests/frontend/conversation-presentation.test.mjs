@@ -47,13 +47,14 @@ test('legacy records show whichever durable fields are valid without inventing t
   assert.deepEqual(badges(messageNode(doc,{...base,seq:9007199254740992,created_at:'2026-11-24T10:46:14'})),[]);
 });
 
-test('tool cards show their source and result stamps without changing fold labels or state',()=>{
+test('tool cards show their source and result stamps with one collapsed disclosure',()=>{
   const first=call('first','file_read',{path:'a'}), second=call('second','file_read',{path:'b'});
   const source={...message('reply','assistant',{tool_calls:[first,second]}),seq:'38',created_at:'2026-11-24T10:46:01Z'};
   const secondResult={...message('result-2','tool',{tool_call_id:'second',content:'b'}),seq:'43',created_at:'2026-11-24T10:46:03Z'};
   const firstResult={...message('result-1','tool',{tool_call_id:'first',content:'a'}),seq:'45',created_at:'2026-11-24T10:46:15Z'};
   const pending=toolCard(doc,transcriptRows([source])[1]);
   const [callFold]=descendants(pending).filter(child=>child.tagName==='DETAILS');
+  assert.equal(callFold.open,false,'new tool cards start collapsed');
   callFold.open=true;
   assert.deepEqual(badges(pending),['调用记录 · 序号 38 · 2026-11-24 18:46:01 UTC+08:00']);
   const [,firstRow,secondRow]=transcriptRows([source,secondResult,firstResult]);
@@ -62,22 +63,20 @@ test('tool cards show their source and result stamps without changing fold label
     '调用记录 · 序号 38 · 2026-11-24 18:46:01 UTC+08:00','结果记录 · 序号 45 · 2026-11-24 18:46:15 UTC+08:00',
   ]);
   const folds=descendants(completed).filter(child=>child.tagName==='DETAILS');
-  assert.equal(folds[0],callFold);
-  assert.equal(callFold.open,true);
-  assert.deepEqual(folds.map(fold=>fold.className),['tool-fold','tool-fold']);
-  assert.deepEqual(folds.map(fold=>fold.dataset.foldKind),['call','result']);
+  assert.equal(folds.length,1);
+  assert.equal(folds[0].open,true);
+  assert.equal(callFold.open,true,'result update preserves the open state');
+  assert.equal(folds[0].className,'tool-fold tool-card-fold');
+  assert.equal(folds[0].dataset.foldKind,undefined);
   const controls=completed.children[1];
   assert.equal(controls.className,'tool-card-controls');
   assert.equal(controls.getAttribute('role'),'group');
   assert.equal(controls.getAttribute('aria-label'),'工具调用详情');
-  const summaries=folds.map(fold=>fold.children[0]);
-  assert.deepEqual(summaries.map(summary=>summary.className),['fold-icon','fold-icon']);
-  assert.deepEqual(summaries.map(summary=>[
-    summary.textContent,summary.getAttribute('title'),summary.getAttribute('aria-label'),
-  ]),[
-    ['调用命令／参数','调用命令／参数','调用命令／参数'],
-    ['结果','结果','结果'],
-  ]);
+  const [summary]=folds[0].children;
+  assert.equal(summary.className,'fold-icon');
+  assert.equal(summary.textContent,'');
+  assert.equal(summary.getAttribute('title'),'展开或收起工具调用详情');
+  assert.equal(summary.getAttribute('aria-label'),'工具调用详情');
   assert.deepEqual(badges(toolCard(doc,secondRow)),[
     '调用记录 · 序号 38 · 2026-11-24 18:46:01 UTC+08:00','结果记录 · 序号 43 · 2026-11-24 18:46:03 UTC+08:00',
   ]);
@@ -101,7 +100,7 @@ test('the timezone offset follows the recorded instant across daylight saving ch
   assert.equal(stamp('2026-11-01T06:30:00Z'),'2026-11-01 01:30:00 UTC-05:00');
 });
 
-test('calls have useful titles and are paired with only their own independently folded result',()=>{
+test('calls have useful titles and are paired with only their own result in one collapsed disclosure',()=>{
   const first=call('first','file_search',{query:'AAAA',glob:'*.rs'});
   const second=call('second','command_execute',{description:'运行定向测试',scripts:[{args:['cargo test']} ]});
   const rows=transcriptRows([
@@ -115,9 +114,12 @@ test('calls have useful titles and are paired with only their own independently 
   const cards=rows.slice(1).map(row=>toolCard(doc,row));
   assert.deepEqual(cards.map(card=>descendants(card).find(node=>node.tagName==='H3').textContent),titles);
   const sections=descendants(cards[0]).filter(node=>node.tagName==='DETAILS');
-  assert.equal(sections.length,2);
-  assert.ok(sections.every(node=>!node.open&&node.getAttribute('open')===null));
-  assert.deepEqual(sections.map(node=>node.children[0].textContent),['调用命令／参数','结果']);
+  assert.equal(sections.length,1);
+  assert.equal(sections[0].open,false,'new tool cards start collapsed');
+  assert.equal(sections[0].className,'tool-fold tool-card-fold');
+  assert.equal(sections[0].children[0].className,'fold-icon');
+  assert.equal(sections[0].children[0].textContent,'');
+  assert.equal(sections[0].children[0].getAttribute('aria-label'),'工具调用详情');
   assert.ok(cards[0].textContent.includes('FIRST_RESULT'));
   assert.ok(!cards[0].textContent.includes('SECOND_RESULT'));
   assert.equal(toolTitle(call('legacy','command.execute',{scripts:[]})),'运行命令');

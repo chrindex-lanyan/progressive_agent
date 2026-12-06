@@ -182,13 +182,20 @@ def exercise_questions(ui, endpoint, token, fixture, output, report, observe):
                                      timeout_id: 'expired', stop_id: 'interrupted'}) + """;
       return Object.entries(expected).every(([id,status])=>list?.result.questions.some(q=>q.id===id&&q.status===status));
     })()""")
+    # Expected default-global KB authorization denial is classified by the guard.
     ui.check('question browser has no errors approvals composer answers or XSS', """(() => {
       const calls=window.smokeObservations.rpc;
       return window.smokeObservations.errors===0
         &&document.scripts.length===window.smokeObservations.scripts
         &&document.images.length===window.smokeObservations.images
         &&typeof window.__smokeQuestionXss==='undefined'
-        &&!calls.some(x=>x.error||x.transportError||x.method==='approval.decide')
+        &&!calls.some(x=>{
+          const expected=!x.transportError&&x.params?.scope==='global'&&
+            ['kb.observe.summary','kb.category.list','kb.tag.list','kb.item.list'].includes(x.method)&&
+            x.error?.code===-32020&&x.error?.data?.code==='kb_grant_denied';
+          return (x.error||x.transportError)&&!expected;
+        })
+        &&!calls.some(x=>x.method==='approval.decide')
         &&!calls.some(x=>x.method==='session.submit');
     })()""")
     base.require(fixture.count == 5, 'questions fixture model request count differs')

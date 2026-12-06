@@ -4,7 +4,14 @@ import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {Node,descendants} from './fake-dom.mjs';
 import {createState} from '../../static/state.mjs';
-import {createKbView,kbSupported,KB_CAPABILITIES,createKbExportView,kbExportSupported,KB_EXPORT_CAPABILITY,KB_EXPORT_LIMIT} from '../../static/views/kb.mjs';
+import {createKbView as createKbViewBase,kbSupported,KB_CAPABILITIES,createKbExportView,kbExportSupported,KB_EXPORT_CAPABILITY,KB_EXPORT_LIMIT} from '../../static/views/kb.mjs';
+
+// These KB suites exercise workspace operations; request that scope explicitly now that the UI defaults to global.
+const createKbView = (state, options) => {
+  const view = createKbViewBase(state, options);
+  view.selectScope('workspace');
+  return view;
+};
 
 const SHA = 'a'.repeat(64);
 function ticks(n = 8) {

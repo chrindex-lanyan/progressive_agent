@@ -559,13 +559,15 @@ def open_global_team_default(ui, enabled, workspace_path=None, revision=None):
     if not ui.js("return !!window.smokeObservations"):
         observe(ui)
     ui.menu_click('#settings-btn')
+    condition(ui, 'settings has no cross-page global KB entry',
+              "!document.querySelector('#settings-global-kb')")
     if workspace_path is None:
         condition(ui, 'empty workbench exposes global settings and the shared library',
                   "document.querySelector('#settings-dialog').open && "
                   "document.querySelectorAll('#settings-btn').length === 1 && "
                   "document.querySelector('.topbar #settings-btn') && "
                   "!document.querySelector('#session-sidebar #settings-btn,#global-settings-btn,#global-settings-dialog') && "
-                  "!document.querySelector('#settings-no-workspace').hidden && !document.querySelector('#settings-global-kb').hidden && "
+                  "!document.querySelector('#settings-no-workspace').hidden && "
                   "['global','provider','ingress','runtime','prompts','tools','archive','system'].every(tab => {"
                   "const button = document.querySelector('#settings-tab-' + tab); return !!button && !button.hidden && !button.disabled;"
                   "}) && !document.querySelector('#settings-tab-kb').hidden && !document.querySelector('#settings-tab-kb').disabled")
@@ -620,8 +622,9 @@ def check_global_kb_entry(ui, *, write: bool, host: bool = False) -> None:
     prefix = 'workbench.' if host else ''
     category = 'Host category from an empty workbench' if host else 'Global entry permission check'
     start = ui.js('return window.smokeObservations.rpc.length')
-    ui.click('#settings-global-kb')
-    condition(ui, 'global KB opens without granting itself access',
+    ui.click('#settings-tab-kb')
+    condition(ui, 'settings library tab opens global KB by default without granting itself access',
+              "document.querySelector('#settings-tab-kb').getAttribute('aria-selected') === 'true' && "
               "document.querySelector('#settings-kb-scope').value === 'global' && "
               "!document.querySelector('#settings-kb-refresh').disabled && "
               "document.querySelector('#settings-kb-grants').textContent.includes('没有 global grant') && "

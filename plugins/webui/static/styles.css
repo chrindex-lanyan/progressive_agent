@@ -247,11 +247,16 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .tool-card-controls details[open]>summary,.message-reasoning[open]>summary{margin-bottom:4px}
 .tool-card-controls pre{margin:0 0 6px;max-height:min(30dvh,16rem);overflow:auto;overscroll-behavior:contain}
 .tool-card-state{font-size:var(--text-xs);color:var(--muted);padding-top:2px}
+.tool-card-note{display:block;font-size:var(--text-xs);color:var(--muted);line-height:1.5;padding-top:0}
 .message-reasoning{margin:0 0 10px}
 .reasoning-viewport{max-height:calc(4lh + 4px);overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.58;color:var(--muted);font-size:12.5px;margin:0;padding:2px 0 2px 10px;border-inline-start:2px solid var(--line-strong);border-block:0;border-inline-end:0;border-radius:0;background:transparent}
 
 .transcript-long-body{margin:.35rem 0}
 .transcript-expanded-text{max-height:16rem;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;white-space:pre-wrap;overflow-wrap:anywhere}
+/* Tool arguments and results must remain monospace after the single-card
+   content wrapper changes how the text inherits from its ancestors. */
+.tool-card-content pre,.tool-card-content code,
+.transcript-expanded-text,.transcript-window-part{font-family:var(--font-mono)}
 .transcript-preview-status:empty{display:none}
 [data-preview-viewport]{overflow-anchor:none}
 .transcript-window-buttons{display:flex;gap:.4rem;flex-wrap:wrap;align-items:center;margin:.4rem 0}
@@ -1602,6 +1607,78 @@ details[open]>summary{margin-bottom:8px}
   border-color:var(--line);
 }
 
+/* One compact disclosure per tool card: collapsed by default, the single 32px
+   control sits in the card's top-right corner, and arguments/results share one
+   content surface instead of separate input/output folds. */
+:root[data-style="material-design"] .msg-row.tool-card,
+:root[data-style="material-design"] .msg-row.msg-tool{
+  position:relative;
+}
+:root[data-style="material-design"] .msg-row.tool-card>header,
+:root[data-style="material-design"] .msg-row.msg-tool>header{
+  min-height:32px;
+  padding-inline-end:44px;
+}
+:root[data-style="material-design"] .tool-card-controls{
+  position:static;
+  display:block;
+  margin-top:4px;
+  padding-top:0;
+}
+:root[data-style="material-design"] .tool-card-fold{
+  display:block;
+  width:100%;
+  min-width:0;
+}
+:root[data-style="material-design"] .tool-card-fold>summary.fold-icon{
+  position:absolute;
+  top:9px;
+  right:12px;
+  left:auto;
+  z-index:1;
+  width:32px;
+  height:32px;
+  min-height:32px;
+  border-color:var(--line-soft);
+  background:var(--soft);
+  box-shadow:none;
+}
+:root[data-style="material-design"] .tool-card-fold>summary.fold-icon::before{
+  content:"▾";
+  font-family:inherit;
+  font-size:17px;
+  font-weight:500;
+  letter-spacing:0;
+  color:var(--muted-strong);
+  transform:none;
+}
+:root[data-style="material-design"] .tool-card-fold[open]>summary.fold-icon::before{
+  transform:rotate(180deg);
+}
+:root[data-style="material-design"] .tool-card-fold[open]>summary.fold-icon{
+  background:var(--tint);
+  border-color:var(--line);
+}
+:root[data-style="material-design"] .tool-card-content{
+  display:grid;
+  gap:6px;
+  min-width:0;
+}
+:root[data-style="material-design"] .tool-card-content pre{
+  margin:0;
+  max-height:min(30dvh,16rem);
+  overflow:auto;
+  overscroll-behavior:contain;
+}
+:root[data-style="material-design"] .tool-card-content .badge.is-warn{
+  justify-self:start;
+  margin:0;
+}
+:root[data-style="material-design"] .tool-card-content .tool-card-state{
+  display:block;
+  padding-top:0;
+}
+
 /* Thinking uses the same quiet text disclosure language, not a second card. */
 :root[data-style="material-design"] .message-reasoning{
   margin:0 0 12px;
@@ -1848,4 +1925,75 @@ details[open]>summary{margin-bottom:8px}
   :root[data-style="material-design"] .tool-card-title{
     padding-inline-end:4px;
   }
+}
+
+/* Dense header actions: one 32px control rhythm for workbench, session and
+   inspector headers. This is an additive override; existing 40px composer,
+   settings and 34px topbar tiers keep their own rules. */
+:root[data-style="material-design"] .section-heading button{
+  height:32px;
+  min-height:32px;
+  padding:4px 8px;
+  border-radius:var(--radius-sm);
+  font-size:12px;
+  font-weight:500;
+  line-height:1;
+  white-space:nowrap;
+}
+:root[data-style="material-design"] .workbench-sidebar-head{
+  gap:6px;
+}
+:root[data-style="material-design"] #workbench-add,
+:root[data-style="material-design"] #sidebar-close,
+:root[data-style="material-design"] #inspector-close{
+  display:inline-grid;
+  place-items:center;
+  width:32px;
+  height:32px;
+  min-width:32px;
+  min-height:32px;
+  inline-size:32px;
+  block-size:32px;
+  padding:0;
+  gap:0;
+  border-radius:var(--radius-sm);
+  font-size:16px;
+  line-height:1;
+  white-space:nowrap;
+}
+:root[data-style="material-design"] .session-nav-actions{
+  align-items:center;
+  gap:6px;
+}
+:root[data-style="material-design"] .session-nav-actions button,
+:root[data-style="material-design"] .session-nav-actions .icon-button{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  width:auto;
+  height:32px;
+  min-height:32px;
+  padding:0 10px;
+  border-radius:var(--radius-sm);
+  font-size:12px;
+  font-weight:500;
+  line-height:1;
+  white-space:nowrap;
+}
+:root[data-style="material-design"] .inspector-head-actions{
+  gap:8px;
+}
+:root[data-style="material-design"] #inspector-more{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  width:auto;
+  height:32px;
+  min-height:32px;
+  padding:0 10px;
+  border-radius:var(--radius-sm);
+  font-size:12px;
+  font-weight:500;
+  line-height:1;
+  white-space:nowrap;
 }

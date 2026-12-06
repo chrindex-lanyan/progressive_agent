@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {Node,descendants} from './fake-dom.mjs';
 import {createState,TEAM_CAPABILITIES,teamSupported,pluginStatusSupported} from '../../static/state.mjs';
 import {createTeamView} from '../../static/views/team.mjs';
-import {createKbView,kbSupported,KB_CAPABILITIES,KB_REVIEW_READ,KB_REVIEW_WRITE,KB_MERGE,KB_MERGE_APPLY} from '../../static/views/kb.mjs';
+import {createKbView as createKbViewBase,kbSupported,KB_CAPABILITIES,KB_REVIEW_READ,KB_REVIEW_WRITE,KB_MERGE,KB_MERGE_APPLY} from '../../static/views/kb.mjs';
 import {readFileSync} from 'node:fs';
 import {createPluginStatusView,pluginRestartSupported} from '../../static/views/plugin-status.mjs';
 import {scrollTabIntoStrip} from '../../static/views/settings.mjs';
@@ -11,6 +11,14 @@ import {formatLocalTime} from '../../static/time.mjs';
 import {candidateFixtures,candidateContentFixtures,candidatePlanFixture,candidateMappedPlanFixture,candidateReviewFixtures,candidateApplyFixture,candidateId,candidateSummary} from './kb-merge-candidate-fixtures.mjs';
 import {ORGANIZATION_CAPABILITIES,ORGANIZE,ORGANIZATION_GET,ORGANIZATION_LIST} from '../../static/views/kb-organization.mjs';
 import {organizationRecord,completedOrganization,organizationPage,organizationSelection} from './kb-organization-fixtures.mjs';
+
+// These suites cover workspace operations; the KB view now opens global by
+// default, so request the workspace scope the fixtures are written against.
+const createKbView = (state, options) => {
+  const view = createKbViewBase(state, options);
+  view.selectScope('workspace');
+  return view;
+};
 
 function fixture(t, caps, handler, session = {id:'session-1'}) {
   const nodes = new Map();
@@ -1969,6 +1977,8 @@ test('merge reconciliation barrier survives preview/plan attempts and session/sc
   assert.equal(previewCalls, 1); assert.equal(planCalls, 1);
 
   view.clear(); await mergeTicks();
+  assert.equal(view.scope(), 'global', 'clear recreates the KB view in global scope');
+  f.node('settings-kb-scope').value = 'workspace'; f.node('settings-kb-scope').onchange(); await mergeTicks();
   assert.ok(view.data().merge.barrier, 'clear must preserve barrier');
   assert.equal(view.data().merge.job, null);
   assert.equal(f.node('settings-kb-merge-preview').disabled, true);

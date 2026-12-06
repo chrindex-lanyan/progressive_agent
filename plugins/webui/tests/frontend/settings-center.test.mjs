@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {createState,HARNESS_CAPABILITIES,harnessSupported,INGRESS_CAPABILITIES,ingressSupported,ingressOperationSupported} from '../../static/state.mjs';
 import {createSettingsView, settingsSupported, SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
 import {KB_CAPABILITIES,KB_REVIEW_READ,KB_REVIEW_WRITE} from '../../static/views/kb.mjs';
@@ -620,6 +621,8 @@ test('production settings tab switch reloads the KB queue after session change a
   const listCalls = () => f.calls.filter(call => call.method === 'kb.proposal.list').length;
   f.view.sync();
   await f.view.open('kb');
+  f.node('settings-kb-scope').value = 'workspace'; f.node('settings-kb-scope').onchange();
+  for (let i = 0; i < 60 && (f.view.kbView.isBusy() || !f.view.kbView.isLoaded()); i++) await settle();
   for (let i = 0; i < 60 && (listCalls() < 1 || !f.node('settings-kb-review-list').textContent.includes('KB candidate')); i++) await settle();
   assert.equal(listCalls(), 1);
   assert.match(f.node('settings-kb-review-list').textContent, /KB candidate/);
@@ -702,6 +705,9 @@ test('prearchive entry preserves loaded KB drafts and never refreshes an existin
     if(scope==='global') {
       f.node('settings-kb-scope').value='global';f.node('settings-kb-scope').onchange();
       for(let n=0;n<30&&f.view.kbView.isBusy();n++)await settle();
+    } else {
+      f.node('settings-kb-scope').value='workspace';f.node('settings-kb-scope').onchange();
+      for(let n=0;n<30&&f.view.kbView.isBusy();n++)await settle();
     }
     await f.view.kbView.selectItem('item-1');
     f.node('settings-kb-item-body').value='unsaved '+scope;
@@ -717,33 +723,36 @@ test('prearchive entry preserves loaded KB drafts and never refreshes an existin
   });
 });
 
-test('settings and workspace KB entries preserve drafts until a scope change is accepted', async t => {
+test('settings KB opens global by default and preserves drafts across scope switches and reopen', async t => {
   const f = fixture(t, KB_CAPABILITIES);
   f.view.sync();
+  await f.view.open('kb');
+  assert.equal(f.view.activeTab(), 'kb');
+  assert.equal(f.view.kbView.scope(), 'global');
+  assert.equal(f.node('settings-kb-scope').value, 'global');
   const entry = f.node('workspace-lifecycle-kb');
   assert.equal(entry.hidden, false);
-  await entry.onclick();
-  assert.equal(f.view.activeTab(), 'kb');
+  const scopeField = f.node('settings-kb-scope');
+  scopeField.value = 'workspace'; scopeField.onchange();
+  for (let n = 0; n < 30 && (f.view.kbView.isBusy() || !f.view.kbView.isLoaded()); n++) await settle();
   assert.equal(f.view.kbView.scope(), 'workspace');
   await f.view.kbView.selectItem('item-1');
   f.node('settings-kb-item-body').value = 'unsaved edit';
   f.view.close();
   await entry.onclick();
-  assert.equal(f.node('settings-kb-item-body').value, 'unsaved edit');
-  const globalEntry = f.node('settings-global-kb');
-  const previous = globalThis.confirm;
-  t.after(() => { if (previous) globalThis.confirm = previous; else delete globalThis.confirm; });
-  globalThis.confirm = () => false;
-  await globalEntry.onclick();
-  assert.equal(f.node('settings-kb-item-body').value, 'unsaved edit');
   assert.equal(f.view.kbView.scope(), 'workspace');
-  globalThis.confirm = () => true;
-  await globalEntry.onclick();
+  assert.equal(f.node('settings-kb-item-body').value, 'unsaved edit');
+  scopeField.value = 'global'; scopeField.onchange();
+  for (let n = 0; n < 30 && (f.view.kbView.isBusy() || !f.view.kbView.isLoaded()); n++) await settle();
   assert.equal(f.view.kbView.scope(), 'global');
   f.node('settings-kb-item-body').value = 'global draft';
-  await globalEntry.onclick();
+  f.view.close();
+  await f.view.open('kb');
+  assert.equal(f.view.kbView.scope(), 'global');
   assert.equal(f.node('settings-kb-item-body').value, 'global draft');
   f.view.close();
+  const previous = globalThis.confirm;
+  t.after(() => { if (previous) globalThis.confirm = previous; else delete globalThis.confirm; });
   globalThis.confirm = () => false;
   await entry.onclick();
   assert.equal(f.view.kbView.scope(), 'global');
@@ -753,6 +762,12 @@ test('settings and workspace KB entries preserve drafts until a scope change is 
   await entry.onclick();
   assert.equal(f.view.kbView.scope(), 'workspace');
   assert.equal(f.view.isOpen(), true);
+});
+
+test('settings body has no cross-page global KB entry', () => {
+  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(html, /id="settings-global-kb"/);
+  assert.doesNotMatch(html, />打开全局资料库</);
 });
 
 test('prompts and tools tabs cannot bypass the runtime lock via whole-file harness reset', async t => {
@@ -827,11 +842,11 @@ test('host capabilities route provider discovery and keep kb gated when no works
   assert.equal(f.calls.length, 0);
 });
 
-test('an empty workbench opens the shared library through the host and routes a selected workspace through its worker', async t => {
+test('an empty workbench opens the shared library through the host and a workspace defaults its KB tab to global', async t => {
   const f = fixture(t, []);
   f.state.workbench = true;
   f.view.sync();
-  assert.equal(f.node('settings-global-kb').hidden, true);
+  assert.equal(f.node('settings-tab-kb').disabled, true);
   f.state.hostCapabilities.add('workbench.kb.global');
   const hostCalls = [];
   f.rpc.host = (method, params) => {
@@ -840,7 +855,7 @@ test('an empty workbench opens the shared library through the host and routes a 
   };
   f.view.sync();
   assert.equal(f.node('workspace-lifecycle-kb').hidden, true);
-  await f.node('settings-global-kb').onclick();
+  await f.view.open('kb');
   assert.equal(f.view.kbView.scope(), 'global');
   assert.equal(f.node('settings-kb-scope').disabled, true);
   assert.equal(f.node('settings-kb-item-import-btn').disabled, true);
@@ -851,7 +866,13 @@ test('an empty workbench opens the shared library through the host and routes a 
   f.state.connectionEpoch++;
   f.view.clear();
   f.view.sync();
+  await f.view.open('kb');
+  assert.equal(f.view.kbView.scope(), 'global', 'a selected workspace still opens the KB tab at global scope');
+  f.view.close();
   const count = hostCalls.length;
+  const previous = globalThis.confirm;
+  t.after(() => { if (previous) globalThis.confirm = previous; else delete globalThis.confirm; });
+  globalThis.confirm = () => true;
   await f.node('workspace-lifecycle-kb').onclick();
   assert.equal(f.view.kbView.scope(), 'workspace');
   assert.equal(f.node('settings-kb-scope').disabled, false);

@@ -917,7 +917,6 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   }
   let harness, ingress, pluginStatus, kb;
   const workspaceKbButton = $('workspace-lifecycle-kb');
-  const globalKbButton = $('settings-global-kb');
   function openKbScope(scope, from) {
     if (!kbAvailable() || (scope === 'workspace' && needsWorkspace())) return;
     if (kb && kb.scope() !== scope) {
@@ -931,7 +930,6 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     return open('kb', {from, kbScope:scope});
   }
   if (workspaceKbButton) workspaceKbButton.onclick = () => openKbScope('workspace', 'workspace-lifecycle-kb');
-  if (globalKbButton) globalKbButton.onclick = () => openKbScope('global', returnFocus);
   const workspaceLifecycle = createWorkspaceLifecycle(state, {rpc, onChange,
     canOpenMerge: () => kbAvailable() && state.capabilities.has(KB_MERGE),
     onOpenMerge: openWorkspaceMerge});
@@ -2501,7 +2499,6 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     prompts: '提示词', tools: '工具', system: '系统', archive: '已归档工作区', kb: '资料库'};
   function renderTabs(tabs = availableTabs()) {
     if (workspaceKbButton) workspaceKbButton.hidden = needsWorkspace() || !tabs.includes('kb');
-    if (globalKbButton) globalKbButton.hidden = !tabs.includes('kb');
     if (!tabs.includes(activeTab)) activeTab = tabs.includes('provider') ? 'provider' : tabs[0] ?? 'provider';
     if (activeTab !== 'runtime') harness?.lockRuntime();
     const entry = $('settings-btn');
@@ -2564,11 +2561,15 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       &&state.workspaceLifecycle?.revision===expected.revision&&state.workspaceLifecycle?.lifecycle==='active';
     // Unlike normal tab activation, navigation alone must preserve an existing
     // editor or merge draft and must not refresh a previously selected global KB.
+    // A first merge visit has no user-selected scope to preserve; start on the
+    // workspace so the merge actions match the workspace lifecycle entry.
+    const hadKb = !!kb;
     if(!openSettingsShell('workspace-lifecycle-merge'))return false;
     hasOpened=true;activeTab='kb';renderTabs();revealActiveTab('kb');renderDirty();scrollSettingsTop();
     void withVisiblePanel('kb', ()=>{
       if(!valid())return;
       const view = kb;
+      if(!hadKb && view.scope()!=='workspace') view.selectScope('workspace');
       if(view.scope()!=='workspace') {
         status('settings-kb-status','当前显示全局资料库。切换到工作区后可查看合并选项；已有填写内容保留，归档仍须另行确认。');
         $('settings-kb-scope')?.focus?.();return;

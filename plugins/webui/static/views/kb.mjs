@@ -70,7 +70,7 @@ function confidenceDelta(value) {
 }
 
 export function createKbView(state, {rpc, onStatus = (value, kind) => status('settings-kb-status', value, kind)} = {}) {
-  const initialScope = () => hostKbOnly(state) ? 'global' : 'workspace';
+  const initialScope = () => 'global';
   let scope = initialScope(), summary = null, categories = [], tags = [], items = [], searchHits = [];
   let selected = null, grants = [], loaded = false, busy = null, sequence = 0;
   let authorityGeneration = 0, grantRequest = 0, grantAction = 0;

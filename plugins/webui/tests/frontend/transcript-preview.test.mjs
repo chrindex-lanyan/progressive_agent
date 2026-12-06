@@ -77,20 +77,107 @@ test('discard a speculative result on reversal and retry a broken adjacent page 
   assert.equal(pre.textContent,'bcd');
 });
 
-test('tool args and results have separate anchors; cancel on scope or removal',async()=>{
+test('one tool disclosure loads the result first, marks dual truncation, and keeps a call-only fallback',async()=>{
   const f=fixture(), call={arguments_truncated:true,function:{name:'file_read',arguments:'{}'}};
-  const [args,result]=f.add(toolCard(doc,{source:{event_id:'call'},call,index:11,result:{event_id:'result',body_truncated:true,message:{content:'{}'}}},f.options));
-  const first=fold(args,true);assert.deepEqual(f.reads[0].params,{session_id:'s',event_id:'call',section:'tool_arguments',tool_call_index:11});
-  const second=fold(result,true);assert.deepEqual(f.reads[1].params,{session_id:'s',event_id:'result',section:'body'});
-  assert.equal(f.reads[0].signal.aborted,true);
-  f.reads[0].resolve(payload('late args'));await first;assert.equal(box(args).textContent,'');
+  const [card]=f.add(toolCard(doc,{source:{event_id:'call'},call,index:11,result:{event_id:'result',body_truncated:true,message:{content:'{}'}}},f.options));
+  assert.equal(card.open,false,'new tool cards start collapsed');
+  const content=card.children[1];
+  const callBox=content.children.find(child=>child.dataset.toolPart==='call');
+  const resultBox=content.children.find(child=>child.dataset.toolPart==='result');
+  const first=fold(card,true);
+  assert.deepEqual(f.reads[0].params,{session_id:'s',event_id:'result',section:'body'});
+  assert.equal(f.reads.length,1);
+  assert.equal(card.open,true);
+  assert.equal(callBox.textContent,'{}','truncated call args keep their bounded preview');
+  assert.match(content.textContent,/参数预览已截断，完整参数不可由此展开/);
+  f.root.replaceChildren();f.preview.sync();assert.equal(f.reads[0].signal.aborted,true);
+  f.reads[0].resolve(payload('late result'));await first;assert.equal(resultBox.textContent,'');
+  const callOnly={arguments_truncated:true,function:{name:'file_read',arguments:'{}'}};
+  const [argsCard]=f.add(toolCard(doc,{source:{event_id:'call-2'},call:callOnly,index:12},f.options));
+  const second=fold(argsCard,true);
+  assert.deepEqual(f.reads[1].params,{session_id:'s',event_id:'call-2',section:'tool_arguments',tool_call_index:12});
   f.root.replaceChildren();f.preview.sync();assert.equal(f.reads[1].signal.aborted,true);
-  f.reads[1].resolve(payload('late result'));await second;assert.equal(box(result).textContent,'');
+  f.reads[1].resolve(payload('late args'));await second;assert.equal(argsCard.children[1].children[0].textContent,'');
   const [thinking]=f.add(messageNode(doc,assistant,f.options));
   const third=fold(thinking,true);selectSession(f.state,{id:'s'});f.preview.sync();
   f.reads[2].reject({status:401});await third;
   assert.deepEqual(f.authErrors,[]);assert.equal(box(thinking).textContent,'');
   await fold(thinking,true);assert.equal(f.reads.length,3);
+});
+
+test('a truncated call keeps a full-argument path through the one disclosure when the result is complete',async()=>{
+  const f=fixture();
+  const call={arguments_truncated:true,function:{name:'file_read',arguments:'{"path":"doc.txt"}'}};
+  const [card]=f.add(toolCard(doc,{source:{event_id:'args-call'},call,index:7,result:{event_id:'args-result',message:{content:'{"ok":true}'}}},f.options));
+  assert.equal(card.open,false,'new tool cards start collapsed');
+  assert.equal(card.dataset.lazyPreview,'true');
+  const content=card.children[1];
+  const callBox=content.children.find(child=>child.dataset.toolPart==='call');
+  const resultBox=content.children.find(child=>child.dataset.toolPart==='result');
+  assert.equal(content.children.length,2,'no second disclosure or truncation note is needed');
+  assert.equal(callBox.className,'transcript-expanded-text');
+  assert.equal(callBox.hidden,true);
+  assert.match(resultBox.textContent,/"ok": true/);
+  const pending=fold(card,true);
+  assert.deepEqual(f.reads[0].params,{session_id:'s',event_id:'args-call',section:'tool_arguments',tool_call_index:7});
+  assert.equal(f.reads.length,1);
+  await resolve(f,pending,payload('full arguments'));
+  assert.equal(callBox.textContent,'full arguments');
+  assert.match(resultBox.textContent,/"ok": true/);
+});
+
+test('a late truncated result reuses the open disclosure and call viewport',async()=>{
+  const f=fixture();
+  const call={id:'stable-call',function:{name:'file_read',arguments:'{"path":"doc.txt"}'}};
+  const first=toolCard(doc,{source:{event_id:'late-call'},call,index:5},f.options);
+  f.root.append(first);
+  const details=descendants(first).find(node=>node.tagName==='DETAILS');
+  const content=details.children[1];
+  const callBox=content.children.find(child=>child.dataset.toolPart==='call');
+  details.open=true;details.dispatch('toggle');
+  assert.equal(f.reads.length,0);
+  callBox.scrollTop=37;callBox.focus();
+  const result={event_id:'late-result',body_truncated:true,message:{role:'tool',tool_call_id:'stable-call',content:'{}'}};
+  const updated=toolCard(doc,{source:{event_id:'late-call'},call,index:5,result},f.options,first);
+  assert.equal(updated,first);
+  assert.equal(descendants(first).find(node=>node.tagName==='DETAILS'),details);
+  assert.equal(details.open,true);
+  assert.equal(details.children[1],content);
+  assert.equal(content.children.find(child=>child.dataset.toolPart==='call'),callBox);
+  assert.equal(callBox.scrollTop,37);
+  assert.equal(callBox.focused,true);
+  assert.equal(details.dataset.lazyPreview,'true');
+  assert.equal(f.reads.length,1);
+  assert.deepEqual(f.reads[0].params,{session_id:'s',event_id:'late-result',section:'body'});
+  f.preview.release();
+  assert.equal(f.reads[0].signal.aborted,true);
+});
+
+test('a late truncated result converts a call preview without clearing the call node',async()=>{
+  const f=fixture();
+  const call={id:'swap-call',arguments_truncated:true,function:{name:'file_read',arguments:'{"path":"doc.txt"}'}};
+  const first=toolCard(doc,{source:{event_id:'swap-call'},call,index:9},f.options);
+  f.root.append(first);
+  const details=descendants(first).find(node=>node.tagName==='DETAILS');
+  const content=details.children[1];
+  const callBox=content.children.find(child=>child.dataset.toolPart==='call');
+  details.open=true;
+  const firstRead=details.dispatch('toggle');
+  assert.deepEqual(f.reads[0].params,{session_id:'s',event_id:'swap-call',section:'tool_arguments',tool_call_index:9});
+  await resolve(f,firstRead,payload('full args'));
+  assert.equal(callBox.textContent,'full args');
+  const result={event_id:'swap-result',body_truncated:true,message:{role:'tool',tool_call_id:'swap-call',content:'{}'}};
+  const updated=toolCard(doc,{source:{event_id:'swap-call'},call,index:9,result},f.options,first);
+  assert.equal(updated,first);
+  assert.equal(descendants(first).find(node=>node.tagName==='DETAILS'),details);
+  assert.equal(details.open,true);
+  assert.equal(details.children[1],content);
+  assert.equal(content.children.find(child=>child.dataset.toolPart==='call'),callBox);
+  assert.match(callBox.textContent,/"path": "doc.txt"/,'bounded arguments replace the released preview on the same node');
+  assert.equal(f.reads.length,2);
+  assert.deepEqual(f.reads[1].params,{session_id:'s',event_id:'swap-result',section:'body'});
+  f.preview.release();
+  assert.equal(f.reads[1].signal.aborted,true);
 });
 
 test('reject oversized or inconsistent windows and route only current 401',async()=>{

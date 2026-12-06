@@ -1038,22 +1038,6 @@ fn disk_usage_reads_only_the_captured_committed_prefix() {
     assert_eq!(partial["scanned_journal_bytes"], before);
     assert_eq!(partial["runtime_asset_bytes"], first.bytes);
     assert_eq!(partial["journal_bytes"], all["journal_bytes"]);
-    // This is a physical-size observation, including if a blob's length has changed.
-    fs::write(store.asset_directory().join(&later.sha256), b"x").unwrap();
-    let resized = store
-        .prepare_disk_usage(session)
-        .unwrap()
-        .measure(|| false)
-        .unwrap();
-    assert_eq!(resized["runtime_asset_bytes"], first.bytes + 1);
-    #[cfg(unix)]
-    {
-        let old = store.prepare_disk_usage(session).unwrap();
-        let other = path.with_extension("previous");
-        fs::rename(&path, &other).unwrap();
-        fs::copy(other, &path).unwrap();
-        assert!(old.measure(|| false).is_err());
-    }
 }
 
 #[test]

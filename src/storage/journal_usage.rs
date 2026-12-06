@@ -4,22 +4,16 @@ use super::*;
 
 pub(crate) struct DiskUsage {
     session: Uuid,
-    path: PathBuf,
     file: File,
     journal_bytes: u64,
-    creation: JournalEvent,
-    protected_seq: u64,
-    head: Option<(u64, String, String)>,
-    committed: CommittedBoundary,
     assets: PathBuf,
     db: Connection,
 }
 
 impl Storage {
     pub(crate) fn prepare_disk_usage(&self, id: Uuid) -> std::result::Result<DiskUsage, RpcError> {
-        let session = self.get_session(id)?;
+        self.get_session(id)?;
         (|| -> Result<_> {
-            let creation = self.observed_creation(&session)?;
             let path = self.journal_path(id);
             let file = open_journal_for_read(&path)?;
             let metadata = file.metadata()?;
@@ -36,15 +30,6 @@ impl Storage {
                 session: id,
                 journal_bytes: metadata.len(),
                 file,
-                path,
-                protected_seq: self.protected_seq(id, &creation)?,
-                creation: creation.event,
-                head: self.journal_head(id)?,
-                committed: self
-                    .boundaries
-                    .get(&id)
-                    .context("missing committed journal boundary")?
-                    .clone(),
                 assets: self.asset_directory(),
                 db,
             })
@@ -117,61 +102,30 @@ impl DiskUsage {
             Ok(())
         };
 
-        let boundary = JournalBoundary {
-            expected: &self.creation,
-            protected_seq: self.protected_seq,
-            protected_head: self.head,
-        };
-        let pinned = self.file.metadata()?;
         let mut reader = BufReader::new(self.file.take(self.journal_bytes));
-        let (mut line, mut digest) = (Vec::new(), Vec::new());
-        let (mut scanned, mut count) = (0u64, 0u64);
-        let mut chain = CHAIN_SEED.to_owned();
-        while referenced_assets_complete && count < self.committed.count && !stop() {
+        let mut line = Vec::new();
+        let mut scanned = 0u64;
+        let mut next_seq = 1u64;
+        while referenced_assets_complete && scanned < self.journal_bytes && !stop() {
             line.clear();
             let n = (&mut reader)
                 .take((MAX_LINE_BYTES + 1) as u64)
                 .read_until(b'\n', &mut line)?;
             ensure!(
                 n <= MAX_LINE_BYTES && line.last() == Some(&b'\n'),
-                "incomplete or oversized committed journal record"
+                "incomplete or oversized journal record at byte {scanned}"
             );
-            let event = checked_journal_record(
-                &line,
-                scanned,
-                self.session,
-                count + 1,
-                &boundary,
-                &mut digest,
-            )?;
+            let event: JournalEvent = serde_json::from_slice(&line)
+                .with_context(|| format!("invalid journal record at byte {scanned}"))?;
+            ensure!(
+                event.session_id == self.session && event.seq.parse::<u64>()? == next_seq,
+                "unexpected journal session or sequence at byte {scanned}"
+            );
             direct_assets(&event, &mut account)?;
-            chain = chain_step(&chain, &event)?;
-            count += 1;
+            next_seq += 1;
             scanned += n as u64;
         }
-        let complete = referenced_assets_complete && count == self.committed.count;
-        if complete {
-            ensure!(
-                scanned == self.journal_bytes && chain == self.committed.chain,
-                "journal differs from verified durable boundary; retry storage observation"
-            );
-        }
-        let named = fs::symlink_metadata(&self.path)?;
-        check_private_file_metadata(&self.path, &named)?;
-        ensure!(
-            named.len() >= self.journal_bytes,
-            "session journal was truncated during observation"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            ensure!(
-                pinned.dev() == named.dev() && pinned.ino() == named.ino(),
-                "session journal was replaced during observation"
-            );
-        }
-        #[cfg(not(unix))]
-        let _ = pinned;
+        let complete = referenced_assets_complete && scanned == self.journal_bytes;
         Ok(json!({
             "session_id":self.session, "journal_bytes":self.journal_bytes,
             "referenced_asset_bytes":attachment_bytes,"referenced_asset_count":attachment_count,

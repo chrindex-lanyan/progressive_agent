@@ -1860,49 +1860,6 @@ struct JournalBoundary<'a> {
     protected_head: Option<(u64, String, String)>,
 }
 
-fn checked_journal_record(
-    line: &[u8],
-    offset: u64,
-    session_id: Uuid,
-    expected_seq: u64,
-    boundary: &JournalBoundary<'_>,
-    digest_buffer: &mut Vec<u8>,
-) -> Result<JournalEvent> {
-    let event: JournalEvent = serde_json::from_slice(line)
-        .with_context(|| format!("invalid complete journal line at byte {offset}"))?;
-    validate_event(&event, digest_buffer)?;
-    ensure!(
-        event.session_id == session_id && !event.event_id.is_nil(),
-        "journal identity mismatch at byte {offset}"
-    );
-    let seq: u64 = event.seq.parse().context("invalid journal sequence")?;
-    ensure!(
-        seq == expected_seq && event.seq == seq.to_string(),
-        "noncontiguous or noncanonical journal sequence at byte {offset}"
-    );
-    ensure!(!event.kind.is_empty(), "empty journal event type");
-    chrono::DateTime::parse_from_rfc3339(&event.created_at).context("invalid event timestamp")?;
-    // Validate every complete record before touching a later incomplete tail.
-    if seq == 1 {
-        ensure!(
-            serde_json::to_value(&event)? == serde_json::to_value(boundary.expected)?,
-            "journal event differs from persisted operation"
-        );
-    } else {
-        ensure!(event.kind != "session.created", "duplicate creation event");
-    }
-    if let Some((head_seq, id, digest)) = &boundary.protected_head
-        && seq == *head_seq
-    {
-        ensure!(
-            event.event_id.to_string() == *id
-                && event_digest_into(&event, digest_buffer)? == *digest,
-            "acknowledged journal receipt differs from history"
-        );
-    }
-    Ok(event)
-}
-
 // Identity uniqueness must be checked by the visitor: the recovery reader uses
 // a set; observation verifies membership and the unique committed sequence.
 fn visit_journal(
@@ -1951,14 +1908,39 @@ fn visit_journal(
             quarantine_tail(path, offset, &line)?;
             break;
         }
-        let event = checked_journal_record(
-            &line,
-            offset,
-            session_id,
-            expected_seq,
-            &boundary,
-            &mut digest_buffer,
-        )?;
+        let event: JournalEvent = serde_json::from_slice(&line)
+            .with_context(|| format!("invalid complete journal line at byte {offset}"))?;
+        validate_event(&event, &mut digest_buffer)?;
+        ensure!(
+            event.session_id == session_id && !event.event_id.is_nil(),
+            "journal identity mismatch at byte {offset}"
+        );
+        let seq: u64 = event.seq.parse().context("invalid journal sequence")?;
+        ensure!(
+            seq == expected_seq && event.seq == seq.to_string(),
+            "noncontiguous or noncanonical journal sequence at byte {offset}"
+        );
+        ensure!(!event.kind.is_empty(), "empty journal event type");
+        chrono::DateTime::parse_from_rfc3339(&event.created_at)
+            .context("invalid event timestamp")?;
+        // Validate every complete record before touching a later incomplete tail.
+        if seq == 1 {
+            ensure!(
+                serde_json::to_value(&event)? == serde_json::to_value(boundary.expected)?,
+                "journal event differs from persisted operation"
+            );
+        } else {
+            ensure!(event.kind != "session.created", "duplicate creation event");
+        }
+        if let Some((head_seq, id, digest)) = &boundary.protected_head
+            && seq == *head_seq
+        {
+            ensure!(
+                event.event_id.to_string() == *id
+                    && event_digest_into(&event, &mut digest_buffer)? == *digest,
+                "acknowledged journal receipt differs from history"
+            );
+        }
         let end = offset
             .checked_add(count as u64)
             .context("journal offset overflow")?;

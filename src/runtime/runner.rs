@@ -791,7 +791,11 @@ impl RuntimeService {
                     Ok((inputs, document_sources))
                 })
                 .await?;
-            step.document_sources = document_sources;
+            step.document_sources = document_sources
+                || self
+                    .history_access
+                    .get()
+                    .is_some_and(|access| access.has_selected_documents(session));
             let automation_inputs = inputs.iter().map(|i| i.id).collect::<Vec<_>>();
             self.db(move |s| s.automation_start_inputs(session, &automation_inputs, run))
                 .await?;

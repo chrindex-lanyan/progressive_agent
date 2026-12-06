@@ -60,7 +60,7 @@ pub(crate) use attachment_grants::DocumentGrantRead;
 mod asset_grants;
 #[cfg(target_os = "linux")]
 pub(crate) use asset_grants::AssetParticipant;
-pub(crate) use asset_grants::{AssetGrant, AssetSourceKey};
+pub(crate) use asset_grants::{AssetGrant, AssetSourceKey, AssetSourceKind};
 #[cfg(target_os = "linux")]
 mod workbench_assets;
 #[cfg(target_os = "linux")]

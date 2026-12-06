@@ -60,12 +60,8 @@ pub(crate) enum ReadTarget {
     SessionArtifacts,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SelectedAsset {
-    pub(crate) source: crate::storage::AssetSourceKey,
-    pub(crate) expected_sha256: String,
-}
+mod selected;
+pub(crate) use selected::SelectedAsset;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -242,8 +238,7 @@ impl SourcePermission {
                     && s.selected.as_ref().is_none_or(|item| {
                         s.target == ReadTarget::SessionArtifacts
                             && s.source_workspace_id.is_none()
-                            && item.source.ordinal < 128
-                            && !item.source.source_id.is_nil()
+                            && item.valid_source()
                             && crate::document_uploads::sha256_valid(&item.expected_sha256)
                     })
                     && s.source_workspace_id

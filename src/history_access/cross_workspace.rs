@@ -193,9 +193,7 @@ impl HistoryAccess {
         self.sources_scoped(workspace, consumer, target, frozen)?
             .into_iter()
             .filter(|permission| matches!(permission, SourcePermission::Session(p) if p.session_id == source
-                && p.selected.as_ref().is_none_or(|item| artifact.is_some_and(|args|
-                    item.source.source_id == args.event_id && usize::from(item.source.ordinal) == args.artifact_index
-                        && item.expected_sha256 == args.expected_sha256))))
+                && p.selected.as_ref().is_none_or(|item| artifact.is_some_and(|args| item.matches_artifact(args)))))
             .max_by_key(|p| matches!(p, SourcePermission::Session(s) if s.selected.is_some()))
             .ok_or_else(|| denied("session_history_grant_required"))
     }

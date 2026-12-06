@@ -193,20 +193,24 @@ export function createSessionDocuments(state,{rpc,documentNodes,onChange=()=>{},
       if(entry.grantItem===sourceKey(item)&&entry.recipient.trim().toLowerCase()===consumer){entry.grantItem=null;entry.recipient='';}
     },'已授予只读下载权限。');
   }
-  const modelItem=item=>state.capabilities.has('grant.session_artifacts.selected')&&item.source?.kind==='tool_artifact'&&item.media_type==='text/plain; charset=utf-8';
+  const modelItem=item=>state.capabilities.has('grant.session_artifacts.selected')&&(item.document?!!item.consumed_by:
+    item.source?.kind==='tool_artifact'&&item.media_type==='text/plain; charset=utf-8');
   async function allowModel(entry,item){
-    if(!grantLive(entry)||entry.grantBusy||!entry.assets?.includes(item)||!modelItem(item))return;
+    if(!grantLive(entry)||entry.grantBusy||!(entry.assets?.includes(item)||entry.items.includes(item))||!modelItem(item))return;
     const consumer=entry.recipient.trim().toLowerCase(),source=entry.ctx.session_id;
     if(!uploadId(consumer)||consumer===source){entry.grantStatus='请输入同一工作区内另一活动会话的 UUID。';change(entry);return;}
     return grantAction(entry,async isCurrent=>{
-      const selected={source:item.source,expected_sha256:item.reference.sha256};
+      const selected=item.document?{source:{kind:'input_document',document_id:item.document.document_id},expected_sha256:item.document.asset.sha256}
+        :{source:item.source,expected_sha256:item.reference.sha256};
       const result=await rpc.call('grant.grant',{target:'session_artifacts',scopes:['read'],
         source_session_id:source,consumer_session_id:consumer,selected});
       const grant=result?.grants?.[0];
       if(!uploadId(grant?.grant_id)||grant.source_session_id!==source||grant.consumer_session_id!==consumer
-        ||grant.selected?.expected_sha256!==selected.expected_sha256||!sameSource(grant.selected.source,item.source))throw Error('模型授权不匹配');
+        ||grant.selected?.expected_sha256!==selected.expected_sha256||(item.document
+          ?grant.selected?.source?.document_id!==item.document.document_id||grant.selected.format!==item.document.format
+          :!sameSource(grant.selected.source,item.source)))throw Error('模型授权不匹配');
       if(isCurrent()){entry.grantItem=null;entry.recipient='';}
-    },'已允许接收会话的主模型读取此项。可在接收会话的工具文本产物授权中撤销。');
+    },'已允许接收会话的主模型读取此项。可在接收会话的历史读取授权中撤销。');
   }
   async function revokeGrant(entry,grant){
     if(!grantLive(entry)||entry.grantBusy||!entry.grants.includes(grant))return;

@@ -397,20 +397,47 @@ impl RuntimeService {
             let deadline = Instant::now() + self.remaining(session, run)?;
             let store = self.store.clone();
             let workspace = self.workspace_gate.clone();
+            let access = self.history_access.get().cloned();
             tokio::task::spawn_blocking(move || {
                 let document = tools.document_inspect_id(&args)?.ok_or_else(|| {
                     crate::tools::ToolError::new("document_attachment_unavailable", false)
                 })?;
-                let bound = with_document_store(&store, &cancel, deadline, |store, check| {
-                    store.bind_consumed_input_document(session, document, check)
-                })?;
+                let (bound, shared) =
+                    with_document_store(&store, &cancel, deadline, |store, check| {
+                        let selected = match &access {
+                            Some(a) => a.discovered_document(session, document)?,
+                            None => None,
+                        };
+                        let owner = selected.as_ref().map_or(session, |(source, _)| *source);
+                        let bound = store.bind_consumed_input_document(owner, document, check)?;
+                        if selected
+                            .as_ref()
+                            .is_some_and(|(_, digest)| *digest != bound.document.asset.sha256)
+                        {
+                            return Err(crate::document_uploads::unavailable());
+                        }
+                        Ok((bound, selected))
+                    })?;
                 let source = bound.clone();
                 let read = Box::new(move |cancel: &CancellationToken, deadline| {
                     let lease = workspace.execute().map_err(|_| {
                         crate::tools::ToolError::new("document_attachment_unavailable", false)
                     })?;
                     let bytes = with_document_store(&store, cancel, deadline, |store, check| {
-                        store.read_bound_input_document(&source, check)
+                        store.read_bound_input_document(&source, &|| {
+                            check()?;
+                            if let Some(selected) = &shared
+                                && access
+                                    .as_ref()
+                                    .ok_or_else(crate::document_uploads::unavailable)?
+                                    .discovered_document(session, document)?
+                                    .as_ref()
+                                    != Some(selected)
+                            {
+                                return Err(crate::document_uploads::unavailable());
+                            }
+                            Ok(())
+                        })
                     })?;
                     Ok((bytes, lease))
                 });

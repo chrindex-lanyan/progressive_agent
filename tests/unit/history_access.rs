@@ -296,3 +296,48 @@ fn session_history_records_are_bounded_and_never_restore_authority() {
             .is_err()
     );
 }
+
+#[test]
+fn model_input_document_requires_discovery_and_current_item_authority() {
+    let access = HistoryAccess::default();
+    let [creator, workspace, consumer, source, document] = std::array::from_fn(|_| Uuid::new_v4());
+    let digest = "a".repeat(64);
+    let permission: SourcePermission = serde_json::from_value(serde_json::json!({
+        "target":"session_artifacts","session_id":source,"selected":{
+            "source":{"kind":"input_document","document_id":document},
+            "expected_sha256":digest,"format":"pdf"}}))
+    .unwrap();
+    let grant = access
+        .grant_for(
+            creator,
+            workspace,
+            consumer,
+            permission.clone(),
+            access.prepare_generation().unwrap(),
+        )
+        .unwrap();
+    access
+        .load_dependencies(workspace, consumer, Default::default())
+        .unwrap();
+    assert!(
+        access
+            .discovered_document(consumer, document)
+            .unwrap()
+            .is_none()
+    );
+    access
+        .load_dependencies(workspace, consumer, [permission].into())
+        .unwrap();
+    assert_eq!(
+        access.discovered_document(consumer, document).unwrap(),
+        Some((source, digest))
+    );
+    assert!(
+        access
+            .discovered_document(consumer, Uuid::new_v4())
+            .unwrap()
+            .is_none()
+    );
+    access.revoke(creator, grant.grant_id).unwrap();
+    assert!(access.discovered_document(consumer, document).is_err());
+}

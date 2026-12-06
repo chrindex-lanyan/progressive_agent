@@ -2188,7 +2188,7 @@ impl Core {
                 if params.get("selected").is_some_and(Value::is_null) {
                     return Err(RpcError::invalid_params("selected must identify one asset"));
                 }
-                let args: HistoryGrantArgs = object(params.clone())?;
+                let mut args: HistoryGrantArgs = object(params.clone())?;
                 if !matches!(args.target.as_str(), "session_history" | "session_artifacts") || args.scopes.is_empty()
                     || args.scopes.iter().any(|scope| scope != "read")
                     || args.consumer_session_id == args.source_session_id {
@@ -2212,15 +2212,11 @@ impl Core {
                 }
                 store.validate_history_grant_source(args.consumer_session_id, workspace)?;
                 store.validate_history_grant_source(args.source_session_id, source_workspace)?;
-                if let Some(item) = &args.selected {
+                if let Some(item) = &mut args.selected {
                     if args.target != "session_artifacts" || args.source_workspace_id.is_some() {
                         return Err(RpcError::invalid_params("selected assets require a same-workspace model artifact grant"));
                     }
-                    let (asset, _) = store.verified_asset_source(args.source_session_id, &item.source, &item.expected_sha256,
-                        &|| history.check_document_grant_generation(generation, &[args.consumer_session_id,args.source_session_id]))?;
-                    if asset.media_type != "text/plain; charset=utf-8" {
-                        return Err(RpcError::invalid_params("selected model artifact must contain UTF-8 tool text"));
-                    }
+                    item.verify(&store, args.source_session_id, &|| history.check_document_grant_generation(generation, &[args.consumer_session_id,args.source_session_id]))?;
                 }
                 Some((args,creator,workspace,generation))
             } else { None };

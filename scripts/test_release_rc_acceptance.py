@@ -46,6 +46,7 @@ def _base_files() -> dict[str, tuple[bytes, int]]:
         "plugins/python-deepseek/run.py": (b"# stdlib plugin\n", 0o644),
         "plugins/python-documents/run.py": (b"# document plugin\n", 0o644),
         "plugins/python-documents/requirements.txt": (b"pypdf==7.0.0\n", 0o644),
+        "scripts/setup_documents.py": (b"# optional setup\n", 0o644),
         "plugins/python-pdf-preview/run.py": (b"# pdf preview worker\n", 0o644),
     }
 

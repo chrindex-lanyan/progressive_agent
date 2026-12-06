@@ -65,6 +65,7 @@ REQUIRED_FILES = (
     "plugins/python-deepseek/run.py",
     "plugins/python-documents/run.py",
     "plugins/python-documents/requirements.txt",
+    "scripts/setup_documents.py",
     "plugins/python-pdf-preview/run.py",
 )
 EXECUTABLE_FILES = frozenset({"progressive-agent", "plugins/webui/webui"})

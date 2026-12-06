@@ -1010,7 +1010,7 @@ def _readme_text(ctx: BuildContext) -> str:
 - progressive-agent：核心宿主进程。
 - plugins/python-deepseek/：Python 3 DeepSeek 预置插件，标准库实现模型传输与 Search，使用已有官方 API Key。
 - PDF、DOCX、XLSX、PPTX 可在 WebUI 点“下载到本机打开”，由浏览器下载到当前设备，用本机默认应用打开。
-- 内置单页预览按需安装。在运行预览插件的 Linux 主机上执行 `python3 scripts/setup_documents.py pdf` 或 `python3 scripts/setup_documents.py office`，检查命令并确认。PDF 使用 Poppler、GI/Cairo 和 bubblewrap，Office 另外使用 LibreOffice。可通过 `PA_OFFICE_PREVIEW_HOME` 指定兼容的外置 LibreOffice。
+- 内置单页预览按需安装。在运行预览插件的 Linux 主机上执行 `python3 scripts/setup_documents.py pdf` 或 `python3 scripts/setup_documents.py office`，检查命令并确认。PDF 使用 Poppler、GI/Cairo 和 bubblewrap，Office 另外使用 LibreOffice。如需使用自备 LibreOffice，部署者可设置 `PA_OFFICE_PREVIEW_HOME`，并在受管 WebUI 的 `[ingress].env_allowlist` 中加入同名变量。
 - 模型读取和编辑文档可用 `python3 scripts/setup_documents.py tools` 安装包内清单中的 Python 库。Core 会使用当前账号的插件虚拟环境，`tools.document_python` 可指定其他解释器。
 - plugins/webui/webui：Rust 正式 WebUI 预置插件，静态资源已嵌入可执行文件；这是唯一的预置 UI。
 - config/example.toml：示例配置。

@@ -73,7 +73,7 @@ def main() -> int:
         return 1
     print("安装命令已完成。请重启工作台，再从 WebUI 打开一份文档。")
     if feature == "office":
-        print("Office 页面预览需要兼容的 LibreOffice。也可用 PA_OFFICE_PREVIEW_HOME 指定已有的解包目录。")
+        print("Office 页面预览需要兼容的 LibreOffice。自备安装可设置 PA_OFFICE_PREVIEW_HOME；受管 WebUI 还需在 [ingress].env_allowlist 中加入同名变量。")
     return 0
 
 

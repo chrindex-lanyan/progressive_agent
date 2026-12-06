@@ -7,11 +7,11 @@
 | 域 | P0（门禁/阻断） | P1（高优功能/数据/挂死） | P2（中优缺陷/性能/体验） | P3（有效清理项） | 剩余合计 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1. 构建、脚本与验证门禁 | 0 | 0 | 0 | 0 | 0 |
-| 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（3 项） | 1 |
-| 3. Runtime、Provider 与团队 | 0 | 0 | 1 | 1 组（3 项） | 2 |
-| 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| 5. KB、历史授权与 WebUI | 0 | 0 | 0 | 1 组（1 项） | 1 |
-| **合计** | **0** | **0** | **1** | **4 组（8 项）** | **5** |
+| 2. Core、存储与 Workbench | 0 | 0 | 0 | 1 组（1 项） | 1 |
+| 3. Runtime、Provider 与团队 | 0 | 0 | 1 | 1 组（2 项） | 2 |
+| 4. 工具、沙箱、SSH 与预览插件 | 0 | 0 | 0 | 0 | 0 |
+| 5. KB、历史授权与 WebUI | 0 | 0 | 0 | 0 | 0 |
+| **合计** | **0** | **0** | **1** | **2 组（3 项）** | **3** |
 
 > 标有 `［减法优先］` 或与 Tier 3 战略瘦身重叠的项，请先对照 [架构评审：过度防御与过度设计](architecture-review.md) 与 [Tier 3 战略瘦身蓝图](tier3-slimming-plan.md)，避免为即将退役的模块（如 KB 合并/重型 Team/JSONL 双写）做无效返工。
 
@@ -27,8 +27,10 @@
 
 ### 2.2 Core、存储持久化、Workbench 与接入传输（`DEF-CORE`）
 
-#### `[P3] DEF-CORE-07` 有效清理项（3 项）
-- **`Defer`**（3 项）：`transcript_event` 单条缓存切卡重扫；`session.metadata`/`session.list` 补 `archived_at`/`retention` 与 `src/workspaces*.rs` `Mutex::lock().unwrap()`；`ingress.settings.save/reset` 冲突补 `current_revision_token`。
+<a id="p3-def-core-07-有效清理项3-项"></a>
+
+#### `[P3] DEF-CORE-07` 工作台内部锁（1 项）
+工作台的内部进程表和注册表还有 `Mutex::lock().unwrap()`。当前记录的是持锁代码 panic 后的进程恢复取舍，没有在普通使用中复现数据丢失。任何后续改动须给出具体持锁调用和恢复语义。切换聊天卡、归档信息和设置修订标记已交付，证据见本页下方。
 
 ---
 
@@ -36,28 +38,35 @@
 
 #### `[P2] DEF-RT-19` 长任务持续写读时 Core 的常驻内存增长
 
-同一个 Linux release worker 在一个会话里反复提交输入、执行真实 `file.read`、取得模型回执并压缩。同一 306 回合负载上，正式修复版的末点空闲 RSS 从 1,196.7 降到 990.4 MiB，末段回合中位耗时从 6.09 降至 3.57 秒。新版在第 118、246、306 回合为 329.1、856.0、990.4 MiB，仍在增长，部分中档状态暖读变慢。本批将工具权限重复读量减少约 3.8%，单条读取的另一候选因末段响应与常驻量权衡暂缓。当前任务追踪业务状态、临时构建与分配器保留各自的贡献。[本批候选对照](implementation/harness-memory-and-latency.md#team-prefix-dec06)。验收沿用同一负载，同时比对增长曲线、实际读写与回合延迟。[持续运行的测量记录](implementation/harness-memory-and-latency.md#long-run-growth)
+相同的 306 个真实工具回合上，固定存储线程后，最后一次空闲 RSS 由 1,226 降至 388 MiB，峰值由 1,311 降至 395 MiB。最后 60 回合平均用时由 5.15 降至 5.00 秒。第 118 至 306 轮的平均增量仍有 1.36 MiB/轮。后续以普通请求的磁盘读取与更长同负载曲线检验平台期。[完整测量与边界](implementation/harness-memory-and-latency.md#serialized-runtime-store)
 
-#### `[P3] DEF-RT-18` 延后项（3 项）
-- **`Defer`**（3 项）：`TA-005` 黑板共享读锁、`TA-006` 成员暂停/更新/删除接口、[runner.rs:1144,1214](../src/runtime/runner.rs#L1144) 抢占白耗 `rounds_started`。
+#### `[P3] DEF-RT-18` 冻结的团队候选（2 项）
+`TA-005` 是黑板共享读锁，`TA-006` 是成员暂停、更新和删除。默认个人黑板和现有成员观测继续验收。成员执行扩展与存量处置仍见[协作保留范围](tier3-slimming-plan.md#s3-team-retirement)。
 
 ---
 
 ### 2.4 工具、沙箱与插件（`DEF-TOOL`）
 
-#### `[P3] DEF-TOOL-11` 延后项（1 项）
-- **`Defer`**（1 项）：[plugins/python-documents/run.py:1009](../plugins/python-documents/run.py#L1009) C 级 fd 1 重定向。
+#### `DEF-TOOL-11` 文档协议输出已修复
+文档插件为 JSONL 协议保留独立输出，底层库直接写 fd 1 的诊断进入 stderr。原生输出回归和真实格式用例共 51 项通过。[文档插件](../plugins/python-documents/run.py)
 
 ---
 
 ### 2.5 KB、历史授权与 WebUI（`DEF-KB` / `DEF-UI`）
 
-#### `[P3] DEF-UI-07` 残余清理项（1 项）
-- **待 `S-2` 取舍**（1 项）：[容量摘要](../plugins/webui/static/views/kb.mjs#L494-L504)与[合并预览](../plugins/webui/static/views/kb.mjs#L3888-L3897)的百分比依赖字节配额。若按[S-2 瘦身范围](tier3-slimming-plan.md)退役，随对应 PR 验收，不另改显示；明确保留时再统一格式。
+#### `DEF-UI-07` 容量显示已修复
+全局或工作区库及合并预览均显示精确字节数和最多四位有效数字的比例。实际配额、合并行为和退休取舍沿用现有契约。[容量显示](../plugins/webui/static/views/kb.mjs)
 
 ---
 
 ## 3. 本轮已修复并验证记录（2026-11-30）
+
+### 2026-12-06 Linux 日常开发入口与数据读取
+
+- 会话列表和详情返回一致的归档时间和保留截止日。设置并发保存冲突返回实际修订标记，可供重新读取和保存使用。[会话生命周期](../src/storage/lifecycle.rs) · [接入设置](../src/core.rs)
+- 在自动目标快照与发出模型请求间提交新输入，会退回尚未执行的轮次。后续人工请求不携带已抢占的目标提示。原快照保留供审计及回放。[目标运行](../src/runtime/runner.rs) · [回归](../tests/unit/runtime/goal.rs)
+- 两张实际聊天卡交替重读，重复读取量由每次约 48.4 MB 降至 25.5 KB。全量核验继续保护变化的日志。[实测](implementation/harness-memory-and-latency.md#switch-transcript-cards)
+- 前端移除仅用于测试的便利函数、无调用方的字段表和重复源代码断言。五处能力判断共用同一比较逻辑，相关 188 项原有行为回归通过。[前端入口](../plugins/webui/static/views/team.mjs)
 
 ### 2026-12-06 成员收件、团队黑板和资料库启动
 

@@ -38,6 +38,9 @@ import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 installFieldHelp();
 installPaneResizers();
 const state=createState(),rpc=createRpc(undefined,{workspace:()=>state.workbench?state.workspaceId:undefined});
+const diskUsagePanel=$('session-disk-usage');
+const diskUsageRefresh=$('session-disk-refresh');
+let diskUsageEpoch, diskUsageRequest;
 const workbenchClient=createWorkbenchClient(rpc);
 const tabDrafts=browserTabWorkspaceDrafts();
 const feedback=createOperationFeedback(state,document,$('operation-feedback'));
@@ -60,7 +63,7 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   }}).bind();
 let rendering=false;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionId();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();kbModelGrants.render();jobs.render();automations.render();progress.render();goal.render();plan.sync();blackboard.sync();usage.render();settings.sync();syncTeam();syncInspectorHint();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();kbModelGrants.render();jobs.render();automations.render();progress.render();goal.render();plan.sync();blackboard.sync();usage.render();settings.sync();syncTeam();syncInspectorHint();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
 function onError(error,target='chat-status',{login=false}={}){
   const node=$(target);
   if(node)node.title=errorDiagnostic(error);
@@ -453,7 +456,7 @@ async function bootstrap(){
 function logoutLocal(){
   hostInfoRequest++;
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;
-  $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();documentUploads.clear();sessionDocuments.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionId();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';$('composer-document-files').value='';
+  $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();documentUploads.clear();sessionDocuments.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';$('composer-document-files').value='';
   permission.sync();goal.render();plan.sync();blackboard.sync();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();syncInspectorHint();kbModelGrants.render();
   $('app-view').hidden=true;$('login-view').hidden=false;$('token-input').value='';$('composer-input').value='';$('prompt-override').value='';
   $('session-search').value='';workspace.search('');navigation.close();sidebar.reset();
@@ -544,11 +547,48 @@ function syncSessionAuthorization(){
   const available=['root-grants','ssh-grants','history-grants'].some(id=>!$(id).hidden);
   if(panel.hidden===available)panel.hidden=!available;
 }
-function syncSessionId(){
+function syncSessionManagement(){
   const input=$('manage-session-id'),id=state.authenticated?(state.session?.id??''):'';
   if(input.value!==id){input.value=id;status('copy-session-id-status','');}
   $('copy-session-id').disabled=!id;
+  const hidden=!id||!state.capabilities.has('session.disk_usage');
+  if(diskUsageEpoch!==state.epoch||diskUsagePanel.hidden!==hidden){
+    diskUsageEpoch=state.epoch;
+    diskUsageRequest=null;
+    diskUsagePanel.open=false;
+    diskUsagePanel.hidden=hidden;
+    diskUsageRefresh.disabled=false;
+    status('session-disk-status','');
+  }
 }
+
+function diskMiB(bytes){
+  if(bytes===0)return '0 MiB';
+  if(bytes<1048576)return '不足 1 MiB';
+  return Math.round(bytes/1048576).toLocaleString('zh-CN')+' MiB';
+}
+
+async function readSessionDiskUsage(){
+  if(diskUsagePanel.hidden||!diskUsagePanel.open||diskUsageRequest)return;
+  const ctx=context(state);
+  diskUsageRequest=ctx;
+  diskUsageRefresh.disabled=true;
+  status('session-disk-status','正在统计…');
+  try{
+    const usage=await rpc.call('session.disk_usage',{session_id:ctx.session_id});
+    if(diskUsageRequest!==ctx||!current(state,ctx))return;
+    status('session-disk-status','已统计 '+diskMiB(usage.estimated_bytes)
+      +' · 日志 '+diskMiB(usage.journal_bytes)+' · 附件与工具成果 '+diskMiB(usage.referenced_asset_bytes)
+      +'（'+usage.referenced_asset_count+' 个文件，已去重）');
+  }catch(error){
+    if(diskUsageRequest===ctx&&current(state,ctx))onError(error,'session-disk-status');
+  }finally{
+    if(diskUsageRequest===ctx){diskUsageRequest=null;diskUsageRefresh.disabled=false;}
+  }
+}
+
+diskUsagePanel.ontoggle=readSessionDiskUsage;
+diskUsageRefresh.onclick=readSessionDiskUsage;
 $('copy-session-id').onclick=async()=>{
   const input=$('manage-session-id'),id=input.value,ctx=context(state);
   if(!id||!current(state,ctx)||ctx.session_id!==id)return;

@@ -1476,12 +1476,10 @@ impl ExportService {
         }
         let store = self.store.clone();
         self.spawn_io(move || {
-            let previous = {
-                store
-                    .lock()
-                    .map_err(|_| storage_error())?
-                    .event_status(session, operation)?
-            };
+            let previous = store
+                .lock()
+                .map_err(|_| storage_error())?
+                .visit_export_journal(session, Some(operation), drop)?;
             if let Some(event) = previous {
                 let _ = previous_identity(&event, session, None)?;
                 Ok(

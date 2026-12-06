@@ -977,3 +977,875 @@ details[open]>summary{margin-bottom:8px}
   .composer-attachment-panel,.composer-attachment-feedback{max-height:20dvh}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}.pane-resizer::after{transition:none}}
+
+
+/* ==========================================================================
+   Material-inspired visual layer, appended last.
+   The legacy rules above stay byte-for-byte intact because frontend tests and
+   browser smoke checks pin their literal selectors and geometry. Everything
+   below is scoped to html[data-style="material-design"] and only composes the
+   existing Alabaster / Obsidian tokens with Material geometry, state layers,
+   single-source elevation, a 2px corner system and graphite primary actions.
+   No hex literals, gradients, textures, external fonts or inline styles.
+   ========================================================================== */
+
+:root[data-style="material-design"]{
+  --font-sans:"Roboto","Noto Sans",-apple-system,BlinkMacSystemFont,"Inter","SF Pro Text","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC","Microsoft YaHei","Segoe UI",system-ui,sans-serif;
+  --topbar-h:48px;
+  --radius-xs:2px;
+  --radius-sm:2px;
+  --radius-md:2px;
+  --radius-lg:2px;
+}
+
+/* Material buttons: outlined by default, filled graphite primary, ghost icons. */
+:root[data-style="material-design"] button{
+  min-height:40px;
+  border:1px solid var(--line-strong);
+  border-radius:var(--radius-sm);
+  background:transparent;
+  color:var(--text);
+  font-size:var(--text-sm);
+  font-weight:500;
+  line-height:1.25;
+  letter-spacing:.01em;
+  box-shadow:none;
+  transition:background-color var(--duration) var(--ease),border-color var(--duration) var(--ease),color var(--duration) var(--ease),box-shadow var(--duration) var(--ease);
+}
+:root[data-style="material-design"] button:hover:not(:disabled){
+  background:var(--state-hover);
+  border-color:var(--line-strong);
+  color:var(--text-strong);
+  box-shadow:none;
+}
+:root[data-style="material-design"] button:active:not(:disabled){
+  background:var(--state-pressed);
+  border-color:var(--line-strong);
+  color:var(--text-strong);
+  box-shadow:none;
+}
+:root[data-style="material-design"] button:disabled{
+  background:transparent;
+  border-color:var(--line);
+  color:var(--muted);
+  box-shadow:none;
+  cursor:not-allowed;
+}
+:root[data-style="material-design"] button.primary{
+  background:var(--blue-fill);
+  border-color:var(--blue-fill);
+  color:var(--on-fill);
+  font-weight:500;
+  box-shadow:var(--shadow-sm);
+}
+:root[data-style="material-design"] button.primary:hover:not(:disabled){
+  background:var(--fill-hover);
+  border-color:var(--fill-hover);
+  color:var(--on-fill);
+  box-shadow:var(--shadow-md);
+}
+:root[data-style="material-design"] button.primary:active:not(:disabled){
+  background:var(--blue-fill);
+  border-color:var(--blue-fill);
+  color:var(--on-fill);
+  box-shadow:var(--shadow-sm);
+}
+:root[data-style="material-design"] button.primary:disabled{
+  background:var(--soft);
+  border-color:var(--line);
+  color:var(--muted);
+  box-shadow:none;
+}
+:root[data-style="material-design"] button.danger:not(:disabled){
+  background:transparent;
+  border-color:var(--danger-line);
+  color:var(--danger);
+  box-shadow:none;
+}
+:root[data-style="material-design"] button.danger:hover:not(:disabled){
+  background:var(--danger-bg);
+  border-color:var(--danger-line);
+  color:var(--danger);
+  box-shadow:none;
+}
+:root[data-style="material-design"] button:focus-visible{
+  outline:2px solid var(--focus);
+  outline-offset:2px;
+  background:var(--state-hover);
+}
+:root[data-style="material-design"] button.primary:focus-visible{
+  background:var(--fill-hover);
+  color:var(--on-fill);
+}
+:root[data-style="material-design"] button.danger:focus-visible{
+  background:var(--danger-bg);
+  color:var(--danger);
+}
+
+/* Ghost navigation, list rows and text controls share the same state layer. */
+:root[data-style="material-design"] :is(.session-item,.app-menu button,.settings-tab,.settings-collapse-all,.inspector-nav>button,.inspector-extra-tabs button,.section-tabs button,.workbench-project-row button,.workbench-branch-actions button,[data-workspace-sessions] li button){
+  background:transparent;
+  border-color:transparent;
+  border-radius:var(--radius-sm);
+  box-shadow:none;
+}
+:root[data-style="material-design"] :is(.session-item,.app-menu button,.settings-tab,.settings-collapse-all,.inspector-nav>button,.inspector-extra-tabs button,.section-tabs button,.workbench-project-row button,.workbench-branch-actions button,[data-workspace-sessions] li button):hover:not(:disabled){
+  background:var(--state-hover);
+  border-color:transparent;
+  color:var(--text-strong);
+  box-shadow:none;
+}
+:root[data-style="material-design"] .session-item.is-selected,
+:root[data-style="material-design"] [data-workspace-sessions] li button[aria-current=page],
+:root[data-style="material-design"] .settings-tab[aria-selected="true"],
+:root[data-style="material-design"] .inspector-nav button.is-active,
+:root[data-style="material-design"] .inspector-nav button[aria-selected="true"],
+:root[data-style="material-design"] .section-tabs button[aria-selected="true"]{
+  background:var(--tint);
+  border-color:transparent;
+  color:var(--blue);
+  box-shadow:none;
+}
+:root[data-style="material-design"] .session-item.is-selected:active,
+:root[data-style="material-design"] .settings-tab[aria-selected="true"]:active{
+  background:var(--state-pressed);
+}
+:root[data-style="material-design"] :is(.session-item,.app-menu button,.settings-tab,.settings-collapse-all,.inspector-nav>button,.inspector-extra-tabs button,.section-tabs button,.workbench-project-row button,.workbench-branch-actions button,[data-workspace-sessions] li button):focus-visible{
+  outline:2px solid var(--focus);
+  outline-offset:2px;
+  background:var(--state-hover);
+  border-color:transparent;
+  color:var(--text-strong);
+}
+
+/* Dense tool rails keep their compact padding while still gaining the
+   Material corner, state layer and keyboard focus treatment. */
+:root[data-style="material-design"] .workbench-sidebar-head .workbench-icon,
+:root[data-style="material-design"] .workbench-project-actions button{
+  width:28px;
+  height:28px;
+  min-height:28px;
+  padding:0;
+  border-radius:var(--radius-sm);
+}
+:root[data-style="material-design"] .workbench-branch-actions button{
+  min-height:28px;
+  padding:3px 8px;
+}
+:root[data-style="material-design"] [data-workspace-sessions] li button{
+  min-height:32px;
+  padding:5px 8px;
+}
+:root[data-style="material-design"] .inspector-extra-tabs button{
+  min-height:28px;
+  padding:4px;
+}
+:root[data-style="material-design"] .inspector-nav>button{
+  min-height:30px;
+  padding:5px 4px;
+}
+:root[data-style="material-design"] .inspector-nav[data-unified="true"] button{
+  min-height:30px;
+  padding:6px 4px;
+}
+:root[data-style="material-design"] :is(.settings-model-toggle,.settings-delete,.settings-executor-toggle,.settings-models-head button,.settings-provider-actions button,.settings-add-model,.settings-provider-toggle,.settings-cancel-new,.settings-clear-credentials,.settings-discovery-open,.run-actions button){
+  min-height:32px;
+  padding:4px 9px;
+}
+
+/* Round 40px ghost icon buttons; topbar controls stay pinned at 34px. */
+:root[data-style="material-design"] .icon-button{
+  display:inline-grid;
+  place-items:center;
+  width:40px;
+  height:40px;
+  min-height:40px;
+  padding:0;
+  border-color:transparent;
+  border-radius:50%;
+  background:transparent;
+  box-shadow:none;
+  line-height:1;
+}
+:root[data-style="material-design"] .icon-button:hover:not(:disabled){
+  background:var(--state-hover);
+  border-color:transparent;
+  box-shadow:none;
+}
+:root[data-style="material-design"] .icon-button:active:not(:disabled){
+  background:var(--state-pressed);
+  border-color:transparent;
+  box-shadow:none;
+}
+:root[data-style="material-design"] .session-nav-actions .icon-button{
+  display:inline-flex;
+  width:auto;
+  height:auto;
+  min-height:40px;
+  padding:0 12px;
+  border-color:var(--line-strong);
+  border-radius:var(--radius-sm);
+  background:transparent;
+}
+
+/* Text fields get a 2px corner and a calm, non-layout-shifting accent ring. */
+:root[data-style="material-design"] :is(input:not([type=checkbox]):not([type=radio]),textarea,select),
+:root[data-style="material-design"] .settings-dialog :is(input:not([type=checkbox]):not([type=radio]),select){
+  border:1px solid var(--field-line);
+  border-radius:var(--radius-sm);
+  background:var(--field-bg);
+  color:var(--text);
+  box-shadow:none;
+  transition:border-color var(--duration) var(--ease),box-shadow var(--duration) var(--ease),background-color var(--duration) var(--ease);
+}
+:root[data-style="material-design"] :is(input,textarea,select):focus{
+  outline:0;
+  border-color:var(--focus);
+  box-shadow:0 0 0 2px var(--focus-ring);
+}
+:root[data-style="material-design"] :is(input,textarea,select):focus-visible{
+  outline:2px solid var(--focus);
+  outline-offset:1px;
+  border-color:var(--focus);
+  box-shadow:none;
+}
+:root[data-style="material-design"] :focus-visible{
+  outline:2px solid var(--focus);
+  outline-offset:2px;
+}
+:root[data-style="material-design"] :is(input[type=checkbox],input[type=radio]):focus{
+  box-shadow:none;
+}
+:root[data-style="material-design"] :is(input[type=checkbox],input[type=radio]):focus-visible{
+  outline:2px solid var(--focus);
+  outline-offset:2px;
+  box-shadow:none;
+}
+
+/* App bar and shell keep their exact height and pane widths. */
+:root[data-style="material-design"] .topbar{
+  position:relative;
+  z-index:8;
+  height:var(--topbar-h);
+  background:var(--canvas);
+  border-bottom:1px solid var(--line-soft);
+  box-shadow:var(--shadow-sm);
+}
+:root[data-style="material-design"] .topbar #sidebar-toggle,
+:root[data-style="material-design"] .app-menu-root .app-menu-btn{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  flex:none;
+  width:34px;
+  height:34px;
+  min-height:34px;
+  max-height:34px;
+  padding:0;
+  border:1px solid transparent;
+  border-radius:50%;
+  background:transparent;
+  color:var(--text);
+  font-size:19px;
+  line-height:1;
+  box-shadow:none;
+}
+:root[data-style="material-design"] .topbar #sidebar-toggle:hover:not(:disabled),
+:root[data-style="material-design"] .app-menu-root .app-menu-btn:hover:not(:disabled){
+  background:var(--state-hover);
+  border-color:transparent;
+  color:var(--text-strong);
+  box-shadow:none;
+}
+:root[data-style="material-design"] .topbar #sidebar-toggle:active:not(:disabled),
+:root[data-style="material-design"] .app-menu-root .app-menu-btn:active:not(:disabled){
+  background:var(--state-pressed);
+}
+:root[data-style="material-design"] .brand-mark,
+:root[data-style="material-design"] .brand-mark.small{
+  border-radius:var(--radius-sm);
+}
+:root[data-style="material-design"] .sidebar,
+:root[data-style="material-design"] .session-sidebar-head{
+  background:var(--canvas);
+  border-color:var(--line-soft);
+}
+:root[data-style="material-design"] .chat,
+:root[data-style="material-design"] .composer{
+  background:var(--paper);
+}
+:root[data-style="material-design"] .inspector{
+  background:var(--soft);
+  border-color:var(--line-soft);
+}
+:root[data-style="material-design"] .login-shell{
+  background:var(--canvas);
+}
+:root[data-style="material-design"] .login-card{
+  border:1px solid var(--line-soft);
+  border-radius:var(--radius-sm);
+  background:var(--card-bg);
+  box-shadow:var(--shadow-lg);
+}
+:root[data-style="material-design"] .connection{
+  border-color:var(--line-soft);
+  background:var(--soft);
+}
+
+/* Compact history toolbar: outlined text paging, filled live return. */
+:root[data-style="material-design"] .transcript-navigation{
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:6px;
+  min-width:0;
+  max-width:100%;
+  padding:6px 16px;
+  border-bottom:1px solid var(--line-soft);
+  background:var(--soft);
+  box-shadow:var(--shadow-sm);
+  font-size:12px;
+}
+:root[data-style="material-design"] .transcript-navigation button{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  flex:0 1 auto;
+  min-width:0;
+  height:36px;
+  min-height:36px;
+  padding:0 12px;
+  border:1px solid var(--line-strong);
+  border-radius:var(--radius-sm);
+  background:transparent;
+  color:var(--text);
+  font-size:12px;
+  font-weight:500;
+  line-height:1;
+  box-shadow:none;
+  transition:background-color var(--duration) var(--ease),border-color var(--duration) var(--ease),color var(--duration) var(--ease),box-shadow var(--duration) var(--ease);
+}
+:root[data-style="material-design"] .transcript-navigation button:hover:not(:disabled){
+  background:var(--state-hover);
+  border-color:var(--line-strong);
+  color:var(--text-strong);
+  box-shadow:none;
+}
+:root[data-style="material-design"] .transcript-navigation button:active:not(:disabled){
+  background:var(--state-pressed);
+}
+:root[data-style="material-design"] .transcript-navigation .history-nav-button{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  height:36px;
+  min-height:36px;
+  padding:0 12px;
+  border-radius:var(--radius-sm);
+  font-weight:500;
+}
+:root[data-style="material-design"] .transcript-navigation .history-older::before{
+  content:"↑";
+  display:inline-block;
+  margin-inline-end:6px;
+  font-size:13px;
+  line-height:1;
+  color:currentColor;
+}
+:root[data-style="material-design"] .transcript-navigation .history-latest::before{
+  content:"↓";
+  display:inline-block;
+  margin-inline-end:6px;
+  font-size:13px;
+  line-height:1;
+  color:currentColor;
+}
+:root[data-style="material-design"] .transcript-navigation .history-latest{
+  background:var(--blue-fill);
+  border-color:var(--blue-fill);
+  color:var(--on-fill);
+  box-shadow:var(--shadow-sm);
+}
+:root[data-style="material-design"] .transcript-navigation .history-latest:hover:not(:disabled){
+  background:var(--fill-hover);
+  border-color:var(--fill-hover);
+  color:var(--on-fill);
+  box-shadow:var(--shadow-md);
+}
+:root[data-style="material-design"] .transcript-navigation .history-latest:active:not(:disabled){
+  background:var(--blue-fill);
+  border-color:var(--blue-fill);
+  color:var(--on-fill);
+  box-shadow:var(--shadow-sm);
+}
+:root[data-style="material-design"] .transcript-navigation button[aria-disabled="true"]{
+  background:transparent;
+  border-color:var(--line);
+  color:var(--muted);
+  opacity:.62;
+  box-shadow:none;
+  cursor:default;
+}
+:root[data-style="material-design"] .transcript-navigation button:focus-visible{
+  outline:2px solid var(--focus);
+  outline-offset:2px;
+  background:var(--state-hover);
+  color:var(--text-strong);
+}
+:root[data-style="material-design"] .transcript-navigation .history-latest:focus-visible{
+  background:var(--fill-hover);
+  border-color:var(--fill-hover);
+  color:var(--on-fill);
+}
+/* Keep aria-disabled paging controls inert through hover, press and keyboard
+   focus. The final rule intentionally outranks the generic hover/focus layers
+   and the filled history-latest state, preserving the clear focus outline. */
+:root[data-style="material-design"] .transcript-navigation .history-nav-button[aria-disabled="true"],
+:root[data-style="material-design"] .transcript-navigation button[aria-disabled="true"]{
+  background:transparent;
+  border-color:var(--line);
+  color:var(--muted);
+  opacity:.62;
+  box-shadow:none;
+  cursor:default;
+}
+:root[data-style="material-design"] .transcript-navigation .history-nav-button[aria-disabled="true"]:hover,
+:root[data-style="material-design"] .transcript-navigation .history-nav-button[aria-disabled="true"]:active,
+:root[data-style="material-design"] .transcript-navigation button[aria-disabled="true"]:hover,
+:root[data-style="material-design"] .transcript-navigation button[aria-disabled="true"]:active{
+  background:transparent;
+  border-color:var(--line);
+  color:var(--muted);
+  opacity:.62;
+  box-shadow:none;
+  cursor:default;
+}
+:root[data-style="material-design"] .transcript-navigation .history-nav-button[aria-disabled="true"]:focus-visible,
+:root[data-style="material-design"] .transcript-navigation button[aria-disabled="true"]:focus-visible{
+  outline:2px solid var(--focus);
+  outline-offset:2px;
+  background:transparent;
+  border-color:var(--line);
+  color:var(--muted);
+  opacity:.62;
+  box-shadow:none;
+  cursor:default;
+}
+:root[data-style="material-design"] .transcript-navigation .muted{
+  flex:1 1 12rem;
+  min-width:0;
+  margin:0;
+  color:var(--muted);
+  line-height:1.45;
+  white-space:normal;
+}
+
+/* Material cards: flat 1dp surfaces, 2px corners, no decorative left rails. */
+:root[data-style="material-design"] .msg-row.tool-card,
+:root[data-style="material-design"] .msg-row.msg-tool{
+  width:100%;
+  max-width:var(--measure-chat);
+  margin:0 auto 8px;
+  padding:10px 14px;
+  border:1px solid var(--line-soft);
+  border-inline-start:1px solid var(--line-soft);
+  border-radius:var(--radius-sm);
+  background:var(--card-bg);
+  box-shadow:var(--shadow-sm);
+  font-size:12.5px;
+  text-align:start;
+}
+:root[data-style="material-design"] .tool-card-title{
+  min-width:0;
+  font-size:13px;
+  font-weight:500;
+  line-height:1.4;
+  color:var(--text-strong);
+}
+:root[data-style="material-design"] .tool-card-meta{
+  gap:4px 6px;
+  margin:3px 0 0;
+}
+:root[data-style="material-design"] .tool-card-controls{
+  position:relative;
+  display:flex;
+  align-items:flex-start;
+  flex-wrap:wrap;
+  gap:4px 8px;
+  min-width:0;
+  margin-top:4px;
+  padding-top:44px;
+}
+:root[data-style="material-design"] .tool-card-controls details,
+:root[data-style="material-design"] .tool-fold{
+  min-width:0;
+  flex:0 0 auto;
+}
+:root[data-style="material-design"] .tool-card-controls details[open],
+:root[data-style="material-design"] .tool-fold[open]{
+  flex:1 0 100%;
+}
+:root[data-style="material-design"] .tool-card-controls details>summary{
+  position:absolute;
+  top:0;
+  left:0;
+  z-index:1;
+}
+:root[data-style="material-design"] .tool-card-controls details:nth-of-type(2)>summary{
+  left:48px;
+}
+:root[data-style="material-design"] .tool-card-controls details:not([open])>pre{
+  display:none;
+}
+:root[data-style="material-design"] .tool-card-controls pre{
+  margin:4px 0 6px;
+  max-height:min(30dvh,16rem);
+  overflow:auto;
+  overscroll-behavior:contain;
+}
+:root[data-style="material-design"] .tool-card-state{
+  font-size:var(--text-xs);
+  color:var(--muted);
+}
+
+/* Tool disclosures keep their accessible label text in the DOM but paint a
+   40px circular control. No display:none is used on the label. */
+:root[data-style="material-design"] .tool-card-controls details>summary,
+:root[data-style="material-design"] summary.fold-icon{
+  display:inline-grid;
+  place-items:center;
+  width:40px;
+  height:40px;
+  min-height:40px;
+  margin:0;
+  padding:0;
+  overflow:hidden;
+  border:1px solid var(--line-soft);
+  border-radius:50%;
+  background:var(--soft);
+  color:transparent;
+  font-size:0;
+  line-height:0;
+  list-style:none;
+  cursor:pointer;
+  box-shadow:none;
+  transition:background-color var(--duration) var(--ease),border-color var(--duration) var(--ease);
+}
+:root[data-style="material-design"] .tool-card-controls details>summary::-webkit-details-marker,
+:root[data-style="material-design"] summary.fold-icon::-webkit-details-marker{
+  display:none;
+}
+:root[data-style="material-design"] .tool-card-controls details>summary::marker,
+:root[data-style="material-design"] summary.fold-icon::marker{
+  content:"";
+}
+:root[data-style="material-design"] .tool-card-controls details>summary::before,
+:root[data-style="material-design"] summary.fold-icon::before{
+  content:"▾";
+  display:block;
+  color:var(--muted-strong);
+  font-size:18px;
+  line-height:1;
+  transform:rotate(0deg);
+  transition:transform var(--duration) var(--ease),color var(--duration) var(--ease);
+}
+:root[data-style="material-design"] .tool-card-controls details[open]>summary::before,
+:root[data-style="material-design"] .tool-fold[open]>summary.fold-icon::before,
+:root[data-style="material-design"] details[open]>summary.fold-icon::before{
+  transform:rotate(180deg);
+}
+/* The two independent folds stay separate for lazy loading, but advertise
+   their kind before a click: {} for call arguments, an arrow for the result.
+   There is no extra corner chevron; open is carried by the tinted surface and
+   the accent icon colour, while unknown kinds keep the original ▾ fallback. */
+:root[data-style="material-design"] details[data-fold-kind="call"]>summary.fold-icon::before{
+  content:"{}";
+  font-family:var(--font-mono);
+  font-size:14px;
+  font-weight:600;
+  line-height:1;
+  letter-spacing:-.08em;
+  transform:none;
+}
+:root[data-style="material-design"] details[data-fold-kind="result"]>summary.fold-icon::before{
+  content:"↳";
+  font-size:20px;
+  font-weight:500;
+  line-height:1;
+  transform:none;
+}
+:root[data-style="material-design"] details[data-fold-kind="call"][open]>summary.fold-icon::before,
+:root[data-style="material-design"] details[data-fold-kind="result"][open]>summary.fold-icon::before{
+  color:var(--blue);
+  transform:none;
+}
+:root[data-style="material-design"] .tool-card-controls details[open]>summary,
+:root[data-style="material-design"] details[open]>summary.fold-icon{
+  background:var(--tint);
+  border-color:var(--line);
+}
+:root[data-style="material-design"] .tool-card-controls details>summary:hover,
+:root[data-style="material-design"] summary.fold-icon:hover{
+  background:var(--tint);
+  border-color:var(--line);
+}
+:root[data-style="material-design"] .tool-card-controls details>summary:active,
+:root[data-style="material-design"] summary.fold-icon:active{
+  background:var(--state-pressed);
+  border-color:var(--line);
+}
+:root[data-style="material-design"] .tool-card-controls details>summary:focus-visible,
+:root[data-style="material-design"] summary.fold-icon:focus-visible{
+  outline:2px solid var(--focus);
+  outline-offset:2px;
+  background:var(--tint);
+  border-color:var(--line);
+}
+
+/* Thinking uses the same quiet text disclosure language, not a second card. */
+:root[data-style="material-design"] .message-reasoning{
+  margin:0 0 12px;
+  border:0;
+  background:transparent;
+}
+:root[data-style="material-design"] .message-reasoning>summary{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  min-height:36px;
+  margin:0 0 4px;
+  padding:0 10px;
+  border:1px solid transparent;
+  border-radius:var(--radius-sm);
+  background:transparent;
+  color:var(--muted-strong);
+  font-size:12px;
+  font-weight:500;
+  line-height:1.25;
+  list-style:none;
+  box-shadow:none;
+  transition:background-color var(--duration) var(--ease),border-color var(--duration) var(--ease),color var(--duration) var(--ease);
+}
+:root[data-style="material-design"] .message-reasoning>summary::-webkit-details-marker{
+  display:none;
+}
+:root[data-style="material-design"] .message-reasoning>summary::marker{
+  content:"";
+}
+:root[data-style="material-design"] .message-reasoning>summary::before{
+  content:"▸";
+  display:inline-block;
+  color:var(--muted-strong);
+  font-size:13px;
+  line-height:1;
+  transform:rotate(0deg);
+  transition:transform var(--duration) var(--ease);
+}
+:root[data-style="material-design"] .message-reasoning[open]>summary::before{
+  transform:rotate(90deg);
+}
+:root[data-style="material-design"] .message-reasoning>summary:hover{
+  background:var(--state-hover);
+  color:var(--text-strong);
+}
+:root[data-style="material-design"] .message-reasoning>summary:active{
+  background:var(--state-pressed);
+}
+:root[data-style="material-design"] .message-reasoning>summary:focus-visible{
+  outline:2px solid var(--focus);
+  outline-offset:2px;
+  background:var(--state-hover);
+}
+:root[data-style="material-design"] .reasoning-viewport{
+  border-inline-start:1px solid var(--line-strong);
+  border-radius:0;
+}
+
+/* Common cards, settings surfaces, menus and dialogs share one elevation set. */
+:root[data-style="material-design"] :is(.cards>li,.settings-provider,.usage-metric,.question-card,.tool-artifact,.settings-discovery-item,.workbench-management,.workbench-current,.input-image,.preview,#preview-box){
+  border:1px solid var(--line-soft);
+  border-radius:var(--radius-sm);
+  background:var(--card-bg);
+  box-shadow:var(--shadow-sm);
+}
+:root[data-style="material-design"] :is(.settings-default,.settings-model,.settings-executor,.settings-readonly,.settings-detected-item,.settings-skill-extra,.settings-thinking-mapping,.settings-toggle-group,.settings-prompt-view,.settings-kb-relation-base){
+  border:1px solid var(--line-soft);
+  border-radius:var(--radius-sm);
+  background:var(--soft);
+}
+:root[data-style="material-design"] .settings-thinking-mapping{
+  background:var(--paper);
+}
+:root[data-style="material-design"] .settings-kb-graph-canvas{
+  border:1px solid var(--line);
+  border-radius:var(--radius-sm);
+  background:var(--kb-graph-bg);
+  box-shadow:var(--shadow-sm);
+}
+:root[data-style="material-design"] .app-menu,
+:root[data-style="material-design"] .workbench-name-tooltip,
+:root[data-style="material-design"] .field-help-panel{
+  border:1px solid var(--line-soft);
+  border-radius:var(--radius-sm);
+  background:var(--card-bg);
+  box-shadow:var(--shadow-md);
+}
+:root[data-style="material-design"] dialog,
+:root[data-style="material-design"] .workbench-directory-dialog,
+:root[data-style="material-design"] .workbench-management-dialog,
+:root[data-style="material-design"] .settings-dialog,
+:root[data-style="material-design"] .settings-dialog[open]:not(.settings-discovery-dialog,.team-observer){
+  border:1px solid var(--line-soft);
+  border-radius:var(--radius-sm);
+  box-shadow:var(--shadow-lg);
+}
+:root[data-style="material-design"] .settings-dialog[open]:not(.settings-discovery-dialog,.team-observer){
+  background:var(--card-bg);
+}
+:root[data-style="material-design"] .settings-dialog::backdrop,
+:root[data-style="material-design"] dialog::backdrop,
+:root[data-style="material-design"] .workbench-directory-dialog::backdrop,
+:root[data-style="material-design"] .workbench-management-dialog::backdrop{
+  background:var(--backdrop);
+  -webkit-backdrop-filter:none;
+  backdrop-filter:none;
+}
+:root[data-style="material-design"] .settings-dialog>.settings-head,
+:root[data-style="material-design"] .settings-dialog>.settings-foot{
+  background:var(--card-bg);
+  border-color:var(--line-soft);
+}
+:root[data-style="material-design"] .settings-dialog>.settings-tabs{
+  background:var(--canvas);
+  border-color:var(--line-soft);
+}
+:root[data-style="material-design"] .settings-dialog>.settings-body{
+  background:var(--paper);
+}
+:root[data-style="material-design"] .settings-tab{
+  border-radius:var(--radius-sm);
+}
+:root[data-style="material-design"] .settings-tab[aria-selected="true"]{
+  background:var(--tint);
+  color:var(--blue);
+  box-shadow:none;
+}
+:root[data-style="material-design"] .inspector-nav{
+  border:1px solid var(--line-soft);
+  border-radius:var(--radius-sm);
+  background:var(--canvas);
+}
+:root[data-style="material-design"] .inspector-nav button{
+  border-radius:var(--radius-sm);
+}
+:root[data-style="material-design"] .inspector-nav button.is-active,
+:root[data-style="material-design"] .inspector-nav button[aria-selected="true"]{
+  background:var(--card-bg);
+  color:var(--text-strong);
+  box-shadow:var(--shadow-sm);
+}
+:root[data-style="material-design"] .field-help-trigger{
+  min-height:22px;
+  padding:1px 8px;
+  border-color:transparent;
+  border-radius:999px;
+  background:transparent;
+  color:var(--muted-strong);
+  box-shadow:none;
+}
+:root[data-style="material-design"] .field-help-trigger:hover:not(:disabled){
+  background:var(--state-hover);
+  border-color:transparent;
+  color:var(--text-strong);
+}
+:root[data-style="material-design"] .badge,
+:root[data-style="material-design"] .status-chip,
+:root[data-style="material-design"] .source{
+  padding:1px 8px;
+  border-radius:999px;
+  font-weight:500;
+}
+
+/* Code, markdown tables and composer controls get the same 2px geometry. */
+:root[data-style="material-design"] :is(pre,.markdown code,.markdown-table,.markdown pre,.settings-prompt-view){
+  border-radius:var(--radius-sm);
+}
+:root[data-style="material-design"] .markdown-table{
+  border-color:var(--line-soft);
+}
+:root[data-style="material-design"] .composer{
+  border-top:1px solid var(--line-soft);
+  box-shadow:none;
+}
+:root[data-style="material-design"] .composer #composer-input{
+  border:1px solid var(--field-line);
+  border-radius:var(--radius-sm);
+  background:var(--field-bg);
+  box-shadow:none;
+}
+:root[data-style="material-design"] .composer #composer-input:focus{
+  border-color:var(--focus);
+  box-shadow:0 0 0 2px var(--focus-ring);
+}
+:root[data-style="material-design"] .composer #composer-input:focus-visible{
+  outline:2px solid var(--focus);
+  outline-offset:1px;
+  box-shadow:none;
+}
+:root[data-style="material-design"] .composer-attachment-bar button,
+:root[data-style="material-design"] .composer-attachment-choices button{
+  border-radius:var(--radius-sm);
+}
+:root[data-style="material-design"] .composer-attachment-bar button[aria-expanded="true"],
+:root[data-style="material-design"] .composer-attachment-choices button[aria-expanded="true"]{
+  background:var(--tint);
+  border-color:var(--blue);
+  color:var(--text-strong);
+}
+:root[data-style="material-design"] .composer-attachments>details:not([open])>summary{
+  border:1px solid var(--line-strong);
+  border-radius:var(--radius-sm);
+  background:var(--control-bg);
+  color:var(--text);
+  font-weight:500;
+}
+:root[data-style="material-design"] .composer-attachments>details:not([open])>summary:hover{
+  background:var(--state-hover);
+  border-color:var(--blue);
+}
+:root[data-style="material-design"] .composer-footer button{
+  min-height:40px;
+}
+:root[data-style="material-design"] .composer-footer>.session-pulse{
+  flex:1 1 0;
+  justify-content:center;
+}
+
+/* One compact, wrapping history toolbar at narrow widths. */
+@media(max-width:700px){
+  :root[data-style="material-design"] .inspector-nav button,
+  :root[data-style="material-design"] .inspector-nav[data-unified="true"] button{
+    min-height:36px;
+  }
+  :root[data-style="material-design"] .transcript-navigation{
+    gap:4px;
+    padding:6px var(--pad-x);
+  }
+  :root[data-style="material-design"] .transcript-navigation button{
+    min-width:0;
+    max-width:100%;
+    padding-inline:8px;
+    font-size:11.5px;
+  }
+  :root[data-style="material-design"] .transcript-navigation .muted{
+    flex:1 1 100%;
+    font-size:11px;
+  }
+  :root[data-style="material-design"] .tool-card-controls{
+    width:100%;
+    gap:4px;
+  }
+  :root[data-style="material-design"] .tool-card-title{
+    padding-inline-end:4px;
+  }
+}

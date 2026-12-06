@@ -126,13 +126,16 @@ export function transcriptRows(records) {
   }
   return rows;
 }
-function toolDetails(doc,label,value,key,wasOpen,expand,params) {
-  const details=el(doc,'details');
-  details.dataset.foldKey=key;details.dataset.lazyPreview=String(!!params);
+function toolDetails(doc,label,value,key,wasOpen,expand,params,kind) {
+  const details=el(doc,'details','tool-fold');
+  details.dataset.foldKey=key;details.dataset.lazyPreview=String(!!params);details.dataset.foldKind=kind;
   const box=params?el(doc,'pre','transcript-expanded-text'):
     typeof value==='object'?codePreview(doc,value,'json'):boundedPre(doc,value);
   box.setAttribute('tabindex','0');
-  details.append(el(doc,'summary','',params?label+'（展开读取）':label),box);
+  const summaryLabel=params?label+'（展开读取）':label;
+  const summary=el(doc,'summary','fold-icon',summaryLabel);
+  summary.setAttribute('title',summaryLabel);summary.setAttribute('aria-label',summaryLabel);
+  details.append(summary,box);
   if(params)expand(doc,details,box,params);
   if(wasOpen)details.open=true;
   return details;
@@ -145,6 +148,7 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
   const label=header.children[0]??el(doc,'h3','tool-card-title');
   if(label.textContent!==title)label.textContent=title;
   const controls=previous?.children[1]??el(doc,'div','tool-card-controls');
+  controls.setAttribute('role','group');controls.setAttribute('aria-label','工具调用详情');
   // The call inherits the persisted response that contains it, not an inferred start time.
   const stamps=[transcriptStamp(doc,source,'调用记录'),transcriptStamp(doc,result,'结果记录')].filter(Boolean);
   if(stamps.length){
@@ -161,7 +165,7 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
     // Keep a viewport for an immutable matching event. If capability changes,
     // replace the disclosure without automatically requesting a large section.
     const sameMode=old?.dataset.lazyPreview===String(!!params);
-    return old&&unchanged&&sameMode?old:toolDetails(doc,name,value,key,sameMode&&old.open,expand,params);
+    return old&&unchanged&&sameMode?old:toolDetails(doc,name,value,key,sameMode&&old.open,expand,params,section);
   };
   const sections=[];
   if(call)sections.push(fold('call','调用命令／参数',args,true,expand&&call.arguments_truncated===true&&source

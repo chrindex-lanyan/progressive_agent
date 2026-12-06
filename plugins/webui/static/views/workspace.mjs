@@ -832,7 +832,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const transcript=$('transcript-list');
     if(!historyNavigation&&scroller.parentNode){
       const nav=el(document,'nav','transcript-navigation');nav.setAttribute('aria-label','聊天历史分页');
-      const older=el(document,'button','','更早消息'),latest=el(document,'button','','返回实时');
+      const older=el(document,'button','history-nav-button history-older','更早消息'),latest=el(document,'button','history-nav-button history-latest','返回实时');
       older.type=latest.type='button';older.setAttribute('aria-controls',transcript.id);latest.setAttribute('aria-controls',transcript.id);
       older.onclick=()=>{
         if(older.getAttribute('aria-disabled')==='true')return;

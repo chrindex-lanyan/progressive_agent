@@ -64,7 +64,20 @@ test('tool cards show their source and result stamps without changing fold label
   const folds=descendants(completed).filter(child=>child.tagName==='DETAILS');
   assert.equal(folds[0],callFold);
   assert.equal(callFold.open,true);
-  assert.deepEqual(folds.map(fold=>fold.children[0].textContent),['调用命令／参数','结果']);
+  assert.deepEqual(folds.map(fold=>fold.className),['tool-fold','tool-fold']);
+  assert.deepEqual(folds.map(fold=>fold.dataset.foldKind),['call','result']);
+  const controls=completed.children[1];
+  assert.equal(controls.className,'tool-card-controls');
+  assert.equal(controls.getAttribute('role'),'group');
+  assert.equal(controls.getAttribute('aria-label'),'工具调用详情');
+  const summaries=folds.map(fold=>fold.children[0]);
+  assert.deepEqual(summaries.map(summary=>summary.className),['fold-icon','fold-icon']);
+  assert.deepEqual(summaries.map(summary=>[
+    summary.textContent,summary.getAttribute('title'),summary.getAttribute('aria-label'),
+  ]),[
+    ['调用命令／参数','调用命令／参数','调用命令／参数'],
+    ['结果','结果','结果'],
+  ]);
   assert.deepEqual(badges(toolCard(doc,secondRow)),[
     '调用记录 · 序号 38 · 2026-11-24 18:46:01 UTC+08:00','结果记录 · 序号 43 · 2026-11-24 18:46:03 UTC+08:00',
   ]);

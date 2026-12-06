@@ -45,11 +45,17 @@
   --warn-bg: #fcf6ea;
   --warn-line: #e5cea2;
 
+  /* Material state layers, motion, and single-source elevation (1dp/4dp/16dp). */
+  --state-hover: rgba(17, 17, 19, 0.05);
+  --state-pressed: rgba(17, 17, 19, 0.12);
+  --ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --duration: 160ms;
+
   /* Elevation shadows & modal scrim. */
   --backdrop: rgba(17, 17, 19, 0.42);
-  --shadow-sm: 0 1px 2px rgba(17, 17, 19, 0.05);
-  --shadow-md: 0 8px 24px rgba(17, 17, 19, 0.09);
-  --shadow-lg: 0 22px 64px rgba(17, 17, 19, 0.16);
+  --shadow-sm: 0 1px 3px rgba(17, 17, 19, 0.12), 0 1px 1px rgba(17, 17, 19, 0.08), 0 2px 1px -1px rgba(17, 17, 19, 0.08);
+  --shadow-md: 0 2px 4px -1px rgba(17, 17, 19, 0.14), 0 4px 5px rgba(17, 17, 19, 0.1), 0 1px 10px rgba(17, 17, 19, 0.08);
+  --shadow-lg: 0 8px 10px -5px rgba(17, 17, 19, 0.16), 0 16px 24px 2px rgba(17, 17, 19, 0.1), 0 6px 30px 5px rgba(17, 17, 19, 0.08);
 
   /* Soft dark-slate code blocks & inline syntax previews. */
   --code-bg: #1b1d23;
@@ -115,10 +121,15 @@
   --warn-bg: #2e2518;
   --warn-line: #7a5c2e;
 
+  --state-hover: rgba(255, 255, 255, 0.06);
+  --state-pressed: rgba(255, 255, 255, 0.14);
+  --ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --duration: 160ms;
+
   --backdrop: rgba(8, 8, 10, 0.72);
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42);
-  --shadow-lg: 0 24px 68px rgba(0, 0, 0, 0.58);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.5), 0 1px 1px rgba(0, 0, 0, 0.32), 0 2px 1px -1px rgba(0, 0, 0, 0.24);
+  --shadow-md: 0 2px 4px -1px rgba(0, 0, 0, 0.46), 0 4px 5px rgba(0, 0, 0, 0.34), 0 1px 10px rgba(0, 0, 0, 0.28);
+  --shadow-lg: 0 8px 10px -5px rgba(0, 0, 0, 0.52), 0 16px 24px 2px rgba(0, 0, 0, 0.36), 0 6px 30px 5px rgba(0, 0, 0, 0.28);
 
   --code-bg: #101115;
   --code-text: #e4e7ee;

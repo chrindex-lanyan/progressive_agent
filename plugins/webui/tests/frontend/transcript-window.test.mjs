@@ -130,6 +130,12 @@ test('More history browses all 5×64 tool cards in an oversized transcript page 
   view=createWorkspaceView(state,()=>{},null,null,{loadOlder:controller.loadOlder,showLatest:controller.showLatest});
   await controller.reconcile();
   const [older,latest]=nav.children,transcript=node('transcript-list');
+  assert.match(older.className,/(^|\s)history-nav-button(\s|$)/);
+  assert.match(older.className,/(^|\s)history-older(\s|$)/);
+  assert.match(latest.className,/(^|\s)history-nav-button(\s|$)/);
+  assert.match(latest.className,/(^|\s)history-latest(\s|$)/);
+  assert.equal(older.getAttribute('aria-controls'),'transcript-list');
+  assert.equal(latest.getAttribute('aria-controls'),'transcript-list');
   assert.equal(nav.hidden,false);await older.onclick();assert.deepEqual(requests,['7']);
   assert.equal(transcript.children.length,300);
   const findCalls=()=>transcript.children.filter(row=>row.className.includes('tool-card')).map(row=>{

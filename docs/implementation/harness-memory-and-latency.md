@@ -22,6 +22,8 @@
 
 上述三组 release 都使用同一 SHA-256 `770bc761a798fbeccdfd6433573541b5dc932c9e9d705e54703495d2ced83dc2`，在 Linux Core 的同两颗 vCPU 上运行，数据各自取自独立停库。回环服务没有报 token 用量。这些结果支持滚动续接与原文核对，数十亿至百亿 token 的常驻平台期仍待验证。原始样本和导出验收位于 `tmp/linux-completion-8975w3_2/rolling-public-results.json`、同目录 `releasesteady/` 及 `tmp/rolling-export-recall-qf5aphur/REPORT.md`。
 
+在第二代检查点的同一停库上，另外比较了三个各 8 轮的正式构建运行。有工具的工作轮会重新读取当前团队模式。20 次采样共读 198,297,121 字节，占 worker 逻辑读取的 9.30%，共用时 0.532 秒。采样中可跨调用复用的稳定文件版本为 0/20。操作者可以在运行中切换模式，直接缓存此前一刻的模式会错过这次操作，因此保留现有实现。剩余大头是普通主请求的压缩预检和正式快照仍会取得完整已核验日志。各自还涉及真实旧格式、图像与供应商续接。下一次改动应在同一份历史上同时比较请求正文、读量、峰值和耗时。原始报告为 `tmp/team-prefix-zebi4j7f/REPORT.json`。
+
 <a id="mixed-history-pages"></a>
 
 ### 在真实编码历史中刷新状态和重读聊天页

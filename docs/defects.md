@@ -63,6 +63,8 @@
 
 ### 2026-12-06 Linux 日常开发入口与数据读取
 
+- **长会话摘要中断已修复。** 旧版在第 389 次运行生成摘要后超出自身的计划保存上限。用同一停库的独立副本复现后，`b96ebd4` 又完成了 16 次带文件读取的运行。常驻增长与响应问题继续记在 RT-19。[停库和续跑实测](implementation/harness-memory-and-latency.md#long-session-resume)
+
 - 会话列表和详情返回一致的归档时间和保留截止日。设置并发保存冲突返回实际修订标记，可供重新读取和保存使用。[会话生命周期](../src/storage/lifecycle.rs) · [接入设置](../src/core.rs)
 - 在自动目标快照与发出模型请求间提交新输入，会退回尚未执行的轮次。后续人工请求不携带已抢占的目标提示。原快照保留供审计及回放。[目标运行](../src/runtime/runner.rs) · [回归](../tests/unit/runtime/goal.rs)
 - 两张实际聊天卡交替重读，重复读取量由每次约 48.4 MB 降至 25.5 KB。全量核验继续保护变化的日志。[实测](implementation/harness-memory-and-latency.md#switch-transcript-cards)

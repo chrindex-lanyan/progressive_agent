@@ -786,32 +786,6 @@ async fn document_attachment_tool_reads_consumed_source_without_new_artifact() {
     };
     let mut f = fixture(vec![], RuntimeSettings::default()).await;
     use_document_python(&mut f, python).await;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let cancel = CancellationToken::new();
-    f.runtime
-        .tools
-        .validate_uploaded_document(
-            loaded.format,
-            loaded.bytes.as_ref(),
-            &loaded.sha256,
-            &cancel,
-            deadline,
-        )
-        .await
-        .unwrap();
-    assert!(
-        f.runtime
-            .tools
-            .validate_uploaded_document(
-                loaded.format,
-                loaded.bytes.as_ref(),
-                &"a".repeat(64),
-                &cancel,
-                deadline,
-            )
-            .await
-            .is_err()
-    );
     let original = "  Inspect the attached PDF.\nKeep this spacing. \n";
     let input = {
         let mut store = f.runtime.store.lock().unwrap();

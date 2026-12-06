@@ -138,15 +138,6 @@ impl RuntimeService {
             .filter(|limit| *limit > 0)
     }
 
-    pub(crate) fn document_upload_validator(
-        &self,
-    ) -> Result<(Arc<ToolHost>, crate::workspace_gate::WorkspaceLease), RpcError> {
-        if self.document_upload_limit().is_none() {
-            return Err(document_uploads::unavailable());
-        }
-        Ok((self.tools.clone(), self.workspace_gate.execute()?))
-    }
-
     pub(crate) async fn submit_attachment_sources(
         self: &Arc<Self>,
         session: Uuid,

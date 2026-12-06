@@ -51,6 +51,21 @@ impl DocumentFormat {
         }
     }
 
+    /// Recognize the declared file container without decoding the document's contents.
+    pub(crate) fn matches_container(self, bytes: &[u8]) -> bool {
+        let main = match self {
+            Self::Pdf => return bytes.starts_with(b"%PDF-"),
+            Self::Docx => "word/document.xml",
+            Self::Xlsx => "xl/workbook.xml",
+            Self::Pptx => "ppt/presentation.xml",
+        };
+        let Ok(archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+            return false;
+        };
+        archive.index_for_name("[Content_Types].xml").is_some()
+            && archive.index_for_name(main).is_some()
+    }
+
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "docx" => Some(Self::Docx),

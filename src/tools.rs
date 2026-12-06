@@ -1024,16 +1024,6 @@ mod unsupported {
         pub(crate) fn document_upload_limit(&self) -> Option<usize> {
             None
         }
-        pub(crate) async fn validate_uploaded_document(
-            &self,
-            _: crate::document_uploads::DocumentFormat,
-            _: &[u8],
-            _: &str,
-            _: &CancellationToken,
-            _: std::time::Instant,
-        ) -> Result<(), ToolError> {
-            Err(err("unsupported_platform"))
-        }
         pub(crate) fn document_inspect_id(&self, _: &Value) -> Result<Option<Uuid>, ToolError> {
             Err(err("unsupported_platform"))
         }

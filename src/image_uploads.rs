@@ -4,9 +4,7 @@ use crate::{
     document_uploads::{self, DocumentFormat, DocumentUploadSource, LoadedDocument},
     history_access::HistoryAccess,
     images::{self, InputImageSource, LoadedImage},
-    tools::ToolHost,
     wire::{self, RpcError},
-    workspace_gate::WorkspaceLease,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -20,7 +18,6 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(crate) const CAPABILITY: &str = "session.input.image_uploads";
@@ -244,7 +241,6 @@ enum State {
     Receiving(Vec<u8>),
     Validating {
         decode_id: Uuid,
-        cancel: CancellationToken,
         discarded: bool,
     },
     Ready(ReadyUpload),
@@ -309,11 +305,8 @@ impl Entry {
     // A decoder or a commit still owns its reservation until it settles.
     fn discard(&mut self) -> bool {
         match &mut self.state {
-            State::Validating {
-                discarded, cancel, ..
-            } => {
+            State::Validating { discarded, .. } => {
                 *discarded = true;
-                cancel.cancel();
                 false
             }
             State::Submitting { discarded, .. } => {
@@ -517,21 +510,15 @@ impl Registry {
         }
         let data = std::mem::take(bytes);
         let decode_id = Uuid::new_v4();
-        let cancel = CancellationToken::new();
         entry.state = State::Validating {
             decode_id,
-            cancel: cancel.clone(),
             discarded: false,
         };
         Ok(Finish::Decode(DecodeWork {
             bytes: data,
             digest: entry.sha256.clone(),
             decode_id,
-            cancel,
             format: entry.format,
-            deadline: (now + Duration::from_secs(20))
-                .min(entry.expires)
-                .into_std(),
         }))
     }
 
@@ -778,9 +765,7 @@ struct DecodeWork {
     bytes: Vec<u8>,
     digest: String,
     decode_id: Uuid,
-    cancel: CancellationToken,
     format: Option<DocumentFormat>,
-    deadline: std::time::Instant,
 }
 
 #[derive(Clone)]
@@ -937,8 +922,19 @@ impl Owner {
         let mut lease = self.decode_lease(request, work.decode_id);
         tokio::task::spawn_blocking(move || {
             let outcome = (|| {
-                if images::reference(&work.bytes).sha256 != work.digest {
-                    return Err(invalid());
+                if crate::compaction::digest(&work.bytes) != work.digest {
+                    return Err(request.kind.invalid());
+                }
+                if let Some(format) = work.format {
+                    if !format.matches_container(&work.bytes) {
+                        return Err(Kind::Document.invalid());
+                    }
+                    return Ok(ReadyUpload::Document(LoadedDocument {
+                        upload_id: request.upload_id,
+                        format,
+                        bytes: Arc::new(work.bytes),
+                        sha256: work.digest,
+                    }));
                 }
                 let info = images::inspect(&work.bytes).map_err(|_| invalid())?;
                 Ok(ReadyUpload::Image(LoadedImage {
@@ -951,79 +947,6 @@ impl Owner {
         })
         .await
         .map_err(|_| unavailable())?
-    }
-
-    pub(crate) async fn finish_document(
-        &self,
-        request: Request,
-        tools: Arc<ToolHost>,
-        workspace: WorkspaceLease,
-    ) -> Result<Value, RpcError> {
-        let work = self.with(request.session_id, |registry| {
-            registry.start_decode(self.client, request, Instant::now())
-        })?;
-        let work = match work {
-            Finish::Status(status) => return Ok(status),
-            Finish::Decode(work) => work,
-        };
-        let owner = self.clone();
-        let mut lease = self.decode_lease(request, work.decode_id);
-        let _caller = work.cancel.clone().drop_guard();
-        tokio::spawn(async move {
-            let _workspace = workspace;
-            let format = work.format.ok_or_else(|| Kind::Document.invalid())?;
-            let validation = tools
-                .validate_uploaded_document(
-                    format,
-                    &work.bytes,
-                    &work.digest,
-                    &work.cancel,
-                    work.deadline,
-                )
-                .await;
-            let outcome = if work.cancel.is_cancelled() {
-                Err(error(
-                    wire::NOT_READY,
-                    "document_upload_cancelled",
-                    "document upload validation cancelled",
-                ))
-            } else {
-                validation
-                    .map_err(|problem| match problem.code {
-                        "cancelled" => error(
-                            wire::NOT_READY,
-                            "document_upload_cancelled",
-                            "document upload validation cancelled",
-                        ),
-                        "timeout" => error(
-                            wire::NOT_READY,
-                            "document_upload_timeout",
-                            "document upload validation timed out",
-                        ),
-                        "document_plugin_unavailable"
-                        | "document_sandbox_unavailable"
-                        | "document_python_unsupported"
-                        | "document_dependency_unavailable"
-                        | "document_python_changed" => error(
-                            wire::NOT_READY,
-                            "document_upload_validator_unavailable",
-                            "document upload validator is unavailable",
-                        ),
-                        _ => Kind::Document.invalid(),
-                    })
-                    .map(|()| {
-                        ReadyUpload::Document(LoadedDocument {
-                            upload_id: request.upload_id,
-                            format,
-                            bytes: Arc::new(work.bytes),
-                            sha256: work.digest,
-                        })
-                    })
-            };
-            owner.complete_decode(request, &mut lease, outcome)
-        })
-        .await
-        .map_err(|_| Kind::Document.unavailable())?
     }
 
     pub(crate) fn reserve_submit(
@@ -1626,7 +1549,6 @@ mod tests {
         };
         assert_eq!(registry.decoders_in_use(), 2);
         registry.cancel(client, other, now).unwrap();
-        assert!(doc_work.cancel.is_cancelled());
         assert_eq!(
             registry.decoders_in_use(),
             2,

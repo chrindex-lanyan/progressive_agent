@@ -3204,10 +3204,7 @@ impl Core {
                     .document()
                     .validate()?;
                 match method {
-                    document_uploads::FINISH => {
-                        let (tools, workspace) = self.runtime()?.document_upload_validator()?;
-                        owner.finish_document(request, tools, workspace).await
-                    }
+                    document_uploads::FINISH => owner.finish(request).await,
                     document_uploads::STATUS => owner.status(request),
                     _ => owner.cancel(request),
                 }

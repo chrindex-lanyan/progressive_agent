@@ -265,11 +265,6 @@ impl ToolHost {
         } else {
             std::env::current_dir().map_err(io_error)?.join(workspace)
         };
-        let (document_upload_launch, document_upload_error) =
-            match documents::Launch::freeze(&settings) {
-                Ok(launch) => (Some(launch), None),
-                Err(error) => (None, Some(error.code)),
-            };
         let inner = Arc::new(Inner {
             root_scope: None,
             root_document_read: false,
@@ -279,8 +274,6 @@ impl ToolHost {
             root_alias,
             protection: Arc::default(),
             settings,
-            document_upload_launch,
-            document_upload_error,
             executor_sources,
             host_id: Uuid::new_v4(),
             #[cfg(test)]
@@ -432,8 +425,6 @@ impl ToolHost {
         inner.root_scope = Some(scope);
         inner.root_document_read = document_read;
         inner.root_image_read = image_read;
-        inner.document_upload_launch = None;
-        inner.document_upload_error = None;
         #[cfg(test)]
         {
             // Inherit the fixture override before publishing a weak reference.
@@ -491,39 +482,7 @@ impl ToolHost {
         crate::tools::discovery::executor_view(&self.inner.settings, &self.inner.executor_sources)
     }
     pub(crate) fn document_upload_limit(&self) -> Option<usize> {
-        self.inner.document_upload_launch.as_ref()?;
         Some(self.inner.settings.max_file_bytes.min(documents::MAX_INPUT))
-    }
-
-    pub(crate) async fn validate_uploaded_document(
-        &self,
-        format: crate::document_uploads::DocumentFormat,
-        source: &[u8],
-        expected_sha256: &str,
-        cancel: &CancellationToken,
-        deadline: std::time::Instant,
-    ) -> Result<(), ToolError> {
-        let limit = self.document_upload_limit().ok_or_else(|| {
-            err(self
-                .inner
-                .document_upload_error
-                .unwrap_or("document_plugin_unavailable"))
-        })?;
-        let launch = self
-            .inner
-            .document_upload_launch
-            .as_ref()
-            .expect("available launch");
-        documents::validate_upload(
-            launch,
-            format,
-            source,
-            expected_sha256,
-            limit,
-            cancel,
-            deadline,
-        )
-        .await
     }
 
     pub(crate) fn document_inspect_id(&self, arguments: &Value) -> Result<Option<Uuid>, ToolError> {

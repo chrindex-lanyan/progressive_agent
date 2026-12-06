@@ -158,8 +158,6 @@ struct Inner {
     root_alias: PathBuf,
     protection: Arc<std::sync::RwLock<Protection>>,
     settings: ToolSettings,
-    document_upload_launch: Option<documents::Launch>,
-    document_upload_error: Option<&'static str>,
     executor_sources: BTreeMap<String, &'static str>,
     host_id: Uuid,
     #[cfg(test)]

@@ -2182,6 +2182,14 @@ impl RuntimeService {
         } else {
             None
         };
+        // A validated root-image result carries its own immutable result event ID.
+        // Frozen ordinary messages cannot gain an image from a later append.
+        let needs_image_history = main_view.as_ref().is_none_or(|(_, context, history)| {
+            crate::projection::has_root_image_calls(context)
+                || history
+                    .iter()
+                    .any(|event| event.payload.get("root_image").is_some())
+        });
         let prefix = if let Some((_, _, history)) = &main_view {
             step.skills.verify_selection(history)?;
             match compaction {
@@ -2332,18 +2340,22 @@ impl RuntimeService {
         if let Some(extra) = &auxiliary {
             messages.extend(extra.clone());
         }
-        let image_ids = context_ids.clone();
-        let authority = super::root_image_tools::authority(self);
         let lease = self.workspace_gate.observe()?;
-        let images = self
-            .db(move |store| {
+        let images = if needs_image_history {
+            let image_ids = context_ids.clone();
+            let authority = super::root_image_tools::authority(self);
+            self.db(move |store| {
                 let _lease = lease;
                 let history = all_events(store, session)?;
                 super::root_image_tools::load_projection(
                     &authority, store, session, &history, &image_ids,
                 )
             })
-            .await?;
+            .await?
+        } else {
+            drop(lease);
+            crate::projection::RootImageProjection::default()
+        };
         let (body, body_bytes, estimate) =
             Self::build_body_with_config(&config, &messages, &prefix.tools, &images)?;
         if let Some(pending) = compaction {

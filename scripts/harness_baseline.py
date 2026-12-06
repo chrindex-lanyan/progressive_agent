@@ -22,6 +22,7 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -850,8 +851,10 @@ class _ProviderHandler(BaseHTTPRequestHandler):
 class LoopbackProvider:
     """Strict loopback Chat Completions fixture with deterministic tool calls."""
 
-    def __init__(self, task: Mapping[str, Any]) -> None:
+    def __init__(self, task: Mapping[str, Any], *, run_project_test: bool = False) -> None:
         self.task = task
+        self.run_project_test = run_project_test
+        self.test_exits: list[int] = []
         self.key = "fixture-" + secrets.token_hex(16)
         self.lock = threading.Lock()
         self.requests = 0
@@ -863,6 +866,12 @@ class LoopbackProvider:
         self.server.owner = self  # type: ignore[attr-defined]
         self.thread = threading.Thread(target=self.server.serve_forever, name="baseline-provider", daemon=True)
         self.started = False
+
+    @property
+    def tool_names(self) -> tuple[str, ...]:
+        if self.run_project_test:
+            return ("command_execute", "file_read", "file_edit", "command_execute")
+        return ("file_write",) * len(self.task["write_order"])
 
     @property
     def port(self) -> int:
@@ -904,6 +913,35 @@ class LoopbackProvider:
             chunk["usage"] = dict(usage)
         return chunk
 
+    def _project_test_step(self, n: int, messages: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Require the prior tool receipt in the next model request before advancing."""
+        path = self.task["write_order"][0]
+        latest = next((m for m in reversed(messages) if m.get("role") == "tool"), {})
+        receipt = json.loads(latest["content"]) if n > 1 else {}
+        if n > 1 and (latest["tool_call_id"] != f"baseline-{n - 1}" or receipt["status"] != "completed"):
+            raise ProviderProtocolError("missing completed result for the preceding tool call")
+        result = receipt.get("result", {})
+        if n in (2, 5):
+            script = result["scripts"][0]
+            expected = 1 if n == 2 else 0
+            output = script["stderr"]["preview"]
+            if (script["exit_code"] != expected or result["business_success"] is not (expected == 0)
+                    or ("FAILED" if expected else "OK") not in output):
+                raise ProviderProtocolError("original unittest outcome did not reach the model")
+            self.test_exits.append(script["exit_code"])
+            return {"path": path} if n == 2 else None
+        if n == 3:
+            before = self.task["initial_files"][path]
+            if result["preview"] != before or result["sha256"] != self.task["initial_sha256"][path]:
+                raise ProviderProtocolError("file.read did not return the expected source and SHA")
+            return {"description": "Fix the failing original test", "path": path,
+                    "expected_sha256": result["sha256"],
+                    "edits": [{"old": before, "new": self.task["final_files"][path]}]}
+        if n == 4 and result.get("sha256") != self.task["final_sha256"][path]:
+            raise ProviderProtocolError("file.edit did not publish the expected revision")
+        return {"description": "Run the original project test",
+                "scripts": [{"executor": "bash", "args": ["-c", shlex.join(self.task["test_command"])]}]}
+
     def next_response(self, body: Mapping[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(body, dict) or body.get("model") != MODEL_ID:
             raise ProviderProtocolError("fixture model mismatch")
@@ -917,26 +955,20 @@ class LoopbackProvider:
         with self.lock:
             self.requests += 1
             n = self.requests
-            writes = self.task["write_order"]
-            if n > len(writes) + 1:
+            tool_names = self.tool_names
+            if n > len(tool_names) + 1:
                 raise ProviderProtocolError("fixture received too many requests")
-            if n <= len(writes):
-                path = writes[n - 1]
-                content = self.task["final_files"][path]
-                call = {
-                    "index": 0,
-                    "id": f"baseline-write-{n}",
-                    "type": "function",
-                    "function": {
-                        "name": "file_write",
-                        "arguments": json.dumps({
-                            "description": "Apply the baseline task file edit",
-                            "path": path,
-                            "content": content,
-                            "expected_sha256": self.task["initial_sha256"][path],
-                        }, ensure_ascii=False, separators=(",", ":")),
-                    },
-                }
+            args = None
+            if self.run_project_test:
+                args = self._project_test_step(n, messages)
+            elif n <= len(tool_names):
+                path = self.task["write_order"][n - 1]
+                args = {"description": "Apply the baseline task file edit", "path": path,
+                        "content": self.task["final_files"][path], "expected_sha256": self.task["initial_sha256"][path]}
+            if args is not None:
+                call = {"index": 0, "id": f"baseline-{n}", "type": "function",
+                        "function": {"name": tool_names[n - 1],
+                                     "arguments": json.dumps(args, ensure_ascii=False, separators=(",", ":"))}}
                 self.tool_calls += 1
                 usage = self._usage(n)
                 return [
@@ -945,6 +977,8 @@ class LoopbackProvider:
                 ]
             self.final_sent = True
             text = FINAL_MARKER + " " + str(self.task["id"])
+            if self.run_project_test:
+                text += " The original unittest failed before the edit and passed after it."
             return [
                 self._chunk({"role": "assistant", "content": text}, "stop", self._usage(n)),
             ]
@@ -1200,8 +1234,8 @@ def _add_usage(left: dict[str, int] | None, right: dict[str, int] | None) -> dic
     return merged or None
 
 
-def fixture_usage(writes: int) -> dict[str, int]:
-    requests = writes + 1
+def fixture_usage(tool_calls: int) -> dict[str, int]:
+    requests = tool_calls + 1
     prompt = sum(100 + index * 11 for index in range(1, requests + 1))
     completion = sum(5 + index for index in range(1, requests + 1))
     return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion}
@@ -1685,14 +1719,14 @@ def _run_quality(task: Mapping[str, Any], workspace: Path, env: Mapping[str, str
     return quality, quality["files_changed"]
 
 
-def event_validation(events: Sequence[Mapping[str, Any]], writes: int) -> tuple[bool, dict[str, Any]]:
+def event_validation(events: Sequence[Mapping[str, Any]], tool_calls: int) -> tuple[bool, dict[str, Any]]:
     counts = Counter((event.get("type") or event.get("kind") or "unknown") for event in events)
     expected = {
         "run.started": 1,
-        "request.snapshot": writes + 1,
-        "model.request.started": writes + 1,
-        "model.response": writes + 1,
-        "tool.result": writes,
+        "request.snapshot": tool_calls + 1,
+        "model.request.started": tool_calls + 1,
+        "model.response": tool_calls + 1,
+        "tool.result": tool_calls,
         "approval.requested": 0,
         "approval.decided": 0,
         "run.finished": 1,
@@ -1701,7 +1735,7 @@ def event_validation(events: Sequence[Mapping[str, Any]], writes: int) -> tuple[
     return ok, {"ok": ok, "counts": dict(counts), "expected": expected}
 
 
-def replay_validation(replay: Any, session_id: str, writes: int) -> tuple[bool, dict[str, Any]]:
+def replay_validation(replay: Any, session_id: str, tool_calls: int) -> tuple[bool, dict[str, Any]]:
     requests = replay.get("requests") if isinstance(replay, dict) else None
     ok = (
         isinstance(replay, dict)
@@ -1711,7 +1745,7 @@ def replay_validation(replay: Any, session_id: str, writes: int) -> tuple[bool, 
         and replay.get("network_called") is False
         and replay.get("tools_called") is False
         and isinstance(requests, list)
-        and len(requests) == writes + 1
+        and len(requests) == tool_calls + 1
         and all(isinstance(item, dict) and item.get("matches") is True for item in requests)
     )
     return ok, {
@@ -1735,26 +1769,27 @@ def approval_records(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
 
 
 def approval_validation(
-    records: Sequence[Mapping[str, Any]], human_denials: Sequence[Mapping[str, Any]], writes: int | None,
+    records: Sequence[Mapping[str, Any]], human_denials: Sequence[Mapping[str, Any]], expected_categories: Sequence[str] | None,
 ) -> tuple[bool, dict[str, Any]]:
     """Check policy evidence separately from any rejected human requests."""
     valid = [item for item in records if item.get("source") == "policy" and item.get("decision") == "allow"
-             and (writes is None or item.get("category") == "workspace_builtin_policy")
              and isinstance(item.get("plan_hash"), str) and re.fullmatch(r"[0-9a-f]{64}", item["plan_hash"])
              and isinstance(item.get("call_id"), str) and item["call_id"]]
     distinct = len({item["call_id"] for item in valid}) == len(valid)
+    categories = [item.get("category") for item in valid]
     ok = (not human_denials and distinct and len(valid) == len(records)
-          and (writes is None or len(valid) == writes))
-    return ok, {"ok": ok, "count": len(records), "expected": writes, "policy_allows": len(valid),
+          and (expected_categories is None or categories == list(expected_categories)))
+    expected = len(expected_categories) if expected_categories is not None else None
+    return ok, {"ok": ok, "count": len(records), "expected": expected, "policy_allows": len(valid),
                 "sources": [item.get("source") for item in records], "human_denials": len(human_denials)}
 
 
-def usage_fixture_validation(usage: Mapping[str, Any], writes: int) -> tuple[bool, dict[str, Any]]:
-    expected = fixture_usage(writes)
+def usage_fixture_validation(usage: Mapping[str, Any], tool_calls: int) -> tuple[bool, dict[str, Any]]:
+    expected = fixture_usage(tool_calls)
     main = usage.get("by_purpose", {}).get("main") if isinstance(usage.get("by_purpose"), dict) else None
-    expected_main = {"requests": writes + 1, "usage": expected}
+    expected_main = {"requests": tool_calls + 1, "usage": expected}
     ok = (
-        usage.get("requests") == writes + 1
+        usage.get("requests") == tool_calls + 1
         and usage.get("totals") == expected
         and main == expected_main
         and usage.get("missing_usage") == 0
@@ -1880,7 +1915,9 @@ def run_task(
     _ensure_dir(workspace)
     for path, content in task["initial_files"].items():
         _write_text(workspace / path, content, 0o600, exclusive=True)
-    loopback = (provider or LoopbackProvider(task)) if real_plan is None else None
+    loopback = None
+    if real_plan is None:
+        loopback = provider or LoopbackProvider(task, run_project_test=task["kind"] == "single_file_fix")
     own_provider = loopback is not None and provider is None
     if own_provider:
         loopback.start()
@@ -1964,15 +2001,17 @@ def run_task(
             replay_ok, replay_details = replay_validation(replay, session_id, request_count - 1)
             validations = (("event", execution["ok"]),)
         else:
-            expected_requests = len(task["write_order"]) + 1
-            if loopback.requests != expected_requests or loopback.tool_calls != len(task["write_order"]):
+            tool_calls = len(loopback.tool_names)
+            if loopback.requests != tool_calls + 1 or loopback.tool_calls != tool_calls:
                 quality["status"] = "failed"
                 quality["loopback_protocol_error"] = "unexpected request/tool-call count"
             usage = usage_report(state.get("usage"), events)
-            approval_ok, approval_details = approval_validation(approvals, human_denials, len(task["write_order"]))
-            usage_ok, usage_details = usage_fixture_validation(usage, len(task["write_order"]))
-            event_ok, event_details = event_validation(events, len(task["write_order"]))
-            replay_ok, replay_details = replay_validation(replay, session_id, len(task["write_order"]))
+            categories = ["workspace_sandbox_policy" if name == "command_execute" else "workspace_builtin_policy"
+                          for name in loopback.tool_names if name != "file_read"]
+            approval_ok, approval_details = approval_validation(approvals, human_denials, categories)
+            usage_ok, usage_details = usage_fixture_validation(usage, tool_calls)
+            event_ok, event_details = event_validation(events, tool_calls)
+            replay_ok, replay_details = replay_validation(replay, session_id, tool_calls)
             quality["usage_fixture_validation"] = usage_details
             quality["event_validation"] = event_details
             validations = (("usage_fixture", usage_ok), ("event", event_ok))
@@ -2081,6 +2120,8 @@ def run_task(
                 "requests": loopback.requests, "tool_calls": loopback.tool_calls,
                 "writes": len(task["write_order"]), "final_sent": loopback.final_sent,
             }
+            if loopback.run_project_test:
+                report["loopback"]["original_test"] = {"command": task["test_command"], "model_observed_exit_codes": loopback.test_exits}
             if cumulative_budget is not None:
                 report["budget"] = {"limits": cumulative_budget, "exhausted": budget_exhausted}
         return report

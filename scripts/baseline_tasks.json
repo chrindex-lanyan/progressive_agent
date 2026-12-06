@@ -9,7 +9,7 @@
     {
       "id": "single-file-fix",
       "kind": "single_file_fix",
-      "prompt": "Fix the single-file defect in calc.py so add_one returns one more than its input. Change only calc.py. Keep the existing test file unchanged. The fixture will run the tests after your edit.",
+      "prompt": "Fix the single-file defect in calc.py so add_one returns one more than its input. Change only calc.py. Keep the existing test file unchanged. Run the original unittest before editing, use its failure and the current file to make the fix, then run the same test and report the result.",
       "timeout_seconds": 90,
       "max_steps": 12,
       "max_tool_calls": 8,
@@ -29,6 +29,7 @@
       ],
       "test_command": [
         "python3",
+        "-B",
         "-m",
         "unittest",
         "-q",

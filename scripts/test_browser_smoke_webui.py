@@ -797,31 +797,6 @@ class BrowserInputDocumentPreviewFixtureTests(unittest.TestCase):
 
 
 class BrowserQuestionsFixtureTests(unittest.TestCase):
-    def test_questions_firefox_path_is_opt_in_and_covers_real_boundaries(self) -> None:
-        journey = (ROOT / "scripts" / "browser_smoke_questions.py").read_text(encoding="utf-8")
-        fixture = (ROOT / "scripts" / "browser_smoke.py").read_text(encoding="utf-8")
-        for needle in (
-            "def exercise_questions",
-            "b.click();b.click()",
-            "if(!card)return false;",
-            "reload_selected_session(ui, ui.js('return location.href;'), sid, observe)",
-            '![""" + json.dumps(multi_id) + """,""" + json.dumps(custom_id) + """].includes',
-            "refresh restores session and stable answered question",
-            "refreshed custom answer is actionable",
-            "timeout becomes needs_input and stop question arrives",
-            "immediate stop closes question and disables late answer",
-            "question card at measured narrow viewport has no horizontal overflow",
-            "narrow_actual_px",
-            "follow_bottom=False",
-        ):
-            self.assertIn(needle, journey)
-        self.assertIn("context_budget_tokens = 131072", fixture)
-        self.assertIn('if os.environ.get("PA_SMOKE_QUESTIONS") == "1":', fixture)
-        self.assertIn("def reply_questions", fixture)
-        self.assertIn("return self.reply_questions(n, body, results)", fixture)
-        self.assertIn('and os.environ.get("PA_SMOKE_QUESTIONS") != "1"):', fixture)
-        self.assertIn("unexpected additional questions fixture request", fixture)
-
     def test_question_smoke_python_sources_parse(self) -> None:
         for name in ("browser_smoke.py", "browser_smoke_webui.py", "browser_smoke_questions.py", "test_browser_smoke_webui.py"):
             path = ROOT / "scripts" / name

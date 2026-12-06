@@ -59,18 +59,6 @@ export function teamCompletionWakeStatus(state, data) {
   return teamCapabilityStatus(state, data, TEAM_COMPLETION_WAKE_CAPABILITY, 'completion_wake');
 }
 
-export function teamManualCompletionWakeStatus(state, data) {
-  return teamCapabilityStatus(state, data, TEAM_MANUAL_COMPLETION_WAKE_CAPABILITY, 'manual_completion_wake');
-}
-
-export function teamTaskInvokeStatus(state, data) {
-  return teamCapabilityStatus(state, data, TEAM_TASK_INVOKE_CAPABILITY, 'task_invoke');
-}
-
-export function teamMessageWakeStatus(state, data) {
-  return teamCapabilityStatus(state, data, TEAM_MESSAGE_WAKE_CAPABILITY, 'message_wake');
-}
-
 export function createTeamView(state, {rpc, onStatus = (value, kind) => status('settings-team-status', value, kind), onUnauthorized, onObservationPage, onMembersLoaded, clock = globalThis} = {}) {
   let data = null, messages = [], messagesError = '', loaded = false, busy = null, sequence = 0, sessionId = null;
   let activeAction = null, renderedReadOnly = false;

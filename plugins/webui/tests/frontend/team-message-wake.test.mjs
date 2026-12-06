@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {Node,descendants,doc} from './fake-dom.mjs';
 import {createState,TEAM_CAPABILITIES} from '../../static/state.mjs';
-import {createTeamView,TEAM_MESSAGE_WAKE_CAPABILITY,teamMessageWakeStatus} from '../../static/views/team.mjs';
+import {createTeamView,TEAM_MESSAGE_WAKE_CAPABILITY} from '../../static/views/team.mjs';
 import {messageNode} from '../../static/renderers/messages.mjs';
 import {formatLocalTime} from '../../static/time.mjs';
 
@@ -40,18 +40,6 @@ function fixture(t, messages) {
   }};
   return {view:createTeamView(state, {rpc}), node, calls, state};
 }
-
-test('message wake capability is dual-gated and independent of the base team capabilities', () => {
-  assert.equal(TEAM_CAPABILITIES.includes(WAKE), false);
-  const state = {capabilities:new Set([...TEAM_CAPABILITIES, WAKE])};
-  const old = {capabilities:new Set(TEAM_CAPABILITIES)};
-  assert.equal(teamMessageWakeStatus(state, {capabilities:{message_wake:true}}), 'ready');
-  assert.equal(teamMessageWakeStatus(old, {capabilities:{message_wake:false}}), 'legacy');
-  assert.equal(teamMessageWakeStatus(old, {capabilities:{}}), 'legacy');
-  assert.equal(teamMessageWakeStatus(state, {capabilities:{message_wake:false}}), 'mismatch');
-  assert.equal(teamMessageWakeStatus(state, {capabilities:{}}), 'mismatch');
-  assert.equal(teamMessageWakeStatus(old, {capabilities:{message_wake:true}}), 'mismatch');
-});
 
 test('team message list labels leader-directed, external, and delivered semantics without unsafe HTML', async t => {
   const f = fixture(t, [

@@ -1464,33 +1464,27 @@ impl RuntimeService {
             if !s.pending_inputs(session)?.is_empty() {
                 return Ok(false);
             }
-            let events = all_events(s, session)?;
-            let mut reads = 0;
-            for event in events
-                .iter()
-                .rev()
-                .take_while(|event| event.kind != "run.started")
-            {
-                if event.kind != "tool.result"
-                    || event.payload["status"] != "completed"
-                    || !event.payload["call_id"]
+            let mut reads = 0_u64;
+            let mut wrote = false;
+            s.visit_observed_journal(session, |event| {
+                if event.kind == "run.started" {
+                    reads = 0;
+                    wrote = false;
+                } else if event.kind == "tool.result"
+                    && event.payload["status"] == "completed"
+                    && event.payload["call_id"]
                         .as_str()
                         .is_some_and(|id| calls.contains(id))
                 {
-                    continue;
-                }
-                match event.payload["effect"].as_str() {
-                    Some("write" | "confirmed") => return Ok(true),
-                    Some("read") => {
-                        reads += 1;
-                        if reads >= 3 {
-                            return Ok(true);
-                        }
+                    match event.payload["effect"].as_str() {
+                        Some("write" | "confirmed") => wrote = true,
+                        Some("read") => reads += 1,
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            Ok(false)
+                Ok(())
+            })?;
+            Ok(wrote || reads >= 3)
         })
         .await
     }

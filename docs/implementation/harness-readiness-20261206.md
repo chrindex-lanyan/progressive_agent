@@ -4,11 +4,32 @@
 
 Linux 工作台、单 Agent 首期选定的 20 项和主会话资料库均已交付。计划、任务、审批、文件与命令、停止与恢复可以在同一个项目里一起使用。A 授权的一项工具文本可由 B 的指定主会话连续读取 27 页，第一页后可撤回剩余页。当前缺陷台账的 P0、P1 均为零，仍开放的 P2 是长会话的内存增长和响应。团队扩权与下一平台的范围在目标板单列。[选定的日常功能](todo.md#workspace-workbench) · [尚有实现缺口的功能](todo.md#next) · [缺陷台账](../defects.md)
 
+<a id="current-linux-batch"></a>
+
+## 本轮 Linux 交付
+
+开发分支交付的 Linux x86_64 静态包基于 `b78ae0a`，归档大小 22,835,434 字节，SHA-256 为 `9695bfaf47d7fe5b7f32f35ba5bb161aee4aeb3b3be6b9f3ea87a9c1d7f16bfc`。解压后的 Core、WebUI 通过四协议回环验收和两项编码任务。完整 Firefox 工作台通过 539 项检查，保存 99 张截图，页面 JavaScript 错误为零。发布包与验收收据见 `tmp/musl-release-b78ae0a/`，浏览器原始记录见 `tmp/ui-smoke-webui-personal-final-98xnv5dy-default-release/`。
+
+Linux 整批 Rust 回归在 33 个目标通过 2,894 项，17 项依赖可选环境或按项目设置跳过。格式检查和严格 Clippy 通过。前端 1,536 项和 Python 脚本 544 项通过。Linux、Windows 分别用正常入口跑通 portable 和 browser 两个脚本配置。Windows 验证范围为配套脚本。上述默认回归另有已装依赖和完全无文档插件两种实际工作流证据。
+
+| 操作者可做的事 | 正常工作流的验证 |
+| --- | --- |
+| 在干净安装里打开文档 | 只有 Core 和 WebUI 的独立包，从新会话发送真实 PDF 后在 Firefox 一键下载。下载文件与上传原件的 1,040 字节完全一致，全程没有调用预览或安装程序。另一组公开 RPC 逐种收下并取回 PDF、DOCX、XLSX、PPTX。`tmp/ui-smoke-webui-bare-document-g47gjadu/report.json`、`tmp/document-original-0nvg71ei/originals-rpc.json` |
+| 在 WebUI 内翻页 | 在 Linux 上使用 Debian LibreOffice 26.8.3.1、Poppler 与独立 WebUI，从两工作区的真实原件生成七张 PNG，实际翻过 PDF 和 XLSX 的第二页。待处理的上传 DOCX 在查看后仍未被模型消费。另一工作区不能借用该定位。纯 Core 只提供来源和原件。`tmp/office-debian-followup-ek9fwzdj/VIEWER-E2E.md` |
+| 看懂成员任务和用量 | 成员运行可见准备至回执的时间、已报 token、成对的缓存命中和输入数。费用界面显示有价小计及覆盖，数据不足时有明确标记。真实回环及 Firefox 分别验证有值、已报零和缺报。`tmp/personal-web-final-98xnv5dy/RESULTS.json`。[分工操作图](team-observation.md#team-workflow) |
+| 用模型修项目并验证 | 本地固定响应模型实际运行项目原测试、读到失败断言、读取当前源文件、做最小编辑，再执行同一测试并读到成功。测试文件字节不变，跨文件修改另有独立任务。`tmp/personal-edit-test-4q271epd/revised-two-tasks.json` |
+
+同一静态包从已有 404 轮的工作区恢复，再完成 16 轮真实文件读取。Core 末点空闲 RSS 为 50.9 MiB，进程高水位为 235.7 MiB。每轮仍花约 8.67 秒、逻辑读 2.14 GiB，RT-19 继续跟踪这一负担。[活动峰值、空闲与响应](harness-memory-and-latency.md#musl-long-session)
+
+从上一轮基线 `9396e7b` 到交付包 `b78ae0a`，90 个文件合计新增 1,653 行、删除 3,659 行，净减 2,006 行。统计使用 `git diff --find-renames --shortstat`，覆盖该阶段的代码、脚本和文档。此前多个阶段累计的分支规模另见下文。
+
+普通文件写入保留版本冲突检查、同步落盘及发布文件身份核对，取消每次写完再将完整文件读入内存。删除三个只有测试调用的团队辅助函数、未用的模拟工作区和重复检查源码写法的断言。多次预览期间的并发、取消与展示子进程由 WebUI 管理。Core 的旧渲染调度，以及上传前启动 Python 通读整份文档的私有操作，均已移除。
+
 ## 这批功能能完成什么
 
 | 用户操作 | 已经走通的路径 | 直接证据 |
 | --- | --- | --- |
-| 在工作区修改并验证代码 | 解压 `8367419` Linux 静态包后，回环模型驱动真实工具完成单文件 `calc.py` 修复和跨文件 `app.py`、`greeting.py` 修改。两个原项目测试均通过，合计 1.862 秒。四种协议的工具结果均进入下一步模型请求，重启恢复八个会话且回放没有新增网络请求 | `tmp/musl-release-8367419/coding-report.json`、`rc-acceptance.json` · `tmp/empty-snapshot-input-ax_40ix2/final-package-inputs.json` |
+| 在工作区修改并验证代码 | 解压 `b78ae0a` 的 Linux 静态包，用回环模型实际完成单文件修复和跨文件修改。单文件任务先运行原项目测试，读到失败后修改源文件并重跑同一测试。两个任务合计 1.784 秒。四种模型协议均收到工具结果，重启恢复八个会话，回放未增加网络请求 | `tmp/musl-release-b78ae0a/coding-report.json`、`tmp/musl-release-b78ae0a/rc-acceptance.json` |
 | 选择模型、调用工具、审批和恢复 | 支持 DeepSeek、OpenAI Chat、Responses 和 Anthropic Messages 的会话配置与协议。本地回环验证了工具、批准与拒绝、停止、断线重连和重放。在自有项目比较各服务商的实际质量、时延与费用由操作者完成 | [功能需求](../requirement/harness-functional-requirements.md) · [协议与真实验收](todo.md#real-acceptance-readiness) |
 | 查看会话用了多少磁盘 | 在会话管理中展开或刷新，分别查看日志、附件与工具成果、直接运行资产和估算合计。正式包在真实 404 轮来源上用 280 毫秒返回 295.81 MiB。其中日志 73.46 MiB，直接运行资产 222.35 MiB。扫描中在同一 worker 新建会话用时 18 毫秒。Firefox 的 A、B 两会话分别显示 128,402 和 253,541 字节对应的 MiB 档，图片重复提交只计一次 | [统计口径](sessions.md#disk-usage) · `tmp/personal-linux-followup-dxv1lzsn/public-404.json`、`tmp/musl-release-8367419/disk-usage-report.json` |
 | 多工作区组织资料 | 空工作台能授权并新建全局分类，A 和 B 能读同一记录。由 A 向宿主发布的条目可从 B 读取，A 的私有资料仍归 A。已有旧库可先在两个冷备副本核对 ID、检索、名称冲突及再次迁移的结果 | `tmp/linux-completion-8975w3_2/kb-workbench-browser-pair.log`、`tmp/linux-completion-8975w3_2/migration-verified.json`、`tmp/host-kb-share-3d49c40n/` |
@@ -17,7 +38,7 @@ Linux 工作台、单 Agent 首期选定的 20 项和主会话资料库均已交
 | 跨多轮摘要继续工作、核对较早的原文 | 旧上限后的同一会话继续完成 32 个文件工具回合，正常回合中位 1.05 秒。另一份会话重启后继续使用第二代检查点。检查点两侧的原文逐字节匹配，导出离线重建 29/29 份请求 | [多代续接与原文实测](harness-memory-and-latency.md#rolling-checkpoints) |
 | 保持任务连续、诊断失败 | 人工输入抢占自动目标轮次时退回预算，后续请求也移除该次自动提示。归档会话在列表和详情展示同一保留期限。个人计划、默认会话黑板和显式轻量委派仍可使用，成员失败可从父会话定位到具体步骤 | [目标与缺陷](../defects.md) · [成员诊断与用量](team-observation.md#failure-and-usage) |
 
-`8367419` 的 Linux x86_64 musl 静态候选包在虚拟机 `tmp/musl-release-8367419/`，归档 SHA-256 为 `69116f5560ba38dac8fcb96705c9607de2001add69868812a32506b8633018f6`。解压后运行 `./progressive-agent --config config/example.toml`。实际包已验收单文件和跨文件修改、四种协议、八会话重启和存储统计。报告在同目录。未使用真实供应商账号。
+上一批 `8367419` 的 Linux x86_64 musl 静态候选包在虚拟机 `tmp/musl-release-8367419/`，归档 SHA-256 为 `69116f5560ba38dac8fcb96705c9607de2001add69868812a32506b8633018f6`。解压后运行 `./progressive-agent --config config/example.toml`。实际包已验收单文件和跨文件修改、四种协议、八会话重启和存储统计。报告在同目录。未使用真实供应商账号。
 
 最终静态包在正式 Firefox 完成 539 项检查，99 张截图均落盘，页面脚本错误为零。普通两工作区在展开前没有统计调用，展开与刷新各发一次。跨区六种原件专项通过 64 项，含同一次授权内读完 27 页和中途撤销的行为。同一产品提交的 Rust 全工作区共 2,903 项通过、22 项标记忽略，格式检查和 Clippy 通过。Linux Python 共有 544 项通过。原生 Windows 从同一提交运行 `portable` 和 `browser` 两档，6 步通过，308 项浏览器脚本用例中 11 项依赖 Linux 环境。发布命令的参数、归档校验和费用核对已纳入跨平台 Python 档。完整 Linux 主机门禁涉及 Unix 账号、私有文件权限、进程和备份锁，随 Linux 构建验收。[本机验证入口](../../scripts/verify_local.py)
 
@@ -52,15 +73,15 @@ Windows 原生运行同一 `portable`、`browser` 验收入口，六个步骤全
 
 ### Linux 的 PDF 和 Office 实际预览
 
-在普通宿主 UID 1000 建立的独立 Debian 用户态里，容器内 UID 为 0。按生产入口运行冻结的 `b34a769`，系统使用 Poppler 25.03.0、上游 LibreOffice 26.8.3.1 及真实 bwrap。原 PDF 和已保存 PDF 成果均经 Core 返回 PNG，两项共 1.33 秒。待处理 DOCX 的 PNG 用时 2.14 秒。由工具另存的 DOCX、XLSX、PPTX 经回环模型与 Core 输出 PNG，组合验收用时 6.00 秒，使用产品原有的 8 秒运行期限。
+当前版本在操作者设备上通过 WebUI 打开图片、下载文档原件。选择内置预览时，WebUI 向 Core 取得所属会话的原件，再交给 PDF 或 Office 展示插件。两工作区的实际验收包括上传的 PDF 和 DOCX、工具写出的 DOCX、XLSX、PPTX，以及 PDF、XLSX 的第二页。共返回七张可解码的 PNG。安装使用 Debian LibreOffice 26.8.3.1 与 Poppler。查看待处理文档后模型输入仍在队列中。结果见 `tmp/office-debian-followup-ek9fwzdj/VIEWER-E2E.md`。
 
-另一份较慢的 UML 客体在相同 Core 上通过两个 PDF 用例，Office 触发原超时。CPU 原生 Debian 环境的四项均通过。使用预览的部署需要可见的系统类型库、兼容的 Office 安装及所需字体。原始结果在本机 `tmp/office-runtime-1et7cw1r/native-debian/native-results.json`，UML 对照在 `tmp/office-runtime-1et7cw1r/final-office-rpc.log`。
+只用本机应用打开原件时，用户按浏览器设置选择直接打开或从下载列表打开。WebUI 的可选展示和独立文档工具的模型解析分别安装。早期 `b34a769` 将渲染放在 Core 的记录保留在 `tmp/office-runtime-1et7cw1r/native-debian/native-results.json`。[部署与用途](../development.md#pdf-preview-plugin)
 
 ## 还有哪些影响使用的事项
 
-- 长程验收版本 `fada0be` 在 404 轮编码来源上继续处理文件工具。同一进程已连续完成 180 轮真实文件读取。普通回合仍会重复扫描大量历史，数十亿至百亿 token 的长期平台仍待证实。[分配器与工作集实测](harness-memory-and-latency.md#active-main-history)
+- 本次静态包在 404 轮旧会话上继续完成 16 轮真实文件读取。较早的持续任务样本覆盖同一进程 180 轮。普通回合仍会反复扫描历史，数十亿至百亿 token 的长期增长与响应仍待证实。[正式包的工作集和响应](harness-memory-and-latency.md#musl-long-session)
 - 两个独立 worker 之间已经能人工交接附件，也能交给指定主模型一份 `file.read` 文本。一次确认后，回环模型在 B 的一个主会话回合内读完 108,016 字节的 27 页。跨区视觉原件、文档原件及成员接收者属于另外的范围。[已交付的逐件读取](sessions.md#managed-single-text)
-- 真实模型编码质量和产品 SSH 的专用目标需要操作者使用。可选 Core PDF 和 Office 预览均已实际输出 PNG，日常使用需在目标 Linux 部署依赖。[部署验证](#optional-office-pdf)
+- 真实模型编码质量和产品 SSH 的专用目标需要操作者使用。可选 PDF 和 Office 预览现由 WebUI 调用展示插件。系统应用打开原件无需安装这些依赖。[部署验证](#optional-office-pdf)
 - 若要停用旧 Team 入口或替换旧数据库，先确定现有通知与任务的处置。S-3、S-2、S-1 各阶段的切换与产品日常试用分别推进。支持平台当前以 Linux 为先，Windows 原生 Core 和 OpenHarmony 在后续矩阵中跟踪。
 
 产品需求、当前缺口及重要路径请分别查阅[功能需求](../requirement/harness-functional-requirements.md)、[持续开发目标板](todo.md#goal-board)、[缺陷清单](../defects.md)和[平台矩阵](../design/platform-matrix-20261031.md#targets)。

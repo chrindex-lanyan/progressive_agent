@@ -21,17 +21,19 @@
 | 状态 | 操作者能做什么 | 当前证据与后续工作 |
 | --- | --- | --- |
 | 已交付 | 让模型改项目并验证 | 同一主会话运行原项目测试，读到退出 1 和断言，读取并修改源文件，再运行同一测试读到退出 0。固定双任务另一项覆盖跨文件修改。原项目测试字节保持一致。`tmp/personal-edit-test-4q271epd/revised-two-tasks.json` |
-| 已交付 | 直接在自己的设备打开原件 | Firefox 一键取得 PDF、DOCX、XLSX、PPTX 的原字节、正确后缀和 MIME。浏览器按用户设置在本机打开；切会话取消迟到下载。图片查看沿用浏览器。[附件操作](sessions.md#attachment-workflow) |
+| 已交付 | 直接在自己的设备打开原件 | 只有 Core/WebUI 的新会话也能收下原件。四格式分别核对原字节、正确后缀与 MIME，裸包 Firefox 实际下载 PDF。浏览器按用户设置在本机打开；切会话取消迟到下载。图片查看沿用浏览器。[附件操作](sessions.md#attachment-workflow) |
 | 已在 WebUI 验收 | 在 WebUI 内按需看一页文档 | WebUI 与展示插件负责选文件、翻页和渲染，依赖经操作者确认安装。Core 负责原件身份、所属会话、访问权限及分页字节。模型解析或编辑文档使用独立文档工具。发布包内 `scripts/setup_documents.py` 分为 `pdf`、`office` 和 `tools` 三种用途。 |
 | 已交付 | 在工作区之间交接一件成果 | 六类原件可由接收者下载。同区主模型可按需读所选材料；用户批准的一项跨区 `file.read` 文本可供指定主模型一次分页读完，撤回后停止后续读取。其他组合等待真实用例。[授权边界](sessions.md#managed-single-text) |
 | 已交付，真实供应商表现待试用 | 给成员分工并查看结果 | 主会话派任务，成员做事、发消息、交结果，主会话验收；任务板和等待按需使用。用量显示数值及覆盖，缺数据时标明缺失。真实模型表现列入第 5 节。[操作图与 DSH 对照](team-observation.md#team-workflow) |
 | 已交付 | 查看会话磁盘占用 | 会话工具按需估算日志、附件与直接模型/运行资产。404 轮旧会话约 295.81 MiB，正式包查询约 280 毫秒。超时返回已扫描下界。[统计口径](sessions.md#disk-usage) |
 | 已交付 | 共用宿主资料库与各自的私有资料 | 两个工作区与两套旧库副本已核对记录身份和迁移结果。存量生产库的迁移时点由操作者决定。[资料库](kb-reuse.md#host-global-library) |
-| 继续跟踪 RT-19 | 在同一 Core 里长期续做 | 404 轮历史可重启、读旧原文并继续开发。两档相同当前主请求已验证可减少重建工作。固定活动量的长期内存平台仍待证实，同时记录逻辑读和响应。[内存与响应](harness-memory-and-latency.md#memory-approach) |
+| 继续跟踪 RT-19 | 在同一 Core 里长期续做 | 正式包从 404 轮历史恢复后再完成 16 轮真实文件读取，末次空闲 RSS 50.9 MiB，高水位 235.7 MiB。每轮仍读约 2.14 GiB，耗时中位 8.67 秒。后续优先减少正常回合的重复读，同时观察长期增长。[内存与响应](harness-memory-and-latency.md#musl-long-session) |
 
 ### 已验收的交付和接下来的工作
 
-最新基线、打包位置和证据见[可用性核查](harness-readiness-20261206.md)。下一批集中于 RT-19 有实际开销的读取，以及真实使用反馈指出的工作流缺口。基本检查服务于防止误写、丢更新和错发资料。文件写入保留旧版本冲突处理和落盘同步，正常写完的文件按已同步的 inode 和长度确认。只读的磁盘估算使用固定读取范围和普通文件大小。
+本次交付的静态包源码为 `b78ae0a`，位于 `tmp/musl-release-b78ae0a/`。完整 Firefox 工作台、四种模型协议和两个编码任务均已在包内程序上通过。[本轮交付与收据](harness-readiness-20261206.md#current-linux-batch)
+
+下一批集中于 RT-19 有实际开销的读取，以及真实使用反馈指出的工作流缺口。基本检查服务于防止误写、丢更新和错发资料。文件写入保留旧版本冲突处理和落盘同步，正常写完的文件按已同步的 inode 和长度确认。只读的磁盘估算使用固定读取范围和普通文件大小。
 
 DSH 的参考副本位于 `reference/deepseek-harness/`。对照 `packages/subagent/`、`packages/team/`、`packages/deliverables/tool-present/` 和 `packages/client/file-upload/` 时区分共享工作目录与独立工作区。已取消入站 SSH Channel 和 Java Desktop，出站 SSH 工具继续可用。Windows 原生 Core 后置，macOS 已从目标平台移除。
 

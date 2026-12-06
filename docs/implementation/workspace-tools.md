@@ -102,7 +102,7 @@ WebUI 的 `session.artifact.office_preview` 复用选中成果的会话、事件
 
 已登录操作者可在活动 Linux 主会话暂存本机 DOCX、XLSX、PPTX 或 PDF 原件。每次最多提交 2 份，每份最多 8 MiB，且受 `tools.max_file_bytes` 约束。同一逻辑客户端的未提交文档共用 2 份、16 MiB 的额度，图片仍有其独立的每客户端上限。两类共用[全局暂存及执行额度](#image-uploads)。暂存从开始起最多 600 秒，注销、会话归档或 Core 退出后不能继续使用。
 
-`system.info` 在文档验证入口可用时声明 `session.input.document_uploads`、`document_upload_limits` v1 及 `session.document_upload.begin`、`chunk`、`finish`、`status`、`cancel`、`list` 六个同前缀 RPC。BEGIN 增加必填 `format`，分片、摘要、偏移和取消语义沿用原图上传；图片和文档 ID 各有独立的类型范围。FINISH 核对实际格式、长度和 SHA-256，验证容器能在限额内解析，拒绝已知宏和加密原件。验证不提取正文、不访问外链，也不调用模型。验证使用现有 Python 文档插件并同样在 bwrap 中执行，独立于视觉、LibreOffice 和 PDF 预览；沙箱不可用时上传验证返回 `document_upload_validator_unavailable`，不会退回无沙箱解析。验证工作最多 20 秒，取消时容量保留到实际工作退出。
+Linux Core 在运行时可接收附件时声明 `session.input.document_uploads`、上传限额及六个 `session.document_upload.*` 操作。完成暂存时核对大小、摘要和声明的容器类型。PDF 识别文件头，Office 识别 ZIP 内容类型表和相应格式的主文件名。暂存原件不启动 Python，也不解压或解析全部内容。模型需要读取已消费或已获准的文档时，文档工具插件按所选范围解析，并报告实际遇到的格式错误。
 
 显式 `session.submit` 随非空原文提交有序的 `documents: [{upload_id}]`，可同次提交路径图片和已就绪的上传图片。Core 一次认领整批附件，原文、附件元数据及原件一并接受。认领后的取消返回正在提交。只有已确认该操作未被接受的明确拒绝才允许重新编辑并使用仍就绪的草稿。遇到传输中断、通用错误或结果不明时，以相同 `operation_id`、完整原文及原有顺序重试。已接受的操作不依赖暂存继续存在。上传和 FINISH 自身不会创建输入或持久资产。已接受文档的独立分页与下载见[会话文档](sessions.md#document-input)。
 
@@ -112,9 +112,9 @@ WebUI 的 `session.artifact.office_preview` 复用选中成果的会话、事件
 
 已登录操作者可在当前活动主会话对已接受的上传原件显式请求一页 PNG。待消费附件可在“会话文档”列表预览，已消费附件也可从对话卡预览。上传暂存尚未提交时没有预览入口。会话或工作区归档后仍可下载已保存的原件，页面预览需要活动状态。预览无需 Provider，不授予模型、成员或其他会话读取权。
 
-`session.input.documents.preview` 接收 `preview_id`、`session_id`、`document_id`、`expected_sha256` 和从 1 起算的 `page`。Core 按会话及附件索引确认已接受的直接输入，从保存的元数据推导格式，并复核不可变原件的长度与摘要。回复绑定同一文档 ID 和原件摘要，另有 PNG 的页号、页数、几何、长度和摘要。渲染器就绪时，`system.info` 声明该方法及 `input_document_preview` v1。仅 PDF 时格式为 `["pdf"]`；启用 Office 后为 `["pdf","docx","xlsx","pptx"]`。
+`session.input.documents.preview` 接收 `preview_id`、`session_id`、`document_id`、`expected_sha256` 和从 1 起算的 `page`。WebUI 通过 Core 的 `session.document.source` 确认原件属于当前会话，再按页读取原件字节，交给相应的展示插件。WebUI 返回同一文档 ID、原件摘要以及 PNG 的页号、页数、尺寸、长度和摘要。渲染器就绪时，浏览器收到的 `system.info` 才列出该方法及 `input_document_preview` v1。仅 PDF 时格式为 `["pdf"]`；启用 Office 后为 `["pdf","docx","xlsx","pptx"]`。
 
-输入和工具成果预览共用每客户端 1 个、全局 2 个名额及 `session.artifact.preview.cancel`。读源最多 2 秒，PDF 总计最多 10 秒，Office 总计最多 32 秒。源最多 8 MiB，页数、像素与 PNG 512 KiB 上限沿用[PDF 预览](#pdf-preview)，Office 受[转换及排版限制](#office-preview)约束。关闭、切换来源或退出时界面释放临时页面并取消仍在运行的请求。预览不保存中间 PDF 或 PNG，不改变原件下载。
+上传原件和工具成果的查看共用每个登录 1 个、每个 WebUI 进程 2 个运行名额及 `session.artifact.preview.cancel`。上传文档一次请求最多 32 秒，源最多 8 MiB，PNG 最多 512 KiB。关闭、切换来源或退出时界面释放临时页面。原件可继续下载。[分页与限制](#pdf-preview)
 
 <a id="documents"></a>
 

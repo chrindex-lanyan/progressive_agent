@@ -12,7 +12,7 @@ Progressive Agent 是运行在自己电脑上的个人 AI 编程与资料助理�
 | --- | --- | --- |
 | **日常写代码** | 读/写/编辑/搜索文件、`bwrap` 隔离跑 Bash 与后台命令、查看任务清单、上下文自动压缩（L1/L2）、按工作区管理多个项目 | Windows / OpenHarmony 后端尚未适配；无原生桌面客户端 |
 | **接模型** | 支持 DeepSeek、OpenAI Chat、OpenAI Responses、Anthropic Messages 四种协议；支持多服务商切换、在线填 Key、模型发现、思考挡位、PNG/JPEG 读图 | 除受限 DeepSeek 实测外，其余模型协议目前主要靠本地模拟测试，尚未完成全量真实端点验收 |
-| **文档与联网** | 可上传/读取/修改 DOCX/XLSX/PPTX/PDF 副本（需配可选 Python 环境），支持网页读取（`web.read`）和 DeepSeek 联网搜索 | PDF/Office 页面预览需要额外配置系统 Poppler / LibreOffice；无内置浏览器操控 |
+| **文档与联网** | 可上传 PDF、DOCX、XLSX、PPTX 原件，点“下载到本机打开”即可交给操作者的系统应用；支持网页读取和 DeepSeek 搜索 | 内置页面预览和模型文档解析分别按需安装。[原件、查看与依赖](docs/implementation/workspace-tools.md#pdf-preview) |
 | **知识库（KB）** | 工作区 + 全局两级资料库：分类、标签、全文检索、关系图、修订历史、提案人工审核、跨工作区整理合并与导出 | 团队成员对知识库的权限仍受限；无自动同步到云端 |
 | **多 Agent 团队** | 可在会话内启用团队、建成员、点对点发消息、等待成员结果、只读查看成员子会话 | 成员仅限只读工具和提交 KB 待审提案（不能改文件或跑命令）；无通用跨重启 `await/sleep` |
 

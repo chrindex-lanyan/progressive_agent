@@ -78,7 +78,10 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
         report['usage'] = 'rendered observed session.state usage'
         ui.check('cumulative usage distinguishes reported reserved and unknown cost', """(() => {
           const c=document.querySelector('#usage-cumulative');
-          return !!c && !c.hidden && document.querySelector('#usage-cumulative-counts').textContent.includes('含重试、摘要、审批及成员')
+          const usage=""" + current_usage + """;
+          const requests=usage?.cumulative?.requests;
+          return !!c && !c.hidden && Number.isSafeInteger(requests)
+            && document.querySelector('#usage-cumulative-counts').textContent.includes('累计请求 '+requests+' / ')
             && document.querySelector('#usage-cumulative-tokens').textContent.includes('预留/估算')
             && document.querySelector('#usage-cumulative-cost').textContent.includes('费用未知');
         })()""")

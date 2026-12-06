@@ -997,7 +997,7 @@ impl RuntimeService {
             };
             return self
                 .prepare_l2(
-                    session, run, step, &prefix, &ids, &history, &sources, &view, &l1, auxiliary,
+                    session, run, step, &prefix, &ids, history, &sources, view, &l1, auxiliary,
                     body_bytes, estimate, failure, manual, raw_fits,
                 )
                 .await;
@@ -1032,7 +1032,7 @@ impl RuntimeService {
                 })
                 .unwrap_or_default(),
         };
-        let mut transformed = view.clone();
+        let mut transformed = view;
         if let Some(draft) = &draft
             && draft.apply(&mut transformed, &ids).is_err()
         {
@@ -1072,9 +1072,9 @@ impl RuntimeService {
                     step,
                     &prefix,
                     &ids,
-                    &history,
+                    history,
                     &sources,
-                    &transformed,
+                    transformed,
                     &l1,
                     auxiliary,
                     body_bytes,
@@ -1095,9 +1095,9 @@ impl RuntimeService {
                     step,
                     &prefix,
                     &ids,
-                    &history,
+                    history,
                     &sources,
-                    &transformed,
+                    transformed,
                     &l1,
                     auxiliary,
                     body_bytes,
@@ -1436,9 +1436,9 @@ impl RuntimeService {
         step: &Step,
         prefix: &MainPrefix,
         ids: &[Uuid],
-        history: &[JournalEvent],
+        history: Vec<JournalEvent>,
         sources: &[crate::compaction::MessageSource],
-        l1_view: &[Value],
+        mut l1_view: Vec<Value>,
         l1: &L1Parts,
         auxiliary: &[Value],
         before_body_bytes: usize,
@@ -1476,7 +1476,7 @@ impl RuntimeService {
                 .max(1),
         );
         let (coverage, new_ends) = match crate::compaction::plan_l2_coverage_after(
-            l1_view,
+            &l1_view,
             sources,
             keep,
             &l1.skipped,
@@ -1509,7 +1509,8 @@ impl RuntimeService {
                     .await;
             }
         };
-        let initial = match Self::fit_l2_input(step, l1_view, sources, &coverage, &new_ends, None) {
+        let initial = match Self::fit_l2_input(step, &l1_view, sources, &coverage, &new_ends, None)
+        {
             Ok(Some(input)) => input,
             Ok(None) => {
                 let mut detail = base_detail.clone();
@@ -1542,9 +1543,9 @@ impl RuntimeService {
             .advance_l2(
                 step,
                 prefix,
-                history,
+                &history,
                 sources,
-                l1_view,
+                &l1_view,
                 &l1.skipped,
                 auxiliary,
                 &initial,
@@ -1587,6 +1588,10 @@ impl RuntimeService {
                 && snapshot.payload["provider_config"] == frozen_config)
                 .then_some((event.event_id, candidate))
         });
+        // The summary or its request now identifies the verified prefix. Only
+        // the system message and uncovered tail are needed after the model wait.
+        drop(history);
+        l1_view.drain(1..1 + coverage.len());
         let required_requests = if candidate.is_some() { 1 } else { 2 };
         if remaining_requests < required_requests {
             let mut detail = base_detail.clone();
@@ -1744,15 +1749,13 @@ impl RuntimeService {
                     Some((completion.finish_reason, completion.usage)),
                 )
             };
-        let mut final_view = crate::compaction::view_with_l2_summary(
-            l1_view,
-            coverage.len(),
-            &summary,
-            &step.model.config,
+        l1_view.insert(
+            1,
+            crate::compaction::l2_summary_message(&summary, &step.model.config),
         );
         let (after_bytes, after_estimate) = match Self::measure_main_body(
             step,
-            &mut final_view,
+            &mut l1_view,
             &prefix.tools,
             auxiliary,
             prefix.failure_reminder.as_ref(),

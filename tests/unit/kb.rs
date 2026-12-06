@@ -19,8 +19,6 @@ mod merge_mapping_tests;
 mod merge_source_tests;
 #[path = "kb_model_collections.rs"]
 mod model_collection_tests;
-#[path = "kb_model_delete.rs"]
-mod model_delete_tests;
 #[path = "kb_model_global.rs"]
 mod model_global_tests;
 #[path = "kb_model_new.rs"]

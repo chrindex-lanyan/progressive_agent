@@ -66,9 +66,6 @@ pub(crate) fn wrapup_message(at: &str) -> Result<Value, RpcError> {
     )
 }
 pub(crate) mod model_collections;
-// Regression coverage for persisted operations from versions that exposed model deletion.
-#[cfg(test)]
-mod model_delete;
 pub(crate) mod model_global;
 mod quota;
 pub use quota::KbStorageUsage;

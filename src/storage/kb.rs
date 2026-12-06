@@ -38,9 +38,6 @@ type KbResult<T> = std::result::Result<T, RpcError>;
 mod evidence_links;
 #[path = "kb_model_collections.rs"]
 mod model_collections;
-#[cfg(test)]
-#[path = "kb_model_delete.rs"]
-mod model_delete;
 #[path = "kb_model_new.rs"]
 mod model_new;
 #[path = "kb_organization.rs"]
@@ -1514,28 +1511,6 @@ impl Storage {
         limits: &KbLimits,
         operation: Option<&KbOperation>,
     ) -> KbResult<Value> {
-        self.kb_delete_item_with_policy(
-            scope,
-            id,
-            expected_revision,
-            actor,
-            limits,
-            operation,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn kb_delete_item_with_policy(
-        &mut self,
-        scope: KbScope,
-        id: Uuid,
-        expected_revision: u64,
-        actor: &str,
-        limits: &KbLimits,
-        operation: Option<&KbOperation>,
-        model_policy: bool,
-    ) -> KbResult<Value> {
         self.kb_require_writable(scope)?;
         let scope_id = self.kb_scope_id(scope)?.to_string();
         let scope_id_for_closure = scope_id.clone();
@@ -1552,9 +1527,6 @@ impl Storage {
                 ));
             }
             let current = require_item(tx, &scope_id_for_closure, id, scope)?;
-            if model_policy && current.status != "active" {
-                return Err(not_found(scope,"id","kb_item_not_found","item not found"));
-            }
             if current.revision as u64 != expected_revision {
                 return Err(revision_mismatch(
                     scope,

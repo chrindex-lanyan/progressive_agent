@@ -73,9 +73,9 @@ impl Grant {
     }
 }
 #[derive(Clone)]
-struct Endpoint {
-    worker: Uuid,
-    stamp: Value,
+pub(super) struct Endpoint {
+    pub(super) worker: Uuid,
+    pub(super) stamp: Value,
 }
 #[derive(Clone)]
 pub(super) struct Entry {
@@ -111,7 +111,7 @@ impl Entry {
 fn missing() -> RpcError {
     RpcError::new(wire::NOT_FOUND, "workspace asset grant unavailable")
 }
-fn stamp(result: &Value) -> Result<Value, RpcError> {
+pub(super) fn stamp(result: &Value) -> Result<Value, RpcError> {
     result
         .get("participant")
         .filter(|v| v.is_object())
@@ -119,7 +119,7 @@ fn stamp(result: &Value) -> Result<Value, RpcError> {
         .ok_or_else(offline)
 }
 impl Host {
-    async fn asset_worker(
+    pub(super) async fn asset_worker(
         &self,
         client: &Client,
         workspace: Uuid,

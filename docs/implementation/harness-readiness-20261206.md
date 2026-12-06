@@ -20,11 +20,19 @@
 
 已有 388 个成功回合的会话曾在生成下一份摘要后停住。修复后从该停库副本又连续运行了 16 个真实文件工具回合，原会话累计 404 次成功，并保留了失败记录。末点空闲 RSS 为 436 MiB，末 8 轮耗时中位数约 9.6 秒。[长会话续跑](harness-memory-and-latency.md#long-session-resume)
 
+<a id="optional-office-pdf"></a>
+
+### Linux 的 PDF 和 Office 实际预览
+
+在普通宿主 UID 1000 建立的独立 Debian 用户态里，容器内 UID 为 0。按生产入口运行冻结的 `b34a769`，系统使用 Poppler 25.03.0、上游 LibreOffice 26.8.3.1 及真实 bwrap。原 PDF 和已保存 PDF 成果均经 Core 返回 PNG，两项共 1.33 秒。待处理 DOCX 的 PNG 用时 2.14 秒。由工具另存的 DOCX、XLSX、PPTX 经回环模型与 Core 输出 PNG，组合验收用时 6.00 秒，使用产品原有的 8 秒运行期限。
+
+另一份较慢的 UML 客体在相同 Core 上通过两个 PDF 用例，Office 触发原超时。CPU 原生 Debian 环境的四项均通过。使用预览的部署需要可见的系统类型库、兼容的 Office 安装及所需字体。原始结果在本机 `tmp/office-runtime-1et7cw1r/native-debian/native-results.json`，UML 对照在 `tmp/office-runtime-1et7cw1r/final-office-rpc.log`。
+
 ## 还有哪些影响使用的事项
 
 - 活跃长任务仍需证明在相近负载下有稳定的常驻工作集。306 回合已经能观察到改善，尚无数十亿至百亿 token 规模的稳定曲线。普通读页、写后运行、并发与恢复应分别用实际延迟和增长核对。
 - 两个独立工作区已经能人工交接附件。同区主模型消费已在合并版核验，跨托管工作区的主模型消费正在独立开发。重型 Team 新写权限、成员独立历史主体和后台 SSH 保留原有冻结条件。
-- 真实模型编码质量和产品 SSH 的专用目标需要操作者使用。可选 Core PDF 预览已在临时 Debian UML Linux 系统跑通两项真实 PNG RPC。部署机器需要系统可见的 Poppler 类型库。整份 Office 预览继续在兼容版 LibreOffice 上验收。常规 Office/PDF 读取与编辑已有真实文件验收。
+- 真实模型编码质量和产品 SSH 的专用目标需要操作者使用。可选 Core PDF 和 Office 预览均已实际输出 PNG，日常使用需在目标 Linux 部署依赖。[部署验证](#optional-office-pdf)
 - 若要停用旧 Team 入口或替换旧数据库，先确定现有通知与任务的处置。S-3、S-2、S-1 各阶段的切换与产品日常试用分别推进。支持平台当前以 Linux 为先，Windows 原生 Core 和 OpenHarmony 在后续矩阵中跟踪。
 
 产品需求、当前缺口及重要路径请分别查阅[功能需求](../requirement/harness-functional-requirements.md)、[持续开发目标板](todo.md#goal-board)、[缺陷清单](../defects.md)和[平台矩阵](../design/platform-matrix-20261031.md#targets)。

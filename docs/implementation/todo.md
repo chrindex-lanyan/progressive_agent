@@ -183,7 +183,7 @@
 | --- | --- |
 | **真实 Provider 固定任务与协议验收**（DeepSeek / OpenAI / Responses / Anthropic 思考与视觉、DeepSeek Search、R-03 M3 出口） | 专用测试账号与密钥引用（安全注入，不入仓库）、确认适用费率与**账号侧硬支出上限**证据、核对并批准版本 4 计划摘要（步骤见 [开发指南](../development.md#real-baseline-operator-checklist)） |
 | **真实 SSH 目标验收**（`read/list/exec/write`） | 专用测试主机与账号、带外核验的主机公钥指纹、显式私钥路径 `identity_file`、允许目录与清理范围（不能拿开发机免密 SSH 冒充产品验收） |
-| **可选 PDF 的 Core RPC** | 真实渲染器已有 9 项 Python 验证。补齐系统 Python 可见的 Poppler 类型库，在正确显示解释器与沙箱程序属主的 Linux 上重跑两个 Core 预览 RPC。本机记录在 `tmp/final-plugin-env-bb7wz7s9/REPORT.md` |
+| **可选 PDF 的 Core RPC** | 9 项渲染测试及 2 项真实 Core PNG RPC 已通过。后两项在系统 Python、bwrap 和 Poppler 25.03.0 齐备的临时 Debian UML Linux 环境运行。开发 VM 的裸系统仍需部署类型库。收据 `tmp/office-runtime-1et7cw1r/pdf-rpc.log` |
 | **可选 Office 预览完整验收** | 在目标 Linux x86_64 环境部署兼容版本 LibreOffice（`>= 26.8.2`）并配置 `PA_OFFICE_PREVIEW_HOME` |
 
 ---

@@ -62,7 +62,7 @@ Core 成功撤销 Grant 后，通过独立的客户端事件通道发送 grant.r
 
 恢复使用 verify 返回的同一份清单快照，不在验证后重新读取路径和期望 hash；复制后仍核对该快照的 hash/bytes。创建、验证和恢复均执行文件数 10000、单文件 2 GiB、总文件 4 GiB 限制；manifest 另限 16 MiB。读取使用 O_NOFOLLOW/O_NONBLOCK、有界内容及普通文件前后身份校验，拒绝读取过程中增长或替换的文件；上限由程序定义，manifest 的 `limits` 仅是说明。
 
-SSH 来源（schema 27 起，当前 schema 36）、调用、完成结果与审计按类型化闭包核验，保存文本供离线重放，不联网或恢复有效 SSH 授权。配置中私钥仅为引用，不包含私钥内容。SSH 边界见[只读契约](workspace-tools.md#ssh-readonly)。
+SSH 来源（schema 27 起）、调用、完成结果与审计按类型化闭包核验，保存文本供离线重放，不联网或恢复有效 SSH 授权。配置中私钥仅为引用，不包含私钥内容。SSH 边界见[只读契约](workspace-tools.md#ssh-readonly)。
 
 备份纳入独立私有 `root-images/v1` 文件，核对类型化来源、调用、主结果、审计及文件长度/摘要的一致性。旧 `offline-backup/1` 仅接受 schema 不高于 25、且没有 RootImage 证据或私有命名空间的备份。schema >=25 的文档附件验证继续有效；Python 的附件语义与 journal 头核验不代替 Core 的通用 journal 重放。恢复不会恢复附加根图片的有效授权。图片授权、私有保留和导出边界见[附加根图片](workspace-tools.md#attached-root-images)。
 
@@ -72,7 +72,7 @@ SSH 来源（schema 27 起，当前 schema 36）、调用、完成结果与审�
 
 资产保留和显式停机清理见[资产保留契约](m1-contract.md#asset-retention)。备份和导出不释放源引用；现有会话删除标记也保留可恢复历史。清理审计属于普通持久文件，随停机备份保存。[删除前记录核验](m1-contract.md#session-retention)已能比较完整会话记录与当前状态，但该 ZIP 不包含全部团队、作业和自动化业务数据，不能替代完整备份。同一只读入口也可核验完整备份与当前数据库、全部持久文件等价；通过不授予删除权；其他会话来源记录、KB/数据库提及和外部外键仍由同次依赖盘点保留阻断，schema 23 已提供独立计划确认后的单会话引用释放、删除回执和中断恢复；保留中的 KB 或其他会话来源仍不能被此入口解除。
 
-manifest `format=2`，记录 `offline-backup/2` schema、SQLite `user_version`、每个文件的相对路径/SHA-256/bytes、排除项和可选配置文件 hash，不保存宿主绝对路径。当前支持到 storage schema 36（含 interactive、结构化问题/回答 operation、自动化记录、工作区生命周期/身份选择、会话释放回执、任务认领标记及团队投递/唤醒表）；升级 Core schema 时必须同步审查工具上限和迁移演练。恢复保留非交互标记、needs_input/late operation、自动化身份，以及工作区 UUID、lifecycle、revision、路径选择及回执，不据此恢复执行权。释放中的备份保留待清理状态，恢复后须重新预览并显式确认；完成释放后的备份不会重建已移除会话。
+manifest `format=2`，记录 `offline-backup/2` schema、SQLite `user_version`、每个文件的相对路径/SHA-256/bytes、排除项和可选配置文件 hash，不保存宿主绝对路径。当前支持到 storage schema 37，覆盖工作区与会话身份、自动化、任务认领、团队投递及逐件原图和工具成果的来源记录；升级 Core schema 时必须同步审查工具上限和迁移演练。恢复保留非交互标记、needs_input/late operation、自动化身份，以及工作区 UUID、lifecycle、revision、路径选择及回执，不据此恢复执行权。释放中的备份保留待清理状态，恢复后须重新预览并显式确认；完成释放后的备份不会重建已移除会话。
 
 - 保存 SQLite、会话 journal、资产及其他必要的普通持久化文件；可选配置复制到备份的 `config/` 下。
 - 排除 `credentials/`、`provider-credentials/`、`keys/`、`provider-keys/`、`ingress-token`、`.env`，以及 `*.key`、`*.pem`、`*.secret`、`*.token`。

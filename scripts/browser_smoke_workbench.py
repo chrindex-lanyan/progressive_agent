@@ -653,7 +653,28 @@ def check_global_kb_entry(ui, *, write: bool, host: bool = False) -> None:
                   "r.params.scope==='global' && r.error?.data?.code==='kb_grant_denied')")
 
 
-def exercise(driver, api, endpoint, token, projects, a, b, model, config):
+def check_session_disk_usage(ui, state_dir, wid, sid, asset_bytes, control):
+    cursor, _ = ui.click_with_rpc_cursor(control)
+    response = base.wait_for('selected session storage response', lambda: ui.js(
+        "return window.smokeObservations.rpc.slice(arguments[0]).find(q => "
+        "q.method === 'session.disk_usage' && (q.result || q.error));", cursor))
+    usage = response.get('result', {})
+    journal_bytes = (state_dir / 'workers' / wid / 'sessions' / sid / 'events.jsonl').stat().st_size
+    expected = {'session_id': sid, 'journal_bytes': journal_bytes, 'referenced_asset_bytes': asset_bytes,
+                'referenced_asset_count': int(bool(asset_bytes)), 'estimated_bytes': journal_bytes + asset_bytes}
+    base.require(response['params']['session_id'] == sid and all(usage.get(k) == v for k, v in expected.items()),
+                 f'storage estimate must match the selected journal and original file: {usage} vs {expected}')
+    base.require(0 < expected['estimated_bytes'] < 1024 * 1024, 'fixture must exercise sub-MiB display')
+    asset_label = '不足 1 MiB' if asset_bytes else '0 MiB'
+    labels = ('已统计 不足 1 MiB', '日志 不足 1 MiB', '附件与工具成果 ' + asset_label,
+              f'{expected["referenced_asset_count"]} 个文件')
+    base.wait_for('visible session storage estimate', lambda: ui.js(
+        "const status = document.querySelector('#session-disk-status');"
+        "return status.getClientRects().length > 0 && arguments[0].every(label => status.innerText.includes(label));", labels))
+    return usage
+
+
+def exercise(driver, api, endpoint, token, projects, a, b, model, config, state_dir):
     ui = Browser(driver, {})
     driver.set_window_rect(x=0, y=0, width=1440, height=960)
     driver.navigate(endpoint + '/')
@@ -784,16 +805,38 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
     assert_sessions_in_branch(ui, aid, [a_session])
     assert_sessions_in_branch(ui, bid, [b_session])
     assert_no_flat_sessions(ui)
+    # Let the existing file.read produce one stored artifact in B.
+    scope_file = b / 'scope.txt'
+    scope_file.write_bytes(b'B_FILE_SENTINEL\n' * 2048)
     ui.type('#composer-input', 'synthetic read scope')
     ui.click('#send-btn')
     condition(ui, 'B tool reads only its own root',
               "document.querySelector('#transcript-list').textContent.includes('B_ROOT_CONFIRMED')")
     base.require(a_session != b_session and len(api.sessions(aid)) == len(api.sessions(bid)) == 1,
                  'the two session lists must not be joined')
+    disk_calls = "window.smokeObservations.rpc.filter(q => q.method === 'session.disk_usage')"
+    base.require(ui.js("return window.smokeObservations.rpc.some(q => q.method === 'session.submit') && "
+                       + disk_calls + ".length === 0;"), 'ordinary work must leave disk totals unread')
+    ui.panel('#management-panel')
+    source_bytes = scope_file.stat().st_size
+    check_session_disk_usage(ui, state_dir, bid, b_session, source_bytes, '#session-disk-usage > summary')
+    b_usage = check_session_disk_usage(ui, state_dir, bid, b_session, source_bytes, '#session-disk-refresh')
+    base.require(ui.js('return ' + disk_calls + '.map(q => q.params.session_id);') == [b_session, b_session],
+                 'opening and refreshing must make one request apiece for B')
     click_session(ui, aid, a_session)
     condition(ui, 'A draft restored', "document.querySelector('#composer-input').value === 'A isolated draft'")
     condition(ui, 'A final reply persisted and restored',
               "document.querySelector('#transcript-list').textContent.includes('A_FINISHED')")
+    ui.panel('#management-panel')
+    condition(ui, 'switch clears prior storage estimate', "!document.querySelector('#session-disk-usage').open && "
+              "document.querySelector('#session-disk-status').textContent === ''")
+    # Changing workers can navigate to a fresh document.
+    if not ui.js('return !!window.smokeObservations;'):
+        observe(ui)
+    a_usage = check_session_disk_usage(ui, state_dir, aid, a_session, 0, '#session-disk-usage > summary')
+    print(f"PASS: Firefox disk usage matched A and B journals ({a_usage['journal_bytes']}, {b_usage['journal_bytes']} B)"
+          f" and B's {source_bytes} B file.read artifact", flush=True)
+    ui.close_inspector()
     open_global_team_default(ui, False, a, revision=host_revision)
     check_global_kb_entry(ui, write=False)
     ui.click('#settings-close')
@@ -1293,7 +1336,7 @@ def main():
             model.release.clear()
             fresh, fresh_socket = launch_core(private / 'fresh')
             host, endpoint, api = launch_gui(fresh_socket)
-            owned_sessions = exercise(driver, api, endpoint, token, projects, a, b, model, config)
+            owned_sessions = exercise(driver, api, endpoint, token, projects, a, b, model, config, fresh_socket.parent)
             with NativeApi(fresh_socket, fresh.pid) as native_api:
                 base.require({row['id'] for row in workspaces(native_api)} == set(owned_sessions),
                              'workspaces added in Firefox must be registered by the Core')

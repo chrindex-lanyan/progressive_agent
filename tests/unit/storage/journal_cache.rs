@@ -287,6 +287,12 @@ fn oversized_append_checks_retry_identity_and_repairs_only_stale_index() {
     let next = append_audit(&mut store, session, "after");
     assert_eq!(next.seq, "3");
     assert!(store.journal_cache.is_empty());
+    let snapshot = draft(session, "request.snapshot", json!({"purpose":"main"}));
+    let refused = store.append_checking_latest(snapshot, "audit.note", |latest| {
+        assert_eq!(latest, Some(next.event_id));
+        Err(RpcError::new(CONFLICT, "latest event changed"))
+    });
+    assert!(matches!(refused, AppendOutcome::RejectedBeforeWrite(e) if e.code == CONFLICT));
     store.db.execute_batch("DROP TRIGGER keep_prefix").unwrap();
     store
         .db

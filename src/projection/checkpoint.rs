@@ -126,6 +126,51 @@ fn verify_suffix(
     Ok(())
 }
 
+fn checkpoint_text(
+    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
+    p: &Value,
+) -> Result<String, RpcError> {
+    let reference = parse(p["context_plan_summary"]["l2"]["summary_asset"].clone())?;
+    String::from_utf8(verified_asset(read, &reference)?)
+        .map_err(|_| problem("invalid context checkpoint summary"))
+}
+
+fn stored_summary(
+    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
+    p: &Value,
+) -> Result<Option<String>, RpcError> {
+    let Some(reference) = p.get("request_body_asset") else {
+        return Ok(None);
+    };
+    let body: AssetRef = parse(reference.clone())?;
+    if p["request_sha256"] != body.sha256 {
+        return Ok(None);
+    }
+    let wire: Value = serde_json::from_slice(&verified_asset(read, &body)?)
+        .map_err(|_| problem("invalid checkpoint request body"))?;
+    let summary = checkpoint_text(read, p)?;
+    let config = parse(p["provider_config"].clone())?;
+    // Only this known wire layout demonstrates the exact assistant summary.
+    // Other provider layouts and projection-only receipts retain their original reader.
+    if wire["messages"].get(1) != Some(&crate::compaction::l2_summary_message(&summary, &config)) {
+        return Ok(None);
+    }
+    let plan = checked_context_plan(read, p, 4)?;
+    let Some(l2) = plan.l2 else {
+        return Ok(None);
+    };
+    let Some(ids) = p["context_event_ids"].as_array() else {
+        return Ok(None);
+    };
+    let matches = l2
+        .covered
+        .messages
+        .iter()
+        .map(|e| json!(e.event_id))
+        .eq(ids.iter().take(l2.covered.messages.len()).cloned());
+    Ok(matches.then_some(summary))
+}
+
 /// Reconstruct every preceding frozen proof iteratively. Only one summary is carried to the next link.
 fn resolve(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
@@ -169,31 +214,14 @@ fn resolve(
         if let Some(base) = &checkpoint {
             verify_suffix(&history[..index], row, base)?;
         }
-        // A normal live turn can use the wire request the writer already froze.
-        // Old snapshots and explicit replay still reconstruct their source messages.
-        if let Some(body) = p.get("request_body_asset").filter(|_| committed_body) {
-            let body: AssetRef = parse(body.clone())?;
-            if p["request_sha256"] != body.sha256 {
-                return Err(problem("context checkpoint request digest mismatch"));
-            }
-            verified_asset(read, &body)?;
-            let plan = checked_context_plan(read, p, 4)?;
-            let l2 = plan
-                .l2
-                .ok_or_else(|| problem("missing checkpoint summary"))?;
-            let ids = p["context_event_ids"]
-                .as_array()
-                .ok_or_else(|| problem("context checkpoint coverage is incomplete"))?;
-            if !l2
-                .covered
-                .messages
-                .iter()
-                .map(|entry| json!(entry.event_id))
-                .eq(ids.iter().take(l2.covered.messages.len()).cloned())
-            {
-                return Err(problem("context checkpoint coverage is incomplete"));
-            }
+        // A changed or unavailable optional request body can still be rebuilt
+        // from the authoritative sources. Explicit replay always does so.
+        let saved = if committed_body {
+            stored_summary(read, p).ok().flatten()
         } else {
+            None
+        };
+        if saved.is_none() {
             let body =
                 project_snapshot_inner(read, row, &history[..=index], None, checkpoint.as_ref())?;
             if p["request_sha256"] != digest(&encode(&body)?) {
@@ -220,9 +248,10 @@ fn resolve(
         {
             return Ok(None);
         }
-        let reference = parse(summary["summary_asset"].clone())?;
-        let text = String::from_utf8(verified_asset(read, &reference)?)
-            .map_err(|_| problem("invalid context checkpoint summary"))?;
+        let text = match saved {
+            Some(text) => text,
+            None => checkpoint_text(read, p)?,
+        };
         checkpoint = Some(ContextCheckpoint {
             snapshot_id: row.event_id,
             last_seq: history[last_pos].seq.clone(),

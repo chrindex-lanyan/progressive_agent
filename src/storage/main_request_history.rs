@@ -73,8 +73,10 @@ impl Storage {
         let mut deferred = Vec::new();
         let mut notices = HashSet::new();
         let mut exact = false;
+        let mut accessed_source = false;
         let mut recall_runs = HashSet::new();
         let mut file = self.visit_observed_file(session, |offset, end, mut event| {
+            accessed_source |= event.payload["action"] == crate::history_access::AUDIT_ACTION;
             if !exact {
                 exact = crate::root_images::has_root_image_evidence(&event)
                     || crate::remote_ssh_records::has_evidence(&event)
@@ -159,6 +161,9 @@ impl Storage {
                 }
             }
         }
-        Ok((history, !exact && recall_runs.is_empty()))
+        Ok((
+            history,
+            !exact && !accessed_source && recall_runs.is_empty(),
+        ))
     }
 }

@@ -631,6 +631,10 @@ impl RuntimeService {
             .is_some_and(|(_, step)| crate::providers::continuation::enabled(&step.model.config));
         let boundary = boundary.map(|(run, step)| (run, step.id, step.clock.clone()));
         let authority_installed = self.history_access.get().is_some();
+        let has_dependencies = self
+            .history_access
+            .get()
+            .is_some_and(|a| a.has_dependencies(session));
         self.db(move |s| {
             let (history, committed_body) = if protected_prefix {
                 (all_events(s, session)?, false)
@@ -660,7 +664,7 @@ impl RuntimeService {
                     &history,
                     selection,
                     config,
-                    committed_body,
+                    committed_body && !has_dependencies,
                 )?,
                 None => None,
             };

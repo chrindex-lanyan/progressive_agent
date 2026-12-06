@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "team_delivery.rs"]
 mod delivery;
 
+const BOARD_PAGE_KEYS: usize = 64;
+const BOARD_PAGE_BYTES: usize = crate::wire::MAX_FRAME_BYTES / 2;
+
 const TEAM_SCHEMA: &str = "team schema is unavailable";
 const MAX_MEMBER_STEP_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MEMBER_TOOL_ARGUMENT_BYTES: usize = 256 * 1024;
@@ -3267,42 +3270,83 @@ impl Storage {
     }
 
     pub fn board(&self, session: Uuid) -> std::result::Result<BoardView, RpcError> {
+        self.board_page(session, None)
+    }
+
+    /// Entries and active locks share a key cursor, including lock-only keys.
+    pub fn board_page(
+        &self,
+        session: Uuid,
+        after: Option<&str>,
+    ) -> std::result::Result<BoardView, RpcError> {
+        if after.is_some_and(|key| !valid_board_key(key)) {
+            return Err(RpcError::invalid_params("invalid board cursor"));
+        }
         self.get_session(session)?;
         let Some(team) = self.team(session)? else {
             return Ok(BoardView::default());
         };
-        let entries = {
-            let mut stmt = self
-                .db
-                .prepare(
-                    "SELECT id,team_id,key,text,relative_link,revision,created_by,created_at,updated_at
-                     FROM board_entries WHERE team_id=?1 ORDER BY key",
-                )
+        let team = team.id.to_string();
+        let now = now_timestamp();
+        // Merge just the two key indexes; fetching bodies after paging avoids
+        // sorting dozens of maximum-size texts before the first row is consumed.
+        let mut keys = self.db.prepare(
+            "SELECT key FROM board_entries WHERE team_id=?1 AND key>?2
+             UNION SELECT entry_key FROM board_locks WHERE team_id=?1 AND entry_key>?2 AND expires_at>?3
+             ORDER BY 1 LIMIT ?4"
+        ).map_err(storage_error)?;
+        let mut entries = self
+            .db
+            .prepare(
+                "SELECT id,team_id,key,text,relative_link,revision,created_by,created_at,updated_at
+             FROM board_entries WHERE team_id=?1 AND key=?2",
+            )
+            .map_err(storage_error)?;
+        let mut locks = self
+            .db
+            .prepare(
+                "SELECT team_id,entry_key,mode,lock_token,owner_member_id,expires_at,created_at
+             FROM board_locks WHERE team_id=?1 AND entry_key=?2 AND expires_at>?3",
+            )
+            .map_err(storage_error)?;
+        let rows = keys
+            .query_map(
+                params![team, after.unwrap_or(""), now, BOARD_PAGE_KEYS + 1],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(storage_error)?;
+        let mut board = BoardView::default();
+        let mut used = 0;
+        let mut last = None;
+        for (index, key) in rows.enumerate() {
+            let key = key.map_err(storage_error)?;
+            if index == BOARD_PAGE_KEYS {
+                board.next_key = last;
+                break;
+            }
+            let entry = entries
+                .query_row(params![team, key], board_entry_row)
+                .optional()
                 .map_err(storage_error)?;
-            let rows = stmt
-                .query_map([team.id.to_string()], board_entry_row)
+            let lock = locks
+                .query_row(params![team, key, now], board_lock_row)
+                .optional()
                 .map_err(storage_error)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
+            used += serde_json::to_vec(&(&entry, &lock))
                 .map_err(storage_error)?
-        };
-        let locks = {
-            let mut stmt = self
-                .db
-                .prepare(
-                    "SELECT team_id,entry_key,mode,lock_token,owner_member_id,expires_at,created_at
-                     FROM board_locks WHERE team_id=?1 AND expires_at>?2 ORDER BY entry_key",
-                )
-                .map_err(storage_error)?;
-            let rows = stmt
-                .query_map(
-                    params![team.id.to_string(), now_timestamp()],
-                    board_lock_row,
-                )
-                .map_err(storage_error)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(storage_error)?
-        };
-        Ok(BoardView { entries, locks })
+                .len();
+            if used > BOARD_PAGE_BYTES {
+                if last.is_none() {
+                    return Err(storage_error("board row exceeds the page byte limit"));
+                }
+                board.next_key = last;
+                break;
+            }
+            board.entries.extend(entry);
+            board.locks.extend(lock);
+            last = Some(key);
+        }
+        Ok(board)
     }
 
     pub fn acquire_board_lock(
@@ -3593,25 +3637,57 @@ impl Storage {
         session: Uuid,
         key: &str,
     ) -> std::result::Result<Vec<BoardHistoryEntry>, RpcError> {
+        let page = self.board_history_page(session, key, 0)?;
+        if page.next_revision.is_some() {
+            return Err(RpcError::invalid_params(
+                "board history requires paging; start with after_revision=0",
+            )
+            .with_data(json!({"code":"team_board_window_required","after_revision":0})));
+        }
+        Ok(page.revisions)
+    }
+
+    pub fn board_history_page(
+        &self,
+        session: Uuid,
+        key: &str,
+        after: u64,
+    ) -> std::result::Result<BoardHistoryPage, RpcError> {
         if !valid_board_key(key) {
             return Err(RpcError::invalid_params("invalid board key"));
         }
+        let after = i64::try_from(after)
+            .map_err(|_| RpcError::invalid_params("invalid board revision cursor"))?;
         self.get_session(session)?;
         let Some(team) = self.team(session)? else {
-            return Ok(Vec::new());
+            return Ok(BoardHistoryPage::default());
         };
-        let mut stmt = self
-            .db
-            .prepare(
-                "SELECT id,team_id,entry_key,revision,text,relative_link,actor_member_id,operation,created_at
-                 FROM board_history WHERE team_id=?1 AND entry_key=?2 ORDER BY revision,rowid",
+        let mut stmt = self.db.prepare(
+            "SELECT id,team_id,entry_key,revision,text,relative_link,actor_member_id,operation,created_at
+             FROM board_history WHERE team_id=?1 AND entry_key=?2 AND revision>?3 ORDER BY revision LIMIT ?4"
+        ).map_err(storage_error)?;
+        let rows = stmt
+            .query_map(
+                params![team.id.to_string(), key, after, BOARD_PAGE_KEYS + 1],
+                board_history_row,
             )
             .map_err(storage_error)?;
-        let rows = stmt
-            .query_map(params![team.id.to_string(), key], board_history_row)
-            .map_err(storage_error)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage_error)
+        let mut page = BoardHistoryPage::default();
+        let mut used = 0;
+        for row in rows {
+            let revision = row.map_err(storage_error)?;
+            used += serde_json::to_vec(&revision).map_err(storage_error)?.len() + 1;
+            if page.revisions.len() == BOARD_PAGE_KEYS || used > BOARD_PAGE_BYTES {
+                let last = page
+                    .revisions
+                    .last()
+                    .ok_or_else(|| storage_error("board revision exceeds the page byte limit"))?;
+                page.next_revision = Some(last.revision);
+                break;
+            }
+            page.revisions.push(revision);
+        }
+        Ok(page)
     }
 
     pub fn start_member_run(

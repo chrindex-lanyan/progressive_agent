@@ -322,6 +322,14 @@ pub struct BoardLock {
 pub struct BoardView {
     pub entries: Vec<BoardEntry>,
     pub locks: Vec<BoardLock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct BoardHistoryPage {
+    pub revisions: Vec<BoardHistoryEntry>,
+    pub next_revision: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

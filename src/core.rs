@@ -3860,9 +3860,11 @@ impl Core {
                 serde_json::to_value(task).map_err(|_| internal())
             }
             "team.board.list" => {
-                let args: SessionId = object(params)?;
+                let args: BoardList = object(params)?;
                 let board = self
-                    .with_store(move |store| store.board(args.session_id))
+                    .with_store(move |store| {
+                        store.board_page(args.session_id, args.after_key.as_deref())
+                    })
                     .await?;
                 serde_json::to_value(board).map_err(|_| internal())
             }
@@ -3908,10 +3910,21 @@ impl Core {
             }
             "team.board.history" => {
                 let args: BoardHistoryRef = object(params)?;
-                let history = self
-                    .with_store(move |store| store.board_history(args.session_id, &args.key))
-                    .await?;
-                serde_json::to_value(history).map_err(|_| internal())
+                self.with_store(move |store| {
+                    let page = store.board_history_page(
+                        args.session_id,
+                        &args.key,
+                        args.after_revision.unwrap_or(0),
+                    )?;
+                    if args.after_revision.is_some() || page.next_revision.is_some() {
+                        serde_json::to_value(page)
+                    } else {
+                        // Keep the original array response for a complete first page.
+                        serde_json::to_value(page.revisions)
+                    }
+                    .map_err(|_| internal())
+                })
+                .await
             }
             "tasknode.reminder.configure" => {
                 let args: ConfigureReminder = object(params)?;
@@ -5285,10 +5298,17 @@ struct ReleaseBoardLock {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct BoardList {
+    session_id: Uuid,
+    after_key: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BoardHistoryRef {
     session_id: Uuid,
     #[serde(alias = "entry")]
     key: String,
+    after_revision: Option<u64>,
 }
 #[cfg(test)]
 #[path = "../tests/unit/core/basic.rs"]

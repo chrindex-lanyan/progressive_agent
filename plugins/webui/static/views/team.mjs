@@ -103,6 +103,7 @@ export function teamMessageWakeSupported(state, data) {
 export function createTeamView(state, {rpc, onStatus = (value, kind) => status('settings-team-status', value, kind), onUnauthorized, onObservationPage, onMembersLoaded, clock = globalThis} = {}) {
   let data = null, messages = [], messagesError = '', loaded = false, busy = null, sequence = 0, sessionId = null;
   let activeAction = null, renderedReadOnly = false;
+  let historyKey = null, nextHistoryRevision = null;
   let scope = null;
   const captureScope = () => ({epoch:state.epoch, connection:state.connectionEpoch, workspace:state.workspaceId, authenticated:state.authenticated});
   const scopeCurrent = () => scope !== null && scope.epoch === state.epoch
@@ -157,6 +158,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   }
   function clearSessionResults() {
     activeAction = null;
+    historyKey = null; nextHistoryRevision = null;
     setValue('settings-team-board-key', '');
     for (const id of ['settings-team-board-history-result']) {
       setText(id, ''); setHidden(id, true);
@@ -549,7 +551,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     list.replaceChildren();
     const entries = Array.isArray(data?.board?.entries) ? data.board.entries : [];
     const locks = Array.isArray(data?.board?.locks) ? data.board.locks : [];
-    if (!entries.length) list.append(el(document, 'li', 'empty', '黑板为空。'));
+    if (!entries.length && !locks.length) list.append(el(document, 'li', 'empty', '黑板为空。'));
     for (const entry of entries) {
       const li = el(document, 'li', 'card settings-team-board-entry');
       li.append(el(document, 'strong', '', entry.key));
@@ -563,6 +565,12 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       li.append(el(document, 'strong', '', '锁：' + lock.key));
       li.append(el(document, 'p', 'hint', 'owner：' + (lock.owner_member_id ? memberName(lock.owner_member_id) : '未指定') + ' · 到期：' + (formatLocalTime(lock.expires_at) ?? '不可得')));
       list.append(li);
+    }
+    if (data?.board?.next_key && state.capabilities?.has?.('team.board.list')) {
+      const row = el(document, 'li'), next = el(document, 'button', '', '下一页条目与锁');
+      next.type = 'button'; next.disabled = !!busy;
+      next.onclick = () => void nextBoardPage();
+      row.append(next); list.append(row);
     }
   }
   function own(object, key) { return plain(object) && Object.hasOwn(object, key); }
@@ -668,6 +676,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     setText('settings-team-session', id ? '会话：' + id + (renderedReadOnly ? ' · 只读' : '') : '尚未选择会话；选择会话后才能读取团队。');
     renderMode(); renderMembers(); renderMessages(); renderTasks(); renderActivity(); renderBoard();
     renderCapabilities();
+    setText('settings-team-board-history', nextHistoryRevision !== null && historyKey === value('settings-team-board-key').trim() ? '下一页历史' : '查看历史');
     for (const buttonId of ['settings-team-board-history', 'settings-team-refresh']) {
       const button = $(buttonId); if (button) button.disabled = !id || !!busy || (buttonId === 'settings-team-board-history' && !state.capabilities?.has?.('team.board.history'));
     }
@@ -804,17 +813,33 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   function messageMember(id) {
     return members().find(member => member.id === id) ?? null;
   }
+  async function nextBoardPage() {
+    const id = state.session?.id, cursor = data?.board?.next_key;
+    if (!id || busy || !cursor) return;
+    const action = beginAction(id);
+    busy = 'board'; render();
+    try {
+      const board = await rpc.call('team.board.list', {session_id:id, after_key:cursor});
+      if (currentAction(action)) { data = {...data, board}; setStatus('已读取下一页黑板。', 'is-ok'); }
+    } catch (error) { if (currentAction(action)) setStatus(humanizeError(error).slice(0,700), 'is-error'); }
+    finally { finishAction(action); }
+  }
   async function boardHistory() {
     const id = state.session?.id, key = value('settings-team-board-key').trim();
     if (!id || busy || !state.capabilities?.has?.('team.board.history')) return;
     if (!key) { setStatus('查看黑板历史需要 key。', 'is-error'); return; }
+    const params = {session_id:id, key};
+    if (key === historyKey && nextHistoryRevision !== null) params.after_revision = nextHistoryRevision;
     const action = beginAction(id);
     busy = 'board'; render(); setStatus('正在读取黑板历史…');
     try {
-      const result = await rpc.call('team.board.history', {session_id: id, key}); if (!currentAction(action)) return;
-      const out = $('settings-team-board-history-result'); if (out) { out.hidden = false; out.textContent = json(result); }
-      setStatus('已读取黑板历史；不会写入或释放锁。', 'is-ok');
-    } catch (error) { if (!currentAction(action)) return; setStatus(humanizeError(error).slice(0, 700) + '；没有自动重试。', 'is-error'); }
+      const result = await rpc.call('team.board.history', params);
+      if (!currentAction(action) || key !== value('settings-team-board-key').trim()) return;
+      historyKey = key; nextHistoryRevision = result?.next_revision ?? null;
+      const out = $('settings-team-board-history-result');
+      if (out) { out.hidden = false; out.textContent = json(Array.isArray(result) ? result : result.revisions); }
+      setStatus('已读取黑板历史。', 'is-ok');
+    } catch (error) { if (currentAction(action)) setStatus(humanizeError(error).slice(0,700), 'is-error'); }
     finally { finishAction(action); }
   }
   function syncSession(active = false) {
@@ -862,6 +887,10 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   $('settings-team-completion-refresh') && ($('settings-team-completion-refresh').onclick = () => void loadCompletion());
   $('settings-team-refresh') && ($('settings-team-refresh').onclick = () => void refresh());
   if ($('settings-team-mode')) $('settings-team-mode').onchange = () => void changeMode();
+  if ($('settings-team-board-key')) $('settings-team-board-key').oninput = () => {
+    historyKey = null; nextHistoryRevision = null;
+    setHidden('settings-team-board-history-result', true); render();
+  };
   $('settings-team-board-history') && ($('settings-team-board-history').onclick = () => void boardHistory());
   function openObservation(member, before) {
     if (!members().some(item => item.id === member && observable(item))) return false;

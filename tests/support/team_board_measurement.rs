@@ -1,8 +1,7 @@
-//! Opt-in TA-004 storage/serialization measurement, not a transport benchmark.
+//! Opt-in TA-004 public RPC pagination against a synthetic board.
 use super::{Fixture, session};
 use progressive_agent::team::{MAX_BOARD_TEXT_BYTES, valid_board_text};
 use progressive_agent::wire;
-use serde::Serialize;
 use serde_json::{Value, json};
 
 const ITEMS: usize = 17;
@@ -19,21 +18,11 @@ fn payloads() -> Vec<(&'static str, String)> {
     ]
 }
 
-// Matches the inner JSON-RPC success envelope with a short numeric request id.
-// Excludes newline, workspace/plugin wrappers, HTTP and network overhead.
-fn response_bytes(result: &impl Serialize) -> usize {
-    let value = wire::success(json!(1), serde_json::to_value(result).unwrap());
-    let line = value.to_string();
-    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), value);
-    line.len()
-}
-
-#[derive(Serialize)]
-struct Sample {
-    items: usize,
-    history_response_bytes: usize,
-    board_response_bytes: usize,
-    team_response_bytes: usize,
+// Include the JSON-RPC envelope used at the caller boundary.
+fn response_bytes(result: &Value) -> usize {
+    serde_json::to_vec(&wire::success(json!(1), result.clone()))
+        .unwrap()
+        .len()
 }
 
 #[test]
@@ -51,137 +40,143 @@ fn board_measurement_payloads_respect_raw_byte_not_json_byte_limit() {
     assert!(!valid_board_text("\0"));
 }
 
-#[test]
-#[ignore = "opt-in synthetic TA-004 response-size baseline"]
-fn blackboard_unpaged_responses_offline_measurement() {
-    let mut cases = Vec::new();
+#[tokio::test]
+#[ignore = "opt-in synthetic TA-004 paged RPC measurement"]
+async fn blackboard_unpaged_responses_offline_measurement() {
+    use progressive_agent::core::Core;
+    use uuid::Uuid;
+
     for (name, text) in payloads() {
         let fixture = Fixture::new();
-        let mut storage = fixture.open();
-        let history_session = session(&mut storage);
-        let board_session = session(&mut storage);
-        let history_lock = storage
-            .acquire_board_lock(history_session, "history", None, Some(3_600_000))
+        let mut store = fixture.open();
+        let session = session(&mut store);
+        let history_lock = store
+            .acquire_board_lock(session, "history", None, Some(3_600_000))
             .unwrap();
-        let mut samples = Vec::new();
-        for count in 1..=ITEMS {
-            let entry = storage
+        for index in 0..ITEMS {
+            store
                 .put_board_entry(
-                    history_session,
+                    session,
                     "history",
-                    (count - 1) as u64,
+                    index as u64,
                     Some(&text),
                     None,
                     history_lock.lock_token,
                     None,
                 )
                 .unwrap();
-            assert_eq!(entry.revision, count as u64);
-            let history = storage.board_history(history_session, "history").unwrap();
-            assert_eq!(history.len(), count);
-            for (index, revision) in history.iter().enumerate() {
-                assert_eq!(revision.revision, (index + 1) as u64);
-                assert_eq!(revision.text.as_deref(), Some(text.as_str()));
-                assert_eq!(revision.key, "history");
-                assert_eq!(
-                    revision.operation,
-                    if index == 0 { "created" } else { "updated" }
-                );
-            }
-            // Insert in reverse key order, checking the actual storage sort.
-            let key = format!("entry-{:02}", ITEMS - count);
-            let lock = storage
-                .acquire_board_lock(board_session, &key, None, Some(60_000))
+            let key = format!("entry-{:02}", ITEMS - index);
+            let lock = store
+                .acquire_board_lock(session, &key, None, Some(3_600_000))
                 .unwrap();
-            storage
-                .put_board_entry(
-                    board_session,
-                    &key,
-                    0,
-                    Some(&text),
-                    None,
-                    lock.lock_token,
-                    None,
-                )
+            store
+                .put_board_entry(session, &key, 0, Some(&text), None, lock.lock_token, None)
                 .unwrap();
-            storage
-                .release_board_lock(board_session, &key, lock.lock_token)
+            store
+                .release_board_lock(session, &key, lock.lock_token)
                 .unwrap();
-            let board = storage.board(board_session).unwrap();
-            assert_eq!(board.entries.len(), count);
-            assert!(board.locks.is_empty());
-            for (index, entry) in board.entries.iter().enumerate() {
-                assert_eq!(entry.key, format!("entry-{:02}", ITEMS - count + index));
-                assert_eq!(entry.revision, 1);
-                assert_eq!(entry.text.as_deref(), Some(text.as_str()));
-            }
-            let team = storage.team_view(board_session).unwrap();
-            assert_eq!(team.board, board);
-            assert_eq!(team.members.len(), 1); // Lazy, stable leader only.
-            assert!(team.tasks.is_empty());
-            samples.push(Sample {
-                items: count,
-                history_response_bytes: response_bytes(&history),
-                board_response_bytes: response_bytes(&board),
-                // Storage defaults; Core overwrites capability booleans.
-                team_response_bytes: response_bytes(&team),
-            });
         }
-        storage
-            .release_board_lock(history_session, "history", history_lock.lock_token)
+        store
+            .acquire_board_lock(session, "entry-04-open", None, Some(3_600_000))
             .unwrap();
-        let history = storage.board_history(history_session, "history").unwrap();
-        let latest = storage.board(history_session).unwrap();
-        assert_eq!(latest.entries.len(), 1);
-        assert_eq!(latest.entries[0].revision, ITEMS as u64);
-        assert_eq!(latest.entries[0].text.as_deref(), Some(text.as_str()));
-        assert!(response_bytes(&latest) < wire::MAX_FRAME_BYTES);
-        let board = storage.board(board_session).unwrap();
-        drop(storage);
-        let reopened = fixture.open();
-        assert_eq!(
-            reopened.board_history(history_session, "history").unwrap(),
-            history
+        drop(store);
+        let core = Core::new(fixture.open(), 4);
+        core.initialized();
+        let instance = Uuid::new_v4();
+        let client = core
+            .handle(instance, "client.open", json!({"key":"board-pages"}))
+            .await
+            .unwrap()["client_ref"]
+            .clone();
+        let call = async |method, params| {
+            let envelope = core
+                .handle(
+                    instance,
+                    "rpc.dispatch",
+                    json!({"client_ref":client,"request":wire::request(1,method,params)}),
+                )
+                .await
+                .unwrap();
+            assert!(envelope["response"]["error"].is_null(), "{envelope}");
+            let bytes = response_bytes(&envelope);
+            assert!(
+                bytes < wire::MAX_FRAME_BYTES,
+                "{method} {name} returned {bytes} bytes"
+            );
+            envelope["response"]["result"].clone()
+        };
+        let team = call("team.get", json!({"session_id":session})).await;
+        let mut board = call("team.board.list", json!({"session_id":session})).await;
+        assert_eq!(team["board"], board);
+        let mut entries = Vec::new();
+        let mut locks = Vec::new();
+        let mut board_pages = 0;
+        let mut max_bytes = response_bytes(&team);
+        loop {
+            board_pages += 1;
+            max_bytes = max_bytes.max(response_bytes(&board));
+            for entry in board["entries"].as_array().unwrap() {
+                assert_eq!(entry["text"].as_str(), Some(text.as_str()));
+                entries.push(entry["key"].as_str().unwrap().to_owned());
+            }
+            locks.extend(
+                board["locks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|l| l["key"].as_str().unwrap().to_owned()),
+            );
+            let Some(cursor) = board["next_key"].as_str() else {
+                break;
+            };
+            board = call(
+                "team.board.list",
+                json!({"session_id":session,"after_key":cursor}),
+            )
+            .await;
+            assert!(board_pages <= ITEMS + 2, "cursor did not advance");
+        }
+        let mut expected = (1..=ITEMS)
+            .map(|i| format!("entry-{i:02}"))
+            .collect::<Vec<_>>();
+        expected.push("history".to_owned());
+        assert_eq!(entries, expected);
+        assert_eq!(locks, ["entry-04-open", "history"]);
+        let mut seen = 0;
+        let mut history_pages = 0;
+        let mut after = None;
+        loop {
+            let mut args = json!({"session_id":session,"key":"history"});
+            if let Some(cursor) = after {
+                args["after_revision"] = json!(cursor);
+            }
+            let page = call("team.board.history", args).await;
+            history_pages += 1;
+            max_bytes = max_bytes.max(response_bytes(&page));
+            if name == "small_ascii" {
+                assert!(page.is_array());
+            }
+            let revisions = page
+                .as_array()
+                .or_else(|| page["revisions"].as_array())
+                .unwrap();
+            for revision in revisions {
+                seen += 1;
+                assert_eq!(revision["revision"], seen);
+                assert_eq!(revision["text"].as_str(), Some(text.as_str()));
+            }
+            after = page["next_revision"].as_u64();
+            if after.is_none() {
+                break;
+            }
+            assert_eq!(after, Some(seen));
+        }
+        assert_eq!(seen, ITEMS as u64);
+        if name != "small_ascii" {
+            assert!(board_pages > 1 && history_pages > 1);
+        }
+        println!(
+            "TA004 {name}: board_pages={board_pages}, history_pages={history_pages}, peak_response_bytes={max_bytes}"
         );
-        assert_eq!(reopened.board(history_session).unwrap(), latest);
-        assert_eq!(reopened.board(board_session).unwrap(), board);
-        assert_eq!(reopened.team_view(board_session).unwrap().board, board);
-        // Every single-row response fits; accumulated max-size data does not.
-        let first = &samples[0];
-        let last = samples.last().unwrap();
-        assert!(first.history_response_bytes < wire::MAX_FRAME_BYTES);
-        assert!(first.board_response_bytes < wire::MAX_FRAME_BYTES);
-        assert!(first.team_response_bytes < wire::MAX_FRAME_BYTES);
-        let exceeds = name != "small_ascii";
-        assert_eq!(last.history_response_bytes > wire::MAX_FRAME_BYTES, exceeds);
-        assert_eq!(last.board_response_bytes > wire::MAX_FRAME_BYTES, exceeds);
-        assert_eq!(last.team_response_bytes > wire::MAX_FRAME_BYTES, exceeds);
-        cases.push(json!({
-            "case": name,
-            "payload_utf8_bytes": text.len(),
-            "payload_json_string_bytes": serde_json::to_string(&text).unwrap().len(),
-            "first_over_frame": {
-                "history_revisions": samples.iter().find(|s| s.history_response_bytes > wire::MAX_FRAME_BYTES).map(|s| s.items),
-                "board_entries": samples.iter().find(|s| s.board_response_bytes > wire::MAX_FRAME_BYTES).map(|s| s.items),
-                "team_board_entries": samples.iter().find(|s| s.team_response_bytes > wire::MAX_FRAME_BYTES).map(|s| s.items),
-            },
-            "history_latest_entries": latest.entries.len(),
-            "history_latest_response_bytes": response_bytes(&latest),
-            "reopen_equal": true,
-            "samples": samples,
-        }));
     }
-    println!(
-        "TA004_MEASUREMENT {}",
-        json!({
-            "schema": 1,
-            "max_frame_bytes": wire::MAX_FRAME_BYTES,
-            "max_board_text_bytes": MAX_BOARD_TEXT_BYTES,
-            "items_per_layout": ITEMS,
-            "envelope": "inner JSON-RPC success; numeric id=1; no newline or transport wrapper",
-            "team_capabilities": "Storage defaults; not Core runtime readiness",
-            "transport_executed": false,
-            "cases": cases,
-        })
-    );
 }

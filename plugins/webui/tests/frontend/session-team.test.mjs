@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {Node} from './fake-dom.mjs';
+import {Node,descendants} from './fake-dom.mjs';
 import {createState,TEAM_CAPABILITIES} from '../../static/state.mjs';
 import {createTeamView} from '../../static/views/team.mjs';
 
@@ -222,4 +222,36 @@ test('team mode fails closed on archived sessions and rejects a delayed save fro
   assert.equal(mode.checked, false);
   assert.equal(f.view.data().session_id, 'B');
   assert.equal(f.view.data().members[0].name, 'B');
+});
+
+test('the Team board follows key and revision cursors one page at a time', async t => {
+  const row = key => ({key, text:key, revision:1});
+  const f = fixture(t, (method, params) => {
+    if (method === 'team.get') return {...snapshot('worker'), board:{entries:[row('first')], locks:[], next_key:'first'}};
+    if (method === 'team.board.list') {
+      assert.deepEqual(params, {session_id:'A', after_key:'first'});
+      return {entries:[row('second')],locks:[]};
+    }
+    if (method === 'team.board.history') {
+      if (params.after_revision === undefined) return {revisions:[{revision:1}],next_revision:1};
+      assert.deepEqual(params, {session_id:'A', key:'finding', after_revision:1});
+      return {revisions:[{revision:2}],next_revision:null};
+    }
+    return [];
+  });
+  f.state.capabilities.add('team.board.list');
+  f.state.capabilities.add('team.board.history');
+  f.view.syncSession(true); await settle();
+  const list = f.node('settings-team-board');
+  const next = descendants(list).find(n => n.textContent === '下一页条目与锁' && n.tagName === 'BUTTON');
+  assert.ok(next); next.onclick(); await settle();
+  assert.match(list.textContent, /second/);
+  assert.doesNotMatch(list.textContent, /first|下一页/);
+  f.node('settings-team-board-key').value = 'finding';
+  const history = f.node('settings-team-board-history');
+  history.onclick(); await settle();
+  assert.equal(history.textContent, '下一页历史');
+  history.onclick(); await settle();
+  assert.equal(history.textContent, '查看历史');
+  assert.deepEqual(JSON.parse(f.node('settings-team-board-history-result').textContent), [{revision:2}]);
 });

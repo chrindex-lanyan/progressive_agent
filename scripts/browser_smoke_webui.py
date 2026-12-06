@@ -154,7 +154,7 @@ def exercise_ssh_grants(ui, endpoint, token, workspace, downloads, core, temp, f
         &&!row.querySelector('input').checked&&row.querySelector('button').disabled
         &&!document.querySelector('#ssh-grant-list li')&&!document.body.textContent.includes('credential-must-not-be-read');
     })()""")
-    ui.driver.set_window_rect(width=450, height=900)
+    ui.set_narrow_viewport(450)
     ui.js("document.querySelector('[data-ssh-confirm]').scrollIntoView({block:'center'});return true;")
     ui.check('SSH narrow confirmation is visible and clickable', """(() => {
       const e=document.querySelector('[data-ssh-confirm]'),r=e.getBoundingClientRect();
@@ -394,7 +394,8 @@ def main():
                     {QUESTIONS_ENV}, {'PA_SMOKE_IMAGES'}, {'PA_SMOKE_IMAGE_UPLOADS'}, {'PA_SMOKE_AUTOMATIONS'})
                     or active_modes & {ACTIVITY_STATUS_MODE, FORM_ALIGNMENT_MODE, SEARCH_ALLOW_MODE, SKILLS_ENV, JOBS_ENV,
                                        'PA_SMOKE_WORKSPACE_LIFECYCLE', 'PA_SMOKE_WORKSPACE_HISTORY',
-                                       'PA_SMOKE_PROGRESS', 'PA_SMOKE_SESSION_GRANTS', 'PA_SMOKE_GRANTS'}):
+                                       'PA_SMOKE_PROGRESS', 'PA_SMOKE_SESSION_GRANTS', 'PA_SMOKE_GRANTS',
+                                       'PA_SMOKE_SSH_GRANTS'}):
                 # Viewport calibration uses only this smoke's isolated Firefox.
                 argv = [*argv, '--remote-allow-system-access']
             super().__init__(argv, cwd, env, owned=owned)

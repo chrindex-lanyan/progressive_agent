@@ -503,6 +503,7 @@ class BrowserSshGrantsTests(unittest.TestCase):
         checks, clicks, snapshots, panels = [], [], [], []
         ui = SimpleNamespace(
             driver=SimpleNamespace(set_window_rect=lambda **kw: None, navigate=lambda _: None),
+            set_narrow_viewport=lambda _width: None,
             type=lambda *a: None, click=clicks.append, panel=panels.append,
             js=lambda *a: {'schema_version': capability_checks.FULL_WIRING_STORAGE_SCHEMA,
                           'capabilities': list(capability_checks.SSH_HUMAN_CAPABILITIES)},

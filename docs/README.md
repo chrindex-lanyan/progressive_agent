@@ -29,6 +29,7 @@
 | --- | --- |
 | [核心运行契约](implementation/m1-contract.md) | 持久化（SQLite schema 36 / JSONL v2）、资产清理与工作区运维、运行协调、审批核验、KB/团队接线、RPC 方法索引。 |
 | [会话交互与预算](implementation/sessions.md) | 本地权限模式、界面导航与滑动窗口、历史搜索与 90 天逻辑保留、跨会话授权、提示词、进度/目标、后台作业、提问、累计预算与自动化。 |
+| [上下文压缩实现](implementation/compaction.md) | L1 收益优先裁剪、自适应最近窗口、L2 动态摘要预算与一次续接、硬门估算、冻结/回放不变量。 |
 | [工作区工具与沙箱](implementation/workspace-tools.md) | Linux Bash `bwrap` 隔离、成果下载与 PDF/Office 预览、图片/文档上传、SSH 远程工具、附加目录授权、文件搜索、AGENTS 与 Skills。 |
 | [Provider 协议说明](implementation/provider-notes.md) | 四种协议（DeepSeek / OpenAI Chat / Responses / Anthropic）、视觉与思考续接边界、模型发现与 DeepSeek 预置插件。 |
 | [KB 复用与停机备份](implementation/kb-reuse.md) | 两级资料库提案审核、内存授权、停机一致性备份/恢复限制。 |

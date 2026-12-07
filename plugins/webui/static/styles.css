@@ -2542,3 +2542,37 @@ details[open]>summary{margin-bottom:8px}
   margin-top:4px;
   border-top:1px solid var(--line-soft);
 }
+
+/* Phase B2: clean KB grid alignment, inline ? heading rows, and calm card rhythm. Zero hex. */
+:root[data-style="material-design"] #settings-panel-kb .settings-grid{
+  align-items:end;
+  gap:10px 14px;
+}
+:root[data-style="material-design"] #settings-panel-kb .settings-kb-heading,
+:root[data-style="material-design"] #settings-panel-kb .settings-kb-inline-head{
+  display:flex;
+  align-items:center;
+  gap:6px;
+}
+:root[data-style="material-design"] #settings-panel-kb .settings-kb-inline-head h5{
+  margin:0;
+}
+:root[data-style="material-design"] #settings-panel-kb details.settings-advanced{
+  margin-top:12px;
+  padding:10px 14px;
+  border:1px solid var(--line-soft);
+  border-radius:var(--radius-md);
+  background:var(--card-bg);
+}
+:root[data-style="material-design"] #settings-panel-kb details.settings-advanced > summary{
+  font-weight:580;
+  color:var(--text-strong);
+  cursor:pointer;
+}
+:root[data-style="material-design"] #settings-panel-kb details.settings-advanced[open] > summary{
+  margin-bottom:10px;
+}
+:root[data-style="material-design"] #settings-panel-kb .settings-field > .hint{
+  margin-top:4px;
+  font-size:11.5px;
+}

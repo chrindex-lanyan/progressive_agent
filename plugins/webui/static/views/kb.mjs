@@ -496,6 +496,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     renderSelect('settings-kb-grant-select', grants.map(g => [g.grant_id, (g.scope === 'write' ? '写入' : '读取') + ' · ' + g.grant_id.slice(0, 8)]), grants.some(g => g.grant_id === selectedGrant) ? selectedGrant : '', '选择 grant');
   }
   function renderSummary() {
+    setHidden('settings-kb-summary', !summary && busy === 'load');
     if (!summary) { setText('settings-kb-summary', '尚未读取。'); return; }
     const c = plain(summary.counts) ? summary.counts : {};
     const u = plain(summary.usage) ? summary.usage : {};
@@ -4644,7 +4645,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     const expectedScope = scope, expectedSession = state.session?.id ?? null;
     const request = ++reviewSequence;
     reviewBusy = 'proposals'; renderReview();
-    if (!quiet) setStatus('正在读取 ' + scope + ' 提案队列… 不会自动重试');
+    if (!quiet) setStatus('正在读取 ' + scope + ' 提案队列…');
     try {
       const result = await rpc.call('kb.proposal.list', proposalListParams());
       if (!reviewCurrent(request, expectedScope, expectedSession)) return false;
@@ -4670,7 +4671,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     const previousId = selectedProposal?.id ?? null;
     const expectedScope = scope, expectedSession = state.session?.id ?? null;
     const request = ++reviewSequence;
-    reviewBusy = 'detail'; renderReview(); setStatus('正在读取提案… 不会自动重试');
+    reviewBusy = 'detail'; renderReview(); setStatus('正在读取提案…');
     try {
       const result = await rpc.call('kb.proposal.get', {scope:expectedScope, proposal_id:id, ...recordArchiveParams(true)});
       if (!reviewCurrent(request, expectedScope, expectedSession)) return false;
@@ -5096,7 +5097,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   async function load() {
     if (!kbSupported(state)) { setStatus('服务端未声明完整知识库能力。', 'is-error'); return false; }
     if (busy) return false;
-    busy = 'load'; render(); setStatus('正在读取 ' + scope + ' 知识库… 不会自动重试');
+    busy = 'load'; render(); setStatus('正在读取 ' + scope + ' 知识库…');
     const request = ++sequence;
     const expectedScope = scope, expectedSession = state.session?.id ?? null;
     try {
@@ -6207,7 +6208,7 @@ export function createKbExportView(state, {rpc, getScope = () => 'workspace',
     }
     if (busy) return false;
     const expectedScope = scopeNow(), expectedSession = sessionNow(), request = ++sequence;
-    busy = 'options'; render(); setStatus('正在读取导出选项… 不会自动重试');
+    busy = 'options'; render(); setStatus('正在读取导出选项…');
     try {
       const result = await rpc.call('kb.export.options', {scope:expectedScope});
       if (!current(request, expectedScope, expectedSession)) return false;

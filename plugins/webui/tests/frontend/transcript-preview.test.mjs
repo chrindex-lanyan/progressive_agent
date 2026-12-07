@@ -178,6 +178,21 @@ test('a late truncated result converts a call preview without clearing the call 
   assert.deepEqual(f.reads[1].params,{session_id:'s',event_id:'swap-result',section:'body'});
   f.preview.release();
   assert.equal(f.reads[1].signal.aborted,true);
+
+  // Re-opening after swap must run only the result listener, not the detached call listener.
+  const resultBox=content.children.find(child=>child.dataset.toolPart==='result');
+  details.open=true;
+  const reopen=details.dispatch('toggle');
+  assert.equal(f.reads.length,3);
+  assert.deepEqual(f.reads[2].params,{session_id:'s',event_id:'swap-result',section:'body'});
+  await resolve(f,reopen,payload('full result body',0,100));
+  assert.equal(resultBox.textContent,'full result body');
+  assert.equal(resultBox.hidden,false);
+  assert.match(callBox.textContent,/"path": "doc.txt"/,'reopening must not overwrite the bounded call preview');
+  // Scrolling the recycled call node must not trigger pagination for the result viewport.
+  callBox.scrollHeight=240;callBox.clientHeight=40;callBox.scrollTop=200;
+  callBox.dispatch('wheel',{deltaY:40});
+  assert.equal(f.reads.length,3,'detached call listeners must not paginate the active result');
 });
 
 test('reject oversized or inconsistent windows and route only current 401',async()=>{

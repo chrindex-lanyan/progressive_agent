@@ -20,9 +20,6 @@ function fixture() {
     return node;
   };
   dialog.querySelectorAll = () => controls.slice();
-  dialog.removeEventListener = (type, handler) => {
-    if (dialog.listeners?.[type] === handler) delete dialog.listeners[type];
-  };
   dialog.showModal = () => { dialog.open = true; };
   dialog.close = () => { dialog.open = false; dialog.dispatch('close', {}); };
   return {doc, dialog, controls, make};

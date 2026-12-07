@@ -4,6 +4,7 @@
   "title": "PDF 预览插件（Python）",
   "version": "0.1.0",
   "kind": "preview",
+  "lifecycle": "oneshot",
   "description": "将 PDF 页面渲染为预览图像。",
   "platform": [
     "linux",

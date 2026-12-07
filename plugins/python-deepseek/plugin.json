@@ -4,6 +4,7 @@
   "title": "DeepSeek 模型插件（Python）",
   "version": "0.1.0",
   "kind": "provider",
+  "lifecycle": "oneshot",
   "description": "通过 Python stdio 协议桥接 DeepSeek OpenAI 兼容模型接口。",
   "platform": [
     "linux",

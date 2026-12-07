@@ -4,6 +4,7 @@
   "title": "文档解析插件（Python）",
   "version": "0.1.0",
   "kind": "tool",
+  "lifecycle": "oneshot",
   "description": "解析上传的 PDF / Office 文档文本供会话读取。",
   "platform": [
     "linux",

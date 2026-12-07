@@ -28,6 +28,7 @@ mod kb_export;
 pub mod permission;
 pub mod plan;
 pub mod plugin_registry;
+pub mod plugin_supervisor;
 pub mod progress;
 pub(crate) mod projection;
 pub mod prompts;

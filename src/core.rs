@@ -64,6 +64,8 @@ pub struct Core {
     plugins: OnceLock<PluginStatusState>,
     /// Local manifest-driven plugin registry and per-plugin config owner.
     plugin_registry: OnceLock<Arc<crate::plugin_registry::PluginRegistry>>,
+    /// Optional in-process multi-plugin supervisor for non-builtin plugins.
+    plugin_supervisor: OnceLock<Arc<crate::plugin_supervisor::PluginSupervisor>>,
     harness_write: tokio::sync::Mutex<()>,
 }
 
@@ -510,6 +512,7 @@ impl Core {
             workspace: OnceLock::new(),
             plugins: OnceLock::new(),
             plugin_registry: OnceLock::new(),
+            plugin_supervisor: OnceLock::new(),
             harness_write: tokio::sync::Mutex::new(()),
         })
     }
@@ -539,6 +542,16 @@ impl Core {
             .map_err(|_| RpcError::new(wire::CONFLICT, "plugin registry is already configured"))
     }
 
+    pub fn configure_plugin_supervisor(
+        &self,
+        supervisor: Arc<crate::plugin_supervisor::PluginSupervisor>,
+    ) -> Result<(), RpcError> {
+        let _ = self.plugin_registry.set(Arc::clone(supervisor.registry()));
+        self.plugin_supervisor
+            .set(supervisor)
+            .map_err(|_| RpcError::new(wire::CONFLICT, "plugin supervisor is already configured"))
+    }
+
     fn plugin_runtime_snapshot(&self) -> crate::plugin_registry::RuntimeSnapshot {
         let ingress = self.ingress.get();
         let (state, restart_attempt, restart_supported) = match self.plugins.get() {
@@ -564,6 +577,8 @@ impl Core {
             restart_attempt,
             restart_supported,
             bundled_dir: crate::plugin_registry::default_bundled_plugins_dir(),
+            supervised: false,
+            managed: std::collections::HashMap::new(),
         }
     }
 
@@ -572,12 +587,15 @@ impl Core {
         method: &'static str,
         params: Value,
     ) -> Result<Value, RpcError> {
+        let snapshot = self.plugin_runtime_snapshot();
+        if let Some(supervisor) = self.plugin_supervisor.get() {
+            return supervisor.dispatch_rpc(method, params, snapshot).await;
+        }
         let registry = self
             .plugin_registry
             .get()
             .cloned()
             .ok_or_else(|| RpcError::new(wire::NOT_READY, "plugin registry is unavailable"))?;
-        let snapshot = self.plugin_runtime_snapshot();
         tokio::task::spawn_blocking(move || registry.dispatch_rpc(method, params, &snapshot))
             .await
             .map_err(|_| RpcError::new(wire::STORAGE_ERROR, "plugin registry task failed"))?
@@ -1479,6 +1497,9 @@ impl Core {
             .await
         {
             log::warn!("image upload workers did not settle before the shutdown budget expired");
+        }
+        if let Some(supervisor) = self.plugin_supervisor.get() {
+            supervisor.shutdown().await;
         }
         if let Some(exports) = self.exports.get()
             && !exports.drain(timeout.saturating_sub(start.elapsed())).await
@@ -2690,6 +2711,9 @@ impl Core {
                 if self.plugin_registry.get().is_some() {
                     capabilities.extend(crate::plugin_registry::CAPABILITIES);
                 }
+                if self.plugin_supervisor.get().is_some() {
+                    capabilities.extend(crate::plugin_registry::SUPERVISOR_CAPABILITIES);
+                }
                 if self.runtime.get().is_some() {
                     capabilities.push("session.transcript.artifacts");
                 }
@@ -2868,6 +2892,10 @@ impl Core {
                 self.dispatch_plugin_registry("plugin.config.set", params)
                     .await
             }
+            "plugin.start" => self.dispatch_plugin_registry("plugin.start", params).await,
+            "plugin.stop" => self.dispatch_plugin_registry("plugin.stop", params).await,
+            "plugin.reload" => self.dispatch_plugin_registry("plugin.reload", params).await,
+            "plugin.logs" => self.dispatch_plugin_registry("plugin.logs", params).await,
             "plugin.restart" => {
                 // Strict shape: no extra fields, no false, no missing confirm.
                 let args: ExplicitPluginRestart = object(params)?;

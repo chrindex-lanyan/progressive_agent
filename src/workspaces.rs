@@ -303,7 +303,7 @@ struct Host {
     provider: HostProviderState,
     harness: HostHarnessState,
     ingress: HostIngressState,
-    plugin_registry: Arc<crate::plugin_registry::PluginRegistry>,
+    plugin_supervisor: Arc<crate::plugin_supervisor::PluginSupervisor>,
     provider_gen: AtomicU64,
     harness_gen: AtomicU64,
     credential_reservations: Vec<(PathBuf, PathBuf)>,
@@ -798,7 +798,6 @@ impl Host {
         method: &'static str,
         params: Value,
     ) -> Result<Value, RpcError> {
-        let registry = self.plugin_registry.clone();
         let current = self.ingress.current.clone();
         let snapshot = crate::plugin_registry::RuntimeSnapshot {
             ingress_name: Some(current.name),
@@ -816,10 +815,12 @@ impl Host {
             restart_attempt: 0,
             restart_supported: false,
             bundled_dir: crate::plugin_registry::default_bundled_plugins_dir(),
+            supervised: false,
+            managed: HashMap::new(),
         };
-        tokio::task::spawn_blocking(move || registry.dispatch_rpc(method, params, &snapshot))
+        self.plugin_supervisor
+            .dispatch_rpc(method, params, snapshot)
             .await
-            .map_err(|_| storage_unavailable())?
     }
 
     async fn host_ingress_settings_get(&self) -> Result<Value, RpcError> {
@@ -1008,6 +1009,10 @@ impl Host {
             "workbench.plugin.config.set" => {
                 self.host_plugin_rpc("plugin.config.set", params).await
             }
+            "workbench.plugin.start" => self.host_plugin_rpc("plugin.start", params).await,
+            "workbench.plugin.stop" => self.host_plugin_rpc("plugin.stop", params).await,
+            "workbench.plugin.reload" => self.host_plugin_rpc("plugin.reload", params).await,
+            "workbench.plugin.logs" => self.host_plugin_rpc("plugin.logs", params).await,
             "workbench.list" => {
                 parse::<Empty>(params)?;
                 let rows: Vec<_> = self
@@ -1192,6 +1197,7 @@ impl Host {
     }
     async fn shut_down(&self) {
         self.stop.cancel();
+        self.plugin_supervisor.shutdown().await;
         let slots: Vec<_> = self.slots.lock().unwrap().values().cloned().collect();
         futures_util::future::join_all(slots.into_iter().map(|slot| async move {
             if let Some(worker) = slot.worker.lock().await.take() {
@@ -1514,8 +1520,8 @@ pub async fn run(
         settings,
         core,
         config,
-        plugin_registry: Arc::new(crate::plugin_registry::PluginRegistry::new(
-            host_settings_dir.clone(),
+        plugin_supervisor: crate::plugin_supervisor::PluginSupervisor::new(Arc::new(
+            crate::plugin_registry::PluginRegistry::new(host_settings_dir.clone()),
         )),
         host_settings_dir,
         provider,
@@ -1534,6 +1540,7 @@ pub async fn run(
     if ready.send(_socket.path.clone()).is_err() {
         return Ok(());
     }
+    host.plugin_supervisor.spawn_autostart();
     let limit = Arc::new(Semaphore::new(CONNECTION_LIMIT));
     let mut clients = JoinSet::new();
     let outcome = loop {

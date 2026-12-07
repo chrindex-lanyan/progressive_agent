@@ -7,7 +7,8 @@
 //! Phase-1 scope: CRUD, inspection, enable/disable, update, and schema-backed config.
 //! Lifecycle changes take effect on Core restart/reload (`restart_required: true`).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -41,6 +42,103 @@ const MAX_ARG_BYTES: usize = 4096;
 const MAX_ENV_ALLOWLIST: usize = 64;
 const MAX_CAPABILITIES: usize = 64;
 const VALID_KINDS: &[&str] = &["ingress", "provider", "tool", "preview"];
+const MAX_RESTART_ATTEMPTS_LIMIT: u32 = 20;
+const MIN_SHUTDOWN_TIMEOUT_MS: u64 = 100;
+const MAX_SHUTDOWN_TIMEOUT_MS: u64 = 30_000;
+const MAX_STARTUP_GRACE_MS: u64 = 30_000;
+
+const fn default_true() -> bool {
+    true
+}
+const fn default_max_restart_attempts() -> u32 {
+    3
+}
+const fn default_shutdown_timeout_ms() -> u64 {
+    3_000
+}
+const fn default_startup_grace_ms() -> u64 {
+    250
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginLifecycle {
+    #[default]
+    Daemon,
+    Oneshot,
+}
+
+impl PluginLifecycle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Daemon => "daemon",
+            Self::Oneshot => "oneshot",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartPolicy {
+    #[default]
+    OnFailure,
+    Never,
+    Always,
+}
+
+impl RestartPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OnFailure => "on_failure",
+            Self::Never => "never",
+            Self::Always => "always",
+        }
+    }
+}
+
+/// Live process state overlay produced by `PluginSupervisor` for one installed plugin.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ManagedStatus {
+    pub runtime_state: String,
+    pub pid: Option<u32>,
+    pub generation: u64,
+    pub restart_attempt: u32,
+    pub started_at: Option<String>,
+    pub stopped_at: Option<String>,
+    pub last_exit_code: Option<i32>,
+    pub last_error: Option<String>,
+    pub applied_digest: Option<String>,
+    pub applied_config_revision: Option<u64>,
+    pub ready_signaled: bool,
+}
+
+/// Authoritative launch specification read by `PluginSupervisor`.
+/// `config_values` carries unredacted values for private stdin bootstrap only and
+/// is redacted in `Debug`.
+#[derive(Clone)]
+pub struct LaunchSpec {
+    pub id: String,
+    pub manifest: PluginManifest,
+    pub manifest_digest: String,
+    pub source_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub enabled: bool,
+    pub config_revision: u64,
+    pub config_values: Map<String, Value>,
+}
+
+impl fmt::Debug for LaunchSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LaunchSpec")
+            .field("id", &self.id)
+            .field("version", &self.manifest.version)
+            .field("lifecycle", &self.manifest.lifecycle)
+            .field("enabled", &self.enabled)
+            .field("config_revision", &self.config_revision)
+            .field("config_values", &"[REDACTED]")
+            .finish()
+    }
+}
 const REGISTRY_TEMP_PREFIX: &str = ".registry.pending-";
 const CONFIG_TEMP_PREFIX: &str = ".config.pending-";
 
@@ -57,6 +155,13 @@ pub const CAPABILITIES: &[&str] = &[
     "plugin.config.set",
 ];
 
+pub const SUPERVISOR_CAPABILITIES: &[&str] = &[
+    "plugin.start",
+    "plugin.stop",
+    "plugin.reload",
+    "plugin.logs",
+];
+
 pub const WORKBENCH_CAPABILITIES: &[&str] = &[
     "workbench.plugin.list",
     "workbench.plugin.get",
@@ -68,6 +173,10 @@ pub const WORKBENCH_CAPABILITIES: &[&str] = &[
     "workbench.plugin.update",
     "workbench.plugin.config.get",
     "workbench.plugin.config.set",
+    "workbench.plugin.start",
+    "workbench.plugin.stop",
+    "workbench.plugin.reload",
+    "workbench.plugin.logs",
 ];
 
 /// Host-supplied read-only runtime state for the built-in protected ingress plugin.
@@ -82,6 +191,8 @@ pub struct RuntimeSnapshot {
     pub restart_attempt: u32,
     pub restart_supported: bool,
     pub bundled_dir: Option<PathBuf>,
+    pub supervised: bool,
+    pub managed: HashMap<String, ManagedStatus>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -103,6 +214,18 @@ pub struct PluginManifest {
     pub env_allowlist: Vec<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub lifecycle: PluginLifecycle,
+    #[serde(default = "default_true")]
+    pub autostart: bool,
+    #[serde(default)]
+    pub restart_policy: RestartPolicy,
+    #[serde(default = "default_max_restart_attempts")]
+    pub max_restart_attempts: u32,
+    #[serde(default = "default_shutdown_timeout_ms")]
+    pub shutdown_timeout_ms: u64,
+    #[serde(default = "default_startup_grace_ms")]
+    pub startup_grace_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_schema: Option<Value>,
 }
@@ -176,6 +299,90 @@ impl PluginRegistry {
         Self {
             root: data_dir.join(PLUGINS_DIR),
             lock: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn clear_restart_required(&self, id: &str) {
+        if let Ok(mut dirty) = self.lock.lock() {
+            dirty.remove(id);
+        }
+    }
+
+    pub fn clear_all_restart_required(&self) {
+        if let Ok(mut dirty) = self.lock.lock() {
+            dirty.clear();
+        }
+    }
+
+    /// Reads the current launch spec (including unredacted private config) for one plugin.
+    pub fn launch_spec(&self, id: &str) -> Result<Option<LaunchSpec>, RpcError> {
+        validate_plugin_id(id)?;
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| storage_error("registry_lock_poisoned"))?;
+        let doc = self.read_registry_rpc()?;
+        let Some(record) = doc.plugins.iter().find(|item| item.manifest.id == id) else {
+            return Ok(None);
+        };
+        let config = self.read_config_rpc(id)?;
+        Ok(Some(self.build_launch_spec(record, config)))
+    }
+
+    /// Reads launch specs for all installed non-builtin plugins.
+    pub fn all_launch_specs(&self) -> Result<Vec<LaunchSpec>, RpcError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| storage_error("registry_lock_poisoned"))?;
+        let doc = self.read_registry_rpc()?;
+        let mut specs = Vec::with_capacity(doc.plugins.len());
+        for record in &doc.plugins {
+            let config = self.read_config_rpc(&record.manifest.id)?;
+            specs.push(self.build_launch_spec(record, config));
+        }
+        Ok(specs)
+    }
+
+    /// Renders a single installed plugin view overlaid with live supervisor state.
+    pub fn plugin_view(
+        &self,
+        id: &str,
+        snapshot: &RuntimeSnapshot,
+    ) -> Result<Option<Value>, RpcError> {
+        validate_plugin_id(id)?;
+        if id == BUILTIN_WEBUI_ID {
+            return Ok(Some(builtin_webui_view(snapshot)));
+        }
+        let dirty = self
+            .lock
+            .lock()
+            .map_err(|_| storage_error("registry_lock_poisoned"))?;
+        let doc = self.read_registry_rpc()?;
+        Ok(doc
+            .plugins
+            .iter()
+            .find(|item| item.manifest.id == id)
+            .map(|record| {
+                installed_view_with_status(
+                    record,
+                    dirty.contains(id),
+                    snapshot.supervised,
+                    snapshot.managed.get(id),
+                )
+            }))
+    }
+
+    fn build_launch_spec(&self, record: &InstalledPlugin, config: ConfigDocument) -> LaunchSpec {
+        LaunchSpec {
+            id: record.manifest.id.clone(),
+            manifest: record.manifest.clone(),
+            manifest_digest: record.manifest_digest.clone(),
+            source_dir: PathBuf::from(&record.source_path),
+            data_dir: self.plugin_dir(&record.manifest.id),
+            enabled: record.enabled,
+            config_revision: config.revision,
+            config_values: config.values,
         }
     }
 
@@ -260,9 +467,19 @@ impl PluginRegistry {
         };
         let mut plugins = vec![builtin_webui_view(snapshot)];
         let mut installed_ids = HashSet::from([BUILTIN_WEBUI_ID.to_string()]);
+        let mut any_restart_required = false;
         for record in &doc.plugins {
             installed_ids.insert(record.manifest.id.clone());
-            plugins.push(installed_view(record, dirty.contains(&record.manifest.id)));
+            let view = installed_view_with_status(
+                record,
+                dirty.contains(&record.manifest.id),
+                snapshot.supervised,
+                snapshot.managed.get(&record.manifest.id),
+            );
+            if view["restart_required"].as_bool() == Some(true) {
+                any_restart_required = true;
+            }
+            plugins.push(view);
         }
         let bundled = discover_bundled(snapshot.bundled_dir.as_deref(), &installed_ids);
         Ok(json!({
@@ -270,7 +487,8 @@ impl PluginRegistry {
             "plugins": plugins,
             "bundled": bundled,
             "warnings": warnings,
-            "restart_required": !dirty.is_empty(),
+            "restart_required": if snapshot.supervised { any_restart_required } else { !dirty.is_empty() },
+            "hot_reload_supported": snapshot.supervised,
         }))
     }
 
@@ -304,7 +522,12 @@ impl PluginRegistry {
         let config = self.read_config_rpc(id)?;
         Ok(json!({
             "revision": doc.revision,
-            "plugin": installed_view(record, dirty.contains(id)),
+            "plugin": installed_view_with_status(
+                record,
+                dirty.contains(id),
+                snapshot.supervised,
+                snapshot.managed.get(id),
+            ),
             "config": render_config_view(id, record.manifest.config_schema.as_ref(), &config),
         }))
     }
@@ -781,6 +1004,9 @@ fn builtin_webui_view(snapshot: &RuntimeSnapshot) -> Value {
         "kind": "ingress",
         "description": "内置 Web 控制台与 RPC 桥接插件，受核心保护，不可禁用或卸载。",
         "origin": "builtin",
+        "lifecycle": "daemon",
+        "autostart": true,
+        "restart_policy": "on_failure",
         "installed": true,
         "enabled": true,
         "protected": true,
@@ -813,13 +1039,40 @@ fn builtin_webui_config_view() -> Value {
 }
 
 fn installed_view(record: &InstalledPlugin, restart_required: bool) -> Value {
+    installed_view_with_status(record, restart_required, false, None)
+}
+
+fn installed_view_with_status(
+    record: &InstalledPlugin,
+    dirty: bool,
+    supervised: bool,
+    managed: Option<&ManagedStatus>,
+) -> Value {
     let source_missing = !Path::new(&record.source_path).join(MANIFEST_FILE).is_file();
     let title = record
         .manifest
         .title
         .as_deref()
         .unwrap_or(&record.manifest.name);
-    let runtime_state = if source_missing { "error" } else { "stopped" };
+    let default_state = if source_missing {
+        "error"
+    } else if supervised && record.enabled && record.manifest.lifecycle == PluginLifecycle::Oneshot
+    {
+        "ready"
+    } else {
+        "stopped"
+    };
+    let runtime_state = managed
+        .map(|s| s.runtime_state.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_state);
+    let active_process = matches!(runtime_state, "starting" | "running");
+    let stale_running = active_process
+        && managed.is_some_and(|s| {
+            s.applied_digest.as_deref() != Some(record.manifest_digest.as_str())
+                || s.applied_config_revision != Some(record.config_revision)
+        });
+    let restart_required = if supervised { stale_running } else { dirty };
     json!({
         "id": record.manifest.id,
         "name": record.manifest.name,
@@ -829,12 +1082,26 @@ fn installed_view(record: &InstalledPlugin, restart_required: bool) -> Value {
         "description": record.manifest.description.as_deref().unwrap_or(""),
         "platform": record.manifest.platform,
         "origin": "local",
+        "lifecycle": record.manifest.lifecycle.as_str(),
+        "autostart": record.manifest.autostart,
+        "restart_policy": record.manifest.restart_policy.as_str(),
+        "max_restart_attempts": record.manifest.max_restart_attempts,
+        "shutdown_timeout_ms": record.manifest.shutdown_timeout_ms,
+        "startup_grace_ms": record.manifest.startup_grace_ms,
         "installed": true,
         "enabled": record.enabled,
         "protected": false,
         "runtime_state": runtime_state,
+        "pid": managed.and_then(|s| s.pid),
+        "generation": managed.map_or(0, |s| s.generation),
+        "restart_attempt": managed.map_or(0, |s| s.restart_attempt),
+        "started_at": managed.and_then(|s| s.started_at.as_deref()),
+        "stopped_at": managed.and_then(|s| s.stopped_at.as_deref()),
+        "last_exit_code": managed.and_then(|s| s.last_exit_code),
+        "last_error": managed.and_then(|s| s.last_error.as_deref()),
+        "ready_signaled": managed.is_some_and(|s| s.ready_signaled),
         "restart_required": restart_required,
-        "restart_supported": false,
+        "restart_supported": supervised && record.manifest.lifecycle == PluginLifecycle::Daemon,
         "source_path": record.source_path,
         "source_missing": source_missing,
         "manifest_digest": record.manifest_digest,
@@ -1058,6 +1325,30 @@ fn validate_and_normalize_manifest(
                 "invalid capability entry",
             ));
         }
+    }
+    if manifest.max_restart_attempts > MAX_RESTART_ATTEMPTS_LIMIT {
+        return Err(invalid(
+            "max_restart_attempts",
+            "invalid_manifest_field",
+            format!("max_restart_attempts must be <= {MAX_RESTART_ATTEMPTS_LIMIT}"),
+        ));
+    }
+    if !(MIN_SHUTDOWN_TIMEOUT_MS..=MAX_SHUTDOWN_TIMEOUT_MS).contains(&manifest.shutdown_timeout_ms)
+    {
+        return Err(invalid(
+            "shutdown_timeout_ms",
+            "invalid_manifest_field",
+            format!(
+                "shutdown_timeout_ms must be between {MIN_SHUTDOWN_TIMEOUT_MS} and {MAX_SHUTDOWN_TIMEOUT_MS}"
+            ),
+        ));
+    }
+    if manifest.startup_grace_ms > MAX_STARTUP_GRACE_MS {
+        return Err(invalid(
+            "startup_grace_ms",
+            "invalid_manifest_field",
+            format!("startup_grace_ms must be <= {MAX_STARTUP_GRACE_MS}"),
+        ));
     }
     if let Some(schema) = &manifest.config_schema {
         validate_config_schema(schema)?;
@@ -1572,7 +1863,7 @@ fn render_config_view(id: &str, schema: Option<&Value>, doc: &ConfigDocument) ->
     })
 }
 
-fn validate_plugin_id(id: &str) -> Result<(), RpcError> {
+pub fn validate_plugin_id(id: &str) -> Result<(), RpcError> {
     let bytes = id.as_bytes();
     if bytes.is_empty()
         || bytes.len() > 64

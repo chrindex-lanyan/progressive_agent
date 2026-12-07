@@ -4,6 +4,7 @@
   "title": "Office 预览插件（Python）",
   "version": "0.1.0",
   "kind": "preview",
+  "lifecycle": "oneshot",
   "description": "将常见 Office 文档渲染为可预览格式。",
   "platform": [
     "linux",

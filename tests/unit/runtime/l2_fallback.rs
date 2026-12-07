@@ -1778,10 +1778,7 @@ async fn ctx05_soft_pressure_triggers_before_hard_gate_with_raw_fallback() {
     let requests = f.mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     let main_body = encode(&requests[1]).unwrap().len();
-    assert!(
-        main_body >= 172_570 && main_body <= 191_744,
-        "body={main_body}"
-    );
+    assert!((172_570..=191_744).contains(&main_body), "body={main_body}");
 }
 
 #[tokio::test]

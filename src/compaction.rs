@@ -42,7 +42,7 @@ pub const PLAN_FORMAT_VERSION_V3: u32 = 3;
 pub const PLAN_FORMAT_VERSION_V4: u32 = 4;
 
 pub(crate) fn supports_plan_format(projection: u64, format: u64) -> bool {
-    matches!((projection, format), (3, 1) | (4, 2 | 3 | 4))
+    matches!((projection, format), (3, 1) | (4, 2..=4))
 }
 // Up to 4,096 ordered witnesses and 4,096 protected UUIDs fit alongside L1.
 // This is the frozen audit asset size; the summary model has its own input limit.

@@ -128,7 +128,7 @@ a{color:var(--blue);overflow-wrap:anywhere;text-decoration-thickness:1px;text-un
 [data-workspace-sessions] li.workbench-session-row:has([aria-current=page]) button.workbench-session-menu-btn{opacity:1}
 [data-workspace-sessions] li button.workbench-session-menu-btn:hover:not(:disabled){background:var(--state-hover,var(--tint));color:var(--text-strong)}
 [data-workspace-sessions] li button[aria-current=page]{background:var(--tint);color:var(--blue);font-weight:550;border-color:transparent}
-.workbench-session-menu{position:fixed;z-index:18;min-width:196px;padding:4px;display:flex;flex-direction:column;gap:2px}
+.workbench-session-menu{position:fixed;right:auto;bottom:auto;z-index:18;width:max-content;min-width:188px;max-width:min(260px,calc(100vw - 16px));padding:4px;display:flex;flex-direction:column;gap:2px}
 .workbench-session-menu button{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:32px;padding:6px 10px;border:0;border-radius:8px;text-align:start;font-size:12.5px}
 .workbench-session-menu button:disabled{opacity:.45;cursor:not-allowed;background:transparent;color:var(--muted)}
 .workbench-session-id-hint{font-family:var(--font-mono);font-size:11px;color:var(--muted)}
@@ -2371,7 +2371,7 @@ details[open]>summary{margin-bottom:8px}
   overflow:hidden;
   clip:rect(0,0,0,0);
 }
-:root[data-style="material-design"] .composer-permission select{
+:root[data-style="material-design"] #composer-form .composer-permission select#composer-permission-mode{
   min-height:30px;
   height:30px;
   padding:2px 8px;
@@ -2381,19 +2381,20 @@ details[open]>summary{margin-bottom:8px}
   color:var(--muted-strong);
   font-size:12.5px;
   font-weight:500;
+  box-shadow:none;
   cursor:pointer;
 }
-:root[data-style="material-design"] .composer-permission select:hover:not(:disabled){
+:root[data-style="material-design"] #composer-form .composer-permission select#composer-permission-mode:hover:not(:disabled){
   background:var(--state-hover);
   color:var(--text-strong);
 }
-:root[data-style="material-design"] .composer-permission select:focus{
+:root[data-style="material-design"] #composer-form .composer-permission select#composer-permission-mode:focus{
   box-shadow:none;
   border-color:var(--line-strong);
   background:var(--state-hover);
 }
-:root[data-style="material-design"] .composer-permission select[data-mode="danger-full-access"],
-:root[data-style="material-design"] .composer-permission select[data-mode="danger-full-access"]:hover:not(:disabled){
+:root[data-style="material-design"] #composer-form .composer-permission select#composer-permission-mode[data-mode="danger-full-access"],
+:root[data-style="material-design"] #composer-form .composer-permission select#composer-permission-mode[data-mode="danger-full-access"]:hover:not(:disabled){
   color:var(--danger);
   background:var(--danger-bg);
   border-color:var(--danger-line);
@@ -2415,7 +2416,7 @@ details[open]>summary{margin-bottom:8px}
   min-width:0;
   max-width:100%;
 }
-:root[data-style="material-design"] .composer-model-bar select{
+:root[data-style="material-design"] #composer-form .composer-model-bar select{
   width:auto;
   max-width:min(14rem,42vw);
   min-height:30px;
@@ -2427,18 +2428,19 @@ details[open]>summary{margin-bottom:8px}
   color:var(--text);
   font-size:12.5px;
   font-weight:500;
+  box-shadow:none;
   cursor:pointer;
   text-overflow:ellipsis;
 }
-:root[data-style="material-design"] .composer-model-bar #composer-thinking-select{
+:root[data-style="material-design"] #composer-form .composer-model-bar select#composer-thinking-select{
   max-width:7.5rem;
   color:var(--muted-strong);
 }
-:root[data-style="material-design"] .composer-model-bar select:hover:not(:disabled){
+:root[data-style="material-design"] #composer-form .composer-model-bar select:hover:not(:disabled){
   background:var(--state-hover);
   color:var(--text-strong);
 }
-:root[data-style="material-design"] .composer-model-bar select:focus{
+:root[data-style="material-design"] #composer-form .composer-model-bar select:focus{
   box-shadow:none;
   border-color:var(--line-strong);
   background:var(--state-hover);

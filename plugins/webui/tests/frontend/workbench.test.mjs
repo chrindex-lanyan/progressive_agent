@@ -117,7 +117,7 @@ function picker(client,{beforeSelect=()=>{},newOperation=()=>S}={},viewOptions={
   const nodes=new Map(),state={live:true},selected=[],timers=new Set();
   const clock={setInterval(fn){timers.add(fn);return fn;},clearInterval(fn){timers.delete(fn);},setTimeout,clearTimeout};
   const doc={defaultView:{addEventListener(){}},addEventListener(){},getElementById(id){if(!nodes.has(id))nodes.set(id,doc.createElement('div'));return nodes.get(id);},createElement:tag=>{
-    const node=new Node(tag);node.classList={toggle(){}};node.focus=()=>{doc.activeElement=node;};node.querySelectorAll=selector=>node.childNodes.flatMap(x=>{const child=x.childNodes[0];return selector==='button'&&child?.tagName==='BUTTON'?[child]:[];});
+    const node=new Node(tag);node.style={};node.classList={toggle(){}};node.focus=()=>{doc.activeElement=node;};node.querySelectorAll=selector=>node.childNodes.flatMap(x=>{const child=x.childNodes[0];return selector==='button'&&child?.tagName==='BUTTON'?[child]:[];});
     Object.defineProperty(node,'firstElementChild',{get(){return this.childNodes[0];}});node.removeAttribute=key=>delete node.attributes[key];
     node.remove=()=>{const list=nodes.get('workbench-list');if(list)list.childNodes=list.childNodes.filter(child=>child!==node);};return node;
   }};
@@ -517,9 +517,11 @@ test('session row menu exposes copy-id, archive, and stop disabled when stopped'
   const menuBtn = descendants(f.get('workbench-list')).find(node => node.dataset.sessionMenu === S);
   assert.ok(menuBtn, 'session row must expose a menu trigger');
   assert.equal(menuBtn.getAttribute('aria-haspopup'), 'menu');
+  menuBtn.getBoundingClientRect = () => ({left: 220, right: 246, top: 180, bottom: 206, width: 26, height: 26});
   menuBtn.onclick();
   const menu = descendants(f.doc.body).find(node => node.className.includes('workbench-session-menu'));
   assert.ok(menu && !menu.hidden);
+  assert.equal(menu.style.right, 'auto', 'floating session menu must reset inherited .app-menu right:0');
   const [copyItem, archiveItem, stopItem] = menu.childNodes;
   assert.equal(copyItem.dataset.sessionAction, 'copy-id');
   assert.equal(copyItem.title, S);

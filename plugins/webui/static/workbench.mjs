@@ -262,9 +262,12 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const r=menuState.trigger.getBoundingClientRect?.();
     if(!r)return;
     const w=doc.documentElement?.clientWidth??1024,h=doc.documentElement?.clientHeight??768;
-    const box=sessionMenu.getBoundingClientRect?.()??{width:190,height:112};
+    sessionMenu.style.right='auto';
+    sessionMenu.style.bottom='auto';
+    const box=sessionMenu.getBoundingClientRect?.()??{width:200,height:112};
+    const menuWidth=Math.min(box.width||200,Math.max(160,w-16));
     const gap=4,edge=8;
-    const left=Math.max(edge,Math.min(r.right-box.width,w-box.width-edge));
+    const left=Math.max(edge,Math.min(r.right-menuWidth,w-menuWidth-edge));
     const top=r.bottom+gap+box.height<=h-edge?r.bottom+gap:Math.max(edge,r.top-box.height-gap);
     sessionMenu.style.left=left+'px';
     sessionMenu.style.top=top+'px';

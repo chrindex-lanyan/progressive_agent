@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createState,selectSession} from '../../static/state.mjs';
-import {createUsageView,usageWarning,tokenText,estimatedInputText,budgetSourceText,contextWindowSourceText,compactionView,sessionPulseView} from '../../static/views/usage.mjs';
+import {createUsageView,usageWarning,tokenText,estimatedInputText,budgetSourceText,contextWindowSourceText,compactionView,sessionPulseView, compactTokens} from '../../static/views/usage.mjs';
 import {readFileSync} from 'node:fs';
 import {Node,doc} from './fake-dom.mjs';
 
@@ -441,7 +441,9 @@ test('large usage amounts show compact Chinese units with exact text-only annota
   const exact = f.node('usage-total').childNodes.filter(node => node.className === 'usage-exact');
   assert.equal(exact.length, 1);assert.equal(exact[0].tagName, 'SMALL');
   assert.equal(exact[0].textContent, '（39,736,008）');
-  assert.equal(f.node('pulse-total-tokens').textContent, '39,736,008', 'composer quick metrics retain their layout');
+  assert.equal(f.node('pulse-total-tokens').textContent, '39.7M', 'composer quick total uses compact unit');
+  const totalTitle = f.node('pulse-total-metric').getAttribute?.('title') ?? f.node('pulse-total-metric').title ?? '';
+  assert.ok(totalTitle.includes('39,736,008'), 'exact token count stays in tooltip');
   f.view.render();
   assert.equal(f.node('usage-total').textContent, '3973.6万（39,736,008）', 'rerenders do not accumulate annotations');
   for (const [value, expected] of [[9999,'9999'],[10000,'1万（10,000）'],[0,'0'],[null,'不可得'],[-1,'不可得'],[Number.MAX_SAFE_INTEGER+1,'不可得']]) {
@@ -475,4 +477,16 @@ test('cache rate uses paired reported counts, not independent totals', () => {
     cache_rate_tokens: {prompt_tokens: 100, cached_tokens: 25}};
   assert.equal(sessionPulseView({usage: {totals}}).cacheRate, '25.0%');
   assert.equal(sessionPulseView({usage: {totals: {...totals, cache_rate_tokens: null}}}).cacheRate, '—');
+});
+
+test('compactTokens formats readable units with clean rollover', () => {
+  assert.equal(compactTokens(null), '—');
+  assert.equal(compactTokens(0), '0');
+  assert.equal(compactTokens(999), '999');
+  assert.equal(compactTokens(1000), '1K');
+  assert.equal(compactTokens(12400), '12.4K');
+  assert.equal(compactTokens(999999), '1M');
+  assert.equal(compactTokens(39533973), '39.5M');
+  assert.equal(compactTokens(260123456), '260M');
+  assert.equal(compactTokens(1250000000), '1.3B');
 });

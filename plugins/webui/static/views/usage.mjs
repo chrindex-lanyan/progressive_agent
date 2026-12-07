@@ -181,6 +181,22 @@ function integer(value) {
 function grouped(value) {
   return integer(value) === null ? '—' : value.toLocaleString('en-US');
 }
+export function compactTokens(value) {
+  const n = integer(value);
+  if (n === null) return '—';
+  if (n < 1_000) return String(n);
+  const units = [[1e3, 'K'], [1e6, 'M'], [1e9, 'B'], [1e12, 'T']];
+  for (let i = 0; i < units.length; i++) {
+    const [scale, suffix] = units[i];
+    const scaled = n / scale;
+    const rounded = scaled >= 100 ? Math.round(scaled) : Math.round(scaled * 10) / 10;
+    if (rounded < 1000 || i === units.length - 1) {
+      const text = scaled >= 100 ? String(rounded) : rounded.toFixed(1).replace(/\.0$/, '');
+      return text + suffix;
+    }
+  }
+  return String(n);
+}
 function decimal(value) {
   return Number.isFinite(value) && value >= 0 ? value.toFixed(1) : null;
 }
@@ -241,11 +257,12 @@ export function sessionPulseView(data) {
   const usage = objectValue(data?.usage) ?? {}, counters = runCounters(data);
   const tps = latestMainTps(usage), cache = cacheRate(usage), context = contextUse(usage);
   const missing = integer(usage.missing_usage);
+  const totalCount = integer(usage.totals?.total_tokens);
   return {
     rounds: grouped(counters.rounds), steps: grouped(counters.steps),
     tps: tps.text, tpsTitle: tps.title,
-    totalTokens: grouped(integer(usage.totals?.total_tokens)),
-    totalTitle: '累计使用的词元数（按服务商报告）。' + (missing === null ? '缺少用量数据 的响应数不可得。' : '另有 ' + missing + ' 个响应缺少可用用量数据。'),
+    totalTokens: compactTokens(totalCount),
+    totalTitle: (totalCount === null ? '累计使用的词元数（按服务商报告）。' : '累计 ' + grouped(totalCount) + ' 词元（按服务商报告）。') + (missing === null ? '缺少用量数据 的响应数不可得。' : '另有 ' + missing + ' 个响应缺少可用用量数据。'),
     cacheRate: cache.text, cacheTitle: cache.title,
     context: context.text, contextRatio: context.ratio ?? null, contextTitle: context.title,
   };

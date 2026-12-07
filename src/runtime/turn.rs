@@ -1975,6 +1975,7 @@ impl RuntimeService {
         // still over the strict gate; use its rendered summary as prior data and
         // ask for one wider coverage. This cannot loop: only a first candidate
         // generated in this attempt is eligible, and only one extension is sent.
+        let mut extension_retry: Option<Value> = None;
         if first_was_new
             && Self::gate_failure(step, after_bytes).is_some()
             && after_bytes < before_body_bytes
@@ -2026,7 +2027,7 @@ impl RuntimeService {
                     } = next;
                     // A non-fatal second failure retains the first candidate;
                     // storage, stop and poisoned errors still propagate.
-                    if let Ok(second) = self
+                    match self
                         .request_l2_summary(
                             session,
                             run,
@@ -2038,30 +2039,62 @@ impl RuntimeService {
                         )
                         .await?
                     {
-                        let mut second_view = crate::compaction::view_with_l2_summary(
-                            &l1_view,
-                            next_coverage.len(),
-                            &second.summary,
-                            &step.model.config,
-                        );
-                        let measured = Self::measure_main_body(
-                            step,
-                            &mut second_view,
-                            &prefix.tools,
-                            auxiliary,
-                            prefix.failure_reminder.as_ref(),
-                        );
-                        if let Ok((second_bytes, second_estimate)) = measured
-                            && second_bytes < after_bytes
-                            && Self::l2_admission(step, before_body_bytes, second_bytes).is_ok()
-                        {
-                            summary = second.summary;
-                            candidate_id = second.candidate_id;
-                            summary_snapshot_id = second.snapshot_id;
-                            completion_audit = second.completion_audit;
-                            coverage = next_coverage;
-                            after_bytes = second_bytes;
-                            after_estimate = second_estimate;
+                        Ok(second) => {
+                            let mut second_view = crate::compaction::view_with_l2_summary(
+                                &l1_view,
+                                next_coverage.len(),
+                                &second.summary,
+                                &step.model.config,
+                            );
+                            match Self::measure_main_body(
+                                step,
+                                &mut second_view,
+                                &prefix.tools,
+                                auxiliary,
+                                prefix.failure_reminder.as_ref(),
+                            ) {
+                                Ok((second_bytes, second_estimate))
+                                    if second_bytes < after_bytes
+                                        && Self::l2_admission(
+                                            step,
+                                            before_body_bytes,
+                                            second_bytes,
+                                        )
+                                        .is_ok() =>
+                                {
+                                    summary = second.summary;
+                                    candidate_id = second.candidate_id;
+                                    summary_snapshot_id = second.snapshot_id;
+                                    completion_audit = second.completion_audit;
+                                    coverage = next_coverage;
+                                    after_bytes = second_bytes;
+                                    after_estimate = second_estimate;
+                                }
+                                Ok((second_bytes, _)) => {
+                                    extension_retry = Some(json!({
+                                        "attempted": true,
+                                        "outcome": "not_adopted",
+                                        "candidate_event_id": second.candidate_id,
+                                        "after_body_bytes": second_bytes as u64,
+                                        "shorter": second_bytes < after_bytes,
+                                    }));
+                                }
+                                Err(_) => {
+                                    extension_retry = Some(json!({
+                                        "attempted": true,
+                                        "outcome": "measure_failed",
+                                        "candidate_event_id": second.candidate_id,
+                                    }));
+                                }
+                            }
+                        }
+                        Err(failed) => {
+                            extension_retry = Some(json!({
+                                "attempted": true,
+                                "outcome": "failed",
+                                "stage": failed.stage,
+                                "reason": failed.reason,
+                            }));
                         }
                     }
                 }
@@ -2077,7 +2110,11 @@ impl RuntimeService {
                     let mut detail = base_detail.clone();
                     detail["after_body_bytes"] = json!(after_bytes as u64);
                     detail["after_estimate_tokens"] = json!(after_estimate as u64);
-                    detail["l2"] = json!({"stage": "gate", "reason": "still_over_budget"});
+                    let mut l2_detail = json!({"stage": "gate", "reason": "still_over_budget"});
+                    if let Some(retry) = extension_retry {
+                        l2_detail["extension_retry"] = retry;
+                    }
+                    detail["l2"] = l2_detail;
                     return self
                         .l2_failure(
                             session,

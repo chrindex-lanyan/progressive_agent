@@ -1441,8 +1441,20 @@ pub fn plan_l1(
         ));
     }
     candidates_by_savings.sort_by_key(|candidate| candidate.index);
-    pending_skips.sort_by_key(|(index, _)| *index);
+    // Keep protective skip records (`recent_window`, `unknown_effect`) before
+    // ordinary capacity/savings skips when truncating to MAX_TRANSFORMS, then
+    // restore ascending history order for deterministic plans and replay.
+    pending_skips.sort_by_key(|(index, skipped)| {
+        (
+            !matches!(
+                skipped.reason.as_str(),
+                SKIP_RECENT_WINDOW | SKIP_UNKNOWN_EFFECT
+            ),
+            *index,
+        )
+    });
     pending_skips.truncate(MAX_TRANSFORMS);
+    pending_skips.sort_by_key(|(index, _)| *index);
     let skipped = pending_skips
         .into_iter()
         .map(|(_, skipped)| skipped)

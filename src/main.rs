@@ -499,6 +499,9 @@ async fn run(arguments: Arguments) -> Result<()> {
             warning,
         )?;
         core.configure_plugin_status(config.ingress.name.clone())?;
+        core.configure_plugin_registry(std::sync::Arc::new(
+            progressive_agent::plugin_registry::PluginRegistry::new(config.data_dir.clone()),
+        ))?;
     }
     core.configure_harness(HarnessStartup {
         owner: harness_owner,

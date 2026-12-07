@@ -1,0 +1,49 @@
+{
+  "id": "python-deepseek",
+  "name": "python-deepseek",
+  "title": "DeepSeek 模型插件（Python）",
+  "version": "0.1.0",
+  "kind": "provider",
+  "description": "通过 Python stdio 协议桥接 DeepSeek OpenAI 兼容模型接口。",
+  "platform": [
+    "linux",
+    "macos",
+    "windows"
+  ],
+  "command": "python3",
+  "args": [
+    "run.py"
+  ],
+  "env_allowlist": [
+    "PATH",
+    "DEEPSEEK_API_KEY"
+  ],
+  "capabilities": [
+    "provider.chat"
+  ],
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "base_url": {
+        "type": "string",
+        "title": "接口地址",
+        "description": "DeepSeek API 根地址。",
+        "default": "https://api.deepseek.com"
+      },
+      "api_key": {
+        "type": "string",
+        "title": "API Key",
+        "description": "可选插件独立密钥，读取时自动脱敏。",
+        "secret": true
+      },
+      "timeout_seconds": {
+        "type": "integer",
+        "title": "请求超时（秒）",
+        "minimum": 5,
+        "maximum": 600,
+        "default": 120
+      }
+    }
+  }
+}

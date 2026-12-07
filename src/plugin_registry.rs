@@ -1,0 +1,1740 @@
+//! Local manifest-driven plugin registry and per-plugin schema-validated config.
+//!
+//! Layout under `<data_dir>/plugins/`:
+//! - `registry.json` (`0600`, atomic): installed manifest metadata, digests, and enabled flags.
+//! - `<id>/config.json` (`0600`, atomic): per-plugin user configuration (secrets redacted on read).
+//!
+//! Phase-1 scope: CRUD, inspection, enable/disable, update, and schema-backed config.
+//! Lifecycle changes take effect on Core restart/reload (`restart_required: true`).
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use chrono::Utc;
+use pa_plugin_protocol::{self as wire, RpcError};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::settings_file;
+
+pub const PLUGINS_DIR: &str = "plugins";
+pub const REGISTRY_FILE: &str = "registry.json";
+pub const CONFIG_FILE: &str = "config.json";
+pub const MANIFEST_FILE: &str = "plugin.json";
+pub const REGISTRY_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 1;
+pub const BUILTIN_WEBUI_ID: &str = "webui";
+
+pub const MAX_PLUGINS: usize = 64;
+pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+pub const MAX_REGISTRY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
+const MAX_SCHEMA_PROPERTIES: usize = 64;
+const MAX_ARRAY_ITEMS: usize = 256;
+const MAX_ARRAY_ITEM_BYTES: usize = 4096;
+const MAX_ARGS: usize = 128;
+const MAX_ARG_BYTES: usize = 4096;
+const MAX_ENV_ALLOWLIST: usize = 64;
+const MAX_CAPABILITIES: usize = 64;
+const VALID_KINDS: &[&str] = &["ingress", "provider", "tool", "preview"];
+const REGISTRY_TEMP_PREFIX: &str = ".registry.pending-";
+const CONFIG_TEMP_PREFIX: &str = ".config.pending-";
+
+pub const CAPABILITIES: &[&str] = &[
+    "plugin.list",
+    "plugin.get",
+    "plugin.inspect",
+    "plugin.install",
+    "plugin.uninstall",
+    "plugin.enable",
+    "plugin.disable",
+    "plugin.update",
+    "plugin.config.get",
+    "plugin.config.set",
+];
+
+pub const WORKBENCH_CAPABILITIES: &[&str] = &[
+    "workbench.plugin.list",
+    "workbench.plugin.get",
+    "workbench.plugin.inspect",
+    "workbench.plugin.install",
+    "workbench.plugin.uninstall",
+    "workbench.plugin.enable",
+    "workbench.plugin.disable",
+    "workbench.plugin.update",
+    "workbench.plugin.config.get",
+    "workbench.plugin.config.set",
+];
+
+/// Host-supplied read-only runtime state for the built-in protected ingress plugin.
+#[derive(Clone, Debug, Default)]
+pub struct RuntimeSnapshot {
+    pub ingress_name: Option<String>,
+    pub ingress_command: Option<String>,
+    pub ingress_args_count: usize,
+    pub ingress_cwd: Option<String>,
+    pub ingress_env_allowlist: Vec<String>,
+    pub ingress_state: Option<String>,
+    pub restart_attempt: u32,
+    pub restart_supported: bool,
+    pub bundled_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PluginManifest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<Vec<String>>,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env_allowlist: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_schema: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RegistryDocument {
+    version: u32,
+    revision: u64,
+    #[serde(default)]
+    plugins: Vec<InstalledPlugin>,
+}
+
+impl Default for RegistryDocument {
+    fn default() -> Self {
+        Self {
+            version: REGISTRY_VERSION,
+            revision: 0,
+            plugins: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InstalledPlugin {
+    manifest: PluginManifest,
+    manifest_digest: String,
+    source_path: String,
+    enabled: bool,
+    installed_at: String,
+    updated_at: String,
+    #[serde(default)]
+    config_revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ConfigDocument {
+    version: u32,
+    revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_at: Option<String>,
+    #[serde(default)]
+    values: Map<String, Value>,
+}
+
+impl Default for ConfigDocument {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            revision: 0,
+            updated_at: None,
+            values: Map::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LoadedManifest {
+    manifest: PluginManifest,
+    digest: String,
+    source_dir: PathBuf,
+    warnings: Vec<String>,
+}
+
+pub struct PluginRegistry {
+    root: PathBuf,
+    lock: Mutex<HashSet<String>>,
+}
+
+impl PluginRegistry {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self {
+            root: data_dir.join(PLUGINS_DIR),
+            lock: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn dispatch_rpc(
+        &self,
+        method: &str,
+        params: Value,
+        snapshot: &RuntimeSnapshot,
+    ) -> Result<Value, RpcError> {
+        match method {
+            "plugin.list" => {
+                parse_params::<EmptyParams>(params)?;
+                self.list(snapshot)
+            }
+            "plugin.get" => {
+                let args: IdParams = parse_params(params)?;
+                self.get(&args.id, snapshot)
+            }
+            "plugin.inspect" => {
+                let args: InspectParams = parse_params(params)?;
+                self.inspect(&args.path)
+            }
+            "plugin.install" => {
+                let args: InstallParams = parse_params(params)?;
+                self.install(
+                    &args.path,
+                    args.enabled.unwrap_or(true),
+                    args.expected_revision,
+                )
+            }
+            "plugin.uninstall" => {
+                let args: UninstallParams = parse_params(params)?;
+                if !args.confirm {
+                    return Err(RpcError::invalid_params("confirm must be true"));
+                }
+                self.uninstall(&args.id, args.expected_revision)
+            }
+            "plugin.enable" => {
+                let args: ToggleParams = parse_params(params)?;
+                self.set_enabled(&args.id, true, args.expected_revision)
+            }
+            "plugin.disable" => {
+                let args: ToggleParams = parse_params(params)?;
+                self.set_enabled(&args.id, false, args.expected_revision)
+            }
+            "plugin.update" => {
+                let args: UpdateParams = parse_params(params)?;
+                self.update(&args.id, args.path.as_deref(), args.expected_revision)
+            }
+            "plugin.config.get" => {
+                let args: IdParams = parse_params(params)?;
+                self.config_get(&args.id)
+            }
+            "plugin.config.set" => {
+                let args: ConfigSetParams = parse_params(params)?;
+                self.config_set(
+                    &args.id,
+                    args.values,
+                    args.clear_secrets,
+                    args.expected_revision,
+                )
+            }
+            _ => Err(RpcError::new(
+                -32601,
+                format!("unknown plugin method: {method}"),
+            )),
+        }
+    }
+
+    fn list(&self, snapshot: &RuntimeSnapshot) -> Result<Value, RpcError> {
+        let dirty = self
+            .lock
+            .lock()
+            .map_err(|_| storage_error("registry_lock_poisoned"))?;
+        let mut warnings = Vec::new();
+        let doc = match self.read_registry_strict() {
+            Ok(doc) => doc,
+            Err(code) => {
+                warnings.push(code.to_string());
+                RegistryDocument::default()
+            }
+        };
+        let mut plugins = vec![builtin_webui_view(snapshot)];
+        let mut installed_ids = HashSet::from([BUILTIN_WEBUI_ID.to_string()]);
+        for record in &doc.plugins {
+            installed_ids.insert(record.manifest.id.clone());
+            plugins.push(installed_view(record, dirty.contains(&record.manifest.id)));
+        }
+        let bundled = discover_bundled(snapshot.bundled_dir.as_deref(), &installed_ids);
+        Ok(json!({
+            "revision": doc.revision,
+            "plugins": plugins,
+            "bundled": bundled,
+            "warnings": warnings,
+            "restart_required": !dirty.is_empty(),
+        }))
+    }
+
+    fn get(&self, id: &str, snapshot: &RuntimeSnapshot) -> Result<Value, RpcError> {
+        validate_plugin_id(id)?;
+        let dirty = self
+            .lock
+            .lock()
+            .map_err(|_| storage_error("registry_lock_poisoned"))?;
+        if id == BUILTIN_WEBUI_ID {
+            return Ok(json!({
+                "plugin": builtin_webui_view(snapshot),
+                "config": builtin_webui_config_view(),
+                "ingress": {
+                    "name": snapshot.ingress_name,
+                    "command": snapshot.ingress_command,
+                    "args_count": snapshot.ingress_args_count,
+                    "cwd": snapshot.ingress_cwd,
+                    "env_allowlist": snapshot.ingress_env_allowlist,
+                    "restart_attempt": snapshot.restart_attempt,
+                    "restart_supported": snapshot.restart_supported,
+                }
+            }));
+        }
+        let doc = self.read_registry_rpc()?;
+        let record = doc
+            .plugins
+            .iter()
+            .find(|item| item.manifest.id == id)
+            .ok_or_else(|| not_found_error(id))?;
+        let config = self.read_config_rpc(id)?;
+        Ok(json!({
+            "revision": doc.revision,
+            "plugin": installed_view(record, dirty.contains(id)),
+            "config": render_config_view(id, record.manifest.config_schema.as_ref(), &config),
+        }))
+    }
+
+    fn inspect(&self, path: &str) -> Result<Value, RpcError> {
+        let _dirty = self
+            .lock
+            .lock()
+            .map_err(|_| storage_error("registry_lock_poisoned"))?;
+        let loaded = load_manifest_from_path(path)?;
+        let protected_conflict = loaded.manifest.id == BUILTIN_WEBUI_ID;
+        let existing = self.read_registry_strict().ok().and_then(|doc| {
+            doc.plugins
+                .into_iter()
+                .find(|item| item.manifest.id == loaded.manifest.id)
+        });
+        let mut warnings = loaded.warnings;
+        if let Some(record) = &existing {
+            if let Ok(cfg) = self.read_config_rpc(&record.manifest.id) {
+                warnings.extend(check_existing_config_compatibility(
+                    loaded.manifest.config_schema.as_ref(),
+                    &cfg.values,
+                ));
+            }
+        }
+        let already_installed = existing.is_some();
+        Ok(json!({
+            "manifest": loaded.manifest,
+            "manifest_digest": loaded.digest,
+            "source_dir": loaded.source_dir.to_string_lossy(),
+            "already_installed": already_installed,
+            "installed_version": existing.as_ref().map(|item| item.manifest.version.as_str()),
+            "installed_digest": existing.as_ref().map(|item| item.manifest_digest.as_str()),
+            "protected_conflict": protected_conflict,
+            "can_install": !protected_conflict && !already_installed,
+            "can_update": !protected_conflict && already_installed,
+            "warnings": warnings,
+        }))
+    }
+
+    fn install(
+        &self,
+        path: &str,
+        enabled: bool,
+        expected_revision: Option<u64>,
+    ) -> Result<Value, RpcError> {
+        let mut dirty = self
+            .lock
+            .lock()
+            .map_err(|_| storage_error("registry_lock_poisoned"))?;
+        let mut doc = self.read_registry_rpc()?;
+        check_revision(doc.revision, expected_revision, "plugin_revision_mismatch")?;
+        if doc.plugins.len() >= MAX_PLUGINS {
+            return Err(RpcError::new(
+                wire::CONFLICT,
+                "maximum number of installed plugins reached",
+            )
+            .with_data(json!({"code": "plugin_limit_reached", "max": MAX_PLUGINS})));
+        }
+        let loaded = load_manifest_from_path(path)?;
+        let id = loaded.manifest.id.clone();
+        if id == BUILTIN_WEBUI_ID {
+            return Err(protected_error(&id));
+        }
+        if doc.plugins.iter().any(|item| item.manifest.id == id) {
+            return Err(RpcError::new(
+                wire::CONFLICT,
+                format!("plugin '{id}' is already installed"),
+            )
+            .with_data(json!({"code": "plugin_already_installed", "id": id})));
+        }
+        let now = now_rfc3339();
+        let record = InstalledPlugin {
+            manifest: loaded.manifest,
+            manifest_digest: loaded.digest,
+            source_path: loaded.source_dir.to_string_lossy().into_owned(),
+            enabled,
+            installed_at: now.clone(),
+            updated_at: now,
+            config_revision: 0,
+        };
+        doc.revision = doc
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| RpcError::invalid_params("plugin registry revision exhausted"))?;
+        doc.plugins.push(record.clone());
+        doc.plugins
+            .sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+        self.write_registry(&doc)?;
+        dirty.insert(id);
+        Ok(json!({
+            "revision": doc.revision,
+            "plugin": installed_view(&record, true),
+            "warnings": loaded.warnings,
+            "restart_required": true,
+        }))
+    }
+
+    fn uninstall(&self, id: &str, expected_revision: Option<u64>) -> Result<Value, RpcError> {
+        validate_plugin_id(id)?;
+        if id == BUILTIN_WEBUI_ID {
+            return Err(protected_error(id));
+        }
+        let mut dirty = self
+            .lock
+            .lock()
+            .map_err(|_| storage_error("registry_lock_poisoned"))?;
+        let mut doc = self.read_registry_rpc()?;
+        check_revision(doc.revision, expected_revision, "plugin_revision_mismatch")?;
+        let before = doc.plugins.len();
+        doc.plugins.retain(|item| item.manifest.id != id);
+        if doc.plugins.len() == before {
+            return Err(not_found_error(id));
+        }
+        doc.revision = doc
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| RpcError::invalid_params("plugin registry revision exhausted"))?;
+        self.write_registry(&doc)?;
+        self.remove_plugin_dir(id);
+        dirty.insert(id.to_string());
+        Ok(json!({
+            "revision": doc.revision,
+            "removed_id": id,
+            "restart_required": true,
+        }))
+    }
+
+    fn set_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        expected_revision: Option<u64>,
+    ) -> Result<Value, RpcError> {
+        validate_plugin_id(id)?;
+        if id == BUILTIN_WEBUI_ID && !enabled {
+            return Err(protected_error(id));
+        }
+        let mut dirty = self
+            .lock
+            .lock()
+            .map_err(|_| storage_error("registry_lock_poisoned"))?;
+        let mut doc = self.read_registry_rpc()?;
+        check_revision(doc.revision, expected_revision, "plugin_revision_mismatch")?;
+        let record = doc
+            .plugins
+            .iter_mut()
+            .find(|item| item.manifest.id == id)
+            .ok_or_else(|| {
+                if id == BUILTIN_WEBUI_ID {
+                    protected_error(id)
+                } else {
+                    not_found_error(id)
+                }
+            })?;
+        let changed = record.enabled != enabled;
+        if changed {
+            record.enabled = enabled;
+            record.updated_at = now_rfc3339();
+            doc.revision = doc
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| RpcError::invalid_params("plugin registry revision exhausted"))?;
+            let snapshot_record = record.clone();
+            self.write_registry(&doc)?;
+            dirty.insert(id.to_string());
+            return Ok(json!({
+                "revision": doc.revision,
+                "changed": true,
+                "plugin": installed_view(&snapshot_record, true),
+                "restart_required": true,
+            }));
+        }
+        Ok(json!({
+            "revision": doc.revision,
+            "changed": false,
+            "plugin": installed_view(record, dirty.contains(id)),
+            "restart_required": dirty.contains(id),
+        }))
+    }
+
+    fn update(
+        &self,
+        id: &str,
+        override_path: Option<&str>,
+        expected_revision: Option<u64>,
+    ) -> Result<Value, RpcError> {
+        validate_plugin_id(id)?;
+        if id == BUILTIN_WEBUI_ID {
+            return Err(protected_error(id));
+        }
+        let mut dirty = self
+            .lock
+            .lock()
+            .map_err(|_| storage_error("registry_lock_poisoned"))?;
+        let mut doc = self.read_registry_rpc()?;
+        check_revision(doc.revision, expected_revision, "plugin_revision_mismatch")?;
+        let index = doc
+            .plugins
+            .iter()
+            .position(|item| item.manifest.id == id)
+            .ok_or_else(|| not_found_error(id))?;
+        let target_path = override_path
+            .map(str::to_string)
+            .unwrap_or_else(|| doc.plugins[index].source_path.clone());
+        let loaded = load_manifest_from_path(&target_path)?;
+        if loaded.manifest.id != id {
+            return Err(RpcError::invalid_params(format!(
+                "manifest id '{}' does not match plugin '{id}'",
+                loaded.manifest.id
+            ))
+            .with_data(json!({
+                "code": "plugin_id_mismatch",
+                "expected": id,
+                "actual": loaded.manifest.id,
+            })));
+        }
+        let source_str = loaded.source_dir.to_string_lossy().into_owned();
+        let existing_cfg = self.read_config_rpc(id)?;
+        let config_warnings = check_existing_config_compatibility(
+            loaded.manifest.config_schema.as_ref(),
+            &existing_cfg.values,
+        );
+        let changed = doc.plugins[index].manifest_digest != loaded.digest
+            || doc.plugins[index].source_path != source_str;
+        if changed {
+            doc.plugins[index].manifest = loaded.manifest;
+            doc.plugins[index].manifest_digest = loaded.digest;
+            doc.plugins[index].source_path = source_str;
+            doc.plugins[index].updated_at = now_rfc3339();
+            doc.revision = doc
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| RpcError::invalid_params("plugin registry revision exhausted"))?;
+            self.write_registry(&doc)?;
+            dirty.insert(id.to_string());
+        }
+        let restart_required = dirty.contains(id);
+        Ok(json!({
+            "revision": doc.revision,
+            "changed": changed,
+            "plugin": installed_view(&doc.plugins[index], restart_required),
+            "warnings": loaded.warnings,
+            "config_warnings": config_warnings,
+            "restart_required": restart_required,
+        }))
+    }
+
+    fn config_get(&self, id: &str) -> Result<Value, RpcError> {
+        validate_plugin_id(id)?;
+        let _dirty = self
+            .lock
+            .lock()
+            .map_err(|_| storage_error("registry_lock_poisoned"))?;
+        if id == BUILTIN_WEBUI_ID {
+            return Ok(builtin_webui_config_view());
+        }
+        let doc = self.read_registry_rpc()?;
+        let record = doc
+            .plugins
+            .iter()
+            .find(|item| item.manifest.id == id)
+            .ok_or_else(|| not_found_error(id))?;
+        let config = self.read_config_rpc(id)?;
+        Ok(render_config_view(
+            id,
+            record.manifest.config_schema.as_ref(),
+            &config,
+        ))
+    }
+
+    fn config_set(
+        &self,
+        id: &str,
+        incoming: Map<String, Value>,
+        clear_secrets: Vec<String>,
+        expected_revision: Option<u64>,
+    ) -> Result<Value, RpcError> {
+        validate_plugin_id(id)?;
+        if id == BUILTIN_WEBUI_ID {
+            return Err(RpcError::new(
+                wire::CONFLICT,
+                "built-in webui startup settings are managed via ingress.settings",
+            )
+            .with_data(json!({
+                "code": "plugin_managed_by_ingress_settings",
+                "id": id,
+            })));
+        }
+        let mut dirty = self
+            .lock
+            .lock()
+            .map_err(|_| storage_error("registry_lock_poisoned"))?;
+        let mut doc = self.read_registry_rpc()?;
+        let index = doc
+            .plugins
+            .iter()
+            .position(|item| item.manifest.id == id)
+            .ok_or_else(|| not_found_error(id))?;
+        let schema = doc.plugins[index].manifest.config_schema.clone();
+        let mut current = self.read_config_rpc(id)?;
+        check_revision(
+            current.revision,
+            expected_revision,
+            "plugin_config_revision_mismatch",
+        )?;
+        let merged =
+            merge_and_validate_config(schema.as_ref(), &current.values, incoming, &clear_secrets)?;
+        current.revision = current
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| RpcError::invalid_params("plugin config revision exhausted"))?;
+        current.updated_at = Some(now_rfc3339());
+        current.values = merged;
+        self.write_config(id, &current)?;
+        doc.plugins[index].config_revision = current.revision;
+        doc.plugins[index].updated_at = now_rfc3339();
+        self.write_registry(&doc)?;
+        dirty.insert(id.to_string());
+        let mut view = render_config_view(id, schema.as_ref(), &current);
+        view["restart_required"] = json!(true);
+        Ok(view)
+    }
+
+    fn read_registry_strict(&self) -> Result<RegistryDocument, &'static str> {
+        let path = self.root.join(REGISTRY_FILE);
+        let bytes = match settings_file::read(&path, MAX_REGISTRY_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(RegistryDocument::default()),
+            Err(settings_file::Error::Oversized) => return Err("plugin_registry_oversized"),
+            Err(settings_file::Error::Insecure) => return Err("plugin_registry_insecure"),
+            Err(_) => return Err("plugin_registry_unreadable"),
+        };
+        let doc: RegistryDocument =
+            serde_json::from_slice(&bytes).map_err(|_| "plugin_registry_corrupt")?;
+        if doc.version != REGISTRY_VERSION {
+            return Err("plugin_registry_unsupported_version");
+        }
+        Ok(doc)
+    }
+
+    fn read_registry_rpc(&self) -> Result<RegistryDocument, RpcError> {
+        self.read_registry_strict().map_err(storage_error)
+    }
+
+    fn write_registry(&self, doc: &RegistryDocument) -> Result<(), RpcError> {
+        let bytes =
+            serde_json::to_vec_pretty(doc).map_err(|_| storage_error("plugin_registry_encode"))?;
+        settings_file::publish(
+            &self.root,
+            REGISTRY_FILE,
+            REGISTRY_TEMP_PREFIX,
+            MAX_REGISTRY_BYTES,
+            &bytes,
+        )
+        .map_err(|error| map_settings_file_error(error, "plugin_registry"))
+    }
+
+    fn plugin_dir(&self, id: &str) -> PathBuf {
+        self.root.join(id)
+    }
+
+    fn read_config_rpc(&self, id: &str) -> Result<ConfigDocument, RpcError> {
+        let path = self.plugin_dir(id).join(CONFIG_FILE);
+        let bytes = match settings_file::read(&path, MAX_CONFIG_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(ConfigDocument::default()),
+            Err(error) => return Err(map_settings_file_error(error, "plugin_config")),
+        };
+        let doc: ConfigDocument =
+            serde_json::from_slice(&bytes).map_err(|_| storage_error("plugin_config_corrupt"))?;
+        if doc.version != CONFIG_VERSION {
+            return Err(storage_error("plugin_config_unsupported_version"));
+        }
+        Ok(doc)
+    }
+
+    fn write_config(&self, id: &str, doc: &ConfigDocument) -> Result<(), RpcError> {
+        let bytes =
+            serde_json::to_vec_pretty(doc).map_err(|_| storage_error("plugin_config_encode"))?;
+        settings_file::ensure_private_dir(&self.root)
+            .map_err(|error| map_settings_file_error(error, "plugin_config"))?;
+        let dir = self.plugin_dir(id);
+        settings_file::publish(
+            &dir,
+            CONFIG_FILE,
+            CONFIG_TEMP_PREFIX,
+            MAX_CONFIG_BYTES,
+            &bytes,
+        )
+        .map_err(|error| map_settings_file_error(error, "plugin_config"))
+    }
+
+    fn remove_plugin_dir(&self, id: &str) {
+        let dir = self.plugin_dir(id);
+        if let Ok(meta) = fs::symlink_metadata(&dir)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            let _ = fs::remove_dir_all(&dir);
+            let _ = settings_file::sync_dir(&self.root);
+        }
+    }
+}
+
+/// Best-effort discovery of a local `plugins/` sibling directory for bundled manifests.
+pub fn default_bundled_plugins_dir() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let candidate = ancestor.join("plugins");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let candidate = cwd.join("plugins");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn discover_bundled(dir: Option<&Path>, installed: &HashSet<String>) -> Vec<Value> {
+    let Some(dir) = dir else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || !path.join(MANIFEST_FILE).is_file() {
+            continue;
+        }
+        let Some(path_str) = path.to_str() else {
+            continue;
+        };
+        let Ok(loaded) = load_manifest_from_path(path_str) else {
+            continue;
+        };
+        if installed.contains(&loaded.manifest.id) {
+            continue;
+        }
+        found.push(json!({
+            "id": loaded.manifest.id,
+            "name": loaded.manifest.name,
+            "title": loaded.manifest.title.as_deref().unwrap_or(&loaded.manifest.name),
+            "version": loaded.manifest.version,
+            "kind": loaded.manifest.kind,
+            "description": loaded.manifest.description.as_deref().unwrap_or(""),
+            "source_dir": loaded.source_dir.to_string_lossy(),
+            "has_config_schema": loaded.manifest.config_schema.is_some(),
+        }));
+    }
+    found.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    found
+}
+
+fn builtin_webui_view(snapshot: &RuntimeSnapshot) -> Value {
+    let runtime_state = snapshot.ingress_state.as_deref().unwrap_or("running");
+    let display_name = snapshot
+        .ingress_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(BUILTIN_WEBUI_ID);
+    json!({
+        "id": BUILTIN_WEBUI_ID,
+        "name": display_name,
+        "title": "WebUI 接入插件",
+        "version": env!("CARGO_PKG_VERSION"),
+        "kind": "ingress",
+        "description": "内置 Web 控制台与 RPC 桥接插件，受核心保护，不可禁用或卸载。",
+        "origin": "builtin",
+        "installed": true,
+        "enabled": true,
+        "protected": true,
+        "runtime_state": runtime_state,
+        "restart_attempt": snapshot.restart_attempt,
+        "restart_supported": snapshot.restart_supported,
+        "restart_required": false,
+        "source_path": null,
+        "source_missing": false,
+        "command": snapshot.ingress_command,
+        "args_count": snapshot.ingress_args_count,
+        "env_allowlist": snapshot.ingress_env_allowlist,
+        "capabilities": ["http.webui", "rpc.bridge"],
+        "has_config_schema": false,
+        "config_managed_by": "ingress.settings",
+    })
+}
+
+fn builtin_webui_config_view() -> Value {
+    json!({
+        "id": BUILTIN_WEBUI_ID,
+        "revision": 0,
+        "schema": null,
+        "values": {},
+        "defaults": {},
+        "configured_secrets": [],
+        "updated_at": null,
+        "managed_by": "ingress.settings",
+    })
+}
+
+fn installed_view(record: &InstalledPlugin, restart_required: bool) -> Value {
+    let source_missing = !Path::new(&record.source_path).join(MANIFEST_FILE).is_file();
+    let title = record
+        .manifest
+        .title
+        .as_deref()
+        .unwrap_or(&record.manifest.name);
+    let runtime_state = if source_missing { "error" } else { "stopped" };
+    json!({
+        "id": record.manifest.id,
+        "name": record.manifest.name,
+        "title": title,
+        "version": record.manifest.version,
+        "kind": record.manifest.kind,
+        "description": record.manifest.description.as_deref().unwrap_or(""),
+        "platform": record.manifest.platform,
+        "origin": "local",
+        "installed": true,
+        "enabled": record.enabled,
+        "protected": false,
+        "runtime_state": runtime_state,
+        "restart_required": restart_required,
+        "restart_supported": false,
+        "source_path": record.source_path,
+        "source_missing": source_missing,
+        "manifest_digest": record.manifest_digest,
+        "command": record.manifest.command,
+        "args": record.manifest.args,
+        "args_count": record.manifest.args.len(),
+        "env_allowlist": record.manifest.env_allowlist,
+        "capabilities": record.manifest.capabilities,
+        "installed_at": record.installed_at,
+        "updated_at": record.updated_at,
+        "config_revision": record.config_revision,
+        "has_config_schema": record.manifest.config_schema.is_some(),
+        "config_schema": record.manifest.config_schema,
+    })
+}
+
+fn load_manifest_from_path(raw_path: &str) -> Result<LoadedManifest, RpcError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(invalid(
+            "path",
+            "invalid_path",
+            "plugin path must be nonempty",
+        ));
+    }
+    let input = Path::new(trimmed);
+    if !input.is_absolute() {
+        return Err(invalid(
+            "path",
+            "path_must_be_absolute",
+            "plugin path must be an absolute path",
+        ));
+    }
+    let canonical = fs::canonicalize(input).map_err(|_| {
+        RpcError::invalid_params("plugin path does not exist or is unreadable")
+            .with_data(json!({"field": "path", "code": "manifest_not_found"}))
+    })?;
+    let (source_dir, manifest_path) = if canonical.is_dir() {
+        (canonical.clone(), canonical.join(MANIFEST_FILE))
+    } else if canonical.file_name().and_then(|name| name.to_str()) == Some(MANIFEST_FILE) {
+        let parent = canonical.parent().ok_or_else(|| {
+            invalid(
+                "path",
+                "manifest_not_found",
+                "manifest parent directory missing",
+            )
+        })?;
+        (parent.to_path_buf(), canonical)
+    } else {
+        return Err(invalid(
+            "path",
+            "invalid_manifest_path",
+            "path must point to a plugin directory or plugin.json file",
+        ));
+    };
+    let meta = fs::metadata(&manifest_path).map_err(|_| {
+        invalid(
+            "path",
+            "manifest_not_found",
+            "plugin.json not found in target directory",
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(invalid(
+            "path",
+            "invalid_manifest_path",
+            "plugin.json must be a regular file",
+        ));
+    }
+    if meta.len() > MAX_MANIFEST_BYTES as u64 {
+        return Err(invalid(
+            "manifest",
+            "manifest_oversized",
+            "plugin.json exceeds 256 KiB limit",
+        ));
+    }
+    let file = fs::File::open(&manifest_path)
+        .map_err(|_| invalid("path", "manifest_unreadable", "unable to open plugin.json"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid("path", "manifest_unreadable", "unable to read plugin.json"))?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(invalid(
+            "manifest",
+            "manifest_oversized",
+            "plugin.json exceeds 256 KiB limit",
+        ));
+    }
+    let digest = sha256_hex(&bytes);
+    let mut manifest: PluginManifest = serde_json::from_slice(&bytes).map_err(|error| {
+        invalid(
+            "manifest",
+            "invalid_manifest_json",
+            format!("invalid plugin.json: {error}"),
+        )
+    })?;
+    let warnings = validate_and_normalize_manifest(&mut manifest, &source_dir)?;
+    Ok(LoadedManifest {
+        manifest,
+        digest,
+        source_dir,
+        warnings,
+    })
+}
+
+fn validate_and_normalize_manifest(
+    manifest: &mut PluginManifest,
+    source_dir: &Path,
+) -> Result<Vec<String>, RpcError> {
+    validate_plugin_id(&manifest.id)?;
+    manifest.name = manifest.name.trim().to_string();
+    if manifest.name.is_empty() || manifest.name.len() > 128 || has_control(&manifest.name) {
+        return Err(invalid(
+            "name",
+            "invalid_manifest_field",
+            "invalid plugin name",
+        ));
+    }
+    manifest.version = manifest.version.trim().to_string();
+    if manifest.version.is_empty() || manifest.version.len() > 64 || has_control(&manifest.version)
+    {
+        return Err(invalid(
+            "version",
+            "invalid_manifest_field",
+            "invalid plugin version",
+        ));
+    }
+    if !VALID_KINDS.contains(&manifest.kind.as_str()) {
+        return Err(invalid(
+            "kind",
+            "invalid_plugin_kind",
+            "plugin kind must be one of ingress, provider, tool, preview",
+        ));
+    }
+    if let Some(title) = manifest.title.as_mut() {
+        *title = title.trim().to_string();
+        if title.is_empty() {
+            manifest.title = None;
+        } else if title.len() > 128 || has_control(title) {
+            return Err(invalid(
+                "title",
+                "invalid_manifest_field",
+                "invalid plugin title",
+            ));
+        }
+    }
+    if let Some(description) = manifest.description.as_mut() {
+        *description = description.trim().to_string();
+        if description.is_empty() {
+            manifest.description = None;
+        } else if description.len() > 512 || description.contains('\0') {
+            return Err(invalid(
+                "description",
+                "invalid_manifest_field",
+                "plugin description exceeds 512 bytes or contains NUL",
+            ));
+        }
+    }
+    if manifest.command.trim().is_empty()
+        || manifest.command.len() > 4096
+        || has_control(&manifest.command)
+    {
+        return Err(invalid(
+            "command",
+            "invalid_manifest_field",
+            "invalid plugin command",
+        ));
+    }
+    if manifest.args.len() > MAX_ARGS {
+        return Err(invalid(
+            "args",
+            "invalid_manifest_field",
+            "too many command arguments",
+        ));
+    }
+    for arg in &manifest.args {
+        if arg.len() > MAX_ARG_BYTES || arg.contains('\0') {
+            return Err(invalid(
+                "args",
+                "invalid_manifest_field",
+                "invalid command argument",
+            ));
+        }
+    }
+    if manifest.env_allowlist.len() > MAX_ENV_ALLOWLIST {
+        return Err(invalid(
+            "env_allowlist",
+            "invalid_manifest_field",
+            "too many env_allowlist entries",
+        ));
+    }
+    let mut seen_env = BTreeSet::new();
+    let mut dedup_env = Vec::with_capacity(manifest.env_allowlist.len());
+    for var in &manifest.env_allowlist {
+        if !valid_env_name(var) {
+            return Err(invalid(
+                "env_allowlist",
+                "invalid_env_name",
+                format!("invalid environment variable name '{var}'"),
+            ));
+        }
+        if seen_env.insert(var.clone()) {
+            dedup_env.push(var.clone());
+        }
+    }
+    manifest.env_allowlist = dedup_env;
+
+    if manifest.capabilities.len() > MAX_CAPABILITIES {
+        return Err(invalid(
+            "capabilities",
+            "invalid_manifest_field",
+            "too many capabilities declared",
+        ));
+    }
+    for cap in &manifest.capabilities {
+        if cap.is_empty() || cap.len() > 128 || has_control(cap) {
+            return Err(invalid(
+                "capabilities",
+                "invalid_manifest_field",
+                "invalid capability entry",
+            ));
+        }
+    }
+    if let Some(schema) = &manifest.config_schema {
+        validate_config_schema(schema)?;
+    }
+
+    let mut warnings = Vec::new();
+    if let Some(platforms) = &manifest.platform {
+        if platforms.is_empty() || platforms.len() > 16 {
+            return Err(invalid(
+                "platform",
+                "invalid_manifest_field",
+                "platform list must contain 1..=16 entries",
+            ));
+        }
+        let current_os = std::env::consts::OS;
+        if !platforms
+            .iter()
+            .any(|p| p == current_os || (current_os == "macos" && p == "darwin"))
+        {
+            warnings.push(format!(
+                "platform_mismatch: manifest targets [{}], current host is {current_os}",
+                platforms.join(", ")
+            ));
+        }
+    }
+    if let Some(first_arg) = manifest.args.first()
+        && (first_arg.ends_with(".py")
+            || first_arg.ends_with(".mjs")
+            || first_arg.ends_with(".js")
+            || first_arg.ends_with(".sh"))
+        && !Path::new(first_arg).is_absolute()
+        && !source_dir.join(first_arg).exists()
+    {
+        warnings.push(format!("missing_entry_script: {first_arg}"));
+    }
+    if (manifest.command.starts_with("./") || manifest.command.starts_with("../"))
+        && !source_dir.join(&manifest.command).exists()
+    {
+        warnings.push(format!("missing_command: {}", manifest.command));
+    }
+    Ok(warnings)
+}
+
+fn validate_config_schema(schema: &Value) -> Result<(), RpcError> {
+    let Some(obj) = schema.as_object() else {
+        return Err(invalid(
+            "config_schema",
+            "invalid_config_schema",
+            "config_schema must be a JSON object",
+        ));
+    };
+    if obj.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(invalid(
+            "config_schema",
+            "invalid_config_schema",
+            "config_schema.type must be \"object\"",
+        ));
+    }
+    let Some(props) = obj.get("properties").and_then(Value::as_object) else {
+        return Err(invalid(
+            "config_schema",
+            "invalid_config_schema",
+            "config_schema.properties must be an object",
+        ));
+    };
+    if props.len() > MAX_SCHEMA_PROPERTIES {
+        return Err(invalid(
+            "config_schema",
+            "invalid_config_schema",
+            "config_schema defines too many properties",
+        ));
+    }
+    for (key, prop) in props {
+        if key.is_empty() || key.len() > 64 || has_control(key) {
+            return Err(invalid(
+                "config_schema",
+                "invalid_config_schema",
+                format!("invalid config property key '{key}'"),
+            ));
+        }
+        let Some(pobj) = prop.as_object() else {
+            return Err(invalid(
+                "config_schema",
+                "invalid_config_schema",
+                format!("config property '{key}' must be an object"),
+            ));
+        };
+        let Some(kind) = pobj.get("type").and_then(Value::as_str) else {
+            return Err(invalid(
+                "config_schema",
+                "invalid_config_schema",
+                format!("config property '{key}' missing string type"),
+            ));
+        };
+        if !matches!(kind, "string" | "integer" | "number" | "boolean" | "array") {
+            return Err(invalid(
+                "config_schema",
+                "invalid_config_schema",
+                format!("unsupported type '{kind}' on config property '{key}'"),
+            ));
+        }
+        if pobj.get("secret").and_then(Value::as_bool) == Some(true) && kind != "string" {
+            return Err(invalid(
+                "config_schema",
+                "invalid_config_schema",
+                format!("secret config property '{key}' must have type \"string\""),
+            ));
+        }
+        if kind == "array"
+            && let Some(items) = pobj.get("items")
+            && items.get("type").and_then(Value::as_str) != Some("string")
+        {
+            return Err(invalid(
+                "config_schema",
+                "invalid_config_schema",
+                format!("array property '{key}' only supports string items"),
+            ));
+        }
+        if let Some(variants) = pobj.get("enum") {
+            let Some(arr) = variants.as_array() else {
+                return Err(invalid(
+                    "config_schema",
+                    "invalid_config_schema",
+                    format!("enum on '{key}' must be an array"),
+                ));
+            };
+            if arr.is_empty() || arr.len() > 64 {
+                return Err(invalid(
+                    "config_schema",
+                    "invalid_config_schema",
+                    format!("enum on '{key}' must contain 1..=64 items"),
+                ));
+            }
+            for item in arr {
+                validate_property_value(key, pobj, item, false)?;
+            }
+        }
+        if let Some(default) = pobj.get("default") {
+            validate_property_value(key, pobj, default, true)?;
+        }
+    }
+    if let Some(required) = obj.get("required") {
+        let Some(arr) = required.as_array() else {
+            return Err(invalid(
+                "config_schema",
+                "invalid_config_schema",
+                "config_schema.required must be an array",
+            ));
+        };
+        for item in arr {
+            let Some(name) = item.as_str() else {
+                return Err(invalid(
+                    "config_schema",
+                    "invalid_config_schema",
+                    "config_schema.required items must be strings",
+                ));
+            };
+            if !props.contains_key(name) {
+                return Err(invalid(
+                    "config_schema",
+                    "invalid_config_schema",
+                    format!("required property '{name}' is not declared in properties"),
+                ));
+            }
+        }
+    }
+    if let Some(additional) = obj.get("additionalProperties")
+        && !additional.is_boolean()
+    {
+        return Err(invalid(
+            "config_schema",
+            "invalid_config_schema",
+            "config_schema.additionalProperties must be boolean",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_property_value(
+    key: &str,
+    prop: &Map<String, Value>,
+    value: &Value,
+    check_enum: bool,
+) -> Result<(), RpcError> {
+    let kind = prop.get("type").and_then(Value::as_str).unwrap_or_default();
+    match kind {
+        "string" => {
+            let Some(text) = value.as_str() else {
+                return Err(invalid(
+                    key,
+                    "invalid_config_value",
+                    format!("'{key}' must be a string"),
+                ));
+            };
+            if text.contains('\0') {
+                return Err(invalid(
+                    key,
+                    "invalid_config_value",
+                    format!("'{key}' contains NUL"),
+                ));
+            }
+            let len = text.chars().count();
+            if let Some(min) = prop.get("minLength").and_then(Value::as_u64)
+                && (len as u64) < min
+            {
+                return Err(invalid(
+                    key,
+                    "invalid_config_value",
+                    format!("'{key}' length must be >= {min}"),
+                ));
+            }
+            if let Some(max) = prop.get("maxLength").and_then(Value::as_u64)
+                && (len as u64) > max
+            {
+                return Err(invalid(
+                    key,
+                    "invalid_config_value",
+                    format!("'{key}' length must be <= {max}"),
+                ));
+            }
+        }
+        "integer" => {
+            let Some(num) = value.as_i64() else {
+                return Err(invalid(
+                    key,
+                    "invalid_config_value",
+                    format!("'{key}' must be an integer"),
+                ));
+            };
+            if let Some(min) = prop.get("minimum").and_then(Value::as_f64)
+                && (num as f64) < min
+            {
+                return Err(invalid(
+                    key,
+                    "invalid_config_value",
+                    format!("'{key}' must be >= {min}"),
+                ));
+            }
+            if let Some(max) = prop.get("maximum").and_then(Value::as_f64)
+                && (num as f64) > max
+            {
+                return Err(invalid(
+                    key,
+                    "invalid_config_value",
+                    format!("'{key}' must be <= {max}"),
+                ));
+            }
+        }
+        "number" => {
+            let Some(num) = value.as_f64().filter(|n| n.is_finite()) else {
+                return Err(invalid(
+                    key,
+                    "invalid_config_value",
+                    format!("'{key}' must be a finite number"),
+                ));
+            };
+            if let Some(min) = prop.get("minimum").and_then(Value::as_f64)
+                && num < min
+            {
+                return Err(invalid(
+                    key,
+                    "invalid_config_value",
+                    format!("'{key}' must be >= {min}"),
+                ));
+            }
+            if let Some(max) = prop.get("maximum").and_then(Value::as_f64)
+                && num > max
+            {
+                return Err(invalid(
+                    key,
+                    "invalid_config_value",
+                    format!("'{key}' must be <= {max}"),
+                ));
+            }
+        }
+        "boolean" => {
+            if !value.is_boolean() {
+                return Err(invalid(
+                    key,
+                    "invalid_config_value",
+                    format!("'{key}' must be a boolean"),
+                ));
+            }
+        }
+        "array" => {
+            let Some(items) = value.as_array() else {
+                return Err(invalid(
+                    key,
+                    "invalid_config_value",
+                    format!("'{key}' must be an array"),
+                ));
+            };
+            if items.len() > MAX_ARRAY_ITEMS {
+                return Err(invalid(
+                    key,
+                    "invalid_config_value",
+                    format!("'{key}' exceeds {MAX_ARRAY_ITEMS} items"),
+                ));
+            }
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(invalid(
+                        key,
+                        "invalid_config_value",
+                        format!("'{key}' items must be strings"),
+                    ));
+                };
+                if text.len() > MAX_ARRAY_ITEM_BYTES || text.contains('\0') {
+                    return Err(invalid(
+                        key,
+                        "invalid_config_value",
+                        format!("'{key}' contains an oversized or invalid string item"),
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Err(invalid(
+                "config_schema",
+                "invalid_config_schema",
+                format!("unsupported config property type on '{key}'"),
+            ));
+        }
+    }
+    if check_enum
+        && let Some(variants) = prop.get("enum").and_then(Value::as_array)
+        && !variants.contains(value)
+    {
+        return Err(invalid(
+            key,
+            "invalid_config_value",
+            format!("'{key}' must match one of the allowed enum values"),
+        ));
+    }
+    Ok(())
+}
+
+fn secret_keys(schema: Option<&Value>) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    if let Some(props) = schema
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+    {
+        for (key, prop) in props {
+            if prop.get("secret").and_then(Value::as_bool) == Some(true) {
+                keys.insert(key.clone());
+            }
+        }
+    }
+    keys
+}
+
+fn merge_and_validate_config(
+    schema: Option<&Value>,
+    existing: &Map<String, Value>,
+    incoming: Map<String, Value>,
+    clear_secrets: &[String],
+) -> Result<Map<String, Value>, RpcError> {
+    let Some(schema) = schema else {
+        // Without a schema, accept any bounded JSON object as raw plugin config.
+        let mut out = incoming;
+        for key in clear_secrets {
+            out.remove(key);
+        }
+        return Ok(out);
+    };
+    let props = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            invalid(
+                "config_schema",
+                "invalid_config_schema",
+                "missing properties",
+            )
+        })?;
+    let allow_extra = schema
+        .get("additionalProperties")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let secrets = secret_keys(Some(schema));
+    let clear_set: HashSet<&str> = clear_secrets.iter().map(String::as_str).collect();
+    for key in &clear_set {
+        if !secrets.contains(*key) {
+            return Err(invalid(
+                key,
+                "invalid_config_value",
+                format!("'{key}' is not a secret config property"),
+            ));
+        }
+    }
+
+    let mut out = Map::new();
+    for (key, value) in incoming {
+        if let Some(prop) = props.get(&key).and_then(Value::as_object) {
+            if secrets.contains(&key) {
+                if clear_set.contains(key.as_str()) {
+                    continue;
+                }
+                if value.is_null() {
+                    if let Some(prev) = existing.get(&key) {
+                        out.insert(key, prev.clone());
+                    }
+                    continue;
+                }
+            } else if value.is_null() {
+                // Omitting / null clears an optional non-secret property.
+                continue;
+            }
+            validate_property_value(&key, prop, &value, true)?;
+            out.insert(key, value);
+        } else if allow_extra {
+            if !value.is_null() {
+                out.insert(key, value);
+            }
+        } else {
+            return Err(invalid(
+                &key,
+                "unknown_config_property",
+                format!("unknown config property '{key}'"),
+            ));
+        }
+    }
+
+    // Preserve previously saved secrets that the caller omitted (unless explicitly cleared).
+    for key in &secrets {
+        if !clear_set.contains(key.as_str())
+            && !out.contains_key(key)
+            && let Some(prev) = existing.get(key)
+        {
+            out.insert(key.clone(), prev.clone());
+        }
+    }
+
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for req in required.iter().filter_map(Value::as_str) {
+            let has_default = props.get(req).and_then(|p| p.get("default")).is_some();
+            if !out.contains_key(req) && !has_default {
+                return Err(invalid(
+                    req,
+                    "missing_required_config",
+                    format!("missing required config property '{req}'"),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn check_existing_config_compatibility(
+    schema: Option<&Value>,
+    existing: &Map<String, Value>,
+) -> Vec<String> {
+    let Some(props) = schema
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let allow_extra = schema
+        .and_then(|s| s.get("additionalProperties"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut warnings = Vec::new();
+    for (key, value) in existing {
+        match props.get(key).and_then(Value::as_object) {
+            Some(prop) => {
+                if validate_property_value(key, prop, value, true).is_err() {
+                    warnings.push(format!("config_incompatible:{key}"));
+                }
+            }
+            None if !allow_extra => warnings.push(format!("config_unknown_key:{key}")),
+            None => {}
+        }
+    }
+    warnings
+}
+
+fn render_config_view(id: &str, schema: Option<&Value>, doc: &ConfigDocument) -> Value {
+    let secrets = secret_keys(schema);
+    let mut redacted = BTreeMap::new();
+    let mut configured_secrets = Vec::new();
+    for (key, value) in &doc.values {
+        if secrets.contains(key) {
+            redacted.insert(key.clone(), Value::Null);
+            configured_secrets.push(key.clone());
+        } else {
+            redacted.insert(key.clone(), value.clone());
+        }
+    }
+    let mut defaults = Map::new();
+    if let Some(props) = schema
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+    {
+        for (key, prop) in props {
+            if let Some(default) = prop.get("default")
+                && !secrets.contains(key)
+            {
+                defaults.insert(key.clone(), default.clone());
+            }
+        }
+    }
+    json!({
+        "id": id,
+        "revision": doc.revision,
+        "schema": schema,
+        "values": redacted,
+        "defaults": defaults,
+        "configured_secrets": configured_secrets,
+        "updated_at": doc.updated_at,
+    })
+}
+
+fn validate_plugin_id(id: &str) -> Result<(), RpcError> {
+    let bytes = id.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || id.contains("..")
+        || !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit()
+        || !bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+    {
+        return Err(invalid(
+            "id",
+            "invalid_plugin_id",
+            "plugin id must match ^[a-z0-9][a-z0-9._-]{0,63}$ without '..'",
+        ));
+    }
+    Ok(())
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn has_control(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn parse_params<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
+    if !params.is_object() {
+        return Err(RpcError::invalid_params("params must be an object"));
+    }
+    serde_json::from_value(params).map_err(|error| RpcError::invalid_params(error.to_string()))
+}
+
+fn check_revision(actual: u64, expected: Option<u64>, code: &'static str) -> Result<(), RpcError> {
+    if let Some(expected) = expected
+        && actual != expected
+    {
+        return Err(
+            RpcError::new(wire::CONFLICT, "revision mismatch").with_data(json!({
+                "code": code,
+                "expected": expected,
+                "actual": actual,
+            })),
+        );
+    }
+    Ok(())
+}
+
+fn invalid(field: &str, code: &str, message: impl Into<String>) -> RpcError {
+    RpcError::invalid_params(message.into()).with_data(json!({"field": field, "code": code}))
+}
+
+fn not_found_error(id: &str) -> RpcError {
+    RpcError::new(wire::CONFLICT, format!("plugin '{id}' is not installed"))
+        .with_data(json!({"code": "plugin_not_found", "id": id}))
+}
+
+fn protected_error(id: &str) -> RpcError {
+    RpcError::new(
+        wire::CONFLICT,
+        format!("built-in plugin '{id}' is protected"),
+    )
+    .with_data(json!({"code": "plugin_protected", "id": id}))
+}
+
+fn storage_error(code: &'static str) -> RpcError {
+    RpcError::new(wire::STORAGE_ERROR, "plugin storage error").with_data(json!({"code": code}))
+}
+
+fn map_settings_file_error(error: settings_file::Error, prefix: &str) -> RpcError {
+    if matches!(error, settings_file::Error::Oversized) {
+        return RpcError::invalid_params("plugin data exceeds maximum supported size")
+            .with_data(json!({"code": format!("{prefix}_oversized")}));
+    }
+    RpcError::new(wire::STORAGE_ERROR, "plugin data could not be persisted")
+        .with_data(json!({"code": format!("{prefix}_{}", error.kind_without_durability())}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyParams {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdParams {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectParams {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallParams {
+    path: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UninstallParams {
+    id: String,
+    confirm: bool,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToggleParams {
+    id: String,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateParams {
+    id: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigSetParams {
+    id: String,
+    values: Map<String, Value>,
+    #[serde(default)]
+    clear_secrets: Vec<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/plugin_registry.rs"]
+mod tests;

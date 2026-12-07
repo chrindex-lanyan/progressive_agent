@@ -62,6 +62,8 @@ pub struct Core {
     workspace: OnceLock<WorkspaceState>,
     /// Host-reported ingress lifecycle; metadata is never supplied by the WebUI.
     plugins: OnceLock<PluginStatusState>,
+    /// Local manifest-driven plugin registry and per-plugin config owner.
+    plugin_registry: OnceLock<Arc<crate::plugin_registry::PluginRegistry>>,
     harness_write: tokio::sync::Mutex<()>,
 }
 
@@ -507,6 +509,7 @@ impl Core {
             ingress_settings: OnceLock::new(),
             workspace: OnceLock::new(),
             plugins: OnceLock::new(),
+            plugin_registry: OnceLock::new(),
             harness_write: tokio::sync::Mutex::new(()),
         })
     }
@@ -525,6 +528,59 @@ impl Core {
                 snapshot: Mutex::new(PluginSnapshot::default()),
             })
             .map_err(|_| RpcError::new(wire::CONFLICT, "plugin status is already configured"))
+    }
+
+    pub fn configure_plugin_registry(
+        &self,
+        registry: Arc<crate::plugin_registry::PluginRegistry>,
+    ) -> Result<(), RpcError> {
+        self.plugin_registry
+            .set(registry)
+            .map_err(|_| RpcError::new(wire::CONFLICT, "plugin registry is already configured"))
+    }
+
+    fn plugin_runtime_snapshot(&self) -> crate::plugin_registry::RuntimeSnapshot {
+        let ingress = self.ingress.get();
+        let (state, restart_attempt, restart_supported) = match self.plugins.get() {
+            Some(status) => {
+                let guard = status.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                (Some(guard.state.to_string()), guard.restart_attempt, true)
+            }
+            None => (None, 0, false),
+        };
+        crate::plugin_registry::RuntimeSnapshot {
+            ingress_name: ingress.map(|info| info.name.clone()),
+            ingress_command: ingress
+                .and_then(|info| info.command.as_ref())
+                .map(|path| path.to_string_lossy().into_owned()),
+            ingress_args_count: ingress.map_or(0, |info| info.args_count),
+            ingress_cwd: ingress
+                .and_then(|info| info.cwd.as_ref())
+                .map(|path| path.to_string_lossy().into_owned()),
+            ingress_env_allowlist: ingress
+                .map(|info| info.env_allowlist.clone())
+                .unwrap_or_default(),
+            ingress_state: state,
+            restart_attempt,
+            restart_supported,
+            bundled_dir: crate::plugin_registry::default_bundled_plugins_dir(),
+        }
+    }
+
+    async fn dispatch_plugin_registry(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let registry = self
+            .plugin_registry
+            .get()
+            .cloned()
+            .ok_or_else(|| RpcError::new(wire::NOT_READY, "plugin registry is unavailable"))?;
+        let snapshot = self.plugin_runtime_snapshot();
+        tokio::task::spawn_blocking(move || registry.dispatch_rpc(method, params, &snapshot))
+            .await
+            .map_err(|_| RpcError::new(wire::STORAGE_ERROR, "plugin registry task failed"))?
     }
 
     /// Called only after the owned Host validates a real plugin.ready handshake.
@@ -2631,6 +2687,9 @@ impl Core {
                     // validates this RPC, so advertise the pair together.
                     capabilities.extend(["plugin.status", "plugin.restart"]);
                 }
+                if self.plugin_registry.get().is_some() {
+                    capabilities.extend(crate::plugin_registry::CAPABILITIES);
+                }
                 if self.runtime.get().is_some() {
                     capabilities.push("session.transcript.artifacts");
                 }
@@ -2780,6 +2839,34 @@ impl Core {
             "plugin.status" => {
                 object::<Empty>(params)?;
                 self.plugin_status()
+            }
+            "plugin.list" => self.dispatch_plugin_registry("plugin.list", params).await,
+            "plugin.get" => self.dispatch_plugin_registry("plugin.get", params).await,
+            "plugin.inspect" => {
+                self.dispatch_plugin_registry("plugin.inspect", params)
+                    .await
+            }
+            "plugin.install" => {
+                self.dispatch_plugin_registry("plugin.install", params)
+                    .await
+            }
+            "plugin.uninstall" => {
+                self.dispatch_plugin_registry("plugin.uninstall", params)
+                    .await
+            }
+            "plugin.enable" => self.dispatch_plugin_registry("plugin.enable", params).await,
+            "plugin.disable" => {
+                self.dispatch_plugin_registry("plugin.disable", params)
+                    .await
+            }
+            "plugin.update" => self.dispatch_plugin_registry("plugin.update", params).await,
+            "plugin.config.get" => {
+                self.dispatch_plugin_registry("plugin.config.get", params)
+                    .await
+            }
+            "plugin.config.set" => {
+                self.dispatch_plugin_registry("plugin.config.set", params)
+                    .await
             }
             "plugin.restart" => {
                 // Strict shape: no extra fields, no false, no missing confirm.

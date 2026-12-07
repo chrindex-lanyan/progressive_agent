@@ -303,6 +303,7 @@ struct Host {
     provider: HostProviderState,
     harness: HostHarnessState,
     ingress: HostIngressState,
+    plugin_registry: Arc<crate::plugin_registry::PluginRegistry>,
     provider_gen: AtomicU64,
     harness_gen: AtomicU64,
     credential_reservations: Vec<(PathBuf, PathBuf)>,
@@ -537,6 +538,7 @@ impl Host {
             "workbench.ingress.settings.save",
             "workbench.ingress.settings.reset",
         ]);
+        capabilities.extend(crate::plugin_registry::WORKBENCH_CAPABILITIES);
         json!({
             "ok": true,
             "data_dir": self.host_settings_dir.to_string_lossy(),
@@ -791,6 +793,35 @@ impl Host {
             .await)
     }
 
+    async fn host_plugin_rpc(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let registry = self.plugin_registry.clone();
+        let current = self.ingress.current.clone();
+        let snapshot = crate::plugin_registry::RuntimeSnapshot {
+            ingress_name: Some(current.name),
+            ingress_command: current
+                .command
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            ingress_args_count: current.args_count,
+            ingress_cwd: current
+                .cwd
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            ingress_env_allowlist: current.env_allowlist,
+            ingress_state: Some("running".to_string()),
+            restart_attempt: 0,
+            restart_supported: false,
+            bundled_dir: crate::plugin_registry::default_bundled_plugins_dir(),
+        };
+        tokio::task::spawn_blocking(move || registry.dispatch_rpc(method, params, &snapshot))
+            .await
+            .map_err(|_| storage_unavailable())?
+    }
+
     async fn host_ingress_settings_get(&self) -> Result<Value, RpcError> {
         let owner = self.ingress.owner.clone();
         let current = self.ingress.current.clone();
@@ -962,6 +993,20 @@ impl Host {
             "workbench.ingress.settings.reset" => {
                 let args: ResetIngressSettings = parse(params)?;
                 self.host_ingress_settings_reset(args).await
+            }
+            "workbench.plugin.list" => self.host_plugin_rpc("plugin.list", params).await,
+            "workbench.plugin.get" => self.host_plugin_rpc("plugin.get", params).await,
+            "workbench.plugin.inspect" => self.host_plugin_rpc("plugin.inspect", params).await,
+            "workbench.plugin.install" => self.host_plugin_rpc("plugin.install", params).await,
+            "workbench.plugin.uninstall" => self.host_plugin_rpc("plugin.uninstall", params).await,
+            "workbench.plugin.enable" => self.host_plugin_rpc("plugin.enable", params).await,
+            "workbench.plugin.disable" => self.host_plugin_rpc("plugin.disable", params).await,
+            "workbench.plugin.update" => self.host_plugin_rpc("plugin.update", params).await,
+            "workbench.plugin.config.get" => {
+                self.host_plugin_rpc("plugin.config.get", params).await
+            }
+            "workbench.plugin.config.set" => {
+                self.host_plugin_rpc("plugin.config.set", params).await
             }
             "workbench.list" => {
                 parse::<Empty>(params)?;
@@ -1469,6 +1514,9 @@ pub async fn run(
         settings,
         core,
         config,
+        plugin_registry: Arc::new(crate::plugin_registry::PluginRegistry::new(
+            host_settings_dir.clone(),
+        )),
         host_settings_dir,
         provider,
         harness,

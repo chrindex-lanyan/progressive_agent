@@ -1,0 +1,43 @@
+{
+  "id": "python-pdf-preview",
+  "name": "python-pdf-preview",
+  "title": "PDF 预览插件（Python）",
+  "version": "0.1.0",
+  "kind": "preview",
+  "description": "将 PDF 页面渲染为预览图像。",
+  "platform": [
+    "linux",
+    "macos",
+    "windows"
+  ],
+  "command": "python3",
+  "args": [
+    "run.py"
+  ],
+  "env_allowlist": [
+    "PATH"
+  ],
+  "capabilities": [
+    "preview.pdf"
+  ],
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "dpi": {
+        "type": "integer",
+        "title": "渲染 DPI",
+        "minimum": 72,
+        "maximum": 300,
+        "default": 144
+      },
+      "max_pages": {
+        "type": "integer",
+        "title": "最大预览页数",
+        "minimum": 1,
+        "maximum": 200,
+        "default": 20
+      }
+    }
+  }
+}

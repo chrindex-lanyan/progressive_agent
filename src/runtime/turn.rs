@@ -1318,14 +1318,17 @@ impl RuntimeService {
             &crate::projection::RootImageProjection::default(),
         )
         .ok()?;
-        (bytes.len().saturating_add(256) <= step.model.capabilities.context_window as usize).then(
-            || L2Input {
-                coverage,
-                user,
-                request_sha256: digest(&bytes),
-                extension,
-            },
+        crate::compaction::l2_summary_wire_fits(
+            bytes.len(),
+            step.model.capabilities.context_window,
+            step.model.config.max_output_tokens,
         )
+        .then(|| L2Input {
+            coverage,
+            user,
+            request_sha256: digest(&bytes),
+            extension,
+        })
     }
 
     fn fit_l2_input(
@@ -1577,10 +1580,9 @@ impl RuntimeService {
         };
         // Retain the canonical input bound separately from the encoded
         // provider body limit, which also counts the envelope and escaping.
-        let max_summary_input = crate::compaction::L2_SUMMARY_INPUT_MAX_BYTES.min(
-            (step.model.capabilities.context_window as usize)
-                .saturating_sub(2048)
-                .max(1),
+        let max_summary_input = crate::compaction::l2_summary_input_budget(
+            step.model.capabilities.context_window,
+            step.model.config.max_output_tokens,
         );
         let (coverage, new_ends) = match crate::compaction::plan_l2_coverage_after(
             &l1_view,
@@ -2495,9 +2497,11 @@ impl RuntimeService {
             // bounded by the frozen model window, not the main-history budget it
             // is trying to relieve. No request is admitted here: let L2 fall
             // back to raw if it fits, or record the main gate failure otherwise.
-            if body_bytes.len().saturating_add(256)
-                > step.model.capabilities.context_window as usize
-            {
+            if !crate::compaction::l2_summary_wire_fits(
+                body_bytes.len(),
+                step.model.capabilities.context_window,
+                step.model.config.max_output_tokens,
+            ) {
                 return Err(problem("summary request exceeds the frozen model window"));
             }
         } else if let Some(failure) = Self::gate_failure(step, body_bytes.len()) {

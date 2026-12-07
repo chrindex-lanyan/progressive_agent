@@ -1255,6 +1255,45 @@ fn l2_coverage_counts_escaped_bytes_and_validates_tail_after_capacity_miss() {
 }
 
 #[test]
+fn l2_summary_budget_and_wire_limits_are_exact() {
+    // The canonical budget is the smaller of the fixed 1 MiB absolute cap and
+    // the room left by the frozen output reserve and fixed envelope.
+    assert_eq!(l2_summary_input_budget(1_000_000, 128_000), 869_952);
+    assert_eq!(l2_summary_input_budget(256 * 1024, 8_192), 251_904);
+    assert_eq!(l2_summary_input_budget(64 * 1024, 8_192), 55_296);
+    assert_eq!(
+        l2_summary_input_budget(4_000_000, 120_000),
+        L2_SUMMARY_INPUT_MAX_BYTES
+    );
+    // A reserve that exhausts the window (or the whole u32 range) yields a
+    // valid zero budget, never an underflow or a negative claim.
+    assert_eq!(l2_summary_input_budget(64 * 1024, 64_000), 0);
+    assert_eq!(l2_summary_input_budget(4_096, u32::MAX), 0);
+
+    // The wire ceiling is exact: body + reserve + envelope at the window fits,
+    // one byte more does not, and saturation cannot wrap into a false pass.
+    let window: u32 = 100_000;
+    let reserve: u32 = 8_192;
+    let exact = window as usize - reserve as usize - 256;
+    assert!(l2_summary_wire_fits(exact, window, reserve));
+    assert!(!l2_summary_wire_fits(exact + 1, window, reserve));
+    assert!(!l2_summary_wire_fits(usize::MAX, window, reserve));
+
+    // A zero canonical budget is a no-op, not a malformed planning request.
+    let view = selectable_view(&big_content());
+    assert!(
+        plan_l2_coverage_after(&view.messages, &view.sources, 2, &[], 0, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        plan_l2_coverage(&view.messages, &view.sources, 2, &[], 0)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn default_compaction_and_dsh_pressure_boundaries() {
     let settings = CompactionSettings::default();
     assert!(settings.enabled && settings.l1_enabled && settings.l2_enabled);

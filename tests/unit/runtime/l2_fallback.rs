@@ -299,6 +299,24 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
         assert_eq!(entries[0]["message"]["content"], "b".repeat(70_000));
     }
     check_frozen_export(&f);
+
+    // Forged self-lineage must not replay just because the prior summary is
+    // opaque: the extension chain is part of the frozen candidate contract.
+    let mut tampered = history;
+    let latest = tampered
+        .iter_mut()
+        .rev()
+        .find(|event| event.kind == crate::compaction::L2_CANDIDATE_EVENT)
+        .unwrap();
+    let own_id = latest.event_id;
+    latest.payload["extension"]["previous_candidate_id"] = json!(own_id);
+    let store = f.runtime.store.lock().unwrap();
+    assert!(
+        crate::projection::replay_events(f.session, &tampered, &|asset| {
+            store.read_asset(asset)
+        })
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -348,7 +366,10 @@ async fn l2_plan_uses_the_same_adaptive_recent_keep_as_l1() {
 }
 
 const DECLARED_WINDOW: u32 = 1_000_000;
-const NEAR_TAIL: usize = 870_000;
+// With a 1M context window and an effective L2 input budget near 1 MiB,
+// the unprotected tail must stay close to the window to exercise the
+// provider-window fallback and insufficiency paths.
+const NEAR_TAIL: usize = 1_000_000;
 
 async fn install_declared_deepseek(f: &mut Fixture, output_tokens: u32) {
     let mut catalog = f.runtime.registry().catalog().clone();
@@ -391,6 +412,18 @@ async fn deepseek_fixture(
     cap: Option<usize>,
     tail: Option<usize>,
 ) -> Fixture {
+    let sizes = match tail {
+        Some(tail) => vec![140_000, 130_000, tail],
+        None => vec![10_000, 8_000],
+    };
+    deepseek_fixture_with_sizes(replies, cap, &sizes).await
+}
+
+async fn deepseek_fixture_with_sizes(
+    replies: Vec<(u16, Value)>,
+    cap: Option<usize>,
+    sizes: &[usize],
+) -> Fixture {
     let mut f = fixture_profile(
         replies,
         RuntimeSettings {
@@ -410,11 +443,8 @@ async fn deepseek_fixture(
     // For the large cases exactly one prefix message fits the bounded summary
     // input, even after further turns append history. This fixes the coverage
     // without fixing the main-body tail. The small case allows coverage to grow.
-    let sizes = match tail {
-        Some(tail) => vec![140_000, 130_000, tail],
-        None => vec![10_000, 8_000],
-    };
-    for (letter, size) in ['a', 'b', 'c'].into_iter().zip(sizes) {
+    for (index, &size) in sizes.iter().enumerate() {
+        let letter = char::from(b'a' + index as u8);
         let content: String = std::iter::repeat_n(letter, size).collect();
         f.runtime
             .append(f.session, "user.message", old_user_payload(content))
@@ -721,7 +751,7 @@ async fn ctx02_insufficient_summary_pauses_again_without_looping() {
 
 #[tokio::test]
 async fn ctx03_fixed_prefix_grows_after_reuse_and_restart_without_relaxing_the_gate() {
-    let mut f = deepseek_fixture(
+    let mut f = deepseek_fixture_with_sizes(
         vec![
             l2_reply("first bounded summary"),
             text("main one"),
@@ -732,7 +762,7 @@ async fn ctx03_fixed_prefix_grows_after_reuse_and_restart_without_relaxing_the_g
             text("main five"),
         ],
         None,
-        Some(NEAR_TAIL),
+        &[140_000, 130_000, 985_000],
     )
     .await;
     context_turn(&f, "first", false).await;
@@ -742,6 +772,8 @@ async fn ctx03_fixed_prefix_grows_after_reuse_and_restart_without_relaxing_the_g
 
     // A new transport still needs to make its own summary call. It can use the
     // validated result of the previous call as historical input, not authority.
+    // The wider 1M budget lets that call cover the remaining old prefix instead
+    // of stopping at the former 256 KiB boundary.
     install_declared_deepseek(&mut f, 128).await;
     f.runtime.activate();
     context_turn(&f, &"x".repeat(25_000), false).await;
@@ -758,7 +790,7 @@ async fn ctx03_fixed_prefix_grows_after_reuse_and_restart_without_relaxing_the_g
             .iter()
             .map(|e| e.payload["covered_count"].as_u64().unwrap())
             .collect::<Vec<_>>(),
-        [1, 1, 2, 2, 2],
+        [2, 2, 6, 6, 6],
     );
     assert!(summaries[3..].iter().all(|e| e.payload["reused"] == true));
     assert!(history.iter().any(|event| {
@@ -781,35 +813,32 @@ async fn ctx03_fixed_prefix_grows_after_reuse_and_restart_without_relaxing_the_g
                 .unwrap()
                 .contains("first bounded summary")
         );
-        assert_eq!(data["messages"].as_array().unwrap().len(), 1);
+        // The restart summary extends the first two messages with c plus the
+        // intervening turn messages, all in one wider-budget request.
+        assert_eq!(data["messages"].as_array().unwrap().len(), 4);
         assert_eq!(
             data["messages"][0]["message"]["content"]
                 .as_str()
                 .unwrap()
                 .len(),
-            130_000
+            985_000
         );
         assert!(encode(&requests[4]).unwrap().len() + 256 <= DECLARED_WINDOW as usize);
     }
     check_frozen_export(&f);
 }
 
-async fn fitting_prefix_progression(manual: bool, tail_bytes: usize, extend: bool) {
-    let mut replies = vec![l2_reply("verified old summary"), text("seed main")];
-    if extend {
-        replies.push(l2_reply("continued summary"));
-    }
-    replies.push(text("next main"));
-    let f = deepseek_fixture(replies, None, None).await;
-    // The original a/b pair (18 KB) fits the initial summary, but re-encoding
-    // it together with c crosses the input cap. A carried summary leaves room
-    // for c while the large recent tail independently controls main pressure.
-    for content in ["c".repeat(246_000), "d".repeat(tail_bytes)] {
-        f.runtime
-            .append(f.session, "user.message", old_user_payload(content))
-            .await
-            .unwrap();
-    }
+async fn large_budget_prefix_progression(manual: bool) {
+    let replies = vec![
+        l2_reply("verified old summary"),
+        text("seed main"),
+        text("next main"),
+    ];
+    // a alone fits the ~998 KB input budget while a+b crosses it. The b+tail
+    // pair still fits the 1M window, so the first summary admits main. With a
+    // summary budget this close to the window, the later boundary reuses the
+    // validated prefix instead of asking for a second summary.
+    let f = deepseek_fixture_with_sizes(replies, None, &[900_000, 100_000, 700_000]).await;
     context_turn(&f, "seed the prior summary", true).await;
     context_turn(&f, "keep this latest input", manual).await;
     assert!(!controls(&f).await.budget_exhausted);
@@ -817,96 +846,93 @@ async fn fitting_prefix_progression(manual: bool, tail_bytes: usize, extend: boo
     let history = events(&f).await;
     let summaries: Vec<_> = context_events(&history, "context.summary").collect();
     assert_eq!(summaries.len(), 2);
-    assert_eq!(summaries[0].payload["covered_count"], 2);
+    assert_eq!(summaries[0].payload["covered_count"], 1);
+    assert_eq!(summaries[1].payload["covered_count"], 1);
+    assert_eq!(summaries[1].payload["reused"], true);
     assert_eq!(
         summaries[1].payload["mode"],
         if manual { "manual" } else { "automatic" }
     );
+    assert_eq!(
+        summaries[1].payload["candidate_event_id"],
+        summaries[0].payload["candidate_event_id"]
+    );
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 1, "reuse must not resample the summary");
     let main = context_events(&history, "request.snapshot").last().unwrap();
     assert_eq!(main.payload["purpose"], "main");
     let plan = &main.payload["context_plan_summary"];
+    assert_eq!(plan["l2"]["covered"]["count"], 1);
     let before = plan["before_bytes"].as_u64().unwrap() + 256;
     let after = plan["after_bytes"].as_u64().unwrap() + 256;
-    assert!(before <= u64::from(DECLARED_WINDOW));
+    assert!(after <= u64::from(DECLARED_WINDOW));
     assert!(after < before);
-    assert_eq!(before >= u64::from(DECLARED_WINDOW) * 9 / 10, !manual);
-
-    let candidates: Vec<_> =
-        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
-    assert_eq!(
-        candidates.len(),
-        if extend { 2 } else { 1 },
-        "new summary only for useful advancement"
-    );
-    assert_eq!(summaries[1].payload["reused"], !extend);
-    {
-        let requests = f.mock.requests.lock().unwrap();
-        assert_eq!(requests.len(), if extend { 4 } else { 3 });
-        if extend {
-            let extension = &candidates[1].payload["extension"];
-            assert_eq!(
-                extension["previous_candidate_id"],
-                json!(candidates[0].event_id)
-            );
-            assert_eq!(extension["previous_covered"], 2);
-            assert!(extension["covered"].as_u64().unwrap() > 2);
-            let input = requests[2]["messages"].as_array().unwrap().last().unwrap()["content"]
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
+    let requests = f.mock.requests.lock().unwrap();
+    assert!(requests[2]["messages"].as_array().unwrap().iter().any(|m| {
+        m["role"] == "user"
+            && m["content"]
                 .as_str()
-                .unwrap();
-            let data: Value = serde_json::from_str(input.split_once('\n').unwrap().1).unwrap();
-            assert!(
-                data["prior_summary"]
-                    .as_str()
-                    .unwrap()
-                    .contains("verified old summary")
-            );
-            assert_eq!(
-                data["messages"][0]["message"]["content"]
-                    .as_str()
-                    .unwrap()
-                    .len(),
-                246_000
-            );
-        } else {
-            assert!(after < u64::from(DECLARED_WINDOW) * 9 / 10);
-            assert_eq!(
-                summaries[1].payload["candidate_event_id"],
-                json!(candidates[0].event_id)
-            );
-        }
-        assert!(
-            requests.last().unwrap()["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|m| {
-                    m["role"] == "user"
-                        && m["content"]
-                            .as_str()
-                            .is_some_and(|s| s.contains("keep this latest input"))
-                })
-        );
-    }
+                .is_some_and(|s| s.contains("keep this latest input"))
+    }));
+    drop(requests);
     check_frozen_export(&f);
 }
 
 #[tokio::test]
-async fn ctx03_fitting_prefix_advances_on_manual_compact() {
-    fitting_prefix_progression(true, 16, true).await;
+async fn ctx03_large_budget_manual_compact_reuses_its_prefix() {
+    large_budget_prefix_progression(true).await;
 }
 
 #[tokio::test]
-async fn ctx03_fitting_prefix_advances_under_continued_soft_pressure() {
-    fitting_prefix_progression(false, 690_000, true).await;
+async fn ctx03_large_budget_soft_pressure_reuses_its_prefix() {
+    large_budget_prefix_progression(false).await;
 }
 
 #[tokio::test]
-async fn ctx03_fitting_prefix_reuses_when_old_summary_relieves_soft_pressure() {
-    fitting_prefix_progression(false, 643_000, false).await;
+async fn ctx03_one_mib_budget_summary_input_exceeds_the_old_cap() {
+    let f = deepseek_fixture_with_sizes(
+        vec![l2_reply("wide summary"), text("main after wide summary")],
+        None,
+        &[300_000, 300_000, 100_000],
+    )
+    .await;
+    context_turn(&f, "seed a wide summary", true).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let history = events(&f).await;
+    let summary = context_events(&history, "context.summary")
+        .next()
+        .expect("wide summary admitted");
+    assert_eq!(summary.payload["covered_count"], 2);
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(encode(&requests[0]).unwrap().len() > 256 * 1024);
+    let input = requests[0]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let data: Value = serde_json::from_str(input.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(data["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        data["messages"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .len(),
+        300_000
+    );
+    assert_eq!(
+        data["messages"][1]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .len(),
+        300_000
+    );
+    drop(requests);
+    check_frozen_export(&f);
 }
 
 #[tokio::test]
-async fn ctx03_incompatible_l1_candidate_does_not_hide_an_older_prefix() {
+async fn ctx03_full_budget_rebuilds_summary_after_l1_policy_change() {
     const CAP: usize = 245_000;
     let f = fixture(
         vec![
@@ -942,8 +968,8 @@ async fn ctx03_incompatible_l1_candidate_does_not_hide_an_older_prefix() {
     }
     f.runtime.hydrate(f.session).await.unwrap();
     f.runtime.bind_session_model(f.session).await.unwrap();
-    // The initial request can only summarize a. A rolled-up request can
-    // include b and the whole file.list call/result pair, but not the tail.
+    // The 1M budget covers this whole prefix; the listing is large enough to
+    // make the later L1 truncation policy observable.
     for content in ["a".repeat(200_000), "b".repeat(100_000), "recent".into()] {
         f.runtime
             .append(f.session, "user.message", old_user_payload(content))
@@ -976,32 +1002,30 @@ async fn ctx03_incompatible_l1_candidate_does_not_hide_an_older_prefix() {
     let candidates: Vec<_> =
         context_events(&before, crate::compaction::L2_CANDIDATE_EVENT).collect();
     assert_eq!(candidates.len(), 2);
-    let first = candidates[0].event_id;
-    assert_eq!(
-        candidates[1].payload["extension"]["previous_candidate_id"],
-        json!(first)
+    assert!(candidates.iter().all(|c| c.payload["extension"].is_null()));
+    assert_ne!(
+        candidates[0].payload["request_sha256"],
+        candidates[1].payload["request_sha256"]
     );
     assert_eq!(f.mock.requests.lock().unwrap().len(), 6);
 
-    // The newest extension remains structurally valid, but it no longer
-    // describes these messages once the truncation has been turned off.
+    // The newest summary was built against the truncated listing. Turning L1
+    // off must rebuild the summary for the untruncated history instead of
+    // silently reusing the now-incompatible candidate.
     let mut settings = f.runtime.live_settings();
     settings.compaction.l1_enabled = false;
     f.runtime.install_runtime_settings(settings);
     context_turn(&f, "continue with the untruncated history", false).await;
     assert!(
         !controls(&f).await.budget_exhausted,
-        "an incompatible newest candidate must not hide the usable earlier prefix"
+        "an incompatible newest candidate must not hide the original history"
     );
     let after = events(&f).await;
     let latest = context_events(&after, crate::compaction::L2_CANDIDATE_EVENT)
         .last()
         .unwrap();
     assert_ne!(latest.event_id, candidates[1].event_id);
-    assert_eq!(
-        latest.payload["extension"]["previous_candidate_id"],
-        json!(first)
-    );
+    assert!(latest.payload["extension"].is_null());
     assert_ne!(
         latest.payload["request_sha256"],
         candidates[1].payload["request_sha256"]
@@ -1045,7 +1069,7 @@ async fn ctx03_incompatible_l1_candidate_does_not_hide_an_older_prefix() {
 }
 
 #[tokio::test]
-async fn ctx03_multiple_extensions_respect_the_explicit_cap_and_reject_broken_lineage() {
+async fn ctx03_wide_budget_reuses_full_coverage_under_the_explicit_cap() {
     const CAP: usize = 900_000;
     let f = deepseek_fixture(
         vec![
@@ -1083,39 +1107,29 @@ async fn ctx03_multiple_extensions_respect_the_explicit_cap_and_reject_broken_li
 
     let history = events(&f).await;
     let summaries: Vec<_> = context_events(&history, "context.summary").collect();
+    // With the 1M budget the first summary already covers every legal old
+    // message. Later boundaries reuse it instead of re-summarizing a smaller
+    // prefix under the former 256 KiB ceiling.
     assert_eq!(
         summaries
             .iter()
             .map(|e| e.payload["covered_count"].as_u64().unwrap())
             .collect::<Vec<_>>(),
-        [3, 4, 5, 5],
+        [7, 7, 7, 7],
     );
     assert_eq!(summaries.last().unwrap().payload["reused"], true);
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 1);
+    assert!(candidates[0].payload["extension"].is_null());
     {
         let requests = f.mock.requests.lock().unwrap();
-        assert_eq!(requests.len(), 7, "three summaries and four mains");
-        for main in [1, 3, 5, 6] {
+        assert_eq!(requests.len(), 5, "one summary and four mains");
+        for main in [1, 2, 3, 4] {
             assert!(encode(&requests[main]).unwrap().len() + 128 + 256 <= CAP);
         }
     }
     check_frozen_export(&f);
-
-    let mut tampered = history;
-    let latest = tampered
-        .iter_mut()
-        .rev()
-        .find(|event| event.kind == crate::compaction::L2_CANDIDATE_EVENT)
-        .unwrap();
-    let own_id = latest.event_id;
-    assert_eq!(latest.payload["extension"]["previous_covered"], 4);
-    latest.payload["extension"]["previous_candidate_id"] = json!(own_id);
-    let store = f.runtime.store.lock().unwrap();
-    assert!(
-        crate::projection::replay_events(f.session, &tampered, &|asset| {
-            store.read_asset(asset)
-        })
-        .is_err()
-    );
 }
 
 #[tokio::test]

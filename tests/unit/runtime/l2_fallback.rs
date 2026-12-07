@@ -2617,3 +2617,328 @@ async fn l1_pins_transforms_inside_l2_prefix_against_larger_tail_outputs() {
         true
     );
 }
+
+fn structured_overflow_400() -> (u16, Value) {
+    (
+        400,
+        json!({
+            "error": {
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+                "message": "fixture-overflow"
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn provider_overflow_recovers_once_via_bounded_l2_and_replays() {
+    let f = fixture(
+        vec![
+            structured_overflow_400(),
+            l2_reply("compact summary after provider overflow"),
+            text("recovered response"),
+        ],
+        RuntimeSettings {
+            max_requests: 3,
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for content in ["o".repeat(8_000), "p".repeat(8_000), "recent".into()] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+
+    context_turn(&f, "trigger overflow", false).await;
+
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
+    let history = events(&f).await;
+    let finished = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.finished")
+        .expect("run.finished");
+    assert_eq!(finished.payload["status"], "completed");
+
+    let mains: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .collect();
+    assert_eq!(mains.len(), 2);
+    assert_eq!(mains[0].payload["step_id"], mains[1].payload["step_id"]);
+    assert_eq!(mains[0].payload["input_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(mains[1].payload["input_ids"].as_array().unwrap().len(), 0);
+    assert_eq!(mains[1].payload["projection_version"], 4);
+
+    let failed: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "model.failed")
+        .collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].payload["code"], "context_window_exceeded");
+    assert_eq!(
+        failed[0].payload["snapshot_event_id"],
+        json!(mains[0].event_id)
+    );
+
+    let note = history
+        .iter()
+        .find(|e| e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery")
+        .expect("provider_overflow_recovery audit.note");
+    assert_eq!(
+        note.payload["failed_snapshot_event_id"],
+        json!(mains[0].event_id)
+    );
+    assert_eq!(
+        note.payload["recovery_snapshot_event_id"],
+        json!(mains[1].event_id)
+    );
+    assert!(
+        note.payload["after_body_bytes"].as_u64().unwrap()
+            < note.payload["before_body_bytes"].as_u64().unwrap()
+    );
+    assert!(!controls(&f).await.budget_exhausted);
+    check_frozen_export(&f);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn provider_overflow_ignores_generic_400_without_structured_code() {
+    let f = fixture(
+        vec![(
+            400,
+            json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "prompt is too long: context_length_exceeded"
+                }
+            }),
+        )],
+        RuntimeSettings {
+            max_requests: 3,
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for content in ["o".repeat(8_000), "p".repeat(8_000), "recent".into()] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+
+    context_turn(&f, "generic 400", false).await;
+
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    let history = events(&f).await;
+    assert!(
+        !history
+            .iter()
+            .any(|e| { e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary" })
+    );
+    assert!(!history.iter().any(|e| {
+        e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery"
+    }));
+    let finished = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.finished")
+        .expect("run.finished");
+    assert_eq!(finished.payload["status"], "failed");
+}
+
+#[tokio::test]
+async fn provider_overflow_retries_at_most_once_without_looping() {
+    let f = fixture(
+        vec![
+            structured_overflow_400(),
+            l2_reply("compact summary"),
+            structured_overflow_400(),
+            l2_reply("must not be called"),
+            text("must not be called"),
+        ],
+        RuntimeSettings {
+            max_requests: 6,
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for content in ["o".repeat(8_000), "p".repeat(8_000), "recent".into()] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+
+    context_turn(&f, "persistent overflow", false).await;
+
+    assert_eq!(
+        f.mock.requests.lock().unwrap().len(),
+        3,
+        "must stop after 1 recovery retry (main #1 + summary + main #2)"
+    );
+    let history = events(&f).await;
+    let failed: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "model.failed")
+        .collect();
+    assert_eq!(failed.len(), 2);
+    let finished = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.finished")
+        .expect("run.finished");
+    assert_eq!(finished.payload["status"], "failed");
+    assert_eq!(
+        finished.payload["model_failure_attempt_id"],
+        failed[1].payload["attempt_id"]
+    );
+    check_frozen_export(&f);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn provider_overflow_skips_recovery_when_request_budget_is_insufficient() {
+    let f = fixture(
+        vec![
+            structured_overflow_400(),
+            l2_reply("must not spend last request on summary"),
+        ],
+        RuntimeSettings {
+            max_requests: 2,
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for content in ["o".repeat(8_000), "p".repeat(8_000), "recent".into()] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+
+    context_turn(&f, "tight request cap", false).await;
+
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    let history = events(&f).await;
+    assert!(
+        !history
+            .iter()
+            .any(|e| { e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary" })
+    );
+    let finished = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.finished")
+        .expect("run.finished");
+    assert_eq!(finished.payload["status"], "failed");
+    assert!(!controls(&f).await.budget_exhausted);
+}
+
+#[tokio::test]
+async fn provider_overflow_skips_same_step_candidate_when_coverage_cannot_grow() {
+    let f = fixture(
+        vec![
+            l2_reply("initial same-step summary"),
+            structured_overflow_400(),
+            l2_reply("must not resend identical summary"),
+        ],
+        RuntimeSettings {
+            max_requests: 5,
+            context_budget_tokens: Some(120_000),
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    // Only one message lies outside keep_recent_messages = 2, so snapshot #1
+    // already covers all legal history in this same (run_id, step_id).
+    for content in ["o".repeat(110_000), "recent".into()] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+
+    context_turn(&f, "overflow after full same-step l2", false).await;
+
+    assert_eq!(
+        f.mock.requests.lock().unwrap().len(),
+        2,
+        "must not resend or mark reused a same-step L2 candidate when no new coverage exists"
+    );
+    let history = events(&f).await;
+    assert!(!history.iter().any(|e| {
+        e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery"
+    }));
+    let finished = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.finished")
+        .expect("run.finished");
+    assert_eq!(finished.payload["status"], "failed");
+    assert!(!controls(&f).await.budget_exhausted);
+    check_frozen_export(&f);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}

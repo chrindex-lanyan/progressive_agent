@@ -998,6 +998,7 @@ impl RuntimeService {
         step: &Step,
         auxiliary: &[Value],
         manual_consumed: &mut bool,
+        overflow_recovery: bool,
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let settings = &step.settings.compaction;
         let main_view = if settings.enabled {
@@ -1012,11 +1013,14 @@ impl RuntimeService {
         };
         // A rejected precheck must not consume a queued /compact. In
         // particular, a second racing selection can end the bounded retry.
-        let manual = self
-            .lock()
-            .sessions
-            .get_mut(&session)
-            .is_some_and(|state| std::mem::take(&mut state.manual_compact));
+        let manual = if overflow_recovery {
+            false
+        } else {
+            self.lock()
+                .sessions
+                .get_mut(&session)
+                .is_some_and(|state| std::mem::take(&mut state.manual_compact))
+        };
         *manual_consumed = manual;
         let Some((ids, context, history)) = main_view else {
             if manual {
@@ -1052,8 +1056,9 @@ impl RuntimeService {
         )?;
         let gate = Self::gate_failure(step, body_bytes);
         let raw_fits = gate.is_none();
+        let non_blocking = raw_fits || overflow_recovery;
         let (under_pressure, threshold) = Self::compaction_pressure(step, body_bytes);
-        if raw_fits && !manual && !under_pressure {
+        if raw_fits && !manual && !under_pressure && !overflow_recovery {
             return Ok(None);
         }
         let budget = Self::context_budget(step);
@@ -1126,8 +1131,22 @@ impl RuntimeService {
             };
             return self
                 .prepare_l2(
-                    session, run, step, &prefix, &ids, history, &sources, view, &l1, auxiliary,
-                    body_bytes, estimate, failure, manual, raw_fits,
+                    session,
+                    run,
+                    step,
+                    &prefix,
+                    &ids,
+                    history,
+                    &sources,
+                    view,
+                    &l1,
+                    auxiliary,
+                    body_bytes,
+                    estimate,
+                    failure,
+                    manual,
+                    non_blocking,
+                    overflow_recovery,
                 )
                 .await;
         }
@@ -1175,7 +1194,7 @@ impl RuntimeService {
         if let Some(draft) = &draft
             && draft.apply(&mut transformed, &ids).is_err()
         {
-            if raw_fits {
+            if non_blocking {
                 return Ok(None);
             }
             return self.block_context(session, failure, base_detail).await;
@@ -1188,12 +1207,12 @@ impl RuntimeService {
             prefix.failure_reminder.as_ref(),
         ) {
             Ok(value) => value,
-            Err(_) if raw_fits => return Ok(None),
+            Err(_) if non_blocking => return Ok(None),
             Err(_) => return self.block_context(session, failure, base_detail).await,
         };
         if Self::gate_failure(step, after_bytes).is_some() {
             if !settings.l2_enabled {
-                if raw_fits {
+                if non_blocking {
                     return Ok(None);
                 }
                 let mut detail = base_detail.clone();
@@ -1220,12 +1239,15 @@ impl RuntimeService {
                     estimate,
                     failure,
                     manual,
-                    raw_fits,
+                    non_blocking,
+                    overflow_recovery,
                 )
                 .await;
         }
         if settings.l2_enabled
-            && (manual || (raw_fits && Self::compaction_pressure(step, after_bytes).0))
+            && (manual
+                || overflow_recovery
+                || (raw_fits && Self::compaction_pressure(step, after_bytes).0))
         {
             let pending = self
                 .prepare_l2(
@@ -1243,7 +1265,8 @@ impl RuntimeService {
                     estimate,
                     failure,
                     manual,
-                    raw_fits,
+                    non_blocking,
+                    overflow_recovery,
                 )
                 .await?;
             if pending.is_some() || manual {
@@ -1251,7 +1274,7 @@ impl RuntimeService {
             }
         }
         let Some(draft) = draft else {
-            if raw_fits {
+            if non_blocking {
                 return Ok(None);
             }
             return self.block_context(session, failure, base_detail).await;
@@ -1296,7 +1319,7 @@ impl RuntimeService {
         };
         let plan_bytes = match crate::compaction::encode_plan(&plan) {
             Ok(bytes) => bytes,
-            Err(_) if raw_fits => return Ok(None),
+            Err(_) if non_blocking => return Ok(None),
             Err(error) => {
                 return self
                     .block_context(
@@ -1441,6 +1464,7 @@ impl RuntimeService {
         remaining_requests: u64,
         manual: bool,
         fallback_raw: bool,
+        force_advance: bool,
     ) -> Result<Option<L2Input>, RpcError> {
         use crate::{compaction, projection};
         let selection = json!(step.model.selection);
@@ -1541,25 +1565,26 @@ impl RuntimeService {
                             Self::l2_input(step, truncated, verified.input.clone(), extension)
                         })
                         .is_none();
-                let should_advance = if (fallback_raw && manual) || needs_wire_extension {
-                    true
-                } else {
-                    let mut previous_view = compaction::view_with_l2_summary(
-                        view,
-                        count,
-                        &verified.rendered,
-                        &step.model.config,
-                    );
-                    let (previous_bytes, _) = Self::measure_main_body(
-                        step,
-                        &mut previous_view,
-                        &prefix.tools,
-                        auxiliary,
-                        prefix.failure_reminder.as_ref(),
-                    )?;
-                    Self::l2_admission(step, before_bytes, previous_bytes).is_err()
-                        || (fallback_raw && Self::compaction_pressure(step, previous_bytes).0)
-                };
+                let should_advance =
+                    if (fallback_raw && (manual || force_advance)) || needs_wire_extension {
+                        true
+                    } else {
+                        let mut previous_view = compaction::view_with_l2_summary(
+                            view,
+                            count,
+                            &verified.rendered,
+                            &step.model.config,
+                        );
+                        let (previous_bytes, _) = Self::measure_main_body(
+                            step,
+                            &mut previous_view,
+                            &prefix.tools,
+                            auxiliary,
+                            prefix.failure_reminder.as_ref(),
+                        )?;
+                        Self::l2_admission(step, before_bytes, previous_bytes).is_err()
+                            || (fallback_raw && Self::compaction_pressure(step, previous_bytes).0)
+                    };
                 if should_advance
                     && let Ok(Some(next)) = Self::fit_l2_input(
                         step,
@@ -1736,6 +1761,7 @@ impl RuntimeService {
         failure: GateFailure,
         manual: bool,
         fallback_raw: bool,
+        overflow_recovery: bool,
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let keep = l1.keep_recent_messages;
         let base_detail = json!({
@@ -1841,6 +1867,7 @@ impl RuntimeService {
                 remaining_requests,
                 manual,
                 fallback_raw,
+                overflow_recovery,
             )
             .await?;
         let L2Input {
@@ -1873,11 +1900,27 @@ impl RuntimeService {
                 && candidate.extension == extension
                 && snapshot.payload["selection"] == selection
                 && snapshot.payload["provider_config"] == frozen_config)
-                .then_some((event.event_id, candidate))
+                .then_some((
+                    event.event_id,
+                    candidate,
+                    snapshot.payload["run_id"] == json!(run)
+                        && snapshot.payload["step_id"] == json!(step.id),
+                ))
         });
         // The summary or its request now identifies the verified prefix. Only
         // the system message and uncovered tail are needed after the model wait.
         drop(history);
+        // Archive verification forbids marking a candidate generated in the same
+        // (run_id, step_id) as `reused: true`, and re-sending the identical
+        // summary request during overflow recovery cannot add coverage.
+        if overflow_recovery
+            && candidate
+                .as_ref()
+                .is_some_and(|(_, _, same_step)| *same_step)
+        {
+            return Ok(None);
+        }
+        let candidate = candidate.map(|(id, candidate, _)| (id, candidate));
         let required_requests = if candidate.is_some() { 1 } else { 2 };
         if remaining_requests < required_requests {
             let mut detail = base_detail.clone();
@@ -2480,6 +2523,7 @@ impl RuntimeService {
                     step,
                     auxiliary.as_deref().unwrap_or_default(),
                     &mut manual_consumed,
+                    false,
                 )
                 .await;
             #[cfg(all(test, target_os = "linux"))]
@@ -2545,6 +2589,109 @@ impl RuntimeService {
         }
     }
 
+    /// Attempts at most one bounded compaction and replacement frozen main
+    /// snapshot after a provider returns structured `context_window_exceeded`.
+    /// Never consumes `input_ids` or queued `/compact`, never pauses the session
+    /// with `context_blocked`, and only publishes a snapshot strictly smaller
+    /// than `failed_snapshot`.
+    pub(super) async fn snapshot_main_for_overflow(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        failed_snapshot: &(Uuid, Value),
+        auxiliary: Option<Vec<Value>>,
+        reminder: Option<Value>,
+    ) -> Result<Option<(Uuid, Value)>, RpcError> {
+        let settings = &step.settings.compaction;
+        if !settings.enabled || (!settings.l1_enabled && !settings.l2_enabled) {
+            return Ok(None);
+        }
+        self.wait_control(session, run, step.id).await?;
+        let remaining_requests = {
+            let c = self.lock();
+            let owner = c
+                .sessions
+                .get(&session)
+                .and_then(|state| state.owner.as_ref())
+                .filter(|owner| owner.run == run)
+                .ok_or_else(|| problem("owner ended"))?;
+            if step.settings.max_requests == 0 {
+                u64::MAX
+            } else {
+                u64::from(step.settings.max_requests).saturating_sub(owner.requests)
+            }
+        };
+        if remaining_requests < 1 {
+            return Ok(None);
+        }
+        let failed_body_bytes = encode(&failed_snapshot.1)?.len() as u64;
+        let mut manual_consumed = false;
+        let prepared = match self
+            .prepare_main_request_plan(
+                session,
+                run,
+                step,
+                auxiliary.as_deref().unwrap_or_default(),
+                &mut manual_consumed,
+                true,
+            )
+            .await
+        {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.wait_control(session, run, step.id).await?;
+                if error.code == STORAGE_ERROR || self.is_poisoned() {
+                    return Err(error);
+                }
+                return Ok(None);
+            }
+        };
+        let Some(pending) = prepared else {
+            return Ok(None);
+        };
+        if pending.plan.gate.after_body_bytes >= failed_body_bytes {
+            return Ok(None);
+        }
+        let recovery = match self
+            .snapshot_with(
+                session,
+                run,
+                step,
+                "main",
+                Vec::new(),
+                auxiliary,
+                reminder,
+                Some(&pending),
+            )
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.wait_control(session, run, step.id).await?;
+                if error.code == STORAGE_ERROR || self.is_poisoned() {
+                    return Err(error);
+                }
+                return Ok(None);
+            }
+        };
+        self.append(
+            session,
+            "audit.note",
+            json!({
+                "action": "provider_overflow_recovery",
+                "run_id": run,
+                "step_id": step.id,
+                "failed_snapshot_event_id": failed_snapshot.0,
+                "recovery_snapshot_event_id": recovery.0,
+                "before_body_bytes": failed_body_bytes,
+                "after_body_bytes": pending.plan.gate.after_body_bytes,
+            }),
+        )
+        .await?;
+        Ok(Some(recovery))
+    }
+
     #[cfg(test)]
     pub(super) async fn prepare_main_request(
         &self,
@@ -2554,7 +2701,7 @@ impl RuntimeService {
         auxiliary: &[Value],
         manual_started: &mut bool,
     ) -> Result<Option<PendingCompaction>, RpcError> {
-        self.prepare_main_request_plan(session, run, step, auxiliary, manual_started)
+        self.prepare_main_request_plan(session, run, step, auxiliary, manual_started, false)
             .await
     }
 
@@ -3172,8 +3319,11 @@ impl RuntimeService {
                         "snapshot_event_id":snapshot.0,"kind":error.kind(),"code":error.code(),"http_status":error.http_status(),
                         "partial_audit_asset":partial,"retryable":retryable})).await?;
                     if !retryable || attempt + 1 == attempts {
-                        return Err(problem("model attempt failed")
-                            .with_data(json!({"model_failure_attempt_id":attempt_id})));
+                        let mut data = json!({"model_failure_attempt_id": attempt_id});
+                        if error.code() == "context_window_exceeded" {
+                            data["provider_code"] = json!(error.code());
+                        }
+                        return Err(problem("model attempt failed").with_data(data));
                     }
                     // A retry is the same frozen body/clock, a new admission and
                     // budgeted attempt. Cancellation interrupts backoff immediately.

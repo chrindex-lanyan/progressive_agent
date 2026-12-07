@@ -515,8 +515,18 @@ fn is_quota_exhaustion(code: &str) -> bool {
     matches!(code, "insufficient_quota" | "quota_exceeded")
 }
 
+fn is_context_window_exceeded(code: &str) -> bool {
+    matches!(
+        code,
+        "context_length_exceeded" | "model_context_window_exceeded"
+    )
+}
+
 pub(super) fn classify_provider_error(code: Option<&str>, fallback: &'static str) -> ProviderError {
     match code {
+        Some(code) if is_context_window_exceeded(code) => {
+            fail("context", "context_window_exceeded").without_retry()
+        }
         Some(code) if is_quota_exhaustion(code) => {
             fail("rate_limit", "provider_rate_limit").without_retry()
         }
@@ -545,8 +555,11 @@ pub(super) fn http_error(status: u16) -> ProviderError {
     }
 }
 
-/// Only a complete, small 429 body can override the status-based retry decision.
-/// Other HTTP errors (in particular authentication errors) are never read.
+/// Only complete, small 429/400/413 JSON bodies with structured error codes can
+/// refine the status-based classification (`insufficient_quota`/`quota_exceeded`
+/// on 429; `context_length_exceeded`/`model_context_window_exceeded` on 400/413).
+/// Free-form messages are never inspected, and other HTTP errors (in particular
+/// authentication 401/403 errors) are never read.
 pub(super) async fn inference_http_error(
     mut response: reqwest::Response,
     cancel: &CancellationToken,
@@ -556,7 +569,13 @@ pub(super) async fn inference_http_error(
     const MAX_ERROR_BYTES: usize = 4096;
     let status = response.status();
     let fallback = http_error(status.as_u16());
-    if status != reqwest::StatusCode::TOO_MANY_REQUESTS
+    let probe_body = matches!(
+        status,
+        reqwest::StatusCode::TOO_MANY_REQUESTS
+            | reqwest::StatusCode::BAD_REQUEST
+            | reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    );
+    if !probe_body
         || response
             .content_length()
             .is_some_and(|n| n > MAX_ERROR_BYTES as u64)
@@ -585,8 +604,20 @@ pub(super) async fn inference_http_error(
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
         return fallback;
     };
-    if provider_error_code(value.get("error").unwrap_or(&value)).is_some_and(is_quota_exhaustion) {
+    let code = provider_error_code(value.get("error").unwrap_or(&value));
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS && code.is_some_and(is_quota_exhaustion) {
         return fallback.without_retry();
+    }
+    if matches!(
+        status,
+        reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    ) && code.is_some_and(is_context_window_exceeded)
+    {
+        return ProviderError {
+            status: Some(status.as_u16()),
+            retryable: false,
+            ..fail("context", "context_window_exceeded")
+        };
     }
     fallback
 }

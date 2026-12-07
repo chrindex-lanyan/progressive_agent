@@ -1178,8 +1178,15 @@ impl RuntimeService {
             };
             self.freeze_main_boundary_context(session, run, &mut step, now())
                 .await?;
-            let snapshot = self
-                .snapshot_main(session, run, &mut step, input_ids, auxiliary, reminder)
+            let mut snapshot = self
+                .snapshot_main(
+                    session,
+                    run,
+                    &mut step,
+                    input_ids,
+                    auxiliary.clone(),
+                    reminder.clone(),
+                )
                 .await?;
             #[cfg(test)]
             if continuation {
@@ -1282,7 +1289,30 @@ impl RuntimeService {
                     o.human_goal_authority = true;
                 }
             }
-            let mut completion = self.model(session, run, &step, &snapshot).await?;
+            let mut completion = match self.model(session, run, &step, &snapshot).await {
+                Ok(completion) => completion,
+                Err(error)
+                    if error
+                        .data
+                        .as_ref()
+                        .and_then(|d| d["provider_code"].as_str())
+                        == Some("context_window_exceeded") =>
+                {
+                    match self
+                        .snapshot_main_for_overflow(
+                            session, run, &step, &snapshot, auxiliary, reminder,
+                        )
+                        .await?
+                    {
+                        Some(recovery) => {
+                            snapshot = recovery;
+                            self.model(session, run, &step, &snapshot).await?
+                        }
+                        None => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
             if crate::providers::continuation::enabled(&step.model.config)
                 && let Some(frozen) = &step.progress
             {

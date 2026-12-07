@@ -1443,3 +1443,115 @@ fn retryable_classification_covers_http_and_stream_error_channels() {
         );
     }
 }
+
+#[tokio::test]
+async fn http_400_and_413_structured_context_overflow_maps_without_leaking_body() {
+    for profile in [
+        Profile::OpenAi,
+        Profile::DeepSeek,
+        Profile::OpenAiResponses,
+        Profile::AnthropicMessages,
+    ] {
+        for status in [400u16, 413u16] {
+            let upstream = if profile == Profile::AnthropicMessages {
+                json!({"type":"error","error":{"type":"model_context_window_exceeded","message":"fixture-private"}})
+            } else {
+                json!({"error":{"code":"context_length_exceeded","message":"fixture-private"}})
+            };
+            let (base_url, server) =
+                serve_once(status, upstream.to_string().into_bytes(), "").await;
+            let adapter = ChatClient::new(
+                ProviderConfig {
+                    profile,
+                    base_url,
+                    ..Default::default()
+                },
+                "fixture-key".into(),
+            )
+            .unwrap();
+            let body = adapter
+                .build_request(
+                    &[
+                        json!({"role":"system","content":"sys"}),
+                        json!({"role":"user","content":"hi"}),
+                    ],
+                    &[],
+                )
+                .unwrap();
+            let error = adapter
+                .complete(body, CancellationToken::new(), None)
+                .await
+                .err()
+                .unwrap();
+            server.await.unwrap();
+            assert_eq!(error.kind(), "context", "{profile:?} {status}");
+            assert_eq!(
+                error.code(),
+                "context_window_exceeded",
+                "{profile:?} {status}"
+            );
+            assert_eq!(error.http_status(), Some(status));
+            assert!(!error.is_retryable());
+            let diagnostic = format!("{error} {error:?}");
+            assert!(!diagnostic.contains("private"));
+        }
+    }
+
+    // Free-form messages without a structured overflow code and empty 413 bodies
+    // must remain generic HTTP status failures.
+    for (status, payload) in [
+        (
+            400u16,
+            br#"{"error":{"type":"invalid_request_error","message":"prompt is too long: context_length_exceeded"}}"#.to_vec(),
+        ),
+        (413u16, Vec::new()),
+    ] {
+        let (base_url, server) = serve_once(status, payload, "").await;
+        let adapter = local_client(base_url);
+        let body = adapter
+            .build_request(&[json!({"role":"user","content":"hi"})], &[])
+            .unwrap();
+        let error = adapter
+            .complete(body, CancellationToken::new(), None)
+            .await
+            .err()
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(error.kind(), "http");
+        assert_eq!(error.code(), "http_status");
+        assert_eq!(error.http_status(), Some(status));
+        assert!(!error.is_retryable());
+    }
+
+    // Auth error bodies (401/403) must never be read even if the body hangs.
+    for status in [401u16, 403u16] {
+        let chunks = futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>();
+        let response = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(status)
+                .body(reqwest::Body::wrap_stream(chunks))
+                .unwrap(),
+        );
+        let error = tokio::time::timeout(
+            Duration::from_millis(200),
+            inference_http_error(
+                response,
+                &CancellationToken::new(),
+                Instant::now() + Duration::from_secs(5),
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("401/403 must not read response body");
+        assert_eq!(error.kind(), "http");
+        assert_eq!(error.code(), "http_status");
+        assert_eq!(error.http_status(), Some(status));
+    }
+
+    for code in ["context_length_exceeded", "model_context_window_exceeded"] {
+        let error = classify_provider_error(Some(code), "provider_error");
+        assert_eq!(error.kind(), "context");
+        assert_eq!(error.code(), "context_window_exceeded");
+        assert!(!error.is_retryable());
+    }
+}

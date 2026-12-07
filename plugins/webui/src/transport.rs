@@ -1183,15 +1183,21 @@ async fn websocket_scoped<Touch, Dispatch, Reply>(
         };
         if let Some(message) = outgoing {
             // A slow socket cannot prevent EOF or shutdown cleanup indefinitely.
-            let sent = tokio::select! {
-                _ = context.stop.cancelled() => false,
-                _ = context.closed.cancelled() => false,
-                result = tokio::time::timeout(WRITE_TIMEOUT, output.send(message)) => matches!(result, Ok(Ok(()))),
+            let write_failed = tokio::select! {
+                _ = context.stop.cancelled() => None,
+                _ = context.closed.cancelled() => None,
+                result = tokio::time::timeout(WRITE_TIMEOUT, output.send(message)) => {
+                    Some(!matches!(result, Ok(Ok(()))))
+                }
             };
-            if !sent {
-                eprintln!("webui: websocket write timed out or stopped");
-                closing = true;
-                break;
+            match write_failed {
+                Some(false) => {}
+                Some(true) => {
+                    eprintln!("webui: websocket write timed out or failed");
+                    closing = true;
+                    break;
+                }
+                None => break,
             }
             if closing {
                 break;

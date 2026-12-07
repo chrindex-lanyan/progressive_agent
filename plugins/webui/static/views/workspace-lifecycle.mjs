@@ -11,7 +11,7 @@ const identityError = message => Object.assign(Error(message), {identityConflict
 function parseWorkspace(value, current = false) {
   if (!value || !uuid(value.workspace_id) || !['active','archived'].includes(value.lifecycle)
       || !Number.isSafeInteger(value.revision) || value.revision < 1 || typeof value.workspace_dir !== 'string'
-      || typeof value.path_utf8 !== 'boolean' || (current && typeof value.execution_available !== 'boolean')) throw Error('工作区状态格式无效，请刷新。');
+      || typeof value.path_utf8 !== 'boolean' || (current && typeof value.execution_available !== 'boolean')) throw identityError('工作区状态格式无效，请刷新。');
   if (current && value.lifecycle === 'archived' && value.execution_available) throw identityError('工作区执行状态不一致，请刷新。');
   return {...value};
 }
@@ -177,7 +177,14 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
       state.workspaceLifecycleLoading = false;
       if (!accept(payload?.workspace)) return false;
       stale = true; rows = []; render(); return true;
-    } catch { stale = true; rows = []; render(); return false; }
+    } catch (error) {
+      stale = true; rows = [];
+      if (error?.identityConflict && state.workspaceLifecycle?.execution_available) {
+        state.workspaceLifecycle = {...state.workspaceLifecycle, execution_available: false};
+        onChange();
+      }
+      render(); return false;
+    }
   }
   function openMerge() {
     sync(); const workspace = state.workspaceLifecycle;

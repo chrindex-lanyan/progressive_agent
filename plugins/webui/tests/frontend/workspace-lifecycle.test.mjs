@@ -134,6 +134,13 @@ test('mismatched current identity and stale list revisions block lifecycle actio
   assert.equal(workspaceWritable(f.state),false);
   assert.equal(f.node('workspace-lifecycle-archive').disabled,true);
   assert.equal(f.node('workspace-lifecycle-list').children.length,0);
+  // Conflicting websocket note also fails closed on writability.
+  mode='ok';
+  assert.equal(await f.view.refresh({list:true}),true);
+  assert.equal(workspaceWritable(f.state),true);
+  assert.equal(f.view.note({workspace:{...item('active',1),workspace_id:'00000000-0000-0000-0000-000000000000'}}),false);
+  assert.equal(workspaceWritable(f.state),false);
+  assert.equal(f.node('workspace-lifecycle-list').children.length,0);
 });
 
 test('logout and reconnect discard late reads and late mutations from the previous connection',async t=>{

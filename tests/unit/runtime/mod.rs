@@ -2853,15 +2853,36 @@ fn fixed_wire_aliases_are_injective_and_do_not_repair_bad_help_names() {
     assert!(decode_wire_arguments("help", json!({"names":["missing"]})).is_err());
 }
 #[tokio::test]
-async fn request_input_budget_excludes_large_output_allowance() {
+async fn request_context_budget_reserves_declared_output_allowance() {
     assert_eq!(RuntimeSettings::default().context_budget_tokens, None);
-    let settings = RuntimeSettings {
+    // Under Scheme A, an explicitly declared 128 KiB output reserve cannot fit
+    // inside a 64 KiB total context budget.
+    let too_small = RuntimeSettings {
         context_budget_tokens: Some(64 * 1024),
+        ..RuntimeSettings::default()
+    };
+    let (blocked, ()) = fixture_profile_seeded_with_output(
+        vec![text("unused")],
+        too_small,
+        Profile::OpenAi,
+        128 * 1024,
+        None,
+        |_| (),
+    )
+    .await;
+    submit(&blocked).await;
+    done(&blocked).await;
+    assert!(controls(&blocked).await.budget_exhausted);
+    assert!(blocked.mock.requests.lock().unwrap().is_empty());
+
+    // Providing 64 KiB input room plus the 128 KiB output reserve admits the request.
+    let fitting = RuntimeSettings {
+        context_budget_tokens: Some(192 * 1024),
         ..RuntimeSettings::default()
     };
     let (f, ()) = fixture_profile_seeded_with_output(
         vec![text("input accepted")],
-        settings,
+        fitting,
         Profile::OpenAi,
         128 * 1024,
         None,
@@ -8385,7 +8406,8 @@ async fn l2_summary_disables_reasoning_while_the_main_request_keeps_the_frozen_e
         ],
         RuntimeSettings {
             context_budget_tokens: Some(
-                24000
+                128 * 1024
+                    + 24000
                     + H06_TOOL_SCHEMA_BUDGET_DELTA
                     + H10_TOOL_SCHEMA_BUDGET_DELTA
                     + R01_TOOL_SCHEMA_BUDGET_DELTA

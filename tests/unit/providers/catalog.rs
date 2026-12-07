@@ -454,6 +454,23 @@ fn legacy_omitted_output_uses_default_fallback() {
         capabilities.max_output_source,
         MaxOutputSource::DefaultFallback
     );
+    // An undeclared 128K fallback is scaled down for smaller legacy windows so
+    // the wire limit does not starve the input budget, while declared limits
+    // stay exact.
+    let small_legacy = catalog.with_legacy_budget(131_072);
+    let resolved = small_legacy
+        .resolve(small_legacy.default.as_ref().unwrap())
+        .unwrap();
+    assert_eq!(resolved.capabilities.max_output_tokens, 128_000);
+    assert_eq!(resolved.config.max_output_tokens, 32_768);
+
+    let declared_cfg: ProviderConfig = toml::from_str("max_output_tokens = 64000").unwrap();
+    let declared_small =
+        ProviderCatalog::from_legacy(Some(declared_cfg)).with_legacy_budget(131_072);
+    let declared_resolved = declared_small
+        .resolve(declared_small.default.as_ref().unwrap())
+        .unwrap();
+    assert_eq!(declared_resolved.config.max_output_tokens, 64_000);
 }
 
 #[test]

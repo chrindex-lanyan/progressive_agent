@@ -1027,37 +1027,41 @@ details[open]>summary{margin-bottom:8px}
 
 
 /* ==========================================================================
-   Material-inspired visual layer, appended last.
-   The legacy rules above stay byte-for-byte intact because frontend tests and
-   browser smoke checks pin their literal selectors and geometry. Everything
-   below is scoped to html[data-style="material-design"] and only composes the
-   existing Alabaster / Obsidian tokens with Material geometry, state layers,
-   single-source elevation, a 2px corner system and graphite primary actions.
-   No hex literals, gradients, textures, external fonts or inline styles.
+   Active visual skin layer, appended last (keeps data-style="material-design"
+   as the stable attribute hook while legacy selectors above remain intact for
+   frontend contract tests). Pairs Catppuccin Latte/Mocha tokens in theme.css
+   with modern concentric rounded geometry (10 / 14 / 20px), diffused ambient
+   elevation, subtle borders and low-glare reading ergonomics. Zero hex literals.
    ========================================================================== */
 
 :root[data-style="material-design"]{
-  --font-sans:"Roboto","Noto Sans",-apple-system,BlinkMacSystemFont,"Inter","SF Pro Text","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC","Microsoft YaHei","Segoe UI",system-ui,sans-serif;
+  --font-sans:-apple-system,BlinkMacSystemFont,"Inter","SF Pro Text","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC","Microsoft YaHei","Segoe UI",system-ui,sans-serif;
   --topbar-h:48px;
-  --radius-xs:2px;
-  --radius-sm:2px;
-  --radius-md:2px;
-  --radius-lg:2px;
+  --radius-xs:7px;
+  --radius-sm:10px;
+  --radius-md:14px;
+  --radius-lg:20px;
 }
 
-/* Material buttons: outlined by default, filled graphite primary, ghost icons. */
+/* Soft, unobtrusive scrollbars inside scrolling workspace panes. */
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body){
+  scrollbar-width:thin;
+  scrollbar-color:var(--line-strong) transparent;
+}
+
+/* Modern rounded buttons: tactile light surface, lavender-indigo primary, ghost icons. */
 :root[data-style="material-design"] button{
-  min-height:40px;
-  border:1px solid var(--line-strong);
+  min-height:36px;
+  border:1px solid var(--line);
   border-radius:var(--radius-sm);
-  background:transparent;
+  background:var(--control-bg);
   color:var(--text);
   font-size:var(--text-sm);
   font-weight:500;
   line-height:1.25;
-  letter-spacing:.01em;
+  letter-spacing:0;
   box-shadow:none;
-  transition:background-color var(--duration) var(--ease),border-color var(--duration) var(--ease),color var(--duration) var(--ease),box-shadow var(--duration) var(--ease);
+  transition:background-color var(--duration) var(--ease),border-color var(--duration) var(--ease),color var(--duration) var(--ease),box-shadow var(--duration) var(--ease),transform var(--duration) var(--ease);
 }
 :root[data-style="material-design"] button:hover:not(:disabled){
   background:var(--state-hover);
@@ -1072,8 +1076,8 @@ details[open]>summary{margin-bottom:8px}
   box-shadow:none;
 }
 :root[data-style="material-design"] button:disabled{
-  background:transparent;
-  border-color:var(--line);
+  background:var(--soft);
+  border-color:var(--line-soft);
   color:var(--muted);
   box-shadow:none;
   cursor:not-allowed;
@@ -1082,7 +1086,7 @@ details[open]>summary{margin-bottom:8px}
   background:var(--blue-fill);
   border-color:var(--blue-fill);
   color:var(--on-fill);
-  font-weight:500;
+  font-weight:550;
   box-shadow:var(--shadow-sm);
 }
 :root[data-style="material-design"] button.primary:hover:not(:disabled){
@@ -1151,7 +1155,8 @@ details[open]>summary{margin-bottom:8px}
   background:var(--tint);
   border-color:transparent;
   color:var(--blue);
-  box-shadow:none;
+  font-weight:550;
+  box-shadow:inset 0 0 0 1px var(--line-soft);
 }
 :root[data-style="material-design"] .session-item.is-selected:active,
 :root[data-style="material-design"] .settings-tab[aria-selected="true"]:active{
@@ -1173,7 +1178,7 @@ details[open]>summary{margin-bottom:8px}
   height:28px;
   min-height:28px;
   padding:0;
-  border-radius:var(--radius-sm);
+  border-radius:8px;
 }
 :root[data-style="material-design"] .workbench-branch-actions button{
   min-height:28px;
@@ -1235,7 +1240,7 @@ details[open]>summary{margin-bottom:8px}
   background:transparent;
 }
 
-/* Text fields get a 2px corner and a calm, non-layout-shifting accent ring. */
+/* Text fields use 10px rounded corners and a soft, calm focus glow. */
 :root[data-style="material-design"] :is(input:not([type=checkbox]):not([type=radio]),textarea,select),
 :root[data-style="material-design"] .settings-dialog :is(input:not([type=checkbox]):not([type=radio]),select){
   border:1px solid var(--field-line);
@@ -1248,7 +1253,7 @@ details[open]>summary{margin-bottom:8px}
 :root[data-style="material-design"] :is(input,textarea,select):focus{
   outline:0;
   border-color:var(--focus);
-  box-shadow:0 0 0 2px var(--focus-ring);
+  box-shadow:0 0 0 3px var(--focus-ring);
 }
 :root[data-style="material-design"] :is(input,textarea,select):focus-visible{
   outline:2px solid var(--focus);
@@ -1276,7 +1281,11 @@ details[open]>summary{margin-bottom:8px}
   height:var(--topbar-h);
   background:var(--canvas);
   border-bottom:1px solid var(--line-soft);
-  box-shadow:var(--shadow-sm);
+  box-shadow:none;
+}
+:root[data-style="material-design"] .topbar strong{
+  letter-spacing:-0.015em;
+  color:var(--text-strong);
 }
 :root[data-style="material-design"] .topbar #sidebar-toggle,
 :root[data-style="material-design"] .app-menu-root .app-menu-btn{
@@ -1308,9 +1317,13 @@ details[open]>summary{margin-bottom:8px}
 :root[data-style="material-design"] .app-menu-root .app-menu-btn:active:not(:disabled){
   background:var(--state-pressed);
 }
-:root[data-style="material-design"] .brand-mark,
+:root[data-style="material-design"] .brand-mark{
+  border-radius:13px;
+  box-shadow:var(--shadow-md);
+}
 :root[data-style="material-design"] .brand-mark.small{
-  border-radius:var(--radius-sm);
+  border-radius:8px;
+  box-shadow:none;
 }
 :root[data-style="material-design"] .sidebar,
 :root[data-style="material-design"] .session-sidebar-head{
@@ -1326,17 +1339,30 @@ details[open]>summary{margin-bottom:8px}
   border-color:var(--line-soft);
 }
 :root[data-style="material-design"] .login-shell{
-  background:var(--canvas);
+  background:radial-gradient(ellipse 80% 55% at 50% 0%,var(--tint),transparent 68%),var(--canvas);
 }
 :root[data-style="material-design"] .login-card{
   border:1px solid var(--line-soft);
-  border-radius:var(--radius-sm);
+  border-radius:var(--radius-lg);
   background:var(--card-bg);
   box-shadow:var(--shadow-lg);
 }
 :root[data-style="material-design"] .connection{
+  border-radius:999px;
   border-color:var(--line-soft);
-  background:var(--soft);
+  background:var(--card-bg);
+}
+:root[data-style="material-design"] #inspector-toggle{
+  min-height:34px;
+  padding:0 12px;
+  border-radius:999px;
+  border-color:var(--line);
+  background:var(--card-bg);
+  box-shadow:var(--shadow-sm);
+}
+:root[data-style="material-design"] #inspector-toggle:hover:not(:disabled){
+  background:var(--tint);
+  border-color:var(--line-strong);
 }
 
 /* Floating bottom-right vertical ↑/↓ rail: frees vertical reading space. */
@@ -1368,27 +1394,29 @@ details[open]>summary{margin-bottom:8px}
   min-width:32px;
   min-height:32px;
   padding:0;
-  border:1px solid var(--line-strong);
+  border:1px solid var(--line);
   border-radius:999px;
   background:var(--card-bg);
   color:var(--text);
   font-size:14px;
-  font-weight:500;
+  font-weight:550;
   line-height:1;
   box-shadow:var(--shadow-sm);
-  transition:background-color var(--duration) var(--ease),border-color var(--duration) var(--ease),color var(--duration) var(--ease),box-shadow var(--duration) var(--ease),opacity var(--duration) var(--ease);
+  transition:background-color var(--duration) var(--ease),border-color var(--duration) var(--ease),color var(--duration) var(--ease),box-shadow var(--duration) var(--ease),opacity var(--duration) var(--ease),transform var(--duration) var(--ease);
 }
 :root[data-style="material-design"] .transcript-navigation .history-nav-button[hidden]{
   display:none;
 }
 :root[data-style="material-design"] .transcript-navigation .history-nav-button:hover:not(:disabled){
-  background:var(--state-hover);
+  background:var(--tint);
   border-color:var(--line-strong);
-  color:var(--text-strong);
+  color:var(--blue);
   box-shadow:var(--shadow-md);
+  transform:translateY(-1px);
 }
 :root[data-style="material-design"] .transcript-navigation .history-nav-button:active:not(:disabled){
   background:var(--state-pressed);
+  transform:translateY(0);
 }
 :root[data-style="material-design"] .transcript-navigation .history-latest{
   background:var(--blue-fill);
@@ -1429,6 +1457,7 @@ details[open]>summary{margin-bottom:8px}
   color:var(--muted);
   opacity:.52;
   box-shadow:none;
+  transform:none;
   cursor:default;
 }
 :root[data-style="material-design"] .transcript-navigation .history-nav-button[aria-disabled="true"]:focus-visible{
@@ -1442,20 +1471,37 @@ details[open]>summary{margin-bottom:8px}
   cursor:default;
 }
 
-/* Material tool cards: flat 1dp surfaces with a subtle 2px start rail separating traces from prose. */
+/* Soft organic user bubble, system callout and 14px elevated tool cards. */
+:root[data-style="material-design"] .msg-row.msg-user{
+  border:1px solid var(--line-soft);
+  border-radius:18px 18px 6px 18px;
+  background:var(--user-bubble);
+  box-shadow:none;
+}
+:root[data-style="material-design"] .msg-row.msg-system{
+  border:1px solid var(--line-soft);
+  border-radius:var(--radius-md);
+  background:var(--soft);
+  box-shadow:inset 3px 0 0 var(--blue);
+  padding-inline-start:16px;
+}
 :root[data-style="material-design"] .msg-row.tool-card,
 :root[data-style="material-design"] .msg-row.msg-tool{
   width:100%;
   max-width:var(--measure-chat);
-  margin:0 auto 6px;
-  padding:7px 12px;
+  margin:0 auto 7px;
+  padding:7px 13px;
   border:1px solid var(--line-soft);
-  border-inline-start:2px solid var(--line-strong);
-  border-radius:var(--radius-sm);
+  border-radius:var(--radius-md);
   background:var(--card-bg);
   box-shadow:var(--shadow-sm);
   font-size:12.5px;
   text-align:start;
+  transition:border-color var(--duration) var(--ease),box-shadow var(--duration) var(--ease);
+}
+:root[data-style="material-design"] .msg-row.tool-card:hover,
+:root[data-style="material-design"] .msg-row.msg-tool:hover{
+  border-color:var(--line);
 }
 :root[data-style="material-design"] .tool-card-title{
   flex:0 1 auto;
@@ -1669,7 +1715,8 @@ details[open]>summary{margin-bottom:8px}
 }
 :root[data-style="material-design"] .tool-card-content pre{
   margin:0;
-  max-height:min(30dvh,16rem);
+  border-radius:var(--radius-sm);
+  max-height:min(32dvh,16rem);
   overflow:auto;
   overscroll-behavior:contain;
 }
@@ -1700,9 +1747,9 @@ details[open]>summary{margin-bottom:8px}
   gap:6px;
   min-height:26px;
   margin:0;
-  padding:0 8px;
+  padding:0 10px 0 8px;
   border:1px solid var(--line-soft);
-  border-radius:var(--radius-sm);
+  border-radius:999px;
   background:var(--soft);
   color:var(--muted-strong);
   font-size:12px;
@@ -1740,21 +1787,34 @@ details[open]>summary{margin-bottom:8px}
   outline-offset:2px;
 }
 :root[data-style="material-design"] .reasoning-trigger{
-  border-radius:var(--radius-sm);
+  padding:0 10px 0 8px;
+  border-radius:999px;
+}
+:root[data-style="material-design"] .message-reasoning[open]>summary.reasoning-summary .reasoning-trigger{
+  background:var(--tint);
+  border-color:var(--line);
+  color:var(--blue);
+}
+:root[data-style="material-design"] .message-reasoning[open]>summary.reasoning-summary .reasoning-trigger::before{
+  color:var(--blue);
 }
 :root[data-style="material-design"] .reasoning-viewport{
+  padding:9px 13px 9px 15px;
   border:1px solid var(--line-soft);
-  border-inline-start:2px solid var(--line-strong);
-  border-radius:var(--radius-sm);
+  border-radius:var(--radius-md);
   background:var(--soft);
+  box-shadow:inset 3px 0 0 var(--accent-rail,var(--line-strong));
 }
 
-/* Common cards, settings surfaces, menus and dialogs share one elevation set. */
+/* Concentric card (14px), nested panel (10px), popover (14px) and modal (20px) elevation. */
 :root[data-style="material-design"] :is(.cards>li,.settings-provider,.usage-metric,.question-card,.tool-artifact,.settings-discovery-item,.workbench-management,.workbench-current,.input-image,.preview,#preview-box){
   border:1px solid var(--line-soft);
-  border-radius:var(--radius-sm);
+  border-radius:var(--radius-md);
   background:var(--card-bg);
   box-shadow:var(--shadow-sm);
+}
+:root[data-style="material-design"] .notice{
+  border-radius:var(--radius-md);
 }
 :root[data-style="material-design"] :is(.settings-default,.settings-model,.settings-executor,.settings-readonly,.settings-detected-item,.settings-skill-extra,.settings-thinking-mapping,.settings-toggle-group,.settings-prompt-view,.settings-kb-relation-base){
   border:1px solid var(--line-soft);
@@ -1766,7 +1826,7 @@ details[open]>summary{margin-bottom:8px}
 }
 :root[data-style="material-design"] .settings-kb-graph-canvas{
   border:1px solid var(--line);
-  border-radius:var(--radius-sm);
+  border-radius:var(--radius-md);
   background:var(--kb-graph-bg);
   box-shadow:var(--shadow-sm);
 }
@@ -1774,7 +1834,7 @@ details[open]>summary{margin-bottom:8px}
 :root[data-style="material-design"] .workbench-name-tooltip,
 :root[data-style="material-design"] .field-help-panel{
   border:1px solid var(--line-soft);
-  border-radius:var(--radius-sm);
+  border-radius:var(--radius-md);
   background:var(--card-bg);
   box-shadow:var(--shadow-md);
 }
@@ -1784,7 +1844,7 @@ details[open]>summary{margin-bottom:8px}
 :root[data-style="material-design"] .settings-dialog,
 :root[data-style="material-design"] .settings-dialog[open]:not(.settings-discovery-dialog,.team-observer){
   border:1px solid var(--line-soft);
-  border-radius:var(--radius-sm);
+  border-radius:var(--radius-lg);
   box-shadow:var(--shadow-lg);
 }
 :root[data-style="material-design"] .settings-dialog[open]:not(.settings-discovery-dialog,.team-observer){
@@ -1795,13 +1855,19 @@ details[open]>summary{margin-bottom:8px}
 :root[data-style="material-design"] .workbench-directory-dialog::backdrop,
 :root[data-style="material-design"] .workbench-management-dialog::backdrop{
   background:var(--backdrop);
-  -webkit-backdrop-filter:none;
-  backdrop-filter:none;
+  -webkit-backdrop-filter:blur(4px);
+  backdrop-filter:blur(4px);
 }
 :root[data-style="material-design"] .settings-dialog>.settings-head,
 :root[data-style="material-design"] .settings-dialog>.settings-foot{
   background:var(--card-bg);
   border-color:var(--line-soft);
+}
+:root[data-style="material-design"] .settings-dialog>.settings-head{
+  border-radius:var(--radius-lg) var(--radius-lg) 0 0;
+}
+:root[data-style="material-design"] .settings-dialog>.settings-foot{
+  border-radius:0 0 var(--radius-lg) var(--radius-lg);
 }
 :root[data-style="material-design"] .settings-dialog>.settings-tabs{
   background:var(--canvas);
@@ -1819,17 +1885,19 @@ details[open]>summary{margin-bottom:8px}
   box-shadow:none;
 }
 :root[data-style="material-design"] .inspector-nav{
+  padding:3px;
   border:1px solid var(--line-soft);
-  border-radius:var(--radius-sm);
+  border-radius:12px;
   background:var(--canvas);
 }
 :root[data-style="material-design"] .inspector-nav button{
-  border-radius:var(--radius-sm);
+  border-radius:9px;
 }
 :root[data-style="material-design"] .inspector-nav button.is-active,
 :root[data-style="material-design"] .inspector-nav button[aria-selected="true"]{
   background:var(--card-bg);
-  color:var(--text-strong);
+  color:var(--blue);
+  font-weight:550;
   box-shadow:var(--shadow-sm);
 }
 :root[data-style="material-design"] .field-help-trigger{
@@ -1860,8 +1928,17 @@ details[open]>summary{margin-bottom:8px}
   font-weight:450;
 }
 
-/* Code, markdown tables and composer controls get the same 2px geometry. */
-:root[data-style="material-design"] :is(pre,.markdown code,.markdown-table,.markdown pre,.settings-prompt-view){
+/* Code blocks (14px), inline code (6px), rounded composer (14px) and pill action bar. */
+:root[data-style="material-design"] pre{
+  border-radius:var(--radius-sm);
+}
+:root[data-style="material-design"] :is(.markdown-table,.markdown pre){
+  border-radius:var(--radius-md);
+}
+:root[data-style="material-design"] .markdown code{
+  border-radius:6px;
+}
+:root[data-style="material-design"] .settings-prompt-view{
   border-radius:var(--radius-sm);
 }
 :root[data-style="material-design"] .markdown-table{
@@ -1872,14 +1949,15 @@ details[open]>summary{margin-bottom:8px}
   box-shadow:none;
 }
 :root[data-style="material-design"] .composer #composer-input{
+  padding:11px 14px;
   border:1px solid var(--field-line);
-  border-radius:var(--radius-sm);
+  border-radius:var(--radius-md);
   background:var(--field-bg);
-  box-shadow:none;
+  box-shadow:var(--shadow-sm);
 }
 :root[data-style="material-design"] .composer #composer-input:focus{
   border-color:var(--focus);
-  box-shadow:0 0 0 2px var(--focus-ring);
+  box-shadow:0 0 0 3px var(--focus-ring);
 }
 :root[data-style="material-design"] .composer #composer-input:focus-visible{
   outline:2px solid var(--focus);
@@ -1908,7 +1986,16 @@ details[open]>summary{margin-bottom:8px}
   border-color:var(--blue);
 }
 :root[data-style="material-design"] .composer-footer button{
-  min-height:40px;
+  min-height:36px;
+  padding:0 14px;
+  border-radius:999px;
+}
+:root[data-style="material-design"] .composer-footer button.primary{
+  padding:0 18px;
+}
+:root[data-style="material-design"] .composer-attachment-bar button,
+:root[data-style="material-design"] .composer-attachment-choices button{
+  min-height:34px;
 }
 :root[data-style="material-design"] .composer-footer>.session-pulse{
   flex:1 1 0;
@@ -1955,8 +2042,10 @@ details[open]>summary{margin-bottom:8px}
 :root[data-style="material-design"] .section-heading button{
   height:32px;
   min-height:32px;
-  padding:4px 8px;
-  border-radius:var(--radius-sm);
+  padding:4px 9px;
+  border-radius:9px;
+  border-color:var(--line);
+  background:var(--card-bg);
   font-size:12px;
   font-weight:500;
   line-height:1;
@@ -1978,7 +2067,7 @@ details[open]>summary{margin-bottom:8px}
   block-size:32px;
   padding:0;
   gap:0;
-  border-radius:var(--radius-sm);
+  border-radius:9px;
   font-size:16px;
   line-height:1;
   white-space:nowrap;
@@ -1996,7 +2085,9 @@ details[open]>summary{margin-bottom:8px}
   height:32px;
   min-height:32px;
   padding:0 10px;
-  border-radius:var(--radius-sm);
+  border-radius:9px;
+  border-color:var(--line);
+  background:var(--card-bg);
   font-size:12px;
   font-weight:500;
   line-height:1;
@@ -2013,9 +2104,24 @@ details[open]>summary{margin-bottom:8px}
   height:32px;
   min-height:32px;
   padding:0 10px;
-  border-radius:var(--radius-sm);
+  border-radius:9px;
+  border-color:var(--line);
+  background:var(--card-bg);
   font-size:12px;
   font-weight:500;
   line-height:1;
   white-space:nowrap;
+}
+:root[data-style="material-design"] #inspector-more:hover:not(:disabled),
+:root[data-style="material-design"] .session-nav-actions button:hover:not(:disabled),
+:root[data-style="material-design"] .session-nav-actions .icon-button:hover:not(:disabled),
+:root[data-style="material-design"] .section-heading button:hover:not(:disabled){
+  background:var(--tint);
+  border-color:var(--line-strong);
+  color:var(--text-strong);
+}
+@media(prefers-reduced-motion:reduce){
+  :root[data-style="material-design"] .transcript-navigation .history-nav-button:hover:not(:disabled){
+    transform:none;
+  }
 }

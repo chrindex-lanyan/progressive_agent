@@ -62,8 +62,11 @@ L1 的候选不是所有工具结果。一个结果要进入候选，至少要�
 
 A 把“从历史开头取前 N 个”改为“先按收益排序，再按历史顺序输出”：
 
-1. 扫描完整历史，计算每个合法候选的 `savings = 原字节 - 替换后字节`。
-2. 按 `savings` 降序排序；节省量相同时按历史索引升序，保证确定性。
+1. 扫描完整历史，计算每个合法候选的 `savings = 原字节 - 替换后字节` 与替换正文 SHA-256。
+2. 当启用 L2 且历史存在同模型选择、同摘要配置的最新已应用 v4 主快照时，读取其 L2 覆盖前缀内的已应用 L1 transform 摘要映射（`plan_l1_with_pinned`），按三档确定性键 `(tier, Reverse(savings), index)` 排序：
+   - `tier = 0`：单条原始内容字节数达到剩余摘要输入预算（`summary_input_budget - prior_summary_bytes - 256`），防止旧固定项占满额度后卡死超大尾部工具结果；
+   - `tier = 1`：命中最新 v4 L2 覆盖前缀且当前重新生成的替换正文 SHA-256 仍完全一致（若 `l1_preview_bytes` / 头尾比例等策略变更，摘要失配自动降回 `tier = 2`）；
+   - `tier = 2`：其余候选（未启用 L2 或无匹配固定项时全部落入本档，与纯 `savings` 降序一致）。
 3. 只保留前 `max_transforms` 个。配置值默认 64，范围为 1 到 64，代码中的绝对上限是 `MAX_TRANSFORMS = 64`。
 4. 入选候选再按历史索引升序重排，按历史顺序生成 `PlanTransform`。
 5. 未入选候选记录为 `max_transforms` 跳过原因；跳过列表受 64 条上限约束，截断前优先保留 `recent_window` / `unknown_effect` 保护项，再按历史索引升序输出。
@@ -277,14 +280,23 @@ D 的“不直接放宽字节门”仍然有效：没有跨 Provider/CJK 的真�
 - 摘要消息只作为 assistant 只读上下文注入，不带工具调用，不获得 user/system 权限，也不把摘要内容当作新的业务指令。
 - `MetadataOnly` 导出不承诺精确回放；Full 导出和 replay 才核对 plan、资产和最终请求字节。
 
+### 7.1 有界 Provider Overflow Recovery（结构化错误码）
+
+文本请求的本地 UTF-8 字节硬门已保守覆盖常规超窗，但特殊 token、隐藏协议开销或非文本因素仍可能触发远端拒绝。共享错误分类器（`src/providers/chat.rs` 的 `classify_provider_error` 与 `inference_http_error`）与主循环（`src/runtime/runner.rs`、`src/runtime/turn.rs::snapshot_main_for_overflow`）提供**单步最多 1 次**有界恢复：
+
+- **仅认结构化错误码**：对 HTTP `400` / `413` 最多有界读取 `4 KiB` JSON，仅当结构化 `code` / `type` 为 `context_length_exceeded` 或 `model_context_window_exceeded`（以及 Anthropic 流式 `stop_reason = "model_context_window_exceeded"`）时映射为不可重试的 `context_window_exceeded`。**绝不解析自由文本 `error.message`**，**绝不读取 `401` / `403` 响应体**，空 `413` 与普通 `400 invalid_request_error` 保持原样。
+- **单步有界与回放不变量**：仅当压缩已启用且至少剩余 1 次请求额度（新发 L2 摘要仍要求 `remaining_requests >= 2`）时尝试；不消费已由首快照提交的 `input_ids`（恢复快照写 `input_ids = []`）、不重复投递 wake/occurrence、不消费排队中的 `/compact`、不置 `context_blocked`；不改写原图或含 `provider_continuation` 载体的受保护历史；跳过同 `(run_id, step_id)` 已生成的相同 L2 候选以避免违反归档 `reused` 约束；仅当重建主请求体**严格小于**失败快照体时发布恢复快照、记录 `audit.note`（`action = "provider_overflow_recovery"`，关联 `failed_snapshot_event_id` 与 `recovery_snapshot_event_id`）并重发主请求一次；再次失败直接终止，不循环。
+- **已知协议边界**：若部分 Anthropic / DeepSeek 兼容网关在 HTTP `400` 中仅返回 `type: "invalid_request_error"`、把超窗说明放在自由文本 `message` 中而无结构化错误码，本机制按设计不会盲目触发压缩恢复。
+
 ## 8. 测试证据与已知风险
 
 ### 8.1 已记录结果
 
 | 范围 | 结果 | 说明 |
 | --- | --- | --- |
-| `l2_fallback`（方案 A 统一后） | 41/41 通过 | 含 256K/64K、500K/64K、软压力早于硬门回退、v4 死区单调性、`operator_cap` 约束 L2 摘要与旧宽前缀复用、C2 审计及恢复的 `ctx03` 推进回归。 |
-| `compaction`（方案 A 统一后） | 40/40 通过 | 含 `ContextBudget`、v4 门禁单调性、v3 旧回放、L1 保护性 skip 优先级、自适应 keep 与 L2 预算/wire 校验。 |
+| `l2_fallback` | 47/47 通过 | 含 256K/64K、500K/64K、软压力早于硬门回退、v4 死区单调性、`operator_cap` 约束 L2 摘要与旧宽前缀复用、C2 审计、L1-L2 前缀固定及结构化溢出恢复回归。 |
+| `compaction::tests` | 30/30 通过 | 含 `ContextBudget`、v4 门禁单调性、v3 旧回放、L1 保护性 skip、3 档 `plan_l1_with_pinned` 固定与超大尾部抢占、自适应 keep 与 L2 预算/wire 校验。 |
+| `providers::chat` / `anthropic_vertical` | 52/52 与 29/29 通过 | 含四协议 HTTP 400/413 结构化超窗映射、自由文本/空 413 负例、401/403 不读体、Anthropic 流式 `model_context_window_exceeded` 恢复与签名思考前缀保护。 |
 | 格式与静态检查 | `cargo fmt --all -- --check`、`cargo clippy --offline --locked --workspace --all-targets -- -D warnings` 通过 | 全工作区零告警。 |
 
 C2 新增的四个回归：
@@ -301,7 +313,7 @@ C1 曾把原本依赖多段 extension 的部分旧用例改为“复用已覆盖
 ### 8.3 已知风险与未覆盖
 
 - **replay 的预算口径仍偏宽**：`projection::verify_l2_summary` 仍按 1 MiB 绝对上限检查摘要输入，没有按 plan 生成时的动态 `B` 重建并校验。正常冻结输入不会超过 1 MiB，但窗口缩小或未来改变 `B` 时，回放可能接受计划阶段不会选择的摘要输入。需要后续把动态预算写入并核对 replay，不能只依赖绝对上限。
-- **没有真实 Provider 溢出恢复样本**：现有证据来自 loopback/模拟 Provider 和本地事件数据；没有真实 400、窗口拒绝、输出截断后的恢复实验，不能把测试通过等同于线上 Provider 安全。
+- **没有真实 Provider 溢出恢复与 256K/64K 线上 E2E 样本**：结构化溢出恢复已具备本地 loopback / SSE 回归，但尚无真实线上端点 400、窗口拒绝与输出截断样本；且仅在自由文本 `message` 报告超窗（无结构化 `code`）的网关不会触发自动恢复。
 - **没有 CJK/多路由 tokenizer 对照**：硬门仍按 1 byte 近似 1 token；D 的样本几乎全是 `deepseek-flash`，没有覆盖 CJK、不同协议、不同 tokenizer 或不同窗口声明的误拒率和安全边界。
 - **文档同步**：`sessions.md` 已同步 C2 语义：一次 L2 尝试最多新发两次摘要（首摘要加一次续接），主请求额度仍始终预留；旧“每步一次摘要”的表述已删除。
 

@@ -356,7 +356,7 @@ async fn ssh_actual_child_reads_sealed_launch_fds_and_only_fixed_argv_environmen
         "reader".into(),
     ];
     let mut options = BTreeMap::new();
-    for pair in actual[8..actual.len() - 3].chunks_exact(2) {
+    for pair in actual[8..actual.len() - 3].as_chunks::<2>().0 {
         assert_eq!(pair[0], "-o");
         let (name, value) = pair[1].split_once('=').unwrap();
         assert!(options.insert(name.to_owned(), value.to_owned()).is_none());

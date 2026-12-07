@@ -322,13 +322,13 @@ impl PluginRegistry {
                 .find(|item| item.manifest.id == loaded.manifest.id)
         });
         let mut warnings = loaded.warnings;
-        if let Some(record) = &existing {
-            if let Ok(cfg) = self.read_config_rpc(&record.manifest.id) {
-                warnings.extend(check_existing_config_compatibility(
-                    loaded.manifest.config_schema.as_ref(),
-                    &cfg.values,
-                ));
-            }
+        if let Some(record) = &existing
+            && let Ok(cfg) = self.read_config_rpc(&record.manifest.id)
+        {
+            warnings.extend(check_existing_config_compatibility(
+                loaded.manifest.config_schema.as_ref(),
+                &cfg.values,
+            ));
         }
         let already_installed = existing.is_some();
         Ok(json!({

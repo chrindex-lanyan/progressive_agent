@@ -358,7 +358,7 @@ fn jpeg_coefficient_bytes(bytes: &[u8], width: usize, height: usize) -> Option<u
                 return None;
             }
             let (mut h_max, mut v_max, mut blocks) = (1usize, 1usize, 0usize);
-            for sample in samples.chunks_exact(3) {
+            for sample in samples.as_chunks::<3>().0 {
                 let (h, v) = (usize::from(sample[1] >> 4), usize::from(sample[1] & 15));
                 if !(1..=4).contains(&h) || !(1..=4).contains(&v) {
                     return None;

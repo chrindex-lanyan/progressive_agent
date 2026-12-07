@@ -164,12 +164,7 @@ pub(crate) fn encode_request(id: u32, request: Request<'_>) -> Result<Vec<u8>, P
             validate_read_len(len)?;
             (5, handle, 12, false)
         }
-        Request::Write {
-            handle,
-            data,
-            offset: _,
-            ..
-        } => {
+        Request::Write { handle, data, .. } => {
             if data.is_empty() || data.len() > MAX_WRITE_BYTES {
                 return Err(ProtocolError::InvalidWriteLength);
             }

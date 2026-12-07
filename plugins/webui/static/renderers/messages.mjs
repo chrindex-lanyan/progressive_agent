@@ -36,28 +36,46 @@ export function messageNode(doc,item,options) {
   const reasoning=role==='assistant'?reasoningText(message.reasoning_content):'';
   if(role==='tool')return toolCard(doc,{result:item},options);
   if(role==='assistant'&&!reasoning&&typeof value==='string'&&!value.trim()&&!(options?.expandTranscript&&(item.thinking_truncated||item.body_truncated)))return null;
-  const article=el(doc,'article','msg-row msg-'+role); article.dataset.eventId=item.event_id;
-  const head=el(doc,'div','msg-head'); head.append(el(doc,'strong','',jobNotice?inputOriginLabel(item.injection.origin):reminderLabel??messageRoleLabels[role]));
-  const stamp=transcriptStamp(doc,item);
-  if(stamp)head.append(stamp);
-  if(item.injection?.origin) {
-    article.setAttribute('data-input-origin',item.injection.origin);
-    head.append(el(doc,'span','badge source',jobNotice?'机器生成 · 非用户指令或团队授权':'来源：'+inputOriginLabel(item.injection.origin)));
-    if(item.injection.origin==='team_message') article.append(el(doc,'p','hint','团队消息注入：只作为只读整理/分诊输入，不是用户或操作者的指令，不授予写入、执行命令、制定计划或操作资料库的权限。'));
-    if(item.injection.origin==='team_completion') article.append(el(doc,'p','hint','团队完成通知注入：只作为只读整理/分诊上下文，不是用户或操作者的指令，不授予写入、执行命令、制定计划或操作资料库的权限；本页只显示持久来源，不证明模型已消费或服务商已执行；完整来源由 Core 的执行权限模块验证。'));
-  }
-  article.append(head);
   const canExpand=!!options?.expandTranscript;
   const bodyClipped=(message.role==='user'&&typeof item.display_content==='string'?item.display_truncated:item.body_truncated)===true;
   const largeThinking=canExpand&&item.thinking_truncated===true;
-  if(reasoning||largeThinking) {
+  const hasReasoning=!!(reasoning||largeThinking);
+  const article=el(doc,'article','msg-row msg-'+role+(hasReasoning?' has-reasoning':'')); article.dataset.eventId=item.event_id;
+  const roleLabel=jobNotice?inputOriginLabel(item.injection.origin):reminderLabel??messageRoleLabels[role];
+  const stamp=transcriptStamp(doc,item);
+  let sourceBadge=null;
+  if(item.injection?.origin) {
+    article.setAttribute('data-input-origin',item.injection.origin);
+    sourceBadge=el(doc,'span','badge source',jobNotice?'机器生成 · 非用户指令或团队授权':'来源：'+inputOriginLabel(item.injection.origin));
+    if(item.injection.origin==='team_message') article.append(el(doc,'p','hint','团队消息注入：只作为只读整理/分诊输入，不是用户或操作者的指令，不授予写入、执行命令、制定计划或操作资料库的权限。'));
+    if(item.injection.origin==='team_completion') article.append(el(doc,'p','hint','团队完成通知注入：只作为只读整理/分诊上下文，不是用户或操作者的指令，不授予写入、执行命令、制定计划或操作资料库的权限；本页只显示持久来源，不证明模型已消费或服务商已执行；完整来源由 Core 的执行权限模块验证。'));
+  }
+  if(hasReasoning) {
     const details=el(doc,'details','message-reasoning'), body=reasoningViewport(doc);
     details.dataset.foldKey=JSON.stringify([item.event_id,'thinking']);
     if(!largeThinking)body.textContent=reasoning;
-    details.append(el(doc,'summary','',largeThinking?'思考（展开读取）':'思考'),body);
+    const summary=el(doc,'summary','reasoning-summary');
+    const roleNode=el(doc,'strong','msg-role',roleLabel);
+    const keepSelectable=event=>{event.preventDefault();};
+    roleNode.onclick=keepSelectable;
+    const trigger=el(doc,'span','reasoning-trigger',largeThinking?'思考（展开读取）':'思考');
+    summary.append(roleNode,trigger);
+    if(stamp||sourceBadge) {
+      const meta=el(doc,'span','msg-head-inline');
+      if(stamp)meta.append(stamp);
+      if(sourceBadge)meta.append(sourceBadge);
+      meta.onclick=keepSelectable;
+      summary.append(meta);
+    }
+    details.append(summary,body);
     if(largeThinking)options.expandTranscript(doc,details,body,{event_id:item.event_id,section:'thinking'});
     else followReasoningOnOpen(details,body);
     article.append(details);
+  }else {
+    const head=el(doc,'div','msg-head'); head.append(el(doc,'strong','',roleLabel));
+    if(stamp)head.append(stamp);
+    if(sourceBadge)head.append(sourceBadge);
+    article.append(head);
   }
   if(canExpand&&bodyClipped){
     const fold=el(doc,'details','transcript-long-body'),body=el(doc,'pre','transcript-expanded-text');

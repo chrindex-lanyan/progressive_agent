@@ -136,6 +136,12 @@ test('More history browses all 5×64 tool cards in an oversized transcript page 
   assert.match(latest.className,/(^|\s)history-latest(\s|$)/);
   assert.equal(older.getAttribute('aria-controls'),'transcript-list');
   assert.equal(latest.getAttribute('aria-controls'),'transcript-list');
+  assert.equal(older.getAttribute('aria-label'),'更早消息');
+  assert.equal(latest.getAttribute('aria-label'),'返回实时');
+  assert.ok(older.textContent.includes('↑')&&older.textContent.includes('更早消息'));
+  assert.ok(latest.textContent.includes('↓')&&latest.textContent.includes('返回实时'));
+  const notice=nav.children[2];
+  assert.equal(notice.dataset.level,'quiet');
   assert.equal(nav.hidden,false);await older.onclick();assert.deepEqual(requests,['7']);
   assert.equal(transcript.children.length,300);
   const findCalls=()=>transcript.children.filter(row=>row.className.includes('tool-card')).map(row=>{
@@ -147,7 +153,7 @@ test('More history browses all 5×64 tool cards in an oversized transcript page 
   const expected=dense.flatMap(row=>row.message.tool_calls.map(call=>[call.id,`调用记录 · 序号 ${row.seq} · ${formatLocalTime(row.created_at)}`]));
   assert.deepEqual([...findCalls(),...newerCalls],expected);
   await older.onclick();assert.deepEqual(requests,['7','2']);assert.match(transcript.textContent,/reply 1/);
-  assert.equal(older.getAttribute('aria-disabled'),'true');latest.onclick();assert.match(transcript.textContent,/reply 7/);
+  assert.equal(older.getAttribute('aria-disabled'),'true');assert.equal(notice.dataset.level,'info');latest.onclick();assert.match(transcript.textContent,/reply 7/);assert.equal(notice.dataset.level,'quiet');
 });
 
 test('completed model steps replace live thinking with a closed, reopenable transcript card',async t=>{

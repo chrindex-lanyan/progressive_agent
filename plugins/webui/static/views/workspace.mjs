@@ -841,8 +841,14 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const transcript=$('transcript-list');
     if(!historyNavigation&&scroller.parentNode){
       const nav=el(document,'nav','transcript-navigation');nav.setAttribute('aria-label','聊天历史分页');
-      const older=el(document,'button','history-nav-button history-older','更早消息'),latest=el(document,'button','history-nav-button history-latest','返回实时');
+      const older=el(document,'button','history-nav-button history-older'),latest=el(document,'button','history-nav-button history-latest');
+      const olderIcon=el(document,'span','history-nav-icon','↑'),latestIcon=el(document,'span','history-nav-icon','↓');
+      olderIcon.setAttribute('aria-hidden','true');latestIcon.setAttribute('aria-hidden','true');
+      older.append(olderIcon,el(document,'span','sr-only','更早消息'));
+      latest.append(latestIcon,el(document,'span','sr-only','返回实时'));
       older.type=latest.type='button';older.setAttribute('aria-controls',transcript.id);latest.setAttribute('aria-controls',transcript.id);
+      older.setAttribute('aria-label','更早消息');older.setAttribute('title','更早消息');
+      latest.setAttribute('aria-label','返回实时');latest.setAttribute('title','返回实时');
       older.onclick=()=>{
         if(older.getAttribute('aria-disabled')==='true')return;
         if(!earlierRowEnd)return loadOlder?.();
@@ -871,8 +877,14 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       latest.hidden=following&&!olderPage&&!state.timeline.request;
       nav.hidden=!state.session||!(paging&&(hasOlder||state.timeline.error)||!latest.hidden);
       older.setAttribute('aria-disabled',String(!hasOlder||!!state.timeline.request));
+      older.dataset.loading=state.timeline.request?'true':'false';
+      const olderLabel=state.timeline.request?'正在读取更早的消息…':!hasOlder&&olderPage?'已到最早一页':'更早消息';
+      older.setAttribute('aria-label',olderLabel);older.setAttribute('title',olderLabel);
+      const latestLabel=!following&&!olderPage&&!state.timeline.request?'返回实时（已暂停跟随实时消息）':'返回实时';
+      latest.setAttribute('aria-label',latestLabel);latest.setAttribute('title',latestLabel);
       const text=state.timeline.error||(state.timeline.request?'正在读取更早的消息…':olderPage?(hasOlder?'正在查看历史，实时消息继续更新。':'已到最早一页，实时消息继续更新。'):following?'':'已暂停跟随实时消息。');
       if(notice.textContent!==text)notice.textContent=text;
+      notice.dataset.level=state.timeline.error?'error':(state.timeline.request||olderPage)?'info':'quiet';
       if((nav.hidden||latest.hidden)&&focusedLatest){
         if(!nav.hidden&&!older.hidden)older.focus({preventScroll:true});else focusConversation();
       }

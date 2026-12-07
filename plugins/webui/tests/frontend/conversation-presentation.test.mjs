@@ -187,6 +187,19 @@ test('reasoning uses the bounded tail, never tool arguments or HTML',()=>{
   const card=messageNode(doc,row);
   assert.ok(card.textContent.includes('最终回复'));
   assert.ok(!card.textContent.includes('privateArg'));
+  const summary=descendants(card).find(node=>node.tagName==='SUMMARY');
+  assert.equal(summary.className,'reasoning-summary');
+  assert.equal(summary.children[0].textContent,'助手');
+  assert.equal(summary.children[1].className,'reasoning-trigger');
+  assert.equal(summary.children[1].textContent,'思考');
+  assert.equal(summary.children[2].className,'msg-head-inline');
+  assert.match(summary.children[2].textContent,/序号 1/);
+  // Clicking role label or inline metadata cancels <details> toggle so text stays selectable.
+  let rolePrevented=false,metaPrevented=false;
+  summary.children[0].onclick({preventDefault(){rolePrevented=true;}});
+  summary.children[2].onclick({preventDefault(){metaPrevented=true;}});
+  assert.equal(rolePrevented,true);
+  assert.equal(metaPrevented,true);
   const reasoning=descendants(card).find(node=>node.className==='reasoning-viewport');
   assert.match(reasoning.textContent,/仅显示最近的思考/);
   assert.ok(reasoning.textContent.endsWith('<script>tail</script>'));

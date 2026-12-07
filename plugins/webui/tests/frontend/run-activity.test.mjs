@@ -204,7 +204,7 @@ test('activity markup stays outside transcript scrolling and avoids per-second l
   const css=readFileSync(new URL('../../static/styles.css',import.meta.url),'utf8');
   const start=html.indexOf('<div id="run-activity"'),end=html.indexOf('<details id="task-plan-bar"');
   assert.ok(start>0&&end>start);
-  assert.match(html.slice(0,start),/id="transcript-status"[^]*<\/p><\/div>\s*$/);
+  assert.match(html.slice(0,start),/class="conversation-stage"><div class="conversation-scroll" id="conversation-scroll"[^]*id="transcript-status"[^]*<\/p><\/div><\/div>\s*$/);
   const markup=html.slice(start,end);
   assert.match(markup,/id="run-activity-icon"[^>]*aria-hidden="true"/);
   assert.match(markup,/id="run-activity-label"[^>]*role="status"[^>]*aria-live="polite"/);

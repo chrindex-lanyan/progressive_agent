@@ -457,12 +457,21 @@ fn legacy_omitted_output_uses_default_fallback() {
     // An undeclared 128K fallback is scaled down for smaller legacy windows so
     // the wire limit does not starve the input budget, while declared limits
     // stay exact.
-    let small_legacy = catalog.with_legacy_budget(131_072);
-    let resolved = small_legacy
-        .resolve(small_legacy.default.as_ref().unwrap())
-        .unwrap();
-    assert_eq!(resolved.capabilities.max_output_tokens, 128_000);
-    assert_eq!(resolved.config.max_output_tokens, 32_768);
+    for (window, expected_output) in [
+        (1_000_000usize, 128_000u32),
+        (500_000, 125_000),
+        (262_144, 65_536),
+        (256_000, 64_000),
+        (131_072, 32_768),
+    ] {
+        let sized = catalog.clone().with_legacy_budget(window);
+        let resolved = sized.resolve(sized.default.as_ref().unwrap()).unwrap();
+        assert_eq!(resolved.capabilities.max_output_tokens, 128_000);
+        assert_eq!(
+            resolved.config.max_output_tokens, expected_output,
+            "window {window}"
+        );
+    }
 
     let declared_cfg: ProviderConfig = toml::from_str("max_output_tokens = 64000").unwrap();
     let declared_small =

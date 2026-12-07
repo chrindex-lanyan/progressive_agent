@@ -473,6 +473,31 @@ function emptyExtra(defaults = {}) {
 let generatedKey = 0;
 function nextKey(prefix) { generatedKey += 1; return prefix + generatedKey; }
 
+export function suggestedOutputTokens(contextWindow, fallbackCap = 128000) {
+  const cap = Number.isSafeInteger(fallbackCap) && fallbackCap > 0 ? fallbackCap : 128000;
+  const raw = String(contextWindow ?? '').trim();
+  if (!/^\d+$/.test(raw)) return String(cap);
+  const win = Number(raw);
+  if (!Number.isSafeInteger(win) || win < 1) return String(cap);
+  return String(Math.min(cap, Math.max(1, Math.floor(win / 4))));
+}
+function defaultOutputCap(limits, defaults) {
+  const limitDefault = limitValue(limits, 'default_output_tokens');
+  const modelDefault = intOf(defaults?.model?.max_output_tokens, 0);
+  if (limitDefault !== null && modelDefault > 0) return Math.min(limitDefault, modelDefault);
+  if (modelDefault > 0) return modelDefault;
+  return limitDefault ?? 128000;
+}
+function outputBudgetPlaceholder(model, cap) {
+  const suggested = Number(suggestedOutputTokens(model.context_window, cap));
+  const raw = String(model.max_output_tokens ?? '').trim();
+  if (/^\d+$/.test(raw)) {
+    const declared = Number(raw);
+    if (Number.isSafeInteger(declared) && declared > 0) return String(Math.min(declared, suggested));
+  }
+  return String(suggested);
+}
+
 export function emptyModelDraft(defaults = {}, id = 'model-1', key = 'm-new') {
   const d = plain(defaults) ? defaults : {};
   return {key, id, wire_model: textOf(d.wire_model), label: textOf(d.label), enabled: boolOf(d.enabled, true),
@@ -1702,6 +1727,13 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (field === 'name') renderDefaults();
     if (field === 'profile' || field === 'web_search') renderProviders();
   }
+  function syncModelOutputPlaceholders(model) {
+    const cap = defaultOutputCap(providerLimits, providerDefaults);
+    const maxOut = $(fieldId(model, 'max_output_tokens'));
+    if (maxOut) maxOut.placeholder = suggestedOutputTokens(model.context_window, cap);
+    const budget = $(fieldId(model, 'output_tokens'));
+    if (budget) budget.placeholder = outputBudgetPlaceholder(model, cap);
+  }
   function updateModelField(providerKey, modelKey, field, value) {
     if (busy) return;
     const provider = draft?.providers?.find(item => item.key === providerKey);
@@ -1735,6 +1767,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     } else {
       model[field] = String(value ?? '');
       if (field === 'label') renderDefaults();
+      if (field === 'context_window' || field === 'max_output_tokens') syncModelOutputPlaceholders(model);
     }
     recomputeDirty();
   }
@@ -1944,15 +1977,18 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     textField(grid, fieldId(model, 'context_window'), '上下文窗口（输入上限）', model.context_window,
       value => updateModelField(provider.key, model.key, 'context_window', value),
       {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens')});
+    const outputCap = defaultOutputCap(providerLimits, providerDefaults);
     textField(grid, fieldId(model, 'max_output_tokens'), '最大输出词元数', model.max_output_tokens,
       value => updateModelField(provider.key, model.key, 'max_output_tokens', value),
-      {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens')});
+      {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens'),
+        placeholder: suggestedOutputTokens(model.context_window, outputCap)});
     if (Object.hasOwn(model.extra, 'output_tokens')) {
       textField(grid, fieldId(model, 'output_tokens'), '输出词元预算（可选）',
         model.extra.output_tokens === null ? '' : String(model.extra.output_tokens),
         value => updateModelField(provider.key, model.key, 'output_tokens', value),
         {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens'),
-          hint: '留空时取 Core 默认 ' + (limitValue(providerLimits, 'default_output_tokens') ?? 4096) + ' 与模型声明的输出上限中较小的值。'});
+          placeholder: outputBudgetPlaceholder(model, outputCap),
+          hint: '留空时取 Core 默认 ' + (limitValue(providerLimits, 'default_output_tokens') ?? 4096) + ' 与模型声明的输出上限中较小的值；未显式声明最大输出时额外受窗口 1/4 限制。'});
     }
     const checks = el(doc, 'div', 'settings-model-checks'); body.append(checks);
     checkField(checks, fieldId(model, 'enabled'), '启用该模型', model.enabled,

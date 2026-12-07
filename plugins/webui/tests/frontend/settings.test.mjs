@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createState,HARNESS_CAPABILITIES} from '../../static/state.mjs';
 import {createSettingsView, fromEditableCatalog, toEditableCatalog, validateDraft, emptyModelDraft,
-  SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
+  suggestedOutputTokens, SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
 import {isRevisionConflict} from '../../static/rpc.mjs';
 import {Node, descendants} from './fake-dom.mjs';
 
@@ -2584,4 +2584,69 @@ test('superseded read-back cannot replace a newer editable catalog or its CAS re
     assert.equal(f.calls.filter(call => call.method === 'provider.settings.save').at(-1).params.expected_revision, 'rev:new-connection');
     assert.deepEqual(f.errors, []);
   });
+});
+
+test('output token placeholders track context_window without mutating unset values', async t => {
+  assert.equal(suggestedOutputTokens(1000000, 128000), '128000');
+  assert.equal(suggestedOutputTokens(500000, 128000), '125000');
+  assert.equal(suggestedOutputTokens(256000, 128000), '64000');
+  assert.equal(suggestedOutputTokens(262144, 128000), '65536');
+  assert.equal(suggestedOutputTokens(131072, 128000), '32768');
+  assert.equal(suggestedOutputTokens('', 128000), '128000');
+
+  const coreLimits = {...clone(providerLimits), default_output_tokens: 131072};
+  const coreDefaults = clone(providerDefaults);
+  coreDefaults.model.context_window = 1000000;
+  coreDefaults.model.max_output_tokens = 128000;
+  const cat = clone(editable);
+  cat.providers.legacy.profile = 'anthropic_messages';
+  cat.providers.legacy.models.default.context_window = 1000000;
+  cat.providers.legacy.models.default.max_output_tokens = 128000;
+  cat.providers.legacy.models.default.output_tokens = null;
+  cat.providers.legacy.models.default.thinking = false;
+  cat.providers.legacy.models.default.thinking_levels = [];
+  cat.providers.legacy.models.default.default_thinking_level = null;
+  cat.providers.legacy.models.default.thinking_level_map = {};
+  let savedCatalog = null;
+  const f = fixture(t, (method, params) => {
+    if (method === 'provider.settings.get') {
+      return {catalog: clone(cat), source: 'config', settings_file: 'provider-catalog.json', defaults: clone(coreDefaults), limits: clone(coreLimits)};
+    }
+    if (method === 'provider.settings.save') {
+      savedCatalog = clone(params.catalog);
+      return {catalog: clone(sanitized), source: 'settings', defaults: clone(coreDefaults), limits: clone(coreLimits)};
+    }
+    throw new Error('Unexpected RPC ' + method);
+  });
+  await f.view.load();
+  const model = f.view.draft().providers[0].models[0];
+  const byId = id => descendants(f.node('settings-providers')).find(n => n.id === id);
+  const winInput = byId('settings-model-' + model.key + '-context_window');
+  const maxInput = byId('settings-model-' + model.key + '-max_output_tokens');
+  const outInput = byId('settings-model-' + model.key + '-output_tokens');
+  assert.equal(maxInput.placeholder, '128000');
+  assert.equal(outInput.placeholder, '128000');
+  assert.equal(outInput.value, '');
+
+  winInput.value = '500000';
+  winInput.oninput({target: winInput});
+  assert.equal(maxInput.placeholder, '125000');
+  assert.equal(outInput.placeholder, '125000');
+  assert.equal(f.view.draft().providers[0].models[0].extra.output_tokens, null);
+
+  winInput.value = '256000';
+  winInput.oninput({target: winInput});
+  assert.equal(maxInput.placeholder, '64000');
+  assert.equal(outInput.placeholder, '64000');
+
+  // Smaller declared max_output_tokens caps the optional output_tokens hint.
+  maxInput.value = '16000';
+  maxInput.oninput({target: maxInput});
+  assert.equal(maxInput.placeholder, '64000');
+  assert.equal(outInput.placeholder, '16000');
+
+  // Empty output_tokens must remain null on save (never serialize placeholder).
+  await f.view.save();
+  assert.equal(savedCatalog.providers.legacy.models.default.output_tokens, null);
+  assert.deepEqual(f.errors, []);
 });

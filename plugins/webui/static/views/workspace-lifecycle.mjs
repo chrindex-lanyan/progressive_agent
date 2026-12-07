@@ -7,11 +7,12 @@ export const WORKSPACE_LIFECYCLE_CAPABILITIES = Object.freeze(['workspace.get','
 export const workspaceStateSupported = state => !!state?.authenticated && state.capabilities?.has?.('workspace.get') === true;
 export const workspaceLifecycleSupported = state => !!state?.authenticated && WORKSPACE_LIFECYCLE_CAPABILITIES.every(cap => state.capabilities?.has?.(cap));
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) && value !== '00000000-0000-0000-0000-000000000000';
+const identityError = message => Object.assign(Error(message), {identityConflict: true});
 function parseWorkspace(value, current = false) {
   if (!value || !uuid(value.workspace_id) || !['active','archived'].includes(value.lifecycle)
       || !Number.isSafeInteger(value.revision) || value.revision < 1 || typeof value.workspace_dir !== 'string'
       || typeof value.path_utf8 !== 'boolean' || (current && typeof value.execution_available !== 'boolean')) throw Error('工作区状态格式无效，请刷新。');
-  if (current && value.lifecycle === 'archived' && value.execution_available) throw Error('工作区执行状态不一致，请刷新。');
+  if (current && value.lifecycle === 'archived' && value.execution_available) throw identityError('工作区执行状态不一致，请刷新。');
   return {...value};
 }
 const label = value => value === 'archived' ? '已归档' : '活动';
@@ -86,9 +87,9 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
   }
   function accept(value, forceNotify = false) {
     const workspace = parseWorkspace(value,true), previous = state.workspaceLifecycle;
-    if (previous && previous.workspace_id !== workspace.workspace_id) throw Error('当前工作区已变化，请重新连接。');
+    if (previous && previous.workspace_id !== workspace.workspace_id) throw identityError('当前工作区已变化，请重新连接。');
     if (previous && workspace.revision < previous.revision) return false;
-    if (previous && workspace.revision === previous.revision && workspace.lifecycle !== previous.lifecycle) throw Error('工作区修订状态不一致，请刷新。');
+    if (previous && workspace.revision === previous.revision && workspace.lifecycle !== previous.lifecycle) throw identityError('工作区修订状态不一致，请刷新。');
     const changed = JSON.stringify(previous) !== JSON.stringify(workspace);
     state.workspaceLifecycle = workspace;
     if (changed || forceNotify) onChange();
@@ -122,14 +123,14 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
         if (!valid()) return false;
         stateRead = false; // A contradictory identity response must fail closed.
         if (result?.current_workspace_id !== state.workspaceLifecycle.workspace_id || result.management_scope !== 'current_workspace'
-            || !Array.isArray(result.workspaces) || result.workspaces.length > 10000) throw Error('工作区列表不匹配，请刷新。');
+            || !Array.isArray(result.workspaces) || result.workspaces.length > 10000) throw identityError('工作区列表不匹配，请刷新。');
         const parsed = result.workspaces.map(row => {
           const value = parseWorkspace(row);
-          if (typeof row.current !== 'boolean' || row.current !== (value.workspace_id === result.current_workspace_id)) throw Error('工作区列表状态不一致，请刷新。');
-          if (row.current && (value.revision !== state.workspaceLifecycle.revision || value.lifecycle !== state.workspaceLifecycle.lifecycle)) throw Error('读取期间工作区已变化，请刷新。');
+          if (typeof row.current !== 'boolean' || row.current !== (value.workspace_id === result.current_workspace_id)) throw identityError('工作区列表状态不一致，请刷新。');
+          if (row.current && (value.revision !== state.workspaceLifecycle.revision || value.lifecycle !== state.workspaceLifecycle.lifecycle)) throw identityError('读取期间工作区已变化，请刷新。');
           return value;
         });
-        if (new Set(parsed.map(row => row.workspace_id)).size !== parsed.length) throw Error('工作区列表包含重复身份。');
+        if (new Set(parsed.map(row => row.workspace_id)).size !== parsed.length) throw identityError('工作区列表包含重复身份。');
         rows = parsed; stateRead = true;
       }
       if (!quiet) {
@@ -148,9 +149,14 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
         state.workspaceLifecycleLoading = false;
         if (!stateRead) {
           stale = true;
-          // Retain the last complete workspace snapshot. A failed refresh is
-          // not proof that the workspace became non-writable; the server still
-          // enforces archive and permissions on the actual write.
+          // Keep the last snapshot across transient transport failures, but
+          // fail closed when the server returns a contradictory identity.
+          if (error?.identityConflict) {
+            rows = [];
+            if (state.workspaceLifecycle?.execution_available) {
+              state.workspaceLifecycle = {...state.workspaceLifecycle, execution_available: false};
+            }
+          }
           if (state.workspaceLifecycle || wasLoading) onChange();
         }
         onStatus(humanizeError(error).slice(0,700),'is-error');placeholderStatus = false;

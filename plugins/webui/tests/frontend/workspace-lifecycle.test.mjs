@@ -104,11 +104,34 @@ test('older read cannot undo a newer workspace notification',async t=>{
 });
 
 test('mismatched current identity and stale list revisions block lifecycle actions',async t=>{
-  let wrongId=true;
-  const f=fixture(t,method=>method==='workspace.list'?{current_workspace_id:wrongId?'different':id,management_scope:'current_workspace',workspaces:[{...item('archived',2),current:true}]}:undefined);
+  let mode='ok';
+  const f=fixture(t,method=>{
+    if(method!=='workspace.list')return undefined;
+    if(mode==='wrongId')return {current_workspace_id:'different',management_scope:'current_workspace',workspaces:[{...item('archived',2),current:true}]};
+    if(mode==='staleRev')return {current_workspace_id:id,management_scope:'current_workspace',workspaces:[{...item('archived',2),current:true}]};
+    if(mode==='network')throw Error('temporary network drop');
+    return undefined;
+  });
+  assert.equal(await f.view.refresh({list:true}),true);
+  assert.equal(workspaceWritable(f.state),true);
+  assert.equal(f.node('workspace-lifecycle-list').children.length,1);
+  // Transient transport errors keep the last confirmed workspace writable.
+  mode='network';
   assert.equal(await f.view.refresh({list:true}),false);
+  assert.equal(workspaceWritable(f.state),true);
+  assert.equal(f.node('workspace-lifecycle-list').children.length,1);
+  // Contradictory identity or revision responses fail closed and drop stale rows.
+  mode='wrongId';
+  assert.equal(await f.view.refresh({list:true}),false);
+  assert.equal(workspaceWritable(f.state),false);
   assert.equal(f.node('workspace-lifecycle-archive').disabled,true);
-  wrongId=false;assert.equal(await f.view.refresh({list:true}),false);
+  assert.equal(f.node('workspace-lifecycle-list').children.length,0);
+  mode='ok';
+  assert.equal(await f.view.refresh({list:true}),true);
+  assert.equal(workspaceWritable(f.state),true);
+  mode='staleRev';
+  assert.equal(await f.view.refresh({list:true}),false);
+  assert.equal(workspaceWritable(f.state),false);
   assert.equal(f.node('workspace-lifecycle-archive').disabled,true);
   assert.equal(f.node('workspace-lifecycle-list').children.length,0);
 });

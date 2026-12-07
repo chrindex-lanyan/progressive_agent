@@ -172,6 +172,9 @@ test('a persistent disconnect reports once without clearing the last confirmed s
   f.sockets[1].onclose({code:1005});
   await f.flush(1000);
   assert.equal(f.connection.filter(value=>value.includes('实时通知连接中断')).length,1,'a failing reconnect does not repaint the same warning');
+  // A deliberate manual reconnect announces connecting even after loss notice.
+  f.controller.reconnect();
+  assert.equal(f.connection.at(-1),'连接中');
   f.controller.stop();
 });
 test('team.activity is forwarded only for the current session and never starts RPC or another interval',async()=>{

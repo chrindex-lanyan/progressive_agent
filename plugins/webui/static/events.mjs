@@ -473,5 +473,5 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       const ws=socket;socket=null;connected=false;ws?.close();cancelStatus();
       backgroundRead=transcriptRead=previewHandoff=planHint=expired=null;
     },
-    reconnect(){if(stopped)return;if(reconnect!==null){clock.clearTimeout(reconnect);reconnect=null;}reconnectAttempt=0;connect();}};
+    reconnect(){if(stopped)return;clearDisconnectNotice();lossNotified=false;if(reconnect!==null){clock.clearTimeout(reconnect);reconnect=null;}reconnectAttempt=0;connect();}};
 }

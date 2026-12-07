@@ -1164,8 +1164,8 @@ async fn websocket_scoped<Touch, Dispatch, Reply>(
                     if !(context.touch)() { break; }
                     Some(Message::Pong(bytes))
                 }
-                Some(Ok(Message::Close(_))) | None => break,
-                Some(Err(_)) => { eprintln!("webui: websocket input rejected or disconnected"); break; }
+                Some(Ok(Message::Close(_))) | None => { closing = true; break; }
+                Some(Err(_)) => { eprintln!("webui: websocket input rejected or disconnected"); closing = true; break; }
             },
             _ = heartbeat.tick() => {
                 if missed_heartbeats >= 2 {
@@ -1190,6 +1190,7 @@ async fn websocket_scoped<Touch, Dispatch, Reply>(
             };
             if !sent {
                 eprintln!("webui: websocket write timed out or stopped");
+                closing = true;
                 break;
             }
             if closing {

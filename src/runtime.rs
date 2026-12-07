@@ -2127,10 +2127,29 @@ impl RuntimeService {
             let events: Vec<_> = window.into();
             // Resolve presentation policy from the owning request, not today's
             // session default. Use this already verified journal once per page.
-            let snapshots: HashMap<_, _> = journal.iter()
-                .filter(|event| event.kind == "request.snapshot" && event.payload["purpose"] == "main")
-                .map(|event| (event.event_id, &event.payload))
-                .collect();
+            let mut snapshots: HashMap<Uuid, &Value> = HashMap::new();
+            let mut request_timestamps: HashMap<Uuid, i64> = HashMap::new();
+            let mut tool_starts: HashMap<Uuid, i64> = HashMap::new();
+            for event in journal {
+                match event.kind.as_str() {
+                    "request.snapshot" if event.payload["purpose"] == "main" => {
+                        snapshots.insert(event.event_id, &event.payload);
+                        if let Some(ts) = usage::timestamp_ms(&event.created_at) {
+                            request_timestamps.insert(event.event_id, ts);
+                        }
+                    }
+                    "tool.started" => {
+                        if let Some(id) = event.payload["call_id"]
+                            .as_str()
+                            .and_then(|id| Uuid::parse_str(id).ok())
+                            && let Some(ts) = usage::timestamp_ms(&event.created_at)
+                        {
+                            tool_starts.entry(id).or_insert(ts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let bound = crate::projection::observation_bound_history(
                 journal.iter(), &events,
                 |id| journal.iter().find(|event| event.event_id == id),
@@ -2181,11 +2200,23 @@ impl RuntimeService {
                                 item[key] = json!(id);
                             }
                         }
+                        if let Some(ms) = usage::request_duration_ms(
+                            &event.payload,
+                            &request_timestamps,
+                            &event.created_at,
+                        ) {
+                            item["request_duration_ms"] = json!(ms);
+                        }
                     }
                     if event.kind == "tool.result" {
                         item["tool_effect"] = event.payload["effect"].clone();
                         if let Some(id) = event.payload["call_id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) {
                             item["call_id"] = json!(id);
+                            if let Some(&started) = tool_starts.get(&id)
+                                && let Some(ms) = usage::elapsed_ms(started, &event.created_at)
+                            {
+                                item["duration_ms"] = json!(ms);
+                            }
                         }
                     }
                     if let Some(tool) = artifact_origins.get(&event.event_id) {
@@ -2284,6 +2315,8 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
         "call_id",
         "input_id",
         "input_operation_id",
+        "request_duration_ms",
+        "duration_ms",
     ] {
         if let Some(value) = item.get(key) {
             row[key] = value.clone();

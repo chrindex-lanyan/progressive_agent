@@ -257,15 +257,22 @@ fn compaction_projection(history: &[JournalEvent]) -> Value {
     })
 }
 
-fn timestamp_ms(value: &str) -> Option<i64> {
+pub(super) fn timestamp_ms(value: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|timestamp| timestamp.timestamp_millis())
 }
 
+/// Non-negative wall-clock elapsed time between two durable timestamps.
+/// Missing, malformed or backwards timestamps stay unknown instead of becoming 0 ms.
+pub(super) fn elapsed_ms(started_ms: i64, finished_timestamp: &str) -> Option<u64> {
+    let duration = timestamp_ms(finished_timestamp)?.checked_sub(started_ms)?;
+    (duration >= 0).then_some(duration as u64)
+}
+
 /// Whole-request wall time derived only from durable snapshot/response timestamps.
 /// Missing, malformed or backwards timestamps stay unknown instead of becoming 0 ms.
-fn request_duration_ms(
+pub(super) fn request_duration_ms(
     payload: &Value,
     request_timestamps: &HashMap<Uuid, i64>,
     response_timestamp: &str,
@@ -273,8 +280,7 @@ fn request_duration_ms(
     let snapshot = payload["snapshot_event_id"].as_str()?;
     let event_id = Uuid::parse_str(snapshot).ok()?;
     let started = *request_timestamps.get(&event_id)?;
-    let duration = timestamp_ms(response_timestamp)?.checked_sub(started)?;
-    (duration >= 0).then_some(duration as u64)
+    elapsed_ms(started, response_timestamp)
 }
 
 fn estimated_input_tokens(payload: &Value, request_sizes: &HashMap<Uuid, u64>) -> Option<u64> {

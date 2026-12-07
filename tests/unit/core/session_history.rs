@@ -1335,3 +1335,102 @@ async fn history_explicit_copy_is_owned_only_after_destination_submission() {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn transcript_reports_durable_request_and_tool_durations() {
+    let (temp, core, session) = setup();
+    core.configure_runtime(
+        Arc::new(ToolHost::new(temp.path(), Default::default()).unwrap()),
+        None,
+        None,
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    core.initialized();
+
+    let append_at = |kind: &str, at: &str, payload: Value| {
+        let id = Uuid::new_v4();
+        let outcome = core.storage.lock().unwrap().append(EventDraft {
+            event_id: id,
+            session_id: session,
+            kind: kind.into(),
+            created_at: at.into(),
+            payload,
+        });
+        assert!(
+            matches!(outcome, AppendOutcome::Committed(_)),
+            "{outcome:?}"
+        );
+        id
+    };
+
+    let snap = append_at(
+        "request.snapshot",
+        "2026-11-08T00:00:01.000Z",
+        json!({"purpose":"main"}),
+    );
+    let call_ok = Uuid::new_v4();
+    let call_denied = Uuid::new_v4();
+    let call_skew = Uuid::new_v4();
+    let reply = append_at(
+        "model.response",
+        "2026-11-08T00:00:03.420Z",
+        json!({
+            "purpose": "main",
+            "snapshot_event_id": snap,
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "plan",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "file_read", "arguments": "{}"}},
+                    {"id": "c2", "function": {"name": "file_read", "arguments": "{}"}},
+                    {"id": "c3", "function": {"name": "file_read", "arguments": "{}"}}
+                ]
+            }
+        }),
+    );
+    // 5.58s after response simulates approval wait: duration must start at tool.started.
+    append_at(
+        "tool.started",
+        "2026-11-08T00:00:09.000Z",
+        json!({"call_id": call_ok}),
+    );
+    let res_ok = append_at(
+        "tool.result",
+        "2026-11-08T00:00:09.250Z",
+        json!({"call_id": call_ok, "effect": "none", "message": {"role": "tool", "tool_call_id": "c1", "content": "ok"}}),
+    );
+    let res_denied = append_at(
+        "tool.result",
+        "2026-11-08T00:00:09.500Z",
+        json!({"call_id": call_denied, "effect": "none", "message": {"role": "tool", "tool_call_id": "c2", "content": "denied"}}),
+    );
+    append_at(
+        "tool.started",
+        "2026-11-08T00:00:10.500Z",
+        json!({"call_id": call_skew}),
+    );
+    let res_skew = append_at(
+        "tool.result",
+        "2026-11-08T00:00:10.000Z",
+        json!({"call_id": call_skew, "effect": "none", "message": {"role": "tool", "tool_call_id": "c3", "content": "skew"}}),
+    );
+
+    let page = core
+        .business("session.transcript", json!({"session_id": session}))
+        .await
+        .unwrap();
+    let rows = page["messages"].as_array().unwrap();
+    let row = |id: Uuid| {
+        rows.iter()
+            .find(|r| r["event_id"] == id.to_string())
+            .unwrap()
+    };
+
+    assert_eq!(row(reply)["request_duration_ms"], 2420);
+    assert_eq!(row(res_ok)["duration_ms"], 250);
+    assert!(row(res_denied).get("duration_ms").is_none());
+    assert!(row(res_skew).get("duration_ms").is_none());
+}

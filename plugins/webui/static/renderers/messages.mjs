@@ -1,5 +1,5 @@
 import {el,clipped,markdown,boundedPre,codePreview,patchChildren,MAX_CHARS} from './safe.mjs';
-import {formatLocalTime} from '../time.mjs';
+import {formatLocalTime,formatDuration} from '../time.mjs';
 
 function transcriptTime(doc,raw) {
   const label=formatLocalTime(raw);
@@ -17,6 +17,13 @@ function transcriptStamp(doc,item,kind) {
   const stamp=el(doc,'span','badge',label);
   if(time){if(label)stamp.append(' · ');stamp.append(time);}
   return stamp;
+}
+function durationBadge(doc,ms,title) {
+  const text=formatDuration(ms);
+  if(text===null)return null;
+  const node=el(doc,'span','card-duration',text);
+  if(title)node.setAttribute('title',title);
+  return node;
 }
 function inputOriginLabel(origin) {
   if (origin === 'user') return '用户输入';
@@ -60,22 +67,30 @@ export function messageNode(doc,item,options) {
     roleNode.onclick=keepSelectable;
     const trigger=el(doc,'span','reasoning-trigger',largeThinking?'思考（展开读取）':'思考');
     summary.append(roleNode,trigger);
-    if(stamp||sourceBadge) {
-      const meta=el(doc,'span','msg-head-inline');
-      if(stamp)meta.append(stamp);
-      if(sourceBadge)meta.append(sourceBadge);
-      meta.onclick=keepSelectable;
-      summary.append(meta);
+    if(sourceBadge) {
+      sourceBadge.onclick=keepSelectable;
+      summary.append(sourceBadge);
+    }
+    const elapsed=durationBadge(doc,item.request_duration_ms,'主请求耗时（请求快照至响应落盘）');
+    if(elapsed) {
+      elapsed.onclick=keepSelectable;
+      summary.append(elapsed);
     }
     const foldIcon=el(doc,'span','reasoning-fold-icon');
     foldIcon.setAttribute('aria-hidden','true');
     summary.append(foldIcon);
-    details.append(summary,body);
+    if(stamp) {
+      const meta=el(doc,'div','msg-head reasoning-meta');
+      meta.append(stamp);
+      details.append(summary,meta,body);
+    }else details.append(summary,body);
     if(largeThinking)options.expandTranscript(doc,details,body,{event_id:item.event_id,section:'thinking'});
     else followReasoningOnOpen(details,body);
     article.append(details);
   }else {
     const head=el(doc,'div','msg-head'); head.append(el(doc,'strong','',roleLabel));
+    const elapsed=role==='assistant'?durationBadge(doc,item.request_duration_ms,'主请求耗时（请求快照至响应落盘）'):null;
+    if(elapsed)head.append(elapsed);
     if(stamp)head.append(stamp);
     if(sourceBadge)head.append(sourceBadge);
     article.append(head);
@@ -101,6 +116,41 @@ const toolLabels=new Map([
   ['web_search','搜索网页'],['web_fetch','读取网页'],['kb_search','搜索工作区资料库'],
   ['kb_global_search','搜索全局资料库'],['context_search','搜索会话上下文'],['history_search','搜索历史记录'],
   ['history_shared_context_open','申请读取另一工作区的会话'],['history_shared_context_get','读取已授权的会话正文'],
+  ['task_plan_get','查看任务计划'],
+  ['task_plan_set','更新任务计划'],
+  ['goal_get','查看目标'],
+  ['goal_create','创建目标'],
+  ['goal_update','更新目标'],
+  ['progress_get','查看进展'],
+  ['progress_update','更新进展'],
+  ['skill_read','读取技能'],
+  ['document_capabilities','查看文档能力'],
+  ['document_inspect','检查文档'],
+  ['document_write','写入文档'],
+  ['ssh_sources','查看 SSH 主机'],
+  ['ssh_read','读取远程文件'],
+  ['ssh_list','列出远程目录'],
+  ['ssh_exec','执行远程命令'],
+  ['ssh_write','写入远程文件'],
+  ['root_sources','查看附加目录'],
+  ['root_file_read','读取附加目录文件'],
+  ['root_file_list','列出附加目录'],
+  ['root_file_glob','按模式查找附加目录'],
+  ['root_file_search','搜索附加目录'],
+  ['root_file_write','写入附加目录文件'],
+  ['root_file_edit','编辑附加目录文件'],
+  ['root_command_execute','在附加目录运行命令'],
+  ['root_document_inspect','检查附加目录文档'],
+  ['root_image_read','读取附加目录图片'],
+  ['subagent_run','运行子代理'],
+  ['blackboard_get','读取共享板'],
+  ['blackboard_put','更新共享板'],
+  ['team_member_create','创建团队成员'],
+  ['team_message_send','发送团队消息'],
+  ['team_member_wait','等待团队成员'],
+  ['context_event_get','读取上下文事件'],
+  ['history_sources','查看历史来源'],
+  ['history_event_get','读取历史事件'],
 ]);
 const titlePart=(value,limit=72)=>{
   if(typeof value!=='string')return '';
@@ -166,7 +216,8 @@ function prepareToolBox(doc,oldBox,label,value,params,part,key) {
 // already belong to this card. A late call must slot in beside the result and
 // metadata updates must not take the result viewport, scroll offset or focus
 // away from the reader.
-function paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,callKey,resultKey,callParams,resultParams}) {
+function paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,stamps,callKey,resultKey,callParams,resultParams}) {
+  const oldMeta=[...content.children].find(child=>child.className==='msg-head tool-card-meta');
   const oldBoxes=new Map([...content.children]
     .filter(child=>child.dataset?.toolPart)
     .map(child=>[child.dataset.toolKey,child]));
@@ -174,6 +225,11 @@ function paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,c
   const callBox=call?prepareToolBox(doc,oldBoxes.get(callKey),'调用参数',args,callLazy,'call',callKey):null;
   const resultBox=hasResult?prepareToolBox(doc,oldBoxes.get(resultKey),'结果',resultValue,resultParams,'result',resultKey):null;
   const next=[];
+  if(stamps?.length){
+    const metadata=oldMeta??el(doc,'div','msg-head tool-card-meta');
+    patchChildren(metadata,stamps);
+    next.push(metadata);
+  }
   if(call){
     next.push(callBox);
     if(callParams&&resultParams)next.push(el(doc,'span','tool-card-note','参数预览已截断，完整参数不可由此展开。'));
@@ -181,18 +237,18 @@ function paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,c
   if(hasResult){
     if(unknown)next.push(el(doc,'span','badge is-warn',unknown));
     next.push(resultBox);
-  }else next.push(el(doc,'span','tool-card-state','等待结果'));
+  }
   patchChildren(content,next);
   return resultParams?resultBox:callParams?callBox:null;
 }
-function toolDisclosure(doc,{call,args,resultValue,hasResult,unknown,expand,key,open,callParams,resultParams,callKey,resultKey}) {
+function toolDisclosure(doc,{call,args,resultValue,hasResult,unknown,stamps,expand,key,open,callParams,resultParams,callKey,resultKey}) {
   const details=el(doc,'details','tool-fold tool-card-fold');
   details.dataset.foldKey=key;
   const summary=el(doc,'summary','fold-icon');
   summary.setAttribute('title','展开或收起工具调用详情');
   summary.setAttribute('aria-label','工具调用详情');
   const content=el(doc,'div','tool-card-content');
-  const lazyBox=paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,callKey,resultKey,callParams,resultParams});
+  const lazyBox=paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,stamps,callKey,resultKey,callParams,resultParams});
   details.append(summary,content);
   const lazy=resultParams??callParams;
   details.dataset.lazyPreview=String(!!lazy);
@@ -212,11 +268,10 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
   controls.setAttribute('role','group');controls.setAttribute('aria-label','工具调用详情');
   // The call inherits the persisted response that contains it, not an inferred start time.
   const stamps=[transcriptStamp(doc,source,'调用记录'),transcriptStamp(doc,result,'结果记录')].filter(Boolean);
-  if(stamps.length){
-    const metadata=header.children[1]??el(doc,'div','msg-head tool-card-meta');
-    patchChildren(metadata,stamps);
-    patchChildren(header,[label,metadata]);
-  }else patchChildren(header,[label]);
+  const summaryMeta=result
+    ?durationBadge(doc,result.duration_ms,'执行耗时（tool.started 至 tool.result）')
+    :el(doc,'span','card-duration is-pending','等待结果');
+  patchChildren(header,summaryMeta?[label,summaryMeta]:[label]);
   node.dataset.eventId=result?.event_id??source?.event_id;
   const expand=options?.expandTranscript;
   const callParams=expand&&call?.arguments_truncated===true&&source
@@ -258,11 +313,11 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
     // Release the old preview before painting any node it owns. A later bind
     // then starts the new section on the same already-open disclosure.
     if(oldLazyPreview&&lazyChanged&&expand)expand(doc,details,null,null);
-    const lazyBox=paintToolContent(oldContent,{doc,call,args,resultValue,hasResult:!!result,unknown,callKey,resultKey,callParams,resultParams});
+    const lazyBox=paintToolContent(oldContent,{doc,call,args,resultValue,hasResult:!!result,unknown,stamps,callKey,resultKey,callParams,resultParams});
     if(lazyParams&&lazyChanged)expand(doc,details,lazyBox,lazyParams);
     details.dataset.foldKey=key;details.dataset.lazyPreview=String(!!lazyParams);details.dataset.lazyParams=lazyKey;
   }else{
-    details=toolDisclosure(doc,{call,args,resultValue,hasResult:!!result,unknown,expand,key,open:oldDetails?.open,callParams,resultParams,callKey,resultKey});
+    details=toolDisclosure(doc,{call,args,resultValue,hasResult:!!result,unknown,stamps,expand,key,open:oldDetails?.open,callParams,resultParams,callKey,resultKey});
   }
   patchChildren(controls,[details]);
   const body=[header,controls];

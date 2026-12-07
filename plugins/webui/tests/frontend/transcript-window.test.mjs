@@ -192,7 +192,8 @@ test('completed model steps replace live thinking with a closed, reopenable tran
   const folds=()=>descendants(node('transcript-list')).filter(child=>child.tagName==='DETAILS');
   const [fold]=folds();
   assert.ok(fold);assert.ok(!fold.open);assert.equal(fold.children[0].tagName,'SUMMARY');
-  const body=fold.children[1];assert.equal(body.textContent,'持久思考');assert.equal(body.getAttribute('tabindex'),'0');
+  assert.equal(fold.children[1].className,'msg-head reasoning-meta');
+  const body=fold.children[2];assert.equal(body.textContent,'持久思考');assert.equal(body.getAttribute('tabindex'),'0');
   fold.open=true;body.scrollHeight=400;fold.dispatch('toggle');assert.equal(body.scrollTop,400);
   records.push(record(2,{content:'后续答案'}));await controller.reconcile();
   assert.equal(folds()[0],fold);assert.equal(fold.open,true,'reconciliation must preserve a reopened transcript card');

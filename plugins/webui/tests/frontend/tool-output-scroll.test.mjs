@@ -98,7 +98,7 @@ test('tool completion and late outcome metadata keep unchanged folds and scrollp
   assert.equal(details.open,true);
   assert.equal(output.scrollTop,240);
   assert.match(f.content().textContent,/结果未确认/);
-  assert.deepEqual(f.content().children.map(child=>child.dataset.toolPart??child.className),['call','badge is-warn','result']);
+  assert.deepEqual(f.content().children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','call','badge is-warn','result']);
 });
 
 test('wheel in tool output suspends both follow paths until the outer pane returns to its live tail',t=>{
@@ -231,7 +231,7 @@ test('late invocation joins an already opened orphan result without collapsing i
   f.state.messages.delete('e3');f.result();f.reply(5);f.render();
   const orphan=f.card(),details=f.details(),content=f.content(),output=f.open('result');
   assert.equal(orphan.children[0].children[0].textContent,'工具调用');
-  assert.deepEqual(content.children.map(child=>child.dataset.toolPart),['result']);
+  assert.deepEqual(content.children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','result']);
   f.document.activeElement=output;output.scrollTop=150;
   outer.dispatch('focusin',{target:output});
   const top=outer.scrollTop;
@@ -241,7 +241,7 @@ test('late invocation joins an already opened orphan result without collapsing i
   assert.equal(f.details(),details);
   assert.equal(f.content(),content);
   assert.equal(f.part('result'),output);
-  assert.deepEqual(content.children.map(child=>child.dataset.toolPart),['call','result']);
+  assert.deepEqual(content.children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','call','result']);
   assert.equal(details.open,true);assert.equal(output.scrollTop,150);
   assert.equal(f.document.activeElement,output);assert.equal(outer.scrollTop,top);
   f.state.messages.delete('e3');f.render();
@@ -250,7 +250,7 @@ test('late invocation joins an already opened orphan result without collapsing i
   assert.equal(f.details(),details);
   assert.equal(f.content(),content);
   assert.equal(f.part('result'),output);
-  assert.deepEqual(content.children.map(child=>child.dataset.toolPart),['result']);
+  assert.deepEqual(content.children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','result']);
   assert.equal(details.open,true);assert.equal(output.scrollTop,150);
   assert.equal(f.document.activeElement,output);assert.equal(outer.scrollTop,top);
 });

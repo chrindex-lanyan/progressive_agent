@@ -904,7 +904,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const variant=JSON.stringify([imageInputAvailable(state),artifactDeliveryAvailable(state),state.capabilities.has('session.asset'),artifactPreviewAvailable(state),artifactPreviewAvailable(state,true),inputDocumentPreviewFormats(state)]);
     const canExpand=lazyPreview.available();
     lazyPreview.sync();
-    const signature=JSON.stringify([state.epoch,state.connectionEpoch,!!older,older?.rowEnd,variant,canExpand,records.map(record=>[record.event_id,effects.get(record.event_id)])]);
+    const signature=JSON.stringify([state.epoch,state.connectionEpoch,!!older,older?.rowEnd,variant,canExpand,records.map(record=>[record.event_id,effects.get(record.event_id),record.request_duration_ms??null,record.duration_ms??null])]);
     if(signature!==transcriptSignature){
       const modeChanged=older!==shownWindow;
       if(modeChanged)reader=null;
@@ -935,7 +935,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         const row=rows[i],item=row.item??row.result??row.source;
         const key=JSON.stringify([row.item?'item':row.source?'call':'result',row.item?.event_id??row.source?.event_id??row.result?.event_id,row.index??null]);
         const attachments=item?.images?.length||item?.documents?.length||item?.artifact_display?.items?.length;
-        const token=JSON.stringify([row.result?.event_id,effects.get(row.result?.event_id),attachments?variant:null,attachments?state.connectionEpoch:null,canExpand]);
+        const token=JSON.stringify([row.result?.event_id,effects.get(row.result?.event_id),row.item?.request_duration_ms??null,row.result?.duration_ms??null,attachments?variant:null,attachments?state.connectionEpoch:null,canExpand]);
         // A result may gain a late invocation or lose its invocation when
         // retention trims it. Preserve that result's open viewport either way.
         const resultId=row.result?.event_id;

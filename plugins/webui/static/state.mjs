@@ -91,6 +91,7 @@ export function pluginStatusSupported(state) {
 export const PLUGIN_REGISTRY_CAPABILITIES = Object.freeze([
   'plugin.list', 'plugin.get', 'plugin.inspect', 'plugin.install', 'plugin.uninstall',
   'plugin.enable', 'plugin.disable', 'plugin.update', 'plugin.config.get', 'plugin.config.set',
+  'plugin.start', 'plugin.stop', 'plugin.reload', 'plugin.logs',
 ]);
 export function pluginRegistryDomain(state) {
   if (hasHostCapability(state, 'plugin.list')) return 'host';

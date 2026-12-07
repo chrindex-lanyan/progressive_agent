@@ -11,6 +11,7 @@ function makeDoc() {
     'pm-warnings', 'pm-status', 'pm-install-panel', 'pm-install-path', 'pm-inspect-btn',
     'pm-inspect-preview', 'pm-bundled-section', 'pm-bundled-list', 'pm-list', 'pm-detail',
     'pm-detail-title', 'pm-detail-close-btn', 'pm-detail-meta', 'pm-config-form', 'pm-config-status',
+    'pm-reload-all-btn', 'pm-logs-details', 'pm-logs-meta', 'pm-logs-refresh-btn', 'pm-logs-output',
     'settings-ingress-legacy-details', 'settings-ingress-readonly-details',
   ];
   const make = tag => {
@@ -212,4 +213,72 @@ test('collectSchemaFormValues rejects non-integer floats and enforces numeric bo
   const ok = collectSchemaFormValues(DEMO_SCHEMA, controls, new Map());
   assert.equal(ok.error, undefined);
   assert.deepEqual(ok.values, {endpoint: 'https://ok.test', retries: 3, cache: true, mode: 'fast', tags: ['alpha', 'beta']});
+});
+
+test('daemon lifecycle controls start, stop, reload, fetch logs, and oneshot hides daemon buttons', async () => {
+  let daemon = {
+    id: 'svc', name: 'svc', title: 'Service', version: '1.0.0', kind: 'tool', lifecycle: 'daemon',
+    origin: 'local', installed: true, enabled: true, protected: false, runtime_state: 'stopped',
+    pid: null, generation: 0, restart_attempt: 0, restart_required: false, command: 'python3',
+    args: ['run.py'], env_allowlist: ['PATH'], capabilities: [],
+  };
+  const oneshot = {
+    id: 'pdf', name: 'pdf', title: 'PDF', version: '0.1.0', kind: 'preview', lifecycle: 'oneshot',
+    origin: 'local', installed: true, enabled: true, protected: false, runtime_state: 'ready',
+    restart_required: false, command: 'python3', args: ['run.py'], env_allowlist: ['PATH'], capabilities: [],
+  };
+  const seen = [];
+  const {doc, view} = setup({
+    workbench: false,
+    handler: async (method, params) => {
+      seen.push([method, params]);
+      if (method === 'plugin.list') return {revision: 1, plugins: [WEBUI, daemon, oneshot], bundled: [], warnings: [], restart_required: false};
+      if (method === 'plugin.start') {
+        daemon = {...daemon, runtime_state: 'running', pid: 4242, generation: 1};
+        return {started: true, already_running: false, plugin: daemon};
+      }
+      if (method === 'plugin.reload' && params.id === 'svc') {
+        daemon = {...daemon, runtime_state: 'running', pid: 4343, generation: 2};
+        return {id: 'svc', action: 'restarted', error: null, plugin: daemon, restart_required: false};
+      }
+      if (method === 'plugin.stop') {
+        daemon = {...daemon, runtime_state: 'stopped', pid: null};
+        return {stopped: true, plugin: daemon};
+      }
+      if (method === 'plugin.config.get') {
+        return {id: params.id, revision: 0, schema: null, values: {}, defaults: {}, configured_secrets: []};
+      }
+      if (method === 'plugin.logs') {
+        return {id: 'svc', dropped: 2, entries: [{seq: 1, stream: 'stdout', at: '2026-12-08T00:00:00Z', text: 'hello', truncated: false}]};
+      }
+      if (method === 'plugin.reload' && !params.id) {
+        return {results: [{id: 'svc', action: 'unchanged', error: null}], plugins: [WEBUI, daemon, oneshot], revision: 1, restart_required: false};
+      }
+      throw new Error('unexpected ' + method);
+    },
+  });
+
+  await view.load();
+  const findBtn = (attr, val) => descendants(doc.getElementById('pm-list')).find(n => n.dataset?.[attr] === val);
+  assert.ok(findBtn('pluginStart', 'svc'));
+  assert.equal(findBtn('pluginStart', 'pdf'), undefined, 'oneshot hides start button');
+  assert.equal(findBtn('pluginStop', 'pdf'), undefined, 'oneshot hides stop button');
+
+  await findBtn('pluginStart', 'svc').onclick();
+  assert.equal(daemon.pid, 4242);
+  assert.ok(findBtn('pluginStop', 'svc'));
+  await findBtn('pluginRestart', 'svc').onclick();
+  assert.equal(daemon.generation, 2);
+
+  await view.openDetail('svc');
+  assert.equal(doc.getElementById('pm-logs-details').hidden, false);
+  await view.loadLogs('svc');
+  assert.match(doc.getElementById('pm-logs-output').textContent, /\[OUT\].*hello/);
+  assert.match(doc.getElementById('pm-logs-meta').textContent, /已丢弃更早 2 行/);
+
+  await findBtn('pluginStop', 'svc').onclick();
+  assert.equal(daemon.runtime_state, 'stopped');
+
+  await doc.getElementById('pm-reload-all-btn').onclick();
+  assert.ok(seen.some(([m, p]) => m === 'plugin.reload' && p.force === false && !p.id));
 });

@@ -22,6 +22,10 @@ const ERROR_MESSAGES = Object.freeze({
   unknown_config_property: '包含未在 Schema 中声明的配置项。',
   missing_required_config: '缺少必填配置项。',
   invalid_config_value: '配置值不符合 Schema 校验要求。',
+  plugin_disabled: '插件当前已禁用，请先启用后再启动。',
+  plugin_oneshot_not_daemon: '该插件为按次调用（oneshot）模式，无需常驻启动。',
+  plugin_spawn_failed: '插件进程启动失败，请检查启动命令、入口脚本与日志。',
+  plugin_managed_by_ingress_host: '内置 WebUI 由接入宿主托管，请在下方高级面板中执行重启。',
 });
 
 function formatError(error) {
@@ -43,10 +47,19 @@ const KIND_LABELS = Object.freeze({
 
 const RUNTIME_LABELS = Object.freeze({
   running: '运行中',
+  starting: '启动中',
+  stopping: '停止中',
   restarting: '重启中',
+  backoff: '重试中',
+  ready: '就绪',
   stopped: '未运行',
   failed: '异常',
   error: '异常',
+});
+
+const LIFECYCLE_LABELS = Object.freeze({
+  daemon: '常驻',
+  oneshot: '按次',
 });
 
 const WARNING_LABELS = Object.freeze({
@@ -87,9 +100,25 @@ function runtimeLabel(plugin) {
 
 function runtimeTone(plugin) {
   if (plugin?.source_missing) return 'is-error';
-  if (plugin?.runtime_state === 'running') return 'is-ok';
+  if (plugin?.runtime_state === 'running' || plugin?.runtime_state === 'ready') return 'is-ok';
+  if (plugin?.runtime_state === 'starting' || plugin?.runtime_state === 'stopping' || plugin?.runtime_state === 'backoff' || plugin?.runtime_state === 'restarting') return 'pm-badge-restart';
   if (plugin?.runtime_state === 'failed' || plugin?.runtime_state === 'error') return 'is-error';
   return '';
+}
+
+function lifecycleLabel(plugin) {
+  const key = plugin?.lifecycle;
+  return Object.hasOwn(LIFECYCLE_LABELS, key) ? LIFECYCLE_LABELS[key] : '常驻';
+}
+
+function isDaemonActive(plugin) {
+  return plugin?.runtime_state === 'running' || plugin?.runtime_state === 'starting' || plugin?.runtime_state === 'backoff';
+}
+
+function applySuffix(result) {
+  if (result?.hot_reload_error) return `（热重载异常：${result.hot_reload_error}）`;
+  if (result?.hot_reloaded === true && result?.restart_required !== true) return '，已热重载生效。';
+  return '，重启 Core 后生效。';
 }
 
 function shortDigest(digest) {
@@ -190,6 +219,7 @@ export function createPluginManagerView(state, {
   let inspected = null;
   let selectedId = null;
   let detailConfig = null;
+  let detailLogs = null;
   let configControls = new Map();
   let clearSecretBoxes = new Map();
 
@@ -217,6 +247,7 @@ export function createPluginManagerView(state, {
     inspected = null;
     selectedId = null;
     detailConfig = null;
+    detailLogs = null;
     configControls = new Map();
     clearSecretBoxes = new Map();
     setStatus('pm-status', '');
@@ -562,25 +593,61 @@ export function createPluginManagerView(state, {
       const rows = [
         ['标识', plugin.id],
         ['类型', kindLabel(plugin.kind)],
+        ['运行模式', plugin.lifecycle === 'oneshot' ? '按次调用（oneshot）' : '常驻托管（daemon）'],
         ['来源', plugin.origin === 'builtin' ? '内置受保护' : '本地目录'],
         ['状态', `${runtimeLabel(plugin)} · ${plugin.enabled ? '已启用' : '已禁用'}${plugin.restart_required ? ' · 待重启' : ''}`],
         ['命令', text(plugin.command) + (Array.isArray(plugin.args) && plugin.args.length ? ' ' + plugin.args.join(' ') : '')],
         ['环境变量', Array.isArray(plugin.env_allowlist) && plugin.env_allowlist.length ? plugin.env_allowlist.join(', ') : '无'],
         ['能力', Array.isArray(plugin.capabilities) && plugin.capabilities.length ? plugin.capabilities.join(', ') : '无'],
       ];
+      if (plugin.pid) rows.push(['PID', String(plugin.pid)]);
+      if (plugin.generation > 0) rows.push(['代际 / 重试', `#${plugin.generation} · ${plugin.restart_attempt ?? 0} 次`]);
+      if (plugin.started_at) rows.push(['启动时间', plugin.started_at]);
+      if (plugin.last_exit_code !== null && plugin.last_exit_code !== undefined) rows.push(['最近退出码', String(plugin.last_exit_code)]);
+      if (plugin.last_error) rows.push(['最近错误', plugin.last_error]);
       if (plugin.source_path) rows.push(['路径', plugin.source_path]);
       if (plugin.manifest_digest) rows.push(['清单摘要', shortDigest(plugin.manifest_digest)]);
       for (const [label, value] of rows) {
         const cell = el(document, 'div', 'usage-metric');
         cell.append(el(document, 'dt', '', label));
-        const dd = el(document, 'dd', '', value);
+        const dd = el(document, 'dd', label === '最近错误' ? 'pm-error-text' : '', value);
         if (label === '清单摘要' && plugin.manifest_digest) dd.title = plugin.manifest_digest;
-        if (label === '路径' || label === '命令') dd.title = value;
+        if (label === '路径' || label === '命令' || label === '最近错误') dd.title = value;
         cell.append(dd);
         meta.append(cell);
       }
     }
     renderConfigForm(plugin);
+    renderLogs(plugin);
+  }
+
+  function renderLogs(plugin) {
+    const details = $('pm-logs-details');
+    if (!details) return;
+    const show = !plugin.protected && plugin.lifecycle !== 'oneshot' && pluginRegistryOperationSupported(state, 'logs');
+    details.hidden = !show;
+    if (!show) return;
+    const meta = $('pm-logs-meta');
+    const output = $('pm-logs-output');
+    const refreshBtn = $('pm-logs-refresh-btn');
+    if (refreshBtn) refreshBtn.disabled = busy !== null;
+    if (!detailLogs || detailLogs.id !== plugin.id) {
+      if (meta) meta.textContent = '展开或点击「刷新日志」读取最近输出。';
+      if (output) output.textContent = '';
+      return;
+    }
+    const entries = Array.isArray(detailLogs.entries) ? detailLogs.entries : [];
+    const dropped = Number(detailLogs.dropped) || 0;
+    if (meta) {
+      meta.textContent = entries.length
+        ? `最近 ${entries.length} 行${dropped > 0 ? `（已丢弃更早 ${dropped} 行）` : ''}`
+        : '暂无输出。';
+    }
+    if (output) {
+      output.textContent = entries.length
+        ? entries.map(e => `[${e.stream === 'stderr' ? 'ERR' : 'OUT'}] ${e.at || ''} ${e.text || ''}${e.truncated ? ' …' : ''}`).join('\n')
+        : '';
+    }
   }
 
   function renderList() {
@@ -596,6 +663,9 @@ export function createPluginManagerView(state, {
       return;
     }
     const canToggle = pluginRegistryOperationSupported(state, 'enable') && pluginRegistryOperationSupported(state, 'disable');
+    const canStart = pluginRegistryOperationSupported(state, 'start');
+    const canStop = pluginRegistryOperationSupported(state, 'stop');
+    const canReload = pluginRegistryOperationSupported(state, 'reload');
     const canUpdate = pluginRegistryOperationSupported(state, 'update');
     const canUninstall = pluginRegistryOperationSupported(state, 'uninstall');
     for (const plugin of plugins) {
@@ -606,6 +676,9 @@ export function createPluginManagerView(state, {
       head.append(el(document, 'strong', '', text(plugin.title, plugin.name)));
       head.append(el(document, 'span', 'badge', 'v' + text(plugin.version)));
       head.append(el(document, 'span', 'badge', kindLabel(plugin.kind)));
+      if (!plugin.protected && plugin.lifecycle) {
+        head.append(el(document, 'span', 'badge', lifecycleLabel(plugin)));
+      }
       const rtTone = runtimeTone(plugin);
       head.append(el(document, 'span', rtTone ? 'badge ' + rtTone : 'badge', runtimeLabel(plugin)));
       if (plugin.protected) {
@@ -649,6 +722,34 @@ export function createPluginManagerView(state, {
       controls.append(detailBtn);
 
       if (!plugin.protected) {
+        if (plugin.lifecycle !== 'oneshot') {
+          if (isDaemonActive(plugin)) {
+            if (canStop) {
+              const stopBtn = el(document, 'button', '', '停止');
+              stopBtn.type = 'button';
+              stopBtn.dataset.pluginStop = plugin.id;
+              stopBtn.disabled = busy !== null;
+              stopBtn.onclick = () => stopPlugin(plugin.id);
+              controls.append(stopBtn);
+            }
+            if (canReload) {
+              const restartBtn = el(document, 'button', '', '重启');
+              restartBtn.type = 'button';
+              restartBtn.dataset.pluginRestart = plugin.id;
+              restartBtn.disabled = busy !== null;
+              restartBtn.onclick = () => reloadPlugin(plugin.id, true);
+              controls.append(restartBtn);
+            }
+          } else if (canStart) {
+            const startBtn = el(document, 'button', '', '启动');
+            startBtn.type = 'button';
+            startBtn.dataset.pluginStart = plugin.id;
+            startBtn.disabled = !plugin.enabled || !!plugin.source_missing || busy !== null;
+            startBtn.title = !plugin.enabled ? '请先启用插件' : (plugin.source_missing ? '插件目录缺失' : '启动托管进程');
+            startBtn.onclick = () => startPlugin(plugin.id);
+            controls.append(startBtn);
+          }
+        }
         const updBtn = el(document, 'button', '', '更新');
         updBtn.type = 'button';
         updBtn.dataset.pluginUpdate = plugin.id;
@@ -675,6 +776,11 @@ export function createPluginManagerView(state, {
     if (root) root.hidden = !supported;
     syncLegacyDetails(supported);
     if (!supported) return;
+    const reloadAllBtn = $('pm-reload-all-btn');
+    if (reloadAllBtn) {
+      reloadAllBtn.hidden = !pluginRegistryOperationSupported(state, 'reload');
+      reloadAllBtn.disabled = busy !== null;
+    }
     const refreshBtn = $('pm-refresh-btn');
     if (refreshBtn) refreshBtn.disabled = busy !== null;
     const restartBanner = $('pm-restart-banner');
@@ -770,7 +876,7 @@ export function createPluginManagerView(state, {
       busy = null;
       const reloaded = await load({quiet: true});
       if (!reloaded) return true;
-      setStatus('pm-status', `已安装 ${installedId ?? '插件'}，重启 Core 后生效。`, 'is-ok');
+      setStatus('pm-status', `已安装 ${installedId ?? '插件'}${applySuffix(result)}`, result?.hot_reload_error ? 'is-error' : 'is-ok');
       if (installedId) void openDetail(installedId);
       return true;
     } catch (error) {
@@ -798,7 +904,7 @@ export function createPluginManagerView(state, {
         plugins = plugins.map(item => item.id === id ? result.plugin : item);
       }
       if (result?.restart_required) restartRequired = true;
-      setStatus('pm-status', `已${enabled ? '启用' : '禁用'} ${id}，重启 Core 后生效。`, 'is-ok');
+      setStatus('pm-status', `已${enabled ? '启用' : '禁用'} ${id}${applySuffix(result)}`, result?.hot_reload_error ? 'is-error' : 'is-ok');
       return true;
     } catch (error) {
       if (!current(token)) return false;
@@ -832,8 +938,8 @@ export function createPluginManagerView(state, {
       const cfgWarn = Array.isArray(result?.config_warnings) && result.config_warnings.length
         ? '（提示：' + result.config_warnings.map(warningText).join('；') + '）' : '';
       setStatus('pm-status', result?.changed
-        ? `已更新 ${id} 至 v${result.plugin?.version ?? ''}，重启 Core 后生效。${cfgWarn}`
-        : `${id} 已是最新清单。${cfgWarn}`, 'is-ok');
+        ? `已更新 ${id} 至 v${result.plugin?.version ?? ''}${applySuffix(result)}${cfgWarn}`
+        : `${id} 已是最新清单。${cfgWarn}`, result?.hot_reload_error ? 'is-error' : 'is-ok');
       if (selectedId === id) {
         busy = null;
         await openDetail(id);
@@ -859,13 +965,13 @@ export function createPluginManagerView(state, {
     render();
     const token = ++sequence;
     try {
-      await callPlugin('uninstall', {id: plugin.id, confirm: true, expected_revision: revision});
+      const result = await callPlugin('uninstall', {id: plugin.id, confirm: true, expected_revision: revision});
       if (!current(token)) return false;
-      if (selectedId === plugin.id) { selectedId = null; detailConfig = null; }
+      if (selectedId === plugin.id) { selectedId = null; detailConfig = null; detailLogs = null; }
       busy = null;
       const reloaded = await load({quiet: true});
       if (!reloaded) return true;
-      setStatus('pm-status', `已卸载 ${plugin.id}，重启 Core 后生效。`, 'is-ok');
+      setStatus('pm-status', `已卸载 ${plugin.id}${applySuffix(result)}`, 'is-ok');
       return true;
     } catch (error) {
       if (!current(token)) return false;
@@ -879,9 +985,118 @@ export function createPluginManagerView(state, {
     }
   }
 
+  async function startPlugin(id) {
+    if (busy) return false;
+    busy = 'start';
+    render();
+    setStatus('pm-status', `正在启动 ${id}…`);
+    const token = ++sequence;
+    try {
+      const result = await callPlugin('start', {id});
+      if (!current(token)) return false;
+      if (result?.plugin) plugins = plugins.map(item => item.id === id ? result.plugin : item);
+      setStatus('pm-status', result?.already_running ? `${id} 已在运行中。` : `已启动 ${id}。`, 'is-ok');
+      return true;
+    } catch (error) {
+      if (!current(token)) return false;
+      setStatus('pm-status', formatError(error), 'is-error');
+      busy = null;
+      await load({quiet: true});
+      return false;
+    } finally {
+      if (token === sequence) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function stopPlugin(id) {
+    if (busy) return false;
+    busy = 'stop';
+    render();
+    setStatus('pm-status', `正在停止 ${id}…`);
+    const token = ++sequence;
+    try {
+      const result = await callPlugin('stop', {id});
+      if (!current(token)) return false;
+      if (result?.plugin) plugins = plugins.map(item => item.id === id ? result.plugin : item);
+      setStatus('pm-status', `已停止 ${id}。`, 'is-ok');
+      return true;
+    } catch (error) {
+      if (!current(token)) return false;
+      setStatus('pm-status', formatError(error), 'is-error');
+      return false;
+    } finally {
+      if (token === sequence) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function reloadPlugin(id = null, force = false) {
+    if (busy) return false;
+    busy = 'reload';
+    render();
+    setStatus('pm-status', id ? `正在重启 ${id}…` : '正在热重载全部插件…');
+    const token = ++sequence;
+    try {
+      const params = id ? {id, force} : {force};
+      const result = await callPlugin('reload', params);
+      if (!current(token)) return false;
+      if (id) {
+        if (result?.plugin) plugins = plugins.map(item => item.id === id ? result.plugin : item);
+        restartRequired = plugins.some(item => item.restart_required === true);
+        setStatus('pm-status', result?.error
+          ? `${id} 重载失败：${result.error}`
+          : `已重载 ${id}（${result?.action || 'ok'}）。`, result?.error ? 'is-error' : 'is-ok');
+      } else {
+        if (Array.isArray(result?.plugins)) plugins = result.plugins;
+        if (Number.isSafeInteger(result?.revision)) revision = result.revision;
+        restartRequired = result?.restart_required === true;
+        const failed = (result?.results ?? []).filter(r => r?.error).length;
+        setStatus('pm-status', failed
+          ? `热重载完成，但有 ${failed} 个插件异常。`
+          : '全部插件已完成热重载。', failed ? 'is-error' : 'is-ok');
+      }
+      return true;
+    } catch (error) {
+      if (!current(token)) return false;
+      setStatus('pm-status', formatError(error), 'is-error');
+      return false;
+    } finally {
+      if (token === sequence) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function loadLogs(id = selectedId) {
+    if (!id || !pluginRegistryOperationSupported(state, 'logs')) return false;
+    const token = ++sequence;
+    try {
+      const result = await callPlugin('logs', {id, tail: 100});
+      if (!current(token) || selectedId !== id) return false;
+      detailLogs = {id, entries: result?.entries ?? [], dropped: result?.dropped ?? 0};
+      const plugin = plugins.find(item => item.id === id);
+      if (plugin) renderLogs(plugin);
+      return true;
+    } catch (error) {
+      if (!current(token)) return false;
+      const meta = $('pm-logs-meta');
+      if (meta) meta.textContent = formatError(error);
+      return false;
+    }
+  }
+
   async function openDetail(id) {
     selectedId = id;
     detailConfig = null;
+    detailLogs = null;
+    const logsEl = $('pm-logs-details');
+    if (logsEl) logsEl.open = false;
     setStatus('pm-config-status', '');
     render();
     if (id === 'webui' || !pluginRegistryOperationSupported(state, 'config.get')) return true;
@@ -919,9 +1134,13 @@ export function createPluginManagerView(state, {
       });
       if (!current(token)) return false;
       detailConfig = result;
-      restartRequired = true;
-      plugins = plugins.map(item => item.id === id ? {...item, restart_required: true, config_revision: result.revision} : item);
-      setStatus('pm-config-status', '配置已保存，重启 Core 后生效。', 'is-ok');
+      const needsRestart = result?.restart_required === true;
+      if (needsRestart) restartRequired = true;
+      plugins = plugins.map(item => item.id === id
+        ? (result?.plugin ? result.plugin : {...item, restart_required: needsRestart, config_revision: result.revision})
+        : item);
+      restartRequired = plugins.some(item => item.restart_required === true);
+      setStatus('pm-config-status', `配置已保存${applySuffix(result)}`, result?.hot_reload_error ? 'is-error' : 'is-ok');
       return true;
     } catch (error) {
       if (!current(token)) return false;
@@ -935,7 +1154,12 @@ export function createPluginManagerView(state, {
     }
   }
 
+  $('pm-reload-all-btn') && ($('pm-reload-all-btn').onclick = () => reloadPlugin(null, false));
   $('pm-refresh-btn') && ($('pm-refresh-btn').onclick = () => void load());
+  $('pm-logs-refresh-btn') && ($('pm-logs-refresh-btn').onclick = () => loadLogs());
+  $('pm-logs-details')?.addEventListener?.('toggle', () => {
+    if ($('pm-logs-details')?.open && selectedId) void loadLogs(selectedId);
+  });
   $('pm-install-toggle-btn') && ($('pm-install-toggle-btn').onclick = () => {
     installOpen = !installOpen;
     renderInstallPanel();
@@ -956,6 +1180,10 @@ export function createPluginManagerView(state, {
     inspectPath,
     openDetail,
     saveConfig,
+    startPlugin,
+    stopPlugin,
+    reloadPlugin,
+    loadLogs,
     isLoaded: () => loaded,
     isBusy: () => busy !== null,
   };

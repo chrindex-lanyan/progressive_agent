@@ -585,7 +585,9 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
     if(key!==scope){stopTimer();scope=key;observedAt=null;}
     const time=now();if(runId&&observedAt===null)observedAt=time;
     const stale=statusStale(state),running=mode==='running'&&!stale;
-    const kind=running?'running':['stopped','failed'].includes(mode)?'stopped':'paused';
+    // A stale read must not turn a previously running turn into the paused glyph.
+    // Keep the last stable mode glyph and show the separate "状态待同步" marker.
+    const kind=mode==='running'?'running':['stopped','failed'].includes(mode)?'stopped':'paused';
     root.hidden=false;root.dataset.state=mode;root.dataset.stale=String(stale);
     if(sync)sync.hidden=!stale;
     text(label,(stale&&d?'上次确认：':'')+labels[mode]);
@@ -1136,9 +1138,13 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const statusLabel=headerText(header);
     if(headerLabel&&headerLabel.textContent!==statusLabel)headerLabel.textContent=statusLabel;
     if(headerIcon){
-      const kind=headerKind==='running'&&header.stale?'paused':headerKind;
-      if(headerIcon.dataset.kind!==kind){
-        headerIcon.dataset.kind=kind;headerIcon.className='chat-status-icon'+(kind==='running'?' operation-spinner':'');
+      // Keep the last confirmed run glyph while a connection epoch is being
+      // reconciled. The label and data-stale already disclose the stale read;
+      // do not render a transient pause state or a false spinner.
+      const kind=headerKind,stale=String(header.stale);
+      if(headerIcon.dataset.kind!==kind||headerIcon.dataset.stale!==stale){
+        headerIcon.dataset.kind=kind;headerIcon.dataset.stale=stale;
+        headerIcon.className='chat-status-icon'+(kind==='running'&&!header.stale?' operation-spinner':'');
       }
     }
     const toolOutcome=$('tool-outcome-notice');
@@ -1229,9 +1235,15 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         if(c?.storage_poisoned)noteText='存储需要恢复，消息不会发送。';
         else if(e.life&&e.life!=='active')noteText='会话当前为「'+lifecycleText(e.life)+'」，只能查看历史，消息不会发送。';
         else if(d?.controls?.user_stopped)noteText='会话已停止：新消息只会排队；点「恢复运行」继续。';
-        else if(!e.compose)noteText='会话暂不可输入消息，请先查看活动面板。';
-        else if(!modelReady)noteText=(c?.configured===true?'模型尚未就绪，消息不会发送；草稿会保留。':'尚未配置模型，消息不会发送；草稿会保留。请到「设置 → 服务商与模型」配置。');
         else if(d?.controls?.needs_review)noteText='有工具结果待核对，消息暂不会发送；请先核对受影响的操作。';
+        else if(d?.control_persistence_pending||d?.management_pending)noteText='会话状态正在确认，暂不能发送；草稿会保留。';
+        // A reconnect briefly clears the workspace projection. Keep the
+        // composer silent during that unconfirmed window: it is not a durable
+        // reason to tell the operator that the session is unavailable.
+        else if(!workspaceWritable(state)||state.sessionStateStale||state.workspaceLifecycleLoading)noteText='';
+        else if(!d)noteText='';
+        else if(!e.active)noteText='当前会话不可写，消息不会发送。';
+        else if(!modelReady)noteText=(c?.configured===true?'模型尚未就绪，消息不会发送；草稿会保留。':'尚未配置模型，消息不会发送；草稿会保留。请到「设置 → 服务商与模型」配置。');
         else if(!e.send)noteText='权限确认尚未完成，消息暂不会发送。';
         else if(blocked)noteText='正在处理其他操作，消息暂不会发送。';
       }

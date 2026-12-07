@@ -535,6 +535,27 @@ test('a connection epoch refresh keeps the announcement and restores decision fo
   assert.equal(document.activeElement,deny(),'the rebuilt decision row keeps keyboard focus inside the dock');
 });
 
+test('a reconnect never replays an already-checked approval result', t => {
+  const f=fixture(t);
+  f.state.approvals=[];
+  f.state.data.pending_approval_id=null;
+  f.state.approvalChecks.set(approvalScope(f.state),new Map([['approval-1',{id:'approval-1',result:'approved'}]]));
+  f.view();
+  assert.match(f.node('approvals-status').textContent,/已核对：审批不再待处理/);
+  // The old implementation cleared and immediately replayed this result when
+  // the connection epoch changed. Simulate a live region that no longer owns
+  // the text, then force the same reconnect: it must stay silent.
+  f.node('approvals-status').textContent='';
+  f.state.connectionEpoch+=1;
+  f.view();
+  assert.equal(f.node('approvals-status').textContent,'','reconnect alone must not publish approval status');
+  f.view();
+  assert.equal(f.node('approvals-status').textContent,'','a plain render must not publish it either');
+  f.state.approvalChecks.get(approvalScope(f.state)).set('approval-1',{id:'approval-1',result:'denied'});
+  f.view();
+  assert.match(f.node('approvals-status').textContent,/已核对：审批不再待处理/,'a real check transition still reports the decision');
+});
+
 test('a summary refresh preserves the reason field and its draft', t => {
   const f=fixture(t);
   f.view();

@@ -1,6 +1,9 @@
 import {context,current,decimal,retainRecords,acceptPreview,clearPreview,retainInterruptedPreview,publishedResponse,committedModelResponse,approvalChecks,pendingApprovalId,isTerminalApprovalStatus,TRANSCRIPT_WINDOW,LIVE_EVENTS,LIVE_MESSAGES} from './state.mjs';
 const PAGE_LIMIT=100;
 const POLL_INTERVAL=5000;
+// A reconnect usually completes in a few seconds. Do not flash a technical
+// disconnect message (or a numeric WebSocket close code) for that window.
+const DISCONNECT_NOTICE_DELAY=3000;
 function pageRecords(result,field,low,high){
   const records=result[field];
   if(!Array.isArray(records)||records.length>PAGE_LIMIT)throw new Error('分页响应缺少有效的 '+field);
@@ -91,10 +94,25 @@ export function applyQuestionList(state,records,mutation) {
   return true;
 }
 export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onError,onConnection,onConnectionReady=()=>{},onTeamActivity=()=>{},onGrantRevoked=()=>{},onDocumentGrantChanged=()=>{},onWorkspaceChanged=()=>{},onHistoryState=()=>{},onTitleChange=()=>{},onRunActivity=()=>{},reconcileHistory=null,reconcileWorkspace=null,onJob=()=>{},reconcileGrants=null,reconcileJobs=async()=>false,reconcilePlan=null,onBlackboardChanged=()=>{},WebSocketClass=globalThis.WebSocket,location=globalThis.location,clock=globalThis}) {
-  let socket=null,connected=false,reconnect=null,tick=null,debounce=null,stopped=true;
+  let socket=null,connected=false,reconnect=null,tick=null,debounce=null,stopped=true,disconnectNotice=null,openedOnce=false,connectionInvalidated=false;
   let backgroundRead=null, statusRead=null, backgroundRetry=null, statusRetry=null, expired=null;
   let transcriptRead=null, previewHandoff=null, planHint=null;
   const now=()=>clock.Date?.now()??Date.now();
+  function clearDisconnectNotice(){
+    if(disconnectNotice!==null){clock.clearTimeout(disconnectNotice);disconnectNotice=null;}
+  }
+  function noteConnectionLoss(){
+    if(disconnectNotice!==null||stopped||connectionInvalidated)return;
+    disconnectNotice=clock.setTimeout(()=>{
+      disconnectNotice=null;
+      if(stopped||connected)return;
+      onConnection('实时通知连接中断，正在重新连接；连接恢复前页面会继续定期读取。');
+      // Only a loss that outlives the grace period invalidates the last
+      // confirmed state. A quick reconnect keeps drafts, composer eligibility
+      // and the last stable run projection instead of flashing false stops.
+      invalidateConnection();
+    },DISCONNECT_NOTICE_DELAY);
+  }
   const readingContext=()=>({...context(state),workspace:state.workspaceId});
   const sameSelection=(a,b)=>a?.epoch===b.epoch&&a.session_id===b.session_id&&a.workspace===b.workspace;
   const observing=ctx=>current(state,ctx)&&ctx.workspace===state.workspaceId&&!sameSelection(expired,ctx);
@@ -353,7 +371,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     if(state.session?.id)state.sessionStateStale=true;
   }
   function invalidateConnection(){
-    bumpConnection();clearPreview(state);onChange?.();
+    connectionInvalidated=true;bumpConnection();clearPreview(state);onChange?.();
   }
   function connect() {
     if(stopped||!state.authenticated||(state.workbench&&!state.workspaceId))return;
@@ -362,8 +380,14 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       if(connected){connected=false;invalidateConnection();}
     }
     const ws=new WebSocketClass((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/ws'+(state.workspaceId?'?workspace_id='+encodeURIComponent(state.workspaceId):'')); socket=ws;
-    onConnection('连接中');
-    ws.onopen=()=>{if(socket!==ws||!state.authenticated)return;connected=true;bumpConnection();onConnection('已连接');onChange?.();onConnectionReady();schedule();};
+    // A quick automatic retry keeps the last "已连接" status visible; only a
+    // loss beyond the grace period, or a deliberate manual reconnect, says
+    // "连接中". Initial connect still announces it normally.
+    if(disconnectNotice===null)onConnection('连接中');
+    ws.onopen=()=>{if(socket!==ws||!state.authenticated)return;clearDisconnectNotice();connected=true;
+      if(!openedOnce&&!connectionInvalidated)bumpConnection();
+      openedOnce=true;connectionInvalidated=false;
+      onConnection('已连接');onChange?.();onConnectionReady();schedule();};
     ws.onmessage=event=>{
       if(socket!==ws||!state.authenticated)return;
       let frame;try{frame=JSON.parse(event.data);}catch{return;}
@@ -415,21 +439,23 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
         schedule();
       }
     };
-    ws.onerror=()=>{if(socket===ws)onConnection('实时通知连接异常 · 页面会继续尝试定期读取');};
+    // An error normally precedes close. Let the delayed close notice own the
+    // user-facing message instead of flashing two technical strings.
+    ws.onerror=()=>{if(socket===ws)noteConnectionLoss();};
     ws.onclose=event=>{
       if(socket!==ws||stopped)return;
       socket=null;
-      const code=Number.isInteger(event?.code)&&event.code>1000?'（代码 '+event.code+'）':'';
-      onConnection('实时通知已断开'+code+'，正在尝试重连 · 页面会继续尝试定期读取');
-      if(connected){connected=false;invalidateConnection();}
+      noteConnectionLoss();
+      connected=false;
       schedule();reconnect=clock.setTimeout(connect,2500);
     };
   }
   return {reconcile,schedule,loadOlder,showLatest,retryHistory,start(){if(!stopped)return;stopped=false;connect();tick=clock.setInterval(reconcile,POLL_INTERVAL);},
     stop(){
       stopped=true;clock.clearInterval(tick);
-      for(const timer of [reconnect,debounce,statusRetry,backgroundRetry])clock.clearTimeout(timer);
-      const ws=socket;socket=null;connected=false;ws?.close();cancelStatus();
+      for(const timer of [reconnect,debounce,statusRetry,backgroundRetry,disconnectNotice])if(timer!==null)clock.clearTimeout(timer);
+      disconnectNotice=null;
+      const ws=socket;socket=null;connected=false;openedOnce=false;connectionInvalidated=false;ws?.close();cancelStatus();
       backgroundRead=transcriptRead=previewHandoff=planHint=expired=null;
     },
     reconnect(){clock.clearTimeout(reconnect);connect();}};

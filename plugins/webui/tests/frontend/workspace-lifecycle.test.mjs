@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {Node,doc} from './fake-dom.mjs';
+import {Node,doc,descendants} from './fake-dom.mjs';
 import {createState,eligibility,workspaceWritable} from '../../static/state.mjs';
 import {createEvents} from '../../static/events.mjs';
 import {createWorkspaceLifecycle,WORKSPACE_LIFECYCLE_CAPABILITIES,workspaceStateSupported,workspaceLifecycleSupported} from '../../static/views/workspace-lifecycle.mjs';
@@ -279,6 +279,14 @@ test('websocket open and reconnect keep runtime notice suppressed until immediat
   assert.equal(node('runtime-notice').hidden,true);
 
   sockets[0].onclose({code:1006});
+  assert.equal(state.connectionEpoch,1,'a brief close keeps the last confirmed generation');
+  assert.equal(state.workspaceLifecycle.lifecycle,'active','a brief close keeps the confirmed workspace projection');
+  assert.equal(node('runtime-notice').hidden,true);
+
+  const loss=[...timers.entries()].find(([,entry])=>entry.ms===3000);
+  assert.ok(loss,'disconnect grace timer should be scheduled');
+  timers.delete(loss[0]);
+  loss[1].fn();
   assert.equal(state.connectionEpoch,2);
   assert.equal(state.workspaceLifecycle,null);
   assert.equal(state.workspaceLifecycleLoading,true);
@@ -289,7 +297,7 @@ test('websocket open and reconnect keep runtime notice suppressed until immediat
   timers.delete(reconnect[0]);
   reconnect[1].fn();
   sockets[1].onopen();
-  assert.equal(state.connectionEpoch,3);
+  assert.equal(state.connectionEpoch,2,'the resumed socket reuses the invalidated generation');
   assert.equal(reads.length,2);
   assert.equal(state.workspaceLifecycleLoading,true);
   assert.equal(node('runtime-notice').hidden,true);
@@ -350,4 +358,51 @@ test('workspace identity cards survive sync but reflect a fresh directory list',
   assert.notEqual(list.children[0],card);
   assert.match(list.textContent,/\/updated-project/);
   assert.match(list.textContent,/修订 2/);
+});
+
+test('a transient reconnect keeps the composer note and run glyph stable until a durable stop',t=>{
+  const node=installFakeDocument(t);
+  const state=createState();
+  state.authenticated=true;
+  state.capabilities=new Set(['workspace.get','session.submit']);
+  const session={id,title:'live',status:'running'};
+  state.session=session;state.sessions=[session];
+  state.data={session,metadata:{lifecycle:'active'},controls:{},
+    configuration:{configured:true,ready:true},active_run_id:'run-1',inputs:[],runs:[{id:'run-1',status:'running'}]};
+  state.workspaceLifecycle=item('active',1);
+  const workspace=createWorkspaceView(state,()=>{});
+  const headerIcon=()=>descendants(node('chat-meta')).find(row=>String(row.className).includes('chat-status-icon'));
+  const note=()=>node('composer-blocked-note');
+  workspace.render();
+  assert.equal(note().hidden,true);
+  assert.equal(node('composer-input').disabled,false);
+  assert.equal(headerIcon().dataset.kind,'running');
+  assert.match(headerIcon().className,/operation-spinner/);
+
+  // What a 1005 close and immediate reconnect does today: one connection epoch
+  // bump clears the workspace projection until workspace.get returns.
+  state.connectionEpoch++;
+  state.sessionStateStale=true;
+  state.workspaceLifecycle=null;
+  state.workspaceLifecycleLoading=true;
+  workspace.render();
+  assert.equal(note().hidden,true,'a reconnect must not tell the operator the session is unavailable');
+  assert.equal(headerIcon().dataset.kind,'running','a stale read must not become the paused glyph');
+  assert.doesNotMatch(headerIcon().className,/operation-spinner/);
+  assert.equal(node('run-activity-icon').dataset.kind,'running','the run signal must not flash paused');
+
+  state.workspaceLifecycle=item('active',2);
+  state.workspaceLifecycleLoading=false;
+  state.sessionStateStale=false;
+  workspace.render();
+  assert.equal(note().hidden,true);
+  assert.equal(node('composer-input').disabled,false);
+  assert.equal(headerIcon().dataset.kind,'running');
+  assert.match(headerIcon().className,/operation-spinner/);
+
+  state.data={...state.data,active_run_id:null,controls:{user_stopped:true}};
+  workspace.render();
+  assert.equal(note().hidden,false,'a real stop must remain visible');
+  assert.match(note().textContent,/会话已停止/);
+  assert.equal(headerIcon().dataset.kind,'stopped');
 });

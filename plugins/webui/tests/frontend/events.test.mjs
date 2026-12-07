@@ -94,7 +94,9 @@ test('state read errors preserve the last snapshot; reconnect fences an old read
   assert.equal(f.state.sessionStateStale,true);assert.deepEqual(f.errors,[],'transient state reads do not use the action error banner');
   const old=Promise.withResolvers();reply=()=>old.promise;const oldRequest=f.controller.reconcile();
   f.sockets[0].onclose({code:1006});assert.equal(f.state.data,latest);assert.equal(f.state.sessionStateStale,true);
-  assert.equal(args.at(-1).signal.aborted,true);
+  assert.equal(args.at(-1).signal.aborted,false,'a loss inside the grace window keeps the last confirmed state and its read');
+  await f.flush(3000);
+  assert.equal(args.at(-1).signal.aborted,true,'a persistent loss fences the old read');
   await f.flush(2500);f.sockets[1].onopen();const current={...latest,active_run_id:null,controls:{user_stopped:true}};
   reply=()=>current;await f.flush();assert.equal(f.state.data,current);assert.equal(f.state.sessionStateStale,false);
   old.resolve({session:{id:'a',title:'Late snapshot'},runs:[{status:'failed'}]});await oldRequest;
@@ -135,18 +137,41 @@ test('lightweight session hints refresh the selected read window without reconne
   assert.equal(f.state.eventCursor,'1');assert.equal(f.state.connectionEpoch,epoch);assert.equal(f.sockets.length,1);
   assert.deepEqual(f.errors,[]);
 });
-test('reconnect clears temporary preview and performs a fresh durable reconciliation',async()=>{
-  const f=fixture();f.controller.start();f.sockets[0].onopen();await f.flush();f.state.preview={run_id:'r',step_id:'s',attempt_id:'a'};
+test('a quick reconnect keeps the preview and performs a fresh durable reconciliation',async()=>{
+  const f=fixture();f.controller.start();f.sockets[0].onopen();await f.flush();
+  const preview={run_id:'r',step_id:'s',attempt_id:'a'};f.state.preview=preview;
   const generation=f.state.connectionEpoch;
-  f.sockets[0].onerror();assert.match(f.connection.at(-1),/实时通知连接异常.*尝试定期读取/);
-  f.sockets[0].onclose({code:1006,reason:'not shown'});assert.equal(f.state.preview,null);
-  assert.match(f.connection.at(-1),/实时通知已断开.*1006.*尝试重连.*尝试定期读取/);
-  assert.doesNotMatch(f.connection.at(-1),/not shown/);
-  assert.equal(f.state.connectionEpoch,generation+1);
-  f.sockets[0].onclose();assert.equal(f.state.connectionEpoch,generation+1);
+  f.sockets[0].onerror();assert.equal(f.connection.at(-1),'已连接','a transient socket error must not flash a new banner');
+  f.sockets[0].onclose({code:1005,reason:'not shown'});
+  assert.equal(f.state.preview,preview,'a quick reconnect does not discard the live preview');
+  assert.equal(f.state.connectionEpoch,generation,'a quick reconnect keeps the last confirmed connection generation');
+  assert.equal(f.connection.at(-1),'已连接','a 1005 close inside the reconnect window stays out of the status bar');
+  f.sockets[0].onclose();assert.equal(f.state.connectionEpoch,generation);
   f.setSeq(2);await f.flush();assert.equal(f.state.eventCursor,'2');assert.equal(f.sockets.length,1);
   await f.flush(2500);assert.equal(f.sockets.length,2);
-  f.setSeq(3);f.sockets[1].onopen();await f.flush();assert.equal(f.state.eventCursor,'3');assert.equal(f.connection.at(-1),'已连接');f.controller.stop();
+  f.setSeq(3);f.sockets[1].onopen();await f.flush();assert.equal(f.state.eventCursor,'3');assert.equal(f.connection.at(-1),'已连接');
+  assert.equal(f.state.connectionEpoch,generation,'the resumed socket reuses the confirmed generation');
+  assert.ok(f.connection.every(value=>!value.includes('1005')),'the numeric close code never reaches the operator');
+  f.controller.stop();
+});
+test('a persistent disconnect reports once and invalidates only after the grace period',async()=>{
+  const f=fixture();f.controller.start();f.sockets[0].onopen();await f.flush();
+  const preview={run_id:'r',step_id:'s',attempt_id:'a'};f.state.preview=preview;
+  const generation=f.state.connectionEpoch;
+  f.sockets[0].onclose({code:1005});
+  assert.equal(f.connection.at(-1),'已连接');
+  assert.equal(f.state.connectionEpoch,generation);
+  await f.flush(3000);
+  assert.equal(f.state.preview,null,'a loss beyond the grace period clears the unconfirmed preview');
+  assert.equal(f.state.connectionEpoch,generation+1);
+  assert.match(f.connection.at(-1),/实时通知连接中断.*正在重新连接.*定期读取/);
+  assert.doesNotMatch(f.connection.at(-1),/1005|代码/);
+  await f.flush(2500);
+  assert.equal(f.sockets.length,2);
+  f.sockets[1].onclose({code:1005});
+  await f.flush(3000);
+  assert.equal(f.connection.filter(value=>value.includes('实时通知连接中断')).length,1,'a failing reconnect does not repaint the same warning');
+  f.controller.stop();
 });
 test('team.activity is forwarded only for the current session and never starts RPC or another interval',async()=>{
   const f=fixture();f.controller.start();f.sockets[0].onopen();await f.flush();

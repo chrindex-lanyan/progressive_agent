@@ -210,7 +210,7 @@ function updateCountdowns() {
 }
 
 export function createReviewsView(state,{decide,inspectApproval,loadApprovalHistory,onApprovalReadError}) {
-  let timer=null,approvalEpoch=null,shownCheck=null;
+  let timer=null,approvalEpoch=null,statusScope=null,shownCheck=null;
   let approvalRows=new Map(), evaluationRows=new Map(), emptyHistory=null;
   let historyRows=[],nextBefore=null,historyReady=false,historyBusy=false,historyError=false,historyRequest=0;
   let previousPending=null,pager=null,historyAbort=null,announcedPending=null,autoInspected=null;
@@ -345,6 +345,13 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     const approvalsList=$('approvals-list'),pendingList=$('pending-approval-list');
     const key=scope(), sameApprovalEpoch=approvalEpoch===key;
     approvalEpoch=key;
+    // Connection epochs invalidate approval authority and cached details, but
+    // they are not a new approval decision. Keep the user-facing status bound
+    // to the session/workspace lifetime so a reconnect cannot replay an old
+    // "已核对" result into the live region.
+    const statusKey=JSON.stringify([state.epoch,state.workbench,state.session?.id,state.workspaceId,state.authenticated]);
+    const sameStatusScope=statusScope===statusKey;
+    statusScope=statusKey;
     if(!sameApprovalEpoch||(previousPending&&previousPending!==pending))invalidateHistory();
     previousPending=pending;
     const paged=state.capabilities.has('approval.window')&&typeof loadApprovalHistory==='function';
@@ -358,10 +365,13 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       for(const row of evaluationRows.values())row.clear?.();
     }
     pager?.remove();pager=null;
-    // Do not erase an open approval's announcement when a connection epoch
-    // changes; only a session with no pending approval clears the region.
-    if(!sameApprovalEpoch&&!activeApproval){status('approvals-status','');announcedPending=null;}
-    if(!sameApprovalEpoch||check!==shownCheck){
+    // Do not erase an open approval's announcement on a reconnect, and only
+    // clear when the selected session/workspace lifetime actually changes.
+    if(!sameStatusScope){
+      shownCheck=null;
+      if(!activeApproval){status('approvals-status','');announcedPending=null;}
+    }
+    if(check!==shownCheck){
       shownCheck=check;
       if(check?.result==='pending')status('approvals-status','已核对：审批仍待处理。请确认后再提交。','is-error');
       else if(check?.result)status('approvals-status','已核对：审批不再待处理。请查看审批历史确认结果。','is-ok');

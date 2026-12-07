@@ -145,6 +145,22 @@ struct L2Input {
     extension: Option<crate::compaction::L2Extension>,
 }
 
+/// One validated, persisted summary candidate produced during this L2 attempt.
+struct L2SummaryRequest {
+    summary: String,
+    candidate_id: Uuid,
+    snapshot_id: Uuid,
+    completion_audit: Option<(String, Option<Value>)>,
+}
+
+/// A non-fatal summary request failure. The first attempt reports it through the
+/// existing L2 fallback path; a bounded extension retry silently keeps the
+/// first candidate instead.
+struct L2AttemptFailure {
+    stage: &'static str,
+    reason: &'static str,
+}
+
 struct L1Parts {
     applied: u32,
     replaced_bytes: u64,
@@ -1536,9 +1552,126 @@ impl RuntimeService {
         Ok(None)
     }
 
+    /// Freeze, send, validate and persist exactly one tool-free summary request.
+    /// Non-fatal failures are returned so the first attempt can use the existing
+    /// L2 fallback path and a bounded extension retry can retain its predecessor.
+    #[allow(clippy::too_many_arguments)]
+    async fn request_l2_summary(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        summary_user: Value,
+        request_sha256: &str,
+        extension: Option<crate::compaction::L2Extension>,
+        transport_instance_id: Uuid,
+    ) -> Result<Result<L2SummaryRequest, L2AttemptFailure>, RpcError> {
+        let summary_snapshot = match self
+            .snapshot_with(
+                session,
+                run,
+                step,
+                "context_summary",
+                Vec::new(),
+                Some(vec![summary_user]),
+                None,
+                None,
+            )
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                // Don't disguise stop or storage errors as a compaction failure.
+                self.wait_control(session, run, step.id).await?;
+                if error.code == STORAGE_ERROR || self.is_poisoned() {
+                    return Err(error);
+                }
+                return Ok(Err(L2AttemptFailure {
+                    stage: "snapshot",
+                    reason: "request_invalid",
+                }));
+            }
+        };
+        // Bind the key to the actual frozen request before admission.
+        if digest(&encode(&summary_snapshot.1)?) != request_sha256 {
+            return Err(problem(
+                "frozen L2 summary request no longer matches its input",
+            ));
+        }
+        let completion = match self
+            .auxiliary_model(session, run, step, &summary_snapshot)
+            .await
+        {
+            Ok(completion) => completion,
+            Err(error) => {
+                self.wait_control(session, run, step.id).await?;
+                if error.code == STORAGE_ERROR || self.is_poisoned() {
+                    return Err(error);
+                }
+                return Ok(Err(L2AttemptFailure {
+                    stage: "request",
+                    reason: "provider_error",
+                }));
+            }
+        };
+        let output = if !matches!(
+            completion.finish_reason.as_str(),
+            "stop" | "end_turn" | "stop_sequence"
+        ) {
+            Err("incomplete_output")
+        } else if completion.message["tool_calls"]
+            .as_array()
+            .is_some_and(|calls| !calls.is_empty())
+        {
+            Err("tool_calls_forbidden")
+        } else {
+            completion.message["content"]
+                .as_str()
+                .ok_or("missing_content")
+                .and_then(|raw| {
+                    crate::compaction::parse_l2_summary(raw.as_bytes())
+                        .map(|(_, rendered)| (raw, rendered))
+                        .map_err(|_| "invalid_json")
+                })
+        };
+        let (raw, summary) = match output {
+            Ok(output) => output,
+            Err(reason) => {
+                return Ok(Err(L2AttemptFailure {
+                    stage: "output",
+                    reason,
+                }));
+            }
+        };
+        self.wait_control(session, run, step.id).await?;
+        // Persist the bounded, parsed result even if main later fails to fit.
+        // This is not a main snapshot or context.summary=ok.
+        let candidate = crate::compaction::L2Candidate {
+            snapshot_event_id: summary_snapshot.0,
+            transport_instance_id,
+            request_sha256: request_sha256.to_owned(),
+            output_asset: self.asset(raw.as_bytes().to_vec()).await?,
+            extension,
+        };
+        let event = self
+            .append(
+                session,
+                crate::compaction::L2_CANDIDATE_EVENT,
+                json!(candidate),
+            )
+            .await?;
+        Ok(Ok(L2SummaryRequest {
+            summary,
+            candidate_id: event.event_id,
+            snapshot_id: summary_snapshot.0,
+            completion_audit: Some((completion.finish_reason, completion.usage)),
+        }))
+    }
+
     /// One L2 attempt at a pressure, admission, or manual boundary. It freezes
-    /// the step model/settings, sends at most one tool-free summary request, and
-    /// only publishes a plan after the rebuilt main request is admitted.
+    /// the step model/settings, sends at most two tool-free summary requests
+    /// (one bounded extension retry), and only publishes a plan after the
+    /// rebuilt main request is admitted.
     #[allow(clippy::too_many_arguments)]
     async fn prepare_l2(
         &self,
@@ -1549,7 +1682,7 @@ impl RuntimeService {
         ids: &[Uuid],
         history: Vec<JournalEvent>,
         sources: &[crate::compaction::MessageSource],
-        mut l1_view: Vec<Value>,
+        l1_view: Vec<Value>,
         l1: &L1Parts,
         auxiliary: &[Value],
         before_body_bytes: usize,
@@ -1701,7 +1834,6 @@ impl RuntimeService {
         // The summary or its request now identifies the verified prefix. Only
         // the system message and uncovered tail are needed after the model wait.
         drop(history);
-        l1_view.drain(1..1 + coverage.len());
         let required_requests = if candidate.is_some() { 1 } else { 2 };
         if remaining_requests < required_requests {
             let mut detail = base_detail.clone();
@@ -1720,7 +1852,8 @@ impl RuntimeService {
                 )
                 .await;
         }
-        let (summary, candidate_id, summary_snapshot_id, completion_audit) =
+        let first_was_new = candidate.is_none();
+        let (mut summary, mut candidate_id, mut summary_snapshot_id, mut completion_audit) =
             if let Some((candidate_id, candidate)) = candidate {
                 let summary = self
                     .db(move |store| {
@@ -1734,138 +1867,50 @@ impl RuntimeService {
                 (summary, candidate_id, candidate.snapshot_event_id, None)
             } else {
                 // New auxiliary calls use their own immutable, tool-free snapshot.
-                let summary_snapshot = match self
-                    .snapshot_with(
+                match self
+                    .request_l2_summary(
                         session,
                         run,
                         step,
-                        "context_summary",
-                        Vec::new(),
-                        Some(vec![summary_user]),
-                        None,
-                        None,
+                        summary_user,
+                        &request_sha256,
+                        extension,
+                        transport_instance_id,
                     )
-                    .await
+                    .await?
                 {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        // Don't disguise stop or storage errors as a compaction failure.
-                        self.wait_control(session, run, step.id).await?;
-                        if error.code == STORAGE_ERROR || self.is_poisoned() {
-                            return Err(error);
-                        }
+                    Ok(created) => (
+                        created.summary,
+                        created.candidate_id,
+                        created.snapshot_id,
+                        created.completion_audit,
+                    ),
+                    Err(failed) => {
                         let mut detail = base_detail.clone();
-                        detail["l2"] = json!({"stage": "snapshot", "reason": "request_invalid"});
+                        detail["l2"] = json!({"stage": failed.stage, "reason": failed.reason});
+                        let reason = match failed.stage {
+                            "snapshot" => "l2_summary_request_invalid",
+                            "request" => "l2_summary_request_failed",
+                            _ => "l2_summary_invalid_output",
+                        };
                         return self
-                            .l2_failure(
-                                session,
-                                failure,
-                                "l2_summary_request_invalid",
-                                detail,
-                                fallback_raw,
-                                manual,
-                            )
+                            .l2_failure(session, failure, reason, detail, fallback_raw, manual)
                             .await;
                     }
-                };
-                // Bind the key to the actual frozen request before admission.
-                if digest(&encode(&summary_snapshot.1)?) != request_sha256 {
-                    return Err(problem(
-                        "frozen L2 summary request no longer matches its input",
-                    ));
                 }
-                let completion = match self
-                    .auxiliary_model(session, run, step, &summary_snapshot)
-                    .await
-                {
-                    Ok(completion) => completion,
-                    Err(error) => {
-                        self.wait_control(session, run, step.id).await?;
-                        if error.code == STORAGE_ERROR || self.is_poisoned() {
-                            return Err(error);
-                        }
-                        let mut detail = base_detail.clone();
-                        detail["l2"] = json!({"stage": "request", "reason": "provider_error"});
-                        return self
-                            .l2_failure(
-                                session,
-                                failure,
-                                "l2_summary_request_failed",
-                                detail,
-                                fallback_raw,
-                                manual,
-                            )
-                            .await;
-                    }
-                };
-                let output = if !matches!(
-                    completion.finish_reason.as_str(),
-                    "stop" | "end_turn" | "stop_sequence"
-                ) {
-                    Err("incomplete_output")
-                } else if completion.message["tool_calls"]
-                    .as_array()
-                    .is_some_and(|calls| !calls.is_empty())
-                {
-                    Err("tool_calls_forbidden")
-                } else {
-                    completion.message["content"]
-                        .as_str()
-                        .ok_or("missing_content")
-                        .and_then(|raw| {
-                            crate::compaction::parse_l2_summary(raw.as_bytes())
-                                .map(|(_, rendered)| (raw, rendered))
-                                .map_err(|_| "invalid_json")
-                        })
-                };
-                let (raw, summary) = match output {
-                    Ok(output) => output,
-                    Err(reason) => {
-                        let mut detail = base_detail.clone();
-                        detail["l2"] = json!({"stage": "output", "reason": reason});
-                        return self
-                            .l2_failure(
-                                session,
-                                failure,
-                                "l2_summary_invalid_output",
-                                detail,
-                                fallback_raw,
-                                manual,
-                            )
-                            .await;
-                    }
-                };
-                self.wait_control(session, run, step.id).await?;
-                // Persist the bounded, parsed result even if main later fails
-                // to fit. This is not a main snapshot or context.summary=ok.
-                let candidate = crate::compaction::L2Candidate {
-                    snapshot_event_id: summary_snapshot.0,
-                    transport_instance_id,
-                    request_sha256,
-                    output_asset: self.asset(raw.as_bytes().to_vec()).await?,
-                    extension,
-                };
-                let event = self
-                    .append(
-                        session,
-                        crate::compaction::L2_CANDIDATE_EVENT,
-                        json!(candidate),
-                    )
-                    .await?;
-                (
-                    summary,
-                    event.event_id,
-                    summary_snapshot.0,
-                    Some((completion.finish_reason, completion.usage)),
-                )
             };
-        l1_view.insert(
-            1,
-            crate::compaction::l2_summary_message(&summary, &step.model.config),
+        let mut coverage = coverage;
+        // Keep the un-drained L1 view through the retry decision: it is the
+        // canonical prefix from which a second, wider coverage is derived.
+        let mut applied_view = crate::compaction::view_with_l2_summary(
+            &l1_view,
+            coverage.len(),
+            &summary,
+            &step.model.config,
         );
-        let (after_bytes, after_estimate) = match Self::measure_main_body(
+        let (mut after_bytes, mut after_estimate) = match Self::measure_main_body(
             step,
-            &mut l1_view,
+            &mut applied_view,
             &prefix.tools,
             auxiliary,
             prefix.failure_reminder.as_ref(),
@@ -1886,6 +1931,104 @@ impl RuntimeService {
                     .await;
             }
         };
+        // C2: one bounded, append-only continuation. The first candidate is
+        // still over the strict gate; use its rendered summary as prior data and
+        // ask for one wider coverage. This cannot loop: only a first candidate
+        // generated in this attempt is eligible, and only one extension is sent.
+        if first_was_new
+            && Self::gate_failure(step, after_bytes).is_some()
+            && after_bytes < before_body_bytes
+        {
+            // Requests already consumed by the first summary are excluded. Keep
+            // one request for the second summary and one for the main request.
+            let remaining_after_first = {
+                let c = self.lock();
+                let owner = c
+                    .sessions
+                    .get(&session)
+                    .and_then(|session| session.owner.as_ref())
+                    .ok_or_else(|| problem("owner ended"))?;
+                if step.settings.max_requests == 0 {
+                    u64::MAX
+                } else {
+                    u64::from(step.settings.max_requests).saturating_sub(owner.requests)
+                }
+            };
+            if remaining_after_first >= 2 {
+                let prior_count = coverage.len();
+                let prior_summary = summary.as_str();
+                let extension_plan = crate::compaction::plan_l2_coverage_after(
+                    &l1_view,
+                    sources,
+                    keep,
+                    &l1.skipped,
+                    max_summary_input,
+                    Some((prior_count, prior_summary)),
+                )
+                .ok()
+                .flatten();
+                if let Some((extension_coverage, extension_ends)) = extension_plan
+                    && extension_coverage.len() > prior_count
+                    && let Ok(Some(next)) = Self::fit_l2_input(
+                        step,
+                        &l1_view,
+                        sources,
+                        &extension_coverage,
+                        &extension_ends,
+                        Some((candidate_id, prior_count, prior_summary)),
+                    )
+                {
+                    let L2Input {
+                        coverage: next_coverage,
+                        user: next_user,
+                        request_sha256: next_request_sha256,
+                        extension: next_extension,
+                    } = next;
+                    // A non-fatal second failure retains the first candidate;
+                    // storage, stop and poisoned errors still propagate.
+                    if let Ok(second) = self
+                        .request_l2_summary(
+                            session,
+                            run,
+                            step,
+                            next_user,
+                            &next_request_sha256,
+                            next_extension,
+                            transport_instance_id,
+                        )
+                        .await?
+                    {
+                        let mut second_view = crate::compaction::view_with_l2_summary(
+                            &l1_view,
+                            next_coverage.len(),
+                            &second.summary,
+                            &step.model.config,
+                        );
+                        let measured = Self::measure_main_body(
+                            step,
+                            &mut second_view,
+                            &prefix.tools,
+                            auxiliary,
+                            prefix.failure_reminder.as_ref(),
+                        );
+                        if let Ok((second_bytes, second_estimate)) = measured
+                            && second_bytes < after_bytes
+                            && Self::l2_admission(step, before_body_bytes, second_bytes).is_ok()
+                        {
+                            summary = second.summary;
+                            candidate_id = second.candidate_id;
+                            summary_snapshot_id = second.snapshot_id;
+                            completion_audit = second.completion_audit;
+                            coverage = next_coverage;
+                            after_bytes = second_bytes;
+                            after_estimate = second_estimate;
+                        }
+                    }
+                }
+            }
+        }
+        // The retry is decided; the original full view is no longer needed.
+        drop(l1_view);
         let window = u64::from(step.model.capabilities.context_window);
         let explicit_input_cap = step.settings.context_budget_tokens.map(|cap| cap as u64);
         let fallback_limit =

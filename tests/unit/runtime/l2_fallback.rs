@@ -319,6 +319,194 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
     );
 }
 
+async fn l2_extension_retry_fixture(
+    replies: Vec<(u16, Value)>,
+    sizes: &[usize],
+    max_requests: u32,
+) -> Fixture {
+    let f = deepseek_fixture_with_sizes(replies, None, sizes).await;
+    let mut settings = f.runtime.live_settings();
+    settings.max_requests = max_requests;
+    f.runtime.install_runtime_settings(settings);
+    f
+}
+
+#[tokio::test]
+async fn ctx04_strict_overflow_spends_one_extension_and_grows_coverage() {
+    let f = l2_extension_retry_fixture(
+        vec![
+            l2_reply("first narrow"),
+            l2_reply("second wider"),
+            text("main after extension"),
+        ],
+        &[600_000, 450_000, 900_000, 1_000, 1_000],
+        3,
+    )
+    .await;
+    context_turn(&f, "trigger one extension", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    let history = events(&f).await;
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 2, "the first and the bounded extension");
+    let extension = &candidates[1].payload["extension"];
+    assert_eq!(
+        extension["previous_candidate_id"],
+        json!(candidates[0].event_id)
+    );
+    assert_eq!(extension["previous_covered"], 1);
+    assert_eq!(extension["covered"], 2);
+
+    let summary = context_events(&history, "context.summary")
+        .next()
+        .expect("the wider summary must be admitted");
+    assert_eq!(summary.payload["covered_count"], 2);
+    assert_eq!(
+        summary.payload["candidate_event_id"],
+        json!(candidates[1].event_id)
+    );
+    assert_eq!(summary.payload["reused"], false);
+
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "two summaries then one main request");
+        let input = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let data: Value = serde_json::from_str(input.split_once('\n').unwrap().1).unwrap();
+        assert!(
+            data["prior_summary"]
+                .as_str()
+                .unwrap()
+                .contains("first narrow")
+        );
+        let entries = data["messages"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["message"]["content"], "b".repeat(450_000));
+        assert!(encode(&requests[2]).unwrap().len() + 256 <= DECLARED_WINDOW as usize);
+    }
+    check_frozen_export(&f);
+
+    // The frozen second extension is part of replay authority. Editing its
+    // previous range must be rejected, not silently replayed.
+    let mut tampered = history;
+    let latest = tampered
+        .iter_mut()
+        .rev()
+        .find(|event| event.kind == crate::compaction::L2_CANDIDATE_EVENT)
+        .unwrap();
+    latest.payload["extension"]["previous_covered"] = json!(2);
+    let store = f.runtime.store.lock().unwrap();
+    assert!(
+        crate::projection::replay_events(f.session, &tampered, &|asset| {
+            store.read_asset(asset)
+        })
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn ctx04_max_requests_two_sends_one_summary_without_an_extension() {
+    let f = l2_extension_retry_fixture(
+        vec![l2_reply("first narrow"), text("unused")],
+        &[600_000, 450_000, 900_000, 1_000, 1_000],
+        2,
+    )
+    .await;
+    context_turn(&f, "budget forbids extension", false).await;
+    assert!(controls(&f).await.budget_exhausted);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+
+    let history = events(&f).await;
+    assert_eq!(
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).count(),
+        1
+    );
+    assert_eq!(context_events(&history, "context.summary").count(), 0);
+    assert_eq!(
+        context_events(&history, "run.finished")
+            .last()
+            .unwrap()
+            .payload["reason"],
+        "l2_summary_insufficient"
+    );
+}
+
+#[tokio::test]
+async fn ctx04_no_new_legal_end_keeps_the_first_candidate_for_window_fallback() {
+    let f = l2_extension_retry_fixture(
+        vec![
+            l2_reply("only bounded summary"),
+            text("main within provider window"),
+        ],
+        &[600_000, 1_000_000, 1_000, 1_000, 1_000],
+        3,
+    )
+    .await;
+    context_turn(&f, "no legal extension end", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    let history = events(&f).await;
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 1, "no second summary request is possible");
+    let summary = context_events(&history, "context.summary")
+        .next()
+        .expect("the first candidate survives through window fallback");
+    assert_eq!(summary.payload["covered_count"], 1);
+    assert_eq!(
+        summary.payload["candidate_event_id"],
+        json!(candidates[0].event_id)
+    );
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn ctx04_extension_failure_keeps_the_first_candidate_without_a_third_call() {
+    let f = l2_extension_retry_fixture(
+        vec![
+            l2_reply("first narrow"),
+            text("not a summary output"),
+            text("main after rejected extension"),
+        ],
+        &[600_000, 450_000, 550_000, 1_000, 1_000],
+        3,
+    )
+    .await;
+    context_turn(&f, "extension output is invalid", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    let history = events(&f).await;
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 1, "the failed extension is not frozen");
+    let summary = context_events(&history, "context.summary")
+        .next()
+        .expect("the first candidate is retained and admitted");
+    assert_eq!(summary.payload["covered_count"], 1);
+    assert_eq!(
+        summary.payload["candidate_event_id"],
+        json!(candidates[0].event_id)
+    );
+    let snapshots: Vec<_> = context_events(&history, "request.snapshot").collect();
+    assert_eq!(
+        snapshots
+            .iter()
+            .filter(|event| event.payload["purpose"] == "context_summary")
+            .count(),
+        2,
+        "exactly one first summary and one failed extension request"
+    );
+    assert_eq!(
+        snapshots
+            .iter()
+            .filter(|event| event.payload["purpose"] == "main")
+            .count(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn l2_plan_uses_the_same_adaptive_recent_keep_as_l1() {
     let f = summary_window_fixture(vec![

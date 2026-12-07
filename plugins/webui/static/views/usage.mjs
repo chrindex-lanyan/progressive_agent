@@ -156,7 +156,7 @@ export function compactionView(usage) {
     keep: keep === null ? '不可得' : keep + ' 条',
     summaryRef: ref,
     requests: requests === null ? '不可得' : requests + ' 次' +
-      (summary.reused === true ? '（最近一次应用复用了摘要，未发出新摘要请求）' : '')};
+      (summary.reused === true ? '（已复用摘要）' : '')};
   const meaningful = ['mode', 'covered', 'before', 'after', 'l1', 'l2', 'keep', 'summaryRef']
     .some(key => fields[key] !== '不可得');
   return {visible: meaningful || (requests !== null && requests > 0), ...fields};
@@ -234,7 +234,8 @@ function contextUse(usage) {
   }
   const capacity = Math.min(configured, window), percent = decimal(prompt * 100 / capacity);
   if (percent === null) return {text: '—', title: '上下文消耗百分比超出可表示范围。'};
-  return {text: '~' + percent + '%', title: '最近已报告请求输入 ' + grouped(prompt) + ' / 有效上下文上限 ' + grouped(capacity) + ' 词元（当前预算与模型窗口的较小值）≈ ' + percent + '%。这是请求时的 服务商报告的计数，不是浏览器实时分词结果。'};
+  const ratio = Math.max(0, Math.min(100, prompt * 100 / capacity));
+  return {text: '~' + percent + '%', ratio, title: '最近已报告请求输入 ' + grouped(prompt) + ' / 有效上下文上限 ' + grouped(capacity) + ' 词元（当前预算与模型窗口的较小值）≈ ' + percent + '%。'};
 }
 export function sessionPulseView(data) {
   const usage = objectValue(data?.usage) ?? {}, counters = runCounters(data);
@@ -246,7 +247,7 @@ export function sessionPulseView(data) {
     totalTokens: grouped(integer(usage.totals?.total_tokens)),
     totalTitle: '累计使用的词元数（按服务商报告）。' + (missing === null ? '缺少用量数据 的响应数不可得。' : '另有 ' + missing + ' 个响应缺少可用用量数据。'),
     cacheRate: cache.text, cacheTitle: cache.title,
-    context: context.text, contextTitle: context.title,
+    context: context.text, contextRatio: context.ratio ?? null, contextTitle: context.title,
   };
 }
 const compactAmount = new Intl.NumberFormat('zh-CN', {notation: 'compact', maximumFractionDigits: 2});
@@ -290,6 +291,15 @@ export function createUsageView(state) {
       'pulse-tps-metric': pulse.tpsTitle, 'pulse-total-metric': pulse.totalTitle,
       'pulse-cache-metric': pulse.cacheTitle, 'pulse-context-metric': pulse.contextTitle,
     })) setTitle(id, value);
+    const ring = $('pulse-context-ring');
+    if (ring?.style) {
+      const pct = pulse.contextRatio;
+      ring.hidden = pct === null;
+      if (pct !== null) {
+        ring.style.setProperty('--ctx-pct', pct.toFixed(1) + '%');
+        ring.dataset.level = pct >= 95 ? 'danger' : pct >= 80 ? 'warn' : 'ok';
+      }
+    }
     if (!$('usage-panel')) return;
     const usage = state.data?.usage;
     setHidden('usage-inspection', true);
@@ -327,6 +337,8 @@ export function createUsageView(state) {
     setMetric('usage-total', tokenText(totals.total_tokens));
     setMetric('usage-cached', tokenText(totals.cached_tokens));
     setMetric('usage-cache-hit', tokenText(totals.cache_hit_tokens));
+    const dupCache = integer(totals.cache_hit_tokens) !== null && integer(totals.cached_tokens) === integer(totals.cache_hit_tokens);
+    setHidden('usage-cache-hit-card', dupCache);
     setMetric('usage-reasoning', tokenText(totals.reasoning_tokens));
     setMetric('usage-requests', '模型响应：' + tokenText(usage.requests));
     setMetric('usage-missing', '缺少可用用量数据 的响应：' + tokenText(usage.missing_usage));

@@ -269,7 +269,7 @@ test('compaction projection matches task-34 last_summary/plan shape', () => {
 
 test('compaction use of a saved summary does not claim a new request', () => {
   const compaction = {summary_requests: 1, last_summary: {reused: true}};
-  assert.equal(compactionView({compaction}).requests, '1 次（最近一次应用复用了摘要，未发出新摘要请求）');
+  assert.equal(compactionView({compaction}).requests, '1 次（已复用摘要）');
   assert.equal(compactionView({compaction: {...compaction, last_summary: {reused: 'true'}}}).requests, '1 次');
 });
 
@@ -363,13 +363,14 @@ test('composer centers quick usage before send while activity keeps run controls
   const inspector = html.slice(html.indexOf('<aside id="inspector"'), html.indexOf('</aside>', html.indexOf('<aside id="inspector"')));
   assert.ok(inspector.includes('<details id="activity-details">'), 'activity starts collapsed inside session tools');
   const activity = inspector.split('<details id="activity-details">')[1].split('</details>')[0];
-  const footer = chat.split('<div class="composer-footer">')[1].split('<p id="composer-blocked-note"')[0];
+  const composerForm = chat.split('<form id="composer-form"')[1].split('</form>')[0];
+  const footer = composerForm.split('<div class="composer-footer">')[1].split('<p id="composer-blocked-note"')[0];
   for (const id of ['session-pulse','pulse-rounds','pulse-steps','pulse-tps','pulse-total-tokens','pulse-cache-rate','pulse-context']) {
-    assert.ok(footer.includes('id="'+id+'"'),id+' belongs beside send');
+    assert.ok(composerForm.includes('id="'+id+'"'),id+' belongs in composer');
     assert.ok(!activity.includes('id="'+id+'"'),id+' must not be duplicated in activity');
     assert.equal(html.split('id="'+id+'"').length-1,1,id+' stays unique');
   }
-  assert.ok(footer.indexOf('id="session-pulse"')<footer.indexOf('id="send-btn"'));
+  assert.ok(composerForm.indexOf('id="send-btn"')<composerForm.indexOf('id="session-pulse"'));
   for (const id of ['queue-heading','activity-state','activity-content','jobs-list','jobs-refresh-btn','queue-list','runs-list','stop-boundary-btn','stop-immediate-btn','reset-budget','resume-btn']) {
     assert.ok(activity.includes('id="'+id+'"'),id);assert.ok(!chat.includes('id="'+id+'"'),id+' must not remain in chat');
   }

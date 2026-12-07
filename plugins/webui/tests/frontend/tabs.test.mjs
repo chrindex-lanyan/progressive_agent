@@ -157,3 +157,31 @@ test('active extra panel stays expanded when exiting unified mode until user col
   assert.equal(more.textContent,'更多 2 ▾');
   assert.equal(tabs.selected(),'p1');
 });
+
+test('grouped tab ids activate all visible member panels and route select by member id', () => {
+  const g1 = new Node('details'), g2 = new Node('details'), solo = new Node('details');
+  g1.id = 'goal-panel'; g1.open = false; g1.hidden = false;
+  g2.id = 'progress-panel'; g2.open = false; g2.hidden = false;
+  solo.id = 'task-panel'; solo.open = true; solo.hidden = false;
+  const panels = {'goal-panel': g1, 'progress-panel': g2, 'task-panel': solo};
+  const nav = new Node('nav'); nav.id = 'inspector-nav';
+  const tabs = createPanelTabs(nav, [
+    {id: 'task-panel', label: '任务'},
+    {id: 'goal-panel', ids: ['goal-panel', 'progress-panel'], label: '目标'},
+  ], {document: {getElementById: id => panels[id], createElement: tag => new Node(tag)}});
+  assert.equal(tabs.selected(), 'task-panel');
+  assert.equal(g1.dataset.tabActive, 'false');
+  assert.equal(g2.dataset.tabActive, 'false');
+  assert.equal(nav.children[1].getAttribute('aria-controls'), 'goal-panel progress-panel');
+  assert.equal(tabs.select('progress-panel'), true);
+  assert.equal(tabs.selected(), 'goal-panel');
+  assert.equal(g1.dataset.tabActive, 'true');
+  assert.equal(g2.dataset.tabActive, 'true');
+  assert.equal(g1.dataset.tabGroupMember, 'true');
+  assert.equal(g2.dataset.tabGroupMember, 'true');
+  assert.equal(solo.dataset.tabActive, 'false');
+  g2.hidden = true;
+  tabs.sync();
+  assert.equal(g1.dataset.tabActive, 'true');
+  assert.equal(g2.dataset.tabActive, 'false');
+});

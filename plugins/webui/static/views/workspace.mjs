@@ -1080,7 +1080,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const d=state.data,c=d?.configuration??state.info?.model_runtime,e=eligibility(state),session=state.session;
     if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;clearTranscript();activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('prompt-override').value='';$('model-probe-result').hidden=true;$('export-options').hidden=true;$('replay-result').replaceChildren();$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
     const title=d?.session?.title??session?.title??'选择或新建会话',titleNode=$('chat-title');
-    if(titleNode.textContent!==title)titleNode.textContent=title;
+    if(titleNode.textContent!==title){titleNode.textContent=title;titleNode.title=title;}
     $('manage-lifecycle').textContent=session?lifecycleText(e.life):'—';
     if(session&&e.life==='deleted'&&deletedNoticeEpoch!==state.epoch){
       deletedNoticeEpoch=state.epoch;

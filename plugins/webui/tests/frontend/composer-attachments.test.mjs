@@ -83,7 +83,7 @@ test('form keeps the textarea full-width and puts submit and the blocked note in
   assert.match(formHtml,/<div class="composer-entry-row"><textarea id="composer-input"[^>]*><\/textarea><\/div>/);
   const toolbar=formHtml.split('<div class="composer-controls">')[1].split('<div id="composer-attachment-area"')[0];
   for(const id of ['composer-permission','composer-blocked-note','send-btn','composer-resume-btn'])assert.ok(toolbar.includes('id="'+id+'"'),id);
-  assert.match(formHtml,/<button id="composer-attachment-toggle"[^>]*>.*?＋.*?附件<\/button>/);
+  assert.match(formHtml,/<button id="composer-attachment-toggle"[^>]*>.*?＋.*?附件(?:<\/span>)?<\/button>/);
   const feedback=formHtml.split('<div class="composer-attachment-feedback">')[1];
   for(const id of ['image-upload-status','composer-image-upload-list','document-upload-status',
     'composer-document-upload-list','composer-upload-pending','composer-upload-retry'])assert.ok(feedback.includes(`id="${id}"`),id);

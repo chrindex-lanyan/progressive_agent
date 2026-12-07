@@ -1,8 +1,13 @@
 // Local navigation only: selecting a panel preserves its draft and never sends RPC.
 export function createPanelTabs(nav, entries, {document: doc = globalThis.document, more = null, fallback = null, minPrimary = 1} = {}) {
   if (!nav) return {sync() {}, select() { return false; }};
-  const panels = entries.map(entry => ({...entry, panel: doc.getElementById(entry.id)})).filter(entry => entry.panel);
-  let selected = panels.find(entry => entry.panel.open && !entry.panel.hidden)?.id;
+  const panels = entries.map(entry => {
+    const members = (entry.ids ?? [entry.id]).map(id => doc.getElementById(id)).filter(Boolean);
+    return {...entry, id: entry.id ?? members[0]?.id, panel: members[0], members};
+  }).filter(entry => entry.panel);
+  const entryHidden = entry => entry.members.every(panel => panel.hidden);
+  const owns = (entry, id) => entry.id === id || entry.members.some(panel => panel.id === id);
+  let selected = panels.find(entry => entry.members.some(panel => panel.open && !panel.hidden))?.id;
   nav.setAttribute('role', 'tablist');
   nav.replaceChildren();
   const extras = more && doc.createElement('div');
@@ -20,7 +25,7 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
       sync();
     };
   }
-  const visible = entry => !entry.panel.hidden && (!extras || !entry.extra || expanded);
+  const visible = entry => !entryHidden(entry) && (!extras || !entry.extra || expanded);
   for (const entry of panels) {
     const button = doc.createElement('button');
     button.type = 'button';
@@ -29,13 +34,17 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
     button.dataset.panelTarget = entry.id;
     if (nav.id === 'inspector-nav') button.dataset.inspectorTarget = entry.id;
     button.setAttribute('role', 'tab');
-    button.setAttribute('aria-controls', entry.id);
-    entry.panel.setAttribute('role', 'tabpanel');
-    entry.panel.setAttribute('aria-labelledby', button.id);
-    entry.panel.dataset.tabPanel = 'true';
+    button.setAttribute('aria-controls', entry.members.map(panel => panel.id).join(' '));
     entry.button = button;
-    const summary = entry.panel.querySelector?.(':scope > summary');
-    if (summary) summary.hidden = true;
+    const grouped = entry.members.length > 1;
+    for (const panel of entry.members) {
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', button.id);
+      panel.dataset.tabPanel = 'true';
+      if (grouped) panel.dataset.tabGroupMember = 'true';
+      const summary = panel.querySelector?.(':scope > summary');
+      if (summary && !grouped) summary.hidden = true;
+    }
     button.onclick = () => select(entry.id);
     button.addEventListener('keydown', event => {
       const keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
@@ -50,19 +59,21 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
       select(available[next].id, {focus: true});
     });
     // Existing views may reveal a detail after an explicit user operation.
-    entry.panel.addEventListener?.('toggle', () => {
-      if (entry.panel.open && !entry.panel.hidden && selected !== entry.id) select(entry.id);
-      else if (selected === entry.id && !entry.panel.hidden && !entry.panel.open) sync();
-    });
+    for (const panel of entry.members) {
+      panel.addEventListener?.('toggle', () => {
+        if (panel.open && !panel.hidden && selected !== entry.id) select(entry.id);
+        else if (selected === entry.id && !panel.hidden && !panel.open) sync();
+      });
+    }
     (extras && entry.extra ? extras : nav).append(button);
   }
   if (extras) nav.append(extras);
   function sync() {
     const focused=doc.activeElement;
-    const owner=panels.find(entry=>focused===entry.button||entry.panel.contains?.(focused));
+    const owner=panels.find(entry=>focused===entry.button||entry.members.some(panel=>panel.contains?.(focused)));
     if (extras) {
-      const visibleExtras = panels.filter(entry => entry.extra && !entry.panel.hidden);
-      const visiblePrimary = panels.filter(entry => !entry.extra && !entry.panel.hidden);
+      const visibleExtras = panels.filter(entry => entry.extra && !entryHidden(entry));
+      const visiblePrimary = panels.filter(entry => !entry.extra && !entryHidden(entry));
       const hasExtras = visibleExtras.length > 0;
       const hasPrimary = visiblePrimary.length > 0;
       unified = hasExtras && visiblePrimary.length < minPrimary;
@@ -82,12 +93,15 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
     if (available.some(entry => entry.id === selected && !entry.extra)) lastPrimary = selected;
     for (const entry of panels) {
       const active = visible(entry) && entry.id === selected;
-      entry.button.hidden = !!entry.panel.hidden;
+      entry.button.hidden = entryHidden(entry);
       entry.button.tabIndex = active ? 0 : -1;
       entry.button.setAttribute('aria-selected', String(active));
-      entry.panel.dataset.tabActive = String(active);
-      entry.panel.setAttribute('aria-hidden', String(!active));
-      entry.panel.open = active;
+      for (const panel of entry.members) {
+        const panelActive = active && !panel.hidden;
+        panel.dataset.tabActive = String(panelActive);
+        panel.setAttribute('aria-hidden', String(!panelActive));
+        panel.open = panelActive;
+      }
     }
     nav.hidden = available.length === 0;
     const lostOwner=owner&&(!visible(owner)||(owner.panel.contains?.(focused)&&owner.id!==selected));
@@ -96,10 +110,10 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
     }
   }
   function select(id, {focus = false} = {}) {
-    const entry = panels.find(item => item.id === id && !item.panel.hidden);
+    const entry = panels.find(item => owns(item, id) && !entryHidden(item));
     if (!entry) return false;
     if (extras && entry.extra && !unified) userExpanded = true;
-    selected = id;
+    selected = entry.id;
     sync();
     if (focus) entry.button.focus();
     return true;
@@ -107,7 +121,7 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
   // Capability and scope changes use hidden independently of tab selection.
   const observer = typeof globalThis.MutationObserver === 'function'
     ? new globalThis.MutationObserver(sync) : null;
-  for (const entry of panels) observer?.observe(entry.panel, {attributes: true, attributeFilter: ['hidden']});
+  for (const entry of panels) for (const panel of entry.members) observer?.observe(panel, {attributes: true, attributeFilter: ['hidden']});
   sync();
   return {sync, select, selected: () => selected};
 }

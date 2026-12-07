@@ -202,9 +202,9 @@ test('title badge, selected session row and activity agree across failure, newer
 test('activity markup stays outside transcript scrolling and avoids per-second live announcements',()=>{
   const html=readFileSync(new URL('../../static/index.html',import.meta.url),'utf8');
   const css=readFileSync(new URL('../../static/styles.css',import.meta.url),'utf8');
-  const start=html.indexOf('<div id="run-activity"'),end=html.indexOf('<details id="task-plan-bar"');
-  assert.ok(start>0&&end>start);
-  assert.match(html.slice(0,start),/class="conversation-stage"><div class="conversation-scroll" id="conversation-scroll"[^]*id="transcript-status"[^]*<\/p><\/div><\/div>\s*$/);
+  const scrollStart=html.indexOf('id="conversation-scroll"'),start=html.indexOf('<div id="run-activity"'),end=html.indexOf('<p id="transcript-status"');
+  assert.ok(scrollStart>0&&start>scrollStart&&end>start,'run activity sits at transcript bottom (display-only, outside model context)');
+  assert.ok(html.indexOf('<p id="run-failure-notice"',start)>start&&html.indexOf('<p id="run-failure-notice"',start)<end);
   const markup=html.slice(start,end);
   assert.match(markup,/id="run-activity-icon"[^>]*aria-hidden="true"/);
   assert.match(markup,/id="run-activity-label"[^>]*role="status"[^>]*aria-live="polite"/);

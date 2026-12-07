@@ -60,10 +60,13 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   beforeSelect:checkWorkspaceSwitch,onSelect:switchWorkspace,onError:error=>{if(error.status===401)onError(error);},
   defaultTitle:defaultSessionTitle,onListChange:()=>syncWorkbenchChrome(),onSessionsChange:(workspaceId,sessions)=>{
     if(state.authenticated&&state.workspaceId===workspaceId){state.sessions=sessions;historyGrants.render();}
-  }}).bind();
+  },
+  onSessionArchive:()=>actions.lifecycle('archive'),
+  onSessionStop:()=>actions.stop('immediate'),
+  isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id}).bind();
 let rendering=false;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();kbModelGrants.render();jobs.render();automations.render();progress.render();goal.render();plan.sync();blackboard.sync();usage.render();settings.sync();syncTeam();syncInspectorHint();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();kbModelGrants.render();jobs.render();automations.render();progress.render();goal.render();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
 function onError(error,target='chat-status',{login=false}={}){
   const node=$(target);
   if(node)node.title=errorDiagnostic(error);
@@ -493,13 +496,16 @@ $('inspector-toggle').onclick=()=>{
 };
 $('inspector-close').onclick=closeInspector;
 const inspectorTabs=createPanelTabs($('inspector-nav'), [
-  {id:'model-panel',label:'模型'}, {id:'session-team-panel',label:'团队'},
-  {id:'goal-panel',label:'目标'}, {id:'task-panel',label:'任务'}, {id:'blackboard-panel',label:'大黑板'}, {id:'authorization-panel',label:'授权'},
-  {id:'approvals-panel',label:'审批',extra:true}, {id:'activity-details',label:'活动',extra:true},
-  {id:'usage-panel',label:'用量',extra:true},
-  {id:'history-panel',label:'历史搜索',extra:true}, {id:'management-panel',label:'会话管理',extra:true},
-  {id:'export-panel',label:'导出与回放',extra:true},
-  {id:'automations-panel',label:'自动化',extra:true}, {id:'progress-panel',label:'进度看板',extra:true},
+  {id:'task-panel',label:'任务'},
+  {id:'goal-panel',ids:['goal-panel','progress-panel'],label:'目标'},
+  {id:'blackboard-panel',label:'大黑板'},
+  {id:'session-team-panel',label:'团队'},
+  {id:'usage-panel',label:'用量'},
+  {id:'activity-details',ids:['activity-details','approvals-panel'],label:'运行',extra:true},
+  {id:'authorization-panel',label:'授权',extra:true},
+  {id:'history-panel',label:'搜索',extra:true},
+  {id:'automations-panel',label:'自动化',extra:true},
+  {id:'management-panel',ids:['management-panel','export-panel','model-panel'],label:'会话',extra:true},
 ], {more:$('inspector-more'),fallback:$('inspector-close'),minPrimary:2});
 function syncInspectorHint(){
   const hint=$('inspector-session-hint');
@@ -651,6 +657,89 @@ $('delete-cancel-btn').onclick=()=>{$('delete-confirm').hidden=true;$('delete-bt
 $('model-provider').onchange=()=>{state.modelDirty=true;workspace.models();};$('model-select').onchange=()=>{state.modelDirty=true;};
 $('model-refresh-catalog-btn').onclick=loadCatalog;$('model-save-btn').onclick=actions.model;$('model-probe-btn').onclick=actions.probe;
 $('thinking-level').onchange=thinking.change;$('thinking-read-btn').onclick=thinking.read;$('thinking-save-btn').onclick=thinking.save;
+function syncComposerModelBar(){
+  const bar=$('composer-model-bar'),modelSel=$('composer-model-select'),thinkSel=$('composer-thinking-select');
+  if(!bar||!modelSel||!thinkSel)return;
+  const session=state.session,providers=Object.entries(state.catalog?.providers??{}).filter(([,p])=>p&&p.enabled!==false);
+  const binding=state.data?.metadata?.selection??state.data?.configuration?.selection;
+  const items=[];
+  for(const [pid,p] of providers){
+    for(const [mid,m] of Object.entries(p.models??{}).slice(0,300)){
+      if(m?.enabled===false)continue;
+      items.push({pid,mid,label:m?.label||mid,providerLabel:p.label||pid});
+    }
+  }
+  const hasBinding=!!(binding?.provider_id&&binding?.model_id);
+  const keyOf=(pid,mid)=>pid+'\0'+mid;
+  const activeKey=hasBinding?keyOf(binding.provider_id,binding.model_id):'';
+  const show=!!session&&(items.length>0||hasBinding);
+  bar.hidden=!show;
+  if(!show)return;
+  const sig=JSON.stringify([providers.length>1,activeKey,items.map(i=>[i.pid,i.mid,i.label])]);
+  if(modelSel.dataset.sig!==sig){
+    modelSel.dataset.sig=sig;
+    const nodes=[];
+    if(!activeKey){
+      const ph=document.createElement('option');ph.value='';ph.textContent='选择模型';nodes.push(ph);
+    }else if(!items.some(i=>keyOf(i.pid,i.mid)===activeKey)){
+      const cur=document.createElement('option');cur.value=activeKey;cur.textContent=binding.model_id;nodes.push(cur);
+    }
+    if(providers.length>1){
+      const grouped=new Map();
+      for(const it of items){
+        if(!grouped.has(it.pid))grouped.set(it.pid,{label:it.providerLabel,list:[]});
+        grouped.get(it.pid).list.push(it);
+      }
+      for(const group of grouped.values()){
+        const og=document.createElement('optgroup');og.label=group.label;
+        for(const it of group.list){
+          const o=document.createElement('option');o.value=keyOf(it.pid,it.mid);o.textContent=it.label;og.append(o);
+        }
+        nodes.push(og);
+      }
+    }else{
+      for(const it of items){
+        const o=document.createElement('option');o.value=keyOf(it.pid,it.mid);o.textContent=it.label;nodes.push(o);
+      }
+    }
+    modelSel.replaceChildren(...nodes);
+  }
+  if(modelSel.value!==activeKey)modelSel.value=activeKey;
+  modelSel.disabled=!state.capabilities.has('session.model.select')||$('model-save-btn')?.disabled||state.busy.has('action');
+  modelSel.title=hasBinding?binding.provider_id+' / '+binding.model_id:'切换当前会话模型';
+  const srcThink=$('thinking-level');
+  const opts=[...(srcThink?.options??[])];
+  const thinkVisible=!!srcThink&&!srcThink.disabled&&opts.length>1;
+  thinkSel.hidden=!thinkVisible;
+  if(thinkVisible){
+    const tSig=JSON.stringify(opts.map(o=>[o.value,o.textContent,o.disabled]));
+    if(thinkSel.dataset.sig!==tSig){
+      thinkSel.dataset.sig=tSig;
+      thinkSel.replaceChildren(...opts.map(o=>{
+        const c=document.createElement('option');c.value=o.value;c.textContent=o.textContent;c.disabled=o.disabled;return c;
+      }));
+    }
+    if(thinkSel.value!==srcThink.value)thinkSel.value=srcThink.value;
+    thinkSel.disabled=srcThink.disabled||state.busy.has('action');
+  }
+}
+if($('composer-model-select'))$('composer-model-select').onchange=async()=>{
+  const raw=$('composer-model-select').value;
+  if(!raw||!raw.includes('\0'))return;
+  const [pid,mid]=raw.split('\0');
+  $('model-provider').value=pid;workspace.models();$('model-select').value=mid;state.modelDirty=true;
+  await actions.model();
+  if($('model-status')?.classList?.contains('is-error'))status('chat-status',$('model-status').textContent,'is-error');
+  syncComposerModelBar();
+};
+if($('composer-thinking-select'))$('composer-thinking-select').onchange=async()=>{
+  const src=$('thinking-level');if(!src)return;
+  src.value=$('composer-thinking-select').value;
+  thinking.change();
+  await thinking.save();
+  if($('thinking-status')?.classList?.contains('is-error'))status('chat-status',$('thinking-status').textContent,'is-error');
+  syncComposerModelBar();
+};
 const appMenu=createAppMenu({onSettings:()=>settings.open(),onReconnect:()=>{
   if(workbenchHydrating)return;
   if(state.workbench){

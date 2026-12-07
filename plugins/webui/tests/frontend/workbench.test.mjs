@@ -121,6 +121,7 @@ function picker(client,{beforeSelect=()=>{},newOperation=()=>S}={},viewOptions={
     Object.defineProperty(node,'firstElementChild',{get(){return this.childNodes[0];}});node.removeAttribute=key=>delete node.attributes[key];
     node.remove=()=>{const list=nodes.get('workbench-list');if(list)list.childNodes=list.childNodes.filter(child=>child!==node);};return node;
   }};
+  doc.body=doc.createElement('body');
   const get=id=>doc.getElementById(id);const dialog=get('workbench-directory-dialog');dialog.showModal=()=>{dialog.open=true;};dialog.close=()=>{dialog.open=false;dialog.dispatch('close');};
   const view=createWorkbenchView({document:doc,clock,newOperation,client:{open:async id=>row(id),directorySessions:async()=>null,activity:async()=>new Set(),
     sessions:async()=>({sessions:[],has_more:false,next_cursor:null}),...client},live:()=>state.live,beforeSelect,onSelect:(row,sid,options)=>selected.push(options.manage?[row.id,sid,'manage']:[row.id,sid]),...viewOptions}).bind();
@@ -499,4 +500,44 @@ test('workspace search hides non-matching branches without re-creating them', as
   assert.ok(branches.every(branch => !branch.hidden));
   assert.equal(f.get('workbench-empty').hidden, true);
   assert.equal(f.get('workbench-list').children, branches);
+});
+
+test('session row menu exposes copy-id, archive, and stop disabled when stopped', async () => {
+  const archived = [], stopped = [];
+  let running = new Set();
+  const f = picker({
+    list: async () => [row(A)],
+    open: async () => row(A),
+    sessions: async () => ({sessions: [{id: S, title: 'demo'}], next_cursor: null, has_more: false}),
+    activity: async () => running,
+    archiveSession: async (wid, sid, op) => { archived.push({wid, sid, op}); return {}; },
+    stopSession: async (wid, sid, mode) => { stopped.push({wid, sid, mode}); return {}; },
+  });
+  f.view.initialize([row(A)], row(A)); await settle();
+  const menuBtn = descendants(f.get('workbench-list')).find(node => node.dataset.sessionMenu === S);
+  assert.ok(menuBtn, 'session row must expose a menu trigger');
+  assert.equal(menuBtn.getAttribute('aria-haspopup'), 'menu');
+  menuBtn.onclick();
+  const menu = descendants(f.doc.body).find(node => node.className.includes('workbench-session-menu'));
+  assert.ok(menu && !menu.hidden);
+  const [copyItem, archiveItem, stopItem] = menu.childNodes;
+  assert.equal(copyItem.dataset.sessionAction, 'copy-id');
+  assert.equal(copyItem.title, S);
+  assert.equal(archiveItem.dataset.sessionAction, 'archive');
+  assert.equal(archiveItem.disabled, false);
+  assert.equal(stopItem.dataset.sessionAction, 'stop');
+  assert.equal(stopItem.disabled, true, 'stop must be disabled when session is not running');
+
+  running = new Set([S]);
+  await f.view.refreshActivity();
+  assert.equal(stopItem.disabled, false, 'stop becomes enabled when session is running');
+  await stopItem.onclick();
+  assert.deepEqual(stopped, [{wid: A, sid: S, mode: 'immediate'}]);
+  assert.equal(menu.hidden, true);
+
+  menuBtn.onclick();
+  await archiveItem.onclick();
+  assert.equal(archived.length, 1);
+  assert.equal(archived[0].wid, A);
+  assert.equal(archived[0].sid, S);
 });

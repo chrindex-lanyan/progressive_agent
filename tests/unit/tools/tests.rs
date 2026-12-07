@@ -856,7 +856,12 @@ try:
     raise AssertionError('outside symlink was writable')
 except OSError:
     pass
-assert not pathlib.Path('/proc/self/environ').exists()
+# The private PID-namespace procfs is intentional: PATH-invoked tools use
+# /proc/self/exe to find their install prefix. It must expose only this
+# process and the cleared environment, never host credentials.
+assert pathlib.Path('/proc/self/exe').exists()
+environ = pathlib.Path('/proc/self/environ').read_bytes()
+assert b'OPENAI_API_KEY' not in environ and b'SSH_AUTH_SOCK' not in environ
 assert os.environ['HOME'] == '/tmp/home'
 assert os.environ['PATH'] == '/usr/bin:/bin'
 assert not any(k in os.environ for k in ('SSH_AUTH_SOCK', 'OPENAI_API_KEY', 'HTTP_PROXY'))

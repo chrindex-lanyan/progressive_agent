@@ -155,6 +155,11 @@ fn base() -> Result<std::process::Command, ToolError> {
         "/lib32",
         "--dev",
         "/dev",
+        // argv[0] resolved through PATH is commonly only a bare name. Tools
+        // such as xmake find their install prefix through /proc/self/exe;
+        // without a private procfs they exit silently before printing help.
+        "--proc",
+        "/proc",
         "--tmpfs",
         "/tmp",
         "--dir",
@@ -327,6 +332,22 @@ mod probe_tests {
             assert_eq!(has_arg("BASH_ENV"), bash, "{scope:?}");
             assert_eq!(has_arg("--ro-bind-fd"), view, "{scope:?}");
         }
+    }
+
+    #[test]
+    fn workspace_sandbox_mounts_procfs_for_argv0_resolution() {
+        if !available() {
+            eprintln!("Bubblewrap unavailable: skipping private procfs test");
+            return;
+        }
+        let mut command = base().unwrap();
+        command.args(["--", "/usr/bin/bash", "-c", "test -e /proc/self/exe"]);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "private procfs missing: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

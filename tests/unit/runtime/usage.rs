@@ -615,3 +615,32 @@ fn cache_rate_pairs_counts_per_response_without_diluting_missing_reports() {
         json!({"cached_tokens":40,"prompt_tokens":150})
     );
 }
+
+#[test]
+fn auxiliary_responses_do_not_overwrite_last_main_prompt_tokens() {
+    let mut summary = response(
+        2,
+        "summary",
+        None,
+        Some(json!({"prompt_tokens": 500, "completion_tokens": 100, "total_tokens": 600})),
+    );
+    summary.payload["purpose"] = json!("context_summary");
+    let projected = project(
+        &[
+            response(
+                1,
+                "main-1",
+                None,
+                Some(
+                    json!({"prompt_tokens": 100_000, "completion_tokens": 200, "total_tokens": 100_200}),
+                ),
+            ),
+            summary,
+        ],
+        &configuration(Some(1_000_000), "declared"),
+        &RuntimeSettings::default(),
+    );
+    assert_eq!(projected["totals"]["prompt_tokens"], 100_500);
+    assert_eq!(projected["budget"]["last_prompt_tokens"], 100_000);
+    assert_eq!(projected["budget"]["remaining_context_tokens"], 900_000);
+}

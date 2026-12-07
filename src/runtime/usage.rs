@@ -64,9 +64,20 @@ pub(super) fn project(
         let request_duration_ms =
             request_duration_ms(&event.payload, &request_timestamps, &event.created_at);
         let usage = event.payload.get("usage").and_then(Value::as_object);
+        let is_main = event
+            .payload
+            .get("purpose")
+            .and_then(Value::as_str)
+            .is_none_or(|purpose| purpose == "main");
         totals.begin_event();
         if let Some(usage) = usage {
-            totals.observe(usage, &mut last_prompt_tokens);
+            let mut ignored = None;
+            let prompt_slot = if is_main {
+                &mut last_prompt_tokens
+            } else {
+                &mut ignored
+            };
+            totals.observe(usage, prompt_slot);
         }
         if !totals.observed_this_event {
             missing_usage = missing_usage.saturating_add(1);

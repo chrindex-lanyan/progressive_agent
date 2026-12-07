@@ -171,6 +171,15 @@ impl ProviderRegistry {
         let mut registry = Self::from_legacy(config, client);
         if let Some(budget) = budget {
             registry.catalog = registry.catalog.with_legacy_budget(budget);
+            if let Some(selection) = registry.catalog.default.as_ref()
+                && let Ok(resolved) = registry.catalog.resolve(selection)
+                && let Ok(mut clients) = registry.clients.lock()
+                && let Some(cached) =
+                    clients.get_mut(&cache_key(selection, CredentialFingerprint::Environment))
+                && let Ok(updated) = cached.with_generation_config(resolved.config)
+            {
+                *cached = Arc::new(updated);
+            }
         }
         registry
     }

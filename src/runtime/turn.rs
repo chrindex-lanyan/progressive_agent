@@ -998,8 +998,9 @@ impl RuntimeService {
         step: &Step,
         auxiliary: &[Value],
         manual_consumed: &mut bool,
-        overflow_recovery: bool,
+        overflow_failed_bytes: Option<u64>,
     ) -> Result<Option<PendingCompaction>, RpcError> {
+        let overflow_recovery = overflow_failed_bytes.is_some();
         let settings = &step.settings.compaction;
         let main_view = if settings.enabled {
             let view = self.main_view(session, Some((run, step))).await?;
@@ -1108,7 +1109,7 @@ impl RuntimeService {
             // Manual compaction with a fitting raw request (or L1 disabled)
             // skips L1 and asks L2 to summarize the oldest legal prefix. If L2
             // cannot be produced, the untouched raw request is the fallback.
-            let (sources, _) = self
+            let (sources, _, _) = self
                 .l1_plan(
                     session,
                     step,
@@ -1146,201 +1147,276 @@ impl RuntimeService {
                     failure,
                     manual,
                     non_blocking,
+                    false,
                     overflow_recovery,
+                    2,
                 )
                 .await;
         }
-        let (sources, draft) = self
-            .l1_plan(
-                session,
-                step,
-                &ids,
-                &history,
-                &view,
-                settings,
-                keep_recent_messages,
-                settings.l2_enabled.then(|| budget.summary_input_budget()),
-            )
-            .await?;
-        let l1 = L1Parts {
-            applied: draft
-                .as_ref()
-                .map_or(0, |draft| draft.transforms.len() as u32),
-            replaced_bytes: draft.as_ref().map_or(0, |draft| draft.replaced_bytes),
-            candidates: draft.as_ref().map_or(0, |draft| draft.candidates),
-            transforms: draft
-                .as_ref()
-                .map(|draft| draft.transforms.clone())
-                .unwrap_or_default(),
-            skipped: draft
-                .as_ref()
-                .map(|draft| draft.skipped.clone())
-                .unwrap_or_default(),
-            replacements: draft
-                .as_ref()
-                .map(|draft| {
-                    draft
-                        .replacements
-                        .iter()
-                        .map(|replacement| {
-                            (replacement.target_event_id, replacement.content.clone())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            keep_recent_messages,
-        };
-        let mut transformed = view;
-        if let Some(draft) = &draft
-            && draft.apply(&mut transformed, &ids).is_err()
-        {
-            if non_blocking {
-                return Ok(None);
-            }
-            return self.block_context(session, failure, base_detail).await;
-        }
-        let (after_bytes, after_estimate) = match Self::measure_main_body(
-            step,
-            &mut transformed,
-            &prefix.tools,
-            auxiliary,
-            prefix.failure_reminder.as_ref(),
-        ) {
-            Ok(value) => value,
-            Err(_) if non_blocking => return Ok(None),
-            Err(_) => return self.block_context(session, failure, base_detail).await,
-        };
-        if Self::gate_failure(step, after_bytes).is_some() {
-            if !settings.l2_enabled {
-                if non_blocking {
-                    return Ok(None);
-                }
-                let mut detail = base_detail.clone();
-                detail["after_body_bytes"] = json!(after_bytes as u64);
-                detail["after_estimate_tokens"] = json!(after_estimate as u64);
-                detail["l2"] = json!({"stage":"disabled"});
-                return self
-                    .block_context_with_reason(session, failure, "l2_disabled", detail)
-                    .await;
-            }
-            return self
-                .prepare_l2(
+        let requests_before = self
+            .lock()
+            .sessions
+            .get(&session)
+            .and_then(|state| state.owner.as_ref())
+            .map_or(0, |owner| owner.requests);
+        let mut use_l2_pins = settings.l2_enabled;
+        let mut pass_history = history;
+        let mut pass_view = view;
+        loop {
+            let (sources, draft, pinned_evicted) = self
+                .l1_plan(
                     session,
-                    run,
                     step,
-                    &prefix,
                     &ids,
-                    history,
-                    &sources,
-                    transformed,
-                    &l1,
-                    auxiliary,
-                    body_bytes,
-                    estimate,
-                    failure,
-                    manual,
-                    non_blocking,
-                    overflow_recovery,
-                )
-                .await;
-        }
-        if settings.l2_enabled
-            && (manual
-                || overflow_recovery
-                || (raw_fits && Self::compaction_pressure(step, after_bytes).0))
-        {
-            let pending = self
-                .prepare_l2(
-                    session,
-                    run,
-                    step,
-                    &prefix,
-                    &ids,
-                    history,
-                    &sources,
-                    transformed,
-                    &l1,
-                    auxiliary,
-                    body_bytes,
-                    estimate,
-                    failure,
-                    manual,
-                    non_blocking,
-                    overflow_recovery,
+                    &pass_history,
+                    &pass_view,
+                    settings,
+                    keep_recent_messages,
+                    use_l2_pins.then(|| budget.summary_input_budget()),
                 )
                 .await?;
-            if pending.is_some() || manual {
-                return Ok(pending);
+            // Only clone history/view if active L2 pins actually filled
+            // `max_transforms` while extra candidates existed; if pinned L1+L2
+            // cannot admit the gate (e.g. JSON double-escaping or parallel
+            // multi-tool groups), retry once with pure unpinned top-K before
+            // pausing with `context_blocked`.
+            let can_retry_unpinned = use_l2_pins && pinned_evicted;
+            let saved_for_unpinned = if can_retry_unpinned {
+                Some((pass_history.clone(), pass_view.clone()))
+            } else {
+                None
+            };
+            let pass_non_blocking = non_blocking || can_retry_unpinned;
+            let spent = self
+                .lock()
+                .sessions
+                .get(&session)
+                .and_then(|state| state.owner.as_ref())
+                .map_or(0, |owner| owner.requests.saturating_sub(requests_before));
+            let max_new_summaries = 2u8.saturating_sub(u8::try_from(spent).unwrap_or(2));
+            let l1 = L1Parts {
+                applied: draft
+                    .as_ref()
+                    .map_or(0, |draft| draft.transforms.len() as u32),
+                replaced_bytes: draft.as_ref().map_or(0, |draft| draft.replaced_bytes),
+                candidates: draft.as_ref().map_or(0, |draft| draft.candidates),
+                transforms: draft
+                    .as_ref()
+                    .map(|draft| draft.transforms.clone())
+                    .unwrap_or_default(),
+                skipped: draft
+                    .as_ref()
+                    .map(|draft| draft.skipped.clone())
+                    .unwrap_or_default(),
+                replacements: draft
+                    .as_ref()
+                    .map(|draft| {
+                        draft
+                            .replacements
+                            .iter()
+                            .map(|replacement| {
+                                (replacement.target_event_id, replacement.content.clone())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                keep_recent_messages,
+            };
+            let mut transformed = pass_view;
+            let mut pass_pending: Option<PendingCompaction> = None;
+            let mut l1_apply_ok = true;
+            if let Some(draft) = &draft
+                && draft.apply(&mut transformed, &ids).is_err()
+            {
+                if !pass_non_blocking {
+                    return self.block_context(session, failure, base_detail).await;
+                }
+                l1_apply_ok = false;
             }
-        }
-        let Some(draft) = draft else {
-            if non_blocking {
+            if l1_apply_ok {
+                let measured = match Self::measure_main_body(
+                    step,
+                    &mut transformed,
+                    &prefix.tools,
+                    auxiliary,
+                    prefix.failure_reminder.as_ref(),
+                ) {
+                    Ok(value) => Some(value),
+                    Err(_) if pass_non_blocking => None,
+                    Err(_) => return self.block_context(session, failure, base_detail).await,
+                };
+                if let Some((after_bytes, after_estimate)) = measured {
+                    if Self::gate_failure(step, after_bytes).is_some() {
+                        if !settings.l2_enabled {
+                            if !pass_non_blocking {
+                                let mut detail = base_detail.clone();
+                                detail["after_body_bytes"] = json!(after_bytes as u64);
+                                detail["after_estimate_tokens"] = json!(after_estimate as u64);
+                                detail["l2"] = json!({"stage":"disabled"});
+                                return self
+                                    .block_context_with_reason(
+                                        session,
+                                        failure,
+                                        "l2_disabled",
+                                        detail,
+                                    )
+                                    .await;
+                            }
+                        } else {
+                            pass_pending = self
+                                .prepare_l2(
+                                    session,
+                                    run,
+                                    step,
+                                    &prefix,
+                                    &ids,
+                                    pass_history,
+                                    &sources,
+                                    transformed,
+                                    &l1,
+                                    auxiliary,
+                                    body_bytes,
+                                    estimate,
+                                    failure,
+                                    manual,
+                                    non_blocking,
+                                    can_retry_unpinned,
+                                    overflow_recovery,
+                                    max_new_summaries,
+                                )
+                                .await?;
+                        }
+                    } else {
+                        let mut skip_l1_only = false;
+                        if settings.l2_enabled
+                            && (manual
+                                || overflow_recovery
+                                || (raw_fits && Self::compaction_pressure(step, after_bytes).0))
+                        {
+                            let pending = self
+                                .prepare_l2(
+                                    session,
+                                    run,
+                                    step,
+                                    &prefix,
+                                    &ids,
+                                    pass_history,
+                                    &sources,
+                                    transformed,
+                                    &l1,
+                                    auxiliary,
+                                    body_bytes,
+                                    estimate,
+                                    failure,
+                                    manual,
+                                    non_blocking,
+                                    can_retry_unpinned,
+                                    overflow_recovery,
+                                    max_new_summaries,
+                                )
+                                .await?;
+                            let accepted = pending.as_ref().is_some_and(|p| {
+                                overflow_failed_bytes
+                                    .is_none_or(|limit| p.plan.gate.after_body_bytes < limit)
+                            });
+                            if accepted || manual {
+                                pass_pending = pending;
+                                skip_l1_only = true;
+                            }
+                        }
+                        if !skip_l1_only {
+                            if let Some(draft) = draft {
+                                // Record the effective total context window so `input_limit_bytes`
+                                // deducts output_reserve_tokens + 256 and matches `main_strict_limit()`.
+                                let gate = crate::compaction::PlanGate {
+                                    input_limit_bytes: budget.main_strict_limit(),
+                                    budget_tokens: budget.effective_window(),
+                                    window_tokens: u64::from(budget.model_window),
+                                    output_reserve_tokens: u64::from(budget.output_reserve),
+                                    before_body_bytes: body_bytes as u64,
+                                    after_body_bytes: after_bytes as u64,
+                                    before_estimate_tokens: estimate as u64,
+                                    after_estimate_tokens: after_estimate as u64,
+                                    estimator: crate::compaction::ESTIMATOR.into(),
+                                    window_fallback: None,
+                                };
+                                let contract = crate::compaction::chat_completions_v1();
+                                let replacements = l1.replacements;
+                                let plan = match draft.into_plan(
+                                    &contract,
+                                    crate::compaction::PlanMeta {
+                                        created_at: now(),
+                                        gate,
+                                    },
+                                ) {
+                                    Ok(plan) => Some(plan),
+                                    Err(_) if pass_non_blocking => None,
+                                    Err(error) => {
+                                        return self
+                                            .block_context(
+                                                session,
+                                                failure,
+                                                json!({
+                                                    "before_body_bytes": body_bytes as u64,
+                                                    "l1_error": error.code(),
+                                                }),
+                                            )
+                                            .await;
+                                    }
+                                };
+                                if let Some(plan) = plan {
+                                    let plan_bytes = match crate::compaction::encode_plan(&plan) {
+                                        Ok(bytes) => Some(bytes),
+                                        Err(_) if pass_non_blocking => None,
+                                        Err(error) => {
+                                            return self
+                                                .block_context(
+                                                    session,
+                                                    failure,
+                                                    json!({
+                                                        "before_body_bytes": body_bytes as u64,
+                                                        "l1_error": error.code(),
+                                                    }),
+                                                )
+                                                .await;
+                                        }
+                                    };
+                                    if let Some(plan_bytes) = plan_bytes {
+                                        pass_pending = Some(PendingCompaction {
+                                            plan,
+                                            plan_bytes,
+                                            replacements,
+                                            summary: None,
+                                            summary_audit: None,
+                                            prefix: prefix.clone(),
+                                        });
+                                    }
+                                }
+                            } else if !pass_non_blocking {
+                                return self.block_context(session, failure, base_detail).await;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(pending) = pass_pending
+                && overflow_failed_bytes
+                    .is_none_or(|limit| pending.plan.gate.after_body_bytes < limit)
+            {
+                return Ok(Some(pending));
+            }
+            // Do not churn the cached L2 prefix solely for soft pressure when
+            // the untouched raw request already fits the local hard gate.
+            if raw_fits && !manual && !overflow_recovery {
                 return Ok(None);
             }
-            return self.block_context(session, failure, base_detail).await;
-        };
-        // Record the effective total context window so `input_limit_bytes`
-        // deducts output_reserve_tokens + 256 and matches `main_strict_limit()`.
-        let gate = crate::compaction::PlanGate {
-            input_limit_bytes: budget.main_strict_limit(),
-            budget_tokens: budget.effective_window(),
-            window_tokens: u64::from(budget.model_window),
-            output_reserve_tokens: u64::from(budget.output_reserve),
-            before_body_bytes: body_bytes as u64,
-            after_body_bytes: after_bytes as u64,
-            before_estimate_tokens: estimate as u64,
-            after_estimate_tokens: after_estimate as u64,
-            estimator: crate::compaction::ESTIMATOR.into(),
-            window_fallback: None,
-        };
-        let contract = crate::compaction::chat_completions_v1();
-        let replacements = l1.replacements;
-        let plan = match draft.into_plan(
-            &contract,
-            crate::compaction::PlanMeta {
-                created_at: now(),
-                gate,
-            },
-        ) {
-            Ok(plan) => plan,
-            Err(_) if raw_fits => return Ok(None),
-            Err(error) => {
-                return self
-                    .block_context(
-                        session,
-                        failure,
-                        json!({
-                            "before_body_bytes": body_bytes as u64,
-                            "l1_error": error.code(),
-                        }),
-                    )
-                    .await;
-            }
-        };
-        let plan_bytes = match crate::compaction::encode_plan(&plan) {
-            Ok(bytes) => bytes,
-            Err(_) if non_blocking => return Ok(None),
-            Err(error) => {
-                return self
-                    .block_context(
-                        session,
-                        failure,
-                        json!({
-                            "before_body_bytes": body_bytes as u64,
-                            "l1_error": error.code(),
-                        }),
-                    )
-                    .await;
-            }
-        };
-        Ok(Some(PendingCompaction {
-            plan,
-            plan_bytes,
-            replacements,
-            summary: None,
-            summary_audit: None,
-            prefix,
-        }))
+            let Some((next_history, next_view)) = saved_for_unpinned else {
+                return Ok(None);
+            };
+            pass_history = next_history;
+            pass_view = next_view;
+            use_l2_pins = false;
+        }
     }
 
     fn l2_input(
@@ -1761,9 +1837,13 @@ impl RuntimeService {
         failure: GateFailure,
         manual: bool,
         fallback_raw: bool,
+        defer_block: bool,
         overflow_recovery: bool,
+        max_new_summaries: u8,
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let keep = l1.keep_recent_messages;
+        let fail_non_blocking = fallback_raw || defer_block;
+        let fail_manual = manual && !defer_block;
         let base_detail = json!({
             "before_body_bytes": before_body_bytes as u64,
             "before_estimate_tokens": before_estimate as u64,
@@ -1803,8 +1883,8 @@ impl RuntimeService {
                         failure,
                         "l2_no_legal_coverage",
                         base_detail,
-                        fallback_raw,
-                        manual,
+                        fail_non_blocking,
+                        fail_manual,
                     )
                     .await;
             }
@@ -1815,8 +1895,8 @@ impl RuntimeService {
                         failure,
                         "l2_planning_failed",
                         base_detail,
-                        fallback_raw,
-                        manual,
+                        fail_non_blocking,
+                        fail_manual,
                     )
                     .await;
             }
@@ -1833,8 +1913,8 @@ impl RuntimeService {
                         failure,
                         "l2_summary_request_invalid",
                         detail,
-                        fallback_raw,
-                        manual,
+                        fail_non_blocking,
+                        fail_manual,
                     )
                     .await;
             }
@@ -1845,8 +1925,8 @@ impl RuntimeService {
                         failure,
                         "l2_summary_input_failed",
                         base_detail,
-                        fallback_raw,
-                        manual,
+                        fail_non_blocking,
+                        fail_manual,
                     )
                     .await;
             }
@@ -1922,7 +2002,8 @@ impl RuntimeService {
         }
         let candidate = candidate.map(|(id, candidate, _)| (id, candidate));
         let required_requests = if candidate.is_some() { 1 } else { 2 };
-        if remaining_requests < required_requests {
+        if remaining_requests < required_requests || (candidate.is_none() && max_new_summaries == 0)
+        {
             let mut detail = base_detail.clone();
             detail["l2"] = json!({
                 "stage": "request_budget",
@@ -1934,8 +2015,8 @@ impl RuntimeService {
                     failure,
                     "l2_request_budget_reserved",
                     detail,
-                    fallback_raw,
-                    manual,
+                    fail_non_blocking,
+                    fail_manual,
                 )
                 .await;
         }
@@ -1981,7 +2062,14 @@ impl RuntimeService {
                             _ => "l2_summary_invalid_output",
                         };
                         return self
-                            .l2_failure(session, failure, reason, detail, fallback_raw, manual)
+                            .l2_failure(
+                                session,
+                                failure,
+                                reason,
+                                detail,
+                                fail_non_blocking,
+                                fail_manual,
+                            )
                             .await;
                     }
                 }
@@ -2012,8 +2100,8 @@ impl RuntimeService {
                         failure,
                         "l2_summary_request_invalid",
                         detail,
-                        fallback_raw,
-                        manual,
+                        fail_non_blocking,
+                        fail_manual,
                     )
                     .await;
             }
@@ -2024,6 +2112,7 @@ impl RuntimeService {
         // generated in this attempt is eligible, and only one extension is sent.
         let mut extension_retry: Option<Value> = None;
         if first_was_new
+            && max_new_summaries >= 2
             && Self::gate_failure(step, after_bytes).is_some()
             && after_bytes < before_body_bytes
         {
@@ -2168,8 +2257,8 @@ impl RuntimeService {
                             after_failure,
                             "l2_summary_insufficient",
                             detail,
-                            fallback_raw,
-                            manual,
+                            fail_non_blocking,
+                            fail_manual,
                         )
                         .await;
                 }
@@ -2274,8 +2363,8 @@ impl RuntimeService {
                         failure,
                         "l2_plan_invalid",
                         detail,
-                        fallback_raw,
-                        manual,
+                        fail_non_blocking,
+                        fail_manual,
                     )
                     .await;
             }
@@ -2347,13 +2436,22 @@ impl RuntimeService {
         }) else {
             return Ok(None);
         };
-        let bytes = self
-            .db(move |store| store.read_asset(&reference).map(|b| (b, reference.sha256)))
-            .await?;
-        if digest(&bytes.0) != bytes.1 {
+        let (bytes, expected_sha256, expected_bytes) = match self
+            .db(move |store| {
+                store
+                    .read_asset(&reference)
+                    .map(|b| (b, reference.sha256, reference.bytes))
+            })
+            .await
+        {
+            Ok(loaded) => loaded,
+            Err(error) if error.code == STORAGE_ERROR || self.is_poisoned() => return Err(error),
+            Err(_) => return Ok(None),
+        };
+        if bytes.len() as u64 != expected_bytes || digest(&bytes) != expected_sha256 {
             return Ok(None);
         }
-        let Ok(plan) = crate::compaction::decode_plan(&bytes.0) else {
+        let Ok(plan) = crate::compaction::decode_plan(&bytes) else {
             return Ok(None);
         };
         let Some(l2) = plan.l2 else {
@@ -2395,6 +2493,7 @@ impl RuntimeService {
         (
             Vec<crate::compaction::MessageSource>,
             Option<crate::compaction::L1Draft>,
+            bool,
         ),
         RpcError,
     > {
@@ -2464,7 +2563,7 @@ impl RuntimeService {
         let contract = crate::compaction::chat_completions_v1();
         let mut limits = settings.l1_limits();
         limits.keep_recent_messages = keep_recent_messages;
-        const ENTRY_WRAPPER_MARGIN_BYTES: usize = 256;
+        const ENTRY_WRAPPER_MARGIN_BYTES: usize = 512;
         let (pinned, oversized_limit) = match l2_pin_budget {
             Some(summary_budget) if summary_budget > ENTRY_WRAPPER_MARGIN_BYTES => {
                 match self.latest_l2_pinned_l1(history, step).await? {
@@ -2492,7 +2591,12 @@ impl RuntimeService {
             oversized_limit,
         )
         .unwrap_or_default();
-        Ok((sources, draft))
+        let pinned_evicted = !pinned.is_empty()
+            && draft.as_ref().is_some_and(|draft| {
+                draft.transforms.len() == limits.max_transforms
+                    && (draft.candidates as usize) > draft.transforms.len()
+            });
+        Ok((sources, draft, pinned_evicted))
     }
 
     pub(super) async fn snapshot_main(
@@ -2523,7 +2627,7 @@ impl RuntimeService {
                     step,
                     auxiliary.as_deref().unwrap_or_default(),
                     &mut manual_consumed,
-                    false,
+                    None,
                 )
                 .await;
             #[cfg(all(test, target_os = "linux"))]
@@ -2592,16 +2696,17 @@ impl RuntimeService {
     /// Attempts at most one bounded compaction and replacement frozen main
     /// snapshot after a provider returns structured `context_window_exceeded`.
     /// Never consumes `input_ids` or queued `/compact`, never pauses the session
-    /// with `context_blocked`, and only publishes a snapshot strictly smaller
-    /// than `failed_snapshot`.
+    /// with `context_blocked`, never duplicates already-committed wake/interval
+    /// reminders (which already live in `history` via `reminder.injected`),
+    /// clears an already-started `help_reminder` so `failure_reminder` replay
+    /// stays valid, and only publishes a snapshot strictly smaller than
+    /// `failed_snapshot`.
     pub(super) async fn snapshot_main_for_overflow(
         &self,
         session: Uuid,
         run: Uuid,
-        step: &Step,
+        step: &mut Step,
         failed_snapshot: &(Uuid, Value),
-        auxiliary: Option<Vec<Value>>,
-        reminder: Option<Value>,
     ) -> Result<Option<(Uuid, Value)>, RpcError> {
         let settings = &step.settings.compaction;
         if !settings.enabled || (!settings.l1_enabled && !settings.l2_enabled) {
@@ -2625,6 +2730,9 @@ impl RuntimeService {
         if remaining_requests < 1 {
             return Ok(None);
         }
+        // `snapshot #1` already emitted `model.request.started`, which marks
+        // this consecutive-failure streak as reminded in `failure_reminder::state`.
+        step.help_reminder = None;
         let failed_body_bytes = encode(&failed_snapshot.1)?.len() as u64;
         let mut manual_consumed = false;
         let prepared = match self
@@ -2632,9 +2740,9 @@ impl RuntimeService {
                 session,
                 run,
                 step,
-                auxiliary.as_deref().unwrap_or_default(),
+                &[],
                 &mut manual_consumed,
-                true,
+                Some(failed_body_bytes),
             )
             .await
         {
@@ -2660,8 +2768,8 @@ impl RuntimeService {
                 step,
                 "main",
                 Vec::new(),
-                auxiliary,
-                reminder,
+                None,
+                None,
                 Some(&pending),
             )
             .await
@@ -2701,7 +2809,7 @@ impl RuntimeService {
         auxiliary: &[Value],
         manual_started: &mut bool,
     ) -> Result<Option<PendingCompaction>, RpcError> {
-        self.prepare_main_request_plan(session, run, step, auxiliary, manual_started, false)
+        self.prepare_main_request_plan(session, run, step, auxiliary, manual_started, None)
             .await
     }
 

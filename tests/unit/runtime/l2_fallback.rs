@@ -2942,3 +2942,333 @@ async fn provider_overflow_skips_same_step_candidate_when_coverage_cannot_grow()
         true
     );
 }
+
+#[tokio::test]
+async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() {
+    let f = fixture(
+        vec![
+            calls(&[
+                ("s1", "file.list", json!({"path":"small1","limit":256})),
+                ("s2", "file.list", json!({"path":"small2","limit":256})),
+            ]),
+            text("small done"),
+            l2_reply("pinned prefix with small1 and small2"),
+            text("turn2 done"),
+            calls(&[
+                ("b1", "file.list", json!({"path":"big1","limit":256})),
+                ("b2", "file.list", json!({"path":"big2","limit":256})),
+            ]),
+            text("big listed"),
+            // Turn 4: Pass 1 (pinned) can extend over tiny messages before the
+            // parallel pair, then fails gate because big1+big2 exceed the
+            // 120K summary budget; Pass 2 (unpinned, capped to remaining 1 new
+            // summary) truncates big1 & big2 and succeeds within <= 2 summaries.
+            l2_reply("pass1 pinned extension before blocked pair"),
+            l2_reply("pass2 unpinned summary after truncating big1 and big2"),
+            text("turn4 succeeded without deadlock"),
+        ],
+        RuntimeSettings {
+            max_requests: 4,
+            context_budget_tokens: Some(400_000),
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_max_transforms: 2,
+                l1_min_result_bytes: 2_048,
+                l1_preview_bytes: 2_048,
+                l1_min_savings_bytes: 1_024,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    for (name, count, len) in [
+        ("small1", 40usize, 150usize),
+        ("small2", 40, 150),
+        ("big1", 256, 200),
+        ("big2", 256, 200),
+    ] {
+        let dir = f.workspace.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        for idx in 0..count {
+            std::fs::write(dir.join(format!("{idx:04}-{}", "f".repeat(len))), b"").unwrap();
+        }
+    }
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime.activate();
+
+    // Turn 1: fills both L1 slots (l1_max_transforms = 2) with small1 & small2 (~7 KB each).
+    context_turn(&f, "list small pair", false).await;
+    // Turn 2: lower operator_cap to 175K so L2 summarizes small1 + small2 + a + b.
+    let mut cap175 = f.runtime.live_settings();
+    cap175.context_budget_tokens = Some(175_000);
+    f.runtime.install_runtime_settings(cap175);
+    for content in ["a".repeat(80_000), "b".repeat(70_000), "recent".into()] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    context_turn(&f, "trigger initial l2", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    // Temporarily widen cap for Turn 3 so both ~70 KB parallel tool results fit
+    // while still inside keep_recent_messages = 2.
+    let mut wide = f.runtime.live_settings();
+    wide.context_budget_tokens = Some(400_000);
+    f.runtime.install_runtime_settings(wide);
+    context_turn(&f, "list big pair", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let summaries_before_turn4 = events(&f)
+        .await
+        .into_iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
+        .count();
+
+    // Tighten budget to 120K: each big result (~60 KB) is below tier-0 (~113 KB),
+    // yet together (~120 KB) they exceed both summary_input_budget and strict gate.
+    let mut settings = f.runtime.live_settings();
+    settings.context_budget_tokens = Some(130_000);
+    f.runtime.install_runtime_settings(settings);
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("after-1".into()),
+        )
+        .await
+        .unwrap();
+    context_turn(&f, "after-2", false).await;
+
+    assert!(
+        !controls(&f).await.budget_exhausted,
+        "unpinned L1 fallback must break parallel multi-tool deadlock"
+    );
+    let history = events(&f).await;
+    let turn4_summaries = history
+        .iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
+        .count()
+        - summaries_before_turn4;
+    assert!(
+        (1..=2).contains(&turn4_summaries),
+        "Turn 4 must stay within the max-2 new summary bound, got {turn4_summaries}"
+    );
+    let finished = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.finished")
+        .expect("run.finished");
+    assert_eq!(finished.payload["status"], "completed");
+    let big_ids: std::collections::BTreeSet<Uuid> = history
+        .iter()
+        .filter(|e| e.kind == "tool.result")
+        .skip(2)
+        .map(|e| e.event_id)
+        .collect();
+    assert_eq!(big_ids.len(), 2);
+    let last_main = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .expect("final main snapshot");
+    let plan_ref: crate::storage::AssetRef =
+        serde_json::from_value(last_main.payload["context_plan_asset"].clone()).unwrap();
+    let plan_bytes = f
+        .runtime
+        .db(move |s| s.read_asset(&plan_ref))
+        .await
+        .unwrap();
+    let plan = crate::compaction::decode_plan(&plan_bytes).unwrap();
+    let chosen: std::collections::BTreeSet<Uuid> = plan
+        .l1
+        .transforms
+        .iter()
+        .map(|t| t.target_event_id)
+        .collect();
+    assert_eq!(
+        chosen, big_ids,
+        "fallback must select the two large tail results"
+    );
+    check_frozen_export(&f);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn provider_overflow_allows_l1_only_recovery_at_max_requests_two() {
+    let f = fixture(
+        vec![
+            calls(&[("lst", "file.list", json!({"path":"entries","limit":256}))]),
+            text("listed"),
+            structured_overflow_400(),
+            text("recovered via l1 only"),
+        ],
+        RuntimeSettings {
+            max_requests: 2,
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_min_result_bytes: 2_048,
+                l1_preview_bytes: 2_048,
+                l1_min_savings_bytes: 1_024,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = f.workspace.join("entries");
+    std::fs::create_dir(&dir).unwrap();
+    for idx in 0..80 {
+        std::fs::write(dir.join(format!("{idx:04}-{}", "n".repeat(150))), b"").unwrap();
+    }
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime.activate();
+
+    context_turn(&f, "list entries", false).await;
+    f.runtime
+        .append(f.session, "user.message", old_user_payload("spacer".into()))
+        .await
+        .unwrap();
+    // Queue /compact right after turn 2's snapshot #1? Pre-mark directly before overflow call
+    // isn't needed if we run turn 2 with max_requests = 2 (no manual queued on snapshot #1),
+    // verifying remaining_requests == 1 skips L2 summary and recovers via L1-only v3 snapshot.
+    context_turn(&f, "trigger l1-only overflow recovery", false).await;
+
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 4);
+    let history = events(&f).await;
+    assert!(
+        !history
+            .iter()
+            .any(|e| { e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary" })
+    );
+    let last_main = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .expect("recovery main snapshot");
+    assert_eq!(last_main.payload["projection_version"], 3);
+    assert!(history.iter().any(|e| {
+        e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery"
+    }));
+    check_frozen_export(&f);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn provider_overflow_on_wake_reminder_does_not_duplicate_injection() {
+    let f = fixture(
+        vec![
+            calls(&[(
+                "plan-1",
+                "task.plan.set",
+                json!({
+                    "expected_revision": 0,
+                    "items": [{"title": "finish pending item", "status": "pending"}]
+                }),
+            )]),
+            text("first turn stopped early"),
+            // Continuation run woken by tasknode.self_stop receives overflow on snapshot #1.
+            structured_overflow_400(),
+            l2_reply("summary before wake reminder"),
+            calls(&[(
+                "plan-2",
+                "task.plan.set",
+                json!({
+                    "expected_revision": 1,
+                    "items": [{"title": "finish pending item", "status": "done"}]
+                }),
+            )]),
+            text("continuation completed"),
+        ],
+        RuntimeSettings {
+            max_requests: 5,
+            max_steps: 4,
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for content in ["o".repeat(8_000), "p".repeat(8_000)] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+
+    context_turn(&f, "start planned task", false).await;
+
+    let history = events(&f).await;
+    let wake_snapshots: Vec<_> = history
+        .iter()
+        .filter(|e| {
+            e.kind == "request.snapshot" && e.payload["reminder"]["rule_id"] == "tasknode.self_stop"
+        })
+        .collect();
+    assert_eq!(
+        wake_snapshots.len(),
+        1,
+        "only snapshot #1 may carry pre-commit wake reminder metadata"
+    );
+    let note = history
+        .iter()
+        .find(|e| e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery")
+        .expect("provider_overflow_recovery audit.note");
+    assert_eq!(
+        note.payload["failed_snapshot_event_id"],
+        json!(wake_snapshots[0].event_id)
+    );
+    let recovery_id: Uuid =
+        serde_json::from_value(note.payload["recovery_snapshot_event_id"].clone()).unwrap();
+    let recovery = history
+        .iter()
+        .find(|e| e.event_id == recovery_id)
+        .expect("recovery snapshot");
+    assert!(recovery.payload.get("reminder").is_none());
+    assert!(recovery.payload.get("auxiliary_messages_asset").is_none());
+    // Ensure the wire body sent for snapshot #2 includes the committed reminder exactly once.
+    let reminder_count = {
+        let requests = f.mock.requests.lock().unwrap();
+        requests[4]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Plan revision 1 still has unfinished work"))
+            })
+            .count()
+    };
+    assert_eq!(
+        reminder_count, 1,
+        "wake reminder must appear exactly once on recovery"
+    );
+    check_frozen_export(&f);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}

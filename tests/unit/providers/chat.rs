@@ -1548,6 +1548,39 @@ async fn http_400_and_413_structured_context_overflow_maps_without_leaking_body(
         assert_eq!(error.http_status(), Some(status));
     }
 
+    // Oversized 400/413 bodies (> 4 KiB) must fall back to plain http_status,
+    // and 429 with context_length_exceeded must not classify as context overflow.
+    let huge_400 = format!(
+        "{{\"error\":{{\"code\":\"context_length_exceeded\",\"pad\":\"{}\"}}}}",
+        "x".repeat(4200)
+    )
+    .into_bytes();
+    for (status, payload, expected_retryable) in [
+        (400u16, huge_400.clone(), false),
+        (413u16, huge_400, false),
+        (
+            429u16,
+            br#"{"error":{"code":"context_length_exceeded","message":"fixture-private"}}"#.to_vec(),
+            true,
+        ),
+    ] {
+        let (base_url, server) = serve_once(status, payload, "").await;
+        let adapter = local_client(base_url);
+        let body = adapter
+            .build_request(&[json!({"role":"user","content":"hi"})], &[])
+            .unwrap();
+        let error = adapter
+            .complete(body, CancellationToken::new(), None)
+            .await
+            .err()
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(error.kind(), "http");
+        assert_eq!(error.code(), "http_status");
+        assert_eq!(error.http_status(), Some(status));
+        assert_eq!(error.is_retryable(), expected_retryable);
+    }
+
     for code in ["context_length_exceeded", "model_context_window_exceeded"] {
         let error = classify_provider_error(Some(code), "provider_error");
         assert_eq!(error.kind(), "context");

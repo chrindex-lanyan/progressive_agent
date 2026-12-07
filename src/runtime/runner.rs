@@ -1179,14 +1179,7 @@ impl RuntimeService {
             self.freeze_main_boundary_context(session, run, &mut step, now())
                 .await?;
             let mut snapshot = self
-                .snapshot_main(
-                    session,
-                    run,
-                    &mut step,
-                    input_ids,
-                    auxiliary.clone(),
-                    reminder.clone(),
-                )
+                .snapshot_main(session, run, &mut step, input_ids, auxiliary, reminder)
                 .await?;
             #[cfg(test)]
             if continuation {
@@ -1299,9 +1292,7 @@ impl RuntimeService {
                         == Some("context_window_exceeded") =>
                 {
                     match self
-                        .snapshot_main_for_overflow(
-                            session, run, &step, &snapshot, auxiliary, reminder,
-                        )
+                        .snapshot_main_for_overflow(session, run, &mut step, &snapshot)
                         .await?
                     {
                         Some(recovery) => {

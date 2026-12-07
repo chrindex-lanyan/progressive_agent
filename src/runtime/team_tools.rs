@@ -322,14 +322,12 @@ impl Engine {
                 )
             })?;
         let bytes = encode(&request)?.len();
-        if bytes > MAX_MEMBER_REQUEST_BYTES
-            || bytes
-                > self
-                    .settings
-                    .effective_input_budget(self.model.capabilities.context_window)
-                    .saturating_mul(4)
-            || bytes.saturating_add(256) > self.model.capabilities.context_window as usize
-        {
+        let budget = crate::compaction::ContextBudget::new(
+            self.model.capabilities.context_window,
+            self.model.config.max_output_tokens,
+            self.settings.context_budget_tokens,
+        );
+        if bytes > MAX_MEMBER_REQUEST_BYTES || (bytes as u64) > budget.main_strict_limit() {
             return Err(member_error(
                 "member_context_budget",
                 "budget",

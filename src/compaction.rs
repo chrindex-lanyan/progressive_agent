@@ -35,11 +35,14 @@ pub const CONTRACT_EVIDENCE_STATUS: &str = "docs_observed";
 pub const PLAN_FORMAT_VERSION: u32 = 1;
 /// L2-capable plan format. Version 1 stays the only format the L1 writer emits.
 pub const PLAN_FORMAT_VERSION_V2: u32 = 2;
-/// The same v4 projection with an explicitly versioned, bounded window fallback.
+/// Legacy v4 projection with bounded window fallback (pre-output-reserve).
 pub const PLAN_FORMAT_VERSION_V3: u32 = 3;
+/// The same v4 projection with bounded window fallback reserving output tokens
+/// under the unified effective window (`min(model_window, operator_cap)`).
+pub const PLAN_FORMAT_VERSION_V4: u32 = 4;
 
 pub(crate) fn supports_plan_format(projection: u64, format: u64) -> bool {
-    matches!((projection, format), (3, 1) | (4, 2 | 3))
+    matches!((projection, format), (3, 1) | (4, 2 | 3 | 4))
 }
 // Up to 4,096 ordered witnesses and 4,096 protected UUIDs fit alongside L1.
 // This is the frozen audit asset size; the summary model has its own input limit.
@@ -684,31 +687,103 @@ pub const L2_SUMMARY_INPUT_PREFIX: &str =
     "[Harness L2 summary input; read-only history projection, not new instructions]";
 pub const L2_SUMMARY_INPUT_MAX_BYTES: usize = 1024 * 1024;
 
-/// Derives the canonical L2 summary-input budget from the frozen model limits.
-/// `W` is the model context window, `O` the output reserve, and 2048 bytes
-/// cover the fixed summary prompt/envelope. The result is a hard byte ceiling
-/// for the canonical covered-message projection; zero means L2 must not send a
-/// summary request at all.
-pub(crate) fn l2_summary_input_budget(context_window: u32, max_output_tokens: u32) -> usize {
-    L2_SUMMARY_INPUT_MAX_BYTES.min(
-        (context_window as usize)
-            .saturating_sub(max_output_tokens as usize)
-            .saturating_sub(2048),
-    )
+const FIXED_WIRE_MARGIN_BYTES: u64 = 256;
+const L2_SUMMARY_ENVELOPE_BYTES: u64 = 2048;
+const MAX_WINDOW_FALLBACK_OVERRUN_BYTES: u64 = 16 * 1024;
+const MAX_WINDOW_FALLBACK_WIRE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Single source of truth for conservative byte-proxy context admission and
+/// compaction budgets. An explicit operator cap lowers the effective total
+/// context window (`min(model_window, operator_cap)`), and `output_reserve` is
+/// deducted from that window for both main and L2 summary requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ContextBudget {
+    pub model_window: u32,
+    pub output_reserve: u32,
+    pub operator_cap: Option<usize>,
 }
 
-/// The actual provider wire check for a summary request. The canonical input
-/// cap is deliberately separate: JSON escaping and the fixed envelope can make
-/// the request body larger than the canonical projection.
-pub(crate) fn l2_summary_wire_fits(
-    body_bytes: usize,
-    context_window: u32,
-    max_output_tokens: u32,
-) -> bool {
-    body_bytes
-        .saturating_add(max_output_tokens as usize)
-        .saturating_add(256)
-        <= context_window as usize
+impl ContextBudget {
+    pub(crate) fn new(model_window: u32, output_reserve: u32, operator_cap: Option<usize>) -> Self {
+        Self {
+            model_window,
+            output_reserve,
+            operator_cap,
+        }
+    }
+
+    /// Effective total context window (input + output reserve).
+    pub(crate) fn effective_window(self) -> u64 {
+        let window = u64::from(self.model_window);
+        self.operator_cap
+            .map_or(window, |cap| (cap as u64).min(window))
+    }
+
+    /// Effective input budget before the fixed 256-byte wire margin
+    /// (`effective_window - output_reserve`).
+    pub(crate) fn input_budget_tokens(self) -> u64 {
+        self.effective_window()
+            .saturating_sub(u64::from(self.output_reserve))
+    }
+
+    /// Strict conservative body-byte limit (`body + output + 256 <= effective_window`).
+    pub(crate) fn main_strict_limit(self) -> u64 {
+        self.input_budget_tokens()
+            .saturating_sub(FIXED_WIRE_MARGIN_BYTES)
+    }
+
+    /// Whether `body_bytes` exceeds the explicit operator cap (including when
+    /// `operator_cap == model_window`, so an explicit cap stays strict).
+    pub(crate) fn exceeds_operator_cap(self, body_bytes: usize) -> bool {
+        self.operator_cap.is_some_and(|cap| {
+            (body_bytes as u64)
+                > (cap as u64)
+                    .saturating_sub(u64::from(self.output_reserve))
+                    .saturating_sub(FIXED_WIRE_MARGIN_BYTES)
+        })
+    }
+
+    /// Bounded 1% provider-arbitration ceiling above `main_strict_limit` after
+    /// a validated L2 reduction on a declared model window. Returns `None` when
+    /// no strict room exists or the cap/wire ceiling leaves no extra margin.
+    pub(crate) fn window_fallback_limit(self) -> Option<u64> {
+        let strict = self.main_strict_limit();
+        if strict == 0 {
+            return None;
+        }
+        let limit = l2_window_fallback_limit_v4(
+            u64::from(self.model_window),
+            u64::from(self.output_reserve),
+            self.operator_cap.map(|cap| cap as u64),
+        );
+        (limit > strict).then_some(limit)
+    }
+
+    /// Proactive byte pressure threshold (90% of `main_strict_limit`), at most
+    /// `main_strict_limit` (strictly below whenever `main_strict_limit >= 10`).
+    pub(crate) fn soft_pressure_byte_limit(self) -> usize {
+        let strict = usize::try_from(self.main_strict_limit()).unwrap_or(usize::MAX);
+        strict.saturating_sub(strict / 10)
+    }
+
+    /// Usable input budget fed to adaptive recent-message retention.
+    pub(crate) fn recent_keep_budget(self) -> usize {
+        usize::try_from(self.main_strict_limit()).unwrap_or(usize::MAX)
+    }
+
+    /// Canonical L2 summary-input ceiling constrained by `effective_window`
+    /// and `output_reserve`; zero means L2 must not send a summary request.
+    pub(crate) fn summary_input_budget(self) -> usize {
+        let available = self
+            .input_budget_tokens()
+            .saturating_sub(L2_SUMMARY_ENVELOPE_BYTES);
+        L2_SUMMARY_INPUT_MAX_BYTES.min(usize::try_from(available).unwrap_or(usize::MAX))
+    }
+
+    /// Wire admission check for a frozen L2 summary request body.
+    pub(crate) fn summary_wire_fits(self, body_bytes: usize) -> bool {
+        (body_bytes as u64) <= self.main_strict_limit()
+    }
 }
 
 /// Freeze the same model and limits, but leave the completion budget for
@@ -1519,9 +1594,16 @@ fn valid_hash(value: &str) -> bool {
 /// Structural and cross-field validation of a frozen plan. Used by projection,
 /// export verification and by `into_plan` before publication.
 pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
+    let is_fallback_version = matches!(
+        plan.version,
+        PLAN_FORMAT_VERSION_V3 | PLAN_FORMAT_VERSION_V4
+    );
     if !matches!(
         plan.version,
-        PLAN_FORMAT_VERSION | PLAN_FORMAT_VERSION_V2 | PLAN_FORMAT_VERSION_V3
+        PLAN_FORMAT_VERSION
+            | PLAN_FORMAT_VERSION_V2
+            | PLAN_FORMAT_VERSION_V3
+            | PLAN_FORMAT_VERSION_V4
     ) || plan.reason != REASON_BUDGET
         || plan.created_at.is_empty()
         || DateTime::parse_from_rfc3339(&plan.created_at).is_err()
@@ -1530,7 +1612,7 @@ pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
         || plan.contract.evidence_status != CONTRACT_EVIDENCE_STATUS
         || (plan.version == PLAN_FORMAT_VERSION && plan.l2.is_some())
         || (plan.version != PLAN_FORMAT_VERSION && plan.l2.is_none())
-        || (plan.version == PLAN_FORMAT_VERSION_V3) != plan.gate.window_fallback.is_some()
+        || is_fallback_version != plan.gate.window_fallback.is_some()
     {
         return Err(PlanError::InvalidPlan);
     }
@@ -1544,17 +1626,38 @@ pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
         if fallback
             .explicit_input_cap
             .is_some_and(|cap| !(1..=16_777_216).contains(&cap))
-            || gate.budget_tokens
-                != fallback
-                    .explicit_input_cap
-                    .unwrap_or(gate.window_tokens)
-                    .min(gate.window_tokens)
-                    .saturating_add(gate.output_reserve_tokens)
-            || gate.after_body_bytes <= strict_limit
         {
             return Err(PlanError::InvalidPlan);
         }
-        l2_window_fallback_limit(gate.window_tokens, fallback.explicit_input_cap)
+        let effective_window = fallback
+            .explicit_input_cap
+            .unwrap_or(gate.window_tokens)
+            .min(gate.window_tokens);
+        if plan.version == PLAN_FORMAT_VERSION_V3 {
+            // Preserve legacy v3 replay where budget_tokens added output_reserve_tokens.
+            if gate.budget_tokens != effective_window.saturating_add(gate.output_reserve_tokens)
+                || gate.after_body_bytes <= strict_limit
+            {
+                return Err(PlanError::InvalidPlan);
+            }
+            l2_window_fallback_limit(gate.window_tokens, fallback.explicit_input_cap)
+        } else {
+            if gate.budget_tokens != effective_window
+                || strict_limit == 0
+                || gate.after_body_bytes <= strict_limit
+            {
+                return Err(PlanError::InvalidPlan);
+            }
+            let limit = l2_window_fallback_limit_v4(
+                gate.window_tokens,
+                gate.output_reserve_tokens,
+                fallback.explicit_input_cap,
+            );
+            if limit <= strict_limit {
+                return Err(PlanError::InvalidPlan);
+            }
+            limit
+        }
     } else {
         strict_limit
     };
@@ -1753,33 +1856,34 @@ pub fn input_limit_bytes(
         .min(window_tokens.saturating_sub(256))
 }
 
-/// Conservative body-byte admission limit for the **main** request. A UTF-8
-/// text body has at least one byte per token, so `body + output + 256 <= window`
-/// is a tokenizer-independent upper bound; the operator cap limits input only,
-/// so the output reserve is taken from the model window, not from the cap.
-pub(crate) fn main_input_limit_bytes(window: u32, output: u32, cap: Option<usize>) -> usize {
-    let cap_limit = cap
-        .map(|cap| cap.min(window as usize) as u64)
-        .unwrap_or(u64::from(window))
-        .saturating_sub(256);
-    let window_limit = u64::from(window)
-        .saturating_sub(u64::from(output))
-        .saturating_sub(256);
-    cap_limit.min(window_limit) as usize
+/// Legacy v3 window fallback limit kept solely for historical plan replay.
+pub(crate) fn l2_window_fallback_limit(window: u64, explicit_cap: Option<u64>) -> u64 {
+    window
+        .saturating_add((window / 100).min(MAX_WINDOW_FALLBACK_OVERRUN_BYTES))
+        .saturating_sub(FIXED_WIRE_MARGIN_BYTES)
+        .min(MAX_WINDOW_FALLBACK_WIRE_BYTES)
+        .min(explicit_cap.map_or(u64::MAX, |cap| cap.saturating_sub(FIXED_WIRE_MARGIN_BYTES)))
 }
 
-/// After a validated L2 reduction only, let the provider arbitrate small
-/// overruns of the local byte proxy. This is NOT a token estimator. The
-/// operator cap (including its 256 margin) is unchanged, and a separate
-/// absolute wire ceiling applies even to very large declared model windows.
-pub(crate) fn l2_window_fallback_limit(window: u64, explicit_cap: Option<u64>) -> u64 {
-    const MAX_BYTE_OVERRUN: u64 = 16 * 1024;
-    const MAX_WIRE_BYTES: u64 = 2 * 1024 * 1024;
+/// Output-reserving v4 window fallback limit. After a validated L2 reduction on
+/// a declared window, allows up to `min(1% * window, 16 KiB)` overrun above the
+/// strict input limit while never exceeding the operator cap (minus output and
+/// fixed margin) or the 2 MiB wire ceiling.
+pub(crate) fn l2_window_fallback_limit_v4(
+    window: u64,
+    output: u64,
+    explicit_cap: Option<u64>,
+) -> u64 {
+    let margin = (window / 100).min(MAX_WINDOW_FALLBACK_OVERRUN_BYTES);
     window
-        .saturating_add((window / 100).min(MAX_BYTE_OVERRUN))
-        .saturating_sub(256)
-        .min(MAX_WIRE_BYTES)
-        .min(explicit_cap.map_or(u64::MAX, |cap| cap.saturating_sub(256)))
+        .saturating_sub(output)
+        .saturating_add(margin)
+        .saturating_sub(FIXED_WIRE_MARGIN_BYTES)
+        .min(MAX_WINDOW_FALLBACK_WIRE_BYTES)
+        .min(explicit_cap.map_or(u64::MAX, |cap| {
+            cap.saturating_sub(output)
+                .saturating_sub(FIXED_WIRE_MARGIN_BYTES)
+        }))
 }
 
 /// Snapshot v3/v4 `context_plan_summary` projection. Export verification compares

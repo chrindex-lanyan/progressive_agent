@@ -1171,7 +1171,7 @@ async fn ctx03_full_budget_rebuilds_summary_after_l1_policy_change() {
         ],
         RuntimeSettings {
             max_requests: 2,
-            context_budget_tokens: Some(700_000),
+            context_budget_tokens: Some(260_000),
             compaction: crate::compaction::CompactionSettings {
                 l1_enabled: false,
                 l1_keep_recent_messages: 2,
@@ -1226,30 +1226,34 @@ async fn ctx03_full_budget_rebuilds_summary_after_l1_policy_change() {
     let candidates: Vec<_> =
         context_events(&before, crate::compaction::L2_CANDIDATE_EVENT).collect();
     assert_eq!(candidates.len(), 2);
-    assert!(candidates.iter().all(|c| c.payload["extension"].is_null()));
-    assert_ne!(
-        candidates[0].payload["request_sha256"],
-        candidates[1].payload["request_sha256"]
+    let first = candidates[0].event_id;
+    assert!(candidates[0].payload["extension"].is_null());
+    assert_eq!(
+        candidates[1].payload["extension"]["previous_candidate_id"],
+        json!(first)
     );
     assert_eq!(f.mock.requests.lock().unwrap().len(), 6);
 
-    // The newest summary was built against the truncated listing. Turning L1
-    // off must rebuild the summary for the untruncated history instead of
-    // silently reusing the now-incompatible candidate.
+    // The newest extension was built against the truncated listing. Turning L1
+    // off must skip the incompatible extension and fall back to the earlier
+    // direct prefix without exceeding the lowered operator cap.
     let mut settings = f.runtime.live_settings();
     settings.compaction.l1_enabled = false;
     f.runtime.install_runtime_settings(settings);
     context_turn(&f, "continue with the untruncated history", false).await;
     assert!(
         !controls(&f).await.budget_exhausted,
-        "an incompatible newest candidate must not hide the original history"
+        "an incompatible newest candidate must not hide the usable earlier prefix"
     );
     let after = events(&f).await;
     let latest = context_events(&after, crate::compaction::L2_CANDIDATE_EVENT)
         .last()
         .unwrap();
     assert_ne!(latest.event_id, candidates[1].event_id);
-    assert!(latest.payload["extension"].is_null());
+    assert_eq!(
+        latest.payload["extension"]["previous_candidate_id"],
+        json!(first)
+    );
     assert_ne!(
         latest.payload["request_sha256"],
         candidates[1].payload["request_sha256"]
@@ -1287,7 +1291,12 @@ async fn ctx03_full_budget_rebuilds_summary_after_l1_policy_change() {
                 .starts_with(crate::compaction::TRUNCATION_PREFIX)
         );
         assert!(original["message"]["content"].as_str().unwrap().len() > 50_000);
-        assert!(encode(&requests[7]).unwrap().len() + 256 <= CAP);
+        for idx in [4, 5, 6, 7] {
+            assert!(
+                encode(&requests[idx]).unwrap().len() + 128 + 256 <= CAP,
+                "request {idx} exceeded lowered operator cap"
+            );
+        }
     }
     check_frozen_export(&f);
 }
@@ -1399,7 +1408,7 @@ async fn ctx01_declared_window_fallback_and_identical_cross_turn_reuse() {
         assert_eq!(main.payload["projection_version"], 4);
         assert_eq!(
             main.payload["context_plan_format_version"],
-            crate::compaction::PLAN_FORMAT_VERSION_V3
+            crate::compaction::PLAN_FORMAT_VERSION_V4
         );
         assert_eq!(
             main.payload["context_plan_summary"]["admission"],
@@ -1531,7 +1540,10 @@ async fn ctx01_provider_rejection_after_fallback_is_linked_to_the_real_main_atte
     let failed = context_events(&history, "model.failed").last().unwrap();
     let main = context_events(&history, "request.snapshot").last().unwrap();
     let finished = context_events(&history, "run.finished").last().unwrap();
-    assert_eq!(main.payload["context_plan_format_version"], 3);
+    assert_eq!(
+        main.payload["context_plan_format_version"],
+        crate::compaction::PLAN_FORMAT_VERSION_V4
+    );
     assert_eq!(failed.payload["snapshot_event_id"], json!(main.event_id));
     assert_eq!(failed.payload["http_status"], 413);
     assert_eq!(finished.payload["reason"], "runtime_step_failed");
@@ -1753,7 +1765,10 @@ async fn ctx01_recall_accepts_plan_v3_window_fallback_snapshot() {
         .last()
         .expect("plan v3 main snapshot");
     assert_eq!(main.payload["projection_version"], 4);
-    assert_eq!(main.payload["context_plan_format_version"], 3);
+    assert_eq!(
+        main.payload["context_plan_format_version"],
+        crate::compaction::PLAN_FORMAT_VERSION_V4
+    );
 
     let run: Uuid = serde_json::from_value(main.payload["run_id"].clone()).unwrap();
     let step: Uuid = serde_json::from_value(main.payload["step_id"].clone()).unwrap();

@@ -185,6 +185,7 @@ enum GateFailure {
 fn l2_candidate_prior_count(
     extension: Option<&crate::compaction::L2Extension>,
     request_sha256: &str,
+    applied_covered: Option<usize>,
     initial_coverage: usize,
     initial_request_sha256: &str,
 ) -> Option<usize> {
@@ -193,6 +194,9 @@ fn l2_candidate_prior_count(
             Some(extension.covered as usize)
         }
         None if request_sha256 == initial_request_sha256 => Some(initial_coverage),
+        // A direct summary applied under an earlier, wider budget remains a
+        // verifiable prior after lowering operator_cap shrinks `initial`.
+        None if applied_covered.is_some_and(|count| count > initial_coverage) => applied_covered,
         _ => None,
     }
 }
@@ -850,15 +854,20 @@ impl RuntimeService {
         measured
     }
 
+    fn context_budget(step: &Step) -> crate::compaction::ContextBudget {
+        crate::compaction::ContextBudget::new(
+            step.model.capabilities.context_window,
+            step.model.config.max_output_tokens,
+            step.settings.context_budget_tokens,
+        )
+    }
+
     fn gate_failure(step: &Step, body_bytes: usize) -> Option<GateFailure> {
-        let window = step.model.capabilities.context_window;
-        let output = step.model.config.max_output_tokens;
-        let cap = step.settings.context_budget_tokens;
-        let limit = crate::compaction::main_input_limit_bytes(window, output, cap);
-        if body_bytes <= limit {
+        let budget = Self::context_budget(step);
+        if (body_bytes as u64) <= budget.main_strict_limit() {
             return None;
         }
-        if cap.is_some_and(|cap| body_bytes.saturating_add(256) > cap) {
+        if budget.exceeds_operator_cap(body_bytes) {
             Some(GateFailure::Budget)
         } else {
             Some(GateFailure::Window)
@@ -964,18 +973,19 @@ impl RuntimeService {
     }
 
     fn compaction_pressure(step: &Step, bytes: usize) -> (bool, Option<usize>) {
-        let window = step.model.capabilities.context_window;
-        let input_cap = step.settings.effective_input_budget(window);
+        let budget = Self::context_budget(step);
         let threshold = crate::compaction::pressure_threshold(
-            window,
-            step.model.config.max_output_tokens,
-            input_cap,
+            budget.model_window,
+            budget.output_reserve,
+            budget.effective_window() as usize,
         );
         // The conservative admission estimate can reject earlier than the
-        // density estimate; start before it reaches the hard gate.
+        // density estimate; anchor proactive pressure to 90% of the strict byte
+        // limit so soft compaction triggers before the hard gate even when
+        // output_reserve >= 10% of the window.
         let under_pressure = threshold
             .is_some_and(|limit| crate::compaction::pressure_input_tokens(bytes) >= limit)
-            || bytes.saturating_add(256) >= input_cap - input_cap / 10;
+            || bytes >= budget.soft_pressure_byte_limit();
         (under_pressure, threshold)
     }
 
@@ -1046,16 +1056,17 @@ impl RuntimeService {
         if raw_fits && !manual && !under_pressure {
             return Ok(None);
         }
+        let budget = Self::context_budget(step);
         let failure = gate.unwrap_or(GateFailure::Budget);
         let base_detail = json!({
             "before_body_bytes": body_bytes as u64,
             "before_estimate_tokens": estimate as u64,
             "pressure_input_tokens": crate::compaction::pressure_input_tokens(body_bytes),
             "pressure_threshold_tokens": threshold,
-            "input_estimate_tokens": body_bytes
-                .saturating_add(step.model.config.max_output_tokens as usize)
-                .saturating_add(256) as u64,
-            "input_budget_tokens": step.settings.effective_input_budget(step.model.capabilities.context_window) as u64,
+            "input_estimate_tokens": body_bytes.saturating_add(256) as u64,
+            "input_budget_tokens": budget.input_budget_tokens(),
+            "effective_window_tokens": budget.effective_window(),
+            "output_reserve_tokens": budget.output_reserve,
             "model_input_window_tokens": step.model.capabilities.context_window,
             "l1": {"applied": 0, "candidates": 0},
         });
@@ -1086,8 +1097,7 @@ impl RuntimeService {
         let keep_recent_messages = crate::compaction::effective_keep_recent_messages(
             &view,
             settings.l1_keep_recent_messages,
-            step.settings
-                .effective_input_budget(step.model.capabilities.context_window),
+            budget.recent_keep_budget(),
         );
         if (raw_fits && manual) || !settings.l1_enabled {
             // Manual compaction with a fitting raw request (or L1 disabled)
@@ -1242,22 +1252,13 @@ impl RuntimeService {
             }
             return self.block_context(session, failure, base_detail).await;
         };
-        // Frozen v4 plans encode a combined budget. Preserve their format and
-        // validator by recording input limit plus the separate output reserve.
-        let budget = (step
-            .settings
-            .effective_input_budget(step.model.capabilities.context_window)
-            as u64)
-            .saturating_add(u64::from(step.model.config.max_output_tokens));
+        // Record the effective total context window so `input_limit_bytes`
+        // deducts output_reserve_tokens + 256 and matches `main_strict_limit()`.
         let gate = crate::compaction::PlanGate {
-            input_limit_bytes: crate::compaction::input_limit_bytes(
-                budget,
-                step.model.capabilities.context_window as u64,
-                step.model.config.max_output_tokens as u64,
-            ),
-            budget_tokens: budget,
-            window_tokens: step.model.capabilities.context_window as u64,
-            output_reserve_tokens: step.model.config.max_output_tokens as u64,
+            input_limit_bytes: budget.main_strict_limit(),
+            budget_tokens: budget.effective_window(),
+            window_tokens: u64::from(budget.model_window),
+            output_reserve_tokens: u64::from(budget.output_reserve),
             before_body_bytes: body_bytes as u64,
             after_body_bytes: after_bytes as u64,
             before_estimate_tokens: estimate as u64,
@@ -1333,17 +1334,14 @@ impl RuntimeService {
             &crate::projection::RootImageProjection::default(),
         )
         .ok()?;
-        crate::compaction::l2_summary_wire_fits(
-            bytes.len(),
-            step.model.capabilities.context_window,
-            step.model.config.max_output_tokens,
-        )
-        .then(|| L2Input {
-            coverage,
-            user,
-            request_sha256: digest(&bytes),
-            extension,
-        })
+        Self::context_budget(step)
+            .summary_wire_fits(bytes.len())
+            .then(|| L2Input {
+                coverage,
+                user,
+                request_sha256: digest(&bytes),
+                extension,
+            })
     }
 
     fn fit_l2_input(
@@ -1399,33 +1397,24 @@ impl RuntimeService {
         step: &Step,
         before: usize,
         after: usize,
-    ) -> Result<Option<crate::compaction::L2WindowFallback>, GateFailure> {
+    ) -> Result<Option<(crate::compaction::L2WindowFallback, u64)>, GateFailure> {
         let Some(failure) = Self::gate_failure(step, after) else {
             return Ok(None);
         };
-        let window = step.model.capabilities.context_window;
-        let output = step.model.config.max_output_tokens;
-        let explicit_input_cap = step.settings.context_budget_tokens.map(|cap| cap as u64);
-        let fallback_limit =
-            crate::compaction::l2_window_fallback_limit(u64::from(window), explicit_input_cap);
-        // The 1% fallback only covers the byte-proxy/token-count gap. It cannot
-        // also absorb a material output reserve: if output alone exceeds that
-        // margin, a provider-window fallback would publish a request that is
-        // over the declared context rather than merely over the local byte
-        // estimate. Tiny legacy reserves keep the old provider-arbitration
-        // behavior; small-context models with a 64K output reserve do not.
-        let fallback_margin = u64::from(window / 100).min(16 * 1024);
-        let output_fits_fallback = u64::from(output).saturating_add(256) <= fallback_margin;
+        let budget = Self::context_budget(step);
         if failure == GateFailure::Window
             && step.model.capabilities.context_window_source
                 == crate::providers::catalog::ContextWindowSource::Declared
             && after < before
-            && after as u64 <= fallback_limit
-            && output_fits_fallback
+            && let Some(fallback_limit) = budget.window_fallback_limit()
+            && (after as u64) <= fallback_limit
         {
-            Ok(Some(crate::compaction::L2WindowFallback {
-                explicit_input_cap,
-            }))
+            Ok(Some((
+                crate::compaction::L2WindowFallback {
+                    explicit_input_cap: budget.operator_cap.map(|cap| cap as u64),
+                },
+                fallback_limit,
+            )))
         } else {
             Err(failure)
         }
@@ -1451,6 +1440,7 @@ impl RuntimeService {
     ) -> Result<Option<L2Input>, RpcError> {
         use crate::{compaction, projection};
         let selection = json!(step.model.selection);
+        let transport_instance_id = step.model.client.transport_instance_id();
         let candidates = history
             .iter()
             .rev()
@@ -1458,9 +1448,23 @@ impl RuntimeService {
             .filter_map(|event| {
                 let candidate: compaction::L2Candidate =
                     serde_json::from_value(event.payload.clone()).ok()?;
+                let applied_covered = candidate
+                    .extension
+                    .is_none()
+                    .then(|| {
+                        history.iter().rev().find_map(|summary| {
+                            (summary.kind == "context.summary"
+                                && summary.payload["candidate_event_id"] == json!(event.event_id))
+                            .then(|| summary.payload["covered_count"].as_u64())
+                            .flatten()
+                            .and_then(|covered| usize::try_from(covered).ok())
+                        })
+                    })
+                    .flatten();
                 let count = l2_candidate_prior_count(
                     candidate.extension.as_ref(),
                     &candidate.request_sha256,
+                    applied_covered,
                     initial.coverage.len(),
                     &initial.request_sha256,
                 )?;
@@ -1474,11 +1478,19 @@ impl RuntimeService {
                     &selection,
                 )
                 .ok()?;
-                Some((event.event_id, candidate.extension, count, chain))
+                let same_transport = candidate.transport_instance_id == transport_instance_id;
+                Some((
+                    event.event_id,
+                    candidate.extension,
+                    candidate.request_sha256,
+                    same_transport,
+                    count,
+                    chain,
+                ))
             });
         // A metadata match can still describe a different L1 view. Try older
         // candidates on a prefix mismatch, not on a verification error.
-        for (id, extension, count, chain) in candidates {
+        for (id, extension, candidate_sha256, same_transport, count, chain) in candidates {
             let Some((messages, sources_prefix)) = view.get(1..=count).zip(sources.get(..count))
             else {
                 continue;
@@ -1511,10 +1523,21 @@ impl RuntimeService {
             .flatten() else {
                 continue;
             };
+            let mut cached_wire: Option<Option<L2Input>> = None;
             if coverage.len() > count && remaining_requests >= 2 {
                 // A fitting /compact explicitly requests more coverage; soft
                 // pressure alone does not justify another call if reuse relieves it.
-                let should_advance = if fallback_raw && manual {
+                // After a transport change under a lowered cap, an older wider
+                // candidate cannot be re-sent as-is, so extend from its summary.
+                let needs_wire_extension = !same_transport
+                    && cached_wire
+                        .get_or_insert_with(|| {
+                            let mut truncated = coverage.clone();
+                            truncated.covered.truncate(count);
+                            Self::l2_input(step, truncated, verified.input.clone(), extension)
+                        })
+                        .is_none();
+                let should_advance = if (fallback_raw && manual) || needs_wire_extension {
                     true
                 } else {
                     let mut previous_view = compaction::view_with_l2_summary(
@@ -1546,14 +1569,25 @@ impl RuntimeService {
                     return Ok(Some(next));
                 }
             }
-            if extension.is_none() {
+            if extension.is_none() && count == initial.coverage.len() {
                 // The verified direct request is already the initial fallback.
                 return Ok(None);
             }
-            // A compatible rolled-up prefix keeps its coverage on later steps.
-            // Keeping the same input also preserves exact-transport cache rules.
+            // A compatible wider or rolled-up prefix keeps its coverage on later
+            // steps without re-sending over a lowered cap on the same transport.
             coverage.covered.truncate(count);
-            if let Some(input) = Self::l2_input(step, coverage, verified.input, extension) {
+            if same_transport {
+                if let Ok(user) = compaction::l2_summary_user_message(verified.input) {
+                    return Ok(Some(L2Input {
+                        coverage,
+                        user,
+                        request_sha256: candidate_sha256,
+                        extension,
+                    }));
+                }
+            } else if let Some(input) = cached_wire
+                .unwrap_or_else(|| Self::l2_input(step, coverage, verified.input, extension))
+            {
                 return Ok(Some(input));
             }
         }
@@ -1721,10 +1755,8 @@ impl RuntimeService {
         };
         // Retain the canonical input bound separately from the encoded
         // provider body limit, which also counts the envelope and escaping.
-        let max_summary_input = crate::compaction::l2_summary_input_budget(
-            step.model.capabilities.context_window,
-            step.model.config.max_output_tokens,
-        );
+        let budget = Self::context_budget(step);
+        let max_summary_input = budget.summary_input_budget();
         let (coverage, new_ends) = match crate::compaction::plan_l2_coverage_after(
             &l1_view,
             sources,
@@ -2037,29 +2069,27 @@ impl RuntimeService {
         }
         // The retry is decided; the original full view is no longer needed.
         drop(l1_view);
-        let window = u64::from(step.model.capabilities.context_window);
-        let explicit_input_cap = step.settings.context_budget_tokens.map(|cap| cap as u64);
-        let fallback_limit =
-            crate::compaction::l2_window_fallback_limit(window, explicit_input_cap);
-        let window_fallback = match Self::l2_admission(step, before_body_bytes, after_bytes) {
-            Ok(fallback) => fallback,
-            Err(after_failure) => {
-                let mut detail = base_detail.clone();
-                detail["after_body_bytes"] = json!(after_bytes as u64);
-                detail["after_estimate_tokens"] = json!(after_estimate as u64);
-                detail["l2"] = json!({"stage": "gate", "reason": "still_over_budget"});
-                return self
-                    .l2_failure(
-                        session,
-                        after_failure,
-                        "l2_summary_insufficient",
-                        detail,
-                        fallback_raw,
-                        manual,
-                    )
-                    .await;
-            }
-        };
+        let (window_fallback, fallback_limit) =
+            match Self::l2_admission(step, before_body_bytes, after_bytes) {
+                Ok(Some((fallback, limit))) => (Some(fallback), Some(limit)),
+                Ok(None) => (None, None),
+                Err(after_failure) => {
+                    let mut detail = base_detail.clone();
+                    detail["after_body_bytes"] = json!(after_bytes as u64);
+                    detail["after_estimate_tokens"] = json!(after_estimate as u64);
+                    detail["l2"] = json!({"stage": "gate", "reason": "still_over_budget"});
+                    return self
+                        .l2_failure(
+                            session,
+                            after_failure,
+                            "l2_summary_insufficient",
+                            detail,
+                            fallback_raw,
+                            manual,
+                        )
+                        .await;
+                }
+            };
         let summary_bytes = summary.into_bytes();
         let summary_asset = self.asset(summary_bytes.clone()).await?;
         let covered_ids: std::collections::BTreeSet<Uuid> = coverage
@@ -2083,26 +2113,13 @@ impl RuntimeService {
                 protected.insert(skipped.target_event_id);
             }
         }
-        // Frozen v4 plans encode a combined budget. Preserve their format and
-        // validator by recording input limit plus the separate output reserve.
-        let budget = (step
-            .settings
-            .effective_input_budget(step.model.capabilities.context_window)
-            as u64)
-            .saturating_add(u64::from(step.model.config.max_output_tokens));
+        // Record the effective total context window so `validate_plan` enforces
+        // the exact same output-reserving boundary as runtime admission.
         let gate = crate::compaction::PlanGate {
-            input_limit_bytes: if window_fallback.is_some() {
-                fallback_limit
-            } else {
-                crate::compaction::input_limit_bytes(
-                    budget,
-                    window,
-                    u64::from(step.model.config.max_output_tokens),
-                )
-            },
-            budget_tokens: budget,
-            window_tokens: window,
-            output_reserve_tokens: u64::from(step.model.config.max_output_tokens),
+            input_limit_bytes: fallback_limit.unwrap_or_else(|| budget.main_strict_limit()),
+            budget_tokens: budget.effective_window(),
+            window_tokens: u64::from(budget.model_window),
+            output_reserve_tokens: u64::from(budget.output_reserve),
             before_body_bytes: before_body_bytes as u64,
             after_body_bytes: after_bytes as u64,
             before_estimate_tokens: before_estimate as u64,
@@ -2113,7 +2130,7 @@ impl RuntimeService {
         let summary_bytes_len = summary_bytes.len() as u64;
         let plan = crate::compaction::Plan {
             version: if gate.window_fallback.is_some() {
-                crate::compaction::PLAN_FORMAT_VERSION_V3
+                crate::compaction::PLAN_FORMAT_VERSION_V4
             } else {
                 crate::compaction::PLAN_FORMAT_VERSION_V2
             },
@@ -2644,16 +2661,12 @@ impl RuntimeService {
                 ));
             }
         } else if purpose == "context_summary" {
-            // The summary request has its own fixed prompt and input cap; it is
-            // bounded by the frozen model window, not the main-history budget it
-            // is trying to relieve. No request is admitted here: let L2 fall
-            // back to raw if it fits, or record the main gate failure otherwise.
-            if !crate::compaction::l2_summary_wire_fits(
-                body_bytes.len(),
-                step.model.capabilities.context_window,
-                step.model.config.max_output_tokens,
-            ) {
-                return Err(problem("summary request exceeds the frozen model window"));
+            // Summary requests share the frozen effective window (`min(window,
+            // operator_cap)`) and output reserve so an operator cap bounds both
+            // main and auxiliary requests. No request is admitted here: let L2
+            // fall back to raw if it fits, or record the main gate failure.
+            if !Self::context_budget(step).summary_wire_fits(body_bytes.len()) {
+                return Err(problem("summary request exceeds the frozen context budget"));
             }
         } else if let Some(failure) = Self::gate_failure(step, body_bytes.len()) {
             self.record_gate_failure(session, step, failure).await?;
@@ -3358,11 +3371,11 @@ mod l2_candidate_tests {
         // contiguous span. Requiring strictly greater coverage fails closed
         // even though the candidate is valid.
         assert_eq!(
-            l2_candidate_prior_count(Some(&extension), "unused", 482, "initial"),
+            l2_candidate_prior_count(Some(&extension), "unused", None, 482, "initial"),
             Some(482),
         );
         assert_eq!(
-            l2_candidate_prior_count(Some(&extension), "unused", 483, "initial"),
+            l2_candidate_prior_count(Some(&extension), "unused", None, 483, "initial"),
             None,
         );
         let larger = L2Extension {
@@ -3370,16 +3383,24 @@ mod l2_candidate_tests {
             ..extension
         };
         assert_eq!(
-            l2_candidate_prior_count(Some(&larger), "unused", 482, "initial"),
+            l2_candidate_prior_count(Some(&larger), "unused", None, 482, "initial"),
             Some(483),
         );
         assert_eq!(
-            l2_candidate_prior_count(None, "same", 482, "same"),
+            l2_candidate_prior_count(None, "same", None, 482, "same"),
             Some(482),
         );
         assert_eq!(
-            l2_candidate_prior_count(None, "different", 482, "same"),
+            l2_candidate_prior_count(None, "different", None, 482, "same"),
             None
+        );
+        assert_eq!(
+            l2_candidate_prior_count(None, "wider", Some(483), 482, "same"),
+            Some(483),
+        );
+        assert_eq!(
+            l2_candidate_prior_count(None, "changed", Some(482), 482, "same"),
+            None,
         );
     }
 }

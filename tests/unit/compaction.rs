@@ -1257,27 +1257,52 @@ fn l2_coverage_counts_escaped_bytes_and_validates_tail_after_capacity_miss() {
 #[test]
 fn l2_summary_budget_and_wire_limits_are_exact() {
     // The canonical budget is the smaller of the fixed 1 MiB absolute cap and
-    // the room left by the frozen output reserve and fixed envelope.
-    assert_eq!(l2_summary_input_budget(1_000_000, 128_000), 869_952);
-    assert_eq!(l2_summary_input_budget(256 * 1024, 8_192), 251_904);
-    assert_eq!(l2_summary_input_budget(64 * 1024, 8_192), 55_296);
+    // the room left by the effective window (`min(window, cap)`), output
+    // reserve, and fixed 2 KiB envelope.
     assert_eq!(
-        l2_summary_input_budget(4_000_000, 120_000),
+        ContextBudget::new(1_000_000, 128_000, None).summary_input_budget(),
+        869_952
+    );
+    assert_eq!(
+        ContextBudget::new(1_000_000, 64_000, Some(256_000)).summary_input_budget(),
+        189_952
+    );
+    assert_eq!(
+        ContextBudget::new(256 * 1024, 8_192, None).summary_input_budget(),
+        251_904
+    );
+    assert_eq!(
+        ContextBudget::new(64 * 1024, 8_192, None).summary_input_budget(),
+        55_296
+    );
+    assert_eq!(
+        ContextBudget::new(4_000_000, 120_000, None).summary_input_budget(),
         L2_SUMMARY_INPUT_MAX_BYTES
     );
-    // A reserve that exhausts the window (or the whole u32 range) yields a
-    // valid zero budget, never an underflow or a negative claim.
-    assert_eq!(l2_summary_input_budget(64 * 1024, 64_000), 0);
-    assert_eq!(l2_summary_input_budget(4_096, u32::MAX), 0);
+    // A reserve that exhausts the window (or operator cap) yields a valid zero
+    // budget, never an underflow.
+    assert_eq!(
+        ContextBudget::new(64 * 1024, 64_000, None).summary_input_budget(),
+        0
+    );
+    assert_eq!(
+        ContextBudget::new(1_000_000, 128_000, Some(64_000)).summary_input_budget(),
+        0
+    );
+    assert_eq!(
+        ContextBudget::new(4_096, u32::MAX, None).summary_input_budget(),
+        0
+    );
 
-    // The wire ceiling is exact: body + reserve + envelope at the window fits,
-    // one byte more does not, and saturation cannot wrap into a false pass.
-    let window: u32 = 100_000;
-    let reserve: u32 = 8_192;
-    let exact = window as usize - reserve as usize - 256;
-    assert!(l2_summary_wire_fits(exact, window, reserve));
-    assert!(!l2_summary_wire_fits(exact + 1, window, reserve));
-    assert!(!l2_summary_wire_fits(usize::MAX, window, reserve));
+    // The wire ceiling is exact for both window and operator cap.
+    let budget = ContextBudget::new(100_000, 8_192, None);
+    let exact = 100_000 - 8_192 - 256;
+    assert!(budget.summary_wire_fits(exact));
+    assert!(!budget.summary_wire_fits(exact + 1));
+    assert!(!budget.summary_wire_fits(usize::MAX));
+    let capped = ContextBudget::new(1_000_000, 8_192, Some(100_000));
+    assert!(capped.summary_wire_fits(exact));
+    assert!(!capped.summary_wire_fits(exact + 1));
 
     // A zero canonical budget is a no-op, not a malformed planning request.
     let view = selectable_view(&big_content());
@@ -1294,24 +1319,51 @@ fn l2_summary_budget_and_wire_limits_are_exact() {
 }
 
 #[test]
-fn main_input_limit_reserves_output_and_respects_the_operator_cap() {
-    // A 256K window with 64K output leaves a conservative 191,744-byte body
-    // limit; a 256K operator cap cannot undo the output reserve.
-    assert_eq!(main_input_limit_bytes(256_000, 64_000, None), 191_744);
+fn context_budget_scheme_a_derives_consistent_monotone_limits() {
+    // 256K/64K: effective_window = min(window, cap); output deducted from both.
+    let b256 = ContextBudget::new(256_000, 64_000, None);
+    assert_eq!(b256.main_strict_limit(), 191_744);
+    assert_eq!(b256.soft_pressure_byte_limit(), 172_570);
+    assert!(b256.soft_pressure_byte_limit() < b256.main_strict_limit() as usize);
+    assert_eq!(b256.window_fallback_limit(), Some(194_304));
     assert_eq!(
-        main_input_limit_bytes(256_000, 64_000, Some(256_000)),
+        ContextBudget::new(256_000, 64_000, Some(256_000)).main_strict_limit(),
         191_744
     );
     assert_eq!(
-        main_input_limit_bytes(256_000, 64_000, Some(150_000)),
-        149_744
+        ContextBudget::new(256_000, 64_000, Some(256_000)).window_fallback_limit(),
+        None
     );
-    assert_eq!(main_input_limit_bytes(500_000, 64_000, None), 435_744);
-    // A large model with a small output reserve still leaves the window edge
-    // after reserving output and the fixed envelope.
-    assert_eq!(main_input_limit_bytes(1_000_000, 128_000, None), 871_744);
-    // The output reserve cannot underflow a tiny window.
-    assert_eq!(main_input_limit_bytes(1_024, 2_048, None), 0);
+    assert!(ContextBudget::new(256_000, 64_000, Some(256_000)).exceeds_operator_cap(191_745));
+    // Under Scheme A, cap = 150K caps total window (150K - 64K - 256 = 85,744).
+    let capped = ContextBudget::new(256_000, 64_000, Some(150_000));
+    assert_eq!(capped.effective_window(), 150_000);
+    assert_eq!(capped.main_strict_limit(), 85_744);
+    assert_eq!(capped.summary_input_budget(), 83_952);
+    assert_eq!(capped.window_fallback_limit(), None);
+
+    let b500 = ContextBudget::new(500_000, 64_000, None);
+    assert_eq!(b500.main_strict_limit(), 435_744);
+    assert_eq!(b500.soft_pressure_byte_limit(), 392_170);
+    assert_eq!(b500.window_fallback_limit(), Some(440_744));
+
+    let b1m = ContextBudget::new(1_000_000, 128_000, None);
+    assert_eq!(b1m.main_strict_limit(), 871_744);
+    assert_eq!(b1m.soft_pressure_byte_limit(), 784_570);
+    assert_eq!(b1m.window_fallback_limit(), Some(881_744));
+
+    // A cap above window does not raise effective_window, but caps the fallback.
+    let over = ContextBudget::new(1_000_000, 128, Some(1_000_900));
+    assert_eq!(over.effective_window(), 1_000_000);
+    assert_eq!(over.main_strict_limit(), 999_616);
+    assert_eq!(over.window_fallback_limit(), Some(1_000_516));
+    assert!(!over.exceeds_operator_cap(1_000_000));
+    assert!(over.exceeds_operator_cap(1_000_517));
+
+    // Exhausted windows yield zero strict room and no window fallback.
+    let tiny = ContextBudget::new(1_024, 2_048, None);
+    assert_eq!(tiny.main_strict_limit(), 0);
+    assert_eq!(tiny.window_fallback_limit(), None);
 }
 
 #[test]

@@ -88,6 +88,24 @@ export const PLUGIN_STATUS_CAPABILITY = 'plugin.status';
 export function pluginStatusSupported(state) {
   return !!state?.authenticated && !!state?.capabilities?.has?.(PLUGIN_STATUS_CAPABILITY);
 }
+export const PLUGIN_REGISTRY_CAPABILITIES = Object.freeze([
+  'plugin.list', 'plugin.get', 'plugin.inspect', 'plugin.install', 'plugin.uninstall',
+  'plugin.enable', 'plugin.disable', 'plugin.update', 'plugin.config.get', 'plugin.config.set',
+]);
+export function pluginRegistryDomain(state) {
+  if (hasHostCapability(state, 'plugin.list')) return 'host';
+  if (hasScopedCapability(state, 'plugin.list')) return 'scoped';
+  return null;
+}
+export function pluginRegistrySupported(state) {
+  return pluginRegistryDomain(state) !== null;
+}
+export function pluginRegistryOperationSupported(state, operation) {
+  const domain = pluginRegistryDomain(state);
+  if (!domain) return false;
+  const method = 'plugin.' + operation;
+  return domain === 'host' ? hasHostCapability(state, method) : hasScopedCapability(state, method);
+}
 
 // Scope recovery by workspace and session within the current login lifetime.
 export function isTerminalApprovalStatus(status) { return status==='approved'||status==='denied'; }

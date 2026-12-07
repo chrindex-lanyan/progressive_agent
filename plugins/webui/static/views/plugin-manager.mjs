@@ -1,0 +1,962 @@
+import {el} from '../renderers/safe.mjs';
+import {callGlobalOrScopedRpc, humanizeError} from '../rpc.mjs';
+
+const ERROR_MESSAGES = Object.freeze({
+  plugin_protected: '内置受保护插件不允许禁用、卸载或覆盖。',
+  plugin_already_installed: '该插件已安装，如需升级请使用「更新」。',
+  plugin_not_found: '未找到对应已安装插件，请先刷新列表。',
+  plugin_limit_reached: '已安装插件数量达到上限。',
+  plugin_revision_mismatch: '插件列表已被其他操作更新，请刷新后重试。',
+  plugin_config_revision_mismatch: '插件配置已被其他操作更新，请重新打开详情后重试。',
+  plugin_id_mismatch: '目标清单的插件 ID 与当前插件不一致。',
+  plugin_managed_by_ingress_settings: '内置 WebUI 请在下方「高级：内置 WebUI 启动设置」中修改。',
+  plugin_registry_corrupt: '插件注册表文件损坏，已阻止写入；请先检查或备份 registry.json。',
+  path_must_be_absolute: '请输入绝对路径（例如 /path/to/plugin）。',
+  manifest_not_found: '指定路径不存在或缺少 plugin.json。',
+  invalid_manifest_path: '路径必须指向插件目录或 plugin.json 文件。',
+  manifest_oversized: 'plugin.json 超出 256 KiB 限制。',
+  invalid_manifest_json: 'plugin.json 解析失败，请检查 JSON 语法与必填字段。',
+  invalid_plugin_id: '插件 ID 格式无效（仅允许小写字母、数字及 . _ -）。',
+  invalid_plugin_kind: '插件类型无效（仅支持 ingress / provider / tool / preview）。',
+  invalid_config_schema: '插件 config_schema 定义无效。',
+  unknown_config_property: '包含未在 Schema 中声明的配置项。',
+  missing_required_config: '缺少必填配置项。',
+  invalid_config_value: '配置值不符合 Schema 校验要求。',
+});
+
+function formatError(error) {
+  const code = error?.data?.code;
+  if (typeof code === 'string' && Object.hasOwn(ERROR_MESSAGES, code)) {
+    const field = error?.data?.field;
+    return field && code.includes('config') ? `${ERROR_MESSAGES[code]}（${field}）` : ERROR_MESSAGES[code];
+  }
+  return humanizeError(error);
+}
+import {pluginRegistryOperationSupported, pluginRegistrySupported} from '../state.mjs';
+
+const KIND_LABELS = Object.freeze({
+  ingress: '接入',
+  provider: '模型',
+  tool: '工具',
+  preview: '预览',
+});
+
+const RUNTIME_LABELS = Object.freeze({
+  running: '运行中',
+  restarting: '重启中',
+  stopped: '未运行',
+  failed: '异常',
+  error: '异常',
+});
+
+const WARNING_LABELS = Object.freeze({
+  plugin_registry_corrupt: '插件注册表文件损坏，已只读降级；请先修复或备份 data_dir/plugins/registry.json。',
+  plugin_registry_oversized: '插件注册表超出大小上限。',
+  plugin_registry_insecure: '插件目录或注册表权限异常（非私有目录或为符号链接）。',
+  plugin_registry_unreadable: '无法读取插件注册表文件。',
+  plugin_registry_unsupported_version: '插件注册表版本不受当前 Core 支持。',
+});
+
+const text = (value, fallback = '—') =>
+  typeof value === 'string' && value.trim() ? value : Number.isFinite(value) ? String(value) : fallback;
+
+function plain(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function warningText(code) {
+  if (typeof code !== 'string') return String(code ?? '');
+  if (Object.hasOwn(WARNING_LABELS, code)) return WARNING_LABELS[code];
+  if (code.startsWith('platform_mismatch:')) return '平台不匹配：' + code.slice('platform_mismatch:'.length).trim();
+  if (code.startsWith('missing_entry_script:')) return '未找到入口脚本：' + code.slice('missing_entry_script:'.length).trim();
+  if (code.startsWith('missing_command:')) return '未找到启动命令：' + code.slice('missing_command:'.length).trim();
+  if (code.startsWith('config_incompatible:')) return '已有配置项与新 Schema 不兼容：' + code.slice('config_incompatible:'.length);
+  if (code.startsWith('config_unknown_key:')) return '已有配置项在新 Schema 中未声明：' + code.slice('config_unknown_key:'.length);
+  return code;
+}
+
+function kindLabel(kind) {
+  return Object.hasOwn(KIND_LABELS, kind) ? KIND_LABELS[kind] : text(kind);
+}
+
+function runtimeLabel(plugin) {
+  if (plugin?.source_missing) return '目录缺失';
+  const key = plugin?.runtime_state;
+  return Object.hasOwn(RUNTIME_LABELS, key) ? RUNTIME_LABELS[key] : '未知';
+}
+
+function runtimeTone(plugin) {
+  if (plugin?.source_missing) return 'is-error';
+  if (plugin?.runtime_state === 'running') return 'is-ok';
+  if (plugin?.runtime_state === 'failed' || plugin?.runtime_state === 'error') return 'is-error';
+  return '';
+}
+
+function shortDigest(digest) {
+  return typeof digest === 'string' && digest.length > 12 ? digest.slice(0, 12) + '…' : text(digest);
+}
+
+export function collectSchemaFormValues(schema, controls, clearSecretBoxes) {
+  if (!plain(schema) || !plain(schema.properties)) {
+    const raw = controls.get('__raw_json')?.value ?? '{}';
+    let parsed;
+    try {
+      parsed = JSON.parse(raw.trim() || '{}');
+    } catch {
+      return {error: '配置 JSON 格式无效。'};
+    }
+    if (!plain(parsed)) return {error: '配置必须是 JSON 对象。'};
+    return {values: parsed, clearSecrets: []};
+  }
+  const values = {};
+  const clearSecrets = [];
+  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+  for (const [key, prop] of Object.entries(schema.properties)) {
+    if (!plain(prop)) continue;
+    const node = controls.get(key);
+    if (!node) continue;
+    const label = text(prop.title, key);
+    if (prop.secret === true) {
+      const clear = !!clearSecretBoxes.get(key)?.checked;
+      if (clear) {
+        clearSecrets.push(key);
+      } else if (typeof node.value === 'string' && node.value.length > 0) {
+        values[key] = node.value;
+      }
+      continue;
+    }
+    if (prop.type === 'boolean') {
+      values[key] = !!node.checked;
+      continue;
+    }
+    if (prop.type === 'array') {
+      const lines = String(node.value ?? '')
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean);
+      if (lines.length) values[key] = lines;
+      else if (required.has(key) && prop.default === undefined) return {error: `${label} 不能为空。`};
+      continue;
+    }
+    const raw = String(node.value ?? '');
+    if (prop.type === 'integer' || prop.type === 'number') {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        if (required.has(key) && prop.default === undefined) return {error: `${label} 为必填项。`};
+        continue;
+      }
+      const parsed = Number(trimmed);
+      if (!Number.isFinite(parsed)) return {error: `${label} 必须是有效数字。`};
+      if (prop.type === 'integer' && !Number.isInteger(parsed)) return {error: `${label} 必须是整数。`};
+      if (typeof prop.minimum === 'number' && parsed < prop.minimum) return {error: `${label} 不能小于 ${prop.minimum}。`};
+      if (typeof prop.maximum === 'number' && parsed > prop.maximum) return {error: `${label} 不能大于 ${prop.maximum}。`};
+      values[key] = parsed;
+      continue;
+    }
+    if (raw === '' && prop.minLength > 0 && prop.default === undefined && !required.has(key)) {
+      continue;
+    }
+    if (raw === '') {
+      if (required.has(key) && prop.default === undefined) return {error: `${label} 为必填项。`};
+      continue;
+    }
+    if (typeof prop.minLength === 'number' && [...raw].length < prop.minLength) {
+      return {error: `${label} 长度不能少于 ${prop.minLength}。`};
+    }
+    if (typeof prop.maxLength === 'number' && [...raw].length > prop.maxLength) {
+      return {error: `${label} 长度不能超过 ${prop.maxLength}。`};
+    }
+    values[key] = raw;
+  }
+  return {values, clearSecrets};
+}
+
+export function createPluginManagerView(state, {
+  rpc,
+  document = globalThis.document,
+  confirm = message => typeof globalThis.confirm === 'function' ? globalThis.confirm(message) : true,
+  onOpenLegacyIngress = null,
+} = {}) {
+  const $ = id => document.getElementById(id);
+  let loaded = false;
+  let busy = null;
+  let sequence = 0;
+  let revision = 0;
+  let plugins = [];
+  let bundled = [];
+  let warnings = [];
+  let restartRequired = false;
+  let installOpen = false;
+  let inspected = null;
+  let selectedId = null;
+  let detailConfig = null;
+  let configControls = new Map();
+  let clearSecretBoxes = new Map();
+
+  const current = token => token === sequence && state?.authenticated === true;
+  const callPlugin = (op, params = {}) =>
+    callGlobalOrScopedRpc(state, rpc, 'plugin.' + op, params, undefined, ['plugin.' + op]);
+
+  function setStatus(id, message, kind = '') {
+    const node = $(id);
+    if (!node) return;
+    node.textContent = message || '';
+    node.className = kind ? 'status ' + kind : 'status';
+  }
+
+  function clear() {
+    sequence++;
+    loaded = false;
+    busy = null;
+    revision = 0;
+    plugins = [];
+    bundled = [];
+    warnings = [];
+    restartRequired = false;
+    installOpen = false;
+    inspected = null;
+    selectedId = null;
+    detailConfig = null;
+    configControls = new Map();
+    clearSecretBoxes = new Map();
+    setStatus('pm-status', '');
+    setStatus('pm-config-status', '');
+    render();
+  }
+
+  function syncLegacyDetails(supported) {
+    const legacy = $('settings-ingress-legacy-details');
+    if (!legacy) return;
+    if (!supported) legacy.open = true;
+  }
+
+  function renderWarnings() {
+    const box = $('pm-warnings');
+    if (!box) return;
+    box.replaceChildren();
+    box.hidden = !warnings.length;
+    for (const code of warnings) {
+      box.append(el(document, 'p', 'notice is-error', warningText(code)));
+    }
+  }
+
+  function renderInspectPreview() {
+    const preview = $('pm-inspect-preview');
+    if (!preview) return;
+    preview.replaceChildren();
+    if (!inspected?.manifest) {
+      preview.hidden = true;
+      return;
+    }
+    preview.hidden = false;
+    const m = inspected.manifest;
+    const head = el(document, 'div', 'pm-card-head');
+    head.append(el(document, 'strong', '', text(m.title, m.name)));
+    head.append(el(document, 'span', 'badge', 'v' + text(m.version)));
+    head.append(el(document, 'span', 'badge', kindLabel(m.kind)));
+    if (inspected.protected_conflict) head.append(el(document, 'span', 'badge is-error', '保留 ID 冲突'));
+    else if (inspected.already_installed) head.append(el(document, 'span', 'badge', '已安装 v' + text(inspected.installed_version)));
+    preview.append(head);
+    if (m.description) preview.append(el(document, 'p', 'hint', m.description));
+    const meta = el(document, 'p', 'hint pm-meta-line',
+      `ID: ${m.id} · 命令: ${m.command}${Array.isArray(m.args) && m.args.length ? ' ' + m.args.join(' ') : ''}`
+      + ` · 摘要: ${shortDigest(inspected.manifest_digest)}`);
+    meta.title = `${inspected.source_dir || ''}\nSHA-256: ${inspected.manifest_digest || ''}`;
+    preview.append(meta);
+    if (Array.isArray(m.capabilities) && m.capabilities.length) {
+      preview.append(el(document, 'p', 'hint pm-meta-line', '能力：' + m.capabilities.join(', ')));
+    }
+    if (Array.isArray(inspected.warnings) && inspected.warnings.length) {
+      for (const w of inspected.warnings) {
+        preview.append(el(document, 'p', 'notice', warningText(w)));
+      }
+    }
+    const actions = el(document, 'div', 'actions');
+    if (inspected.can_install && pluginRegistryOperationSupported(state, 'install')) {
+      const btn = el(document, 'button', 'primary', '确认安装');
+      btn.id = 'pm-install-confirm-btn';
+      btn.type = 'button';
+      btn.disabled = busy !== null;
+      btn.onclick = () => installInspected();
+      actions.append(btn);
+    }
+    if (inspected.can_update && pluginRegistryOperationSupported(state, 'update')) {
+      const btn = el(document, 'button', 'primary', '更新已安装版本');
+      btn.id = 'pm-install-update-btn';
+      btn.type = 'button';
+      btn.disabled = busy !== null;
+      btn.onclick = () => updatePlugin(m.id, inspected.source_dir);
+      actions.append(btn);
+    }
+    const cancel = el(document, 'button', '', '清除预检');
+    cancel.type = 'button';
+    cancel.disabled = busy !== null;
+    cancel.onclick = () => { inspected = null; renderInspectPreview(); };
+    actions.append(cancel);
+    preview.append(actions);
+  }
+
+  function renderBundled() {
+    const section = $('pm-bundled-section');
+    const list = $('pm-bundled-list');
+    if (!section || !list) return;
+    list.replaceChildren();
+    if (!bundled.length) {
+      section.hidden = true;
+      return;
+    }
+    section.hidden = false;
+    for (const item of bundled) {
+      const li = el(document, 'li', 'pm-bundled-item');
+      const info = el(document, 'div', 'pm-bundled-info');
+      const head = el(document, 'div', 'pm-card-head');
+      head.append(el(document, 'strong', '', text(item.title, item.name)));
+      head.append(el(document, 'span', 'badge', 'v' + text(item.version)));
+      head.append(el(document, 'span', 'badge', kindLabel(item.kind)));
+      info.append(head);
+      if (item.description) info.append(el(document, 'p', 'hint', item.description));
+      const pick = el(document, 'button', '', '预检安装');
+      pick.type = 'button';
+      pick.dataset.bundledInspect = item.id;
+      pick.disabled = busy !== null || !pluginRegistryOperationSupported(state, 'inspect');
+      pick.onclick = () => {
+        installOpen = true;
+        const input = $('pm-install-path');
+        if (input) input.value = item.source_dir || '';
+        renderInstallPanel();
+        void inspectPath(item.source_dir || '');
+      };
+      li.append(info, pick);
+      list.append(li);
+    }
+  }
+
+  function renderInstallPanel() {
+    const panel = $('pm-install-panel');
+    const toggle = $('pm-install-toggle-btn');
+    if (panel) panel.hidden = !installOpen;
+    if (toggle) {
+      toggle.hidden = !pluginRegistryOperationSupported(state, 'inspect');
+      toggle.setAttribute('aria-expanded', String(installOpen));
+      toggle.textContent = installOpen ? '收起安装' : '＋ 安装插件';
+    }
+    const inspectBtn = $('pm-inspect-btn');
+    if (inspectBtn) inspectBtn.disabled = busy !== null || !pluginRegistryOperationSupported(state, 'inspect');
+    renderInspectPreview();
+    renderBundled();
+  }
+
+  function renderConfigForm(plugin) {
+    const container = $('pm-config-form');
+    if (!container) return;
+    container.replaceChildren();
+    configControls = new Map();
+    clearSecretBoxes = new Map();
+    const canSave = pluginRegistryOperationSupported(state, 'config.set');
+
+    if (plugin.id === 'webui' || plugin.config_managed_by === 'ingress.settings') {
+      container.append(el(document, 'p', 'hint', '内置 WebUI 启动参数与实时状态位于下方高级面板。'));
+      const openBtn = el(document, 'button', '', '展开启动设置');
+      openBtn.type = 'button';
+      openBtn.onclick = () => {
+        const legacy = $('settings-ingress-legacy-details');
+        if (legacy) { legacy.open = true; legacy.scrollIntoView?.({behavior: 'smooth', block: 'nearest'}); }
+        const ro = $('settings-ingress-readonly-details');
+        if (ro) ro.open = true;
+        onOpenLegacyIngress?.();
+      };
+      container.append(openBtn);
+      return;
+    }
+
+    if (!detailConfig) {
+      container.append(el(document, 'p', 'hint', '正在加载配置…'));
+      return;
+    }
+
+    const schema = detailConfig.schema;
+    const saved = plain(detailConfig.values) ? detailConfig.values : {};
+    const defaults = plain(detailConfig.defaults) ? detailConfig.defaults : {};
+    const configuredSecrets = new Set(Array.isArray(detailConfig.configured_secrets) ? detailConfig.configured_secrets : []);
+
+    if (plain(schema) && plain(schema.properties) && Object.keys(schema.properties).length) {
+      const grid = el(document, 'div', 'settings-grid pm-config-grid');
+      const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+      for (const [key, prop] of Object.entries(schema.properties)) {
+        if (!plain(prop)) continue;
+        const field = el(document, 'div', 'settings-field');
+        const inputId = 'pm-cfg-' + key;
+        const labelText = text(prop.title, key) + (required.has(key) ? ' *' : '');
+        const label = el(document, 'label', '', labelText);
+        label.setAttribute('for', inputId);
+        if (prop.description) {
+          const helpId = inputId + '-help';
+          const trigger = el(document, 'button', 'field-help-trigger', '说明');
+          trigger.type = 'button';
+          trigger.setAttribute('data-field-help', '');
+          trigger.setAttribute('aria-label', '说明：' + text(prop.title, key));
+          trigger.setAttribute('aria-controls', helpId);
+          trigger.setAttribute('aria-expanded', 'false');
+          trigger.title = prop.description;
+          const note = el(document, 'span', 'field-help-panel', prop.description);
+          note.id = helpId;
+          note.setAttribute('role', 'note');
+          note.hidden = true;
+          let pinned = false;
+          const setOpen = open => {
+            note.hidden = !open;
+            trigger.setAttribute('aria-expanded', String(open));
+            if (open && trigger.getBoundingClientRect && note.getBoundingClientRect && document.documentElement) {
+              const r = trigger.getBoundingClientRect();
+              const b = note.getBoundingClientRect();
+              const w = document.documentElement.clientWidth || 1024;
+              const h = document.documentElement.clientHeight || 768;
+              note.style.left = Math.max(6, Math.min(r.left, w - b.width - 6)) + 'px';
+              note.style.top = Math.max(6, r.bottom + 6 + b.height <= h ? r.bottom + 6 : r.top - b.height - 6) + 'px';
+            }
+          };
+          trigger.addEventListener?.('pointerenter', e => { if (e?.pointerType !== 'touch' && !pinned) setOpen(true); });
+          trigger.addEventListener?.('pointerleave', () => { if (!pinned) setOpen(false); });
+          trigger.addEventListener?.('click', e => { e?.preventDefault?.(); pinned = !pinned; setOpen(pinned); });
+          trigger.addEventListener?.('blur', () => { pinned = false; setOpen(false); });
+          label.append(trigger, note);
+        }
+        const currentValue = Object.hasOwn(saved, key) && saved[key] !== null ? saved[key] : undefined;
+        const defValue = Object.hasOwn(defaults, key) ? defaults[key] : prop.default;
+
+        if (prop.type === 'boolean') {
+          const row = el(document, 'label', 'check settings-toggle-row');
+          row.setAttribute('for', inputId);
+          const input = document.createElement('input');
+          input.id = inputId;
+          input.type = 'checkbox';
+          input.className = 'settings-toggle-input';
+          input.setAttribute('role', 'switch');
+          input.checked = currentValue !== undefined ? !!currentValue : !!defValue;
+          input.disabled = !canSave || busy !== null;
+          configControls.set(key, input);
+          row.append(input, el(document, 'span', '', labelText));
+          field.append(row);
+          if (prop.description) field.append(el(document, 'p', 'hint', prop.description));
+        } else if (Array.isArray(prop.enum) && prop.enum.length) {
+          const select = document.createElement('select');
+          select.id = inputId;
+          select.disabled = !canSave || busy !== null;
+          if (!required.has(key) && defValue === undefined) {
+            const emptyOpt = el(document, 'option', '', '（未设置）');
+            emptyOpt.value = '';
+            select.append(emptyOpt);
+          }
+          for (const variant of prop.enum) {
+            const opt = el(document, 'option', '', String(variant));
+            opt.value = String(variant);
+            select.append(opt);
+          }
+          const active = currentValue !== undefined ? currentValue : defValue;
+          select.value = active !== undefined ? String(active) : '';
+          configControls.set(key, select);
+          field.append(label, select);
+        } else if (prop.type === 'array') {
+          const area = document.createElement('textarea');
+          area.id = inputId;
+          area.rows = 3;
+          area.placeholder = '每行一项';
+          area.value = Array.isArray(currentValue) ? currentValue.join('\n')
+            : Array.isArray(defValue) ? defValue.join('\n') : '';
+          area.disabled = !canSave || busy !== null;
+          configControls.set(key, area);
+          field.append(label, area);
+        } else {
+          const input = document.createElement('input');
+          input.id = inputId;
+          input.autocomplete = 'off';
+          if (prop.secret === true) {
+            input.type = 'password';
+            input.value = '';
+            input.placeholder = configuredSecrets.has(key) ? '已配置（留空保持不变）' : '输入密钥';
+          } else if (prop.type === 'integer' || prop.type === 'number') {
+            input.type = 'number';
+            input.step = prop.type === 'integer' ? '1' : 'any';
+            if (typeof prop.minimum === 'number') input.min = String(prop.minimum);
+            if (typeof prop.maximum === 'number') input.max = String(prop.maximum);
+            input.value = currentValue !== undefined ? String(currentValue) : '';
+            if (defValue !== undefined) input.placeholder = `默认 ${defValue}`;
+          } else {
+            input.type = 'text';
+            input.value = currentValue !== undefined ? String(currentValue) : '';
+            if (defValue !== undefined) input.placeholder = String(defValue);
+          }
+          input.disabled = !canSave || busy !== null;
+          configControls.set(key, input);
+          field.append(label, input);
+          if (prop.secret === true && configuredSecrets.has(key)) {
+            const clearRow = el(document, 'label', 'check pm-secret-clear');
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.disabled = !canSave || busy !== null;
+            clearSecretBoxes.set(key, box);
+            clearRow.append(box, el(document, 'span', '', '清除已保存密钥'));
+            field.append(clearRow);
+          }
+        }
+        grid.append(field);
+      }
+      container.append(grid);
+    } else {
+      const field = el(document, 'div', 'settings-field');
+      const label = el(document, 'label', '', '自定义配置（JSON 对象）');
+      label.setAttribute('for', 'pm-cfg-raw');
+      const area = document.createElement('textarea');
+      area.id = 'pm-cfg-raw';
+      area.rows = 5;
+      area.spellcheck = false;
+      area.value = JSON.stringify(saved, null, 2);
+      area.disabled = !canSave || busy !== null;
+      configControls.set('__raw_json', area);
+      field.append(label, area);
+      container.append(field);
+    }
+
+    const actions = el(document, 'div', 'actions');
+    const saveBtn = el(document, 'button', 'primary', '保存配置');
+    saveBtn.id = 'pm-config-save-btn';
+    saveBtn.type = 'button';
+    saveBtn.disabled = !canSave || busy !== null;
+    saveBtn.onclick = () => saveConfig(plugin.id);
+    actions.append(saveBtn);
+
+    if (plain(schema) && plain(schema.properties)) {
+      const resetBtn = el(document, 'button', '', '恢复默认');
+      resetBtn.type = 'button';
+      resetBtn.disabled = !canSave || busy !== null;
+      resetBtn.onclick = () => {
+        for (const [key, prop] of Object.entries(schema.properties)) {
+          const node = configControls.get(key);
+          if (!node || !plain(prop) || prop.secret === true) continue;
+          const def = Object.hasOwn(defaults, key) ? defaults[key] : prop.default;
+          if (prop.type === 'boolean') node.checked = !!def;
+          else if (prop.type === 'array') node.value = Array.isArray(def) ? def.join('\n') : '';
+          else node.value = def !== undefined ? String(def) : '';
+        }
+        setStatus('pm-config-status', '已填入默认值，点击「保存配置」生效。');
+      };
+      actions.append(resetBtn);
+    }
+    container.append(actions);
+  }
+
+  function renderDetail() {
+    const panel = $('pm-detail');
+    if (!panel) return;
+    const plugin = plugins.find(item => item.id === selectedId);
+    if (!plugin) {
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = false;
+    const title = $('pm-detail-title');
+    if (title) title.textContent = `${text(plugin.title, plugin.name)} · v${text(plugin.version)}`;
+    const meta = $('pm-detail-meta');
+    if (meta) {
+      meta.replaceChildren();
+      const rows = [
+        ['标识', plugin.id],
+        ['类型', kindLabel(plugin.kind)],
+        ['来源', plugin.origin === 'builtin' ? '内置受保护' : '本地目录'],
+        ['状态', `${runtimeLabel(plugin)} · ${plugin.enabled ? '已启用' : '已禁用'}${plugin.restart_required ? ' · 待重启' : ''}`],
+        ['命令', text(plugin.command) + (Array.isArray(plugin.args) && plugin.args.length ? ' ' + plugin.args.join(' ') : '')],
+        ['环境变量', Array.isArray(plugin.env_allowlist) && plugin.env_allowlist.length ? plugin.env_allowlist.join(', ') : '无'],
+        ['能力', Array.isArray(plugin.capabilities) && plugin.capabilities.length ? plugin.capabilities.join(', ') : '无'],
+      ];
+      if (plugin.source_path) rows.push(['路径', plugin.source_path]);
+      if (plugin.manifest_digest) rows.push(['清单摘要', shortDigest(plugin.manifest_digest)]);
+      for (const [label, value] of rows) {
+        const cell = el(document, 'div', 'usage-metric');
+        cell.append(el(document, 'dt', '', label));
+        const dd = el(document, 'dd', '', value);
+        if (label === '清单摘要' && plugin.manifest_digest) dd.title = plugin.manifest_digest;
+        if (label === '路径' || label === '命令') dd.title = value;
+        cell.append(dd);
+        meta.append(cell);
+      }
+    }
+    renderConfigForm(plugin);
+  }
+
+  function renderList() {
+    const list = $('pm-list');
+    if (!list) return;
+    list.replaceChildren();
+    if (!loaded) {
+      list.append(el(document, 'li', 'empty', busy === 'load' ? '正在加载插件列表…' : '尚未加载插件列表。'));
+      return;
+    }
+    if (!plugins.length) {
+      list.append(el(document, 'li', 'empty', '暂无已安装插件。'));
+      return;
+    }
+    const canToggle = pluginRegistryOperationSupported(state, 'enable') && pluginRegistryOperationSupported(state, 'disable');
+    const canUpdate = pluginRegistryOperationSupported(state, 'update');
+    const canUninstall = pluginRegistryOperationSupported(state, 'uninstall');
+    for (const plugin of plugins) {
+      const li = el(document, 'li', 'card pm-card' + (plugin.id === selectedId ? ' is-selected' : ''));
+      li.dataset.pluginId = plugin.id;
+      const body = el(document, 'div', 'pm-card-body');
+      const head = el(document, 'div', 'pm-card-head');
+      head.append(el(document, 'strong', '', text(plugin.title, plugin.name)));
+      head.append(el(document, 'span', 'badge', 'v' + text(plugin.version)));
+      head.append(el(document, 'span', 'badge', kindLabel(plugin.kind)));
+      const rtTone = runtimeTone(plugin);
+      head.append(el(document, 'span', rtTone ? 'badge ' + rtTone : 'badge', runtimeLabel(plugin)));
+      if (plugin.protected) {
+        head.append(el(document, 'span', 'badge pm-badge-protected', '内置保护'));
+      } else {
+        head.append(el(document, 'span', 'badge', plugin.enabled ? '已启用' : '已禁用'));
+      }
+      if (plugin.restart_required) {
+        head.append(el(document, 'span', 'badge pm-badge-restart', '待重启'));
+      }
+      body.append(head);
+      if (plugin.description) body.append(el(document, 'p', 'hint pm-card-desc', plugin.description));
+
+      const controls = el(document, 'div', 'pm-card-actions');
+      const toggle = document.createElement('input');
+      toggle.type = 'checkbox';
+      toggle.className = 'settings-toggle-input';
+      toggle.setAttribute('role', 'switch');
+      toggle.setAttribute('aria-label', `${plugin.enabled ? '禁用' : '启用'} ${text(plugin.title, plugin.name)}`);
+      toggle.dataset.pluginToggle = plugin.id;
+      toggle.checked = !!plugin.enabled;
+      toggle.disabled = !!plugin.protected || !canToggle || busy !== null;
+      toggle.title = plugin.protected ? '内置插件受保护，不可禁用' : (plugin.enabled ? '点击禁用' : '点击启用');
+      toggle.onchange = () => togglePlugin(plugin.id, !!toggle.checked);
+      controls.append(toggle);
+
+      const detailBtn = el(document, 'button', '', plugin.id === selectedId ? '收起' : '详情');
+      detailBtn.type = 'button';
+      detailBtn.dataset.pluginDetail = plugin.id;
+      detailBtn.disabled = busy !== null;
+      detailBtn.onclick = () => {
+        if (selectedId === plugin.id) {
+          selectedId = null;
+          detailConfig = null;
+          setStatus('pm-config-status', '');
+          render();
+        } else {
+          void openDetail(plugin.id);
+        }
+      };
+      controls.append(detailBtn);
+
+      if (!plugin.protected) {
+        const updBtn = el(document, 'button', '', '更新');
+        updBtn.type = 'button';
+        updBtn.dataset.pluginUpdate = plugin.id;
+        updBtn.disabled = !canUpdate || busy !== null;
+        updBtn.onclick = () => updatePlugin(plugin.id);
+        controls.append(updBtn);
+
+        const rmBtn = el(document, 'button', 'danger', '卸载');
+        rmBtn.type = 'button';
+        rmBtn.dataset.pluginUninstall = plugin.id;
+        rmBtn.disabled = !canUninstall || busy !== null;
+        rmBtn.onclick = () => uninstallPlugin(plugin);
+        controls.append(rmBtn);
+      }
+
+      li.append(body, controls);
+      list.append(li);
+    }
+  }
+
+  function render() {
+    const root = $('settings-plugin-manager');
+    const supported = pluginRegistrySupported(state);
+    if (root) root.hidden = !supported;
+    syncLegacyDetails(supported);
+    if (!supported) return;
+    const refreshBtn = $('pm-refresh-btn');
+    if (refreshBtn) refreshBtn.disabled = busy !== null;
+    const restartBanner = $('pm-restart-banner');
+    if (restartBanner) restartBanner.hidden = !restartRequired;
+    renderWarnings();
+    renderInstallPanel();
+    renderList();
+    renderDetail();
+  }
+
+  async function load({quiet = false} = {}) {
+    if (!pluginRegistrySupported(state) || busy) return false;
+    busy = 'load';
+    render();
+    if (!quiet) setStatus('pm-status', '正在读取插件列表…');
+    const token = ++sequence;
+    try {
+      const result = await callPlugin('list', {});
+      if (!current(token)) return false;
+      revision = Number.isSafeInteger(result?.revision) ? result.revision : 0;
+      plugins = Array.isArray(result?.plugins) ? result.plugins : [];
+      bundled = Array.isArray(result?.bundled) ? result.bundled : [];
+      warnings = Array.isArray(result?.warnings) ? result.warnings : [];
+      restartRequired = result?.restart_required === true;
+      loaded = true;
+      if (selectedId && !plugins.some(item => item.id === selectedId)) {
+        selectedId = null;
+        detailConfig = null;
+      }
+      if (!quiet) setStatus('pm-status', `共 ${plugins.length} 个已安装插件`, 'is-ok');
+      return true;
+    } catch (error) {
+      if (!current(token)) return false;
+      setStatus('pm-status', formatError(error), 'is-error');
+      return false;
+    } finally {
+      if (token === sequence) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function inspectPath(rawPath) {
+    const target = String(rawPath ?? $('pm-install-path')?.value ?? '').trim();
+    if (!target) {
+      setStatus('pm-status', '请输入插件目录或 plugin.json 的绝对路径。', 'is-error');
+      return false;
+    }
+    if (busy) return false;
+    busy = 'inspect';
+    inspected = null;
+    render();
+    setStatus('pm-status', '正在预检清单…');
+    const token = ++sequence;
+    try {
+      const result = await callPlugin('inspect', {path: target});
+      if (!current(token)) return false;
+      inspected = result;
+      setStatus('pm-status', '预检通过，请确认后安装。', 'is-ok');
+      return true;
+    } catch (error) {
+      if (!current(token)) return false;
+      inspected = null;
+      setStatus('pm-status', formatError(error), 'is-error');
+      return false;
+    } finally {
+      if (token === sequence) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function installInspected() {
+    if (!inspected?.source_dir || busy) return false;
+    busy = 'install';
+    render();
+    setStatus('pm-status', '正在安装插件…');
+    const token = ++sequence;
+    try {
+      const result = await callPlugin('install', {
+        path: inspected.source_dir,
+        enabled: true,
+        expected_revision: revision,
+      });
+      if (!current(token)) return false;
+      const installedId = result?.plugin?.id ?? null;
+      inspected = null;
+      installOpen = false;
+      const input = $('pm-install-path');
+      if (input) input.value = '';
+      busy = null;
+      const reloaded = await load({quiet: true});
+      if (!reloaded) return true;
+      setStatus('pm-status', `已安装 ${installedId ?? '插件'}，重启 Core 后生效。`, 'is-ok');
+      if (installedId) void openDetail(installedId);
+      return true;
+    } catch (error) {
+      if (!current(token)) return false;
+      setStatus('pm-status', formatError(error), 'is-error');
+      return false;
+    } finally {
+      if (token === sequence) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function togglePlugin(id, enabled) {
+    if (busy) return false;
+    busy = 'toggle';
+    render();
+    const token = ++sequence;
+    try {
+      const result = await callPlugin(enabled ? 'enable' : 'disable', {id, expected_revision: revision});
+      if (!current(token)) return false;
+      if (Number.isSafeInteger(result?.revision)) revision = result.revision;
+      if (result?.plugin) {
+        plugins = plugins.map(item => item.id === id ? result.plugin : item);
+      }
+      if (result?.restart_required) restartRequired = true;
+      setStatus('pm-status', `已${enabled ? '启用' : '禁用'} ${id}，重启 Core 后生效。`, 'is-ok');
+      return true;
+    } catch (error) {
+      if (!current(token)) return false;
+      setStatus('pm-status', formatError(error), 'is-error');
+      return false;
+    } finally {
+      if (token === sequence) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function updatePlugin(id, overridePath = null) {
+    if (busy) return false;
+    busy = 'update';
+    render();
+    setStatus('pm-status', `正在更新 ${id}…`);
+    const token = ++sequence;
+    try {
+      const params = {id, expected_revision: revision};
+      if (overridePath) params.path = overridePath;
+      const result = await callPlugin('update', params);
+      if (!current(token)) return false;
+      if (Number.isSafeInteger(result?.revision)) revision = result.revision;
+      if (result?.plugin) {
+        plugins = plugins.map(item => item.id === id ? result.plugin : item);
+      }
+      if (result?.restart_required) restartRequired = true;
+      inspected = null;
+      const cfgWarn = Array.isArray(result?.config_warnings) && result.config_warnings.length
+        ? '（提示：' + result.config_warnings.map(warningText).join('；') + '）' : '';
+      setStatus('pm-status', result?.changed
+        ? `已更新 ${id} 至 v${result.plugin?.version ?? ''}，重启 Core 后生效。${cfgWarn}`
+        : `${id} 已是最新清单。${cfgWarn}`, 'is-ok');
+      if (selectedId === id) {
+        busy = null;
+        await openDetail(id);
+      }
+      return true;
+    } catch (error) {
+      if (!current(token)) return false;
+      setStatus('pm-status', formatError(error), 'is-error');
+      return false;
+    } finally {
+      if (token === sequence) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function uninstallPlugin(plugin) {
+    if (plugin?.protected || busy) return false;
+    const label = text(plugin.title, plugin.id);
+    if (!confirm(`确认卸载插件「${label}」并删除其独立配置？重启 Core 后生效。`)) return false;
+    busy = 'uninstall';
+    render();
+    const token = ++sequence;
+    try {
+      await callPlugin('uninstall', {id: plugin.id, confirm: true, expected_revision: revision});
+      if (!current(token)) return false;
+      if (selectedId === plugin.id) { selectedId = null; detailConfig = null; }
+      busy = null;
+      const reloaded = await load({quiet: true});
+      if (!reloaded) return true;
+      setStatus('pm-status', `已卸载 ${plugin.id}，重启 Core 后生效。`, 'is-ok');
+      return true;
+    } catch (error) {
+      if (!current(token)) return false;
+      setStatus('pm-status', formatError(error), 'is-error');
+      return false;
+    } finally {
+      if (token === sequence) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  async function openDetail(id) {
+    selectedId = id;
+    detailConfig = null;
+    setStatus('pm-config-status', '');
+    render();
+    if (id === 'webui' || !pluginRegistryOperationSupported(state, 'config.get')) return true;
+    const token = ++sequence;
+    try {
+      const result = await callPlugin('config.get', {id});
+      if (!current(token) || selectedId !== id) return false;
+      detailConfig = result;
+      renderDetail();
+      return true;
+    } catch (error) {
+      if (!current(token)) return false;
+      setStatus('pm-config-status', formatError(error), 'is-error');
+      return false;
+    }
+  }
+
+  async function saveConfig(id) {
+    if (!detailConfig || busy) return false;
+    const collected = collectSchemaFormValues(detailConfig.schema, configControls, clearSecretBoxes);
+    if (collected.error) {
+      setStatus('pm-config-status', collected.error, 'is-error');
+      return false;
+    }
+    busy = 'config';
+    render();
+    setStatus('pm-config-status', '正在保存配置…');
+    const token = ++sequence;
+    try {
+      const result = await callPlugin('config.set', {
+        id,
+        values: collected.values,
+        clear_secrets: collected.clearSecrets,
+        expected_revision: detailConfig.revision,
+      });
+      if (!current(token)) return false;
+      detailConfig = result;
+      restartRequired = true;
+      plugins = plugins.map(item => item.id === id ? {...item, restart_required: true, config_revision: result.revision} : item);
+      setStatus('pm-config-status', '配置已保存，重启 Core 后生效。', 'is-ok');
+      return true;
+    } catch (error) {
+      if (!current(token)) return false;
+      setStatus('pm-config-status', formatError(error), 'is-error');
+      return false;
+    } finally {
+      if (token === sequence) {
+        busy = null;
+        render();
+      }
+    }
+  }
+
+  $('pm-refresh-btn') && ($('pm-refresh-btn').onclick = () => void load());
+  $('pm-install-toggle-btn') && ($('pm-install-toggle-btn').onclick = () => {
+    installOpen = !installOpen;
+    renderInstallPanel();
+    if (installOpen) $('pm-install-path')?.focus?.();
+  });
+  $('pm-inspect-btn') && ($('pm-inspect-btn').onclick = () => void inspectPath());
+  $('pm-detail-close-btn') && ($('pm-detail-close-btn').onclick = () => {
+    selectedId = null;
+    detailConfig = null;
+    setStatus('pm-config-status', '');
+    render();
+  });
+
+  return {
+    render,
+    load,
+    clear,
+    inspectPath,
+    openDetail,
+    saveConfig,
+    isLoaded: () => loaded,
+    isBusy: () => busy !== null,
+  };
+}

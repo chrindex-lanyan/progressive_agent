@@ -352,6 +352,11 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/views/navigation.mjs"),
     },
     StaticAsset {
+        path: "/static/views/plugin-manager.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/views/plugin-manager.mjs"),
+    },
+    StaticAsset {
         path: "/static/views/field-help.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/views/field-help.mjs"),

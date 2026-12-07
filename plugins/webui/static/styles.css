@@ -2576,3 +2576,181 @@ details[open]>summary{margin-bottom:8px}
   margin-top:4px;
   font-size:11.5px;
 }
+
+/* Phase C2: Plugin Manager card list, install inspect panel, and schema config form. Zero hex. */
+:root[data-style="material-design"] .pm-section{
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+  margin-bottom:16px;
+}
+:root[data-style="material-design"] .pm-header,
+:root[data-style="material-design"] .pm-detail-head{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:8px;
+}
+:root[data-style="material-design"] .pm-header h3,
+:root[data-style="material-design"] .pm-detail-head h4{
+  margin:0;
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+}
+:root[data-style="material-design"] .pm-install-panel{
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+  padding:14px;
+  border-radius:var(--radius-md);
+  background:var(--soft);
+  border:1px solid var(--line-soft);
+}
+:root[data-style="material-design"] .pm-install-row{
+  display:flex;
+  align-items:center;
+  gap:8px;
+}
+:root[data-style="material-design"] .pm-install-row input{
+  flex:1 1 auto;
+  min-width:0;
+}
+:root[data-style="material-design"] .pm-inspect-preview{
+  padding:12px;
+  border-radius:var(--radius-sm);
+  border:1px solid var(--line);
+  background:var(--card-bg);
+  display:flex;
+  flex-direction:column;
+  gap:6px;
+}
+:root[data-style="material-design"] .pm-bundled-section h4{
+  margin:4px 0 6px;
+  font-size:12.5px;
+  color:var(--muted-strong);
+}
+:root[data-style="material-design"] .pm-bundled-list{
+  list-style:none;
+  margin:0;
+  padding:0;
+  display:flex;
+  flex-direction:column;
+  gap:6px;
+}
+:root[data-style="material-design"] .pm-bundled-item{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  padding:8px 12px;
+  border-radius:var(--radius-sm);
+  border:1px solid var(--line-soft);
+  background:var(--card-bg);
+}
+:root[data-style="material-design"] .pm-bundled-info{
+  min-width:0;
+  flex:1 1 auto;
+}
+:root[data-style="material-design"] .pm-bundled-info .hint{
+  margin:2px 0 0;
+}
+:root[data-style="material-design"] .pm-list{
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+}
+:root[data-style="material-design"] .pm-card{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:10px 14px;
+  padding:12px 14px;
+  border-radius:var(--radius-md);
+  border:1px solid var(--line-soft);
+  background:var(--card-bg);
+  transition:border-color var(--duration) var(--ease),background var(--duration) var(--ease);
+}
+:root[data-style="material-design"] .pm-card.is-selected{
+  border-color:var(--blue);
+  background:var(--tint);
+}
+:root[data-style="material-design"] .pm-card-body{
+  flex:1 1 18rem;
+  min-width:0;
+}
+:root[data-style="material-design"] .pm-card-head{
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:6px;
+}
+:root[data-style="material-design"] .pm-card-desc,
+:root[data-style="material-design"] .pm-meta-line{
+  margin:4px 0 0;
+  overflow-wrap:anywhere;
+}
+:root[data-style="material-design"] .pm-card-actions{
+  display:flex;
+  align-items:center;
+  gap:6px;
+  flex:0 0 auto;
+}
+:root[data-style="material-design"] .pm-badge-protected{
+  background:var(--tint);
+  color:var(--blue);
+  border-color:var(--line-strong);
+}
+:root[data-style="material-design"] .pm-badge-restart{
+  background:var(--warn-bg);
+  color:var(--warn);
+  border-color:var(--warn-line);
+}
+:root[data-style="material-design"] .pm-detail{
+  padding:14px 16px;
+  border-radius:var(--radius-md);
+  border:1px solid var(--line);
+  background:var(--card-bg);
+  display:flex;
+  flex-direction:column;
+  gap:12px;
+}
+:root[data-style="material-design"] .pm-detail-head button{
+  width:28px;
+  height:28px;
+  min-width:28px;
+  min-height:28px;
+  padding:0;
+  border-radius:999px;
+}
+:root[data-style="material-design"] .pm-config-block h4{
+  margin:0 0 8px;
+  font-size:13.5px;
+}
+:root[data-style="material-design"] .pm-config-grid{
+  align-items:end;
+  gap:10px 14px;
+  margin-bottom:10px;
+}
+:root[data-style="material-design"] .pm-secret-clear{
+  margin-top:4px;
+  font-size:11.5px;
+  color:var(--muted);
+}
+:root[data-style="material-design"] #settings-ingress-legacy-details{
+  margin-top:8px;
+  padding:10px 14px;
+  border:1px solid var(--line-soft);
+  border-radius:var(--radius-md);
+  background:var(--soft);
+}
+:root[data-style="material-design"] #settings-ingress-legacy-details > summary{
+  font-weight:580;
+  color:var(--muted-strong);
+  cursor:pointer;
+}
+:root[data-style="material-design"] #settings-ingress-legacy-details[open] > summary{
+  margin-bottom:10px;
+}

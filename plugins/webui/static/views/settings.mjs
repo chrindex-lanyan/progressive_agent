@@ -3,7 +3,7 @@
 // optional credential-file PATHS; secrets never enter the catalog summary.
 import {el} from '../renderers/safe.mjs';
 import {$,status,option} from './dom.mjs';
-import {displayedHarnessCapabilities,harnessSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities,hostKbOnly,kbSupported,KB_MERGE} from '../state.mjs';
+import {displayedHarnessCapabilities,harnessSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,pluginRegistrySupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities,hostKbOnly,kbSupported,KB_MERGE} from '../state.mjs';
 import {callGlobalOrScopedRpc,isRevisionConflict} from '../rpc.mjs';
 import {createWorkspaceLifecycle,workspaceLifecycleSupported,createWorkspaceArchive} from './workspace-lifecycle.mjs';
 import {createPanelTabs} from './tabs.mjs';
@@ -940,7 +940,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       state.workspaceId ?? null,
     ]);
   }
-  let harness, ingress, pluginStatus, kb;
+  let harness, ingress, pluginStatus, pluginManager, kb;
   const workspaceKbButton = $('workspace-lifecycle-kb');
   function openKbScope(scope, from) {
     if (!kbAvailable() || (scope === 'workspace' && needsWorkspace())) return;
@@ -1000,7 +1000,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   function tabVisible(tab) { return isOpen() && activeTab === tab && availableTabs().includes(tab); }
   function panelReady(tab) {
     if (tab === 'kb') return !!kb;
-    if (tab === 'ingress') return !!(ingress && pluginStatus);
+    if (tab === 'ingress') return !!(ingress && pluginStatus && pluginManager);
     return !HARNESS_TABS.includes(tab) || !!harness;
   }
   async function withVisiblePanel(tab, action) {
@@ -1011,6 +1011,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       const modules = await Promise.all([
         tab === 'kb' ? import('./kb.mjs') : import('./harness-settings.mjs'),
         tab === 'ingress' ? import('./plugin-status.mjs') : null,
+        tab === 'ingress' ? import('./plugin-manager.mjs') : null,
       ]).catch(() => null);
       if (!tabVisible(tab)) return false;
       if (!modules) {
@@ -1018,7 +1019,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         return false;
       }
       if (!panelReady(tab)) {
-        const [view, plugin] = modules;
+        const [view, plugin, manager] = modules;
         const options = {rpc, onError, onDirty: renderDirty, onBusyChange: syncButtons};
         if (tab === 'kb') kb = view.createKbView(state, {rpc});
         else if (tab === 'ingress') {
@@ -1026,6 +1027,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
             if (activeTab === 'ingress') status('settings-status', text, kind);
           }});
           pluginStatus = plugin.createPluginStatusView(state, {rpc});
+          pluginManager = manager.createPluginManagerView(state, {rpc});
         } else harness = view.createHarnessView(state, {...options,
           onRender: () => { lastSystemSignature = systemRenderSignature(); }});
         status('settings-status', '');
@@ -1035,6 +1037,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     return action();
   }
   function pluginStatusAvailable() { return !needsWorkspace() && pluginStatusSupported(state); }
+  function pluginManagerAvailable() { return pluginRegistrySupported(state); }
   function ensureSupported() {
     if (!state.authenticated) { status('settings-status', '请先登录后再打开设置。', 'is-error'); return false; }
     if (!supported()) { status('settings-status', '服务端未声明 provider.settings.get/save/reset 能力，设置页不可用。', 'is-error'); return false; }
@@ -2517,7 +2520,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const tabs = [];
     if (globalSettings.available()) tabs.push('global');
     if (supported()) tabs.push('provider');
-    if (ingressAvailable() || pluginStatusAvailable()) tabs.push('ingress');
+    if (ingressAvailable() || pluginStatusAvailable() || pluginManagerAvailable()) tabs.push('ingress');
     const hasHarness = harnessAvailable();
     if (hasHarness) tabs.push('runtime', 'prompts', 'tools');
     if (archiveAvailable()) tabs.push('archive');
@@ -2531,7 +2534,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   const PANEL_IDS = {global: 'settings-panel-global', provider: 'settings-panel-provider', ingress: 'settings-panel-ingress', runtime: 'settings-panel-runtime',
     prompts: 'settings-panel-prompts', tools: 'settings-panel-tools', system: 'settings-panel-system',
     archive: 'settings-panel-archive', kb: 'settings-panel-kb'};
-  const TAB_TITLES = {global: '通用设置', provider: '服务商与模型', ingress: '接入插件', runtime: '运行参数',
+  const TAB_TITLES = {global: '通用设置', provider: '服务商与模型', ingress: '插件管理', runtime: '运行参数',
     prompts: '提示词', tools: '工具', system: '系统', archive: '已归档工作区', kb: '资料库'};
   function renderTabs(tabs = availableTabs()) {
     if (workspaceKbButton) workspaceKbButton.hidden = needsWorkspace() || !tabs.includes('kb');
@@ -2629,6 +2632,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     } else if (tab === 'ingress') {
       return withVisiblePanel(tab, () => {
         const reads = [];
+        pluginManager.render();
+        if (pluginManagerAvailable() && !pluginManager.isLoaded() && !pluginManager.isBusy()) reads.push(pluginManager.load());
         ingress.render();
         if (ingressAvailable() && !ingress.isLoaded() && !ingress.isBusy()) reads.push(ingress.load());
         pluginStatus.render();
@@ -2706,7 +2711,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (discovery) closeDiscovery({silent: true});
     harness?.clear(); ingress?.clear();
     if (!preserveWork) { workspaceLifecycle.clear(); archive.clear(); }
-    if (!preserveWork) { kb?.clear(); pluginStatus?.clear(); globalSettings.clear(); }
+    if (!preserveWork) { kb?.clear(); pluginStatus?.clear(); pluginManager?.clear(); globalSettings.clear(); }
     close(true);
     $('settings-providers')?.replaceChildren();
     status('settings-status', '');
@@ -2745,7 +2750,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       // Capabilities can disappear after a Core restart/upgrade. Invalidate any
       // in-flight provider get as well as clearing the current generation.
       requestSequence++; busy = null; lastSystemSignature = null;
-      harness?.clear(); ingress?.clear(); kb?.clear(); pluginStatus?.clear();
+      harness?.clear(); ingress?.clear(); kb?.clear(); pluginStatus?.clear(); pluginManager?.clear();
       draft = null; loaded = false; dirty = false; source = null; sourceFile = null;
       providerRevision = null; credentialStates = {}; providerWarnings = []; credentialsSupported = false; baseline = null; providerRefreshRequired = false;
       pendingKeys.clear(); clearCredentialKeys.clear(); newProviderKeys.clear(); collapsedProviders.clear();
@@ -2774,6 +2779,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     ingress?.syncSource();
     // Ingress settings can keep the tab visible after plugin.status is revoked.
     if (!pluginStatusAvailable()) pluginStatus?.clear();
+    if (!pluginManagerAvailable()) pluginManager?.clear();
     if (discoveryCapabilityChanged && !connectionChanged && draft) renderProviders();
     if (harness?.isLoaded()) {
       const nextSystemSignature = systemRenderSignature();
@@ -2866,7 +2872,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     updateProviderField, updateModelField, defaultProviderChanged, defaultModelChanged, isOpen, hasDirty,
     activeTab: () => activeTab, draft: () => draft, harnessDraft: () => harness?.draft() ?? null,
     ingressDraft: () => ingress?.draft() ?? null, workspaceLifecycle, get kbView() { return kb; },
-    get pluginStatusView() { return pluginStatus; }, collapseAll,
+    get pluginStatusView() { return pluginStatus; }, get pluginManagerView() { return pluginManager; }, collapseAll,
     discoverySupported: () => modelDiscoverySupported(state), discoveryOpen: () => !!discovery,
     discoveryState: () => discovery, openDiscovery, startDiscovery, cancelDiscovery, addDiscoverySelection};
 }

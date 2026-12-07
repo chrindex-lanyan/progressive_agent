@@ -1,11 +1,11 @@
 //! Token-authenticated HTTP and managed control transports owned by this preset plugin.
-use crate::login_limiter::LoginLimiter;
+use crate::{document_viewer, login_limiter::LoginLimiter};
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{
         ConnectInfo, DefaultBodyLimit, State, WebSocketUpgrade,
-        ws::{Message, WebSocket},
+        ws::{CloseFrame, Message, WebSocket},
     },
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Write},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -50,8 +50,9 @@ const TOKEN_LIMIT: usize = 4096;
 /// characters (the generated default is 32 hex digits = 128 bits).
 const TOKEN_MIN_CHARS: usize = 32;
 const QUEUE_LIMIT: usize = 128;
-const EVENT_LIMIT: usize = 64;
+const EVENT_LIMIT: usize = 256;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_BATCH_WAIT: Duration = Duration::from_secs(300);
 // Core may wait 30s for a job or for cancellation to reap its process. Keep
 // the bridge open long enough to return that bounded result to the operator.
 const JOB_CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
@@ -59,6 +60,10 @@ const PAGE_PREVIEW_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 // A discover call can probe several model candidates; Core bounds it to 150s.
 const DISCOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(155);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+// A notification socket is a long-lived subscription. Five seconds keeps NAT
+// and reverse-proxy idle timers alive without the 15-second legacy cadence.
+const WEBSOCKET_HEARTBEAT_MAX: Duration = Duration::from_secs(5);
+const WEBSOCKET_HEARTBEAT_MIN: Duration = Duration::from_millis(500);
 const BRIDGE_OFFLINE: i64 = -32099;
 const BRIDGE_TIMEOUT: i64 = -32098;
 const COOKIE_NAME: &str = "pa_session";
@@ -84,6 +89,7 @@ pub struct IngressConfig {
     pub port: u16,
     pub token_env: String,
     pub idle_timeout_seconds: u64,
+    pub trusted_proxies: Vec<IpAddr>,
     #[serde(rename = "type")]
     pub plugin_type: String,
 }
@@ -94,6 +100,7 @@ impl Default for IngressConfig {
             port: 8787,
             token_env: "PA_DEBUG_UI_TOKEN".into(),
             idle_timeout_seconds: 1800,
+            trusted_proxies: Vec::new(),
             plugin_type: "access".into(),
         }
     }
@@ -415,12 +422,14 @@ struct Session {
     last_seen: Mutex<Instant>,
     events: broadcast::Sender<Value>,
     closed: CancellationToken,
+    viewer: Arc<document_viewer::Client>,
 }
 struct App {
     bridge: Arc<Bridge>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     login_lock: tokio::sync::Mutex<()>,
     login_limiter: Mutex<LoginLimiter>,
+    trusted_proxies: Vec<IpAddr>,
     token_hash: [u8; 32],
     ttl: Duration,
     max_clients: usize,
@@ -568,6 +577,7 @@ impl App {
             last_seen: Mutex::new(Instant::now()),
             events,
             closed: CancellationToken::new(),
+            viewer: Arc::default(),
         });
         self.sessions
             .lock()
@@ -664,6 +674,39 @@ fn bridge_error(error: RpcError) -> Response {
         http_error(StatusCode::SERVICE_UNAVAILABLE, "core bridge unavailable")
     }
 }
+/// Resolve only the login throttle key. A forwarded address is not an
+/// authentication credential and must not affect Origin or cookie handling.
+fn login_source(peer: IpAddr, headers: &HeaderMap, trusted_proxies: &[IpAddr]) -> IpAddr {
+    let is_trusted = |address: IpAddr| {
+        let address = address.to_canonical();
+        trusted_proxies
+            .iter()
+            .any(|proxy| proxy.to_canonical() == address)
+    };
+    if !is_trusted(peer) {
+        return peer;
+    }
+    let forwarded = headers.get_all("x-forwarded-for");
+    let mut values = forwarded.iter();
+    let Some(value) = values.next().and_then(|value| value.to_str().ok()) else {
+        return peer;
+    };
+    if values.next().is_some() {
+        return peer;
+    }
+    // Walk only the suffix added by known proxies. The nearest untrusted
+    // address is the boundary; don't use anything that source prepended.
+    for hop in value.rsplit(',') {
+        let Ok(address) = hop.trim().parse::<IpAddr>() else {
+            return peer;
+        };
+        if !is_trusted(address) {
+            return address.to_canonical();
+        }
+    }
+    peer
+}
+
 fn rate_limited(retry_after: Duration) -> Response {
     // The body is deliberately identical for every source and every token: a
     // throttled reply must not reveal whether the submitted token exists.
@@ -713,6 +756,10 @@ async fn response_headers(mut response: Response) -> Response {
         HeaderValue::from_static(CONTENT_SECURITY_POLICY),
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        "cross-origin-opener-policy",
+        HeaderValue::from_static("same-origin"),
+    );
     response
 }
 async fn health(State(app): State<Arc<App>>) -> Response {
@@ -807,20 +854,21 @@ async fn login(
     if let Some(error) = check_origin(&headers) {
         return error;
     }
+    let source = login_source(remote.ip(), &headers, &app.trusted_proxies);
     // Reserve the attempt before comparing the digest so concurrent guesses
     // cannot exceed the per-source window.
     if let Some(retry_after) = app
         .login_limiter
         .lock()
         .unwrap()
-        .begin(remote.ip(), Instant::now())
+        .begin(source, Instant::now())
     {
         return rate_limited(retry_after);
     }
     if let Err(response) = validate_login(&body, &app.token_hash) {
         return response;
     }
-    app.login_limiter.lock().unwrap().success(remote.ip());
+    app.login_limiter.lock().unwrap().success(source);
     let secure = browser_https(&headers);
     // Dropping a JoinHandle detaches, rather than cancelling, registration.
     let Ok(permit) = app.operations.clone().try_acquire_owned() else {
@@ -890,6 +938,17 @@ fn parse_business_request(body: &[u8]) -> Result<Value, Value> {
     Ok(value)
 }
 async fn dispatch(app: Arc<App>, session: Arc<Session>, request: Value) -> Result<Value, RpcError> {
+    document_viewer::dispatch(
+        session.viewer.clone(),
+        None,
+        session.closed.clone(),
+        request,
+        move |request| forward(app.clone(), session.clone(), request),
+    )
+    .await
+}
+
+async fn forward(app: Arc<App>, session: Arc<Session>, request: Value) -> Result<Value, RpcError> {
     if session.closed.is_cancelled() {
         return Err(offline());
     }
@@ -924,14 +983,15 @@ fn dispatch_timeout(request: &Value) -> Duration {
     };
     request.as_array().map_or_else(
         || timeout(request),
-        // Core executes a batch sequentially. parse_business_request bounds
-        // it to 64 items; a maximum would cut off later legitimate waits.
+        // Core executes batches sequentially; cap only the browser bridge
+        // wait, not the execution of an already forwarded batch.
         |items| {
             items
                 .iter()
                 .map(timeout)
                 .sum::<Duration>()
                 .max(REQUEST_TIMEOUT)
+                .min(MAX_BATCH_WAIT)
         },
     )
 }
@@ -977,7 +1037,7 @@ async fn websocket(
     socket: WebSocket,
     app: Arc<App>,
     session: Arc<Session>,
-    events: broadcast::Receiver<Value>,
+    mut events: broadcast::Receiver<Value>,
 ) {
     let context = SocketContext {
         stop: app.bridge.stop.clone(),
@@ -986,7 +1046,7 @@ async fn websocket(
         touch: || app.touch(&session),
         dispatch: |request| dispatch(app.clone(), session.clone(), request),
     };
-    websocket_scoped(socket, events, context).await;
+    websocket_scoped(socket, &mut events, context).await;
 }
 struct SocketContext<Touch, Dispatch> {
     stop: CancellationToken,
@@ -995,9 +1055,49 @@ struct SocketContext<Touch, Dispatch> {
     touch: Touch,
     dispatch: Dispatch,
 }
+// The Core still validates the request. Keep only the IDs needed if the bridge
+// cannot return its business response; valid notifications do not get replies.
+fn websocket_reply_ids(request: &Value) -> Vec<Value> {
+    request
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(request), Vec::as_slice)
+        .iter()
+        .filter_map(|item| match item.get("id") {
+            Some(id) if wire::valid_id(id) => Some(id.clone()),
+            None if wire::validate_request(item).is_ok() => None,
+            _ => Some(Value::Null),
+        })
+        .collect()
+}
+
+fn websocket_rpc_error(ids: Vec<Value>, batch: bool, code: i64) -> Value {
+    if ids.is_empty() {
+        return Value::Null;
+    }
+    // Like bridge_error for HTTP, never expose outer diagnostics or data.
+    let error = match code {
+        BRIDGE_TIMEOUT => RpcError::new(BRIDGE_TIMEOUT, "core request timed out"),
+        wire::BUSY => RpcError::new(wire::BUSY, "core bridge busy"),
+        wire::CAPACITY_FULL => RpcError::new(wire::CAPACITY_FULL, "client capacity full"),
+        _ => offline(),
+    };
+    let mut replies = ids.into_iter().map(|id| wire::failure(id, error.clone()));
+    if batch {
+        Value::Array(replies.collect())
+    } else {
+        replies.next().unwrap_or(Value::Null)
+    }
+}
+
+fn websocket_heartbeat_period(ttl: Duration) -> Duration {
+    (ttl / 2)
+        .min(WEBSOCKET_HEARTBEAT_MAX)
+        .max(WEBSOCKET_HEARTBEAT_MIN)
+}
+
 async fn websocket_scoped<Touch, Dispatch, Reply>(
     socket: WebSocket,
-    mut events: broadcast::Receiver<Value>,
+    events: &mut broadcast::Receiver<Value>,
     context: SocketContext<Touch, Dispatch>,
 ) where
     Touch: Fn() -> bool + Send,
@@ -1005,14 +1105,14 @@ async fn websocket_scoped<Touch, Dispatch, Reply>(
     Reply: std::future::Future<Output = Result<Value, RpcError>> + Send + 'static,
 {
     let (mut output, mut input) = socket.split();
-    let mut pending = FuturesUnordered::<
-        futures_util::future::BoxFuture<'static, Result<Value, RpcError>>,
-    >::new();
-    let heartbeat_period = (context.ttl / 2)
-        .min(Duration::from_secs(15))
-        .max(Duration::from_millis(100));
+    let mut pending = FuturesUnordered::new();
+    let rpc_reply =
+        |response: Value| (!response.is_null()).then(|| Message::Text(response.to_string().into()));
+    let heartbeat_period = websocket_heartbeat_period(context.ttl);
     let mut heartbeat = tokio::time::interval(heartbeat_period);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut missed_heartbeats = 0_u8;
+    let mut closing = false;
     loop {
         if context.stop.is_cancelled() || context.closed.is_cancelled() {
             break;
@@ -1020,71 +1120,128 @@ async fn websocket_scoped<Touch, Dispatch, Reply>(
         let outgoing = tokio::select! {
             _ = context.stop.cancelled() => break,
             _ = context.closed.cancelled() => break,
-            event = events.recv() => match event {
-                Ok(event) => Some(Message::Text(event.to_string().into())),
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    eprintln!("webui: slow websocket event consumer disconnected");
-                    break;
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
+            event = events.recv() => {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) =>
+                        wire::notification("events.lagged", json!({"skipped":skipped})),
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                Some(Message::Text(event.to_string().into()))
             },
-            result = pending.next(), if !pending.is_empty() => match result {
-                Some(Ok(Value::Null)) => None,
-                Some(Ok(response)) => Some(Message::Text(response.to_string().into())),
-                Some(Err(_)) => { eprintln!("webui: websocket bridge request failed"); break; }
-                None => None,
-            },
+            result = pending.next(), if !pending.is_empty() => result.and_then(rpc_reply),
             message = input.next() => match message {
-                Some(Ok(Message::Text(text))) => {
+                Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
+                    missed_heartbeats = 0;
                     if !(context.touch)() { break; }
-                    if pending.len() >= 16 {
-                        eprintln!("webui: websocket request concurrency exceeded");
-                        break;
-                    }
-                    match parse_business_request(text.as_bytes()) {
-                        Ok(request) => { pending.push(Box::pin((context.dispatch)(request))); None }
-                        Err(error) => Some(Message::Text(error.to_string().into())),
-                    }
-                }
-                Some(Ok(Message::Binary(bytes))) => {
-                    if !(context.touch)() { break; }
-                    if pending.len() >= 16 {
-                        eprintln!("webui: websocket request concurrency exceeded");
-                        break;
-                    }
-                    match parse_business_request(&bytes) {
-                        Ok(request) => { pending.push(Box::pin((context.dispatch)(request))); None }
-                        Err(error) => Some(Message::Text(error.to_string().into())),
+                    match parse_business_request(&message.into_data()) {
+                        Ok(request) => {
+                            let ids = websocket_reply_ids(&request);
+                            let batch = request.is_array();
+                            if pending.len() >= 16 {
+                                rpc_reply(websocket_rpc_error(ids, batch, wire::BUSY))
+                            } else {
+                                let dispatched = (context.dispatch)(request);
+                                pending.push(async move {
+                                    match dispatched.await {
+                                        Ok(response) => response,
+                                        Err(error) => websocket_rpc_error(ids, batch, error.code),
+                                    }
+                                });
+                                None
+                            }
+                        }
+                        Err(error) => rpc_reply(error),
                     }
                 }
                 Some(Ok(Message::Pong(_))) => {
+                    missed_heartbeats = 0;
                     if !(context.touch)() { break; }
                     None
                 }
                 Some(Ok(Message::Ping(bytes))) => {
+                    missed_heartbeats = 0;
                     if !(context.touch)() { break; }
                     Some(Message::Pong(bytes))
                 }
-                Some(Ok(Message::Close(_))) | None => break,
-                Some(Err(_)) => { eprintln!("webui: websocket input rejected or disconnected"); break; }
+                Some(Ok(Message::Close(_))) | None => { closing = true; break; }
+                Some(Err(_)) => { eprintln!("webui: websocket input rejected or disconnected"); closing = true; break; }
             },
-            _ = heartbeat.tick() => Some(Message::Ping(Bytes::new())),
+            _ = heartbeat.tick() => {
+                if missed_heartbeats >= 2 {
+                    eprintln!("webui: websocket heartbeat timed out; closing 1011");
+                    closing = true;
+                    Some(Message::Close(Some(CloseFrame {
+                        code: 1011,
+                        reason: "heartbeat timeout".into(),
+                    })))
+                } else {
+                    missed_heartbeats += 1;
+                    Some(Message::Ping(Bytes::new()))
+                }
+            },
         };
         if let Some(message) = outgoing {
             // A slow socket cannot prevent EOF or shutdown cleanup indefinitely.
-            let sent = tokio::select! {
-                _ = context.stop.cancelled() => false,
-                _ = context.closed.cancelled() => false,
-                result = tokio::time::timeout(WRITE_TIMEOUT, output.send(message)) => matches!(result, Ok(Ok(()))),
+            let write_failed = tokio::select! {
+                _ = context.stop.cancelled() => None,
+                _ = context.closed.cancelled() => None,
+                result = tokio::time::timeout(WRITE_TIMEOUT, output.send(message)) => {
+                    Some(!matches!(result, Ok(Ok(()))))
+                }
             };
-            if !sent {
+            match write_failed {
+                Some(false) => {}
+                Some(true) => {
+                    eprintln!("webui: websocket write timed out or failed");
+                    closing = true;
+                    break;
+                }
+                None => break,
+            }
+            if closing {
                 break;
             }
         }
     }
     // Dropping futures removes pending entries, not the authenticated session.
     drop(pending);
+    // Never let a server-initiated transport teardown look like an unexplained
+    // 1005 to the browser: send one explicit going-away frame, then close.
+    if !closing {
+        let close = Message::Close(Some(CloseFrame {
+            code: 1001,
+            reason: "bridge closing".into(),
+        }));
+        let _ = tokio::time::timeout(Duration::from_millis(250), output.send(close)).await;
+    }
     let _ = tokio::time::timeout(Duration::from_millis(250), output.close()).await;
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::{WEBSOCKET_HEARTBEAT_MAX, WEBSOCKET_HEARTBEAT_MIN, websocket_heartbeat_period};
+    use std::time::Duration;
+
+    #[test]
+    fn websocket_heartbeat_period_is_bounded_for_long_lived_subscriptions() {
+        assert_eq!(
+            websocket_heartbeat_period(Duration::from_secs(1800)),
+            WEBSOCKET_HEARTBEAT_MAX
+        );
+        assert_eq!(
+            websocket_heartbeat_period(Duration::from_secs(10)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            websocket_heartbeat_period(Duration::from_secs(1)),
+            WEBSOCKET_HEARTBEAT_MIN
+        );
+        assert_eq!(
+            websocket_heartbeat_period(Duration::ZERO),
+            WEBSOCKET_HEARTBEAT_MIN
+        );
+    }
 }
 async fn reap_sessions(app: Arc<App>) {
     let period = (app.ttl / 2)
@@ -1574,6 +1731,7 @@ async fn serve_managed(
         sessions: Mutex::new(HashMap::new()),
         login_lock: tokio::sync::Mutex::new(()),
         login_limiter: Mutex::new(LoginLimiter::standard()),
+        trusted_proxies: config.trusted_proxies,
         token_hash,
         ttl: Duration::from_secs(config.idle_timeout_seconds),
         max_clients: init.max_clients,

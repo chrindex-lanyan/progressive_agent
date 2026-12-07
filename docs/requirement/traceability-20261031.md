@@ -54,6 +54,8 @@
 
 ### 同日补充：后置 Swing Desktop
 
+2026-12-07 操作者取消本项和入站 SSH Channel。以下保留当时决定。[最新范围](../implementation/todo.md#desktop-todo)
+
 **用户明确选择**：跨平台 Desktop 使用 Java Swing（JRE 21），作为插件；发布包随附对应平台 JRE，Debug 不要求随附。优先级极低，只有 Harness Core 和 WebUI 都完善后才能开始。
 
 **当前结论**：技术方案已选定，实施后置；原“Desktop 很可能不做、优先包装 WebUI”的描述由本次选择替代。TUI 保持原候选状态。具体 Desktop 平台、JRE 发行版和打包工具在满足启动条件后核定。
@@ -255,7 +257,7 @@
 
 - 已确认：跨会话只能读取会话记录与工作区产物；
 - 资料库走独立授权；
-- 授权单次授予、进程内有效、程序退出即失效、不落盘
+- 由操作者为此读方和来源选择单次（含连续翻页）或十分钟内的多次读取。授权在进程内生效，程序退出后失效。已知路径或 URL 沿各自文件、网页工具读取。
 
 **关联需求**：[FR-TOOL-07](<spec-20261031.md#fr-tool-07>)、[FR-TOOL-08](<spec-20261031.md#fr-tool-08>)、[FR-SYS-08](<spec-20261031.md#fr-sys-08>)、[ADR-016](<../design/decision-records.md#adr-016>)
 
@@ -811,6 +813,8 @@
 <a id="q-43"></a>
 
 ### Q-43 四目标平台、Windows架构及musl策略如何限定？
+
+**2026-12-06 平台范围修订。** 操作者将 macOS 移出支持计划。当前三个目标为 Linux x64-musl、Windows x64/MSVC 和 OpenHarmony ARM64-musl。下文保留原始确认。[现行规格](spec-20261031.md#platform-targets)
 
 **用户要求与确认**：用户指定Linux x64-musl、macOS ARM64、Windows、OpenHarmony ARM64-musl，并要求可用处尽量musl；对Windows架构/ABI的询问，用户选择Windows x64/MSVC。
 

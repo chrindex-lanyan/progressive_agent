@@ -1584,12 +1584,23 @@ fn stream_usage_null_merge_and_missing_usage_stay_missing() {
 
 #[test]
 fn stream_error_events_are_static_non_secret_categories() {
-    for (error_type, kind, code) in [
-        ("overloaded_error", "server", "provider_server_error"),
-        ("api_error", "server", "provider_server_error"),
-        ("rate_limit_error", "rate_limit", "provider_rate_limit"),
-        ("invalid_request_error", "protocol", "provider_error"),
-        ("authentication_error", "protocol", "provider_error"),
+    for (error_type, kind, code, retryable) in [
+        ("overloaded_error", "server", "provider_server_error", true),
+        ("api_error", "server", "provider_server_error", true),
+        (
+            "rate_limit_error",
+            "rate_limit",
+            "provider_rate_limit",
+            true,
+        ),
+        (
+            "insufficient_quota",
+            "rate_limit",
+            "provider_rate_limit",
+            false,
+        ),
+        ("invalid_request_error", "protocol", "provider_error", false),
+        ("authentication_error", "protocol", "provider_error", false),
     ] {
         let error = collect(vec![
             start(json!({ "input_tokens": 1 })),
@@ -1605,11 +1616,7 @@ fn stream_error_events_are_static_non_secret_categories() {
         .unwrap_failure();
         assert_eq!(error.kind(), kind, "{error_type}");
         assert_eq!(error.code(), code, "{error_type}");
-        assert_eq!(
-            error.is_retryable(),
-            matches!(kind, "server" | "rate_limit"),
-            "{error_type}"
-        );
+        assert_eq!(error.is_retryable(), retryable, "{error_type}");
         let diagnostic = format!("{error} {error:?} {}", error.partial().unwrap());
         assert!(!diagnostic.contains("secret"), "{diagnostic}");
         assert!(!diagnostic.contains("provider message"));

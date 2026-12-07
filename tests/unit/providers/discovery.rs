@@ -917,6 +917,32 @@ async fn anthropic_page_cap_and_model_cap_stop_with_explicit_truncation() {
     }));
 }
 
+#[tokio::test]
+async fn anthropic_model_cap_at_page_boundary_respects_has_more() {
+    let ids: Vec<String> = (0..MAX_MODELS).map(|index| format!("m{index}")).collect();
+    let (first, last) = ids.split_at(PAGE_LIMIT);
+    for has_more in [false, true] {
+        let mock = Mock::new(vec![
+            anthropic_page_owned(first, true, Some("cursor-1")),
+            anthropic_page_owned(last, has_more, has_more.then_some("cursor-2")),
+        ])
+        .await;
+        let registry = plain_registry(catalog_with(saved_definition(
+            &mock.base_path("/v1"),
+            Profile::AnthropicMessages,
+        )));
+        let report = run(&registry, saved("saved")).await.unwrap();
+        assert_eq!(report.models.len(), MAX_MODELS);
+        assert_eq!(
+            report.models.last().unwrap().wire_model,
+            ids[MAX_MODELS - 1]
+        );
+        assert_eq!(report.truncated, has_more, "last page has_more={has_more}");
+        assert_eq!(report.pages, 2);
+        assert_eq!(mock.count(), 2, "no request after filling the cap");
+    }
+}
+
 /// Exactly `bytes` bytes with half quotes and a unique base-26 prefix.
 /// JSON escaping makes quote-heavy provider data larger on the wire than the
 /// raw model sizes alone suggest.
@@ -1043,25 +1069,30 @@ async fn quote_heavy_858_models_are_bounded_to_the_report_headroom() {
 }
 
 #[tokio::test]
-async fn openai_model_cap_is_bounded_and_truncated() {
-    let ids: Vec<String> = (0..MAX_MODELS + 1)
-        .map(|index| format!("m{index}"))
-        .collect();
-    let data: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
-    let mock = Mock::new(vec![Scripted::json(
-        200,
-        json!({ "data": data }).to_string(),
-    )])
-    .await;
-    let registry = plain_registry(catalog_with(saved_definition(
-        &mock.base_path("/v1"),
-        Profile::OpenAi,
-    )));
-    let report = run(&registry, saved("saved")).await.unwrap();
-    assert_eq!(report.models.len(), MAX_MODELS);
-    assert!(report.truncated);
-    assert_eq!(report.pages, 1);
-    assert_eq!(mock.count(), 1);
+async fn openai_model_cap_only_truncates_for_an_omitted_unique_model() {
+    let ids: Vec<String> = (0..MAX_MODELS).map(|index| format!("m{index}")).collect();
+    let overflow = format!("m{MAX_MODELS}");
+    for (extra, truncated) in [
+        (None, false),
+        (Some("m0"), false),
+        (Some(overflow.as_str()), true),
+    ] {
+        let page: Vec<&str> = ids.iter().map(String::as_str).chain(extra).collect();
+        let mock = Mock::new(vec![openai_page(&page)]).await;
+        let registry = plain_registry(catalog_with(saved_definition(
+            &mock.base_path("/v1"),
+            Profile::OpenAi,
+        )));
+        let report = run(&registry, saved("saved")).await.unwrap();
+        assert_eq!(report.models.len(), MAX_MODELS);
+        assert_eq!(
+            report.models.last().unwrap().wire_model,
+            page[MAX_MODELS - 1]
+        );
+        assert_eq!(report.truncated, truncated, "extra id {extra:?}");
+        assert_eq!(report.pages, 1);
+        assert_eq!(mock.count(), 1);
+    }
 }
 
 // ---------------------------------------------------------------------------

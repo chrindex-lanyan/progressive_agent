@@ -2,7 +2,7 @@
 //!
 //! It wakes only from an explicit Core notify after a committed state change.
 //! There is no timer, polling loop, idle scan, retry or provider turn loop.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -13,23 +13,36 @@ use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{ActiveRunRegistry, RuntimeService};
+use super::{ActiveRunRegistry, RuntimeService, RuntimeSettings};
+use crate::providers::registry::ActiveModel;
 use crate::storage::Storage;
-use crate::team::{ASSIGNMENT_MODE_AUTO, AutoDispatchDecision, TeamMessage};
+use crate::team::{
+    ASSIGNMENT_MODE_AUTO, AutoDispatchDecision, AutoDispatchSkip, DispatchSkipView, TeamMessage,
+};
 use crate::wire::{self, RpcError};
+
+const RECENT_SKIP_LIMIT: usize = 32;
+
+enum ProviderInvocation {
+    Single(Result<ActiveModel, RpcError>),
+    Tools(ActiveModel, Box<RuntimeSettings>),
+}
 
 pub struct TeamCoordinator {
     storage: Arc<Mutex<Storage>>,
     runtime: Option<Arc<RuntimeService>>,
     runs: Arc<ActiveRunRegistry>,
     events: tokio::sync::broadcast::Sender<serde_json::Value>,
+    recent_skips: Mutex<VecDeque<(Uuid, DispatchSkipView)>>,
     process_epoch: String,
-    sender: mpsc::UnboundedSender<Uuid>,
+    sender: mpsc::UnboundedSender<Option<Uuid>>,
     worker: AsyncMutex<Option<JoinHandle<()>>>,
     providers: Arc<AsyncMutex<JoinSet<()>>>,
     stopping: Arc<AtomicBool>,
     dispatch_ready: Arc<AtomicBool>,
     activity_ready: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(super) test_auto_launch_gate: AsyncMutex<()>,
     #[cfg(debug_assertions)]
     test_dispatch_error: Arc<AtomicBool>,
 }
@@ -49,12 +62,15 @@ impl TeamCoordinator {
             runs,
             events,
             process_epoch,
+            recent_skips: Mutex::new(VecDeque::new()),
             sender,
             worker: AsyncMutex::new(None),
             providers: Arc::new(AsyncMutex::new(JoinSet::new())),
             stopping: Arc::new(AtomicBool::new(false)),
             dispatch_ready: Arc::new(AtomicBool::new(false)),
             activity_ready: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            test_auto_launch_gate: AsyncMutex::new(()),
             #[cfg(debug_assertions)]
             test_dispatch_error: Arc::new(AtomicBool::new(false)),
         });
@@ -66,8 +82,58 @@ impl TeamCoordinator {
         Ok(coordinator)
     }
 
+    pub(crate) fn recent_dispatch_skips(&self, session: Uuid) -> Vec<DispatchSkipView> {
+        self.recent_skips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .filter(|(id, _)| *id == session)
+            .map(|(_, skip)| skip.clone())
+            .collect()
+    }
+
+    fn record_dispatch_skips(&self, session: Uuid, task: Uuid, skipped: &[AutoDispatchSkip]) {
+        if skipped.is_empty() {
+            return;
+        }
+        let mut recent = self.recent_skips.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        for skip in skipped.iter().take(RECENT_SKIP_LIMIT) {
+            if let Some(index) = recent.iter().position(|(id, row)| {
+                *id == session && row.task_id == task && row.member_id == skip.member_id
+            }) {
+                if recent[index].1.reason == skip.reason {
+                    continue;
+                }
+                recent.remove(index);
+            }
+            if recent.len() == RECENT_SKIP_LIMIT {
+                recent.pop_front();
+            }
+            recent.push_back((
+                session,
+                DispatchSkipView {
+                    task_id: task,
+                    member_id: skip.member_id,
+                    reason: skip.reason.clone(),
+                },
+            ));
+            changed = true;
+        }
+        drop(recent);
+        if changed && self.activity_ready.load(Ordering::SeqCst) {
+            let _ = self.events.send(wire::notification(
+                "team.activity",
+                json!({
+                    "session_id":session, "kind":"dispatch_skip", "status":"skipped",
+                }),
+            ));
+        }
+    }
+
     pub fn notify(&self, session: Uuid) {
-        let _ = self.sender.send(session);
+        let _ = self.sender.send(Some(session));
     }
 
     #[cfg(debug_assertions)]
@@ -91,7 +157,9 @@ impl TeamCoordinator {
     /// makes both worker and provider-task event gates false immediately; it
     /// does not wait for a provider or perform any database write.
     pub fn begin_shutdown(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
+        if !self.stopping.swap(true, Ordering::SeqCst) {
+            let _ = self.sender.send(None);
+        }
         self.dispatch_ready.store(false, Ordering::SeqCst);
         self.activity_ready.store(false, Ordering::SeqCst);
     }
@@ -118,18 +186,25 @@ impl TeamCoordinator {
 
     /// Drain within the caller's remaining shutdown budget. On timeout the
     /// provider JoinSet is aborted; active DB rows remain for startup recovery.
-    /// Return true only when every provider task completed within budget.
+    /// A worker inside a blocking storage operation must finish that operation
+    /// before a successful drain can hand the instance lock to another owner.
     pub async fn shutdown(&self, budget: Duration) -> bool {
         let deadline = Instant::now() + budget;
         self.begin_shutdown();
-        if let Some(handle) = self.worker.lock().await.take() {
+        let mut drained = true;
+        if let Some(mut handle) = self.worker.lock().await.take()
+            && tokio::time::timeout_at(deadline, &mut handle)
+                .await
+                .is_err()
+        {
             handle.abort();
             let _ = handle.await;
+            drained = false;
         }
         let mut providers = self.providers.lock().await;
         loop {
             if providers.is_empty() {
-                return true;
+                return drained;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -146,7 +221,7 @@ impl TeamCoordinator {
                 Ok(Some(Err(error))) => {
                     log::warn!("team provider task ended abnormally: {error}");
                 }
-                Ok(None) => return true,
+                Ok(None) => return drained,
                 Err(_) => {
                     providers.abort_all();
                     while let Some(result) = providers.try_join_next() {
@@ -183,6 +258,7 @@ impl TeamCoordinator {
                     .clone()
                     .or(store.session_metadata(session)?.selection)
                     .or(default);
+                drop(store);
                 let model = selection.and_then(|selection| catalog.resolve(&selection).ok());
                 Ok(Some((member, trigger, model)))
             })
@@ -212,8 +288,7 @@ impl TeamCoordinator {
             let storage = self.storage.clone();
             let runs = self.runs.clone();
             let admit_token = token.clone();
-            let selection = model.selection.clone();
-            let run_selection = selection.clone();
+            let run_selection = model.selection.clone();
             let admitted = tokio::task::spawn_blocking(move || {
                 with_terminal_storage(&storage, &runs, |store| {
                     if admit_token.is_cancelled() {
@@ -256,11 +331,10 @@ impl TeamCoordinator {
                     session,
                     member_id,
                     run_id,
-                    selection,
                     messages,
                     token,
                     self.sender.clone(),
-                    Some((model, settings)),
+                    ProviderInvocation::Tools(model, Box::new(settings)),
                     true,
                 )
                 .await
@@ -278,14 +352,10 @@ impl TeamCoordinator {
         session: Uuid,
         member_id: Uuid,
         run_id: Uuid,
-        selection: crate::storage::ModelSelection,
         messages: Vec<serde_json::Value>,
         token: CancellationToken,
-        sender: mpsc::UnboundedSender<Uuid>,
-        tool: Option<(
-            crate::providers::registry::ActiveModel,
-            crate::runtime::RuntimeSettings,
-        )>,
+        sender: mpsc::UnboundedSender<Option<Uuid>>,
+        invocation: ProviderInvocation,
         message_wake: bool,
     ) -> bool {
         let runtime = self.runtime.clone();
@@ -309,14 +379,14 @@ impl TeamCoordinator {
                 runs.unregister(run_id);
                 return;
             }
-            let result = if let Some((model, settings)) = tool {
-                Box::pin(runtime.member_loop(
+            let result = match invocation {
+                ProviderInvocation::Tools(model, settings) => Box::pin(runtime.member_loop(
                     runs.clone(),
                     session,
                     run_id,
                     member_id,
                     model,
-                    settings,
+                    *settings,
                     messages,
                     token.clone(),
                     Some(process_epoch),
@@ -324,13 +394,12 @@ impl TeamCoordinator {
                 ))
                 .await
                 .map(|success| (success.resolved, success.completion, Some(success.progress)))
-                .map_err(|failure| (failure.error, Some(failure.progress)))
-            } else {
-                runtime
-                    .member_turn_with_cancel(session, run_id, &selection, &messages, token.clone())
+                .map_err(|failure| (failure.error, Some(failure.progress))),
+                ProviderInvocation::Single(model) => runtime
+                    .member_turn_with_model(session, run_id, &messages, token.clone(), || model)
                     .await
                     .map(|(resolved, completion)| (resolved, completion, None))
-                    .map_err(|error| (error, None))
+                    .map_err(|error| (error, None)),
             };
             if !runs.is_accepting() {
                 runs.unregister(run_id);
@@ -567,7 +636,7 @@ impl TeamCoordinator {
                     );
                 }
             }
-            let _ = sender.send(session);
+            let _ = sender.send(Some(session));
         });
         drop(providers);
         true
@@ -587,84 +656,11 @@ fn with_terminal_storage<T>(
     runs.with_terminal_gate(|| work(&mut store))
 }
 
-#[derive(Debug, PartialEq)]
-enum WorkerPoll<T> {
-    Value(T),
-    Empty,
-    Error,
-}
-
-/// Classify a blocking storage step without collapsing an error into an empty
-/// queue. The worker must stop on Error and may continue on Empty.
-fn worker_poll<T>(
-    result: Result<Result<Option<T>, RpcError>, tokio::task::JoinError>,
-) -> WorkerPoll<T> {
-    match result {
-        Ok(Ok(Some(value))) => WorkerPoll::Value(value),
-        Ok(Ok(None)) => WorkerPoll::Empty,
-        Ok(Err(_)) | Err(_) => WorkerPoll::Error,
-    }
-}
-
-/// Classify a blocking step whose value is not optional. A storage or join
-/// failure is still a stop and must never look like an empty queue.
-fn worker_poll_value<T>(
-    result: Result<Result<T, RpcError>, tokio::task::JoinError>,
-) -> WorkerPoll<T> {
-    match result {
-        Ok(Ok(value)) => WorkerPoll::Value(value),
-        Ok(Err(_)) | Err(_) => WorkerPoll::Error,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum CandidatePollAction<T> {
-    Continue(T),
-    Stop,
-}
-
-fn handle_candidate_poll<T>(poll: WorkerPoll<T>) -> CandidatePollAction<T> {
-    match poll {
-        WorkerPoll::Value(value) => CandidatePollAction::Continue(value),
-        // No candidate and both storage/join failures stop this worker loop.
-        // They must never be treated as "try another candidate" or dispatch.
-        WorkerPoll::Empty | WorkerPoll::Error => CandidatePollAction::Stop,
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum DispatchPollAction<T> {
-    Ready(T),
-    Retry,
-    Stop,
-}
-
-/// Apply the dispatch poll outcome with the loop's cleanup side effect. Empty
-/// means this candidate was refused (retry another one); Error means the loop
-/// must unregister and stop. Keeping both here makes the join-error path
-/// directly executable without fabricating a worker thread panic.
-fn handle_dispatch_poll<T>(
-    poll: WorkerPoll<T>,
-    cleanup: &mut dyn FnMut(),
-) -> DispatchPollAction<T> {
-    match poll {
-        WorkerPoll::Value(value) => DispatchPollAction::Ready(value),
-        WorkerPoll::Empty => {
-            cleanup();
-            DispatchPollAction::Retry
-        }
-        WorkerPoll::Error => {
-            cleanup();
-            DispatchPollAction::Stop
-        }
-    }
-}
-
 async fn worker(
     weak: std::sync::Weak<TeamCoordinator>,
-    mut receiver: mpsc::UnboundedReceiver<Uuid>,
+    mut receiver: mpsc::UnboundedReceiver<Option<Uuid>>,
 ) {
-    while let Some(session) = receiver.recv().await {
+    while let Some(session) = receiver.recv().await.flatten() {
         let Some(coordinator) = weak.upgrade() else {
             break;
         };
@@ -706,17 +702,20 @@ async fn worker(
             let decision = {
                 let storage = coordinator.storage.clone();
                 tokio::task::spawn_blocking(move || {
-                    let store = storage.lock().map_err(|_| {
-                        RpcError::new(wire::STORAGE_ERROR, "team storage is unavailable")
-                    })?;
-                    // The catalog is the only authority on whether a frozen
-                    // member selection still resolves. Passing it into storage
-                    // keeps the per-worker skip loop in one place: a rejected
-                    // worker costs no dispatch, run or attempt row.
-                    store.auto_dispatch_candidate_excluding_checked_for_task(
-                        session,
-                        default_selection.as_ref(),
-                        &excluded,
+                    let choices = {
+                        let store = storage.lock().map_err(|_| team_storage_unavailable())?;
+                        store.auto_dispatch_choices(
+                            session,
+                            default_selection.as_ref(),
+                            &excluded,
+                        )?
+                    };
+                    let Some(choices) = choices else {
+                        return Ok(AutoDispatchDecision::default());
+                    };
+                    // Credentials and client construction must not hold storage.
+                    // Read history only for the first worker that passes this scan.
+                    choices.select(
                         &|selection, tools| {
                             catalog_runtime.validate_selection(selection)?;
                             if tools {
@@ -724,21 +723,27 @@ async fn worker(
                             }
                             Ok(())
                         },
+                        |member_id| {
+                            storage
+                                .lock()
+                                .map_err(|_| team_storage_unavailable())?
+                                .member_history(session, member_id)
+                        },
                     )
                 })
                 .await
             };
-            let decision = match handle_candidate_poll(worker_poll_value(decision)) {
-                CandidatePollAction::Continue(decision) => decision,
-                // A storage or join failure stops this worker loop. An empty
-                // queue is carried inside the decision, never as an error.
-                CandidatePollAction::Stop => break,
+            let Ok(Ok(decision)) = decision else {
+                break;
             };
             let AutoDispatchDecision {
                 task_id,
                 candidate,
                 skipped,
             } = decision;
+            if let Some(task) = task_id {
+                coordinator.record_dispatch_skips(session, task, &skipped);
+            }
             for skip in &skipped {
                 log::warn!(
                     "team auto dispatch skipped idle member {} with unsupported model selection {}/{} for task {}: {}",
@@ -776,11 +781,11 @@ async fn worker(
             if candidate.task.assignment_mode != ASSIGNMENT_MODE_AUTO {
                 break;
             }
-            // Repeat the catalog check immediately before the dispatch write:
-            // a swap between candidate selection and this point must not become
-            // a provider failure that blocks the task and burns an attempt.
-            // Re-polling lets storage skip this worker and offer the next one.
-            if let Err(error) = runtime.validate_selection(&candidate.selection) {
+            // Recheck against a fresh catalog after the candidate scan. A
+            // selection withdrawn before model preparation is still a skip,
+            // not a failed attempt. Re-poll to find another idle member.
+            let catalog = runtime.registry();
+            if let Err(error) = catalog.catalog().resolve(&candidate.selection) {
                 log::warn!(
                     "team auto dispatch recheck skipped idle member {} for task {}: {error}; task stays pending",
                     candidate.member.id,
@@ -788,7 +793,7 @@ async fn worker(
                 );
                 continue;
             }
-            let (tool, limits) = if candidate.tools {
+            let (invocation, limits) = if candidate.tools {
                 let model = match runtime.member_tool_model(&candidate.selection) {
                     Ok(model) => model,
                     Err(error)
@@ -811,9 +816,34 @@ async fn worker(
                     Ok(limits) => limits,
                     Err(_) => break,
                 };
-                (Some((model, settings)), Some(limits))
+                (
+                    ProviderInvocation::Tools(model, Box::new(settings)),
+                    Some(limits),
+                )
             } else {
-                (None, None)
+                // Resolve credentials and build the client outside storage,
+                // before writing an attempt. Retaining just the catalog would
+                // still rely on an old key file that a reload can prune.
+                let prepared_catalog = catalog.clone();
+                let selection = candidate.selection.clone();
+                let model =
+                    match tokio::task::spawn_blocking(move || prepared_catalog.resolve(&selection))
+                        .await
+                    {
+                        Ok(model) => model,
+                        Err(error) => {
+                            log::warn!("team model preparation did not finish: {error}");
+                            break;
+                        }
+                    };
+                if !Arc::ptr_eq(&catalog, &runtime.registry()) {
+                    // A publication during preparation invalidates this
+                    // candidate before any run or attempt exists.
+                    continue;
+                }
+                // Preserve the single-request path's terminal handling of
+                // genuine preparation failures in the still-current catalog.
+                (ProviderInvocation::Single(model), None)
             };
             let run_id = Uuid::new_v4();
             let dispatch_id = Uuid::new_v4();
@@ -829,23 +859,7 @@ async fn worker(
                 break;
             }
             #[cfg(debug_assertions)]
-            if coordinator.test_dispatch_error.load(Ordering::SeqCst) {
-                // Inject the same shape as a storage error before dispatch
-                // writes any task/run/dispatch row, so the real unregister/stop
-                // path is exercised and a later notify can recover.
-                let injected: Result<
-                    Result<Option<crate::team::MemberRun>, RpcError>,
-                    tokio::task::JoinError,
-                > = Ok(Err(RpcError::new(
-                    wire::STORAGE_ERROR,
-                    "injected dispatch storage error",
-                )));
-                let action = handle_dispatch_poll(worker_poll(injected), &mut || {
-                    coordinator.runs.unregister(run_id)
-                });
-                debug_assert!(matches!(action, DispatchPollAction::Stop));
-                break;
-            }
+            let inject_dispatch_error = coordinator.test_dispatch_error.load(Ordering::SeqCst);
             let storage = coordinator.storage.clone();
             let process_epoch = coordinator.process_epoch.clone();
             let task_id = candidate.task.id;
@@ -853,6 +867,13 @@ async fn worker(
             let selection_for_run = candidate.selection.clone();
             let input_for_run = candidate.input.clone();
             let dispatched = tokio::task::spawn_blocking(move || {
+                #[cfg(debug_assertions)]
+                if inject_dispatch_error {
+                    return Err(RpcError::new(
+                        wire::STORAGE_ERROR,
+                        "injected dispatch storage error",
+                    ));
+                }
                 let mut store = storage.lock().map_err(|_| {
                     RpcError::new(wire::STORAGE_ERROR, "team storage is unavailable")
                 })?;
@@ -884,21 +905,18 @@ async fn worker(
                 }
             })
             .await;
-            let dispatch_action = handle_dispatch_poll(worker_poll(dispatched), &mut || {
-                coordinator.runs.unregister(run_id);
-            });
-            let _dispatched = match dispatch_action {
-                DispatchPollAction::Ready(dispatched) => dispatched,
-                DispatchPollAction::Retry => {
-                    // Ok(None) means admission or CAS refused this specific
-                    // task. Exclude it for this loop and continue with the next
-                    // safe candidate; a fresh notify can re-evaluate it.
+            match dispatched {
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) => {
+                    coordinator.runs.unregister(run_id);
                     excluded_tool_tasks.insert(task_id);
                     continue;
                 }
-                // Storage and join errors stop this worker loop.
-                DispatchPollAction::Stop => break,
-            };
+                Ok(Err(_)) | Err(_) => {
+                    coordinator.runs.unregister(run_id);
+                    break;
+                }
+            }
             if coordinator.stopping.load(Ordering::SeqCst)
                 || !coordinator.dispatch_ready.load(Ordering::SeqCst)
                 || !coordinator.runs.is_accepting()
@@ -958,6 +976,8 @@ async fn worker(
                     }),
                 ));
             }
+            #[cfg(test)]
+            drop(coordinator.test_auto_launch_gate.lock().await);
             let messages = member_messages(
                 &candidate.member,
                 &candidate.history,
@@ -967,15 +987,7 @@ async fn worker(
             let sender = coordinator.sender.clone();
             if !coordinator
                 .spawn_provider(
-                    session,
-                    member_id,
-                    run_id,
-                    candidate.selection.clone(),
-                    messages,
-                    token,
-                    sender,
-                    tool,
-                    false,
+                    session, member_id, run_id, messages, token, sender, invocation, false,
                 )
                 .await
             {
@@ -1056,149 +1068,6 @@ mod tests {
     use crate::team::TaskSave;
 
     #[tokio::test]
-    async fn worker_poll_keeps_empty_distinct_from_storage_and_join_errors() {
-        assert!(matches!(
-            worker_poll::<u8>(Ok(Ok(Some(7)))),
-            WorkerPoll::Value(7)
-        ));
-        assert!(matches!(worker_poll::<u8>(Ok(Ok(None))), WorkerPoll::Empty));
-        assert!(matches!(
-            worker_poll::<u8>(Ok(Err(RpcError::new(
-                wire::STORAGE_ERROR,
-                "storage unavailable"
-            )))),
-            WorkerPoll::Error
-        ));
-        let join_error = tokio::spawn(async { panic!("worker join failure") })
-            .await
-            .expect_err("the spawned task must panic");
-        assert!(matches!(
-            worker_poll::<u8>(Err(join_error)),
-            WorkerPoll::Error
-        ));
-    }
-
-    #[tokio::test]
-    async fn worker_poll_value_never_reports_an_empty_decision() {
-        assert!(matches!(
-            worker_poll_value::<u8>(Ok(Ok(3))),
-            WorkerPoll::Value(3)
-        ));
-        assert!(matches!(
-            worker_poll_value::<u8>(Ok(Err(RpcError::new(
-                wire::STORAGE_ERROR,
-                "storage unavailable"
-            )))),
-            WorkerPoll::Error
-        ));
-        let join_error = tokio::spawn(async { panic!("value join failure") })
-            .await
-            .expect_err("the spawned task must panic");
-        assert!(matches!(
-            worker_poll_value::<u8>(Err(join_error)),
-            WorkerPoll::Error
-        ));
-    }
-
-    #[tokio::test]
-    async fn candidate_poll_controlled_loop_continues_only_for_values_and_stops_on_empty_or_errors()
-    {
-        fn drive<T>(polls: Vec<WorkerPoll<T>>) -> (Vec<T>, bool) {
-            let mut seen = Vec::new();
-            let mut stopped = false;
-            for poll in polls {
-                match handle_candidate_poll(poll) {
-                    CandidatePollAction::Continue(value) => seen.push(value),
-                    CandidatePollAction::Stop => {
-                        stopped = true;
-                        break;
-                    }
-                }
-            }
-            (seen, stopped)
-        }
-
-        assert_eq!(
-            drive(vec![WorkerPoll::Value(1), WorkerPoll::Value(2)]),
-            (vec![1, 2], false),
-            "a Value candidate continues the loop"
-        );
-        assert_eq!(
-            drive(vec![WorkerPoll::Empty, WorkerPoll::Value(3)]),
-            (vec![], true),
-            "Empty stops before any later candidate can be dispatched"
-        );
-        let storage_error = worker_poll::<u8>(Ok(Err(RpcError::new(
-            wire::STORAGE_ERROR,
-            "storage unavailable",
-        ))));
-        assert_eq!(
-            drive(vec![storage_error, WorkerPoll::Value(3)]),
-            (vec![], true),
-            "storage Error stops rather than continuing to dispatch"
-        );
-        let join_error = tokio::spawn(async { panic!("controlled candidate join failure") })
-            .await
-            .expect_err("the controlled candidate task must panic");
-        let join_error = worker_poll::<u8>(Err(join_error));
-        assert_eq!(
-            drive(vec![join_error, WorkerPoll::Value(3)]),
-            (vec![], true),
-            "join Error stops rather than continuing to dispatch"
-        );
-    }
-
-    #[tokio::test]
-    async fn dispatch_poll_controlled_loop_cleans_up_retries_and_stops_for_join_errors() {
-        fn drive<T>(polls: Vec<WorkerPoll<T>>) -> (Vec<T>, usize, bool) {
-            let mut ready = Vec::new();
-            let mut cleanups = 0;
-            let mut stopped = false;
-            for poll in polls {
-                let mut cleanup = || cleanups += 1;
-                match handle_dispatch_poll(poll, &mut cleanup) {
-                    DispatchPollAction::Ready(value) => ready.push(value),
-                    DispatchPollAction::Retry => {}
-                    DispatchPollAction::Stop => {
-                        stopped = true;
-                        break;
-                    }
-                }
-            }
-            (ready, cleanups, stopped)
-        }
-
-        assert_eq!(
-            drive(vec![WorkerPoll::Empty, WorkerPoll::Value(9)]),
-            (vec![9], 1, false)
-        );
-        assert_eq!(
-            drive(vec![
-                WorkerPoll::Empty,
-                WorkerPoll::Error::<u8>,
-                WorkerPoll::Value(10)
-            ]),
-            (vec![], 2, true)
-        );
-        let storage_error = worker_poll::<u8>(Ok(Err(RpcError::new(
-            wire::STORAGE_ERROR,
-            "storage unavailable",
-        ))));
-        assert_eq!(
-            drive(vec![WorkerPoll::Empty, storage_error]),
-            (vec![], 2, true)
-        );
-        let join_error = tokio::spawn(async { panic!("controlled join failure") })
-            .await
-            .expect_err("the controlled task must panic");
-        let join_error = worker_poll::<u8>(Err(join_error));
-        assert_eq!(
-            drive(vec![WorkerPoll::Empty, join_error]),
-            (vec![], 2, true)
-        );
-    }
-
-    #[tokio::test]
     async fn shutdown_budget_aborts_a_provider_that_ignores_cancellation() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
@@ -1276,12 +1145,15 @@ mod tests {
             runs: ActiveRunRegistry::new(),
             events,
             process_epoch: "epoch".into(),
+            recent_skips: Mutex::new(VecDeque::new()),
             sender,
             worker: AsyncMutex::new(None),
             providers: providers.clone(),
             stopping: Arc::new(AtomicBool::new(false)),
             dispatch_ready: Arc::new(AtomicBool::new(true)),
             activity_ready: Arc::new(AtomicBool::new(true)),
+            #[cfg(test)]
+            test_auto_launch_gate: AsyncMutex::new(()),
             #[cfg(debug_assertions)]
             test_dispatch_error: Arc::new(AtomicBool::new(false)),
         };
@@ -1290,8 +1162,31 @@ mod tests {
         assert!(coordinator.activity_ready.load(Ordering::SeqCst));
         coordinator.set_readiness(true, true);
         coordinator.runs.begin_shutdown();
+        let storage = coordinator.storage.clone();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let (finished, observed) = tokio::sync::oneshot::channel();
+        *coordinator.worker.lock().await = Some(tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                let _store = storage.lock().unwrap();
+                entered.send(()).unwrap();
+                resume.blocking_recv().unwrap();
+            })
+            .await
+            .unwrap();
+            finished.send(()).unwrap();
+        }));
+        started.await.unwrap();
         let start = std::time::Instant::now();
-        assert!(!coordinator.shutdown(Duration::from_millis(50)).await);
+        let (drained, ()) = tokio::join!(biased;
+            coordinator.shutdown(Duration::from_millis(50)),
+            async { release.send(()).unwrap() }
+        );
+        assert!(!drained);
+        assert!(
+            observed.await.is_ok(),
+            "shutdown detached an in-flight storage operation"
+        );
         assert!(
             start.elapsed() < Duration::from_millis(500),
             "drain exceeded budget: {:?}",
@@ -1327,5 +1222,120 @@ mod tests {
             .unwrap();
         assert_eq!(task.status, "blocked");
         assert_eq!(task.owner_member_id, None);
+    }
+
+    #[tokio::test]
+    async fn coordinator_prepares_models_without_holding_storage() {
+        use crate::providers::catalog::{ModelDefinition, ProviderCatalog, ProviderDefinition};
+        use crate::providers::chat::Profile;
+        use crate::providers::registry::ProviderRegistry;
+        use crate::storage::ModelSelection;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let mut store = Storage::open(&temp.path().join("data"), &workspace).unwrap();
+        let session = store
+            .create_session(Uuid::new_v4(), "preflight")
+            .unwrap()
+            .id;
+        store.ensure_team(session).unwrap();
+        let mut catalog = ProviderCatalog::default();
+        let members = ["first", "second"].map(|id| {
+            catalog.providers.insert(
+                id.into(),
+                ProviderDefinition {
+                    name: id.into(),
+                    profile: Profile::OpenAi,
+                    base_url: "http://127.0.0.1:1".into(),
+                    api_key_env: format!("PA_TEST_KEY_{}", id.to_uppercase()),
+                    models: [("model".into(), ModelDefinition::default())].into(),
+                    ..ProviderDefinition::default()
+                },
+            );
+            let selection = ModelSelection {
+                provider_id: id.into(),
+                model_id: "model".into(),
+            };
+            store
+                .create_member(session, id, Some(&selection), "")
+                .unwrap()
+                .id
+        });
+        let queued = store
+            .send_message(session, None, Some(members[1]), "queued delivery")
+            .unwrap();
+        let task = store
+            .save_task(
+                session,
+                &serde_json::from_value(json!({
+                    "subject":"queued tools task", "assignment_mode":"auto", "tools":true,
+                }))
+                .unwrap(),
+                None,
+            )
+            .unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let (observed, mut lookups) = mpsc::unbounded_channel();
+        let lookup_store = store.clone();
+        let registry = ProviderRegistry::with_test_lookup(
+            catalog,
+            Arc::new(move |name| {
+                let unlocked = lookup_store.try_lock().is_ok();
+                let _ = observed.send((name.to_owned(), unlocked));
+                // No available credentials, so neither producer sends a request.
+                None
+            }),
+        )
+        .unwrap();
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let runtime = RuntimeService::new_configured(
+            store.clone(),
+            Arc::new(crate::tools::ToolHost::new(&workspace, Default::default()).unwrap()),
+            Arc::new(registry),
+            Default::default(),
+            Default::default(),
+            events.clone(),
+        );
+        runtime.recover().await.unwrap();
+        // Exercise only the coordinator: no activation sweep or scheduler may
+        // race the lock probe.
+        runtime.ready.store(true, Ordering::SeqCst);
+        let coordinator = TeamCoordinator::start(
+            store.clone(),
+            Some(runtime),
+            ActiveRunRegistry::new(),
+            events,
+            "preflight".into(),
+        )
+        .await
+        .unwrap();
+        coordinator.set_readiness(true, true);
+        coordinator.notify(session);
+        let mut calls = Vec::new();
+        for _ in 0..3 {
+            calls.push(
+                tokio::time::timeout(Duration::from_secs(3), lookups.recv())
+                    .await
+                    .expect("a coordinator credential lookup")
+                    .unwrap(),
+            );
+        }
+        assert!(coordinator.shutdown(Duration::from_secs(1)).await);
+        assert_eq!(
+            calls,
+            vec![
+                ("PA_TEST_KEY_SECOND".into(), true), // addressed delivery first
+                ("PA_TEST_KEY_FIRST".into(), true),  // automatic tools task
+                ("PA_TEST_KEY_SECOND".into(), true), // next idle worker on failure
+            ]
+        );
+        let store = store.lock().unwrap();
+        assert_eq!(store.message_receipt(queued.id).unwrap(), (None, None));
+        assert_eq!(store.tasks(session).unwrap(), vec![task]);
+        assert!(store.completion_list(session, 10).unwrap().is_empty());
+        for member in members {
+            assert!(store.member_runs(session, member).unwrap().is_empty());
+        }
     }
 }

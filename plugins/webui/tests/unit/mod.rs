@@ -25,7 +25,17 @@ fn config_defaults_and_rejections_are_redacted() {
     assert_eq!(defaults.port, 8787);
     assert_eq!(defaults.token_env, "PA_DEBUG_UI_TOKEN");
     assert_eq!(defaults.idle_timeout_seconds, 1800);
+    assert!(defaults.trusted_proxies.is_empty());
     assert!(IngressConfig::parse(json!({"port": 0})).is_ok());
+    let config =
+        IngressConfig::parse(json!({"trusted_proxies":["192.0.2.1","2001:db8::1"]})).unwrap();
+    assert_eq!(
+        config.trusted_proxies,
+        [
+            "192.0.2.1".parse::<IpAddr>().unwrap(),
+            "2001:db8::1".parse::<IpAddr>().unwrap()
+        ]
+    );
     for invalid in [
         json!({"port": 65536}),
         json!({"port": -1}),
@@ -33,6 +43,9 @@ fn config_defaults_and_rejections_are_redacted() {
         json!({"type": "private-secret"}),
         json!({"bind": "private-secret invalid"}),
         json!({"token_env": "private-secret=value"}),
+        json!({"trusted_proxies":["private-secret.invalid"]}),
+        json!({"trusted_proxies":["192.0.2.0/24"]}),
+        json!({"trusted_proxies":"192.0.2.1"}),
         json!({"private-secret": true}),
         json!({"port": "private-secret"}),
         Value::Null,
@@ -45,6 +58,45 @@ fn config_defaults_and_rejections_are_redacted() {
         assert!(error.data.is_none());
     }
 }
+#[test]
+fn login_source_uses_only_the_trusted_forwarded_suffix() {
+    let peer = "192.0.2.2".parse::<IpAddr>().unwrap();
+    let proxy = "192.0.2.1".parse::<IpAddr>().unwrap();
+    let client = "198.51.100.1".parse::<IpAddr>().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.1"));
+    assert_eq!(login_source(peer, &headers, &[]), peer);
+    assert_eq!(login_source(peer, &headers, &[proxy]), peer);
+    assert_eq!(login_source(peer, &headers, &[peer]), client);
+
+    headers.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("203.0.113.1, 198.51.100.1, 192.0.2.1"),
+    );
+    assert_eq!(login_source(peer, &headers, &[peer, proxy]), client);
+    assert_eq!(login_source(peer, &headers, &[peer]), proxy);
+    let mapped_peer = "::ffff:192.0.2.2".parse().unwrap();
+    assert_eq!(login_source(mapped_peer, &headers, &[peer, proxy]), client);
+}
+
+#[test]
+fn login_source_falls_back_when_forwarding_is_not_unambiguous() {
+    let peer = "192.0.2.2".parse::<IpAddr>().unwrap();
+    let proxy = "192.0.2.1".parse::<IpAddr>().unwrap();
+    let trusted = [peer, proxy];
+    let mut headers = HeaderMap::new();
+    headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.1"));
+    headers.insert("forwarded", HeaderValue::from_static("for=198.51.100.1"));
+    assert_eq!(login_source(peer, &headers, &trusted), peer);
+    for value in ["", "198.51.100.1, unknown", "198.51.100.1:42", "192.0.2.1"] {
+        headers.insert("x-forwarded-for", HeaderValue::from_static(value));
+        assert_eq!(login_source(peer, &headers, &trusted), peer);
+    }
+    headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.1"));
+    headers.append("x-forwarded-for", HeaderValue::from_static("198.51.100.2"));
+    assert_eq!(login_source(peer, &headers, &trusted), peer);
+}
+
 fn fixture_session(seen: Instant) -> Arc<Session> {
     let (events, _) = broadcast::channel(EVENT_LIMIT);
     Arc::new(Session {
@@ -53,6 +105,7 @@ fn fixture_session(seen: Instant) -> Arc<Session> {
         last_seen: Mutex::new(seen),
         events,
         closed: CancellationToken::new(),
+        viewer: Arc::default(),
     })
 }
 
@@ -187,6 +240,42 @@ fn concurrent_login_attempts_cannot_exceed_the_failure_budget() {
 }
 
 #[test]
+fn login_limiter_preserves_active_locks_when_the_table_is_full() {
+    use crate::login_limiter::LoginLimiter;
+
+    let locked = "192.0.2.1".parse().unwrap();
+    let pending = "192.0.2.2".parse().unwrap();
+    let incoming = "192.0.2.3".parse().unwrap();
+    let start = Instant::now();
+    let later = start + Duration::from_secs(2);
+    let window = Duration::from_secs(60);
+    let mut limiter = LoginLimiter::new(window, 2, 2);
+    for _ in 0..2 {
+        assert!(limiter.begin(locked, start).is_none());
+    }
+    assert!(
+        limiter
+            .begin(pending, start + Duration::from_secs(1))
+            .is_none()
+    );
+
+    // A full table replaces an unlocked entry, even if the locked one is older.
+    assert!(limiter.begin(incoming, later).is_none());
+    let retry = Some(Duration::from_secs(58));
+    assert_eq!(limiter.begin(locked, later), retry);
+    assert!(limiter.begin(incoming, later).is_none());
+
+    // When both entries are locked, admission waits for the first expiry.
+    assert_eq!(limiter.begin(pending, later), retry);
+    assert_eq!(limiter.tracked(), 2);
+    assert!(limiter.begin(pending, start + window).is_none());
+    assert_eq!(
+        limiter.begin(incoming, start + window),
+        Some(Duration::from_secs(2))
+    );
+}
+
+#[test]
 fn login_limiter_keeps_its_source_table_bounded() {
     use crate::login_limiter::LoginLimiter;
     use std::net::{IpAddr, Ipv4Addr};
@@ -291,6 +380,33 @@ fn parse_errors_never_echo_body() {
     assert!(parse_business_request(b"[]").is_err());
 }
 #[test]
+fn websocket_bridge_failure_omits_notifications_and_normalizes_unusable_ids() {
+    let notice = wire::notification("fixture.notify", json!({}));
+    for request in [notice.clone(), json!([notice])] {
+        assert_eq!(
+            websocket_rpc_error(
+                websocket_reply_ids(&request),
+                request.is_array(),
+                BRIDGE_TIMEOUT
+            ),
+            Value::Null
+        );
+    }
+    let request = json!({"jsonrpc":"2.0","method":"fixture.read","id":true});
+    assert_eq!(
+        websocket_rpc_error(websocket_reply_ids(&request), false, BRIDGE_TIMEOUT),
+        wire::failure(
+            Value::Null,
+            RpcError::new(BRIDGE_TIMEOUT, "core request timed out")
+        )
+    );
+    let request = wire::request("call", "fixture.read", json!({}));
+    assert_eq!(
+        websocket_rpc_error(websocket_reply_ids(&request), false, -32603),
+        wire::failure(json!("call"), offline())
+    );
+}
+#[test]
 fn bridge_response_classification_and_pending_drop() {
     let (output, _writer) = mpsc::channel(QUEUE_LIMIT);
     let bridge = Arc::new(Bridge {
@@ -387,6 +503,20 @@ fn dispatch_deadline_accounts_for_bounded_operations_and_sequential_batches() {
         dispatch_timeout(&json!([{"method":"system.info"},{"method":"system.info"}])),
         REQUEST_TIMEOUT * 2
     );
+    assert_eq!(
+        dispatch_timeout(&json!(vec![json!({"method":"system.info"}); 10])),
+        Duration::from_secs(300)
+    );
+    for method in [
+        "session.artifact.office_preview",
+        "session.artifact.preview.cancel",
+        "session.input.documents.preview",
+    ] {
+        assert_eq!(
+            dispatch_timeout(&json!({"method":method})),
+            PAGE_PREVIEW_REQUEST_TIMEOUT
+        );
+    }
     for request in [
         json!({"method":"job.wait"}),
         json!({"method":"job.cancel"}),
@@ -424,6 +554,7 @@ fn fixture_app() -> (Arc<App>, mpsc::Receiver<OutputFrame>) {
             sessions: Mutex::new(HashMap::new()),
             login_lock: tokio::sync::Mutex::new(()),
             login_limiter: Mutex::new(LoginLimiter::standard()),
+            trusted_proxies: Vec::new(),
             token_hash: token_digest(FIXTURE_TOKEN).unwrap(),
             ttl: Duration::from_secs(10),
             max_clients: 1,
@@ -612,6 +743,82 @@ async fn review_job_wait_and_stop_keep_the_bridge_open_for_core_timeout_result()
             .unwrap();
         assert_eq!(call.await.unwrap().unwrap(), response);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_wait_times_out_without_retrying_an_accepted_write() {
+    let (app, mut writer) = fixture_app();
+    let cookie = Uuid::new_v4().to_string();
+    let session = fixture_session(Instant::now());
+    app.sessions
+        .lock()
+        .unwrap()
+        .insert(cookie.clone(), session.clone());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("pa_session={cookie}")).unwrap(),
+    );
+
+    let mut items = vec![wire::request("write", "fixture.write", json!({"value":1}))];
+    items.extend(std::iter::repeat_n(
+        wire::notification("fixture.read", json!({})),
+        10,
+    ));
+    let batch = Value::Array(items);
+    let started = tokio::time::Instant::now();
+    let waiting = tokio::spawn(rpc(
+        State(app.clone()),
+        headers.clone(),
+        Bytes::from(batch.to_string()),
+    ));
+    let forwarded = managed_request(&mut writer).await;
+    assert_eq!(forwarded["method"], "rpc.dispatch");
+    assert_eq!(
+        forwarded["params"],
+        json!({"client_ref":session.client_ref,"request":batch})
+    );
+    assert_eq!(
+        waiting.await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(started.elapsed().as_secs(), 300);
+    assert!(matches!(
+        writer.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    let next = wire::request("next", "fixture.read", json!({}));
+    let waiting = tokio::spawn(rpc(
+        State(app.clone()),
+        headers,
+        Bytes::from(next.to_string()),
+    ));
+    let read = managed_request(&mut writer).await;
+    assert_eq!(read["params"]["request"], next);
+    assert_ne!(forwarded["id"], read["id"]);
+    // The accepted write can finish after the browser stops waiting. Its late
+    // response must not stand in for the newly dispatched readback.
+    let write_result = wire::success(json!("write"), json!({"updated":true}));
+    app.bridge
+        .response(&wire::success(
+            forwarded["id"].clone(),
+            json!({"response":[write_result]}),
+        ))
+        .unwrap();
+    let readback = wire::success(json!("next"), json!({"value":1}));
+    app.bridge
+        .response(&wire::success(
+            read["id"].clone(),
+            json!({"response":readback}),
+        ))
+        .unwrap();
+    let response = waiting.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), readback);
 }
 
 #[tokio::test(start_paused = true)]

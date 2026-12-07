@@ -30,8 +30,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::chat::{
-    ChatClient, Completion, Profile, ProviderConfig, ProviderError, fail, function_name,
-    http_error, nonempty_string, object, project_tools, sse_error, transport_error,
+    ChatClient, Completion, Profile, ProviderConfig, ProviderError, classify_provider_error, fail,
+    function_name, inference_http_error, nonempty_string, object, project_tools,
+    provider_error_code, sse_error, transport_error,
 };
 use super::sse::{Decoder, SseEvent};
 use crate::compaction::{L2_SUMMARY_PREFIX, L2_SYNTHETIC_REASONING};
@@ -1279,13 +1280,22 @@ impl Collector {
         )?;
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
+                // No citation data is carried by these upstream text-start placeholders.
+                let empty_citations = block.get("citations").is_some_and(|value| {
+                    value.is_null() || value.as_array().is_some_and(Vec::is_empty)
+                });
+                let allowed: &[&str] = if empty_citations {
+                    &["type", "text", "citations"]
+                } else {
+                    &["type", "text"]
+                };
                 if self.continuation.is_some() {
-                    only_keys(block, &["type", "text"], "continuation_unknown_field")?;
+                    only_keys(block, allowed, "continuation_unknown_field")?;
                     if block.get("text") != Some(&json!("")) {
                         return Err(fail("protocol", "continuation_text_start"));
                     }
                 } else {
-                    only_or_null_keys(block, &["type", "text"])?;
+                    only_or_null_keys(block, allowed)?;
                 }
                 let text = match block.get("text") {
                     None | Some(Value::Null) => String::new(),
@@ -1296,17 +1306,28 @@ impl Collector {
                 self.open.insert(index, OpenBlock::Text);
             }
             Some("tool_use") => {
+                // The direct caller marker describes the existing tool path.
+                // Do not discard execution context from any other caller.
+                let direct_caller =
+                    block
+                        .get("caller")
+                        .and_then(Value::as_object)
+                        .is_some_and(|caller| {
+                            caller.len() == 1
+                                && caller.get("type").is_some_and(|kind| kind == "direct")
+                        });
+                let allowed: &[&str] = if direct_caller {
+                    &["type", "id", "name", "input", "caller"]
+                } else {
+                    &["type", "id", "name", "input"]
+                };
                 if self.continuation.is_some() {
-                    only_keys(
-                        block,
-                        &["type", "id", "name", "input"],
-                        "continuation_unknown_field",
-                    )?;
+                    only_keys(block, allowed, "continuation_unknown_field")?;
                     if !block.get("input").is_some_and(Value::is_object) {
                         return Err(fail("protocol", "tool_arguments_must_be_object"));
                     }
                 } else {
-                    only_or_null_keys(block, &["type", "id", "name", "input"])?;
+                    only_or_null_keys(block, allowed)?;
                 }
                 let id = nonempty_string(block.get("id"), "missing_tool_use_id")?;
                 if !self.call_ids.insert(id.to_owned()) {
@@ -1668,15 +1689,9 @@ fn provider_error_event(data: &str) -> ProviderError {
 fn provider_error_map(root: &Map<String, Value>) -> ProviderError {
     let code = root
         .get("error")
-        .and_then(Value::as_object)
-        .and_then(|error| error.get("type"))
-        .and_then(Value::as_str)
+        .and_then(provider_error_code)
         .or_else(|| root.get("type").and_then(Value::as_str));
-    match code {
-        Some("rate_limit_error") => fail("rate_limit", "provider_rate_limit"),
-        Some("overloaded_error") | Some("api_error") => fail("server", "provider_server_error"),
-        _ => fail("protocol", "provider_error"),
-    }
+    classify_provider_error(code, "provider_error")
 }
 
 // ---------------------------------------------------------------------------
@@ -1713,17 +1728,17 @@ pub(super) async fn complete(
         .header(ACCEPT, "text/event-stream")
         .json(&body);
     super::chat::admit(admission)?;
+    let idle = Duration::from_millis(config.idle_timeout_ms);
     let response = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(fail("cancelled", "cancelled")),
         _ = tokio::time::sleep_until(deadline) => return Err(fail("timeout", "total_deadline")),
-        result = tokio::time::timeout(Duration::from_millis(config.idle_timeout_ms), request.send()) => {
+        result = tokio::time::timeout(idle, request.send()) => {
             result.map_err(|_| fail("timeout", "response_headers_idle"))?.map_err(transport_error)?
         }
     };
     if !response.status().is_success() {
-        // In particular never read or format an authentication error body.
-        return Err(http_error(response.status().as_u16()));
+        return Err(inference_http_error(response, &cancel, deadline, idle).await);
     }
     let mut stream = response.bytes_stream();
     let mut collector = Collector::for_request(config, &body)?;
@@ -1734,7 +1749,7 @@ pub(super) async fn complete(
             biased;
             _ = cancel.cancelled() => return Err(collector.attach(fail("cancelled", "cancelled"))),
             _ = tokio::time::sleep_until(deadline) => return Err(collector.attach(fail("timeout", "total_deadline"))),
-            result = tokio::time::timeout(Duration::from_millis(config.idle_timeout_ms), stream.next()) => {
+            result = tokio::time::timeout(idle, stream.next()) => {
                 match result {
                     Err(_) => return Err(collector.attach(fail("timeout", "stream_idle"))),
                     Ok(Some(Err(error))) => return Err(collector.attach(transport_error(error))),

@@ -8,6 +8,20 @@ fn ids_and_envelopes() {
     assert!(validate_request(&request(1, "x", json!(3))).is_err());
 }
 #[test]
+fn oversized_response_error_keeps_only_an_id_that_fits() {
+    let id = json!("list:metadata");
+    for (id, expected) in [
+        (id.clone(), id),
+        (Value::String("x".repeat(MAX_FRAME_BYTES)), Value::Null),
+    ] {
+        let line = response_too_large_line(id);
+        assert!(line.len() <= MAX_FRAME_BYTES);
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["id"], expected);
+        assert_eq!(frame["error"]["code"], -32041);
+    }
+}
+#[test]
 fn client_control_is_not_business_payload() {
     let reference = Uuid::from_u128(1);
     let forwarded = ForwardRequest {

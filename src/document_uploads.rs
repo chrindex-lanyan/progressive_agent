@@ -9,6 +9,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub(crate) const CAPABILITY: &str = "session.input.document_uploads";
+pub(crate) const SOURCE: &str = "session.document.source";
 pub(crate) const PAGE: &str = "session.input.documents.page";
 pub(crate) const BEGIN: &str = "session.document_upload.begin";
 pub(crate) const CHUNK: &str = "session.document_upload.chunk";
@@ -20,7 +21,7 @@ pub(crate) const MAX_DOCUMENTS: usize = 2;
 pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_TOTAL_BYTES: usize = MAX_DOCUMENTS * MAX_BYTES;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DocumentFormat {
     Docx,
@@ -48,6 +49,21 @@ impl DocumentFormat {
             }
             Self::Pdf => "application/pdf",
         }
+    }
+
+    /// Recognize the declared file container without decoding the document's contents.
+    pub(crate) fn matches_container(self, bytes: &[u8]) -> bool {
+        let main = match self {
+            Self::Pdf => return bytes.starts_with(b"%PDF-"),
+            Self::Docx => "word/document.xml",
+            Self::Xlsx => "xl/workbook.xml",
+            Self::Pptx => "ppt/presentation.xml",
+        };
+        let Ok(archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+            return false;
+        };
+        archive.index_for_name("[Content_Types].xml").is_some()
+            && archive.index_for_name(main).is_some()
     }
 
     pub(crate) fn parse(value: &str) -> Option<Self> {

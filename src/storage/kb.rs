@@ -38,9 +38,6 @@ type KbResult<T> = std::result::Result<T, RpcError>;
 mod evidence_links;
 #[path = "kb_model_collections.rs"]
 mod model_collections;
-#[cfg(test)]
-#[path = "kb_model_delete.rs"]
-mod model_delete;
 #[path = "kb_model_new.rs"]
 mod model_new;
 #[path = "kb_organization.rs"]
@@ -69,7 +66,7 @@ mod revision_detail;
 mod revision_query;
 
 #[path = "kb_ledger.rs"]
-mod ledger;
+pub(super) mod ledger;
 #[path = "kb_quota.rs"]
 pub(super) mod quota;
 
@@ -108,21 +105,46 @@ impl Storage {
             KbScope::Workspace => Some(self.workspace_id.to_string()),
             KbScope::Global => None,
         };
-        let result =
-            (|| -> KbResult<()> {
-                let tx = self.db.transaction().map_err(storage_error)?;
-                tx.execute(
-                "INSERT INTO kb_scopes(scope_id,kind,workspace_id,created_at) VALUES (?1,?2,?3,?4)",
+        let result = (|| -> KbResult<()> {
+            let tx = self.db.transaction().map_err(storage_error)?;
+            tx.execute(
+                "INSERT INTO main.kb_scopes(scope_id,kind,workspace_id,created_at) VALUES (?1,?2,?3,?4)",
                 params![id.to_string(), scope.as_str(), workspace_id, now_timestamp()],
             )
             .map_err(storage_error)?;
-                tx.commit().map_err(storage_error)?;
-                Ok(())
-            })();
+            tx.commit().map_err(storage_error)?;
+            Ok(())
+        })();
         self.business_result(result)?;
         Ok(id)
     }
 
+    /// Apply the same retention as a normal write to the two scopes opened by the service.
+    pub(crate) fn kb_prune_open_ledgers(
+        &mut self,
+        scopes: impl IntoIterator<Item = Uuid>,
+    ) -> KbResult<()> {
+        self.check_healthy()?;
+        let result = (|| {
+            let tx = self.db.transaction().map_err(storage_error)?;
+            for scope in scopes {
+                let id = scope.to_string();
+                if !scope_readonly(&tx, &id)? {
+                    ledger::prune_audits(&tx, &id)?;
+                    ledger::prune_operations(&tx, &id)?;
+                }
+            }
+            tx.commit().map_err(storage_error)
+        })();
+        self.business_result(result)
+    }
+
+    pub(crate) fn effective_global_kb_id(&self) -> KbResult<Uuid> {
+        match self.host_global_scope_id {
+            Some(id) => Ok(id),
+            None => self.kb_scope_id(KbScope::Global),
+        }
+    }
     pub(crate) fn kb_scope_id(&self, scope: KbScope) -> KbResult<Uuid> {
         self.kb_scope_id_optional(scope)?.ok_or_else(internal)
     }
@@ -336,7 +358,7 @@ impl Storage {
                     return Err(kb_scope_busy_error(&busy));
                 }
                 tx.execute(
-                    "UPDATE kb_scopes SET archived=?1 WHERE scope_id=?2",
+                    "UPDATE main.kb_scopes SET archived=?1 WHERE scope_id=?2",
                     params![if archived { 1 } else { 0 }, &scope_text],
                 )
                 .map_err(storage_error)?;
@@ -440,7 +462,7 @@ impl Storage {
             let id = Uuid::new_v4();
             let now = now_timestamp();
             tx.execute(
-                "INSERT INTO kb_categories(id,scope_id,parent_id,name,name_key,depth,revision,created_at,updated_at)
+                "INSERT INTO main.kb_categories(id,scope_id,parent_id,name,name_key,depth,revision,created_at,updated_at)
                  VALUES (?1,?2,?3,?4,?5,?6,1,?7,?7)",
                 params![
                     id.to_string(),
@@ -515,7 +537,7 @@ impl Storage {
                 ));
             }
             tx.execute(
-                "UPDATE kb_categories SET name=?1,name_key=?2,revision=revision+1,updated_at=?3
+                "UPDATE main.kb_categories SET name=?1,name_key=?2,revision=revision+1,updated_at=?3
                  WHERE id=?4 AND scope_id=?5 AND revision=?6",
                 params![
                     name,
@@ -643,7 +665,7 @@ impl Storage {
             }
             let now = now_timestamp();
             tx.execute(
-                "UPDATE kb_categories SET parent_id=?1,depth=?2,revision=revision+1,updated_at=?3
+                "UPDATE main.kb_categories SET parent_id=?1,depth=?2,revision=revision+1,updated_at=?3
                  WHERE id=?4 AND scope_id=?5 AND revision=?6",
                 params![
                     parent_id.map(|value| value.to_string()),
@@ -663,7 +685,7 @@ impl Storage {
                       JOIN subtree s ON c.parent_id=s.id
                      WHERE c.scope_id=?2
                  )
-                 UPDATE kb_categories
+                 UPDATE main.kb_categories
                     SET depth = depth + ?3, revision = revision + 1, updated_at = ?4
                   WHERE scope_id=?2 AND id IN (SELECT id FROM subtree) AND id<>?1",
                 params![id.to_string(), scope_id, delta, now],
@@ -741,7 +763,7 @@ impl Storage {
             }
             let id = Uuid::new_v4();
             tx.execute(
-                "INSERT INTO kb_tags(id,scope_id,name,name_key,revision,created_at)
+                "INSERT INTO main.kb_tags(id,scope_id,name,name_key,revision,created_at)
                  VALUES (?1,?2,?3,?4,1,?5)",
                 params![
                     id.to_string(),
@@ -809,7 +831,7 @@ impl Storage {
                 ));
             }
             tx.execute(
-                "UPDATE kb_tags SET name=?1,name_key=?2,revision=revision+1
+                "UPDATE main.kb_tags SET name=?1,name_key=?2,revision=revision+1
                  WHERE id=?3 AND scope_id=?4 AND revision=?5",
                 params![
                     name,
@@ -852,10 +874,13 @@ impl Storage {
             if tag.revision != expected_revision {
                 return Err(revision_mismatch(scope, tag.revision));
             }
-            tx.execute("DELETE FROM kb_item_tags WHERE tag_id=?1", [id.to_string()])
-                .map_err(storage_error)?;
             tx.execute(
-                "DELETE FROM kb_tags WHERE id=?1 AND scope_id=?2",
+                "DELETE FROM main.kb_item_tags WHERE tag_id=?1",
+                [id.to_string()],
+            )
+            .map_err(storage_error)?;
+            tx.execute(
+                "DELETE FROM main.kb_tags WHERE id=?1 AND scope_id=?2",
                 params![id.to_string(), scope_id_for_closure],
             )
             .map_err(storage_error)?;
@@ -884,6 +909,7 @@ impl Storage {
         expected_revision: u64,
         proposal: bool,
         actor: &str,
+        revision_retention: usize,
     ) -> KbResult<Value> {
         let scope_id = self.kb_scope_id(scope)?.to_string();
         self.kb_write_repair(|tx| {
@@ -900,6 +926,12 @@ impl Storage {
             };
             if revision != expected_revision { return Err(revision_mismatch(scope, revision)); }
             if !archived {
+                if !proposal && has_pending_proposal(tx, &scope_id, id)? {
+                    return Err(conflict(
+                        scope, "id", "kb_proposal_pending",
+                        "review or archive the pending proposal before archiving the item",
+                    ));
+                }
                 tx.execute(
                     &format!("UPDATE {table} SET archived=1, revision=revision+1 WHERE scope_id=?1 AND id=?2"),
                     params![scope_id, id.to_string()],
@@ -907,7 +939,7 @@ impl Storage {
                 let id_text = id.to_string();
                 if let Some(confidence) = confidence {
                     insert_revision(tx, &scope_id, &id_text, revision + 1, action,
-                        &json!({"archived": true}), confidence, confidence, actor, usize::MAX)?;
+                        &json!({"archived": true}), confidence, confidence, actor, revision_retention)?;
                 }
                 audit(tx, scope, None, &scope_id, confidence.map(|_| id_text.as_str()), action, actor,
                     &json!({"id": id, "revision": revision + 1}))?;
@@ -1395,7 +1427,7 @@ impl Storage {
             let before = usage_bytes(tx, &scope_id_for_closure).map_err(storage_error)?;
             let revision = current.revision + 1;
             tx.execute(
-                "UPDATE kb_items SET title=?1,body=?2,process=?3,structure=?4,relation_summary=?5,
+                "UPDATE main.kb_items SET title=?1,body=?2,process=?3,structure=?4,relation_summary=?5,
                         confidence=?6,status=?7,category_id=?8,revision=?9,updated_at=?10
                  WHERE id=?11 AND scope_id=?12 AND revision=?13",
                 params![
@@ -1416,25 +1448,25 @@ impl Storage {
             )
             .map_err(storage_error)?;
             tx.execute(
-                "DELETE FROM kb_item_tags WHERE item_id=?1",
+                "DELETE FROM main.kb_item_tags WHERE item_id=?1",
                 [args.id.to_string()],
             )
             .map_err(storage_error)?;
             for tag in &tags {
                 tx.execute(
-                    "INSERT INTO kb_item_tags(item_id,tag_id) VALUES (?1,?2)",
+                    "INSERT INTO main.kb_item_tags(item_id,tag_id) VALUES (?1,?2)",
                     params![args.id.to_string(), tag.to_string()],
                 )
                 .map_err(storage_error)?;
             }
             tx.execute(
-                "DELETE FROM kb_item_related_labels WHERE item_id=?1",
+                "DELETE FROM main.kb_item_related_labels WHERE item_id=?1",
                 [args.id.to_string()],
             )
             .map_err(storage_error)?;
             for label in &labels {
                 tx.execute(
-                    "INSERT INTO kb_item_related_labels(item_id,label,label_key) VALUES (?1,?2,?3)",
+                    "INSERT INTO main.kb_item_related_labels(item_id,label,label_key) VALUES (?1,?2,?3)",
                     params![args.id.to_string(), label, name_key(label)],
                 )
                 .map_err(storage_error)?;
@@ -1490,28 +1522,6 @@ impl Storage {
         limits: &KbLimits,
         operation: Option<&KbOperation>,
     ) -> KbResult<Value> {
-        self.kb_delete_item_with_policy(
-            scope,
-            id,
-            expected_revision,
-            actor,
-            limits,
-            operation,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn kb_delete_item_with_policy(
-        &mut self,
-        scope: KbScope,
-        id: Uuid,
-        expected_revision: u64,
-        actor: &str,
-        limits: &KbLimits,
-        operation: Option<&KbOperation>,
-        model_policy: bool,
-    ) -> KbResult<Value> {
         self.kb_require_writable(scope)?;
         let scope_id = self.kb_scope_id(scope)?.to_string();
         let scope_id_for_closure = scope_id.clone();
@@ -1528,9 +1538,6 @@ impl Storage {
                 ));
             }
             let current = require_item(tx, &scope_id_for_closure, id, scope)?;
-            if model_policy && current.status != "active" {
-                return Err(not_found(scope,"id","kb_item_not_found","item not found"));
-            }
             if current.revision as u64 != expected_revision {
                 return Err(revision_mismatch(
                     scope,
@@ -1574,7 +1581,7 @@ impl Storage {
             };
 
             tx.execute(
-                "DELETE FROM kb_relation_evidence
+                "DELETE FROM main.kb_relation_evidence
                  WHERE relation_id IN (SELECT id FROM kb_relations
                                        WHERE scope_id=?1 AND (from_item_id=?2 OR to_item_id=?2))
                     OR evidence_id IN (SELECT id FROM kb_evidence
@@ -1583,31 +1590,31 @@ impl Storage {
             )
             .map_err(storage_error)?;
             tx.execute(
-                "DELETE FROM kb_relations WHERE scope_id=?1 AND (from_item_id=?2 OR to_item_id=?2)",
+                "DELETE FROM main.kb_relations WHERE scope_id=?1 AND (from_item_id=?2 OR to_item_id=?2)",
                 params![scope_id_for_closure, item_text],
             )
             .map_err(storage_error)?;
             tx.execute(
-                "DELETE FROM kb_revisions WHERE scope_id=?1 AND item_id=?2",
+                "DELETE FROM main.kb_revisions WHERE scope_id=?1 AND item_id=?2",
                 params![scope_id_for_closure, item_text],
             )
             .map_err(storage_error)?;
             tx.execute(
-                "DELETE FROM kb_evidence WHERE scope_id=?1 AND item_id=?2",
+                "DELETE FROM main.kb_evidence WHERE scope_id=?1 AND item_id=?2",
                 params![scope_id_for_closure, item_text],
             )
             .map_err(storage_error)?;
-            tx.execute("DELETE FROM kb_item_tags WHERE item_id=?1", [&item_text])
+            tx.execute("DELETE FROM main.kb_item_tags WHERE item_id=?1", [&item_text])
                 .map_err(storage_error)?;
             tx.execute(
-                "DELETE FROM kb_item_related_labels WHERE item_id=?1",
+                "DELETE FROM main.kb_item_related_labels WHERE item_id=?1",
                 [&item_text],
             )
             .map_err(storage_error)?;
             tx.execute("DELETE FROM kb_fts WHERE item_id=?1", [&item_text])
                 .map_err(storage_error)?;
             tx.execute(
-                "DELETE FROM kb_items WHERE id=?1 AND scope_id=?2",
+                "DELETE FROM main.kb_items WHERE id=?1 AND scope_id=?2",
                 params![item_text, scope_id_for_closure],
             )
             .map_err(storage_error)?;
@@ -1772,7 +1779,7 @@ impl Storage {
             let before = usage_bytes(tx, &scope_id_for_closure).map_err(storage_error)?;
             let evidence_id = Uuid::new_v4();
             tx.execute(
-                "INSERT INTO kb_evidence(id,scope_id,item_id,kind,locator,excerpt,captured_at,created_at)
+                "INSERT INTO main.kb_evidence(id,scope_id,item_id,kind,locator,excerpt,captured_at,created_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![
                     evidence_id.to_string(),
@@ -1848,12 +1855,12 @@ impl Storage {
                 &BTreeSet::from([evidence_id]),
             )?;
             tx.execute(
-                "DELETE FROM kb_relation_evidence WHERE evidence_id=?1",
+                "DELETE FROM main.kb_relation_evidence WHERE evidence_id=?1",
                 [evidence_id.to_string()],
             )
             .map_err(storage_error)?;
             tx.execute(
-                "DELETE FROM kb_evidence WHERE id=?1 AND scope_id=?2",
+                "DELETE FROM main.kb_evidence WHERE id=?1 AND scope_id=?2",
                 params![evidence_id.to_string(), scope_id_for_closure],
             )
             .map_err(storage_error)?;
@@ -2124,7 +2131,7 @@ impl Storage {
             let id = Uuid::new_v4();
             let now = now_timestamp();
             tx.execute(
-                "INSERT INTO kb_relations(id,scope_id,from_item_id,to_item_id,relation_type,direction,
+                "INSERT INTO main.kb_relations(id,scope_id,from_item_id,to_item_id,relation_type,direction,
                         process_note,structure_note,confidence,created_at,updated_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
                 params![
@@ -2143,7 +2150,7 @@ impl Storage {
             .map_err(storage_error)?;
             for evidence_id in &evidence_ids {
                 tx.execute(
-                    "INSERT INTO kb_relation_evidence(relation_id,evidence_id) VALUES (?1,?2)",
+                    "INSERT INTO main.kb_relation_evidence(relation_id,evidence_id) VALUES (?1,?2)",
                     params![id.to_string(), evidence_id.to_string()],
                 )
                 .map_err(storage_error)?;
@@ -2208,12 +2215,12 @@ impl Storage {
         self.kb_write_repair(move |tx| {
             let relation = require_relation(tx, &scope_id, relation_id, scope)?;
             tx.execute(
-                "DELETE FROM kb_relation_evidence WHERE relation_id=?1",
+                "DELETE FROM main.kb_relation_evidence WHERE relation_id=?1",
                 [relation_id.to_string()],
             )
             .map_err(storage_error)?;
             tx.execute(
-                "DELETE FROM kb_relations WHERE id=?1 AND scope_id=?2",
+                "DELETE FROM main.kb_relations WHERE id=?1 AND scope_id=?2",
                 params![relation_id.to_string(), scope_id],
             )
             .map_err(storage_error)?;
@@ -2413,7 +2420,7 @@ impl Storage {
         let updated = self
             .db
             .execute(
-                "UPDATE kb_relations SET process_note=?1,updated_at=?2
+                "UPDATE main.kb_relations SET process_note=?1,updated_at=?2
                  WHERE id=?3 AND scope_id=?4",
                 params![
                     process_note,
@@ -2439,7 +2446,7 @@ impl Storage {
         let scope_id = self.kb_scope_id(scope)?.to_string();
         self.db
             .execute(
-                "UPDATE kb_scopes SET archived=?1 WHERE scope_id=?2",
+                "UPDATE main.kb_scopes SET archived=?1 WHERE scope_id=?2",
                 params![i64::from(archived), scope_id],
             )
             .map_err(storage_error)?;
@@ -2496,7 +2503,7 @@ impl Storage {
         };
         self.db
             .execute(
-                "UPDATE kb_categories SET name=?1,name_key=?2,parent_id=?3,depth=?4,
+                "UPDATE main.kb_categories SET name=?1,name_key=?2,parent_id=?3,depth=?4,
                     revision=revision+1,updated_at=?5 WHERE id=?6 AND scope_id=?7",
                 params![
                     name,
@@ -2522,7 +2529,7 @@ impl Storage {
         let scope_id = self.kb_scope_id(scope)?.to_string();
         self.db
             .execute(
-                "UPDATE kb_tags SET name=?1,name_key=?2,revision=revision+1
+                "UPDATE main.kb_tags SET name=?1,name_key=?2,revision=revision+1
                  WHERE id=?3 AND scope_id=?4",
                 params![name, crate::kb::name_key(name), id.to_string(), scope_id],
             )
@@ -2546,7 +2553,7 @@ impl Storage {
         let serialized = serde_json::to_string(&candidate).map_err(storage_error)?;
         self.db
             .execute(
-                "UPDATE kb_change_proposals SET candidate_json=?1 WHERE id=?2 AND scope_id=?3",
+                "UPDATE main.kb_change_proposals SET candidate_json=?1 WHERE id=?2 AND scope_id=?3",
                 params![serialized, id.to_string(), scope_id],
             )
             .map_err(storage_error)?;
@@ -2767,7 +2774,7 @@ impl Storage {
         let scope_id = self.kb_scope_id(scope)?.to_string();
         self.db
             .execute(
-                "INSERT INTO kb_audits(id,operation_id,scope_id,item_id,action,actor,result_json,digest,created_at)
+                "INSERT INTO main.kb_audits(id,operation_id,scope_id,item_id,action,actor,result_json,digest,created_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
                     id.to_string(),
@@ -2796,7 +2803,7 @@ impl Storage {
         let scope_id = self.kb_scope_id(scope)?.to_string();
         self.db
             .execute(
-                "UPDATE kb_audits SET operation_id=?1,created_at=?2
+                "UPDATE main.kb_audits SET operation_id=?1,created_at=?2
                  WHERE scope_id=?3 AND id=?4",
                 params![
                     operation_id.map(|value| value.to_string()),
@@ -2987,6 +2994,20 @@ fn proposal_row(row: &Row<'_>, scope: KbScope) -> rusqlite::Result<KbChangePropo
         operation_id: optional_uuid(row, 16)?,
         archived: row.get(17)?,
     })
+}
+
+fn has_pending_proposal(
+    tx: &Transaction<'_>,
+    scope_id: &str,
+    target_item_id: Uuid,
+) -> KbResult<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM kb_change_proposals
+         WHERE scope_id=?1 AND target_item_id=?2 AND status='pending_review' AND archived=0)",
+        params![scope_id, target_item_id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(storage_error)
 }
 
 fn get_proposal_row(
@@ -3211,12 +3232,12 @@ fn apply_evidence_replacement(
 ) -> KbResult<()> {
     for id in &plan.removed_ids {
         tx.execute(
-            "DELETE FROM kb_relation_evidence WHERE evidence_id=?1",
+            "DELETE FROM main.kb_relation_evidence WHERE evidence_id=?1",
             [id.to_string()],
         )
         .map_err(storage_error)?;
         tx.execute(
-            "DELETE FROM kb_evidence WHERE id=?1 AND scope_id=?2 AND item_id=?3",
+            "DELETE FROM main.kb_evidence WHERE id=?1 AND scope_id=?2 AND item_id=?3",
             params![id.to_string(), scope_id, target.to_string()],
         )
         .map_err(storage_error)?;
@@ -3224,7 +3245,7 @@ fn apply_evidence_replacement(
     for evidence in &plan.desired {
         if plan.new_ids.contains(&evidence.id) {
             tx.execute(
-                "INSERT INTO kb_evidence(id,scope_id,item_id,kind,locator,excerpt,captured_at,created_at)
+                "INSERT INTO main.kb_evidence(id,scope_id,item_id,kind,locator,excerpt,captured_at,created_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![
                     evidence.id.to_string(),
@@ -3240,7 +3261,7 @@ fn apply_evidence_replacement(
             .map_err(storage_error)?;
         } else {
             tx.execute(
-                "UPDATE kb_evidence SET kind=?1,locator=?2,excerpt=?3,captured_at=?4
+                "UPDATE main.kb_evidence SET kind=?1,locator=?2,excerpt=?3,captured_at=?4
                  WHERE id=?5 AND scope_id=?6 AND item_id=?7",
                 params![
                     evidence.kind.as_str(),
@@ -3665,12 +3686,12 @@ fn apply_relation_replacement(
 ) -> KbResult<()> {
     for id in plan.removed_ids.iter().chain(plan.modified_ids.iter()) {
         tx.execute(
-            "DELETE FROM kb_relation_evidence WHERE relation_id=?1",
+            "DELETE FROM main.kb_relation_evidence WHERE relation_id=?1",
             [id.to_string()],
         )
         .map_err(storage_error)?;
         tx.execute(
-            "DELETE FROM kb_relations WHERE id=?1 AND scope_id=?2 AND from_item_id=?3",
+            "DELETE FROM main.kb_relations WHERE id=?1 AND scope_id=?2 AND from_item_id=?3",
             params![id.to_string(), scope_id, target.to_string()],
         )
         .map_err(storage_error)?;
@@ -3680,7 +3701,7 @@ fn apply_relation_replacement(
             continue;
         }
         tx.execute(
-            "INSERT INTO kb_relations(id,scope_id,from_item_id,to_item_id,relation_type,direction,
+            "INSERT INTO main.kb_relations(id,scope_id,from_item_id,to_item_id,relation_type,direction,
                     process_note,structure_note,confidence,created_at,updated_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![
@@ -3700,7 +3721,7 @@ fn apply_relation_replacement(
         .map_err(storage_error)?;
         for evidence_id in &relation.evidence_ids {
             tx.execute(
-                "INSERT INTO kb_relation_evidence(relation_id,evidence_id) VALUES (?1,?2)",
+                "INSERT INTO main.kb_relation_evidence(relation_id,evidence_id) VALUES (?1,?2)",
                 params![relation.id.to_string(), evidence_id.to_string()],
             )
             .map_err(storage_error)?;
@@ -3969,15 +3990,7 @@ impl Storage {
                 true,
                 false,
             )?;
-            let pending: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM kb_change_proposals
-                     WHERE scope_id=?1 AND target_item_id=?2 AND status='pending_review' AND archived=0",
-                    params![scope_id_for_closure, target_item_id.to_string()],
-                    |row| row.get(0),
-                )
-                .map_err(storage_error)?;
-            if pending > 0 {
+            if has_pending_proposal(tx, &scope_id_for_closure, target_item_id)? {
                 return Err(proposal_conflict(
                     scope,
                     "target_item_id",
@@ -4002,7 +4015,7 @@ impl Storage {
                 })
                 .transpose()?;
             tx.execute(
-                "INSERT INTO kb_change_proposals(id,scope_id,target_item_id,base_revision,
+                "INSERT INTO main.kb_change_proposals(id,scope_id,target_item_id,base_revision,
                     candidate_json,candidate_digest,reason,status,revision,created_by,created_at,operation_id)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,'pending_review',1,?8,?9,?10)",
                 params![
@@ -4180,7 +4193,15 @@ impl Storage {
             }
             let candidate = normalize_candidate(proposal.candidate.clone(), scope, limits)?;
             let target = proposal.target_item_id;
-            let current = get_item_row(tx, &scope_id_for_closure, target)?;
+            let current = get_item_row_any(tx, &scope_id_for_closure, target)?;
+            if current.as_ref().is_some_and(|row| row.archived) {
+                return Err(conflict(
+                    scope,
+                    "target_item_id",
+                    "kb_item_archived",
+                    "target item is archived; reject or archive the proposal",
+                ));
+            }
             let before = usage_bytes(tx, &scope_id_for_closure).map_err(storage_error)?;
             let applied_revision;
             if let Some(current) = current {
@@ -4358,7 +4379,7 @@ impl Storage {
                     let next = current_revision + 1;
                     let updated = tx
                         .execute(
-                            "UPDATE kb_items SET title=?1,body=?2,process=?3,structure=?4,
+                            "UPDATE main.kb_items SET title=?1,body=?2,process=?3,structure=?4,
                                     relation_summary=?5,confidence=?6,status='active',category_id=?7,
                                     revision=?8,updated_at=?9
                              WHERE id=?10 AND scope_id=?11 AND revision=?12",
@@ -4388,25 +4409,25 @@ impl Storage {
                         ));
                     }
                     tx.execute(
-                        "DELETE FROM kb_item_tags WHERE item_id=?1",
+                        "DELETE FROM main.kb_item_tags WHERE item_id=?1",
                         [target.to_string()],
                     )
                     .map_err(storage_error)?;
                     for tag in &tags {
                         tx.execute(
-                            "INSERT INTO kb_item_tags(item_id,tag_id) VALUES (?1,?2)",
+                            "INSERT INTO main.kb_item_tags(item_id,tag_id) VALUES (?1,?2)",
                             params![target.to_string(), tag.to_string()],
                         )
                         .map_err(storage_error)?;
                     }
                     tx.execute(
-                        "DELETE FROM kb_item_related_labels WHERE item_id=?1",
+                        "DELETE FROM main.kb_item_related_labels WHERE item_id=?1",
                         [target.to_string()],
                     )
                     .map_err(storage_error)?;
                     for label in &labels {
                         tx.execute(
-                            "INSERT INTO kb_item_related_labels(item_id,label,label_key) VALUES (?1,?2,?3)",
+                            "INSERT INTO main.kb_item_related_labels(item_id,label,label_key) VALUES (?1,?2,?3)",
                             params![target.to_string(), label, name_key(label)],
                         )
                         .map_err(storage_error)?;
@@ -4581,7 +4602,7 @@ impl Storage {
             let reviewed_at = now_timestamp();
             let updated = tx
                 .execute(
-                    "UPDATE kb_change_proposals
+                    "UPDATE main.kb_change_proposals
                      SET status='approved',revision=?1,reviewed_by=?2,reviewed_at=?3,
                          applied_revision=?4,result_json=?5,error_json=NULL
                      WHERE id=?6 AND scope_id=?7 AND status='pending_review' AND revision=?8",
@@ -4670,7 +4691,7 @@ impl Storage {
             let reviewed_at = now_timestamp();
             let updated = tx
                 .execute(
-                    "UPDATE kb_change_proposals
+                    "UPDATE main.kb_change_proposals
                      SET status='rejected',revision=revision+1,reviewed_by=?1,reviewed_at=?2,
                          review_note=?3,result_json=NULL,error_json=NULL
                      WHERE id=?4 AND scope_id=?5 AND status='pending_review' AND revision=?6",
@@ -5580,12 +5601,17 @@ impl Storage {
         let source_id = source_id.to_string();
         let gate = (workspace_id == self.workspace_id).then(|| self.workspace_gate());
         let actor = actor.to_owned();
-        let tx = quota::begin(&mut self.db)?;
+        // Only the unit writes content. Control updates to an existing job
+        // must remain writable even when its source has no quota headroom.
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
         let job = merge_job(&tx, &source_id, job_id)?;
         merge_candidate_plan::require_active_job(&job)?;
         if job.status != "applying" && job.status != "partial" {
             let value = merge_apply_response(&tx, &job)?;
-            tx.commit()?;
+            tx.commit().map_err(storage_error)?;
             return Ok(value);
         }
         let _source_maintenance =
@@ -5601,7 +5627,7 @@ impl Storage {
                     )?;
                     let job = merge_job(&tx, &source_id, job_id)?;
                     let value = merge_apply_response(&tx, &job)?;
-                    tx.commit()?;
+                    tx.commit().map_err(storage_error)?;
                     return Ok(value);
                 }
                 Err(error) => return Err(error),
@@ -5618,7 +5644,7 @@ impl Storage {
             )?;
             let job = merge_job(&tx, &source_id, job_id)?;
             let value = merge_apply_response(&tx, &job)?;
-            tx.commit()?;
+            tx.commit().map_err(storage_error)?;
             return Ok(value);
         }
         if job.cancel_requested != 0 {
@@ -5631,7 +5657,7 @@ impl Storage {
             merge_update_job_state(&tx, job_id, "cancelled", None, true)?;
             let job = merge_job(&tx, &source_id, job_id)?;
             let value = merge_apply_response(&tx, &job)?;
-            tx.commit()?;
+            tx.commit().map_err(storage_error)?;
             return Ok(value);
         }
         let units = merge_units_for_job(&tx, job_id)?;
@@ -5655,7 +5681,7 @@ impl Storage {
                 )?;
                 let job = merge_job(&tx, &source_id, job_id)?;
                 let value = merge_apply_response(&tx, &job)?;
-                tx.commit()?;
+                tx.commit().map_err(storage_error)?;
                 return Ok(value);
             }
             Err(error) if merge_error_code(&error) == "kb_merge_source_policy_stale" => {
@@ -5668,7 +5694,7 @@ impl Storage {
                 )?;
                 let job = merge_job(&tx, &source_id, job_id)?;
                 let value = merge_apply_response(&tx, &job)?;
-                tx.commit()?;
+                tx.commit().map_err(storage_error)?;
                 return Ok(value);
             }
             Err(error) => return Err(error),
@@ -5679,7 +5705,7 @@ impl Storage {
         {
             let code = merge_error_code(&error);
             merge_update_job_state(&tx, job_id, "conflict", Some(&code), true)?;
-            tx.commit()?;
+            tx.commit().map_err(storage_error)?;
             return Err(error);
         }
         let unit = tx
@@ -5717,7 +5743,7 @@ impl Storage {
                 )?;
                 let job = merge_job(&tx, &source_id, job_id)?;
                 let value = merge_apply_response(&tx, &job)?;
-                tx.commit()?;
+                tx.commit().map_err(storage_error)?;
                 return Ok(value);
             }
         }
@@ -5755,7 +5781,7 @@ impl Storage {
             )?;
             let job = merge_job(&tx, &source_id, job_id)?;
             let value = merge_apply_response(&tx, &job)?;
-            tx.commit()?;
+            tx.commit().map_err(storage_error)?;
             return Ok(value);
         };
 
@@ -5765,6 +5791,7 @@ impl Storage {
             None
         };
         let before = usage_bytes(&tx, &job.target_scope_id.to_string()).map_err(storage_error)?;
+        let quota_before = quota::usage(&tx).map_err(storage_error)?;
         tx.execute_batch("SAVEPOINT merge_unit")
             .map_err(storage_error)?;
         let target_scope_id = job.target_scope_id.to_string();
@@ -5802,29 +5829,19 @@ impl Storage {
             ),
             _ => Err(internal()),
         };
-        let committed = match result {
+        let failure = match result {
             Ok(()) => {
                 let after = usage_bytes(&tx, &target_scope_id).map_err(storage_error)?;
                 match enforce_total_growth(before, after, limits, KbScope::Global) {
-                    Ok(()) => {
-                        tx.execute_batch("RELEASE merge_unit")
-                            .map_err(storage_error)?;
-                        Ok(())
-                    }
-                    Err(error) => {
-                        tx.execute_batch("ROLLBACK TO merge_unit; RELEASE merge_unit")
-                            .map_err(storage_error)?;
-                        Err(error)
-                    }
+                    Ok(()) => quota::growth_error(&tx, &quota_before).map_err(storage_error)?,
+                    Err(error) => Some(error),
                 }
             }
-            Err(error) => {
-                tx.execute_batch("ROLLBACK TO merge_unit; RELEASE merge_unit")
-                    .map_err(storage_error)?;
-                Err(error)
-            }
+            Err(error) => Some(error),
         };
-        if let Err(error) = committed {
+        if let Some(error) = failure {
+            tx.execute_batch("ROLLBACK TO merge_unit; RELEASE merge_unit")
+                .map_err(storage_error)?;
             let code = merge_error_code(&error);
             let status = merge_failure_status(&code);
             if let Some(group) = &group {
@@ -5837,10 +5854,13 @@ impl Storage {
                 merge_update_unit(&tx, unit.id, status, None, Some(&code))?;
             }
             merge_update_job_state(&tx, job_id, "partial", Some(&code), false)?;
+        } else {
+            tx.execute_batch("RELEASE merge_unit")
+                .map_err(storage_error)?;
         }
         let job = merge_job(&tx, &source_id, job_id)?;
         let value = merge_apply_response(&tx, &job)?;
-        tx.commit()?;
+        tx.commit().map_err(storage_error)?;
         Ok(value)
     }
 
@@ -7278,7 +7298,7 @@ fn merge_ensure_category(
     };
     let now = now_timestamp();
     tx.execute(
-        "INSERT INTO kb_categories(id,scope_id,parent_id,name,name_key,depth,revision,
+        "INSERT INTO main.kb_categories(id,scope_id,parent_id,name,name_key,depth,revision,
             created_at,updated_at)
          VALUES (?1,?2,?3,?4,?5,?6,1,?7,?7)",
         params![
@@ -7325,7 +7345,7 @@ fn merge_ensure_tag(
         .ok_or_else(internal)?;
     let now = now_timestamp();
     tx.execute(
-        "INSERT INTO kb_tags(id,scope_id,name,name_key,revision,created_at)
+        "INSERT INTO main.kb_tags(id,scope_id,name,name_key,revision,created_at)
          VALUES (?1,?2,?3,?4,1,?5)",
         params![
             target_tag_id.to_string(),
@@ -7366,7 +7386,7 @@ fn merge_ensure_evidence(
         ));
     }
     tx.execute(
-        "INSERT INTO kb_evidence(id,scope_id,item_id,kind,locator,excerpt,captured_at,created_at)
+        "INSERT INTO main.kb_evidence(id,scope_id,item_id,kind,locator,excerpt,captured_at,created_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         params![
             target_evidence_id.to_string(),
@@ -7441,7 +7461,7 @@ fn merge_bump_relation_endpoint(
     });
     let updated = tx
         .execute(
-            "UPDATE kb_items SET revision=?1,updated_at=?2
+            "UPDATE main.kb_items SET revision=?1,updated_at=?2
              WHERE id=?3 AND scope_id=?4 AND revision=?5",
             params![
                 next as i64,
@@ -7840,7 +7860,7 @@ fn merge_apply_item_update(
     let next = base + 1;
     let updated = tx
         .execute(
-            "UPDATE kb_items SET category_id=?1,title=?2,body=?3,process=?4,
+            "UPDATE main.kb_items SET category_id=?1,title=?2,body=?3,process=?4,
                 structure=?5,relation_summary=?6,confidence=?7,revision=?8,updated_at=?9
              WHERE id=?10 AND scope_id=?11 AND revision=?12 AND status='active' AND archived=0",
             params![
@@ -7863,25 +7883,25 @@ fn merge_apply_item_update(
         return Err(merge_target_stale("item_revision"));
     }
     tx.execute(
-        "DELETE FROM kb_item_tags WHERE item_id=?1",
+        "DELETE FROM main.kb_item_tags WHERE item_id=?1",
         [unit.target_id.to_string()],
     )
     .map_err(storage_error)?;
     for tag_id in &target_tags {
         tx.execute(
-            "INSERT INTO kb_item_tags(item_id,tag_id) VALUES (?1,?2)",
+            "INSERT INTO main.kb_item_tags(item_id,tag_id) VALUES (?1,?2)",
             params![unit.target_id.to_string(), tag_id.to_string()],
         )
         .map_err(storage_error)?;
     }
     tx.execute(
-        "DELETE FROM kb_item_related_labels WHERE item_id=?1",
+        "DELETE FROM main.kb_item_related_labels WHERE item_id=?1",
         [unit.target_id.to_string()],
     )
     .map_err(storage_error)?;
     for label in &labels {
         tx.execute(
-            "INSERT INTO kb_item_related_labels(item_id,label,label_key) VALUES (?1,?2,?3)",
+            "INSERT INTO main.kb_item_related_labels(item_id,label,label_key) VALUES (?1,?2,?3)",
             params![unit.target_id.to_string(), label, name_key(label)],
         )
         .map_err(storage_error)?;
@@ -7889,7 +7909,7 @@ fn merge_apply_item_update(
     for (evidence, target_id, exists) in &evidence_work {
         if *exists {
             tx.execute(
-                "UPDATE kb_evidence SET kind=?1,locator=?2,excerpt=?3,captured_at=?4
+                "UPDATE main.kb_evidence SET kind=?1,locator=?2,excerpt=?3,captured_at=?4
                  WHERE id=?5 AND scope_id=?6 AND item_id=?7",
                 params![
                     evidence.kind,
@@ -7904,7 +7924,7 @@ fn merge_apply_item_update(
             .map_err(storage_error)?;
         } else {
             tx.execute(
-                "INSERT INTO kb_evidence(id,scope_id,item_id,kind,locator,excerpt,captured_at,created_at)
+                "INSERT INTO main.kb_evidence(id,scope_id,item_id,kind,locator,excerpt,captured_at,created_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![
                     target_id.to_string(),
@@ -8136,7 +8156,7 @@ fn merge_apply_relation(
     }
     let now = now_timestamp();
     tx.execute(
-        "INSERT INTO kb_relations(id,scope_id,from_item_id,to_item_id,relation_type,
+        "INSERT INTO main.kb_relations(id,scope_id,from_item_id,to_item_id,relation_type,
             direction,process_note,structure_note,confidence,created_at,updated_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
         params![
@@ -8155,7 +8175,7 @@ fn merge_apply_relation(
     .map_err(storage_error)?;
     for target_evidence in mapped_evidence {
         tx.execute(
-            "INSERT INTO kb_relation_evidence(relation_id,evidence_id) VALUES (?1,?2)",
+            "INSERT INTO main.kb_relation_evidence(relation_id,evidence_id) VALUES (?1,?2)",
             params![unit.target_id.to_string(), target_evidence.to_string()],
         )
         .map_err(storage_error)?;
@@ -8300,7 +8320,7 @@ fn merge_apply_relation_update(
     }
     let updated = tx
         .execute(
-            "UPDATE kb_relations SET from_item_id=?1,to_item_id=?2,relation_type=?3,
+            "UPDATE main.kb_relations SET from_item_id=?1,to_item_id=?2,relation_type=?3,
                 direction=?4,process_note=?5,structure_note=?6,confidence=?7,updated_at=?8
              WHERE id=?9 AND scope_id=?10",
             params![
@@ -8321,13 +8341,13 @@ fn merge_apply_relation_update(
         return Err(merge_target_stale("relation_target"));
     }
     tx.execute(
-        "DELETE FROM kb_relation_evidence WHERE relation_id=?1",
+        "DELETE FROM main.kb_relation_evidence WHERE relation_id=?1",
         [unit.target_id.to_string()],
     )
     .map_err(storage_error)?;
     for evidence_id in &mapped_evidence {
         tx.execute(
-            "INSERT INTO kb_relation_evidence(relation_id,evidence_id) VALUES (?1,?2)",
+            "INSERT INTO main.kb_relation_evidence(relation_id,evidence_id) VALUES (?1,?2)",
             params![unit.target_id.to_string(), evidence_id.to_string()],
         )
         .map_err(storage_error)?;
@@ -10166,7 +10186,7 @@ fn insert_revision(
 ) -> KbResult<()> {
     let changed_json = serde_json::to_string(changed).map_err(storage_error)?;
     tx.execute(
-        "INSERT INTO kb_revisions(id,scope_id,item_id,seq,change_summary,changed_json,
+        "INSERT INTO main.kb_revisions(id,scope_id,item_id,seq,change_summary,changed_json,
                 confidence_before,confidence_after,actor,created_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         params![
@@ -10186,7 +10206,7 @@ fn insert_revision(
     let cutoff = (seq as i64).saturating_sub(i64::try_from(retention).unwrap_or(i64::MAX));
     if cutoff >= 1 {
         tx.execute(
-            "DELETE FROM kb_revisions WHERE item_id=?1 AND seq<=?2",
+            "DELETE FROM main.kb_revisions WHERE item_id=?1 AND seq<=?2",
             params![item_id, cutoff],
         )
         .map_err(storage_error)?;
@@ -10220,7 +10240,7 @@ fn bump_item_revision(
     let next = revision + 1;
     let confidence_after = confidence_after.unwrap_or(confidence_before);
     tx.execute(
-        "UPDATE kb_items SET revision=?1,confidence=?2,updated_at=?3 WHERE id=?4 AND scope_id=?5",
+        "UPDATE main.kb_items SET revision=?1,confidence=?2,updated_at=?3 WHERE id=?4 AND scope_id=?5",
         params![
             next as i64,
             confidence_after,
@@ -10317,7 +10337,7 @@ fn insert_item_at(
     let id = assigned_id.unwrap_or_else(Uuid::new_v4);
     let now = now_timestamp();
     tx.execute(
-        "INSERT INTO kb_items(id,scope_id,category_id,title,body,process,structure,
+        "INSERT INTO main.kb_items(id,scope_id,category_id,title,body,process,structure,
                 relation_summary,confidence,status,revision,created_by,created_at,updated_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,?12,?12)",
         params![
@@ -10338,21 +10358,21 @@ fn insert_item_at(
     .map_err(storage_error)?;
     for tag in item.tags {
         tx.execute(
-            "INSERT INTO kb_item_tags(item_id,tag_id) VALUES (?1,?2)",
+            "INSERT INTO main.kb_item_tags(item_id,tag_id) VALUES (?1,?2)",
             params![id.to_string(), tag.to_string()],
         )
         .map_err(storage_error)?;
     }
     for label in item.labels {
         tx.execute(
-            "INSERT INTO kb_item_related_labels(item_id,label,label_key) VALUES (?1,?2,?3)",
+            "INSERT INTO main.kb_item_related_labels(item_id,label,label_key) VALUES (?1,?2,?3)",
             params![id.to_string(), label, name_key(label)],
         )
         .map_err(storage_error)?;
     }
     for evidence in &item.evidence {
         tx.execute(
-            "INSERT INTO kb_evidence(id,scope_id,item_id,kind,locator,excerpt,captured_at,created_at)
+            "INSERT INTO main.kb_evidence(id,scope_id,item_id,kind,locator,excerpt,captured_at,created_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
                 Uuid::new_v4().to_string(),
@@ -10903,7 +10923,7 @@ fn audit(
     }))
     .map_err(storage_error)?;
     tx.execute(
-        "INSERT INTO kb_audits(id,operation_id,scope_id,item_id,action,actor,result_json,digest,created_at)
+        "INSERT INTO main.kb_audits(id,operation_id,scope_id,item_id,action,actor,result_json,digest,created_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         params![
             Uuid::new_v4().to_string(),
@@ -11009,7 +11029,7 @@ fn record_operation(
     };
     let result_json = serde_json::to_string(&stored).map_err(storage_error)?;
     tx.execute(
-        "INSERT INTO kb_ops(operation_id,scope_id,kind,digest,result_json,created_at)
+        "INSERT INTO main.kb_ops(operation_id,scope_id,kind,digest,result_json,created_at)
          VALUES (?1,?2,?3,?4,?5,?6)",
         params![
             operation.id.to_string(),
@@ -11968,7 +11988,7 @@ impl Storage {
             let mut statement = tx
                 .prepare(
                     "SELECT id,category_id,title,body,process,structure,relation_summary,
-                            confidence,status,revision,created_by,created_at,updated_at
+                            confidence,status,revision,created_by,created_at,updated_at,archived
                      FROM kb_items WHERE scope_id=?1 ORDER BY id",
                 )
                 .map_err(storage_error)?;
@@ -11988,6 +12008,7 @@ impl Storage {
                         row.get::<_, String>(10)?,
                         row.get::<_, String>(11)?,
                         row.get::<_, String>(12)?,
+                        row.get::<_, bool>(13)?,
                     ))
                 })
                 .map_err(storage_error)?
@@ -12008,6 +12029,7 @@ impl Storage {
                     "relation_summary":row.6,
                     "confidence":row.7,
                     "status":row.8,
+                    "archived":row.13,
                     "revision":row.9,
                     "created_by":row.10,
                     "tags":item_tags.get(&id).cloned().unwrap_or_default(),
@@ -12168,7 +12190,7 @@ impl Storage {
                     "SELECT id,target_item_id,base_revision,candidate_json,candidate_digest,
                             reason,status,revision,created_by,created_at,reviewed_by,
                             reviewed_at,review_note,applied_revision,result_json,error_json,
-                            operation_id
+                            operation_id,archived
                      FROM kb_change_proposals WHERE scope_id=?1
                      ORDER BY created_at,id",
                 )
@@ -12205,6 +12227,7 @@ impl Storage {
                         "candidate_digest":row.get::<_,String>(4)?,
                         "reason":row.get::<_,String>(5)?,
                         "status":row.get::<_,String>(6)?,
+                        "archived":row.get::<_,bool>(17)?,
                         "revision":row.get::<_,i64>(7)?,
                         "created_by":row.get::<_,String>(8)?,
                         "created_at":row.get::<_,String>(9)?,

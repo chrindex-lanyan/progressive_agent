@@ -25,29 +25,26 @@ impl KbService {
         let mut store = self.store()?;
         check()?;
         store.require_workspace_active()?;
-        let workspace = store.get_session(request.consumer)?.workspace_id;
+        let workspace = store.ensure_history_access_dependencies(access, request.consumer)?;
         store.validate_history_grant_source(request.consumer, workspace)?;
-        if !access.dependencies_loaded(request.consumer) {
-            let sources = store.history_dependencies(request.consumer)?;
-            access.load_dependencies(workspace, request.consumer, sources)?;
-        }
         let source = GlobalKbSource {
-            global_scope_id: store.kb_scope_id(KbScope::Global)?,
+            global_scope_id: store.effective_global_kb_id()?,
         };
         access.with_model_global_kb_read(workspace, request.consumer, source, |grant| {
             check()?;
-            let result = match request.method.as_str() {
-                "kb.global.search" => {
-                    model_read::search(&store, KbScope::Global, request.arguments)?
-                }
-                "kb.global.item.get" => {
-                    model_read::item(&store, KbScope::Global, request.arguments)?
-                }
-                "kb.global.category.list" => {
-                    model_read::category(&store, KbScope::Global, request.arguments)?
-                }
-                _ => return Err(RpcError::invalid_params("unknown global KB read")),
-            };
+            let result =
+                self.with_global_store(&mut store, |global| match request.method.as_str() {
+                    "kb.global.search" => {
+                        model_read::search(global, KbScope::Global, request.arguments)
+                    }
+                    "kb.global.item.get" => {
+                        model_read::item(global, KbScope::Global, request.arguments)
+                    }
+                    "kb.global.category.list" => {
+                        model_read::category(global, KbScope::Global, request.arguments)
+                    }
+                    _ => Err(RpcError::invalid_params("unknown global KB read")),
+                })?;
             check()?;
             let bytes = serde_json::to_vec(&result).map_err(|_| internal())?;
             if bytes.len() > 32 * 1024 {
@@ -114,49 +111,43 @@ impl KbService {
         let mut store = self.store()?;
         check()?;
         store.require_workspace_active()?;
-        let workspace = store.get_session(request.consumer)?.workspace_id;
+        let workspace = store.ensure_history_access_dependencies(access, request.consumer)?;
         store.validate_history_grant_source(request.consumer, workspace)?;
-        if !access.dependencies_loaded(request.consumer) {
-            access.load_dependencies(
-                workspace,
-                request.consumer,
-                store.history_dependencies(request.consumer)?,
-            )?;
-        }
         let source = GlobalKbSource {
-            global_scope_id: store.kb_scope_id(KbScope::Global)?,
+            global_scope_id: store.effective_global_kb_id()?,
         };
         access.with_model_global_kb_write(workspace, request.consumer, source, |reader, writer| {
             check()?;
-            let result = match request.method.as_str() {
-                "kb.global.proposal.create" | "kb.global.proposal.create_new" => {
-                    let prepared = if request.method == "kb.global.proposal.create" {
-                        model_proposal::existing_main(
+            let result =
+                self.with_global_store(&mut store, |global| match request.method.as_str() {
+                    "kb.global.proposal.create" | "kb.global.proposal.create_new" => {
+                        let prepared = if request.method == "kb.global.proposal.create" {
+                            model_proposal::existing_main(
+                                KbScope::Global,
+                                request.consumer,
+                                request.call,
+                                request.arguments,
+                                &self.limits,
+                            )?
+                        } else {
+                            model_proposal::new_item(
+                                KbScope::Global,
+                                request.consumer,
+                                request.call,
+                                request.arguments,
+                            )?
+                        };
+                        check()?;
+                        model_proposal::save(
+                            global,
                             KbScope::Global,
                             request.consumer,
-                            request.call,
-                            request.arguments,
                             &self.limits,
-                        )?
-                    } else {
-                        model_proposal::new_item(
-                            KbScope::Global,
-                            request.consumer,
-                            request.call,
-                            request.arguments,
-                        )?
-                    };
-                    check()?;
-                    model_proposal::save(
-                        &mut store,
-                        KbScope::Global,
-                        request.consumer,
-                        &self.limits,
-                        prepared,
-                    )?
-                }
-                _ => return Err(RpcError::invalid_params("unknown global KB write")),
-            };
+                            prepared,
+                        )
+                    }
+                    _ => Err(RpcError::invalid_params("unknown global KB write")),
+                })?;
             // From this point a KB write may already be committed. Ignore
             // late cancellation, persist provenance, and return the actual outcome.
             let uncertain = || {

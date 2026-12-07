@@ -64,9 +64,20 @@ pub(super) fn project(
         let request_duration_ms =
             request_duration_ms(&event.payload, &request_timestamps, &event.created_at);
         let usage = event.payload.get("usage").and_then(Value::as_object);
+        let is_main = event
+            .payload
+            .get("purpose")
+            .and_then(Value::as_str)
+            .is_none_or(|purpose| purpose == "main");
         totals.begin_event();
         if let Some(usage) = usage {
-            totals.observe(usage, &mut last_prompt_tokens);
+            let mut ignored = None;
+            let prompt_slot = if is_main {
+                &mut last_prompt_tokens
+            } else {
+                &mut ignored
+            };
+            totals.observe(usage, prompt_slot);
         }
         if !totals.observed_this_event {
             missing_usage = missing_usage.saturating_add(1);
@@ -257,15 +268,22 @@ fn compaction_projection(history: &[JournalEvent]) -> Value {
     })
 }
 
-fn timestamp_ms(value: &str) -> Option<i64> {
+pub(super) fn timestamp_ms(value: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|timestamp| timestamp.timestamp_millis())
 }
 
+/// Non-negative wall-clock elapsed time between two durable timestamps.
+/// Missing, malformed or backwards timestamps stay unknown instead of becoming 0 ms.
+pub(super) fn elapsed_ms(started_ms: i64, finished_timestamp: &str) -> Option<u64> {
+    let duration = timestamp_ms(finished_timestamp)?.checked_sub(started_ms)?;
+    (duration >= 0).then_some(duration as u64)
+}
+
 /// Whole-request wall time derived only from durable snapshot/response timestamps.
 /// Missing, malformed or backwards timestamps stay unknown instead of becoming 0 ms.
-fn request_duration_ms(
+pub(super) fn request_duration_ms(
     payload: &Value,
     request_timestamps: &HashMap<Uuid, i64>,
     response_timestamp: &str,
@@ -273,8 +291,7 @@ fn request_duration_ms(
     let snapshot = payload["snapshot_event_id"].as_str()?;
     let event_id = Uuid::parse_str(snapshot).ok()?;
     let started = *request_timestamps.get(&event_id)?;
-    let duration = timestamp_ms(response_timestamp)?.checked_sub(started)?;
-    (duration >= 0).then_some(duration as u64)
+    elapsed_ms(started, response_timestamp)
 }
 
 fn estimated_input_tokens(payload: &Value, request_sizes: &HashMap<Uuid, u64>) -> Option<u64> {

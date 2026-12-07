@@ -2,9 +2,18 @@
 
 本文维护两级 KB 的提案、审核、复用和停机备份恢复契约。完整 KB/M4、真实 Provider 收益、工作区生命周期和平台交付由 [todo](todo.md) 跟踪；当前验证范围见[验证基线](validation.md)。
 
+
+<a id="host-global-library"></a>
+
+## 宿主共享的全局资料库
+
+工作台在选定任何工作区之前即可打开 设置 → 资料库；资料库默认全局 scope。显式授予读取或写入后，分类、条目和搜索直接使用宿主保存的内容。工作区 A 与 B 的全局操作使用同一资料库，自己的笔记、模型授权和工作记录仍属于各自工作区。独立 Core 由本进程管理资料库。Firefox 验收从空宿主创建分类，在两个工作区分别读取同一分类，并验证只读授权的写入结果。
+
+共享库位于工作台注册表目录的 `global-kb/storage.sqlite3`。升级旧库前可用冷备副本核对来源、标识、数量和同名冲突；具体命令、恢复及切换步骤见[旧库迁移](#host-global-migration)。
+
 ## 提案、审核与后续复用
 
-主模型的 KB 工具有 `kb.search`、`kb.item.get`、`kb.proposal.create`、`kb.category.list`、`kb.proposal.create_new`（当前运行时共 5 个；`kb.item.delete` 只在 `#[cfg(test)]` 的历史/测试路径保留，不是运行时模型工具），OpenAI-compatible wire 名称将点替换为下划线。模型新增和修改只创建 pending 提案，不能批准自己的修改；删除已有 active 条目只在历史/测试路径存在且须逐次人工确认，当前运行时模型没有删除工具；参数和边界见[模型工具契约](m1-contract.md#kb-model-tools)。成员开放读取（含分类分页）与已有、新建条目的待审提案；删除、审核和集合候选不开放。
+主模型通过 `kb.search`、`kb.item.get` 和 `kb.category.list` 查找资料，通过 `kb.proposal.create` 和 `kb.proposal.create_new` 提交修改或新增提案。待审提案由操作者决定是否发布。操作者仍可在既有人工入口删除条目或查询旧删除回执。成员可读取资料、分页查看分类，并提交已有或新条目的待审提案。各工具的 OpenAI-compatible 名称用下划线替代点号。[模型工具契约](m1-contract.md#kb-model-tools)
 
 1. `kb.proposal.create` 以已有 active item 的当前 revision 为 base；`kb.proposal.create_new` 先查询已有分类，再保存完整候选并预留新 UUID。两者均产生 `pending_review`；已有正文和 revision 不变，新条目在批准前不出现在正式检索中。
 2. 用户通过 `kb.proposal.approve` 审核后，后续会话可检索并引用同一 item id 和新的当前 revision。重复 approve 同一提案不会重复创建或修改 item。
@@ -35,7 +44,7 @@ Core 成功撤销 Grant 后，通过独立的客户端事件通道发送 grant.r
 
 通知是可能丢失的失效提示。已加载授权或相关全局缓存的窗口复用 5 秒对账周期读取 grant.list；读取并发合并，未选会话也会核对。read Grant 消失或 ID 被替换时清空缓存，即使撤销后已重新授权也不能沿用旧正文。核对不改变用户尚未提交的编辑内容；授权读取失败则清空全局缓存，等待显式刷新。浏览器暂停或断网期间不承诺即时失效；重连会清空旧授权视图，Core 始终逐请求检查权限。
 
-主会话的全局 KB 权限另用 target=model_global_kb，明确绑定消费会话、工作区及签发客户端，不能继承上述客户端 Grant。WebUI 的“当前主会话的全局资料权限”分别授予、记录和撤销读取与写入；每次只授予一种；写入只需 write Grant，不再要求先授予读取授权，授权不会启动运行。新增和修改只保存独立候选，批准前正式内容不变；撤销 write 只阻止新提交，不影响隐式读取，也不自动撤销已保存候选。主会话全局读取是隐式读取能力（capability `kb.model_global.implicit_read`）：读取准入由工具表与会话生命周期 fence 决定，撤销 read Grant 不会关闭当前隐式读取，也不清除已读内容，只移除授权记录并通知 UI。工具、来源审计和重启边界见[读取契约](m1-contract.md#kb-model-global-read)与[写入契约](m1-contract.md#kb-model-global-write)。全局删除只在历史/测试路径保留；当前运行时模型没有删除工具，删除/归档由人在资料库逐条处理，授权不能替代本次确认。
+主会话的全局读取是隐式能力（`kb.model_global.implicit_read`），准入由工具表与会话生命周期决定，不继承上述客户端 Grant。`target=model_global_kb` 只接受 `scopes=["write"]`，绑定消费会话、工作区及签发客户端；显式 read 请求不创建授权或记录。WebUI 的“当前主会话的全局资料权限”授予、记录和撤销的是提案写入授权，授权不会启动运行。新增和修改只保存独立候选，批准前正式内容不变；撤销 write 只阻止新提交，不影响隐式读取，也不自动撤销已保存候选。工具、来源审计和重启边界见[读取契约](m1-contract.md#kb-model-global-read)与[写入契约](m1-contract.md#kb-model-global-write)。全局删除只在历史/测试路径保留；当前运行时模型没有删除工具，删除/归档由人在资料库逐条处理，授权不能替代本次确认。
 
 同一数据目录内主模型的跨会话/跨工作区正文和工具文本产物读取、逐次人工确认、持久访问记录及派生上下文撤权边界另见[历史授权](sessions.md#history-grants)。其他附件、成员与完整工具范围仍由 R-04 跟踪；当前范围不代表完整 Grant 已完成。
 
@@ -53,7 +62,7 @@ Core 成功撤销 Grant 后，通过独立的客户端事件通道发送 grant.r
 
 恢复使用 verify 返回的同一份清单快照，不在验证后重新读取路径和期望 hash；复制后仍核对该快照的 hash/bytes。创建、验证和恢复均执行文件数 10000、单文件 2 GiB、总文件 4 GiB 限制；manifest 另限 16 MiB。读取使用 O_NOFOLLOW/O_NONBLOCK、有界内容及普通文件前后身份校验，拒绝读取过程中增长或替换的文件；上限由程序定义，manifest 的 `limits` 仅是说明。
 
-SSH 来源（schema 27 起，当前 schema 36）、调用、完成结果与审计按类型化闭包核验，保存文本供离线重放，不联网或恢复有效 SSH 授权。配置中私钥仅为引用，不包含私钥内容。SSH 边界见[只读契约](workspace-tools.md#ssh-readonly)。
+SSH 来源（schema 27 起）、调用、完成结果与审计按类型化闭包核验，保存文本供离线重放，不联网或恢复有效 SSH 授权。配置中私钥仅为引用，不包含私钥内容。SSH 边界见[只读契约](workspace-tools.md#ssh-readonly)。
 
 备份纳入独立私有 `root-images/v1` 文件，核对类型化来源、调用、主结果、审计及文件长度/摘要的一致性。旧 `offline-backup/1` 仅接受 schema 不高于 25、且没有 RootImage 证据或私有命名空间的备份。schema >=25 的文档附件验证继续有效；Python 的附件语义与 journal 头核验不代替 Core 的通用 journal 重放。恢复不会恢复附加根图片的有效授权。图片授权、私有保留和导出边界见[附加根图片](workspace-tools.md#attached-root-images)。
 
@@ -63,7 +72,7 @@ SSH 来源（schema 27 起，当前 schema 36）、调用、完成结果与审�
 
 资产保留和显式停机清理见[资产保留契约](m1-contract.md#asset-retention)。备份和导出不释放源引用；现有会话删除标记也保留可恢复历史。清理审计属于普通持久文件，随停机备份保存。[删除前记录核验](m1-contract.md#session-retention)已能比较完整会话记录与当前状态，但该 ZIP 不包含全部团队、作业和自动化业务数据，不能替代完整备份。同一只读入口也可核验完整备份与当前数据库、全部持久文件等价；通过不授予删除权；其他会话来源记录、KB/数据库提及和外部外键仍由同次依赖盘点保留阻断，schema 23 已提供独立计划确认后的单会话引用释放、删除回执和中断恢复；保留中的 KB 或其他会话来源仍不能被此入口解除。
 
-manifest `format=2`，记录 `offline-backup/2` schema、SQLite `user_version`、每个文件的相对路径/SHA-256/bytes、排除项和可选配置文件 hash，不保存宿主绝对路径。当前支持到 storage schema 36（含 interactive、结构化问题/回答 operation、自动化记录、工作区生命周期/身份选择、会话释放回执、任务认领标记及团队投递/唤醒表）；升级 Core schema 时必须同步审查工具上限和迁移演练。恢复保留非交互标记、needs_input/late operation、自动化身份，以及工作区 UUID、lifecycle、revision、路径选择及回执，不据此恢复执行权。释放中的备份保留待清理状态，恢复后须重新预览并显式确认；完成释放后的备份不会重建已移除会话。
+manifest `format=2`，记录 `offline-backup/2` schema、SQLite `user_version`、每个文件的相对路径/SHA-256/bytes、排除项和可选配置文件 hash，不保存宿主绝对路径。当前支持到 storage schema 37，覆盖工作区与会话身份、自动化、任务认领、团队投递及逐件原图和工具成果的来源记录；升级 Core schema 时必须同步审查工具上限和迁移演练。恢复保留非交互标记、needs_input/late operation、自动化身份，以及工作区 UUID、lifecycle、revision、路径选择及回执，不据此恢复执行权。释放中的备份保留待清理状态，恢复后须重新预览并显式确认；完成释放后的备份不会重建已移除会话。
 
 - 保存 SQLite、会话 journal、资产及其他必要的普通持久化文件；可选配置复制到备份的 `config/` 下。
 - 排除 `credentials/`、`provider-credentials/`、`keys/`、`provider-keys/`、`ingress-token`、`.env`，以及 `*.key`、`*.pem`、`*.secret`、`*.token`。
@@ -85,3 +94,31 @@ Storage 以规范化绝对路径查找持久化的 UUID 选择；选择为归档
 ## 验证
 
 备份与 KB 纵向测试入口见[开发指南](../development.md#verification)，重定位命令与回归见[路径重定位](../development.md#workspace-relocation)，最新结果见[验证基线](validation.md)。覆盖 WAL、排他锁、凭据排除、路径/hash/schema、清单替换、资源/FIFO 边界和失败不发布；恢复验证 KB/Grant、工作区生命周期和会话离线回放。真实复用收益、整理审核成本与跨范围内容处理等剩余范围由[todo](todo.md)跟踪。
+
+
+<a id="open-ledgers"></a>
+
+## 旧库在打开时清理操作账本
+
+自 `232659f` 起，打开工作区或全局资料库会应用平时写入时的保留范围。每个活动作用域保留最近 1,024 个审计、最多 256 个一般幂等收据，一般收据另有 4 MiB 总量限制。待处理整理及其依赖的候选收据保留，归档的作用域跳过。较久的一般操作收据可能在重启时到期，查验历史成果应使用条目等持久实体。知识条目、正文、修订和提案继续按各自的规则保管。
+
+在隔离的 Linux 工作台给两个作用域分别写入 10,000 个审计、4,096 个一般收据和一对受保护收据。通过真实 Core 与 WebUI 启动并请求资料库摘要，两个作用域均恢复到上述范围，第二次启动结果一致；另以归档作用域验证跳过。空库、有积压、再次打开到首次摘要分别用时 291、347、246 毫秒，各一次，原始记录在 `tmp/dev-batch-three-41g944uw/kb-startup-e2e/report.json`。
+
+<a id="host-global-migration"></a>
+
+## Linux 工作台的宿主资料库与旧库迁移
+
+工作台将全局资料保存在注册表目录的 `global-kb/storage.sqlite3`。已选工作区继续用原 `kb.*` 方法并显式提交 `scope:"global"`；当前工作区的 `scope:"workspace"` 数据仍在原库。没有打开工作区时，已认证的工作台客户端用 `workbench.grant.grant` 显式授予 `{"target":"global","scopes":["read","write"]}` 中所需权限，然后调用 `workbench.kb.category.list`、`workbench.kb.item.get` 或其他宿主内容方法。无工作区方法也要求 `scope:"global"`。宿主 Grant、各工作区的客户端 Grant 和模型会话来源授权分别按原身份核验。关闭连接或重启后需要重新授权。
+
+工作区发起的合并从当前工作区读取来源，将新任务、经确认的目标及其收据写入宿主库。模型整理的请求正文、响应文件及预算归属原会话，候选与任务记录由宿主持久化，发布仍需用户确认。旧版工作区保存的合并任务可由原工作区的 `kb.merge.list` 和 `kb.merge.get` 读取；`legacy_target_read_only:true` 表示该计划针对旧全局库。要向当前共享库发布，应重新预览、保存和确认计划。
+
+升级前，旧工作区的 global 数据分别保存在各自的 `storage.sqlite3`。要核对它们，先用本页的 `offline_backup.py backup` 分别备份已停机的各旧数据目录，以及新版工作台初始化过的专用 `global-kb` 目录。使用 `verify` 检查备份。以下命令从仓库根目录执行，所有路径代表操作者的备份副本。
+
+```sh
+python3 scripts/migrate_host_kb.py --host-backup /copies/host --source-backup /copies/A --source-backup /copies/B
+python3 scripts/migrate_host_kb.py --host-backup /copies/host --source-backup /copies/A --source-backup /copies/B --output /staging/global-kb
+```
+
+第一条输出各库的物理校验和、原范围 ID、按表计数、旧工作区合并任务数量，以及同名分类、标签或条目的双方原 ID。两条同名正文还列出各自的内容哈希。出现冲突时退出码为 2，第二条也不会生成目标库。操作者可显式选择一整份来源重新生成一份候选，继续保存其余备份，或先在独立副本中人工处理冲突后重取备份。相同名称与相同字节均不会触发自动合并。
+
+写入的目标必须是新目录。脚本保留分类、标签、条目、证据、关系、修订、提案及审计和操作回执的原记录 ID。空宿主采用唯一非空前身时保留其全局范围 ID；多个互不冲突的前身映射到宿主全局范围，原范围与备份指纹保存在迁移报告。与特定工作区绑定的历史合并任务、私有范围数据和会话日志继续留在原库及其备份。对装有同一备份收据的候选重跑会列出已导入来源。 同一份 SQLite 冷备放在两个目录或被重复给出时，每个指纹只盘点和导入一次，报告在 `duplicate_sources` 中列出其余输入。首次用新 Core 打开候选时按正常启动流程刷新派生索引。可先在隔离工作台对照原条目 ID、正文和搜索结果，确认后由操作者停机保全两端并选用经过验证的目录。

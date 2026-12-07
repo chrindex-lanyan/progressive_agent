@@ -382,6 +382,14 @@ fn event_hash(event: &JournalEvent) -> Result<String, RpcError> {
     let value = serde_json::to_value(unsigned).map_err(|_| bad("invalid event encoding"))?;
     Ok(hash(&encode(&canonical(&value))?))
 }
+fn has_restricted_original(event: &JournalEvent) -> bool {
+    event.payload.get("root_image").is_some()
+        || event
+            .payload
+            .get(crate::projection::shared_images::RECEIPT)
+            .is_some()
+}
+
 fn validate_history(
     session: &SessionInfo,
     history: &[JournalEvent],
@@ -793,8 +801,8 @@ fn validate_snapshot_reminder(
                 || reminder["kind"] != "time"
                 || reminder["timezone"] != "UTC"
                 || !reminder["tasknode_revision"].is_u64()
-                || !(crate::team::MIN_PLAN_REMINDER_INTERVAL_SEC
-                    ..=crate::team::MAX_PLAN_REMINDER_INTERVAL_SEC)
+                || !(crate::plan::MIN_PLAN_REMINDER_INTERVAL_SEC
+                    ..=crate::plan::MAX_PLAN_REMINDER_INTERVAL_SEC)
                     .contains(&interval_sec)
                 || reminder["occurrence_id"].as_str().is_none()
                 || reminder["occurrence_id"] != reminder["due_at"]
@@ -1463,10 +1471,12 @@ fn dependencies(
                         "tool_name_mapping",
                         "tool_description_version",
                         "context_event_ids",
+                        crate::projection::CHECKPOINT_FIELD,
                         "input_ids",
                         "step_clock",
                         "projection_version",
                         "root_image_projection",
+                        crate::projection::shared_images::MARKER,
                         "request_body_asset",
                         "request_sha256",
                         "context_estimate_tokens",
@@ -1501,6 +1511,13 @@ fn dependencies(
                         "skills",
                     ],
                 )?;
+                let checkpoint =
+                    crate::projection::context_checkpoint(read, &history[..index], event)?;
+                // The anchor stands for prior L2 text only where its declaring snapshot
+                // has been verified. Ordinary snapshot events are never raw history.
+                if let Some(checkpoint) = &checkpoint {
+                    history_ids.insert(checkpoint.snapshot_id);
+                }
                 if !matches!(p["projection_version"].as_u64(), Some(1..=4))
                     || !p["request_sha256"].as_str().is_some_and(valid_hash)
                 {
@@ -1608,7 +1625,11 @@ fn dependencies(
                                 .iter()
                                 .find(|target| target.event_id == expected.event_id)
                                 .ok_or_else(|| bad("L2 coverage target is not exported"))?;
-                            if target.seq != expected.seq
+                            let logical_seq = checkpoint
+                                .as_ref()
+                                .filter(|cp| cp.snapshot_id == target.event_id)
+                                .map_or(target.seq.as_str(), |cp| cp.last_seq.as_str());
+                            if logical_seq != expected.seq
                                 || target.seq.parse::<u64>().unwrap_or(u64::MAX)
                                     >= event.seq.parse::<u64>().unwrap_or(0)
                             {
@@ -1934,8 +1955,8 @@ fn dependencies(
                             || p["occurrence_id"] != p["due_at"]
                             || p["occurrence_id"].as_str().is_none()
                             || p["occurrence_id"].as_str().is_some_and(str::is_empty)
-                            || !(crate::team::MIN_PLAN_REMINDER_INTERVAL_SEC
-                                ..=crate::team::MAX_PLAN_REMINDER_INTERVAL_SEC)
+                            || !(crate::plan::MIN_PLAN_REMINDER_INTERVAL_SEC
+                                ..=crate::plan::MAX_PLAN_REMINDER_INTERVAL_SEC)
                                 .contains(&interval_sec)
                         {
                             return Err(bad("invalid interval reminder identity"));
@@ -2924,48 +2945,57 @@ pub(crate) struct ExportSnapshot {
     state: Option<State>,
 }
 
-/// Capture every storage-derived export input in one serialized read: session
-/// metadata, the contiguous journal through one cutoff, and the current state
-/// rows. Asset bytes are deliberately not copied: assets are immutable and
-/// content-addressed, so the build step re-reads them through the caller's
-/// reader (which may take a short per-asset lock) and re-checks size and digest.
+/// Physical verification and operation ownership errors take precedence over the format limit.
+pub(crate) struct ExportJournal {
+    pub(crate) previous: Option<JournalEvent>,
+    contents: Result<(Vec<JournalEvent>, Bounded), RpcError>,
+}
+
+pub(crate) fn read_export_journal(
+    store: &Storage,
+    session: Uuid,
+    operation: Option<Uuid>,
+    cancel: &CancellationToken,
+) -> Result<ExportJournal, RpcError> {
+    let mut contents = Ok((Vec::new(), Bounded::new(MAX_ENTRY_BYTES)));
+    let previous = store.visit_export_journal(session, operation, |event| {
+        let Ok((history, jsonl)) = &mut contents else {
+            return;
+        };
+        let append = || {
+            checkpoint(cancel, "event")?;
+            if history.len() >= MAX_EVENTS {
+                return Err(bad("bundle event count exceeds limit"));
+            }
+            let line = encode(&event)?;
+            if line.len() + 1 > MAX_LINE_BYTES {
+                return Err(bad("bundle journal line exceeds limit"));
+            }
+            jsonl
+                .write_all(&line)
+                .and_then(|_| jsonl.write_all(b"\n"))
+                .map_err(|_| bad("bundle journal exceeds 16 MiB"))?;
+            history.push(event);
+            Ok(())
+        };
+        if let Err(error) = append() {
+            // Release the prefix. Storage still checks the suffix and looks for the operation.
+            contents = Err(error);
+        }
+    })?;
+    Ok(ExportJournal { previous, contents })
+}
+
+/// Join the caller's verified history with state from the same serialized store view.
 pub(crate) fn snapshot_export(
     store: &Storage,
     session: Uuid,
+    journal: ExportJournal,
     options: ExportOptions,
     cancel: &CancellationToken,
 ) -> Result<ExportSnapshot, RpcError> {
     let info = read_step(cancel, || store.get_session(session))?;
-    // One verified scan under the serialization boundary. Paging through
-    // events() would rescan the whole journal for every page and hold Storage
-    // for O(pages x history); the export limits are enforced below instead.
-    let events = read_step(cancel, || store.export_journal(session))?;
-    let mut history = Vec::with_capacity(events.len().min(MAX_EVENTS));
-    let mut jsonl = Bounded::new(MAX_ENTRY_BYTES);
-    let mut after = 0;
-    for event in events {
-        checkpoint(cancel, "event")?;
-        if history.len() >= MAX_EVENTS {
-            return Err(bad("bundle event count exceeds limit"));
-        }
-        let line = encode(&event)?;
-        if line.len() + 1 > MAX_LINE_BYTES {
-            return Err(bad("bundle journal line exceeds limit"));
-        }
-        jsonl
-            .write_all(&line)
-            .and_then(|_| jsonl.write_all(b"\n"))
-            .map_err(|_| bad("bundle journal exceeds 16 MiB"))?;
-        let next: u64 = event
-            .seq
-            .parse()
-            .map_err(|_| bad("invalid journal sequence"))?;
-        if next != after + 1 {
-            return Err(bad("non-contiguous export history"));
-        }
-        after = next;
-        history.push(event);
-    }
+    let (history, jsonl) = journal.contents?;
     // State rows are read in the same serialized window as the journal; the
     // bundle therefore never mixes a cutoff history with post-cutoff metadata.
     let state = if options.redaction == RedactionMode::MetadataOnly {
@@ -3039,7 +3069,8 @@ pub fn build_export(
     cancel: &CancellationToken,
 ) -> Result<BuiltExport, RpcError> {
     checkpoint(cancel, "start")?;
-    let snapshot = snapshot_export(store, session, options, cancel)?;
+    let journal = read_step(cancel, || read_export_journal(store, session, None, cancel))?;
+    let snapshot = snapshot_export(store, session, journal, options, cancel)?;
     let result = snapshot.build(
         options,
         cancel,
@@ -3095,12 +3126,12 @@ fn build_export_inner(
         && history.iter().any(|event| {
             event.kind == "tool.result"
                 && event.payload["status"] == "completed"
-                && event.payload.get("root_image").is_some()
+                && has_restricted_original(event)
         })
     {
         return Err(RpcError::new(
             crate::wire::CONFLICT,
-            "private root images require privileged offline preservation",
+            "restricted original images require offline preservation",
         )
         .with_data(
             json!({"code":"root_image_full_export_denied","metadata_only_available":true}),
@@ -3844,11 +3875,10 @@ fn verify_bundle_cancellable(bytes: &[u8], cancel: &CancellationToken) -> Result
         history.push(decode::<JournalEvent>(line)?);
     }
     validate_history(&info, &history, cancel)?;
-    if history
-        .iter()
-        .any(|event| event.payload.get("root_image").is_some())
-    {
-        return Err(bad("private root images require a privileged full backup"));
+    if history.iter().any(has_restricted_original) {
+        return Err(bad(
+            "restricted original images require a full offline backup",
+        ));
     }
 
     validate_range(

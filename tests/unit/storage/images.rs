@@ -212,23 +212,7 @@ fn document_upload_migrates_schema24_and_pages_stable_inputs_without_provider() 
     let old = store
         .enqueue_input(session, Uuid::new_v4(), "existing text")
         .unwrap();
-    store
-        .db
-        .execute_batch(
-            "DROP TRIGGER attachment_grants_session_inactive;
-        DROP TRIGGER attachment_grants_session_retirement;
-        DROP TRIGGER attachment_grants_workspace_inactive;
-        DROP TABLE attachment_grants;
-        DROP TRIGGER session_history_grants_session_retired;
-        DROP TRIGGER session_history_grants_workspace_retired;
-        DROP TABLE session_history_grants;
-        DROP TABLE session_team_modes;
-        DROP TABLE IF EXISTS team_task_claims;
-        DROP INDEX IF EXISTS team_task_claims_team;
-        DROP TABLE input_documents;
-        DROP INDEX inputs_session_id_identity;
-        PRAGMA user_version=24;",
-        )
+    crate::storage::legacy_schema::demote_schema_to(&store.db, 24, "PRAGMA user_version=24;")
         .unwrap();
     assert!(store.list_inputs(session).unwrap()[0].documents.is_empty());
     drop(store);
@@ -393,15 +377,17 @@ fn consumed_document_requires_exact_main_snapshot_and_current_session() {
     );
     assert!(
         store
-            .read_document_grant(session, grant.grant_id, &check)
+            .prepare_document_grant_read(session, grant.grant_id, &check)
             .is_err()
     );
-    assert_eq!(
-        store
-            .read_document_grant(other, grant.grant_id, &check)
-            .unwrap(),
-        ((*loaded[0].bytes).clone(), grant.clone())
-    );
+    let prepared = store
+        .prepare_document_grant_read(other, grant.grant_id, &check)
+        .unwrap();
+    assert_eq!(prepared.grant(), &grant);
+    prepared
+        .verify_source(&|asset| store.read_asset(asset))
+        .unwrap();
+    store.recheck_document_grant_read(&prepared).unwrap();
     assert!(
         store
             .check_input_document_asset_scope(other, &grant.reference)
@@ -412,13 +398,17 @@ fn consumed_document_requires_exact_main_snapshot_and_current_session() {
         .unwrap();
     assert!(!serde_json::to_string(&grant).unwrap().contains("upload"));
     assert!(store.revoke_document_grant(other, grant.grant_id).unwrap());
+    assert!(store.recheck_document_grant_read(&prepared).is_err());
     assert!(
         store
-            .read_document_grant(other, grant.grant_id, &check)
+            .prepare_document_grant_read(other, grant.grant_id, &check)
             .is_err()
     );
     let grant = store
         .create_document_grant(session, other, id, creator, &check)
+        .unwrap();
+    let prepared = store
+        .prepare_document_grant_read(other, grant.grant_id, &check)
         .unwrap();
     store
         .apply_session_action(other, Uuid::new_v4(), SessionAction::Archive)
@@ -428,9 +418,10 @@ fn consumed_document_requires_exact_main_snapshot_and_current_session() {
         .unwrap();
     assert!(
         store
-            .read_document_grant(other, grant.grant_id, &check)
+            .prepare_document_grant_read(other, grant.grant_id, &check)
             .is_err()
     );
+    assert!(store.recheck_document_grant_read(&prepared).is_err());
     assert!(store.list_document_grants(other).unwrap().is_empty());
     let cancelled = || Err(RpcError::new(crate::wire::NOT_READY, "test cancelled"));
     assert_eq!(

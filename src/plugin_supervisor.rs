@@ -1,0 +1,1331 @@
+//! Multi-plugin process supervisor and hot-reload coordinator.
+//!
+//! Manages non-builtin installed plugins declared in `PluginRegistry`:
+//! - `daemon` plugins run as isolated child processes (`env_clear` + `env_allowlist`,
+//!   private stdin JSON bootstrap without logging secrets, separate Unix process group
+//!   for clean teardown, monotonic generation fencing, bounded stdout/stderr ring buffer,
+//!   startup readiness detection, and capped exponential backoff on unexpected exits).
+//! - `oneshot` plugins (e.g., per-request stdio helpers) are tracked as `ready` when enabled
+//!   without spawning idle background daemons.
+//! - Built-in protected `webui` remains supervised by `src/host.rs`.
+
+use std::collections::{HashMap, VecDeque};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use futures_util::future::join_all;
+use pa_plugin_protocol::{self as wire, RpcError};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
+
+use crate::plugin_registry::{
+    BUILTIN_WEBUI_ID, LaunchSpec, MANIFEST_FILE, ManagedStatus, PluginLifecycle, PluginRegistry,
+    RestartPolicy, RuntimeSnapshot, validate_plugin_id,
+};
+use crate::settings_file;
+
+const MAX_LOG_LINES: usize = 200;
+const MAX_LOG_BYTES: usize = 64 * 1024;
+const MAX_LINE_BYTES: usize = 512;
+const DEFAULT_LOG_TAIL: usize = 80;
+const BACKOFF_BASE_MS: u64 = 500;
+const BACKOFF_MAX_MS: u64 = 30_000;
+const BOOTSTRAP_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessState {
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Backoff,
+    Failed,
+    Ready,
+    Error,
+}
+
+impl ProcessState {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Backoff => "backoff",
+            Self::Failed => "failed",
+            Self::Ready => "ready",
+            Self::Error => "error",
+        }
+    }
+
+    const fn is_active(self) -> bool {
+        matches!(self, Self::Starting | Self::Running)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LogEntry {
+    seq: u64,
+    stream: &'static str,
+    at: String,
+    text: String,
+    truncated: bool,
+}
+
+#[derive(Default)]
+struct LogRing {
+    next_seq: u64,
+    bytes: usize,
+    dropped: u64,
+    entries: VecDeque<LogEntry>,
+}
+
+impl LogRing {
+    fn push(&mut self, stream: &'static str, text: String, truncated: bool) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let entry_bytes = text.len();
+        while self.entries.len() >= MAX_LOG_LINES
+            || (self.bytes.saturating_add(entry_bytes) > MAX_LOG_BYTES && !self.entries.is_empty())
+        {
+            if let Some(old) = self.entries.pop_front() {
+                self.bytes = self.bytes.saturating_sub(old.text.len());
+                self.dropped = self.dropped.saturating_add(1);
+            }
+        }
+        self.bytes = self.bytes.saturating_add(entry_bytes);
+        self.entries.push_back(LogEntry {
+            seq: self.next_seq,
+            stream,
+            at: now_rfc3339(),
+            text,
+            truncated,
+        });
+    }
+
+    fn tail(&self, limit: usize) -> (Vec<Value>, u64) {
+        let count = limit.clamp(1, MAX_LOG_LINES);
+        let skip = self.entries.len().saturating_sub(count);
+        let items = self
+            .entries
+            .iter()
+            .skip(skip)
+            .map(|entry| {
+                json!({
+                    "seq": entry.seq,
+                    "stream": entry.stream,
+                    "at": entry.at,
+                    "text": entry.text,
+                    "truncated": entry.truncated,
+                })
+            })
+            .collect();
+        (items, self.dropped)
+    }
+}
+
+struct Slot {
+    state: ProcessState,
+    generation: u64,
+    pid: Option<u32>,
+    restart_attempt: u32,
+    started_at: Option<String>,
+    stopped_at: Option<String>,
+    last_exit_code: Option<i32>,
+    last_error: Option<String>,
+    applied_digest: Option<String>,
+    applied_config_revision: Option<u64>,
+    ready_signaled: bool,
+    stop_requested: bool,
+    manual_stop: bool,
+    shutdown_timeout_ms: u64,
+    stdin: Option<ChildStdin>,
+    cancel: CancellationToken,
+    kill: CancellationToken,
+    exited: CancellationToken,
+    logs: LogRing,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        let exited = CancellationToken::new();
+        exited.cancel();
+        Self {
+            state: ProcessState::Stopped,
+            generation: 0,
+            pid: None,
+            restart_attempt: 0,
+            started_at: None,
+            stopped_at: None,
+            last_exit_code: None,
+            last_error: None,
+            applied_digest: None,
+            applied_config_revision: None,
+            ready_signaled: false,
+            stop_requested: false,
+            manual_stop: false,
+            shutdown_timeout_ms: 3_000,
+            stdin: None,
+            cancel: CancellationToken::new(),
+            kill: CancellationToken::new(),
+            exited,
+            logs: LogRing::default(),
+        }
+    }
+}
+
+impl Slot {
+    fn to_status(&self) -> ManagedStatus {
+        ManagedStatus {
+            runtime_state: self.state.as_str().to_string(),
+            pid: self.pid,
+            generation: self.generation,
+            restart_attempt: self.restart_attempt,
+            started_at: self.started_at.clone(),
+            stopped_at: self.stopped_at.clone(),
+            last_exit_code: self.last_exit_code,
+            last_error: self.last_error.clone(),
+            applied_digest: self.applied_digest.clone(),
+            applied_config_revision: self.applied_config_revision,
+            ready_signaled: self.ready_signaled,
+        }
+    }
+}
+
+struct ReconcileOutcome {
+    id: String,
+    action: &'static str,
+    error: Option<String>,
+}
+
+/// In-process supervisor for all non-builtin plugins registered in `PluginRegistry`.
+pub struct PluginSupervisor {
+    registry: Arc<PluginRegistry>,
+    slots: Mutex<HashMap<String, Slot>>,
+    op_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    shutting_down: AtomicBool,
+}
+
+impl PluginSupervisor {
+    pub fn new(registry: Arc<PluginRegistry>) -> Arc<Self> {
+        Arc::new(Self {
+            registry,
+            slots: Mutex::new(HashMap::new()),
+            op_locks: Mutex::new(HashMap::new()),
+            shutting_down: AtomicBool::new(false),
+        })
+    }
+
+    pub fn registry(&self) -> &Arc<PluginRegistry> {
+        &self.registry
+    }
+
+    /// Populates `snapshot.supervised` and `snapshot.managed` from live in-memory state.
+    pub fn apply_snapshot(&self, snapshot: &mut RuntimeSnapshot) {
+        snapshot.supervised = true;
+        snapshot.managed = self
+            .slots
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .map(|(id, slot)| (id.clone(), slot.to_status()))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+
+    /// Spawns background autostart reconciliation without blocking server startup.
+    pub fn spawn_autostart(self: &Arc<Self>) {
+        let supervisor = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = supervisor.reconcile_all(false).await;
+        });
+    }
+
+    /// Unified RPC dispatcher covering both registry CRUD (with automatic hot-reload)
+    /// and runtime lifecycle controls (`plugin.start`, `plugin.stop`, `plugin.reload`, `plugin.logs`).
+    pub async fn dispatch_rpc(
+        self: &Arc<Self>,
+        method: &'static str,
+        params: Value,
+        mut snapshot: RuntimeSnapshot,
+    ) -> Result<Value, RpcError> {
+        match method {
+            "plugin.start" => {
+                let args: IdParams = parse_params(params)?;
+                self.start_plugin(&args.id, snapshot).await
+            }
+            "plugin.stop" => {
+                let args: IdParams = parse_params(params)?;
+                self.stop_plugin(&args.id, snapshot).await
+            }
+            "plugin.reload" => {
+                let args: ReloadParams = parse_params(params)?;
+                self.reload_rpc(args.id.as_deref(), args.force, snapshot)
+                    .await
+            }
+            "plugin.logs" => {
+                let args: LogsParams = parse_params(params)?;
+                self.logs_rpc(&args.id, args.tail.unwrap_or(DEFAULT_LOG_TAIL))
+            }
+            "plugin.list" | "plugin.get" | "plugin.inspect" | "plugin.config.get" => {
+                self.apply_snapshot(&mut snapshot);
+                let registry = Arc::clone(&self.registry);
+                tokio::task::spawn_blocking(move || {
+                    registry.dispatch_rpc(method, params, &snapshot)
+                })
+                .await
+                .map_err(|_| storage_error("plugin_registry_task_failed"))?
+            }
+            "plugin.install" | "plugin.uninstall" | "plugin.enable" | "plugin.disable"
+            | "plugin.update" | "plugin.config.set" => {
+                self.apply_snapshot(&mut snapshot);
+                let registry = Arc::clone(&self.registry);
+                let mut result = tokio::task::spawn_blocking(move || {
+                    registry.dispatch_rpc(method, params, &snapshot)
+                })
+                .await
+                .map_err(|_| storage_error("plugin_registry_task_failed"))??;
+
+                let target_id = extract_target_id(method, &result);
+                if let Some(id) = target_id {
+                    let outcome = self.reconcile_one(&id, false, false).await;
+                    self.registry.clear_restart_required(&id);
+                    let mut refreshed = RuntimeSnapshot::default();
+                    self.apply_snapshot(&mut refreshed);
+                    if method != "plugin.uninstall" {
+                        let reg = Arc::clone(&self.registry);
+                        let id_clone = id.clone();
+                        if let Ok(Ok(Some(view))) = tokio::task::spawn_blocking(move || {
+                            reg.plugin_view(&id_clone, &refreshed)
+                        })
+                        .await
+                            && let Some(obj) = result.as_object_mut()
+                        {
+                            obj.insert("plugin".to_string(), view);
+                        }
+                    }
+                    if let Some(obj) = result.as_object_mut() {
+                        let still_stale = obj
+                            .get("plugin")
+                            .and_then(|p| p.get("restart_required"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        obj.insert("restart_required".to_string(), json!(still_stale));
+                        obj.insert("hot_reloaded".to_string(), json!(true));
+                        obj.insert("hot_reload_action".to_string(), json!(outcome.action));
+                        if let Some(err) = outcome.error {
+                            obj.insert("hot_reload_error".to_string(), json!(err));
+                        }
+                    }
+                }
+                Ok(result)
+            }
+            _ => Err(RpcError::new(
+                -32601,
+                format!("unknown plugin method: {method}"),
+            )),
+        }
+    }
+
+    pub async fn start_plugin(
+        self: &Arc<Self>,
+        id: &str,
+        mut snapshot: RuntimeSnapshot,
+    ) -> Result<Value, RpcError> {
+        validate_plugin_id(id)?;
+        if id == BUILTIN_WEBUI_ID {
+            return Err(ingress_host_error(id));
+        }
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(RpcError::new(
+                wire::NOT_READY,
+                "supervisor is shutting down",
+            ));
+        }
+        let op = self.op_lock(id);
+        let _guard = op.lock().await;
+        let spec = self
+            .read_launch_spec(id)
+            .await?
+            .ok_or_else(|| not_found_error(id))?;
+        if !spec.enabled {
+            return Err(RpcError::new(
+                wire::CONFLICT,
+                format!("plugin '{id}' is disabled; enable it before starting"),
+            )
+            .with_data(json!({"code": "plugin_disabled", "id": id})));
+        }
+        if spec.manifest.lifecycle == PluginLifecycle::Oneshot {
+            return Err(RpcError::new(
+                wire::CONFLICT,
+                format!("plugin '{id}' uses oneshot lifecycle and runs per request"),
+            )
+            .with_data(json!({"code": "plugin_oneshot_not_daemon", "id": id})));
+        }
+        if !spec.source_dir.join(MANIFEST_FILE).is_file() {
+            self.mark_error(id, "source_manifest_missing");
+            return Err(RpcError::new(
+                wire::CONFLICT,
+                format!("plugin '{id}' source directory or plugin.json is missing"),
+            )
+            .with_data(json!({"code": "manifest_not_found", "id": id})));
+        }
+        let already_running = self
+            .slots
+            .lock()
+            .ok()
+            .and_then(|g| g.get(id).map(|s| s.state.is_active()))
+            .unwrap_or(false);
+        if !already_running {
+            self.stop_locked(id, false).await;
+            if let Err(err) = self.spawn_locked(spec, 0).await {
+                return Err(RpcError::new(
+                    wire::CONFLICT,
+                    format!("failed to start plugin '{id}': {err}"),
+                )
+                .with_data(json!({"code": "plugin_spawn_failed", "id": id, "detail": err})));
+            }
+        }
+        self.registry.clear_restart_required(id);
+        self.apply_snapshot(&mut snapshot);
+        let view = self.read_plugin_view(id, snapshot).await?;
+        Ok(json!({
+            "started": !already_running,
+            "already_running": already_running,
+            "plugin": view,
+        }))
+    }
+
+    pub async fn stop_plugin(
+        self: &Arc<Self>,
+        id: &str,
+        mut snapshot: RuntimeSnapshot,
+    ) -> Result<Value, RpcError> {
+        validate_plugin_id(id)?;
+        if id == BUILTIN_WEBUI_ID {
+            return Err(ingress_host_error(id));
+        }
+        let op = self.op_lock(id);
+        let _guard = op.lock().await;
+        let spec = self
+            .read_launch_spec(id)
+            .await?
+            .ok_or_else(|| not_found_error(id))?;
+        let was_active = self.stop_locked(id, true).await;
+        if spec.manifest.lifecycle == PluginLifecycle::Oneshot
+            && let Ok(mut guard) = self.slots.lock()
+            && let Some(slot) = guard.get_mut(id)
+        {
+            slot.state = if spec.enabled {
+                ProcessState::Ready
+            } else {
+                ProcessState::Stopped
+            };
+        }
+        self.apply_snapshot(&mut snapshot);
+        let view = self.read_plugin_view(id, snapshot).await?;
+        Ok(json!({
+            "stopped": was_active,
+            "plugin": view,
+        }))
+    }
+
+    async fn reload_rpc(
+        self: &Arc<Self>,
+        id: Option<&str>,
+        force: bool,
+        mut snapshot: RuntimeSnapshot,
+    ) -> Result<Value, RpcError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(RpcError::new(
+                wire::NOT_READY,
+                "supervisor is shutting down",
+            ));
+        }
+        if let Some(id) = id {
+            validate_plugin_id(id)?;
+            if id == BUILTIN_WEBUI_ID {
+                return Err(ingress_host_error(id));
+            }
+            if self.read_launch_spec(id).await?.is_none() {
+                return Err(not_found_error(id));
+            }
+            let outcome = self.reconcile_one(id, force, force).await;
+            self.registry.clear_restart_required(id);
+            self.apply_snapshot(&mut snapshot);
+            let view = self.read_plugin_view(id, snapshot).await?;
+            return Ok(json!({
+                "id": outcome.id,
+                "action": outcome.action,
+                "error": outcome.error,
+                "plugin": view,
+                "restart_required": false,
+            }));
+        }
+        let outcomes = self.reconcile_all(force).await?;
+        self.registry.clear_all_restart_required();
+        self.apply_snapshot(&mut snapshot);
+        let results: Vec<Value> = outcomes
+            .into_iter()
+            .map(|o| json!({"id": o.id, "action": o.action, "error": o.error}))
+            .collect();
+        let registry = Arc::clone(&self.registry);
+        let list = tokio::task::spawn_blocking(move || {
+            registry.dispatch_rpc("plugin.list", json!({}), &snapshot)
+        })
+        .await
+        .map_err(|_| storage_error("plugin_registry_task_failed"))??;
+        Ok(json!({
+            "results": results,
+            "plugins": list["plugins"],
+            "revision": list["revision"],
+            "restart_required": list["restart_required"],
+        }))
+    }
+
+    fn logs_rpc(&self, id: &str, tail: usize) -> Result<Value, RpcError> {
+        validate_plugin_id(id)?;
+        if id == BUILTIN_WEBUI_ID {
+            return Ok(json!({
+                "id": id,
+                "entries": [],
+                "dropped": 0,
+                "note": "builtin_ingress_logs_in_core_log",
+            }));
+        }
+        let guard = self
+            .slots
+            .lock()
+            .map_err(|_| storage_error("supervisor_lock_poisoned"))?;
+        let (entries, dropped) = guard
+            .get(id)
+            .map(|slot| slot.logs.tail(tail))
+            .unwrap_or_else(|| (Vec::new(), 0));
+        Ok(json!({
+            "id": id,
+            "entries": entries,
+            "dropped": dropped,
+        }))
+    }
+
+    async fn reconcile_all(
+        self: &Arc<Self>,
+        force: bool,
+    ) -> Result<Vec<ReconcileOutcome>, RpcError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
+        let reg = Arc::clone(&self.registry);
+        let specs = tokio::task::spawn_blocking(move || reg.all_launch_specs())
+            .await
+            .map_err(|_| storage_error("plugin_registry_task_failed"))??;
+        let mut ids: Vec<String> = specs.into_iter().map(|s| s.id).collect();
+        if let Ok(guard) = self.slots.lock() {
+            for existing in guard.keys() {
+                if !ids.contains(existing) {
+                    ids.push(existing.clone());
+                }
+            }
+        }
+        ids.sort();
+        let futs = ids.into_iter().map(|id| {
+            let sup = Arc::clone(self);
+            async move { sup.reconcile_one(&id, force, false).await }
+        });
+        Ok(join_all(futs).await)
+    }
+
+    async fn reconcile_one(
+        self: &Arc<Self>,
+        id: &str,
+        force_restart: bool,
+        explicit_start: bool,
+    ) -> ReconcileOutcome {
+        if self.shutting_down.load(Ordering::Acquire) || id == BUILTIN_WEBUI_ID {
+            return ReconcileOutcome {
+                id: id.to_string(),
+                action: "skipped",
+                error: None,
+            };
+        }
+        let op = self.op_lock(id);
+        let _guard = op.lock().await;
+        let spec = match self.read_launch_spec(id).await {
+            Ok(spec) => spec,
+            Err(err) => {
+                return ReconcileOutcome {
+                    id: id.to_string(),
+                    action: "error",
+                    error: Some(err.message),
+                };
+            }
+        };
+        let Some(spec) = spec else {
+            self.stop_locked(id, false).await;
+            if let Ok(mut guard) = self.slots.lock() {
+                guard.remove(id);
+            }
+            return ReconcileOutcome {
+                id: id.to_string(),
+                action: "removed",
+                error: None,
+            };
+        };
+        if !spec.enabled {
+            let was = self.stop_locked(id, false).await;
+            if let Ok(mut guard) = self.slots.lock() {
+                let slot = guard.entry(id.to_string()).or_default();
+                slot.state = ProcessState::Stopped;
+                slot.applied_digest = None;
+                slot.applied_config_revision = None;
+                slot.last_error = None;
+                slot.manual_stop = false;
+            }
+            return ReconcileOutcome {
+                id: id.to_string(),
+                action: if was { "stopped" } else { "disabled" },
+                error: None,
+            };
+        }
+        if !spec.source_dir.join(MANIFEST_FILE).is_file() {
+            self.stop_locked(id, false).await;
+            self.mark_error(id, "source_manifest_missing");
+            return ReconcileOutcome {
+                id: id.to_string(),
+                action: "error",
+                error: Some("source_manifest_missing".to_string()),
+            };
+        }
+        if spec.manifest.lifecycle == PluginLifecycle::Oneshot {
+            self.stop_locked(id, false).await;
+            if let Ok(mut guard) = self.slots.lock() {
+                let slot = guard.entry(id.to_string()).or_default();
+                slot.state = ProcessState::Ready;
+                slot.pid = None;
+                slot.last_error = None;
+                slot.manual_stop = false;
+                slot.applied_digest = Some(spec.manifest_digest);
+                slot.applied_config_revision = Some(spec.config_revision);
+            }
+            return ReconcileOutcome {
+                id: id.to_string(),
+                action: "ready",
+                error: None,
+            };
+        }
+
+        // Daemon lifecycle reconciliation.
+        let (is_active, same_spec, manual_stop) = self
+            .slots
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.get(id).map(|slot| {
+                    let same = slot.applied_digest.as_deref()
+                        == Some(spec.manifest_digest.as_str())
+                        && slot.applied_config_revision == Some(spec.config_revision);
+                    (slot.state.is_active(), same, slot.manual_stop)
+                })
+            })
+            .unwrap_or((false, false, false));
+
+        if is_active {
+            if !force_restart && same_spec {
+                return ReconcileOutcome {
+                    id: id.to_string(),
+                    action: "unchanged",
+                    error: None,
+                };
+            }
+            self.stop_locked(id, false).await;
+            return match self.spawn_locked(spec, 0).await {
+                Ok(()) => ReconcileOutcome {
+                    id: id.to_string(),
+                    action: "restarted",
+                    error: None,
+                },
+                Err(err) => ReconcileOutcome {
+                    id: id.to_string(),
+                    action: "failed",
+                    error: Some(err),
+                },
+            };
+        }
+
+        let should_start =
+            explicit_start || force_restart || (spec.manifest.autostart && !manual_stop);
+        if !should_start {
+            return ReconcileOutcome {
+                id: id.to_string(),
+                action: "stopped",
+                error: None,
+            };
+        }
+        self.stop_locked(id, false).await;
+        match self.spawn_locked(spec, 0).await {
+            Ok(()) => ReconcileOutcome {
+                id: id.to_string(),
+                action: "started",
+                error: None,
+            },
+            Err(err) => ReconcileOutcome {
+                id: id.to_string(),
+                action: "failed",
+                error: Some(err),
+            },
+        }
+    }
+
+    /// Gracefully stops every managed plugin process and waits for OS reap.
+    pub async fn shutdown(self: &Arc<Self>) {
+        self.shutting_down.store(true, Ordering::Release);
+        let ids: Vec<String> = self
+            .slots
+            .lock()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default();
+        let futs = ids.into_iter().map(|id| {
+            let sup = Arc::clone(self);
+            async move {
+                let op = sup.op_lock(&id);
+                let _guard = op.lock().await;
+                sup.stop_locked(&id, false).await;
+            }
+        });
+        join_all(futs).await;
+    }
+
+    fn spawn_locked<'a>(
+        self: &'a Arc<Self>,
+        spec: LaunchSpec,
+        attempt: u32,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let id = spec.id.clone();
+            if let Err(err) = settings_file::ensure_private_dir(&spec.data_dir) {
+                let msg = format!("data_dir_error: {}", err.kind_without_durability());
+                self.mark_failed(&id, msg.clone(), attempt);
+                return Err(msg);
+            }
+
+            let my_gen = {
+                let mut guard = self
+                    .slots
+                    .lock()
+                    .map_err(|_| "supervisor_lock_poisoned".to_string())?;
+                let slot = guard.entry(id.clone()).or_default();
+                slot.cancel.cancel();
+                slot.generation = slot.generation.saturating_add(1);
+                slot.state = ProcessState::Starting;
+                slot.pid = None;
+                slot.restart_attempt = attempt;
+                slot.started_at = Some(now_rfc3339());
+                slot.stopped_at = None;
+                slot.last_exit_code = None;
+                slot.last_error = None;
+                slot.applied_digest = Some(spec.manifest_digest.clone());
+                slot.applied_config_revision = Some(spec.config_revision);
+                slot.ready_signaled = false;
+                slot.stop_requested = false;
+                slot.manual_stop = false;
+                slot.shutdown_timeout_ms = spec.manifest.shutdown_timeout_ms;
+                slot.cancel = CancellationToken::new();
+                slot.kill = CancellationToken::new();
+                slot.exited = CancellationToken::new();
+                slot.generation
+            };
+
+            let program = if spec.manifest.command.starts_with("./")
+                || spec.manifest.command.starts_with("../")
+            {
+                spec.source_dir.join(&spec.manifest.command)
+            } else {
+                std::path::PathBuf::from(&spec.manifest.command)
+            };
+            let mut cmd = Command::new(program);
+            cmd.args(&spec.manifest.args)
+                .current_dir(&spec.source_dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .env_clear();
+            for key in &spec.manifest.env_allowlist {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+            cmd.env("PA_PLUGIN_ID", &spec.id)
+                .env("PA_PLUGIN_GENERATION", my_gen.to_string())
+                .env("PA_PLUGIN_DATA_DIR", &spec.data_dir)
+                .env("PA_PLUGIN_MANIFEST_DIGEST", &spec.manifest_digest);
+
+            #[cfg(unix)]
+            {
+                // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.1-2008 and places
+                // the plugin child into its own process group so stop/shutdown cleanly reaps
+                // any descendant subprocesses without affecting the Core process group.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        nix::unistd::setpgid(
+                            nix::unistd::Pid::from_raw(0),
+                            nix::unistd::Pid::from_raw(0),
+                        )
+                        .map_err(std::io::Error::from)
+                    });
+                }
+            }
+
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(err) => {
+                    let msg = format!("spawn_failed: {:?}", err.kind());
+                    self.mark_failed_for_gen(&id, my_gen, msg.clone(), attempt);
+                    return Err(msg);
+                }
+            };
+
+            let pid = child.id();
+            let mut stdin = child.stdin.take();
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+
+            // Deliver private bootstrap envelope over stdin without logging config/secrets.
+            if let Some(mut pipe) = stdin.take() {
+                let bootstrap = json!({
+                    "v": 1,
+                    "type": "plugin.bootstrap",
+                    "id": spec.id,
+                    "generation": my_gen,
+                    "manifest_digest": spec.manifest_digest,
+                    "config_revision": spec.config_revision,
+                    "data_dir": spec.data_dir.to_string_lossy(),
+                    "config": spec.config_values,
+                });
+                if let Ok(mut line) = serde_json::to_vec(&bootstrap) {
+                    line.push(b'\n');
+                    let write_res = timeout(BOOTSTRAP_WRITE_TIMEOUT, async {
+                        pipe.write_all(&line).await?;
+                        pipe.flush().await
+                    })
+                    .await;
+                    // Zeroize serialized bootstrap buffer carrying potential plugin secrets.
+                    line.fill(0);
+                    std::hint::black_box(&line);
+                    if write_res.is_ok() {
+                        stdin = Some(pipe);
+                    }
+                }
+            }
+
+            let (cancel, kill, exited) = {
+                let mut guard = self
+                    .slots
+                    .lock()
+                    .map_err(|_| "supervisor_lock_poisoned".to_string())?;
+                let slot = guard.entry(id.clone()).or_default();
+                slot.pid = pid;
+                slot.stdin = stdin;
+                if spec.manifest.startup_grace_ms == 0 {
+                    slot.state = ProcessState::Running;
+                    slot.restart_attempt = 0;
+                }
+                (slot.cancel.clone(), slot.kill.clone(), slot.exited.clone())
+            };
+
+            if let Some(out) = stdout {
+                let sup = Arc::clone(self);
+                let pid_id = id.clone();
+                tokio::spawn(async move {
+                    sup.drain_stream(out, "stdout", &pid_id, my_gen, true).await;
+                });
+            }
+            if let Some(err_stream) = stderr {
+                let sup = Arc::clone(self);
+                let pid_id = id.clone();
+                tokio::spawn(async move {
+                    sup.drain_stream(err_stream, "stderr", &pid_id, my_gen, false)
+                        .await;
+                });
+            }
+
+            if spec.manifest.startup_grace_ms > 0 {
+                let sup = Arc::clone(self);
+                let grace_id = id.clone();
+                let grace_cancel = cancel.clone();
+                let grace_ms = spec.manifest.startup_grace_ms;
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = grace_cancel.cancelled() => {}
+                        _ = sleep(Duration::from_millis(grace_ms)) => {
+                            if let Ok(mut guard) = sup.slots.lock()
+                                && let Some(slot) = guard.get_mut(&grace_id)
+                                && slot.generation == my_gen
+                                && slot.state == ProcessState::Starting
+                            {
+                                slot.state = ProcessState::Running;
+                                slot.restart_attempt = 0;
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Process exit watcher with monotonic generation fencing and capped backoff.
+            let sup = Arc::clone(self);
+            let policy = spec.manifest.restart_policy;
+            let max_attempts = spec.manifest.max_restart_attempts;
+            tokio::spawn(async move {
+                let status = tokio::select! {
+                    res = child.wait() => res,
+                    _ = kill.cancelled() => {
+                        let _ = child.start_kill();
+                        child.wait().await
+                    }
+                };
+                exited.cancel();
+
+                let (exit_code, exit_desc, clean_exit) = match status {
+                    Ok(st) => {
+                        let code = st.code();
+                        #[cfg(unix)]
+                        let sig = {
+                            use std::os::unix::process::ExitStatusExt;
+                            st.signal()
+                        };
+                        #[cfg(not(unix))]
+                        let sig: Option<i32> = None;
+                        if st.success() {
+                            (code, None, true)
+                        } else if let Some(c) = code {
+                            (Some(c), Some(format!("exited_with_code({c})")), false)
+                        } else if let Some(s) = sig {
+                            (None, Some(format!("terminated_by_signal({s})")), false)
+                        } else {
+                            (None, Some("exited_abnormally".to_string()), false)
+                        }
+                    }
+                    Err(err) => (None, Some(format!("wait_error: {:?}", err.kind())), false),
+                };
+
+                let schedule_backoff = {
+                    let Ok(mut guard) = sup.slots.lock() else {
+                        return;
+                    };
+                    let Some(slot) = guard.get_mut(&id) else {
+                        return;
+                    };
+                    if slot.generation != my_gen {
+                        return;
+                    }
+                    slot.pid = None;
+                    slot.stdin = None;
+                    slot.stopped_at = Some(now_rfc3339());
+                    slot.last_exit_code = exit_code;
+                    slot.cancel.cancel();
+
+                    if slot.stop_requested || sup.shutting_down.load(Ordering::Acquire) {
+                        slot.state = ProcessState::Stopped;
+                        None
+                    } else {
+                        let wants_restart = match policy {
+                            RestartPolicy::Never => false,
+                            RestartPolicy::OnFailure => !clean_exit,
+                            RestartPolicy::Always => true,
+                        };
+                        if wants_restart && slot.restart_attempt < max_attempts {
+                            let next_attempt = slot.restart_attempt.saturating_add(1);
+                            slot.restart_attempt = next_attempt;
+                            slot.state = ProcessState::Backoff;
+                            slot.last_error = exit_desc;
+                            slot.cancel = CancellationToken::new();
+                            let delay_ms = BACKOFF_BASE_MS
+                                .saturating_mul(
+                                    1u64.checked_shl(next_attempt.saturating_sub(1))
+                                        .unwrap_or(u64::MAX),
+                                )
+                                .min(BACKOFF_MAX_MS);
+                            Some((next_attempt, delay_ms, slot.cancel.clone()))
+                        } else if clean_exit {
+                            slot.state = ProcessState::Stopped;
+                            slot.last_error = None;
+                            None
+                        } else {
+                            slot.state = ProcessState::Failed;
+                            slot.last_error = exit_desc;
+                            None
+                        }
+                    }
+                };
+
+                if let Some((next_attempt, delay_ms, backoff_cancel)) = schedule_backoff {
+                    tokio::select! {
+                        _ = backoff_cancel.cancelled() => {}
+                        _ = sleep(Duration::from_millis(delay_ms)) => {
+                            sup.respawn_after_backoff(&id, my_gen, next_attempt).await;
+                        }
+                    }
+                }
+            });
+
+            Ok(())
+        })
+    }
+
+    async fn respawn_after_backoff(self: &Arc<Self>, id: &str, expected_gen: u64, attempt: u32) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let op = self.op_lock(id);
+        let _guard = op.lock().await;
+        let still_waiting = self
+            .slots
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.get(id).map(|s| {
+                    s.generation == expected_gen
+                        && s.state == ProcessState::Backoff
+                        && !s.stop_requested
+                })
+            })
+            .unwrap_or(false);
+        if !still_waiting {
+            return;
+        }
+        match self.read_launch_spec(id).await {
+            Ok(Some(spec))
+                if spec.enabled
+                    && spec.manifest.lifecycle == PluginLifecycle::Daemon
+                    && spec.source_dir.join(MANIFEST_FILE).is_file() =>
+            {
+                let _ = self.spawn_locked(spec, attempt).await;
+            }
+            _ => {
+                if let Ok(mut guard) = self.slots.lock()
+                    && let Some(slot) = guard.get_mut(id)
+                    && slot.generation == expected_gen
+                {
+                    slot.state = ProcessState::Stopped;
+                }
+            }
+        }
+    }
+
+    /// Stops any live child or pending backoff timer for `id` (caller MUST hold `op_lock(id)`).
+    async fn stop_locked(&self, id: &str, manual: bool) -> bool {
+        let info = {
+            let Ok(mut guard) = self.slots.lock() else {
+                return false;
+            };
+            let Some(slot) = guard.get_mut(id) else {
+                return false;
+            };
+            let had_activity = matches!(
+                slot.state,
+                ProcessState::Starting
+                    | ProcessState::Running
+                    | ProcessState::Backoff
+                    | ProcessState::Stopping
+            );
+            slot.stop_requested = true;
+            if manual {
+                slot.manual_stop = true;
+            }
+            // Cancel grace or backoff timer immediately.
+            slot.cancel.cancel();
+            // Drop stdin first so cooperative stdio plugins exit cleanly on EOF.
+            let _ = slot.stdin.take();
+            if slot.exited.is_cancelled() {
+                slot.pid = None;
+                if matches!(slot.state, ProcessState::Backoff | ProcessState::Stopping) {
+                    slot.state = ProcessState::Stopped;
+                }
+                return had_activity;
+            }
+            slot.state = ProcessState::Stopping;
+            (
+                had_activity,
+                slot.pid,
+                slot.shutdown_timeout_ms,
+                slot.kill.clone(),
+                slot.exited.clone(),
+            )
+        };
+
+        let (had_activity, pid, shutdown_timeout_ms, kill_token, exited) = info;
+
+        #[cfg(unix)]
+        if !exited.is_cancelled()
+            && let Some(raw_pid) = pid
+            && let Ok(pgid) = i32::try_from(raw_pid)
+            && pgid > 0
+        {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pgid),
+                nix::sys::signal::Signal::SIGTERM,
+            );
+        }
+
+        if timeout(
+            Duration::from_millis(shutdown_timeout_ms),
+            exited.cancelled(),
+        )
+        .await
+        .is_err()
+        {
+            #[cfg(unix)]
+            if !exited.is_cancelled()
+                && let Some(raw_pid) = pid
+                && let Ok(pgid) = i32::try_from(raw_pid)
+                && pgid > 0
+            {
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(pgid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+            kill_token.cancel();
+            let _ = timeout(KILL_REAP_TIMEOUT, exited.cancelled()).await;
+        }
+
+        if let Ok(mut guard) = self.slots.lock()
+            && let Some(slot) = guard.get_mut(id)
+        {
+            slot.pid = None;
+            slot.stdin = None;
+            slot.state = ProcessState::Stopped;
+            slot.stopped_at = Some(now_rfc3339());
+        }
+        had_activity
+    }
+
+    async fn drain_stream<R: AsyncRead + Unpin>(
+        &self,
+        mut stream: R,
+        label: &'static str,
+        id: &str,
+        my_gen: u64,
+        detect_ready: bool,
+    ) {
+        let mut chunk = [0u8; 4096];
+        let mut pending = Vec::new();
+        let mut truncated = false;
+        while let Ok(n) = stream.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            for &byte in &chunk[..n] {
+                if byte == b'\n' {
+                    self.record_line(id, my_gen, label, &pending, truncated, detect_ready);
+                    pending.clear();
+                    truncated = false;
+                } else if byte == b'\r' {
+                    continue;
+                } else if pending.len() < MAX_LINE_BYTES {
+                    pending.push(byte);
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+        if !pending.is_empty() {
+            self.record_line(id, my_gen, label, &pending, truncated, detect_ready);
+        }
+    }
+
+    fn record_line(
+        &self,
+        id: &str,
+        my_gen: u64,
+        stream: &'static str,
+        raw: &[u8],
+        truncated: bool,
+        detect_ready: bool,
+    ) {
+        let text = sanitize_line(raw);
+        let ready = detect_ready && !truncated && is_ready_signal(&text);
+        if let Ok(mut guard) = self.slots.lock()
+            && let Some(slot) = guard.get_mut(id)
+        {
+            slot.logs.push(stream, text, truncated);
+            if ready && slot.generation == my_gen && slot.state == ProcessState::Starting {
+                slot.ready_signaled = true;
+                slot.state = ProcessState::Running;
+                slot.restart_attempt = 0;
+            }
+        }
+    }
+
+    fn mark_error(&self, id: &str, code: &str) {
+        if let Ok(mut guard) = self.slots.lock() {
+            let slot = guard.entry(id.to_string()).or_default();
+            slot.state = ProcessState::Error;
+            slot.pid = None;
+            slot.last_error = Some(code.to_string());
+        }
+    }
+
+    fn mark_failed(&self, id: &str, message: String, attempt: u32) {
+        if let Ok(mut guard) = self.slots.lock() {
+            let slot = guard.entry(id.to_string()).or_default();
+            slot.state = ProcessState::Failed;
+            slot.pid = None;
+            slot.restart_attempt = attempt;
+            slot.last_error = Some(message);
+            slot.stopped_at = Some(now_rfc3339());
+            slot.exited.cancel();
+        }
+    }
+
+    fn mark_failed_for_gen(&self, id: &str, my_gen: u64, message: String, attempt: u32) {
+        if let Ok(mut guard) = self.slots.lock()
+            && let Some(slot) = guard.get_mut(id)
+            && slot.generation == my_gen
+        {
+            slot.state = ProcessState::Failed;
+            slot.pid = None;
+            slot.restart_attempt = attempt;
+            slot.last_error = Some(message);
+            slot.stopped_at = Some(now_rfc3339());
+            slot.exited.cancel();
+        }
+    }
+
+    fn op_lock(&self, id: &str) -> Arc<AsyncMutex<()>> {
+        match self.op_locks.lock() {
+            Ok(mut guard) => guard
+                .entry(id.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                .clone(),
+            Err(_) => Arc::new(AsyncMutex::new(())),
+        }
+    }
+
+    async fn read_launch_spec(&self, id: &str) -> Result<Option<LaunchSpec>, RpcError> {
+        let reg = Arc::clone(&self.registry);
+        let key = id.to_string();
+        tokio::task::spawn_blocking(move || reg.launch_spec(&key))
+            .await
+            .map_err(|_| storage_error("plugin_registry_task_failed"))?
+    }
+
+    async fn read_plugin_view(
+        &self,
+        id: &str,
+        snapshot: RuntimeSnapshot,
+    ) -> Result<Value, RpcError> {
+        let reg = Arc::clone(&self.registry);
+        let key = id.to_string();
+        tokio::task::spawn_blocking(move || reg.plugin_view(&key, &snapshot))
+            .await
+            .map_err(|_| storage_error("plugin_registry_task_failed"))??
+            .ok_or_else(|| not_found_error(id))
+    }
+}
+
+fn sanitize_line(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw)
+        .chars()
+        .map(|ch| {
+            if ch.is_control() && ch != '\t' {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+fn is_ready_signal(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    val.get("type").and_then(Value::as_str) == Some("plugin.ready")
+        || (val.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+            && val.get("method").and_then(Value::as_str) == Some("plugin.ready"))
+}
+
+fn extract_target_id(method: &str, result: &Value) -> Option<String> {
+    match method {
+        "plugin.uninstall" => result
+            .get("removed_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        "plugin.config.set" => result.get("id").and_then(Value::as_str).map(str::to_string),
+        _ => result
+            .get("plugin")
+            .and_then(|p| p.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }
+}
+
+fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn parse_params<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
+    if !params.is_object() {
+        return Err(RpcError::invalid_params("params must be an object"));
+    }
+    serde_json::from_value(params).map_err(|err| RpcError::invalid_params(err.to_string()))
+}
+
+fn not_found_error(id: &str) -> RpcError {
+    RpcError::new(wire::CONFLICT, format!("plugin '{id}' is not installed"))
+        .with_data(json!({"code": "plugin_not_found", "id": id}))
+}
+
+fn ingress_host_error(id: &str) -> RpcError {
+    RpcError::new(
+        wire::CONFLICT,
+        format!("built-in plugin '{id}' is managed by the ingress host; use plugin.restart"),
+    )
+    .with_data(json!({"code": "plugin_managed_by_ingress_host", "id": id}))
+}
+
+fn storage_error(code: &'static str) -> RpcError {
+    RpcError::new(wire::STORAGE_ERROR, "plugin supervisor error").with_data(json!({"code": code}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdParams {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReloadParams {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogsParams {
+    id: String,
+    #[serde(default)]
+    tail: Option<usize>,
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/plugin_supervisor.rs"]
+mod tests;

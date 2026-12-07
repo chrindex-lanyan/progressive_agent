@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createState,selectSession} from '../../static/state.mjs';
-import {createUsageView,usageWarning,tokenText,estimatedInputText,budgetSourceText,contextWindowSourceText,compactionView,sessionPulseView} from '../../static/views/usage.mjs';
+import {createUsageView,usageWarning,tokenText,estimatedInputText,budgetSourceText,contextWindowSourceText,compactionView,sessionPulseView, compactTokens} from '../../static/views/usage.mjs';
 import {readFileSync} from 'node:fs';
 import {Node,doc} from './fake-dom.mjs';
 
@@ -249,7 +249,9 @@ test('compaction projection matches task-34 last_summary/plan shape', () => {
       after_estimate_tokens: 400, summary_asset: {sha256: hash, bytes: 99}, usage: {requests: 1}},
     plan: {projection_version: 4, before_estimate_tokens: 1200, after_estimate_tokens: 400,
       l1: {applied: [{}, {}], replaced_bytes: 700},
-      l2: {covered_count: 3, insertion_index: 1, keep_recent_messages: 8,
+      // The Core projection still carries count=covered_count for older
+      // consumers. The UI must not present that coverage as a plan count.
+      l2: {count: 3, covered_count: 3, insertion_index: 1, keep_recent_messages: 8,
         l1_keep_recent_messages: 4, summary_asset: {sha256: hash}}},
   }});
   assert.equal(view.visible, true);
@@ -267,7 +269,7 @@ test('compaction projection matches task-34 last_summary/plan shape', () => {
 
 test('compaction use of a saved summary does not claim a new request', () => {
   const compaction = {summary_requests: 1, last_summary: {reused: true}};
-  assert.equal(compactionView({compaction}).requests, '1 次（最近一次应用复用了摘要，未发出新摘要请求）');
+  assert.equal(compactionView({compaction}).requests, '1 次（已复用摘要）');
   assert.equal(compactionView({compaction: {...compaction, last_summary: {reused: 'true'}}}).requests, '1 次');
 });
 
@@ -361,13 +363,14 @@ test('composer centers quick usage before send while activity keeps run controls
   const inspector = html.slice(html.indexOf('<aside id="inspector"'), html.indexOf('</aside>', html.indexOf('<aside id="inspector"')));
   assert.ok(inspector.includes('<details id="activity-details">'), 'activity starts collapsed inside session tools');
   const activity = inspector.split('<details id="activity-details">')[1].split('</details>')[0];
-  const footer = chat.split('<div class="composer-footer">')[1].split('<p id="composer-blocked-note"')[0];
+  const composerForm = chat.split('<form id="composer-form"')[1].split('</form>')[0];
+  const footer = composerForm.split('<div class="composer-footer">')[1].split('<p id="composer-blocked-note"')[0];
   for (const id of ['session-pulse','pulse-rounds','pulse-steps','pulse-tps','pulse-total-tokens','pulse-cache-rate','pulse-context']) {
-    assert.ok(footer.includes('id="'+id+'"'),id+' belongs beside send');
+    assert.ok(composerForm.includes('id="'+id+'"'),id+' belongs in composer');
     assert.ok(!activity.includes('id="'+id+'"'),id+' must not be duplicated in activity');
     assert.equal(html.split('id="'+id+'"').length-1,1,id+' stays unique');
   }
-  assert.ok(footer.indexOf('id="session-pulse"')<footer.indexOf('id="send-btn"'));
+  assert.ok(composerForm.indexOf('id="send-btn"')<composerForm.indexOf('id="session-pulse"'));
   for (const id of ['queue-heading','activity-state','activity-content','jobs-list','jobs-refresh-btn','queue-list','runs-list','stop-boundary-btn','stop-immediate-btn','reset-budget','resume-btn']) {
     assert.ok(activity.includes('id="'+id+'"'),id);assert.ok(!chat.includes('id="'+id+'"'),id+' must not remain in chat');
   }
@@ -438,7 +441,9 @@ test('large usage amounts show compact Chinese units with exact text-only annota
   const exact = f.node('usage-total').childNodes.filter(node => node.className === 'usage-exact');
   assert.equal(exact.length, 1);assert.equal(exact[0].tagName, 'SMALL');
   assert.equal(exact[0].textContent, '（39,736,008）');
-  assert.equal(f.node('pulse-total-tokens').textContent, '39,736,008', 'composer quick metrics retain their layout');
+  assert.equal(f.node('pulse-total-tokens').textContent, '39.7M', 'composer quick total uses compact unit');
+  const totalTitle = f.node('pulse-total-metric').getAttribute?.('title') ?? f.node('pulse-total-metric').title ?? '';
+  assert.ok(totalTitle.includes('39,736,008'), 'exact token count stays in tooltip');
   f.view.render();
   assert.equal(f.node('usage-total').textContent, '3973.6万（39,736,008）', 'rerenders do not accumulate annotations');
   for (const [value, expected] of [[9999,'9999'],[10000,'1万（10,000）'],[0,'0'],[null,'不可得'],[-1,'不可得'],[Number.MAX_SAFE_INTEGER+1,'不可得']]) {
@@ -454,13 +459,15 @@ test('large usage counts and cumulative budgets preserve all exact values and cu
   const usage = clone(fullUsage);
   usage.requests=12000;usage.missing_usage=10001;
   usage.budget.configured_context_budget_tokens=1000000;
-  usage.cumulative={requests:12000,max_requests:20000,pending_requests:2,reported_tokens:39736008,estimated_tokens:12000,charged_tokens:39748008,max_tokens:100000000,unknown_usage_requests:1,cost_status:'estimated',cost_estimates:[{currency:'USD',total:12345.123456}]};
+  usage.cumulative={requests:12000,max_requests:20000,pending_requests:2,failed_requests:4,not_sent_requests:2,recorded_retry_requests:6,by_purpose:{main:8,member:3},legacy_requests:11989,legacy_reported_tokens:37,legacy_unknown_usage_requests:1,reported_tokens:39736008,estimated_tokens:12000,charged_tokens:39748008,max_tokens:100000000,unknown_usage_requests:1,cost_status:'estimated',cost_estimates:[{currency:'USD',total:12345.123456}]};
   const f=fixture(t,{usage});
   assert.equal(f.node('usage-requests').textContent,'模型响应：1.2万（12,000）');
   assert.equal(f.node('usage-missing').textContent,'缺少可用用量数据 的响应：1万（10,001）');
   assert.equal(f.node('usage-summary-badge').textContent,'1.2万（12,000） 次');
   assert.ok(f.node('usage-source').textContent.includes('人工输入上限：100万（1,000,000）'));
   assert.ok(f.node('usage-cumulative-counts').textContent.includes('1.2万（12,000） / 2万（20,000）'));
+  assert.match(f.node('usage-cumulative-counts').textContent,/按请求 ID 登记 · 主模型 8、团队成员 3.*失败 4，未发出 2.*重试 6.*缺少可区分的重试序号/);
+  assert.match(f.node('usage-cumulative-tokens').textContent,/预算前记录已报告 37 词元，用量未知 1 个请求/);
   for(const exact of ['39,736,008','12,000','39,748,008','100,000,000'])assert.ok(f.node('usage-cumulative-tokens').textContent.includes('（'+exact+'）'));
   assert.equal(f.node('usage-cumulative-cost').textContent,'估算费用：USD 12345.123456（按请求时单价，非账单）');
 });
@@ -470,4 +477,16 @@ test('cache rate uses paired reported counts, not independent totals', () => {
     cache_rate_tokens: {prompt_tokens: 100, cached_tokens: 25}};
   assert.equal(sessionPulseView({usage: {totals}}).cacheRate, '25.0%');
   assert.equal(sessionPulseView({usage: {totals: {...totals, cache_rate_tokens: null}}}).cacheRate, '—');
+});
+
+test('compactTokens formats readable units with clean rollover', () => {
+  assert.equal(compactTokens(null), '—');
+  assert.equal(compactTokens(0), '0');
+  assert.equal(compactTokens(999), '999');
+  assert.equal(compactTokens(1000), '1K');
+  assert.equal(compactTokens(12400), '12.4K');
+  assert.equal(compactTokens(999999), '1M');
+  assert.equal(compactTokens(39533973), '39.5M');
+  assert.equal(compactTokens(260123456), '260M');
+  assert.equal(compactTokens(1250000000), '1.3B');
 });

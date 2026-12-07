@@ -9,33 +9,39 @@ import contextlib
 from collections import deque
 from hashlib import sha256
 from http import HTTPStatus
-from http.cookiejar import CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import pwd
 import secrets
 import signal
 import socket
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-from urllib.error import HTTPError
 from urllib.parse import parse_qs
-from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 from uuid import UUID, uuid4
 
 import browser_smoke as base
-from browser_smoke_webui import Browser, observe
+from browser_smoke_api import Api
+from browser_smoke_browser import Browser, observe
+from browser_smoke_session_controls import reload_session_document
+from browser_smoke_session_model import model_binding_matches
 
 
 class Model(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
+
+    def parse_request(self):
+        parsed = super().parse_request()
+        if parsed:
+            self.server.requests.append(self.command)
+        return parsed
 
     def do_POST(self):
         if self.path != '/chat/completions' or self.headers.get('Authorization') != 'Bearer ' + self.server.key:
@@ -50,7 +56,16 @@ class Model(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(n))
         messages = body.get('messages', [])
         user_content = json.dumps(messages[-1].get('content')) if messages and messages[-1].get('role') == 'user' else ''
-        if 'local overlay primary probe' in user_content or 'local overlay alternate probe' in user_content:
+        last_user = next((str(m.get('content','')) for m in reversed(messages) if m.get('role')=='user'), '')
+        if 'synthetic read selected model text' in last_user:
+            try:
+                chunks = self.server.shared_text.reply(messages, body.get('tools',[]))
+            except (AssertionError, KeyError, TypeError, ValueError) as error:
+                self.server.rejections.append('shared text fixture: '+repr(error)[:350])
+                self.send_error(HTTPStatus.UNPROCESSABLE_ENTITY)
+                return
+            pause = False
+        elif 'local overlay primary probe' in user_content or 'local overlay alternate probe' in user_content:
             is_primary = 'local overlay primary probe' in user_content
             expected = 'overlay-primary-wire' if is_primary else 'overlay-alternate-wire'
             if body.get('model') != expected:
@@ -59,6 +74,9 @@ class Model(BaseHTTPRequestHandler):
                 return
             marker = 'LOCAL_PRIMARY_CONFIRMED' if is_primary else 'LOCAL_ALTERNATE_CONFIRMED'
             chunks = [({'role': 'assistant', 'content': marker}, None), ({}, 'stop')]
+            pause = False
+        elif 'synthetic accepted document originals' in user_content:
+            chunks = [({'role': 'assistant', 'content': 'DOCUMENT_ORIGINALS_ACCEPTED'}, None), ({}, 'stop')]
             pause = False
         elif 'synthetic A task' in user_content:
             chunks = [({'role': 'assistant', 'content': 'A reply in progress'}, None),
@@ -99,41 +117,6 @@ class Model(BaseHTTPRequestHandler):
                 self.server.release.wait(timeout=23)
         self.wfile.write(b'data: [DONE]\n\n')
         self.wfile.flush()
-
-
-class Api:
-    def __init__(self, endpoint, token):
-        self.endpoint = endpoint
-        self.client = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
-        status, _ = self.post('/api/login', {'token': token})
-        base.require(status == 200, 'fresh authenticated test client')
-
-    def post(self, path, value, workspace=None):
-        headers = {'Content-Type': 'application/json', 'Origin': self.endpoint}
-        if workspace is not None:
-            headers['X-PA-Workspace'] = workspace
-        req = Request(self.endpoint + path, data=json.dumps(value).encode(), headers=headers)
-        try:
-            with self.client.open(req, timeout=18) as response:
-                raw = response.read()
-                return response.status, json.loads(raw) if raw else None
-        except HTTPError as exc:
-            return exc.code, None
-
-    def rpc(self, method, params=None, workspace=None, *, denied=False):
-        uid = uuid4().hex
-        status, reply = self.post('/rpc', {'jsonrpc': '2.0', 'id': uid, 'method': method,
-                                          'params': params or {}}, workspace)
-        if denied:
-            base.require(status in (400, 403, 404, 409) or status == 200 and reply and 'error' in reply,
-                         f'{method} with invalid scope was not denied')
-            return
-        base.require(status == 200 and reply and reply.get('id') == uid and 'result' in reply,
-                     f'{method} rejected (HTTP {status}, RPC {(reply or {}).get("error", {}).get("code")})')
-        return reply['result']
-
-    def sessions(self, workspace):
-        return self.rpc('session.list', workspace=workspace)['sessions']
 
 
 class NativeApi:
@@ -395,7 +378,7 @@ def choose_project(ui, parent, path):
     ui.click('#workbench-directory-confirm')
 
 
-def new_session(ui, api, wid):
+def new_session(ui, api, wid, *, expect_timestamped_title=False):
     previous = {row['id'] for row in api.sessions(wid)}
     ui.click(workspace_row(wid) + ' button[data-workspace-new-session]')
 
@@ -404,13 +387,15 @@ def new_session(ui, api, wid):
         return sid if scope == wid and sid and sid not in previous else None
 
     sid = base.wait_for('one row-plus click creates and opens its workspace session', created)
-    # Row-plus leaves the title unset so the automatic naming tool can be offered.
-    base.wait_for('unnamed session displayed without a form', lambda: ui.js(
-        "return document.querySelector('#workbench-current')?.dataset.workspaceId === arguments[0] && "
-        "document.querySelector('#chat-title').textContent === 'Untitled' && "
-        "!document.querySelector('#composer-input').disabled;", wid))
+    # A known model can name the session; the empty Workbench's first row-plus
+    # uses a local timestamp instead. Check the expected path, not either title.
+    title = base.wait_for('new session shows its default title and ready composer', lambda: ui.js(
+        "const title=document.querySelector('#chat-title').textContent;"
+        "const expected=arguments[1] ? /^新会话 (?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$/.test(title) : title==='Untitled';"
+        "return expected && document.querySelector('#workbench-current')?.dataset.workspaceId===arguments[0] && "
+        "!document.querySelector('#composer-input').disabled && title;", wid, expect_timestamped_title))
     rows = {row['id']: row for row in api.sessions(wid)}
-    base.require(set(rows) - previous == {sid} and rows[sid]['title'] == 'Untitled',
+    base.require(set(rows) - previous == {sid} and rows[sid]['title'] == title,
                  'row plus must create exactly one default-title session in the clicked workspace')
     assert_no_flat_sessions(ui)
     return sid
@@ -428,6 +413,70 @@ def assert_sessions_in_branch(ui, wid, ids):
         "if (!panel?.getClientRects().length) return null;"
         "return Array.from(panel.querySelectorAll('button[data-session-id]'), e => e.dataset.sessionId).sort().join(',');",
         panel) == ','.join(sorted(ids)))
+
+
+def workspace_reload_checkpoint(api, scope):
+    wid, sid = scope
+    params = {'session_id': sid}
+    state = api.rpc('session.state', params, wid)
+    session = state['session']
+    base.require((session['workspace_id'], session['id']) == scope and state['active_run_id'] is None
+                 and len(state['inputs']) == len(state['runs']) == 1 and state['runs'][0]['status'] == 'completed',
+                 'workbench reload must read the original workspace and its one completed turn')
+    page = api.rpc('session.transcript', {**params, 'after_seq': '0', 'limit': 128}, wid)
+    base.require(page['session_id'] == sid and page['has_more'] is False and page['late_messages'] == []
+                 and page['late_messages_truncated'] is False and bool(page['messages']),
+                 'workbench reload needs the complete original session transcript')
+    return {key: state[key] for key in ('session', 'inputs', 'runs')} | {'messages': page['messages']}
+
+
+def workspace_reload_view(ui, scope, url, checkpoint):
+    # The selected fixture is one plain user/assistant turn. Use the scoped
+    # API receipt, not a screenshot or a transcript captured only from the DOM.
+    messages = checkpoint['messages']
+    base.require([m['message']['role'] for m in messages] == ['user', 'assistant'],
+                 'expected the original two text messages for the selected workspace')
+    base.require(not any(m.get(key) for m in messages for key in ('display_truncated', 'body_truncated', 'truncated')),
+                 'workbench reload cannot compare truncated text')
+    expected = [[m['message']['role'], m['event_id'], str(m['seq']), m['created_at'],
+                 m.get('display_content', m['message']['content'])] for m in messages]
+    return base.wait_for('original workbench scope and exact durable messages rendered', lambda: ui.js("""
+      const [[wid,sid],url,title,expected]=arguments;
+      const selected=[...document.querySelectorAll('#workbench-list button[data-session-id][aria-current=page]')];
+      if(location.href!==url||document.querySelector('#workbench-current')?.dataset.workspaceId!==wid
+        || selected.length!==1||selected[0].dataset.sessionId!==sid
+        || selected[0].closest('li[data-workspace-id]')?.dataset.workspaceId!==wid
+        || document.querySelector('#composer-input').disabled||document.querySelector('#chat-title').textContent!==title)
+        return null;
+      const rows=[...document.querySelector('#transcript-list').children];
+      if(rows.length!==expected.length)return null;
+      const stamps=rows.map((row,i)=>{
+        if(!row.matches('article.msg-row.msg-'+expected[i][0]))return null;
+        const time=row.querySelector('.msg-head time[datetime]'),label=time?.parentElement.textContent;
+        const sequence=label?.match(/^序号 ([1-9][0-9]*) · /)?.[1];
+        const body=row.querySelector('.message-text,.markdown');
+        const actual=[row.dataset.eventId,sequence,time?.dateTime,body?.textContent];
+        return row.getClientRects().length&&label?.includes(' UTC')&&actual.every((value,j)=>value===expected[i][j+1])
+          ? label : null;
+      });
+      return stamps.every(Boolean)?stamps:null;
+    """, scope, url, checkpoint['session']['title'], expected))
+
+
+def reload_workbench_session(ui, api, model, scope, peer):
+    base.require(route(ui) == scope, 'workbench reload must start on the selected workspace/session URL')
+    url = ui.js('return location.href;')
+    attempts = len(model.requests)
+    opened, other = (workspace_reload_checkpoint(api, item) for item in (scope, peer))
+    stamps = workspace_reload_view(ui, scope, url, opened)
+    reload_session_document(ui)
+    base.require(workspace_reload_view(ui, scope, url, opened) == stamps,
+                 'workbench reload changed the original timestamp or sequence labels')
+    base.require([workspace_reload_checkpoint(api, item) for item in (scope, peer)] == [opened, other],
+                 'workbench reload changed a workspace transcript, session or turn')
+    base.require(len(model.requests) == attempts, 'workbench reload attempted a model request or probe')
+    print(f'PASS: real workbench reload restores {len(stamps)} messages with the peer workspace unchanged', flush=True)
+    return opened['messages'], stamps, other
 
 
 def exercise_local_overlay(driver, api, endpoint, token, parent, project, sibling):
@@ -454,14 +503,16 @@ def exercise_local_overlay(driver, api, endpoint, token, parent, project, siblin
                  and budget['context_window_source'] == 'declared'
                  and budget['max_output_tokens'] == 256000 and budget['max_output_source'] == 'declared',
                  'with no redundant Core setting, live limits and provenance must come from the selected model')
+    provider_diagnostic = f'服务商：Saved overlay provider（{LOCAL_PROVIDER}）'
     condition(ui, 'default workspace binds its on-disk default model',
-              "document.querySelector('#model-binding').textContent === " + json.dumps(LOCAL_PROVIDER + ' / ' + LOCAL_PRIMARY))
+              model_binding_matches('Saved primary',
+                                    f'{provider_diagnostic} · 请求模型：overlay-primary-wire · 模型 ID：{LOCAL_PRIMARY}'))
     ui.panel('#usage-panel')
     condition(ui, 'usage translates effective limits and provenance without exposing wire enums',
               "document.querySelector('#usage-source').textContent.includes('预算来源：跟随模型') && "
               "document.querySelector('#usage-source').textContent.includes('人工输入上限：未设置') && "
               "document.querySelector('#usage-source').textContent.includes('上下文窗口：模型声明') && "
-              "document.querySelector('#usage-source').textContent.includes('最大输出 256000（模型声明）') && "
+              "document.querySelector('#usage-source').textContent.includes('最大输出 25.6万（256,000）（模型声明）') && "
               "!/model_window|declared|default_fallback/.test(document.querySelector('#usage-source').textContent)")
     ui.panel('#model-panel')
     ui.type('#composer-input', 'local overlay primary probe')
@@ -489,7 +540,8 @@ def exercise_local_overlay(driver, api, endpoint, token, parent, project, siblin
     ui.select('#model-select', LOCAL_ALTERNATE)
     ui.click('#model-save-btn')
     condition(ui, 'sibling session visibly binds the selected overlay model',
-              "document.querySelector('#model-binding').textContent === " + json.dumps(LOCAL_PROVIDER + ' / ' + LOCAL_ALTERNATE))
+              model_binding_matches('Saved alternate',
+                                    f'{provider_diagnostic} · 请求模型：overlay-alternate-wire · 模型 ID：{LOCAL_ALTERNATE}'))
     state = api.rpc('session.state', {'session_id': sid}, sid_workspace)
     selection = state['metadata']['selection']
     base.require((selection['provider_id'], selection['model_id']) == (LOCAL_PROVIDER, LOCAL_ALTERNATE),
@@ -503,10 +555,14 @@ def exercise_local_overlay(driver, api, endpoint, token, parent, project, siblin
                  'sharing the Provider catalog must not share workspace sessions')
 
 
-def open_global_team_default(ui, enabled, workspace_path=None):
+def open_global_team_default(ui, enabled, workspace_path=None, revision=None):
+    if not ui.js("return !!window.smokeObservations"):
+        observe(ui)
     ui.menu_click('#settings-btn')
+    condition(ui, 'settings has no cross-page global KB entry',
+              "!document.querySelector('#settings-global-kb')")
     if workspace_path is None:
-        condition(ui, 'single settings dialog unlocks global settings tabs and gates only kb without an active worker',
+        condition(ui, 'empty workbench exposes global settings and the shared library',
                   "document.querySelector('#settings-dialog').open && "
                   "document.querySelectorAll('#settings-btn').length === 1 && "
                   "document.querySelector('.topbar #settings-btn') && "
@@ -514,7 +570,7 @@ def open_global_team_default(ui, enabled, workspace_path=None):
                   "!document.querySelector('#settings-no-workspace').hidden && "
                   "['global','provider','ingress','runtime','prompts','tools','archive','system'].every(tab => {"
                   "const button = document.querySelector('#settings-tab-' + tab); return !!button && !button.hidden && !button.disabled;"
-                  "}) && !document.querySelector('#settings-tab-kb').hidden && document.querySelector('#settings-tab-kb').disabled")
+                  "}) && !document.querySelector('#settings-tab-kb').hidden && !document.querySelector('#settings-tab-kb').disabled")
     else:
         condition(ui, 'workspace settings become editable when a worker is selected',
                   "document.querySelector('#settings-no-workspace').hidden && "
@@ -527,6 +583,9 @@ def open_global_team_default(ui, enabled, workspace_path=None):
     condition(ui, 'global team default loaded in the settings dialog',
               f"!{field}.disabled && {field}.checked === {json.dumps(enabled)} && "
               f"{field}.closest('dialog').id === 'settings-dialog'")
+    if revision is not None:
+        condition(ui, 'this workspace reads the saved host revision',
+                  f"window.smokeObservations.rpc.findLast(r => r.method === 'workbench.settings.get' && r.result)?.result.revision === {revision}")
     condition(ui, 'global checkbox remains aligned with its label', f"""(() => {{
       const checkbox = {field};
       const label = checkbox.labels[0].getBoundingClientRect(), input = checkbox.getBoundingClientRect();
@@ -539,12 +598,11 @@ def set_global_team_default(ui, api, before, after, workspace_path=None):
     open_global_team_default(ui, before, workspace_path)
     ui.click('#global-settings-team-default')
     if workspace_path is None:
-        # Disabled workspace-only kb tab must not take keyboard focus. Returning to the
-        # general settings page must retain the pending edit without reloading its CAS baseline.
-        for source, target, key in [('archive', 'system', 'ArrowRight'), ('system', 'archive', 'ArrowLeft')]:
+        # Keyboard navigation into the host library preserves the pending settings edit.
+        for source, target, key in [('archive', 'kb', 'ArrowRight'), ('kb', 'archive', 'ArrowLeft')]:
             ui.js("const tab = document.querySelector('#settings-tab-' + arguments[0]); tab.focus();"
                   "tab.dispatchEvent(new KeyboardEvent('keydown',{key:arguments[1],bubbles:true,cancelable:true}));", source, key)
-            base.wait_for('settings keyboard skips disabled kb tab', lambda: ui.js(
+            base.wait_for('settings keyboard reaches the host library', lambda: ui.js(
                 "const tab = document.querySelector('#settings-tab-' + arguments[0]);"
                 "return document.activeElement === tab && tab.getAttribute('aria-selected') === 'true';", target))
         ui.click('#settings-tab-global')
@@ -560,7 +618,71 @@ def set_global_team_default(ui, api, before, after, workspace_path=None):
               "!document.querySelector('#settings-dialog').open && document.activeElement.id === 'app-menu-btn'")
 
 
-def exercise(driver, api, endpoint, token, projects, a, b, model, config):
+def check_global_kb_entry(ui, *, write: bool, host: bool = False) -> None:
+    prefix = 'workbench.' if host else ''
+    category = 'Host category from an empty workbench' if host else 'Global entry permission check'
+    start = ui.js('return window.smokeObservations.rpc.length')
+    ui.click('#settings-tab-kb')
+    condition(ui, 'settings library tab opens global KB by default without granting itself access',
+              "document.querySelector('#settings-tab-kb').getAttribute('aria-selected') === 'true' && "
+              "document.querySelector('#settings-kb-scope').value === 'global' && "
+              "!document.querySelector('#settings-kb-refresh').disabled && "
+              "document.querySelector('#settings-kb-grants').textContent.includes('没有 global grant') && "
+              f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='{prefix}grant.list' && r.result) && "
+              f"!window.smokeObservations.rpc.slice({start}).some(r => r.method==='{prefix}grant.grant')")
+    ui.click('#settings-kb-grant-write' if write else '#settings-kb-grant-read')
+    condition(ui, 'explicit user grant is confirmed',
+              f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='{prefix}grant.grant' && r.result) && "
+              "document.querySelector('#settings-kb-status').textContent.includes('已授予全局资料') && "
+              "!document.querySelector('#settings-kb-refresh').disabled")
+    ui.click('#settings-kb-refresh')
+    condition(ui, 'explicit refresh reads authorized global metadata',
+              "document.querySelector('#settings-kb-summary').textContent.includes('global') && "
+              "!document.querySelector('#settings-kb-refresh').disabled")
+    if not host:
+        condition(ui, 'worker reads the category created before any workspace existed',
+                  f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='kb.category.list' && "
+                  "r.result?.categories?.some(c => c.name==='Host category from an empty workbench'))")
+    ui.type('#settings-kb-category-name', category)
+    ui.click('#settings-kb-category-create')
+    if write:
+        condition(ui, 'write-authorized workspace can create a global category',
+                  f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='{prefix}kb.category.create' && "
+                  "r.params.scope==='global' && r.result)")
+    else:
+        condition(ui, 'read-only global grant rejects the write and preserves the draft',
+                  "document.querySelector('#settings-kb-category-name').value === 'Global entry permission check' && "
+                  f"window.smokeObservations.rpc.slice({start}).some(r => r.method==='{prefix}kb.category.create' && "
+                  "r.params.scope==='global' && r.error?.data?.code==='kb_grant_denied')")
+
+
+def check_session_disk_usage(ui, state_dir, wid, sid, asset_bytes, control):
+    cursor, _ = ui.click_with_rpc_cursor(control)
+    response = base.wait_for('selected session storage response', lambda: ui.js(
+        "return window.smokeObservations.rpc.slice(arguments[0]).find(q => "
+        "q.method === 'session.disk_usage' && (q.result || q.error));", cursor))
+    usage = response.get('result', {})
+    journal_bytes = (state_dir / 'workers' / wid / 'sessions' / sid / 'events.jsonl').stat().st_size
+    expected = {'session_id': sid, 'journal_bytes': journal_bytes, 'referenced_asset_bytes': asset_bytes,
+                'referenced_asset_count': int(bool(asset_bytes)), 'referenced_assets_complete': True,
+                'runtime_assets_complete': True}
+    base.require(response['params']['session_id'] == sid and all(usage.get(k) == v for k, v in expected.items()),
+                 f'storage estimate must match the selected journal and original file: {usage} vs {expected}')
+    base.require(usage['runtime_asset_count'] > 0 and usage['runtime_asset_bytes'] > 0,
+                 'completed model turns must have directly stored assets')
+    base.require(usage['estimated_bytes'] == journal_bytes + asset_bytes + usage['runtime_asset_bytes']
+                 and 0 < usage['estimated_bytes'] < 1024 * 1024, 'sub-MiB total must include all three components')
+    asset_label = '不足 1 MiB' if asset_bytes else '0 MiB'
+    labels = ('估算合计 不足 1 MiB', '日志 不足 1 MiB',
+              f"附件与工具成果 {asset_label}（{expected['referenced_asset_count']} 个文件）",
+              f"模型与运行资产 不足 1 MiB（{usage['runtime_asset_count']} 个文件）")
+    base.wait_for('visible session storage estimate', lambda: ui.js(
+        "const status = document.querySelector('#session-disk-status');"
+        "return status.getClientRects().length > 0 && arguments[0].every(label => status.innerText.includes(label));", labels))
+    return usage
+
+
+def exercise(driver, api, endpoint, token, projects, a, b, model, config, state_dir):
     ui = Browser(driver, {})
     driver.set_window_rect(x=0, y=0, width=1440, height=960)
     driver.navigate(endpoint + '/')
@@ -595,6 +717,11 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
     })()""")
     base.require(not workspaces(api) and route(ui) == empty_route,
                  'global settings must work before any workspace is registered')
+    ui.menu_click('#settings-btn')
+    check_global_kb_entry(ui, write=True, host=True)
+    ui.click('#settings-close')
+    base.require(not workspaces(api) and route(ui) == empty_route,
+                 'using the shared library must not create a workspace')
     choose_project(ui, projects, a)
     base.wait_for('workspace A registered', lambda: len(workspaces(api)) == 1)
     aid = workspaces(api)[0]['id']
@@ -603,9 +730,8 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
                  'the top-level plus must leave the active route alone and create zero sessions')
     assert_sessions_in_branch(ui, aid, [])
     wa = api.rpc('workspace.get', workspace=aid)['workspace']
-    a_session = new_session(ui, api, aid)
+    a_session = new_session(ui, api, aid, expect_timestamped_title=True)
     assert_sessions_in_branch(ui, aid, [a_session])
-    a_hash = ui.js('return location.hash')
     base.require(route(ui) == (aid, a_session), 'deep link must carry both IDs')
     browse_project(ui, projects, b)
     temporary = projects.parent / 'elsewhere' / 'project-temporary'
@@ -669,6 +795,10 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
     base.require(api.rpc('session.state', {'session_id': a_session}, aid).get('active_run_id'),
                  'opening a session in B must not stop the running A turn')
     set_global_team_default(ui, api, True, False, b)
+    host_revision = api.rpc('workbench.settings.get')['revision']
+    open_global_team_default(ui, False, b, revision=host_revision)
+    check_global_kb_entry(ui, write=True)
+    ui.click('#settings-close')
     base.require(api.rpc('team.get', {'session_id': b_session}, bid)['enabled'] is True,
                  'changing the host default must not change an existing session')
     api.rpc('session.get', {'session_id': a_session}, bid, denied=True)
@@ -683,18 +813,60 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
     assert_sessions_in_branch(ui, aid, [a_session])
     assert_sessions_in_branch(ui, bid, [b_session])
     assert_no_flat_sessions(ui)
+    # Let the existing file.read produce one stored artifact in B.
+    scope_file = b / 'scope.txt'
+    scope_file.write_bytes(b'B_FILE_SENTINEL\n' * 2048)
     ui.type('#composer-input', 'synthetic read scope')
     ui.click('#send-btn')
     condition(ui, 'B tool reads only its own root',
               "document.querySelector('#transcript-list').textContent.includes('B_ROOT_CONFIRMED')")
     base.require(a_session != b_session and len(api.sessions(aid)) == len(api.sessions(bid)) == 1,
                  'the two session lists must not be joined')
+    disk_calls = "window.smokeObservations.rpc.filter(q => q.method === 'session.disk_usage')"
+    base.require(ui.js("return window.smokeObservations.rpc.some(q => q.method === 'session.submit') && "
+                       + disk_calls + ".length === 0;"), 'ordinary work must leave disk totals unread')
+    ui.panel('#management-panel')
+    source_bytes = scope_file.stat().st_size
+    check_session_disk_usage(ui, state_dir, bid, b_session, source_bytes, '#session-disk-usage > summary')
+    b_usage = check_session_disk_usage(ui, state_dir, bid, b_session, source_bytes, '#session-disk-refresh')
+    base.require(ui.js('return ' + disk_calls + '.map(q => q.params.session_id);') == [b_session, b_session],
+                 'opening and refreshing must make one request apiece for B')
     click_session(ui, aid, a_session)
     condition(ui, 'A draft restored', "document.querySelector('#composer-input').value === 'A isolated draft'")
     condition(ui, 'A final reply persisted and restored',
               "document.querySelector('#transcript-list').textContent.includes('A_FINISHED')")
-    open_global_team_default(ui, False, a)
+    ui.panel('#management-panel')
+    condition(ui, 'switch clears prior storage estimate', "!document.querySelector('#session-disk-usage').open && "
+              "document.querySelector('#session-disk-status').textContent === ''")
+    # Changing workers can navigate to a fresh document.
+    if not ui.js('return !!window.smokeObservations;'):
+        observe(ui)
+    a_usage = check_session_disk_usage(ui, state_dir, aid, a_session, 0, '#session-disk-usage > summary')
+    print(f"PASS: Firefox disk usage matched A and B journals ({a_usage['journal_bytes']}, {b_usage['journal_bytes']} B)"
+          f", B's {source_bytes} B file.read artifact and direct runtime assets "
+          f"({a_usage['runtime_asset_bytes']}, {b_usage['runtime_asset_bytes']} B)", flush=True)
+    ui.close_inspector()
+    open_global_team_default(ui, False, a, revision=host_revision)
+    check_global_kb_entry(ui, write=False)
     ui.click('#settings-close')
+    member = api.rpc('team.member.create', {'session_id': a_session, 'name': 'Native link',
+                                            'context': 'Read-only observation fixture.'}, aid)['id']
+    api.rpc('team.member.observe', {'session_id': b_session, 'member_id': member}, bid, denied=True)
+    ui.panel('#session-team-panel')
+    entry = f'.team-member-observe[data-member-id="{member}"]'
+    condition(ui, 'A exposes its registered member', f'!!document.querySelector({json.dumps(entry)})')
+    ui.click(entry)
+    member_hash = f'#workspace={aid}&session={a_session}&member={member}'
+    condition(ui, 'opening a member writes its scoped link', 'location.hash === ' + json.dumps(member_hash))
+    reload_session_document(ui)
+    condition(ui, 'workspace member link reloads the same read-only view and parent draft',
+              'location.hash === ' + json.dumps(member_hash)
+              + " && !!document.querySelector('#team-member-observer[open]')"
+              + " && document.querySelector('#team-observer-member').value === " + json.dumps(member)
+              + " && document.querySelector('#team-observer-status').textContent.includes('最新一页')"
+              + " && document.querySelector('#composer-input').value === 'A isolated draft'")
+    ui.click('#team-observer-close')
+    ui.click('#inspector-close')
     ui.click(workspace_row(aid) + ' button[data-workspace-manage]')
     base.wait_for('current branch management opens for A', lambda: ui.js(
         "return document.querySelector('#workbench-management-dialog')?.open && "
@@ -706,6 +878,12 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
     base.wait_for('management for a previously visited workspace opens for B', lambda: ui.js(
         "return document.querySelector('#workbench-management-dialog')?.open && "
         "document.querySelector('#workspace-lifecycle-id')?.textContent === arguments[0];", wb['workspace_id']))
+    ui.click('#workspace-lifecycle-kb')
+    condition(ui, 'B management opens its workspace knowledge base',
+              "document.querySelector('#settings-dialog').open && !document.querySelector('#settings-panel-kb').hidden"
+              " && document.querySelector('#settings-kb-scope').value === 'workspace' && !document.querySelector('#settings-kb-refresh').disabled")
+    base.require(route(ui) == (bid, b_session), 'reading B knowledge must preserve the selected workspace and session')
+    ui.click('#settings-close')
     ui.click('#workbench-management-close')
     click_session(ui, aid, a_session)
     condition(ui, 'A draft survives opening another branch management',
@@ -729,17 +907,7 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
     driver.switch_to_window(first)
     observe_scope(ui, aid, a_session)
 
-    driver.navigate(endpoint + '/' + a_hash)
-    observe_scope(ui, aid, a_session)
-    condition(ui, 'A history still visible after reload',
-              "document.querySelector('#transcript-list').textContent.includes('A_FINISHED')")
-    def transcript_stamps():
-        return ui.js("return Array.from(document.querySelectorAll('#transcript-list .msg-head time[datetime]'), "
-                     "node => [node.dateTime, node.parentElement.textContent]);")
-
-    stamps = transcript_stamps()
-    base.require(len(stamps) >= 2 and all(date and '序号 ' in label and ' UTC' in label for date, label in stamps),
-                 'durable conversation messages must expose both the timestamp and the stable sequence')
+    peer_reload = reload_workbench_session(ui, api, model, (aid, a_session), (bid, b_session))
     if ui.js("return document.querySelector('#inspector-toggle').getAttribute('aria-expanded') !== 'true'"):
         ui.click('#inspector-toggle')
     manage = '[data-panel-target=management-panel]'
@@ -759,12 +927,9 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config):
     condition(ui, 'edited title is visible on both chat and workspace session row',
               "document.querySelector('#chat-title').textContent === '人工核对标题' && "
               f"document.querySelector({json.dumps(row)})?.textContent.includes('人工核对标题')")
-    driver.navigate(endpoint + a_hash)
-    observe_scope(ui, aid, a_session)
-    condition(ui, 'operator title and history survive reload',
-              "document.querySelector('#chat-title').textContent === '人工核对标题' && "
-              "document.querySelector('#transcript-list').textContent.includes('A_FINISHED')")
-    base.require(transcript_stamps() == stamps, 'timestamps and sequence labels must be identical after reload')
+    renamed_reload = reload_workbench_session(ui, api, model, (aid, a_session), (bid, b_session))
+    base.require(renamed_reload == peer_reload,
+                 'renaming the selected session changed its transcript, stamps or peer workspace')
     base.require(ui.js("return !document.querySelector('#settings-workspace-dir, #workspace-dir-input, #workspace-settings-form') && "
                        "!Array.from(document.querySelectorAll('button')).some(b=>b.textContent.includes('下次启动目录'));"),
                  'legacy settings and top bar must not allow directory selection')
@@ -898,10 +1063,19 @@ def main():
                         default=base.ROOT / 'target/x86_64-unknown-linux-musl/debug/progressive-agent')
     parser.add_argument('--webui', type=Path)
     parser.add_argument('--firefox', type=Path, default=Path('/usr/bin/firefox'))
-    parser.add_argument('--headless-only', action='store_true', help='validate Native Core without WebUI or Firefox binaries')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--asset-sharing', action='store_true', help='exercise one-login asset sharing between two real workspace workers')
+    mode.add_argument('--worker-fault', action='store_true', help='only exercise isolation and recovery after an owned worker fault')
+    mode.add_argument('--headless-only', action='store_true', help='validate Native Core without WebUI or Firefox binaries')
     parser.add_argument('--fixture-root', type=Path,
                         help='create the isolated fixture under this existing directory inside the real home')
     args = parser.parse_args()
+    if not sys.platform.startswith('linux'):
+        parser.exit(2, 'The native workbench acceptance requires Linux. Run scripts/verify_local.py --profile portable for shared checks.\n')
+    if args.worker_fault:
+        from browser_smoke_workbench_worker_fault import FaultModel, WorkerPins, exercise_worker_fault
+        base.require(sys.platform == 'linux' and hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'),
+                     'worker fault mode requires Linux pidfd support')
     core = args.core.resolve(strict=True)
     if args.headless_only:
         executables = (core,)
@@ -917,6 +1091,8 @@ def main():
     signal.signal(signal.SIGALRM, base.interrupted)
     signal.setitimer(signal.ITIMER_REAL, base.TOTAL_DEADLINE)
     # The real account home, not the child HOME environment, is the default picker boundary.
+    import pwd
+
     home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=True)
     fixture_root = args.fixture_root.resolve(strict=True) if args.fixture_root else home
     base.require(fixture_root.is_dir() and fixture_root.is_relative_to(home),
@@ -932,17 +1108,30 @@ def main():
         (a / 'scope.txt').write_text('A_FILE_SENTINEL', encoding='utf-8')
         (b / 'scope.txt').write_text('B_FILE_SENTINEL', encoding='utf-8')
         (projects / 'escape').symlink_to(root / 'elsewhere', target_is_directory=True)
-        model = ThreadingHTTPServer(('127.0.0.1', 0), Model)
-        model.key = 'fixture-' + secrets.token_hex(12)
-        model.started, model.release = threading.Event(), threading.Event()
-        model.rejections = []
-        thread = threading.Thread(target=model.serve_forever, daemon=True)
-        thread.start()
-        token = 'workbench-' + secrets.token_hex(15)
-        config = private / 'base.toml'
-        put_core_config(config, model.server_port, private)
-        processes, driver, api = [], None, None
+        processes, browser_session, api, model_server = [], None, None, None
+        release = threading.Event()
+        worker_pins = WorkerPins() if args.worker_fault else None
         try:
+            model_server = base.FixtureServer(ThreadingHTTPServer(('127.0.0.1', 0), FaultModel if args.worker_fault else Model))
+            model = model_server.server
+            model.key = 'fixture-' + secrets.token_hex(12)
+            model.started, model.release = threading.Event(), release
+            model.rejections, model.requests = [], []
+            if args.worker_fault:
+                model.fault_arrivals = []
+                model.release_b = threading.Event()
+            model_server.start()
+            token = 'workbench-' + secrets.token_hex(15)
+            config = private / 'base.toml'
+            put_core_config(config, model.server_port, private)
+            if args.asset_sharing:
+                config.write_text(config.read_text().replace('profile = "open_ai"', 'profile = "open_ai"\nvision_enabled = true'), encoding='utf-8')
+                python=os.environ.get('PA_DOCUMENT_TEST_PYTHON')
+                if bool(python)!=bool(os.environ.get('PA_DOCUMENT_TEST_FIXTURES')):
+                    raise base.Failure('set both optional document fixture paths to test original PDF and Office uploads')
+                if python:
+                    with config.open('a',encoding='utf-8') as output:
+                        output.write('\n[tools]\ndocument_python = '+json.dumps(str(Path(python).absolute()))+'\n')
             const_env = {'PATH': base.PATH, 'HOME': str(private), 'TMPDIR': str(root)}
             core_env = {**const_env, 'PA_PROVIDER_API_KEY': model.key}
             gui_env = {**const_env, 'PA_DEBUG_UI_TOKEN': token}
@@ -954,18 +1143,53 @@ def main():
             def launch_core(state):
                 instance = base.OwnedProcess([str(core), '--config', str(config), '--workspace-state', str(state),
                                               '--workspace-allow-root', str(projects), '--workspace-allow-root', str(extra_root),
-                                              '--headless'], root, core_env)
-                processes.append(instance)
+                                              '--headless'], root, core_env, owned=processes)
                 endpoint = state / 'workspaces.sock'
                 base.wait_for('owned headless Core socket', lambda: check_native_endpoint(instance, endpoint))
                 base.require(instance.endpoint is None, 'headless Core must not start a WebUI listener')
                 return instance, endpoint
 
             def launch_gui(core_socket):
-                instance = base.OwnedProcess([str(webui), '--workbench-connect', str(core_socket), '--port', '0'], root, gui_env)
-                processes.append(instance)
+                instance = base.OwnedProcess([str(webui), '--workbench-connect', str(core_socket), '--port', '0'],
+                                             root, gui_env, owned=processes)
                 endpoint = base.wait_for('owned workbench listener', lambda: instance.ready(instance.endpoint))
                 return instance, endpoint, Api(endpoint, token)
+
+            def launch_browser():
+                with socket.socket() as reserved:
+                    reserved.bind(('127.0.0.1', 0))
+                    port = reserved.getsockname()[1]
+                base.write_profile(profile, downloads, port)
+                browser = base.OwnedProcess([str(firefox), '--headless', '--no-remote', '--profile', str(profile),
+                                             '--marionette'], root, {**const_env, 'MOZ_HEADLESS': '1'}, owned=processes)
+                base.wait_for('owned Firefox listener', lambda: browser.ready(browser.listening_port == port))
+                return browser, port
+
+            def browser_connection(port):
+                return base.MarionetteSession(Marionette(host='127.0.0.1', port=port, socket_timeout=12, startup_timeout=15))
+
+            if args.asset_sharing:
+                from browser_smoke_asset_download import exercise_asset_download
+                native, native_socket = launch_core(private / 'asset-state')
+                host, endpoint, api = launch_gui(native_socket)
+                browser, port = launch_browser()
+                browser_session = browser_connection(port)
+                driver = browser_session.start(pid=browser.pid, profile=profile)
+                result = exercise_asset_download(driver, api, endpoint, token, a, b, downloads, model)
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                return
+
+            if args.worker_fault:
+                state = private / 'fault'
+                native, native_socket = launch_core(state)
+                host, endpoint, api = launch_gui(native_socket)
+                browser, port = launch_browser()
+                browser_session = browser_connection(port)
+                driver = browser_session.start(pid=browser.pid, profile=profile)
+                with NativeApi(native_socket, native.pid) as native_api:
+                    exercise_worker_fault(driver, api, native_api, endpoint, token, model, core, native.pid,
+                                          root, state, a, b, config, worker_pins)
+                return
 
             defaults = root / 'd'
             defaults.mkdir()
@@ -975,17 +1199,16 @@ def main():
             sibling_project = defaults / 'second'
             default_project.mkdir()
             sibling_project.mkdir()
-            default_data = launcher / '.progressive-agent'
+            default_data = private / '.local' / 'state' / 'progressive-agent'
             default_socket = default_data / 'workspaces' / 'workspaces.sock'
 
             def start_default(headless):
                 if headless:
-                    instance = base.OwnedProcess([str(core), '--headless'], launcher, const_env)
+                    instance = base.OwnedProcess([str(core), '--headless'], launcher, const_env, owned=processes)
                 else:
                     ingress = json.dumps({'port': 0, 'bind': '127.0.0.1', 'token_env': 'PA_DEBUG_UI_TOKEN'})
                     instance = OwnedManagedCore([str(core)], launcher,
-                                                {**gui_env, 'PA_INGRESS_CONFIG_JSON': ingress})
-                processes.append(instance)
+                                                {**gui_env, 'PA_INGRESS_CONFIG_JSON': ingress}, owned=processes)
                 base.wait_for('default Core socket', lambda: check_native_endpoint(instance, default_socket))
                 return instance
 
@@ -1047,18 +1270,9 @@ def main():
                 return
 
             host, endpoint, api = launch_gui(native_socket)
-            with socket.socket() as reserved:
-                reserved.bind(('127.0.0.1', 0))
-                port = reserved.getsockname()[1]
-            base.write_profile(profile, downloads, port)
-            browser = base.OwnedProcess([str(firefox), '--headless', '--no-remote', '--profile', str(profile),
-                                         '--marionette'], root, {**const_env, 'MOZ_HEADLESS': '1'})
-            processes.append(browser)
-            base.wait_for('owned Firefox listener', lambda: browser.ready(browser.listening_port == port))
-            driver = Marionette(host='127.0.0.1', port=port, socket_timeout=12, startup_timeout=15)
-            caps = driver.start_session()
-            base.require(caps.get('moz:processID') == browser.pid and Path(caps['moz:profile']).resolve() == profile,
-                         'Marionette must address only the owned Firefox')
+            browser, port = launch_browser()
+            browser_session = browser_connection(port)
+            driver = browser_session.start(pid=browser.pid, profile=profile)
             default_managed = start_default(False)
             default_http = base.wait_for('ordinary no-config WebUI', lambda: default_managed.ready(default_managed.endpoint))
             driver.navigate(default_http + '/')
@@ -1077,9 +1291,9 @@ def main():
             local_project, local_sibling, local_config, local_socket = put_local_overlay_fixture(local_parent, webui, model)
             # Deliberately omit PA_PROVIDER_API_KEY and other provider inputs.
             # The default data directory is the fixture's only Provider source.
-            local_core = OwnedManagedCore([str(core), '--config', 'config/local.toml'], local_project, gui_env)
+            local_core = OwnedManagedCore([str(core), '--config', 'config/local.toml'],
+                                          local_project, gui_env, owned=processes)
             base.require(local_config.is_file(), 'the local layout must have a project-relative TOML')
-            processes.append(local_core)
             base.wait_for('local-layout Core socket', lambda: check_native_endpoint(local_core, local_socket))
             local_endpoint = base.wait_for('local-layout Core-managed Firefox endpoint', lambda: local_core.ready(local_core.endpoint))
             local_api = Api(local_endpoint, token)
@@ -1114,8 +1328,8 @@ def main():
                           f'allowed_roots = {json.dumps([str(projects), str(extra_root)])}\n'
                           f'[ingress]\ncommand = {json.dumps(str(webui))}\n{transport}'
                           '[ingress.config]\nport = 0\nbind = "127.0.0.1"\ntoken_env = "PA_DEBUG_UI_TOKEN"\n')
-            managed = OwnedManagedCore([str(core), '--config', str(config)], root, {**core_env, **gui_env})
-            processes.append(managed)
+            managed = OwnedManagedCore([str(core), '--config', str(config)], root,
+                                       {**core_env, **gui_env}, owned=processes)
             base.wait_for('configured Core socket', lambda: check_native_endpoint(managed, native_socket))
             endpoint = base.wait_for('configured Core-managed WebUI listener', lambda: managed.ready(managed.endpoint))
             with NativeApi(native_socket, managed.pid) as native_api:
@@ -1131,7 +1345,7 @@ def main():
             model.release.clear()
             fresh, fresh_socket = launch_core(private / 'fresh')
             host, endpoint, api = launch_gui(fresh_socket)
-            owned_sessions = exercise(driver, api, endpoint, token, projects, a, b, model, config)
+            owned_sessions = exercise(driver, api, endpoint, token, projects, a, b, model, config, fresh_socket.parent)
             with NativeApi(fresh_socket, fresh.pid) as native_api:
                 base.require({row['id'] for row in workspaces(native_api)} == set(owned_sessions),
                              'workspaces added in Firefox must be registered by the Core')
@@ -1140,19 +1354,34 @@ def main():
                                  'a Firefox-created session must appear in the same scoped headless API')
             print('PASS: Firefox empty workspace tree, row-plus sessions, retries, tool scope and archive')
         finally:
-            model.release.set()
-            if api:
-                with contextlib.suppress(Exception):
-                    api.post('/api/logout', {})
-            if driver:
-                with contextlib.suppress(Exception):
-                    driver.delete_session()
-            for process in reversed(processes):
-                process.stop()
-            model.shutdown()
-            model.server_close()
-            thread.join(timeout=3)
-    signal.setitimer(signal.ITIMER_REAL, 0)
+            previous_handlers = base.begin_smoke_cleanup()
+            try:
+                release.set()
+                if args.worker_fault and model_server is not None:
+                    model_server.server.release_b.set()
+                if api:
+                    with contextlib.suppress(Exception):
+                        api.post('/api/logout', {})
+                if browser_session is not None:
+                    with contextlib.suppress(Exception):
+                        browser_session.close()
+                try:
+                    cleanup_errors = base.stop_owned_processes(processes)
+                finally:
+                    try:
+                        if worker_pins is not None:
+                            worker_pins.close()
+                    finally:
+                        model_errors = model_server.close(join_timeout=3) if model_server is not None else []
+                if model_errors:
+                    diagnostic = 'workbench model fixture cleanup failed: ' + ', '.join(model_errors)
+                    if sys.exc_info()[0] is None and not cleanup_errors:
+                        raise base.Failure(diagnostic)
+                    print(diagnostic, file=sys.stderr)
+                base.require(not cleanup_errors, 'workbench owned process cleanup failed')
+            finally:
+                for sig, handler in previous_handlers.items():
+                    signal.signal(sig, handler)
 
 
 if __name__ == '__main__':

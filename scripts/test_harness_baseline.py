@@ -795,14 +795,15 @@ class UnitTests(unittest.TestCase):
             {"type": "audit.note", "payload": {"action": "other"}},
         ])
         self.assertEqual(rows, [{key: value for key, value in payload.items() if key != "action"}])
-        self.assertTrue(baseline.approval_validation(rows, [], 1)[0])
-        self.assertFalse(baseline.approval_validation([], [], 1)[0])
-        self.assertFalse(baseline.approval_validation(rows * 2, [], 2)[0])
-        self.assertFalse(baseline.approval_validation(rows, [{"approval_id": "human"}], 1)[0])
+        expected = ["workspace_builtin_policy"]
+        self.assertTrue(baseline.approval_validation(rows, [], expected)[0])
+        self.assertFalse(baseline.approval_validation([], [], expected)[0])
+        self.assertFalse(baseline.approval_validation(rows * 2, [], expected * 2)[0])
+        self.assertFalse(baseline.approval_validation(rows, [{"approval_id": "human"}], expected)[0])
         for changes in ({"source": "ai"}, {"source": "human"}, {"decision": "deny"},
                         {"category": "workspace_sandbox_policy"}, {"plan_hash": "invalid"}):
             with self.subTest(changes=changes):
-                self.assertFalse(baseline.approval_validation([{**rows[0], **changes}], [], 1)[0])
+                self.assertFalse(baseline.approval_validation([{**rows[0], **changes}], [], expected)[0])
 
     def test_wait_task_denies_unexpected_human_approval(self) -> None:
         task = baseline.load_manifest(MANIFEST)["tasks"][0]
@@ -1402,7 +1403,7 @@ class LoopbackTests(unittest.TestCase):
         manifest = baseline.load_manifest(MANIFEST)
         task = manifest["tasks"][0]
         cases = (
-            ("within budget", {"max_requests": 2, "max_tokens": 100_000}, 2, False),
+            ("within budget", {"max_requests": 5, "max_tokens": 100_000}, 5, False),
             ("request limit", {"max_requests": 1, "max_tokens": 100_000}, 1, True),
             ("token reservation limit", {"max_requests": 2, "max_tokens": 4097}, 0, True),
         )
@@ -1483,30 +1484,36 @@ class LoopbackTests(unittest.TestCase):
                     self.assertFalse(task_report["claims"]["real_account_used"])
                     self.assertTrue(task_report["usage"]["synthetic"])
                     writes = len(task["write_order"])
+                    if task["id"] == "single-file-fix":
+                        calls, approvals = 4, 3
+                        self.assertEqual(task_report["loopback"]["original_test"], {
+                            "command": task["test_command"], "model_observed_exit_codes": [1, 0]})
+                    else:
+                        calls = approvals = writes
                     expected_usage = {
-                        "single-file-fix": {"prompt_tokens": 233, "completion_tokens": 13, "total_tokens": 246},
+                        "single-file-fix": {"prompt_tokens": 665, "completion_tokens": 40, "total_tokens": 705},
                         "cross-file-edit": {"prompt_tokens": 366, "completion_tokens": 21, "total_tokens": 387},
                     }[task["id"]]
-                    self.assertEqual(task_report["usage"]["requests"], writes + 1)
+                    self.assertEqual(task_report["usage"]["requests"], calls + 1)
                     self.assertEqual(task_report["usage"]["totals"], expected_usage)
                     self.assertEqual(task_report["usage"]["by_purpose"]["main"], {
-                        "requests": writes + 1, "usage": expected_usage,
+                        "requests": calls + 1, "usage": expected_usage,
                     })
                     self.assertTrue(task_report["quality"]["usage_fixture_validation"]["ok"])
                     self.assertTrue(task_report["quality"]["event_validation"]["ok"])
                     self.assertTrue(task_report["quality"]["replay_validation"]["ok"])
                     self.assertTrue(task_report["quality"]["approval_validation"]["ok"])
-                    self.assertEqual(task_report["approvals"], writes)
-                    self.assertEqual(len(task_report["approval_records"]), writes)
+                    self.assertEqual(task_report["approvals"], approvals)
+                    self.assertEqual(len(task_report["approval_records"]), approvals)
                     self.assertTrue(all(record["source"] == "policy" and record["decision"] == "allow"
                                         for record in task_report["approval_records"]))
                     self.assertEqual(task_report["unexpected_human_denials"], [])
                     self.assertEqual(task_report["usage"]["by_purpose"]["auto_approval"]["requests"], 0)
                     self.assertEqual(task_report["evidence"]["event_types"].get("approval.requested", 0), 0)
                     self.assertEqual(task_report["evidence"]["event_types"].get("approval.decided", 0), 0)
-                    self.assertEqual(task_report["evidence"]["event_types"]["request.snapshot"], writes + 1)
-                    self.assertEqual(task_report["evidence"]["event_types"]["model.response"], writes + 1)
-                    self.assertEqual(task_report["evidence"]["event_types"]["tool.result"], writes)
+                    self.assertEqual(task_report["evidence"]["event_types"]["request.snapshot"], calls + 1)
+                    self.assertEqual(task_report["evidence"]["event_types"]["model.response"], calls + 1)
+                    self.assertEqual(task_report["evidence"]["event_types"]["tool.result"], calls)
                     timing = task_report["timing"]
                     phases = timing["phases_ms"]
                     self.assertGreater(phases["submit_and_wait"], 0)

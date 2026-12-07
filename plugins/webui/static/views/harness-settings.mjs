@@ -3,10 +3,9 @@
 import {el} from '../renderers/safe.mjs';
 import {$,status} from './dom.mjs';
 import {describeSkillConfiguration} from './skills.mjs';
+import {context,current as currentSession,HARNESS_CAPABILITIES,displayedHarnessCapabilities,harnessSupported,ingressDomain,ingressOperationSupported,hasGlobalOrScopedCapability,hasScopedCapability} from '../state.mjs';
+import {callGlobalOrScopedRpc,isRevisionConflict} from '../rpc.mjs';
 
-export const HARNESS_CAPABILITIES = Object.freeze([
-  'harness.settings.get', 'harness.settings.save', 'harness.settings.reset',
-]);
 export const PROMPT_MAX_BYTES = 128 * 1024;
 const ID_PATTERN = /^[A-Za-z0-9_. -]+$/;
 const ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
@@ -35,34 +34,6 @@ function skillExtraRows(skills) {
   }));
 }
 
-export function hasHostCapability(state, method) {
-  return !!state?.authenticated && state?.workbench === true
-    && state?.hostCapabilities?.has?.('workbench.' + method) === true;
-}
-export function hasScopedCapability(state, method) {
-  return !!state?.authenticated && !(state?.workbench && !state?.workspaceId)
-    && state?.capabilities?.has?.(method) === true;
-}
-export function hasHostCapabilities(state, methods) {
-  return methods.every(method => hasHostCapability(state, method));
-}
-export function hasGlobalOrScopedCapabilities(state, methods) {
-  return hasHostCapabilities(state, methods)
-    || methods.every(method => hasScopedCapability(state, method));
-}
-export function hasGlobalOrScopedCapability(state, method) {
-  return hasHostCapability(state, method) || hasScopedCapability(state, method);
-}
-export function callGlobalOrScopedRpc(state, rpc, method, params = {}, timeout, domainMethods = [method]) {
-  if (hasHostCapabilities(state, domainMethods) && typeof rpc?.host === 'function') {
-    return rpc.host('workbench.' + method, params, timeout);
-  }
-  return rpc.call(method, params, timeout);
-}
-
-export function harnessSupported(state) {
-  return hasGlobalOrScopedCapabilities(state, HARNESS_CAPABILITIES);
-}
 function plain(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
 function textOf(value, fallback = '') { return typeof value === 'string' ? value : value === undefined || value === null ? fallback : String(value); }
 function intText(value, fallback) {
@@ -188,6 +159,12 @@ export function fromHarnessResponse(response) {
   };
 }
 
+function promptValue(item) {
+  if (!item || item.mode === 'inherit') return null;
+  if (item.mode === 'empty') return '';
+  return textOf(item.text);
+}
+
 export function toHarnessSettings(draft) {
   const original = plain(draft.original) ? draft.original : {};
   const originalRuntime = plain(original.runtime) ? original.runtime : {};
@@ -202,12 +179,6 @@ export function toHarnessSettings(draft) {
       env_allowlist: envList(executor.envText),
     };
   }
-  const promptValue = level => {
-    const item = draft.prompts?.[level] ?? {mode: 'inherit', text: ''};
-    if (item.mode === 'inherit') return null;
-    if (item.mode === 'empty') return '';
-    return textOf(item.text);
-  };
   const runtime = draft.runtime ?? {};
   const compaction = runtime.compaction ?? {};
   const compactionPayload = {
@@ -278,7 +249,7 @@ export function toHarnessSettings(draft) {
   }
   const prompts = {
     ...(plain(original.prompts) ? clone(original.prompts) : {}),
-    global: promptValue('global'), workspace: promptValue('workspace'),
+    global: promptValue(draft.prompts?.global), workspace: promptValue(draft.prompts?.workspace),
   };
   const tools = {
     ...(plain(original.tools) ? clone(original.tools) : {}),
@@ -479,12 +450,6 @@ export function toolsChanged(draft, response) {
   if (!plain(draft) || !plain(response?.effective)) return false;
   return canonicalTools(toHarnessSettings(draft).tools) !== canonicalTools(response.effective.tools);
 }
-export function isRevisionConflict(error) {
-  // CONFLICT also covers domain validation failures (for example an invalid
-  // default 服务商/model). Only a domain-specific revision code proves CAS.
-  const code = error?.data?.code;
-  return typeof code === 'string' && code.endsWith('_revision_mismatch');
-}
 function fallbackOnError(error, target) {
   status(target, String(error?.message ?? error).slice(0, 700) + '；没有自动重试。', 'is-error');
 }
@@ -507,8 +472,11 @@ function ingressText(readOnly) {
 
 export function createHarnessView(state, {rpc, onError = fallbackOnError, onStatus = (text, kind) => status('settings-status', text, kind),
   onDirty = () => {}, onBusyChange = () => {}, onRender = () => {}} = {}) {
-  let response = null, draft = null, loaded = false, dirty = false, busy = null, requestSequence = 0, revision = null;
-  let runtimeUnlocked = false, runtimeDirty = false;
+  let response = null, draft = null, loaded = false, busy = null, requestSequence = 0, revision = null;
+  let runtimeUnlocked = false, runtimeDirty = false, nonRuntimeDirty = false;
+  let runtimeBaseline = null, nonRuntimeBaseline = null;
+  const nonRuntimeSignature = draft => JSON.stringify([promptValue(draft.prompts.global), promptValue(draft.prompts.workspace), draft.tools]);
+  const isDirty = () => runtimeDirty || nonRuntimeDirty;
   const runtimeFields = [], skillExtraControls = [];
   const runtimeToggle = $('settings-runtime-edit-toggle');
   const expandedExecutors = new Set();
@@ -516,7 +484,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   const doc = globalThis.document;
   const callGlobalOrScoped = (method, params, timeout) => callGlobalOrScopedRpc(state, rpc, method, params, timeout, HARNESS_CAPABILITIES);
   const setStatus = (text, kind) => onStatus(text, kind);
-  function notify() { renderRuntimeEditing(); onBusyChange(); onDirty(dirty); }
+  function notify() { renderRuntimeEditing(); onBusyChange(); onDirty(isDirty()); }
   const SCHEMA_FIELD_IDS = {
     ...Object.fromEntries(Object.entries(REMINDER_FIELDS).map(([field, {id}]) => ['runtime.' + field, id])),
     'runtime.max_steps': 'settings-runtime-max-steps',
@@ -565,8 +533,9 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   function current(request) { return request === requestSequence && state.authenticated; }
   function markDirty(runtime = false) {
     if (!draft) return;
-    if (runtime) runtimeDirty = true;
-    dirty = true; onDirty(true);
+    if (runtime) runtimeDirty = JSON.stringify(draft.runtime) !== runtimeBaseline;
+    else nonRuntimeDirty = nonRuntimeSignature(draft) !== nonRuntimeBaseline;
+    onBusyChange(); onDirty(isDirty());
   }
   function canUnlockRuntime() { return loaded && !busy && harnessSupported(state); }
   function runtimeEditable() { return runtimeUnlocked && canUnlockRuntime(); }
@@ -705,8 +674,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   function restoreBuiltin(level) {
     if (!draft || busy) return;
     draft.prompts[level] = {mode: 'inherit', text: ''};
-    dirty = true; onDirty(true); renderPrompt(level);
-    setStatus(level === 'global'
+    markDirty(); renderPrompt(level);
+    setStatus(!nonRuntimeDirty ? '' : level === 'global'
       ? '已选择全局使用内置提示；点击“保存提示词”后生效。'
       : '已选择工作区跟随全局提示；点击“保存提示词”后生效。');
   }
@@ -902,8 +871,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   const SKILLS_CATALOG = 'session.skills', SKILLS_READ = 'session.skills.read';
   const SKILL_SOURCE_LABELS = {user: '用户', project: '项目'};
   const SKILL_SOURCE_STATE_LABELS = {available: '可读', missing: '目录不存在', invalid: '目录不可用'};
-  let skillsSnapshot = null, skillsSnapshotSession = null, skillsBusy = false, skillsSequence = 0;
-  const skillsBodies = new Map(), skillsBodyBusy = new Set();
+  // A replacement catalog owns fresh bodies and pending reads, even for the same skill IDs.
+  let skillsScope = null, skillsView = null, catalogRead = null;
   const skillSourceLabel = source => Object.hasOwn(SKILL_SOURCE_LABELS, source)
     ? SKILL_SOURCE_LABELS[source] + '（' + source + '）'
     : String(source ?? '未知来源');
@@ -911,18 +880,12 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const id = state?.session?.id;
     return typeof id === 'string' && id ? id : null;
   }
-  function skillsCatalogSupported() {
-    return state?.authenticated === true && !(state?.workbench && !state?.workspaceId) && state.capabilities?.has?.(SKILLS_CATALOG) === true;
-  }
-  function skillsReadSupported() {
-    return state?.authenticated === true && !(state?.workbench && !state?.workspaceId) && state.capabilities?.has?.(SKILLS_READ) === true;
-  }
-  function skillsNote() {
+  const skillsSupported = method => state?.authenticated === true && hasScopedCapability(state, method);
+  function skillsNote(session, canList, view) {
     if (state?.workbench && !state?.workspaceId) return '请先在左侧打开工作区并选择会话，再读取该会话实际加载的技能快照；上方全局技能目录与停用列表可直接编辑。';
-    if (!skillsCatalogSupported()) return '当前 Core 未声明 session.skills；界面无法列出已加载技能。升级 Core 后可只读查看。';
-    const session = skillsSession();
+    if (!canList) return '当前 Core 未声明 session.skills；界面无法列出已加载技能。升级 Core 后可只读查看。';
     if (!session) return '先在左侧选择一个会话，再读取 Core 为该会话实际加载的技能来源、列表与正文。只读快照；不执行脚本，也不改变 /skill 选择。';
-    if (!skillsSnapshot || skillsSnapshotSession !== session) return '读取会话「' + session + '」实际加载的技能来源、列表与正文。只读快照；不改变 /skill 选择，不执行脚本。';
+    if (!view) return '读取会话「' + session + '」实际加载的技能来源、列表与正文。只读快照；不改变 /skill 选择，不执行脚本。';
     return '会话「' + session + '」的技能快照；「来源」「已加载」只反映本次读取，尚未发出的请求不受影响。';
   }
   function renderSkillSources(snapshot) {
@@ -947,7 +910,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       return item;
     }));
   }
-  function renderSkillEntries(snapshot) {
+  function renderSkillEntries(view) {
+    const {snapshot, bodies, pending} = view;
     const section = $('settings-skills-entries-section'), host = $('settings-skills-entries');
     if (!section || !host) return;
     const catalog = plain(snapshot?.catalog) ? snapshot.catalog : null;
@@ -969,6 +933,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       host.append(el(doc, 'li', 'empty', '没有可展示的技能。检查来源目录下是否存在 <name>/SKILL.md。'));
       return;
     }
+    const canRead = skillsSupported(SKILLS_READ);
     for (const entry of entries) {
       const id = textOf(entry?.id), name = textOf(entry?.name), source = textOf(entry?.source);
       const item = el(doc, 'li', 'settings-skill-loaded');
@@ -983,8 +948,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       if (description) meta.push(description);
       if (Number.isSafeInteger(entry?.bytes)) meta.push(entry.bytes + ' 字节');
       item.append(el(doc, 'p', 'hint', meta.join(' · ')));
-      const body = skillsBodies.get(id);
-      if (!skillsReadSupported()) {
+      const body = bodies.get(id);
+      if (!canRead) {
         item.append(el(doc, 'p', 'hint', '当前 Core 未声明 session.skills.read；只能查看名称与描述。'));
       } else if (body) {
         item.append(el(doc, 'pre', 'settings-prompt-view settings-skill-body', body));
@@ -993,8 +958,12 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       const button = el(doc, 'button', '', body ? '收起正文' : '查看正文');
       button.type = 'button';
       button.id = 'settings-skill-body-' + id;
-      button.disabled = !skillsReadSupported() || skillsBodyBusy.has(id);
-      button.onclick = () => body ? (skillsBodies.delete(id), renderSkillEntries(snapshot)) : void loadSkillBody(id);
+      button.disabled = !canRead || pending.has(id);
+      button.onclick = () => {
+        if (view !== skillsView || !view.current()) return;
+        if (body) { bodies.delete(id); renderSkillEntries(view); }
+        else void loadSkillBody(view, id);
+      };
       actions.append(button);
       item.append(actions);
       host.append(item);
@@ -1004,61 +973,77 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       if (again && doc?.activeElement !== again) again.focus?.();
     }
   }
+  function discardStaleSkills() {
+    if (!skillsScope || skillsScope()) return false;
+    skillsScope = skillsView = catalogRead = null;
+    setSkillStatus('');
+    return true;
+  }
   function renderLoadedSkills() {
+    discardStaleSkills();
     const refresh = $('settings-skills-loaded-refresh');
-    const snapshot = skillsSnapshotSession === skillsSession() ? skillsSnapshot : null;
+    const session = skillsSession(), canList = skillsSupported(SKILLS_CATALOG);
+    const view = skillsView, skillsBusy = catalogRead !== null;
     if (refresh) {
-      refresh.disabled = !skillsCatalogSupported() || !skillsSession() || skillsBusy;
+      refresh.disabled = !canList || !session || skillsBusy;
       refresh.textContent = skillsBusy ? '正在读取…' : '读取当前会话技能';
     }
-    setText('settings-skills-loaded-note', skillsNote());
-    if (!snapshot) {
+    setText('settings-skills-loaded-note', skillsNote(session, canList, view));
+    if (!view) {
+      for (const id of ['settings-skills-sources', 'settings-skills-entries', 'settings-skills-selection']) setText(id, '');
       setHidden('settings-skills-sources-section', true);
       setHidden('settings-skills-entries-section', true);
       return;
     }
-    renderSkillSources(snapshot);
-    renderSkillEntries(snapshot);
+    renderSkillSources(view.snapshot);
+    renderSkillEntries(view);
   }
   async function loadSkillCatalog({quiet = false} = {}) {
     const session = skillsSession();
-    if (!skillsCatalogSupported() || !session || skillsBusy) return;
-    const request = ++skillsSequence;
-    skillsBusy = true; renderLoadedSkills(); if (!quiet) setSkillStatus('正在读取技能快照… 不会自动重试。');
+    if (!skillsSupported(SKILLS_CATALOG) || !session || catalogRead?.()) return;
+    discardStaleSkills();
+    const ctx = context(state), connection = state.connectionEpoch, workspace = state.workspaceId;
+    const here = () => currentSession(state, ctx) && state.connectionEpoch === connection && state.workspaceId === workspace;
+    skillsScope = catalogRead = here;
+    renderLoadedSkills(); if (!quiet) setSkillStatus('正在读取技能快照… 不会自动重试。');
     try {
       const result = await rpc.call(SKILLS_CATALOG, {session_id: session});
-      if (request !== skillsSequence || !state.authenticated) return;
-      skillsSnapshot = plain(result) ? result : null;
-      skillsSnapshotSession = session;
-      skillsBodies.clear();
+      if (catalogRead !== here || !here() || !skillsSupported(SKILLS_CATALOG)) return;
+      skillsView = plain(result) ? {snapshot: result, current: here, bodies: new Map(), pending: new Set()} : null;
       setSkillStatus('已读取会话技能快照。', 'is-ok');
     } catch (error) {
-      if (request === skillsSequence) {
+      if (catalogRead === here && here() && skillsSupported(SKILLS_CATALOG)) {
         setSkillStatus('读取技能失败：' + String(error?.message ?? error).slice(0, 240) + '；没有自动重试。', 'is-error');
       }
     } finally {
-      if (request === skillsSequence) { skillsBusy = false; renderLoadedSkills(); }
+      if (catalogRead === here) {
+        catalogRead = null;
+        if (here()) renderLoadedSkills();
+      }
     }
   }
-  async function loadSkillBody(id) {
+  async function loadSkillBody(view, id) {
     const session = skillsSession();
-    if (!skillsReadSupported() || !session || !id || skillsBodyBusy.has(id)) return;
-    skillsBodyBusy.add(id); renderLoadedSkills();
+    if (!skillsSupported(SKILLS_READ) || !session || !id || view.pending.has(id)) return;
+    const live = () => view === skillsView && view.current() && skillsSupported(SKILLS_READ);
+    view.pending.add(id); renderLoadedSkills();
     try {
       const result = await rpc.call(SKILLS_READ, {session_id: session, id});
+      if (!live() || result?.content?.id !== id) return;
       const content = textOf(result?.content?.content);
-      if (skillsSnapshotSession === session && result?.content?.id === id && content) skillsBodies.set(id, content);
+      if (content) view.bodies.set(id, content);
       setSkillStatus(content ? '已读取 ' + id + ' 的正文。' : '该技能没有可展示的正文。', 'is-ok');
     } catch (error) {
-      setSkillStatus('读取 ' + id + ' 失败：' + String(error?.message ?? error).slice(0, 240) + '；没有自动重试。', 'is-error');
+      if (live()) setSkillStatus('读取 ' + id + ' 失败：' + String(error?.message ?? error).slice(0, 240) + '；没有自动重试。', 'is-error');
     } finally {
-      skillsBodyBusy.delete(id); renderLoadedSkills();
+      view.pending.delete(id);
+      if (skillsView === view && view.current()) renderLoadedSkills();
     }
   }
   const skillsRefresh = $('settings-skills-loaded-refresh');
   if (skillsRefresh) skillsRefresh.onclick = () => void loadSkillCatalog();
   const skillsDetails = $('settings-skills-advanced');
-  if (skillsDetails) skillsDetails.ontoggle = () => { if (skillsDetails.open && !skillsSnapshot) void loadSkillCatalog({quiet: true}); };
+  if (skillsDetails) skillsDetails.ontoggle = () => { if (skillsDetails.open && !skillsView?.current()) void loadSkillCatalog({quiet: true}); };
   function renderSystem() {
     setText('settings-system-source', sourceLabel(response?.source));
     setText('settings-system-file', typeof response?.file === 'string' && response.file ? response.file : '不可得');
@@ -1078,8 +1063,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const caps = $('settings-system-capabilities');
     if (caps) {
       const wasOpen = (caps.querySelector?.('details') ?? caps.children?.find?.(child => child.tagName === 'DETAILS'))?.open === true;
-      const useHost = hasHostCapabilities(state, HARNESS_CAPABILITIES);
-      const supported = HARNESS_CAPABILITIES.filter(cap => useHost ? hasHostCapability(state, cap) : hasScopedCapability(state, cap));
+      const supported = displayedHarnessCapabilities(state);
       const labels = ['读取设置', '保存设置', '恢复启动配置'];
       caps.textContent = supported.map(cap => labels[HARNESS_CAPABILITIES.indexOf(cap)]).join(' · ') || '不可得';
       if (supported.length) {
@@ -1192,8 +1176,11 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   }
   function applyResponse(result, retainedRuntime = null) {
     response = result; draft = fromHarnessResponse(result); loaded = true; expandedExecutors.clear();
+    runtimeBaseline = JSON.stringify(draft.runtime);
+    nonRuntimeBaseline = nonRuntimeSignature(draft);
     if (retainedRuntime) draft.runtime = retainedRuntime;
-    dirty = runtimeDirty = retainedRuntime !== null;
+    runtimeDirty = retainedRuntime !== null && JSON.stringify(retainedRuntime) !== runtimeBaseline;
+    nonRuntimeDirty = false;
     revision = Number.isSafeInteger(result.revision) && result.revision >= 0 ? result.revision : null;
     applySchema(result.schema); render(); notify();
   }
@@ -1333,10 +1320,10 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     if (draft) renderExecutors();
   }
   function clear() {
-    requestSequence++; busy = null; response = null; draft = null; loaded = false; dirty = false; revision = null; expandedExecutors.clear();
-    runtimeUnlocked = runtimeDirty = false;
-    skillsSequence++; skillsBusy = false; skillsSnapshot = null; skillsSnapshotSession = null;
-    skillsBodies.clear(); skillsBodyBusy.clear();
+    requestSequence++; busy = null; response = null; draft = null; loaded = false; revision = null; expandedExecutors.clear();
+    runtimeUnlocked = runtimeDirty = nonRuntimeDirty = false;
+    runtimeBaseline = nonRuntimeBaseline = null;
+    skillsScope = skillsView = catalogRead = null;
     setSkillStatus('');
     for (const id of ['settings-reminders-managed', 'settings-clock-notice', 'settings-progress-reminders']) setHidden(id, true);
     renderSkills();
@@ -1357,18 +1344,21 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   if (detectedRefresh) detectedRefresh.onclick = () => void refreshDetectedExecutors();
   renderRuntimeEditing();
   return {render, renderSystem, renderSkillDiagnostics, load, save, reset, clear, collapseDetails, refreshDetectedExecutors,
-    toggleRuntimeEditing, lockRuntime: () => setRuntimeUnlocked(false), isRuntimeUnlocked: () => runtimeUnlocked,
+    toggleRuntimeEditing, lockRuntime: () => {
+      setRuntimeUnlocked(false);
+      // Settings sync locks Runtime on connection changes, too.
+      if (discardStaleSkills()) renderLoadedSkills();
+    }, isRuntimeUnlocked: () => runtimeUnlocked,
     isDetectedSupported: () => executorDiscoverySupported(state),
-    isLoaded: () => loaded, isDirty: () => dirty,
+    isLoaded: () => loaded, isDirty,
+    hasChangesToSave: () => nonRuntimeDirty || (runtimeUnlocked && runtimeDirty)
+      || (Array.isArray(response?.warnings) && response.warnings.includes('settings_file_invalid')),
     isBusy: () => busy !== null, draft: () => draft, response: () => response};
 }
 
 // ---------------------------------------------------------------------------
 // Editable ingress / plugin startup settings (restart-only). The form edits the
 // full persisted ingress object; current process args/env values stay hidden.
-export const INGRESS_CAPABILITIES = Object.freeze([
-  'ingress.settings.get', 'ingress.settings.save', 'ingress.settings.reset',
-]);
 const INGRESS_WARNINGS = Object.freeze({
   ingress_settings_file_invalid: '插件设置文件无效，已回退到启动配置。',
   ingress_settings_file_insecure: '插件设置文件权限或链接不安全，已忽略。',
@@ -1376,22 +1366,6 @@ const INGRESS_WARNINGS = Object.freeze({
   ingress_settings_file_unreadable: '插件设置文件无法读取，已回退到启动配置。',
   ingress_settings_file_reserved_environment: '含保留环境变量名的旧插件设置已被忽略。若旧覆盖仍存在，可保存新的设置替换它，或恢复启动配置将其删除。',
 });
-function ingressDomain(state) {
-  if (hasHostCapabilities(state, INGRESS_CAPABILITIES)) return 'host';
-  if (INGRESS_CAPABILITIES.every(cap => hasScopedCapability(state, cap))) return 'scoped';
-  if (hasHostCapability(state, 'ingress.settings.get')) return 'host';
-  if (hasScopedCapability(state, 'ingress.settings.get')) return 'scoped';
-  return null;
-}
-export function ingressSupported(state) {
-  return ingressDomain(state) !== null;
-}
-export function ingressOperationSupported(state, operation) {
-  const domain = ingressDomain(state);
-  if (!domain) return false;
-  const method = 'ingress.settings.' + operation;
-  return domain === 'host' ? hasHostCapability(state, method) : hasScopedCapability(state, method);
-}
 const INGRESS_FIELD_LABELS = {name:'插件名称', command:'启动命令', args:'启动参数', cwd:'工作目录', env_allowlist:'环境变量白名单', startup_timeout_ms:'启动超时', shutdown_timeout_ms:'关闭超时', restart_attempts:'重试次数', config:'插件配置'};
 export function ingressFieldLabel(field) { return Object.hasOwn(INGRESS_FIELD_LABELS, field) ? INGRESS_FIELD_LABELS[field] : '未知字段'; }
 export function ingressWarningText(code) {
@@ -1515,10 +1489,19 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
   onStatus = (text, kind) => status('settings-status', text, kind),
   onDirty = () => {}, onBusyChange = () => {}} = {}) {
   const doc = globalThis.document;
-  const callGlobalOrScoped = (method, params, timeout) => ingressDomain(state) === 'host' && typeof rpc?.host === 'function'
-    ? rpc.host('workbench.' + method, params, timeout)
-    : rpc.call(method, params, timeout);
-  let response = null, draft = null, loaded = false, dirty = false, busy = null, sequence = 0;
+  // A revision and its draft belong to the endpoint that served the read.
+  let owner = null;
+  function readSource() {
+    const domain = ingressDomain(state);
+    return domain === 'scoped' && state.workbench ? 'workspace:' + state.workspaceId : domain;
+  }
+  function syncSource() {
+    if (owner === null || owner === readSource()) return false;
+    clear();
+    setStatus('插件设置的读取来源已变更；旧草稿和版本已清除，请重新读取。');
+    return true;
+  }
+  let response = null, draft = null, baseline = null, loaded = false, dirty = false, busy = null, sequence = 0;
   const fieldIds = {
     name: 'settings-ingress-name', command: 'settings-ingress-command', argsJson: 'settings-ingress-args',
     cwd: 'settings-ingress-cwd', envText: 'settings-ingress-env',
@@ -1528,14 +1511,18 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
   };
   const setValue = (id, value) => { const node = $(id); if (node && node.value !== String(value)) node.value = String(value); };
   const setText = (id, value) => { const node = $(id); if (node) node.textContent = value; };
-  function current(request) { return request === sequence && state.authenticated; }
+  function current(request) { return request === sequence && owner !== null && !syncSource(); }
   function notify() { onBusyChange(); onDirty(dirty); }
   function setStatus(text, kind = '') { onStatus(text, kind); }
-  function markDirty() { if (!draft || busy) return; dirty = true; notify(); }
   function bind() {
     for (const [key, id] of Object.entries(fieldIds)) {
       const node = $(id); if (!node) continue;
-      node.oninput = () => { if (!draft || busy) return; draft[key] = node.value; markDirty(); };
+      node.oninput = () => {
+        if (!draft || busy) return;
+        draft[key] = node.value;
+        dirty = Object.keys(draft).some(field => draft[field] !== baseline[field]);
+        notify();
+      };
     }
   }
   function renderCurrent() {
@@ -1584,28 +1571,49 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
   }
   function apply(result) {
     response = fromIngressResponse(result);
-    draft = ingressDraftFrom(response);
+    baseline = ingressDraftFrom(response);
+    draft = {...baseline};
     loaded = true; dirty = false; render(); notify();
   }
-  async function load() {
-    if (!ingressSupported(state) || busy) return;
-    busy = 'load'; notify(); setStatus('正在读取插件启动设置… 不会自动重试。');
+  async function send(operation, params, pending, success, failed = error => onError(error, 'settings-status')) {
     const request = ++sequence;
+    busy = operation; notify(); setStatus(pending);
     try {
-      const result = await callGlobalOrScoped('ingress.settings.get', {});
+      // Recheck after confirmation/notifications, then dispatch only to the bound source.
+      if (!current(request)) return;
+      if (operation !== 'get' && !ingressOperationSupported(state, operation)) {
+        setStatus('插件设置写入能力已变更；请求未发送。', 'is-error'); return;
+      }
+      const method = 'ingress.settings.' + operation;
+      const result = owner === 'host' ? await rpc.host('workbench.' + method, params) : await rpc.call(method, params);
       if (!current(request)) return;
       apply(result);
-      setStatus('已读取插件设置；当前进程信息只读，参数与环境变量值不显示。', 'is-ok');
-    } catch (error) { if (current(request)) onError(error, 'settings-status'); }
+      setStatus(success, 'is-ok');
+    } catch (error) { if (current(request)) failed(error); }
     finally { if (current(request)) { busy = null; notify(); } }
+  }
+  async function load() {
+    syncSource();
+    if (busy) return;
+    owner = readSource();
+    if (!owner) return;
+    return send('get', {}, '正在读取插件启动设置… 不会自动重试。',
+      '已读取插件设置；当前进程信息只读，参数与环境变量值不显示。');
   }
   function checkedRevision() {
     const revision = response?.expected_revision ?? null;
     if (revision === null) setStatus('插件设置版本不可用；请重新读取后再试（未发送）。', 'is-error');
     return revision;
   }
+  function confirmWrite(question, cancelled) {
+    const request = sequence;
+    const confirmed = typeof globalThis.confirm !== 'function' || globalThis.confirm(question);
+    if (!current(request)) return false;
+    if (!confirmed && cancelled) setStatus(cancelled);
+    return confirmed;
+  }
   async function save() {
-    if (!ingressOperationSupported(state, 'save') || busy) return;
+    if (syncSource() || !ingressOperationSupported(state, 'save') || busy) return;
     if (!loaded || !draft) { setStatus('请先读取插件设置再保存。', 'is-error'); return; }
     const expectedRevision = checkedRevision();
     if (expectedRevision === null) return;
@@ -1614,54 +1622,35 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
     catch (error) { setStatus(String(error.message ?? error), 'is-error'); return; }
     const errors = validateIngressPayload(params);
     if (errors.length) { setStatus('本地校验未通过：' + errors.slice(0, 6).join('；') + '（未发送）', 'is-error'); return; }
-    if (typeof globalThis.confirm === 'function'
-        && !globalThis.confirm('修改插件启动命令/参数会扩大执行面，保存后需重启 Core 才生效。继续保存？')) {
-      setStatus('已取消保存；插件草稿仍保留。'); return;
-    }
+    if (!confirmWrite('修改插件启动命令/参数会扩大执行面，保存后需重启 Core 才生效。继续保存？',
+      '已取消保存；插件草稿仍保留。')) return;
     params.expected_revision = expectedRevision;
-    busy = 'save'; notify(); setStatus('正在保存插件设置… 不会自动重试。');
-    const request = ++sequence;
-    try {
-      const result = await callGlobalOrScoped('ingress.settings.save', params);
-      if (!current(request)) return;
-      apply(result);
-      setStatus('已保存插件启动设置；当前进程未改变，必须重启 Core 后才生效。', 'is-ok');
-    } catch (error) {
-      if (!current(request)) return;
-      if (isRevisionConflict(error)) setStatus('插件设置已在其他窗口更新；请“重新读取”后再保存，草稿保留。', 'is-error');
-      else if (error?.code === -32602 && error?.data?.field) setStatus('插件设置校验失败：' + ingressFieldLabel(error.data.field) + '（' + String(error.data.code ?? 'invalid') + '）；草稿保留，未热应用。', 'is-error');
-      else onError(error, 'settings-status');
-    } finally { if (current(request)) { busy = null; notify(); } }
+    return send('save', params, '正在保存插件设置… 不会自动重试。',
+      '已保存插件启动设置；当前进程未改变，必须重启 Core 后才生效。', error => {
+        if (isRevisionConflict(error)) setStatus('插件设置已在其他窗口更新；请“重新读取”后再保存，草稿保留。', 'is-error');
+        else if (error?.code === -32602 && error?.data?.field) setStatus('插件设置校验失败：' + ingressFieldLabel(error.data.field) + '（' + String(error.data.code ?? 'invalid') + '）；草稿保留，未热应用。', 'is-error');
+        else onError(error, 'settings-status');
+      });
   }
   async function reset() {
-    if (!ingressOperationSupported(state, 'reset') || busy) return;
+    if (syncSource() || !ingressOperationSupported(state, 'reset') || busy) return;
     if (!loaded) { setStatus('请先读取插件设置再恢复启动配置。', 'is-error'); return; }
     const expectedRevision = checkedRevision();
     if (expectedRevision === null) return;
-    if (typeof globalThis.confirm === 'function'
-        && !globalThis.confirm('恢复启动配置会删除已保存的插件设置；当前进程不变，需重启 Core 后才生效。继续恢复？')) return;
-    const params = {};
-    params.expected_revision = expectedRevision;
-    busy = 'reset'; notify(); setStatus('正在恢复插件启动配置… 不会自动重试。');
-    const request = ++sequence;
-    try {
-      const result = await callGlobalOrScoped('ingress.settings.reset', params);
-      if (!current(request)) return;
-      apply(result);
-      setStatus('已恢复启动配置；当前进程未改变，需重启 Core 后才生效。', 'is-ok');
-    } catch (error) {
-      if (!current(request)) return;
-      if (isRevisionConflict(error)) setStatus('插件设置已在其他窗口更新；请重新读取后再恢复。', 'is-error');
-      else onError(error, 'settings-status');
-    } finally { if (current(request)) { busy = null; notify(); } }
+    if (!confirmWrite('恢复启动配置会删除已保存的插件设置；当前进程不变，需重启 Core 后才生效。继续恢复？')) return;
+    return send('reset', {expected_revision: expectedRevision}, '正在恢复插件启动配置… 不会自动重试。',
+      '已恢复启动配置；当前进程未改变，需重启 Core 后才生效。', error => {
+        if (isRevisionConflict(error)) setStatus('插件设置已在其他窗口更新；请重新读取后再恢复。', 'is-error');
+        else onError(error, 'settings-status');
+      });
   }
   function clear() {
-    sequence++; busy = null; response = null; draft = null; loaded = false; dirty = false;
+    sequence++; owner = null; busy = null; response = draft = baseline = null; loaded = false; dirty = false;
     render(); notify();
   }
   bind();
   render();
-  return {load, save, reset, render, clear, isLoaded: () => loaded, isDirty: () => dirty,
+  return {load, save, reset, render, clear, syncSource, isLoaded: () => loaded, isDirty: () => dirty,
     isBusy: () => busy !== null, draft: () => draft, response: () => response};
 }
 

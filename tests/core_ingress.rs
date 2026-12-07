@@ -2,10 +2,10 @@
 //!
 //! Every test owns a private temporary directory, writes its own configuration and
 //! starts the real progressive-agent binary, which in turn starts the real webui
-//! binary. The only network traffic is loopback to the ephemeral port reported by the
-//! core; the only credential is a per-test token injected explicitly into the core
-//! environment. No fixed port, no real credential, no shared data directory and no
-//! production fault switch are used.
+//! binary. Network traffic stays on loopback: the ephemeral ingress port and,
+//! when a model is needed, a test-owned mock. Credentials are synthetic and
+//! injected explicitly. No fixed port, real credential, shared data directory
+//! or production fault switch is used.
 
 mod support;
 
@@ -441,6 +441,7 @@ struct Api {
 impl Api {
     fn new(endpoint: &str) -> Self {
         let http = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("HTTP client must build");
@@ -1607,4 +1608,1025 @@ token_env = "PA_DEBUG_UI_TOKEN"
         "{stderr}"
     );
     assert!(!stderr.contains("core initialized"), "{stderr}");
+}
+
+#[cfg(target_os = "linux")]
+fn stored_team_task(
+    db: &rusqlite::Connection,
+    workspace: &str,
+    session: &str,
+    team: &str,
+    task: &str,
+) -> Value {
+    db.query_row(
+        "SELECT t.status,t.assignment_mode,t.owner_member_id,t.revision,c.team_id,c.member_id,c.claimed_at,
+                (SELECT count(*) FROM team_task_dispatches WHERE task_id=t.id),
+                (SELECT count(*) FROM team_member_runs WHERE task_id=t.id),
+                (SELECT count(*) FROM team_completions WHERE task_id=t.id)
+         FROM team_tasks t JOIN teams g ON g.id=t.team_id
+         JOIN sessions s ON s.id=g.root_session_id
+         LEFT JOIN team_task_claims c ON c.task_id=t.id
+         WHERE t.id=?1 AND t.team_id=?2 AND s.id=?3 AND s.workspace_id=?4",
+        rusqlite::params![task, team, session, workspace],
+        |r| Ok(json!({
+            "status":r.get::<_, String>(0)?, "assignment_mode":r.get::<_, String>(1)?,
+            "owner_member_id":r.get::<_, Option<String>>(2)?, "revision":r.get::<_, u64>(3)?,
+            "marker_team":r.get::<_, Option<String>>(4)?, "marker_owner":r.get::<_, Option<String>>(5)?,
+            "claimed_at":r.get::<_, Option<String>>(6)?,
+            "history":[r.get::<_, i64>(7)?,r.get::<_, i64>(8)?,r.get::<_, i64>(9)?],
+        })),
+    )
+    .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn write_loopback_catalog(config: &Path, listener: &tokio::net::TcpListener, fake_key: &str) {
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+
+    let key = config.with_file_name("fixture-model.key");
+    fs::write(&key, fake_key).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    writeln!(
+        fs::OpenOptions::new().append(true).open(config).unwrap(),
+        r#"
+[catalog]
+ default = {{ provider_id = "loopback", model_id = "m" }}
+[catalog.providers.loopback]
+ name = "Loopback fixture"
+ profile = "open_ai"
+ base_url = "http://{}"
+ api_key_env = ""
+ api_key_file = {}
+[catalog.providers.loopback.models.m]
+ wire_model = "loopback"
+ context_window = 32768
+ max_output_tokens = 128"#,
+        listener.local_addr().unwrap(),
+        serde_json::to_string(&key).unwrap(),
+    )
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sigterm_drains_admitted_team_claim_before_exit() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = write_config(directory.path(), CoreConfig::default());
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    write_loopback_catalog(&config, &listener, "synthetic-team-sigterm-key");
+    let (arrivals, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let mock = axum::Router::new().route(
+        "/chat/completions",
+        axum::routing::post(
+            move |headers: HeaderMap, axum::Json(request): axum::Json<Value>| {
+                assert!(
+                    headers
+                        .get("authorization")
+                        .is_some_and(|value| value == "Bearer synthetic-team-sigterm-key")
+                );
+                arrivals.send(request).unwrap();
+                std::future::pending::<axum::http::StatusCode>()
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let token = new_token();
+    let mut core = CoreProcess::spawn(&config, Some(&token), &token);
+    let endpoint = core.wait_ready();
+    let core_pid = core.pid();
+    assert_ne!(
+        wait_for_owned_plugin(core_pid, None, READY_TIMEOUT),
+        core_pid
+    );
+    let api = Api::new(&endpoint);
+    let cookie = login_cookie(&api, &token).await;
+    let call = |id, method: &'static str, params| {
+        let (api, cookie) = (&api, &cookie);
+        async move {
+            ok_result(&rpc_json(api, cookie, &rpc_request(json!(id), method, params)).await).clone()
+        }
+    };
+    let created = call(
+        1,
+        "session.create",
+        json!({"operation_id":Uuid::new_v4(),"title":"standalone shutdown"}),
+    )
+    .await;
+    let session = &created["id"];
+    let invoked = call(
+        2,
+        "team.member.create",
+        json!({"session_id":session,"name":"invoked"}),
+    )
+    .await;
+    let claimant = call(
+        3,
+        "team.member.create",
+        json!({"session_id":session,"name":"idle claimant"}),
+    )
+    .await;
+    let task = call(
+        4,
+        "team.task.save",
+        json!({"session_id":session,"subject":"eligible manual task"}),
+    )
+    .await;
+    assert_eq!(task["status"], "pending");
+    assert_eq!(task["assignment_mode"], "manual");
+    assert!(task["owner_member_id"].is_null());
+
+    let prompt = "hold this admitted batch before SIGTERM";
+    let batch = json!([
+        rpc_request(
+            json!(5),
+            "team.member.invoke",
+            json!({
+                "session_id":session,"member_id":invoked["id"],"input":prompt
+            })
+        ),
+        rpc_request(
+            json!(6),
+            "team.task.claim_next",
+            json!({
+                "session_id":session,"member_id":claimant["id"]
+            })
+        )
+    ]);
+    let reply = async {
+        // The standard Api::rpc helper requires a response; shutdown may close this one.
+        let response = api
+            .http
+            .post(api.url("/rpc"))
+            .header(COOKIE, &cookie)
+            .header(CONTENT_TYPE, "application/json")
+            .body(batch.to_string())
+            .send()
+            .await?;
+        Ok::<_, reqwest::Error>((response.status(), response.bytes().await?))
+    };
+    tokio::pin!(reply);
+    let model_request = tokio::select! {
+        early = &mut reply => panic!("admitted batch replied before shutdown: {early:?}"),
+        arrived = tokio::time::timeout(IO_TIMEOUT, requests.recv()) => arrived.unwrap().unwrap(),
+    };
+    assert_eq!(
+        model_request["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"],
+        prompt
+    );
+
+    let db = rusqlite::Connection::open_with_flags(
+        directory.path().join("data/storage.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (task_id, team, session_id, workspace_id) = (
+        task["id"].as_str().unwrap(),
+        task["team_id"].as_str().unwrap(),
+        session.as_str().unwrap(),
+        created["workspace_id"].as_str().unwrap(),
+    );
+    let stored_task = || stored_team_task(&db, workspace_id, session_id, team, task_id);
+    let before = stored_task();
+    assert_eq!(
+        before,
+        json!({
+            "status":"pending","assignment_mode":"manual","owner_member_id":null,"revision":task["revision"],
+            "marker_team":null,"marker_owner":null,"claimed_at":null,"history":[0,0,0],
+        })
+    );
+    let stored_run = || -> (String, String, Option<String>, Option<String>, i64) {
+        db.query_row(
+            "SELECT r.id,r.status,r.task_id,r.output,
+                    (SELECT count(*) FROM team_completions WHERE run_id=r.id)
+             FROM team_member_runs r WHERE r.team_id=?1 AND r.member_id=?2 AND r.input=?3",
+            rusqlite::params![team, invoked["id"].as_str().unwrap(), prompt],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap()
+    };
+    let started = stored_run();
+    assert_eq!(
+        (&*started.1, &started.2, &started.3, started.4),
+        ("running", &None, &None, 0)
+    );
+
+    let stop = tokio::task::spawn_blocking(move || {
+        let status = core.terminate_and_wait(EXIT_TIMEOUT);
+        (core, status)
+    });
+    let (stopped, receipt) = tokio::join!(stop, tokio::time::timeout(IO_TIMEOUT, &mut reply));
+    let (mut core, status) = stopped.unwrap();
+    assert!(
+        status.success(),
+        "Core did not exit cleanly: {status}\n{}",
+        core.logs_text()
+    );
+
+    // Drain may persist the suffix even if the independently stopped ingress cannot reply.
+    let claimed = stored_task();
+    let claimed_at = claimed["claimed_at"].as_str().unwrap();
+    assert!(!claimed_at.is_empty());
+    assert_eq!(
+        claimed,
+        json!({
+            "status":"in_progress","assignment_mode":"manual","owner_member_id":claimant["id"],
+            "revision":before["revision"].as_u64().unwrap()+1,"marker_team":team,
+            "marker_owner":claimant["id"],"claimed_at":claimed_at,"history":[0,0,0],
+        })
+    );
+    assert_eq!(stored_run(), started);
+    match receipt.expect("ingress response or disconnect deadline") {
+        Ok((StatusCode::OK, body)) => {
+            let batch: Value = serde_json::from_slice(&body).unwrap();
+            let [invocation, claim] = batch.as_array().unwrap().as_slice() else {
+                panic!("unexpected batch receipt: {batch}");
+            };
+            assert_eq!(invocation["id"], 5);
+            assert!(invocation["error"].is_object());
+            assert_eq!(claim["id"], 6);
+            let receipt = ok_result(claim);
+            assert_eq!(receipt["id"], task["id"]);
+            assert_eq!(receipt["team_id"], task["team_id"]);
+            for key in ["status", "assignment_mode", "owner_member_id", "revision"] {
+                assert_eq!(receipt[key], claimed[key]);
+            }
+        }
+        Ok((code, _)) => assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE),
+        Err(error) => assert!(error.is_request() || error.is_body(), "{error}"),
+    }
+    assert!(
+        requests.try_recv().is_err(),
+        "unexpected second model request"
+    );
+    core.stop();
+    core.assert_token_hidden();
+    server.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[path = "support/offline_backup.rs"]
+mod offline_backup;
+
+/// Back up a stopped fixture and point a new config at its restored data only.
+#[cfg(target_os = "linux")]
+fn cold_core_copy(root: &Path, config: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let source = root.join("data");
+    let backup = root.join("backup");
+    let restored = root.join("restored-data");
+    offline_backup::copy_stopped_data(&source, &backup, &restored);
+
+    // Keep the canonical workspace root to select the original workspace ID.
+    let restore_config = root.join("restored.toml");
+    let text = fs::read_to_string(config).unwrap();
+    let rest = text.strip_prefix("data_dir = \"data\"\n").unwrap();
+    fs::write(
+        &restore_config,
+        format!("data_dir = \"restored-data\"\n{rest}"),
+    )
+    .unwrap();
+    (backup, restored, restore_config)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn startup_on_cold_copy_releases_only_marked_team_claim() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    // Deliberately configure no Provider or SSH. All inputs are local, manual tasks.
+    let config = write_config(root, CoreConfig::default());
+    let token = new_token();
+    let mut seed = CoreProcess::spawn(&config, Some(&token), &token);
+    let api = Api::new(&seed.wait_ready());
+    let cookie = login_cookie(&api, &token).await;
+    let call = |id, method: &'static str, params| {
+        let (api, cookie) = (&api, &cookie);
+        async move {
+            ok_result(&rpc_json(api, cookie, &rpc_request(json!(id), method, params)).await).clone()
+        }
+    };
+    let created = call(
+        1,
+        "session.create",
+        json!({"operation_id":Uuid::new_v4(),"title":"cold startup fixture"}),
+    )
+    .await;
+    let session = created["id"].as_str().unwrap();
+    let workspace = created["workspace_id"].as_str().unwrap();
+    let claimant = call(
+        2,
+        "team.member.create",
+        json!({"session_id":session,"name":"claimant"}),
+    )
+    .await;
+    let assignee = call(
+        3,
+        "team.member.create",
+        json!({"session_id":session,"name":"assignee"}),
+    )
+    .await;
+    let pending = call(
+        4,
+        "team.task.save",
+        json!({"session_id":session,"subject":"only a queue claim"}),
+    )
+    .await;
+    let claim = call(
+        5,
+        "team.task.claim_next",
+        json!({"session_id":session,"member_id":claimant["id"]}),
+    )
+    .await;
+    assert_eq!(claim["id"], pending["id"]);
+    let unassigned = call(
+        6,
+        "team.task.save",
+        json!({"session_id":session,"subject":"explicit reservation"}),
+    )
+    .await;
+    let assigned = call(
+        7,
+        "team.task.save",
+        json!({
+            "session_id":session,"id":unassigned["id"],"expected_revision":unassigned["revision"],
+            "subject":unassigned["subject"],"status":"in_progress","owner_member_id":assignee["id"],
+        }),
+    )
+    .await;
+    assert_eq!(assigned["id"], unassigned["id"]);
+    assert_ne!(assigned["id"], claim["id"]);
+    assert_eq!(assigned["team_id"], claim["team_id"]);
+    let status = seed.terminate_and_wait(EXIT_TIMEOUT);
+    assert!(
+        status.success(),
+        "seed Core: {status}\n{}",
+        seed.logs_text()
+    );
+    seed.stop();
+    seed.assert_token_hidden();
+
+    let team = claim["team_id"].as_str().unwrap();
+    let task_ids = [&claim, &assigned].map(|task| task["id"].as_str().unwrap());
+    let snapshot = |data: &Path| {
+        let db = rusqlite::Connection::open_with_flags(
+            data.join("storage.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let tasks = task_ids.map(|id| stored_team_task(&db, workspace, session, team, id));
+        let mut query = db
+            .prepare("SELECT member_id,status,content FROM team_messages WHERE team_id=?1 AND role='system'")
+            .unwrap();
+        let events = query
+            .query_map([team], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(String, String, String)>>>()
+            .unwrap();
+        (tasks, events)
+    };
+    let source = root.join("data");
+    let baseline = snapshot(&source);
+    for (row, (receipt, owner)) in baseline
+        .0
+        .iter()
+        .zip([(&claim, &claimant), (&assigned, &assignee)])
+    {
+        assert_eq!(receipt["owner_member_id"], owner["id"]);
+        assert_eq!(row["status"], "in_progress");
+        assert_eq!(row["assignment_mode"], "manual");
+        for key in ["status", "assignment_mode", "owner_member_id", "revision"] {
+            assert_eq!(row[key], receipt[key]);
+        }
+        assert_eq!(row["history"], json!([0, 0, 0]));
+    }
+    assert_eq!(baseline.0[0]["marker_team"], team);
+    assert_eq!(baseline.0[0]["marker_owner"], claimant["id"]);
+    assert!(
+        baseline.0[0]["claimed_at"]
+            .as_str()
+            .is_some_and(|at| !at.is_empty())
+    );
+    for key in ["marker_team", "marker_owner", "claimed_at"] {
+        assert!(baseline.0[1][key].is_null());
+    }
+    assert!(baseline.1.is_empty());
+
+    let (backup, restored, restore_config) = cold_core_copy(root, &config);
+    assert_eq!(snapshot(&backup), baseline);
+    assert_eq!(snapshot(&restored), baseline);
+    let token = new_token();
+    let mut core = CoreProcess::spawn(&restore_config, Some(&token), &token);
+    let endpoint = core.wait_ready();
+    let pid = core.pid();
+    assert_ne!(wait_for_owned_plugin(pid, None, READY_TIMEOUT), pid);
+    let api = Api::new(&endpoint);
+    let cookie = login_cookie(&api, &token).await;
+    let reply = rpc_json(
+        &api,
+        &cookie,
+        &rpc_request(json!(8), "team.task.list", json!({"session_id":session})),
+    )
+    .await;
+
+    // Reconcile while Core is ready and still live: the write came from startup.
+    let (rows, events) = snapshot(&restored);
+    let mut released = baseline.0[0].clone();
+    released["status"] = json!("pending");
+    released["revision"] = json!(claim["revision"].as_u64().unwrap() + 1);
+    for key in [
+        "owner_member_id",
+        "marker_team",
+        "marker_owner",
+        "claimed_at",
+    ] {
+        released[key] = Value::Null;
+    }
+    assert_eq!(rows, [released, baseline.0[1].clone()]);
+    let [(member, status, content)] = events.as_slice() else {
+        panic!("expected one startup recovery event: {events:?}");
+    };
+    assert_eq!(member.as_str(), claimant["id"].as_str().unwrap());
+    assert_eq!(status, "delivered");
+    assert!(content.contains(task_ids[0]) && content.contains("startup recovery"));
+
+    let tasks = ok_result(&reply).as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    let find = |id: &str| tasks.iter().find(|task| task["id"] == id).unwrap();
+    assert_eq!(find(task_ids[1]), &assigned);
+    let current_claim = find(task_ids[0]);
+    assert_eq!(current_claim["team_id"], team);
+    assert_eq!(current_claim["subject"], claim["subject"]);
+    for key in ["status", "assignment_mode", "owner_member_id", "revision"] {
+        assert_eq!(current_claim[key], rows[0][key]);
+    }
+    assert_eq!(snapshot(&source), baseline);
+    assert_eq!(snapshot(&backup), baseline);
+    let status = core.terminate_and_wait(EXIT_TIMEOUT);
+    assert!(
+        status.success(),
+        "restored Core: {status}\n{}",
+        core.logs_text()
+    );
+    core.stop();
+    core.assert_token_hidden();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn startup_on_cold_copy_orphans_bound_uninjected_team_message() {
+    use progressive_agent::{
+        journal::ModelSelection, runtime::RuntimeSettings, storage::Storage, team::MemberWaitTarget,
+    };
+    use std::collections::BTreeSet;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = write_config(root, CoreConfig::default());
+    let source = root.join("data");
+    let workspace = root.join("workspace");
+    // No runtime, Provider or SSH during seeding. Use public Storage operations
+    // for a real eligible delivery and an admitted request-free tool-loop run.
+    let (session, member, message, run) = {
+        let mut store = Storage::open(&source, &workspace).unwrap();
+        let session = store
+            .create_session(Uuid::new_v4(), "bound delivery recovery fixture")
+            .unwrap();
+        store.set_team_mode(session.id, true).unwrap();
+        let member = store.create_member(session.id, "member", None, "").unwrap();
+        let leader = store
+            .members(session.id)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.role == "leader")
+            .unwrap()
+            .id;
+        let message = store
+            .send_message(
+                session.id,
+                Some(leader),
+                Some(member.id),
+                "synthetic team delivery",
+            )
+            .unwrap();
+        let (candidate, trigger) = store
+            .pending_member_delivery(session.id, &BTreeSet::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!((candidate.id, trigger), (member.id, message.id));
+        assert_eq!(
+            store.pending_member_delivery_sessions().unwrap(),
+            vec![session.id]
+        );
+        let selection = ModelSelection {
+            provider_id: "fixture".into(),
+            model_id: "fixture".into(),
+        };
+        let limits = RuntimeSettings {
+            max_steps: 2,
+            max_requests: 2,
+            max_tool_calls: 2,
+            ..RuntimeSettings::default()
+        };
+        let run = store
+            .start_member_tool_run_with_id(
+                session.id,
+                Uuid::new_v4(),
+                member.id,
+                Some(&selection),
+                "synthetic member wake",
+                None,
+                None,
+                &json!(limits),
+            )
+            .unwrap();
+        (session, member, message, run)
+    };
+    let journal =
+        fs::read_to_string(source.join(format!("sessions/{}/events.jsonl", session.id))).unwrap();
+    assert!(journal.lines().any(|line| {
+        let event: Value = serde_json::from_str(line).unwrap();
+        event["type"] == "team.mode.changed"
+            && event["payload"].get("message") == Some(&Value::Null)
+    }));
+    {
+        // Reproduce only the private admission transaction's binding in this
+        // disposable fixture; no request is prepared and no production hook is needed.
+        let db = rusqlite::Connection::open(source.join("storage.sqlite3")).unwrap();
+        db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE team_member_deliveries SET run_id=?1
+             WHERE message_id=?2 AND run_id IS NULL AND injected_at IS NULL",
+                rusqlite::params![run.id.to_string(), message.id.to_string()],
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let snapshot = |data: &Path| {
+        let db = rusqlite::Connection::open_with_flags(
+            data.join("storage.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT m.status AS delivery_status,m.content,d.run_id,d.injected_at,
+                    r.status AS run_status,r.error_kind,r.error_code,r.output,r.finished_at,
+                    r.requests_used,r.steps_used,r.tools_used,
+                    (SELECT count(*) FROM team_member_steps WHERE run_id=r.id) AS steps,
+                    (SELECT count(*) FROM team_member_tool_calls WHERE run_id=r.id) AS tool_calls,
+                    (SELECT count(*) FROM team_member_runs WHERE team_id=t.id) AS runs,
+                    (SELECT count(*) FROM team_task_dispatches WHERE team_id=t.id) AS dispatches,
+                    (SELECT count(*) FROM team_completions WHERE team_id=t.id) AS completions,
+                    (SELECT count(*) FROM inputs WHERE session_id=s.id) AS main_inputs,
+                    (SELECT count(*) FROM team_messages WHERE team_id=t.id
+                       AND recipient_member_id=m.sender_member_id) AS leader_messages,
+                    c.id AS completion_id
+             FROM sessions s JOIN teams t ON t.root_session_id=s.id
+             JOIN team_messages m ON m.team_id=t.id
+             JOIN team_member_deliveries d ON d.message_id=m.id
+             JOIN team_member_runs r ON r.team_id=t.id AND r.member_id=m.recipient_member_id
+               AND r.task_id IS NULL AND r.dispatch_id IS NULL
+             LEFT JOIN team_completions c ON c.run_id=r.id AND c.member_id=r.member_id AND c.team_id=t.id
+             WHERE s.workspace_id=?1 AND s.id=?2 AND t.id=?3
+               AND m.recipient_member_id=?4 AND m.member_id=?4 AND m.id=?5 AND r.id=?6
+               AND m.sender_member_id=?7 AND m.role='user'",
+            rusqlite::params![session.workspace_id.to_string(),session.id.to_string(),member.team_id.to_string(),
+                member.id.to_string(),message.id.to_string(),run.id.to_string(), message.sender_member_id.unwrap().to_string()],
+            |r| Ok(json!({
+                "delivery_status":r.get::<_, String>("delivery_status")?, "content":r.get::<_, String>("content")?,
+                "bound_run":r.get::<_, Option<String>>("run_id")?, "injected_at":r.get::<_, Option<String>>("injected_at")?,
+                "run_status":r.get::<_, String>("run_status")?, "error_kind":r.get::<_, Option<String>>("error_kind")?,
+                "error_code":r.get::<_, Option<String>>("error_code")?, "output":r.get::<_, Option<String>>("output")?,
+                "finished_at":r.get::<_, Option<String>>("finished_at")?,
+                "requests_used":r.get::<_, u64>("requests_used")?, "steps_used":r.get::<_, u64>("steps_used")?,
+                "tools_used":r.get::<_, u64>("tools_used")?, "steps":r.get::<_, u64>("steps")?,
+                "tool_calls":r.get::<_, u64>("tool_calls")?, "runs":r.get::<_, u64>("runs")?,
+                "dispatches":r.get::<_, u64>("dispatches")?, "completions":r.get::<_, u64>("completions")?,
+                "main_inputs":r.get::<_, u64>("main_inputs")?, "leader_messages":r.get::<_, u64>("leader_messages")?,
+                "completion_id":r.get::<_, Option<String>>("completion_id")?,
+            })),
+        ).unwrap()
+    };
+    let before = snapshot(&source);
+    assert_eq!(
+        before,
+        json!({
+            "delivery_status":"delivered", "content":message.content, "bound_run":run.id,"injected_at":null,
+            "run_status":"running", "error_kind":null, "error_code":null,"output":null,"finished_at":null,
+            "requests_used":0,"steps_used":0,"tools_used":0,"steps":0,"tool_calls":0,
+            "runs":1,"dispatches":0,"completions":0,"main_inputs":0,"leader_messages":0,
+            "completion_id":null,
+        })
+    );
+    let (backup, restored, restore_config) = cold_core_copy(root, &config);
+    assert_eq!(snapshot(&backup), before);
+    assert_eq!(snapshot(&restored), before);
+
+    let token = new_token();
+    let mut core = CoreProcess::spawn(&restore_config, Some(&token), &token);
+    let api = Api::new(&core.wait_ready());
+    let pid = core.pid();
+    assert_ne!(wait_for_owned_plugin(pid, None, READY_TIMEOUT), pid);
+    let cookie = login_cookie(&api, &token).await;
+    let listed = rpc_json(
+        &api,
+        &cookie,
+        &rpc_request(
+            json!(1),
+            "team.message.list",
+            json!({
+                "session_id":session.id,"member_id":member.id,
+            }),
+        ),
+    )
+    .await;
+    let delivered = ok_result(&listed)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(message.id))
+        .unwrap();
+    // This public list deliberately does not expose a binding without injection.
+    assert_eq!(delivered, &json!(message));
+    let history = rpc_json(
+        &api,
+        &cookie,
+        &rpc_request(
+            json!(2),
+            "team.completion.list",
+            json!({"session_id":session.id}),
+        ),
+    )
+    .await;
+    let [completion] = ok_result(&history).as_array().unwrap().as_slice() else {
+        panic!("expected just the original run's completion: {history}");
+    };
+    assert_eq!(completion["run_id"], json!(run.id));
+    assert_eq!(completion["member_id"], json!(member.id));
+    assert_eq!(completion["status"], "orphaned");
+    assert_eq!(completion["error_kind"], "orphaned");
+    assert_eq!(completion["error_code"], "startup_recovery");
+    assert!(completion["task_id"].is_null() && completion["notice_input_id"].is_null());
+
+    // Reconcile while still ready; shutdown is not what creates the completion.
+    let after = snapshot(&restored);
+    let mut expected = before.clone();
+    expected["run_status"] = json!("failed");
+    expected["error_kind"] = json!("orphaned");
+    expected["error_code"] = json!("startup_recovery");
+    assert!(
+        after["finished_at"]
+            .as_str()
+            .is_some_and(|at| !at.is_empty())
+    );
+    expected["finished_at"] = after["finished_at"].clone();
+    expected["completions"] = json!(1);
+    let completion_id = completion["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    expected["completion_id"] = json!(completion_id);
+    assert_eq!(after, expected);
+    assert_eq!(snapshot(&source), before);
+    assert_eq!(snapshot(&backup), before);
+    let status = core.terminate_and_wait(EXIT_TIMEOUT);
+    assert!(
+        status.success(),
+        "restored Core: {status}\n{}",
+        core.logs_text()
+    );
+    core.stop();
+    core.assert_token_hidden();
+
+    // Query both real selectors on the stopped copy without invoking recovery
+    // again. They run before model resolution, and the member is no longer busy.
+    let store = Storage::open(&restored, &workspace).unwrap();
+    let controls = store.controls(session.id).unwrap();
+    assert!(!controls.user_stopped && !controls.needs_review && !controls.budget_exhausted);
+    assert!(store.team_mode(session.id).unwrap());
+    let members = store.members(session.id).unwrap();
+    assert_eq!(
+        members
+            .iter()
+            .find(|row| row.id == member.id)
+            .unwrap()
+            .status,
+        "active"
+    );
+    let outcome = store
+        .member_wait_result(session.id, MemberWaitTarget::Message(message.id))
+        .unwrap();
+    assert_eq!(
+        outcome,
+        json!({"message_id":message.id,"member_id":member.id,"run_id":run.id,
+        "status":"orphaned","injected_at":null,"untrusted_text":null,"error_code":"startup_recovery"})
+    );
+    assert!(
+        store
+            .pending_member_delivery(session.id, &BTreeSet::new())
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.pending_member_delivery_sessions().unwrap().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn startup_on_cold_copy_wakes_only_reply_for_current_stop() {
+    use progressive_agent::{
+        prompts::PromptSettings,
+        providers::{catalog::ProviderCatalog, registry::ProviderRegistry},
+        runtime::{RuntimeService, RuntimeSettings, StopMode},
+        storage::Storage,
+        team::TeamMessage,
+        tools::ToolHost,
+    };
+
+    struct Seed {
+        workspace: Uuid,
+        session: Uuid,
+        message: TeamMessage,
+        marker: u64,
+        latest: u64,
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = write_config(root, CoreConfig::default());
+    let source = root.join("data");
+    let workspace = root.join("workspace");
+    let store = Arc::new(Mutex::new(Storage::open(&source, &workspace).unwrap()));
+    // Write real Stop journal evidence without ever activating the seed runtime
+    // or configuring a model. Storage admits the reply but does not kick a run.
+    let runtime = RuntimeService::new_configured(
+        store.clone(),
+        Arc::new(ToolHost::new(&workspace, Default::default()).unwrap()),
+        Arc::new(ProviderRegistry::new(ProviderCatalog::default()).unwrap()),
+        PromptSettings::default(),
+        RuntimeSettings::default(),
+        tokio::sync::broadcast::channel(32).0,
+    );
+    runtime.recover().await.unwrap();
+    let mut seeds = Vec::new();
+    for (content, supersede_stop) in [
+        ("synthetic reply for superseded Stop", true),
+        ("synthetic reply for current Stop", false),
+    ] {
+        // Separate sessions: a legitimately resumed session could drain more
+        // than one queued input, irrespective of what authorized its wake.
+        let (session, member, leader) = {
+            let mut s = store.lock().unwrap();
+            let session = s
+                .create_session(Uuid::new_v4(), "leader reply recovery fixture")
+                .unwrap();
+            s.set_team_mode(session.id, true).unwrap();
+            let member = s.create_member(session.id, "member", None, "").unwrap();
+            let leader = s
+                .members(session.id)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.role == "leader")
+                .unwrap();
+            (session, member.id, leader.id)
+        };
+        runtime.stop(session.id, StopMode::Immediate).await.unwrap();
+        let operation = Uuid::new_v4();
+        let (marker, reply) = {
+            let mut s = store.lock().unwrap();
+            let marker = s.controls_versioned(session.id).unwrap().revision;
+            let reply = s
+                .send_message_with_operation(
+                    session.id,
+                    Some(member),
+                    Some(leader),
+                    content,
+                    Some(operation),
+                )
+                .unwrap();
+            (marker, reply)
+        };
+        assert!(reply.leader_directed);
+        assert_eq!(reply.message.id, operation);
+        if supersede_stop {
+            runtime.stop(session.id, StopMode::Immediate).await.unwrap();
+        }
+        let latest = store
+            .lock()
+            .unwrap()
+            .controls_versioned(session.id)
+            .unwrap()
+            .revision;
+        assert_eq!(latest, marker + u64::from(supersede_stop));
+        seeds.push(Seed {
+            workspace: session.workspace_id,
+            session: session.id,
+            message: reply.message,
+            marker,
+            latest,
+        });
+    }
+    assert!(!runtime.is_active());
+    drop(runtime);
+    drop(store);
+    let [stale, current] = seeds.as_slice() else {
+        unreachable!()
+    };
+
+    let rows = |data: &Path, seed: &Seed| {
+        let db = rusqlite::Connection::open_with_flags(
+            data.join("storage.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT m.content,m.status,i.origin,i.consumed_by,w.stop_revision,c.revision,c.user_stopped,
+                    (SELECT count(*) FROM inputs WHERE session_id=s.id),
+                    (SELECT count(*) FROM team_messages WHERE team_id=t.id),
+                    (SELECT count(*) FROM runs WHERE session_id=s.id),
+                    (SELECT count(*) FROM runs WHERE session_id=s.id AND status='completed' AND requests=1)
+             FROM sessions s JOIN teams t ON t.root_session_id=s.id
+             JOIN team_messages m ON m.team_id=t.id
+             JOIN inputs i ON i.session_id=s.id AND i.id=m.id AND i.operation_id=m.id
+                 AND i.created_at=m.created_at AND i.content=m.content
+             JOIN team_leader_message_wakes w ON w.message_id=m.id
+             JOIN session_controls c ON c.session_id=s.id
+             WHERE s.workspace_id=?1 AND s.id=?2 AND t.id=?3 AND m.id=?4
+                 AND m.sender_member_id=?5 AND m.recipient_member_id=?6 AND m.role='assistant'",
+            rusqlite::params![seed.workspace.to_string(),seed.session.to_string(),seed.message.team_id.to_string(),
+                seed.message.id.to_string(),seed.message.sender_member_id.unwrap().to_string(),
+                seed.message.recipient_member_id.unwrap().to_string()],
+            |r| Ok(json!({
+                "content":r.get::<_, String>(0)?, "status":r.get::<_, String>(1)?,
+                "origin":r.get::<_, String>(2)?, "consumed_by":r.get::<_, Option<String>>(3)?,
+                "marker":r.get::<_, u64>(4)?, "revision":r.get::<_, u64>(5)?, "stopped":r.get::<_, bool>(6)?,
+                "inputs":r.get::<_, u64>(7)?, "messages":r.get::<_, u64>(8)?,
+                "runs":r.get::<_, u64>(9)?, "completed_one_request":r.get::<_, u64>(10)?,
+            })),
+        ).unwrap()
+    };
+    let journal = |data: &Path, seed: &Seed| -> Vec<Value> {
+        fs::read_to_string(
+            data.join("sessions")
+                .join(seed.session.to_string())
+                .join("events.jsonl"),
+        )
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some("control.stop" | "control.resume" | "request.snapshot")
+            )
+        })
+        .collect()
+    };
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    const FAKE_KEY: &str = "synthetic-leader-reply-key";
+    write_loopback_catalog(&config, &listener, FAKE_KEY);
+    let (backup, restored, restore_config) = cold_core_copy(root, &config);
+    let baseline = seeds.iter().map(|seed| {
+        let before = rows(&source, seed);
+        assert_eq!(before, json!({
+            "content":seed.message.content,"status":"delivered","origin":"team_message","consumed_by":null,
+            "marker":seed.marker,"revision":seed.latest,"stopped":true,"inputs":1,"messages":1,
+            "runs":0,"completed_one_request":0,
+        }));
+        let evidence = journal(&source, seed);
+        assert_eq!(evidence.len(), (seed.latest - seed.marker + 1) as usize);
+        for (revision, event) in (seed.marker..=seed.latest).zip(&evidence) {
+            assert_eq!(event["type"], "control.stop");
+            assert_eq!(event["payload"]["source"], "session.stop");
+            assert_eq!(event["payload"]["revision"], revision);
+        }
+        for copy in [&backup, &restored] {
+            assert_eq!(rows(copy, seed), before);
+            assert_eq!(journal(copy, seed), evidence);
+        }
+        (before, evidence)
+    }).collect::<Vec<_>>();
+
+    let (arrivals, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let mock = axum::Router::new().route("/chat/completions", axum::routing::post(
+        move |headers: HeaderMap, axum::Json(request): axum::Json<Value>| async move {
+            assert_eq!(headers["authorization"], format!("Bearer {FAKE_KEY}"));
+            arrivals.send(request).unwrap();
+            let chunk = json!({"id":"fixture","model":"loopback","choices":[{"index":0,
+                "delta":{"role":"assistant","content":"synthetic reply handled"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
+            ([(CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+        },
+    ));
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let token = new_token();
+    let mut core = CoreProcess::spawn(&restore_config, Some(&token), &token);
+    let api = Api::new(&core.wait_ready());
+    let pid = core.pid();
+    assert_ne!(wait_for_owned_plugin(pid, None, READY_TIMEOUT), pid);
+    let request = tokio::time::timeout(IO_TIMEOUT, requests.recv())
+        .await
+        .unwrap_or_else(|_| panic!("current Stop was not woken\n{}", core.logs_text()))
+        .unwrap();
+    let messages = &request["messages"];
+    assert!(
+        messages.as_array().unwrap().iter().any(|row| {
+            let body = row["content"].to_string();
+            body.contains(&current.message.id.to_string())
+                && body.contains(&current.message.content)
+        }),
+        "{messages}"
+    );
+    assert!(!messages.to_string().contains(&stale.message.id.to_string()));
+    assert!(!messages.to_string().contains(&stale.message.content));
+    // Wait for the admitted request to settle, not for a quiet-time guess.
+    tokio::time::timeout(IO_TIMEOUT, async {
+        while rows(&restored, current)["completed_one_request"] != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("current run did not finish\n{}", core.logs_text()));
+    let consumed = rows(&restored, current)["consumed_by"].clone();
+    assert!(consumed.is_string());
+    let cookie = login_cookie(&api, &token).await;
+    for (id, seed) in seeds.iter().enumerate() {
+        let listed = rpc_json(
+            &api,
+            &cookie,
+            &rpc_request(
+                json!(id),
+                "team.message.list",
+                json!({
+                    "session_id":seed.session,"member_id":seed.message.recipient_member_id,
+                }),
+            ),
+        )
+        .await;
+        let mut expected = json!(seed.message);
+        if seed.session == current.session {
+            expected["consumed_by"] = consumed.clone();
+        }
+        assert_eq!(ok_result(&listed), &json!([expected]));
+    }
+    let (mut core, status) = tokio::task::spawn_blocking(move || {
+        let status = core.terminate_and_wait(EXIT_TIMEOUT);
+        (core, status)
+    })
+    .await
+    .unwrap();
+    assert!(
+        status.success(),
+        "restored Core: {status}\n{}",
+        core.logs_text()
+    );
+    core.stop();
+    core.assert_token_hidden();
+    assert_eq!(
+        requests.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    );
+    server.abort();
+
+    for (seed, (before, evidence)) in seeds.iter().zip(&baseline) {
+        for untouched in [&source, &backup] {
+            assert_eq!(&rows(untouched, seed), before);
+            assert_eq!(&journal(untouched, seed), evidence);
+        }
+    }
+    assert_eq!(rows(&restored, stale), baseline[0].0);
+    assert_eq!(journal(&restored, stale), baseline[0].1);
+    let current_log = journal(&restored, current);
+    assert_eq!(current_log.first(), baseline[1].1.first());
+    let [_, resume, snapshot] = current_log.as_slice() else {
+        panic!("{current_log:?}")
+    };
+    assert_eq!(resume["type"], "control.resume");
+    assert_eq!(resume["payload"]["revision"], current.latest + 1);
+    assert_eq!(
+        resume["payload"]["team_message_id"],
+        json!(current.message.id)
+    );
+    assert_eq!(snapshot["type"], "request.snapshot");
+    assert_eq!(
+        snapshot["payload"]["input_ids"],
+        json!([current.message.id])
+    );
+    let event_id = snapshot["event_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    let mut expected = baseline[1].0.clone();
+    expected["stopped"] = json!(false);
+    expected["revision"] = json!(current.latest + 1);
+    assert_eq!(consumed, json!(event_id));
+    expected["consumed_by"] = consumed;
+    expected["runs"] = json!(1);
+    expected["completed_one_request"] = json!(1);
+    assert_eq!(rows(&restored, current), expected);
 }

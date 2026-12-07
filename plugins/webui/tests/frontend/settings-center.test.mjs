@@ -1,9 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createState} from '../../static/state.mjs';
+import {readFileSync} from 'node:fs';
+import {createState,HARNESS_CAPABILITIES,harnessSupported,INGRESS_CAPABILITIES,ingressSupported,ingressOperationSupported} from '../../static/state.mjs';
 import {createSettingsView, settingsSupported, SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
-import {HARNESS_CAPABILITIES, harnessSupported, INGRESS_CAPABILITIES, ingressSupported, ingressOperationSupported} from '../../static/views/harness-settings.mjs';
-import {WORKSPACE_CAPABILITIES} from '../../static/views/workspace-settings.mjs';
 import {KB_CAPABILITIES,KB_REVIEW_READ,KB_REVIEW_WRITE} from '../../static/views/kb.mjs';
 import {Node, descendants} from './fake-dom.mjs';
 
@@ -108,6 +107,24 @@ test('settings reopen visibly after close then logout cleanup and a fresh login'
   assert.equal(f.node('settings-panel-provider').hidden,false);
 });
 
+test('closing during first runtime activation does not read settings until reopened', async t => {
+  const f = fixture(t, HARNESS_CAPABILITIES);
+  f.view.sync();
+  const opening = f.view.open('runtime');
+  assert.equal(f.node('settings-panel-runtime').hidden, true);
+  assert.equal(f.node('settings-save').disabled, true);
+  assert.match(f.node('settings-status').textContent, /正在加载运行参数/);
+  f.view.close();
+  assert.equal(await opening, false);
+  assert.equal(f.view.harnessDraft(), null);
+  assert.equal(f.view.hasDirty(), false);
+  assert.deepEqual(f.calls, []);
+  await f.view.open('runtime');
+  assert.equal(f.node('settings-panel-runtime').hidden, false);
+  assert.equal(f.node('settings-runtime-max-steps').readOnly, true);
+  assert.deepEqual(f.calls.map(call => call.method), ['harness.settings.get']);
+});
+
 test('both capability groups expose tabs and route provider/harness operations', async t => {
   const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
   f.view.sync();
@@ -119,8 +136,7 @@ test('both capability groups expose tabs and route provider/harness operations',
   assert.equal(f.calls[0].method, 'provider.settings.get');
   assert.equal(f.node('settings-panel-provider').hidden, false);
   assert.equal(f.node('settings-panel-runtime').hidden, true);
-  f.view.selectTab('runtime');
-  await settle();
+  await f.view.selectTab('runtime');
   assert.equal(f.view.activeTab(), 'runtime');
   assert.equal(f.calls.length, 2);
   assert.equal(f.calls[1].method, 'harness.settings.get');
@@ -128,10 +144,15 @@ test('both capability groups expose tabs and route provider/harness operations',
   assert.equal(f.node('settings-panel-runtime').hidden, false);
   assert.equal(f.node('settings-tab-runtime').getAttribute('aria-selected'), 'true');
   f.node('settings-runtime-edit-toggle').onclick();
-  assert.equal(f.node('settings-save').disabled, false);
-  f.node('settings-runtime-max-steps').value = '33';
-  f.node('settings-runtime-max-steps').oninput();
+  const save = f.node('settings-save'), steps = f.node('settings-runtime-max-steps');
+  assert.equal(save.disabled, true, 'unlocking is not an edit');
+  steps.value = '33'; steps.oninput();
+  assert.equal(save.disabled, false);
+  steps.value = '32'; steps.oninput();
+  assert.equal(save.disabled, true, 'restoring the loaded value removes the edit');
+  steps.value = '33'; steps.oninput();
   await f.view.save();
+  assert.equal(save.disabled, true);
   assert.equal(f.calls.length, 3);
   assert.equal(f.calls[2].method, 'harness.settings.save');
   assert.equal(f.calls[2].params.settings.runtime.max_steps, 33);
@@ -232,7 +253,7 @@ test('a standalone Runtime advertises separately editable reminder switches', as
     if (method === 'harness.settings.get') return initial;
     if (method === 'harness.settings.save') return {...initial, effective:params.settings, revision:4};
   });
-  f.view.open('runtime'); await settle();
+  await f.view.open('runtime');
   const clock = f.node('settings-clock-notice-enabled'), progress = f.node('settings-progress-reminder-enabled');
   assert.equal(f.node('settings-reminders-managed').hidden, true);
   assert.equal(f.node('settings-clock-notice-enabled-field').hidden, false);
@@ -260,7 +281,7 @@ test('managed Runtime shows the global-settings route, not editable duplicate co
   f.state.workbench = true; f.state.workspaceId = 'workspace-1';
   const hostCalls = [];
   f.rpc.host = async (method, params) => {hostCalls.push({method,params}); return {revision:0,team_enabled_by_default:false,ai_approval:false};};
-  f.view.open('runtime'); await settle();
+  await f.view.open('runtime');
   assert.deepEqual(hostCalls, []);
   assert.equal(f.node('settings-reminders-managed').hidden, false);
   assert.equal(f.node('settings-clock-notice').hidden, true);
@@ -298,8 +319,7 @@ test('runtime is read-only by default but still reads settings and session skill
     if (method === 'session.skills') return {catalog:{entries:[]}};
   });
   f.state.session = {id:'fixture-session'};
-  f.view.open('runtime');
-  await settle();
+  await f.view.open('runtime');
   const node = f.node, toggle = node('settings-runtime-edit-toggle');
   const [alias, path] = descendants(node('settings-skills-extra-list')).filter(n => n.tagName === 'INPUT');
   const remove = descendants(node('settings-skills-extra-list')).find(n => n.tagName === 'BUTTON');
@@ -335,17 +355,34 @@ test('runtime is read-only by default but still reads settings and session skill
   assert.equal(node('settings-runtime-max-steps').readOnly, false);
   assert.equal(node('settings-cumulative-prices').readOnly, false);
   assert.equal(node('settings-policy-scenario').disabled, false);
-  assert.equal(node('settings-save').disabled, false);
+  assert.equal(node('settings-save').disabled, true);
   assert.equal(node('settings-reset').disabled, false);
   assert.equal(node('settings-add-skill-extra').disabled, false);
   const [unlockedAlias] = descendants(node('settings-skills-extra-list')).filter(n => n.tagName === 'INPUT');
   assert.equal(unlockedAlias.readOnly, false);
   unlockedAlias.value = 'renamed'; unlockedAlias.oninput();
   assert.equal(f.view.harnessDraft().runtime.skills.extra[0].alias, 'renamed');
+  assert.equal(node('settings-save').disabled, false);
   toggle.onclick();
   assert.equal(unlockedAlias.readOnly, true);
   assert.equal(node('settings-save').disabled, true);
   assert.match(node('settings-runtime-edit-status').textContent, /未保存的草稿/);
+});
+
+test('known rejected Harness and ingress files retain their recovery save', async t => {
+  const f = fixture(t, [...HARNESS_CAPABILITIES, ...INGRESS_CAPABILITIES], method => {
+    if (method === 'harness.settings.get') return {...structuredClone(harnessGet), warnings:['settings_file_invalid']};
+    if (method === 'ingress.settings.get') return {effective:{}, source:'config', revision_token:{rejected:'2'}};
+  });
+  await f.view.open('runtime');
+  const save = f.node('settings-save');
+  assert.equal(save.disabled, true, 'the runtime lock still applies');
+  f.node('settings-runtime-edit-toggle').onclick();
+  assert.equal(f.view.hasDirty(), false);
+  assert.equal(save.disabled, false);
+  await f.view.selectTab('ingress');
+  assert.equal(f.view.hasDirty(), false);
+  assert.equal(save.disabled, false);
 });
 
 test('saving prompts carries the saved runtime values, not a locked runtime draft', async t => {
@@ -354,14 +391,16 @@ test('saving prompts carries the saved runtime values, not a locked runtime draf
     if (method === 'harness.settings.get') return initial;
     if (method === 'harness.settings.save') return {...initial, effective:params.settings, revision:params.expected_revision + 1};
   });
-  f.view.open('runtime'); await settle();
+  await f.view.open('runtime');
   const node = f.node, steps = node('settings-runtime-max-steps'), toggle = node('settings-runtime-edit-toggle');
   toggle.onclick();
   steps.value = ''; steps.oninput(); // The unsaved Runtime draft is invalid on purpose.
   f.view.selectTab('prompts');
-  assert.equal(node('settings-save').disabled, false);
+  assert.equal(node('settings-save').disabled, true, 'a locked runtime draft alone cannot be submitted');
   node('settings-prompt-global-mode').value = 'empty'; node('settings-prompt-global-mode').onchange();
+  assert.equal(node('settings-save').disabled, false);
   await f.view.save();
+  assert.equal(node('settings-save').disabled, true, 'the retained runtime draft is still locked');
   assert.equal(f.calls[1].method, 'harness.settings.save');
   assert.equal(f.calls[1].params.expected_revision, 7);
   assert.equal(f.calls[1].params.settings.runtime.max_steps, 32);
@@ -396,8 +435,7 @@ test('provider-only capabilities hide every harness panel and never call harness
   await settle();
   assert.deepEqual(f.calls.map(call => call.method), ['provider.settings.get']);
   assert.equal(f.node('settings-panel-provider').hidden, false);
-  f.view.selectTab('runtime');
-  await settle();
+  await f.view.selectTab('runtime');
   assert.equal(f.view.activeTab(), 'provider');
   assert.equal(f.calls.length, 1);
 });
@@ -406,8 +444,7 @@ test('harness-only capabilities keep the entry, hide Provider and load harness o
   f.view.sync();
   assert.equal(f.node('settings-btn').hidden, false);
   assert.equal(f.node('settings-tab-provider').hidden, true);
-  f.view.open();
-  await settle();
+  await f.view.open();
   assert.deepEqual(f.calls.map(call => call.method), ['harness.settings.get']);
   assert.equal(f.view.activeTab(), 'runtime');
   assert.equal(f.node('settings-panel-provider').hidden, true);
@@ -427,14 +464,12 @@ test('tab switch clears shared status but keeps the real dirty draft', async t =
   f.view.open();
   await settle();
   assert.match(f.node('settings-status').textContent, /已读取服务商/);
-  f.view.selectTab('prompts');
-  await settle();
+  await f.view.selectTab('prompts');
   assert.doesNotMatch(f.node('settings-status').textContent, /已读取服务商/);
   f.node('settings-prompt-global-mode').value = 'empty';
   f.node('settings-prompt-global-mode').onchange();
   assert.match(f.node('settings-dirty').textContent, /未保存的 Harness/);
-  f.view.selectTab('system');
-  await settle();
+  await f.view.selectTab('system');
   assert.doesNotMatch(f.node('settings-status').textContent, /已读取服务商/);
   assert.match(f.node('settings-dirty').textContent, /未保存的 Harness/);
 });
@@ -443,8 +478,7 @@ test('dirty line tracks the active tab and clear resets both drafts', async t =>
   const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
   f.view.open();
   await settle();
-  f.view.selectTab('prompts');
-  await settle();
+  await f.view.selectTab('prompts');
   assert.match(f.node('settings-dirty').textContent, /Harness 设置与最近/);
   f.node('settings-prompt-global-mode').value = 'empty';
   f.node('settings-prompt-global-mode').onchange();
@@ -493,8 +527,7 @@ test('closing preserves Harness drafts and explicit discard removes them', async
     else delete globalThis.confirm;
   });
   const f = fixture(t, [...HARNESS_CAPABILITIES]);
-  f.view.open();
-  await settle();
+  await f.view.open();
   f.node('settings-runtime-edit-toggle').onclick();
   f.node('settings-runtime-max-steps').value = '44';
   f.node('settings-runtime-max-steps').oninput();
@@ -531,20 +564,17 @@ test('dirty tab navigation preserves drafts without prompting or saving', async 
   assert.equal(f.node('settings-save').textContent, '保存服务商');
   const key = f.view.draft().providers[0].key;
   f.view.updateProviderField(key, 'name', 'Changed provider');
-  f.view.selectTab('runtime');
-  await settle();
+  await f.view.selectTab('runtime');
   assert.equal(asks, 0);
   assert.equal(f.view.activeTab(), 'runtime');
   assert.equal(f.calls.filter(call => /\.(save|reset)$/.test(call.method)).length, 0);
   answer = true;
-  f.view.selectTab('runtime');
-  await settle();
+  await f.view.selectTab('runtime');
   assert.equal(f.view.activeTab(), 'runtime');
   assert.equal(f.node('settings-save').textContent, '保存运行参数');
   assert.equal(f.calls.filter(call => call.method === 'harness.settings.get').length, 1);
   assert.equal(f.view.draft().providers[0].name, 'Changed provider');
-  f.view.selectTab('system');
-  await settle();
+  await f.view.selectTab('system');
   assert.equal(f.view.activeTab(), 'system');
   assert.equal(f.node('settings-save').textContent, '系统只读');
   assert.equal(f.node('settings-save').disabled, true);
@@ -554,11 +584,45 @@ test('dirty tab navigation preserves drafts without prompting or saving', async 
 
 
 
+test('closing settings during the first KB import does not mount an inactive view or issue a read', async t => {
+  const f=fixture(t,[...KB_CAPABILITIES]);
+  f.view.sync();
+  const pending=f.view.open('kb');
+  assert.equal(f.node('settings-panel-kb').hidden,true);
+  assert.match(f.node('settings-status').textContent,/正在加载资料库/);
+  f.view.close();
+  assert.equal(await pending,false);
+  assert.equal(f.view.kbView,undefined);
+  assert.deepEqual(f.calls,[]);
+  assert.equal(await f.view.open('kb'),true);
+  assert.equal(f.node('settings-panel-kb').hidden,false);
+  assert.equal(f.calls.filter(call=>call.method==='kb.observe.summary').length,1);
+});
+
+test('KB authorization readback is skipped until loaded and still reconciles and revokes while closed', async t => {
+  const grant={grant_id:'g-read',subject:'client',scope:'read',target:'global',created_at:'now'};
+  const f=fixture(t,[...KB_CAPABILITIES],method=>method==='grant.list'?{grants:[grant]}:undefined);
+  f.view.sync();
+  assert.equal(f.view.onGrantRevoked(grant),false);
+  assert.equal(await f.view.reconcileGrants(),false);
+  assert.equal(f.view.kbView,undefined);
+  assert.deepEqual(f.calls,[]);
+  assert.equal(await f.view.open('kb'),true);
+  f.view.close();
+  assert.equal(await f.view.reconcileGrants(),true);
+  assert.equal(f.calls.filter(call=>call.method==='grant.list').length,2);
+  assert.deepEqual(f.view.kbView.data().grants,[grant]);
+  assert.equal(f.view.onGrantRevoked(grant),true);
+  assert.deepEqual(f.view.kbView.data().grants,[]);
+});
+
 test('production settings tab switch reloads the KB queue after session change and never leaves an empty queue', async t => {
   const f = fixture(t, [...SETTINGS_CAPABILITIES, ...KB_CAPABILITIES, KB_REVIEW_READ, KB_REVIEW_WRITE]);
   const listCalls = () => f.calls.filter(call => call.method === 'kb.proposal.list').length;
   f.view.sync();
-  f.view.selectTab('kb');
+  await f.view.open('kb');
+  f.node('settings-kb-scope').value = 'workspace'; f.node('settings-kb-scope').onchange();
+  for (let i = 0; i < 60 && (f.view.kbView.isBusy() || !f.view.kbView.isLoaded()); i++) await settle();
   for (let i = 0; i < 60 && (listCalls() < 1 || !f.node('settings-kb-review-list').textContent.includes('KB candidate')); i++) await settle();
   assert.equal(listCalls(), 1);
   assert.match(f.node('settings-kb-review-list').textContent, /KB candidate/);
@@ -580,7 +644,7 @@ test('production settings tab switch reloads the KB queue after session change a
 });
 
 test('legacy workspace directory capability alone exposes no writable settings', t => {
-  const f=fixture(t,WORKSPACE_CAPABILITIES);
+  const f=fixture(t,['workspace.settings.get','workspace.settings.save','workspace.settings.reset']);
   f.view.sync();
   assert.equal(f.node('settings-btn').hidden,true);
   f.view.open();
@@ -595,11 +659,11 @@ test('discarding configuration drafts preserves a pending KB export and its late
     if(method==='kb.export'){params=value;return new Promise(resolve=>resolveExport=resolve);}
   });
   const before=globalThis.confirm;globalThis.confirm=()=>true;t.after(()=>globalThis.confirm=before);
-  f.view.open();await settle();
+  await f.view.open();
   f.node('settings-runtime-edit-toggle').onclick();
   f.node('settings-runtime-max-steps').value='33';f.node('settings-runtime-max-steps').oninput();
   assert.equal(f.view.hasDirty(),true);
-  f.view.selectTab('kb');await settle();
+  await f.view.selectTab('kb');
   const pending=f.view.kbView.exportView().start();
   assert.equal(f.view.kbView.exportView().isBusy(),true);
   assert.equal(f.view.discardChanges(),true);
@@ -624,7 +688,8 @@ test('prearchive entry opens workspace merge choices without global access or cr
   const before=f.calls.length;
   assert.equal(f.view.workspaceLifecycle.openMerge(),true);
   assert.equal(f.view.isOpen(),true,'left sidebar merge opens the visible settings dialog');
-  for(let n=0;n<30&&!f.view.kbView.isLoaded();n++)await settle();
+  assert.equal(f.view.kbView,undefined);
+  for(let n=0;n<30&&!f.view.kbView?.isLoaded();n++)await settle();
   assert.equal(f.node('settings-panel-kb').hidden,false);
   assert.equal(f.node('settings-kb-merge-details').dataset.tabActive,'true');
   assert.equal(f.calls.slice(before).some(c=>c.method.startsWith('kb.merge.')||c.method==='workspace.archive'||c.method==='grant.grant'||c.params?.scope==='global'),false);
@@ -636,15 +701,19 @@ test('prearchive entry preserves loaded KB drafts and never refreshes an existin
     const workspace={workspace_id:'00000000-0000-4000-8000-000000000010',workspace_dir:'/project',path_utf8:true,lifecycle:'active',revision:1,execution_available:true};
     const caps=[...KB_CAPABILITIES,'kb.merge','workspace.get','workspace.list','workspace.archive','workspace.restore'];
     const f=fixture(t,caps,method=>method==='workspace.get'?{workspace}:undefined);
-    f.view.sync();await f.view.workspaceLifecycle.refresh();await f.view.kbView.load();
+    f.view.sync();await f.view.workspaceLifecycle.refresh();await f.view.open('kb');
     if(scope==='global') {
       f.node('settings-kb-scope').value='global';f.node('settings-kb-scope').onchange();
+      for(let n=0;n<30&&f.view.kbView.isBusy();n++)await settle();
+    } else {
+      f.node('settings-kb-scope').value='workspace';f.node('settings-kb-scope').onchange();
       for(let n=0;n<30&&f.view.kbView.isBusy();n++)await settle();
     }
     await f.view.kbView.selectItem('item-1');
     f.node('settings-kb-item-body').value='unsaved '+scope;
     f.node('settings-kb-proposal-reason').value='preserved reason';
     const previous=JSON.stringify(f.view.kbView.data().merge),before=f.calls.length;
+    f.view.close();
     assert.equal(f.view.workspaceLifecycle.openMerge(),true);await settle();
     assert.equal(f.node('settings-kb-item-body').value,'unsaved '+scope);
     assert.equal(f.node('settings-kb-proposal-reason').value,'preserved reason');
@@ -654,10 +723,56 @@ test('prearchive entry preserves loaded KB drafts and never refreshes an existin
   });
 });
 
+test('settings KB opens global by default and preserves drafts across scope switches and reopen', async t => {
+  const f = fixture(t, KB_CAPABILITIES);
+  f.view.sync();
+  await f.view.open('kb');
+  assert.equal(f.view.activeTab(), 'kb');
+  assert.equal(f.view.kbView.scope(), 'global');
+  assert.equal(f.node('settings-kb-scope').value, 'global');
+  const entry = f.node('workspace-lifecycle-kb');
+  assert.equal(entry.hidden, false);
+  const scopeField = f.node('settings-kb-scope');
+  scopeField.value = 'workspace'; scopeField.onchange();
+  for (let n = 0; n < 30 && (f.view.kbView.isBusy() || !f.view.kbView.isLoaded()); n++) await settle();
+  assert.equal(f.view.kbView.scope(), 'workspace');
+  await f.view.kbView.selectItem('item-1');
+  f.node('settings-kb-item-body').value = 'unsaved edit';
+  f.view.close();
+  await entry.onclick();
+  assert.equal(f.view.kbView.scope(), 'workspace');
+  assert.equal(f.node('settings-kb-item-body').value, 'unsaved edit');
+  scopeField.value = 'global'; scopeField.onchange();
+  for (let n = 0; n < 30 && (f.view.kbView.isBusy() || !f.view.kbView.isLoaded()); n++) await settle();
+  assert.equal(f.view.kbView.scope(), 'global');
+  f.node('settings-kb-item-body').value = 'global draft';
+  f.view.close();
+  await f.view.open('kb');
+  assert.equal(f.view.kbView.scope(), 'global');
+  assert.equal(f.node('settings-kb-item-body').value, 'global draft');
+  f.view.close();
+  const previous = globalThis.confirm;
+  t.after(() => { if (previous) globalThis.confirm = previous; else delete globalThis.confirm; });
+  globalThis.confirm = () => false;
+  await entry.onclick();
+  assert.equal(f.view.kbView.scope(), 'global');
+  assert.equal(f.node('settings-kb-item-body').value, 'global draft');
+  assert.equal(f.view.isOpen(), false);
+  globalThis.confirm = () => true;
+  await entry.onclick();
+  assert.equal(f.view.kbView.scope(), 'workspace');
+  assert.equal(f.view.isOpen(), true);
+});
+
+test('settings body has no cross-page global KB entry', () => {
+  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(html, /id="settings-global-kb"/);
+  assert.doesNotMatch(html, />打开全局资料库</);
+});
+
 test('prompts and tools tabs cannot bypass the runtime lock via whole-file harness reset', async t => {
   const f = fixture(t, HARNESS_CAPABILITIES);
-  f.view.open('runtime');
-  await settle();
+  await f.view.open('runtime');
   assert.equal(f.node('settings-reset').disabled, true);
   assert.equal(
     f.node('settings-reset').title,
@@ -666,7 +781,18 @@ test('prompts and tools tabs cannot bypass the runtime lock via whole-file harne
   for (const tab of ['prompts', 'tools']) {
     f.view.selectTab(tab);
     await settle();
-    assert.equal(f.node('settings-save').disabled, false, tab + ' save remains allowed');
+    const save = f.node('settings-save');
+    assert.equal(save.disabled, true, tab + ' has no changes yet');
+    const input = f.node(tab === 'prompts' ? 'settings-prompt-global-mode' : 'settings-tools-timeout-ms');
+    const initial = input.value, change = tab === 'prompts' ? input.onchange : input.oninput;
+    input.value = tab === 'prompts' ? 'custom' : '30001'; change();
+    if (tab === 'prompts') {
+      const prompt = f.node('settings-prompt-global');
+      prompt.value = 'Local draft'; prompt.oninput();
+    }
+    assert.equal(save.disabled, false, tab + ' saves actual edits');
+    input.value = initial; change();
+    assert.equal(save.disabled, true, tab + ' is clean after reverting');
     assert.equal(f.node('settings-reset').disabled, true, tab + ' reset must require runtime unlock');
     assert.equal(
       f.node('settings-reset').title,
@@ -675,8 +801,7 @@ test('prompts and tools tabs cannot bypass the runtime lock via whole-file harne
     );
     assert.equal(await f.view.reset(), false);
   }
-  f.view.selectTab('runtime');
-  await settle();
+  await f.view.selectTab('runtime');
   f.node('settings-runtime-edit-toggle').onclick();
   assert.equal(f.node('settings-reset').disabled, false);
   assert.equal(f.node('settings-reset').title, '');
@@ -717,6 +842,44 @@ test('host capabilities route provider discovery and keep kb gated when no works
   assert.equal(f.calls.length, 0);
 });
 
+test('an empty workbench opens the shared library through the host and a workspace defaults its KB tab to global', async t => {
+  const f = fixture(t, []);
+  f.state.workbench = true;
+  f.view.sync();
+  assert.equal(f.node('settings-tab-kb').disabled, true);
+  f.state.hostCapabilities.add('workbench.kb.global');
+  const hostCalls = [];
+  f.rpc.host = (method, params) => {
+    hostCalls.push({method, params});
+    return f.rpc.call(method.slice('workbench.'.length), params);
+  };
+  f.view.sync();
+  assert.equal(f.node('workspace-lifecycle-kb').hidden, true);
+  await f.view.open('kb');
+  assert.equal(f.view.kbView.scope(), 'global');
+  assert.equal(f.node('settings-kb-scope').disabled, true);
+  assert.equal(f.node('settings-kb-item-import-btn').disabled, true);
+  assert.ok(hostCalls.some(row => row.method === 'workbench.kb.item.list' && row.params.scope === 'global'));
+  assert.equal(hostCalls.some(row => row.method === 'workbench.grant.grant'), false);
+  f.state.workspaceId = 'worker-a';
+  f.state.capabilities = new Set(KB_CAPABILITIES);
+  f.state.connectionEpoch++;
+  f.view.clear();
+  f.view.sync();
+  await f.view.open('kb');
+  assert.equal(f.view.kbView.scope(), 'global', 'a selected workspace still opens the KB tab at global scope');
+  f.view.close();
+  const count = hostCalls.length;
+  const previous = globalThis.confirm;
+  t.after(() => { if (previous) globalThis.confirm = previous; else delete globalThis.confirm; });
+  globalThis.confirm = () => true;
+  await f.node('workspace-lifecycle-kb').onclick();
+  assert.equal(f.view.kbView.scope(), 'workspace');
+  assert.equal(f.node('settings-kb-scope').disabled, false);
+  assert.equal(hostCalls.length, count);
+  assert.ok(f.calls.some(row => row.method === 'kb.item.list' && row.params.scope === 'workspace'));
+});
+
 test('ingress status note never stays stuck when plugin.status is unavailable in standalone or workbench mode', async t => {
   const ingressResponse = {
     effective: {name: 'webui', command: null, args: [], cwd: null, env_allowlist: ['PATH'],
@@ -725,20 +888,47 @@ test('ingress status note never stays stuck when plugin.status is unavailable in
   };
   const standalone = fixture(t, INGRESS_CAPABILITIES, method => method === 'ingress.settings.get' ? structuredClone(ingressResponse) : undefined);
   standalone.node('settings-plugin-status-note').textContent = '等待 Core 状态。';
-  standalone.view.open('ingress');
-  await settle();
+  await standalone.view.open('ingress');
   assert.equal(standalone.node('settings-plugin-status-note').textContent, '当前 Core 未提供实时插件状态能力。');
 
   const workbenchOpen = fixture(t, INGRESS_CAPABILITIES, method => method === 'ingress.settings.get' ? structuredClone(ingressResponse) : undefined);
   workbenchOpen.state.workbench = true;
   workbenchOpen.state.workspaceId = 'ws-1';
   workbenchOpen.node('settings-plugin-status-note').textContent = '等待 Core 状态。';
-  workbenchOpen.view.open('ingress');
-  await settle();
+  await workbenchOpen.view.open('ingress');
   assert.equal(
     workbenchOpen.node('settings-plugin-status-note').textContent,
     '工作台模式下仅管理全局插件启动配置；实时插件状态与热重启仅在独立 Core 模式提供。',
   );
+});
+
+test('revoking plugin.status invalidates snapshots while ingress settings keep the tab open', async t => {
+  const snapshot = name => ({plugins: [{name, state: 'running'}]});
+  let response = snapshot('old-plugin');
+  const f = fixture(t, [...INGRESS_CAPABILITIES, 'plugin.status'], method => {
+    if (method === 'plugin.status') return response;
+    if (method === 'ingress.settings.get') return {effective: {name: 'webui'}, revision: 1};
+  });
+  await f.view.open('ingress');
+  const list = f.node('settings-plugin-list');
+  assert.match(list.textContent, /old-plugin/);
+
+  let finish;
+  response = new Promise(resolve => { finish = resolve; });
+  const pending = f.view.pluginStatusView.load();
+  f.state.capabilities.delete('plugin.status');
+  f.view.sync();
+  assert.equal(f.node('settings-panel-ingress').hidden, false);
+  assert.doesNotMatch(list.textContent, /old-plugin/);
+
+  f.state.capabilities.add('plugin.status');
+  f.view.sync();
+  finish(snapshot('late-plugin'));
+  assert.equal(await pending, false);
+  assert.doesNotMatch(list.textContent, /old-plugin|late-plugin/);
+  response = snapshot('fresh-plugin');
+  assert.equal(await f.view.pluginStatusView.load(), true);
+  assert.match(list.textContent, /fresh-plugin/);
 });
 
 test('system tab distinguishes loading/unavailable/unopened workspace and preserves open protocol details across unrelated syncs', async t => {
@@ -749,8 +939,7 @@ test('system tab distinguishes loading/unavailable/unopened workspace and preser
   withoutDir.schema.fields['runtime.skills.disabled'] = {type: 'array', max_items: 256};
   const f = fixture(t, [...HARNESS_CAPABILITIES, 'workspace.get'], method => method === 'harness.settings.get' ? structuredClone(withoutDir) : undefined);
   f.state.workspaceLifecycleLoading = true;
-  f.view.open('system');
-  await settle();
+  await f.view.open('system');
   assert.equal(f.node('settings-system-workspace-dir').textContent, '正在读取…');
   const caps = f.node('settings-system-capabilities');
   const details = caps.children.find(child => child.tagName === 'DETAILS');
@@ -774,6 +963,37 @@ test('system tab distinguishes loading/unavailable/unopened workspace and preser
   assert.equal(afterDirDetails.open, true);
   f.view.sync();
   assert.strictEqual(caps.children.find(child => child.tagName === 'DETAILS'), afterDirDetails);
+});
+
+test('system protocol details track only the displayed harness settings methods', async t => {
+  const f = fixture(t, [...HARNESS_CAPABILITIES, ...SETTINGS_CAPABILITIES]);
+  f.state.workbench = true;
+  f.state.workspaceId = 'ws-1';
+  await f.view.open('system');
+  const details = () => f.node('settings-system-capabilities').children.find(child => child.tagName === 'DETAILS');
+  const original = details();
+  assert.equal(original.textContent, '协议明细harness.settings.get · harness.settings.save · harness.settings.reset');
+  original.open = true;
+  const syncUnchanged = () => {
+    f.view.sync();
+    assert.strictEqual(details(), original);
+    assert.equal(original.open, true);
+  };
+  f.state.capabilities.add('harness.settings.export');
+  syncUnchanged();
+  f.state.capabilities.delete('harness.settings.export');
+  syncUnchanged();
+  // Same three methods now come from the host; changes in the unused scope do not matter.
+  f.state.hostCapabilities = new Set(HARNESS_CAPABILITIES.map(cap => 'workbench.' + cap));
+  syncUnchanged();
+  f.state.capabilities.delete('harness.settings.reset');
+  syncUnchanged();
+  // Fall back to the scoped list without borrowing the host's remaining reset method.
+  f.state.hostCapabilities = new Set(['workbench.harness.settings.reset']);
+  f.view.sync();
+  assert.equal(details().textContent, '协议明细harness.settings.get · harness.settings.save');
+  assert.equal(details().open, true);
+  assert.deepEqual(f.calls.map(call => call.method), ['harness.settings.get']);
 });
 
 test('multi-RPC domains never split host reads from scoped writes', async t => {
@@ -827,16 +1047,20 @@ test('multi-RPC domains never split host reads from scoped writes', async t => {
   const key = f.view.draft().providers[0].key;
   f.view.updateProviderField(key, 'name', 'Scoped Provider');
   await f.view.save();
-  f.view.selectTab('prompts');
-  await settle();
+  await f.view.selectTab('prompts');
   f.node('settings-prompt-global-mode').value = 'empty';
   f.node('settings-prompt-global-mode').onchange();
   await f.view.save();
-  f.view.selectTab('ingress');
-  await settle();
-  f.node('settings-ingress-name').value = 'scoped-ingress';
-  f.node('settings-ingress-name').oninput();
+  await f.view.selectTab('ingress');
+  const save = f.node('settings-save'), name = f.node('settings-ingress-name');
+  assert.equal(save.disabled, true);
+  name.value = 'scoped-ingress'; name.oninput();
+  assert.equal(save.disabled, false);
+  name.value = 'webui'; name.oninput();
+  assert.equal(save.disabled, true);
+  name.value = 'scoped-ingress'; name.oninput();
   await f.view.save();
+  assert.equal(save.disabled, true);
   assert.deepEqual(hostCalls, [], 'partial host capabilities must not intercept reads when worker owns full domain');
   assert.deepEqual(
     f.calls.map(call => call.method),
@@ -846,4 +1070,78 @@ test('multi-RPC domains never split host reads from scoped writes', async t => {
       'ingress.settings.get', 'ingress.settings.save',
     ],
   );
+});
+
+function ingressSnapshot(name, revision) {
+  return {effective: {name, command: null, args: [], cwd: null, env_allowlist: [],
+    startup_timeout_ms: 5000, shutdown_timeout_ms: 3000, restart_attempts: 2, config: {}}, revision};
+}
+
+test('ingress read revocation clears the form and rejects a late get without dropping plugin status', async t => {
+  let result = ingressSnapshot('old', 2);
+  const f = fixture(t, [...INGRESS_CAPABILITIES, 'plugin.status'], method => {
+    if (method === 'ingress.settings.get') return result;
+    if (method === 'plugin.status') return {plugins: [{name: 'live-plugin', state: 'running'}]};
+  });
+  await f.view.open('ingress');
+  const name = f.node('settings-ingress-name'), list = f.node('settings-plugin-list');
+  assert.equal(name.value, 'old');
+  const deferred = Promise.withResolvers();
+  result = deferred.promise;
+  const pending = f.view.load();
+  await settle();
+  const reads = () => f.calls.filter(c => c.method === 'ingress.settings.get').length;
+  assert.equal(reads(), 2);
+  f.state.capabilities.delete('ingress.settings.get'); f.view.sync();
+  assert.equal(name.value, '');
+  assert.equal(f.view.ingressDraft(), null);
+  assert.equal(f.node('settings-panel-ingress').hidden, false);
+  assert.match(list.textContent, /live-plugin/);
+  f.state.capabilities.add('ingress.settings.get'); f.view.sync();
+  deferred.resolve(ingressSnapshot('late', 3)); await pending;
+  assert.equal(name.value, '');
+  assert.equal(reads(), 2);
+  result = ingressSnapshot('fresh', 4); await f.view.load();
+  assert.equal(name.value, 'fresh');
+  assert.equal(reads(), 3);
+  assert.match(list.textContent, /live-plugin/);
+  assert.equal(f.calls.filter(c => c.method === 'plugin.status').length, 1);
+  name.value = 'same-source-draft'; name.oninput();
+  f.state.capabilities.delete('ingress.settings.save'); f.view.sync();
+  assert.equal(f.node('settings-save').disabled, true);
+  f.state.capabilities.add('ingress.settings.save'); f.view.sync();
+  assert.equal(f.node('settings-save').disabled, false);
+  assert.equal(name.value, 'same-source-draft');
+  assert.equal(reads(), 3);
+});
+
+test('ingress read source switch blocks stale workspace writes until explicit host get', async t => {
+  const f = fixture(t, INGRESS_CAPABILITIES, method => {
+    if (method === 'ingress.settings.get') return ingressSnapshot('worker', 7);
+  });
+  f.state.workbench = true; f.state.workspaceId = 'ws-1';
+  f.state.hostCapabilities = new Set(['workbench.ingress.settings.get']);
+  const host = [];
+  f.rpc.host = async (method, params) => {
+    host.push({method, params});
+    return ingressSnapshot(params.ingress?.name ?? 'host', method.endsWith('.get') ? 17 : 18);
+  };
+  await f.view.open('ingress');
+  const name = f.node('settings-ingress-name');
+  assert.equal(name.value, 'worker');
+  name.value = 'worker-draft'; name.oninput();
+  assert.equal(f.view.hasDirty(), true);
+  f.state.hostCapabilities = new Set(INGRESS_CAPABILITIES.map(cap => 'workbench.' + cap));
+  f.view.sync(); await f.view.save(); await f.view.reset();
+  assert.deepEqual(host, []);
+  assert.deepEqual(f.calls.map(c => c.method), ['ingress.settings.get']);
+  assert.equal(name.value, '');
+  assert.equal(f.view.hasDirty(), false);
+  await f.view.load(); assert.equal(name.value, 'host');
+  name.value = 'host-draft'; name.oninput(); await f.view.save(); await f.view.reset();
+  assert.deepEqual(host.map(c => c.method), ['workbench.ingress.settings.get', 'workbench.ingress.settings.save', 'workbench.ingress.settings.reset']);
+  assert.equal(host[1].params.ingress.name, 'host-draft');
+  assert.equal(host[1].params.expected_revision, 17);
+  assert.equal(host[2].params.expected_revision, 18);
+  assert.deepEqual(f.errors, []);
 });

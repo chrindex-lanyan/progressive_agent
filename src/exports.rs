@@ -2,7 +2,7 @@
 //! import authority, or recoverable business state. Core constructs this once,
 //! after Storage::open holds the instance lock, on a blocking thread.
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::{
     Arc, Mutex,
@@ -27,7 +27,7 @@ use crate::bundle::{self, BuiltExport, ExportOptions};
 use crate::journal::{AppendOutcome, AssetRef, EventDraft};
 use crate::kb::KbScope;
 use crate::kb_export::{self, KbExportArtifact};
-use crate::storage::{JournalEvent, Storage};
+use crate::storage::{ASSET_BLOCK_BYTES, JournalEvent, Storage, read_verified_page};
 use crate::wire::{BUSY, CONFLICT, NOT_FOUND, NOT_READY, RpcError, STORAGE_ERROR};
 
 const MIB: u64 = 1024 * 1024;
@@ -175,6 +175,39 @@ fn zip_name(id: Uuid) -> String {
     format!("{id}.zip")
 }
 
+// This proof belongs only to the in-memory, successfully published artifact.
+#[derive(Clone)]
+struct CachedFile {
+    identity: Identity,
+    times: [i64; 4],
+    blocks: Arc<[[u8; 32]]>,
+}
+
+fn content_times(m: &Metadata) -> Result<[i64; 4], RpcError> {
+    #[cfg(unix)]
+    {
+        Ok([m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec()])
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        Err(storage_error())
+    }
+}
+
+impl CachedFile {
+    fn check(&self, metadata: &Metadata, len: u64) -> Result<(), RpcError> {
+        private_regular(metadata)?;
+        if identity(metadata)? != self.identity
+            || metadata.len() != len
+            || content_times(metadata)? != self.times
+        {
+            return Err(storage_error());
+        }
+        Ok(())
+    }
+}
+
 /// Every operation after initialization is relative to retained capabilities.
 /// fs_gate serializes our own deletion/publication/read races, never Store/jobs.
 struct CacheFs {
@@ -272,7 +305,7 @@ impl CacheFs {
         let _guard = self.fs_gate.lock().map_err(|_| storage_error())?;
         self.remove_name(&zip_name(id), expected)
     }
-    fn write(&self, job: &Job, bytes: &[u8]) -> Result<Identity, RpcError> {
+    fn write(&self, job: &Job, bytes: &[u8]) -> Result<CachedFile, RpcError> {
         let _guard = self.fs_gate.lock().map_err(|_| storage_error())?;
         self.check_directory()?;
         job.check_cancel()?;
@@ -296,9 +329,11 @@ impl CacheFs {
         let id = identity(&metadata)?;
         let result = (|| {
             private_regular(&metadata)?;
-            for chunk in bytes.chunks(CHUNK) {
+            let mut blocks = Vec::with_capacity(bytes.len().div_ceil(ASSET_BLOCK_BYTES));
+            for chunk in bytes.chunks(ASSET_BLOCK_BYTES) {
                 job.check_cancel()?;
                 file.write_all(chunk).map_err(|_| storage_error())?;
+                blocks.push(Sha256::digest(chunk).into());
             }
             file.sync_all().map_err(|_| storage_error())?;
             sync_dir(&self.dir)?;
@@ -309,7 +344,11 @@ impl CacheFs {
                 return Err(storage_error());
             }
             job.check_cancel()?;
-            Ok(id)
+            Ok(CachedFile {
+                identity: id,
+                times: content_times(&after)?,
+                blocks: blocks.into(),
+            })
         })();
         drop(file);
         if result.is_err() {
@@ -334,53 +373,34 @@ impl CacheFs {
             .dir
             .open_with(zip_name(operation), &options)
             .map_err(|_| storage_error())?;
-        let before = file.metadata().map_err(|_| storage_error())?;
-        private_regular(&before)?;
-        if identity(&before)? != ready.identity || before.len() != ready.reference.bytes {
-            return Err(storage_error());
-        }
-        if offset > before.len() {
+        let len = ready.reference.bytes;
+        ready
+            .file
+            .check(&file.metadata().map_err(|_| storage_error())?, len)?;
+        if offset > len {
             return Err(RpcError::invalid_params("asset offset is outside content"));
         }
-        let end = offset.saturating_add(limit as u64).min(before.len());
-        // Authenticate the complete bounded file on every call, but retain only
-        // the requested page (<=64 KiB), not an archive-sized allocation.
-        let mut hash = Sha256::new();
-        let mut buffer = [0u8; CHUNK];
-        let mut page = Vec::with_capacity((end - offset) as usize);
-        let mut position = 0u64;
-        loop {
-            let count = file.read(&mut buffer).map_err(|_| storage_error())?;
-            if count == 0 {
-                break;
-            }
-            let next = position + count as u64;
-            if next > ready.reference.bytes {
-                return Err(storage_error());
-            }
-            hash.update(&buffer[..count]);
-            let start = position.max(offset);
-            let stop = next.min(end);
-            if start < stop {
-                page.extend_from_slice(
-                    &buffer[(start - position) as usize..(stop - position) as usize],
-                );
-            }
-            position = next;
-        }
-        let after = file.metadata().map_err(|_| storage_error())?;
-        private_regular(&after)?;
-        if identity(&after)? != ready.identity
-            || after.len() != position
-            || position != ready.reference.bytes
-            || format!("{:x}", hash.finalize()) != ready.reference.sha256
-        {
-            return Err(storage_error());
-        }
+        let end = offset.saturating_add(limit as u64).min(len);
+        let range = offset as usize..end as usize;
+        let mut page = Vec::with_capacity(range.len());
+        // The proof was built from the archive bytes before publication.
+        // Authenticate only the blocks that can contribute to this page.
+        read_verified_page(
+            &mut file,
+            len as usize,
+            &range,
+            &ready.file.blocks,
+            &mut page,
+            &|| Ok(()),
+        )
+        .map_err(|_| storage_error())?;
+        ready
+            .file
+            .check(&file.metadata().map_err(|_| storage_error())?, len)?;
         self.check_directory()?;
         Ok(
             json!({"data_base64":base64::engine::general_purpose::STANDARD.encode(page),
-            "next_offset":end,"eof":end==position,"bytes":position}),
+            "next_offset":end,"eof":end==len,"bytes":len}),
         )
     }
 }
@@ -389,7 +409,7 @@ impl CacheFs {
 struct Ready {
     value: Value,
     reference: AssetRef,
-    identity: Identity,
+    file: CachedFile,
     expires: Instant,
 }
 enum State {
@@ -474,6 +494,7 @@ impl Drop for TaskLease<'_> {
 
 pub struct ExportService {
     store: Arc<Mutex<Storage>>,
+    global_kb: std::sync::OnceLock<Arc<Mutex<Storage>>>,
     settings: ExportSettings,
     fs: Arc<CacheFs>,
     jobs: Mutex<Registry>,
@@ -510,6 +531,7 @@ impl ExportService {
             workers: Arc::new(Semaphore::new(settings.max_concurrent)),
             readers: Arc::new(Semaphore::new(settings.max_concurrent)),
             store,
+            global_kb: Default::default(),
             settings,
             fs,
             jobs: Mutex::new(Registry::default()),
@@ -832,6 +854,21 @@ impl ExportService {
             State::Terminal { .. } | State::Expiring => Err(unavailable()),
         }
     }
+    pub(crate) fn set_global_kb(&self, store: Arc<Mutex<Storage>>) -> Result<(), RpcError> {
+        self.global_kb.set(store).map_err(|_| {
+            RpcError::new(
+                crate::wire::CONFLICT,
+                "global export source already configured",
+            )
+        })
+    }
+    fn kb_store(&self, scope: KbScope) -> &Arc<Mutex<Storage>> {
+        if scope == KbScope::Global {
+            self.global_kb.get().unwrap_or(&self.store)
+        } else {
+            &self.store
+        }
+    }
     fn execute_kb(&self, job: &Job) -> Result<Ready, RpcError> {
         let kb = job.kb.clone().ok_or_else(storage_error)?;
         let built = (|| {
@@ -839,7 +876,10 @@ impl ExportService {
             self.hooks.checkpoint("before_kb_build");
             job.check_cancel()?;
             let snapshot = {
-                let mut store = self.store.lock().map_err(|_| storage_error())?;
+                let mut store = self
+                    .kb_store(kb.scope)
+                    .lock()
+                    .map_err(|_| storage_error())?;
                 store.kb_export_snapshot(kb.scope)?
             };
             job.check_cancel()?;
@@ -878,7 +918,8 @@ impl ExportService {
         let kb = job.kb.clone().ok_or_else(storage_error)?;
         job.check_cancel()?;
         let reference = built.reference.clone();
-        let id = self.fs.write(job, &built.bytes)?;
+        let file = self.fs.write(job, &built.bytes)?;
+        let id = file.identity;
         let counts = built.counts.clone();
         let result = (|| {
             let expires = self.clock.now() + Duration::from_secs(self.settings.ttl_seconds);
@@ -907,7 +948,7 @@ impl ExportService {
             Ok(Ready {
                 value,
                 reference,
-                identity: id,
+                file,
                 expires,
             })
         })();
@@ -944,7 +985,10 @@ impl ExportService {
         if let Some(counts) = counts {
             result["counts"] = counts.clone();
         }
-        let mut store = self.store.lock().map_err(|_| storage_error())?;
+        let mut store = self
+            .kb_store(kb.scope)
+            .lock()
+            .map_err(|_| storage_error())?;
         store
             .kb_export_audit(kb.scope, job.operation, &kb.subject, &result)
             .map_err(|_| storage_error())
@@ -1130,7 +1174,8 @@ impl ExportService {
             State::Terminal {
                 result: Ok(current),
                 ..
-            } if current.reference == ready.reference && current.identity == ready.identity => {}
+            } if current.reference == ready.reference
+                && current.file.identity == ready.file.identity => {}
             _ => return Err(unavailable()),
         }
         Ok(value)
@@ -1146,49 +1191,54 @@ impl ExportService {
     fn execute(&self, job: &Job) -> Result<Ready, RpcError> {
         #[cfg(test)]
         self.hooks.checkpoint("before_build");
-        // A persisted identity is a tombstone only, never download authority.
-        // The lookup is a short serialized read; it never spans the build.
-        let previous = {
+        #[cfg(test)]
+        let scans_before = crate::storage::journal_scan_count_for_test();
+        let snapshot = {
             let store = self.store.lock().map_err(|_| storage_error())?;
-            store.event_status(job.session, job.operation)
-        };
-        let previous = match previous {
-            Ok(value) => value,
-            Err(error) => {
-                if error.code == STORAGE_ERROR {
-                    self.storage_failed();
+            // Verify the journal once for both the tombstone and the snapshot.
+            // A persisted identity is never permission to download again.
+            let journal = match bundle::read_export_journal(
+                &store,
+                job.session,
+                Some(job.operation),
+                &job.cancel,
+            ) {
+                Ok(journal) => journal,
+                Err(error) => {
+                    drop(store);
+                    if error.code == STORAGE_ERROR {
+                        self.storage_failed();
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
-        if let Some(event) = previous {
-            return Err(previous_identity(&event, job.session, Some(job.options))?);
-        }
-        #[cfg(test)]
-        self.hooks.record_build();
-        // Capture one consistent, owned snapshot under Storage, then release it.
-        // Journal paging, state reads and asset manifests are bounded by the
-        // export limits; compression and zero-trust verification run lock-free.
-        let snapshot = job.check_cancel().and_then(|_| {
-            let store = self.store.lock().map_err(|_| storage_error())?;
-            bundle::snapshot_export(&store, job.session, job.options, &job.cancel)
-        });
-        #[cfg(test)]
-        self.hooks.checkpoint("building");
-        #[cfg(test)]
-        let hooks = self.hooks.clone();
-        let built = snapshot.and_then(|snapshot| {
-            // Assets are immutable and content-addressed: each build-time read
-            // takes only a short serialized lookup and the bytes are re-hashed
-            // by the builder, so no pre-snapshot state can leak in.
-            let store = self.store.clone();
-            let read = move |reference: &AssetRef| -> Result<Vec<u8>, RpcError> {
-                #[cfg(test)]
-                hooks.checkpoint("asset_read");
-                let store = store.lock().map_err(|_| storage_error())?;
-                store.read_asset(reference)
             };
-            snapshot.build(job.options, &job.cancel, &read)
+            if let Some(event) = &journal.previous {
+                return Err(previous_identity(event, job.session, Some(job.options))?);
+            }
+            #[cfg(test)]
+            self.hooks.record_build();
+            job.check_cancel()
+                .and_then(|_| {
+                    bundle::snapshot_export(&store, job.session, journal, job.options, &job.cancel)
+                })
+                .map(|snapshot| (snapshot, store.workspace_assets()))
+        };
+        #[cfg(test)]
+        {
+            self.hooks.snapshot_scans.store(
+                crate::storage::journal_scan_count_for_test() - scans_before,
+                Ordering::SeqCst,
+            );
+            self.hooks.checkpoint("building");
+        }
+        let built = snapshot.and_then(|(snapshot, assets)| {
+            // The reader carries only the workspace address space. References
+            // come from the captured snapshot; the builder still checks bytes.
+            snapshot.build(job.options, &job.cancel, &|reference| {
+                #[cfg(test)]
+                self.hooks.checkpoint("asset_read");
+                assets.read(reference)
+            })
         });
         #[cfg(test)]
         self.hooks.checkpoint("after_build");
@@ -1242,7 +1292,8 @@ impl ExportService {
             sha256: format!("{:x}", Sha256::digest(&built.bytes)),
             bytes: built.bytes.len() as u64,
         };
-        let id = self.fs.write(job, &built.bytes)?;
+        let file = self.fs.write(job, &built.bytes)?;
+        let id = file.identity;
         // Drop archive bytes before the durable audit; only bounded metadata remains.
         let BuiltExport {
             bytes,
@@ -1280,7 +1331,7 @@ impl ExportService {
             Ok(Ready {
                 value,
                 reference,
-                identity: id,
+                file,
                 expires,
             })
         })();
@@ -1425,12 +1476,10 @@ impl ExportService {
         }
         let store = self.store.clone();
         self.spawn_io(move || {
-            let previous = {
-                store
-                    .lock()
-                    .map_err(|_| storage_error())?
-                    .event_status(session, operation)?
-            };
+            let previous = store
+                .lock()
+                .map_err(|_| storage_error())?
+                .visit_export_journal(session, Some(operation), drop)?;
             if let Some(event) = previous {
                 let _ = previous_identity(&event, session, None)?;
                 Ok(
@@ -1532,7 +1581,7 @@ impl ExportService {
                     expired.push((
                         *operation,
                         entry.job.clone(),
-                        result.as_ref().ok().map(|ready| ready.identity),
+                        result.as_ref().ok().map(|ready| ready.file.identity),
                     ));
                     *state = State::Expiring;
                 }

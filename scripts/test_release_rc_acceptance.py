@@ -28,9 +28,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_rc_acceptance as acceptance  # noqa: E402
 
 HEAD = "a" * 40
-VERSION = "v0.2.0-rc.1"
-NORMALIZED = "0.2.0-rc.1"
-ROOT = "release-v0.2.0-rc.1-progressive_agent"
+NORMALIZED = "0.2.0-rc.1+daf03f7"
+VERSION = "v" + NORMALIZED
+ROOT = f"release-{VERSION}-progressive_agent"
 TARGET = "x86_64-unknown-linux-musl"
 
 
@@ -46,6 +46,7 @@ def _base_files() -> dict[str, tuple[bytes, int]]:
         "plugins/python-deepseek/run.py": (b"# stdlib plugin\n", 0o644),
         "plugins/python-documents/run.py": (b"# document plugin\n", 0o644),
         "plugins/python-documents/requirements.txt": (b"pypdf==7.0.0\n", 0o644),
+        "scripts/setup_documents.py": (b"# optional setup\n", 0o644),
         "plugins/python-pdf-preview/run.py": (b"# pdf preview worker\n", 0o644),
     }
 
@@ -204,7 +205,7 @@ class ArchiveAcceptanceTests(unittest.TestCase):
     def test_valid_archive_verifies_and_extracts(self) -> None:
         archive = self._archive()
         output = self._output()
-        details = acceptance.verify_archive(archive, output, HEAD, VERSION)
+        details = acceptance.verify_archive(archive, output, HEAD, NORMALIZED)
         self.assertEqual(details["normalized_version"], NORMALIZED)
         self.assertEqual(details["manifest"]["version_source"], "explicit_rc")
         self.assertGreater(details["archive_member_count"], 0)
@@ -212,6 +213,13 @@ class ArchiveAcceptanceTests(unittest.TestCase):
         self.assertTrue((output / ROOT / "progressive-agent").is_file())
         self.assertEqual(stat.S_IMODE((output / ROOT / "progressive-agent").stat().st_mode), 0o755)
         self.assertEqual(stat.S_IMODE((output / ROOT / "README.md").stat().st_mode), 0o644)
+        for expected, error in [
+            ("0.2.0-rc.1+other", "release version does not match"),
+            ("v0.2.0+build", "non-stable semver RC"),
+            ("v0.2.0-rc..1", "non-stable semver RC"),
+        ]:
+            with self.subTest(expected=expected), self.assertRaisesRegex(acceptance.AcceptanceError, error):
+                acceptance.validate_package(output / ROOT, HEAD, expected)
 
     def test_archive_member_and_declared_size_bounds(self) -> None:
         too_many = [tarfile.TarInfo("x") for _ in range(acceptance.MAX_ARCHIVE_MEMBERS + 1)]
@@ -241,7 +249,7 @@ class ArchiveAcceptanceTests(unittest.TestCase):
             acceptance.inspect_archive(archive)
 
     def test_linux_musl_alias_is_accepted_with_exact_target(self) -> None:
-        archive = make_archive(self.root / "release-v0.2.0-rc.1-progressive_agent-x86_64-unknown-linux-musl.tar.gz",
+        archive = make_archive(self.root / f"{ROOT}-{TARGET}.tar.gz",
                                manifest_overrides={"plat": "linux-musl"})
         details = acceptance.verify_archive(archive, self._output(), HEAD, VERSION)
         self.assertEqual(details["target"], TARGET)
@@ -303,7 +311,7 @@ class ArchiveAcceptanceTests(unittest.TestCase):
         output = self._output()
         details = acceptance.verify_archive(archive, output, HEAD, VERSION)
         package = details["package_root"]
-        wrong = package.with_name("release-v0.2.0-rc.1-progressive_agent-other")
+        wrong = package.with_name(ROOT + "-other")
         package.rename(wrong)
         refresh_manifest(wrong)
         with self.assertRaisesRegex(acceptance.AcceptanceError, "package root"):
@@ -718,6 +726,12 @@ class FakeCore:
 
 
 class CleanupFailureTests(unittest.TestCase):
+    def test_process_group_ignores_name_encoding_and_departed_processes(self) -> None:
+        with mock.patch.object(os, "listdir", return_value=["41", "42"]), mock.patch.object(
+            Path, "read_bytes", side_effect=[ProcessLookupError(), b"42 (task)\xff) S 1 42 42 0"]
+        ):
+            self.assertEqual(acceptance.CoreProcess._group_members(42), {42: "S"})
+
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp(prefix="cleanup-root-"))
         self.addCleanup(lambda: shutil.rmtree(self.root, ignore_errors=True))

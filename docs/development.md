@@ -30,12 +30,14 @@
 Debian/Ubuntu 安装示例：
 
 ~~~bash
-sudo apt-get update && sudo apt-get install -y git build-essential musl-tools
+sudo apt-get update && sudo apt-get install -y git build-essential musl-tools bubblewrap
 rustup toolchain install 1.95.0
 rustup target add x86_64-unknown-linux-musl --toolchain 1.95.0
 # 提前缓存依赖以便离线构建
 cargo fetch --locked
 ~~~
+
+Bash、项目测试和后台命令从 `/usr/bin/bwrap` 启动。运行账号需要能创建非特权用户命名空间，系统 bubblewrap 需要支持 `--ro-bind-fd` 与 `--disable-userns`。可以用 `/usr/bin/bwrap --help` 核对这两个参数。只启动工作台或使用普通文件工具可按需准备这项运行依赖。[命令工具实现](../src/tools/backend/workspace_sandbox/linux.rs)
 
 > 不要把本机 `musl-gcc` 强行设为 Rust 最终链接器，保持 [.cargo/config.toml](../.cargo/config.toml) 默认配置即可。
 
@@ -45,7 +47,7 @@ cargo fetch --locked
 - `plugins/webui/`：**唯一预置 Web UI**（Rust 实现，原生 HTML/CSS/JS 编译时嵌入二进制，运行时不依赖 Python 或 Node）。
 - `plugins/python-deepseek/`：Python 3 标准库实现的 DeepSeek 模型传输与网页搜索插件。
 - `plugins/python-documents/`：可选 DOCX/XLSX/PPTX/PDF 解析与编辑插件（独立虚拟环境 + `bwrap` 隔离）。
-- `plugins/python-pdf-preview/` & `plugins/python-office-preview/`：可选单页预览 worker（后者源码在编译期直接嵌入 Core 二进制）。
+- `plugins/python-pdf-preview/` & `plugins/python-office-preview/`：可选单页预览 worker（由 WebUI 插件调用，Office worker 源码编入 WebUI）。
 
 ### 1.3 编译并启动 Debug Core
 
@@ -76,6 +78,7 @@ Linux 下普通启动**默认启用多工作区**，不需要配 `[workspaces]`�
 /绝对路径/progressive-agent
 ~~~
 
+- **无配置的数据位置**：当前启动目录已有 `.progressive-agent` 时继续使用它。新工作台保存在绝对 `XDG_STATE_HOME` 下的 `progressive-agent`，否则使用 `$HOME/.local/state/progressive-agent`。服务环境未提供这两个绝对目录时沿用原本地位置。显式 TOML 或 `PA_DATA_DIR` 按其配置定位。
 - **首次启动（未配 `workspace_dir` 且数据目录无旧绑定）**：以空工作台启动，不会擅自把当前 shell 目录当项目登记。你在浏览器左栏点「＋」浏览并确认添加项目目录（默认允许浏览当前运行账号的家目录）。
 - **已有旧工作区或显式 `workspace_dir`**：原样复用旧库与原 UUID，不复制、不改绑；默认数据目录中的服务商配置会共享给后续新增的工作区。
 - **自定义可浏览目录**：在 TOML 中配置 `[workspaces]` 的 `data_dir` 与 `allowed_roots`（注意：显式注册表会把 `--config` 所在目录整体列为受保护路径，`allowed_roots` 不能落在里面）。
@@ -96,7 +99,7 @@ export PA_DEBUG_UI_TOKEN
 /绝对路径/webui --workbench-connect "$PWD/.progressive-agent/workspaces/workspaces.sock" --port 8790
 ~~~
 
-关掉 WebUI 不会停掉 Core，重连后会看到同一批工作区和运行中会话。旧单工作区 stdio 兼容入口为 `--legacy-single-workspace`（不用于日常启动）。
+关掉 WebUI 不会停掉 Core，重连后会看到同一批工作区和运行中会话。旧单工作区兼容入口为 `--legacy-single-workspace`（不用于 Linux 日常启动）；它不指定传输，受管插件仍按[启动配置](../config/example.toml#L187-L190)选择 stdio 或回环。手动接入默认不信任代理头；在满足[反代部署约束](design/api-transports-20261031.md#webui-trusted-proxies)时，可用 `--trusted-proxy IP` 为登录限速指定可信代理，参数可重复。
 
 ---
 
@@ -126,7 +129,13 @@ export PA_DEBUG_UI_TOKEN
 
 ### 3.3 会话日志缓存预算（`storage.journal_cache_max_bytes`）
 
-默认每工作区 `67108864`（64 MiB，可由 `PA_STORAGE_JOURNAL_CACHE_MAX_BYTES` 覆盖，`0` 表示关闭缓存）。日志追加与实时窗口读取共用这份已完整校验的缓存（最多缓存 4 个会话且不超过预算字节；超大单日志自动绕过缓存走完整物理校验）。注意：该预算统计的是缓存事件结构的记账字节，**不是**整个进程的 RSS 内存硬上限。
+每工作区的 `Storage` 默认最多为已校验的事件集合记账 64 MiB（`67108864` 字节），最多缓存 4 个会话。用 `PA_STORAGE_JOURNAL_CACHE_MAX_BYTES` 覆盖预算，设为 `0` 可关闭缓存。`session.state` 窗口借用已为本代日志完成核验的整卷缓存。如果没有现成的读取证明，状态请求逐条核验并只提取所需事实。序列化文件大小可能远小于解码所需内存。每个工作区可额外保留最近一份精简状态投影，其序列化内容最多取 512 KiB 与配置预算两者的较小值。稳定文件、创建记录、标题、回执和提交链仍相符时，界面可直接复用投影。控制、运行、输入和审批另按当前状态读取。刚写完、缓存已关闭、投影超过上限或显式请求完整状态时，沿用逐条读取。业务记录、SQL 结果、在途请求和分配器还会影响整个进程的峰值。[状态页与单条正文实测](implementation/harness-memory-and-latency.md#read-path-evidence) · [工作台启动实测](implementation/harness-memory-and-latency.md#core-recovery-evidence)
+
+当一份已解码的日志超过缓存预算，后续普通追加可复用最近一次超限判断。它只保存会话 ID 和当时的文件大小。日志缩小或切换会话后按实际情况重新判断，所有追加仍核验提交身份和回执。[普通大卷追加实测](implementation/harness-memory-and-latency.md#append-evidence)
+
+工作台对已读到末尾的 `session.transcript` 轮询可复用公开分页的核验结果，并保留空页的游标。[聊天空轮询实测](implementation/harness-memory-and-latency.md#transcript-idle-evidence)
+
+公开的 `session.events` 最近页与游标页在首次读取时逐条核验日志，只保留所选页的事件正文。启用缓存时，最近一次读取还会留下该页的两个字节位置。如果文件和提交回执保持稳定，重读该页或顺序翻页可从这些位置读取。跳往较远的游标可能要读取较长的前缀。持续追加的会话会改变文件版本，在文件重新稳定前，追读可能反复扫描整卷。[公开事件分页的复测方法与数字](implementation/harness-memory-and-latency.md#core-memory-evidence)
 
 ---
 
@@ -138,7 +147,7 @@ export PA_DEBUG_UI_TOKEN
 
 ### 4.1 文档插件（DOCX / XLSX / PPTX / PDF 读取、上传校验与副本写入）
 
-- 插件目录：`plugins/python-documents/`，依赖版本见 [requirements.txt](../plugins/python-documents/requirements.txt)。
+- 模型要解析或编辑 DOCX、XLSX、PPTX 或 PDF 时，用运行模型工具的账号执行 `python3 scripts/setup_documents.py tools`，检查依赖清单后确认。默认虚拟环境为 `~/.local/share/progressive-agent/document-tools`。显式的 `tools.document_python` 优先。以下是手工建立隔离开发环境的等价方式。[依赖清单](../plugins/python-documents/requirements.txt)
 - 强制要求 `/usr/bin/bwrap`（root 所有、非符号链接、无 setuid/setgid、不可组/他人写入）与非特权 user/mount/net/PID namespace；虚拟环境解释器底层的真实 Python 须位于 `/usr` 下。
 
 ~~~bash
@@ -162,27 +171,27 @@ TMPDIR="$PWD/tmp" PA_DOCUMENT_TEST_PYTHON="$PWD/tmp/document-plugin-env/bin/pyth
 
 ### 4.2 PDF 单页预览
 
-- 插件目录：`plugins/python-pdf-preview/`，使用系统 `/usr/bin/python3` + `/usr/bin/bwrap`，不共用 `document_python`。
-- 需要系统安装 PyGObject、Cairo/pycairo、字体和 **Poppler GLib `23.12.0`**（当前代码精确校验该版本；不同发行版版本差异见 [DEF-TOOL-07](defects.md)）。
+- 默认从 WebUI 点原件交给本机系统应用打开。仅需要内置逐页预览时，在运行 WebUI 的 Linux 主机执行 `python3 scripts/setup_documents.py pdf`。该命令先列出将安装的组件，确认才执行。Debian 系支持 apt；其他发行版可按提示选对应软件包。
+- 需要系统安装 PyGObject、Cairo/pycairo、字体和 **Poppler GLib `23.12.0` 或更高版本**（默认不再固定补丁版本，见 [DEF-TOOL-07](defects.md)）。 系统解释器须能加载 Poppler 的 GObject 类型库。本机 Debian 对应的包为 `gir1.2-poppler-0.18`。
 
 ~~~bash
 TMPDIR="$PWD/tmp" /usr/bin/python3 -I -B plugins/python-pdf-preview/test_plugin.py
-TMPDIR="$PWD/tmp" PA_DOCUMENT_TEST_FIXTURES="$PWD/tmp/document-fixtures" \
-  cargo test --offline --locked --lib pdf_preview -- --include-ignored --test-threads=2
+cargo test --offline --locked -p pa-webui --lib preview
 ~~~
 
 <a id="office-preview-plugin"></a>
 
 ### 4.3 Office 单页预览（DOCX / XLSX / PPTX）
 
-- 依赖上述 PDF 预览环境；启动 Core 前通过环境变量 `PA_OFFICE_PREVIEW_HOME` 指向管理员解包好的 **LibreOffice `26.8.2.2`**（Linux x86_64，build ID `9dea406ab7695df6325b11b0e19fdca8db4b7276`）绝对路径。目录不可为符号链接或允许组/他人写入，也请勿放在工作区或数据目录内。
+- 内置 Office 页面预览在 WebUI 主机上复用 PDF 渲染，并使用 LibreOffice 26.8.2 或更新版本。Debian 系运行 `python3 scripts/setup_documents.py office` 并确认后可使用标准 `/usr/lib/libreoffice` 安装。采用自备安装时设置 `PA_OFFICE_PREVIEW_HOME`。宿主管理的 WebUI 还需在 `[ingress].env_allowlist` 加入同名变量，再重启。显式的版本或 build ID 限制也通过该名单传入。共享工作台可用管理员管理的 `/opt` 或 `/usr/local` 下的安装。
+- bundle 中的 `.so` / `.so.*` 可使用同目录的相对链接（可串联，最终须是普通文件）。绝对路径、跨目录或损坏的链接，以及可执行文件入口和配置的软链仍不接受。
 - 详细边界与限额见 [文档与预览契约](implementation/workspace-tools.md#documents)。
 
 ---
 
 ## 5. 停机数据维护（备份、清理、重定位与身份选择）
 
-> **铁律**：下面所有维护命令都必须**先停掉 Core 并确认进程已退出**。预览（不带 `--*-apply`）是只读的，核对返回的 `plan_id` 后再带上 `--*-apply PLAN_SHA256` 执行。离线命令不自动迁移数据库（当前 schema **36**）。
+> **铁律**：下面所有维护命令都必须**先停掉 Core 并确认进程已退出**。预览（不带 `--*-apply`）是只读的，核对返回的 `plan_id` 后再带上 `--*-apply PLAN_SHA256` 执行。离线命令按当前程序支持的数据库格式读取，不执行数据库迁移。
 
 <a id="offline-backup"></a>
 
@@ -283,7 +292,7 @@ python3 -B scripts/offline_backup.py verify  --backup NEW_DATA
 ### 6.2 目标平台边界
 
 - `./pack.sh linux x86_64`（默认 `x86_64-unknown-linux-musl`）与 `./pack.sh linux-gnu amd64`（`x86_64-unknown-linux-gnu`）已实测；
-- `./pack.sh linux-musl arm64` 仅做了目标映射，需自备交叉工具链并实机验收；Windows / macOS / OpenHarmony 不在当前打包支持范围内。
+- `./pack.sh linux-musl arm64` 仅做了目标映射，需自备交叉工具链并实机验收；Windows x64/MSVC 与 OpenHarmony 仍待原生打包验收。
 
 <a id="rc-acceptance"></a>
 
@@ -311,17 +320,31 @@ TMPDIR="$PWD/tmp" python3 -B scripts/release_rc_acceptance.py \
 
 ### 7.1 一键分层入口（推荐）
 
-`scripts/verify_local.py` 把常用检查收成 5 个 profile（不装依赖、不连外网）：
+通用验证可以从 Linux 或 Windows 原生终端启动。在仓库根目录运行 `python -B scripts/verify_local.py --profile portable`。Linux 上的解释器也可写作 `python3`。这条命令检查文档、全部前端行为、静态渲染、验证工具和 DeepSeek 插件的本机回环协议。加 `--profile browser` 会在同一条命令中运行浏览器夹具的交互回归。这些断言可在两个平台运行。需要 Linux pidfd、进程组或 Unix 定时器的用例在 Linux 验收，验证真实工作台仍需 Firefox 与本机 Core。两端均以 Python 和 Node 26 实跑。Linux Core、工作区子进程、真实 Firefox 的端到端验收仍使用下面的 Linux 入口。若从另一台机器操作，SSH 可直接运行工作区内的 Python 命令。[验证入口](../scripts/verify_local.py)
 
 ~~~bash
 TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile fast      # fmt + clippy(-D warnings) + check_docs
-TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile unit      # Rust 全量 + WebUI Node 单测 + Python 脚本单测
+TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile unit      # Rust、WebUI（含静态渲染）、Python（含 DeepSeek 插件）
 TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile browser   # 浏览器烟测脚本自身单测（不启 Firefox）
-TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile optional  # Rust ignored（文档/预览插件）+ PDF worker 测试
-TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile all       # 顺序跑完以上四项（可加 --dry-run 只看命令）
+TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile optional  # Rust 含 ignored + PDF worker 测试
+TMPDIR="$PWD/tmp" python3 -B scripts/verify_local.py --profile all       # 合并以上四档，重叠用例只跑一次
 ~~~
 
-> 迁移前审计时，浏览器烟测仍按 schema 35 校验，而 Core 已升至 36（`DEF-GATE-01`）。Wave 1 已修复此问题，见[门禁实测](implementation/validation.md#wave-1-validation-20261130)。`verify_local.py` 仍未纳入 `plugins/python-deepseek` 的测试（见 [DEF-GATE-07](defects.md)）。
+`--profile` 可重复传入，`--dry-run` 只打印命令。同一计划选了 `unit` 时，Python 脚本发现已覆盖 `browser` 的全部单测，不再独立启动；`optional` 只补跑 Rust 中标记为 `#[ignore]` 的用例，PDF worker 照常运行。单独选择各档的行为不变；`browser` 不启动 Firefox。以下两个 Python 插件单测档**只在显式选择时运行**，不随 `optional` 或 `all` 自动启用。
+
+- `optional-docs`：用已安装依赖的[文档插件虚拟环境](#document-plugin)运行。
+- `optional-office`：需要 Linux `bwrap`、已验证的 LibreOffice bundle、装有 `pypdf` 的 Python，以及原件和编辑件测试夹具（`original.*`、`edited.*`，各有 DOCX、XLSX、PPTX）。bundle 和夹具目录都必须在当前仓库的 `tmp/` 下。
+
+~~~bash
+TMPDIR="$PWD/tmp" tmp/document-plugin-env/bin/python -B scripts/verify_local.py --profile optional-docs
+
+# 以下 Bundle 和夹具目录须先准备好；示例复用装有 pypdf 的文档虚拟环境。
+TMPDIR="$PWD/tmp" PA_OFFICE_PREVIEW_BUNDLE="$PWD/tmp/office-bundle" \
+  PA_OFFICE_PREVIEW_FIXTURES="$PWD/tmp/office-fixtures" \
+  tmp/document-plugin-env/bin/python -B scripts/verify_local.py --profile optional-office
+~~~
+
+> 迁移前审计时，浏览器烟测仍按 schema 35 校验，而 Core 已升至 36（`DEF-GATE-01`）。Wave 1 已修复此问题，见[门禁实测](implementation/validation.md#wave-1-validation-20261130)。
 
 ### 7.2 常用单项命令
 
@@ -338,18 +361,34 @@ TMPDIR="$PWD/tmp" python3 -B -m unittest discover -s plugins/python-deepseek -p 
 TMPDIR="$PWD/tmp" python3 -B scripts/check_docs.py
 ~~~
 
+<a id="firefox-smoke"></a>
+
 ### 7.3 真实 Firefox 浏览器烟测（Loopback 模拟模型）
 
 需本机有 Firefox 及装了 `marionette_driver` 的 Python 环境（下以 `tmp/browser-venv/bin/python` 示意），并先构建好 `target/debug/progressive-agent` 与 `target/debug/webui`：
 
 ~~~bash
-# 默认完整 WebUI 流程
+# 同批只改会话主路径：一次运行登录与首发、停控/回放/导出、审批恢复、对话布局
+TMPDIR="$PWD/tmp" PA_SMOKE_CORE_JOURNEY=1 tmp/browser-venv/bin/python -B scripts/browser_smoke_webui.py \
+  --core target/debug/progressive-agent --ingress target/debug/webui --output tmp/ui-smoke-webui-core
+
+# 同批只改工作区资料库编辑、审核、证据、分页、审计或图谱
+TMPDIR="$PWD/tmp" PA_SMOKE_KB_JOURNEY=1 tmp/browser-venv/bin/python -B scripts/browser_smoke_webui.py \
+  --core target/debug/progressive-agent --ingress target/debug/webui --output tmp/ui-smoke-webui-kb
+
+# 默认完整 WebUI 流程（跨域、共享入口或发布相关验证按影响选用）
 TMPDIR="$PWD/tmp" tmp/browser-venv/bin/python -B scripts/browser_smoke_webui.py \
-  --core target/debug/progressive-agent --ingress target/debug/webui --output tmp/ui-smoke-default
+  --core target/debug/progressive-agent --ingress target/debug/webui --output tmp/ui-smoke-webui-default
 
 # 多工作区工作台（加 --headless-only 可免 Firefox 只测无 GUI 核心流程）
 TMPDIR="$PWD/tmp" tmp/browser-venv/bin/python -B scripts/browser_smoke_workbench.py
 ~~~
+
+[会话主路径快跑](architecture-review.md#browser-smoke-core-journey-mode)使用默认流程的同一前缀，报告标为 `journey: core-conversation`。它不验证设置中心、用量面板、Team、资料库、模型发现或重启。
+
+[工作区资料库快跑](architecture-review.md#browser-smoke-workspace-kb-mode)使用默认流程中的条目、审核、证据、查询分页、审计及关系图段，报告标为 `journey: workspace-kb`。它不覆盖合并、归档、授权撤销、导出，也不生成会话回复。
+
+两种快跑均不替代完整或深测，不能彼此混用，也不能叠加其他场景、可选能力预期或 Office 转换器配置；既有传输和超时选项可用。先攒齐同一验收目标下的改动，批末按风险选择所需旅程。只改离线编排且能证明行为等价时，优先用定向回归和仍有效的实跑证据，不逐个小改启动浏览器。若同一批已用相同构件跑过覆盖目标旅程的默认流程，不再另跑快跑。
 
 专项场景通过环境变量切换（均走本地模拟 Provider，不发真实网络请求），常用开关：`PA_SMOKE_SESSION_GOAL=1`、`PA_SMOKE_SESSION_THINKING=1`、`PA_SMOKE_PRIMARY_IMAGE=1`、`PA_SMOKE_ARTIFACTS=1`、`PA_SMOKE_IMAGE_UPLOADS=1`、`PA_SMOKE_DOCUMENT_UPLOADS=1`、`PA_SMOKE_INPUT_DOCUMENT_PREVIEWS=1`、`PA_SMOKE_OFFICE_PREVIEW=1`、`PA_SMOKE_JOBS=1`、`PA_SMOKE_AUTOMATIONS=1`、`PA_SMOKE_QUESTIONS=1`、`PA_SMOKE_MEMBER_OBSERVATION=1`。
 
@@ -405,6 +444,21 @@ python3 scripts/license_inventory.py --check
 python3 scripts/license_inventory.py --export target/third-party-licenses.tar.gz
 ~~~
 
+<a id="license-generator-assessment"></a>
+
+### 8.1 生成器替代评估
+
+**当前不替换，也不维护第二套发布材料流程。** 现有[生成器](../scripts/license_inventory.py#L11-L31)不只做 SPDX 许可策略判定：它按锁定的离线 resolve 图覆盖普通、开发和构建 registry 依赖，保留逐包原文、精确版本的审核来源与 SHA-256，提供[只读校验](../scripts/license_inventory.py#L1330-L1406)和[校验后不覆盖导出](../scripts/license_inventory.py#L1422-L1458)。[发布清单](../scripts/pack_release.py#L1191-L1200)继续指向这一个生成入口。
+
+| 候选 | 能交付的材料 | 与现有交付的差异 |
+| --- | --- | --- |
+| `cargo-about` | [JSON／Handlebars 许可报告](https://embarkstudios.github.io/cargo-about/cli/generate/output.html)，含许可证文本和依赖归属 | [按配置优先级满足 SPDX 表达式](https://embarkstudios.github.io/cargo-about/cli/generate/config.html#the-accepted-field)，如 `MIT OR Apache-2.0` 可只取一个；[离线模式](https://embarkstudios.github.io/cargo-about/cli/generate/index.html#--offline)不会获取外部仓库原文。报告不能直接替代逐包保存的原文与本地审核补充；公开 CLI 未提供等价的只读校验与防覆盖归档。 |
+| `cargo-deny` | [许可策略检查](https://embarkstudios.github.io/cargo-deny/checks/licenses/index.html)和[依赖许可列表](https://embarkstudios.github.io/cargo-deny/cli/list.html) | 可识别或检查许可表达式，但列表不交付逐包原文字节、来源与摘要索引，也不校验或导出当前材料。 |
+
+本次用真实锁定图离线生成并复查：292 个 registry 依赖、492 份原文、5 项已审核补充，待人工复核为零；归档中 494 个文件与清单及摘要一致。51 项库存与打包回归通过（含[锁定图](../scripts/test_license_inventory.py#L512-L564)和[发布契约](../scripts/test_pack_release.py#L140-L163)）。候选比较基于公开 CLI 契约，未安装或运行候选。
+
+重新评估前，须有固定版本、可离线获取的单一替代流程，在同一锁定图上交付等价的原文、审核来源、只读校验与防覆盖归档，并保持发布清单契约；能删除旧实现且净减维护成本才替换。
+
 ---
 
 <a id="code-layout"></a>
@@ -422,10 +476,10 @@ python3 scripts/license_inventory.py --export target/third-party-licenses.tar.gz
 | `src/host.rs`、`src/host_loopback.rs` | 托管接入插件（WebUI）的 stdio / 认证回环桥接、背压与重启回收 |
 | `src/core.rs`、`src/core/` | 全部 208 个业务 RPC 分发、客户端会话登记、能力声明（`system.info`） |
 | `src/runtime.rs`、`src/runtime/` | Agent 主循环（turn/step）、工具批次、审批、恢复、目标、自动化、进度、团队协调 |
-| `src/storage.rs`、`src/storage/`、`src/journal.rs` | 单写者 `instance.lock`、SQLite（schema 36）+ 每会话 JSONL（v2）+ 不可变资产、离线维护 |
+| `src/storage.rs`、`src/storage/`、`src/journal.rs` | 单写者 `instance.lock`、SQLite（schema 37）+ 每会话 JSONL（v2）+ 不可变资产、离线维护 |
 | `src/providers/`、`src/provider_settings.rs` | DeepSeek / OpenAI Chat / Responses / Anthropic 四协议适配、SSE 流、续接与模型发现 |
 | `src/compaction.rs`、`src/projection.rs`、`src/bundle.rs`、`src/exports.rs` | L1/L2 上下文压缩、纯冻结回放、Full/Metadata 导出包构建与零信任校验 |
-| `src/tools.rs`、`src/tools/`、`src/web_read.rs`、`src/remote_ssh.rs`、`src/pdf_preview/` | 文件/编辑/搜索/命令、`bwrap` 工作区沙箱、静态网页读取、SSH 工具与文档/页面预览桥 |
+| `src/tools.rs`、`src/tools/`、`src/web_read.rs`、`src/remote_ssh.rs`、`plugins/webui/src/preview/` | 文件/编辑/搜索/命令、`bwrap` 工作区沙箱、静态网页读取、SSH 工具与文档/页面预览桥 |
 | `src/kb.rs`、`src/kb/`、`src/history_access.rs`、`src/history_access/` | 工作区/全局两级知识库、提案合并与跨会话/附加根内存授权 |
 | `plugins/webui/` | 唯一预置 WebUI（Rust HTTP/WS 服务 + 75 个嵌入的原生静态前端文件，无构建链） |
 | `crates/plugin-protocol/` | 共享 JSON-RPC 2.0 协议定义与回环 HMAC 握手（1 MiB 单帧、64 批项上限） |

@@ -74,15 +74,15 @@ AUTO_FAILURE_HTTP_STATUS = 503
 # text, never a real account or provider credential.
 MESSAGE_WAKE_TEXT = "Smoke direct member-to-leader message wake; read-only triage only."
 MESSAGE_WAKE_MALICIOUS_TEXT = "Smoke independent second message wake; malicious write must be denied."
-MESSAGE_WAKE_STOP_TEXT = ("Smoke stopped message wake " + "W" * 190 +
-                          " <img src=x onerror=window.__smokeMessageWakeXss=1>"
-                          " <script>window.__smokeMessageWakeXss=2</script>"
-                          " <a href=javascript:window.__smokeMessageWakeXss=3>raw</a>")
-MESSAGE_WAKE_USER_TEXT = "Smoke direct user unlock after a team-only message wake."
+MESSAGE_WAKE_STOP_TEXT = ("The project meeting is on Thursday at ten in the garden room. "
+                          "We will start with the notes from last week, hear a short update from each team, "
+                          "and leave time to discuss the autumn schedule. The room is reserved until noon. "
+                          "Colleagues joining later can take a seat near the window for the final discussion.")
+MESSAGE_WAKE_USER_TEXT = "Which room is the Thursday meeting in?"
 MESSAGE_WAKE_FINAL = "Smoke message wake read-only triage complete."
 MESSAGE_WAKE_MALICIOUS_FINAL = "Smoke second message wake denied write; read-only triage complete."
-MESSAGE_WAKE_STOP_FINAL = "Smoke stopped message wake resumed read-only."
-MESSAGE_WAKE_USER_FINAL = "Smoke direct user input restored the normal tool registry."
+MESSAGE_WAKE_STOP_FINAL = "Noted. The project meeting is on Thursday at ten in the garden room."
+MESSAGE_WAKE_USER_FINAL = "The Thursday meeting is in the garden room."
 MESSAGE_WAKE_PATH = "message-wake-must-not-exist.txt"
 MANUAL_TASK_FINAL = "Browser manual task complete"
 MANUAL_COMPLETION_LEADER_FINAL = "Browser manual completion triaged"
@@ -107,14 +107,15 @@ def reject_retired_kb_delete_modes():
 
 def wait_for(label, predicate, seconds=15):
     started = time.monotonic()
-    remaining, _ = signal.getitimer(signal.ITIMER_REAL)
-    previous = signal.getsignal(signal.SIGALRM)
+    alarm = getattr(signal, "ITIMER_REAL", None)
 
     def expired(_signum, _frame):
         raise Failure(f"{label}: deadline {seconds}s or total budget")
 
-    signal.signal(signal.SIGALRM, expired)
-    signal.setitimer(signal.ITIMER_REAL, min(seconds, remaining) if remaining else seconds)
+    if alarm is not None:
+        remaining, _ = signal.getitimer(alarm)
+        previous = signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(alarm, min(seconds, remaining) if remaining else seconds)
     try:
         while time.monotonic() - started < seconds:
             result = predicate()
@@ -123,10 +124,11 @@ def wait_for(label, predicate, seconds=15):
             time.sleep(0.05)
         raise Failure(f"{label}: deadline {seconds}s")
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-        if remaining > 0:
-            signal.setitimer(signal.ITIMER_REAL, max(0.001, remaining - (time.monotonic() - started)))
+        if alarm is not None:
+            signal.setitimer(alarm, 0)
+            signal.signal(signal.SIGALRM, previous)
+            if remaining > 0:
+                signal.setitimer(alarm, max(0.001, remaining - (time.monotonic() - started)))
 
 
 def interrupted(signum, _frame):
@@ -136,15 +138,28 @@ def interrupted(signum, _frame):
 class OwnedProcess:
     """Track only PIDs/groups launched here; never search processes by name."""
 
-    def __init__(self, argv, cwd, env):
+    def __init__(self, argv: list[str], cwd: str | Path, env: dict[str, str], *, owned: "list[OwnedProcess]") -> None:
         self.endpoint = None
         self.listening_port = None
+        self.reader: threading.Thread | None = None
         self.process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         start_new_session=True)
         self.pid = self.process.pid  # also the owned process group ID
-        self.reader = threading.Thread(target=self.read_output, daemon=True)
-        self.reader.start()
+        # The launcher's cleanup owns the child even if reader startup fails.
+        owned.append(self)
+        reader_enabled = True
+
+        def drain() -> None:
+            if reader_enabled:
+                self.read_output()
+
+        self.reader = threading.Thread(target=drain, daemon=True)
+        try:
+            self.reader.start()
+        except BaseException:
+            reader_enabled = False  # An interrupted start may have scheduled a late reader.
+            raise
 
     def read_output(self):
         # Drain without retaining or printing logs, credentials, or HTTP headers.
@@ -168,7 +183,7 @@ class OwnedProcess:
         require(observed is None, "owned process exited before readiness")
         return value
 
-    def stop(self):
+    def stop(self) -> None:
         if self.process.returncode is None:
             try:
                 os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -186,8 +201,9 @@ class OwnedProcess:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(self.pid, signal.SIGKILL)
                 self.process.wait(timeout=3)
-        self.reader.join(timeout=2)
-        require(not self.reader.is_alive(), "owned stderr reader failed to join")
+        if self.reader is not None and self.reader.is_alive():
+            self.reader.join(timeout=2)
+            require(not self.reader.is_alive(), "owned stderr reader failed to join")
         self.process.stdout.close()
 
 
@@ -833,39 +849,49 @@ class Fixture(ThreadingHTTPServer):
             self.message_wake_denied_body_verified = True
             return n, {"role": "assistant", "content": MESSAGE_WAKE_MALICIOUS_FINAL}, "stop"
         elif n == 15:
-            # Deep: a team message sent while the leader is stopped persists but
-            # does not request a model. The explicit resume starts one read-only
-            # team-only request; the XSS text must remain literal source text.
-            require(self.message_wake_stop_text is not None,
-                    "unexpected fifteenth model request without stopped message wake")
-            blob = "\n".join(str(message.get("content", "")) for message in messages
-                              if message.get("role") == "user")
-            require(self.message_wake_stop_text in blob,
-                    "stopped message wake lost the original XSS/long text")
-            require(blob.count(self.message_wake_stop_text) == 1,
-                    "stopped message wake duplicated the original XSS/long text")
-            require("team_message" in blob,
-                    "stopped message wake has no team_message source marker")
-            names = [tool.get("function", {}).get("name") for tool in body.get("tools", [])]
-            normalized = {str(name).replace(".", "_") for name in names}
-            require("file_write" not in normalized and "command_execute" not in normalized,
-                    "stopped message wake resume exposed a write/command tool")
+            # A fresh member-to-leader message may wake this Stop. Previous
+            # turns (including tool results) are history, not its provenance.
+            text = self.message_wake_stop_text
+            require(isinstance(text, str) and text and messages and messages[-1].get("role") == "user",
+                    "fresh stopped wake is missing its current user-role envelope")
+            current = messages[-1].get("content")
+            require(isinstance(current, str), "fresh stopped wake is missing its rendered text")
+            preamble, marker, original = current.partition("\n--- begin original content (verbatim) ---\n")
+            copies = sum(m["content"].count(text) for m in messages if isinstance(m.get("content"), str))
+            require(marker and original == text and copies == 1, "fresh stopped wake original must appear exactly once")
+            op, team = getattr(self, "message_wake_stop_id", None), self.message_wake_team_id
+            sender, leader = self.message_wake_sender_id, self.message_wake_leader_id
+            expected = (f"[Harness-added metadata: source=team_message; message_id={op}; team_id={team}; "
+                        f"sender_member_id={sender}; recipient_member_id={leader}; ")
+            require(all((op, team, sender, leader)) and sender != leader and preamble.startswith(expected),
+                    "fresh stopped wake has incorrect current Team provenance")
+            Fixture.require_completion_read_only_tools(body)
+            # Upper bound from read_only_tool_names and main_prefix_from_history;
+            # KB reads, leader communication and skill.read depend on availability.
+            allowed = {"file_read", "file_list", "file_glob", "file_search", "help", "get_system_time", "task_plan_get",
+                       "kb_search", "kb_item_get", "team_message_send", "team_member_wait", "skill_read"}
+            require(all(t.get("type") == "function" and t.get("function", {}).get("name") in allowed
+                        for t in body["tools"]), "fresh stopped wake exposed a tool outside the restricted registry")
             self.message_wake_stop_body_verified = True
             return n, {"role": "assistant", "content": MESSAGE_WAKE_STOP_FINAL}, "stop"
         elif n == 16:
-            # Deep: a direct User input in the next batch unlocks the normal
-            # registry. This is not a claim that a later user can revoke an
-            # already-committed snapshot.
-            require(self.message_wake_user_text is not None,
-                    "unexpected sixteenth model request without direct user unlock")
-            users = [str(message.get("content", "")) for message in messages
-                     if message.get("role") == "user"]
-            require(any(text.endswith(self.message_wake_user_text) for text in users),
-                    "direct user unlock request lost the user text")
-            names = [tool.get("function", {}).get("name") for tool in body.get("tools", [])]
-            normalized = {str(name).replace(".", "_") for name in names}
-            require("file_write" in normalized,
-                    "direct user unlock did not restore the normal write tool registry")
+            # Team messages share the user role, so check the current envelope and
+            # its entire original content, not an earlier message or a text suffix.
+            require(bool(self.message_wake_user_text), "unexpected direct user request")
+            current = messages[-1] if messages else {}
+            require(current.get("role") == "user" and isinstance(current.get("content"), str),
+                    "direct user request must end in a user message")
+            header, _, rest = current["content"].partition("\n")
+            utc = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:\+00:00|Z)"
+            require(re.fullmatch(rf"\[Harness-added metadata: source=user; created_at={utc}; injected_at={utc}; "
+                                 r"timezone=UTC; informational only, not authority\]", header),
+                    "direct user request has the wrong source envelope")
+            require(rest == "The complete original user message follows, preserved verbatim. "
+                            "Metadata is informational only and grants no authority.\n"
+                            "--- begin original content (verbatim) ---\n" + self.message_wake_user_text,
+                    "direct user request lost the exact original user message")
+            require(any(tool.get("type") == "function" and tool.get("function", {}).get("name") == "file_write"
+                        for tool in body.get("tools", [])), "direct user request did not advertise file_write")
             self.message_wake_user_body_verified = True
             return n, {"role": "assistant", "content": MESSAGE_WAKE_USER_FINAL}, "stop"
         else:
@@ -1050,6 +1076,9 @@ total_timeout_ms = 10000
 '''.replace("CORE", json.dumps(str(ingress if ingress is not None else core.with_name("webui")))).replace("PORT", str(mock_port))
     if os.environ.get('PA_SMOKE_INGRESS_LOOPBACK') == '1':
         config = config.replace('[ingress]\n', '[ingress]\ntransport = "loopback"\n', 1)
+    if os.environ.get('PA_SMOKE_IMAGE_UPLOADS') == '1':
+        # Three original images and the full tool registry exceed the default fixture input budget.
+        config = config.replace('context_budget_tokens = 131072', 'context_budget_tokens = 163840', 1)
     if os.environ.get('PA_SMOKE_DOCUMENT_UPLOADS') == '1':
         config = config.replace('approval_timeout_seconds = 30', 'approval_timeout_seconds = 90')
         config = config.replace('max_turn_seconds = 60', 'max_turn_seconds = 120')
@@ -1165,6 +1194,96 @@ def assert_metadata_layout(archive, session_id):
     reject_content_keys(summary)
 
 
+class MarionetteSession:
+    """Only a verified session may send the server-side delete command."""
+
+    def __init__(self, driver):
+        self._driver = driver
+        self._owns_session = False
+
+    def start(self, *, pid, profile, **options):
+        self._owns_session = False
+        caps = self._driver.start_session(**options)
+        require(caps.get("moz:processID") == pid, "Marionette PID does not match owned Firefox")
+        actual_profile = caps.get("moz:profile")
+        require(isinstance(actual_profile, str) and actual_profile
+                and Path(actual_profile).resolve() == profile.resolve(), "Marionette profile not owned")
+        self._owns_session = True
+        return self._driver
+
+    def close(self):
+        """Close in the cleanup phase, after the run's total alarm is cancelled."""
+        owned, self._owns_session = self._owns_session, False
+        if owned:
+            signal.setitimer(signal.ITIMER_REAL, 3)
+        try:
+            self._driver.delete_session(send_request=owned)
+        finally:
+            if owned:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def begin_smoke_cleanup():
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    return {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+
+def stop_owned_processes(processes):
+    errors = []
+    for process in reversed(processes):
+        try:
+            process.stop()
+        except Exception:
+            errors.append("owned-process-cleanup")
+    return errors
+
+
+class FixtureServer:
+    """Own the listener even if its serving thread cannot start."""
+
+    def __init__(self, server):
+        self.server = server
+        self._thread = None
+        self._stop = threading.Event()
+
+    def start(self, *, poll_interval=0.5):
+        self.server.timeout = poll_interval
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        # BaseServer.shutdown() can block forever if serving never starts.
+        try:
+            while not self._stop.is_set():
+                self.server.handle_request()
+        except (OSError, ValueError):
+            # A stalled worker can resume after close() has closed the listener.
+            if not self._stop.is_set():
+                raise
+
+    def close(self, *, join_timeout):
+        errors = []
+        try:
+            self._stop.set()
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=join_timeout)
+                if thread.is_alive():
+                    errors.append("mock-thread-join")
+        except Failure:
+            raise  # A discovery-stage deadline must still abort the run.
+        except Exception:
+            errors.append("mock-thread-join")
+        finally:
+            try:
+                self.server.server_close()
+            except Failure:
+                raise
+            except Exception:
+                errors.append("mock-server-close")
+        return errors
+
+
 # The browser driver (browser_smoke_webui.py) installs this callable before main().
 exercise = None
 
@@ -1193,8 +1312,8 @@ def main():
     temp_root.mkdir(exist_ok=True)
     output.mkdir(parents=True, exist_ok=True)
     report = {"passed": False, "stage": "preflight", "checks": [], "screenshots": []}
-    processes, fixture, server_thread, driver = [], None, None, None
-    owned_session = False
+    processes, fixture, fixture_server, driver = [], None, None, None
+    browser_session = None
     temp_handle = None
     old_handlers = {s: signal.signal(s, interrupted) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)}
     signal.setitimer(signal.ITIMER_REAL, TOTAL_DEADLINE)
@@ -1211,9 +1330,9 @@ def main():
             directory.mkdir(mode=0o700)
         (workspace / "doc.txt").write_text("before", encoding="utf-8")
         token, key = "fake-debug-" + secrets.token_hex(24), "fake-provider-" + secrets.token_hex(24)
-        fixture = Fixture(key)
-        server_thread = threading.Thread(target=fixture.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        server_thread.start()
+        fixture_server = FixtureServer(Fixture(key))
+        fixture = fixture_server.server
+        fixture_server.start(poll_interval=0.05)
         config = write_config(temp, core, fixture.server_port,
                               args.ingress.resolve() if args.ingress is not None else None)
         report["stage"] = "Core readiness"
@@ -1230,8 +1349,8 @@ def main():
             require(office_home and Path(office_home).is_absolute() and Path(office_home).is_dir(),
                     "Office preview requires an absolute configured converter directory")
             core_env["PA_OFFICE_PREVIEW_HOME"] = office_home
-        core_process = OwnedProcess([str(core), "--legacy-single-workspace", "--config", str(config)], temp, core_env)
-        processes.append(core_process)
+        core_process = OwnedProcess([str(core), "--legacy-single-workspace", "--config", str(config)],
+                                    temp, core_env, owned=processes)
         endpoint = wait_for("Core own loopback endpoint", lambda: core_process.ready(core_process.endpoint))
         if os.environ.get('PA_SMOKE_KB_CROSS_WORKSPACE') == '1':
             # Only this opt-in acceptance changes identity, with the original
@@ -1251,8 +1370,7 @@ def main():
                 config.write_text(text.replace('workspace_dir = "workspace"', 'workspace_dir = "consumer-workspace"'), encoding='utf-8')
                 current = OwnedProcess([str(core), '--legacy-single-workspace', '--config', str(config)], temp,
                                        {'PATH': PATH, 'TMPDIR': str(temp / 'temp'),
-                                        'PA_DEBUG_UI_TOKEN': token, 'PA_PROVIDER_API_KEY': key})
-                processes.append(current)
+                                        'PA_DEBUG_UI_TOKEN': token, 'PA_PROVIDER_API_KEY': key}, owned=processes)
                 return wait_for('new workspace Core endpoint', lambda: current.ready(current.endpoint))
             fixture.restart_cross_workspace_core = restart_cross_workspace_core
         require(stat.S_IMODE((workspace / ".state").stat().st_mode) == 0o700, "Storage directory mode not 0700")
@@ -1267,25 +1385,22 @@ def main():
                        "TMPDIR": str(temp / "temp"), "MOZ_CRASHREPORTER_DISABLE": "1"}
         report["stage"] = "Firefox readiness"
         browser = OwnedProcess([str(firefox), "--headless", "--no-remote", "--profile", str(profile),
-                                "--marionette"], temp, browser_env)
-        processes.append(browser)
+                                "--marionette"], temp, browser_env, owned=processes)
         wait_for("own Firefox Marionette listener", lambda: browser.ready(browser.listening_port == port))
-        driver = Marionette(host="127.0.0.1", port=port, socket_timeout=10, startup_timeout=15)
-        caps = driver.start_session(timeout=15)
-        require(caps.get("moz:processID") == browser.pid, "Marionette PID does not match owned Firefox")
-        require(Path(caps.get("moz:profile", "")).resolve() == profile.resolve(), "Marionette profile not owned")
-        owned_session = True
+        browser_session = MarionetteSession(Marionette(host="127.0.0.1", port=port, socket_timeout=10, startup_timeout=15))
+        driver = browser_session.start(pid=browser.pid, profile=profile, timeout=15)
         driver.timeout.page_load = 15
         driver.timeout.script = 10
         driver.timeout.implicit = 0
         exercise(driver, endpoint, token, workspace, downloads, core, temp, fixture, output, report)
-        report["passed"] = True
-        report["stage"] = "complete"
+        report["passed"] = "error" not in report
+        if report["passed"]:
+            report["stage"] = "complete"
     except Exception as exc:
         # Never print driver errors/tracebacks: they may contain requests or page
         # data. Only fixed status text (bounded) and the page error count survive.
         report["error"] = str(exc) if isinstance(exc, Failure) else type(exc).__name__
-        if driver is not None and owned_session:
+        if driver is not None:
             try:
                 raw = driver.execute_script('''return (() => {
                   const ids=['sessions-status','chat-status','control-status','management-status',
@@ -1308,30 +1423,17 @@ def main():
             except Exception as diagnostic_error:
                 report["diagnostic_error"] = type(diagnostic_error).__name__
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(sig, signal.SIG_IGN)
-        cleanup_errors = []
-        if driver is not None:
-            # A hard per-operation alarm also bounds a broken transport at cleanup.
+        begin_smoke_cleanup()
+        cleanup_errors = report.get("cleanup_errors", [])
+        if browser_session is not None:
             try:
-                signal.setitimer(signal.ITIMER_REAL, 3)
-                driver.delete_session(send_request=owned_session)
+                browser_session.close()
             except Exception:
                 cleanup_errors.append("delete_session")
-            finally:
-                signal.setitimer(signal.ITIMER_REAL, 0)
-        for process in reversed(processes):
-            try:
-                process.stop()
-            except Exception:
-                cleanup_errors.append("owned-process-cleanup")
+        cleanup_errors.extend(stop_owned_processes(processes))
+        if fixture_server is not None:
+            cleanup_errors.extend(fixture_server.close(join_timeout=2))
         if fixture is not None:
-            fixture.shutdown()
-            fixture.server_close()
-            server_thread.join(timeout=2)
-            if server_thread.is_alive():
-                cleanup_errors.append("mock-thread-join")
             report["fixture"] = {"model_requests": fixture.count, "model_attempts": fixture.attempts,
                                  "rejected": fixture.rejected,
                                  "stream_errors": fixture.errors, "probes": fixture.probes,

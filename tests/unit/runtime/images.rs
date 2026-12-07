@@ -216,6 +216,13 @@ fn image_input_source_obeys_workspace_confinement_protected_paths_and_byte_limit
         .unwrap(),
         bytes
     );
+    assert_eq!(
+        host.read_image_source(&ImageSource {
+            path: root.path().join("outside.png").to_str().unwrap().into(),
+        })
+        .unwrap(),
+        bytes
+    );
     for path in [
         "../outside.png",
         "escape.png",

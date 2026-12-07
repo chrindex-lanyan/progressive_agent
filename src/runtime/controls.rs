@@ -138,15 +138,6 @@ impl RuntimeService {
             .filter(|limit| *limit > 0)
     }
 
-    pub(crate) fn document_upload_validator(
-        &self,
-    ) -> Result<(Arc<ToolHost>, crate::workspace_gate::WorkspaceLease), RpcError> {
-        if self.document_upload_limit().is_none() {
-            return Err(document_uploads::unavailable());
-        }
-        Ok((self.tools.clone(), self.workspace_gate.execute()?))
-    }
-
     pub(crate) async fn submit_attachment_sources(
         self: &Arc<Self>,
         session: Uuid,
@@ -421,6 +412,10 @@ impl RuntimeService {
         // requires restart/recovery, so the reservation must not be undone.
         rollback.disarm();
         self.persist_controls(session, snapshot).await?;
+        if let Some(access) = self.history_access.get() {
+            access.stop_context_readings(session);
+        }
+
         let jobs = self.jobs();
         let job_drain = jobs.as_ref().map(|jobs| {
             jobs.begin_session_stop(session, mode == StopMode::Immediate);
@@ -456,7 +451,7 @@ impl RuntimeService {
             None => true,
         };
         drop(job_drain);
-        let mut state = self.state(session).await?;
+        let mut state = self.state_window(session).await?;
         apply_background_stop_projection(&mut state, background_jobs_drained);
         self.emit("session.state", state.clone());
         Ok(state)
@@ -509,11 +504,11 @@ impl RuntimeService {
         .then_some(crate::progress::CheckpointBoundary::NextRound);
         let Ok((pending_empty, injectable)) = self
             .db(move |store| {
-                if !store.pending_inputs(session)?.is_empty() {
+                if store.has_pending_inputs(session)? {
                     return Ok((false, false));
                 }
                 let plan = store.plan(session)?;
-                let actionable_plan = crate::team::plan_actionable(&plan.items);
+                let actionable_plan = crate::plan::plan_actionable(&plan.items);
                 // Continuation freezes the progress selection at every main
                 // boundary; an existing selection injects a user message even
                 // when it is disabled. A due clock or progress notice also
@@ -727,7 +722,7 @@ impl RuntimeService {
             ResumeSource::Operator,
         )
         .await?;
-        self.state(session).await
+        self.state_window(session).await
     }
 
     /// Complete the same journal-first control operation for operator resume

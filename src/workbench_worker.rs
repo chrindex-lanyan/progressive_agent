@@ -255,6 +255,21 @@ impl Binding {
         }
     }
 
+    pub fn open_host_kb(&self, root: Option<&Path>) -> Result<Option<Storage>> {
+        #[cfg(target_os = "linux")]
+        if let Some(root) = root {
+            let directory = self
+                .protected
+                .iter()
+                .find(|d| d.path == root)
+                .context("worker KB requires a protected workbench root")?;
+            directory.recheck(true)?;
+            return Storage::open_shared_kb(&root.join(crate::workspaces::HOST_KB_DIRECTORY))
+                .map(Some);
+        }
+        Ok(None)
+    }
+
     pub fn install_global_settings_reader(&self, core: &Core) -> Result<()> {
         if let Some(reader) = &self.global_settings_reader {
             core.install_workbench_settings(Arc::clone(reader))
@@ -498,7 +513,7 @@ pub struct Pipes {
 
 impl Pipes {
     #[doc(hidden)]
-    pub async fn read_credential_reservations(&mut self) -> Result<Vec<PathBuf>> {
+    pub async fn read_credential_reservations(&mut self) -> Result<Vec<(PathBuf, PathBuf)>> {
         #[cfg(target_os = "linux")]
         {
             Ok(credential_frame::read(&mut self.input).await?)
@@ -605,10 +620,15 @@ pub(crate) struct WorkspaceForward {
     pub client_ref: Uuid,
     pub request: Value,
     pub team_enabled_by_default: bool,
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
 }
 
 async fn forward(core: &Core, instance: Uuid, value: Value) -> Result<Value, RpcError> {
     let frame: WorkspaceForward = params(value)?;
+    if let Some(workspace) = frame.workspace_id {
+        core.bind_workbench_route(workspace)?;
+    }
     core.dispatch_from_workspace_host(
         instance,
         wire::ForwardRequest {
@@ -627,20 +647,33 @@ fn response(id: Value, result: Result<Value, RpcError>) -> Value {
     }
 }
 
-fn line(value: Value) -> Option<String> {
-    let line = value.to_string();
+/// Encode either Workbench hop after its routing envelope has been added.
+pub(crate) fn output_line(mut frame: Value) -> Option<String> {
+    let line = frame.to_string();
     if line.len() <= wire::MAX_FRAME_BYTES {
         return Some(line);
     }
-    value.get("id").map(|id| {
-        let error = || RpcError::new(-32041, "response exceeds frame limit; query a smaller page");
-        let fallback = wire::failure(id.clone(), error()).to_string();
-        if fallback.len() <= wire::MAX_FRAME_BYTES {
-            fallback
-        } else {
-            wire::failure(Value::Null, error()).to_string()
-        }
-    })
+    if let Some(id) = frame.get_mut("id") {
+        return Some(wire::response_too_large_line(id.take()));
+    }
+
+    // Retain the existing client/workspace route and ask the subscriber to
+    // reconcile. Only a real state notification can carry lifecycle evidence.
+    let event = frame.pointer_mut("/params/event")?;
+    let params = &event["params"];
+    let session_id = params["session_id"]
+        .as_str()
+        .or_else(|| params["session"]["id"].as_str())?;
+    let mut hint = json!({"session_id":session_id});
+    if event["method"] == "session.state"
+        && let Some(lifecycle) = params["metadata"]["lifecycle"].as_str()
+        && let Some(revision) = params["metadata"]["revision"].as_u64()
+    {
+        hint["metadata"] = json!({"lifecycle":lifecycle,"revision":revision});
+    }
+    *event = wire::notification("session.state", hint);
+    let line = frame.to_string();
+    (line.len() <= wire::MAX_FRAME_BYTES).then_some(line)
 }
 
 async fn serve(
@@ -674,7 +707,7 @@ async fn serve(
         while let Some(value) =
             tokio::select! { _ = writer_cancel.cancelled() => None, value = rx.recv() => value }
         {
-            let Some(line) = line(value) else {
+            let Some(line) = output_line(value) else {
                 continue;
             };
             if !matches!(timeout(WRITE_TIMEOUT, output.send(line)).await, Ok(Ok(()))) {
@@ -734,10 +767,15 @@ async fn serve(
                 let value = if let Err(error) = validation { wire::failure(id, error) } else {
                     let method = packet["method"].as_str().expect("validated worker request");
                     let value = packet.get("params").cloned().unwrap_or_else(|| json!({}));
-                    if method == "workbench.forward" {
+                    if method == "workbench.forward" || method == "workbench.worker.asset_download" {
+                        let asset_download = method == "workbench.worker.asset_download";
                         if pending.len() < WORK_LIMIT {
                             let core = Arc::clone(core);
-                            pending.spawn(async move { response(id, forward(&core, instance, value).await) });
+                            pending.spawn(async move {
+                                #[cfg(target_os="linux")]
+                                if asset_download{return response(id,core.workbench_asset_download(instance,value).await);}
+                                response(id,forward(&core,instance,value).await)
+                            });
                             continue;
                         }
                         wire::failure(id, RpcError::new(-32042, "worker has too many in-flight requests"))
@@ -760,4 +798,41 @@ async fn serve(
     writer.abort();
     let _ = writer.await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_state_retains_lifecycle_and_client_route() {
+        let client_ref = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let event = wire::notification(
+            "session.state",
+            json!({"session":{"id":session_id}, "metadata":{
+                "lifecycle":"archived", "revision":3, "system_prompt":"x".repeat(wire::MAX_FRAME_BYTES)
+            }}),
+        );
+        let encoded = output_line(wire::notification(
+            "workbench.event",
+            json!(wire::CoreEvent { client_ref, event }),
+        ))
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&encoded).unwrap(),
+            wire::notification(
+                "workbench.event",
+                json!(wire::CoreEvent {
+                    client_ref,
+                    event: wire::notification(
+                        "session.state",
+                        json!({
+                            "session_id":session_id, "metadata":{"lifecycle":"archived", "revision":3}
+                        })
+                    ),
+                })
+            )
+        );
+    }
 }

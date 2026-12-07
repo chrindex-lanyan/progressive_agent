@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Node} from './fake-dom.mjs';
-import {createState} from '../../static/state.mjs';
+import {createState,TEAM_CAPABILITIES} from '../../static/state.mjs';
 import {
-  createTeamView, TEAM_CAPABILITIES, TEAM_MEMBER_TOOLS_CAPABILITY,
+  createTeamView, TEAM_MEMBER_TOOLS_CAPABILITY,
   TEAM_MEMBER_KB_PROPOSAL_CAPABILITY, TEAM_TASK_INVOKE_CAPABILITY,
   teamMemberKbProposalStatus, teamMemberKbProposalEnabled,
 } from '../../static/views/team.mjs';

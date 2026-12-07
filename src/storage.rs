@@ -36,7 +36,7 @@ use crate::wire::{CONFLICT, NOT_FOUND, RpcError, STORAGE_ERROR};
 
 // Journal format is independent of SQLite migrations; v1/v2 events stay unchanged.
 pub const SCHEMA_VERSION: u32 = 2;
-pub const DATABASE_SCHEMA_VERSION: u32 = 36;
+pub const DATABASE_SCHEMA_VERSION: u32 = 37;
 /// v36 durable member delivery queue. A row exists only for an already persisted
 /// leader/operator message addressed to a worker; binding to a run and injection
 /// into a request are separate facts.
@@ -56,8 +56,17 @@ CREATE TABLE IF NOT EXISTS team_leader_message_wakes (
     stop_revision INTEGER NOT NULL CHECK (stop_revision > 0)
 );
 ";
-pub(crate) use attachment_grants::AttachmentGrant;
+pub(crate) use attachment_grants::DocumentGrantRead;
+mod asset_grants;
+#[cfg(target_os = "linux")]
+pub(crate) use asset_grants::AssetParticipant;
+pub(crate) use asset_grants::{AssetGrant, AssetSource, AssetSourceKey, AssetSourceKind};
+#[cfg(target_os = "linux")]
+mod workbench_assets;
+#[cfg(target_os = "linux")]
+pub(crate) use workbench_assets::{WorkbenchAsset, WorkbenchSource};
 mod attachment_grants;
+mod blackboard;
 
 #[derive(Clone, Debug, Default)]
 pub struct VersionedControls {
@@ -74,6 +83,7 @@ pub use archive_retention::{
     ARCHIVE_RETENTION_DAYS, EXPIRING_SOON_DAYS, RetentionState, RetentionStatus,
 };
 mod assets;
+pub(crate) use assets::{ASSET_BLOCK_BYTES, read_verified_page};
 pub(crate) mod input_documents;
 mod root_images;
 pub(crate) use business::AttachmentPersistError;
@@ -240,15 +250,28 @@ mod automations;
 pub use automations::{Automation, AutomationRun, SaveAutomation};
 mod budget;
 mod business;
+pub(crate) use business::InputConsumption;
 mod history_access;
+pub(crate) use history_access::WorkspaceTextWitness;
 mod jobs;
 mod journal;
+pub(crate) use journal::RecoveryVersion;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TranscriptCursor {
+    After(u64),
+    Earlier(Option<u64>),
+}
+
+pub(crate) type StateHistory = (Vec<JournalEvent>, Vec<JournalEvent>);
 mod kb;
+#[cfg(target_os = "linux")]
+mod kb_host;
 mod lifecycle;
 mod workspaces;
 pub(crate) use workspaces::WorkspaceActionArgs;
 mod goal;
 mod open;
+mod plan;
 mod progress;
 pub(crate) use goal::GoalChange;
 mod questions;
@@ -324,12 +347,15 @@ pub struct Storage {
     // Drop the connection before releasing the instance lock.
     db: Connection,
     _lock: InstanceLock,
+    /// Shared global KB identity accepted by new grants and session provenance.
+    pub(crate) host_global_scope_id: Option<Uuid>,
     data_dir: PathBuf,
     workspace_id: Uuid,
     workspace_gate: Arc<crate::workspace_gate::WorkspaceGate>,
     #[cfg(target_os = "linux")]
     workspace_root: Option<workspaces::RootBinding>,
     poisoned: Arc<AtomicBool>,
+    asset_pages: Arc<assets::AssetPages>,
     // Constant-size durable boundary per session: how many events this Store
     // committed, the acknowledged head and a rolling digest over every one of
     // them. Never persisted on purpose (see journal::CommittedBoundary).
@@ -343,11 +369,18 @@ pub struct Storage {
     // the durable receipt, and are only extended by this Store's own appends.
     journal_cache: Vec<journal::CachedJournal>,
     journal_cache_max_bytes: usize,
+    // Route ordinary appends through streaming after the decoded prefix exceeded the cache.
+    oversized_journal: Option<(Uuid, u64)>,
+    verified_large_append: Option<journal::VerifiedLargeAppend>,
+    checked_frames: std::cell::RefCell<CheckedFrames>,
     #[cfg(test)]
     journal_full_scans: u64,
     #[cfg(test)]
     journal_cache_measured_events: u64,
-    transcript_boundary: Option<journal::CheckedTranscriptBoundary>,
+    transcript_boundaries: std::collections::VecDeque<journal::CheckedTranscriptBoundary>,
+    transcript_pages: std::collections::VecDeque<journal::CheckedTranscriptPage>,
+    event_window: Option<journal::CheckedEventWindow>,
+    state_history: Option<journal::CachedStateHistory>,
     // Derived visible text only; never persisted or used to admit a read.
     history_index: history_index::HistoryIndex,
 }
@@ -766,88 +799,55 @@ impl Storage {
     }
 
     fn finish_operation(&mut self, operation: &Operation) -> Result<SessionInfo> {
-        self.finish_operation_journal(operation)?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let boundary = self.finish_operation_journal(operation, &tx, &self.boundaries, false)?;
+        tx.commit()?;
+        self.boundaries.insert(operation.session_id, boundary);
         Ok(serde_json::from_value(
             operation.event.payload["session"].clone(),
         )?)
     }
 
-    fn finish_operation_journal(&mut self, operation: &Operation) -> Result<Vec<JournalEvent>> {
-        let session = self
-            .find_session(operation.session_id)?
-            .context("operation has no session")?;
-        validate_operation(operation, &session)?;
-        let path = self.journal_path(session.id);
-        let directory = path.parent().context("journal has no parent")?;
-        private_dir(directory)?;
-        let protected = self.protected_seq(session.id, operation)?;
-        let mut journal = scan_journal(
-            &path,
-            session.id,
-            true,
-            &operation.event,
-            protected,
-            self.journal_head(session.id)?,
-        )?;
-        self.verify_head(session.id, &journal)?;
-        verify_events(&journal, operation)?;
-        if journal.is_empty() {
-            ensure!(
-                operation.state == "prepared",
-                "completed operation is missing its durable event"
-            );
-            let mut line = serde_json::to_vec(&operation.event)?;
-            line.push(b'\n');
-            ensure!(
-                line.len() <= MAX_LINE_BYTES,
-                "event exceeds journal line limit"
-            );
-            let mut file = private_file(&path)?;
-            // The exclusive lock serializes writers; seek never overwrites a
-            // previously validated body. The journal is empty in this branch.
-            file.seek(SeekFrom::End(0))?;
-            file.write_all(&line)?;
-            file.sync_all()?;
-            journal.push(operation.event.clone());
-        } else {
-            // A prior append may have had an uncertain sync: repeat every
-            // barrier after verifying its body, without appending it again.
-            private_file(&path)?.sync_all()?;
-        }
-        sync_dir(directory)?;
-        sync_dir(&self.data_dir.join("sessions"))?;
-        sync_dir(&self.data_dir)?;
-        if operation.state == "prepared" {
-            let tx = self.db.transaction()?;
-            ensure!(tx.execute(
-                "UPDATE operations SET state='completed' WHERE operation_id=?1 AND state='prepared'",
-                [operation.id.to_string()],
-            )? == 1, "prepared operation disappeared");
-            tx.commit()?;
-        }
-        self.index_verified(&journal, false)?;
-        self.boundaries
-            .insert(session.id, journal::boundary_for(&journal)?);
-        Ok(journal)
-    }
-
     fn reconcile(&mut self) -> Result<()> {
         self.history_index.clear();
         ensure!(!self.db.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN session_retirements r ON r.session_id=s.id)",[],|r|r.get::<_,bool>(0))?, "retired session reappeared in live state");
-        // Even missing/stale cache rows are disposable. Check authoritative SQL only
-        // after discarding them; a cache FK error must not masquerade as lost history.
-        {
-            let tx = self.db.transaction()?;
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS event_index (
+        self.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS event_index (
                 event_id TEXT PRIMARY KEY NOT NULL,
                 session_id TEXT NOT NULL REFERENCES sessions(id),
-                seq TEXT NOT NULL, UNIQUE(session_id,seq)); DELETE FROM event_index;",
+                seq TEXT NOT NULL, UNIQUE(session_id,seq));",
+        )?;
+        // Preparing these conflict targets verifies the uniqueness constraints
+        // used by the streaming check without modifying any existing index row.
+        self.db
+            .prepare(
+                "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,?3)
+            ON CONFLICT(event_id) DO NOTHING ON CONFLICT(session_id,seq) DO NOTHING",
+            )
+            .context("event index requires unique event and session/sequence keys")?;
+        // Only the derived index may have disposable orphans. All authoritative
+        // FK violations still prevent opening, even if cache rows are also bad.
+        let orphaned_index = {
+            let mut check = self.db.prepare("PRAGMA foreign_key_check")?;
+            let mut violations = check.query([])?;
+            let mut orphaned_index = false;
+            while let Some(row) = violations.next()? {
+                ensure!(
+                    row.get::<_, String>(0)? == "event_index",
+                    "database foreign key violation"
+                );
+                orphaned_index = true;
+            }
+            orphaned_index
+        };
+        if orphaned_index {
+            self.db.execute(
+                "DELETE FROM event_index WHERE NOT EXISTS (
+                     SELECT 1 FROM sessions WHERE sessions.id=event_index.session_id
+                 )",
+                [],
             )?;
-            tx.commit()?;
         }
-        let foreign_key_violation = self.db.prepare("PRAGMA foreign_key_check")?.exists([])?;
-        ensure!(!foreign_key_violation, "database foreign key violation");
         let sessions = {
             let mut statement = self.db.prepare(
                 "SELECT id, workspace_id, title, status, created_at, updated_at, interactive FROM sessions ORDER BY id"
@@ -862,20 +862,19 @@ impl Storage {
             usize::try_from(operation_count)? == sessions.len(),
             "session/operation cardinality mismatch"
         );
-        let mut global_ids = HashSet::new();
+        // The global primary key proves uniqueness of matching physical records
+        // while ownership of already-checked sessions stays fixed on this connection.
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let mut verified = HashMap::new();
         for session in sessions {
             let operation = self
                 .operation_for_session(session.id)?
                 .context("session has no creation operation")?;
-            // Reuse the verified (and possibly repaired) journal that just built
-            // the index and committed boundary; do not reopen every log twice.
-            for event in self.finish_operation_journal(&operation)? {
-                ensure!(
-                    global_ids.insert(event.event_id),
-                    "duplicate event identity across journals"
-                );
-            }
+            let boundary = self.finish_operation_journal(&operation, &tx, &verified, true)?;
+            verified.insert(session.id, boundary);
         }
+        tx.commit()?;
+        self.boundaries = verified;
         self.reconcile_business_audits()?;
         self.recover_background_jobs()?;
         Ok(())
@@ -1737,7 +1736,10 @@ fn check_mode(metadata: &fs::Metadata, path: &Path, expected: u32) -> Result<()>
 }
 
 fn check_private_file(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
+    check_private_file_metadata(path, &fs::symlink_metadata(path)?)
+}
+
+fn check_private_file_metadata(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     ensure!(
         metadata.is_file() && !metadata.file_type().is_symlink(),
         "expected a real file: {}",
@@ -1752,7 +1754,7 @@ fn check_private_file(path: &Path) -> Result<()> {
             path.display()
         );
     }
-    check_mode(&metadata, path, 0o600)
+    check_mode(metadata, path, 0o600)
 }
 
 fn private_file(path: &Path) -> Result<File> {
@@ -1802,10 +1804,14 @@ fn scan_journal(
         path,
         session_id,
         repair_tail,
-        expected,
-        protected_seq,
-        protected_head,
+        JournalBoundary {
+            checked_frames: None,
+            expected,
+            protected_seq,
+            protected_head,
+        },
         &|| Ok(()),
+        |_, _| {},
     )
 }
 
@@ -1823,30 +1829,24 @@ fn scan_journal_controlled(
     path: &Path,
     session_id: Uuid,
     repair_tail: bool,
-    expected: &JournalEvent,
-    protected_seq: u64,
-    protected_head: Option<(u64, String, String)>,
+    boundary: JournalBoundary<'_>,
     check: &dyn Fn() -> Result<()>,
+    mut observe: impl FnMut(u64, &JournalEvent),
 ) -> Result<Vec<JournalEvent>> {
-    #[cfg(test)]
-    JOURNAL_SCAN_CALLS.with(|count| count.set(count.get() + 1));
     let mut events = Vec::new();
     let mut identities = HashSet::new();
     visit_journal(
         path,
         session_id,
         repair_tail,
-        JournalBoundary {
-            expected,
-            protected_seq,
-            protected_head,
-        },
+        boundary,
         check,
-        |_, event| {
+        |offset, _, event| {
             ensure!(
                 identities.insert(event.event_id),
                 "duplicate journal event ID"
             );
+            observe(offset, &event);
             events.push(event);
             Ok(())
         },
@@ -1854,9 +1854,47 @@ fn scan_journal_controlled(
     Ok(events)
 }
 
+const MIN_CHECKED_FRAME_BYTES: usize = 4096;
+const MAX_CHECKED_FRAMES: usize = 8192;
+
+// Exact physical bytes of expensive rows validated by this worker. These small
+// receipts prove only the row itself, not its ownership, order or committed head.
+#[derive(Default)]
+struct CheckedFrames {
+    session: Option<Uuid>,
+    digests: HashMap<u64, [u8; 32]>,
+}
+
+impl CheckedFrames {
+    fn validate(
+        &mut self,
+        session: Uuid,
+        offset: u64,
+        frame: &[u8],
+        event: &JournalEvent,
+        buffer: &mut Vec<u8>,
+    ) -> Result<()> {
+        if self.session != Some(session) {
+            self.digests.clear();
+            self.session = Some(session);
+        }
+        let previous = self.digests.get(&offset);
+        if previous.is_none() && self.digests.len() >= MAX_CHECKED_FRAMES {
+            return validate_event(event, buffer);
+        }
+        let digest = Sha256::digest(frame).into();
+        if previous != Some(&digest) {
+            validate_event(event, buffer)?;
+            self.digests.insert(offset, digest);
+        }
+        Ok(())
+    }
+}
+
 // The acknowledgement boundary the scanner must preserve: the persisted
 // creation event, the protected sequence, and the optional receipt head.
 struct JournalBoundary<'a> {
+    checked_frames: Option<(&'a std::cell::RefCell<CheckedFrames>, usize)>,
     expected: &'a JournalEvent,
     protected_seq: u64,
     protected_head: Option<(u64, String, String)>,
@@ -1870,15 +1908,24 @@ fn visit_journal(
     repair_tail: bool,
     boundary: JournalBoundary<'_>,
     check: &dyn Fn() -> Result<()>,
-    mut visit: impl FnMut(u64, JournalEvent) -> Result<()>,
-) -> Result<u64> {
+    mut visit: impl FnMut(u64, u64, JournalEvent) -> Result<()>,
+) -> Result<(u64, Option<File>)> {
+    #[cfg(test)]
+    JOURNAL_SCAN_CALLS.with(|count| count.set(count.get() + 1));
     check()?;
     match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, None)),
         Err(error) => return Err(error.into()),
         Ok(_) => check_private_file(path)?,
     }
-    let mut reader = BufReader::new(File::open(path)?);
+    let file = File::open(path)?;
+    let checked_frames = match boundary.checked_frames {
+        Some((frames, budget)) if budget != 0 && file.metadata()?.len() > budget as u64 => {
+            Some(frames)
+        }
+        _ => None,
+    };
+    let mut reader = BufReader::new(file);
     let mut offset = 0_u64;
     let mut expected_seq = 1_u64;
     let mut line = Vec::new();
@@ -1910,7 +1957,15 @@ fn visit_journal(
         }
         let event: JournalEvent = serde_json::from_slice(&line)
             .with_context(|| format!("invalid complete journal line at byte {offset}"))?;
-        validate_event(&event, &mut digest_buffer)?;
+        // Only exact bytes already validated by this process can skip canonical re-encoding.
+        // The sequence, creation, title, durable head and chain are still checked on every visit.
+        if let Some(frames) = checked_frames.filter(|_| line.len() >= MIN_CHECKED_FRAME_BYTES) {
+            frames
+                .borrow_mut()
+                .validate(session_id, offset, &line, &event, &mut digest_buffer)?;
+        } else {
+            validate_event(&event, &mut digest_buffer)?;
+        }
         ensure!(
             event.session_id == session_id && !event.event_id.is_nil(),
             "journal identity mismatch at byte {offset}"
@@ -1941,10 +1996,11 @@ fn visit_journal(
                 "acknowledged journal receipt differs from history"
             );
         }
-        visit(seq, event)?;
-        offset = offset
+        let end = offset
             .checked_add(count as u64)
             .context("journal offset overflow")?;
+        visit(offset, end, event)?;
+        offset = end;
         expected_seq = expected_seq
             .checked_add(1)
             .context("journal sequence overflow")?;
@@ -1953,7 +2009,7 @@ fn visit_journal(
         expected_seq > boundary.protected_seq,
         "acknowledged journal suffix is missing"
     );
-    Ok(expected_seq - 1)
+    Ok((expected_seq - 1, Some(reader.into_inner())))
 }
 
 fn quarantine_tail(path: &Path, offset: u64, bytes: &[u8]) -> Result<()> {
@@ -1980,7 +2036,7 @@ fn quarantine_tail(path: &Path, offset: u64, bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 #[path = "../tests/support/legacy_schema.rs"]
-mod legacy_schema;
+pub(crate) mod legacy_schema;
 
 #[cfg(test)]
 #[path = "../tests/unit/storage/tests.rs"]

@@ -955,7 +955,7 @@ async fn anthropic_thinking_progress_failure_periodic_and_self_stop_reminders_co
             store.set_plan(
                 session,
                 None,
-                &[crate::team::PlanItemInput {
+                &[crate::plan::PlanItemInput {
                     id: None,
                     title: "finish after failure".into(),
                     detail: String::new(),
@@ -1637,6 +1637,9 @@ async fn anthropic_protected_legacy_chain_continues_without_web_read_discovery()
     assert!(!super::web_read_tools::legacy_fixture::active(f.session));
 
     reopen_thinking_fixture(&mut f).await;
+    // A live catalog must also leave this admitted tool prefix intact.
+    f.runtime
+        .install_history_access(Arc::new(crate::history_access::HistoryAccess::default()));
     assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
     submit(&f, "continue after web read rollout").await;
     done(&f).await;
@@ -1647,7 +1650,10 @@ async fn anthropic_protected_legacy_chain_continues_without_web_read_discovery()
     let help = tools.iter().find(|tool| tool["name"] == "help").unwrap();
     assert!(help.to_string().contains("file_read"));
     assert!(!requests[1]["tools"].to_string().contains("web_read"));
+    assert!(!requests[1]["tools"].to_string().contains("history_sources"));
     assert!(!requests[1]["tools"].to_string().contains("get_system_time"));
+    assert!(!requests[1]["tools"].to_string().contains("subagent_run"));
+    assert!(!requests[1]["tools"].to_string().contains("blackboard_"));
     assert_eq!(requests[0]["system"], requests[1]["system"]);
     assert!(
         !requests[1]["system"]
@@ -2495,4 +2501,190 @@ async fn anthropic_http_503_still_retries_after_stream_error_classification() {
         .unwrap();
     assert_eq!(failure.payload["http_status"], 503);
     assert_eq!(failure.payload["retryable"], true);
+}
+
+fn context_window_exceeded_reply() -> Vec<u8> {
+    sse(&[
+        (
+            "message_start",
+            json!({ "type": "message_start", "message": {
+                "id": "msg_ctx_overflow", "type": "message", "role": "assistant",
+                "content": [], "model": "claude-wire", "usage": usage_start()
+            } }),
+        ),
+        (
+            "content_block_start",
+            json!({ "type": "content_block_start", "index": 0,
+                "content_block": { "type": "text", "text": "" } }),
+        ),
+        (
+            "content_block_delta",
+            json!({ "type": "content_block_delta", "index": 0,
+                "delta": { "type": "text_delta", "text": "partial" } }),
+        ),
+        (
+            "content_block_stop",
+            json!({ "type": "content_block_stop", "index": 0 }),
+        ),
+        (
+            "message_delta",
+            json!({ "type": "message_delta",
+                "delta": { "stop_reason": "model_context_window_exceeded", "stop_sequence": null },
+                "usage": usage_delta() }),
+        ),
+        ("message_stop", json!({ "type": "message_stop" })),
+    ])
+}
+
+#[tokio::test]
+async fn anthropic_streaming_context_window_exceeded_recovers_once() {
+    let summary_json = json!({
+        "goal": "compact after streaming overflow",
+        "constraints": [],
+        "completed": [{"action": "prior turns"}],
+        "open": [],
+        "risks": [],
+        "next": ["answer"]
+    })
+    .to_string();
+    let f = fixture(
+        vec![
+            text_reply(&"a".repeat(4_000)),
+            text_reply(&"b".repeat(4_000)),
+            context_window_exceeded_reply(),
+            text_reply(&summary_json),
+            text_reply("recovered anthropic reply"),
+        ],
+        RuntimeSettings {
+            max_requests: 3,
+            context_budget_tokens: Some(1_048_576),
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    submit(&f, &"u".repeat(4_000)).await;
+    done(&f).await;
+    submit(&f, &"v".repeat(4_000)).await;
+    done(&f).await;
+    submit(&f, "trigger anthropic overflow").await;
+    done(&f).await;
+
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 5);
+    let events = history(&f);
+    assert!(events.iter().any(|e| {
+        e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery"
+    }));
+    let finished = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.finished")
+        .unwrap();
+    assert_eq!(finished.payload["status"], "completed");
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn anthropic_streaming_overflow_never_rewrites_signed_thinking_history() {
+    let signed_turn = sse(&[
+        (
+            "message_start",
+            json!({ "type": "message_start", "message": {
+                "id": "msg_signed", "type": "message", "role": "assistant",
+                "content": [], "model": "claude-wire", "usage": usage_start()
+            } }),
+        ),
+        (
+            "content_block_start",
+            json!({ "type": "content_block_start", "index": 0,
+                "content_block": { "type": "thinking", "thinking": "", "signature": "" } }),
+        ),
+        (
+            "content_block_delta",
+            json!({ "type": "content_block_delta", "index": 0,
+                "delta": { "type": "thinking_delta", "thinking": "private chain" } }),
+        ),
+        (
+            "content_block_delta",
+            json!({ "type": "content_block_delta", "index": 0,
+                "delta": { "type": "signature_delta", "signature": "sig-valid-1" } }),
+        ),
+        (
+            "content_block_stop",
+            json!({ "type": "content_block_stop", "index": 0 }),
+        ),
+        (
+            "content_block_start",
+            json!({ "type": "content_block_start", "index": 1,
+                "content_block": { "type": "text", "text": "" } }),
+        ),
+        (
+            "content_block_delta",
+            json!({ "type": "content_block_delta", "index": 1,
+                "delta": { "type": "text_delta", "text": "signed answer" } }),
+        ),
+        (
+            "content_block_stop",
+            json!({ "type": "content_block_stop", "index": 1 }),
+        ),
+        (
+            "message_delta",
+            json!({ "type": "message_delta",
+                "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+                "usage": usage_delta() }),
+        ),
+        ("message_stop", json!({ "type": "message_stop" })),
+    ]);
+    let f = fixture_with_thinking(
+        vec![
+            signed_turn,
+            text_reply(&"b".repeat(4_000)),
+            context_window_exceeded_reply(),
+            text_reply("must not summarize"),
+        ],
+        RuntimeSettings {
+            max_requests: 4,
+            context_budget_tokens: Some(1_048_576),
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    submit(&f, &"u".repeat(4_000)).await;
+    done(&f).await;
+    submit(&f, &"v".repeat(4_000)).await;
+    done(&f).await;
+    submit(&f, "overflow with signed thinking").await;
+    done(&f).await;
+
+    assert_eq!(
+        f.mock.requests.lock().unwrap().len(),
+        3,
+        "must not invoke L2 summary over protected signed thinking continuation"
+    );
+    let events = history(&f);
+    assert!(
+        !events
+            .iter()
+            .any(|e| { e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary" })
+    );
+    assert!(!events.iter().any(|e| {
+        e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery"
+    }));
 }

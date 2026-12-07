@@ -158,6 +158,58 @@ pub(super) fn authority(runtime: &RuntimeService) -> ProjectionAuthority {
 }
 
 impl ProjectionAuthority {
+    fn read_shared(
+        &self,
+        store: &Storage,
+        session: Uuid,
+        image: &crate::projection::shared_images::OriginalImage,
+    ) -> Result<Vec<u8>, RpcError> {
+        let access = self
+            .access
+            .as_ref()
+            .ok_or_else(|| problem("shared image authority unavailable"))?;
+        let workspace = store.get_session(session)?.workspace_id;
+        let check = || {
+            if !self.workspace.is_active() {
+                return Err(problem("shared image workspace unavailable"));
+            }
+            access.check_consumer(workspace, session)?;
+            if !access
+                .sources_scoped(
+                    workspace,
+                    session,
+                    crate::history_access::ReadTarget::SessionArtifacts,
+                    None,
+                )?
+                .iter()
+                .any(|p| image.matches(p))
+            {
+                return Err(problem("shared image permission required"));
+            }
+            Ok(())
+        };
+        check()?;
+        let generation = access.prepare_generation()?;
+        let (source, _) = store.verified_asset_source(
+            image.source_session_id,
+            &image.source,
+            &image.reference.sha256,
+            &|| {
+                access.check_document_grant_generation(
+                    generation,
+                    &[session, image.source_session_id],
+                )
+            },
+        )?;
+        check()?;
+        if source.reference != image.reference {
+            return Err(problem("shared image source changed"));
+        }
+        let bytes = store.read_asset(&source.reference)?;
+        check()?;
+        Ok(bytes)
+    }
+
     fn check(
         &self,
         store: &Storage,
@@ -200,6 +252,26 @@ fn observe_private_read(session: Uuid) {
     let _ = session;
 }
 
+/// Auxiliary requests select no pixels. Their journal still verifies in full,
+/// and a previous root-image operation still needs its original binding checks.
+pub(super) fn snapshot_history(
+    store: &Storage,
+    session: Uuid,
+    selected: &[Uuid],
+) -> Result<Vec<JournalEvent>, RpcError> {
+    if selected.is_empty() {
+        let mut has_private_evidence = false;
+        store.visit_observed_journal(session, |event| {
+            has_private_evidence |= crate::root_images::has_root_image_evidence(event);
+            Ok(())
+        })?;
+        if !has_private_evidence {
+            return Ok(Vec::new());
+        }
+    }
+    all_events(store, session)
+}
+
 pub(super) fn load_projection(
     authority: &ProjectionAuthority,
     store: &Storage,
@@ -223,6 +295,7 @@ pub(super) fn load_projection(
             check()?;
             Ok(bytes)
         },
+        &|image| authority.read_shared(store, session, image),
     )
 }
 
@@ -230,8 +303,21 @@ pub(super) fn replay(
     authority: &ProjectionAuthority,
     store: &Storage,
     session: Uuid,
-) -> Result<Value, RpcError> {
+) -> Result<(Value, bool), RpcError> {
     let history = all_events(store, session)?;
+    let managed = history.iter().any(|event| {
+        event.kind == "audit.note"
+            && event.payload["action"] == crate::history_access::AUDIT_ACTION
+            && event.payload["method"] == crate::history_access::managed_text::READ
+    });
+    if managed {
+        let access = authority
+            .access
+            .as_ref()
+            .ok_or_else(|| problem("managed text authority unavailable"))?;
+        let workspace = store.ensure_history_access_dependencies(access, session)?;
+        access.check_consumer(workspace, session)?;
+    }
     let workspace = store.get_session(session)?.workspace_id;
     let needed = crate::projection::required_root_image_sources(
         workspace,
@@ -253,9 +339,10 @@ pub(super) fn replay(
             check()?;
             Ok(bytes)
         },
+        &|image| authority.read_shared(store, session, image),
     )?;
     check()?;
-    Ok(proof)
+    Ok((proof, managed))
 }
 
 #[derive(serde::Deserialize)]

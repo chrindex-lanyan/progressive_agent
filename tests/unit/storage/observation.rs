@@ -30,21 +30,30 @@ fn observation_tail_checks_every_record_and_retains_a_contiguous_byte_window() {
         ["4", "5"]
     );
     assert_eq!(store.event_tail(session, 1).unwrap().0[0].seq, "5");
-    let (first, next, more) = store.event_observation_after(session, 1, 10).unwrap();
+    let (first, next, more) = store.event_page(session, 1, 10, true).unwrap();
     assert_eq!(
         first.iter().map(|e| e.seq.as_str()).collect::<Vec<_>>(),
         ["2", "3"]
     );
     assert_eq!((next.as_str(), more), ("3", true));
-    let (rest, next, more) = store.event_observation_after(session, 3, 10).unwrap();
+    let (rest, next, more) = store.event_page(session, 3, 10, true).unwrap();
     assert_eq!(
         rest.iter().map(|e| e.seq.as_str()).collect::<Vec<_>>(),
         ["4", "5"]
     );
     assert_eq!((next.as_str(), more), ("5", false));
-    let (empty, next, more) = store.event_observation_after(session, 100, 1).unwrap();
+    let (empty, next, more) = store.event_page(session, 100, 1, true).unwrap();
     assert!(empty.is_empty());
     assert_eq!((next.as_str(), more), ("100", false));
+
+    let projection_error = |store: &Storage| {
+        store
+            .visit_observed_journal(session, |_| {
+                Err(RpcError::new(CONFLICT, "projection failed"))
+            })
+            .unwrap_err()
+    };
+    assert_eq!(projection_error(&store).code, CONFLICT);
 
     // A fully framed, checksum-valid change before the window is still invalid.
     let path = store.journal_path(session);
@@ -64,6 +73,16 @@ fn observation_tail_checks_every_record_and_retains_a_contiguous_byte_window() {
     )
     .unwrap();
     assert!(store.event_tail(session, 1).is_err());
+    store.clear_journal_caches();
+    assert_eq!(
+        store
+            .verified_transcript_end(session, u64::MAX)
+            .unwrap_err()
+            .code,
+        crate::wire::STORAGE_ERROR
+    );
+    // A failed projection must still check the remaining journal before returning its error.
+    assert_eq!(projection_error(&store).code, crate::wire::STORAGE_ERROR);
     assert!(store.with_live_observation(session, |_, _| Ok(())).is_err());
 
     fs::write(&path, original.trim_end_matches('\n')).unwrap();
@@ -80,7 +99,7 @@ fn observation_tail_checks_every_record_and_retains_a_contiguous_byte_window() {
         }),
         AppendOutcome::Committed(_)
     ));
-    let (oversized, next, more) = store.event_observation_after(session, 5, 10).unwrap();
+    let (oversized, next, more) = store.event_page(session, 5, 10, true).unwrap();
     assert_eq!(oversized.len(), 1);
     assert_eq!((next.as_str(), more), ("6", false));
 }
@@ -126,6 +145,198 @@ fn startup_reconciles_each_journal_once_and_rebuilds_the_complete_index() {
             assert_eq!(store.indexed_event_owner(event_id).unwrap(), Some(session));
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_does_not_require_a_writable_acknowledged_journal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let data = root.path().join("data");
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let session = store
+        .create_session(Uuid::new_v4(), "acknowledged")
+        .unwrap()
+        .id;
+    let path = store.journal_path(session);
+    let bytes = fs::read(&path).unwrap();
+    drop(store);
+
+    // A verified, durable journal is only read on reopen. The SQLite
+    // store remains writable and recovery is still available to other logs.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+    let store = Storage::open(&data, &workspace).unwrap();
+    let history = store.events(session, 0, 100).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].kind, "session.created");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+fn index_rows(store: &Storage) -> Vec<(String, String, String)> {
+    let mut statement = store
+        .db
+        .prepare(
+            "SELECT event_id,session_id,seq FROM event_index ORDER BY session_id,length(seq),seq",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn append_index_note(store: &mut Storage, session: Uuid) -> JournalEvent {
+    let AppendOutcome::Committed(event) = store.append(EventDraft {
+        event_id: Uuid::new_v4(),
+        session_id: session,
+        kind: "audit.note".into(),
+        created_at: now_timestamp(),
+        payload: json!({}),
+    }) else {
+        panic!("test journal append did not commit");
+    };
+    event
+}
+
+#[test]
+fn startup_keeps_verified_index_rows_without_writing_them() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let data = root.path().join("data");
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let session = store.create_session(Uuid::new_v4(), "intact").unwrap().id;
+    for _ in 2..=12 {
+        append_index_note(&mut store, session);
+    }
+    let expected = index_rows(&store);
+    for action in ["INSERT", "UPDATE", "DELETE"] {
+        store
+            .db
+            .execute_batch(&format!(
+                "CREATE TRIGGER reject_index_{action} BEFORE {action} ON event_index
+             BEGIN SELECT RAISE(ABORT, 'clean event index rewritten'); END;"
+            ))
+            .unwrap();
+    }
+    drop(store);
+
+    let before = crate::storage::journal_scan_count_for_test();
+    let store = Storage::open(&data, &workspace).unwrap();
+    assert_eq!(crate::storage::journal_scan_count_for_test() - before, 1);
+    assert_eq!(index_rows(&store), expected);
+}
+
+#[test]
+fn startup_repairs_wrong_owners_bad_sequences_and_orphaned_index_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let data = root.path().join("data");
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let mut sessions = ["one", "two", "three"]
+        .map(|title| store.create_session(Uuid::new_v4(), title).unwrap().id);
+    sessions.sort_unstable();
+    let [first, second, third] = sessions.map(|session| append_index_note(&mut store, session));
+    let expected = index_rows(&store);
+    // Same row counts and same sequences, but two IDs are owned by the wrong
+    // session. The first session must be repairable while the second still has its ID.
+    for (event, session, seq) in [
+        (&first, second.session_id, "99"),
+        (&second, first.session_id, "2"),
+        (&first, second.session_id, "2"),
+    ] {
+        store
+            .db
+            .execute(
+                "UPDATE event_index SET session_id=?1,seq=?2 WHERE event_id=?3",
+                params![session.to_string(), seq, event.event_id.to_string()],
+            )
+            .unwrap();
+    }
+    store
+        .db
+        .execute(
+            "UPDATE event_index SET seq=X'32' WHERE event_id=?1",
+            [third.event_id.to_string()],
+        )
+        .unwrap();
+    let absent = Uuid::new_v4().to_string();
+    store.db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,'1')",
+            params![Uuid::new_v4().to_string(), absent],
+        )
+        .unwrap();
+    drop(store);
+
+    let before = crate::storage::journal_scan_count_for_test();
+    let store = Storage::open(&data, &workspace).unwrap();
+    assert_eq!(
+        crate::storage::journal_scan_count_for_test() - before,
+        sessions.len()
+    );
+    assert_eq!(index_rows(&store), expected);
+
+    // The cache-only exception must not relax checks on authoritative SQL.
+    store.db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE journal_heads SET session_id=?1 WHERE session_id=?2",
+            params![absent, third.session_id.to_string()],
+        )
+        .unwrap();
+    drop(store);
+    let error = Storage::open(&data, &workspace).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("database foreign key violation"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn startup_rejects_cross_journal_id_reuse_before_accepting_the_conflicting_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let data = root.path().join("data");
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let mut sessions =
+        ["one", "two"].map(|title| store.create_session(Uuid::new_v4(), title).unwrap().id);
+    sessions.sort_unstable();
+    let [first, second] = sessions;
+    let mut duplicate = append_index_note(&mut store, first);
+    duplicate.session_id = second;
+    duplicate.checksum = Some(event_digest(&duplicate).unwrap());
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(store.journal_path(second))
+        .unwrap();
+    writeln!(file, "{}", serde_json::to_string(&duplicate).unwrap()).unwrap();
+    drop(file);
+    drop(store);
+
+    let error = Storage::open(&data, &workspace).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("duplicate event identity across journals"),
+        "{error:#}"
+    );
+    let db = Connection::open(data.join(DATABASE_NAME)).unwrap();
+    let receipt: u64 = db
+        .query_row(
+            "SELECT seq FROM journal_heads WHERE session_id=?1",
+            [second.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(receipt, 1);
 }
 
 /// Opt-in local timing, not a CI threshold. Only generated events are used.
@@ -232,4 +443,105 @@ fn synthetic_observation_timing_separates_index_and_validated_log_reads() {
             "observation fixture={label} events={count} journal_bytes={bytes} indexed_ms={indexed:.3} live_observation_ms={log:.3} tail100_ms={tail:.3} one_verified_read_ms={verified:.3} two_verified_reads_ms={second_read:.3} storage_reopen_ms={startup:.3} old_runtime_paginated_ms={paged_ms:.3} old_runtime_scans={paged_scans}"
         );
     }
+}
+
+#[test]
+fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let mut store = Storage::open(&dir.path().join("data"), &workspace).unwrap();
+    let session = store
+        .create_session(Uuid::new_v4(), "main history")
+        .unwrap()
+        .id;
+    let append = |store: &mut Storage, kind: &str, payload: Value| {
+        let AppendOutcome::Committed(row) = store.append(EventDraft {
+            event_id: Uuid::new_v4(),
+            session_id: session,
+            kind: kind.into(),
+            created_at: now_timestamp(),
+            payload,
+        }) else {
+            panic!("fixture event did not commit")
+        };
+        row
+    };
+    let user = append(
+        &mut store,
+        "user.message",
+        json!({"message":{"role":"user","content":"original"}}),
+    );
+    let notice = append(
+        &mut store,
+        crate::progress::REMINDER_EVENT,
+        json!({"requires_binding":true}),
+    );
+    let ids = json!([user.event_id, notice.event_id]);
+    let mut payload = json!({"purpose":"main","context_event_ids":ids});
+    let older = append(&mut store, "request.snapshot", payload.clone());
+    let recall_run = Uuid::new_v4();
+    let target = append(
+        &mut store,
+        "request.snapshot",
+        json!({"purpose":"main","run_id":recall_run,"context_event_ids":ids}),
+    );
+
+    let anchor = append(&mut store, "request.snapshot", payload.clone());
+    payload[crate::projection::CHECKPOINT_FIELD] = json!(anchor.event_id);
+    let next = append(&mut store, "request.snapshot", payload.clone());
+    payload[crate::projection::CHECKPOINT_FIELD] = json!(next.event_id);
+    let last = append(&mut store, "request.snapshot", payload);
+    let summary = append(
+        &mut store,
+        "context.summary",
+        json!({"covered_event_ids":ids}),
+    );
+    let (history, committed_body) = store.main_request_history(session, true).unwrap();
+    assert!(committed_body);
+    let find = |id| history.iter().find(|e| e.event_id == id).unwrap();
+    assert_eq!(
+        find(older.event_id).payload["context_event_ids"],
+        json!([notice.event_id])
+    );
+    for original in [anchor, next, last] {
+        assert_eq!(find(original.event_id).payload, original.payload);
+    }
+    assert!(
+        find(summary.event_id)
+            .payload
+            .get("covered_event_ids")
+            .is_none()
+    );
+    append(
+        &mut store,
+        "tool.intent",
+        json!({"run_id":recall_run,"plan":{"name":"context.search"}}),
+    );
+    let (scoped, committed_body) = store.main_request_history(session, true).unwrap();
+    assert!(!committed_body);
+    let find = |id| scoped.iter().find(|e| e.event_id == id).unwrap();
+    assert_eq!(find(target.event_id).payload, target.payload);
+    assert_eq!(
+        find(older.event_id).payload["context_event_ids"],
+        json!([notice.event_id])
+    );
+    assert!(
+        find(summary.event_id)
+            .payload
+            .get("covered_event_ids")
+            .is_none()
+    );
+    append(
+        &mut store,
+        "tool.intent",
+        json!({"plan":{"name":"context.search"}}),
+    );
+    let original = store.observed_journal(session).unwrap();
+    let (private, committed_body) = store.main_request_history(session, true).unwrap();
+    assert!(!committed_body);
+    assert_eq!(
+        serde_json::to_value(private).unwrap(),
+        serde_json::to_value(original).unwrap()
+    );
 }

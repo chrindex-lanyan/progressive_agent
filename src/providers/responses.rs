@@ -25,8 +25,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::chat::{
-    ChatClient, Completion, Profile, ProviderConfig, ProviderError, fail, function_name,
-    http_error, nonempty_string, object, project_tools, sse_error, transport_error,
+    ChatClient, Completion, Profile, ProviderConfig, ProviderError, classify_provider_error, fail,
+    function_name, inference_http_error, nonempty_string, object, project_tools,
+    provider_error_code, sse_error, transport_error,
 };
 use super::sse::{Decoder, SseEvent};
 
@@ -1507,48 +1508,17 @@ fn failed_reason(
 ) -> ProviderError {
     let code = response
         .and_then(|response| response.get("error"))
-        .and_then(Value::as_object)
-        .and_then(|error| error.get("code").or_else(|| error.get("type")))
-        .and_then(Value::as_str)
-        .or_else(|| {
-            root.get("error")
-                .and_then(Value::as_object)
-                .and_then(|error| error.get("code").or_else(|| error.get("type")))
-                .and_then(Value::as_str)
-        });
-    classify_error(code)
+        .and_then(provider_error_code)
+        .or_else(|| root.get("error").and_then(provider_error_code));
+    classify_provider_error(code, "provider_error")
 }
 
 fn error_event(root: &Map<String, Value>) -> ProviderError {
-    let code = root.get("code").and_then(Value::as_str).or_else(|| {
-        root.get("error")
-            .and_then(Value::as_object)
-            .and_then(|error| error.get("code").or_else(|| error.get("type")))
-            .and_then(Value::as_str)
-    });
-    classify_error(code)
-}
-
-/// Static, non-secret categories only. Provider messages, bodies and keys are
-/// never inspected or echoed.
-fn classify_error(code: Option<&str>) -> ProviderError {
-    match code {
-        Some("insufficient_quota" | "quota_exceeded") => {
-            fail("rate_limit", "provider_rate_limit").without_retry()
-        }
-        Some("rate_limit_exceeded" | "rate_limit_error") => {
-            fail("rate_limit", "provider_rate_limit")
-        }
-        Some(
-            "server_error"
-            | "internal_error"
-            | "service_unavailable"
-            | "overloaded"
-            | "timeout"
-            | "timeout_error",
-        ) => fail("server", "provider_server_error"),
-        _ => fail("protocol", "provider_error"),
-    }
+    let code = root
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| root.get("error").and_then(provider_error_code));
+    classify_provider_error(code, "provider_error")
 }
 
 // ---------------------------------------------------------------------------
@@ -1579,17 +1549,17 @@ pub(super) async fn complete(
         .header(ACCEPT, "text/event-stream")
         .json(&body);
     super::chat::admit(admission)?;
+    let idle = Duration::from_millis(config.idle_timeout_ms);
     let response = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(fail("cancelled", "cancelled")),
         _ = tokio::time::sleep_until(deadline) => return Err(fail("timeout", "total_deadline")),
-        result = tokio::time::timeout(Duration::from_millis(config.idle_timeout_ms), request.send()) => {
+        result = tokio::time::timeout(idle, request.send()) => {
             result.map_err(|_| fail("timeout", "response_headers_idle"))?.map_err(transport_error)?
         }
     };
     if !response.status().is_success() {
-        // Never read or format an authentication error body.
-        return Err(http_error(response.status().as_u16()));
+        return Err(inference_http_error(response, &cancel, deadline, idle).await);
     }
     let mut stream = response.bytes_stream();
     let mut collector = Collector::for_request(config, &body)?;
@@ -1600,7 +1570,7 @@ pub(super) async fn complete(
             biased;
             _ = cancel.cancelled() => return Err(collector.attach(fail("cancelled", "cancelled"))),
             _ = tokio::time::sleep_until(deadline) => return Err(collector.attach(fail("timeout", "total_deadline"))),
-            result = tokio::time::timeout(Duration::from_millis(config.idle_timeout_ms), stream.next()) => {
+            result = tokio::time::timeout(idle, stream.next()) => {
                 match result {
                     Err(_) => return Err(collector.attach(fail("timeout", "stream_idle"))),
                     Ok(Some(Err(error))) => return Err(collector.attach(transport_error(error))),

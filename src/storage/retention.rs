@@ -338,21 +338,29 @@ fn open_offline_inner(data: &Path, require_settled: bool) -> Result<Storage> {
     Ok(Storage {
         db,
         _lock: lock,
+        host_global_scope_id: None,
         data_dir,
         workspace_id: Uuid::nil(),
         workspace_gate: crate::workspace_gate::WorkspaceGate::new(true),
         workspace_root: None,
         poisoned: Arc::new(AtomicBool::new(false)),
+        asset_pages: Default::default(),
         boundaries: HashMap::new(),
         recent: Default::default(),
         archive_sweep: None,
         journal_cache: Vec::new(),
         journal_cache_max_bytes: 0,
+        oversized_journal: None,
+        verified_large_append: None,
+        checked_frames: Default::default(),
         #[cfg(test)]
         journal_full_scans: 0,
         #[cfg(test)]
         journal_cache_measured_events: 0,
-        transcript_boundary: None,
+        transcript_boundaries: Default::default(),
+        transcript_pages: Default::default(),
+        event_window: None,
+        state_history: None,
         history_index: history_index::HistoryIndex::default(),
     })
 }
@@ -811,6 +819,7 @@ fn journals(
                 &history,
                 &|r| storage.read_asset(r),
                 &|bound| Storage::read_private_root_image_at(&storage.data_dir, bound, &|| Ok(())),
+                &|image| storage.read_asset(&image.reference),
             )?;
             ensure!(
                 replay["replayable"] == true,

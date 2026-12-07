@@ -13,14 +13,35 @@ const count = raw => Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : '不�
 const stateLabel = raw => ({active:'活跃',idle:'空闲',busy:'忙碌',running:'运行中',completed:'已完成',failed:'失败',stopped:'已停止',orphaned:'失联'})[raw] ?? value(raw);
 const eligible = member => member?.role === 'member' && typeof member.id === 'string' && !!member.id;
 
-export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, clock = globalThis}) {
+const failedRun = status => ['failed','orphaned','stopped'].includes(status);
+const receiptCount = raw => typeof raw === 'string' && /^\d{1,20}$/.test(raw) ? BigInt(raw) : null;
+const cacheFraction = (hits, input) => hits + '/' + input + '（' + (Number(hits) * 100 / Number(input)).toFixed(1) + '%）';
+
+function failureLines(failure, source) {
+  if (!failure) return [];
+  const evidence = [failure.kind && '类别 ' + value(failure.kind), failure.code && '代码 ' + value(failure.code),
+    failure.http_status != null && 'HTTP ' + count(failure.http_status)].filter(Boolean);
+  return [source + ' · 记录 ID ' + value(failure.record_id), evidence.join(' · ') || '没有可公开的错误分类。'];
+}
+
+function stepUsageLabel(usage) {
+  if (usage == null) return '逐步用量记录不可得';
+  if (usage.prepared === 0) return '已准备步骤 0';
+  const percent = Math.round(10_000 * usage.reported / usage.prepared) / 100;
+  return '已准备步骤中报告总 token 的比例 ' + count(usage.reported) + '/' + count(usage.prepared) + '（' + percent + '%）';
+}
+
+export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, onPage, clock = globalThis}) {
   const dialog = $('team-member-observer');
   const select = $('team-observer-member');
   const status = $('team-observer-status');
   const history = $('team-observer-history');
   const runs = $('team-observer-runs');
   const tools = $('team-observer-tools');
+  const stepPanel = $('team-observer-steps');
+  let stepPage = null;
   const older = $('team-observer-older');
+  const newer = $('team-observer-newer');
   const latest = $('team-observer-latest');
   const refresh = $('team-observer-refresh');
   const closeButton = $('team-observer-close');
@@ -33,6 +54,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
   // `before` describes what is painted; the desired cursor survives a
   // connection change even when the corresponding read has not completed.
   let view = null, inFlight = null, queued = null, timer = null, before = null, next = null, desiredCursor = null;
+  const newerCursors = [];
   let revision = 0, activity = 0, unread = false, waiting = false, stale = false;
   const cap = () => state.capabilities?.has(TEAM_MEMBER_OBSERVE) === true;
   const removed = () => ['deleted','retired'].includes(state.data?.metadata?.lifecycle)
@@ -49,6 +71,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
   function controls() {
     const reading = busy();
     older.setAttribute('aria-disabled', String(reading || !next));
+    newer.setAttribute('aria-disabled', String(reading || newerCursors.length === 0));
     latest.setAttribute('aria-disabled', String(reading || (before === null && desiredCursor === null)));
     refresh.setAttribute('aria-disabled', String(reading));
     history.setAttribute('aria-busy', String(reading));
@@ -79,14 +102,22 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
   function schedulePoll() {
     if (!timer && live() && desiredCursor === null) delay('poll', POLL_DELAY, () => load(null, 'poll'));
   }
+  function closeSteps() {
+    if (queued?.steps) queued = null;
+    stepPage = null;
+    if (stepPanel) { stepPanel.hidden = true; stepPanel.replaceChildren(); }
+  }
   function clearRows() {
+    closeSteps();
     for (const list of [history, runs, tools]) list.replaceChildren();
   }
-  function close({restore = true, notice = ''} = {}) {
+  function close({restore = true, notice = '', updateLink = true} = {}) {
     if (!view) return;
     const id = view.entry;
+    if (updateLink) onPage?.(view.context.session_id, view.workspace, null, null);
     revision++; cancelTimer();
     view = queued = before = next = desiredCursor = null;
+    newerCursors.length = 0;
     activity = 0; waiting = stale = unread = false;
     clearRows(); controls(); select.replaceChildren(); status.textContent = '';
     if (dialog.open) dialog.close();
@@ -139,21 +170,127 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     for (const line of lines) item.append(el(document, 'p', 'hint', line));
     return item;
   }
+  function action(text, click, className = '') {
+    const button = el(document, 'button', className, text);
+    button.type = 'button';
+    button.onclick = click;
+    return button;
+  }
+  async function loadSteps(run, after = null, previous = []) {
+    if (!live() || !state.capabilities.has('team.member.observe.steps')) return;
+    if (inFlight) {
+      closeSteps();
+      stepPanel.hidden = false;
+      stepPanel.textContent = '正在读取步骤…';
+      queued = {steps: () => loadSteps(run, after, previous)};
+      controls();
+      return;
+    }
+    const page = {run, revision};
+    inFlight = stepPage = page;
+    controls();
+    const title = el(document, 'h4', '', '运行步骤 · ' + value(run));
+    title.tabIndex = -1;
+    const record = el(document, 'div', '');
+    const status = el(document, 'p', 'hint', '正在读取步骤…');
+    status.setAttribute('role', 'status');
+    const actions = el(document, 'div', 'actions');
+    actions.append(action('收起步骤', () => {
+      closeSteps();
+      Array.from(runs.querySelectorAll('.team-observer-run-steps')).find(button => button.dataset.run === run)?.focus();
+    }));
+    const list = el(document, 'ul', 'cards');
+    stepPanel.hidden = false;
+    stepPanel.replaceChildren(title, record, status, list, actions);
+    title.focus();
+    const params = {session_id:view.context.session_id, member_id:view.member, run_id:run, limit:20};
+    if (after !== null) params.after_step = after;
+    const accepts = () => live() && stepPage === page;
+    try {
+      const dto = await rpc.call(TEAM_MEMBER_OBSERVE, params);
+      if (!accepts()) return;
+      if (dto?.session_id !== params.session_id || dto.member_id !== params.member_id || dto.run_id !== run
+        || !(dto.steps === null || (Array.isArray(dto.steps) && dto.steps.length <= params.limit)))
+        throw new Error('Unexpected run page');
+      if (dto.record) {
+        const info = dto.record;
+        const lines = ['运行记录 · ' + stateLabel(info.status) + ' · 创建 ' + (formatLocalTime(info.created_at) ?? '不可得')
+          + (info.finished_at ? ' · 结束 ' + (formatLocalTime(info.finished_at) ?? '不可得') : ''),
+          ...(info.task_id ? ['关联任务 ' + value(info.task_id)] : []),
+          ...(info.dispatch_id ? ['关联派发 ' + value(info.dispatch_id)] : []),
+          ...(info.completion_id ? ['关联完成记录 ' + value(info.completion_id)] : []),
+          ...failureLines(info.failure, '运行终态')];
+        if (failedRun(info.status) && !info.failure) lines.push('运行终态未记录错误原因。');
+        for (const line of lines) record.append(el(document, 'p', 'hint', line));
+      }
+      let reported = 0, subtotal = 0n, paired = 0, cacheHits = 0n, cacheInput = 0n;
+      const labels = {prepared:'已准备，尚无回执', responded:'已收到回复', failed:'已记录失败', unknown:'回执状态不详'};
+      for (const step of dto.steps ?? []) {
+        const total = receiptCount(step.reported_total_tokens);
+        const input = receiptCount(step.reported_prompt_tokens), output = receiptCount(step.reported_completion_tokens);
+        const hits = receiptCount(step.reported_cached_tokens);
+        if (total !== null) { reported++; subtotal += total; }
+        const cachePair = hits !== null && input !== null && input > 0n && hits <= input;
+        if (cachePair) { paired++; cacheHits += hits; cacheInput += input; }
+        const elapsed = Date.parse(step.completed_at) - Date.parse(step.created_at);
+        const outputRate = elapsed > 0 && output !== null ? (Number(output) * 1000 / elapsed).toFixed(1) + ' token/秒' : '不可得';
+        list.append(row('步骤 ' + count(step.index) + ' · ' + (labels[step.status] ?? labels.unknown), [
+          '准备：' + (formatLocalTime(step.created_at) ?? '不可得') + ' · 回执：' + (formatLocalTime(step.completed_at) ?? '不可得')
+            + (elapsed >= 0 ? ' · 准备至回执 ' + elapsed + ' ms' : ''),
+          step.reported_total_tokens != null ? '回执报告总 token ' + value(step.reported_total_tokens)
+            : step.status === 'prepared' ? '尚无用量回执' : '回执未报告总 token',
+          '回执输入 ' + (input ?? '未报告') + ' · 输出 ' + (output ?? '未报告') + ' token',
+          '缓存命中/输入 token ' + (cachePair ? cacheFraction(hits, input) : (hits ?? '未报告') + '/' + (input ?? '未报告') + '（比例不可得）'),
+          '准备至回执的平均输出速率 ' + outputRate,
+          ...failureLines(step.failure, '步骤回执'),
+        ]));
+      }
+      if (dto.steps?.length) {
+        status.textContent = '本页已报总 token 小计 ' + (reported ? subtotal.toString() : '不可得')
+          + '（' + reported + '/' + dto.steps.length + ' 步有报告）。本页缓存命中/输入 token '
+          + (paired ? cacheFraction(cacheHits, cacheInput) : '不可得') + '，有成对计数 ' + paired + '/' + dto.steps.length + ' 步。';
+      } else {
+        status.textContent = dto.steps === null ? '此运行没有逐步记录。' : '此页没有已记录的步骤。';
+      }
+      status.textContent += ' 供应商自身的生成速率与成员单项费用不可得。';
+      if (previous.length) actions.append(action('上一页步骤', () => loadSteps(run, previous.at(-1), previous.slice(0,-1))));
+      if (Number.isSafeInteger(dto.next_after_step) && dto.next_after_step > (after ?? 0))
+        actions.append(action('下一页步骤', () => loadSteps(run, dto.next_after_step, [...previous, after])));
+    } catch (error) {
+      if (!accepts() || unavailable(error)) return;
+      status.textContent = error?.code === -32021 || error?.status === 404
+        ? '该运行已不在此成员最近十次运行中。' : '步骤读取失败。';
+    } finally {
+      if (accepts()) actions.append(action('刷新步骤', () => loadSteps(run, after, previous)));
+      finishRead();
+    }
+  }
   function render(dto) {
-    clearRows();
+    for (const list of [history, runs, tools]) list.replaceChildren();
+    if (stepPage && !dto.runs.some(run => run.run_id === stepPage.run)) closeSteps();
     renderRows(history, dto.history.messages, '暂无成员消息。', message => {
       const item = row((message.role === 'user' ? '用户' : '助手') + ' · ' + (formatLocalTime(message.created_at) ?? '不可得'), []);
       item.append(el(document, 'p', 'team-observer-message', message.content));
       if (message.truncated) item.append(el(document, 'p', 'hint', '正文已截断。'));
       return item;
     });
-    renderRows(runs, dto.runs, '暂无运行记录。', run => row(stateLabel(run.status), [
-      '运行：' + value(run.run_id) + ' · 任务：' + value(run.task_id) + ' · 派发：' + value(run.dispatch_id),
-      '创建：' + (formatLocalTime(run.created_at) ?? '不可得') + ' · 结束：' + (formatLocalTime(run.finished_at) ?? '不可得'),
-      '步骤：' + count(run.steps) + ' · 请求：' + count(run.requests) + ' · 工具调用：' + count(run.tool_calls)
-        + ' · 活跃耗时 (ms)：' + count(run.active_ms),
-      '用量（最后结算报告，非整轮合计）：' + count(run.usage_tokens),
-    ]));
+    renderRows(runs, dto.runs, '暂无运行记录。', run => {
+      const item = row(stateLabel(run.status), [
+        '运行：' + value(run.run_id) + ' · 任务：' + value(run.task_id) + ' · 派发：' + value(run.dispatch_id)
+          + (run.dispatch_attempt == null ? '' : ' · 第 ' + count(run.dispatch_attempt) + ' 次任务派发'),
+        '创建：' + (formatLocalTime(run.created_at) ?? '不可得') + ' · 结束：' + (formatLocalTime(run.finished_at) ?? '不可得'),
+        '步骤：' + count(run.steps) + ' · 请求：' + count(run.requests) + ' · 工具调用：' + count(run.tool_calls)
+          + ' · 活跃耗时 (ms)：' + count(run.active_ms),
+        stepUsageLabel(run.step_usage),
+        '末次结算总 token ' + (run.usage_tokens != null ? count(run.usage_tokens) : run.finished_at ? '未报告' : '尚无结算记录'),
+      ]);
+      if ((run.step_usage?.prepared > 0 || failedRun(run.status)) && state.capabilities.has('team.member.observe.steps')) {
+        const button = action(failedRun(run.status) ? '查看失败记录' : '查看步骤', () => loadSteps(run.run_id), 'team-observer-run-steps');
+        button.dataset.run = run.run_id;
+        item.append(button);
+      }
+      return item;
+    });
     renderRows(tools, dto.tools, '暂无工具记录。', tool => row(value(tool.name) + ' · ' + stateLabel(tool.status), [
       '运行：' + value(tool.run_id) + ' · 创建：' + (formatLocalTime(tool.created_at) ?? '不可得') + ' · 结束：' + (formatLocalTime(tool.finished_at) ?? '不可得'),
     ]));
@@ -177,11 +314,28 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       return size <= 32 * 1024 && bytes <= 96 * 1024;
     });
   }
+  function unavailable(error) {
+    if (error?.status === 401) {
+      close({restore:false, notice:onUnauthorized ? '' : '登录已失效；无法读取子会话。'});
+      onUnauthorized?.(error);
+    } else if (error?.data?.code === 'team_observe_session_deleted') {
+      close({notice:'子会话已不可用：主会话已删除。'});
+    } else if (error?.code === -32011) {
+      close({restore:false, notice:'连接已失效；无法读取子会话。'});
+    } else if (error?.status === 403 || error?.code === -32012) {
+      close({notice:'没有权限读取此子会话。'});
+    } else return false;
+    return true;
+  }
   async function load(cursor, kind = 'manual') {
     if (!live()) { sync(); return; }
     cancelTimer();
     desiredCursor = cursor;
     if (inFlight) {
+      if (queued?.steps) {
+        if (kind !== 'manual') return;
+        closeSteps();
+      }
       queued = {cursor, kind}; controls();
       return;
     }
@@ -204,42 +358,44 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       if (!accepts()) return;
       if (!valid(dto, params)) { failed('子会话响应不符合读取合同。'); return; }
       render(dto);
+      if (cursor === null) newerCursors.length = 0;
+      else if (cursor !== before && view.hasPage) {
+        if (cursor === newerCursors.at(-1)) newerCursors.pop();
+        else newerCursors.push(before);
+      }
+      view.hasPage = true;
       before = cursor; next = dto.history.before_message_id;
+      onPage?.(view.context.session_id, view.workspace, view.member, before);
       waiting = stale = false;
       if (cursor === null && seen === activity) unread = false;
       status.textContent = value(dto.member.name) + ' · ' + stateLabel(dto.member.status)
         + ' · ' + (cursor === null ? '最新一页' : '较早一页') + ' · ' + dto.history.messages.length + ' 条消息';
     } catch (error) {
       if (!accepts()) return;
-      if (error?.status === 401) {
-        close({restore:false, notice:onUnauthorized ? '' : '登录已失效；无法读取子会话。'});
-        onUnauthorized?.(error);
-      } else if (error?.data?.code === 'team_observe_session_deleted') {
-        close({notice:'子会话已不可用：主会话已删除。'});
-      } else if (error?.code === -32021 || error?.status === 404) {
+      if (unavailable(error)) return;
+      if (error?.code === -32021 || error?.status === 404) {
         close({notice:'子会话不存在或已不可用（主会话或团队成员不可访问）。'});
-      } else if (error?.code === -32011) {
-        close({restore:false, notice:'连接已失效；无法读取子会话。'});
-      } else if (error?.status === 403 || error?.code === -32012) {
-        close({notice:'没有权限读取此子会话。'});
       } else if (error?.data?.code === 'team_observe_invalid_cursor') {
         failed('历史分页位置已失效。请返回最新一页。');
       } else {
         failed('子会话读取失败。可手动刷新。');
       }
     } finally {
-      inFlight = null;
-      sync();
-      if (live()) {
-        const intent = queued;
-        queued = null;
-        controls();
-        if (intent) void load(intent.cursor, intent.kind);
-        else schedulePoll();
-      }
+      finishRead();
     }
   }
-  function open(id, members) {
+  function finishRead() {
+    inFlight = null;
+    sync();
+    if (!live()) return;
+    const intent = queued;
+    queued = null;
+    controls();
+    if (intent?.steps) void intent.steps();
+    else if (intent) void load(intent.cursor, intent.kind);
+    else schedulePoll();
+  }
+  function open(id, members, cursor = null) {
     if (!supported() || dialog.open) return;
     const roster = members.filter(eligible);
     if (!roster.some(member => member.id === id)) return;
@@ -249,9 +405,9 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       option.value = member.id; select.append(option);
     }
     select.value = id;
-    view = {context:context(state), workspace:state.workspaceId, connection:state.connectionEpoch, entry:id, member:id};
+    view = {context:context(state), workspace:state.workspaceId, connection:state.connectionEpoch, entry:id, member:id, hasPage:false};
     dialog.showModal(); closeButton.focus();
-    return load(null);
+    return load(cursor);
   }
   if (dialog) {
     closeButton.onclick = () => close();
@@ -260,14 +416,16 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     select.onchange = () => {
       sync();
       if (!live() || view.member === select.value || !Array.from(select.options).some(item => item.value === select.value)) return;
-      view.member = select.value; revision++;
+      view.member = select.value; view.hasPage = false; revision++;
       queued = before = next = desiredCursor = null;
+      newerCursors.length = 0;
       stale = unread = false;
       clearRows(); status.textContent = '正在读取子会话…';
       delay('select', SELECT_DELAY, () => load(null));
       controls();
     };
     older.onclick = () => { if (!busy() && next) return load(next); };
+    newer.onclick = () => { if (!busy() && newerCursors.length) return load(newerCursors.at(-1)); };
     latest.onclick = () => { if (!busy() && (before !== null || desiredCursor !== null)) return load(null); };
     refresh.onclick = () => { if (!busy()) return load(desiredCursor); };
   }

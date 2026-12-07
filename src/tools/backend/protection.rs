@@ -80,6 +80,15 @@ pub(super) fn overlaps(a: &Path, b: &Path) -> bool {
 #[derive(Clone, Default)]
 pub(crate) struct CredentialProtection(Arc<BTreeSet<ProtectedPath>>);
 
+/// Effective exclusions for one native path check or admitted directory scan.
+pub(super) struct ProtectionSnapshot(BTreeSet<PathBuf>);
+
+impl ProtectionSnapshot {
+    pub(super) fn contains(&self, path: &Path) -> bool {
+        path.ancestors().any(|ancestor| self.0.contains(ancestor))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Protection {
     entries: BTreeSet<ProtectedPath>,
@@ -150,6 +159,31 @@ impl Inner {
             .read()
             .map_err(|_| err("coordination_unavailable"))
     }
+
+    pub(super) fn snapshot_live_protection(&self) -> Result<ProtectionSnapshot, ToolError> {
+        let registered = self.protection()?.snapshot();
+        // Resolve each credential reference once, after dropping the registry lock.
+        let mut paths = BTreeSet::new();
+        let mut references = BTreeMap::new();
+        for entry in &registered {
+            paths.extend(entry.paths().map(Path::to_path_buf));
+            match entry.kind {
+                ProtectionKind::Credential => {
+                    references.insert(&entry.original, entry);
+                }
+                ProtectionKind::Reservation => {
+                    // A reservation may tolerate a missing alias; an active
+                    // credential with the same reference must remain fail-closed.
+                    references.entry(&entry.original).or_insert(entry);
+                }
+                _ => {}
+            }
+        }
+        for entry in references.into_values() {
+            paths.extend(entry.live()?);
+        }
+        Ok(ProtectionSnapshot(paths))
+    }
 }
 
 impl ToolHost {
@@ -169,10 +203,13 @@ impl ToolHost {
     /// The supervisor already verified both names. A reservation remains an
     /// exclusion even after the reference is retired or absent from new catalogs.
     #[doc(hidden)]
-    pub fn reserve_workbench_credentials(&self, paths: &[PathBuf]) -> Result<(), ToolError> {
-        let entries = paths.chunks_exact(2).map(|pair| ProtectedPath {
-            original: pair[0].clone(),
-            registered: pair[1].clone(),
+    pub fn reserve_workbench_credentials(
+        &self,
+        paths: &[(PathBuf, PathBuf)],
+    ) -> Result<(), ToolError> {
+        let entries = paths.iter().map(|(original, registered)| ProtectedPath {
+            original: original.clone(),
+            registered: registered.clone(),
             kind: ProtectionKind::Reservation,
         });
         self.inner

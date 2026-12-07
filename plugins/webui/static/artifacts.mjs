@@ -33,6 +33,15 @@ const INPUT_PDF_FORMATS=Object.freeze(['pdf']);
 const INPUT_OFFICE_FORMATS=Object.freeze(['pdf','docx','xlsx','pptx']);
 const NO_INPUT_FORMATS=Object.freeze([]);
 const OFFICE_FORMATS=new Set(['DOCX','XLSX','PPTX']);
+function documentFormat(mediaType){
+  const format=formats.get(mediaType);
+  return format==='PDF'||OFFICE_FORMATS.has(format)?format:null;
+}
+function previewSetup(format){
+  return '如需内置预览，请在部署预览插件的 Linux 主机进入发布包或源码目录，执行 '
+    +'python3 scripts/setup_documents.py '+(format==='PDF'?'pdf':'office')+'，查看所需组件后再确认安装。';
+}
+
 const CANCEL_METHOD='session.artifact.preview.cancel';
 const TERMINAL_PREVIEW_FAILURES=new Set([
   'pdf_preview_busy','pdf_preview_cancelled','pdf_preview_renderer_unavailable','pdf_preview_source_unavailable',
@@ -47,15 +56,19 @@ const PREVIEW_FIELDS=['preview_id','session_id','source_sha256','page',
 const PNG_HEADER=[137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82];
 const PNG_END=[0,0,0,0,73,69,78,68,174,66,96,130];
 
-export function artifactPreviewAvailable(state,office=false){
-  return state.authenticated&&activeSession(state)
-    &&['session.transcript.artifacts',PDF_PREVIEW_METHOD,CANCEL_METHOD].every(cap=>state.capabilities.has(cap))
+function hasArtifactPreview(state,office){
+  return ['session.transcript.artifacts',PDF_PREVIEW_METHOD,CANCEL_METHOD].every(cap=>state.capabilities.has(cap))
     &&(!office||state.capabilities.has(OFFICE_PREVIEW_METHOD));
+}
+export function artifactPreviewAvailable(state,office=false){
+  return state.authenticated&&activeSession(state)&&hasArtifactPreview(state,office);
 }
 
 export function inputDocumentPreviewFormats(state){
-  if(!state.authenticated||!activeSession(state)||!state.capabilities.has(INPUT_PREVIEW_METHOD)
-    ||!state.capabilities.has(CANCEL_METHOD))return NO_INPUT_FORMATS;
+  return state.authenticated&&activeSession(state)?advertisedDocumentFormats(state):NO_INPUT_FORMATS;
+}
+function advertisedDocumentFormats(state){
+  if(!state.capabilities.has(INPUT_PREVIEW_METHOD)||!state.capabilities.has(CANCEL_METHOD))return NO_INPUT_FORMATS;
   const contract=state.info?.input_document_preview;
   if(!contract||Array.isArray(contract)||typeof contract!=='object'||Object.keys(contract).length!==2
     ||!Object.hasOwn(contract,'version')||contract.version!==1
@@ -106,7 +119,8 @@ function previewFailure(error,format){
     case 'pdf_preview_cancelled':return '预览已取消。';
     case 'office_preview_converter_unavailable':
     case 'office_preview_converter_version_mismatch':
-    case 'pdf_preview_renderer_unavailable':return '当前无法预览 '+format+'，仍可下载文件。';
+    case 'pdf_preview_renderer_version_mismatch':
+    case 'pdf_preview_renderer_unavailable':return '当前无法预览 '+format+'。'+previewSetup(format);
     case 'office_preview_source_mismatch':
     case 'pdf_preview_source_unavailable':return '这份 '+format+' 已无法预览。';
     case 'pdf_preview_page_out_of_range':return '所选页码超出 '+format+' 范围。';
@@ -151,14 +165,14 @@ function createPagePreviewViews(state,{rpc,urlApi}){
   }
   function sync(){if(active&&!live(active))clear();}
   function addArtifact(doc,root,ctx,connection,record,item){
-    const format=formats.get(item.media_type);
+    const format=documentFormat(item.media_type);
     const office=OFFICE_FORMATS.has(format);
-    if((!office&&format!=='PDF')||!UUID.test(record.event_id??'')
+    if(!format||!UUID.test(record.event_id??'')
       ||!['document.inspect','document.write'].includes(record.artifact_display.tool))return;
     add(doc,root,ctx,connection,item.asset,{
       format,method:office?OFFICE_PREVIEW_METHOD:PDF_PREVIEW_METHOD,timeout:office?45000:15000,
       identity:{event_id:record.event_id,artifact_index:item.artifact_index},
-      available:()=>artifactPreviewAvailable(state,office),
+      supported:()=>hasArtifactPreview(state,office),
     });
   }
   function addDocument(doc,root,ctx,connection,item){
@@ -166,11 +180,21 @@ function createPagePreviewViews(state,{rpc,urlApi}){
     add(doc,root,ctx,connection,item.asset,{
       format:item.format.toUpperCase(),method:INPUT_PREVIEW_METHOD,timeout:45000,
       identity:{document_id:item.document_id},
-      available:()=>inputDocumentPreviewFormats(state).includes(item.format),
+      supported:()=>advertisedDocumentFormats(state).includes(item.format),
     });
   }
-  function add(doc,root,ctx,connection,asset,{format,method,timeout,identity,available}){
-    if(!available()||!UUID.test(ctx.session_id??'')||!positive(asset.bytes,PREVIEW_SOURCE_MAX))return;
+  function add(doc,root,ctx,connection,asset,{format,method,timeout,identity,supported}){
+    if(!UUID.test(ctx.session_id??'')||!positive(asset.bytes,PREVIEW_SOURCE_MAX))return;
+    if(!supported()){
+      if(state.authenticated&&state.capabilities.has('session.asset')){
+        const setup=el(doc,'details','hint');
+        setup.append(el(doc,'summary','','如何启用内置预览'),el(doc,'p','',previewSetup(format)));
+        root.append(setup);
+      }
+      return;
+    }
+    const available=()=>state.authenticated&&activeSession(state)&&supported();
+    if(!available())return;
     const panel=el(doc,'div','artifact-preview');
     panel.hidden=true;
     const button=(text,handler)=>{
@@ -305,7 +329,8 @@ export function createArtifactViews(state,{rpc,urlApi=globalThis.URL}={}){
   function clear(){clearDownload();pages.clear();}
   function sync(){if(active&&!live(active))release(active);pages.sync();}
   function addDownload(doc,root,ctx,connection,item,available,previewPath){
-    const button=el(doc,'button','','准备下载'),status=el(doc,'p','hint'),actions=el(doc,'div','artifact-actions'),preview=el(doc,'div');
+    const format=documentFormat(item.media_type);
+    const button=el(doc,'button','',format?'下载到本机打开':'准备下载'),status=el(doc,'p','hint'),actions=el(doc,'div','artifact-actions'),preview=el(doc,'div');
     button.type='button';root.append(button,status,actions,preview);
     button.onclick=async()=>{
       if(button.disabled)return;
@@ -317,7 +342,7 @@ export function createArtifactViews(state,{rpc,urlApi=globalThis.URL}={}){
         const bytes=await collectArchive({rpc,meta:{archive:item.asset},ctx,isCurrent:()=>live(entry),strictPages:true,
           onProgress:(n,total)=>{if(live(entry))status.textContent=`正在读取并校验：${n} / ${total} 字节`;}});
         if(!bytes||!live(entry))return;
-        entry.url=urlApi.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
+        entry.url=urlApi.createObjectURL(new Blob([bytes],{type:format?item.media_type:'application/octet-stream'}));
         const link=el(doc,'a','','下载 '+item.filename);link.href=entry.url;link.download=item.filename;
         link.onclick=event=>{if(!live(entry)){event.preventDefault();if(active===entry)release(entry);}};
         close.textContent='收起成果';close.onclick=()=>{if(active===entry)release(entry);};
@@ -332,7 +357,10 @@ export function createArtifactViews(state,{rpc,urlApi=globalThis.URL}={}){
             show.disabled=true;
           };actions.append(show);
         }
-        status.textContent=item.downloadMessage??'SHA-256 校验通过，可下载执行时保存的版本。';
+        if(format){
+          status.textContent='已校验并请求下载到此设备。可从浏览器下载列表用默认应用打开；需要再次保存时点击文件链接。';
+          link.click();
+        }else status.textContent='SHA-256 校验通过，可下载执行时保存的版本。';
       }catch(error){if(live(entry))release(entry,'成果读取失败：'+String(error.message??error).slice(0,300));}
       finally{if(!live(entry)&&active===entry)release(entry);}
     };
@@ -347,7 +375,7 @@ export function createArtifactViews(state,{rpc,urlApi=globalThis.URL}={}){
       root.append(el(doc,'strong','',item.format.toUpperCase()+' 原件'),
         el(doc,'p','hint','文档 '+item.document_id.slice(0,8)+' · '+item.asset.bytes+' 字节'));
       const filename='document-'+item.asset.sha256.slice(0,12)+'.'+item.format;
-      if(available())addDownload(doc,root,ctx,connection,{asset:item.asset,filename,media_type:item.media_type,downloadMessage:'SHA-256 校验通过，可下载已提交的原件。'},available);
+      if(available())addDownload(doc,root,ctx,connection,{asset:item.asset,filename,media_type:item.media_type},available);
       pages.addDocument(doc,root,ctx,connection,item);
       return root;
     });

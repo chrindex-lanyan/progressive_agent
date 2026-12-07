@@ -59,10 +59,6 @@ fn request(
     reply["result"]["result"].clone()
 }
 
-fn start(root: &Path) -> Owned {
-    start_with(root, |_| {})
-}
-
 fn start_with(root: &Path, options: impl FnOnce(&mut Command)) -> Owned {
     let mut command = Command::new(env!("CARGO_BIN_EXE_progressive-agent"));
     command
@@ -109,9 +105,17 @@ fn default_start_browses_without_creating_a_workspace_and_retains_explicit_addit
     let project = fixture.path().join("picked");
     std::fs::create_dir(&launch).unwrap();
     std::fs::create_dir(&project).unwrap();
-    let data = launch.join(".progressive-agent");
+    let next_release = fixture.path().join("next-release");
+    std::fs::create_dir(&next_release).unwrap();
+    let state_home = fixture.path().join("state");
+    let data = state_home.join("progressive-agent");
+    let start_release = |root: &Path| {
+        start_with(root, |cmd| {
+            cmd.env("XDG_STATE_HOME", &state_home);
+        })
+    };
     let workspace = {
-        let mut owned = start(&launch);
+        let mut owned = start_release(&launch);
         let mut conn = connect(&mut owned, &data);
         assert_eq!(
             request(&mut conn, None, "workbench.list", json!({})),
@@ -147,7 +151,8 @@ fn default_start_browses_without_creating_a_workspace_and_retains_explicit_addit
         assert!(added["workspace"]["default"].is_null());
         added["workspace"]["id"].clone()
     };
-    let mut owned = start(&launch);
+    assert!(!launch.join(".progressive-agent").exists());
+    let mut owned = start_release(&next_release);
     let mut conn = connect(&mut owned, &data);
     let listed = request(&mut conn, None, "workbench.list", json!({}));
     assert_eq!(listed["workspaces"].as_array().unwrap().len(), 1);
@@ -258,14 +263,17 @@ fn no_config_reuses_a_preexisting_single_root_identity_and_session_without_copyi
         (session.workspace_id, session.id)
     };
     let original_database = std::fs::metadata(data.join("storage.sqlite3")).unwrap();
-    let mut owned = start(&root);
+    let state_home = fixture.path().join("state");
+    let mut owned = start_with(&root, |cmd| {
+        cmd.env("XDG_STATE_HOME", &state_home);
+    });
     let mut conn = connect(&mut owned, &data);
     let listed = request(&mut conn, None, "workbench.list", json!({}));
+    assert!(!state_home.exists());
     assert_eq!(listed["workspaces"][0]["id"], json!(original));
     assert_eq!(listed["workspaces"][0]["default"], true);
 
-    // This Core was launched in a temporary project with its environment
-    // cleared, so the picker must get its home from the OS account.
+    // With no HOME in the environment, the picker uses the operating system account.
     use nix::unistd::{User, geteuid};
     let home = User::from_uid(geteuid())
         .unwrap()

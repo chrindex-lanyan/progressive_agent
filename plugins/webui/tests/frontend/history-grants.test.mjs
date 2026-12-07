@@ -214,3 +214,22 @@ test('cross workspace artifact scope stays separate and lifetime changes clear f
   assert.deepEqual(f.calls[2],{method:'grant.revoke',params:{grant_id:durable.grant_id,lifetime:'session'}});
   assert.throws(()=>parseHistoryGrants(response([{...durable,source_workspace_id:id(20)}]).session_history));
  });
+
+test('the receiver can see and revoke a timed context grant from the existing history panel',async t=>{
+  const source={grant_id:id(9),source_workspace_id:id(8),source_session_id:id(5),consumer_workspace_id:id(3),
+    consumer_session_id:id(4),lifetime:'ten_minutes',expires_at:'2026-12-07T10:10:00Z'};
+  let active=[source];const hostCalls=[];
+  const f=fixture(t,undefined,{rpc:{call:async()=>response([],[]),host:async(method,params)=>{
+    hostCalls.push({method,params});
+    if(method==='workbench.context_grant.revoke')active=[];
+    return {grants:active};
+  }}});
+  f.state.workbench=true;f.state.workspaceId=id(3);f.state.hostCapabilities.add('workbench.context_grant');
+  await f.view.refresh();
+  assert.match(f.node('history-grant-list').textContent,/10 分钟授权/);
+  await f.view.revoke(id(9));
+  assert.deepEqual(hostCalls[1],{method:'workbench.context_grant.revoke',params:{
+    workspace_id:id(3),session_id:id(4),grant_id:id(9),
+  }});
+  assert.equal(f.node('history-grant-list').children.length,0);
+});

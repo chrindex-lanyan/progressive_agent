@@ -10,7 +10,7 @@ const roster = [{id:'leader',name:'Leader',role:'leader'}, {id:'a',name:'Alpha',
 const message = (id, content, truncated = false) => ({id,content,truncated,role:'assistant',created_at:'2026-11-24T04:00:00Z'});
 const dto = ({member='a',session='parent',messages=[],next=null,runs=[],tools=[]}={}) => ({session_id:session,
   member:{id:member,name:roster.find(item=>item.id===member)?.name,status:'active'}, history:{messages,before_message_id:next},runs,tools});
-const ids = ['member','status','freshness','history','runs','tools','older','latest','refresh','close'];
+const ids = ['member','status','freshness','history','runs','tools','older','newer','latest','refresh','close','steps'];
 function fakeClock() {
   let now = 0, id = 0;
   const tasks = new Map();
@@ -82,16 +82,80 @@ test('capability and member gating; opening an archived member reads only that m
   assert.deepEqual(f.operations.slice(-1).map(item=>item.method),[observe]);
 });
 
+test('read-only steps page keeps exact reported totals, paginates and fences a switched run', async()=>{
+  const f=fixture(); await f.team.load(); f.entry('a').onclick();
+  const runs=[{run_id:'first',step_usage:{prepared:21,reported:1}},{run_id:'second',step_usage:{prepared:1,reported:0}},{run_id:'legacy',status:'failed',step_usage:null}];
+  f.reads[0].resolve(dto({runs})); await settle();
+  const buttons=()=>descendants(f.get('runs')).filter(node=>node.className==='team-observer-run-steps');
+  assert.equal(buttons().length,0); // A Core advertising only the original contract.
+  f.state.capabilities.add(observe+'.steps');
+  const latestPage=dto({runs,messages:[message('current','latest')],next:'current'});
+  f.get('refresh').onclick(); f.reads.at(-1).resolve(latestPage); await settle();
+  assert.equal(buttons().length,3);
+  assert.equal(buttons()[2].textContent,'查看失败记录');
+  const step=(index,status,reported_total_tokens)=>({index,status,reported_total_tokens,created_at:'2026-11-24T04:00:00Z',completed_at:null});
+  const page=(run_id,steps,next_after_step=null)=>({session_id:'parent',member_id:'a',run_id,steps,next_after_step});
+  const panel=f.get('steps'), control=name=>descendants(panel).find(node=>node.tagName==='BUTTON' && node.textContent===name);
+  buttons()[0].onclick();
+  assert.deepEqual(f.reads.at(-1).params,{session_id:'parent',member_id:'a',run_id:'first',limit:20});
+  f.reads.at(-1).resolve(page('first',[
+    {...step(1,'responded','18446744073709551615'),completed_at:'2026-11-24T04:00:00.250Z',
+      reported_prompt_tokens:'100',reported_completion_tokens:'5',reported_cached_tokens:'30'},
+    {...step(2,'responded','2'),reported_prompt_tokens:'300'},step(3,'failed',null)],3)); await settle();
+  assert.match(panel.textContent,/本页已报总 token 小计 18446744073709551617（2\/3 步有报告）/);
+  assert.match(panel.textContent,/本页缓存命中\/输入 token 30\/100（30\.0%），有成对计数 1\/3 步/);
+  assert.match(panel.textContent,/准备至回执 250 ms.*准备至回执的平均输出速率 20\.0 token\/秒/);
+  assert.match(panel.textContent,/已收到回复.*回执报告总 token 18446744073709551615/);
+  control('下一页步骤').onclick();
+  assert.equal(f.reads.at(-1).params.after_step,3);
+  f.reads.at(-1).resolve(page('first',[step(4,'prepared',null),
+    {...step(5,'responded','0'),reported_prompt_tokens:'12',reported_cached_tokens:'0',reported_completion_tokens:'0',
+      completed_at:'2026-11-24T04:00:01Z'}])); await settle();
+  assert.match(panel.textContent,/本页已报总 token 小计 0（1\/2 步有报告）/);
+  assert.match(panel.textContent,/0\/12（0\.0%），有成对计数 1\/2 步/);
+  assert.match(panel.textContent,/准备至回执的平均输出速率 0\.0 token\/秒/);
+  assert.match(panel.textContent,/尚无用量回执/); assert.equal(control('下一页步骤'),undefined);
+  control('上一页步骤').onclick(); const late=f.reads.at(-1); assert.equal(late.params.after_step,undefined);
+  const olderWhileReading=f.get('older').getAttribute('aria-disabled');
+  f.get('older').onclick();
+  buttons()[1].onclick(); assert.equal(f.reads.at(-1),late); // The newest intent shares the one physical RPC slot.
+  late.resolve(page('first',[step(1,'responded','999')])); await settle();
+  assert.equal(f.reads.at(-1).params.run_id,'second');
+  const failure={record_id:'failed-receipt',kind:'http',code:'http_status',http_status:429};
+  f.reads.at(-1).resolve({...page('second',[{...step(1,'failed',null),failure}]),
+    record:{status:'failed',task_id:'task-evidence',failure:{...failure,record_id:'second'}}}); await settle();
+  assert.match(panel.textContent,/运行终态 · 记录 ID second.*已记录失败.*回执未报告总 token/);
+  assert.match(panel.textContent,/关联任务 task-evidence.*步骤回执 · 记录 ID failed-receipt.*http_status.*HTTP 429/);
+  assert.match(panel.textContent,/本页已报总 token 小计 不可得（0\/1 步有报告）/);
+  assert.match(panel.textContent,/本页缓存命中\/输入 token 不可得，有成对计数 0\/1 步/);
+  assert.doesNotMatch(panel.textContent,/first|999/);
+  const beforePoll=f.reads.length; f.clock.tick(14_000);
+  assert.equal(f.reads.length,beforePoll+1,'latest member page must still poll after switching runs');
+  assert.deepEqual(f.reads.at(-1).params,expected('a'));
+  assert.equal(olderWhileReading,'true');
+  f.reads.at(-1).resolve(latestPage); await settle();
+  const older=f.get('older').onclick();
+  assert.deepEqual(f.reads.at(-1).params,expected('a','current'));
+  f.reads.at(-1).resolve(dto({runs,messages:[message('past','earlier message')]})); await older;
+  assert.match(f.get('history').textContent,/earlier message/);
+  control('刷新步骤').onclick(); f.reads.at(-1).reject({code:-32021}); await settle();
+  assert.match(panel.textContent,/不在此成员最近十次/); assert.equal(f.dialog.open,true);
+  control('刷新步骤').onclick(); f.reads.at(-1).reject({status:403}); await settle();
+  assert.equal(f.dialog.open,false); assert.equal(panel.hidden,true); assert.match(f.notices.at(-1),/没有权限/);
+});
+
 test('one page at a time, latest and same-page refresh; exact safe field rendering',async()=>{
   const f=fixture(); await f.team.load(); f.entry('a').onclick();
   const latest=Array.from({length:64},(_,i)=>message('m'+i,i===0?'<img src=x onerror=alert(1)>':'latest-'+i,i===0));
-  f.reads[0].resolve(dto({messages:latest,next:'m0',runs:[{run_id:'run',status:'completed',steps:0,requests:null,active_ms:null,usage_tokens:12,input:'PRIVATE'}],
+  f.reads[0].resolve(dto({messages:latest,next:'m0',runs:[{run_id:'run',status:'completed',steps:10_000,requests:10_000,active_ms:null,usage_tokens:12,
+    dispatch_attempt:2,step_usage:{prepared:10_000,reported:9_999},input:'PRIVATE'}, {run_id:'old',steps:0,finished_at:'2026-11-24T04:00:00Z',step_usage:null}],
     tools:[{run_id:'run',name:'kb.search',status:'completed',params:'PRIVATE',output:'PRIVATE'}]})); await settle();
   assert.equal(f.get('history').children.length,64);
   assert.match(f.get('history').textContent,/<img src=x onerror=alert\(1\)>.*正文已截断/);
   assert.equal(descendants(f.get('history')).some(node=>node.tagName==='IMG'),false);
   assert.match(f.get('runs').textContent,/步骤：0 · 请求：不可得 · 工具调用：不可得 · 活跃耗时 \(ms\)：不可得/);
-  assert.match(f.get('runs').textContent,/最后结算报告，非整轮合计）：12/);
+  assert.match(f.get('runs').children[0].textContent,/第 2 次任务派发.*9999\/10000（99\.99%）.*末次结算总 token 12/);
+  assert.match(f.get('runs').children[1].textContent,/逐步用量记录不可得.*末次结算总 token 未报告/);
   assert.match(f.get('tools').textContent,/kb\.search/);
   assert.doesNotMatch(f.get('tools').textContent+f.get('runs').textContent,/PRIVATE/);
   const paged=f.get('older').onclick();
@@ -103,10 +167,17 @@ test('one page at a time, latest and same-page refresh; exact safe field renderi
   assert.equal(f.get('older').getAttribute('aria-disabled'),'true');
   const refreshed=f.get('refresh').onclick();
   assert.deepEqual(f.reads[2].params,expected('a','m0'));
-  f.reads[2].resolve(dto({messages:[message('old','refreshed earliest')]})); await refreshed;
-  const latestRead=f.get('latest').onclick();
-  assert.deepEqual(f.reads[3].params,expected('a'));
-  f.reads[3].resolve(dto({messages:[message('new','new latest')]})); await latestRead;
+  f.reads[2].resolve(dto({messages:[message('middle','refreshed page')],next:'middle'})); await refreshed;
+  const oldest=f.get('older').onclick();
+  assert.deepEqual(f.reads.at(-1).params,expected('a','middle'));
+  f.reads.at(-1).resolve(dto({messages:[message('old','earliest')]})); await oldest;
+  const middle=f.get('newer').onclick();
+  assert.deepEqual(f.reads.at(-1).params,expected('a','m0'));
+  f.reads.at(-1).resolve(dto({messages:[message('middle','refreshed page')],next:'middle'})); await middle;
+  const newerRead=f.get('newer').onclick();
+  assert.deepEqual(f.reads.at(-1).params,expected('a'));
+  f.reads.at(-1).resolve(dto({messages:[message('new','new latest')]})); await newerRead;
+  assert.equal(f.get('newer').getAttribute('aria-disabled'),'true');
   assert.match(f.get('history').textContent,/new latest/);
   assert.doesNotMatch(f.get('history').textContent,/earliest/);
   assert.equal(f.get('latest').getAttribute('aria-disabled'),'true');

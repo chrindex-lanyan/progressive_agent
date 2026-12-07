@@ -124,12 +124,12 @@ test('operator listing is explicit, pages archived and pending originals, and de
   list.render(doc,host,transcript);
   assert.match(host.textContent,/待处理输入/);
   assert.equal(find(host,'预览 PDF'),undefined);
-  await find(host,'准备下载').onclick();
+  await find(host,'下载到本机打开').onclick();
   assert.equal(descendants(host).find(node=>node.tagName==='A').download,'document-'+metadata.asset.sha256.slice(0,12)+'.pdf');
   shown=[{dataset:{documentId:DOCUMENT},closest:()=>({dataset:{eventId:INPUT}})}];
   list.render(doc,host,transcript);
   assert.match(host.textContent,/已在对话记录中显示/);
-  assert.equal(find(host,'准备下载'),undefined);
+  assert.equal(find(host,'下载到本机打开'),undefined);
   await find(host,'下一页').onclick();
   list.render(doc,host,transcript);
   assert.deepEqual(calls.at(-1),{method:PAGE,params:{session_id:SESSION,cursor:'opaque',limit:32}});
@@ -152,7 +152,7 @@ test('late or malformed list responses cannot mint an attachment download',async
   await malformed;
   list.render(doc,host,transcript);
   assert.match(host.textContent,/无法读取/);
-  assert.equal(find(host,'准备下载'),undefined);
+  assert.equal(find(host,'下载到本机打开'),undefined);
   for(const cursor of ['a'.repeat(1025),'é'.repeat(513)]){
     const oversized=list.load();
     resolve({items:[{input_id:INPUT,operation_id:OP,consumed_by:null,document:metadata}],next_cursor:cursor});
@@ -170,13 +170,13 @@ test('user attachment rendering requires direct provenance and never enables pre
   const view=createArtifactViews(state,{rpc:{call(){assert.fail('explicit action required');}}});
   const row={type:'user.message',event_id:INPUT,injection:{origin:'user'},message:{role:'user'},documents:[metadata]};
   const card=view.documentMessageNodes(doc,row)[0];
-  assert.ok(find(card,'准备下载'));
+  assert.ok(find(card,'下载到本机打开'));
   assert.equal(find(card,'预览 PDF'),undefined);
   assert.deepEqual(view.documentMessageNodes(doc,{...row,injection:{origin:'team_message'}}),[]);
   assert.deepEqual(view.documentMessageNodes(doc,{...row,documents:[{...metadata,path:'fake'}]}),[]);
   assert.deepEqual(view.documentMessageNodes(doc,{...row,documents:[{...metadata,document_id:UPLOAD}]}),[]);
   state.capabilities.delete('session.asset');
-  assert.equal(find(view.documentMessageNodes(doc,row)[0],'准备下载'),undefined);
+  assert.equal(find(view.documentMessageNodes(doc,row)[0],'下载到本机打开'),undefined);
 });
 
 test('an open accepted-document pager updates preview actions when only format capability or lifecycle changes',async()=>{
@@ -201,6 +201,6 @@ test('an open accepted-document pager updates preview actions when only format c
   state.data.metadata.lifecycle='archived';
   list.render(doc,host,transcript);
   assert.equal(find(host,'预览 PDF'),undefined);
-  assert.ok(find(host,'准备下载'));
+  assert.ok(find(host,'下载到本机打开'));
   assert.equal(calls.length,1);
 });

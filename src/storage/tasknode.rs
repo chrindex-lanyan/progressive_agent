@@ -494,8 +494,8 @@ impl Storage {
         if event_id.is_nil() || occurrence_id.is_empty() {
             return Err(RpcError::invalid_params("nil occurrence identity"));
         }
-        if !(crate::team::MIN_PLAN_REMINDER_INTERVAL_SEC
-            ..=crate::team::MAX_PLAN_REMINDER_INTERVAL_SEC)
+        if !(crate::plan::MIN_PLAN_REMINDER_INTERVAL_SEC
+            ..=crate::plan::MAX_PLAN_REMINDER_INTERVAL_SEC)
             .contains(&interval_sec)
         {
             return Err(RpcError::invalid_params(

@@ -5,7 +5,8 @@ mod job_notification_tests;
 mod root_access_tests;
 use super::legacy_schema;
 use crate::kb::KbScope;
-use crate::team::{MemberRun, PlanItemInput, TeamRecoveryReport};
+use crate::plan::PlanItemInput;
+use crate::team::{MemberRun, TeamRecoveryReport};
 use tempfile::TempDir;
 
 #[path = "history_access.rs"]
@@ -419,9 +420,14 @@ fn v5_plan_migrates_to_v9_without_fabricating_blocked_or_completed() {
         )
         .unwrap();
     drop(storage);
-    let storage = Storage::open(&data, &workspace).unwrap();
+    let mut storage = Storage::open(&data, &workspace).unwrap();
     assert_eq!(storage.schema_version(), DATABASE_SCHEMA_VERSION);
     let plan = storage.plan(session).unwrap();
+    let other = storage.create_session(Uuid::new_v4(), "other").unwrap().id;
+    let view = storage.team_view(session).unwrap();
+    assert!(view.team.is_none());
+    assert_eq!(view.plan, plan);
+    assert!(storage.team_view(other).unwrap().plan.items.is_empty());
     assert_eq!(plan.revision, 1);
     assert_eq!(plan.reminder_interval_sec, 600);
     assert!(
@@ -1974,8 +1980,15 @@ fn event_kinds_and_before_write_rejection_do_not_change_history() {
 
 #[test]
 fn index_failure_after_write_is_indeterminate_and_restart_reconciles_once() {
+    for budget in [0, StorageSettings::default().journal_cache_max_bytes] {
+        check_indeterminate_append(budget);
+    }
+}
+
+fn check_indeterminate_append(budget: usize) {
     let (_root, data, workspace) = setup();
     let mut storage = Storage::open(&data, &workspace).unwrap();
+    storage.journal_cache_max_bytes = budget;
     let session = storage
         .create_session(Uuid::new_v4(), "index failure")
         .unwrap();
@@ -3368,6 +3381,75 @@ fn private_permissions_and_broad_existing_directory_rejection() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn cold_catalog_uses_observed_sidecar_metadata_after_writer_close() {
+    let (_root, data, workspace) = setup();
+    let workspace = workspace.canonicalize().unwrap();
+    let mut storage = Storage::open(&data, &workspace).unwrap();
+    let session = storage
+        .create_session(Uuid::new_v4(), "cold catalog")
+        .unwrap();
+    let observed = ["-wal", "-shm"].map(|suffix| {
+        let path = data.join(format!("{DATABASE_NAME}{suffix}"));
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        (path, metadata)
+    });
+    let list = || {
+        read_workbench_session_page(
+            &data,
+            &workspace,
+            session.workspace_id,
+            ListSessionPage {
+                limit: None,
+                lifecycle: None,
+                query: None,
+                cursor: None,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .0
+    };
+    let before_close = list();
+    assert_eq!(before_close["sessions"][0]["id"], json!(session.id));
+    drop(storage);
+    for (path, metadata) in observed {
+        assert_eq!(
+            fs::symlink_metadata(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        // The privacy check uses the earlier observation, not the now-absent path.
+        check_private_file_metadata(&path, &metadata).unwrap();
+    }
+    assert_eq!(list(), before_close);
+}
+
+#[cfg(unix)]
+#[test]
+fn cold_catalog_keeps_sidecar_type_and_single_link_checks() {
+    let (_root, data, workspace) = setup();
+    drop(Storage::open(&data, &workspace).unwrap());
+    let sidecar = data.join(format!("{DATABASE_NAME}-journal"));
+    fs::create_dir(&sidecar).unwrap();
+    assert!(
+        open::open_readonly_database(&data)
+            .unwrap_err()
+            .to_string()
+            .contains("expected a real file")
+    );
+    fs::remove_dir(&sidecar).unwrap();
+    let ordinary = data.join("ordinary-file");
+    private_file(&ordinary).unwrap();
+    fs::hard_link(&ordinary, &sidecar).unwrap();
+    assert!(
+        open::open_readonly_database(&data)
+            .unwrap_err()
+            .to_string()
+            .contains("refusing multiply linked storage file")
+    );
+}
+
 #[test]
 fn v6_occurrence_rows_migrate_to_v9_with_interval_default_and_reentry() {
     let (_root, data, workspace) = setup();
@@ -4220,14 +4302,7 @@ fn m5a_auto_failure_blocks_task_and_only_explicit_requeue_redispatches() {
     assert_eq!(started.owner_member_id, Some(member.id));
 
     let finalized = storage
-        .fail_member_run_v2(
-            session,
-            run.id,
-            member.id,
-            "provider",
-            "http_401",
-            Some(401),
-        )
+        .fail_member_run_v2(session, run.id, member.id, "http", "http_status", Some(401))
         .unwrap();
     assert!(!finalized.late);
     assert_eq!(finalized.completion_status.as_deref(), Some("failed"));
@@ -5277,14 +5352,7 @@ fn m5a_failed_auto_once(
         .unwrap();
     let (task_id, _dispatch_id, run) = m5a_dispatch_one(storage, session, member_id);
     storage
-        .fail_member_run_v2(
-            session,
-            run.id,
-            member_id,
-            "provider",
-            "http_401",
-            Some(401),
-        )
+        .fail_member_run_v2(session, run.id, member_id, "http", "http_status", Some(401))
         .unwrap();
     let task = storage
         .tasks(session)
@@ -5373,8 +5441,8 @@ fn m5a_safe_single_turn_redispatch_uses_attempt_two_then_attempt_limit() {
             session,
             second_run.id,
             member.id,
-            "provider",
-            "http_401",
+            "http",
+            "http_status",
             Some(401),
         )
         .unwrap();
@@ -5560,6 +5628,91 @@ fn m5a_redispatch_rejects_tools_input_policy_owner_and_tool_evidence() {
             .save_task(session, &update, Some(blocked.revision))
             .unwrap_err();
         assert!(m5a_redispatch_reasons(&error).contains(&"policy_changed".to_owned()));
+    }
+}
+
+#[test]
+fn m5a_redispatch_requires_confirmed_rejection_evidence() {
+    for (kind, code, http_status, completion_code, allowed) in [
+        (
+            "policy",
+            "model_admission_refused",
+            None,
+            Some("model_admission_refused"),
+            true,
+        ),
+        ("http", "http_status", Some(401), Some("http_status"), true),
+        ("http", "http_status", Some(422), Some("http_status"), false),
+        ("http", "http_status", Some(429), Some("http_status"), false),
+        ("http", "http_status", Some(408), Some("http_status"), false),
+        ("http", "http_status", Some(503), Some("http_status"), false),
+        ("http", "http_status", None, Some("http_status"), false),
+        ("http", "http_status", Some(401), None, false),
+        (
+            "http",
+            "http_status",
+            Some(401),
+            Some("http_transport"),
+            false,
+        ),
+        (
+            "transport",
+            "http_transport",
+            None,
+            Some("http_transport"),
+            false,
+        ),
+        (
+            "incomplete",
+            "missing_done",
+            None,
+            Some("missing_done"),
+            false,
+        ),
+    ] {
+        let (_root, data, workspace) = setup();
+        let mut storage = Storage::open(&data, &workspace).unwrap();
+        let session = storage
+            .create_session(Uuid::new_v4(), "retry evidence")
+            .unwrap()
+            .id;
+        storage.ensure_team(session).unwrap();
+        let member = storage
+            .create_member(session, "alpha", Some(&m5a_selection()), "")
+            .unwrap();
+        storage
+            .save_task(session, &m5a_auto_task("same input", Vec::new()), None)
+            .unwrap();
+        let (task_id, _, run) = m5a_dispatch_one(&mut storage, session, member.id);
+        storage
+            .fail_member_run_v2(session, run.id, member.id, kind, code, http_status)
+            .unwrap();
+        if completion_code != Some(code) {
+            assert_eq!(
+                storage
+                    .db
+                    .execute(
+                        "UPDATE team_completions SET error_code=?1 WHERE run_id=?2",
+                        params![completion_code, run.id.to_string()],
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        let blocked = storage
+            .tasks(session)
+            .unwrap()
+            .into_iter()
+            .find(|task| task.id == task_id)
+            .unwrap();
+        let result =
+            storage.save_task(session, &m5a_requeue_save(&blocked), Some(blocked.revision));
+        if allowed {
+            assert_eq!(result.unwrap().status, "pending");
+        } else {
+            let error = result.expect_err("failure evidence must be conclusive and consistent");
+            assert_eq!(m5a_redispatch_reasons(&error), ["unknown_or_incomplete"]);
+        }
     }
 }
 

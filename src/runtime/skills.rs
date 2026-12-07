@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 pub(super) const TOOL_NAME: &str = "skill.read";
-const EVENT_KIND: &str = "skill.selection";
+pub(super) const EVENT_KIND: &str = "skill.selection";
 pub(super) const SELECTION_CHANGED: &str = "skill_selection_changed";
 const SNAPSHOT_FIELDS: [&str; 4] = ["skills_version", "skills_asset", "skills_sha256", "skills"];
 
@@ -45,7 +45,10 @@ impl StepSkills {
     }
 
     pub(super) fn verify_selection(&self, history: &[JournalEvent]) -> Result<(), RpcError> {
-        verify_latest_selection(history, self.latest_selection_event_id)
+        verify_latest_selection(
+            latest_selection_event_id(history),
+            self.latest_selection_event_id,
+        )
     }
 
     fn permits_resource(&self, content: &SkillContent) -> bool {
@@ -110,10 +113,10 @@ fn latest_selection_event_id(history: &[JournalEvent]) -> Option<Uuid> {
 }
 
 pub(super) fn verify_latest_selection(
-    history: &[JournalEvent],
+    latest: Option<Uuid>,
     expected: Option<Uuid>,
 ) -> Result<(), RpcError> {
-    if latest_selection_event_id(history) != expected {
+    if latest != expected {
         return Err(
             problem("skill selection changed before the request snapshot")
                 .with_data(json!({"reason":SELECTION_CHANGED})),
@@ -164,6 +167,61 @@ struct ReadIntent {
     body: bool,
 }
 
+fn read_intent(event: &JournalEvent) -> bool {
+    event.kind == "tool.intent" && event.payload["plan"]["name"] == TOOL_NAME
+}
+
+fn call_id(event: &JournalEvent) -> Option<Uuid> {
+    Uuid::parse_str(event.payload["call_id"].as_str()?).ok()
+}
+
+/// Keep skill evidence from the same verified prefix used to discover instruction scopes.
+pub(super) fn step_evidence(
+    store: &Storage,
+    session: Uuid,
+    mut scopes: Option<&mut Vec<PathBuf>>,
+) -> Result<Vec<JournalEvent>, RpcError> {
+    let mut calls = std::collections::HashSet::new();
+    let mut evidence = Vec::new();
+    store.visit_observed_journal(session, |event| {
+        if let Some(dirs) = scopes.as_deref_mut() {
+            instructions::observe_scopes(dirs, event)?;
+        }
+        let keep = if read_intent(event) {
+            if let Some(id) = call_id(event) {
+                calls.insert(id);
+            }
+            true
+        } else {
+            event.kind == EVENT_KIND
+                || (event.kind == "tool.result"
+                    && !calls.is_empty()
+                    && event.payload["status"] == "completed"
+                    && call_id(event).is_some_and(|id| calls.contains(&id)))
+        };
+        if keep {
+            evidence.push(event.clone());
+        }
+        Ok(())
+    })?;
+    Ok(evidence)
+}
+
+pub(super) fn verify_live_selection(
+    store: &Storage,
+    session: Uuid,
+    expected: Option<Uuid>,
+) -> Result<(), RpcError> {
+    let mut latest = None;
+    store.visit_observed_journal(session, |event| {
+        if event.kind == EVENT_KIND {
+            latest = Some(event.event_id);
+        }
+        Ok(())
+    })?;
+    verify_latest_selection(latest, expected)
+}
+
 async fn loaded_manifests(
     runtime: &RuntimeService,
     history: Vec<JournalEvent>,
@@ -174,9 +232,9 @@ async fn loaded_manifests(
             let mut loaded = BTreeMap::new();
             let mut invalid = false;
             for event in &history {
-                if event.kind == "tool.intent" && event.payload["plan"]["name"] == TOOL_NAME {
+                if read_intent(event) {
                     let parsed = || {
-                        let call_id = Uuid::parse_str(event.payload["call_id"].as_str()?).ok()?;
+                        let call_id = call_id(event)?;
                         let args = &event.payload["plan"]["arguments"];
                         let id = args["id"].as_str()?.to_owned();
                         let body = args
@@ -195,10 +253,7 @@ async fn loaded_manifests(
                 if event.kind != "tool.result" || event.payload["status"] != "completed" {
                     continue;
                 }
-                let Some(call_id) = event.payload["call_id"]
-                    .as_str()
-                    .and_then(|v| Uuid::parse_str(v).ok())
-                else {
+                let Some(call_id) = call_id(event) else {
                     continue;
                 };
                 let Some(intent) = intents.get(&call_id).filter(|intent| intent.body) else {

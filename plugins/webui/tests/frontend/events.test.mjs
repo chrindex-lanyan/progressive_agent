@@ -21,7 +21,7 @@ function fixture(questionList=null,overrides={}){
     throw new Error('Unexpected RPC '+method);
   }};
   const teamEvents=[],grantEvents=[],connection=[];
-  const controller=createEvents({state,rpc,clock,WebSocketClass:WS,location:{protocol:'http:',host:'localhost:8787'},onChange(){},onError:e=>errors.push(e),onConnection:value=>connection.push(value),onTeamActivity:p=>teamEvents.push(p),onGrantRevoked:p=>grantEvents.push(p),...overrides});
+  const controller=createEvents({state,rpc,clock,random:()=>1,WebSocketClass:WS,location:{protocol:'http:',host:'localhost:8787'},onChange(){},onError:e=>errors.push(e),onConnection:value=>connection.push(value),onTeamActivity:p=>teamEvents.push(p),onGrantRevoked:p=>grantEvents.push(p),...overrides});
   async function flush(ms=180){const entries=[...timeouts].filter(([,v])=>v.ms===ms);for(const [key,value]of entries){timeouts.delete(key);await value.fn();}}
   return {state,rpc,controller,sockets,calls,errors,teamEvents,grantEvents,connection,timeouts,intervals,flush,setSeq:n=>{sequence=n;}};
 }
@@ -94,8 +94,11 @@ test('state read errors preserve the last snapshot; reconnect fences an old read
   assert.equal(f.state.sessionStateStale,true);assert.deepEqual(f.errors,[],'transient state reads do not use the action error banner');
   const old=Promise.withResolvers();reply=()=>old.promise;const oldRequest=f.controller.reconcile();
   f.sockets[0].onclose({code:1006});assert.equal(f.state.data,latest);assert.equal(f.state.sessionStateStale,true);
-  assert.equal(args.at(-1).signal.aborted,true);
-  await f.flush(2500);f.sockets[1].onopen();const current={...latest,active_run_id:null,controls:{user_stopped:true}};
+  assert.equal(args.at(-1).signal.aborted,false,'a socket loss keeps the confirmed state and its in-flight read');
+  await f.flush(500);assert.equal(f.sockets.length,2);
+  f.sockets[1].onopen();
+  assert.equal(args.at(-1).signal.aborted,true,'a new physical generation fences reads from the previous socket');
+  const current={...latest,active_run_id:null,controls:{user_stopped:true}};
   reply=()=>current;await f.flush();assert.equal(f.state.data,current);assert.equal(f.state.sessionStateStale,false);
   old.resolve({session:{id:'a',title:'Late snapshot'},runs:[{status:'failed'}]});await oldRequest;
   assert.equal(f.state.data,current);assert.equal(f.state.session.title,'Confirmed title');assert.deepEqual(f.errors,[]);
@@ -106,18 +109,73 @@ test('lossy notification does not advance durable cursor and a gap triggers reco
   f.sockets[0].onmessage({data:JSON.stringify({method:'session.event',params:{session_id:'a',event:{seq:'9'}}})});
   assert.equal(f.state.eventCursor,'0');assert.equal(f.state.events.size,0);await f.flush();assert.equal(f.state.eventCursor,'9');f.controller.stop();
 });
-test('reconnect clears temporary preview and performs a fresh durable reconciliation',async()=>{
-  const f=fixture();f.controller.start();f.sockets[0].onopen();await f.flush();f.state.preview={run_id:'r',step_id:'s',attempt_id:'a'};
+test('an explicit event gap reconciles the current scope without reconnecting or advancing its cursor',async t=>{
+  let grantReads=0;const f=fixture(null,{reconcileGrants:async()=>{grantReads++;}});t.after(()=>f.controller.stop());
+  f.state.workbench=true;f.state.workspaceId='workspace-a';
+  f.controller.start();const socket=f.sockets[0];socket.onopen();await f.flush();
+  const epoch=f.state.connectionEpoch;
+  f.calls.length=0;f.setSeq(9);
+  const gap={data:JSON.stringify({jsonrpc:'2.0',method:'events.lagged',params:{skipped:2}})};
+  socket.onmessage(gap);socket.onmessage(gap);
+  assert.equal(f.state.eventCursor,'0');assert.deepEqual(f.calls,[]);assert.equal(f.timeouts.size,1);
+  await f.flush();
+  assert.deepEqual(f.calls.filter(call=>call.method==='session.events').map(call=>call.params),[{session_id:'a',after_seq:'0',limit:100}]);
+  assert.ok(f.calls.some(call=>call.method==='session.state'));
+  assert.ok(f.calls.some(call=>call.method==='session.transcript'));
+  assert.equal(grantReads,2);assert.equal(f.state.eventCursor,'9');assert.ok(f.state.events.has('e9'));
+  assert.equal(f.state.workspaceId,'workspace-a');assert.equal(f.state.connectionEpoch,epoch);assert.equal(f.sockets.length,1);
+  assert.deepEqual(f.connection,['连接中','已连接']);assert.deepEqual(f.errors,[]);
+});
+test('lightweight session hints refresh the selected read window without reconnecting',async t=>{
+  const f=fixture();t.after(()=>f.controller.stop());f.state.capabilities.add('session.state.window');
+  f.controller.start();const socket=f.sockets[0];socket.onopen();await f.flush();
+  const epoch=f.state.connectionEpoch;
+  f.calls.length=0;f.setSeq(1);
+  const hint=session_id=>socket.onmessage({data:JSON.stringify({method:'session.state',params:{session_id}})});
+  hint('another');await f.flush();assert.deepEqual(f.calls,[]);
+  hint('a');assert.equal(f.state.eventCursor,'0');await f.flush();
+  assert.deepEqual(f.calls.filter(call=>call.method==='session.state').map(call=>call.params),[{session_id:'a',window:true}]);
+  assert.equal(f.state.eventCursor,'1');assert.equal(f.state.connectionEpoch,epoch);assert.equal(f.sockets.length,1);
+  assert.deepEqual(f.errors,[]);
+});
+test('a quick reconnect keeps the preview and performs a fresh durable reconciliation',async()=>{
+  const f=fixture();f.controller.start();f.sockets[0].onopen();await f.flush();
+  const preview={run_id:'r',step_id:'s',attempt_id:'a'};f.state.preview=preview;
   const generation=f.state.connectionEpoch;
-  f.sockets[0].onerror();assert.match(f.connection.at(-1),/实时通知连接异常.*尝试定期读取/);
-  f.sockets[0].onclose({code:1006,reason:'not shown'});assert.equal(f.state.preview,null);
-  assert.match(f.connection.at(-1),/实时通知已断开.*1006.*尝试重连.*尝试定期读取/);
-  assert.doesNotMatch(f.connection.at(-1),/not shown/);
-  assert.equal(f.state.connectionEpoch,generation+1);
-  f.sockets[0].onclose();assert.equal(f.state.connectionEpoch,generation+1);
+  f.sockets[0].onerror();assert.equal(f.connection.at(-1),'已连接','a transient socket error must not flash a new banner');
+  f.sockets[0].onclose({code:1005,reason:'not shown'});
+  assert.equal(f.state.preview,preview,'a quick reconnect does not discard the live preview');
+  assert.equal(f.state.connectionEpoch,generation,'a quick reconnect keeps the last confirmed connection generation');
+  assert.equal(f.connection.at(-1),'已连接','a 1005 close inside the reconnect window stays out of the status bar');
+  f.sockets[0].onclose();assert.equal(f.state.connectionEpoch,generation);
   f.setSeq(2);await f.flush();assert.equal(f.state.eventCursor,'2');assert.equal(f.sockets.length,1);
-  await f.flush(2500);assert.equal(f.sockets.length,2);
-  f.setSeq(3);f.sockets[1].onopen();await f.flush();assert.equal(f.state.eventCursor,'3');assert.equal(f.connection.at(-1),'已连接');f.controller.stop();
+  await f.flush(500);assert.equal(f.sockets.length,2);
+  f.setSeq(3);f.sockets[1].onopen();await f.flush();assert.equal(f.state.eventCursor,'3');assert.equal(f.connection.at(-1),'已连接');
+  assert.equal(f.state.connectionEpoch,generation+1,'the resumed socket owns a new physical generation');
+  assert.equal(f.state.preview,preview,'the new generation reconciles before replacing the preview');
+  assert.ok(f.connection.every(value=>!value.includes('1005')),'the numeric close code never reaches the operator');
+  f.controller.stop();
+});
+test('a persistent disconnect reports once without clearing the last confirmed state',async()=>{
+  const f=fixture();f.controller.start();f.sockets[0].onopen();await f.flush();
+  const preview={run_id:'r',step_id:'s',attempt_id:'a'};f.state.preview=preview;
+  const generation=f.state.connectionEpoch;
+  f.sockets[0].onclose({code:1005});
+  assert.equal(f.connection.at(-1),'已连接');
+  assert.equal(f.state.connectionEpoch,generation);
+  await f.flush(3000);
+  assert.equal(f.state.preview,preview,'a transport loss keeps the last confirmed state while HTTP polling continues');
+  assert.equal(f.state.connectionEpoch,generation);
+  assert.match(f.connection.at(-1),/实时通知连接中断.*正在重新连接.*同步状态/);
+  assert.doesNotMatch(f.connection.at(-1),/1005|代码/);
+  await f.flush(500);assert.equal(f.sockets.length,2);
+  f.sockets[1].onclose({code:1005});
+  await f.flush(1000);
+  assert.equal(f.connection.filter(value=>value.includes('实时通知连接中断')).length,1,'a failing reconnect does not repaint the same warning');
+  // A deliberate manual reconnect announces connecting even after loss notice.
+  f.controller.reconnect();
+  assert.equal(f.connection.at(-1),'连接中');
+  f.controller.stop();
 });
 test('team.activity is forwarded only for the current session and never starts RPC or another interval',async()=>{
   const f=fixture();f.controller.start();f.sockets[0].onopen();await f.flush();
@@ -157,7 +215,7 @@ test('question list reconciles by stable id after websocket reconnect',async()=>
   assert.equal(f.state.questions[0].id,'q-stable');
   assert.equal(f.state.data.pending_question_id,'q-stable');
   assert.equal(f.state.data.pending_question.status,'pending');
-  f.sockets[0].onclose();await f.flush(2500);f.sockets[1].onopen();await f.flush();
+  f.sockets[0].onclose();await f.flush(500);f.sockets[1].onopen();await f.flush();
   assert.equal(f.state.questions[0].id,'q-stable');
   assert.ok(f.calls.filter(call=>call.method==='question.list').length>=2);
   assert.ok(f.calls.every(call=>call.method!=='question.list'||call.params.limit===50));
@@ -217,12 +275,14 @@ test('failed notification connection attempts do not repeatedly invalidate activ
   assert.equal(f.state.connectionEpoch,0);
   f.sockets[0].onclose();
   assert.equal(f.state.connectionEpoch,0);
-  await f.flush(2500);
+  await f.flush(500);
   f.controller.reconnect();
   assert.equal(f.state.connectionEpoch,0);
   f.sockets.at(-1).onopen();
   assert.equal(f.state.connectionEpoch,1);
   f.controller.reconnect();
+  assert.equal(f.state.connectionEpoch,1,'a replacement socket is not a generation until it opens');
+  f.sockets.at(-1).onopen();
   assert.equal(f.state.connectionEpoch,2);
   f.controller.stop();
 });
@@ -367,4 +427,12 @@ for(const [label,options] of [['no pending',{pending:null}],['legacy',{method:'a
   assert.equal(f.calls.at(-1)[0],options.method??'approval.window');
   f.finishApprovals();await round;
   assert.deepEqual(f.state.approvals,[f.row]);assert.deepEqual(f.state.questions,f.questionResult.questions);
+});
+
+test('only current socket and session durable board notifications invalidate the board',async()=>{
+  let count=0;const f=fixture(null,{onBlackboardChanged:()=>{count++;}});f.controller.start();
+  const ws=f.sockets[0];ws.onopen();const send=(session_id,method,type)=>ws.onmessage({data:JSON.stringify({method,params:{session_id,event:{type}}})});
+  send('other','session.event','blackboard.updated');send('a','blackboard.updated','blackboard.updated');send('a','session.event','other');assert.equal(count,0);
+  send('a','session.event','blackboard.updated');await f.flush();await [...f.intervals.values()][0].fn();assert.equal(count,1);
+  f.controller.reconnect();send('a','session.event','blackboard.updated');assert.equal(count,1);f.controller.stop();
 });

@@ -13,7 +13,7 @@ use progressive_agent::{
     journal::{AppendOutcome, EventDraft},
     progress::Document,
     provider_settings::{ProviderSettings, SETTINGS_FILE},
-    storage::Storage,
+    storage::{Storage, StorageSettings},
     wire,
     workspaces::{self, DefaultWorkspace, Options},
 };
@@ -764,6 +764,156 @@ async fn run_reminder_fixture(
         .await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_kb_shares_content_and_keeps_client_grants_separate() {
+    let f = Fixture::new("http://127.0.0.1:9");
+    let service = f.start().await;
+    let mut cli = Client::connect(&service).await;
+    let scope = json!({"scope":"global"});
+    let grant = json!({"target":"global","scopes":["read","write"]});
+    assert!(
+        cli.success(None, "workbench.list", json!({})).await["workspaces"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        cli.call(None, "workbench.kb.category.list", scope.clone())
+            .await["error"]["data"]["code"],
+        "kb_grant_denied"
+    );
+    cli.success(None, "workbench.grant.grant", grant.clone())
+        .await;
+    cli.success(
+        None,
+        "workbench.kb.category.create",
+        json!({"scope":"global","name":"Host category"}),
+    )
+    .await;
+    let a = cli
+        .success(None, "workbench.add", json!({"directory":f.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let b = cli
+        .success(None, "workbench.add", json!({"directory":f.b}))
+        .await["workspace"]["id"]
+        .clone();
+    for id in [&a, &b] {
+        assert_eq!(
+            cli.call(Some(id), "kb.category.list", scope.clone()).await["error"]["data"]["code"],
+            "kb_grant_denied"
+        );
+        cli.success(Some(id), "grant.grant", grant.clone()).await;
+    }
+    cli.success(
+        Some(&a),
+        "kb.category.create",
+        json!({"scope":"global","name":"Published from A"}),
+    )
+    .await;
+    let expected = cli
+        .success(None, "workbench.kb.category.list", scope.clone())
+        .await["categories"]
+        .clone();
+    assert_eq!(expected.as_array().unwrap().len(), 2);
+    for id in [&a, &b] {
+        assert_eq!(
+            cli.success(Some(id), "kb.category.list", scope.clone())
+                .await["categories"],
+            expected
+        );
+        assert_eq!(
+            cli.success(Some(id), "kb.category.list", json!({"scope":"workspace"}))
+                .await["categories"],
+            json!([])
+        );
+    }
+    let category = cli
+        .success(
+            Some(&a),
+            "kb.category.create",
+            json!({"scope":"workspace","name":"Only in A"}),
+        )
+        .await["category"]["id"]
+        .clone();
+    let original = cli.success(Some(&a), "kb.item.create", json!({"scope":"workspace","category_id":category,
+        "title":"Publish this item","body":"Explicitly shared","process":"p","structure":"s","relation_summary":"r","status":"active"})).await;
+    let preview = cli
+        .success(
+            Some(&a),
+            "kb.merge.preview",
+            json!({"source_scope":"workspace"}),
+        )
+        .await;
+    assert_eq!(preview["counts"]["items"], 1);
+    let usage = cli
+        .success(Some(&a), "kb.observe.summary", json!({"scope":"workspace"}))
+        .await;
+    let plan = cli.success(Some(&a), "kb.merge.plan", json!({"source_scope":"workspace","target_scope":"global","expected_source_digest":preview["source_digest"]})).await;
+    let after_plan = cli
+        .success(Some(&a), "kb.observe.summary", json!({"scope":"workspace"}))
+        .await;
+    assert!(
+        after_plan["storage"]["estimated_bytes"].as_u64().unwrap()
+            > usage["storage"]["estimated_bytes"].as_u64().unwrap()
+    );
+
+    let apply =
+        json!({"job_id":plan["job"]["id"],"plan_digest":plan["job"]["plan_digest"],"confirm":true});
+    let result = cli.success(Some(&a), "kb.merge.apply", apply.clone()).await;
+    assert_eq!(result["job"]["status"], "completed");
+    assert_eq!(
+        cli.success(Some(&a), "kb.merge.apply", apply).await["job"]["counts"]["applied"],
+        1
+    );
+    let records = cli.success(Some(&b), "kb.item.list", scope.clone()).await;
+    assert_eq!(records["items"][0]["title"], "Publish this item");
+    assert_ne!(records["items"][0]["id"], original["item"]["id"]);
+    assert_eq!(
+        cli.success(None, "workbench.kb.item.list", scope.clone())
+            .await,
+        records
+    );
+    let expected = cli
+        .success(None, "workbench.kb.category.list", scope.clone())
+        .await["categories"]
+        .clone();
+    let mut other = Client::connect(&service).await;
+    assert_eq!(
+        other
+            .call(None, "workbench.kb.category.list", scope.clone())
+            .await["error"]["data"]["code"],
+        "kb_grant_denied"
+    );
+    assert!(
+        cli.call(
+            None,
+            "workbench.kb.category.list",
+            json!({"scope":"workspace"})
+        )
+        .await
+        .get("error")
+        .is_some()
+    );
+    drop(other);
+    drop(cli);
+    service.close().await;
+    let service = f.start().await;
+    let mut cli = Client::connect(&service).await;
+    assert_eq!(
+        cli.call(None, "workbench.kb.category.list", scope.clone())
+            .await["error"]["data"]["code"],
+        "kb_grant_denied"
+    );
+    cli.success(None, "workbench.grant.grant", grant).await;
+    assert_eq!(
+        cli.success(None, "workbench.kb.category.list", scope).await["categories"],
+        expected
+    );
+    drop(cli);
+    service.close().await;
+}
+
 #[tokio::test]
 async fn global_reminders_reach_existing_and_new_workers_and_preserve_model_authorship() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -884,13 +1034,43 @@ async fn global_reminders_reach_existing_and_new_workers_and_preserve_model_auth
     restarted.close().await;
 }
 
+// Only inspect children of this fixture. A Tokio worker thread may own the child.
+fn observation_worker_proc(store_dir: &Path) -> PathBuf {
+    for thread in fs::read_dir("/proc/self/task").unwrap().flatten() {
+        let Ok(children) = fs::read_to_string(thread.path().join("children")) else {
+            continue;
+        };
+        for pid in children.split_whitespace() {
+            let proc = Path::new("/proc").join(pid);
+            if let Ok(args) = fs::read(proc.join("cmdline"))
+                && args
+                    .split(|&byte| byte == 0)
+                    .any(|arg| arg == store_dir.as_os_str().as_encoded_bytes())
+            {
+                return proc;
+            }
+        }
+    }
+    panic!(
+        "could not locate the child worker for {}",
+        store_dir.display()
+    );
+}
+
 // Measure the same three reads made by an idle WebUI. "cold" below is the
 // first RPC of each kind after worker startup, not a dropped OS page cache.
 #[tokio::test]
-#[ignore = "manual Linux worker latency benchmark with a 12 MiB synthetic journal"]
+#[ignore = "manual Linux worker memory and latency measurements with a synthetic journal"]
 async fn benchmark_idle_session_observations() {
     const NOTE_BYTES: usize = 256 * 1024;
-    const NOTES: usize = 48;
+    let memory_notes = std::env::var("PA_BENCH_WINDOW_NOTES")
+        .ok()
+        .map(|n| n.parse::<usize>().expect("positive PA_BENCH_WINDOW_NOTES"));
+    let notes = memory_notes.unwrap_or(48);
+    assert!(
+        notes >= 3,
+        "memory fixture needs three notes for forward paging"
+    );
     let f = Fixture::new("http://127.0.0.1:9");
     let service = f.start().await;
     let mut client = Client::connect(&service).await;
@@ -907,11 +1087,21 @@ async fn benchmark_idle_session_observations() {
     let workspace_id: Uuid = serde_json::from_value(workspace.clone()).unwrap();
     let session_id: Uuid = serde_json::from_value(session.clone()).unwrap();
     let store_dir = f.state.join("workers").join(workspace_id.to_string());
-    let mut store = Storage::open_fixed_workspace(&store_dir, &f.a, workspace_id).unwrap();
+    // Keep fixture generation out of the worker measurement. The measured
+    // worker reopens with its own ordinary storage-cache configuration.
+    let mut store = Storage::open_fixed_workspace_with_settings(
+        &store_dir,
+        &f.a,
+        workspace_id,
+        StorageSettings {
+            journal_cache_max_bytes: 128 * 1024 * 1024,
+        },
+    )
+    .unwrap();
     let note = "n".repeat(NOTE_BYTES);
     let created_at = chrono::Utc::now().to_rfc3339();
     let mut head = String::new();
-    for index in 0..NOTES {
+    for index in 0..notes {
         match store.append(EventDraft {
             event_id: Uuid::new_v4(),
             session_id,
@@ -931,14 +1121,104 @@ async fn benchmark_idle_session_observations() {
             .join("events.jsonl"),
     )
     .len();
-    assert!(journal_bytes >= (NOTES * NOTE_BYTES) as u64);
+    assert!(journal_bytes >= (notes * NOTE_BYTES) as u64);
     println!("idle observation benchmark: {journal_bytes}B, committed seq {head}");
 
-    let service = f.start().await;
+    if memory_notes.is_some() {
+        // Let the Linux one-second file-generation guard expire before measuring
+        // stable cold and warm reads, independently of fixture generation speed.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let mut options = f.options();
+    if let Some(path) = std::env::var_os("PA_BENCH_CORE") {
+        options.core = fs::canonicalize(path).expect("PA_BENCH_CORE executable");
+    }
+    let service = Fixture::start_options(options).await;
     let mut client = Client::connect(&service).await;
+    let opening = Instant::now();
     client
         .success(None, "workbench.open", json!({"workspace_id":workspace}))
         .await;
+    let open_elapsed = opening.elapsed();
+    if memory_notes.is_some() {
+        let worker = observation_worker_proc(&store_dir);
+        let status = || fs::read_to_string(worker.join("status")).unwrap();
+        let counter = |text: &str, key: &str| -> u64 {
+            text.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let read_bytes = || counter(&fs::read_to_string(worker.join("io")).unwrap(), "rchar:");
+        let baseline = status();
+        let io = fs::read_to_string(worker.join("io")).unwrap();
+        // Fields 14 and 15 follow the parenthesized Linux process name.
+        let stat = fs::read_to_string(worker.join("stat")).unwrap();
+        let cpu_ticks: u64 = stat
+            .rsplit_once(") ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .skip(11)
+            .take(2)
+            .map(|field| field.parse::<u64>().unwrap())
+            .sum();
+        println!(
+            "worker ready: rss_kib={} startup_hwm_kib={} open_ms={:.2} rchar_bytes={} physical_read_bytes={} cpu_ticks={cpu_ticks}",
+            counter(&baseline, "VmRSS:"),
+            counter(&baseline, "VmHWM:"),
+            open_elapsed.as_secs_f64() * 1000.0,
+            counter(&io, "rchar:"),
+            counter(&io, "read_bytes:")
+        );
+        for (phase, after, expected_seq) in [
+            ("tail", None, notes + 1),
+            ("first", Some("1"), 2),
+            ("repeat", Some("1"), 2),
+            ("next", Some("2"), 3),
+        ] {
+            let mut params = json!({"session_id":session,"limit":32});
+            if let Some(cursor) = after {
+                params["after_seq"] = json!(cursor);
+                params["window"] = json!(true);
+            } else {
+                params["tail"] = json!(true);
+            }
+            // Linux clear_refs=5 resets only this worker's RSS high-water mark.
+            fs::write(worker.join("clear_refs"), "5").unwrap();
+            let before = counter(&status(), "VmRSS:");
+            let bytes = read_bytes();
+            let start = Instant::now();
+            let page = client
+                .success(Some(&workspace), "session.events", params)
+                .await;
+            let elapsed = start.elapsed();
+            let end = status();
+            println!(
+                "{phase}: before_kib={before} peak_kib={} end_kib={} rchar_bytes={} elapsed_ms={:.2}",
+                counter(&end, "VmHWM:"),
+                counter(&end, "VmRSS:"),
+                read_bytes() - bytes,
+                elapsed.as_secs_f64() * 1000.0
+            );
+            // Two 256 KiB notes exceed the 512 KiB page once framed.
+            let page_events = page["events"].as_array().unwrap();
+            assert_eq!(page_events.len(), 1);
+            assert_eq!(page_events[0]["payload"]["index"], expected_seq - 2);
+            assert_eq!(
+                page_events[0]["payload"]["text"].as_str(),
+                Some(note.as_str())
+            );
+            assert_eq!(page["next_seq"], expected_seq.to_string());
+        }
+        drop(client);
+        service.close().await;
+        return;
+    }
     for round in 0..=3 {
         let phase = if round == 0 { "cold" } else { "warm" };
         let start = Instant::now();
@@ -1041,16 +1321,18 @@ async fn cold_session_summary_pages_do_not_open_worker_or_read_journals() {
     let store = f.state.join("workers").join(workspace.as_str().unwrap());
     // Simulate creation interrupted between its journal and final SQL receipt.
     // The directory must not expose the prepared session before recovery.
-    let db = rusqlite::Connection::open(store.join("storage.sqlite3")).unwrap();
-    assert_eq!(
-        db.execute(
-            "UPDATE operations SET state='prepared' WHERE session_id=?1",
-            [prepared.as_str().unwrap()]
-        )
-        .unwrap(),
-        1
-    );
-    drop(db);
+    let set_create_state = |state: &str| {
+        let db = rusqlite::Connection::open(store.join("storage.sqlite3")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE operations SET state=?1 WHERE session_id=?2",
+                [state, prepared.as_str().unwrap()]
+            )
+            .unwrap(),
+            1
+        );
+    };
+    set_create_state("prepared");
 
     // Detach a completed but unopened session's log in this temporary store.
     // Recovery must detect the missing acknowledged history; listing must not
@@ -1100,12 +1382,27 @@ async fn cold_session_summary_pages_do_not_open_worker_or_read_journals() {
                 )
                 .await;
             assert_eq!(changed_filter["error"]["code"], -32602, "{changed_filter}");
+            // The newest creation can commit after the first page. It must
+            // not extend the existing cursor's upper bound.
+            set_create_state("completed");
         } else {
             assert_eq!(page.get("next_cursor"), Some(&Value::Null));
         }
     }
     assert!(listed.contains(&(selected.clone(), json!("重命名后的标题"))));
     assert!(listed.contains(&(unopened.clone(), json!("未打开的会话"))));
+    let fresh = client
+        .success(
+            None,
+            "workbench.sessions.page",
+            json!({"workspace_id":workspace}),
+        )
+        .await;
+    let fresh_rows = fresh["sessions"].as_array().unwrap();
+    assert_eq!(fresh_rows.len(), 3);
+    assert_eq!(&fresh_rows.last().unwrap()["id"], prepared);
+    // Keep the existing explicit-open recovery check below.
+    set_create_state("prepared");
 
     let page = client
         .success(
@@ -1158,6 +1455,102 @@ async fn cold_session_summary_pages_do_not_open_worker_or_read_journals() {
     assert!(details["metadata"].is_object(), "{details}");
     drop(client);
     service.close().await;
+}
+
+#[tokio::test]
+async fn cold_session_catalog_requires_open_for_wal_recovery() {
+    use nix::{
+        fcntl::{FcntlArg, fcntl},
+        libc,
+    };
+    use rusqlite::{Connection, config::DbConfig};
+
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("read-only WAL index fixture requires an unprivileged user");
+        return;
+    }
+    let f = Fixture::new("http://127.0.0.1:9");
+    let service = f.start().await;
+    let mut client = Client::connect(&service).await;
+    let workspace = client
+        .success(None, "workbench.add", json!({"directory":f.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let session = create_session(&mut client, &workspace, Uuid::new_v4()).await;
+    service.close().await;
+
+    let store = f.state.join("workers").join(workspace.as_str().unwrap());
+    let db_path = store.join("storage.sqlite3");
+    let wal = store.join("storage.sqlite3-wal");
+    let shm = store.join("storage.sqlite3-shm");
+    let db = Connection::open(&db_path).unwrap();
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .unwrap();
+    db.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    // Keep a committed SQLite marker only in the WAL, without changing a
+    // session, its receipts, or its log.
+    const WAL_MARKER: i32 = 314;
+    db.pragma_update(None, "application_id", WAL_MARKER)
+        .unwrap();
+    drop(db);
+    let pending_wal = fs::read(&wal).unwrap();
+    assert!(!pending_wal.is_empty());
+    fs::File::create(&shm).unwrap(); // the WAL index was not initialized
+    mode(&shm, 0o400);
+    let held = fs::File::open(&shm).unwrap();
+    // Simulate an existing reader: SQLite's unix VFS takes the shared DMS
+    // lock at byte 128. An OFD lock is separate from SQLite's POSIX locks.
+    fcntl(
+        &held,
+        FcntlArg::F_OFD_SETLK(&libc::flock {
+            l_type: libc::F_RDLCK as _,
+            l_whence: libc::SEEK_SET as _,
+            l_start: 128,
+            l_len: 1,
+            l_pid: 0,
+        }),
+    )
+    .unwrap();
+
+    let service = f.start().await;
+    let mut client = Client::connect(&service).await;
+    let params = json!({"workspace_id":workspace});
+    // Non-private storage is still an error, not a recovery hint.
+    mode(&shm, 0o644);
+    let unsafe_index = client
+        .call(None, "workbench.sessions.page", params.clone())
+        .await;
+    assert_eq!(unsafe_index["error"]["code"], wire::STORAGE_ERROR);
+    mode(&shm, 0o400);
+    // Let the catalog perform the first SQLite read of this index.
+    let needs_open = client
+        .call(None, "workbench.sessions.page", params.clone())
+        .await;
+    assert_eq!(needs_open["error"]["code"], wire::NOT_READY, "{needs_open}");
+    assert_eq!(
+        needs_open["error"]["data"]["reason"],
+        "session_catalog_requires_open"
+    );
+    let directory = client.success(None, "workbench.list", json!({})).await;
+    assert_eq!(directory["workspaces"][0]["status"], "stopped");
+    assert!(fs::read(&wal).unwrap() == pending_wal);
+    assert_eq!(metadata(&shm).len(), 0);
+
+    // Recovery is performed by the ordinary open, not by the catalog read.
+    drop(held);
+    mode(&shm, 0o600);
+    let opened = client.success(None, "workbench.open", params.clone()).await;
+    assert_eq!(opened["workspace"]["status"], "ready");
+    let page = client
+        .success(None, "workbench.sessions.page", params)
+        .await;
+    assert_eq!(page["sessions"][0]["id"], session);
+    service.close().await;
+    let db = Connection::open(&db_path).unwrap();
+    let marker = db
+        .pragma_query_value(None, "application_id", |row| row.get::<_, i32>(0))
+        .unwrap();
+    assert_eq!(marker, WAL_MARKER);
 }
 
 #[tokio::test]
@@ -1348,6 +1741,253 @@ async fn real_workers_keep_running_after_a_native_client_disconnects_and_restart
     }
     native.close().await;
     model_service.abort();
+}
+
+#[tokio::test]
+async fn long_session_action_receipts_fit_workbench_frames() {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    let service = fixture.start().await;
+    let mut client = Client::connect(&service).await;
+    let scope = client
+        .success(None, "workbench.add", json!({"directory":fixture.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let session = create_session(&mut client, &scope, Uuid::new_v4()).await;
+    let params = json!({"session_id":session});
+    let legacy = client
+        .success(Some(&scope), "session.state", params.clone())
+        .await;
+    assert!(legacy.get("window").is_none());
+    client
+        .success(Some(&scope), "session.stop", params.clone())
+        .await;
+
+    // Individually valid queued inputs make the full state exceed one frame;
+    // a stopped session does not send them to the model.
+    let text = "x".repeat(96 * 1024);
+    for _ in 0..12 {
+        let input = client
+            .success(
+                Some(&scope),
+                "session.submit",
+                json!({"session_id":session,"operation_id":Uuid::new_v4(),"text":text}),
+            )
+            .await;
+        assert_eq!(input["queued"], true);
+    }
+
+    let mut observer = Client::connect(&service).await;
+    observer.subscribe(&scope).await;
+    let stopped = client
+        .success(Some(&scope), "session.stop", params.clone())
+        .await;
+    assert_eq!(stopped["controls"]["user_stopped"], true);
+    assert_eq!(stopped["background_jobs_drained"], true);
+    assert_eq!(stopped["background_jobs_stop_timed_out"], false);
+    assert_eq!(stopped["window"]["pending_inputs"], 12);
+    assert_eq!(stopped["inputs"][0]["content"].as_str(), Some(&text[..241]));
+    assert_eq!(stopped["runs"], json!([]));
+    let observed = timeout(DEADLINE, async {
+        loop {
+            let event = observer.next().await;
+            let notification = &event["params"]["event"];
+            let state = &notification["params"];
+            if notification["method"] == "session.state" && state["window"]["pending_inputs"] == 12
+            {
+                break state.clone();
+            }
+        }
+    })
+    .await
+    .expect("the subscriber must receive the bounded stop state");
+    assert_eq!(observed["session"]["id"], session);
+    assert_eq!(observed["controls"]["user_stopped"], true);
+
+    let archived = client
+        .success(
+            Some(&scope),
+            "session.archive",
+            json!({"session_id":session,"operation_id":Uuid::new_v4()}),
+        )
+        .await;
+    assert_eq!(archived["metadata"]["lifecycle"], "archived");
+    assert_eq!(archived["requires_resume"], true);
+    assert_eq!(archived["state"]["window"]["pending_inputs"], 12);
+    let readback = client
+        .success(
+            Some(&scope),
+            "session.state",
+            json!({"session_id":session,"window":true}),
+        )
+        .await;
+    assert_eq!(readback["metadata"]["lifecycle"], "archived");
+    assert_eq!(readback["window"], archived["state"]["window"]);
+    service.close().await;
+}
+
+#[tokio::test]
+async fn oversized_workbench_response_keeps_the_connection_usable() {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    let service = fixture.start().await;
+    let mut client = Client::connect(&service).await;
+    let scope = client
+        .success(None, "workbench.add", json!({"directory":fixture.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let session = create_session(&mut client, &scope, Uuid::new_v4()).await;
+    let prompt = "a".repeat(96 * 1024);
+    client
+        .success(
+            Some(&scope),
+            "session.prompt.set",
+            json!({"session_id":session,"operation_id":Uuid::new_v4(),"prompt":prompt}),
+        )
+        .await;
+    let params = json!({"session_id":session});
+    let mut reads: Vec<_> = (0..12)
+        .map(|id| wire::request(id, "session.metadata", params.clone()))
+        .collect();
+    let worker_overflow = client
+        .envelope(
+            "workbench.request",
+            json!({"workspace_id":scope,"request":reads}),
+        )
+        .await;
+    assert_eq!(worker_overflow["result"]["error"]["code"], -32041);
+
+    // The host resolves a mixed batch one item at a time. Every response
+    // fits the worker transport; only the aggregate on the final socket is too big.
+    reads.push(wire::request(12, "harness.settings.get", json!({})));
+    let socket_overflow = client
+        .envelope(
+            "workbench.request",
+            json!({"workspace_id":scope,"request":reads}),
+        )
+        .await;
+    assert_eq!(socket_overflow["error"]["code"], -32041);
+    let readback = client
+        .success(Some(&scope), "session.metadata", params)
+        .await;
+    assert_eq!(readback["system_prompt"].as_str(), Some(prompt.as_str()));
+    service.close().await;
+}
+
+#[tokio::test]
+async fn oversized_worker_notification_becomes_a_session_hint() {
+    oversized_preview(true).await;
+}
+
+#[tokio::test]
+async fn oversized_socket_notification_becomes_a_session_hint() {
+    oversized_preview(false).await;
+}
+
+async fn oversized_preview(overflow_in_worker: bool) {
+    let id = Uuid::nil(); // All IDs in the preview serialize to the same length.
+    let empty = wire::notification(
+        "workbench.event",
+        json!(wire::CoreEvent {
+            client_ref: id,
+            event: wire::notification(
+                "model.preview",
+                json!({
+                    "session_id":id,"run_id":id,"step_id":id,"attempt_id":id,
+                    "preview":{"type":"preview","message":{"role":"assistant","content":""}}
+                })
+            ),
+        }),
+    );
+    // At the exact worker limit, replacing client_ref with workspace_id
+    // makes only the outer frame two bytes too long.
+    let content = "a"
+        .repeat(wire::MAX_FRAME_BYTES - empty.to_string().len() + usize::from(overflow_in_worker));
+    let (headers, reply) = chat_reply(json!({"role":"assistant","content":content}), "stop");
+    let (preview, finish) = reply.split_at(reply.find("\n\n").unwrap() + 2);
+    let (preview, finish) = (preview.to_owned(), finish.to_owned());
+    let release = Arc::new(Notify::new());
+    let finish_gate = release.clone();
+    let model = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let (preview, finish, finish_gate) =
+                (preview.clone(), finish.clone(), finish_gate.clone());
+            async move {
+                let body = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(preview)])
+                    .chain(futures_util::stream::once(async move {
+                        finish_gate.notified().await;
+                        Ok(finish)
+                    }));
+                (headers, axum::body::Body::from_stream(body))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, model).await.unwrap() });
+    let service = fixture.start().await;
+    let mut client = Client::connect(&service).await;
+    let scope = client
+        .success(None, "workbench.add", json!({"directory":fixture.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let session = create_session(&mut client, &scope, Uuid::new_v4()).await;
+    let mut observer = Client::connect(&service).await;
+    observer.subscribe(&scope).await;
+    client.success(Some(&scope), "session.submit", json!({
+        "session_id":session,"operation_id":Uuid::new_v4(),"text":"Send a long plain-text reply"
+    })).await;
+
+    // No final model response can trigger reconciliation until the preview's
+    // own hint has reached the subscriber.
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let line = observer
+                .output
+                .next()
+                .await
+                .expect("preview must not close the subscription")
+                .unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(frame["method"], "workbench.event");
+            assert_eq!(frame["params"]["workspace_id"], scope);
+            let event = &frame["params"]["event"];
+            if event["method"] == "session.state" && event["params"]["session_id"] == session {
+                assert_eq!(event["params"], json!({"session_id":session}));
+                break;
+            }
+            assert_ne!(event["method"], "model.preview");
+        }
+    })
+    .await
+    .expect("oversized preview must invalidate the session on the existing connection");
+    release.notify_one();
+    timeout(DEADLINE, async {
+        loop {
+            let frame = observer.next().await;
+            assert_eq!(frame["params"]["workspace_id"], scope);
+            let event = &frame["params"]["event"];
+            if event["params"]["event"]["type"] == "model.response" {
+                assert_eq!(event["method"], "session.event");
+                assert_eq!(event["params"]["session_id"], session);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the same subscription must receive the committed response event");
+    let state = observer
+        .success(
+            Some(&scope),
+            "session.state",
+            json!({"session_id":session,"window":true}),
+        )
+        .await;
+    assert_eq!(state["session"]["id"], session);
+    assert_eq!(state["window"]["rounds"], 1);
+    service.close().await;
+    server.abort();
 }
 
 #[tokio::test]
@@ -2480,7 +3120,7 @@ async fn scoped_host_intercepted_rejects_malformed_result_and_error_envelopes_wi
 }
 
 #[tokio::test]
-async fn scoped_mixed_batch_rejects_nested_arrays_and_pdf_preview_bypasses() {
+async fn scoped_mixed_batch_rejects_nested_arrays() {
     let fixture = Fixture::new("http://127.0.0.1:9");
     let native = fixture.start().await;
     let mut client = Client::connect(&native).await;
@@ -2547,34 +3187,6 @@ async fn scoped_mixed_batch_rejects_nested_arrays_and_pdf_preview_bypasses() {
         .success(None, "workbench.provider.settings.get", json!({}))
         .await;
     assert_eq!(host_after["revision"], initial["revision"]);
-
-    // 2) Mixed scoped batch containing any PDF preview RPC is rejected whole-batch.
-    for preview_method in [
-        "session.artifact.preview",
-        "session.artifact.office_preview",
-        "session.input.documents.preview",
-        "session.artifact.preview.cancel",
-    ] {
-        let preview_batch = json!([
-            wire::request("ok-1", "provider.settings.get", json!({})),
-            wire::request("pdf-1", preview_method, json!({}))
-        ]);
-        let denied = client
-            .envelope(
-                "workbench.request",
-                json!({"workspace_id": a, "request": preview_batch}),
-            )
-            .await;
-        assert!(denied.get("error").is_none(), "{denied}");
-        assert_eq!(
-            denied["result"]["error"]["code"], -32602,
-            "{preview_method}: {denied}"
-        );
-        assert_eq!(
-            denied["result"]["error"]["message"], "PDF preview RPCs require a single request",
-            "{preview_method}: {denied}"
-        );
-    }
 
     drop(client);
     native.close().await;

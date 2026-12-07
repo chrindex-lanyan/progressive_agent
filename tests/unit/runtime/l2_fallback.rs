@@ -3,9 +3,9 @@ use super::*;
 const WINDOW: u32 = 256_000;
 const QUOTES: usize = 70_000;
 
-async fn locally_oversized_summary(recent_text: String, manual: bool) -> Fixture {
+async fn summary_window_fixture(replies: Vec<(u16, Value)>) -> Fixture {
     let mut f = fixture(
-        vec![text("raw reply")],
+        replies,
         RuntimeSettings {
             max_requests: 2,
             compaction: crate::compaction::CompactionSettings {
@@ -47,6 +47,47 @@ async fn locally_oversized_summary(recent_text: String, manual: bool) -> Fixture
     f.runtime.recover().await.unwrap();
     f.runtime.hydrate(f.session).await.unwrap();
     f.runtime.bind_session_model(f.session).await.unwrap();
+    f
+}
+
+async fn install_declared_window(f: &mut Fixture, window: u32, output_tokens: u32) {
+    let mut catalog = f.runtime.registry().catalog().clone();
+    let model = catalog
+        .providers
+        .get_mut("legacy")
+        .unwrap()
+        .models
+        .get_mut("default")
+        .unwrap();
+    model.legacy_context = false;
+    model.context_window_source = crate::providers::catalog::ContextWindowSource::Declared;
+    model.context_window = window;
+    model.output_tokens = Some(output_tokens);
+    model.max_output_tokens = output_tokens;
+    model.tools = false;
+    let registry = Arc::new(
+        ProviderRegistry::with_test_lookup(
+            catalog,
+            Arc::new(|_| Some("loopback-test-only".into())),
+        )
+        .unwrap(),
+    );
+    f.runtime.shutdown();
+    f.runtime = RuntimeService::new_configured(
+        f.runtime.store.clone(),
+        f.runtime.tools.clone(),
+        registry,
+        PromptSettings::default(),
+        f.runtime.live_settings(),
+        f.runtime.events.clone(),
+    );
+    f.runtime.recover().await.unwrap();
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+}
+
+async fn locally_oversized_summary(recent_text: String, manual: bool) -> Fixture {
+    let f = summary_window_fixture(vec![text("raw reply")]).await;
     // Quotes cost two bytes in the serialized history and four in the wire
     // summary body, where that history is itself embedded as a JSON string.
     // The summary candidate clears WINDOW - 2048 (and the input hard max),
@@ -162,8 +203,397 @@ async fn local_summary_and_raw_wire_over_window_explicitly_fail_and_pause() {
         && event.payload["reason"] == "context_window_exceeded"));
 }
 
+#[tokio::test]
+async fn local_summary_wire_over_window_shrinks_to_the_longest_fitting_prefix() {
+    let f = summary_window_fixture(vec![
+        l2_reply("shortened prefix"),
+        text("first main"),
+        text("reused main"),
+    ])
+    .await;
+    let quotes = "\"".repeat(QUOTES);
+    // Three old entries fit the canonical input bound; the quote-heavy third
+    // entry overruns the provider window when the input JSON is escaped again.
+    for content in [
+        "a".repeat(40_000),
+        "b".repeat(35_000),
+        quotes.clone(),
+        "protected one".into(),
+        "protected two".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    context_turn(&f, "summarize what fits", true).await;
+    let history = events(&f).await;
+    let summary = context_events(&history, "context.summary")
+        .next()
+        .expect("a smaller legal summary request should fit");
+    assert_eq!(summary.payload["covered_count"], 2);
+    assert_eq!(summary.payload["reused"], false);
+
+    let mut settings = f.runtime.live_settings();
+    settings.max_requests = 1;
+    f.runtime.install_runtime_settings(settings);
+    context_turn(&f, "use the same bounded summary", true).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let history = events(&f).await;
+    let reused = context_events(&history, "context.summary").last().unwrap();
+    assert_eq!(reused.payload["reused"], true);
+    assert_eq!(
+        reused.payload["candidate_event_id"],
+        summary.payload["candidate_event_id"]
+    );
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "one summary and two main requests");
+        assert!(requests[0]["tools"].is_null());
+        assert!(encode(&requests[0]).unwrap().len() + 256 <= WINDOW as usize);
+        assert!(
+            requests[1]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["role"] == "user"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(&quotes))
+                })
+        );
+    }
+    check_frozen_export(&f);
+}
+
+#[tokio::test]
+async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
+    let f = summary_window_fixture(vec![
+        l2_reply("verified seed"),
+        text("first main"),
+        l2_reply("bounded extension"),
+        text("second main"),
+    ])
+    .await;
+    for content in [
+        "a".repeat(210_000),
+        "b".repeat(70_000),
+        "\"".repeat(QUOTES),
+        "short tail".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    context_turn(&f, "seed the prefix", false).await;
+    assert!(!controls(&f).await.budget_exhausted, "the seed must fit");
+    // With the first summary alone, b + quotes + this recent tail still
+    // exceed the main window. The whole next delta cannot fit either, but
+    // summarizing just b makes enough room without cutting any recent text.
+    context_turn(&f, &"z".repeat(60_000), false).await;
+    assert!(
+        !controls(&f).await.budget_exhausted,
+        "the shorter extension should admit main"
+    );
+
+    let history = events(&f).await;
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 2);
+    let extension = &candidates[1].payload["extension"];
+    assert_eq!(
+        extension["previous_candidate_id"],
+        json!(candidates[0].event_id)
+    );
+    assert_eq!(extension["previous_covered"], 1);
+    assert_eq!(extension["covered"], 2);
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            4,
+            "two snapshots per run, no extra summary calls"
+        );
+        assert!(encode(&requests[2]).unwrap().len() + 256 <= WINDOW as usize);
+        assert!(encode(&requests[3]).unwrap().len() + 256 <= WINDOW as usize);
+        let input = requests[2]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let data: Value = serde_json::from_str(input.split_once('\n').unwrap().1).unwrap();
+        assert!(
+            data["prior_summary"]
+                .as_str()
+                .unwrap()
+                .contains("verified seed")
+        );
+        let entries = data["messages"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["message"]["content"], "b".repeat(70_000));
+    }
+    check_frozen_export(&f);
+
+    // Forged self-lineage must not replay just because the prior summary is
+    // opaque: the extension chain is part of the frozen candidate contract.
+    let mut tampered = history;
+    let latest = tampered
+        .iter_mut()
+        .rev()
+        .find(|event| event.kind == crate::compaction::L2_CANDIDATE_EVENT)
+        .unwrap();
+    let own_id = latest.event_id;
+    latest.payload["extension"]["previous_candidate_id"] = json!(own_id);
+    let store = f.runtime.store.lock().unwrap();
+    assert!(
+        crate::projection::replay_events(f.session, &tampered, &|asset| {
+            store.read_asset(asset)
+        })
+        .is_err()
+    );
+}
+
+async fn l2_extension_retry_fixture(
+    replies: Vec<(u16, Value)>,
+    sizes: &[usize],
+    max_requests: u32,
+) -> Fixture {
+    let f = deepseek_fixture_with_sizes(replies, None, sizes).await;
+    let mut settings = f.runtime.live_settings();
+    settings.max_requests = max_requests;
+    f.runtime.install_runtime_settings(settings);
+    f
+}
+
+#[tokio::test]
+async fn ctx04_strict_overflow_spends_one_extension_and_grows_coverage() {
+    let f = l2_extension_retry_fixture(
+        vec![
+            l2_reply("first narrow"),
+            l2_reply("second wider"),
+            text("main after extension"),
+        ],
+        &[600_000, 450_000, 900_000, 1_000, 1_000],
+        3,
+    )
+    .await;
+    context_turn(&f, "trigger one extension", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    let history = events(&f).await;
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 2, "the first and the bounded extension");
+    let extension = &candidates[1].payload["extension"];
+    assert_eq!(
+        extension["previous_candidate_id"],
+        json!(candidates[0].event_id)
+    );
+    assert_eq!(extension["previous_covered"], 1);
+    assert_eq!(extension["covered"], 2);
+
+    let summary = context_events(&history, "context.summary")
+        .next()
+        .expect("the wider summary must be admitted");
+    assert_eq!(summary.payload["covered_count"], 2);
+    assert_eq!(
+        summary.payload["candidate_event_id"],
+        json!(candidates[1].event_id)
+    );
+    assert_eq!(summary.payload["reused"], false);
+
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "two summaries then one main request");
+        let input = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let data: Value = serde_json::from_str(input.split_once('\n').unwrap().1).unwrap();
+        assert!(
+            data["prior_summary"]
+                .as_str()
+                .unwrap()
+                .contains("first narrow")
+        );
+        let entries = data["messages"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["message"]["content"], "b".repeat(450_000));
+        assert!(encode(&requests[2]).unwrap().len() + 256 <= DECLARED_WINDOW as usize);
+    }
+    check_frozen_export(&f);
+
+    // The frozen second extension is part of replay authority. Editing its
+    // previous range must be rejected, not silently replayed.
+    let mut tampered = history;
+    let latest = tampered
+        .iter_mut()
+        .rev()
+        .find(|event| event.kind == crate::compaction::L2_CANDIDATE_EVENT)
+        .unwrap();
+    latest.payload["extension"]["previous_covered"] = json!(2);
+    let store = f.runtime.store.lock().unwrap();
+    assert!(
+        crate::projection::replay_events(f.session, &tampered, &|asset| {
+            store.read_asset(asset)
+        })
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn ctx04_max_requests_two_sends_one_summary_without_an_extension() {
+    let f = l2_extension_retry_fixture(
+        vec![l2_reply("first narrow"), text("unused")],
+        &[600_000, 450_000, 900_000, 1_000, 1_000],
+        2,
+    )
+    .await;
+    context_turn(&f, "budget forbids extension", false).await;
+    assert!(controls(&f).await.budget_exhausted);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+
+    let history = events(&f).await;
+    assert_eq!(
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).count(),
+        1
+    );
+    assert_eq!(context_events(&history, "context.summary").count(), 0);
+    assert_eq!(
+        context_events(&history, "run.finished")
+            .last()
+            .unwrap()
+            .payload["reason"],
+        "l2_summary_insufficient"
+    );
+}
+
+#[tokio::test]
+async fn ctx04_no_new_legal_end_keeps_the_first_candidate_for_window_fallback() {
+    let f = l2_extension_retry_fixture(
+        vec![
+            l2_reply("only bounded summary"),
+            text("main within provider window"),
+        ],
+        &[600_000, 1_000_000, 1_000, 1_000, 1_000],
+        3,
+    )
+    .await;
+    context_turn(&f, "no legal extension end", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    let history = events(&f).await;
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 1, "no second summary request is possible");
+    let summary = context_events(&history, "context.summary")
+        .next()
+        .expect("the first candidate survives through window fallback");
+    assert_eq!(summary.payload["covered_count"], 1);
+    assert_eq!(
+        summary.payload["candidate_event_id"],
+        json!(candidates[0].event_id)
+    );
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn ctx04_extension_failure_keeps_the_first_candidate_without_a_third_call() {
+    let f = l2_extension_retry_fixture(
+        vec![
+            l2_reply("first narrow"),
+            text("not a summary output"),
+            text("main after rejected extension"),
+        ],
+        &[600_000, 450_000, 550_000, 1_000, 1_000],
+        3,
+    )
+    .await;
+    context_turn(&f, "extension output is invalid", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    let history = events(&f).await;
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 1, "the failed extension is not frozen");
+    let summary = context_events(&history, "context.summary")
+        .next()
+        .expect("the first candidate is retained and admitted");
+    assert_eq!(summary.payload["covered_count"], 1);
+    assert_eq!(
+        summary.payload["candidate_event_id"],
+        json!(candidates[0].event_id)
+    );
+    let snapshots: Vec<_> = context_events(&history, "request.snapshot").collect();
+    assert_eq!(
+        snapshots
+            .iter()
+            .filter(|event| event.payload["purpose"] == "context_summary")
+            .count(),
+        2,
+        "exactly one first summary and one failed extension request"
+    );
+    assert_eq!(
+        snapshots
+            .iter()
+            .filter(|event| event.payload["purpose"] == "main")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn l2_plan_uses_the_same_adaptive_recent_keep_as_l1() {
+    let f = summary_window_fixture(vec![
+        l2_reply("shortened adaptive prefix"),
+        text("main after adaptive summary"),
+    ])
+    .await;
+    // The configured window is 3, but the tail already exceeds 16% of the
+    // 256K input budget, so the floor of two is the effective value.
+    for content in [
+        "a".repeat(40_000),
+        "b".repeat(35_000),
+        "\"".repeat(QUOTES),
+        "p".repeat(50_000),
+        "protected two".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    assert_eq!(
+        f.runtime.live_settings().compaction.l1_keep_recent_messages,
+        3
+    );
+    context_turn(&f, "summarize with adaptive keep", true).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    let history = events(&f).await;
+    let summary = context_events(&history, "context.summary")
+        .next()
+        .expect("the bounded summary must fit");
+    assert_eq!(summary.payload["covered_count"], 2);
+    let main = context_events(&history, "request.snapshot")
+        .find(|event| {
+            event.payload["purpose"] == "main"
+                && event.payload.get("context_plan_summary").is_some()
+        })
+        .expect("the main snapshot freezes a plan");
+    let plan = &main.payload["context_plan_summary"];
+    assert_eq!(plan["l2"]["keep_recent_messages"], 2);
+    assert_eq!(plan["l2"]["l1_keep_recent_messages"], 2);
+    check_frozen_export(&f);
+}
+
 const DECLARED_WINDOW: u32 = 1_000_000;
-const NEAR_TAIL: usize = 870_000;
+// With a 1M context window and an effective L2 input budget near 1 MiB,
+// the unprotected tail must stay close to the window to exercise the
+// provider-window fallback and insufficiency paths.
+const NEAR_TAIL: usize = 1_000_000;
 
 async fn install_declared_deepseek(f: &mut Fixture, output_tokens: u32) {
     let mut catalog = f.runtime.registry().catalog().clone();
@@ -206,6 +636,18 @@ async fn deepseek_fixture(
     cap: Option<usize>,
     tail: Option<usize>,
 ) -> Fixture {
+    let sizes = match tail {
+        Some(tail) => vec![140_000, 130_000, tail],
+        None => vec![10_000, 8_000],
+    };
+    deepseek_fixture_with_sizes(replies, cap, &sizes).await
+}
+
+async fn deepseek_fixture_with_sizes(
+    replies: Vec<(u16, Value)>,
+    cap: Option<usize>,
+    sizes: &[usize],
+) -> Fixture {
     let mut f = fixture_profile(
         replies,
         RuntimeSettings {
@@ -225,11 +667,8 @@ async fn deepseek_fixture(
     // For the large cases exactly one prefix message fits the bounded summary
     // input, even after further turns append history. This fixes the coverage
     // without fixing the main-body tail. The small case allows coverage to grow.
-    let sizes = match tail {
-        Some(tail) => vec![140_000, 130_000, tail],
-        None => vec![10_000, 8_000],
-    };
-    for (letter, size) in ['a', 'b', 'c'].into_iter().zip(sizes) {
+    for (index, &size) in sizes.iter().enumerate() {
+        let letter = char::from(b'a' + index as u8);
         let content: String = std::iter::repeat_n(letter, size).collect();
         f.runtime
             .append(f.session, "user.message", old_user_payload(content))
@@ -536,7 +975,7 @@ async fn ctx02_insufficient_summary_pauses_again_without_looping() {
 
 #[tokio::test]
 async fn ctx03_fixed_prefix_grows_after_reuse_and_restart_without_relaxing_the_gate() {
-    let mut f = deepseek_fixture(
+    let mut f = deepseek_fixture_with_sizes(
         vec![
             l2_reply("first bounded summary"),
             text("main one"),
@@ -547,7 +986,7 @@ async fn ctx03_fixed_prefix_grows_after_reuse_and_restart_without_relaxing_the_g
             text("main five"),
         ],
         None,
-        Some(NEAR_TAIL),
+        &[140_000, 130_000, 985_000],
     )
     .await;
     context_turn(&f, "first", false).await;
@@ -557,6 +996,8 @@ async fn ctx03_fixed_prefix_grows_after_reuse_and_restart_without_relaxing_the_g
 
     // A new transport still needs to make its own summary call. It can use the
     // validated result of the previous call as historical input, not authority.
+    // The wider 1M budget lets that call cover the remaining old prefix instead
+    // of stopping at the former 256 KiB boundary.
     install_declared_deepseek(&mut f, 128).await;
     f.runtime.activate();
     context_turn(&f, &"x".repeat(25_000), false).await;
@@ -573,7 +1014,7 @@ async fn ctx03_fixed_prefix_grows_after_reuse_and_restart_without_relaxing_the_g
             .iter()
             .map(|e| e.payload["covered_count"].as_u64().unwrap())
             .collect::<Vec<_>>(),
-        [1, 1, 2, 2, 2],
+        [2, 2, 6, 6, 6],
     );
     assert!(summaries[3..].iter().all(|e| e.payload["reused"] == true));
     assert!(history.iter().any(|event| {
@@ -596,21 +1037,272 @@ async fn ctx03_fixed_prefix_grows_after_reuse_and_restart_without_relaxing_the_g
                 .unwrap()
                 .contains("first bounded summary")
         );
-        assert_eq!(data["messages"].as_array().unwrap().len(), 1);
+        // The restart summary extends the first two messages with c plus the
+        // intervening turn messages, all in one wider-budget request.
+        assert_eq!(data["messages"].as_array().unwrap().len(), 4);
         assert_eq!(
             data["messages"][0]["message"]["content"]
                 .as_str()
                 .unwrap()
                 .len(),
-            130_000
+            985_000
         );
         assert!(encode(&requests[4]).unwrap().len() + 256 <= DECLARED_WINDOW as usize);
     }
     check_frozen_export(&f);
 }
 
+async fn large_budget_prefix_progression(manual: bool) {
+    let replies = vec![
+        l2_reply("verified old summary"),
+        text("seed main"),
+        text("next main"),
+    ];
+    // a alone fits the ~998 KB input budget while a+b crosses it. The b+tail
+    // pair still fits the 1M window, so the first summary admits main. With a
+    // summary budget this close to the window, the later boundary reuses the
+    // validated prefix instead of asking for a second summary.
+    let f = deepseek_fixture_with_sizes(replies, None, &[900_000, 100_000, 700_000]).await;
+    context_turn(&f, "seed the prior summary", true).await;
+    context_turn(&f, "keep this latest input", manual).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    let history = events(&f).await;
+    let summaries: Vec<_> = context_events(&history, "context.summary").collect();
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].payload["covered_count"], 1);
+    assert_eq!(summaries[1].payload["covered_count"], 1);
+    assert_eq!(summaries[1].payload["reused"], true);
+    assert_eq!(
+        summaries[1].payload["mode"],
+        if manual { "manual" } else { "automatic" }
+    );
+    assert_eq!(
+        summaries[1].payload["candidate_event_id"],
+        summaries[0].payload["candidate_event_id"]
+    );
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 1, "reuse must not resample the summary");
+    let main = context_events(&history, "request.snapshot").last().unwrap();
+    assert_eq!(main.payload["purpose"], "main");
+    let plan = &main.payload["context_plan_summary"];
+    assert_eq!(plan["l2"]["covered"]["count"], 1);
+    let before = plan["before_bytes"].as_u64().unwrap() + 256;
+    let after = plan["after_bytes"].as_u64().unwrap() + 256;
+    assert!(after <= u64::from(DECLARED_WINDOW));
+    assert!(after < before);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
+    let requests = f.mock.requests.lock().unwrap();
+    assert!(requests[2]["messages"].as_array().unwrap().iter().any(|m| {
+        m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("keep this latest input"))
+    }));
+    drop(requests);
+    check_frozen_export(&f);
+}
+
 #[tokio::test]
-async fn ctx03_multiple_extensions_respect_the_explicit_cap_and_reject_broken_lineage() {
+async fn ctx03_large_budget_manual_compact_reuses_its_prefix() {
+    large_budget_prefix_progression(true).await;
+}
+
+#[tokio::test]
+async fn ctx03_large_budget_soft_pressure_reuses_its_prefix() {
+    large_budget_prefix_progression(false).await;
+}
+
+#[tokio::test]
+async fn ctx03_one_mib_budget_summary_input_exceeds_the_old_cap() {
+    let f = deepseek_fixture_with_sizes(
+        vec![l2_reply("wide summary"), text("main after wide summary")],
+        None,
+        &[300_000, 300_000, 100_000],
+    )
+    .await;
+    context_turn(&f, "seed a wide summary", true).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let history = events(&f).await;
+    let summary = context_events(&history, "context.summary")
+        .next()
+        .expect("wide summary admitted");
+    assert_eq!(summary.payload["covered_count"], 2);
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(encode(&requests[0]).unwrap().len() > 256 * 1024);
+    let input = requests[0]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let data: Value = serde_json::from_str(input.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(data["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        data["messages"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .len(),
+        300_000
+    );
+    assert_eq!(
+        data["messages"][1]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .len(),
+        300_000
+    );
+    drop(requests);
+    check_frozen_export(&f);
+}
+
+#[tokio::test]
+async fn ctx03_full_budget_rebuilds_summary_after_l1_policy_change() {
+    const CAP: usize = 245_000;
+    let f = fixture(
+        vec![
+            l2_reply("original prefix"),
+            text("seed complete"),
+            calls(&[("list", "file.list", json!({"path":"entries","limit":256}))]),
+            text("listing complete"),
+            l2_reply("newer prefix with truncated listing"),
+            text("compressed main"),
+            l2_reply("updated prefix with original listing"),
+            text("recovered main"),
+        ],
+        RuntimeSettings {
+            max_requests: 2,
+            context_budget_tokens: Some(260_000),
+            compaction: crate::compaction::CompactionSettings {
+                l1_enabled: false,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let directory = f.workspace.join("entries");
+    std::fs::create_dir(&directory).unwrap();
+    for index in 0..256 {
+        std::fs::write(
+            directory.join(format!("{index:04}-{}", "n".repeat(200))),
+            b"",
+        )
+        .unwrap();
+    }
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    // The 1M budget covers this whole prefix; the listing is large enough to
+    // make the later L1 truncation policy observable.
+    for content in ["a".repeat(200_000), "b".repeat(100_000), "recent".into()] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    context_turn(&f, "seed", true).await;
+    context_turn(&f, "list the local entries", false).await;
+    let mut settings = f.runtime.live_settings();
+    settings.compaction.l1_enabled = true;
+    settings.context_budget_tokens = Some(CAP);
+    f.runtime.install_runtime_settings(settings);
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("z".repeat(170_000)),
+        )
+        .await
+        .unwrap();
+    context_turn(&f, "summarize under the tighter budget", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let before = events(&f).await;
+    let latest = context_events(&before, "request.snapshot").last().unwrap();
+    assert_eq!(
+        latest.payload["context_plan_summary"]["l1"]["transforms"],
+        1
+    );
+    let candidates: Vec<_> =
+        context_events(&before, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 2);
+    let first = candidates[0].event_id;
+    assert!(candidates[0].payload["extension"].is_null());
+    assert_eq!(
+        candidates[1].payload["extension"]["previous_candidate_id"],
+        json!(first)
+    );
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 6);
+
+    // The newest extension was built against the truncated listing. Turning L1
+    // off must skip the incompatible extension and fall back to the earlier
+    // direct prefix without exceeding the lowered operator cap.
+    let mut settings = f.runtime.live_settings();
+    settings.compaction.l1_enabled = false;
+    f.runtime.install_runtime_settings(settings);
+    context_turn(&f, "continue with the untruncated history", false).await;
+    assert!(
+        !controls(&f).await.budget_exhausted,
+        "an incompatible newest candidate must not hide the usable earlier prefix"
+    );
+    let after = events(&f).await;
+    let latest = context_events(&after, crate::compaction::L2_CANDIDATE_EVENT)
+        .last()
+        .unwrap();
+    assert_ne!(latest.event_id, candidates[1].event_id);
+    assert_eq!(
+        latest.payload["extension"]["previous_candidate_id"],
+        json!(first)
+    );
+    assert_ne!(
+        latest.payload["request_sha256"],
+        candidates[1].payload["request_sha256"]
+    );
+    assert_eq!(
+        context_events(&after, "run.finished")
+            .last()
+            .unwrap()
+            .payload["status"],
+        "completed"
+    );
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 8, "one new summary and one main request");
+        let tool_entry = |request: &Value| {
+            let content = request["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            let input: Value = serde_json::from_str(content.split_once('\n').unwrap().1).unwrap();
+            input["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["message"]["tool_call_id"] == "list")
+                .unwrap()
+                .clone()
+        };
+        let compressed = tool_entry(&requests[4]);
+        let original = tool_entry(&requests[6]);
+        assert_eq!(compressed["event_id"], original["event_id"]);
+        assert!(
+            compressed["message"]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with(crate::compaction::TRUNCATION_PREFIX)
+        );
+        assert!(original["message"]["content"].as_str().unwrap().len() > 50_000);
+        for idx in [4, 5, 6, 7] {
+            assert!(
+                encode(&requests[idx]).unwrap().len() + 128 + 256 <= CAP,
+                "request {idx} exceeded lowered operator cap"
+            );
+        }
+    }
+    check_frozen_export(&f);
+}
+
+#[tokio::test]
+async fn ctx03_wide_budget_reuses_full_coverage_under_the_explicit_cap() {
     const CAP: usize = 900_000;
     let f = deepseek_fixture(
         vec![
@@ -648,39 +1340,29 @@ async fn ctx03_multiple_extensions_respect_the_explicit_cap_and_reject_broken_li
 
     let history = events(&f).await;
     let summaries: Vec<_> = context_events(&history, "context.summary").collect();
+    // With the 1M budget the first summary already covers every legal old
+    // message. Later boundaries reuse it instead of re-summarizing a smaller
+    // prefix under the former 256 KiB ceiling.
     assert_eq!(
         summaries
             .iter()
             .map(|e| e.payload["covered_count"].as_u64().unwrap())
             .collect::<Vec<_>>(),
-        [3, 4, 5, 5],
+        [7, 7, 7, 7],
     );
     assert_eq!(summaries.last().unwrap().payload["reused"], true);
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 1);
+    assert!(candidates[0].payload["extension"].is_null());
     {
         let requests = f.mock.requests.lock().unwrap();
-        assert_eq!(requests.len(), 7, "three summaries and four mains");
-        for main in [1, 3, 5, 6] {
+        assert_eq!(requests.len(), 5, "one summary and four mains");
+        for main in [1, 2, 3, 4] {
             assert!(encode(&requests[main]).unwrap().len() + 128 + 256 <= CAP);
         }
     }
     check_frozen_export(&f);
-
-    let mut tampered = history;
-    let latest = tampered
-        .iter_mut()
-        .rev()
-        .find(|event| event.kind == crate::compaction::L2_CANDIDATE_EVENT)
-        .unwrap();
-    let own_id = latest.event_id;
-    assert_eq!(latest.payload["extension"]["previous_covered"], 4);
-    latest.payload["extension"]["previous_candidate_id"] = json!(own_id);
-    let store = f.runtime.store.lock().unwrap();
-    assert!(
-        crate::projection::replay_events(f.session, &tampered, &|asset| {
-            store.read_asset(asset)
-        })
-        .is_err()
-    );
 }
 
 #[tokio::test]
@@ -726,7 +1408,7 @@ async fn ctx01_declared_window_fallback_and_identical_cross_turn_reuse() {
         assert_eq!(main.payload["projection_version"], 4);
         assert_eq!(
             main.payload["context_plan_format_version"],
-            crate::compaction::PLAN_FORMAT_VERSION_V3
+            crate::compaction::PLAN_FORMAT_VERSION_V4
         );
         assert_eq!(
             main.payload["context_plan_summary"]["admission"],
@@ -858,7 +1540,10 @@ async fn ctx01_provider_rejection_after_fallback_is_linked_to_the_real_main_atte
     let failed = context_events(&history, "model.failed").last().unwrap();
     let main = context_events(&history, "request.snapshot").last().unwrap();
     let finished = context_events(&history, "run.finished").last().unwrap();
-    assert_eq!(main.payload["context_plan_format_version"], 3);
+    assert_eq!(
+        main.payload["context_plan_format_version"],
+        crate::compaction::PLAN_FORMAT_VERSION_V4
+    );
     assert_eq!(failed.payload["snapshot_event_id"], json!(main.event_id));
     assert_eq!(failed.payload["http_status"], 413);
     assert_eq!(finished.payload["reason"], "runtime_step_failed");
@@ -977,6 +1662,398 @@ async fn ctx01_summary_cache_misses_on_selection_and_generation_config_even_with
 }
 
 #[tokio::test]
+async fn ctx05_256k_window_with_64k_output_never_sends_an_oversized_request() {
+    let mut f = summary_window_fixture(vec![text("small-window reply")]).await;
+    install_declared_window(&mut f, 256_000, 64_000).await;
+    f.runtime.activate();
+    // 210K UTF-8 bytes: the old byte-only gate allowed this under a 256K
+    // window, while 210K + 64K output already exceeds the provider window.
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("中".repeat(70_000)),
+        )
+        .await
+        .unwrap();
+    context_turn(&f, "small window input", false).await;
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        for request in requests.iter() {
+            let body = encode(request).unwrap().len();
+            assert!(
+                body.saturating_add(64_000).saturating_add(256) <= 256_000,
+                "oversized provider request: {} bytes",
+                body
+            );
+        }
+    }
+    assert!(controls(&f).await.budget_exhausted);
+    assert!(
+        f.mock.requests.lock().unwrap().is_empty(),
+        "protected 210K CJK history must fail locally without sending"
+    );
+    let history = events(&f).await;
+    assert_eq!(
+        context_events(&history, "run.finished")
+            .last()
+            .unwrap()
+            .payload["reason"],
+        "context_window_exceeded"
+    );
+}
+
+#[tokio::test]
+async fn ctx05_500k_64k_compacts_and_admits_a_main_request() {
+    let mut f = summary_window_fixture(vec![
+        l2_reply("mid-window summary"),
+        text("main after 500k summary"),
+    ])
+    .await;
+    install_declared_window(&mut f, 500_000, 64_000).await;
+    for content in [
+        "a".repeat(180_000),
+        "b".repeat(170_000),
+        "c".repeat(140_000),
+        "recent one".into(),
+        "recent two".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    context_turn(&f, "trigger 500k compaction", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let history = events(&f).await;
+    assert!(context_events(&history, "context.summary").next().is_some());
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            let body = encode(request).unwrap().len();
+            assert!(
+                body.saturating_add(64_000).saturating_add(256) <= 500_000,
+                "oversized 500k provider request: {body} bytes"
+            );
+        }
+    }
+    check_frozen_export(&f);
+}
+
+#[tokio::test]
+async fn ctx05_soft_pressure_triggers_before_hard_gate_with_raw_fallback() {
+    let mut f = summary_window_fixture(vec![
+        text("not valid summary json"),
+        text("raw fallback ok"),
+    ])
+    .await;
+    // 256K / 64K: strict = 191,744, soft_pressure = 172,570.
+    install_declared_window(&mut f, 256_000, 64_000).await;
+    for content in [
+        "a".repeat(80_000),
+        "b".repeat(80_000),
+        "c".repeat(20_000),
+        "recent one".into(),
+        "recent two".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    context_turn(&f, "soft pressure turn", false).await;
+    assert!(
+        !controls(&f).await.budget_exhausted,
+        "soft pressure must fall back to the fitting raw request on summary failure"
+    );
+    let history = events(&f).await;
+    let snapshots: Vec<_> = context_events(&history, "request.snapshot").collect();
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0].payload["purpose"], "context_summary");
+    assert_eq!(snapshots[1].payload["purpose"], "main");
+    assert!(snapshots[1].payload.get("context_plan_summary").is_none());
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let main_body = encode(&requests[1]).unwrap().len();
+    assert!((172_570..=191_744).contains(&main_body), "body={main_body}");
+}
+
+#[tokio::test]
+async fn ctx05_dead_zone_window_fallback_admits_v4_plan_monotonically() {
+    let mut f = summary_window_fixture(vec![
+        l2_reply("summary of prefix"),
+        text("main admitted via v4 fallback"),
+    ])
+    .await;
+    // 1M / 8192: strict = 991,552, fallback = 1,001,552; former v3 dead zone [991_553, 999_744].
+    install_declared_window(&mut f, 1_000_000, 8_192).await;
+    for content in [
+        "a".repeat(600_000),
+        "b".repeat(993_000),
+        "recent one".into(),
+        "recent two".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    context_turn(&f, "dead zone check", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let history = events(&f).await;
+    let main = context_events(&history, "request.snapshot")
+        .find(|event| event.payload["purpose"] == "main")
+        .expect("main snapshot admitted");
+    assert_eq!(
+        main.payload["context_plan_format_version"],
+        crate::compaction::PLAN_FORMAT_VERSION_V4
+    );
+    let after = main.payload["context_plan_summary"]["after_bytes"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        (991_553..=999_744).contains(&after),
+        "expected after_bytes in former dead zone, got {after}"
+    );
+    assert!(after + 8_192 + 256 <= 1_010_000);
+    check_frozen_export(&f);
+}
+
+#[tokio::test]
+async fn ctx05_operator_cap_bounds_l2_summary_requests_and_reuses_wider_prior() {
+    // Part A: 1M / 64K model with 256K operator cap bounds L2 summary requests too.
+    let mut f = summary_window_fixture(vec![
+        l2_reply("summary of a"),
+        l2_reply("summary of a and b"),
+        text("main under cap"),
+    ])
+    .await;
+    install_declared_window(&mut f, 1_000_000, 64_000).await;
+    let mut settings = f.runtime.live_settings();
+    settings.context_budget_tokens = Some(256_000);
+    settings.max_requests = 3;
+    f.runtime.install_runtime_settings(settings);
+    for content in [
+        "a".repeat(120_000),
+        "b".repeat(120_000),
+        "c".repeat(100_000),
+        "recent one".into(),
+        "recent two".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    context_turn(&f, "bounded summary under cap", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "two cap-bounded summaries plus main");
+        for (idx, request) in requests.iter().enumerate() {
+            let body = encode(request).unwrap().len();
+            assert!(
+                body.saturating_add(64_000).saturating_add(256) <= 256_000,
+                "request {idx} exceeded operator cap: {body} bytes"
+            );
+        }
+    }
+    check_frozen_export(&f);
+
+    // Part B: lowering operator_cap after a wider direct summary reuses it on the same transport.
+    let mut f2 = summary_window_fixture(vec![
+        l2_reply("wide direct summary"),
+        text("seed reply"),
+        text("reused under lower cap"),
+    ])
+    .await;
+    install_declared_window(&mut f2, 1_000_000, 128).await;
+    let mut s2 = f2.runtime.live_settings();
+    s2.context_budget_tokens = Some(700_000);
+    s2.compaction.l1_keep_recent_messages = 2;
+    f2.runtime.install_runtime_settings(s2);
+    for content in [
+        "a".repeat(200_000),
+        "b".repeat(100_000),
+        "recent one".into(),
+    ] {
+        f2.runtime
+            .append(f2.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f2.runtime.activate();
+    context_turn(&f2, "seed wider summary", true).await;
+    assert!(!controls(&f2).await.budget_exhausted);
+
+    let mut lowered = f2.runtime.live_settings();
+    lowered.context_budget_tokens = Some(245_000);
+    lowered.max_requests = 1;
+    f2.runtime.install_runtime_settings(lowered);
+    f2.runtime
+        .append(
+            f2.session,
+            "user.message",
+            old_user_payload("z".repeat(170_000)),
+        )
+        .await
+        .unwrap();
+    context_turn(&f2, "continue under lowered cap", false).await;
+    assert!(!controls(&f2).await.budget_exhausted);
+    let history = events(&f2).await;
+    let last_summary = context_events(&history, "context.summary").last().unwrap();
+    assert_eq!(last_summary.payload["reused"], true);
+    assert_eq!(last_summary.payload["covered_count"], 2);
+    {
+        let requests = f2.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "no new summary request sent");
+        assert!(encode(&requests[2]).unwrap().len() + 128 + 256 <= 245_000);
+    }
+    check_frozen_export(&f2);
+}
+
+#[tokio::test]
+async fn ctx04_insufficient_extension_records_retry_audit() {
+    let f = l2_extension_retry_fixture(
+        vec![
+            l2_reply("first narrow"),
+            l2_reply("second still over budget"),
+            text("unused"),
+        ],
+        &[600_000, 450_000, 600_000, 500_000, 1_000],
+        3,
+    )
+    .await;
+    context_turn(&f, "still over after extension", false).await;
+    assert!(controls(&f).await.budget_exhausted);
+    let history = events(&f).await;
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 2);
+    let blocked = context_events(&history, "audit.note")
+        .find(|event| event.payload["action"] == "context_blocked")
+        .expect("context_blocked recorded");
+    let retry = &blocked.payload["detail"]["l2"]["extension_retry"];
+    assert_eq!(retry["attempted"], true);
+    assert_eq!(retry["outcome"], "not_adopted");
+    assert_eq!(retry["shorter"], true);
+    assert_eq!(retry["candidate_event_id"], json!(candidates[1].event_id));
+    assert!(
+        retry["after_body_bytes"].as_u64().unwrap()
+            < blocked.payload["detail"]["after_body_bytes"]
+                .as_u64()
+                .unwrap()
+    );
+}
+
+async fn fitting_prefix_advances(manual: bool, a_len: usize, quote_count: usize, d_len: usize) {
+    let mut f = summary_window_fixture(vec![
+        l2_reply("verified old summary"),
+        text("seed main"),
+        l2_reply("continued summary"),
+        text("next main"),
+    ])
+    .await;
+    install_declared_window(&mut f, 256_000, 128).await;
+    let mut settings = f.runtime.live_settings();
+    settings.compaction.l1_keep_recent_messages = 2;
+    f.runtime.install_runtime_settings(settings);
+    for content in [
+        "a".repeat(a_len),
+        "\"".repeat(quote_count),
+        "d".repeat(d_len),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    context_turn(&f, "seed", true).await;
+    context_turn(&f, "next input", manual).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let history = events(&f).await;
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 2, "must extend fitting prefix");
+    assert_eq!(
+        candidates[1].payload["extension"]["previous_candidate_id"],
+        json!(candidates[0].event_id)
+    );
+    assert!(
+        candidates[1].payload["extension"]["covered"]
+            .as_u64()
+            .unwrap()
+            > 1
+    );
+    let main = context_events(&history, "request.snapshot")
+        .filter(|event| event.payload["purpose"] == "main")
+        .last()
+        .unwrap();
+    let before = main.payload["context_plan_summary"]["before_bytes"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        before + 128 + 256 <= 256_000,
+        "raw turn must fit the window: {before}"
+    );
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 4);
+    check_frozen_export(&f);
+}
+
+#[tokio::test]
+async fn ctx03_fitting_prefix_advances_on_manual_compact() {
+    fitting_prefix_advances(true, 120_000, 40_000, 16).await;
+}
+
+#[tokio::test]
+async fn ctx03_fitting_prefix_advances_under_continued_soft_pressure() {
+    fitting_prefix_advances(false, 18_000, 60_000, 110_000).await;
+}
+
+#[tokio::test]
+async fn ctx05_256k_64k_compacts_and_admits_a_main_request() {
+    let mut f = summary_window_fixture(vec![
+        l2_reply("small-window summary"),
+        text("main after summary"),
+    ])
+    .await;
+    install_declared_window(&mut f, 256_000, 64_000).await;
+    for content in [
+        "a".repeat(80_000),
+        "b".repeat(70_000),
+        "c".repeat(60_000),
+        "recent one".into(),
+        "recent two".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    context_turn(&f, "trigger small-window compaction", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let history = events(&f).await;
+    assert!(context_events(&history, "context.summary").next().is_some());
+    let requests = f.mock.requests.lock().unwrap();
+    assert!(!requests.is_empty());
+    for request in requests.iter() {
+        let body = encode(request).unwrap().len();
+        assert!(
+            body.saturating_add(64_000).saturating_add(256) <= 256_000,
+            "oversized provider request: {} bytes",
+            body
+        );
+    }
+}
+
+#[tokio::test]
 async fn ctx01_archive_rejects_modified_or_omitted_fresh_summary_usage() {
     let f = deepseek_fixture(vec![l2_reply("settled"), text("main")], None, None).await;
     context_turn(&f, "first", true).await;
@@ -995,7 +2072,7 @@ async fn ctx01_archive_rejects_modified_or_omitted_fresh_summary_usage() {
 }
 
 #[tokio::test]
-async fn ctx01_recall_accepts_plan_v3_window_fallback_snapshot() {
+async fn ctx01_recall_accepts_plan_v4_window_fallback_snapshot() {
     let f = deepseek_fixture(
         vec![
             l2_reply("window fallback summary"),
@@ -1010,9 +2087,12 @@ async fn ctx01_recall_accepts_plan_v3_window_fallback_snapshot() {
     let main = context_events(&history, "request.snapshot")
         .filter(|e| e.payload["purpose"] == "main")
         .last()
-        .expect("plan v3 main snapshot");
+        .expect("plan v4 main snapshot");
     assert_eq!(main.payload["projection_version"], 4);
-    assert_eq!(main.payload["context_plan_format_version"], 3);
+    assert_eq!(
+        main.payload["context_plan_format_version"],
+        crate::compaction::PLAN_FORMAT_VERSION_V4
+    );
 
     let run: Uuid = serde_json::from_value(main.payload["run_id"].clone()).unwrap();
     let step: Uuid = serde_json::from_value(main.payload["step_id"].clone()).unwrap();
@@ -1390,4 +2470,975 @@ async fn cached_l2_candidate_manual_compact_recovers_on_concurrent_skill_switch(
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true
     );
+}
+
+#[tokio::test]
+async fn l1_pins_transforms_inside_l2_prefix_against_larger_tail_outputs() {
+    let f = fixture(
+        vec![
+            calls(&[(
+                "small_list",
+                "file.list",
+                json!({"path":"small","limit":256}),
+            )]),
+            text("small listed"),
+            l2_reply("covered prefix with truncated small listing"),
+            text("turn2 done"),
+            calls(&[(
+                "large_list",
+                "file.list",
+                json!({"path":"large","limit":256}),
+            )]),
+            text("large listed"),
+            text("turn4 reused l2"),
+        ],
+        RuntimeSettings {
+            max_requests: 4,
+            context_budget_tokens: Some(245_000),
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_max_transforms: 1,
+                l1_min_result_bytes: 2_048,
+                l1_preview_bytes: 2_048,
+                l1_min_savings_bytes: 1_024,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    for (dir_name, count) in [("small", 80usize), ("large", 200usize)] {
+        let dir = f.workspace.join(dir_name);
+        std::fs::create_dir(&dir).unwrap();
+        for idx in 0..count {
+            std::fs::write(dir.join(format!("{idx:04}-{}", "f".repeat(150))), b"").unwrap();
+        }
+    }
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime.activate();
+
+    // Turn 1: produces the smaller (~14 KB) tool result A.
+    context_turn(&f, "list small", false).await;
+    let small_tool_id = events(&f)
+        .await
+        .into_iter()
+        .find(|e| e.kind == "tool.result")
+        .expect("small tool.result")
+        .event_id;
+
+    // Exceed strict main limit (245_000 - output - 256) even after L1 truncates
+    // A so L2 summarizes the prefix containing truncated A in a single call.
+    for content in [
+        "a".repeat(90_000),
+        "b".repeat(90_000),
+        "c".repeat(60_000),
+        "d".repeat(25_000),
+        "recent".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    context_turn(&f, "trigger l2", false).await;
+
+    // Turn 3: produces a much larger (~34 KB) tool result B outside the covered prefix.
+    context_turn(&f, "list large", false).await;
+    // Push B outside keep_recent_messages = 2 so both A and B compete for the
+    // single L1 transform slot (`l1_max_transforms = 1`).
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("after-1".into()),
+        )
+        .await
+        .unwrap();
+    context_turn(&f, "after-2", false).await;
+
+    let history = events(&f).await;
+    let summary_snapshots: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
+        .collect();
+    assert_eq!(
+        summary_snapshots.len(),
+        1,
+        "larger tail tool result B must not evict pinned L1 transform A and bust the L2 cache"
+    );
+    let summaries: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "context.summary")
+        .collect();
+    assert!(
+        summaries.len() >= 2,
+        "expected initial L2 summary plus cached reuse"
+    );
+    assert_eq!(summaries[0].payload["reused"], false);
+    assert_eq!(summaries.last().unwrap().payload["reused"], true);
+
+    let last_main = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .expect("final main snapshot");
+    let plan_ref: crate::storage::AssetRef =
+        serde_json::from_value(last_main.payload["context_plan_asset"].clone()).unwrap();
+    let plan_bytes = f
+        .runtime
+        .db(move |s| s.read_asset(&plan_ref))
+        .await
+        .unwrap();
+    let plan = crate::compaction::decode_plan(&plan_bytes).unwrap();
+    assert_eq!(plan.l1.transforms.len(), 1);
+    assert_eq!(plan.l1.transforms[0].target_event_id, small_tool_id);
+    // Confirm the larger tool result B was skipped due to max_transforms, not recent_window.
+    let large_tool_id = history
+        .iter()
+        .filter(|e| e.kind == "tool.result")
+        .nth(1)
+        .expect("large tool.result")
+        .event_id;
+    assert!(
+        plan.l1
+            .skipped
+            .iter()
+            .any(|s| s.target_event_id == large_tool_id
+                && s.reason == crate::compaction::SKIP_MAX_TRANSFORMS),
+        "expected larger tail tool result B to compete and be skipped via max_transforms"
+    );
+    check_frozen_export(&f);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+fn structured_overflow_400() -> (u16, Value) {
+    (
+        400,
+        json!({
+            "error": {
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+                "message": "fixture-overflow"
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn provider_overflow_recovers_once_via_bounded_l2_and_replays() {
+    let f = fixture(
+        vec![
+            structured_overflow_400(),
+            l2_reply("compact summary after provider overflow"),
+            text("recovered response"),
+        ],
+        RuntimeSettings {
+            max_requests: 3,
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for content in ["o".repeat(8_000), "p".repeat(8_000), "recent".into()] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+
+    context_turn(&f, "trigger overflow", false).await;
+
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
+    let history = events(&f).await;
+    let finished = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.finished")
+        .expect("run.finished");
+    assert_eq!(finished.payload["status"], "completed");
+
+    let mains: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .collect();
+    assert_eq!(mains.len(), 2);
+    assert_eq!(mains[0].payload["step_id"], mains[1].payload["step_id"]);
+    assert_eq!(mains[0].payload["input_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(mains[1].payload["input_ids"].as_array().unwrap().len(), 0);
+    assert_eq!(mains[1].payload["projection_version"], 4);
+
+    let failed: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "model.failed")
+        .collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].payload["code"], "context_window_exceeded");
+    assert_eq!(
+        failed[0].payload["snapshot_event_id"],
+        json!(mains[0].event_id)
+    );
+
+    let note = history
+        .iter()
+        .find(|e| e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery")
+        .expect("provider_overflow_recovery audit.note");
+    assert_eq!(
+        note.payload["failed_snapshot_event_id"],
+        json!(mains[0].event_id)
+    );
+    assert_eq!(
+        note.payload["recovery_snapshot_event_id"],
+        json!(mains[1].event_id)
+    );
+    assert!(
+        note.payload["after_body_bytes"].as_u64().unwrap()
+            < note.payload["before_body_bytes"].as_u64().unwrap()
+    );
+    assert!(!controls(&f).await.budget_exhausted);
+    check_frozen_export(&f);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn provider_overflow_ignores_generic_400_without_structured_code() {
+    let f = fixture(
+        vec![(
+            400,
+            json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "prompt is too long: context_length_exceeded"
+                }
+            }),
+        )],
+        RuntimeSettings {
+            max_requests: 3,
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for content in ["o".repeat(8_000), "p".repeat(8_000), "recent".into()] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+
+    context_turn(&f, "generic 400", false).await;
+
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    let history = events(&f).await;
+    assert!(
+        !history
+            .iter()
+            .any(|e| { e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary" })
+    );
+    assert!(!history.iter().any(|e| {
+        e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery"
+    }));
+    let finished = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.finished")
+        .expect("run.finished");
+    assert_eq!(finished.payload["status"], "failed");
+}
+
+#[tokio::test]
+async fn provider_overflow_retries_at_most_once_without_looping() {
+    let f = fixture(
+        vec![
+            structured_overflow_400(),
+            l2_reply("compact summary"),
+            structured_overflow_400(),
+            l2_reply("must not be called"),
+            text("must not be called"),
+        ],
+        RuntimeSettings {
+            max_requests: 6,
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for content in ["o".repeat(8_000), "p".repeat(8_000), "recent".into()] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+
+    context_turn(&f, "persistent overflow", false).await;
+
+    assert_eq!(
+        f.mock.requests.lock().unwrap().len(),
+        3,
+        "must stop after 1 recovery retry (main #1 + summary + main #2)"
+    );
+    let history = events(&f).await;
+    let failed: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "model.failed")
+        .collect();
+    assert_eq!(failed.len(), 2);
+    let finished = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.finished")
+        .expect("run.finished");
+    assert_eq!(finished.payload["status"], "failed");
+    assert_eq!(
+        finished.payload["model_failure_attempt_id"],
+        failed[1].payload["attempt_id"]
+    );
+    check_frozen_export(&f);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn provider_overflow_skips_recovery_when_request_budget_is_insufficient() {
+    let f = fixture(
+        vec![
+            structured_overflow_400(),
+            l2_reply("must not spend last request on summary"),
+        ],
+        RuntimeSettings {
+            max_requests: 2,
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for content in ["o".repeat(8_000), "p".repeat(8_000), "recent".into()] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+
+    context_turn(&f, "tight request cap", false).await;
+
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    let history = events(&f).await;
+    assert!(
+        !history
+            .iter()
+            .any(|e| { e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary" })
+    );
+    let finished = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.finished")
+        .expect("run.finished");
+    assert_eq!(finished.payload["status"], "failed");
+    assert!(!controls(&f).await.budget_exhausted);
+}
+
+#[tokio::test]
+async fn provider_overflow_skips_same_step_candidate_when_coverage_cannot_grow() {
+    let f = fixture(
+        vec![
+            l2_reply("initial same-step summary"),
+            structured_overflow_400(),
+            l2_reply("must not resend identical summary"),
+        ],
+        RuntimeSettings {
+            max_requests: 5,
+            context_budget_tokens: Some(120_000),
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    // Only one message lies outside keep_recent_messages = 2, so snapshot #1
+    // already covers all legal history in this same (run_id, step_id).
+    for content in ["o".repeat(110_000), "recent".into()] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+
+    context_turn(&f, "overflow after full same-step l2", false).await;
+
+    assert_eq!(
+        f.mock.requests.lock().unwrap().len(),
+        2,
+        "must not resend or mark reused a same-step L2 candidate when no new coverage exists"
+    );
+    let history = events(&f).await;
+    assert!(!history.iter().any(|e| {
+        e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery"
+    }));
+    let finished = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.finished")
+        .expect("run.finished");
+    assert_eq!(finished.payload["status"], "failed");
+    assert!(!controls(&f).await.budget_exhausted);
+    check_frozen_export(&f);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() {
+    let f = fixture(
+        vec![
+            calls(&[
+                ("s1", "file.list", json!({"path":"small1","limit":256})),
+                ("s2", "file.list", json!({"path":"small2","limit":256})),
+            ]),
+            text("small done"),
+            l2_reply("pinned prefix with small1 and small2"),
+            text("turn2 done"),
+            calls(&[
+                ("b1", "file.list", json!({"path":"big1","limit":256})),
+                ("b2", "file.list", json!({"path":"big2","limit":256})),
+            ]),
+            text("big listed"),
+            // Turn 4: Pass 1 (pinned) can extend over tiny messages before the
+            // parallel pair, then fails gate because big1+big2 exceed the
+            // 120K summary budget; Pass 2 (unpinned, capped to remaining 1 new
+            // summary) truncates big1 & big2 and succeeds within <= 2 summaries.
+            l2_reply("pass1 pinned extension before blocked pair"),
+            l2_reply("pass2 unpinned summary after truncating big1 and big2"),
+            text("turn4 succeeded without deadlock"),
+        ],
+        RuntimeSettings {
+            max_requests: 4,
+            context_budget_tokens: Some(400_000),
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_max_transforms: 2,
+                l1_min_result_bytes: 2_048,
+                l1_preview_bytes: 2_048,
+                l1_min_savings_bytes: 1_024,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    for (name, count, len) in [
+        ("small1", 40usize, 150usize),
+        ("small2", 40, 150),
+        ("big1", 256, 200),
+        ("big2", 256, 200),
+    ] {
+        let dir = f.workspace.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        for idx in 0..count {
+            std::fs::write(dir.join(format!("{idx:04}-{}", "f".repeat(len))), b"").unwrap();
+        }
+    }
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime.activate();
+
+    // Turn 1: fills both L1 slots (l1_max_transforms = 2) with small1 & small2 (~7 KB each).
+    context_turn(&f, "list small pair", false).await;
+    // Turn 2: lower operator_cap to 175K so L2 summarizes small1 + small2 + a + b.
+    let mut cap175 = f.runtime.live_settings();
+    cap175.context_budget_tokens = Some(175_000);
+    f.runtime.install_runtime_settings(cap175);
+    for content in ["a".repeat(80_000), "b".repeat(70_000), "recent".into()] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    context_turn(&f, "trigger initial l2", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    // Temporarily widen cap for Turn 3 so both ~70 KB parallel tool results fit
+    // while still inside keep_recent_messages = 2.
+    let mut wide = f.runtime.live_settings();
+    wide.context_budget_tokens = Some(400_000);
+    f.runtime.install_runtime_settings(wide);
+    context_turn(&f, "list big pair", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let summaries_before_turn4 = events(&f)
+        .await
+        .into_iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
+        .count();
+
+    // Tighten budget to 130K: each big result (~70 KB) is below tier-0 (~123 KB),
+    // yet together (~140 KB) they exceed both summary_input_budget and strict gate.
+    let mut settings = f.runtime.live_settings();
+    settings.context_budget_tokens = Some(130_000);
+    f.runtime.install_runtime_settings(settings);
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("after-1".into()),
+        )
+        .await
+        .unwrap();
+    context_turn(&f, "after-2", false).await;
+
+    assert!(
+        !controls(&f).await.budget_exhausted,
+        "unpinned L1 fallback must break parallel multi-tool deadlock"
+    );
+    let history = events(&f).await;
+    let turn4_summaries = history
+        .iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
+        .count()
+        - summaries_before_turn4;
+    assert!(
+        (1..=2).contains(&turn4_summaries),
+        "Turn 4 must stay within the max-2 new summary bound, got {turn4_summaries}"
+    );
+    let finished = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.finished")
+        .expect("run.finished");
+    assert_eq!(finished.payload["status"], "completed");
+    let big_ids: std::collections::BTreeSet<Uuid> = history
+        .iter()
+        .filter(|e| e.kind == "tool.result")
+        .skip(2)
+        .map(|e| e.event_id)
+        .collect();
+    assert_eq!(big_ids.len(), 2);
+    let last_main = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .expect("final main snapshot");
+    let plan_ref: crate::storage::AssetRef =
+        serde_json::from_value(last_main.payload["context_plan_asset"].clone()).unwrap();
+    let plan_bytes = f
+        .runtime
+        .db(move |s| s.read_asset(&plan_ref))
+        .await
+        .unwrap();
+    let plan = crate::compaction::decode_plan(&plan_bytes).unwrap();
+    let chosen: std::collections::BTreeSet<Uuid> = plan
+        .l1
+        .transforms
+        .iter()
+        .map(|t| t.target_event_id)
+        .collect();
+    assert_eq!(
+        chosen, big_ids,
+        "fallback must select the two large tail results"
+    );
+    check_frozen_export(&f);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn provider_overflow_allows_l1_only_recovery_at_max_requests_two() {
+    let f = fixture(
+        vec![
+            calls(&[("lst", "file.list", json!({"path":"entries","limit":256}))]),
+            text("listed"),
+            structured_overflow_400(),
+            text("recovered via l1 only"),
+        ],
+        RuntimeSettings {
+            max_requests: 2,
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_min_result_bytes: 2_048,
+                l1_preview_bytes: 2_048,
+                l1_min_savings_bytes: 1_024,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = f.workspace.join("entries");
+    std::fs::create_dir(&dir).unwrap();
+    for idx in 0..80 {
+        std::fs::write(dir.join(format!("{idx:04}-{}", "n".repeat(150))), b"").unwrap();
+    }
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime.activate();
+
+    context_turn(&f, "list entries", false).await;
+    f.runtime
+        .append(f.session, "user.message", old_user_payload("spacer".into()))
+        .await
+        .unwrap();
+    // With max_requests = 2, snapshot #1 leaves remaining_requests == 1, so overflow
+    // recovery skips issuing a new L2 summary and succeeds via an L1-only v3 snapshot.
+    context_turn(&f, "trigger l1-only overflow recovery", false).await;
+
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 4);
+    let history = events(&f).await;
+    assert!(
+        !history
+            .iter()
+            .any(|e| { e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary" })
+    );
+    let last_main = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .expect("recovery main snapshot");
+    assert_eq!(last_main.payload["projection_version"], 3);
+    assert!(history.iter().any(|e| {
+        e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery"
+    }));
+    check_frozen_export(&f);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn provider_overflow_on_wake_reminder_does_not_duplicate_injection() {
+    let f = fixture(
+        vec![
+            calls(&[(
+                "plan-1",
+                "task.plan.set",
+                json!({
+                    "expected_revision": 0,
+                    "items": [{"title": "finish pending item", "status": "pending"}]
+                }),
+            )]),
+            text("first turn stopped early"),
+            // Continuation run woken by tasknode.self_stop receives overflow on snapshot #1.
+            structured_overflow_400(),
+            l2_reply("summary before wake reminder"),
+            calls(&[(
+                "plan-2",
+                "task.plan.set",
+                json!({
+                    "expected_revision": 1,
+                    "items": [{"title": "finish pending item", "status": "done"}]
+                }),
+            )]),
+            text("continuation completed"),
+        ],
+        RuntimeSettings {
+            max_requests: 5,
+            max_steps: 4,
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for content in ["o".repeat(8_000), "p".repeat(8_000)] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+
+    context_turn(&f, "start planned task", false).await;
+
+    let history = events(&f).await;
+    let wake_snapshots: Vec<_> = history
+        .iter()
+        .filter(|e| {
+            e.kind == "request.snapshot" && e.payload["reminder"]["rule_id"] == "tasknode.self_stop"
+        })
+        .collect();
+    assert_eq!(
+        wake_snapshots.len(),
+        1,
+        "only snapshot #1 may carry pre-commit wake reminder metadata"
+    );
+    let note = history
+        .iter()
+        .find(|e| e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery")
+        .expect("provider_overflow_recovery audit.note");
+    assert_eq!(
+        note.payload["failed_snapshot_event_id"],
+        json!(wake_snapshots[0].event_id)
+    );
+    let recovery_id: Uuid =
+        serde_json::from_value(note.payload["recovery_snapshot_event_id"].clone()).unwrap();
+    let recovery = history
+        .iter()
+        .find(|e| e.event_id == recovery_id)
+        .expect("recovery snapshot");
+    assert!(recovery.payload.get("reminder").is_none());
+    assert!(recovery.payload.get("auxiliary_messages_asset").is_none());
+    // Ensure the wire body sent for snapshot #2 includes the committed reminder exactly once.
+    let reminder_count = {
+        let requests = f.mock.requests.lock().unwrap();
+        requests[4]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Plan revision 1 still has unfinished work"))
+            })
+            .count()
+    };
+    assert_eq!(
+        reminder_count, 1,
+        "wake reminder must appear exactly once on recovery"
+    );
+    check_frozen_export(&f);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn l1_pinning_preserves_pass1_l2_summary_insufficient_on_pass2_budget_cap() {
+    // Covers both spent == 1 (max_requests = 2 -> remaining_requests = 1 on Pass 2)
+    // and spent == 2 (C1 + C2 exhausted -> max_new_summaries = 0 on Pass 2 with ample
+    // remaining_requests). Both must preserve `l2_summary_insufficient` (and C2
+    // `extension_retry` when spent == 2) instead of overwriting with
+    // `l2_request_budget_reserved` / `context_window_exceeded`.
+    for (case_name, max_requests, extra_chunks, expected_extension_retry) in [
+        (
+            "spent_1_max_requests_2",
+            2u32,
+            vec!["c".repeat(60_000)],
+            false,
+        ),
+        (
+            "spent_2_c1_plus_c2",
+            6u32,
+            vec!["c".repeat(110_000), "d".repeat(110_000)],
+            true,
+        ),
+    ] {
+        let mut replies = vec![
+            calls(&[("s", "file.list", json!({"path":"small","limit":256}))]),
+            text("small listed"),
+            l2_reply("initial pinned summary"),
+            text("turn2 done"),
+            calls(&[("m", "file.list", json!({"path":"med","limit":256}))]),
+            text("med listed"),
+            l2_reply("pass1 c1 still insufficient"),
+        ];
+        if expected_extension_retry {
+            replies.push(l2_reply("pass1 c2 still insufficient"));
+        }
+        let mut f = fixture(
+            replies,
+            RuntimeSettings {
+                max_requests: 6,
+                compaction: crate::compaction::CompactionSettings {
+                    enabled: true,
+                    l1_enabled: true,
+                    l2_enabled: true,
+                    l1_max_transforms: 1,
+                    l1_min_result_bytes: 2_048,
+                    l1_preview_bytes: 2_048,
+                    l1_min_savings_bytes: 1_024,
+                    l1_keep_recent_messages: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        // Declared 200K window with tools enabled so GateFailure::Window routes
+        // through `(Window, "l2_summary_insufficient") => "l2_summary_insufficient"`.
+        let mut catalog = f.runtime.registry().catalog().clone();
+        let model = catalog
+            .providers
+            .get_mut("legacy")
+            .unwrap()
+            .models
+            .get_mut("default")
+            .unwrap();
+        model.legacy_context = false;
+        model.context_window_source = crate::providers::catalog::ContextWindowSource::Declared;
+        model.context_window = 200_000;
+        model.output_tokens = Some(4_096);
+        model.max_output_tokens = 4_096;
+        model.tools = true;
+        let registry = Arc::new(
+            ProviderRegistry::with_test_lookup(
+                catalog,
+                Arc::new(|_| Some("loopback-test-only".into())),
+            )
+            .unwrap(),
+        );
+        f.runtime.shutdown();
+        f.runtime = RuntimeService::new_configured(
+            f.runtime.store.clone(),
+            f.runtime.tools.clone(),
+            registry,
+            PromptSettings::default(),
+            f.runtime.live_settings(),
+            f.runtime.events.clone(),
+        );
+        f.runtime.recover().await.unwrap();
+        f.runtime.hydrate(f.session).await.unwrap();
+        f.runtime.bind_session_model(f.session).await.unwrap();
+
+        for (name, count) in [("small", 40usize), ("med", 120usize)] {
+            let dir = f.workspace.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            for idx in 0..count {
+                std::fs::write(dir.join(format!("{idx:04}-{}", "f".repeat(150))), b"").unwrap();
+            }
+        }
+        f.runtime.activate();
+
+        // Turn 1: small tool result (~7 KB).
+        context_turn(&f, "list small", false).await;
+        // Turn 2: pin `small` inside L2 covered prefix.
+        for content in [
+            "a".repeat(90_000),
+            "b".repeat(90_000),
+            "x".repeat(30_000),
+            "recent".into(),
+        ] {
+            f.runtime
+                .append(f.session, "user.message", old_user_payload(content))
+                .await
+                .unwrap();
+        }
+        context_turn(&f, "seed l2 pin", false).await;
+        assert!(!controls(&f).await.budget_exhausted, "{case_name}: turn2");
+
+        // Turn 3: larger tool result `med` (~24 KB > ~7 KB) outside covered prefix.
+        context_turn(&f, "list med", false).await;
+        assert!(!controls(&f).await.budget_exhausted, "{case_name}: turn3");
+
+        // Turn 4: add un-summarized chunks + an un-compactable recent message
+        // (180 KB inside keep_recent_messages = 2) so Pass 1 spends 1 or 2 summary
+        // calls and still fails `l2_summary_insufficient`, then Pass 2 hits the
+        // budget cap with `altered_selection == true`.
+        let mut settings = f.runtime.live_settings();
+        settings.max_requests = max_requests;
+        f.runtime.install_runtime_settings(settings);
+        for chunk in extra_chunks {
+            f.runtime
+                .append(f.session, "user.message", old_user_payload(chunk))
+                .await
+                .unwrap();
+        }
+        f.runtime
+            .append(
+                f.session,
+                "user.message",
+                old_user_payload("r".repeat(180_000)),
+            )
+            .await
+            .unwrap();
+        context_turn(&f, "impossible recent", false).await;
+
+        let history = events(&f).await;
+        let blocked = history
+            .iter()
+            .rev()
+            .find(|e| e.kind == "audit.note" && e.payload["action"] == "context_blocked")
+            .unwrap_or_else(|| panic!("{case_name}: expected context_blocked"));
+        assert_eq!(
+            blocked.payload["reason"], "l2_summary_insufficient",
+            "{case_name}: blocked={}",
+            blocked.payload
+        );
+        if expected_extension_retry {
+            assert_eq!(
+                blocked.payload["detail"]["l2"]["extension_retry"]["attempted"], true,
+                "{case_name}: must preserve Pass 1 C2 extension_retry audit: {}",
+                blocked.payload
+            );
+        }
+        let finished = history
+            .iter()
+            .rev()
+            .find(|e| e.kind == "run.finished")
+            .expect("run.finished");
+        assert_eq!(
+            finished.payload["reason"], "l2_summary_insufficient",
+            "{case_name}: Window gate must preserve l2_summary_insufficient on run.finished"
+        );
+    }
 }

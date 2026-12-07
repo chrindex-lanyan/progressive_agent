@@ -6,7 +6,7 @@ use crate::{
         EditableSettings, HarnessReadOnly, HarnessSettings, HarnessSettingsFile, HarnessSource,
         HarnessStartup, SETTINGS_FILE, SETTINGS_VERSION, overridden_sections, same_tools, schema,
     },
-    image_uploads, pdf_preview,
+    image_uploads,
     provider_settings::{CatalogSource, ProviderSettings},
     providers::catalog::ProviderCatalog,
     providers::chat::{ChatClient, ProviderConfig},
@@ -27,6 +27,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod attachment_grants;
+#[cfg(target_os = "linux")]
+mod workbench_asset_download;
 
 pub struct Core {
     clients: Arc<Mutex<ClientRegistry>>,
@@ -37,7 +39,6 @@ pub struct Core {
     // Client-private events must never enter the session-wide fan-out channel.
     client_events: broadcast::Sender<wire::CoreEvent>,
     history_access: Arc<crate::history_access::HistoryAccess>,
-    office_preview: OnceLock<Option<pdf_preview::OfficeConverter>>,
     // Compatibility startup baseline for directly hosted ingress (not overlays).
     team_enabled_by_default: bool,
     team_runs: Arc<ActiveRunRegistry>,
@@ -61,6 +62,10 @@ pub struct Core {
     workspace: OnceLock<WorkspaceState>,
     /// Host-reported ingress lifecycle; metadata is never supplied by the WebUI.
     plugins: OnceLock<PluginStatusState>,
+    /// Local manifest-driven plugin registry and per-plugin config owner.
+    plugin_registry: OnceLock<Arc<crate::plugin_registry::PluginRegistry>>,
+    /// Optional in-process multi-plugin supervisor for non-builtin plugins.
+    plugin_supervisor: OnceLock<Arc<crate::plugin_supervisor::PluginSupervisor>>,
     harness_write: tokio::sync::Mutex<()>,
 }
 
@@ -419,6 +424,14 @@ pub(crate) fn render_ingress_settings_view(
     }))
 }
 
+fn ingress_revision_conflict(current: crate::ingress_settings::IngressRevision) -> RpcError {
+    RpcError::new(wire::CONFLICT, "ingress settings revision mismatch").with_data(json!({
+        "code": "ingress_settings_revision_mismatch",
+        "current_revision": current.number(),
+        "current_revision_token": current,
+    }))
+}
+
 pub(crate) fn map_ingress_save_error(error: crate::ingress_settings::SaveError) -> RpcError {
     match error {
         crate::ingress_settings::SaveError::Invalid(error) => {
@@ -428,12 +441,7 @@ pub(crate) fn map_ingress_save_error(error: crate::ingress_settings::SaveError) 
                 "code": error.code(),
             }))
         }
-        crate::ingress_settings::SaveError::Conflict(current) => {
-            RpcError::new(wire::CONFLICT, "ingress settings revision mismatch").with_data(json!({
-                "code": "ingress_settings_revision_mismatch",
-                "current_revision": current,
-            }))
-        }
+        crate::ingress_settings::SaveError::Conflict(current) => ingress_revision_conflict(current),
         crate::ingress_settings::SaveError::File(_) => RpcError::new(
             wire::STORAGE_ERROR,
             "ingress settings could not be persisted",
@@ -444,10 +452,7 @@ pub(crate) fn map_ingress_save_error(error: crate::ingress_settings::SaveError) 
 pub(crate) fn map_ingress_reset_error(error: crate::ingress_settings::ResetError) -> RpcError {
     match error {
         crate::ingress_settings::ResetError::Conflict(current) => {
-            RpcError::new(wire::CONFLICT, "ingress settings revision mismatch").with_data(json!({
-                "code": "ingress_settings_revision_mismatch",
-                "current_revision": current,
-            }))
+            ingress_revision_conflict(current)
         }
         crate::ingress_settings::ResetError::File(_) => {
             RpcError::new(wire::STORAGE_ERROR, "ingress settings could not be reset")
@@ -490,7 +495,6 @@ impl Core {
             events,
             client_events,
             history_access,
-            office_preview: OnceLock::new(),
             team_enabled_by_default,
             team_runs,
             team_recovery_ok: AtomicBool::new(false),
@@ -507,25 +511,11 @@ impl Core {
             ingress_settings: OnceLock::new(),
             workspace: OnceLock::new(),
             plugins: OnceLock::new(),
+            plugin_registry: OnceLock::new(),
+            plugin_supervisor: OnceLock::new(),
             harness_write: tokio::sync::Mutex::new(()),
         })
     }
-    /// Freezes optional administrator-provided Office conversion at startup.
-    pub fn configure_office_preview(
-        &self,
-        workspace: &std::path::Path,
-        data_dir: &std::path::Path,
-    ) -> Result<(), RpcError> {
-        if self.initialized.load(Ordering::Acquire) {
-            return Err(RpcError::new(wire::CONFLICT, "Core is already initialized"));
-        }
-        self.office_preview
-            .set(pdf_preview::OfficeConverter::from_environment(
-                workspace, data_dir,
-            ))
-            .map_err(|_| RpcError::new(wire::CONFLICT, "Office preview is already configured"))
-    }
-
     /// Installs the startup-only, sanitized ingress description. It carries no
     /// argument or environment values and is never hot-reloadable.
     pub fn configure_ingress(&self, info: IngressInfo) -> Result<(), RpcError> {
@@ -541,6 +531,74 @@ impl Core {
                 snapshot: Mutex::new(PluginSnapshot::default()),
             })
             .map_err(|_| RpcError::new(wire::CONFLICT, "plugin status is already configured"))
+    }
+
+    pub fn configure_plugin_registry(
+        &self,
+        registry: Arc<crate::plugin_registry::PluginRegistry>,
+    ) -> Result<(), RpcError> {
+        self.plugin_registry
+            .set(registry)
+            .map_err(|_| RpcError::new(wire::CONFLICT, "plugin registry is already configured"))
+    }
+
+    pub fn configure_plugin_supervisor(
+        &self,
+        supervisor: Arc<crate::plugin_supervisor::PluginSupervisor>,
+    ) -> Result<(), RpcError> {
+        let _ = self.plugin_registry.set(Arc::clone(supervisor.registry()));
+        self.plugin_supervisor
+            .set(supervisor)
+            .map_err(|_| RpcError::new(wire::CONFLICT, "plugin supervisor is already configured"))
+    }
+
+    fn plugin_runtime_snapshot(&self) -> crate::plugin_registry::RuntimeSnapshot {
+        let ingress = self.ingress.get();
+        let (state, restart_attempt, restart_supported) = match self.plugins.get() {
+            Some(status) => {
+                let guard = status.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                (Some(guard.state.to_string()), guard.restart_attempt, true)
+            }
+            None => (None, 0, false),
+        };
+        crate::plugin_registry::RuntimeSnapshot {
+            ingress_name: ingress.map(|info| info.name.clone()),
+            ingress_command: ingress
+                .and_then(|info| info.command.as_ref())
+                .map(|path| path.to_string_lossy().into_owned()),
+            ingress_args_count: ingress.map_or(0, |info| info.args_count),
+            ingress_cwd: ingress
+                .and_then(|info| info.cwd.as_ref())
+                .map(|path| path.to_string_lossy().into_owned()),
+            ingress_env_allowlist: ingress
+                .map(|info| info.env_allowlist.clone())
+                .unwrap_or_default(),
+            ingress_state: state,
+            restart_attempt,
+            restart_supported,
+            bundled_dir: crate::plugin_registry::default_bundled_plugins_dir(),
+            supervised: false,
+            managed: std::collections::HashMap::new(),
+        }
+    }
+
+    async fn dispatch_plugin_registry(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let snapshot = self.plugin_runtime_snapshot();
+        if let Some(supervisor) = self.plugin_supervisor.get() {
+            return supervisor.dispatch_rpc(method, params, snapshot).await;
+        }
+        let registry = self
+            .plugin_registry
+            .get()
+            .cloned()
+            .ok_or_else(|| RpcError::new(wire::NOT_READY, "plugin registry is unavailable"))?;
+        tokio::task::spawn_blocking(move || registry.dispatch_rpc(method, params, &snapshot))
+            .await
+            .map_err(|_| RpcError::new(wire::STORAGE_ERROR, "plugin registry task failed"))?
     }
 
     /// Called only after the owned Host validates a real plugin.ready handshake.
@@ -678,11 +736,22 @@ impl Core {
         limits: crate::kb::KbLimits,
         protected_roots: Vec<std::path::PathBuf>,
     ) -> Result<(), RpcError> {
-        let kb = crate::kb::KbService::new(
+        self.configure_kb_with_host(workspace_dir, limits, protected_roots, None)
+    }
+
+    pub fn configure_kb_with_host(
+        &self,
+        workspace_dir: std::path::PathBuf,
+        limits: crate::kb::KbLimits,
+        protected_roots: Vec<std::path::PathBuf>,
+        host: Option<Storage>,
+    ) -> Result<(), RpcError> {
+        let kb = crate::kb::KbService::with_host_global(
             self.storage.clone(),
             workspace_dir,
             limits,
             protected_roots,
+            host,
         )?;
         let kb = Arc::new(kb);
         self.kb
@@ -1175,7 +1244,7 @@ impl Core {
     ) -> Result<crate::team::TeamRecoveryReport, RpcError> {
         let process_epoch = self.process_epoch.clone();
         let report = self
-            .with_team_store(move |store| store.recover_team_dispatches(&process_epoch))
+            .with_store(move |store| store.recover_team_dispatches(&process_epoch))
             .await?;
         self.team_recovery_ok.store(true, Ordering::Release);
         Ok(report)
@@ -1418,16 +1487,9 @@ impl Core {
             let remaining = timeout.saturating_sub(start.elapsed());
             if !coordinator.shutdown(remaining).await {
                 log::warn!(
-                    "team coordinator provider drain exceeded shutdown budget; active rows remain for recovery"
+                    "team coordinator drain exceeded shutdown budget; active rows remain for recovery"
                 );
             }
-        }
-        if !self
-            .history_access
-            .drain_pdf_previews(timeout.saturating_sub(start.elapsed()))
-            .await
-        {
-            log::warn!("PDF preview cleanup exceeded shutdown budget");
         }
         if !self
             .history_access
@@ -1435,6 +1497,9 @@ impl Core {
             .await
         {
             log::warn!("image upload workers did not settle before the shutdown budget expired");
+        }
+        if let Some(supervisor) = self.plugin_supervisor.get() {
+            supervisor.shutdown().await;
         }
         if let Some(exports) = self.exports.get()
             && !exports.drain(timeout.saturating_sub(start.elapsed())).await
@@ -1496,6 +1561,19 @@ impl Core {
         self.begin_shutdown();
     }
 
+    pub(crate) fn bind_workbench_route(&self, workspace: Uuid) -> Result<(), RpcError> {
+        if workspace.is_nil()
+            || *self
+                .history_access
+                .workbench_route
+                .get_or_init(|| workspace)
+                != workspace
+        {
+            return Err(RpcError::invalid_params("worker workspace route changed"));
+        }
+        Ok(())
+    }
+
     /// Install the host-owned settings source before a managed worker activates.
     pub(crate) fn install_workbench_settings(
         &self,
@@ -1510,9 +1588,9 @@ impl Core {
             .ok_or_else(|| RpcError::new(wire::NOT_READY, "model runtime is not configured"))
     }
 
-    /// Team persistence is synchronous SQLite work on the blocking pool; no
+    /// Persistence is synchronous SQLite work on the blocking pool; no
     /// Store lock is ever held across a provider request.
-    async fn with_team_store<T, F>(&self, work: F) -> Result<T, RpcError>
+    async fn with_store<T, F>(&self, work: F) -> Result<T, RpcError>
     where
         T: Send + 'static,
         F: FnOnce(&mut Storage) -> Result<T, RpcError> + Send + 'static,
@@ -1548,7 +1626,7 @@ impl Core {
         } = finalization;
         let runs = self.team_runs.clone();
         let result = self
-            .with_team_store(move |store| {
+            .with_store(move |store| {
                 runs.with_terminal_gate(|| {
                     if let Some(progress) = progress.as_ref() {
                         store.complete_member_run_progress(
@@ -1603,7 +1681,7 @@ impl Core {
         } = finalization;
         let runs = self.team_runs.clone();
         let result = self
-            .with_team_store(move |store| {
+            .with_store(move |store| {
                 runs.with_terminal_gate(|| {
                     if let Some(progress) = progress.as_ref() {
                         store.fail_member_run_progress(
@@ -1672,7 +1750,7 @@ impl Core {
         finish_reason: String,
     ) -> Result<bool, RpcError> {
         let runs = self.team_runs.clone();
-        self.with_team_store(move |store| {
+        self.with_store(move |store| {
             runs.with_terminal_gate(|| {
                 store.record_late_success(session, run_id, member_id, &output, &finish_reason)
             })
@@ -1689,7 +1767,7 @@ impl Core {
         code: String,
     ) -> Result<bool, RpcError> {
         let runs = self.team_runs.clone();
-        self.with_team_store(move |store| {
+        self.with_store(move |store| {
             runs.with_terminal_gate(|| {
                 store.record_late_failure(session, run_id, member_id, &kind, &code)
             })
@@ -2005,12 +2083,6 @@ impl Core {
             .await)
     }
 
-    #[cfg(test)]
-    async fn envelope(&self, input: Value, subject: &str) -> Value {
-        self.envelope_with_access(input, subject, false, self.team_enabled_by_default)
-            .await
-    }
-
     async fn envelope_with_access(
         &self,
         input: Value,
@@ -2023,15 +2095,6 @@ impl Core {
                 return wire::failure(
                     Value::Null,
                     RpcError::new(-32600, "batch must contain 1..64 requests"),
-                );
-            }
-            if items
-                .iter()
-                .any(|item| item["method"].as_str().is_some_and(pdf_preview::is_method))
-            {
-                return wire::failure(
-                    Value::Null,
-                    RpcError::invalid_params("PDF preview RPCs require a single request"),
                 );
             }
             let mut output = Vec::new();
@@ -2066,16 +2129,14 @@ impl Core {
         }
         let id = input.get("id").cloned();
         let method = input["method"].as_str().expect("validated method");
-        if id.as_ref().is_none_or(Value::is_null) && pdf_preview::is_method(method) {
-            return None;
-        }
         let result = self
-            .business_with_session_defaults(
+            .business_request(
                 method,
                 input.get("params").cloned().unwrap_or_else(|| json!({})),
                 subject,
                 operator,
                 team_enabled_by_default,
+                id.as_ref(),
             )
             .await;
         if result
@@ -2158,7 +2219,7 @@ impl Core {
                     return Ok(json!({"revoked":true,"grant":grant,"target":grant.target}));
                 }
                 let request: HistoryGrantArgs = object(params)?;
-                if request.lifetime.as_deref() != Some("session") || request.target != "session_history"
+                if request.selected.is_some() || request.lifetime.as_deref() != Some("session") || request.target != "session_history"
                     || request.scopes != ["read"] || request.source_workspace_id.is_some() || request.operation_id.is_some() || request.confirm.is_some()
                 { return Err(RpcError::invalid_params("session lifetime permits only same-workspace session_history read")); }
                 let workspace = store.get_session(request.consumer_session_id)?.workspace_id;
@@ -2171,7 +2232,10 @@ impl Core {
             // guard. A lifecycle fence invalidates this prepared generation.
             let prepared = if method == "grant.grant" && matches!(params["target"].as_str(), Some("session_history" | "session_artifacts")) {
                 if !history_ready { return Err(RpcError::new(wire::NOT_READY, "runtime is unavailable")); }
-                let args: HistoryGrantArgs = object(params.clone())?;
+                if params.get("selected").is_some_and(Value::is_null) {
+                    return Err(RpcError::invalid_params("selected must identify one asset"));
+                }
+                let mut args: HistoryGrantArgs = object(params.clone())?;
                 if !matches!(args.target.as_str(), "session_history" | "session_artifacts") || args.scopes.is_empty()
                     || args.scopes.iter().any(|scope| scope != "read")
                     || args.consumer_session_id == args.source_session_id {
@@ -2195,6 +2259,12 @@ impl Core {
                 }
                 store.validate_history_grant_source(args.consumer_session_id, workspace)?;
                 store.validate_history_grant_source(args.source_session_id, source_workspace)?;
+                if let Some(item) = &mut args.selected {
+                    if args.target != "session_artifacts" || args.source_workspace_id.is_some() {
+                        return Err(RpcError::invalid_params("selected assets require a same-workspace model artifact grant"));
+                    }
+                    item.verify(&store, args.source_session_id, &|| history.check_document_grant_generation(generation, &[args.consumer_session_id,args.source_session_id]))?;
+                }
                 Some((args,creator,workspace,generation))
             } else { None };
             let prepared_root = if method == "grant.grant" && params["target"] == "workspace_root" {
@@ -2255,8 +2325,8 @@ impl Core {
                     return Err(RpcError::new(wire::NOT_READY, "model KB is unavailable"));
                 }
                 let args: ModelKbGrantArgs = object(params.clone())?;
-                if args.target != crate::history_access::MODEL_KB_TARGET || (args.scopes != ["read"] && args.scopes != ["write"]) {
-                    return Err(RpcError::invalid_params("model global KB requires a separate read or write grant"));
+                if args.target != crate::history_access::MODEL_KB_TARGET || args.scopes != ["write"] {
+                    return Err(RpcError::invalid_params("model global KB read is implicit; proposal grants require scopes [\"write\"]"));
                 }
                 let creator = client.ok_or_else(|| RpcError::invalid_params("model KB grants require an authenticated client"))?;
                 let generation = history.prepare_generation()?;
@@ -2265,9 +2335,9 @@ impl Core {
                 let workspace = store.get_session(args.consumer_session_id)?.workspace_id;
                 store.validate_history_grant_source(args.consumer_session_id, workspace)?;
                 let source = crate::history_access::GlobalKbSource {
-                    global_scope_id: store.kb_scope_id(crate::kb::KbScope::Global)?,
+                    global_scope_id: store.effective_global_kb_id()?,
                 };
-                Some((creator, workspace, args.consumer_session_id, source, generation, args.scopes == ["write"]))
+                Some((creator, workspace, args.consumer_session_id, source, generation))
             } else { None };
             let registry = clients.lock().map_err(|_| internal())?;
             if stopping.load(Ordering::Acquire) { return Err(RpcError::new(wire::NOT_READY, "core is stopping")); }
@@ -2287,9 +2357,8 @@ impl Core {
             if let Some((binding,operation))=prepared_kb_source {
                 return kb.as_ref().ok_or_else(internal)?.issue_source_grant(&subject,binding,operation);
             }
-            if let Some((creator, workspace, consumer, source, generation, write)) = prepared_model_kb {
-                let grant = if write { history.grant_model_global_kb_write(creator, workspace, consumer, source, generation)? }
-                    else { history.grant_model_global_kb(creator, workspace, consumer, source, generation)? };
+            if let Some((creator, workspace, consumer, source, generation)) = prepared_model_kb {
+                let grant = history.grant_model_global_kb_write(creator, workspace, consumer, source, generation)?;
                 return Ok(json!({"grants":[grant],"target":crate::history_access::MODEL_KB_TARGET}));
             }
             if let Some((creator,workspace,consumer,root,generation)) = prepared_root {
@@ -2298,7 +2367,10 @@ impl Core {
             }
             if let Some((args,creator,workspace,generation)) = prepared {
                 let target = if args.target == "session_artifacts" { crate::history_access::ReadTarget::SessionArtifacts } else { crate::history_access::ReadTarget::SessionHistory };
-                let permission = crate::history_access::SourcePermission::in_workspace(args.source_session_id,target,args.source_workspace_id.unwrap_or(workspace),workspace);
+                let mut permission = crate::history_access::SourcePermission::in_workspace(args.source_session_id,target,args.source_workspace_id.unwrap_or(workspace),workspace);
+                if let crate::history_access::SourcePermission::Session(source) = &mut permission {
+                    source.selected = args.selected;
+                }
                 let grant = if let Some(operation_id) = args.operation_id {
                     history.grant_cross_for(creator,workspace,args.consumer_session_id,permission,operation_id,generation)?
                 } else {
@@ -2396,19 +2468,6 @@ impl Core {
         Ok(())
     }
 
-    fn check_preview_client(&self, clients: &ClientRegistry, client: Uuid) -> Result<(), RpcError> {
-        if self.stopping.load(Ordering::Acquire) {
-            return Err(pdf_preview::cancelled());
-        }
-        if clients.owner_of(client).is_none() {
-            return Err(RpcError::new(
-                wire::CLIENT_CLOSED,
-                "client reference is closed",
-            ));
-        }
-        Ok(())
-    }
-
     #[cfg(test)]
     async fn business_with_subject(
         &self,
@@ -2428,23 +2487,25 @@ impl Core {
         subject: &str,
         operator: bool,
     ) -> Result<Value, RpcError> {
-        self.business_with_session_defaults(
+        self.business_request(
             method,
             params,
             subject,
             operator,
             self.team_enabled_by_default,
+            None,
         )
         .await
     }
 
-    async fn business_with_session_defaults(
+    async fn business_request(
         &self,
         method: &str,
         params: Value,
         subject: &str,
         operator: bool,
         team_enabled_by_default: bool,
+        request_id: Option<&Value>,
     ) -> Result<Value, RpcError> {
         if method.starts_with("grant.") || method == "ssh.connections.list" {
             return self
@@ -2547,19 +2608,26 @@ impl Core {
                     "team.task.list",
                     "team.task.claim_next",
                     "team.board.list",
+                    "team.board.pages",
                     "team.board.acquire",
                     "team.board.put",
                     "team.board.release",
                     "team.board.history",
+                    "session.blackboard.list",
                     "session.plan.get",
                     "tasknode.list",
                     "tasknode.reminder.configure",
                 ];
                 if operator {
-                    capabilities.extend(["team.mode.set", "tool.verification.acknowledge"]);
+                    capabilities.extend([
+                        "team.mode.set",
+                        "tool.verification.acknowledge",
+                        "session.disk_usage",
+                        document_uploads::SOURCE,
+                    ]);
                 }
                 if operator && Self::observation_client(&self.clients, subject).is_ok() {
-                    capabilities.push(team_observation::METHOD);
+                    capabilities.extend([team_observation::METHOD, "team.member.observe.steps"]);
                 }
                 // System.info-only admission capability; the base team
                 // capability set and schema remain unchanged.
@@ -2602,8 +2670,10 @@ impl Core {
                         capabilities.extend(["session.title.set", "session.permission.set"]);
                         capabilities.push("grant.session_history.session_lifetime");
                         capabilities.push(attachment_grants::CAPABILITY);
+                        capabilities.push(attachment_grants::ASSETS);
                     }
                     capabilities.push("grant.session_artifacts");
+                    capabilities.push("grant.session_artifacts.selected");
                     capabilities.push("grant.cross_workspace");
                     if self.kb.get().is_some() {
                         capabilities.push("grant.model_global_kb");
@@ -2638,20 +2708,14 @@ impl Core {
                     // validates this RPC, so advertise the pair together.
                     capabilities.extend(["plugin.status", "plugin.restart"]);
                 }
+                if self.plugin_registry.get().is_some() {
+                    capabilities.extend(crate::plugin_registry::CAPABILITIES);
+                }
+                if self.plugin_supervisor.get().is_some() {
+                    capabilities.extend(crate::plugin_registry::SUPERVISOR_CAPABILITIES);
+                }
                 if self.runtime.get().is_some() {
                     capabilities.push("session.transcript.artifacts");
-                }
-                if pdf_preview::available_async().await {
-                    let office_ready = self.office_preview.get().is_some_and(Option::is_some);
-                    capabilities.extend([pdf_preview::INPUT_PREVIEW, pdf_preview::CANCEL]);
-                    result["input_document_preview"] =
-                        pdf_preview::input_preview_capabilities(office_ready);
-                    if self.runtime.get().is_some() {
-                        capabilities.push(pdf_preview::PREVIEW);
-                        if office_ready {
-                            capabilities.push(pdf_preview::OFFICE_PREVIEW);
-                        }
-                    }
                 }
                 if cfg!(target_os = "linux") && self.runtime.get().is_some() {
                     capabilities.push("session.input.images");
@@ -2800,6 +2864,38 @@ impl Core {
                 object::<Empty>(params)?;
                 self.plugin_status()
             }
+            "plugin.list" => self.dispatch_plugin_registry("plugin.list", params).await,
+            "plugin.get" => self.dispatch_plugin_registry("plugin.get", params).await,
+            "plugin.inspect" => {
+                self.dispatch_plugin_registry("plugin.inspect", params)
+                    .await
+            }
+            "plugin.install" => {
+                self.dispatch_plugin_registry("plugin.install", params)
+                    .await
+            }
+            "plugin.uninstall" => {
+                self.dispatch_plugin_registry("plugin.uninstall", params)
+                    .await
+            }
+            "plugin.enable" => self.dispatch_plugin_registry("plugin.enable", params).await,
+            "plugin.disable" => {
+                self.dispatch_plugin_registry("plugin.disable", params)
+                    .await
+            }
+            "plugin.update" => self.dispatch_plugin_registry("plugin.update", params).await,
+            "plugin.config.get" => {
+                self.dispatch_plugin_registry("plugin.config.get", params)
+                    .await
+            }
+            "plugin.config.set" => {
+                self.dispatch_plugin_registry("plugin.config.set", params)
+                    .await
+            }
+            "plugin.start" => self.dispatch_plugin_registry("plugin.start", params).await,
+            "plugin.stop" => self.dispatch_plugin_registry("plugin.stop", params).await,
+            "plugin.reload" => self.dispatch_plugin_registry("plugin.reload", params).await,
+            "plugin.logs" => self.dispatch_plugin_registry("plugin.logs", params).await,
             "plugin.restart" => {
                 // Strict shape: no extra fields, no false, no missing confirm.
                 let args: ExplicitPluginRestart = object(params)?;
@@ -2873,7 +2969,7 @@ impl Core {
                 }
                 if method == "workspace.get" {
                     object::<Empty>(params)?;
-                    let workspace = self.with_team_store(|store| store.workspace_info()).await?;
+                    let workspace = self.with_store(|store| store.workspace_info()).await?;
                     let running_session_ids = self
                         .runtime
                         .get()
@@ -2881,7 +2977,7 @@ impl Core {
                     Ok(json!({"workspace":workspace,"running_session_ids":running_session_ids}))
                 } else {
                     let args: ListWorkspaces = object(params)?;
-                    self.with_team_store(move |store| {
+                    self.with_store(move |store| {
                         let lifecycle = match args.lifecycle.as_deref().unwrap_or("active") {
                             "all" => None,
                             value => Some(value),
@@ -2911,7 +3007,7 @@ impl Core {
                 let access = self.history_access.clone();
                 let actor = subject.to_owned();
                 let (response, changed) = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         let transition = store.change_workspace(args, archived, &actor)?;
                         if transition.changed {
                             if let Some(runtime) = runtime {
@@ -3168,15 +3264,31 @@ impl Core {
                     _ => owner.cancel(request),
                 }
             }
+            document_uploads::SOURCE => {
+                if !operator {
+                    return Err(RpcError::new(
+                        wire::NOT_FOUND,
+                        "document source unavailable",
+                    ));
+                }
+                let source = object(params)?;
+                self.with_store(move |store| store.session_document_source(source))
+                    .await
+            }
             document_uploads::PAGE => {
                 let args = object::<crate::storage::input_documents::DocumentsPage>(params)?;
-                self.with_team_store(move |store| store.input_documents_page(args))
+                self.with_store(move |store| store.input_documents_page(args))
                     .await
             }
             attachment_grants::CREATE
             | attachment_grants::LIST
             | attachment_grants::REVOKE
-            | attachment_grants::READ => {
+            | attachment_grants::READ
+            | attachment_grants::ASSET_CREATE
+            | attachment_grants::ASSET_LIST
+            | attachment_grants::ASSET_REVOKE
+            | attachment_grants::ASSET_READ
+            | attachment_grants::SOURCES => {
                 self.document_grant_rpc(method, params, subject, operator)
                     .await
             }
@@ -3194,7 +3306,7 @@ impl Core {
                 }
                 self.history_access
                     .start_image_upload_sweeper(self.stopping.clone());
-                self.with_team_store(move |store| {
+                self.with_store(move |store| {
                     let (session, upload) = (args.session_id, args.upload_id);
                     store.require_image_upload_session(session)?;
                     owner.begin_document(args, max_bytes, || {
@@ -3220,10 +3332,7 @@ impl Core {
                     .document()
                     .validate()?;
                 match method {
-                    document_uploads::FINISH => {
-                        let (tools, workspace) = self.runtime()?.document_upload_validator()?;
-                        owner.finish_document(request, tools, workspace).await
-                    }
+                    document_uploads::FINISH => owner.finish(request).await,
                     document_uploads::STATUS => owner.status(request),
                     _ => owner.cancel(request),
                 }
@@ -3289,18 +3398,21 @@ impl Core {
             }
             "session.metadata" => {
                 let args: SessionId = object(params)?;
-                let store = self.storage.clone();
-                tokio::task::spawn_blocking(move || {
-                    serde_json::to_value(
-                        store
-                            .lock()
-                            .map_err(|_| internal())?
-                            .session_metadata(args.session_id)?,
-                    )
-                    .map_err(|_| internal())
+                self.with_store(move |store| {
+                    let metadata = store.session_metadata(args.session_id)?;
+                    let (archived_at, retention) = store.archive_fields(
+                        args.session_id,
+                        metadata.lifecycle,
+                        chrono::Utc::now(),
+                    )?;
+                    let mut value = serde_json::to_value(metadata).map_err(|_| internal())?;
+                    if let Some(at) = archived_at {
+                        value["archived_at"] = json!(at);
+                        value["retention"] = json!(retention);
+                    }
+                    Ok(value)
                 })
                 .await
-                .map_err(|_| internal())?
             }
             "session.state" => {
                 let args: ReadSessionState = object(params)?;
@@ -3394,70 +3506,6 @@ impl Core {
                     .status(args.session_id, args.operation_id)
                     .await
             }
-            pdf_preview::PREVIEW | pdf_preview::OFFICE_PREVIEW | pdf_preview::INPUT_PREVIEW => {
-                let request = match method {
-                    pdf_preview::INPUT_PREVIEW => {
-                        object::<pdf_preview::InputDocumentPreviewArgs>(params)?.request()?
-                    }
-                    pdf_preview::OFFICE_PREVIEW => object::<pdf_preview::PreviewArgs>(params)?
-                        .request(pdf_preview::PreviewKind::Office)?,
-                    _ => object::<pdf_preview::PreviewArgs>(params)?
-                        .request(pdf_preview::PreviewKind::Pdf)?,
-                };
-                let client = Uuid::parse_str(subject).map_err(|_| {
-                    RpcError::new(
-                        wire::CLIENT_CLOSED,
-                        "document preview requires a registered client",
-                    )
-                })?;
-                if !pdf_preview::available_async().await
-                    || (method != pdf_preview::INPUT_PREVIEW && self.runtime.get().is_none())
-                {
-                    return Err(pdf_preview::unavailable());
-                }
-                let office = self.office_preview.get().and_then(Option::as_ref);
-                let converter = match method {
-                    pdf_preview::OFFICE_PREVIEW => {
-                        Some(office.ok_or_else(pdf_preview::office_unavailable)?.clone())
-                    }
-                    pdf_preview::INPUT_PREVIEW => office.cloned(),
-                    _ => None,
-                };
-                let lease = {
-                    // Client close and ingress reclamation lock clients before lifecycle.
-                    let clients = self.clients.lock().map_err(|_| internal())?;
-                    self.check_preview_client(&clients, client)?;
-                    self.history_access
-                        .begin_preview(client, &request, converter.is_some())?
-                };
-                let (lease, _workspace, result) =
-                    pdf_preview::render(self.storage.clone(), request, lease, converter).await?;
-                {
-                    let clients = self.clients.lock().map_err(|_| internal())?;
-                    self.check_preview_client(&clients, client)?;
-                    lease.finish()?;
-                }
-                Ok(result)
-            }
-            pdf_preview::CANCEL => {
-                let args: pdf_preview::CancelArgs = object(params)?;
-                if args.preview_id.is_nil() {
-                    return Err(RpcError::invalid_params("non-nil PDF preview id required"));
-                }
-                let client = Uuid::parse_str(subject).map_err(|_| {
-                    RpcError::new(
-                        wire::CLIENT_CLOSED,
-                        "PDF preview requires a registered client",
-                    )
-                })?;
-                let cancellation = {
-                    let clients = self.clients.lock().map_err(|_| internal())?;
-                    self.check_preview_client(&clients, client)?;
-                    self.history_access
-                        .cancel_pdf_preview(client, args.preview_id)?
-                };
-                Ok(json!({"cancelled": cancellation.wait().await?}))
-            }
             "session.asset" => {
                 use base64::Engine;
                 let args: ReadAsset = object(params)?;
@@ -3482,15 +3530,32 @@ impl Core {
                 }
                 let store = self.storage.clone();
                 tokio::task::spawn_blocking(move || {
-                    let store=store.lock().map_err(|_|internal())?;
-                    store.get_session(args.session_id)?;
-                    store.check_input_document_asset_scope(args.session_id, &args.reference)?;
-                    let bytes=store.read_requested_asset(&args.reference)?;
-                    let offset=args.offset.unwrap_or(0);
-                    if offset>bytes.len() as u64 { return Err(RpcError::invalid_params("asset offset is outside content")); }
-                    let end=(offset as usize).saturating_add(limit).min(bytes.len());
-                    Ok(json!({"data_base64":base64::engine::general_purpose::STANDARD.encode(&bytes[offset as usize..end]),"next_offset":end,"eof":end==bytes.len(),"bytes":bytes.len()}))
-                }).await.map_err(|_|internal())?
+                    let authorize = |store: &Storage| {
+                        store.get_session(args.session_id)?;
+                        store.check_input_document_asset_scope(args.session_id, &args.reference)
+                    };
+                    let assets = {
+                        let store = store.lock().map_err(|_| internal())?;
+                        authorize(&store)?;
+                        store.workspace_assets()
+                    };
+                    let offset = args.offset.unwrap_or(0);
+                    let page = assets.requested_page(&args.reference, offset, limit);
+                    {
+                        // While the lock was released the asset may have become
+                        // a registered document, or the session may have retired.
+                        let store = store.lock().map_err(|_| internal())?;
+                        authorize(&store)?;
+                    }
+                    let (page, bytes) = page?;
+                    let end = offset + page.len() as u64;
+                    Ok(
+                        json!({"data_base64":base64::engine::general_purpose::STANDARD.encode(page),
+                        "next_offset":end,"eof":end==bytes,"bytes":bytes}),
+                    )
+                })
+                .await
+                .map_err(|_| internal())?
             }
             "session.replay" => {
                 let args: SessionId = object(params)?;
@@ -3603,7 +3668,7 @@ impl Core {
                 let args: ListTeamCompletions = object(params)?;
                 let limit = args.limit.unwrap_or(50);
                 let completions = self
-                    .with_team_store(move |store| store.completion_list(args.session_id, limit))
+                    .with_store(move |store| store.completion_list(args.session_id, limit))
                     .await?;
                 serde_json::to_value(completions).map_err(|_| internal())
             }
@@ -3630,7 +3695,7 @@ impl Core {
                         .set_session_team_mode(args.session_id, args.enabled)
                         .await?
                 } else {
-                    self.with_team_store(move |store| {
+                    self.with_store(move |store| {
                         RuntimeService::set_team_mode_without_runtime(
                             store,
                             args.session_id,
@@ -3663,7 +3728,7 @@ impl Core {
                 let args: team_observation::Request = object(params)?;
                 let clients = self.clients.clone();
                 let subject = subject.to_owned();
-                self.with_team_store(move |store| {
+                self.with_store(move |store| {
                     let observation = store.observe_team_member(args)?;
                     let result = serde_json::to_value(observation).map_err(|_| internal())?;
                     // The client may have closed while the storage read was in flight.
@@ -3673,10 +3738,18 @@ impl Core {
                 .await
             }
             "team.get" => {
-                let args: SessionId = object(params)?;
+                let args: TeamGet = object(params)?;
                 let mut view = self
-                    .with_team_store(move |store| store.team_view(args.session_id))
+                    .with_store(move |store| {
+                        store.team_view_with_board_window(args.session_id, args.board_window)
+                    })
                     .await?;
+                if view.team.is_some()
+                    && let Some(coordinator) = self.team_coordinator.get()
+                {
+                    view.activity.recent_dispatch_skips =
+                        coordinator.recent_dispatch_skips(args.session_id);
+                }
                 view.capabilities.auto_dispatch = self.team_dispatch_ready();
                 view.capabilities.tools = self.member_tools_ready();
                 view.capabilities.message_wake = self.message_wake_ready();
@@ -3684,9 +3757,41 @@ impl Core {
                 view.capabilities.manual_completion_wake = self.manual_completion_wake_ready();
                 view.capabilities.task_invoke = self.task_invoke_ready();
                 view.capabilities.kb_proposal = self.member_kb_proposal_ready();
+                let budget = board_result_limit(request_id)?;
+                if serde_json::to_vec(&view).map_err(|_| internal())?.len() > budget {
+                    // Other team fields can leave less than a normal board page.
+                    view.board = crate::team::BoardView::default();
+                    let empty_board = serde_json::to_vec(&view.board)
+                        .map_err(|_| internal())?
+                        .len();
+                    let metadata =
+                        serde_json::to_vec(&view).map_err(|_| internal())?.len() - empty_board;
+                    let available = budget.saturating_sub(metadata);
+                    if available < empty_board + br#","next_key":"""#.len() {
+                        return Err(RpcError::new(
+                            wire::RESPONSE_TOO_LARGE,
+                            "team metadata exceeds the response frame",
+                        ));
+                    }
+                    view.board = match self
+                        .with_store(move |store| {
+                            store.board_page_with_limit(args.session_id, Some(""), available)
+                        })
+                        .await
+                    {
+                        Ok(page) => page,
+                        Err(error) if error.code == wire::RESPONSE_TOO_LARGE => {
+                            crate::team::BoardView {
+                                next_key: Some(String::new()),
+                                ..Default::default()
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    };
+                }
                 serde_json::to_value(view).map_err(|_| internal())
             }
-            "team.member.create" | "member.create" => {
+            "team.member.create" => {
                 let args: CreateTeamMember = object(params)?;
                 if let Some(role) = args.role.as_deref()
                     && !matches!(role, "member" | "worker")
@@ -3699,7 +3804,7 @@ impl Core {
                     self.runtime()?.validate_selection(selection)?;
                 }
                 let member = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         store.create_member(
                             args.session_id,
                             &args.name,
@@ -3711,20 +3816,20 @@ impl Core {
                 self.notify_team_session(args.session_id);
                 serde_json::to_value(member).map_err(|_| internal())
             }
-            "team.member.list" | "member.list" => {
+            "team.member.list" => {
                 let args: SessionId = object(params)?;
                 let members = self
-                    .with_team_store(move |store| store.members(args.session_id))
+                    .with_store(move |store| store.members(args.session_id))
                     .await?;
                 serde_json::to_value(members).map_err(|_| internal())
             }
-            "team.member.stop" | "member.stop" => {
+            "team.member.stop" => {
                 let args: TeamMemberRef = object(params)?;
                 let session_id = args.session_id;
                 let member_id = args.member_id;
                 let runs = self.team_runs.clone();
                 let (member, changed) = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         runs.with_terminal_gate(|| {
                             let outcome = store.stop_member_with_change(session_id, member_id)?;
                             // A registered invocation may not yet have a durable run row.
@@ -3747,11 +3852,11 @@ impl Core {
                 }
                 serde_json::to_value(member).map_err(|_| internal())
             }
-            "team.message.send" | "message.send" => {
+            "team.message.send" => {
                 let args: SendTeamMessage = object(params)?;
                 let session_id = args.session_id;
                 let outcome = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         store.send_message_with_operation(
                             args.session_id,
                             args.sender_member_id,
@@ -3789,11 +3894,11 @@ impl Core {
                 }
                 serde_json::to_value(outcome.message).map_err(|_| internal())
             }
-            "team.message.list" | "message.list" => {
+            "team.message.list" => {
                 let args: ListTeamMessages = object(params)?;
                 let limit = args.limit.unwrap_or(100);
                 let messages = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         store
                             .messages(args.session_id, args.member_id, limit)?
                             .into_iter()
@@ -3814,43 +3919,46 @@ impl Core {
                     .await?;
                 Ok(Value::Array(messages))
             }
-            "team.task.save" | "task.save" => {
+            "team.task.save" => {
                 let (session_id, task, expected_revision) = save_team_task_args(params)?;
                 let task = self
-                    .with_team_store(move |store| {
-                        store.save_task(session_id, &task, expected_revision)
-                    })
+                    .with_store(move |store| store.save_task(session_id, &task, expected_revision))
                     .await?;
                 self.notify_team_session(session_id);
                 serde_json::to_value(task).map_err(|_| internal())
             }
-            "team.task.list" | "task.list" => {
+            "team.task.list" => {
                 let args: SessionId = object(params)?;
                 let tasks = self
-                    .with_team_store(move |store| store.tasks(args.session_id))
+                    .with_store(move |store| store.tasks(args.session_id))
                     .await?;
                 serde_json::to_value(tasks).map_err(|_| internal())
             }
             "team.task.claim_next" => {
                 let args: TeamMemberRef = object(params)?;
                 let task = self
-                    .with_team_store(move |store| {
-                        store.claim_next_task(args.session_id, args.member_id)
-                    })
+                    .with_store(move |store| store.claim_next_task(args.session_id, args.member_id))
                     .await?;
                 serde_json::to_value(task).map_err(|_| internal())
             }
-            "team.board.list" | "board.list" => {
-                let args: SessionId = object(params)?;
+            "team.board.list" => {
+                let args: BoardList = object(params)?;
+                let legacy_bytes = board_result_limit(request_id)?;
                 let board = self
-                    .with_team_store(move |store| store.board(args.session_id))
+                    .with_store(move |store| {
+                        store.board_page_with_limit(
+                            args.session_id,
+                            args.after_key.as_deref(),
+                            legacy_bytes,
+                        )
+                    })
                     .await?;
                 serde_json::to_value(board).map_err(|_| internal())
             }
-            "team.board.acquire" | "board.acquire" => {
+            "team.board.acquire" => {
                 let args: AcquireBoardLock = object(params)?;
                 let lock = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         store.acquire_board_lock(
                             args.session_id,
                             &args.key,
@@ -3861,10 +3969,10 @@ impl Core {
                     .await?;
                 serde_json::to_value(lock).map_err(|_| internal())
             }
-            "team.board.put" | "board.put" => {
+            "team.board.put" => {
                 let args: PutBoardEntry = object(params)?;
                 let entry = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         store.put_board_entry(
                             args.session_id,
                             &args.key,
@@ -3878,26 +3986,40 @@ impl Core {
                     .await?;
                 serde_json::to_value(entry).map_err(|_| internal())
             }
-            "team.board.release" | "board.release" => {
+            "team.board.release" => {
                 let args: ReleaseBoardLock = object(params)?;
                 let lock = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         store.release_board_lock(args.session_id, &args.key, args.lock_token)
                     })
                     .await?;
                 serde_json::to_value(lock).map_err(|_| internal())
             }
-            "team.board.history" | "board.history" => {
+            "team.board.history" => {
                 let args: BoardHistoryRef = object(params)?;
-                let history = self
-                    .with_team_store(move |store| store.board_history(args.session_id, &args.key))
-                    .await?;
-                serde_json::to_value(history).map_err(|_| internal())
+                let legacy_bytes = board_result_limit(request_id)?;
+                self.with_store(move |store| {
+                    let page = store.board_history_with_limit(
+                        args.session_id,
+                        &args.key,
+                        args.after_revision,
+                        args.after_id,
+                        legacy_bytes,
+                    )?;
+                    if args.after_revision.is_some() || page.next_revision.is_some() {
+                        serde_json::to_value(page)
+                    } else {
+                        // Keep the original array response for a complete first page.
+                        serde_json::to_value(page.revisions)
+                    }
+                    .map_err(|_| internal())
+                })
+                .await
             }
             "tasknode.reminder.configure" => {
                 let args: ConfigureReminder = object(params)?;
                 let plan = self
-                    .with_team_store(move |store| {
+                    .with_store(move |store| {
                         store.configure_plan_reminder(
                             args.session_id,
                             args.interval_sec,
@@ -3907,14 +4029,21 @@ impl Core {
                     .await?;
                 serde_json::to_value(plan).map_err(|_| internal())
             }
-            "tasknode.list" | "session.plan.get" | "plan.get" => {
+            "session.blackboard.list" => {
+                let args: SessionId = object(params)?;
+                let board = self
+                    .with_store(move |store| store.observe_blackboard(args.session_id))
+                    .await?;
+                serde_json::to_value(board).map_err(|_| internal())
+            }
+            "tasknode.list" | "session.plan.get" => {
                 let args: SessionId = object(params)?;
                 let plan = self
-                    .with_team_store(move |store| store.plan(args.session_id))
+                    .with_store(move |store| store.plan(args.session_id))
                     .await?;
                 serde_json::to_value(plan).map_err(|_| internal())
             }
-            "team.member.invoke" | "member.invoke" => {
+            "team.member.invoke" => {
                 let args: InvokeTeamMember = object(params)?;
                 if !crate::team::valid_message(&args.input) {
                     return Err(RpcError::invalid_params(
@@ -3951,7 +4080,7 @@ impl Core {
                 if member.role == crate::team::MEMBER_ROLE_LEADER {
                     return Err(RpcError::new(
                         wire::CONFLICT,
-                        "the leader is driven by the session runtime, not member.invoke",
+                        "the leader is driven by the session runtime, not team.member.invoke",
                     ));
                 }
                 if member.status != crate::team::MEMBER_STATUS_ACTIVE {
@@ -4607,23 +4736,40 @@ impl Core {
             }
             "session.list" => {
                 let args: ListSessions = object(params)?;
-                let limit = bounded_limit(args.limit)?;
-                use crate::journal::SessionLifecycle;
-                let lifecycle = match args.lifecycle.as_deref().unwrap_or("active") {
-                    "active" => Some(SessionLifecycle::Active),
-                    "archived" => Some(SessionLifecycle::Archived),
-                    "deleted" => Some(SessionLifecycle::Deleted),
-                    "all" => None,
-                    _ => return Err(RpcError::invalid_params("unknown lifecycle filter")),
-                };
-                let store = self.storage.clone();
-                tokio::task::spawn_blocking(move||{
-                    let store=store.lock().map_err(|_|internal())?;
-                    let sessions=store.list_sessions_lifecycle(lifecycle)?;let truncated=sessions.len()>limit;
-                    let sessions:Vec<_>=sessions.into_iter().take(limit).collect();let mut metadata=serde_json::Map::new();
-                    for info in &sessions {let value=store.session_metadata(info.id)?;metadata.insert(info.id.to_string(),json!({"session_id":info.id,"lifecycle":value.lifecycle,"selection":value.selection,"revision":value.revision,"has_prompt_override":value.system_prompt.is_some()}));}
-                    Ok(json!({"sessions":sessions,"metadata":metadata,"truncated":truncated}))
-                }).await.map_err(|_|internal())?
+                self.with_store(move |store| {
+                    let mut page = store.session_list_page(crate::storage::ListSessionPage {
+                        limit: args.limit,
+                        lifecycle: args.lifecycle,
+                        query: None,
+                        cursor: None,
+                    })?;
+                    Ok(json!({
+                        "sessions": page["sessions"].take(),
+                        "metadata": page["metadata"].take(),
+                        "truncated": page["has_more"].take(),
+                    }))
+                })
+                .await
+            }
+            "session.disk_usage" => {
+                if !operator {
+                    return Err(RpcError::new(
+                        wire::NOT_FOUND,
+                        "session disk usage unavailable",
+                    ));
+                }
+                let args: SessionId = object(params)?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let scan = self
+                    .with_store(move |store| store.prepare_disk_usage(args.session_id))
+                    .await?;
+                let cancel = CancellationToken::new();
+                let _cancel_when_dropped = cancel.clone().drop_guard();
+                tokio::task::spawn_blocking(move || {
+                    scan.measure(|| cancel.is_cancelled() || std::time::Instant::now() >= deadline)
+                })
+                .await
+                .map_err(|_| internal())?
             }
             "session.get" => {
                 let args: SessionId = object(params)?;
@@ -4646,17 +4792,10 @@ impl Core {
                 tokio::task::spawn_blocking(move || {
                     let mut store = store.lock().map_err(|_| internal())?;
                     let (events, next, more) = match cursor {
-                        JournalCursor::After(after) if args.window => {
-                            let (events, next, more) =
-                                store.event_observation_after(args.session_id, after, limit)?;
-                            (events, next, Some(more))
-                        }
                         JournalCursor::After(after) => {
-                            let events = store.events(args.session_id, after, limit)?;
-                            let next = events
-                                .last()
-                                .map_or_else(|| after.to_string(), |e| e.seq.clone());
-                            (events, next, None)
+                            let (events, next, more) =
+                                store.event_page(args.session_id, after, limit, args.window)?;
+                            (events, next, args.window.then_some(more))
                         }
                         JournalCursor::Tail => {
                             let (events, next) = store.event_tail(args.session_id, limit)?;
@@ -4775,6 +4914,7 @@ struct HistoryGrantArgs {
     target: String,
     consumer_session_id: Uuid,
     source_session_id: Uuid,
+    selected: Option<crate::history_access::SelectedAsset>,
     source_workspace_id: Option<Uuid>,
     operation_id: Option<Uuid>,
     confirm: Option<bool>,
@@ -5264,12 +5404,36 @@ struct ReleaseBoardLock {
     key: String,
     lock_token: Uuid,
 }
+fn board_result_limit(request_id: Option<&Value>) -> Result<usize, RpcError> {
+    // The saved payload must fit alongside the caller's original JSON-RPC ID.
+    let id_bytes = serde_json::to_vec(request_id.unwrap_or(&Value::Null))
+        .map_err(|_| internal())?
+        .len();
+    Ok(wire::MAX_FRAME_BYTES
+        .saturating_sub(br#"{"jsonrpc":"2.0","id":,"result":}"#.len() + id_bytes))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamGet {
+    session_id: Uuid,
+    #[serde(default)]
+    board_window: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardList {
+    session_id: Uuid,
+    after_key: Option<String>,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BoardHistoryRef {
     session_id: Uuid,
     #[serde(alias = "entry")]
     key: String,
+    after_revision: Option<u64>,
+    after_id: Option<Uuid>,
 }
 #[cfg(test)]
 #[path = "../tests/unit/core/basic.rs"]
@@ -5334,530 +5498,6 @@ mod root_access_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/core/workspaces.rs"]
 mod workspace_tests;
-
-#[cfg(test)]
-mod pdf_preview_rpc_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn pdf_preview_batch_and_notification_never_admit_or_cancel() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let storage = Storage::open(&root.path().join("data"), &workspace).unwrap();
-        let core = Core::new(storage, 4);
-        let instance = Uuid::new_v4();
-        core.initialized();
-        let opened = core
-            .handle(instance, "client.open", json!({"key":"test"}))
-            .await
-            .unwrap();
-        let client: Uuid = serde_json::from_value(opened["client_ref"].clone()).unwrap();
-        let args = pdf_preview::PreviewArgs {
-            preview_id: Uuid::new_v4(),
-            session_id: Uuid::new_v4(),
-            event_id: Uuid::new_v4(),
-            artifact_index: 0,
-            expected_sha256: "a".repeat(64),
-            page: 1,
-        };
-        let cancellation = json!({"preview_id":args.preview_id});
-        let batch = core
-            .envelope(
-                json!([
-                    wire::request(1, pdf_preview::CANCEL, cancellation.clone()),
-                    wire::request(2, pdf_preview::OFFICE_PREVIEW, json!({}))
-                ]),
-                &client.to_string(),
-            )
-            .await;
-        assert_eq!(batch["error"]["code"], -32602);
-        let notification = core
-            .envelope(
-                wire::notification(pdf_preview::CANCEL, cancellation),
-                &client.to_string(),
-            )
-            .await;
-        assert!(notification.is_null());
-        let notification = core
-            .envelope(
-                wire::notification(pdf_preview::OFFICE_PREVIEW, json!({})),
-                &client.to_string(),
-            )
-            .await;
-        assert!(notification.is_null());
-        let lease = core
-            .history_access
-            .begin_preview(
-                client,
-                &args.request(pdf_preview::PreviewKind::Pdf).unwrap(),
-                false,
-            )
-            .unwrap();
-        assert!(lease.check_result().is_ok());
-        core.handle(instance, "client.close", json!({"client_ref":client}))
-            .await
-            .unwrap();
-        assert!(lease.check_result().is_err());
-    }
-
-    #[tokio::test]
-    async fn input_document_preview_shutdown_drains_the_same_registry_without_runtime() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let store = Storage::open(&root.path().join("data"), &workspace).unwrap();
-        let core = Core::new(store, 4);
-        core.initialized();
-        let instance = Uuid::new_v4();
-        let opened = core
-            .handle(
-                instance,
-                "client.open",
-                json!({"key":"shutdown-preview-test"}),
-            )
-            .await
-            .unwrap();
-        let client: Uuid = serde_json::from_value(opened["client_ref"].clone()).unwrap();
-        let wire_args = json!({"preview_id":Uuid::new_v4(),"session_id":Uuid::new_v4(),
-            "document_id":Uuid::new_v4(),"expected_sha256":"a".repeat(64),"page":1});
-        let batch = core
-            .envelope(
-                json!([wire::request(
-                    1,
-                    pdf_preview::INPUT_PREVIEW,
-                    wire_args.clone()
-                )]),
-                &client.to_string(),
-            )
-            .await;
-        assert_eq!(batch["error"]["code"], -32602);
-        let notification = core
-            .envelope(
-                wire::notification(pdf_preview::INPUT_PREVIEW, wire_args.clone()),
-                &client.to_string(),
-            )
-            .await;
-        assert!(notification.is_null());
-        let args: pdf_preview::InputDocumentPreviewArgs =
-            serde_json::from_value(wire_args).unwrap();
-        let request = args.request().unwrap();
-        let lease = core
-            .history_access
-            .begin_preview(client, &request, true)
-            .unwrap();
-        let drain = core.drain_runtime(std::time::Duration::from_secs(1));
-        tokio::pin!(drain);
-        assert!(futures_util::poll!(&mut drain).is_pending());
-        assert!(lease.check_result().is_err());
-        assert!(!core.history_access.pdf_previews_empty());
-        drop(lease);
-        drain.await;
-        assert!(core.history_access.pdf_previews_empty());
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn assert_input_preview_renders_accepted_document(
-        format: crate::document_uploads::DocumentFormat,
-    ) {
-        use crate::document_uploads::{DocumentFormat, LoadedDocument};
-        use base64::Engine as _;
-
-        let fixture = std::path::PathBuf::from(
-            std::env::var_os("PA_DOCUMENT_TEST_FIXTURES").expect("document fixtures"),
-        );
-        let original = std::fs::read(fixture.join(format!("sample.{}", format.as_str()))).unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let data = root.path().join("data");
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let mut store = Storage::open(&data, &workspace).unwrap();
-        let session = store
-            .create_session(Uuid::new_v4(), "accepted original")
-            .unwrap();
-        let other = store
-            .create_session(Uuid::new_v4(), "foreign session")
-            .unwrap();
-        let source = [LoadedDocument {
-            upload_id: Uuid::new_v4(),
-            format,
-            sha256: crate::compaction::digest(&original),
-            bytes: Arc::new(original.clone()),
-        }];
-        let prepared = store
-            .prepare_loaded_attachment_input(session.id, Uuid::new_v4(), "queued", &[], &source)
-            .unwrap();
-        let input = store
-            .persist_loaded_attachment_input(prepared, &[], &source)
-            .unwrap();
-        let document = &input.documents[0];
-        assert!(input.consumed_by.is_none());
-        assert!(
-            store
-                .bind_consumed_input_document(session.id, document.document_id, &|| Ok(()))
-                .is_err()
-        );
-        let journal = data
-            .join("sessions")
-            .join(session.id.to_string())
-            .join("events.jsonl");
-        let before = std::fs::read(&journal).unwrap();
-        let asset_dir = data.join("assets").join(session.workspace_id.to_string());
-        let files = || {
-            std::fs::read_dir(&asset_dir)
-                .unwrap()
-                .map(|entry| {
-                    let entry = entry.unwrap();
-                    (entry.file_name(), std::fs::read(entry.path()).unwrap())
-                })
-                .collect::<BTreeMap<_, _>>()
-        };
-        let assets_before = files();
-        assert_eq!(assets_before.len(), 1);
-        assert_eq!(
-            std::fs::read(asset_dir.join(&document.asset.sha256)).unwrap(),
-            original
-        );
-        let core = Core::new(store, 4);
-        if format != DocumentFormat::Pdf {
-            core.configure_office_preview(&workspace, &data).unwrap();
-        }
-        core.initialized();
-        let instance = Uuid::new_v4();
-        let client = core
-            .handle(
-                instance,
-                "client.open",
-                json!({"key":"accepted-input-preview"}),
-            )
-            .await
-            .unwrap();
-        let request = |id, method, params| json!({"client_ref":client["client_ref"],"request":wire::request(id,method,params)});
-        let info = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(1, "system.info", json!({})),
-            )
-            .await
-            .unwrap();
-        let info = &info["response"]["result"];
-        let caps = info["capabilities"].as_array().unwrap();
-        assert!(
-            caps.contains(&json!(pdf_preview::INPUT_PREVIEW))
-                && caps.contains(&json!(pdf_preview::CANCEL))
-        );
-        assert!(!caps.contains(&json!(pdf_preview::PREVIEW)));
-        assert_eq!(
-            info["input_document_preview"],
-            pdf_preview::input_preview_capabilities(format != DocumentFormat::Pdf)
-        );
-
-        let args = json!({"preview_id":Uuid::new_v4(),"session_id":session.id,"document_id":document.document_id,
-            "expected_sha256":document.asset.sha256,"page":1});
-        for (id, key, value) in [
-            (2, "session_id", json!(other.id)),
-            (3, "document_id", json!(document.upload_id)),
-            (4, "expected_sha256", json!("0".repeat(64))),
-        ] {
-            let mut wrong = args.clone();
-            wrong[key] = value;
-            let response = core
-                .handle(
-                    instance,
-                    "rpc.dispatch",
-                    request(id, pdf_preview::INPUT_PREVIEW, wrong),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                response["response"]["error"]["data"]["code"], "pdf_preview_source_unavailable",
-                "{response}"
-            );
-        }
-        let response = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(5, pdf_preview::INPUT_PREVIEW, args.clone()),
-            )
-            .await
-            .unwrap();
-        assert!(response["response"].get("error").is_none(), "{response}");
-        let result = &response["response"]["result"];
-        assert_eq!(result.as_object().unwrap().len(), 12);
-        for key in ["preview_id", "session_id", "document_id", "page"] {
-            assert_eq!(result[key], args[key]);
-        }
-        assert_eq!(result["source_sha256"], document.asset.sha256);
-        assert_eq!(result["mime"], "image/png");
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(result["data_base64"].as_str().unwrap())
-            .unwrap();
-        let image = crate::images::inspect(&png).unwrap();
-        assert_eq!(result["sha256"], crate::compaction::digest(&png));
-        assert_eq!(result["bytes"], png.len());
-        assert_eq!(result["width"], image.width);
-        assert_eq!(result["height"], image.height);
-        assert_eq!(std::fs::read(&journal).unwrap(), before);
-        assert_eq!(files(), assets_before);
-        {
-            let mut store = core.storage.lock().unwrap();
-            assert_eq!(
-                json!(store.list_inputs(session.id).unwrap()),
-                json!([input])
-            );
-            store
-                .apply_session_action(
-                    session.id,
-                    Uuid::new_v4(),
-                    crate::journal::SessionAction::Archive,
-                )
-                .unwrap();
-        }
-        let denied = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(6, pdf_preview::INPUT_PREVIEW, args),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            denied["response"]["error"]["data"]["code"], "pdf_preview_source_unavailable",
-            "{denied}"
-        );
-        assert_eq!(files(), assets_before);
-        core.drain_runtime(std::time::Duration::from_secs(1)).await;
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore = "requires pinned PDF renderer and PA_DOCUMENT_TEST_FIXTURES"]
-    async fn input_pdf_preview_renders_accepted_pending_original_without_model_runtime() {
-        assert_input_preview_renders_accepted_document(
-            crate::document_uploads::DocumentFormat::Pdf,
-        )
-        .await;
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[tokio::test]
-    #[ignore = "requires pinned Office/PDF renderers, PA_OFFICE_PREVIEW_HOME and PA_DOCUMENT_TEST_FIXTURES"]
-    async fn input_office_preview_renders_accepted_pending_original_without_model_runtime() {
-        assert_input_preview_renders_accepted_document(
-            crate::document_uploads::DocumentFormat::Docx,
-        )
-        .await;
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore = "requires the pinned sandboxed PDF renderer and PA_DOCUMENT_TEST_FIXTURES"]
-    async fn pdf_preview_real_rpc_returns_png_without_persisting_it() {
-        use crate::journal::{AppendOutcome, EventDraft};
-        use base64::Engine as _;
-
-        let fixture = std::path::PathBuf::from(
-            std::env::var_os("PA_DOCUMENT_TEST_FIXTURES").expect("document fixture directory"),
-        );
-        let original = std::fs::read(fixture.join("sample.pdf")).unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        let data = root.path().join("data");
-        std::fs::create_dir(&workspace).unwrap();
-        let mut store = Storage::open(&data, &workspace).unwrap();
-        let session = store.create_session(Uuid::new_v4(), "PDF preview").unwrap();
-        let source = store.put_asset(&original).unwrap();
-        let core = Core::new(store, 4);
-        core.configure_runtime(
-            Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap()),
-            None,
-            None,
-            RuntimeSettings::default(),
-        )
-        .await
-        .unwrap();
-        let (event, call, run, step) = (
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-        );
-        let plan_hash = "a".repeat(64);
-        let payloads = [
-            (
-                Uuid::new_v4(),
-                "tool.intent",
-                json!({"run_id":run,"step_id":step,"call_id":call,"plan_hash":plan_hash,
-                    "plan":{"call_id":call,"name":"document.inspect","plan_hash":plan_hash}}),
-            ),
-            (
-                Uuid::new_v4(),
-                "tool.started",
-                json!({"run_id":run,"step_id":step,"call_id":call,"plan_hash":plan_hash}),
-            ),
-            (
-                event,
-                "tool.result",
-                json!({"call_id":call,"primary_result_event_id":event,
-                "provider_tool_id":"fixture-inspect","status":"completed","effect":"none",
-                "tool_layer_failure":false,"format_error":false,"message":{
-                    "role":"tool","tool_call_id":"fixture-inspect","content":json!({
-                        "status":"completed","effect":"none","result":{
-                            "format":"pdf","source":{"path":"sample.pdf","sha256":source.sha256,
-                                "bytes":source.bytes,"media_type":"application/pdf"}
-                        },
-                        "artifacts":[{"asset":source,"media_type":"application/pdf"}]
-                    }).to_string()
-                }}),
-            ),
-        ];
-        {
-            let mut store = core.storage.lock().unwrap();
-            for (id, kind, payload) in payloads {
-                let append = store.append(EventDraft {
-                    event_id: id,
-                    session_id: session.id,
-                    kind: kind.into(),
-                    created_at: session.created_at.clone(),
-                    payload,
-                });
-                assert!(matches!(append, AppendOutcome::Committed(_)), "{append:?}");
-            }
-        }
-        let journal = data
-            .join("sessions")
-            .join(session.id.to_string())
-            .join("events.jsonl");
-        let before = std::fs::read(&journal).unwrap();
-        let asset_dir = data.join("assets").join(session.workspace_id.to_string());
-        let files = || {
-            std::fs::read_dir(&asset_dir)
-                .unwrap()
-                .map(|entry| {
-                    let entry = entry.unwrap();
-                    (entry.file_name(), std::fs::read(entry.path()).unwrap())
-                })
-                .collect::<BTreeMap<_, _>>()
-        };
-        let assets_before = files();
-        assert_eq!(assets_before.len(), 1);
-        core.initialized();
-        let instance = Uuid::new_v4();
-        let client = core
-            .handle(instance, "client.open", json!({"key":"preview-fixture"}))
-            .await
-            .unwrap()["client_ref"]
-            .clone();
-        let request = |id, method, params| {
-            json!({
-                "client_ref":client,"request":wire::request(id,method,params)
-            })
-        };
-        let info = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(1, "system.info", json!({})),
-            )
-            .await
-            .unwrap();
-        let caps = info["response"]["result"]["capabilities"]
-            .as_array()
-            .unwrap();
-        assert!(caps.contains(&json!(pdf_preview::PREVIEW)));
-        assert!(caps.contains(&json!(pdf_preview::CANCEL)));
-        let preview_id = Uuid::new_v4();
-        let mut args = json!({"preview_id":preview_id,"session_id":session.id,"event_id":event,
-            "artifact_index":0,"expected_sha256":source.sha256,"page":2});
-        let response = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(2, pdf_preview::PREVIEW, args.clone()),
-            )
-            .await
-            .unwrap();
-        assert!(response["response"].get("error").is_none(), "{response}");
-        let result = &response["response"]["result"];
-        for key in [
-            "preview_id",
-            "session_id",
-            "event_id",
-            "artifact_index",
-            "page",
-        ] {
-            assert_eq!(result[key], args[key]);
-        }
-        assert_eq!(result["source_sha256"], source.sha256);
-        assert_eq!(result["pages"], 2);
-        assert_eq!(result["mime"], "image/png");
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(result["data_base64"].as_str().unwrap())
-            .unwrap();
-        let image = crate::images::inspect(&png).unwrap();
-        let digest = crate::compaction::digest(&png);
-        assert_eq!(result["sha256"], digest);
-        assert_eq!(result["bytes"], png.len());
-        assert!(png.len() <= 512 * 1024);
-        assert_eq!(result["width"], image.width);
-        assert_eq!(result["height"], image.height);
-        assert_eq!(image.media_type, "image/png");
-        assert!(!asset_dir.join(&digest).exists());
-
-        let cancelled_id = Uuid::new_v4();
-        let cancelled = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(3, pdf_preview::CANCEL, json!({"preview_id":cancelled_id})),
-            )
-            .await
-            .unwrap();
-        assert_eq!(cancelled["response"]["result"]["cancelled"], true);
-        args["preview_id"] = json!(cancelled_id);
-        let refused = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(4, pdf_preview::PREVIEW, args.clone()),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            refused["response"]["error"]["data"]["code"],
-            "pdf_preview_cancelled"
-        );
-        core.handle(instance, "client.close", json!({"client_ref":client}))
-            .await
-            .unwrap();
-        let closed = core
-            .handle(
-                instance,
-                "rpc.dispatch",
-                request(5, pdf_preview::PREVIEW, args),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(closed.code, wire::CLIENT_CLOSED);
-        assert!(core.history_access.pdf_previews_empty());
-        assert_eq!(std::fs::read(&journal).unwrap(), before);
-        assert_eq!(files(), assets_before);
-
-        let export = crate::bundle::build_export(
-            &core.storage.lock().unwrap(),
-            session.id,
-            Default::default(),
-            &CancellationToken::new(),
-        )
-        .unwrap();
-        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(export.bytes)).unwrap();
-        assert!(zip.by_name(&format!("assets/{}", source.sha256)).is_ok());
-        assert!(zip.by_name(&format!("assets/{digest}")).is_err());
-        core.drain_runtime(std::time::Duration::from_secs(1)).await;
-    }
-}
 
 #[cfg(all(test, target_os = "linux"))]
 mod image_upload_rpc_tests {
@@ -6073,14 +5713,13 @@ mod document_upload_rpc_tests {
     use base64::Engine as _;
 
     #[tokio::test]
-    #[ignore = "requires PA_DOCUMENT_TEST_PYTHON and PA_DOCUMENT_TEST_FIXTURES"]
     async fn document_upload_real_finish_only_stages_and_queue_survives_core_restart() {
-        let python = std::env::var_os("PA_DOCUMENT_TEST_PYTHON").expect("document test Python");
-        let fixtures = std::path::PathBuf::from(
-            std::env::var_os("PA_DOCUMENT_TEST_FIXTURES").expect("document fixtures"),
-        );
-        let bytes = std::fs::read(fixtures.join("sample.pdf")).unwrap();
-        let sha = crate::compaction::digest(&bytes);
+        let bytes: &[u8] = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] >>\nendobj\n\
+            xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n\
+            trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n184\n%%EOF\n";
+        let sha = crate::compaction::digest(bytes);
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");
         let workspace = root.path().join("workspace");
@@ -6093,7 +5732,7 @@ mod document_upload_rpc_tests {
             .set_control(session.id, crate::journal::ControlFlag::UserStopped, true)
             .unwrap();
         let settings = ToolSettings {
-            document_python: Some(python.into()),
+            document_python: Some(root.path().join("missing-document-python")),
             ..Default::default()
         };
         let tools = Arc::new(ToolHost::new(&workspace, settings).unwrap());

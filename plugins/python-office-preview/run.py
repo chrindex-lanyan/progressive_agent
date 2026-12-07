@@ -18,7 +18,7 @@ from xml.parsers import expat
 import zipfile
 
 CONVERTER = '/opt/office/program/soffice'
-VERSION_PATTERN = re.compile(rb'^LibreOffice ([0-9]+(?:\.[0-9]+){2,3}) ([0-9a-fA-F]{7,64})$')
+VERSION_PATTERN = re.compile(rb'^LibreOffice ([0-9]+(?:\.[0-9]+){2,3}) (?:[0-9a-fA-F]{7,64}|[0-9]+\(Build:[0-9]+\))$')
 HEADER = 4096
 INPUT_BYTES = 8 * 1024 * 1024
 PDF_BYTES = 8 * 1024 * 1024

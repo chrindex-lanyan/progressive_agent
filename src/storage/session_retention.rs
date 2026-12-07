@@ -107,7 +107,7 @@ pub(super) fn run_with_backup(
     let mut storage = retention::open_offline(data)?;
     ensure!(
         (22..=DATABASE_SCHEMA_VERSION).contains(&storage.schema_version()),
-        "session retention preflight requires schema 22 through 24; no migration is performed"
+        "session retention preflight requires schema 22 through {DATABASE_SCHEMA_VERSION}; no migration is performed"
     );
     storage.db.execute_batch("BEGIN DEFERRED TRANSACTION")?;
     inspect_snapshot(&mut storage, session_id, archive, backup)

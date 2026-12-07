@@ -83,6 +83,10 @@ test('empty managed context never connects a worker socket; rollover closes and 
 test('scoped history links and tab-scoped draft persistence do not reuse session IDs across workspaces',()=>{
   assert.equal(workspaceHash(A,S),'#workspace='+A+'&session='+S);
   assert.deepEqual(parseWorkspaceHash(workspaceHash(B,S)),{workspace:B,session:S});
+  const page = workspaceHash(B,S) + '&member=' + A + '&before=' + B;
+  assert.deepEqual(resolveWorkbenchLink(page,[row(A),row(B)]),{workspace:B,session:S});
+  assert.equal(parseWorkspaceHash(page.replace('&before='+B,'&before=wrong')),null);
+  assert.equal(parseWorkspaceHash(workspaceHash(B)+'&member='+A),null);
   assert.deepEqual(parseWorkspaceHash(workspaceHash(A)),{workspace:A,session:null});
   for(const bad of ['#session='+S,'#workspace=bad','#workspace='+A+'&session=bad','#workspace='+A+'&session='+S+'&extra=1'])assert.equal(parseWorkspaceHash(bad),null);
   const storage=()=>{const data=new Map();return {getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value),removeItem:key=>data.delete(key),data};};
@@ -113,10 +117,11 @@ function picker(client,{beforeSelect=()=>{},newOperation=()=>S}={},viewOptions={
   const nodes=new Map(),state={live:true},selected=[],timers=new Set();
   const clock={setInterval(fn){timers.add(fn);return fn;},clearInterval(fn){timers.delete(fn);},setTimeout,clearTimeout};
   const doc={defaultView:{addEventListener(){}},addEventListener(){},getElementById(id){if(!nodes.has(id))nodes.set(id,doc.createElement('div'));return nodes.get(id);},createElement:tag=>{
-    const node=new Node(tag);node.classList={toggle(){}};node.focus=()=>{doc.activeElement=node;};node.querySelectorAll=selector=>node.childNodes.flatMap(x=>{const child=x.childNodes[0];return selector==='button'&&child?.tagName==='BUTTON'?[child]:[];});
+    const node=new Node(tag);node.style={};node.classList={toggle(){}};node.focus=()=>{doc.activeElement=node;};node.querySelectorAll=selector=>node.childNodes.flatMap(x=>{const child=x.childNodes[0];return selector==='button'&&child?.tagName==='BUTTON'?[child]:[];});
     Object.defineProperty(node,'firstElementChild',{get(){return this.childNodes[0];}});node.removeAttribute=key=>delete node.attributes[key];
     node.remove=()=>{const list=nodes.get('workbench-list');if(list)list.childNodes=list.childNodes.filter(child=>child!==node);};return node;
   }};
+  doc.body=doc.createElement('body');
   const get=id=>doc.getElementById(id);const dialog=get('workbench-directory-dialog');dialog.showModal=()=>{dialog.open=true;};dialog.close=()=>{dialog.open=false;dialog.dispatch('close');};
   const view=createWorkbenchView({document:doc,clock,newOperation,client:{open:async id=>row(id),directorySessions:async()=>null,activity:async()=>new Set(),
     sessions:async()=>({sessions:[],has_more:false,next_cursor:null}),...client},live:()=>state.live,beforeSelect,onSelect:(row,sid,options)=>selected.push(options.manage?[row.id,sid,'manage']:[row.id,sid]),...viewOptions}).bind();
@@ -497,29 +502,44 @@ test('workspace search hides non-matching branches without re-creating them', as
   assert.equal(f.get('workbench-list').children, branches);
 });
 
-test('left rail keeps only registry search; archived workspaces stay in Settings', () => {
-  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
-  const managed = html.slice(html.indexOf('<section id="workbench-managed"'), html.indexOf('<section id="workbench-sessions"'));
-  assert.match(managed, /<label for="workbench-search" class="sr-only">搜索工作区<\/label>/);
-  assert.match(managed, /id="workbench-search"[^>]+type="search"/);
-  assert.match(managed, /<ul id="workbench-list" class="workbench-list"><\/ul>/);
-  assert.doesNotMatch(managed, /workbench-tab|workbench-archived|id="session-nav-panel"/);
-  // The low-frequency archived-workspace surface remains the Settings page.
-  assert.match(html, /id="settings-tab-archive"[^>]+aria-controls="settings-panel-archive"/);
-  assert.match(html, /id="settings-panel-archive"/);
-  assert.match(html, /<label for="settings-archive-search"/);
-});
+test('session row menu exposes copy-id, archive, and stop disabled when stopped', async () => {
+  const archived = [], stopped = [];
+  let running = new Set();
+  const f = picker({
+    list: async () => [row(A)],
+    open: async () => row(A),
+    sessions: async () => ({sessions: [{id: S, title: 'demo'}], next_cursor: null, has_more: false}),
+    activity: async () => running,
+    archiveSession: async (wid, sid, op) => { archived.push({wid, sid, op}); return {}; },
+    stopSession: async (wid, sid, mode) => { stopped.push({wid, sid, mode}); return {}; },
+  });
+  f.view.initialize([row(A)], row(A)); await settle();
+  const menuBtn = descendants(f.get('workbench-list')).find(node => node.dataset.sessionMenu === S);
+  assert.ok(menuBtn, 'session row must expose a menu trigger');
+  assert.equal(menuBtn.getAttribute('aria-haspopup'), 'menu');
+  menuBtn.getBoundingClientRect = () => ({left: 220, right: 246, top: 180, bottom: 206, width: 26, height: 26});
+  menuBtn.onclick();
+  const menu = descendants(f.doc.body).find(node => node.className.includes('workbench-session-menu'));
+  assert.ok(menu && !menu.hidden);
+  assert.equal(menu.style.right, 'auto', 'floating session menu must reset inherited .app-menu right:0');
+  const [copyItem, archiveItem, stopItem] = menu.childNodes;
+  assert.equal(copyItem.dataset.sessionAction, 'copy-id');
+  assert.equal(copyItem.title, S);
+  assert.equal(archiveItem.dataset.sessionAction, 'archive');
+  assert.equal(archiveItem.disabled, false);
+  assert.equal(stopItem.dataset.sessionAction, 'stop');
+  assert.equal(stopItem.disabled, true, 'stop must be disabled when session is not running');
 
-test('session tools keep only session-scoped panels, never workspace session navigation', () => {
-  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
-  const inspector = html.slice(html.indexOf('<aside id="inspector"'), html.indexOf('<dialog id="team-member-observer"'));
-  assert.doesNotMatch(inspector, /id="session-nav-panel"/);
-  assert.doesNotMatch(inspector, /会话列表/);
-  const app = readFileSync(new URL('../../static/app.mjs', import.meta.url), 'utf8');
-  assert.doesNotMatch(app, /createSessionNavigator|sessionNav\b|session-nav-panel/);
-  const source = readFileSync(new URL('../../static/session-list.mjs', import.meta.url), 'utf8');
-  assert.doesNotMatch(source, /createSessionNavigator|retentionOf|retentionHint|session-nav/);
-  const styles = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
-  assert.doesNotMatch(styles, /workbench-tabs|workbench-archived-list|#session-nav-panel|session-nav-retention/);
-  assert.match(styles, /\.workbench-filter\{/);
+  running = new Set([S]);
+  await f.view.refreshActivity();
+  assert.equal(stopItem.disabled, false, 'stop becomes enabled when session is running');
+  await stopItem.onclick();
+  assert.deepEqual(stopped, [{wid: A, sid: S, mode: 'immediate'}]);
+  assert.equal(menu.hidden, true);
+
+  menuBtn.onclick();
+  await archiveItem.onclick();
+  assert.equal(archived.length, 1);
+  assert.equal(archived[0].wid, A);
+  assert.equal(archived[0].sid, S);
 });

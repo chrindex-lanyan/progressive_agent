@@ -23,22 +23,13 @@ fn new_args(category: Value) -> Value {
         "title":"Global pending finding","body":"new global candidate","process":"observed","structure":"parts","relation_summary":"context","confidence":0.7}})
 }
 
-fn grants(
+fn grant_write(
     access: &HistoryAccess,
     session: Uuid,
     workspace: Uuid,
     source: GlobalKbSource,
-) -> (Uuid, Uuid, Uuid) {
+) -> (Uuid, Uuid) {
     let client = Uuid::new_v4();
-    let read = access
-        .grant_model_global_kb(
-            client,
-            workspace,
-            session,
-            source.clone(),
-            access.prepare_generation().unwrap(),
-        )
-        .unwrap();
     let write = access
         .grant_model_global_kb_write(
             client,
@@ -48,7 +39,7 @@ fn grants(
             access.prepare_generation().unwrap(),
         )
         .unwrap();
-    (client, read.grant_id, write.grant_id)
+    (client, write.grant_id)
 }
 
 #[test]
@@ -63,7 +54,7 @@ fn global_kb_write_proposals_stay_pending_replay_exactly_and_need_human_review()
     let active=f.ok("kb.item.create",json!({"scope":"global","category_id":category,"title":"existing global","body":"old body","process":"p","structure":"s","relation_summary":"r","status":"active"}))["item"].clone();
     let (session, workspace, source) = identity(&f, "global writer");
     let access = HistoryAccess::default();
-    let (client, _, write) = grants(&access, session, workspace, source.clone());
+    let (client, write) = grant_write(&access, session, workspace, source.clone());
     let operation = Uuid::new_v4();
     let args = new_args(category.clone());
     let create = || {
@@ -162,8 +153,8 @@ fn global_kb_write_denies_client_authority_overrides_wrong_scope_and_cross_subje
         )
     };
     assert!(call(session, operation, args.clone()).is_err());
-    grants(&access, session, workspace, source.clone());
-    grants(&access, other, workspace, source);
+    grant_write(&access, session, workspace, source.clone());
+    grant_write(&access, other, workspace, source);
     for (key, value) in [
         ("scope", json!("global")),
         ("subject", json!("forged")),
@@ -204,7 +195,7 @@ fn global_kb_write_audit_failure_is_uncertain_and_reopen_reuses_original_pending
         .clone();
     let (session, workspace, source) = identity(&f, "global uncertain writer");
     let access = HistoryAccess::default();
-    grants(&access, session, workspace, source.clone());
+    grant_write(&access, session, workspace, source.clone());
     access
         .load_dependencies(workspace, session, BTreeSet::new())
         .unwrap();
@@ -269,7 +260,7 @@ fn global_kb_write_audit_failure_is_uncertain_and_reopen_reuses_original_pending
             )
             .is_err()
     );
-    grants(&restored, session, workspace, source.clone());
+    grant_write(&restored, session, workspace, source.clone());
     let (result, audit) = service
         .model_global_write(
             write_request(session, operation, "kb.global.proposal.create_new", args),

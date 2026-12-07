@@ -372,9 +372,13 @@ pub(super) enum SshMode<'a> {
 }
 fn command(connection: &ResolvedConnection, files: &LaunchFiles, mode: SshMode<'_>) -> Command {
     let mut command = Command::new(&connection.ssh_program);
-    if matches!(mode, SshMode::Sftp) {
-        command.arg("-s");
-    }
+    let (target, log_level) = match mode {
+        SshMode::Sftp => {
+            command.arg("-s");
+            ("sftp", "QUIET")
+        }
+        SshMode::Exec(remote) => (remote, "ERROR"),
+    };
     command.args([
         "-T",
         "-F",
@@ -414,15 +418,12 @@ fn command(connection: &ResolvedConnection, files: &LaunchFiles, mode: SshMode<'
         ("CanonicalizeHostname", "no"),
         ("SecurityKeyProvider", "none"),
         ("PKCS11Provider", "none"),
-        ("LogLevel", "QUIET"),
+        ("LogLevel", log_level),
     ] {
         command.arg("-o").arg(format!("{name}={value}"));
     }
-    match mode {
-        SshMode::Sftp => command.args(["--", "pa-r08-fixed", "sftp"]),
-        SshMode::Exec(remote) => command.args(["--", "pa-r08-fixed", remote]),
-    };
     command
+        .args(["--", "pa-r08-fixed", target])
         .env_clear()
         .env("LC_ALL", "C")
         .env("LANG", "C")

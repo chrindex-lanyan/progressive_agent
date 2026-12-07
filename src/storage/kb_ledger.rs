@@ -66,7 +66,7 @@ const PROJECTION_DEPTH: usize = 6;
 pub(crate) fn prune_audits(tx: &Transaction<'_>, scope_id: &str) -> KbResult<()> {
     let rows: i64 = tx
         .query_row(
-            "SELECT COUNT(*) FROM kb_audits WHERE scope_id=?1",
+            "SELECT COUNT(*) FROM main.kb_audits WHERE scope_id=?1",
             [scope_id],
             |row| row.get(0),
         )
@@ -75,8 +75,8 @@ pub(crate) fn prune_audits(tx: &Transaction<'_>, scope_id: &str) -> KbResult<()>
         return Ok(());
     }
     tx.execute(
-        "DELETE FROM kb_audits WHERE scope_id=?1 AND id NOT IN (
-             SELECT id FROM kb_audits WHERE scope_id=?1
+        "DELETE FROM main.kb_audits WHERE scope_id=?1 AND id NOT IN (
+             SELECT id FROM main.kb_audits WHERE scope_id=?1
              ORDER BY created_at DESC, id DESC LIMIT ?2)",
         params![scope_id, AUDIT_RETENTION_ROWS],
     )
@@ -93,7 +93,7 @@ pub(crate) fn prune_operations(tx: &Transaction<'_>, scope_id: &str) -> KbResult
         .query_row(
             "SELECT COUNT(*),
                 COALESCE(SUM(?3+length(CAST(result_json AS BLOB))),0)
-             FROM kb_ops WHERE scope_id=?1 AND kind<>?2",
+             FROM main.kb_ops WHERE scope_id=?1 AND kind<>?2",
             params![scope_id, kind, OPERATION_ROW_OVERHEAD],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -114,17 +114,17 @@ pub(crate) fn prune_operations(tx: &Transaction<'_>, scope_id: &str) -> KbResult
                         ORDER BY created_at DESC, operation_id DESC
                         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
                         AS retained_bytes
-             FROM kb_ops
+             FROM main.kb_ops
              WHERE scope_id=?1 AND kind<>?2
                AND operation_id NOT IN (
                    SELECT json_extract(result_json,'$.candidate_operation_id')
-                   FROM kb_ops
+                   FROM main.kb_ops
                    WHERE scope_id=?1 AND kind=?2 AND json_valid(result_json)
                      AND json_extract(result_json,'$.candidate_operation_id') IS NOT NULL
                      AND json_extract(result_json,'$.state')
                          IN ('prepared','requesting','ready'))
          )
-         DELETE FROM kb_ops
+         DELETE FROM main.kb_ops
          WHERE scope_id=?1 AND kind<>?2
            AND operation_id IN (
                SELECT operation_id FROM ranked

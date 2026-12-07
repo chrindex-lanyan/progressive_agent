@@ -6,6 +6,23 @@ use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct DocumentSource {
+    session_id: Uuid,
+    expected_sha256: String,
+    #[serde(default, deserialize_with = "present")]
+    document_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "present")]
+    event_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "present")]
+    artifact_index: Option<usize>,
+}
+
+pub(super) fn source_unavailable() -> RpcError {
+    RpcError::new(NOT_FOUND, "document source unavailable")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DocumentsPage {
     session_id: Uuid,
     #[serde(default, deserialize_with = "present")]
@@ -94,13 +111,36 @@ pub(super) fn document_rows(
         "SELECT input_id,ordinal,document_id,upload_id,format,sha256,bytes
          FROM input_documents WHERE session_id=?1 ORDER BY input_id,ordinal"
     };
-    let mut statement = db.prepare(sql).map_err(storage_error)?;
-    let mut rows = if let Some(input) = input {
+    let mut statement = db.prepare_cached(sql).map_err(storage_error)?;
+    let rows = if let Some(input) = input {
         statement.query(params![session.to_string(), input.to_string()])
     } else {
         statement.query([session.to_string()])
     }
     .map_err(storage_error)?;
+    collect_documents(rows)
+}
+
+pub(super) fn pending_document_rows(
+    db: &Connection,
+    session: Uuid,
+) -> std::result::Result<BTreeMap<Uuid, Vec<InputDocument>>, RpcError> {
+    // Drive the join from the pending queue, independent of the number of old attachments.
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT d.input_id,d.ordinal,d.document_id,d.upload_id,d.format,d.sha256,d.bytes
+             FROM inputs i CROSS JOIN input_documents d
+             WHERE i.session_id=?1 AND i.consumed_by IS NULL
+               AND d.input_id=i.id AND d.session_id=i.session_id
+             ORDER BY i.rowid,d.ordinal",
+        )
+        .map_err(storage_error)?;
+    collect_documents(stmt.query([session.to_string()]).map_err(storage_error)?)
+}
+
+fn collect_documents(
+    mut rows: rusqlite::Rows<'_>,
+) -> std::result::Result<BTreeMap<Uuid, Vec<InputDocument>>, RpcError> {
     let mut documents = BTreeMap::<Uuid, Vec<InputDocument>>::new();
     while let Some(row) = rows.next().map_err(storage_error)? {
         let id = canonical_uuid(row, 0).map_err(storage_error)?;
@@ -115,6 +155,23 @@ pub(super) fn document_rows(
         document_uploads::validate_documents(items).map_err(storage_error)?;
     }
     Ok(documents)
+}
+
+// Owned provenance lets an operator download check detached input text without
+// holding Storage. The same validator still checks the immutable input/snapshot.
+pub(super) struct ConsumedDocumentEvidence {
+    input: InputRecord,
+    source: JournalEvent,
+    snapshot: JournalEvent,
+}
+
+impl ConsumedDocumentEvidence {
+    pub(super) fn verify(
+        &self,
+        read: &dyn Fn(&AssetRef) -> std::result::Result<Vec<u8>, RpcError>,
+    ) -> std::result::Result<(), RpcError> {
+        verify_source(&self.input, &self.source, Some(&self.snapshot), read)
+    }
 }
 
 /// Reused by online consume, startup reconciliation, reads, and preservation
@@ -316,11 +373,7 @@ impl Storage {
         }
         // create_run precedes the main tool prefix, so this also covers a
         // protected prefix that is prepared before its durable snapshot.
-        let running:bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=?1 AND status IN ('active','waiting_approval'))",
-            [session.to_string()],|row| row.get(0),
-        ).map_err(storage_error)?;
-        if running {
+        if self.unfinished_run(session)?.is_some() {
             return Err(document_uploads::contract_rejected(
                 "active_run",
                 "请等待当前运行结束后发送首批文档附件",
@@ -388,6 +441,18 @@ impl Storage {
         document: Uuid,
         check: &dyn Fn() -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<BoundDocument, RpcError> {
+        let (bound, evidence) = self.consumed_document_evidence(session, document, check)?;
+        evidence.verify(&|reference| self.read_document_asset(reference, check))?;
+        check()?;
+        Ok(bound)
+    }
+
+    pub(super) fn consumed_document_evidence(
+        &self,
+        session: Uuid,
+        document: Uuid,
+        check: &dyn Fn() -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<(BoundDocument, ConsumedDocumentEvidence), RpcError> {
         check()?;
         self.require_active(session)?;
         let unavailable = document_uploads::unavailable;
@@ -412,22 +477,26 @@ impl Storage {
             .committed_event_in(session, consumed_by)
             .map_err(storage_error)?
             .ok_or_else(unavailable)?;
-        verify_source(&input, &source, Some(&snapshot), &|reference| {
-            self.read_document_asset(reference, check)
-        })?;
         let document = input
             .documents
-            .into_iter()
+            .iter()
             .find(|item| item.document_id == document)
+            .cloned()
             .ok_or_else(unavailable)?;
-        check()?;
-        Ok(BoundDocument {
-            workspace_id: self.workspace_id,
-            session_id: session,
-            input_id: input.id,
-            consumed_by,
-            document,
-        })
+        Ok((
+            BoundDocument {
+                workspace_id: self.workspace_id,
+                session_id: session,
+                input_id: input.id,
+                consumed_by,
+                document,
+            },
+            ConsumedDocumentEvidence {
+                input,
+                source,
+                snapshot,
+            },
+        ))
     }
 
     pub(super) fn read_document_asset(
@@ -461,25 +530,34 @@ impl Storage {
 
     /// Operator-only source binding. Acceptance is sufficient even while
     /// this direct user input is queued and has no source journal event.
-    pub(crate) fn read_input_document_preview_source(
+    pub(crate) fn session_document_source(&self, args: DocumentSource) -> Result<Value, RpcError> {
+        let invalid = || RpcError::invalid_params("invalid document source binding");
+        if args.session_id.is_nil() || !document_uploads::sha256_valid(&args.expected_sha256) {
+            return Err(invalid());
+        }
+        self.require_active(args.session_id)
+            .map_err(|error| match error.code {
+                NOT_FOUND | CONFLICT => source_unavailable(),
+                _ => error,
+            })?;
+        let (asset, format) = match (args.document_id, args.event_id, args.artifact_index) {
+            (Some(document), None, None) if !document.is_nil() => {
+                self.input_document_source(args.session_id, document, &args.expected_sha256)?
+            }
+            (None, Some(event), Some(index)) if !event.is_nil() && index < 128 => {
+                self.artifact_document_source(args.session_id, event, index, &args.expected_sha256)?
+            }
+            _ => return Err(invalid()),
+        };
+        Ok(json!({"sha256":asset.sha256, "bytes":asset.bytes, "media_type":format.media_type()}))
+    }
+
+    fn input_document_source(
         &self,
         session: Uuid,
         document: Uuid,
         expected_sha256: &str,
-        check: &dyn Fn() -> std::result::Result<(), RpcError>,
-    ) -> std::result::Result<(DocumentFormat, Vec<u8>), RpcError> {
-        use crate::pdf_preview::{MAX_SOURCE_BYTES, source_unavailable};
-        check()?;
-        self.require_active(session).map_err(|error| {
-            if matches!(error.code, NOT_FOUND | CONFLICT) {
-                source_unavailable()
-            } else {
-                error
-            }
-        })?;
-        if document.is_nil() {
-            return Err(source_unavailable());
-        }
+    ) -> Result<(AssetRef, DocumentFormat), RpcError> {
         let input = self
             .db
             .query_row(
@@ -495,13 +573,9 @@ impl Storage {
         let source = document_rows(&self.db, session, Some(input))?
             .remove(&input)
             .and_then(|items| items.into_iter().find(|item| item.document_id == document))
-            .filter(|item| {
-                item.asset.sha256 == expected_sha256
-                    && (1..=MAX_SOURCE_BYTES as u64).contains(&item.asset.bytes)
-            })
+            .filter(|item| item.asset.sha256 == expected_sha256)
             .ok_or_else(source_unavailable)?;
-        let bytes = self.read_document_asset(&source.asset, check)?;
-        Ok((source.format, bytes))
+        Ok((source.asset, source.format))
     }
 
     pub(crate) fn input_documents_page(

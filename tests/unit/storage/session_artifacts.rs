@@ -1,9 +1,8 @@
 use super::*;
+use crate::document_uploads::DocumentFormat;
 use crate::history_access::{
     HistoryAccess, HistoryQuery, ReadContext, ReadTarget, SourcePermission,
 };
-use crate::pdf_preview::{MAX_SOURCE_BYTES, PreviewArgs};
-use crate::pdf_preview::{PreviewKind, SourceFormat};
 use std::collections::BTreeSet;
 
 fn allow(
@@ -736,23 +735,14 @@ fn session_artifact_provenance_reads_v1_but_rejects_unknown_or_ambiguous_v2() {
 }
 
 #[test]
-fn pdf_preview_source_is_bound_to_the_primary_top_level_artifact() {
+fn document_source_is_bound_to_the_primary_top_level_artifact() {
     let (_root, data, workspace) = setup();
     let mut store = Storage::open(&data, &workspace).unwrap();
     let session = store.create_session(Uuid::new_v4(), "PDF").unwrap().id;
     let other = store.create_session(Uuid::new_v4(), "other").unwrap().id;
-    // Source admission only reads immutable bytes. The worker owns PDF parsing.
     let bytes = b"%PDF-1.4\nfixture";
     let entry = artifact(&mut store, bytes, "application/pdf");
     let expected_sha256 = entry["asset"]["sha256"].as_str().unwrap().to_owned();
-    let mut args = PreviewArgs {
-        preview_id: Uuid::new_v4(),
-        session_id: session,
-        event_id: Uuid::nil(),
-        artifact_index: 0,
-        expected_sha256: expected_sha256.clone(),
-        page: 1,
-    };
     let inspect = json!({
         "format":"pdf","source":{"path":"original.pdf","media_type":"application/pdf",
         "sha256":expected_sha256,"bytes":bytes.len()}
@@ -761,7 +751,7 @@ fn pdf_preview_source_is_bound_to_the_primary_top_level_artifact() {
         "format":"pdf","created":true,"sha256":expected_sha256,"size":bytes.len()
     });
     let mut oversized = entry.clone();
-    oversized["asset"]["bytes"] = json!(MAX_SOURCE_BYTES + 1);
+    oversized["asset"]["bytes"] = json!(MAX_ASSET_BYTES + 1);
     let mut forged = inspect.clone();
     forged["source"]["sha256"] = json!("b".repeat(64));
     for (tool, effect, entries, result, accepted) in [
@@ -805,47 +795,31 @@ fn pdf_preview_source_is_bound_to_the_primary_top_level_artifact() {
         ("command.execute", "none", json!([entry]), json!({}), false),
     ] {
         let event = settled_tool_result(&mut store, session, tool, effect, entries, result);
-        args.event_id = event.event_id;
-        let read = store.read_preview_source(&args, PreviewKind::Pdf, &|| Ok(()));
+        let read = |session: Uuid, index: usize, sha: &str| {
+            let args = json!({"session_id":session, "event_id":event.event_id, "artifact_index":index, "expected_sha256":sha});
+            store.session_document_source(serde_json::from_value(args).unwrap())
+        };
+        let resolved = read(session, 0, &expected_sha256);
         if accepted {
-            let (format, read) = read.unwrap();
-            assert_eq!(format, SourceFormat::Pdf);
-            assert_eq!(read.as_slice(), bytes);
-            args.session_id = other;
             assert_eq!(
-                store
-                    .read_preview_source(&args, PreviewKind::Pdf, &|| Ok(()))
-                    .unwrap_err()
-                    .code,
-                NOT_FOUND
+                resolved.unwrap(),
+                json!({"sha256":expected_sha256, "bytes":bytes.len(), "media_type":"application/pdf"})
             );
-            args.session_id = session;
-            args.artifact_index = 1;
-            assert_eq!(
-                store
-                    .read_preview_source(&args, PreviewKind::Pdf, &|| Ok(()))
-                    .unwrap_err()
-                    .code,
-                NOT_FOUND
-            );
-            args.artifact_index = 0;
-            args.expected_sha256 = "b".repeat(64);
-            assert_eq!(
-                store
-                    .read_preview_source(&args, PreviewKind::Pdf, &|| Ok(()))
-                    .unwrap_err()
-                    .code,
-                NOT_FOUND
-            );
-            args.expected_sha256.clone_from(&expected_sha256);
+            for error in [
+                read(other, 0, &expected_sha256).unwrap_err(),
+                read(session, 1, &expected_sha256).unwrap_err(),
+                read(session, 0, &"b".repeat(64)).unwrap_err(),
+            ] {
+                assert_eq!(error.code, NOT_FOUND);
+            }
         } else {
-            assert_eq!(read.unwrap_err().code, NOT_FOUND, "{tool} {effect}");
+            assert_eq!(resolved.unwrap_err().code, NOT_FOUND, "{tool} {effect}");
         }
     }
 }
 
 #[test]
-fn office_preview_derives_format_from_the_saved_primary_artifact() {
+fn document_source_derives_office_format_from_the_saved_primary_artifact() {
     let (_root, data, workspace) = setup();
     let mut store = Storage::open(&data, &workspace).unwrap();
     let session = store
@@ -856,17 +830,17 @@ fn office_preview_derives_format_from_the_saved_primary_artifact() {
         (
             "docx",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            SourceFormat::Docx,
+            DocumentFormat::Docx,
         ),
         (
             "xlsx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            SourceFormat::Xlsx,
+            DocumentFormat::Xlsx,
         ),
         (
             "pptx",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            SourceFormat::Pptx,
+            DocumentFormat::Pptx,
         ),
     ] {
         let original = name.as_bytes();
@@ -894,26 +868,12 @@ fn office_preview_derives_format_from_the_saved_primary_artifact() {
         ] {
             let event =
                 settled_tool_result(&mut store, session, tool, effect, json!([entry]), result);
-            let args = PreviewArgs {
-                preview_id: Uuid::new_v4(),
-                session_id: session,
-                event_id: event.event_id,
-                artifact_index: 0,
-                expected_sha256: sha.clone(),
-                page: 1,
-            };
-            let office = store.read_preview_source(&args, PreviewKind::Office, &|| Ok(()));
+            let office = store.artifact_document_source(session, event.event_id, 0, &sha);
             if accepted {
-                let (resolved, bytes) = office.unwrap();
+                let (asset, resolved) = office.unwrap();
                 assert_eq!(resolved, format);
-                assert_eq!(bytes.as_slice(), original);
-                assert_eq!(
-                    store
-                        .read_preview_source(&args, PreviewKind::Pdf, &|| Ok(()))
-                        .unwrap_err()
-                        .code,
-                    NOT_FOUND
-                );
+                assert_eq!(asset.sha256, sha);
+                assert_eq!(asset.bytes, original.len() as u64);
             } else {
                 assert_eq!(office.unwrap_err().code, NOT_FOUND);
             }
@@ -983,4 +943,323 @@ fn observation_artifact_witnesses_handle_results_before_intent_and_duplicates() 
             "{case}"
         );
     }
+}
+
+#[test]
+fn disk_usage_reads_only_the_captured_committed_prefix() {
+    let (_root, data, workspace) = setup();
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let session = store.create_session(Uuid::new_v4(), "usage").unwrap().id;
+    let first = store.put_asset(b"first request").unwrap();
+    committed(
+        &mut store,
+        draft(
+            session,
+            "request.snapshot",
+            json!({"request_body_asset":first}),
+        ),
+    );
+    let path = data
+        .join("sessions")
+        .join(session.to_string())
+        .join("events.jsonl");
+    let before = fs::metadata(&path).unwrap().len();
+    let captured = store.prepare_disk_usage(session).unwrap();
+    let later = store.put_asset(b"second request").unwrap();
+    committed(
+        &mut store,
+        draft(
+            session,
+            "request.snapshot",
+            json!({"request_body_asset":later}),
+        ),
+    );
+    let old = captured.measure(|| false).unwrap();
+    assert_eq!(old["runtime_assets_complete"], true);
+    assert_eq!(old["journal_bytes"], before);
+    assert_eq!(old["scanned_journal_bytes"], before);
+    assert_eq!(old["runtime_asset_bytes"], first.bytes);
+    let all = store
+        .prepare_disk_usage(session)
+        .unwrap()
+        .measure(|| false)
+        .unwrap();
+    assert_eq!(all["runtime_asset_bytes"], first.bytes + later.bytes);
+    let mut calls = 0;
+    let partial = store
+        .prepare_disk_usage(session)
+        .unwrap()
+        .measure(|| {
+            calls += 1;
+            calls > 2
+        })
+        .unwrap();
+    assert_eq!(partial["runtime_assets_complete"], false);
+    assert_eq!(partial["scanned_journal_bytes"], before);
+    assert_eq!(partial["runtime_asset_bytes"], first.bytes);
+    assert_eq!(partial["journal_bytes"], all["journal_bytes"]);
+}
+
+#[test]
+fn independent_tool_asset_sources_survive_revoke_and_v36_reindex() {
+    let (_root, data, workspace) = setup();
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let a = store.create_session(Uuid::new_v4(), "source").unwrap().id;
+    let b = store
+        .create_session(Uuid::new_v4(), "independent")
+        .unwrap()
+        .id;
+    let c = store.create_session(Uuid::new_v4(), "receiver").unwrap().id;
+    let image_owner = store
+        .create_session(Uuid::new_v4(), "independent original")
+        .unwrap()
+        .id;
+    let png = crate::images::tests::png_bytes(2, 3, false);
+    let asset = store.put_asset(&png).unwrap();
+    let image = crate::images::LoadedImage {
+        source: crate::images::InputImageSource::upload(Uuid::new_v4()),
+        info: crate::images::inspect(&png).unwrap(),
+        bytes: Arc::new(png),
+    };
+    let pending = store
+        .prepare_loaded_attachment_input(
+            image_owner,
+            Uuid::new_v4(),
+            "original",
+            std::slice::from_ref(&image),
+            &[],
+        )
+        .unwrap();
+    store
+        .persist_loaded_attachment_input(pending, &[image], &[])
+        .unwrap();
+    let item = json!([{"asset":asset,"media_type":"text/plain; charset=utf-8"}]);
+    let empty = settled_tool_result(
+        &mut store,
+        a,
+        "file.read",
+        "none",
+        json!([]),
+        json!({"text":"small"}),
+    );
+    assert_eq!(
+        session_artifacts::artifact_result_call(
+            &empty.kind,
+            empty.event_id,
+            &empty.payload,
+            &|r| store.read_asset(r)
+        ),
+        None
+    );
+    let one = tool_result(&mut store, a, item.clone(), json!({}));
+    assert!(
+        session_artifacts::artifact_result_call(&one.kind, one.event_id, &one.payload, &|r| store
+            .read_asset(r))
+        .is_some()
+    );
+    tool_result(&mut store, b, item.clone(), json!({}));
+    tool_result(&mut store, b, item, json!({}));
+    let key = json!({"kind":"tool_artifact","source_id":one.event_id,"ordinal":0});
+    // Recreate the last released on-disk schema while retaining the original journals, inputs and CAS.
+    crate::storage::legacy_schema::demote_schema_to(&store.db, 36, "PRAGMA user_version=36;")
+        .unwrap();
+    drop(store);
+    let store = Storage::open(&data, &workspace).unwrap();
+    assert_eq!(
+        store.asset_grant_sources(a, None).unwrap()["items"][0]["source"],
+        key
+    );
+    assert_eq!(
+        store.asset_grant_sources(b, None).unwrap()["items"][0]["reference"],
+        json!(asset)
+    );
+    let grant = store
+        .create_asset_grant(
+            a,
+            c,
+            serde_json::from_value(key).unwrap(),
+            &asset.sha256,
+            Uuid::new_v4(),
+            &|| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .asset_grant(c, grant.grant_id)
+            .unwrap()
+            .asset
+            .reference,
+        asset
+    );
+    let usage = store
+        .prepare_disk_usage(b)
+        .unwrap()
+        .measure(|| false)
+        .unwrap();
+    assert_eq!(usage["referenced_asset_count"], 1);
+    assert_eq!(usage["referenced_asset_bytes"], asset.bytes);
+    assert_eq!(
+        store
+            .prepare_disk_usage(c)
+            .unwrap()
+            .measure(|| false)
+            .unwrap()["referenced_asset_bytes"],
+        0
+    );
+    assert!(store.revoke_asset_grant(c, grant.grant_id).unwrap());
+    assert!(store.asset_grant(c, grant.grant_id).is_err());
+    assert!(store.check_input_document_asset_scope(b, &asset).is_ok());
+    assert!(
+        store
+            .check_input_document_asset_scope(image_owner, &asset)
+            .is_ok()
+    );
+    assert_eq!(
+        store.asset_grant_sources(image_owner, None).unwrap()["items"],
+        json!([])
+    );
+    assert_eq!(
+        store
+            .check_input_document_asset_scope(c, &asset)
+            .unwrap_err()
+            .code,
+        NOT_FOUND
+    );
+}
+
+#[test]
+fn managed_pages_share_one_grant_but_its_persisted_dependency_cannot_be_delegated() {
+    use crate::history_access::{
+        ManagedReadArgs,
+        managed_text::{ManagedTextRoute, ManagedTextSource},
+    };
+    let (_root, data, path) = setup();
+    let mut store = Storage::open(&data, &path).unwrap();
+    let info = store.create_session(Uuid::new_v4(), "receiver").unwrap();
+    let other = store.create_session(Uuid::new_v4(), "other").unwrap().id;
+    let body = "\u{1}".repeat(4096) + "好!xyz";
+    let source = ManagedTextSource {
+        receiving_workspace: info.workspace_id,
+        receiving_session: info.id,
+        source_workspace: Uuid::new_v4(),
+        source_session: Uuid::new_v4(),
+        file_read_event: Uuid::new_v4(),
+        ordinal: 0,
+        sha256: crate::compaction::digest(body.as_bytes()),
+        bytes: body.len() as u64,
+    };
+    let id = Uuid::new_v4();
+    let creator = Uuid::new_v4();
+    let access = HistoryAccess::default();
+    store
+        .ensure_history_access_dependencies(&access, info.id)
+        .unwrap();
+    access
+        .bind_managed_text(
+            creator,
+            source.clone(),
+            ManagedTextRoute {
+                socket: path.join("unused.sock"),
+                host_pid: 1,
+                owner: creator,
+                operation_id: id,
+                workspace_id: info.workspace_id,
+            },
+        )
+        .unwrap();
+    let frozen = access.freeze_history_grants(info.id).unwrap();
+    for (recipient, grant) in [(info.id, Uuid::new_v4()), (other, id)] {
+        let err = access
+            .managed_page(&frozen, recipient, grant, 0, 3)
+            .unwrap_err();
+        assert_eq!(err.data.unwrap()["code"], "managed_text_unavailable");
+    }
+    let run = Uuid::new_v4();
+    for (offset, end) in [
+        (0, 4096),
+        (4096, 4099),
+        (4099, 4100),
+        (4100, 4101),
+        (4101, 4102),
+        (4102, 4103),
+    ] {
+        let text = &body[offset..end];
+        let next = (end < body.len()).then_some(end);
+        let page = json!({"text":text,"offset":offset,"end":end,"next_offset":next,"has_more":next.is_some()});
+        let context = ReadContext {
+            consumer: info.id,
+            run,
+            step: Uuid::new_v4(),
+            call: Uuid::new_v4(),
+            query: HistoryQuery::ManagedPage(ManagedReadArgs {
+                grant_id: id,
+                offset,
+                max_bytes: Some(end - offset),
+            }),
+        };
+        let (returned, audit) = store
+            .read_session_history_scoped(
+                context,
+                &access,
+                Some(&frozen),
+                None,
+                Some((source.clone(), page.clone())),
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(returned, page);
+        assert_eq!(audit.payload["version"], 7);
+        assert_eq!(audit.payload["grant_ids"], json!([id]));
+        if offset == 4099 {
+            // Legacy whole-session tools retain their own allowance in this same run.
+            for attempt in 0..5 {
+                let query = ReadContext {
+                    consumer: info.id,
+                    run,
+                    step: Uuid::new_v4(),
+                    call: Uuid::new_v4(),
+                    query: HistoryQuery::Sources,
+                };
+                let reply = store.read_session_history_scoped(
+                    query,
+                    &access,
+                    Some(&frozen),
+                    None,
+                    None,
+                    &|| Ok(()),
+                );
+                if attempt < 4 {
+                    reply.unwrap();
+                } else {
+                    assert_eq!(
+                        reply.unwrap_err().message,
+                        "session history run quota exhausted"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        access.managed_sources(&frozen, info.id).unwrap()["sources"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let deps = store.history_dependencies(info.id).unwrap();
+    assert_eq!(
+        deps,
+        BTreeSet::from([SourcePermission::ManagedText(source)])
+    );
+    assert!(
+        access
+            .load_dependencies(info.workspace_id, other, deps.clone())
+            .is_err()
+    );
+    access.revoke_managed_text(creator, id);
+    assert!(access.check_consumer(info.workspace_id, info.id).is_err());
+    let reopened = HistoryAccess::default();
+    reopened
+        .load_dependencies(info.workspace_id, info.id, deps)
+        .unwrap();
+    assert!(reopened.check_consumer(info.workspace_id, info.id).is_err());
 }

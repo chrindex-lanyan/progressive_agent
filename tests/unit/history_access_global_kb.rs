@@ -51,7 +51,7 @@ fn global_kb_write_requires_only_write_grant_and_revocation_preserves_implicit_r
 }
 
 #[test]
-fn global_kb_legacy_grants_bind_creator_and_read_checks_consumer() {
+fn global_kb_write_grants_bind_creator_and_implicit_read_checks_consumer() {
     let access = HistoryAccess::default();
     let [client, other, workspace, consumer] = std::array::from_fn(|_| Uuid::new_v4());
     let source = source();
@@ -64,7 +64,7 @@ fn global_kb_legacy_grants_bind_creator_and_read_checks_consumer() {
             .is_ok()
     );
     let grant = access
-        .grant_model_global_kb(
+        .grant_model_global_kb_write(
             client,
             workspace,
             consumer,
@@ -74,7 +74,7 @@ fn global_kb_legacy_grants_bind_creator_and_read_checks_consumer() {
         .unwrap();
     assert_eq!(
         access
-            .grant_model_global_kb(
+            .grant_model_global_kb_write(
                 client,
                 workspace,
                 consumer,
@@ -195,7 +195,7 @@ fn global_kb_limits_and_history_stay_bounded_and_do_not_authorize() {
     let source = source();
     for _ in 0..MAX_GRANTS_PER_CLIENT {
         access
-            .grant_model_global_kb(
+            .grant_model_global_kb_write(
                 client,
                 workspace,
                 Uuid::new_v4(),
@@ -204,21 +204,20 @@ fn global_kb_limits_and_history_stay_bounded_and_do_not_authorize() {
             )
             .unwrap();
     }
-    assert!(
-        access
-            .grant_model_global_kb(
-                client,
-                workspace,
-                consumer,
-                source.clone(),
-                access.prepare_generation().unwrap()
-            )
-            .is_err()
-    );
+    let error = access
+        .grant_model_global_kb_write(
+            client,
+            workspace,
+            consumer,
+            source.clone(),
+            access.prepare_generation().unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(error.data.unwrap()["code"], "kb_model_grant_limit");
     access.clear_client(client);
     for _ in 0..70 {
         let grant = access
-            .grant_model_global_kb(
+            .grant_model_global_kb_write(
                 client,
                 workspace,
                 consumer,

@@ -74,11 +74,27 @@ fn permission_mode_shape_is_narrow_and_distinguishes_query_from_build() {
         classify("/usr/bin/ninja", &["test"]),
         Some(Scope::Workspace)
     );
+    for args in [
+        &["test"][..],
+        &["build"],
+        &["check"],
+        &["test", "--locked"],
+        &["check", "--offline"],
+        &["check", "--offline", "--locked"],
+        &["check", "--locked", "--offline"],
+    ] {
+        assert_eq!(
+            classify("/usr/bin/cargo", args),
+            Some(Scope::Workspace),
+            "{args:?}"
+        );
+    }
+    assert_eq!(classify("/usr/bin/cargo", &["fmt"]), None);
+    assert_eq!(classify("/usr/bin/cargo", &["check", "--release"]), None);
     assert_eq!(
-        classify("/usr/bin/cargo", &["check", "--locked", "--offline"]),
-        Some(Scope::Workspace)
+        classify("/usr/bin/cargo", &["check", "--locked", "--locked"]),
+        None
     );
-    assert_eq!(classify("/usr/bin/cargo", &["check"]), None);
     assert_eq!(classify("/opt/tools/cargo", &["check", "--offline"]), None);
 }
 

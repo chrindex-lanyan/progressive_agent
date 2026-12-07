@@ -3,14 +3,16 @@
 //! Effective permissions and lifecycle fences are process-local. Dependencies
 //! describe already consumed data and must be rehydrated from verified audit
 //! before model admission; they never restore a Grant.
+pub(crate) mod managed_text;
+pub(crate) mod shared_context;
 use crate::image_uploads;
-use crate::pdf_preview::{self, Lease, PreviewRequest, Ticket};
 use crate::remote_ssh::{CapturedRemoteSsh, RemoteSshGrant, RemoteSshSource};
 use crate::wire::{self, RpcError};
 use crate::workspace_roots::{
     DOCUMENT_READ_TOOL, IMAGE_READ_TOOL, PreparedRoot, RootAccess, RootGrant, RootOperation,
     RootPermission, RootReadPermission, RootSource,
 };
+use managed_text::ManagedTextSource;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,11 +62,16 @@ pub(crate) enum ReadTarget {
     SessionArtifacts,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+mod selected;
+pub(crate) use selected::SelectedAsset;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionSource {
     pub(crate) session_id: Uuid,
     pub(crate) target: ReadTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) selected: Option<SelectedAsset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) source_workspace_id: Option<Uuid>,
 }
@@ -96,10 +103,21 @@ enum RootImageAccess {
     ImageRead,
 }
 
+/// Provenance of the source session's own submitted text, not its imported
+/// context, artifacts, or the holder of an explicit grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceTextSource {
+    pub(crate) workspace_id: Uuid,
+    pub(crate) workspace_text_session_id: Uuid,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum SourcePermission {
     Session(SessionSource),
+    WorkspaceText(WorkspaceTextSource),
+    ManagedText(ManagedTextSource),
     Root(RootSource),
     RootDocument(RootDocumentSource),
     RootImage(RootImageSource),
@@ -149,6 +167,7 @@ impl SourcePermission {
         Self::Session(SessionSource {
             session_id,
             target,
+            selected: None,
             source_workspace_id: None,
         })
     }
@@ -161,6 +180,7 @@ impl SourcePermission {
         Self::Session(SessionSource {
             session_id,
             target,
+            selected: None,
             source_workspace_id: (source_workspace != consumer_workspace)
                 .then_some(source_workspace),
         })
@@ -168,6 +188,8 @@ impl SourcePermission {
     pub(crate) fn source_workspace(&self, current: Uuid) -> Option<Uuid> {
         match self {
             Self::Session(s) => Some(s.source_workspace_id.unwrap_or(current)),
+            Self::WorkspaceText(s) => Some(s.workspace_id),
+            Self::ManagedText(s) => Some(s.source_workspace),
             Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
@@ -177,13 +199,21 @@ impl SourcePermission {
     }
     pub(crate) fn rebase(&self, origin: Uuid, consumer_workspace: Uuid) -> Self {
         match self {
-            Self::Session(s) => Self::in_workspace(
-                s.session_id,
-                s.target,
-                s.source_workspace_id.unwrap_or(origin),
+            Self::Session(s) => Self::Session(SessionSource {
+                source_workspace_id: (s.source_workspace_id.unwrap_or(origin)
+                    != consumer_workspace)
+                    .then_some(s.source_workspace_id.unwrap_or(origin)),
+                ..s.clone()
+            }),
+            Self::WorkspaceText(s) if s.workspace_id != consumer_workspace => Self::in_workspace(
+                s.workspace_text_session_id,
+                ReadTarget::SessionHistory,
+                s.workspace_id,
                 consumer_workspace,
             ),
-            Self::Root(_)
+            Self::WorkspaceText(_)
+            | Self::ManagedText(_)
+            | Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
             | Self::GlobalKb(_)
@@ -196,6 +226,9 @@ impl SourcePermission {
     pub(crate) fn session_id(&self) -> Option<Uuid> {
         match self {
             Self::Session(s) => Some(s.session_id),
+            Self::WorkspaceText(s) => Some(s.workspace_text_session_id),
+            // The foreign worker owns that session. It is never a local history lookup.
+            Self::ManagedText(_) => None,
             Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
@@ -209,9 +242,22 @@ impl SourcePermission {
                 !workspace.is_nil()
                     && !s.session_id.is_nil()
                     && s.session_id != consumer
+                    && s.selected.as_ref().is_none_or(|item| {
+                        s.target == ReadTarget::SessionArtifacts
+                            && s.source_workspace_id.is_none()
+                            && item.valid_source()
+                            && crate::document_uploads::sha256_valid(&item.expected_sha256)
+                    })
                     && s.source_workspace_id
                         .is_none_or(|source| !source.is_nil() && source != workspace)
             }
+            Self::WorkspaceText(s) => {
+                !workspace.is_nil()
+                    && s.workspace_id == workspace
+                    && !s.workspace_text_session_id.is_nil()
+                    && s.workspace_text_session_id != consumer
+            }
+            Self::ManagedText(s) => s.valid(workspace, consumer),
             Self::Root(r) => r.valid_for(workspace),
             Self::RootDocument(source) => source.root.valid_for(workspace),
             Self::RootImage(source) => {
@@ -230,6 +276,10 @@ impl SourcePermission {
         Self::new(session_id, ReadTarget::SessionHistory)
     }
 
+    pub(crate) fn is_workspace_text(&self) -> bool {
+        matches!(self, Self::WorkspaceText(_))
+    }
+
     pub(crate) fn is_global_kb(&self) -> bool {
         matches!(self, Self::GlobalKb(_))
     }
@@ -243,6 +293,8 @@ pub(crate) struct AccessGrant {
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct HistoryGrant {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) selected: Option<SelectedAsset>,
     pub(crate) target: ReadTarget,
     pub(crate) grant_id: Uuid,
     pub(crate) created_by: Uuid,
@@ -263,8 +315,40 @@ impl HistoryGrant {
         SourcePermission::Session(SessionSource {
             session_id: self.source_session_id,
             target: self.target,
+            selected: self.selected.clone(),
             source_workspace_id: self.source_workspace_id,
         })
+    }
+}
+
+/// The session grant identities available to a Step when it started.
+#[derive(Debug, Default)]
+pub(crate) struct FrozenHistoryGrants {
+    grants: BTreeMap<Uuid, (ReadTarget, Uuid)>,
+    managed: BTreeSet<Uuid>,
+}
+
+impl FrozenHistoryGrants {
+    pub(crate) fn history_sources(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.grants.values().filter_map(|(target, source)| {
+            (*target == ReadTarget::SessionHistory).then_some(*source)
+        })
+    }
+
+    pub(crate) fn has_history(&self) -> bool {
+        self.history_sources().next().is_some()
+    }
+
+    pub(crate) fn has_history_source(&self, source: Uuid) -> bool {
+        self.history_sources().any(|id| id == source)
+    }
+
+    pub(crate) fn has_managed(&self) -> bool {
+        !self.managed.is_empty()
+    }
+
+    fn contains(&self, grant: &HistoryGrant) -> bool {
+        self.grants.get(&grant.grant_id) == Some(&(grant.target, grant.source_session_id))
     }
 }
 
@@ -284,15 +368,17 @@ struct Changes {
 
 #[derive(Default)]
 struct State {
+    managed: BTreeMap<Uuid, managed_text::ManagedGrant>,
+    context: BTreeMap<Uuid, shared_context::Grant>,
     grants: Vec<HistoryGrant>,
     model_kb: global_kb::ModelKbState,
     remote_ssh: crate::remote_ssh::Registry,
     cross_operations: BTreeMap<Uuid, BTreeMap<Uuid, cross_workspace::IssuedGrant>>,
     changes: BTreeMap<Uuid, Changes>,
     dependencies: BTreeMap<Uuid, BTreeSet<SourcePermission>>,
+    workspace_text_sources: BTreeSet<WorkspaceTextSource>,
     loaded: BTreeMap<Uuid, Uuid>,
     fences: BTreeMap<Uuid, usize>,
-    pdf_previews: pdf_preview::Registry,
     image_uploads: image_uploads::Registry,
     generation: u64,
 }
@@ -336,7 +422,7 @@ fn denied(code: &'static str) -> RpcError {
 #[derive(Default)]
 pub(crate) struct HistoryAccess {
     state: Mutex<State>,
-    pdf_preview_changed: tokio::sync::Notify,
+    pub(crate) workbench_route: OnceLock<Uuid>,
     image_upload_changed: tokio::sync::Notify,
     image_upload_sweeper: std::sync::atomic::AtomicBool,
     notifications: Option<tokio::sync::broadcast::Sender<wire::CoreEvent>>,
@@ -662,7 +748,7 @@ impl HistoryAccess {
     pub(crate) fn new(notifications: tokio::sync::broadcast::Sender<wire::CoreEvent>) -> Self {
         Self {
             state: Mutex::new(State::default()),
-            pdf_preview_changed: tokio::sync::Notify::new(),
+            workbench_route: OnceLock::new(),
             image_upload_changed: tokio::sync::Notify::new(),
             image_upload_sweeper: std::sync::atomic::AtomicBool::new(false),
             notifications: Some(notifications),
@@ -703,7 +789,6 @@ impl HistoryAccess {
             .filter(|g| g.consumer_session_id == consumer)
             .map(HistoryGrant::permission)
             .collect();
-        sources.extend(state.model_kb.sources(workspace, consumer));
         sources.extend(
             state
                 .remote_ssh
@@ -871,7 +956,7 @@ impl HistoryAccess {
         permission: SourcePermission,
         generation: u64,
     ) -> Result<HistoryGrant, RpcError> {
-        let SourcePermission::Session(source) = permission else {
+        let SourcePermission::Session(source) = &permission else {
             return Err(RpcError::invalid_params(
                 "session lifetime requires a history source",
             ));
@@ -913,11 +998,12 @@ impl HistoryAccess {
             return Err(denied("session_history_grant_limit"));
         }
         let mut sources = self.active_sources(&state, workspace, consumer)?;
-        sources.insert(permission);
+        sources.insert(permission.clone());
         if sources.len() > MAX_SOURCES_PER_CONSUMER {
             return Err(denied("session_history_source_limit"));
         }
         let grant = HistoryGrant {
+            selected: None,
             target: source.target,
             grant_id: Uuid::new_v4(),
             created_by: creator,
@@ -1031,6 +1117,35 @@ impl HistoryAccess {
         )
     }
 
+    pub(crate) fn freeze_history_grants(
+        &self,
+        consumer: Uuid,
+    ) -> Result<FrozenHistoryGrants, RpcError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| denied("grant_registry_unavailable"))?;
+        if state.fences.contains_key(&consumer) {
+            return Ok(FrozenHistoryGrants::default());
+        }
+        let grants = state
+            .grants
+            .iter()
+            .filter(|g| {
+                g.consumer_session_id == consumer
+                    && !state.fences.contains_key(&g.source_session_id)
+            })
+            .map(|g| (g.grant_id, (g.target, g.source_session_id)))
+            .collect();
+        let managed = state
+            .managed
+            .iter()
+            .filter(|(_, grant)| grant.source.receiving_session == consumer && grant.next.is_some())
+            .map(|(&id, _)| id)
+            .collect();
+        Ok(FrozenHistoryGrants { grants, managed })
+    }
+
     pub(crate) fn available(&self, consumer: Uuid) -> bool {
         self.available_for(consumer, ReadTarget::SessionHistory)
     }
@@ -1053,11 +1168,22 @@ impl HistoryAccess {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn sources(
         &self,
         workspace: Uuid,
         consumer: Uuid,
         target: ReadTarget,
+    ) -> Result<Vec<SourcePermission>, RpcError> {
+        self.sources_scoped(workspace, consumer, target, None)
+    }
+
+    pub(crate) fn sources_scoped(
+        &self,
+        workspace: Uuid,
+        consumer: Uuid,
+        target: ReadTarget,
+        frozen: Option<&FrozenHistoryGrants>,
     ) -> Result<Vec<SourcePermission>, RpcError> {
         let state = self
             .state
@@ -1074,6 +1200,7 @@ impl HistoryAccess {
                     && g.consumer_session_id == consumer
                     && g.target == target
                     && !state.fences.contains_key(&g.source_session_id)
+                    && frozen.is_none_or(|scope| scope.contains(g))
             })
             .map(HistoryGrant::permission)
             .collect();
@@ -1479,14 +1606,34 @@ impl HistoryAccess {
                             g.workspace_id == workspace
                                 && g.consumer_session_id == consumer
                                 && g.source_session_id == source.session_id
+                                && g.selected == source.selected
                                 && g.target == source.target
                                 && g.source_workspace_id == source.source_workspace_id
                         })
                         .ok_or_else(|| denied("session_history_grant_required"))?;
                     grants.push(AccessGrant {
                         grant_id: grant.grant_id,
-                        source: SourcePermission::Session(*source),
+                        source: SourcePermission::Session(source.clone()),
                     });
+                }
+                SourcePermission::ManagedText(item) => {
+                    let (&grant_id, _) = state
+                        .managed
+                        .iter()
+                        .find(|(_, grant)| item.valid(workspace, consumer) && grant.source == *item)
+                        .ok_or_else(|| denied("managed_text_revoked"))?;
+                    grants.push(AccessGrant {
+                        grant_id,
+                        source: source.clone(),
+                    });
+                }
+                SourcePermission::WorkspaceText(source) => {
+                    if source.workspace_id != workspace
+                        || state.fences.contains_key(&source.workspace_text_session_id)
+                        || !state.workspace_text_sources.contains(source)
+                    {
+                        return Err(denied("workspace_text_source_unavailable"));
+                    }
                 }
                 SourcePermission::Root(root) => {
                     roots.insert(
@@ -1567,6 +1714,48 @@ impl HistoryAccess {
         Ok(grants)
     }
 
+    /// Only Storage can supply the live proof. A journal receipt can name a
+    /// dependency, but cannot populate this set or bypass a lifecycle fence.
+    pub(crate) fn confirm_workspace_text_source(
+        &self,
+        witness: crate::storage::WorkspaceTextWitness,
+    ) -> Result<(), RpcError> {
+        let source = witness.source();
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| denied("grant_registry_unavailable"))?;
+        if state.fences.contains_key(&source.workspace_text_session_id) {
+            return Err(denied("session_history_lifecycle_pending"));
+        }
+        state.workspace_text_sources.insert(source);
+        Ok(())
+    }
+
+    pub(crate) fn unconfirmed_workspace_text_sources(
+        &self,
+        consumer: Uuid,
+    ) -> Result<Vec<WorkspaceTextSource>, RpcError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| denied("grant_registry_unavailable"))?;
+        Ok(state
+            .dependencies
+            .get(&consumer)
+            .into_iter()
+            .flatten()
+            .filter_map(|source| match source {
+                SourcePermission::WorkspaceText(source)
+                    if !state.workspace_text_sources.contains(source) =>
+                {
+                    Some(*source)
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
     pub(crate) fn dependencies_loaded(&self, consumer: Uuid) -> bool {
         self.state
             .lock()
@@ -1617,6 +1806,15 @@ impl HistoryAccess {
             .state
             .lock()
             .map_err(|_| denied("grant_registry_unavailable"))?;
+        self.check_consumer_state(&state, workspace, consumer)
+    }
+
+    fn check_consumer_state(
+        &self,
+        state: &State,
+        workspace: Uuid,
+        consumer: Uuid,
+    ) -> Result<(), RpcError> {
         if state.loaded.get(&consumer) != Some(&workspace) {
             return Err(denied("session_history_provenance_unloaded"));
         }
@@ -1624,10 +1822,26 @@ impl HistoryAccess {
             return Err(denied("session_history_lifecycle_pending"));
         }
         if let Some(sources) = state.dependencies.get(&consumer) {
-            self.match_sources(&state, workspace, consumer, sources)
+            self.match_sources(state, workspace, consumer, sources)
                 .map_err(|_| denied("session_history_context_revoked"))?;
         }
         Ok(())
+    }
+
+    /// Storage already holds its worker lock. A catalog-only receipt has no
+    /// admitted sources, but still rechecks the consumer before committing.
+    pub(crate) fn commit_history_catalog<T>(
+        &self,
+        workspace: Uuid,
+        consumer: Uuid,
+        audit: impl FnOnce() -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| denied("grant_registry_unavailable"))?;
+        self.check_consumer_state(&state, workspace, consumer)?;
+        audit()
     }
 
     pub(crate) fn check_loaded_consumer(&self, consumer: Uuid) -> Result<(), RpcError> {
@@ -1644,7 +1858,8 @@ impl HistoryAccess {
 
     pub(crate) fn clear_client(&self, creator: Uuid) {
         if let Ok(mut state) = self.state.lock() {
-            state.pdf_previews.clear_client(creator);
+            state.managed.retain(|_, grant| grant.creator != creator);
+            state.context.retain(|_, grant| grant.creator != creator);
             state.image_uploads.clear_client(creator);
             state
                 .grants
@@ -1665,7 +1880,8 @@ impl HistoryAccess {
 
     pub(crate) fn clear(&self) {
         if let Ok(mut state) = self.state.lock() {
-            state.pdf_previews.clear();
+            state.managed.clear();
+            state.context.clear();
             state.image_uploads.clear();
             state.grants.clear();
             state.changes.clear();
@@ -1775,104 +1991,6 @@ impl HistoryAccess {
         });
     }
 
-    pub(crate) fn begin_preview(
-        self: &Arc<Self>,
-        client: Uuid,
-        request: &PreviewRequest,
-        office_ready: bool,
-    ) -> Result<Lease, RpcError> {
-        let mut state = self.state.lock().map_err(|_| pdf_preview::unavailable())?;
-        if state.fences.contains_key(&request.session_id) {
-            return Err(pdf_preview::source_unavailable());
-        }
-        let ticket = state.pdf_previews.start(
-            client,
-            request.preview_id,
-            request.session_id,
-            request.wait_budget(office_ready),
-        )?;
-        Ok(Lease::new(self.clone(), ticket))
-    }
-
-    pub(crate) fn cancel_pdf_preview(
-        &self,
-        client: Uuid,
-        id: Uuid,
-    ) -> Result<pdf_preview::Cancellation, RpcError> {
-        self.state
-            .lock()
-            .map_err(|_| pdf_preview::unavailable())?
-            .pdf_previews
-            .cancel(client, id)
-    }
-
-    pub(crate) fn finish_pdf_preview(
-        &self,
-        ticket: &Arc<Ticket>,
-        response_deadline: std::time::Instant,
-    ) -> Result<(), RpcError> {
-        let mut state = self.state.lock().map_err(|_| pdf_preview::unavailable())?;
-        state.pdf_previews.check(ticket, response_deadline)?;
-        state.pdf_previews.release(ticket);
-        self.pdf_preview_changed.notify_waiters();
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn check_pdf_preview(
-        &self,
-        ticket: &Arc<Ticket>,
-        response_deadline: std::time::Instant,
-    ) -> Result<(), RpcError> {
-        self.state
-            .lock()
-            .map_err(|_| pdf_preview::unavailable())?
-            .pdf_previews
-            .check(ticket, response_deadline)
-    }
-
-    pub(crate) fn release_pdf_preview(&self, ticket: &Arc<Ticket>) {
-        if let Ok(mut state) = self.state.lock() {
-            state.pdf_previews.release(ticket);
-            self.pdf_preview_changed.notify_waiters();
-        }
-    }
-
-    pub(crate) fn pdf_previews_empty(&self) -> bool {
-        self.state
-            .lock()
-            .is_ok_and(|state| state.pdf_previews.is_empty())
-    }
-
-    pub(crate) async fn drain_pdf_previews(&self, budget: std::time::Duration) -> bool {
-        self.drain_pdf_previews_with(budget, || async {}).await
-    }
-
-    async fn drain_pdf_previews_with<F, Fut>(
-        &self,
-        budget: std::time::Duration,
-        mut before_await: F,
-    ) -> bool
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = ()>,
-    {
-        tokio::time::timeout(budget, async {
-            loop {
-                let changed = self.pdf_preview_changed.notified();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                if self.pdf_previews_empty() {
-                    break;
-                }
-                before_await().await;
-                changed.await;
-            }
-        })
-        .await
-        .is_ok()
-    }
-
     pub(crate) fn fence(self: &Arc<Self>, session: Uuid) -> Result<LifecycleFence, RpcError> {
         let mut state = self
             .state
@@ -1883,7 +2001,6 @@ impl HistoryAccess {
             .checked_add(1)
             .ok_or_else(|| denied("grant_generation_exhausted"))?;
         *state.fences.entry(session).or_default() += 1;
-        state.pdf_previews.cancel_session(session);
         state.image_uploads.clear_session(session);
         Ok(LifecycleFence {
             access: self.clone(),
@@ -1903,6 +2020,10 @@ impl LifecycleFence {
             .state
             .lock()
             .map_err(|_| denied("grant_registry_unavailable"))?;
+        state
+            .managed
+            .retain(|_, grant| grant.source.receiving_session != self.session);
+        state.context.retain(|_, g| g.consumer != self.session);
         let removed: Vec<_> = state
             .grants
             .iter()
@@ -1914,6 +2035,9 @@ impl LifecycleFence {
         state.grants.retain(|g| {
             g.consumer_session_id != self.session && g.source_session_id != self.session
         });
+        state
+            .workspace_text_sources
+            .retain(|s| s.workspace_text_session_id != self.session);
         for grant in &removed {
             if grant.lifetime.is_none() || state.changes.contains_key(&grant.created_by) {
                 state.record(grant, "revoked", "core:session_lifecycle".into());
@@ -2009,47 +2133,33 @@ mod drain_wakeup_tests {
             "drain_image_uploads must observe notifications fired after unlocking state"
         );
     }
-
-    #[tokio::test]
-    async fn drain_pdf_previews_does_not_lose_wakeup_between_state_check_and_await() {
-        let access = Arc::new(HistoryAccess::default());
-        let ticket = access
-            .state
-            .lock()
-            .unwrap()
-            .pdf_previews
-            .start(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                Duration::from_secs(5),
-            )
-            .unwrap();
-        let mut ticket = Some(ticket);
-        let access_for_hook = access.clone();
-        let drained = access
-            .drain_pdf_previews_with(Duration::from_millis(100), || {
-                if let Some(t) = ticket.take() {
-                    access_for_hook.release_pdf_preview(&t);
-                }
-                async {}
-            })
-            .await;
-        assert!(
-            drained,
-            "drain_pdf_previews must observe notifications fired after unlocking state"
-        );
-    }
 }
 
 pub(crate) enum HistoryQuery {
     Sources,
     Search(crate::storage::SearchSession),
     Event(crate::storage::ReadSessionEvent),
+    WorkspaceText(WorkspaceTextQuery),
     ArtifactSources,
+    ManagedSources,
+    ManagedPage(ManagedReadArgs),
     ArtifactList(crate::storage::ListSessionArtifacts),
     ArtifactGet(crate::storage::ReadSessionArtifact),
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManagedReadArgs {
+    pub(crate) grant_id: Uuid,
+    #[serde(default)]
+    pub(crate) offset: usize,
+    pub(crate) max_bytes: Option<usize>,
+}
+
+pub(crate) enum WorkspaceTextQuery {
+    Search(crate::storage::SearchSession),
+    Event(crate::storage::ReadSessionEvent),
+}
+
 impl HistoryQuery {
     pub(crate) fn target(&self) -> ReadTarget {
         match self {
@@ -2062,8 +2172,14 @@ impl HistoryQuery {
     pub(crate) fn method(&self) -> &'static str {
         match self {
             Self::Sources => "history.sources",
-            Self::Search(_) => "history.search",
-            Self::Event(_) => "history.event.get",
+            Self::Search(_) | Self::WorkspaceText(WorkspaceTextQuery::Search(_)) => {
+                "history.search"
+            }
+            Self::Event(_) | Self::WorkspaceText(WorkspaceTextQuery::Event(_)) => {
+                "history.event.get"
+            }
+            Self::ManagedSources => managed_text::SOURCES,
+            Self::ManagedPage(_) => managed_text::READ,
             Self::ArtifactSources => "history.artifact.sources",
             Self::ArtifactList(_) => "history.artifact.list",
             Self::ArtifactGet(_) => "history.artifact.get",

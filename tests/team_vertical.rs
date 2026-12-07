@@ -3,6 +3,7 @@
 //! task DAG/revision CAS, blackboard locks/CAS/TTL/history, messages, plan
 //! separation, restart durability, and v4 -> v10 migration.
 use progressive_agent::kb::{KbLimits, KbService};
+use progressive_agent::plan::PlanItemInput;
 use progressive_agent::storage::Storage;
 use progressive_agent::team::*;
 use progressive_agent::wire;

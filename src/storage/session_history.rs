@@ -1,7 +1,9 @@
 //! Bounded, read-only user history. Event references do not grant execution.
 use super::*;
+use crate::journal::InputOrigin;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 const TEXT_VERSION: &str = "visible_text_v1";
@@ -90,6 +92,7 @@ pub(super) struct Reader<'a> {
     control: &'a dyn Fn() -> std::result::Result<(), RpcError>,
     deadline: Instant,
     source_scope: Option<(Uuid, Uuid)>,
+    workspace_text_only: bool,
     bytes: Cell<usize>,
     cache: RefCell<HashMap<String, Vec<u8>>>,
 }
@@ -103,6 +106,7 @@ impl<'a> Reader<'a> {
             control,
             deadline: Instant::now() + Duration::from_secs(2),
             source_scope: None,
+            workspace_text_only: false,
             bytes: Cell::new(0),
             cache: RefCell::new(HashMap::new()),
         }
@@ -156,6 +160,67 @@ impl<'a> Reader<'a> {
         self.check()?; // A deadline is not durable corruption.
         result.map_err(storage_error)
     }
+    fn cursor_version(&self) -> u32 {
+        if self.workspace_text_only { 2 } else { 1 }
+    }
+
+    fn text_visible(&self, event: &JournalEvent, rehydrated_calls: &BTreeSet<&str>) -> bool {
+        if role(event).is_none() {
+            return false;
+        }
+        if self.source_scope.is_none() {
+            return true;
+        }
+        match event.kind.as_str() {
+            // An injected input can have the user role for replay without being
+            // the receiving session's own submission. Let normal projection
+            // validate any untyped or malformed input rather than guessing.
+            "user.message" => event
+                .payload
+                .get("origin")
+                .and_then(|origin| InputOrigin::deserialize(origin).ok())
+                .is_none_or(|origin| origin.is_direct()),
+            "tool.result" => !event.payload["call_id"]
+                .as_str()
+                .is_some_and(|id| rehydrated_calls.contains(id)),
+            _ => true,
+        }
+    }
+    fn rehydrated_calls<'event>(
+        &self,
+        history: &'event [JournalEvent],
+    ) -> std::result::Result<BTreeSet<&'event str>, RpcError> {
+        let mut calls = BTreeSet::new();
+        if self.source_scope.is_none() || self.workspace_text_only {
+            return Ok(calls); // Only the broader scoped projection needs this filter.
+        }
+        for event in history {
+            self.check()?;
+            let payload = &event.payload;
+            let automatic_read = match event.kind.as_str() {
+                // Admitted source audits were checked before constructing this reader.
+                "audit.note" => {
+                    payload["action"] == crate::history_access::AUDIT_ACTION
+                        && payload["method"]
+                            .as_str()
+                            .is_some_and(|name| name.starts_with("history."))
+                }
+                // Local recall can return a prior history tool result under a new call ID.
+                // It requires a matching intent before it can produce evidence.
+                "tool.intent" => payload["plan"]["name"]
+                    .as_str()
+                    .is_some_and(|name| crate::recall::NAMES.contains(&name)),
+                _ => false,
+            };
+            if automatic_read {
+                let id = payload["call_id"]
+                    .as_str()
+                    .ok_or_else(|| limited("missing history read call identity"))?;
+                calls.insert(id);
+            }
+        }
+        Ok(calls)
+    }
     pub(super) fn asset(&self, reference: &AssetRef) -> std::result::Result<Vec<u8>, RpcError> {
         self.check()?;
         if let Some(bytes) = self.cache.borrow().get(&reference.sha256) {
@@ -181,6 +246,92 @@ impl<'a> Reader<'a> {
     }
     pub(super) fn text(&self, event: &JournalEvent) -> std::result::Result<String, RpcError> {
         visible_text(event, &|reference| self.asset(reference))
+    }
+
+    fn readable_text(
+        &self,
+        event: &JournalEvent,
+        rehydrated: &BTreeSet<&str>,
+    ) -> std::result::Result<Option<Arc<history_index::VisibleText>>, RpcError> {
+        if self.workspace_text_only {
+            let Some(text) = self.workspace_text(event)? else {
+                return Ok(None);
+            };
+            Ok(Some(Arc::new(history_index::VisibleText::build(
+                text,
+                Vec::new(),
+                &|| self.check(),
+            )?)))
+        } else if self.text_visible(event, rehydrated) {
+            self.indexed_text(event).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn workspace_text(
+        &self,
+        event: &JournalEvent,
+    ) -> std::result::Result<Option<String>, RpcError> {
+        self.check()?;
+        if event.kind != "user.message" {
+            return Ok(None);
+        }
+        let payload = &event.payload;
+        let origin = payload
+            .get("origin")
+            .and_then(|origin| InputOrigin::deserialize(origin).ok());
+        // The runner uses the input ID as the event ID. Direct submissions and
+        // operator verification allocate a separate input ID; scheduled inputs
+        // use the same ID for both, even if copied without automation_runs.
+        let operation = payload["operation_id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok());
+        if payload["rendering_version"] != 1
+            || !origin.is_some_and(|origin| origin.is_direct())
+            || event.event_id.is_nil()
+            || payload["input_id"] != json!(event.event_id)
+            || !operation.is_some_and(|id| !id.is_nil() && id != event.event_id)
+            || payload.get("message").is_some() == payload.get("message_asset").is_some()
+        {
+            return Ok(None);
+        }
+        if !self
+            .store
+            .direct_goal_input(event.session_id, event.event_id)?
+        {
+            return Ok(None);
+        }
+        // Journal-only copies cannot establish positive submission provenance.
+        // A newly appended event may still be awaiting its consumption mark.
+        let submitted: Option<String> = self.store.db.query_row(
+            "SELECT content FROM inputs WHERE session_id=?1 AND id=?2 AND operation_id=?3 AND origin=?4 AND created_at=?5",
+            rusqlite::params![
+                event.session_id.to_string(),
+                event.event_id.to_string(),
+                payload["operation_id"].as_str(),
+                payload["origin"].as_str(),
+                payload["created_at"].as_str(),
+            ],
+            |row| row.get(0),
+        ).optional().map_err(storage_error)?;
+        let Some(submitted) = submitted else {
+            return Ok(None);
+        };
+        // Verify the frozen rendering and original UTF-8 against the submitted input.
+        let (message, original) = crate::projection::message_and_original_from_reader(
+            &|reference| self.asset(reference),
+            event,
+        )?;
+        if message["role"] != "user" {
+            return Err(limited("invalid visible history role"));
+        }
+        let text = original.ok_or_else(|| limited("missing original user text"))?;
+        if text != submitted {
+            return Ok(None);
+        }
+        self.check()?;
+        Ok(Some(text))
     }
 
     fn indexed_text(
@@ -268,6 +419,85 @@ fn reference(event: &JournalEvent, text: &history_index::VisibleText) -> Value {
 }
 
 impl Storage {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn shared_context_page(
+        &mut self,
+        session: Uuid,
+        through: &str,
+        cursor: &crate::history_access::shared_context::Cursor,
+        originals_only: bool,
+        check: &dyn Fn() -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<Value, RpcError> {
+        let end = sequence(through)?;
+        let mut position = sequence(&cursor.seq)?;
+        if position == 0 || position > end {
+            return Err(invalid());
+        }
+        let (rows, _, _) = self.event_page(session, position - 1, 64, true)?;
+        let reader = Reader::for_source(self, self.workspace_id, session, check);
+        let mut offset = cursor.offset;
+        let mut left = 4096;
+        let mut entries = Vec::new();
+        let start = position;
+        for event in &rows {
+            reader.check()?;
+            if position > end {
+                break;
+            }
+            if event.seq != position.to_string() {
+                return Err(limited("shared context snapshot changed"));
+            }
+            let eligible = match role(event) {
+                Some("user") => reader.workspace_text(event)?.map(|text| (text, "user")),
+                Some("assistant") if !originals_only => Some((reader.text(event)?, "assistant")),
+                // Tool outcomes can hold private source data. Only their public completion state
+                // is part of a conversation share. No artifact or tool argument is dereferenced.
+                Some("tool") if !originals_only => event.payload["status"]
+                    .as_str()
+                    .filter(|state| {
+                        matches!(
+                            *state,
+                            "completed" | "failed" | "cancelled" | "denied" | "skipped"
+                        )
+                    })
+                    .map(|state| (state.to_owned(), "tool")),
+                _ => None,
+            };
+            if let Some((text, role)) = eligible.filter(|(text, _)| !text.is_empty()) {
+                if offset >= text.len() || !text.is_char_boundary(offset) {
+                    return Err(invalid());
+                }
+                let to = before(&text, offset.saturating_add(left).min(text.len()));
+                if to == offset {
+                    break;
+                }
+                entries.push(
+                    json!({"seq":event.seq,"event_id":event.event_id,"role":role,
+                  "text":&text[offset..to],"offset":offset,"end":to,"bytes":text.len()}),
+                );
+                left -= to - offset;
+                if to < text.len() {
+                    offset = to;
+                    break;
+                }
+            } else if offset != 0 {
+                return Err(invalid());
+            }
+            position += 1;
+            offset = 0;
+            if left == 0 || entries.len() == 8 {
+                break;
+            }
+        }
+        if position == start && offset == cursor.offset {
+            return Err(limited("shared context cursor did not advance"));
+        }
+        Ok(
+            json!({"entries":entries,"next_cursor":(position<=end).then(||json!({"seq":position.to_string(),"offset":offset})),
+          "historical_evidence":true,"instruction_authority":"none"}),
+        )
+    }
+
     pub(crate) fn session_search(
         &self,
         args: SearchSession,
@@ -289,8 +519,10 @@ impl Storage {
         args: SearchSession,
         workspace: Uuid,
         control: &dyn Fn() -> std::result::Result<(), RpcError>,
+        workspace_text_only: bool,
     ) -> std::result::Result<Value, RpcError> {
-        let reader = Reader::for_source(self, workspace, args.session_id, control);
+        let mut reader = Reader::for_source(self, workspace, args.session_id, control);
+        reader.workspace_text_only = workspace_text_only;
         self.session_search_with_reader(args, &reader, MAX_SCAN_EVENTS, SCAN_BYTES)
     }
 
@@ -313,6 +545,7 @@ impl Storage {
             return Err(invalid());
         }
         let history = reader.history(args.session_id)?;
+        let rehydrated = reader.rehydrated_calls(&history)?;
         let head = history.last().ok_or_else(invalid)?;
         let mut cursor = if let Some(encoded) = args.cursor {
             if encoded.len() > 4096 {
@@ -320,7 +553,7 @@ impl Storage {
             }
             let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
             let cursor: SearchCursor = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-            if cursor.version != 1
+            if cursor.version != reader.cursor_version()
                 || cursor.session_id != args.session_id
                 || cursor.workspace_id != reader.workspace_id()
                 || cursor.query != args.query
@@ -331,7 +564,7 @@ impl Storage {
             cursor
         } else {
             SearchCursor {
-                version: 1,
+                version: reader.cursor_version(),
                 session_id: args.session_id,
                 workspace_id: reader.workspace_id(),
                 query: args.query.clone(),
@@ -377,15 +610,15 @@ impl Storage {
                 break;
             }
             scanned += 1;
-            if role(event).is_none() {
-                if cursor.offset != 0 {
-                    return Err(invalid());
+            let indexed = match reader.readable_text(event, &rehydrated) {
+                Ok(Some(text)) => text,
+                Ok(None) => {
+                    if cursor.offset != 0 {
+                        return Err(invalid());
+                    }
+                    cursor.next_seq = (seq + 1).to_string();
+                    continue;
                 }
-                cursor.next_seq = (seq + 1).to_string();
-                continue;
-            }
-            let indexed = match reader.indexed_text(event) {
-                Ok(text) => text,
                 Err(error)
                     if matches!(
                         error.message.as_str(),
@@ -515,8 +748,10 @@ impl Storage {
         args: ReadSessionEvent,
         workspace: Uuid,
         control: &dyn Fn() -> std::result::Result<(), RpcError>,
+        workspace_text_only: bool,
     ) -> std::result::Result<Value, RpcError> {
-        let reader = Reader::for_source(self, workspace, args.session_id, control);
+        let mut reader = Reader::for_source(self, workspace, args.session_id, control);
+        reader.workspace_text_only = workspace_text_only;
         self.session_event_get_with_reader(args, &reader)
     }
 
@@ -537,11 +772,14 @@ impl Storage {
             return Err(invalid());
         }
         let history = reader.history(args.session_id)?;
+        let rehydrated = reader.rehydrated_calls(&history)?;
         let event = history
             .iter()
-            .find(|e| e.event_id == args.event_id && role(e).is_some())
+            .find(|event| event.event_id == args.event_id)
             .ok_or_else(|| RpcError::new(NOT_FOUND, "visible event not found"))?;
-        let indexed = reader.indexed_text(event)?;
+        let indexed = reader
+            .readable_text(event, &rehydrated)?
+            .ok_or_else(|| RpcError::new(NOT_FOUND, "visible event not found"))?;
         let text = &*indexed.text;
         let mut value = reference(event, &indexed);
         if args

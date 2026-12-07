@@ -3,8 +3,15 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {Node,descendants} from './fake-dom.mjs';
 import {createState} from '../../static/state.mjs';
-import {createKbView,KB_CAPABILITIES,KB_AUDIT_QUERY,AUDIT_MAX_OFFSET,AUDIT_PAGE_SIZES,auditNextBoundary}
+import {createKbView as createKbViewBase,KB_CAPABILITIES,KB_AUDIT_QUERY,AUDIT_MAX_OFFSET,AUDIT_PAGE_SIZES,auditNextBoundary}
   from '../../static/views/kb.mjs';
+
+// These KB suites exercise workspace operations; request that scope explicitly now that the UI defaults to global.
+const createKbView = (state, options) => {
+  const view = createKbViewBase(state, options);
+  view.selectScope('workspace');
+  return view;
+};
 
 const ROOT = '11111111-1111-4111-8111-111111111111';
 const A = '22222222-2222-4222-8222-222222222222';

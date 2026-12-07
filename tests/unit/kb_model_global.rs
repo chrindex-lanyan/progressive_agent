@@ -242,15 +242,6 @@ fn global_kb_model_does_not_release_read_result_when_audit_write_fails() {
     let (session, workspace, source) = identity(&f, "audit failure");
     let access = HistoryAccess::default();
     access
-        .grant_model_global_kb(
-            Uuid::new_v4(),
-            workspace,
-            session,
-            source.clone(),
-            access.prepare_generation().unwrap(),
-        )
-        .unwrap();
-    access
         .load_dependencies(workspace, session, BTreeSet::new())
         .unwrap();
     let data = f._root.path().join("data");

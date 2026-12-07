@@ -303,14 +303,6 @@ export function createPermissionControls(state,{rpc,render,refresh,onError,confi
   return {sync,change};
 }
 
-export const CONFIGURATION_FIELDS = Object.freeze([
-  ['available', 'available'],
-  ['recovered', 'recovered'],
-  ['settings_valid', 'settings_valid'],
-  ['prompt_source', 'prompt_source'],
-  ['prompt_bytes', 'prompt_bytes'],
-  ['unavailable_reason', 'unavailable_reason'],
-]);
 export const MODEL_CAPABILITY_FIELDS = Object.freeze([
   ['context_window', 'context_window'],
   ['context_window_source', 'context_window_source'],
@@ -450,7 +442,6 @@ function runFinishedProviderTags(events, runId) {
   const payload = latestRunFinished(events, runId);
   return payload ? modelFailureTags({kind: payload.provider_kind, code: payload.provider_code}) : '';
 }
-export function modelFailureDiagnostic(events, runId) { return modelFailureTags(latestModelFailure(events,runId)); }
 export function explainRunFailure(run, events) {
   const reasons = {
     budget_exhausted: '运行已达到会话限制。请查看用量和运行设置，再决定是否恢复。',
@@ -594,7 +585,9 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
     if(key!==scope){stopTimer();scope=key;observedAt=null;}
     const time=now();if(runId&&observedAt===null)observedAt=time;
     const stale=statusStale(state),running=mode==='running'&&!stale;
-    const kind=running?'running':['stopped','failed'].includes(mode)?'stopped':'paused';
+    // A stale read must not turn a previously running turn into the paused glyph.
+    // Keep the last stable mode glyph and show the separate "状态待同步" marker.
+    const kind=mode==='running'?'running':['stopped','failed'].includes(mode)?'stopped':'paused';
     root.hidden=false;root.dataset.state=mode;root.dataset.stale=String(stale);
     if(sync)sync.hidden=!stale;
     text(label,(stale&&d?'上次确认：':'')+labels[mode]);
@@ -774,9 +767,16 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     }
     rememberScroll();
   }
+  const disclosureOf=node=>{
+    for(let parent=node?.parentElement;parent;parent=parent.parentElement)
+      if(parent.tagName==='DETAILS')return parent;
+    return null;
+  };
   const nestedViewport=target=>{
-    const box=target?.closest?.('details[open] > pre');
-    return box&&!box.hidden?box:null;
+    let box=target;
+    while(box&&box.tagName!=='PRE')box=box.parentElement;
+    if(!box||box.hidden)return null;
+    return disclosureOf(box)?.open?box:null;
   };
   function holdCard(event){
     if(event.button>0)return;
@@ -841,8 +841,14 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const transcript=$('transcript-list');
     if(!historyNavigation&&scroller.parentNode){
       const nav=el(document,'nav','transcript-navigation');nav.setAttribute('aria-label','聊天历史分页');
-      const older=el(document,'button','','更早消息'),latest=el(document,'button','','返回实时');
+      const older=el(document,'button','history-nav-button history-older'),latest=el(document,'button','history-nav-button history-latest');
+      const olderIcon=el(document,'span','history-nav-icon','↑'),latestIcon=el(document,'span','history-nav-icon','↓');
+      olderIcon.setAttribute('aria-hidden','true');latestIcon.setAttribute('aria-hidden','true');
+      older.append(olderIcon,el(document,'span','sr-only','更早消息'));
+      latest.append(latestIcon,el(document,'span','sr-only','返回实时'));
       older.type=latest.type='button';older.setAttribute('aria-controls',transcript.id);latest.setAttribute('aria-controls',transcript.id);
+      older.setAttribute('aria-label','更早消息');older.setAttribute('title','更早消息');
+      latest.setAttribute('aria-label','返回实时');latest.setAttribute('title','返回实时');
       older.onclick=()=>{
         if(older.getAttribute('aria-disabled')==='true')return;
         if(!earlierRowEnd)return loadOlder?.();
@@ -871,8 +877,14 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       latest.hidden=following&&!olderPage&&!state.timeline.request;
       nav.hidden=!state.session||!(paging&&(hasOlder||state.timeline.error)||!latest.hidden);
       older.setAttribute('aria-disabled',String(!hasOlder||!!state.timeline.request));
+      older.dataset.loading=state.timeline.request?'true':'false';
+      const olderLabel=state.timeline.request?'正在读取更早的消息…':!hasOlder&&olderPage?'已到最早一页':'更早消息';
+      older.setAttribute('aria-label',olderLabel);older.setAttribute('title',olderLabel);
+      const latestLabel=!following&&!olderPage&&!state.timeline.request?'返回实时（已暂停跟随实时消息）':'返回实时';
+      latest.setAttribute('aria-label',latestLabel);latest.setAttribute('title',latestLabel);
       const text=state.timeline.error||(state.timeline.request?'正在读取更早的消息…':olderPage?(hasOlder?'正在查看历史，实时消息继续更新。':'已到最早一页，实时消息继续更新。'):following?'':'已暂停跟随实时消息。');
       if(notice.textContent!==text)notice.textContent=text;
+      notice.dataset.level=state.timeline.error?'error':(state.timeline.request||olderPage)?'info':'quiet';
       if((nav.hidden||latest.hidden)&&focusedLatest){
         if(!nav.hidden&&!older.hidden)older.focus({preventScroll:true});else focusConversation();
       }
@@ -892,7 +904,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const variant=JSON.stringify([imageInputAvailable(state),artifactDeliveryAvailable(state),state.capabilities.has('session.asset'),artifactPreviewAvailable(state),artifactPreviewAvailable(state,true),inputDocumentPreviewFormats(state)]);
     const canExpand=lazyPreview.available();
     lazyPreview.sync();
-    const signature=JSON.stringify([state.epoch,state.connectionEpoch,!!older,older?.rowEnd,variant,canExpand,records.map(record=>[record.event_id,effects.get(record.event_id)])]);
+    const signature=JSON.stringify([state.epoch,state.connectionEpoch,!!older,older?.rowEnd,variant,canExpand,records.map(record=>[record.event_id,effects.get(record.event_id),record.request_duration_ms??null,record.duration_ms??null])]);
     if(signature!==transcriptSignature){
       const modeChanged=older!==shownWindow;
       if(modeChanged)reader=null;
@@ -900,7 +912,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       const rows=transcriptRows(records),next=new Map();
       const active=document.activeElement,focusSelector='button,summary,a[href],[tabindex]';
       const pane=scroller.getBoundingClientRect?.();
-      const reading=reader&&scroller.contains(reader)&&reader.parentElement?.open?reader:null;
+      const reading=reader&&scroller.contains(reader)&&disclosureOf(reader)?.open?reader:null;
       const visible=rect=>rect&&pane&&rect.bottom>pane.top&&rect.top<pane.bottom;
       const readerRect=reading?.getBoundingClientRect?.();
       const anchors=[],rekeyed=new Map(),oldByResult=new Map();
@@ -923,7 +935,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         const row=rows[i],item=row.item??row.result??row.source;
         const key=JSON.stringify([row.item?'item':row.source?'call':'result',row.item?.event_id??row.source?.event_id??row.result?.event_id,row.index??null]);
         const attachments=item?.images?.length||item?.documents?.length||item?.artifact_display?.items?.length;
-        const token=JSON.stringify([row.result?.event_id,effects.get(row.result?.event_id),attachments?variant:null,attachments?state.connectionEpoch:null,canExpand]);
+        const token=JSON.stringify([row.result?.event_id,effects.get(row.result?.event_id),row.item?.request_duration_ms??null,row.result?.duration_ms??null,attachments?variant:null,attachments?state.connectionEpoch:null,canExpand]);
         // A result may gain a late invocation or lose its invocation when
         // retention trims it. Preserve that result's open viewport either way.
         const resultId=row.result?.event_id;
@@ -952,7 +964,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         // row when retention trims the prefix. If none survive, show the
         // start of the remaining window, rather than snapping to its tail.
         const retained=key=>rowsByKey.get(rekeyed.get(key)??key);
-        const anchor=anchors.find(({key,reading})=>retained(key)&&(!reading||scroller.contains(reading)&&reading.parentElement?.open));
+        const anchor=anchors.find(({key,reading})=>retained(key)&&(!reading||scroller.contains(reading)&&disclosureOf(reading)?.open));
         const top=(anchor?.reading??retained(anchor?.key)?.node)?.getBoundingClientRect?.().top;
         if(top!==undefined)scroller.scrollTop+=top-anchor.top;else scroller.scrollTop=0;
       }
@@ -1068,7 +1080,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const d=state.data,c=d?.configuration??state.info?.model_runtime,e=eligibility(state),session=state.session;
     if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;clearTranscript();activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('prompt-override').value='';$('model-probe-result').hidden=true;$('export-options').hidden=true;$('replay-result').replaceChildren();$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
     const title=d?.session?.title??session?.title??'选择或新建会话',titleNode=$('chat-title');
-    if(titleNode.textContent!==title)titleNode.textContent=title;
+    if(titleNode.textContent!==title){titleNode.textContent=title;titleNode.title=title;}
     $('manage-lifecycle').textContent=session?lifecycleText(e.life):'—';
     if(session&&e.life==='deleted'&&deletedNoticeEpoch!==state.epoch){
       deletedNoticeEpoch=state.epoch;
@@ -1138,9 +1150,13 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const statusLabel=headerText(header);
     if(headerLabel&&headerLabel.textContent!==statusLabel)headerLabel.textContent=statusLabel;
     if(headerIcon){
-      const kind=headerKind==='running'&&header.stale?'paused':headerKind;
-      if(headerIcon.dataset.kind!==kind){
-        headerIcon.dataset.kind=kind;headerIcon.className='chat-status-icon'+(kind==='running'?' operation-spinner':'');
+      // Keep the last confirmed run glyph while a connection epoch is being
+      // reconciled. The label and data-stale already disclose the stale read;
+      // do not render a transient pause state or a false spinner.
+      const kind=headerKind,stale=String(header.stale);
+      if(headerIcon.dataset.kind!==kind||headerIcon.dataset.stale!==stale){
+        headerIcon.dataset.kind=kind;headerIcon.dataset.stale=stale;
+        headerIcon.className='chat-status-icon'+(kind==='running'&&!header.stale?' operation-spinner':'');
       }
     }
     const toolOutcome=$('tool-outcome-notice');
@@ -1231,9 +1247,15 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         if(c?.storage_poisoned)noteText='存储需要恢复，消息不会发送。';
         else if(e.life&&e.life!=='active')noteText='会话当前为「'+lifecycleText(e.life)+'」，只能查看历史，消息不会发送。';
         else if(d?.controls?.user_stopped)noteText='会话已停止：新消息只会排队；点「恢复运行」继续。';
-        else if(!e.compose)noteText='会话暂不可输入消息，请先查看活动面板。';
-        else if(!modelReady)noteText=(c?.configured===true?'模型尚未就绪，消息不会发送；草稿会保留。':'尚未配置模型，消息不会发送；草稿会保留。请到「设置 → 服务商与模型」配置。');
         else if(d?.controls?.needs_review)noteText='有工具结果待核对，消息暂不会发送；请先核对受影响的操作。';
+        else if(d?.control_persistence_pending||d?.management_pending)noteText='会话状态正在确认，暂不能发送；草稿会保留。';
+        // A reconnect briefly clears the workspace projection. Keep the
+        // composer silent during that unconfirmed window: it is not a durable
+        // reason to tell the operator that the session is unavailable.
+        else if(!workspaceWritable(state)||state.sessionStateStale||state.workspaceLifecycleLoading)noteText='';
+        else if(!d)noteText='';
+        else if(!e.active)noteText='当前会话不可写，消息不会发送。';
+        else if(!modelReady)noteText=(c?.configured===true?'模型尚未就绪，消息不会发送；草稿会保留。':'尚未配置模型，消息不会发送；草稿会保留。请到「设置 → 服务商与模型」配置。');
         else if(!e.send)noteText='权限确认尚未完成，消息暂不会发送。';
         else if(blocked)noteText='正在处理其他操作，消息暂不会发送。';
       }

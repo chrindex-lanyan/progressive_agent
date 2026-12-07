@@ -43,11 +43,11 @@
 
 ## 原图输入
 
-Linux 主会话接受当前工作区内或[由操作者上传](workspace-tools.md#image-uploads)的 PNG/JPEG 原文件。目录模型须同时声明 vision=true 与激活 vision_enabled=true；旧式 ProviderConfig 可显式设置 vision_enabled=true。OpenAI Chat、Responses 与 Anthropic Messages 支持这一激活，DeepSeek 拒绝。声明不触发自动发现、格式转换、OCR 或端点请求；未选中的不支持配置仍可保存，选择时才拒绝。
+Linux 主会话接受显式指定的 PNG/JPEG 原文件：`path` 可相对主工作区，也可为工作区外完整本机绝对路径；也接受[由操作者上传](workspace-tools.md#image-uploads)的原图。目录模型须同时声明 vision=true 与激活 vision_enabled=true；旧式 ProviderConfig 可显式设置 vision_enabled=true。OpenAI Chat、Responses 与 Anthropic Messages 支持这一激活，DeepSeek 拒绝。声明不触发自动发现、格式转换、OCR 或端点请求；未选中的不支持配置仍可保存，选择时才拒绝。
 
 | 边界 | 规则 |
 | --- | --- |
-| 输入来源 | `session.submit.images` 是有序数组，每项仅含 `path` 或 `upload_id`。路径相对主工作区，使用 /，拒绝绝对路径、网址、..、重复路径、受保护文件和越界链接。上传 ID 绑定当前逻辑客户端及会话。附加根图片见[附加根图片](workspace-tools.md#attached-root-images)；跨会话图片及成员输入另批接入。 |
+| 输入来源 | `session.submit.images` 是有序数组，每项仅含 `path` 或 `upload_id`。`path` 可相对主工作区，也可为工作区外完整本机绝对路径；统一使用 `/`，拒绝网址、空路径、`..`、重复路径、含反斜线或冒号的路径、受保护路径和越界链接。工作区外路径仍要经过普通读取的规范化、符号链接和句柄位置检查，只打开所选的普通文件。上传 ID 绑定当前逻辑客户端及会话。附加根图片见[附加根图片](workspace-tools.md#attached-root-images)；跨会话图片及成员输入另批接入。 |
 | 原图验证 | 按实际字节识别并完整解码。只接受静态 PNG/JPEG，拒绝动画、损坏和截断文件。每张最多 1 MiB、每边最多 4096 像素，工作区文件读取另受 `tools.max_file_bytes` 更低上限约束。单次输入及完整请求含历史均最多 4 张、4 MiB。 |
 | 持久化 | 首次入队保存原字节的 SHA-256 资产和来源、尺寸、MIME，绑定 session、operation 和 input。相同操作及原文、图片来源顺序重试使用首次接受的字节。源路径变更、删除或上传暂存清除后，历史仍使用原资产。 |
 | 协议投影 | 文本在前、图片依提交顺序。Chat 使用 image_url 的内嵌 data URL；Responses 使用 input_image 与 detail=auto；Messages 使用 image/base64 source。拒绝远程 URL、file_id 和未知图片字段。 |
@@ -85,6 +85,14 @@ OpenAI Chat Completions 对选中的挡位发送顶层 `reasoning_effort`；目�
 目录中的 Chat Completions 和 Responses 均为已声明的标准挡位 `none/minimal/low/medium/high/xhigh/max` 提供同名映射；显式映射优先，自定义挡位必须映射，不按模型名推断或自动选择默认挡位。声明支持思考但未选择挡位，或选择标准挡位 `none` 的默认映射时，Responses 显式发送 `reasoning.effort="none"`，不请求加密思考或开启续接；未声明思考的模型和此前无思考参数的冻结请求仍省略该字段。旧式 `thinking=false` 等效于关闭；旧冻结与显式 `reasoning_effort`（包括显式 `none`）沿用原请求契约。
 
 选中受保护的 effort 时，请求发送 `reasoning.effort` 与 `include=["reasoning.encrypted_content"]`，不接受 DeepSeek 式布尔映射。设置页「Responses 推理强度」可直接添加端点支持的标准挡位，也可把自定义名 `careful` 映射到 `medium` 后选为模型默认。会话工具只列出 Core 验证通过的挡位；协议可投影不代表端点能产生可续接密文，实际能力须用工具结果回填后的请求验收，见 [OpenAI reasoning 文档](https://developers.openai.com/api/docs/guides/reasoning)。 当前 PA 不发送 `reasoning.summary`，也不会把 Responses 的 `summary_text` 投影到聊天；回放保留的 `summary` 与加密字段不等同于实时可见的思考正文。
+
+受保护的 Responses 流将 `response.output_item.done` 和 `response.completed` 中消息 `output_text` 的 `logprobs:null` 视为省略：它不改变可见文本，不写入续接载体，下一请求也不发送该空值。依据是[阿里云公开流式示例](https://www.alibabacloud.com/help/zh/model-studio/compatibility-with-openai-responses-api#code-block-4)中的字段形状，以及 [OpenAI SDK 的可选 `logprobs`](https://github.com/openai/openai-python/blob/138e3d14c4bff1322e5c96de711e272bebb77cc2/src/openai/types/responses/response_output_text.py)。示例中的正文有删节；离线夹具采用一致的合成正文和密文、工具哨兵，不代表真实端点的加密续接验收。数组（含空数组）原样保留；`annotations:null`、别处的未知字段或完成帧的实际差异仍拒绝。原终态大小上限、载体与裸请求校验不变。
+
+同一流入口也将推理条目的 `content:null` 视为省略。依据是[阶跃星辰公开 SSE 示例](https://platform.stepfun.com/docs/zh/api-reference/responses/responses-create.md)的两种完成帧，以及 [OpenAI SDK 的可选推理正文](https://github.com/openai/openai-python/blob/138e3d14c4bff1322e5c96de711e272bebb77cc2/src/openai/types/responses/response_reasoning_item.py#L48-L49)。示例未返回密文；离线严格模式使用合成密文，并单独验证原有缺密文兼容开关。空占位不会进入续接载体或下一次请求；推理正文数组（含空数组）、摘要、密文与工具项仍按原规则保留和校验。默认仍拒绝缺失密文，大小上限仍按未归一化的终态计算，已存载体和裸请求不接纳这个空占位。
+
+<a id="responses-reasoning-preview-parts"></a>
+
+[阶跃星辰公开流式示例](https://platform.stepfun.com/docs/zh/api-reference/responses/responses-create.md)中的 `response.reasoning_part.added` 和 `response.reasoning_part.done` 是 `reasoning_text` 的分段预览。受保护的 Responses 流将这两个包裹名按已有预览规则处理：正文须为字符串，分段索引有界，条目 ID、输出位置和类型必须一致，条目完成后的迟到预览仍拒绝。这些分片不显示在聊天、不进入续接载体或下一请求；完整终态仍是唯一回放来源，密文要求、工具路由和终态对账不变。示例未提供密文，不代表严格模式可按无密文续接。
 
 responses_dynamic_tools 和 responses_configuration_updates 是两个独立、默认关闭的模型能力；旧式 ProviderConfig 同样支持。仅用于 Responses 且选中挡位已有 effort 映射。设置页在“高级模型配置”中分别提供动态工具和思考挡位续接开关；新建/发现模型保持关闭，旧 Core 未提供的字段不补写。
 
@@ -138,6 +146,10 @@ v4～v7 的 request_instructions 保留原 instructions。项目 AGENTS、会话
 
 请求使用顶层 system、必需 max_tokens、交替消息、`input_schema` 和 `tool_use/tool_result`，流式响应按 Messages SSE 校验。认证使用独立 API key 头与固定版本头。
 
+[Anthropic SDK 的公开 SSE 夹具](https://github.com/anthropics/anthropic-sdk-python/blob/4de03c2ddc247084770a04a203d2e71666a6ad37/tests/lib/streaming/fixtures/tool_use_response.txt) 中，普通 `tool_use` 起始块携带 `caller: {"type":"direct"}`。文本和签名模式都把这个精确附注视为已有的直接工具调用，不存储、不回传该附注。非直调来源或带额外语义的 `caller` 对象仍拒绝；调用 ID、参数、签名、脱敏块和冻结请求的校验不变。
+
+文本起始块的空引用占位可省略：支持 [Anthropic SDK 里的 `citations: null`](https://github.com/anthropics/anthropic-sdk-typescript/blob/9efe3eebf64bd762a34caf362a1cd1a0f0858f92/tests/api-resources/MessageStream.test.ts#L224) 和 [Anthropic 流式录制里的 `citations: []`](https://github.com/pydantic/pydantic-ai/blob/27d8d641f8fa851ba6971f80b26c88811a900235/tests/models/cassettes/test_citations/test_document_citations%5Banthropic-document-stream%5D.yaml#L41)。文本和签名模式都不保存或回传占位；非空引用、畸形值和真实 `citations_delta` 仍不支持。离线回归重放这两种起始块形状，核对载体、签名、脱敏块及后续工具请求不变；未回放包含真实引用的完整录制，也未请求真实端点。
+
 未配置 `anthropic_thinking` 时保持文本模式，请求不增加思考字段。网关主动发出的已识别 thinking 块不会写入答复或回放载体；未知的内容类型仍拒绝。assistant-first 历史使用非空白 `(empty)` 协议占位；L2 摘要仅允许精确固定 reasoning marker 与 summary prefix 的组合移除静态 metadata，不能借此丢弃模型思考状态。usage 只保留实际观察到的组件，缺失字段保持未知。
 
 签名续接须明确配置模式。目录模式声明 thinking、挡位和默认挡位，并在 thinking_level_map 的选中项设置 anthropic_thinking；旧式 ProviderConfig 直接设置该字段。设置页“高级模型配置”的映射示例：
@@ -181,12 +193,14 @@ v4～v7 的 request_instructions 保留原 instructions。项目 AGENTS、会话
 
 一次性 key 只用于本次发现请求。持久目录和凭据的变更仍由设置保存接口负责。
 
+<a id="model-discovery-limits"></a>
+
 ### 管理请求与限额
 
 - OpenAI/DeepSeek/Responses：单页 `GET base + /models`，Bearer 认证。
 - Anthropic：`x-api-key` 与固定版本头，`limit=1000`，按 `after_id=last_id` 有界翻页。
 - 响应流受 connect/idle/total/cancel/redirect 限制，HTTP 错误 body 跳过读取，返回受控诊断。
-- 聚合上限为 1 MiB、8 页、1024 个唯一模型；重复或缺失游标、畸形页、字节溢出返回错误。
+- 聚合上限为 1 MiB、8 页、1024 个唯一模型；重复或缺失游标、畸形页、字节溢出返回错误。恰好收齐 1024 个唯一模型且列表读完时，不因条数标记截断。若同页还有未纳入的唯一模型，或已满额且上游声明还有后页，则标记 `truncated=true`，不再请求下一页。
 - compact report 上限为 960 KiB；超限保留稳定前缀并标记 `truncated=true`。内部 frame 上限仍为 1 MiB。
 
 结果仅含 `provider_id/profile/models/truncated/pages`，模型项仅含 `wire_model/display_name/suggested_id`。context、vision、thinking、tools 等能力由独立配置与验证提供。

@@ -1,0 +1,193 @@
+//! An explicit operator observation of a captured session journal. Scanning
+//! never owns Storage or mutates the workspace database.
+use super::*;
+
+pub(crate) struct DiskUsage {
+    session: Uuid,
+    file: File,
+    journal_bytes: u64,
+    assets: PathBuf,
+    db: Connection,
+}
+
+impl Storage {
+    pub(crate) fn prepare_disk_usage(&self, id: Uuid) -> std::result::Result<DiskUsage, RpcError> {
+        self.get_session(id)?;
+        (|| -> Result<_> {
+            let path = self.journal_path(id);
+            let file = open_journal_for_read(&path)?;
+            let metadata = file.metadata()?;
+            check_private_file_metadata(&path, &metadata)?;
+            let db = crate::storage::open::open_readonly_database(&self.data_dir)?;
+            // Establish the WAL read snapshot before the writer lock is released.
+            db.execute_batch("BEGIN")?;
+            db.query_row(
+                "SELECT 1 FROM sessions WHERE id=?1",
+                [id.to_string()],
+                |_| Ok(()),
+            )?;
+            Ok(DiskUsage {
+                session: id,
+                journal_bytes: metadata.len(),
+                file,
+                assets: self.asset_directory(),
+                db,
+            })
+        })()
+        .map_err(storage_error)
+    }
+}
+
+impl DiskUsage {
+    pub(crate) fn measure(
+        self,
+        mut stop: impl FnMut() -> bool,
+    ) -> std::result::Result<Value, RpcError> {
+        self.scan(&mut stop).map_err(storage_error)
+    }
+
+    fn scan(self, stop: &mut dyn FnMut() -> bool) -> Result<Value> {
+        let id = self.session.to_string();
+        // This connection's private temporary database can grow on disk. The
+        // workspace remains read-only, including when multiple sessions share a hash.
+        self.db.execute_batch(
+            "PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-1024;
+             CREATE TEMP TABLE disk_usage_seen (sha TEXT PRIMARY KEY, size INTEGER NOT NULL) WITHOUT ROWID;",
+        )?;
+        let mut referenced_assets_complete = true;
+        {
+            let mut sources = self.db.prepare("SELECT sha256, bytes FROM input_documents WHERE session_id=?1
+                        UNION ALL SELECT sha256, bytes FROM session_asset_sources WHERE session_id=?1")?;
+            let mut rows = sources.query([&id])?;
+            let mut register = self.db.prepare(
+                "INSERT INTO temp.disk_usage_seen VALUES(?1,?2)
+                          ON CONFLICT(sha) DO UPDATE SET size=MAX(size,excluded.size)",
+            )?;
+            while let Some(row) = rows.next()? {
+                if stop() {
+                    referenced_assets_complete = false;
+                    break;
+                }
+                register.execute(params![row.get_ref(0)?.as_str()?, row.get::<_, u64>(1)?])?;
+            }
+        }
+        let (attachment_count, attachment_bytes): (u64, u64) = self.db.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size),0) FROM temp.disk_usage_seen",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut seen = self
+            .db
+            .prepare("INSERT OR IGNORE INTO temp.disk_usage_seen VALUES(?1,?2)")?;
+        let mut runtime_bytes = 0u64;
+        let mut runtime_count = 0u64;
+        let mut account = |v: &Value| -> Result<()> {
+            let asset: AssetRef = serde_json::from_value(v.clone())?;
+            ensure!(
+                Storage::validate_asset_reference(&asset).is_ok(),
+                "invalid stored asset reference"
+            );
+            if seen.execute(params![&asset.sha256, asset.bytes])? == 0 {
+                return Ok(());
+            }
+            let path = self.assets.join(&asset.sha256);
+            let named = match fs::symlink_metadata(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err.into()),
+            };
+            crate::storage::assets::check_asset_metadata(&path, &named)?;
+            runtime_bytes += named.len();
+            runtime_count += 1;
+            Ok(())
+        };
+
+        let mut reader = BufReader::new(self.file.take(self.journal_bytes));
+        let mut line = Vec::new();
+        let mut scanned = 0u64;
+        let mut next_seq = 1u64;
+        while referenced_assets_complete && scanned < self.journal_bytes && !stop() {
+            line.clear();
+            let n = (&mut reader)
+                .take((MAX_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut line)?;
+            ensure!(
+                n <= MAX_LINE_BYTES && line.last() == Some(&b'\n'),
+                "incomplete or oversized journal record at byte {scanned}"
+            );
+            let event: JournalEvent = serde_json::from_slice(&line)
+                .with_context(|| format!("invalid journal record at byte {scanned}"))?;
+            ensure!(
+                event.session_id == self.session && event.seq.parse::<u64>()? == next_seq,
+                "unexpected journal session or sequence at byte {scanned}"
+            );
+            direct_assets(&event, &mut account)?;
+            next_seq += 1;
+            scanned += n as u64;
+        }
+        let complete = referenced_assets_complete && scanned == self.journal_bytes;
+        Ok(json!({
+            "session_id":self.session, "journal_bytes":self.journal_bytes,
+            "referenced_asset_bytes":attachment_bytes,"referenced_asset_count":attachment_count,
+            "runtime_asset_bytes":runtime_bytes,"runtime_asset_count":runtime_count,
+            "referenced_assets_complete":referenced_assets_complete, "runtime_assets_complete":complete,"scanned_journal_bytes":scanned,
+            "estimated_bytes":self.journal_bytes+attachment_bytes+runtime_bytes
+        }))
+    }
+}
+
+// Only fields written by the harness establish ownership. A digest inside a prompt,
+// tool argument or command output does not make the named file a session dependency.
+fn direct_assets(event: &JournalEvent, add: &mut impl FnMut(&Value) -> Result<()>) -> Result<()> {
+    let p = &event.payload;
+    let names: &[&str] = match event.kind.as_str() {
+        "request.snapshot" => &[
+            "system_asset",
+            "tools_asset",
+            "tool_registry_asset",
+            "prompt_asset",
+            "project_instructions_asset",
+            "root_instructions_asset",
+            "skills_asset",
+            "progress_summary_asset",
+            "request_body_asset",
+            "auxiliary_messages_asset",
+            "context_plan_asset",
+        ],
+        "user.message" => &["message_asset", "original_content_asset"],
+        "reminder.injected" | "tool.result" => &["message_asset"],
+        "model.response" => &["message_asset", "call_slots_asset"],
+        "progress.updated" => &["record_asset"],
+        crate::compaction::L2_CANDIDATE_EVENT => &["output_asset"],
+        "context.summary" => &["summary_asset"],
+        "audit.note" => match p["action"].as_str() {
+            Some("kb.organization.request") => &["request_asset"],
+            Some("kb.organization.response") => &["response_asset"],
+            Some("approval_response") => &["response_audit_asset"],
+            _ => &[],
+        },
+        _ => &[],
+    };
+    for name in names {
+        if let Some(v) = p.get(name).filter(|v| !v.is_null()) {
+            add(v)?;
+        }
+    }
+    if event.kind == "request.snapshot"
+        && let Some(v) = p
+            .pointer("/context_plan_summary/l2/summary_asset")
+            .filter(|asset| !asset.is_null())
+    {
+        add(v)?;
+    }
+    if event.kind == "job.finished"
+        && let Some(values) = p.pointer("/result/artifacts").and_then(Value::as_array)
+    {
+        for entry in values {
+            if let Some(v) = entry.get("asset") {
+                add(v)?;
+            }
+        }
+    }
+    Ok(())
+}

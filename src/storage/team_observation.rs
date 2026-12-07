@@ -20,6 +20,10 @@ pub(crate) struct Request {
     limit: Option<usize>,
     #[serde(default, deserialize_with = "present")]
     before_message_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "present")]
+    run_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "present")]
+    after_step: Option<u32>,
 }
 
 // Optional fields may be omitted, but a supplied value must have the wire type.
@@ -34,10 +38,131 @@ where
 #[derive(Serialize)]
 pub(crate) struct Observation {
     session_id: Uuid,
-    member: Member,
-    history: History,
-    runs: Vec<Run>,
-    tools: Vec<Tool>,
+    #[serde(flatten)]
+    page: Page,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Page {
+    Member {
+        member: Member,
+        history: History,
+        runs: Vec<Run>,
+        tools: Vec<Tool>,
+    },
+    Run {
+        member_id: Uuid,
+        run_id: Uuid,
+        record: RunRecord,
+        steps: Option<Vec<Step>>,
+        next_after_step: Option<u32>,
+    },
+}
+
+#[derive(Serialize)]
+struct RunRecord {
+    status: String,
+    task_id: Option<Uuid>,
+    dispatch_id: Option<Uuid>,
+    completion_id: Option<Uuid>,
+    created_at: String,
+    finished_at: Option<String>,
+    failure: Option<Failure>,
+}
+
+#[derive(Serialize)]
+struct Failure {
+    record_id: Uuid,
+    kind: Option<String>,
+    code: Option<String>,
+    http_status: Option<u16>,
+}
+
+// Older or imported rows may contain arbitrary text. Only expose known Core
+// classifications; the row ID and timestamp still locate unclassified evidence.
+fn observed_failure(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+    record_id: Uuid,
+) -> rusqlite::Result<Option<Failure>> {
+    let kind: Option<String> = row.get(column)?;
+    let code: Option<String> = row.get(column + 1)?;
+    let status: Option<i64> = row.get(column + 2)?;
+    if kind.is_none() && code.is_none() && status.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Failure {
+        record_id,
+        kind: kind.filter(|v| {
+            matches!(
+                v.as_str(),
+                "budget"
+                    | "cancelled"
+                    | "configuration"
+                    | "http"
+                    | "incomplete"
+                    | "orphaned"
+                    | "policy"
+                    | "protocol"
+                    | "provider"
+                    | "rate_limit"
+                    | "server"
+                    | "timeout"
+                    | "tool"
+                    | "transport"
+                    | "unsupported"
+            )
+        }),
+        code: code.filter(|v| {
+            matches!(
+                v.as_str(),
+                "http_status"
+                    | "http_transport"
+                    | "transport_timeout"
+                    | "total_deadline"
+                    | "stream_idle"
+                    | "response_headers_idle"
+                    | "provider_rate_limit"
+                    | "provider_server_error"
+                    | "provider_error"
+                    | "provider_error_event"
+                    | "member_provider_error"
+                    | "model_admission_refused"
+                    | "member_stopped"
+                    | "cancelled"
+                    | "startup_recovery"
+                    | "member_step_budget"
+                    | "member_request_budget"
+                    | "member_tool_budget"
+                    | "member_context_budget"
+                    | "member_time_budget"
+                    | "member_tool_outcome_unknown"
+                    | "member_empty_output"
+                    | "member_no_text"
+                    | "output_length"
+                    | "restricted_output"
+            )
+        }),
+        http_status: status
+            .filter(|value| (100..=599).contains(value))
+            .map(|value| value as u16),
+    }))
+}
+
+#[derive(Serialize)]
+struct Step {
+    index: u32,
+    status: String,
+    // Decimal text keeps the full reported u64 exact in a browser.
+    reported_total_tokens: Option<String>,
+    reported_prompt_tokens: Option<String>,
+    reported_completion_tokens: Option<String>,
+    reported_cached_tokens: Option<String>,
+    created_at: String,
+    completed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<Failure>,
 }
 
 #[derive(Serialize)]
@@ -68,6 +193,8 @@ struct Run {
     status: String,
     task_id: Option<Uuid>,
     dispatch_id: Option<Uuid>,
+    dispatch_attempt: Option<u64>,
+    step_usage: Option<StepUsage>,
     steps: Option<u64>,
     requests: Option<u64>,
     tool_calls: Option<u64>,
@@ -75,6 +202,12 @@ struct Run {
     usage_tokens: Option<u64>,
     created_at: String,
     finished_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct StepUsage {
+    prepared: u64,
+    reported: u64,
 }
 
 #[derive(Serialize)]
@@ -88,12 +221,23 @@ struct Tool {
 
 impl Storage {
     pub(crate) fn observe_team_member(&self, args: Request) -> Result<Observation, RpcError> {
-        let limit = args.limit.unwrap_or(30);
+        let limit = args
+            .limit
+            .unwrap_or(if args.run_id.is_some() { 20 } else { 30 });
+        if args.after_step == Some(0)
+            || (args.after_step.is_some() && args.run_id.is_none())
+            || (args.run_id.is_some() && args.before_message_id.is_some())
+        {
+            return Err(RpcError::invalid_params(
+                "cursor must match the requested observation page",
+            ));
+        }
         if !(1..=64).contains(&limit) {
             return Err(RpcError::invalid_params("limit must be 1..64"));
         }
         if args.session_id.is_nil()
             || args.member_id.is_nil()
+            || args.run_id.is_some_and(|id| id.is_nil())
             || args.before_message_id.is_some_and(|id| id.is_nil())
         {
             return Err(RpcError::invalid_params("observation IDs must not be nil"));
@@ -130,16 +274,122 @@ impl Storage {
         ).optional().map_err(storage_error)?
             .ok_or_else(|| RpcError::new(NOT_FOUND, "team member not found in session"))?;
 
-        let history =
-            self.observe_team_history(&team_id, &member_id, limit, args.before_message_id)?;
-        let runs = self.observed_team_runs(&team_id, &member_id)?;
-        let tools = self.observed_team_tools(&team_id, &member_id)?;
+        let page = if let Some(run_id) = args.run_id {
+            self.observed_run_steps(
+                &team_id,
+                args.member_id,
+                run_id,
+                args.after_step.unwrap_or(0),
+                limit,
+            )?
+        } else {
+            Page::Member {
+                member,
+                history: self.observe_team_history(
+                    &team_id,
+                    &member_id,
+                    limit,
+                    args.before_message_id,
+                )?,
+                runs: self.observed_team_runs(&team_id, &member_id)?,
+                tools: self.observed_team_tools(&team_id, &member_id)?,
+            }
+        };
         Ok(Observation {
             session_id: args.session_id,
-            member,
-            history,
-            runs,
-            tools,
+            page,
+        })
+    }
+
+    fn observed_run_steps(
+        &self,
+        team: &str,
+        member_id: Uuid,
+        run_id: Uuid,
+        after: u32,
+        limit: usize,
+    ) -> Result<Page, RpcError> {
+        let member = member_id.to_string();
+        let run = run_id.to_string();
+        let (tracked, record) = self
+            .db
+            .query_row(
+                "SELECT tools,status,task_id,dispatch_id,created_at,finished_at,error_kind,error_code,http_status,
+                        (SELECT id FROM team_completions WHERE member_id=?2 AND run_id=?3 AND team_id=?1)
+                 FROM team_member_runs WHERE id=?3 AND id IN (
+                       SELECT id FROM team_member_runs WHERE team_id=?1 AND member_id=?2
+                       ORDER BY created_at DESC,id DESC LIMIT 10)",
+                params![team, member, run],
+                |row| Ok((row.get::<_, bool>(0)?, RunRecord {
+                    status: row.get(1)?,
+                    task_id: optional_uuid_column(row, 2)?,
+                    dispatch_id: optional_uuid_column(row, 3)?,
+                    created_at: row.get(4)?,
+                    finished_at: row.get(5)?,
+                    failure: observed_failure(row, 6, run_id)?,
+                        completion_id: optional_uuid_column(row, 9)?,
+                })),
+            )
+            .optional()
+            .map_err(storage_error)?
+            .ok_or_else(|| RpcError::new(NOT_FOUND, "recent member run not found"))?;
+        let mut next_after_step = None;
+        let steps = if tracked {
+            let mut stmt = self
+                .db
+                .prepare(
+                    "WITH selected AS (
+                       SELECT step_index,created_at,completed_at,id,error_kind,error_code,http_status,
+                              response_json IS NOT NULL AS responded,
+                              CASE WHEN completed_at IS NOT NULL AND json_valid(usage_json) THEN usage_json END AS usage
+                       FROM team_member_steps INDEXED BY team_member_steps_run
+                       WHERE team_id=?1 AND member_id=?2 AND run_id=?3 AND step_index>?4
+                     )
+                     SELECT step_index,CASE WHEN completed_at IS NULL THEN 'prepared'
+                              WHEN error_kind IS NOT NULL OR error_code IS NOT NULL THEN 'failed'
+                              WHEN responded THEN 'responded' ELSE 'unknown' END,
+                            usage -> '$.total_tokens',created_at,completed_at,id,error_kind,error_code,http_status,
+                            usage -> '$.prompt_tokens',usage -> '$.completion_tokens',
+                            usage -> '$.prompt_tokens_details.cached_tokens',usage -> '$.prompt_cache_hit_tokens'
+                     FROM selected ORDER BY step_index LIMIT ?5",
+                )
+                .map_err(storage_error)?;
+            let rows = stmt
+                .query_map(params![team, member, run, after, limit + 1], |row| {
+                    let tokens = |index: usize| {
+                        row.get::<_, Option<String>>(index)
+                            .map(|v| v.filter(|text| text.parse::<u64>().is_ok()))
+                    };
+                    Ok(Step {
+                        index: row.get(0)?,
+                        status: row.get(1)?,
+                        reported_total_tokens: tokens(2)?,
+                        reported_prompt_tokens: tokens(9)?,
+                        reported_completion_tokens: tokens(10)?,
+                        reported_cached_tokens: tokens(11)?.or(tokens(12)?),
+                        created_at: row.get(3)?,
+                        completed_at: row.get(4)?,
+                        failure: observed_failure(row, 6, uuid_column(row, 5)?)?,
+                    })
+                })
+                .map_err(storage_error)?;
+            let mut steps = rows
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(storage_error)?;
+            if steps.len() > limit {
+                steps.pop();
+                next_after_step = steps.last().map(|step| step.index);
+            }
+            Some(steps)
+        } else {
+            None
+        };
+        Ok(Page::Run {
+            member_id,
+            run_id,
+            record,
+            steps,
+            next_after_step,
         })
     }
 
@@ -247,18 +497,38 @@ impl Storage {
         let mut stmt = self
             .db
             .prepare(
-                "SELECT id,status,task_id,dispatch_id,
-                    CASE WHEN limits_json IS NOT NULL OR steps_used>0 THEN steps_used END,
-                    CASE WHEN limits_json IS NOT NULL OR requests_used>0 THEN requests_used END,
-                    CASE WHEN limits_json IS NOT NULL OR tools_used>0 THEN tools_used END,
-                    CASE WHEN active_ms>0 OR (limits_json IS NOT NULL AND finished_at IS NOT NULL)
-                         THEN active_ms END,
-                    CASE WHEN finished_at IS NOT NULL AND json_valid(usage_json) THEN
-                         CASE WHEN json_type(usage_json,'$.total_tokens')='integer'
-                              THEN usage_json -> '$.total_tokens' END END,
-                    created_at,finished_at
-             FROM team_member_runs WHERE team_id=?1 AND member_id=?2
-             ORDER BY created_at DESC,id DESC LIMIT 10",
+                "WITH recent AS (
+                   SELECT id,status,task_id,dispatch_id,
+                     CASE WHEN limits_json IS NOT NULL OR steps_used>0 THEN steps_used END AS steps,
+                     CASE WHEN limits_json IS NOT NULL OR requests_used>0 THEN requests_used END AS requests,
+                     CASE WHEN limits_json IS NOT NULL OR tools_used>0 THEN tools_used END AS tool_calls,
+                     CASE WHEN active_ms>0 OR (limits_json IS NOT NULL AND finished_at IS NOT NULL)
+                          THEN active_ms END AS active_ms,
+                     CASE WHEN finished_at IS NOT NULL AND json_valid(usage_json) THEN
+                          CASE WHEN json_type(usage_json,'$.total_tokens')='integer'
+                               THEN usage_json -> '$.total_tokens' END END AS last_tokens,
+                     created_at,finished_at,tools
+                   FROM team_member_runs WHERE team_id=?1 AND member_id=?2
+                   ORDER BY created_at DESC,id DESC LIMIT 10
+                 ), step_reports AS (
+                   SELECT s.run_id,
+                     CASE WHEN s.completed_at IS NOT NULL AND json_valid(s.usage_json) THEN
+                          CASE WHEN json_type(s.usage_json,'$.total_tokens')='integer'
+                               THEN s.usage_json -> '$.total_tokens' END END AS total
+                   FROM recent r CROSS JOIN team_member_steps AS s INDEXED BY team_member_steps_run
+                     ON s.run_id=r.id AND s.team_id=?1 AND s.member_id=?2
+                 ), coverage AS (
+                   SELECT run_id,COUNT(*) AS prepared,
+                     -- Compare the decimal text because SQLite integers stop at i64::MAX.
+                     COUNT(*) FILTER (WHERE total GLOB '[0-9]*' AND (length(total)<20 OR
+                       (length(total)=20 AND total<='18446744073709551615'))) AS reported
+                   FROM step_reports GROUP BY run_id
+                 )
+                 SELECT r.*,d.attempt,COALESCE(c.prepared,0),COALESCE(c.reported,0)
+                 FROM recent r LEFT JOIN coverage c ON c.run_id=r.id
+                 LEFT JOIN team_task_dispatches d ON d.id=r.dispatch_id AND d.run_id=r.id
+                      AND d.task_id=r.task_id AND d.team_id=?1 AND d.member_id=?2
+                 ORDER BY r.created_at DESC,r.id DESC",
             )
             .map_err(storage_error)?;
         let rows = stmt
@@ -268,6 +538,15 @@ impl Storage {
                     status: row.get(1)?,
                     task_id: optional_uuid_column(row, 2)?,
                     dispatch_id: optional_uuid_column(row, 3)?,
+                    dispatch_attempt: row.get(12)?,
+                    step_usage: if row.get::<_, bool>(11)? {
+                        Some(StepUsage {
+                            prepared: row.get(13)?,
+                            reported: row.get(14)?,
+                        })
+                    } else {
+                        None
+                    },
                     steps: row.get(4)?,
                     requests: row.get(5)?,
                     tool_calls: row.get(6)?,

@@ -205,7 +205,8 @@ async fn embedded_assets_headers_and_auth_recovery_work_in_a_foreign_directory()
     let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
     let init = json!({"jsonrpc":"2.0", "id":1, "method":"plugin.initialize", "params":{
         "plugin_instance":"00000000-0000-4000-8000-000000000001",
-        "max_clients":2, "core_version":"host-version-fixture", "config":{"port":0}
+        "max_clients":2, "core_version":"host-version-fixture",
+        "config":{"port":0,"trusted_proxies":["127.0.0.1"]}
     }});
     input
         .write_all(format!("{init}\n").as_bytes())
@@ -261,6 +262,12 @@ async fn embedded_assets_headers_and_auth_recovery_work_in_a_foreign_directory()
         assert_eq!(
             header(&response, "x-frame-options"),
             "DENY",
+            "{}",
+            asset.path
+        );
+        assert_eq!(
+            response.headers()["cross-origin-opener-policy"],
+            "same-origin",
             "{}",
             asset.path
         );
@@ -377,13 +384,14 @@ async fn embedded_assets_headers_and_auth_recovery_work_in_a_foreign_directory()
         "/static/state.sqlite",
         "/static/%2e%2e/state.sqlite",
         "/static/missing.mjs",
+        "/static/views/workspace-settings.mjs",
     ] {
         let response = client
             .get(format!("{endpoint}{path}"))
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 404);
+        assert_eq!(response.status(), 404, "{path}");
         assert_eq!(
             response.headers()["cache-control"],
             "no-store",
@@ -526,21 +534,21 @@ async fn embedded_assets_headers_and_auth_recovery_work_in_a_foreign_directory()
         clear.contains("; Secure"),
         "the clearing header mirrors the Secure attribute: {clear}"
     );
-    // Login throttling: five failures per source and window are accepted, the
-    // next attempt returns 429, and a throttled source cannot learn whether the
-    // correct token exists. The successful logins above cleared the history.
-    for attempt in 0..5 {
-        let response = client
+    // A configured proxy can carry independent login budgets over one peer.
+    let forwarded_attempt = |source: &str, token: &str| {
+        client
             .post(&login)
-            .json(&json!({"token":format!("wrong-{attempt}")}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 401, "attempt {attempt}");
+            .header("Origin", &origin)
+            .header("X-Forwarded-For", source)
+            .json(&json!({"token":token}))
+    };
+    let first = "192.0.2.20";
+    let second = "192.0.2.21";
+    for _ in 0..5 {
+        let response = forwarded_attempt(first, "wrong").send().await.unwrap();
+        assert_eq!(response.status(), 401);
     }
-    let response = client
-        .post(&login)
-        .json(&json!({"token":"wrong-again"}))
+    let response = forwarded_attempt(first, "wrong-again")
         .send()
         .await
         .unwrap();
@@ -554,17 +562,36 @@ async fn embedded_assets_headers_and_auth_recovery_work_in_a_foreign_directory()
         !throttled.contains(TOKEN) && !throttled.contains("wrong-again"),
         "a throttled login must not echo the submitted value: {throttled}"
     );
-    let response = client
-        .post(&login)
-        .json(&json!({"token":TOKEN}))
-        .send()
-        .await
-        .unwrap();
+    let response = forwarded_attempt(second, "wrong").send().await.unwrap();
+    assert_eq!(response.status(), 401, "the second source is not throttled");
+    let request = forwarded_attempt(second, TOKEN);
+    let request = tokio::spawn(async move { request.send().await.unwrap() });
+    let open = next_frame(&mut output).await;
+    assert_eq!(open["method"], "client.open");
+    reply(&mut input, &open, json!({"client_ref": CLIENT_B})).await;
+    let response = complete(request).await;
+    assert_eq!(response.status(), 200);
+    let cookie = header(&response, "set-cookie");
+    let session = cookie.split(';').next().unwrap();
+    assert!(session.starts_with("pa_session="));
+
+    let response = forwarded_attempt(first, TOKEN).send().await.unwrap();
     assert_eq!(
         response.status(),
         429,
-        "a throttled source must not learn whether the token exists"
+        "a successful login by another source must not clear the first lock"
     );
+    for _ in 0..5 {
+        let response = forwarded_attempt(second, "wrong").send().await.unwrap();
+        assert_eq!(response.status(), 401, "success reset this source's budget");
+    }
+    let request = logout_request(&client, &endpoint, &origin, session);
+    let close = next_frame(&mut output).await;
+    assert_eq!(close["method"], "client.close");
+    assert_eq!(close["params"]["client_ref"], CLIENT_B);
+    reply(&mut input, &close, json!({"released":true})).await;
+    assert_eq!(complete(request).await.status(), 204);
+
     // Only the explicit logins reached client.open: no unauthenticated request
     // may allocate a core client.
     input

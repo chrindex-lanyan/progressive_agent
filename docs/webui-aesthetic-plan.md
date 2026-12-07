@@ -71,7 +71,7 @@
 - 清理 `styles.css` 四层历史覆盖与全部硬编码冷蓝色（含修复 `DEF-UI-09` KB SVG 深色不可读），落地 Alabaster & Obsidian 双主题令牌及上述全部视觉改造。
 
 ### Phase 2：轻度 HTML / JS 体验收尾
-1. 修复 [harness-settings.mjs:1004-1023](../plugins/webui/static/views/harness-settings.mjs#L1004) 4 处 `setText` 改用 `status()`（恢复技能状态配色）。
+1. [技能目录和正文的读取状态](../plugins/webui/static/views/harness-settings.mjs#L1007-L1038)改用 `status()`（恢复技能状态配色）。
 2. 修复 `DEF-UI-08`：在阻塞加载的 `theme.js` 读取纯 UI 提示用 `sessionStorage` 标记消除刷新/切工作区闪现登录页（附 1500ms 防白屏兜底）。
 3. 联动修复 `DEF-UI-06`（消除登录后“新建会话”闪烁）并在 `theme.js` 加瞬时 `data-theme-switching` 解除 `button { transition: none; }`。
 4. 协同互斥 `#workbench-main-empty` 与 `#transcript-empty` 避免重复空态；可选为代码块补纯 DOM 头部（语言名 + 复制按钮）。
@@ -90,5 +90,5 @@
    - `#pending-approval-dock` 紧邻 `#composer-form` 下方（`dock.top >= composer.bottom - 1`）；
    - `#sidebar-resizer`/`#inspector-resizer` 维持 `--sidebar-width: 280px`、`--inspector-width: 360px` 复位；
    - `#settings-compaction-l1-enabled` 保持原生正方形复选框（`|w - h| <= 1`），`.settings-grid-aligned` 保持 `subgrid` 对齐；
-   - 全断点（`1440px`～`360px`）零水平溢出，`#chat-meta` 保持 `animationName === 'none'` 且宽 `>= 160px`。
+   - 全断点（`1440px`～`360px`）零水平溢出，`#chat-meta` 保持 `animationName === 'none'` 且宽 `>= 160px`。[移动布局深测](architecture-review.md#browser-smoke-deep-mobile-viewport)只覆盖其中两个断点，不代替全断点验收。
 4. **CSP 与资产白名单**：不新增外链/内联样式、不改 `transport.rs` CSP、`assets.rs` 零新增条目。

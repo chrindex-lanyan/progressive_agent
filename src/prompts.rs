@@ -123,6 +123,7 @@ pub(crate) fn compose_system_with_command_example(
             && function["parameters"]["required"]
                 .as_array()
                 .is_some_and(|keys| keys.iter().any(|key| key == "description"));
+        let desc = function["description"].as_str().unwrap_or_default();
         let args = |example, description| example_arguments(example, description, describe);
         let example = match name {
             "goal_create" => format!(
@@ -189,9 +190,24 @@ pub(crate) fn compose_system_with_command_example(
                 "Check for duplicates first. Stage a new item with a real same-scope category_id, reason and all candidate fields required by the schema. Ask if no category fits.".into(),
             "kb_proposal_create_new" | "kb_global_proposal_create_new" =>
                 r#"After checking for duplicates, stage a new item with {"category_id":"<same-scope category UUID from list>","reason":"Record a reusable check","candidate":{"title":"Focused build check","body":"Verify the affected target first.","process":"Run the target check.","structure":"One target per check.","relation_summary":"Complements full builds."}}. Ask if no category fits."#.into(),
+            "task_plan_set" if desc.contains("multi-step (3+)") => {
+                "For multi-step (3+) work, maintain the plan with task_plan_get/task_plan_set as steps start, finish, or block.".into()
+            }
+            "progress_update" if desc.contains("key milestones") => {
+                "At major milestones or after long investigations, save a checkpoint via progress_get/progress_update so progress stays visible across turns.".into()
+            }
+            "blackboard_put" if desc.contains("survive context compaction") => {
+                "In long tasks, record verified paths, constraints, and decisions with blackboard_put so they survive compaction; check blackboard_get when resuming.".into()
+            }
+            "team_member_create" if desc.contains("standalone sub-question") => {
+                "When splitting independent review or analysis helps, delegate a standalone text-only sub-question with team_member_create.".into()
+            }
             _ => continue,
         };
         text.push_str(&example);
+        if name == "kb_search" && desc.contains("unfamiliar modules") {
+            text.push_str(" Check the workspace KB before deep exploration when encountering unfamiliar modules, build/test errors, or repository conventions.");
+        }
         // Frozen requests retain their original schemas. Gate new guidance on
         // the capability marker, rather than changing old prefix reconstruction.
         if name == "command_execute"

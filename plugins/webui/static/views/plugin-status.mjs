@@ -3,8 +3,8 @@
 // install, upgrade, marketplace, stop or remove control.
 import {el} from '../renderers/safe.mjs';
 import {$,status} from './dom.mjs';
+import {PLUGIN_STATUS_CAPABILITY,pluginStatusSupported} from '../state.mjs';
 
-export const PLUGIN_STATUS_CAPABILITY = 'plugin.status';
 export const PLUGIN_RESTART_CAPABILITY = 'plugin.restart';
 
 const RESTART_CONFIRM = '重启当前托管的唯一接入插件？确认后会先返回接受结果，然后断开旧连接并回收旧客户端；'
@@ -27,16 +27,8 @@ function protocolDetails(fields) {
 function plain(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
 function errorText(error) { return String(error?.message ?? error).slice(0, 700); }
 
-export function pluginStatusSupported(state) {
-  return !!state?.authenticated && !!state?.capabilities?.has?.(PLUGIN_STATUS_CAPABILITY);
-}
-
 export function pluginRestartSupported(state) {
   return pluginStatusSupported(state) && !!state?.capabilities?.has?.(PLUGIN_RESTART_CAPABILITY);
-}
-
-export function pluginRestartAvailable(state, response) {
-  return pluginRestartSupported(state) && response?.restart_supported === true;
 }
 
 export function createPluginStatusView(state, {rpc, onStatus = (value, kind) => status('settings-plugin-status-note', value, kind)} = {}) {

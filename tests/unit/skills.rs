@@ -66,6 +66,32 @@ fn settings_are_absolute_bounded_and_alias_stable() {
 }
 
 #[test]
+fn dot_path_components_are_not_skill_names() {
+    let workspace = TempDir::new().unwrap();
+    let manifest = "---\nname: release.notes\n---\nSynthetic skill notes.\n";
+    write_skill(&project_skills(&workspace), "release.notes", manifest);
+    let catalog = load_ok(&workspace, None, &SkillSettings::default());
+    let body = catalog.body("release.notes").unwrap();
+    assert_eq!(body.id, "project:release.notes");
+    assert_eq!(body.content, manifest);
+
+    for name in [".", ".."] {
+        let qualified = format!("project:{name}");
+        for selector in [name, qualified.as_str()] {
+            assert_eq!(
+                catalog.resolve(selector).unwrap_err().code,
+                "invalid_selector"
+            );
+        }
+        let settings = SkillSettings {
+            disabled: [qualified].into(),
+            ..SkillSettings::default()
+        };
+        assert_eq!(settings.validate(), Err("invalid_disabled_id"));
+    }
+}
+
+#[test]
 fn loads_user_project_extra_frontmatter_and_frozen_index() {
     let workspace = TempDir::new().unwrap();
     let user = TempDir::new().unwrap();

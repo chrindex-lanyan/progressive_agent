@@ -120,13 +120,14 @@ class DocumentTests(unittest.TestCase):
             if not format['inspect']:
                 raise AssertionError('Install the pinned test environment explicitly before running format tests')
 
-    def inspect(self, fmt, **selection):
-        process, replies = call(params(fmt, self.samples[fmt], **selection))
+    def inspect(self, fmt, *, raw: bytes | None = None, **selection):
+        source = self.samples[fmt] if raw is None else raw
+        process, replies = call(params(fmt, source, **selection))
         self.assertEqual(process.returncode, 0, process.stderr)
         self.assertEqual(len(replies), 2)
         self.assertNotIn('error', replies[1], replies[1])
         result = replies[1]['result']
-        self.assertEqual(result['sha256'], hashlib.sha256(self.samples[fmt]).hexdigest())
+        self.assertEqual(result['sha256'], hashlib.sha256(source).hexdigest())
         self.assertEqual(result['limitations'], replies[0]['result']['formats'][fmt]['limitations'])
         self.assertTrue(result['untrusted']); self.assertFalse(result['writes'])
         return result
@@ -167,13 +168,24 @@ class DocumentTests(unittest.TestCase):
         self.assertEqual(page['units'][0]['height'], 400)
         self.assertIsNone(page['next_start'])
 
+    def test_pdf_rejects_rotation_outside_quarter_turns(self) -> None:
+        from pypdf import PdfWriter
+        from pypdf.generic import NameObject, NumberObject
+
+        writer = PdfWriter()
+        page = writer.add_blank_page(300, 400)
+        page[NameObject('/Rotate')] = NumberObject(45)
+        with io.BytesIO() as buffer:
+            writer.write(buffer)
+            self.refusal('pdf', buffer.getvalue(), 'document_parse_failed')
+
     def test_capabilities_distinguish_office_write_and_pdf_readiness(self):
         process, replies = call()
         self.assertEqual(process.returncode, 0)
         self.assertEqual(len(replies), 1)
         hello = replies[0]['result']
         self.assertEqual(set(hello['formats']), {'docx', 'xlsx', 'pptx', 'pdf'})
-        self.assertEqual(hello['operations'], ['document.inspect', 'document.write', 'document.validate'])
+        self.assertEqual(hello['operations'], ['document.inspect', 'document.write'])
         self.assertTrue(hello['writes'])
         self.assertFalse(hello['os_sandbox'])
         self.assertEqual(hello['limits']['write_bytes'], 8 * 1024 * 1024)
@@ -207,6 +219,22 @@ class DocumentTests(unittest.TestCase):
             input=b'{"jsonrpc":"2.0","id":1,"id":1,"method":"initialize","params":{"protocol_version":1}}\n',
             capture_output=True, timeout=10, env={})
         self.assertEqual(json.loads(result.stdout)['error']['data']['code'], 'invalid_request')
+
+    def test_native_library_diagnostics_stay_off_protocol_stdout(self):
+        driver = """import os, runpy, sys
+module = runpy.run_path(sys.argv[1])
+original = module['capabilities']
+def noisy_capabilities():
+    os.write(1, b'native diagnostic')
+    return original()
+module['main'].__globals__['capabilities'] = noisy_capabilities
+module['main']()
+"""
+        proc = subprocess.run([sys.executable, '-I', '-B', '-c', driver, str(SCRIPT)],
+            input=plugin.encode(request('initialize', {'protocol_version': 1})) + b'\n',
+            capture_output=True, timeout=10, check=True)
+        self.assertIn(b'native diagnostic', proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)['result']['protocol_version'], 1)
 
     def test_hash_mismatch_and_paths_urls_are_not_accepted(self):
         body = params('pdf', self.samples['pdf']); body['sha256'] = '0' * 64
@@ -392,7 +420,8 @@ class DocumentTests(unittest.TestCase):
             {'op': 'rotate_pages', 'pages': [1], 'degrees': 180},
             {'op': 'rotate_pages', 'pages': [2], 'degrees': 270},
         ], source)
-        units = plugin.inspect(params('pdf', output), self.hello)['units']
+        units = self.inspect('pdf', raw=output)['units']
+        self.assertTrue(all(type(unit['rotation']) is int for unit in units))
         self.assertEqual([(unit['index'], unit['text'].strip(), unit['width'], unit['height'], unit['rotation'])
                           for unit in units],
                          [(1, 'Second PDF page', 420, 240, 90), (2, 'First PDF page', 300, 400, 270)])
@@ -721,202 +750,6 @@ class DocumentTests(unittest.TestCase):
             self.assertGreater(result['bytes'], 0)
 
 
-
-    def upload_body(self, fmt, raw, **overrides):
-        return {'format': fmt, 'data': base64.b64encode(raw).decode('ascii'),
-                'sha256': hashlib.sha256(raw).hexdigest(), **overrides}
-
-    def validate_upload(self, fmt, raw):
-        body = self.upload_body(fmt, raw)
-        process, replies = call(body, method='document.validate')
-        self.assertEqual(process.returncode, 0, process.stderr)
-        self.assertEqual(len(replies), 2)
-        self.assertEqual(replies[1], {'jsonrpc': '2.0', 'id': 2, 'result': {
-            'format': fmt, 'sha256': body['sha256'], 'bytes': len(raw),
-        }})
-        self.assertLess(len(process.stdout.splitlines()[1]), 4096)
-
-    def refuse_upload(self, fmt, raw, code, **overrides):
-        process, replies = call(self.upload_body(fmt, raw, **overrides), method='document.validate')
-        self.assertEqual(process.returncode, 0, process.stderr)
-        self.assertEqual(len(replies), 2)
-        self.assertEqual(replies[1]['error']['data'], {'code': code})
-        self.assertNotIn('result', replies[1])
-
-    def test_validate_real_formats_returns_identity_only_without_extraction(self):
-        from pypdf import PageObject
-
-        for fmt, raw in self.samples.items():
-            with self.subTest(fmt=fmt):
-                self.validate_upload(fmt, raw)
-                with (mock.patch.object(plugin, 'text_item', side_effect=AssertionError),
-                      mock.patch.object(plugin, 'cell_value', side_effect=AssertionError),
-                      mock.patch.object(PageObject, 'extract_text', side_effect=AssertionError)):
-                    result = plugin.validate_document(self.upload_body(fmt, raw), self.hello)
-                self.assertEqual(result['bytes'], len(raw))
-
-    def test_validate_accepts_empty_office_and_blank_pdf(self):
-        from docx import Document
-        from openpyxl import Workbook
-        from pptx import Presentation
-        from pypdf import PdfWriter
-
-        pdf = PdfWriter()
-        pdf.add_blank_page(width=300, height=400)
-        for fmt, document in [('docx', Document()), ('xlsx', Workbook()),
-                              ('pptx', Presentation()), ('pdf', pdf)]:
-            with self.subTest(fmt=fmt):
-                output = io.BytesIO()
-                if fmt == 'pdf':
-                    document.write(output)
-                else:
-                    document.save(output)
-                self.validate_upload(fmt, output.getvalue())
-
-    def test_validate_does_not_apply_text_or_first_unit_output_limits(self):
-        from docx import Document
-        from pptx import Presentation
-        from pptx.util import Inches
-
-        document = Document()
-        document.add_paragraph('a' * (plugin.MAX_TEXT + 500))
-        output = io.BytesIO()
-        document.save(output)
-        raw = output.getvalue()
-        self.validate_upload('docx', raw)
-        self.assertTrue(plugin.inspect(params('docx', raw, limit=1), self.hello)['units'][0]['text_truncated'])
-
-        document = Document()
-        table = document.add_table(rows=1, cols=17)
-        for cell in table.rows[0].cells:
-            cell.text = 'b' * plugin.MAX_TEXT
-        output = io.BytesIO()
-        document.save(output)
-        raw = output.getvalue()
-        self.refusal('docx', raw, 'document_unit_output_limit', limit=1)
-        self.validate_upload('docx', raw)
-
-        deck = Presentation()
-        slide = deck.slides.add_slide(deck.slide_layouts[6])
-        for _ in range(17):
-            slide.shapes.add_textbox(0, 0, Inches(1), Inches(1)).text = 'c' * plugin.MAX_TEXT
-        output = io.BytesIO()
-        deck.save(output)
-        raw = output.getvalue()
-        self.refusal('pptx', raw, 'document_unit_output_limit', limit=1)
-        self.validate_upload('pptx', raw)
-
-    def test_validate_protocol_closes_input_and_canonicalizes_source_binding(self):
-        raw = self.samples['docx']
-        for fields, code in [({'path': 'sample.docx'}, 'invalid_params'),
-                             ({'url': 'file:///sample.docx'}, 'invalid_params'),
-                             ({'start': 1}, 'invalid_params'),
-                             ({'output_bytes': 1}, 'invalid_params'),
-                             ({'sha256': '0' * 64}, 'document_source_mismatch'),
-                             ({'data': None}, 'invalid_params')]:
-            self.refuse_upload('docx', raw, code, **fields)
-        self.refuse_upload('docx', b'a', 'invalid_params', data='YR==')
-        self.refuse_upload('docx', b'', 'document_source_mismatch')
-        self.refuse_upload('docx', b'a', 'invalid_params',
-                           data='A' * ((plugin.MAX_INPUT + 2) // 3 * 4 + 1))
-        self.refuse_upload('doc', raw, 'unsupported_format')
-        unavailable = {**self.hello, 'formats': {**self.hello['formats'],
-            'docx': {**self.hello['formats']['docx'], 'inspect': False}}}
-        with self.assertRaises(plugin.Refused) as failure:
-            plugin.validate_document(self.upload_body('docx', raw), unavailable)
-        self.assertEqual(failure.exception.code, 'document_dependency_unavailable')
-
-    def test_validate_refuses_wrong_format_macro_and_encrypted_pdf(self):
-        from pypdf import PdfWriter
-
-        self.refuse_upload('docx', self.samples['pptx'], 'document_format_mismatch')
-        self.refuse_upload('pdf', self.samples['docx'], 'document_format_mismatch')
-        self.refuse_upload('pdf', b'%PDF-1.7\nno valid index', 'document_parse_failed')
-        raw = self.samples['xlsx']
-        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-            types = archive.read('[Content_Types].xml')
-        plain = b'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml'
-        enabled = b'application/vnd.ms-excel.sheet.macroEnabled.main+xml'
-        self.assertIn(plain, types)
-        self.refuse_upload('xlsx', alter_zip(raw, '[Content_Types].xml', types.replace(plain, enabled)),
-                           'active_document_unsupported')
-        self.refuse_upload('docx', alter_zip(self.samples['docx'], 'word/vbaProject.bin', b'macro'),
-                           'active_document_unsupported')
-        self.refuse_upload('xlsx', alter_zip(raw, 'xl/macrosheets/sheet1.xml', b'<macrosheet/>'),
-                           'active_document_unsupported')
-
-        writer = PdfWriter()
-        writer.add_blank_page(width=300, height=400)
-        writer.encrypt('test-password')
-        output = io.BytesIO()
-        writer.write(output)
-        self.refuse_upload('pdf', output.getvalue(), 'encrypted_document_unsupported')
-
-    def test_validate_checks_unused_members_and_xml_before_libraries(self):
-        raw = self.samples['docx']
-        self.refuse_upload('docx', alter_zip(raw, '../escape.xml', b'<x/>'), 'invalid_document_archive')
-        self.refuse_upload('docx', alter_zip(raw, 'unused.xml', b'<!DOCTYPE x><x/>'),
-                           'unsafe_or_invalid_document_xml')
-        self.refuse_upload('docx', alter_zip(raw, 'unused.xml', b' ' * (plugin.MAX_INPUT + 1)),
-                           'unsupported_document_archive')
-        marker = b'stored unused attachment CRC test'
-        output = io.BytesIO(raw)
-        with zipfile.ZipFile(output, 'a', compression=zipfile.ZIP_STORED) as archive:
-            archive.writestr('unused.bin', marker)
-        valid = output.getvalue()
-        self.validate_upload('docx', valid)
-        self.assertEqual(valid.count(marker), 1)
-        self.refuse_upload('docx', valid.replace(marker, b'!' + marker[1:]), 'document_parse_failed')
-
-    def test_validate_retains_external_relationships_without_fetching(self):
-        from docx import Document
-        from docx.opc.constants import RELATIONSHIP_TYPE
-
-        doc = Document()
-        doc.part.relate_to('https://example.invalid/document-source', RELATIONSHIP_TYPE.HYPERLINK,
-                           is_external=True)
-        output = io.BytesIO()
-        doc.save(output)
-        raw = output.getvalue()
-        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-            relationships = archive.read('word/_rels/document.xml.rels')
-        self.assertIn(b'TargetMode="External"', relationships)
-        with (mock.patch('socket.socket', side_effect=AssertionError),
-              mock.patch('urllib.request.urlopen', side_effect=AssertionError),
-              mock.patch('subprocess.Popen', side_effect=AssertionError)):
-            result = plugin.validate_document(self.upload_body('docx', raw), self.hello)
-        self.assertEqual(result['sha256'], hashlib.sha256(raw).hexdigest())
-
-    def test_validate_checks_later_xlsx_sheets_without_expanding_sparse_cells(self):
-        from openpyxl import Workbook
-
-        workbook = Workbook()
-        workbook.active['A1'] = 'ordinary'
-        workbook.create_sheet('Later')['XFD1048576'] = 42
-        output = io.BytesIO()
-        workbook.save(output)
-        raw = output.getvalue()
-        self.validate_upload('xlsx', raw)
-        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-            sheet = archive.read('xl/worksheets/sheet2.xml')
-        self.assertIn(b'<v>42</v>', sheet)
-        self.refuse_upload('xlsx', alter_zip(raw, 'xl/worksheets/sheet2.xml',
-                           sheet.replace(b'<v>42</v>', b'<v>not-a-number</v>')), 'document_parse_failed')
-        self.refuse_upload('xlsx', alter_zip(raw, 'xl/worksheets/sheet2.xml',
-                           sheet.replace(b'XFD1048576', b'XFE1048576')), 'document_units_limit')
-
-    def test_validate_pdf_checks_decoding_limits_without_external_decoder(self):
-        self.assert_external_pdf_decoder_disabled(plugin.validate_document,
-            self.upload_body('pdf', pdf_with_jbig2_page_stream()))
-        body = self.upload_body('pdf', self.samples['pdf'])
-        with mock.patch.object(plugin, 'MAX_PDF_CONTENT_BYTES', 60):
-            with self.assertRaises(plugin.Refused) as failure:
-                plugin.validate_document(body, self.hello)
-        self.assertEqual(failure.exception.code, 'document_page_stream_limit')
-        with mock.patch.object(plugin, 'MAX_UNITS', 1):
-            with self.assertRaises(plugin.Refused) as failure:
-                plugin.validate_document(body, self.hello)
-        self.assertEqual(failure.exception.code, 'document_units_limit')
 
     def test_inspect_pdf_uses_bounded_reader_and_validates_geometry_and_rotation(self):
         from pypdf import PdfWriter

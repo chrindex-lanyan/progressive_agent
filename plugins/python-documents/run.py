@@ -21,6 +21,7 @@ import io
 import json
 import logging
 import math
+import os
 from pathlib import PurePosixPath
 import sys
 import zipfile
@@ -152,7 +153,7 @@ def capabilities():
                            'An input PDF is required. Annotations and document-level features are omitted.']
         formats[name] = {'inspect': ready, 'generate': editable and name != 'pdf', 'edit': editable, 'unit': unit,
                          'dependencies': dependencies, 'limitations': limitations}
-    return {'protocol_version': 1, 'name': 'documents', 'operations': ['document.inspect', 'document.write', 'document.validate'],
+    return {'protocol_version': 1, 'name': 'documents', 'operations': ['document.inspect', 'document.write'],
             'formats': formats, 'limits': {'input_bytes': MAX_INPUT, 'output_bytes': MAX_OUTPUT,
                 'archive_bytes': MAX_ZIP_BYTES, 'archive_members': 2048, 'units': MAX_UNITS,
                 'selection_units': 64, 'pdf_selection_pages': 10, 'cell_columns': 64,
@@ -398,7 +399,7 @@ def inspect_pdf(raw, params):
             if not (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0):
                 refuse('document_parse_failed')
             rotation = page.rotation
-            if type(rotation) is not int or rotation % 90 != 0:
+            if not isinstance(rotation, int) or isinstance(rotation, bool) or rotation % 90 != 0:
                 refuse('document_parse_failed')
             contents = page.get('/Contents')
             if contents is not None:
@@ -416,7 +417,7 @@ def inspect_pdf(raw, params):
                 if length > MAX_INPUT or content_bytes > MAX_PDF_CONTENT_BYTES:
                     refuse('document_page_stream_limit')
             units.append({'index': index + 1, 'kind': 'page', **text_item(page.extract_text()),
-                          'width': width, 'height': height, 'rotation': rotation})
+                          'width': width, 'height': height, 'rotation': int(rotation)})
         return len(reader.pages), units, {}
 
 
@@ -458,66 +459,6 @@ def inspect(params, hello):
     if len(encode(result)) > params['output_bytes']:
         refuse('document_output_limit')
     return result
-
-
-def validate_docx(raw):
-    from docx import Document
-
-    document = Document(io.BytesIO(raw))
-    for count, _ in enumerate(document.iter_inner_content(), 1):
-        if count > MAX_UNITS:
-            refuse('document_units_limit')
-
-
-def validate_xlsx(raw):
-    from openpyxl import load_workbook
-    from openpyxl.worksheet._reader import WorkSheetParser
-
-    book = load_workbook(io.BytesIO(raw), read_only=True, data_only=False, keep_links=False, keep_vba=False)
-    try:
-        if not 1 <= len(book.sheetnames) <= 100:
-            refuse('document_units_limit')
-        for sheet in book.worksheets:
-            # The pinned read-only reader uses this parser too. Parse actual
-            # rows, including later ones, without materializing sparse blanks.
-            with sheet._get_source() as source:
-                parser = WorkSheetParser(source, sheet._shared_strings, data_only=book.data_only,
-                                         epoch=book.epoch, date_formats=book._date_formats,
-                                         timedelta_formats=book._timedelta_formats)
-                for row, cells in parser.parse():
-                    if not 1 <= row <= 1_048_576 or any(
-                            not 1 <= cell['row'] <= 1_048_576 or not 1 <= cell['column'] <= 16_384
-                            for cell in cells):
-                        refuse('document_units_limit')
-    finally:
-        book.close()
-
-
-def validate_pptx(raw):
-    from pptx import Presentation
-
-    deck = Presentation(io.BytesIO(raw))
-    if len(deck.slides) > MAX_UNITS:
-        refuse('document_units_limit')
-    # Resolve all slide relationships without accessing shape text.
-    for _ in deck.slides:
-        pass
-
-
-def validate_document(params, hello):
-    closed(params, ('format', 'data', 'sha256'))
-    fmt = params['format']
-    if not isinstance(fmt, str) or fmt not in FORMATS:
-        refuse('unsupported_format')
-    if not hello['formats'][fmt]['inspect']:
-        refuse('document_dependency_unavailable')
-    raw = source_bytes(params)
-    if base64.b64encode(raw).decode('ascii') != params['data']:
-        refuse('invalid_params')
-    if fmt != 'pdf':
-        preflight_zip(raw, fmt)
-    globals()['validate_' + fmt](raw)
-    return {'format': fmt, 'sha256': params['sha256'], 'bytes': len(raw)}
 
 
 def write_text(value):
@@ -938,33 +879,6 @@ def bounded_pdf_errors():
         raise
 
 
-def validate_pdf(raw):
-    from pypdf.generic import ArrayObject, StreamObject
-
-    with bounded_pdf_configuration(), bounded_pdf_errors():
-        reader = pdf_reader(io.BytesIO(raw))
-        content_bytes = 0
-        for page in reader.pages:
-            for dimension in (float(page.mediabox.width), float(page.mediabox.height)):
-                if not math.isfinite(dimension) or dimension <= 0:
-                    refuse('document_parse_failed')
-            contents = page.get('/Contents')
-            if contents is not None:
-                contents = contents.get_object()
-                streams = contents if isinstance(contents, ArrayObject) else (contents,)
-                for stream in streams:
-                    stream = stream.get_object()
-                    if isinstance(stream, StreamObject) and any(
-                            key in stream for key in ('/F', '/FFilter', '/FDecodeParms')):
-                        refuse('active_document_unsupported')
-            content = page.get_contents()
-            if content is not None:
-                length = len(content.get_data())
-                content_bytes += length
-                if length > MAX_INPUT or content_bytes > MAX_PDF_CONTENT_BYTES:
-                    refuse('document_page_stream_limit')
-
-
 def write_pdf(source, operations, target):
     from pypdf import PdfWriter
 
@@ -1034,7 +948,13 @@ def unique_object(pairs):
 def main():
     logging.disable(logging.CRITICAL)
     resource_limits()
-    protocol_stdout = sys.stdout.buffer
+    # Document libraries can write directly to file descriptor 1.
+    with os.fdopen(os.dup(sys.stdout.fileno()), 'wb') as protocol_stdout:
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        serve(protocol_stdout)
+
+
+def serve(protocol_stdout):
     hello = None
     for ordinal in range(2):
         raw = sys.stdin.buffer.readline(MAX_FRAME + 1)
@@ -1051,30 +971,24 @@ def main():
             request_id = integer(request['id'], 1, 2)
             if request['jsonrpc'] != '2.0' or request_id != ordinal + 1:
                 refuse('invalid_request')
-            # Libraries may print warnings or diagnostics. Keep their stdout off
-            # the protocol channel, and never reproduce exception/document text.
-            with contextlib.redirect_stdout(sys.stderr):
-                if ordinal == 0:
-                    if request['method'] != 'initialize':
-                        refuse('initialize_required')
-                    closed(request['params'], ('protocol_version',))
-                    if type(request['params']['protocol_version']) is not int or request['params']['protocol_version'] != 1:
-                        refuse('unsupported_protocol')
-                    hello = capabilities()
-                    result = hello
+            if ordinal == 0:
+                if request['method'] != 'initialize':
+                    refuse('initialize_required')
+                closed(request['params'], ('protocol_version',))
+                if type(request['params']['protocol_version']) is not int or request['params']['protocol_version'] != 1:
+                    refuse('unsupported_protocol')
+                hello = capabilities()
+                result = hello
+            else:
+                if hello is None:
+                    refuse('unsupported_operation')
+                if request['method'] == 'document.inspect':
+                    result = inspect(request['params'], hello)
+                elif request['method'] == 'document.write':
+                    response_limit = MAX_WRITE_FRAME
+                    result = write(request['params'], hello)
                 else:
-                    if hello is None:
-                        refuse('unsupported_operation')
-                    if request['method'] == 'document.inspect':
-                        result = inspect(request['params'], hello)
-                    elif request['method'] == 'document.validate':
-                        response_limit = 4096
-                        result = validate_document(request['params'], hello)
-                    elif request['method'] == 'document.write':
-                        response_limit = MAX_WRITE_FRAME
-                        result = write(request['params'], hello)
-                    else:
-                        refuse('unsupported_operation')
+                    refuse('unsupported_operation')
             response = {'jsonrpc': '2.0', 'id': request_id, 'result': result}
         except Refused as error:
             response = {'jsonrpc': '2.0', 'id': request_id, 'error': {'code': -32000, 'message': 'Document operation refused', 'data': {'code': error.code}}}

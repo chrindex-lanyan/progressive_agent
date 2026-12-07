@@ -711,16 +711,18 @@ impl JobService {
                     reason.as_deref(),
                     result,
                     truncated,
-                    !shutdown.is_cancelled(),
+                    // The original tool result carries foreground completion.
+                    !foreground_reply && !shutdown.is_cancelled(),
                 )
             })
             .await
         {
             Ok(job) => {
                 self.emit("job.finished", &job);
-                // Normal completion commits the terminal row and notice before
-                // any wake. Shutdown persists outcomes without a future wake.
-                if !self.stop.is_cancelled()
+                // Only background completion needs a wake after the terminal
+                // row and notice are committed. Shutdown never requests a wake.
+                if !foreground_reply
+                    && !self.stop.is_cancelled()
                     && let Some(runtime) = self.runtime.get().and_then(Weak::upgrade)
                     && let Err(error) = runtime.notify_job_input(job.session_id).await
                 {
@@ -1359,7 +1361,15 @@ mod tests {
                 assert_eq!(outcome.artifacts[0].bytes, vec![b'x'; 20_000]);
                 let store = f.store.lock().unwrap();
                 let job = store.background_job(f.session, id).unwrap();
+                assert_eq!(job.status, "completed");
                 assert_eq!(job.result.as_ref(), Some(&outcome.result));
+                assert!(store.events(f.session, 0, 16).unwrap().iter().any(|event| {
+                    event.kind == "job.finished" && event.payload["job_id"] == json!(id)
+                }));
+                assert!(
+                    store.pending_inputs(f.session).unwrap().is_empty(),
+                    "a foreground tool result must not also enqueue job_completion"
+                );
                 let asset = serde_json::from_value(outcome.result["artifacts"][0]["asset"].clone())
                     .unwrap();
                 assert_eq!(

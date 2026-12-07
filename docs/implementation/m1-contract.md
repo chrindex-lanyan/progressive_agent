@@ -48,7 +48,7 @@ Linux 提供显式离线入口 `--asset-gc DATA_DIR`，返回版本 1 的保留�
 
 ### 会话保留核验与显式释放
 
-Linux 提供停机入口 `--session-retention DATA_DIR --session-id UUID`，证据可选 `--record-archive FULL_RECORD_ZIP` 或 `--full-backup BACKUP_DIR`，两者互斥。不带 apply 时只读；入口在加载配置前返回，不启动服务、模型或插件。必须持有现有实例锁且业务恢复已完成，原项目目录可以不存在。schema 22 保留单会话只读核验；schema 23 增加释放计划、会话组和持久回执，升级须经正常 Core 启动，离线入口不迁移。命令和测试见[开发指南](../development.md#session-retention)。
+Linux 提供停机入口 `--session-retention DATA_DIR --session-id UUID`，证据可选 `--record-archive FULL_RECORD_ZIP` 或 `--full-backup BACKUP_DIR`，两者互斥。不带 apply 时只读；入口在加载配置前返回，不启动服务、模型或插件。必须取得现有实例锁；[持久操作或业务审计尚未完成](<../../src/storage/retention.rs#L327-L336>)时拒绝核验，不在这里修复。成员运行等已持久化但未结清的执行记录可以读到，报告会把它们列为阻断项。原项目目录可以不存在。schema 22 保留单会话只读核验；schema 23 增加释放计划、会话组和持久回执，升级须经正常 Core 启动，离线入口不迁移。命令和测试见[开发指南](../development.md#session-retention)。
 
 ZIP 须位于源 data 之外，为私有、无符号链接或硬链接的普通文件，至多 16 MiB。先完整验证格式、事件和依赖，再比较当前会话的 UUID、事件边界、projection 及全部必需条目。仅修改 SQLite 控制或其他导出状态也会使旧归档失效；导出时间不参与比较。元数据模式、其他会话、旧版非完整记录、缺依赖、损坏或过期归档均拒绝。显式释放还检查所属数据库行、journal 及传递资产引用是否都被归档保存；普通文本提及、可选诊断或间接资产未保存时要求完整备份。
 
@@ -141,7 +141,7 @@ Chat 配置和投影使用[纯 build_request](<../../src/providers/chat.rs>)，�
 
 旧 v1/v2/v3 快照继续按原字段精确回放。
 
-回放从这些旧输入重建并比对 `request_sha256`，不调用模型/工具、不使用当前配置或工具表；`request_body_asset` 只是诊断副本，回放投影不依赖其内容；ZIP仍校验实际随包条目的完整性。每 Agent 每 step 有冻结时钟；重试复用该 step 快照。可重试集合为 transport、rate_limit、server 以及 HTTP 429/5xx；流内 `error` 事件（HTTP 200 SSE）与 HTTP 状态走同一分类，因此 rate_limit/overloaded 也在 `model_retry_limit` 内重试。incomplete、cancelled、protocol、unsupported、configuration、policy（含未准入）不重试；每次重试是同冻结 body 的新 attempt，重新准入并计入请求/预算。跨进程单调间隔不可比较时明确 null/原因。请求/工具预算与取消在实际开始前检查；auto-approval 模型请求也走同一持久和预算门槛。
+回放从这些旧输入重建并比对 `request_sha256`，不调用模型/工具、不使用当前配置或工具表；`request_body_asset` 只是诊断副本，回放投影不依赖其内容；ZIP仍校验实际随包条目的完整性。每 Agent 每 step 有冻结时钟；重试复用该 step 快照。transport、临时限流、服务端瞬态错误以及 HTTP 429/5xx 受 `model_retry_limit` 限制。Chat Completions（OpenAI 和 DeepSeek）、Responses 与 Anthropic Messages 的流内错误只用静态白名单内的结构化 `code`/`type` 分类；HTTP 429 仅在完整读到不超过 4 KiB 的 JSON 时检查同一额度白名单。两条路径均不重试明确的 `insufficient_quota` / `quota_exceeded`。429 正文超限、无法识别或未能在空闲与总时限内读完时，仍按状态重试；取消会停止读取。其他 HTTP 错误不读正文。错误正文不记录或回显，HTTP 诊断代码和状态不变。未知流内错误、incomplete、cancelled、protocol、unsupported、configuration、policy（含未准入）不重试；每次重试是同冻结 body 的新 attempt，重新准入并计入请求/预算。跨进程单调间隔不可比较时明确 null/原因。请求/工具预算与取消在实际开始前检查；auto-approval 模型请求也走同一持久和预算门槛。
 
 旧单 Provider 没有模型窗口声明时沿用 harness 预算，标记 `context_window_source=legacy_harness_budget`，不捏造官方模型能力。系统提示或模型切换不删除旧 reasoning/tool 配对状态；不兼容时明确拒绝并建议新会话。
 
@@ -238,7 +238,7 @@ KB 支持当前 workspace 和 global scope；global 读写依赖进程内 Grant�
 
 ### 资料库导出
 
-独立能力 kb.export 提供 options、export、status、cancel、asset，用户按当前 workspace 或获 read Grant 的 global 显式确认导出。任务以 operation_id、scope 和已认证主体绑定，重复同一操作返回原任务；每次全局查询与下载重新核验读取授权。后台生成 kb-export-v1 ZIP，含 manifest.json 及 categories、tags、items、evidence、relations、revisions、proposals 七个 JSONL 文件。保留原文、scope、条目状态、待审候选与审核结果；manifest 记录各文件字节数、SHA-256 和计数。快照读取不修改业务条目，完成、失败或取消记审计；该审计写入有界账本，不占内容配额，因此内容额度用尽时导出仍可完成并留痕。
+独立能力 kb.export 提供 options、export、status、cancel、asset，用户按当前 workspace 或获 read Grant 的 global 显式确认导出。任务以 operation_id、scope 和已认证主体绑定，重复同一操作返回原任务；每次全局查询与下载重新核验读取授权。后台生成 kb-export-v1 ZIP，含 manifest.json 及 categories、tags、items、evidence、relations、revisions、proposals 七个 JSONL 文件。保留原文、scope、条目状态、待审候选与审核结果。新生成的 `items.jsonl` 与 `proposals.jsonl` 同时保留已归档和未归档记录，每条记录的 `archived` 为布尔值，独立于 `status`。manifest 记录各文件字节数、SHA-256 和计数。快照读取不修改业务条目，完成、失败或取消记审计；该审计写入有界账本，不占内容配额，因此内容额度用尽时导出仍可完成并留痕。
 
 对外返回任务状态及内容摘要引用，asset 分页下载并核验字节数和 SHA-256。产物为私有 0600 文件，TTL 可配置，过期或 Core 重启后失效；取消正在构建的任务不发布可下载产物。UI 先提示敏感原文，再分别确认开始与取消，显式刷新/下载，不自动上传，也没有导入能力。此临时资料导出与[完整停机备份](kb-reuse.md)分别维护。Linux 判据由 [Core 集成](../../tests/kb_export.rs)、[后台取消](../../tests/unit/exports/tests.rs)和 [UI 回归](../../plugins/webui/tests/frontend/kb-export.test.mjs)覆盖，其他平台另验。
 
@@ -294,7 +294,7 @@ WebUI 优先使用独立图能力，将选定类型发送给 Core；类型、深
 
 `kb.item.get` 的详情快照仍最多返回最近 20 条修订，旧 `kb.revision.list` 保持原行为。独立能力 `kb.revision.query` 提供保留历史的元数据分页：严格接受 scope、非 nil item_id、offset（0..1e6，默认 0）、limit（1..100，默认 20）和可选 expected_item_revision；offset>0 必须携带首个响应的 item_revision。条目已变化时返回 kb_revision_query_changed，须显式重新读取第一页。
 
-响应包含 scope/item_id/item_revision/offset/limit/total/revisions，以及 projection=revision_metadata、consistency=item_revision 和 retention。retention 给出当前 configured_limit、实际 oldest_seq/newest_seq 和 complete_from_creation；默认保留 50 条，可配置 1..1000，调整配置不会恢复已删除历史。只有记录数及首尾版本完整覆盖创建到当前版本时才报告完整，空记录或截断不冒充完整演进。
+响应包含 scope/item_id/item_revision/offset/limit/total/revisions，以及 projection=revision_metadata、consistency=item_revision 和 retention。retention 给出当前 configured_limit、实际 oldest_seq/newest_seq 和 complete_from_creation；默认保留 50 条，可配置 1..1000。条目归档生成 `item.archive` 修订时同样按该上限保留最近的修订；调整配置不会恢复已删除历史。只有记录数及首尾版本完整覆盖创建到当前版本时才报告完整，空记录或截断不冒充完整演进。
 
 同一只读事务读取条目版本、保留范围和按 seq 倒序排列的页面；查询不加载正文或 changed_json，也不写审计。每行只含修订身份、seq、变更摘要、置信度前后值、操作者和时间。workspace 使用当前身份，global 每页持有 read Grant 并与撤权串行；归档可读，重启不恢复授权。候选创建和拒绝不产生正式修订，不使该条目的历史页失效；批准生效、直接编辑及其他实际版本变化会使旧页失效。
 
@@ -368,11 +368,13 @@ kb.category.list 仅返回当前 workspace 已有分类的 id/parent_id/name/dep
 
 ### 主会话全局提案
 
-只有可复用、通用且经过脱敏的知识才建议进入共享库，具体会话材料与私有上下文留在工作区。主会话取得绑定 workspace、consumer 与 global scope 的独立 write Grant 后，下一步才暴露 `kb.global.proposal.create` 和 `kb.global.proposal.create_new`；不再要求先授予 read。写入只保存 `pending_review`，现有知识不变；撤销 write 阻止新提交，但不会撤回已经保存的提案。v6 来源审计仍绑定已验证的读取标识与独立 write Grant。审计不能确认时按不确定效果处理，不自动重发。
+只有可复用、通用且经过脱敏的知识才建议进入共享库，具体会话材料与私有上下文留在工作区。`grant.grant` 的 `target=model_global_kb` 只接受 `scopes=["write"]`；显式 `read` 或混合 scope 返回无效参数，不新增授权或变更记录。主会话取得绑定 workspace、consumer 与 global scope 的独立 write Grant 后，下一步才暴露 `kb.global.proposal.create` 和 `kb.global.proposal.create_new`。写入只保存 `pending_review`，现有知识不变；撤销 write 阻止新提交，但不会撤回已经保存的提案。v6 来源审计仍绑定已验证的读取标识与独立 write Grant。审计不能确认时按不确定效果处理，不自动重发。
 
 ### 归档、合并与导出
 
-v28 新增 `kb.item.archive` 与 `kb.proposal.archive`，按 `expected_revision` 人工归档工作区或全局记录。待审、已批准和已拒绝的提案均可归档；归档保留原审核状态及内容，归档待审提案不会再被批准，也不占用待审唯一名额。`kb.item.list`、`kb.search` 与 `kb.proposal.list` 默认不显示归档，可显式用 `include_archived` 或 `archived_only` 查看。三种查询支持 `tag_ids`，标签目录用 `kb.tag.list`。归档不等同删除，也不会移除 SQLite 中的数据。
+v28 新增 `kb.item.archive` 与 `kb.proposal.archive`，按 `expected_revision` 人工归档工作区或全局记录。若目标条目有未归档的待审提案，`kb.item.archive` 返回 `kb_proposal_pending`，不修改条目或提案；先审核或归档提案后再重试。待审、已批准和已拒绝的提案均可归档；归档保留原审核状态及内容，归档待审提案不会再被批准，也不占用待审唯一名额。`kb.item.list`、`kb.search` 与 `kb.proposal.list` 默认不显示归档，可显式用 `include_archived` 或 `archived_only` 查看。三种查询支持 `tag_ids`，标签目录用 `kb.tag.list`。归档不等同删除，也不会移除 SQLite 中的数据。
+
+审批待审提案时，若同一作用域的目标条目过去已归档，`kb.proposal.approve` 返回 `kb_item_archived`，不修改条目、提案或审计；仍可拒绝或归档该提案。真正缺失的已有目标仍返回 `kb_proposal_base_mismatch`（`current_revision: 0`）；已批准提案的回放行为不变。
 
 资料库使用共用的 Core SQLite，多表行数据、索引及全文索引估算分别归属具体作用域，默认工作区 100 MiB、全局 500 MiB。`kb.observe.summary` 的 `storage` 分开报告内容估算 `estimated_bytes`、内容限额 `limit_bytes` 与运营账本 `ledger_bytes`；内容限额只统计内容行。`kb_audits`/`kb_ops` 是有界运营账本，不占内容配额，因此旧库超限或内容额度用尽时，审计/运维记录也不会阻塞内容写入、导出或清理。审计每 scope 保留最近 1024 行，操作回执每 scope 保留最近 256 行且合计不超过 4 MiB（不含组织整理记录与进行中整理请求的候选回执；组织整理仍受自身每来源 128 条上限约束）。`kb_ops` 每条最多保存 64 KiB 的响应：超出时存有界重放投影并附 `_pa_ledger`（原始字节数与 SHA-256），更早的 operation_id 不再逐字节重放。共享页和 WAL 无法准确归属，这不是整个数据库文件的硬上限。普通事务的内容净增长超限会整体回滚；旧库超限仍可读取和做必要清理。现有显式内容上限仍独立生效。
 
@@ -548,7 +550,7 @@ actor_filter 是独立 system.info capability。actor 缺省不筛选，显式 n
 
 team.member.invoke 与 team.task.save 的 tools 默认 false；assignment_mode 默认 manual，只有显式 auto 才入队。team.task.claim_next 是内部显式 manual 队列：只领取 assignment_mode=manual、无 owner 的 pending 任务；assignment_mode=auto 的任务由自动派发器处理，claim_next 返回 null，直接 claim_task 返回 team_task_not_claimable。owner reservation 不自动派发。task/message/run/dispatch 在同一 IMMEDIATE 准入，mark_dispatch_running 成功才调用 Provider。
 
-claim_next/claim_task 在同一 IMMEDIATE 事务为 in_progress+owner 行写入 schema 34 的 team_task_claims 持久标记。启动恢复只释放同时满足 status=in_progress、owner 非空、marker 的 team/member 与任务行一致、且没有任何 team_member_runs 或 team_task_dispatches 行的任务：回 pending、清 owner、revision+1、删除 marker，并写一条 team system 消息。没有 marker 的合法预留（操作者先 save 为 in_progress+owner，再 member.invoke）绝不释放；有 run/dispatch 的行按既有 orphan/blocked 恢复处理。任务完成、失败/blocked、取消、释放或换 owner 时删除 marker；标记写入与任务 CAS、标记删除与终态写入都在同一事务内。
+claim_next/claim_task 在同一 IMMEDIATE 事务为 in_progress+owner 行写入 schema 34 的 team_task_claims 持久标记。启动恢复只释放同时满足 status=in_progress、owner 非空、marker 的 team/member 与任务行一致、且没有任何 team_member_runs 或 team_task_dispatches 行的任务：回 pending、清 owner、revision+1、删除 marker，并写一条 team system 消息。没有 marker 的合法预留（操作者先用 team.task.save 保存为 in_progress+owner，再调用 team.member.invoke）绝不释放；有 run/dispatch 的行按既有 orphan/blocked 恢复处理。任务完成、失败/blocked、取消、释放或换 owner 时删除 marker；标记写入与任务 CAS、标记删除与终态写入都在同一事务内。
 
 自动派发和绑定任务的手动运行共用 finalizer：首次成功将 in_progress+同 owner 的 task 转 completed，失败/停止/重启 orphan 转 blocked，清 owner 并 revision+1。CAS 只匹配 status/owner，外部已变任务不覆盖；task-less、late、重复 finalizer 不改 task 或重复通知。终态 dispatch 只能补 late evidence，不复活 run/completion。失败不自动重派，leader 须显式保存任务。
 
@@ -588,13 +590,17 @@ unknown 使成员 run 失败、task blocked，不设置主会话 NeedsReview、�
 
 team.member.invoke 的可选 task_id 只接受同 team、manual、in_progress、owner=member 的任务，input 必须逐字节等于 canonical task_input，tools 一致，且无先前执行历史和活动 run/dispatch。成员须 active、非 leader、无其他 running run；全部条件在写 user message/run 的同一 IMMEDIATE 内重查。
 
-手动绑定 run.task_id 有值、dispatch_id=NULL、attempt=1，开始不改变 task；成功/失败按上述 finalizer 结算。运行中拒绝 task.save，执行后不允许原手动任务重试/重派，须创建新任务。RPC 不接 expected task revision，UI revision 比较只作 stale 提示，不能代替权威事务校验。
+手动绑定 run.task_id 有值、dispatch_id=NULL、attempt=1，开始不改变 task；成功/失败按上述 finalizer 结算。运行中拒绝 team.task.save，执行后不允许原手动任务重试/重派，须创建新任务。RPC 不接 expected task revision，UI revision 比较只作 stale 提示，不能代替权威事务校验。
 
 <a id="team-redispatch"></a>
 
 ### 受限重派
 
-team.task.redispatch 为独立 capability，最多初次加一次重派。只有完整失败的 auto 历史、tools=false、输入和执行策略未变、owner 为空、无活动/late/tool 历史、run/dispatch/completion 一一对应且 attempts 连续时可重派。手动历史、未知或不完整效果拒绝。保存 pending、候选、派发和 startup repair 共用准入，不能先改 blocked 再绕过终态限制；不安全 pending 在恢复时转 blocked。失败后须显式保存，不自动重派。
+`team.task.redispatch` 是独立能力，不是 RPC。失败后须经 `team.task.save` 使用原 ID 与当前修订显式提交，不自动重派，最多初次加一次。仅允许 `auto`、`tools=false`、无属主或活动执行、输入和执行策略未变的待办。历史中的运行、派发和完成记录须一一对应且尝试号连续，不得有迟到结果或工具历史；手动执行历史不得重派。
+
+`failed` 仅表示本地已结算，不证明请求未被执行。每次运行和对应完成记录的错误类型、代码须一致。当前可核对的拒绝证据仅限明确的发送前拒绝（`policy/model_admission_refused`，无 HTTP 状态），或表示请求因缺少有效凭据而未被应用的 401（`http/http_status`）。超时、断流、其他 HTTP 状态（含 422、429），以及缺失或不一致的证据，均不作为重派依据，返回 `unknown_or_incomplete`。
+
+保存 `pending`、候选扫描、派发事务和启动恢复共用此准入。不合格的无在途 `pending` 项在恢复时转为 `blocked`，保留原 ID 和执行记录，不发新请求。
 
 <a id="team-p2p"></a>
 
@@ -602,7 +608,7 @@ team.task.redispatch 为独立 capability，最多初次加一次重派。只有
 
 团队消息只允许同一团队内 leader 与成员之间的点对点传递。成员与成员互发、发给自身、没有明确接收方以及广播均不属于当前能力，入口直接拒绝，不靠提示词约束；operator 省略 sender 的代理发送仍要求明确 worker 接收方。
 
-RPC `team.message.send` 保留 operator（省略 sender）→ worker 的代理语义；成员→leader 必须提供非 nil `operation_id`，同一操作幂等绑定消息与 leader 输入，重复异参或跨业务 ID 冲突拒绝。模型工具面使用 `team.message.send`（wire `team_message_send`）：leader 必须给 `member_id` 与 `content`，worker 只接受 `content` 并固定发给本团队 leader；成员不得指定其他成员、自身或空接收方，跨团队 ID 按不存在处理。
+RPC `team.message.send` 保留 operator（省略 sender）→ worker 的代理语义；成员→leader 必须提供非 nil `operation_id`，同一操作幂等绑定消息与 leader 输入，重复异参或跨业务 ID 冲突拒绝。模型工具面使用 `team.message.send`（wire `team_message_send`）：leader 必须给 `member_id` 与 `content`，worker 只接受 `content` 并固定发给本团队 leader；成员不得指定其他成员、自身或空接收方，跨团队 ID 按不存在处理。成员发信的 `prepared`/`started` 审计记录 `effect=unknown`（写入尚未确认）；消息与 leader 输入提交后才可记为 `confirmed`，确定拒绝或分派前中断仍记为 `none`。
 
 `team.member.wait`（wire `team_member_wait`）只进入主模型工具表，参数恰好二选一 `message_id`/`run_id`；两者都缺、都给出或为 nil 都拒绝。`message_id` 只接受本团队 leader/operator 发给成员的持久消息，`run_id` 只接受本团队成员的运行；跨团队 ID 按不存在处理。`timeout_ms` 限定 1～120000，缺省 30000。等待挂在当前 turn：不发起新的模型请求、不另开主轮，也不阻塞其他成员。目标在 `queued`/`running` 时继续等待；终态返回 `status`、目标 ID、`member_id`、`injected_at`、有界且不可信的 `untrusted_text` 与 `error_code`；超时返回 `timed_out` 和目标的最近状态。超时只结束等待，不取消成员；leader 也可以不等待，继续其他工作，成员完成后按完成通知收尾。
 
@@ -661,8 +667,8 @@ tool-less 活动 step 可清过期 lease，但不创建/注入 occurrence、不�
 - `session.export.options` 返回 redaction 模式、scope=session、temporary、非完整备份提示和当前限制；`session.export` 接受可选 `operation_id` 与 `redaction`（full/metadata_only）；`status`/`cancel` 以 `session_id`+`operation_id` 定位；临时资产用 `session.asset` 且必须带 `export_id`，分页 ≤65536 字节。
 - Full 包使用 manifest `version=2`，写 scope、cutoff_seq、event_count、redaction、非完整备份提示和权威 journal 标记；验证会比对旧 v1/v2 布局、依赖资产与冻结请求投影（v2 manifest 内可含 v1–v4 投影，v4 为 L2 基础）。旧 v1 包仍按原契约验证，不被静默当作 v2。MetadataOnly 只含 manifest 与独立 summary，验证成功仍 `replayable=false`，原因 `metadata_only_not_exact_replay`。
 - 限制：16 MiB 归档/单 entry、128 MiB 展开总量、4096 entries、65536 events、单行 1 MiB；拒绝危险名称、重复 JSON 键、重复/额外条目、错误摘要/布局与未知版本，不提取 ZIP。验证在加载配置前执行，不启动插件、不联网、不执行工具。
-- 临时产物独立私有缓存、单调 TTL、重启失效；取消是合作式，进入 finalizing 后不假称已取消；成功前同步文件/目录并提交固定审计。外部坏摘要/越界长度是 INVALID_PARAMS，未知 hash 是 NOT_FOUND，错误声称长度是 CONFLICT；真实对象损坏仍 fail closed。导出不是完整备份、导入或执行授权。
-- 导出的 Storage 锁只覆盖一致性快照：锁内一次读取 session 元数据、journal 截止点（含 16 MiB events.jsonl 与 65536 事件上限）和当前状态行，随后释放 Storage 再做依赖校验、ZIP 压缩与零信任自校验；依赖资产按内容寻址逐个短锁读取并复算长度/摘要。这样导出期间运行时的 `db()`/append/控制持久化只在快照读和单次资产读期间短暂排队，且不会混入快照后的 append 或资产内容变化（资产不可变；并发删除只会令导出失败，不会产出不一致包）。
+- 临时产物独立私有缓存、单调 TTL、重启失效；取消是合作式，进入 finalizing 后不假称已取消；成功前同步文件/目录并提交固定审计。外部坏摘要/越界长度是 INVALID_PARAMS，未知 hash 是 NOT_FOUND，错误声称长度是 CONFLICT；真实对象损坏仍 fail closed。会话与 KB 的临时包在发布时生成内存分块摘要；读取前后核对文件身份、长度和版本，仅验证覆盖请求页的块。摘要不授予访问权限。导出不是完整备份、导入或执行授权。
+- 会话导出在同一 Storage 锁窗内，以一次经验证的日志检查已使用的操作号并捕获截止点，同时读取 session 元数据和当前状态行。出锁后按内容寻址读取快照中的依赖，核对长度/摘要，再压缩 ZIP 并离线校验。快照后的追加不入包，缺失或损坏的必需依赖不交付；发布审计仍是独立的耐久写入。
 - WebUI「导出审计日志」是独立的只读 JSON 下载，不是 Full 或 MetadataOnly 包。它在当前工作区路由用 `session.events` 从会话起点扫描最多 800 条日志，并在下载前用 `session.metadata` 复核所选会话和生命周期。仅投影白名单审计事件的标识、时间、顺序和已知审批阶段、分类及决定，不含正文、命令参数、审批原因原文或凭据。转人工评估记录阶段和分类，模型建议不作为决定导出；内置自动审批保留其策略分类。允许仍可查看的归档会话，拒绝已删除或已失去访问的会话；到扫描上限会注明不一定覆盖后续事件。
 
 <a id="api-groups"></a>

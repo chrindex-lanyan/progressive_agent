@@ -13,16 +13,14 @@
 //! startup baseline retained by the caller.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uuid::Uuid;
 
 use crate::prompts::PromptSettings;
 use crate::runtime::RuntimeSettings;
+use crate::settings_file;
 use crate::tools::ToolSettings;
 
 /// File name relative to the storage data directory. Clients receive the name,
@@ -82,6 +80,12 @@ impl fmt::Display for SettingsError {
 }
 
 impl std::error::Error for SettingsError {}
+
+impl From<settings_file::Error> for SettingsError {
+    fn from(error: settings_file::Error) -> Self {
+        Self::new(error.kind_without_durability())
+    }
+}
 
 /// The three editable scopes. Every save is a full replacement; partial
 /// patches are not accepted.
@@ -611,21 +615,9 @@ impl HarnessSettings {
     /// absent; any other error means startup must use the configured fallback
     /// and keep the rejected file untouched.
     pub fn load(&self) -> Result<Option<HarnessSettingsFile>, SettingsError> {
-        let path = self.path();
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(SettingsError::new("unreadable")),
+        let Some(bytes) = settings_file::read(&self.path(), MAX_SETTINGS_BYTES)? else {
+            return Ok(None);
         };
-        check_private_file(&metadata)?;
-        let length = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
-        if length > MAX_SETTINGS_BYTES {
-            return Err(SettingsError::new("oversized"));
-        }
-        let bytes = fs::read(&path).map_err(|_| SettingsError::new("unreadable"))?;
-        if bytes.len() > MAX_SETTINGS_BYTES {
-            return Err(SettingsError::new("oversized"));
-        }
         let file: HarnessSettingsFile =
             serde_json::from_slice(&bytes).map_err(|_| SettingsError::new("invalid"))?;
         file.validate().map_err(|_| SettingsError::new("invalid"))?;
@@ -638,116 +630,20 @@ impl HarnessSettings {
     pub fn save(&self, file: &HarnessSettingsFile) -> Result<(), SettingsError> {
         file.validate().map_err(|_| SettingsError::new("invalid"))?;
         let bytes = serde_json::to_vec_pretty(file).map_err(|_| SettingsError::new("invalid"))?;
-        if bytes.len() > MAX_SETTINGS_BYTES {
-            return Err(SettingsError::new("oversized"));
-        }
-        ensure_private_dir(&self.data_dir)?;
-        let temporary = self
-            .data_dir
-            .join(format!("{TEMPORARY_PREFIX}{}", Uuid::new_v4()));
-        let target = self.path();
-        let result = write_private(&temporary, &bytes)
-            .and_then(|()| {
-                fs::rename(&temporary, &target).map_err(|_| SettingsError::new("write_failed"))
-            })
-            .and_then(|()| sync_dir(&self.data_dir));
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        settings_file::publish(
+            &self.data_dir,
+            SETTINGS_FILE,
+            TEMPORARY_PREFIX,
+            MAX_SETTINGS_BYTES,
+            &bytes,
+        )
+        .map_err(Into::into)
     }
 
     /// Removes the overlay. Idempotent: a missing file already means "use the
     /// configured baseline".
     pub fn reset(&self) -> Result<(), SettingsError> {
-        match fs::remove_file(self.path()) {
-            Ok(()) => sync_dir(&self.data_dir),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(SettingsError::new("write_failed")),
-        }
-    }
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|_| SettingsError::new("write_failed"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|_| SettingsError::new("write_failed"))?;
-    }
-    file.write_all(bytes)
-        .map_err(|_| SettingsError::new("write_failed"))?;
-    file.sync_all()
-        .map_err(|_| SettingsError::new("write_failed"))?;
-    Ok(())
-}
-
-fn check_private_file(metadata: &fs::Metadata) -> Result<(), SettingsError> {
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(SettingsError::new("insecure"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
-            return Err(SettingsError::new("insecure"));
-        }
-    }
-    Ok(())
-}
-
-fn ensure_private_dir(path: &Path) -> Result<(), SettingsError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(SettingsError::new("insecure"));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if metadata.mode() & 0o077 != 0 {
-                    return Err(SettingsError::new("insecure"));
-                }
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder
-                .create(path)
-                .map_err(|_| SettingsError::new("write_failed"))
-        }
-        Err(_) => Err(SettingsError::new("unreadable")),
-    }
-}
-
-fn sync_dir(path: &Path) -> Result<(), SettingsError> {
-    #[cfg(unix)]
-    {
-        File::open(path)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|_| SettingsError::new("write_failed"))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
+        settings_file::reset(&self.data_dir, SETTINGS_FILE).map_err(Into::into)
     }
 }
 

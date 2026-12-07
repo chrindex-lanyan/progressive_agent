@@ -1,4 +1,9 @@
 //! Pure frozen-history reconstruction. No live runtime, execution or network access.
+mod checkpoint;
+pub(crate) use checkpoint::{
+    CHECKPOINT_FIELD, CHECKPOINT_KIND, ContextCheckpoint, context_checkpoint, live_checkpoint,
+};
+pub(crate) mod shared_images;
 use crate::journal::{AssetRef, JournalEvent};
 use crate::providers::chat::{self, ProviderConfig};
 use crate::wire::{CONFLICT, RpcError};
@@ -662,8 +667,8 @@ fn bound_reminders_iter<'a>(
                 || reminder["trigger"] != "interval"
                 || reminder["kind"] != "time"
                 || reminder["timezone"] != "UTC"
-                || !(crate::team::MIN_PLAN_REMINDER_INTERVAL_SEC
-                    ..=crate::team::MAX_PLAN_REMINDER_INTERVAL_SEC)
+                || !(crate::plan::MIN_PLAN_REMINDER_INTERVAL_SEC
+                    ..=crate::plan::MAX_PLAN_REMINDER_INTERVAL_SEC)
                     .contains(&interval_sec)
                 || reminder["tasknode_revision"].as_u64().is_none()
                 || reminder["text"]
@@ -979,6 +984,23 @@ pub(crate) fn observation_late_history<'a>(
     (candidates, truncated)
 }
 
+/// A snapshot frozen before input preemption remains replayable. Future model
+/// requests omit its unused goal prompt so the human message owns the turn.
+pub(crate) fn live_model_history(history: &[JournalEvent]) -> impl Fn(&JournalEvent) -> bool + '_ {
+    let bound = bound_history(history);
+    let preempted: HashSet<&str> = history
+        .iter()
+        .filter(|event| event.kind == "goal.changed")
+        .filter_map(|event| event.payload["preempted_step_id"].as_str())
+        .collect();
+    move |event| {
+        is_effective_history(event, &bound)
+            && !(event.kind == "goal.round"
+                && event.payload["step_id"]
+                    .as_str()
+                    .is_some_and(|step| preempted.contains(step)))
+    }
+}
 pub(crate) fn is_effective_history(event: &JournalEvent, bound: &HashSet<Uuid>) -> bool {
     if event.kind == "reminder.injected" || is_gated_periodic_notice(event) {
         bound.contains(&event.event_id)
@@ -1209,7 +1231,43 @@ pub(crate) fn project_snapshot(
     snapshot: &JournalEvent,
     history: &[JournalEvent],
 ) -> Result<Value, RpcError> {
-    project_snapshot_inner(read, snapshot, history, None)
+    let checkpoint = context_checkpoint(read, history, snapshot)?;
+    project_snapshot_inner(read, snapshot, history, None, checkpoint.as_ref())
+}
+
+fn checked_context_plan(
+    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
+    p: &Value,
+    version: u64,
+) -> Result<crate::compaction::Plan, RpcError> {
+    let format = p["context_plan_format_version"].as_u64().unwrap_or(0);
+    if !crate::compaction::supports_plan_format(version, format)
+        || p.get("context_plan_asset").is_none()
+        || p.get("context_plan_sha256").is_none()
+        || p.get("context_plan_summary").is_none()
+        || p.get("context_estimate_before_tokens").is_none()
+    {
+        return Err(problem("invalid versioned context plan schema"));
+    }
+    let reference: AssetRef = parse(p["context_plan_asset"].clone())?;
+    let bytes = verified_asset(read, &reference)?;
+    if p["context_plan_sha256"] != digest(&bytes) {
+        return Err(problem("context plan digest mismatch"));
+    }
+    let plan = crate::compaction::decode_plan(&bytes)
+        .map_err(|_| problem("invalid frozen context plan"))?;
+    if u64::from(plan.version) != format {
+        return Err(problem("context plan format mismatch"));
+    }
+    if p["context_plan_summary"] != crate::compaction::plan_summary(&plan) {
+        return Err(problem("context plan summary mismatch"));
+    }
+    if p["context_estimate_before_tokens"].as_u64() != Some(plan.gate.before_estimate_tokens)
+        || p["context_estimate_tokens"].as_u64() != Some(plan.gate.after_estimate_tokens)
+    {
+        return Err(problem("context plan estimate mismatch"));
+    }
+    Ok(plan)
 }
 
 fn project_snapshot_inner(
@@ -1219,7 +1277,9 @@ fn project_snapshot_inner(
     private: Option<(
         &std::collections::BTreeMap<Uuid, crate::root_images::BoundRootImage>,
         RootImageReader<'_>,
+        shared_images::Reader<'_>,
     )>,
+    checkpoint: Option<&ContextCheckpoint>,
 ) -> Result<Value, RpcError> {
     let p = &snapshot.payload;
     let version = p["projection_version"]
@@ -1271,21 +1331,40 @@ fn project_snapshot_inner(
     });
     let periodic_bound = delivered_periodic_notices(&history[..before_snapshot]);
     let mut messages = vec![frozen_system_message(&system, p, &config)];
-    for id in &ids {
-        let event = history
-            .iter()
-            .find(|e| {
-                e.event_id == *id
-                    && if is_gated_periodic_notice(e) {
-                        // Old snapshots may already reference a notice left behind
-                        // by a failed request. Preserve their frozen bytes only.
-                        is_legacy_periodic_notice(e)
-                            || periodic_bound.contains_key(id)
-                            || periodic_snapshot_matches(e, snapshot)
-                    } else {
-                        is_effective_history(e, &bound)
-                    }
-            })
+    let mut frozen_history = Vec::new();
+    let mut remaining = history.iter();
+    if let Some(base) = checkpoint {
+        messages.push(crate::compaction::l2_summary_message(
+            &base.summary,
+            &config,
+        ));
+        if version == 4 {
+            frozen_history.push(
+                history
+                    .iter()
+                    .find(|e| e.event_id == base.snapshot_id)
+                    .ok_or_else(|| problem("missing context checkpoint source"))?,
+            );
+        }
+    }
+    for id in ids.iter().skip(usize::from(checkpoint.is_some())) {
+        let matches = |e: &&JournalEvent| {
+            e.event_id == *id
+                && if is_gated_periodic_notice(e) {
+                    // Old snapshots may already reference a notice left behind
+                    // by a failed request. Preserve their frozen bytes only.
+                    is_legacy_periodic_notice(e)
+                        || periodic_bound.contains_key(id)
+                        || periodic_snapshot_matches(e, snapshot)
+                } else {
+                    is_effective_history(e, &bound)
+                }
+        };
+        // Writers emit the frozen IDs in history order. Older explicit orders
+        // still resolve by ID if the next record precedes this cursor.
+        let event = remaining
+            .find(matches)
+            .or_else(|| history.iter().find(matches))
             .ok_or_else(|| problem("snapshot references missing/non-history event"))?;
         if event.seq.parse::<u64>().unwrap_or(u64::MAX) >= snapshot.seq.parse::<u64>().unwrap_or(0)
         {
@@ -1295,6 +1374,14 @@ fn project_snapshot_inner(
         let message = message_from_reader(read, event)?;
         crate::context_policy::validate_response(event, &message, history)?;
         messages.push(message);
+        if version == 4 {
+            frozen_history.push(event);
+        }
+    }
+    if checkpoint.is_some() && crate::compaction::has_provider_continuation(&messages) {
+        return Err(problem(
+            "context checkpoint cannot replace opaque model history",
+        ));
     }
     if let Some(message) = crate::progress::frozen_message(read, snapshot, history)? {
         messages.push(message);
@@ -1309,33 +1396,7 @@ fn project_snapshot_inner(
         messages.extend(auxiliary);
     }
     let plan = if matches!(version, 3 | 4) {
-        let format = p["context_plan_format_version"].as_u64().unwrap_or(0);
-        if !crate::compaction::supports_plan_format(version, format)
-            || p.get("context_plan_asset").is_none()
-            || p.get("context_plan_sha256").is_none()
-            || p.get("context_plan_summary").is_none()
-            || p.get("context_estimate_before_tokens").is_none()
-        {
-            return Err(problem("invalid versioned context plan schema"));
-        }
-        let reference: AssetRef = parse(p["context_plan_asset"].clone())?;
-        let bytes = verified_asset(read, &reference)?;
-        if p["context_plan_sha256"] != digest(&bytes) {
-            return Err(problem("context plan digest mismatch"));
-        }
-        let plan = crate::compaction::decode_plan(&bytes)
-            .map_err(|_| problem("invalid frozen context plan"))?;
-        if u64::from(plan.version) != format {
-            return Err(problem("context plan format mismatch"));
-        }
-        if p["context_plan_summary"] != crate::compaction::plan_summary(&plan) {
-            return Err(problem("context plan summary mismatch"));
-        }
-        if p["context_estimate_before_tokens"].as_u64() != Some(plan.gate.before_estimate_tokens)
-            || p["context_estimate_tokens"].as_u64() != Some(plan.gate.after_estimate_tokens)
-        {
-            return Err(problem("context plan estimate mismatch"));
-        }
+        let plan = checked_context_plan(read, p, version)?;
         for transform in &plan.l1.transforms {
             let index = ids
                 .iter()
@@ -1391,10 +1452,10 @@ fn project_snapshot_inner(
                 read,
                 l2,
                 &ids,
-                history,
+                &frozen_history,
                 &mut messages,
                 &config,
-                source.as_deref(),
+                (source.as_deref(), checkpoint),
             )?;
         }
         Some(plan)
@@ -1402,11 +1463,16 @@ fn project_snapshot_inner(
         None
     };
     let images = match private {
-        Some((bindings, read_private)) => {
-            RootImageProjection::from_bindings(bindings, history, &ids, read_private)?
+        Some((bindings, read_private, read_shared)) => {
+            let mut images =
+                RootImageProjection::from_bindings(bindings, history, &ids, read_private)?;
+            shared_images::add_selected(&mut images, history, &ids, read, read_shared)?;
+            images
         }
         None => {
-            if p.get("root_image_projection").is_some()
+            if p.get(shared_images::MARKER).is_some()
+                || p.get("root_image_projection").is_some()
+                || shared_images::pending(history, &ids).is_some()
                 || ids.iter().any(|id| {
                     history.iter().any(|event| {
                         event.event_id == *id && event.payload.get("root_image").is_some()
@@ -1595,10 +1661,10 @@ fn apply_l2_context(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     l2: &crate::compaction::PlanL2,
     ids: &[Uuid],
-    history: &[JournalEvent],
+    frozen: &[&JournalEvent],
     messages: &mut Vec<Value>,
     config: &ProviderConfig,
-    source: Option<&[L2SummarySource]>,
+    (source, checkpoint): (Option<&[L2SummarySource]>, Option<&ContextCheckpoint>),
 ) -> Result<(), RpcError> {
     if crate::compaction::has_provider_continuation(messages) {
         return Err(problem(
@@ -1622,17 +1688,20 @@ fn apply_l2_context(
         .ok_or_else(|| problem("L2 coverage touches the protected recent window"))?;
 
     let mut entries = source.as_ref().map(|_| Vec::with_capacity(count));
-    let mut covered_ids = BTreeSet::new();
     for (offset, expected) in covered.messages.iter().enumerate() {
         let id = ids[start + offset];
-        if id != expected.event_id || !covered_ids.insert(id) {
+        if id != expected.event_id {
             return Err(problem("L2 coverage interval mismatch"));
         }
-        let event = history
-            .iter()
-            .find(|event| event.event_id == id && is_history(event))
-            .ok_or_else(|| problem("L2 coverage references missing history"))?;
-        if event.seq != expected.seq {
+        let event = frozen[start + offset];
+        let (seq, kind) = if let Some(base) = checkpoint.filter(|b| b.snapshot_id == id) {
+            (base.last_seq.as_str(), CHECKPOINT_KIND)
+        } else if is_history(event) {
+            (event.seq.as_str(), event.kind.as_str())
+        } else {
+            return Err(problem("L2 coverage references missing history"));
+        };
+        if seq != expected.seq {
             return Err(problem("L2 coverage sequence mismatch"));
         }
         // Coverage digests are computed on the post-L1 view. Applying L1 first
@@ -1647,12 +1716,7 @@ fn apply_l2_context(
             return Err(problem("L2 coverage message digest mismatch"));
         }
         if let Some(entries) = &mut entries {
-            entries.push(crate::compaction::l2_summary_entry(
-                message,
-                id,
-                &event.seq,
-                &event.kind,
-            ));
+            entries.push(crate::compaction::l2_summary_entry(message, id, seq, kind));
         }
     }
     for id in &l2.protected_event_ids {
@@ -1661,85 +1725,45 @@ fn apply_l2_context(
         }
     }
 
-    for offset in 0..count {
-        let id = ids[start + offset];
-        let event = history
-            .iter()
-            .find(|event| event.event_id == id)
-            .ok_or_else(|| problem("L2 coverage event disappeared"))?;
-        let message = message_from_reader(read, event)?;
-        if event.kind == "tool.result" {
+    // L1 changes only a tool result's content. Assistant call IDs in the
+    // verified message view and provider IDs on result events still match it.
+    let mut calls: HashMap<&str, bool> = HashMap::new();
+    for (index, event) in frozen.iter().enumerate().skip(start) {
+        let inside = index < end;
+        if inside && event.kind == "model.response" {
+            for id in messages[index + 1]["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|call| call["id"].as_str())
+            {
+                calls.insert(id, false);
+            }
+        }
+        if event.kind != "tool.result" {
+            continue;
+        }
+        let provider_id = event.payload["provider_tool_id"].as_str();
+        if inside {
             if !crate::compaction::l2_outcome_is_resolved(
                 event.payload["status"].as_str().unwrap_or(""),
                 event.payload["effect"].as_str().unwrap_or(""),
             ) {
                 return Err(problem("L2 coverage includes a protected unknown effect"));
             }
-            let provider_id = event.payload["provider_tool_id"]
-                .as_str()
-                .ok_or_else(|| problem("L2 tool result has no provider id"))?;
-            let mut paired = false;
-            for earlier in ids[..start + offset].iter().rev() {
-                let Some(candidate) = history
-                    .iter()
-                    .find(|candidate| candidate.event_id == *earlier && is_history(candidate))
-                else {
-                    continue;
-                };
-                if candidate.kind != "model.response" {
-                    continue;
-                }
-                let candidate_message = message_from_reader(read, candidate)?;
-                if candidate_message["tool_calls"]
-                    .as_array()
-                    .is_some_and(|calls| {
-                        calls
-                            .iter()
-                            .any(|call| call["id"].as_str() == Some(provider_id))
-                    })
-                {
-                    if !covered_ids.contains(earlier) {
-                        return Err(problem("L2 coverage breaks a tool call/result pair"));
-                    }
-                    paired = true;
-                    break;
-                }
-            }
-            if !paired {
-                return Err(problem("L2 coverage breaks a tool call/result pair"));
-            }
+            let id = provider_id.ok_or_else(|| problem("L2 tool result has no provider id"))?;
+            let matched = calls
+                .get_mut(id)
+                .ok_or_else(|| problem("L2 coverage breaks a tool call/result pair"))?;
+            *matched = true;
+        } else if provider_id.is_some_and(|id| calls.contains_key(id)) {
+            return Err(problem("L2 coverage breaks a tool call/result pair"));
         }
-        if event.kind == "model.response"
-            && let Some(calls) = message["tool_calls"].as_array()
-        {
-            for call in calls {
-                let Some(call_id) = call["id"].as_str() else {
-                    continue;
-                };
-                let mut results = Vec::new();
-                for later in &ids[start + offset + 1..] {
-                    let Some(candidate) = history
-                        .iter()
-                        .find(|candidate| candidate.event_id == *later && is_history(candidate))
-                    else {
-                        continue;
-                    };
-                    if candidate.kind == "tool.result"
-                        && candidate.payload["provider_tool_id"].as_str() == Some(call_id)
-                    {
-                        results.push(*later);
-                    }
-                }
-                if results.is_empty() {
-                    return Err(problem(
-                        "L2 coverage includes an assistant tool call without results",
-                    ));
-                }
-                if results.iter().any(|id| !covered_ids.contains(id)) {
-                    return Err(problem("L2 coverage breaks a tool call/result pair"));
-                }
-            }
-        }
+    }
+    if calls.values().any(|matched| !matched) {
+        return Err(problem(
+            "L2 coverage includes an assistant tool call without results",
+        ));
     }
 
     if let Some((source, entries)) = source.zip(entries) {
@@ -1780,6 +1804,7 @@ fn replay_events_inner(
     private: Option<(
         &std::collections::BTreeMap<Uuid, crate::root_images::BoundRootImage>,
         RootImageReader<'_>,
+        shared_images::Reader<'_>,
     )>,
 ) -> Result<Value, RpcError> {
     if history.iter().any(|event| event.session_id != session) {
@@ -1855,7 +1880,9 @@ fn replay_events_inner(
         .iter()
         .filter(|event| event.kind == "request.snapshot")
     {
-        let rebuilt = project_snapshot_inner(read, snapshot, history, private)?;
+        let checkpoint = context_checkpoint(read, history, snapshot)?;
+        let rebuilt =
+            project_snapshot_inner(read, snapshot, history, private, checkpoint.as_ref())?;
         let hash = digest(&encode(&rebuilt)?);
         let expected = snapshot.payload["request_sha256"]
             .as_str()
@@ -1933,7 +1960,8 @@ type RootImageReader<'a> =
 struct ProjectedRootImage {
     result_event_id: Uuid,
     provider_tool_id: String,
-    record: crate::root_images::RootImageRecord,
+    result: Value,
+    shared: bool,
     image: crate::images::InlineImage,
 }
 
@@ -1951,11 +1979,14 @@ impl RootImageProjection {
         selected: &[Uuid],
         read_asset: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
         read: RootImageReader<'_>,
+        read_shared: shared_images::Reader<'_>,
     ) -> Result<Self, RpcError> {
         let bindings = crate::root_images::verify_root_image_bindings(
             workspace, session, history, read_asset,
         )?;
-        Self::from_bindings(&bindings, history, selected, read)
+        let mut images = Self::from_bindings(&bindings, history, selected, read)?;
+        shared_images::add_selected(&mut images, history, selected, read_asset, read_shared)?;
+        Ok(images)
     }
 
     fn from_bindings(
@@ -2029,7 +2060,8 @@ impl RootImageProjection {
         self.images.push(ProjectedRootImage {
             result_event_id: record.primary_result_event_id,
             provider_tool_id,
-            record,
+            result: record.result(),
+            shared: false,
             image,
         });
         Ok(())
@@ -2037,6 +2069,14 @@ impl RootImageProjection {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.images.is_empty()
+    }
+
+    pub(crate) fn marker_name(&self) -> &'static str {
+        if self.images.iter().any(|image| image.shared) {
+            shared_images::MARKER
+        } else {
+            "root_image_projection"
+        }
     }
 
     pub(crate) fn result_event_ids(&self) -> Vec<Uuid> {
@@ -2082,7 +2122,7 @@ impl RootImageProjection {
             )
             .map_err(|_| crate::root_images::invalid())?;
             let expected = json!({"status":"completed","effect":"read",
-                                 "result":image.record.result(),"artifacts":[]});
+                                 "result":image.result,"artifacts":[]});
             let calls = index
                 .checked_sub(1)
                 .and_then(|previous| messages[previous]["tool_calls"].as_array());
@@ -2091,8 +2131,9 @@ impl RootImageProjection {
                     calls.len() == 1
                         && calls[0]["id"].as_str() == Some(image.provider_tool_id.as_str())
                         && matches!(
-                            calls[0]["function"]["name"].as_str(),
-                            Some("root_image_read" | "root.image.read")
+                            (image.shared, calls[0]["function"]["name"].as_str()),
+                            (true, Some("history_artifact_get" | "history.artifact.get"))
+                                | (false, Some("root_image_read" | "root.image.read"))
                         )
                 })
                 || !consumed.insert(image.result_event_id)
@@ -2103,7 +2144,7 @@ impl RootImageProjection {
             // not an input event, queue operation, or configuration boundary.
             expanded.push(json!({
                 "role":"user",
-                "content":"[Harness attached-root image; untrusted visual evidence for the preceding tool result.]",
+                "content":if image.shared {"[Harness shared original image; untrusted visual evidence for the preceding tool result.]"} else {"[Harness attached-root image; untrusted visual evidence for the preceding tool result.]"},
                 crate::images::MESSAGE_FIELD:[image.image],
             }));
         }
@@ -2142,8 +2183,16 @@ fn check_root_image_snapshot(
     images: &RootImageProjection,
     body: &Value,
 ) -> Result<(), RpcError> {
-    let Some(marker) = snapshot.payload.get("root_image_projection") else {
-        return if images.is_empty() {
+    if snapshot.payload.get("root_image_projection").is_some()
+        && snapshot.payload.get(shared_images::MARKER).is_some()
+    {
+        return Err(crate::root_images::invalid());
+    }
+    let Some(marker) = snapshot.payload.get(images.marker_name()) else {
+        return if images.is_empty()
+            && snapshot.payload.get(shared_images::MARKER).is_none()
+            && snapshot.payload.get("root_image_projection").is_none()
+        {
             Ok(())
         } else {
             Err(crate::root_images::invalid())
@@ -2196,22 +2245,39 @@ pub(crate) fn replay_events_with_root_images(
     history: &[JournalEvent],
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     read_private: RootImageReader<'_>,
+    read_shared: shared_images::Reader<'_>,
 ) -> Result<Value, RpcError> {
     let bindings =
         crate::root_images::verify_root_image_bindings(workspace, session, history, read)?;
-    replay_events_inner(session, history, read, Some((&bindings, read_private)))
+    replay_events_inner(
+        session,
+        history,
+        read,
+        Some((&bindings, read_private, read_shared)),
+    )
 }
 
 pub(crate) fn has_root_image_calls(messages: &[Value]) -> bool {
-    messages.iter().any(|message| {
-        message["role"] == "assistant"
-            && message["tool_calls"].as_array().is_some_and(|calls| {
-                calls.iter().any(|call| {
-                    matches!(
-                        call["function"]["name"].as_str(),
-                        Some("root_image_read" | "root.image.read")
-                    )
+    let original_pending = messages
+        .iter()
+        .rev()
+        .take_while(|m| m["role"] != "assistant")
+        .any(|m| {
+            m["role"] == "tool"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("\"original_image_receipt\""))
+        });
+    original_pending
+        || messages.iter().any(|message| {
+            message["role"] == "assistant"
+                && message["tool_calls"].as_array().is_some_and(|calls| {
+                    calls.iter().any(|call| {
+                        matches!(
+                            call["function"]["name"].as_str(),
+                            Some("root_image_read" | "root.image.read")
+                        )
+                    })
                 })
-            })
-    })
+        })
 }

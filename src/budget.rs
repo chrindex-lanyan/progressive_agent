@@ -125,39 +125,51 @@ pub(crate) fn total_tokens(usage: &Value) -> Option<u64> {
 
 impl LegacyUsage {
     pub(crate) fn observe(&mut self, usage: &Value) {
+        self.observe_tokens(total_tokens(usage));
+    }
+
+    fn observe_tokens(&mut self, tokens: Option<u64>) {
         self.requests = self.requests.saturating_add(1);
-        match total_tokens(usage) {
+        match tokens {
             Some(tokens) => self.reported_tokens = self.reported_tokens.saturating_add(tokens),
             None => self.unknown_usage_requests = self.unknown_usage_requests.saturating_add(1),
         }
     }
+}
 
-    pub(crate) fn from_history(history: &[JournalEvent]) -> Self {
-        let mut requests = HashMap::<Uuid, Value>::new();
-        let mut latest = HashMap::<String, Uuid>::new();
-        for event in history {
-            if event.kind == "model.request.started" {
-                requests.insert(event.event_id, Value::Null);
-                if let Some(snapshot) = event.payload["snapshot_event_id"].as_str() {
-                    latest.insert(snapshot.to_owned(), event.event_id);
-                }
-            } else if event.kind == "model.response"
-                || (event.kind == "context.summary"
-                    && event.payload["status"] == "ok"
-                    && event.payload["reused"] != true)
-            {
-                let id = event.payload["snapshot_event_id"]
-                    .as_str()
-                    .and_then(|id| latest.remove(id))
-                    .unwrap_or(event.event_id);
-                requests.insert(id, event.payload["usage"].clone());
+#[derive(Default)]
+pub(crate) struct LegacyRequests {
+    requests: HashMap<Uuid, Option<u64>>,
+    latest: HashMap<String, Uuid>,
+}
+
+impl LegacyRequests {
+    pub(crate) fn observe(&mut self, event: &JournalEvent) {
+        if event.kind == "model.request.started" {
+            self.requests.insert(event.event_id, None);
+            if let Some(snapshot) = event.payload["snapshot_event_id"].as_str() {
+                self.latest.insert(snapshot.to_owned(), event.event_id);
             }
+        } else if event.kind == "model.response"
+            || (event.kind == "context.summary"
+                && event.payload["status"] == "ok"
+                && event.payload["reused"] != true)
+        {
+            let id = event.payload["snapshot_event_id"]
+                .as_str()
+                .and_then(|id| self.latest.remove(id))
+                .unwrap_or(event.event_id);
+            self.requests
+                .insert(id, total_tokens(&event.payload["usage"]));
         }
-        let mut legacy = Self::default();
-        for usage in requests.values() {
-            legacy.observe(usage);
+    }
+
+    pub(crate) fn finish(self) -> LegacyUsage {
+        let mut usage = LegacyUsage::default();
+        for tokens in self.requests.into_values() {
+            usage.observe_tokens(tokens);
         }
-        legacy
+        usage
     }
 }
 
@@ -184,113 +196,132 @@ pub(crate) struct Settlement {
     pub usage: Option<Value>,
 }
 
+// Only the engine's explicit, zero-based retry ordinal establishes a retry.
+pub(crate) fn retry_identity(payload: &Value) -> Option<(Uuid, Uuid)> {
+    if payload.get("attempt")?.as_u64()? == 0 {
+        return None;
+    }
+    Some((
+        payload.get("attempt_id")?.as_str()?.parse().ok()?,
+        payload.get("run_id")?.as_str()?.parse().ok()?,
+    ))
+}
+
 #[derive(Default)]
 pub(crate) struct Ledger {
     pub opened: bool,
     pub legacy: LegacyUsage,
     requests: BTreeMap<Uuid, (Admission, Option<Settlement>)>,
+    request_charge: u128,
 }
 
 impl Ledger {
     pub(crate) fn from_events(history: &[JournalEvent]) -> Result<Self, &'static str> {
         let mut ledger = Self::default();
-        // Validate historical limits in one pass, including outstanding
-        // reservations. Re-summing all older requests here makes every state
-        // read quadratic in the length of a long-running session.
-        let mut charged = 0u128;
         for event in history {
-            match event.kind.as_str() {
-                "budget.opened" => {
-                    if ledger.opened {
-                        return Err("duplicate budget baseline");
-                    }
-                    ledger.legacy = serde_json::from_value(event.payload.clone())
-                        .map_err(|_| "invalid budget baseline")?;
-                    if ledger.legacy.unknown_usage_requests > ledger.legacy.requests {
-                        return Err("invalid legacy usage count");
-                    }
-                    ledger.opened = true;
-                    charged = u128::from(ledger.legacy.reported_tokens);
-                }
-                "budget.admitted" => {
-                    let admission: Admission = serde_json::from_value(event.payload.clone())
-                        .map_err(|_| "invalid budget admission")?;
-                    if !ledger.opened
-                        || admission.request_id.is_nil()
-                        || admission.run_id.is_nil()
-                        || !matches!(
-                            admission.purpose.as_str(),
-                            "main"
-                                | "context_summary"
-                                | "auto_approval"
-                                | "member"
-                                | "kb_organization"
-                        )
-                        || admission.request_bytes == 0
-                        || admission.output_tokens == 0
-                        || admission.request_bytes.checked_add(admission.output_tokens)
-                            != Some(admission.reserved_tokens)
-                        || admission.selection.provider_id.trim().is_empty()
-                        || admission.selection.model_id.trim().is_empty()
-                        || ledger.requests.contains_key(&admission.request_id)
-                    {
-                        return Err("invalid budget admission identity or reservation");
-                    }
-                    BudgetSettings {
-                        max_requests: admission.max_requests,
-                        max_tokens: admission.max_tokens,
-                        prices: Vec::new(),
-                    }
-                    .validate()?;
-                    if let Some(price) = &admission.price {
-                        price.validate()?;
-                        if price.selection != admission.selection {
-                            return Err("budget price model mismatch");
-                        }
-                    }
-                    if admission
-                        .max_requests
-                        .is_some_and(|limit| ledger.request_count() >= limit)
-                        || admission.max_tokens.is_some_and(|limit| {
-                            ledger.legacy.unknown_usage_requests > 0
-                                || charged.saturating_add(u128::from(admission.reserved_tokens))
-                                    > u128::from(limit)
-                        })
-                    {
-                        return Err("budget admission exceeds frozen limit");
-                    }
-                    charged = charged.saturating_add(u128::from(admission.reserved_tokens));
-                    ledger
-                        .requests
-                        .insert(admission.request_id, (admission, None));
-                }
-                "budget.settled" => {
-                    let settlement: Settlement = serde_json::from_value(event.payload.clone())
-                        .map_err(|_| "invalid budget settlement")?;
-                    if !matches!(
-                        settlement.status.as_str(),
-                        "completed" | "failed" | "not_sent"
-                    ) || settlement.usage.as_ref().is_some_and(|v| !v.is_object())
-                        || (settlement.status == "not_sent" && settlement.usage.is_some())
-                    {
-                        return Err("invalid budget settlement status or usage");
-                    }
-                    let (admission, result) = ledger
-                        .requests
-                        .get_mut(&settlement.request_id)
-                        .ok_or("budget settlement has no admission")?;
-                    if result.is_some() {
-                        return Err("duplicate budget settlement");
-                    }
-                    charged = charged
-                        .saturating_sub(u128::from(Self::charge(admission, None).0))
-                        .saturating_add(u128::from(Self::charge(admission, Some(&settlement)).0));
-                    *result = Some(settlement);
-                }
-                _ => {}
-            }
+            ledger.observe(event)?;
         }
         Ok(ledger)
+    }
+
+    // Track outstanding reservations while checking the frozen limit at each admission.
+    pub(crate) fn observe(&mut self, event: &JournalEvent) -> Result<(), &'static str> {
+        match event.kind.as_str() {
+            "budget.opened" => {
+                if self.opened {
+                    return Err("duplicate budget baseline");
+                }
+                self.legacy = serde_json::from_value(event.payload.clone())
+                    .map_err(|_| "invalid budget baseline")?;
+                if self.legacy.unknown_usage_requests > self.legacy.requests {
+                    return Err("invalid legacy usage count");
+                }
+                self.opened = true;
+            }
+            "budget.admitted" => {
+                let admission: Admission = serde_json::from_value(event.payload.clone())
+                    .map_err(|_| "invalid budget admission")?;
+                if !self.opened
+                    || admission.request_id.is_nil()
+                    || admission.run_id.is_nil()
+                    || !matches!(
+                        admission.purpose.as_str(),
+                        "main"
+                            | "context_summary"
+                            | "auto_approval"
+                            | "member"
+                            | "subagent"
+                            | "kb_organization"
+                    )
+                    || admission.request_bytes == 0
+                    || admission.output_tokens == 0
+                    || admission.request_bytes.checked_add(admission.output_tokens)
+                        != Some(admission.reserved_tokens)
+                    || admission.selection.provider_id.trim().is_empty()
+                    || admission.selection.model_id.trim().is_empty()
+                    || self.requests.contains_key(&admission.request_id)
+                {
+                    return Err("invalid budget admission identity or reservation");
+                }
+                BudgetSettings {
+                    max_requests: admission.max_requests,
+                    max_tokens: admission.max_tokens,
+                    prices: Vec::new(),
+                }
+                .validate()?;
+                if let Some(price) = &admission.price {
+                    price.validate()?;
+                    if price.selection != admission.selection {
+                        return Err("budget price model mismatch");
+                    }
+                }
+                if admission
+                    .max_requests
+                    .is_some_and(|limit| self.request_count() >= limit)
+                    || admission.max_tokens.is_some_and(|limit| {
+                        self.legacy.unknown_usage_requests > 0
+                            || self
+                                .request_charge
+                                .saturating_add(u128::from(self.legacy.reported_tokens))
+                                .saturating_add(u128::from(admission.reserved_tokens))
+                                > u128::from(limit)
+                    })
+                {
+                    return Err("budget admission exceeds frozen limit");
+                }
+                self.request_charge = self
+                    .request_charge
+                    .saturating_add(u128::from(admission.reserved_tokens));
+                self.requests
+                    .insert(admission.request_id, (admission, None));
+            }
+            "budget.settled" => {
+                let settlement: Settlement = serde_json::from_value(event.payload.clone())
+                    .map_err(|_| "invalid budget settlement")?;
+                if !matches!(
+                    settlement.status.as_str(),
+                    "completed" | "failed" | "not_sent"
+                ) || settlement.usage.as_ref().is_some_and(|v| !v.is_object())
+                    || (settlement.status == "not_sent" && settlement.usage.is_some())
+                {
+                    return Err("invalid budget settlement status or usage");
+                }
+                let (admission, result) = self
+                    .requests
+                    .get_mut(&settlement.request_id)
+                    .ok_or("budget settlement has no admission")?;
+                if result.is_some() {
+                    return Err("duplicate budget settlement");
+                }
+                self.request_charge = self
+                    .request_charge
+                    .saturating_sub(u128::from(Self::charge(admission, None).0))
+                    .saturating_add(u128::from(Self::charge(admission, Some(&settlement)).0));
+                *result = Some(settlement);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(crate) fn request_count(&self) -> u64 {
@@ -322,11 +353,11 @@ impl Ledger {
     }
 
     pub(crate) fn charged_tokens(&self) -> u64 {
-        self.requests
-            .values()
-            .fold(self.legacy.reported_tokens, |sum, (a, s)| {
-                sum.saturating_add(Self::charge(a, s.as_ref()).0)
-            })
+        u64::try_from(
+            self.request_charge
+                .saturating_add(u128::from(self.legacy.reported_tokens)),
+        )
+        .unwrap_or(u64::MAX)
     }
 
     pub(crate) fn refusal(
@@ -354,6 +385,20 @@ impl Ledger {
     }
 
     pub(crate) fn projection(&self, settings: &BudgetSettings, history: &[JournalEvent]) -> Value {
+        // Admission and start records have independent identities and may be read
+        // in either order. Count each matching admission once, including replays.
+        let retries = history
+            .iter()
+            .filter(|event| event.kind == "model.request.started")
+            .filter_map(|event| retry_identity(&event.payload))
+            .filter(|(id, run)| {
+                self.requests.get(id).is_some_and(|(admission, _)| {
+                    admission.run_id == *run
+                        && matches!(admission.purpose.as_str(), "main" | "auto_approval")
+                })
+            })
+            .map(|(id, _)| id)
+            .collect::<HashSet<_>>();
         let mut reported = self.legacy.reported_tokens;
         let mut unknown = self.legacy.unknown_usage_requests;
         let mut estimated = 0u64;
@@ -414,7 +459,8 @@ impl Ledger {
             .find(|e| e.kind == "run.finished" || e.kind == "run.interrupted");
         json!({
             "scope":"session_lifetime_including_members", "requests":self.request_count(),
-            "legacy_requests":self.legacy.requests, "reported_tokens":reported,
+            "legacy_requests":self.legacy.requests, "legacy_reported_tokens":self.legacy.reported_tokens,
+            "recorded_retry_requests":retries.len(), "reported_tokens":reported,
             "charged_tokens":self.charged_tokens(), "estimated_tokens":estimated,
             "unknown_usage_requests":unknown, "legacy_unknown_usage_requests":self.legacy.unknown_usage_requests,
             "pending_requests":pending, "failed_requests":failed, "not_sent_requests":not_sent,

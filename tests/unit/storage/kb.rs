@@ -2430,7 +2430,14 @@ fn deleted_workspace_lifecycle_blocks_kb_writes() {
     assert_eq!(reject_err.data.unwrap()["code"], "kb_scope_archived");
 
     let archive_err = store
-        .kb_archive_record(KbScope::Workspace, item_id, 1, false, "actor")
+        .kb_archive_record(
+            KbScope::Workspace,
+            item_id,
+            1,
+            false,
+            "actor",
+            limits.revision_retention,
+        )
         .unwrap_err();
     assert_eq!(archive_err.data.unwrap()["code"], "kb_scope_archived");
 }

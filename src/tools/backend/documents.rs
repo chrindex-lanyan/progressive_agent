@@ -13,7 +13,7 @@ const ROOT_SOURCE_LIMIT: usize = 4 * 1024 * 1024;
 const ROOT_PARSE_LIMIT: Duration = Duration::from_secs(20);
 const MAX_REPLY: usize = MAX_OUTPUT + 4096;
 const PUBLIC_OPERATIONS: [&str; 2] = ["document.inspect", "document.write"];
-const WORKER_OPERATIONS: [&str; 3] = [
+const LEGACY_WORKER_OPERATIONS: [&str; 3] = [
     PUBLIC_OPERATIONS[0],
     PUBLIC_OPERATIONS[1],
     "document.validate",
@@ -429,6 +429,11 @@ impl Launch {
             .document_python
             .clone()
             .or_else(|| {
+                let python = PathBuf::from(std::env::var_os("HOME")?)
+                    .join(".local/share/progressive-agent/document-tools/bin/python");
+                python.is_file().then_some(python)
+            })
+            .or_else(|| {
                 crate::tools::discovery::discover_env()
                     .into_iter()
                     .find(|item| item.name == "python3")
@@ -526,7 +531,7 @@ struct Dependency {
     code: String,
 }
 impl Hello {
-    fn validate(&self, operations: &[&str]) -> Result<(), ToolError> {
+    fn validate(&self) -> Result<(), ToolError> {
         let formats = ["docx", "pdf", "pptx", "xlsx"];
         let limits: BTreeMap<String, u64> = [
             ("input_bytes", MAX_INPUT as u64),
@@ -549,11 +554,7 @@ impl Hello {
         .collect();
         if self.protocol_version != 1
             || self.name != "documents"
-            || !self
-                .operations
-                .iter()
-                .map(String::as_str)
-                .eq(operations.iter().copied())
+            || (self.operations != PUBLIC_OPERATIONS && self.operations != LEGACY_WORKER_OPERATIONS)
             || !self.local_only
             || !self.writes
             || self.os_sandbox
@@ -888,41 +889,6 @@ struct InspectInput<'a> {
 enum Input<'a> {
     Inspect(InspectInput<'a>),
     Write(&'a DocumentWriteArgs, Option<(&'a [u8], &'a str)>, usize),
-    Validate(crate::document_uploads::DocumentFormat, &'a [u8], &'a str),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Validated {
-    format: crate::document_uploads::DocumentFormat,
-    sha256: String,
-    bytes: usize,
-}
-
-pub(super) async fn validate_upload(
-    launch: &Launch,
-    format: crate::document_uploads::DocumentFormat,
-    bytes: &[u8],
-    digest: &str,
-    bound: usize,
-    cancel: &CancellationToken,
-    deadline: std::time::Instant,
-) -> Result<(), ToolError> {
-    check_start(cancel, Some(deadline))?;
-    if bytes.is_empty() || bytes.len() > bound {
-        return Err(err("document_resource_limit"));
-    }
-    if hash(bytes) != digest {
-        return Err(err("conflict"));
-    }
-    call(
-        launch.clone(),
-        Some(Input::Validate(format, bytes, digest)),
-        cancel,
-        Instant::from_std(deadline),
-    )
-    .await?;
-    check_start(cancel, Some(deadline))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1092,14 +1058,10 @@ async fn call(
     }
     let reap_before_return = matches!(
         &input,
-        Some(
-            Input::Validate(..)
-                | Input::Inspect(InspectInput {
-                    admission: InspectAdmission::BoundAttachment
-                        | InspectAdmission::AttachedRoot(_),
-                    ..
-                })
-        )
+        Some(Input::Inspect(InspectInput {
+            admission: InspectAdmission::BoundAttachment | InspectAdmission::AttachedRoot(_),
+            ..
+        }))
     );
     let operation = async {
         let mut stdin = child
@@ -1112,7 +1074,6 @@ async fn call(
             .ok_or_else(|| err("document_plugin_stdout"))?;
         let reply_bound = match &input {
             Some(Input::Write(_, _, bound)) => bound.div_ceil(3) * 4 + 16_384,
-            Some(Input::Validate(..)) => 4096,
             _ => MAX_REPLY,
         };
         let mut lines = FramedRead::new(stdout, LinesCodec::new_with_max_length(reply_bound));
@@ -1121,7 +1082,7 @@ async fn call(
         let raw = frame(&mut lines, 1).await?;
         let hello: Hello =
             serde_json::from_str(raw.get()).map_err(|_| err("document_plugin_handshake"))?;
-        hello.validate(&WORKER_OPERATIONS)?;
+        hello.validate()?;
         let result = if let Some(Input::Inspect(InspectInput {
             args,
             bytes,
@@ -1159,26 +1120,6 @@ async fn call(
                 serde_json::from_str(raw.get()).map_err(|_| err("document_plugin_result"))?;
             result.validate(args, digest, &hello)?;
             serde_json::to_value(result).map_err(|_| err("document_plugin_result"))?
-        } else if let Some(Input::Validate(format, bytes, digest)) = &input {
-            if !hello.formats[format.as_str()].inspect {
-                return Err(err("document_dependency_unavailable"));
-            }
-            let mut request = serde_json::to_vec(&json!({
-                "jsonrpc":"2.0","id":2,"method":"document.validate",
-                "params":{"format":format,"sha256":digest,"data":base64::engine::general_purpose::STANDARD.encode(bytes)}
-            })).map_err(|_| err("document_plugin_request"))?;
-            request.push(b'\n');
-            stdin
-                .write_all(&request)
-                .await
-                .map_err(|_| err("document_plugin_write"))?;
-            let raw = frame(&mut lines, 2).await?;
-            let result: Validated =
-                serde_json::from_str(raw.get()).map_err(|_| err("document_plugin_result"))?;
-            if result.format != *format || result.sha256 != *digest || result.bytes != bytes.len() {
-                return Err(err("document_plugin_result"));
-            }
-            Value::Null
         } else if let Some(Input::Write(args, source, bound)) = &input {
             let format = &hello.formats[&args.format];
             let available = if source.is_some() {
@@ -1258,7 +1199,7 @@ impl Inner {
     ) -> ToolOutcome {
         match call(launch, None, &cancel, self.document_deadline(not_after)).await {
             Ok(mut value) => {
-                // Upload validation is a private worker operation, not a model tool.
+                // Older bundled workers also advertised a private upload operation.
                 value["operations"] = json!(PUBLIC_OPERATIONS);
                 if value.to_string().len() > self.settings.max_output_bytes {
                     return failure(err("document_output_limit"), "none");

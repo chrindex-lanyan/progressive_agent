@@ -57,3 +57,32 @@ test('late save failure does not contaminate another session or lock its draft',
 test('capability loss invalidates a pending result and reconnect requests reconciliation',async t=>{
   let resolve;const f=fixture(t,()=>new Promise(ok=>{resolve=ok;}));const pending=f.view.results('a');f.state.capabilities.delete('automation.runs');resolve({session_id:'s',automation_id:'a',offset:0,runs:[]});await pending;assert.equal(f.node('automation-results').textContent,'');
 });
+test('ordinary renders retain the loaded cards and sample capabilities once per paint',async t=>{
+  const batch=Array.from({length:32},(_,i)=>({...row,id:String(i),title:'Task '+i}));
+  let data=batch;
+  const f=fixture(t,()=>({session_id:'s',automations:data}));await f.view.refresh();
+  const list=f.node('automations-list'),cards=[...list.children],buttons=descendants(list).filter(n=>n.tagName==='BUTTON');
+  assert.equal(cards.length,32);assert.equal(buttons.length,128);
+  let replacements=0;const replace=list.replaceChildren.bind(list);
+  list.replaceChildren=(...nodes)=>{replacements++;replace(...nodes);};
+  const queries=[];f.state.capabilities.has=cap=>{queries.push(cap);return Set.prototype.has.call(f.state.capabilities,cap);};
+  for(let i=0;i<3;i++){
+    queries.length=0;f.view.render();assert.deepEqual(queries.slice().sort(),caps.slice().sort());
+  }
+  assert.equal(replacements,0);assert.ok(cards.every((card,i)=>card===list.children[i]));assert.ok(buttons.every(button=>list.contains(button)));
+  f.state.capabilities.delete('automation.runs');await buttons[2].onclick();assert.equal(f.calls.length,1);
+  f.view.render();const actions=()=>descendants(list.children[0]).filter(n=>n.tagName==='BUTTON');
+  assert.deepEqual(actions().map(b=>b.disabled),[false,false,true,false]);
+  data=[{...batch[0],title:'Revised',revision:2}];await f.view.refresh();assert.equal(list.children.length,1);assert.match(list.textContent,/Revised/);
+  actions()[0].onclick();assert.equal(f.node('automation-title').value,'Revised');
+  selectSession(f.state,{id:'other'});f.view.render();assert.equal(list.children.length,0);assert.equal(f.node('automation-title').value,'');
+  queries.length=0;f.view.render();assert.deepEqual(queries.sort(),['automation.list','automation.save']);
+  selectSession(f.state,null);queries.length=0;f.view.render();assert.deepEqual(queries,[]);
+});
+test('busy blocks all row actions; conflict permits only results until refresh',async t=>{
+  let reject;const f=fixture(t,method=>method==='automation.set_enabled'?new Promise((_,no)=>{reject=no;}):{session_id:'s',automations:[row]});
+  await f.view.refresh();const actions=()=>descendants(f.node('automations-list')).filter(n=>n.tagName==='BUTTON');
+  const pending=actions()[1].onclick();assert.deepEqual(actions().map(b=>b.disabled),[true,true,true,true]);
+  reject(Error('conflict'));await pending;assert.deepEqual(actions().map(b=>b.disabled),[true,true,false,true]);
+  await f.view.refresh();assert.deepEqual(actions().map(b=>b.disabled),[false,false,false,false]);
+});

@@ -50,7 +50,9 @@ pub(super) struct Step {
     pub(super) approval_only: bool,
     pub(super) goal_available: bool,
     pub(super) document_sources: bool,
+    /// Index for schema/transport checks, derived from the exact frozen set.
     pub(super) history_read: bool,
+    pub(super) frozen_history: Arc<crate::history_access::FrozenHistoryGrants>,
     pub(super) artifact_read: bool,
     pub(super) kb_global_read: bool,
     pub(super) kb_global_write: bool,

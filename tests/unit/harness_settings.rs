@@ -1,6 +1,7 @@
 use super::*;
 use crate::tools::{ExecutorSpec, ToolSettings};
 use std::collections::BTreeMap;
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 fn editable() -> EditableSettings {

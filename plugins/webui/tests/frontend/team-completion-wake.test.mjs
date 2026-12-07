@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Node,descendants} from './fake-dom.mjs';
-import {createState} from '../../static/state.mjs';
+import {createState,TEAM_CAPABILITIES} from '../../static/state.mjs';
 import {
-  createTeamView, TEAM_CAPABILITIES, TEAM_COMPLETION_WAKE_CAPABILITY,
-  teamCompletionWakeStatus, teamCompletionWakeSupported,
+  createTeamView, TEAM_COMPLETION_WAKE_CAPABILITY,
+  teamCompletionWakeStatus,
 } from '../../static/views/team.mjs';
 import {messageNode} from '../../static/renderers/messages.mjs';
 import {inputOrigin, inputNode} from '../../static/views/workspace.mjs';
@@ -86,8 +86,6 @@ test('completion wake is a tri-state additive capability and TEAM_CAPABILITIES s
   assert.equal(teamCompletionWakeStatus(sys, {capabilities:{completion_wake:false}}), 'mismatch');
   assert.equal(teamCompletionWakeStatus(sys, {capabilities:{}}), 'mismatch');
   assert.equal(teamCompletionWakeStatus(old, {capabilities:{completion_wake:true}}), 'mismatch');
-  assert.equal(teamCompletionWakeSupported(sys, {capabilities:{completion_wake:true}}), true);
-  assert.equal(teamCompletionWakeSupported(sys, {capabilities:{completion_wake:false}}), false);
 });
 
 test('ready capability qualifies generic auto_wake and performs no automatic completion RPC', async t => {

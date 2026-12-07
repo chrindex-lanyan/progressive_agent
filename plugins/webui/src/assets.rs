@@ -347,14 +347,14 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/views/usage.mjs"),
     },
     StaticAsset {
-        path: "/static/views/workspace-settings.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/workspace-settings.mjs"),
-    },
-    StaticAsset {
         path: "/static/views/navigation.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/views/navigation.mjs"),
+    },
+    StaticAsset {
+        path: "/static/views/plugin-manager.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/views/plugin-manager.mjs"),
     },
     StaticAsset {
         path: "/static/views/field-help.mjs",

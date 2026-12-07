@@ -91,19 +91,31 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
         .create_session(Uuid::new_v4(), "unrelated")
         .unwrap()
         .id;
-    let bytes = b"immutable document fixture";
+    let bytes: Vec<u8> = (0..148_021).map(|n| (n % 251) as u8).collect();
     let docs = [bytes.as_slice(), b"separate document"].map(|body| LoadedDocument {
         upload_id: Uuid::new_v4(),
         format: DocumentFormat::Pdf,
         sha256: crate::compaction::digest(body),
         bytes: Arc::new(body.to_vec()),
     });
+    let png = crate::images::tests::png_bytes(2, 3, false);
+    let image = crate::images::LoadedImage {
+        source: crate::images::InputImageSource::upload(Uuid::new_v4()),
+        info: crate::images::inspect(&png).unwrap(),
+        bytes: Arc::new(png.clone()),
+    };
     let operation = Uuid::new_v4();
     let prepared = store
-        .prepare_loaded_attachment_input(source, operation, "attachment", &[], &docs)
+        .prepare_loaded_attachment_input(
+            source,
+            operation,
+            "attachment",
+            std::slice::from_ref(&image),
+            &docs,
+        )
         .unwrap();
     let input = store
-        .persist_loaded_attachment_input(prepared, &[], &docs)
+        .persist_loaded_attachment_input(prepared, std::slice::from_ref(&image), &docs)
         .unwrap();
     let append = |store: &mut Storage, id, kind: &str, payload| {
         assert!(matches!(
@@ -117,21 +129,44 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
             AppendOutcome::Committed(_)
         ));
     };
+    let original = store.put_asset(input.content.as_bytes()).unwrap();
     append(
         &mut store,
         input.id,
         "user.message",
-        json!({"input_id":input.id,"operation_id":operation,"step_id":Uuid::new_v4(),"origin":"user","rendering_version":1,"timezone":"UTC","created_at":input.created_at,"original_content":input.content,"documents":input.documents}),
+        json!({"input_id":input.id,"operation_id":operation,"step_id":Uuid::new_v4(),"origin":"user","rendering_version":1,"timezone":"UTC","created_at":input.created_at,"original_content_asset":original,"documents":input.documents,"images":input.images}),
     );
     let snapshot = Uuid::new_v4();
     append(
         &mut store,
         snapshot,
         "request.snapshot",
-        json!({"purpose":"main","input_ids":[input.id],"step_id":Uuid::new_v4()}),
+        json!({"purpose":"main","input_ids":[input.id],"step_id":Uuid::new_v4(),
+               "request_body_asset": original, "tools_asset": input.documents[0].asset,
+               "context_plan_summary":{"l2":{"summary_asset":null}}}),
     );
     store.consume_inputs(source, &[input.id], snapshot).unwrap();
     let document = &input.documents[0];
+    let asset_reader = store.workspace_assets();
+    let mut counted = 0;
+    let partial = store
+        .prepare_disk_usage(source)
+        .unwrap()
+        .measure(|| {
+            counted += 1;
+            counted > 1
+        })
+        .unwrap();
+    assert_eq!(partial["referenced_assets_complete"], false);
+    assert_eq!(partial["referenced_asset_count"], 1);
+    assert_eq!(partial["runtime_assets_complete"], false);
+    assert_eq!(partial["runtime_asset_bytes"], 0);
+    assert_eq!(partial["scanned_journal_bytes"], 0);
+    assert_eq!(
+        partial["estimated_bytes"].as_u64().unwrap(),
+        partial["journal_bytes"].as_u64().unwrap()
+            + partial["referenced_asset_bytes"].as_u64().unwrap()
+    );
     let core = Core::new(store, 2);
     core.configure_runtime(
         Arc::new(ToolHost::new(dir.path(), Default::default()).unwrap()),
@@ -171,6 +206,33 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
         .unwrap()["response"]
             .clone()
     }
+    let usage_method = "session.disk_usage";
+    let params = json!({"session_id":source});
+    let denied = dispatch(
+        &core,
+        instance,
+        &operator,
+        usage_method,
+        params.clone(),
+        false,
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], wire::NOT_FOUND);
+    let usage = dispatch(&core, instance, &operator, usage_method, params, true).await;
+    let journal = dir
+        .path()
+        .join("data/sessions")
+        .join(source.to_string())
+        .join("events.jsonl");
+    let journal_bytes = std::fs::metadata(journal).unwrap().len();
+    let asset_bytes = (png.len() + bytes.len() + b"separate document".len()) as u64;
+    assert_eq!(
+        usage["result"],
+        json!({"session_id":source, "journal_bytes":journal_bytes,
+        "referenced_asset_count":3, "referenced_asset_bytes":asset_bytes,
+        "runtime_asset_bytes":original.bytes,"runtime_asset_count":1, "referenced_assets_complete":true, "runtime_assets_complete":true,
+        "scanned_journal_bytes":journal_bytes,"estimated_bytes":journal_bytes + asset_bytes + original.bytes})
+    );
     let create = json!({"source_session_id":source,"consumer_session_id":consumer,"document_id":document.document_id});
     let ordinary = dispatch(&core, instance, &operator, "system.info", json!({}), false).await;
     assert!(
@@ -283,24 +345,36 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
         .get("error")
         .is_some()
     );
-    let second = dispatch(
-        &core,
-        instance,
-        &operator,
-        "session.document_grant.read",
-        later.clone(),
-        true,
-    )
-    .await["result"]
-        .clone();
-    assert_eq!(second["download_id"], download);
-    assert_eq!(second["eof"], true);
     let decode = |value: &Value| {
         base64::engine::general_purpose::STANDARD
             .decode(value["data_base64"].as_str().unwrap())
             .unwrap()
     };
-    assert_eq!([decode(&first), decode(&second)].concat(), bytes);
+    assert_eq!(first["next_offset"], 3);
+    assert_eq!(first["eof"], false);
+    let mut actual = decode(&first);
+    while actual.len() < bytes.len() {
+        let response = dispatch(
+            &core,
+            instance,
+            &operator,
+            "session.document_grant.read",
+            json!({"session_id":consumer,"grant_id":id,"download_id":download,"offset":actual.len()}),
+            true,
+        ).await;
+        assert!(response.get("error").is_none(), "{response}");
+        let page = &response["result"];
+        assert_eq!(page["download_id"], download);
+        assert_eq!(page["bytes"], bytes.len());
+        let chunk = decode(page);
+        assert!(!chunk.is_empty());
+        actual.extend(chunk);
+        assert_eq!(page["next_offset"], actual.len());
+        assert_eq!(page["eof"], actual.len() == bytes.len());
+    }
+    assert_eq!(actual, bytes);
+    #[cfg(unix)]
+    assert_eq!(asset_reader.page_full_reads(), 1);
     let history = core
         .storage
         .lock()
@@ -351,6 +425,149 @@ async fn operator_document_grant_binds_one_consumed_document_and_audits_download
         )
         .await["result"]["grants"],
         json!([])
+    );
+
+    let source_page = dispatch(
+        &core,
+        instance,
+        &operator,
+        "session.asset_grant.sources",
+        json!({"session_id":source}),
+        true,
+    )
+    .await;
+    let original = &source_page["result"]["items"][0];
+    assert_eq!(
+        original["source"],
+        json!({"kind":"input_image","source_id":input.id,"ordinal":0})
+    );
+    let create = json!({"source_session_id":source,"consumer_session_id":consumer,"source":original["source"],"expected_sha256":original["reference"]["sha256"]});
+    assert!(
+        dispatch(
+            &core,
+            instance,
+            &operator,
+            "session.asset_grant.create",
+            create.clone(),
+            false
+        )
+        .await
+        .get("error")
+        .is_some()
+    );
+    let grant = dispatch(
+        &core,
+        instance,
+        &operator,
+        "session.asset_grant.create",
+        create.clone(),
+        true,
+    )
+    .await["result"]["grant"]
+        .clone();
+    assert_eq!(grant["source"], original["source"]);
+    let id = &grant["grant_id"];
+    assert_eq!(
+        grant,
+        dispatch(
+            &core,
+            instance,
+            &operator,
+            "session.asset_grant.create",
+            create,
+            true
+        )
+        .await["result"]["grant"]
+    );
+    let read = json!({"session_id":consumer,"grant_id":id,"limit":3});
+    let part = dispatch(
+        &core,
+        instance,
+        &operator,
+        "session.asset_grant.read",
+        read.clone(),
+        true,
+    )
+    .await["result"]
+        .clone();
+    assert_eq!(decode(&part), png[..3]);
+    assert!(
+        dispatch(
+            &core,
+            instance,
+            &operator,
+            "session.asset_grant.read",
+            json!({"session_id":other,"grant_id":id}),
+            true
+        )
+        .await
+        .get("error")
+        .is_some()
+    );
+    assert!(
+        dispatch(
+            &core,
+            instance,
+            &operator,
+            "session.asset",
+            json!({"session_id":consumer,"reference":original["reference"]}),
+            true
+        )
+        .await
+        .get("error")
+        .is_some()
+    );
+    let rest =
+        json!({"session_id":consumer,"grant_id":id,"download_id":part["download_id"],"offset":3});
+    assert_eq!(
+        decode(
+            &dispatch(
+                &core,
+                instance,
+                &operator,
+                "session.asset_grant.read",
+                rest.clone(),
+                true
+            )
+            .await["result"]
+        ),
+        png[3..]
+    );
+    assert_eq!(
+        dispatch(
+            &core,
+            instance,
+            &operator,
+            "session.asset_grant.revoke",
+            json!({"session_id":source,"grant_id":id}),
+            true
+        )
+        .await["result"]["revoked"],
+        true
+    );
+    assert!(
+        dispatch(
+            &core,
+            instance,
+            &operator,
+            "session.asset_grant.read",
+            rest,
+            true
+        )
+        .await
+        .get("error")
+        .is_some()
+    );
+    assert_eq!(
+        core.storage
+            .lock()
+            .unwrap()
+            .events(consumer, 0, 100)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "session.asset_grant.access")
+            .count(),
+        1
     );
 }
 

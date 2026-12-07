@@ -98,14 +98,29 @@ fn journal_cache_live_windows_share_the_verified_file_and_detect_in_place_change
     assert_eq!(next, "3");
     assert_eq!(tail[0].event_id, head.event_id);
     assert_eq!(journal_scan_count_for_test() - before, 1);
-    let (events, next, more) = store.event_observation_after(session, 1, 1).unwrap();
+    let (events, next, more) = store.event_page(session, 1, 1, true).unwrap();
     assert_eq!(
         (next.as_str(), more, events[0].event_id),
         ("2", true, older.event_id)
     );
-    let (empty, next, more) = store.event_observation_after(session, 3, 1).unwrap();
+    // Retry the previous byte cursor, then resume from its end. The checked
+    // page keeps these positions without repopulating the full append cache.
+    assert_eq!(
+        store.event_page(session, 1, 1, true).unwrap().0[0].event_id,
+        older.event_id
+    );
+    assert_eq!(
+        store.event_page(session, 2, 1, true).unwrap().0[0].event_id,
+        head.event_id
+    );
+    assert!(store.journal_cache.is_empty());
+    let (empty, next, more) = store.event_page(session, 3, 1, true).unwrap();
     assert!(empty.is_empty());
     assert_eq!((next.as_str(), more), ("3", false));
+    assert_eq!(
+        store.event_page(session, 2, 1, true).unwrap().0[0].event_id,
+        head.event_id
+    );
     assert_eq!(
         journal_scan_count_for_test() - before,
         1,
@@ -132,7 +147,7 @@ fn journal_cache_live_windows_share_the_verified_file_and_detect_in_place_change
     file.write_all(bytes.as_bytes()).unwrap();
     file.set_times(std::fs::FileTimes::new().set_modified(mtime))
         .unwrap();
-    let error = store.event_observation_after(session, 3, 1).unwrap_err();
+    let error = store.event_page(session, 3, 1, true).unwrap_err();
     assert_eq!(error.code, crate::wire::STORAGE_ERROR);
 }
 
@@ -173,15 +188,24 @@ fn journal_cache_live_windows_keep_title_and_append_index_checks() {
     let temp = tempfile::tempdir().unwrap();
     let mut store = open_store(&temp);
     let session = store
-        .create_session(Uuid::new_v4(), "expected title")
+        .create_session(Uuid::new_v4(), "original title")
         .unwrap()
         .id;
+    store
+        .rename_session_title(
+            session,
+            Uuid::new_v4(),
+            "original title",
+            "expected title",
+            now_timestamp(),
+        )
+        .unwrap();
     append_audit(&mut store, session, "first");
     store.clear_journal_caches();
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let before = journal_scan_count_for_test();
-    assert_eq!(store.event_tail(session, 1).unwrap().1, "2");
-    assert_eq!(store.event_tail(session, 1).unwrap().1, "2");
+    assert_eq!(store.event_tail(session, 1).unwrap().1, "3");
+    assert_eq!(store.event_tail(session, 1).unwrap().1, "3");
     assert_eq!(journal_scan_count_for_test() - before, 1);
 
     // The title projection lives outside the journal receipt. A warm read
@@ -195,14 +219,16 @@ fn journal_cache_live_windows_keep_title_and_append_index_checks() {
             )
             .unwrap();
     };
+    let recovery_version = store.recovery_version(session).unwrap().unwrap();
     set_title(&store, "different title");
+    assert!(store.recovery_version(session).unwrap().as_ref() != Some(&recovery_version));
     assert_eq!(
         store.event_tail(session, 1).unwrap_err().code,
         crate::wire::STORAGE_ERROR
     );
     assert_eq!(journal_scan_count_for_test() - before, 2);
     set_title(&store, "expected title");
-    assert_eq!(store.event_tail(session, 1).unwrap().1, "2");
+    assert_eq!(store.event_tail(session, 1).unwrap().1, "3");
 
     // Warming observation alone cannot authorize incremental indexing: the
     // next append still rebuilds the derived index as on the original cold path.
@@ -216,11 +242,11 @@ fn journal_cache_live_windows_keep_title_and_append_index_checks() {
     let prior_appends = store.journal_full_scan_count();
     let appended = append_audit(&mut store, session, "second");
     assert_eq!(store.journal_full_scan_count(), prior_appends + 1);
-    assert_eq!(indexed_rows(&store, session), 3);
-    let (events, next, more) = store.event_observation_after(session, 2, 1).unwrap();
+    assert_eq!(indexed_rows(&store, session), 4);
+    let (events, next, more) = store.event_page(session, 3, 1, true).unwrap();
     assert_eq!(
         (events[0].event_id, next.as_str(), more),
-        (appended.event_id, "3", false)
+        (appended.event_id, "4", false)
     );
 }
 
@@ -239,6 +265,87 @@ fn cached_body_addresses(store: &Storage, session: Uuid) -> Vec<(Uuid, usize)> {
                 .map(|body| (event.event_id, body.as_ptr() as usize))
         })
         .collect()
+}
+
+#[test]
+fn oversized_append_checks_retry_identity_and_repairs_only_stale_index() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store
+        .create_session(Uuid::new_v4(), "large append")
+        .unwrap()
+        .id;
+    store.journal_cache_max_bytes = 1;
+    let first = append_audit(&mut store, session, "before");
+    store
+        .db
+        .execute_batch(
+            "CREATE TRIGGER keep_prefix BEFORE DELETE ON event_index
+        BEGIN SELECT RAISE(ABORT, 'healthy index rewritten'); END;",
+        )
+        .unwrap();
+    let next = append_audit(&mut store, session, "after");
+    assert_eq!(next.seq, "3");
+    assert!(store.journal_cache.is_empty());
+    let snapshot = EventDraft {
+        event_id: Uuid::new_v4(),
+        session_id: session,
+        kind: "request.snapshot".into(),
+        created_at: now_timestamp(),
+        payload: json!({"purpose":"main"}),
+    };
+    let refused = store.append_checking_latest(snapshot, "audit.note", |latest| {
+        assert_eq!(latest, Some(next.event_id));
+        Err(RpcError::new(CONFLICT, "latest event changed"))
+    });
+    assert!(matches!(refused, AppendOutcome::RejectedBeforeWrite(e) if e.code == CONFLICT));
+    store.db.execute_batch("DROP TRIGGER keep_prefix").unwrap();
+    store
+        .db
+        .execute(
+            "DELETE FROM event_index WHERE event_id=?1",
+            [first.event_id.to_string()],
+        )
+        .unwrap();
+    let mut retry = EventDraft {
+        event_id: first.event_id,
+        session_id: session,
+        kind: first.kind,
+        created_at: first.created_at,
+        payload: first.payload,
+    };
+    let other = Connection::open(temp.path().join("data/storage.sqlite3")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(
+        matches!(store.append(retry.clone()),AppendOutcome::Committed(found) if found.seq=="2")
+    );
+    assert!(!store.is_poisoned());
+    other.execute_batch("ROLLBACK").unwrap();
+    retry.payload = json!({"tag":"conflict"});
+    assert!(
+        matches!(store.append(retry), AppendOutcome::RejectedBeforeWrite(e) if e.code==CONFLICT)
+    );
+    assert_eq!(append_audit(&mut store, session, "repair").seq, "4");
+    assert_eq!(indexed_rows(&store, session), 4);
+    assert_eq!(
+        store.indexed_event_owner(first.event_id).unwrap(),
+        Some(session)
+    );
+
+    // Re-establish the proof after repair. A separate SQLite writer must
+    // invalidate it even though this connection's total_changes is unchanged.
+    append_audit(&mut store, session, "warm");
+    other
+        .execute(
+            "DELETE FROM event_index WHERE event_id=?1",
+            [next.event_id.to_string()],
+        )
+        .unwrap();
+    append_audit(&mut store, session, "repair external edit");
+    assert_eq!(
+        store.indexed_event_owner(next.event_id).unwrap(),
+        Some(session)
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -358,16 +465,29 @@ fn journal_cache_bounds_sessions_and_keeps_interleaved_ones_warm() {
 #[cfg(target_os = "linux")]
 #[test]
 fn journal_cache_invalidates_on_in_place_journal_change() {
+    for budget in [StorageSettings::default().journal_cache_max_bytes, 1] {
+        check_in_place_journal_change(budget);
+    }
+}
+
+fn check_in_place_journal_change(budget: usize) {
     let temp = tempfile::tempdir().unwrap();
     let mut store = open_store(&temp);
+    store.journal_cache_max_bytes = budget;
     let session = store
         .create_session(Uuid::new_v4(), "cache tamper")
         .unwrap()
         .id;
     for index in 0..3 {
-        append_audit(&mut store, session, &format!("tamper-{index}"));
+        append_audit(
+            &mut store,
+            session,
+            &format!("tamper-{index}{}", "x".repeat(4096)),
+        );
     }
     assert_eq!(store.journal_full_scan_count(), 1);
+    let missing = Uuid::new_v4();
+    assert!(store.event_status(session, missing).unwrap().is_none());
     // A same-length in-place write only moves ctime; wait out the coarse-clock
     // guard so the changed generation is observable on any filesystem.
     std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -380,6 +500,10 @@ fn journal_cache_invalidates_on_in_place_journal_change() {
         .unwrap();
     bytes[at] = b'T';
     fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        store.event_status(session, missing).unwrap_err().code,
+        STORAGE_ERROR
+    );
     let outcome = store.append(EventDraft {
         event_id: Uuid::new_v4(),
         session_id: session,

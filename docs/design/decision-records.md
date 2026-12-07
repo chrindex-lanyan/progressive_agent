@@ -34,12 +34,12 @@
 | [ADR-056](<#adr-056>) 已确认需求的语义收敛与验收边界 | 现行 |
 | [ADR-062](<#adr-062>) 固定 Rust 1.95.0 项目编译约束 | 现行 |
 | [ADR-063](<#adr-063>) 协议完整性与上下文治理规则 | 现行 |
-| [ADR-065](<#adr-065>) 四目标平台与musl优先策略 | 现行 |
+| [ADR-065](<#adr-065>) 平台范围与 musl 策略（2026-12-06 修订） | 现行 |
 | [ADR-075](<#adr-075>) 首次必需接入未就绪时启动失败退出 | 现行 |
 | [ADR-076](<#adr-076>) immediate注入不可用时明确转下一合法step | 现行 |
 | [ADR-077](<#adr-077>) 自动派发 finalizer 的任务终态闭环 | 现行 |
 | [ADR-078](<#adr-078>) 中断的 task-linked auto dispatch 转 blocked-for-review | 现行 |
-| [ADR-079](<#adr-079>) task-linked manual member.invoke 的任务绑定与结算 | 现行 |
+| [ADR-079](<#adr-079>) task-linked manual team.member.invoke 的任务绑定与结算 | 现行 |
 | [ADR-080](<#adr-080>) task-linked manual completion 的独立通知与 leader 唤醒 | 现行 |
 | [ADR-081](<#adr-081>) Team 成员 workspace KB 只读工具与 interrupted 恢复边界 | 现行 |
 | [ADR-082](<#adr-082>) Team 成员 pending KB proposal 与 schema v16 effect confirmed | 现行 |
@@ -91,7 +91,7 @@
 | [ADR-064](<#adr-064>) 受保护上下文与M0/M1实现前契约细化 | 提议 |
 | [ADR-067](<#adr-067>) 开发网络启动策略与三种调测拓扑 | 提议 |
 | [ADR-071](<#adr-071>) 最小RPC分派与SSH隧道插件方案 | 提议 |
-| [ADR-087](<#adr-087>) 沙箱优先的跨平台命令权限模型 | 提议（未决/未排期，低于四目标平台适配） |
+| [ADR-087](<#adr-087>) 沙箱优先的跨平台命令权限模型 | 提议（未决/未排期，低于既定平台适配） |
 
 <a id="superseded"></a>
 
@@ -408,6 +408,7 @@
 - **备选**：A. 授权持久化到磁盘（方便但扩大泄漏面，用户未选）；B. 仅靠逐次审批，不保存授权记录（重复确认且无法撤销）；C. 基于角色的权限体系（对本项目过重）。
 - **理由**：进程内存授权在单机单用户下足够低摩擦，同时避免长期凭证落盘；与审批职责分离，自动审批无法借授权扩大权限。
 - **影响**：每次进程启动后需要重新授权；无法跨会话复用；授权管理 UI 只显示当前进程内的授权；授权审计事件持久化，但授权记录本身不持久化。
+- 2026-12-07 的产品决定明确了跨工作区上下文的有效期。操作者对指定读方、来源会话选择一次可翻页读取，或十分钟内重复读取。具体行为见[功能需求](../requirement/harness-functional-requirements.md)。
 - **关联**：Q-09、FR-SYS-08、FR-TOOL-07、FR-TOOL-08、FR-KB-04、FR-TEAM-03、FR-UI-10。
 
 <a id="adr-017"></a>
@@ -449,7 +450,7 @@
 ## ADR-019 首版安全边界与沙箱后置
 <!-- adr-current:019:start -->
 
-> **当前效力：部分现行** · 工作区/审批/Grant、脚本非沙箱与可选沙箱后置保留；沙箱设计/排期改为未决、未排期，优先级低于四目标平台适配（2026-11-26 复核）。旧核心回环/令牌/Origin组合改由073。 替代/修订：[ADR-073](<#adr-073>)；补充/依据：[ADR-047](<#adr-047>)、[ADR-048](<#adr-048>)、[ADR-087](<#adr-087>)
+> **当前效力：部分现行** · 工作区/审批/Grant、脚本非沙箱与可选沙箱后置保留；沙箱设计/排期改为未决、未排期，优先级低于既定平台适配（2026-11-26 复核）。旧核心回环/令牌/Origin组合改由073。 替代/修订：[ADR-073](<#adr-073>)；补充/依据：[ADR-047](<#adr-047>)、[ADR-048](<#adr-048>)、[ADR-087](<#adr-087>)
 
 <!-- adr-current:019:end -->
 
@@ -1324,7 +1325,7 @@
 ## ADR-065 四目标平台与musl优先策略
 <!-- adr-current:065:start -->
 
-> **当前效力：现行** · 四目标、原生ABI/musl边界及M7完整验收继续；所选接入/辅助组合按073，而非固定Python。 补充/依据：[ADR-073](<#adr-073>)
+> **当前效力：现行，平台范围于 2026-12-06 修订。** 操作者已将 macOS 移出支持目标。Linux x64-musl、Windows x64/MSVC 和 OpenHarmony ARM64-musl 的 ABI 与验收约定继续采用。下文保存最初的四平台决定。[现行矩阵](platform-matrix-20261031.md#targets) · [接入架构](<#adr-073>)
 
 <!-- adr-current:065:end -->
 
@@ -1573,13 +1574,13 @@
 
 <a id="adr-079"></a>
 
-## ADR-079 task-linked manual member.invoke 的任务绑定与结算
+## ADR-079 task-linked manual team.member.invoke 的任务绑定与结算
 
 > **当前效力：现行（2026-11-05，T-32a 局部切片）** · 显式 task-linked manual run 使用 task=Some、dispatch=NULL；首次正常成功/失败/停止/孤儿路径结算任务，task-less manual 仍保持 ADR-077/078 的 neutral 边界。补充/依据：[ADR-077](<#adr-077>)、[ADR-078](<#adr-078>)、[ADR-080](<#adr-080>)
 
 - **日期**：2026-11-05。
 - **状态**：已接受（T-32a 仅实施 lifecycle envelope，当时不做 manual notice/wake；后续独立通知由 ADR-080 补充）。
-- **API 与能力**：`team.member.invoke` 增加可选 `task_id`，省略时保持旧 task-less 调用。独立 `team.member.task_invoke` 与 `TeamCapabilities.task_invoke` 同源，readiness 为 recovery 通过、非 stopping、runtime active、schema≥14；完整 wiring 88→89，schema 与 canonical auto completion notice v1 不变。旧 Core/双侧能力不一致时 UI 不发送新字段。
+- **API 与能力**：`team.member.invoke` 增加可选 `task_id`，省略时仍可调用成员而不绑定任务。独立 `team.member.task_invoke` 与 `TeamCapabilities.task_invoke` 同源，readiness 为 recovery 通过、非 stopping、runtime active、schema≥14；完整 wiring 88→89，schema 与 canonical auto completion notice v1 不变。旧 Core/双侧能力不一致时 UI 不发送新字段。
 - **事务准入**：只允许同 team 的 manual、in_progress、owner=member 任务，canonical `task_input(subject,description)==input`、task.tools==args.tools、无 dispatch/run/completion/tool 历史、无活动 run/dispatch；member 必须 active、role=member、非 leader 且无 running run。tools=true 另需 member tools readiness 与模型支持。上述检查与 user message/run 插入在同一 SQLite IMMEDIATE 内完成；run.attempt=1、dispatch_id=NULL，不创建 dispatch，启动不改变任务字段。auto task 一律拒绝手动绑定。
 - **结算**：首次正常成功将任务 best-effort CAS 为 completed/owner NULL/revision+1；Provider/tool failure、stop 与 startup orphan 转为 blocked/owner NULL/revision+1。legacy single-turn 与 tool progress finalizer 均覆盖；stop/recovery 结算工具证据，late complete/fail progress 不复活、不重复 bump。CAS 只匹配同 team、in_progress、owner=member；外部已变任务不覆盖，run/completion 仍落库。manual orphan 不计 dispatch orphan。
 - **运行中与历史**：task-linked manual run running 时 TaskSave 保守拒绝整次保存并返回 `team_task_busy`。任何 dispatch/run/completion/tool 历史均不忽略；history-bearing manual task 禁止再次 invoke、pending 或 claim，返回含 `manual_history_unsupported` 的错误。失败/stop/orphan 后 leader 新建任务，不在同一 task 上 retry/redispatch，auto candidate/admission 不放宽。
@@ -1718,7 +1719,7 @@
 
 ## ADR-087 沙箱优先的跨平台命令权限模型
 
-> **当前效力：提议/未决（2026-11-26；沙箱列为需求项，但设计未决、排期未定，优先级低于四目标平台适配）** · 将“受限命令是否需要人工审批”的主因从命令文本白名单改为 OS 隔离是否成功；模型工具面保持平台中立，后端按能力探测选择，失败关闭；AI 不获得 Manual/硬拒绝覆盖权。补充/依据：[ADR-019](<#adr-019>)、[ADR-047](<#adr-047>)、[ADR-048](<#adr-048>)、[ADR-065](<#adr-065>)、[ADR-069](<#adr-069>)、[UX-23-EXEC](../implementation/todo.md#feedback-20261123)；设计调研见[沙箱优先的命令权限与审批设计](<sandbox-approval-20261125.md>)，评估见[Arapuca 0.2 评估报告](<arapuca-evaluation-20261125.md>)。
+> **当前效力：提议/未决（2026-11-26；沙箱列为需求项，但设计未决、排期未定，优先级低于既定平台适配）** · 将“受限命令是否需要人工审批”的主因从命令文本白名单改为 OS 隔离是否成功；模型工具面保持平台中立，后端按能力探测选择，失败关闭；AI 不获得 Manual/硬拒绝覆盖权。补充/依据：[ADR-019](<#adr-019>)、[ADR-047](<#adr-047>)、[ADR-048](<#adr-048>)、[ADR-065](<#adr-065>)、[ADR-069](<#adr-069>)、[UX-23-EXEC](../implementation/todo.md#feedback-20261123)；设计调研见[沙箱优先的命令权限与审批设计](<sandbox-approval-20261125.md>)，评估见[Arapuca 0.2 评估报告](<arapuca-evaluation-20261125.md>)。
 
 - **日期**：2026-11-25；2026-11-26 按用户复核修订状态。
 - **状态**：提议/未决。沙箱保留为需求项（[FR-SANDBOX-01](<../requirement/spec-20261031.md#fr-sandbox-01>)），但设计未决、排期未定，优先级低于 [NFR-COMPAT-01](<../requirement/spec-20261031.md#nfr-compat-01>) 四目标平台适配。本文不宣称 Windows/macOS 或任意命令沙箱已实现；Arapuca S0 评估完成且暂不采用，也不触发试点。
@@ -1746,6 +1747,9 @@
 
 - **日期**：2026-11-29。
 - **状态**：已接受方向，分两段落地。点对点方向限制、leader 定向等待、worker 受限消息运行、投递/收条和两方向由新消息唤醒均按此契约实施。
+
+2026-12-07 产品范围已确认。团队消息只有主会话与同队一名成员两个端点。成员互发和团队广播已从待办与验收范围删除。
+
 - **背景**：旧需求写“leader 与成员、成员与成员之间支持点对点与广播”“任何合法新消息均可唤醒主动 sleep 的 leader”“显式停止/暂停只保存并展示通知”。用户明确要求禁止成员互发，只允许同一队 leader 与子成员点对点；无论接收方是否正在运行，新通知要能唤醒；leader 可阻塞等待，也可继续其他工作并在成员完成后获通知。旧句与新方向冲突，继续按旧句验收会同时产生越权通信和错误唤醒。
 - **消息方向**：团队消息只允许同队 leader 与成员之间点对点。成员→成员、发给自身、没有明确接收方和广播均拒绝。RPC `team.message.send` 保留 operator（省略 sender）→ worker 的代理语义；成员→leader 必须带非 nil `operation_id`；模型工具 `team.message.send`（wire `team_message_send`）在 leader 侧必填 `member_id`，在 worker 侧只收 `content` 并固定发 leader。
 - **定向等待**：`team.member.wait`（wire `team_member_wait`）只给主模型，`message_id`/`run_id` 二选一，`timeout_ms` 1～120000、缺省 30000；等待依附当前 turn，不新开主轮、不另发模型请求；超时不取消成员。leader 也可继续其他工作，由完成通知到达。

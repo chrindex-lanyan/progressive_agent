@@ -2,7 +2,15 @@
 
 ## 适用范围
 
-本文维护 Linux 本地工作区的文档与成果、附加根、搜索、AGENTS.md 和 Skills 运行契约。它们复用 Core 的准入、快照和回放；只有用户显式创建的附加根授权扩展对应会话的文件/执行范围。平台适配和完整 Team 能力见[todo](todo.md)；基础文件/命令工具见[核心运行契约](m1-contract.md#tools)。
+本文维护 Linux 本地工作区的文档与成果、附加根、搜索、AGENTS.md 和 Skills 运行契约。它们复用 Core 的准入、快照和回放；附加根授权提供对指定目录的列举、搜索或执行能力。主会话还可读取已知完整路径的普通文件。平台适配和完整 Team 能力见[todo](todo.md)；基础文件/命令工具见[核心运行契约](m1-contract.md#tools)。
+
+<a id="ordinary-file-reference"></a>
+
+### 按已知路径读取单个文件
+
+主会话可把已知的完整本机路径交给 `file.read` 或 `document.inspect`，即使文件位于另一个项目目录。相对路径仍以当前工作区为基准。显式提交的 PNG/JPEG 可沿已有图片输入进入视觉请求。读取由 Core 运行账户完成，凭据目录和私有会话存储继续受保护。对单个文件的读取只打开该文件；目录列举、写入和命令各走已有入口。公开 URL 可直接交给 [网页读取](#web-read)，沿宿主的联网和审批设置处理。所有工作区外路径在打开前都会核对词法与规范化路径、受保护路径快照和句柄位置，不是任意读取授权。`runtime.skills.extra_dirs` 是普通读取的明确例外：这些根只为 `skill.read` 提供资源，`file.read` 和 `document.inspect` 不能借工作区外绝对路径读取其内容；词法路径或规范化路径落在根内、以及根内/根外符号链接跨过边界时，返回 `sensitive_path_denied`。其余外部普通文件仍按上述路径读取。
+
+本机两个工作区的回环模型试验核对了真实文本、DOCX 正文和 PNG 像素，普通读取均无需跨区审批。`.ssh` 及两个临时 Core 私有库均被拦下。原始结果在 `tmp/known-file-route-9anzw2of/final-ksymdtcb.json`。[文件读取实现](../../src/tools/backend/host.rs)
 
 <a id="workspace-command-sandbox"></a>
 
@@ -10,14 +18,14 @@
 
 Linux 本地 `command.execute` 和 `job.start` 只有实际隔离成功准备且命中 Core 的规则时，才按默认 `workspace-write` 策略直接放行，不询问 AI。固定系统信息查询可使用仅运行时隔离，不挂载项目；构建候选须匹配已注册的执行器和受限 argv 形状，预检后才挂载项目或明确选定的子目录。构建仍可执行项目内任意代码、修改挂载的可写路径。隔离使用只读系统运行目录和私有临时空间，不继承宿主环境或网络；依赖须事先准备。 可写模式应只用于信任的工作区：项目代码和根 `.git` 的配置、钩子都能被修改，隔离不做恶意代码识别，也不会回滚已发生的修改。个别脚本不能隔离时不能把整批当作已隔离；`workspace-write` 需要明确人工批准宿主权限或阻断，`read-only` 不会退回宿主执行。已经按隔离计划放行却不能启动时失败，不自动改用直接执行。
 
-本地主工作区内，注册为 `/usr/bin/bash` 的执行器以精确的 `-c SCRIPT` 或 `-lc SCRIPT` 运行时，由会话模式确定实际挂载，而不是猜测脚本文本会不会写入。两个隔离模式均不接收额外环境（允许的 PATH 也会替换），使用私有 `/tmp` 和 HOME，不访问宿主网络。
+本地主工作区内，注册为 `/usr/bin/bash` 的执行器以精确的 `-c SCRIPT` 或 `-lc SCRIPT` 运行时，由会话模式确定实际挂载，而不是猜测脚本文本会不会写入。两个隔离模式均不接收额外环境（允许的 PATH 也会替换），使用私有 `/tmp`、HOME 和只属于该 PID 命名空间的 `/proc`（工具通过 `/proc/self/exe` 解析安装目录；不暴露宿主进程），不访问宿主网络。私有 procfs 也是 ASan/LSan 等运行时读取 `/proc/<pid>/task` 的依赖；缺失时 LeakSanitizer 会以 `Can't open /proc/.../task` 或 ptrace 提示失败，而不是真的被 ptrace 策略拦截。
 
 | 会话模式 | 普通 Bash 的工作区边界 |
 | --- | --- |
 | `read-only` | 过滤后的只读视图，只挂载检查通过的顶层文件及子树。省略 Git 元数据、保护路径所在入口、顶层符号链接、含敏感项、多链接文件、特殊对象或子挂载的入口。不是完整 checkout，不承诺可运行 `git status`。 |
 | `workspace-write` | 通过检查的主工作区作为可写挂载；生成、改名、构建和清理不按命令名字逐项放行。普通 checkout 的根 `.git` 是工作区的一部分，同样可写并接受树检查。工作树的外部 gitdir 不会随之挂载。若整根因保护项或布局不能挂载，可为明确传入且单独通过检查的子目录使用仅 `cwd` 可写的范围；父目录和兄弟目录不会挂载。 |
 
-整根挂载时项目根是 `/workspace`；仅 `cwd` 可写时该目录是 `/workspace`。工具 `cwd` 用工作区相对路径，脚本从当前目录使用相对路径；原生文件工具仍以主工作区根为基点。根扫描达到自身时限时，仍可在原调用期限内独立核验显式子目录。无法验证所选边界、只读视图过滤掉所选 `cwd`、或 bwrap 不可用时直接返回实际错误；不会用只读挂载冒充可写执行，也不会改走无隔离的宿主命令。只读视图需要 bwrap `--ro-bind-fd`（[上游 0.10.0](https://github.com/containers/bubblewrap/blob/v0.10.0/bubblewrap.c) 已提供，按实际能力探测），可写 Bash 不依赖这一只读视图选项。
+整根挂载时项目根是 `/workspace`；仅 `cwd` 可写时该目录是 `/workspace`。工具 `cwd` 用工作区相对路径，脚本从当前目录使用相对路径；原生文件工具仍以主工作区根为基点。根扫描达到自身时限时，仍可在原调用期限内独立核验显式子目录。无法验证所选边界、只读视图过滤掉所选 `cwd`、或 bwrap 不可用时直接返回实际错误；不会用只读挂载冒充可写执行，也不会改走无隔离的宿主命令。只读视图需要 bwrap `--ro-bind-fd`（[上游 0.10.0](https://github.com/containers/bubblewrap/blob/v0.10.0/bubblewrap.c) 已提供，按实际能力探测），可写 Bash 不依赖这一只读视图选项。 两种隔离 Bash 都用固定探针验证 `--ro-bind-data` 挂入的启动回执。预检只缓存成功；本次探测失败不放行该隔离计划，后续调用可重新探测。
 
 单独注册的 Git、Make、Ninja、Cargo 执行器、旧的无显式模式、附加根及 `danger-full-access` 保持各自原有范围和审批。范围检查有并发、时间和数量上限，启动前重新检查。`command.execute` 和 `job.start` 的隔离 Bash 均用独立启动回执；收到回执后普通非零退出及已确认输出作为业务失败交回模型。无回执为 `workspace_sandbox_execution_unconfirmed`，信号与退出值无法区分为 `workspace_sandbox_exit_status_ambiguous`；超时、开始后的取消、输出或回收未确认仍按未知效果处理。不为其它既有隔离范围加此回执要求。
 
@@ -39,7 +47,7 @@ Linux 本地 `command.execute` 和 `job.start` 只有实际隔离成功准备且
 
 Core 在 session.transcript 的完整消息上生成 artifact_display（version=1、tool、items），再截断正文预览；消息已转存资产时同样有效。仅接纳匹配 intent/started 的主结果及规范化顶层 artifacts，排除用户/模型文本、嵌套引用、成员和迟到结果。每个结果最多 128 个引用，单资产最多 16 MiB。下载名由 Core 生成，未知类型使用 .bin；文档来源路径仅显示。
 
-WebUI 需要 session.transcript.artifacts 与 session.asset 能力。点击“准备下载”后按 48 KiB 分页，核对大小、连续游标、结束标记和整份 SHA-256，再提供下载链接；不自动读取或重试。文本可显式预览至多前 32 KiB。优先用配对 `file.read` 的路径后缀显示基础 Markdown 或 JSON、sh/bash、bat/cmd、PowerShell、Python 的轻量高亮；后缀不可确认时按纯文字显示。这仅改变 WebUI 展示，不影响 Core 校验、下载文件名或字节，不执行文档脚本。PDF 及 Office 另有下述受限页面预览。一次只保留一个下载对象，取消、切换会话、重连、退出、能力降级或卡片移除时释放；迟到响应不能恢复旧内容。
+WebUI 从成果卡或会话附件卡取得选中原件。PDF、DOCX、XLSX、PPTX 点“下载到本机打开”，WebUI 分页取回并核对完整文件，再把带有原格式和扩展名的下载交给操作者的浏览器。浏览器可按本机设置用默认程序打开，也可从下载列表打开。此操作无需文档解析库、Poppler 或 LibreOffice。文本仍可预览前 32 KiB。切换会话、退出或取消时释放浏览器对象。
 
 下载和页面预览面向已登录操作者。[模型历史产物读取](sessions.md#history-grants)继续受独立授权及文本范围限制。[会话文档](sessions.md#document-input)的上传原件可独立下载，也可按配置[预览页面](#input-document-previews)。附加根文档可在主会话[独立授权解析](#attached-root-documents)。附加根图片见[独立图片授权](#attached-root-images)；文档和图片的成员与跨会话授权仍在 H-07。
 
@@ -49,21 +57,21 @@ WebUI 需要 session.transcript.artifacts 与 session.asset 能力。点击“�
 
 渲染依赖就绪时，活动主会话的 PDF 成果卡提供“预览 PDF”，每次显示一页，支持前后页和页码跳转。读取执行时保存的不可变 PDF，不重新打开工作区路径。Office 文件另有可选页面预览。预览用于查看页面，不保证与其他阅读器完全一致；完整内容以下载原件为准。
 
-Core 公开 `session.artifact.preview` 与 `session.artifact.preview.cancel` 两个操作者 RPC，不新增模型工具。预览请求必须包含 `preview_id`、`session_id`、`event_id`、`artifact_index`、`expected_sha256` 和从 1 起算的 `page`。来源须为当前工作区中有效主结果的顶层 PDF 资产：document.inspect 已完成且无写入效果，或 document.write 已确认创建；结果格式、来源、大小与摘要必须一致。任意资产摘要、工作区路径、模型消息或嵌套引用不能充当来源证明。归档/删除会话和不可执行工作区不接受新预览。
+WebUI 在已认证的工作区连接上处理 `session.artifact.preview`、`session.artifact.office_preview`、`session.input.documents.preview` 和取消。WebUI 向同一工作区 Core 调用 `session.document.source`，用会话和上传文档 ID 或工具事件及成果序号确认所选原件，再用 `session.asset` 分页取得字节。Core 提供的来源信息为摘要、字节数与媒体类型。图片查看也由 WebUI 使用普通资产读取完成。
 
-回复返回相同请求绑定、源摘要、页码/总页数、PNG 的尺寸、字节数、摘要及 Base64 数据。Core 与 WebUI 均校验绑定和图片边界；WebUI 只显示 PNG，不嵌入 PDF 阅读器。PNG 仅在本次请求和当前页面中存在，不写入会话日志、持久资产或导出包。
+WebUI 调用独立的 Python 展示 worker，向浏览器返回所选页的 PNG，包含原件与页码、总页数、尺寸和结果摘要。展示完成前再次确认选中的来源仍可读取。页面图只存在于此次查看中。模型理解图片、模型读写文档和操作者查看原件分别使用各自的接口。
 
 | 边界 | 当前限制 |
 | --- | --- |
 | 输入与页面 | PDF 最多 8 MiB、1000 页；每次渲染一页 |
 | 图片 | 最长边 1600 像素、150 万像素、PNG 512 KiB；白底、等比缩放，每点最多 2 像素 |
-| 执行 | 请求期限 10 秒，排队、等待存储锁及读取来源共享其中 2 秒；worker 最多 4 秒 CPU、512 MiB 地址空间、32 个文件描述符，禁止文件写入 |
+| 执行 | PDF 成果请求期限 10 秒，Office 和上传文档请求最多 32 秒。每个有效浏览器登录同时处理一个预览，一个 WebUI 进程同时处理两个。转换和渲染子进程沿用各自的资源限额。 |
 | 并发 | 全局 2 个、每逻辑客户端 1 个；忙时立即返回，不排队、不自动重试 |
 | 协议 | 不接受批量调用或通知；小 JSON 请求头后传有界原始 PDF，PNG 回复小于接入帧上限 |
 
-请求绑定逻辑客户端，取消必须来自同一客户端。先到的取消标记保留至多 10 秒，每客户端最多 4 个、全局 64 个。命中运行中请求时，取消回复等待其释放名额；进程回收和图片校验结束前仍占并发名额，等待超过原期限会返回超时。关闭、换页、切会话、退出、通知断开、能力下降或卡片移除都会立即清图；未结束或结果不明的请求另发取消，迟到回复不能恢复旧图。客户端关闭、接入实例回收、会话生命周期变更及 Core 停机同步取消在途请求。预览期间持有工作区租约，工作区归档返回忙；会话归档则取消对应预览。其他客户端发来的当前会话归档/删除通知会立即撤下页面，迟到的 active 通知不能恢复。
+请求绑定浏览器登录、工作区与选中的会话。换页、切会话、退出或关闭卡片时清除旧页面并取消待处理的任务。WebUI 为先到的取消最多保留 10 秒，每个登录至多 4 条。进行中的任务在展示子进程结束后释放名额。
 
-Linux 渲染桥用固定系统 Python 和 bubblewrap 启动独立 worker，冻结插件源码，清空环境，使用独立用户、挂载、网络和 PID 命名空间；只读挂载系统运行目录及字体，不挂载工作区或用户目录。没有隔离环境时不回退为直接渲染。`system.info` 只做安装入口检查；每次请求握手核对 worker 名称、渲染器/转换器版本与限额，并拒绝 worker 自行声明已具备 OS 沙箱（`os_sandbox=true` 按协议错误处理）。握手中的 `os_sandbox` 字段恒为 `false`，只表示 worker 不自证隔离，不是隔离证据；隔离由 Core 用固定的 bwrap 参数启动并成功建立命名空间保证。依赖或启动未就绪时返回明确失败，下载仍可用。部署见[开发指南](../development.md#pdf-preview-plugin)。
+Linux 的 WebUI 使用系统 Python 和 bubblewrap 启动按页渲染的展示 worker，仅向其提供所需运行目录、字体与选中原件。普通 Core 启动和纯 Core 的 `system.info` 完全独立于展示依赖。WebUI 只在来源读取可用且相应展示插件就绪时向浏览器公布内置预览。
 
 <a id="office-preview"></a>
 
@@ -71,9 +79,9 @@ Linux 渲染桥用固定系统 Python 和 bubblewrap 启动独立 worker，冻�
 
 部署可选转换器后，活动主会话的 DOCX、XLSX、PPTX 成果卡可显式预览一页。预览由格式转换生成，排版、字体和分页可能与原文件不同，完整内容可下载原件。转换失败时仍可下载。
 
-操作者 RPC `session.artifact.office_preview` 沿用 [PDF 预览](#pdf-preview)的请求、PNG 回复、取消和生命周期边界。来源仅接受 `document.inspect` 原件或 `document.write` 已确认创建的顶层 Office 资产。格式从已保存的结果与资产元数据推导，客户端不传 `format` 或 `path`。请求与回复的源摘要始终绑定保存的 OOXML 原件或副本。预览与 PDF 共用每客户端 1 个、全局 2 个名额，单请求最多 32 秒，其中转换最多 20 秒。源文件与中间 PDF 各最多 8 MiB，页面和 PNG 限额沿用 PDF 预览。工作区原路径后续变化不会影响预览来源。
+WebUI 的 `session.artifact.office_preview` 复用选中成果的会话、事件、序号和原件摘要。DOCX、XLSX 和 PPTX 的类型从对应原件确定。读取内容和参数由既有文档操作保存；浏览器可以选择页号。
 
-固定版本转换器在独立隔离进程中把 OOXML 转成中间 PDF，复用 PDF worker 输出 PNG。转换禁用宏执行，拒绝识别到的活动组件和外部关系。中间文件仅留在私有临时区或内存，既不成为会话资产，也不进入导出。预览用于查看页面，不提供 Office 格式保真或文件消毒保证。依赖与启动配置见[开发指南](../development.md#office-preview-plugin)。
+可选的 LibreOffice 转换器在独立进程中生成中间 PDF，PDF worker 再生成 PNG。中间文件只用于本次显示。用 `python3 scripts/setup_documents.py office` 可查看主机安装计划并决定是否执行。[可选依赖](../development.md#office-preview-plugin)
 
 <a id="image-uploads"></a>
 
@@ -102,7 +110,7 @@ Linux 渲染桥用固定系统 Python 和 bubblewrap 启动独立 worker，冻�
 
 已登录操作者可在活动 Linux 主会话暂存本机 DOCX、XLSX、PPTX 或 PDF 原件。每次最多提交 2 份，每份最多 8 MiB，且受 `tools.max_file_bytes` 约束。同一逻辑客户端的未提交文档共用 2 份、16 MiB 的额度，图片仍有其独立的每客户端上限。两类共用[全局暂存及执行额度](#image-uploads)。暂存从开始起最多 600 秒，注销、会话归档或 Core 退出后不能继续使用。
 
-`system.info` 在文档验证入口可用时声明 `session.input.document_uploads`、`document_upload_limits` v1 及 `session.document_upload.begin`、`chunk`、`finish`、`status`、`cancel`、`list` 六个同前缀 RPC。BEGIN 增加必填 `format`，分片、摘要、偏移和取消语义沿用原图上传；图片和文档 ID 各有独立的类型范围。FINISH 核对实际格式、长度和 SHA-256，验证容器能在限额内解析，拒绝已知宏和加密原件。验证不提取正文、不访问外链，也不调用模型。验证使用现有 Python 文档插件并同样在 bwrap 中执行，独立于视觉、LibreOffice 和 PDF 预览；沙箱不可用时上传验证返回 `document_upload_validator_unavailable`，不会退回无沙箱解析。验证工作最多 20 秒，取消时容量保留到实际工作退出。
+Linux Core 在运行时可接收附件时声明 `session.input.document_uploads`、上传限额及六个 `session.document_upload.*` 操作。完成暂存时核对大小、摘要和声明的容器类型。PDF 识别文件头，Office 识别 ZIP 内容类型表和相应格式的主文件名。暂存原件不启动 Python，也不解压或解析全部内容。模型需要读取已消费或已获准的文档时，文档工具插件按所选范围解析，并报告实际遇到的格式错误。
 
 显式 `session.submit` 随非空原文提交有序的 `documents: [{upload_id}]`，可同次提交路径图片和已就绪的上传图片。Core 一次认领整批附件，原文、附件元数据及原件一并接受。认领后的取消返回正在提交。只有已确认该操作未被接受的明确拒绝才允许重新编辑并使用仍就绪的草稿。遇到传输中断、通用错误或结果不明时，以相同 `operation_id`、完整原文及原有顺序重试。已接受的操作不依赖暂存继续存在。上传和 FINISH 自身不会创建输入或持久资产。已接受文档的独立分页与下载见[会话文档](sessions.md#document-input)。
 
@@ -112,9 +120,9 @@ Linux 渲染桥用固定系统 Python 和 bubblewrap 启动独立 worker，冻�
 
 已登录操作者可在当前活动主会话对已接受的上传原件显式请求一页 PNG。待消费附件可在“会话文档”列表预览，已消费附件也可从对话卡预览。上传暂存尚未提交时没有预览入口。会话或工作区归档后仍可下载已保存的原件，页面预览需要活动状态。预览无需 Provider，不授予模型、成员或其他会话读取权。
 
-`session.input.documents.preview` 接收 `preview_id`、`session_id`、`document_id`、`expected_sha256` 和从 1 起算的 `page`。Core 按会话及附件索引确认已接受的直接输入，从保存的元数据推导格式，并复核不可变原件的长度与摘要。回复绑定同一文档 ID 和原件摘要，另有 PNG 的页号、页数、几何、长度和摘要。渲染器就绪时，`system.info` 声明该方法及 `input_document_preview` v1。仅 PDF 时格式为 `["pdf"]`；启用 Office 后为 `["pdf","docx","xlsx","pptx"]`。
+`session.input.documents.preview` 接收 `preview_id`、`session_id`、`document_id`、`expected_sha256` 和从 1 起算的 `page`。WebUI 通过 Core 的 `session.document.source` 确认原件属于当前会话，再按页读取原件字节，交给相应的展示插件。WebUI 返回同一文档 ID、原件摘要以及 PNG 的页号、页数、尺寸、长度和摘要。渲染器就绪时，浏览器收到的 `system.info` 才列出该方法及 `input_document_preview` v1。仅 PDF 时格式为 `["pdf"]`；启用 Office 后为 `["pdf","docx","xlsx","pptx"]`。
 
-输入和工具成果预览共用每客户端 1 个、全局 2 个名额及 `session.artifact.preview.cancel`。读源最多 2 秒，PDF 总计最多 10 秒，Office 总计最多 32 秒。源最多 8 MiB，页数、像素与 PNG 512 KiB 上限沿用[PDF 预览](#pdf-preview)，Office 受[转换及排版限制](#office-preview)约束。关闭、切换来源或退出时界面释放临时页面并取消仍在运行的请求。预览不保存中间 PDF 或 PNG，不改变原件下载。
+上传原件和工具成果的查看共用每个登录 1 个、每个 WebUI 进程 2 个运行名额及 `session.artifact.preview.cancel`。上传文档一次请求最多 32 秒，源最多 8 MiB，PNG 最多 512 KiB。关闭、切换来源或退出时界面释放临时页面。原件可继续下载。[分页与限制](#pdf-preview)
 
 <a id="documents"></a>
 
@@ -200,7 +208,7 @@ allow_write = false
 
 每次调用建立独立连接，连接期限 5 秒、read/list 总执行期限 10 秒、exec/write 总执行期限 120 秒，并服从更早的 Run 期限。read 仅接受完整 UTF-8 普通文本，源文件最多 64 KiB，不静默截断。list 只列一层，最多 256 项，截断明确标记。exec 无 TTY、stdin 关闭，单条命令按原样交给远端登录 shell（本地不做 shell 展开），stdout 最多 48 KiB、stderr 最多 8 KiB，超出明确标记截断；非零退出码按完成结果返回 `exit_code`，不是传输失败；输出不是合法 UTF-8 时失败关闭。write 只接受完整 UTF-8 文本，最多 64 KiB，拒绝 NUL；默认创建同目录随机临时文件，写入并关闭后才用 `posix-rename@openssh.com` 原子替换目标，保留原普通文件权限；`create_new=true` 以 `O_EXCL` 新建，已存在则拒绝。目标是目录、符号链接或临时文件重命名失败时失败关闭并尽力清理临时文件；不提供 fsync、目录创建/删除或跨文件系统保证。四种操作完整序列化结果（含来源元数据及外层包装）仍受 64 KiB 输出上限约束；文件本身恰好达到 64 KiB 不保证结果可容纳。远端内容、属性与命令输出属于不可信输入，不把属性前后比较当作原子快照或子根隔离证明。
 
-私钥配置只保存引用，批准后在真实开始边界检查并冻结私有凭据；私钥内容、原始 stderr 和敏感参数不进入结果或历史。已保存文本、命令输出、写入内容及类型化来源参与审计、回放、保留与备份；exec 与 write 效果记为 write，审计方法分别为 `ssh.exec` 与 `ssh.write`，命令输出和写入内容可能包含敏感信息，历史与备份按同等敏感级别保护；离线回放不联网。存储兼容上界为 schema 36，SSH 来源与完成记录按类型化闭包核验，备份仍使用 offline-backup/2。实际验收见[验证基线](validation.md)；未进行真实目标或真实 Provider 验收。调用取消后持有工作区租约直至本地进程真正退出；不自动重试。
+私钥配置只保存引用，批准后在真实开始边界检查并冻结私有凭据；私钥内容和连接中的敏感参数不进入结果或历史。SFTP 保持 `LogLevel=QUIET`，其原始 stderr 不进入结果或历史；`ssh.exec` 使用 `LogLevel=ERROR`，客户端错误诊断与远端 stderr 共用原有输出上限。已保存文本、命令输出、写入内容及类型化来源参与审计、回放、保留与备份；exec 与 write 效果记为 write，审计方法分别为 `ssh.exec` 与 `ssh.write`，命令输出和写入内容可能包含敏感信息，历史与备份按同等敏感级别保护；离线回放不联网。存储兼容上界为 schema 36，SSH 来源与完成记录按类型化闭包核验，备份仍使用 offline-backup/2。实际验收见[验证基线](validation.md)；未进行真实目标或真实 Provider 验收。调用取消后持有工作区租约直至本地进程真正退出；不自动重试。
 
 <a id="attached-roots"></a>
 
@@ -340,7 +348,7 @@ file.write/file.edit/command.execute 在 intent/审批前重载冻结 scopes + �
 
 来源为 `$HOME/.agents/skills`、workspace/.agents/skills 和 runtime.skills.extra_dirs 的命名绝对根。仅扫描直接 `<name>/SKILL.md`；根重叠诊断并省略重复根。ID 为 user:name、project:name、extra.alias:name；bare name 仅在唯一时可用，同名返回候选，不暗中选择优先级。
 
-runtime.skills.disabled 使用限定 ID；extra_dirs 最多 8 个。name/alias 最多 64 字节，允许 ASCII 字母、数字、点、下划线、连字符；路径不含控制字符。启动配置相对 extra 路径以配置文件目录锚定，运行 API 要求绝对路径。配置更新只影响下一 Step。
+runtime.skills.disabled 使用限定 ID；extra_dirs 最多 8 个。name/alias 最多 64 字节，允许 ASCII 字母、数字、点、下划线、连字符，但技能名不能恰好为 `.` 或 `..`；路径不含控制字符。启动配置相对 extra 路径以配置文件目录锚定，运行 API 要求绝对路径。配置更新只影响下一 Step。
 
 | 资源 | 上限 |
 | --- | --- |
@@ -358,7 +366,7 @@ session.skills 为只读 RPC（操作员界面用）；模型工具 skill_read�
 
 操作员侧另有两个只读 RPC，都不执行脚本、不扩权、不改变 /skill 选择：session.skills 在原有 catalog 之外返回 sources（每项 source/label/path/state，state 为 available、missing 或 invalid；拿不到绝对路径的来源直接省略），session.skills.read 接受 session_id 与 id，返回同一 SkillContent 形状的 content。两者都从当前 live 设置重新加载目录，不改写会话历史或冻结快照；WebUI 的「运行参数 → 技能」只把它们当只读快照展示。
 
-资源读取须当前显式选择同版本正文，或历史已有同 ID + manifest 摘要的成功正文读取；否则 skill_body_required。资源重新打开检查目录与 manifest，版本变化返回 skill_changed；Step 内首次成功读取按 ID/path 缓存冻结字节。资源路径拒绝绝对路径、反斜杠、空/点/父目录和敏感段，不跟随链接，只接受有界普通 UTF-8 文件。普通 file.read 不因 extra root 获得访问权；脚本仍走原命令审批。
+资源读取须当前显式选择同版本正文，或历史已有同 ID + manifest 摘要的成功正文读取；否则 skill_body_required。资源重新打开检查目录与 manifest，版本变化返回 skill_changed；Step 内首次成功读取按 ID/path 缓存冻结字节。资源路径拒绝绝对路径、反斜杠、空/点/父目录和敏感段，不跟随链接，只接受有界普通 UTF-8 文件。普通 `file.read` 和 `document.inspect` 不因 extra root 获得访问权：只要请求路径词法上位于根内，或请求路径的 canonical 路径位于根本身或根的 canonical 路径内，就在读取前返回 `sensitive_path_denied`。这覆盖根内符号链接指向根外、根外符号链接指向根内的双向别名；检查以当前 Step 冻结的 extra_dirs 为范围，不改变 user/project skill 根或普通外部文件读取。脚本仍走原命令审批。
 
 `skills_version/asset/sha256/skills` 四字段全缺兼容旧快照，部分字段拒绝。wrapper 绑定 catalog、system_offset、selection_event_id；选择引用须是快照前最新合法选择。回放校验 suffix 精确偏移、元数据/正文 hash 和工具结果资格；bundle 另绑定同 Step catalog、模型 call slot 与 snapshot < response < intent < result 顺序。孤立结果、无正文资格资源和错配结果 ID 均拒绝。损坏历史正文不授予资格，可重新合法读取恢复。
 

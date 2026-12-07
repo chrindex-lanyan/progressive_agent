@@ -1,5 +1,7 @@
 //! Core-owned registration and private, same-UID access to fixed-workspace workers.
+mod asset_download;
 mod bridge;
+mod context_grant;
 mod registry;
 mod settings;
 mod socket;
@@ -39,6 +41,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use worker::{Worker, WorkerClient, read_frame};
 
+pub(crate) const HOST_KB_DIRECTORY: &str = "global-kb";
+
 const QUEUE_LIMIT: usize = 128;
 const EVENT_LIMIT: usize = 64;
 const CONNECTION_LIMIT: usize = 64;
@@ -48,7 +52,6 @@ const CONNECTION_OUTPUT_LIMIT: usize = 16;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const JOB_CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
-const PAGE_PREVIEW_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 const DISCOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(155);
 const BRIDGE_OFFLINE: i64 = -32099;
 const BRIDGE_TIMEOUT: i64 = -32098;
@@ -124,7 +127,7 @@ fn unavailable() -> RpcError {
 fn session_catalog_requires_open() -> RpcError {
     RpcError::new(
         wire::NOT_READY,
-        "legacy session catalog requires opening the workspace",
+        "session catalog requires opening the workspace",
     )
     .with_data(json!({"reason":"session_catalog_requires_open"}))
 }
@@ -151,19 +154,25 @@ impl Drop for StartingGuard<'_> {
 
 struct Client {
     id: Uuid,
+    global_kb: Arc<crate::kb::KbService>,
     closed: CancellationToken,
     // More than one generation can have a client while a worker is replaced.
     // Use generation identity so cleanup cannot discard a different binding.
     workers: Mutex<HashMap<Uuid, Arc<Worker>>>,
     subscriptions: Mutex<HashMap<Uuid, Arc<Worker>>>,
+    asset_downloads: Mutex<HashMap<Uuid, asset_download::Entry>>,
+    context_grants: Mutex<HashMap<Uuid, context_grant::Entry>>,
 }
 impl Client {
-    fn new(closed: CancellationToken) -> Self {
+    fn new(closed: CancellationToken, global_kb: &crate::kb::KbService) -> Self {
         Self {
             id: Uuid::new_v4(),
+            global_kb: Arc::new(global_kb.host_client()),
             closed,
             workers: Mutex::default(),
             subscriptions: Mutex::default(),
+            asset_downloads: Mutex::default(),
+            context_grants: Mutex::default(),
         }
     }
     async fn connect(&self, worker: Arc<Worker>) -> Result<Arc<WorkerClient>, RpcError> {
@@ -284,6 +293,8 @@ fn discover_host_executors(live_tools: &crate::tools::ToolSettings) -> Value {
 }
 
 struct Host {
+    clients: Mutex<HashMap<Uuid, std::sync::Weak<Client>>>,
+    global_kb: crate::kb::KbService,
     registry: Arc<Registry>,
     settings: Arc<Settings>,
     core: PathBuf,
@@ -292,9 +303,10 @@ struct Host {
     provider: HostProviderState,
     harness: HostHarnessState,
     ingress: HostIngressState,
+    plugin_supervisor: Arc<crate::plugin_supervisor::PluginSupervisor>,
     provider_gen: AtomicU64,
     harness_gen: AtomicU64,
-    credential_reservations: BTreeSet<(PathBuf, PathBuf)>,
+    credential_reservations: Vec<(PathBuf, PathBuf)>,
     remove_env: Vec<String>,
     slots: Mutex<HashMap<Uuid, Arc<Slot>>>,
     operations: Arc<Semaphore>,
@@ -503,6 +515,11 @@ impl Host {
     fn workbench_info(&self) -> Value {
         let mut capabilities = vec![
             "workbench.info",
+            "workbench.kb.global",
+            "workbench.asset_grant",
+            "workbench.asset_grant.download_status",
+            "workbench.asset_grant.model_text",
+            "workbench.context_grant",
             "workbench.settings.get",
             "workbench.settings.save",
             "workbench.provider.settings.get",
@@ -521,6 +538,7 @@ impl Host {
             "workbench.ingress.settings.save",
             "workbench.ingress.settings.reset",
         ]);
+        capabilities.extend(crate::plugin_registry::WORKBENCH_CAPABILITIES);
         json!({
             "ok": true,
             "data_dir": self.host_settings_dir.to_string_lossy(),
@@ -775,6 +793,36 @@ impl Host {
             .await)
     }
 
+    async fn host_plugin_rpc(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let current = self.ingress.current.clone();
+        let snapshot = crate::plugin_registry::RuntimeSnapshot {
+            ingress_name: Some(current.name),
+            ingress_command: current
+                .command
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            ingress_args_count: current.args_count,
+            ingress_cwd: current
+                .cwd
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            ingress_env_allowlist: current.env_allowlist,
+            ingress_state: Some("running".to_string()),
+            restart_attempt: 0,
+            restart_supported: false,
+            bundled_dir: crate::plugin_registry::default_bundled_plugins_dir(),
+            supervised: false,
+            managed: HashMap::new(),
+        };
+        self.plugin_supervisor
+            .dispatch_rpc(method, params, snapshot)
+            .await
+    }
+
     async fn host_ingress_settings_get(&self) -> Result<Value, RpcError> {
         let owner = self.ingress.owner.clone();
         let current = self.ingress.current.clone();
@@ -881,6 +929,23 @@ impl Host {
         if client.closed.is_cancelled() || self.stop.is_cancelled() {
             return Err(offline());
         }
+        if let Some(method) = name
+            .strip_prefix("workbench.")
+            .filter(|method| method.starts_with("kb.") || method.starts_with("grant."))
+        {
+            let kb = client.global_kb.clone();
+            let closed = client.closed.clone();
+            let id = client.id.to_string();
+            let method = method.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                if closed.is_cancelled() {
+                    return Err(offline());
+                }
+                kb.handle_host(&method, params, &id)
+            })
+            .await
+            .map_err(|_| storage_unavailable())?;
+        }
         if let Some(shared) = name
             .strip_prefix("workbench.")
             .filter(|method| is_shared_settings_method(method))
@@ -888,6 +953,12 @@ impl Host {
             return self
                 .shared_settings_method(client, shared, params, None)
                 .await;
+        }
+        if let Some(action) = name.strip_prefix("workbench.context_grant.") {
+            return self.context_grant_method(client, action, params).await;
+        }
+        if let Some(action) = name.strip_prefix("workbench.asset_grant.") {
+            return self.asset_download_method(client, action, params).await;
         }
         match name {
             "workbench.info" => {
@@ -924,6 +995,24 @@ impl Host {
                 let args: ResetIngressSettings = parse(params)?;
                 self.host_ingress_settings_reset(args).await
             }
+            "workbench.plugin.list" => self.host_plugin_rpc("plugin.list", params).await,
+            "workbench.plugin.get" => self.host_plugin_rpc("plugin.get", params).await,
+            "workbench.plugin.inspect" => self.host_plugin_rpc("plugin.inspect", params).await,
+            "workbench.plugin.install" => self.host_plugin_rpc("plugin.install", params).await,
+            "workbench.plugin.uninstall" => self.host_plugin_rpc("plugin.uninstall", params).await,
+            "workbench.plugin.enable" => self.host_plugin_rpc("plugin.enable", params).await,
+            "workbench.plugin.disable" => self.host_plugin_rpc("plugin.disable", params).await,
+            "workbench.plugin.update" => self.host_plugin_rpc("plugin.update", params).await,
+            "workbench.plugin.config.get" => {
+                self.host_plugin_rpc("plugin.config.get", params).await
+            }
+            "workbench.plugin.config.set" => {
+                self.host_plugin_rpc("plugin.config.set", params).await
+            }
+            "workbench.plugin.start" => self.host_plugin_rpc("plugin.start", params).await,
+            "workbench.plugin.stop" => self.host_plugin_rpc("plugin.stop", params).await,
+            "workbench.plugin.reload" => self.host_plugin_rpc("plugin.reload", params).await,
+            "workbench.plugin.logs" => self.host_plugin_rpc("plugin.logs", params).await,
             "workbench.list" => {
                 parse::<Empty>(params)?;
                 let rows: Vec<_> = self
@@ -1044,16 +1133,6 @@ impl Host {
             if let Some(items) = request.as_array()
                 && items.iter().any(host_intercepted_scoped)
             {
-                if items.iter().any(|item| {
-                    item.get("method")
-                        .and_then(Value::as_str)
-                        .is_some_and(crate::pdf_preview::is_method)
-                }) {
-                    return wire::failure(
-                        Value::Null,
-                        RpcError::invalid_params("PDF preview RPCs require a single request"),
-                    );
-                }
                 let mut responses = Vec::new();
                 for item in items.iter().cloned() {
                     let item_id = request_id(&item);
@@ -1118,6 +1197,7 @@ impl Host {
     }
     async fn shut_down(&self) {
         self.stop.cancel();
+        self.plugin_supervisor.shutdown().await;
         let slots: Vec<_> = self.slots.lock().unwrap().values().cloned().collect();
         futures_util::future::join_all(slots.into_iter().map(|slot| async move {
             if let Some(worker) = slot.worker.lock().await.take() {
@@ -1365,11 +1445,8 @@ pub async fn run(
     let base_catalog = base_config.effective_catalog()?;
     let mut provider_owner =
         crate::provider_settings::ProviderSettings::new(host_settings_dir.clone(), base_catalog);
-    let reserved_flat: Vec<PathBuf> = credential_reservations
-        .iter()
-        .flat_map(|(original, target)| [original.clone(), target.clone()])
-        .collect();
-    provider_owner.pin_workbench_credentials(&reserved_flat, Some(&registry.data))?;
+    let credential_reservations: Vec<_> = credential_reservations.into_iter().collect();
+    provider_owner.pin_workbench_credentials(&credential_reservations, Some(&registry.data))?;
     let (startup_catalog, startup_catalog_source) = provider_owner.startup();
     provider_owner
         .check_workbench_credentials(&startup_catalog)
@@ -1427,11 +1504,25 @@ pub async fn run(
         options.startup_reminders,
     ));
     let (listener, socket) = socket::bind(&registry).await?;
+    let host_data = registry.data.join(HOST_KB_DIRECTORY);
+    let global_store = crate::storage::Storage::open(&host_data, &registry.data)?;
+    global_store.allow_host_kb_clients()?;
+    let global_kb = crate::kb::KbService::new(
+        Arc::new(Mutex::new(global_store)),
+        &registry.data,
+        crate::kb::KbLimits::default(),
+        vec![registry.data.clone()],
+    )?;
     let host = Arc::new(Host {
+        clients: Mutex::default(),
+        global_kb,
         registry,
         settings,
         core,
         config,
+        plugin_supervisor: crate::plugin_supervisor::PluginSupervisor::new(Arc::new(
+            crate::plugin_registry::PluginRegistry::new(host_settings_dir.clone()),
+        )),
         host_settings_dir,
         provider,
         harness,
@@ -1449,6 +1540,7 @@ pub async fn run(
     if ready.send(_socket.path.clone()).is_err() {
         return Ok(());
     }
+    host.plugin_supervisor.spawn_autostart();
     let limit = Arc::new(Semaphore::new(CONNECTION_LIMIT));
     let mut clients = JoinSet::new();
     let outcome = loop {
@@ -1476,16 +1568,8 @@ pub async fn run(
 }
 
 type Output = mpsc::Sender<Vec<u8>>;
-fn encode(mut frame: Value) -> Option<Vec<u8>> {
-    let mut data = serde_json::to_vec(&frame).ok()?;
-    if data.len() > wire::MAX_FRAME_BYTES {
-        let id = frame.get_mut("id")?.take();
-        frame = wire::failure(id, RpcError::new(-32600, "workbench frame exceeds limit"));
-        data = serde_json::to_vec(&frame).ok()?;
-        if data.len() > wire::MAX_FRAME_BYTES {
-            return None;
-        }
-    }
+fn encode(frame: Value) -> Option<Vec<u8>> {
+    let mut data = crate::workbench_worker::output_line(frame)?.into_bytes();
     data.push(b'\n');
     Some(data)
 }
@@ -1500,9 +1584,18 @@ fn enqueue(output: &Output, closed: &CancellationToken, frame: Value) -> bool {
 }
 
 async fn serve(stream: UnixStream, host: Arc<Host>) {
+    let peer_pid = stream
+        .peer_cred()
+        .ok()
+        .and_then(|p| p.pid())
+        .and_then(|p| u32::try_from(p).ok());
     let (input, mut writer) = stream.into_split();
     let closed = host.stop.child_token();
-    let client = Arc::new(Client::new(closed.clone()));
+    let client = Arc::new(Client::new(closed.clone(), &host.global_kb));
+    host.clients
+        .lock()
+        .unwrap()
+        .insert(client.id, Arc::downgrade(&client));
     let (output, mut frames) = mpsc::channel::<Vec<u8>>(CONNECTION_OUTPUT_LIMIT);
     let writer_closed = closed.clone();
     let writer_task = tokio::spawn(async move {
@@ -1576,12 +1669,13 @@ async fn serve(stream: UnixStream, host: Arc<Host>) {
         let output = output.clone();
         requests.spawn(async move {
             let (_local, _global) = (local, global);
-            handle(&host, &client, &output, id, value).await;
+            handle(&host, &client, &output, id, value, peer_pid).await;
         });
     }
     // Closing the stream revokes only this logical client. Accepted worker
     // opens must finish their registration handshake, and close on cancellation.
     closed.cancel();
+    host.clients.lock().unwrap().remove(&client.id);
     drop(reader);
     let _ = writer_task.await;
     let closing = client.close();
@@ -1590,9 +1684,18 @@ async fn serve(stream: UnixStream, host: Arc<Host>) {
     });
 }
 
-async fn handle(host: &Host, client: &Client, output: &Output, id: Value, mut value: Value) {
+async fn handle(
+    host: &Host,
+    client: &Client,
+    output: &Output,
+    id: Value,
+    mut value: Value,
+    peer_pid: Option<u32>,
+) {
     let params = value["params"].take();
     let result = match value["method"].as_str() {
+        Some("workbench.worker.model_text") => host.managed_model_page(peer_pid, params).await,
+        Some("workbench.worker.context") => host.managed_context_read(peer_pid, params).await,
         Some("workbench.request") => match parse::<Request>(params) {
             Ok(args) => match args.workspace_id.as_deref().map(uuid).transpose() {
                 Ok(scope) => Ok(host.business(client, scope, args.request).await),

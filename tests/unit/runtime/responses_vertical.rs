@@ -1501,14 +1501,22 @@ async fn team_mode_dynamic_keeps_legacy_help_across_toolless_anchor() {
             .iter()
             .any(|name| name == "team_member_create")
     );
-    assert_eq!(requests[2]["tool_choice"], "none");
     assert!(
-        !requests[3]["tool_choice"]["tools"]
+        help["parameters"]["properties"]["names"]["items"]["enum"]
             .as_array()
             .unwrap()
+            .contains(&json!("subagent_run"))
+    );
+    assert_eq!(requests[2]["tool_choice"], "none");
+    let restored = requests[3]["tool_choice"]["tools"].as_array().unwrap();
+    assert!(
+        !restored
             .iter()
             .any(|tool| tool["name"] == "team_member_create")
     );
+    for name in ["subagent_run", "blackboard_get", "blackboard_put"] {
+        assert!(restored.iter().any(|tool| tool["name"] == name), "{name}");
+    }
     assert_eq!(
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true
@@ -2993,7 +3001,7 @@ async fn responses_progress_preserves_periodic_and_self_stop_reminder_order() {
             s.set_plan(
                 session,
                 None,
-                &[crate::team::PlanItemInput {
+                &[crate::plan::PlanItemInput {
                     id: None,
                     title: "continue work".into(),
                     detail: String::new(),
@@ -3405,7 +3413,7 @@ async fn responses_failure_progress_periodic_and_self_stop_reminders_compose() {
             s.set_plan(
                 session,
                 None,
-                &[crate::team::PlanItemInput {
+                &[crate::plan::PlanItemInput {
                     id: None,
                     title: "complete after failures".into(),
                     detail: String::new(),

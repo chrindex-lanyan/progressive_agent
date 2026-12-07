@@ -89,11 +89,7 @@ async fn document_capabilities_reports_edit_and_generate_separately() {
     assert_eq!(output.status, "completed", "{:?}", output.result);
     let hello: Hello = serde_json::from_value(output.result).unwrap();
     assert_eq!(hello.operations, ["document.inspect", "document.write"]);
-    hello.validate(&PUBLIC_OPERATIONS).unwrap();
-    assert_eq!(
-        hello.validate(&WORKER_OPERATIONS).unwrap_err().code,
-        "document_plugin_handshake"
-    );
+    hello.validate().unwrap();
     for (name, format) in &hello.formats {
         assert_eq!(format.generate, name != "pdf" && format.inspect);
         assert_eq!(format.edit, format.inspect);

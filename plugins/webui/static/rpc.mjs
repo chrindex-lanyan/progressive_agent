@@ -1,4 +1,19 @@
 import {UNKNOWN_WORKSPACE} from './workspace-copy.mjs';
+import {hasHostCapabilities} from './state.mjs';
+
+export function callGlobalOrScopedRpc(state, rpc, method, params = {}, timeout, domainMethods = [method]) {
+  if (hasHostCapabilities(state, domainMethods) && typeof rpc?.host === 'function') {
+    return rpc.host('workbench.' + method, params, timeout);
+  }
+  return rpc.call(method, params, timeout);
+}
+
+export function isRevisionConflict(error) {
+  // CONFLICT also covers domain validation failures (for example an invalid
+  // default 服务商/model). Only a domain-specific revision code proves CAS.
+  const code = error?.data?.code;
+  return typeof code === 'string' && code.endsWith('_revision_mismatch');
+}
 
 export class RpcError extends Error {
   constructor(message,status=0,code=null,data=null) { super(message); this.status=status; this.code=code; this.data=data; }

@@ -21,6 +21,7 @@ function readWindow(value,direction,cursor,total,thinking){
 // currently open viewport. The transcript cache never keeps the large text.
 export function createTranscriptPreview(state,root,{rpc,onUnauthorized}){
   let active=null;
+  const bindings=new WeakMap();
   const available=()=>!!rpc&&state.authenticated&&!!state.session?.id&&state.capabilities.has(TRANSCRIPT_PREVIEW);
   function release(close=true){
     if(!active)return;
@@ -93,7 +94,18 @@ export function createTranscriptPreview(state,root,{rpc,onUnauthorized}){
       if(valid(handle)&&handle.request===request){handle.request=null;fold.setAttribute('aria-busy','false');updateButtons(handle);}
     }
   }
+  const previewUi=node=>typeof node?.className==='string'
+    &&/(?:^|\s)(?:transcript-window-buttons|transcript-preview-status)(?:\s|$)/.test(node.className);
   function bind(doc,fold,body,params){
+    // A late result can change which section owns the one active preview. Keep
+    // the existing details/content nodes, detach prior listeners, and replace
+    // only the preview controls.
+    bindings.get(fold)?.();
+    bindings.delete(fold);
+    if(active?.fold===fold)release(false);
+    for(const child of [...fold.children])if(previewUi(child))child.remove();
+    fold.setAttribute('aria-busy','false');
+    if(!params){fold.dataset.lazyPreview='false';return;}
     const note=el(doc,'p','hint transcript-preview-status');note.setAttribute('role','status');
     const buttons=el(doc,'div','transcript-window-buttons');buttons.setAttribute('role','group');buttons.setAttribute('aria-label','长内容预览分段');
     const before=el(doc,'button','','更早一段'),after=el(doc,'button','','后一段');before.type=after.type='button';
@@ -103,27 +115,43 @@ export function createTranscriptPreview(state,root,{rpc,onUnauthorized}){
     const get=()=>active?.fold===fold?active:null;
     const step=(direction,jump=false)=>{const handle=get();if(handle?.pages.length&&(jump||atEdge(body,direction)))return load(handle,direction,jump);};
     before.onclick=()=>step('before',true);after.onclick=()=>step('after',true);
-    body.addEventListener('scroll',()=>{
+    const onScroll=()=>{
       const handle=get();if(!handle)return;
       const top=body.scrollTop,previous=handle.lastTop;handle.lastTop=top;
       if(top!==previous)void step(top<previous?'before':'after');
-    },{passive:true});
+    };
     // At the native scroll boundary wheel/key input may not emit `scroll`.
-    body.addEventListener('wheel',event=>{if(!event.ctrlKey&&event.deltaY)return step(event.deltaY<0?'before':'after');},{passive:true});
-    body.addEventListener('keydown',event=>{
+    const onWheel=event=>{if(!event.ctrlKey&&event.deltaY)return step(event.deltaY<0?'before':'after');};
+    const onKeydown=event=>{
       if(event.ctrlKey||event.metaKey||event.altKey)return;
       if(['ArrowUp','PageUp','Home'].includes(event.key))return step('before');
       if(['ArrowDown','PageDown','End'].includes(event.key))return step('after');
-    });
-    fold.addEventListener('toggle',()=>{
-      if(!fold.open){if(get())release(false);return;}
+    };
+    const begin=()=>{
       if(!available()||!current(state,ctx)||state.workspaceId!==workspace||!root.contains(fold)||get())return;
       release();
       const handle={fold,body,note,buttons,before,after,doc,params,ctx,workspace,connection:state.connectionEpoch,
         request:null,pages:[],failed:null,total:null,lastTop:0,thinking:params.section==='thinking'};
       active=handle;
       return load(handle,'initial');
+    };
+    const onToggle=()=>{
+      if(!fold.open){if(get())release(false);return;}
+      return begin();
+    };
+    body.addEventListener('scroll',onScroll,{passive:true});
+    body.addEventListener('wheel',onWheel,{passive:true});
+    body.addEventListener('keydown',onKeydown);
+    fold.addEventListener('toggle',onToggle);
+    bindings.set(fold,()=>{
+      fold.removeEventListener?.('toggle',onToggle);
+      body.removeEventListener?.('scroll',onScroll);
+      body.removeEventListener?.('wheel',onWheel);
+      body.removeEventListener?.('keydown',onKeydown);
     });
+    // Re-binding a lazy viewport under an already-open disclosure must start
+    // its first read now; a new disclosure is opened later and fires `toggle`.
+    if(fold.open&&!fold.hidden)return begin();
   }
   return {available,bind,sync,release};
 }

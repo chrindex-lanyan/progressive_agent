@@ -44,7 +44,7 @@ impl RuntimeService {
             .await?;
         // Runtime state carries live approval/question/stop reasons; durable results
         // remain queued/running until a real finalizer commits.
-        let state = self.state(session).await?;
+        let state = self.state_window(session).await?;
         Ok(
             json!({"session_id":session,"automation_id":id,"runs":runs,"offset":offset,"has_more":runs.len() as u64==limit,"session_state":state}),
         )
@@ -189,13 +189,7 @@ impl RuntimeService {
     pub(super) async fn recover_automations(&self) -> Result<(), RpcError> {
         let pending = self.db(|s| s.automation_recovery_runs()).await?;
         for (session, run) in pending {
-            let completed = self
-                .db(move |s| {
-                    Ok(s.list_runs(session)?
-                        .iter()
-                        .any(|r| r.id == run && r.status == "completed"))
-                })
-                .await?;
+            let completed = self.run_completed(session, run).await?;
             self.finish_automation(
                 session,
                 run,

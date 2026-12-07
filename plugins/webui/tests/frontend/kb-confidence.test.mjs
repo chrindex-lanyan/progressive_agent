@@ -4,7 +4,14 @@ import {readFileSync} from 'node:fs';
 import {Node,descendants} from './fake-dom.mjs';
 import {createState} from '../../static/state.mjs';
 import {formatLocalTime} from '../../static/time.mjs';
-import {createKbView,KB_CAPABILITIES,KB_REVISION_QUERY} from '../../static/views/kb.mjs';
+import {createKbView as createKbViewBase,KB_CAPABILITIES,KB_REVISION_QUERY} from '../../static/views/kb.mjs';
+
+// These KB suites exercise workspace operations; request that scope explicitly now that the UI defaults to global.
+const createKbView = (state, options) => {
+  const view = createKbViewBase(state, options);
+  view.selectScope('workspace');
+  return view;
+};
 
 function makeItem(id, revisions) {
   return {id, category_id:'cat-1', title:'Item ' + id, body:'body ' + id,
@@ -608,6 +615,21 @@ test('independent history refuses stale metadata and discards pages across autho
     assert.equal(f.node('settings-kb-history-section').hidden,true);
     assert.equal(rows(f).length,0);
   }
+});
+
+test('search cards display concise scores without losing small, signed values',async t=>{
+  const rows = [['strong',-12.3456789,'-12.35'], ['small',-0.000001234567,'-0.000001235'],
+    ['zero',0,'0'], ['unavailable',null,'—']];
+  const hits = rows.map(([id,score])=>({id,title:id,snippet:'match',score,tags:['Tag']}));
+  const f=fixture(t,[],{search:params=>({scope:params.scope,hits,offset:0,limit:20,total:hits.length})});
+  await f.view.load();f.node('settings-kb-search-query').value='match';
+  f.node('settings-kb-search').onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  const cards = f.node('settings-kb-search-results').children;
+  assert.deepEqual(cards.map(card=>card.children[0].textContent), rows.map(([id])=>id));
+  assert.deepEqual(cards.map(card=>card.children.find(node=>node.textContent.startsWith('id：')).textContent),
+    rows.map(([id,_score,shown])=>'id：'+id+' · score '+shown+' · tags Tag'));
+  assert.deepEqual(hits.map(hit=>hit.score), rows.map(([,score])=>score));
 });
 
 test('search-only history uses current result metadata without requiring the item on the list page',async t=>{

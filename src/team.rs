@@ -1,13 +1,17 @@
-//! Team collaboration vertical slice: team/member, task board, blackboard, plan, messages.
+//! Team collaboration vertical slice: team/member, task board, blackboard and messages.
 //!
 //! Persistence is owned by `storage::team` (SQLite v12). Existing member runs
 //! remain single provider requests; opt-in member tool-loop runs persist their
 //! canonical steps and tool intent/result evidence. Team delivery and waits
 //! are limited to the leader–member relationship.
+pub use crate::blackboard::{
+    MAX_BOARD_KEY_BYTES, MAX_BOARD_TEXT_BYTES, valid_board_key, valid_board_text,
+};
 use crate::journal::ModelSelection;
+pub use crate::task_validation::acyclic;
+use crate::task_validation::nonempty_bounded;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
 
 pub(crate) const MODE_EVENT: &str = "team.mode.changed";
@@ -84,19 +88,9 @@ pub const MAX_TASK_ATTEMPTS: u32 = 2;
 /// It is deliberately not part of the base team capability group.
 pub const TASK_REDISPATCH_CAPABILITY: &str = "team.task.redispatch";
 pub const MAX_SCOPE_BYTES: usize = 256;
-pub const MAX_BOARD_KEY_BYTES: usize = 128;
-pub const MAX_BOARD_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_BOARD_LINK_BYTES: usize = 4096;
 pub const DEFAULT_BOARD_LOCK_TTL_MS: u64 = 60_000;
 pub const MAX_BOARD_LOCK_TTL_MS: u64 = 3_600_000;
-pub const MAX_PLAN_ITEMS: usize = 500;
-pub const MAX_PLAN_TITLE_BYTES: usize = 512;
-pub const MAX_PLAN_DETAIL_BYTES: usize = 8192;
-pub const MAX_PLAN_BLOCKED_BYTES: usize = 4096;
-pub const DEFAULT_PLAN_REMINDER_INTERVAL_SEC: u64 = 600;
-pub const MIN_PLAN_REMINDER_INTERVAL_SEC: u64 = 60;
-pub const MAX_PLAN_REMINDER_INTERVAL_SEC: u64 = 86_400;
-pub const MAX_PLAN_DEPENDENCIES: usize = 64;
 pub const MEMBER_HISTORY_LIMIT: usize = 50;
 pub const MEMBER_HISTORY_BYTES: usize = 64 * 1024;
 /// Maximum number of running-member inbox messages delivered at one step
@@ -121,12 +115,7 @@ pub const TASK_STATUSES: [&str; 5] = [
     "blocked",
     "cancelled",
 ];
-pub const PLAN_STATUSES: [&str; 4] = ["pending", "in_progress", "done", "blocked"];
 pub const BOARD_LOCK_MODE_WRITE: &str = "write";
-
-fn nonempty_bounded(value: &str, max: usize) -> bool {
-    !value.trim().is_empty() && value.len() <= max && !value.chars().any(|c| c == '\0')
-}
 
 /// A team name is a display label unique inside one team; the leader name is reserved.
 pub fn valid_member_name(name: &str) -> bool {
@@ -147,22 +136,8 @@ pub fn valid_task_status(status: &str) -> bool {
     TASK_STATUSES.contains(&status)
 }
 
-pub fn valid_plan_status(status: &str) -> bool {
-    PLAN_STATUSES.contains(&status)
-}
-
 pub fn valid_message(content: &str) -> bool {
     nonempty_bounded(content, MAX_MESSAGE_BYTES)
-}
-
-pub fn valid_board_key(key: &str) -> bool {
-    nonempty_bounded(key, MAX_BOARD_KEY_BYTES)
-        && key.trim() == key
-        && !key.chars().any(char::is_control)
-}
-
-pub fn valid_board_text(text: &str) -> bool {
-    !text.is_empty() && text.len() <= MAX_BOARD_TEXT_BYTES && !text.chars().any(|c| c == '\0')
 }
 
 /// A blackboard link is a workspace-relative reference only. It is never fetched.
@@ -207,97 +182,6 @@ pub fn task_input(subject: &str, description: &str) -> String {
 
 pub fn valid_write_scope(scope: &str) -> bool {
     nonempty_bounded(scope, MAX_SCOPE_BYTES) && !scope.chars().any(char::is_control)
-}
-
-pub fn valid_plan_title(title: &str) -> bool {
-    nonempty_bounded(title, MAX_PLAN_TITLE_BYTES)
-        && title.trim() == title
-        && !title.chars().any(char::is_control)
-}
-
-pub fn valid_plan_detail(detail: &str) -> bool {
-    detail.len() <= MAX_PLAN_DETAIL_BYTES
-        && !detail
-            .chars()
-            .any(|c| c.is_control() && c != '\n' && c != '\t')
-}
-
-pub fn valid_plan_blocked_value(value: &str) -> bool {
-    !value.trim().is_empty()
-        && value.len() <= MAX_PLAN_BLOCKED_BYTES
-        && !value.chars().any(char::is_control)
-}
-
-/// One shared actionability predicate for self-stop and interval reminders.
-/// A blocked item is actionable only while any of its three repair fields is
-/// missing or invalid; a fully explained blocked item is not actionable.
-pub fn plan_fields_actionable(
-    status: &str,
-    blocked_reason: Option<&str>,
-    waiting_for: Option<&str>,
-    unblock_condition: Option<&str>,
-) -> bool {
-    match status {
-        "pending" | "in_progress" => true,
-        "blocked" => {
-            !(blocked_reason.is_some_and(valid_plan_blocked_value)
-                && waiting_for.is_some_and(valid_plan_blocked_value)
-                && unblock_condition.is_some_and(valid_plan_blocked_value))
-        }
-        _ => false,
-    }
-}
-
-pub fn plan_node_actionable(item: &PlanItem) -> bool {
-    plan_fields_actionable(
-        &item.status,
-        item.blocked_reason.as_deref(),
-        item.waiting_for.as_deref(),
-        item.unblock_condition.as_deref(),
-    )
-}
-
-pub fn plan_actionable(items: &[PlanItem]) -> bool {
-    items.iter().any(plan_node_actionable)
-}
-
-/// Kahn's algorithm over "task depends on blocked_by" edges. Every node must be
-/// present in `nodes`; missing or self edges are rejected as malformed.
-pub fn acyclic(nodes: &BTreeSet<Uuid>, edges: &BTreeMap<Uuid, Vec<Uuid>>) -> bool {
-    let mut indegree: BTreeMap<Uuid, usize> = nodes.iter().map(|id| (*id, 0)).collect();
-    let mut outgoing: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
-    for (task, dependencies) in edges {
-        let Some(task_degree) = indegree.get_mut(task) else {
-            return false;
-        };
-        let mut seen = BTreeSet::new();
-        for dependency in dependencies {
-            if !nodes.contains(dependency) || dependency == task || !seen.insert(*dependency) {
-                return false;
-            }
-            outgoing.entry(*dependency).or_default().push(*task);
-            *task_degree += 1;
-        }
-    }
-    let mut queue: VecDeque<Uuid> = indegree
-        .iter()
-        .filter(|(_, degree)| **degree == 0)
-        .map(|(id, _)| *id)
-        .collect();
-    let mut visited = 0usize;
-    while let Some(id) = queue.pop_front() {
-        visited += 1;
-        if let Some(next) = outgoing.get(&id) {
-            for candidate in next {
-                let degree = indegree.get_mut(candidate).expect("known node");
-                *degree -= 1;
-                if *degree == 0 {
-                    queue.push_back(*candidate);
-                }
-            }
-        }
-    }
-    visited == nodes.len()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -438,6 +322,16 @@ pub struct BoardLock {
 pub struct BoardView {
     pub entries: Vec<BoardEntry>,
     pub locks: Vec<BoardLock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct BoardHistoryPage {
+    pub revisions: Vec<BoardHistoryEntry>,
+    pub next_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -451,58 +345,6 @@ pub struct BoardHistoryEntry {
     pub actor_member_id: Option<Uuid>,
     pub operation: String,
     pub created_at: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PlanItem {
-    pub id: Uuid,
-    pub title: String,
-    pub detail: String,
-    pub status: String,
-    pub depends_on: Vec<Uuid>,
-    pub revision: u64,
-    pub order_index: u64,
-    pub blocked_reason: Option<String>,
-    pub waiting_for: Option<String>,
-    pub unblock_condition: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-    pub completed_at: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Plan {
-    pub session_id: Uuid,
-    pub revision: u64,
-    pub reminder_interval_sec: u64,
-    pub last_reminded_at: Option<String>,
-    pub last_checked_turn_id: Option<String>,
-    pub items: Vec<PlanItem>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlanItemInput {
-    #[serde(default)]
-    pub id: Option<Uuid>,
-    pub title: String,
-    #[serde(default)]
-    pub detail: String,
-    #[serde(default)]
-    pub status: Option<String>,
-    #[serde(default)]
-    pub depends_on: Vec<Uuid>,
-    /// Accepted for clients that echo a stored item revision; replacement CAS is
-    /// performed on the plan-level revision.
-    #[serde(default)]
-    pub revision: Option<u64>,
-    #[serde(default)]
-    pub blocked_reason: Option<String>,
-    /// Canonical field is waiting_for; waiting_on is accepted only as input.
-    #[serde(default, alias = "waiting_on")]
-    pub waiting_for: Option<String>,
-    #[serde(default)]
-    pub unblock_condition: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -672,9 +514,19 @@ pub struct TeamActivity {
     pub active_dispatches: Vec<DispatchView>,
     pub active_runs: Vec<ActiveRunView>,
     pub recent_completions: Vec<CompletionView>,
+    /// Most recent observed reason per task/member in the current worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_dispatch_skips: Vec<DispatchSkipView>,
     /// Bounded, content-free tool evidence for the activity projection.
     #[serde(default)]
     pub recent_tools: Vec<MemberToolCall>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DispatchSkipView {
+    pub task_id: Uuid,
+    pub member_id: Uuid,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1220,7 +1072,7 @@ pub struct TeamView {
     pub members: Vec<TeamMember>,
     pub tasks: Vec<TeamTask>,
     pub board: BoardView,
-    pub plan: Plan,
+    pub plan: crate::plan::Plan,
     pub capabilities: TeamCapabilities,
     pub activity: TeamActivity,
 }

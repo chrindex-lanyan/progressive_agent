@@ -1,5 +1,7 @@
 use super::*;
+use crate::plan::valid_plan_status;
 use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
 fn names_keys_and_relative_links_are_bounded() {

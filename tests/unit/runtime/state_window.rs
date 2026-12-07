@@ -18,7 +18,7 @@ fn runtime_full_history_verifies_one_snapshot_and_rejects_changed_prefix() {
                 event_id,
                 kind: "audit.note".into(),
                 created_at: now(),
-                payload: json!({"n":n,"text":"original-fixture"}),
+                payload: json!({"n":n,"text":"original-fixture","action":if n == 65 { "approval_started" } else { "fixture" }}),
             }),
             AppendOutcome::Committed(_)
         ));
@@ -37,19 +37,90 @@ fn runtime_full_history_verifies_one_snapshot_and_rejects_changed_prefix() {
         expected
     );
 
-    // The bulk shortcut must not use a stale index or an append cache instead of
-    // verifying the file, including rows before the currently visible window.
     let path = data
         .join("sessions")
         .join(session.to_string())
         .join("events.jsonl");
-    let journal = std::fs::read_to_string(&path).unwrap();
+
+    #[cfg(target_os = "linux")]
+    let serialized = std::fs::metadata(&path).unwrap().len() as usize;
+
+    #[cfg(target_os = "linux")]
+    {
+        // The serialized history fits the budget, but its decoded records do not.
+        // A cold state window needs only its own small projection.
+        drop(store);
+        store = Storage::open_with_settings(
+            &data,
+            root.path(),
+            crate::storage::StorageSettings {
+                journal_cache_max_bytes: serialized,
+            },
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        let scans = crate::storage::journal_scan_count_for_test();
+        for _ in 0..2 {
+            let (facts, _) = RuntimeService::state_history(&mut store, session, true).unwrap();
+            assert_eq!(facts.len(), 1);
+            assert_eq!(Some(&facts[0].event_id), expected.last());
+        }
+        assert_eq!(crate::storage::journal_scan_count_for_test() - scans, 1);
+        RuntimeService::state_history(&mut store, session, false).unwrap();
+        assert_eq!(crate::storage::journal_scan_count_for_test() - scans, 2);
+
+        let db = rusqlite::Connection::open(data.join("storage.sqlite3")).unwrap();
+        let set_title = |title: &str| {
+            db.execute(
+                "UPDATE sessions SET title=?1 WHERE id=?2",
+                (title, session.to_string()),
+            )
+            .unwrap();
+        };
+        set_title("out of sync");
+        assert!(RuntimeService::state_history(&mut store, session, true).is_err());
+        set_title("runtime history");
+        let scans = crate::storage::journal_scan_count_for_test();
+        for _ in 0..2 {
+            RuntimeService::state_history(&mut store, session, true).unwrap();
+        }
+        assert_eq!(crate::storage::journal_scan_count_for_test() - scans, 1);
+    }
+
+    // A changed prefix outside the state window invalidates its cached facts.
+    let good = std::fs::read_to_string(&path).unwrap();
     std::fs::write(
-        path,
-        journal.replacen("original-fixture", "modified-fixture", 1),
+        &path,
+        good.replacen("original-fixture", "modified-fixture", 1),
     )
     .unwrap();
     assert!(all_events(&store, session).is_err());
+    assert!(RuntimeService::state_history(&mut store, session, true).is_err());
+
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::write(&path, good).unwrap();
+        let latest = Uuid::new_v4();
+        assert!(matches!(
+            store.append(EventDraft {
+                session_id: session,
+                event_id: latest,
+                kind: "audit.note".into(),
+                created_at: now(),
+                payload: json!({"action":"approval_evaluation","risk_reasons":["a".repeat(serialized + 1)]}),
+            }),
+            AppendOutcome::Committed(_)
+        ));
+        let updated = RuntimeService::state_history(&mut store, session, true).unwrap();
+        assert_eq!(updated.0.last().unwrap().event_id, latest);
+        std::thread::sleep(Duration::from_millis(1100));
+        let scans = crate::storage::journal_scan_count_for_test();
+        for _ in 0..2 {
+            let (facts, _) = RuntimeService::state_history(&mut store, session, true).unwrap();
+            assert_eq!(facts.last().unwrap().event_id, latest);
+        }
+        assert_eq!(crate::storage::journal_scan_count_for_test() - scans, 2);
+    }
 }
 
 #[tokio::test]
@@ -134,7 +205,7 @@ async fn state_window_matches_legacy_projections_and_counts_all_durable_rows() {
         .runtime
         .db(move |store| {
             let full = all_events(store, session)?;
-            let (lean, snapshots) = RuntimeService::state_history(&full);
+            let (lean, snapshots) = RuntimeService::state_history(store, session, false)?;
             Ok((full, lean, snapshots))
         })
         .await
@@ -230,9 +301,7 @@ async fn state_window_notification_keeps_live_command_approval() {
         .runtime
         .db(move |store| {
             let full = all_events(store, session)?;
-            let lean = store.with_live_observation(session, |_, journal| {
-                Ok(RuntimeService::state_history(journal).0)
-            })?;
+            let (lean, _) = RuntimeService::state_history(store, session, true)?;
             Ok((full, lean))
         })
         .await

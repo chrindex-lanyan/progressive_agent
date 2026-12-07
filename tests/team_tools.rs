@@ -4257,6 +4257,22 @@ async fn running_member_consumes_a_leader_message_at_the_next_step_boundary() {
             "tools": true,
         }),
     );
+    let message_id = Uuid::new_v4();
+    let stored_message = async || {
+        fixture
+            .call(
+                "team.message.list",
+                json!({"session_id":session,"member_id":member}),
+            )
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["id"] == json!(message_id))
+            .cloned()
+            .expect("the original member message")
+    };
     let send = async {
         fixture.wait_count(2).await;
         let delivered = fixture
@@ -4266,15 +4282,23 @@ async fn running_member_consumes_a_leader_message_at_the_next_step_boundary() {
                     "session_id": session,
                     "recipient_member_id": member,
                     "content": "also list the workspace",
+                    "operation_id": message_id,
                 }),
             )
             .await
             .expect("a running member accepts a new message");
+        assert_eq!(delivered["id"], json!(message_id));
+        assert_eq!(delivered["recipient_member_id"], json!(member));
+        assert_eq!(delivered["sender_member_id"], Value::Null);
         assert_eq!(delivered["role"], "user");
         assert_eq!(delivered["status"], "delivered");
+        assert!(delivered.get("run_id").is_none());
+        assert!(delivered.get("injected_at").is_none());
+        assert_eq!(stored_message().await, delivered);
         gate.add_permits(1);
+        delivered
     };
-    let (invocation, ()) = tokio::join!(invoke, send);
+    let (invocation, delivered) = tokio::join!(invoke, send);
     let invocation = invocation.expect("member tool run");
     assert_eq!(invocation["content"], "all done");
     assert_eq!(invocation["run"]["status"], "completed");
@@ -4303,25 +4327,24 @@ async fn running_member_consumes_a_leader_message_at_the_next_step_boundary() {
     let injected = messages.last().expect("third request has messages");
     assert_eq!(injected["role"], "user");
     let injected_text = injected["content"].as_str().unwrap();
-    assert!(injected_text.contains("source=team_message"));
-    assert!(injected_text.contains("sender_member_id=operator"));
-    assert!(injected_text.contains("injected_at="));
+    let header = injected_text.lines().next().unwrap();
+    assert!(header.contains("source=team_message;"));
+    assert!(header.contains("sender_member_id=operator;"));
+    assert!(header.contains(&format!("message_id={message_id};")));
+    assert!(header.contains(&format!(
+        "team_id={};",
+        delivered["team_id"].as_str().unwrap()
+    )));
+    assert!(header.contains(&format!("; member_id={member};")));
     assert!(injected_text.ends_with("also list the workspace"));
-    let list = fixture
-        .call(
-            "team.message.list",
-            json!({"session_id":session, "member_id":member}),
-        )
-        .await
-        .unwrap();
-    let receipt = list
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|message| message["content"] == "also list the workspace")
-        .unwrap();
-    assert_eq!(receipt["run_id"], invocation["run"]["id"]);
-    assert!(chrono::DateTime::parse_from_rfc3339(receipt["injected_at"].as_str().unwrap()).is_ok());
+    let receipt = stored_message().await;
+    let injected_at = receipt["injected_at"].as_str().unwrap();
+    assert!(chrono::DateTime::parse_from_rfc3339(injected_at).is_ok());
+    assert!(header.contains(&format!("injected_at={injected_at};")));
+    let mut expected = delivered;
+    expected["run_id"] = invocation["run"]["id"].clone();
+    expected["injected_at"] = json!(injected_at);
+    assert_eq!(receipt, expected);
     // The injection point is after the complete tool-call/result pair, so the
     // request still has a valid call/result structure ahead of the new message.
     let tool_message = messages
@@ -4441,29 +4464,40 @@ async fn leader_sends_to_stopped_plain_member_and_blocks_until_its_reply() {
         .find(|r| r["model"] == "team-plain-wire")
         .unwrap();
     assert!(child["tools"].as_array().is_none_or(Vec::is_empty));
-    let injected = child["messages"].to_string();
-    assert!(
-        injected.contains("Please proofread this note.")
-            && injected.contains("source=team_message")
-    );
+    let injected = child["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .find(|text| text.starts_with("[Harness-added metadata: source=team_message;"))
+        .expect("the member request contains a directed message");
+    assert!(injected.ends_with("Please proofread this note."));
+    let header = injected.lines().next().unwrap();
     let leader = requests
         .iter()
         .find(|r| r["model"] == "team-tools-wire")
         .unwrap();
     let sent = chat_tool_result(leader, "send-first");
     assert_eq!(sent["result"]["status"], "queued");
-    assert!(Uuid::parse_str(sent["result"]["message_id"].as_str().unwrap()).is_ok());
+    assert_eq!(sent["result"]["member_id"], json!(member));
+    let message_id = sent["result"]["message_id"].as_str().unwrap();
+    assert!(Uuid::parse_str(message_id).is_ok());
+    assert!(header.contains(&format!("message_id={message_id};")));
+    assert!(header.contains(&format!("; member_id={member};")));
+    let members = f
+        .call("team.member.list", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let members = members.as_array().unwrap();
     assert_eq!(
-        f.call("team.member.list", json!({"session_id":session}))
-            .await
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["id"] == json!(member))
-            .unwrap()["status"],
+        members.iter().find(|m| m["id"] == json!(member)).unwrap()["status"],
         "active"
     );
+    let leader_id = members.iter().find(|m| m["role"] == "leader").unwrap()["id"]
+        .as_str()
+        .unwrap();
+    assert!(header.contains(&format!("sender_member_id={leader_id};")));
     // Wait for the durable tool.started record, then prove the provider is not
     // called again while the child is held. The child response—not time—unblocks it.
     let mut started = false;
@@ -4490,8 +4524,29 @@ async fn leader_sends_to_stopped_plain_member_and_blocks_until_its_reply() {
     let result = chat_tool_result(&resumed, "wait-next");
     assert_eq!(result["result"]["status"], "completed");
     assert_eq!(result["result"]["untrusted_text"], "Proofreading result.");
-    assert_eq!(result["result"]["message_id"], sent["result"]["message_id"]);
-    assert!(result["result"]["injected_at"].is_string());
+    assert_eq!(result["result"]["message_id"], message_id);
+    assert_eq!(result["result"]["member_id"], json!(member));
+    let list = f
+        .call(
+            "team.message.list",
+            json!({"session_id":session,"member_id":member}),
+        )
+        .await
+        .unwrap();
+    let receipt = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["id"] == message_id)
+        .unwrap();
+    assert_eq!(receipt["status"], "delivered");
+    assert_eq!(receipt["recipient_member_id"], json!(member));
+    assert_eq!(receipt["sender_member_id"], leader_id);
+    assert!(result["result"]["run_id"].is_string());
+    assert_eq!(receipt["run_id"], result["result"]["run_id"]);
+    let injected_at = receipt["injected_at"].as_str().unwrap();
+    assert_eq!(result["result"]["injected_at"], injected_at);
+    assert!(header.contains(&format!("injected_at={injected_at};")));
 }
 
 #[tokio::test]
@@ -4507,19 +4562,36 @@ async fn running_member_can_reply_by_tool_to_a_stopped_leader() {
             "Return the finding to the leader.",
         )
         .await;
-    Connection::open(f.data.join("storage.sqlite3"))
-        .unwrap()
+    let setup = Connection::open(f.data.join("storage.sqlite3")).unwrap();
+    setup
         .execute(
             "INSERT INTO session_team_modes(session_id,enabled) VALUES (?1,1)",
             [session.to_string()],
         )
         .unwrap();
+    // Capture the transient prepared row in this fixture without timing a poll.
+    setup
+        .execute_batch(
+            "CREATE TABLE test_member_message_prepare (call_id TEXT, effect TEXT);
+             CREATE TRIGGER test_observe_member_message_prepare
+             AFTER UPDATE OF status ON team_member_tool_calls
+             WHEN NEW.tool_name='team.message.send' AND NEW.status='prepared'
+             BEGIN
+                 INSERT INTO test_member_message_prepare VALUES (NEW.id, NEW.effect);
+             END;",
+        )
+        .unwrap();
+    drop(setup);
+    let team = f
+        .call("team.get", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let leader_id = team["leader"]["id"].as_str().unwrap();
+    let finding = "Member finding: the note is correct.";
     let gate = f.mock.push_gated(calls_message(vec![call(
         "member-reply",
         "team_message_send",
-        json!({
-            "content":"Member finding: the note is correct.",
-        }),
+        json!({"content":finding}),
     )]));
     f.call(
         "team.message.send",
@@ -4546,7 +4618,7 @@ async fn running_member_can_reply_by_tool_to_a_stopped_leader() {
     assert_eq!(stopped["controls"]["user_stopped"], true);
     gate.add_permits(1);
 
-    let mut observed = false;
+    let mut leader_tools = None;
     for _ in 0..200 {
         let messages = f
             .call("team.message.list", json!({"session_id":session}))
@@ -4556,29 +4628,65 @@ async fn running_member_can_reply_by_tool_to_a_stopped_leader() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|m| m["content"] == "Member finding: the note is correct.");
+            .find(|m| m["content"] == finding);
         if let Some(reply) = reply.filter(|m| m["consumed_by"].is_string()) {
             assert_eq!(reply["sender_member_id"], json!(member));
-            assert!(reply["recipient_member_id"].is_string());
+            assert_eq!(reply["recipient_member_id"], leader_id);
+            let reply_id = reply["id"].as_str().unwrap();
             let call: (String, String) = f
                 .db()
                 .query_row(
                     "SELECT status,effect FROM team_member_tool_calls WHERE id=?1",
-                    [reply["id"].as_str().unwrap()],
+                    [reply_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .unwrap();
-            if call == ("result".into(), "confirmed".into()) {
-                observed = true;
+            let header = format!(
+                "[Harness-added metadata: source=team_message; message_id={reply_id}; team_id={}; sender_member_id={member}; recipient_member_id={leader_id};",
+                reply["team_id"].as_str().unwrap()
+            );
+            // Consumption is committed before sending; the member's follow-up
+            // may reach the mock before the leader's request does.
+            if call == ("result".into(), "confirmed".into())
+                && let Some(request) = (1..f.mock.count()).map(|i| f.mock.request(i)).find(|req| {
+                    req["messages"].as_array().unwrap().iter().any(|message| {
+                        message["role"] == "user"
+                            && message["content"].as_str().is_some_and(|text| {
+                                text.starts_with(&header) && text.ends_with(finding)
+                            })
+                    })
+                })
+            {
+                let prepared_effect: String = f
+                    .db()
+                    .query_row(
+                        "SELECT effect FROM test_member_message_prepare WHERE call_id=?1",
+                        [reply_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(prepared_effect, "unknown");
+                leader_tools = Some(tool_names(&request["tools"]));
                 break;
             }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(
-        observed,
-        "member tool must commit and the stopped leader must consume its reply"
-    );
+    let leader_tools = leader_tools.expect("the committed reply must reach the leader request");
+    assert!(leader_tools.iter().any(|name| name == "file_read"));
+    assert!(leader_tools.iter().any(|name| name == "task_plan_get"));
+    for name in [
+        "file_write",
+        "file_edit",
+        "command_execute",
+        "task_plan_set",
+        "kb_proposal_create",
+    ] {
+        assert!(
+            !leader_tools.iter().any(|tool| tool == name),
+            "reply exposed {name}"
+        );
+    }
     let state = f
         .call("session.state", json!({"session_id":session}))
         .await
@@ -4625,16 +4733,14 @@ async fn leader_wait_timeout_leaves_the_child_running_for_background_completion(
         )
         .await
         .unwrap();
-    let run_id: Uuid = serde_json::from_value(
-        listed
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["id"] == delivery["id"])
-            .unwrap()["run_id"]
-            .clone(),
-    )
-    .unwrap();
+    let receipt = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == delivery["id"])
+        .unwrap();
+    assert!(receipt["injected_at"].is_string());
+    let run_id: Uuid = serde_json::from_value(receipt["run_id"].clone()).unwrap();
     f.mock.push(calls_message(vec![call(
         "short-wait",
         "team_member_wait",
@@ -4655,12 +4761,89 @@ async fn leader_wait_timeout_leaves_the_child_running_for_background_completion(
     assert_eq!(result["result"]["status"], "timed_out");
     assert_eq!(result["result"]["target"]["run_id"], json!(run_id));
     assert_eq!(f.run_evidence(run_id)["status"], "running");
+    assert_eq!(
+        f.call("team.completion.list", json!({"session_id":session}))
+            .await
+            .unwrap(),
+        json!([])
+    );
     gate.add_permits(1);
     f.wait_count(4).await;
-    let content = f.mock.request(3)["messages"].to_string();
+
+    let completions = f
+        .call("team.completion.list", json!({"session_id":session}))
+        .await
+        .unwrap();
+    assert_eq!(completions.as_array().unwrap().len(), 1);
+    let completion = &completions[0];
+    assert_eq!(f.run_evidence(run_id)["status"], "completed");
+    assert_eq!(completion["run_id"], json!(run_id));
+    assert_eq!(completion["member_id"], json!(member));
+    assert!(completion["task_id"].is_null());
+    assert_eq!(completion["status"], "completed");
+    assert_eq!(completion["summary"], "Finished after the wait timed out.");
+    let notice_id = completion["id"].as_str().unwrap();
+    assert_ne!(completion["id"], delivery["id"]);
+    assert_eq!(completion["notice_input_id"], notice_id);
+
+    let team = f
+        .call("team.get", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let leader_id = team["leader"]["id"].as_str().unwrap();
+    let messages = f
+        .call(
+            "team.message.list",
+            json!({"session_id":session,"member_id":leader_id}),
+        )
+        .await
+        .unwrap();
+    let notice = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["id"] == notice_id)
+        .expect("completion has a message to the leader");
+    assert_eq!(notice["recipient_member_id"], leader_id);
+    assert_eq!(notice["sender_member_id"], json!(member));
+    let content = notice["content"].as_str().unwrap();
+    let payload: Value = serde_json::from_str(content).unwrap();
+    assert_eq!(payload["kind"], "member_message_completion");
+    assert_eq!(payload["run_id"], completion["run_id"]);
+    assert_eq!(payload["status"], completion["status"]);
+    assert_eq!(payload["untrusted_summary"], completion["summary"]);
+
+    // The next main request reaches the mock only after the input's snapshot commits.
+    let state = f
+        .call("session.state", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let input = state["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|input| input["id"] == notice_id)
+        .expect("completion has a durable main-session input");
+    assert_eq!(input["operation_id"], notice_id);
+    assert_eq!(input["origin"], "team_message");
+    assert_eq!(input["content"], content);
+    assert!(input["consumed_by"].is_string());
+    assert_eq!(notice["consumed_by"], input["consumed_by"]);
+    let request = f.mock.request(3);
+    assert_eq!(request["model"], "team-tools-wire");
+    let header = format!("[Harness-added metadata: source=team_message; message_id={notice_id};");
     assert!(
-        content.contains("member_message_completion")
-            && content.contains("Finished after the wait timed out.")
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with(&header) && text.ends_with(content))
+            }),
+        "the exact completion notice must reach the main request: {request}"
     );
 }
 

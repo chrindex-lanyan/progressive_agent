@@ -440,6 +440,120 @@ fn unsupported_content_tools_and_roles_are_not_silently_projected() {
     );
 }
 
+#[tokio::test]
+async fn raw_chat_rejects_modified_settings_and_noncanonical_payloads_before_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = local_client(format!("http://{}/v1", listener.local_addr().unwrap()));
+    let history = [
+        json!({"role":"user", "content":"test"}),
+        json!({"role":"assistant", "content":null, "reasoning_content":" \nkeep\t ", "tool_calls":[call("one")]}),
+        json!({"role":"tool", "content":"done", "tool_call_id":"one"}),
+    ];
+    let body = client.build_request(&history, &tools()).unwrap();
+    let noncanonical = "noncanonical_request_body";
+    for (pointer, key, replacement, code) in [
+        ("", "model", Some(json!("another-model")), noncanonical),
+        ("", "max_tokens", Some(json!(256)), noncanonical),
+        (
+            "",
+            "thinking",
+            Some(json!({"type":"disabled"})),
+            noncanonical,
+        ),
+        (
+            "",
+            "stream_options",
+            Some(json!({"include_usage":false})),
+            noncanonical,
+        ),
+        ("", "extra", Some(Value::Null), noncanonical),
+        ("", "tools", Some(json!([])), noncanonical),
+        (
+            "/messages/0",
+            "usage",
+            Some(json!({"total_tokens":1})),
+            noncanonical,
+        ),
+        ("/messages/0", "tool_calls", Some(Value::Null), noncanonical),
+        ("/messages/1", "content", None, noncanonical),
+        (
+            "/messages/1/tool_calls/0",
+            "index",
+            Some(json!(0)),
+            noncanonical,
+        ),
+        (
+            "/messages/1/tool_calls/0/function",
+            "extra",
+            Some(Value::Null),
+            noncanonical,
+        ),
+        (
+            "/messages/1/tool_calls/0/function",
+            "arguments",
+            Some(json!({})),
+            "arguments_must_be_string",
+        ),
+        (
+            "/messages/1",
+            "reasoning_content",
+            Some(Value::Null),
+            "incompatible_history_missing_reasoning",
+        ),
+        (
+            "/messages/2",
+            "tool_call_id",
+            Some(json!("orphan")),
+            "orphan_or_duplicate_tool_result",
+        ),
+        (
+            "/tools/0/function",
+            "strict",
+            Some(json!(true)),
+            "unknown_tool_definition_field",
+        ),
+    ] {
+        let mut changed = body.clone();
+        let object = changed
+            .pointer_mut(pointer)
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        if let Some(value) = replacement {
+            object.insert(key.into(), value);
+        } else {
+            object.remove(key);
+        }
+        let error = client
+            .complete(changed, CancellationToken::new(), None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), code, "{pointer}/{key}");
+    }
+    let other = client
+        .with_generation_config(ProviderConfig {
+            thinking: Some(false),
+            reasoning_effort: Some("none".into()),
+            ..client.config.clone()
+        })
+        .unwrap();
+    let auxiliary = other.build_request(&history, &tools()).unwrap();
+    assert_eq!(other.validate_body(&body).unwrap_err().code(), noncanonical);
+    let gate = || Err(ProviderError::admission_refused());
+    let error = other
+        .complete_with_admission(auxiliary, CancellationToken::new(), None, Some(&gate))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), "model_admission_refused");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
 #[test]
 fn interleaved_calls_keep_full_identities_and_exact_raw_arguments() {
     let mut collector = Collector::new(Profile::DeepSeek);
@@ -813,6 +927,18 @@ fn in_band_errors_and_events_are_never_assistant_text() {
     assert_eq!(error.code(), "provider_error_event");
     let mut collector = Collector::new(Profile::DeepSeek);
     finish(&mut collector, "stop");
+    let late_error = consume_events(
+        &mut collector,
+        vec![SseEvent {
+            event: Some("error".into()),
+            data: json!({"error":{"code":"server_error"}}).to_string(),
+        }],
+        None,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(late_error.code(), "provider_error_event");
+    assert!(!late_error.is_retryable());
     assert_eq!(
         collector.data("[DONE]").err().unwrap().code(),
         "data_after_done"
@@ -865,18 +991,24 @@ async fn serve_once(
     body: Vec<u8>,
     extra_headers: &str,
 ) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
+    let header = format!(
+        "HTTP/1.1 {status} Mock\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
+        body.len()
+    );
+    serve_http_once(header, body).await
+}
+
+async fn serve_http_once(
+    header: String,
+    body: Vec<u8>,
+) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let extra_headers = extra_headers.to_owned();
     let handle = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let request = read_request(&mut socket).await;
-        let header = format!(
-            "HTTP/1.1 {status} Mock\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
-            body.len()
-        );
         socket.write_all(header.as_bytes()).await.unwrap();
-        // HTTP error callers intentionally drop without consuming the body.
+        // Some callers drop the response without consuming the entire body.
         let _ = socket.write_all(&body).await;
         request
     });
@@ -924,20 +1056,43 @@ fn local_client(base_url: String) -> ChatClient {
 
 #[tokio::test]
 async fn loopback_success_has_one_canonical_post_and_usage_tail() {
-    let bytes = fixture_stream(
+    let mut bytes = b": heartbeat \xFF\r\n".to_vec();
+    bytes.extend(fixture_stream(
         &[
             chunk(json!({ "content": "ok" }), "stop".into()),
             json!({ "choices": [], "usage": { "total_tokens": 0 } }),
         ],
         true,
-    );
+    ));
     let (base, server) = serve_once(200, bytes, "").await;
     let adapter = local_client(base);
-    let body = adapter
-        .build_request(&[json!({ "role": "user", "content": "fixture" })], &[])
-        .unwrap();
+    let content = "图 块".repeat(150_000);
+    let reasoning = " \n original reasoning\t ";
+    let history = [
+        json!({"role":"user", "content":content}),
+        json!({"role":"assistant", "reasoning_content":reasoning, "tool_calls":[call("one")], "usage":{"total_tokens":9}}),
+        json!({"role":"tool", "content":"ok", "tool_call_id":"one", "core_status":"local"}),
+    ];
+    let tools = tools();
+    let body = adapter.build_request(&history, &tools).unwrap();
+    let expected = json!({
+        "model":"deepseek-flash",
+        "messages":[
+            {"role":"user", "content":content},
+            {"role":"assistant", "content":null, "tool_calls":[call("one")], "reasoning_content":reasoning},
+            {"role":"tool", "content":"ok", "tool_call_id":"one"}
+        ],
+        "stream":true, "n":1, "stream_options":{"include_usage":true},
+        "max_tokens":128000, "tools":tools, "tool_choice":"auto"
+    });
+    let expected_bytes = serde_json::to_vec(&expected).unwrap();
+    assert!(expected_bytes.len() > 1024 * 1024);
+    assert!(
+        serde_json::to_vec(&body).unwrap() == expected_bytes,
+        "frozen body differs"
+    );
     let completion = adapter
-        .complete(body.clone(), CancellationToken::new(), None)
+        .complete(body, CancellationToken::new(), None)
         .await
         .unwrap();
     assert_eq!(completion.message["content"], "ok");
@@ -949,18 +1104,24 @@ async fn loopback_success_has_one_canonical_post_and_usage_tail() {
         .position(|part| part == b"\r\n\r\n")
         .unwrap()
         + 4;
-    assert_eq!(
-        serde_json::from_slice::<Value>(&request[end..]).unwrap(),
-        body
+    assert!(
+        request[end..] == expected_bytes,
+        "POST differed from the frozen body"
     );
 }
 
 #[tokio::test]
-async fn loopback_http_errors_and_redirects_are_redacted_without_retry() {
+async fn loopback_http_errors_and_redirects_keep_status_based_diagnostics() {
     for status in [400, 401, 402, 429, 503, 302] {
+        let body = if status == 429 {
+            b"fake-loopback-secret response-private".to_vec()
+        } else {
+            br#"{"error":{"code":"insufficient_quota","message":"fake-loopback-secret response-private"}}"#
+                .to_vec()
+        };
         let (base, server) = serve_once(
             status,
-            b"fake-loopback-secret response-private".to_vec(),
+            body,
             "Location: http://127.0.0.1:1/should-not-follow\r\n",
         )
         .await;
@@ -978,10 +1139,152 @@ async fn loopback_http_errors_and_redirects_are_redacted_without_retry() {
             .unwrap();
         assert_eq!(error.kind(), "http");
         assert_eq!(error.http_status(), Some(status));
+        assert_eq!(error.is_retryable(), matches!(status, 429 | 503));
         assert!(error.partial().is_none());
         let diagnostic = format!("{error} {error:?}");
         assert!(!diagnostic.contains("private") && !diagnostic.contains("secret"));
         server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn loopback_http_429_quota_is_nonretryable_for_all_native_profiles() {
+    for profile in [
+        Profile::OpenAi,
+        Profile::DeepSeek,
+        Profile::OpenAiResponses,
+        Profile::AnthropicMessages,
+    ] {
+        let upstream = if profile == Profile::AnthropicMessages {
+            json!({"type":"error","error":{"type":"quota_exceeded","message":"fixture-private"}})
+        } else {
+            json!({"error":{"code":"insufficient_quota","message":"fixture-private"}})
+        };
+        let (base_url, server) = serve_once(429, upstream.to_string().into_bytes(), "").await;
+        let adapter = ChatClient::new(
+            ProviderConfig {
+                profile,
+                base_url,
+                ..Default::default()
+            },
+            "fixture-key".into(),
+        )
+        .unwrap();
+        let body = adapter
+            .build_request(
+                &[
+                    json!({"role":"system","content":"test instructions"}),
+                    json!({"role":"user","content":"fixture"}),
+                ],
+                &[],
+            )
+            .unwrap();
+        let error = adapter
+            .complete(body, CancellationToken::new(), None)
+            .await
+            .err()
+            .unwrap();
+        server.await.unwrap();
+        assert!(!error.is_retryable(), "{profile:?}: {error}");
+        assert_eq!(error.code(), "http_status");
+        assert_eq!(error.http_status(), Some(429));
+        assert!(error.partial().is_none());
+        assert!(!format!("{error} {error:?}").contains("fixture-private"));
+    }
+}
+
+#[tokio::test]
+async fn loopback_http_429_quota_requires_complete_json_within_four_kib() {
+    let quota = br#"{"type":"quota_exceeded"}"#;
+    let mut at_limit = quota.to_vec();
+    at_limit.resize(4096, b' ');
+    let above_limit = [at_limit.as_slice(), b" "].concat();
+    let chunked = [
+        b"1000\r\n".as_slice(),
+        &at_limit,
+        b"\r\n1\r\n \r\n0\r\n\r\n",
+    ]
+    .concat();
+    for (name, bytes, headers, retryable) in [
+        ("at limit", at_limit, "Content-Length: 4096\r\n", false),
+        ("over limit", above_limit, "Content-Length: 4097\r\n", true),
+        (
+            "over limit without a declared length",
+            chunked,
+            "Transfer-Encoding: chunked\r\n",
+            true,
+        ),
+        (
+            "truncated after a valid prefix",
+            quota.to_vec(),
+            "Content-Length: 128\r\n",
+            true,
+        ),
+        (
+            "invalid JSON",
+            br#"{"type":"quota_exceeded""#.to_vec(),
+            "",
+            true,
+        ),
+        (
+            "unknown error",
+            br#"{"error":{"code":"other","message":"quota_exceeded"}}"#.to_vec(),
+            "",
+            true,
+        ),
+    ] {
+        let (base, server) = serve_http_once(
+            format!("HTTP/1.1 429 Mock\r\nConnection: close\r\n{headers}\r\n"),
+            bytes,
+        )
+        .await;
+        let adapter = local_client(base);
+        let body = adapter
+            .build_request(&[json!({"role":"user","content":"fixture"})], &[])
+            .unwrap();
+        let error = adapter
+            .complete(body, CancellationToken::new(), None)
+            .await
+            .err()
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(error.http_status(), Some(429), "{name}: {error}");
+        assert_eq!(error.is_retryable(), retryable, "{name}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn http_429_probe_stops_at_idle_deadline_or_cancellation() {
+    for (idle_ms, total_ms, cancelled) in [(25, 5000, false), (5000, 25, false), (5000, 5000, true)]
+    {
+        let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(
+            br#"{"error":{"code":"insufficient_quota"}}"#.to_vec(),
+        )])
+        .chain(futures_util::stream::pending());
+        let response = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(429)
+                .body(reqwest::Body::wrap_stream(chunks))
+                .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_millis(total_ms);
+        let (error, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                biased;
+                inference_http_error(response, &cancel, deadline, Duration::from_millis(idle_ms)),
+                async { if cancelled { cancel.cancel(); } },
+            )
+        })
+        .await
+        .unwrap();
+        if cancelled {
+            assert_eq!(error.kind(), "cancelled");
+            assert!(!error.is_retryable());
+        } else {
+            assert_eq!(error.http_status(), Some(429));
+            assert!(error.is_retryable());
+        }
     }
 }
 
@@ -1138,5 +1441,150 @@ fn retryable_classification_covers_http_and_stream_error_channels() {
             !error.is_retryable(),
             "{label} must not be retryable: {error}"
         );
+    }
+}
+
+#[tokio::test]
+async fn http_400_and_413_structured_context_overflow_maps_without_leaking_body() {
+    for profile in [
+        Profile::OpenAi,
+        Profile::DeepSeek,
+        Profile::OpenAiResponses,
+        Profile::AnthropicMessages,
+    ] {
+        for status in [400u16, 413u16] {
+            let upstream = if profile == Profile::AnthropicMessages {
+                json!({"type":"error","error":{"type":"model_context_window_exceeded","message":"fixture-private"}})
+            } else {
+                json!({"error":{"code":"context_length_exceeded","message":"fixture-private"}})
+            };
+            let (base_url, server) =
+                serve_once(status, upstream.to_string().into_bytes(), "").await;
+            let adapter = ChatClient::new(
+                ProviderConfig {
+                    profile,
+                    base_url,
+                    ..Default::default()
+                },
+                "fixture-key".into(),
+            )
+            .unwrap();
+            let body = adapter
+                .build_request(
+                    &[
+                        json!({"role":"system","content":"sys"}),
+                        json!({"role":"user","content":"hi"}),
+                    ],
+                    &[],
+                )
+                .unwrap();
+            let error = adapter
+                .complete(body, CancellationToken::new(), None)
+                .await
+                .err()
+                .unwrap();
+            server.await.unwrap();
+            assert_eq!(error.kind(), "context", "{profile:?} {status}");
+            assert_eq!(
+                error.code(),
+                "context_window_exceeded",
+                "{profile:?} {status}"
+            );
+            assert_eq!(error.http_status(), Some(status));
+            assert!(!error.is_retryable());
+            let diagnostic = format!("{error} {error:?}");
+            assert!(!diagnostic.contains("private"));
+        }
+    }
+
+    // Free-form messages without a structured overflow code and empty 413 bodies
+    // must remain generic HTTP status failures.
+    for (status, payload) in [
+        (
+            400u16,
+            br#"{"error":{"type":"invalid_request_error","message":"prompt is too long: context_length_exceeded"}}"#.to_vec(),
+        ),
+        (413u16, Vec::new()),
+    ] {
+        let (base_url, server) = serve_once(status, payload, "").await;
+        let adapter = local_client(base_url);
+        let body = adapter
+            .build_request(&[json!({"role":"user","content":"hi"})], &[])
+            .unwrap();
+        let error = adapter
+            .complete(body, CancellationToken::new(), None)
+            .await
+            .err()
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(error.kind(), "http");
+        assert_eq!(error.code(), "http_status");
+        assert_eq!(error.http_status(), Some(status));
+        assert!(!error.is_retryable());
+    }
+
+    // Auth error bodies (401/403) must never be read even if the body hangs.
+    for status in [401u16, 403u16] {
+        let chunks = futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>();
+        let response = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(status)
+                .body(reqwest::Body::wrap_stream(chunks))
+                .unwrap(),
+        );
+        let error = tokio::time::timeout(
+            Duration::from_millis(200),
+            inference_http_error(
+                response,
+                &CancellationToken::new(),
+                Instant::now() + Duration::from_secs(5),
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("401/403 must not read response body");
+        assert_eq!(error.kind(), "http");
+        assert_eq!(error.code(), "http_status");
+        assert_eq!(error.http_status(), Some(status));
+    }
+
+    // Oversized 400/413 bodies (> 4 KiB) must fall back to plain http_status,
+    // and 429 with context_length_exceeded must not classify as context overflow.
+    let huge_400 = format!(
+        "{{\"error\":{{\"code\":\"context_length_exceeded\",\"pad\":\"{}\"}}}}",
+        "x".repeat(4200)
+    )
+    .into_bytes();
+    for (status, payload, expected_retryable) in [
+        (400u16, huge_400.clone(), false),
+        (413u16, huge_400, false),
+        (
+            429u16,
+            br#"{"error":{"code":"context_length_exceeded","message":"fixture-private"}}"#.to_vec(),
+            true,
+        ),
+    ] {
+        let (base_url, server) = serve_once(status, payload, "").await;
+        let adapter = local_client(base_url);
+        let body = adapter
+            .build_request(&[json!({"role":"user","content":"hi"})], &[])
+            .unwrap();
+        let error = adapter
+            .complete(body, CancellationToken::new(), None)
+            .await
+            .err()
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(error.kind(), "http");
+        assert_eq!(error.code(), "http_status");
+        assert_eq!(error.http_status(), Some(status));
+        assert_eq!(error.is_retryable(), expected_retryable);
+    }
+
+    for code in ["context_length_exceeded", "model_context_window_exceeded"] {
+        let error = classify_provider_error(Some(code), "provider_error");
+        assert_eq!(error.kind(), "context");
+        assert_eq!(error.code(), "context_window_exceeded");
+        assert!(!error.is_retryable());
     }
 }

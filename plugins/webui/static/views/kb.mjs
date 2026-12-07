@@ -5,7 +5,7 @@ import {formatLocalTime} from '../time.mjs';
 import {appendReadSummary} from './kb-read-summary.mjs';
 import {createReviewTextPages} from './kb-review-text.mjs';
 import {createReviewRelations} from './kb-review-relations.mjs';
-import {operationId,eligibility} from '../state.mjs';
+import {operationId,eligibility,hostKbOnly,kbSupported,KB_MERGE} from '../state.mjs';
 import {sha256} from '../sha256.mjs';
 import {$,status,option} from './dom.mjs';
 import {parseGrantHistory,renderGrantHistory} from './grant-history.mjs';
@@ -22,13 +22,9 @@ import {validSourcePolicy,sameSourcePolicy,validSourcePreview,sourcePolicyText} 
 import {createMergeWorkspaceSource,MERGE_SOURCES,MERGE_SOURCE_ITEMS} from './kb-merge-workspace.mjs';
 import {createKbOrganization,ORGANIZATION_CAPABILITIES} from './kb-organization.mjs';
 
-export const KB_CAPABILITIES = Object.freeze([
-  'kb.observe', 'kb.categories', 'kb.tags', 'kb.items', 'kb.evidence',
-  'kb.relations', 'kb.revisions', 'kb.search', 'grant.manage',
-]);
+export {KB_CAPABILITIES,KB_MERGE,kbSupported} from '../state.mjs';
 export const KB_REVIEW_READ = 'kb.proposals';
 export const KB_REVIEW_WRITE = 'kb.review';
-export const KB_MERGE = 'kb.merge';
 export const KB_MERGE_APPLY = 'kb.merge.apply';
 export const KB_SCOPE_ARCHIVE = 'kb.scope.archive';
 export const KB_AUDIT_ACTOR_FILTER = 'kb.audit.actor_filter';
@@ -43,6 +39,8 @@ const EVIDENCE_KINDS = Object.freeze(['file', 'url', 'session', 'tool_output', '
 const RELATION_TYPES = Object.freeze(['causal', 'composition', 'dependency', 'association', 'evolution']);
 const RELATION_DIRECTIONS = Object.freeze(['forward', 'reverse', 'bidirectional']);
 const DEFAULT_RELATION_CONFIDENCE = 0.5;
+const shortNumber = new Intl.NumberFormat('zh-CN', {maximumSignificantDigits:4, useGrouping:false});
+function percentage(value) { return Number.isFinite(value) ? shortNumber.format(value) + '%' : '—'; }
 function text(value, fallback = '') { return typeof value === 'string' ? value : value === undefined || value === null ? fallback : String(value); }
 function plain(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
 function list(value) { return Array.isArray(value) ? value : []; }
@@ -71,12 +69,9 @@ function confidenceDelta(value) {
   return (value > 0 ? '+' : '') + confidenceFixed(value) + (value > 0 ? '（上升）' : '（下降）');
 }
 
-export function kbSupported(state) {
-  return !!state?.authenticated && KB_CAPABILITIES.every(cap => state.capabilities?.has(cap));
-}
-
 export function createKbView(state, {rpc, onStatus = (value, kind) => status('settings-kb-status', value, kind)} = {}) {
-  let scope = 'workspace', summary = null, categories = [], tags = [], items = [], searchHits = [];
+  const initialScope = () => 'global';
+  let scope = initialScope(), summary = null, categories = [], tags = [], items = [], searchHits = [];
   let selected = null, grants = [], loaded = false, busy = null, sequence = 0;
   let authorityGeneration = 0, grantRequest = 0, grantAction = 0;
   let authorityConnection = state.connectionEpoch;
@@ -145,6 +140,8 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   let archiveCapabilitySignature = state.capabilities?.has?.(KB_SCOPE_ARCHIVE) ? '1' : '0';
   const setStatus = (value, kind) => onStatus(value, kind);
   const transport = rpc;
+  const call = (method, params) => hostKbOnly(state)
+    ? transport.host('workbench.' + method, params) : transport.call(method, params);
   // Responses received under an obsolete client/connection or revoked read
   // authority must not repopulate any KB surface, including merge/export.
   rpc = {...transport, call(method, params = {}) {
@@ -153,12 +150,12 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     const knowledge = method.startsWith('kb.');
     const global = params.scope === 'global' || method.startsWith('kb.merge.')
       || (method.startsWith('kb.export.') && selectedScope === 'global');
-    if (!global) return transport.call(method, params);
+    if (!global) return call(method, params);
     const stillCurrent = () => state.authenticated && connection === state.connectionEpoch
       && epoch === state.epoch && session === (state.session?.id ?? null) && selectedScope === scope
       && (!global || (generation === authorityGeneration && sourceGeneration === sourceAuthorityGeneration));
     return (async () => { try {
-      const result = await transport.call(method, params);
+      const result = await call(method, params);
       if (knowledge && !stillCurrent()) throw Error('授权或上下文已变化；旧响应已丢弃。已发出的写入须显式对账');
       return result;
     } catch (error) {
@@ -499,6 +496,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     renderSelect('settings-kb-grant-select', grants.map(g => [g.grant_id, (g.scope === 'write' ? '写入' : '读取') + ' · ' + g.grant_id.slice(0, 8)]), grants.some(g => g.grant_id === selectedGrant) ? selectedGrant : '', '选择 grant');
   }
   function renderSummary() {
+    setHidden('settings-kb-summary', !summary && busy === 'load');
     if (!summary) { setText('settings-kb-summary', '尚未读取。'); return; }
     const c = plain(summary.counts) ? summary.counts : {};
     const u = plain(summary.usage) ? summary.usage : {};
@@ -507,7 +505,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       + '（active ' + text(c.active_items, '?') + ' / draft ' + text(c.draft_items, '?') + '）'
       + ' · evidence ' + text(c.evidence, '?') + ' · relations ' + text(c.relations, '?')
       + ' · revisions ' + text(c.revisions, '?')
-      + ' · 用量 ' + text(u.used_bytes, '?') + '/' + text(u.limit_bytes, '?') + ' 字节 (' + text(u.percent, '?') + '%)'
+      + ' · 用量 ' + text(u.used_bytes, '?') + '/' + text(u.limit_bytes, '?') + ' 字节 (' + percentage(u.percent) + ')'
       + (summary.archived === true ? ' · 已归档（只读）' : ''));
     const warning = $('settings-kb-warning');
     if (warning) {
@@ -622,6 +620,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       kb_proposal_reason_invalid: '变更原因不能包含 NUL。',
       kb_proposal_digest_mismatch: '候选摘要校验失败；请重新读取提案，不会自动覆盖。',
       kb_scope_archived: '当前知识库已归档，只读；审核写入被拒绝。',
+      kb_item_archived: '目标条目已归档，不能批准。可以拒绝或归档此提案。',
       kb_item_not_found: '目标条目不存在（可能已删除）；请重新读取提案。',
     };
     return messages[code] ?? (String(error?.message ?? error).slice(0, 700) + '；没有自动重试。');
@@ -840,7 +839,8 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   }
   function nextEvidenceUid() { return 'ev' + (++evidenceDraftSeq); }
   function resetEvidenceCandidateDraft(message = '') {
-    evidenceDraftEnabled = false; evidenceDraftRows = []; evidenceDraftDirty = false; evidenceDraftMessage = message;
+    evidenceDraftMessage = evidenceDraftDirty ? message : '';
+    evidenceDraftEnabled = false; evidenceDraftRows = []; evidenceDraftDirty = false;
   }
   function syncEvidenceDraftFromActive(message = '') {
     evidenceDraftRows = evidenceActiveRows().map(ev => ({uid:nextEvidenceUid(), id:ev.id, ...evidenceFields(ev)}));
@@ -1033,7 +1033,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     function rowLine(prefix, row, why = '') {
       const rowKey='evidence/'+(evidenceTextOrdinal++);
       card.append(el(document,'p','hint',prefix+(why?' · '+why:'')+' · id='+text(row.id,'（无 ID）')
-        +' · kind='+text(row.kind)+' · captured='+text(row.captured_at,'（无）')));
+        +' · kind='+text(row.kind)+' · captured='+(formatLocalTime(row.captured_at) ?? text(row.captured_at,'（无）'))));
       for(const field of ['locator','excerpt'])reviewTextPages.append(document,card,rowKey+'/'+field,
         field+'=',text(row[field],'（无）'),{previewLimit:1000,label:'证据 '+prefix+' '+field});
     }
@@ -1081,7 +1081,8 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     relationContextToken++; relationEndpointCache.clear(); relationEndpointPending.clear();
   }
   function resetRelationCandidateDraft(message = '') {
-    relationDraftEnabled = false; relationDraftRows = []; relationDraftDirty = false; relationDraftMessage = message;
+    relationDraftMessage = relationDraftDirty ? message : '';
+    relationDraftEnabled = false; relationDraftRows = []; relationDraftDirty = false;
     relationCollectionReady = false; relationCollectionLoading = false; relationCollectionError = '';
     resetRelationEndpointCache();
   }
@@ -2826,7 +2827,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
         const li = el(document, 'li', 'card');
         li.append(el(document, 'strong', '', text(ev.kind) + ' · ' + text(ev.locator)));
         if (ev.excerpt) li.append(el(document, 'p', '', ev.excerpt));
-        li.append(el(document, 'p', 'hint', 'id：' + ev.id + ' · captured：' + text(ev.captured_at)));
+        li.append(el(document, 'p', 'hint', 'id：' + ev.id + ' · captured：' + (formatLocalTime(ev.captured_at) ?? text(ev.captured_at))));
         const remove = el(document, 'button', 'danger', '移除 evidence');
         remove.type = 'button'; remove.disabled = archived();
         remove.onclick = () => { if (archiveBlocked()) return; void removeEvidence(ev.id); };
@@ -3898,7 +3899,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
         + '，成员 ' + text(busyValue.active_members, '?') + '，派发 ' + text(busyValue.active_dispatches, '?')
         + '，后台作业 ' + text(busyValue.active_jobs, '?') + '；生成和应用计划时重新检查） · capacity '
         + text(capacity.used_bytes, '?') + '/' + text(capacity.limit_bytes, '?') + ' 字节 ('
-        + text(capacity.percent, '?') + '%)' + actionText);
+        + percentage(capacity.percent) + ')' + actionText);
     } else setText('settings-kb-merge-preview-meta', '尚未 preview active workspace。');
     if (mergePlan) {
       const target = plain(mergePlan.target_snapshot) ? mergePlan.target_snapshot : {};
@@ -4553,7 +4554,8 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       if (hit.archived) li.append(el(document, 'span', 'badge', '已归档'));
       li.append(el(document, 'p', '', hit.snippet));
       appendReadSummary(document, li, hit, {relations:true});
-      li.append(el(document, 'p', 'hint', 'id：' + hit.id + ' · score ' + text(hit.score) + ' · tags ' + list(hit.tags).join('、')));
+      const score = Number.isFinite(hit.score) ? shortNumber.format(hit.score) : '—';
+      li.append(el(document, 'p', 'hint', 'id：' + hit.id + ' · score ' + score + ' · tags ' + list(hit.tags).join('、')));
       const open = el(document, 'button', '', '打开条目');
       open.type = 'button'; open.onclick = () => void selectItem(hit.id);
       li.append(open);
@@ -4562,6 +4564,8 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     }
   }
   function render() {
+    const scopeField = $('settings-kb-scope');
+    if (scopeField) { scopeField.value = scope; scopeField.disabled = hostKbOnly(state); }
     renderSummary(); renderGrants(); renderCategories(); renderTags(); renderItems(); renderDetail(); renderEvidenceCandidate(); renderRelationCandidate(); renderSearch(); renderReview(); renderAudit(); renderGraph(); renderMerge(); renderArchive();
     kbExport.render();
     renderItemPagination(); renderSearchPagination();
@@ -4602,6 +4606,11 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       'settings-kb-proposal-reason', 'settings-kb-review-reject-reason']) {
       const node = $(id); if (node) node.disabled = readOnly;
     }
+    if (hostKbOnly(state)) {
+      for (const id of ['settings-kb-item-import', 'settings-kb-item-import-btn']) {
+        const field = $(id); if (field) field.disabled = true;
+      }
+    }
     renderGrantControls();
   }
   function renderGrantControls() {
@@ -4636,7 +4645,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     const expectedScope = scope, expectedSession = state.session?.id ?? null;
     const request = ++reviewSequence;
     reviewBusy = 'proposals'; renderReview();
-    if (!quiet) setStatus('正在读取 ' + scope + ' 提案队列… 不会自动重试');
+    if (!quiet) setStatus('正在读取 ' + scope + ' 提案队列…');
     try {
       const result = await rpc.call('kb.proposal.list', proposalListParams());
       if (!reviewCurrent(request, expectedScope, expectedSession)) return false;
@@ -4662,7 +4671,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     const previousId = selectedProposal?.id ?? null;
     const expectedScope = scope, expectedSession = state.session?.id ?? null;
     const request = ++reviewSequence;
-    reviewBusy = 'detail'; renderReview(); setStatus('正在读取提案… 不会自动重试');
+    reviewBusy = 'detail'; renderReview(); setStatus('正在读取提案…');
     try {
       const result = await rpc.call('kb.proposal.get', {scope:expectedScope, proposal_id:id, ...recordArchiveParams(true)});
       if (!reviewCurrent(request, expectedScope, expectedSession)) return false;
@@ -5088,7 +5097,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   async function load() {
     if (!kbSupported(state)) { setStatus('服务端未声明完整知识库能力。', 'is-error'); return false; }
     if (busy) return false;
-    busy = 'load'; render(); setStatus('正在读取 ' + scope + ' 知识库… 不会自动重试');
+    busy = 'load'; render(); setStatus('正在读取 ' + scope + ' 知识库…');
     const request = ++sequence;
     const expectedScope = scope, expectedSession = state.session?.id ?? null;
     try {
@@ -5130,10 +5139,10 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       if (current(request)) { busy = null; render(); }
     }
   }
-  function clearItemDrafts(message) {
-    resetGraphState(message);
-    resetEvidenceCandidateDraft(message);
-    resetRelationCandidateDraft(message);
+  function clearItemDrafts(reason) {
+    resetGraphState(reason + '。');
+    resetEvidenceCandidateDraft(reason + '；证据草稿已清空，需重新显式启用。');
+    resetRelationCandidateDraft(reason + '；关系草稿已清空，需重新显式启用。');
   }
   function selectionCurrent(request, expectedScope, expectedSession, id) {
     return request === selectionSequence && scope === expectedScope
@@ -5146,7 +5155,10 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     resetRevisionPager(); resetIncidentPager('正在读取条目…');
     const historyRequest = revisionSequence, request = ++selectionSequence, authority = historyContextKey();
     const expectedScope = scope, expectedSession = state.session?.id ?? null;
-    if ((selected?.id ?? null) !== id) clearItemDrafts('选中条目已变化；证据/关系草稿已清空，需重新显式启用。');
+    const targetChanged = (selected?.id ?? null) !== id;
+    if (targetChanged) clearItemDrafts('选中条目已变化');
+    const discardedEvidence = targetChanged ? evidenceDraftMessage : '';
+    const discardedRelations = targetChanged ? relationDraftMessage : '';
     renderConfidenceHistory();
     setStatus('正在读取条目…');
     try {
@@ -5158,12 +5170,17 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
           confidenceContext = null; historyItem = null; historyBinding = null; resetRevisionPager();
         }
         incidentContext = null; resetIncidentPager();
-        clearItemDrafts('条目响应 scope/id 校验失败；已选择项和证据/关系草稿已清空，禁止用旧 target+draft 提交。');
+        clearItemDrafts('条目响应 scope/id 校验失败；已清除选择，禁止使用旧条目提交');
         render();
         setStatus('条目读取响应未通过 scope/id 校验；已 fail closed，清除选择与草稿，不会自动重试。', 'is-error');
         return false;
       }
-      if ((selected?.id ?? null) !== id) clearItemDrafts('绑定新条目；证据/关系草稿已清空。');
+      if ((selected?.id ?? null) !== id) {
+        clearItemDrafts('绑定新条目');
+        // Clear any edits made during the read without losing the earlier discard notice.
+        evidenceDraftMessage ||= discardedEvidence;
+        relationDraftMessage ||= discardedRelations;
+      }
       selected = result.item;
       // An independent history choice made after this request remains selected.
       if (historyRequest === revisionSequence) {
@@ -5586,22 +5603,23 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   function clear() {
     authorityGeneration++; grantRequest++; grantAction++; clearGrantHistory();
     clearItemInputs();
-    sequence++; scope = 'workspace'; summary = null; categories = []; tags = []; items = []; searchHits = []; selected = null; confidenceContext = null; historyItem = null; historyBinding = null; incidentContext = null; resetRevisionPager(); resetIncidentPager(); resetAudit('已退出或连接已清空；审计元数据本地状态已清空。', {resetInputs:true}); grants = []; loaded = false; busy = null;
+    sequence++; scope = initialScope(); summary = null; categories = []; tags = []; items = []; searchHits = []; selected = null; confidenceContext = null; historyItem = null; historyBinding = null; incidentContext = null; resetRevisionPager(); resetIncidentPager(); resetAudit('已退出或连接已清空；审计元数据本地状态已清空。', {resetInputs:true}); grants = []; loaded = false; busy = null;
     kbExport.clear();
     itemOffset = 0; itemLimitActual = 0; itemTotal = 0; itemPageSize = '';
     itemCategoryFilter = ''; itemTagFilter = [];
     searchOffset = 0; searchLimitActual = 0; searchTotal = 0; searchPageSize = '';
     searchCategoryFilter = ''; searchTagFilter = [];
     resetReviewState(); reviewActive = false; resetGraphState(); resetMergeState(); resetArchiveState();
-    setValue('settings-kb-scope', 'workspace');
+    setValue('settings-kb-scope', scope);
     for (const id of ['settings-kb-item-filter-category', 'settings-kb-item-tag-filter', 'settings-kb-item-page-size',
       'settings-kb-search-category', 'settings-kb-search-tag-filter', 'settings-kb-search-page-size',
       'settings-kb-search-query']) setValue(id, '');
     render();
   }
-  $('settings-kb-scope') && ($('settings-kb-scope').onchange = () => {
+  function selectScope(nextScope) {
     clearItemInputs();
-    scope = value('settings-kb-scope') === 'global' ? 'global' : 'workspace';
+    scope = hostKbOnly(state) ? 'global' : nextScope;
+    setValue('settings-kb-scope', scope);
     confidenceContext = null; historyItem = null; historyBinding = null;
     incidentContext = null;
     resetRevisionPager(); resetIncidentPager();
@@ -5613,7 +5631,11 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     resetArchiveState();
     if (typeof busy === 'string' && (busy.startsWith('relation-delete:') || busy === 'scope-archive')) busy = null;
     resetMergeState('scope 已变化；merge 本地 preview/plan/job 与模式已清空，需重新读取。');
-    render(); void load();
+    render();
+  }
+  $('settings-kb-scope') && ($('settings-kb-scope').onchange = () => {
+    selectScope(value('settings-kb-scope') === 'global' ? 'global' : 'workspace');
+    void load();
   });
   $('settings-kb-refresh') && ($('settings-kb-refresh').onclick = () => void load());
   $('settings-kb-archive') && ($('settings-kb-archive').onclick = () => void changeArchive('archive'));
@@ -5667,7 +5689,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       busy = null;
       if (proposal) { resetProposalDetail(); await loadProposals({reset:true}); }
       else { selected = null; confidenceContext = null; historyItem = null; historyBinding = null; incidentContext = null;
-        resetRevisionPager(); resetIncidentPager(); clearItemDrafts('条目已归档。');
+        resetRevisionPager(); resetIncidentPager(); clearItemDrafts('条目已归档');
         itemOffset = 0; searchHits = []; searchTotal = 0; searchOffset = 0; await reloadItems({reset:true}); }
       if (applicable()) setStatus('已归档。可在归档筛选中查询。', 'is-ok');
     } catch (error) {
@@ -5684,7 +5706,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     ++selectionSequence; ++reviewSequence;
     selected = null; resetProposalDetail();
     confidenceContext = null; historyItem = null; historyBinding = null; incidentContext = null;
-    resetRevisionPager(); resetIncidentPager(); clearItemDrafts('归档筛选已变化。');
+    resetRevisionPager(); resetIncidentPager(); clearItemDrafts('归档筛选已变化');
     itemOffset = 0; searchOffset = 0; searchHits = []; searchTotal = 0;
     await reloadItems({reset:true});
     if (proposalReadSupported()) await loadProposals({reset:true});
@@ -5896,7 +5918,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   $('settings-kb-grant-write') && ($('settings-kb-grant-write').onclick = () => void grant(['read', 'write']));
   $('settings-kb-grant-revoke') && ($('settings-kb-grant-revoke').onclick = () => void revoke());
   $('settings-kb-item-filter') && ($('settings-kb-item-filter').onchange = () => void selectItem(value('settings-kb-item-filter')));
-  return {render, load, clear, selectItem, selectHistory, syncSession, revisionDetail, loadGraph, noteGrantRevoked, reconcileGrants, refreshGrants, loadIncidentPage, incidentPageNext, loadRevisionPage, moveRevisionPage,
+  return {render, load, clear, selectScope, selectItem, selectHistory, syncSession, revisionDetail, loadGraph, noteGrantRevoked, reconcileGrants, refreshGrants, loadIncidentPage, incidentPageNext, loadRevisionPage, moveRevisionPage,
     loadAuditPage, readAuditPage, refreshAuditPage, auditPagePrev, auditPageNext, auditPageSizeChanged,
     openAuditDetail, reloadAuditDetail, auditDetail:() => auditDetail,
     auditState: () => ({page:auditPage, attempt:auditAttempt, busy:auditBusy, status:auditStatus,
@@ -6186,7 +6208,7 @@ export function createKbExportView(state, {rpc, getScope = () => 'workspace',
     }
     if (busy) return false;
     const expectedScope = scopeNow(), expectedSession = sessionNow(), request = ++sequence;
-    busy = 'options'; render(); setStatus('正在读取导出选项… 不会自动重试');
+    busy = 'options'; render(); setStatus('正在读取导出选项…');
     try {
       const result = await rpc.call('kb.export.options', {scope:expectedScope});
       if (!current(request, expectedScope, expectedSession)) return false;

@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createState} from '../../static/state.mjs';
+import {createState,INGRESS_CAPABILITIES,ingressSupported,ingressOperationSupported} from '../../static/state.mjs';
 import {
-  INGRESS_CAPABILITIES, ingressSupported, ingressOperationSupported,
   fromIngressResponse, ingressDraftFrom, ingressEnvFromText,
   ingressPayload, validateIngressPayload, createIngressView,
 } from '../../static/views/harness-settings.mjs';
@@ -291,4 +290,23 @@ test('ingress save and reset require explicit restart/execution-surface confirma
   assert.match(messages[0], /扩大执行面/);
   assert.match(messages[0], /需重启 Core/);
   assert.match(messages[1], /重启 Core/);
+});
+
+test('a scoped reply cannot repopulate the ingress form after switching workspaces before render', async t => {
+  const write = Promise.withResolvers();
+  const f = fixture(t, {handler: method => method === 'ingress.settings.save' ? write.promise : clone(getResult)});
+  f.state.workbench = true; f.state.workspaceId = 'workspace-a';
+  await f.view.load();
+  const pending = f.view.save();
+  f.state.workspaceId = 'workspace-b';
+  write.resolve({...getResult, revision: 11});
+  await pending;
+  assert.equal(f.view.response(), null);
+  assert.equal(f.view.isBusy(), false);
+  assert.equal(f.node('settings-ingress-name').value, '');
+  await f.view.reset();
+  assert.deepEqual(f.calls.map(call => call.method), ['ingress.settings.get', 'ingress.settings.save']);
+  await f.view.load();
+  assert.equal(f.view.response().expected_revision, 0);
+  assert.deepEqual(f.errors, []);
 });

@@ -370,9 +370,14 @@ impl ProviderDefinition {
             base_url: self.base_url.clone(),
             model: model.wire_model.clone(),
             api_key_env: self.api_key_env.clone(),
-            max_output_tokens: model
-                .output_tokens
-                .unwrap_or(model.max_output_tokens.min(DEFAULT_OUTPUT_TOKENS)),
+            max_output_tokens: model.output_tokens.unwrap_or_else(|| {
+                let fallback = model.max_output_tokens.min(DEFAULT_OUTPUT_TOKENS);
+                if model.max_output_source == MaxOutputSource::DefaultFallback {
+                    fallback.min((model.context_window / 4).max(1))
+                } else {
+                    fallback
+                }
+            }),
             max_output_tokens_declared: matches!(
                 model.max_output_source,
                 MaxOutputSource::Declared
@@ -865,7 +870,9 @@ impl ProviderCatalog {
             } else {
                 MaxOutputSource::DefaultFallback
             },
-            output_tokens: Some(config.max_output_tokens),
+            output_tokens: config
+                .max_output_tokens_declared
+                .then_some(config.max_output_tokens),
             responses_dynamic_tools: config.responses_dynamic_tools,
             responses_configuration_updates: config.responses_configuration_updates,
             responses_unencrypted_reasoning_replay: config.responses_unencrypted_reasoning_replay,

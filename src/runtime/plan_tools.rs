@@ -15,11 +15,11 @@ use uuid::Uuid;
 
 use super::RuntimeService;
 use super::state::{CallSlot, Step};
-use crate::storage::ControlFlag;
-use crate::team::{
+use crate::plan::{
     MAX_PLAN_BLOCKED_BYTES, MAX_PLAN_DEPENDENCIES, MAX_PLAN_DETAIL_BYTES, MAX_PLAN_ITEMS,
     MAX_PLAN_TITLE_BYTES,
 };
+use crate::storage::ControlFlag;
 use crate::tools::ToolOutcome;
 use crate::wire::RpcError;
 
@@ -84,7 +84,10 @@ fn add_file_help_tips(tools: &mut [Value]) {
     for tool in tools {
         let tip = match tool["function"]["name"].as_str().map(super::core_tool_name) {
             Some("file.read") => {
-                " For source, request a small start_line/end_line window. If the preview is clipped and next_offset is present, resume with offset=next_offset and limit=end minus next_offset, without line parameters."
+                " The main session can read one ordinary file by its full local path, including a file outside this workspace. For source, request a small start_line/end_line window. If the preview is clipped and next_offset is present, resume with offset=next_offset and limit=end minus next_offset, without line parameters."
+            }
+            Some("document.inspect") => {
+                " The main session can inspect an ordinary document at a known full local path."
             }
             Some("file.list") => " Use this instead of ls to inspect one directory.",
             Some("file.glob") => " Use **/*.rs (not *.rs) to find Rust files recursively.",
@@ -728,7 +731,7 @@ pub(super) fn definitions() -> Vec<Value> {
             "type":"function",
             "function":{
                 "name":"task.plan.set",
-                "description":"Replace the leader's personal plan in full after a CAS check. expected_revision must come from task.plan.get; omitted items are deleted. Preserve an item id to update it, omit id to create a new item. status is pending, in_progress, done, or blocked; depends_on must reference unique ids in this same plan and stay acyclic. A blocked item requires nonempty blocked_reason, waiting_for and unblock_condition (waiting_on is accepted as an input alias); those fields are cleared for non-blocked items. completed_at is server-managed. This does not edit team tasks. Example: {\"expected_revision\":0,\"items\":[{\"title\":\"Inspect workspace\",\"status\":\"pending\"}]}",
+                "description":"Use proactively for multi-step (3+) work: create a plan up front and update statuses as steps start, finish, or block. Replaces the leader's personal plan in full after a CAS check (expected_revision from task.plan.get; omitted items are deleted). Preserve id to update, omit id to add. status: pending|in_progress|done|blocked; depends_on must stay acyclic within this plan. blocked requires nonempty blocked_reason, waiting_for (alias waiting_on), and unblock_condition. Does not edit team tasks. Example: {\"expected_revision\":0,\"items\":[{\"title\":\"Inspect workspace\",\"status\":\"pending\"}]}",
                 "parameters":{
                     "type":"object",
                     "additionalProperties":false,
@@ -771,7 +774,7 @@ struct PlanGetArgs {}
 #[serde(deny_unknown_fields)]
 struct PlanSetArgs {
     expected_revision: u64,
-    items: Vec<crate::team::PlanItemInput>,
+    items: Vec<crate::plan::PlanItemInput>,
 }
 
 pub(super) async fn call_plan_tool(
@@ -835,7 +838,7 @@ pub(super) async fn call_plan_tool(
         execute(runtime, session, run, step, slot, &plan_hash, args).await;
     let layer_failure = outcome.status == "failed";
     let audited_plan = if slot.name == "task.plan.set" && outcome.status == "completed" {
-        serde_json::from_value::<crate::team::Plan>(outcome.result.clone()).ok()
+        serde_json::from_value::<crate::plan::Plan>(outcome.result.clone()).ok()
     } else {
         None
     };
@@ -855,8 +858,8 @@ pub(super) async fn call_plan_tool(
 async fn audit_tasknode(
     runtime: &std::sync::Arc<RuntimeService>,
     session: Uuid,
-    old: Option<&crate::team::Plan>,
-    plan: &crate::team::Plan,
+    old: Option<&crate::plan::Plan>,
+    plan: &crate::plan::Plan,
 ) {
     let mut counts = std::collections::BTreeMap::new();
     counts.insert("total", plan.items.len() as u64);
@@ -1112,7 +1115,7 @@ fn interrupted(code: &str) -> ToolOutcome {
     }
 }
 
-fn success(effect: &str, plan: crate::team::Plan) -> ToolOutcome {
+fn success(effect: &str, plan: crate::plan::Plan) -> ToolOutcome {
     ToolOutcome {
         status: "completed".into(),
         result: serde_json::to_value(plan)

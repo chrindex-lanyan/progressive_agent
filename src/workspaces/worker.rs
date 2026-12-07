@@ -24,13 +24,14 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct Worker {
+    pub(super) pid: u32,
     pub instance_id: Uuid,
     pub bridge: Arc<Bridge>,
     pub reaped: CancellationToken,
     pub registration_slots: Arc<super::Semaphore>,
     registry: Arc<Registry>,
     route_id: Uuid,
-    core_id: Uuid,
+    pub(super) core_id: Uuid,
     connections: tokio::sync::Mutex<HashMap<Uuid, Arc<WorkerClient>>>,
     subscribed: Mutex<HashMap<Uuid, broadcast::Sender<Value>>>,
     max_clients: usize,
@@ -153,6 +154,7 @@ impl Worker {
         }
         let mut child = command.spawn().map_err(|_| invalid_ready())?;
         let mut writer = child.stdin.take().ok_or_else(invalid_ready)?;
+        let pid = child.id().ok_or_else(invalid_ready)?;
         let mut reader = BufReader::new(child.stdout.take().ok_or_else(invalid_ready)?);
         let (output, mut frames) = mpsc::channel::<OutputFrame>(QUEUE_LIMIT);
         let stop = host.stop.child_token();
@@ -256,6 +258,7 @@ impl Worker {
         };
         let _ = startup_guard.disarm();
         let worker = Arc::new(Self {
+            pid,
             instance_id: Uuid::new_v4(),
             bridge,
             reaped,
@@ -404,6 +407,7 @@ impl Worker {
             .request_with_timeout(
                 "workbench.forward",
                 json!(WorkspaceForward {
+                    workspace_id: Some(self.route_id),
                     client_ref: client.reference,
                     request,
                     team_enabled_by_default,
@@ -416,6 +420,16 @@ impl Worker {
             return Err(offline());
         }
         Ok(result)
+    }
+    pub(super) async fn asset_download(
+        &self,
+        client: &WorkerClient,
+        session: Uuid,
+        prior: Option<&Value>,
+        action: Value,
+    ) -> Result<Value, RpcError> {
+        self.registry.verify(&self.registry.get(self.route_id)?)?;
+        self.bridge.request_with_timeout("workbench.worker.asset_download",json!({"client_ref":client.reference,"session_id":session,"prior":prior,"action":action}),super::REQUEST_TIMEOUT).await
     }
     pub async fn reload_settings(&self, provider: bool, harness: bool) -> Result<(), RpcError> {
         if self.bridge.stop.is_cancelled() {

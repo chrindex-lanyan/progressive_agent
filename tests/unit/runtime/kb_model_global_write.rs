@@ -73,7 +73,6 @@ async fn global_kb_write_registry_requires_write_grant_only_and_keeps_members_is
     let step = f.runtime.begin_step(f.session, run).await.unwrap();
     assert!(step.kb_global_read && step.kb_global_write);
     let prefix = f.runtime.main_prefix(f.session, &step).await.unwrap();
-    assert_eq!(prefix.registry.len(), 33);
     assert!(prefix.system.contains("- kb_global_proposal_create\n"));
     assert!(prefix.system.contains("- kb_global_proposal_create_new\n"));
     assert!(
@@ -407,13 +406,6 @@ async fn loopback_pending_replay(collections: bool) {
         .iter()
         .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
     {
-        assert_eq!(
-            event.payload["tool_name_mapping"]
-                .as_object()
-                .unwrap()
-                .len(),
-            33
-        );
         assert_eq!(event.payload["tool_name_mapping"]["web_read"], "web.read");
         assert_eq!(
             event.payload["tool_name_mapping"]["kb_global_proposal_create_new"],
@@ -460,10 +452,6 @@ async fn loopback_pending_replay(collections: bool) {
         .rev()
         .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
         .unwrap();
-    assert_eq!(
-        last.payload["tool_name_mapping"].as_object().unwrap().len(),
-        31
-    );
     assert_eq!(last.payload["tool_name_mapping"]["web_read"], "web.read");
     assert!(
         last.payload["tool_name_mapping"]

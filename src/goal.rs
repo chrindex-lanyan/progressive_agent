@@ -168,6 +168,22 @@ impl Goal {
         })
     }
 
+    pub(crate) fn preempt_round(&self, admitted: &Goal) -> Result<Option<Self>> {
+        // Only the current run can start an automatic round. Preserve a concurrent
+        // edit or pause on the same goal and leave a replacement goal alone.
+        if self.id != admitted.id
+            || self.rounds_started != admitted.rounds_started
+            || self.phase == Phase::Exhausted
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            revision: self.next_revision()?,
+            rounds_started: admitted.rounds_started - 1,
+            ..self.clone()
+        }))
+    }
+
     /// Called only at the idle boundary after the budget has been consumed.
     pub(crate) fn exhaust(&self) -> Result<Self> {
         if self.phase != Phase::Active || self.rounds_started != self.max_rounds {

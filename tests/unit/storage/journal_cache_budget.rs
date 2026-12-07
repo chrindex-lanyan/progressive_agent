@@ -129,11 +129,18 @@ fn journal_cache_exact_budget_admits_and_one_byte_less_bypasses() {
     store.journal_cache_max_bytes = bytes - 1;
     assert!(!restore(&mut store, entry));
     assert_eq!(accounted(&store), 0);
-    assert_eq!(store.events(session, 0, 1000).unwrap().len(), 2);
+    assert!(
+        fs::metadata(store.journal_path(session)).unwrap().len()
+            < store.journal_cache_max_bytes as u64
+    );
+    let measured = store.journal_cache_measured_events;
+    append_audit(&mut store, session, "after rejected cache admission");
+    assert_eq!(store.journal_cache_measured_events, measured);
+    assert_eq!(store.events(session, 0, 1000).unwrap().len(), 3);
 }
 
 #[test]
-fn journal_cache_zero_and_tiny_budgets_verify_every_append_in_all_open_paths() {
+fn journal_cache_zero_and_tiny_budgets_keep_bodies_uncached_in_all_open_paths() {
     for budget in [0, 1] {
         for mode in ["standalone", "default", "fixed"] {
             let temp = tempfile::tempdir().unwrap();
@@ -159,7 +166,12 @@ fn journal_cache_zero_and_tiny_budgets_verify_every_append_in_all_open_paths() {
             let first = append_audit(&mut store, session, "one");
             append_audit(&mut store, session, "two");
             retry(&mut store, &first);
-            assert_eq!(store.journal_full_scan_count(), 3);
+            // A positive budget can reuse the verified prefix for the second append.
+            // Both modes reread the old event when retrying its identity.
+            assert_eq!(
+                store.journal_full_scan_count(),
+                if budget == 0 { 3 } else { 2 }
+            );
             assert_eq!(accounted(&store), 0);
             if budget == 0 {
                 assert_eq!(store.journal_cache_measured_events, 0);

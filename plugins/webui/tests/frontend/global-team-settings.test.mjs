@@ -1,9 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createRpc} from '../../static/rpc.mjs';
-import {createState} from '../../static/state.mjs';
+import {createState,HARNESS_CAPABILITIES} from '../../static/state.mjs';
 import {createSettingsView, SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
-import {HARNESS_CAPABILITIES} from '../../static/views/harness-settings.mjs';
 import {Node} from './fake-dom.mjs';
 
 const get = 'workbench.settings.get', save = 'workbench.settings.save';
@@ -479,8 +478,7 @@ test('host global capabilities unlock provider, harness, ingress and system with
   assert.equal(providerSave?.params?.expected_revision, 'rev-1');
   assert.equal(providerSave?.params?.catalog?.providers?.openai?.name, 'OpenAI Global');
   // Runtime tab loads & saves via workbench.harness.settings.*; session skills button stays disabled with calm hint.
-  f.view.selectTab('runtime');
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await f.view.selectTab('runtime');
   assert.equal(f.node('settings-skills-loaded-refresh').disabled, true);
   assert.match(f.node('settings-skills-loaded-note').textContent, /先在左侧打开工作区/);
   f.node('settings-runtime-edit-toggle').onclick();
@@ -491,16 +489,13 @@ test('host global capabilities unlock provider, harness, ingress and system with
   assert.equal(harnessSave?.params?.expected_revision, 2);
   assert.equal(harnessSave?.params?.settings?.runtime?.max_steps, 40);
   // System tab displays "未打开工作区" when workspace_dir is null.
-  f.view.selectTab('system');
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await f.view.selectTab('system');
   assert.equal(f.node('settings-system-workspace-dir').textContent, '未打开工作区');
   // Tools tab discovers executors via workbench.tool.executors.discover.
-  f.view.selectTab('tools');
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await f.view.selectTab('tools');
   assert.ok(f.requests.some(r => r.method === 'workbench.tool.executors.discover'));
   // Ingress tab loads & saves via workbench.ingress.settings.* while keeping live restart hidden/disabled.
-  f.view.selectTab('ingress');
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await f.view.selectTab('ingress');
   assert.equal(f.node('settings-plugin-status-restart').hidden, true);
   assert.equal(f.node('settings-plugin-status-restart').disabled, true);
   assert.equal(f.node('settings-plugin-status-note').textContent, '工作台模式下仅管理全局插件启动配置；实时插件状态与热重启仅在独立 Core 模式提供。');

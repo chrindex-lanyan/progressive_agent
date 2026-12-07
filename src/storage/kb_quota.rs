@@ -1,6 +1,7 @@
 //! Per-scope accounting for KB tables in the shared Core database.
 use super::{KbResult, storage_error};
 use crate::kb::{KbScope, KbStorageUsage, capacity};
+use crate::wire::RpcError;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::{collections::HashMap, ops::Deref};
 
@@ -227,7 +228,9 @@ fn ledger_totals(db: &Connection) -> rusqlite::Result<HashMap<String, i64>> {
     rows.collect()
 }
 
-fn usage(db: &Connection) -> rusqlite::Result<HashMap<String, (KbScope, KbStorageUsage)>> {
+pub(super) fn usage(
+    db: &Connection,
+) -> rusqlite::Result<HashMap<String, (KbScope, KbStorageUsage)>> {
     let ledger = ledger_totals(db)?;
     let mut stmt = db.prepare_cached(
         "SELECT s.scope_id,s.kind,coalesce(t.bytes,0),
@@ -297,18 +300,29 @@ pub(super) fn begin(db: &mut Connection) -> KbResult<Write<'_>> {
     Ok(Write { tx, before })
 }
 
+// Keep database failures distinct from a decision to reject growth.
+pub(super) fn growth_error(
+    db: &Connection,
+    before: &HashMap<String, (KbScope, KbStorageUsage)>,
+) -> rusqlite::Result<Option<RpcError>> {
+    for (id, (scope, after)) in usage(db)? {
+        let before = before.get(&id).map_or(0, |(_, u)| u.estimated_bytes);
+        if after.estimated_bytes > after.limit_bytes && after.estimated_bytes > before {
+            return Ok(Some(capacity(
+                scope,
+                "storage",
+                "kb_storage_quota_exceeded",
+                "KB storage quota exceeded",
+            )));
+        }
+    }
+    Ok(None)
+}
+
 impl Write<'_> {
     pub(super) fn commit(self) -> KbResult<()> {
-        for (id, (scope, after)) in usage(&self.tx).map_err(storage_error)? {
-            let before = self.before.get(&id).map_or(0, |(_, u)| u.estimated_bytes);
-            if after.estimated_bytes > after.limit_bytes && after.estimated_bytes > before {
-                return Err(capacity(
-                    scope,
-                    "storage",
-                    "kb_storage_quota_exceeded",
-                    "KB storage quota exceeded",
-                ));
-            }
+        if let Some(error) = growth_error(&self.tx, &self.before).map_err(storage_error)? {
+            return Err(error);
         }
         self.tx.commit().map_err(storage_error)
     }

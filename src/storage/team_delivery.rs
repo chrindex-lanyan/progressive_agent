@@ -154,8 +154,8 @@ impl Storage {
     }
 
     /// Deliveries that may enter this exact run's next request, in insertion
-    /// order. Unbound rows are newly arrived messages; rows already bound to
-    /// another run must never leak into this run.
+    /// order. An unsent delivery from an ended run can join fresh work, but
+    /// its old binding keeps it from waking the same member repeatedly.
     pub fn member_step_deliveries(
         &self,
         session: Uuid,
@@ -194,7 +194,10 @@ impl Storage {
                  JOIN team_messages message ON message.id=delivery.message_id
                  WHERE message.team_id=?1 AND message.member_id=?2
                    AND message.recipient_member_id=message.member_id
-                   AND (delivery.run_id IS NULL OR delivery.run_id=?3)
+                   AND (delivery.run_id IS NULL OR delivery.run_id=?3 OR EXISTS (
+                       SELECT 1 FROM team_member_runs old WHERE old.id=delivery.run_id
+                         AND old.team_id=message.team_id AND old.member_id=message.member_id
+                         AND old.status<>'running' AND old.error_code IS NOT 'member_stopped'))
                    AND delivery.injected_at IS NULL
                    AND message.role='user' AND message.status='delivered'
                  ORDER BY (delivery.run_id=?3) DESC,message.rowid LIMIT ?4",
@@ -287,8 +290,8 @@ impl Storage {
     }
 
     /// Bind and record deliveries that entered one prepared request. Every id
-    /// must be unbound or owned by this run and not yet injected; the per-row changed
-    /// count is the atomic ordering proof and duplicates are rejected up front.
+    /// must still be eligible for this run and not yet injected; the changed
+    /// count proves ownership at the write and duplicates are rejected up front.
     pub(crate) fn record_member_deliveries(
         tx: &Transaction<'_>,
         team_id: Uuid,
@@ -330,7 +333,11 @@ impl Storage {
             let changed = tx
                 .execute(
                     "UPDATE team_member_deliveries SET injected_at=?1,run_id=?3
-                     WHERE message_id=?2 AND (run_id IS NULL OR run_id=?3) AND injected_at IS NULL
+                     WHERE message_id=?2 AND injected_at IS NULL
+                       AND (run_id IS NULL OR run_id=?3 OR EXISTS (
+                           SELECT 1 FROM team_member_runs old WHERE old.id=team_member_deliveries.run_id
+                             AND old.team_id=?4 AND old.member_id=?5
+                             AND old.status<>'running' AND old.error_code IS NOT 'member_stopped'))
                        AND EXISTS(
                            SELECT 1
                            FROM team_messages message
@@ -359,6 +366,30 @@ impl Storage {
             }
         }
         Ok(())
+    }
+
+    /// Clear only the prepared receipt that was proven unsent. Keep its run
+    /// binding until fresh work arrives, including when the current run ends.
+    pub(crate) fn release_unsent_member_deliveries(
+        &mut self,
+        run_id: Uuid,
+        ids: &[Uuid],
+        injected_at: &str,
+    ) -> std::result::Result<(), RpcError> {
+        self.check_healthy()?;
+        let result = (|| {
+            let tx = self.db.transaction().map_err(storage_error)?;
+            for id in ids {
+                tx.execute(
+                    "UPDATE team_member_deliveries SET injected_at=NULL
+                     WHERE message_id=?1 AND run_id=?2 AND injected_at=?3",
+                    params![id.to_string(), run_id.to_string(), injected_at],
+                )
+                .map_err(storage_error)?;
+            }
+            tx.commit().map_err(storage_error)
+        })();
+        self.business_result(result)
     }
 
     /// Storage half of a leader wait. The target is resolved inside this

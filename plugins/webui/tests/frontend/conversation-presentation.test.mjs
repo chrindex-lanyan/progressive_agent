@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {followReasoningOnOpen,messageNode,renderPreview,toolCard,toolTitle,transcriptRows} from '../../static/renderers/messages.mjs';
+import {formatDuration} from '../../static/time.mjs';
 import {doc,descendants} from './fake-dom.mjs';
 
 // This test file runs in an isolated Node test process.
@@ -47,13 +48,14 @@ test('legacy records show whichever durable fields are valid without inventing t
   assert.deepEqual(badges(messageNode(doc,{...base,seq:9007199254740992,created_at:'2026-11-24T10:46:14'})),[]);
 });
 
-test('tool cards show their source and result stamps without changing fold labels or state',()=>{
+test('tool cards show their source and result stamps with one collapsed disclosure',()=>{
   const first=call('first','file_read',{path:'a'}), second=call('second','file_read',{path:'b'});
   const source={...message('reply','assistant',{tool_calls:[first,second]}),seq:'38',created_at:'2026-11-24T10:46:01Z'};
   const secondResult={...message('result-2','tool',{tool_call_id:'second',content:'b'}),seq:'43',created_at:'2026-11-24T10:46:03Z'};
   const firstResult={...message('result-1','tool',{tool_call_id:'first',content:'a'}),seq:'45',created_at:'2026-11-24T10:46:15Z'};
   const pending=toolCard(doc,transcriptRows([source])[1]);
   const [callFold]=descendants(pending).filter(child=>child.tagName==='DETAILS');
+  assert.equal(callFold.open,false,'new tool cards start collapsed');
   callFold.open=true;
   assert.deepEqual(badges(pending),['调用记录 · 序号 38 · 2026-11-24 18:46:01 UTC+08:00']);
   const [,firstRow,secondRow]=transcriptRows([source,secondResult,firstResult]);
@@ -62,9 +64,20 @@ test('tool cards show their source and result stamps without changing fold label
     '调用记录 · 序号 38 · 2026-11-24 18:46:01 UTC+08:00','结果记录 · 序号 45 · 2026-11-24 18:46:15 UTC+08:00',
   ]);
   const folds=descendants(completed).filter(child=>child.tagName==='DETAILS');
-  assert.equal(folds[0],callFold);
-  assert.equal(callFold.open,true);
-  assert.deepEqual(folds.map(fold=>fold.children[0].textContent),['调用命令／参数','结果']);
+  assert.equal(folds.length,1);
+  assert.equal(folds[0].open,true);
+  assert.equal(callFold.open,true,'result update preserves the open state');
+  assert.equal(folds[0].className,'tool-fold tool-card-fold');
+  assert.equal(folds[0].dataset.foldKind,undefined);
+  const controls=completed.children[1];
+  assert.equal(controls.className,'tool-card-controls');
+  assert.equal(controls.getAttribute('role'),'group');
+  assert.equal(controls.getAttribute('aria-label'),'工具调用详情');
+  const [summary]=folds[0].children;
+  assert.equal(summary.className,'fold-icon');
+  assert.equal(summary.textContent,'');
+  assert.equal(summary.getAttribute('title'),'展开或收起工具调用详情');
+  assert.equal(summary.getAttribute('aria-label'),'工具调用详情');
   assert.deepEqual(badges(toolCard(doc,secondRow)),[
     '调用记录 · 序号 38 · 2026-11-24 18:46:01 UTC+08:00','结果记录 · 序号 43 · 2026-11-24 18:46:03 UTC+08:00',
   ]);
@@ -88,7 +101,7 @@ test('the timezone offset follows the recorded instant across daylight saving ch
   assert.equal(stamp('2026-11-01T06:30:00Z'),'2026-11-01 01:30:00 UTC-05:00');
 });
 
-test('calls have useful titles and are paired with only their own independently folded result',()=>{
+test('calls have useful titles and are paired with only their own result in one collapsed disclosure',()=>{
   const first=call('first','file_search',{query:'AAAA',glob:'*.rs'});
   const second=call('second','command_execute',{description:'运行定向测试',scripts:[{args:['cargo test']} ]});
   const rows=transcriptRows([
@@ -102,9 +115,12 @@ test('calls have useful titles and are paired with only their own independently 
   const cards=rows.slice(1).map(row=>toolCard(doc,row));
   assert.deepEqual(cards.map(card=>descendants(card).find(node=>node.tagName==='H3').textContent),titles);
   const sections=descendants(cards[0]).filter(node=>node.tagName==='DETAILS');
-  assert.equal(sections.length,2);
-  assert.ok(sections.every(node=>!node.open&&node.getAttribute('open')===null));
-  assert.deepEqual(sections.map(node=>node.children[0].textContent),['调用命令／参数','结果']);
+  assert.equal(sections.length,1);
+  assert.equal(sections[0].open,false,'new tool cards start collapsed');
+  assert.equal(sections[0].className,'tool-fold tool-card-fold');
+  assert.equal(sections[0].children[0].className,'fold-icon');
+  assert.equal(sections[0].children[0].textContent,'');
+  assert.equal(sections[0].children[0].getAttribute('aria-label'),'工具调用详情');
   assert.ok(cards[0].textContent.includes('FIRST_RESULT'));
   assert.ok(!cards[0].textContent.includes('SECOND_RESULT'));
   assert.equal(toolTitle(call('legacy','command.execute',{scripts:[]})),'运行命令');
@@ -167,11 +183,68 @@ test('a clipped tool result uses its own durable effect, without guessing from p
   assert.equal(outcome(toolCard(doc,{result:timeout})),'结果未确认 · 执行超时');
 });
 
+test('formatDuration handles exact boundaries and rejects invalid values',()=>{
+  assert.equal(formatDuration(0),'0 ms');
+  assert.equal(formatDuration(42),'42 ms');
+  assert.equal(formatDuration(999),'999 ms');
+  assert.equal(formatDuration(1000),'1 s');
+  assert.equal(formatDuration(1240),'1.2 s');
+  assert.equal(formatDuration(1250),'1.3 s');
+  assert.equal(formatDuration(59949),'59.9 s');
+  assert.equal(formatDuration(59950),'1 m');
+  assert.equal(formatDuration(72400),'1 m 12 s');
+  assert.equal(formatDuration(3600000),'1 h');
+  assert.equal(formatDuration(3900000),'1 h 5 m');
+  for(const bad of [null,undefined,-1,1.5,NaN,Infinity,'10'])assert.equal(formatDuration(bad),null);
+});
+
+test('collapsed tool and reasoning headers show titles and durations while deferring stamps into details',()=>{
+  const inv=call('c1','command_execute',{description:'运行定向测试',scripts:[]});
+  const src={...message('m1','assistant',{tool_calls:[inv]}),seq:'10',created_at:'2026-11-24T10:00:00Z'};
+  const pending=toolCard(doc,transcriptRows([src])[1]);
+  const header=pending.children[0];
+  assert.equal(header.children[0].textContent,'运行定向测试');
+  assert.equal(header.children[1].textContent,'等待结果');
+  assert.doesNotMatch(header.textContent,/序号 10/);
+  const details=descendants(pending).find(node=>node.tagName==='DETAILS');
+  assert.match(details.children[1].children[0].textContent,/调用记录 · 序号 10/);
+
+  const res={...message('r1','tool',{tool_call_id:'c1',content:'ok'}),seq:'11',created_at:'2026-11-24T10:00:05Z',duration_ms:1240};
+  const done=toolCard(doc,transcriptRows([src,res])[1],undefined,pending);
+  assert.equal(done.children[0].children[0].textContent,'运行定向测试');
+  assert.equal(done.children[0].children[1].textContent,'1.2 s');
+  assert.doesNotMatch(done.children[0].textContent,/序号/);
+  assert.match(details.children[1].children[0].textContent,/结果记录 · 序号 11/);
+
+  const missingDur={...message('r2','tool',{tool_call_id:'c1',content:'ok'}),seq:'12',created_at:'2026-11-24T10:00:06Z'};
+  const doneNoDur=toolCard(doc,transcriptRows([src,missingDur])[1]);
+  assert.equal(doneNoDur.children[0].children.length,1,'missing duration stays omitted instead of faking 0 ms');
+});
+
 test('reasoning uses the bounded tail, never tool arguments or HTML',()=>{
-  const row=message('m','assistant',{content:'最终回复',reasoning_content:'old'.repeat(16000)+'\n<script>tail</script>',tool_calls:[call('t','sample',{privateArg:'not in assistant reply'})]});
+  const row={...message('m','assistant',{content:'最终回复',reasoning_content:'old'.repeat(16000)+'\n<script>tail</script>',tool_calls:[call('t','sample',{privateArg:'not in assistant reply'})]}),request_duration_ms:3420};
   const card=messageNode(doc,row);
   assert.ok(card.textContent.includes('最终回复'));
   assert.ok(!card.textContent.includes('privateArg'));
+  const details=descendants(card).find(node=>node.tagName==='DETAILS');
+  const summary=details.children[0];
+  assert.equal(summary.className,'reasoning-summary');
+  assert.equal(summary.children[0].textContent,'助手');
+  assert.equal(summary.children[1].className,'reasoning-trigger');
+  assert.equal(summary.children[1].textContent,'思考');
+  assert.equal(summary.children[2].className,'card-duration');
+  assert.equal(summary.children[2].textContent,'3.4 s');
+  assert.equal(summary.children[3].className,'reasoning-fold-icon');
+  assert.equal(summary.children[3].getAttribute('aria-hidden'),'true');
+  assert.doesNotMatch(summary.textContent,/序号 1/,'collapsed summary hides seq/timestamp');
+  assert.equal(details.children[1].className,'msg-head reasoning-meta');
+  assert.match(details.children[1].textContent,/序号 1/);
+  // Clicking role label or inline duration cancels <details> toggle so text stays selectable.
+  let rolePrevented=false,durPrevented=false;
+  summary.children[0].onclick({preventDefault(){rolePrevented=true;}});
+  summary.children[2].onclick({preventDefault(){durPrevented=true;}});
+  assert.equal(rolePrevented,true);
+  assert.equal(durPrevented,true);
   const reasoning=descendants(card).find(node=>node.className==='reasoning-viewport');
   assert.match(reasoning.textContent,/仅显示最近的思考/);
   assert.ok(reasoning.textContent.endsWith('<script>tail</script>'));

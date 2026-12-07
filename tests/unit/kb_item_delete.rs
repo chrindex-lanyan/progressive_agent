@@ -113,6 +113,20 @@ fn item_delete_revision_conflict_and_archive_leave_neighbors_and_operation_untou
         .unwrap()
         .kb_test_set_archived(KbScope::Workspace, false)
         .unwrap();
+    // Old databases may already contain this ID from a retired model operation.
+    let db = rusqlite::Connection::open(f._root.path().join("data/storage.sqlite3")).unwrap();
+    db.execute(
+        "INSERT INTO kb_ops(operation_id,scope_id,kind,digest,result_json,created_at)
+         SELECT ?1,scope_id,'kb.model.item.delete','legacy','{}','2020-01-01'
+         FROM kb_scopes WHERE kind='workspace'",
+        [operation.to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        static_code(&f.err("kb.item.delete", args.clone())),
+        "kb_operation_reused"
+    );
+    args["operation_id"] = json!(Uuid::new_v4());
     f.ok("kb.item.delete", args);
     assert_eq!(
         item_revision(&f, b),

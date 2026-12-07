@@ -626,6 +626,20 @@ function pendingApproval(f){
   f.state.approvals=[record];f.state.data.pending_approval_id=record.id;
   return record;
 }
+test('the selected context lifetime approves the pending request in the receiver workspace',async()=>{
+  const f=fixture();
+  const record=pendingApproval(f);f.state.workbench=true;f.state.workspaceId='workspace-b';
+  let sent;
+  f.rpc.host=async(method,params)=>{
+    sent={method,params};
+    return {effective:true,approval:{id:record.id,status:'approved'}};
+  };
+  await f.actions.decide(record.id,true,'复用本次来源','ten_minutes');
+  assert.deepEqual(sent,{method:'workbench.context_grant.approve',params:{
+    workspace_id:'workspace-b',session_id:'a',approval_id:record.id,reason:'复用本次来源',lifetime:'ten_minutes',
+  }});
+  assert.equal(f.state.approvals[0].status,'approved');
+});
 test('approval acknowledges the stored decision without a duplicate write or stale list reopening it',async()=>{
   let resolve;
   const f=fixture(()=>new Promise(done=>{resolve=done;}));

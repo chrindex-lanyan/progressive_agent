@@ -7,7 +7,7 @@ import {messageNode} from '../../static/renderers/messages.mjs';
 import {replayNodes} from '../../static/renderers/replay.mjs';
 import {readPages} from '../../static/events.mjs';
 import {createRpc} from '../../static/rpc.mjs';
-import {collectArchive} from '../../static/exports.mjs';
+import {collectArchive,createExports} from '../../static/exports.mjs';
 import {doc,descendants} from './fake-dom.mjs';
 function selected(id='a'){const s=createState();s.authenticated=true;selectSession(s,{id,title:id});return s;}
 const hostile='<img src="https://evil.test/pixel" onerror="evil()"><script>evil()</script><iframe src="https://evil.test"></iframe>';
@@ -236,4 +236,30 @@ test('operation UUID has a cryptographic fallback where randomUUID is unavailabl
   const id=operationId({getRandomValues:bytes=>bytes.fill(171)});
   assert.match(id,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.throws(()=>operationId({}),/安全随机数/);
+});
+
+test('a restricted full export selects the offered metadata mode for a new click',async t=>{
+  const nodes=new Map();
+  const old=globalThis.document;
+  globalThis.document={...doc,getElementById(id){
+    if(!nodes.has(id))nodes.set(id,doc.createElement('div'));
+    return nodes.get(id);
+  }};
+  t.after(()=>{globalThis.document=old;});
+  const state=selected();
+  state.capabilities=new Set(['session.export','session.export.options']);
+  const modes=[];
+  const rpc={async call(method,params){
+    if(method==='session.export.options')return {redaction_modes:['full','metadata_only']};
+    modes.push(params.redaction);
+    throw Object.assign(new Error('restricted original'),{data:{metadata_only_available:true}});
+  }};
+  const exports=createExports({state,rpc,render(){},onError:assert.fail});
+  await exports.load();
+  const mode=document.getElementById('export-mode');
+  mode.value='full';
+  await exports.start();
+  assert.deepEqual(modes,['full']);
+  assert.equal(mode.value,'metadata_only');
+  assert.match(document.getElementById('export-status').textContent,/原图.*停机备份/);
 });

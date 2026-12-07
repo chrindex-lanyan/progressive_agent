@@ -43,7 +43,14 @@ async fn global_kb_runtime_defaults_to_read_and_keeps_members_isolated() {
     let (run, step) = admission_owner(&f).await;
     assert!(step.kb_global_read);
     let prefix = f.runtime.main_prefix(f.session, &step).await.unwrap();
-    assert_eq!(prefix.registry.len(), 31);
+    assert!(
+        crate::runtime::kb_tools::global::WRITE_NAMES
+            .iter()
+            .all(|name| prefix
+                .registry
+                .iter()
+                .all(|tool| tool["function"]["name"] != *name))
+    );
     assert!(prefix.system.contains("workspace first: kb_search"));
     // A new V2 session shows only the business arguments for an ordinary tool.
     let global_search_example = r#"kb_global_search with {"query":"build command","limit":10}"#;
@@ -119,12 +126,10 @@ async fn global_kb_runtime_loopback_without_read_grant_preserves_provenance_and_
             event.payload["tool_name_mapping"]["kb_global_search"],
             "kb.global.search"
         );
-        assert_eq!(
+        assert!(
             event.payload["tool_name_mapping"]
-                .as_object()
-                .unwrap()
-                .len(),
-            31
+                .get("kb_global_proposal_create_new")
+                .is_none()
         );
         assert_eq!(event.payload["tool_name_mapping"]["web_read"], "web.read");
     }

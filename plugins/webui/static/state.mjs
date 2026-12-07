@@ -14,6 +14,100 @@ export function createState() {
 }
 export function context(s) { return Object.freeze({session_id:s.session?.id ?? null, epoch:s.epoch}); }
 export function current(s,c) { return s.authenticated && s.epoch===c.epoch && (s.session?.id ?? null)===c.session_id; }
+
+export const TEAM_CAPABILITIES = Object.freeze(['team.get', 'team.message.list']);
+export function teamSupported(state) {
+  return !!state?.authenticated && TEAM_CAPABILITIES.every(cap => state.capabilities?.has(cap));
+}
+
+export const KB_CAPABILITIES = Object.freeze([
+  'kb.observe', 'kb.categories', 'kb.tags', 'kb.items', 'kb.evidence',
+  'kb.relations', 'kb.revisions', 'kb.search', 'grant.manage',
+]);
+export const KB_MERGE = 'kb.merge';
+export function hostKbOnly(state) {
+  return !!state?.workbench && !state.workspaceId && hasHostCapability(state, 'kb.global');
+}
+export function kbSupported(state) {
+  if (state?.workbench && !state.workspaceId) return hostKbOnly(state);
+  return !!state?.authenticated && KB_CAPABILITIES.every(cap => state.capabilities?.has(cap));
+}
+
+export function hasHostCapability(state, method) {
+  return !!state?.authenticated && state?.workbench === true
+    && state?.hostCapabilities?.has?.('workbench.' + method) === true;
+}
+export function hasScopedCapability(state, method) {
+  return !!state?.authenticated && !(state?.workbench && !state?.workspaceId)
+    && state?.capabilities?.has?.(method) === true;
+}
+export function hasHostCapabilities(state, methods) {
+  return methods.every(method => hasHostCapability(state, method));
+}
+export function hasGlobalOrScopedCapabilities(state, methods) {
+  return hasHostCapabilities(state, methods)
+    || methods.every(method => hasScopedCapability(state, method));
+}
+export function hasGlobalOrScopedCapability(state, method) {
+  return hasHostCapability(state, method) || hasScopedCapability(state, method);
+}
+
+export const HARNESS_CAPABILITIES = Object.freeze([
+  'harness.settings.get', 'harness.settings.save', 'harness.settings.reset',
+]);
+// Methods shown in the system panel, not an authorization check.
+export function displayedHarnessCapabilities(state) {
+  return hasHostCapabilities(state, HARNESS_CAPABILITIES) ? HARNESS_CAPABILITIES
+    : HARNESS_CAPABILITIES.filter(cap => hasScopedCapability(state, cap));
+}
+export function harnessSupported(state) {
+  return hasGlobalOrScopedCapabilities(state, HARNESS_CAPABILITIES);
+}
+
+export const INGRESS_CAPABILITIES = Object.freeze([
+  'ingress.settings.get', 'ingress.settings.save', 'ingress.settings.reset',
+]);
+export function ingressDomain(state) {
+  if (hasHostCapabilities(state, INGRESS_CAPABILITIES)) return 'host';
+  if (INGRESS_CAPABILITIES.every(cap => hasScopedCapability(state, cap))) return 'scoped';
+  if (hasHostCapability(state, 'ingress.settings.get')) return 'host';
+  if (hasScopedCapability(state, 'ingress.settings.get')) return 'scoped';
+  return null;
+}
+export function ingressSupported(state) {
+  return ingressDomain(state) !== null;
+}
+export function ingressOperationSupported(state, operation) {
+  const domain = ingressDomain(state);
+  if (!domain) return false;
+  const method = 'ingress.settings.' + operation;
+  return domain === 'host' ? hasHostCapability(state, method) : hasScopedCapability(state, method);
+}
+
+export const PLUGIN_STATUS_CAPABILITY = 'plugin.status';
+export function pluginStatusSupported(state) {
+  return !!state?.authenticated && !!state?.capabilities?.has?.(PLUGIN_STATUS_CAPABILITY);
+}
+export const PLUGIN_REGISTRY_CAPABILITIES = Object.freeze([
+  'plugin.list', 'plugin.get', 'plugin.inspect', 'plugin.install', 'plugin.uninstall',
+  'plugin.enable', 'plugin.disable', 'plugin.update', 'plugin.config.get', 'plugin.config.set',
+  'plugin.start', 'plugin.stop', 'plugin.reload', 'plugin.logs',
+]);
+export function pluginRegistryDomain(state) {
+  if (hasHostCapability(state, 'plugin.list')) return 'host';
+  if (hasScopedCapability(state, 'plugin.list')) return 'scoped';
+  return null;
+}
+export function pluginRegistrySupported(state) {
+  return pluginRegistryDomain(state) !== null;
+}
+export function pluginRegistryOperationSupported(state, operation) {
+  const domain = pluginRegistryDomain(state);
+  if (!domain) return false;
+  const method = 'plugin.' + operation;
+  return domain === 'host' ? hasHostCapability(state, method) : hasScopedCapability(state, method);
+}
+
 // Scope recovery by workspace and session within the current login lifetime.
 export function isTerminalApprovalStatus(status) { return status==='approved'||status==='denied'; }
 export function approvalScope(s) { return JSON.stringify([s.workbench,s.workspaceId,s.session?.id??null]); }
@@ -23,6 +117,15 @@ export function pendingApprovalId(s) {
   return id&&!isTerminalApprovalStatus(approvalChecks(s)?.get(id)?.result)?id:null;
 }
 const SESSION_HASH_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function memberPageHash(parent, member, before = null) {
+  if (!parent || !SESSION_HASH_ID.test(member) || (before !== null && !SESSION_HASH_ID.test(before))) return parent;
+  return parent + '&member=' + member.toLowerCase() + (before ? '&before=' + before.toLowerCase() : '');
+}
+export function memberPageFromHash(hash) {
+  const match = /^(#(?:workspace=[^&]+&)?session=[^&]+)&member=([^&]+)(?:&before=([^&]+))?$/i.exec(hash ?? '');
+  if (!match || !SESSION_HASH_ID.test(match[2]) || (match[3] && !SESSION_HASH_ID.test(match[3]))) return null;
+  return {parent:match[1].toLowerCase(), member:match[2].toLowerCase(), before:match[3]?.toLowerCase() ?? null};
+}
 export function sessionHash(id) {
   return typeof id === 'string' && SESSION_HASH_ID.test(id) ? '#session=' + id.toLowerCase() : '';
 }
@@ -32,7 +135,7 @@ export function sessionFromHash(hash, sessions) {
   return sessions.find(session => typeof session?.id === 'string' && session.id.toLowerCase() === wanted) ?? null;
 }
 export function sessionIdFromHash(hash) {
-  const match=/^#session=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(String(hash??''));
+  const match=/^#session=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(memberPageFromHash(hash)?.parent ?? String(hash??''));
   return match?match[1].toLowerCase():null;
 }
 export function selectSession(s,session) {

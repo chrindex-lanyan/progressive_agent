@@ -2,7 +2,7 @@
 use super::*;
 use crate::document_uploads::DocumentFormat;
 
-const MAX_GRANTS: i64 = 128;
+pub(super) const MAX_GRANTS: i64 = 128;
 type GrantResult<T> = std::result::Result<T, RpcError>;
 
 pub(crate) const SCHEMA: &str = "
@@ -49,10 +49,29 @@ pub(crate) struct AttachmentGrant {
     pub created_at: String,
 }
 
+#[derive(PartialEq, Eq)]
 struct GrantRow {
     grant: AttachmentGrant,
     input: Uuid,
     consumed_by: Uuid,
+}
+
+pub(crate) struct DocumentGrantRead {
+    row: GrantRow,
+    evidence: super::input_documents::ConsumedDocumentEvidence,
+}
+
+impl DocumentGrantRead {
+    pub(crate) fn grant(&self) -> &AttachmentGrant {
+        &self.row.grant
+    }
+
+    pub(crate) fn verify_source(
+        &self,
+        read: &dyn Fn(&AssetRef) -> GrantResult<Vec<u8>>,
+    ) -> GrantResult<()> {
+        self.evidence.verify(read)
+    }
 }
 
 const SELECT: &str = "SELECT grant_id,source_session_id,consumer_session_id,document_id,format,sha256,bytes,created_at,input_id,consumed_by FROM attachment_grants";
@@ -126,7 +145,7 @@ impl Storage {
         let changed = self.db.execute("INSERT INTO attachment_grants
             (grant_id,workspace_id,source_session_id,consumer_session_id,document_id,input_id,consumed_by,format,sha256,bytes,created_by,created_at)
             SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12
-            WHERE (SELECT COUNT(*) FROM attachment_grants WHERE workspace_id=?2)< ?13",
+            WHERE (SELECT COUNT(*) FROM attachment_grants WHERE workspace_id=?2)+(SELECT COUNT(*) FROM session_asset_grants WHERE workspace_id=?2)< ?13",
             params![grant.grant_id.to_string(),workspace_id,source.to_string(),consumer.to_string(),document.to_string(),
                 bound.input_id.to_string(),bound.consumed_by.to_string(),grant.format.as_str(),grant.reference.sha256,
                 grant.reference.bytes,creator.to_string(),grant.created_at,MAX_GRANTS]).map_err(storage_error)?;
@@ -139,19 +158,9 @@ impl Storage {
         Ok(grant)
     }
 
-    pub(crate) fn read_document_grant(
-        &self,
-        consumer: Uuid,
-        grant_id: Uuid,
-        check: &dyn Fn() -> GrantResult<()>,
-    ) -> GrantResult<(Vec<u8>, AttachmentGrant)> {
-        check()?;
+    fn active_document_grant(&self, consumer: Uuid, grant_id: Uuid) -> GrantResult<GrantRow> {
         self.require_active(consumer)?;
-        let GrantRow {
-            grant,
-            input,
-            consumed_by,
-        } = self
+        let row = self
             .db
             .query_row(
                 &format!(
@@ -167,17 +176,41 @@ impl Storage {
             .optional()
             .map_err(storage_error)?
             .ok_or_else(unavailable)?;
-        let bound =
-            self.bind_consumed_input_document(grant.source_session_id, grant.document_id, check)?;
-        if input != bound.input_id
-            || consumed_by != bound.consumed_by
+        Ok(row)
+    }
+
+    pub(crate) fn prepare_document_grant_read(
+        &self,
+        consumer: Uuid,
+        grant_id: Uuid,
+        check: &dyn Fn() -> GrantResult<()>,
+    ) -> GrantResult<DocumentGrantRead> {
+        check()?;
+        let row = self.active_document_grant(consumer, grant_id)?;
+        let grant = &row.grant;
+        let (bound, evidence) =
+            self.consumed_document_evidence(grant.source_session_id, grant.document_id, check)?;
+        if row.input != bound.input_id
+            || row.consumed_by != bound.consumed_by
             || grant.format != bound.document.format
             || grant.reference != bound.document.asset
         {
             return Err(unavailable());
         }
-        let bytes = self.read_document_asset(&grant.reference, check)?;
-        Ok((bytes, grant))
+        Ok(DocumentGrantRead { row, evidence })
+    }
+
+    /// Recheck the exact binding at delivery after unlocked file I/O. Revocation
+    /// and lifecycle triggers can remove the row but cannot revive this identity.
+    pub(crate) fn recheck_document_grant_read(
+        &self,
+        prepared: &DocumentGrantRead,
+    ) -> GrantResult<()> {
+        let grant = prepared.grant();
+        if self.active_document_grant(grant.consumer_session_id, grant.grant_id)? != prepared.row {
+            return Err(unavailable());
+        }
+        self.require_active(grant.source_session_id)
     }
 
     pub(crate) fn revoke_document_grant(
@@ -237,9 +270,9 @@ impl Storage {
         reference: &AssetRef,
     ) -> GrantResult<()> {
         let (registered, owned): (bool, bool) = self.db.query_row("SELECT
-            EXISTS(SELECT 1 FROM input_documents WHERE sha256=?1),
+            (EXISTS(SELECT 1 FROM input_documents WHERE sha256=?1) OR EXISTS(SELECT 1 FROM session_asset_sources WHERE sha256=?1)),
             EXISTS(SELECT 1 FROM input_documents d JOIN inputs i ON i.id=d.input_id AND i.session_id=d.session_id
-                WHERE d.sha256=?1 AND d.session_id=?2 AND d.bytes=?3 AND i.origin='user')",
+                WHERE d.sha256=?1 AND d.session_id=?2 AND d.bytes=?3 AND i.origin='user') OR EXISTS(SELECT 1 FROM session_asset_sources WHERE sha256=?1 AND session_id=?2 AND bytes=?3)",
             params![reference.sha256,session.to_string(),reference.bytes], |r| Ok((r.get(0)?,r.get(1)?)),
         ).map_err(storage_error)?;
         if registered {
@@ -254,7 +287,7 @@ impl Storage {
 
 #[cfg(target_os = "linux")]
 pub(super) fn verify_offline(db: &Connection) -> Result<()> {
-    let expected = super::session_dependencies::expected_grant_schema(true)?;
+    let expected = super::session_dependencies::expected_grant_schema(32)?;
     for (kind, name, table, sql) in expected
         .iter()
         .filter(|o| o.1.starts_with("attachment_grants"))

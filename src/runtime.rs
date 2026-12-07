@@ -1,6 +1,6 @@
 //! Durable single-agent runtime. Journal facts are not executable permissions.
-//! All storage work runs on the blocking pool; the coordinator protects only
-//! process-local admission metadata, never a transaction, fsync or network wait.
+//! Runtime database calls share one blocking worker. The coordinator holds only
+//! process-local admission state and releases it before disk or network I/O.
 #[cfg(test)]
 use crate::journal::SessionControls;
 use crate::journal::{ModelSelection, SessionLifecycle, SessionMetadata};
@@ -33,6 +33,7 @@ mod anthropic_vertical_tests;
 mod approval;
 mod automations;
 pub use automations::CAPABILITIES as AUTOMATION_CAPABILITIES;
+mod blackboard_tools;
 mod budget;
 mod controls;
 pub(crate) mod goal_management;
@@ -56,7 +57,9 @@ mod recall_tools;
 pub(crate) mod root_image_tools;
 mod root_rules;
 mod root_tools;
+mod shared_context;
 mod ssh_tools;
+mod subagent;
 pub use progress::CAPABILITIES as PROGRESS_CAPABILITIES;
 mod questions;
 mod recovery;
@@ -230,8 +233,8 @@ impl Default for RuntimeSettings {
             clock_notice_enabled: true,
             clock_notice_interval_minutes: crate::context::DEFAULT_REMINDER_MINUTES,
             progress_reminder_enabled: true,
-            progress_reminder_rounds: 10,
-            progress_reminder_steps: 100,
+            progress_reminder_rounds: 5,
+            progress_reminder_steps: 30,
             progress_reminder_minutes: crate::context::DEFAULT_REMINDER_MINUTES,
             kb_wrapup_reminder: false,
             team_enabled_by_default: false,
@@ -356,10 +359,13 @@ impl Drop for ActivationSweep {
     }
 }
 
+type RuntimeStoreTask = Box<dyn FnOnce() + Send>;
+
 pub struct RuntimeService {
     // Immutable pre-ledger evidence captured before activation, never reset by resume.
     legacy_budget: Mutex<HashMap<Uuid, crate::budget::LegacyUsage>>,
     store: Arc<Mutex<Storage>>,
+    store_worker: OnceLock<std::sync::mpsc::Sender<RuntimeStoreTask>>,
     tools: Arc<ToolHost>,
     /// Optional explicit user-level AGENTS.md. Unit tests default to none;
     /// production captures only HOME/.agents/AGENTS.md, never model input.
@@ -479,14 +485,27 @@ fn all_events(store: &Storage, session: Uuid) -> Result<Vec<JournalEvent>, RpcEr
     // every page. Recovery needs every event, so verify one complete snapshot.
     store.observed_journal(session)
 }
+struct RecoveredAuthority {
+    version: Option<crate::storage::RecoveryVersion>,
+    read_only: bool,
+    count: usize,
+}
+
 /// Rebuild the session-level read-only boundary from committed user.message
 /// facts. Only a real User/OperatorVerification batch unlocks tools; pure team
 /// batches lock them. Invalid/ambiguous history fails closed before any turn.
-fn team_read_only_from_history(events: &[JournalEvent]) -> Result<bool, RpcError> {
-    use crate::journal::InputOrigin;
-    let invalid = || problem("invalid team message history");
-    let mut last: Option<(Option<Uuid>, bool)> = None;
-    for event in events.iter().filter(|event| event.kind == "user.message") {
+#[derive(Default)]
+struct TeamInputAuthority {
+    last: Option<(Option<Uuid>, bool)>,
+}
+
+impl TeamInputAuthority {
+    fn observe(&mut self, event: &JournalEvent) -> Result<(), RpcError> {
+        use crate::journal::InputOrigin;
+        if event.kind != "user.message" {
+            return Ok(());
+        }
+        let invalid = || problem("invalid team message history");
         let payload = &event.payload;
         let versioned = payload.get("rendering_version").is_some();
         let has_team = payload.get("team_message").is_some();
@@ -502,8 +521,8 @@ fn team_read_only_from_history(events: &[JournalEvent]) -> Result<bool, RpcError
                     return Err(invalid());
                 }
             }
-            last = Some((None, true));
-            continue;
+            self.last = Some((None, true));
+            return Ok(());
         }
         if payload["rendering_version"] != json!(1) {
             return Err(invalid());
@@ -554,7 +573,7 @@ fn team_read_only_from_history(events: &[JournalEvent]) -> Result<bool, RpcError
                 }
                 // Pure JOB batches neither grant authority nor erase a preceding
                 // Team read-only boundary. Other members of this batch decide.
-                continue;
+                return Ok(());
             }
             InputOrigin::User | InputOrigin::OperatorVerification => {
                 if has_team || has_completion || has_manual_completion {
@@ -563,14 +582,28 @@ fn team_read_only_from_history(events: &[JournalEvent]) -> Result<bool, RpcError
                 true
             }
         };
-        match last.as_mut() {
+        match self.last.as_mut() {
             Some((Some(previous), direct_seen)) if *previous == step_id => {
                 *direct_seen |= direct;
             }
-            _ => last = Some((Some(step_id), direct)),
+            _ => self.last = Some((Some(step_id), direct)),
         }
+        Ok(())
     }
-    Ok(last.is_some_and(|(_, direct_seen)| !direct_seen))
+
+    fn read_only(&self) -> bool {
+        self.last.is_some_and(|(_, direct_seen)| !direct_seen)
+    }
+
+    fn read(store: &Storage, session: Uuid) -> Result<(bool, usize), RpcError> {
+        let mut authority = Self::default();
+        let mut count = 0;
+        store.visit_observed_journal(session, |event| {
+            count += 1;
+            authority.observe(event)
+        })?;
+        Ok((authority.read_only(), count))
+    }
 }
 
 fn message_from(store: &Storage, event: &JournalEvent) -> Result<Value, RpcError> {
@@ -690,6 +723,7 @@ impl RuntimeService {
             .unwrap_or_else(|e| e.into_inner())
             .workspace_gate();
         Arc::new(Self {
+            store_worker: OnceLock::new(),
             store,
             storage_poisoned,
             transcript_preview_cache: Arc::default(),
@@ -1061,7 +1095,10 @@ impl RuntimeService {
             ));
         }
         let store = self.store.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let handle = tokio::runtime::Handle::current();
+        let work = move || {
+            // Some committed controls wake their runner from this callback.
+            let _entered = handle.enter();
             let mut store = store
                 .lock()
                 .map_err(|_| RpcError::new(STORAGE_ERROR, "storage mutex poisoned"))?;
@@ -1072,10 +1109,29 @@ impl RuntimeService {
                 ));
             }
             f(&mut store)
-        })
-        .await
-        .map_err(|_| RpcError::new(STORAGE_ERROR, "storage worker failed"))
-        .and_then(|v| v);
+        };
+        // Storage already serializes these calls. Keep their large, temporary
+        // journal allocations on one thread instead of warming several heaps.
+        let worker = self.store_worker.get_or_init(|| {
+            let (sender, tasks) = std::sync::mpsc::channel::<RuntimeStoreTask>();
+            // A failed spawn drops the receiver and disconnects every reply.
+            let _ = std::thread::Builder::new()
+                .name("pa-runtime-db".into())
+                .spawn(move || {
+                    for task in tasks {
+                        task();
+                    }
+                });
+            sender
+        });
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let _ = worker.send(Box::new(move || {
+            let _ = reply.send(work());
+        }));
+        let result = result
+            .await
+            .map_err(|_| RpcError::new(STORAGE_ERROR, "storage worker failed"))
+            .and_then(|v| v);
         if result
             .as_ref()
             .err()
@@ -1215,8 +1271,8 @@ impl RuntimeService {
                         s.append(draft)
                     }
                     Some(AppendGuard::SnapshotSkillSelection(expected)) => s
-                        .append_checked(draft, |history| {
-                            skills::verify_latest_selection(history, *expected)
+                        .append_checking_latest(draft, skills::EVENT_KIND, |latest| {
+                            skills::verify_latest_selection(latest, *expected)
                         }),
                     None => s.append(draft),
                 };
@@ -1250,6 +1306,14 @@ impl RuntimeService {
         self.db(move |s| all_events(s, session)).await
     }
     async fn hydrate(&self, session: Uuid) -> Result<(), RpcError> {
+        self.hydrate_observed(session, None).await
+    }
+
+    async fn hydrate_observed(
+        &self,
+        session: Uuid,
+        observed: Option<RecoveredAuthority>,
+    ) -> Result<(), RpcError> {
         let _workspace = self.workspace_gate.observe()?;
         let (already_hydrated, revision, cached_history_len) = {
             let c = self.lock();
@@ -1260,22 +1324,32 @@ impl RuntimeService {
                 state.and_then(|s| s.history_len),
             )
         };
+        let recovering = observed.is_some();
+        let read_authority = move |store: &Storage| {
+            if let Some(observed) = observed
+                && recovery::same_journal(store, session, &observed.version)?
+            {
+                return Ok((observed.read_only, observed.count));
+            }
+            TeamInputAuthority::read(store, session)
+        };
         if already_hydrated {
             // Warm hydrate is O(1) when the append-only event count is
             // unchanged. A changed count is revalidated from authoritative
             // user.message facts; invalid history makes the Session
             // unexecutable until a fresh process/recovery can prove history.
-            let event_count = self.db(move |s| s.event_count(session)).await?;
-            if cached_history_len == Some(event_count) {
+            if !recovering
+                && cached_history_len == Some(self.db(move |s| s.event_count(session)).await?)
+            {
                 return Ok(());
             }
             #[cfg(test)]
             if let Some(state) = self.lock().sessions.get_mut(&session) {
                 state.history_scans = state.history_scans.saturating_add(1);
             }
-            let history = self.db(move |s| all_events(s, session)).await?;
-            let read_only = match team_read_only_from_history(&history) {
-                Ok(read_only) => read_only,
+            let boundary = self.db(move |s| read_authority(s)).await;
+            let (read_only, history_len) = match boundary {
+                Ok(boundary) => boundary,
                 Err(error) => {
                     if let Some(state) = self.lock().sessions.get_mut(&session) {
                         state.hydrated = false;
@@ -1287,7 +1361,6 @@ impl RuntimeService {
             };
             // A live owner already owns this boundary; never let an external
             // hydrate race it. An idle Session follows authoritative history.
-            let history_len = history.len();
             if let Some(state) = self.lock().sessions.get_mut(&session) {
                 if state.owner.is_none() {
                     state.team_read_only = read_only;
@@ -1302,12 +1375,12 @@ impl RuntimeService {
         }
         let (controls, metadata, team_read_only, history_len, info) = self
             .db(move |s| {
-                let history = all_events(s, session)?;
+                let (read_only, history_len) = read_authority(s)?;
                 Ok((
                     s.controls_versioned(session)?,
                     s.session_metadata(session)?,
-                    team_read_only_from_history(&history)?,
-                    history.len(),
+                    read_only,
+                    history_len,
                     s.get_session(session)?,
                 ))
             })
@@ -1463,27 +1536,16 @@ impl RuntimeService {
                     let window = json!({"rounds":rounds,"steps":steps,"pending_inputs":pending,
                         "omitted_inputs":pending - inputs.len() as u64,
                         "omitted_runs":rounds - runs.len() as u64});
-                    (
-                        inputs,
-                        runs,
-                        s.state_pending_question(session)?,
-                        Some(window),
-                    )
+                    (inputs, runs, s.pending_question(session)?, Some(window))
                 } else {
                     (
                         s.list_inputs(session)?,
                         s.list_runs(session)?,
-                        s.list_questions(session, 50)?
-                            .into_iter()
-                            .find(|q| q.status == "pending"),
+                        s.pending_question(session)?,
                         None,
                     )
                 };
-                let (history, snapshots) = if window.is_some() {
-                    s.with_live_observation(session, |_, journal| Ok(Self::state_history(journal)))?
-                } else {
-                    Self::state_history(&s.observed_journal(session)?)
-                };
+                let (history, snapshots) = Self::state_history(s, session, window.is_some())?;
                 let evaluations = approval::approval_evaluations(&history);
                 Ok((
                     info,
@@ -1532,7 +1594,11 @@ impl RuntimeService {
 
     /// Keep only the verified facts consumed by state projections, and frozen
     /// artifacts for the latest main snapshot (plus the latest instruction-load error).
-    fn state_history(journal: &[JournalEvent]) -> (Vec<JournalEvent>, Vec<JournalEvent>) {
+    fn state_history(
+        store: &mut Storage,
+        session: Uuid,
+        window: bool,
+    ) -> Result<(Vec<JournalEvent>, Vec<JournalEvent>), RpcError> {
         fn fields(payload: &Value, keys: &[&str]) -> Value {
             Value::Object(
                 keys.iter()
@@ -1556,6 +1622,9 @@ impl RuntimeService {
                 checksum: None, // projection only; the source was verified
             }
         }
+        if window && let Some(facts) = store.cached_state_history(session)? {
+            return Ok(facts);
+        }
         let mut history = Vec::new();
         let mut last_goal = None;
         let mut last_main = None;
@@ -1564,13 +1633,27 @@ impl RuntimeService {
         let mut snapshot_selection = None;
         let mut last_run = None;
         let mut first_run = None;
-        for (index, event) in journal.iter().enumerate() {
-            let seq = index as u64 + 1; // a verified journal is contiguous and one-based
+        let mut seq = 0_u64;
+        let version = store.visit_state_history(session, window, |event| {
+            seq += 1; // the verified sequence is contiguous and one-based
             let p = &event.payload;
             let payload = match event.kind.as_str() {
                 "request.snapshot" => {
                     if p["purpose"] == "main" {
-                        last_main = Some((seq, event));
+                        last_main = Some((seq, fact(event, fields(p, &[
+                                "purpose",
+                                "projection_version",
+                                "prompt_source",
+                                "system_asset",
+                                "project_instructions_version",
+                                "project_instructions_asset",
+                                "project_instructions_sha256",
+                                "project_instructions",
+                                "skills_version",
+                                "skills_asset",
+                                "skills_sha256",
+                                "skills",
+                            ]))));
                         if let Some(selection) = last_selection.take() {
                             snapshot_selection = Some(selection);
                         }
@@ -1619,33 +1702,36 @@ impl RuntimeService {
                         "reused",
                     ],
                 ),
+                "model.request.started" if crate::budget::retry_identity(p).is_some() => {
+                    fields(p, &["attempt_id", "run_id", "attempt"])
+                }
                 "budget.opened" | "budget.admitted" | "budget.settled" => p.clone(),
                 "run.started" => {
                     first_run.get_or_insert_with(|| (seq, fact(event, Value::Null)));
-                    continue;
+                    return;
                 }
                 "run.finished" | "run.interrupted" => {
-                    last_run = Some((seq, event.clone()));
+                    last_run = Some((seq, fact(event, p.clone())));
                     if event.kind == "run.interrupted" {
                         Value::Null
                     } else {
-                        continue;
+                        return;
                     }
                 }
                 "goal.changed" | "goal.round" => {
                     last_goal = Some((seq, fact(event, fields(p, &["goal"]))));
-                    continue;
+                    return;
                 }
                 "skill.selection" => {
                     last_selection = Some((seq, fact(event, p.clone())));
-                    continue;
+                    return;
                 }
                 "audit.note" if p["action"] == "project_instructions_unavailable" => {
                     last_instruction_error = Some((
                         seq,
                         fact(event, fields(p, &["action", "project_instructions"])),
                     ));
-                    continue;
+                    return;
                 }
                 "audit.note"
                     if matches!(
@@ -1683,14 +1769,13 @@ impl RuntimeService {
                 }
                 "approval.requested" => Value::Null,
                 "approval.decided" => fields(p, &["approved"]),
-                _ => continue,
+                _ => return,
             };
             history.push((seq, fact(event, payload)));
-        }
+        })?;
         // The last run is needed by cumulative usage, while every interruption
         // also participates in the approval state machine. Do not duplicate it.
         if let Some((seq, event)) = last_run {
-            let event = fact(&event, event.payload.clone());
             match history.binary_search_by_key(&seq, |(seq, _)| *seq) {
                 Ok(index) => history[index].1 = event,
                 Err(index) => history.insert(index, (seq, event)),
@@ -1702,39 +1787,18 @@ impl RuntimeService {
         }
         let mut snapshots: Vec<_> = last_main
             .into_iter()
-            .map(|(seq, event)| {
-                (
-                    seq,
-                    fact(
-                        event,
-                        fields(
-                            &event.payload,
-                            &[
-                                "purpose",
-                                "projection_version",
-                                "prompt_source",
-                                "system_asset",
-                                "project_instructions_version",
-                                "project_instructions_asset",
-                                "project_instructions_sha256",
-                                "project_instructions",
-                                "skills_version",
-                                "skills_asset",
-                                "skills_sha256",
-                                "skills",
-                            ],
-                        ),
-                    ),
-                )
-            })
             .chain(snapshot_selection)
             .chain(last_instruction_error)
             .collect();
         snapshots.sort_unstable_by_key(|(seq, _)| *seq);
-        (
+        let facts = (
             history.into_iter().map(|(_, event)| event).collect(),
             snapshots.into_iter().map(|(_, event)| event).collect(),
-        )
+        );
+        if let Some(version) = version {
+            store.remember_state_history(session, version, &facts);
+        }
+        Ok(facts)
     }
     /// Queues one manual compaction for the next prepare_main_request. This is
     /// control-only: no model call, no summary text, no synthetic success.
@@ -1896,11 +1960,19 @@ impl RuntimeService {
     pub async fn replay(&self, session: Uuid) -> Result<Value, RpcError> {
         let authority = root_image_tools::authority(self);
         let lease = self.workspace_gate.observe()?;
-        self.db(move |store| {
-            let _lease = lease;
-            root_image_tools::replay(&authority, store, session)
-        })
-        .await
+        let (proof, managed) = self
+            .db(move |store| {
+                let _lease = lease;
+                root_image_tools::replay(&authority, store, session)
+            })
+            .await?;
+        if managed {
+            self.history_access
+                .get()
+                .ok_or_else(|| problem("managed text authority unavailable"))?
+                .check_managed_sources(session)?;
+        }
+        Ok(proof)
     }
     pub async fn transcript(
         &self,
@@ -1929,7 +2001,7 @@ impl RuntimeService {
                 let event = event
                     .filter(|event| crate::projection::is_history(event))
                     .ok_or_else(preview_not_found)?;
-                Ok((event, version, store.transcript_assets()))
+                Ok((event, version, store.workspace_assets()))
             })
             .await?;
         let cache = self.transcript_preview_cache.clone();
@@ -2031,14 +2103,13 @@ impl RuntimeService {
         if !(1..=128).contains(&limit) {
             return Err(RpcError::invalid_params("transcript limit must be 1..128"));
         }
-        self.db(move |store| store.with_live_observation(session, |store, journal| {
-            let size = journal.len() as u64;
-            if let TranscriptCursor::After(after) = cursor && after >= size {
-                // A previously scanned row can become visible only through
-                // newly committed evidence, never on an empty suffix.
-                return Ok(json!({"session_id":session,"messages":[],"next_seq":after.to_string(),"has_more":false,
-                    "late_messages":[],"late_messages_truncated":false}));
+        self.db(move |store| match cursor {
+            TranscriptCursor::After(after) if store.verified_transcript_end(session, after)? => {
+                Ok(json!({"session_id":session,"messages":[],"next_seq":after.to_string(),"has_more":false,
+                    "late_messages":[],"late_messages_truncated":false}))
             }
+            _ => store.with_transcript_page(session, cursor, limit, operator, |journal, read| {
+            let size = journal.len() as u64;
             let mut window = std::collections::VecDeque::new();
             for event in journal {
                 let seq: u64 = event.seq.parse().expect("verified sequence");
@@ -2056,10 +2127,29 @@ impl RuntimeService {
             let events: Vec<_> = window.into();
             // Resolve presentation policy from the owning request, not today's
             // session default. Use this already verified journal once per page.
-            let snapshots: HashMap<_, _> = journal.iter()
-                .filter(|event| event.kind == "request.snapshot" && event.payload["purpose"] == "main")
-                .map(|event| (event.event_id, &event.payload))
-                .collect();
+            let mut snapshots: HashMap<Uuid, &Value> = HashMap::new();
+            let mut request_timestamps: HashMap<Uuid, i64> = HashMap::new();
+            let mut tool_starts: HashMap<Uuid, i64> = HashMap::new();
+            for event in journal {
+                match event.kind.as_str() {
+                    "request.snapshot" if event.payload["purpose"] == "main" => {
+                        snapshots.insert(event.event_id, &event.payload);
+                        if let Some(ts) = usage::timestamp_ms(&event.created_at) {
+                            request_timestamps.insert(event.event_id, ts);
+                        }
+                    }
+                    "tool.started" => {
+                        if let Some(id) = event.payload["call_id"]
+                            .as_str()
+                            .and_then(|id| Uuid::parse_str(id).ok())
+                            && let Some(ts) = usage::timestamp_ms(&event.created_at)
+                        {
+                            tool_starts.entry(id).or_insert(ts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let bound = crate::projection::observation_bound_history(
                 journal.iter(), &events,
                 |id| journal.iter().find(|event| event.event_id == id),
@@ -2071,7 +2161,7 @@ impl RuntimeService {
             };
             let render = |event: &JournalEvent| -> Result<Value, RpcError> {
                     let (mut original_message, original_user) = crate::projection::message_and_original_from_reader(
-                        &|reference| store.read_asset(reference), event,
+                        read, event,
                     )?;
                     if private_anthropic_thinking(event, &original_message)
                         && let Some(message) = original_message.as_object_mut()
@@ -2110,11 +2200,23 @@ impl RuntimeService {
                                 item[key] = json!(id);
                             }
                         }
+                        if let Some(ms) = usage::request_duration_ms(
+                            &event.payload,
+                            &request_timestamps,
+                            &event.created_at,
+                        ) {
+                            item["request_duration_ms"] = json!(ms);
+                        }
                     }
                     if event.kind == "tool.result" {
                         item["tool_effect"] = event.payload["effect"].clone();
                         if let Some(id) = event.payload["call_id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) {
                             item["call_id"] = json!(id);
+                            if let Some(&started) = tool_starts.get(&id)
+                                && let Some(ms) = usage::elapsed_ms(started, &event.created_at)
+                            {
+                                item["duration_ms"] = json!(ms);
+                            }
                         }
                     }
                     if let Some(tool) = artifact_origins.get(&event.event_id) {
@@ -2187,7 +2289,8 @@ impl RuntimeService {
             }
             Ok(json!({"session_id":session,"messages":messages,"next_seq":after.max(scanned).to_string(),"has_more":scanned<size,
                 "late_messages":late_messages,"late_messages_truncated":late_truncated}))
-        })).await
+            }),
+        }).await
     }
 }
 
@@ -2212,6 +2315,8 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
         "call_id",
         "input_id",
         "input_operation_id",
+        "request_duration_ms",
+        "duration_ms",
     ] {
         if let Some(value) = item.get(key) {
             row[key] = value.clone();
@@ -2484,11 +2589,7 @@ fn transcript_preview_budgets_utf8_and_wire_escapes() {
     assert!(serde_json::to_vec(&escaped).unwrap().len() <= crate::wire::MAX_FRAME_BYTES - 4096);
 }
 
-#[derive(Clone, Copy)]
-enum TranscriptCursor {
-    After(u64),
-    Earlier(Option<u64>),
-}
+use crate::storage::TranscriptCursor;
 
 fn synthetic(code: &str, effect: &str) -> ToolOutcome {
     ToolOutcome {
@@ -2566,18 +2667,19 @@ fn strict_decision(message: &Value) -> Option<ApprovalDecision> {
     Some(value)
 }
 
-/// Read-only observations; never reconstruct grants, owners or permits.
-fn approval_projection(history: &[JournalEvent]) -> Value {
-    let mut state = json!({"phase":"idle","format_failures":0,"force_manual":false,
-        "last_decision":null,"reason":null,"category":null,"fallback_reason":null,"risk_reasons":[],"recovery_reason":null});
-    let mut formats = 0u32;
-    let mut manual = false;
-    for event in history {
+#[derive(Default)]
+struct ApprovalStreak {
+    formats: u32,
+    manual: bool,
+}
+
+impl ApprovalStreak {
+    fn observe(&mut self, event: &JournalEvent) {
         let p = &event.payload;
         // Only newly recorded resets may break a pre-escalation streak. Older
         // audits retain their historical interpretation and never undo a
         // previously established requirement for human approval.
-        if !manual
+        if !self.manual
             && event.kind == "audit.note"
             && p["action"] == "approval_evaluation"
             && p["format_streak_reset"] == true
@@ -2586,16 +2688,31 @@ fn approval_projection(history: &[JournalEvent]) -> Value {
             && matches!(p["decision"].as_str(), Some("allow" | "deny"))
             && p["category"] != "format_error"
         {
-            formats = 0;
+            self.formats = 0;
         }
         if (event.kind == "tool.result" && p["format_error"] == true)
             || (event.kind == "audit.note"
                 && p["action"] == "approval_evaluation"
                 && p["format_failure"] == true)
         {
-            formats = formats.saturating_add(1);
-            manual |= formats >= 3;
+            self.formats = self.formats.saturating_add(1);
+            self.manual |= self.formats >= 3;
         }
+        if event.kind == "audit.note" && p["action"] == "manual_escalation_cleared" {
+            self.formats = 0;
+            self.manual = false;
+        }
+    }
+}
+
+/// Read-only observations; never reconstruct grants, owners or permits.
+fn approval_projection(history: &[JournalEvent]) -> Value {
+    let mut state = json!({"phase":"idle","format_failures":0,"force_manual":false,
+        "last_decision":null,"reason":null,"category":null,"fallback_reason":null,"risk_reasons":[],"recovery_reason":null});
+    let mut streak = ApprovalStreak::default();
+    for event in history {
+        let p = &event.payload;
+        streak.observe(event);
         if event.kind == "audit.note" && p["action"] == "approval_started" {
             state["phase"] = json!("automatic");
             state["source"] = json!("ai");
@@ -2635,13 +2752,11 @@ fn approval_projection(history: &[JournalEvent]) -> Value {
             });
         }
         if event.kind == "audit.note" && p["action"] == "manual_escalation_cleared" {
-            formats = 0;
-            manual = false;
             state["recovery_reason"] = json!("explicit_human_approval");
         }
     }
-    state["format_failures"] = json!(formats);
-    state["force_manual"] = json!(manual);
+    state["format_failures"] = json!(streak.formats);
+    state["force_manual"] = json!(streak.manual);
     state
 }
 
@@ -2725,6 +2840,10 @@ fn wire_tool_name(name: &str) -> &str {
         "history.sources" => "history_sources",
         "history.search" => "history_search",
         "history.event.get" => "history_event_get",
+        "history.shared_text.sources" => "history_shared_text_sources",
+        "history.shared_text.get" => "history_shared_text_get",
+        crate::history_access::shared_context::OPEN => "history_shared_context_open",
+        crate::history_access::shared_context::GET => "history_shared_context_get",
         "history.artifact.sources" => "history_artifact_sources",
         "history.artifact.list" => "history_artifact_list",
         "history.artifact.get" => "history_artifact_get",
@@ -2732,6 +2851,9 @@ fn wire_tool_name(name: &str) -> &str {
         "context.event.get" => "context_event_get",
         "progress.get" => "progress_get",
         "goal.get" => "goal_get",
+        subagent::NAME => "subagent_run",
+        blackboard_tools::GET => "blackboard_get",
+        blackboard_tools::PUT => "blackboard_put",
         "team.member.create" => "team_member_create",
         "team.message.send" => "team_message_send",
         "team.member.wait" => "team_member_wait",
@@ -2791,6 +2913,10 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "history_sources" => "history.sources",
         "history_search" => "history.search",
         "history_event_get" => "history.event.get",
+        "history_shared_text_sources" => "history.shared_text.sources",
+        "history_shared_text_get" => "history.shared_text.get",
+        "history_shared_context_open" => crate::history_access::shared_context::OPEN,
+        "history_shared_context_get" => crate::history_access::shared_context::GET,
         "history_artifact_sources" => "history.artifact.sources",
         "history_artifact_list" => "history.artifact.list",
         "history_artifact_get" => "history.artifact.get",
@@ -2798,6 +2924,9 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "context_event_get" => "context.event.get",
         "progress_get" => "progress.get",
         "goal_get" => "goal.get",
+        "subagent_run" => subagent::NAME,
+        "blackboard_get" => blackboard_tools::GET,
+        "blackboard_put" => blackboard_tools::PUT,
         "team_member_create" => "team.member.create",
         "team_message_send" => "team.message.send",
         "team_member_wait" => "team.member.wait",
@@ -2937,13 +3066,11 @@ fn decode_wire_arguments(name: &str, mut arguments: Value) -> Result<Value, Tool
                         | "kb_proposal_create"
                         | "kb_category_list"
                         | "kb_proposal_create_new"
-                        | "kb_item_delete"
                         | "kb_global_search"
                         | "kb_global_item_get"
                         | "kb_global_category_list"
                         | "kb_global_proposal_create"
                         | "kb_global_proposal_create_new"
-                        | "kb_global_item_delete"
                         | "user_question"
                         | "help"
                 ) {

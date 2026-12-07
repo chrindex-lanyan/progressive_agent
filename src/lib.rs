@@ -1,5 +1,6 @@
 //! Progressive Agent core and plugin protocol.
 
+pub(crate) mod blackboard;
 pub mod budget;
 pub mod bundle;
 pub mod clients;
@@ -24,8 +25,10 @@ pub mod jobs;
 pub mod journal;
 pub mod kb;
 mod kb_export;
-mod pdf_preview;
 pub mod permission;
+pub mod plan;
+pub mod plugin_registry;
+pub mod plugin_supervisor;
 pub mod progress;
 pub(crate) mod projection;
 pub mod prompts;
@@ -40,8 +43,10 @@ pub mod runtime;
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 #[path = "tools/backend/workspace_sandbox/launch_fds.rs"]
 mod sandbox_launch_fds;
+mod settings_file;
 pub mod skills;
 pub mod storage;
+mod task_validation;
 pub mod team;
 pub mod team_dispatch;
 pub mod tools;

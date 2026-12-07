@@ -45,6 +45,7 @@ impl RuntimeService {
             .unwrap_or_else(|e| e.into_inner())
             .workspace_gate();
         Arc::new(Self {
+            store_worker: OnceLock::new(),
             legacy_budget: Mutex::new(HashMap::new()),
             store,
             storage_poisoned,
@@ -675,7 +676,7 @@ impl RuntimeService {
             if let Some(target) = target {
                 validate_frozen_model_change(frozen.as_ref(), &target)?;
                 let history = all_events(store, session)?;
-                let bound = bound_history(&history);
+                let live_history = crate::projection::live_model_history(&history);
                 let mut messages = Vec::new();
                 let mut image_ids = Vec::new();
                 let mut current_tool_tail = false;
@@ -693,7 +694,7 @@ impl RuntimeService {
                 messages.push(json!({"role":"system","content":system}));
                 for event in history
                     .iter()
-                    .filter(|event| is_effective_history(event, &bound))
+                    .filter(|event| live_history(event))
                 {
                     let message = message_from(store, event)?;
                     if target.config.profile != chat::Profile::DeepSeek
@@ -744,7 +745,7 @@ impl RuntimeService {
         drop(guard);
         // No controls/permits are reset. Only already-eligible pending input may wake.
         if self
-            .db(move |store| Ok(!store.pending_inputs(session)?.is_empty()))
+            .db(move |store| store.has_pending_inputs(session))
             .await?
         {
             self.kick(session);
@@ -754,7 +755,7 @@ impl RuntimeService {
             self.emit("session.state", json!({"session_id":session}));
             return Ok(json!({"session_id":session,"operation":record,"metadata":record.metadata}));
         }
-        let state = self.state(session).await?;
+        let state = self.state_window(session).await?;
         self.emit("session.state", state.clone());
         Ok(
             json!({"session_id":session,"operation":record,"metadata":record.metadata,"state":state}),
@@ -861,12 +862,12 @@ fn legacy_selection(
             "legacy model identity is ambiguous or unavailable; select a model explicitly",
         ));
     }
-    let bound = bound_history(history);
+    let live_history = crate::projection::live_model_history(history);
     if history
         .iter()
         // An operator can switch team mode before the first input. Its harness
         // notice does not establish prior model history or pin an identity.
-        .any(|event| event.kind != crate::team::MODE_EVENT && is_effective_history(event, &bound))
+        .any(|event| event.kind != crate::team::MODE_EVENT && live_history(event))
     {
         return Err(problem(
             "legacy history has no model identity; select a model explicitly",

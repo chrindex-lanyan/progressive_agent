@@ -23,17 +23,21 @@ use tokio_util::sync::CancellationToken;
 #[command(
     name = "progressive-agent",
     version,
-    about = "Local Agent core with trusted plugin ingress"
+    about = "Start the local coding workbench. On Linux, run without arguments for the WebUI."
 )]
 struct Arguments {
+    /// Load a TOML configuration. Linux first-time setup can use the WebUI instead.
     #[arg(short, long)]
     config: Option<PathBuf>,
+    /// Check the startup configuration without starting the service.
     #[arg(long)]
     check_config: bool,
     /// Run multi-workspace Core without starting its GUI/ingress.
     #[arg(long, conflicts_with_all = ["check_config", "workbench_worker", "verify_export", "asset_gc", "workspace_relocate", "workspace_identities", "session_retention", "workspace_rpc"])]
     headless: bool,
-    /// Compatibility only: start one old-style workspace and ingress over stdio.
+    /// Run a standalone, single-workspace Core with a separate managed ingress.
+    ///
+    /// Its transport follows [ingress].transport (stdio by default; loopback if configured).
     #[arg(long, conflicts_with_all = ["headless", "workspace_state", "workbench_worker", "workspace_rpc", "check_config", "verify_export", "asset_gc", "workspace_relocate", "workspace_identities", "session_retention"])]
     legacy_single_workspace: bool,
     /// Private Core workspace state directory (alternative to the [workspaces] TOML section).
@@ -287,7 +291,6 @@ async fn run(arguments: Arguments) -> Result<()> {
             allowed_roots: arguments.workspace_allow_root.clone(),
         });
     }
-    config.validate()?;
     // The Linux workspaces socket has a hard AF_UNIX pathname budget, but only
     // modes that bind it pay that budget: a legacy single workspace and a
     // workbench worker never create the socket. `--check-config` cannot be
@@ -299,6 +302,27 @@ async fn run(arguments: Arguments) -> Result<()> {
         config.workspaces.is_some(),
         cfg!(target_os = "linux"),
     );
+    #[cfg(target_os = "linux")]
+    if socket_layout == WorkspaceSocketPath::Implicit
+        && config_path.is_none()
+        && !explicit_workspace
+        && std::env::var_os("PA_DATA_DIR").is_none()
+        && !workspace_state_exists(&config.data_dir)?
+    {
+        // Keep established local workbenches in place. A fresh login's state
+        // belongs to the account across release and project directories.
+        let absolute_env = |name| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        };
+        let state = absolute_env("XDG_STATE_HOME")
+            .or_else(|| absolute_env("HOME").map(|home| home.join(".local/state")));
+        if let Some(state) = state {
+            config.data_dir = state.join("progressive-agent");
+        }
+    }
+    config.validate()?;
     config.validate_workspaces_socket_paths(socket_layout)?;
     if arguments.check_config {
         // Advisory only: a model window below the measured empty-history request
@@ -458,7 +482,6 @@ async fn run(arguments: Arguments) -> Result<()> {
         config.max_clients,
         worker.is_none() && config.runtime.team_enabled_by_default,
     );
-    core.configure_office_preview(&config.workspace_dir, &config.data_dir)?;
     if let Some(owner) = workspace_owner {
         core.configure_workspace_settings(owner, workspace_display)?;
     }
@@ -476,6 +499,13 @@ async fn run(arguments: Arguments) -> Result<()> {
             warning,
         )?;
         core.configure_plugin_status(config.ingress.name.clone())?;
+        let plugin_registry = std::sync::Arc::new(
+            progressive_agent::plugin_registry::PluginRegistry::new(config.data_dir.clone()),
+        );
+        let plugin_supervisor =
+            progressive_agent::plugin_supervisor::PluginSupervisor::new(plugin_registry);
+        plugin_supervisor.spawn_autostart();
+        core.configure_plugin_supervisor(plugin_supervisor)?;
     }
     core.configure_harness(HarnessStartup {
         owner: harness_owner,
@@ -548,10 +578,16 @@ async fn run(arguments: Arguments) -> Result<()> {
             .filter(|path| path.exists())
             .map(std::path::Path::to_path_buf),
     );
-    core.configure_kb(
+    let host_kb = worker
+        .as_ref()
+        .map(|worker| worker.open_host_kb(arguments.worker_global_settings_dir.as_deref()))
+        .transpose()?
+        .flatten();
+    core.configure_kb_with_host(
         config.workspace_dir.clone(),
         progressive_agent::kb::KbLimits::default(),
         protected_paths,
+        host_kb,
     )?;
     core.configure_catalog_runtime_with_provider_settings(
         Arc::new(tool_host),

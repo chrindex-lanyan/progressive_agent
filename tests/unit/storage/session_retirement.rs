@@ -649,6 +649,45 @@ fn session_retirement_schema_drift_and_external_consumers_remain_blocked_with_va
 }
 
 #[test]
+fn session_retention_schema_error_uses_supported_range_without_writing() {
+    let fixture = fixture();
+    // Only the version marker matters here: the gate runs before session inspection.
+    fixture
+        .store
+        .db
+        .pragma_update(None, "user_version", 21)
+        .unwrap();
+    let journal = fixture.store.journal_path(fixture.session);
+    drop(fixture.store);
+    let database = fixture.data.join(DATABASE_NAME);
+    let database_before = fs::read(&database).unwrap();
+    let journal_before = fs::read(&journal).unwrap();
+
+    let preflight = crate::storage::inspect_session_retention(&fixture.data, fixture.session, None)
+        .unwrap_err();
+    let retirement =
+        crate::storage::retire_sessions(&fixture.data, &[fixture.session], None, None, None)
+            .unwrap_err();
+    assert_eq!(
+        [preflight.to_string(), retirement.to_string()],
+        [
+            format!(
+                "session retention preflight requires schema 22 through {DATABASE_SCHEMA_VERSION}; no migration is performed"
+            ),
+            format!(
+                "session retention requires schema 22 through {DATABASE_SCHEMA_VERSION}; no migration is performed"
+            ),
+        ]
+    );
+    assert!(
+        fs::read(database).unwrap() == database_before,
+        "database changed"
+    );
+    assert_eq!(fs::read(journal).unwrap(), journal_before);
+    assert!(!fixture.data.join("maintenance").exists());
+}
+
+#[test]
 fn session_retirement_schema22_preview_is_readonly_and_core_migrates_without_retiring() {
     let Fixture {
         root,

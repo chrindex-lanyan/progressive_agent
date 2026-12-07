@@ -178,7 +178,7 @@ test('changing only PDF preview capabilities updates existing transcript cards',
   const transcript=node('transcript-list');
   view.render();
   assert.doesNotMatch(transcript.textContent,/预览 PDF/);
-  assert.match(transcript.textContent,/准备下载/);
+  assert.match(transcript.textContent,/下载到本机打开/);
   state.capabilities.add('session.artifact.preview');
   state.capabilities.add('session.artifact.preview.cancel');
   view.render();
@@ -186,7 +186,7 @@ test('changing only PDF preview capabilities updates existing transcript cards',
   state.capabilities.delete('session.artifact.preview.cancel');
   view.render();
   assert.doesNotMatch(transcript.textContent,/预览 PDF/);
-  assert.match(transcript.textContent,/准备下载/);
+  assert.match(transcript.textContent,/下载到本机打开/);
   state.capabilities.add('session.artifact.preview.cancel');
   state.data.metadata.lifecycle='archived';
   view.render();
@@ -221,14 +221,14 @@ test('changing only Office preview capability updates existing document cards', 
   const transcript=node('transcript-list');
   view.render();
   assert.doesNotMatch(transcript.textContent,/预览 DOCX/);
-  assert.match(transcript.textContent,/准备下载/);
+  assert.match(transcript.textContent,/下载到本机打开/);
   state.capabilities.add('session.artifact.office_preview');
   view.render();
   assert.match(transcript.textContent,/预览 DOCX/);
   state.capabilities.delete('session.artifact.office_preview');
   view.render();
   assert.doesNotMatch(transcript.textContent,/预览 DOCX/);
-  assert.match(transcript.textContent,/准备下载/);
+  assert.match(transcript.textContent,/下载到本机打开/);
 });
 
 test('input preview format and lifecycle changes rerender existing user transcript cards', t => {
@@ -257,7 +257,7 @@ test('input preview format and lifecycle changes rerender existing user transcri
   state.data.metadata.lifecycle='archived';
   view.render();
   assert.doesNotMatch(transcript.textContent,/预览 PDF/);
-  assert.match(transcript.textContent,/准备下载/);
+  assert.match(transcript.textContent,/下载到本机打开/);
 });
 
 test('session header prefers live run activity over the stale last-run status', t => {

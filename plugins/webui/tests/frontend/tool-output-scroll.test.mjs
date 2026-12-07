@@ -67,43 +67,49 @@ function fixture(t){
   const render=options=>view.render(options);
   const card=()=>transcript.children.find(row=>row.className.includes('tool-card'));
   const controls=()=>card().children[1];
-  function open(which){
-    const fold=controls().children.filter(child=>child.tagName==='DETAILS')[which];fold.open=true;
-    const viewport=fold.children[1];Object.assign(viewport,{scrollHeight:900,clientHeight:200,scrollTop:0});
+  const details=()=>controls().children.find(child=>child.tagName==='DETAILS');
+  const content=()=>details()?.children[1];
+  const part=name=>content()?.children.find(child=>child.dataset.toolPart===name);
+  function open(name){
+    const fold=details();fold.open=true;
+    const viewport=part(name);Object.assign(viewport,{scrollHeight:900,clientHeight:200,scrollTop:0});
     return viewport;
   }
   const end=()=>scroller.scrollHeight-scroller.clientHeight;
   render();
   const latest=()=>chat.children[0].children[1];
-  return {state,scroller,transcript,card,controls,render,renderPreviewFrame:view.renderPreviewFrame,open,reply,call,result,end,latest,document,thinking,resize:height=>{clientHeight=height;}};
+  return {state,scroller,transcript,card,controls,details,content,part,render,renderPreviewFrame:view.renderPreviewFrame,open,reply,call,result,end,latest,document,thinking,resize:height=>{clientHeight=height;}};
 }
 
 test('tool completion and late outcome metadata keep unchanged folds and scrollports connected',t=>{
-  const f=fixture(t),card=f.card(),args=f.open(0);
+  const f=fixture(t),card=f.card(),details=f.details(),args=f.open('call');
   args.scrollTop=140;
   f.result();f.render();
   assert.equal(f.card(),card);
-  assert.equal(f.controls().children[0],args.parentElement);
-  assert.equal(args.parentElement.open,true);
+  assert.equal(f.details(),details);
+  assert.equal(f.part('call'),args);
+  assert.equal(details.open,true);
   assert.equal(args.scrollTop,140);
-  const output=f.open(1);
+  const output=f.open('result');
   output.scrollTop=240;
   f.result({tool_effect:'unknown'});f.render();
-  assert.equal(f.controls().children[2],output.parentElement);
-  assert.equal(output.parentElement.open,true);
+  assert.equal(f.details(),details);
+  assert.equal(f.part('result'),output);
+  assert.equal(details.open,true);
   assert.equal(output.scrollTop,240);
-  assert.match(f.controls().children[1].textContent,/结果未确认/);
+  assert.match(f.content().textContent,/结果未确认/);
+  assert.deepEqual(f.content().children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','call','badge is-warn','result']);
 });
 
 test('wheel in tool output suspends both follow paths until the outer pane returns to its live tail',t=>{
   const f=fixture(t);
   f.result();f.render();
-  const output=f.open(1),outer=f.scroller;
+  const output=f.open('result'),outer=f.scroller;
   outer.scrollTop=f.end()-25;
   const before=outer.scrollTop;
   // An at-boundary wheel can arrive before or without an inner scroll event.
   output.scrollTop=output.scrollHeight-output.clientHeight;
-  outer.dispatch('wheel',{target:output.children[0],deltaY:100,preventDefault:()=>assert.fail('native wheel canceled')});
+  outer.dispatch('wheel',{target:output,deltaY:100,preventDefault:()=>assert.fail('native wheel canceled')});
   f.state.preview={run_id:'run',step_id:'step',attempt_id:'a',preview:{message:{content:'Growing preview'}}};
   f.render();assert.equal(outer.scrollTop,before);
   f.state.preview=null;f.reply(5);f.render();assert.equal(outer.scrollTop,before);
@@ -114,7 +120,7 @@ test('wheel in tool output suspends both follow paths until the outer pane retur
 });
 
 test('native nested scroll anchors the viewport; closing the fold does not resume follow',t=>{
-  const f=fixture(t),outer=f.scroller,output=f.open(0);
+  const f=fixture(t),outer=f.scroller,output=f.open('call');
   output.readTop=()=>680+f.transcript.children.indexOf(f.card())*55-outer.scrollTop;
   outer.scrollTop=f.end()-10;
   const before=outer.scrollTop,readerY=output.getBoundingClientRect().top;
@@ -126,14 +132,14 @@ test('native nested scroll anchors the viewport; closing the fold does not resum
   // The automatic anchor adjustment must not be mistaken for user intent.
   outer.dispatch('scroll',{target:outer});
   f.reply(5);f.render();assert.equal(outer.scrollTop,before+55);
-  output.parentElement.open=false;
+  f.details().open=false;
   outer.scrollTop=f.end()-5;
   const closeTop=outer.scrollTop;
   f.reply(6);f.render();assert.equal(outer.scrollTop,closeTop);
 });
 
 test('leaving the viewport near the tail stays held; outer End resumes at the true boundary',t=>{
-  const f=fixture(t),outer=f.scroller,output=f.open(0);
+  const f=fixture(t),outer=f.scroller,output=f.open('call');
   output.readTop=()=>750-outer.scrollTop;
   outer.scrollTop=f.end()-10;
   output.scrollTop=100;outer.dispatch('scroll',{target:output});
@@ -158,7 +164,10 @@ test('near-tail interaction with a folded thought or tool holds even at the old 
   f.state.messages.set('e2',{seq:'2',event_id:'e2',type:'model.response',message:{role:'assistant',reasoning_content:'older thought'}});
   f.render();
   const thought=f.transcript.children[1].children.find(node=>node.tagName==='DETAILS');
-  for(const fold of [thought,f.controls().children[0]]){
+  const tool=f.details();
+  // New tool cards start collapsed, matching the thought in this test.
+  assert.equal(tool.open,false);
+  for(const fold of [thought,tool]){
     assert.ok(!fold.open);
     const summary=fold.children[0],start=outer.scrollTop;
     outer.dispatch('click',{target:summary});
@@ -220,22 +229,29 @@ test('row retention anchors the next visible survivor instead of jumping when th
 test('late invocation joins an already opened orphan result without collapsing it or losing focus',t=>{
   const f=fixture(t),outer=f.scroller;
   f.state.messages.delete('e3');f.result();f.reply(5);f.render();
-  const orphan=f.card(),output=f.open(0);
+  const orphan=f.card(),details=f.details(),content=f.content(),output=f.open('result');
   assert.equal(orphan.children[0].children[0].textContent,'工具调用');
+  assert.deepEqual(content.children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','result']);
   f.document.activeElement=output;output.scrollTop=150;
   outer.dispatch('focusin',{target:output});
   const top=outer.scrollTop;
   f.call();f.render();
   assert.equal(f.card(),orphan);
   assert.equal(orphan.children[0].children[0].textContent,'调用 test');
-  assert.equal(f.controls().children[1].children[1],output);
-  assert.equal(output.parentElement.open,true);assert.equal(output.scrollTop,150);
+  assert.equal(f.details(),details);
+  assert.equal(f.content(),content);
+  assert.equal(f.part('result'),output);
+  assert.deepEqual(content.children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','call','result']);
+  assert.equal(details.open,true);assert.equal(output.scrollTop,150);
   assert.equal(f.document.activeElement,output);assert.equal(outer.scrollTop,top);
   f.state.messages.delete('e3');f.render();
   assert.equal(f.card(),orphan);
   assert.equal(orphan.children[0].children[0].textContent,'工具调用');
-  assert.equal(f.controls().children[0].children[1],output);
-  assert.equal(output.parentElement.open,true);assert.equal(output.scrollTop,150);
+  assert.equal(f.details(),details);
+  assert.equal(f.content(),content);
+  assert.equal(f.part('result'),output);
+  assert.deepEqual(content.children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','result']);
+  assert.equal(details.open,true);assert.equal(output.scrollTop,150);
   assert.equal(f.document.activeElement,output);assert.equal(outer.scrollTop,top);
 });
 

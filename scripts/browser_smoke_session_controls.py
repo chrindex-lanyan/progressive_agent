@@ -1,10 +1,21 @@
 """Focused Firefox scenarios; all writes go through the production controls."""
 
+from __future__ import annotations
+
 import json
 import threading
+from collections.abc import Callable
+from hashlib import sha256
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import browser_smoke as base
+from browser_smoke_viewport import capture_viewport_target, narrow_viewport
+
+if TYPE_CHECKING:
+    from browser_smoke_browser import Browser
+    from browser_smoke_api import Api
 
 
 GOAL_MODE = 'PA_SMOKE_SESSION_GOAL'
@@ -349,7 +360,7 @@ def exercise_approval_dock(ui, endpoint, token, workspace, fixture, report, obse
         return n, {'role': 'assistant', 'content': reply_text}, 'stop'
 
     fixture.reply = reply
-    from browser_smoke_workbench import Api
+    from browser_smoke_api import Api
     session_id = login_and_create(ui, endpoint, token, observe, '底部审批夹具')
     ui.check('topbar navigation and menu are equal compact icon buttons', """(() => {
         const nav=document.querySelector('#sidebar-toggle'), menu=document.querySelector('#app-menu-btn');
@@ -774,3 +785,398 @@ def exercise_chrome_prune(ui, endpoint, token, workspace, downloads, fixture, re
     report['chrome_prune'] = {'audit_events': len(entries), 'unknown_blocked': True,
                               'same_session_continued': True, 'original_tool_not_replayed': True,
                               'loopback_requests': 2}
+
+
+def exercise_personal_plan(ui, output, caps_now):
+    ui.panel('#task-panel')
+    ui.check('the personal plan is separate, read-only and does not write reminder settings', """(() => {
+          const panel=document.querySelector('#task-panel'),team=document.querySelector('#session-team-panel');
+          return panel.open && !team.contains(panel) && panel.textContent.includes('主模型维护')
+            && !panel.querySelector('input,button,textarea,select')
+            && !window.smokeObservations.rpc.some(x=>['session.plan.set','tasknode.set','task.plan.set','tasknode.reminder.configure'].includes(x.method));
+        })()""")
+    if 'session.plan.get' in caps_now:
+        ui.check('task page and bar reflect the same scoped durable snapshot', """(() => {
+              const session=document.querySelector('#session-list .is-selected')?.dataset.sessionId;
+              const get=window.smokeObservations.rpc.findLast(x=>x.method==='session.plan.get'&&x.params.session_id===session&&x.result);
+              const plan=get?.result,items=document.querySelector('#task-plan-items'),bar=document.querySelector('#task-plan-bar');
+              return plan?.session_id===session && Array.isArray(plan.items) && items.children.length===plan.items.length
+                && document.querySelector('#task-plan-rows').children.length===plan.items.length && bar.hidden===(plan.items.length===0)
+                && !document.querySelector('#task-plan-metadata').hidden;
+            })()""")
+        ui.click('#task-plan-metadata > summary')
+        ui.check('reminder metadata is read-only', "document.querySelector('#task-plan-metadata').open&&document.querySelector('#task-plan-interval').textContent.includes('提醒周期：')")
+    else:
+        ui.check('old Core does not request the unavailable personal plan', "document.querySelector('#task-plan-bar').hidden&&document.querySelector('#task-plan-status').textContent.includes('未提供')&&!window.smokeObservations.rpc.some(x=>x.method==='session.plan.get')")
+    ui.snapshot(output, 'desktop-session-personal-plan', 1440, 1000, verify=False)
+    with narrow_viewport(ui, 438):
+        if 'session.plan.get' in caps_now:
+            target = '#task-plan-metadata[open] #task-plan-interval'
+            condition = """(() => {
+                const session=document.querySelector('#session-list .is-selected')?.dataset.sessionId;
+                const plan=window.smokeObservations.rpc.findLast(x=>x.method==='session.plan.get'
+                  && x.params.session_id===session && x.http===200 && !x.error && x.result)?.result;
+                if (!session || plan?.session_id!==session) return false;
+                const interval=plan.reminder_interval_sec;
+                const expected=!Object.hasOwn(plan,'reminder_interval_sec') ? '不可得（旧 Core）'
+                  : interval==null || interval==='' ? '未记录' : interval+' 秒';
+                return target.textContent==='提醒周期：'+expected;
+            })()"""
+        else:
+            target = '#task-plan-status'
+            condition = """target.textContent.includes('未提供')
+                && !window.smokeObservations.rpc.some(x=>x.method==='session.plan.get')"""
+        capture_viewport_target(ui, output, 'narrow-session-personal-plan',
+                                '438px drawer shows the read-only personal plan without overflow',
+                                target, '#task-panel[open]',
+                                "!section.querySelector('input,button,textarea,select') && " + condition,
+                                pane_selector='#inspector')
+
+
+def reload_session_document(ui):
+    old_document = ui.js('return performance.timeOrigin;')
+    ui.driver.refresh()  # Navigating to the same fragment can leave the document untouched.
+    base.wait_for('new session document', lambda: ui.js(
+        "return performance.timeOrigin!==arguments[0] && performance.getEntriesByType('navigation')[0]?.type==='reload';",
+        old_document))
+
+
+def reload_selected_session(ui, refresh_url, session_id, observe, *, title=None):
+    """Require a new document and the same selected session, not just the same chat title."""
+    selected = ("((url,id) => location.href===new URL(url,location.href).href && location.hash==='#session='+id && "
+                "document.querySelector('#app-view')?.hidden===false && "
+                "document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId===id)"
+                f"({json.dumps(refresh_url)},{json.dumps(session_id)})")
+    def in_session():
+        return ui.js('return ' + selected + ';')
+
+    base.require(in_session(), 'reload must start on the selected session URL')
+    reload_session_document(ui)
+    observe(ui)
+    if title is None:
+        base.wait_for('reload restored selected session', in_session)
+    else:
+        ui.check('refresh restores hash session, list and chat',
+                 selected + " && document.querySelector('#chat-title').textContent===" + json.dumps(title))
+
+
+def exercise_deep_session_refresh(ui, refresh_url, session_id, observe):
+    title = ui.js("return document.querySelector('#chat-title').textContent;")
+    controls = """JSON.stringify({composer:document.querySelector('#composer-input').disabled,
+      stop:document.querySelector('#stop-immediate-btn').disabled, resume:document.querySelector('#resume-btn').disabled,
+      archive:document.querySelector('#archive-btn').disabled, restore:document.querySelector('#restore-btn').disabled,
+      delete:document.querySelector('#delete-btn').disabled})"""
+    before = ui.js('return ' + controls + ';')
+    reload_selected_session(ui, refresh_url, session_id, observe, title=title)
+    after = ui.check('refresh preserves control/read-only state',
+                     f'(actual => actual==={json.dumps(before)} && actual)({controls})')
+    return {'session_id': session_id, 'readonly_before': before, 'readonly_after': after}
+
+
+ACTIVITY_STATUS_MODE = 'PA_SMOKE_ACTIVITY_STATUS'
+
+
+def check_activity_status(ui, state, text, *, in_tools=False, reduced_motion=False):
+    expected = json.dumps({'state': state, 'text': text, 'inTools': in_tools, 'reduced': reduced_motion})
+    ui.check(f'activity {state}: main status and tools visibility', """((expected) => {
+      const header=document.querySelector('#chat-meta'),status=document.querySelector('#activity-state');
+      const inspector=document.querySelector('#inspector'),panel=document.querySelector('#activity-details');
+      const shown=e=>!!e?.getClientRects().length;
+      return shown(header) && (expected.state==='idle'||header.textContent.includes(expected.text))
+        && status?.dataset.state===expected.state && status.textContent===expected.text && inspector.contains(panel)
+        && (shown(status)===expected.inTools) && (!expected.inTools || panel.dataset.tabActive==='true')
+        && matchMedia('(prefers-reduced-motion: reduce)').matches===expected.reduced
+        && getComputedStyle(header).animationName==='none';
+    })(""" + expected + ')')
+
+
+def exercise_activity_status(ui, endpoint, token, fixture, report, observe):
+    release = threading.Event()
+    prompt = 'Activity status browser fixture'
+    mock_replies(fixture, [((prompt,), None)], release)
+    login_and_create(ui, endpoint, token, observe, 'Activity status')
+    motion_pref = 'ui.prefersReducedMotion'
+    ui.driver.set_pref(motion_pref, 0)
+    check_activity_status(ui, 'idle', '空闲')
+    ui.panel('#activity-details')
+    check_activity_status(ui, 'idle', '空闲', in_tools=True)
+    ui.close_inspector()
+
+    try:
+        ui.type('#composer-input', prompt)
+        ui.click('#send-btn')
+        base.wait_for('active run reached the held loopback reply', lambda: fixture.count == 1)
+        check_activity_status(ui, 'running', '运行中')
+        ui.panel('#activity-details')
+        check_activity_status(ui, 'running', '运行中', in_tools=True)
+        ui.close_inspector()
+        ui.driver.set_pref(motion_pref, 1)
+        check_activity_status(ui, 'running', '运行中', reduced_motion=True)
+    finally:
+        release.set()
+    ui.driver.set_pref(motion_pref, 0)
+    wait_idle(ui, 1)
+
+    ui.panel('#activity-details')
+    ui.click('#stop-immediate-btn')
+    check_activity_status(ui, 'stopped', '已停止', in_tools=True)
+    ui.close_inspector()
+    check_activity_status(ui, 'stopped', '已停止')
+    assert_model_calls(fixture, 1)
+    report['activity_status'] = {'source': 'real Core/UI with loopback model', 'loopback_requests': 1,
+                                 'reduced_motion': 'Firefox preference, while the same run was active'}
+
+
+def _queued_submit_input(session: str, prompt: str, calls: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Identify the stored input admitted by one ordinary browser submit."""
+    submits = [c for c in calls if c['method'] == 'session.submit']
+    if len(submits) != 1:
+        return None
+    call = submits[0]
+    params, reply = call.get('params') or {}, call.get('result') or {}
+    item = reply.get('input') or {}
+    if not (call.get('http') == 200 and not call.get('error') and reply.get('queued') is True
+            and params.get('session_id') == reply.get('session_id') == item.get('session_id') == session
+            and params.get('text') == item.get('content') == prompt and item.get('origin', 'user') == 'user'
+            and item.get('id') and params.get('operation_id') and item.get('operation_id') == params['operation_id']):
+        return None
+    return item
+
+
+def send_failure_evidence(session, prompt, calls):
+    """Return a report-safe verdict only for this click's complete receipt-to-failure chain."""
+    item = _queued_submit_input(session, prompt, calls)
+    if item is None:
+        return None
+    reads = [c for c in calls if c.get('http') == 200 and not c.get('error') and c.get('result')
+             and c.get('params', {}).get('session_id') == session]
+    states = [c['result'] for c in reads if c['method'] == 'session.state']
+    if not states:
+        return None
+    state = states[-1]
+    runs = state.get('runs') or []
+    if (state.get('session', {}).get('id') != session or state.get('active_run_id', True) is not None
+            or len(runs) != 1 or runs[0].get('session_id') != session or runs[0].get('status') != 'failed'
+            or not runs[0].get('finished_at') or not runs[0].get('id')):
+        return None
+    events = {e['event_id']: e for c in reads if c['method'] == 'session.events'
+              for e in c['result'].get('events', []) if e.get('event_id') and e.get('session_id') == session
+              and e.get('payload', {}).get('run_id') == runs[0]['id']}
+    chain = [[e for e in events.values() if e['type'] == kind]
+             for kind in ('request.snapshot', 'model.failed', 'run.finished')]
+    if not all(len(matches) == 1 for matches in chain):
+        return None
+    snapshot, failure, finished = (matches[0] for matches in chain)
+    snap, error, end = (e['payload'] for e in (snapshot, failure, finished))
+    seq = [e.get('seq') for e in (snapshot, failure, finished)]
+    if not all(isinstance(s, str) and s.isascii() and s.isdecimal() for s in seq):
+        return None
+    if not (int(seq[0]) < int(seq[1]) < int(seq[2]) and snap.get('purpose') == 'main'
+            and snap.get('input_ids') == [item['id']] and snap.get('step_id') and error.get('step_id') == snap['step_id']
+            and error.get('snapshot_event_id') == snapshot['event_id'] and error.get('http_status') == 401
+            and error.get('attempt_id') and end.get('model_failure_attempt_id') == error['attempt_id']
+            and end.get('status') == 'failed'):
+        return None
+    return {'submit_count': 1, 'failed_runs': 1, 'http_status': 401, 'terminal_attempt_linked': True}
+
+
+def exercise_send_failure(ui, endpoint, token, fixture, output, report, observe):
+    # Publish counts and verdicts only, never the raw submit receipt or provider payload.
+    report['send_failure'] = {}
+    report['boundaries'] = {'provider': 'local loopback HTTP 401 fixture', 'real_s1': False}
+    ui.driver.set_window_rect(width=1440, height=1000)
+    ui.driver.navigate(endpoint)
+    ui.type('#token-input', token)
+    ui.click('#login-btn')
+    ui.check('independent Core retains sessions without a browser directory override',
+             "!document.querySelector('#app-view').hidden&&!document.querySelector('#workbench-legacy-note').hidden&&"
+             "!document.querySelector('#workspace-entry')&&!document.querySelector('#settings-workspace-dir')")
+    ui.type('#session-title','Send diagnostics')
+    ui.click('#create-session-btn')
+    ui.check('session model ready', "!document.querySelector('#send-btn').disabled")
+    ui.click('#inspector-toggle')
+    ui.check('right sidebar exposes primary tools and collapses extras', "[...document.querySelectorAll('#inspector-nav > [role=tab]')].map(b=>b.textContent).join('、')==='模型、团队、目标、任务、授权'&&document.querySelector('#inspector-nav-task-panel').getClientRects().length>0&&document.querySelector('#inspector-extra-tabs').hidden&&['approvals-panel','activity-details'].every(id=>document.querySelector('#inspector-extra-tabs [aria-controls='+id+']'))")
+    ui.snapshot(output,'session-tools-primary',1440,1000,preserve_scroll=True)
+    ui.click('#inspector-more')
+    ui.check('an extra tool is visible after opening more', "document.querySelector('[data-panel-target=export-panel]').getClientRects().length>0")
+    ui.click('[data-panel-target=export-panel]')
+    ui.check('audit export is in the export panel', "!!document.querySelector('#export-panel #audit-export-btn')&&!document.querySelector('#audit-panel')")
+    ui.click('#inspector-more')
+    ui.check('collapsing extra tools returns to the primary tab', "document.querySelector('#inspector-extra-tabs').hidden&&document.querySelector('#model-panel').dataset.tabActive==='true'")
+    ui.click('#inspector-close')
+    prompt = 'Synthetic send diagnostic'
+    selected = "document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId"
+    session = ui.check('selected send session has no pre-existing failure notice',
+                       "document.querySelector('#chat-title').textContent==='Send diagnostics' && "
+                       "document.querySelector('#run-failure-notice').hidden && " + selected)
+    ui.type('#composer-input', prompt)
+    observe(ui)  # Start after login and immediately before the real submit.
+    ui.click('#send-btn')
+    ui.check('provider failure is visible without opening activities or audit', selected + "===" + json.dumps(session) +
+             "&&document.querySelector('#inspector').hidden&&!document.querySelector('#activity-details').open"
+             "&&document.querySelector('#run-failure-notice').getClientRects().length>0"
+             "&&document.querySelector('#run-failure-notice').textContent.includes('HTTP 401')"
+             "&&document.querySelector('#run-failure-notice').textContent.includes('模型服务商拒绝了认证')"
+             "&&document.querySelector('#chat-meta').textContent.includes('最近运行失败')")
+    ui.check('literal provider response body is not exposed in the failure notice', "!document.querySelector('#run-failure-notice').textContent.includes('SYNTHETIC_PROVIDER_BODY_NOT_FOR_UI')")
+    ui.check('failed send has no stale success and no phantom pending input', "!document.querySelector('#chat-status').textContent.includes('已接受')&&document.querySelector('#queue-count').textContent.includes('待处理 0')")
+    label = 'this submit produced the current failed run and its terminal HTTP 401 attempt'
+    report['stage'] = label
+    # Core events can arrive across pages. Use the real browser read responses after
+    # the click, not a historical run or a second artificial submission.
+    evidence = base.wait_for(label, lambda: send_failure_evidence(
+        session, prompt, ui.js("return window.smokeObservations.rpc.filter(c=>['session.submit','session.state','session.events'].includes(c.method));")))
+    report['checks'].append(label)
+    report['send_failure'] = evidence
+    ui.snapshot(output,'send-failure-http-401',1440,1000,preserve_scroll=True)
+    base.require((fixture.attempts,fixture.count,fixture.rejected)==(1,1,0),'unexpected send diagnostic model request count')
+
+
+def exercise_default_slash_stop(ui: Browser, session_id: str, read_state: Callable[[], dict[str, Any]],
+                                count: Callable[[int, str], None]) -> None:
+    """Verify the idle stop command up to the next explicit immediate-stop click."""
+    def writes(start: int, end: int | None = None) -> list[dict[str, Any]]:
+        return ui.js('return window.smokeObservations.rpc.slice(arguments[0],arguments[1]??undefined)'
+                     '.filter(call=>arguments[2].includes(call.method));',
+                     start, end, ['session.submit', 'session.command', 'session.stop', 'session.resume'])
+
+    observed_from = ui.js('return window.smokeObservations.rpc.length;')
+    before = read_state()
+    inputs, runs = before['inputs'], before['runs']
+    base.require(before['metadata']['session_id'] == session_id and before['metadata']['lifecycle'] == 'active'
+                 and before['controls']['user_stopped'] is False
+                 and before['effective_controls']['user_stopped'] is False and before['active_run_id'] is None
+                 and inputs and all(item['consumed_by'] is not None for item in inputs),
+                 'slash stop needs the active idle session before it is stopped')
+    user_rows = "return document.querySelectorAll('.msg-user').length;"
+    user_count = ui.js(user_rows)
+    command = '  /stop\n'
+    ui.type('#composer-input', command)
+    clicked_at, _ = ui.click_with_rpc_cursor('#send-btn')
+    early = writes(observed_from, clicked_at)
+    base.require(not early, 'session control or submit request before the native slash stop click')
+    ui.check('slash stop leaves user stopped', "document.querySelector('#control-chips').textContent.includes('用户停止：是')")
+
+    label = 'slash stop independent of ordinary input'
+    ui.report['stage'] = label
+    base.wait_for('slash stop RPC reply', lambda: any(
+        'http' in call or call.get('transportError') for call in writes(clicked_at)))
+    after = read_state()
+    base.require(ui.js(user_rows) == user_count, 'slash stop added a user message')
+    calls = writes(clicked_at)
+    base.require(len(calls) == 1 and calls[0]['method'] == 'session.command',
+                 'native slash stop must issue exactly one command and no submit or other control')
+    call = calls[0]
+    reply = call.get('result') or {}
+    base.require(call.get('http') == 200 and not call.get('error') and not call.get('transportError')
+                 and call.get('params') == {'session_id': session_id, 'command': command}
+                 and reply.get('command') == '/stop' and reply.get('control_only') is True and reply.get('queued') is False,
+                 'native slash stop needs a successful, unqueued control receipt for the exact command and session')
+    stopped = reply.get('state') or {}
+    for state in (stopped, after):
+        metadata = state.get('metadata') or {}
+        base.require(metadata.get('session_id') == session_id and metadata.get('lifecycle') == 'active'
+                     and state.get('stop_mode') == 'boundary' and state.get('active_run_id', True) is None
+                     and (state.get('controls') or {}).get('user_stopped') is True
+                     and (state.get('effective_controls') or {}).get('user_stopped') is True
+                     and state.get('control_persistence_pending') is False,
+                     'slash stop receipt and independent readback must show the same idle boundary stop')
+    # The command reply is a bounded state window; only the independent reads
+    # include consumed inputs and can prove their full contents are unchanged.
+    window = stopped.get('window') or {}
+    base.require(stopped.get('inputs') == [] and window.get('pending_inputs') == 0 and window.get('omitted_inputs') == 0,
+                 'slash stop returned pending input')
+    base.require(after.get('inputs') == inputs and stopped.get('runs') == after.get('runs') == runs,
+                 'slash stop changed the existing input or run history')
+    ui.report['checks'].append(label)
+    count(3, 'slash stop no model request')
+    # End just before the next intended control write, including requests that
+    # appeared after the independent readback but before that trusted click.
+    next_click, _ = ui.click_with_rpc_cursor('#stop-immediate-btn')
+    ui.report['stage'] = 'slash stop request window before immediate stop'
+    base.require(writes(clicked_at, next_click) == calls,
+                 'extra session control or submit before the native immediate stop click')
+    ui.report['slash_stop'] = {
+        'session_id': session_id, 'rpc_id': call['id'], 'command': command, 'http': call['http'],
+        'writes_before_click': len(early), 'writes_from_click': len(calls),
+        'window_closed_at_native_immediate_stop': True,
+        'control_only': reply['control_only'], 'queued': reply['queued'],
+        'stop_mode': after['stop_mode'], 'user_stopped_before': before['controls']['user_stopped'],
+        'user_stopped_after': after['controls']['user_stopped'],
+        'effective_user_stopped': after['effective_controls']['user_stopped'], 'active_run_id': after['active_run_id'],
+        'receipt_pending_inputs': window['pending_inputs'],
+        'unchanged_input_count': len(inputs), 'unchanged_run_count': len(runs),
+    }
+
+
+def exercise_default_first_send(ui: Browser, api: Api, session_id: str, workspace: Path,
+                                count: Callable[[int, str], None]) -> None:
+    """Bind the first ordinary click to the completed, policy-admitted fixture run."""
+    scope = {'session_id': session_id}
+    prompt = base.FIRST_INPUT
+    observed_from = ui.js('return window.smokeObservations.rpc.length;')
+    before = api.rpc('session.state', scope)
+    base.require(before['session']['id'] == session_id and before['metadata']['lifecycle'] == 'active'
+                 and before['inputs'] == before['runs'] == [] and before['active_run_id'] is None,
+                 'first send needs the new idle session with no input or run')
+    ui.type('#composer-input', prompt)
+    clicked_at, _ = ui.click_with_rpc_cursor('#send-btn')
+
+    def sends(start: int, end: int | None = None) -> list[dict[str, Any]]:
+        return ui.js("return window.smokeObservations.rpc.slice(arguments[0],arguments[1]??undefined)"
+                     ".filter(call=>['session.submit','session.command'].includes(call.method));", start, end)
+
+    base.require(not sends(observed_from, clicked_at), 'submit or command before the native first send click')
+    configuration = api.rpc('session.configuration', scope)
+    base.require(configuration['permission_mode'] == 'workspace-write', 'default session permission is not workspace-write')
+    ui.check('temporary stream separate from durable history', 'window.smokeObservations.previewSeparated')
+    ui.check('first run completed and preview retired', "[...document.querySelectorAll('.msg-assistant h4')].some(x=>x.textContent==='Browser smoke complete')&&document.querySelector('#run-active').textContent==='—'&&document.querySelector('#runs-list').textContent.includes('已完成')&&document.querySelector('#preview-box').hidden")
+    base.require((workspace / 'doc.txt').read_text() == 'after', 'workspace-policy write missing')
+    ui.report['stage'] = 'read back the native first send'
+    base.wait_for('first send RPC reply', lambda: any(
+        'http' in call or call.get('transportError') for call in sends(clicked_at)))
+    state = api.rpc('session.state', scope)
+    journal = api.rpc('session.events', {**scope, 'window': True, 'limit': 100})
+    calls = sends(clicked_at)  # Close the write window before the remaining DOM waits.
+    evaluations = state['approval_state']['evaluations']
+    base.require(state.get('pending_approval_id') is None and len(evaluations) == 1
+                 and evaluations[0]['source'] == 'policy' and evaluations[0]['category'] == 'workspace_builtin_policy'
+                 and evaluations[0]['outcome'] == 'allowed', 'primary-root write did not use policy admission')
+    ui.check('two durable tool results and no user approval',
+             "document.querySelectorAll('.msg-tool').length===2"
+             "&&!window.smokeObservations.rpc.some(x=>x.method==='approval.decide')")
+    count(3, 'default primary-root write did not request AI approval')
+    ui.check('raw input whitespace exact in DOM', "(() => {const rows=document.querySelectorAll('.msg-user .message-text');"
+             "return rows.length===1&&rows[0].textContent===" + json.dumps(prompt) + ';})()')
+
+    ui.report['stage'] = 'match the first submit receipt to its completed run'
+    item = _queued_submit_input(session_id, prompt, calls)
+    base.require(len(calls) == 1 and item is not None and not calls[0].get('transportError'),
+                 'first send requires exactly one successful ordinary submission for this click')
+    inputs, runs = state['inputs'], state['runs']
+    base.require(state['session']['id'] == session_id and state['active_run_id'] is None
+                 and len(inputs) == len(runs) == 1, 'first send must leave this session with one input and one idle run')
+    stored, run = inputs[0], runs[0]
+    base.require(stored['session_id'] == run['session_id'] == session_id and stored['id'] == item['id']
+                 and stored['operation_id'] == item['operation_id'] and stored['content'] == prompt
+                 and stored.get('origin', 'user') == 'user' and run['id'] and stored['consumed_by']
+                 and run['status'] == 'completed' and run['finished_at'] and run['requests'] == 3,
+                 'queued receipt must link the exact stored input to its only completed run')
+    # The consumed_by pointer names a request.snapshot event, not a run.
+    snapshots = [e for e in journal['events'] if e['type'] == 'request.snapshot']
+    base.require(journal.get('has_more') is False and len(snapshots) == run['requests']
+                 and snapshots[0]['event_id'] == stored['consumed_by']
+                 and all(event['session_id'] == session_id and event['payload']['run_id'] == run['id']
+                         and event['payload']['purpose'] == 'main'
+                         and event['payload']['input_ids'] == ([stored['id']] if i == 0 else [])
+                         for i, event in enumerate(snapshots)),
+                 'first submit must be consumed by its completed run’s first main request snapshot')
+    text = stored['content'].encode('utf-8')
+    ui.report['first_send'] = {
+        'session_id': session_id, 'rpc_id': calls[0]['id'], 'http': calls[0]['http'],
+        'writes_before_click': 0, 'writes_through_readback': len(calls),
+        'operation_id': item['operation_id'], 'input_id': stored['id'],
+        'consumed_snapshot_id': stored['consumed_by'], 'completed_run_id': run['id'],
+        'stored_input_count': len(inputs), 'stored_run_count': len(runs), 'active_run_id': state['active_run_id'],
+        'input_utf8_bytes': len(text), 'input_sha256': sha256(text).hexdigest(), 'run_requests': run['requests'],
+    }

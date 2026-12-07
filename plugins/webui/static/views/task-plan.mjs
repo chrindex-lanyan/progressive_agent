@@ -1,6 +1,7 @@
 // Two read-only projections of one durable, session-scoped plan (not team tasks or jobs).
 import {el,patchChildren} from '../renderers/safe.mjs';
 import {formatLocalTime} from '../time.mjs';
+import {current as currentSession} from '../state.mjs';
 
 const GET = 'session.plan.get';
 const timeText = value => formatLocalTime(value) ?? '不可得';
@@ -143,4 +144,48 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
     return ticket.promise;
   }
   return {sync,reconcile};
+}
+
+// Independent of the personal plan and of optional Team functionality.
+export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=globalThis.document}) {
+  const method='session.blackboard.list', panel=doc.getElementById('blackboard-panel');
+  const list=doc.getElementById('blackboard-entries'), status=doc.getElementById('blackboard-status');
+  const removed=()=>state.data?.metadata?.lifecycle==='deleted' ||
+    (state.sessionLifecycleRevocation?.lifecycle==='deleted' && currentSession(state,state.sessionLifecycleRevocation));
+  const available=()=>!!(state.authenticated && state.session?.id && state.capabilities.has(method) && !removed());
+  const key=()=>JSON.stringify([available(),state.workspaceId,state.session?.id,state.epoch,state.connectionEpoch]);
+  let scope, request, pending=false;
+  async function read() {
+    if(request){pending=true;return;}
+    const id=state.session.id, controller=new AbortController(); request=controller;
+    const current=()=>request===controller && key()===scope;
+    try {
+      const result=await rpc.call(method,{session_id:id},undefined,controller.signal);
+      if(!current())return;
+      if(result?.session_id!==id || !Array.isArray(result.entries) || result.entries.length>64 ||
+        !result.entries.every(e=>typeof e?.key==='string' && typeof e.text==='string' && Number.isSafeInteger(e.revision)))throw Error('invalid board');
+      const entries=[...result.entries].sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0);
+      list.replaceChildren(...entries.map(({key,text,revision})=>{
+        const card=el(doc,'li','card task-plan-item');
+        card.append(el(doc,'strong','',key),el(doc,'p','task-plan-detail',text),el(doc,'p','hint','修订 '+revision));
+        return card;
+      }));
+      status.textContent=entries.length?'共 '+entries.length+' 项 · 按键排列':'暂无大黑板条目。';
+    } catch(error) {
+      if(!current())return;
+      list.replaceChildren();status.textContent='当前无法读取会话大黑板。';
+      if([401,403,404].includes(error?.status))pending=false;
+      if(error?.status===401)onUnauthorized?.(error);
+    } finally {
+      if(current()){request=null;if(pending){pending=false;void read();}}
+    }
+  }
+  function sync() {
+    const next=key();if(next===scope)return;
+    scope=next;request?.abort();request=null;pending=false;
+    panel.hidden=!available();list.replaceChildren();status.textContent=panel.hidden?'':'正在读取会话大黑板…';
+    if(!panel.hidden)return read();
+  }
+  function invalidate(){if(key()!==scope)return sync();if(available())return read();}
+  return {sync,invalidate};
 }

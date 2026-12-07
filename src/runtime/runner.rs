@@ -222,6 +222,15 @@ impl RuntimeService {
         Ok(Duration::from_secs(o.settings.max_turn_seconds).saturating_sub(o.elapsed()))
     }
 
+    pub(super) async fn run_completed(&self, session: Uuid, run: Uuid) -> Result<bool, RpcError> {
+        self.db(move |store| {
+            Ok(store
+                .run_in_session(session, run)?
+                .is_some_and(|record| record.status == "completed"))
+        })
+        .await
+    }
+
     pub(super) async fn save_run(
         &self,
         session: Uuid,
@@ -323,9 +332,7 @@ impl RuntimeService {
         }
         let requests = self
             .db(move |s| {
-                Ok(s.list_runs(session)?
-                    .into_iter()
-                    .find(|record| record.id == run)
+                Ok(s.run_in_session(session, run)?
                     .map(|record| record.requests))
             })
             .await
@@ -591,10 +598,16 @@ impl RuntimeService {
         // Freeze the local instruction scopes and skill selection from the same
         // physically verified step-boundary history. Their files and assets
         // are still checked separately, and writes recheck current rules.
-        let history = self.history(session).await?;
+        let (scope_dirs, skill_events) = self
+            .db(move |store| {
+                let mut scope_dirs = Vec::new();
+                let skill_events = skills::step_evidence(store, session, Some(&mut scope_dirs))?;
+                Ok((scope_dirs, skill_events))
+            })
+            .await?;
         let (instructions, instruction_scope_dirs) =
-            instructions::load_for_step(self, session, &history).await?;
-        let skills = skills::load_for_step(self, history, settings.skills.clone()).await?;
+            instructions::load_for_step(self, session, scope_dirs).await?;
+        let skills = skills::load_for_step(self, skill_events, settings.skills.clone()).await?;
         let step_id = Uuid::new_v4();
         let root_instructions = root_rules::load_for_step(self, session, run, step_id).await?;
         let root_image_read = if model.capabilities.tools {
@@ -602,6 +615,14 @@ impl RuntimeService {
         } else {
             None
         };
+        let frozen_history: Arc<crate::history_access::FrozenHistoryGrants> = self
+            .history_access
+            .get()
+            .filter(|_| model.capabilities.tools)
+            .map(|access| access.freeze_history_grants(session))
+            .transpose()?
+            .unwrap_or_default()
+            .into();
         let mut c = self.lock();
         let s = c.sessions.get_mut(&session).unwrap();
         // Recheck after any prior lock release; stop linearizes in this domain.
@@ -663,11 +684,8 @@ impl RuntimeService {
                     .history_access
                     .get()
                     .is_some_and(|access| access.model_global_kb_available(session)),
-            history_read: model.capabilities.tools
-                && self
-                    .history_access
-                    .get()
-                    .is_some_and(|access| access.available(session)),
+            history_read: frozen_history.has_history(),
+            frozen_history,
             root_write: model.capabilities.tools
                 && self
                     .history_access
@@ -786,7 +804,11 @@ impl RuntimeService {
                     Ok((inputs, document_sources))
                 })
                 .await?;
-            step.document_sources = document_sources;
+            step.document_sources = document_sources
+                || self
+                    .history_access
+                    .get()
+                    .is_some_and(|access| access.has_selected_documents(session));
             let automation_inputs = inputs.iter().map(|i| i.id).collect::<Vec<_>>();
             self.db(move |s| s.automation_start_inputs(session, &automation_inputs, run))
                 .await?;
@@ -1142,18 +1164,21 @@ impl RuntimeService {
             } else {
                 (None, None)
             };
-            if let Some(expected) = goal_candidate.take() {
+            let admitted_goal = if let Some(expected) = goal_candidate.take() {
                 if !step.model.capabilities.tools {
                     self.disarm_goal(session);
                     return Ok(TurnOutcome::NoWork);
                 }
-                if !self.admit_goal_round(session, run, &step, expected).await? {
+                let Some(goal) = self.admit_goal_round(session, run, &step, expected).await? else {
                     return Ok(TurnOutcome::NoWork);
-                }
-            }
+                };
+                Some(goal)
+            } else {
+                None
+            };
             self.freeze_main_boundary_context(session, run, &mut step, now())
                 .await?;
-            let snapshot = self
+            let mut snapshot = self
                 .snapshot_main(session, run, &mut step, input_ids, auxiliary, reminder)
                 .await?;
             #[cfg(test)]
@@ -1218,6 +1243,21 @@ impl RuntimeService {
                 })
             };
             if pending_input && !blocked {
+                if let Some(admitted) = admitted_goal {
+                    let step = step.id;
+                    if let Some((_, event)) = self
+                        .db(move |store| {
+                            store.change_goal(
+                                session,
+                                Uuid::new_v4(),
+                                crate::storage::GoalChange::PreemptRound { admitted, step },
+                            )
+                        })
+                        .await?
+                    {
+                        self.emit("session.event", json!({"session_id":session,"event":event}));
+                    }
+                }
                 return Ok(TurnOutcome::NoWork);
             }
             if !human_candidates.is_empty() {
@@ -1242,7 +1282,28 @@ impl RuntimeService {
                     o.human_goal_authority = true;
                 }
             }
-            let mut completion = self.model(session, run, &step, &snapshot).await?;
+            let mut completion = match self.model(session, run, &step, &snapshot).await {
+                Ok(completion) => completion,
+                Err(error)
+                    if error
+                        .data
+                        .as_ref()
+                        .and_then(|d| d["provider_code"].as_str())
+                        == Some("context_window_exceeded") =>
+                {
+                    match self
+                        .snapshot_main_for_overflow(session, run, &mut step, &snapshot)
+                        .await?
+                    {
+                        Some(recovery) => {
+                            snapshot = recovery;
+                            self.model(session, run, &step, &snapshot).await?
+                        }
+                        None => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
             if crate::providers::continuation::enabled(&step.model.config)
                 && let Some(frozen) = &step.progress
             {
@@ -1434,36 +1495,30 @@ impl RuntimeService {
         }
         let calls = substantive_calls.clone();
         self.db(move |s| {
-            if !s.pending_inputs(session)?.is_empty() {
+            if s.has_pending_inputs(session)? {
                 return Ok(false);
             }
-            let events = all_events(s, session)?;
-            let mut reads = 0;
-            for event in events
-                .iter()
-                .rev()
-                .take_while(|event| event.kind != "run.started")
-            {
-                if event.kind != "tool.result"
-                    || event.payload["status"] != "completed"
-                    || !event.payload["call_id"]
+            let mut reads = 0_u64;
+            let mut wrote = false;
+            s.visit_observed_journal(session, |event| {
+                if event.kind == "run.started" {
+                    reads = 0;
+                    wrote = false;
+                } else if event.kind == "tool.result"
+                    && event.payload["status"] == "completed"
+                    && event.payload["call_id"]
                         .as_str()
                         .is_some_and(|id| calls.contains(id))
                 {
-                    continue;
-                }
-                match event.payload["effect"].as_str() {
-                    Some("write" | "confirmed") => return Ok(true),
-                    Some("read") => {
-                        reads += 1;
-                        if reads >= 3 {
-                            return Ok(true);
-                        }
+                    match event.payload["effect"].as_str() {
+                        Some("write" | "confirmed") => wrote = true,
+                        Some("read") => reads += 1,
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            Ok(false)
+                Ok(())
+            })?;
+            Ok(wrote || reads >= 3)
         })
         .await
     }

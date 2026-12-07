@@ -14,3 +14,17 @@ export function formatLocalTime(raw) {
   return String(date.getFullYear()).padStart(4,'0')+'-'+two(date.getMonth()+1)+'-'+two(date.getDate())
     +' '+two(date.getHours())+':'+two(date.getMinutes())+':'+two(date.getSeconds())+' '+zone;
 }
+
+export function formatDuration(ms) {
+  if(typeof ms!=='number'||!Number.isSafeInteger(ms)||ms<0)return null;
+  if(ms<1000)return ms+' ms';
+  const tenths=Math.round(ms/100);
+  if(tenths<600){
+    const whole=Math.floor(tenths/10),frac=tenths%10;
+    return (frac?whole+'.'+frac:String(whole))+' s';
+  }
+  const totalSec=Math.round(ms/1000);
+  const hours=Math.floor(totalSec/3600),minutes=Math.floor((totalSec%3600)/60),seconds=totalSec%60;
+  if(hours)return minutes?hours+' h '+minutes+' m':hours+' h';
+  return seconds?minutes+' m '+seconds+' s':minutes+' m';
+}

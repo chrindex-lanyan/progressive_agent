@@ -30,7 +30,7 @@ pub struct SseEvent {
 /// returns [`SseError::Poisoned`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SseError {
-    /// A completed line was not valid UTF-8. Invalid sequences are also
+    /// A non-comment line was not valid UTF-8. Invalid sequences are also
     /// detected before the line terminator when the byte cannot possibly begin
     /// or continue a valid sequence.
     InvalidUtf8,
@@ -223,7 +223,10 @@ impl Decoder {
         if self.line.len() >= self.max_event_bytes {
             return Err(SseError::TooLarge);
         }
-        self.validate_utf8_byte(byte)?;
+        // Comment payload is discarded at the line boundary, not decoded.
+        if self.line.first() != Some(&b':') {
+            self.validate_utf8_byte(byte)?;
+        }
         self.line.push(byte);
         Ok(())
     }

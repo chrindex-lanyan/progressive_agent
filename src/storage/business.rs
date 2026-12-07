@@ -5,6 +5,32 @@ use crate::{
     images::{InputImageSource, LoadedImage},
 };
 
+#[derive(Default)]
+pub(crate) struct InputConsumption {
+    expected: HashMap<Uuid, Uuid>,
+}
+
+impl InputConsumption {
+    pub(crate) fn observe(&mut self, snapshot: &JournalEvent) -> std::result::Result<(), RpcError> {
+        if snapshot.kind != "request.snapshot" {
+            return Ok(());
+        }
+        for id in snapshot_input_ids(snapshot)? {
+            if self
+                .expected
+                .insert(id, snapshot.event_id)
+                .is_some_and(|previous| previous != snapshot.event_id)
+            {
+                return Err(RpcError::new(
+                    CONFLICT,
+                    "input appears in conflicting snapshots",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct PreparedAttachmentInput {
     record: InputRecord,
     encoded: String,
@@ -229,6 +255,11 @@ impl Storage {
                 params![record.id.to_string(),record.session_id.to_string(),record.operation_id.to_string(),
                         record.content,record.created_at,encoded],
             ).map_err(storage_error)?;
+            for (ordinal, image) in record.images.iter().enumerate() {
+                tx.execute("INSERT INTO session_asset_sources(session_id,kind,source_id,ordinal,sha256,bytes,media_type)
+                    VALUES (?1,'input_image',?2,?3,?4,?5,?6)",params![record.session_id.to_string(),record.id.to_string(),ordinal,
+                    image.asset.sha256,image.asset.bytes,image.media_type]).map_err(storage_error)?;
+            }
             input_documents::insert(&tx, &record).map_err(storage_error)?;
             tx.commit().map_err(storage_error)?;
             Ok(record)
@@ -291,22 +322,39 @@ impl Storage {
     }
 
     pub fn list_inputs(&self, session: Uuid) -> std::result::Result<Vec<InputRecord>, RpcError> {
+        self.input_records(session, false)
+    }
+
+    fn input_records(
+        &self,
+        session: Uuid,
+        pending_only: bool,
+    ) -> std::result::Result<Vec<InputRecord>, RpcError> {
         self.get_session(session)?;
-        // Offline retention also reads pre-v24 databases without migrating them.
-        let query = if self.schema_version() >= 24 {
-            "SELECT id,session_id,operation_id,content,created_at,consumed_by,origin,images_json FROM inputs WHERE session_id=?1 ORDER BY rowid"
+        // Offline readers can open earlier databases without migrating them.
+        let version = self.schema_version();
+        let images = if version >= 24 { "images_json" } else { "'[]'" };
+        let filter = if pending_only {
+            "AND consumed_by IS NULL"
         } else {
-            "SELECT id,session_id,operation_id,content,created_at,consumed_by,origin,'[]' FROM inputs WHERE session_id=?1 ORDER BY rowid"
+            ""
         };
-        let mut stmt = self.db.prepare(query).map_err(storage_error)?;
-        let rows = stmt
+        let query = format!(
+            "SELECT id,session_id,operation_id,content,created_at,consumed_by,origin,{images}
+             FROM inputs WHERE session_id=?1 {filter} ORDER BY rowid"
+        );
+        let mut stmt = self.db.prepare_cached(&query).map_err(storage_error)?;
+        let mut inputs = stmt
             .query_map([session.to_string()], input_row)
-            .map_err(storage_error)?;
-        let mut inputs = rows
+            .map_err(storage_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?;
-        if self.schema_version() >= 25 {
-            let mut documents = input_documents::document_rows(&self.db, session, None)?;
+        if version >= 25 {
+            let mut documents = if pending_only {
+                input_documents::pending_document_rows(&self.db, session)?
+            } else {
+                input_documents::document_rows(&self.db, session, None)?
+            };
             for input in &mut inputs {
                 input.documents = documents.remove(&input.id).unwrap_or_default();
                 if !input.documents.is_empty() && input.origin != InputOrigin::User {
@@ -359,7 +407,7 @@ impl Storage {
         Ok((inputs, total))
     }
 
-    pub(crate) fn state_pending_question(
+    pub(crate) fn pending_question(
         &self,
         session: Uuid,
     ) -> std::result::Result<Option<super::QuestionRecord>, RpcError> {
@@ -371,23 +419,22 @@ impl Storage {
         id.map(|id| self.find_question(session, id)).transpose()
     }
 
+    pub(crate) fn has_pending_inputs(&self, session: Uuid) -> std::result::Result<bool, RpcError> {
+        self.get_session(session)?;
+        self.db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM inputs WHERE session_id=?1 AND consumed_by IS NULL)",
+            )
+            .map_err(storage_error)?
+            .query_row([session.to_string()], |row| row.get(0))
+            .map_err(storage_error)
+    }
+
     pub fn pending_inputs(&self, session: Uuid) -> std::result::Result<Vec<InputRecord>, RpcError> {
-        // User/operator input keeps its relative order and always precedes
-        // non-direct input. Team messages/completions share stable rowid order.
-        let mut direct = Vec::new();
-        let mut team = Vec::new();
-        for input in self.list_inputs(session)? {
-            if input.consumed_by.is_some() {
-                continue;
-            }
-            if input.origin.is_direct() {
-                direct.push(input);
-            } else {
-                team.push(input);
-            }
-        }
-        direct.extend(team);
-        Ok(direct)
+        let mut inputs = self.input_records(session, true)?;
+        // Direct input precedes team and job notifications, preserving row order in each group.
+        inputs.sort_by_key(|input| !input.origin.is_direct());
+        Ok(inputs)
     }
 
     pub fn consume_inputs(
@@ -443,26 +490,18 @@ impl Storage {
         &mut self,
         session: Uuid,
     ) -> std::result::Result<(), RpcError> {
-        self.get_session(session)?;
-        let journal = self.verified_journal(session).map_err(storage_error)?;
-        let mut expected = HashMap::new();
-        for snapshot in journal
-            .iter()
-            .filter(|event| event.kind == "request.snapshot")
-        {
-            for id in snapshot_input_ids(snapshot)? {
-                if expected
-                    .insert(id, snapshot.event_id)
-                    .is_some_and(|previous| previous != snapshot.event_id)
-                {
-                    return Err(RpcError::new(
-                        CONFLICT,
-                        "input appears in conflicting snapshots",
-                    ));
-                }
-            }
-        }
+        let mut facts = InputConsumption::default();
+        self.visit_observed_journal(session, |event| facts.observe(event))?;
+        self.reconcile_observed_inputs(session, facts)
+    }
 
+    pub(crate) fn reconcile_observed_inputs(
+        &mut self,
+        session: Uuid,
+        facts: InputConsumption,
+    ) -> std::result::Result<(), RpcError> {
+        self.get_session(session)?;
+        let mut expected = facts.expected;
         let mut pending = Vec::new();
         let mut documents = input_documents::document_rows(&self.db, session, None)?;
         let mut document_consumers = Vec::with_capacity(documents.len());
@@ -654,11 +693,7 @@ impl Storage {
             return Err(RpcError::new(CONFLICT, "run_id belongs to another session"));
         }
         self.require_active(session)?;
-        if self
-            .list_runs(session)?
-            .iter()
-            .any(|run| !terminal_run(&run.status))
-        {
+        if self.unfinished_run(session)?.is_some() {
             return Err(RpcError::new(
                 CONFLICT,
                 "session already has an unfinished run",
@@ -730,6 +765,33 @@ impl Storage {
             params![record.status,steps,requests,record.reason,record.finished_at,run_id.to_string()]
         ).map(|_| record).map_err(storage_error);
         self.business_result(result)
+    }
+
+    pub(crate) fn unfinished_run(
+        &self,
+        session: Uuid,
+    ) -> std::result::Result<Option<RunRecord>, RpcError> {
+        self.db
+            .prepare_cached(
+                "SELECT id,session_id,status,reason,created_at,finished_at,steps,requests
+                 FROM runs WHERE session_id=?1 AND status IN ('active','waiting_approval')",
+            )
+            .map_err(storage_error)?
+            .query_row([session.to_string()], run_row)
+            .optional()
+            .map_err(storage_error)
+    }
+
+    pub(crate) fn run_in_session(
+        &self,
+        session: Uuid,
+        run: Uuid,
+    ) -> std::result::Result<Option<RunRecord>, RpcError> {
+        self.get_session(session)?;
+        Ok(self
+            .find_run(run)
+            .map_err(storage_error)?
+            .filter(|record| record.session_id == session))
     }
 
     pub fn list_runs(&self, session: Uuid) -> std::result::Result<Vec<RunRecord>, RpcError> {
@@ -818,8 +880,14 @@ impl Storage {
     }
 
     pub(super) fn find_run(&self, id: Uuid) -> Result<Option<RunRecord>> {
-        Ok(self.db.query_row("SELECT id,session_id,status,reason,created_at,finished_at,steps,requests FROM runs WHERE id=?1",
-            [id.to_string()], run_row).optional()?)
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT id,session_id,status,reason,created_at,finished_at,steps,requests
+                 FROM runs WHERE id=?1",
+            )?
+            .query_row([id.to_string()], run_row)
+            .optional()?)
     }
 
     pub fn create_approval(
@@ -920,6 +988,36 @@ impl Storage {
             .query_map([session.to_string()], approval_row)
             .map_err(storage_error)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)
+    }
+
+    pub(crate) fn has_pending_approval(
+        &self,
+        session: Uuid,
+    ) -> std::result::Result<bool, RpcError> {
+        self.get_session(session)?;
+        self.db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM approvals WHERE session_id=?1 AND status='pending')",
+            )
+            .map_err(storage_error)?
+            .query_row([session.to_string()], |row| row.get(0))
+            .map_err(storage_error)
+    }
+
+    pub(crate) fn pending_approval_ids(
+        &self,
+        session: Uuid,
+    ) -> std::result::Result<Vec<Uuid>, RpcError> {
+        self.get_session(session)?;
+        self.db
+            .prepare_cached(
+                "SELECT id FROM approvals WHERE session_id=?1 AND status='pending' ORDER BY rowid",
+            )
+            .map_err(storage_error)?
+            .query_map([session.to_string()], |row| uuid_column(row, 0))
+            .map_err(storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)
     }
 

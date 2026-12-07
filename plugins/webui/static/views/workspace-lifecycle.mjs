@@ -7,37 +7,52 @@ export const WORKSPACE_LIFECYCLE_CAPABILITIES = Object.freeze(['workspace.get','
 export const workspaceStateSupported = state => !!state?.authenticated && state.capabilities?.has?.('workspace.get') === true;
 export const workspaceLifecycleSupported = state => !!state?.authenticated && WORKSPACE_LIFECYCLE_CAPABILITIES.every(cap => state.capabilities?.has?.(cap));
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) && value !== '00000000-0000-0000-0000-000000000000';
+const identityError = message => Object.assign(Error(message), {identityConflict: true});
 function parseWorkspace(value, current = false) {
   if (!value || !uuid(value.workspace_id) || !['active','archived'].includes(value.lifecycle)
       || !Number.isSafeInteger(value.revision) || value.revision < 1 || typeof value.workspace_dir !== 'string'
-      || typeof value.path_utf8 !== 'boolean' || (current && typeof value.execution_available !== 'boolean')) throw Error('工作区状态格式无效，请刷新。');
-  if (current && value.lifecycle === 'archived' && value.execution_available) throw Error('工作区执行状态不一致，请刷新。');
+      || typeof value.path_utf8 !== 'boolean' || (current && typeof value.execution_available !== 'boolean')) throw identityError('工作区状态格式无效，请刷新。');
+  if (current && value.lifecycle === 'archived' && value.execution_available) throw identityError('工作区执行状态不一致，请刷新。');
   return {...value};
 }
 const label = value => value === 'archived' ? '已归档' : '活动';
 
 export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOpenMerge = () => false, onOpenMerge = () => false, onStatus = (message, kind) => { if ($('workspace-lifecycle-status')) status('workspace-lifecycle-status',message,kind); }} = {}) {
-  let generation = 0, connection = state.connectionEpoch, reading = null, mutation = null, stale = true, rows = [], filter = 'active', placeholderStatus = true;
-  let directorySignature = '';
+  let generation = 0, connection = state.connectionEpoch, workspaceId = state.workspaceId, reading = null, mutation = null, stale = true, rows = [], filter = 'active', placeholderStatus = true;
+  let renderedIdentities = null;
   const readable = () => workspaceStateSupported(state);
   const supported = () => workspaceLifecycleSupported(state);
   function clear({loading = false} = {}) {
     generation++; reading = null; mutation = null; stale = true; rows = []; filter = 'active'; state.workspaceLifecycle = null; state.workspaceLifecycleLoading = loading;
-    connection = state.connectionEpoch;
+    connection = state.connectionEpoch; workspaceId = state.workspaceId;
     const select = $('workspace-lifecycle-filter'); if (select) select.value = filter;
     onStatus('尚未读取工作区状态。');placeholderStatus = true;
   }
   function sync() {
-    if (connection !== state.connectionEpoch) clear({loading: readable()});
-    else if (!readable() && (state.workspaceLifecycle || state.workspaceLifecycleLoading || reading || mutation)) clear();
-    else if (!supported() && (rows.length || mutation || reading?.list)) {
+    if (workspaceId !== state.workspaceId) {
+      clear({loading: readable()});
+    } else if (!readable() && (state.workspaceLifecycle || state.workspaceLifecycleLoading || reading || mutation)) {
+      clear();
+    } else if (connection !== state.connectionEpoch) {
+      // A physical connection generation is not a workspace identity change.
+      // Keep the last confirmed workspace while the new generation re-reads it,
+      // so a transient reconnect cannot disable writing or blank the panel.
+      connection = state.connectionEpoch;
+      generation++;
+      reading = null; mutation = null;
+      stale = true;
+      state.workspaceLifecycleLoading = !state.workspaceLifecycle && readable();
+      render();
+      return;
+    } else if (!supported() && (rows.length || mutation || reading?.list)) {
       rows = []; mutation = null;
       if (reading?.list) { reading = null; state.workspaceLifecycleLoading = false; }
     }
     render();
   }
   function render() {
-    const section = $('workspace-lifecycle'); if (section) section.hidden = !supported();
+    const canManage = supported();
+    const section = $('workspace-lifecycle'); if (section) section.hidden = !canManage;
     const workspace = state.workspaceLifecycle;
     for (const [id,value] of Object.entries({
       'workspace-lifecycle-id': workspace?.workspace_id ?? '尚未读取',
@@ -45,46 +60,36 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
       'workspace-lifecycle-state': workspace ? label(workspace.lifecycle) + (stale ? '（待核对）' : '') : '尚未读取',
       'workspace-lifecycle-revision': workspace?.revision ?? '尚未读取',
     })) { const node = $(id); if (node) node.textContent = String(value); }
-    const disabled = !supported() || stale || !!reading || !!mutation || !workspace;
+    const disabled = !canManage || stale || !!reading || !!mutation || !workspace;
     const archive = $('workspace-lifecycle-archive'), restore = $('workspace-lifecycle-restore');
     if (archive) archive.disabled = disabled || workspace?.lifecycle !== 'active' || !workspace?.execution_available;
     if (restore) restore.disabled = disabled || workspace?.lifecycle !== 'archived';
-    const merge = $('workspace-lifecycle-merge');
+    const merge = $('workspace-lifecycle-merge'), mergeHelp = $('workspace-lifecycle-merge-help');
+    const showMerge = canManage && (merge || mergeHelp) && canOpenMerge();
     if (merge) {
-      merge.hidden = !supported() || !canOpenMerge();
+      merge.hidden = !showMerge;
       merge.disabled = disabled || workspace?.lifecycle !== 'active' || !workspace?.execution_available;
     }
-    const mergeHelp = $('workspace-lifecycle-merge-help');
-    if (mergeHelp) mergeHelp.hidden = !supported() || !canOpenMerge();
-    const refresh = $('workspace-lifecycle-refresh'); if (refresh) refresh.disabled = !supported() || !!reading || !!mutation;
-    const select = $('workspace-lifecycle-filter'); if (select) select.disabled = !supported() || !!reading || !!mutation;
-    const known = $('settings-workspace-known'), knownSection = $('workspace-known-directories');
-    if (known && knownSection) {
-      const directories = [...new Set((supported() ? rows : []).filter(row => row.path_utf8 && row.workspace_dir).map(row => row.workspace_dir))];
-      const signature = JSON.stringify(directories);
-      if (signature !== directorySignature) {
-        directorySignature = signature;
-        const placeholder = el(document, 'option', '', '请选择目录，或在下面输入新路径');
-        placeholder.value = ''; known.replaceChildren(placeholder);
-        for (const path of directories) {
-          const option = el(document, 'option', '', path); option.value = path; known.append(option);
-        }
-      }
-      knownSection.hidden = !directories.length;
-    }
+    if (mergeHelp) mergeHelp.hidden = !showMerge;
+    const refresh = $('workspace-lifecycle-refresh'); if (refresh) refresh.disabled = !canManage || !!reading || !!mutation;
+    const select = $('workspace-lifecycle-filter'); if (select) select.disabled = !canManage || !!reading || !!mutation;
     const list = $('workspace-lifecycle-list');
-    if (list) list.replaceChildren(...rows.filter(row=>filter==='all'||row.lifecycle===filter).map(row => {
+    if (!list) { renderedIdentities = null; return; }
+    // List reads and invalidations always replace the rows array, never mutate it.
+    if (renderedIdentities?.list === list && renderedIdentities.rows === rows && renderedIdentities.filter === filter) return;
+    list.replaceChildren(...rows.filter(row=>filter==='all'||row.lifecycle===filter).map(row => {
       const item = el(document,'li','card');
       item.append(el(document,'strong','',label(row.lifecycle) + (row.current ? ' · 当前工作区' : '')),
         el(document,'p','history-reference',row.workspace_dir),el(document,'p','hint',`ID：${row.workspace_id} · 修订 ${row.revision}`));
       return item;
     }));
+    renderedIdentities = {list,rows,filter};
   }
   function accept(value, forceNotify = false) {
     const workspace = parseWorkspace(value,true), previous = state.workspaceLifecycle;
-    if (previous && previous.workspace_id !== workspace.workspace_id) throw Error('当前工作区已变化，请重新连接。');
+    if (previous && previous.workspace_id !== workspace.workspace_id) throw identityError('当前工作区已变化，请重新连接。');
     if (previous && workspace.revision < previous.revision) return false;
-    if (previous && workspace.revision === previous.revision && workspace.lifecycle !== previous.lifecycle) throw Error('工作区修订状态不一致，请刷新。');
+    if (previous && workspace.revision === previous.revision && workspace.lifecycle !== previous.lifecycle) throw identityError('工作区修订状态不一致，请刷新。');
     const changed = JSON.stringify(previous) !== JSON.stringify(workspace);
     state.workspaceLifecycle = workspace;
     if (changed || forceNotify) onChange();
@@ -118,14 +123,14 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
         if (!valid()) return false;
         stateRead = false; // A contradictory identity response must fail closed.
         if (result?.current_workspace_id !== state.workspaceLifecycle.workspace_id || result.management_scope !== 'current_workspace'
-            || !Array.isArray(result.workspaces) || result.workspaces.length > 10000) throw Error('工作区列表不匹配，请刷新。');
+            || !Array.isArray(result.workspaces) || result.workspaces.length > 10000) throw identityError('工作区列表不匹配，请刷新。');
         const parsed = result.workspaces.map(row => {
           const value = parseWorkspace(row);
-          if (typeof row.current !== 'boolean' || row.current !== (value.workspace_id === result.current_workspace_id)) throw Error('工作区列表状态不一致，请刷新。');
-          if (row.current && (value.revision !== state.workspaceLifecycle.revision || value.lifecycle !== state.workspaceLifecycle.lifecycle)) throw Error('读取期间工作区已变化，请刷新。');
+          if (typeof row.current !== 'boolean' || row.current !== (value.workspace_id === result.current_workspace_id)) throw identityError('工作区列表状态不一致，请刷新。');
+          if (row.current && (value.revision !== state.workspaceLifecycle.revision || value.lifecycle !== state.workspaceLifecycle.lifecycle)) throw identityError('读取期间工作区已变化，请刷新。');
           return value;
         });
-        if (new Set(parsed.map(row => row.workspace_id)).size !== parsed.length) throw Error('工作区列表包含重复身份。');
+        if (new Set(parsed.map(row => row.workspace_id)).size !== parsed.length) throw identityError('工作区列表包含重复身份。');
         rows = parsed; stateRead = true;
       }
       if (!quiet) {
@@ -143,9 +148,16 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
         const wasLoading = state.workspaceLifecycleLoading;
         state.workspaceLifecycleLoading = false;
         if (!stateRead) {
-          stale = true; rows = [];
-          if (state.workspaceLifecycle?.execution_available) { state.workspaceLifecycle = {...state.workspaceLifecycle,execution_available:false}; onChange(); }
-          else if (wasLoading) onChange();
+          stale = true;
+          // Keep the last snapshot across transient transport failures, but
+          // fail closed when the server returns a contradictory identity.
+          if (error?.identityConflict) {
+            rows = [];
+            if (state.workspaceLifecycle?.execution_available) {
+              state.workspaceLifecycle = {...state.workspaceLifecycle, execution_available: false};
+            }
+          }
+          if (state.workspaceLifecycle || wasLoading) onChange();
         }
         onStatus(humanizeError(error).slice(0,700),'is-error');placeholderStatus = false;
       }
@@ -165,7 +177,14 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
       state.workspaceLifecycleLoading = false;
       if (!accept(payload?.workspace)) return false;
       stale = true; rows = []; render(); return true;
-    } catch { stale = true; rows = []; render(); return false; }
+    } catch (error) {
+      stale = true; rows = [];
+      if (error?.identityConflict && state.workspaceLifecycle?.execution_available) {
+        state.workspaceLifecycle = {...state.workspaceLifecycle, execution_available: false};
+        onChange();
+      }
+      render(); return false;
+    }
   }
   function openMerge() {
     sync(); const workspace = state.workspaceLifecycle;

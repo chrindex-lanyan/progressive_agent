@@ -2385,24 +2385,12 @@ fn existing_v12_reopen_backfills_counted_without_changing_legacy_rows() {
             ],
         )
         .unwrap();
-    storage
-        .db
-        .execute_batch(
-            "DROP TRIGGER attachment_grants_session_inactive;
-             DROP TRIGGER attachment_grants_session_retirement;
-             DROP TRIGGER attachment_grants_workspace_inactive;
-             DROP TABLE attachment_grants;
-             DROP INDEX input_documents_sha256;
-             DROP TRIGGER session_history_grants_session_retired;
-             DROP TRIGGER session_history_grants_workspace_retired;
-             DROP TABLE session_history_grants;
-             DROP TABLE session_team_modes;
-             DROP TABLE IF EXISTS team_task_claims;
-             DROP INDEX IF EXISTS team_task_claims_team;
-             ALTER TABLE team_member_tool_calls DROP COLUMN counted;
-             DROP TABLE retired_operation_ids; DROP TABLE session_retirements; DROP TABLE workspace_bindings; DROP INDEX workspaces_one_active_path; DROP TABLE workspace_actions; ALTER TABLE workspaces DROP COLUMN lifecycle; ALTER TABLE workspaces DROP COLUMN revision; ALTER TABLE inputs DROP COLUMN images_json; DROP TABLE IF EXISTS input_documents; DROP INDEX IF EXISTS inputs_session_id_identity; PRAGMA user_version=12;",
-        )
-        .unwrap();
+    crate::storage::legacy_schema::demote_schema_to(
+        &storage.db,
+        12,
+        "ALTER TABLE team_member_tool_calls DROP COLUMN counted; PRAGMA user_version=12;",
+    )
+    .unwrap();
     drop(storage);
 
     let storage =
@@ -2778,15 +2766,7 @@ fn seed_started_kb_and_file_evidence(
     }
 }
 
-fn assert_kb_interrupted_file_unknown(
-    storage: &Storage,
-    session: Uuid,
-    run_id: Uuid,
-    member_id: Uuid,
-) {
-    let calls = storage
-        .member_tool_calls(session, run_id, member_id)
-        .unwrap();
+fn assert_kb_interrupted_file_unknown(calls: &[MemberToolCall]) {
     let kb = calls
         .iter()
         .find(|call| call.provider_tool_id == "kb-call")
@@ -2808,8 +2788,61 @@ fn stop_member_settles_started_kb_interrupted_and_file_unknown() {
     let (_root, mut storage, session, member) = fixture();
     let run = start_tool(&mut storage, session, member.id);
     seed_started_kb_and_file_evidence(&mut storage, session, run.id, member.id);
+    let original = storage
+        .member_tool_calls(session, run.id, member.id)
+        .unwrap();
     storage.stop_member(session, member.id).unwrap();
-    assert_kb_interrupted_file_unknown(&storage, session, run.id, member.id);
+
+    #[cfg(target_os = "linux")]
+    let storage = {
+        let workspace = storage.workspace_id;
+        drop(storage);
+        // Take both readings from the same read-only snapshot, without recovery.
+        let mut snapshot = retention::open_offline(&_root.path().join("data")).unwrap();
+        snapshot
+            .db
+            .execute_batch("BEGIN DEFERRED TRANSACTION")
+            .unwrap();
+        let report =
+            session_retention::inspect_snapshot(&mut snapshot, session, None, None).unwrap();
+        assert_eq!(report["session_id"], json!(session));
+        assert_eq!(report["workspace_id"], json!(workspace));
+        assert_eq!(report["business_state"]["teams"], 1);
+        for key in [
+            "active_members",
+            "active_dispatches",
+            "active_runs",
+            "active_jobs",
+        ] {
+            assert_eq!(report["business_state"][key], 0, "{key}");
+        }
+        assert_eq!(report["controls"]["needs_review"], false);
+        let blockers = report["blockers"].as_array().unwrap();
+        for blocker in [
+            "persisted_execution_requires_recovery",
+            "unresolved_effects_require_review",
+        ] {
+            assert!(!blockers.contains(&json!(blocker)), "{blocker}");
+        }
+        let runs = snapshot.member_runs(session, member.id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, run.id);
+        assert_eq!(runs[0].team_id, run.team_id);
+        assert_eq!(runs[0].status, "failed");
+        assert_eq!(runs[0].error_code.as_deref(), Some("member_stopped"));
+        snapshot
+    };
+
+    let calls = storage
+        .member_tool_calls(session, run.id, member.id)
+        .unwrap();
+    assert!(
+        calls
+            .iter()
+            .map(|call| call.id)
+            .eq(original.iter().map(|call| call.id))
+    );
+    assert_kb_interrupted_file_unknown(&calls);
 }
 
 #[test]
@@ -2835,10 +2868,10 @@ fn success_and_failure_finalizers_settle_started_kb_interrupted_and_file_unknown
             )
         };
         result.unwrap();
-        assert_kb_interrupted_file_unknown(&storage, session, run.id, member.id);
         let calls = storage
             .member_tool_calls(session, run.id, member.id)
             .unwrap();
+        assert_kb_interrupted_file_unknown(&calls);
         assert_eq!(calls.len(), 2, "no duplicate evidence rows");
     }
 }
@@ -2852,11 +2885,60 @@ fn startup_recovery_settles_started_kb_interrupted_and_file_unknown() {
     assert_eq!(report.orphaned_runs, 1);
     assert_eq!(report.interrupted_tools, 1);
     assert_eq!(report.unknown_tools, 1);
-    assert_kb_interrupted_file_unknown(&storage, session, run.id, member.id);
     let calls = storage
         .member_tool_calls(session, run.id, member.id)
         .unwrap();
+    assert_kb_interrupted_file_unknown(&calls);
     assert_eq!(calls.len(), 2);
+}
+
+#[test]
+fn startup_recovery_preserves_bound_uninjected_delivery_without_requeueing_it() {
+    let (root, mut storage, session, member) = fixture();
+    let message = storage
+        .send_message(session, None, Some(member.id), "synthetic delivery")
+        .unwrap();
+    let (_, candidate) = storage
+        .pending_member_delivery(session, &BTreeSet::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(candidate, message.id);
+    let run = storage
+        .start_member_message_run(
+            session,
+            Uuid::new_v4(),
+            member.id,
+            &selection(),
+            &tool_limits(),
+            message.id,
+        )
+        .unwrap();
+    // Stop after durable admission, with no request or injection recorded.
+    drop(storage);
+    let mut storage =
+        Storage::open(&root.path().join("data"), &root.path().join("workspace")).unwrap();
+    let report = storage.recover_team_dispatches("new epoch").unwrap();
+    assert_eq!(report.orphaned_runs, 1);
+    let delivery = storage
+        .member_wait_result(session, MemberWaitTarget::Message(message.id))
+        .unwrap();
+    assert_eq!(delivery["message_id"], json!(message.id));
+    assert_eq!(delivery["run_id"], json!(run.id));
+    assert_eq!(delivery["status"], "orphaned");
+    assert_eq!(delivery["injected_at"], Value::Null);
+    assert_eq!(storage.message_receipt(message.id).unwrap(), (None, None));
+    assert!(
+        storage
+            .pending_member_delivery_sessions()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        storage
+            .pending_member_delivery(session, &BTreeSet::new())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

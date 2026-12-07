@@ -69,7 +69,18 @@ fn unencrypted_reasoning_replay_is_opt_in_and_bound_to_the_session() {
     unencrypted["content"] = json!([{"type":"reasoning_text","text":"DO_NOT_LOG_REASONING"}]);
     let event = terminal(vec![unencrypted.clone(), call()]);
     assert_eq!(
-        failed(collect_with_config(&strict, &first, vec![event.clone()])).code(),
+        failed(collect_with_config(
+            &strict,
+            &first,
+            vec![
+                json!({"type":"response.reasoning_part.added","output_index":0,"item_id":"rs_compat",
+                    "content_index":0,"part":{"type":"reasoning_text","text":""}}),
+                json!({"type":"response.reasoning_part.done","output_index":0,"item_id":"rs_compat",
+                    "content_index":0,"part":{"type":"reasoning_text","text":"not terminal authority"}}),
+                event.clone(),
+            ],
+        ))
+        .code(),
         "continuation_encrypted_content_missing"
     );
     let completion = collect_with_config(&compat, &first, vec![event]).unwrap();
@@ -411,6 +422,299 @@ fn continuation_configuration_updates_preserve_legacy_and_independent_tool_optin
 }
 
 #[test]
+fn continuation_null_text_logprobs_match_absence_in_both_frames() {
+    let config = config();
+    let first = build_request(&config, &history(), &tools()).unwrap();
+    // Published Responses output_text shape, with synthetic text and neighbors.
+    let message = json!({"type":"message","id":"msg_1","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":"checking","annotations":[]}]});
+    let replay = |done_null, terminal_null| {
+        let mut done = message.clone();
+        let mut final_item = message.clone();
+        if done_null {
+            done["content"][0]["logprobs"] = Value::Null;
+        }
+        if terminal_null {
+            final_item["content"][0]["logprobs"] = Value::Null;
+        }
+        let output = vec![reasoning("rs_1"), final_item, call()];
+        let completion = collect(
+            &first,
+            vec![
+                json!({"type":"response.content_part.done","output_index":1,"item_id":"msg_1",
+                    "content_index":0,"part":done["content"][0]}),
+                json!({"type":"response.output_item.done","output_index":1,"item":done}),
+                terminal(output),
+            ],
+        )?;
+        validate_message(&completion.message)?;
+        validate_metadata(&completion.message, &completion.metadata)?;
+        let mut messages = history();
+        messages.extend([
+            completion.message.clone(),
+            json!({"role":"tool","tool_call_id":"call_1","content":"synthetic result"}),
+        ]);
+        let second = build_request(&config, &messages, &tools())?;
+        validate_body(&config, &second)?;
+        Ok::<_, ProviderError>((completion, second))
+    };
+    let (expected, expected_body) = replay(false, false).unwrap();
+    assert_eq!(
+        expected.message[FIELD]["output"],
+        json!([reasoning("rs_1"), message, call()])
+    );
+    assert_eq!(expected.message["content"], "checking");
+    for (done_null, terminal_null) in [(true, false), (false, true), (true, true)] {
+        let (actual, body) = replay(done_null, terminal_null).unwrap();
+        assert_eq!(actual.message, expected.message);
+        assert_eq!(actual.metadata, expected.metadata);
+        assert_eq!(body.to_string(), expected_body.to_string());
+    }
+
+    let mut tampered = expected.message;
+    tampered[FIELD]["output"][1]["content"][0]["logprobs"] = Value::Null;
+    assert_eq!(
+        failed(validate_message(&tampered)).code(),
+        "continuation_content_part"
+    );
+    let mut raw = expected_body;
+    let message_index = first["input"].as_array().unwrap().len() + 1;
+    raw["input"][message_index]["content"][0]["logprobs"] = Value::Null;
+    assert_eq!(
+        failed(validate_body(&config, &raw)).code(),
+        "continuation_content_part"
+    );
+}
+
+#[test]
+fn continuation_null_text_logprobs_do_not_mask_completed_item_differences() {
+    let body = build_request(&config(), &history(), &tools()).unwrap();
+    let replay = |done, final_item| {
+        collect(
+            &body,
+            vec![
+                json!({"type":"response.output_item.done","output_index":0,"item":done}),
+                terminal(vec![final_item]),
+            ],
+        )
+    };
+    let mut null = text("msg_1", "answer");
+    null["content"][0]["logprobs"] = Value::Null;
+    for entries in [
+        json!([]),
+        json!([{"token":"answer","logprob":-0.25,"bytes":[97,110,115,119,101,114],"top_logprobs":[]}]),
+    ] {
+        let mut populated = null.clone();
+        populated["content"][0]["logprobs"] = entries;
+        let completion = replay(populated.clone(), populated.clone()).unwrap();
+        assert_eq!(completion.message[FIELD]["output"][0], populated);
+        for (done, final_item) in [(null.clone(), populated.clone()), (populated, null.clone())] {
+            assert_eq!(
+                failed(replay(done, final_item)).code(),
+                "continuation_output_mismatch"
+            );
+        }
+    }
+    assert_eq!(
+        failed(replay(null.clone(), text("msg_1", "different"))).code(),
+        "continuation_output_mismatch"
+    );
+    for (field, value) in [("logprobs", json!({})), ("annotations", Value::Null)] {
+        let mut invalid = null.clone();
+        invalid["content"][0][field] = value;
+        assert_eq!(
+            failed(replay(invalid.clone(), null.clone())).code(),
+            "continuation_content_part"
+        );
+        assert_eq!(
+            failed(replay(null.clone(), invalid)).code(),
+            "continuation_content_part"
+        );
+    }
+    for mut other in [reasoning("rs_1"), call()] {
+        other["logprobs"] = Value::Null;
+        assert_eq!(
+            failed(collect(&body, vec![terminal(vec![other, null.clone()])])).code(),
+            "continuation_unknown_field"
+        );
+    }
+    let mut missing = reasoning("rs_1");
+    missing["encrypted_content"] = Value::Null;
+    assert_eq!(
+        failed(collect(&body, vec![terminal(vec![null, missing])])).code(),
+        "continuation_encrypted_content_missing"
+    );
+}
+
+#[test]
+fn continuation_null_text_logprobs_count_towards_raw_output_limit() {
+    let body = build_request(&config(), &history(), &tools()).unwrap();
+    let mut visible = text("msg_1", "");
+    let overhead = serde_json::to_vec(std::slice::from_ref(&visible))
+        .unwrap()
+        .len();
+    visible["content"][0]["text"] = json!("x".repeat(MAX_BYTES - overhead));
+    // Removing this field would bring the output back to exactly MAX_BYTES.
+    visible["content"][0]["logprobs"] = Value::Null;
+    assert_eq!(
+        failed(collect(&body, vec![terminal(vec![visible])])).code(),
+        "continuation_limit"
+    );
+}
+
+#[test]
+fn continuation_null_reasoning_content_matches_absence_in_both_frames() {
+    for compat in [false, true] {
+        let config = ProviderConfig {
+            responses_unencrypted_reasoning_replay: compat,
+            ..config()
+        };
+        let first = build_request(&config, &history(), &tools()).unwrap();
+        let mut reasoning = reasoning("rs_1");
+        // The public SSE example has no ciphertext. Keep that shape behind the
+        // existing opt-in; use synthetic ciphertext for the default path.
+        if compat {
+            reasoning["encrypted_content"] = Value::Null;
+        } else {
+            reasoning["summary"] = json!([{"type":"summary_text","text":"synthetic summary"}]);
+        }
+        let replay = |done_null, terminal_null| {
+            let mut done = reasoning.clone();
+            let mut final_item = reasoning.clone();
+            if done_null {
+                done["content"] = Value::Null;
+            }
+            if terminal_null {
+                final_item["content"] = Value::Null;
+            }
+            let completion = collect_with_config(
+                &config,
+                &first,
+                vec![
+                    json!({"type":"response.output_item.done","output_index":0,"item":done}),
+                    terminal(vec![final_item, text("msg_1", "checking"), call()]),
+                ],
+            )?;
+            validate_message(&completion.message)?;
+            validate_metadata(&completion.message, &completion.metadata)?;
+            let mut messages = history();
+            messages.extend([
+                completion.message.clone(),
+                json!({"role":"tool","tool_call_id":"call_1","content":"synthetic result"}),
+            ]);
+            let second = build_request(&config, &messages, &tools())?;
+            validate_body(&config, &second)?;
+            Ok::<_, ProviderError>((completion, second))
+        };
+        let (expected, expected_body) = replay(false, false).unwrap();
+        assert_eq!(
+            expected.message[FIELD]["output"],
+            json!([reasoning, text("msg_1", "checking"), call()])
+        );
+        assert_eq!(expected.message["content"], "checking");
+        let index = first["input"].as_array().unwrap().len();
+        assert_eq!(expected_body["input"][index], reasoning);
+        for (done_null, terminal_null) in [(true, false), (false, true), (true, true)] {
+            let (actual, body) = replay(done_null, terminal_null).unwrap();
+            assert_eq!(actual.message, expected.message);
+            assert_eq!(actual.metadata, expected.metadata);
+            assert_eq!(body.to_string(), expected_body.to_string());
+        }
+        let mut tampered = expected.message;
+        tampered[FIELD]["output"][0]["content"] = Value::Null;
+        assert_eq!(
+            failed(validate_message(&tampered)).code(),
+            "continuation_reasoning_parts"
+        );
+        let mut raw = expected_body;
+        raw["input"][index]["content"] = Value::Null;
+        assert_eq!(
+            failed(validate_body(&config, &raw)).code(),
+            "continuation_reasoning_parts"
+        );
+    }
+}
+
+#[test]
+fn continuation_null_reasoning_content_preserves_strict_boundaries() {
+    let body = build_request(&config(), &history(), &tools()).unwrap();
+    let replay = |done, final_item| {
+        collect(
+            &body,
+            vec![
+                json!({"type":"response.output_item.done","output_index":0,"item":done}),
+                terminal(vec![final_item, text("msg_1", "answer")]),
+            ],
+        )
+    };
+    let mut null = reasoning("rs_1");
+    null["content"] = Value::Null;
+    for content in [
+        json!([]),
+        json!([{"type":"reasoning_text","text":"synthetic"}]),
+    ] {
+        let mut populated = null.clone();
+        populated["content"] = content;
+        let completion = replay(populated.clone(), populated.clone()).unwrap();
+        assert_eq!(completion.message[FIELD]["output"][0], populated);
+        for (done, final_item) in [(null.clone(), populated.clone()), (populated, null.clone())] {
+            assert_eq!(
+                failed(replay(done, final_item)).code(),
+                "continuation_output_mismatch"
+            );
+        }
+    }
+    for (field, value) in [("summary", Value::Null), ("content", json!({}))] {
+        let mut invalid = null.clone();
+        invalid[field] = value;
+        for (done, final_item) in [(invalid.clone(), null.clone()), (null.clone(), invalid)] {
+            assert_eq!(
+                failed(replay(done, final_item)).code(),
+                "continuation_reasoning_parts"
+            );
+        }
+    }
+    let mut no_ciphertext = null.clone();
+    no_ciphertext["encrypted_content"] = Value::Null;
+    assert_eq!(
+        failed(replay(no_ciphertext.clone(), no_ciphertext)).code(),
+        "continuation_encrypted_content_missing"
+    );
+    let mut conflicting = null.clone();
+    conflicting["encrypted_content"] = json!("CONFLICT");
+    assert_eq!(
+        failed(replay(conflicting, null)).code(),
+        "continuation_output_mismatch"
+    );
+    for (mut other, code) in [
+        (text("msg_2", "unexpected"), "continuation_message_content"),
+        (call(), "continuation_unknown_field"),
+    ] {
+        other["content"] = Value::Null;
+        assert_eq!(
+            failed(collect(&body, vec![terminal(vec![other])])).code(),
+            code
+        );
+    }
+}
+
+#[test]
+fn continuation_null_reasoning_content_counts_towards_raw_output_limit() {
+    let body = build_request(&config(), &history(), &tools()).unwrap();
+    let mut item = reasoning("rs_1");
+    let mut visible = text("msg_1", "");
+    let overhead = serde_json::to_vec(&[item.clone(), visible.clone()])
+        .unwrap()
+        .len();
+    visible["content"][0]["text"] = json!("x".repeat(MAX_BYTES - overhead));
+    item["content"] = Value::Null;
+    assert_eq!(
+        failed(collect(&body, vec![terminal(vec![item, visible])])).code(),
+        "continuation_limit"
+    );
+}
+
+#[test]
 fn continuation_preserves_complete_order_across_tool_results_and_new_user() {
     let config = config();
     let mut messages = history();
@@ -729,44 +1033,63 @@ fn continuation_rejects_reasoning_part_identity_conflicts() {
     let body = build_request(&config(), &history(), &tools()).unwrap();
     let item = reasoning("rs_1");
     let added = json!({"type":"response.output_item.added","output_index":0,"item":item});
-    let part = json!({"type":"response.content_part.done","output_index":0,"item_id":"rs_1",
-        "content_index":0,"part":{"type":"reasoning_text","text":"PRIVATE_PART"}});
-    for (path, value, code) in [
-        ("/item_id", json!("rs_other"), "continuation_item_identity"),
-        ("/item_id", Value::Null, "continuation_item_identity"),
-        ("/output_index", json!(1), "continuation_item_identity"),
-        (
-            "/output_index",
-            json!(MAX_ITEMS),
-            "continuation_item_identity",
-        ),
-        (
-            "/part/type",
-            json!("output_text"),
-            "continuation_item_identity",
-        ),
-        (
-            "/part/type",
-            json!("future_type"),
-            "continuation_content_part",
-        ),
+    let other_kind = json!({"type":"response.output_item.added","output_index":0,"item":text("rs_1", "visible")});
+    let done = json!({"type":"response.output_item.done","output_index":0,"item":item});
+    for kind in [
+        "response.content_part.done",
+        "response.reasoning_part.added",
+        "response.reasoning_part.done",
     ] {
-        let mut invalid = part.clone();
-        *invalid.pointer_mut(path).unwrap() = value;
-        let error = failed(collect(&body, vec![added.clone(), invalid]));
-        assert_eq!(error.code(), code, "{path}");
-        assert!(
-            !error
-                .partial()
-                .unwrap()
-                .to_string()
-                .contains("PRIVATE_PART")
+        let part = json!({"type":kind,"output_index":0,"item_id":"rs_1","content_index":0,
+            "part":{"type":"reasoning_text","text":"PRIVATE_PART"}});
+        for (path, value) in [
+            ("/item_id", json!("rs_other")),
+            ("/item_id", Value::Null),
+            ("/output_index", json!(1)),
+            ("/output_index", json!(MAX_ITEMS)),
+        ] {
+            let mut invalid = part.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            let error = failed(collect(&body, vec![added.clone(), invalid]));
+            assert_eq!(error.code(), "continuation_item_identity", "{kind}: {path}");
+            assert!(
+                !error
+                    .partial()
+                    .unwrap()
+                    .to_string()
+                    .contains("PRIVATE_PART")
+            );
+        }
+        let (prefix, conflict) = if kind == "response.content_part.done" {
+            let mut conflict = part.clone();
+            conflict["part"]["type"] = json!("output_text");
+            (added.clone(), conflict)
+        } else {
+            (other_kind.clone(), part.clone())
+        };
+        assert_eq!(
+            failed(collect(&body, vec![prefix, conflict])).code(),
+            "continuation_item_identity",
+            "{kind}"
+        );
+        assert_eq!(
+            failed(collect(&body, vec![added.clone(), done.clone(), part])).code(),
+            "continuation_event_after_done",
+            "{kind}"
         );
     }
-    let done = json!({"type":"response.output_item.done","output_index":0,"item":item});
-    assert_eq!(
-        failed(collect(&body, vec![added, done, part])).code(),
-        "continuation_event_after_done"
+
+    let unknown = json!({"type":"response.reasoning_part.updated","output_index":0,"item_id":"rs_1",
+        "content_index":0,"part":{"type":"reasoning_text","text":"PRIVATE_PART"}});
+    let error = failed(collect(&body, vec![added, unknown]));
+    assert_eq!(error.kind(), "unsupported");
+    assert_eq!(error.code(), "response_continuation_not_supported");
+    assert!(
+        !error
+            .partial()
+            .unwrap()
+            .to_string()
+            .contains("PRIVATE_PART")
     );
 }
 
@@ -776,21 +1099,33 @@ fn continuation_rejects_malformed_reasoning_part_frames_before_valid_terminal() 
     let mut item = reasoning("rs_1");
     item["content"] = json!([{"type":"reasoning_text","text":"terminal reasoning"}]);
     let completed = terminal(vec![item, text("msg_1", "answer")]);
-    for kind in ["response.content_part.added", "response.content_part.done"] {
+    for (kind, wrong_type) in [
+        ("response.content_part.added", "future_type"),
+        ("response.content_part.done", "future_type"),
+        ("response.reasoning_part.added", "output_text"),
+        ("response.reasoning_part.done", "output_text"),
+    ] {
         let part = json!({"type":kind,"item_id":"rs_1","output_index":0,"content_index":0,
             "part":{"type":"reasoning_text","text":"PRIVATE_PREVIEW"}});
-        for (field, value) in [
-            ("content_index", None),
-            ("content_index", Some(json!(-1))),
-            ("content_index", Some(json!(MAX_ITEMS))),
-            ("content_index", Some(json!(0.5))),
-            ("content_index", Some(json!("0"))),
-            ("text", None),
-            ("text", Some(Value::Null)),
-            ("text", Some(json!({"private":"PRIVATE_PREVIEW"}))),
+        for (field, value, error_kind) in [
+            ("part", None, "unsupported"),
+            ("type", None, "unsupported"),
+            ("type", Some(json!(wrong_type)), "unsupported"),
+            ("content_index", None, "protocol"),
+            ("content_index", Some(json!(-1)), "protocol"),
+            ("content_index", Some(json!(MAX_ITEMS)), "protocol"),
+            ("content_index", Some(json!(0.5)), "protocol"),
+            ("content_index", Some(json!("0")), "protocol"),
+            ("text", None, "protocol"),
+            ("text", Some(Value::Null), "protocol"),
+            (
+                "text",
+                Some(json!({"private":"PRIVATE_PREVIEW"})),
+                "protocol",
+            ),
         ] {
             let mut malformed = part.clone();
-            let fields = if field == "text" {
+            let fields = if matches!(field, "type" | "text") {
                 malformed["part"].as_object_mut().unwrap()
             } else {
                 malformed.as_object_mut().unwrap()
@@ -805,6 +1140,7 @@ fn continuation_rejects_malformed_reasoning_part_frames_before_valid_terminal() 
             }
             let error = failed(collect(&body, vec![malformed, completed.clone()]));
             assert_eq!(error.code(), "continuation_content_part", "{kind}: {field}");
+            assert_eq!(error.kind(), error_kind, "{kind}: {field}");
             assert!(
                 !error
                     .partial()

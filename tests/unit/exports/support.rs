@@ -2,6 +2,7 @@
 #[derive(Default)]
 struct TestHooks {
     builds: std::sync::atomic::AtomicUsize,
+    snapshot_scans: std::sync::atomic::AtomicUsize,
     indeterminate: AtomicBool,
     gate: Mutex<Option<(&'static str, Arc<TestGate>)>>,
 }

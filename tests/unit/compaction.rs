@@ -178,6 +178,127 @@ fn v2_plan() -> Plan {
 }
 
 #[test]
+fn effective_recent_keep_is_bounded_by_configuration_and_budget() {
+    let mut messages = vec![json!({"role": "system", "content": "system"})];
+    for index in 0..10 {
+        messages.push(json!({"role": "user", "content": format!("message-{index}")}));
+    }
+    // A tiny configured window is already the hard floor.
+    assert_eq!(effective_keep_recent_messages(&messages, 2, 1_000_000), 2);
+    // A generous budget keeps at most the configured window, never more.
+    assert_eq!(effective_keep_recent_messages(&messages, 8, 1_000_000), 8);
+    // No usable budget falls back to the configured value.
+    assert_eq!(effective_keep_recent_messages(&messages, 8, 0), 8);
+
+    let mut large = vec![json!({"role": "system", "content": "system"})];
+    for index in 0..6 {
+        large.push(json!({
+            "role": "user",
+            "content": format!("large-{index}-{}", "x".repeat(10_000)),
+        }));
+    }
+    // Each tail message exceeds 16% of this budget, but two stay protected.
+    let effective = effective_keep_recent_messages(&large, 64, 10_000);
+    assert_eq!(effective, 2);
+    assert!(effective <= 64);
+}
+
+#[test]
+fn effective_keep_protects_the_recent_tool_pair_and_l1_never_edits_it() {
+    let old_call = Uuid::new_v4();
+    let recent_call = Uuid::new_v4();
+    let content = big_content();
+    let messages = vec![
+        json!({"role": "system", "content": "system"}),
+        json!({"role": "user", "content": "old request"}),
+        assistant_call("call-old", "file.read"),
+        tool_message("call-old", &content),
+        json!({"role": "user", "content": "tail one"}),
+        assistant_call("call-recent", "file.read"),
+        tool_message("call-recent", &content),
+        json!({"role": "user", "content": "tail two"}),
+    ];
+    let sources = vec![
+        source("user.message", 1, None),
+        source("model.response", 2, None),
+        source(
+            "tool.result",
+            3,
+            Some(facts(old_call, "call-old", "completed", "read")),
+        ),
+        source("user.message", 4, None),
+        source("model.response", 5, None),
+        source(
+            "tool.result",
+            6,
+            Some(facts(recent_call, "call-recent", "completed", "read")),
+        ),
+        source("user.message", 7, None),
+    ];
+    let effective = effective_keep_recent_messages(&messages, 8, 6);
+    assert_eq!(effective, 2);
+    let mut limits = limits();
+    limits.keep_recent_messages = effective;
+    let draft = plan_l1(&messages, &sources, &limits, &BTreeSet::new(), &contract())
+        .unwrap()
+        .expect("the old tool result remains eligible");
+    assert_eq!(draft.transforms.len(), 1);
+    assert_eq!(draft.transforms[0].target_event_id, sources[2].event_id);
+    assert!(draft.skipped.iter().any(|skip| {
+        skip.target_event_id == sources[5].event_id && skip.reason == SKIP_RECENT_WINDOW
+    }));
+
+    let ids: Vec<Uuid> = sources.iter().map(|source| source.event_id).collect();
+    let mut applied = messages.clone();
+    draft.apply(&mut applied, &ids).unwrap();
+    assert_ne!(applied[3], messages[3], "the old result is compacted");
+    assert_eq!(
+        applied[5..],
+        messages[5..],
+        "the recent tool pair and tail stay byte-identical"
+    );
+}
+
+#[test]
+fn legacy_l1_plan_still_decodes_and_replays() {
+    let view = selectable_view(&big_content());
+    let draft = plan_l1(
+        &view.messages,
+        &view.sources,
+        &limits(),
+        &BTreeSet::new(),
+        &contract(),
+    )
+    .unwrap()
+    .expect("one transform");
+    let plan = draft
+        .clone()
+        .into_plan(&contract(), meta(50_000, 20_000))
+        .unwrap();
+    assert!(plan.l2.is_none(), "L1-only plans carry no L2 keep fields");
+    let decoded = decode_plan(&encode_plan(&plan).unwrap()).unwrap();
+    assert_eq!(decoded, plan);
+
+    let ids: Vec<Uuid> = view.sources.iter().map(|source| source.event_id).collect();
+    let mut applied = view.messages.clone();
+    apply_transforms(&mut applied, &ids, &decoded.l1.transforms, |reference| {
+        draft
+            .replacements
+            .iter()
+            .find(|replacement| {
+                digest(&replacement.content) == reference.sha256
+                    && replacement.content.len() as u64 == reference.bytes
+            })
+            .map(|replacement| replacement.content.clone())
+            .ok_or(PlanError::AssetMismatch)
+    })
+    .unwrap();
+    assert_ne!(applied[3], view.messages[3]);
+    assert_eq!(applied[2], view.messages[2]);
+    assert_eq!(applied[4], view.messages[4]);
+}
+
+#[test]
 fn plan_l1_selects_only_unprotected_tool_results() {
     let view = selectable_view(&big_content());
     let draft = plan_l1(
@@ -487,6 +608,179 @@ fn plan_l1_is_deterministic_and_bounded() {
 }
 
 #[test]
+fn plan_l1_keeps_large_savings_when_candidates_exceed_max_transforms() {
+    let contents = [4_000usize, 7_000, 12_000, 10_000];
+    let calls = ["call-1", "call-2", "call-3", "call-4"];
+    let mut messages = vec![
+        json!({"role": "system", "content": "system"}),
+        json!({"role": "user", "content": "please"}),
+    ];
+    let mut sources = vec![source("user.message", 1, None)];
+    let mut seq = 2u64;
+    for (index, (call, bytes)) in calls.iter().zip(contents).enumerate() {
+        let call_id = Uuid::new_v4();
+        messages.push(assistant_call(call, "file.read"));
+        let content = format!("{{\"payload\":\"{}\"}}", "x".repeat(bytes));
+        messages.push(tool_message(call, &content));
+        sources.push(source("model.response", seq, None));
+        sources.push(source(
+            "tool.result",
+            seq + 1,
+            Some(facts(call_id, call, "ok", "read")),
+        ));
+        seq += 2;
+        assert_eq!(sources.len(), messages.len() - 1, "pair {index}");
+    }
+    messages.push(json!({"role": "assistant", "content": "done"}));
+    sources.push(source("model.response", seq, None));
+    messages.push(json!({"role": "user", "content": "next"}));
+    sources.push(source("user.message", seq + 1, None));
+
+    // Four large results are candidates, but only two may be transformed. The
+    // fourth tool result is recent (keep_recent_messages = 4) and stays protected.
+    let mut one = limits();
+    one.keep_recent_messages = 4;
+    one.max_transforms = 2;
+    let draft = plan_l1(&messages, &sources, &one, &BTreeSet::new(), &contract())
+        .unwrap()
+        .expect("bounded transforms");
+    assert_eq!(draft.candidates, 4);
+    assert_eq!(draft.transforms.len(), 2);
+    let selected: Vec<Uuid> = draft
+        .transforms
+        .iter()
+        .map(|transform| transform.target_event_id)
+        .collect();
+    // The older 4,000-byte result is skipped in favour of the 7,000- and
+    // 12,000-byte results, still emitted in history order.
+    assert_eq!(selected, vec![sources[4].event_id, sources[6].event_id]);
+    assert!(draft.skipped.iter().any(|skip| {
+        skip.target_event_id == sources[2].event_id && skip.reason == SKIP_MAX_TRANSFORMS
+    }));
+    assert!(draft.skipped.iter().any(|skip| {
+        skip.target_event_id == sources[8].event_id && skip.reason == SKIP_RECENT_WINDOW
+    }));
+    assert!(!selected.contains(&sources[8].event_id));
+
+    let plan = draft
+        .clone()
+        .into_plan(&contract(), meta(50_000, 20_000))
+        .expect("valid plan");
+    assert_eq!(plan.l1.applied, 2);
+    encode_plan(&plan).expect("encodable plan");
+
+    let ids: Vec<Uuid> = sources.iter().map(|source| source.event_id).collect();
+    let mut applied = messages.clone();
+    draft.apply(&mut applied, &ids).unwrap();
+    assert_ne!(applied[5], messages[5]);
+    assert_ne!(applied[7], messages[7]);
+    assert_eq!(
+        applied[3], messages[3],
+        "max-transform skip stays untouched"
+    );
+    assert_eq!(
+        applied[8..],
+        messages[8..],
+        "recent protected window stays untouched"
+    );
+}
+
+#[test]
+fn plan_l1_keeps_protective_skips_when_discarded_candidates_exceed_cap() {
+    let mut messages = vec![
+        json!({"role": "system", "content": "system"}),
+        json!({"role": "user", "content": "start"}),
+    ];
+    let mut sources = vec![source("user.message", 1, None)];
+    let mut seq = 2u64;
+    let push_tool = |messages: &mut Vec<Value>,
+                     sources: &mut Vec<MessageSource>,
+                     seq: &mut u64,
+                     id: &str,
+                     bytes: usize,
+                     effect: &str| {
+        let call_id = Uuid::new_v4();
+        messages.push(assistant_call(id, "file.read"));
+        messages.push(tool_message(id, &"x".repeat(bytes)));
+        sources.push(source("model.response", *seq, None));
+        let event = source(
+            "tool.result",
+            *seq + 1,
+            Some(facts(call_id, id, "completed", effect)),
+        );
+        let event_id = event.event_id;
+        sources.push(event);
+        *seq += 2;
+        event_id
+    };
+
+    // 65 smaller old candidates discarded via max_transforms.
+    for i in 0..65 {
+        push_tool(
+            &mut messages,
+            &mut sources,
+            &mut seq,
+            &format!("small-{i}"),
+            4_500,
+            "read",
+        );
+    }
+    // 64 larger eligible candidates selected for transforms.
+    for i in 0..MAX_TRANSFORMS {
+        push_tool(
+            &mut messages,
+            &mut sources,
+            &mut seq,
+            &format!("big-{i}"),
+            12_000,
+            "read",
+        );
+    }
+    // Late protective skips must survive truncation to MAX_TRANSFORMS.
+    let unknown_id = push_tool(
+        &mut messages,
+        &mut sources,
+        &mut seq,
+        "unk",
+        9_000,
+        "unknown",
+    );
+    let recent_id = push_tool(&mut messages, &mut sources, &mut seq, "rec", 9_000, "read");
+
+    let mut cfg = limits();
+    cfg.keep_recent_messages = 2;
+    cfg.max_transforms = MAX_TRANSFORMS;
+    let draft = plan_l1(&messages, &sources, &cfg, &BTreeSet::new(), &contract())
+        .unwrap()
+        .expect("plan created");
+    assert_eq!(draft.transforms.len(), MAX_TRANSFORMS);
+    assert_eq!(draft.skipped.len(), MAX_TRANSFORMS);
+    assert!(
+        draft.skipped.iter().any(|skip| {
+            skip.target_event_id == unknown_id && skip.reason == SKIP_UNKNOWN_EFFECT
+        })
+    );
+    assert!(
+        draft
+            .skipped
+            .iter()
+            .any(|skip| { skip.target_event_id == recent_id && skip.reason == SKIP_RECENT_WINDOW })
+    );
+    // Skipped list remains in ascending history order.
+    let positions: Vec<usize> = draft
+        .skipped
+        .iter()
+        .map(|skip| {
+            sources
+                .iter()
+                .position(|source| source.event_id == skip.target_event_id)
+                .unwrap()
+        })
+        .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[test]
 fn truncation_respects_utf8_boundaries_and_never_grows() {
     let content = "😀中".repeat(200);
     assert!(content.len() > 1000);
@@ -591,6 +885,31 @@ fn snapshot_plan_summary_matches_plan_fields() {
         plan.gate.after_estimate_tokens
     );
     assert_eq!(summary["l1"]["replaced_bytes"], plan.l1.replaced_bytes);
+}
+
+#[test]
+fn full_l2_coverage_fits_the_frozen_plan() {
+    let mut plan = v2_plan();
+    let l2 = plan.l2.as_mut().unwrap();
+    let messages: Vec<_> = (0..MAX_L2_COVERED_MESSAGES)
+        .map(|index| PlanCoveredMessage {
+            event_id: Uuid::from_u128(10_000 + index as u128),
+            seq: (u64::MAX - (MAX_L2_COVERED_MESSAGES - index) as u64).to_string(),
+            sha256: digest(&index.to_le_bytes()),
+        })
+        .collect();
+    l2.covered = PlanCovered {
+        count: messages.len() as u32,
+        first_event_id: messages.first().unwrap().event_id,
+        last_event_id: messages.last().unwrap().event_id,
+        digest: covered_digest(&messages).unwrap(),
+        messages,
+    };
+    l2.protected_event_ids = (0..MAX_L2_PROTECTED)
+        .map(|index| Uuid::from_u128(20_000 + index as u128))
+        .collect();
+    let encoded = encode_plan(&plan).unwrap();
+    assert_eq!(decode_plan(&encoded).unwrap(), plan);
 }
 
 #[test]
@@ -738,6 +1057,72 @@ fn l2_v3_gate_keeps_the_operator_cap_and_an_independent_wire_ceiling() {
     assert_eq!(l2_window_fallback_limit(1_700_000, None), 1_716_128);
     assert_eq!(l2_window_fallback_limit(2_096_000, None), 2 * 1024 * 1024);
     assert_eq!(l2_window_fallback_limit(16_777_216, None), 2 * 1024 * 1024);
+}
+
+#[test]
+fn l2_v4_gate_eliminates_dead_zone_and_stays_monotone() {
+    let make_v4 = |window: u64, output: u64, cap: Option<u64>, after: u64| {
+        let mut plan = v2_plan();
+        plan.version = PLAN_FORMAT_VERSION_V4;
+        let effective = cap.map_or(window, |c| c.min(window));
+        plan.gate = PlanGate {
+            input_limit_bytes: l2_window_fallback_limit_v4(window, output, cap),
+            budget_tokens: effective,
+            window_tokens: window,
+            output_reserve_tokens: output,
+            before_body_bytes: after + 100_000,
+            after_body_bytes: after,
+            before_estimate_tokens: after + 100_000 + output + 256,
+            after_estimate_tokens: after + output + 256,
+            estimator: ESTIMATOR.into(),
+            window_fallback: Some(L2WindowFallback {
+                explicit_input_cap: cap,
+            }),
+        };
+        plan.l2 = Some(l2_segment(&plan.gate));
+        plan
+    };
+
+    // 1M / 8192: strict = 991,552, fallback = 1,001,552 (no dead zone in [991_553, 999_744]).
+    let mut strict_v2 = v2_plan();
+    strict_v2.gate = PlanGate {
+        input_limit_bytes: 991_552,
+        budget_tokens: 1_000_000,
+        window_tokens: 1_000_000,
+        output_reserve_tokens: 8_192,
+        before_body_bytes: 1_100_000,
+        after_body_bytes: 991_552,
+        before_estimate_tokens: 1_100_000 + 8_192 + 256,
+        after_estimate_tokens: 991_552 + 8_192 + 256,
+        estimator: ESTIMATOR.into(),
+        window_fallback: None,
+    };
+    strict_v2.l2 = Some(l2_segment(&strict_v2.gate));
+    assert!(encode_plan(&strict_v2).is_ok());
+
+    for valid_after in [991_553, 995_000, 999_744, 1_001_552] {
+        let plan = make_v4(1_000_000, 8_192, None, valid_after);
+        assert_eq!(decode_plan(&encode_plan(&plan).unwrap()).unwrap(), plan);
+    }
+    // At or below strict must use v2, not v4.
+    assert!(encode_plan(&make_v4(1_000_000, 8_192, None, 991_552)).is_err());
+    // Above fallback (including old unreserved 1,005,000) must be rejected.
+    assert!(encode_plan(&make_v4(1_000_000, 8_192, None, 1_001_553)).is_err());
+    assert!(encode_plan(&make_v4(1_000_000, 8_192, None, 1_005_000)).is_err());
+
+    // Legacy budget_tokens = window + output is rejected for v4.
+    let mut bad_budget = make_v4(1_000_000, 8_192, None, 995_000);
+    bad_budget.gate.budget_tokens = 1_008_192;
+    assert!(encode_plan(&bad_budget).is_err());
+
+    // Large output reserves (64K / 128K) keep bounded 1% fallback.
+    assert!(encode_plan(&make_v4(256_000, 64_000, None, 194_304)).is_ok());
+    assert!(encode_plan(&make_v4(256_000, 64_000, None, 194_305)).is_err());
+    assert!(encode_plan(&make_v4(1_000_000, 128_000, None, 881_744)).is_ok());
+    assert!(encode_plan(&make_v4(1_000_000, 128_000, None, 881_745)).is_err());
+
+    // Zero strict room rejects v4 fallback even if margin > 256.
+    assert!(encode_plan(&make_v4(64_000, 64_000, None, 1)).is_err());
 }
 
 #[test]
@@ -919,8 +1304,13 @@ fn l2_extension_only_adds_closed_tool_groups_with_known_outcomes() {
         )
         .unwrap()
     };
-    let coverage = plan(&view.sources, prior).unwrap();
+    let (coverage, new_ends) = plan(&view.sources, prior).unwrap();
     assert_eq!(coverage.len(), 3);
+    assert_eq!(
+        new_ends,
+        [3],
+        "never cut a new summary inside the tool group"
+    );
     let input = l2_summary_input_after(&view.messages, &view.sources, &coverage, prior).unwrap();
     let body: Value = serde_json::from_slice(&input).unwrap();
     assert_eq!(body["version"], 2);
@@ -937,8 +1327,12 @@ fn l2_extension_only_adds_closed_tool_groups_with_known_outcomes() {
         let result = protected[2].tool_result.as_mut().unwrap();
         result.status = status.into();
         result.effect = effect.into();
-        let coverage = plan(&protected, prior).unwrap();
+        let (coverage, new_ends) = plan(&protected, prior).unwrap();
         assert_eq!(coverage.len(), 1);
+        assert!(
+            new_ends.is_empty(),
+            "reuse does not permit covering an unknown effect"
+        );
         assert!(l2_summary_input_after(&view.messages, &protected, &coverage, prior).is_err());
     }
 }
@@ -1019,6 +1413,118 @@ fn l2_coverage_counts_escaped_bytes_and_validates_tail_after_capacity_miss() {
         plan_l2_coverage(&view.messages, &view.sources, 2, &[], exact - 1),
         Err(PlanError::Structure),
     );
+}
+
+#[test]
+fn l2_summary_budget_and_wire_limits_are_exact() {
+    // The canonical budget is the smaller of the fixed 1 MiB absolute cap and
+    // the room left by the effective window (`min(window, cap)`), output
+    // reserve, and fixed 2 KiB envelope.
+    assert_eq!(
+        ContextBudget::new(1_000_000, 128_000, None).summary_input_budget(),
+        869_952
+    );
+    assert_eq!(
+        ContextBudget::new(1_000_000, 64_000, Some(256_000)).summary_input_budget(),
+        189_952
+    );
+    assert_eq!(
+        ContextBudget::new(256 * 1024, 8_192, None).summary_input_budget(),
+        251_904
+    );
+    assert_eq!(
+        ContextBudget::new(64 * 1024, 8_192, None).summary_input_budget(),
+        55_296
+    );
+    assert_eq!(
+        ContextBudget::new(4_000_000, 120_000, None).summary_input_budget(),
+        L2_SUMMARY_INPUT_MAX_BYTES
+    );
+    // A reserve that exhausts the window (or operator cap) yields a valid zero
+    // budget, never an underflow.
+    assert_eq!(
+        ContextBudget::new(64 * 1024, 64_000, None).summary_input_budget(),
+        0
+    );
+    assert_eq!(
+        ContextBudget::new(1_000_000, 128_000, Some(64_000)).summary_input_budget(),
+        0
+    );
+    assert_eq!(
+        ContextBudget::new(4_096, u32::MAX, None).summary_input_budget(),
+        0
+    );
+
+    // The wire ceiling is exact for both window and operator cap.
+    let budget = ContextBudget::new(100_000, 8_192, None);
+    let exact = 100_000 - 8_192 - 256;
+    assert!(budget.summary_wire_fits(exact));
+    assert!(!budget.summary_wire_fits(exact + 1));
+    assert!(!budget.summary_wire_fits(usize::MAX));
+    let capped = ContextBudget::new(1_000_000, 8_192, Some(100_000));
+    assert!(capped.summary_wire_fits(exact));
+    assert!(!capped.summary_wire_fits(exact + 1));
+
+    // A zero canonical budget is a no-op, not a malformed planning request.
+    let view = selectable_view(&big_content());
+    assert!(
+        plan_l2_coverage_after(&view.messages, &view.sources, 2, &[], 0, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        plan_l2_coverage(&view.messages, &view.sources, 2, &[], 0)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn context_budget_scheme_a_derives_consistent_monotone_limits() {
+    // 256K/64K: effective_window = min(window, cap); output deducted from both.
+    let b256 = ContextBudget::new(256_000, 64_000, None);
+    assert_eq!(b256.main_strict_limit(), 191_744);
+    assert_eq!(b256.soft_pressure_byte_limit(), 172_570);
+    assert!(b256.soft_pressure_byte_limit() < b256.main_strict_limit() as usize);
+    assert_eq!(b256.window_fallback_limit(), Some(194_304));
+    assert_eq!(
+        ContextBudget::new(256_000, 64_000, Some(256_000)).main_strict_limit(),
+        191_744
+    );
+    assert_eq!(
+        ContextBudget::new(256_000, 64_000, Some(256_000)).window_fallback_limit(),
+        None
+    );
+    assert!(ContextBudget::new(256_000, 64_000, Some(256_000)).exceeds_operator_cap(191_745));
+    // Under Scheme A, cap = 150K caps total window (150K - 64K - 256 = 85,744).
+    let capped = ContextBudget::new(256_000, 64_000, Some(150_000));
+    assert_eq!(capped.effective_window(), 150_000);
+    assert_eq!(capped.main_strict_limit(), 85_744);
+    assert_eq!(capped.summary_input_budget(), 83_952);
+    assert_eq!(capped.window_fallback_limit(), None);
+
+    let b500 = ContextBudget::new(500_000, 64_000, None);
+    assert_eq!(b500.main_strict_limit(), 435_744);
+    assert_eq!(b500.soft_pressure_byte_limit(), 392_170);
+    assert_eq!(b500.window_fallback_limit(), Some(440_744));
+
+    let b1m = ContextBudget::new(1_000_000, 128_000, None);
+    assert_eq!(b1m.main_strict_limit(), 871_744);
+    assert_eq!(b1m.soft_pressure_byte_limit(), 784_570);
+    assert_eq!(b1m.window_fallback_limit(), Some(881_744));
+
+    // A cap above window does not raise effective_window, but caps the fallback.
+    let over = ContextBudget::new(1_000_000, 128, Some(1_000_900));
+    assert_eq!(over.effective_window(), 1_000_000);
+    assert_eq!(over.main_strict_limit(), 999_616);
+    assert_eq!(over.window_fallback_limit(), Some(1_000_516));
+    assert!(!over.exceeds_operator_cap(1_000_000));
+    assert!(over.exceeds_operator_cap(1_000_517));
+
+    // Exhausted windows yield zero strict room and no window fallback.
+    let tiny = ContextBudget::new(1_024, 2_048, None);
+    assert_eq!(tiny.main_strict_limit(), 0);
+    assert_eq!(tiny.window_fallback_limit(), None);
 }
 
 #[test]
@@ -1140,4 +1646,329 @@ fn opaque_continuation_refuses_l1_l2_and_forged_transforms_after_new_user() {
         );
         assert_eq!(view.messages, before);
     }
+}
+
+#[test]
+fn plan_l1_with_pinned_preserves_l2_prefix_drops_stale_hash_and_yields_to_oversized() {
+    let payload = |n: usize| {
+        format!(
+            "{{\"status\":\"ok\",\"effect\":\"read\",\"result\":{{\"payload\":\"{}\"}},\"artifacts\":[]}}",
+            "x".repeat(n)
+        )
+    };
+    let make_pair = |seq_base: u64, cid: &str, bytes: usize| {
+        let call_uuid = Uuid::new_v4();
+        let call_msg = assistant_call(cid, "file.read");
+        let call_src = source("model.completed", seq_base, None);
+        let res_msg = tool_message(cid, &payload(bytes));
+        let res_src = source(
+            "tool.result",
+            seq_base + 1,
+            Some(facts(call_uuid, cid, "ok", "read")),
+        );
+        (call_msg, call_src, res_msg, res_src)
+    };
+
+    let (c_small, s_c_small, m_small, s_small) = make_pair(1, "call_small", 6_000);
+    let (c_med, s_c_med, m_med, s_med) = make_pair(3, "call_med", 20_000);
+    let recent_u1 = json!({"role": "user", "content": "recent1"});
+    let recent_u2 = json!({"role": "user", "content": "recent2"});
+    let messages = vec![
+        json!({"role": "system", "content": "sys"}),
+        c_small.clone(),
+        m_small.clone(),
+        c_med.clone(),
+        m_med.clone(),
+        recent_u1.clone(),
+        recent_u2.clone(),
+    ];
+    let sources = vec![
+        s_c_small.clone(),
+        s_small.clone(),
+        s_c_med.clone(),
+        s_med.clone(),
+        source("user.message", 5, None),
+        source("user.message", 6, None),
+    ];
+    let mut lim = limits();
+    lim.max_transforms = 2;
+    let baseline = plan_l1(&messages, &sources, &lim, &BTreeSet::new(), &contract())
+        .unwrap()
+        .unwrap();
+    let small_sha = baseline
+        .transforms
+        .iter()
+        .find(|t| t.target_event_id == s_small.event_id)
+        .unwrap()
+        .replacement_asset
+        .sha256
+        .clone();
+
+    // 1. With max_transforms = 1, pinned small survives a larger unpinned tail candidate.
+    lim.max_transforms = 1;
+    let mut pinned = BTreeMap::new();
+    pinned.insert(s_small.event_id, small_sha.clone());
+    let (kept, kept_altered) = plan_l1_with_pinned(
+        &messages,
+        &sources,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pinned,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        kept_altered,
+        "pinning small over larger med must report altered_selection=true"
+    );
+    assert_eq!(kept.transforms.len(), 1);
+    assert_eq!(kept.transforms[0].target_event_id, s_small.event_id);
+    assert!(
+        kept.skipped
+            .iter()
+            .any(|s| s.target_event_id == s_med.event_id && s.reason == SKIP_MAX_TRANSFORMS)
+    );
+
+    // 2. Stale replacement digest (e.g. L1 preview policy changed) drops the pin.
+    let mut stale = BTreeMap::new();
+    stale.insert(s_small.event_id, "0".repeat(64));
+    let (unpinned, stale_altered) = plan_l1_with_pinned(
+        &messages,
+        &sources,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &stale,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!stale_altered, "stale pin matches pure top-K");
+    assert_eq!(unpinned.transforms[0].target_event_id, s_med.event_id);
+
+    // 3. Oversized candidate (>= summary limit) enters tier 0 and preempts pinned small.
+    let (c_huge, s_c_huge, m_huge, s_huge) = make_pair(7, "call_huge", 60_000);
+    let messages_huge = vec![
+        json!({"role": "system", "content": "sys"}),
+        c_small.clone(),
+        m_small.clone(),
+        c_huge.clone(),
+        m_huge.clone(),
+        recent_u1.clone(),
+        recent_u2.clone(),
+    ];
+    let sources_huge = vec![
+        s_c_small.clone(),
+        s_small.clone(),
+        s_c_huge.clone(),
+        s_huge.clone(),
+        source("user.message", 9, None),
+        source("user.message", 10, None),
+    ];
+    let (preempted, preempted_altered) = plan_l1_with_pinned(
+        &messages_huge,
+        &sources_huge,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pinned,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        !preempted_altered,
+        "oversized huge already beats small in pure top-K"
+    );
+    assert_eq!(preempted.transforms[0].target_event_id, s_huge.event_id);
+
+    // 4. An already-pinned oversized item stays in tier 0 so a new oversized tail
+    // evicts a small pinned item rather than another oversized item.
+    let (c_pin_big, s_c_pin_big, m_pin_big, s_pin_big) = make_pair(11, "call_pin_big", 70_000);
+    let messages_both = vec![
+        json!({"role": "system", "content": "sys"}),
+        c_pin_big,
+        m_pin_big,
+        c_small,
+        m_small,
+        c_huge,
+        m_huge,
+        recent_u1,
+        recent_u2,
+    ];
+    let sources_both = vec![
+        s_c_pin_big,
+        s_pin_big.clone(),
+        s_c_small,
+        s_small.clone(),
+        s_c_huge,
+        s_huge.clone(),
+        source("user.message", 13, None),
+        source("user.message", 14, None),
+    ];
+    lim.max_transforms = 3;
+    let all_three = plan_l1(
+        &messages_both,
+        &sources_both,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+    )
+    .unwrap()
+    .unwrap();
+    let pin_big_sha = all_three
+        .transforms
+        .iter()
+        .find(|t| t.target_event_id == s_pin_big.event_id)
+        .unwrap()
+        .replacement_asset
+        .sha256
+        .clone();
+    pinned.insert(s_pin_big.event_id, pin_big_sha);
+    lim.max_transforms = 2;
+    let (chosen, chosen_altered) = plan_l1_with_pinned(
+        &messages_both,
+        &sources_both,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pinned,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        !chosen_altered,
+        "two oversized items already equal pure top-2"
+    );
+    let ids: Vec<Uuid> = chosen
+        .transforms
+        .iter()
+        .map(|t| t.target_event_id)
+        .collect();
+    assert_eq!(ids, vec![s_pin_big.event_id, s_huge.event_id]);
+
+    // 5. Extra candidate inside recent_window (candidates > max_transforms, discarded empty)
+    // must NOT falsely report altered_selection.
+    let (c_rec, s_c_rec, m_rec, s_rec) = make_pair(20, "call_rec", 25_000);
+    let msgs_rec = vec![
+        json!({"role": "system", "content": "sys"}),
+        messages[1].clone(),
+        messages[2].clone(),
+        c_rec,
+        m_rec,
+    ];
+    let srcs_rec = vec![sources[0].clone(), sources[1].clone(), s_c_rec, s_rec];
+    lim.max_transforms = 1;
+    let mut pin_only_small = BTreeMap::new();
+    pin_only_small.insert(s_small.event_id, small_sha.clone());
+    let (rec_draft, rec_altered) = plan_l1_with_pinned(
+        &msgs_rec,
+        &srcs_rec,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pin_only_small,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(rec_draft.candidates, 2);
+    assert_eq!(rec_draft.transforms.len(), 1);
+    assert!(
+        !rec_altered,
+        "protected recent_window candidate must not trigger fallback"
+    );
+
+    // 6. Pinned item already strictly better than discarded tail -> altered_selection=false.
+    let med_sha = baseline
+        .transforms
+        .iter()
+        .find(|t| t.target_event_id == s_med.event_id)
+        .unwrap()
+        .replacement_asset
+        .sha256
+        .clone();
+    let mut pin_med = BTreeMap::new();
+    pin_med.insert(s_med.event_id, med_sha);
+    let (_, med_altered) = plan_l1_with_pinned(
+        &messages,
+        &sources,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pin_med,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        !med_altered,
+        "pinned item already in pure top-K must report false"
+    );
+
+    // 7. Equal-savings tie-break: pinning the later index over an earlier equal-savings
+    // index alters selection (true); pinning the earlier index matches pure top-K (false).
+    let (c_eq1, s_c_eq1, m_eq1, s_eq1) = make_pair(30, "call_eq1", 10_000);
+    let (c_eq2, s_c_eq2, m_eq2, s_eq2) = make_pair(32, "call_eq2", 10_000);
+    let msgs_eq = vec![
+        json!({"role": "system", "content": "sys"}),
+        c_eq1,
+        m_eq1,
+        c_eq2,
+        m_eq2,
+        json!({"role": "user", "content": "r1"}),
+        json!({"role": "user", "content": "r2"}),
+    ];
+    let srcs_eq = vec![
+        s_c_eq1,
+        s_eq1.clone(),
+        s_c_eq2,
+        s_eq2.clone(),
+        source("user.message", 34, None),
+        source("user.message", 35, None),
+    ];
+    lim.max_transforms = 2;
+    let eq_both = plan_l1(&msgs_eq, &srcs_eq, &lim, &BTreeSet::new(), &contract())
+        .unwrap()
+        .unwrap();
+    let eq1_sha = eq_both.transforms[0].replacement_asset.sha256.clone();
+    let eq2_sha = eq_both.transforms[1].replacement_asset.sha256.clone();
+    lim.max_transforms = 1;
+    let mut pin_later = BTreeMap::new();
+    pin_later.insert(s_eq2.event_id, eq2_sha);
+    let (_, later_altered) = plan_l1_with_pinned(
+        &msgs_eq,
+        &srcs_eq,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pin_later,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        later_altered,
+        "pinning later equal-savings candidate differs from unpinned index order"
+    );
+    let mut pin_earlier = BTreeMap::new();
+    pin_earlier.insert(s_eq1.event_id, eq1_sha);
+    let (_, earlier_altered) = plan_l1_with_pinned(
+        &msgs_eq,
+        &srcs_eq,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pin_earlier,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        !earlier_altered,
+        "pinning earlier equal-savings candidate matches pure top-K"
+    );
 }

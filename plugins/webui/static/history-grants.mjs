@@ -13,6 +13,12 @@ function grant(value,target) {
   if(value.source_workspace_id!==undefined&&(!uuid(value.source_workspace_id)||value.source_workspace_id===value.workspace_id))throw Error('跨工作区授权来源无效');
   if(value.read_operation_id!==undefined&&(!value.source_workspace_id||!uuid(value.read_operation_id)))throw Error('跨工作区单次读取授权无效');
   if(value.lifetime!==undefined&&(value.lifetime!=='session'||target!=='session_history'||value.target!=='session_history'||value.source_workspace_id||value.read_operation_id))throw Error('会话有效期授权格式无效');
+  if(value.selected!==undefined){
+    const selected=value.selected,source=selected?.source;
+    const item=['tool_artifact','input_image'].includes(source?.kind)&&uuid(source.source_id)&&Number.isInteger(source.ordinal)&&source.ordinal>=0&&source.ordinal<128;
+    const document=source?.kind==='input_document'&&uuid(source.document_id)&&['docx','xlsx','pptx','pdf'].includes(selected.format);
+    if(target!=='session_artifacts'||value.source_workspace_id||!(item||document)||!/^[0-9a-f]{64}$/.test(selected.expected_sha256))throw Error('逐项文档与工具成果授权格式无效');
+  }
   return {...value};
 }
 export function parseHistoryGrants(value,target='session_history') {
@@ -30,17 +36,18 @@ export function parseHistoryGrants(value,target='session_history') {
 }
 
 export function createHistoryGrants(state,{rpc,onError,confirm=message=>typeof globalThis.confirm==='function'&&globalThis.confirm(message)}) {
-  let target='session_history',epoch=-1,connection=-1,support=false,version=0,busy=false,confirming=false,reading=false,grants=[],events=[],stale=true,truncated=false;
+  let target='session_history',epoch=-1,connection=-1,support=false,version=0,busy=false,confirming=false,reading=false,grants=[],contextGrants=[],events=[],stale=true,truncated=false;
   const supported=()=>state.authenticated&&!!state.session&&state.capabilities.has(`grant.${target}`);
   const workspace=()=>state.workspaceLifecycle?.workspace_id??state.session?.workspace_id??null;
   const writable=()=>workspaceWritable(state)&&!['archived','deleted'].includes(state.data?.metadata?.lifecycle);
+  const managedContext=()=>state.workbench&&state.hostCapabilities.has('workbench.context_grant');
   const crossSupported=()=>state.capabilities.has('grant.cross_workspace')&&uuid(workspace());
   const sessionSupported=()=>target==='session_history'&&state.capabilities.has('grant.session_history.session_lifetime');
   const sameWorkspace=()=>$('history-grant-workspace').value.trim()==='';
   const sessionButton=el(document,'button','','授权至会话结束');
   sessionButton.type='button';sessionButton.id='history-grant-session';
   $('history-grant-form').append(sessionButton);
-  const clear=(keepBusy=false)=>{version++;if(!keepBusy)busy=false;reading=false;grants=[];events=[];stale=true;truncated=false;};
+  const clear=(keepBusy=false)=>{version++;if(!keepBusy)busy=false;reading=false;grants=[];contextGrants=[];events=[];stale=true;truncated=false;};
   function render() {
     const lifetimeChanged=epoch!==state.epoch||connection!==state.connectionEpoch||!state.authenticated;
     const chosen=$('history-grant-target').value==='session_artifacts'?'session_artifacts':'session_history';
@@ -52,7 +59,8 @@ export function createHistoryGrants(state,{rpc,onError,confirm=message=>typeof g
     }
     $('history-grant-target').disabled=busy||confirming;
     $('history-grant-source').disabled=busy||confirming;
-    $('history-grant-workspace').disabled=busy||confirming||!crossSupported();
+    $('history-grant-legacy-source').hidden=managedContext();
+    $('history-grant-workspace').disabled=managedContext()||busy||confirming||!crossSupported();
     $('history-grant-create').textContent=`授予${label(target)}读取`;
     $('history-grant-refresh').textContent=`刷新${label(target)}授权`;
     $('history-grants').hidden=!state.authenticated||!state.session||!targets.some(t=>state.capabilities.has(`grant.${t}`));
@@ -66,6 +74,11 @@ export function createHistoryGrants(state,{rpc,onError,confirm=message=>typeof g
     }));
     $('history-grant-list').replaceChildren(...grants.filter(g=>g.consumer_session_id===state.session?.id).map(g=>{
       const row=el(document,'li','card');row.append(el(document,'p','history-reference',`来源会话：${g.source_session_id}`),el(document,'p','hint',`授权时间：${formatLocalTime(g.created_at)??'不可得'}`));
+      if(g.selected){
+        const source=g.selected.source,identity=source.kind==='input_document'
+          ?`仅此 ${g.selected.format.toUpperCase()} 原件 · 文档 ${source.document_id}`:`${source.kind==='input_image'?'仅此原图 · 输入':'仅此工具成果 · 事件'} ${source.source_id} · 槽位 ${source.ordinal}`;
+        row.append(el(document,'p','history-reference',`${identity} · SHA-256 ${g.selected.expected_sha256}`));
+      }
       if(g.lifetime==='session')row.append(el(document,'p','hint','同工作区会话级授权：登出、重启后继续有效，直到撤销或任一会话或工作区归档、删除。'));
       if(g.source_workspace_id){
         row.append(el(document,'p','history-reference',`来源工作区：${g.source_workspace_id}`),el(document,'p','hint',g.read_operation_id?'一次新内容读取待使用。':'新内容读取需再次手动确认。'));
@@ -73,6 +86,16 @@ export function createHistoryGrants(state,{rpc,onError,confirm=message=>typeof g
       }
       const button=el(document,'button','','撤销读取授权');button.type='button';button.disabled=busy||confirming||stale;button.dataset.historyGrant=g.grant_id;button.onclick=()=>void revoke(g.grant_id);row.append(button);return row;
     }));
+    for(const grant of contextGrants){
+      const row=el(document,'li','card');
+      const scope=grant.lifetime==='ten_minutes'?'10 分钟授权，至 '+formatLocalTime(grant.expires_at):'本次读取，可连续翻页';
+      const revokeButton=el(document,'button','','撤销读取授权');
+      revokeButton.type='button';revokeButton.disabled=busy||confirming||stale;
+      revokeButton.onclick=()=>void revoke(grant.grant_id);
+      row.append(el(document,'p','history-reference','来源会话：'+grant.source_session_id),
+        el(document,'p','hint','来源工作区：'+grant.source_workspace_id),el(document,'p','hint',scope),revokeButton);
+      $('history-grant-list').append(row);
+    }
     $('history-grant-records').replaceChildren(...events.filter(e=>e.grant.consumer_session_id===state.session?.id).map(e=>{
       const action={granted:'授予',revoked:'撤销',read_authorized:'确认下一次',read_consumed:'使用一次授权进行'}[e.action];
       const row=el(document,'li','card');row.append(el(document,'strong','',`${action}${label(target)}读取 · ${formatLocalTime(e.occurred_at)??'不可得'}`),el(document,'p','history-reference',`来源会话：${e.grant.source_session_id}`),el(document,'p','hint',`操作者：${e.actor}`));
@@ -88,10 +111,17 @@ export function createHistoryGrants(state,{rpc,onError,confirm=message=>typeof g
     render();if(!supported()||busy||confirming||reading)return false;
     const valid=ticket();reading=true;render();
     try {
-      const response=await rpc.call('grant.list',{});if(!valid())return false;
+      const [response,shared]=await Promise.all([
+        rpc.call('grant.list',{}),
+        managedContext()&&target==='session_history'
+          ?rpc.host('workbench.context_grant.list',{workspace_id:state.workspaceId,session_id:state.session.id})
+          :null,
+      ]);
+      if(!valid())return false;
+      contextGrants=(shared?.grants??[]).filter(g=>g.consumer_session_id===state.session.id&&g.consumer_workspace_id===state.workspaceId);
       const value=parseHistoryGrants(response?.[target],target);
-      ({grants,events,truncated}=value);stale=false;status('history-grant-status',grants.some(g=>g.consumer_session_id===state.session.id)?`当前会话已有显式${label(target)}读取授权。`:`本次登录尚未向当前会话授予${label(target)}读取。`);return true;
-    }catch(error){if(valid()){grants=[];events=[];stale=true;onError(error,'history-grant-status');}return false;}
+      ({grants,events,truncated}=value);stale=false;status('history-grant-status',contextGrants.length||grants.some(g=>g.consumer_session_id===state.session.id)?`当前会话已有显式${label(target)}读取授权。`:`本次登录尚未向当前会话授予${label(target)}读取。`);return true;
+    }catch(error){if(valid()){grants=[];contextGrants=[];events=[];stale=true;onError(error,'history-grant-status');}return false;}
     finally{if(valid()){reading=false;render();}}
   }
   async function mutate(method,params) {
@@ -100,7 +130,11 @@ export function createHistoryGrants(state,{rpc,onError,confirm=message=>typeof g
     const sameLifetime=()=>current(state,ctx)&&socket===state.connectionEpoch&&state.authenticated;
     const valid=()=>sameLifetime()&&scope===target&&supported();
     version++;busy=true;reading=false;stale=true;render();
-    try {await rpc.call(method,params);if(!valid())return false;busy=false;return await refresh();}
+    try {
+      if(method.startsWith('workbench.'))await rpc.host(method,params);
+      else await rpc.call(method,params);
+      if(!valid())return false;busy=false;return await refresh();
+    }
     catch(error){if(valid())onError(error,'history-grant-status');return false;}
     finally{if(sameLifetime()){busy=false;render();}}
   }
@@ -109,7 +143,7 @@ export function createHistoryGrants(state,{rpc,onError,confirm=message=>typeof g
     const source=$('history-grant-source').value.trim().toLowerCase();
     if(!uuid(source)||source===state.session.id){status('history-grant-status','请选择其他会话，或输入其完整会话 ID。','is-error');return false;}
     const params={target,scopes:['read'],consumer_session_id:state.session.id,source_session_id:source};
-    const foreign=$('history-grant-workspace').value.trim().toLowerCase();
+    const foreign=managedContext()?'':$('history-grant-workspace').value.trim().toLowerCase();
     if(sessionLifetime){
       if(foreign||!sessionSupported())return false;
       const ctx=context(state),socket=state.connectionEpoch,revision=version;
@@ -143,6 +177,9 @@ export function createHistoryGrants(state,{rpc,onError,confirm=message=>typeof g
   }
   async function revoke(id) {
     render();if(!supported()||busy||confirming||stale)return false;
+    if(contextGrants.some(g=>g.grant_id===id)){
+      return mutate('workbench.context_grant.revoke',{workspace_id:state.workspaceId,session_id:state.session.id,grant_id:id});
+    }
     const grant=grants.find(g=>g.grant_id===id&&g.consumer_session_id===state.session.id);
     if(!grant||(grant.lifetime==='session'&&!sessionSupported()))return false;
     return mutate('grant.revoke',grant.lifetime==='session'?{grant_id:id,lifetime:'session'}:{grant_id:id});

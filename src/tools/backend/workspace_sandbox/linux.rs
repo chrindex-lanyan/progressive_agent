@@ -63,7 +63,8 @@ pub(in crate::tools::backend) fn scope(
         invocation,
         (
             Some("/usr/bin/cargo"),
-            ["test" | "build" | "check", "--offline"]
+            ["test" | "build" | "check"]
+                | ["test" | "build" | "check", "--offline" | "--locked"]
                 | ["test" | "build" | "check", "--offline", "--locked"]
                 | ["test" | "build" | "check", "--locked", "--offline"]
         ) | (
@@ -154,6 +155,11 @@ fn base() -> Result<std::process::Command, ToolError> {
         "/lib32",
         "--dev",
         "/dev",
+        // argv[0] resolved through PATH is commonly only a bare name. Tools
+        // such as xmake find their install prefix through /proc/self/exe;
+        // without a private procfs they exit silently before printing help.
+        "--proc",
+        "/proc",
         "--tmpfs",
         "/tmp",
         "--dir",
@@ -188,17 +194,66 @@ fn scan_permit() -> Result<tokio::sync::OwnedSemaphorePermit, ToolError> {
         .map_err(|_| err("workspace_sandbox_scan_busy"))
 }
 
-fn probe(view: bool, check: &impl Fn() -> Result<(), ToolError>) -> Result<(), ToolError> {
-    static BASE_READY: OnceLock<bool> = OnceLock::new();
-    static VIEW_READY: OnceLock<bool> = OnceLock::new();
-    let ready = if view { &VIEW_READY } else { &BASE_READY };
+fn probe(scope: Scope, check: &impl Fn() -> Result<(), ToolError>) -> Result<(), ToolError> {
+    static BASE_READY: OnceLock<()> = OnceLock::new();
+    static BASH_READY: OnceLock<()> = OnceLock::new();
+    static VIEW_READY: OnceLock<()> = OnceLock::new();
+    let ready = if scope == Scope::ReadOnlyView {
+        &VIEW_READY
+    } else if scope.bash() {
+        &BASH_READY
+    } else {
+        &BASE_READY
+    };
+    probe_cached(ready, check, || {
+        let mut command = base()?;
+        let receipt = configure_probe(&mut command, scope)?;
+        Ok((command, receipt))
+    })
+}
+
+fn configure_probe(
+    command: &mut std::process::Command,
+    scope: Scope,
+) -> Result<Option<BashReceipt>, ToolError> {
+    let receipt = prepare_bash_receipt(command, scope)?;
+    let target = if scope == Scope::ReadOnlyView {
+        let source = open(
+            Path::new("/usr/bin/true"),
+            OFlag::O_PATH | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| err("workspace_sandbox_unavailable"))?;
+        configure_view(
+            command,
+            vec![ViewMount {
+                name: "probe".into(),
+                source: source.into(),
+            }],
+        );
+        "/workspace/probe"
+    } else {
+        "/usr/bin/true"
+    };
+    command.arg("--");
+    if receipt.is_some() {
+        command.args(["/usr/bin/bash", "-c"]);
+    }
+    command.arg(target);
+    Ok(receipt)
+}
+
+fn probe_cached(
+    ready: &OnceLock<()>,
+    check: &impl Fn() -> Result<(), ToolError>,
+    build: impl FnOnce() -> Result<(std::process::Command, Option<BashReceipt>), ToolError>,
+) -> Result<(), ToolError> {
     static PROBE: Mutex<()> = Mutex::new(());
     let unavailable = || err("workspace_sandbox_unavailable");
-    let cached = |ready| if ready { Ok(()) } else { Err(unavailable()) };
     let _probe = loop {
         check()?;
-        if let Some(&ready) = ready.get() {
-            return cached(ready);
+        if ready.get().is_some() {
+            return Ok(());
         }
         match PROBE.try_lock() {
             Ok(lock) => break lock,
@@ -208,50 +263,28 @@ fn probe(view: bool, check: &impl Fn() -> Result<(), ToolError>) -> Result<(), T
             Err(std::sync::TryLockError::Poisoned(_)) => return Err(unavailable()),
         }
     };
-    if let Some(&ready) = ready.get() {
-        return cached(ready);
+    if ready.get().is_some() {
+        return Ok(());
     }
-    let child = base().and_then(|mut command| {
-        let target = if view {
-            let source = open(
-                Path::new("/usr/bin/true"),
-                OFlag::O_PATH | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|_| unavailable())?;
-            configure_view(
-                &mut command,
-                vec![ViewMount {
-                    name: "probe".into(),
-                    source: source.into(),
-                }],
-            );
-            "/workspace/probe"
-        } else {
-            "/usr/bin/true"
-        };
-        command
-            .args(["--", target])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| unavailable())
-    });
-    let mut child = match child {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = ready.set(false);
-            return Err(error);
-        }
-    };
+    let (mut command, receipt) = build()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| unavailable())?;
+    drop(command);
     loop {
         let outcome = match check() {
             Err(error) => Err(error),
             Ok(()) => match child.try_wait() {
                 Ok(Some(status)) => {
-                    let _ = ready.set(status.success());
-                    return cached(status.success());
+                    if !status.success() || receipt.is_some_and(|receipt| !receipt.confirmed()) {
+                        return Err(unavailable());
+                    }
+                    // A failed probe may reflect transient host resources.
+                    let _ = ready.set(());
+                    return Ok(());
                 }
                 Ok(None) => {
                     std::thread::sleep(Duration::from_millis(5));
@@ -268,7 +301,7 @@ fn probe(view: bool, check: &impl Fn() -> Result<(), ToolError>) -> Result<(), T
 
 pub(in crate::tools::backend) fn available() -> bool {
     let end = std::time::Instant::now() + SCAN_LIMIT;
-    probe(false, &|| check_scan_budget(end)).is_ok()
+    probe(Scope::RuntimeOnly, &|| check_scan_budget(end)).is_ok()
 }
 
 fn check_scan_budget(end: std::time::Instant) -> Result<(), ToolError> {
@@ -276,6 +309,85 @@ fn check_scan_budget(end: std::time::Instant) -> Result<(), ToolError> {
         return Err(err("workspace_sandbox_scan_timeout"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_sandbox_probe_uses_only_scope_required_flags() {
+        for (scope, bash, view) in [
+            (Scope::RuntimeOnly, false, false),
+            (Scope::ReadOnlyWorkspace, false, false),
+            (Scope::ReadOnlyView, true, true),
+            (Scope::BashWorkspace, true, false),
+            (Scope::BashWorkingDirectory, true, false),
+        ] {
+            let mut command = std::process::Command::new("fixture-bwrap");
+            let receipt = configure_probe(&mut command, scope).unwrap();
+            assert_eq!(receipt.is_some(), bash, "{scope:?}");
+            let has_arg = |flag: &str| command.get_args().any(|arg| arg == flag);
+            assert_eq!(has_arg("--ro-bind-data"), bash, "{scope:?}");
+            assert_eq!(has_arg("BASH_ENV"), bash, "{scope:?}");
+            assert_eq!(has_arg("--ro-bind-fd"), view, "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn workspace_sandbox_mounts_procfs_for_argv0_resolution() {
+        if !available() {
+            eprintln!("Bubblewrap unavailable: skipping private procfs test");
+            return;
+        }
+        let mut command = base().unwrap();
+        command.args(["--", "/usr/bin/bash", "-c", "test -e /proc/self/exe"]);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "private procfs missing: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn workspace_sandbox_probe_failures_allow_a_later_success() {
+        let ready = OnceLock::new();
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let check = || check_scan_budget(end);
+        let empty_dir = tempfile::tempdir().unwrap();
+        let (reader, writer) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+        drop(writer);
+        for (program, receipt) in [
+            (empty_dir.path().join("missing-launcher"), None),
+            (PathBuf::from("/usr/bin/false"), None),
+            (
+                PathBuf::from("/usr/bin/true"),
+                Some(BashReceipt(reader.into())),
+            ),
+        ] {
+            let failure = probe_cached(&ready, &check, || {
+                Ok((std::process::Command::new(program), receipt))
+            })
+            .unwrap_err();
+            assert_eq!(failure.code, "workspace_sandbox_unavailable");
+            assert!(ready.get().is_none());
+        }
+
+        let (reader, writer) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+        std::fs::File::from(writer)
+            .write_all(&[BashReceipt::MARKER])
+            .unwrap();
+        probe_cached(&ready, &check, || {
+            Ok((
+                std::process::Command::new("/usr/bin/true"),
+                Some(BashReceipt(reader.into())),
+            ))
+        })
+        .unwrap();
+        assert!(ready.get().is_some());
+        probe_cached(&ready, &check, || panic!("successful probe must be reused")).unwrap();
+    }
 }
 
 fn mount_path(value: &[u8]) -> Result<PathBuf, ToolError> {
@@ -332,7 +444,7 @@ pub(super) fn prepare_scope(
             Err(err("workspace_sandbox_unavailable"))
         };
     }
-    probe(scope == Scope::ReadOnlyView, &check)
+    probe(scope, &check)
 }
 
 pub(in crate::tools::backend) async fn prepare_launch(
@@ -368,19 +480,25 @@ pub(in crate::tools::backend) async fn prepare_launch(
     }?;
     // This command owns the very handles that passed the final scan.
     let mut cmd = base()?;
-    let bash_receipt = if scope.bash() {
-        let (reader, writer) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
-            .map_err(|_| err("workspace_sandbox_unavailable"))?;
-        configure_bash_receipt(&mut cmd, writer.into())?;
-        Some(BashReceipt(reader.into()))
-    } else {
-        None
-    };
+    let bash_receipt = prepare_bash_receipt(&mut cmd, scope)?;
     inner.configure_sandbox_command(&mut cmd, script, scope, mounts);
     Ok(Launch {
         command: Command::from(cmd),
         bash_receipt,
     })
+}
+
+fn prepare_bash_receipt(
+    cmd: &mut std::process::Command,
+    scope: Scope,
+) -> Result<Option<BashReceipt>, ToolError> {
+    if !scope.bash() {
+        return Ok(None);
+    }
+    let (reader, writer) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
+        .map_err(|_| err("workspace_sandbox_unavailable"))?;
+    configure_bash_receipt(cmd, writer.into())?;
+    Ok(Some(BashReceipt(reader.into())))
 }
 
 fn configure_bash_receipt(
@@ -812,6 +930,31 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_launch_uses_private_network_namespace() {
+        if !available() {
+            eprintln!("skipped: no verified local OS sandbox on this platform");
+            return;
+        }
+        let host = std::fs::read_link("/proc/self/ns/net").unwrap();
+        let output = base()
+            .unwrap()
+            // Mount proc only in the test to observe the namespace, with no network traffic.
+            .args([
+                "--proc",
+                "/proc",
+                "--",
+                "/usr/bin/readlink",
+                "/proc/self/ns/net",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let namespace = std::str::from_utf8(&output.stdout).unwrap().trim();
+        assert!(namespace.starts_with("net:["), "{namespace}");
+        assert_ne!(namespace, host.to_str().unwrap());
+    }
 
     #[test]
     fn bash_03_receipt_requires_bash_and_closes_its_private_high_fd() {

@@ -281,21 +281,44 @@ async fn concurrent_same_operation_builds_and_audits_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn build_and_verify_run_after_the_store_snapshot_is_released() {
     let f = fixture(ExportSettings::default());
+    let original = {
+        let mut store = f.store.lock().unwrap();
+        let original = store.read_asset(&f.asset).unwrap();
+        let now = utc_now();
+        let rendered = crate::context::render_injected(
+            crate::journal::InputOrigin::OperatorVerification,
+            &now,
+            &now,
+            std::str::from_utf8(&original).unwrap(),
+        )
+        .unwrap();
+        let input = Uuid::new_v4();
+        assert!(matches!(
+            store.append(EventDraft {
+                event_id: input,
+                session_id: f.session,
+                kind: "user.message".into(),
+                created_at: now.clone(),
+                payload: json!({
+                    "input_id":input,"operation_id":Uuid::new_v4(),"step_id":Uuid::new_v4(),
+                    "origin":"operator_verification","created_at":now,"injected_at":rendered.injected_at,
+                    "timezone":"UTC","rendering_version":1,"message":rendered.message,
+                    "original_content_asset":f.asset
+                }),
+            }),
+            AppendOutcome::Committed(_)
+        ));
+        original
+    };
     let hold = gate(&f.service, "building");
     let operation = Uuid::new_v4();
     let task = launch(&f, operation);
     hold.reached().await;
-    // The consistency snapshot is complete and Storage is released before ZIP
-    // construction and zero-trust verification start. Prove it structurally:
-    // another writer can take the Store immediately, without waiting for the
-    // build. Under the previous implementation the whole build held this lock.
-    assert!(
-        f.store.try_lock().is_ok(),
-        "export build must not hold the Storage mutex"
-    );
+    assert_eq!(f.service.hooks.snapshot_scans.load(Ordering::SeqCst), 1);
+    let built = gate(&f.service, "after_build");
     let appended = Uuid::new_v4();
-    let cutoff_before = {
-        let mut store = f.store.lock().unwrap();
+    let cutoff_before = tokio::task::block_in_place(|| {
+        let mut store = f.store.try_lock().expect("snapshot must release Storage");
         let last = store
             .events(f.session, 0, 1000)
             .unwrap()
@@ -315,9 +338,18 @@ async fn build_and_verify_run_after_the_store_snapshot_is_released() {
             }
             _ => panic!("concurrent append was not committed"),
         }
+        // Keep Storage held until dependency I/O, compression and verification
+        // all finish. A per-asset Store acquisition would block at this point.
+        hold.release();
+        tokio::runtime::Handle::current()
+            .block_on(tokio::time::timeout(
+                Duration::from_secs(5),
+                built.reached(),
+            ))
+            .expect("build including the required asset must finish while Storage is held");
         last
-    };
-    hold.release();
+    });
+    built.release();
     let value = task.await.unwrap().unwrap();
     // The bundle is bound to the snapshot cutoff, not to the append that raced
     // with the lock-free build.
@@ -329,15 +361,20 @@ async fn build_and_verify_run_after_the_store_snapshot_is_released() {
     let bytes = download(&f, operation, archive(&value)).await;
     bundle::verify_bundle(&bytes).unwrap();
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    use std::io::Read as _;
+    let mut dependency = Vec::new();
+    archive
+        .by_name(&format!("assets/{}", f.asset.sha256))
+        .unwrap()
+        .read_to_end(&mut dependency)
+        .unwrap();
+    assert_eq!(dependency, original);
     let mut events = String::new();
-    {
-        use std::io::Read as _;
-        archive
-            .by_name("events.jsonl")
-            .unwrap()
-            .read_to_string(&mut events)
-            .unwrap();
-    }
+    archive
+        .by_name("events.jsonl")
+        .unwrap()
+        .read_to_string(&mut events)
+        .unwrap();
     assert!(!events.contains(&appended.to_string()));
     let last_event: JournalEvent = serde_json::from_str(events.lines().last().unwrap()).unwrap();
     assert_eq!(last_event.seq, cutoff_before);
@@ -791,6 +828,78 @@ async fn read_checks_session_reference_bounds_and_hash() {
         STORAGE_ERROR
     );
     assert!(f.failures.load(Ordering::SeqCst) >= 1);
+    assert!(f.service.drain(Duration::from_secs(5)).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn temporary_download_pages_cross_blocks_and_reject_a_changed_archive() {
+    let f = fixture(ExportSettings::default());
+    // A deterministic, relatively incompressible audit payload produces a ZIP
+    // with at least two full integrity blocks, without any external fixtures.
+    let data: String = (0_u32..5_120)
+        .map(|i| format!("{:x}", Sha256::digest(i.to_le_bytes())))
+        .collect();
+    assert!(matches!(
+        f.store.lock().unwrap().append(EventDraft {
+            event_id: Uuid::new_v4(),
+            session_id: f.session,
+            kind: "audit.note".into(),
+            created_at: utc_now(),
+            payload: json!({"type":"temporary_page_fixture", "data":data}),
+        }),
+        AppendOutcome::Committed(_)
+    ));
+    let operation = Uuid::new_v4();
+    let value = f
+        .service
+        .export(f.session, operation, ExportOptions::default())
+        .await
+        .unwrap();
+    let reference = archive(&value);
+    let path = product(&f, operation);
+    let mut bytes = fs::read(&path).unwrap();
+    bundle::verify_bundle(&bytes).unwrap();
+    assert!(bytes.len() > 2 * ASSET_BLOCK_BYTES);
+    for offset in [
+        ASSET_BLOCK_BYTES - 9,
+        2 * ASSET_BLOCK_BYTES - 9,
+        bytes.len() - 7,
+        bytes.len(),
+    ] {
+        let page = f
+            .service
+            .read(f.session, operation, reference.clone(), offset as u64, 97)
+            .await
+            .unwrap();
+        let end = (offset + 97).min(bytes.len());
+        assert_eq!(page["bytes"], bytes.len());
+        assert_eq!(page["next_offset"], end);
+        assert_eq!(page["eof"], end == bytes.len());
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(page["data_base64"].as_str().unwrap())
+                .unwrap(),
+            bytes[offset..end]
+        );
+    }
+    // Same size and inode, but a changed version must not serve even a page
+    // whose content is intact. Set a distinct mtime even on coarse filesystems.
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(
+        f.service
+            .read(f.session, operation, reference, 0, 97)
+            .await
+            .unwrap_err()
+            .code,
+        STORAGE_ERROR
+    );
     assert!(f.service.drain(Duration::from_secs(5)).await);
 }
 

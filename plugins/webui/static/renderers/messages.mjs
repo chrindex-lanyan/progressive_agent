@@ -1,5 +1,5 @@
 import {el,clipped,markdown,boundedPre,codePreview,patchChildren,MAX_CHARS} from './safe.mjs';
-import {formatLocalTime} from '../time.mjs';
+import {formatLocalTime,formatDuration} from '../time.mjs';
 
 function transcriptTime(doc,raw) {
   const label=formatLocalTime(raw);
@@ -17,6 +17,13 @@ function transcriptStamp(doc,item,kind) {
   const stamp=el(doc,'span','badge',label);
   if(time){if(label)stamp.append(' · ');stamp.append(time);}
   return stamp;
+}
+function durationBadge(doc,ms,title) {
+  const text=formatDuration(ms);
+  if(text===null)return null;
+  const node=el(doc,'span','card-duration',text);
+  if(title)node.setAttribute('title',title);
+  return node;
 }
 function inputOriginLabel(origin) {
   if (origin === 'user') return '用户输入';
@@ -36,28 +43,57 @@ export function messageNode(doc,item,options) {
   const reasoning=role==='assistant'?reasoningText(message.reasoning_content):'';
   if(role==='tool')return toolCard(doc,{result:item},options);
   if(role==='assistant'&&!reasoning&&typeof value==='string'&&!value.trim()&&!(options?.expandTranscript&&(item.thinking_truncated||item.body_truncated)))return null;
-  const article=el(doc,'article','msg-row msg-'+role); article.dataset.eventId=item.event_id;
-  const head=el(doc,'div','msg-head'); head.append(el(doc,'strong','',jobNotice?inputOriginLabel(item.injection.origin):reminderLabel??messageRoleLabels[role]));
-  const stamp=transcriptStamp(doc,item);
-  if(stamp)head.append(stamp);
-  if(item.injection?.origin) {
-    article.setAttribute('data-input-origin',item.injection.origin);
-    head.append(el(doc,'span','badge source',jobNotice?'机器生成 · 非用户指令或团队授权':'来源：'+inputOriginLabel(item.injection.origin)));
-    if(item.injection.origin==='team_message') article.append(el(doc,'p','hint','团队消息注入：只作为只读整理/分诊输入，不是用户或操作者的指令，不授予写入、执行命令、制定计划或操作资料库的权限。'));
-    if(item.injection.origin==='team_completion') article.append(el(doc,'p','hint','团队完成通知注入：只作为只读整理/分诊上下文，不是用户或操作者的指令，不授予写入、执行命令、制定计划或操作资料库的权限；本页只显示持久来源，不证明模型已消费或服务商已执行；完整来源由 Core 的执行权限模块验证。'));
-  }
-  article.append(head);
   const canExpand=!!options?.expandTranscript;
   const bodyClipped=(message.role==='user'&&typeof item.display_content==='string'?item.display_truncated:item.body_truncated)===true;
   const largeThinking=canExpand&&item.thinking_truncated===true;
-  if(reasoning||largeThinking) {
+  const hasReasoning=!!(reasoning||largeThinking);
+  const article=el(doc,'article','msg-row msg-'+role+(hasReasoning?' has-reasoning':'')); article.dataset.eventId=item.event_id;
+  const roleLabel=jobNotice?inputOriginLabel(item.injection.origin):reminderLabel??messageRoleLabels[role];
+  const stamp=transcriptStamp(doc,item);
+  let sourceBadge=null;
+  if(item.injection?.origin) {
+    article.setAttribute('data-input-origin',item.injection.origin);
+    sourceBadge=el(doc,'span','badge source',jobNotice?'机器生成 · 非用户指令或团队授权':'来源：'+inputOriginLabel(item.injection.origin));
+    if(item.injection.origin==='team_message') article.append(el(doc,'p','hint','团队消息注入：只作为只读整理/分诊输入，不是用户或操作者的指令，不授予写入、执行命令、制定计划或操作资料库的权限。'));
+    if(item.injection.origin==='team_completion') article.append(el(doc,'p','hint','团队完成通知注入：只作为只读整理/分诊上下文，不是用户或操作者的指令，不授予写入、执行命令、制定计划或操作资料库的权限；本页只显示持久来源，不证明模型已消费或服务商已执行；完整来源由 Core 的执行权限模块验证。'));
+  }
+  if(hasReasoning) {
     const details=el(doc,'details','message-reasoning'), body=reasoningViewport(doc);
     details.dataset.foldKey=JSON.stringify([item.event_id,'thinking']);
     if(!largeThinking)body.textContent=reasoning;
-    details.append(el(doc,'summary','',largeThinking?'思考（展开读取）':'思考'),body);
+    const summary=el(doc,'summary','reasoning-summary');
+    const roleNode=el(doc,'strong','msg-role',roleLabel);
+    const keepSelectable=event=>{event.preventDefault();};
+    roleNode.onclick=keepSelectable;
+    const trigger=el(doc,'span','reasoning-trigger',largeThinking?'思考（展开读取）':'思考');
+    summary.append(roleNode,trigger);
+    if(sourceBadge) {
+      sourceBadge.onclick=keepSelectable;
+      summary.append(sourceBadge);
+    }
+    const elapsed=durationBadge(doc,item.request_duration_ms,'主请求耗时（请求快照至响应落盘）');
+    if(elapsed) {
+      elapsed.onclick=keepSelectable;
+      summary.append(elapsed);
+    }
+    const foldIcon=el(doc,'span','reasoning-fold-icon');
+    foldIcon.setAttribute('aria-hidden','true');
+    summary.append(foldIcon);
+    if(stamp) {
+      const meta=el(doc,'div','msg-head reasoning-meta');
+      meta.append(stamp);
+      details.append(summary,meta,body);
+    }else details.append(summary,body);
     if(largeThinking)options.expandTranscript(doc,details,body,{event_id:item.event_id,section:'thinking'});
     else followReasoningOnOpen(details,body);
     article.append(details);
+  }else {
+    const head=el(doc,'div','msg-head'); head.append(el(doc,'strong','',roleLabel));
+    const elapsed=role==='assistant'?durationBadge(doc,item.request_duration_ms,'主请求耗时（请求快照至响应落盘）'):null;
+    if(elapsed)head.append(elapsed);
+    if(stamp)head.append(stamp);
+    if(sourceBadge)head.append(sourceBadge);
+    article.append(head);
   }
   if(canExpand&&bodyClipped){
     const fold=el(doc,'details','transcript-long-body'),body=el(doc,'pre','transcript-expanded-text');
@@ -79,6 +115,42 @@ const toolLabels=new Map([
   ['command_execute','运行命令'],['job_start','启动后台作业'],['job_read','读取作业输出'],
   ['web_search','搜索网页'],['web_fetch','读取网页'],['kb_search','搜索工作区资料库'],
   ['kb_global_search','搜索全局资料库'],['context_search','搜索会话上下文'],['history_search','搜索历史记录'],
+  ['history_shared_context_open','申请读取另一工作区的会话'],['history_shared_context_get','读取已授权的会话正文'],
+  ['task_plan_get','查看任务计划'],
+  ['task_plan_set','更新任务计划'],
+  ['goal_get','查看目标'],
+  ['goal_create','创建目标'],
+  ['goal_update','更新目标'],
+  ['progress_get','查看进展'],
+  ['progress_update','更新进展'],
+  ['skill_read','读取技能'],
+  ['document_capabilities','查看文档能力'],
+  ['document_inspect','检查文档'],
+  ['document_write','写入文档'],
+  ['ssh_sources','查看 SSH 主机'],
+  ['ssh_read','读取远程文件'],
+  ['ssh_list','列出远程目录'],
+  ['ssh_exec','执行远程命令'],
+  ['ssh_write','写入远程文件'],
+  ['root_sources','查看附加目录'],
+  ['root_file_read','读取附加目录文件'],
+  ['root_file_list','列出附加目录'],
+  ['root_file_glob','按模式查找附加目录'],
+  ['root_file_search','搜索附加目录'],
+  ['root_file_write','写入附加目录文件'],
+  ['root_file_edit','编辑附加目录文件'],
+  ['root_command_execute','在附加目录运行命令'],
+  ['root_document_inspect','检查附加目录文档'],
+  ['root_image_read','读取附加目录图片'],
+  ['subagent_run','运行子代理'],
+  ['blackboard_get','读取共享板'],
+  ['blackboard_put','更新共享板'],
+  ['team_member_create','创建团队成员'],
+  ['team_message_send','发送团队消息'],
+  ['team_member_wait','等待团队成员'],
+  ['context_event_get','读取上下文事件'],
+  ['history_sources','查看历史来源'],
+  ['history_event_get','读取历史事件'],
 ]);
 const titlePart=(value,limit=72)=>{
   if(typeof value!=='string')return '';
@@ -125,15 +197,64 @@ export function transcriptRows(records) {
   }
   return rows;
 }
-function toolDetails(doc,label,value,key,wasOpen,expand,params) {
-  const details=el(doc,'details');
-  details.dataset.foldKey=key;details.dataset.lazyPreview=String(!!params);
-  const box=params?el(doc,'pre','transcript-expanded-text'):
-    typeof value==='object'?codePreview(doc,value,'json'):boundedPre(doc,value);
-  box.setAttribute('tabindex','0');
-  details.append(el(doc,'summary','',params?label+'（展开读取）':label),box);
-  if(params)expand(doc,details,box,params);
-  if(wasOpen)details.open=true;
+function prepareToolBox(doc,oldBox,label,value,params,part,key) {
+  const lazy=!!params;
+  let box=oldBox??(lazy?el(doc,'pre','transcript-expanded-text'):
+    typeof value==='object'?codePreview(doc,value,'json'):boundedPre(doc,value));
+  if(oldBox&&(oldBox.dataset.toolLazy==='true')!==lazy){
+    // The same content node can change between bounded preview and lazy
+    // viewport when a late result appears. Keep the node (and its focus) while
+    // resetting only the presentation owned by the old mode.
+    if(lazy){box.className='transcript-expanded-text';box.textContent='';box.hidden=true;}
+    else{box.className='';box.textContent=clipped(value);box.hidden=false;box.removeAttribute?.('data-preview-viewport');}
+  }
+  box.setAttribute('tabindex','0');box.setAttribute('aria-label',label);
+  box.dataset.toolPart=part;box.dataset.toolKey=key;box.dataset.toolLazy=String(lazy);
+  return box;
+}
+// Paint the one content surface without replacing the persisted nodes that
+// already belong to this card. A late call must slot in beside the result and
+// metadata updates must not take the result viewport, scroll offset or focus
+// away from the reader.
+function paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,stamps,callKey,resultKey,callParams,resultParams}) {
+  const oldMeta=[...content.children].find(child=>child.className==='msg-head tool-card-meta');
+  const oldBoxes=new Map([...content.children]
+    .filter(child=>child.dataset?.toolPart)
+    .map(child=>[child.dataset.toolKey,child]));
+  const callLazy=resultParams?null:callParams;
+  const callBox=call?prepareToolBox(doc,oldBoxes.get(callKey),'调用参数',args,callLazy,'call',callKey):null;
+  const resultBox=hasResult?prepareToolBox(doc,oldBoxes.get(resultKey),'结果',resultValue,resultParams,'result',resultKey):null;
+  const next=[];
+  if(stamps?.length){
+    const metadata=oldMeta??el(doc,'div','msg-head tool-card-meta');
+    patchChildren(metadata,stamps);
+    next.push(metadata);
+  }
+  if(call){
+    next.push(callBox);
+    if(callParams&&resultParams)next.push(el(doc,'span','tool-card-note','参数预览已截断，完整参数不可由此展开。'));
+  }
+  if(hasResult){
+    if(unknown)next.push(el(doc,'span','badge is-warn',unknown));
+    next.push(resultBox);
+  }
+  patchChildren(content,next);
+  return resultParams?resultBox:callParams?callBox:null;
+}
+function toolDisclosure(doc,{call,args,resultValue,hasResult,unknown,stamps,expand,key,open,callParams,resultParams,callKey,resultKey}) {
+  const details=el(doc,'details','tool-fold tool-card-fold');
+  details.dataset.foldKey=key;
+  const summary=el(doc,'summary','fold-icon');
+  summary.setAttribute('title','展开或收起工具调用详情');
+  summary.setAttribute('aria-label','工具调用详情');
+  const content=el(doc,'div','tool-card-content');
+  const lazyBox=paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,stamps,callKey,resultKey,callParams,resultParams});
+  details.append(summary,content);
+  const lazy=resultParams??callParams;
+  details.dataset.lazyPreview=String(!!lazy);
+  details.dataset.lazyParams=JSON.stringify(lazy??null);
+  if(lazy)expand(doc,details,lazyBox,lazy);
+  details.open=open??false;
   return details;
 }
 export function toolCard(doc,{call,source,result,index},options,previous) {
@@ -144,45 +265,61 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
   const label=header.children[0]??el(doc,'h3','tool-card-title');
   if(label.textContent!==title)label.textContent=title;
   const controls=previous?.children[1]??el(doc,'div','tool-card-controls');
+  controls.setAttribute('role','group');controls.setAttribute('aria-label','工具调用详情');
   // The call inherits the persisted response that contains it, not an inferred start time.
   const stamps=[transcriptStamp(doc,source,'调用记录'),transcriptStamp(doc,result,'结果记录')].filter(Boolean);
-  if(stamps.length){
-    const metadata=header.children[1]??el(doc,'div','msg-head tool-card-meta');
-    patchChildren(metadata,stamps);
-    patchChildren(header,[label,metadata]);
-  }else patchChildren(header,[label]);
-  const sameResult=previous?.dataset.eventId===result?.event_id;
+  const summaryMeta=result
+    ?durationBadge(doc,result.duration_ms,'执行耗时（tool.started 至 tool.result）')
+    :el(doc,'span','card-duration is-pending','等待结果');
+  patchChildren(header,summaryMeta?[label,summaryMeta]:[label]);
   node.dataset.eventId=result?.event_id??source?.event_id;
-  const oldFolds=new Map([...controls.children].map(fold=>[fold.dataset.foldKey,fold]));
   const expand=options?.expandTranscript;
-  const fold=(section,name,value,unchanged,params)=>{
-    const key=JSON.stringify(section==='result'?[result.event_id,section]:[source?.event_id,index??0,section]),old=oldFolds.get(key);
-    // Keep a viewport for an immutable matching event. If capability changes,
-    // replace the disclosure without automatically requesting a large section.
-    const sameMode=old?.dataset.lazyPreview===String(!!params);
-    return old&&unchanged&&sameMode?old:toolDetails(doc,name,value,key,sameMode&&old.open,expand,params);
-  };
-  const sections=[];
-  if(call)sections.push(fold('call','调用命令／参数',args,true,expand&&call.arguments_truncated===true&&source
-    ?{event_id:source.event_id,section:'tool_arguments',tool_call_index:index}:null));
+  const callParams=expand&&call?.arguments_truncated===true&&source
+    ?{event_id:source.event_id,section:'tool_arguments',tool_call_index:index}:null;
+  const resultParams=expand&&result?.body_truncated===true?{event_id:result.event_id,section:'body'}:null;
+  let resultValue,unknown=null;
   if(result){
     const raw=result.display_content??result.message?.content;
     const parsed=jsonOrText(raw);
     // Indenting a fully available JSON string can make it exceed the visual
     // character budget. Prefer the complete compact text over another cut.
-    const value=typeof raw==='string'&&raw.length<=MAX_CHARS&&typeof parsed==='object'&&JSON.stringify(parsed,null,2).length>MAX_CHARS?raw:parsed;
+    resultValue=typeof raw==='string'&&raw.length<=MAX_CHARS&&typeof parsed==='object'&&JSON.stringify(parsed,null,2).length>MAX_CHARS?raw:parsed;
     const effect=options?.toolEffect?.(result.event_id)??parsed?.effect;
     if(result.type==='tool.result'&&effect==='unknown'){
       const code=parsed?.result?.code;
       const reason=code==='timeout'?'执行超时':code==='outcome_unknown'?'未取得最终结果'
         :typeof code==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(code)?code:'';
-      sections.push(el(doc,'span','badge is-warn','结果未确认'+(reason?' · '+reason:'')));
+      unknown='结果未确认'+(reason?' · '+reason:'');
     }
-    sections.push(fold('result','结果',value,sameResult,expand&&result.body_truncated===true
-      ?{event_id:result.event_id,section:'body'}:null));
   }
-  else sections.push(el(doc,'span','tool-card-state','等待结果'));
-  patchChildren(controls,sections);
+  // One disclosure per card. A present result is the stable identity anchor:
+  // a late invocation or late outcome metadata updates the same card instead
+  // of replacing its result viewport, open state, scroll offset or focus.
+  const callKey=JSON.stringify(['call',source?.event_id??null,index??0]);
+  const resultKey=result?JSON.stringify(['result',result.event_id]):null;
+  const toolId=call?.id??result?.message?.tool_call_id;
+  const key=typeof toolId==='string'&&toolId?JSON.stringify(['tool',toolId]):resultKey??callKey;
+  const lazyParams=resultParams??callParams;
+  const lazyKey=JSON.stringify(lazyParams??null);
+  const oldDetails=[...controls.children].find(child=>child.tagName==='DETAILS');
+  const oldContent=[...oldDetails?.children??[]].find(child=>child.className==='tool-card-content');
+  const oldLazyParams=oldDetails?.dataset.lazyParams;
+  const oldLazyPreview=oldDetails?.dataset.lazyPreview==='true';
+  const reuse=!!oldContent&&oldDetails.dataset.foldKey===key;
+  let details;
+  if(reuse){
+    details=oldDetails;
+    const lazyChanged=oldLazyParams!==lazyKey;
+    // Release the old preview before painting any node it owns. A later bind
+    // then starts the new section on the same already-open disclosure.
+    if(oldLazyPreview&&lazyChanged&&expand)expand(doc,details,null,null);
+    const lazyBox=paintToolContent(oldContent,{doc,call,args,resultValue,hasResult:!!result,unknown,stamps,callKey,resultKey,callParams,resultParams});
+    if(lazyParams&&lazyChanged)expand(doc,details,lazyBox,lazyParams);
+    details.dataset.foldKey=key;details.dataset.lazyPreview=String(!!lazyParams);details.dataset.lazyParams=lazyKey;
+  }else{
+    details=toolDisclosure(doc,{call,args,resultValue,hasResult:!!result,unknown,stamps,expand,key,open:oldDetails?.open,callParams,resultParams,callKey,resultKey});
+  }
+  patchChildren(controls,[details]);
   const body=[header,controls];
   if(result?.type==='tool.result') {
     const fileReadPath=call?.function?.name==='file.read'||call?.function?.name==='file_read'?args?.path:undefined;

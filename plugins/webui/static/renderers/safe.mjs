@@ -136,14 +136,26 @@ function cells(line) {
   const value=line.trim().replace(/^\||\|$/g,'');
   return value.split('|').map(cell=>cell.trim());
 }
-const listItem=/^( {0,3})([-+*]|(\d{1,9})[.)])(\s+)(.+)$/;
-const openingFence=/^( {0,3})(`{3,}|~{3,})(.*)$/;
-const closingFence=/^ {0,3}(`{3,}|~{3,})\s*$/;
+const listItem=/^([-+*]|(\d{1,9})[.)])(\s+)(.+)$/;
+const openingFence=/^(`{3,}|~{3,})(.*)$/;
+const closingFence=/^(`{3,}|~{3,})\s*$/;
 function fenceAt(line) {
   const match=openingFence.exec(line);
-  return match&&(match[2][0]!=='`'||!match[3].includes('`'))?match:null;
+  return match&&(match[1][0]!=='`'||!match[2].includes('`'))?match:null;
 }
-const leadingSpaces=line=>/^ */.exec(line)[0].length;
+const indentPrefix=line=>/^[ \t]*/.exec(line)[0];
+function indentPosition(whitespace,column=0,limit=Infinity) {
+  let index=0;
+  while(index<whitespace.length&&column<limit)column+=whitespace[index++]==='\t'?4-column%4:1;
+  return {index,column};
+}
+const leadingColumns=line=>indentPosition(indentPrefix(line)).column;
+function stripIndent(line,prefix,columns) {
+  if(!columns)return line;
+  const {index,column}=indentPosition(prefix,0,columns);
+  // Keep the unconsumed part of a Tab without expanding any later Tabs.
+  return ' '.repeat(Math.max(0,column-columns))+line.slice(index);
+}
 export function markdown(doc,value,{codeHighlight=true}={}) {
   const root=el(doc,'div','markdown'); const source=clipped(value);
   const lines=source.split(/\r?\n/); const budget={count:1};
@@ -151,14 +163,14 @@ export function markdown(doc,value,{codeHighlight=true}={}) {
   function appendRemainder(i) {
     root.append(el(doc,'pre','',lines.slice(i).join('\n')),el(doc,'p','hint','格式节点达到上限；余下内容按纯文本显示'));
   }
-  function appendFence(parent,i,[,padding,marker,info],base) {
+  function appendFence(parent,i,[,marker,info],base,openingIndent=base) {
     const body=[]; i++;
     for(;i<lines.length;i++) {
-      const next=lines[i], spaces=leadingSpaces(next);
-      if(spaces<base&&next.trim())break; // End of the containing list item.
-      const close=closingFence.exec(next.slice(base))?.[1];
+      const next=lines[i], prefix=indentPrefix(next), indent=indentPosition(prefix).column;
+      if(indent<base&&next.trim())break; // End of the containing list item.
+      const close=indent-base<=3?closingFence.exec(next.slice(prefix.length))?.[1]:undefined;
       if(close?.[0]===marker[0]&&close.length>=marker.length){i++;break;}
-      body.push(next.slice(Math.min(spaces,base+padding.length)));
+      body.push(stripIndent(next,prefix,openingIndent));
     }
     const pre=el(doc,'pre'), content=body.join('\n');
     const language=info.trim().split(/\s+/,1)[0];
@@ -173,21 +185,23 @@ export function markdown(doc,value,{codeHighlight=true}={}) {
     const raw=lines[i];
     if(!raw.trim()){separated=true;i++;continue;}
     const afterBlank=separated; separated=false;
-    const indent=leadingSpaces(raw);
+    const prefix=indentPrefix(raw), indent=indentPosition(prefix).column;
     // Keep a list container open only while the line reaches its item content column.
     let depth=lists.length;
     while(depth&&indent<lists[depth-1].contentIndent)depth--;
     const container=lists[depth-1];
     const base=container?.contentIndent??0, parent=container?.item??root;
-    const line=raw.slice(base); const fence=fenceAt(line);
+    const block=indent-base<=3?raw.slice(prefix.length):'';
+    const fence=fenceAt(block);
     if(fence) {
       lists.length=depth;
-      i=appendFence(parent,i,fence,base);
+      i=appendFence(parent,i,fence,base,indent);
       continue;
     }
-    const item=listItem.exec(line), itemFence=item&&fenceAt(item[5]);
+    const line=stripIndent(raw,prefix,base);
+    const item=listItem.exec(block), itemFence=item&&fenceAt(item[4]);
     const headers=!itemFence&&cells(line), separator=headers&&cells(lines[i+1]);
-    if(headers&&separator?.length===headers.length&&leadingSpaces(lines[i+1])>=base&&separator.every(cell=>/^:?-{3,}:?$/.test(cell))
+    if(headers&&separator?.length===headers.length&&leadingColumns(lines[i+1])>=base&&separator.every(cell=>/^:?-{3,}:?$/.test(cell))
       &&budget.count+5+2*headers.length<=formatLimit) {
       const wrap=el(doc,'div','markdown-table'), table=el(doc,'table'), head=el(doc,'thead'), body=el(doc,'tbody');
       lists.length=depth;
@@ -202,28 +216,29 @@ export function markdown(doc,value,{codeHighlight=true}={}) {
       row(head,headers,'th');i+=2;
       for(;i<lines.length; i++){
         const values=cells(lines[i]);
-        if(values?.length!==headers.length || leadingSpaces(lines[i])<base || budget.count+1+2*values.length>formatLimit)break;
+        if(values?.length!==headers.length || leadingColumns(lines[i])<base || budget.count+1+2*values.length>formatLimit)break;
         row(body,values,'td');
       }
       continue;
     }
     if(item) {
-      const [,padding,marker,start,spacing,label]=item;
+      const [,marker,start,spacing,label]=item;
       const kind=marker.at(-1);
-      const contentIndent=base+padding.length+marker.length+spacing.length;
-      // Honor an explicit ordered restart after a blank line without losing
-      // the current item for a following indented paragraph or fence.
-      const orderedRestart=afterBlank&&start!==undefined;
-      let list=!orderedRestart&&lists[depth]?.kind===kind?lists[depth].list:null;
+      const contentIndent=indentPosition(spacing,indent+marker.length).column;
+      const previous=lists[depth], number=start===undefined?undefined:Number(start);
+      // A blank line only restarts numbering if the marker differs from the next displayed number.
+      const orderedRestart=afterBlank&&number!==undefined&&number!==previous?.nextNumber;
+      let list=!orderedRestart&&previous?.kind===kind?previous.list:null;
+      const renderedNumber=list?previous.nextNumber:number;
       if(itemFence&&budget.count+(list?1:2)+3>formatLimit){appendRemainder(i);break;}
       if(!list) {
-        list=el(doc,start?'ol':'ul');
-        if(start)list.setAttribute('start',String(Number(start)));
+        list=el(doc,number===undefined?'ul':'ol');
+        if(number!==undefined)list.setAttribute('start',String(number));
         parent.append(list);budget.count++;
       }
       const li=el(doc,'li');list.append(li);budget.count++;
       lists.length=depth+1;
-      lists[depth]={kind,list,item:li,contentIndent};
+      lists[depth]={kind,list,item:li,contentIndent,nextNumber:renderedNumber===undefined?undefined:renderedNumber+1};
       if(itemFence)i=appendFence(li,i,itemFence,contentIndent);
       else {inline(doc,li,label,budget);i++;}
       continue;

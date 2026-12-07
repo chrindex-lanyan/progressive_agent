@@ -61,7 +61,7 @@ fn protected_team_change() -> RpcError {
 pub(super) fn creation_definition() -> Value {
     json!({"type":"function","function":{
         "name":CREATION_TOOL,
-        "description":"Register a child member for current user-requested work. With an explicit task, wait for one text-only response. The child gets no tools, history, or way to spawn agents; this does not dispatch or wake other members.",
+        "description":"Delegate a standalone sub-question or independent review/analysis to a child member (waits for one text-only response with no tools, history, or nesting) when splitting thought work helps. Register only for current user-requested work; does not dispatch or wake other members.",
         "parameters":{"type":"object","additionalProperties":false,"required":["name"],"properties":{
             "name":{"type":"string","maxLength":64},
             "context":{"type":"string","maxLength":8192},
@@ -502,7 +502,7 @@ impl RuntimeService {
         // A real input can have queued while the management lease blocked its kick.
         // The mode event itself is not an input and cannot open a model turn.
         if matches!(
-            self.db(move |store| Ok(!store.pending_inputs(session)?.is_empty()))
+            self.db(move |store| store.has_pending_inputs(session))
                 .await,
             Ok(true)
         ) {
@@ -511,75 +511,67 @@ impl RuntimeService {
         result
     }
 
-    pub(super) async fn team_communication_prefix(
+    /// Sample creation, the anchored help entry, and leader communication from
+    /// the same verified mode under one storage lock.
+    pub(super) async fn team_prefix(
         &self,
         session: Uuid,
         config: &ProviderConfig,
-        history: &[JournalEvent],
-    ) -> Result<bool, RpcError> {
-        if !self
+        read_only: bool,
+    ) -> Result<(bool, bool, bool), RpcError> {
+        let dispatch = self
             .team_coordinator
             .get()
             .and_then(std::sync::Weak::upgrade)
-            .is_some_and(|coordinator| coordinator.is_dispatch_ready())
-        {
-            return Ok(false);
+            .is_some_and(|coordinator| coordinator.is_dispatch_ready());
+        if read_only && !dispatch {
+            return Ok((false, false, false));
         }
-        // An older, immutable provider continuation cannot acquire new tools.
-        let frozen_history = (crate::providers::continuation::enabled(config)
-            && !dynamic_team_tools(config))
-        .then(|| history.to_vec());
+
+        if !crate::providers::continuation::enabled(config) {
+            let mode = self.db(move |store| store.team_mode(session)).await?;
+            let creation = mode && !read_only;
+            return Ok((creation, creation, dispatch && mode));
+        }
+
+        let dynamic = dynamic_team_tools(config);
         self.db(move |store| {
-            if !store.team_mode(session)? {
-                return Ok(false);
-            }
-            if let Some(history) = frozen_history
+            let history = all_events(store, session)?;
+            let mode = store.team_mode_from_history(session, &history)?;
+            let creation = mode && !read_only;
+            let help = if dynamic && !read_only {
+                // A dynamic route may change tools, but its existing help enum
+                // stays anchored even after team mode has been disabled.
+                if let Some((snapshot, _)) = protected_main_snapshot(store, &history, |snapshot| {
+                    snapshot.payload["tool_name_mapping"]["help"] == "help"
+                })? {
+                    let tools = super::tool_description::frozen_tools(store, snapshot)?;
+                    frozen_team_tool(&tools, "help")
+                        .and_then(|index| tools[index].pointer(TEAM_HELP_ENUM))
+                        .and_then(Value::as_array)
+                        .is_some_and(|names| {
+                            names.iter().any(|wire| {
+                                wire.as_str()
+                                    .is_some_and(|name| core_tool_name(name) == CREATION_TOOL)
+                            })
+                        })
+                } else {
+                    false
+                }
+            } else {
+                creation
+            };
+            let mut communication = dispatch && mode;
+            if communication
+                && !dynamic
                 && let Some((snapshot, _)) = protected_main_snapshot(store, &history, |_| true)?
             {
                 let tools = super::tool_description::frozen_tools(store, snapshot)?;
-                return Ok(super::team_messaging::LEADER_NAMES
+                communication = super::team_messaging::LEADER_NAMES
                     .iter()
-                    .all(|name| frozen_team_tool(&tools, name).is_some()));
+                    .all(|name| frozen_team_tool(&tools, name).is_some());
             }
-            Ok(true)
-        })
-        .await
-    }
-
-    pub(super) async fn team_creation_prefix(
-        &self,
-        session: Uuid,
-        dynamic_tools: bool,
-    ) -> Result<(bool, bool), RpcError> {
-        self.db(move |store| {
-            if !dynamic_tools {
-                let visible = store.team_mode(session)?;
-                return Ok((visible, visible));
-            }
-            // Responses may add/limit immutable definitions, but cannot revise the existing
-            // help enum. Preserve its team entry if an older protected request included it.
-            let history = all_events(store, session)?;
-            let visible = store.team_mode_from_history(session, &history)?;
-            // A protected tool-less turn does not erase the earlier help definition.
-            let Some((snapshot, _)) = protected_main_snapshot(store, &history, |snapshot| {
-                snapshot.payload["tool_name_mapping"]["help"] == "help"
-            })?
-            else {
-                return Ok((visible, false));
-            };
-            let tools = super::tool_description::frozen_tools(store, snapshot)?;
-            let help = frozen_team_tool(&tools, "help").is_some_and(|index| {
-                tools[index]
-                    .pointer(TEAM_HELP_ENUM)
-                    .and_then(Value::as_array)
-                    .is_some_and(|names| {
-                        names.iter().any(|name| {
-                            name.as_str()
-                                .is_some_and(|wire| core_tool_name(wire) == CREATION_TOOL)
-                        })
-                    })
-            });
-            Ok((visible, help))
+            Ok((creation, help, communication))
         })
         .await
     }
@@ -601,7 +593,7 @@ impl RuntimeService {
         .await
     }
 
-    async fn member_turn_with_model(
+    pub(super) async fn member_turn_with_model(
         &self,
         session: Uuid,
         run: Uuid,

@@ -252,7 +252,7 @@ fn retired_credentials_remain_guarded_only_while_a_call_is_frozen() {
 
     // A parent reservation keeps both names for future attachments, but the
     // same dangling alias without any live users is not a global outage.
-    host.reserve_workbench_credentials(&[alias, target])
+    host.reserve_workbench_credentials(&[(alias, target)])
         .unwrap();
     assert!(host.attached_root(&target_dir, RootScope::Read).is_err());
     assert!(attached_host.inner.verify_sandbox_protected_paths().is_ok());

@@ -1,9 +1,8 @@
 //! Source-bound text artifacts from settled main-session tools, never arbitrary assets.
+use super::input_documents::source_unavailable;
 use super::session_history::Reader;
 use super::*;
-use crate::pdf_preview::{
-    MAX_SOURCE_BYTES, PreviewArgs, PreviewKind, SourceFormat, source_unavailable,
-};
+use crate::document_uploads::DocumentFormat;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 #[derive(Deserialize)]
@@ -71,15 +70,120 @@ fn fingerprint(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-struct Origin {
+#[derive(Serialize, Deserialize)]
+pub(super) struct Origin {
     run: Uuid,
     step: Uuid,
     hash: String,
-    name: &'static str,
+    tool: Tool,
     started: bool,
-    valid: bool,
 }
-
+#[derive(Copy, Clone, Serialize, Deserialize)]
+pub(super) enum Tool {
+    File,
+    Command,
+    Inspect,
+    Write,
+}
+impl Tool {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::File => "file.read",
+            Self::Command => "command.execute",
+            Self::Inspect => "document.inspect",
+            Self::Write => "document.write",
+        }
+    }
+    fn from_name(name: Option<&str>, documents: bool) -> Option<Self> {
+        match name {
+            Some("file.read") => Some(Self::File),
+            Some("command.execute") => Some(Self::Command),
+            Some("document.inspect") if documents => Some(Self::Inspect),
+            Some("document.write") if documents => Some(Self::Write),
+            _ => None,
+        }
+    }
+}
+/// The same ordered witness check serves the transcript, incremental indexing and recovery.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) enum CallEvidence {
+    #[default]
+    Unseen,
+    Pending(Origin),
+    Closed,
+}
+impl CallEvidence {
+    pub(super) fn observe(
+        &mut self,
+        event: &JournalEvent,
+        call: Uuid,
+        documents: bool,
+    ) -> Option<Tool> {
+        let p = &event.payload;
+        match event.kind.as_str() {
+            "tool.intent" => {
+                let fresh = matches!(self, Self::Unseen);
+                *self = Self::Closed;
+                if fresh
+                    && let (Some(tool), Some(run), Some(step), Some(hash)) = (
+                        Tool::from_name(p["plan"]["name"].as_str(), documents),
+                        id(&p["run_id"]),
+                        id(&p["step_id"]),
+                        p["plan_hash"].as_str(),
+                    )
+                    && id(&p["plan"]["call_id"]) == Some(call)
+                    && p["plan"]["plan_hash"] == hash
+                    && fingerprint(hash)
+                {
+                    *self = Self::Pending(Origin {
+                        run,
+                        step,
+                        hash: hash.into(),
+                        tool,
+                        started: false,
+                    });
+                }
+            }
+            "tool.started" => {
+                if let Self::Pending(origin) = self {
+                    if origin.started
+                        || id(&p["run_id"]) != Some(origin.run)
+                        || id(&p["step_id"]) != Some(origin.step)
+                        || p["plan_hash"] != origin.hash
+                    {
+                        *self = Self::Closed;
+                    } else {
+                        origin.started = true;
+                    }
+                }
+            }
+            "tool.result" => {
+                if matches!(self, Self::Pending(_))
+                    && let Self::Pending(origin) = std::mem::replace(self, Self::Closed)
+                    && origin.started
+                    && id(&p["primary_result_event_id"]) == Some(event.event_id)
+                {
+                    return Some(origin.tool);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+pub(super) fn event_call(event: &JournalEvent) -> Option<Uuid> {
+    matches!(
+        event.kind.as_str(),
+        "tool.intent" | "tool.started" | "tool.result"
+    )
+    .then(|| id(&event.payload["call_id"]))
+    .flatten()
+}
+fn result_call(kind: &str, event: Uuid, p: &Value) -> Option<Uuid> {
+    (kind == "tool.result" && id(&p["primary_result_event_id"]) == Some(event))
+        .then(|| id(&p["call_id"]))
+        .flatten()
+}
 /// Only actual primary main results following matching intent and started
 /// records qualify. Member, late, user and model payloads cannot mint references.
 pub(super) fn origins(
@@ -101,74 +205,23 @@ pub(super) fn origins(
 #[derive(Default)]
 struct Origins {
     documents: bool,
-    pending: HashMap<Uuid, Origin>,
-    seen: HashSet<Uuid>,
+    calls: HashMap<Uuid, CallEvidence>,
     results: HashMap<Uuid, &'static str>,
 }
-
 impl Origins {
     fn visit(&mut self, event: &JournalEvent) {
-        let p = &event.payload;
-        let Some(call) = id(&p["call_id"]) else {
+        let Some(call) = event_call(event) else {
             return;
         };
-        match event.kind.as_str() {
-            "tool.intent" => {
-                if !self.seen.insert(call) {
-                    if let Some(origin) = self.pending.get_mut(&call) {
-                        origin.valid = false;
-                    }
-                    return;
-                }
-                let name = match p["plan"]["name"].as_str() {
-                    Some("file.read") => "file.read",
-                    Some("command.execute") => "command.execute",
-                    Some("document.inspect") if self.documents => "document.inspect",
-                    Some("document.write") if self.documents => "document.write",
-                    _ => return,
-                };
-                let (Some(run), Some(step), Some(hash)) =
-                    (id(&p["run_id"]), id(&p["step_id"]), p["plan_hash"].as_str())
-                else {
-                    return;
-                };
-                if id(&p["plan"]["call_id"]) != Some(call)
-                    || p["plan"]["plan_hash"] != hash
-                    || !fingerprint(hash)
-                {
-                    return;
-                }
-                self.pending.insert(
-                    call,
-                    Origin {
-                        run,
-                        step,
-                        hash: hash.into(),
-                        name,
-                        started: false,
-                        valid: true,
-                    },
-                );
-            }
-            "tool.started" => {
-                if let Some(origin) = self.pending.get_mut(&call) {
-                    origin.valid &= !origin.started
-                        && id(&p["run_id"]) == Some(origin.run)
-                        && id(&p["step_id"]) == Some(origin.step)
-                        && p["plan_hash"] == origin.hash;
-                    origin.started = true;
-                }
-            }
-            "tool.result" => {
-                if let Some(origin) = self.pending.remove(&call)
-                    && origin.valid
-                    && origin.started
-                    && id(&p["primary_result_event_id"]) == Some(event.event_id)
-                {
-                    self.results.insert(event.event_id, origin.name);
-                }
-            }
-            _ => {}
+        let evidence = if event.kind == "tool.intent" {
+            self.calls.entry(call).or_default()
+        } else if let Some(value) = self.calls.get_mut(&call) {
+            value
+        } else {
+            return;
+        };
+        if let Some(tool) = evidence.observe(event, call, self.documents) {
+            self.results.insert(event.event_id, tool.name());
         }
     }
 }
@@ -263,18 +316,46 @@ pub(crate) fn transcript_artifact_origins(
     projection.results
 }
 
-fn artifact_envelope(event: &JournalEvent, message: &Value) -> Option<Value> {
-    if event.kind != "tool.result" || message["role"] != "tool" {
+fn normalized_envelope(payload: &Value, message: &Value) -> Option<Value> {
+    if message["role"] != "tool" {
         return None;
     }
     let text = message["content"]
         .as_str()
         .filter(|text| text.len() <= 1024 * 1024)?;
     let value: Value = serde_json::from_str(text).ok()?;
-    (value["status"] == event.payload["status"] && value["effect"] == event.payload["effect"])
-        .then_some(value)
+    (value["status"] == payload["status"] && value["effect"] == payload["effect"]).then_some(value)
 }
-
+fn artifact_envelope(event: &JournalEvent, message: &Value) -> Option<Value> {
+    (event.kind == "tool.result")
+        .then(|| normalized_envelope(&event.payload, message))
+        .flatten()
+}
+/// Most tool results publish no separate object. Decide from this one result before
+/// walking even an in-memory journal to establish that the call was a primary one.
+pub(super) fn artifact_result_call(
+    kind: &str,
+    id: Uuid,
+    payload: &Value,
+    read: &dyn Fn(&AssetRef) -> std::result::Result<Vec<u8>, RpcError>,
+) -> Option<Uuid> {
+    let call = result_call(kind, id, payload)?;
+    let detached;
+    let message = match payload.get("message") {
+        Some(inline) => inline,
+        None => {
+            let reference: AssetRef =
+                serde_json::from_value(payload["message_asset"].clone()).ok()?;
+            detached = serde_json::from_slice(&read(&reference).ok()?).ok()?;
+            &detached
+        }
+    };
+    let envelope = normalized_envelope(payload, message)?;
+    envelope["artifacts"]
+        .as_array()
+        .filter(|items| !items.is_empty() && items.len() <= 128)
+        .map(|_| call)
+}
 pub(crate) fn transcript_artifacts(tool: &str, event: &JournalEvent, message: &Value) -> Value {
     artifact_envelope(event, message).map_or_else(
         || json!({"version":1,"tool":tool,"items":[]}),
@@ -385,41 +466,31 @@ fn reference(event: &JournalEvent, index: usize, name: &str, artifact: &Artifact
 }
 
 impl Storage {
-    pub(crate) fn read_preview_source(
+    pub(super) fn artifact_document_source(
         &self,
-        args: &PreviewArgs,
-        kind: PreviewKind,
-        check: &dyn Fn() -> std::result::Result<(), RpcError>,
-    ) -> std::result::Result<(SourceFormat, Vec<u8>), RpcError> {
-        let reader = Reader::new(self, check);
-        reader.check()?;
-        let metadata = self.session_metadata(args.session_id).map_err(|error| {
-            if error.code == NOT_FOUND {
-                source_unavailable()
-            } else {
-                error
-            }
-        })?;
-        if metadata.lifecycle != SessionLifecycle::Active {
-            return Err(source_unavailable());
-        }
-        let history = reader.history(args.session_id)?;
+        session: Uuid,
+        event_id: Uuid,
+        index: usize,
+        expected_sha256: &str,
+    ) -> Result<(AssetRef, DocumentFormat), RpcError> {
+        let reader = Reader::new(self, &|| Ok(()));
+        let history = reader.history(session)?;
         let proven = origins(&history, &|| reader.check(), true)?;
         let tool = proven
-            .get(&args.event_id)
+            .get(&event_id)
             .copied()
             .filter(|tool| matches!(*tool, "document.inspect" | "document.write"))
             .ok_or_else(source_unavailable)?;
         let event = history
             .iter()
-            .find(|event| event.event_id == args.event_id)
+            .find(|event| event.event_id == event_id)
             .ok_or_else(source_unavailable)?;
         let message =
             crate::projection::message_from_reader(&|reference| reader.asset(reference), event)?;
         let envelope = artifact_envelope(event, &message).ok_or_else(source_unavailable)?;
         let projected = projected_artifacts(tool, &envelope);
-        let item = &projected["items"][args.artifact_index];
-        if item["artifact_index"].as_u64() != Some(args.artifact_index as u64)
+        let item = &projected["items"][index];
+        if item["artifact_index"].as_u64() != Some(index as u64)
             || envelope["status"] != "completed"
         {
             return Err(source_unavailable());
@@ -428,16 +499,12 @@ impl Storage {
             serde_json::from_value(item["asset"].clone()).map_err(|_| source_unavailable())?;
         let result = &envelope["result"];
         let media_type = item["media_type"].as_str().ok_or_else(source_unavailable)?;
-        let format = SourceFormat::from_metadata(
-            kind,
-            result["format"].as_str().ok_or_else(source_unavailable)?,
-            media_type,
-        )
-        .ok_or_else(source_unavailable)?;
-        if asset.sha256 != args.expected_sha256
-            || asset.bytes == 0
-            || asset.bytes > MAX_SOURCE_BYTES as u64
-        {
+        let format = result["format"]
+            .as_str()
+            .and_then(DocumentFormat::parse)
+            .filter(|format| format.media_type() == media_type)
+            .ok_or_else(source_unavailable)?;
+        if asset.sha256 != expected_sha256 || asset.bytes == 0 {
             return Err(source_unavailable());
         }
         if tool == "document.inspect" {
@@ -453,7 +520,7 @@ impl Storage {
                 return Err(source_unavailable());
             }
         }
-        Ok((format, reader.asset(&asset)?))
+        Ok((asset, format))
     }
 
     pub(crate) fn session_artifact_list(

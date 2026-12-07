@@ -965,7 +965,7 @@ Linux默认正式 Rust WebUI 是唯一预置 Web UI，采用配置口令/Token�
 - workspace.archive/restore 只管理当前身份，要求 workspace_id、operation_id、expected_revision、confirm=true。归档保留项目与历史、停止会话并撤销相关授权；恢复不启动旧运行，详细准入和幂等语义见[运行契约](../implementation/m1-contract.md#workspace-lifecycle)；
 - Linux schema 22 已提供[停机显式新建/选择身份](../implementation/m1-contract.md#workspace-identity)，同路径另建保留原归档身份并分配新 UUID，恢复校验活跃路径冲突；独立 Core 不支持在线切换；Linux 工作台切换走宿主接口，通用 workspace.upsert/export 仍未实现。KB merge 由独立 kb.merge.* 提供；KB-local kb.scope.archive 与工作区生命周期相互独立，恢复工作区不解除独立的 KB 归档。剩余范围见[todo](../implementation/todo.md)。
 
-**Linux Core 原生多工作区契约**（[启动](../development.md#workbench-run)）：Core 的本机受信 Unix socket 接收 NDJSON。外层 `workbench.request` 参数为 `{workspace_id?,request}`，返回内层 JSON-RPC 应答。无作用域只支持 `workbench.list`、`workbench.browse`、`workbench.add`、`workbench.open`；业务调用须明确提供已就绪的工作区 UUID。`workbench.subscribe {workspace_id}` 在同一连接订阅，产生带 `{workspace_id,event}` 的 `workbench.event`。WebUI 把浏览器的 `X-PA-Workspace` 和 `/ws?workspace_id=<UUID>` 转发给这一契约；不保存业务状态，不在找不到工作区或会话时回退。`session.create` 不接收 cwd。
+**Linux Core 原生多工作区契约**（[启动](../development.md#workbench-run)）：Core 的本机受信 Unix socket 接收 NDJSON。外层 `workbench.request` 参数为 `{workspace_id?,request}`，返回内层 JSON-RPC 应答。无作用域只支持 `workbench.list`、`workbench.browse`、`workbench.add`、`workbench.open`；业务调用须明确提供已就绪的工作区 UUID。`workbench.subscribe {workspace_id}` 在同一连接订阅，产生带 `{workspace_id,event}` 的 `workbench.event`。会话通知超过 1 MiB 时，原作用域内改发轻量 `session.state`，提示按现有 API 对账，不因单帧超限断开订阅；状态通知仍保留生命周期与修订号。WebUI 把浏览器的 `X-PA-Workspace` 和 `/ws?workspace_id=<UUID>` 转发给这一契约；不保存业务状态，不在找不到工作区或会话时回退。`session.create` 不接收 cwd。
 
 <a id="api-kb"></a>
 
@@ -976,7 +976,7 @@ Linux默认正式 Rust WebUI 是唯一预置 Web UI，采用配置口令/Token�
 | 主题 | 当前入口与行为 |
 | --- | --- |
 | 基础资料与观测 | 分类、标签、条目、证据、容量及 scope 的读写入口见[KB 接线](../implementation/m1-contract.md#kb-current)。分类最多三级，active 资料须有分类和完整三要素；关联标签只作展示，不进入受控标签索引。 |
-| 用户与模型授权 | 用户 global 操作持当前客户端 Grant；主模型使用独立的消费会话 read/write 授权，彼此不继承。写入不隐含读取，撤权、生命周期及重启边界见[全局授权](../implementation/m1-contract.md#kb-model-global-read)。 |
+| 用户与模型授权 | 用户 global 操作持当前客户端 Grant；主会话读取是隐式能力，提交提案须有独立且绑定消费会话的写入授权，彼此不继承。撤权、生命周期及重启边界见[全局授权](../implementation/m1-contract.md#kb-model-global-read)。 |
 | 主模型工具 | 工作区与获授权全局范围均支持有界查询、分类发现、新建/修改待审提案及逐次人工审批删除。模型不能审核提案；删除不会被自动审批代替。参数、注册范围及执行证据见[模型工具](../implementation/m1-contract.md#kb-model-tools)和[全局写入与删除](../implementation/m1-contract.md#kb-model-global-write)。 |
 | 提案审核 | 候选与 active 分离；已有目标绑定基准版本，每目标仅一个 pending，批准以 CAS 原子应用，拒绝保持旧版。同操作重放不重复修订，归档冻结审核。用户证据/关系候选支持完整集合替换，模型集合入口继续随 P-03；字段、端点版本与 WebUI 边界见[提案契约](../implementation/m1-contract.md#kb-current)。 |
 | 关系与历史 | [直接关系分页](../implementation/m1-contract.md#kb-current)、[有界关系图](../implementation/m1-contract.md#kb-relation-graph)分别报告范围、方向及截断；[保留修订历史](../implementation/m1-contract.md#kb-revision-history)和[保存的变更详情](../implementation/m1-contract.md#kb-revision-detail)只显示实际保存记录，不由当前内容伪造旧快照。 |
@@ -1002,7 +1002,7 @@ Linux默认正式 Rust WebUI 是唯一预置 Web UI，采用配置口令/Token�
 **说明**
 
 - 团队、成员、消息、任务、黑板与个人 plan 持久化在 SQLite（[当前存储契约](../implementation/m1-contract.md#storage)）；团队懒创建，一个会话一个 leader，成员上限 32；
-- `member.invoke` 支持显式 `tools`（默认 false）：tools=false/省略为 legacy 真实单轮无工具；tools=true 走独立 `team.member.tools` 门的成员工具循环；文件/KB 读取只读，pending proposal 由 T-37 独立能力发现；manual/auto 统一 token/finalizer/late/completion，持久化 run 与消息；leader 不能经此调用；成员停止或已有 running run 时拒绝；manual 终态 notify；
+- `team.member.invoke` 支持显式 `tools`（默认 false）：tools=false/省略为 legacy 真实单轮无工具；tools=true 走独立 `team.member.tools` 门的成员工具循环；文件/KB 读取只读，pending proposal 由 T-37 独立能力发现；manual/auto 统一 token/finalizer/late/completion，持久化 run 与消息；leader 不能经此调用；成员停止或已有 running run 时拒绝；manual 终态 notify；
 - **Team 只读工具循环 Stage1（当前，已完成 Linux 验收；完整 M5 未完成）**：`team.member.tools` 独立 gate，仅在 recovery 通过、非 stopping、runtime active 且 schema≥12 时广告；
 
   `system.info.capabilities` 与 `team.get.capabilities.tools` 同源，基础 `TEAM_CAPABILITIES` 不变。`team.task.save` 也显式 `tools`，创建默认 false、更新省略保留；
@@ -1073,14 +1073,14 @@ Linux默认正式 Rust WebUI 是唯一预置 Web UI，采用配置口令/Token�
 
   startup parking 跳过 active dispatch/running run，orphan/一致性 recovery 原语义不变；active 分支用 cfg(test) cleanup 后 hook 验证，不存在生产 same-epoch 特判。
 
-  task.save pending、auto candidate、dispatch admission、startup repair 均走同一 admission；startup 将不安全 pending 幂等转 blocked，safe no-history 保持 pending。
+  team.task.save pending、auto candidate、dispatch admission、startup repair 均走同一 admission；startup 将不安全 pending 幂等转 blocked，safe no-history 保持 pending。
 
   manual claim 仅 no-history，任何历史 `manual_history_unsupported`；manual invoke 不绑定 dispatch attempt（残余），不能作为重派路径。auto candidate 先过滤 unsafe pending；
 
   coordinator 仅在 dispatch Ok(None)（admission/CAS 拒绝）时排除该任务并 continue，candidate/dispatch storage/join error 均停止；manual success/failure 终态均 notify coordinator。
 
   失败不自动 pending/重派，完整 M5/await/takeover 未完成。
-- **T-32a task-linked manual invoke（当前局部切片）**：`member.invoke` 可选 `task_id` 由独立 `team.member.task_invoke`/`team.get.capabilities.task_invoke` 门控，完整 wiring 88→89；
+- **T-32a task-linked manual invoke（当前局部切片）**：`team.member.invoke` 可选 `task_id` 由独立 `team.member.task_invoke`/`team.get.capabilities.task_invoke` 门控，完整 wiring 88→89；
 
   无 task_id 的旧调用不变。仅 manual+in_progress+owner=member、canonical input/tools 精确匹配、无历史与活动执行的任务可在 start-run 同一 IMMEDIATE 内绑定，run.task_id=Some、dispatch_id=NULL、attempt=1；
 

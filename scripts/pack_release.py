@@ -319,7 +319,7 @@ def _run(
         # Explicit RC path: the caller supplies the version; only a clean
         # exact HEAD is accepted and no tag lookup occurs. Cargo metadata is
         # never consulted.
-        normalized_version, release_version = _normalize_rc_version(rc_version)
+        normalized_version, release_version = normalize_rc_version(rc_version)
         git = _collect_explicit_rc_git_info(root)
         version_source = "explicit_rc"
     plat, flavor = _resolve_platform(plat_arg)
@@ -589,7 +589,7 @@ def _recheck_explicit_rc_head(
         )
 
 
-def _normalize_rc_version(version: str) -> tuple[str, str]:
+def normalize_rc_version(version: str) -> tuple[str, str]:
     """Validate an explicit non-stable semver RC without consulting Cargo.toml."""
     if version.startswith(("v", "V")):
         raise PackError(
@@ -604,19 +604,13 @@ def _normalize_rc_version(version: str) -> tuple[str, str]:
             "X.Y.Z-prerelease (for example 0.2.0-rc.1); Cargo.toml is never "
             "used as the release version."
         )
-    prerelease = match.group(4)
-    if prerelease is None:
+    if match.group(4) is None:
         raise PackError(
             f"explicit RC version {version!r} is stable. --rc-version requires "
             "a non-stable semver prerelease (for example 0.2.0-rc.1); stable "
             "releases must use the reachable-tag path without --rc-version."
         )
-    core = f"{match.group(1)}.{match.group(2)}.{match.group(3)}"
-    normalized = f"{core}-{prerelease}"
-    build = match.group(5)
-    if build is not None:
-        normalized += f"+{build}"
-    return normalized, f"v{normalized}"
+    return version, f"v{version}"
 
 
 def _normalize_tag(tag: str) -> tuple[str, str]:
@@ -757,6 +751,7 @@ def _collect_package_sources(
     deepseek = _regular_source(root, "plugins/python-deepseek/run.py", root, "DeepSeek preset plugin")
     _record_source(files, "plugins/python-deepseek/run.py", deepseek, _sha256_file(deepseek))
     for relative, label in (
+        ("scripts/setup_documents.py", "Optional document setup"),
         ("plugins/python-documents/run.py", "Document preset plugin"),
         ("plugins/python-documents/requirements.txt", "Document preset dependencies"),
         ("plugins/python-pdf-preview/run.py", "PDF preview renderer"),
@@ -1014,8 +1009,9 @@ def _readme_text(ctx: BuildContext) -> str:
 
 - progressive-agent：核心宿主进程。
 - plugins/python-deepseek/：Python 3 DeepSeek 预置插件，标准库实现模型传输与 Search，使用已有官方 API Key。
-- plugins/python-documents/：独立文档读取插件及锁定依赖清单；依赖由操作者在插件环境显式安装，运行时不安装。可通过 tools.document_python 指定虚拟环境的 Python 路径。
-- plugins/python-pdf-preview/run.py：可选 PDF 单页预览 worker。主机需提供 bubblewrap、系统 Python、Poppler GLib 和 GI/Cairo 绑定，依赖由操作者配置；如需启用可选 Office（DOCX/XLSX/PPTX）单页预览，还需由部署方提供外部 LibreOffice 运行时并通过环境变量 `PA_OFFICE_PREVIEW_HOME` 指定其绝对路径（发布包不内嵌或自动下载这些依赖）。
+- PDF、DOCX、XLSX、PPTX 可在 WebUI 点“下载到本机打开”，由浏览器下载到当前设备，用本机默认应用打开。
+- 内置单页预览按需安装。在运行预览插件的 Linux 主机上执行 `python3 scripts/setup_documents.py pdf` 或 `python3 scripts/setup_documents.py office`，检查命令并确认。PDF 使用 Poppler、GI/Cairo 和 bubblewrap，Office 另外使用 LibreOffice。如需使用自备 LibreOffice，部署者可设置 `PA_OFFICE_PREVIEW_HOME`，并在受管 WebUI 的 `[ingress].env_allowlist` 中加入同名变量。
+- 模型读取和编辑文档可用 `python3 scripts/setup_documents.py tools` 安装包内清单中的 Python 库。Core 会使用当前账号的插件虚拟环境，`tools.document_python` 可指定其他解释器。
 - plugins/webui/webui：Rust 正式 WebUI 预置插件，静态资源已嵌入可执行文件；这是唯一的预置 UI。
 - config/example.toml：示例配置。
 - LICENSE、THIRD_PARTY_NOTICES.md：项目 MIT 许可与第三方许可生成说明。
@@ -1023,32 +1019,23 @@ def _readme_text(ctx: BuildContext) -> str:
 
 请保留解压后的目录结构，不要只移动单个二进制或脚本。核心默认且仅使用 plugins/webui/webui；该文件缺失时启动/验收必须失败，不会回退到其它 UI。配置中的相对路径以配置文件所在目录为基准。
 
-## 正式 WebUI（默认入口）
+## 启动工作台，打开第一个项目
 
-WebUI 与 Core 通过可信 stdio 协议通信，认证、客户端容量和事件背压由接入库处理。WebUI 无需 Python、venv 或运行时安装依赖。DeepSeek 插件启用时需要宿主 Python 3。直接运行：
-
-~~~bash
-./progressive-agent --config config/example.toml
-~~~
-
-打开 `WebUI ready at …` 显示的地址。使用默认回环地址并在前台控制终端启动时（输入、输出、错误都连接终端），复制 `WebUI login token:` 后的值登录。它不写入文件或应用日志，每次 WebUI 启动或重启重新生成；不要分享包含 token 的终端输出。后台、重定向、非回环或主机名监听等场景，自动生成或复用 0600 的 `ingress-token`，只提示 `token file:` 的实际路径，请在可信终端读取。设置 `PA_DEBUG_UI_TOKEN` 可覆盖自动 token，启动时不回显。覆盖值必须至少 32 个可打印 ASCII 字符（如 `openssl rand -hex 32`），弱 token 会拒绝启动。
-
-登录后可在顶部“设置”里在线添加/编辑 Provider 与模型：设置保存在数据目录的 `provider-catalog.json`（0600），优先于 config/example.toml，保存后对后续请求立即生效；“恢复服务端配置”会删除该覆盖。凭据可引用宿主环境变量或 0600 文件，也可在设置页一次性直接输入，由 Core 保存在 0600 权限的明文托管文件中（未加密），仅 Core 读取；UI、设置 JSON、日志和响应不回显密钥。支持 OpenAI-compatible/DeepSeek Chat、OpenAI Responses 与 Anthropic Messages 的文本/函数工具 v1。显式“发现模型”只发送管理 GET，候选必须选择并加入草稿后再按 CAS 保存，不会自动发现、缓存、保存或调用推理。上下文超预算时核心默认启用受保护的 L1+L2 上下文压缩（L1 裁剪旧工具结果，L2 对最早合法前缀执行模型摘要；原始事件不改，快照 v4 可回放）；可在 [runtime.compaction] 关闭。
-
-默认不需要修改 command；仅在需要覆盖查找时显式指定（相对路径按配置文件目录解析），[ingress.config] 保持不变：
-
-~~~toml
-[ingress]
-command = "/解压路径/plugins/webui/webui"
-~~~
-
-## 快速启动（只验证 UI）
+WebUI 无需 Python、venv 或额外依赖。在解压目录执行：
 
 ~~~bash
-./progressive-agent --config config/example.toml
+./progressive-agent
 ~~~
 
-启动后按前文的 WebUI 就绪提示登录，不需要环境变量或额外脚本。示例配置默认不启用模型 Provider，因此只验证 UI 时不需要 Provider key。需要真实模型时，复制并修改配置，启用 [provider] 或 [catalog] 中的一个，并通过环境变量提供对应凭据；不要把 key 写入配置文件。
+打开终端中 `WebUI ready at` 后的地址。前台终端使用回环地址时，复制 `WebUI login token:` 后的值登录。后台启动或重定向输出时，在可信终端读取 `token file:` 指向的 0600 文件 `ingress-token`。也可用至少 32 个可打印 ASCII 字符的 `PA_DEBUG_UI_TOKEN` 指定凭据。
+
+首次无配置启动使用 `$XDG_STATE_HOME/progressive-agent`，未设置时使用 `$HOME/.local/state/progressive-agent`。在新版本目录运行同一命令，会重新打开这个工作台。当前启动目录已经有 `.progressive-agent` 时继续使用该目录。升级使用旧版包示例或自备 TOML 的安装，请先停止旧进程，将原来的 `--config /绝对路径/原配置.toml` 传给新版程序，或将 `PA_DATA_DIR` 指向原有数据位置。
+
+1. 第一次登录看到空工作台。点左栏「＋」选中并添加项目目录，在项目行内点「＋」创建会话。
+2. 到右上角「设置 → 服务商与模型」添加服务商、Base URL 和模型，指定凭据并保存默认模型。凭据可引用环境变量或权限为 0600 的文件，也可在页面输入并保存在 Core 的 0600 权限的明文托管文件中（未加密）。显式“发现模型”读取可选模型，加入草稿并保存后才会使用。模型配置前可以浏览工作台。
+3. 在会话里发送第一个开发任务。默认权限是工作区可写；有审批请求时在聊天区核对并选择。终端按 Ctrl+C 关闭工作台。
+
+需要自定义 TOML 时可复制 `config/example.toml`。其中 `data_dir` 是显式位置，要接着使用已有工作台时填入同一数据目录的绝对路径。支持 OpenAI Chat、OpenAI Responses、Anthropic Messages 和 DeepSeek。上下文超预算时默认启用 L1+L2 压缩，保留原始事件与可回放的快照 v4。
 
 默认绑定 127.0.0.1:8787，仅本机可访问；需要局域网访问时把 [ingress.config] 的 bind 改为 0.0.0.0（表示所有 IPv4 接口），并由部署层提供 TLS、防火墙与访问控制。服务端本身不实现 TLS。
 
@@ -1069,7 +1056,7 @@ Core 与 Rust 预置插件的依赖统一由 Cargo.lock 锁定；DeepSeek 插件
 ## 配置检查
 
 ~~~bash
-./progressive-agent --check-config --config config/example.toml
+./progressive-agent --check-config
 ~~~
 
 --check-config 只做配置加载与静态校验；它不验证插件 Token，也不检查端口是否被占用或能否监听。

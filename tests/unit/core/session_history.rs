@@ -245,8 +245,27 @@ async fn transcript_oversized_first_row_preserves_wire_cursor_and_tool_identity(
 }
 
 #[tokio::test]
-async fn transcript_preview_verifies_entire_asset_again_after_a_cached_window() {
-    let (temp, core, session) = setup();
+async fn transcript_page_and_preview_recheck_original_asset_after_a_cached_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = Storage::open_with_settings(
+        &temp.path().join("data"),
+        temp.path(),
+        crate::storage::StorageSettings {
+            journal_cache_max_bytes: 192 * 1024,
+        },
+    )
+    .unwrap();
+    let session = store
+        .create_session(Uuid::new_v4(), "source recheck")
+        .unwrap()
+        .id;
+    let core = Core::new(store, 1);
+    append(
+        &core,
+        session,
+        "audit.note",
+        json!({"text":"x".repeat(200 * 1024)}),
+    );
     core.configure_runtime(
         Arc::new(ToolHost::new(temp.path(), Default::default()).unwrap()),
         None,
@@ -283,6 +302,15 @@ async fn transcript_preview_verifies_entire_asset_again_after_a_cached_window() 
     object.insert("message_asset".into(), json!(message_asset));
     object.insert("original_content_asset".into(), json!(original_asset));
     let event = append(&core, session, "user.message", payload);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let page = json!({"session_id":session,"tail":true,"limit":10});
+    for _ in 0..2 {
+        let result = core
+            .business("session.transcript", page.clone())
+            .await
+            .unwrap();
+        assert_eq!(result["messages"][0]["event_id"], json!(event));
+    }
     let params = json!({"session_id":session,"event_id":event,"section":"body"});
     assert_eq!(
         core.business("session.transcript.preview", params.clone())
@@ -300,6 +328,13 @@ async fn transcript_preview_verifies_entire_asset_again_after_a_cached_window() 
     let end = corrupted.len() - 1;
     corrupted[end] ^= 1;
     std::fs::write(path, corrupted).unwrap();
+    assert_eq!(
+        core.business("session.transcript", page)
+            .await
+            .unwrap_err()
+            .code,
+        wire::STORAGE_ERROR,
+    );
     assert_eq!(
         core.business("session.transcript.preview", params)
             .await
@@ -342,6 +377,90 @@ async fn transcript_preview_rejects_noncanonical_versioned_original() {
         .await
         .unwrap_err();
     assert_eq!(error.code, wire::CONFLICT);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stable_session_event_pages_share_one_verified_scan() {
+    use crate::storage::journal_scan_count_for_test;
+
+    // All RPC reads and the thread-local scan counter run on the same worker.
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    executor.block_on(async {
+        let (temp, core, session) = setup();
+        core.initialized();
+        for _ in 0..2 {
+            append(
+                &core,
+                session,
+                "audit.note",
+                json!({"text":"x".repeat(270_000)}),
+            );
+        }
+        // Exercise a generation outside the coarse timestamp protection window.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let before = tokio::task::spawn_blocking(journal_scan_count_for_test)
+            .await
+            .unwrap();
+        let far = u64::MAX.to_string();
+        for (after, limit, more, expected, next) in [
+            ("0", 1, None, &["1"][..], "1"),
+            ("1", 2, None, &["2", "3"], "3"),
+            ("1", 2, Some(true), &["2"], "2"),
+            (far.as_str(), 2, None, &[], far.as_str()),
+        ] {
+            let mut params = json!({"session_id":session,"after_seq":after,"limit":limit});
+            if more.is_some() {
+                params["window"] = json!(true);
+            }
+            let result = core.business("session.events", params).await.unwrap();
+            let seqs: Vec<_> = result["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["seq"].as_str().unwrap())
+                .collect();
+            assert_eq!(seqs, expected);
+            assert_eq!(result["next_seq"], next);
+            assert_eq!(result.get("has_more").and_then(Value::as_bool), more);
+        }
+        let after = tokio::task::spawn_blocking(journal_scan_count_for_test)
+            .await
+            .unwrap();
+        assert_eq!(
+            after - before,
+            1,
+            "stable pages should share one physical scan"
+        );
+
+        let path = temp
+            .path()
+            .join("data/sessions")
+            .join(session.to_string())
+            .join("events.jsonl");
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        let error = core
+            .business(
+                "session.events",
+                json!({"session_id":session,"after_seq":far}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, wire::STORAGE_ERROR);
+        let failed = tokio::task::spawn_blocking(journal_scan_count_for_test)
+            .await
+            .unwrap();
+        assert_eq!(
+            failed - after,
+            1,
+            "a changed file must be rechecked even for an empty page"
+        );
+    });
 }
 
 #[tokio::test]
@@ -981,4 +1100,337 @@ async fn approval_evaluation_inspection_requires_unique_prior_intent() {
     }
     append(&core, session, "tool.intent", intent);
     assert!(inspect().await.unwrap()["display"].is_null());
+}
+
+#[tokio::test]
+async fn history_explicit_copy_is_owned_only_after_destination_submission() {
+    use std::time::Duration;
+
+    let (temp, core, source) = setup();
+    // Only the completion is mocked. The client, submissions, runner injection,
+    // main snapshots, model tools, and journal use the real Core paths.
+    let next_calls = Arc::new(Mutex::new(None::<Vec<Value>>));
+    let app = axum::Router::new().route(
+        "/chat/completions",
+        axum::routing::post({
+            let next_calls = next_calls.clone();
+            move || {
+                let calls = next_calls.lock().unwrap().take();
+                async move {
+                    let (delta, reason) = match calls {
+                        Some(calls) => (
+                            json!({"role":"assistant","content":null,"tool_calls":calls}),
+                            "tool_calls",
+                        ),
+                        None => (
+                            json!({"role":"assistant","content":"fixture reply"}),
+                            "stop",
+                        ),
+                    };
+                    let event = json!({"id":"copy-fixture","model":"copy-fixture","choices":[
+                        {"index":0,"delta":delta,"finish_reason":reason}],
+                        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
+                    (
+                        [("content-type", "text/event-stream")],
+                        format!("data: {event}\n\ndata: [DONE]\n\n"),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = ProviderConfig {
+        profile: crate::providers::chat::Profile::OpenAi,
+        base_url: format!("http://{addr}"),
+        model: "copy-fixture".into(),
+        max_output_tokens: 128,
+        max_output_tokens_declared: true,
+        total_timeout_ms: 3000,
+        idle_timeout_ms: 2000,
+        ..ProviderConfig::default()
+    };
+    let provider = Arc::new(ChatClient::new(config.clone(), "local-fixture".into()).unwrap());
+    core.configure_runtime(
+        Arc::new(ToolHost::new(temp.path(), Default::default()).unwrap()),
+        Some(provider),
+        Some(config),
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    core.initialized();
+
+    let instance = Uuid::new_v4();
+    let client = core
+        .handle(instance, "client.open", json!({"key":"copy-fixture"}))
+        .await
+        .unwrap()["client_ref"]
+        .clone();
+    let rpc = async |method: &str, params: Value| {
+        let reply = core
+            .handle(
+                instance,
+                "rpc.dispatch",
+                json!({"client_ref":client,"request":wire::request(1,method,params)}),
+            )
+            .await
+            .unwrap();
+        assert!(reply["response"].get("error").is_none(), "{reply}");
+        reply["response"]["result"].clone()
+    };
+    let submit = async |session: Uuid, text: &str| {
+        let reply = rpc(
+            "session.submit",
+            json!({"session_id":session,"operation_id":Uuid::new_v4(),"text":text}),
+        )
+        .await;
+        let input = reply["input"]["id"].clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = core.runtime().unwrap().state(session).await.unwrap();
+                if state["active_run_id"].is_null()
+                    && state["inputs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["id"] == input && row["consumed_by"].is_string())
+                {
+                    let run = state["runs"].as_array().unwrap().last().unwrap();
+                    assert_eq!(run["status"], "completed", "fixture input {input}: {run}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        input
+    };
+    let create = async |title: &str| {
+        serde_json::from_value::<Uuid>(
+            rpc(
+                "session.create",
+                json!({"operation_id":Uuid::new_v4(),"title":title}),
+            )
+            .await["id"]
+                .clone(),
+        )
+        .unwrap()
+    };
+    let (destination, reader) = (create("copy destination").await, create("reader").await);
+    let original = "copy-fixture-needle：原文\n第二行";
+    let source_input = submit(source, original).await;
+    let view = rpc(
+        "session.event.get",
+        json!({"session_id":source,"event_id":source_input}),
+    )
+    .await;
+    let fingerprint = &view["text_sha256"];
+    assert!(fingerprint.is_string());
+    assert_eq!(view["text"], original);
+    let reference = format!(
+        "See session {source}, event {}",
+        source_input.as_str().unwrap()
+    );
+    let reference_input = submit(destination, &reference).await;
+
+    let search = |query| json!({"session_id":destination,"query":query});
+    let get = |session_id, event_id: &Value| {
+        json!({"session_id":session_id,
+        "event_id":event_id,"expected_text_sha256":fingerprint})
+    };
+    let ask = async |specs: Vec<(&str, &str, Value)>| {
+        *next_calls.lock().unwrap() = Some(
+            specs
+                .into_iter()
+                .enumerate()
+                .map(|(index, (id, name, args))| {
+                    json!({"index":index,"id":id,"type":"function",
+                "function":{"name":name,"arguments":args.to_string()}})
+                })
+                .collect(),
+        );
+        submit(reader, "Read the specified historical text.").await;
+        core.storage.lock().unwrap().events(reader, 0, 100).unwrap()
+    };
+    let body = |history: &[crate::journal::JournalEvent], id| -> Value {
+        let event = history
+            .iter()
+            .find(|event| event.kind == "tool.result" && event.payload["provider_tool_id"] == id)
+            .unwrap_or_else(|| panic!("missing tool result {id}"));
+        serde_json::from_str(event.payload["message"]["content"].as_str().unwrap()).unwrap()
+    };
+    let before = ask(vec![
+        (
+            "before-copy",
+            "history_search",
+            search("copy-fixture-needle"),
+        ),
+        (
+            "literal-reference",
+            "history_search",
+            search(source_input.as_str().unwrap()),
+        ),
+    ])
+    .await;
+    let hidden = body(&before, "before-copy");
+    assert_eq!(hidden["status"], "completed", "{hidden}");
+    assert_eq!(hidden["result"]["matches"], json!([]));
+    let literal = body(&before, "literal-reference");
+    assert_eq!(literal["result"]["matches"][0]["event_id"], reference_input);
+    assert_eq!(literal["result"]["matches"][0]["text"], reference);
+
+    // Explicitly submit the viewed text as a new input in B, not a link to A.
+    let copy_input = submit(destination, view["text"].as_str().unwrap()).await;
+    assert_ne!(copy_input, source_input);
+    assert_ne!(copy_input, reference_input);
+    let after = ask(vec![
+        (
+            "after-copy",
+            "history_search",
+            search("copy-fixture-needle"),
+        ),
+        (
+            "read-copy",
+            "history_event_get",
+            get(destination, &copy_input),
+        ),
+        (
+            "do-not-follow",
+            "history_event_get",
+            get(destination, &source_input),
+        ),
+        // Only after both B reads does C explicitly target A.
+        (
+            "read-source",
+            "history_event_get",
+            get(source, &source_input),
+        ),
+    ])
+    .await;
+    let search = body(&after, "after-copy");
+    let matches = search["result"]["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["event_id"], copy_input);
+    assert_eq!(&matches[0]["text_sha256"], fingerprint);
+    assert_eq!(body(&after, "read-copy")["result"]["text"], original);
+    assert_eq!(body(&after, "do-not-follow")["status"], "failed");
+    assert_eq!(body(&after, "read-source")["result"]["text"], original);
+    let audits: Vec<_> = after
+        .iter()
+        .filter(|e| e.payload["action"] == "session_history_read")
+        .collect();
+    assert_eq!(audits.len(), 5);
+    assert!(audits.iter().all(|e| e.payload["grant_ids"] == json!([])));
+    assert!(
+        audits[..4]
+            .iter()
+            .all(|e| e.payload["source_session_ids"] == json!([destination]))
+    );
+    assert_eq!(audits[4].payload["source_session_ids"], json!([source]));
+    core.shutdown();
+    core.drain_runtime(Duration::from_secs(2)).await;
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn transcript_reports_durable_request_and_tool_durations() {
+    let (temp, core, session) = setup();
+    core.configure_runtime(
+        Arc::new(ToolHost::new(temp.path(), Default::default()).unwrap()),
+        None,
+        None,
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    core.initialized();
+
+    let append_at = |kind: &str, at: &str, payload: Value| {
+        let id = Uuid::new_v4();
+        let outcome = core.storage.lock().unwrap().append(EventDraft {
+            event_id: id,
+            session_id: session,
+            kind: kind.into(),
+            created_at: at.into(),
+            payload,
+        });
+        assert!(
+            matches!(outcome, AppendOutcome::Committed(_)),
+            "{outcome:?}"
+        );
+        id
+    };
+
+    let snap = append_at(
+        "request.snapshot",
+        "2026-11-08T00:00:01.000Z",
+        json!({"purpose":"main"}),
+    );
+    let call_ok = Uuid::new_v4();
+    let call_denied = Uuid::new_v4();
+    let call_skew = Uuid::new_v4();
+    let reply = append_at(
+        "model.response",
+        "2026-11-08T00:00:03.420Z",
+        json!({
+            "purpose": "main",
+            "snapshot_event_id": snap,
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "plan",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "file_read", "arguments": "{}"}},
+                    {"id": "c2", "function": {"name": "file_read", "arguments": "{}"}},
+                    {"id": "c3", "function": {"name": "file_read", "arguments": "{}"}}
+                ]
+            }
+        }),
+    );
+    // 5.58s after response simulates approval wait: duration must start at tool.started.
+    append_at(
+        "tool.started",
+        "2026-11-08T00:00:09.000Z",
+        json!({"call_id": call_ok}),
+    );
+    let res_ok = append_at(
+        "tool.result",
+        "2026-11-08T00:00:09.250Z",
+        json!({"call_id": call_ok, "effect": "none", "message": {"role": "tool", "tool_call_id": "c1", "content": "ok"}}),
+    );
+    let res_denied = append_at(
+        "tool.result",
+        "2026-11-08T00:00:09.500Z",
+        json!({"call_id": call_denied, "effect": "none", "message": {"role": "tool", "tool_call_id": "c2", "content": "denied"}}),
+    );
+    append_at(
+        "tool.started",
+        "2026-11-08T00:00:10.500Z",
+        json!({"call_id": call_skew}),
+    );
+    let res_skew = append_at(
+        "tool.result",
+        "2026-11-08T00:00:10.000Z",
+        json!({"call_id": call_skew, "effect": "none", "message": {"role": "tool", "tool_call_id": "c3", "content": "skew"}}),
+    );
+
+    let page = core
+        .business("session.transcript", json!({"session_id": session}))
+        .await
+        .unwrap();
+    let rows = page["messages"].as_array().unwrap();
+    let row = |id: Uuid| {
+        rows.iter()
+            .find(|r| r["event_id"] == id.to_string())
+            .unwrap()
+    };
+
+    assert_eq!(row(reply)["request_duration_ms"], 2420);
+    assert_eq!(row(res_ok)["duration_ms"], 250);
+    assert!(row(res_denied).get("duration_ms").is_none());
+    assert!(row(res_skew).get("duration_ms").is_none());
 }

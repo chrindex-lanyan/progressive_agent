@@ -23,6 +23,7 @@ mod root_access_tests;
 
 #[path = "automations.rs"]
 mod automation_tests;
+mod blackboard;
 #[path = "budget.rs"]
 mod budget_tests;
 #[path = "context_policy.rs"]
@@ -46,6 +47,8 @@ mod question_tests;
 mod recall_tests;
 #[path = "state_window.rs"]
 mod state_window_tests;
+mod subagent_run;
+mod subagent_stop;
 #[path = "title_tools.rs"]
 mod title_tool_tests;
 pub(super) mod tool_labels;
@@ -71,7 +74,7 @@ pub(super) const DESCRIPTION_TOOL_SCHEMA_BUDGET_DELTA: usize = 4096;
 // that measured body; genuinely oversized requests must still fail the gate.
 const HELP_LOOP_BUDGET_TOKENS: usize = 65536;
 // Compaction thresholds cover the main request only, not a repeated help result.
-pub(super) const R01_MAIN_SCHEMA_BUDGET_DELTA: usize = 1712;
+pub(super) const R01_MAIN_SCHEMA_BUDGET_DELTA: usize = 1884;
 pub(super) const R02_MAIN_SCHEMA_BUDGET_DELTA: usize = 3098;
 
 // Preserve the original raw-vs-L2 boundary when JOB adds read-only diagnostics
@@ -239,14 +242,28 @@ fn schema_aligned_examples_use_required_wire_arguments() {
     assert!(legacy_schema_system.contains(r#"file_read with {"path":"README.md""#));
 }
 
+type HeldMockReply = Arc<Mutex<Option<(usize, Arc<ModelAdmissionGate>)>>>;
+
 #[derive(Clone)]
 struct Mock {
+    hold_reply: HeldMockReply,
     replies: Arc<Mutex<VecDeque<(u16, Value)>>>,
     requests: Arc<Mutex<Vec<Value>>>,
     delay: Arc<Mutex<Option<Duration>>>,
 }
 async fn mock_chat(State(mock): State<Mock>, Json(body): Json<Value>) -> axum::response::Response {
-    mock.requests.lock().unwrap().push(body.clone());
+    let count = {
+        let mut requests = mock.requests.lock().unwrap();
+        requests.push(body.clone());
+        requests.len()
+    };
+    let gate = mock.hold_reply.lock().unwrap().clone();
+    if let Some((index, gate)) = gate
+        && index == count
+    {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
     let delay = *mock.delay.lock().unwrap();
     if let Some(delay) = delay {
         tokio::time::sleep(delay).await;
@@ -258,9 +275,22 @@ async fn mock_chat(State(mock): State<Mock>, Json(body): Json<Value>) -> axum::r
         .pop_front()
         .unwrap_or((200, json!({"role":"assistant","content":"done"})));
     if status != 200 {
+        let status = axum::http::StatusCode::from_u16(status).unwrap();
+        return if message.is_null() {
+            (status, "mock error").into_response()
+        } else {
+            (status, Json(message)).into_response()
+        };
+    }
+    if message.get("error").is_some() || message["type"] == "error" {
+        let name = if message["type"] == "error" {
+            "event: error\n"
+        } else {
+            ""
+        };
         return (
-            axum::http::StatusCode::from_u16(status).unwrap(),
-            "mock error",
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            format!("{name}data: {message}\n\n"),
         )
             .into_response();
     }
@@ -342,6 +372,7 @@ async fn fixture_profile_seeded_with_output<T: Send + 'static>(
     seed: impl FnOnce(&std::path::Path) -> T + Send + 'static,
 ) -> (Fixture, T) {
     let mock = Mock {
+        hold_reply: Arc::default(),
         replies: Arc::new(Mutex::new(replies.into())),
         requests: Arc::new(Mutex::new(Vec::new())),
         delay: Arc::new(Mutex::new(None)),
@@ -895,6 +926,10 @@ async fn exists(path: std::path::PathBuf) -> bool {
 async fn reopen_fixture(f: &mut Fixture) {
     f.runtime.shutdown();
     done(f).await;
+    reopen_drained_fixture(f).await;
+}
+
+async fn reopen_drained_fixture(f: &mut Fixture) {
     assert_eq!(f.runtime.leaders.load(Ordering::SeqCst), 0);
     let generation = f.runtime.generation;
     let store = f.runtime.store.clone();
@@ -2288,10 +2323,137 @@ async fn retry_reuses_body_clock_and_counts_new_attempt() {
             .count(),
         2
     );
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["usage"]["cumulative"]["recorded_retry_requests"], 1);
+    assert_eq!(state["usage"]["cumulative"]["requests"], 2);
     let requests = f.mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0], requests[1]);
 }
+#[tokio::test]
+async fn chat_stream_structured_errors_control_retries_without_exposing_details() {
+    const PRIVATE: &str = "private fixture provider detail mentioning insufficient_quota";
+    for (profile, named) in [(Profile::OpenAi, false), (Profile::DeepSeek, true)] {
+        for (upstream, kind, code, retryable) in [
+            (
+                "rate_limit_exceeded",
+                "rate_limit",
+                "provider_rate_limit",
+                true,
+            ),
+            ("overloaded_error", "server", "provider_server_error", true),
+            (
+                "insufficient_quota",
+                "rate_limit",
+                "provider_rate_limit",
+                false,
+            ),
+            (
+                "unknown_fixture_code",
+                "protocol",
+                "provider_error_event",
+                false,
+            ),
+        ] {
+            let error = if named {
+                json!({"type":"error", "code":upstream, "message":PRIVATE})
+            } else {
+                json!({"error":{"type":upstream, "message":PRIVATE}})
+            };
+            let f = fixture_profile(
+                vec![(200, error), text("recovered")],
+                RuntimeSettings {
+                    model_retry_limit: 1,
+                    max_requests: 2,
+                    ..Default::default()
+                },
+                profile,
+            )
+            .await;
+            submit(&f).await;
+            done(&f).await;
+            {
+                let requests = f.mock.requests.lock().unwrap();
+                assert_eq!(
+                    requests.len(),
+                    1 + usize::from(retryable),
+                    "{profile:?}: {upstream}"
+                );
+                if retryable {
+                    assert_eq!(requests[0], requests[1], "retry uses the frozen request");
+                }
+            }
+            let history = events(&f).await;
+            assert_eq!(
+                history
+                    .iter()
+                    .filter(|e| e.kind == "request.snapshot")
+                    .count(),
+                1
+            );
+            let failure = history.iter().find(|e| e.kind == "model.failed").unwrap();
+            assert_eq!(failure.payload["kind"], kind, "{profile:?}: {upstream}");
+            assert_eq!(failure.payload["code"], code);
+            assert_eq!(failure.payload["http_status"], Value::Null);
+            assert_eq!(failure.payload["retryable"], retryable);
+            let reference: AssetRef =
+                parse(failure.payload["partial_audit_asset"].clone()).unwrap();
+            let audit = f
+                .runtime
+                .db(move |store| store.read_asset(&reference))
+                .await
+                .unwrap();
+            assert!(!String::from_utf8(audit).unwrap().contains(PRIVATE));
+            assert!(!serde_json::to_string(&history).unwrap().contains(PRIVATE));
+            assert!(history.iter().any(|e| e.kind == "run.finished"
+                && e.payload["status"] == if retryable { "completed" } else { "failed" }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_429_quota_stops_retry_but_transient_429_reuses_snapshot() {
+    const PRIVATE: &str = "private fixture detail mentioning insufficient_quota";
+    for (code, retryable) in [("insufficient_quota", false), ("rate_limit_exceeded", true)] {
+        let f = fixture(
+            vec![
+                (429, json!({"error":{"code":code,"message":PRIVATE}})),
+                text("recovered"),
+            ],
+            RuntimeSettings {
+                model_retry_limit: 1,
+                max_requests: 2,
+                ..Default::default()
+            },
+        )
+        .await;
+        submit(&f).await;
+        done(&f).await;
+        let history = events(&f).await;
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1 + usize::from(retryable), "{code}");
+        if retryable {
+            assert_eq!(requests[0], requests[1]);
+        }
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| e.kind == "request.snapshot")
+                .count(),
+            1
+        );
+        let failure = history.iter().find(|e| e.kind == "model.failed").unwrap();
+        assert_eq!(failure.payload["kind"], "http");
+        assert_eq!(failure.payload["code"], "http_status");
+        assert_eq!(failure.payload["http_status"], 429);
+        assert_eq!(failure.payload["retryable"], retryable);
+        assert!(failure.payload["partial_audit_asset"].is_null());
+        assert!(!serde_json::to_string(&history).unwrap().contains(PRIVATE));
+        assert!(history.iter().any(|e| e.kind == "run.finished"
+            && e.payload["status"] == if retryable { "completed" } else { "failed" }));
+    }
+}
+
 #[tokio::test]
 async fn authentication_failure_never_retries() {
     let f = fixture(
@@ -2306,8 +2468,17 @@ async fn authentication_failure_never_retries() {
 #[tokio::test]
 async fn recovery_settles_all_slots_without_reexecution_and_preserves_unknown() {
     let f = fixture(vec![], RuntimeSettings::default()).await;
-    let message = calls(&[("a", "help", json!({})), ("b", "help", json!({}))]).1;
+    let message = calls(&[
+        (
+            "a",
+            "subagent.run",
+            json!({"task":"Do not replay this fixture"}),
+        ),
+        ("b", "help", json!({})),
+    ])
+    .1;
     let slots = call_slots(&message).unwrap();
+    assert_eq!(slots[0].name, "subagent.run");
     f.runtime
         .append(
             f.session,
@@ -2682,15 +2853,36 @@ fn fixed_wire_aliases_are_injective_and_do_not_repair_bad_help_names() {
     assert!(decode_wire_arguments("help", json!({"names":["missing"]})).is_err());
 }
 #[tokio::test]
-async fn request_input_budget_excludes_large_output_allowance() {
+async fn request_context_budget_reserves_declared_output_allowance() {
     assert_eq!(RuntimeSettings::default().context_budget_tokens, None);
-    let settings = RuntimeSettings {
+    // Under Scheme A, an explicitly declared 128 KiB output reserve cannot fit
+    // inside a 64 KiB total context budget.
+    let too_small = RuntimeSettings {
         context_budget_tokens: Some(64 * 1024),
+        ..RuntimeSettings::default()
+    };
+    let (blocked, ()) = fixture_profile_seeded_with_output(
+        vec![text("unused")],
+        too_small,
+        Profile::OpenAi,
+        128 * 1024,
+        None,
+        |_| (),
+    )
+    .await;
+    submit(&blocked).await;
+    done(&blocked).await;
+    assert!(controls(&blocked).await.budget_exhausted);
+    assert!(blocked.mock.requests.lock().unwrap().is_empty());
+
+    // Providing 64 KiB input room plus the 128 KiB output reserve admits the request.
+    let fitting = RuntimeSettings {
+        context_budget_tokens: Some(192 * 1024),
         ..RuntimeSettings::default()
     };
     let (f, ()) = fixture_profile_seeded_with_output(
         vec![text("input accepted")],
-        settings,
+        fitting,
         Profile::OpenAi,
         128 * 1024,
         None,
@@ -2866,14 +3058,16 @@ async fn every_tenth_turn_has_one_replayable_progress_reminder() {
         .iter()
         .filter(|e| e.kind == "progress.reminder")
         .collect();
-    assert_eq!(reminders.len(), 1);
-    let reminder = reminders[0];
-    assert_eq!(reminder.payload["checkpoint"]["rounds"], 10);
-    assert_eq!(reminder.payload["checkpoint"]["steps"], 9);
+    assert_eq!(reminders.len(), 2);
+    assert_eq!(reminders[0].payload["checkpoint"]["rounds"], 5);
+    assert_eq!(reminders[0].payload["checkpoint"]["steps"], 4);
+    assert_eq!(reminders[1].payload["checkpoint"]["rounds"], 5);
+    assert_eq!(reminders[1].payload["checkpoint"]["steps"], 4);
     let requests = f.mock.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 11);
-    assert!(!requests[8].to_string().contains("10 main rounds started"));
-    assert!(requests[9].to_string().contains("10 main rounds started"));
+    assert!(!requests[3].to_string().contains("5 main rounds started"));
+    assert!(requests[4].to_string().contains("5 main rounds started"));
+    assert!(requests[9].to_string().contains("5 main rounds started"));
     assert_eq!(
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true
@@ -4552,6 +4746,41 @@ async fn manual_compact_forces_l2_on_a_fitting_request_and_replays_v4() {
         usage["compaction"]["last_summary"]["summary_asset"],
         summary.payload["summary_asset"]
     );
+    // A subsequent request can prove its exact suffix from this committed summary.
+    let anchor = history
+        .iter()
+        .find(|e| e.kind == "request.snapshot" && e.payload["projection_version"] == 4)
+        .unwrap();
+    let last: Uuid = serde_json::from_value(
+        anchor.payload["context_plan_summary"]["l2"]["covered"]["last_event_id"].clone(),
+    )
+    .unwrap();
+    let cutoff = history.iter().position(|e| e.event_id == last).unwrap();
+    let live = crate::projection::live_model_history(&history);
+    let mut ids = vec![anchor.event_id];
+    ids.extend(
+        history[cutoff + 1..]
+            .iter()
+            .filter(|e| live(e))
+            .map(|e| e.event_id),
+    );
+    let mut next = anchor.clone();
+    next.event_id = Uuid::new_v4();
+    next.seq = (history.last().unwrap().seq.parse::<u64>().unwrap() + 1).to_string();
+    next.payload[crate::projection::CHECKPOINT_FIELD] = json!(anchor.event_id);
+    next.payload["context_event_ids"] = json!(ids);
+    let store = f.runtime.store.lock().unwrap();
+    let read = |r: &crate::journal::AssetRef| store.read_asset(r);
+    let proof = crate::projection::context_checkpoint(&read, &history, &next)
+        .unwrap()
+        .unwrap();
+    assert_eq!(proof.snapshot_id, anchor.event_id);
+    assert!(proof.summary.contains("manual summary"));
+    next.payload["context_event_ids"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert!(crate::projection::context_checkpoint(&read, &history, &next).is_err());
 }
 
 #[tokio::test]
@@ -4902,6 +5131,14 @@ mod tasknode_tests;
 #[path = "web_read_tools.rs"]
 mod web_read_tools_tests;
 
+fn team_read_only_from_history(history: &[JournalEvent]) -> Result<bool, RpcError> {
+    let mut authority = TeamInputAuthority::default();
+    for event in history {
+        authority.observe(event)?;
+    }
+    Ok(authority.read_only())
+}
+
 #[test]
 fn team_read_only_history_matrix_is_fail_closed() {
     fn event(payload: Value) -> JournalEvent {
@@ -5108,6 +5345,161 @@ async fn seed_leader_completion(f: &Fixture) -> Uuid {
         })
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn no_tool_auto_dispatch_keeps_the_catalog_that_admitted_it() {
+    use crate::providers::catalog::ProviderCatalog;
+    use std::io::Write;
+
+    async fn activity(receiver: &mut broadcast::Receiver<Value>, kind: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = receiver.recv().await.unwrap();
+                if event["method"] == "team.activity" && event["params"]["kind"] == kind {
+                    break event["params"].clone();
+                }
+            }
+        })
+        .await
+        .expect("coordinator activity")
+    }
+
+    let f = fixture(vec![text("frozen catalog answer")], Default::default()).await;
+    let session = f.session;
+    let mut key = tempfile::NamedTempFile::new_in(f._temp.path()).unwrap();
+    key.write_all(b"loopback-test-only").unwrap();
+    let key = key.into_temp_path();
+    let mut catalog = f.runtime.registry().catalog().clone();
+    let selection = catalog.default.clone().unwrap();
+    let provider = catalog.providers.get_mut(&selection.provider_id).unwrap();
+    provider.api_key_env.clear();
+    provider.api_key_file = key.to_str().unwrap().into();
+    let mut withdrawn = provider.clone();
+    withdrawn.api_key_file.clear();
+    withdrawn.api_key_env = "PA_WITHDRAWN_DISPATCH_TEST_KEY".into();
+    let current =
+        Arc::new(ProviderRegistry::with_test_lookup(catalog.clone(), Arc::new(|_| None)).unwrap());
+    let withdrawn_selection = ModelSelection {
+        provider_id: "withdrawn".into(),
+        model_id: selection.model_id.clone(),
+    };
+    catalog
+        .providers
+        .insert(withdrawn_selection.provider_id.clone(), withdrawn);
+    let lookup_runtime = Arc::downgrade(&f.runtime);
+    let registry = ProviderRegistry::with_test_lookup(
+        catalog,
+        Arc::new(move |name| {
+            if name == "PA_WITHDRAWN_DISPATCH_TEST_KEY" {
+                let runtime = lookup_runtime.upgrade().unwrap();
+                assert!(runtime.store.try_lock().is_ok());
+                // The first candidate loses its model during preparation.
+                runtime.install_catalog(current.clone(), CatalogSource::Settings);
+            }
+            None
+        }),
+    )
+    .unwrap();
+    f.runtime
+        .install_catalog(Arc::new(registry), CatalogSource::Config);
+    let worker_selection = selection.clone();
+    let (withdrawn_member, member_id, task_id) = f
+        .runtime
+        .db(move |store| {
+            store.ensure_team(session)?;
+            let first = store.create_member(session, "alpha", Some(&withdrawn_selection), "")?;
+            let member = store.create_member(session, "beta", Some(&worker_selection), "")?;
+            let task = store.save_task(
+                session,
+                &serde_json::from_value(json!({
+                    "subject":"keep admitted model", "assignment_mode":"auto", "tools":false,
+                }))
+                .unwrap(),
+                None,
+            )?;
+            Ok((first.id, member.id, task.id))
+        })
+        .await
+        .unwrap();
+    // Only the coordinator is driven here, without a scheduler activation sweep.
+    f.runtime.ready.store(true, Ordering::SeqCst);
+    let mut events = f.runtime.events.subscribe();
+    let coordinator = TeamCoordinator::start(
+        f.runtime.store.clone(),
+        Some(f.runtime.clone()),
+        ActiveRunRegistry::new(),
+        f.runtime.events.clone(),
+        "catalog-swap".into(),
+    )
+    .await
+    .unwrap();
+    coordinator.set_readiness(true, true);
+    let before_launch = coordinator.test_auto_launch_gate.lock().await;
+    coordinator.notify(session);
+    let dispatch = activity(&mut events, "dispatch").await;
+    assert_eq!(dispatch["session_id"], json!(session));
+    assert_eq!(dispatch["task_id"], json!(task_id));
+    assert_eq!(dispatch["member_id"], json!(member_id));
+    let run_id: Uuid = serde_json::from_value(dispatch["run_id"].clone()).unwrap();
+    let dispatch_id: Uuid = serde_json::from_value(dispatch["dispatch_id"].clone()).unwrap();
+    assert!(
+        f.runtime
+            .db(move |store| store.dispatch_is_running(dispatch_id, run_id, "catalog-swap"))
+            .await
+            .unwrap()
+    );
+    assert!(f.mock.requests.lock().unwrap().is_empty());
+
+    // Publish a second catalog and prune the admitted model's key before
+    // launch; a frozen registry alone would still try to read this file.
+    let empty = ProviderRegistry::new(ProviderCatalog::default()).unwrap();
+    f.runtime
+        .install_catalog(Arc::new(empty), CatalogSource::Settings);
+    key.close().unwrap();
+    assert!(f.runtime.validate_selection(&selection).is_err());
+    drop(before_launch);
+    let completion = activity(&mut events, "completion").await;
+    assert_eq!(completion["dispatch_id"], json!(dispatch_id));
+    assert_eq!(completion["run_id"], json!(run_id));
+    assert_eq!(completion["task_id"], json!(task_id));
+    assert!(coordinator.shutdown(Duration::from_secs(2)).await);
+
+    let (tasks, runs, completions) = f
+        .runtime
+        .db(move |store| {
+            assert!(store.member_runs(session, withdrawn_member)?.is_empty());
+            Ok((
+                store.tasks(session)?,
+                store.member_runs(session, member_id)?,
+                store.completion_list(session, 10)?,
+            ))
+        })
+        .await
+        .unwrap();
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].status,
+        "completed",
+        "settled with {:?}/{:?} after {} model requests",
+        runs[0].error_kind,
+        runs[0].error_code,
+        requests.len()
+    );
+    assert_eq!(tasks[0].status, "completed");
+    assert_eq!(runs[0].dispatch_id, Some(dispatch_id));
+    assert_eq!(runs[0].task_id, Some(task_id));
+    assert_eq!(runs[0].attempt, 1);
+    assert_eq!(runs[0].selection.as_ref(), Some(&selection));
+    assert!(!runs[0].tools);
+    assert_eq!(runs[0].output.as_deref(), Some("frozen catalog answer"));
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].run_id, run_id);
+    assert_eq!(completions[0].status, "completed");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["model"], "runtime-test");
+    assert!(requests[0].get("tools").is_none());
 }
 
 /// Build a task-linked manual completion through the real T-32a admission and
@@ -6154,6 +6546,18 @@ async fn completion_notice_cold_wake_duplicate_notify_and_resume_stay_read_only(
     f.runtime.activate();
     done(&f).await;
     assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+    // A projection without a matching journal version cannot grant direct-user authority.
+    f.runtime
+        .hydrate_observed(
+            f.session,
+            Some(RecoveredAuthority {
+                version: None,
+                read_only: false,
+                count: 0,
+            }),
+        )
+        .await
+        .unwrap();
     assert!(f.runtime.lock().sessions[&f.session].team_read_only);
     for _ in 0..3 {
         f.runtime.notify_team_input(f.session).await.unwrap();
@@ -8004,7 +8408,8 @@ async fn l2_summary_disables_reasoning_while_the_main_request_keeps_the_frozen_e
         ],
         RuntimeSettings {
             context_budget_tokens: Some(
-                24000
+                128 * 1024
+                    + 24000
                     + H06_TOOL_SCHEMA_BUDGET_DELTA
                     + H10_TOOL_SCHEMA_BUDGET_DELTA
                     + R01_TOOL_SCHEMA_BUDGET_DELTA

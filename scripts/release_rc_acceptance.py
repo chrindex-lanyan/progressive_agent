@@ -38,13 +38,17 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
 
+if __package__:
+    from . import pack_release
+else:
+    import pack_release
+
 PRODUCT = "progressive_agent"
 EXPECTED_TARGET = "x86_64-unknown-linux-musl"
 RC_TARGET_PLATFORMS = {
     EXPECTED_TARGET: ("linux", "linux-musl"),
     "x86_64-unknown-linux-gnu": ("linux-gnu",),
 }
-VERSION_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
@@ -61,6 +65,7 @@ REQUIRED_FILES = (
     "plugins/python-deepseek/run.py",
     "plugins/python-documents/run.py",
     "plugins/python-documents/requirements.txt",
+    "scripts/setup_documents.py",
     "plugins/python-pdf-preview/run.py",
 )
 EXECUTABLE_FILES = frozenset({"progressive-agent", "plugins/webui/webui"})
@@ -116,11 +121,10 @@ def _sha256(path: Path) -> str:
 
 
 def normalize_expected_version(value: str) -> tuple[str, str]:
-    match = VERSION_RE.fullmatch(value)
-    if match is None:
-        raise AcceptanceError("expected-version must be a non-stable semver RC such as v0.2.0-rc.1")
-    normalized = value[1:] if value.startswith("v") else value
-    return normalized, "v" + normalized
+    try:
+        return pack_release.normalize_rc_version(value.removeprefix("v"))
+    except pack_release.PackError as error:
+        raise AcceptanceError("expected-version must be a non-stable semver RC such as v0.2.0-rc.1") from error
 
 
 def require_clean_output(path: Path) -> Path:
@@ -503,6 +507,11 @@ def verify_archive(archive: Path, output: Path, expected_head: str, expected_ver
         "archive_declared_bytes": archive_stats[1],
     })
     return details
+
+
+# Keep the deterministic loopback tool catalog inside the stated fixture budget.
+FIXTURE_CONTEXT_WINDOW = 65_536
+FIXTURE_CONTEXT_BUDGET = 131_072
 
 
 PROFILE_TAGS = {
@@ -913,7 +922,7 @@ max_steps = 32
 max_tool_calls = 32
 max_requests = 64
 max_turn_seconds = 120
-context_budget_tokens = 32768
+context_budget_tokens = {FIXTURE_CONTEXT_BUDGET}
 model_retry_limit = 0
 
 [runtime.compaction]
@@ -1128,16 +1137,16 @@ class CoreProcess:
             if not entry.isdigit():
                 continue
             try:
-                stat_text = Path("/proc", entry, "stat").read_text(encoding="ascii")
-            except FileNotFoundError:
+                stat_text = Path("/proc", entry, "stat").read_bytes()
+            except (FileNotFoundError, ProcessLookupError):
                 continue
-            except (OSError, UnicodeError) as exc:
+            except OSError as exc:
                 raise AcceptanceError("cannot read /proc process state for owned cleanup") from exc
-            close = stat_text.rfind(")")
+            close = stat_text.rfind(b")")
             fields = stat_text[close + 2:].split() if close >= 0 else []
             if len(fields) < 3:
                 raise AcceptanceError("cannot parse /proc process state for owned cleanup")
-            state, pgrp = fields[0], fields[2]
+            state, pgrp = os.fsdecode(fields[0]), fields[2]
             try:
                 group = int(pgrp)
             except ValueError as exc:
@@ -1356,7 +1365,7 @@ def build_initial_catalog(get: Mapping[str, Any], fixtures: Mapping[str, Loopbac
             "wire_model": "fixture-model",
             "label": "RC fixture model",
             "enabled": True,
-            "context_window": 32768,
+            "context_window": FIXTURE_CONTEXT_WINDOW,
             "max_output_tokens": 2048,
             "output_tokens": 512,
             "vision": False,
@@ -1434,7 +1443,7 @@ def merge_discovered_model(get: Mapping[str, Any], catalog: Mapping[str, Any], c
         "wire_model": wire,
         "label": candidate.get("display_name") or suggested,
         "enabled": True,
-        "context_window": 32768,
+        "context_window": FIXTURE_CONTEXT_WINDOW,
         "max_output_tokens": 2048,
         "output_tokens": 512,
         "vision": False,
@@ -1601,26 +1610,31 @@ def _run_runtime(package: Path, output: Path, details: Mapping[str, Any], token:
         health = client.health()
         info = client.rpc("system.info")
         provider_get = client.rpc("provider.settings.get")
-        workspace_get = client.rpc("workspace.settings.get")
+        workspace_method = "workspace.get" if client.workspace_id else "workspace.settings.get"
         _require(isinstance(info, dict), "system.info is not an object")
         capabilities = info.get("capabilities")
         if not isinstance(capabilities, list):
             capabilities = []
         for needed in ("session.create", "session.submit", "provider.settings.get", "provider.settings.save",
-                       "provider.models.discover", "workspace.settings.get"):
+                       "provider.models.discover", workspace_method):
             _require(needed in capabilities, f"system.info does not advertise {needed}")
         _require(isinstance(provider_get, dict), "provider.settings.get is not an object")
-        _require(isinstance(workspace_get, dict), "workspace.settings.get is not an object")
-        effective_workspace = workspace_get.get("effective", {}).get("workspace_dir") if isinstance(workspace_get.get("effective"), dict) else None
-        current_workspace = workspace_get.get("current", {}).get("workspace_dir") if isinstance(workspace_get.get("current"), dict) else None
+        workspace_get = client.rpc(workspace_method)
+        _require(isinstance(workspace_get, dict), f"{workspace_method} is not an object")
+        if client.workspace_id:
+            binding = workspace_get.get("workspace")
+            _require(isinstance(binding, dict) and binding.get("workspace_id") == client.workspace_id,
+                     "workspace.get does not identify the selected workbench worker")
+            paths = [binding.get("workspace_dir")]
+        else:
+            paths = [workspace_get.get(section, {}).get("workspace_dir")
+                     for section in ("effective", "current")]
         expected_workspace = str(dirs["workspace"].resolve())
-        _require(isinstance(effective_workspace, str) and os.path.realpath(effective_workspace) == expected_workspace,
-                 "workspace.settings.get effective workspace is not the fresh acceptance path")
-        _require(isinstance(current_workspace, str) and os.path.realpath(current_workspace) == expected_workspace,
-                 "workspace.settings.get current workspace is not the fresh acceptance path")
+        _require(all(isinstance(path, str) and os.path.realpath(path) == expected_workspace for path in paths),
+                 f"{workspace_method} does not identify the fresh acceptance path")
         report["handshake"] = {"health": health.get("version"), "capabilities_advertised": True,
                                "static": ["/", "/static/app.mjs", "/static/styles.css"],
-                               "rpc": ["system.info", "provider.settings.get", "workspace.settings.get"]}
+                               "rpc": ["system.info", "provider.settings.get", workspace_method]}
         report["ingress_source"] = "packaged_auto_discovery"
         _require("command = " not in config.read_text(encoding="utf-8"), "acceptance config overrides ingress command")
         _require("PA_INGRESS_CONFIG_JSON" not in os.environ, "acceptance environment overrides ingress config")

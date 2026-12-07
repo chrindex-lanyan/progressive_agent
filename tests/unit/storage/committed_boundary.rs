@@ -488,3 +488,89 @@ fn recent_identity_cache_is_bounded_and_never_an_authority() {
             .is_none()
     );
 }
+
+#[test]
+fn recent_identity_cache_reinsertion_does_not_charge_twice() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store
+        .create_session(Uuid::new_v4(), "recent cache reinsertion")
+        .unwrap()
+        .id;
+    let retained = append_audit(&mut store, session, "keep this event hot");
+    let repeated = append_audit(
+        &mut store,
+        session,
+        &"\"".repeat(MAX_RECENT_EVENT_BYTES / 4),
+    );
+    let size = |event: &JournalEvent| serde_json::to_vec(event).unwrap().len();
+    let repeated_bytes = size(&repeated);
+    // Exercise the cache directly using the same committed event. Stale
+    // charges across these reinsertions would exhaust the whole byte budget.
+    for _ in 0..(MAX_RECENT_BYTES / repeated_bytes + 1) {
+        store.remember_recent(&repeated);
+    }
+    assert_eq!(
+        store.recent_cache_for_test(),
+        (2, size(&retained) + repeated_bytes)
+    );
+    let before = journal_scan_count_for_test();
+    let resolved = store
+        .committed_event_in(session, retained.event_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved.event_id, retained.event_id);
+    assert_eq!(resolved.seq, retained.seq);
+    assert_eq!(journal_scan_count_for_test(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn checked_receipts_reuse_unchanged_journal_and_reject_damage() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store
+        .create_session(Uuid::new_v4(), "checked receipts")
+        .unwrap()
+        .id;
+    let first = append_audit(&mut store, session, "first");
+    let second = append_audit(&mut store, session, "second");
+    let lookup = |store: &Storage, id| store.checked_committed_event_in(session, id);
+
+    let before = journal_scan_count_for_test();
+    for id in [
+        first.event_id,
+        second.event_id,
+        first.event_id,
+        second.event_id,
+    ] {
+        assert_eq!(lookup(&store, id).unwrap().unwrap().event_id, id);
+    }
+    assert_eq!(journal_scan_count_for_test() - before, 2);
+    assert!(lookup(&store, Uuid::new_v4()).unwrap().is_none());
+    assert_eq!(journal_scan_count_for_test() - before, 2);
+
+    // A normal append changes the persisted generation; only the cold lookup
+    // re-verifies the journal, and the still-committed receipt remains usable.
+    append_audit(&mut store, session, "later");
+    let before = journal_scan_count_for_test();
+    for _ in 0..3 {
+        assert_eq!(
+            lookup(&store, first.event_id).unwrap().unwrap().event_id,
+            first.event_id
+        );
+    }
+    assert_eq!(journal_scan_count_for_test() - before, 1);
+
+    // Simulate an incomplete durable tail in this fixture. A warm receipt
+    // cannot conceal a journal failure when the file has changed.
+    let file = OpenOptions::new()
+        .write(true)
+        .open(store.journal_path(session))
+        .unwrap();
+    file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+    assert_eq!(
+        lookup(&store, first.event_id).unwrap_err().code,
+        STORAGE_ERROR
+    );
+}

@@ -47,6 +47,25 @@ fn prepared_approval_route(
     }
 }
 
+/// Extra Skills roots authorize only `skill.read`; they never widen ordinary
+/// file reads. Reject lexical paths inside a root as well as canonical aliases
+/// in either direction, so a symlink cannot bridge the boundary. Blocking
+/// canonicalization stays on the caller's blocking worker.
+fn extra_skill_root_contains(path: &std::path::Path, roots: &[std::path::PathBuf]) -> bool {
+    if roots.iter().any(|root| path.starts_with(root)) {
+        return true;
+    }
+    let Ok(canonical) = path.canonicalize() else {
+        return false;
+    };
+    roots.iter().any(|root| {
+        canonical.starts_with(root)
+            || root
+                .canonicalize()
+                .is_ok_and(|canonical_root| canonical.starts_with(canonical_root))
+    })
+}
+
 fn document_read_state(cancel: &CancellationToken, deadline: Instant) -> Result<(), RpcError> {
     if cancel.is_cancelled() {
         return Err(problem("document read cancelled"));
@@ -142,10 +161,12 @@ impl RuntimeService {
             snapshot.map_or((None, false), |(id, required)| (Some(id), required));
         self.wait_control(session, run, step.id).await?;
         if let Some(workspace) = self.ensure_history_dependencies(session).await? {
-            self.history_access
+            let access = self
+                .history_access
                 .get()
-                .expect("installed history registry")
-                .check_consumer(workspace, session)?;
+                .expect("installed history registry");
+            access.check_consumer(workspace, session)?;
+            access.check_managed_sources(session)?;
         }
         let exhausted = {
             let c = self.lock();
@@ -209,6 +230,15 @@ impl RuntimeService {
                     .await;
             }
         };
+        if slot.name == super::subagent::NAME {
+            return super::subagent::call(self, session, run, step, slot, snapshot, args).await;
+        }
+        if matches!(
+            slot.name.as_str(),
+            blackboard_tools::GET | blackboard_tools::PUT
+        ) {
+            return blackboard_tools::call(self, session, run, step, slot, snapshot, args).await;
+        }
         if slot.name == super::title_tools::NAME {
             return super::title_tools::call(self, session, run, step, slot, snapshot, args).await;
         }
@@ -303,8 +333,17 @@ impl RuntimeService {
         if super::root_tools::NAMES.contains(&slot.name.as_str()) {
             return super::root_tools::call(self, session, run, step, slot, args).await;
         }
+        if matches!(
+            slot.name.as_str(),
+            crate::history_access::shared_context::OPEN
+                | crate::history_access::shared_context::GET
+        ) {
+            return super::shared_context::call(self, session, run, step, slot, snapshot, args)
+                .await;
+        }
         if super::history_tools::NAMES.contains(&slot.name.as_str()) {
-            return super::history_tools::call(self, session, run, step, slot, args).await;
+            return super::history_tools::call(self, session, run, step, slot, snapshot, args)
+                .await;
         }
         if crate::recall::NAMES.contains(&slot.name.as_str()) {
             if !step.settings.compaction.enabled {
@@ -374,7 +413,45 @@ impl RuntimeService {
         if slot.name == "job.read" {
             return super::job_tools::call(self, session, run, step, slot, args).await;
         }
-        let tools = self.tools.clone();
+        let host = if !step.approval_only
+            && !self.session_team_read_only(session)
+            && matches!(slot.name.as_str(), "file.read" | "document.inspect")
+            && let Some(path) = args["path"].as_str().map(std::path::PathBuf::from)
+            && self.tools.outside_workspace(&path)
+        {
+            let tools = self.tools.clone();
+            let extra_roots = step
+                .settings
+                .skills
+                .extra_dirs
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            match tokio::task::spawn_blocking(move || {
+                if extra_skill_root_contains(&path, &extra_roots) {
+                    return Err(crate::tools::ToolError::new("sensitive_path_denied", false));
+                }
+                tools.selected_file_reader(&path)
+            })
+            .await
+            .map_err(|_| problem("file read preparation failed"))?
+            {
+                Ok(reader) => Arc::new(reader),
+                Err(error) => {
+                    return self
+                        .settle_tool_rejection(
+                            session,
+                            slot,
+                            error.rejection_result(),
+                            error.format_error,
+                        )
+                        .await;
+                }
+            }
+        } else {
+            self.tools.clone()
+        };
+        let tools = host.clone();
         let call_id = slot.call_id;
         let name = slot.name.clone();
         let prepared = if name == "document.inspect" && args.get("document_id").is_some() {
@@ -387,20 +464,47 @@ impl RuntimeService {
             let deadline = Instant::now() + self.remaining(session, run)?;
             let store = self.store.clone();
             let workspace = self.workspace_gate.clone();
+            let access = self.history_access.get().cloned();
             tokio::task::spawn_blocking(move || {
                 let document = tools.document_inspect_id(&args)?.ok_or_else(|| {
                     crate::tools::ToolError::new("document_attachment_unavailable", false)
                 })?;
-                let bound = with_document_store(&store, &cancel, deadline, |store, check| {
-                    store.bind_consumed_input_document(session, document, check)
-                })?;
+                let (bound, shared) =
+                    with_document_store(&store, &cancel, deadline, |store, check| {
+                        let selected = match &access {
+                            Some(a) => a.discovered_document(session, document)?,
+                            None => None,
+                        };
+                        let owner = selected.as_ref().map_or(session, |(source, _)| *source);
+                        let bound = store.bind_consumed_input_document(owner, document, check)?;
+                        if selected
+                            .as_ref()
+                            .is_some_and(|(_, digest)| *digest != bound.document.asset.sha256)
+                        {
+                            return Err(crate::document_uploads::unavailable());
+                        }
+                        Ok((bound, selected))
+                    })?;
                 let source = bound.clone();
                 let read = Box::new(move |cancel: &CancellationToken, deadline| {
                     let lease = workspace.execute().map_err(|_| {
                         crate::tools::ToolError::new("document_attachment_unavailable", false)
                     })?;
                     let bytes = with_document_store(&store, cancel, deadline, |store, check| {
-                        store.read_bound_input_document(&source, check)
+                        store.read_bound_input_document(&source, &|| {
+                            check()?;
+                            if let Some(selected) = &shared
+                                && access
+                                    .as_ref()
+                                    .ok_or_else(crate::document_uploads::unavailable)?
+                                    .discovered_document(session, document)?
+                                    .as_ref()
+                                    != Some(selected)
+                            {
+                                return Err(crate::document_uploads::unavailable());
+                            }
+                            Ok(())
+                        })
                     })?;
                     Ok((bytes, lease))
                 });
@@ -435,7 +539,7 @@ impl RuntimeService {
             run,
             step,
             slot,
-            self.tools.clone(),
+            host,
             prepared,
             None,
             help_result,
@@ -1071,6 +1175,12 @@ impl RuntimeService {
             "content":serde_json::to_string(&normalized).map_err(|_|problem("result encoding"))?});
         let mut payload = json!({"call_id":slot.call_id,"primary_result_event_id":id,"provider_tool_id":slot.provider_tool_id,
             "status":outcome.status,"effect":outcome.effect,"tool_layer_failure":layer_failure,"format_error":format_error});
+        if slot.name == "history.artifact.get"
+            && outcome.status == "completed"
+            && let Some(receipt) = normalized["result"].get("original_image_receipt")
+        {
+            payload["original_image_receipt"] = receipt.clone();
+        }
         if let Some(scopes) = instruction_scopes {
             payload["instruction_scopes"] = scopes;
         }

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Isolated packaging contract tests. Never tags or commits the real repository."""
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -16,6 +15,34 @@ import unittest
 sys.dont_write_bytecode=True
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
+
+
+class PortablePackTests(unittest.TestCase):
+    def test_help_and_extra_arguments(self):
+        entry = [sys.executable, str(ROOT / 'scripts' / 'pack_release.py')]
+        with tempfile.TemporaryDirectory() as work:
+            help_result = subprocess.run([*entry, '--help'], cwd=work, capture_output=True, text=True, timeout=30)
+            self.assertEqual(help_result.returncode, 0, help_result.stderr)
+            self.assertIn('--debug', help_result.stdout)
+            result = subprocess.run([*entry, 'linux', 'x86_64', 'extra'], cwd=work, capture_output=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_archive_equal_size_content_tampering_is_rejected(self):
+        import pack_release
+
+        name = 'release-v1.2.3-progressive_agent'
+        with tempfile.TemporaryDirectory() as work:
+            archive = Path(work) / 'tampered.tar.gz'
+            with tarfile.open(archive, 'w:gz') as tar:
+                directory = tarfile.TarInfo(name)
+                directory.type, directory.mode = tarfile.DIRTYPE, 0o755
+                tar.addfile(directory)
+                payload = tarfile.TarInfo(name + '/payload')
+                payload.size, payload.mode = 4, 0o644
+                tar.addfile(payload, io.BytesIO(b'evil'))
+            expected = {'payload': pack_release.StagedFile(hashlib.sha256(b'good').hexdigest(), 4, 0o644)}
+            with self.assertRaisesRegex(pack_release.PackError, 'SHA-256'):
+                pack_release._verify_tar(archive, name, expected)
 
 
 class PackTests(unittest.TestCase):
@@ -37,6 +64,7 @@ class PackTests(unittest.TestCase):
         self.write('.env','NEVER_PACKAGE')
         self.write('.gitignore','release-*/\n*.tar.gz\ntarget*/\nconfig/local.toml\n.progressive-agent/\ntmp/\n.env\n')
         self.write('plugins/python-deepseek/run.py', '# DeepSeek preset fixture\n')
+        self.write('scripts/setup_documents.py', '# Optional document setup fixture\n')
         self.write('plugins/python-documents/run.py', '# Document preset fixture\n')
         self.write('plugins/python-documents/requirements.txt', '# Document environment fixture\n')
         self.write('plugins/python-pdf-preview/run.py', '# PDF preview worker fixture\n')
@@ -63,7 +91,7 @@ elif 'build' in args:
  triple=args[args.index('--target')+1]
  profile='release' if '--release' in args else 'debug'
  out=target/triple/profile;out.mkdir(parents=True,exist_ok=True)
- names=['progressive-agent'] if os.environ.get('FAKE_MISSING_PLUGIN') or os.environ.get('FAKE_MISSING_WEBUI') else ['progressive-agent','webui']
+ names=['progressive-agent'] if os.environ.get('FAKE_MISSING_WEBUI') else ['progressive-agent','webui']
  for name in names:
   p=out/name;p.write_bytes(('fixture binary '+profile+' '+name).encode());p.chmod(0o755)
 else:raise SystemExit(3)
@@ -83,7 +111,8 @@ else:raise SystemExit(3)
     def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
     def run_pack(self,*args,**env):
         merged={**self.env,**env}
-        return subprocess.run(['bash',str(self.root/'pack.sh'),*args],cwd=self.base,env=merged,capture_output=True,text=True,timeout=30)
+        return subprocess.run([sys.executable, str(self.root/'scripts/pack_release.py'), *args],
+                              cwd=self.base, env=merged, capture_output=True, text=True, timeout=30)
     def successful(self,*args,**env):
         result=self.run_pack(*args,**env);self.assertEqual(result.returncode,0,result.stdout+result.stderr);return result
     def archives(self):return list(self.root.glob('*.tar.gz'))
@@ -124,14 +153,19 @@ else:raise SystemExit(3)
         self.assert_checksums(release)
 
     def test_git_tag_version_retained_directory_and_no_private_files(self):
-        self.git('tag','v1.2.3');self.successful('linux','amd64')
+        self.git('tag','v1.2.3')
+        if os.name == 'posix':
+            subprocess.run(['bash', str(self.root/'pack.sh'), 'linux', 'amd64'], cwd=self.base,
+                           env=self.env, capture_output=True, text=True, timeout=30, check=True)
+        else:
+            self.successful('linux','amd64')
         release=self.release('release');self.assertTrue(release.is_dir());self.assertFalse((self.root/'release-v99.88.77-progressive_agent').exists())
         archive=self.archives();self.assertEqual(len(archive),1);self.assertIn('x86_64-unknown-linux-musl',archive[0].name)
         preview='plugins/python-pdf-preview/run.py'
-        for name in ['progressive-agent','plugins/webui/webui','plugins/python-deepseek/run.py','plugins/python-documents/run.py','plugins/python-documents/requirements.txt',preview,'LICENSE','THIRD_PARTY_NOTICES.md','README.md','MANIFEST.json','SHA256SUMS','config/example.toml']:
+        for name in ['progressive-agent','plugins/webui/webui','scripts/setup_documents.py','plugins/python-deepseek/run.py','plugins/python-documents/run.py','plugins/python-documents/requirements.txt',preview,'LICENSE','THIRD_PARTY_NOTICES.md','README.md','MANIFEST.json','SHA256SUMS','config/example.toml']:
             self.assertTrue((release/name).is_file(),name)
         readme=(release/'README.md').read_text()
-        self.assertIn('./progressive-agent --config config/example.toml',readme)
+        self.assertIn('~~~bash\n./progressive-agent\n~~~',readme)
         self.assertIn('ingress-token',readme)
         self.assertIn('WebUI login token:',readme)
         self.assertIn('token file:',readme)
@@ -189,8 +223,6 @@ else:raise SystemExit(3)
         self.assertEqual(len(self.archives()),2);self.assertTrue((self.release('release')/'progressive-agent').is_file());self.assertTrue((self.release('debug')/'progressive-agent').is_file())
     def test_build_failure_does_not_publish_archive(self):
         self.git('tag','v1.2.3');self.assertNotEqual(self.run_pack('linux','x86_64',FAKE_BUILD_FAIL='1').returncode,0);self.assertEqual(self.archives(),[])
-    def test_missing_plugin_does_not_publish_archive(self):
-        self.git('tag','v1.2.3');self.assertNotEqual(self.run_pack('linux','x86_64',FAKE_MISSING_PLUGIN='1').returncode,0);self.assertEqual(self.archives(),[])
     def test_missing_webui_does_not_publish_archive(self):
         self.git('tag','v1.2.3');self.assertNotEqual(self.run_pack('linux','x86_64',FAKE_MISSING_WEBUI='1').returncode,0);self.assertEqual(self.archives(),[])
     def test_invalid_tag_and_unsupported_target_are_rejected(self):
@@ -206,20 +238,6 @@ else:raise SystemExit(3)
         self.successful('linux','x86_64');release=self.release('release')
         manifest=json.loads((release/'MANIFEST.json').read_text());self.assertTrue(manifest['dirty']);self.assertGreater(manifest['dirty_entry_count'],0)
         self.assertNotIn('dirty_status',manifest);self.assertNotIn('DO_NOT_PUBLISH',json.dumps(manifest))
-    def test_local_private_files_are_never_packed(self):
-        self.git('tag','v1.2.3');self.successful('linux','x86_64')
-        with tarfile.open(self.archives()[0]) as tar:
-            for member in tar.getmembers():
-                self.assertNotIn('.progressive-agent',member.name);self.assertNotIn('local.toml',member.name);self.assertNotIn('/.env',member.name)
-    def test_archive_equal_size_content_tampering_is_rejected(self):
-        spec=importlib.util.spec_from_file_location('pack_release_test',ROOT/'scripts/pack_release.py')
-        module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)
-        name='release-v1.2.3-progressive_agent';archive=self.base/'tampered.tar.gz'
-        with tarfile.open(archive,'w:gz') as tar:
-            directory=tarfile.TarInfo(name);directory.type=tarfile.DIRTYPE;directory.mode=0o755;tar.addfile(directory)
-            item=tarfile.TarInfo(name+'/payload');item.size=4;item.mode=0o644;tar.addfile(item,io.BytesIO(b'evil'))
-        staged={'payload':module.StagedFile(hashlib.sha256(b'good').hexdigest(),4,0o644)}
-        with self.assertRaises(module.PackError):module._verify_tar(archive,name,staged)
     def test_webui_ships_as_independent_native_plugin(self):
         self.git('tag','v1.2.3');self.successful('linux','x86_64');release=self.release('release')
         plugin=release/'plugins/webui/webui'
@@ -244,10 +262,6 @@ else:raise SystemExit(3)
         self.assertNotEqual(result.returncode,0)
         self.assertIn('plugins/webui/Cargo.toml',result.stderr)
         self.assertEqual(self.archives(),[])
-
-    def test_help_and_extra_arguments(self):
-        result=self.run_pack('--help');self.assertEqual(result.returncode,0);self.assertIn('--debug',result.stdout)
-        self.assertNotEqual(self.run_pack('linux','x86_64','extra').returncode,0);self.assertFalse((self.base/'cargo-calls.jsonl').exists())
 
     def test_explicit_rc_clean_untagged_builds_from_head_without_cargo_version(self):
         head=self.git('rev-parse','HEAD')

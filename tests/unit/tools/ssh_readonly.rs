@@ -181,7 +181,7 @@ struct SshChildFixture {
 }
 
 impl SshChildFixture {
-    fn new(stall: bool) -> Self {
+    fn new(stall: bool, allow_execute: bool) -> Self {
         use std::os::unix::fs::PermissionsExt as _;
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tmp");
         std::fs::create_dir_all(&base).unwrap();
@@ -212,6 +212,10 @@ destination=pathlib.Path(__file__).with_name('child.json')
 ready=destination.with_suffix('.ready')
 ready.write_text(json.dumps(report))
 ready.replace(destination)
+if '-s' not in sys.argv[1:]:
+    if options['LogLevel'] != 'QUIET':
+        print('synthetic SSH client error', file=sys.stderr)
+    sys.exit(255)
 if __STALL__:
     while True:time.sleep(.01)
 "#;
@@ -226,11 +230,9 @@ if __STALL__:
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut settings = crate::remote_ssh::test_settings();
         settings.ssh_program = Some(program);
-        settings
-            .connections
-            .get_mut("fixture")
-            .unwrap()
-            .identity_file = key;
+        let config = settings.connections.get_mut("fixture").unwrap();
+        config.identity_file = key;
+        config.allow_execute = allow_execute;
         let connection = settings.resolve().unwrap()["fixture"].clone();
         let source = connection.source(Uuid::new_v4());
         let host = Arc::new(
@@ -312,7 +314,7 @@ fn ssh_child_pid_exists(pid: i64) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ssh_actual_child_reads_sealed_launch_fds_and_only_fixed_argv_environment() {
     let _serial = ssh_child_serial().await;
-    let f = SshChildFixture::new(false);
+    let f = SshChildFixture::new(false, false);
     let task = f.launch(
         Arc::new(|| Ok(())),
         Box::new(|| Ok(())),
@@ -354,7 +356,7 @@ async fn ssh_actual_child_reads_sealed_launch_fds_and_only_fixed_argv_environmen
         "reader".into(),
     ];
     let mut options = BTreeMap::new();
-    for pair in actual[8..actual.len() - 3].chunks_exact(2) {
+    for pair in actual[8..actual.len() - 3].as_chunks::<2>().0 {
         assert_eq!(pair[0], "-o");
         let (name, value) = pair[1].split_once('=').unwrap();
         assert!(options.insert(name.to_owned(), value.to_owned()).is_none());
@@ -403,10 +405,49 @@ async fn ssh_actual_child_reads_sealed_launch_fds_and_only_fixed_argv_environmen
     assert!(f.gate.begin_change().is_ok());
 }
 
+#[tokio::test]
+async fn ssh_exec_reports_client_errors_without_verbose_logging() {
+    let _serial = ssh_child_serial().await;
+    let f = SshChildFixture::new(false, true);
+    let prepared = f
+        .host
+        .prepare_ssh_exec(
+            Uuid::new_v4(),
+            "ssh.exec",
+            json!({"connection_id":"fixture","command":"true"}),
+            f.source.clone(),
+            f.connection.clone(),
+        )
+        .unwrap();
+    let outcome = f
+        .host
+        .execute_ssh_exec(
+            prepared,
+            crate::tools::SshReadOnlyExecution {
+                cancel: f.cancel.clone(),
+                start: Box::new(|| Ok(())),
+                check: Arc::new(|| Ok(())),
+                run_not_after: std::time::Instant::now() + Duration::from_secs(9),
+                workspace: Arc::new(f.gate.execute().unwrap()),
+            },
+        )
+        .await;
+    let argv: Vec<String> = serde_json::from_value(f.report()["argv"].clone()).unwrap();
+    let log_levels: Vec<_> = argv
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("LogLevel="))
+        .collect();
+    assert_eq!(log_levels, ["ERROR"]);
+    assert_eq!(outcome.status, "completed");
+    assert_eq!(outcome.result["exit_code"], 255);
+    assert_eq!(outcome.result["stderr"], "synthetic SSH client error\n");
+    assert_eq!(outcome.result["stderr_truncated"], false);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ssh_cancel_returns_before_reap_but_retains_its_workspace_lease_and_sealed_fds() {
     let _serial = ssh_child_serial().await;
-    let f = SshChildFixture::new(true);
+    let f = SshChildFixture::new(true, false);
     let marker = f.report_path();
     let release = f.release.clone();
     let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -475,7 +516,7 @@ async fn ssh_cancel_returns_before_reap_but_retains_its_workspace_lease_and_seal
 async fn ssh_revoked_admission_never_spawns_and_earlier_run_deadline_reaps_real_child() {
     let _serial = ssh_child_serial().await;
     for reject_start in [false, true] {
-        let f = SshChildFixture::new(false);
+        let f = SshChildFixture::new(false, false);
         let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = starts.clone();
         let check: CheckRemoteSsh = Arc::new(move || {
@@ -506,7 +547,7 @@ async fn ssh_revoked_admission_never_spawns_and_earlier_run_deadline_reaps_real_
         );
         assert!(f.gate.begin_change().is_ok());
     }
-    let f = SshChildFixture::new(true);
+    let f = SshChildFixture::new(true, false);
     let began = std::time::Instant::now();
     // A six-second Run deadline is earlier than the transport's ten-second
     // cap, while allowing seconds for shared-permit contention and startup.

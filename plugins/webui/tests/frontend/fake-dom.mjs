@@ -9,8 +9,10 @@ export class Node {
   contains(node){return node===this||this.childNodes.some(child=>child?.contains?.(node));}
   replaceChildren(...nodes){this.childNodes=[];this.append(...nodes);}
   get children(){return this.childNodes;}
-  addEventListener(type,handler){(this.listeners??={})[type]=handler;}
-  dispatch(type,event={}){const handler=this.listeners?.[type];return handler?handler(event):undefined;}
+  addEventListener(type,handler){const list=((this.listeners??={})[type]??=[]);if(!list.includes(handler))list.push(handler);}
+  removeEventListener(type,handler){const list=this.listeners?.[type];if(!list)return;const index=list.indexOf(handler);if(index>=0)list.splice(index,1);}
+  dispatch(type,event={}){let last;for(const handler of [...(this.listeners?.[type]??[])]){const value=handler(event);if(value!==undefined)last=value;}return last;}
+  click(){this.clicked=true;this.onclick?.({preventDefault:()=>{this.clicked=false;}});}
   focus(){this.focused=true;}
   select(){this.selected=true;}
   remove(){this.removed=true;}

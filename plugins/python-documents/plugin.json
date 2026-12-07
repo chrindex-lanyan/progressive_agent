@@ -1,0 +1,44 @@
+{
+  "id": "python-documents",
+  "name": "python-documents",
+  "title": "文档解析插件（Python）",
+  "version": "0.1.0",
+  "kind": "tool",
+  "lifecycle": "oneshot",
+  "description": "解析上传的 PDF / Office 文档文本供会话读取。",
+  "platform": [
+    "linux",
+    "macos",
+    "windows"
+  ],
+  "command": "python3",
+  "args": [
+    "run.py"
+  ],
+  "env_allowlist": [
+    "PATH"
+  ],
+  "capabilities": [
+    "document.extract"
+  ],
+  "config_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "max_file_mb": {
+        "type": "integer",
+        "title": "单文件上限（MB）",
+        "minimum": 1,
+        "maximum": 200,
+        "default": 25
+      },
+      "timeout_seconds": {
+        "type": "integer",
+        "title": "解析超时（秒）",
+        "minimum": 5,
+        "maximum": 300,
+        "default": 60
+      }
+    }
+  }
+}

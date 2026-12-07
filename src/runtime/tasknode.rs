@@ -1,8 +1,8 @@
 //! FR-LOOP-20 self-stop wake scheduling, seed and reminder injection.
 use super::state::TurnOutcome;
 use super::*;
+use crate::plan::{Plan, plan_actionable};
 use crate::storage::{INTERVAL_RULE_ID, TasknodeOccurrence, TasknodeWake};
-use crate::team::{Plan, PlanItem};
 
 #[derive(Clone, Debug)]
 pub(super) struct WakeReminder {
@@ -26,14 +26,6 @@ pub(super) enum WakeInjection {
     None,
     Cancelled,
     Ready(WakeReminder),
-}
-
-pub(super) fn plan_node_actionable(item: &PlanItem) -> bool {
-    crate::team::plan_node_actionable(item)
-}
-
-fn plan_actionable(plan: &Plan) -> bool {
-    plan.items.iter().any(plan_node_actionable)
 }
 
 fn bounded_reminder_text(plan: &Plan) -> String {
@@ -76,10 +68,7 @@ impl RuntimeService {
         if outcome != TurnOutcome::NaturalCompleted || status != "completed" || !reconciliation_ok {
             return Ok(None);
         }
-        if !self
-            .db(move |s| Ok(s.pending_inputs(session)?.is_empty()))
-            .await?
-        {
+        if self.db(move |s| s.has_pending_inputs(session)).await? {
             return Ok(None);
         }
         let snapshot = {
@@ -114,7 +103,7 @@ impl RuntimeService {
             return Ok(None);
         }
         let plan = self.db(move |s| s.plan(session)).await?;
-        if !plan_actionable(&plan) {
+        if !plan_actionable(&plan.items) {
             return Ok(None);
         }
         let event_id = Uuid::new_v4();
@@ -203,29 +192,18 @@ impl RuntimeService {
         if !self.available() {
             return Ok(());
         }
-        let has_pending_input = self
-            .db(move |s| Ok(!s.pending_inputs(session)?.is_empty()))
-            .await?;
+        let has_pending_input = self.db(move |s| s.has_pending_inputs(session)).await?;
         if has_pending_input {
             self.cancel_wake_for_session(session, "pending_user_input")
                 .await?;
             self.kick(session);
             return Ok(());
         }
-        let pending_approval = self
-            .db(move |s| {
-                Ok(s.list_approvals(session)?
-                    .iter()
-                    .any(|approval| approval.status == "pending"))
-            })
-            .await?;
+        let pending_approval = self.db(move |s| s.has_pending_approval(session)).await?;
         let pending_question = self
-            .db(move |s| {
-                Ok(s.list_questions(session, 200)?
-                    .iter()
-                    .any(|question| question.status == "pending"))
-            })
-            .await?;
+            .db(move |s| s.pending_question(session))
+            .await?
+            .is_some();
         if pending_question {
             self.cancel_wake_for_session(session, "pending_question")
                 .await?;
@@ -242,7 +220,7 @@ impl RuntimeService {
             return Ok(());
         }
         let plan = self.db(move |s| s.plan(session)).await?;
-        if !plan_actionable(&plan) {
+        if !plan_actionable(&plan.items) {
             self.cancel_wake_for_session(session, "plan_not_actionable")
                 .await?;
             return Ok(());
@@ -262,23 +240,14 @@ impl RuntimeService {
             return Ok(());
         }
         // A user submit can win after the first check; pending input always wins.
-        if !self
-            .db(move |s| Ok(s.pending_inputs(session)?.is_empty()))
-            .await?
-        {
+        if self.db(move |s| s.has_pending_inputs(session)).await? {
             self.db(move |s| s.cancel_wake(wake.id, "pending_user_input"))
                 .await?;
             self.kick(session);
             return Ok(());
         }
         let source_turn_id = wake.source_turn_id;
-        let source_completed = self
-            .db(move |s| {
-                Ok(s.list_runs(session)?
-                    .iter()
-                    .any(|run| run.id == source_turn_id && run.status == "completed"))
-            })
-            .await?;
+        let source_completed = self.run_completed(session, source_turn_id).await?;
         if !source_completed {
             let id = wake.id;
             self.db(move |s| s.cancel_wake(id, "source_run_not_completed"))
@@ -325,10 +294,7 @@ impl RuntimeService {
         {
             return Ok(());
         }
-        if !self
-            .db(move |s| Ok(s.pending_inputs(session)?.is_empty()))
-            .await?
-        {
+        if self.db(move |s| s.has_pending_inputs(session)).await? {
             self.cancel_unsettled_wakes(session, "pending_user_input")
                 .await?;
             self.kick(session);
@@ -426,17 +392,13 @@ impl RuntimeService {
             // A submit may have cancelled the claim after seeing this
             // transient owner, so its earlier kick was a no-op. The user input
             // must not be left ownerless.
-            let pending_input = self
-                .db(move |s| Ok(!s.pending_inputs(session)?.is_empty()))
-                .await?;
+            let pending_input = self.db(move |s| s.has_pending_inputs(session)).await?;
             if pending_input {
                 self.kick(session);
             }
             return Ok(());
         }
-        let pending_input = self
-            .db(move |s| Ok(!s.pending_inputs(session)?.is_empty()))
-            .await?;
+        let pending_input = self.db(move |s| s.has_pending_inputs(session)).await?;
         if pending_input {
             {
                 let mut c = self.lock();
@@ -463,9 +425,7 @@ impl RuntimeService {
                 }))
             })
             .await?;
-        let pending_input = self
-            .db(move |s| Ok(!s.pending_inputs(session)?.is_empty()))
-            .await?;
+        let pending_input = self.db(move |s| s.has_pending_inputs(session)).await?;
         let stopped = {
             let c = self.lock();
             c.sessions.get(&session).is_some_and(|s| {
@@ -514,7 +474,7 @@ impl RuntimeService {
                 return;
             }
             let pending_input = self
-                .db(move |s| Ok(!s.pending_inputs(session)?.is_empty()))
+                .db(move |s| s.has_pending_inputs(session))
                 .await
                 .unwrap_or(false);
             if pending_input {
@@ -533,22 +493,49 @@ impl RuntimeService {
     /// is cancelled (unknown/failed) and unbound reminder rows never become
     /// history.
     pub(super) async fn recover_tasknode_wakes(&self, session: Uuid) -> Result<(), RpcError> {
-        let wakes = self.db(move |s| s.list_wakes(session)).await?;
-        let runs = self.db(move |s| s.list_runs(session)).await?;
-        let history = self.history(session).await?;
+        let (wakes, snapshots, injected) = self
+            .db(move |store| {
+                let wakes = store.list_wakes(session)?;
+                let mut snapshots = HashMap::new();
+                let mut injected = HashSet::new();
+                let pending: HashMap<_, _> = wakes
+                    .iter()
+                    .filter(|wake| wake.status != "delivered")
+                    .map(|wake| (wake.id, wake))
+                    .collect();
+                if !pending.is_empty() {
+                    let event_ids: HashSet<_> =
+                        pending.values().filter_map(|wake| wake.event_id).collect();
+                    store.visit_observed_journal(session, |event| {
+                        if event.kind == "reminder.injected" && event_ids.contains(&event.event_id)
+                        {
+                            injected.insert(event.event_id);
+                        }
+                        if event.kind == "request.snapshot"
+                            && let Some(wake) = event.payload["reminder"]["wake_id"]
+                                .as_str()
+                                .and_then(|id| Uuid::parse_str(id).ok())
+                                .and_then(|id| pending.get(&id))
+                            && Self::snapshot_binding(std::slice::from_ref(event), wake).is_some()
+                        {
+                            snapshots.entry(wake.id).or_insert_with(|| event.clone());
+                        }
+                        Ok(())
+                    })?;
+                }
+                Ok((wakes, snapshots, injected))
+            })
+            .await?;
+        if wakes.iter().all(|wake| wake.status == "delivered") {
+            return self.db(move |s| s.release_expired_wakes(session)).await;
+        }
         let plan = self.db(move |s| s.plan(session)).await?;
-        let actionable = plan_actionable(&plan);
+        let actionable = plan_actionable(&plan.items);
         let controls = self.db(move |s| s.controls(session)).await?;
         let active = self
             .db(move |s| Ok(s.session_metadata(session)?.lifecycle == SessionLifecycle::Active))
             .await?;
-        let pending_approval = self
-            .db(move |s| {
-                Ok(s.list_approvals(session)?
-                    .iter()
-                    .any(|approval| approval.status == "pending"))
-            })
-            .await?;
+        let pending_approval = self.db(move |s| s.has_pending_approval(session)).await?;
         for wake in wakes {
             if wake.status == "delivered" {
                 continue;
@@ -557,7 +544,7 @@ impl RuntimeService {
                 // Cancellation may race a committed snapshot. The snapshot is
                 // still authoritative: finish its delivery chain instead of
                 // leaving an unbound reminder or a delivery-less history.
-                if let Some(snapshot) = Self::snapshot_binding(&history, &wake)
+                if let Some(snapshot) = snapshots.get(&wake.id)
                     && self
                         .deliver_from_snapshot(session, &wake, snapshot)
                         .await
@@ -569,13 +556,11 @@ impl RuntimeService {
             }
             // A committed auxiliary snapshot is the only authority that can
             // reconstruct/finish reminder delivery without a live runner.
-            if let Some(snapshot) = Self::snapshot_binding(&history, &wake) {
+            if let Some(snapshot) = snapshots.get(&wake.id) {
                 self.deliver_from_snapshot(session, &wake, snapshot).await?;
                 continue;
             }
-            let source_completed = runs
-                .iter()
-                .any(|run| run.id == wake.source_turn_id && run.status == "completed");
+            let source_completed = self.run_completed(session, wake.source_turn_id).await?;
             if !source_completed {
                 self.db(move |s| s.cancel_wake(wake.id, "source_run_not_completed"))
                     .await?;
@@ -603,11 +588,7 @@ impl RuntimeService {
             let Some(run_id) = wake.claimed_run_id else {
                 // No executor ever attached a run. If a reminder was injected,
                 // do not requeue it; otherwise it is safe to release immediately.
-                if wake.event_id.is_some_and(|event_id| {
-                    history.iter().any(|event| {
-                        event.event_id == event_id && event.kind == "reminder.injected"
-                    })
-                }) {
+                if wake.event_id.is_some_and(|id| injected.contains(&id)) {
                     self.db(move |s| s.cancel_wake(wake.id, "state_unknown"))
                         .await?;
                 } else {
@@ -615,7 +596,7 @@ impl RuntimeService {
                 }
                 continue;
             };
-            let Some(run) = runs.iter().find(|run| run.id == run_id) else {
+            let Some(run) = self.db(move |s| s.run_in_session(session, run_id)).await? else {
                 self.db(move |s| s.cancel_wake(wake.id, "continuation_run_missing"))
                     .await?;
                 continue;
@@ -848,10 +829,7 @@ impl RuntimeService {
             clear(self);
             return Ok(WakeInjection::Cancelled);
         }
-        if !self
-            .db(move |s| Ok(s.pending_inputs(session)?.is_empty()))
-            .await?
-        {
+        if self.db(move |s| s.has_pending_inputs(session)).await? {
             self.db(move |s| s.cancel_wake(wake_id, "pending_user_input"))
                 .await?;
             clear(self);
@@ -878,7 +856,7 @@ impl RuntimeService {
             return Ok(WakeInjection::Cancelled);
         }
         let plan = self.db(move |s| s.plan(session)).await?;
-        if !plan_actionable(&plan) {
+        if !plan_actionable(&plan.items) {
             self.db(move |s| s.cancel_wake(wake_id, "plan_not_actionable"))
                 .await?;
             clear(self);
@@ -1154,8 +1132,8 @@ impl RuntimeService {
             || metadata["occurrence_id"] != metadata["due_at"]
             || metadata["source_turn_id"] != snapshot.payload["run_id"]
             || metadata["interval_sec"].as_u64().is_none_or(|interval| {
-                !(crate::team::MIN_PLAN_REMINDER_INTERVAL_SEC
-                    ..=crate::team::MAX_PLAN_REMINDER_INTERVAL_SEC)
+                !(crate::plan::MIN_PLAN_REMINDER_INTERVAL_SEC
+                    ..=crate::plan::MAX_PLAN_REMINDER_INTERVAL_SEC)
                     .contains(&interval)
             })
             || metadata["tasknode_revision"].as_u64().is_none()
@@ -1296,13 +1274,13 @@ impl RuntimeService {
         if settled {
             return Ok(None);
         }
-        if !plan_actionable(&plan) {
+        if !plan_actionable(&plan.items) {
             self.cancel_unbound_occurrences(session, &history).await?;
             return Ok(None);
         }
         let interval_sec = plan.reminder_interval_sec;
-        if !(crate::team::MIN_PLAN_REMINDER_INTERVAL_SEC
-            ..=crate::team::MAX_PLAN_REMINDER_INTERVAL_SEC)
+        if !(crate::plan::MIN_PLAN_REMINDER_INTERVAL_SEC
+            ..=crate::plan::MAX_PLAN_REMINDER_INTERVAL_SEC)
             .contains(&interval_sec)
         {
             return Ok(None);

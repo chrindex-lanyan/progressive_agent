@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createState} from '../../static/state.mjs';
+import {createState,HARNESS_CAPABILITIES} from '../../static/state.mjs';
 import {createSettingsView, fromEditableCatalog, toEditableCatalog, validateDraft, emptyModelDraft,
-  SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
-import {HARNESS_CAPABILITIES,isRevisionConflict} from '../../static/views/harness-settings.mjs';
+  suggestedOutputTokens, SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
+import {isRevisionConflict} from '../../static/rpc.mjs';
 import {Node, descendants} from './fake-dom.mjs';
 
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -94,7 +94,8 @@ function fixture(t, handler = defaultHandler, {capabilities = [...SETTINGS_CAPAB
       return created;
     },
     createTextNode: value => new Node('#text', String(value)),
-    querySelector: selector => selector === '.settings-body' ? node('settings-body') : null,
+    querySelector: selector => selector === '#settings-dialog > .settings-body' ? node('settings-body')
+      : selector === '.settings-body' ? node('team-observer-body') : null,
     getElementById: id => {
       if (nodes.has(id)) return nodes.get(id);
       for (const root of nodes.values()) {
@@ -208,12 +209,42 @@ test('reconnection clears adapter support and ignores late settings reads from t
   assert.ok(f.calls.every(call=>call.method==='provider.settings.get'));
 });
 
+test('Provider save follows edits, reverts, and pending write-only credentials', async t => {
+  const f = fixture(t, defaultHandler, {capabilities: [...SETTINGS_CAPABILITIES, 'provider.settings.credentials']});
+  await f.view.open();
+  const save = f.node('settings-save'), key = f.view.draft().providers[0].key;
+  const fields = descendants(f.node('settings-providers'));
+  const name = fields.find(node => node.id === 'settings-provider-' + key + '-name');
+  const apiKey = fields.find(node => node.id === 'settings-provider-' + key + '-api-key');
+  const original = name.value;
+  assert.equal(save.disabled, true, 'an unchanged catalog cannot be saved');
+  assert.equal(f.node('settings-reset').disabled, false, 'reset is a separate operation');
+  name.value = 'Edited provider'; name.oninput({target:name});
+  assert.equal(save.disabled, false);
+  name.value = original; name.oninput({target:name});
+  assert.equal(save.disabled, true);
+  apiKey.value = 'synthetic-one-time-key'; apiKey.oninput({target:apiKey});
+  assert.equal(save.disabled, false, 'credential-only changes still enable save');
+  apiKey.value = ''; apiKey.oninput({target:apiKey});
+  assert.equal(save.disabled, true);
+  assert.equal(f.view.hasDirty(), false);
+  assert.deepEqual(f.calls.map(call => call.method), ['provider.settings.get']);
+});
+
 test('provider settings show actionable cleanup warnings from Core', async t => {
   const f = fixture(t, method => ({...defaultHandler(method), warnings:['provider_key_cleanup_pending']}));
   await f.view.open();
   assert.equal(f.node('settings-provider-warnings').hidden, false);
   assert.match(f.node('settings-provider-warnings').textContent, /当前配置已生效/);
   assert.match(f.node('settings-provider-warnings').textContent, /再次保存或重置/);
+  assert.equal(f.node('settings-save').disabled, false, 'the existing cleanup retry can save an unchanged catalog');
+});
+
+test('the fallback catalog can overwrite a known invalid settings file', async t => {
+  const f = fixture(t, method => ({...defaultHandler(method), warnings:['provider_settings_file_invalid']}));
+  await f.view.open();
+  assert.equal(f.view.hasDirty(), false);
+  assert.equal(f.node('settings-save').disabled, false, 'the warned recovery write is not a no-op');
 });
 
 test('committed cleanup warnings survive a failed settings refresh after save or reset', async t => {
@@ -1234,8 +1265,10 @@ test('Provider reset requires a fresh editable snapshot after committed or uncer
     assert.deepEqual(f.calls.filter(call => call.method !== 'provider.settings.get').map(call => call.method), ['provider.settings.reset']);
     allowRead = true;
     await f.view.load();
-    assert.equal(f.node('settings-save').disabled, false);
+    assert.equal(f.node('settings-save').disabled, true);
     assert.equal(f.node('settings-reset').disabled, false);
+    f.view.updateProviderField(f.view.draft().providers[0].key, 'name', 'Next edit');
+    assert.equal(f.node('settings-save').disabled, false);
     await f.view.save();
     const save = f.calls.findLast(call => call.method === 'provider.settings.save');
     assert.equal(save.params.expected_revision, 'fresh');
@@ -1533,8 +1566,16 @@ test('provider save preserves expansion and scroll when catalog keys are rebuilt
   const nodes = () => descendants(f.node('settings-providers'));
   nodes().find(node => node.id === 'settings-provider-' + key + '-toggle').onclick();
   f.view.updateProviderField(key, 'name', 'Changed provider');
-  f.node('settings-body').scrollTop = 180;
+  const scroller = f.node('settings-body'), list = f.node('settings-providers');
+  scroller.scrollTop = 180;
+  const replaceChildren = list.replaceChildren;
+  list.replaceChildren = function (...children) {
+    replaceChildren.apply(this, children);
+    // Replacing the cards can clamp the browser's scroll before layout returns.
+    scroller.scrollTop = 0;
+  };
   await f.view.save();
+  list.replaceChildren = replaceChildren;
   const freshKey = f.view.draft().providers[0].key;
   assert.notEqual(freshKey, key, 'the post-save editable catalog rebuilds local keys');
   assert.equal(nodes().find(node => node.id === 'settings-provider-body-' + freshKey).hidden, false);
@@ -1590,6 +1631,60 @@ test('direct API key is write-only, sent in credentials and cleared without DOM 
   assert.equal(JSON.stringify(cleared.params.catalog).includes(secret), false);
 });
 
+test('reconnect and discovery revocation redraw retained provider cards just once', async t => {
+  const capability = 'provider.models.discover';
+  const f = fixture(t, defaultHandler, {capabilities: [...SETTINGS_CAPABILITIES, capability]});
+  await f.view.open();
+  const key = f.view.draft().providers[0].key;
+  f.view.updateProviderField(key, 'name', 'Unsaved edit');
+  assert.equal(f.view.openDiscovery(key), true);
+  const list = f.node('settings-providers');
+  const replace = list.replaceChildren.bind(list);
+  let redraws = 0;
+  list.replaceChildren = (...children) => { redraws++; replace(...children); };
+
+  f.state.connectionEpoch++;
+  f.state.capabilities.delete(capability);
+  f.view.sync();
+  assert.equal(redraws, 1);
+  assert.equal(f.view.draft().providers[0].name, 'Unsaved edit');
+  assert.equal(f.view.hasDirty(), true);
+  assert.equal(f.node('settings-save').disabled, true);
+  assert.equal(f.view.discoveryOpen(), false);
+  assert.match(f.node('settings-status').textContent, /发现功能已禁用/);
+  assert.equal(descendants(list).find(n => n.id === 'settings-provider-' + key + '-discover').disabled, true);
+  assert.deepEqual(f.calls.map(c => c.method), ['provider.settings.get']);
+});
+
+test('provider card actions recheck optional capabilities before the next render', async t => {
+  const optional = ['provider.settings.credentials', 'provider.models.discover'];
+  // The get response does not advertise credential support independently of capabilities.
+  const f = fixture(t, defaultHandler, {capabilities: [...SETTINGS_CAPABILITIES, ...optional]});
+  await f.view.open();
+  const prefix = 'settings-provider-' + f.view.draft().providers[0].key + '-';
+  const field = name => descendants(f.node('settings-providers')).find(node => node.id === prefix + name);
+  const input = field('api-key'), clear = field('clear-credentials'), discover = field('discover');
+  assert.equal(input.disabled, false);
+  assert.equal(discover.disabled, false);
+  discover.onclick();
+  assert.equal(f.view.discoveryOpen(), true);
+
+  for (const capability of optional) f.state.capabilities.delete(capability);
+  assert.equal(await f.view.startDiscovery(), false);
+  f.view.cancelDiscovery();
+  discover.onclick();
+  assert.equal(f.view.discoveryOpen(), false);
+  input.value = 'synthetic-input'; input.oninput({target: input});
+  clear.onclick();
+  assert.equal(f.view.hasDirty(), false);
+  assert.deepEqual(f.calls.map(call => call.method), ['provider.settings.get']);
+
+  f.view.collapseAll({quiet: true}); // Rebuild cards without a capability sync or a fresh response.
+  assert.equal(field('api-key').disabled, true);
+  assert.equal(field('clear-credentials'), undefined);
+  assert.equal(field('discover').disabled, true);
+});
+
 test('old Core disables direct key and never sends credentials fields', async t => {
   const f = fixture(t);
   await f.view.load();
@@ -1625,9 +1720,7 @@ test('plugin tab is capability-gated, loads full ingress, tracks dirty and save/
   const f = fixture(t, handler, {capabilities: caps});
   f.view.open();
   assert.equal(f.node('settings-tab-ingress').hidden, false);
-  f.view.selectTab('ingress');
-  for (let i = 0; i < 20 && !f.calls.some(call => call.method === 'ingress.settings.get'); i++) await new Promise(setImmediate);
-  for (let i = 0; i < 20 && f.node('settings-ingress-current-name').textContent !== 'running'; i++) await new Promise(setImmediate);
+  await f.view.selectTab('ingress');
   assert.equal(f.view.activeTab(), 'ingress');
   assert.equal(f.node('settings-save').textContent, '保存插件');
   assert.equal(f.node('settings-reset').textContent, '恢复启动配置');
@@ -1942,13 +2035,17 @@ test('bottom provider collapse preserves DOM edits, active settings tab and focu
 
 test('collapseAll closes a newly expanded provider and reports the collapsed state', async t => {
   const f = fixture(t);
-  await f.view.load();
+  await f.view.open();
   f.view.addProvider();
   const key = f.view.draft().providers.at(-1).key;
   const body = () => globalThis.document.getElementById('settings-provider-body-' + key);
   assert.equal(body().hidden, false);
+  f.node('settings-body').scrollTop = 120;
+  f.node('team-observer-body').scrollTop = 40;
   f.view.collapseAll();
   assert.equal(body().hidden, true);
+  assert.equal(f.node('settings-body').scrollTop, 0);
+  assert.equal(f.node('team-observer-body').scrollTop, 40);
   assert.match(f.node('settings-status').textContent, /已收起/);
 });
 
@@ -2181,6 +2278,8 @@ for (const error of [Object.assign(new Error('private'), {status: 503}), new Typ
     assert.deepEqual(f.calls.filter(call => call.method !== 'provider.settings.get').map(call => call.method), ['provider.settings.save']);
     blockRead = false; revision = 'rev:2';
     await f.view.load();
+    assert.equal(f.node('settings-save').disabled, true);
+    f.view.updateProviderField(f.view.draft().providers[0].key, 'name', 'Next edit');
     assert.equal(f.node('settings-save').disabled, false);
     await f.view.save();
     assert.equal(f.calls.at(-1).params.expected_revision, 'rev:2');
@@ -2289,9 +2388,11 @@ test('provider save and reset report the committed read-back wait before the aut
     assert.match(f.node('settings-status').textContent, SUCCESS_COPY[action]);
     assert.match(credentialSummaryNode(f).textContent, /环境变量：PA_PROVIDER_API_KEY/, 'the summary comes from the authoritative catalog');
     assertNoPendingClaim(f, 'the authoritative summary keeps no pending claim');
-    assert.equal(f.node('settings-save').disabled, false);
+    assert.equal(f.node('settings-save').disabled, true);
     assert.equal(f.node('settings-reset').disabled, false);
     if (action === 'save') {
+      f.view.updateProviderField(f.view.draft().providers[0].key, 'name', 'Next edit');
+      assert.equal(f.node('settings-save').disabled, false);
       await f.view.save();
       assert.equal(f.calls.filter(call => call.method === 'provider.settings.save').at(-1).params.expected_revision, 'rev:fresh');
     }
@@ -2483,4 +2584,77 @@ test('superseded read-back cannot replace a newer editable catalog or its CAS re
     assert.equal(f.calls.filter(call => call.method === 'provider.settings.save').at(-1).params.expected_revision, 'rev:new-connection');
     assert.deepEqual(f.errors, []);
   });
+});
+
+test('output token placeholders track context_window without mutating unset values', async t => {
+  assert.equal(suggestedOutputTokens(1000000, 128000), '128000');
+  assert.equal(suggestedOutputTokens(500000, 128000), '125000');
+  assert.equal(suggestedOutputTokens(256000, 128000), '64000');
+  assert.equal(suggestedOutputTokens(262144, 128000), '65536');
+  assert.equal(suggestedOutputTokens(131072, 128000), '32768');
+  assert.equal(suggestedOutputTokens('', 128000), '128000');
+  assert.equal(suggestedOutputTokens(0, 128000), '128000');
+  assert.equal(suggestedOutputTokens(1, 128000), '1');
+  assert.equal(suggestedOutputTokens(3, 128000), '1');
+  assert.equal(suggestedOutputTokens(-1, 128000), '128000');
+  assert.equal(suggestedOutputTokens(1.5, 128000), '128000');
+  assert.equal(suggestedOutputTokens('1e6', 128000), '128000');
+  assert.equal(suggestedOutputTokens('00256000', 128000), '128000');
+  assert.equal(suggestedOutputTokens('9007199254740992', 128000), '128000');
+
+  const coreLimits = {...clone(providerLimits), default_output_tokens: 131072};
+  const coreDefaults = clone(providerDefaults);
+  coreDefaults.model.context_window = 1000000;
+  coreDefaults.model.max_output_tokens = 128000;
+  const cat = clone(editable);
+  cat.providers.legacy.profile = 'anthropic_messages';
+  cat.providers.legacy.models.default.context_window = 1000000;
+  cat.providers.legacy.models.default.max_output_tokens = 128000;
+  cat.providers.legacy.models.default.output_tokens = null;
+  cat.providers.legacy.models.default.thinking = false;
+  cat.providers.legacy.models.default.thinking_levels = [];
+  cat.providers.legacy.models.default.default_thinking_level = null;
+  cat.providers.legacy.models.default.thinking_level_map = {};
+  let savedCatalog = null;
+  const f = fixture(t, (method, params) => {
+    if (method === 'provider.settings.get') {
+      return {catalog: clone(cat), source: 'config', settings_file: 'provider-catalog.json', defaults: clone(coreDefaults), limits: clone(coreLimits)};
+    }
+    if (method === 'provider.settings.save') {
+      savedCatalog = clone(params.catalog);
+      return {catalog: clone(sanitized), source: 'settings', defaults: clone(coreDefaults), limits: clone(coreLimits)};
+    }
+    throw new Error('Unexpected RPC ' + method);
+  });
+  await f.view.load();
+  const model = f.view.draft().providers[0].models[0];
+  const byId = id => descendants(f.node('settings-providers')).find(n => n.id === id);
+  const winInput = byId('settings-model-' + model.key + '-context_window');
+  const maxInput = byId('settings-model-' + model.key + '-max_output_tokens');
+  const outInput = byId('settings-model-' + model.key + '-output_tokens');
+  assert.equal(maxInput.placeholder, '128000');
+  assert.equal(outInput.placeholder, '128000');
+  assert.equal(outInput.value, '');
+
+  winInput.value = '500000';
+  winInput.oninput({target: winInput});
+  assert.equal(maxInput.placeholder, '125000');
+  assert.equal(outInput.placeholder, '125000');
+  assert.equal(f.view.draft().providers[0].models[0].extra.output_tokens, null);
+
+  winInput.value = '256000';
+  winInput.oninput({target: winInput});
+  assert.equal(maxInput.placeholder, '64000');
+  assert.equal(outInput.placeholder, '64000');
+
+  // Smaller declared max_output_tokens caps the optional output_tokens hint.
+  maxInput.value = '16000';
+  maxInput.oninput({target: maxInput});
+  assert.equal(maxInput.placeholder, '64000');
+  assert.equal(outInput.placeholder, '16000');
+
+  // Empty output_tokens must remain null on save (never serialize placeholder).
+  await f.view.save();
+  assert.equal(savedCatalog.providers.legacy.models.default.output_tokens, null);
+  assert.deepEqual(f.errors, []);
 });

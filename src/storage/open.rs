@@ -1135,6 +1135,15 @@ pub(super) fn migrate_schema_to(
         tx.execute_batch("PRAGMA user_version=36;")?;
         tx.commit()?;
     }
+    if target_version >= 37 && version < 37 {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(super::asset_grants::SCHEMA)?;
+        tx.execute_batch("ALTER TABLE journal_heads ADD COLUMN asset_sources_ready INTEGER NOT NULL DEFAULT 0 CHECK(asset_sources_ready IN (0,1));")?;
+        tx.execute_batch("INSERT INTO session_asset_sources(session_id,kind,source_id,ordinal,sha256,bytes,media_type)
+            SELECT i.session_id,'input_image',i.id,j.key,j.value->>'$.asset.sha256',j.value->>'$.asset.bytes',j.value->>'$.media_type'
+            FROM inputs i,json_each(i.images_json) j WHERE i.origin='user'; PRAGMA user_version=37;")?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -1296,6 +1305,13 @@ impl Storage {
         );
         db.pragma_update(None, "synchronous", "FULL")?;
         migrate_schema(&mut db, version)?;
+        // These optional indexes only cover live work. Older binaries can use the same database.
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS inputs_pending_by_session
+                 ON inputs(session_id) WHERE consumed_by IS NULL;
+             CREATE INDEX IF NOT EXISTS approvals_pending_by_session
+                 ON approvals(session_id) WHERE status='pending';",
+        )?;
         let path_bytes = workspace.as_os_str().as_encoded_bytes();
         let workspace_id =
             workspace_identity::resolve_binding(&mut db, path_bytes, expected, restrict_existing)?;
@@ -1307,27 +1323,16 @@ impl Storage {
         )?;
         #[cfg(target_os = "linux")]
         let workspace_root = Some(workspaces::RootBinding::capture(&workspace)?);
-        let mut storage = Self {
+        let mut storage = Self::from_open_connection(
             db,
-            _lock: lock,
+            lock,
             data_dir,
             workspace_id,
-            workspace_gate: crate::workspace_gate::WorkspaceGate::new(archived),
+            archived,
             #[cfg(target_os = "linux")]
             workspace_root,
-            poisoned: Arc::new(AtomicBool::new(false)),
-            boundaries: HashMap::new(),
-            recent: Default::default(),
-            archive_sweep: None,
-            journal_cache: Vec::new(),
-            journal_cache_max_bytes: settings.journal_cache_max_bytes,
-            #[cfg(test)]
-            journal_full_scans: 0,
-            #[cfg(test)]
-            journal_cache_measured_events: 0,
-            transcript_boundary: None,
-            history_index: history_index::HistoryIndex::default(),
-        };
+            settings,
+        );
         storage
             .recover_pending_assets()
             .context("recover pending assets")?;
@@ -1337,11 +1342,106 @@ impl Storage {
         storage.reconcile().context("reconcile session journals")?;
         Ok(storage)
     }
+    #[allow(clippy::too_many_arguments)]
+    fn from_open_connection(
+        db: Connection,
+        lock: InstanceLock,
+        data_dir: PathBuf,
+        workspace_id: Uuid,
+        archived: bool,
+        #[cfg(target_os = "linux")] workspace_root: Option<workspaces::RootBinding>,
+        settings: StorageSettings,
+    ) -> Self {
+        Self {
+            db,
+            _lock: lock,
+            host_global_scope_id: None,
+            data_dir,
+            workspace_id,
+            workspace_gate: crate::workspace_gate::WorkspaceGate::new(archived),
+            #[cfg(target_os = "linux")]
+            workspace_root,
+            poisoned: Arc::new(AtomicBool::new(false)),
+            asset_pages: Default::default(),
+            boundaries: HashMap::new(),
+            recent: Default::default(),
+            archive_sweep: None,
+            journal_cache: Vec::new(),
+            journal_cache_max_bytes: settings.journal_cache_max_bytes,
+            oversized_journal: None,
+            verified_large_append: None,
+            checked_frames: Default::default(),
+            #[cfg(test)]
+            journal_full_scans: 0,
+            #[cfg(test)]
+            journal_cache_measured_events: 0,
+            transcript_boundaries: Default::default(),
+            transcript_pages: Default::default(),
+            event_window: None,
+            state_history: None,
+            history_index: history_index::HistoryIndex::default(),
+        }
+    }
+
+    /// The registry is the only host. Its normal startup checks have finished.
+    /// Hold the same shared lock as workers so an offline exclusive owner waits for all of them.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn allow_host_kb_clients(&self) -> Result<()> {
+        FileExt::try_lock_shared(&self._lock.0).context("publish workbench KB")
+    }
+
+    /// The workbench owns this dedicated database and its instance lock. A worker
+    /// opens only a KB connection; it never migrates or recovers host state.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_shared_kb(data_dir: &Path) -> Result<Self> {
+        let lock_path = data_dir.join("instance.lock");
+        check_private_file(&lock_path)?;
+        let lock = private_file(&lock_path)?;
+        FileExt::try_lock_shared(&lock).context("workbench KB is undergoing maintenance")?;
+        let db_path = checked_db_path(data_dir)?;
+        let db = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        let registry = data_dir
+            .parent()
+            .context("missing workbench registry directory")?;
+        let id = db.query_row(
+            "SELECT id FROM workspaces WHERE canonical_path=?1",
+            [registry.as_os_str().as_encoded_bytes()],
+            |row| uuid_column(row, 0),
+        )?;
+        Ok(Self::from_open_connection(
+            db,
+            InstanceLock(lock),
+            data_dir.into(),
+            id,
+            false,
+            None,
+            StorageSettings {
+                journal_cache_max_bytes: 0,
+            },
+        ))
+    }
 }
 
 /// Read a private SQLite snapshot without taking the writer lock or running recovery.
-#[cfg(unix)]
 pub(super) fn open_readonly_database(data_dir: &Path) -> Result<Connection> {
+    let db_path = checked_db_path(data_dir)?;
+    let db = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.pragma_update(None, "trusted_schema", "OFF")?;
+    Ok(db)
+}
+
+fn checked_db_path(data_dir: &Path) -> Result<PathBuf> {
     let metadata = fs::symlink_metadata(data_dir)?;
     ensure!(metadata.is_dir(), "expected a real storage directory");
     check_mode(&metadata, data_dir, 0o700)?;
@@ -1350,16 +1450,12 @@ pub(super) fn open_readonly_database(data_dir: &Path) -> Result<Connection> {
     check_private_file(&db_path)?;
     for suffix in ["-wal", "-shm", "-journal"] {
         let path = data_dir.join(format!("{DATABASE_NAME}{suffix}"));
+        // SQLite may remove optional side files when a writer closes.
         match fs::symlink_metadata(&path) {
-            Ok(_) => check_private_file(&path)?,
+            Ok(metadata) => check_private_file_metadata(&path, &metadata)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
-    let db = Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    db.pragma_update(None, "trusted_schema", "OFF")?;
-    Ok(db)
+    Ok(db_path)
 }

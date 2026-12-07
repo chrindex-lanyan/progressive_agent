@@ -32,7 +32,12 @@ impl Serialize for Secret {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut text = zeroize::Zeroizing::new([0u8; 64]);
-        for (output, byte) in text.chunks_exact_mut(2).zip(self.0.iter().copied()) {
+        for (output, byte) in text
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(self.0.iter().copied())
+        {
             output[0] = HEX[(byte >> 4) as usize];
             output[1] = HEX[(byte & 15) as usize];
         }
@@ -57,7 +62,7 @@ impl<'de> Deserialize<'de> for Secret {
                     return Err(E::custom("invalid hexadecimal length"));
                 }
                 let mut out = Secret([0; 32]);
-                for (output, bytes) in out.0.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+                for (output, bytes) in out.0.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
                     *output = digit(bytes[0])? * 16 + digit(bytes[1])?;
                 }
                 Ok(out)

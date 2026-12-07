@@ -535,6 +535,27 @@ test('a connection epoch refresh keeps the announcement and restores decision fo
   assert.equal(document.activeElement,deny(),'the rebuilt decision row keeps keyboard focus inside the dock');
 });
 
+test('a reconnect never replays an already-checked approval result', t => {
+  const f=fixture(t);
+  f.state.approvals=[];
+  f.state.data.pending_approval_id=null;
+  f.state.approvalChecks.set(approvalScope(f.state),new Map([['approval-1',{id:'approval-1',result:'approved'}]]));
+  f.view();
+  assert.match(f.node('approvals-status').textContent,/已核对：审批不再待处理/);
+  // The old implementation cleared and immediately replayed this result when
+  // the connection epoch changed. Simulate a live region that no longer owns
+  // the text, then force the same reconnect: it must stay silent.
+  f.node('approvals-status').textContent='';
+  f.state.connectionEpoch+=1;
+  f.view();
+  assert.equal(f.node('approvals-status').textContent,'','reconnect alone must not publish approval status');
+  f.view();
+  assert.equal(f.node('approvals-status').textContent,'','a plain render must not publish it either');
+  f.state.approvalChecks.get(approvalScope(f.state)).set('approval-1',{id:'approval-1',result:'denied'});
+  f.view();
+  assert.match(f.node('approvals-status').textContent,/已核对：审批不再待处理/,'a real check transition still reports the decision');
+});
+
 test('a summary refresh preserves the reason field and its draft', t => {
   const f=fixture(t);
   f.view();
@@ -831,4 +852,26 @@ test('a same-scope summary refresh keeps the automatic inspection without a seco
   assert.equal(document.activeElement,rebuilt.querySelector('textarea'));
   assert.equal(rebuilt.querySelector('textarea').value,'draft');
   assert.equal(rebuilt.querySelector('[aria-label="允许当前待审批操作"]').disabled,false);
+});
+
+test('a cross-workspace request shows the two sessions and lets the operator choose the duration',async t=>{
+  const calls=[],source={source_workspace_id:'workspace-a',source_session_id:'session-a'};
+  const f=fixture(t,{
+    decide:(...args)=>calls.push(args),
+    inspectApproval:async id=>({approval_id:id,session_id:'session-1',can_allow:true,display:{arguments:source}}),
+  });
+  f.state.workbench=true;f.state.workspaceId='workspace-b';
+  f.state.capabilities.add('approval.inspect');f.state.hostCapabilities.add('workbench.context_grant');
+  f.state.approvals[0].request={tool:'history.shared_context.open'};
+  f.view();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  const row=firstApproval(f);
+  for(const id of ['workspace-a','session-a','workspace-b','session-1'])assert.ok(row.textContent.includes(id));
+  for(const [label,scope] of [['仅这一次','once'],['10 分钟内无需再次确认','ten_minutes']]){
+    const button=row.querySelector('[aria-label="'+label+'"]');
+    assert.equal(button.disabled,false);button.onclick();
+    assert.deepEqual(calls.at(-1),['approval-1',true,'',scope]);
+  }
+  row.querySelector('[aria-label="拒绝当前待审批操作"]').onclick();
+  assert.deepEqual(calls.at(-1),['approval-1',false,'']);
 });

@@ -17,6 +17,7 @@ pub const CONFLICT: i64 = -32020;
 pub const NOT_FOUND: i64 = -32021;
 pub const STORAGE_ERROR: i64 = -32030;
 pub const BUSY: i64 = -32040;
+pub const RESPONSE_TOO_LARGE: i64 = -32041;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +111,24 @@ pub fn success(id: Value, result: Value) -> Value {
 }
 pub fn failure(id: Value, error: RpcError) -> Value {
     json!({"jsonrpc":"2.0", "id":id, "error":error})
+}
+/// Encode an oversized response error without a trailing newline. Preserve the
+/// request ID unless the error frame itself would exceed the same limit.
+pub fn response_too_large_line(id: Value) -> String {
+    let mut frame = failure(
+        id,
+        RpcError::new(
+            RESPONSE_TOO_LARGE,
+            "response exceeds frame limit; query a smaller page",
+        ),
+    );
+    let line = frame.to_string();
+    if line.len() <= MAX_FRAME_BYTES {
+        line
+    } else {
+        frame["id"] = Value::Null;
+        frame.to_string()
+    }
 }
 pub fn valid_id(id: &Value) -> bool {
     id.is_string() || id.is_number() || id.is_null()

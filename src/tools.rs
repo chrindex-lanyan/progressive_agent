@@ -935,7 +935,10 @@ mod unsupported {
             Ok(())
         }
         #[doc(hidden)]
-        pub fn reserve_workbench_credentials(&self, _: &[PathBuf]) -> Result<(), ToolError> {
+        pub fn reserve_workbench_credentials(
+            &self,
+            _: &[(PathBuf, PathBuf)],
+        ) -> Result<(), ToolError> {
             Ok(())
         }
         pub(crate) fn stage_credential_protection<'a>(
@@ -1009,6 +1012,12 @@ mod unsupported {
         ) -> Result<crate::instructions::InstructionLoad, ToolError> {
             Err(ToolError::new("unsupported_platform", false))
         }
+        pub(crate) fn outside_workspace(&self, _: &Path) -> bool {
+            false
+        }
+        pub(crate) fn selected_file_reader(&self, _: &Path) -> Result<Self, ToolError> {
+            Err(err("unsupported_platform"))
+        }
         pub fn workspace_root(&self) -> &Path {
             Path::new("")
         }
@@ -1020,16 +1029,6 @@ mod unsupported {
         }
         pub(crate) fn document_upload_limit(&self) -> Option<usize> {
             None
-        }
-        pub(crate) async fn validate_uploaded_document(
-            &self,
-            _: crate::document_uploads::DocumentFormat,
-            _: &[u8],
-            _: &str,
-            _: &CancellationToken,
-            _: std::time::Instant,
-        ) -> Result<(), ToolError> {
-            Err(err("unsupported_platform"))
         }
         pub(crate) fn document_inspect_id(&self, _: &Value) -> Result<Option<Uuid>, ToolError> {
             Err(err("unsupported_platform"))

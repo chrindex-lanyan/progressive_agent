@@ -401,11 +401,10 @@ fn deliver_answer(runtime: &RuntimeService, record: &QuestionRecord) -> bool {
             owner.run == record.run_id
                 && owner.step == Some(record.step_id)
                 && !owner.cancel.is_cancelled()
-                && owner.question_waiting.as_ref().is_some_and(|waiting| {
-                    waiting.id == record.id
-                        && waiting.run == record.run_id
-                        && waiting.deadline > Instant::now()
-                })
+                && owner
+                    .question_waiting
+                    .as_ref()
+                    .is_some_and(|waiting| waiting.id == record.id && waiting.run == record.run_id)
         });
     if !live {
         return false;
@@ -457,12 +456,11 @@ impl RuntimeService {
             .await?;
         let deadline = live_question_deadline(self, &existing);
         #[cfg(test)]
-        {
-            let gate = self.question_answer_gate.lock().unwrap().clone();
-            if let Some(gate) = gate {
-                gate.entered.notify_one();
-                gate.release.notified().await;
-            }
+        let answer_gate = self.question_answer_gate.lock().unwrap().clone();
+        #[cfg(test)]
+        if let Some(gate) = &answer_gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
         }
         let outcome = self
             .db(move |store| {
@@ -475,7 +473,14 @@ impl RuntimeService {
             .await?;
         let mut effective = false;
         if matches!(outcome.outcome.as_str(), "answered" | "already_answered") {
+            #[cfg(test)]
+            if let Some(gate) = &answer_gate {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
             ensure_question_answered(self, &outcome.question).await?;
+            // The Store already decided admission under the question gate.
+            // Delivery only checks that the same waiter is still live.
             effective = deliver_answer(self, &outcome.question);
         } else if outcome.outcome == "late" && !outcome.replayed {
             self.append(

@@ -224,7 +224,7 @@ fn validate_item_shape(item: &Value, require_encryption: bool) -> Result<(), Pro
     Ok(())
 }
 
-fn normalized(output: &[Value], accept_unencrypted: bool) -> Result<Value, ProviderError> {
+fn validate_output_limit(output: &[Value]) -> Result<(), ProviderError> {
     if output.is_empty()
         || output.len() > MAX_ITEMS
         || serde_json::to_vec(output)
@@ -234,6 +234,15 @@ fn normalized(output: &[Value], accept_unencrypted: bool) -> Result<Value, Provi
     {
         return Err(fail("protocol", "continuation_limit"));
     }
+    Ok(())
+}
+
+fn normalized(output: &[Value], accept_unencrypted: bool) -> Result<Value, ProviderError> {
+    validate_output_limit(output)?;
+    project_output(output, accept_unencrypted)
+}
+
+fn project_output(output: &[Value], accept_unencrypted: bool) -> Result<Value, ProviderError> {
     let mut ids = HashSet::new();
     let mut call_ids = HashSet::new();
     let mut text = String::new();
@@ -854,6 +863,32 @@ pub(crate) fn validate_response(
     Ok(())
 }
 
+// Only these optional placeholders in streamed completed items mean absence.
+// Validate stored carriers and raw replay requests without this normalization.
+fn normalize_streamed_item(item: &mut Value) {
+    let Some(item) = item.as_object_mut() else {
+        return;
+    };
+    match item.get("type").and_then(Value::as_str) {
+        Some("reasoning") if item.get("content").is_some_and(Value::is_null) => {
+            item.remove("content");
+            return;
+        }
+        Some("message") => {}
+        _ => return,
+    }
+    let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for part in parts.iter_mut().filter_map(Value::as_object_mut) {
+        if part.get("type").and_then(Value::as_str) == Some("output_text")
+            && part.get("logprobs").is_some_and(Value::is_null)
+        {
+            part.remove("logprobs");
+        }
+    }
+}
+
 // The terminal item controls replay. Some endpoints supply encryption only
 // there, and a function item id may be absent from either envelope. No
 // other field or mutually present identity can change.
@@ -874,6 +909,21 @@ fn same_completed_item(done: &Value, final_item: &Value) -> bool {
         && done
             .iter()
             .all(|(name, value)| name == optional_field || final_item.get(name) == Some(value))
+}
+
+fn validate_reasoning_preview_part(
+    root: &Map<String, Value>,
+    part: &Map<String, Value>,
+) -> Result<(), ProviderError> {
+    if root
+        .get("content_index")
+        .and_then(Value::as_u64)
+        .is_none_or(|index| index >= MAX_ITEMS as u64)
+        || !part.get("text").is_some_and(Value::is_string)
+    {
+        return Err(fail("protocol", "continuation_content_part"));
+    }
+    Ok(())
 }
 
 struct ItemState {
@@ -961,11 +1011,13 @@ impl Stream {
             .ok_or_else(|| fail("protocol", "continuation_item_identity"))?;
         let state = self.observe(index, id, kind)?;
         if done {
-            validate_item_shape(value, false)?;
+            let mut item = value.clone();
+            normalize_streamed_item(&mut item);
+            validate_item_shape(&item, false)?;
             if state.done.is_some() {
                 return Err(fail("protocol", "duplicate_output_item"));
             }
-            state.done = Some(value.clone());
+            state.done = Some(item);
         } else {
             if state.added || state.done.is_some() {
                 return Err(fail("protocol", "duplicate_output_item"));
@@ -980,28 +1032,26 @@ impl Stream {
         kind: &str,
         root: &Map<String, Value>,
     ) -> Result<(), ProviderError> {
-        if !matches!(
-            kind,
+        match kind {
+            "response.reasoning_part.added" | "response.reasoning_part.done" => {
+                let part = root
+                    .get("part")
+                    .and_then(Value::as_object)
+                    .filter(|part| {
+                        part.get("type").and_then(Value::as_str) == Some("reasoning_text")
+                    })
+                    .ok_or_else(|| fail("unsupported", "continuation_content_part"))?;
+                validate_reasoning_preview_part(root, part)?;
+            }
             "response.reasoning_summary_part.added"
-                | "response.reasoning_summary_part.done"
-                | "response.reasoning_summary_text.delta"
-                | "response.reasoning_summary_text.done"
-                | "response.reasoning_text.delta"
-                | "response.reasoning_text.done"
-        ) {
-            return Err(fail("unsupported", "response_continuation_not_supported"));
+            | "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_text.done" => {}
+            _ => return Err(fail("unsupported", "response_continuation_not_supported")),
         }
-        let id = identity(root, "item_id")?;
-        let index = root
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| fail("protocol", "continuation_item_identity"))?;
-        let state = self.observe(index, Some(id), "reasoning")?;
-        if state.done.is_some() {
-            return Err(fail("protocol", "continuation_event_after_done"));
-        }
-        // The complete item, never a streamed preview, is replay authority.
-        Ok(())
+        self.observe_preview(root, "reasoning")
     }
 
     pub(super) fn content_event(
@@ -1019,14 +1069,7 @@ impl Stream {
                 match part.get("type").and_then(Value::as_str) {
                     Some("output_text") => "message",
                     Some("reasoning_text") => {
-                        if root
-                            .get("content_index")
-                            .and_then(Value::as_u64)
-                            .is_none_or(|index| index >= MAX_ITEMS as u64)
-                            || !part.get("text").is_some_and(Value::is_string)
-                        {
-                            return Err(fail("protocol", "continuation_content_part"));
-                        }
+                        validate_reasoning_preview_part(root, part)?;
                         "reasoning"
                     }
                     _ => return Err(fail("unsupported", "continuation_content_part")),
@@ -1044,6 +1087,15 @@ impl Stream {
             }
             _ => return Ok(()),
         };
+        self.observe_preview(root, item_kind)
+    }
+
+    // The complete item, never a streamed preview, is replay authority.
+    fn observe_preview(
+        &mut self,
+        root: &Map<String, Value>,
+        item_kind: &str,
+    ) -> Result<(), ProviderError> {
         let id = identity(root, "item_id")?;
         let index = root
             .get("output_index")
@@ -1061,7 +1113,11 @@ impl Stream {
             .get("output")
             .and_then(Value::as_array)
             .ok_or_else(|| fail("incomplete", "continuation_output_missing"))?;
-        normalized(output, carrier_accepts_unencrypted_output(&self.carrier))?;
+        // Bound the incoming output before discarding optional placeholders.
+        validate_output_limit(output)?;
+        let mut output = output.clone();
+        output.iter_mut().for_each(normalize_streamed_item);
+        project_output(&output, carrier_accepts_unencrypted_output(&self.carrier))?;
         for (index, item) in output.iter().enumerate() {
             if let Some(id) = item["id"].as_str()
                 && self.ids.get(id).is_some_and(|prior| *prior != index as u64)
@@ -1087,7 +1143,7 @@ impl Stream {
                 return Err(fail("protocol", "continuation_output_mismatch"));
             }
         }
-        self.output = Some(output.clone());
+        self.output = Some(output);
         Ok(())
     }
 

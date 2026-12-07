@@ -569,6 +569,66 @@ async fn short_index_freezes_body_and_gates_resources_without_execution() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn extra_skill_roots_do_not_authorize_ordinary_reads_through_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let extra = tempfile::tempdir().unwrap();
+    let extra_root = extra.path().join("skills");
+    let skill = add_skill(
+        &extra_root,
+        "outside",
+        "Outside root skill",
+        "SYMLINK BODY must never be an ordinary read.\n",
+        "INSIDE RESOURCE must stay behind skill.read.\n",
+    );
+    let outside_secret = extra.path().join("outside-secret.txt");
+    std::fs::write(&outside_secret, "OUTSIDE SECRET must not cross inward.\n").unwrap();
+    let inside_to_outside = skill.join("inside-to-outside.txt");
+    symlink(&outside_secret, &inside_to_outside).unwrap();
+    let outside_to_inside = extra.path().join("outside-to-inside.txt");
+    symlink(skill.join("notes.txt"), &outside_to_inside).unwrap();
+
+    let settings = skill_settings(Some(&extra_root), &[]);
+    let f = fixture(
+        vec![
+            reply_calls(&[
+                (
+                    "inside-link",
+                    "file_read",
+                    json!({"path": inside_to_outside.to_string_lossy()}),
+                ),
+                (
+                    "outside-link",
+                    "file_read",
+                    json!({"path": outside_to_inside.to_string_lossy()}),
+                ),
+            ]),
+            text("symlink boundary complete"),
+        ],
+        settings,
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+
+    let history = events(&f).await;
+    for (call, sentinel) in [
+        ("inside-link", "OUTSIDE SECRET"),
+        ("outside-link", "INSIDE RESOURCE"),
+    ] {
+        let result = result_for(&history, call);
+        assert_ne!(result.payload["status"], "completed");
+        let content = tool_content(&f, result);
+        assert_eq!(content["result"]["code"], "sensitive_path_denied");
+        assert!(
+            !content.to_string().contains(sentinel),
+            "ordinary file.read must not expose an extra skill root through a symlink"
+        );
+    }
+}
+
 #[tokio::test]
 async fn snapshot_skills_freeze_replay_and_reject_tampering() {
     let f = fixture(
@@ -1199,8 +1259,13 @@ async fn malformed_completed_body_result_is_ignored_and_resource_needs_a_valid_b
         )
         .await
         .unwrap();
-    let history = f.runtime.history(f.session).await.unwrap();
-    let step = crate::runtime::skills::load_for_step(&f.runtime, history, settings)
+    let session = f.session;
+    let skill_events = f
+        .runtime
+        .db(move |store| skills::step_evidence(store, session, None))
+        .await
+        .unwrap();
+    let step = crate::runtime::skills::load_for_step(&f.runtime, skill_events, settings)
         .await
         .unwrap();
     // The public load_for_step contract remains healthy after the malformed

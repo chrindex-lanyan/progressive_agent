@@ -1,16 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Node,descendants} from './fake-dom.mjs';
-import {createState} from '../../static/state.mjs';
-import {createWorkspaceView,workspaceSupported,WORKSPACE_CAPABILITIES,validateWorkspaceDir} from '../../static/views/workspace-settings.mjs';
-import {createTeamView,teamSupported,TEAM_CAPABILITIES} from '../../static/views/team.mjs';
-import {createKbView,kbSupported,KB_CAPABILITIES,KB_REVIEW_READ,KB_REVIEW_WRITE,KB_MERGE,KB_MERGE_APPLY} from '../../static/views/kb.mjs';
+import {createState,TEAM_CAPABILITIES,teamSupported,pluginStatusSupported} from '../../static/state.mjs';
+import {createTeamView} from '../../static/views/team.mjs';
+import {createKbView as createKbViewBase,kbSupported,KB_CAPABILITIES,KB_REVIEW_READ,KB_REVIEW_WRITE,KB_MERGE,KB_MERGE_APPLY} from '../../static/views/kb.mjs';
 import {readFileSync} from 'node:fs';
-import {createPluginStatusView,pluginStatusSupported,pluginRestartSupported,pluginRestartAvailable} from '../../static/views/plugin-status.mjs';
+import {createPluginStatusView,pluginRestartSupported} from '../../static/views/plugin-status.mjs';
 import {scrollTabIntoStrip} from '../../static/views/settings.mjs';
+import {formatLocalTime} from '../../static/time.mjs';
 import {candidateFixtures,candidateContentFixtures,candidatePlanFixture,candidateMappedPlanFixture,candidateReviewFixtures,candidateApplyFixture,candidateId,candidateSummary} from './kb-merge-candidate-fixtures.mjs';
 import {ORGANIZATION_CAPABILITIES,ORGANIZE,ORGANIZATION_GET,ORGANIZATION_LIST} from '../../static/views/kb-organization.mjs';
 import {organizationRecord,completedOrganization,organizationPage,organizationSelection} from './kb-organization-fixtures.mjs';
+
+// These suites cover workspace operations; the KB view now opens global by
+// default, so request the workspace scope the fixtures are written against.
+const createKbView = (state, options) => {
+  const view = createKbViewBase(state, options);
+  view.selectScope('workspace');
+  return view;
+};
 
 function fixture(t, caps, handler, session = {id:'session-1'}) {
   const nodes = new Map();
@@ -71,67 +79,6 @@ test('active settings tab scrolls inside the strip without moving the page', () 
   assert.equal(strip.scrollLeft, 80);
 });
 
-test('workspace settings are RPC-only, restart-only and CAS guarded', async t => {
-  const f = fixture(t, WORKSPACE_CAPABILITIES, (method, params) => {
-    if (method === 'workspace.settings.get') return {effective:{workspace_dir:'/srv/base'}, current:{workspace_dir:'/srv/base'},
-      source:'config', revision:0, restart_required:true, warnings:[], limits:{max_path_bytes:8192}, apply:{workspace:'restart_required'}};
-    if (method === 'workspace.settings.save') return {effective:{workspace_dir:params.workspace_dir}, current:{workspace_dir:'/srv/base'},
-      source:'settings', revision:1, restart_required:true, warnings:[], limits:{max_path_bytes:8192}, apply:{workspace:'restart_required'}};
-    if (method === 'workspace.settings.reset') return {effective:{workspace_dir:'/srv/base'}, current:{workspace_dir:'/srv/base'},
-      source:'config', revision:0, restart_required:true, warnings:[], limits:{max_path_bytes:8192}, apply:{workspace:'restart_required'}};
-    throw new Error('unexpected ' + method);
-  });
-  assert.equal(workspaceSupported(f.state), true);
-  const view = createWorkspaceView(f.state, {rpc:f.rpc, onStatus:(_text, _kind) => {}});
-  await view.load();
-  assert.equal(f.node('settings-workspace-effective').textContent, '/srv/base');
-  assert.equal(f.node('settings-workspace-current').textContent, '/srv/base');
-  f.node('settings-workspace-dir').value = '/srv/next';
-  f.node('settings-workspace-dir').oninput();
-  assert.equal(view.hasDirty(), true);
-  await view.save();
-  const save = f.calls.find(call => call.method === 'workspace.settings.save');
-  assert.deepEqual(save.params, {workspace_dir:'/srv/next', expected_revision:0});
-  assert.equal(f.node('settings-workspace-current').textContent, '/srv/base');
-  assert.equal(f.node('settings-workspace-effective').textContent, '/srv/next');
-  assert.match(f.node('settings-workspace-pending').textContent, /重启/);
-  await view.reset();
-  assert.equal(f.calls.filter(call => call.method === 'workspace.settings.reset')[0].params.expected_revision, 1);
-  assert.equal(f.node('settings-workspace-effective').textContent, '/srv/base');
-  assert.deepEqual(validateWorkspaceDir('relative/path'), ['工作区目录必须是 Core 主机上的绝对路径']);
-  assert.deepEqual(validateWorkspaceDir('/srv/ok'), []);
-});
-
-test('workspace configuration conflicts are not mislabeled as another-window revision writes', async t => {
-  let mode = 'configuration';
-  const statuses = [];
-  const f = fixture(t, WORKSPACE_CAPABILITIES, (method, params) => {
-    if (method === 'workspace.settings.get') return {effective:{workspace_dir:'/srv/base'}, current:{workspace_dir:'/srv/base'},
-      source:'config', revision:3, restart_required:true, warnings:[], limits:{max_path_bytes:8192}, apply:{workspace:'restart_required'}};
-    if (method === 'workspace.settings.save') {
-      const error = new Error(mode === 'configuration' ? 'workspace rejected by policy' : 'workspace revision changed');
-      error.code = -32020;
-      error.data = {code: mode === 'configuration' ? 'workspace_unavailable' : 'workspace_settings_revision_mismatch'};
-      throw error;
-    }
-    throw new Error('unexpected ' + method);
-  });
-  const view = createWorkspaceView(f.state, {rpc:f.rpc, onStatus:(text, kind) => {
-    statuses.push({text, kind}); f.node('settings-workspace-status').textContent = text;
-  }});
-  await view.load();
-  f.node('settings-workspace-dir').value = '/srv/next';
-  f.node('settings-workspace-dir').oninput();
-  assert.equal(await view.save(), false);
-  assert.match(f.node('settings-workspace-status').textContent, /workspace rejected by policy/);
-  assert.doesNotMatch(f.node('settings-workspace-status').textContent, /其他窗口/);
-  assert.equal(view.hasDirty(), true);
-  mode = 'revision';
-  assert.equal(await view.save(), false);
-  assert.match(f.node('settings-workspace-status').textContent, /其他窗口/);
-  assert.equal(f.node('settings-workspace-dir').value, '/srv/next');
-});
-
 test('plugin status renders read-only snapshots and never synthesizes lifecycle controls', async t => {
   const f = fixture(t, ['plugin.status'], (method) => {
     if (method === 'plugin.status') return {plugins:[{instance_id:'plugin-1',name:'Demo',type:'stdio',
@@ -154,7 +101,7 @@ test('kb view loads summary/items and grants global access through RPC only', as
   const f = fixture(t, KB_CAPABILITIES, (method, params) => {
     if (method === 'grant.list') return {grants:[]};
     if (method === 'grant.grant') return {grants:[{grant_id:'grant-1',subject:'client',scope:'read',target:'global',created_at:'now',created_by:'client'}]};
-    if (method === 'kb.observe.summary') return {scope:params.scope,schema_version:5,limits:{},usage:{used_bytes:1,limit_bytes:100,percent:1,warning:false,full:false},counts:{categories:1,tags:0,items:1,active_items:0,draft_items:1,evidence:0,relations:0,revisions:0},warnings:[],capabilities:KB_CAPABILITIES};
+    if (method === 'kb.observe.summary') return {scope:params.scope,schema_version:5,limits:{},usage:{used_bytes:1,limit_bytes:3,percent:100/3,warning:false,full:false},counts:{categories:1,tags:0,items:1,active_items:0,draft_items:1,evidence:0,relations:0,revisions:0},warnings:[],capabilities:KB_CAPABILITIES};
     if (method === 'kb.category.list') return {scope:params.scope,categories:[{id:'cat-1',parent_id:null,name:'Cat',depth:1,revision:1}]};
     if (method === 'kb.tag.list') return {scope:params.scope,tags:[]};
     if (method === 'kb.item.list') return {scope:params.scope,total:1,offset:0,limit:50,items:[{id:'item-1',category_id:'cat-1',title:'Item',status:'draft',confidence:0.5,revision:1,tags:[],related_labels:[]}]};
@@ -163,7 +110,7 @@ test('kb view loads summary/items and grants global access through RPC only', as
   assert.equal(kbSupported(f.state), true);
   const view = createKbView(f.state, {rpc:f.rpc, onStatus:(_text, _kind) => {}});
   assert.equal(await view.load(), true);
-  assert.match(f.node('settings-kb-summary').textContent, /范围：workspace/);
+  assert.match(f.node('settings-kb-summary').textContent, /范围：workspace.*1\/3 字节 \(33\.33%\)/);
   assert.match(f.node('settings-kb-items').textContent, /Item/);
   assert.equal(f.node('settings-kb-grant-read').disabled, false);
   f.node('settings-kb-grant-read').onclick();
@@ -745,6 +692,43 @@ test('proposal CAS conflict requires explicit detail reread and keeps draft', as
   assert.equal(view.data().selectedProposal.applied_revision, 3);
   assert.equal(view.data().selected, null, 'missing item in repeated approve must not refresh active');
   assert.equal(f.calls.some(call => call.method === 'kb.item.update'), false);
+});
+
+test('proposal approval reports an archived target and keeps rejection available', async t => {
+  const proposal = proposalBase('prop-archived-target', {target_item_id:'item-archived'});
+  const f = fixture(t, [...KB_CAPABILITIES, KB_REVIEW_READ, KB_REVIEW_WRITE], (method, params) => {
+    if (method === 'kb.item.get' && params.id === proposal.target_item_id) {
+      throw Object.assign(new Error('item not found'), {data:{scope:'workspace',code:'kb_item_not_found'}});
+    }
+    const base = kbBaseReply(method, params);
+    if (base !== undefined) return base;
+    if (method === 'kb.proposal.list') return {scope:'workspace',total:1,offset:0,limit:20,proposals:[proposal]};
+    if (method === 'kb.proposal.get') return {scope:'workspace',proposal};
+    if (method === 'kb.proposal.approve') {
+      throw Object.assign(new Error('target item is archived'), {data:{scope:'workspace',code:'kb_item_archived'}});
+    }
+    throw new Error('unexpected ' + method);
+  });
+  let status;
+  const view = createKbView(f.state, {rpc:f.rpc, onStatus:(message, kind) => { status = {message,kind}; }});
+  assert.equal(await view.load(), true);
+  const queue = f.node('settings-kb-review-list');
+  for (let i = 0; i < 40 && (view.isReviewBusy() || !queue.textContent.includes('New title')); i++) await new Promise(resolve => setTimeout(resolve, 0));
+  descendants(queue).find(node => node.tagName === 'BUTTON' && node.textContent === '打开提案').onclick();
+  for (let i = 0; i < 40 && view.isReviewBusy(); i++) await new Promise(resolve => setTimeout(resolve, 0));
+  const approve = f.node('settings-kb-review-approve');
+  const reason = f.node('settings-kb-review-reject-reason');
+  reason.value = 'Target was archived';
+  assert.equal(approve.disabled, false);
+  const before = f.calls.length;
+  approve.onclick();
+  for (let i = 0; i < 40 && view.isReviewBusy(); i++) await new Promise(resolve => setTimeout(resolve, 0));
+  assert.match(status.message, /目标条目已归档.*可以拒绝/);
+  assert.equal(status.kind, 'is-error');
+  assert.deepEqual(f.calls.slice(before), [{method:'kb.proposal.approve',params:{scope:'workspace',proposal_id:proposal.id,expected_revision:1}}]);
+  assert.equal(view.data().selectedProposal.status, 'pending_review');
+  assert.equal(f.node('settings-kb-review-reject').disabled, false);
+  assert.equal(reason.value, 'Target was archived');
 });
 
 test('late proposal detail cannot overwrite a new session state', async t => {
@@ -1993,6 +1977,8 @@ test('merge reconciliation barrier survives preview/plan attempts and session/sc
   assert.equal(previewCalls, 1); assert.equal(planCalls, 1);
 
   view.clear(); await mergeTicks();
+  assert.equal(view.scope(), 'global', 'clear recreates the KB view in global scope');
+  f.node('settings-kb-scope').value = 'workspace'; f.node('settings-kb-scope').onchange(); await mergeTicks();
   assert.ok(view.data().merge.barrier, 'clear must preserve barrier');
   assert.equal(view.data().merge.job, null);
   assert.equal(f.node('settings-kb-merge-preview').disabled, true);
@@ -2816,6 +2802,7 @@ test('evidence candidate editor defaults off, sends exact replacement set, stabl
   assert.equal(await view.load(), true);
   await waitReview(view);
   await openFirstItem(setup.f);
+  assert.ok(setup.f.node('settings-kb-evidence').textContent.includes('captured：' + formatLocalTime(setup.evidence[0].captured_at)));
   assert.equal(setup.f.node('settings-kb-candidate-evidence').hidden, false);
   assert.equal(setup.f.node('settings-kb-candidate-evidence-enable').checked, false);
   assert.match(setup.f.node('settings-kb-candidate-evidence-status').textContent, /未启用|已清空/);
@@ -2835,6 +2822,7 @@ test('evidence candidate editor defaults off, sends exact replacement set, stabl
   let rows = evidenceRows(setup.f);
   assert.equal(rows.length, 2);
   const first = rows[0];
+  assert.equal(rowField(first, 'captured_at').value, setup.evidence[0].captured_at);
   const locator = rowField(first, 'locator');
   locator.value = 'changed locator one'; locator.oninput();
   setup.f.node('settings-kb-candidate-evidence-add').onclick();
@@ -2924,6 +2912,8 @@ test('evidence candidate diff is ID-based, order-insensitive, new rows always ad
   const diff = setup.f.node('settings-kb-review-diff').textContent;
   assert.match(diff, /active 3 条 · candidate 3 条/);
   assert.match(diff, /added 1 · modified 1 · removed 1 · unchanged 1/);
+  assert.ok(diff.includes('captured=' + formatLocalTime(candidateEvidence[0].captured_at)));
+  assert.ok(diff.includes('captured=' + formatLocalTime(active[1].captured_at)));
   assert.match(diff, /added · 新增（无持久 ID）/);
   assert.match(diff, /modified · id 不变/);
   assert.match(diff, /unchanged/);
@@ -3098,6 +3088,51 @@ async function waitRelationReady(view) {
   for (let i = 0; i < 120 && (view.relationEditorState().loading || view.relationEditorState().pending); i++) await new Promise(resolve => setTimeout(resolve, 0));
   return view.relationEditorState();
 }
+
+test('opening or switching a KB item reports clearing only edited candidate drafts', async t => {
+  const setup = relationFixture(t);
+  const {f, calls} = setup;
+  const view = createKbView(f.state, {rpc:f.rpc, onStatus:message => { f.node('settings-kb-status').textContent = message; }});
+  const editor = (field, control) => f.node('settings-kb-candidate-' + field + '-' + control);
+  const checkStatus = dirty => {
+    assert.match(editor('evidence', 'status').textContent, dirty === 'evidence' ? /证据草稿已清空/ : /^未启用证据修改/);
+    assert.match(editor('relations', 'status').textContent, dirty === 'relations' ? /关系草稿已清空/ : /^未启用关系修改/);
+    assert.doesNotMatch(f.node('settings-kb-graph-status').textContent, /草稿已清空/);
+    for (const field of ['evidence', 'relations']) {
+      assert.equal(editor(field, 'enable').checked, false);
+      assert.equal(editor(field, 'rows').hidden, true);
+      assert.equal(editor(field, 'rows').children.length, 0);
+    }
+  };
+  assert.equal(await view.load(), true); await waitReview(view);
+  await openRelationTarget(f);
+  checkStatus(null);
+
+  for (const dirty of [null, 'evidence', 'relations']) {
+    for (const field of ['evidence', 'relations']) {
+      const checkbox = editor(field, 'enable'); checkbox.checked = true; checkbox.onchange();
+    }
+    await waitRelationReady(view);
+    assert.equal(evidenceRows(f).length, 1);
+    assert.equal(relationRows(f).length, 2);
+    if (dirty === 'evidence') {
+      const remove = descendants(evidenceRows(f)[0]).find(node => node.tagName === 'BUTTON' && node.textContent === '移除该证据行');
+      assert.ok(remove); remove.onclick();
+      assert.equal(evidenceRows(f).length, 0, 'an empty replacement can still be an edit');
+    } else if (dirty === 'relations') {
+      const note = relationField(relationRows(f)[0], 'process_note');
+      note.value = 'unsubmitted draft'; note.oninput();
+    }
+    const before = calls.length;
+    descendants(f.node('settings-kb-items')).filter(node => node.tagName === 'BUTTON' && node.textContent === '打开详情')[1].onclick();
+    for (let i = 0; i < 40 && f.node('settings-kb-item-title').value !== 'Other endpoint'; i++) await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(f.node('settings-kb-item-title').value, 'Other endpoint');
+    assert.deepEqual(calls.slice(before).map(call => call.method), ['kb.item.get']);
+    checkStatus(dirty);
+    await openRelationTarget(f);
+    checkStatus(null);
+  }
+});
 
 test('relation candidate uses selected outgoing relations, omits unchanged, preserves IDs and supports explicit []', async t => {
   const setup = relationFixture(t);
@@ -4061,7 +4096,6 @@ test('accepted restart keeps the old snapshot and blocks refresh/restart until c
   assert.equal(pluginRestartSupported(f.state), true);
   const view = createPluginStatusView(f.state, {rpc:f.rpc, onStatus:() => {}});
   assert.equal(await view.load(), true);
-  assert.equal(pluginRestartAvailable(f.state, view.response()), true);
   const button = f.node('settings-plugin-status-restart');
   assert.equal(button.hidden, false);
   assert.equal(button.disabled, false);

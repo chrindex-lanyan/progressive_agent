@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""One local verification entry for fast, unit, browser harness and optional checks.
+"""Run local verification without installing dependencies or contacting real providers.
 
-The runner never installs dependencies, starts a provider, or calls a real remote
-target. Profiles are explicit so that a missing optional environment is reported
-as a failure of that profile, not silently treated as a pass.
+All runs the standard profiles only. Select environment-specific plugin tests
+by name so that missing dependencies fail only the profile that needs them.
 """
 
 from __future__ import annotations
@@ -15,81 +14,84 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PROFILES = ("fast", "unit", "browser", "optional")
-
-
-def _cargo() -> list[str]:
-    return ["cargo"]
-
-
-def _python() -> list[str]:
-    return [sys.executable, "-B"]
+STANDARD_PROFILES = ("fast", "unit", "browser", "optional")
+PROFILES = (*STANDARD_PROFILES, "portable", "optional-docs", "optional-office")
 
 
 def _node_tests() -> list[str]:
-    tests = sorted((ROOT / "plugins/webui/tests/frontend").glob("*.test.mjs"))
-    return ["node", "--test", *(str(path) for path in tests)]
+    # Let Node expand the glob. Enumerating absolute paths exceeds Windows'
+    # process command-line limit in deeper checkouts.
+    return ["node", "--test", "plugins/webui/tests/frontend/*.test.mjs"]
 
 
-def _browser_modules() -> list[str]:
-    return [
-        "scripts." + path.stem
-        for path in sorted((ROOT / "scripts").glob("test_browser_smoke*.py"))
-    ]
-
-
-def profile_commands(profile: str) -> list[tuple[str, list[str]]]:
+def profile_commands(profile: str, *, rust_ignored_only: bool = False) -> list[tuple[str, list[str]]]:
     """Return labelled argv lists for one profile without running anything."""
-    cargo = _cargo()
-    python = _python()
+    python = [sys.executable, "-B"]
     if profile == "fast":
         return [
-            ("fmt", [*cargo, "fmt", "--all", "--", "--check"]),
+            ("fmt", ["cargo", "fmt", "--all", "--", "--check"]),
             (
                 "clippy",
-                [*cargo, "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"],
+                ["cargo", "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"],
             ),
             ("docs", [*python, str(ROOT / "scripts/check_docs.py")]),
+        ]
+    webui = [("webui frontend", _node_tests()),
+             ("webui rendering", ["node", str(ROOT / "scripts/test_ui_rendering.js")])]
+    deepseek = ("python deepseek plugin", [*python, str(ROOT / "plugins/python-deepseek/test_plugin.py")])
+    if profile == "portable":
+        return [
+            ("docs", [*python, str(ROOT / "scripts/check_docs.py")]),
+            *webui,
+            ("python verification tools", [*python, "-m", "unittest", "scripts.test_verify_local",
+                                          "scripts.test_measure_webui_assets", "scripts.test_plugin_boundaries",
+                                          "scripts.test_pack_release.PortablePackTests", "scripts.test_reconcile_baseline_cost"]),
+            deepseek,
         ]
     if profile == "unit":
         return [
             (
                 "rust all-targets",
-                [*cargo, "test", "--offline", "--locked", "--workspace", "--all-targets", "--", "--test-threads=2"],
+                ["cargo", "test", "--offline", "--locked", "--workspace", "--all-targets", "--", "--test-threads=2"],
             ),
-            ("webui frontend", _node_tests()),
+            *webui,
             ("python scripts", [*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"]),
+            deepseek,
         ]
     if profile == "browser":
         return [
-            ("browser harness unit", [*python, "-m", "unittest", *_browser_modules()]),
+            ("browser harness unit", [*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_browser_smoke*.py"]),
         ]
     if profile == "optional":
         return [
             (
-                "rust include-ignored",
+                "rust ignored only" if rust_ignored_only else "rust include-ignored",
                 [
-                    *cargo,
+                    "cargo",
                     "test",
                     "--offline",
                     "--locked",
                     "--workspace",
                     "--all-targets",
                     "--",
-                    "--include-ignored",
+                    "--ignored" if rust_ignored_only else "--include-ignored",
                     "--test-threads=2",
                 ],
             ),
             ("pdf preview worker", [*python, str(ROOT / "plugins/python-pdf-preview/test_plugin.py")]),
         ]
+    if profile == "optional-docs":
+        return [("document plugin", [*python, str(ROOT / "plugins/python-documents/test_plugin.py")])]
+    if profile == "optional-office":
+        return [("office preview worker", [*python, str(ROOT / "plugins/python-office-preview/test_plugin.py")])]
     raise ValueError(f"unknown profile: {profile}")
 
 
 def selected_profiles(requested: list[str]) -> list[str]:
-    if "all" in requested:
-        return list(PROFILES)
-    result = []
+    result = list(STANDARD_PROFILES) if "all" in requested else []
     for profile in requested:
+        if profile == "all":
+            continue
         if profile not in PROFILES:
             raise ValueError(f"unknown profile: {profile}")
         if profile not in result:
@@ -104,13 +106,22 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         choices=(*PROFILES, "all"),
         default=None,
-        help="profile to run; repeatable; default fast",
+        help="profile to run; repeatable; portable runs on Linux and Windows; default fast",
     )
     parser.add_argument("--dry-run", action="store_true", help="print commands without running them")
     args = parser.parse_args(argv)
     try:
         profiles = selected_profiles(args.profile or ["fast"])
-        steps = [(profile, label, command) for profile in profiles for label, command in profile_commands(profile)]
+        unit_selected = "unit" in profiles
+        if unit_selected and "browser" in profiles:
+            # Unit's script discovery already includes the browser harness tests.
+            profiles.remove("browser")
+            print("[browser] covered by unit (Python script discovery); not run separately", flush=True)
+        steps = [
+            (profile, label, command)
+            for profile in profiles
+            for label, command in profile_commands(profile, rust_ignored_only=unit_selected)
+        ]
     except ValueError as error:
         parser.error(str(error))
 

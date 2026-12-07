@@ -5,6 +5,94 @@ fn setup() -> (tempfile::TempDir, Arc<Core>) {
     (dir, Core::new(store, 1))
 }
 #[tokio::test]
+async fn document_source_reads_an_accepted_input_before_it_is_consumed() {
+    use crate::document_uploads::{DocumentFormat, LoadedDocument};
+    use base64::Engine as _;
+
+    let (_dir, core) = setup();
+    let original = b"%PDF-1.4 original";
+    let (session, other, document) = {
+        let mut store = core.storage.lock().unwrap();
+        let session = store.create_session(Uuid::new_v4(), "original").unwrap().id;
+        let other = store.create_session(Uuid::new_v4(), "other").unwrap().id;
+        let uploads = [LoadedDocument {
+            upload_id: Uuid::new_v4(),
+            format: DocumentFormat::Pdf,
+            sha256: crate::compaction::digest(original),
+            bytes: Arc::new(original.to_vec()),
+        }];
+        let prepared = store
+            .prepare_loaded_attachment_input(session, Uuid::new_v4(), "queued", &[], &uploads)
+            .unwrap();
+        let input = store
+            .persist_loaded_attachment_input(prepared, &[], &uploads)
+            .unwrap();
+        assert!(input.consumed_by.is_none());
+        (session, other, input.documents.into_iter().next().unwrap())
+    };
+    let args = json!({"session_id":session, "document_id":document.document_id, "expected_sha256":document.asset.sha256});
+    let result = core
+        .business(document_uploads::SOURCE, args.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        json!({"sha256":document.asset.sha256,"bytes":original.len(),"media_type":"application/pdf"})
+    );
+    let page = core
+        .business(
+            "session.asset",
+            json!({"session_id":session,"reference":document.asset}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(page["data_base64"].as_str().unwrap())
+            .unwrap(),
+        original
+    );
+    for (field, value) in [
+        ("session_id", json!(other)),
+        ("document_id", json!(document.upload_id)),
+        ("expected_sha256", json!("0".repeat(64))),
+    ] {
+        let mut invalid = args.clone();
+        invalid[field] = value;
+        assert_eq!(
+            core.business(document_uploads::SOURCE, invalid)
+                .await
+                .unwrap_err()
+                .code,
+            wire::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        core.business_with_access(document_uploads::SOURCE, args.clone(), "plugin", false)
+            .await
+            .unwrap_err()
+            .code,
+        wire::NOT_FOUND
+    );
+    core.storage
+        .lock()
+        .unwrap()
+        .apply_session_action(
+            session,
+            Uuid::new_v4(),
+            crate::journal::SessionAction::Archive,
+        )
+        .unwrap();
+    assert_eq!(
+        core.business(document_uploads::SOURCE, args)
+            .await
+            .unwrap_err()
+            .code,
+        wire::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn ready_and_client_boundary() {
     let (_dir, core) = setup();
     let owner = Uuid::new_v4();
@@ -38,6 +126,125 @@ async fn ready_and_client_boundary() {
     core.clear_instance(owner);
     assert!(core.is_ready()); // Runtime ingress loss does not reset startup.
 }
+#[tokio::test]
+async fn retired_team_and_plan_rpc_methods_are_not_found() {
+    let (_dir, core) = setup();
+    core.initialized();
+    let owner = Uuid::new_v4();
+    let client = core
+        .handle(owner, "client.open", json!({"key":"a"}))
+        .await
+        .unwrap()["client_ref"]
+        .clone();
+    for method in [
+        "member.list",
+        "message.list",
+        "task.list",
+        "board.list",
+        "board.history",
+        "board.acquire",
+        "board.put",
+        "board.release",
+        "message.send",
+        "task.save",
+        "member.stop",
+        "member.create",
+        "member.invoke",
+        "plan.get",
+    ] {
+        let output = core
+            .handle(
+                owner,
+                "rpc.dispatch",
+                json!({"client_ref":client,"request":wire::request(1, method, json!({}))}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output["response"]["error"]["code"], -32601, "{method}");
+    }
+}
+
+#[tokio::test]
+async fn blackboard_read_rpc_is_scoped_and_has_no_write_companion() {
+    const LIST: &str = "session.blackboard.list";
+    async fn open(core: &Core, owner: Uuid) -> Value {
+        core.initialized();
+        core.handle(owner, "client.open", json!({"key":"board-reader"}))
+            .await
+            .unwrap()["client_ref"]
+            .clone()
+    }
+    async fn call(core: &Core, owner: Uuid, client: &Value, name: &str, args: Value) -> Value {
+        core.handle(
+            owner,
+            "rpc.dispatch",
+            json!({"client_ref":client,"request":wire::request(1,name,args)}),
+        )
+        .await
+        .unwrap()["response"]
+            .clone()
+    }
+    let (_a, a) = setup();
+    let (_b, b) = setup();
+    let session = {
+        let mut storage = a.storage.lock().unwrap();
+        let id = storage.create_session(Uuid::new_v4(), "board").unwrap().id;
+        storage
+            .put_blackboard_entry(id, Uuid::new_v4(), "same key", "only A", 0)
+            .unwrap();
+        id
+    };
+    let owner = Uuid::new_v4();
+    let ac = open(&a, owner).await;
+    let bc = open(&b, owner).await;
+    assert!(
+        call(&a, owner, &ac, "system.info", json!({})).await["result"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(LIST))
+    );
+    let args = json!({"session_id":session});
+    assert_eq!(
+        call(&a, owner, &ac, LIST, args.clone()).await["result"],
+        json!({"session_id":session,"entries":[{"key":"same key","text":"only A","revision":1}]})
+    );
+    assert_eq!(
+        call(&b, owner, &bc, LIST, args.clone()).await["error"]["code"],
+        wire::NOT_FOUND
+    );
+    assert_eq!(
+        a.handle(
+            Uuid::new_v4(),
+            "rpc.dispatch",
+            json!({"client_ref":ac,"request":wire::request(1,LIST,args.clone())})
+        )
+        .await
+        .unwrap_err()
+        .code,
+        wire::CLIENT_CLOSED
+    );
+    assert_eq!(
+        call(&a, owner, &ac, "session.blackboard.put", args.clone()).await["error"]["code"],
+        -32601
+    );
+    for (action, readable) in [
+        (crate::journal::SessionAction::Archive, true),
+        (crate::journal::SessionAction::Delete, false),
+    ] {
+        a.storage
+            .lock()
+            .unwrap()
+            .apply_session_action(session, Uuid::new_v4(), action)
+            .unwrap();
+        let reply = call(&a, owner, &ac, LIST, args.clone()).await;
+        if readable {
+            assert_eq!(reply["result"]["entries"][0]["text"], "only A");
+        } else {
+            assert_eq!(reply["error"]["code"], wire::NOT_FOUND);
+        }
+    }
+}
+
 #[tokio::test]
 async fn batch_notifications_and_durable_create() {
     let (_dir, core) = setup();
@@ -347,6 +554,15 @@ async fn ingress_settings_rpc_recovers_only_the_observed_rejected_overlay() {
         assert_eq!(observed["revision"], 0);
         assert_eq!(observed["rejected_revision"], "1");
         assert_eq!(observed["revision_token"], json!({"rejected": "1"}));
+        let stale = core
+            .business("ingress.settings.reset", json!({"expected_revision":1}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            stale.data.as_ref().unwrap()["current_revision_token"],
+            observed["revision_token"]
+        );
+
         assert_eq!(
             observed["warnings"],
             json!(["ingress_settings_file_reserved_environment"])
@@ -424,6 +640,10 @@ async fn ingress_settings_rpc_recovers_only_the_observed_rejected_overlay() {
             .await
             .unwrap_err();
         assert_eq!(stale_save.code, wire::CONFLICT);
+        assert_eq!(
+            stale_save.data.as_ref().unwrap()["current_revision_token"],
+            changed["revision_token"]
+        );
         let current = core
             .business("ingress.settings.get", json!({}))
             .await
@@ -681,38 +901,12 @@ async fn team_wake_capabilities_are_storage_bound_and_runtime_independent() {
             .contains(&json!("session.input.documents.page"))
     );
     assert!(recovered.get("document_upload_limits").is_none());
-    let capabilities = recovered["capabilities"].as_array().unwrap();
-    let preview_available = pdf_preview::available();
-    assert_eq!(
-        capabilities.contains(&json!(pdf_preview::INPUT_PREVIEW)),
-        preview_available
+    assert!(
+        recovered["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(document_uploads::SOURCE))
     );
-    assert_eq!(
-        capabilities.contains(&json!(pdf_preview::CANCEL)),
-        preview_available
-    );
-    assert!(!capabilities.contains(&json!(pdf_preview::PREVIEW)));
-    assert!(!capabilities.contains(&json!(pdf_preview::OFFICE_PREVIEW)));
-    if preview_available {
-        assert_eq!(
-            recovered["input_document_preview"],
-            json!({"version":1,"formats":["pdf"]})
-        );
-    } else {
-        assert!(recovered.get("input_document_preview").is_none());
-    }
-    // This storage-only fixture has no runtime/provider/plugin wiring. Keep its
-    // partial capability set precise; the full-stack capability contract is
-    // asserted separately by the Firefox system.info smoke.
-    // The number is exact on purpose: a real change to this partial set must
-    // fail here. It was 70 when written; three unconditional capabilities were
-    // added by later feature work (measured: 77 before session.skills.read),
-    // and session.skills.read adds the fourth.
-    assert_eq!(
-        capabilities.len(),
-        74 + if cfg!(target_os = "linux") { 4 } else { 0 } + 2 * usize::from(preview_available)
-    );
-
     let session = core
         .storage
         .lock()

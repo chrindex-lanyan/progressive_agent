@@ -1,4 +1,4 @@
-//! Durable team/board/task/plan state. SQLite is the team business source of
+//! Durable team/board/task state. SQLite is the team business source of
 //! truth; member model output and opt-in tool-loop evidence are stored here.
 use super::*;
 use crate::team::*;
@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "team_delivery.rs"]
 mod delivery;
+
+const BOARD_PAGE_KEYS: usize = 64;
+const BOARD_PAGE_BYTES: usize = crate::wire::MAX_FRAME_BYTES / 2;
 
 const TEAM_SCHEMA: &str = "team schema is unavailable";
 const MAX_MEMBER_STEP_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -437,6 +440,28 @@ struct AdmissionRun {
     finished_at: Option<String>,
     late_outcome: Option<String>,
     late_at: Option<String>,
+    error_kind: Option<String>,
+    error_code: Option<String>,
+    http_status: Option<u16>,
+}
+
+impl AdmissionRun {
+    fn has_confirmed_rejection(&self, completion: &AdmissionCompletion) -> bool {
+        // Local failure settlement isn't proof of the remote outcome. Require
+        // matching durable evidence of a pre-send refusal or a 401, which
+        // explicitly says the request was not applied (RFC 9110 §15.5.2).
+        self.error_kind == completion.error_kind
+            && self.error_code == completion.error_code
+            && matches!(
+                (
+                    self.error_kind.as_deref(),
+                    self.error_code.as_deref(),
+                    self.http_status
+                ),
+                (Some("policy"), Some("model_admission_refused"), None)
+                    | (Some("http"), Some("http_status"), Some(401))
+            )
+    }
 }
 
 #[derive(Debug)]
@@ -455,6 +480,8 @@ struct AdmissionCompletion {
     run_id: String,
     task_id: Option<String>,
     status: String,
+    error_kind: Option<String>,
+    error_code: Option<String>,
 }
 
 fn push_reason(reasons: &mut Vec<&'static str>, reason: &'static str) {
@@ -655,7 +682,7 @@ fn pending_redispatch_reasons(
         let mut stmt = conn
             .prepare(
                 "SELECT id,member_id,task_id,dispatch_id,attempt,status,tools,input,finished_at,
-                        late_outcome,late_at
+                        late_outcome,late_at,error_kind,error_code,http_status
                  FROM team_member_runs
                  WHERE team_id=?1 AND task_id=?2
                  ORDER BY created_at,rowid,id",
@@ -675,6 +702,9 @@ fn pending_redispatch_reasons(
                     finished_at: row.get(8)?,
                     late_outcome: row.get(9)?,
                     late_at: row.get(10)?,
+                    error_kind: row.get(11)?,
+                    error_code: row.get(12)?,
+                    http_status: row.get(13)?,
                 })
             })
             .map_err(storage_error)?;
@@ -712,7 +742,8 @@ fn pending_redispatch_reasons(
     {
         let mut stmt = conn
             .prepare(
-                "SELECT completion.member_id,completion.run_id,completion.task_id,completion.status
+                "SELECT completion.member_id,completion.run_id,completion.task_id,completion.status,
+                        completion.error_kind,completion.error_code
                  FROM team_completions completion
                  WHERE completion.team_id=?1 AND (
                    completion.task_id=?2 OR completion.run_id IN (
@@ -730,6 +761,8 @@ fn pending_redispatch_reasons(
                     run_id: row.get(1)?,
                     task_id: row.get(2)?,
                     status: row.get(3)?,
+                    error_kind: row.get(4)?,
+                    error_code: row.get(5)?,
                 })
             })
             .map_err(storage_error)?;
@@ -790,6 +823,7 @@ fn pending_redispatch_reasons(
             || run.finished_at.is_none()
             || run.late_outcome.is_some()
             || run.late_at.is_some()
+            || (run.tools == 0 && !run.has_confirmed_rejection(completion))
         {
             unknown = true;
         }
@@ -900,61 +934,6 @@ fn board_history_row(row: &Row<'_>) -> rusqlite::Result<BoardHistoryEntry> {
         actor_member_id: optional_uuid_column(row, 6)?,
         operation: row.get(7)?,
         created_at: row.get(8)?,
-    })
-}
-
-struct OldPlanItem {
-    revision: u64,
-    status: String,
-    completed_at: Option<String>,
-    blocked_reason: Option<String>,
-    waiting_for: Option<String>,
-    unblock_condition: Option<String>,
-}
-
-struct PreparedPlanItem {
-    id: Uuid,
-    title: String,
-    detail: String,
-    status: String,
-    depends_on: Vec<Uuid>,
-    blocked_reason: Option<String>,
-    waiting_for: Option<String>,
-    unblock_condition: Option<String>,
-    completed_at: Option<String>,
-}
-
-/// Pending/in-progress nodes and legacy blocked rows missing a valid external
-/// blocker are actionable. A fully explained blocked node is real waiting, not
-/// work that should trigger a reminder.
-fn plan_item_actionable(
-    status: &str,
-    blocked_reason: Option<&str>,
-    waiting_for: Option<&str>,
-    unblock_condition: Option<&str>,
-) -> bool {
-    crate::team::plan_fields_actionable(status, blocked_reason, waiting_for, unblock_condition)
-}
-
-fn plan_item_row(row: &Row<'_>) -> rusqlite::Result<PlanItem> {
-    let depends: String = row.get(4)?;
-    let depends_on = serde_json::from_str(&depends).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error))
-    })?;
-    Ok(PlanItem {
-        id: uuid_column(row, 0)?,
-        title: row.get(1)?,
-        detail: row.get(2)?,
-        status: row.get(3)?,
-        depends_on,
-        revision: row.get(5)?,
-        order_index: row.get(6)?,
-        blocked_reason: row.get(7)?,
-        waiting_for: row.get(8)?,
-        unblock_condition: row.get(9)?,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
-        completed_at: row.get(12)?,
     })
 }
 
@@ -1623,7 +1602,7 @@ impl Storage {
                 .execute(
                     "UPDATE team_messages SET status='failed'
                  WHERE team_id=?1 AND member_id=?2 AND status='delivered'
-                   AND id IN (SELECT message_id FROM team_member_deliveries WHERE run_id IS NULL)",
+                   AND id IN (SELECT message_id FROM team_member_deliveries WHERE injected_at IS NULL)",
                     params![team.id.to_string(), member_id.to_string()],
                 )
                 .map_err(storage_error)?;
@@ -3291,42 +3270,123 @@ impl Storage {
     }
 
     pub fn board(&self, session: Uuid) -> std::result::Result<BoardView, RpcError> {
+        self.board_page(session, None)
+    }
+
+    /// Entries and active locks share a key cursor, including lock-only keys.
+    pub fn board_page(
+        &self,
+        session: Uuid,
+        after: Option<&str>,
+    ) -> std::result::Result<BoardView, RpcError> {
+        self.board_page_with_limit(session, after, crate::wire::MAX_FRAME_BYTES)
+    }
+
+    pub(crate) fn board_page_with_limit(
+        &self,
+        session: Uuid,
+        after: Option<&str>,
+        legacy_bytes: usize,
+    ) -> std::result::Result<BoardView, RpcError> {
+        if after.is_some_and(|key| !key.is_empty() && !valid_board_key(key)) {
+            return Err(RpcError::invalid_params("invalid board cursor"));
+        }
         self.get_session(session)?;
         let Some(team) = self.team(session)? else {
             return Ok(BoardView::default());
         };
-        let entries = {
-            let mut stmt = self
-                .db
-                .prepare(
-                    "SELECT id,team_id,key,text,relative_link,revision,created_by,created_at,updated_at
-                     FROM board_entries WHERE team_id=?1 ORDER BY key",
-                )
+        let team = team.id.to_string();
+        let now = now_timestamp();
+        if after.is_none() {
+            let full =
+                self.read_board_page(&team, "", &now, crate::wire::MAX_FRAME_BYTES, legacy_bytes)?;
+            if full.next_key.is_none() {
+                return Ok(full);
+            }
+        }
+        self.read_board_page(
+            &team,
+            after.unwrap_or(""),
+            &now,
+            BOARD_PAGE_KEYS,
+            BOARD_PAGE_BYTES.min(legacy_bytes.saturating_sub(2 * MAX_BOARD_KEY_BYTES + 16)),
+        )
+    }
+
+    fn read_board_page(
+        &self,
+        team: &str,
+        after: &str,
+        now: &str,
+        max_keys: usize,
+        max_bytes: usize,
+    ) -> std::result::Result<BoardView, RpcError> {
+        // Merge just the two key indexes; fetching bodies after paging avoids
+        // sorting dozens of maximum-size texts before the first row is consumed.
+        let mut keys = self.db.prepare(
+            "SELECT key FROM board_entries WHERE team_id=?1 AND key>?2
+             UNION SELECT entry_key FROM board_locks WHERE team_id=?1 AND entry_key>?2 AND expires_at>?3
+             ORDER BY 1 LIMIT ?4"
+        ).map_err(storage_error)?;
+        let mut entries = self
+            .db
+            .prepare(
+                "SELECT id,team_id,key,text,relative_link,revision,created_by,created_at,updated_at
+             FROM board_entries WHERE team_id=?1 AND key=?2",
+            )
+            .map_err(storage_error)?;
+        let mut locks = self
+            .db
+            .prepare(
+                "SELECT team_id,entry_key,mode,lock_token,owner_member_id,expires_at,created_at
+             FROM board_locks WHERE team_id=?1 AND entry_key=?2 AND expires_at>?3",
+            )
+            .map_err(storage_error)?;
+        let rows = keys
+            .query_map(params![team, after, now, max_keys + 1], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(storage_error)?;
+        let mut board = BoardView::default();
+        let mut used = br#"{"entries":[],"locks":[]}"#.len();
+        let mut last = None;
+        for (index, key) in rows.enumerate() {
+            let key = key.map_err(storage_error)?;
+            if index == max_keys {
+                board.next_key = last;
+                break;
+            }
+            let entry = entries
+                .query_row(params![team, key], board_entry_row)
+                .optional()
                 .map_err(storage_error)?;
-            let rows = stmt
-                .query_map([team.id.to_string()], board_entry_row)
+            let lock = locks
+                .query_row(params![team, key, now], board_lock_row)
+                .optional()
                 .map_err(storage_error)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(storage_error)?
-        };
-        let locks = {
-            let mut stmt = self
-                .db
-                .prepare(
-                    "SELECT team_id,entry_key,mode,lock_token,owner_member_id,expires_at,created_at
-                     FROM board_locks WHERE team_id=?1 AND expires_at>?2 ORDER BY entry_key",
-                )
-                .map_err(storage_error)?;
-            let rows = stmt
-                .query_map(
-                    params![team.id.to_string(), now_timestamp()],
-                    board_lock_row,
-                )
-                .map_err(storage_error)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(storage_error)?
-        };
-        Ok(BoardView { entries, locks })
+            if let Some(ref entry) = entry {
+                used += serde_json::to_vec(entry).map_err(storage_error)?.len()
+                    + usize::from(!board.entries.is_empty());
+            }
+            if let Some(ref lock) = lock {
+                used += serde_json::to_vec(lock).map_err(storage_error)?.len()
+                    + usize::from(!board.locks.is_empty());
+            }
+            if used > max_bytes {
+                if last.is_none() {
+                    return Err(RpcError::new(
+                        crate::wire::RESPONSE_TOO_LARGE,
+                        "board row exceeds the page byte limit",
+                    ));
+                }
+                board.next_key = last;
+                break;
+            }
+            board.entries.extend(entry);
+            board.locks.extend(lock);
+            last = Some(key);
+        }
+        Ok(board)
     }
 
     pub fn acquire_board_lock(
@@ -3617,337 +3677,124 @@ impl Storage {
         session: Uuid,
         key: &str,
     ) -> std::result::Result<Vec<BoardHistoryEntry>, RpcError> {
-        if !valid_board_key(key) {
-            return Err(RpcError::invalid_params("invalid board key"));
+        let page =
+            self.board_history_with_limit(session, key, None, None, crate::wire::MAX_FRAME_BYTES)?;
+        if page.next_revision.is_some() {
+            return Err(RpcError::invalid_params(
+                "board history requires paging; start with after_revision=0",
+            )
+            .with_data(json!({"code":"team_board_window_required","after_revision":0})));
         }
+        Ok(page.revisions)
+    }
+
+    pub fn board_history_page(
+        &self,
+        session: Uuid,
+        key: &str,
+        after: u64,
+    ) -> std::result::Result<BoardHistoryPage, RpcError> {
+        self.board_history_with_limit(
+            session,
+            key,
+            Some(after),
+            None,
+            crate::wire::MAX_FRAME_BYTES,
+        )
+    }
+
+    pub(crate) fn board_history_with_limit(
+        &self,
+        session: Uuid,
+        key: &str,
+        after: Option<u64>,
+        after_id: Option<Uuid>,
+        legacy_bytes: usize,
+    ) -> std::result::Result<BoardHistoryPage, RpcError> {
+        if !valid_board_key(key) || (after_id.is_some() && after.is_none()) {
+            return Err(RpcError::invalid_params("invalid board history cursor"));
+        }
+        let revision = i64::try_from(after.unwrap_or(0))
+            .map_err(|_| RpcError::invalid_params("invalid board revision cursor"))?;
         self.get_session(session)?;
         let Some(team) = self.team(session)? else {
-            return Ok(Vec::new());
+            return Ok(BoardHistoryPage::default());
         };
-        let mut stmt = self
-            .db
-            .prepare(
-                "SELECT id,team_id,entry_key,revision,text,relative_link,actor_member_id,operation,created_at
-                 FROM board_history WHERE team_id=?1 AND entry_key=?2 ORDER BY revision,rowid",
-            )
-            .map_err(storage_error)?;
-        let rows = stmt
-            .query_map(params![team.id.to_string(), key], board_history_row)
-            .map_err(storage_error)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage_error)
-    }
-
-    pub fn plan(&self, session: Uuid) -> std::result::Result<Plan, RpcError> {
-        self.get_session(session)?;
-        let metadata = self
-            .db
-            .query_row(
-                "SELECT revision,reminder_interval_sec,last_reminded_at,last_checked_turn_id
-                 FROM session_plans WHERE session_id=?1",
-                [session.to_string()],
-                |row| {
-                    Ok((
-                        row.get::<_, u64>(0)?,
-                        row.get::<_, u64>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(storage_error)?;
-        let (revision, reminder_interval_sec, last_reminded_at, last_checked_turn_id) = metadata
-            .unwrap_or((
-                0,
-                crate::team::DEFAULT_PLAN_REMINDER_INTERVAL_SEC,
-                None,
-                None,
-            ));
-        let mut stmt = self
-            .db
-            .prepare(
-                "SELECT id,title,detail,status,depends_on_json,revision,order_index,
-                        blocked_reason,waiting_for,unblock_condition,created_at,updated_at,completed_at
-                 FROM plan_items WHERE session_id=?1 ORDER BY order_index,rowid",
-            )
-            .map_err(storage_error)?;
-        let rows = stmt
-            .query_map([session.to_string()], plan_item_row)
-            .map_err(storage_error)?;
-        let items = rows
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage_error)?;
-        Ok(Plan {
-            session_id: session,
-            revision,
-            reminder_interval_sec,
-            last_reminded_at,
-            last_checked_turn_id,
-            items,
-        })
-    }
-
-    /// Replace the leader's personal plan. This table is intentionally disjoint
-    /// from team tasks and never participates in team dispatch.
-    pub fn set_plan(
-        &mut self,
-        session: Uuid,
-        expected_revision: Option<u64>,
-        items: &[PlanItemInput],
-    ) -> std::result::Result<Plan, RpcError> {
-        if items.len() > MAX_PLAN_ITEMS {
-            return Err(RpcError::invalid_params("too many plan items"));
-        }
-        self.require_active(session)?;
-        let now = now_timestamp();
-        let mut old_revisions: BTreeMap<Uuid, u64> = BTreeMap::new();
-        let mut old_items: BTreeMap<Uuid, OldPlanItem> = BTreeMap::new();
-        {
-            let mut stmt = self
-                .db
-                .prepare(
-                    "SELECT id,revision,status,completed_at,
-                            blocked_reason,waiting_for,unblock_condition
-                     FROM plan_items WHERE session_id=?1",
-                )
-                .map_err(storage_error)?;
-            let rows = stmt
-                .query_map([session.to_string()], |row| {
-                    Ok((
-                        uuid_column(row, 0)?,
-                        OldPlanItem {
-                            revision: row.get(1)?,
-                            status: row.get(2)?,
-                            completed_at: row.get(3)?,
-                            blocked_reason: row.get(4)?,
-                            waiting_for: row.get(5)?,
-                            unblock_condition: row.get(6)?,
-                        },
-                    ))
-                })
-                .map_err(storage_error)?;
-            for row in rows {
-                let (id, old) = row.map_err(storage_error)?;
-                old_revisions.insert(id, old.revision);
-                old_items.insert(id, old);
-            }
-        }
-        let old_actionable = old_items.values().any(|item| {
-            plan_item_actionable(
-                &item.status,
-                item.blocked_reason.as_deref(),
-                item.waiting_for.as_deref(),
-                item.unblock_condition.as_deref(),
-            )
-        });
-        let mut ids = BTreeSet::new();
-        let mut prepared: Vec<PreparedPlanItem> = Vec::with_capacity(items.len());
-        for item in items {
-            if !valid_plan_title(&item.title) {
-                return Err(RpcError::invalid_params(
-                    "plan item title must be 1..512 trimmed printable bytes",
-                ));
-            }
-            if !crate::team::valid_plan_detail(&item.detail) {
-                return Err(RpcError::invalid_params(
-                    "plan item detail is too long or contains a control character",
-                ));
-            }
-            let status = item.status.as_deref().unwrap_or("pending");
-            if !valid_plan_status(status) {
-                return Err(RpcError::invalid_params("unsupported plan item status"));
-            }
-            let id = item.id.unwrap_or_else(Uuid::new_v4);
-            if id.is_nil() || !ids.insert(id) {
-                return Err(RpcError::invalid_params(
-                    "plan item ids must be non-nil and unique",
-                ));
-            }
-            if item.depends_on.len() > MAX_PLAN_DEPENDENCIES {
-                return Err(RpcError::invalid_params("too many plan dependencies"));
-            }
-            let (blocked_reason, waiting_for, unblock_condition) = if status == "blocked" {
-                match (
-                    item.blocked_reason.as_deref(),
-                    item.waiting_for.as_deref(),
-                    item.unblock_condition.as_deref(),
-                ) {
-                    (Some(reason), Some(waiting), Some(unblock))
-                        if crate::team::valid_plan_blocked_value(reason)
-                            && crate::team::valid_plan_blocked_value(waiting)
-                            && crate::team::valid_plan_blocked_value(unblock) =>
-                    {
-                        (
-                            Some(reason.to_owned()),
-                            Some(waiting.to_owned()),
-                            Some(unblock.to_owned()),
-                        )
-                    }
-                    _ => {
-                        return Err(RpcError::invalid_params(
-                            "blocked plan item requires nonempty blocked_reason, waiting_for and unblock_condition",
-                        ));
-                    }
-                }
-            } else {
-                (None, None, None)
-            };
-            if let Some(other) = self
-                .db
-                .query_row(
-                    "SELECT session_id FROM plan_items WHERE id=?1",
-                    [id.to_string()],
-                    |row| uuid_column(row, 0),
-                )
-                .optional()
-                .map_err(storage_error)?
-                && other != session
-            {
-                return Err(RpcError::new(
-                    CONFLICT,
-                    "plan item id belongs to another session",
-                ));
-            }
-            let completed_at = if status == "done" {
-                match old_items.get(&id) {
-                    Some(old) if old.status == "done" => old.completed_at.clone(),
-                    _ => Some(now.clone()),
-                }
-            } else {
-                None
-            };
-            prepared.push(PreparedPlanItem {
-                id,
-                title: item.title.clone(),
-                detail: item.detail.clone(),
-                status: status.to_owned(),
-                depends_on: item.depends_on.clone(),
-                blocked_reason,
-                waiting_for,
-                unblock_condition,
-                completed_at,
-            });
-        }
-        let mut edges: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
-        for item in &prepared {
-            let mut seen = BTreeSet::new();
-            for dependency in &item.depends_on {
-                if !ids.contains(dependency) || *dependency == item.id || !seen.insert(*dependency)
-                {
-                    return Err(RpcError::invalid_params(
-                        "plan dependencies must reference unique items in this plan",
-                    ));
-                }
-            }
-            edges.insert(item.id, item.depends_on.clone());
-        }
-        if !crate::team::acyclic(&ids, &edges) {
-            return Err(RpcError::invalid_params(
-                "plan dependencies must be acyclic",
-            ));
-        }
-        let current = self
-            .db
-            .query_row(
-                "SELECT revision,last_reminded_at,last_checked_turn_id
-                 FROM session_plans WHERE session_id=?1",
-                [session.to_string()],
-                |row| {
-                    Ok((
-                        row.get::<_, u64>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(storage_error)?;
-        let current_revision = current.as_ref().map_or(0, |row| row.0);
-        let old_last_reminded = current.as_ref().and_then(|row| row.1.clone());
-        if let Some(expected) = expected_revision
-            && expected != current_revision
-        {
-            return Err(
-                RpcError::new(CONFLICT, "plan revision mismatch").with_data(json!({
-                    "current_revision": current_revision,
-                })),
-            );
-        }
-        let next_revision = current_revision + 1;
-        let new_actionable = prepared.iter().any(|item| {
-            plan_item_actionable(
-                &item.status,
-                item.blocked_reason.as_deref(),
-                item.waiting_for.as_deref(),
-                item.unblock_condition.as_deref(),
-            )
-        });
-        // Entering actionable from a non-actionable plan (empty, all done, or
-        // only fully explained blocked nodes) resets the baseline. Continuing
-        // an already-actionable plan keeps the existing baseline. A
-        // non-actionable plan preserves the old value for the next decision.
-        let next_last_reminded = if new_actionable {
-            if old_actionable {
-                old_last_reminded.or_else(|| Some(now.clone()))
-            } else {
-                Some(now.clone())
-            }
+        let team = team.id.to_string();
+        let rowid = if let Some(id) = after_id {
+            self.db.query_row(
+                "SELECT rowid FROM board_history WHERE id=?1 AND team_id=?2 AND entry_key=?3 AND revision=?4",
+                params![id.to_string(), team, key, revision], |row| row.get::<_, i64>(0),
+            ).optional().map_err(storage_error)?
+             .ok_or_else(|| RpcError::invalid_params("board history cursor does not match this revision"))?
+        } else if revision == 0 {
+            i64::MIN
         } else {
-            old_last_reminded
+            // Clients using only a revision ask for strictly later revisions.
+            i64::MAX
         };
-        let result = (|| {
-            let tx = self.db.transaction().map_err(storage_error)?;
-            tx.execute(
-                "INSERT INTO session_plans(session_id,revision,reminder_interval_sec,last_reminded_at,last_checked_turn_id)
-                 VALUES (?1,?2,600,?3,NULL)
-                 ON CONFLICT(session_id) DO UPDATE SET
-                    revision=excluded.revision,
-                    last_reminded_at=excluded.last_reminded_at",
-                params![
-                    session.to_string(),
-                    i64::try_from(next_revision).unwrap_or(0),
-                    next_last_reminded
-                ],
-            )
-            .map_err(storage_error)?;
-            tx.execute(
-                "DELETE FROM plan_items WHERE session_id=?1",
-                [session.to_string()],
-            )
-            .map_err(storage_error)?;
-            for (index, item) in prepared.iter().enumerate() {
-                let revision = old_revisions
-                    .get(&item.id)
-                    .map(|revision| revision + 1)
-                    .unwrap_or(1);
-                let depends = serde_json::to_string(&item.depends_on).map_err(storage_error)?;
-                tx.execute(
-                    "INSERT INTO plan_items(id,session_id,title,detail,status,depends_on_json,revision,order_index,
-                        blocked_reason,waiting_for,unblock_condition,created_at,updated_at,completed_at)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13)",
-                    params![
-                        item.id.to_string(),
-                        session.to_string(),
-                        item.title,
-                        item.detail,
-                        item.status,
-                        depends,
-                        i64::try_from(revision).unwrap_or(0),
-                        i64::try_from(index).unwrap_or(0),
-                        item.blocked_reason.as_deref(),
-                        item.waiting_for.as_deref(),
-                        item.unblock_condition.as_deref(),
-                        now,
-                        item.completed_at.as_deref()
-                    ],
-                )
-                .map_err(storage_error)?;
+        if after.is_none() {
+            let full = self.read_board_history(
+                &team,
+                key,
+                (revision, rowid),
+                crate::wire::MAX_FRAME_BYTES,
+                legacy_bytes,
+            )?;
+            if full.next_revision.is_none() {
+                return Ok(full);
             }
-            tx.commit().map_err(storage_error)?;
-            self.plan(session)
-        })();
-        self.business_result(result)
+        }
+        self.read_board_history(
+            &team,
+            key,
+            (revision, rowid),
+            BOARD_PAGE_KEYS,
+            BOARD_PAGE_BYTES.min(legacy_bytes.saturating_sub(112)),
+        )
+    }
+
+    fn read_board_history(
+        &self,
+        team: &str,
+        key: &str,
+        cursor: (i64, i64),
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> std::result::Result<BoardHistoryPage, RpcError> {
+        let mut stmt = self.db.prepare(
+            "SELECT id,team_id,entry_key,revision,text,relative_link,actor_member_id,operation,created_at
+             FROM board_history WHERE team_id=?1 AND entry_key=?2 AND (revision,rowid)>(?3,?4)
+             ORDER BY revision,rowid LIMIT ?5"
+        ).map_err(storage_error)?;
+        let rows = stmt
+            .query_map(
+                params![team, key, cursor.0, cursor.1, max_rows + 1],
+                board_history_row,
+            )
+            .map_err(storage_error)?;
+        let mut page = BoardHistoryPage::default();
+        let mut used = 2; // Array brackets in the original response.
+        for row in rows {
+            let revision = row.map_err(storage_error)?;
+            used += serde_json::to_vec(&revision).map_err(storage_error)?.len()
+                + usize::from(!page.revisions.is_empty());
+            if page.revisions.len() == max_rows || used > max_bytes {
+                let last = page.revisions.last().ok_or_else(|| {
+                    RpcError::new(
+                        crate::wire::RESPONSE_TOO_LARGE,
+                        "board revision exceeds the page byte limit",
+                    )
+                })?;
+                page.next_revision = Some(last.revision);
+                if revision.revision == last.revision {
+                    page.next_id = Some(last.id);
+                }
+                break;
+            }
+            page.revisions.push(revision);
+        }
+        Ok(page)
     }
 
     pub fn start_member_run(
@@ -7314,8 +7161,8 @@ impl Storage {
         )
     }
 
-    /// Check task-specific capabilities while scanning all idle workers for the
-    /// same ready task, before spending any dispatch attempt.
+    /// Check task-specific capabilities while scanning idle workers for the
+    /// same ready task. Callbacks used while holding storage must be pure.
     pub fn auto_dispatch_candidate_excluding_checked_for_task(
         &self,
         session: Uuid,
@@ -7323,24 +7170,42 @@ impl Storage {
         excluded_task_ids: &BTreeSet<Uuid>,
         selection_supported: &dyn Fn(&ModelSelection, bool) -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<AutoDispatchDecision, RpcError> {
+        let Some(choices) =
+            self.auto_dispatch_choices(session, default_selection, excluded_task_ids)?
+        else {
+            return Ok(AutoDispatchDecision::default());
+        };
+        choices.select(selection_supported, |member| {
+            self.member_history(session, member)
+        })
+    }
+
+    /// Snapshot the next ready task and its ordered idle workers. This read
+    /// does not consult credentials, construct clients, or admit a dispatch.
+    pub(crate) fn auto_dispatch_choices(
+        &self,
+        session: Uuid,
+        default_selection: Option<&ModelSelection>,
+        excluded_task_ids: &BTreeSet<Uuid>,
+    ) -> std::result::Result<Option<AutoDispatchChoices>, RpcError> {
         self.require_active(session)?;
         // A workspace restore preserves explicit stop/review/budget pause controls.
         // Stale coordinator notifications must not revive queued member work or
         // burn task retries against guaranteed admission refusals.
         let controls = self.controls(session)?;
         if controls.user_stopped || controls.budget_exhausted || controls.needs_review {
-            return Ok(AutoDispatchDecision::default());
+            return Ok(None);
         }
         let Some(team) = self.team(session)? else {
-            return Ok(AutoDispatchDecision::default());
+            return Ok(None);
         };
         let tasks = self.tasks(session)?;
         if tasks.is_empty() {
-            return Ok(AutoDispatchDecision::default());
+            return Ok(None);
         }
         let members = self.members(session)?;
         if members.is_empty() {
-            return Ok(AutoDispatchDecision::default());
+            return Ok(None);
         }
         let mut unsafe_pending = BTreeSet::new();
         for task in &tasks {
@@ -7501,7 +7366,7 @@ impl Storage {
             .collect();
         let Some(task_view) = crate::team_dispatch::next_ready_task(&task_views, &member_views)
         else {
-            return Ok(AutoDispatchDecision::default());
+            return Ok(None);
         };
         let task_index = task_views
             .iter()
@@ -7509,71 +7374,25 @@ impl Storage {
             .ok_or_else(|| storage_error(TEAM_SCHEMA))?;
         let task = tasks[task_index].clone();
         let session_selection = self.session_metadata(session)?.selection;
-        let mut selected_member = None;
-        let mut skipped = Vec::new();
-        for (index, view) in member_views.iter().enumerate() {
-            if view.role != crate::team_dispatch::MemberRole::Worker
-                || view.status != crate::team_dispatch::MemberStatus::Idle
-                || view.active_run_id.is_some()
-            {
-                continue;
-            }
-            let Some(selection) = members[index]
-                .model_selection
-                .clone()
-                .or_else(|| session_selection.clone())
-                .or_else(|| default_selection.cloned())
-            else {
-                continue;
-            };
-            // Shape and catalog checks are separate on purpose: the first one
-            // is storage's bounded identity rule, the second one is the live
-            // runtime catalog supplied by the caller. Either rejection skips
-            // this worker before any dispatch/run/attempt row exists.
-            if let Err(error) = validate_selection(&selection) {
-                skipped.push(AutoDispatchSkip {
-                    member_id: members[index].id,
-                    selection,
-                    reason: skipped_selection_reason(&error),
-                });
-                continue;
-            }
-            if let Err(error) = selection_supported(&selection, task.tools) {
-                skipped.push(AutoDispatchSkip {
-                    member_id: members[index].id,
-                    selection,
-                    reason: skipped_selection_reason(&error),
-                });
-                continue;
-            }
-            selected_member = Some((index, selection));
-            break;
-        }
-        let Some((member_index, selection)) = selected_member else {
-            return Ok(AutoDispatchDecision {
-                task_id: Some(task.id),
-                candidate: None,
-                skipped,
-            });
-        };
-        let member = members[member_index].clone();
-        let input = task_input(&task.subject, &task.description);
-        if !valid_message(&input) {
-            return Err(RpcError::invalid_params("team task input is too large"));
-        }
-        let history = self.member_history(session, member.id)?;
-        Ok(AutoDispatchDecision {
-            task_id: Some(task.id),
-            candidate: Some(AutoDispatchCandidate {
-                tools: task.tools,
-                task,
-                member,
-                selection,
-                input,
-                history,
-            }),
-            skipped,
-        })
+        let workers = members
+            .into_iter()
+            .zip(member_views)
+            .filter_map(|(member, view)| {
+                if view.role != crate::team_dispatch::MemberRole::Worker
+                    || view.status != crate::team_dispatch::MemberStatus::Idle
+                    || view.active_run_id.is_some()
+                {
+                    return None;
+                }
+                let selection = member
+                    .model_selection
+                    .clone()
+                    .or_else(|| session_selection.clone())
+                    .or_else(|| default_selection.cloned())?;
+                Some((member, selection))
+            })
+            .collect();
+        Ok(Some(AutoDispatchChoices { task, workers }))
     }
 
     /// Legacy auto-dispatch entry point. It stays single-turn for legacy tasks;
@@ -7636,8 +7455,8 @@ impl Storage {
     /// Persists one automatic attempt. The caller must already have resolved
     /// `selection` against the live runtime catalog: storage only enforces the
     /// bounded identity shape here, because the catalog and credentials are
-    /// runtime-owned. The coordinator validates candidate and pre-dispatch
-    /// selections through `auto_dispatch_candidate_excluding_checked`.
+    /// runtime-owned. The coordinator checks the owned choices off-lock and
+    /// rechecks the selected model before calling this admission path.
     #[allow(clippy::too_many_arguments)]
     fn dispatch_auto_task_inner(
         &mut self,
@@ -8621,6 +8440,7 @@ impl Storage {
             active_runs,
             recent_completions: completion_views,
             recent_tools,
+            recent_dispatch_skips: Vec::new(),
         })
     }
 
@@ -8664,9 +8484,14 @@ impl Storage {
     }
 
     pub fn team_mode(&self, session: Uuid) -> std::result::Result<bool, RpcError> {
-        self.get_session(session)?;
-        let history = self.verified_journal(session).map_err(storage_error)?;
-        self.team_mode_from_history(session, &history)
+        let mut latest = None;
+        self.visit_observed_journal(session, |event| {
+            if event.kind == MODE_EVENT {
+                latest = Some(event.clone());
+            }
+            Ok(())
+        })?;
+        self.team_mode_from_history(session, latest.as_slice())
     }
 
     /// The caller has already verified this session journal under the Store lock.
@@ -8731,6 +8556,14 @@ impl Storage {
     }
 
     pub fn team_view(&self, session: Uuid) -> std::result::Result<TeamView, RpcError> {
+        self.team_view_with_board_window(session, false)
+    }
+
+    pub(crate) fn team_view_with_board_window(
+        &self,
+        session: Uuid,
+        board_window: bool,
+    ) -> std::result::Result<TeamView, RpcError> {
         let team = self.team(session)?;
         let members = self.members(session)?;
         let leader = team
@@ -8754,7 +8587,7 @@ impl Storage {
             leader,
             members,
             tasks: self.tasks(session)?,
-            board: self.board(session)?,
+            board: self.board_page(session, board_window.then_some(""))?,
             plan: self.plan(session)?,
             capabilities: TeamCapabilities::default(),
             activity: self.team_activity(session)?,
@@ -8762,102 +8595,57 @@ impl Storage {
     }
 }
 
-impl Storage {
-    /// Independent reminder interval CAS. Only the interval and (when entering
-    /// actionable with no baseline) the baseline time may change; plan revision,
-    /// nodes and tasknode audit events are untouched.
-    pub fn configure_plan_reminder(
-        &mut self,
-        session: Uuid,
-        interval_sec: u64,
-        expected_interval_sec: u64,
-    ) -> std::result::Result<crate::team::Plan, RpcError> {
-        self.require_active(session)?;
-        if !(crate::team::MIN_PLAN_REMINDER_INTERVAL_SEC
-            ..=crate::team::MAX_PLAN_REMINDER_INTERVAL_SEC)
-            .contains(&interval_sec)
-            || !(crate::team::MIN_PLAN_REMINDER_INTERVAL_SEC
-                ..=crate::team::MAX_PLAN_REMINDER_INTERVAL_SEC)
-                .contains(&expected_interval_sec)
-        {
-            return Err(RpcError::invalid_params(
-                "reminder interval must be 60..86400 seconds",
-            ));
-        }
-        let plan = self.plan(session)?;
-        if plan.reminder_interval_sec != expected_interval_sec {
-            return Err(
-                RpcError::new(CONFLICT, "reminder interval mismatch").with_data(json!({
-                    "current_interval_sec": plan.reminder_interval_sec,
-                })),
-            );
-        }
-        let actionable = crate::team::plan_actionable(&plan.items);
-        let baseline = if actionable && plan.last_reminded_at.is_none() {
-            Some(now_timestamp())
-        } else {
-            None
-        };
-        let result = (|| {
-            let tx = self.db.transaction().map_err(storage_error)?;
-            let exists: bool = tx
-                .query_row(
-                    "SELECT 1 FROM session_plans WHERE session_id=?1",
-                    [session.to_string()],
-                    |_| Ok(true),
-                )
-                .optional()
-                .map_err(storage_error)?
-                .unwrap_or(false);
-            if exists {
-                tx.execute(
-                    "UPDATE session_plans
-                     SET reminder_interval_sec=?1,
-                         last_reminded_at=COALESCE(last_reminded_at,?2)
-                     WHERE session_id=?3",
-                    params![
-                        i64::try_from(interval_sec).unwrap_or(i64::MAX),
-                        baseline.as_deref(),
-                        session.to_string()
-                    ],
-                )
-                .map_err(storage_error)?;
-            } else {
-                tx.execute(
-                    "INSERT INTO session_plans(session_id,revision,reminder_interval_sec,last_reminded_at,last_checked_turn_id)
-                     VALUES (?1,0,?2,?3,NULL)",
-                    params![
-                        session.to_string(),
-                        i64::try_from(interval_sec).unwrap_or(i64::MAX),
-                        baseline.as_deref()
-                    ],
-                )
-                .map_err(storage_error)?;
-            }
-            tx.commit().map_err(storage_error)?;
-            Ok(())
-        })();
-        self.business_result(result)?;
-        self.plan(session)
-    }
+/// Owned selection inputs so the coordinator can probe models after releasing
+/// the storage mutex. The dispatch transaction still rechecks admission.
+pub(crate) struct AutoDispatchChoices {
+    task: TeamTask,
+    workers: Vec<(TeamMember, ModelSelection)>,
 }
 
-#[cfg(test)]
-impl Storage {
-    pub fn set_plan_last_reminded_for_test(
-        &mut self,
-        session: Uuid,
-        value: Option<&str>,
-    ) -> std::result::Result<(), RpcError> {
-        self.db
-            .execute(
-                "INSERT INTO session_plans(session_id,revision,reminder_interval_sec,last_reminded_at,last_checked_turn_id)
-                 VALUES (?1,0,600,?2,NULL)
-                 ON CONFLICT(session_id) DO UPDATE SET last_reminded_at=excluded.last_reminded_at",
-                params![session.to_string(), value],
-            )
-            .map_err(storage_error)
-            .map(|_| ())
+impl AutoDispatchChoices {
+    pub(crate) fn select(
+        self,
+        selection_supported: &dyn Fn(&ModelSelection, bool) -> std::result::Result<(), RpcError>,
+        member_history: impl FnOnce(Uuid) -> std::result::Result<Vec<TeamMessage>, RpcError>,
+    ) -> std::result::Result<AutoDispatchDecision, RpcError> {
+        let Self { task, workers } = self;
+        let mut skipped = Vec::new();
+        for (member, selection) in workers {
+            // Shape and catalog/credential checks are separate. Either rejection
+            // skips this worker before any dispatch, run or attempt is written.
+            if let Err(error) = validate_selection(&selection)
+                .and_then(|()| selection_supported(&selection, task.tools))
+            {
+                skipped.push(AutoDispatchSkip {
+                    member_id: member.id,
+                    selection,
+                    reason: skipped_selection_reason(&error),
+                });
+                continue;
+            }
+            let input = task_input(&task.subject, &task.description);
+            if !valid_message(&input) {
+                return Err(RpcError::invalid_params("team task input is too large"));
+            }
+            let history = member_history(member.id)?;
+            return Ok(AutoDispatchDecision {
+                task_id: Some(task.id),
+                candidate: Some(AutoDispatchCandidate {
+                    tools: task.tools,
+                    task,
+                    member,
+                    selection,
+                    input,
+                    history,
+                }),
+                skipped,
+            });
+        }
+        Ok(AutoDispatchDecision {
+            task_id: Some(task.id),
+            candidate: None,
+            skipped,
+        })
     }
 }
 

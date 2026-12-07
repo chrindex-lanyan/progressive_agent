@@ -81,7 +81,7 @@ fn workbench_pin_allows_private_and_reserved_paths_but_not_a_retarget() {
     candidate.providers.get_mut("alpha").unwrap().api_key_file = path.to_str().unwrap().into();
     let mut settings = ProviderSettings::new(&data, candidate.clone());
     settings
-        .pin_workbench_credentials(&[path.clone(), previous.join("reserved-fixture")], None)
+        .pin_workbench_credentials(&[(path.clone(), previous.join("reserved-fixture"))], None)
         .unwrap();
     assert!(settings.check_workbench_credentials(&candidate).is_ok());
     fs::remove_file(&alias).unwrap();
@@ -191,6 +191,7 @@ fn load_downgrades_only_valid_legacy_search_allow_without_rewriting() {
     let bytes = serde_json::to_vec(&legacy).unwrap();
     private_file(&settings.path(), &bytes);
     let revision = settings.revision().unwrap();
+    assert_eq!(revision, format!("{:x}", Sha256::digest(&bytes)));
     let mut loaded = settings.load().unwrap().unwrap();
     loaded.validate().unwrap();
     assert!(loaded.providers["search"].web_search_policy.is_none());
@@ -310,6 +311,27 @@ fn save_is_private_atomic_and_round_trips_exactly() {
 
     // No temporary publication survives a successful write.
     let entries: Vec<_> = std::fs::read_dir(&data)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from(SETTINGS_FILE)]);
+}
+
+#[test]
+fn failed_catalog_rename_leaves_the_target_and_no_temporary_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    private_dir(&data);
+    let settings = ProviderSettings::new(&data, catalog());
+    // A directory at this path makes rename fail before publication.
+    fs::create_dir(settings.path()).unwrap();
+    let sentinel = settings.path().join("untouched");
+    fs::write(&sentinel, b"retained").unwrap();
+
+    let error = settings.save_revision(&catalog()).unwrap_err();
+    assert_eq!(error.kind(), "write_failed");
+    assert_eq!(fs::read(sentinel).unwrap(), b"retained");
+    let entries: Vec<_> = fs::read_dir(&data)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();

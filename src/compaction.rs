@@ -1753,6 +1753,21 @@ pub fn input_limit_bytes(
         .min(window_tokens.saturating_sub(256))
 }
 
+/// Conservative body-byte admission limit for the **main** request. A UTF-8
+/// text body has at least one byte per token, so `body + output + 256 <= window`
+/// is a tokenizer-independent upper bound; the operator cap limits input only,
+/// so the output reserve is taken from the model window, not from the cap.
+pub(crate) fn main_input_limit_bytes(window: u32, output: u32, cap: Option<usize>) -> usize {
+    let cap_limit = cap
+        .map(|cap| cap.min(window as usize) as u64)
+        .unwrap_or(u64::from(window))
+        .saturating_sub(256);
+    let window_limit = u64::from(window)
+        .saturating_sub(u64::from(output))
+        .saturating_sub(256);
+    cap_limit.min(window_limit) as usize
+}
+
 /// After a validated L2 reduction only, let the provider arbitrate small
 /// overruns of the local byte proxy. This is NOT a token estimator. The
 /// operator cap (including its 256 margin) is unchanged, and a separate

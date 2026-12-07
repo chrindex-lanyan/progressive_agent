@@ -851,20 +851,17 @@ impl RuntimeService {
     }
 
     fn gate_failure(step: &Step, body_bytes: usize) -> Option<GateFailure> {
-        let input = body_bytes.saturating_add(256);
         let window = step.model.capabilities.context_window;
-        if input > step.settings.effective_input_budget(window) {
-            if step
-                .settings
-                .context_budget_tokens
-                .is_some_and(|cap| input > cap)
-            {
-                Some(GateFailure::Budget)
-            } else {
-                Some(GateFailure::Window)
-            }
+        let output = step.model.config.max_output_tokens;
+        let cap = step.settings.context_budget_tokens;
+        let limit = crate::compaction::main_input_limit_bytes(window, output, cap);
+        if body_bytes <= limit {
+            return None;
+        }
+        if cap.is_some_and(|cap| body_bytes.saturating_add(256) > cap) {
+            Some(GateFailure::Budget)
         } else {
-            None
+            Some(GateFailure::Window)
         }
     }
 
@@ -1055,7 +1052,9 @@ impl RuntimeService {
             "before_estimate_tokens": estimate as u64,
             "pressure_input_tokens": crate::compaction::pressure_input_tokens(body_bytes),
             "pressure_threshold_tokens": threshold,
-            "input_estimate_tokens": body_bytes.saturating_add(256) as u64,
+            "input_estimate_tokens": body_bytes
+                .saturating_add(step.model.config.max_output_tokens as usize)
+                .saturating_add(256) as u64,
             "input_budget_tokens": step.settings.effective_input_budget(step.model.capabilities.context_window) as u64,
             "model_input_window_tokens": step.model.capabilities.context_window,
             "l1": {"applied": 0, "candidates": 0},
@@ -1404,16 +1403,25 @@ impl RuntimeService {
         let Some(failure) = Self::gate_failure(step, after) else {
             return Ok(None);
         };
+        let window = step.model.capabilities.context_window;
+        let output = step.model.config.max_output_tokens;
         let explicit_input_cap = step.settings.context_budget_tokens.map(|cap| cap as u64);
-        let limit = crate::compaction::l2_window_fallback_limit(
-            u64::from(step.model.capabilities.context_window),
-            explicit_input_cap,
-        );
+        let fallback_limit =
+            crate::compaction::l2_window_fallback_limit(u64::from(window), explicit_input_cap);
+        // The 1% fallback only covers the byte-proxy/token-count gap. It cannot
+        // also absorb a material output reserve: if output alone exceeds that
+        // margin, a provider-window fallback would publish a request that is
+        // over the declared context rather than merely over the local byte
+        // estimate. Tiny legacy reserves keep the old provider-arbitration
+        // behavior; small-context models with a 64K output reserve do not.
+        let fallback_margin = u64::from(window / 100).min(16 * 1024);
+        let output_fits_fallback = u64::from(output).saturating_add(256) <= fallback_margin;
         if failure == GateFailure::Window
             && step.model.capabilities.context_window_source
                 == crate::providers::catalog::ContextWindowSource::Declared
             && after < before
-            && after as u64 <= limit
+            && after as u64 <= fallback_limit
+            && output_fits_fallback
         {
             Ok(Some(crate::compaction::L2WindowFallback {
                 explicit_input_cap,

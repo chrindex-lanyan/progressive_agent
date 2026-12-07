@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 文档状态 | 现行实现说明，对应 HEAD `8fd4dd2` 的 A/B/C1/C2 行为与 D 的评估结论。 |
+| 文档状态 | 现行实现说明，对应 A/B/C1/C2、小窗口输出预留修复与 D 的评估结论。 |
 | 适用范围 | 主会话在发送前因硬预算、窗口或软压力触发的自动压缩，以及显式 `/compact`。 |
 | 实现位置 | [`src/compaction.rs`](../../src/compaction.rs) 负责计划、覆盖、预算与校验；[`src/runtime/turn.rs`](../../src/runtime/turn.rs) 负责 Step 内冻结、摘要请求、重测、准入与快照发布。 |
 | 相关文档 | [上下文治理设计](../design/context-governance-20261031.md#l2-compact)、[会话交互与预算](sessions.md#metrics)、[验证基线](validation.md)。 |
@@ -221,10 +221,10 @@ L2Extension {
 主请求的硬门是：
 
 ```text
-body_bytes + 256 <= effective_input_budget
+body_bytes + O + 256 <= min(context_budget_tokens, context_window)
 ```
 
-它不减去输出预留 `O`。运行时另有一个用于压力提示和审计的估算：
+其中 `O` 是冻结请求的 `max_output_tokens`。UTF-8 文本的 token 数不超过字节数，因此这个字节上界对 tokenizer 是保守安全的；`context_budget_tokens` 是输入上限，输出预留从模型窗口中扣除。旧版本的 `body_bytes + 256 <= effective_input_budget` 没有预留输出，小窗口下可能本地放行、provider 端拒绝。运行时另有用于压力提示和审计的估算：
 
 ```text
 estimate = body_bytes + O + 256
@@ -255,7 +255,7 @@ D 阶段检查的失败会话是 `9f00100a-f9f5-48df-8183-4a770f8272ec`：
 - 失败会话的 body 已超过 1% fallback，但不是真实的 Provider 溢出恢复样本；没有证明放宽后不会触发真实 400 或输出截断；
 - 硬门同时承担预算保护和窗口准入责任，输出预留另计入 estimate 与 wire 检查；直接改成 `bytes/4` 或按样本比例缩放会把未知风险转成线上失败。
 
-因此本轮不修改 `gate_failure` 或 `l2_admission`，不写生产代码。建议先做**shadow 遥测**：在不改变准入的前提下，记录每次主请求的 body bytes、Provider prompt tokens、估算比例、模型/路由、窗口、输出预留、硬门/fallback 结果和最终发送结果（不记录正文或秘密），用跨 Provider、CJK 和真实失败样本评估误拒率与安全边界，再决定是否引入 tokenizer 感知的估算。
+D 的“不直接放宽字节门”仍然有效：没有跨 Provider/CJK 的真实使用量，不能改用 provider usage 系数或固定 `bytes/4`。但本轮随后实现了更基础的修正：主请求硬门预留输出，窗口 fallback 只有在输出预留能被 1% 余量覆盖时才保留；这解决小窗口（如 256K/64K）的明确错误，而不是放宽边界。下一步仍建议做 **shadow 遥测**：记录 body bytes、Provider prompt tokens、估算比例、模型/路由、窗口、输出预留、硬门/fallback 结果和最终发送结果（不记录正文或秘密），为以后是否引入 tokenizer 感知估算提供证据。
 
 ## 7. 冻结、回放与安全不变量
 

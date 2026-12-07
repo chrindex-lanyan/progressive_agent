@@ -50,6 +50,42 @@ async fn summary_window_fixture(replies: Vec<(u16, Value)>) -> Fixture {
     f
 }
 
+async fn install_declared_window(f: &mut Fixture, window: u32, output_tokens: u32) {
+    let mut catalog = f.runtime.registry().catalog().clone();
+    let model = catalog
+        .providers
+        .get_mut("legacy")
+        .unwrap()
+        .models
+        .get_mut("default")
+        .unwrap();
+    model.legacy_context = false;
+    model.context_window_source = crate::providers::catalog::ContextWindowSource::Declared;
+    model.context_window = window;
+    model.output_tokens = Some(output_tokens);
+    model.max_output_tokens = output_tokens;
+    model.tools = false;
+    let registry = Arc::new(
+        ProviderRegistry::with_test_lookup(
+            catalog,
+            Arc::new(|_| Some("loopback-test-only".into())),
+        )
+        .unwrap(),
+    );
+    f.runtime.shutdown();
+    f.runtime = RuntimeService::new_configured(
+        f.runtime.store.clone(),
+        f.runtime.tools.clone(),
+        registry,
+        PromptSettings::default(),
+        f.runtime.live_settings(),
+        f.runtime.events.clone(),
+    );
+    f.runtime.recover().await.unwrap();
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+}
+
 async fn locally_oversized_summary(recent_text: String, manual: bool) -> Fixture {
     let f = summary_window_fixture(vec![text("raw reply")]).await;
     // Quotes cost two bytes in the serialized history and four in the wire
@@ -1610,6 +1646,74 @@ async fn ctx01_summary_cache_misses_on_selection_and_generation_config_even_with
             .unwrap();
         assert_eq!(blocked.payload["reason"], "l2_request_budget_reserved");
         assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn ctx05_256k_window_with_64k_output_never_sends_an_oversized_request() {
+    let mut f = summary_window_fixture(vec![text("small-window reply")]).await;
+    install_declared_window(&mut f, 256_000, 64_000).await;
+    f.runtime.activate();
+    // 210K UTF-8 bytes: the old byte-only gate allowed this under a 256K
+    // window, while 210K + 64K output already exceeds the provider window.
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("中".repeat(70_000)),
+        )
+        .await
+        .unwrap();
+    context_turn(&f, "small window input", false).await;
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        for request in requests.iter() {
+            let body = encode(request).unwrap().len();
+            assert!(
+                body.saturating_add(64_000).saturating_add(256) <= 256_000,
+                "oversized provider request: {} bytes",
+                body
+            );
+        }
+    }
+    let history = events(&f).await;
+    assert!(context_events(&history, "run.finished").next().is_some());
+}
+
+#[tokio::test]
+async fn ctx05_256k_64k_compacts_and_admits_a_main_request() {
+    let mut f = summary_window_fixture(vec![
+        l2_reply("small-window summary"),
+        text("main after summary"),
+    ])
+    .await;
+    install_declared_window(&mut f, 256_000, 64_000).await;
+    for content in [
+        "a".repeat(80_000),
+        "b".repeat(70_000),
+        "c".repeat(60_000),
+        "recent one".into(),
+        "recent two".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    context_turn(&f, "trigger small-window compaction", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let history = events(&f).await;
+    assert!(context_events(&history, "context.summary").next().is_some());
+    let requests = f.mock.requests.lock().unwrap();
+    assert!(!requests.is_empty());
+    for request in requests.iter() {
+        let body = encode(request).unwrap().len();
+        assert!(
+            body.saturating_add(64_000).saturating_add(256) <= 256_000,
+            "oversized provider request: {} bytes",
+            body
+        );
     }
 }
 

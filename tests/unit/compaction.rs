@@ -1294,6 +1294,27 @@ fn l2_summary_budget_and_wire_limits_are_exact() {
 }
 
 #[test]
+fn main_input_limit_reserves_output_and_respects_the_operator_cap() {
+    // A 256K window with 64K output leaves a conservative 191,744-byte body
+    // limit; a 256K operator cap cannot undo the output reserve.
+    assert_eq!(main_input_limit_bytes(256_000, 64_000, None), 191_744);
+    assert_eq!(
+        main_input_limit_bytes(256_000, 64_000, Some(256_000)),
+        191_744
+    );
+    assert_eq!(
+        main_input_limit_bytes(256_000, 64_000, Some(150_000)),
+        149_744
+    );
+    assert_eq!(main_input_limit_bytes(500_000, 64_000, None), 435_744);
+    // A large model with a small output reserve still leaves the window edge
+    // after reserving output and the fixed envelope.
+    assert_eq!(main_input_limit_bytes(1_000_000, 128_000, None), 871_744);
+    // The output reserve cannot underflow a tiny window.
+    assert_eq!(main_input_limit_bytes(1_024, 2_048, None), 0);
+}
+
+#[test]
 fn default_compaction_and_dsh_pressure_boundaries() {
     let settings = CompactionSettings::default();
     assert!(settings.enabled && settings.l1_enabled && settings.l2_enabled);

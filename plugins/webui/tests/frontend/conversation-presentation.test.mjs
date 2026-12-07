@@ -194,6 +194,8 @@ test('reasoning uses the bounded tail, never tool arguments or HTML',()=>{
   assert.equal(summary.children[1].textContent,'思考');
   assert.equal(summary.children[2].className,'msg-head-inline');
   assert.match(summary.children[2].textContent,/序号 1/);
+  assert.equal(summary.children[3].className,'reasoning-fold-icon');
+  assert.equal(summary.children[3].getAttribute('aria-hidden'),'true');
   // Clicking role label or inline metadata cancels <details> toggle so text stays selectable.
   let rolePrevented=false,metaPrevented=false;
   summary.children[0].onclick({preventDefault(){rolePrevented=true;}});

@@ -67,6 +67,9 @@ export function messageNode(doc,item,options) {
       meta.onclick=keepSelectable;
       summary.append(meta);
     }
+    const foldIcon=el(doc,'span','reasoning-fold-icon');
+    foldIcon.setAttribute('aria-hidden','true');
+    summary.append(foldIcon);
     details.append(summary,body);
     if(largeThinking)options.expandTranscript(doc,details,body,{event_id:item.event_id,section:'thinking'});
     else followReasoningOnOpen(details,body);

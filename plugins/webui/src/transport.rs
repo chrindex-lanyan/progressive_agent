@@ -5,7 +5,7 @@ use axum::{
     body::Bytes,
     extract::{
         ConnectInfo, DefaultBodyLimit, State, WebSocketUpgrade,
-        ws::{Message, WebSocket},
+        ws::{CloseFrame, Message, WebSocket},
     },
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -60,6 +60,10 @@ const PAGE_PREVIEW_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 // A discover call can probe several model candidates; Core bounds it to 150s.
 const DISCOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(155);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+// A notification socket is a long-lived subscription. Five seconds keeps NAT
+// and reverse-proxy idle timers alive without the 15-second legacy cadence.
+const WEBSOCKET_HEARTBEAT_MAX: Duration = Duration::from_secs(5);
+const WEBSOCKET_HEARTBEAT_MIN: Duration = Duration::from_millis(500);
 const BRIDGE_OFFLINE: i64 = -32099;
 const BRIDGE_TIMEOUT: i64 = -32098;
 const COOKIE_NAME: &str = "pa_session";
@@ -1085,6 +1089,12 @@ fn websocket_rpc_error(ids: Vec<Value>, batch: bool, code: i64) -> Value {
     }
 }
 
+fn websocket_heartbeat_period(ttl: Duration) -> Duration {
+    (ttl / 2)
+        .min(WEBSOCKET_HEARTBEAT_MAX)
+        .max(WEBSOCKET_HEARTBEAT_MIN)
+}
+
 async fn websocket_scoped<Touch, Dispatch, Reply>(
     socket: WebSocket,
     events: &mut broadcast::Receiver<Value>,
@@ -1098,11 +1108,11 @@ async fn websocket_scoped<Touch, Dispatch, Reply>(
     let mut pending = FuturesUnordered::new();
     let rpc_reply =
         |response: Value| (!response.is_null()).then(|| Message::Text(response.to_string().into()));
-    let heartbeat_period = (context.ttl / 2)
-        .min(Duration::from_secs(15))
-        .max(Duration::from_millis(100));
+    let heartbeat_period = websocket_heartbeat_period(context.ttl);
     let mut heartbeat = tokio::time::interval(heartbeat_period);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut missed_heartbeats = 0_u8;
+    let mut closing = false;
     loop {
         if context.stop.is_cancelled() || context.closed.is_cancelled() {
             break;
@@ -1122,6 +1132,7 @@ async fn websocket_scoped<Touch, Dispatch, Reply>(
             result = pending.next(), if !pending.is_empty() => result.and_then(rpc_reply),
             message = input.next() => match message {
                 Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
+                    missed_heartbeats = 0;
                     if !(context.touch)() { break; }
                     match parse_business_request(&message.into_data()) {
                         Ok(request) => {
@@ -1144,17 +1155,31 @@ async fn websocket_scoped<Touch, Dispatch, Reply>(
                     }
                 }
                 Some(Ok(Message::Pong(_))) => {
+                    missed_heartbeats = 0;
                     if !(context.touch)() { break; }
                     None
                 }
                 Some(Ok(Message::Ping(bytes))) => {
+                    missed_heartbeats = 0;
                     if !(context.touch)() { break; }
                     Some(Message::Pong(bytes))
                 }
                 Some(Ok(Message::Close(_))) | None => break,
                 Some(Err(_)) => { eprintln!("webui: websocket input rejected or disconnected"); break; }
             },
-            _ = heartbeat.tick() => Some(Message::Ping(Bytes::new())),
+            _ = heartbeat.tick() => {
+                if missed_heartbeats >= 2 {
+                    eprintln!("webui: websocket heartbeat timed out; closing 1011");
+                    closing = true;
+                    Some(Message::Close(Some(CloseFrame {
+                        code: 1011,
+                        reason: "heartbeat timeout".into(),
+                    })))
+                } else {
+                    missed_heartbeats += 1;
+                    Some(Message::Ping(Bytes::new()))
+                }
+            },
         };
         if let Some(message) = outgoing {
             // A slow socket cannot prevent EOF or shutdown cleanup indefinitely.
@@ -1164,13 +1189,52 @@ async fn websocket_scoped<Touch, Dispatch, Reply>(
                 result = tokio::time::timeout(WRITE_TIMEOUT, output.send(message)) => matches!(result, Ok(Ok(()))),
             };
             if !sent {
+                eprintln!("webui: websocket write timed out or stopped");
+                break;
+            }
+            if closing {
                 break;
             }
         }
     }
     // Dropping futures removes pending entries, not the authenticated session.
     drop(pending);
+    // Never let a server-initiated transport teardown look like an unexplained
+    // 1005 to the browser: send one explicit going-away frame, then close.
+    if !closing {
+        let close = Message::Close(Some(CloseFrame {
+            code: 1001,
+            reason: "bridge closing".into(),
+        }));
+        let _ = tokio::time::timeout(Duration::from_millis(250), output.send(close)).await;
+    }
     let _ = tokio::time::timeout(Duration::from_millis(250), output.close()).await;
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::{WEBSOCKET_HEARTBEAT_MAX, WEBSOCKET_HEARTBEAT_MIN, websocket_heartbeat_period};
+    use std::time::Duration;
+
+    #[test]
+    fn websocket_heartbeat_period_is_bounded_for_long_lived_subscriptions() {
+        assert_eq!(
+            websocket_heartbeat_period(Duration::from_secs(1800)),
+            WEBSOCKET_HEARTBEAT_MAX
+        );
+        assert_eq!(
+            websocket_heartbeat_period(Duration::from_secs(10)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            websocket_heartbeat_period(Duration::from_secs(1)),
+            WEBSOCKET_HEARTBEAT_MIN
+        );
+        assert_eq!(
+            websocket_heartbeat_period(Duration::ZERO),
+            WEBSOCKET_HEARTBEAT_MIN
+        );
+    }
 }
 async fn reap_sessions(app: Arc<App>) {
     let period = (app.ttl / 2)

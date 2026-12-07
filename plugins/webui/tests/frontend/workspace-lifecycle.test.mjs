@@ -119,7 +119,7 @@ test('logout and reconnect discard late reads and late mutations from the previo
   await f.view.refresh();hold=true;const read=f.view.refresh();f.state.authenticated=false;f.view.clear();
   pending.resolve({workspace:item('archived',2)});assert.equal(await read,false);assert.equal(f.state.workspaceLifecycle,null);
   f.state.authenticated=true;hold=false;await f.view.refresh();hold=true;const action=f.view.change('archived');
-  f.state.connectionEpoch++;f.view.sync();assert.equal(await action,false);assert.equal(f.state.workspaceLifecycle,null);assert.equal(f.view.isBusy(),false);
+  f.state.connectionEpoch++;f.view.sync();assert.equal(await action,false);assert.equal(f.state.workspaceLifecycle.lifecycle,'active','a reconnect keeps the last confirmed workspace while the old mutation is fenced');assert.equal(f.view.isBusy(),false);
 });
 
 test('workspace archive disables execution and session management while preserving settled inspection',()=>{
@@ -228,7 +228,7 @@ test('initial workspace.get loading suppresses unready runtime notice until load
   assert.match(node('runtime-notice').textContent,/工作区执行状态尚未就绪/);
 });
 
-test('websocket open and reconnect keep runtime notice suppressed until immediate re-read settles',async t=>{
+test('websocket open and reconnect retain the confirmed workspace until the baseline read settles',async t=>{
   const node=installFakeDocument(t);
   const state=createState();
   state.authenticated=true;
@@ -255,6 +255,7 @@ test('websocket open and reconnect keep runtime notice suppressed until immediat
     onConnectionReady:()=>{void lifecycle.refresh({quiet:true});},
     reconcileWorkspace:()=>lifecycle.refresh({quiet:true}),
     WebSocketClass:Socket,
+    random:()=>1,
     location:{protocol:'http:',host:'fixture'},
     clock:{
       setInterval:()=>1,
@@ -284,29 +285,31 @@ test('websocket open and reconnect keep runtime notice suppressed until immediat
   assert.equal(node('runtime-notice').hidden,true);
 
   const loss=[...timers.entries()].find(([,entry])=>entry.ms===3000);
-  assert.ok(loss,'disconnect grace timer should be scheduled');
+  assert.ok(loss,'disconnect notice timer should be scheduled');
   timers.delete(loss[0]);
   loss[1].fn();
-  assert.equal(state.connectionEpoch,2);
-  assert.equal(state.workspaceLifecycle,null);
-  assert.equal(state.workspaceLifecycleLoading,true);
+  assert.equal(state.connectionEpoch,1,'a transport loss alone does not advance the physical generation');
+  assert.equal(state.workspaceLifecycle.lifecycle,'active');
+  assert.equal(state.workspaceLifecycleLoading,false);
   assert.equal(node('runtime-notice').hidden,true);
 
-  const reconnect=[...timers.entries()].find(([,entry])=>entry.ms===2500);
+  const reconnect=[...timers.entries()].find(([,entry])=>entry.ms===500);
   assert.ok(reconnect,'reconnect timer should be scheduled');
   timers.delete(reconnect[0]);
   reconnect[1].fn();
   sockets[1].onopen();
-  assert.equal(state.connectionEpoch,2,'the resumed socket reuses the invalidated generation');
+  assert.equal(state.connectionEpoch,2,'the reopened socket owns a new physical generation');
   assert.equal(reads.length,2);
-  assert.equal(state.workspaceLifecycleLoading,true);
+  assert.equal(state.workspaceLifecycle.lifecycle,'active','the previous baseline remains published until replacement');
+  assert.equal(state.workspaceLifecycleLoading,false);
   assert.equal(node('runtime-notice').hidden,true);
 
   reads[1].reject(new Error('reconnect read failed'));
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(state.workspaceLifecycleLoading,false);
-  assert.equal(node('runtime-notice').hidden,false);
-  assert.match(node('runtime-notice').textContent,/工作区执行状态尚未就绪/);
+  assert.equal(state.workspaceLifecycle.lifecycle,'active','a failed refresh does not erase a confirmed workspace');
+  assert.equal(workspaceWritable(state),true);
+  assert.equal(node('runtime-notice').hidden,true);
 
   state.connectionEpoch++;
   state.authenticated=false;

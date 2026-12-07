@@ -17,20 +17,33 @@ function parseWorkspace(value, current = false) {
 const label = value => value === 'archived' ? '已归档' : '活动';
 
 export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOpenMerge = () => false, onOpenMerge = () => false, onStatus = (message, kind) => { if ($('workspace-lifecycle-status')) status('workspace-lifecycle-status',message,kind); }} = {}) {
-  let generation = 0, connection = state.connectionEpoch, reading = null, mutation = null, stale = true, rows = [], filter = 'active', placeholderStatus = true;
+  let generation = 0, connection = state.connectionEpoch, workspaceId = state.workspaceId, reading = null, mutation = null, stale = true, rows = [], filter = 'active', placeholderStatus = true;
   let renderedIdentities = null;
   const readable = () => workspaceStateSupported(state);
   const supported = () => workspaceLifecycleSupported(state);
   function clear({loading = false} = {}) {
     generation++; reading = null; mutation = null; stale = true; rows = []; filter = 'active'; state.workspaceLifecycle = null; state.workspaceLifecycleLoading = loading;
-    connection = state.connectionEpoch;
+    connection = state.connectionEpoch; workspaceId = state.workspaceId;
     const select = $('workspace-lifecycle-filter'); if (select) select.value = filter;
     onStatus('尚未读取工作区状态。');placeholderStatus = true;
   }
   function sync() {
-    if (connection !== state.connectionEpoch) clear({loading: readable()});
-    else if (!readable() && (state.workspaceLifecycle || state.workspaceLifecycleLoading || reading || mutation)) clear();
-    else if (!supported() && (rows.length || mutation || reading?.list)) {
+    if (workspaceId !== state.workspaceId) {
+      clear({loading: readable()});
+    } else if (!readable() && (state.workspaceLifecycle || state.workspaceLifecycleLoading || reading || mutation)) {
+      clear();
+    } else if (connection !== state.connectionEpoch) {
+      // A physical connection generation is not a workspace identity change.
+      // Keep the last confirmed workspace while the new generation re-reads it,
+      // so a transient reconnect cannot disable writing or blank the panel.
+      connection = state.connectionEpoch;
+      generation++;
+      reading = null; mutation = null;
+      stale = true;
+      state.workspaceLifecycleLoading = !state.workspaceLifecycle && readable();
+      render();
+      return;
+    } else if (!supported() && (rows.length || mutation || reading?.list)) {
       rows = []; mutation = null;
       if (reading?.list) { reading = null; state.workspaceLifecycleLoading = false; }
     }
@@ -134,9 +147,11 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
         const wasLoading = state.workspaceLifecycleLoading;
         state.workspaceLifecycleLoading = false;
         if (!stateRead) {
-          stale = true; rows = [];
-          if (state.workspaceLifecycle?.execution_available) { state.workspaceLifecycle = {...state.workspaceLifecycle,execution_available:false}; onChange(); }
-          else if (wasLoading) onChange();
+          stale = true;
+          // Retain the last complete workspace snapshot. A failed refresh is
+          // not proof that the workspace became non-writable; the server still
+          // enforces archive and permissions on the actual write.
+          if (state.workspaceLifecycle || wasLoading) onChange();
         }
         onStatus(humanizeError(error).slice(0,700),'is-error');placeholderStatus = false;
       }

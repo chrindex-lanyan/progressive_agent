@@ -21,7 +21,7 @@ function fixture(questionList=null,overrides={}){
     throw new Error('Unexpected RPC '+method);
   }};
   const teamEvents=[],grantEvents=[],connection=[];
-  const controller=createEvents({state,rpc,clock,WebSocketClass:WS,location:{protocol:'http:',host:'localhost:8787'},onChange(){},onError:e=>errors.push(e),onConnection:value=>connection.push(value),onTeamActivity:p=>teamEvents.push(p),onGrantRevoked:p=>grantEvents.push(p),...overrides});
+  const controller=createEvents({state,rpc,clock,random:()=>1,WebSocketClass:WS,location:{protocol:'http:',host:'localhost:8787'},onChange(){},onError:e=>errors.push(e),onConnection:value=>connection.push(value),onTeamActivity:p=>teamEvents.push(p),onGrantRevoked:p=>grantEvents.push(p),...overrides});
   async function flush(ms=180){const entries=[...timeouts].filter(([,v])=>v.ms===ms);for(const [key,value]of entries){timeouts.delete(key);await value.fn();}}
   return {state,rpc,controller,sockets,calls,errors,teamEvents,grantEvents,connection,timeouts,intervals,flush,setSeq:n=>{sequence=n;}};
 }
@@ -94,10 +94,11 @@ test('state read errors preserve the last snapshot; reconnect fences an old read
   assert.equal(f.state.sessionStateStale,true);assert.deepEqual(f.errors,[],'transient state reads do not use the action error banner');
   const old=Promise.withResolvers();reply=()=>old.promise;const oldRequest=f.controller.reconcile();
   f.sockets[0].onclose({code:1006});assert.equal(f.state.data,latest);assert.equal(f.state.sessionStateStale,true);
-  assert.equal(args.at(-1).signal.aborted,false,'a loss inside the grace window keeps the last confirmed state and its read');
-  await f.flush(3000);
-  assert.equal(args.at(-1).signal.aborted,true,'a persistent loss fences the old read');
-  await f.flush(2500);f.sockets[1].onopen();const current={...latest,active_run_id:null,controls:{user_stopped:true}};
+  assert.equal(args.at(-1).signal.aborted,false,'a socket loss keeps the confirmed state and its in-flight read');
+  await f.flush(500);assert.equal(f.sockets.length,2);
+  f.sockets[1].onopen();
+  assert.equal(args.at(-1).signal.aborted,true,'a new physical generation fences reads from the previous socket');
+  const current={...latest,active_run_id:null,controls:{user_stopped:true}};
   reply=()=>current;await f.flush();assert.equal(f.state.data,current);assert.equal(f.state.sessionStateStale,false);
   old.resolve({session:{id:'a',title:'Late snapshot'},runs:[{status:'failed'}]});await oldRequest;
   assert.equal(f.state.data,current);assert.equal(f.state.session.title,'Confirmed title');assert.deepEqual(f.errors,[]);
@@ -148,13 +149,14 @@ test('a quick reconnect keeps the preview and performs a fresh durable reconcili
   assert.equal(f.connection.at(-1),'已连接','a 1005 close inside the reconnect window stays out of the status bar');
   f.sockets[0].onclose();assert.equal(f.state.connectionEpoch,generation);
   f.setSeq(2);await f.flush();assert.equal(f.state.eventCursor,'2');assert.equal(f.sockets.length,1);
-  await f.flush(2500);assert.equal(f.sockets.length,2);
+  await f.flush(500);assert.equal(f.sockets.length,2);
   f.setSeq(3);f.sockets[1].onopen();await f.flush();assert.equal(f.state.eventCursor,'3');assert.equal(f.connection.at(-1),'已连接');
-  assert.equal(f.state.connectionEpoch,generation,'the resumed socket reuses the confirmed generation');
+  assert.equal(f.state.connectionEpoch,generation+1,'the resumed socket owns a new physical generation');
+  assert.equal(f.state.preview,preview,'the new generation reconciles before replacing the preview');
   assert.ok(f.connection.every(value=>!value.includes('1005')),'the numeric close code never reaches the operator');
   f.controller.stop();
 });
-test('a persistent disconnect reports once and invalidates only after the grace period',async()=>{
+test('a persistent disconnect reports once without clearing the last confirmed state',async()=>{
   const f=fixture();f.controller.start();f.sockets[0].onopen();await f.flush();
   const preview={run_id:'r',step_id:'s',attempt_id:'a'};f.state.preview=preview;
   const generation=f.state.connectionEpoch;
@@ -162,14 +164,13 @@ test('a persistent disconnect reports once and invalidates only after the grace 
   assert.equal(f.connection.at(-1),'已连接');
   assert.equal(f.state.connectionEpoch,generation);
   await f.flush(3000);
-  assert.equal(f.state.preview,null,'a loss beyond the grace period clears the unconfirmed preview');
-  assert.equal(f.state.connectionEpoch,generation+1);
-  assert.match(f.connection.at(-1),/实时通知连接中断.*正在重新连接.*定期读取/);
+  assert.equal(f.state.preview,preview,'a transport loss keeps the last confirmed state while HTTP polling continues');
+  assert.equal(f.state.connectionEpoch,generation);
+  assert.match(f.connection.at(-1),/实时通知连接中断.*正在重新连接.*同步状态/);
   assert.doesNotMatch(f.connection.at(-1),/1005|代码/);
-  await f.flush(2500);
-  assert.equal(f.sockets.length,2);
+  await f.flush(500);assert.equal(f.sockets.length,2);
   f.sockets[1].onclose({code:1005});
-  await f.flush(3000);
+  await f.flush(1000);
   assert.equal(f.connection.filter(value=>value.includes('实时通知连接中断')).length,1,'a failing reconnect does not repaint the same warning');
   f.controller.stop();
 });
@@ -211,7 +212,7 @@ test('question list reconciles by stable id after websocket reconnect',async()=>
   assert.equal(f.state.questions[0].id,'q-stable');
   assert.equal(f.state.data.pending_question_id,'q-stable');
   assert.equal(f.state.data.pending_question.status,'pending');
-  f.sockets[0].onclose();await f.flush(2500);f.sockets[1].onopen();await f.flush();
+  f.sockets[0].onclose();await f.flush(500);f.sockets[1].onopen();await f.flush();
   assert.equal(f.state.questions[0].id,'q-stable');
   assert.ok(f.calls.filter(call=>call.method==='question.list').length>=2);
   assert.ok(f.calls.every(call=>call.method!=='question.list'||call.params.limit===50));
@@ -271,12 +272,14 @@ test('failed notification connection attempts do not repeatedly invalidate activ
   assert.equal(f.state.connectionEpoch,0);
   f.sockets[0].onclose();
   assert.equal(f.state.connectionEpoch,0);
-  await f.flush(2500);
+  await f.flush(500);
   f.controller.reconnect();
   assert.equal(f.state.connectionEpoch,0);
   f.sockets.at(-1).onopen();
   assert.equal(f.state.connectionEpoch,1);
   f.controller.reconnect();
+  assert.equal(f.state.connectionEpoch,1,'a replacement socket is not a generation until it opens');
+  f.sockets.at(-1).onopen();
   assert.equal(f.state.connectionEpoch,2);
   f.controller.stop();
 });

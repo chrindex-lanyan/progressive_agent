@@ -2,8 +2,13 @@ import {context,current,decimal,retainRecords,acceptPreview,clearPreview,retainI
 const PAGE_LIMIT=100;
 const POLL_INTERVAL=5000;
 // A reconnect usually completes in a few seconds. Do not flash a technical
-// disconnect message (or a numeric WebSocket close code) for that window.
+// disconnect message for that window; the dialog and polling keep working.
 const DISCONNECT_NOTICE_DELAY=3000;
+// A WebSocket notification channel is a long-lived subscription. Reconnect
+// slowly enough that a transient network/proxy blip does not turn into a loop.
+const RECONNECT_BASE_MS=500;
+const RECONNECT_FACTOR=2;
+const RECONNECT_MAX_MS=10_000;
 function pageRecords(result,field,low,high){
   const records=result[field];
   if(!Array.isArray(records)||records.length>PAGE_LIMIT)throw new Error('分页响应缺少有效的 '+field);
@@ -93,8 +98,8 @@ export function applyQuestionList(state,records,mutation) {
   }
   return true;
 }
-export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onError,onConnection,onConnectionReady=()=>{},onTeamActivity=()=>{},onGrantRevoked=()=>{},onDocumentGrantChanged=()=>{},onWorkspaceChanged=()=>{},onHistoryState=()=>{},onTitleChange=()=>{},onRunActivity=()=>{},reconcileHistory=null,reconcileWorkspace=null,onJob=()=>{},reconcileGrants=null,reconcileJobs=async()=>false,reconcilePlan=null,onBlackboardChanged=()=>{},WebSocketClass=globalThis.WebSocket,location=globalThis.location,clock=globalThis}) {
-  let socket=null,connected=false,reconnect=null,tick=null,debounce=null,stopped=true,disconnectNotice=null,openedOnce=false,connectionInvalidated=false;
+export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onError,onConnection,onConnectionReady=()=>{},onTeamActivity=()=>{},onGrantRevoked=()=>{},onDocumentGrantChanged=()=>{},onWorkspaceChanged=()=>{},onHistoryState=()=>{},onTitleChange=()=>{},onRunActivity=()=>{},reconcileHistory=null,reconcileWorkspace=null,onJob=()=>{},reconcileGrants=null,reconcileJobs=async()=>false,reconcilePlan=null,onBlackboardChanged=()=>{},WebSocketClass=globalThis.WebSocket,location=globalThis.location,clock=globalThis,random=Math.random}) {
+  let socket=null,connected=false,reconnect=null,tick=null,debounce=null,stopped=true,disconnectNotice=null,lossNotified=false,reconnectAttempt=0;
   let backgroundRead=null, statusRead=null, backgroundRetry=null, statusRetry=null, expired=null;
   let transcriptRead=null, previewHandoff=null, planHint=null;
   const now=()=>clock.Date?.now()??Date.now();
@@ -102,16 +107,23 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     if(disconnectNotice!==null){clock.clearTimeout(disconnectNotice);disconnectNotice=null;}
   }
   function noteConnectionLoss(){
-    if(disconnectNotice!==null||stopped||connectionInvalidated)return;
+    if(disconnectNotice!==null||stopped||lossNotified)return;
     disconnectNotice=clock.setTimeout(()=>{
       disconnectNotice=null;
       if(stopped||connected)return;
-      onConnection('实时通知连接中断，正在重新连接；连接恢复前页面会继续定期读取。');
-      // Only a loss that outlives the grace period invalidates the last
-      // confirmed state. A quick reconnect keeps drafts, composer eligibility
-      // and the last stable run projection instead of flashing false stops.
-      invalidateConnection();
+      lossNotified=true;
+      onConnection('实时通知连接中断，正在重新连接；页面会继续读取并同步状态。');
     },DISCONNECT_NOTICE_DELAY);
+  }
+  function reconnectDelay(attempt){
+    const cap=Math.min(RECONNECT_MAX_MS,RECONNECT_BASE_MS*RECONNECT_FACTOR**Math.max(0,attempt-1));
+    const roll=Math.min(1,Math.max(0,Number(random())||0));
+    return Math.round(cap*(0.5+roll*0.5));
+  }
+  function scheduleReconnect(){
+    if(stopped)return;
+    if(reconnect!==null){clock.clearTimeout(reconnect);reconnect=null;}
+    reconnect=clock.setTimeout(connect,reconnectDelay(++reconnectAttempt));
   }
   const readingContext=()=>({...context(state),workspace:state.workspaceId});
   const sameSelection=(a,b)=>a?.epoch===b.epoch&&a.session_id===b.session_id&&a.workspace===b.workspace;
@@ -370,23 +382,24 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     cancelStatus();
     if(state.session?.id)state.sessionStateStale=true;
   }
-  function invalidateConnection(){
-    connectionInvalidated=true;bumpConnection();clearPreview(state);onChange?.();
-  }
   function connect() {
     if(stopped||!state.authenticated||(state.workbench&&!state.workspaceId))return;
     if(socket){
-      const old=socket;socket=null;old.close();
-      if(connected){connected=false;invalidateConnection();}
+      const old=socket;socket=null;old.close();connected=false;
     }
     const ws=new WebSocketClass((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/ws'+(state.workspaceId?'?workspace_id='+encodeURIComponent(state.workspaceId):'')); socket=ws;
     // A quick automatic retry keeps the last "已连接" status visible; only a
     // loss beyond the grace period, or a deliberate manual reconnect, says
     // "连接中". Initial connect still announces it normally.
-    if(disconnectNotice===null)onConnection('连接中');
-    ws.onopen=()=>{if(socket!==ws||!state.authenticated)return;clearDisconnectNotice();connected=true;
-      if(!openedOnce&&!connectionInvalidated)bumpConnection();
-      openedOnce=true;connectionInvalidated=false;
+    if(disconnectNotice===null&&!lossNotified)onConnection('连接中');
+    ws.onopen=()=>{if(socket!==ws||!state.authenticated)return;
+      clearDisconnectNotice();
+      if(reconnect!==null){clock.clearTimeout(reconnect);reconnect=null;}
+      connected=true;lossNotified=false;reconnectAttempt=0;
+      // A new physical generation cancels reads fenced to the old socket. It
+      // never clears the confirmed business snapshots; baseline reads replace
+      // them only after a complete successful response.
+      bumpConnection();
       onConnection('已连接');onChange?.();onConnectionReady();schedule();};
     ws.onmessage=event=>{
       if(socket!==ws||!state.authenticated)return;
@@ -442,21 +455,23 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     // An error normally precedes close. Let the delayed close notice own the
     // user-facing message instead of flashing two technical strings.
     ws.onerror=()=>{if(socket===ws)noteConnectionLoss();};
-    ws.onclose=event=>{
+    ws.onclose=()=>{
       if(socket!==ws||stopped)return;
       socket=null;
-      noteConnectionLoss();
       connected=false;
-      schedule();reconnect=clock.setTimeout(connect,2500);
+      noteConnectionLoss();
+      // The HTTP polling path remains authoritative while notifications are down.
+      schedule();
+      scheduleReconnect();
     };
   }
   return {reconcile,schedule,loadOlder,showLatest,retryHistory,start(){if(!stopped)return;stopped=false;connect();tick=clock.setInterval(reconcile,POLL_INTERVAL);},
     stop(){
       stopped=true;clock.clearInterval(tick);
       for(const timer of [reconnect,debounce,statusRetry,backgroundRetry,disconnectNotice])if(timer!==null)clock.clearTimeout(timer);
-      disconnectNotice=null;
-      const ws=socket;socket=null;connected=false;openedOnce=false;connectionInvalidated=false;ws?.close();cancelStatus();
+      disconnectNotice=null;lossNotified=false;reconnectAttempt=0;
+      const ws=socket;socket=null;connected=false;ws?.close();cancelStatus();
       backgroundRead=transcriptRead=previewHandoff=planHint=expired=null;
     },
-    reconnect(){clock.clearTimeout(reconnect);connect();}};
+    reconnect(){if(stopped)return;if(reconnect!==null){clock.clearTimeout(reconnect);reconnect=null;}reconnectAttempt=0;connect();}};
 }

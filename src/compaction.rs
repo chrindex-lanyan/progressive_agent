@@ -1335,6 +1335,32 @@ pub fn plan_l1(
     verified_calls: &BTreeSet<Uuid>,
     contract: &Contract,
 ) -> Result<Option<L1Draft>, PlanError> {
+    plan_l1_with_pinned(
+        messages,
+        sources,
+        limits,
+        verified_calls,
+        contract,
+        &BTreeMap::new(),
+        None,
+    )
+}
+
+/// Like `plan_l1`, but keeps already-applied L1 transforms from an active L2
+/// summary prefix ahead of ordinary tail candidates whenever their regenerated
+/// replacement digest still matches verbatim. Candidates whose raw content
+/// meets or exceeds `oversized_content_bytes` stay in tier 0 so pinned prefix
+/// entries cannot deadlock L2 when a single tool output exceeds the summary
+/// input budget.
+pub(crate) fn plan_l1_with_pinned(
+    messages: &[Value],
+    sources: &[MessageSource],
+    limits: &L1Limits,
+    verified_calls: &BTreeSet<Uuid>,
+    contract: &Contract,
+    pinned_replacements: &BTreeMap<Uuid, String>,
+    oversized_content_bytes: Option<usize>,
+) -> Result<Option<L1Draft>, PlanError> {
     if has_provider_continuation(messages) || !contract.allows(KIND_TOOL_RESULT_REPLACE) {
         return Ok(None);
     }
@@ -1353,6 +1379,8 @@ pub fn plan_l1(
         source: &'a MessageSource,
         tool: String,
         truncated: TruncatedContent,
+        replacement_sha256: String,
+        tier: u8,
         savings: u64,
     }
     let mut candidates_by_savings = Vec::new();
@@ -1412,21 +1440,36 @@ pub fn plan_l1(
             ));
             continue;
         }
+        let replacement_sha256 = digest(truncated.content.as_bytes());
+        let tier =
+            if oversized_content_bytes.is_some_and(|limit| limit > 0 && content_bytes >= limit) {
+                0
+            } else if pinned_replacements
+                .get(&source.event_id)
+                .is_some_and(|expected| expected == &replacement_sha256)
+            {
+                1
+            } else {
+                2
+            };
         candidates_by_savings.push(Candidate {
             index,
             source,
             tool,
             truncated,
+            replacement_sha256,
+            tier,
             savings,
         });
     }
 
-    // Pick the largest savings first; history order breaks ties so the plan is
+    // Order by tier (oversized > matching L2-prefix pin > ordinary), then
+    // largest savings descending, then history order so the plan is
     // deterministic. The selected subset is emitted in history order below.
     candidates_by_savings.sort_by(|left, right| {
-        right
-            .savings
-            .cmp(&left.savings)
+        left.tier
+            .cmp(&right.tier)
+            .then_with(|| right.savings.cmp(&left.savings))
             .then_with(|| left.index.cmp(&right.index))
     });
     let discarded = if candidates_by_savings.len() > limits.max_transforms {
@@ -1482,7 +1525,7 @@ pub fn plan_l1(
             original_message_sha256: message_sha256(message)?,
             original_bytes: candidate.truncated.original_bytes,
             replacement_asset: AssetRef {
-                sha256: digest(candidate.truncated.content.as_bytes()),
+                sha256: candidate.replacement_sha256,
                 bytes: replacement_bytes,
             },
             replacement_bytes,

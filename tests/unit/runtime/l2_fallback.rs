@@ -2471,3 +2471,149 @@ async fn cached_l2_candidate_manual_compact_recovers_on_concurrent_skill_switch(
         true
     );
 }
+
+#[tokio::test]
+async fn l1_pins_transforms_inside_l2_prefix_against_larger_tail_outputs() {
+    let f = fixture(
+        vec![
+            calls(&[(
+                "small_list",
+                "file.list",
+                json!({"path":"small","limit":256}),
+            )]),
+            text("small listed"),
+            l2_reply("covered prefix with truncated small listing"),
+            text("turn2 done"),
+            calls(&[(
+                "large_list",
+                "file.list",
+                json!({"path":"large","limit":256}),
+            )]),
+            text("large listed"),
+            text("turn4 reused l2"),
+        ],
+        RuntimeSettings {
+            max_requests: 4,
+            context_budget_tokens: Some(245_000),
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_max_transforms: 1,
+                l1_min_result_bytes: 2_048,
+                l1_preview_bytes: 2_048,
+                l1_min_savings_bytes: 1_024,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    for (dir_name, count) in [("small", 80usize), ("large", 200usize)] {
+        let dir = f.workspace.join(dir_name);
+        std::fs::create_dir(&dir).unwrap();
+        for idx in 0..count {
+            std::fs::write(dir.join(format!("{idx:04}-{}", "f".repeat(150))), b"").unwrap();
+        }
+    }
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime.activate();
+
+    // Turn 1: produces the smaller (~14 KB) tool result A.
+    context_turn(&f, "list small", false).await;
+    let small_tool_id = events(&f)
+        .await
+        .into_iter()
+        .find(|e| e.kind == "tool.result")
+        .expect("small tool.result")
+        .event_id;
+
+    // Exceed strict main limit (245_000 - output - 256) even after L1 truncates
+    // A so L2 summarizes the prefix containing truncated A in a single call.
+    for content in [
+        "a".repeat(90_000),
+        "b".repeat(90_000),
+        "c".repeat(60_000),
+        "d".repeat(25_000),
+        "recent".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(content))
+            .await
+            .unwrap();
+    }
+    context_turn(&f, "trigger l2", false).await;
+
+    // Turn 3: produces a much larger (~34 KB) tool result B outside the covered prefix.
+    context_turn(&f, "list large", false).await;
+    // Push B outside keep_recent_messages = 2 so both A and B compete for the
+    // single L1 transform slot (`l1_max_transforms = 1`).
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("after-1".into()),
+        )
+        .await
+        .unwrap();
+    context_turn(&f, "after-2", false).await;
+
+    let history = events(&f).await;
+    let summary_snapshots: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
+        .collect();
+    assert_eq!(
+        summary_snapshots.len(),
+        1,
+        "larger tail tool result B must not evict pinned L1 transform A and bust the L2 cache"
+    );
+    let summaries: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "context.summary")
+        .collect();
+    assert!(
+        summaries.len() >= 2,
+        "expected initial L2 summary plus cached reuse"
+    );
+    assert_eq!(summaries[0].payload["reused"], false);
+    assert_eq!(summaries.last().unwrap().payload["reused"], true);
+
+    let last_main = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .expect("final main snapshot");
+    let plan_ref: crate::storage::AssetRef =
+        serde_json::from_value(last_main.payload["context_plan_asset"].clone()).unwrap();
+    let plan_bytes = f
+        .runtime
+        .db(move |s| s.read_asset(&plan_ref))
+        .await
+        .unwrap();
+    let plan = crate::compaction::decode_plan(&plan_bytes).unwrap();
+    assert_eq!(plan.l1.transforms.len(), 1);
+    assert_eq!(plan.l1.transforms[0].target_event_id, small_tool_id);
+    // Confirm the larger tool result B was skipped due to max_transforms, not recent_window.
+    let large_tool_id = history
+        .iter()
+        .filter(|e| e.kind == "tool.result")
+        .nth(1)
+        .expect("large tool.result")
+        .event_id;
+    assert!(
+        plan.l1
+            .skipped
+            .iter()
+            .any(|s| s.target_event_id == large_tool_id
+                && s.reason == crate::compaction::SKIP_MAX_TRANSFORMS),
+        "expected larger tail tool result B to compete and be skipped via max_transforms"
+    );
+    check_frozen_export(&f);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}

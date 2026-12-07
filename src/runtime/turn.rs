@@ -1106,11 +1106,13 @@ impl RuntimeService {
             let (sources, _) = self
                 .l1_plan(
                     session,
+                    step,
                     &ids,
                     &history,
                     &view,
                     settings,
                     keep_recent_messages,
+                    None,
                 )
                 .await?;
             let l1 = L1Parts {
@@ -1132,11 +1134,13 @@ impl RuntimeService {
         let (sources, draft) = self
             .l1_plan(
                 session,
+                step,
                 &ids,
                 &history,
                 &view,
                 settings,
                 keep_recent_messages,
+                settings.l2_enabled.then(|| budget.summary_input_budget()),
             )
             .await?;
         let l1 = L1Parts {
@@ -2270,16 +2274,80 @@ impl RuntimeService {
         }))
     }
 
+    /// Reads L1 transforms inside the latest applied v4 main snapshot's L2
+    /// covered prefix (for the same model selection and summary config) so new
+    /// tail tool results do not unnecessarily churn the cached L2 prefix hash.
+    async fn latest_l2_pinned_l1(
+        &self,
+        history: &[JournalEvent],
+        step: &Step,
+    ) -> Result<Option<(std::collections::BTreeMap<Uuid, String>, usize)>, RpcError> {
+        let selection = json!(step.model.selection);
+        let summary_config = json!(crate::compaction::l2_summary_provider_config(
+            &step.model.config
+        ));
+        let Some(reference) = history.iter().rev().find_map(|event| {
+            if event.kind != "request.snapshot"
+                || event.payload["purpose"] != "main"
+                || event.payload["projection_version"].as_u64() != Some(4)
+                || event.payload["selection"] != selection
+                || !event.payload["context_plan_summary"]["l2"].is_object()
+            {
+                return None;
+            }
+            let cfg: chat::ProviderConfig =
+                serde_json::from_value(event.payload["provider_config"].clone()).ok()?;
+            if json!(crate::compaction::l2_summary_provider_config(&cfg)) != summary_config {
+                return None;
+            }
+            serde_json::from_value(event.payload.get("context_plan_asset")?.clone()).ok()
+        }) else {
+            return Ok(None);
+        };
+        let bytes = self
+            .db(move |store| store.read_asset(&reference).map(|b| (b, reference.sha256)))
+            .await?;
+        if digest(&bytes.0) != bytes.1 {
+            return Ok(None);
+        }
+        let Ok(plan) = crate::compaction::decode_plan(&bytes.0) else {
+            return Ok(None);
+        };
+        let Some(l2) = plan.l2 else {
+            return Ok(None);
+        };
+        let covered: std::collections::BTreeSet<Uuid> = l2
+            .covered
+            .messages
+            .iter()
+            .map(|message| message.event_id)
+            .collect();
+        let mut pinned = std::collections::BTreeMap::new();
+        for transform in plan.l1.transforms {
+            if covered.contains(&transform.target_event_id) {
+                pinned.insert(
+                    transform.target_event_id,
+                    transform.replacement_asset.sha256,
+                );
+            }
+        }
+        let prior_summary_bytes = usize::try_from(l2.summary_asset.bytes).unwrap_or(usize::MAX);
+        Ok(Some((pinned, prior_summary_bytes)))
+    }
+
     /// Builds frozen message sources from the main-view events and asks the
     /// pure planner for a draft. Structural refusal or no candidate returns None.
+    #[allow(clippy::too_many_arguments)]
     async fn l1_plan(
         &self,
         session: Uuid,
+        step: &Step,
         ids: &[Uuid],
         history: &[JournalEvent],
         view: &[Value],
         settings: &crate::compaction::CompactionSettings,
         keep_recent_messages: usize,
+        l2_pin_budget: Option<usize>,
     ) -> Result<
         (
             Vec<crate::compaction::MessageSource>,
@@ -2353,8 +2421,34 @@ impl RuntimeService {
         let contract = crate::compaction::chat_completions_v1();
         let mut limits = settings.l1_limits();
         limits.keep_recent_messages = keep_recent_messages;
-        let draft = crate::compaction::plan_l1(view, &sources, &limits, &verified, &contract)
-            .unwrap_or_default();
+        const ENTRY_WRAPPER_MARGIN_BYTES: usize = 256;
+        let (pinned, oversized_limit) = match l2_pin_budget {
+            Some(summary_budget) if summary_budget > ENTRY_WRAPPER_MARGIN_BYTES => {
+                match self.latest_l2_pinned_l1(history, step).await? {
+                    Some((pinned, prior_summary_bytes))
+                        if !pinned.is_empty()
+                            && prior_summary_bytes.saturating_add(ENTRY_WRAPPER_MARGIN_BYTES)
+                                < summary_budget =>
+                    {
+                        let limit =
+                            summary_budget - prior_summary_bytes - ENTRY_WRAPPER_MARGIN_BYTES;
+                        (pinned, Some(limit))
+                    }
+                    _ => (std::collections::BTreeMap::new(), None),
+                }
+            }
+            _ => (std::collections::BTreeMap::new(), None),
+        };
+        let draft = crate::compaction::plan_l1_with_pinned(
+            view,
+            &sources,
+            &limits,
+            &verified,
+            &contract,
+            &pinned,
+            oversized_limit,
+        )
+        .unwrap_or_default();
         Ok((sources, draft))
     }
 

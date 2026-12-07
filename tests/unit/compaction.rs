@@ -1647,3 +1647,193 @@ fn opaque_continuation_refuses_l1_l2_and_forged_transforms_after_new_user() {
         assert_eq!(view.messages, before);
     }
 }
+
+#[test]
+fn plan_l1_with_pinned_preserves_l2_prefix_drops_stale_hash_and_yields_to_oversized() {
+    let payload = |n: usize| {
+        format!(
+            "{{\"status\":\"ok\",\"effect\":\"read\",\"result\":{{\"payload\":\"{}\"}},\"artifacts\":[]}}",
+            "x".repeat(n)
+        )
+    };
+    let make_pair = |seq_base: u64, cid: &str, bytes: usize| {
+        let call_uuid = Uuid::new_v4();
+        let call_msg = assistant_call(cid, "file.read");
+        let call_src = source("model.completed", seq_base, None);
+        let res_msg = tool_message(cid, &payload(bytes));
+        let res_src = source(
+            "tool.result",
+            seq_base + 1,
+            Some(facts(call_uuid, cid, "ok", "read")),
+        );
+        (call_msg, call_src, res_msg, res_src)
+    };
+
+    let (c_small, s_c_small, m_small, s_small) = make_pair(1, "call_small", 6_000);
+    let (c_med, s_c_med, m_med, s_med) = make_pair(3, "call_med", 20_000);
+    let recent_u1 = json!({"role": "user", "content": "recent1"});
+    let recent_u2 = json!({"role": "user", "content": "recent2"});
+    let messages = vec![
+        json!({"role": "system", "content": "sys"}),
+        c_small.clone(),
+        m_small.clone(),
+        c_med.clone(),
+        m_med.clone(),
+        recent_u1.clone(),
+        recent_u2.clone(),
+    ];
+    let sources = vec![
+        s_c_small.clone(),
+        s_small.clone(),
+        s_c_med.clone(),
+        s_med.clone(),
+        source("user.message", 5, None),
+        source("user.message", 6, None),
+    ];
+    let mut lim = limits();
+    lim.max_transforms = 2;
+    let baseline = plan_l1(&messages, &sources, &lim, &BTreeSet::new(), &contract())
+        .unwrap()
+        .unwrap();
+    let small_sha = baseline
+        .transforms
+        .iter()
+        .find(|t| t.target_event_id == s_small.event_id)
+        .unwrap()
+        .replacement_asset
+        .sha256
+        .clone();
+
+    // 1. With max_transforms = 1, pinned small survives a larger unpinned tail candidate.
+    lim.max_transforms = 1;
+    let mut pinned = BTreeMap::new();
+    pinned.insert(s_small.event_id, small_sha.clone());
+    let kept = plan_l1_with_pinned(
+        &messages,
+        &sources,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pinned,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(kept.transforms.len(), 1);
+    assert_eq!(kept.transforms[0].target_event_id, s_small.event_id);
+    assert!(
+        kept.skipped
+            .iter()
+            .any(|s| s.target_event_id == s_med.event_id && s.reason == SKIP_MAX_TRANSFORMS)
+    );
+
+    // 2. Stale replacement digest (e.g. L1 preview policy changed) drops the pin.
+    let mut stale = BTreeMap::new();
+    stale.insert(s_small.event_id, "0".repeat(64));
+    let unpinned = plan_l1_with_pinned(
+        &messages,
+        &sources,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &stale,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(unpinned.transforms[0].target_event_id, s_med.event_id);
+
+    // 3. Oversized candidate (>= summary limit) enters tier 0 and preempts pinned small.
+    let (c_huge, s_c_huge, m_huge, s_huge) = make_pair(7, "call_huge", 60_000);
+    let messages_huge = vec![
+        json!({"role": "system", "content": "sys"}),
+        c_small.clone(),
+        m_small.clone(),
+        c_huge.clone(),
+        m_huge.clone(),
+        recent_u1.clone(),
+        recent_u2.clone(),
+    ];
+    let sources_huge = vec![
+        s_c_small.clone(),
+        s_small.clone(),
+        s_c_huge.clone(),
+        s_huge.clone(),
+        source("user.message", 9, None),
+        source("user.message", 10, None),
+    ];
+    let preempted = plan_l1_with_pinned(
+        &messages_huge,
+        &sources_huge,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pinned,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(preempted.transforms[0].target_event_id, s_huge.event_id);
+
+    // 4. An already-pinned oversized item stays in tier 0 so a new oversized tail
+    // evicts a small pinned item rather than another oversized item.
+    let (c_pin_big, s_c_pin_big, m_pin_big, s_pin_big) = make_pair(11, "call_pin_big", 70_000);
+    let messages_both = vec![
+        json!({"role": "system", "content": "sys"}),
+        c_pin_big,
+        m_pin_big,
+        c_small,
+        m_small,
+        c_huge,
+        m_huge,
+        recent_u1,
+        recent_u2,
+    ];
+    let sources_both = vec![
+        s_c_pin_big,
+        s_pin_big.clone(),
+        s_c_small,
+        s_small.clone(),
+        s_c_huge,
+        s_huge.clone(),
+        source("user.message", 13, None),
+        source("user.message", 14, None),
+    ];
+    lim.max_transforms = 3;
+    let all_three = plan_l1(
+        &messages_both,
+        &sources_both,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+    )
+    .unwrap()
+    .unwrap();
+    let pin_big_sha = all_three
+        .transforms
+        .iter()
+        .find(|t| t.target_event_id == s_pin_big.event_id)
+        .unwrap()
+        .replacement_asset
+        .sha256
+        .clone();
+    pinned.insert(s_pin_big.event_id, pin_big_sha);
+    lim.max_transforms = 2;
+    let chosen = plan_l1_with_pinned(
+        &messages_both,
+        &sources_both,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pinned,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    let ids: Vec<Uuid> = chosen
+        .transforms
+        .iter()
+        .map(|t| t.target_event_id)
+        .collect();
+    assert_eq!(ids, vec![s_pin_big.event_id, s_huge.event_id]);
+}

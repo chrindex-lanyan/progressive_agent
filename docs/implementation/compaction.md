@@ -66,7 +66,7 @@ A 把“从历史开头取前 N 个”改为“先按收益排序，再按历史
 2. 按 `savings` 降序排序；节省量相同时按历史索引升序，保证确定性。
 3. 只保留前 `max_transforms` 个。配置值默认 64，范围为 1 到 64，代码中的绝对上限是 `MAX_TRANSFORMS = 64`。
 4. 入选候选再按历史索引升序重排，按历史顺序生成 `PlanTransform`。
-5. 未入选候选记录为 `max_transforms` 跳过原因；跳过列表本身也受 64 条上限约束。
+5. 未入选候选记录为 `max_transforms` 跳过原因；跳过列表受 64 条上限约束，截断前优先保留 `recent_window` / `unknown_effect` 保护项，再按历史索引升序输出。
 
 这样做的直接效果是：当可裁剪结果超过上限时，大收益结果不会因为位置靠后而被小收益结果挤出；同时最终计划中的 transform 顺序仍与历史一致，便于 replay 和审计。
 
@@ -83,14 +83,14 @@ A 把“从历史开头取前 N 个”改为“先按收益排序，再按历史
 
 ### 3.1 配置值只是上限
 
-`l1_keep_recent_messages` 仍表示保留窗口的**配置上限**，不是每次都保留这么多条。运行时从当前模型窗口和可选显式 cap 得到：
+`l1_keep_recent_messages` 仍表示保留窗口的**配置上限**，不是每次都保留这么多条。运行时由统一的 `ContextBudget` 从有效总窗口扣除输出预留与固定信封得到严格可用输入预算：
 
 ```text
-effective_input_budget = min(context_window, context_budget_tokens)   // 有显式 cap 时
-effective_input_budget = context_window                              // 没有显式 cap 时
+effective_window       = min(context_window, context_budget_tokens)   // 无显式 cap 时取 context_window
+main_strict_limit      = max(0, effective_window - max_output_tokens - 256)
 ```
 
-然后用 `effective_keep_recent_messages(messages, configured, effective_input_budget)` 计算本次冻结的实际保留条数。
+然后用 `effective_keep_recent_messages(messages, configured, main_strict_limit)` 计算本次冻结的实际保留条数。
 
 ### 3.2 计算过程
 
@@ -111,7 +111,7 @@ else:
 
 - “最近”按主视图的历史尾部计算，第一条 system 消息不参与计数。
 - 单条消息的大小使用 `serde_json::to_vec` 的字节数，而不是字符数或 token 数。
-- 16% 是 **effective_input_budget 的 16%**。现有硬门以 1 byte 近似 1 token，因此这个比例在门禁口径下可近似视为字节预算；它不是模型的真实 tokenizer 计量。
+- 16% 是 **main_strict_limit 的 16%**（已扣除 `max_output_tokens + 256`）。现有硬门以 1 byte 近似 1 token，因此这个比例在门禁口径下可近似视为字节预算；它不是模型的真实 tokenizer 计量。
 - 硬下限是 2 条。即使前两条自身已经超过 16%，也会保留这两条，避免没有最近上下文。
 - `K` 永远不会大于配置 `C`；自适应只会缩小窗口，不会放大。
 - 预算为 0 时退回配置值，避免在不可用窗口上做无意义的收缩。
@@ -132,15 +132,15 @@ L2 摘要输入有一个绝对硬上限：
 L2_SUMMARY_INPUT_MAX_BYTES = 1 MiB = 1,048,576 bytes
 ```
 
-真正用于本次计划的 canonical 输入预算是 `B`，由冻结的模型窗口 `W` 和输出预留 `O` 计算：
+真正用于本次计划的 canonical 输入预算是 `B`，由 `ContextBudget` 的有效总窗口 `W_eff = min(context_window, context_budget_tokens)` 与输出预留 `O` 计算：
 
 ```text
-B = min(1 MiB, max(0, W - O - 2048))
+B = min(1 MiB, max(0, W_eff - O - 2048))
 ```
 
 其中：
 
-- `W` 是当前模型声明的 context window；
+- `W_eff` 是当前有效总窗口（显式 `context_budget_tokens` 同时约束主请求与 L2 摘要请求）；
 - `O` 是 `max_output_tokens`，必须在摘要请求中为输出留出的空间；
 - 2048 bytes 是固定摘要提示、输入信封和边界余量的保守预留；
 - 所有减法使用饱和减法，窗口小于输出预留和 2 KiB 时 `B = 0`。
@@ -156,7 +156,7 @@ coverage 的字节计量使用 canonical 的历史投影（含固定摘要提示
 摘要请求在真正构建 body 后必须满足：
 
 ```text
-body_bytes + O + 256 <= W
+body_bytes + O + 256 <= W_eff
 ```
 
 这个检查同时用于两处：
@@ -209,7 +209,7 @@ L2Extension {
 
 - 每次 L2 尝试最多新发两次摘要：首摘要加一次续接；不存在第三次。
 - 首摘要至少需要 2 次请求额度；续接在首摘要后再检查一次剩余额度，始终为主请求保留一次。
-- 续接失败、输出非法、没有新的合法 end、或第二次没有更小，都保留首候选，不把失败的第二候选写入已应用计划。
+- 续接失败、输出非法、没有新的合法 end、或第二次没有更小/仍超准入，都保留首候选，不把未采纳的第二候选写入已应用计划；若最终阻断，在 `context_blocked` 的 `detail.l2.extension_retry` 中记录尝试结果。
 - 存储错误、停止或 poisoned 状态仍向上传播，不会被伪装成可回退的摘要失败。
 
 实现锚点：`8fd4dd2`。对应新增回归是四个 `ctx04` 用例，覆盖触发续接、额度不足、无新 end、续接失败四种路径。
@@ -224,13 +224,13 @@ L2Extension {
 body_bytes + O + 256 <= min(context_budget_tokens, context_window)
 ```
 
-其中 `O` 是冻结请求的 `max_output_tokens`。UTF-8 文本的 token 数不超过字节数，因此这个字节上界对 tokenizer 是保守安全的；`context_budget_tokens` 是输入上限，输出预留从模型窗口中扣除。旧版本的 `body_bytes + 256 <= effective_input_budget` 没有预留输出，小窗口下可能本地放行、provider 端拒绝。运行时另有用于压力提示和审计的估算：
+其中 `O` 是冻结请求的 `max_output_tokens`，`W_eff = min(context_budget_tokens, context_window)` 为统一有效总窗口（方案 A）：主请求硬门、L2 摘要输入/wire 检查、软压力字节阈值（`main_strict_limit` 的 90%，保证即使 `O >= 10% × window` 也先于硬门触发）、自适应 recent 保留预算、以及 `team_tools` 成员请求准入全部由 `compaction::ContextBudget` 单一派生。UTF-8 文本的 token 数不超过字节数，因此这个字节上界对 tokenizer 是保守安全的。运行时另有用于审计和计划记录的估算：
 
 ```text
 estimate = body_bytes + O + 256
 ```
 
-两者用途不同：硬门决定“能不能发送”，estimate 用于软压力、预算展示和计划记录。计划里保存的 combined budget 仍是 `effective_input_budget + O`，但 `input_limit_bytes` 会再把 `O + 256` 减掉，恢复到与硬门相同的边界；这是为了兼容既有 plan validator。
+新发布的冻结计划在 `PlanGate.budget_tokens` 中直接记录 `W_eff`（不再额外加 `O`），使 `input_limit_bytes` 与 `main_strict_limit` 完全一致；L2 的 1% provider window fallback（仅当 `main_strict_limit > 0`、模型窗口已声明且摘要确实缩小时生效，上限为 `min(1% × window, 16 KiB)` 叠加在 `window - O - 256` 之上，同时受显式 cap 与 2 MiB wire 上限约束）使用计划格式 **v4**（`PLAN_FORMAT_VERSION_V4`），消除旧 v3 校验器在 `(window - O - 256, window - 256]` 区间的死区。历史 v1/v2/v3 计划继续按原契约只读解码与回放。
 
 ### 6.2 失败会话数据
 
@@ -255,7 +255,7 @@ D 阶段检查的失败会话是 `9f00100a-f9f5-48df-8183-4a770f8272ec`：
 - 失败会话的 body 已超过 1% fallback，但不是真实的 Provider 溢出恢复样本；没有证明放宽后不会触发真实 400 或输出截断；
 - 硬门同时承担预算保护和窗口准入责任，输出预留另计入 estimate 与 wire 检查；直接改成 `bytes/4` 或按样本比例缩放会把未知风险转成线上失败。
 
-D 的“不直接放宽字节门”仍然有效：没有跨 Provider/CJK 的真实使用量，不能改用 provider usage 系数或固定 `bytes/4`。但本轮随后实现了更基础的修正：主请求硬门预留输出，窗口 fallback 只有在输出预留能被 1% 余量覆盖时才保留；这解决小窗口（如 256K/64K）的明确错误，而不是放宽边界。下一步仍建议做 **shadow 遥测**：记录 body bytes、Provider prompt tokens、估算比例、模型/路由、窗口、输出预留、硬门/fallback 结果和最终发送结果（不记录正文或秘密），为以后是否引入 tokenizer 感知估算提供证据。
+D 的“不直接放宽字节门”仍然有效：没有跨 Provider/CJK 的真实使用量，不能改用 provider usage 系数或固定 `bytes/4`。但本轮随后通过统一的 `ContextBudget` 收口了所有预算派生：主请求与 L2 摘要均在 `W_eff` 内预留 `max_output_tokens`，窗口 fallback 改为以 `window - O - 256` 为基线的计划格式 v4，避免大小输出预留下的死区或静默失效。下一步仍建议做 **shadow 遥测**：记录 body bytes、Provider prompt tokens、估算比例、模型/路由、窗口、输出预留、硬门/fallback 结果和最终发送结果（不记录正文或秘密），为以后是否引入 tokenizer 感知估算提供证据。
 
 ## 7. 冻结、回放与安全不变量
 
@@ -283,10 +283,9 @@ D 的“不直接放宽字节门”仍然有效：没有跨 Provider/CJK 的真�
 
 | 范围 | 结果 | 说明 |
 | --- | --- | --- |
-| `l2_fallback`（C2 后） | 32/32 通过 | 包含 C2 的四个新用例及既有窗口、候选复用、回放、保护边界。 |
-| `compaction`（C2 后） | 37/37 通过 | 包含 L1 收益排序、自适应 keep、L2 预算/wire、plan/replay 校验。 |
-| `l2_fallback`（C1 阶段） | 28/28 通过 | C2 之前的历史中间结果，不作为当前全量计数。 |
-| 格式与静态检查 | `cargo fmt --all -- --check`、`cargo clippy --offline --locked --workspace --all-targets -- -D warnings` 通过 | 与 A/B/C1/C2 的实现检查一并记录。 |
+| `l2_fallback`（方案 A 统一后） | 41/41 通过 | 含 256K/64K、500K/64K、软压力早于硬门回退、v4 死区单调性、`operator_cap` 约束 L2 摘要与旧宽前缀复用、C2 审计及恢复的 `ctx03` 推进回归。 |
+| `compaction`（方案 A 统一后） | 40/40 通过 | 含 `ContextBudget`、v4 门禁单调性、v3 旧回放、L1 保护性 skip 优先级、自适应 keep 与 L2 预算/wire 校验。 |
+| 格式与静态检查 | `cargo fmt --all -- --check`、`cargo clippy --offline --locked --workspace --all-targets -- -D warnings` 通过 | 全工作区零告警。 |
 
 C2 新增的四个回归：
 
@@ -297,7 +296,7 @@ C2 新增的四个回归：
 
 ### 8.2 C1 的测试调整
 
-C1 把原本在 1 MiB 宽预算下依赖多段 extension 的旧用例改为“复用已覆盖前缀”的语义，因为宽预算下首个摘要已经可以覆盖足够历史，不再需要为测试而强制扩展。这个调整没有删除对扩展链的校验：`local_summary_wire_over_window_shrinks_a_carried_prefix_extension` 仍在 256K 窗口下产生真实的 carried-prefix extension，并新增“把 `previous_candidate_id` 篡改为自身”必须 replay 失败的断言；C2 又用 `ctx04_strict_overflow_spends_one_extension_and_grows_coverage` 覆盖了第二次扩展的 lineage 篡改。
+C1 曾把原本依赖多段 extension 的部分旧用例改为“复用已覆盖前缀”；统一 `ContextBudget` 后已重新补齐 fitting prefix 的手动 `/compact` 推进、软压力持续推进以及 L1 策略变更后回退旧 prefix 的三条 `ctx03` 回归。这个调整没有删除对扩展链的校验：`local_summary_wire_over_window_shrinks_a_carried_prefix_extension` 仍在 256K 窗口下产生真实的 carried-prefix extension，并新增“把 `previous_candidate_id` 篡改为自身”必须 replay 失败的断言；C2 又用 `ctx04_strict_overflow_spends_one_extension_and_grows_coverage` 覆盖了第二次扩展的 lineage 篡改。
 
 ### 8.3 已知风险与未覆盖
 

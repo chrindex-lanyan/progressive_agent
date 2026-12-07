@@ -294,7 +294,7 @@ D 的“不直接放宽字节门”仍然有效：没有跨 Provider/CJK 的真�
 
 | 范围 | 结果 | 说明 |
 | --- | --- | --- |
-| `l2_fallback` | 50/50 通过 | 含 256K/64K、500K/64K、软压力早于硬门回退、v4 死区单调性、`operator_cap` 约束 L2 摘要与旧宽前缀复用、C2 审计、L1-L2 前缀固定及结构化溢出恢复回归。 |
+| `l2_fallback` | 51/51 通过 | 含 256K/64K、500K/64K、软压力早于硬门回退、v4 死区单调性、`operator_cap` 约束 L2 摘要与旧宽前缀复用、C2 审计、L1-L2 前缀固定及结构化溢出恢复回归。 |
 | `compaction::tests` | 30/30 通过 | 含 `ContextBudget`、v4 门禁单调性、v3 旧回放、L1 保护性 skip、3 档 `plan_l1_with_pinned` 固定与超大尾部抢占、自适应 keep 与 L2 预算/wire 校验。 |
 | `providers::chat` / `anthropic_vertical` | 52/52 与 29/29 通过 | 含四协议 HTTP 400/413 结构化超窗映射、自由文本/空 413 负例、401/403 不读体、Anthropic 流式 `model_context_window_exceeded` 恢复与签名思考前缀保护。 |
 | 格式与静态检查 | `cargo fmt --all -- --check`、`cargo clippy --offline --locked --workspace --all-targets -- -D warnings` 通过 | 全工作区零告警。 |

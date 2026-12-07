@@ -161,6 +161,15 @@ struct L2AttemptFailure {
     reason: &'static str,
 }
 
+/// Real L2 failure captured on Pass 1 when pinned L1 defers blocking for an
+/// unpinned retry; replayed on Pass 2 only if Pass 1 actually sent a summary
+/// request (`spent > 0`) and Pass 2 cannot issue a new summary due to budget.
+struct DeferredL2Failure {
+    failure: GateFailure,
+    reason: &'static str,
+    detail: Value,
+}
+
 struct L1Parts {
     applied: u32,
     replaced_bytes: u64,
@@ -952,15 +961,25 @@ impl RuntimeService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn l2_failure(
         &self,
         session: Uuid,
         failure: GateFailure,
-        reason: &str,
+        reason: &'static str,
         detail: Value,
         fallback_raw: bool,
         manual: bool,
+        capture: Option<&mut Option<DeferredL2Failure>>,
     ) -> Result<Option<PendingCompaction>, RpcError> {
+        if let Some(slot) = capture {
+            *slot = Some(DeferredL2Failure {
+                failure,
+                reason,
+                detail,
+            });
+            return Ok(None);
+        }
         if fallback_raw {
             if manual {
                 self.manual_compact_failed(session, reason, detail).await?;
@@ -1150,6 +1169,7 @@ impl RuntimeService {
                     false,
                     overflow_recovery,
                     2,
+                    None,
                 )
                 .await;
         }
@@ -1160,6 +1180,7 @@ impl RuntimeService {
             .and_then(|state| state.owner.as_ref())
             .map_or(0, |owner| owner.requests);
         let mut use_l2_pins = settings.l2_enabled;
+        let mut prior_l2_failure: Option<DeferredL2Failure> = None;
         let mut pass_history = history;
         let mut pass_view = view;
         loop {
@@ -1283,6 +1304,7 @@ impl RuntimeService {
                                     can_retry_unpinned,
                                     overflow_recovery,
                                     max_new_summaries,
+                                    Some(&mut prior_l2_failure),
                                 )
                                 .await?;
                         }
@@ -1313,6 +1335,7 @@ impl RuntimeService {
                                     can_retry_unpinned,
                                     overflow_recovery,
                                     max_new_summaries,
+                                    Some(&mut prior_l2_failure),
                                 )
                                 .await?;
                             let accepted = pending.as_ref().is_some_and(|p| {
@@ -1413,6 +1436,15 @@ impl RuntimeService {
             let Some((next_history, next_view)) = saved_for_unpinned else {
                 return Ok(None);
             };
+            let spent_pass1 = self
+                .lock()
+                .sessions
+                .get(&session)
+                .and_then(|state| state.owner.as_ref())
+                .map_or(0, |owner| owner.requests.saturating_sub(requests_before));
+            if spent_pass1 == 0 {
+                prior_l2_failure = None;
+            }
             pass_history = next_history;
             pass_view = next_view;
             use_l2_pins = false;
@@ -1840,6 +1872,7 @@ impl RuntimeService {
         defer_block: bool,
         overflow_recovery: bool,
         max_new_summaries: u8,
+        mut deferred_failure: Option<&mut Option<DeferredL2Failure>>,
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let keep = l1.keep_recent_messages;
         let fail_non_blocking = fallback_raw || defer_block;
@@ -1885,6 +1918,7 @@ impl RuntimeService {
                         base_detail,
                         fail_non_blocking,
                         fail_manual,
+                        deferred_failure.filter(|_| defer_block),
                     )
                     .await;
             }
@@ -1897,6 +1931,7 @@ impl RuntimeService {
                         base_detail,
                         fail_non_blocking,
                         fail_manual,
+                        deferred_failure.filter(|_| defer_block),
                     )
                     .await;
             }
@@ -1915,6 +1950,7 @@ impl RuntimeService {
                         detail,
                         fail_non_blocking,
                         fail_manual,
+                        deferred_failure.filter(|_| defer_block),
                     )
                     .await;
             }
@@ -1927,6 +1963,7 @@ impl RuntimeService {
                         base_detail,
                         fail_non_blocking,
                         fail_manual,
+                        deferred_failure.filter(|_| defer_block),
                     )
                     .await;
             }
@@ -2004,6 +2041,22 @@ impl RuntimeService {
         let required_requests = if candidate.is_some() { 1 } else { 2 };
         if remaining_requests < required_requests || (candidate.is_none() && max_new_summaries == 0)
         {
+            if !defer_block
+                && candidate.is_none()
+                && let Some(prior) = deferred_failure.as_deref_mut().and_then(Option::take)
+            {
+                return self
+                    .l2_failure(
+                        session,
+                        prior.failure,
+                        prior.reason,
+                        prior.detail,
+                        fail_non_blocking,
+                        fail_manual,
+                        None,
+                    )
+                    .await;
+            }
             let mut detail = base_detail.clone();
             detail["l2"] = json!({
                 "stage": "request_budget",
@@ -2017,6 +2070,7 @@ impl RuntimeService {
                     detail,
                     fail_non_blocking,
                     fail_manual,
+                    deferred_failure.filter(|_| defer_block),
                 )
                 .await;
         }
@@ -2069,6 +2123,7 @@ impl RuntimeService {
                                 detail,
                                 fail_non_blocking,
                                 fail_manual,
+                                deferred_failure.filter(|_| defer_block),
                             )
                             .await;
                     }
@@ -2102,6 +2157,7 @@ impl RuntimeService {
                         detail,
                         fail_non_blocking,
                         fail_manual,
+                        deferred_failure.filter(|_| defer_block),
                     )
                     .await;
             }
@@ -2259,6 +2315,7 @@ impl RuntimeService {
                             detail,
                             fail_non_blocking,
                             fail_manual,
+                            deferred_failure.filter(|_| defer_block),
                         )
                         .await;
                 }
@@ -2365,6 +2422,7 @@ impl RuntimeService {
                         detail,
                         fail_non_blocking,
                         fail_manual,
+                        deferred_failure.filter(|_| defer_block),
                     )
                     .await;
             }
@@ -2581,7 +2639,7 @@ impl RuntimeService {
             }
             _ => (std::collections::BTreeMap::new(), None),
         };
-        let draft = crate::compaction::plan_l1_with_pinned(
+        let (draft, altered_selection) = match crate::compaction::plan_l1_with_pinned(
             view,
             &sources,
             &limits,
@@ -2590,13 +2648,12 @@ impl RuntimeService {
             &pinned,
             oversized_limit,
         )
-        .unwrap_or_default();
-        let pinned_evicted = !pinned.is_empty()
-            && draft.as_ref().is_some_and(|draft| {
-                draft.transforms.len() == limits.max_transforms
-                    && (draft.candidates as usize) > draft.transforms.len()
-            });
-        Ok((sources, draft, pinned_evicted))
+        .unwrap_or_default()
+        {
+            Some((draft, altered)) => (Some(draft), altered),
+            None => (None, false),
+        };
+        Ok((sources, draft, altered_selection))
     }
 
     pub(super) async fn snapshot_main(

@@ -1344,6 +1344,7 @@ pub fn plan_l1(
         &BTreeMap::new(),
         None,
     )
+    .map(|planned| planned.map(|(draft, _)| draft))
 }
 
 /// Like `plan_l1`, but keeps already-applied L1 transforms from an active L2
@@ -1351,7 +1352,8 @@ pub fn plan_l1(
 /// replacement digest still matches verbatim. Candidates whose raw content
 /// meets or exceeds `oversized_content_bytes` stay in tier 0 so pinned prefix
 /// entries cannot deadlock L2 when a single tool output exceeds the summary
-/// input budget.
+/// input budget. The returned boolean is `true` iff tier ordering selected a
+/// strictly different candidate subset than pure unpinned `(savings desc, index asc)`.
 pub(crate) fn plan_l1_with_pinned(
     messages: &[Value],
     sources: &[MessageSource],
@@ -1360,7 +1362,7 @@ pub(crate) fn plan_l1_with_pinned(
     contract: &Contract,
     pinned_replacements: &BTreeMap<Uuid, String>,
     oversized_content_bytes: Option<usize>,
-) -> Result<Option<L1Draft>, PlanError> {
+) -> Result<Option<(L1Draft, bool)>, PlanError> {
     if has_provider_continuation(messages) || !contract.allows(KIND_TOOL_RESULT_REPLACE) {
         return Ok(None);
     }
@@ -1477,6 +1479,20 @@ pub(crate) fn plan_l1_with_pinned(
     } else {
         Vec::new()
     };
+    // Pure unpinned top-K is a strict total order on `(savings, Reverse(index))`.
+    // Tier ranking alters the selected subset iff some discarded candidate
+    // strictly outranks some kept candidate under that unpinned order.
+    let worst_kept = candidates_by_savings
+        .iter()
+        .map(|candidate| (candidate.savings, std::cmp::Reverse(candidate.index)))
+        .min();
+    let best_discarded = discarded
+        .iter()
+        .map(|candidate| (candidate.savings, std::cmp::Reverse(candidate.index)))
+        .max();
+    let altered_selection = worst_kept
+        .zip(best_discarded)
+        .is_some_and(|(kept, dropped)| dropped > kept);
     for candidate in &discarded {
         pending_skips.push((
             candidate.index,
@@ -1543,13 +1559,16 @@ pub(crate) fn plan_l1_with_pinned(
     if transforms.is_empty() {
         return Ok(None);
     }
-    Ok(Some(L1Draft {
-        transforms,
-        replacements,
-        candidates,
-        skipped,
-        replaced_bytes,
-    }))
+    Ok(Some((
+        L1Draft {
+            transforms,
+            replacements,
+            candidates,
+            skipped,
+            replaced_bytes,
+        },
+        altered_selection,
+    )))
 }
 
 impl L1Draft {

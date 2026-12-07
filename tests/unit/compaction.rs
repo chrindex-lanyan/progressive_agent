@@ -1708,7 +1708,7 @@ fn plan_l1_with_pinned_preserves_l2_prefix_drops_stale_hash_and_yields_to_oversi
     lim.max_transforms = 1;
     let mut pinned = BTreeMap::new();
     pinned.insert(s_small.event_id, small_sha.clone());
-    let kept = plan_l1_with_pinned(
+    let (kept, kept_altered) = plan_l1_with_pinned(
         &messages,
         &sources,
         &lim,
@@ -1719,6 +1719,10 @@ fn plan_l1_with_pinned_preserves_l2_prefix_drops_stale_hash_and_yields_to_oversi
     )
     .unwrap()
     .unwrap();
+    assert!(
+        kept_altered,
+        "pinning small over larger med must report altered_selection=true"
+    );
     assert_eq!(kept.transforms.len(), 1);
     assert_eq!(kept.transforms[0].target_event_id, s_small.event_id);
     assert!(
@@ -1730,7 +1734,7 @@ fn plan_l1_with_pinned_preserves_l2_prefix_drops_stale_hash_and_yields_to_oversi
     // 2. Stale replacement digest (e.g. L1 preview policy changed) drops the pin.
     let mut stale = BTreeMap::new();
     stale.insert(s_small.event_id, "0".repeat(64));
-    let unpinned = plan_l1_with_pinned(
+    let (unpinned, stale_altered) = plan_l1_with_pinned(
         &messages,
         &sources,
         &lim,
@@ -1741,6 +1745,7 @@ fn plan_l1_with_pinned_preserves_l2_prefix_drops_stale_hash_and_yields_to_oversi
     )
     .unwrap()
     .unwrap();
+    assert!(!stale_altered, "stale pin matches pure top-K");
     assert_eq!(unpinned.transforms[0].target_event_id, s_med.event_id);
 
     // 3. Oversized candidate (>= summary limit) enters tier 0 and preempts pinned small.
@@ -1762,7 +1767,7 @@ fn plan_l1_with_pinned_preserves_l2_prefix_drops_stale_hash_and_yields_to_oversi
         source("user.message", 9, None),
         source("user.message", 10, None),
     ];
-    let preempted = plan_l1_with_pinned(
+    let (preempted, preempted_altered) = plan_l1_with_pinned(
         &messages_huge,
         &sources_huge,
         &lim,
@@ -1773,6 +1778,10 @@ fn plan_l1_with_pinned_preserves_l2_prefix_drops_stale_hash_and_yields_to_oversi
     )
     .unwrap()
     .unwrap();
+    assert!(
+        !preempted_altered,
+        "oversized huge already beats small in pure top-K"
+    );
     assert_eq!(preempted.transforms[0].target_event_id, s_huge.event_id);
 
     // 4. An already-pinned oversized item stays in tier 0 so a new oversized tail
@@ -1819,7 +1828,7 @@ fn plan_l1_with_pinned_preserves_l2_prefix_drops_stale_hash_and_yields_to_oversi
         .clone();
     pinned.insert(s_pin_big.event_id, pin_big_sha);
     lim.max_transforms = 2;
-    let chosen = plan_l1_with_pinned(
+    let (chosen, chosen_altered) = plan_l1_with_pinned(
         &messages_both,
         &sources_both,
         &lim,
@@ -1830,10 +1839,136 @@ fn plan_l1_with_pinned_preserves_l2_prefix_drops_stale_hash_and_yields_to_oversi
     )
     .unwrap()
     .unwrap();
+    assert!(
+        !chosen_altered,
+        "two oversized items already equal pure top-2"
+    );
     let ids: Vec<Uuid> = chosen
         .transforms
         .iter()
         .map(|t| t.target_event_id)
         .collect();
     assert_eq!(ids, vec![s_pin_big.event_id, s_huge.event_id]);
+
+    // 5. Extra candidate inside recent_window (candidates > max_transforms, discarded empty)
+    // must NOT falsely report altered_selection.
+    let (c_rec, s_c_rec, m_rec, s_rec) = make_pair(20, "call_rec", 25_000);
+    let msgs_rec = vec![
+        json!({"role": "system", "content": "sys"}),
+        messages[1].clone(),
+        messages[2].clone(),
+        c_rec,
+        m_rec,
+    ];
+    let srcs_rec = vec![sources[0].clone(), sources[1].clone(), s_c_rec, s_rec];
+    lim.max_transforms = 1;
+    let mut pin_only_small = BTreeMap::new();
+    pin_only_small.insert(s_small.event_id, small_sha.clone());
+    let (rec_draft, rec_altered) = plan_l1_with_pinned(
+        &msgs_rec,
+        &srcs_rec,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pin_only_small,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(rec_draft.candidates, 2);
+    assert_eq!(rec_draft.transforms.len(), 1);
+    assert!(
+        !rec_altered,
+        "protected recent_window candidate must not trigger fallback"
+    );
+
+    // 6. Pinned item already strictly better than discarded tail -> altered_selection=false.
+    let med_sha = baseline
+        .transforms
+        .iter()
+        .find(|t| t.target_event_id == s_med.event_id)
+        .unwrap()
+        .replacement_asset
+        .sha256
+        .clone();
+    let mut pin_med = BTreeMap::new();
+    pin_med.insert(s_med.event_id, med_sha);
+    let (_, med_altered) = plan_l1_with_pinned(
+        &messages,
+        &sources,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pin_med,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        !med_altered,
+        "pinned item already in pure top-K must report false"
+    );
+
+    // 7. Equal-savings tie-break: pinning the later index over an earlier equal-savings
+    // index alters selection (true); pinning the earlier index matches pure top-K (false).
+    let (c_eq1, s_c_eq1, m_eq1, s_eq1) = make_pair(30, "call_eq1", 10_000);
+    let (c_eq2, s_c_eq2, m_eq2, s_eq2) = make_pair(32, "call_eq2", 10_000);
+    let msgs_eq = vec![
+        json!({"role": "system", "content": "sys"}),
+        c_eq1,
+        m_eq1,
+        c_eq2,
+        m_eq2,
+        json!({"role": "user", "content": "r1"}),
+        json!({"role": "user", "content": "r2"}),
+    ];
+    let srcs_eq = vec![
+        s_c_eq1,
+        s_eq1.clone(),
+        s_c_eq2,
+        s_eq2.clone(),
+        source("user.message", 34, None),
+        source("user.message", 35, None),
+    ];
+    lim.max_transforms = 2;
+    let eq_both = plan_l1(&msgs_eq, &srcs_eq, &lim, &BTreeSet::new(), &contract())
+        .unwrap()
+        .unwrap();
+    let eq1_sha = eq_both.transforms[0].replacement_asset.sha256.clone();
+    let eq2_sha = eq_both.transforms[1].replacement_asset.sha256.clone();
+    lim.max_transforms = 1;
+    let mut pin_later = BTreeMap::new();
+    pin_later.insert(s_eq2.event_id, eq2_sha);
+    let (_, later_altered) = plan_l1_with_pinned(
+        &msgs_eq,
+        &srcs_eq,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pin_later,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        later_altered,
+        "pinning later equal-savings candidate differs from unpinned index order"
+    );
+    let mut pin_earlier = BTreeMap::new();
+    pin_earlier.insert(s_eq1.event_id, eq1_sha);
+    let (_, earlier_altered) = plan_l1_with_pinned(
+        &msgs_eq,
+        &srcs_eq,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pin_earlier,
+        Some(50_000),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        !earlier_altered,
+        "pinning earlier equal-savings candidate matches pure top-K"
+    );
 }

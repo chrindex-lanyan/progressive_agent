@@ -3029,8 +3029,8 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
         .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
         .count();
 
-    // Tighten budget to 120K: each big result (~60 KB) is below tier-0 (~113 KB),
-    // yet together (~120 KB) they exceed both summary_input_budget and strict gate.
+    // Tighten budget to 130K: each big result (~70 KB) is below tier-0 (~123 KB),
+    // yet together (~140 KB) they exceed both summary_input_budget and strict gate.
     let mut settings = f.runtime.live_settings();
     settings.context_budget_tokens = Some(130_000);
     f.runtime.install_runtime_settings(settings);
@@ -3140,9 +3140,8 @@ async fn provider_overflow_allows_l1_only_recovery_at_max_requests_two() {
         .append(f.session, "user.message", old_user_payload("spacer".into()))
         .await
         .unwrap();
-    // Queue /compact right after turn 2's snapshot #1? Pre-mark directly before overflow call
-    // isn't needed if we run turn 2 with max_requests = 2 (no manual queued on snapshot #1),
-    // verifying remaining_requests == 1 skips L2 summary and recovers via L1-only v3 snapshot.
+    // With max_requests = 2, snapshot #1 leaves remaining_requests == 1, so overflow
+    // recovery skips issuing a new L2 summary and succeeds via an L1-only v3 snapshot.
     context_turn(&f, "trigger l1-only overflow recovery", false).await;
 
     assert_eq!(f.mock.requests.lock().unwrap().len(), 4);
@@ -3271,4 +3270,175 @@ async fn provider_overflow_on_wake_reminder_does_not_duplicate_injection() {
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true
     );
+}
+
+#[tokio::test]
+async fn l1_pinning_preserves_pass1_l2_summary_insufficient_on_pass2_budget_cap() {
+    // Covers both spent == 1 (max_requests = 2 -> remaining_requests = 1 on Pass 2)
+    // and spent == 2 (C1 + C2 exhausted -> max_new_summaries = 0 on Pass 2 with ample
+    // remaining_requests). Both must preserve `l2_summary_insufficient` (and C2
+    // `extension_retry` when spent == 2) instead of overwriting with
+    // `l2_request_budget_reserved` / `context_window_exceeded`.
+    for (case_name, max_requests, extra_chunks, expected_extension_retry) in [
+        (
+            "spent_1_max_requests_2",
+            2u32,
+            vec!["c".repeat(60_000)],
+            false,
+        ),
+        (
+            "spent_2_c1_plus_c2",
+            6u32,
+            vec!["c".repeat(110_000), "d".repeat(110_000)],
+            true,
+        ),
+    ] {
+        let mut replies = vec![
+            calls(&[("s", "file.list", json!({"path":"small","limit":256}))]),
+            text("small listed"),
+            l2_reply("initial pinned summary"),
+            text("turn2 done"),
+            calls(&[("m", "file.list", json!({"path":"med","limit":256}))]),
+            text("med listed"),
+            l2_reply("pass1 c1 still insufficient"),
+        ];
+        if expected_extension_retry {
+            replies.push(l2_reply("pass1 c2 still insufficient"));
+        }
+        let mut f = fixture(
+            replies,
+            RuntimeSettings {
+                max_requests: 6,
+                compaction: crate::compaction::CompactionSettings {
+                    enabled: true,
+                    l1_enabled: true,
+                    l2_enabled: true,
+                    l1_max_transforms: 1,
+                    l1_min_result_bytes: 2_048,
+                    l1_preview_bytes: 2_048,
+                    l1_min_savings_bytes: 1_024,
+                    l1_keep_recent_messages: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        // Declared 200K window with tools enabled so GateFailure::Window routes
+        // through `(Window, "l2_summary_insufficient") => "l2_summary_insufficient"`.
+        let mut catalog = f.runtime.registry().catalog().clone();
+        let model = catalog
+            .providers
+            .get_mut("legacy")
+            .unwrap()
+            .models
+            .get_mut("default")
+            .unwrap();
+        model.legacy_context = false;
+        model.context_window_source = crate::providers::catalog::ContextWindowSource::Declared;
+        model.context_window = 200_000;
+        model.output_tokens = Some(4_096);
+        model.max_output_tokens = 4_096;
+        model.tools = true;
+        let registry = Arc::new(
+            ProviderRegistry::with_test_lookup(
+                catalog,
+                Arc::new(|_| Some("loopback-test-only".into())),
+            )
+            .unwrap(),
+        );
+        f.runtime.shutdown();
+        f.runtime = RuntimeService::new_configured(
+            f.runtime.store.clone(),
+            f.runtime.tools.clone(),
+            registry,
+            PromptSettings::default(),
+            f.runtime.live_settings(),
+            f.runtime.events.clone(),
+        );
+        f.runtime.recover().await.unwrap();
+        f.runtime.hydrate(f.session).await.unwrap();
+        f.runtime.bind_session_model(f.session).await.unwrap();
+
+        for (name, count) in [("small", 40usize), ("med", 120usize)] {
+            let dir = f.workspace.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            for idx in 0..count {
+                std::fs::write(dir.join(format!("{idx:04}-{}", "f".repeat(150))), b"").unwrap();
+            }
+        }
+        f.runtime.activate();
+
+        // Turn 1: small tool result (~7 KB).
+        context_turn(&f, "list small", false).await;
+        // Turn 2: pin `small` inside L2 covered prefix.
+        for content in [
+            "a".repeat(90_000),
+            "b".repeat(90_000),
+            "x".repeat(30_000),
+            "recent".into(),
+        ] {
+            f.runtime
+                .append(f.session, "user.message", old_user_payload(content))
+                .await
+                .unwrap();
+        }
+        context_turn(&f, "seed l2 pin", false).await;
+        assert!(!controls(&f).await.budget_exhausted, "{case_name}: turn2");
+
+        // Turn 3: larger tool result `med` (~24 KB > ~7 KB) outside covered prefix.
+        context_turn(&f, "list med", false).await;
+        assert!(!controls(&f).await.budget_exhausted, "{case_name}: turn3");
+
+        // Turn 4: add un-summarized chunks + an un-compactable recent message
+        // (180 KB inside keep_recent_messages = 2) so Pass 1 spends 1 or 2 summary
+        // calls and still fails `l2_summary_insufficient`, then Pass 2 hits the
+        // budget cap with `altered_selection == true`.
+        let mut settings = f.runtime.live_settings();
+        settings.max_requests = max_requests;
+        f.runtime.install_runtime_settings(settings);
+        for chunk in extra_chunks {
+            f.runtime
+                .append(f.session, "user.message", old_user_payload(chunk))
+                .await
+                .unwrap();
+        }
+        f.runtime
+            .append(
+                f.session,
+                "user.message",
+                old_user_payload("r".repeat(180_000)),
+            )
+            .await
+            .unwrap();
+        context_turn(&f, "impossible recent", false).await;
+
+        let history = events(&f).await;
+        let blocked = history
+            .iter()
+            .rev()
+            .find(|e| e.kind == "audit.note" && e.payload["action"] == "context_blocked")
+            .unwrap_or_else(|| panic!("{case_name}: expected context_blocked"));
+        assert_eq!(
+            blocked.payload["reason"], "l2_summary_insufficient",
+            "{case_name}: blocked={}",
+            blocked.payload
+        );
+        if expected_extension_retry {
+            assert_eq!(
+                blocked.payload["detail"]["l2"]["extension_retry"]["attempted"], true,
+                "{case_name}: must preserve Pass 1 C2 extension_retry audit: {}",
+                blocked.payload
+            );
+        }
+        let finished = history
+            .iter()
+            .rev()
+            .find(|e| e.kind == "run.finished")
+            .expect("run.finished");
+        assert_eq!(
+            finished.payload["reason"], "l2_summary_insufficient",
+            "{case_name}: Window gate must preserve l2_summary_insufficient on run.finished"
+        );
+    }
 }

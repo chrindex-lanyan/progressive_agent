@@ -2072,7 +2072,7 @@ async fn ctx01_archive_rejects_modified_or_omitted_fresh_summary_usage() {
 }
 
 #[tokio::test]
-async fn ctx01_recall_accepts_plan_v3_window_fallback_snapshot() {
+async fn ctx01_recall_accepts_plan_v4_window_fallback_snapshot() {
     let f = deepseek_fixture(
         vec![
             l2_reply("window fallback summary"),
@@ -2087,7 +2087,7 @@ async fn ctx01_recall_accepts_plan_v3_window_fallback_snapshot() {
     let main = context_events(&history, "request.snapshot")
         .filter(|e| e.payload["purpose"] == "main")
         .last()
-        .expect("plan v3 main snapshot");
+        .expect("plan v4 main snapshot");
     assert_eq!(main.payload["projection_version"], 4);
     assert_eq!(
         main.payload["context_plan_format_version"],

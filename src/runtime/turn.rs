@@ -977,7 +977,7 @@ impl RuntimeService {
         let threshold = crate::compaction::pressure_threshold(
             budget.model_window,
             budget.output_reserve,
-            budget.effective_window() as usize,
+            budget.input_budget_tokens() as usize,
         );
         // The conservative admission estimate can reject earlier than the
         // density estimate; anchor proactive pressure to 90% of the strict byte

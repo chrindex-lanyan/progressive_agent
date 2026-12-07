@@ -558,7 +558,7 @@ pub struct PlanGate {
     pub window_fallback: Option<L2WindowFallback>,
 }
 
-/// V3 gate evidence: preserve the operator cap even when above the model window.
+/// V3/V4 gate evidence: preserve the operator cap even when above the model window.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct L2WindowFallback {
@@ -602,7 +602,7 @@ pub struct PlanTransform {
 }
 
 /// L2 summary segment of a version-2 plan. Version-1 plans always carry
-/// `l2: null`; the richer shape is accepted in versions 2 and 3.
+/// `l2: null`; the richer shape is accepted in versions 2, 3 and 4.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PlanL2 {
@@ -782,7 +782,10 @@ impl ContextBudget {
 
     /// Wire admission check for a frozen L2 summary request body.
     pub(crate) fn summary_wire_fits(self, body_bytes: usize) -> bool {
-        (body_bytes as u64) <= self.main_strict_limit()
+        (body_bytes as u64)
+            .saturating_add(u64::from(self.output_reserve))
+            .saturating_add(FIXED_WIRE_MARGIN_BYTES)
+            <= self.effective_window()
     }
 }
 
@@ -1886,6 +1889,9 @@ pub(crate) fn l2_window_fallback_limit_v4(
     output: u64,
     explicit_cap: Option<u64>,
 ) -> u64 {
+    if window <= output.saturating_add(FIXED_WIRE_MARGIN_BYTES) {
+        return 0;
+    }
     let margin = (window / 100).min(MAX_WINDOW_FALLBACK_OVERRUN_BYTES);
     window
         .saturating_sub(output)

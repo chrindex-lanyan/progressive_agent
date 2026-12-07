@@ -61,7 +61,7 @@ fn protected_team_change() -> RpcError {
 pub(super) fn creation_definition() -> Value {
     json!({"type":"function","function":{
         "name":CREATION_TOOL,
-        "description":"Register a child member for current user-requested work. With an explicit task, wait for one text-only response. The child gets no tools, history, or way to spawn agents; this does not dispatch or wake other members.",
+        "description":"Delegate a standalone sub-question or independent review/analysis to a child member (waits for one text-only response with no tools, history, or nesting) when splitting thought work helps. Register only for current user-requested work; does not dispatch or wake other members.",
         "parameters":{"type":"object","additionalProperties":false,"required":["name"],"properties":{
             "name":{"type":"string","maxLength":64},
             "context":{"type":"string","maxLength":8192},

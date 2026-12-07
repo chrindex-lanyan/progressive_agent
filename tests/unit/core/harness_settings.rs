@@ -771,8 +771,8 @@ async fn harness_reminder_thresholds_validate_persist_and_reset_to_defaults() {
     }
     for (field, default, min, max, value) in [
         ("clock_notice_interval_minutes", 30, 10, 120, 120),
-        ("progress_reminder_rounds", 10, 1, 10_000, 1),
-        ("progress_reminder_steps", 100, 1, 100_000, 61),
+        ("progress_reminder_rounds", 5, 1, 10_000, 1),
+        ("progress_reminder_steps", 30, 1, 100_000, 61),
         ("progress_reminder_minutes", 30, 10, 120, 10),
     ] {
         assert_eq!(get["effective"]["runtime"][field], default);

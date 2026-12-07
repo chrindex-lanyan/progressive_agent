@@ -74,7 +74,7 @@ pub(super) const DESCRIPTION_TOOL_SCHEMA_BUDGET_DELTA: usize = 4096;
 // that measured body; genuinely oversized requests must still fail the gate.
 const HELP_LOOP_BUDGET_TOKENS: usize = 65536;
 // Compaction thresholds cover the main request only, not a repeated help result.
-pub(super) const R01_MAIN_SCHEMA_BUDGET_DELTA: usize = 1712;
+pub(super) const R01_MAIN_SCHEMA_BUDGET_DELTA: usize = 1884;
 pub(super) const R02_MAIN_SCHEMA_BUDGET_DELTA: usize = 3098;
 
 // Preserve the original raw-vs-L2 boundary when JOB adds read-only diagnostics
@@ -3058,14 +3058,16 @@ async fn every_tenth_turn_has_one_replayable_progress_reminder() {
         .iter()
         .filter(|e| e.kind == "progress.reminder")
         .collect();
-    assert_eq!(reminders.len(), 1);
-    let reminder = reminders[0];
-    assert_eq!(reminder.payload["checkpoint"]["rounds"], 10);
-    assert_eq!(reminder.payload["checkpoint"]["steps"], 9);
+    assert_eq!(reminders.len(), 2);
+    assert_eq!(reminders[0].payload["checkpoint"]["rounds"], 5);
+    assert_eq!(reminders[0].payload["checkpoint"]["steps"], 4);
+    assert_eq!(reminders[1].payload["checkpoint"]["rounds"], 5);
+    assert_eq!(reminders[1].payload["checkpoint"]["steps"], 4);
     let requests = f.mock.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 11);
-    assert!(!requests[8].to_string().contains("10 main rounds started"));
-    assert!(requests[9].to_string().contains("10 main rounds started"));
+    assert!(!requests[3].to_string().contains("5 main rounds started"));
+    assert!(requests[4].to_string().contains("5 main rounds started"));
+    assert!(requests[9].to_string().contains("5 main rounds started"));
     assert_eq!(
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true

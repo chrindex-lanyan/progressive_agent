@@ -686,6 +686,101 @@ fn plan_l1_keeps_large_savings_when_candidates_exceed_max_transforms() {
 }
 
 #[test]
+fn plan_l1_keeps_protective_skips_when_discarded_candidates_exceed_cap() {
+    let mut messages = vec![
+        json!({"role": "system", "content": "system"}),
+        json!({"role": "user", "content": "start"}),
+    ];
+    let mut sources = vec![source("user.message", 1, None)];
+    let mut seq = 2u64;
+    let push_tool = |messages: &mut Vec<Value>,
+                     sources: &mut Vec<MessageSource>,
+                     seq: &mut u64,
+                     id: &str,
+                     bytes: usize,
+                     effect: &str| {
+        let call_id = Uuid::new_v4();
+        messages.push(assistant_call(id, "file.read"));
+        messages.push(tool_message(id, &"x".repeat(bytes)));
+        sources.push(source("model.response", *seq, None));
+        let event = source(
+            "tool.result",
+            *seq + 1,
+            Some(facts(call_id, id, "completed", effect)),
+        );
+        let event_id = event.event_id;
+        sources.push(event);
+        *seq += 2;
+        event_id
+    };
+
+    // 65 smaller old candidates discarded via max_transforms.
+    for i in 0..65 {
+        push_tool(
+            &mut messages,
+            &mut sources,
+            &mut seq,
+            &format!("small-{i}"),
+            4_500,
+            "read",
+        );
+    }
+    // 64 larger eligible candidates selected for transforms.
+    for i in 0..MAX_TRANSFORMS {
+        push_tool(
+            &mut messages,
+            &mut sources,
+            &mut seq,
+            &format!("big-{i}"),
+            12_000,
+            "read",
+        );
+    }
+    // Late protective skips must survive truncation to MAX_TRANSFORMS.
+    let unknown_id = push_tool(
+        &mut messages,
+        &mut sources,
+        &mut seq,
+        "unk",
+        9_000,
+        "unknown",
+    );
+    let recent_id = push_tool(&mut messages, &mut sources, &mut seq, "rec", 9_000, "read");
+
+    let mut cfg = limits();
+    cfg.keep_recent_messages = 2;
+    cfg.max_transforms = MAX_TRANSFORMS;
+    let draft = plan_l1(&messages, &sources, &cfg, &BTreeSet::new(), &contract())
+        .unwrap()
+        .expect("plan created");
+    assert_eq!(draft.transforms.len(), MAX_TRANSFORMS);
+    assert_eq!(draft.skipped.len(), MAX_TRANSFORMS);
+    assert!(
+        draft.skipped.iter().any(|skip| {
+            skip.target_event_id == unknown_id && skip.reason == SKIP_UNKNOWN_EFFECT
+        })
+    );
+    assert!(
+        draft
+            .skipped
+            .iter()
+            .any(|skip| { skip.target_event_id == recent_id && skip.reason == SKIP_RECENT_WINDOW })
+    );
+    // Skipped list remains in ascending history order.
+    let positions: Vec<usize> = draft
+        .skipped
+        .iter()
+        .map(|skip| {
+            sources
+                .iter()
+                .position(|source| source.event_id == skip.target_event_id)
+                .unwrap()
+        })
+        .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[test]
 fn truncation_respects_utf8_boundaries_and_never_grows() {
     let content = "😀中".repeat(200);
     assert!(content.len() > 1000);
@@ -962,6 +1057,72 @@ fn l2_v3_gate_keeps_the_operator_cap_and_an_independent_wire_ceiling() {
     assert_eq!(l2_window_fallback_limit(1_700_000, None), 1_716_128);
     assert_eq!(l2_window_fallback_limit(2_096_000, None), 2 * 1024 * 1024);
     assert_eq!(l2_window_fallback_limit(16_777_216, None), 2 * 1024 * 1024);
+}
+
+#[test]
+fn l2_v4_gate_eliminates_dead_zone_and_stays_monotone() {
+    let make_v4 = |window: u64, output: u64, cap: Option<u64>, after: u64| {
+        let mut plan = v2_plan();
+        plan.version = PLAN_FORMAT_VERSION_V4;
+        let effective = cap.map_or(window, |c| c.min(window));
+        plan.gate = PlanGate {
+            input_limit_bytes: l2_window_fallback_limit_v4(window, output, cap),
+            budget_tokens: effective,
+            window_tokens: window,
+            output_reserve_tokens: output,
+            before_body_bytes: after + 100_000,
+            after_body_bytes: after,
+            before_estimate_tokens: after + 100_000 + output + 256,
+            after_estimate_tokens: after + output + 256,
+            estimator: ESTIMATOR.into(),
+            window_fallback: Some(L2WindowFallback {
+                explicit_input_cap: cap,
+            }),
+        };
+        plan.l2 = Some(l2_segment(&plan.gate));
+        plan
+    };
+
+    // 1M / 8192: strict = 991,552, fallback = 1,001,552 (no dead zone in [991_553, 999_744]).
+    let mut strict_v2 = v2_plan();
+    strict_v2.gate = PlanGate {
+        input_limit_bytes: 991_552,
+        budget_tokens: 1_000_000,
+        window_tokens: 1_000_000,
+        output_reserve_tokens: 8_192,
+        before_body_bytes: 1_100_000,
+        after_body_bytes: 991_552,
+        before_estimate_tokens: 1_100_000 + 8_192 + 256,
+        after_estimate_tokens: 991_552 + 8_192 + 256,
+        estimator: ESTIMATOR.into(),
+        window_fallback: None,
+    };
+    strict_v2.l2 = Some(l2_segment(&strict_v2.gate));
+    assert!(encode_plan(&strict_v2).is_ok());
+
+    for valid_after in [991_553, 995_000, 999_744, 1_001_552] {
+        let plan = make_v4(1_000_000, 8_192, None, valid_after);
+        assert_eq!(decode_plan(&encode_plan(&plan).unwrap()).unwrap(), plan);
+    }
+    // At or below strict must use v2, not v4.
+    assert!(encode_plan(&make_v4(1_000_000, 8_192, None, 991_552)).is_err());
+    // Above fallback (including old unreserved 1,005,000) must be rejected.
+    assert!(encode_plan(&make_v4(1_000_000, 8_192, None, 1_001_553)).is_err());
+    assert!(encode_plan(&make_v4(1_000_000, 8_192, None, 1_005_000)).is_err());
+
+    // Legacy budget_tokens = window + output is rejected for v4.
+    let mut bad_budget = make_v4(1_000_000, 8_192, None, 995_000);
+    bad_budget.gate.budget_tokens = 1_008_192;
+    assert!(encode_plan(&bad_budget).is_err());
+
+    // Large output reserves (64K / 128K) keep bounded 1% fallback.
+    assert!(encode_plan(&make_v4(256_000, 64_000, None, 194_304)).is_ok());
+    assert!(encode_plan(&make_v4(256_000, 64_000, None, 194_305)).is_err());
+    assert!(encode_plan(&make_v4(1_000_000, 128_000, None, 881_744)).is_ok());
+    assert!(encode_plan(&make_v4(1_000_000, 128_000, None, 881_745)).is_err());
+
+    // Zero strict room rejects v4 fallback even if margin > 256.
+    assert!(encode_plan(&make_v4(64_000, 64_000, None, 1)).is_err());
 }
 
 #[test]

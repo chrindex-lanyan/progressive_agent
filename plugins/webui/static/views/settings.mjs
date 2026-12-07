@@ -476,7 +476,7 @@ function nextKey(prefix) { generatedKey += 1; return prefix + generatedKey; }
 export function suggestedOutputTokens(contextWindow, fallbackCap = 128000) {
   const cap = Number.isSafeInteger(fallbackCap) && fallbackCap > 0 ? fallbackCap : 128000;
   const raw = String(contextWindow ?? '').trim();
-  if (!/^\d+$/.test(raw)) return String(cap);
+  if (!/^(0|[1-9][0-9]*)$/.test(raw)) return String(cap);
   const win = Number(raw);
   if (!Number.isSafeInteger(win) || win < 1) return String(cap);
   return String(Math.min(cap, Math.max(1, Math.floor(win / 4))));
@@ -491,7 +491,7 @@ function defaultOutputCap(limits, defaults) {
 function outputBudgetPlaceholder(model, cap) {
   const suggested = Number(suggestedOutputTokens(model.context_window, cap));
   const raw = String(model.max_output_tokens ?? '').trim();
-  if (/^\d+$/.test(raw)) {
+  if (/^(0|[1-9][0-9]*)$/.test(raw)) {
     const declared = Number(raw);
     if (Number.isSafeInteger(declared) && declared > 0) return String(Math.min(declared, suggested));
   }
@@ -1988,7 +1988,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         value => updateModelField(provider.key, model.key, 'output_tokens', value),
         {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens'),
           placeholder: outputBudgetPlaceholder(model, outputCap),
-          hint: '留空时取 Core 默认 ' + (limitValue(providerLimits, 'default_output_tokens') ?? 4096) + ' 与模型声明的输出上限中较小的值；未显式声明最大输出时额外受窗口 1/4 限制。'});
+          hint: '浅色提示为窗口 1/4 建议值（不超过最大输出）；留空时已声明最大输出取 Core 默认 ' + (limitValue(providerLimits, 'default_output_tokens') ?? 4096) + ' 与最大输出中较小的值，未声明时额外受窗口 1/4 限制。'});
     }
     const checks = el(doc, 'div', 'settings-model-checks'); body.append(checks);
     checkField(checks, fieldId(model, 'enabled'), '启用该模型', model.enabled,

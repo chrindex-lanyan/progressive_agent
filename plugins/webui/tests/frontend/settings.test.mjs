@@ -2593,6 +2593,14 @@ test('output token placeholders track context_window without mutating unset valu
   assert.equal(suggestedOutputTokens(262144, 128000), '65536');
   assert.equal(suggestedOutputTokens(131072, 128000), '32768');
   assert.equal(suggestedOutputTokens('', 128000), '128000');
+  assert.equal(suggestedOutputTokens(0, 128000), '128000');
+  assert.equal(suggestedOutputTokens(1, 128000), '1');
+  assert.equal(suggestedOutputTokens(3, 128000), '1');
+  assert.equal(suggestedOutputTokens(-1, 128000), '128000');
+  assert.equal(suggestedOutputTokens(1.5, 128000), '128000');
+  assert.equal(suggestedOutputTokens('1e6', 128000), '128000');
+  assert.equal(suggestedOutputTokens('00256000', 128000), '128000');
+  assert.equal(suggestedOutputTokens('9007199254740992', 128000), '128000');
 
   const coreLimits = {...clone(providerLimits), default_output_tokens: 131072};
   const coreDefaults = clone(providerDefaults);

@@ -3616,3 +3616,260 @@ details[open]>summary{margin-bottom:8px}
     position:relative;
   }
 }
+/* Post-W6 viewer upgrade: rich syntax palette, single-surface full-height code/image viewer & synced editor */
+:root[data-style="material-design"] .syntax-preview .code-comment{color:var(--preview-comment);font-style:italic}
+:root[data-style="material-design"] .syntax-preview .code-type{color:var(--preview-type)}
+:root[data-style="material-design"] .syntax-preview .code-number{color:var(--preview-number)}
+:root[data-style="material-design"] .syntax-preview .code-fn{color:var(--preview-fn)}
+:root[data-style="material-design"] .syntax-preview .code-meta{color:var(--preview-meta)}
+:root[data-style="material-design"] .syntax-preview .code-prop{color:var(--preview-prop)}
+:root[data-style="material-design"] .syntax-preview .code-tag{color:var(--preview-tag)}
+:root[data-style="material-design"] .syntax-preview .code-diff-add{display:inline-block;min-width:100%;background:var(--ok-bg);color:var(--ok)}
+:root[data-style="material-design"] .syntax-preview .code-diff-del{display:inline-block;min-width:100%;background:var(--danger-bg);color:var(--danger)}
+
+:root[data-style="material-design"] #inspector:has(> #inspector-files-space:not([hidden])){
+  display:flex;
+  flex-direction:column;
+  overflow:hidden;
+}
+:root[data-style="material-design"] #inspector-files-space,
+:root[data-style="material-design"] #wf-shell{
+  flex:1 1 0;
+  min-height:0;
+}
+:root[data-style="material-design"] .wf-tree{
+  flex:0 0 auto;
+  max-height:min(28dvh,220px);
+}
+:root[data-style="material-design"] .wf-viewer{
+  flex:1 1 0;
+  min-height:180px;
+}
+:root[data-style="material-design"] .wf-viewer-actions button.is-active{
+  background:var(--tint);
+  color:var(--blue);
+  border-color:var(--blue);
+}
+:root[data-style="material-design"] .wf-viewer-body{
+  flex:1 1 0;
+  min-height:0;
+  max-height:none;
+  padding:12px 14px;
+}
+:root[data-style="material-design"] .wf-viewer-body.is-code-surface,
+:root[data-style="material-design"] .wf-viewer-body.is-image-surface{
+  padding:0;
+  display:flex;
+  flex-direction:column;
+}
+:root[data-style="material-design"] .wf-pad-note{
+  padding:10px 12px;
+  margin:0;
+}
+:root[data-style="material-design"] .wf-code-view{
+  display:flex;
+  align-items:stretch;
+  flex:1 1 auto;
+  min-height:100%;
+  min-width:0;
+  font-family:var(--font-mono);
+  font-size:12px;
+  line-height:19px;
+  tab-size:4;
+  font-variant-ligatures:none;
+  background:var(--card-bg);
+}
+:root[data-style="material-design"] .wf-code-gutter{
+  flex:0 0 auto;
+  display:flex;
+  flex-direction:column;
+  padding:10px 8px 10px 6px;
+  text-align:right;
+  color:var(--muted);
+  background:var(--soft);
+  border-right:1px solid var(--line-soft);
+  user-select:none;
+  font-variant-numeric:tabular-nums;
+}
+:root[data-style="material-design"] .wf-line-no{
+  display:block;
+  height:19px;
+  line-height:19px;
+  font-size:12px;
+}
+:root[data-style="material-design"] .wf-code-view pre.wf-code-pre{
+  flex:1 1 0;
+  min-width:0;
+  margin:0;
+  padding:10px 12px;
+  border:0;
+  border-radius:0;
+  background:transparent;
+  color:var(--text);
+  font-family:var(--font-mono);
+  font-size:12px;
+  line-height:19px;
+  white-space:pre;
+  overflow-x:auto;
+  overflow-y:visible;
+  max-height:none;
+}
+:root[data-style="material-design"] .wf-code-view.is-wrap pre.wf-code-pre{
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+}
+:root[data-style="material-design"] .wf-code-view.is-wrap .wf-code-gutter{
+  display:none;
+}
+:root[data-style="material-design"] .wf-code-body{
+  font-family:inherit;
+  font-size:inherit;
+  line-height:inherit;
+  background:transparent;
+  padding:0;
+  border:0;
+}
+
+/* Synced live-highlighted inline editor */
+:root[data-style="material-design"] .wf-editor-wrap{
+  flex:1 1 0;
+  min-height:180px;
+  display:flex;
+  flex-direction:column;
+  border-radius:11px;
+  border:1px solid var(--field-line);
+  background:var(--field-bg);
+  overflow:hidden;
+}
+:root[data-style="material-design"] .wf-editor-wrap[hidden]{
+  display:none;
+}
+:root[data-style="material-design"] .wf-editor-wrap:focus-within{
+  border-color:var(--focus);
+  box-shadow:0 0 0 2px var(--focus-ring);
+}
+:root[data-style="material-design"] .wf-editor-stage{
+  flex:1 1 0;
+  min-height:0;
+  display:flex;
+  position:relative;
+  overflow:hidden;
+}
+:root[data-style="material-design"] .wf-editor-gutter{
+  font-family:var(--font-mono);
+  font-size:12px;
+  line-height:19px;
+  white-space:pre;
+  overflow:hidden;
+  padding:10px 8px 10px 6px;
+}
+:root[data-style="material-design"] .wf-editor-layers{
+  position:relative;
+  flex:1 1 0;
+  min-width:0;
+  min-height:0;
+}
+:root[data-style="material-design"] .wf-editor-backdrop,
+:root[data-style="material-design"] .wf-editor-wrap textarea{
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  min-height:0;
+  margin:0;
+  padding:10px 12px;
+  border:0;
+  border-radius:0;
+  box-shadow:none;
+  resize:none;
+  font-family:var(--font-mono);
+  font-size:12px;
+  line-height:19px;
+  letter-spacing:0;
+  tab-size:4;
+  font-variant-ligatures:none;
+  white-space:pre;
+  overflow:auto;
+  box-sizing:border-box;
+}
+:root[data-style="material-design"] .wf-editor-backdrop{
+  pointer-events:none;
+  background:var(--field-bg);
+  color:var(--text);
+  scrollbar-width:none;
+}
+:root[data-style="material-design"] .wf-editor-backdrop::-webkit-scrollbar{
+  display:none;
+}
+/* Force identical glyph advance width in editor backdrop so caret never drifts (incl. CJK). */
+:root[data-style="material-design"] .wf-editor-backdrop span,
+:root[data-style="material-design"] .wf-editor-backdrop code{
+  font-weight:400;
+  font-style:normal;
+  font-family:inherit;
+  font-size:inherit;
+  line-height:inherit;
+  background:transparent;
+  padding:0;
+  border:0;
+}
+:root[data-style="material-design"] .wf-editor-wrap.is-highlighted textarea{
+  background:transparent;
+  color:transparent;
+  caret-color:var(--text-strong);
+  -webkit-text-fill-color:transparent;
+}
+:root[data-style="material-design"] .wf-editor-wrap.is-highlighted textarea::selection{
+  background:var(--focus-ring);
+  color:transparent;
+  -webkit-text-fill-color:transparent;
+}
+:root[data-style="material-design"] .wf-editor-wrap.is-wrap textarea{
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+}
+:root[data-style="material-design"] .wf-editor-wrap textarea:focus-visible{
+  outline:none;
+}
+:root[data-style="material-design"] .wf-editor-footer{
+  flex:none;
+  margin:0;
+  padding:4px 10px;
+  font-size:11px;
+  border-top:1px solid var(--line-soft);
+  background:var(--soft);
+  font-variant-numeric:tabular-nums;
+}
+
+/* Native image preview stage with zero-hex theme checkerboard */
+:root[data-style="material-design"] .wf-image-stage{
+  flex:1 1 auto;
+  min-height:180px;
+  display:grid;
+  place-items:center;
+  padding:14px;
+  overflow:auto;
+  background-color:var(--card-bg);
+  background-image:
+    linear-gradient(45deg,var(--soft) 25%,transparent 25%),
+    linear-gradient(-45deg,var(--soft) 25%,transparent 25%),
+    linear-gradient(45deg,transparent 75%,var(--soft) 75%),
+    linear-gradient(-45deg,transparent 75%,var(--soft) 75%);
+  background-size:16px 16px;
+  background-position:0 0,0 8px,8px -8px,-8px 0;
+}
+:root[data-style="material-design"] .wf-image-stage.is-actual{
+  display:block;
+}
+:root[data-style="material-design"] .wf-image-preview{
+  display:block;
+  max-width:100%;
+  max-height:100%;
+  object-fit:contain;
+  border-radius:6px;
+  border:1px solid var(--line-soft);
+}
+:root[data-style="material-design"] .wf-image-preview.is-actual{
+  max-width:none;
+  max-height:none;
+}

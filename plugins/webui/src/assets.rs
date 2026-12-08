@@ -2,6 +2,11 @@ use crate::transport::StaticAsset;
 
 pub const ASSETS: &[StaticAsset] = &[
     StaticAsset {
+        path: "/static/renderers/code-highlight.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/renderers/code-highlight.mjs"),
+    },
+    StaticAsset {
         path: "/static/views/workspace-files.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/views/workspace-files.mjs"),

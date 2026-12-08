@@ -10,9 +10,20 @@
 // - Space selection stays strictly in memory (no browser persistence per boundary policy).
 
 import {humanizeError} from '../rpc.mjs';
-import {boundedPre, el, filePreview} from '../renderers/safe.mjs';
+import {boundedPre, el, markdown} from '../renderers/safe.mjs';
+import {buildCodeViewer, detectLanguage, indentUnitFor, renderHighlightBackdrop} from '../renderers/code-highlight.mjs';
 
-const IMAGE_INLINE_EXTS = new Set(['png', 'jpeg', 'webp', 'gif', 'bmp']);
+const IMAGE_INLINE_EXTS = new Set(['png', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'avif']);
+const IMAGE_MIME_BY_EXT = new Map([
+  ['png', 'image/png'],
+  ['jpeg', 'image/jpeg'],
+  ['webp', 'image/webp'],
+  ['gif', 'image/gif'],
+  ['bmp', 'image/bmp'],
+  ['ico', 'image/x-icon'],
+  ['avif', 'image/avif'],
+  ['svg', 'image/svg+xml;charset=utf-8'],
+]);
 const DOC_GROUP_BY_EXT = new Map([
   ['pdf', 'pdf'],
   ['docx', 'office'],
@@ -20,7 +31,7 @@ const DOC_GROUP_BY_EXT = new Map([
   ['pptx', 'office'],
 ]);
 const IMAGE_CHUNK_BYTES = 384 * 1024;
-const IMAGE_MAX_BYTES = 4 * 1024 * 1024;
+const IMAGE_MAX_BYTES = 8 * 1024 * 1024;
 const VENV_INSTALL_TIMEOUT_MS = 200_000;
 const VENV_UNINSTALL_TIMEOUT_MS = 70_000;
 const VENV_EXTRACT_TIMEOUT_MS = 25_000;
@@ -39,8 +50,9 @@ function fileExt(path) {
 }
 
 function normalizedDocExt(path, media) {
-  const ext = (media?.extension || fileExt(path) || '').toLowerCase();
-  if (ext === 'jpg') return 'jpeg';
+  const mediaExt = (media?.extension || '').toLowerCase();
+  const ext = (mediaExt && mediaExt !== 'code' ? mediaExt : fileExt(path)).toLowerCase();
+  if (ext === 'jpg' || ext === 'jfif') return 'jpeg';
   return ext;
 }
 
@@ -49,14 +61,29 @@ function parentDirOf(path) {
   return idx > 0 ? path.slice(0, idx) : '';
 }
 
-function base64ToBlobUrl(base64, mime, urlApi = globalThis.URL) {
+function base64ChunksToBlobUrl(chunks, mime, urlApi = globalThis.URL) {
+  const type = mime || 'application/octet-stream';
   if (!urlApi || typeof urlApi.createObjectURL !== 'function' || typeof globalThis.atob !== 'function' || typeof globalThis.Blob !== 'function') {
-    return {url: `data:${mime || 'application/octet-stream'};base64,${base64}`, revoke: false};
+    return {url: `data:${type};base64,${chunks.join('')}`, revoke: false};
   }
-  const binary = globalThis.atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  const blob = new globalThis.Blob([bytes], {type: mime || 'application/octet-stream'});
+  const parts = [];
+  for (const chunk of chunks) {
+    if (!chunk) continue;
+    const binary = globalThis.atob(chunk);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    parts.push(bytes);
+  }
+  const blob = new globalThis.Blob(parts, {type});
+  return {url: urlApi.createObjectURL(blob), revoke: true};
+}
+
+function textToSvgBlobUrl(svgText, urlApi = globalThis.URL) {
+  const type = 'image/svg+xml;charset=utf-8';
+  if (!urlApi || typeof urlApi.createObjectURL !== 'function' || typeof globalThis.Blob !== 'function') {
+    return {url: `data:${type},${encodeURIComponent(svgText)}`, revoke: false};
+  }
+  const blob = new globalThis.Blob([svgText], {type});
   return {url: urlApi.createObjectURL(blob), revoke: true};
 }
 
@@ -186,6 +213,10 @@ export function createWorkspaceFilesView(state, {
     conflictReload: byId('wf-conflict-reload'),
     viewerBody: byId('wf-viewer-body'),
     editorWrap: byId('wf-editor-wrap'),
+    editorGutter: byId('wf-editor-gutter'),
+    editorBackdrop: byId('wf-editor-backdrop'),
+    editorCode: byId('wf-editor-code'),
+    editorFooter: byId('wf-editor-footer'),
     editor: byId('wf-editor'),
   };
 
@@ -196,9 +227,17 @@ export function createWorkspaceFilesView(state, {
   const expanded = new Set(['']);
   const loadingDirs = new Set();
 
+  let openToken = 0;
   let currentFile = null; // {path, bytes, sha256, encoding, content, binary, truncated, has_more, next_offset, writable, media}
   let editing = false;
   let markdownRaw = false;
+  let svgRaw = false;
+  let wordWrap = false;
+  let imageActualSize = false;
+  let imageDimensions = null; // {width, height} | null
+  let imageLoadError = false;
+  let copyTimer = null;
+  let copiedPath = null;
   let draftText = '';
   let saving = false;
   let conflictActive = false;
@@ -399,7 +438,7 @@ export function createWorkspaceFilesView(state, {
     await fetchDirectory(dirPath);
   }
 
-  async function loadImageBase64(path, totalBytes, myEpoch) {
+  async function loadImageChunks(path, totalBytes, myEpoch, myToken) {
     if (totalBytes > IMAGE_MAX_BYTES) return null;
     let offset = 0;
     const chunks = [];
@@ -410,39 +449,106 @@ export function createWorkspaceFilesView(state, {
         offset,
         max_bytes: IMAGE_CHUNK_BYTES,
       });
-      if (myEpoch !== epoch) return null;
+      if (myEpoch !== epoch || myToken !== openToken) return null;
       chunks.push(part?.content || '');
       if (!part?.has_more || Number(part?.next_offset ?? 0) <= offset) break;
       offset = Number(part.next_offset);
     }
-    return chunks.join('');
+    return chunks;
+  }
+
+  function syncEditorHighlight() {
+    if (!editing || !currentFile) return;
+    const lang = detectLanguage(currentFile.path);
+    const useOverlay = !wordWrap && draftText.length <= 131_072 && !!refs.editorCode && !!refs.editorBackdrop;
+    if (refs.editorWrap) {
+      refs.editorWrap.classList.toggle('is-highlighted', useOverlay);
+      refs.editorWrap.classList.toggle('is-wrap', wordWrap);
+    }
+    if (refs.editorBackdrop) refs.editorBackdrop.hidden = !useOverlay;
+    let lineCount = 1;
+    if (useOverlay) {
+      ({lineCount} = renderHighlightBackdrop(doc, refs.editorCode, draftText, lang.id));
+    } else {
+      lineCount = draftText.split('\n').length;
+    }
+    if (refs.editorGutter) {
+      refs.editorGutter.hidden = wordWrap;
+      if (!wordWrap) {
+        const digits = String(lineCount).length;
+        refs.editorGutter.style.minWidth = `${Math.max(2, digits) + 1.5}ch`;
+        const nums = [];
+        for (let i = 1; i <= lineCount; i++) nums.push(String(i));
+        refs.editorGutter.textContent = nums.join('\n');
+      }
+    }
+    syncEditorScroll();
+    syncEditorCursorFooter(lineCount, lang.label);
+  }
+
+  function syncEditorScroll() {
+    if (!refs.editor) return;
+    const top = refs.editor.scrollTop || 0;
+    const left = refs.editor.scrollLeft || 0;
+    if (refs.editorBackdrop) {
+      refs.editorBackdrop.scrollTop = top;
+      refs.editorBackdrop.scrollLeft = left;
+    }
+    if (refs.editorGutter) {
+      refs.editorGutter.scrollTop = top;
+    }
+  }
+
+  function syncEditorCursorFooter(knownLines, knownLabel) {
+    if (!refs.editorFooter || !currentFile) return;
+    const pos = Number.isFinite(refs.editor?.selectionStart) ? refs.editor.selectionStart : 0;
+    const before = draftText.slice(0, pos);
+    const lastNl = before.lastIndexOf('\n');
+    const row = (before.match(/\n/g)?.length ?? 0) + 1;
+    const col = lastNl >= 0 ? pos - lastNl : pos + 1;
+    const total = knownLines ?? draftText.split('\n').length;
+    const label = knownLabel ?? detectLanguage(currentFile.path).label;
+    refs.editorFooter.textContent = `${label} · 行 ${row}, 列 ${col} · 共 ${total} 行 · UTF-8 · Ctrl/⌘+S 保存`;
   }
 
   async function openEntry(path, {force = false, startEdit = false} = {}) {
     if (!force && !guardDirty('切换文件')) return false;
     if (!syncCapabilities()) return false;
     const myEpoch = epoch;
+    const myToken = ++openToken;
     setStatus(`正在读取 ${path}…`);
     conflictActive = false;
     docPreview = null;
     docExtracting = false;
     markdownRaw = false;
+    svgRaw = false;
+    imageActualSize = false;
+    imageDimensions = null;
+    imageLoadError = false;
     try {
       const res = await rpc.call('workspace.files.read', {path});
-      if (myEpoch !== epoch) return false;
+      if (myEpoch !== epoch || myToken !== openToken) return false;
       revokeImageUrl();
       currentFile = res;
       draftText = res?.encoding === 'utf8' ? String(res.content ?? '') : '';
       editing = !!(startEdit && res?.writable && res?.encoding === 'utf8');
+      const ext = normalizedDocExt(path, res?.media);
+      if (ext === 'svg' && res?.encoding === 'utf8') {
+        const built = textToSvgBlobUrl(String(res.content ?? ''), urlApi);
+        if (built.revoke) activeObjectUrl = built.url;
+        currentFile = {...currentFile, _imageUrl: built.url};
+      }
       setStatus('');
       renderTree();
       renderViewer();
 
-      const ext = normalizedDocExt(path, res?.media);
       if (res?.encoding === 'omitted' && IMAGE_INLINE_EXTS.has(ext) && Number(res.bytes) <= IMAGE_MAX_BYTES) {
-        const b64 = await loadImageBase64(path, Number(res.bytes), myEpoch);
-        if (myEpoch === epoch && currentFile?.path === path && b64 !== null) {
-          const built = base64ToBlobUrl(b64, res.media?.mime || `image/${ext}`, urlApi);
+        const chunks = await loadImageChunks(path, Number(res.bytes), myEpoch, myToken);
+        if (myEpoch === epoch && myToken === openToken && currentFile?.path === path && chunks !== null) {
+          const mime = (res.media?.mime && res.media.mime !== 'application/octet-stream')
+            ? res.media.mime
+            : (IMAGE_MIME_BY_EXT.get(ext) || `image/${ext}`);
+          const built = base64ChunksToBlobUrl(chunks, mime, urlApi);
           if (built.revoke) activeObjectUrl = built.url;
           currentFile = {...currentFile, _imageUrl: built.url};
           renderViewer();
@@ -454,7 +560,7 @@ export function createWorkspaceFilesView(state, {
       if (editing) refs.editor?.focus?.();
       return true;
     } catch (error) {
-      if (myEpoch === epoch) handleError(error, '读取文件失败');
+      if (myEpoch === epoch && myToken === openToken) handleError(error, '读取文件失败');
       return false;
     }
   }
@@ -505,12 +611,19 @@ export function createWorkspaceFilesView(state, {
         expected_sha256: currentFile.sha256,
       });
       if (myEpoch !== epoch) return false;
-      currentFile = {
+      const updated = {
         ...currentFile,
         content: contentToSave,
         bytes: Number(res?.bytes ?? contentToSave.length),
         sha256: res?.sha256 ?? currentFile.sha256,
       };
+      if (normalizedDocExt(targetPath, updated.media) === 'svg') {
+        revokeImageUrl();
+        const built = textToSvgBlobUrl(contentToSave, urlApi);
+        if (built.revoke) activeObjectUrl = built.url;
+        updated._imageUrl = built.url;
+      }
+      currentFile = updated;
       setStatus('已保存', 'is-ok');
       const dir = parentDirOf(targetPath);
       if (dirs.has(dir)) void fetchDirectory(dir, {force: true});
@@ -833,6 +946,14 @@ export function createWorkspaceFilesView(state, {
 
     const ext = normalizedDocExt(currentFile.path, currentFile.media);
     const isMarkdown = ext === 'md' || ext === 'markdown';
+    const isSvg = ext === 'svg' && currentFile.encoding === 'utf8';
+    const isRasterImage = currentFile.encoding !== 'utf8' && IMAGE_INLINE_EXTS.has(ext);
+    const showingImage = isRasterImage || (isSvg && !svgRaw);
+    const showingCode = currentFile.encoding === 'utf8' && (!isMarkdown || markdownRaw) && (!isSvg || svgRaw);
+    const detected = detectLanguage(currentFile.path);
+    const lineCount = currentFile.encoding === 'utf8'
+      ? String(editing ? draftText : (currentFile.content ?? '')).split('\n').length
+      : null;
     const dirty = hasDirty();
 
     if (refs.viewerPath) {
@@ -840,8 +961,18 @@ export function createWorkspaceFilesView(state, {
       refs.viewerPath.title = currentFile.path;
     }
     if (refs.viewerMeta) {
-      const parts = [formatFileBytes(currentFile.bytes)];
-      if (currentFile.media?.mime) parts.push(currentFile.media.mime);
+      const parts = [];
+      if (currentFile.encoding === 'utf8') {
+        parts.push(detected.label);
+        if (lineCount !== null) parts.push(`${lineCount} 行`);
+      } else if (isRasterImage) {
+        parts.push(ext.toUpperCase());
+        if (imageDimensions) parts.push(`${imageDimensions.width} × ${imageDimensions.height} px`);
+      } else if (currentFile.media?.mime) {
+        parts.push(currentFile.media.mime);
+      }
+      parts.push(formatFileBytes(currentFile.bytes));
+      if (isSvg && imageDimensions && !svgRaw) parts.push(`${imageDimensions.width} × ${imageDimensions.height} px`);
       if (currentFile.truncated && !currentFile.binary) parts.push('分段只读');
       else if (!currentFile.writable && currentFile.encoding === 'utf8') parts.push('只读');
       refs.viewerMeta.textContent = parts.join(' · ');
@@ -851,6 +982,12 @@ export function createWorkspaceFilesView(state, {
     if (refs.viewerActions) {
       const btns = [];
       if (editing) {
+        const wrapBtn = el(doc, 'button', wordWrap ? 'is-active' : '', wordWrap ? '不换行' : '换行');
+        wrapBtn.type = 'button';
+        wrapBtn.onclick = () => {
+          wordWrap = !wordWrap;
+          renderViewer();
+        };
         const saveBtn = el(doc, 'button', 'primary', saving ? '保存中…' : '保存');
         saveBtn.type = 'button';
         saveBtn.id = 'wf-save-btn';
@@ -868,7 +1005,7 @@ export function createWorkspaceFilesView(state, {
           setStatus('');
           renderViewer();
         };
-        btns.push(saveBtn, cancelBtn);
+        btns.push(wrapBtn, saveBtn, cancelBtn);
       } else {
         if (isMarkdown && currentFile.encoding === 'utf8') {
           const modeBtn = el(doc, 'button', '', markdownRaw ? '渲染' : '源码');
@@ -878,6 +1015,48 @@ export function createWorkspaceFilesView(state, {
             renderViewer();
           };
           btns.push(modeBtn);
+        }
+        if (isSvg) {
+          const modeBtn = el(doc, 'button', '', svgRaw ? '预览' : '源码');
+          modeBtn.type = 'button';
+          modeBtn.onclick = () => {
+            svgRaw = !svgRaw;
+            renderViewer();
+          };
+          btns.push(modeBtn);
+        }
+        if (showingImage && currentFile._imageUrl && !imageLoadError) {
+          const zoomBtn = el(doc, 'button', imageActualSize ? 'is-active' : '', imageActualSize ? '适应' : '原图');
+          zoomBtn.type = 'button';
+          zoomBtn.onclick = () => {
+            imageActualSize = !imageActualSize;
+            renderViewer();
+          };
+          btns.push(zoomBtn);
+        }
+        if (showingCode) {
+          const wrapBtn = el(doc, 'button', wordWrap ? 'is-active' : '', wordWrap ? '不换行' : '换行');
+          wrapBtn.type = 'button';
+          wrapBtn.onclick = () => {
+            wordWrap = !wordWrap;
+            renderViewer();
+          };
+          btns.push(wrapBtn);
+        }
+        if (currentFile.encoding === 'utf8' && globalThis.navigator?.clipboard?.writeText) {
+          const isCopied = copiedPath === currentFile.path;
+          const copyBtn = el(doc, 'button', '', isCopied ? '已复制' : '复制');
+          copyBtn.type = 'button';
+          copyBtn.onclick = () => {
+            const p = currentFile.path;
+            void globalThis.navigator.clipboard.writeText(String(currentFile.content ?? '')).then(() => {
+              copiedPath = p;
+              if (copyTimer) clearTimeout(copyTimer);
+              copyTimer = setTimeout(() => { copiedPath = null; renderViewer(); }, 1500);
+              renderViewer();
+            }).catch(() => {});
+          };
+          btns.push(copyBtn);
         }
         if (currentFile.writable && currentFile.encoding === 'utf8' && state?.capabilities?.has?.('workspace.files.write') === true) {
           const editBtn = el(doc, 'button', '', '编辑');
@@ -906,20 +1085,60 @@ export function createWorkspaceFilesView(state, {
       if (refs.editor && refs.editor.value !== draftText) {
         refs.editor.value = draftText;
       }
+      syncEditorHighlight();
       return;
     }
 
     if (refs.editorWrap) refs.editorWrap.hidden = true;
     if (!refs.viewerBody) return;
     refs.viewerBody.hidden = false;
+    refs.viewerBody.classList.toggle('is-code-surface', showingCode);
+    refs.viewerBody.classList.toggle('is-image-surface', showingImage);
 
     const nodes = [];
-    if (currentFile.encoding === 'utf8') {
-      const content = String(currentFile.content ?? '');
-      if (isMarkdown && markdownRaw) {
-        nodes.push(boundedPre(doc, content, 'artifact-text wf-code'));
+    if (showingImage) {
+      if (imageLoadError) {
+        nodes.push(el(doc, 'p', 'hint wf-pad-note', '图片解码失败或浏览器不支持该格式。'));
+      } else if (currentFile._imageUrl) {
+        const stage = el(doc, 'div', imageActualSize ? 'wf-image-stage is-actual' : 'wf-image-stage');
+        const img = el(doc, 'img', imageActualSize ? 'wf-image-preview is-actual' : 'wf-image-preview');
+        img.src = currentFile._imageUrl;
+        img.alt = currentFile.path;
+        img.decoding = 'async';
+        const targetPath = currentFile.path;
+        img.onload = () => {
+          if (currentFile?.path !== targetPath) return;
+          const w = Number(img.naturalWidth || 0);
+          const h = Number(img.naturalHeight || 0);
+          if (w > 0 && h > 0 && (!imageDimensions || imageDimensions.width !== w || imageDimensions.height !== h)) {
+            imageDimensions = {width: w, height: h};
+            if (refs.viewerMeta && !refs.viewerMeta.textContent.includes(`${w} × ${h}`)) {
+              refs.viewerMeta.textContent = `${isSvg ? 'SVG' : ext.toUpperCase()} · ${w} × ${h} px · ${formatFileBytes(currentFile.bytes)}`;
+            }
+          }
+        };
+        img.onerror = () => {
+          if (currentFile?.path !== targetPath) return;
+          imageLoadError = true;
+          renderViewer();
+        };
+        stage.append(img);
+        nodes.push(stage);
+      } else if (Number(currentFile.bytes) > IMAGE_MAX_BYTES) {
+        nodes.push(el(doc, 'p', 'hint wf-pad-note', `图片超过 ${formatFileBytes(IMAGE_MAX_BYTES)} 页内预览上限。`));
       } else {
-        nodes.push(filePreview(doc, content, currentFile.path));
+        nodes.push(el(doc, 'p', 'hint wf-pad-note', '正在加载图片…'));
+      }
+    } else if (currentFile.encoding === 'utf8') {
+      const content = String(currentFile.content ?? '');
+      if (isMarkdown && !markdownRaw) {
+        nodes.push(markdown(doc, content));
+      } else {
+        const built = buildCodeViewer(doc, content, currentFile.path, {wrap: wordWrap});
+        nodes.push(built.node);
+        if (built.capped) {
+          nodes.push(el(doc, 'p', 'hint wf-pad-note', '文件较长，已对前段语法高亮以保持流畅。'));
+        }
       }
       if (currentFile.has_more) {
         const more = el(doc, 'button', 'wf-load-more', `继续加载（已读 ${formatFileBytes(currentFile.next_offset)} / ${formatFileBytes(currentFile.bytes)}）`);
@@ -927,21 +1146,10 @@ export function createWorkspaceFilesView(state, {
         more.onclick = () => void loadMoreText();
         nodes.push(more);
       }
-    } else if (IMAGE_INLINE_EXTS.has(ext)) {
-      if (currentFile._imageUrl) {
-        const img = el(doc, 'img', 'wf-image-preview');
-        img.src = currentFile._imageUrl;
-        img.alt = currentFile.path;
-        nodes.push(img);
-      } else if (Number(currentFile.bytes) > IMAGE_MAX_BYTES) {
-        nodes.push(el(doc, 'p', 'hint', `图片超过 ${formatFileBytes(IMAGE_MAX_BYTES)} 页内预览上限。`));
-      } else {
-        nodes.push(el(doc, 'p', 'hint', '正在加载图片…'));
-      }
     } else if (DOC_GROUP_BY_EXT.has(ext)) {
       nodes.push(renderDocPreviewBox(currentFile, ext, DOC_GROUP_BY_EXT.get(ext)));
     } else {
-      nodes.push(el(doc, 'p', 'hint', `二进制或非 UTF-8 文件（${formatFileBytes(currentFile.bytes)}），暂不支持页内文本编辑。`));
+      nodes.push(el(doc, 'p', 'hint wf-pad-note', `二进制或非 UTF-8 文件（${formatFileBytes(currentFile.bytes)}），暂不支持页内文本编辑。`));
     }
     refs.viewerBody.replaceChildren(...nodes);
   }
@@ -1010,17 +1218,45 @@ export function createWorkspaceFilesView(state, {
       };
     }
     if (refs.editor) {
-      refs.editor.oninput = () => {
+      const updateEditorState = () => {
         draftText = refs.editor.value;
         const dirty = hasDirty();
         if (refs.viewerDirty) refs.viewerDirty.hidden = !dirty;
         const saveBtn = byId('wf-save-btn');
         if (saveBtn) saveBtn.disabled = saving || !dirty;
+        syncEditorHighlight();
       };
+      refs.editor.oninput = updateEditorState;
+      refs.editor.addEventListener?.('scroll', syncEditorScroll);
+      refs.editor.addEventListener?.('click', () => syncEditorCursorFooter());
+      refs.editor.addEventListener?.('keyup', () => syncEditorCursorFooter());
       refs.editor.addEventListener?.('keydown', event => {
         if ((event.ctrlKey || event.metaKey) && event.key?.toLowerCase?.() === 's') {
           event.preventDefault();
           if (hasDirty() && !saving) void saveEntry();
+          return;
+        }
+        if (event.key === 'Tab' && Number.isFinite(refs.editor.selectionStart) && Number.isFinite(refs.editor.selectionEnd)) {
+          event.preventDefault();
+          const unit = indentUnitFor(detectLanguage(currentFile?.path).id);
+          const start = refs.editor.selectionStart;
+          const end = refs.editor.selectionEnd;
+          const val = refs.editor.value;
+          if (event.shiftKey) {
+            const lineStart = val.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+            const prefix = val.slice(lineStart, lineStart + unit.length);
+            const remove = prefix === unit ? unit.length : (val[lineStart] === '\t' || val[lineStart] === ' ' ? 1 : 0);
+            if (remove > 0) {
+              refs.editor.value = val.slice(0, lineStart) + val.slice(lineStart + remove);
+              refs.editor.selectionStart = Math.max(lineStart, start - remove);
+              refs.editor.selectionEnd = Math.max(lineStart, end - remove);
+              updateEditorState();
+            }
+          } else {
+            refs.editor.value = val.slice(0, start) + unit + val.slice(end);
+            refs.editor.selectionStart = refs.editor.selectionEnd = start + unit.length;
+            updateEditorState();
+          }
         }
       });
     }
@@ -1040,9 +1276,16 @@ export function createWorkspaceFilesView(state, {
     expanded.clear();
     expanded.add('');
     loadingDirs.clear();
+    openToken++;
+    if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
+    copiedPath = null;
     currentFile = null;
     editing = false;
     markdownRaw = false;
+    svgRaw = false;
+    imageActualSize = false;
+    imageDimensions = null;
+    imageLoadError = false;
     draftText = '';
     saving = false;
     conflictActive = false;

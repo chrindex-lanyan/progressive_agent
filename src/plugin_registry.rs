@@ -269,11 +269,13 @@ pub fn classify_media_by_extension(path: &str) -> MediaClassification {
         .map(|s| s.to_ascii_lowercase());
     let (extension, kind, mime) = match ext.as_deref() {
         Some("png") => ("png", "image", "image/png"),
-        Some("jpg" | "jpeg") => ("jpeg", "image", "image/jpeg"),
+        Some("jpg" | "jpeg" | "jfif") => ("jpeg", "image", "image/jpeg"),
         Some("webp") => ("webp", "image", "image/webp"),
         Some("gif") => ("gif", "image", "image/gif"),
         Some("svg") => ("svg", "image", "image/svg+xml"),
         Some("bmp") => ("bmp", "image", "image/bmp"),
+        Some("ico") => ("ico", "image", "image/x-icon"),
+        Some("avif") => ("avif", "image", "image/avif"),
         Some("pdf") => ("pdf", "document", "application/pdf"),
         Some("docx") => (
             "docx",
@@ -297,9 +299,12 @@ pub fn classify_media_by_extension(path: &str) -> MediaClassification {
         Some("csv") => ("csv", "text", "text/csv; charset=utf-8"),
         Some("txt" | "log") => ("txt", "text", "text/plain; charset=utf-8"),
         Some(
-            "rs" | "py" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "c" | "h" | "cc" | "cpp"
-            | "hpp" | "go" | "java" | "zig" | "sh" | "bash" | "zsh" | "ps1" | "css" | "html"
-            | "xml" | "sql" | "lua" | "ini" | "cfg" | "conf",
+            "rs" | "py" | "pyi" | "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "tsx" | "jsx" | "c"
+            | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "go" | "java" | "kt" | "kts" | "cs"
+            | "swift" | "zig" | "glsl" | "vert" | "frag" | "comp" | "geom" | "wgsl" | "hlsl" | "sh"
+            | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" | "css" | "scss" | "less" | "html"
+            | "htm" | "xml" | "sql" | "lua" | "rb" | "ini" | "cfg" | "conf" | "diff" | "patch"
+            | "cmake" | "mk" | "jsonc" | "jsonl" | "lock",
         ) => ("code", "text", "text/plain; charset=utf-8"),
         _ => ("", "binary", "application/octet-stream"),
     };

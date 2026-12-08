@@ -86,6 +86,10 @@ function buildFixture(caps = ['workspace.files.list', 'workspace.files.read', 'w
     ['button', 'wf-conflict-reload'],
     ['div', 'wf-viewer-body'],
     ['div', 'wf-editor-wrap'],
+    ['div', 'wf-editor-gutter'],
+    ['pre', 'wf-editor-backdrop'],
+    ['code', 'wf-editor-code'],
+    ['div', 'wf-editor-footer'],
     ['textarea', 'wf-editor'],
   ];
   for (const [tag, id] of ids) {
@@ -347,4 +351,69 @@ test('pdf preview degrades cleanly without python3 and requires explicit two-ste
   await new Promise(r => setImmediate(r));
   assert.equal(hostCalls.some(([m, p]) => m === 'webui.venv.install' && p.confirm === true && p.group === 'pdf'), true);
   assert.equal(view.state().docPreview?.data?.sections?.[0]?.text, 'Hello PDF');
+});
+test('raster images stream in chunks into blob URLs and SVG toggles safe img preview vs highlighted source', async () => {
+  const {doc, state} = buildFixture();
+  const createdBlobs = [];
+  const revokedUrls = [];
+  const fakeUrl = {
+    createObjectURL(blob) {
+      const u = `blob:test/${createdBlobs.length + 1}`;
+      createdBlobs.push({u, type: blob.type, size: blob.size});
+      return u;
+    },
+    revokeObjectURL(u) { revokedUrls.push(u); },
+  };
+  const rpc = {
+    async call(method, params) {
+      if (method === 'workspace.files.read' && params.path === 'shot.png') {
+        if (params.encoding === 'base64') {
+          return {
+            path: 'shot.png', bytes: 6, offset: 0, chunk_bytes: 6, next_offset: 6,
+            has_more: false, sha256: '1'.repeat(64), encoding: 'base64',
+            content: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]).toString('base64'),
+            binary: true, truncated: false, writable: false,
+            media: {extension: 'png', kind: 'image', mime: 'image/png', display_aware: false},
+          };
+        }
+        return {
+          path: 'shot.png', bytes: 6, offset: 0, chunk_bytes: 0, next_offset: 0,
+          has_more: true, sha256: '1'.repeat(64), encoding: 'omitted', content: null,
+          binary: true, truncated: false, writable: false,
+          media: {extension: 'png', kind: 'image', mime: 'image/png', display_aware: false},
+        };
+      }
+      if (method === 'workspace.files.read' && params.path === 'icon.svg') {
+        return {
+          path: 'icon.svg', bytes: 28, offset: 0, chunk_bytes: 28, next_offset: 28,
+          has_more: false, sha256: '2'.repeat(64), encoding: 'utf8',
+          content: '<svg viewBox="0 0 1 1"></svg>',
+          binary: false, truncated: false, writable: true,
+          media: {extension: 'svg', kind: 'image', mime: 'image/svg+xml', display_aware: false},
+        };
+      }
+      return {path: '', entries: [], truncated: false, total_seen: 0};
+    },
+    async host() { throw new Error('must never probe python for images'); },
+  };
+
+  const view = createWorkspaceFilesView(state, {document: doc, rpc, urlApi: fakeUrl});
+  await view.openEntry('shot.png');
+  assert.equal(createdBlobs.length, 1);
+  assert.equal(createdBlobs[0].type, 'image/png');
+  assert.equal(createdBlobs[0].size, 6);
+  assert.equal(view.state().currentFile._imageUrl, 'blob:test/1');
+
+  // Switching to SVG revokes the previous PNG blob URL and builds a safe image/svg+xml blob URL.
+  await view.openEntry('icon.svg');
+  assert.deepEqual(revokedUrls, ['blob:test/1']);
+  assert.equal(createdBlobs.length, 2);
+  assert.match(createdBlobs[1].type, /^image\/svg\+xml/);
+  assert.equal(view.state().currentFile._imageUrl, 'blob:test/2');
+
+  // Clicking 源码 toggles to highlighted XML source.
+  const srcBtn = findButtons(doc.getElementById('wf-viewer-actions'), b => b.textContent === '源码')[0];
+  assert.ok(srcBtn);
+  srcBtn.onclick();
+  assert.ok(doc.getElementById('wf-viewer-body').textContent.includes('<svg'));
 });

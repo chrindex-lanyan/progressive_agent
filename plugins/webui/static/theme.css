@@ -67,6 +67,13 @@
   --code-comment: #9399b2;
   --preview-key: #6a3bc2;
   --preview-string: #1d6b4c;
+  --preview-comment: #6c7089;
+  --preview-type: #9a5b00;
+  --preview-number: #b34712;
+  --preview-fn: #1e56a8;
+  --preview-meta: #0f6f78;
+  --preview-prop: #3b4fb8;
+  --preview-tag: #b4264a;
 
   /* Knowledge-base SVG graph tokens (Latte-harmonized, theme-aware). */
   --kb-graph-bg: #f6f7fb;
@@ -143,6 +150,13 @@
   --code-comment: #9399b2;
   --preview-key: #cba6f7;
   --preview-string: #a6e3a1;
+  --preview-comment: #9399b2;
+  --preview-type: #f9e2af;
+  --preview-number: #fab387;
+  --preview-fn: #89b4fa;
+  --preview-meta: #94e2d5;
+  --preview-prop: #b4befe;
+  --preview-tag: #f38ba8;
 
   --kb-graph-bg: #171724;
   --kb-node-fill: #26273b;

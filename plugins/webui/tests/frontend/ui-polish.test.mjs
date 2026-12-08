@@ -144,3 +144,16 @@ test('code viewer shares one scrollport with sticky gutter and editor adds scrol
   assert.match(styles, /\.wf-editor-gutter\{[^}]*position:static;[^}]*display:block;[^}]*padding:10px 8px 64px 6px/);
   assert.match(styles, /\.wf-editor-backdrop\{[^}]*overflow:hidden;[^}]*padding:10px 64px 64px 12px/);
 });
+
+test('task plan dock aligns to chat measure and major panes use layered seam tokens', () => {
+  const styles = read('styles.css');
+  const theme = read('theme.css');
+  assert.match(styles, /:root\[data-style="material-design"\] \.task-plan-bar\{[^}]*width:min\(var\(--measure-chat\),calc\(100% - var\(--pad-x\) \* 2\)\)/);
+  assert.match(styles, /:root\[data-style="material-design"\] #task-plan-rows\{[^}]*scrollbar-width:thin/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.topbar\{[^}]*background:var\(--topbar-bg\)[^}]*border-bottom:1px solid var\(--seam-line\)/);
+  assert.match(styles, /:root\[data-style="material-design"\] #chat-section\.chat\{[^}]*box-shadow:var\(--chat-elevation\)/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.pane-resizer\{[^}]*margin-inline:-3px/);
+  for (const tok of ['--topbar-bg', '--rail-bg', '--dock-bg', '--tray-bg', '--seam-line', '--chat-elevation', '--card-edge-shadow', '--recess-shadow']) {
+    assert.ok(theme.split(tok + ':').length === 3, `expected ${tok} in both light and dark themes`);
+  }
+});

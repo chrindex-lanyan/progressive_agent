@@ -3,26 +3,35 @@
 :root {
   color-scheme: light;
   /* Soft, low-glare neutral elevation: canvas (chrome) < soft (recessed) < paper (reading) < card (lifted). */
-  --canvas: #eef0f6;
-  --paper: #f9f9fc;
-  --soft: #f0f2f8;
+  --canvas: #e8ebf3;
+  --paper: #fafbfe;
+  --soft: #eff2f8;
   --card-bg: #fdfdff;
   --user-bubble: #e8ecfa;
-  --tint: #e6e9fa;
+  --tint: #e5e9fa;
   --panel: #fdfdff;
+  /* Layered material planes & tactile pane seams (chrome < rail < dock < paper < card). */
+  --topbar-bg: linear-gradient(180deg, #eff2f8 0%, #e4e8f2 100%);
+  --rail-bg: #ebeff6;
+  --dock-bg: linear-gradient(180deg, #f3f5fb 0%, #eef1f8 100%);
+  --tray-bg: #f2f4fa;
 
-  /* Balanced indigo-slate ink (body ~10.9:1 on paper, muted >= 5.2:1 on every surface; zero harsh glare). */
+  /* Balanced indigo-slate ink (body ~11:1 on paper, muted >= 5.5:1 on every surface; zero harsh glare). */
   --text-strong: #23263a;
   --text: #343850;
-  --muted-strong: #4a4f69;
-  --muted: #595e79;
+  --muted-strong: #464b65;
+  --muted: #545974;
 
-  /* Indigo-tinted hairline borders + accessible field / card edge tokens. */
-  --line-soft: rgba(44, 49, 78, 0.07);
-  --line: rgba(44, 49, 78, 0.12);
-  --line-strong: #c0c4da;
+  /* Indigo-tinted hairline borders + tactile pane seams & inner specular edge tokens. */
+  --line-soft: rgba(44, 49, 78, 0.085);
+  --line: rgba(44, 49, 78, 0.14);
+  --line-strong: #bec3da;
+  --seam-line: rgba(38, 43, 72, 0.165);
+  --seam-line-soft: rgba(38, 43, 72, 0.105);
+  --surface-sheen: rgba(255, 255, 255, 0.80);
+  --resizer-grip: rgba(52, 58, 92, 0.28);
   --field-bg: #fdfdff;
-  --field-line: #868ba5;
+  --field-line: #8186a1;
   --control-bg: #fdfdff;
 
   /* Soft Lavender-Indigo interactive accent & fresh primary actions (WCAG AA verified). */
@@ -42,7 +51,9 @@
   --danger-line: #eab8c5;
   --ok: #1d6b4c;
   --ok-bg: #ecf7f2;
+  --ok-line: #b6dec8;
   --ok-dot: #2e9a6c;
+  --blue-line: #c0c6ec;
   --warn: #8a4f11;
   --warn-bg: #fdf5e8;
   --warn-line: #ebd0a0;
@@ -58,6 +69,12 @@
   --shadow-sm: 0 1px 2px rgba(36, 40, 68, 0.05), 0 2px 6px -1px rgba(36, 40, 68, 0.04);
   --shadow-md: 0 4px 14px -2px rgba(36, 40, 68, 0.09), 0 2px 6px -2px rgba(36, 40, 68, 0.04);
   --shadow-lg: 0 16px 40px -8px rgba(36, 40, 68, 0.15), 0 4px 14px -4px rgba(36, 40, 68, 0.07);
+  --seam-shadow-down: inset 0 1px 0 rgba(255, 255, 255, 0.76), 0 2px 10px -4px rgba(32, 37, 66, 0.14);
+  --header-shadow: 0 2px 8px -5px rgba(32, 37, 66, 0.13);
+  --chat-elevation: -4px 0 16px -10px rgba(32, 37, 66, 0.16), 4px 0 16px -10px rgba(32, 37, 66, 0.16);
+  --dock-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.78);
+  --recess-shadow: inset 0 1px 2px rgba(32, 37, 66, 0.065);
+  --card-edge-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.84), 0 1px 2px rgba(32, 37, 66, 0.06), 0 2px 6px -2px rgba(32, 37, 66, 0.045);
 
   /* Catppuccin Mocha dark code blocks & Latte inline syntax previews. */
   --code-bg: #1e1e2e;
@@ -93,24 +110,32 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
   /* Soft Catppuccin Mocha surfaces (avoids pure-black halation during long sessions). */
-  --canvas: #181825;
-  --paper: #1e1e2e;
+  --canvas: #141420;
+  --paper: #1f1f30;
   --soft: #262639;
-  --card-bg: #242436;
+  --card-bg: #26263a;
   --user-bubble: #2c2e48;
   --tint: #2d3050;
-  --panel: #242436;
+  --panel: #26263a;
+  --topbar-bg: linear-gradient(180deg, #1b1b2b 0%, #141420 100%);
+  --rail-bg: #171725;
+  --dock-bg: linear-gradient(180deg, #1b1b2a 0%, #181826 100%);
+  --tray-bg: #222234;
 
   --text-strong: #edf0fc;
   --text: #d6dcf5;
   --muted-strong: #b5bde0;
-  --muted: #9aa2c6;
+  --muted: #9ea6ca;
 
-  --line-soft: rgba(205, 214, 244, 0.075);
-  --line: rgba(205, 214, 244, 0.13);
-  --line-strong: #464a66;
+  --line-soft: rgba(205, 214, 244, 0.085);
+  --line: rgba(205, 214, 244, 0.145);
+  --line-strong: #484d6b;
+  --seam-line: rgba(198, 208, 245, 0.165);
+  --seam-line-soft: rgba(198, 208, 245, 0.105);
+  --surface-sheen: rgba(226, 232, 255, 0.065);
+  --resizer-grip: rgba(186, 194, 222, 0.30);
   --field-bg: #161623;
-  --field-line: #707699;
+  --field-line: #747a9e;
   --control-bg: #28293d;
 
   --blue: #a8b1ff;
@@ -128,7 +153,9 @@
   --danger-line: #8f475f;
   --ok: #a6e3a1;
   --ok-bg: #1d3129;
+  --ok-line: #34624c;
   --ok-dot: #74d18b;
+  --blue-line: #495088;
   --warn: #f5d999;
   --warn-bg: #322b1e;
   --warn-line: #856b38;
@@ -142,6 +169,12 @@
   --shadow-sm: 0 1px 2px rgba(6, 6, 14, 0.34), 0 2px 8px -2px rgba(6, 6, 14, 0.26);
   --shadow-md: 0 6px 18px -4px rgba(6, 6, 14, 0.44), 0 2px 8px -2px rgba(6, 6, 14, 0.28);
   --shadow-lg: 0 18px 44px -8px rgba(4, 4, 12, 0.62), 0 6px 18px -4px rgba(6, 6, 14, 0.38);
+  --seam-shadow-down: inset 0 1px 0 rgba(226, 232, 255, 0.06), 0 3px 12px -3px rgba(4, 4, 12, 0.48);
+  --header-shadow: 0 2px 10px -4px rgba(4, 4, 12, 0.42);
+  --chat-elevation: -4px 0 18px -8px rgba(4, 4, 12, 0.50), 4px 0 18px -8px rgba(4, 4, 12, 0.50);
+  --dock-shadow: inset 0 1px 0 rgba(226, 232, 255, 0.055);
+  --recess-shadow: inset 0 1px 3px rgba(4, 4, 12, 0.34);
+  --card-edge-shadow: inset 0 1px 0 rgba(226, 232, 255, 0.065), 0 1px 3px rgba(4, 4, 12, 0.34), 0 2px 8px -2px rgba(4, 4, 12, 0.24);
 
   --code-bg: #141420;
   --code-text: #cdd6f4;

@@ -3656,7 +3656,11 @@ details[open]>summary{margin-bottom:8px}
   max-height:none;
   padding:12px 14px;
 }
-:root[data-style="material-design"] .wf-viewer-body.is-code-surface,
+:root[data-style="material-design"] .wf-viewer-body.is-code-surface{
+  padding:0;
+  display:block;
+  overflow:auto;
+}
 :root[data-style="material-design"] .wf-viewer-body.is-image-surface{
   padding:0;
   display:flex;
@@ -3669,9 +3673,9 @@ details[open]>summary{margin-bottom:8px}
 :root[data-style="material-design"] .wf-code-view{
   display:flex;
   align-items:stretch;
-  flex:1 1 auto;
+  width:max-content;
+  min-width:100%;
   min-height:100%;
-  min-width:0;
   font-family:var(--font-mono);
   font-size:12px;
   line-height:19px;
@@ -3679,7 +3683,13 @@ details[open]>summary{margin-bottom:8px}
   font-variant-ligatures:none;
   background:var(--card-bg);
 }
+:root[data-style="material-design"] .wf-code-view.is-wrap{
+  width:100%;
+}
 :root[data-style="material-design"] .wf-code-gutter{
+  position:sticky;
+  left:0;
+  z-index:1;
   flex:0 0 auto;
   display:flex;
   flex-direction:column;
@@ -3697,8 +3707,8 @@ details[open]>summary{margin-bottom:8px}
   line-height:19px;
   font-size:12px;
 }
-:root[data-style="material-design"] .wf-code-view pre.wf-code-pre{
-  flex:1 1 0;
+:root[data-style="material-design"] .wf-viewer-body.is-code-surface .wf-code-view pre.wf-code-pre{
+  flex:1 0 auto;
   min-width:0;
   margin:0;
   padding:10px 12px;
@@ -3710,13 +3720,23 @@ details[open]>summary{margin-bottom:8px}
   font-size:12px;
   line-height:19px;
   white-space:pre;
-  overflow-x:auto;
-  overflow-y:visible;
+  overflow:visible;
   max-height:none;
 }
+:root[data-style="material-design"] .wf-code-line{
+  display:inline-block;
+  vertical-align:top;
+  height:19px;
+  line-height:19px;
+}
 :root[data-style="material-design"] .wf-code-view.is-wrap pre.wf-code-pre{
+  flex:1 1 0;
   white-space:pre-wrap;
   overflow-wrap:anywhere;
+}
+:root[data-style="material-design"] .wf-code-view.is-wrap .wf-code-line{
+  display:inline;
+  height:auto;
 }
 :root[data-style="material-design"] .wf-code-view.is-wrap .wf-code-gutter{
   display:none;
@@ -3756,12 +3776,16 @@ details[open]>summary{margin-bottom:8px}
   overflow:hidden;
 }
 :root[data-style="material-design"] .wf-editor-gutter{
+  position:static;
+  display:block;
   font-family:var(--font-mono);
   font-size:12px;
   line-height:19px;
   white-space:pre;
   overflow:hidden;
-  padding:10px 8px 10px 6px;
+  /* Extra bottom slack guarantees gutter scrollTop never clamps behind textarea horizontal scrollbar. */
+  padding:10px 8px 64px 6px;
+  box-sizing:border-box;
 }
 :root[data-style="material-design"] .wf-editor-layers{
   position:relative;
@@ -3777,7 +3801,7 @@ details[open]>summary{margin-bottom:8px}
   height:100%;
   min-height:0;
   margin:0;
-  padding:10px 12px;
+  padding:10px 12px 32px 12px;
   border:0;
   border-radius:0;
   box-shadow:none;
@@ -3794,6 +3818,9 @@ details[open]>summary{margin-bottom:8px}
 }
 :root[data-style="material-design"] .wf-editor-backdrop{
   pointer-events:none;
+  overflow:hidden;
+  /* Extra right/bottom slack prevents scrollLeft/scrollTop clamping behind classic scrollbars. */
+  padding:10px 64px 64px 12px;
   background:var(--field-bg);
   color:var(--text);
   scrollbar-width:none;

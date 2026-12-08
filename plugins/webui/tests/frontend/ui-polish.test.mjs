@@ -135,3 +135,12 @@ test('authenticated app view clips outer document scroll and keeps question badg
   assert.match(styles, /#app-view:not\(\[hidden\]\)\{[^}]*overflow:hidden/);
   assert.match(styles, /\.conversation-scroll\{[^}]*position:relative/);
 });
+
+test('code viewer shares one scrollport with sticky gutter and editor adds scrollbar slack', () => {
+  const styles = read('styles.css');
+  assert.match(styles, /\.wf-viewer-body\.is-code-surface\{[^}]*display:block;[^}]*overflow:auto/);
+  assert.match(styles, /\.wf-code-gutter\{[^}]*position:sticky;[^}]*left:0/);
+  assert.match(styles, /\.wf-code-view pre\.wf-code-pre\{[^}]*overflow:visible/);
+  assert.match(styles, /\.wf-editor-gutter\{[^}]*position:static;[^}]*display:block;[^}]*padding:10px 8px 64px 6px/);
+  assert.match(styles, /\.wf-editor-backdrop\{[^}]*overflow:hidden;[^}]*padding:10px 64px 64px 12px/);
+});

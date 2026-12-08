@@ -701,8 +701,11 @@ export function buildCodeViewer(doc, source, filePath, {wrap = false, langId} = 
     ln.textContent = String(idx + 1);
     gutter.append(ln);
 
+    const row = doc.createElement('span');
+    row.className = 'wf-code-line';
     const nodes = lines[idx];
-    if (nodes.length) code.append(...nodes);
+    if (nodes.length) row.append(...nodes);
+    code.append(row);
     if (idx + 1 < lines.length) code.append(doc.createTextNode('\n'));
   }
 

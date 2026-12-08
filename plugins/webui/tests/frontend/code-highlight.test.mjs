@@ -61,6 +61,9 @@ test('buildCodeViewer highlights Rust files larger than 12 KB with line numbers 
   // Code element contains strictly source text without line numbers.
   const codeEl = all.find(n => n.tagName === 'CODE');
   assert.equal(codeEl.textContent, big);
+  const rows = all.filter(n => n.className === 'wf-code-line');
+  assert.equal(rows.length, lineCount);
+  assert.ok(rows.every(r => !r.textContent.includes('\n')), 'newlines must stay outside .wf-code-line rows');
 });
 
 test('renderHighlightBackdrop populates flat highlighted code preserving line count', () => {

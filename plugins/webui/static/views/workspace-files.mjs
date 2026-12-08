@@ -479,7 +479,7 @@ export function createWorkspaceFilesView(state, {
         refs.editorGutter.style.minWidth = `${Math.max(2, digits) + 1.5}ch`;
         const nums = [];
         for (let i = 1; i <= lineCount; i++) nums.push(String(i));
-        refs.editorGutter.textContent = nums.join('\n');
+        refs.editorGutter.textContent = draftText.endsWith('\n') ? `${nums.join('\n')} ` : nums.join('\n');
       }
     }
     syncEditorScroll();
@@ -1086,6 +1086,9 @@ export function createWorkspaceFilesView(state, {
         refs.editor.value = draftText;
       }
       syncEditorHighlight();
+      if (typeof globalThis.requestAnimationFrame === 'function') {
+        globalThis.requestAnimationFrame(syncEditorScroll);
+      }
       return;
     }
 
@@ -1227,9 +1230,10 @@ export function createWorkspaceFilesView(state, {
         syncEditorHighlight();
       };
       refs.editor.oninput = updateEditorState;
-      refs.editor.addEventListener?.('scroll', syncEditorScroll);
-      refs.editor.addEventListener?.('click', () => syncEditorCursorFooter());
-      refs.editor.addEventListener?.('keyup', () => syncEditorCursorFooter());
+      refs.editor.addEventListener?.('scroll', syncEditorScroll, {passive: true});
+      refs.editor.addEventListener?.('mouseup', syncEditorScroll, {passive: true});
+      refs.editor.addEventListener?.('click', () => { syncEditorScroll(); syncEditorCursorFooter(); });
+      refs.editor.addEventListener?.('keyup', () => { syncEditorScroll(); syncEditorCursorFooter(); });
       refs.editor.addEventListener?.('keydown', event => {
         if ((event.ctrlKey || event.metaKey) && event.key?.toLowerCase?.() === 's') {
           event.preventDefault();

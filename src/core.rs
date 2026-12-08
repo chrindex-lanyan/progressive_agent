@@ -2677,6 +2677,8 @@ impl Core {
                         capabilities.push("grant.session_history.session_lifetime");
                         capabilities.push(attachment_grants::CAPABILITY);
                         capabilities.push(attachment_grants::ASSETS);
+                        #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+                        capabilities.extend(crate::workspace_files::CAPABILITIES);
                     }
                     capabilities.push("grant.session_artifacts");
                     capabilities.push("grant.session_artifacts.selected");
@@ -3048,6 +3050,56 @@ impl Core {
                         .send(wire::notification("workspace.changed", response.clone()));
                 }
                 Ok(response)
+            }
+            "workspace.files.list" | "workspace.files.read" | "workspace.files.write" => {
+                if !operator {
+                    return Err(RpcError::new(
+                        wire::NOT_FOUND,
+                        "workspace files require an operator ingress",
+                    ));
+                }
+                #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+                {
+                    let _ = params;
+                    return Err(RpcError::new(
+                        wire::NOT_READY,
+                        "workspace files are unavailable on this platform",
+                    ));
+                }
+                #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+                {
+                    let runtime = self.runtime()?;
+                    let gate = Arc::clone(runtime.workspace_gate());
+                    let is_write = method == "workspace.files.write";
+                    let lease = if is_write {
+                        gate.execute()?
+                    } else {
+                        gate.observe()?
+                    };
+                    let writable = gate.is_active();
+                    let tools = Arc::clone(runtime.tool_host());
+                    let op = method.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        let _lease = lease;
+                        let root = tools.workspace_root();
+                        let checker = tools.snapshot_protected_paths();
+                        let check = |p: &std::path::Path| match &checker {
+                            Ok(f) => Ok(f(p)),
+                            Err(e) => Err(e.code.to_owned()),
+                        };
+                        match op.as_str() {
+                            "workspace.files.list" => {
+                                crate::workspace_files::list(root, params, check)
+                            }
+                            "workspace.files.read" => {
+                                crate::workspace_files::read(root, writable, params, check)
+                            }
+                            _ => crate::workspace_files::write(root, params, check),
+                        }
+                    })
+                    .await
+                    .map_err(|_| internal())?
+                }
             }
             "workspace.settings.save" => {
                 let args: SaveWorkspaceSettings = object(params)?;

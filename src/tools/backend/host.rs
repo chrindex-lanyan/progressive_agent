@@ -319,6 +319,13 @@ impl ToolHost {
         &self.inner.root_path
     }
 
+    pub(crate) fn snapshot_protected_paths(
+        &self,
+    ) -> Result<impl Fn(&Path) -> bool + use<>, ToolError> {
+        let snapshot = self.inner.snapshot_live_protection()?;
+        Ok(move |path: &Path| snapshot.contains(path))
+    }
+
     pub(crate) fn outside_workspace(&self, path: &Path) -> bool {
         path.is_absolute()
             && !path.starts_with(&self.inner.root_path)

@@ -706,6 +706,14 @@ fn presentation_message_sections(
 }
 
 impl RuntimeService {
+    pub(crate) fn tool_host(&self) -> &Arc<ToolHost> {
+        &self.tools
+    }
+
+    pub(crate) fn workspace_gate(&self) -> &Arc<crate::workspace_gate::WorkspaceGate> {
+        &self.workspace_gate
+    }
+
     pub fn configure_plugin_supervisor(
         &self,
         supervisor: Arc<crate::plugin_supervisor::PluginSupervisor>,

@@ -186,7 +186,7 @@ async fn progress_and_l2_are_separate_frozen_artifacts_and_replay_together() {
             .append(
                 f.session,
                 "user.message",
-                old_user_payload("old".repeat(2000)),
+                old_user_payload("old".repeat(16000)),
             )
             .await
             .unwrap();

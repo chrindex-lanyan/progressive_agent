@@ -413,7 +413,7 @@ async fn root_image_chat_reopen_replay_and_exact_regrant_use_only_the_private_co
 async fn root_image_context_failure_and_mixed_slots_publish_no_private_image_or_dependency() {
     // Give the text-only request ample room for the model-facing schema,
     // while the incompressible candidate still cannot fit its next request.
-    let (f, root, access, grant) = image_fixture(65536).await;
+    let (f, root, access, grant) = image_fixture(28_000).await;
     let side = 200;
     let mut pixels = vec![0u8; side * side * 3];
     let mut state = 0x5716_acdbu32;
@@ -593,7 +593,7 @@ async fn root_image_later_settings_and_history_growth_recheck_the_final_request_
     settings.compaction.enabled = true;
     f.runtime.install_runtime_settings(settings);
     f.runtime
-        .submit(f.session, Uuid::new_v4(), "new context ".repeat(4000))
+        .submit(f.session, Uuid::new_v4(), "新上下文".repeat(9_000))
         .await
         .unwrap();
     done(&f).await;

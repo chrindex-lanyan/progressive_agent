@@ -163,18 +163,34 @@ export function compactionView(usage) {
   const rawTrigger = objectValue(compaction.predicted_trigger);
   let predictedTrigger = '';
   if (rawTrigger) {
-    const soft = firstInteger(rawTrigger.soft_pressure_bytes);
-    const strict = firstInteger(rawTrigger.strict_limit_bytes);
-    const current = firstInteger(rawTrigger.current_request_bytes);
+    const tokenMode = rawTrigger.unit === 'tokens'
+      || firstInteger(rawTrigger.soft_pressure_tokens, rawTrigger.strict_limit_tokens) !== null;
+    const soft = tokenMode
+      ? firstInteger(rawTrigger.soft_pressure_tokens, rawTrigger.soft_pressure_bytes)
+      : firstInteger(rawTrigger.soft_pressure_bytes);
+    const strict = tokenMode
+      ? firstInteger(rawTrigger.strict_limit_tokens, rawTrigger.strict_limit_bytes)
+      : firstInteger(rawTrigger.strict_limit_bytes);
+    const current = tokenMode
+      ? firstInteger(rawTrigger.current_input_tokens)
+      : firstInteger(rawTrigger.current_request_bytes);
+    const unit = tokenMode ? 'tok' : 'B';
+    const sourceLabel = tokenMode ? SOURCE_LABELS[safeText(rawTrigger.current_source, 32)] ?? '' : '';
     const pct = typeof rawTrigger.soft_pressure_percent === 'number' && Number.isFinite(rawTrigger.soft_pressure_percent)
       ? rawTrigger.soft_pressure_percent : null;
     if (rawTrigger.enabled === false) {
       predictedTrigger = '预计压缩触发：自动压缩已关闭';
     } else if (soft !== null || strict !== null) {
       const parts = [];
-      if (soft !== null) parts.push('软阈值 ' + compactTokens(soft) + ' B');
-      if (strict !== null) parts.push('硬上限 ' + compactTokens(strict) + ' B');
-      if (current !== null) parts.push('当前 ' + compactTokens(current) + ' B' + (pct !== null ? ` (${pct.toFixed(1)}%)` : ''));
+      if (soft !== null) parts.push(`软阈值 ${compactTokens(soft)} ${unit}`);
+      if (strict !== null) parts.push(`硬上限 ${compactTokens(strict)} ${unit}`);
+      if (current !== null) {
+        const meta = [];
+        if (sourceLabel) meta.push(sourceLabel);
+        if (pct !== null) meta.push(`${pct.toFixed(1)}%`);
+        const suffix = meta.length ? (tokenMode ? `（${meta.join('，')}）` : ` (${meta.join(', ')})`) : '';
+        parts.push(`当前 ${compactTokens(current)} ${unit}${suffix}`);
+      }
       predictedTrigger = '预计压缩触发：' + parts.join(' · ');
     }
   }
@@ -298,6 +314,7 @@ const compactAmount = new Intl.NumberFormat('zh-CN', {notation: 'compact', maxim
 const COMPACTION_HISTORY_INITIAL = 5;
 const COMPACTION_HISTORY_STEP = 10;
 const TRIGGER_LABELS = {manual: '手动', hard_gate: '硬上限', soft_pressure: '软压力', overflow_recovery: '溢出恢复', automatic: '自动'};
+const SOURCE_LABELS = {protocol: '协议回传', protocol_calibrated: '协议校准', script_heuristic: '分语种估算', byte_heuristic: '字节估算'};
 const OUTCOME_LABELS = {applied: '已应用', reused: '复用摘要', skipped: '已跳过', failed: '失败', rejected: '已拒绝'};
 const OUTCOME_TONES = {applied: 'is-ok', reused: 'is-ok', skipped: 'is-warn', failed: 'is-error', rejected: 'is-error'};
 function compactionClock(raw) {
@@ -490,7 +507,8 @@ export function createUsageView(state) {
             const b = firstInteger(row.before_bytes), a = firstInteger(row.after_bytes);
             if (b !== null && a !== null) {
               const pct = b > 0 && b >= a ? ` (-${Math.round(((b - a) / b) * 100)}%)` : '';
-              detailParts.push(`${compactTokens(b)} → ${compactTokens(a)} B${pct}`);
+              const rowUnit = row.unit === 'tokens' ? 'tok' : 'B';
+              detailParts.push(`${compactTokens(b)} → ${compactTokens(a)} ${rowUnit}${pct}`);
             }
             const l1 = firstInteger(row.l1_transforms);
             if (l1 !== null && l1 > 0) detailParts.push(`L1 ${l1}`);

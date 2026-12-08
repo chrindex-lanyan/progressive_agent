@@ -1186,14 +1186,7 @@ async fn seed_large_listing(f: &Fixture) {
 fn reminder_compaction_settings(l2: bool) -> RuntimeSettings {
     RuntimeSettings {
         max_steps: 1,
-        context_budget_tokens: Some(
-            24000
-                + H06_TOOL_SCHEMA_BUDGET_DELTA
-                + H10_TOOL_SCHEMA_BUDGET_DELTA
-                + R01_TOOL_SCHEMA_BUDGET_DELTA
-                + DESCRIPTION_TOOL_SCHEMA_BUDGET_DELTA
-                + job_notice_main_schema_budget_delta(),
-        ),
+        context_budget_tokens: Some(if l2 { 38_000 } else { 22_000 }),
         compaction: crate::compaction::CompactionSettings {
             enabled: true,
             l1_enabled: !l2,
@@ -1315,10 +1308,10 @@ async fn l2_compaction_preserves_self_stop_auxiliary() {
     f.runtime.hydrate(f.session).await.unwrap();
     f.runtime.bind_session_model(f.session).await.unwrap();
     for content in [
-        "old".repeat(2000),
-        "old".repeat(2000),
-        "old".repeat(2000),
-        "old".repeat(2000),
+        "old".repeat(12_000),
+        "old".repeat(12_000),
+        "old".repeat(12_000),
+        "old".repeat(12_000),
         "recent".into(),
     ] {
         f.runtime
@@ -1493,8 +1486,11 @@ async fn interval_auxiliary_alone_triggers_l1_compaction() {
     let mut raw = vec![system_message(&prefix.system, &step.clock)];
     raw.extend(context);
     let raw_body = chat::build_request(&step.model.config, &raw, &prefix.tools).unwrap();
-    step.settings.context_budget_tokens =
-        Some(encode(&raw_body).unwrap().len() + step.model.config.max_output_tokens as usize + 256);
+    step.settings.context_budget_tokens = Some(
+        crate::compaction::estimate_script_tokens(&encode(&raw_body).unwrap()) as usize
+            + step.model.config.max_output_tokens as usize
+            + 256,
+    );
     let snapshot = f
         .runtime
         .snapshot_main(

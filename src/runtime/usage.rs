@@ -38,17 +38,23 @@ pub(super) fn project(
     let mut request_sizes: HashMap<Uuid, u64> = HashMap::new();
     let mut request_timestamps: HashMap<Uuid, i64> = HashMap::new();
     let mut last_main_request_bytes: Option<u64> = None;
+    let mut last_main_output_reserve: Option<u64> = None;
     for event in history {
         if event.kind != "request.snapshot" {
             continue;
         }
+        let is_main = event
+            .payload
+            .get("purpose")
+            .and_then(Value::as_str)
+            .is_none_or(|purpose| purpose == "main");
+        if is_main
+            && let Some(reserve) = event.payload["provider_config"]["max_output_tokens"].as_u64()
+        {
+            last_main_output_reserve = Some(reserve);
+        }
         if let Some(bytes) = event.payload["request_body_asset"]["bytes"].as_u64() {
             request_sizes.insert(event.event_id, bytes);
-            let is_main = event
-                .payload
-                .get("purpose")
-                .and_then(Value::as_str)
-                .is_none_or(|purpose| purpose == "main");
             if is_main {
                 last_main_request_bytes = Some(bytes);
             }
@@ -164,7 +170,7 @@ pub(super) fn project(
             history,
             predicted_compaction_trigger(
                 model_window,
-                max_output_tokens,
+                last_main_output_reserve.or(max_output_tokens),
                 configured_budget,
                 last_main_request_bytes,
                 settings.compaction.enabled,

@@ -199,13 +199,18 @@ fn l2_candidate_prior_count(
     initial_request_sha256: &str,
 ) -> Option<usize> {
     match extension {
-        Some(extension) if extension.covered as usize >= initial_coverage => {
-            Some(extension.covered as usize)
-        }
+        // Any non-empty verified extension remains a valid prior base, including
+        // when `initial_coverage` grows past it on large windows while the full
+        // prefix still fits inside `L2_SUMMARY_INPUT_MAX_BYTES`.
+        Some(extension) if extension.covered > 0 => Some(extension.covered as usize),
         None if request_sha256 == initial_request_sha256 => Some(initial_coverage),
-        // A direct summary applied under an earlier, wider budget remains a
-        // verifiable prior after lowering operator_cap shrinks `initial`.
-        None if applied_covered.is_some_and(|count| count > initial_coverage) => applied_covered,
+        // A direct summary previously applied for a wider prefix (after lowering
+        // `operator_cap`) or a shorter prefix (normal turn growth before hitting
+        // `L2_SUMMARY_INPUT_MAX_BYTES`) remains a verifiable prior. Equal-count
+        // mismatches are still rejected because `0..initial_coverage` changed.
+        None if applied_covered.is_some_and(|count| count > 0 && count != initial_coverage) => {
+            applied_covered
+        }
         _ => None,
     }
 }
@@ -3831,8 +3836,18 @@ mod l2_candidate_tests {
             l2_candidate_prior_count(Some(&extension), "unused", None, 482, "initial"),
             Some(482),
         );
+        // Shorter verified extension remains reusable as normal turn growth
+        // expands `initial_coverage` on large-window models.
         assert_eq!(
             l2_candidate_prior_count(Some(&extension), "unused", None, 483, "initial"),
+            Some(482),
+        );
+        let zero = L2Extension {
+            covered: 0,
+            ..extension
+        };
+        assert_eq!(
+            l2_candidate_prior_count(Some(&zero), "unused", None, 483, "initial"),
             None,
         );
         let larger = L2Extension {
@@ -3854,6 +3869,16 @@ mod l2_candidate_tests {
         assert_eq!(
             l2_candidate_prior_count(None, "wider", Some(483), 482, "same"),
             Some(483),
+        );
+        // Shorter applied direct summary is reused instead of re-summarizing
+        // from message 0 on every step of a large-window session.
+        assert_eq!(
+            l2_candidate_prior_count(None, "shorter", Some(230), 232, "same"),
+            Some(230),
+        );
+        assert_eq!(
+            l2_candidate_prior_count(None, "empty", Some(0), 232, "same"),
+            None,
         );
         assert_eq!(
             l2_candidate_prior_count(None, "changed", Some(482), 482, "same"),

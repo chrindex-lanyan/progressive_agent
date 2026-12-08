@@ -193,9 +193,6 @@ pub(crate) fn compose_system_with_command_example(
             "task_plan_set" if desc.contains("multi-step (3+)") => {
                 "For multi-step (3+) work, maintain the plan with task_plan_get/task_plan_set as steps start, finish, or block.".into()
             }
-            "progress_update" if desc.contains("key milestones") => {
-                "At major milestones or after long investigations, save a checkpoint via progress_get/progress_update so progress stays visible across turns.".into()
-            }
             "blackboard_put" if desc.contains("survive context compaction") => {
                 "In long tasks, record verified paths, constraints, and decisions with blackboard_put so they survive compaction; check blackboard_get when resuming.".into()
             }

@@ -20,7 +20,6 @@ import {createArtifactViews} from './artifacts.mjs';
 import {createPermissionControls,createThinkingControls,createWorkspaceView} from './views/workspace.mjs';
 import {createJobsView} from './jobs.mjs';
 import {createAutomationsView} from './automations.mjs';
-import {createProgressView} from './progress.mjs';
 import {createGoalView} from './goal.mjs';
 import {createUsageView} from './views/usage.mjs';
 import {createSessionNavigation,createSessionSidebar} from './views/navigation.mjs';
@@ -66,7 +65,7 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id}).bind();
 let rendering=false;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();kbModelGrants.render();jobs.render();automations.render();progress.render();goal.render();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();kbModelGrants.render();jobs.render();automations.render();goal.render();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
 function clearTransientChatError(){
   const node=$('chat-status');
   if(!node||!node.textContent)return;
@@ -205,7 +204,6 @@ const blackboard=createBlackboardView(state,{rpc,onUnauthorized:onError});
 const plan=createTaskPlanView(state,{rpc,onUnauthorized:onError});
 const jobs=createJobsView(state,{rpc,onChange:render,onError});
 const automations=createAutomationsView(state,{rpc,onError});
-const progress=createProgressView(state,{rpc,onError});
 const goal=createGoalView(state,{rpc,onError,onWrite:()=>events.schedule()});
 const events=createEvents({state,rpc,onChange:render,onPreviewChange:workspace.renderPreviewFrame,onError:error=>onError(error,'chat-status',{observation:true}),onHealthy:clearTransientChatError,onConnection:value=>{state.sshConnectionReady=value.startsWith('已连接');$('connection-status').textContent=value;
     // Recovery clears a stale transient banner; explicit action errors stay visible.
@@ -511,7 +509,7 @@ $('inspector-toggle').onclick=()=>{
 $('inspector-close').onclick=closeInspector;
 const inspectorTabs=createPanelTabs($('inspector-nav'), [
   {id:'task-panel',label:'任务'},
-  {id:'goal-panel',ids:['goal-panel','progress-panel'],label:'目标'},
+  {id:'goal-panel',label:'目标'},
   {id:'blackboard-panel',label:'大黑板'},
   {id:'session-team-panel',label:'团队'},
   {id:'usage-panel',label:'用量'},

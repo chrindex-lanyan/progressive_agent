@@ -183,7 +183,7 @@ test('Harness reminder controls use schema bounds and save and reset with CAS', 
   });
   f.view.sync(); f.view.open(); await settle();
   assert.equal(f.node('settings-clock-notice').hidden, false);
-  assert.equal(f.node('settings-progress-reminders').hidden, false);
+  assert.equal(f.node('settings-progress-reminders').hidden, true);
   assert.equal(f.node('settings-clock-notice-enabled-field').hidden, true);
   assert.equal(f.node('settings-progress-reminder-enabled-field').hidden, true);
   for (const [, id] of reminderFields) assert.equal(f.node(id).readOnly, true);

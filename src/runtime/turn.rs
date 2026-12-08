@@ -290,7 +290,7 @@ impl RuntimeService {
         }
         registry.extend(super::plan_tools::definitions());
         registry.extend(super::questions::definitions());
-        registry.extend(super::progress::definitions());
+        // Periodic progress tools retired; keep storage/replay for historical sessions.
         if step.goal_available {
             registry.extend(super::goal_tools::definitions());
             super::extend_help_names(&mut registry, &super::goal_tools::NAMES);
@@ -395,7 +395,7 @@ impl RuntimeService {
                 super::extend_help_names(&mut registry, &["web.search"]);
             }
             super::questions::extend_help_schema(&mut registry);
-            super::extend_help_names(&mut registry, &super::progress::NAMES);
+            // Periodic progress help retired alongside tool registration.
             if step.settings.compaction.enabled {
                 super::extend_help_names(&mut registry, &crate::recall::NAMES);
             }

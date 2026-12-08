@@ -4327,8 +4327,7 @@ test('index copy documents the single confirmed ingress restart and no other lif
   assert.match(html, /只能刷新状态或显式重启当前托管插件/);
   assert.match(html, /重启会断开旧连接/);
   assert.match(html, /不会取消 Core 已接纳的工作/);
-  assert.match(html, /重启入口由 Core 能力与最新只读快照共同决定/);
-  assert.match(html, /只读指状态快照，不代表不能重启/);
+  assert.match(html, /状态按需刷新，支持在此重启/);
   const button = html.match(/<button id="settings-plugin-status-restart"[^>]*>([^<]*)<\/button>/);
   assert.ok(button, 'restart button markup must exist');
   assert.equal(button[1], '重启当前插件');

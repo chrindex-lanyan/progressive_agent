@@ -3169,3 +3169,17 @@ details[open]>summary{margin-bottom:8px}
   font-size:12px;
   padding:4px 8px;
 }
+
+/* Phase 7 W3: Compact task card order indicator */
+:root[data-style="material-design"] .task-plan-item-head{
+  display:flex;
+  align-items:center;
+  gap:6px;
+}
+:root[data-style="material-design"] .task-plan-order{
+  margin-left:auto;
+  font-size:11px;
+  color:var(--muted);
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap;
+}

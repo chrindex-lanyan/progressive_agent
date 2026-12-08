@@ -327,7 +327,7 @@ fn workflow_guidance_gates_on_current_tool_descriptions() {
     ];
     let current = compose_system("fixture", &json!({}), &current_tools);
     assert!(current.contains("maintain the plan with task_plan_get/task_plan_set"));
-    assert!(current.contains("save a checkpoint via progress_get/progress_update"));
+    assert!(!current.contains("save a checkpoint via progress_get/progress_update"));
     assert!(current.contains("record verified paths, constraints, and decisions"));
     assert!(current.contains("delegate a standalone text-only sub-question"));
     assert!(current.contains("Check the workspace KB before deep exploration"));

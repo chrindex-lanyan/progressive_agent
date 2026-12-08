@@ -232,7 +232,7 @@ impl Default for RuntimeSettings {
             tool_failure_help_threshold: 5,
             clock_notice_enabled: true,
             clock_notice_interval_minutes: crate::context::DEFAULT_REMINDER_MINUTES,
-            progress_reminder_enabled: true,
+            progress_reminder_enabled: false,
             progress_reminder_rounds: 5,
             progress_reminder_steps: 30,
             progress_reminder_minutes: crate::context::DEFAULT_REMINDER_MINUTES,

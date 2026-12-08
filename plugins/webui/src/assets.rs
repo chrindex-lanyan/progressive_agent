@@ -182,11 +182,6 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/goal.mjs"),
     },
     StaticAsset {
-        path: "/static/progress.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/progress.mjs"),
-    },
-    StaticAsset {
         path: "/static/automations.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/automations.mjs"),

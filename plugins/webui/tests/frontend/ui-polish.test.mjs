@@ -125,5 +125,13 @@ test('the no-model fallback title is wired into workbench and legacy creation', 
   const app = read('app.mjs');
   assert.match(app, /defaultTitle:defaultSessionTitle/);
   assert.match(app, /const requested=title\|\|defaultSessionTitle\(\)/);
+  assert.match(app, /configuration\?\.configured!==false/);
   assert.match(app, /return '新会话 '/);
+});
+
+test('authenticated app view clips outer document scroll and keeps question badge single-line', () => {
+  const styles = read('styles.css');
+  assert.match(styles, /\.question-summary \.badge\{[^}]*white-space:nowrap/);
+  assert.match(styles, /#app-view:not\(\[hidden\]\)\{[^}]*overflow:hidden/);
+  assert.match(styles, /\.conversation-scroll\{[^}]*position:relative/);
 });

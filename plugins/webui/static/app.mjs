@@ -51,7 +51,7 @@ let untitledSequence=0;
 // title instead of leaving a tree full of "Untitled" (WDA-014).
 function defaultSessionTitle(){
   const configuration=state.data?.configuration??state.info?.model_runtime;
-  if(configuration?.configured===true)return '';
+  if(configuration?.configured!==false)return '';
   untitledSequence+=1;
   const now=new Date(),pad=value=>String(value).padStart(2,'0');
   return '新会话 '+pad(now.getHours())+':'+pad(now.getMinutes())+':'+pad(now.getSeconds())+(untitledSequence>1?' #'+untitledSequence:'');

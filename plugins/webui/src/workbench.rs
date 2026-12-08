@@ -382,7 +382,7 @@ pub(super) async fn serve(
         login_lock: tokio::sync::Mutex::new(()),
         login_limiter: Mutex::new(LoginLimiter::standard()),
         trusted_proxies: config.trusted_proxies,
-        operations: Arc::new(Semaphore::new(32)),
+        operations: Arc::new(Semaphore::new(64)),
         stop: stop.clone(),
     });
     let router = public_router(

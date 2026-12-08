@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isNetworkUnreachableText} from '../../static/rpc.mjs';
+import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isNetworkUnreachableText,isTransientError,isTransientBannerText} from '../../static/rpc.mjs';
 
 test('a rejected login token is not reported as an expired session', () => {
   assert.equal(humanizeError({status: 401}, {login: true}), '登录 token 不正确，请检查后重新输入。');
@@ -78,4 +78,41 @@ test('createRpc still converts a genuine fetch rejection into network_unreachabl
   const error = await rpc.call('session.state', {}).then(() => assert.fail('expected rejection'), caught => caught);
   assert.equal(error.code, 'network_unreachable');
   assert.match(humanizeError(error), /无法连接本地 Core/);
+});
+
+test('transient error and banner helpers distinguish observation failures from uncertain writes', () => {
+  assert.equal(isTransientError({status: 503}), true);
+  assert.equal(isTransientError({status: 502}), true);
+  assert.equal(isTransientError({code: 'timeout'}), true);
+  assert.equal(isTransientError({code: 'network_unreachable'}), true);
+  assert.equal(isTransientError({status: 400}), false);
+  assert.equal(isTransientError({status: 401}), false);
+  assert.equal(isTransientBannerText('工作台暂繁忙（HTTP 503），将在下次同步自动恢复。'), true);
+  assert.equal(isTransientBannerText('HTTP 503：工作台后端暂不可用，读取重试未成功，请稍后刷新。'), true);
+  assert.equal(isTransientBannerText('HTTP 503：工作台后端暂不可用，请先刷新核对操作是否已生效。'), false);
+  assert.equal(isTransientBannerText('该会话在回收站（已删除），仅可查看历史'), false);
+  assert.equal(isTransientBannerText('已停止当前运行。'), false);
+});
+
+test('createRpc distinguishes caller AbortSignal cancellation from timeout and retries safe background reads on 503', async () => {
+  const controller = new AbortController();
+  const rpcAbort = createRpc(async (_url, options) => new Promise((_resolve, reject) => {
+    options.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), {name: 'AbortError'})));
+  }));
+  const pending = rpcAbort.call('question.list', {session_id: 's1'}, 30000, controller.signal);
+  controller.abort();
+  const caught = await pending.then(() => assert.fail('expected abort'), err => err);
+  assert.equal(caught.code, 'aborted');
+
+  for (const method of ['question.list', 'approval.window', 'job.list', 'session.plan.get', 'plugin.list']) {
+    let calls = 0;
+    const rpc = createRpc(async (_url, options) => {
+      calls++;
+      const req = JSON.parse(options.body);
+      return calls === 1 ? {ok: false, status: 503} : {ok: true, json: async () => ({jsonrpc: '2.0', id: req.id, result: {ok: true}})};
+    });
+    const res = await rpc.call(method, {session_id: 's1'});
+    assert.deepEqual(res, {ok: true});
+    assert.equal(calls, 2, method + ' must retry transient 503 once');
+  }
 });

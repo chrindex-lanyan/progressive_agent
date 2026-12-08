@@ -302,8 +302,9 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   };
   menuArchive.onclick=async()=>{
     if(!menuState||menuArchive.disabled)return;
-    const {branch,id}=menuState;
-    menuState.busy=true;syncSessionMenu();
+    const activeMenu=menuState;
+    const {branch,id}=activeMenu;
+    activeMenu.busy=true;syncSessionMenu();
     try{
       if(branch.item.id===selected?.id&&id===sessionId&&onSessionArchive){
         await onSessionArchive(branch.item.id,id);
@@ -312,18 +313,19 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
         await client.archiveSession(branch.item.id,id,newOperation());
         message('已归档会话');
       }
-      closeSessionMenu();
+      if(menuState===activeMenu)closeSessionMenu();
       void load(branch,{force:true});
     }catch(error){
-      if(menuState)menuState.busy=false;
-      syncSessionMenu();
+      activeMenu.busy=false;
+      if(menuState===activeMenu)syncSessionMenu();
       message('归档失败：'+note(error),true);onError(error);
     }
   };
   menuStop.onclick=async()=>{
     if(!menuState||menuStop.disabled)return;
-    const {branch,id}=menuState;
-    menuState.busy=true;syncSessionMenu();
+    const activeMenu=menuState;
+    const {branch,id}=activeMenu;
+    activeMenu.busy=true;syncSessionMenu();
     try{
       if(branch.item.id===selected?.id&&id===sessionId&&onSessionStop){
         await onSessionStop(branch.item.id,id);
@@ -332,11 +334,11 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
         await client.stopSession(branch.item.id,id,'immediate');
         message('已发送停止请求');
       }
-      closeSessionMenu();
+      if(menuState===activeMenu)closeSessionMenu();
       void refreshActivity();
     }catch(error){
-      if(menuState)menuState.busy=false;
-      syncSessionMenu();
+      activeMenu.busy=false;
+      if(menuState===activeMenu)syncSessionMenu();
       message('停止失败：'+note(error),true);onError(error);
     }
   };

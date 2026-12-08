@@ -321,9 +321,14 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     }catch(error){if(request===historyRequest)historyError=true;unauthorized(error,key);}
     finally{if(request===historyRequest){historyAbort=null;historyBusy=false;if(key===scope())render();}}
   }
-  function ensureTimer(){if(timer!==null||typeof window==='undefined'||typeof window.setInterval!=='function')return;
-    timer=window.setInterval(updateCountdowns,1000);}
-  ensureTimer();
+  function syncTimer(active){
+    if(typeof window==='undefined')return;
+    if(active){
+      if(timer===null&&typeof window.setInterval==='function')timer=window.setInterval(updateCountdowns,1000);
+    }else if(timer!==null){
+      window.clearInterval?.(timer);timer=null;
+    }
+  }
   function render(){
     updateCountdowns();
     const d=state.data,pending=pendingApprovalId(state);
@@ -338,6 +343,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     $('attention-count').textContent=pending?'1':'0';
     const realPending=pending?state.approvals.find(a=>a.id===pending&&a.status==='pending')??null:null;
     const activeApproval=realPending??(pending?{id:pending,status:'pending'}:null);
+    syncTimer(!!(activeApproval&&approvalDeadline(activeApproval)));
     const newPendingApproval=!!activeApproval&&previousPending!==pending;
     $('pending-approval-dock').hidden=!activeApproval;
     $('handle-approval').hidden=!activeApproval;

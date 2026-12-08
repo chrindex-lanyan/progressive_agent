@@ -23,6 +23,27 @@ const NETWORK_UNREACHABLE='无法连接本地 Core（服务可能未运行或连
 // carries this exact failure copy; operator-facing messages stay untouched.
 export function isNetworkUnreachableText(text){return typeof text==='string'&&text.startsWith(NETWORK_UNREACHABLE);}
 const TIMEOUT_TEXT='请求超时；结果可能已被接受，请先对账，不会自动重试';
+const TRANSIENT_READ_503='HTTP 503：工作台后端暂不可用，读取重试未成功';
+const TRANSIENT_OBSERVATION_503='工作台暂繁忙（HTTP 503）';
+const TRANSIENT_CODES=new Set(['timeout','network_unreachable','network_error','core_bridge_unavailable','workspace_unavailable']);
+// Matches transient connectivity / observation-read failures so recovery can clear
+// them without ever clearing write-uncertain 503 errors or operator notices.
+export function isTransientError(error){
+  if(!error||typeof error!=='object')return false;
+  if(error.status===502||error.status===503||error.status===504)return true;
+  const code=error.data?.code??error.code;
+  return typeof code==='string'&&TRANSIENT_CODES.has(code);
+}
+export function isTransientBannerText(text){
+  if(typeof text!=='string'||!text)return false;
+  return isNetworkUnreachableText(text)
+    ||text.startsWith(TRANSIENT_READ_503)
+    ||text.startsWith(TRANSIENT_OBSERVATION_503)
+    ||text.startsWith('工作台或 Core 暂不可用')
+    ||text.startsWith('本地 Core 暂不可用')
+    ||text.startsWith('当前工作区暂不可用')
+    ||text.startsWith(TIMEOUT_TEXT);
+}
 // Stable Core/user-facing codes. The raw body is kept on RpcError.data for
 // diagnostics, but users only see a Chinese action (WDA-004/WEBUI-B-05).
 const CODE_MESSAGES=new Map([
@@ -113,9 +134,23 @@ export function humanizeError(error,{login=false}={}){
 }
 // Only reads with no write, consumable grant, or execution side effects.
 const retryableReads = new Set([
-  'workbench.list', 'workbench.info', 'workbench.sessions.page', 'session.list', 'session.list.page', 'session.state', 'session.events',
-  'session.transcript', 'approval.list', 'provider.settings.get', 'workbench.provider.settings.get',
-  'harness.settings.get', 'workbench.harness.settings.get', 'workspace.settings.get',
+  'workbench.list', 'workbench.info', 'workbench.sessions.page', 'workbench.settings.get',
+  'workbench.browse', 'workbench.context_grant.list',
+  'workbench.provider.settings.get', 'workbench.harness.settings.get',
+  'workbench.plugin.list', 'workbench.plugin.get', 'workbench.plugin.config.get',
+  'workbench.plugin.status', 'workbench.plugin.logs',
+  'plugin.list', 'plugin.get', 'plugin.config.get', 'plugin.status', 'plugin.logs',
+  'workspace.get', 'workspace.list', 'workspace.settings.get',
+  'system.info', 'provider.catalog', 'provider.settings.get',
+  'harness.settings.get', 'ingress.settings.get',
+  'session.list', 'session.list.page', 'session.get', 'session.metadata',
+  'session.state', 'session.events', 'session.transcript', 'session.event.get',
+  'session.disk_usage', 'session.search', 'session.search.page',
+  'session.plan.get', 'session.blackboard.list', 'session.goal.get', 'session.progress.get',
+  'session.export.options', 'session.export.status', 'session.input.documents.page',
+  'question.list', 'approval.list', 'approval.window', 'approval.inspect',
+  'job.list', 'job.output', 'automation.list', 'automation.runs',
+  'ssh.connections.list', 'tool.verification.list',
 ]);
 async function responseBody(response){
   if(!response||typeof response.text!=='function')return null;
@@ -159,6 +194,7 @@ export function createRpc(fetcher=globalThis.fetch,{workspace=()=>undefined}={})
       return await response.json();
     } catch(error) {
       if(error instanceof RpcError)throw error;
+      if(cancellation?.aborted&&!controller.signal.aborted) throw new RpcError('请求已取消',0,'aborted');
       if(error?.name==='AbortError') throw new RpcError(TIMEOUT_TEXT,0,'timeout');
       if(error?.name==='TypeError'||/NetworkError|Failed to fetch|Load failed|fetch resource/i.test(messageOf(error)))
         throw new RpcError(NETWORK_UNREACHABLE,0,'network_unreachable');

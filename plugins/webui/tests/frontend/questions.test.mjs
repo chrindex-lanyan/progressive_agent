@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {webcrypto} from 'node:crypto';
 import {createState,selectSession} from '../../static/state.mjs';
-import {createQuestionsView,normalizeQuestionAnswer,questionOperationId} from '../../static/views/questions.mjs';
+import {createQuestionsView,normalizeQuestionAnswer,questionOperationId,sortQuestionsChronologically} from '../../static/views/questions.mjs';
 import {Node,doc,descendants} from './fake-dom.mjs';
 
 function record(kind='multi_choice') {
@@ -156,4 +156,49 @@ test('single native option and pure text answers normalize distinctly and clear 
   const f=fixture(noninteractive);
   assert.ok(f.node('questions-list').textContent.includes('非交互会话需要用户输入'));
   assert.ok(f.node('questions-list').textContent.includes('non_interactive'));
+});
+
+test('resolved questions sort chronologically ascending, auto-collapse, preserve open state, and group >= 3',()=>{
+  const q1={...record('text'),id:'q1',status:'answered',created_at:'2026-12-08T13:00:00Z',
+    request:{...record('text').request,question:'First question'},answer:{answer_id:'a1',answer:{text:'First answer',option_ids:[]}}};
+  const q2={...record('text'),id:'q2',status:'answered',created_at:'2026-12-08T13:05:00Z',
+    request:{...record('text').request,question:'Second question'},answer:{answer_id:'a2',answer:{text:'Second answer',option_ids:[]}}};
+  const q3={...record('text'),id:'q3',status:'pending',created_at:'2026-12-08T13:10:00Z',
+    request:{...record('text').request,question:'Active question'}};
+  // Core returns newest-first (rowid DESC).
+  const sorted=sortQuestionsChronologically([q3,q2,q1],'q3');
+  assert.deepEqual(sorted.map(q=>q.id),['q1','q2','q3']);
+  // Without timestamps, reverse Core DESC order restores rowid ASC with pending last.
+  const noTs=sortQuestionsChronologically([{...q2,created_at:undefined,request:{kind:'text',question:'b'}},{...q1,created_at:undefined,request:{kind:'text',question:'a'}}],null);
+  assert.deepEqual(noTs.map(q=>q.id),['q1','q2']);
+
+  const f=fixture(q3);
+  f.state.data.pending_question_id='q3';f.state.data.session.pending_question_id='q3';
+  f.state.questions=[q3,q2,q1];
+  f.render({autoScroll:false});
+  const list=f.node('questions-list');
+  const cards=descendants(list).filter(n=>n.dataset?.questionId);
+  assert.deepEqual(cards.map(n=>n.dataset.questionId),['q1','q2','q3']);
+  assert.equal(cards[0].tagName,'DETAILS');
+  assert.equal(cards[0].open,false,'resolved card defaults collapsed');
+  assert.equal(cards[1].tagName,'DETAILS');
+  assert.equal(cards[1].open,false);
+  assert.equal(cards[2].tagName,'ARTICLE','active pending card stays expanded');
+
+  // Expanding a resolved card persists across re-render (e.g. busy toggle).
+  cards[0].open=true;cards[0].ontoggle();
+  f.state.busy.add('other');f.render({autoScroll:false});
+  const after=descendants(list).filter(n=>n.dataset?.questionId);
+  assert.equal(after[0].open,true,'expanded resolved card stays open');
+  assert.equal(after[1].open,false);
+
+  // 3+ resolved questions collapse into a single history group by default.
+  const q0={...q1,id:'q0',created_at:'2026-12-08T12:55:00Z',request:{kind:'text',question:'Zeroth question'}};
+  f.state.questions=[q3,q2,q1,q0];
+  f.render({autoScroll:false});
+  const group=descendants(list).find(n=>n.className==='questions-history-group');
+  assert.ok(group,'3 resolved questions wrap in a collapsed history group');
+  assert.equal(group.tagName,'DETAILS');
+  assert.equal(group.open,false);
+  assert.match(group.textContent,/历史提问（3 条）/);
 });

@@ -1,6 +1,6 @@
 import {context,current,operationId,submission,eligibility,clearPreview,retainInterruptedPreview,hasUnconfirmedUploadSubmit,outcomeAcknowledgementEligible,approvalScope,approvalChecks,pendingApprovalId,isTerminalApprovalStatus,sessionSettingBlock,LIVE_SESSION_SETTINGS} from './state.mjs';
 import {clipped} from './renderers/safe.mjs';
-import {isNetworkUnreachableText} from './rpc.mjs';
+import {isNetworkUnreachableText,isTransientBannerText} from './rpc.mjs';
 import {replayNodes} from './renderers/replay.mjs';
 import {$,status} from './views/dom.mjs';
 import {questionOperationId} from './views/questions.mjs';
@@ -358,7 +358,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       status('approvals-status',result.already_decided?'此审批已处理；未重复提交。':result.effective?'审批决定已记录。':'决定已记录，但未生效；请查看审批历史。','is-ok');
       // A successful decision proves the link is healthy; drop a stale
       // "无法连接本地 Core" banner left by an earlier failure (PA-RA-3).
-      if(isNetworkUnreachableText($('chat-status').textContent))status('chat-status','');
+      {const b=$('chat-status');if(b&&(b.dataset?.transient==='true'||isNetworkUnreachableText(b.textContent)||isTransientBannerText(b.textContent))){b.title='';status('chat-status','');}}
       refresh();return result;
     } catch(error) {
       feedback?.update(local,'unknown');

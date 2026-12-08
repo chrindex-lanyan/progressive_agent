@@ -6,7 +6,7 @@ import {createHistoryGrants} from './history-grants.mjs';
 import {createSshGrants} from './ssh-grants.mjs';
 import {createRootGrants} from './root-grants.mjs';
 import {createKbModelGrants} from './kb-model-grants.mjs';
-import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isNetworkUnreachableText} from './rpc.mjs';
+import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isTransientError,isTransientBannerText} from './rpc.mjs';
 import {createWorkbenchClient,createWorkbenchView,parseWorkspaceHash,workspaceHash,browserTabWorkspaceDrafts,isArchivedWorkspace} from './workbench.mjs';
 import {createEvents} from './events.mjs';
 import {createActions,confirmLogout} from './actions.mjs';
@@ -67,7 +67,15 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
 let rendering=false;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
 function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();kbModelGrants.render();jobs.render();automations.render();progress.render();goal.render();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
-function onError(error,target='chat-status',{login=false}={}){
+function clearTransientChatError(){
+  const node=$('chat-status');
+  if(!node||!node.textContent)return;
+  if(node.dataset?.transient==='true'||isTransientBannerText(node.textContent)){
+    node.title='';status('chat-status','');
+  }
+}
+function onError(error,target='chat-status',{login=false,observation=false}={}){
+  if(error?.code==='aborted')return;
   const node=$(target);
   if(node)node.title=errorDiagnostic(error);
   if(error?.status===401){
@@ -78,6 +86,12 @@ function onError(error,target='chat-status',{login=false}={}){
     if(wasAuthenticated)logoutLocal();
     const text=loginFailureText(error,{login,authenticated:wasAuthenticated});
     if(text)status(target,text,'is-error');
+    return;
+  }
+  if(observation&&target==='chat-status'&&isTransientError(error)){
+    const text=error?.status===503?'工作台暂繁忙（HTTP 503），将在下次同步自动恢复。':humanizeError(error);
+    status(target,text,'is-error');
+    if(node?.dataset)node.dataset.transient='true';
     return;
   }
   const detail=humanizeError(error);
@@ -193,9 +207,9 @@ const jobs=createJobsView(state,{rpc,onChange:render,onError});
 const automations=createAutomationsView(state,{rpc,onError});
 const progress=createProgressView(state,{rpc,onError});
 const goal=createGoalView(state,{rpc,onError,onWrite:()=>events.schedule()});
-const events=createEvents({state,rpc,onChange:render,onPreviewChange:workspace.renderPreviewFrame,onError,onConnection:value=>{state.sshConnectionReady=value.startsWith('已连接');$('connection-status').textContent=value;
-    // Recovery clears a stale network banner; a still-broken link reports again.
-    if(state.sshConnectionReady&&isNetworkUnreachableText($('chat-status').textContent))status('chat-status','');
+const events=createEvents({state,rpc,onChange:render,onPreviewChange:workspace.renderPreviewFrame,onError:error=>onError(error,'chat-status',{observation:true}),onHealthy:clearTransientChatError,onConnection:value=>{state.sshConnectionReady=value.startsWith('已连接');$('connection-status').textContent=value;
+    // Recovery clears a stale transient banner; explicit action errors stay visible.
+    if(state.sshConnectionReady)clearTransientChatError();
     sshGrants.render();syncSessionAuthorization();},onConnectionReady:()=>{team?.reconnectObservation();void settings.workspaceLifecycle.refresh({quiet:true});void refreshConnectionLists();},onTeamActivity:payload=>team?.noteActivity(payload),onWorkspaceChanged:payload=>settings.workspaceLifecycle.note(payload),onHistoryState:payload=>sessionHistory.noteState(payload),onRunActivity:()=>workbench.refreshActivity(state.workspaceId),onDocumentGrantChanged:(payload,options)=>sessionDocuments.noteChanged(payload,options),onTitleChange:()=>void loadSessions(),reconcileHistory:()=>sessionHistory.reconcile(),reconcileWorkspace:()=>settings.workspaceLifecycle.refresh({quiet:true}),onGrantRevoked:payload=>{settings.onGrantRevoked(payload);historyGrants.noteRevoked(payload);rootGrants.noteRevoked(payload);sshGrants.noteRevoked(payload);kbModelGrants.noteRevoked(payload);},reconcileGrants:async()=>{await settings.reconcileGrants();await historyGrants.refresh();await rootGrants.refresh();await sshGrants.refresh({automatic:true});await kbModelGrants.refresh({automatic:true});},onJob:payload=>jobs.note(payload),reconcileJobs:()=>jobs.reconcile(),onBlackboardChanged:blackboard.invalidate,reconcilePlan:plan.reconcile});
 const actions=createActions({state,rpc,render,refresh:events.schedule,loadSessions,onError,imageUploads,documentUploads,feedback});
 const thinking=createThinkingControls(state,{rpc,render,onError,refresh:events.schedule});

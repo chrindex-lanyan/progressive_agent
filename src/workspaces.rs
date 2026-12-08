@@ -46,9 +46,11 @@ pub(crate) const HOST_KB_DIRECTORY: &str = "global-kb";
 const QUEUE_LIMIT: usize = 128;
 const EVENT_LIMIT: usize = 64;
 const CONNECTION_LIMIT: usize = 64;
-const OPERATION_LIMIT: usize = 32;
-const PER_CONNECTION_LIMIT: usize = 16;
-const CONNECTION_OUTPUT_LIMIT: usize = 16;
+// One browser login shares a single Unix socket across tabs and concurrent read
+// reconciles; keep bounded backpressure without tripping BUSY on normal bursts.
+const OPERATION_LIMIT: usize = 64;
+const PER_CONNECTION_LIMIT: usize = 48;
+const CONNECTION_OUTPUT_LIMIT: usize = 48;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const JOB_CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);

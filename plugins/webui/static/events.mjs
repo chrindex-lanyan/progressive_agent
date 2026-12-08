@@ -98,7 +98,7 @@ export function applyQuestionList(state,records,mutation) {
   }
   return true;
 }
-export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onError,onConnection,onConnectionReady=()=>{},onTeamActivity=()=>{},onGrantRevoked=()=>{},onDocumentGrantChanged=()=>{},onWorkspaceChanged=()=>{},onHistoryState=()=>{},onTitleChange=()=>{},onRunActivity=()=>{},reconcileHistory=null,reconcileWorkspace=null,onJob=()=>{},reconcileGrants=null,reconcileJobs=async()=>false,reconcilePlan=null,onBlackboardChanged=()=>{},WebSocketClass=globalThis.WebSocket,location=globalThis.location,clock=globalThis,random=Math.random}) {
+export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onError,onHealthy=()=>{},onConnection,onConnectionReady=()=>{},onTeamActivity=()=>{},onGrantRevoked=()=>{},onDocumentGrantChanged=()=>{},onWorkspaceChanged=()=>{},onHistoryState=()=>{},onTitleChange=()=>{},onRunActivity=()=>{},reconcileHistory=null,reconcileWorkspace=null,onJob=()=>{},reconcileGrants=null,reconcileJobs=async()=>false,reconcilePlan=null,onBlackboardChanged=()=>{},WebSocketClass=globalThis.WebSocket,location=globalThis.location,clock=globalThis,random=Math.random}) {
   let socket=null,connected=false,reconnect=null,tick=null,debounce=null,stopped=true,disconnectNotice=null,lossNotified=false,reconnectAttempt=0;
   let backgroundRead=null, statusRead=null, backgroundRetry=null, statusRetry=null, expired=null;
   let transcriptRead=null, previewHandoff=null, planHint=null;
@@ -132,7 +132,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     const ticket=statusRead;statusRead=null;ticket?.controller.abort();
   }
   function readError(ctx,error){
-    if(!observing(ctx))return;
+    if(!observing(ctx)||error?.code==='aborted')return;
     if(error?.status===401){
       expired=ctx;cancelStatus();
       for(const timer of [debounce,backgroundRetry,statusRetry])if(timer!==null)clock.clearTimeout(timer);
@@ -188,7 +188,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     const request={timeline,hintedSeq:null,promise:null};transcriptRead=request;
     request.promise=readTranscript(ctx).then(more=>{
       if(!observing(ctx)||transcriptRead!==request)return false;
-      settlePreviewHandoff();onChange();
+      settlePreviewHandoff();onHealthy();onChange();
       return more;
     }).catch(error=>{
       request.hintedSeq=null; // Regular polling handles failures without an eager retry.
@@ -293,7 +293,8 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     const ticket={ctx,connection,controller:new AbortController(),again:false};statusRead=ticket;
     const signal=ticket.controller.signal;
     const observationCurrent=()=>statusRead===ticket&&observing(ctx)&&state.connectionEpoch===connection;
-    const observationError=error=>{if(observationCurrent())readError(ctx,error);};
+    let hadObservationError=false;
+    const observationError=error=>{if(error?.code==='aborted')return;hadObservationError=true;if(observationCurrent())readError(ctx,error);};
     try {
       const lifecycleRevocation=state.sessionLifecycleRevocation, before=state.data, metadata=before?.metadata, questionMutation=state.questionMutation;
       let data;
@@ -352,6 +353,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
         mutation=await readApprovals();
       }
       if(!observationCurrent()||(hasApprovals&&mutation===null))return;
+      if(!hadObservationError)onHealthy();
       // A missing pending ID does not confirm a timed-out decision. Recover
       // only one uncertain decision, without fetching command details/history.
       const checks=approvalWindow&&state.approvalMutation===mutation?approvalChecks(state):null;

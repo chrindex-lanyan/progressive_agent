@@ -3235,3 +3235,343 @@ details[open]>summary{margin-bottom:8px}
   gap:10px;
   margin-bottom:10px;
 }
+/* Wave 6 (#16): Right-pane independent Space switcher & workspace file explorer/editor */
+:root[data-style="material-design"] #inspector-session-space > [data-tab-panel]{border:0;padding:0;margin:0}
+:root[data-style="material-design"] #inspector-session-space > details{border-bottom:1px solid var(--line-soft);padding:6px 0}
+:root[data-style="material-design"] #inspector-session-space > details:first-of-type{padding-top:0}
+:root[data-style="material-design"] .inspector-space-switch{
+  display:inline-flex;
+  align-items:center;
+  gap:2px;
+  padding:2px;
+  border-radius:10px;
+  background:var(--soft);
+  border:1px solid var(--line-soft);
+}
+:root[data-style="material-design"] .inspector-space-switch button{
+  padding:4px 10px;
+  font-size:12.5px;
+  font-weight:500;
+  line-height:1.3;
+  border:0;
+  border-radius:8px;
+  background:transparent;
+  color:var(--muted);
+  cursor:pointer;
+}
+:root[data-style="material-design"] .inspector-space-switch button:hover{
+  color:var(--text-strong);
+}
+:root[data-style="material-design"] .inspector-space-switch button.is-active,
+:root[data-style="material-design"] .inspector-space-switch button[aria-selected="true"]{
+  background:var(--card-bg);
+  color:var(--text-strong);
+  font-weight:600;
+  border:1px solid var(--line);
+}
+:root[data-style="material-design"] .wf-space{
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+  min-height:0;
+}
+:root[data-style="material-design"] .wf-space[hidden]{
+  display:none;
+}
+:root[data-style="material-design"] .wf-toolbar{
+  display:flex;
+  align-items:center;
+  gap:6px;
+  flex-wrap:wrap;
+}
+:root[data-style="material-design"] .wf-toolbar input[type="search"]{
+  flex:1 1 120px;
+  min-width:0;
+  padding:5px 9px;
+  font-size:12.5px;
+  border-radius:9px;
+}
+:root[data-style="material-design"] .wf-toolbar button{
+  padding:4px 8px;
+  font-size:12px;
+  border-radius:8px;
+}
+:root[data-style="material-design"] .wf-new-bar,
+:root[data-style="material-design"] .wf-venv-panel,
+:root[data-style="material-design"] .wf-optin-card{
+  padding:9px 10px;
+  border-radius:11px;
+  background:var(--card-bg);
+  border:1px solid var(--line);
+  display:flex;
+  flex-direction:column;
+  gap:7px;
+}
+:root[data-style="material-design"] .wf-new-bar[hidden],
+:root[data-style="material-design"] .wf-venv-panel[hidden]{
+  display:none;
+}
+:root[data-style="material-design"] .wf-new-row{
+  display:flex;
+  gap:6px;
+  align-items:center;
+}
+:root[data-style="material-design"] .wf-new-row input{
+  flex:1 1 auto;
+  min-width:0;
+  font-size:12.5px;
+  padding:5px 8px;
+}
+:root[data-style="material-design"] .wf-venv-head{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:6px;
+}
+:root[data-style="material-design"] .wf-venv-head h3{
+  margin:0;
+  font-size:12.5px;
+  font-weight:600;
+  color:var(--text-strong);
+}
+:root[data-style="material-design"] .wf-venv-row{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  padding:6px 0;
+  border-top:1px solid var(--line-soft);
+}
+:root[data-style="material-design"] .wf-venv-info{
+  display:flex;
+  flex-direction:column;
+  gap:2px;
+  min-width:0;
+}
+:root[data-style="material-design"] .wf-venv-title{
+  display:flex;
+  align-items:center;
+  gap:6px;
+  font-size:12.5px;
+}
+:root[data-style="material-design"] .wf-venv-log{
+  max-height:140px;
+  overflow:auto;
+  margin:0;
+  padding:7px 9px;
+  font-size:11.5px;
+  border-radius:8px;
+  background:var(--soft);
+  border:1px solid var(--line-soft);
+  white-space:pre-wrap;
+  word-break:break-word;
+}
+:root[data-style="material-design"] .wf-inline-actions{
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  flex-shrink:0;
+}
+:root[data-style="material-design"] .wf-inline-actions button{
+  padding:3px 8px;
+  font-size:11.5px;
+  border-radius:7px;
+}
+:root[data-style="material-design"] .wf-tree{
+  max-height:min(32dvh,240px);
+  overflow:auto;
+  border-radius:11px;
+  border:1px solid var(--line);
+  background:var(--card-bg);
+  padding:4px;
+}
+:root[data-style="material-design"] .wf-tree-list{
+  list-style:none;
+  margin:0;
+  padding:0;
+}
+:root[data-style="material-design"] .wf-tree-item{
+  margin:0;
+  padding:0;
+}
+:root[data-style="material-design"] .wf-tree-row{
+  width:100%;
+  display:flex;
+  align-items:center;
+  gap:6px;
+  padding:4px 8px;
+  border:0;
+  border-radius:7px;
+  background:transparent;
+  color:var(--text);
+  font-size:12.5px;
+  text-align:left;
+  cursor:pointer;
+}
+:root[data-style="material-design"] .wf-tree-row:hover{
+  background:var(--soft);
+}
+:root[data-style="material-design"] .wf-tree-row.is-selected{
+  background:var(--tint);
+  color:var(--blue);
+  font-weight:600;
+}
+:root[data-style="material-design"] .wf-tree-icon{
+  width:12px;
+  text-align:center;
+  color:var(--muted);
+  flex-shrink:0;
+}
+:root[data-style="material-design"] .wf-tree-name{
+  flex:1 1 auto;
+  min-width:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+:root[data-style="material-design"] .wf-tree-size{
+  font-size:11px;
+  color:var(--muted);
+  flex-shrink:0;
+}
+:root[data-style="material-design"] .wf-tree-empty{
+  padding:8px 10px;
+  font-size:12px;
+  color:var(--muted);
+}
+:root[data-style="material-design"] .wf-viewer{
+  display:flex;
+  flex-direction:column;
+  gap:7px;
+  min-height:0;
+}
+:root[data-style="material-design"] .wf-viewer-head{
+  display:flex;
+  flex-direction:column;
+  gap:5px;
+  padding:7px 9px;
+  border-radius:10px;
+  background:var(--soft);
+  border:1px solid var(--line-soft);
+}
+:root[data-style="material-design"] .wf-viewer-head[hidden]{
+  display:none;
+}
+:root[data-style="material-design"] .wf-viewer-title-row{
+  display:flex;
+  align-items:center;
+  gap:6px;
+  min-width:0;
+}
+:root[data-style="material-design"] .wf-viewer-path{
+  font-size:12px;
+  font-weight:600;
+  color:var(--text-strong);
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  flex:1 1 auto;
+}
+:root[data-style="material-design"] .wf-viewer-bar{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:6px;
+  flex-wrap:wrap;
+}
+:root[data-style="material-design"] .wf-viewer-meta{
+  font-size:11px;
+  color:var(--muted);
+}
+:root[data-style="material-design"] .wf-viewer-actions{
+  display:inline-flex;
+  gap:5px;
+  flex-wrap:wrap;
+}
+:root[data-style="material-design"] .wf-viewer-actions button{
+  padding:3px 8px;
+  font-size:11.5px;
+  border-radius:7px;
+}
+:root[data-style="material-design"] .wf-conflict-banner{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  padding:7px 9px;
+  border-radius:9px;
+  background:var(--danger-bg);
+  border:1px solid var(--danger-line);
+  color:var(--danger);
+  font-size:12px;
+}
+:root[data-style="material-design"] .wf-conflict-banner[hidden]{
+  display:none;
+}
+:root[data-style="material-design"] .wf-viewer-body{
+  max-height:min(48dvh,420px);
+  overflow:auto;
+  border-radius:11px;
+  border:1px solid var(--line);
+  background:var(--card-bg);
+  padding:9px 10px;
+}
+:root[data-style="material-design"] .wf-viewer-body pre{
+  margin:0;
+  font-size:12px;
+  line-height:1.5;
+  overflow:auto;
+}
+:root[data-style="material-design"] .wf-editor-wrap textarea{
+  width:100%;
+  min-height:min(44dvh,360px);
+  resize:vertical;
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  font-size:12px;
+  line-height:1.5;
+  padding:9px 10px;
+  border-radius:11px;
+  border:1px solid var(--field-line);
+  background:var(--field-bg);
+  color:var(--text);
+  box-sizing:border-box;
+}
+:root[data-style="material-design"] .wf-image-preview{
+  display:block;
+  max-width:100%;
+  max-height:min(42dvh,360px);
+  object-fit:contain;
+  margin:0 auto;
+  border-radius:8px;
+}
+:root[data-style="material-design"] .wf-doc-box{
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+}
+:root[data-style="material-design"] .wf-doc-section{
+  border-top:1px solid var(--line-soft);
+  padding-top:6px;
+}
+:root[data-style="material-design"] .wf-doc-section-title{
+  margin:0 0 4px 0;
+  font-size:12px;
+  font-weight:600;
+  color:var(--text-strong);
+}
+:root[data-style="material-design"] .wf-doc-section-text{
+  white-space:pre-wrap;
+  word-break:break-word;
+}
+:root[data-style="material-design"] .wf-optin-title{
+  margin:0;
+  font-size:12.5px;
+  font-weight:600;
+  color:var(--text-strong);
+}
+:root[data-style="material-design"] .wf-load-more{
+  margin-top:8px;
+  width:100%;
+  font-size:12px;
+  padding:5px 8px;
+}

@@ -284,21 +284,39 @@ async fn rpc(State(host): State<Arc<Host>>, headers: HeaderMap, body: Bytes) -> 
     };
     // Retain the browser HTTP distinction for a missing scope. The Core still
     // owns method validation/allowlisting and validates every dispatched frame.
+    let is_venv = crate::venv::is_venv_method(&request);
     if scope.is_none()
-        && request
-            .get("method")
-            .and_then(Value::as_str)
-            .is_some_and(|name| !name.starts_with("workbench."))
+        && ((is_venv && crate::venv::requires_workspace_scope(&request))
+            || (!is_venv
+                && request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !name.starts_with("workbench."))))
     {
         return http_error(StatusCode::BAD_REQUEST, "workspace scope required");
     }
     let Ok(_permit) = host.operations.clone().try_acquire_owned() else {
         return bridge_error(RpcError::new(wire::BUSY, "workbench adapter busy"));
     };
+    if is_venv && !crate::venv::requires_workspace_scope(&request) {
+        let reply = crate::venv::handle(request, scope.is_some(), |_| async {
+            Err(RpcError::invalid_params("workspace scope required"))
+        })
+        .await;
+        return rpc_reply(reply);
+    }
     let connection = match session.connection(&host).await {
         Ok(connection) => connection,
         Err(error) => return bridge_error(error),
     };
+    if is_venv {
+        let ttl = host.ttl;
+        let reply = crate::venv::handle(request, scope.is_some(), move |req| {
+            forward(connection.clone(), session.clone(), ttl, scope, req)
+        })
+        .await;
+        return rpc_reply(reply);
+    }
     match dispatch(connection, session, host.ttl, scope, request).await {
         Ok(value) => rpc_reply(value),
         Err(error) => bridge_error(error),

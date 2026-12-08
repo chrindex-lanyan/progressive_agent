@@ -41,7 +41,25 @@ const MAX_ARGS: usize = 128;
 const MAX_ARG_BYTES: usize = 4096;
 const MAX_ENV_ALLOWLIST: usize = 64;
 const MAX_CAPABILITIES: usize = 64;
-const VALID_KINDS: &[&str] = &["ingress", "provider", "tool", "preview"];
+// Core only hosts ingress (UI/bridge), provider, or pure model tool plugins.
+// Document/image UI rendering is exclusively the responsibility of ingress clients (e.g. WebUI).
+const VALID_KINDS: &[&str] = &["ingress", "provider", "tool"];
+const VALID_PROVIDER_PROTOCOLS: &[&str] = &[
+    "deep_seek",
+    "open_ai",
+    "open_ai_responses",
+    "anthropic_messages",
+    "custom",
+];
+const MAX_PLUGIN_TOOLS: usize = 32;
+const MAX_PLUGIN_MEDIA_TYPES: usize = 64;
+const MAX_PLUGIN_PROVIDERS: usize = 8;
+const MAX_TOOL_SCHEMA_BYTES: usize = 16 * 1024;
+const MIN_TOOL_TIMEOUT_MS: u64 = 100;
+const MAX_TOOL_TIMEOUT_MS: u64 = 120_000;
+const fn default_tool_timeout_ms() -> u64 {
+    30_000
+}
 const MAX_RESTART_ATTEMPTS_LIMIT: u32 = 20;
 const MIN_SHUTDOWN_TIMEOUT_MS: u64 = 100;
 const MAX_SHUTDOWN_TIMEOUT_MS: u64 = 30_000;
@@ -153,6 +171,7 @@ pub const CAPABILITIES: &[&str] = &[
     "plugin.update",
     "plugin.config.get",
     "plugin.config.set",
+    "capabilities.manifest",
 ];
 
 pub const SUPERVISOR_CAPABILITIES: &[&str] = &[
@@ -177,6 +196,7 @@ pub const WORKBENCH_CAPABILITIES: &[&str] = &[
     "workbench.plugin.stop",
     "workbench.plugin.reload",
     "workbench.plugin.logs",
+    "workbench.capabilities.manifest",
 ];
 
 /// Host-supplied read-only runtime state for the built-in protected ingress plugin.
@@ -228,6 +248,144 @@ pub struct PluginManifest {
     pub startup_grace_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_schema: Option<Value>,
+    #[serde(default)]
+    pub provides: PluginProvides,
+}
+
+/// Display-agnostic media classification derived purely from file extension.
+/// Core never renders files or chooses UI viewers; it only annotates kind and MIME.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub struct MediaClassification {
+    pub extension: &'static str,
+    pub kind: &'static str,
+    pub mime: &'static str,
+    pub display_aware: bool,
+}
+
+pub fn classify_media_by_extension(path: &str) -> MediaClassification {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let (extension, kind, mime) = match ext.as_deref() {
+        Some("png") => ("png", "image", "image/png"),
+        Some("jpg" | "jpeg") => ("jpeg", "image", "image/jpeg"),
+        Some("webp") => ("webp", "image", "image/webp"),
+        Some("gif") => ("gif", "image", "image/gif"),
+        Some("svg") => ("svg", "image", "image/svg+xml"),
+        Some("bmp") => ("bmp", "image", "image/bmp"),
+        Some("pdf") => ("pdf", "document", "application/pdf"),
+        Some("docx") => (
+            "docx",
+            "document",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        Some("xlsx") => (
+            "xlsx",
+            "document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+        Some("pptx") => (
+            "pptx",
+            "document",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ),
+        Some("md" | "markdown") => ("md", "text", "text/markdown; charset=utf-8"),
+        Some("json") => ("json", "text", "application/json; charset=utf-8"),
+        Some("toml") => ("toml", "text", "application/toml; charset=utf-8"),
+        Some("yaml" | "yml") => ("yaml", "text", "application/yaml; charset=utf-8"),
+        Some("csv") => ("csv", "text", "text/csv; charset=utf-8"),
+        Some("txt" | "log") => ("txt", "text", "text/plain; charset=utf-8"),
+        Some(
+            "rs" | "py" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "c" | "h" | "cc" | "cpp"
+            | "hpp" | "go" | "java" | "zig" | "sh" | "bash" | "zsh" | "ps1" | "css" | "html"
+            | "xml" | "sql" | "lua" | "ini" | "cfg" | "conf",
+        ) => ("code", "text", "text/plain; charset=utf-8"),
+        _ => ("", "binary", "application/octet-stream"),
+    };
+    MediaClassification {
+        extension,
+        kind,
+        mime,
+        display_aware: false,
+    }
+}
+
+fn default_tool_parameters() -> Value {
+    json!({"type": "object", "properties": {}})
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PluginToolDeclaration {
+    pub name: String,
+    pub description: String,
+    #[serde(default = "default_tool_parameters")]
+    pub parameters: Value,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default = "default_tool_timeout_ms")]
+    pub timeout_ms: u64,
+    /// When true, the tool documents a Core built-in backed by this worker and is
+    /// not re-registered as a duplicate `plugin_<id>__<name>` wire tool.
+    #[serde(default)]
+    pub builtin_backed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PluginProviderDeclaration {
+    pub id: String,
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_base_url: Option<String>,
+    #[serde(default)]
+    pub supports_web_search: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PluginProvides {
+    #[serde(default)]
+    pub tools: Vec<PluginToolDeclaration>,
+    #[serde(default)]
+    pub media_types: Vec<String>,
+    #[serde(default)]
+    pub providers: Vec<PluginProviderDeclaration>,
+    /// Only `kind == "ingress"` plugins may render UI; non-UI plugins stay display-agnostic.
+    #[serde(default)]
+    pub display_aware: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ResolvedAdaptorTool {
+    pub plugin_id: String,
+    pub tool_name: String,
+    pub wire_name: String,
+    pub description: String,
+    pub parameters: Value,
+    pub read_only: bool,
+    pub timeout_ms: u64,
+}
+
+pub fn adaptor_wire_tool_name(plugin_id: &str, tool_name: &str) -> String {
+    let clean_id: String = plugin_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("plugin_{clean_id}__{tool_name}")
+}
+
+fn valid_tool_decl_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -445,11 +603,145 @@ impl PluginRegistry {
                     args.expected_revision,
                 )
             }
+            "capabilities.manifest" => self.capabilities_manifest(snapshot),
             _ => Err(RpcError::new(
                 -32601,
                 format!("unknown plugin method: {method}"),
             )),
         }
+    }
+
+    /// Returns all active (enabled, non-builtin-backed) adaptor tools exposed by
+    /// installed `kind == "tool"` plugins. Collision-free wire names are assigned
+    /// as `plugin_<sanitized_id>__<tool>`.
+    pub fn enabled_adaptor_tools(&self) -> Vec<ResolvedAdaptorTool> {
+        let Ok(_guard) = self.lock.lock() else {
+            return Vec::new();
+        };
+        let Ok(doc) = self.read_registry_strict() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen_wire = HashSet::new();
+        for record in &doc.plugins {
+            if !record.enabled || record.manifest.kind != "tool" {
+                continue;
+            }
+            if !Path::new(&record.source_path).join(MANIFEST_FILE).is_file() {
+                continue;
+            }
+            for tool in &record.manifest.provides.tools {
+                if tool.builtin_backed {
+                    continue;
+                }
+                let wire_name = adaptor_wire_tool_name(&record.manifest.id, &tool.name);
+                if seen_wire.insert(wire_name.clone()) {
+                    out.push(ResolvedAdaptorTool {
+                        plugin_id: record.manifest.id.clone(),
+                        tool_name: tool.name.clone(),
+                        wire_name,
+                        description: tool.description.clone(),
+                        parameters: tool.parameters.clone(),
+                        read_only: tool.read_only,
+                        timeout_ms: tool.timeout_ms,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn capabilities_manifest(&self, snapshot: &RuntimeSnapshot) -> Result<Value, RpcError> {
+        let dirty = self
+            .lock
+            .lock()
+            .map_err(|_| storage_error("registry_lock_poisoned"))?;
+        let doc = self.read_registry_strict().unwrap_or_default();
+        let mut plugins = Vec::with_capacity(doc.plugins.len() + 1);
+        plugins.push(json!({
+            "id": BUILTIN_WEBUI_ID,
+            "title": "WebUI 接入插件",
+            "kind": "ingress",
+            "origin": "builtin",
+            "enabled": true,
+            "lifecycle": "daemon",
+            "runtime_state": snapshot.ingress_state.as_deref().unwrap_or("running"),
+            "provides": {
+                "display_aware": true,
+                "tools": [],
+                "media_types": [],
+                "providers": [],
+            },
+        }));
+        let mut active_adaptor_tools = Vec::new();
+        for record in &doc.plugins {
+            let view = installed_view_with_status(
+                record,
+                dirty.contains(&record.manifest.id),
+                snapshot.supervised,
+                snapshot.managed.get(&record.manifest.id),
+            );
+            let tools_json: Vec<Value> = record
+                .manifest
+                .provides
+                .tools
+                .iter()
+                .map(|tool| {
+                    let wire_name = adaptor_wire_tool_name(&record.manifest.id, &tool.name);
+                    if record.enabled && record.manifest.kind == "tool" && !tool.builtin_backed {
+                        active_adaptor_tools.push(json!({
+                            "plugin_id": record.manifest.id,
+                            "tool_name": tool.name,
+                            "wire_name": wire_name,
+                            "description": tool.description,
+                            "parameters": tool.parameters,
+                            "read_only": tool.read_only,
+                            "timeout_ms": tool.timeout_ms,
+                        }));
+                    }
+                    json!({
+                        "name": tool.name,
+                        "wire_name": wire_name,
+                        "description": tool.description,
+                        "read_only": tool.read_only,
+                        "timeout_ms": tool.timeout_ms,
+                        "builtin_backed": tool.builtin_backed,
+                    })
+                })
+                .collect();
+            plugins.push(json!({
+                "id": record.manifest.id,
+                "title": view["title"],
+                "kind": record.manifest.kind,
+                "origin": "local",
+                "enabled": record.enabled,
+                "lifecycle": record.manifest.lifecycle.as_str(),
+                "runtime_state": view["runtime_state"],
+                "provides": {
+                    "display_aware": record.manifest.provides.display_aware,
+                    "tools": tools_json,
+                    "media_types": record.manifest.provides.media_types,
+                    "providers": record.manifest.provides.providers,
+                },
+            }));
+        }
+        Ok(json!({
+            "version": 1,
+            "revision": doc.revision,
+            "core_display_agnostic": true,
+            "builtins": {
+                "tool_domains": [
+                    "filesystem", "command", "documents", "kb", "plan",
+                    "blackboard", "goal", "team", "web", "questions",
+                    "history", "skills", "ssh"
+                ],
+                "provider_protocols": VALID_PROVIDER_PROTOCOLS,
+                "recognized_image_extensions": [".png", ".jpg", ".jpeg", ".webp", ".gif"],
+                "recognized_document_extensions": [".pdf", ".docx", ".xlsx", ".pptx"],
+            },
+            "plugins": plugins,
+            "active_adaptor_tools": active_adaptor_tools,
+        }))
     }
 
     fn list(&self, snapshot: &RuntimeSnapshot) -> Result<Value, RpcError> {
@@ -1020,6 +1312,12 @@ fn builtin_webui_view(snapshot: &RuntimeSnapshot) -> Value {
         "args_count": snapshot.ingress_args_count,
         "env_allowlist": snapshot.ingress_env_allowlist,
         "capabilities": ["http.webui", "rpc.bridge"],
+        "provides": {
+            "display_aware": true,
+            "tools": [],
+            "media_types": [],
+            "providers": [],
+        },
         "has_config_schema": false,
         "config_managed_by": "ingress.settings",
     })
@@ -1073,7 +1371,7 @@ fn installed_view_with_status(
                 || s.applied_config_revision != Some(record.config_revision)
         });
     let restart_required = if supervised { stale_running } else { dirty };
-    json!({
+    let mut view = json!({
         "id": record.manifest.id,
         "name": record.manifest.name,
         "title": title,
@@ -1115,7 +1413,11 @@ fn installed_view_with_status(
         "config_revision": record.config_revision,
         "has_config_schema": record.manifest.config_schema.is_some(),
         "config_schema": record.manifest.config_schema,
-    })
+    });
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("provides".into(), json!(record.manifest.provides));
+    }
+    view
 }
 
 fn load_manifest_from_path(raw_path: &str) -> Result<LoadedManifest, RpcError> {
@@ -1234,7 +1536,7 @@ fn validate_and_normalize_manifest(
         return Err(invalid(
             "kind",
             "invalid_plugin_kind",
-            "plugin kind must be one of ingress, provider, tool, preview",
+            "plugin kind must be one of ingress, provider, tool (UI preview belongs in ingress/WebUI)",
         ));
     }
     if let Some(title) = manifest.title.as_mut() {
@@ -1353,6 +1655,7 @@ fn validate_and_normalize_manifest(
     if let Some(schema) = &manifest.config_schema {
         validate_config_schema(schema)?;
     }
+    validate_provides(&manifest.kind, &mut manifest.provides)?;
 
     let mut warnings = Vec::new();
     if let Some(platforms) = &manifest.platform {
@@ -1390,6 +1693,144 @@ fn validate_and_normalize_manifest(
         warnings.push(format!("missing_command: {}", manifest.command));
     }
     Ok(warnings)
+}
+
+fn validate_provides(kind: &str, provides: &mut PluginProvides) -> Result<(), RpcError> {
+    if provides.display_aware && kind != "ingress" {
+        return Err(invalid(
+            "provides.display_aware",
+            "display_in_non_ui_plugin",
+            "only ingress plugins may declare display_aware=true; tool and provider plugins must stay display-agnostic",
+        ));
+    }
+    if provides.tools.len() > MAX_PLUGIN_TOOLS {
+        return Err(invalid(
+            "provides.tools",
+            "invalid_manifest_field",
+            format!("provides.tools supports at most {MAX_PLUGIN_TOOLS} entries"),
+        ));
+    }
+    let mut seen_tools = HashSet::new();
+    for tool in &mut provides.tools {
+        tool.name = tool.name.trim().to_string();
+        if !valid_tool_decl_name(&tool.name) {
+            return Err(invalid(
+                "provides.tools",
+                "invalid_tool_name",
+                format!("invalid plugin tool name '{}'", tool.name),
+            ));
+        }
+        if !seen_tools.insert(tool.name.clone()) {
+            return Err(invalid(
+                "provides.tools",
+                "duplicate_tool_name",
+                format!("duplicate plugin tool name '{}'", tool.name),
+            ));
+        }
+        tool.description = tool.description.trim().to_string();
+        if tool.description.is_empty()
+            || tool.description.len() > 1024
+            || has_control(&tool.description)
+        {
+            return Err(invalid(
+                "provides.tools",
+                "invalid_manifest_field",
+                format!("invalid description for plugin tool '{}'", tool.name),
+            ));
+        }
+        let Some(schema_obj) = tool.parameters.as_object() else {
+            return Err(invalid(
+                "provides.tools",
+                "invalid_tool_schema",
+                format!("parameters for tool '{}' must be a JSON object", tool.name),
+            ));
+        };
+        if schema_obj.get("type").and_then(Value::as_str) != Some("object") {
+            return Err(invalid(
+                "provides.tools",
+                "invalid_tool_schema",
+                format!("parameters.type for tool '{}' must be 'object'", tool.name),
+            ));
+        }
+        let schema_bytes = serde_json::to_vec(&tool.parameters)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        if schema_bytes > MAX_TOOL_SCHEMA_BYTES {
+            return Err(invalid(
+                "provides.tools",
+                "invalid_tool_schema",
+                format!("parameters schema for tool '{}' exceeds 16 KiB", tool.name),
+            ));
+        }
+        if !(MIN_TOOL_TIMEOUT_MS..=MAX_TOOL_TIMEOUT_MS).contains(&tool.timeout_ms) {
+            return Err(invalid(
+                "provides.tools",
+                "invalid_manifest_field",
+                format!(
+                    "timeout_ms for tool '{}' must be between {MIN_TOOL_TIMEOUT_MS} and {MAX_TOOL_TIMEOUT_MS}",
+                    tool.name
+                ),
+            ));
+        }
+    }
+    if provides.media_types.len() > MAX_PLUGIN_MEDIA_TYPES {
+        return Err(invalid(
+            "provides.media_types",
+            "invalid_manifest_field",
+            format!("provides.media_types supports at most {MAX_PLUGIN_MEDIA_TYPES} entries"),
+        ));
+    }
+    let mut seen_media = BTreeSet::new();
+    let mut clean_media = Vec::with_capacity(provides.media_types.len());
+    for raw in &provides.media_types {
+        let entry = raw.trim().to_ascii_lowercase();
+        if entry.is_empty()
+            || entry.len() > 96
+            || entry.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(invalid(
+                "provides.media_types",
+                "invalid_manifest_field",
+                "invalid media_type entry",
+            ));
+        }
+        if seen_media.insert(entry.clone()) {
+            clean_media.push(entry);
+        }
+    }
+    provides.media_types = clean_media;
+
+    if provides.providers.len() > MAX_PLUGIN_PROVIDERS {
+        return Err(invalid(
+            "provides.providers",
+            "invalid_manifest_field",
+            format!("provides.providers supports at most {MAX_PLUGIN_PROVIDERS} entries"),
+        ));
+    }
+    for provider in &mut provides.providers {
+        provider.id = provider.id.trim().to_string();
+        validate_plugin_id(&provider.id)?;
+        if !VALID_PROVIDER_PROTOCOLS.contains(&provider.protocol.as_str()) {
+            return Err(invalid(
+                "provides.providers",
+                "invalid_manifest_field",
+                format!("unsupported provider protocol '{}'", provider.protocol),
+            ));
+        }
+        if let Some(url) = provider.default_base_url.as_mut() {
+            *url = url.trim().to_string();
+            if url.is_empty() {
+                provider.default_base_url = None;
+            } else if url.len() > 512 || has_control(url) {
+                return Err(invalid(
+                    "provides.providers",
+                    "invalid_manifest_field",
+                    "invalid provider default_base_url",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_config_schema(schema: &Value) -> Result<(), RpcError> {

@@ -59,6 +59,7 @@ impl RuntimeService {
             jobs: OnceLock::new(),
             team_member_runs: OnceLock::new(),
             team_coordinator: OnceLock::new(),
+            plugin_supervisor: OnceLock::new(),
             registry: RwLock::new(registry),
             catalog_source: RwLock::new(source),
             provider_settings,

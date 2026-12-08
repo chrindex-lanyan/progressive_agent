@@ -17,7 +17,8 @@ const ERROR_MESSAGES = Object.freeze({
   manifest_oversized: 'plugin.json 超出 256 KiB 限制。',
   invalid_manifest_json: 'plugin.json 解析失败，请检查 JSON 语法与必填字段。',
   invalid_plugin_id: '插件 ID 格式无效（仅允许小写字母、数字及 . _ -）。',
-  invalid_plugin_kind: '插件类型无效（仅支持 ingress / provider / tool / preview）。',
+  invalid_plugin_kind: '插件类型无效（仅支持 ingress / provider / tool；预览界面由 WebUI 负责）。',
+  display_in_non_ui_plugin: '非接入类插件不允许声明预览/显示能力（display_aware）。',
   invalid_config_schema: '插件 config_schema 定义无效。',
   unknown_config_property: '包含未在 Schema 中声明的配置项。',
   missing_required_config: '缺少必填配置项。',
@@ -42,7 +43,7 @@ const KIND_LABELS = Object.freeze({
   ingress: '接入',
   provider: '模型',
   tool: '工具',
-  preview: '预览',
+  preview: '预览（已弃用）',
 });
 
 const RUNTIME_LABELS = Object.freeze({
@@ -296,6 +297,18 @@ export function createPluginManagerView(state, {
     preview.append(meta);
     if (Array.isArray(m.capabilities) && m.capabilities.length) {
       preview.append(el(document, 'p', 'hint pm-meta-line', '能力：' + m.capabilities.join(', ')));
+    }
+    const pTools = Array.isArray(m.provides?.tools) ? m.provides.tools : [];
+    if (pTools.length) {
+      preview.append(el(document, 'p', 'hint pm-meta-line', '声明工具（' + pTools.length + '）：' + pTools.map(t => t.name).join(', ')));
+    }
+    const pMedia = Array.isArray(m.provides?.media_types) ? m.provides.media_types : [];
+    if (pMedia.length) {
+      preview.append(el(document, 'p', 'hint pm-meta-line', '处理格式：' + pMedia.join(' ')));
+    }
+    const pProvs = Array.isArray(m.provides?.providers) ? m.provides.providers : [];
+    if (pProvs.length) {
+      preview.append(el(document, 'p', 'hint pm-meta-line', '服务商协议：' + pProvs.map(p => p.id + ' (' + p.protocol + ')').join(', ')));
     }
     if (Array.isArray(inspected.warnings) && inspected.warnings.length) {
       for (const w of inspected.warnings) {
@@ -599,6 +612,12 @@ export function createPluginManagerView(state, {
         ['命令', text(plugin.command) + (Array.isArray(plugin.args) && plugin.args.length ? ' ' + plugin.args.join(' ') : '')],
         ['环境变量', Array.isArray(plugin.env_allowlist) && plugin.env_allowlist.length ? plugin.env_allowlist.join(', ') : '无'],
         ['能力', Array.isArray(plugin.capabilities) && plugin.capabilities.length ? plugin.capabilities.join(', ') : '无'],
+      ...(Array.isArray(plugin.provides?.tools) && plugin.provides.tools.length
+        ? [['声明工具', plugin.provides.tools.map(t => t.name + (t.read_only ? ' (只读)' : '') + (t.builtin_backed ? ' [内置]' : '')).join('、')]] : []),
+      ...(Array.isArray(plugin.provides?.media_types) && plugin.provides.media_types.length
+        ? [['处理格式', plugin.provides.media_types.join(' ')]] : []),
+      ...(Array.isArray(plugin.provides?.providers) && plugin.provides.providers.length
+        ? [['服务商协议', plugin.provides.providers.map(p => p.id + ' (' + p.protocol + ')').join('、')]] : []),
       ];
       if (plugin.pid) rows.push(['PID', String(plugin.pid)]);
       if (plugin.generation > 0) rows.push(['代际 / 重试', `#${plugin.generation} · ${plugin.restart_attempt ?? 0} 次`]);

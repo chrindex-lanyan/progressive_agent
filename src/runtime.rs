@@ -52,6 +52,7 @@ mod management;
 mod management_tests;
 mod models;
 mod plan_tools;
+mod plugin_tools;
 mod progress;
 mod recall_tools;
 pub(crate) mod root_image_tools;
@@ -377,6 +378,7 @@ pub struct RuntimeService {
     kb: OnceLock<Arc<crate::kb::KbService>>,
     history_access: OnceLock<Arc<crate::history_access::HistoryAccess>>,
     jobs: OnceLock<Arc<crate::jobs::JobService>>,
+    plugin_supervisor: OnceLock<Arc<crate::plugin_supervisor::PluginSupervisor>>,
     #[cfg(test)]
     provider: Option<Arc<ChatClient>>,
     #[cfg(test)]
@@ -704,6 +706,13 @@ fn presentation_message_sections(
 }
 
 impl RuntimeService {
+    pub fn configure_plugin_supervisor(
+        &self,
+        supervisor: Arc<crate::plugin_supervisor::PluginSupervisor>,
+    ) {
+        let _ = self.plugin_supervisor.set(supervisor);
+    }
+
     pub fn new(
         store: Arc<Mutex<Storage>>,
         tools: Arc<ToolHost>,
@@ -734,6 +743,7 @@ impl RuntimeService {
             kb: OnceLock::new(),
             history_access: OnceLock::new(),
             jobs: OnceLock::new(),
+            plugin_supervisor: OnceLock::new(),
             team_member_runs: OnceLock::new(),
             team_coordinator: OnceLock::new(),
             registry: RwLock::new(registry),

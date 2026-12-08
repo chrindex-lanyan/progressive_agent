@@ -547,6 +547,9 @@ impl Core {
         supervisor: Arc<crate::plugin_supervisor::PluginSupervisor>,
     ) -> Result<(), RpcError> {
         let _ = self.plugin_registry.set(Arc::clone(supervisor.registry()));
+        if let Some(runtime) = self.runtime.get() {
+            runtime.configure_plugin_supervisor(Arc::clone(&supervisor));
+        }
         self.plugin_supervisor
             .set(supervisor)
             .map_err(|_| RpcError::new(wire::CONFLICT, "plugin supervisor is already configured"))
@@ -853,6 +856,9 @@ impl Core {
         self.install_kb_into(&runtime);
         runtime.install_team_member_runs(self.team_runs.clone());
         runtime.recover().await?;
+        if let Some(sup) = self.plugin_supervisor.get() {
+            runtime.configure_plugin_supervisor(Arc::clone(sup));
+        }
         self.runtime
             .set(runtime)
             .map_err(|_| RpcError::new(wire::CONFLICT, "runtime is already configured"))?;
@@ -2896,6 +2902,10 @@ impl Core {
             "plugin.stop" => self.dispatch_plugin_registry("plugin.stop", params).await,
             "plugin.reload" => self.dispatch_plugin_registry("plugin.reload", params).await,
             "plugin.logs" => self.dispatch_plugin_registry("plugin.logs", params).await,
+            "capabilities.manifest" => {
+                self.dispatch_plugin_registry("capabilities.manifest", params)
+                    .await
+            }
             "plugin.restart" => {
                 // Strict shape: no extra fields, no false, no missing confirm.
                 let args: ExplicitPluginRestart = object(params)?;

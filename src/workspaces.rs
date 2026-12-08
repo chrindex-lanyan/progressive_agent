@@ -1015,6 +1015,9 @@ impl Host {
             "workbench.plugin.stop" => self.host_plugin_rpc("plugin.stop", params).await,
             "workbench.plugin.reload" => self.host_plugin_rpc("plugin.reload", params).await,
             "workbench.plugin.logs" => self.host_plugin_rpc("plugin.logs", params).await,
+            "workbench.capabilities.manifest" => {
+                self.host_plugin_rpc("capabilities.manifest", params).await
+            }
             "workbench.list" => {
                 parse::<Empty>(params)?;
                 let rows: Vec<_> = self

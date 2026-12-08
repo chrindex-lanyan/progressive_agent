@@ -46,5 +46,18 @@
         "default": 120
       }
     }
+  },
+  "provides": {
+    "display_aware": false,
+    "media_types": [],
+    "tools": [],
+    "providers": [
+      {
+        "id": "deepseek",
+        "protocol": "deep_seek",
+        "default_base_url": "https://api.deepseek.com",
+        "supports_web_search": true
+      }
+    ]
   }
 }

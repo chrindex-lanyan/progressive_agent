@@ -26,9 +26,11 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
+use std::path::Path;
+
 use crate::plugin_registry::{
     BUILTIN_WEBUI_ID, LaunchSpec, MANIFEST_FILE, ManagedStatus, PluginLifecycle, PluginRegistry,
-    RestartPolicy, RuntimeSnapshot, validate_plugin_id,
+    ResolvedAdaptorTool, RestartPolicy, RuntimeSnapshot, validate_plugin_id,
 };
 use crate::settings_file;
 
@@ -40,6 +42,8 @@ const BACKOFF_BASE_MS: u64 = 500;
 const BACKOFF_MAX_MS: u64 = 30_000;
 const BOOTSTRAP_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_TOOL_STDOUT_BYTES: usize = 256 * 1024;
+const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProcessState {
@@ -228,6 +232,257 @@ impl PluginSupervisor {
         &self.registry
     }
 
+    pub fn enabled_adaptor_tools(&self) -> Vec<ResolvedAdaptorTool> {
+        self.registry.enabled_adaptor_tools()
+    }
+
+    /// Invokes a declared adaptor tool on an enabled `kind == "tool"` plugin using
+    /// bounded JSON-RPC 2.0 over stdio (`tool.invoke`). No shell is invoked, host
+    /// env is filtered strictly to `env_allowlist`, stdin secret config bytes are
+    /// zeroized immediately after write, and the child process group is reaped on
+    /// timeout or failure. Output must be treated by callers as untrusted data.
+    pub async fn invoke_tool(
+        &self,
+        wire_name: &str,
+        arguments: Value,
+        workspace_dir: Option<&Path>,
+    ) -> Result<Value, RpcError> {
+        let tool = self
+            .registry
+            .enabled_adaptor_tools()
+            .into_iter()
+            .find(|item| item.wire_name == wire_name)
+            .ok_or_else(|| {
+                RpcError::new(
+                    wire::NOT_FOUND,
+                    format!("plugin adaptor tool '{wire_name}' is not enabled"),
+                )
+            })?;
+        let registry = Arc::clone(&self.registry);
+        let plugin_id = tool.plugin_id.clone();
+        let spec = tokio::task::spawn_blocking(move || registry.launch_spec(&plugin_id))
+            .await
+            .map_err(|_| storage_error("plugin_tool_spec_task_failed"))??
+            .ok_or_else(|| {
+                RpcError::new(
+                    wire::NOT_FOUND,
+                    format!("plugin '{}' is not installed", tool.plugin_id),
+                )
+            })?;
+        if !spec.enabled || spec.manifest.kind != "tool" {
+            return Err(RpcError::new(
+                wire::CONFLICT,
+                format!("plugin '{}' is not an enabled tool plugin", tool.plugin_id),
+            ));
+        }
+        if !spec.source_dir.join(MANIFEST_FILE).is_file() {
+            return Err(RpcError::new(
+                wire::NOT_READY,
+                format!("plugin '{}' source directory is missing", tool.plugin_id),
+            ));
+        }
+        let mut cmd = Command::new(&spec.manifest.command);
+        cmd.args(&spec.manifest.args)
+            .current_dir(&spec.source_dir)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for key in &spec.manifest.env_allowlist {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        cmd.env("PA_PLUGIN_ID", &spec.id);
+        cmd.env("PA_PLUGIN_DATA_DIR", &spec.data_dir);
+        if let Some(dir) = workspace_dir {
+            cmd.env("PA_WORKSPACE_DIR", dir);
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: setpgid(0, 0) is async-signal-safe and places the child in
+            // its own process group so timeout cleanup kills grandchildren too.
+            unsafe {
+                cmd.pre_exec(|| {
+                    nix::unistd::setpgid(
+                        nix::unistd::Pid::from_raw(0),
+                        nix::unistd::Pid::from_raw(0),
+                    )
+                    .map_err(std::io::Error::from)
+                });
+            }
+        }
+        let mut child = cmd.spawn().map_err(|err| {
+            RpcError::new(
+                wire::NOT_READY,
+                format!("failed to spawn plugin '{}': {err}", spec.id),
+            )
+        })?;
+        let child_pid = child.id();
+        let req_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tool.invoke",
+            "params": {
+                "tool": tool.tool_name,
+                "arguments": arguments,
+                "config": spec.config_values,
+                "workspace_dir": workspace_dir.map(|p| p.to_string_lossy().into_owned()),
+            }
+        });
+        let mut req_bytes = serde_json::to_vec(&req_payload)
+            .map_err(|_| RpcError::new(-32603, "failed to encode plugin tool request"))?;
+        req_bytes.push(b'\n');
+        if let Some(mut stdin) = child.stdin.take() {
+            let write_res = timeout(BOOTSTRAP_WRITE_TIMEOUT, async {
+                stdin.write_all(&req_bytes).await?;
+                stdin.shutdown().await
+            })
+            .await;
+            req_bytes.fill(0);
+            std::hint::black_box(&req_bytes);
+            if write_res.is_err() || matches!(write_res, Ok(Err(_))) {
+                kill_tool_child(&mut child, child_pid).await;
+                return Err(RpcError::new(
+                    wire::NOT_READY,
+                    format!("failed writing request to plugin '{}'", spec.id),
+                ));
+            }
+        } else {
+            req_bytes.fill(0);
+            std::hint::black_box(&req_bytes);
+        }
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let deadline = Duration::from_millis(tool.timeout_ms);
+        let run_fut = async {
+            let out_task = async move {
+                match stdout {
+                    Some(stream) => read_capped(stream, MAX_TOOL_STDOUT_BYTES).await,
+                    None => Ok((Vec::new(), false)),
+                }
+            };
+            let err_task = async move {
+                match stderr {
+                    Some(stream) => read_capped(stream, 8192).await,
+                    None => Ok((Vec::new(), false)),
+                }
+            };
+            let (out_res, err_res, status_res) = tokio::join!(out_task, err_task, child.wait());
+            (out_res, err_res, status_res)
+        };
+        let Ok((out_res, err_res, status_res)) = timeout(deadline, run_fut).await else {
+            kill_tool_child(&mut child, child_pid).await;
+            return Err(RpcError::new(
+                -32603,
+                format!(
+                    "plugin tool '{}' timed out after {} ms",
+                    tool.wire_name, tool.timeout_ms
+                ),
+            ));
+        };
+        let (out_bytes, out_truncated) = out_res.unwrap_or_default();
+        let (err_bytes, _) = err_res.unwrap_or_default();
+        if !err_bytes.is_empty()
+            && let Ok(mut guard) = self.slots.lock()
+        {
+            let slot = guard.entry(spec.id.clone()).or_default();
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            for line in err_text.lines().take(8) {
+                let mut end = MAX_LINE_BYTES.min(line.len());
+                while !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                slot.logs
+                    .push("stderr", line[..end].to_owned(), end < line.len());
+            }
+        }
+        let status = status_res.map_err(|err| {
+            RpcError::new(
+                -32603,
+                format!("failed waiting on plugin '{}': {err}", spec.id),
+            )
+        })?;
+        if out_truncated {
+            return Err(RpcError::new(
+                -32603,
+                format!(
+                    "plugin tool '{}' output exceeded 256 KiB cap",
+                    tool.wire_name
+                ),
+            ));
+        }
+        let stdout_text = String::from_utf8(out_bytes).map_err(|_| {
+            RpcError::new(
+                -32603,
+                format!("plugin tool '{}' emitted non-UTF-8 stdout", tool.wire_name),
+            )
+        })?;
+        let mut parsed_reply: Option<Value> = None;
+        for line in stdout_text.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                && val.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+                && val.get("id") == Some(&json!(1))
+            {
+                parsed_reply = Some(val);
+                break;
+            }
+        }
+        let Some(reply) = parsed_reply else {
+            let code = status.code().unwrap_or(-1);
+            return Err(RpcError::new(
+                -32603,
+                format!(
+                    "plugin tool '{}' exited ({code}) without a valid JSON-RPC 2.0 response",
+                    tool.wire_name
+                ),
+            ));
+        };
+        if let Some(err_obj) = reply.get("error").filter(|v| !v.is_null()) {
+            let msg = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("plugin tool returned an error");
+            let rpc_code = err_obj
+                .get("code")
+                .and_then(Value::as_i64)
+                .unwrap_or(-32603);
+            return Err(RpcError::new(
+                rpc_code,
+                msg.chars().take(500).collect::<String>(),
+            ));
+        }
+        let mut result_val = reply.get("result").cloned().unwrap_or(Value::Null);
+        let serialized_len = serde_json::to_vec(&result_val)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        let truncated = serialized_len > MAX_TOOL_RESULT_BYTES;
+        if truncated {
+            let text = serde_json::to_string(&result_val).unwrap_or_default();
+            let mut end = MAX_TOOL_RESULT_BYTES.min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            result_val = json!({
+                "truncated": true,
+                "preview": &text[..end],
+                "original_bytes": serialized_len,
+            });
+        }
+        Ok(json!({
+            "plugin_id": tool.plugin_id,
+            "tool": tool.tool_name,
+            "untrusted_plugin_output": true,
+            "truncated": truncated,
+            "result": result_val,
+        }))
+    }
+
     /// Populates `snapshot.supervised` and `snapshot.managed` from live in-memory state.
     pub fn apply_snapshot(&self, snapshot: &mut RuntimeSnapshot) {
         snapshot.supervised = true;
@@ -277,7 +532,11 @@ impl PluginSupervisor {
                 let args: LogsParams = parse_params(params)?;
                 self.logs_rpc(&args.id, args.tail.unwrap_or(DEFAULT_LOG_TAIL))
             }
-            "plugin.list" | "plugin.get" | "plugin.inspect" | "plugin.config.get" => {
+            "plugin.list"
+            | "plugin.get"
+            | "plugin.inspect"
+            | "plugin.config.get"
+            | "capabilities.manifest" => {
                 self.apply_snapshot(&mut snapshot);
                 let registry = Arc::clone(&self.registry);
                 tokio::task::spawn_blocking(move || {
@@ -1324,6 +1583,46 @@ struct LogsParams {
     id: String,
     #[serde(default)]
     tail: Option<usize>,
+}
+
+async fn read_capped<R: AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut truncated = false;
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = cap.saturating_sub(out.len());
+        if remaining > 0 {
+            let take = remaining.min(n);
+            out.extend_from_slice(&buf[..take]);
+        }
+        if n > remaining {
+            truncated = true;
+            break;
+        }
+    }
+    Ok((out, truncated))
+}
+
+async fn kill_tool_child(child: &mut tokio::process::Child, pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(raw_pid) = pid
+        && let Ok(pgid) = i32::try_from(raw_pid)
+        && pgid > 1
+    {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    let _ = child.start_kill();
+    let _ = timeout(KILL_REAP_TIMEOUT, child.wait()).await;
 }
 
 #[cfg(test)]

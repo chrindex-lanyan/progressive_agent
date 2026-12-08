@@ -368,3 +368,101 @@ fn rejects_path_traversal_and_handles_corrupt_registry_fail_closed() {
     assert_eq!(err.data.unwrap()["code"], "plugin_registry_corrupt");
     assert_eq!(fs::read_to_string(&reg_path).unwrap(), "{not valid json");
 }
+
+#[test]
+fn rejects_preview_kind_and_non_ui_display_aware_and_projects_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = PluginRegistry::new(dir.path().to_path_buf());
+    let snap = RuntimeSnapshot::default();
+
+    // 1. `kind: "preview"` is rejected because UI preview belongs in ingress/WebUI.
+    let preview_dir = dir.path().join("bad-preview");
+    std::fs::create_dir_all(&preview_dir).unwrap();
+    std::fs::write(
+        preview_dir.join("plugin.json"),
+        json!({
+            "id": "bad-preview", "name": "bad-preview", "version": "0.1.0",
+            "kind": "preview", "command": "python3", "args": ["run.py"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = reg
+        .dispatch_rpc("plugin.inspect", json!({"path": preview_dir}), &snap)
+        .unwrap_err();
+    assert_eq!(err.data.as_ref().unwrap()["code"], "invalid_plugin_kind");
+
+    // 2. Non-ingress plugin cannot set `provides.display_aware = true`.
+    let ui_tool_dir = dir.path().join("ui-tool");
+    std::fs::create_dir_all(&ui_tool_dir).unwrap();
+    std::fs::write(
+        ui_tool_dir.join("plugin.json"),
+        json!({
+            "id": "ui-tool", "name": "ui-tool", "version": "0.1.0",
+            "kind": "tool", "lifecycle": "oneshot", "command": "python3",
+            "provides": {"display_aware": true}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err2 = reg
+        .dispatch_rpc("plugin.inspect", json!({"path": ui_tool_dir}), &snap)
+        .unwrap_err();
+    assert_eq!(
+        err2.data.as_ref().unwrap()["code"],
+        "display_in_non_ui_plugin"
+    );
+
+    // 3. Valid tool plugin with declarative `provides` populates capabilities.manifest & enabled_adaptor_tools.
+    let tool_dir = dir.path().join("pdf-helper");
+    std::fs::create_dir_all(&tool_dir).unwrap();
+    std::fs::write(
+        tool_dir.join("plugin.json"),
+        json!({
+            "id": "pdf-helper", "name": "pdf-helper", "version": "1.0.0",
+            "kind": "tool", "lifecycle": "oneshot", "command": "python3", "args": ["run.py"],
+            "provides": {
+                "display_aware": false,
+                "media_types": [".PDF", ".docx", ".pdf"],
+                "tools": [
+                    {
+                        "name": "extract_tables",
+                        "description": "Extract tables from a PDF file.",
+                        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+                        "read_only": true,
+                        "timeout_ms": 5000
+                    },
+                    {
+                        "name": "native_alias",
+                        "description": "Documents built-in tool without duplicating wire name.",
+                        "builtin_backed": true
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    reg.dispatch_rpc(
+        "plugin.install",
+        json!({"path": tool_dir, "enabled": true}),
+        &snap,
+    )
+    .unwrap();
+    let manifest = reg
+        .dispatch_rpc("capabilities.manifest", json!({}), &snap)
+        .unwrap();
+    assert_eq!(manifest["core_display_agnostic"], true);
+    let active = manifest["active_adaptor_tools"].as_array().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["wire_name"], "plugin_pdf_helper__extract_tables");
+    assert_eq!(active[0]["read_only"], true);
+
+    let media = classify_media_by_extension("report/Quarterly.PDF");
+    assert_eq!(media.kind, "document");
+    assert_eq!(media.mime, "application/pdf");
+    assert!(!media.display_aware);
+    let img = classify_media_by_extension("photo.png");
+    assert_eq!(img.kind, "image");
+    assert_eq!(img.mime, "image/png");
+}

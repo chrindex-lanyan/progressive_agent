@@ -52,9 +52,9 @@ async fn transcript_preview_rpc_uses_display_origin_and_business_arguments() {
     .await
     .unwrap();
     core.initialized();
-    let original = "界".repeat(12_000);
+    let original = "界".repeat(35_000);
     let user_id = user(&core, session, &original);
-    let business = json!({"text":"a".repeat(3000)}).to_string();
+    let business = json!({"text":"a".repeat(34_000)}).to_string();
     let args = format!("{{\"description\":\"intent private\",{}", &business[1..]);
     let assistant = append(
         &core,
@@ -97,30 +97,30 @@ async fn transcript_preview_rpc_uses_display_origin_and_business_arguments() {
     };
     assert_eq!(
         get(user_id, "body", json!({})).await.unwrap(),
-        json!({"content":&original[..32766],"start_byte":0,"end_byte":32766,"total_bytes":36000})
+        json!({"content":&original[..65535],"start_byte":0,"end_byte":65535,"total_bytes":105000})
     );
     assert_eq!(
-        get(user_id, "body", json!({"from_byte":32766}))
+        get(user_id, "body", json!({"from_byte":65535}))
             .await
             .unwrap(),
-        json!({"content":&original[32766..],"start_byte":32766,"end_byte":36000,"total_bytes":36000})
+        json!({"content":&original[65535..],"start_byte":65535,"end_byte":105000,"total_bytes":105000})
     );
     assert_eq!(
         get(user_id, "body", json!({"before_byte":6}))
             .await
             .unwrap(),
-        json!({"content":"界界","start_byte":0,"end_byte":6,"total_bytes":36000})
+        json!({"content":"界界","start_byte":0,"end_byte":6,"total_bytes":105000})
     );
-    for (field, anchor) in [("before_byte", 0), ("from_byte", 36000)] {
+    for (field, anchor) in [("before_byte", 0), ("from_byte", 105000)] {
         assert_eq!(
             get(user_id, "body", json!({(field):anchor})).await.unwrap(),
-            json!({"content":"","start_byte":anchor,"end_byte":anchor,"total_bytes":36000})
+            json!({"content":"","start_byte":anchor,"end_byte":anchor,"total_bytes":105000})
         );
     }
     for fields in [
         json!({"from_byte":1}),
-        json!({"before_byte":35999}),
-        json!({"from_byte":36001}),
+        json!({"before_byte":104999}),
+        json!({"from_byte":105001}),
         json!({"before_byte":-1}),
         json!({"from_byte":1.5}),
         json!({"from_byte":null}),
@@ -155,7 +155,7 @@ async fn transcript_preview_rpc_uses_display_origin_and_business_arguments() {
         core.business_with_access("session.transcript.preview", thinking, "operator", true)
             .await
             .unwrap(),
-        json!({"content": &original[3234..], "start_byte":3234,"end_byte":36000,"total_bytes":36000})
+        json!({"content": &original[39465..], "start_byte":39465,"end_byte":105000,"total_bytes":105000})
     );
     let other = core
         .storage
@@ -316,7 +316,7 @@ async fn transcript_page_and_preview_recheck_original_asset_after_a_cached_read(
         core.business("session.transcript.preview", params.clone())
             .await
             .unwrap()["end_byte"],
-        32766
+        65535
     );
     let asset_root = temp.path().join("data/assets");
     let path = std::fs::read_dir(asset_root)

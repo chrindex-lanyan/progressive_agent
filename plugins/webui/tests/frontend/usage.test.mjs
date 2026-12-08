@@ -490,3 +490,38 @@ test('compactTokens formats readable units with clean rollover', () => {
   assert.equal(compactTokens(260123456), '260M');
   assert.equal(compactTokens(1250000000), '1.3B');
 });
+
+test('compaction history stays collapsed by default, paginates 5 at a time, and renders predicted trigger', t => {
+  const rows = Array.from({length: 7}, (_, i) => ({
+    seq: String(100 - i),
+    created_at: '2026-12-08T13:00:00Z',
+    mode: i === 0 ? 'manual' : 'automatic',
+    trigger: i === 0 ? 'manual' : i === 1 ? 'hard_gate' : 'soft_pressure',
+    outcome: i === 2 ? 'reused' : 'applied',
+    before_bytes: 900_000,
+    after_bytes: 300_000,
+    l1_transforms: 4,
+    l2_covered_count: 20,
+  }));
+  const f = fixture(t, {usage: {
+    requests: 10, missing_usage: 0, totals: null, budget: {},
+    compaction: {
+      mode: 'manual', summary_requests: 3, covered_count: 20, before: 900_000, after: 300_000,
+      predicted_trigger: {enabled: true, strict_limit_bytes: 1_000_000, soft_pressure_bytes: 900_000, current_request_bytes: 450_000, soft_pressure_percent: 50.0},
+      history_total: 7, history: rows,
+    },
+  }});
+  assert.match(f.node('usage-compaction-trigger').textContent, /软阈值 900K B/);
+  assert.match(f.node('usage-compaction-trigger').textContent, /50\.0%/);
+  const details = f.node('usage-compaction-history');
+  assert.equal(details.hidden, false);
+  assert.equal(details.open, false);
+  assert.match(f.node('usage-compaction-history-summary').textContent, /7 条/);
+  assert.equal(f.node('usage-compaction-history-list').children.length, 5);
+  const more = f.node('usage-compaction-history-more');
+  assert.equal(more.hidden, false);
+  assert.match(more.textContent, /剩余 2 条/);
+  more.onclick();
+  assert.equal(f.node('usage-compaction-history-list').children.length, 7);
+  assert.equal(more.hidden, true);
+});

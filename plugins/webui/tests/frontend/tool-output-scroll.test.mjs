@@ -72,6 +72,7 @@ function fixture(t){
   const part=name=>content()?.children.find(child=>child.dataset.toolPart===name);
   function open(name){
     const fold=details();fold.open=true;
+    const toggle=content()?.children[0]?.children?.find(c=>c.className==='tool-raw-toggle');if(toggle&&content().dataset.viewMode!=='raw')toggle.onclick();
     const viewport=part(name);Object.assign(viewport,{scrollHeight:900,clientHeight:200,scrollTop:0});
     return viewport;
   }
@@ -98,7 +99,7 @@ test('tool completion and late outcome metadata keep unchanged folds and scrollp
   assert.equal(details.open,true);
   assert.equal(output.scrollTop,240);
   assert.match(f.content().textContent,/结果未确认/);
-  assert.deepEqual(f.content().children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','call','badge is-warn','result']);
+  assert.deepEqual(f.content().children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','tool-card-pretty','call','badge is-warn','result']);
 });
 
 test('wheel in tool output suspends both follow paths until the outer pane returns to its live tail',t=>{
@@ -231,7 +232,7 @@ test('late invocation joins an already opened orphan result without collapsing i
   f.state.messages.delete('e3');f.result();f.reply(5);f.render();
   const orphan=f.card(),details=f.details(),content=f.content(),output=f.open('result');
   assert.equal(orphan.children[0].children[0].textContent,'工具调用');
-  assert.deepEqual(content.children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','result']);
+  assert.deepEqual(content.children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','tool-card-pretty','result']);
   f.document.activeElement=output;output.scrollTop=150;
   outer.dispatch('focusin',{target:output});
   const top=outer.scrollTop;
@@ -241,7 +242,7 @@ test('late invocation joins an already opened orphan result without collapsing i
   assert.equal(f.details(),details);
   assert.equal(f.content(),content);
   assert.equal(f.part('result'),output);
-  assert.deepEqual(content.children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','call','result']);
+  assert.deepEqual(content.children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','tool-card-pretty','call','result']);
   assert.equal(details.open,true);assert.equal(output.scrollTop,150);
   assert.equal(f.document.activeElement,output);assert.equal(outer.scrollTop,top);
   f.state.messages.delete('e3');f.render();
@@ -250,7 +251,7 @@ test('late invocation joins an already opened orphan result without collapsing i
   assert.equal(f.details(),details);
   assert.equal(f.content(),content);
   assert.equal(f.part('result'),output);
-  assert.deepEqual(content.children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','result']);
+  assert.deepEqual(content.children.map(child=>child.dataset.toolPart??child.className),['msg-head tool-card-meta','tool-card-pretty','result']);
   assert.equal(details.open,true);assert.equal(output.scrollTop,150);
   assert.equal(f.document.activeElement,output);assert.equal(outer.scrollTop,top);
 });
@@ -284,4 +285,21 @@ test('local preview shares live follow and does not pull away from pending quest
   const rows=[...f.transcript.children];
   paint('three');assert.equal(outer.scrollTop,123);
   assert.ok(rows.every((row,i)=>row===f.transcript.children[i]));
+});
+
+test('inserts turn dividers between user turns and reuses cached divider nodes', t => {
+  const f = fixture(t);
+  f.state.messages.clear();
+  f.state.messages.set('u1', {seq: '1', event_id: 'u1', type: 'user.message', message: {role: 'user', content: 'first'}});
+  f.state.messages.set('a1', {seq: '2', event_id: 'a1', type: 'model.response', message: {role: 'assistant', content: 'reply 1'}});
+  f.state.messages.set('u2', {seq: '3', event_id: 'u2', type: 'user.message', message: {role: 'user', content: 'second'}});
+  f.state.messages.set('a2', {seq: '4', event_id: 'a2', type: 'model.response', message: {role: 'assistant', content: 'reply 2'}});
+  f.render();
+  const divs = f.transcript.children.filter(n => n.className === 'turn-divider');
+  assert.equal(divs.length, 1);
+  assert.equal(divs[0].getAttribute('role'), 'separator');
+  assert.match(divs[0].textContent, /第 2 轮/);
+  f.state.messages.set('a3', {seq: '5', event_id: 'a3', type: 'model.response', message: {role: 'assistant', content: 'more'}});
+  f.render();
+  assert.equal(f.transcript.children.find(n => n.className === 'turn-divider'), divs[0], 'divider node reused');
 });

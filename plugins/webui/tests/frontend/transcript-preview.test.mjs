@@ -197,7 +197,7 @@ test('a late truncated result converts a call preview without clearing the call 
 
 test('reject oversized or inconsistent windows and route only current 401',async()=>{
   const f=fixture(),[thinking]=f.add(messageNode(doc,assistant,f.options));
-  await resolve(f,fold(thinking,true),payload('字'.repeat(11000)));
+  await resolve(f,fold(thinking,true),payload('字'.repeat(23000)));
   assert.match(thinking.textContent,/无法读取/);assert.equal(box(thinking).textContent,'');
   await fold(thinking,false);
   const second=fold(thinking,true),error={status:401};f.reads[1].reject(error);await second;

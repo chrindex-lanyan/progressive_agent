@@ -8362,7 +8362,7 @@ fn transcript_keeps_reasoning_tail_and_tool_titles_when_clipping() {
     let reasoning = preview["reasoning_content"].as_str().unwrap();
     assert!(reasoning.ends_with("latest thought"));
     assert!(!reasoning.contains("thinking start"));
-    assert!(reasoning.len() <= 32_768);
+    assert!(reasoning.len() <= crate::runtime::TRANSCRIPT_DISPLAY_BYTES);
     assert_eq!(
         preview["tool_calls"][0]["display_description"],
         "检查测试输出"

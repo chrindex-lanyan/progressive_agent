@@ -1,4 +1,5 @@
 import {el,clipped,markdown,boundedPre,codePreview,patchChildren,MAX_CHARS} from './safe.mjs';
+import {canRenderPretty,renderToolPretty} from './tool-pretty.mjs';
 import {formatLocalTime,formatDuration} from '../time.mjs';
 
 function transcriptTime(doc,raw) {
@@ -99,7 +100,7 @@ export function messageNode(doc,item,options) {
     const fold=el(doc,'details','transcript-long-body'),body=el(doc,'pre','transcript-expanded-text');
     fold.dataset.foldKey=JSON.stringify([item.event_id,'body']);
     body.setAttribute('tabindex','0');body.setAttribute('aria-label','消息正文，可滚动');
-    if(typeof value==='string'&&value)article.append(boundedPre(doc,clipped(value,1200),'message-text'));
+    if(typeof value==='string'&&value)article.append(boundedPre(doc,clipped(value,4000),'message-text'));
     fold.append(el(doc,'summary','','展开正文（按需读取）'),body);
     options.expandTranscript(doc,fold,body,{event_id:item.event_id,section:'body'});article.append(fold);
   }else if(role!=='assistant'||value)article.append(role==='assistant'?markdown(doc,value,options):boundedPre(doc,value,'message-text'));
@@ -216,28 +217,68 @@ function prepareToolBox(doc,oldBox,label,value,params,part,key) {
 // already belong to this card. A late call must slot in beside the result and
 // metadata updates must not take the result viewport, scroll offset or focus
 // away from the reader.
+function syncToolViewMode(content,rawMode,toggleNode=null){
+  content.dataset.viewMode=rawMode?'raw':'pretty';
+  for(const child of content.children){
+    if(child.className==='tool-card-pretty')child.hidden=rawMode;
+    else if(child.dataset?.toolPart&&child.dataset.toolLazy!=='true')child.hidden=!rawMode;
+    else if(child.className==='badge is-warn'&&child.dataset?.rawOnly==='true')child.hidden=!rawMode;
+  }
+  const meta=[...content.children].find(child=>child.className==='msg-head tool-card-meta');
+  const toggle=toggleNode??[...meta?.children??[]].find(child=>child.className==='tool-raw-toggle');
+  if(toggle){
+    toggle.textContent=rawMode?'可读视图':'原始 JSON';
+    toggle.setAttribute('aria-pressed',String(rawMode));
+  }
+}
 function paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,stamps,callKey,resultKey,callParams,resultParams}) {
   const oldMeta=[...content.children].find(child=>child.className==='msg-head tool-card-meta');
+  const oldToggle=[...oldMeta?.children??[]].find(child=>child.className==='tool-raw-toggle')??null;
   const oldBoxes=new Map([...content.children]
     .filter(child=>child.dataset?.toolPart)
     .map(child=>[child.dataset.toolKey,child]));
   const callLazy=resultParams?null:callParams;
   const callBox=call?prepareToolBox(doc,oldBoxes.get(callKey),'调用参数',args,callLazy,'call',callKey):null;
   const resultBox=hasResult?prepareToolBox(doc,oldBoxes.get(resultKey),'结果',resultValue,resultParams,'result',resultKey):null;
+  const prettySupported=canRenderPretty({call,args,resultValue,hasResult,callLazy:!!callLazy,resultLazy:!!resultParams});
+  const rawMode=content.dataset.viewMode==='raw';
   const next=[];
-  if(stamps?.length){
+  if(stamps?.length||prettySupported){
     const metadata=oldMeta??el(doc,'div','msg-head tool-card-meta');
-    patchChildren(metadata,stamps);
+    const metaChildren=[...(stamps??[])];
+    if(prettySupported){
+      const toggle=oldToggle??el(doc,'button','tool-raw-toggle');
+      toggle.type='button';
+      toggle.textContent=rawMode?'可读视图':'原始 JSON';
+      toggle.setAttribute('aria-pressed',String(rawMode));
+      toggle.setAttribute('title','切换可读视图与原始 JSON');
+      toggle.onclick=()=>syncToolViewMode(content,content.dataset.viewMode!=='raw',toggle);
+      metaChildren.push(toggle);
+    }
+    patchChildren(metadata,metaChildren);
     next.push(metadata);
   }
+  if(prettySupported){
+    const pretty=renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy:!!callLazy,resultLazy:!!resultParams,unknown:hasResult?unknown:null});
+    pretty.hidden=rawMode;
+    next.push(pretty);
+  }
   if(call){
+    if(!callLazy)callBox.hidden=prettySupported&&!rawMode;
     next.push(callBox);
     if(callParams&&resultParams)next.push(el(doc,'span','tool-card-note','参数预览已截断，完整参数不可由此展开。'));
   }
   if(hasResult){
-    if(unknown)next.push(el(doc,'span','badge is-warn',unknown));
+    if(unknown){
+      const warnBadge=el(doc,'span','badge is-warn',unknown);
+      if(prettySupported){warnBadge.dataset.rawOnly='true';warnBadge.hidden=!rawMode;}
+      next.push(warnBadge);
+    }
+    if(!resultParams)resultBox.hidden=prettySupported&&!rawMode;
     next.push(resultBox);
   }
+  if(prettySupported)content.dataset.viewMode=rawMode?'raw':'pretty';
+  else delete content.dataset.viewMode;
   patchChildren(content,next);
   return resultParams?resultBox:callParams?callBox:null;
 }

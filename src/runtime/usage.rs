@@ -17,6 +17,8 @@ use crate::journal::JournalEvent;
 
 /// Newest steps retained for the read-only projection.
 const MAX_STEPS: usize = 20;
+/// Maximum number of compaction history entries returned (newest first).
+const MAX_COMPACTION_HISTORY: usize = 50;
 
 /// Projects `session.state().usage` from an already loaded event history.
 ///
@@ -35,12 +37,21 @@ pub(super) fn project(
     // never read and a missing reference simply yields an unknown estimate.
     let mut request_sizes: HashMap<Uuid, u64> = HashMap::new();
     let mut request_timestamps: HashMap<Uuid, i64> = HashMap::new();
+    let mut last_main_request_bytes: Option<u64> = None;
     for event in history {
         if event.kind != "request.snapshot" {
             continue;
         }
         if let Some(bytes) = event.payload["request_body_asset"]["bytes"].as_u64() {
             request_sizes.insert(event.event_id, bytes);
+            let is_main = event
+                .payload
+                .get("purpose")
+                .and_then(Value::as_str)
+                .is_none_or(|purpose| purpose == "main");
+            if is_main {
+                last_main_request_bytes = Some(bytes);
+            }
         }
         if let Some(timestamp) = timestamp_ms(&event.created_at) {
             request_timestamps.insert(event.event_id, timestamp);
@@ -149,7 +160,16 @@ pub(super) fn project(
         },
         "last": last_usage.unwrap_or(Value::Null),
         "steps": steps,
-        "compaction": compaction_projection(history),
+        "compaction": compaction_projection(
+            history,
+            predicted_compaction_trigger(
+                model_window,
+                max_output_tokens,
+                configured_budget,
+                last_main_request_bytes,
+                settings.compaction.enabled,
+            ),
+        ),
     })
 }
 
@@ -164,9 +184,78 @@ fn capability_source(source: Option<&str>) -> &'static str {
 
 /// Read-only compaction projection. It uses only frozen event payloads, never
 /// reads a summary/plan asset body and never repeats summary text.
-fn compaction_projection(history: &[JournalEvent]) -> Value {
+fn predicted_compaction_trigger(
+    model_window: Option<u32>,
+    max_output_tokens: Option<u64>,
+    operator_cap: Option<usize>,
+    current_request_bytes: Option<u64>,
+    enabled: bool,
+) -> Option<(u64, Value)> {
+    let window = model_window?;
+    let reserve = max_output_tokens
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let budget = crate::compaction::ContextBudget::new(window, reserve, operator_cap);
+    let strict_limit_bytes = budget.main_strict_limit();
+    let soft_pressure_bytes = budget.soft_pressure_byte_limit() as u64;
+    let pressure_threshold_tokens = crate::compaction::pressure_threshold(
+        budget.model_window,
+        budget.output_reserve,
+        budget.input_budget_tokens() as usize,
+    );
+    let soft_pressure_percent = match (current_request_bytes, soft_pressure_bytes) {
+        (Some(current), soft) if soft > 0 => {
+            let tenths = u128::from(current)
+                .saturating_mul(1000)
+                .checked_div(u128::from(soft))
+                .unwrap_or(0);
+            Some((tenths.min(100_000) as f64) / 10.0)
+        }
+        _ => None,
+    };
+    Some((
+        strict_limit_bytes,
+        json!({
+            "enabled": enabled,
+            "strict_limit_bytes": strict_limit_bytes,
+            "soft_pressure_bytes": soft_pressure_bytes,
+            "pressure_threshold_tokens": pressure_threshold_tokens,
+            "current_request_bytes": current_request_bytes,
+            "soft_pressure_percent": soft_pressure_percent,
+        }),
+    ))
+}
+
+fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value)>) -> Value {
+    let (strict_limit_bytes, predicted_trigger) = match predicted {
+        Some((strict, value)) => (Some(strict), value),
+        None => (None, Value::Null),
+    };
     let mut summary_requests = 0u64;
     let mut plans: Vec<(Uuid, String, Value)> = Vec::new();
+    let mut summary_by_snapshot: HashMap<Uuid, (&'static str, Option<bool>)> = HashMap::new();
+    let mut summary_by_sha: HashMap<String, (&'static str, Option<bool>)> = HashMap::new();
+    for event in history {
+        if event.kind != "context.summary" || event.payload["status"] != "ok" {
+            continue;
+        }
+        let mode = match event.payload["mode"].as_str() {
+            Some("manual") => "manual",
+            _ => "automatic",
+        };
+        let reused = event.payload["reused"].as_bool();
+        if let Some(id) = event.payload["main_snapshot_event_id"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+        {
+            summary_by_snapshot.insert(id, (mode, reused));
+        } else if let Some(sha) = event.payload["summary_asset"]["sha256"].as_str()
+            && !sha.is_empty()
+        {
+            summary_by_sha.insert(sha.to_owned(), (mode, reused));
+        }
+    }
+    let mut history_rows: Vec<Value> = Vec::new();
     for event in history {
         if event.kind == "request.snapshot" && event.payload["purpose"] == "context_summary" {
             summary_requests = summary_requests.saturating_add(1);
@@ -206,8 +295,84 @@ fn compaction_projection(history: &[JournalEvent]) -> Value {
             .as_str()
             .unwrap_or("")
             .to_owned();
+        let before_bytes = event.payload["context_estimate_before_tokens"].as_u64();
+        let after_bytes = event.payload["context_estimate_tokens"].as_u64();
+        let saved_bytes = match (before_bytes, after_bytes) {
+            (Some(before), Some(after)) => Some(before.saturating_sub(after)),
+            _ => None,
+        };
+        let (row_mode, l2_reused) = if version == Some(4) {
+            summary_by_snapshot
+                .get(&event.event_id)
+                .or_else(|| summary_by_sha.get(&summary_asset))
+                .copied()
+                .unwrap_or(("automatic", None))
+        } else {
+            ("automatic", None)
+        };
+        let trigger = if row_mode == "manual" {
+            "manual"
+        } else if matches!((before_bytes, strict_limit_bytes), (Some(b), Some(limit)) if limit > 0 && b > limit)
+        {
+            "hard_gate"
+        } else {
+            "soft_pressure"
+        };
+        let l1_transforms = summary["l1"]["transforms"]
+            .as_array()
+            .map(|items| items.len() as u64)
+            .or_else(|| summary["l1"]["transforms"].as_u64());
+        history_rows.push(json!({
+            "seq": event.seq,
+            "created_at": event.created_at,
+            "projection_version": version,
+            "mode": row_mode,
+            "trigger": trigger,
+            "outcome": if l2_reused == Some(true) { "reused" } else { "applied" },
+            "before_bytes": before_bytes,
+            "after_bytes": after_bytes,
+            "saved_bytes": saved_bytes,
+            "l1_transforms": l1_transforms,
+            "l1_replaced_bytes": summary["l1"]["replaced_bytes"].as_u64(),
+            "l2_covered_count": if version == Some(4) { summary["l2"]["covered"]["count"].as_u64() } else { None },
+            "l2_reused": l2_reused,
+        }));
         plans.push((event.event_id, summary_asset, plan));
     }
+    for event in history {
+        if event.kind != "context.summary" || event.payload["status"] == "ok" {
+            continue;
+        }
+        let status = event.payload["status"].as_str().unwrap_or("unknown");
+        let mode = match event.payload["mode"].as_str() {
+            Some("manual") => "manual",
+            _ => "automatic",
+        };
+        let reason = event.payload["reason"]
+            .as_str()
+            .or_else(|| event.payload["error"]["code"].as_str());
+        history_rows.push(json!({
+            "seq": event.seq,
+            "created_at": event.created_at,
+            "mode": mode,
+            "trigger": if mode == "manual" { "manual" } else { "automatic" },
+            "outcome": status,
+            "reason": reason,
+        }));
+    }
+    history_rows.sort_by(|a, b| {
+        let sa = a["seq"]
+            .as_str()
+            .and_then(|s| s.parse::<u128>().ok())
+            .unwrap_or(0);
+        let sb = b["seq"]
+            .as_str()
+            .and_then(|s| s.parse::<u128>().ok())
+            .unwrap_or(0);
+        sb.cmp(&sa)
+    });
+    let history_total = history_rows.len();
+    history_rows.truncate(MAX_COMPACTION_HISTORY);
     let last_plan = plans.last();
     let mut last_summary: Option<Value> = None;
     let mut matching_mode: Option<&'static str> = None;
@@ -265,6 +430,9 @@ fn compaction_projection(history: &[JournalEvent]) -> Value {
         "summary_requests": summary_requests,
         "last_summary": last_summary.unwrap_or(Value::Null),
         "plan": last_plan.map(|(_, _, plan)| plan.clone()).unwrap_or(Value::Null),
+        "predicted_trigger": predicted_trigger,
+        "history_total": history_total,
+        "history": history_rows,
     })
 }
 

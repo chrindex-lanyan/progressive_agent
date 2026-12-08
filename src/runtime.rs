@@ -675,9 +675,9 @@ fn presentation_message_sections(
                 // Compute the title from the persisted full arguments before
                 // producing a bounded, business-only argument preview.
                 let (business, title) = tool_description::split(args);
-                let arguments_truncated = business.len() > 2048;
+                let arguments_truncated = business.len() > TRANSCRIPT_TOOL_ARGS_BYTES;
                 let preview = if arguments_truncated {
-                    let mut end = 2048;
+                    let mut end = TRANSCRIPT_TOOL_ARGS_BYTES;
                     while !business.is_char_boundary(end) {
                         end -= 1;
                     }
@@ -2387,8 +2387,9 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
     Ok(row)
 }
 
-pub(crate) const TRANSCRIPT_DISPLAY_BYTES: usize = 32_000;
-const TRANSCRIPT_PREVIEW_BYTES: usize = 32 * 1024;
+pub(crate) const TRANSCRIPT_DISPLAY_BYTES: usize = 96_000;
+pub(crate) const TRANSCRIPT_PREVIEW_BYTES: usize = 64 * 1024;
+pub(crate) const TRANSCRIPT_TOOL_ARGS_BYTES: usize = 32 * 1024;
 // JSON can expand a single byte to six (e.g. NUL). Leave space for
 // result metadata and the outer RPC envelope even in that worst case.
 const _: () = assert!(6 * TRANSCRIPT_PREVIEW_BYTES + 4096 <= crate::wire::MAX_FRAME_BYTES);

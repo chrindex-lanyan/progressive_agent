@@ -2,7 +2,7 @@ import {context,current} from '../state.mjs';
 import {el,patchChildren} from '../renderers/safe.mjs';
 
 export const TRANSCRIPT_PREVIEW='session.transcript.preview';
-const WINDOW_BYTES=32*1024, RETAINED_WINDOWS=3, EDGE=24;
+const WINDOW_BYTES=64*1024, RETAINED_WINDOWS=3, EDGE=96;
 const byteCount=new Intl.NumberFormat();
 
 function readWindow(value,direction,cursor,total,thinking){

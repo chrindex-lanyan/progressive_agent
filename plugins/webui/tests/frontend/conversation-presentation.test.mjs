@@ -222,7 +222,7 @@ test('collapsed tool and reasoning headers show titles and durations while defer
 });
 
 test('reasoning uses the bounded tail, never tool arguments or HTML',()=>{
-  const row={...message('m','assistant',{content:'最终回复',reasoning_content:'old'.repeat(16000)+'\n<script>tail</script>',tool_calls:[call('t','sample',{privateArg:'not in assistant reply'})]}),request_duration_ms:3420};
+  const row={...message('m','assistant',{content:'最终回复',reasoning_content:'old'.repeat(35000)+'\n<script>tail</script>',tool_calls:[call('t','sample',{privateArg:'not in assistant reply'})]}),request_duration_ms:3420};
   const card=messageNode(doc,row);
   assert.ok(card.textContent.includes('最终回复'));
   assert.ok(!card.textContent.includes('privateArg'));
@@ -274,4 +274,44 @@ test('live preview separates reply and reasoning and follows only when at the ta
   assert.equal(thoughtBox.open,true);assert.equal(thought.scrollTop,600);
   renderPreview(...nodes,{...at('b','   '),preview:{message:{reasoning_content:'   ',tool_calls:[call('t','file_read',{})],encrypted_content:'private data'}}});
   assert.equal(box.hidden,true);assert.equal(thoughtBox.hidden,true);assert.equal(thought.textContent,'');
+});
+
+test('human-readable tool view renders by default for commands and edits and toggles to raw JSON', () => {
+  const cmdCall = {id: 'c1', display_title_policy: 'optional_v2', display_description: '运行测试',
+    function: {name: 'command.execute', arguments: JSON.stringify({executor: 'cargo', argv: ['test', '--lib'], cwd: '/repo'})}};
+  const cmdResult = {event_id: 'r1', seq: '12', type: 'tool.result', duration_ms: 420,
+    message: {role: 'tool', tool_call_id: 'c1', content: JSON.stringify({ok: true, result: {exit_code: 0, stdout: 'line1\nline2', stderr: ''}})}};
+  const card = toolCard(doc, {call: cmdCall, source: {event_id: 's1', seq: '11', type: 'model.response'}, result: cmdResult, index: 0});
+  // Collapsed title still obeys optional_v2 without leaking argv or cwd.
+  assert.equal(card.children[0].children[0].textContent, '运行测试');
+  const content = card.children[1].children[0].children[1];
+  assert.equal(content.dataset.viewMode, 'pretty');
+  const pretty = content.children.find(n => n.className === 'tool-card-pretty');
+  assert.ok(pretty && pretty.hidden === false);
+  assert.match(pretty.textContent, /cargo test --lib/);
+  assert.match(pretty.textContent, /exit 0/);
+  assert.ok(pretty.textContent.includes('line1\nline2'), 'real newlines preserved in stdout');
+  const rawCall = content.children.find(n => n.dataset?.toolPart === 'call');
+  const rawResult = content.children.find(n => n.dataset?.toolPart === 'result');
+  assert.equal(rawCall.hidden, true);
+  assert.equal(rawResult.hidden, true);
+  const toggle = content.children[0].children.find(n => n.className === 'tool-raw-toggle');
+  assert.equal(toggle.textContent, '原始 JSON');
+  toggle.onclick();
+  assert.equal(content.dataset.viewMode, 'raw');
+  assert.equal(toggle.textContent, '可读视图');
+  assert.equal(pretty.hidden, true);
+  assert.equal(rawCall.hidden, false);
+  assert.equal(rawResult.hidden, false);
+  // Rerendering the same card preserves the user raw/pretty choice.
+  toolCard(doc, {call: cmdCall, source: {event_id: 's1', seq: '11', type: 'model.response'}, result: cmdResult, index: 0}, undefined, card);
+  assert.equal(content.dataset.viewMode, 'raw');
+  assert.equal(content.children.find(n => n.className === 'tool-card-pretty').hidden, true);
+
+  // file_edit renders old/new diff blocks safely without HTML execution.
+  const editCall = {id: 'c2', function: {name: 'file.edit', arguments: JSON.stringify({path: 'a.rs', old_text: '<b>old</b>', new_text: 'new'})}};
+  const editCard = toolCard(doc, {call: editCall, source: {event_id: 's2', seq: '13', type: 'model.response'}, index: 0});
+  const editPretty = editCard.children[1].children[0].children[1].children.find(n => n.className === 'tool-card-pretty');
+  assert.ok(editPretty.textContent.includes('<b>old</b>'));
+  assert.ok(editPretty.textContent.includes('new'));
 });

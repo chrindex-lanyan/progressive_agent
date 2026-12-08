@@ -186,7 +186,7 @@ const kbModelGrants=createKbModelGrants(state,{rpc,onError});
 const usage=createUsageView(state);
 const navigation=createSessionNavigation();
 const sidebar=createSessionSidebar();
-const settings=createSettingsView(state,{rpc,refreshCatalog:()=>{workspace.catalog();events.schedule();},onChange:render,onError,
+const settings=createSettingsView(state,{rpc,refreshCatalog:()=>{workspace.catalog();events.schedule();},onChange:render,onError,canProbeProvider:()=>state.capabilities.has('provider.test'),probeProvider:binding=>rpc.call('provider.test',binding),
   listWorkbenchArchives:async ()=>(await workbenchClient.list()).filter(isArchivedWorkspace).map(row=>({...row,manageable:true})),
   openArchiveManagement:async row=>{
     if(state.workbench){

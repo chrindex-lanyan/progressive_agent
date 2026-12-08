@@ -17,6 +17,20 @@ export const SETTINGS_CAPABILITIES = Object.freeze([
 // Discovery is deliberately independent from SETTINGS_CAPABILITIES: an old Core
 // only disables the discovery control, leaving provider settings fully usable.
 export const MODEL_DISCOVERY_CAPABILITY = 'provider.models.discover';
+export const PROVIDER_PRESETS = Object.freeze([
+  {key: 'deepseek', id: 'deepseek', name: 'DeepSeek', profile: 'deep_seek', base_url: 'https://api.deepseek.com', model_id: 'deepseek-chat', model_label: 'DeepSeek Chat'},
+  {key: 'openai', id: 'openai', name: 'OpenAI', profile: 'open_ai', base_url: 'https://api.openai.com/v1', model_id: 'gpt-4o', model_label: 'GPT-4o'},
+  {key: 'openai_responses', id: 'openai-responses', name: 'OpenAI Responses', profile: 'open_ai_responses', base_url: 'https://api.openai.com/v1', model_id: 'gpt-4.1', model_label: 'GPT-4.1'},
+  {key: 'anthropic', id: 'anthropic', name: 'Anthropic', profile: 'anthropic_messages', base_url: 'https://api.anthropic.com', model_id: 'claude-sonnet-4-5', model_label: 'Claude Sonnet 4.5'},
+  {key: 'openrouter', id: 'openrouter', name: 'OpenRouter', profile: 'open_ai', base_url: 'https://openrouter.ai/api/v1', model_id: 'openai/gpt-4o', model_label: 'GPT-4o'},
+  {key: 'ollama', id: 'ollama', name: 'Ollama (本地)', profile: 'open_ai', base_url: 'http://127.0.0.1:11434/v1', model_id: 'qwen2.5:14b', model_label: 'Qwen 2.5 14B', local: true},
+]);
+const PROFILE_SHORT_LABELS = Object.freeze({
+  deep_seek: 'DeepSeek',
+  open_ai: 'OpenAI 兼容',
+  open_ai_responses: 'Responses',
+  anthropic_messages: 'Anthropic',
+});
 // Match Core's bounded Bearer/x-api-key header value (8192 - 7 bytes).
 export const DISCOVERY_KEY_MAX_BYTES = 8185;
 export const DISCOVERY_MAX_MODELS = 1024;
@@ -911,7 +925,7 @@ export function scrollTabIntoStrip(strip, button) {
   else return false;
   return true;
 }
-export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onChange = () => {}, onError = fallbackOnError, listWorkbenchArchives, openArchiveManagement} = {}) {
+export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onChange = () => {}, onError = fallbackOnError, listWorkbenchArchives, openArchiveManagement, probeProvider = null, canProbeProvider = () => false} = {}) {
   let draft = null, loaded = false, dirty = false, busy = null, source = null, sourceFile = null;
   let requestSequence = 0, activeTab = 'provider', providerRevision = null, hasOpened = false;
   let credentialStates = {}, providerWarnings = [];
@@ -925,7 +939,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   let lastConnectionEpoch = Number.isSafeInteger(state.connectionEpoch) ? state.connectionEpoch : 0;
   let lastSystemSignature = null;
   const pendingKeys = new Map(), clearCredentialKeys = new Set(), newProviderKeys = new Map();
-  const collapsedProviders = new Set(), collapsedModels = new Set();
+  const collapsedProviders = new Set(), collapsedModels = new Set(), deletedProviders = [], probeStates = new Map();
   const doc = globalThis.document;
   const settingsScrollBody = () => doc?.querySelector?.('#settings-dialog > .settings-body');
   const callGlobalOrScoped = (method, params, timeout) => callGlobalOrScopedRpc(state, rpc, method, params, timeout, SETTINGS_CAPABILITIES);
@@ -1126,11 +1140,20 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       }
     }
     const templateNote = $('settings-provider-template-note');
-    if (templateNote) templateNote.textContent = plain(providerDefaults?.provider) && plain(providerDefaults?.model)
-      ? '新建 服务商/模型使用 Core 返回的默认模板。'
-      : 'Core 未提供默认模板，无法新建服务商或模型，不能用本地模板代替。';
+    if (templateNote) {
+      const ok = plain(providerDefaults?.provider) && plain(providerDefaults?.model);
+      templateNote.textContent = ok ? '' : 'Core 未提供默认模板，暂无法新建服务商或模型。';
+      templateNote.hidden = ok;
+    }
+    const canAdd = !!(useProvider && state.authenticated && busy === null && loaded && draft && plain(providerDefaults?.provider) && plain(providerDefaults?.model));
     const add = $('settings-add-provider');
-    if (add) { add.disabled = !(useProvider && state.authenticated && busy === null && loaded && !!draft && plain(providerDefaults?.provider) && plain(providerDefaults?.model)); add.title = add.disabled && !providerDefaults ? 'Core 未提供默认模板' : ''; }
+    if (add) { add.disabled = !canAdd; add.title = !canAdd && !providerDefaults ? 'Core 未提供默认模板' : ''; }
+    const presetsHost = $('settings-provider-presets');
+    for (const chip of presetsHost?.querySelectorAll?.('[data-provider-preset]') ?? []) {
+      chip.disabled = !canAdd;
+      chip.title = !canAdd && !providerDefaults ? 'Core 未提供默认模板' : '一键按 ' + chip.textContent + ' 模板新建服务商';
+    }
+    renderUndoBanner();
   }
   function renderDefaults() {
     const providerSelect = $('settings-default-provider');
@@ -1560,7 +1583,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     renderDirty(); syncButtons();
   }
   function forgetSecrets() {
-    pendingKeys.clear(); clearCredentialKeys.clear();
+    pendingKeys.clear(); clearCredentialKeys.clear(); deletedProviders.length = 0; probeStates.clear(); renderUndoBanner();
     for (const provider of draft?.providers ?? []) {
       const input = $(fieldId(provider, 'api-key'));
       if (input) input.value = '';
@@ -1784,9 +1807,20 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const summary = el(doc, 'p', 'hint settings-credential-summary', credentialSummary(provider));
     summary.id = 'settings-provider-' + provider.key + '-credential-summary';
     identity.append(title, summary);
+    const badges = el(doc, 'div', 'settings-provider-badges');
     const stateValue = credentialStates[provider.id];
     const stateLabels = {configured: '读取时凭据可用', missing: '读取时缺少凭据', unreadable: '读取时凭据文件不可读/权限不符', not_referenced: '读取时未引用凭据'};
-    if (stateValue) identity.append(el(doc, 'span', 'badge ' + (stateValue === 'configured' ? 'is-ok' : 'is-warn'), stateLabels[stateValue] ?? stateValue));
+    if (pendingKeys.has(provider.key)) badges.append(el(doc, 'span', 'badge is-ok', '新密钥待保存'));
+    else if (clearCredentialKeys.has(provider.key)) badges.append(el(doc, 'span', 'badge is-warn', '将清除密钥'));
+    else if (stateValue) badges.append(el(doc, 'span', 'badge ' + (stateValue === 'configured' ? 'is-ok' : 'is-warn'), stateLabels[stateValue] ?? stateValue));
+    if (provider.enabled === false) badges.append(el(doc, 'span', 'badge is-warn', '已停用'));
+    const profileTag = PROFILE_SHORT_LABELS[provider.profile];
+    if (profileTag) badges.append(el(doc, 'span', 'badge', profileTag));
+    const enabledModels = provider.models.filter(m => m.enabled !== false).length;
+    badges.append(el(doc, 'span', 'badge', `${enabledModels}/${provider.models.length} 模型`));
+    const probeInfo = probeStates.get(provider.key);
+    if (probeInfo?.text) badges.append(el(doc, 'span', 'badge ' + (probeInfo.kind || ''), probeInfo.text));
+    identity.append(badges);
     const actions = el(doc, 'div', 'settings-provider-actions');
     const toggle = el(doc, 'button', 'settings-provider-toggle', collapsed ? '展开' : '收起');
     toggle.type = 'button';
@@ -1814,6 +1848,16 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       : '显式向该服务商请求模型列表（仅管理 GET；不推理、不自动重试、不自动保存）';
     discover.onclick = () => { openDiscovery(provider.key); };
     actions.append(discover);
+    if (probeProvider && canProbeProvider() && !newProviderKeys.has(provider.key)) {
+      const targetModel = provider.models.find(m => m.enabled !== false && m.id) ?? provider.models.find(m => m.id);
+      const probe = el(doc, 'button', 'settings-provider-test', probeStates.get(provider.key)?.busy ? '测试中…' : '测试连接');
+      probe.type = 'button';
+      probe.id = fieldId(provider, 'test');
+      probe.disabled = !targetModel || !!probeStates.get(provider.key)?.busy || busy !== null;
+      probe.title = targetModel ? '使用已保存配置测试该服务商连通性（不调用推理）' : '请先添加并保存至少一个模型';
+      probe.onclick = () => { void testSavedProvider(provider.key); };
+      actions.append(probe);
+    }
     if (newProviderKeys.has(provider.key)) {
       const cancel = el(doc, 'button', 'settings-cancel-new', '取消新增');
       cancel.type = 'button'; cancel.id = fieldId(provider, 'cancel');
@@ -1852,7 +1896,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     textField(grid, fieldId(provider, 'base_url'), '接口地址', provider.base_url,
       value => updateProviderField(provider.key, 'base_url', value),
       {placeholder: 'https://api.example.com/v1', maxLength: limitValue(providerLimits, 'max_base_url_bytes'),
-       hint: '请使用服务商给出的 API 地址和协议。Anthropic Messages 只填域名时默认使用 /v1；有网关前缀时请填完整路径。'});
+       hint: 'Anthropic 仅填域名默认补 /v1；自定义网关请填完整路径。'});
     const apiKey = textField(grid, fieldId(provider, 'api-key'), 'API 密钥（直填，服务端托管）', '',
       value => {
         if (!credentialsAvailable()) return;
@@ -1864,16 +1908,11 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       },
       {type: 'password', placeholder: '直接粘贴 API 密钥（服务端私有文件 0600，不回显）',
        hint: canEditCredentials
-         ? 'write-only：只保存到服务端托管文件，成功后清空；空值不覆盖已有凭据。'
-         : '当前 Core 不支持托管密钥；直填已禁用。请升级 Core，或继续使用高级环境变量/文件来源。'});
+         ? '仅保存到服务端托管文件，不回显；留空不覆盖已有密钥。'
+         : '当前 Core 不支持托管密钥，请在下方高级选项配置环境变量或文件。'});
     apiKey.autocomplete = 'new-password';
     apiKey.disabled = !canEditCredentials;
     apiKey.value = '';
-    for (const [field, label] of [['connect_timeout_ms', '连接超时（毫秒）'],
-      ['idle_timeout_ms', '空闲超时（毫秒）'], ['total_timeout_ms', '总超时（毫秒）']]) {
-      textField(grid, fieldId(provider, field), label, provider[field],
-        value => updateProviderField(provider.key, field, value), {type: 'number', min: 1, max: limitValue(providerLimits, 'max_timeout_ms')});
-    }
     // Provider switches are one coherent block instead of loose grid cells.
     const behaviors = el(doc, 'div', 'settings-toggle-group');
     const behaviorsTitle = el(doc, 'p', 'settings-toggle-group-title', '行为与开关');
@@ -1900,7 +1939,14 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     }
     body.append(behaviors);
     const advanced = el(doc, 'details', 'settings-advanced');
-    advanced.append(el(doc, 'summary', '', '高级：环境变量/文件来源（可选）'));
+    advanced.append(el(doc, 'summary', '', '高级：超时、环境变量/文件来源与代理（可选）'));
+    const timeoutGrid = el(doc, 'div', 'settings-grid');
+    for (const [field, label] of [['connect_timeout_ms', '连接超时（毫秒）'],
+      ['idle_timeout_ms', '空闲超时（毫秒）'], ['total_timeout_ms', '总超时（毫秒）']]) {
+      textField(timeoutGrid, fieldId(provider, field), label, provider[field],
+        value => updateProviderField(provider.key, field, value), {type: 'number', min: 1, max: limitValue(providerLimits, 'max_timeout_ms')});
+    }
+    advanced.append(timeoutGrid);
     textField(advanced, fieldId(provider, 'api_key_env'), 'API 密钥 环境变量名', provider.api_key_env,
       value => updateProviderField(provider.key, 'api_key_env', value),
       {hint: '只保存变量名，不保存变量值；直填密钥优先于环境变量和文件。'});
@@ -2126,6 +2172,79 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     let index = 2; while (used.has(base + '-' + index)) index++;
     return base + '-' + index;
   }
+  function renderUndoBanner() {
+    const bar = $('settings-provider-undo');
+    if (!bar) return;
+    const last = deletedProviders[deletedProviders.length - 1];
+    bar.hidden = !last || !draft;
+    if (!last || !draft) return;
+    const label = last.provider.name || last.provider.id || '未命名';
+    const text = $('settings-provider-undo-text');
+    if (text) text.textContent = `已从草稿移除「${label}」（保存前不会生效）`;
+    const btn = $('settings-provider-undo-btn');
+    if (btn) { btn.disabled = busy !== null; btn.onclick = () => undoDeleteProvider(); }
+  }
+  function undoDeleteProvider() {
+    if (busy || !draft || !deletedProviders.length) return;
+    const entry = deletedProviders.pop();
+    const at = Math.min(Math.max(0, entry.index), draft.providers.length);
+    draft.providers.splice(at, 0, entry.provider);
+    if (entry.pendingKey) pendingKeys.set(entry.provider.key, entry.pendingKey);
+    if (entry.clearCred) clearCredentialKeys.add(entry.provider.key);
+    if (!draft.default && entry.defaultWas) draft.default = {...entry.defaultWas};
+    recomputeDirty(); renderProviders(); renderDefaults(); renderUndoBanner();
+    status('settings-status', `已恢复「${entry.provider.name || entry.provider.id}」到草稿。`, 'is-ok');
+  }
+  async function testSavedProvider(providerKey) {
+    if (!draft || busy !== null || !probeProvider || !canProbeProvider()) return;
+    const provider = draft.providers.find(item => item.key === providerKey);
+    const targetModel = provider?.models?.find(m => m.enabled !== false && m.id) ?? provider?.models?.find(m => m.id);
+    if (!provider || !targetModel) return;
+    const started = Date.now();
+    probeStates.set(providerKey, {busy: true, text: '测试中…', kind: ''});
+    renderProviders();
+    try {
+      await probeProvider({provider_id: provider.id, model_id: targetModel.id});
+      const ms = Math.max(0, Date.now() - started);
+      probeStates.set(providerKey, {busy: false, text: `连通 (${ms} ms)`, kind: 'is-ok'});
+      status('settings-status', `${provider.name || provider.id} 连接正常（${ms} ms）。`, 'is-ok');
+    } catch (error) {
+      if (error?.status === 401) { onError(error, 'settings-status'); return; }
+      probeStates.set(providerKey, {busy: false, text: '连接失败', kind: 'is-error'});
+      status('settings-status', `${provider.name || provider.id} 连接测试失败：${humanizeError(error)}`, 'is-error');
+    } finally {
+      if (draft?.providers?.some(item => item.key === providerKey)) renderProviders();
+    }
+  }
+  function addProviderPreset(presetKey) {
+    if (busy || !draft) return;
+    const preset = PROVIDER_PRESETS.find(item => item.key === presetKey);
+    if (!preset) return addProvider();
+    if (!plain(providerDefaults?.provider) || !plain(providerDefaults?.model)) {
+      status('settings-status', 'Core 未提供默认模板；禁止新建服务商，请升级 Core 或重新读取。', 'is-error');
+      return;
+    }
+    const providerId = uniqueId(preset.id, new Set(draft.providers.map(provider => provider.id)));
+    const modelId = preset.model_id;
+    const provider = emptyProviderDraft(providerDefaults.provider, providerDefaults.model, providerId, modelId, nextKey('p'), nextKey('m'));
+    provider.name = preset.name;
+    provider.profile = preset.profile;
+    provider.base_url = preset.base_url;
+    if (provider.models[0]) provider.models[0].label = preset.model_label;
+    newProviderKeys.set(provider.key, {defaultBefore: draft.default ? {...draft.default} : null});
+    collapsedProviders.delete(provider.key);
+    for (const model of provider.models) collapsedModels.add(model.key);
+    draft.providers.push(provider);
+    if (!draft.default) draft.default = {provider_id: provider.id, model_id: provider.models[0].id};
+    recomputeDirty(); renderProviders(); renderDefaults();
+    const focusTarget = preset.local
+      ? $('settings-provider-' + provider.key + '-base_url')
+      : ($('settings-provider-' + provider.key + '-api-key') ?? $('settings-provider-' + provider.key + '-base_url'));
+    focusTarget?.focus?.();
+    status('settings-status', preset.local
+      ? `已添加 ${preset.name} 模板：确认本地地址后点「发现模型」或直接保存。`
+      : `已添加 ${preset.name} 模板：粘贴 API 密钥后点「保存」即可。`, 'is-ok');
+  }
   function addProvider() {
     if (busy || !draft) return;
     if (!plain(providerDefaults?.provider) || !plain(providerDefaults?.model)) {
@@ -2166,9 +2285,16 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const index = draft.providers.findIndex(provider => provider.key === providerKey);
     if (index < 0) return;
     const [removed] = draft.providers.splice(index, 1);
-    newProviderKeys.delete(providerKey); pendingKeys.delete(providerKey); clearCredentialKeys.delete(providerKey); collapsedProviders.delete(providerKey);
-    if (draft.default?.provider_id === removed.id) draft.default = null;
-    recomputeDirty(); renderProviders(); renderDefaults();
+    const defaultWas = draft.default?.provider_id === removed.id ? {...draft.default} : null;
+    const savedPending = pendingKeys.get(providerKey) ?? null;
+    const savedClear = clearCredentialKeys.has(providerKey);
+    if (!newProviderKeys.has(providerKey)) {
+      deletedProviders.push({index, provider: removed, defaultWas, pendingKey: savedPending, clearCred: savedClear});
+      if (deletedProviders.length > 8) deletedProviders.shift();
+    }
+    newProviderKeys.delete(providerKey); pendingKeys.delete(providerKey); clearCredentialKeys.delete(providerKey); collapsedProviders.delete(providerKey); probeStates.delete(providerKey);
+    if (defaultWas) draft.default = null;
+    recomputeDirty(); renderProviders(); renderDefaults(); renderUndoBanner();
   }
   function deleteModel(providerKey, modelKey) {
     if (busy || !draft) return;
@@ -2293,7 +2419,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       const catalog = editableFrom(result, 'provider.settings.get');
       applyProviderDiagnostics(result);
       applyEditableCatalog(catalog, {searchPolicyReview: result.search_policy_review});
-      pendingKeys.clear(); clearCredentialKeys.clear(); newProviderKeys.clear();
+      pendingKeys.clear(); clearCredentialKeys.clear(); deletedProviders.length = 0; probeStates.clear(); renderUndoBanner(); newProviderKeys.clear();
       collapseAllProviders();
       providerRevision = result.revision ?? null;
       source = typeof result.source === 'string' ? result.source : null;
@@ -2705,7 +2831,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   function clear({preserveWork = false} = {}) {
     requestSequence++; busy = null; draft = null; loaded = false; dirty = false; providerRevision = null;
     source = null; sourceFile = null; activeTab = 'provider'; hasOpened = false; baseline = null; credentialsSupported = false; providerRefreshRequired = false;
-    pendingKeys.clear(); clearCredentialKeys.clear(); newProviderKeys.clear(); collapsedProviders.clear(); collapsedModels.clear();
+    pendingKeys.clear(); clearCredentialKeys.clear(); deletedProviders.length = 0; probeStates.clear(); renderUndoBanner(); newProviderKeys.clear(); collapsedProviders.clear(); collapsedModels.clear();
     providerDefaults = null; providerLimits = null; adapterCapabilities = null;
     savedProviderTargets = new Map(); savedSearchReview = null; searchPolicySupported = false; lastDiscoveryCapability = null; lastConnectionEpoch = null; lastSystemSignature = null;
     if (discovery) closeDiscovery({silent: true});
@@ -2753,7 +2879,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       harness?.clear(); ingress?.clear(); kb?.clear(); pluginStatus?.clear(); pluginManager?.clear();
       draft = null; loaded = false; dirty = false; source = null; sourceFile = null;
       providerRevision = null; credentialStates = {}; providerWarnings = []; credentialsSupported = false; baseline = null; providerRefreshRequired = false;
-      pendingKeys.clear(); clearCredentialKeys.clear(); newProviderKeys.clear(); collapsedProviders.clear();
+      pendingKeys.clear(); clearCredentialKeys.clear(); deletedProviders.length = 0; probeStates.clear(); renderUndoBanner(); newProviderKeys.clear(); collapsedProviders.clear();
       providerDefaults = null; providerLimits = null; adapterCapabilities = null; savedProviderTargets = new Map();
       if (discovery) closeDiscovery({silent: true});
       activeTab = 'provider';
@@ -2769,7 +2895,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       draft = null; loaded = false; dirty = false; source = null; sourceFile = null;
       providerRevision = null; credentialStates = {}; providerWarnings = []; credentialsSupported = false;
       baseline = null; providerRefreshRequired = false; providerDefaults = null; providerLimits = null; adapterCapabilities = null;
-      pendingKeys.clear(); clearCredentialKeys.clear(); newProviderKeys.clear(); collapsedProviders.clear();
+      pendingKeys.clear(); clearCredentialKeys.clear(); deletedProviders.length = 0; probeStates.clear(); renderUndoBanner(); newProviderKeys.clear(); collapsedProviders.clear();
       savedProviderTargets = new Map();
       if (discovery) closeDiscovery({silent: true});
       $('settings-providers')?.replaceChildren();
@@ -2867,8 +2993,12 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   if (discoveryStart) discoveryStart.onclick = () => { void startDiscovery(); };
   const discoveryAdd = $('settings-discovery-add');
   if (discoveryAdd) discoveryAdd.onclick = () => addDiscoverySelection();
+  const presetsHost = $('settings-provider-presets');
+  for (const chip of presetsHost?.querySelectorAll?.('[data-provider-preset]') ?? []) {
+    chip.onclick = () => addProviderPreset(chip.dataset.providerPreset);
+  }
   renderTabs();
-  return {sync, open, close, clear, discardChanges, load, save, reset, selectTab, onGrantRevoked, reconcileGrants, addProvider, addModel, deleteProvider, deleteModel,
+  return {sync, open, close, clear, discardChanges, load, save, reset, selectTab, onGrantRevoked, reconcileGrants, addProvider, addProviderPreset, undoDeleteProvider, addModel, deleteProvider, deleteModel,
     updateProviderField, updateModelField, defaultProviderChanged, defaultModelChanged, isOpen, hasDirty,
     activeTab: () => activeTab, draft: () => draft, harnessDraft: () => harness?.draft() ?? null,
     ingressDraft: () => ingress?.draft() ?? null, workspaceLifecycle, get kbView() { return kb; },

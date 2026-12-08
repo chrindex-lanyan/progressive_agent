@@ -3183,3 +3183,55 @@ details[open]>summary{margin-bottom:8px}
   font-variant-numeric:tabular-nums;
   white-space:nowrap;
 }
+
+/* Phase 7 W4: Foolproof Provider quick-add presets, undo bar, and header badges */
+:root[data-style="material-design"] .settings-provider-badges{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:5px;
+  margin-top:4px;
+}
+:root[data-style="material-design"] .settings-provider-quickadd{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:8px;
+  margin-top:12px;
+  padding:10px 12px;
+  border:1px dashed var(--line);
+  border-radius:var(--radius-md);
+  background:var(--soft);
+}
+:root[data-style="material-design"] .settings-quickadd-label{
+  font-size:var(--text-xs);
+  font-weight:600;
+  color:var(--muted);
+  white-space:nowrap;
+}
+:root[data-style="material-design"] .settings-preset-chips{
+  display:flex;
+  flex-wrap:wrap;
+  gap:6px;
+  flex:1 1 auto;
+}
+:root[data-style="material-design"] .settings-preset-chip{
+  padding:4px 10px;
+  font-size:12px;
+  border-radius:999px;
+  border:1px solid var(--line);
+  background:var(--card-bg);
+  color:var(--text);
+  cursor:pointer;
+}
+:root[data-style="material-design"] .settings-preset-chip:hover:not(:disabled){
+  border-color:var(--blue);
+  color:var(--blue);
+}
+:root[data-style="material-design"] .settings-provider-undo{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  margin-bottom:10px;
+}

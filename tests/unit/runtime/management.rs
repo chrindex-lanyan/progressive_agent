@@ -518,10 +518,6 @@ async fn active_and_waiting_owners_reject_management_before_any_control_or_lifec
                     }),
                     question_waiting: None,
                     automatic_wake: false,
-                    human_goal_authority: false,
-                    goal_round: None,
-                    goal_admitted: false,
-                    goal_touched: false,
                     wake: None,
                     attempted_inputs: HashSet::new(),
                 });

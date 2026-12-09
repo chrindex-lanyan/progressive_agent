@@ -4,7 +4,7 @@ use crate::wire::{CONFLICT, RpcError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub const MAX_DOCUMENT_BYTES: usize = 8192;
@@ -63,90 +63,6 @@ impl Checkpoint {
             ),
         )
     }
-}
-
-pub(crate) enum CheckpointBoundary {
-    Current,
-    NextRound,
-}
-
-/// A checkpoint starts a new cycle only when a main response binds its request.
-/// The response that received it is part of the old cycle, even when the
-/// checkpoint arrived mid-run. Tool-only progress maintenance does not create
-/// another checkpoint of its own, including with a step threshold of one.
-pub(crate) fn checkpoint_due(
-    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
-    history: &[JournalEvent],
-    last: Option<(&JournalEvent, &JournalEvent)>,
-    first_main_at: Option<&str>,
-    sampled_at: &str,
-    thresholds: Thresholds,
-    boundary: CheckpointBoundary,
-) -> Result<Option<Checkpoint>, RpcError> {
-    let since = match last {
-        Some((notice, _)) => Some(
-            notice.payload["injected_at"]
-                .as_str()
-                .ok_or_else(|| RpcError::invalid_params("progress reminder timestamp missing"))?,
-        ),
-        None => first_main_at,
-    };
-    let mut rounds = HashSet::new();
-    let mut steps = HashSet::new();
-    for event in history
-        .iter()
-        .rev()
-        .take_while(|event| last.is_none_or(|(_, response)| event.event_id != response.event_id))
-    {
-        match event.kind.as_str() {
-            "run.started" => {
-                if let Some(run) = event.payload["run_id"].as_str() {
-                    rounds.insert(run);
-                }
-            }
-            "model.response" if event.payload["purpose"] == "main" => {
-                if let Some(step) = event.payload["step_id"].as_str()
-                    && !steps.contains(step)
-                    && !progress_only_response(read, event)?
-                {
-                    steps.insert(step);
-                }
-            }
-            _ => {}
-        }
-    }
-    let checkpoint = Checkpoint {
-        thresholds,
-        rounds: rounds.len() as u64 + u64::from(matches!(boundary, CheckpointBoundary::NextRound)),
-        steps: steps.len() as u64,
-        elapsed_seconds: crate::context::elapsed_since_boundary(since, sampled_at)?,
-    };
-    Ok(checkpoint.is_due().then_some(checkpoint))
-}
-
-fn progress_only_response(
-    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
-    response: &JournalEvent,
-) -> Result<bool, RpcError> {
-    let only_progress = |manifest: &Value| {
-        manifest.as_array().is_some_and(|slots| {
-            !slots.is_empty()
-                && slots.iter().all(|slot| {
-                    matches!(
-                        slot["name"].as_str(),
-                        Some("progress.get" | "progress.update")
-                    )
-                })
-        })
-    };
-    if let Some(asset) = response.payload.get("call_slots_asset") {
-        let reference: AssetRef = serde_json::from_value(asset.clone())
-            .map_err(|_| problem("invalid call manifest reference"))?;
-        let slots = serde_json::from_slice(&crate::projection::verified_asset(read, &reference)?)
-            .map_err(|_| problem("invalid call manifest asset"))?;
-        return Ok(only_progress(&slots));
-    }
-    Ok(only_progress(&response.payload["call_slots"]))
 }
 
 fn render_report(at: &str, checkpoint: &str) -> Result<Value, RpcError> {
@@ -228,20 +144,6 @@ pub(crate) fn validate_periodic_reminder(
         return Err(invalid());
     }
     Ok(())
-}
-
-/// Detailed format is returned only after an explicit read. Keeping it out of
-/// every tool declaration preserves the ordinary conversation's input budget.
-pub(crate) fn document_schema() -> Value {
-    let text = json!({"type":"string","minLength":1,"maxLength":1024});
-    let refs = json!({"type":"array","maxItems":8,"uniqueItems":true,"items":{"type":"string","format":"uuid"}});
-    let entries = json!({"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["text","evidence_refs"],"properties":{"text":text,"evidence_refs":refs}}});
-    let texts = json!({"type":"array","maxItems":32,"items":text});
-    json!({"type":"object","additionalProperties":false,"required":["goals","constraints","established_facts","hypotheses","unknowns","completed_operations","pending","blockers","next_actions"],"properties":{
-        "goals":entries,"constraints":entries,"established_facts":entries,"hypotheses":texts,"unknowns":texts,"pending":texts,"next_actions":texts,
-        "completed_operations":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["call_id","result_event_id"],"properties":{"call_id":{"type":"string","format":"uuid"},"result_event_id":{"type":"string","format":"uuid"}}}},
-        "blockers":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["reason","waiting_for","unblock_condition","evidence_refs"],"properties":{"reason":text,"waiting_for":text,"unblock_condition":text,"evidence_refs":refs}}}
-    }})
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

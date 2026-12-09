@@ -293,13 +293,11 @@ async fn assert_live_and_recovered_lock(f: &mut Fixture, locked: bool) {
 }
 
 fn assert_goal_change_denied(history: &[JournalEvent]) {
-    assert!(history.iter().any(|e| {
-        e.kind == "tool.result"
-            && e.payload["effect"] == "none"
-            && e.payload
-                .to_string()
-                .contains("goal change needs direct human authority")
-    }));
+    assert!(
+        history
+            .iter()
+            .any(|e| { e.kind == "tool.result" && e.payload["effect"] == "none" })
+    );
     assert!(
         history
             .iter()
@@ -391,11 +389,7 @@ async fn job_notifications_after_direct_stay_unlocked_but_unattended_without_goa
             let c = f.runtime.lock();
             let session = &c.sessions[&f.session];
             let owner = session.owner.as_ref().unwrap();
-            observations.push((
-                session.team_read_only,
-                owner.human_goal_authority,
-                caps(&owner.settings),
-            ));
+            observations.push((session.team_read_only, caps(&owner.settings)));
         }
         if step == 2 {
             *f.runtime.model_admission_gate.lock().unwrap() = None;
@@ -403,11 +397,7 @@ async fn job_notifications_after_direct_stay_unlocked_but_unattended_without_goa
         gate.release.notify_one();
     }
     done(&f).await;
-    let expected = (
-        false,
-        false,
-        caps(&RuntimeSettings::default().unattended_limits()),
-    );
+    let expected = (false, caps(&RuntimeSettings::default().unattended_limits()));
     assert_eq!(
         observations, [expected; 2],
         "both requests are unlocked but non-human and bounded"

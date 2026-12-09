@@ -36,8 +36,6 @@ pub use automations::CAPABILITIES as AUTOMATION_CAPABILITIES;
 mod blackboard_tools;
 mod budget;
 mod controls;
-pub(crate) mod goal_management;
-mod goal_tools;
 mod history_tools;
 mod instructions;
 #[cfg(all(test, target_os = "linux"))]
@@ -51,27 +49,25 @@ mod management_tests;
 mod models;
 mod plan_tools;
 mod plugin_tools;
-mod progress;
-mod recall_tools;
-pub(crate) mod root_image_tools;
-mod root_rules;
-mod root_tools;
-mod shared_context;
-mod ssh_tools;
-mod subagent;
-pub use progress::CAPABILITIES as PROGRESS_CAPABILITIES;
 mod questions;
+mod recall_tools;
 mod recovery;
 #[cfg(test)]
 #[path = "../tests/unit/runtime/responses_vertical.rs"]
 mod responses_vertical_tests;
+pub(crate) mod root_image_tools;
+mod root_rules;
+mod root_tools;
 mod runner;
 mod search_tools;
 mod settings;
+mod shared_context;
 pub(crate) mod skills;
+mod ssh_tools;
 #[cfg(test)]
 #[path = "../tests/unit/runtime/stop_matrix.rs"]
 mod stop_matrix_tests;
+mod subagent;
 mod tasknode;
 mod team;
 mod team_messaging;
@@ -297,14 +293,6 @@ impl RuntimeSettings {
             self.progress_reminder_steps = p.progress_reminder_steps;
         }
         self
-    }
-
-    pub(crate) fn progress_thresholds(&self) -> crate::progress::Thresholds {
-        crate::progress::Thresholds {
-            rounds: self.progress_reminder_rounds,
-            steps: self.progress_reminder_steps,
-            minutes: self.progress_reminder_minutes,
-        }
     }
 
     pub fn validate(&self) -> Result<(), RpcError> {
@@ -1552,8 +1540,6 @@ impl RuntimeService {
         // usage budget; a concurrent save applies to the next observation.
         let live = self.live_configuration();
         let configuration = self.configuration_for_metadata_with(&metadata, &live);
-        let goal = crate::goal::current_goal(&history)?;
-        let goal_armed = self.goal_is_armed(session, goal.as_ref());
         let mut approval_state = approval_projection(&history);
         approval_state["evaluations"] = evaluations.into();
         let project_instructions = instructions::projection(self, &snapshots).await?;
@@ -1572,7 +1558,7 @@ impl RuntimeService {
             "pending_question":pending_question,
             "needs_input":pending_question.is_some(),
             "effective_controls":live.map(|s|s.controls.clone()),"control_persistence_pending":live.is_some_and(|s|s.control_pending),
-            "configuration":configuration,"goal":goal,"goal_armed":goal_armed,"approval_state":approval_state,"project_instructions":project_instructions,"skills":skills,"usage":usage});
+            "configuration":configuration,"approval_state":approval_state,"project_instructions":project_instructions,"skills":skills,"usage":usage});
         if let Some(window) = window {
             result["window"] = window;
         }

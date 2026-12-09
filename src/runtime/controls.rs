@@ -365,7 +365,6 @@ impl RuntimeService {
             let s = c.sessions.entry(session).or_default();
             let previous = s.control_state();
             s.controls.user_stopped = true;
-            s.goal_armed = None;
             let mode = if s.stop == Some(StopMode::Immediate) {
                 StopMode::Immediate
             } else {
@@ -464,14 +463,6 @@ impl RuntimeService {
     /// goal round, progress selection, due periodic notice, pending help
     /// reminder or unreadable/incompatible state keeps the existing resume behavior.
     async fn resume_requires_new_user_input(&self, session: Uuid) -> bool {
-        if self
-            .lock()
-            .sessions
-            .get(&session)
-            .is_some_and(|state| state.goal_armed.is_some())
-        {
-            return false;
-        }
         let Ok(metadata) = self.db(move |store| store.session_metadata(session)).await else {
             return false;
         };
@@ -496,9 +487,6 @@ impl RuntimeService {
         let settings = self
             .live_settings()
             .with_reminders(self.sample_workbench_settings().await.reminders);
-        let checkpoint_boundary = (model.capabilities.tools
-            && !self.session_team_read_only(session))
-        .then_some(crate::progress::CheckpointBoundary::NextRound);
         let Ok((pending_empty, injectable)) = self
             .db(move |store| {
                 if store.has_pending_inputs(session)? {
@@ -506,25 +494,8 @@ impl RuntimeService {
                 }
                 let plan = store.plan(session)?;
                 let actionable_plan = crate::plan::plan_actionable(&plan.items);
-                // Continuation freezes the progress selection at every main
-                // boundary; an existing selection injects a user message even
-                // when it is disabled. A due clock or progress notice also
-                // supplies a user boundary, including the run resume will start.
-                let boundary = store.main_boundary_progress_and_clock(
-                    session,
-                    sampled_at.clone(),
-                    true,
-                    &sampled_at,
-                    &settings,
-                    checkpoint_boundary,
-                )?;
-                Ok((
-                    true,
-                    actionable_plan
-                        || boundary.progress.is_some()
-                        || boundary.clock_due
-                        || boundary.checkpoint.is_some(),
-                ))
+                let clock_due = store.main_boundary_clock_due(session, &sampled_at, &settings)?;
+                Ok((true, actionable_plan || clock_due))
             })
             .await
         else {
@@ -931,7 +902,6 @@ impl RuntimeService {
                 ControlFlag::BudgetExhausted => s.controls.budget_exhausted = true,
                 ControlFlag::NeedsReview => s.controls.needs_review = true,
             }
-            s.goal_armed = None;
             if let Some(o) = &s.owner {
                 o.cancel.cancel();
             }

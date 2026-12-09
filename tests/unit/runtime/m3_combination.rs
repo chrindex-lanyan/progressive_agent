@@ -118,27 +118,6 @@ async fn m3_failure_streak_resets_on_success_and_recovers_consecutive_count() {
     assert!(f.mock.requests.lock().unwrap().is_empty());
 }
 
-pub(super) async fn checkpoint(f: &Fixture) {
-    let view = f.runtime.progress(f.session).await.unwrap();
-    f.runtime
-        .save_progress(
-            f.session,
-            Uuid::new_v4(),
-            crate::progress::Update {
-                expected_revision: view["revision"].as_u64().unwrap(),
-                source_cutoff: view["source_cutoff"].as_str().unwrap().into(),
-                source_digest: view["source_digest"].as_str().unwrap().into(),
-                enabled: true,
-                document: crate::progress::Document {
-                    pending: vec!["M3 independent checkpoint".into()],
-                    ..Default::default()
-                },
-            },
-        )
-        .await
-        .unwrap();
-}
-
 async fn pending(f: &Fixture) -> Uuid {
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
@@ -198,7 +177,6 @@ async fn fixture_with_question() -> Fixture {
             .await
             .unwrap();
     }
-    checkpoint(&f).await;
     f.runtime
         .lock()
         .sessions
@@ -215,15 +193,8 @@ async fn assert_frozen(f: &Fixture, expected_requests: usize) {
         bodies[1], bodies[2],
         "retry must reuse complete request and clocks"
     );
-    assert!(!bodies[0].to_string().contains("M3 independent checkpoint"));
     assert!(!bodies[0].to_string().contains("Context scenario guidance"));
     for body in &bodies[1..] {
-        assert_eq!(
-            body.to_string()
-                .matches("M3 independent checkpoint")
-                .count(),
-            1
-        );
         assert_eq!(
             body.to_string()
                 .matches("Context scenario guidance")

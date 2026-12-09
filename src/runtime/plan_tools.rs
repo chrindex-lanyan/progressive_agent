@@ -139,7 +139,6 @@ pub(super) fn augment_generic_help(
     outcome: &mut ToolOutcome,
     args: &Value,
     read_only: bool,
-    goal_available: bool,
     skills_available: bool,
     recall_available: bool,
     history_available: super::history_tools::Visibility,
@@ -179,10 +178,6 @@ pub(super) fn augment_generic_help(
     extend_help_schema(tools);
     super::extend_help_names(tools, &history_available.names());
     super::questions::extend_help_schema(tools);
-    super::extend_help_names(tools, &super::progress::NAMES);
-    if goal_available {
-        super::extend_help_names(tools, &super::goal_tools::NAMES);
-    }
     if recall_available {
         super::extend_help_names(tools, &crate::recall::NAMES);
     }
@@ -224,10 +219,6 @@ pub(super) fn augment_generic_help(
         ));
     }
     extra.extend(super::questions::definitions());
-    extra.extend(super::progress::definitions());
-    if goal_available {
-        extra.extend(super::goal_tools::definitions());
-    }
     if recall_available {
         extra.extend(super::recall_tools::definitions());
     }
@@ -471,7 +462,6 @@ pub(super) async fn call_help_tool(
         runtime,
         args,
         read_only,
-        step.goal_available,
         step.skills.available(),
         step.settings.compaction.enabled,
         super::history_tools::Visibility::current(runtime, session, step),
@@ -519,7 +509,6 @@ fn help_outcome(
     runtime: &RuntimeService,
     args: Value,
     read_only: bool,
-    goal_available: bool,
     skills_available: bool,
     recall_available: bool,
     history_available: super::history_tools::Visibility,
@@ -553,10 +542,6 @@ fn help_outcome(
     }
     all.extend(definitions());
     all.extend(super::questions::definitions());
-    all.extend(super::progress::definitions());
-    if goal_available {
-        all.extend(super::goal_tools::definitions());
-    }
     if recall_available {
         all.extend(super::recall_tools::definitions());
     }
@@ -587,10 +572,6 @@ fn help_outcome(
         extend_help_schema(&mut all);
         super::extend_help_names(&mut all, &history_available.names());
         super::questions::extend_help_schema(&mut all);
-        super::extend_help_names(&mut all, &super::progress::NAMES);
-        if goal_available {
-            super::extend_help_names(&mut all, &super::goal_tools::NAMES);
-        }
         if recall_available {
             super::extend_help_names(&mut all, &crate::recall::NAMES);
         }

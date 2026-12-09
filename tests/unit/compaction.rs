@@ -166,6 +166,7 @@ fn l2_segment(gate: &PlanGate) -> PlanL2 {
         after_body_bytes: gate.after_body_bytes,
         before_estimate_tokens: gate.before_estimate_tokens,
         after_estimate_tokens: gate.after_estimate_tokens,
+        blackboard_hint: None,
     }
 }
 

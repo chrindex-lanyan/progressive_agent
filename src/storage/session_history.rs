@@ -296,10 +296,16 @@ impl<'a> Reader<'a> {
         {
             return Ok(None);
         }
-        if !self
+        let direct_human: bool = self
             .store
-            .direct_goal_input(event.session_id, event.event_id)?
-        {
+            .db
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM automation_runs WHERE session_id=?1 AND input_id=?2)",
+                rusqlite::params![event.session_id.to_string(), event.event_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        if !direct_human {
             return Ok(None);
         }
         // Journal-only copies cannot establish positive submission provenance.

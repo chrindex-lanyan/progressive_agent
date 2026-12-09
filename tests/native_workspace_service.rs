@@ -11,7 +11,6 @@ use futures_util::{SinkExt, StreamExt};
 use progressive_agent::{
     config::Config,
     journal::{AppendOutcome, EventDraft},
-    progress::Document,
     provider_settings::{ProviderSettings, SETTINGS_FILE},
     storage::{Storage, StorageSettings},
     wire,
@@ -666,7 +665,7 @@ async fn reminder_chat(
         .filter(|message| {
             message["content"]
                 .as_str()
-                .is_some_and(|s| s.contains("Periodic progress report."))
+                .is_some_and(|s| s.contains("Clock notice:"))
         })
         .count();
     model
@@ -675,54 +674,22 @@ async fn reminder_chat(
         .unwrap()
         .push((scenario.to_owned(), notices));
     let tools = body["tools"].as_array().unwrap();
-    for name in ["progress_get", "progress_update", "get_system_time"] {
-        assert!(
-            tools.iter().any(|tool| tool["function"]["name"] == name),
-            "missing {name}"
-        );
-    }
-    let result = |id: &str| -> Option<Value> {
-        let response = current
+    assert!(
+        tools
             .iter()
-            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)?;
-        Some(serde_json::from_str(response["content"].as_str().unwrap()).unwrap())
-    };
-    let text = || {
-        chat_reply(
-            json!({"role":"assistant","content":"synthetic loopback done"}),
-            "stop",
-        )
-    };
-    // A reminder can receive a successful text response without a write.
-    if notices == 0 || !scenario.starts_with("act ") {
-        return text();
-    }
-    if let Some(updated) = result("fixture-progress-update") {
-        assert_eq!(updated["status"], "completed", "{updated}");
-        return text();
-    }
-    let (id, name, args) = if let Some(read) = result("fixture-progress-read") {
-        assert_eq!(read["status"], "completed", "{read}");
-        let view = &read["result"];
-        let document = Document {
-            next_actions: vec![format!("Synthetic report for {scenario}")],
-            ..Default::default()
-        };
-        (
-            "fixture-progress-update",
-            "progress_update",
-            json!({
-                "expected_revision":view["revision"], "source_digest":view["source_digest"],
-                "source_cutoff":view["source_cutoff"], "enabled":true, "document":document
-            }),
-        )
-    } else {
-        ("fixture-progress-read", "progress_get", json!({}))
-    };
+            .any(|tool| tool["function"]["name"] == "get_system_time"),
+        "missing get_system_time"
+    );
+    assert!(
+        !tools.iter().any(|tool| matches!(
+            tool["function"]["name"].as_str(),
+            Some("progress_get" | "progress_update" | "goal_get" | "goal_create" | "goal_update")
+        )),
+        "removed progress/goal tools must not be offered"
+    );
     chat_reply(
-        json!({"role":"assistant","tool_calls":[{"index":0,"id":id,"type":"function",
-        "function":{"name":name,"arguments":tool_arguments(name, args)}}]}),
-        "tool_calls",
+        json!({"role":"assistant","content":"synthetic loopback done"}),
+        "stop",
     )
 }
 
@@ -732,7 +699,7 @@ async fn run_reminder_fixture(
     session: &Value,
     round: usize,
     scenario: &str,
-) -> Value {
+) {
     client.success(Some(scope), "session.submit", json!({
         "session_id":session, "operation_id":Uuid::new_v4(), "text":format!("Fixture: {scenario}")
     })).await;
@@ -755,13 +722,6 @@ async fn run_reminder_fixture(
     })
     .await
     .unwrap_or_else(|_| panic!("fixture round not finished: {scenario}"));
-    client
-        .success(
-            Some(scope),
-            "session.progress.get",
-            json!({"session_id":session}),
-        )
-        .await
 }
 
 #[tokio::test]
@@ -792,14 +752,11 @@ async fn global_reminders_reach_existing_and_new_workers_and_preserve_model_auth
         .success(Some(&a), "harness.settings.get", json!({}))
         .await;
     assert_eq!(harness["reminders_managed"], true);
-    assert_eq!(
-        run_reminder_fixture(&mut cli, &a, &session, 1, "baseline").await["revision"],
-        0
-    );
+    run_reminder_fixture(&mut cli, &a, &session, 1, "baseline").await;
 
     let mut reminders = baseline["reminders"].clone();
     reminders["clock_notice_enabled"] = json!(false);
-    reminders["progress_reminder_rounds"] = json!(1);
+    reminders["clock_notice_interval_minutes"] = json!(15);
     let saved = cli
         .success(
             None,
@@ -811,27 +768,26 @@ async fn global_reminders_reach_existing_and_new_workers_and_preserve_model_auth
         .await;
     assert_eq!(saved["reminders_source"], "global");
     assert_eq!(saved["reminders"], reminders);
-    let ignored = run_reminder_fixture(&mut cli, &a, &session, 2, "ignore").await;
-    assert_eq!(ignored["revision"], 0);
-    assert!(ignored["summary"].is_null());
-    let report = run_reminder_fixture(&mut cli, &a, &session, 3, "act A").await;
-    assert_eq!(report["revision"], 1);
-    assert_eq!(report["summary"]["generated_by"]["kind"], "model");
     assert_eq!(
-        report["summary"]["document"]["next_actions"],
-        json!(["Synthetic report for act A"])
+        cli.success(Some(&a), "harness.settings.get", json!({}))
+            .await["reminders_managed"],
+        true
     );
+    run_reminder_fixture(&mut cli, &a, &session, 2, "disabled A").await;
 
     let b = cli
         .success(None, "workbench.add", json!({"directory":f.b}))
         .await["workspace"]["id"]
         .clone();
     let fresh_session = create_session(&mut cli, &b, Uuid::new_v4()).await;
-    let fresh = run_reminder_fixture(&mut cli, &b, &fresh_session, 1, "act B").await;
-    assert_eq!(fresh["revision"], 1);
-    assert_eq!(fresh["summary"]["generated_by"]["kind"], "model");
+    assert_eq!(
+        cli.success(Some(&b), "harness.settings.get", json!({}))
+            .await["reminders_managed"],
+        true
+    );
+    run_reminder_fixture(&mut cli, &b, &fresh_session, 1, "disabled B").await;
 
-    reminders["progress_reminder_enabled"] = json!(false);
+    reminders["clock_notice_enabled"] = json!(true);
     let disabled = cli
         .success(
             None,
@@ -841,10 +797,9 @@ async fn global_reminders_reach_existing_and_new_workers_and_preserve_model_auth
             }),
         )
         .await;
-    let after = run_reminder_fixture(&mut cli, &a, &session, 4, "disabled").await;
-    assert_eq!(after["summary"], report["summary"]);
-    // On the two follow-ups carrying the get/update results, the original
-    // reminder stays in history; another copy must not be injected.
+    assert_eq!(disabled["reminders_source"], "global");
+    assert_eq!(disabled["reminders"], reminders);
+    run_reminder_fixture(&mut cli, &a, &session, 3, "reenabled A").await;
     assert_eq!(
         model
             .requests
@@ -855,14 +810,9 @@ async fn global_reminders_reach_existing_and_new_workers_and_preserve_model_auth
             .collect::<Vec<_>>(),
         [
             ("baseline", 0),
-            ("ignore", 1),
-            ("act A", 1),
-            ("act A", 1),
-            ("act A", 1),
-            ("act B", 1),
-            ("act B", 1),
-            ("act B", 1),
-            ("disabled", 0),
+            ("disabled A", 0),
+            ("disabled B", 0),
+            ("reenabled A", 0),
         ]
     );
     drop(cli);

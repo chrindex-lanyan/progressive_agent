@@ -2085,6 +2085,7 @@ fn v4_snapshot(
             after_body_bytes: gate.after_body_bytes,
             before_estimate_tokens: gate.before_estimate_tokens,
             after_estimate_tokens: gate.after_estimate_tokens,
+            blackboard_hint: None,
         }),
     };
     if let Some(reason) = plan_skip_reason {

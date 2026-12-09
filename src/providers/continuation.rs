@@ -93,6 +93,7 @@ pub(crate) fn validate_response(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn bind_progress(
     message: &mut Value,
     config: &ProviderConfig,

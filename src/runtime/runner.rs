@@ -15,10 +15,6 @@ impl RuntimeService {
     }
 
     pub(super) fn kick(self: &Arc<Self>, session: Uuid) {
-        self.kick_with_goal(session, None);
-    }
-
-    pub(super) fn kick_with_goal(self: &Arc<Self>, session: Uuid, goal: Option<crate::goal::Goal>) {
         if !self.available() {
             return;
         }
@@ -37,9 +33,6 @@ impl RuntimeService {
                 || s.controls.user_stopped
                 || s.controls.budget_exhausted
                 || s.controls.needs_review
-                || goal.as_ref().is_some_and(|goal| {
-                    s.goal_armed != Some(goal.id) || s.noninteractive || s.team_read_only
-                })
             {
                 return;
             }
@@ -60,11 +53,7 @@ impl RuntimeService {
                 permits: HashMap::new(),
                 waiting: None,
                 question_waiting: None,
-                automatic_wake: goal.is_some(),
-                human_goal_authority: false,
-                goal_round: goal,
-                goal_admitted: false,
-                goal_touched: false,
+                automatic_wake: false,
                 wake: None,
                 attempted_inputs: HashSet::new(),
             });
@@ -123,43 +112,18 @@ impl RuntimeService {
         session: Uuid,
         run: Uuid,
         step: &mut Step,
-        at: String,
+        _at: String,
     ) -> Result<(), RpcError> {
-        let preserve_progress = crate::providers::continuation::enabled(&step.model.config);
         let sampled_at = step.clock["utc"]
             .as_str()
             .ok_or_else(|| problem("missing step clock timestamp"))?
             .to_owned();
         let sampled = sampled_at.clone();
         let settings = step.settings.clone();
-        let checkpoint_boundary = (step.model.capabilities.tools
-            && !self.session_team_read_only(session))
-        .then_some(crate::progress::CheckpointBoundary::Current);
-        let boundary = self
-            .db(move |s| {
-                s.main_boundary_progress_and_clock(
-                    session,
-                    at,
-                    preserve_progress,
-                    &sampled,
-                    &settings,
-                    checkpoint_boundary,
-                )
-            })
+        let clock_due = self
+            .db(move |s| s.main_boundary_clock_due(session, &sampled, &settings))
             .await?;
-        step.progress = boundary.progress;
-        if let Some(checkpoint) = boundary.checkpoint {
-            self.wait_control(session, run, step.id).await?;
-            self.append(
-                session,
-                crate::progress::REMINDER_EVENT,
-                json!({"run_id":run,"step_id":step.id,"injected_at":sampled_at,
-                    "requires_binding":true,"checkpoint":checkpoint,
-                    "message":checkpoint.message(&sampled_at)?}),
-            )
-            .await?;
-        }
-        if boundary.clock_due {
+        if clock_due {
             // Stage at this exact history position for budgeting and replay.
             // Only the bound successful main response makes it future history.
             self.wait_control(session, run, step.id).await?;
@@ -387,51 +351,9 @@ impl RuntimeService {
         {
             self.poison();
         }
-        let goal_controls_this_end = {
-            let c = self.lock();
-            c.sessions
-                .get(&session)
-                .and_then(|s| s.owner.as_ref().map(|owner| (s, owner)))
-                .is_some_and(|(s, owner)| {
-                    owner.run == run
-                        && (owner.goal_round.is_some()
-                            || owner.goal_touched
-                            || (s.goal_armed.is_some() && owner.human_goal_authority))
-                })
-        };
-        let spent_settled = !goal_controls_this_end
-            || !finish_committed
-            || !reconciliation_ok
-            || self.settle_spent_goal(session, run).await.is_ok();
-        let goal = if goal_controls_this_end
-            && spent_settled
-            && finish_committed
-            && reconciliation_ok
-            && status == "completed"
-            && natural_outcome == Some(TurnOutcome::NaturalCompleted)
-            && self.available()
-        {
-            match self.next_goal(session, run).await {
-                Ok(goal) => goal,
-                Err(_) => {
-                    self.disarm_goal(session);
-                    None
-                }
-            }
-        } else {
-            if goal_controls_this_end
-                && (status != "completed"
-                    || !spent_settled
-                    || !finish_committed
-                    || natural_outcome == Some(TurnOutcome::NonNaturalText))
-            {
-                self.disarm_goal(session);
-            }
-            None
-        };
         // Snapshot the owner counters before release, then release ownership
         // before making the single scheduling decision below.
-        let wake = if exists && reconciliation_ok && !goal_controls_this_end {
+        let wake = if exists && reconciliation_ok {
             match natural_outcome {
                 Some(TurnOutcome::NaturalCompleted) => self
                     .schedule_natural_wake(
@@ -457,18 +379,14 @@ impl RuntimeService {
                 .map(|owner| owner.attempted_inputs.clone())
                 .unwrap_or_default()
         };
-        let late_goal_request = {
+        {
             let mut c = self.lock();
             if let Some(s) = c.sessions.get_mut(&session)
                 && s.owner.as_ref().is_some_and(|o| o.run == run)
             {
-                s.owner.take().is_some_and(|owner| {
-                    owner.goal_touched || owner.human_goal_authority || owner.goal_round.is_some()
-                }) && s.goal_armed.is_some()
-            } else {
-                false
+                s.owner = None;
             }
-        };
+        }
         self.changed.notify_waiters();
         if let Ok(state) = self.state_window(session).await {
             self.emit("session.state", state);
@@ -514,20 +432,8 @@ impl RuntimeService {
                 let _ = self.wake_context_blocked_by_input(session, id).await;
             }
             self.kick(session);
-        } else if pending_inputs.is_empty() {
-            if goal.is_some()
-                || (late_goal_request
-                    && finish_committed
-                    && reconciliation_ok
-                    && status == "completed"
-                    && natural_outcome == Some(TurnOutcome::NaturalCompleted))
-            {
-                // A toolbar start racing the last owner release still gets
-                // one scheduling attempt, using the latest durable revision.
-                self.kick_idle_goal(session).await;
-            } else if wake.is_some() {
-                let _ = self.start_pending_wake(session).await;
-            }
+        } else if pending_inputs.is_empty() && wake.is_some() {
+            let _ = self.start_pending_wake(session).await;
         }
     }
 
@@ -651,7 +557,6 @@ impl RuntimeService {
             ))
         .then_some((s.failures, settings.tool_failure_help_threshold));
         let step = Step {
-            goal_available: !s.noninteractive,
             ssh_read: model.capabilities.tools
                 && self
                     .history_access
@@ -703,7 +608,6 @@ impl RuntimeService {
                     access
                         .available_for(session, crate::history_access::ReadTarget::SessionArtifacts)
                 }),
-            progress: None,
             instructions,
             instruction_scope_dirs,
             skills,
@@ -743,21 +647,14 @@ impl RuntimeService {
                     .extend(pending.iter().map(|input| input.id));
             }
         }
-        let (continuation, wake, goal_candidate) = {
+        let (continuation, wake) = {
             let mut c = self.lock();
             let s = c.sessions.get_mut(&session).unwrap();
             let v = s.continue_requested;
             s.continue_requested = false;
-            (
-                v,
-                s.owner.as_ref().and_then(|owner| owner.wake),
-                s.owner.as_ref().and_then(|owner| owner.goal_round.clone()),
-            )
+            (v, s.owner.as_ref().and_then(|owner| owner.wake))
         };
-        if goal_candidate.is_some() && !pending.is_empty() {
-            return Ok(TurnOutcome::NoWork);
-        }
-        if pending.is_empty() && !continuation && wake.is_none() && goal_candidate.is_none() {
+        if pending.is_empty() && !continuation && wake.is_none() {
             return Ok(TurnOutcome::NoWork);
         }
         // Metadata migration must precede SQL active-run admission. The first
@@ -774,7 +671,6 @@ impl RuntimeService {
         .await?;
         let mut empty = 0u32;
         let mut first_step = Some(first_step);
-        let mut goal_candidate = goal_candidate;
         loop {
             let mut step = match first_step.take() {
                 Some(step) => step,
@@ -837,12 +733,11 @@ impl RuntimeService {
                     }
                     if let Some(owner) = s.owner.as_mut() {
                         if !unattended {
-                            owner.automatic_wake = owner.goal_round.is_some();
+                            owner.automatic_wake = false;
                         } else if !has_team {
                             // Persist the unattended cap across subsequent steps,
                             // which reload live settings even without new inputs.
                             owner.automatic_wake = true;
-                            owner.human_goal_authority = false;
                         }
                     }
                     if unattended {
@@ -853,15 +748,7 @@ impl RuntimeService {
                     }
                 }
             }
-            if goal_candidate.is_some() && !inputs.is_empty() {
-                return Ok(TurnOutcome::NoWork);
-            }
             let has_direct_input = inputs.iter().any(|input| input.origin.is_direct());
-            let human_candidates = inputs
-                .iter()
-                .filter(|input| input.origin == crate::journal::InputOrigin::User)
-                .map(|input| input.id)
-                .collect::<Vec<_>>();
             let mut deferred_input_ids = HashSet::new();
             let mut first_deferred_error = None;
             let mut input_ids = Vec::new();
@@ -1083,12 +970,11 @@ impl RuntimeService {
             }
             #[cfg(test)]
             let continuation = matches!(&injection, WakeInjection::Ready(_));
-            let mut occurrence =
-                if matches!(&injection, WakeInjection::Ready(_)) || goal_candidate.is_some() {
-                    None
-                } else {
-                    self.inject_due_occurrence(session, run, &step).await?
-                };
+            let mut occurrence = if matches!(&injection, WakeInjection::Ready(_)) {
+                None
+            } else {
+                self.inject_due_occurrence(session, run, &step).await?
+            };
             if let Some(candidate) = occurrence.take() {
                 let allowed = {
                     let c = self.lock();
@@ -1149,18 +1035,6 @@ impl RuntimeService {
                 )
             } else {
                 (None, None)
-            };
-            let admitted_goal = if let Some(expected) = goal_candidate.take() {
-                if !step.model.capabilities.tools {
-                    self.disarm_goal(session);
-                    return Ok(TurnOutcome::NoWork);
-                }
-                let Some(goal) = self.admit_goal_round(session, run, &step, expected).await? else {
-                    return Ok(TurnOutcome::NoWork);
-                };
-                Some(goal)
-            } else {
-                None
             };
             self.freeze_main_boundary_context(session, run, &mut step, now())
                 .await?;
@@ -1229,44 +1103,7 @@ impl RuntimeService {
                 })
             };
             if pending_input && !blocked {
-                if let Some(admitted) = admitted_goal {
-                    let step = step.id;
-                    if let Some((_, event)) = self
-                        .db(move |store| {
-                            store.change_goal(
-                                session,
-                                Uuid::new_v4(),
-                                crate::storage::GoalChange::PreemptRound { admitted, step },
-                            )
-                        })
-                        .await?
-                    {
-                        self.emit("session.event", json!({"session_id":session,"event":event}));
-                    }
-                }
                 return Ok(TurnOutcome::NoWork);
-            }
-            if !human_candidates.is_empty() {
-                let human = self
-                    .db(move |s| {
-                        for input in human_candidates {
-                            if s.direct_goal_input(session, input)? {
-                                return Ok(true);
-                            }
-                        }
-                        Ok(false)
-                    })
-                    .await?;
-                if human
-                    && let Some(o) = self
-                        .lock()
-                        .sessions
-                        .get_mut(&session)
-                        .and_then(|s| s.owner.as_mut())
-                        .filter(|o| o.run == run && o.goal_round.is_none())
-                {
-                    o.human_goal_authority = true;
-                }
             }
             let mut completion = match self.model(session, run, &step, &snapshot).await {
                 Ok(completion) => completion,
@@ -1290,15 +1127,6 @@ impl RuntimeService {
                 }
                 Err(error) => return Err(error),
             };
-            if crate::providers::continuation::enabled(&step.model.config)
-                && let Some(frozen) = &step.progress
-            {
-                crate::providers::continuation::bind_progress(
-                    &mut completion.message, &step.model.config, &snapshot.1,
-                    &crate::progress::message(frozen)?,
-                ).map_err(|error| problem("provider continuation progress cannot be preserved")
-                    .with_data(json!({"reason":"provider_continuation_incompatible","provider_code":error.code()})))?;
-            }
             if crate::providers::continuation::enabled(&step.model.config)
                 && step.help_reminder.is_some()
             {

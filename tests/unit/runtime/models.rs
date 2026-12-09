@@ -89,10 +89,6 @@ async fn owned_step(runtime: &Arc<RuntimeService>, session: Uuid) -> (Uuid, Step
         waiting: None,
         question_waiting: None,
         automatic_wake: false,
-        human_goal_authority: false,
-        goal_round: None,
-        goal_admitted: false,
-        goal_touched: false,
         wake: None,
         attempted_inputs: HashSet::new(),
     });
@@ -984,13 +980,6 @@ async fn undelivered_periodic_notices_do_not_reset_cadence_after_reopening_stora
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.last(), Some(&accepted));
     assert!(!messages.contains(&rejected));
-    let reports: Vec<_> = messages
-        .iter()
-        .filter_map(|message| message["content"].as_str())
-        .filter(|text| text.contains("Periodic progress report."))
-        .collect();
-    assert_eq!(reports.len(), 1);
-    assert!(reports[0].contains("660 seconds elapsed"));
     assert_eq!(runtime.replay(session).await.unwrap()["replayable"], true);
 
     runtime
@@ -1049,26 +1038,17 @@ async fn undelivered_periodic_notices_do_not_reset_cadence_after_reopening_stora
             ids.insert(0, json!(orphan_id));
             let bound = crate::projection::delivered_periodic_notices(&legacy);
             assert!(bound.contains_key(&orphan_id) && bound.contains_key(&accepted_id));
-            let boundary = store.main_boundary_progress_and_clock(
+            let clock_due = store.main_boundary_clock_due(
                 session,
-                now(),
-                false,
                 "2030-01-01T00:20:59Z",
                 &RuntimeSettings {
                     clock_notice_interval_minutes: 10,
-                    progress_reminder_minutes: 10,
-                    progress_reminder_steps: 1,
                     ..Default::default()
                 },
-                Some(crate::progress::CheckpointBoundary::Current),
             )?;
             assert!(
-                !boundary.clock_due,
+                !clock_due,
                 "the successful notice advances the durable baseline"
-            );
-            assert!(
-                boundary.checkpoint.is_none(),
-                "elapsed time and steps reset together"
             );
             Ok(())
         })
@@ -2377,10 +2357,6 @@ anthropic_thinking = {{ type = "adaptive" }}
             waiting: None,
             question_waiting: None,
             automatic_wake: false,
-            human_goal_authority: false,
-            goal_round: None,
-            goal_admitted: false,
-            goal_touched: false,
             wake: None,
             attempted_inputs: HashSet::new(),
         });
@@ -2544,10 +2520,6 @@ responses_configuration_updates = true
             waiting: None,
             question_waiting: None,
             automatic_wake: false,
-            human_goal_authority: false,
-            goal_round: None,
-            goal_admitted: false,
-            goal_touched: false,
             wake: None,
             attempted_inputs: HashSet::new(),
         });

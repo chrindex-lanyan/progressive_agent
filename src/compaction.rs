@@ -736,6 +736,10 @@ pub struct PlanL2 {
     pub after_body_bytes: u64,
     pub before_estimate_tokens: u64,
     pub after_estimate_tokens: u64,
+    /// Optional 1-line post-compaction pointer reminder for an opt-in session
+    /// blackboard (present only when blackboard is enabled at L2 time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blackboard_hint: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -772,11 +776,23 @@ pub fn covered_digest(messages: &[PlanCoveredMessage]) -> Result<String, PlanErr
 /// Responses adapter, which accepts only assistant text here. Choose the shape
 /// at the trusted L2 producer from the frozen config, never from history text.
 pub fn l2_summary_message(text: &str, config: &crate::providers::chat::ProviderConfig) -> Value {
+    l2_summary_message_with_hint(text, None, config)
+}
+
+pub fn l2_summary_message_with_hint(
+    text: &str,
+    hint: Option<&str>,
+    config: &crate::providers::chat::ProviderConfig,
+) -> Value {
     use crate::providers::{chat::Profile, responses::continuation};
 
+    let content = match hint {
+        Some(line) => format!("{L2_SUMMARY_PREFIX}\n{text}\n\n{line}"),
+        None => format!("{L2_SUMMARY_PREFIX}\n{text}"),
+    };
     let mut message = json!({
         "role": "assistant",
-        "content": format!("{L2_SUMMARY_PREFIX}\n{text}"),
+        "content": content,
     });
     if config.profile != Profile::OpenAiResponses || continuation::enabled(config) {
         message["reasoning_content"] = json!(L2_SYNTHETIC_REASONING);
@@ -1369,12 +1385,13 @@ pub(crate) fn view_with_l2_summary(
     messages: &[Value],
     covered: usize,
     text: &str,
+    hint: Option<&str>,
     config: &crate::providers::chat::ProviderConfig,
 ) -> Vec<Value> {
     let tail = &messages[1 + covered..];
     let mut view = Vec::with_capacity(2 + tail.len());
     view.push(messages[0].clone());
-    view.push(l2_summary_message(text, config));
+    view.push(l2_summary_message_with_hint(text, hint, config));
     view.extend_from_slice(tail);
     view
 }
@@ -1411,7 +1428,10 @@ pub fn apply_l2_summary(
     }
     let text = std::str::from_utf8(summary).map_err(|_| PlanError::AssetMismatch)?;
     messages.drain(start + 1..end + 1);
-    messages.insert(start + 1, l2_summary_message(text, config));
+    messages.insert(
+        start + 1,
+        l2_summary_message_with_hint(text, l2.blackboard_hint.as_deref(), config),
+    );
     Ok(())
 }
 
@@ -2012,6 +2032,11 @@ fn validate_l2(plan: &Plan, l2: &PlanL2) -> Result<(), PlanError> {
         last_seq = seq;
     }
     if l2.insertion_index > 1_000_000 {
+        return Err(PlanError::InvalidPlan);
+    }
+    if let Some(hint) = &l2.blackboard_hint
+        && (hint.is_empty() || hint.len() > 256 || hint.chars().any(char::is_control))
+    {
         return Err(PlanError::InvalidPlan);
     }
     let mut protected = BTreeSet::new();

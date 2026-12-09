@@ -315,8 +315,6 @@ impl RuntimeService {
                 || super::ssh_tools::help_selected(&args)
                 || super::skills::help_selected(&args)
                 || super::questions::help_selected(&args)
-                || super::progress::help_selected(&args)
-                || super::goal_tools::help_selected(&args)
                 || super::recall_tools::help_selected(&args)
                 || super::history_tools::help_selected(&args)
                 || super::root_tools::help_selected(&args)
@@ -353,17 +351,6 @@ impl RuntimeService {
                     .await;
             }
             return super::recall_tools::call(self, session, run, step, slot, args).await;
-        }
-        if super::goal_tools::NAMES.contains(&slot.name.as_str()) {
-            if !step.goal_available {
-                return self
-                    .tool_rejection(session, slot, "unknown_tool", true)
-                    .await;
-            }
-            return super::goal_tools::call(self, session, run, step, slot, args).await;
-        }
-        if super::progress::NAMES.contains(&slot.name.as_str()) {
-            return super::progress::call(self, session, run, step, slot, args).await;
         }
         if matches!(slot.name.as_str(), "task.plan.get" | "task.plan.set") {
             // Plan tools are owned by RuntimeService and audited through the
@@ -851,7 +838,6 @@ impl RuntimeService {
                 &mut outcome,
                 &help_args,
                 read_only,
-                step.goal_available,
                 step.skills.available(),
                 step.settings.compaction.enabled,
                 super::history_tools::Visibility::current(self, session, step),

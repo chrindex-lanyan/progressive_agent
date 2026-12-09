@@ -63,6 +63,9 @@ pub(super) async fn call(
     let name = slot.name.clone();
     let offered = runtime
         .db(move |store| {
+            if !store.blackboard_mode(session)? {
+                return Ok(false);
+            }
             let Some(event) = store.event_status(session, snapshot)? else {
                 return Ok(false);
             };

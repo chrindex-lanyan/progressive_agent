@@ -8,7 +8,26 @@ pub(crate) const UPDATED_EVENT: &str = "blackboard.updated";
 #[derive(Debug, Serialize)]
 pub(crate) struct Blackboard {
     pub(crate) session_id: Uuid,
+    pub(crate) enabled: bool,
     pub(crate) entries: Vec<Entry>,
+}
+
+/// Format the 1-line post-compaction pointer reminder for an enabled blackboard.
+/// Never dumps note contents; reminds the model to call `blackboard_get` if needed.
+pub(crate) fn l2_compaction_hint(enabled: bool, note_count: usize) -> Option<String> {
+    if !enabled {
+        return None;
+    }
+    if note_count > 0 {
+        Some(format!(
+            "Blackboard: Session blackboard is enabled ({note_count} notes). Call blackboard_get if you need pinned constraints or document paths."
+        ))
+    } else {
+        Some(
+            "Blackboard: Session blackboard is enabled (empty). Call blackboard_put to pin key constraints or document paths across compactions."
+                .into(),
+        )
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]

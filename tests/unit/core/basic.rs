@@ -206,7 +206,19 @@ async fn blackboard_read_rpc_is_scoped_and_has_no_write_companion() {
     let args = json!({"session_id":session});
     assert_eq!(
         call(&a, owner, &ac, LIST, args.clone()).await["result"],
-        json!({"session_id":session,"entries":[{"key":"same key","text":"only A","revision":1}]})
+        json!({"session_id":session,"enabled":false,"entries":[{"key":"same key","text":"only A","revision":1}]})
+    );
+    assert_eq!(
+        call(&a, owner, &ac, "team.board.acquire", args.clone()).await["error"]["code"],
+        -32601
+    );
+    assert_eq!(
+        call(&a, owner, &ac, "session.goal.get", args.clone()).await["error"]["code"],
+        -32601
+    );
+    assert_eq!(
+        call(&a, owner, &ac, "session.progress.get", args.clone()).await["error"]["code"],
+        -32601
     );
     assert_eq!(
         call(&b, owner, &bc, LIST, args.clone()).await["error"]["code"],

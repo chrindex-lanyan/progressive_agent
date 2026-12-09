@@ -500,16 +500,6 @@ export function explainRunFailure(run, events) {
   }
   return run?.requests===0 ? '运行在发出模型请求前失败。Core 没有记录更具体的原因。' : '运行未完成。Core 没有记录更具体的原因。';
 }
-export function goalStatus(data) {
-  const goal=data?.goal;
-  if(!goal||!Number.isInteger(goal.rounds_started)||!Number.isInteger(goal.max_rounds))return null;
-  const labels={active:data.goal_armed?'续跑已启用':'待明确恢复',paused:'已暂停',blocked:'已阻塞',completed:'已完成',exhausted:'轮次用完'};
-  if(!Object.hasOwn(labels,goal.phase))return null;
-  const label='目标：'+labels[goal.phase]+' · '+goal.rounds_started+'/'+goal.max_rounds+' 轮';
-  const hint=goal.phase==='active'&&!data.goal_armed?'如需继续，请直接告诉模型继续此目标。':'';
-  const title=[goal.objective,goal.blocked_reason,hint].filter(Boolean).join('\n');
-  return {label,title,warning:goal.phase==='blocked'||goal.phase==='exhausted'};
-}
 const zonedMillis = value => {
   const match=typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.(\d{1,9}))?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
   // Date.parse truncates to milliseconds; the Core's durable time has microseconds.
@@ -1179,8 +1169,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       if(c.needs_review)chips.append(el(document,'span','badge is-warn','待确认结果'));
       if(e.life!=='active')chips.append(el(document,'span','badge'+(e.life==='deleted'?' is-error':''),lifecycleText(e.life)));
     }
-    const goal=goalStatus(d);
-    if(goal){const badge=el(document,'span','badge status-chip '+(goal.warning?'is-warn':''),goal.label);badge.title=goal.title;chips.append(badge);}
     chips.hidden=chips.children.length===0;
     const activity=selectedActivity(state),activityNode=$('activity-state');
     runActivity.render();

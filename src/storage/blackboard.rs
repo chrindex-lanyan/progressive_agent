@@ -36,9 +36,14 @@ impl Blackboard {
             .ok_or_else(|| storage_error("blackboard revision exhausted"))
     }
 
-    fn project(session_id: Uuid, history: &[JournalEvent]) -> Result<Self, RpcError> {
+    fn project(
+        session_id: Uuid,
+        enabled: bool,
+        history: &[JournalEvent],
+    ) -> Result<Self, RpcError> {
         let mut board = Self {
             session_id,
+            enabled,
             entries: Vec::new(),
         };
         for event in history.iter().filter(|e| e.kind == UPDATED_EVENT) {
@@ -60,9 +65,48 @@ impl Blackboard {
 }
 
 impl Storage {
+    pub fn blackboard_mode(&self, session: Uuid) -> Result<bool, RpcError> {
+        self.check_blackboard_visible(session)?;
+        self.db
+            .query_row(
+                "SELECT enabled FROM session_blackboard_modes WHERE session_id=?1",
+                [session.to_string()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map(|value| value.is_some_and(|v| v != 0))
+            .map_err(storage_error)
+    }
+
+    pub fn set_blackboard_mode(
+        &mut self,
+        session: Uuid,
+        enabled: bool,
+    ) -> Result<(bool, bool), RpcError> {
+        self.require_active(session)?;
+        let previous = self.blackboard_mode(session)?;
+        if previous == enabled {
+            return Ok((previous, enabled));
+        }
+        let result = (|| {
+            self.db
+                .execute(
+                    "INSERT INTO session_blackboard_modes(session_id,enabled) VALUES (?1,?2)
+                     ON CONFLICT(session_id) DO UPDATE SET enabled=excluded.enabled",
+                    params![session.to_string(), i64::from(enabled)],
+                )
+                .map_err(storage_error)?;
+            Ok((previous, enabled))
+        })();
+        self.business_result(result)
+    }
+
     pub(crate) fn observe_blackboard(&mut self, session: Uuid) -> Result<Blackboard, RpcError> {
         self.check_blackboard_visible(session)?;
-        self.with_live_observation(session, |_, history| Blackboard::project(session, history))
+        let enabled = self.blackboard_mode(session)?;
+        self.with_live_observation(session, |_, history| {
+            Blackboard::project(session, enabled, history)
+        })
     }
 
     fn check_blackboard_visible(&self, session: Uuid) -> Result<(), RpcError> {
@@ -74,8 +118,10 @@ impl Storage {
 
     pub(crate) fn blackboard(&self, session: Uuid) -> Result<Blackboard, RpcError> {
         self.check_blackboard_visible(session)?;
+        let enabled = self.blackboard_mode(session)?;
         Blackboard::project(
             session,
+            enabled,
             &self.verified_journal(session).map_err(storage_error)?,
         )
     }
@@ -90,7 +136,8 @@ impl Storage {
     ) -> Result<JournalEvent, RpcError> {
         self.require_active(session)?;
         let history = self.verified_journal(session).map_err(storage_error)?;
-        let board = Blackboard::project(session, &history)?;
+        let enabled = self.blackboard_mode(session)?;
+        let board = Blackboard::project(session, enabled, &history)?;
         if let Some(event) = history.iter().find(|e| e.event_id == operation) {
             if event.kind == UPDATED_EVENT
                 && event.payload["key"].as_str() == Some(key)
@@ -212,6 +259,7 @@ mod tests {
     fn quotas_apply_to_current_utf8_bytes_and_unique_keys() {
         let mut board = Blackboard {
             session_id: Uuid::new_v4(),
+            enabled: true,
             entries: Vec::new(),
         };
         let full = "é".repeat(MAX_BYTES / 2 - 1);

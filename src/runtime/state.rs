@@ -48,7 +48,6 @@ pub(super) struct Step {
     /// Read only from the workbench host and frozen for this step.
     pub(super) ai_approval: bool,
     pub(super) approval_only: bool,
-    pub(super) goal_available: bool,
     pub(super) document_sources: bool,
     /// Index for schema/transport checks, derived from the exact frozen set.
     pub(super) history_read: bool,
@@ -66,7 +65,6 @@ pub(super) struct Step {
     /// Oldest-to-newest effective observations after deterministic budget pruning.
     pub(super) instruction_scope_dirs: Vec<std::path::PathBuf>,
     pub(super) skills: super::skills::StepSkills,
-    pub(super) progress: Option<crate::progress::Frozen>,
 }
 pub(super) struct Waiting {
     pub(super) id: Uuid,
@@ -110,10 +108,6 @@ pub(super) struct Owner {
     pub(super) question_waiting: Option<QuestionWaiting>,
     /// Keeps unattended budgets after the wake itself is delivered.
     pub(super) automatic_wake: bool,
-    pub(super) human_goal_authority: bool,
-    pub(super) goal_round: Option<crate::goal::Goal>,
-    pub(super) goal_admitted: bool,
-    pub(super) goal_touched: bool,
     /// Set only for a self_stop continuation owner; the wake must be delivered
     /// or cancelled before this owner ends.
     pub(super) wake: Option<Uuid>,
@@ -156,7 +150,6 @@ pub(super) struct Session {
     pub(super) team_read_only: bool,
     /// Creation-time noninteractive sessions never wait for a human answer.
     pub(super) noninteractive: bool,
-    pub(super) goal_armed: Option<Uuid>,
     /// Serializes question answer/cancel with stop fencing for this session only.
     pub(super) question_gate: Arc<tokio::sync::Mutex<()>>,
     /// Number of committed events last validated against history. Warm hydrate
@@ -207,7 +200,6 @@ impl Session {
             control_pending: self.control_pending,
             stop: self.stop,
             stop_after: self.stop_after,
-            goal_armed: self.goal_armed,
         }
     }
 
@@ -220,7 +212,6 @@ impl Session {
         self.control_pending = state.control_pending;
         self.stop = state.stop;
         self.stop_after = state.stop_after;
-        self.goal_armed = state.goal_armed;
     }
 }
 
@@ -233,7 +224,6 @@ pub(super) struct ControlState {
     control_pending: bool,
     stop: Option<StopMode>,
     stop_after: Option<Uuid>,
-    goal_armed: Option<Uuid>,
 }
 
 /// Restores an unsettled control reservation when the writing future returns

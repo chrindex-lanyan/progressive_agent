@@ -1791,7 +1791,11 @@ fn apply_l2_context(
     messages.drain(start + 1..end + 1);
     messages.insert(
         start + 1,
-        crate::compaction::l2_summary_message(&text, config),
+        crate::compaction::l2_summary_message_with_hint(
+            &text,
+            l2.blackboard_hint.as_deref(),
+            config,
+        ),
     );
     Ok(())
 }

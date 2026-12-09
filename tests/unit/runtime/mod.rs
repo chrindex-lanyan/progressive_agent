@@ -5,10 +5,6 @@ mod bash_sandbox_core_tests;
 #[path = "job_notifications.rs"]
 mod job_notification_tests;
 
-#[path = "goal_management.rs"]
-mod goal_management_tests;
-#[path = "goal.rs"]
-mod goal_tests;
 use crate::providers::chat::Profile;
 use crate::tools::ToolSettings;
 use axum::{Json, Router, extract::State, response::IntoResponse, routing::post};
@@ -37,8 +33,6 @@ pub(super) mod image_tests;
 mod l2_fallback;
 #[path = "m3_combination.rs"]
 mod m3_combination_tests;
-#[path = "progress.rs"]
-mod progress_tests;
 #[path = "questions.rs"]
 mod question_tests;
 #[path = "recall.rs"]
@@ -190,8 +184,7 @@ fn h05_schema_budget_allowance_covers_serialized_tools_prompt_and_help() {
 fn schema_aligned_examples_use_required_wire_arguments() {
     let temp = tempfile::tempdir().unwrap();
     let host = crate::tools::ToolHost::new(temp.path(), ToolSettings::default()).unwrap();
-    let mut registry = host.definitions();
-    registry.extend(goal_tools::definitions());
+    let registry = host.definitions();
     let tools = wire_definitions(registry.clone());
     let system = prompts::compose_system("Example test", &json!({}), &tools);
     let mut tool = None;
@@ -610,10 +603,6 @@ async fn admission_owner(f: &Fixture) -> (Uuid, Step) {
         waiting: None,
         question_waiting: None,
         automatic_wake: false,
-        human_goal_authority: false,
-        goal_round: None,
-        goal_admitted: false,
-        goal_touched: false,
         wake: None,
         attempted_inputs: HashSet::new(),
     });
@@ -7603,10 +7592,6 @@ async fn pure_bad_only_returns_first_source_error_without_snapshot() {
         waiting: None,
         question_waiting: None,
         automatic_wake: false,
-        human_goal_authority: false,
-        goal_round: None,
-        goal_admitted: false,
-        goal_touched: false,
         wake: None,
         attempted_inputs: HashSet::new(),
     });
@@ -7837,10 +7822,6 @@ async fn pure_bad_only_returns_first_not_found_from_team_message() {
         waiting: None,
         question_waiting: None,
         automatic_wake: false,
-        human_goal_authority: false,
-        goal_round: None,
-        goal_admitted: false,
-        goal_touched: false,
         wake: None,
         attempted_inputs: HashSet::new(),
     });
@@ -8748,10 +8729,6 @@ async fn auto_approval_succeeds_and_replays_on_thinking_enabled_profiles() {
             waiting: None,
             question_waiting: None,
             automatic_wake: false,
-            human_goal_authority: false,
-            goal_round: None,
-            goal_admitted: false,
-            goal_touched: false,
             wake: None,
             attempted_inputs: HashSet::new(),
         });
@@ -8897,10 +8874,6 @@ async fn auto_approval_succeeds_and_replays_on_thinking_enabled_profiles() {
             waiting: None,
             question_waiting: None,
             automatic_wake: false,
-            human_goal_authority: false,
-            goal_round: None,
-            goal_admitted: false,
-            goal_touched: false,
             wake: None,
             attempted_inputs: HashSet::new(),
         });
@@ -9223,10 +9196,6 @@ default_thinking_level = "medium"
             waiting: None,
             question_waiting: None,
             automatic_wake: false,
-            human_goal_authority: false,
-            goal_round: None,
-            goal_admitted: false,
-            goal_touched: false,
             wake: None,
             attempted_inputs: HashSet::new(),
         });

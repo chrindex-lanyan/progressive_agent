@@ -48,7 +48,6 @@ export function teamCompletionWakeStatus(state, data) {
 export function createTeamView(state, {rpc, onStatus = (value, kind) => status('settings-team-status', value, kind), onUnauthorized, onObservationPage, onMembersLoaded, clock = globalThis} = {}) {
   let data = null, messages = [], messagesError = '', loaded = false, busy = null, sequence = 0, sessionId = null;
   let activeAction = null, renderedReadOnly = false;
-  let boardCursors = [null], historyCursors = [null], historyKey = null, nextHistoryCursor = null;
   let scope = null;
   const captureScope = () => ({epoch:state.epoch, connection:state.connectionEpoch, workspace:state.workspaceId, authenticated:state.authenticated});
   const scopeCurrent = () => scope !== null && scope.epoch === state.epoch
@@ -109,11 +108,6 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   }
   function clearSessionResults() {
     activeAction = null;
-    boardCursors = [null]; historyCursors = [null]; historyKey = null; nextHistoryCursor = null;
-    setValue('settings-team-board-key', '');
-    for (const id of ['settings-team-board-history-result']) {
-      setText(id, ''); setHidden(id, true);
-    }
     setStatus('');
   }
   function value(id) { return text($(id)?.value); }
@@ -122,7 +116,6 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   function setHidden(id, hidden) { const node = $(id); if (node) node.hidden = !!hidden; }
   function members() { return Array.isArray(data?.members) ? data.members : []; }
   function memberName(id) { const found = members().find(m => m.id === id); return found ? found.name : shortId(id); }
-  function boardPagesReady() { return state.capabilities?.has?.('team.board.pages') === true; }
   function completionReadReady() { return state.capabilities?.has?.(TEAM_COMPLETION_LIST) === true; }
 
   function toolsEnabled() { return teamToolsEnabled(state, data); }
@@ -445,40 +438,6 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     if (completionRefresh) { completionRefresh.hidden = !completionReadReady(); completionRefresh.disabled = !!completionBusy || !completionReadReady(); }
     renderActivityTools();
   }
-  function renderBoard() {
-    const list = $('settings-team-board'); if (!list) return;
-    list.replaceChildren();
-    const entries = Array.isArray(data?.board?.entries) ? data.board.entries : [];
-    const locks = Array.isArray(data?.board?.locks) ? data.board.locks : [];
-    const nextKey = data?.board?.next_key;
-    if (!entries.length && !locks.length && nextKey !== '') list.append(el(document, 'li', 'empty', '[空]'));
-    for (const entry of entries) {
-      const li = el(document, 'li', 'card settings-team-board-entry');
-      li.append(el(document, 'strong', '', entry.key));
-      li.append(el(document, 'p', 'hint', 'v' + entry.revision + ' · ' + (formatLocalTime(entry.updated_at) ?? '—')));
-      if (entry.text) li.append(el(document, 'p', '', entry.text));
-      if (entry.relative_link) li.append(el(document, 'p', 'hint', 'link：' + entry.relative_link));
-      list.append(li);
-    }
-    for (const lock of locks) {
-      const li = el(document, 'li', 'card settings-team-board-lock');
-      li.append(el(document, 'strong', '', '锁：' + lock.key));
-      li.append(el(document, 'p', 'hint', (lock.owner_member_id ? memberName(lock.owner_member_id) : '—') + ' · 至 ' + (formatLocalTime(lock.expires_at) ?? '—')));
-      list.append(li);
-    }
-    if ((boardCursors.length > 1 || typeof nextKey === 'string') && state.capabilities?.has?.('team.board.list')) {
-      const row = el(document, 'li', 'actions');
-      if (boardCursors.length > 1) row.append(pageButton('settings-team-board-previous','上一页条目与锁', () => boardPage(true)));
-      if (typeof nextKey === 'string') row.append(pageButton('settings-team-board-next', nextKey === '' ? '查看黑板第一页' : '下一页条目与锁', () => boardPage(false)));
-      list.append(row);
-    }
-  }
-  function pageButton(id, label, action) {
-    const button = el(document, 'button', '', label);
-    button.id = id; button.type = 'button'; button.disabled = !!busy;
-    button.onclick = () => void action();
-    return button;
-  }
   function own(object, key) { return plain(object) && Object.hasOwn(object, key); }
   function renderMetrics() {
     if (!data) {
@@ -571,23 +530,15 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const id = state.session?.id ?? null;
     setText('settings-team-session', renderedReadOnly ? '只读' : '');
     setHidden('settings-team-session', !renderedReadOnly);
-    renderMode(); renderMembers(); renderMessages(); renderActivity(); renderBoard();
+    renderMode(); renderMembers(); renderMessages(); renderActivity();
     renderCapabilities();
-    const historyPages = $('settings-team-board-history-pages');
-    if (historyPages) {
-      historyPages.replaceChildren();
-      if (historyCursors.length > 1) historyPages.append(pageButton('settings-team-board-history-previous', '上一页历史', () => boardHistory(true)));
-    }
-    setText('settings-team-board-history', nextHistoryCursor !== null && historyKey === value('settings-team-board-key').trim() ? '下一页历史' : '查看历史');
-    for (const buttonId of ['settings-team-board-history', 'settings-team-refresh']) {
-      const button = $(buttonId); if (button) button.disabled = !id || !!busy || (buttonId === 'settings-team-board-history' && !state.capabilities?.has?.('team.board.history'));
-    }
+    const refreshButton = $('settings-team-refresh');
+    if (refreshButton) refreshButton.disabled = !id || !!busy;
   }
   function apply(view) {
     // Personal tasks are read exclusively via session.plan.get, not the team snapshot.
     const {plan, ...team} = view;
     data = team;
-    boardCursors = [null];
     loaded = true;
     render();
   }
@@ -676,7 +627,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     if (!preserveStatus) setStatus('加载中…');
     const request = ++sequence;
     try {
-      const view = await rpc.call('team.get', boardPagesReady() ? {session_id:id, board_window:true} : {session_id:id});
+      const view = await rpc.call('team.get', {session_id:id});
       if (!current(request, id)) return false;
       if (!plain(view) || view.session_id !== id) throw new Error('team.get 响应的 session_id 与请求不一致');
       let nextActivity = null, nextActivityError = '';
@@ -713,46 +664,6 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   async function refresh() { return load(); }
   function messageMember(id) {
     return members().find(member => member.id === id) ?? null;
-  }
-  async function boardPage(previous) {
-    const id = state.session?.id;
-    const cursor = previous ? boardCursors.at(-2) : data?.board?.next_key;
-    if (!id || busy || (previous ? boardCursors.length < 2 : typeof cursor !== 'string')) return;
-    const params = {session_id:id};
-    if (cursor !== null || boardPagesReady()) params.after_key = cursor ?? '';
-    const action = beginAction(id);
-    busy = 'board'; render();
-    try {
-      const board = await rpc.call('team.board.list', params);
-      if (!currentAction(action)) return;
-      if (previous) boardCursors.pop(); else if (cursor !== '') boardCursors.push(cursor);
-      data = {...data, board};
-      setStatus('已读取黑板。', 'is-ok');
-    } catch (error) { if (currentAction(action)) setStatus(humanizeError(error).slice(0,700), 'is-error'); }
-    finally { finishAction(action); }
-  }
-  async function boardHistory(previous = false) {
-    const id = state.session?.id, key = value('settings-team-board-key').trim();
-    if (!id || busy || !state.capabilities?.has?.('team.board.history')) return;
-    if (!key) { setStatus('查看黑板历史需要 key。', 'is-error'); return; }
-    const trail = historyCursors;
-    if (previous && (key !== historyKey || trail.length < 2)) return;
-    const cursor = previous ? trail.at(-2) : key === historyKey ? nextHistoryCursor : null;
-    const params = {session_id:id, key};
-    if (cursor !== null || boardPagesReady()) params.after_revision = cursor?.revision ?? 0;
-    if (cursor?.id) params.after_id = cursor.id;
-    const action = beginAction(id);
-    busy = 'board'; render(); setStatus('正在读取黑板历史…');
-    try {
-      const result = await rpc.call('team.board.history', params);
-      if (!currentAction(action) || historyCursors !== trail || key !== value('settings-team-board-key').trim()) return;
-      if (previous) trail.pop(); else if (cursor !== null) trail.push(cursor); else historyCursors = [null];
-      historyKey = key; nextHistoryCursor = result?.next_revision == null ? null : {revision:result.next_revision,id:result.next_id};
-      const out = $('settings-team-board-history-result');
-      if (out) { out.hidden = false; out.textContent = json(Array.isArray(result) ? result : result.revisions); }
-      setStatus('已读取黑板历史。', 'is-ok');
-    } catch (error) { if (currentAction(action) && historyCursors === trail) setStatus(humanizeError(error).slice(0,700), 'is-error'); }
-    finally { finishAction(action); }
   }
   function syncSession(active = false) {
     observer.sync();
@@ -799,11 +710,6 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   $('settings-team-completion-refresh') && ($('settings-team-completion-refresh').onclick = () => void loadCompletion());
   $('settings-team-refresh') && ($('settings-team-refresh').onclick = () => void refresh());
   if ($('settings-team-mode')) $('settings-team-mode').onchange = () => void changeMode();
-  if ($('settings-team-board-key')) $('settings-team-board-key').oninput = () => {
-    historyCursors = [null]; historyKey = null; nextHistoryCursor = null;
-    setHidden('settings-team-board-history-result', true); render();
-  };
-  $('settings-team-board-history') && ($('settings-team-board-history').onclick = () => void boardHistory());
   function openObservation(member, before) {
     if (!members().some(item => item.id === member && observable(item))) return false;
     void observer.open(member, members(), before);

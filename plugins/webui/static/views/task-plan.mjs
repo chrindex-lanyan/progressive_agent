@@ -153,13 +153,26 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
 
 // Independent of the personal plan and of optional Team functionality.
 export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=globalThis.document}) {
-  const method='session.blackboard.list', panel=doc.getElementById('blackboard-panel');
+  const method='session.blackboard.list', setMethod='session.blackboard.set';
+  const panel=doc.getElementById('blackboard-panel'), toggle=doc.getElementById('blackboard-enabled');
   const list=doc.getElementById('blackboard-entries'), status=doc.getElementById('blackboard-status');
   const removed=()=>state.data?.metadata?.lifecycle==='deleted' ||
     (state.sessionLifecycleRevocation?.lifecycle==='deleted' && currentSession(state,state.sessionLifecycleRevocation));
+  const archived=()=>state.data?.metadata?.lifecycle==='archived' ||
+    (state.sessionLifecycleRevocation?.lifecycle==='archived' && currentSession(state,state.sessionLifecycleRevocation));
   const available=()=>!!(state.authenticated && state.session?.id && state.capabilities.has(method) && !removed());
-  const key=()=>JSON.stringify([available(),state.workspaceId,state.session?.id,state.epoch,state.connectionEpoch]);
-  let scope, request, pending=false;
+  const canToggle=()=>available() && state.capabilities.has(setMethod) && !archived();
+  const key=()=>JSON.stringify([available(),canToggle(),state.workspaceId,state.session?.id,state.epoch,state.connectionEpoch]);
+  let scope, request, pending=false, enabled=false, entryCount=0, saving=false;
+  function statusSummary() {
+    if (!enabled) return entryCount ? '未启用 · 已有 ' + entryCount + ' 项' : '未启用';
+    return entryCount ? '共 ' + entryCount + ' 项' : '[空]';
+  }
+  function syncToggle() {
+    if (!toggle) return;
+    toggle.checked=enabled;
+    toggle.disabled=saving || !canToggle();
+  }
   async function read() {
     if(request){pending=true;return;}
     const id=state.session.id, controller=new AbortController(); request=controller;
@@ -169,26 +182,47 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
       if(!current())return;
       if(result?.session_id!==id || !Array.isArray(result.entries) || result.entries.length>64 ||
         !result.entries.every(e=>typeof e?.key==='string' && typeof e.text==='string' && Number.isSafeInteger(e.revision)))throw Error('invalid board');
+      enabled=result.enabled===true;
       const entries=[...result.entries].sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0);
+      entryCount=entries.length;
       list.replaceChildren(...entries.map(({key,text,revision})=>{
         const card=el(doc,'li','card task-plan-item');
         card.title='修订 '+revision;card.append(el(doc,'strong','',key),el(doc,'p','task-plan-detail',text));
         return card;
       }));
-      status.textContent=entries.length?'共 '+entries.length+' 项':'[空]';
+      syncToggle();
+      status.textContent=statusSummary();
     } catch(error) {
       if(!current())return;
-      list.replaceChildren();status.textContent='当前无法读取会话大黑板。';
+      list.replaceChildren();entryCount=0;syncToggle();status.textContent='当前无法读取会话大黑板。';
       if([401,403,404].includes(error?.status))pending=false;
       if(error?.status===401)onUnauthorized?.(error);
     } finally {
       if(current()){request=null;if(pending){pending=false;void read();}}
     }
   }
+  async function changeMode() {
+    if (!toggle || saving || !canToggle()) return;
+    const id=state.session.id, captured=scope, target=!!toggle.checked;
+    saving=true; syncToggle();
+    try {
+      const result=await rpc.call(setMethod,{session_id:id,enabled:target});
+      if (key()!==captured) return;
+      enabled=result?.enabled===true;
+      status.textContent=statusSummary();
+    } catch(error) {
+      if (key()!==captured) return;
+      if (error?.status===401) onUnauthorized?.(error);
+      status.textContent='切换大黑板状态失败。';
+    } finally {
+      if (key()===captured) { saving=false; syncToggle(); }
+    }
+  }
+  if (toggle) toggle.onchange=()=>void changeMode();
   function sync() {
     const next=key();if(next===scope)return;
-    scope=next;request?.abort();request=null;pending=false;
-    panel.hidden=!available();list.replaceChildren();status.textContent=panel.hidden?'':'正在读取会话大黑板…';
+    scope=next;request?.abort();request=null;pending=false;saving=false;enabled=false;entryCount=0;
+    panel.hidden=!available();list.replaceChildren();syncToggle();status.textContent=panel.hidden?'':'正在读取会话大黑板…';
     if(!panel.hidden)return read();
   }
   function invalidate(){if(key()!==scope)return sync();if(available())return read();}

@@ -587,42 +587,11 @@ async fn member_invoke_makes_exactly_one_provider_call_and_persists_history() {
         )
         .await
         .unwrap();
-    let lock = fixture
-        .call(
-            "team.board.acquire",
-            json!({"session_id":session,"key":"finding","owner_member_id":beta}),
-        )
-        .await
-        .unwrap();
-    let entry = fixture
-        .call(
-            "team.board.put",
-            json!({
-                "session_id":session,
-                "key":"finding",
-                "expected_revision":0,
-                "text":"team conclusion",
-                "lock_token":lock["lock_token"],
-                "member_id":beta
-            }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(entry["revision"], 1);
-    let history = fixture
-        .call(
-            "team.board.history",
-            json!({"session_id":session,"key":"finding"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(history.as_array().unwrap().len(), 1);
     let full = fixture
         .call("team.get", json!({"session_id":session}))
         .await
         .unwrap();
     assert_eq!(full["tasks"].as_array().unwrap().len(), 2);
-    assert_eq!(full["board"]["entries"].as_array().unwrap().len(), 1);
     assert_eq!(full["plan"]["revision"], 0);
     assert_eq!(full["capabilities"]["single_turn"], true);
     assert_eq!(full["capabilities"]["queue_stealing"], false);

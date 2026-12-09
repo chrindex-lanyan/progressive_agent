@@ -36,7 +36,7 @@ use crate::wire::{CONFLICT, NOT_FOUND, RpcError, STORAGE_ERROR};
 
 // Journal format is independent of SQLite migrations; v1/v2 events stay unchanged.
 pub const SCHEMA_VERSION: u32 = 2;
-pub const DATABASE_SCHEMA_VERSION: u32 = 38;
+pub const DATABASE_SCHEMA_VERSION: u32 = 39;
 /// v36 durable member delivery queue. A row exists only for an already persisted
 /// leader/operator message addressed to a worker; binding to a run and injection
 /// into a request are separate facts.
@@ -266,11 +266,8 @@ pub(crate) type StateHistory = (Vec<JournalEvent>, Vec<JournalEvent>);
 mod lifecycle;
 mod workspaces;
 pub(crate) use workspaces::WorkspaceActionArgs;
-mod goal;
 mod open;
 mod plan;
-mod progress;
-pub(crate) use goal::GoalChange;
 mod questions;
 mod recall;
 mod session_search;

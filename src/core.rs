@@ -2633,12 +2633,6 @@ impl Core {
                     "team.message.list",
                     "team.task.save",
                     "team.task.list",
-                    "team.board.list",
-                    "team.board.pages",
-                    "team.board.acquire",
-                    "team.board.put",
-                    "team.board.release",
-                    "team.board.history",
                     "session.blackboard.list",
                     "session.plan.get",
                     "tasknode.list",
@@ -2647,6 +2641,7 @@ impl Core {
                 if operator {
                     capabilities.extend([
                         "team.mode.set",
+                        "session.blackboard.set",
                         "tool.verification.acknowledge",
                         "session.disk_usage",
                         document_uploads::SOURCE,
@@ -2711,8 +2706,6 @@ impl Core {
                         }
                     }
                     capabilities.extend(crate::runtime::AUTOMATION_CAPABILITIES);
-                    capabilities.extend(crate::runtime::PROGRESS_CAPABILITIES);
-                    capabilities.extend(crate::runtime::goal_management::CAPABILITIES);
                     capabilities.push("session.thinking.set");
                     capabilities.push("session.settings.live");
                     capabilities.push("provider.models.discover");
@@ -3978,81 +3971,6 @@ impl Core {
                     .await?;
                 serde_json::to_value(tasks).map_err(|_| internal())
             }
-            "team.board.list" => {
-                let args: BoardList = object(params)?;
-                let legacy_bytes = board_result_limit(request_id)?;
-                let board = self
-                    .with_store(move |store| {
-                        store.board_page_with_limit(
-                            args.session_id,
-                            args.after_key.as_deref(),
-                            legacy_bytes,
-                        )
-                    })
-                    .await?;
-                serde_json::to_value(board).map_err(|_| internal())
-            }
-            "team.board.acquire" => {
-                let args: AcquireBoardLock = object(params)?;
-                let lock = self
-                    .with_store(move |store| {
-                        store.acquire_board_lock(
-                            args.session_id,
-                            &args.key,
-                            args.owner_member_id,
-                            args.ttl_ms,
-                        )
-                    })
-                    .await?;
-                serde_json::to_value(lock).map_err(|_| internal())
-            }
-            "team.board.put" => {
-                let args: PutBoardEntry = object(params)?;
-                let entry = self
-                    .with_store(move |store| {
-                        store.put_board_entry(
-                            args.session_id,
-                            &args.key,
-                            args.expected_revision,
-                            args.text.as_deref(),
-                            args.relative_link.as_deref(),
-                            args.lock_token,
-                            args.member_id,
-                        )
-                    })
-                    .await?;
-                serde_json::to_value(entry).map_err(|_| internal())
-            }
-            "team.board.release" => {
-                let args: ReleaseBoardLock = object(params)?;
-                let lock = self
-                    .with_store(move |store| {
-                        store.release_board_lock(args.session_id, &args.key, args.lock_token)
-                    })
-                    .await?;
-                serde_json::to_value(lock).map_err(|_| internal())
-            }
-            "team.board.history" => {
-                let args: BoardHistoryRef = object(params)?;
-                let legacy_bytes = board_result_limit(request_id)?;
-                self.with_store(move |store| {
-                    let page = store.board_history_with_limit(
-                        args.session_id,
-                        &args.key,
-                        args.after_revision,
-                        args.after_id,
-                        legacy_bytes,
-                    )?;
-                    if args.after_revision.is_some() || page.next_revision.is_some() {
-                        serde_json::to_value(page)
-                    } else {
-                        // Keep the original array response for a complete first page.
-                        serde_json::to_value(page.revisions)
-                    }
-                    .map_err(|_| internal())
-                })
-                .await
-            }
             "tasknode.reminder.configure" => {
                 let args: ConfigureReminder = object(params)?;
                 let plan = self
@@ -4072,6 +3990,37 @@ impl Core {
                     .with_store(move |store| store.observe_blackboard(args.session_id))
                     .await?;
                 serde_json::to_value(board).map_err(|_| internal())
+            }
+            "session.blackboard.set" => {
+                if !operator {
+                    return Err(RpcError::new(
+                        wire::NOT_READY,
+                        "blackboard mode requires an operator ingress",
+                    ));
+                }
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct SetBlackboardMode {
+                    session_id: Uuid,
+                    enabled: bool,
+                }
+                let args: SetBlackboardMode = object(params)?;
+                let (previous, enabled) = self
+                    .with_store(move |store| {
+                        store.set_blackboard_mode(args.session_id, args.enabled)
+                    })
+                    .await?;
+                if previous != enabled {
+                    let _ = self.events.send(wire::notification(
+                        "session.blackboard.changed",
+                        json!({"session_id": args.session_id, "enabled": enabled}),
+                    ));
+                }
+                Ok(json!({
+                    "session_id": args.session_id,
+                    "enabled": enabled,
+                    "changed": previous != enabled,
+                }))
             }
             "tasknode.list" | "session.plan.get" => {
                 let args: SessionId = object(params)?;
@@ -4560,89 +4509,6 @@ impl Core {
                         Err(error)
                     }
                 }
-            }
-            "session.goal.get" => {
-                let args: SessionId = object(params)?;
-                self.runtime()?.session_goal(args.session_id).await
-            }
-            "session.goal.create" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct CreateGoal {
-                    session_id: Uuid,
-                    objective: String,
-                    max_rounds: Option<u32>,
-                }
-                let args: CreateGoal = object(params)?;
-                self.runtime()?
-                    .manage_session_goal(
-                        args.session_id,
-                        crate::storage::GoalChange::Create(crate::goal::Create {
-                            objective: args.objective,
-                            max_rounds: args.max_rounds,
-                        }),
-                    )
-                    .await
-            }
-            "session.goal.update" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct UpdateGoal {
-                    session_id: Uuid,
-                    goal_id: Uuid,
-                    revision: u64,
-                    action: crate::goal::Action,
-                    objective: Option<String>,
-                    max_rounds: Option<u32>,
-                }
-                let args: UpdateGoal = object(params)?;
-                self.runtime()?
-                    .manage_session_goal(
-                        args.session_id,
-                        crate::storage::GoalChange::Update(crate::goal::Update {
-                            goal_id: args.goal_id,
-                            revision: args.revision,
-                            action: args.action,
-                            objective: args.objective,
-                            max_rounds: args.max_rounds,
-                            blocked_reason: None,
-                        }),
-                    )
-                    .await
-            }
-            "session.progress.get" => {
-                let args: SessionId = object(params)?;
-                self.runtime()?.progress(args.session_id).await
-            }
-            "session.progress.history" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Page {
-                    session_id: Uuid,
-                    before_revision: Option<u64>,
-                    limit: Option<usize>,
-                }
-                let args: Page = object(params)?;
-                self.runtime()?
-                    .progress_history(
-                        args.session_id,
-                        args.before_revision,
-                        args.limit.unwrap_or(8),
-                    )
-                    .await
-            }
-            "session.progress.save" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Save {
-                    session_id: Uuid,
-                    operation_id: Uuid,
-                    update: crate::progress::Update,
-                }
-                let args: Save = object(params)?;
-                self.runtime()?
-                    .save_progress(args.session_id, args.operation_id, args.update)
-                    .await
             }
             "automation.list" => {
                 let args: SessionId = object(params)?;
@@ -5407,41 +5273,6 @@ fn save_team_task_args(
     let expected_revision = expected_revision.or(task.revision);
     Ok((session_id, task, expected_revision))
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AcquireBoardLock {
-    session_id: Uuid,
-    #[serde(alias = "entry")]
-    key: String,
-    #[serde(default, alias = "member_id")]
-    owner_member_id: Option<Uuid>,
-    #[serde(default)]
-    ttl_ms: Option<u64>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PutBoardEntry {
-    session_id: Uuid,
-    #[serde(alias = "entry")]
-    key: String,
-    #[serde(default)]
-    expected_revision: u64,
-    #[serde(default, alias = "value")]
-    text: Option<String>,
-    #[serde(default, alias = "link")]
-    relative_link: Option<String>,
-    lock_token: Uuid,
-    #[serde(default, alias = "owner_member_id")]
-    member_id: Option<Uuid>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReleaseBoardLock {
-    session_id: Uuid,
-    #[serde(alias = "entry")]
-    key: String,
-    lock_token: Uuid,
-}
 fn board_result_limit(request_id: Option<&Value>) -> Result<usize, RpcError> {
     // The saved payload must fit alongside the caller's original JSON-RPC ID.
     let id_bytes = serde_json::to_vec(request_id.unwrap_or(&Value::Null))
@@ -5457,21 +5288,6 @@ struct TeamGet {
     session_id: Uuid,
     #[serde(default)]
     board_window: bool,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BoardList {
-    session_id: Uuid,
-    after_key: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BoardHistoryRef {
-    session_id: Uuid,
-    #[serde(alias = "entry")]
-    key: String,
-    after_revision: Option<u64>,
-    after_id: Option<Uuid>,
 }
 #[cfg(test)]
 #[path = "../tests/unit/core/basic.rs"]
@@ -5507,9 +5323,6 @@ mod user_command_tests;
 #[cfg(test)]
 #[path = "../tests/unit/core/automations.rs"]
 mod automation_tests;
-#[cfg(test)]
-#[path = "../tests/unit/core/progress.rs"]
-mod progress_tests;
 #[cfg(test)]
 #[path = "../tests/unit/core/questions.rs"]
 mod question_tests;

@@ -21,8 +21,6 @@ mod session_artifact_tests;
 mod automation_tests;
 #[path = "images.rs"]
 mod image_tests;
-#[path = "progress.rs"]
-mod progress_tests;
 #[path = "questions.rs"]
 mod question_tests;
 

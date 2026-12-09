@@ -341,10 +341,6 @@ impl RuntimeService {
                         waiting: None,
                         question_waiting: None,
                         automatic_wake: true,
-                        human_goal_authority: false,
-                        goal_round: None,
-                        goal_admitted: false,
-                        goal_touched: false,
                         wake: Some(wake.id),
                         attempted_inputs: HashSet::new(),
                     });

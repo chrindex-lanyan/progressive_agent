@@ -10,8 +10,6 @@ use std::path::PathBuf;
 use std::thread::sleep;
 use std::time::Duration;
 use uuid::Uuid;
-#[path = "support/team_board_measurement.rs"]
-mod board_measurement;
 #[path = "support/legacy_schema.rs"]
 mod legacy_schema;
 

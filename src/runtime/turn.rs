@@ -293,11 +293,6 @@ impl RuntimeService {
         }
         registry.extend(super::plan_tools::definitions());
         registry.extend(super::questions::definitions());
-        // Periodic progress tools retired; keep storage/replay for historical sessions.
-        if step.goal_available {
-            registry.extend(super::goal_tools::definitions());
-            super::extend_help_names(&mut registry, &super::goal_tools::NAMES);
-        }
         if step.settings.compaction.enabled {
             registry.extend(super::recall_tools::definitions());
         }
@@ -434,7 +429,13 @@ impl RuntimeService {
         // that predates them. New chains freeze their own main registry.
         // Stateless `subagent.run` is retired; multi-agent work runs strictly
         // through session Team mode tools.
-        if !read_only && !step.approval_only && step.model.capabilities.tools {
+        let blackboard_enabled =
+            if !read_only && !step.approval_only && step.model.capabilities.tools {
+                self.db(move |store| store.blackboard_mode(session)).await?
+            } else {
+                false
+            };
+        if blackboard_enabled {
             for (name, definition) in [
                 (
                     blackboard_tools::GET,
@@ -869,15 +870,9 @@ impl RuntimeService {
             .map(|record| record.input_message())
             .transpose()?
             .flatten();
-        let progress = step
-            .progress
-            .as_ref()
-            .map(crate::progress::message)
-            .transpose()?;
         // These request-only messages count towards the gate. Restore the history
         // before propagating an encoding error or planning a compression range.
         let history_len = messages.len();
-        messages.extend(progress);
         messages.extend(failure_input);
         messages.extend_from_slice(auxiliary);
         let measured = Self::build_body(step, messages, tools)
@@ -1753,6 +1748,7 @@ impl RuntimeService {
         manual: bool,
         fallback_raw: bool,
         force_advance: bool,
+        blackboard_hint: Option<&str>,
     ) -> Result<Option<L2Input>, RpcError> {
         use crate::{compaction, projection};
         let selection = json!(step.model.selection);
@@ -1861,6 +1857,7 @@ impl RuntimeService {
                             view,
                             count,
                             &verified.rendered,
+                            blackboard_hint,
                             &step.model.config,
                         );
                         let (previous_bytes, previous_estimate) = Self::measure_main_body(
@@ -2161,6 +2158,16 @@ impl RuntimeService {
                     .await;
             }
         };
+        let blackboard_hint = self
+            .db(move |store| {
+                let enabled = store.blackboard_mode(session)?;
+                if !enabled {
+                    return Ok(None);
+                }
+                let count = store.blackboard(session)?.entries.len();
+                Ok(crate::blackboard::l2_compaction_hint(true, count))
+            })
+            .await?;
         let advanced = self
             .advance_l2(
                 step,
@@ -2180,6 +2187,7 @@ impl RuntimeService {
                 manual,
                 fallback_raw,
                 overflow_recovery,
+                blackboard_hint.as_deref(),
             )
             .await?;
         let L2Input {
@@ -2331,6 +2339,7 @@ impl RuntimeService {
             &l1_view,
             coverage.len(),
             &summary,
+            blackboard_hint.as_deref(),
             &step.model.config,
         );
         let (mut after_bytes, mut after_estimate) = match Self::measure_main_body(
@@ -2435,6 +2444,7 @@ impl RuntimeService {
                                 &l1_view,
                                 next_coverage.len(),
                                 &second.summary,
+                                blackboard_hint.as_deref(),
                                 &step.model.config,
                             );
                             match Self::measure_main_body(
@@ -2619,6 +2629,7 @@ impl RuntimeService {
                 after_body_bytes: gate.after_body_bytes,
                 before_estimate_tokens: gate.before_estimate_tokens,
                 after_estimate_tokens: gate.after_estimate_tokens,
+                blackboard_hint,
             }),
         };
         let plan_bytes = match crate::compaction::encode_plan(&plan) {
@@ -3283,11 +3294,6 @@ impl RuntimeService {
             )
         };
         if purpose == "main"
-            && let Some(frozen) = &step.progress
-        {
-            messages.push(crate::progress::message(frozen)?);
-        }
-        if purpose == "main"
             && let Some(reminder) = &prefix.failure_reminder
             && let Some(message) = reminder.input_message()?
         {
@@ -3474,12 +3480,6 @@ impl RuntimeService {
         }
         if let Some(reminder) = reminder {
             payload["reminder"] = reminder;
-        }
-        if purpose == "main"
-            && let Some(frozen) = &step.progress
-        {
-            payload["progress_summary_asset"] =
-                json!(self.asset(crate::progress::encode(frozen)?).await?);
         }
         let snapshot = if purpose == "main" {
             self.append_main_snapshot(session, payload, step.skills.latest_selection_event_id)

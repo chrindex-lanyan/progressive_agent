@@ -104,7 +104,7 @@
 <p id="task-plan-reminded" class="hint"></p><p id="task-plan-checked" class="hint"></p>
 </details></details>
 <details id="blackboard-panel" hidden><summary>大黑板</summary>
-<h3>会话大黑板</h3><p id="blackboard-status" class="hint" role="status"></p>
+<h3>会话大黑板</h3><div class="actions"><label class="check"><input id="blackboard-enabled" type="checkbox">启用大黑板</label></div><p id="blackboard-status" class="hint" role="status"></p>
 <ul id="blackboard-entries" class="cards" aria-label="按键排列的只读条目"></ul></details>
 <details id="activity-details"><summary>活动</summary>
 <div id="queue-heading" class="session-activity-heading"><h3>运行活动</h3><span id="activity-state" class="badge status-chip" data-state="unavailable"><span id="activity-status-label" class="activity-status-label">—</span></span><span id="queue-count" class="run-summary"></span></div>
@@ -123,12 +123,6 @@
 <p id="settings-team-leader" class="hint">负责人：—</p>
 <ul id="settings-team-members" class="cards"></ul>
 
-</details>
-<details id="settings-team-board-details" class="settings-advanced"><summary>共享黑板</summary>
-<ul id="settings-team-board" class="cards"></ul>
-<label for="settings-team-board-key">查询历史：条目标识</label><input id="settings-team-board-key" type="text" maxlength="128">
-<div class="actions"><button id="settings-team-board-history" type="button">查看历史</button><span id="settings-team-board-history-pages"></span></div>
-<pre id="settings-team-board-history-result" class="settings-prompt-view" hidden></pre>
 </details>
 <div id="team-internal-backing" hidden aria-hidden="true">
 <details id="settings-team-activity-details" class="settings-advanced" hidden><summary>团队运行与完成记录</summary>
@@ -236,24 +230,6 @@
 <span id="history-grant-help" class="field-help-panel" role="note" hidden>主模型可使用历史工具时，无需在此授权即可查找、读取同工作区其他活动会话中直接提交且经核验的原文。若要开放更广的会话可见正文，或读取已保存的工具文本产物（文件读取、命令输出），需对所选来源和范围显式授权；两种范围互不包含，也不包括推理、成员历史或其他附件。多工作区工作台的主会话可以直接申请读取另一会话的正文。在聊天里的审批卡选择单次或十分钟，单次可连续翻页。刷新这里的列表可查看或提前撤销授权。普通授权在登出或重启后失效；同工作区的会话级正文授权可跨登出、重启使用，但撤销或来源、接收任一方的会话或工作区被归档、删除时会失效，恢复后不会自动重新生效。撤销后，依赖该授权的新读取会被拒绝；已读内容和摘要再次进入模型前仍需有效来源授权。撤销不会擦除先前结果，也不会让已选显式正文的旧步骤自动改读默认原文。间接来源仍需各自适用的权限，成员不继承授权。</span>
 <form id="history-grant-form"><label for="history-grant-target">读取范围</label><select id="history-grant-target"><option value="session_history">会话可见正文</option><option value="session_artifacts">工具文本产物及逐项原件</option></select><div id="history-grant-legacy-source"><label for="history-grant-workspace">来源工作区 ID（留空使用当前工作区）</label><input id="history-grant-workspace" autocomplete="off" placeholder="跨工作区时粘贴完整工作区 ID"><p class="hint">其他工作区须位于同一数据目录；每次新内容读取均需手动确认。</p></div><label for="history-grant-source">来源会话 ID</label><input id="history-grant-source" list="history-grant-options" autocomplete="off" placeholder="选择已加载会话或粘贴完整 ID"><datalist id="history-grant-options"></datalist><button id="history-grant-create" type="submit">授予历史读取</button></form><button id="history-grant-refresh" type="button">刷新会话历史授权</button><p id="history-grant-status" class="status" role="status"></p><ul id="history-grant-list" class="cards"></ul><details><summary>本次登录的相关授权记录</summary><p id="history-grant-record-note" class="hint"></p><ul id="history-grant-records" class="cards"></ul></details></details>
 </details>
-<section id="goal-panel" class="panel" hidden>
-  <h2>会话目标</h2>
-  <p id="goal-status" class="status" role="status"></p>
-  <p id="goal-empty" class="hint" hidden></p>
-  <section id="goal-details" aria-label="当前目标" hidden>
-    <dl class="goal-metrics"><div><dt>状态</dt><dd id="goal-phase"></dd></div><div><dt>续轮</dt><dd id="goal-armed"></dd></div><div><dt>已用 / 上限</dt><dd id="goal-used"></dd></div></dl>
-    <h3>目标正文</h3><pre id="goal-body"></pre>
-    <div id="goal-blocked" hidden><h3>阻塞原因</h3><pre id="goal-reason"></pre></div>
-  </section>
-  <p id="goal-start-note" class="hint" hidden></p>
-  <div class="actions"><button id="goal-refresh" type="button">刷新目标</button><button id="goal-new" type="button" hidden>填写新目标</button><button id="goal-edit" type="button" hidden>编辑目标</button><button id="goal-pause" type="button" hidden>暂停</button><button id="goal-resume" type="button" hidden>启动</button></div>
-  <form id="goal-form" hidden>
-    <label for="goal-objective">目标正文</label><textarea id="goal-objective" rows="5" required></textarea>
-    <label for="goal-rounds">轮次上限（新建时可留空使用默认值）</label><input id="goal-rounds" inputmode="numeric" autocomplete="off">
-    <p id="goal-draft-note" class="status" role="status"></p>
-    <div class="actions"><button id="goal-save" class="primary" type="submit">保存目标</button><button id="goal-rebase" type="button" hidden>保留改动并使用最新版本</button><button id="goal-discard" type="button">放弃草稿</button></div>
-  </form>
-</section>
 <section id="history-panel" class="panel" aria-label="历史搜索"><h3>历史搜索</h3><label for="history-scope">搜索范围</label><select id="history-scope"><option value="session">当前会话</option><option id="history-workspace-option" value="workspace">当前工作区</option></select><p id="history-unavailable" class="hint">请先选择会话</p><div id="history-controls"><form id="history-form"><label id="history-lifecycle-label" for="history-lifecycle" hidden>会话状态</label><select id="history-lifecycle" hidden><option value="all">活动与已归档</option><option value="active">活动</option><option value="archived">已归档</option></select><label for="history-query">正文关键词</label><input id="history-query" type="search" autocomplete="off" placeholder="查找旧消息或工具结果"><label class="check" for="history-case"><input id="history-case" type="checkbox"> 区分英文字母大小写</label><button id="history-search" type="submit">搜索正文</button></form><p id="history-scope-hint" class="hint"></p><p id="history-status" class="status" role="status"></p><ul id="history-results" class="history-results"></ul><button id="history-more" type="button" hidden>继续搜索</button><h4>事件原文</h4><p id="history-read-reference" class="history-reference"></p><pre id="history-read-text" class="history-excerpt"></pre><p id="history-read-status" class="status" role="status"></p><div class="actions"><button id="history-read-start" type="button" hidden>从头读取</button><button id="history-read-more" type="button" hidden>继续读取</button></div></div></section>
 <section id="automations-panel" class="panel" aria-label="自动化任务"><h2>自动化任务</h2><p id="automations-unavailable" class="hint">请先选择会话</p><div id="automations-controls" hidden><p class="hint">按计划派发任务，继承当前权限与预算。</p><div class="actions"><button id="automations-refresh" type="button">刷新任务</button><button id="automation-new" type="button">新任务</button></div><p id="automations-status" class="status" role="status" aria-live="polite"></p><form id="automation-form"><h3 id="automation-editing">新任务</h3><label for="automation-title">名称</label><input id="automation-title" maxlength="256" required><label for="automation-prompt">任务内容</label><textarea id="automation-prompt" rows="4" required></textarea><label for="automation-due_at">到期时间（RFC3339，含 Z 或 +08:00）</label><input id="automation-due_at" placeholder="2026-11-09T09:00:00+08:00" required><label for="automation-timezone">显示时区</label><input id="automation-timezone" placeholder="Asia/Shanghai" required><label for="automation-interval_seconds">间隔秒数（留空为一次性）</label><input id="automation-interval_seconds" type="number" min="60" max="31536000" step="1"><label class="check"><input id="automation-enabled" class="settings-toggle-input" type="checkbox" role="switch" checked>启用</label><button id="automation-save" type="submit">保存任务</button></form><ul id="automations-list" class="cards"></ul><div id="automation-results" aria-live="polite"></div></div></section>
 <details id="export-panel"><summary>导出与回放</summary><button id="audit-export-btn" type="button" disabled>导出审计日志</button><p class="hint">仅含脱敏审计元数据（最多 800 条）。</p><p id="audit-export-status" class="status" role="status" aria-live="polite"></p><button id="export-btn" data-cap="session.export">读取导出选项</button><div id="export-options" hidden><label for="export-mode">导出内容</label><select id="export-mode"></select><p class="hint">Full 含原文；MetadataOnly 脱敏（非完整备份）。</p><button id="export-start-btn" data-cap="session.export">开始导出</button></div><button id="export-status-btn" data-cap="session.export.status" disabled>查询导出状态</button><button id="export-cancel-btn" data-cap="session.export.cancel" disabled>取消导出</button><p id="export-status" class="status" role="status"></p><button id="replay-btn" data-cap="session.replay">只读回放校验</button><div id="replay-result"></div><p id="replay-status" class="status" role="status"></p></details>

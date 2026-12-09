@@ -1121,6 +1121,17 @@ pub(super) fn migrate_schema_to(
         result?;
         restored?;
     }
+    if target_version >= 39 && version < 39 {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_blackboard_modes (
+                session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                enabled INTEGER NOT NULL CHECK(enabled IN (0,1))
+             );
+             PRAGMA user_version=39;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 

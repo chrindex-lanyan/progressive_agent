@@ -164,7 +164,7 @@ const retryableReads = new Set([
   'session.list', 'session.list.page', 'session.get', 'session.metadata',
   'session.state', 'session.events', 'session.transcript', 'session.event.get',
   'session.disk_usage', 'session.search', 'session.search.page',
-  'session.plan.get', 'session.blackboard.list', 'session.goal.get',
+  'session.plan.get', 'session.blackboard.list',
   'session.export.options', 'session.export.status', 'session.input.documents.page',
   'question.list', 'approval.list', 'approval.window', 'approval.inspect',
   'job.list', 'job.output', 'automation.list', 'automation.runs',

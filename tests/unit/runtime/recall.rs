@@ -133,43 +133,12 @@ async fn recall_real_l2_search_get_loop_replays_and_exports_without_new_scan_or_
             .await
             .unwrap();
     }
-    let progress = f.runtime.progress(f.session).await.unwrap();
-    f.runtime
-        .save_progress(
-            f.session,
-            Uuid::new_v4(),
-            crate::progress::Update {
-                expected_revision: 0,
-                source_cutoff: progress["source_cutoff"].as_str().unwrap().into(),
-                source_digest: progress["source_digest"].as_str().unwrap().into(),
-                enabled: true,
-                document: crate::progress::Document {
-                    pending: vec!["Keep the independent checkpoint".into()],
-                    ..Default::default()
-                },
-            },
-        )
-        .await
-        .unwrap();
     f.runtime.activate();
     f.runtime.request_compact(f.session).await.unwrap();
     submit(&f).await;
     done(&f).await;
     let bodies = f.mock.requests.lock().unwrap().clone();
     assert_eq!(bodies.len(), 4);
-    assert!(
-        !bodies[0]
-            .to_string()
-            .contains("Keep the independent checkpoint")
-    );
-    for body in &bodies[1..] {
-        assert_eq!(
-            body.to_string()
-                .matches("Keep the independent checkpoint")
-                .count(),
-            1
-        );
-    }
     assert!(
         bodies[1]["messages"]
             .to_string()

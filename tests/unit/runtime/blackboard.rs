@@ -53,6 +53,14 @@ async fn blackboard_model_put_get_cas_and_notification_use_one_session_board() {
     )
     .await;
     f.session = tool_labels::unmarked_session(&f.runtime, f.session).await;
+    let enabled_session = f.session;
+    f.runtime
+        .db(move |s| {
+            s.set_blackboard_mode(enabled_session, true)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     let mut notifications = f.runtime.events.subscribe();
     submit(&f).await;
     done(&f).await;
@@ -113,7 +121,10 @@ async fn blackboard_model_put_get_cas_and_notification_use_one_session_board() {
         .db(move |s| Ok(json!(s.blackboard(session)?)))
         .await
         .unwrap();
-    assert_eq!(durable, json!({"session_id":session,"entries":[entry]}));
+    assert_eq!(
+        durable,
+        json!({"session_id":session,"enabled":true,"entries":[entry]})
+    );
 }
 
 #[tokio::test]
@@ -131,6 +142,14 @@ async fn blackboard_index_failure_recovers_unknown_without_reexecuting_write() {
     )
     .await;
     f.session = tool_labels::unmarked_session(&f.runtime, f.session).await;
+    let enabled_session = f.session;
+    f.runtime
+        .db(move |s| {
+            s.set_blackboard_mode(enabled_session, true)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     let gate = Arc::new(PlanTestGate {
         session: f.session,
         phase: 1,
@@ -215,5 +234,123 @@ async fn blackboard_cannot_write_from_an_unsnapshotted_slot() {
         !history
             .iter()
             .any(|e| e.kind == crate::blackboard::UPDATED_EVENT || e.kind == "tool.started")
+    );
+}
+
+#[tokio::test]
+async fn blackboard_defaults_off_and_denies_forged_calls() {
+    let f = fixture(
+        vec![
+            calls(&[(
+                "forged",
+                "blackboard.put",
+                json!({"key":"k","text":"v","expected_revision":0,"description":"Forged write"}),
+            )]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    for name in ["blackboard_get", "blackboard_put"] {
+        assert!(
+            !requests[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == name),
+            "blackboard tool {name} must not be offered when blackboard is off"
+        );
+    }
+    assert_eq!(
+        receipt(&requests[1], "forged")["result"]["code"],
+        "blackboard_not_offered"
+    );
+    let session = f.session;
+    let board = f.runtime.db(move |s| s.blackboard(session)).await.unwrap();
+    assert!(!board.enabled);
+    assert!(board.entries.is_empty());
+}
+
+#[tokio::test]
+async fn blackboard_enabled_appends_one_line_l2_pointer_hint_without_dumping_content() {
+    let settings = RuntimeSettings {
+        context_budget_tokens: Some(16_000),
+        compaction: crate::compaction::CompactionSettings {
+            enabled: true,
+            l1_enabled: false,
+            l2_enabled: true,
+            l1_keep_recent_messages: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let f = fixture(
+        vec![
+            text(
+                &json!({
+                    "goal": "compact history",
+                    "constraints": ["keep paths"],
+                    "completed": [],
+                    "open": ["continue"],
+                    "risks": [],
+                    "next": ["check blackboard"]
+                })
+                .to_string(),
+            ),
+            text("resumed after compaction"),
+        ],
+        settings,
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    let session = f.session;
+    f.runtime
+        .db(move |s| {
+            s.set_blackboard_mode(session, true)?;
+            s.put_blackboard_entry(
+                session,
+                Uuid::new_v4(),
+                "constraints",
+                "SECRET_NOTE_CONTENT_DO_NOT_DUMP",
+                0,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for i in 0..5 {
+        f.runtime
+            .append(
+                f.session,
+                "user.message",
+                old_user_payload(format!("old-{i} {}", "padding ".repeat(1_200))),
+            )
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    f.runtime.request_compact(f.session).await.unwrap();
+    submit(&f).await;
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    let main_messages = requests[1]["messages"].to_string();
+    assert!(
+        main_messages
+            .contains("Blackboard: Session blackboard is enabled (1 notes). Call blackboard_get"),
+        "L2 summary must include the 1-line blackboard pointer hint: {main_messages}"
+    );
+    assert!(
+        !main_messages.contains("SECRET_NOTE_CONTENT_DO_NOT_DUMP"),
+        "L2 compaction hint must never dump raw blackboard contents"
+    );
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
     );
 }

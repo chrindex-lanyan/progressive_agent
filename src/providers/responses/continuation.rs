@@ -704,8 +704,8 @@ fn progress_wire(message: &Value) -> Result<Value, ProviderError> {
     Ok(json!({"type":"message","role":"user","content":[{"type":"input_text","text":content}]}))
 }
 
-/// Called only with the main step's immutable progress selection. Model output
-/// cannot create an insertion. Source authority is checked again during replay.
+/// Test-only helper covering historical replay validation of progress insertions.
+#[cfg(test)]
 pub(crate) fn bind_progress(
     message: &mut Value,
     config: &ProviderConfig,

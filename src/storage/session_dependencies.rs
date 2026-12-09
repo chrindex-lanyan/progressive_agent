@@ -39,6 +39,7 @@ pub(super) fn owned(table: &str, alias: &str) -> Option<String> {
         | "session_metadata"
         | "session_plans"
         | "session_team_modes"
+        | "session_blackboard_modes"
         | "tasknode_reminder_occurrences"
         | "tasknode_wakes"
         | "user_question_answer_operations"

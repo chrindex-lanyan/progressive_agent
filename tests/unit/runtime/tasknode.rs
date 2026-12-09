@@ -1255,7 +1255,6 @@ async fn l1_compaction_preserves_due_interval_auxiliary() {
     )
     .await;
     seed_large_listing(&f).await;
-    m3_combination_tests::checkpoint(&f).await;
     f.runtime
         .install_runtime_settings(reminder_compaction_settings(false));
     set_plan(&f, vec![plan_item("interval work", "pending")]).await;
@@ -1272,14 +1271,6 @@ async fn l1_compaction_preserves_due_interval_auxiliary() {
         })
         .unwrap();
     assert_eq!(snapshot.payload["projection_version"], 3);
-    assert!(snapshot.payload.get("progress_summary_asset").is_some());
-    assert_eq!(
-        f.mock.requests.lock().unwrap()[2]
-            .to_string()
-            .matches("M3 independent checkpoint")
-            .count(),
-        1
-    );
     assert!(
         snapshot.payload["context_plan_summary"]["l1"]["transforms"]
             .as_u64()
@@ -1307,11 +1298,15 @@ async fn l2_compaction_preserves_self_stop_auxiliary() {
     set_plan(&f, vec![plan_item("wake work", "pending")]).await;
     f.runtime.hydrate(f.session).await.unwrap();
     f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime.install_runtime_settings(RuntimeSettings {
+        max_requests: 2,
+        ..reminder_compaction_settings(true)
+    });
     for content in [
-        "old".repeat(12_000),
-        "old".repeat(12_000),
-        "old".repeat(12_000),
-        "old".repeat(12_000),
+        "old".repeat(16_000),
+        "old".repeat(16_000),
+        "old".repeat(16_000),
+        "old".repeat(16_000),
         "recent".into(),
     ] {
         f.runtime
@@ -1320,25 +1315,6 @@ async fn l2_compaction_preserves_self_stop_auxiliary() {
             .unwrap();
     }
     let session = f.session;
-    m3_combination_tests::checkpoint(&f).await;
-    // Charge the actual additional reference instead of silently increasing
-    // production limits. The original raw-vs-L2 budget boundary is retained.
-    let frozen = f
-        .runtime
-        .db(move |store| store.progress_frozen(session, now()))
-        .await
-        .unwrap()
-        .unwrap();
-    let added_bytes = serde_json::to_vec(&crate::progress::message(&frozen).unwrap())
-        .unwrap()
-        .len()
-        + 64;
-    assert!(added_bytes < 8192);
-    let mut settings = f.runtime.runtime_settings();
-    settings.context_budget_tokens = reminder_compaction_settings(true)
-        .context_budget_tokens
-        .map(|budget| budget + added_bytes);
-    f.runtime.install_runtime_settings(settings);
     let source = completed_source(&f).await;
     let wake = f
         .runtime
@@ -1380,7 +1356,6 @@ async fn l2_compaction_preserves_self_stop_auxiliary() {
         .find(|event| event.kind == "request.snapshot" && event.payload["purpose"] == "main")
         .unwrap();
     assert_eq!(snapshot.payload["projection_version"], 4);
-    assert!(snapshot.payload.get("progress_summary_asset").is_some());
     assert_eq!(
         snapshot.payload["reminder"]["rule_id"],
         "tasknode.self_stop"
@@ -1397,18 +1372,6 @@ async fn l2_compaction_preserves_self_stop_auxiliary() {
     )
     .unwrap();
     let requests = f.mock.requests.lock().unwrap().clone();
-    assert!(
-        !requests[0]
-            .to_string()
-            .contains("M3 independent checkpoint")
-    );
-    assert_eq!(
-        requests[1]
-            .to_string()
-            .matches("M3 independent checkpoint")
-            .count(),
-        1
-    );
     assert!(
         !requests[0]["messages"]
             .as_array()

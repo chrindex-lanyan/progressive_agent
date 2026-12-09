@@ -438,6 +438,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
         onChange?.();
       }
       if(frame.method==='team.activity') {onTeamActivity(p);return;}
+      if(frame.method==='session.blackboard.changed') {onBlackboardChanged();return;}
       if(frame.method==='job.started'||frame.method==='job.finished') {onJob(p);schedule();return;}
       if(frame.method==='model.preview') {if(acceptPreview(state,p))onPreviewChange(); else schedule();return;}
       if(frame.method==='session.export.status') {

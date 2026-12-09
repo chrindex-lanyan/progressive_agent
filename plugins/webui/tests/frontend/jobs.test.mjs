@@ -149,7 +149,7 @@ test('an older output response cannot merge after a newer reconcile advances the
       next_seq:1,has_more:true,output_bytes:1,output_truncated:false});
     assert.equal(await first,false);
     const details=nodes.get('jobs-list').children[0].children.at(-1);
-    assert.match(details.children[1].textContent,/已读至序号 2/);
+    assert.match(details.children[1].textContent,/seq 2/);
     assert.equal(details.children[2].textContent,'标准输出\nnew\n标准错误\n');
   } finally {
     if(previousDocument===undefined)delete globalThis.document;else globalThis.document=previousDocument;
@@ -194,8 +194,8 @@ test('an older operate output cannot overwrite a newer reconcile output',async()
       next_seq:1,has_more:true,output_bytes:1,output_truncated:true});
     await operation;
     const details=nodes.get('jobs-list').children[0].children.at(-1);
-    assert.match(details.children[1].textContent,/已读至序号 2/);
-    assert.match(details.children[1].textContent,/已截断：否/);
+    assert.match(details.children[1].textContent,/seq 2/);
+    assert.doesNotMatch(details.children[1].textContent,/已截断/);
     assert.equal(details.children[2].textContent,'标准输出\nnew\n标准错误\n');
   } finally {
     if(previousDocument===undefined)delete globalThis.document;else globalThis.document=previousDocument;
@@ -240,8 +240,8 @@ test('older operate state cannot overwrite a newer notification or list snapshot
       assert.equal(badge.textContent,method==='job.cancel'?'已取消':'已完成',channel);
       assert.doesNotMatch(nodes.get('jobs-status').textContent,/仍在运行/,channel);
       if(method==='job.cancel') {
-        assert.match(nodes.get('jobs-status').textContent,/取消已结束/);
-        assert.match(nodes.get('jobs-status').textContent,/进程已回收：是/);
+        assert.match(nodes.get('jobs-status').textContent,/已取消/);
+        assert.match(nodes.get('jobs-status').textContent,/已回收/);
       }
     } finally {
       if(previousDocument===undefined)delete globalThis.document;else globalThis.document=previousDocument;

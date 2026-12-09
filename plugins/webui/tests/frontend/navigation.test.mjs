@@ -146,7 +146,13 @@ test('activity summary maps stable icon states without changing text or priority
   ]) {
     const {title, ...visible} = activityStatus(data, life);
     assert.deepEqual(visible, {state, label, warning});
-    if (data) assert.match(title, /用户停止：/);
+    if (data) {
+      assert.doesNotMatch(title, /：否/);
+      if (data.controls?.user_stopped) assert.match(title, /用户停止/);
+      else assert.doesNotMatch(title, /用户停止/);
+      if (data.controls?.budget_exhausted) assert.match(title, /预算耗尽/);
+      if (data.controls?.needs_review) assert.match(title, /待确认结果/);
+    }
   }
   assert.match(activityStatus({pending_question_id: 'q'}).title, /会话滚动区有结构化问题/);
 });

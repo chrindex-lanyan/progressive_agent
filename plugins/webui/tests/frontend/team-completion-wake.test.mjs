@@ -193,14 +193,12 @@ test('team_completion transcript and queue provenance is explicit, read-only, an
   assert.match(article.textContent, /完整来源由 Core 的执行权限模块验证/);
   assert.equal(descendants(article).some(node => ['IMG','SCRIPT'].includes(node.tagName)), false);
 
-  assert.equal(inputOrigin('team_completion'), '团队完成通知（只读分诊）');
+  assert.equal(inputOrigin('team_completion'), '团队完成通知');
   const queue = inputNode(doc, {id:'input-1', operation_id:'input-1', origin:'team_completion',
     content:'completion <img src=x onerror=alert(1)>', created_at:'now', consumed_by:null});
   assert.equal(queue.getAttribute('data-input-origin'), 'team_completion');
-  assert.match(queue.textContent, /团队完成通知（只读分诊）/);
-  assert.match(queue.textContent, /只读分诊/);
-  assert.match(queue.textContent, /不证明模型已消费或服务商已执行/);
-  assert.match(queue.textContent, /完整来源由 Core 的执行权限模块验证/);
+  assert.match(queue.textContent, /团队完成通知/);
+  assert.doesNotMatch(queue.textContent, /不证明模型已消费/);
   assert.equal(descendants(queue).some(node => ['IMG','SCRIPT'].includes(node.tagName)), false);
 });
 

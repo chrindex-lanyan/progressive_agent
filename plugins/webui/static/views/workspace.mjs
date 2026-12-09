@@ -359,31 +359,31 @@ export function filterSessions(sessions, query) {
     || String(session?.id ?? '').toLowerCase().includes(needle));
 }
 export function inputOrigin(origin) {
-  if (origin === 'user') return '用户输入';
-  if (origin === 'operator_verification') return '人工核验注入';
-  if (origin === 'job_completion') return '后台任务通知';
-  if (origin === 'team_message') return '团队消息（只读分诊）';
-  if (origin === 'team_completion') return '团队完成通知（只读分诊）';
-  return typeof origin === 'string' && origin ? clipped(origin, 60) : '来源未知';
+  if (origin === 'user') return '用户';
+  if (origin === 'operator_verification') return '人工核验';
+  if (origin === 'job_completion') return '作业通知';
+  if (origin === 'team_message') return '团队消息';
+  if (origin === 'team_completion') return '团队完成通知';
+  return typeof origin === 'string' && origin ? clipped(origin, 60) : '未知来源';
 }
 export function inputNode(document, input) {
   const pending = !input?.consumed_by;
   const li = el(document, 'li', 'queue-item');
   const origin = typeof input?.origin === 'string' ? input.origin : '';
   li.setAttribute('data-input-origin', origin);
-  li.append(el(document, 'strong', 'queue-title', pending ? '待处理输入' : '已纳入运行'));
-  li.append(el(document, 'span', 'badge ' + (pending ? 'is-warn' : 'is-ok'), inputOrigin(origin)));
+  li.append(el(document, 'strong', 'queue-title', pending ? '待处理' : '已入步'));
+  const badge = el(document, 'span', 'badge ' + (pending ? 'is-warn' : 'is-ok'), inputOrigin(origin));
+  if (origin === 'team_message' || origin === 'team_completion' || origin === 'job_completion') {
+    badge.title = '系统通知（非用户指令）';
+  }
+  li.append(badge);
   const content = typeof input?.content === 'string' ? input.content : '';
-  li.append(el(document, 'p', 'queue-summary', clipped(content, 240) || '（空内容）'));
+  li.append(el(document, 'p', 'queue-summary', clipped(content, 240) || '[空]'));
   li.append(...imageMetadataNodes(document,input?.images));
-  const meta = '创建 ' + (formatLocalTime(input?.created_at) ?? '不可得') + ' · ' + (pending ? '尚未纳入运行' : '已纳入运行步骤')
-    + (origin === 'job_completion' ? ' · 机器生成的完成通知，不是用户指令或团队授权' : '')
-    + (origin === 'team_message' ? ' · 团队消息来源，先按只读分诊处理，不授予用户或操作者权限' : '')
-    + (origin === 'team_completion' ? ' · 团队完成通知来源，按只读分诊处理，不授予用户或操作者权限；本页只显示持久来源，不证明模型已消费或服务商已执行；完整来源由 Core 的执行权限模块验证' : '');
-  li.append(el(document, 'p', 'queue-meta', meta));
+  li.append(el(document, 'p', 'queue-meta', formatLocalTime(input?.created_at) ?? '—'));
   const details = el(document, 'details', 'queue-ids');
-  details.append(el(document, 'summary', '', '标识与操作'));
-  details.append(el(document, 'p', '', 'input_id ' + String(input?.id ?? '—') + ' · operation_id ' + String(input?.operation_id ?? '—')));
+  details.append(el(document, 'summary', '', 'ID'));
+  details.append(el(document, 'p', '', 'input ' + String(input?.id ?? '—') + ' · op ' + String(input?.operation_id ?? '—')));
   li.append(details);
   return li;
 }
@@ -392,12 +392,15 @@ function runStatus(status) {
 }
 function runNode(document, run, active) {
   const li = el(document, 'li', 'run-item' + (active ? ' is-active' : ''));
-  li.append(el(document, 'strong', 'run-title', '运行 · ' + runStatus(run?.status)));
-  li.append(el(document, 'span', 'badge ' + (active ? 'is-warn' : (run?.status === 'completed' ? 'is-ok' : '')), active ? '当前' : '历史'));
+  const tone = active ? 'is-warn' : run?.status === 'completed' ? 'is-ok' : run?.status === 'failed' ? 'is-error' : '';
+  li.append(el(document, 'strong', 'run-title', runStatus(run?.status)));
+  if (active) li.append(el(document, 'span', 'badge ' + tone, '当前'));
   const facts = ['步骤 ' + Number(run?.steps ?? 0), '请求 ' + Number(run?.requests ?? 0), formatTimeRange(run?.created_at, run?.finished_at) ?? '—'];
   li.append(el(document, 'p', 'run-meta', facts.join(' · ')));
-  if (run?.reason) li.append(el(document, 'p', 'run-reason', '原因：' + clipped(String(run.reason), 160)));
-  li.append(el(document, 'p', 'run-id', '运行 ID：' + String(run?.id ?? '—')));
+  if (run?.reason) li.append(el(document, 'p', 'run-reason', clipped(String(run.reason), 160)));
+  const idNode = el(document, 'p', 'run-id', String(run?.id ?? '—'));
+  idNode.title = '运行 ID';
+  li.append(idNode);
   return li;
 }
 // Correlate by run, then explain only structured, safe fields; never display a provider body.
@@ -513,9 +516,12 @@ const zonedMillis = value => {
 export function activityStatus(data, life = 'active', pendingApproval = data?.pending_approval_id ?? data?.session?.pending_approval_id) {
   if (!data) return {state: 'unavailable', label: '—', warning: false, title: '选择会话后显示活动状态。'};
   const controls = data.controls ?? {};
-  const title = '用户停止：' + (controls.user_stopped ? '是' : '否')
-    + ' · 预算耗尽：' + (controls.budget_exhausted ? '是' : '否')
-    + ' · 未知结果待处理：' + (controls.needs_review ? '是' : '否') + ' · ' + lifecycleText(life);
+  const flags = [
+    controls.user_stopped && '用户停止',
+    controls.budget_exhausted && '预算耗尽',
+    controls.needs_review && '待确认结果',
+  ].filter(Boolean);
+  const title = [...flags, lifecycleText(life)].join(' · ');
   // A recycle-bin session stays "deleted" even if its last run was stopped;
   // otherwise the most prominent badge hides the restore path (WDA-013).
   if (life === 'deleted') return {state: 'deleted', label: '已删除', warning: true,
@@ -1162,10 +1168,18 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         $('runtime-notice').textContent='工作区执行状态尚未就绪，请从左栏的工作区管理刷新状态。';
       }
     }
-    $('control-chips').replaceChildren();
-    if(d)for(const value of ['用户停止：'+(d.controls?.user_stopped?'是':'否'),'预算耗尽：'+(d.controls?.budget_exhausted?'是':'否'),'未知结果待处理：'+(d.controls?.needs_review?'是':'否'),lifecycleText(e.life)])$('control-chips').append(el(document,'span','badge',value));
+    const chips=$('control-chips');
+    chips.replaceChildren();
+    if(d){
+      const c=d.controls??{};
+      if(c.user_stopped)chips.append(el(document,'span','badge is-warn','用户停止'));
+      if(c.budget_exhausted)chips.append(el(document,'span','badge is-error','预算耗尽'));
+      if(c.needs_review)chips.append(el(document,'span','badge is-warn','待确认结果'));
+      if(e.life!=='active')chips.append(el(document,'span','badge'+(e.life==='deleted'?' is-error':''),lifecycleText(e.life)));
+    }
     const goal=goalStatus(d);
-    if(goal){const badge=el(document,'span','badge status-chip '+(goal.warning?'is-warn':''),goal.label);badge.title=goal.title;$('control-chips').append(badge);}
+    if(goal){const badge=el(document,'span','badge status-chip '+(goal.warning?'is-warn':''),goal.label);badge.title=goal.title;chips.append(badge);}
+    chips.hidden=chips.children.length===0;
     const activity=selectedActivity(state),activityNode=$('activity-state');
     runActivity.render();
     const header=sessionHeader(state,activity),headerKey=JSON.stringify([session?.id,header.state]);
@@ -1254,7 +1268,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       $('queue-list').replaceChildren(...inputs.map(x=>inputNode(document,x)));$('queue-empty').hidden=inputs.length>0;
       $('queue-count').textContent='待处理 '+pendingCount+' · 运行 '+runCount;
       $('queue-count').title=[pendingCount>inputs.length?`显示 ${inputs.length} 条待处理输入`:'',runCount>runs.length?`显示最近 ${runs.length} 次运行`:''].filter(Boolean).join('；');
-      $('run-active').textContent=activeRun??'—';$('runs-list').replaceChildren(...[...runs].reverse().map(x=>runNode(document,x,x.id===activeRun)));
+      $('run-active').textContent=activeRun??'—';
+      const activeLine=$('run-active-line');if(activeLine)activeLine.hidden=!activeRun;
+      const runsEmpty=$('runs-empty');if(runsEmpty)runsEmpty.hidden=runs.length>0;
+      $('runs-list').replaceChildren(...[...runs].reverse().map(x=>runNode(document,x,x.id===activeRun)));
       if(body&&lastScroll)body.scrollTop=lastScroll;
       activitySignature=nextActivity;
     }

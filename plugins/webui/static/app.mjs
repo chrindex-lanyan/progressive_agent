@@ -512,14 +512,13 @@ $('inspector-toggle').onclick=()=>{
 };
 $('inspector-close').onclick=closeInspector;
 const inspectorTabs=createPanelTabs($('inspector-nav'), [
+  {id:'usage-panel',ids:['usage-panel','activity-details','approvals-panel'],label:'用量与运行'},
   {id:'task-panel',label:'任务'},
-  {id:'blackboard-panel',label:'大黑板'},
   {id:'session-team-panel',label:'团队'},
-  {id:'usage-panel',label:'用量'},
-  {id:'activity-details',ids:['activity-details','approvals-panel'],label:'运行',extra:true},
+  {id:'blackboard-panel',label:'大黑板'},
+  {id:'management-panel',ids:['management-panel','export-panel','model-panel'],label:'会话',extra:true},
   {id:'history-panel',label:'搜索',extra:true},
   {id:'automations-panel',label:'自动化',extra:true},
-  {id:'management-panel',ids:['management-panel','export-panel','model-panel'],label:'会话',extra:true},
 ], {more:$('inspector-more'),fallback:$('inspector-close'),minPrimary:2});
 function syncInspectorHint(){
   const hint=$('inspector-session-hint');

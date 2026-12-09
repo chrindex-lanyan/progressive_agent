@@ -399,7 +399,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       currentLabel.textContent='';currentLabel.append('当前工作区：',currentName.node,currentSuffix);
     }
     currentName.set(selected.name,!!branches.get(selected.id)?.runningSessions.size);
-    currentSuffix.textContent=isArchivedWorkspace(selected)?' · 已归档':' · 活动';
+    const loc=selected.location==='remote'?' · 远端':selected.location==='local'?' · 本地':'';currentSuffix.textContent=(isArchivedWorkspace(selected)?' · 已归档':' · 活动')+loc;
     currentLabel.dataset.workspaceId=selected.id;currentLabel.hidden=false;
   }
   function setCollapsed(branch,collapsed){

@@ -151,3 +151,14 @@ test('task plan dock aligns to chat measure and major panes use layered seam tok
     assert.ok(theme.split(tok + ':').length === 3, `expected ${tok} in both light and dark themes`);
   }
 });
+
+test('minimal harness WebUI consolidates usage/run inspector tab and removes dead KB styling', () => {
+  const app = read('app.mjs');
+  const styles = read('styles.css');
+  const theme = read('theme.css');
+  assert.match(app, /id:'usage-panel',ids:\['usage-panel','activity-details','approvals-panel'\],label:'用量与运行'/);
+  assert.match(html, /<details id="usage-panel" open>/);
+  assert.doesNotMatch(html, /<details id="model-panel" open>/);
+  assert.doesNotMatch(styles, /settings-kb|settings-panel-kb|--kb-/);
+  assert.doesNotMatch(theme, /settings-kb|--kb-/);
+});

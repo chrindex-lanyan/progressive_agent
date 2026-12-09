@@ -788,7 +788,7 @@ details[open]>summary{margin-bottom:8px}
 #settings-skills-sources .hint,#settings-skills-entries .hint{margin:2px 0 0}
 
 /* Team & Observer panels */
-.settings-panel .card,.settings-team-member,.settings-kb-item{margin:6px 0}
+.settings-panel .card,.settings-team-member{margin:6px 0}
 .settings-team-member-head,.settings-team-task-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .settings-team-member-head strong,.settings-team-task-head strong{min-width:0;overflow-wrap:anywhere}
 .settings-team-context,.settings-team-task-description{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted);margin:6px 0}
@@ -813,88 +813,10 @@ details[open]>summary{margin-bottom:8px}
 #session-team-metrics,#tool-outcome-notice{overflow-wrap:anywhere}
 
 /* Knowledge Base panels & theme-aware SVG graph (DEF-UI-09) */
-.settings-kb-toolbar{display:flex;align-items:flex-end;gap:12px 16px}
-.settings-kb-toolbar>.settings-field{flex:1 1 0}
-.settings-kb-toolbar>button{flex:0 0 auto;white-space:nowrap}
-.settings-kb-item,.settings-kb-category,.settings-kb-tag,.settings-kb-grant{padding:8px 10px}
-.settings-kb-evidence-draft-row,.settings-kb-evidence-diff,.settings-kb-relation-draft-row,.settings-kb-relation-diff{padding:8px 10px}
-.settings-kb-evidence-draft-row .settings-field,.settings-kb-relation-draft-row .settings-field{min-width:0}
-.settings-kb-evidence-diff-detail{white-space:pre-wrap;overflow-wrap:anywhere}
-#settings-kb-candidate-evidence .actions,#settings-kb-candidate-relations .actions{display:flex;flex-wrap:wrap;gap:6px}
-#settings-kb-candidate-evidence .actions button,#settings-kb-candidate-relations .actions button{min-width:0;white-space:normal}
-.settings-kb-relation-base{background:var(--soft)}
-.settings-kb-relation-diff-note{overflow-wrap:anywhere}
-.settings-kb-search-hit strong{overflow-wrap:anywhere}
-.settings-kb-read-summary{min-width:0;overflow-wrap:anywhere}
-.settings-kb-read-summary p{white-space:pre-wrap}
-#settings-panel-kb .settings-panel>h4,#session-team-panel h4{margin:12px 0 4px}
-#settings-panel-kb textarea,#session-team-panel textarea{min-height:64px}
-#settings-panel-kb .settings-field,#session-team-panel .settings-field{min-width:0}
-#settings-panel-kb pre,#session-team-panel pre{max-width:100%}
-
-.settings-kb-graph-types{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;min-width:0}
-.settings-kb-graph-types label{display:inline-flex;align-items:center;gap:4px;white-space:nowrap;font-size:12px;color:var(--muted)}
-.settings-kb-graph-canvas{width:100%;min-width:0;overflow:hidden;border:1px solid var(--line);border-radius:10px;background:var(--kb-graph-bg);margin:6px 0}
-.settings-kb-graph-canvas svg{display:block;width:100%;height:auto;max-height:420px}
-.settings-kb-graph-node{cursor:pointer}
-.settings-kb-graph-node circle{fill:var(--kb-node-fill);stroke:var(--kb-node-stroke);stroke-width:1.5}
-.settings-kb-graph-node.is-root circle{fill:var(--kb-node-root-fill);stroke:var(--kb-node-root-stroke);stroke-width:2.5}
-.settings-kb-graph-node text{fill:var(--kb-node-text);font-size:var(--text-xs);text-anchor:middle;pointer-events:none}
-.settings-kb-graph-node:focus circle,.settings-kb-graph-node:hover circle{stroke:var(--blue);stroke-width:2.5}
-.settings-kb-graph-edge{stroke:var(--kb-edge);stroke-width:1.4;fill:none}
-.settings-kb-graph-edge.type-causal{stroke:var(--kb-edge-causal)}
-.settings-kb-graph-edge.type-composition{stroke:var(--kb-edge-composition)}
-.settings-kb-graph-edge.type-dependency{stroke:var(--kb-edge-dependency)}
-.settings-kb-graph-edge.type-association{stroke:var(--kb-edge-association)}
-.settings-kb-graph-edge.type-evolution{stroke:var(--kb-edge-evolution)}
-
-.settings-kb-merge-digest{font-family:var(--font-mono);font-size:var(--text-xs);overflow-wrap:anywhere;white-space:pre-wrap}
-.settings-kb-merge-job-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.settings-kb-merge-job-head strong{min-width:0;overflow-wrap:anywhere}
-.settings-kb-merge-unit,.settings-kb-merge-mapping,.settings-kb-merge-job{padding:8px 10px}
-.settings-kb-merge-unit p,.settings-kb-merge-mapping p,.settings-kb-merge-job p{overflow-wrap:anywhere}
-#settings-kb-merge-conflicts .card,#settings-kb-merge-units .card,#settings-kb-merge-mappings .card{overflow-wrap:anywhere}
-#settings-kb-merge-update .check{white-space:normal;align-items:flex-start;flex-wrap:wrap}
-#settings-kb-merge-update .check input{flex:0 0 auto;margin-top:1px}
-#settings-kb-merge-update-note{overflow-wrap:anywhere}
-
-#settings-kb-export-details{min-width:0}
-#settings-kb-export-details .actions{display:flex;flex-wrap:wrap;gap:6px}
-#settings-kb-export-details .actions button{min-width:0;white-space:normal}
-#settings-kb-export-scope,#settings-kb-export-options-meta,#settings-kb-export-options-notice,#settings-kb-export-meta,#settings-kb-export-archive,#settings-kb-export-warning{overflow-wrap:anywhere;word-break:break-word;min-width:0}
-
-#settings-kb-confidence-history{min-width:0}
-#settings-kb-confidence-history h5{margin:12px 0 6px;font-size:13px}
-#settings-kb-confidence-summary,#settings-kb-confidence-warning,.settings-kb-confidence-meta,.settings-kb-confidence-change,.settings-kb-confidence-unavailable{overflow-wrap:anywhere;word-break:break-word;min-width:0}
-.settings-kb-confidence-card{min-width:0;overflow-wrap:anywhere}
-#settings-kb-confidence-rows strong{display:block;min-width:0;overflow-wrap:anywhere}
-.settings-kb-confidence-meter{display:block;width:100%;max-width:100%;min-width:0;height:14px}
-.settings-kb-confidence-timeline{min-width:0}
-
-#settings-kb-incidents{min-width:0;margin:10px 0}
-#settings-kb-incidents h5{margin:12px 0 6px;font-size:13px}
-#settings-kb-incident-summary,#settings-kb-incident-warning,.settings-kb-incident-role,.settings-kb-incident-unavailable,.settings-kb-incident-evidence{overflow-wrap:anywhere;word-break:break-word;min-width:0}
-#settings-kb-relations .settings-kb-incident-row{min-width:0;overflow-wrap:anywhere}
-#settings-kb-relations .settings-kb-incident-row strong{display:block;min-width:0;overflow-wrap:anywhere}
-.settings-kb-incident-pager{min-width:0;margin:8px 0}
-.settings-kb-incident-pager .settings-field{min-width:0;max-width:240px}
-.settings-kb-incident-pager-actions{flex-wrap:wrap;min-width:0}
-.settings-kb-incident-pager-actions button{max-width:100%}
-#settings-kb-incident-page-info,#settings-kb-incident-page-status{overflow-wrap:anywhere;word-break:break-word;min-width:0}
-
-#settings-kb-audit-details{min-width:0;margin:10px 0}
-#settings-kb-audit-summary,#settings-kb-audit-page-info,#settings-kb-audit-status,#settings-kb-audit-warning{overflow-wrap:anywhere;word-break:break-word;min-width:0}
-.settings-kb-audit-actions{flex-wrap:wrap;min-width:0}
-.settings-kb-audit-actions button{max-width:100%}
-#settings-kb-audits .settings-kb-audit-row{min-width:0;overflow-wrap:anywhere}
-#settings-kb-audits .settings-kb-audit-row strong{display:block;min-width:0;overflow-wrap:anywhere}
-
-#settings-kb-revision-detail,#settings-kb-revision-detail .card{min-width:0;overflow-wrap:anywhere}
-#settings-kb-revision-detail pre{max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere}
-#settings-kb-revision-detail .actions{display:flex;flex-wrap:wrap;gap:6px}
-.settings-kb-archive-banner{overflow-wrap:anywhere;word-break:break-word}
-#settings-kb-archive-actions{flex-wrap:wrap}
-#settings-kb-archive-actions button{min-width:0;white-space:normal}
+#session-team-panel h4{margin:12px 0 4px}
+#session-team-panel textarea{min-height:64px}
+#session-team-panel .settings-field{min-width:0}
+#session-team-panel pre{max-width:100%}
 
 /* Provider model discovery dialog */
 .settings-discovery-dialog{width:min(760px,calc(100vw - 24px));max-height:90dvh}
@@ -1002,22 +924,11 @@ details[open]>summary{margin-bottom:8px}
   .settings-provider-actions{justify-content:flex-start}
   .settings-detected-item{grid-template-columns:minmax(0,1fr) auto}
   .settings-detected-program{grid-column:1/-1;grid-row:2}
-  .settings-kb-toolbar{display:grid;grid-template-columns:minmax(0,1fr)}
   .section-tabs{gap:3px}
   .section-tabs button{min-height:34px;padding:6px 9px}
   .settings-prompt-view{max-height:180px}
-  #session-team-panel .settings-grid,#settings-panel-kb .settings-grid{grid-template-columns:minmax(0,1fr)}
-  #settings-team-activity-details .actions button,#settings-kb-candidate-evidence .actions button,#settings-kb-candidate-relations .actions button,#settings-kb-export-details .actions button,#settings-kb-archive-actions button{flex:1 1 auto}
-  #settings-kb-merge-details .actions{display:flex;flex-wrap:wrap;gap:6px}
-  #settings-kb-merge-details .actions button{flex:1 1 auto;min-width:0;white-space:normal}
-  #settings-kb-merge-update .check{white-space:normal}
-  #settings-kb-confidence-history{min-width:0}
-  .settings-kb-confidence-meter{width:100%}
-  #settings-kb-incidents,#settings-kb-relations .settings-kb-incident-row{min-width:0}
-  .settings-kb-incident-pager .settings-field{max-width:none}
-  .settings-kb-incident-pager-actions{display:flex;flex-wrap:wrap}
-  .settings-kb-audit-actions{display:flex;flex-wrap:wrap}
-  .settings-kb-audit-actions button{flex:1 1 auto;min-width:0;white-space:normal}
+  #session-team-panel .settings-grid{grid-template-columns:minmax(0,1fr)}
+  #settings-team-activity-details .actions button{flex:1 1 auto}
   .settings-discovery-dialog{width:calc(100vw - 8px);max-height:94dvh}
   .settings-discovery-item{padding:8px 9px}
   .settings-discovery-actions{display:flex;flex-wrap:wrap}
@@ -1839,19 +1750,13 @@ details[open]>summary{margin-bottom:8px}
 :root[data-style="material-design"] .notice{
   border-radius:var(--radius-md);
 }
-:root[data-style="material-design"] :is(.settings-default,.settings-model,.settings-executor,.settings-readonly,.settings-detected-item,.settings-skill-extra,.settings-thinking-mapping,.settings-toggle-group,.settings-prompt-view,.settings-kb-relation-base){
+:root[data-style="material-design"] :is(.settings-default,.settings-model,.settings-executor,.settings-readonly,.settings-detected-item,.settings-skill-extra,.settings-thinking-mapping,.settings-toggle-group,.settings-prompt-view){
   border:1px solid var(--line-soft);
   border-radius:var(--radius-sm);
   background:var(--soft);
 }
 :root[data-style="material-design"] .settings-thinking-mapping{
   background:var(--paper);
-}
-:root[data-style="material-design"] .settings-kb-graph-canvas{
-  border:1px solid var(--line);
-  border-radius:var(--radius-md);
-  background:var(--kb-graph-bg);
-  box-shadow:var(--shadow-sm);
 }
 :root[data-style="material-design"] .app-menu,
 :root[data-style="material-design"] .workbench-name-tooltip,
@@ -2530,40 +2435,6 @@ details[open]>summary{margin-bottom:8px}
   padding-top:4px;
   margin-top:4px;
   border-top:1px solid var(--line-soft);
-}
-
-/* Phase B2: clean KB grid alignment, inline ? heading rows, and calm card rhythm. Zero hex. */
-:root[data-style="material-design"] #settings-panel-kb .settings-grid{
-  align-items:end;
-  gap:10px 14px;
-}
-:root[data-style="material-design"] #settings-panel-kb .settings-kb-heading,
-:root[data-style="material-design"] #settings-panel-kb .settings-kb-inline-head{
-  display:flex;
-  align-items:center;
-  gap:6px;
-}
-:root[data-style="material-design"] #settings-panel-kb .settings-kb-inline-head h5{
-  margin:0;
-}
-:root[data-style="material-design"] #settings-panel-kb details.settings-advanced{
-  margin-top:12px;
-  padding:10px 14px;
-  border:1px solid var(--line-soft);
-  border-radius:var(--radius-md);
-  background:var(--card-bg);
-}
-:root[data-style="material-design"] #settings-panel-kb details.settings-advanced > summary{
-  font-weight:580;
-  color:var(--text-strong);
-  cursor:pointer;
-}
-:root[data-style="material-design"] #settings-panel-kb details.settings-advanced[open] > summary{
-  margin-bottom:10px;
-}
-:root[data-style="material-design"] #settings-panel-kb .settings-field > .hint{
-  margin-top:4px;
-  font-size:11.5px;
 }
 
 /* Phase C2: Plugin Manager card list, install inspect panel, and schema config form. Zero hex. */

@@ -138,13 +138,6 @@ fn bash_view_exact_shape_and_local_explicit_modes() {
     assert_eq!(plan.risk, Risk::Manual);
     assert_eq!(single_command_scope(&plan), None);
 
-    let root = tempfile::tempdir().unwrap();
-    let attached = host
-        .attached_root(root.path(), crate::workspace_roots::RootScope::ReadExecute)
-        .unwrap();
-    let plan = mode_less_prepare(&attached, batch);
-    assert_eq!(plan.risk, Risk::Manual);
-    assert_eq!(single_command_scope(&plan), None);
 }
 
 #[test]

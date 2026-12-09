@@ -51,13 +51,6 @@ impl ProtectedPath {
         [self.original.as_path(), self.registered.as_path()].into_iter()
     }
 
-    pub(super) fn credential_live(&self) -> Result<Option<PathBuf>, ToolError> {
-        match self.kind {
-            ProtectionKind::Credential | ProtectionKind::Reservation => self.live(),
-            _ => Ok(None),
-        }
-    }
-
     pub(super) fn live(&self) -> Result<Option<PathBuf>, ToolError> {
         let result = match self.kind {
             ProtectionKind::Credential => resolve_credential_reference(&self.original),
@@ -95,9 +88,6 @@ pub(super) struct Protection {
     pub(super) live: CredentialProtection,
     uncertain: CredentialProtection,
     generations: Vec<Weak<BTreeSet<ProtectedPath>>>,
-    // An in-flight attached command keeps its own Inner alive. A retired
-    // host must not indefinitely forbid a later reservation of that root.
-    pub(super) attached_roots: Vec<Weak<Inner>>,
 }
 
 impl Protection {
@@ -254,23 +244,7 @@ impl ToolHost {
             .protection
             .write()
             .map_err(|_| err("coordination_unavailable"))?;
-        protection
-            .attached_roots
-            .retain(|host| host.strong_count() > 0);
-        let active = protection
-            .attached_roots
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect::<Vec<_>>();
-        let roots = || {
-            [&self.inner.root_path, &self.inner.root_alias]
-                .into_iter()
-                .chain(
-                    active
-                        .iter()
-                        .flat_map(|host| [&host.root_path, &host.root_alias]),
-                )
-        };
+        let roots = || [&self.inner.root_path, &self.inner.root_alias].into_iter();
         // Validate the entire batch before excluding anything.
         if staged.iter().any(|entry| {
             protection.escapes_private_directory(entry)

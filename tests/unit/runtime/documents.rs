@@ -120,18 +120,6 @@ async fn document_tools_preserve_four_originals_in_runtime_replay_reopen_and_exp
         )
         .unwrap();
     }
-    // Operator delivery does not grant the model document artifact access.
-    let model_list = f
-        .runtime
-        .store
-        .lock()
-        .unwrap()
-        .session_artifact_list(
-            serde_json::from_value(json!({"session_id":f.session,"limit":5})).unwrap(),
-            &|| Ok(()),
-        )
-        .unwrap();
-    assert!(model_list["artifacts"].as_array().unwrap().is_empty());
     assert_eq!(
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true

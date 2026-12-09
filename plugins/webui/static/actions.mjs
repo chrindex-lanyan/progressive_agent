@@ -343,9 +343,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     const selected=()=>state.authenticated&&state.approvalChecks===lifetime&&approvalScope(state)===scope;
     try {
       const decision={session_id:ctx.session_id,approval_id:id,reason};
-      const result=contextLifetime&&approved
-        ? await rpc.host('workbench.context_grant.approve',{...decision,workspace_id:state.workspaceId,lifetime:contextLifetime})
-        : await rpc.call('approval.decide',{...decision,approved,...state.capabilities.has('approval.window')?{summary:true}:{}});
+      const result=await rpc.call('approval.decide',{...decision,approved,...state.capabilities.has('approval.window')?{summary:true}:{}});
       const record=result?.approval;
       if(record?.id!==id||record.status!==(approved?'approved':'denied'))throw Error('审批响应未确认决定');
       feedback?.update(local,result.effective===true?'effective':'recorded');

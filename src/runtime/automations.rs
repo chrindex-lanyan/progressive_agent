@@ -352,45 +352,12 @@ mod tests {
         let history = Arc::new(crate::history_access::HistoryAccess::new(sender));
         runtime.install_history_access(history.clone());
 
-        let consumer = runtime
-            .db(|s| Ok(s.create_session(Uuid::new_v4(), "consumer")?.id))
-            .await
-            .unwrap();
-        let workspace_id = runtime
-            .db(move |s| Ok(s.get_session(session)?.workspace_id))
-            .await
-            .unwrap();
-        let grant = history
-            .grant(
-                Uuid::new_v4(),
-                workspace_id,
-                consumer,
-                session,
-                history.prepare_generation().unwrap(),
-            )
-            .unwrap();
-        assert_eq!(
-            history
-                .sources(
-                    workspace_id,
-                    consumer,
-                    crate::history_access::ReadTarget::SessionHistory
-                )
-                .unwrap()
-                .len(),
-            1
-        );
-
         // Archive the session via RuntimeService::lifecycle first.
         runtime
             .lifecycle(session, Uuid::new_v4(), SessionAction::Archive)
             .await
             .unwrap();
         while rx.try_recv().is_ok() {}
-
-        // Re-grant after archive to verify expiry goes through RuntimeService::lifecycle
-        // and commits the history fence on delete.
-        let _ = grant;
         let future = chrono::Utc::now() + chrono::Duration::days(91);
 
         // 1. When the workspace gate is archived (inactive), archive_retention_tick

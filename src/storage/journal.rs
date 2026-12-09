@@ -241,6 +241,7 @@ pub(super) struct RecentEvents {
 struct RecentEvent {
     event: JournalEvent,
     bytes: usize,
+    #[cfg(test)]
     checked: Option<Box<(JournalPointVersion, u64)>>,
 }
 
@@ -256,6 +257,7 @@ impl RecentEvents {
         self.entry(event_id).map(|entry| &entry.event)
     }
 
+    #[cfg(test)]
     fn checked(
         &self,
         event_id: Uuid,
@@ -266,6 +268,7 @@ impl RecentEvents {
         (verified == version).then_some((&entry.event, *offset))
     }
 
+    #[cfg(test)]
     fn mark_checked(&mut self, event_id: Uuid, version: JournalPointVersion, offset: u64) {
         if let Some(entry) = self
             .entries
@@ -290,6 +293,7 @@ impl RecentEvents {
         self.entries.push_back(RecentEvent {
             event: event.clone(),
             bytes,
+            #[cfg(test)]
             checked: None,
         });
         self.bytes += bytes;
@@ -403,6 +407,7 @@ fn open_journal_for_read(path: &Path) -> Result<File> {
     Ok(options.open(path)?)
 }
 
+#[cfg(test)]
 fn verify_receipt_at(path: &Path, offset: u64, expected: &JournalEvent) -> Result<()> {
     let mut file = open_journal_for_read(path)?;
     check_private_file_metadata(path, &file.metadata()?)?;
@@ -1444,6 +1449,7 @@ impl Storage {
     /// Point lookup for download receipts. A cached body can replace the scan
     /// only if it was physically verified at this journal version, durable head
     /// and creation anchor. An eviction or generation change rechecks the log.
+    #[cfg(test)]
     pub(crate) fn checked_committed_event_in(
         &self,
         session: Uuid,

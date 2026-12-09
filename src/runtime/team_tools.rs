@@ -1326,10 +1326,7 @@ impl Engine {
                 }
             };
             let admission = || {
-                if self.control().is_err()
-                    || !self.runtime.member_send_allowed(self.session)
-                    || !self.runtime.member_history_allowed(self.session)
-                {
+                if self.control().is_err() || !self.runtime.member_send_allowed(self.session) {
                     return Err(chat::ProviderError::admission_refused());
                 }
                 Ok(())
@@ -1497,22 +1494,6 @@ impl RuntimeService {
         process_epoch: Option<String>,
         message_wake: bool,
     ) -> Result<MemberToolRunSuccess, MemberToolRunFailure> {
-        if let Err(error) = self
-            .ensure_history_dependencies(session)
-            .await
-            .and_then(|_| {
-                if self.member_history_allowed(session) {
-                    Ok(())
-                } else {
-                    Err(problem("member history requires separate authority"))
-                }
-            })
-        {
-            return Err(MemberToolRunFailure {
-                error,
-                progress: MemberRunProgress::default(),
-            });
-        }
         let started = Instant::now();
         let settings = settings.unattended_limits();
         // Select once, before the first member step. Every subsequent request,

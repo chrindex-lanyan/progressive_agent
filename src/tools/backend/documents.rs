@@ -9,8 +9,6 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 
 pub(super) const MAX_INPUT: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT: usize = 256 * 1024;
-const ROOT_SOURCE_LIMIT: usize = 4 * 1024 * 1024;
-const ROOT_PARSE_LIMIT: Duration = Duration::from_secs(20);
 const MAX_REPLY: usize = MAX_OUTPUT + 4096;
 const PUBLIC_OPERATIONS: [&str; 2] = ["document.inspect", "document.write"];
 const LEGACY_WORKER_OPERATIONS: [&str; 3] = [
@@ -85,27 +83,6 @@ fn media_type(format: &str) -> Option<&'static str> {
     }
 }
 impl InspectArgs {
-    pub(super) fn root_relative_path(&self) -> Result<&str, ToolError> {
-        let path = self
-            .path
-            .as_deref()
-            .ok_or_else(|| format_err("invalid_document_source"))?;
-        let scheme = path.split_once(':').is_some_and(|(scheme, _)| {
-            let mut chars = scheme.bytes();
-            chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
-        });
-        if self.document_id.is_some()
-            || Path::new(path).is_absolute()
-            || path.contains('\\')
-            || path.contains("://")
-            || scheme
-        {
-            return Err(format_err("invalid_document_source"));
-        }
-        Ok(path)
-    }
-
     pub(super) fn format(&self) -> &str {
         &self.format
     }
@@ -847,35 +824,10 @@ async fn frame<R: tokio::io::AsyncRead + Unpin>(
     value.result.ok_or_else(|| err("document_plugin_result"))
 }
 
-pub(super) struct RootDocumentPlan {
-    pub(super) args: InspectArgs,
-    pub(super) root_id: Uuid,
-    pub(super) target: Target,
-    pub(super) launch: Launch,
-    pub(super) source_not_after: std::time::Instant,
-}
-
-impl RootDocumentPlan {
-    pub(super) fn binding(&self) -> Value {
-        json!({"root_id":self.root_id,"target":target_binding(&self.target),"plugin":self.launch.binding()})
-    }
-}
-
-pub(super) fn check_root_document(
-    check: &CheckRootDocument,
-    cancel: &CancellationToken,
-    deadline: std::time::Instant,
-) -> Result<(), ToolError> {
-    check_start(cancel, Some(deadline))?;
-    check()?;
-    check_start(cancel, Some(deadline))
-}
-
 #[derive(Clone, Copy)]
-enum InspectAdmission<'a> {
+enum InspectAdmission {
     WorkspacePath,
     BoundAttachment,
-    AttachedRoot(&'a CheckRootDocument),
 }
 
 struct InspectInput<'a> {
@@ -883,7 +835,7 @@ struct InspectInput<'a> {
     bytes: &'a [u8],
     digest: &'a str,
     output_bytes: usize,
-    admission: InspectAdmission<'a>,
+    admission: InspectAdmission,
 }
 
 enum Input<'a> {
@@ -1032,13 +984,6 @@ async fn call(
         return Err(sandbox_unavailable());
     }
     sandbox_available()?;
-    if let Some(Input::Inspect(InspectInput {
-        admission: InspectAdmission::AttachedRoot(check),
-        ..
-    })) = &input
-    {
-        check_root_document(check, cancel, deadline.into_std())?;
-    }
     let (program, args) = sandbox_argv(&launch);
     let mut child = Command::new(program)
         .args(args)
@@ -1059,7 +1004,7 @@ async fn call(
     let reap_before_return = matches!(
         &input,
         Some(Input::Inspect(InspectInput {
-            admission: InspectAdmission::BoundAttachment | InspectAdmission::AttachedRoot(_),
+            admission: InspectAdmission::BoundAttachment,
             ..
         }))
     );
@@ -1297,7 +1242,7 @@ impl Inner {
         launch: Launch,
         cancel: &CancellationToken,
         deadline: Instant,
-        admission: InspectAdmission<'_>,
+        admission: InspectAdmission,
     ) -> Result<Value, ToolError> {
         let budget = self.settings.max_output_bytes.min(MAX_OUTPUT);
         let content_budget = budget
@@ -1322,129 +1267,6 @@ impl Inner {
             return Err(err("document_output_limit"));
         }
         Ok(value)
-    }
-
-    pub(super) async fn inspect_root_document(
-        self: Arc<Self>,
-        plan: RootDocumentPlan,
-        options: RootDocumentExecution,
-    ) -> Result<RootDocumentInspection, ToolError> {
-        let RootDocumentExecution {
-            cancel,
-            start,
-            check,
-            run_not_after,
-            workspace,
-        } = options;
-        let RootDocumentPlan {
-            args,
-            root_id,
-            target,
-            launch,
-            source_not_after,
-        } = plan;
-        let cancel = cancel.child_token();
-        let cancel_on_drop = cancel.clone().drop_guard();
-        let operation = tokio::spawn(async move {
-            // The supervisor retains admission through parser reap. The actual
-            // reader also owns it while the blocking thread is still running.
-            let reader_workspace = workspace.clone();
-            let _workspace = workspace;
-            let source_not_after = source_not_after.min(run_not_after);
-            let source_deadline = Instant::from_std(source_not_after);
-            let lock = target_lock(&target)?;
-            let guard = tokio::select! { biased;
-                _ = cancel.cancelled() => return Err(err("cancelled")),
-                _ = tokio::time::sleep_until(source_deadline) => return Err(err("timeout")),
-                guard = lock.lock_owned() => guard,
-            };
-            let inner = self.clone();
-            let worker_cancel = cancel.clone();
-            let worker_check = check.clone();
-            let mut worker = tokio::task::spawn_blocking(move || {
-                let _workspace = reader_workspace;
-                let _guard = guard;
-                let validate =
-                    || check_root_document(&worker_check, &worker_cancel, source_not_after);
-                validate()?;
-                // Only verify metadata until the one-shot start is consumed.
-                inner.verify(&target, false)?;
-                validate()?;
-                start()?;
-                validate()?;
-                let dir = inner.verify(&target, false)?;
-                validate()?;
-                let bound = inner.settings.max_file_bytes.min(ROOT_SOURCE_LIMIT);
-                let mut file = open_existing(&inner, &dir, &target, bound)?;
-                validate()?;
-                #[cfg(test)]
-                inner.record_content_read();
-                let (bytes, _) = snapshot_with_preflight(
-                    &mut file,
-                    bound,
-                    validate,
-                    #[cfg(test)]
-                    None,
-                )?;
-                validate()?;
-                inner.check_handle_location(file.as_raw_fd(), &target.resolved)?;
-                inner.verify(&target, false)?;
-                let digest = hash(&bytes);
-                args.verify_digest(&digest)?;
-                validate()?;
-                let parse_started = std::time::Instant::now();
-                if parse_started >= source_not_after {
-                    return Err(err("timeout"));
-                }
-                Ok::<_, ToolError>((args, bytes, digest, parse_started))
-            });
-            let read = tokio::select! { biased;
-                _ = cancel.cancelled() => Err(err("cancelled")),
-                _ = tokio::time::sleep_until(source_deadline) => Err(err("timeout")),
-                result = &mut worker => Ok(result),
-            };
-            let (args, bytes, digest, parse_started) = match read {
-                Ok(result) => result.map_err(|_| err("worker_lost"))??,
-                Err(error) => {
-                    cancel.cancel();
-                    worker.abort();
-                    let _ = worker.await;
-                    return Err(error);
-                }
-            };
-
-            let parse_limit = ROOT_PARSE_LIMIT.min(Duration::from_millis(self.settings.timeout_ms));
-            let publish_not_after = (parse_started + parse_limit).min(run_not_after);
-            check_root_document(&check, &cancel, publish_not_after)?;
-            let mime = media_type(&args.format).expect("validated document format");
-            let source = json!({"root_id":root_id,"path":args.path,"sha256":digest,
-                "bytes":bytes.len(),"media_type":mime});
-            let value = self
-                .inspect_document_bytes(
-                    &args,
-                    &bytes,
-                    &digest,
-                    source,
-                    launch,
-                    &cancel,
-                    Instant::from_std(publish_not_after),
-                    InspectAdmission::AttachedRoot(&check),
-                )
-                .await?;
-            check_root_document(&check, &cancel, publish_not_after)?;
-            Ok(RootDocumentInspection {
-                outcome: ToolOutcome {
-                    status: "completed".into(),
-                    effect: "read".into(),
-                    result: value,
-                    artifacts: vec![],
-                },
-                publish_not_after,
-            })
-        })
-        .await;
-        let _ = cancel_on_drop.disarm();
-        operation.map_err(|_| err("worker_lost"))?
     }
 
     #[allow(clippy::too_many_arguments)]

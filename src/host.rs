@@ -140,8 +140,6 @@ fn plan_restart(explicit_restart: bool, budget: &mut RestartBudget) -> RestartPl
 }
 
 pub async fn run(config: &Config, core: Arc<Core>, shutdown: CancellationToken) -> Result<()> {
-    core.configure_remote_ssh(&config.ssh)
-        .map_err(|_| anyhow::anyhow!("SSH configuration installation failed"))?;
     let work = Arc::new(Semaphore::new(WORK_LIMIT));
     let first = start(config, &shutdown, None).await?;
     core.plugin_running(first.instance, &first.ready);

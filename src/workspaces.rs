@@ -1,7 +1,5 @@
 //! Core-owned registration and private, same-UID access to fixed-workspace workers.
-mod asset_download;
 mod bridge;
-mod context_grant;
 mod registry;
 mod settings;
 mod socket;
@@ -159,8 +157,6 @@ struct Client {
     // Use generation identity so cleanup cannot discard a different binding.
     workers: Mutex<HashMap<Uuid, Arc<Worker>>>,
     subscriptions: Mutex<HashMap<Uuid, Arc<Worker>>>,
-    asset_downloads: Mutex<HashMap<Uuid, asset_download::Entry>>,
-    context_grants: Mutex<HashMap<Uuid, context_grant::Entry>>,
 }
 impl Client {
     fn new(closed: CancellationToken) -> Self {
@@ -169,8 +165,6 @@ impl Client {
             closed,
             workers: Mutex::default(),
             subscriptions: Mutex::default(),
-            asset_downloads: Mutex::default(),
-            context_grants: Mutex::default(),
         }
     }
     async fn connect(&self, worker: Arc<Worker>) -> Result<Arc<WorkerClient>, RpcError> {
@@ -512,10 +506,6 @@ impl Host {
     fn workbench_info(&self) -> Value {
         let mut capabilities = vec![
             "workbench.info",
-            "workbench.asset_grant",
-            "workbench.asset_grant.download_status",
-            "workbench.asset_grant.model_text",
-            "workbench.context_grant",
             "workbench.settings.get",
             "workbench.settings.save",
             "workbench.provider.settings.get",
@@ -932,12 +922,6 @@ impl Host {
             return self
                 .shared_settings_method(client, shared, params, None)
                 .await;
-        }
-        if let Some(action) = name.strip_prefix("workbench.context_grant.") {
-            return self.context_grant_method(client, action, params).await;
-        }
-        if let Some(action) = name.strip_prefix("workbench.asset_grant.") {
-            return self.asset_download_method(client, action, params).await;
         }
         match name {
             "workbench.info" => {
@@ -1662,12 +1646,10 @@ async fn handle(
     output: &Output,
     id: Value,
     mut value: Value,
-    peer_pid: Option<u32>,
+    _peer_pid: Option<u32>,
 ) {
     let params = value["params"].take();
     let result = match value["method"].as_str() {
-        Some("workbench.worker.model_text") => host.managed_model_page(peer_pid, params).await,
-        Some("workbench.worker.context") => host.managed_context_read(peer_pid, params).await,
         Some("workbench.request") => match parse::<Request>(params) {
             Ok(args) => match args.workspace_id.as_deref().map(uuid).transpose() {
                 Ok(scope) => Ok(host.business(client, scope, args.request).await),

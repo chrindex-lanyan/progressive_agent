@@ -164,12 +164,7 @@ fn inspection(plan: &Value) -> Option<Value> {
                 .collect::<Option<Vec<_>>>()?;
             display["arguments"] = json!({"queries":queries,"provider":text("provider_id")?});
         }
-        crate::history_access::shared_context::OPEN => {
-            display["arguments"] = json!(crate::history_access::shared_context::Source::from_plan(
-                plan
-            )?);
-        }
-        "help" | "document.capabilities" | "ssh.sources" => {}
+        "help" | "document.capabilities" => {}
         _ => return None,
     }
     // Check the combined encoded size, not only raw argv or individual fields.
@@ -368,16 +363,12 @@ fn public_risks(value: &Value) -> Vec<&str> {
 
 fn approval_summary(record: &crate::journal::ApprovalRecord) -> Value {
     let request = &record.request;
-    let mut summary = json!({"id":record.id,"session_id":record.session_id,"call_id":record.call_id,
+    let summary = json!({"id":record.id,"session_id":record.session_id,"call_id":record.call_id,
         "status":record.status,"created_at":record.created_at,"updated_at":record.updated_at,
         "source":"human","request":{"tool":request["plan"]["name"].as_str().filter(|name| name.len() <= 120),
             "risk":request["plan"]["risk"].as_str().filter(|risk| risk.len() <= 16),"phase":"human",
             "fallback_reason":public_fallback(&request["fallback_reason"]), "risk_reasons":public_risks(&request["risk_reasons"]),
             "deadline_utc":request["deadline_utc"].as_str().filter(|deadline| deadline.len() <= 80)}});
-    if let Some(source) = crate::history_access::shared_context::Source::from_plan(&request["plan"])
-    {
-        summary["request"]["arguments"] = json!(source);
-    }
     summary
 }
 
@@ -558,17 +549,6 @@ impl RuntimeService {
             .await
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn approve_context(
-        self: &Arc<Self>,
-        session: Uuid,
-        approval_id: Uuid,
-        reason: String,
-    ) -> Result<Value, RpcError> {
-        self.decide_approval(session, approval_id, true, reason, true, true)
-            .await
-    }
-
     async fn decide_approval(
         self: &Arc<Self>,
         session: Uuid,
@@ -635,14 +615,8 @@ impl RuntimeService {
                     .approval_in_session(session, approval_id)?
                     .filter(|record| record.status == "pending")
                     .ok_or_else(|| problem("approval is not pending in this session"))?;
-                if approved
-                    && (pending.request["plan"]["name"]
-                        == crate::history_access::shared_context::OPEN)
-                        != context_choice
-                {
-                    return Err(problem(
-                        "choose once or ten minutes for the selected source session",
-                    ));
+                if approved && context_choice {
+                    return Err(problem("cross-session context approvals are unsupported"));
                 }
                 if approved && inspection(&pending.request["plan"]).is_none() {
                     return Err(problem(

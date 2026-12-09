@@ -584,10 +584,6 @@ impl RuntimeService {
                 "runtime is closing or requires recovery",
             ));
         }
-        self.ensure_history_dependencies(session).await?;
-        if !self.member_history_allowed(session) {
-            return Err(problem("member history requires separate authority"));
-        }
         let model =
             super::team_tools::member_history_compatible_model(resolve_model()?, messages, false)?;
         let body = chat::build_request(&model.config, messages, &[]).map_err(|error| {
@@ -610,10 +606,7 @@ impl RuntimeService {
             return Err(problem("member invocation stopped"));
         }
         let admission = || {
-            if cancel.is_cancelled()
-                || !self.member_send_allowed(session)
-                || !self.member_history_allowed(session)
-            {
+            if cancel.is_cancelled() || !self.member_send_allowed(session) {
                 return Err(chat::ProviderError::admission_refused());
             }
             Ok(())

@@ -1,5 +1,5 @@
-use super::history_access_tests::{record_artifact_call, result};
 use super::*;
+use super::{record_artifact_call, result};
 use crate::web_read::test_support::with_transport;
 use axum::routing::get;
 use std::sync::atomic::AtomicUsize;

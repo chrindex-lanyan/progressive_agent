@@ -36,9 +36,6 @@ pub(super) enum TurnOutcome {
 
 #[derive(Clone)]
 pub(super) struct Step {
-    pub(super) ssh_read: bool,
-    pub(super) ssh_exec: bool,
-    pub(super) ssh_write: bool,
     pub(super) id: Uuid,
     pub(super) clock: Value,
     pub(super) model: ActiveModel,
@@ -49,16 +46,6 @@ pub(super) struct Step {
     pub(super) ai_approval: bool,
     pub(super) approval_only: bool,
     pub(super) document_sources: bool,
-    /// Index for schema/transport checks, derived from the exact frozen set.
-    pub(super) history_read: bool,
-    pub(super) frozen_history: Arc<crate::history_access::FrozenHistoryGrants>,
-    pub(super) artifact_read: bool,
-    pub(super) root_read: bool,
-    pub(super) root_document_read: bool,
-    pub(super) root_image_read: Option<bool>,
-    pub(super) root_write: bool,
-    pub(super) root_execute: bool,
-    pub(super) root_instructions: Option<crate::root_instructions::Frozen>,
     pub(super) help_reminder: Option<(u32, u32)>,
     /// Instructions and observed scopes frozen for this exact model request.
     pub(super) instructions: crate::instructions::InstructionLoad,

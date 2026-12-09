@@ -552,3 +552,59 @@ async fn workspace_lifecycle_scheduler_survives_archive_but_restored_sessions_st
     assert_eq!(runs["runs"][0]["reason"], "user_stopped");
     assert!(runs["runs"][0]["input_id"].is_null());
 }
+
+#[tokio::test]
+async fn workspace_get_and_tool_context_report_unified_local_location() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = Storage::open(&temp.path().join("data"), &workspace).unwrap();
+    let tools = Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap());
+    assert_eq!(tools.context_info()["location"], "local");
+    let core = Core::new(store, 2);
+    core.configure_runtime(tools, None, None, RuntimeSettings::default())
+        .await
+        .unwrap();
+    core.initialized();
+    let instance = Uuid::new_v4();
+    let client = core
+        .handle(instance, "client.open", json!({"key":"location"}))
+        .await
+        .unwrap()["client_ref"]
+        .clone();
+    let got = core
+        .handle(
+            instance,
+            "rpc.dispatch",
+            json!({"client_ref":client,"request":wire::request(1,"workspace.get",json!({}))}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(got["response"]["result"]["workspace"]["location"], "local");
+    let info = core
+        .handle(
+            instance,
+            "rpc.dispatch",
+            json!({"client_ref":client,"request":wire::request(2,"system.info",json!({}))}),
+        )
+        .await
+        .unwrap();
+    let caps = info["response"]["result"]["capabilities"]
+        .as_array()
+        .unwrap();
+    for removed in [
+        "grant.session_history",
+        "grant.session_artifacts",
+        "grant.workspace_roots",
+        "grant.remote_ssh",
+        "ssh.connections.list",
+        "session.document_grant",
+        "session.asset_grant",
+    ] {
+        assert!(
+            !caps.iter().any(|c| c == removed),
+            "unexpected capability {removed}"
+        );
+    }
+    core.drain_runtime(std::time::Duration::from_secs(1)).await;
+}

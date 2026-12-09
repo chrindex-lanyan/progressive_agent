@@ -465,15 +465,6 @@ async fn permission_mode_rechecks_a_frozen_scope_instead_of_switching_to_host() 
     assert_eq!(outcome.result["not_started"][0]["status"], "not_started");
 }
 
-fn attached_root_host(ready: bool) -> (tempfile::TempDir, tempfile::TempDir, ToolHost) {
-    let (project, primary) = permission_host_with_probe(ready);
-    let root = tempfile::tempdir().unwrap();
-    let host = primary
-        .attached_root(root.path(), crate::workspace_roots::RootScope::ReadExecute)
-        .unwrap();
-    (project, root, host)
-}
-
 fn mode_less_prepare(host: &ToolHost, scripts: Value) -> PreparedTool {
     host.prepare_with_limits(
         Uuid::new_v4(),
@@ -493,79 +484,6 @@ fn single_command_scope(plan: &PreparedTool) -> Option<Scope> {
     scripts[0].sandbox_scope
 }
 
-fn project_mount_flag(host: &ToolHost, plan: &PreparedTool) -> String {
-    let args: Vec<String> = sandbox_args(host, plan, 0)
-        .into_iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    args.windows(3)
-        .find(|window| window[1] == "." && window[2] == "/workspace")
-        .map(|window| window[0].clone())
-        .expect("the synthetic profile must bind the project itself")
-}
-
-#[test]
-fn attached_root_read_only_candidate_keeps_the_read_only_project_mount() {
-    let (_project, _root, host) = attached_root_host(true);
-    let plan = mode_less_prepare(&host, json!([{"executor":"printf","args":["sample"]}]));
-    assert_eq!(single_command_scope(&plan), Some(Scope::ReadOnlyWorkspace));
-    assert_eq!(project_mount_flag(&host, &plan), "--ro-bind");
-    assert_eq!(plan.risk, crate::tools::Risk::Ask);
-    assert_eq!(
-        plan.risk_reasons,
-        ["os_sandboxed_read_only_workspace_command"]
-    );
-    assert!(
-        plan.summary
-            .contains("1 OS-isolated (0 with writable project mount)"),
-        "{}",
-        plan.summary
-    );
-}
-
-#[test]
-fn attached_root_write_candidate_keeps_the_writable_project_mount() {
-    let (_project, _root, host) = attached_root_host(true);
-    let plan = mode_less_prepare(&host, json!([{"executor":"make","args":["all"]}]));
-    assert_eq!(single_command_scope(&plan), Some(Scope::Workspace));
-    assert_eq!(project_mount_flag(&host, &plan), "--bind");
-    assert_ne!(plan.risk, crate::tools::Risk::Allow);
-    assert!(
-        plan.summary
-            .contains("1 OS-isolated (1 with writable project mount)"),
-        "{}",
-        plan.summary
-    );
-}
-
-#[test]
-fn main_workspace_mode_less_prepare_still_widens_the_mount() {
-    let (_project, host) = permission_host_with_probe(true);
-    let plan = mode_less_prepare(&host, json!([{"executor":"printf","args":["sample"]}]));
-    assert_eq!(single_command_scope(&plan), Some(Scope::Workspace));
-    assert_eq!(project_mount_flag(&host, &plan), "--bind");
-    assert!(
-        plan.summary
-            .contains("1 OS-isolated (1 with writable project mount)"),
-        "{}",
-        plan.summary
-    );
-}
-
-#[test]
-fn attached_root_without_a_verified_sandbox_is_never_widened() {
-    let (_project, _root, host) = attached_root_host(false);
-    let plan = mode_less_prepare(&host, json!([{"executor":"printf","args":["sample"]}]));
-    assert_eq!(single_command_scope(&plan), None);
-    assert_ne!(plan.risk, crate::tools::Risk::Allow);
-    assert!(
-        plan.risk_reasons
-            .iter()
-            .any(|reason| reason == "workspace_sandbox_unavailable"),
-        "{:?}",
-        plan.risk_reasons
-    );
-}
 
 #[tokio::test]
 async fn frozen_read_only_mount_rejects_a_write_while_the_writable_control_succeeds() {

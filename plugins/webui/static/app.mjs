@@ -2,9 +2,6 @@ import {createPanelTabs} from './views/tabs.mjs';
 import {createState,context,current,operationId,selectSession,activeSession,eligibility,hasUnconfirmedUploadSubmit,memberPageHash,memberPageFromHash,sessionHash,sessionFromHash,sessionIdFromHash,teamSupported} from './state.mjs';
 import {createSessionList} from './session-list.mjs';
 import {createSessionHistory} from './session-history.mjs';
-import {createHistoryGrants} from './history-grants.mjs';
-import {createSshGrants} from './ssh-grants.mjs';
-import {createRootGrants} from './root-grants.mjs';
 import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isTransientError,isTransientBannerText} from './rpc.mjs';
 import {createWorkbenchClient,createWorkbenchView,parseWorkspaceHash,workspaceHash,browserTabWorkspaceDrafts,isArchivedWorkspace} from './workbench.mjs';
 import {createEvents} from './events.mjs';
@@ -57,14 +54,14 @@ function defaultSessionTitle(){
 const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authenticated&&state.workbench,
   beforeSelect:checkWorkspaceSwitch,onSelect:switchWorkspace,onError:error=>{if(error.status===401)onError(error);},
   defaultTitle:defaultSessionTitle,onListChange:()=>syncWorkbenchChrome(),onSessionsChange:(workspaceId,sessions)=>{
-    if(state.authenticated&&state.workspaceId===workspaceId){state.sessions=sessions;historyGrants.render();}
+    if(state.authenticated&&state.workspaceId===workspaceId){state.sessions=sessions;}
   },
   onSessionArchive:()=>actions.lifecycle('archive'),
   onSessionStop:()=>actions.stop('immediate'),
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id}).bind();
 let rendering=false;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();jobs.render();automations.render();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()==='files')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();automations.render();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()==='files')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
 function clearTransientChatError(){
   const node=$('chat-status');
   if(!node||!node.textContent)return;
@@ -178,9 +175,6 @@ const workspace=createWorkspaceView(state,choose,imageViews,artifactViews,{loadO
   titleRpc:rpc,refreshTitle:()=>{events.schedule();void loadSessions();},onTitleError:onError,previewRpc:rpc,onPreviewUnauthorized:onError});
 const sessionList=createSessionList(state,{rpc,onError,onChange:query=>{workspace.search(query);workspace.sessions();},onLoaded:restoreRememberedSession});
 const sessionHistory=createSessionHistory(state,{rpc,onError});
-const historyGrants=createHistoryGrants(state,{rpc,onError});
-const rootGrants=createRootGrants(state,{rpc,onError});
-const sshGrants=createSshGrants(state,{rpc,onError});
 const usage=createUsageView(state);
 const navigation=createSessionNavigation();
 const sidebar=createSessionSidebar();
@@ -202,10 +196,9 @@ const blackboard=createBlackboardView(state,{rpc,onUnauthorized:onError});
 const plan=createTaskPlanView(state,{rpc,onUnauthorized:onError});
 const jobs=createJobsView(state,{rpc,onChange:render,onError});
 const automations=createAutomationsView(state,{rpc,onError});
-const events=createEvents({state,rpc,onChange:render,onPreviewChange:workspace.renderPreviewFrame,onError:error=>onError(error,'chat-status',{observation:true}),onHealthy:clearTransientChatError,onConnection:value=>{state.sshConnectionReady=value.startsWith('已连接');$('connection-status').textContent=value;
+const events=createEvents({state,rpc,onChange:render,onPreviewChange:workspace.renderPreviewFrame,onError:error=>onError(error,'chat-status',{observation:true}),onHealthy:clearTransientChatError,onConnection:value=>{$('connection-status').textContent=value;
     // Recovery clears a stale transient banner; explicit action errors stay visible.
-    if(state.sshConnectionReady)clearTransientChatError();
-    sshGrants.render();syncSessionAuthorization();},onConnectionReady:()=>{team?.reconnectObservation();void settings.workspaceLifecycle.refresh({quiet:true});void refreshConnectionLists();},onTeamActivity:payload=>team?.noteActivity(payload),onWorkspaceChanged:payload=>settings.workspaceLifecycle.note(payload),onHistoryState:payload=>sessionHistory.noteState(payload),onRunActivity:()=>workbench.refreshActivity(state.workspaceId),onDocumentGrantChanged:(payload,options)=>sessionDocuments.noteChanged(payload,options),onTitleChange:()=>void loadSessions(),reconcileHistory:()=>sessionHistory.reconcile(),reconcileWorkspace:()=>settings.workspaceLifecycle.refresh({quiet:true}),onGrantRevoked:payload=>{historyGrants.noteRevoked(payload);rootGrants.noteRevoked(payload);sshGrants.noteRevoked(payload);},reconcileGrants:async()=>{await historyGrants.refresh();await rootGrants.refresh();await sshGrants.refresh({automatic:true});},onJob:payload=>jobs.note(payload),reconcileJobs:()=>jobs.reconcile(),onBlackboardChanged:blackboard.invalidate,reconcilePlan:plan.reconcile});
+    if(value.startsWith('已连接'))clearTransientChatError();},onConnectionReady:()=>{team?.reconnectObservation();void settings.workspaceLifecycle.refresh({quiet:true});void refreshConnectionLists();},onTeamActivity:payload=>team?.noteActivity(payload),onWorkspaceChanged:payload=>settings.workspaceLifecycle.note(payload),onHistoryState:payload=>sessionHistory.noteState(payload),onRunActivity:()=>workbench.refreshActivity(state.workspaceId),onTitleChange:()=>void loadSessions(),reconcileHistory:()=>sessionHistory.reconcile(),reconcileWorkspace:()=>settings.workspaceLifecycle.refresh({quiet:true}),onJob:payload=>jobs.note(payload),reconcileJobs:()=>jobs.reconcile(),onBlackboardChanged:blackboard.invalidate,reconcilePlan:plan.reconcile});
 const actions=createActions({state,rpc,render,refresh:events.schedule,loadSessions,onError,imageUploads,documentUploads,feedback});
 const thinking=createThinkingControls(state,{rpc,render,onError,refresh:events.schedule});
 const permission=createPermissionControls(state,{rpc,render,onError,refresh:events.schedule});
@@ -468,7 +461,7 @@ function logoutLocal(){
   hostInfoRequest++;
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;
   $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();documentUploads.clear();sessionDocuments.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';$('composer-document-files').value='';
-  permission.sync();plan.sync();blackboard.sync();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();syncInspectorHint();workspaceFiles.reset();inspectorSpace.reset();
+  permission.sync();plan.sync();blackboard.sync();sessionHistory.render();syncInspectorHint();workspaceFiles.reset();inspectorSpace.reset();
   $('app-view').hidden=true;$('login-view').hidden=false;$('token-input').value='';$('composer-input').value='';$('prompt-override').value='';
   $('session-search').value='';workspace.search('');navigation.close();sidebar.reset();
   sessionList.clear();
@@ -524,7 +517,6 @@ const inspectorTabs=createPanelTabs($('inspector-nav'), [
   {id:'session-team-panel',label:'团队'},
   {id:'usage-panel',label:'用量'},
   {id:'activity-details',ids:['activity-details','approvals-panel'],label:'运行',extra:true},
-  {id:'authorization-panel',label:'授权',extra:true},
   {id:'history-panel',label:'搜索',extra:true},
   {id:'automations-panel',label:'自动化',extra:true},
   {id:'management-panel',ids:['management-panel','export-panel','model-panel'],label:'会话',extra:true},
@@ -565,16 +557,6 @@ function syncTeam(){
 $('session-team-panel').addEventListener('toggle',syncTeam);
 $('settings-dialog').addEventListener('close',syncTeam);
 $('settings-dialog').addEventListener('toggle',syncTeam);
-let sessionAuthorizationEpoch;
-function syncSessionAuthorization(){
-  const panel=$('authorization-panel');
-  if(sessionAuthorizationEpoch!==state.epoch){
-    sessionAuthorizationEpoch=state.epoch;
-    for(const details of panel.querySelectorAll('details[open]'))details.open=false;
-  }
-  const available=['root-grants','ssh-grants','history-grants'].some(id=>!$(id).hidden);
-  if(panel.hidden===available)panel.hidden=!available;
-}
 function syncSessionManagement(){
   const input=$('manage-session-id'),id=state.authenticated?(state.session?.id??''):'';
   if(input.value!==id){input.value=id;status('copy-session-id-status','');}

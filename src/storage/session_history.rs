@@ -113,16 +113,7 @@ impl<'a> Reader<'a> {
     }
     // The caller must admit this exact source before constructing the reader.
     // A scope is a bound, never a permission or a change to Store identity.
-    pub(super) fn for_source(
-        store: &'a Storage,
-        workspace: Uuid,
-        session: Uuid,
-        control: &'a dyn Fn() -> std::result::Result<(), RpcError>,
-    ) -> Self {
-        let mut reader = Self::new(store, control);
-        reader.source_scope = Some((workspace, session));
-        reader
-    }
+
     pub(super) fn workspace_id(&self) -> Uuid {
         self.source_scope
             .map_or(self.store.workspace_id, |(workspace, _)| workspace)
@@ -243,9 +234,6 @@ impl<'a> Reader<'a> {
             .borrow_mut()
             .insert(reference.sha256.clone(), bytes.clone());
         Ok(bytes)
-    }
-    pub(super) fn text(&self, event: &JournalEvent) -> std::result::Result<String, RpcError> {
-        visible_text(event, &|reference| self.asset(reference))
     }
 
     fn readable_text(
@@ -425,85 +413,6 @@ fn reference(event: &JournalEvent, text: &history_index::VisibleText) -> Value {
 }
 
 impl Storage {
-    #[cfg(target_os = "linux")]
-    pub(crate) fn shared_context_page(
-        &mut self,
-        session: Uuid,
-        through: &str,
-        cursor: &crate::history_access::shared_context::Cursor,
-        originals_only: bool,
-        check: &dyn Fn() -> std::result::Result<(), RpcError>,
-    ) -> std::result::Result<Value, RpcError> {
-        let end = sequence(through)?;
-        let mut position = sequence(&cursor.seq)?;
-        if position == 0 || position > end {
-            return Err(invalid());
-        }
-        let (rows, _, _) = self.event_page(session, position - 1, 64, true)?;
-        let reader = Reader::for_source(self, self.workspace_id, session, check);
-        let mut offset = cursor.offset;
-        let mut left = 4096;
-        let mut entries = Vec::new();
-        let start = position;
-        for event in &rows {
-            reader.check()?;
-            if position > end {
-                break;
-            }
-            if event.seq != position.to_string() {
-                return Err(limited("shared context snapshot changed"));
-            }
-            let eligible = match role(event) {
-                Some("user") => reader.workspace_text(event)?.map(|text| (text, "user")),
-                Some("assistant") if !originals_only => Some((reader.text(event)?, "assistant")),
-                // Tool outcomes can hold private source data. Only their public completion state
-                // is part of a conversation share. No artifact or tool argument is dereferenced.
-                Some("tool") if !originals_only => event.payload["status"]
-                    .as_str()
-                    .filter(|state| {
-                        matches!(
-                            *state,
-                            "completed" | "failed" | "cancelled" | "denied" | "skipped"
-                        )
-                    })
-                    .map(|state| (state.to_owned(), "tool")),
-                _ => None,
-            };
-            if let Some((text, role)) = eligible.filter(|(text, _)| !text.is_empty()) {
-                if offset >= text.len() || !text.is_char_boundary(offset) {
-                    return Err(invalid());
-                }
-                let to = before(&text, offset.saturating_add(left).min(text.len()));
-                if to == offset {
-                    break;
-                }
-                entries.push(
-                    json!({"seq":event.seq,"event_id":event.event_id,"role":role,
-                  "text":&text[offset..to],"offset":offset,"end":to,"bytes":text.len()}),
-                );
-                left -= to - offset;
-                if to < text.len() {
-                    offset = to;
-                    break;
-                }
-            } else if offset != 0 {
-                return Err(invalid());
-            }
-            position += 1;
-            offset = 0;
-            if left == 0 || entries.len() == 8 {
-                break;
-            }
-        }
-        if position == start && offset == cursor.offset {
-            return Err(limited("shared context cursor did not advance"));
-        }
-        Ok(
-            json!({"entries":entries,"next_cursor":(position<=end).then(||json!({"seq":position.to_string(),"offset":offset})),
-          "historical_evidence":true,"instruction_authority":"none"}),
-        )
-    }
-
     pub(crate) fn session_search(
         &self,
         args: SearchSession,
@@ -517,18 +426,6 @@ impl Storage {
         control: &dyn Fn() -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<Value, RpcError> {
         let reader = Reader::new(self, control);
-        self.session_search_with_reader(args, &reader, MAX_SCAN_EVENTS, SCAN_BYTES)
-    }
-
-    pub(super) fn session_search_in_workspace(
-        &self,
-        args: SearchSession,
-        workspace: Uuid,
-        control: &dyn Fn() -> std::result::Result<(), RpcError>,
-        workspace_text_only: bool,
-    ) -> std::result::Result<Value, RpcError> {
-        let mut reader = Reader::for_source(self, workspace, args.session_id, control);
-        reader.workspace_text_only = workspace_text_only;
         self.session_search_with_reader(args, &reader, MAX_SCAN_EVENTS, SCAN_BYTES)
     }
 
@@ -746,18 +643,6 @@ impl Storage {
         control: &dyn Fn() -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<Value, RpcError> {
         let reader = Reader::new(self, control);
-        self.session_event_get_with_reader(args, &reader)
-    }
-
-    pub(super) fn session_event_get_in_workspace(
-        &self,
-        args: ReadSessionEvent,
-        workspace: Uuid,
-        control: &dyn Fn() -> std::result::Result<(), RpcError>,
-        workspace_text_only: bool,
-    ) -> std::result::Result<Value, RpcError> {
-        let mut reader = Reader::for_source(self, workspace, args.session_id, control);
-        reader.workspace_text_only = workspace_text_only;
         self.session_event_get_with_reader(args, &reader)
     }
 

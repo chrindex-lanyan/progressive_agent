@@ -919,7 +919,7 @@ async fn worker_harness_data_and_reload_control_update_live_runtime() {
 }
 
 #[tokio::test]
-async fn worker_eof_preserves_confirmed_claim_but_drops_blocked_batch() {
+async fn worker_eof_preserves_confirmed_state_but_drops_blocked_batch() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -941,51 +941,19 @@ async fn worker_eof_preserves_confirmed_claim_but_drops_blocked_batch() {
         .result(
             &client,
             "session.create",
-            json!({"operation_id":Uuid::new_v4(),"title":"worker EOF"}),
+            json!({"operation_id":Uuid::new_v4(),"title":"worker EOF confirmed"}),
         )
         .await["id"]
         .clone();
-    let mut members = Vec::new();
-    for name in ["confirmed owner", "invoked member", "idle claimant"] {
-        members.push(
-            worker
-                .result(
-                    &client,
-                    "team.member.create",
-                    json!({"session_id":session,"name":name}),
-                )
-                .await["id"]
-                .clone(),
-        );
-    }
-    let [confirmed_owner, invoked, idle]: [Value; 3] = members.try_into().unwrap();
-    let first = worker
+    let member = worker
         .result(
             &client,
-            "team.task.save",
-            json!({"session_id":session,"subject":"already confirmed"}),
+            "team.member.create",
+            json!({"session_id":session,"name":"invoked member"}),
         )
         .await;
-    let confirmed = worker
-        .result(
-            &client,
-            "team.task.claim_next",
-            json!({"session_id":session,"member_id":confirmed_owner}),
-        )
-        .await;
-    assert_eq!(confirmed["id"], first["id"]);
-    assert_eq!(confirmed["owner_member_id"], confirmed_owner);
-    assert_eq!(confirmed["status"], "in_progress");
-    let pending = worker
-        .result(
-            &client,
-            "team.task.save",
-            json!({"session_id":session,"subject":"next unclaimed task"}),
-        )
-        .await;
-    assert_eq!(pending["status"], "pending");
-    assert_eq!(pending["assignment_mode"], "manual");
-    assert_eq!(pending["owner_member_id"], Value::Null);
+    let team = member["team_id"].as_str().unwrap().to_owned();
+    let invoked = member["id"].clone();
 
     let prompt = "hold the worker batch at its first request";
     let request = {
@@ -995,8 +963,8 @@ async fn worker_eof_preserves_confirmed_claim_but_drops_blocked_batch() {
                 wire::request(1, "team.member.invoke", json!({
                     "session_id":session,"member_id":invoked,"input":prompt
                 })),
-                wire::request(2, "team.task.claim_next", json!({
-                    "session_id":session,"member_id":idle
+                wire::request(2, "session.title.set", json!({
+                    "session_id":session,"title":"must-not-run-after-eof"
                 })),
             ]}),
         );
@@ -1045,47 +1013,15 @@ async fn worker_eof_preserves_confirmed_claim_but_drops_blocked_batch() {
         .unwrap()
     };
     let db = open(&f.data_a);
-    let team = confirmed["team_id"].as_str().unwrap();
-    let task = |db: &rusqlite::Connection, id: &Value| {
+    let title = |db: &rusqlite::Connection| -> String {
         db.query_row(
-            "SELECT t.status,t.assignment_mode,t.owner_member_id,t.revision,t.updated_at,
-                    c.team_id,c.member_id,c.claimed_at,
-                    (SELECT count(*) FROM team_task_dispatches WHERE task_id=t.id),
-                    (SELECT count(*) FROM team_member_runs WHERE task_id=t.id),
-                    (SELECT count(*) FROM team_completions WHERE task_id=t.id)
-             FROM team_tasks t JOIN teams g ON g.id=t.team_id
-             JOIN sessions s ON s.id=g.root_session_id
-             LEFT JOIN team_task_claims c ON c.task_id=t.id
-             WHERE t.id=?1 AND t.team_id=?2 AND s.id=?3 AND s.workspace_id=?4",
-            rusqlite::params![id.as_str().unwrap(), team, session.as_str().unwrap(), workspace],
-            |r| Ok(json!({
-                "status": r.get::<_, String>(0)?, "assignment_mode": r.get::<_, String>(1)?,
-                "owner_member_id": r.get::<_, Option<String>>(2)?, "revision": r.get::<_, u64>(3)?,
-                "updated_at": r.get::<_, String>(4)?, "marker_team": r.get::<_, Option<String>>(5)?,
-                "marker_owner": r.get::<_, Option<String>>(6)?, "claimed_at": r.get::<_, Option<String>>(7)?,
-                "history": [r.get::<_, i64>(8)?, r.get::<_, i64>(9)?, r.get::<_, i64>(10)?],
-            })),
+            "SELECT title FROM sessions WHERE id=?1 AND workspace_id=?2",
+            rusqlite::params![session_id, workspace],
+            |r| r.get(0),
         )
         .unwrap()
     };
-    let confirmed_before = task(&db, &confirmed["id"]);
-    let pending_before = task(&db, &pending["id"]);
-    for (before, receipt) in [(&confirmed_before, &confirmed), (&pending_before, &pending)] {
-        for key in [
-            "status",
-            "owner_member_id",
-            "assignment_mode",
-            "revision",
-            "updated_at",
-        ] {
-            assert_eq!(before[key], receipt[key]);
-        }
-        assert_eq!(before["history"], json!([0, 0, 0]));
-    }
-    assert_eq!(confirmed_before["marker_team"], json!(team));
-    assert_eq!(confirmed_before["marker_owner"], confirmed_owner);
-    assert!(confirmed_before["claimed_at"].is_string());
-    assert!(pending_before["marker_owner"].is_null());
+    assert_eq!(title(&db), "worker EOF confirmed");
 
     let run = |db: &rusqlite::Connection| -> (String, String, Option<String>, Option<String>, i64) {
         db.query_row(
@@ -1150,8 +1086,6 @@ async fn worker_eof_preserves_confirmed_claim_but_drops_blocked_batch() {
     assert_eq!(report["workspace_id"], json!(workspace));
     assert_eq!(report["session_id"], session);
     assert_eq!(report["backup"]["full_database_backup"], true);
-    // The CLI verifies data equivalence. Its source inventory fingerprint
-    // also binds filesystem identity and is not the backup's database digest.
     assert_eq!(report["backup"]["current_data_verified"], true);
     assert_eq!(report["business_state"]["active_members"], 1);
     for key in ["active_runs", "active_jobs", "active_dispatches"] {
@@ -1169,11 +1103,9 @@ async fn worker_eof_preserves_confirmed_claim_but_drops_blocked_batch() {
     assert_eq!(report["deletion_authority"], false);
     assert_eq!(persisted(), before);
 
-    // Neither the archive nor the restored copy enters normal startup.
     for store in [&f.data_a, &restored] {
         let db = open(store);
-        assert_eq!(task(&db, &confirmed["id"]), confirmed_before);
-        assert_eq!(task(&db, &pending["id"]), pending_before);
+        assert_eq!(title(&db), "worker EOF confirmed");
         assert_eq!(run(&db), started);
     }
     assert!(

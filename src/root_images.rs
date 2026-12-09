@@ -1,6 +1,7 @@
 //! Closed provenance for private workspace images. Records do not grant access.
 use crate::history_access::SourcePermission;
 use crate::journal::JournalEvent;
+use crate::storage::AssetRef;
 use crate::wire::{CONFLICT, RpcError};
 use crate::workspace_roots::RootSource;
 use serde::{Deserialize, Serialize};
@@ -280,6 +281,58 @@ struct ProjectionDescriptor {
     request_bytes: u64,
 }
 
+fn frozen_root_image_definitions(primary: bool) -> Vec<Value> {
+    vec![
+        json!({"type":"function","function":{"name":"root_image_read",
+        "description":if primary { "Inspect one PNG/JPEG image from this workspace. Relative path only. Saves a private normalized copy for this same main session. Use a smaller image or a new session when context is full." }
+            else { "Inspect one PNG/JPEG image from an explicitly image-enabled attached root. Relative path only. Saves a private normalized copy for this same main session. Use a smaller image or a new session when context is full." },
+        "parameters":{"type":"object","additionalProperties":false,"required":if primary { json!(["path"]) } else { json!(["root_id","path"]) },
+            "properties":{"root_id":{"type":"string","format":"uuid"},"path":{"type":"string"}}}}}),
+    ]
+}
+
+fn frozen_root_image_exposed(
+    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
+    snapshot: &JournalEvent,
+) -> Result<Option<bool>, RpcError> {
+    if snapshot.payload["tool_name_mapping"]["root_image_read"] != METHOD {
+        return Ok(None);
+    }
+    let reference: AssetRef =
+        serde_json::from_value(snapshot.payload["tools_asset"].clone()).map_err(|_| invalid())?;
+    let tools: Vec<Value> =
+        serde_json::from_slice(&crate::projection::verified_asset(read, &reference)?)
+            .map_err(|_| invalid())?;
+    let mut matching = tools
+        .iter()
+        .filter(|tool| tool["function"]["name"] == "root_image_read");
+    let Some(tool) = matching.next() else {
+        return Ok(None);
+    };
+    if matching.next().is_some() {
+        return Ok(None);
+    }
+    use crate::runtime::tool_description::Version::{Legacy, RequiredV1};
+    let marker = crate::runtime::tool_description::Version::from_marker(&snapshot.payload)?;
+    let versions = marker
+        .as_ref()
+        .map_or(&[Legacy, RequiredV1][..], std::slice::from_ref);
+    for primary in [false, true] {
+        for &version in versions {
+            if crate::runtime::wire_definitions_with_version(
+                frozen_root_image_definitions(primary),
+                version,
+            )
+            .last()
+                == Some(tool)
+            {
+                return Ok(Some(primary));
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn verify_root_image_bindings(
     workspace: Uuid,
     session: Uuid,
@@ -463,10 +516,7 @@ pub(crate) fn verify_root_image_bindings_controlled(
         }
         let arguments: Value = serde_json::from_str(&business).map_err(|_| invalid())?;
         let expected = if record.version == 2 {
-            if crate::runtime::root_image_tools::frozen_exposed(read, snapshot)
-                .map_err(|_| invalid())?
-                != Some(true)
-            {
+            if frozen_root_image_exposed(read, snapshot).map_err(|_| invalid())? != Some(true) {
                 return Err(invalid());
             }
             json!({"path":record.path})

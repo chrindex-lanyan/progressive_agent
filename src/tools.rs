@@ -372,53 +372,6 @@ pub struct ToolOutcome {
 }
 pub type StartFn = Box<dyn FnOnce() -> Result<(), ToolError> + Send + 'static>;
 
-pub(crate) type CheckRemoteSsh = std::sync::Arc<dyn Fn() -> Result<(), ToolError> + Send + Sync>;
-
-pub(crate) struct SshReadOnlyExecution {
-    pub(crate) cancel: CancellationToken,
-    pub(crate) start: StartFn,
-    pub(crate) check: CheckRemoteSsh,
-    pub(crate) run_not_after: std::time::Instant,
-    pub(crate) workspace: std::sync::Arc<crate::workspace_gate::WorkspaceLease>,
-}
-
-pub(crate) type CheckRootDocument = std::sync::Arc<dyn Fn() -> Result<(), ToolError> + Send + Sync>;
-
-pub(crate) struct RootDocumentSourceGate<'a> {
-    pub(crate) cancel: &'a CancellationToken,
-    pub(crate) check: &'a CheckRootDocument,
-    pub(crate) not_after: std::time::Instant,
-}
-
-pub(crate) struct RootDocumentExecution {
-    pub(crate) cancel: CancellationToken,
-    pub(crate) start: StartFn,
-    pub(crate) check: CheckRootDocument,
-    pub(crate) run_not_after: std::time::Instant,
-    pub(crate) workspace: std::sync::Arc<crate::workspace_gate::WorkspaceLease>,
-}
-
-pub(crate) type CheckRootImage = std::sync::Arc<dyn Fn() -> Result<(), ToolError> + Send + Sync>;
-
-pub(crate) struct RootImageSourceGate<'a> {
-    pub(crate) cancel: &'a CancellationToken,
-    pub(crate) check: &'a CheckRootImage,
-    pub(crate) not_after: std::time::Instant,
-}
-
-pub(crate) struct RootImageExecution {
-    pub(crate) cancel: CancellationToken,
-    pub(crate) start: StartFn,
-    pub(crate) check: CheckRootImage,
-    pub(crate) run_not_after: std::time::Instant,
-    pub(crate) workspace: std::sync::Arc<crate::workspace_gate::WorkspaceLease>,
-}
-
-pub(crate) struct RootDocumentInspection {
-    pub(crate) outcome: ToolOutcome,
-    pub(crate) publish_not_after: std::time::Instant,
-}
-
 pub(crate) type ReadBoundDocument = Box<
     dyn FnOnce(
             &CancellationToken,
@@ -867,63 +820,6 @@ mod unsupported {
         ) -> Option<Vec<&'static str>> {
             None
         }
-        pub(crate) fn ssh_definitions(&self, _: bool, _: bool) -> Vec<Value> {
-            Vec::new()
-        }
-        pub(crate) fn prepare_ssh_readonly(
-            &self,
-            _: Uuid,
-            _: &str,
-            _: Value,
-            _: crate::remote_ssh::RemoteSshSource,
-            _: std::sync::Arc<crate::remote_ssh::ResolvedConnection>,
-        ) -> Result<PreparedTool, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) async fn execute_ssh_readonly(
-            &self,
-            _: PreparedTool,
-            _: SshReadOnlyExecution,
-        ) -> ToolOutcome {
-            failure(err("unsupported_platform"), "none")
-        }
-        pub(crate) fn prepare_ssh_exec(
-            &self,
-            _: Uuid,
-            _: &str,
-            _: Value,
-            _: crate::remote_ssh::RemoteSshSource,
-            _: std::sync::Arc<crate::remote_ssh::ResolvedConnection>,
-        ) -> Result<PreparedTool, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) async fn execute_ssh_exec(
-            &self,
-            _: PreparedTool,
-            _: SshReadOnlyExecution,
-        ) -> ToolOutcome {
-            failure(err("unsupported_platform"), "none")
-        }
-        pub(crate) fn prepare_ssh_write(
-            &self,
-            _: Uuid,
-            _: &str,
-            _: Value,
-            _: crate::remote_ssh::RemoteSshSource,
-            _: std::sync::Arc<crate::remote_ssh::ResolvedConnection>,
-        ) -> Result<PreparedTool, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) async fn execute_ssh_write(
-            &self,
-            _: PreparedTool,
-            _: SshReadOnlyExecution,
-        ) -> ToolOutcome {
-            failure(err("unsupported_platform"), "none")
-        }
-        pub fn new(_: &Path, _: ToolSettings) -> Result<Self, ToolError> {
-            Err(err("unsupported_platform"))
-        }
         pub fn protect(&mut self, _: &Path) -> Result<(), ToolError> {
             Err(err("unsupported_platform"))
         }
@@ -949,69 +845,6 @@ mod unsupported {
         }
         pub(crate) fn publish_credential_protection(&self, _: CredentialProtection) {}
         pub(crate) fn retain_uncertain_credential_protection(&self, _: CredentialProtection) {}
-        pub(crate) fn attached_root(
-            &self,
-            _: &Path,
-            _: crate::workspace_roots::RootScope,
-        ) -> Result<Self, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) fn attached_root_with_document_read(
-            &self,
-            _: &Path,
-            _: crate::workspace_roots::RootScope,
-        ) -> Result<Self, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) fn attached_root_with_image_read(
-            &self,
-            _: &Path,
-            _: crate::workspace_roots::RootScope,
-            _: bool,
-        ) -> Result<Self, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) fn prepare_root_image_read(
-            &self,
-            _: Uuid,
-            _: Uuid,
-            _: Value,
-            _: RootImageSourceGate<'_>,
-        ) -> Result<PreparedTool, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) async fn execute_root_image_read(
-            &self,
-            _: PreparedTool,
-            _: RootImageExecution,
-        ) -> Result<Vec<u8>, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) fn prepare_root_document_inspect(
-            &self,
-            _: Uuid,
-            _: Uuid,
-            _: Value,
-            _: RootDocumentSourceGate<'_>,
-        ) -> Result<PreparedTool, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) async fn execute_root_document_inspect(
-            &self,
-            _: PreparedTool,
-            _: RootDocumentExecution,
-        ) -> Result<RootDocumentInspection, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) fn root_definitions(&self, _: crate::workspace_roots::RootScope) -> Vec<Value> {
-            Vec::new()
-        }
-        pub(crate) fn root_instructions(
-            &self,
-            _: &std::collections::BTreeSet<std::path::PathBuf>,
-        ) -> Result<crate::instructions::InstructionLoad, ToolError> {
-            Err(ToolError::new("unsupported_platform", false))
-        }
         pub(crate) fn outside_workspace(&self, _: &Path) -> bool {
             false
         }
@@ -1043,7 +876,7 @@ mod unsupported {
             Err(err("unsupported_platform"))
         }
         pub fn context_info(&self) -> Value {
-            json!({"workspace_root":null,"display":null,"os":std::env::consts::OS,
+            json!({"workspace_root":null,"display":null,"location":"local","os":std::env::consts::OS,
                 "arch":std::env::consts::ARCH,"backend":"unsupported","supported":false,
                 "executors":[],"os_sandbox":false,
                 "limitations":["ToolHost construction and all tool execution fail closed on this platform"]})
@@ -1133,17 +966,6 @@ mod unsupported {
             _: CancellationToken,
             _: StartFn,
             _: std::time::Instant,
-        ) -> ToolOutcome {
-            failure(err("unsupported_platform"), "none")
-        }
-        pub(crate) async fn execute_bound_root_read(
-            &self,
-            _: PreparedTool,
-            _: CancellationToken,
-            _: StartFn,
-            _: std::time::Instant,
-            _: std::sync::Arc<std::sync::atomic::AtomicBool>,
-            _: StartFn,
         ) -> ToolOutcome {
             failure(err("unsupported_platform"), "none")
         }

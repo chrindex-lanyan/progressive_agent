@@ -1995,23 +1995,6 @@ pub(crate) struct RootImageProjection {
 }
 
 impl RootImageProjection {
-    pub(crate) fn from_history(
-        workspace: Uuid,
-        session: Uuid,
-        history: &[JournalEvent],
-        selected: &[Uuid],
-        read_asset: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
-        read: RootImageReader<'_>,
-        read_shared: shared_images::Reader<'_>,
-    ) -> Result<Self, RpcError> {
-        let bindings = crate::root_images::verify_root_image_bindings(
-            workspace, session, history, read_asset,
-        )?;
-        let mut images = Self::from_bindings(&bindings, history, selected, read)?;
-        shared_images::add_selected(&mut images, history, selected, read_asset, read_shared)?;
-        Ok(images)
-    }
-
     fn from_bindings(
         bindings: &std::collections::BTreeMap<Uuid, crate::root_images::BoundRootImage>,
         history: &[JournalEvent],
@@ -2040,18 +2023,6 @@ impl RootImageProjection {
             )?;
         }
         Ok(projection)
-    }
-
-    /// A transient normalized candidate is admitted only to the prospective
-    /// request builder. This does not persist bytes or issue a provenance seal.
-    pub(crate) fn with_candidate(
-        mut self,
-        record: crate::root_images::RootImageRecord,
-        provider_tool_id: String,
-        png: Vec<u8>,
-    ) -> Result<Self, RpcError> {
-        self.add(record, provider_tool_id, png)?;
-        Ok(self)
     }
 
     fn add(
@@ -2236,30 +2207,6 @@ fn check_root_image_snapshot(
         return Err(crate::root_images::invalid());
     }
     Ok(())
-}
-
-pub(crate) fn required_root_image_sources(
-    workspace: Uuid,
-    session: Uuid,
-    history: &[JournalEvent],
-    read_asset: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
-) -> Result<BTreeSet<crate::history_access::SourcePermission>, RpcError> {
-    let bindings =
-        crate::root_images::verify_root_image_bindings(workspace, session, history, read_asset)?;
-    let mut needed = BTreeSet::new();
-    for snapshot in history
-        .iter()
-        .filter(|event| event.kind == "request.snapshot")
-    {
-        let selected: Vec<Uuid> = parse(snapshot.payload["context_event_ids"].clone())?;
-        for bound in bindings
-            .values()
-            .filter(|bound| selected.contains(&bound.record().primary_result_event_id))
-        {
-            needed.insert(bound.record().permission());
-        }
-    }
-    Ok(needed)
 }
 
 pub(crate) fn replay_events_with_root_images(

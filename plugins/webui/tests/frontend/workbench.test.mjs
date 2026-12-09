@@ -63,12 +63,12 @@ test('empty managed context never connects a worker socket; rollover closes and 
   const sockets=[],seen=[],activity=[];
   class Socket{constructor(url){this.url=url;sockets.push(this);}close(){this.closed=true;}}
   const events=createEvents({state,rpc:{call(){assert.fail('unexpected RPC');}},onConnection(){},onChange(){},onError(){},
-    onGrantRevoked:p=>seen.push(p.id),onRunActivity:()=>activity.push(state.workspaceId),WebSocketClass:Socket,
+    onWorkspaceChanged:p=>seen.push(p.id),onRunActivity:()=>activity.push(state.workspaceId),WebSocketClass:Socket,
     location:{protocol:'https:',host:'test.invalid'},clock:{setTimeout(){},clearTimeout(){},setInterval(){},clearInterval(){}}});
   events.start();assert.deepEqual(sockets,[]);
   state.workspaceId=A;events.reconnect();const first=sockets.at(-1);assert.equal(first.url,'wss://test.invalid/ws?workspace_id='+A);
   state.workspaceId=B;events.reconnect();const second=sockets.at(-1);assert.equal(second.url,'wss://test.invalid/ws?workspace_id='+B);assert.equal(first.closed,true);
-  const frame=id=>({data:JSON.stringify({method:'grant.revoked',params:{id}})});
+  const frame=id=>({data:JSON.stringify({method:'workspace.changed',params:{id}})});
   first.onmessage(frame(A));second.onmessage(frame(B));assert.deepEqual(seen,[B]);
   const run=(method,type)=>({data:JSON.stringify({method,params:{session_id:S,event:{type}}})});
   first.onmessage(run('session.event','run.started'));

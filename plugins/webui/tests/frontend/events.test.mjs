@@ -20,30 +20,11 @@ function fixture(questionList=null,overrides={}){
     if(method==='question.answer')return {accepted:true,effective:true,question:{id:'q-stable',status:'answered'}};
     throw new Error('Unexpected RPC '+method);
   }};
-  const teamEvents=[],grantEvents=[],connection=[];
-  const controller=createEvents({state,rpc,clock,random:()=>1,WebSocketClass:WS,location:{protocol:'http:',host:'localhost:8787'},onChange(){},onError:e=>errors.push(e),onConnection:value=>connection.push(value),onTeamActivity:p=>teamEvents.push(p),onGrantRevoked:p=>grantEvents.push(p),...overrides});
+  const teamEvents=[],connection=[];
+  const controller=createEvents({state,rpc,clock,random:()=>1,WebSocketClass:WS,location:{protocol:'http:',host:'localhost:8787'},onChange(){},onError:e=>errors.push(e),onConnection:value=>connection.push(value),onTeamActivity:p=>teamEvents.push(p),...overrides});
   async function flush(ms=180){const entries=[...timeouts].filter(([,v])=>v.ms===ms);for(const [key,value]of entries){timeouts.delete(key);await value.fn();}}
-  return {state,rpc,controller,sockets,calls,errors,teamEvents,grantEvents,connection,timeouts,intervals,flush,setSeq:n=>{sequence=n;}};
+  return {state,rpc,controller,sockets,calls,errors,teamEvents,connection,timeouts,intervals,flush,setSeq:n=>{sequence=n;}};
 }
-
-test('client Grant events do not depend on the selected session and reject old sockets and logout',async()=>{
-  const f=fixture();f.state.session=null;f.controller.start();f.sockets[0].onopen();await f.flush();
-  const payload={grant_id:'grant',scope:'read',target:'global'};
-  const frame={data:JSON.stringify({method:'grant.revoked',params:payload})};
-  f.sockets[0].onmessage(frame);assert.deepEqual(f.grantEvents,[payload]);assert.equal(f.calls.length,0);
-  const old=f.sockets[0];f.controller.reconnect();old.onmessage(frame);assert.equal(f.grantEvents.length,1);
-  f.state.session={id:'different'};f.sockets[1].onmessage(frame);assert.equal(f.grantEvents.length,2);
-  f.state.authenticated=false;f.sockets[1].onmessage(frame);assert.equal(f.grantEvents.length,2);
-  f.controller.stop();
-});
-
-test('periodic Grant reconciliation runs without a session and stops after logout',async()=>{
-  let checks=0;const f=fixture(null,{reconcileGrants:async()=>{checks++;}});
-  f.state.session=null;f.controller.start();f.sockets[0].onopen();await f.flush();assert.equal(checks,1);
-  await [...f.intervals.values()][0].fn();assert.equal(checks,2);assert.equal(f.calls.length,0);
-  f.state.authenticated=false;await [...f.intervals.values()][0].fn();assert.equal(checks,2);
-  f.controller.stop();assert.equal(f.intervals.size,0);
-});
 test('stable WebSocket still performs periodic state transcript event reconciliation',async()=>{
   const f=fixture();f.controller.start();f.sockets[0].onopen();await f.flush();assert.equal(f.sockets.length,1);
   const timer=[...f.intervals.values()][0];assert.equal(timer.ms,5000);const before=f.calls.length;f.setSeq(1);await timer.fn();
@@ -110,7 +91,7 @@ test('lossy notification does not advance durable cursor and a gap triggers reco
   assert.equal(f.state.eventCursor,'0');assert.equal(f.state.events.size,0);await f.flush();assert.equal(f.state.eventCursor,'9');f.controller.stop();
 });
 test('an explicit event gap reconciles the current scope without reconnecting or advancing its cursor',async t=>{
-  let grantReads=0;const f=fixture(null,{reconcileGrants:async()=>{grantReads++;}});t.after(()=>f.controller.stop());
+  let workspaceReads=0;const f=fixture(null,{reconcileWorkspace:async()=>{workspaceReads++;}});t.after(()=>f.controller.stop());
   f.state.workbench=true;f.state.workspaceId='workspace-a';
   f.controller.start();const socket=f.sockets[0];socket.onopen();await f.flush();
   const epoch=f.state.connectionEpoch;
@@ -122,7 +103,7 @@ test('an explicit event gap reconciles the current scope without reconnecting or
   assert.deepEqual(f.calls.filter(call=>call.method==='session.events').map(call=>call.params),[{session_id:'a',after_seq:'0',limit:100}]);
   assert.ok(f.calls.some(call=>call.method==='session.state'));
   assert.ok(f.calls.some(call=>call.method==='session.transcript'));
-  assert.equal(grantReads,2);assert.equal(f.state.eventCursor,'9');assert.ok(f.state.events.has('e9'));
+  assert.equal(workspaceReads,2);assert.equal(f.state.eventCursor,'9');assert.ok(f.state.events.has('e9'));
   assert.equal(f.state.workspaceId,'workspace-a');assert.equal(f.state.connectionEpoch,epoch);assert.equal(f.sockets.length,1);
   assert.deepEqual(f.connection,['连接中','已连接']);assert.deepEqual(f.errors,[]);
 });

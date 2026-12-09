@@ -141,12 +141,7 @@ pub(super) fn augment_generic_help(
     read_only: bool,
     skills_available: bool,
     recall_available: bool,
-    history_available: super::history_tools::Visibility,
     web_read_available: bool,
-    root_image_available: Option<bool>,
-    ssh_available: bool,
-    ssh_exec_available: bool,
-    ssh_write_available: bool,
 ) {
     if outcome.status != "completed" {
         return;
@@ -176,7 +171,6 @@ pub(super) fn augment_generic_help(
     // registry, not ToolHost's original six-tool enum. Named base-tool results
     // simply have no help definition to extend.
     extend_help_schema(tools);
-    super::extend_help_names(tools, &history_available.names());
     super::questions::extend_help_schema(tools);
     if recall_available {
         super::extend_help_names(tools, &crate::recall::NAMES);
@@ -187,15 +181,6 @@ pub(super) fn augment_generic_help(
     if skills_available {
         super::skills::extend_help_schema(tools);
     }
-    if ssh_available {
-        super::extend_help_names(
-            tools,
-            &super::ssh_tools::visible_names(ssh_exec_available, ssh_write_available),
-        );
-    }
-    if root_image_available.is_some() {
-        super::extend_help_names(tools, &[super::root_image_tools::NAME]);
-    }
     if web_read_available {
         super::extend_help_names(tools, &[super::web_read_tools::NAME]);
     }
@@ -203,27 +188,9 @@ pub(super) fn augment_generic_help(
         return;
     }
     let mut extra = definitions();
-    if ssh_available {
-        extra.extend(super::ssh_tools::definitions(
-            runtime,
-            ssh_exec_available,
-            ssh_write_available,
-        ));
-    }
-    extra.extend(super::history_tools::definitions(history_available));
-    if history_available.roots {
-        extra.extend(super::root_tools::definitions(
-            runtime,
-            history_available.root_scope(),
-            history_available.root_document_read,
-        ));
-    }
     extra.extend(super::questions::definitions());
     if recall_available {
         extra.extend(super::recall_tools::definitions());
-    }
-    if let Some(primary) = root_image_available {
-        extra.extend(super::root_image_tools::definitions(primary));
     }
     if web_read_available {
         extra.extend(super::web_read_tools::definitions());
@@ -457,25 +424,13 @@ pub(super) async fn call_help_tool(
     let read_only = runtime.session_team_read_only(session);
     let web_read_available =
         !read_only && super::web_read_tools::visible_for_step(runtime, session, run, step).await?;
-    let ssh_available = super::ssh_tools::available_for_step(runtime, session, step);
     let (mut outcome, format_error) = help_outcome(
         runtime,
         args,
         read_only,
         step.skills.available(),
         step.settings.compaction.enabled,
-        super::history_tools::Visibility::current(runtime, session, step),
         web_read_available,
-        if !read_only
-            && super::root_image_tools::visible_for_step(runtime, session, run, step).await?
-        {
-            step.root_image_read
-        } else {
-            None
-        },
-        ssh_available,
-        ssh_available && step.ssh_exec,
-        ssh_available && step.ssh_write,
     );
     if !read_only
         && step.document_sources
@@ -503,50 +458,23 @@ pub(super) fn wire_legacy_help(outcome: &mut ToolOutcome) {
     }
 }
 
-// Keep the independent frozen capability flags visible at this local help boundary.
-#[allow(clippy::too_many_arguments)]
 fn help_outcome(
     runtime: &RuntimeService,
     args: Value,
     read_only: bool,
     skills_available: bool,
     recall_available: bool,
-    history_available: super::history_tools::Visibility,
     web_read_available: bool,
-    root_image_available: Option<bool>,
-    ssh_available: bool,
-    ssh_exec_available: bool,
-    ssh_write_available: bool,
 ) -> (ToolOutcome, bool) {
     let requested = match serde_json::from_value::<HelpArgs>(args) {
         Ok(args) => args.names,
         Err(_) => return (invalid_help(), true),
     };
     let mut all = runtime.tools.definitions();
-    if ssh_available {
-        all.extend(super::ssh_tools::definitions(
-            runtime,
-            ssh_exec_available,
-            ssh_write_available,
-        ));
-    }
-    if !read_only {
-        all.extend(super::history_tools::definitions(history_available));
-        if history_available.roots {
-            all.extend(super::root_tools::definitions(
-                runtime,
-                history_available.root_scope(),
-                history_available.root_document_read,
-            ));
-        }
-    }
     all.extend(definitions());
     all.extend(super::questions::definitions());
     if recall_available {
         all.extend(super::recall_tools::definitions());
-    }
-    if let Some(primary) = root_image_available {
-        all.extend(super::root_image_tools::definitions(primary));
     }
     if web_read_available {
         all.extend(super::web_read_tools::definitions());
@@ -570,19 +498,9 @@ fn help_outcome(
         super::restrict_help_names(&mut all, &allowed);
     } else {
         extend_help_schema(&mut all);
-        super::extend_help_names(&mut all, &history_available.names());
         super::questions::extend_help_schema(&mut all);
         if recall_available {
             super::extend_help_names(&mut all, &crate::recall::NAMES);
-        }
-        if ssh_available {
-            super::extend_help_names(
-                &mut all,
-                &super::ssh_tools::visible_names(ssh_exec_available, ssh_write_available),
-            );
-        }
-        if root_image_available.is_some() {
-            super::extend_help_names(&mut all, &[super::root_image_tools::NAME]);
         }
         if web_read_available {
             super::extend_help_names(&mut all, &[super::web_read_tools::NAME]);

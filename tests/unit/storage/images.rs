@@ -292,13 +292,6 @@ fn consumed_document_requires_exact_main_snapshot_and_current_session() {
         .persist_loaded_attachment_input(prepared, &[], &loaded)
         .unwrap();
     let id = saved.documents[0].document_id;
-    let creator = Uuid::new_v4();
-    let check = || Ok(());
-    assert!(
-        store
-            .create_document_grant(session, other, id, creator, &check)
-            .is_err()
-    );
     let source_step = Uuid::new_v4();
     let mut source = draft(
         session,
@@ -358,71 +351,14 @@ fn consumed_document_requires_exact_main_snapshot_and_current_session() {
         store.read_bound_input_document(&bound, &|| Ok(())).unwrap(),
         *loaded[0].bytes
     );
-    let grant = store
-        .create_document_grant(session, other, id, creator, &check)
-        .unwrap();
-    assert_eq!(
-        store
-            .create_document_grant(session, other, id, creator, &check)
-            .unwrap(),
-        grant
-    );
-    assert_eq!(
-        store.list_document_grants(session).unwrap(),
-        vec![grant.clone()]
-    );
-    assert_eq!(
-        store.list_document_grants(other).unwrap(),
-        vec![grant.clone()]
-    );
     assert!(
         store
-            .prepare_document_grant_read(session, grant.grant_id, &check)
-            .is_err()
-    );
-    let prepared = store
-        .prepare_document_grant_read(other, grant.grant_id, &check)
-        .unwrap();
-    assert_eq!(prepared.grant(), &grant);
-    prepared
-        .verify_source(&|asset| store.read_asset(asset))
-        .unwrap();
-    store.recheck_document_grant_read(&prepared).unwrap();
-    assert!(
-        store
-            .check_input_document_asset_scope(other, &grant.reference)
+            .check_input_document_asset_scope(other, &bound.document.asset)
             .is_err()
     );
     store
-        .check_input_document_asset_scope(session, &grant.reference)
+        .check_input_document_asset_scope(session, &bound.document.asset)
         .unwrap();
-    assert!(!serde_json::to_string(&grant).unwrap().contains("upload"));
-    assert!(store.revoke_document_grant(other, grant.grant_id).unwrap());
-    assert!(store.recheck_document_grant_read(&prepared).is_err());
-    assert!(
-        store
-            .prepare_document_grant_read(other, grant.grant_id, &check)
-            .is_err()
-    );
-    let grant = store
-        .create_document_grant(session, other, id, creator, &check)
-        .unwrap();
-    let prepared = store
-        .prepare_document_grant_read(other, grant.grant_id, &check)
-        .unwrap();
-    store
-        .apply_session_action(other, Uuid::new_v4(), SessionAction::Archive)
-        .unwrap();
-    store
-        .apply_session_action(other, Uuid::new_v4(), SessionAction::Restore)
-        .unwrap();
-    assert!(
-        store
-            .prepare_document_grant_read(other, grant.grant_id, &check)
-            .is_err()
-    );
-    assert!(store.recheck_document_grant_read(&prepared).is_err());
-    assert!(store.list_document_grants(other).unwrap().is_empty());
     let cancelled = || Err(RpcError::new(crate::wire::NOT_READY, "test cancelled"));
     assert_eq!(
         store

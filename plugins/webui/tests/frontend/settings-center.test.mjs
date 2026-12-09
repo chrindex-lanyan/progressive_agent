@@ -597,11 +597,6 @@ test('legacy workspace directory capability alone exposes no writable settings',
 });
 
 
-test('session authorization capabilities alone do not expose global settings', async t => {
-  const f=fixture(t,['grant.workspace_roots','grant.remote_ssh']);f.view.sync();f.view.open();await settle();
-  assert.equal(f.node('settings-btn').hidden,true);assert.equal(f.view.isOpen(),false);
-  await f.view.save();assert.equal(f.calls.length,0);
-});
 
 
 

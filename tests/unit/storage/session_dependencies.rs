@@ -1,5 +1,4 @@
 use super::*;
-use crate::history_access::{HistoryAccess, HistoryQuery, ReadContext};
 use std::process::Command;
 
 #[test]
@@ -147,44 +146,31 @@ fn session_retention_dependencies_own_rows_do_not_create_external_references_and
 #[test]
 fn session_retention_dependencies_revoked_and_deleted_history_consumer_still_preserves_source() {
     let (root, data, _workspace, mut storage, source, consumer) = fixture();
-    let access = HistoryAccess::default();
-    let client = Uuid::new_v4();
     let workspace = storage.workspace_id;
-    access
-        .load_dependencies(
-            workspace,
-            consumer,
-            storage.history_dependencies(consumer).unwrap(),
-        )
-        .unwrap();
-    let grant = access
-        .grant(
-            client,
-            workspace,
-            consumer,
-            source,
-            access.prepare_generation().unwrap(),
-        )
-        .unwrap();
-    storage
-        .read_session_history(
-            ReadContext {
-                consumer,
-                run: Uuid::new_v4(),
-                step: Uuid::new_v4(),
-                call: Uuid::new_v4(),
-                query: HistoryQuery::Search(
-                    serde_json::from_value(
-                        json!({"session_id":source,"query":"record","limit":5,"snippet_bytes":128}),
-                    )
-                    .unwrap(),
-                ),
-            },
-            &access,
-            &|| Ok(()),
-        )
-        .unwrap();
-    access.revoke(client, grant.grant_id).unwrap();
+    storage.append(EventDraft {
+        event_id: Uuid::new_v4(),
+        session_id: consumer,
+        kind: "audit.note".into(),
+        created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
+        payload: json!({
+            "action": crate::history_access::AUDIT_ACTION,
+            "version": 2,
+            "workspace_id": workspace,
+            "consumer_session_id": consumer,
+            "source_session_ids": [source],
+            "source_permissions": [crate::history_access::SourcePermission::new(
+                source,
+                crate::history_access::ReadTarget::SessionHistory,
+            )],
+            "grant_ids": [Uuid::new_v4()],
+            "run_id": Uuid::new_v4(),
+            "step_id": Uuid::new_v4(),
+            "call_id": Uuid::new_v4(),
+            "method": "history.search",
+            "result_bytes": 128,
+            "result_sha256": "a".repeat(64),
+        }),
+    });
     ready(&mut storage, consumer);
     ready(&mut storage, source);
     let record = root.path().join("record.zip");
@@ -810,21 +796,29 @@ fn session_retention_group_dependencies_validate_the_complete_selection() {
 
 #[test]
 fn session_retention_dependencies_v31_grants_do_not_block_normal_retirement() {
-    use crate::history_access::SourcePermission;
     let (root, data, workspace, mut storage, source, consumer) = fixture();
-    let access = HistoryAccess::default();
-    access
-        .grant_session_for(
-            &storage,
-            Uuid::new_v4(),
-            storage.workspace_id,
-            consumer,
-            SourcePermission::history(source),
-            access.prepare_generation().unwrap(),
+    storage
+        .db
+        .execute(
+            "INSERT INTO session_history_grants VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                Uuid::new_v4().to_string(),
+                storage.workspace_id.to_string(),
+                consumer.to_string(),
+                source.to_string(),
+                Uuid::new_v4().to_string(),
+                Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
+            ],
         )
         .unwrap();
     ready(&mut storage, source);
-    assert!(storage.session_history_grants(128).unwrap().is_empty());
+    let remaining: i64 = storage
+        .db
+        .query_row("SELECT count(*) FROM session_history_grants", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(remaining, 0);
     let record = root.path().join("record.zip");
     archive(&storage, source, &record);
     drop(storage);

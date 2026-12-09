@@ -515,20 +515,6 @@ impl RuntimeService {
             instructions::load_for_step(self, session, scope_dirs).await?;
         let skills = skills::load_for_step(self, skill_events, settings.skills.clone()).await?;
         let step_id = Uuid::new_v4();
-        let root_instructions = root_rules::load_for_step(self, session, run, step_id).await?;
-        let root_image_read = if model.capabilities.tools {
-            super::root_image_tools::visible_for_prefix(self, session, &model.config).await?
-        } else {
-            None
-        };
-        let frozen_history: Arc<crate::history_access::FrozenHistoryGrants> = self
-            .history_access
-            .get()
-            .filter(|_| model.capabilities.tools)
-            .map(|access| access.freeze_history_grants(session))
-            .transpose()?
-            .unwrap_or_default()
-            .into();
         let mut c = self.lock();
         let s = c.sessions.get_mut(&session).unwrap();
         // Recheck after any prior lock release; stop linearizes in this domain.
@@ -557,57 +543,10 @@ impl RuntimeService {
             ))
         .then_some((s.failures, settings.tool_failure_help_threshold));
         let step = Step {
-            ssh_read: model.capabilities.tools
-                && self
-                    .history_access
-                    .get()
-                    .is_some_and(|a| a.remote_ssh_available(session)),
-            ssh_exec: model.capabilities.tools
-                && self
-                    .history_access
-                    .get()
-                    .is_some_and(|a| a.remote_ssh_exec_available(session)),
-            ssh_write: model.capabilities.tools
-                && self
-                    .history_access
-                    .get()
-                    .is_some_and(|a| a.remote_ssh_write_available(session)),
-            root_image_read,
             help_reminder,
             ai_approval: host_settings.ai_approval,
             approval_only: false,
             document_sources: false,
-            history_read: frozen_history.has_history(),
-            frozen_history,
-            root_write: model.capabilities.tools
-                && self
-                    .history_access
-                    .get()
-                    .and_then(|a| a.roots().ok())
-                    .is_some_and(|r| r.effects_available(session, false)),
-            root_execute: model.capabilities.tools
-                && self
-                    .history_access
-                    .get()
-                    .and_then(|a| a.roots().ok())
-                    .is_some_and(|r| r.effects_available(session, true)),
-            root_instructions,
-            root_document_read: model.capabilities.tools
-                && self
-                    .history_access
-                    .get()
-                    .and_then(|access| access.roots().ok())
-                    .is_some_and(|roots| roots.document_available(session)),
-            root_read: model.capabilities.tools
-                && self
-                    .history_access
-                    .get()
-                    .is_some_and(|access| access.roots_available(session)),
-            artifact_read: model.capabilities.tools
-                && self.history_access.get().is_some_and(|access| {
-                    access
-                        .available_for(session, crate::history_access::ReadTarget::SessionArtifacts)
-                }),
             instructions,
             instruction_scope_dirs,
             skills,
@@ -686,11 +625,7 @@ impl RuntimeService {
                     Ok((inputs, document_sources))
                 })
                 .await?;
-            step.document_sources = document_sources
-                || self
-                    .history_access
-                    .get()
-                    .is_some_and(|access| access.has_selected_documents(session));
+            step.document_sources = document_sources;
             let automation_inputs = inputs.iter().map(|i| i.id).collect::<Vec<_>>();
             self.db(move |s| s.automation_start_inputs(session, &automation_inputs, run))
                 .await?;

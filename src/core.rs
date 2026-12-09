@@ -26,10 +26,6 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-mod attachment_grants;
-#[cfg(target_os = "linux")]
-mod workbench_asset_download;
-
 pub struct Core {
     clients: Arc<Mutex<ClientRegistry>>,
     storage: Arc<Mutex<Storage>>,
@@ -459,16 +455,6 @@ pub(crate) fn map_ingress_reset_error(error: crate::ingress_settings::ResetError
     }
 }
 impl Core {
-    /// Startup-only pure installation; no credential or SSH configuration I/O.
-    pub fn configure_remote_ssh(
-        &self,
-        settings: &crate::remote_ssh::RemoteSshSettings,
-    ) -> Result<(), RpcError> {
-        if self.initialized.load(Ordering::Acquire) {
-            return Err(RpcError::new(wire::CONFLICT, "Core is already initialized"));
-        }
-        self.history_access.install_remote_ssh(settings)
-    }
     pub fn new(storage: Storage, max_clients: usize) -> Arc<Self> {
         Self::new_with_session_defaults(storage, max_clients, false)
     }
@@ -810,7 +796,6 @@ impl Core {
         self.runtime
             .set(runtime)
             .map_err(|_| RpcError::new(wire::CONFLICT, "runtime is already configured"))?;
-        self.history_access.install_roots(tools);
         Ok(())
     }
     pub async fn configure_catalog_runtime(
@@ -887,7 +872,6 @@ impl Core {
         self.runtime
             .set(runtime)
             .map_err(|_| RpcError::new(wire::CONFLICT, "runtime is already configured"))?;
-        self.history_access.install_roots(tools);
         Ok(())
     }
 
@@ -1173,8 +1157,6 @@ impl Core {
         })
     }
     pub fn activate_services(&self) -> Result<(), RpcError> {
-        self.history_access
-            .load_session_grants(&*self.storage.lock().map_err(|_| internal())?)?;
         if let Some(exports) = self.exports.get() {
             exports.start();
         }
@@ -2071,412 +2053,6 @@ impl Core {
         self.business_with_subject(method, params, "operator").await
     }
 
-    async fn grant_rpc_with_access(
-        &self,
-        method: &str,
-        params: Value,
-        subject: &str,
-        operator: bool,
-    ) -> Result<Value, RpcError> {
-        if !params.is_object() {
-            return Err(RpcError::invalid_params(
-                "grant parameters must be an object",
-            ));
-        }
-        let method = method.to_owned();
-        let subject = subject.to_owned();
-        let history = self.history_access.clone();
-        let history_ready = self.runtime.get().is_some();
-        let storage = self.storage.clone();
-        let clients = self.clients.clone();
-        let stopping = self.stopping.clone();
-        // Bind a persistent grant to the ingress generation before it can wait
-        // in the blocking pool or for Storage. An archive/restore in between
-        // is not fresh operator consent, even if both endpoints are active again.
-        let session_generation = if operator
-            && history_ready
-            && method == "grant.grant"
-            && params.get("lifetime").is_some()
-        {
-            Some(history.prepare_generation()?)
-        } else {
-            None
-        };
-        tokio::task::spawn_blocking(move || {
-            let client = Uuid::parse_str(&subject).ok();
-            if matches!(method.as_str(), "grant.grant" | "grant.revoke")
-                && params.get("lifetime").is_some()
-            {
-                if !operator || !history_ready {
-                    return Err(RpcError::new(
-                        wire::NOT_READY,
-                        "session-lifetime grant management requires an operator ingress",
-                    ));
-                }
-                let creator = client.ok_or_else(|| {
-                    RpcError::invalid_params("session history requires an authenticated operator")
-                })?;
-                let store = storage.lock().map_err(|_| internal())?;
-                let registry = clients.lock().map_err(|_| internal())?;
-                if stopping.load(Ordering::Acquire) {
-                    return Err(RpcError::new(wire::NOT_READY, "core is stopping"));
-                }
-                if registry.owner_of(creator).is_none() {
-                    return Err(RpcError::new(
-                        wire::CLIENT_CLOSED,
-                        "client reference is closed",
-                    ));
-                }
-                if method == "grant.revoke" {
-                    let request: HistoryRevokeArgs = object(params)?;
-                    if request.lifetime.as_deref() != Some("session") {
-                        return Err(RpcError::invalid_params("invalid grant lifetime"));
-                    }
-                    let grant = history.revoke_session_grant(&store, creator, request.grant_id)?;
-                    return Ok(json!({"revoked":true,"grant":grant,"target":grant.target}));
-                }
-                let request: HistoryGrantArgs = object(params)?;
-                if request.selected.is_some()
-                    || request.lifetime.as_deref() != Some("session")
-                    || request.target != "session_history"
-                    || request.scopes != ["read"]
-                    || request.source_workspace_id.is_some()
-                    || request.operation_id.is_some()
-                    || request.confirm.is_some()
-                {
-                    return Err(RpcError::invalid_params(
-                        "session lifetime permits only same-workspace session_history read",
-                    ));
-                }
-                let workspace = store.get_session(request.consumer_session_id)?.workspace_id;
-                let permission = crate::history_access::SourcePermission::in_workspace(
-                    request.source_session_id,
-                    crate::history_access::ReadTarget::SessionHistory,
-                    workspace,
-                    workspace,
-                );
-                let generation = session_generation.ok_or_else(internal)?;
-                let grant = history.grant_session_for(
-                    &store,
-                    creator,
-                    workspace,
-                    request.consumer_session_id,
-                    permission,
-                    generation,
-                )?;
-                return Ok(json!({"grants":[grant],"target":"session_history"}));
-            }
-            // Preflight may perform DB I/O; it must precede the short registry
-            // guard. A lifecycle fence invalidates this prepared generation.
-            let prepared = if method == "grant.grant"
-                && matches!(
-                    params["target"].as_str(),
-                    Some("session_history" | "session_artifacts")
-                ) {
-                if !history_ready {
-                    return Err(RpcError::new(wire::NOT_READY, "runtime is unavailable"));
-                }
-                if params.get("selected").is_some_and(Value::is_null) {
-                    return Err(RpcError::invalid_params("selected must identify one asset"));
-                }
-                let mut args: HistoryGrantArgs = object(params.clone())?;
-                if !matches!(
-                    args.target.as_str(),
-                    "session_history" | "session_artifacts"
-                ) || args.scopes.is_empty()
-                    || args.scopes.iter().any(|scope| scope != "read")
-                    || args.consumer_session_id == args.source_session_id
-                {
-                    return Err(RpcError::invalid_params(
-                        "session history only grants another session's read scope",
-                    ));
-                }
-                if args.source_workspace_id.is_some() {
-                    if args.confirm != Some(true) || args.operation_id.is_none_or(|id| id.is_nil())
-                    {
-                        return Err(RpcError::invalid_params(
-                            "cross-workspace reads require explicit confirmation and operation_id",
-                        ));
-                    }
-                } else if args.operation_id.is_some() || args.confirm.is_some() {
-                    return Err(RpcError::invalid_params(
-                        "cross-workspace confirmation requires source_workspace_id",
-                    ));
-                }
-                let creator = client.ok_or_else(|| {
-                    RpcError::invalid_params("session history requires an authenticated client")
-                })?;
-                let generation = history.prepare_generation()?;
-                let store = storage.lock().map_err(|_| internal())?;
-                store.require_workspace_active()?;
-                let workspace = store.get_session(args.consumer_session_id)?.workspace_id;
-                let source_workspace = args.source_workspace_id.unwrap_or(workspace);
-                if args
-                    .source_workspace_id
-                    .is_some_and(|id| id.is_nil() || id == workspace)
-                {
-                    return Err(RpcError::invalid_params(
-                        "source_workspace_id must name another workspace",
-                    ));
-                }
-                store.validate_history_grant_source(args.consumer_session_id, workspace)?;
-                store.validate_history_grant_source(args.source_session_id, source_workspace)?;
-                if let Some(item) = &mut args.selected {
-                    if args.target != "session_artifacts" || args.source_workspace_id.is_some() {
-                        return Err(RpcError::invalid_params(
-                            "selected assets require a same-workspace model artifact grant",
-                        ));
-                    }
-                    item.verify(&store, args.source_session_id, &|| {
-                        history.check_document_grant_generation(
-                            generation,
-                            &[args.consumer_session_id, args.source_session_id],
-                        )
-                    })?;
-                }
-                Some((args, creator, workspace, generation))
-            } else {
-                None
-            };
-            let prepared_root = if method == "grant.grant" && params["target"] == "workspace_root" {
-                if !history_ready {
-                    return Err(RpcError::new(wire::NOT_READY, "runtime is unavailable"));
-                }
-                let args: RootGrantArgs = object(params.clone())?;
-                if args.target != "workspace_root" {
-                    return Err(RpcError::invalid_params("invalid root target"));
-                }
-                let scope = crate::workspace_roots::RootScope::parse(&args.scopes)?;
-                let creator = client.ok_or_else(|| {
-                    RpcError::invalid_params("root grants require an authenticated client")
-                })?;
-                let generation = history.prepare_generation()?;
-                let workspace = {
-                    let store = storage.lock().map_err(|_| internal())?;
-                    store.require_workspace_active()?;
-                    let info = store.get_session(args.consumer_session_id)?;
-                    if store.session_metadata(args.consumer_session_id)?.lifecycle
-                        != crate::journal::SessionLifecycle::Active
-                    {
-                        return Err(RpcError::new(
-                            wire::CONFLICT,
-                            "root grants require an active session",
-                        ));
-                    }
-                    info.workspace_id
-                };
-                let roots = history.roots()?;
-                let root = if args.image_read {
-                    roots.prepare_scoped_with_reads(
-                        workspace,
-                        &args.root_path,
-                        scope,
-                        args.document_read,
-                        true,
-                    )?
-                } else if args.document_read {
-                    roots.prepare_scoped_with_document_read(
-                        workspace,
-                        &args.root_path,
-                        scope,
-                        true,
-                    )?
-                } else {
-                    roots.prepare_scoped(workspace, &args.root_path, scope)?
-                };
-                Some((
-                    creator,
-                    workspace,
-                    args.consumer_session_id,
-                    root,
-                    generation,
-                ))
-            } else {
-                None
-            };
-            let prepared_ssh = if method == "ssh.connections.list"
-                || (method == "grant.grant" && params["target"] == "remote_ssh")
-            {
-                if !cfg!(target_os = "linux") || !history_ready {
-                    return Err(RpcError::new(wire::NOT_READY, "SSH is unavailable"));
-                }
-                let creator = client.ok_or_else(|| {
-                    RpcError::invalid_params("SSH grants require an authenticated client")
-                })?;
-                let (consumer, args) = if method == "ssh.connections.list" {
-                    let request: SshConnectionsArgs = object(params.clone())?;
-                    (request.consumer_session_id, None)
-                } else {
-                    let args: SshGrantArgs = object(params.clone())?;
-                    let mut seen = std::collections::BTreeSet::new();
-                    if args.target != "remote_ssh"
-                        || !args.confirm
-                        || args.scopes.is_empty()
-                        || args.scopes.len() > 3
-                        || args
-                            .scopes
-                            .iter()
-                            .any(|s| !matches!(s.as_str(), "read" | "execute" | "write"))
-                        || !args.scopes.iter().all(|s| seen.insert(s))
-                    {
-                        return Err(RpcError::invalid_params(
-                            "SSH requires explicit account read/execute/write confirmation",
-                        ));
-                    }
-                    (args.consumer_session_id, Some(args))
-                };
-                let generation = history.prepare_generation()?;
-                let store = storage.lock().map_err(|_| internal())?;
-                store.require_workspace_active()?;
-                let workspace = store.get_session(consumer)?.workspace_id;
-                store.validate_history_grant_source(consumer, workspace)?;
-                Some((creator, workspace, consumer, generation, args))
-            } else {
-                None
-            };
-            let registry = clients.lock().map_err(|_| internal())?;
-            if stopping.load(Ordering::Acquire) {
-                return Err(RpcError::new(wire::NOT_READY, "core is stopping"));
-            }
-            if client.is_some_and(|client| registry.owner_of(client).is_none()) {
-                return Err(RpcError::new(
-                    wire::CLIENT_CLOSED,
-                    "client reference is closed",
-                ));
-            }
-            if let Some((creator, workspace, consumer, generation, args)) = prepared_ssh {
-                if let Some(args) = args {
-                    let grant = history.grant_remote_ssh(
-                        creator,
-                        workspace,
-                        consumer,
-                        &args.connection_id,
-                        &args.expected_configuration_sha256,
-                        &args.scopes,
-                        generation,
-                    )?;
-                    return Ok(json!({"target":"remote_ssh","grants":[grant]}));
-                }
-                // Reject a lifecycle change between DB validation and the short
-                // authenticated-client commit boundary for user metadata too.
-                if history.prepare_generation()? != generation {
-                    return Err(crate::remote_ssh::denied("ssh_lifecycle_changed"));
-                }
-                return Ok(json!({"connections":history.configured_remote_ssh(workspace)}));
-            }
-            if let Some((creator, workspace, consumer, root, generation)) = prepared_root {
-                let grant = history.grant_root(creator, workspace, consumer, root, generation)?;
-                return Ok(json!({"grants":[grant],"target":"workspace_root"}));
-            }
-            if let Some((args, creator, workspace, generation)) = prepared {
-                let target = if args.target == "session_artifacts" {
-                    crate::history_access::ReadTarget::SessionArtifacts
-                } else {
-                    crate::history_access::ReadTarget::SessionHistory
-                };
-                let mut permission = crate::history_access::SourcePermission::in_workspace(
-                    args.source_session_id,
-                    target,
-                    args.source_workspace_id.unwrap_or(workspace),
-                    workspace,
-                );
-                if let crate::history_access::SourcePermission::Session(source) = &mut permission {
-                    source.selected = args.selected;
-                }
-                let grant = if let Some(operation_id) = args.operation_id {
-                    history.grant_cross_for(
-                        creator,
-                        workspace,
-                        args.consumer_session_id,
-                        permission,
-                        operation_id,
-                        generation,
-                    )?
-                } else {
-                    history.grant_for(
-                        creator,
-                        workspace,
-                        args.consumer_session_id,
-                        permission,
-                        generation,
-                    )?
-                };
-                return Ok(json!({"grants":[grant],"target":target}));
-            }
-            if method == "grant.revoke"
-                && let Some(creator) = client
-            {
-                let args: HistoryRevokeArgs = object(params.clone())?;
-                match history.revoke(creator, args.grant_id) {
-                    Ok(grant) => {
-                        return Ok(json!({"revoked":true,"grant":grant,"target":grant.target}));
-                    }
-                    Err(error)
-                        if error.data.as_ref().and_then(|v| v["code"].as_str())
-                            == Some("session_history_grant_not_found") => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            if method == "grant.revoke"
-                && let Some(creator) = client
-            {
-                let args: HistoryRevokeArgs = object(params.clone())?;
-                match history.revoke_remote_ssh(creator, args.grant_id) {
-                    Ok(grant) => {
-                        return Ok(json!({"revoked":true,"grant":grant,"target":"remote_ssh"}));
-                    }
-                    Err(error)
-                        if error.data.as_ref().and_then(|v| v["code"].as_str())
-                            == Some("ssh_grant_not_found") => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            if method == "grant.revoke"
-                && let Some(creator) = client
-                && history.roots().is_ok()
-            {
-                let args: HistoryRevokeArgs = object(params.clone())?;
-                match history.revoke_root(creator, args.grant_id) {
-                    Ok(grant) => {
-                        return Ok(json!({"revoked":true,"grant":grant,"target":"workspace_root"}));
-                    }
-                    Err(error)
-                        if error.data.as_ref().and_then(|v| v["code"].as_str())
-                            == Some("root_grant_not_found") => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            let mut result = if method == "grant.list" && history_ready {
-                let _: Empty = object(params)?;
-                json!({"grants":[]})
-            } else {
-                return Err(RpcError::new(
-                    wire::NOT_FOUND,
-                    "unknown grant method or target",
-                ));
-            };
-            if method == "grant.list"
-                && history_ready
-                && let Some(creator) = client
-            {
-                result["session_history"] = if operator {
-                    history.snapshot_with_session_grants(creator)?
-                } else {
-                    history.snapshot(creator)?
-                };
-                result["remote_ssh"] = history.snapshot_remote_ssh(creator)?;
-                result["session_artifacts"] = history
-                    .snapshot_for(creator, crate::history_access::ReadTarget::SessionArtifacts)?;
-                if let Ok(roots) = history.roots() {
-                    result["workspace_roots"] = roots.snapshot(creator)?;
-                }
-            }
-            Ok(result)
-        })
-        .await
-        .map_err(|_| internal())?
-    }
-
     fn image_upload_owner(&self, subject: &str) -> Result<image_uploads::Owner, RpcError> {
         if !cfg!(target_os = "linux") || self.runtime.get().is_none() {
             return Err(RpcError::new(
@@ -2552,11 +2128,6 @@ impl Core {
         team_enabled_by_default: bool,
         request_id: Option<&Value>,
     ) -> Result<Value, RpcError> {
-        if method.starts_with("grant.") || method == "ssh.connections.list" {
-            return self
-                .grant_rpc_with_access(method, params, subject, operator)
-                .await;
-        }
         if method.starts_with("job.") {
             let jobs = self
                 .runtime()?
@@ -2680,30 +2251,10 @@ impl Core {
                         "session.transcript.window",
                         "session.transcript.preview",
                     ]);
-                    capabilities.push("grant.session_history");
                     if operator {
                         capabilities.extend(["session.title.set", "session.permission.set"]);
-                        capabilities.push("grant.session_history.session_lifetime");
-                        capabilities.push(attachment_grants::CAPABILITY);
-                        capabilities.push(attachment_grants::ASSETS);
                         #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
                         capabilities.extend(crate::workspace_files::CAPABILITIES);
-                    }
-                    capabilities.push("grant.session_artifacts");
-                    capabilities.push("grant.session_artifacts.selected");
-                    capabilities.push("grant.cross_workspace");
-                    if cfg!(target_os = "linux") && self.history_access.roots().is_ok() {
-                        capabilities.push("grant.workspace_roots");
-                    }
-                    if cfg!(target_os = "linux") {
-                        capabilities.push("grant.remote_ssh");
-                        capabilities.push("ssh.connections.list");
-                        if self.history_access.remote_ssh_exec_configured() {
-                            capabilities.push("ssh.exec");
-                        }
-                        if self.history_access.remote_ssh_write_configured() {
-                            capabilities.push("ssh.write");
-                        }
                     }
                     capabilities.extend(crate::runtime::AUTOMATION_CAPABILITIES);
                     capabilities.push("session.thinking.set");
@@ -3302,18 +2853,6 @@ impl Core {
             document_uploads::PAGE => {
                 let args = object::<crate::storage::input_documents::DocumentsPage>(params)?;
                 self.with_store(move |store| store.input_documents_page(args))
-                    .await
-            }
-            attachment_grants::CREATE
-            | attachment_grants::LIST
-            | attachment_grants::REVOKE
-            | attachment_grants::READ
-            | attachment_grants::ASSET_CREATE
-            | attachment_grants::ASSET_LIST
-            | attachment_grants::ASSET_REVOKE
-            | attachment_grants::ASSET_READ
-            | attachment_grants::SOURCES => {
-                self.document_grant_rpc(method, params, subject, operator)
                     .await
             }
             document_uploads::BEGIN => {
@@ -4780,54 +4319,6 @@ fn bounded_limit(limit: Option<usize>) -> Result<usize, RpcError> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RootGrantArgs {
-    target: String,
-    consumer_session_id: Uuid,
-    root_path: String,
-    scopes: Vec<String>,
-    #[serde(default)]
-    document_read: bool,
-    #[serde(default)]
-    image_read: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SshConnectionsArgs {
-    consumer_session_id: Uuid,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SshGrantArgs {
-    target: String,
-    consumer_session_id: Uuid,
-    connection_id: String,
-    scopes: Vec<String>,
-    expected_configuration_sha256: String,
-    confirm: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HistoryGrantArgs {
-    scopes: Vec<String>,
-    target: String,
-    consumer_session_id: Uuid,
-    source_session_id: Uuid,
-    selected: Option<crate::history_access::SelectedAsset>,
-    source_workspace_id: Option<Uuid>,
-    operation_id: Option<Uuid>,
-    confirm: Option<bool>,
-    lifetime: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HistoryRevokeArgs {
-    grant_id: Uuid,
-    lifetime: Option<String>,
-}
 /// The only accepted explicit-restart payload: exactly confirm=true. Any
 /// other field, a false value, a missing field, or a non-boolean is rejected
 /// before readiness is even considered.
@@ -5340,10 +4831,6 @@ mod workspace_settings_tests;
 mod plugin_status_tests;
 
 #[cfg(all(test, target_os = "linux"))]
-#[path = "../tests/unit/core/root_access.rs"]
-mod root_access_tests;
-
-#[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/core/workspaces.rs"]
 mod workspace_tests;
 
@@ -5743,7 +5230,3 @@ mod document_upload_rpc_tests {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/core/remote_ssh.rs"]
-mod remote_ssh_tests;

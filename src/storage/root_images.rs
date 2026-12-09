@@ -1,6 +1,8 @@
 //! Private normalized image files. Generic CAS readers never enter this namespace.
 use super::*;
-use crate::root_images::{BoundRootImage, MAX_BYTES, PrivateRootImageRef, RootImageRecord};
+#[cfg(test)]
+use crate::root_images::RootImageRecord;
+use crate::root_images::{BoundRootImage, MAX_BYTES, PrivateRootImageRef};
 
 fn private_error() -> RpcError {
     RpcError::new(STORAGE_ERROR, "private root image storage is unavailable")
@@ -140,6 +142,7 @@ mod linux {
         Ok(bytes)
     }
 
+    #[cfg(test)]
     pub(super) fn put(
         root: &Path,
         reference: &PrivateRootImageRef,
@@ -185,6 +188,7 @@ mod linux {
 }
 
 impl Storage {
+    #[cfg(test)]
     pub(crate) fn put_private_root_image(
         &mut self,
         record: &RootImageRecord,

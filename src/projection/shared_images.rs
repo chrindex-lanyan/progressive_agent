@@ -2,7 +2,20 @@
 //! and its access audit contain the selected identity and fingerprint.
 use super::*;
 use crate::history_access::{AccessAudit, SourcePermission};
-use crate::storage::{AssetSource, AssetSourceKey, AssetSourceKind, Storage};
+use crate::storage::{AssetSourceKey, AssetSourceKind};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadSessionArtifact {
+    session_id: Uuid,
+    event_id: Uuid,
+    artifact_index: usize,
+    expected_sha256: String,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
 
 pub(crate) const MARKER: &str = "shared_image_projection";
 pub(crate) const RECEIPT: &str = "original_image_receipt";
@@ -43,36 +56,6 @@ fn sole_call(event: &JournalEvent, run: Uuid, step: Uuid, call: Uuid) -> Option<
         return None;
     };
     (slot["call_id"] == json!(call) && slot["name"] == "history.artifact.get").then_some(slot)
-}
-
-pub(crate) fn check_sole_call(
-    store: &Storage,
-    session: Uuid,
-    run: Uuid,
-    step: Uuid,
-    call: Uuid,
-) -> Result<(), RpcError> {
-    let mut present = false;
-    store.visit_observed_journal(session, |event| {
-        present |= sole_call(event, run, step, call).is_some();
-        Ok(())
-    })?;
-    if !present {
-        return Err(RpcError::invalid_params(
-            "read an original image as the sole tool call",
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn original_result(receipt: Uuid, source_session_id: Uuid, asset: AssetSource) -> Value {
-    let image = OriginalImage {
-        source_session_id,
-        source: asset.source,
-        reference: asset.reference,
-        media_type: asset.media_type,
-    };
-    json!({"original_image_receipt":receipt,"image":image,"historical_evidence":true,"instruction_authority":"none"})
 }
 
 pub(super) fn pending<'a>(
@@ -124,7 +107,7 @@ pub(super) fn add_selected(
         .rev()
         .find_map(|e| sole_call(e, audit.run_id, audit.step_id, audit.call_id))
         .ok_or_else(invalid)?;
-    let args: crate::storage::ReadSessionArtifact =
+    let args: ReadSessionArtifact =
         serde_json::from_str(slot["raw_arguments"].as_str().ok_or_else(invalid)?)
             .map_err(|_| invalid())?;
     let bytes = encode(result)?;

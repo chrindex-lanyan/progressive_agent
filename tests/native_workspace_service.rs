@@ -248,8 +248,7 @@ async fn shared_workers_use_the_supervisors_initial_credential_reservations() {
     let owner = ProviderSettings::new(&shared, base.clone());
     let original_root = f.base.join("original-root");
     let registered_root = f.base.join("registered-root");
-    let ordinary_root = f.base.join("ordinary-root");
-    for root in [&original_root, &registered_root, &ordinary_root] {
+    for root in [&original_root, &registered_root] {
         fs::create_dir(root).unwrap();
     }
     let reserved = original_root.join("startup-reference");
@@ -359,29 +358,6 @@ async fn shared_workers_use_the_supervisors_initial_credential_reservations() {
         .clone();
     let current = client
         .success(Some(&b), "provider.settings.get", json!({}))
-        .await;
-    // B did not load the reference in its live catalog. Both names must
-    // still be excluded by the actual attached-root admission path.
-    let consumer = create_session(&mut client, &b, Uuid::new_v4()).await;
-    for root in [&original_root, &registered_root] {
-        let denied = client
-            .call(
-                Some(&b),
-                "grant.grant",
-                json!({"target":"workspace_root","scopes":["read"],
-                    "consumer_session_id":consumer,"root_path":root}),
-            )
-            .await;
-        assert_eq!(denied["error"]["data"]["code"], "root_overlap");
-        assert!(!denied.to_string().contains(root.to_str().unwrap()));
-    }
-    client
-        .success(
-            Some(&b),
-            "grant.grant",
-            json!({"target":"workspace_root","scopes":["read"],
-                "consumer_session_id":consumer,"root_path":ordinary_root}),
-        )
         .await;
     // B can reuse the original reference because the parent still reserves both names.
     let mut catalog = current["catalog"].clone();

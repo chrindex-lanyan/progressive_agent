@@ -468,8 +468,6 @@ impl Binding {
         #[cfg(target_os = "linux")]
         {
             let (input, output) = (pipes.input, pipes.output);
-            core.configure_remote_ssh(&config.ssh)
-                .map_err(|_| anyhow::anyhow!("worker SSH configuration installation failed"))?;
             core.recover_team_dispatches().await?;
             core.activate_services()?;
             core.start_team_coordinator().await?;
@@ -752,13 +750,10 @@ async fn serve(
                 let value = if let Err(error) = validation { wire::failure(id, error) } else {
                     let method = packet["method"].as_str().expect("validated worker request");
                     let value = packet.get("params").cloned().unwrap_or_else(|| json!({}));
-                    if method == "workbench.forward" || method == "workbench.worker.asset_download" {
-                        let asset_download = method == "workbench.worker.asset_download";
+                    if method == "workbench.forward" {
                         if pending.len() < WORK_LIMIT {
                             let core = Arc::clone(core);
                             pending.spawn(async move {
-                                #[cfg(target_os="linux")]
-                                if asset_download{return response(id,core.workbench_asset_download(instance,value).await);}
                                 response(id,forward(&core,instance,value).await)
                             });
                             continue;

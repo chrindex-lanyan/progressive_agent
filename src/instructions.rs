@@ -911,51 +911,6 @@ mod linux_impl {
         load_workspace(&workspace, &normalized, user)
     }
 
-    pub(super) fn load_in_dir(
-        root: &Dir,
-        root_path: &Path,
-        scope_dirs: &BTreeSet<PathBuf>,
-    ) -> InstructionLoad {
-        let normalized = match normalize_scopes(scope_dirs) {
-            Ok(scopes) => scopes,
-            Err(error) => return InstructionLoad::invalid(vec![error], scope_dirs.len()),
-        };
-        let root = match root.try_clone() {
-            Ok(root) => root,
-            Err(_) => {
-                return InstructionLoad::invalid(
-                    vec![diagnostic("invalid_workspace", None)],
-                    normalized.len(),
-                );
-            }
-        };
-        let workspace = Workspace {
-            root,
-            root_path: root_path.to_path_buf(),
-        };
-        // Only clone the authorized capability. Never reopen an ambient path.
-        if workspace
-            .verify_dir(&workspace.root, Path::new(""))
-            .is_err()
-        {
-            return InstructionLoad::invalid(
-                vec![diagnostic("path_escape", None)],
-                normalized.len(),
-            );
-        }
-        let loaded = load_workspace(&workspace, &normalized, None);
-        if workspace
-            .verify_dir(&workspace.root, Path::new(""))
-            .is_err()
-        {
-            return InstructionLoad::invalid(
-                vec![diagnostic("path_escape", None)],
-                normalized.len(),
-            );
-        }
-        loaded
-    }
-
     fn load_workspace(
         workspace: &Workspace,
         normalized: &[PathBuf],
@@ -1037,15 +992,6 @@ mod linux_impl {
         }
         loaded_snapshot(loaded, scope_count)
     }
-}
-
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-pub(crate) fn load_in_dir(
-    root: &cap_std::fs::Dir,
-    root_path: &Path,
-    scope_dirs: &BTreeSet<PathBuf>,
-) -> InstructionLoad {
-    linux_impl::load_in_dir(root, root_path, scope_dirs)
 }
 
 #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]

@@ -160,14 +160,6 @@ impl RuntimeService {
         let (snapshot, description_required) =
             snapshot.map_or((None, false), |(id, required)| (Some(id), required));
         self.wait_control(session, run, step.id).await?;
-        if let Some(workspace) = self.ensure_history_dependencies(session).await? {
-            let access = self
-                .history_access
-                .get()
-                .expect("installed history registry");
-            access.check_consumer(workspace, session)?;
-            access.check_managed_sources(session)?;
-        }
         let exhausted = {
             let c = self.lock();
             let o = c
@@ -212,12 +204,6 @@ impl RuntimeService {
             return self
                 .tool_rejection(session, slot, "invalid_tool_description", true)
                 .await;
-        }
-        if super::ssh_tools::is_ssh_tool(&slot.name) {
-            return super::ssh_tools::call(self, session, run, step, slot).await;
-        }
-        if slot.name == super::root_image_tools::NAME {
-            return super::root_image_tools::call(self, session, run, step, slot).await;
         }
         if slot.name == super::web_read_tools::NAME {
             return super::web_read_tools::call(self, session, run, step, slot).await;
@@ -311,13 +297,9 @@ impl RuntimeService {
                 || (super::search_tools::available(self)
                     && super::search_tools::help_selected(&args))
                 || super::web_read_tools::help_selected(&args)
-                || super::root_image_tools::help_selected(&args)
-                || super::ssh_tools::help_selected(&args)
                 || super::skills::help_selected(&args)
                 || super::questions::help_selected(&args)
                 || super::recall_tools::help_selected(&args)
-                || super::history_tools::help_selected(&args)
-                || super::root_tools::help_selected(&args)
             {
                 return super::plan_tools::call_help_tool(
                     self, session, run, step, slot, args, None,
@@ -329,21 +311,6 @@ impl RuntimeService {
                 Some(super::plan_tools::HelpResult::Legacy(args)),
             )
         };
-        if super::root_tools::NAMES.contains(&slot.name.as_str()) {
-            return super::root_tools::call(self, session, run, step, slot, args).await;
-        }
-        if matches!(
-            slot.name.as_str(),
-            crate::history_access::shared_context::OPEN
-                | crate::history_access::shared_context::GET
-        ) {
-            return super::shared_context::call(self, session, run, step, slot, snapshot, args)
-                .await;
-        }
-        if super::history_tools::NAMES.contains(&slot.name.as_str()) {
-            return super::history_tools::call(self, session, run, step, slot, snapshot, args)
-                .await;
-        }
         if crate::recall::NAMES.contains(&slot.name.as_str()) {
             if !step.settings.compaction.enabled {
                 return self
@@ -439,47 +406,20 @@ impl RuntimeService {
             let deadline = Instant::now() + self.remaining(session, run)?;
             let store = self.store.clone();
             let workspace = self.workspace_gate.clone();
-            let access = self.history_access.get().cloned();
             tokio::task::spawn_blocking(move || {
                 let document = tools.document_inspect_id(&args)?.ok_or_else(|| {
                     crate::tools::ToolError::new("document_attachment_unavailable", false)
                 })?;
-                let (bound, shared) =
-                    with_document_store(&store, &cancel, deadline, |store, check| {
-                        let selected = match &access {
-                            Some(a) => a.discovered_document(session, document)?,
-                            None => None,
-                        };
-                        let owner = selected.as_ref().map_or(session, |(source, _)| *source);
-                        let bound = store.bind_consumed_input_document(owner, document, check)?;
-                        if selected
-                            .as_ref()
-                            .is_some_and(|(_, digest)| *digest != bound.document.asset.sha256)
-                        {
-                            return Err(crate::document_uploads::unavailable());
-                        }
-                        Ok((bound, selected))
-                    })?;
+                let bound = with_document_store(&store, &cancel, deadline, |store, check| {
+                    store.bind_consumed_input_document(session, document, check)
+                })?;
                 let source = bound.clone();
                 let read = Box::new(move |cancel: &CancellationToken, deadline| {
                     let lease = workspace.execute().map_err(|_| {
                         crate::tools::ToolError::new("document_attachment_unavailable", false)
                     })?;
                     let bytes = with_document_store(&store, cancel, deadline, |store, check| {
-                        store.read_bound_input_document(&source, &|| {
-                            check()?;
-                            if let Some(selected) = &shared
-                                && access
-                                    .as_ref()
-                                    .ok_or_else(crate::document_uploads::unavailable)?
-                                    .discovered_document(session, document)?
-                                    .as_ref()
-                                    != Some(selected)
-                            {
-                                return Err(crate::document_uploads::unavailable());
-                            }
-                            Ok(())
-                        })
+                        store.read_bound_input_document(&source, check)
                     })?;
                     Ok((bytes, lease))
                 });
@@ -509,18 +449,8 @@ impl RuntimeService {
                     .await;
             }
         };
-        self.execute_prepared(
-            session,
-            run,
-            step,
-            slot,
-            host,
-            prepared,
-            None,
-            help_result,
-            None,
-        )
-        .await
+        self.execute_prepared(session, run, step, slot, host, prepared, help_result)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -532,42 +462,19 @@ impl RuntimeService {
         slot: &CallSlot,
         host: Arc<ToolHost>,
         prepared: crate::tools::PreparedTool,
-        root: Option<super::root_tools::EffectContext>,
         help_result: Option<super::plan_tools::HelpResult>,
-        remote: Option<crate::remote_ssh::CapturedRemoteSsh>,
     ) -> Result<(), RpcError> {
         let call_id = slot.call_id;
         let read_only = self.session_team_read_only(session);
         // Fail closed before intent or approval when the target introduces a
         // new/changed/removed rule set. This denial has no execution effect.
-        if root.is_none()
-            && remote.is_none()
-            && let Some(outcome) = instructions::write_rejection(self, step, &prepared).await?
-        {
+        if let Some(outcome) = instructions::write_rejection(self, step, &prepared).await? {
             return self.settle(session, slot, outcome, false, false).await;
         }
-        let hash = if let Some(root) = &root {
-            crate::compaction::digest(&encode(
-                &json!({"root":root.source,"tool":slot.name,"arguments":tool_description::business_arguments(&slot.raw_arguments),"base_plan_hash":prepared.digest}),
-            )?)
-        } else {
-            prepared.digest.clone()
-        };
+        let hash = prepared.digest.clone();
         let mut plan = json!({"call_id":call_id,"name":slot.name,"arguments":prepared.arguments,"risk":prepared.risk,"risk_reasons":prepared.risk_reasons,"summary":prepared.summary,"plan_hash":hash});
         let mut intent = json!({"run_id":run,"step_id":step.id,"call_id":call_id,"plan_hash":hash});
-        if let Some(root) = &root {
-            plan["root"] = json!(root.source);
-            plan["arguments"]["root_id"] = json!(root.source.root_id);
-            intent["root_instruction_scopes"] = json!(super::root_rules::Observation {
-                source: root.source.clone(),
-                scopes: instructions::durable_scopes(&prepared)
-            });
-        } else {
-            intent["instruction_scopes"] = json!(instructions::durable_scopes(&prepared));
-        }
-        if let Some(capture) = &remote {
-            plan["ssh"] = json!(capture.source);
-        }
+        intent["instruction_scopes"] = json!(instructions::durable_scopes(&prepared));
         // The prepared command seal already binds these resolved directories and execution boundaries.
         if let Some(boundaries) = host.approval_command_execution_boundaries(&prepared) {
             plan["command_execution_boundaries"] = json!(boundaries);
@@ -576,9 +483,7 @@ impl RuntimeService {
             plan["command_cwds"] = json!(cwds.iter().map(|p| p.to_str()).collect::<Vec<_>>());
         }
         let mode = self.session_permission_mode(session);
-        if root.is_none() && remote.is_none() {
-            plan["permission_mode"] = json!(mode);
-        }
+        plan["permission_mode"] = json!(mode);
         intent["plan"] = plan.clone();
         self.append(session, "tool.intent", intent).await?;
 
@@ -586,7 +491,7 @@ impl RuntimeService {
             let c = self.lock();
             c.sessions.get(&session).is_some_and(|s| s.force_manual)
         };
-        let local = root.is_none() && remote.is_none() && !read_only;
+        let local = !read_only;
         let route = prepared_approval_route(&prepared, mode, local, force_manual, || {
             self.eligible_review(session, step)
         });
@@ -616,52 +521,6 @@ impl RuntimeService {
                 )
                 .await;
         }
-        if let Some(root) = &root {
-            let access = self
-                .history_access
-                .get()
-                .ok_or_else(|| problem("workspace roots unavailable"))?;
-            if access
-                .admit_bound_root_operation(
-                    root.workspace,
-                    session,
-                    &root.source,
-                    prepared.name.as_str(),
-                    &host,
-                )
-                .is_err()
-            {
-                return self
-                    .policy_rejection(session, slot, "workspace_root_scope_revoked")
-                    .await;
-            }
-            // Human/automatic approval can take time. It authorizes the frozen
-            // plan, never rules added or changed while approval was pending.
-            if let Some(outcome) = instructions::write_rejection_for_scopes(self, step, &[]).await?
-            {
-                return self.settle(session, slot, outcome, false, false).await;
-            }
-            if let Some(outcome) = super::root_rules::write_rejection(
-                self,
-                session,
-                run,
-                step,
-                slot,
-                &root.source,
-                host.clone(),
-                &prepared,
-            )
-            .await?
-            {
-                return self.settle(session, slot, outcome, false, false).await;
-            }
-        }
-        if let Some(capture) = &remote {
-            self.history_access
-                .get()
-                .ok_or_else(|| problem("SSH authority unavailable"))?
-                .check_bound_remote_ssh(capture.source.workspace_id, session, capture)?;
-        }
         // Automatic approval may have escalated since the initial policy check.
         let manual = {
             let c = self.lock();
@@ -683,9 +542,7 @@ impl RuntimeService {
         self.wait_control(session, run, step.id).await?;
         // Approval authorizes the frozen plan. A rule can change while the
         // operator or approval model is deciding.
-        if root.is_none()
-            && remote.is_none()
-            && (human || prepared.risk != Risk::Allow)
+        if (human || prepared.risk != Risk::Allow)
             && let Some(outcome) = instructions::write_rejection(self, step, &prepared).await?
         {
             return self.settle(session, slot, outcome, false, false).await;
@@ -712,17 +569,6 @@ impl RuntimeService {
             hash,
             slot.name == "job.start",
         );
-        let admitted = Arc::new(OnceLock::new());
-        let start = if let Some(root) = &root {
-            root.start(self, session, &slot.name, start, admitted.clone())?
-        } else {
-            start
-        };
-        let start = if let Some(capture) = &remote {
-            super::ssh_tools::start(self, session, capture.clone(), start)?
-        } else {
-            start
-        };
         if slot.name == "job.start" {
             let outcome = match self.jobs() {
                 Some(jobs) => match jobs.start(session, prepared, start).await {
@@ -751,34 +597,8 @@ impl RuntimeService {
         let not_after = sampled_at
             .checked_add(remaining)
             .ok_or_else(|| problem("turn deadline cannot be represented"))?;
-        let remote_lease = if remote.is_some() {
-            Some(Arc::new(self.workspace_gate.observe()?))
-        } else {
-            None
-        };
         let execute = async {
-            if let Some(capture) = &remote {
-                let execution = crate::tools::SshReadOnlyExecution {
-                    cancel: cancel.clone(),
-                    start,
-                    check: super::ssh_tools::check(
-                        self,
-                        session,
-                        run,
-                        step.id,
-                        capture.clone(),
-                        cancel.clone(),
-                        not_after,
-                    )?,
-                    run_not_after: not_after,
-                    workspace: remote_lease.as_ref().unwrap().clone(),
-                };
-                match slot.name.as_str() {
-                    "ssh.exec" => Ok(host.execute_ssh_exec(prepared, execution).await),
-                    "ssh.write" => Ok(host.execute_ssh_write(prepared, execution).await),
-                    _ => Ok(host.execute_ssh_readonly(prepared, execution).await),
-                }
-            } else if slot.name == "command.execute" && root.is_none() && self.jobs().is_some() {
+            if slot.name == "command.execute" && self.jobs().is_some() {
                 match self
                     .jobs()
                     .unwrap()
@@ -832,7 +652,6 @@ impl RuntimeService {
         } else if let Some(super::plan_tools::HelpResult::Legacy(help_args)) = help_result {
             let web_read_available = !read_only
                 && super::web_read_tools::visible_for_step(self, session, run, step).await?;
-            let ssh_available = super::ssh_tools::available_for_step(self, session, step);
             super::plan_tools::augment_generic_help(
                 self,
                 &mut outcome,
@@ -840,18 +659,7 @@ impl RuntimeService {
                 read_only,
                 step.skills.available(),
                 step.settings.compaction.enabled,
-                super::history_tools::Visibility::current(self, session, step),
                 web_read_available,
-                if !read_only
-                    && super::root_image_tools::visible_for_step(self, session, run, step).await?
-                {
-                    step.root_image_read
-                } else {
-                    None
-                },
-                ssh_available,
-                ssh_available && step.ssh_exec,
-                ssh_available && step.ssh_write,
             );
             if !read_only
                 && step.document_sources
@@ -863,79 +671,6 @@ impl RuntimeService {
                 crate::tools::enable_document_inspect_attachment(tools);
             }
             super::plan_tools::wire_legacy_help(&mut outcome);
-        }
-        if let Some(root) = &root
-            && let Some(grants) = admitted.get()
-        {
-            let mut bytes = encode(&outcome.result)?;
-            if bytes.len() > 65536 {
-                // JSON escaping can make two bounded stream previews exceed
-                // the result limit. Preserve business/exit/cleanup facts, and
-                // spill any complete preview that lacks an existing artifact.
-                if let Some(scripts) = outcome.result["scripts"].as_array_mut() {
-                    for script in scripts {
-                        for name in ["stdout", "stderr"] {
-                            let stream = &mut script[name];
-                            if let Some(preview) = stream["preview"].as_str() {
-                                if stream.get("artifact").is_none()
-                                    && stream["bytes"].as_u64() == Some(preview.len() as u64)
-                                    && stream["sha256"]
-                                        == json!(crate::compaction::digest(preview.as_bytes()))
-                                {
-                                    let artifact = crate::tools::Artifact {
-                                        bytes: preview.as_bytes().to_vec(),
-                                        sha256: crate::compaction::digest(preview.as_bytes()),
-                                        media_type: "text/plain; charset=utf-8".into(),
-                                    };
-                                    stream["artifact"] = json!({"sha256":artifact.sha256,"bytes":artifact.bytes.len(),"media_type":artifact.media_type});
-                                    outcome.artifacts.push(artifact);
-                                }
-                                stream["preview"] = json!("");
-                                stream["preview_truncated"] = json!(true);
-                            }
-                        }
-                    }
-                }
-                outcome.result["result_preview_omitted"] = json!(true);
-                outcome.result["original_result_sha256"] = json!(crate::compaction::digest(&bytes));
-                outcome.result["original_result_bytes"] = json!(bytes.len());
-                bytes = encode(&outcome.result)?;
-                if bytes.len() > 65536 {
-                    return Err(problem("attached-root result metadata exceeds its bound"));
-                }
-            }
-            super::root_rules::record(
-                self,
-                session,
-                run,
-                step.id,
-                call_id,
-                &slot.name,
-                root.workspace,
-                [crate::history_access::SourcePermission::Root(
-                    root.source.clone(),
-                )]
-                .into(),
-                grants,
-                &bytes,
-            )
-            .await?;
-        }
-        if let Some(capture) = remote.clone()
-            && outcome.status == "completed"
-        {
-            return super::ssh_tools::publish(
-                self,
-                session,
-                run,
-                step,
-                slot,
-                vec![capture],
-                outcome,
-                cancel.clone(),
-                not_after,
-            )
-            .await;
         }
         let format_error = outcome.result["format_error"] == true;
         let layer_failure = outcome.status == "failed";
@@ -967,11 +702,6 @@ impl RuntimeService {
             // actual read/write/spawn boundary, not when its future is queued.
             if !service.available() {
                 return Err(ToolError::new("runtime_unavailable", false));
-            }
-            if let Some(access) = service.history_access.get() {
-                access
-                    .check_loaded_consumer(session)
-                    .map_err(|_| ToolError::new("session_history_context_revoked", false))?;
             }
             let mut c = service.lock();
             let s = c
@@ -1078,38 +808,8 @@ impl RuntimeService {
         layer_failure: bool,
         format_error: bool,
     ) -> Result<(), RpcError> {
-        self.settle_inner(session, slot, outcome, layer_failure, format_error, None)
-            .await
-    }
-
-    pub(super) async fn settle_root_document(
-        &self,
-        session: Uuid,
-        slot: &CallSlot,
-        outcome: ToolOutcome,
-        publication: RootDocumentPublication,
-    ) -> Result<(), RpcError> {
-        self.settle_inner(session, slot, outcome, false, false, Some(publication))
-            .await
-    }
-
-    async fn settle_inner(
-        &self,
-        session: Uuid,
-        slot: &CallSlot,
-        outcome: ToolOutcome,
-        layer_failure: bool,
-        format_error: bool,
-        publication: Option<RootDocumentPublication>,
-    ) -> Result<(), RpcError> {
         let id = slot.primary_result_event_id;
         let existing = self.db(move |s| s.event_status(session, id)).await?;
-        if publication.is_some() && (existing.is_some() || !outcome.artifacts.is_empty()) {
-            self.poison();
-            return Err(problem(
-                "root document result identity or artifact conflict",
-            ));
-        }
         let mut assets = Vec::new();
         for artifact in outcome.artifacts {
             if digest(&artifact.bytes) != artifact.sha256 {
@@ -1125,7 +825,6 @@ impl RuntimeService {
         }
         let result = outcome.result;
         let instruction_scopes = result.pointer("/project_instructions/scope_dirs").cloned();
-        let root_instruction_scopes = result.get("root_instruction_scopes").cloned();
         let normalized = json!({"status":outcome.status,"effect":outcome.effect,"result":result,"artifacts":assets});
         if let Some(existing) = existing {
             if existing.kind != "tool.result"
@@ -1149,27 +848,11 @@ impl RuntimeService {
             "content":serde_json::to_string(&normalized).map_err(|_|problem("result encoding"))?});
         let mut payload = json!({"call_id":slot.call_id,"primary_result_event_id":id,"provider_tool_id":slot.provider_tool_id,
             "status":outcome.status,"effect":outcome.effect,"tool_layer_failure":layer_failure,"format_error":format_error});
-        if slot.name == "history.artifact.get"
-            && outcome.status == "completed"
-            && let Some(receipt) = normalized["result"].get("original_image_receipt")
-        {
-            payload["original_image_receipt"] = receipt.clone();
-        }
         if let Some(scopes) = instruction_scopes {
             payload["instruction_scopes"] = scopes;
         }
-        if let Some(scopes) = root_instruction_scopes {
-            payload["root_instruction_scopes"] = scopes;
-        }
-        if publication.is_some() {
-            // Bounded root document results stay inline. A missed publication
-            // deadline must not leave a parsed body in an unreferenced asset.
-            payload["message"] = message;
-        } else {
-            self.attach_message(&mut payload, message).await?;
-        }
-        self.append_id_before(session, id, "tool.result", payload, publication)
-            .await?;
+        self.attach_message(&mut payload, message).await?;
+        self.append_id(session, id, "tool.result", payload).await?;
         if slot.name == "job.read" {
             // A receipt, not an in-memory read, acknowledges a terminal job.
             // This also replays during recovery if we crash immediately above.

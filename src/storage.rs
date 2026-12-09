@@ -56,15 +56,8 @@ CREATE TABLE IF NOT EXISTS team_leader_message_wakes (
     stop_revision INTEGER NOT NULL CHECK (stop_revision > 0)
 );
 ";
-pub(crate) use attachment_grants::DocumentGrantRead;
 mod asset_grants;
-#[cfg(target_os = "linux")]
-pub(crate) use asset_grants::AssetParticipant;
-pub(crate) use asset_grants::{AssetGrant, AssetSource, AssetSourceKey, AssetSourceKind};
-#[cfg(target_os = "linux")]
-mod workbench_assets;
-#[cfg(target_os = "linux")]
-pub(crate) use workbench_assets::{WorkbenchAsset, WorkbenchSource};
+pub(crate) use asset_grants::{AssetSourceKey, AssetSourceKind};
 mod attachment_grants;
 mod blackboard;
 
@@ -252,7 +245,6 @@ mod budget;
 mod business;
 pub(crate) use business::InputConsumption;
 mod history_access;
-pub(crate) use history_access::WorkspaceTextWitness;
 mod jobs;
 mod journal;
 pub(crate) use journal::RecoveryVersion;
@@ -275,9 +267,7 @@ pub(crate) use session_search::ListSessionPage;
 #[cfg(unix)]
 pub(crate) use session_search::read_workbench_session_page;
 mod session_artifacts;
-pub(crate) use session_artifacts::{
-    ListSessionArtifacts, ReadSessionArtifact, transcript_artifact_origins, transcript_artifacts,
-};
+pub(crate) use session_artifacts::{transcript_artifact_origins, transcript_artifacts};
 mod history_index;
 mod session_history;
 pub(crate) use session_history::{ReadSessionEvent, SearchSession, SearchWorkspace};

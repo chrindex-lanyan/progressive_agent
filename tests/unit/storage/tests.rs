@@ -1,21 +1,10 @@
 use super::*;
 #[path = "job_notifications.rs"]
 mod job_notification_tests;
-#[path = "root_access.rs"]
-mod root_access_tests;
 use super::legacy_schema;
 use crate::plan::PlanItemInput;
 use crate::team::{MemberRun, TeamRecoveryReport};
 use tempfile::TempDir;
-
-#[path = "history_access.rs"]
-mod history_access_tests;
-
-#[path = "history_access_cross_workspace.rs"]
-mod history_access_cross_workspace_tests;
-
-#[path = "session_artifacts.rs"]
-mod session_artifact_tests;
 
 #[path = "automations.rs"]
 mod automation_tests;

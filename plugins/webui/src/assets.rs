@@ -77,21 +77,6 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/views/workspace-lifecycle.mjs"),
     },
     StaticAsset {
-        path: "/static/ssh-grants.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/ssh-grants.mjs"),
-    },
-    StaticAsset {
-        path: "/static/root-grants.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/root-grants.mjs"),
-    },
-    StaticAsset {
-        path: "/static/history-grants.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/history-grants.mjs"),
-    },
-    StaticAsset {
         path: "/static/session-history.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/session-history.mjs"),

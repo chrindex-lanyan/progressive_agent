@@ -10,12 +10,61 @@ use crate::tools::ToolSettings;
 use axum::{Json, Router, extract::State, response::IntoResponse, routing::post};
 use std::collections::VecDeque;
 
-#[path = "history_access.rs"]
-mod history_access_tests;
-#[path = "history_access_cross_workspace.rs"]
-mod history_cross_workspace_tests;
-#[path = "root_access.rs"]
-mod root_access_tests;
+async fn record_artifact_call(f: &Fixture, run: Uuid, step: &Step, slot: &CallSlot) -> Uuid {
+    let snapshot = f
+        .runtime
+        .snapshot(f.session, run, step, "main", Vec::new(), None)
+        .await
+        .unwrap();
+    record_call_for_snapshot(f, run, step, snapshot.0, slot).await;
+    snapshot.0
+}
+
+async fn record_call_for_snapshot(
+    f: &Fixture,
+    run: Uuid,
+    step: &Step,
+    snapshot: Uuid,
+    slot: &CallSlot,
+) {
+    record_batch_for_snapshot(f, run, step, snapshot, std::slice::from_ref(slot)).await;
+}
+
+async fn record_batch_for_snapshot(
+    f: &Fixture,
+    run: Uuid,
+    step: &Step,
+    snapshot: Uuid,
+    slots: &[CallSlot],
+) {
+    let calls: Vec<_> = slots
+        .iter()
+        .map(|slot| {
+            json!({
+                "id":slot.provider_tool_id,"type":"function",
+                "function":{"name":slot.provider_tool_name,"arguments":slot.raw_arguments},
+            })
+        })
+        .collect();
+    f.runtime
+        .append(
+            f.session,
+            "model.response",
+            json!({"run_id":run,"step_id":step.id,"purpose":"main",
+        "snapshot_event_id":snapshot,"call_slots":slots,
+        "message":{"role":"assistant","content":null,"tool_calls":calls}}),
+        )
+        .await
+        .unwrap();
+}
+
+fn result(events: &[JournalEvent], call: Uuid) -> Value {
+    let event = events
+        .iter()
+        .find(|e| e.kind == "tool.result" && e.payload["call_id"] == json!(call))
+        .unwrap();
+    serde_json::from_str(event.payload["message"]["content"].as_str().unwrap()).unwrap()
+}
 
 #[path = "automations.rs"]
 mod automation_tests;
@@ -8176,12 +8225,6 @@ async fn post_request_failure_retries_same_pending_input_without_new_arrival() {
 
 #[path = "skills.rs"]
 mod skills_tests;
-
-#[path = "root_images.rs"]
-pub(super) mod root_image_tests;
-
-#[path = "ssh_tools.rs"]
-mod ssh_tools_tests;
 
 #[test]
 fn transcript_keeps_reasoning_tail_and_tool_titles_when_clipping() {

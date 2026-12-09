@@ -190,37 +190,6 @@ impl Storage {
         Ok(())
     }
 
-    pub(super) fn require_active_in_workspace(
-        &self,
-        session: Uuid,
-        workspace: Uuid,
-    ) -> std::result::Result<(), RpcError> {
-        if workspace == self.workspace_id {
-            return self.require_active(session);
-        }
-        self.check_healthy()?;
-        let active: bool = self
-            .db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id=?1 AND lifecycle='active')",
-                [workspace.to_string()],
-                |r| r.get(0),
-            )
-            .map_err(storage_error)?;
-        if !active
-            || self
-                .session_metadata_in_workspace(session, workspace)?
-                .lifecycle
-                != SessionLifecycle::Active
-        {
-            return Err(RpcError::new(
-                CONFLICT,
-                "source workspace or session is not active",
-            ));
-        }
-        Ok(())
-    }
-
     pub(crate) fn require_no_active_run(&self, session: Uuid) -> std::result::Result<(), RpcError> {
         self.get_session(session)?;
         if self.unfinished_run(session)?.is_some() {

@@ -392,11 +392,10 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     const terminal=paged?historyRows:state.approvals.filter(a=>a.status!=='pending');
     for(const a of [...(activeApproval?[activeApproval]:[]),...terminal]){
       const active=a===activeApproval;
-      const contextRead=approvalTool(a)==='history.shared_context.open';
       // The dock belongs to the pending ID, independent of history display order.
       const key=(active?'pending:':'history:')+a.id, signature=JSON.stringify(a);
       const old=sameApprovalEpoch?approvalRows.get(key):null;
-      if(old&&old.contextRead===contextRead&&(active||old.signature===signature)&&old.node.parentNode===(active?pendingList:approvalsList)){
+      if(old&&(active||old.signature===signature)&&old.node.parentNode===(active?pendingList:approvalsList)){
         // Keep the controls, not the authority of a superseded inspection.
         // A fallback becoming real may hydrate; the reverse transition revokes details.
         if(active){
@@ -419,23 +418,17 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       if(active){
         const actions=el(document,'div','approval-actions');const reason=el(document,'textarea');reason.dataset.id=a.id;reason.value=old?.node.querySelector('textarea')?.value??'';reason.setAttribute('aria-label','审批原因');reason.maxLength=4000;
         actions.append(reason);
-        if(contextRead)actions.append(el(document,'p','hint','一次读取可连续翻页。10 分钟的选择只适用于这里的来源和接收会话。'));
-        function decision(label,allowed,lifetime) {
+        function decision(label,allowed) {
           const button=el(document,'button',allowed?'primary':'danger',label);
           button.dataset.decision=allowed?'allow':'deny';
-          if(lifetime)button.dataset.contextLifetime=lifetime;
-          button.setAttribute('aria-label',lifetime?label:(allowed?'允许当前待审批操作':'拒绝当前待审批操作'));
+          button.setAttribute('aria-label',allowed?'允许当前待审批操作':'拒绝当前待审批操作');
           button.onclick=()=>{
             if(button.disabled)return;
-            if(lifetime)decide(a.id,true,reason.value,lifetime);
-            else decide(a.id,allowed,reason.value);
+            decide(a.id,allowed,reason.value);
           };
           actions.append(button);
         }
-        if(contextRead){
-          decision('仅这一次',true,'once');
-          decision('10 分钟内无需再次确认',true,'ten_minutes');
-        } else decision('允许',true);
+        decision('允许',true);
         decision('拒绝',false);
         li.append(actions);
       }
@@ -455,7 +448,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       updateSummary(a);
       raw.append(el(document,'p','approval-meta','approval_id '+String(a.id??'—')),times);
       li.append(raw);
-      nextApprovals.set(key,{node:li,signature,active,contextRead,confirmed:active&&!!realPending,mutation:state.approvalMutation,clear,updateSummary,time:historyTime(approvalCreatedAt(a))});
+      nextApprovals.set(key,{node:li,signature,active,confirmed:active&&!!realPending,mutation:state.approvalMutation,clear,updateSummary,time:historyTime(approvalCreatedAt(a))});
       if(active)pendingList.append(li);
     }
     for(const [key,row] of approvalRows)if(nextApprovals.get(key)!==row){
@@ -476,8 +469,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     }
     for(const row of approvalRows.values())if(row.active)for(const button of row.node.querySelectorAll('button')){
       if(button.dataset.decision){
-        const contextUnavailable=button.dataset.contextLifetime&&!state.hostCapabilities.has('workbench.context_grant');
-        button.disabled=!canDecide||contextUnavailable||(button.dataset.decision==='allow'&&row.node.dataset.inspected!=='true');
+        button.disabled=!canDecide||(button.dataset.decision==='allow'&&row.node.dataset.inspected!=='true');
         // Disabling a focused decision drops browser focus; never redirect it to its opposite.
         if(button===focusBefore&&button.disabled)focusApprovalControl(pending,button.dataset.decision);
         button.dataset.submitting=String(pendingCheck?.inFlight===true&&pendingCheck.approved===(button.dataset.decision==='allow'));

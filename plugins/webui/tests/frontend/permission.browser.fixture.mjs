@@ -11,7 +11,7 @@ const startupHistory = 'Previously committed answer';
 const shell = {inputs:[], runs:[], controls:{}, window:{rounds:0, steps:0, pending_inputs:0}};
 const read = 'read-only', write = 'workspace-write', full = 'danger-full-access';
 const capabilities = ['session.list.page','session.get','session.transcript.window','session.state.window','session.settings.live',
-  'session.permission.set','session.submit','session.resume','session.stop','session.plan.get','team.get','team.message.list','grant.workspace_roots','job.list','job.wait','job.cancel','job.output','approval.window','approval.inspect','approval.decide',
+  'session.permission.set','session.submit','session.resume','session.stop','session.plan.get','team.get','team.message.list','job.list','job.wait','job.cancel','job.output','approval.window','approval.inspect','approval.decide',
   'harness.settings.get','harness.settings.save','harness.settings.reset',
   'workspace.get','workspace.list','workspace.archive','workspace.restore','provider.catalog'];
 const $ = id => document.getElementById(id);

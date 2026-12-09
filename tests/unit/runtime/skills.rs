@@ -1321,7 +1321,7 @@ async fn frozen_skill_resource_replays_after_its_name_becomes_protected() {
         provider_tool_name: "skill_read".into(),
         raw_arguments: arguments.to_string(),
     };
-    super::history_access_tests::record_artifact_call(&f, run, &step, &slot).await;
+    super::record_artifact_call(&f, run, &step, &slot).await;
     let plan_hash = bundle_hash(arguments.to_string().as_bytes());
     f.runtime
         .append(

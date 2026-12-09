@@ -62,12 +62,8 @@ test('provider switches share one grouped, aligned control surface', () => {
   assert.match(styles, /\.settings-toggle-input\[type=checkbox\]:checked\{background:var\(--blue\)/);
 });
 
-test('verbose authorization and workspace guidance moves into secondary help', () => {
+test('verbose workspace guidance moves into secondary help', () => {
   for (const [trigger, panel] of [
-    ['authorization-help', 'authorization-help'],
-    ['root-grant-help', 'root-grant-help'],
-    ['ssh-grant-help', 'ssh-grant-help'],
-    ['history-grant-help', 'history-grant-help'],
     ['workspace-archive-help', 'workspace-archive-help'],
     ['workspace-identity-help', 'workspace-identity-help'],
     ['settings-plugin-status-help', 'settings-plugin-status-help'],
@@ -75,12 +71,10 @@ test('verbose authorization and workspace guidance moves into secondary help', (
     assert.match(html, new RegExp(`aria-controls="${trigger}"[^>]*>说明</button>`));
     const block = html.match(new RegExp(`<span id="${panel}" class="field-help-panel"[^>]*hidden>([\\s\\S]*?)</span>`));
     assert.ok(block, 'missing help panel ' + panel);
-    const visibleParagraphs = [...html.matchAll(/<p[^>]*class="[^"]*(?:hint|authorization-summary)[^"]*"[^>]*>([\s\S]*?)<\/p>/g)]
+    const visibleParagraphs = [...html.matchAll(/<p[^>]*class="[^"]*hint[^"]*"[^>]*>([\s\S]*?)<\/p>/g)]
       .map(m => m[1].replace(/<[^>]+>/g, ''));
     assert.ok(!visibleParagraphs.some(text => text === block[1]), 'long guidance must not duplicate as a visible paragraph');
   }
-  assert.match(html, /附加宿主机目录。/);
-  assert.match(html, /只读访问，调用仍需审批。/);
 });
 
 test('both sidebars expose keyboard-operable width separators', () => {

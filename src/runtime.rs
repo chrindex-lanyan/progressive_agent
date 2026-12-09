@@ -5,9 +5,7 @@
 use crate::journal::SessionControls;
 use crate::journal::{ModelSelection, SessionLifecycle, SessionMetadata};
 pub use crate::projection::replay_events;
-use crate::projection::{
-    bound_history, is_effective_history, is_history, message_from_reader, verified_asset,
-};
+use crate::projection::{is_effective_history, is_history, message_from_reader, verified_asset};
 #[cfg(test)]
 use crate::projection::{project_snapshot, system_message};
 use crate::prompts::{self, PromptSettings, ResolvedPrompt};
@@ -36,7 +34,6 @@ pub use automations::CAPABILITIES as AUTOMATION_CAPABILITIES;
 mod blackboard_tools;
 mod budget;
 mod controls;
-mod history_tools;
 mod instructions;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/runtime/instructions.rs"]
@@ -55,15 +52,10 @@ mod recovery;
 #[cfg(test)]
 #[path = "../tests/unit/runtime/responses_vertical.rs"]
 mod responses_vertical_tests;
-pub(crate) mod root_image_tools;
-mod root_rules;
-mod root_tools;
 mod runner;
 mod search_tools;
 mod settings;
-mod shared_context;
 pub(crate) mod skills;
-mod ssh_tools;
 #[cfg(test)]
 #[path = "../tests/unit/runtime/stop_matrix.rs"]
 mod stop_matrix_tests;
@@ -446,15 +438,7 @@ fn default_instruction_user_file() -> Option<PathBuf> {
     }
 }
 
-#[derive(Clone)]
-struct RootDocumentPublication {
-    not_after: Instant,
-    cancel: CancellationToken,
-    _workspace: Arc<crate::workspace_gate::WorkspaceLease>,
-}
-
 enum AppendGuard {
-    RootDocument(RootDocumentPublication),
     SnapshotSkillSelection(Option<Uuid>),
 }
 
@@ -1158,25 +1142,8 @@ impl RuntimeService {
         kind: &str,
         payload: Value,
     ) -> Result<JournalEvent, RpcError> {
-        self.append_id_before(session, id, kind, payload, None)
+        self.append_id_guarded(session, id, kind, payload, None)
             .await
-    }
-    async fn append_id_before(
-        &self,
-        session: Uuid,
-        id: Uuid,
-        kind: &str,
-        payload: Value,
-        publication: Option<RootDocumentPublication>,
-    ) -> Result<JournalEvent, RpcError> {
-        self.append_id_guarded(
-            session,
-            id,
-            kind,
-            payload,
-            publication.map(AppendGuard::RootDocument),
-        )
-        .await
     }
     async fn append_main_snapshot(
         &self,
@@ -1234,17 +1201,6 @@ impl RuntimeService {
                     )));
                 }
                 let outcome = match &guard {
-                    Some(AppendGuard::RootDocument(bound)) => {
-                        if bound.cancel.is_cancelled() {
-                            return Err(problem("root document publication cancelled"));
-                        }
-                        if Instant::now() >= bound.not_after {
-                            return Err(problem("root document publication deadline"));
-                        }
-                        // The guard owns the workspace lease until append ends,
-                        // even if its async caller has already been dropped.
-                        s.append(draft)
-                    }
                     Some(AppendGuard::SnapshotSkillSelection(expected)) => s
                         .append_checking_latest(draft, skills::EVENT_KIND, |latest| {
                             skills::verify_latest_selection(latest, *expected)
@@ -1930,21 +1886,40 @@ impl RuntimeService {
         .await;
     }
     pub async fn replay(&self, session: Uuid) -> Result<Value, RpcError> {
-        let authority = root_image_tools::authority(self);
         let lease = self.workspace_gate.observe()?;
-        let (proof, managed) = self
-            .db(move |store| {
-                let _lease = lease;
-                root_image_tools::replay(&authority, store, session)
-            })
-            .await?;
-        if managed {
-            self.history_access
-                .get()
-                .ok_or_else(|| problem("managed text authority unavailable"))?
-                .check_managed_sources(session)?;
-        }
-        Ok(proof)
+        self.db(move |store| {
+            let _lease = lease;
+            let history = all_events(store, session)?;
+            let has_private = history.iter().any(|e| {
+                e.payload.get("root_image").is_some()
+                    || e.payload.get("root_image_projection").is_some()
+                    || e.payload
+                        .get(crate::projection::shared_images::MARKER)
+                        .is_some()
+            });
+            if has_private {
+                let workspace = store.get_session(session)?.workspace_id;
+                let read_private = |bound: &crate::root_images::BoundRootImage| {
+                    store.read_bound_root_image(bound, &|| Ok(()))
+                };
+                let read_shared = |_img: &crate::projection::shared_images::OriginalImage| {
+                    Err(problem("cross-session shared images are unsupported"))
+                };
+                crate::projection::replay_events_with_root_images(
+                    session,
+                    workspace,
+                    &history,
+                    &|reference| store.read_asset(reference),
+                    &read_private,
+                    &read_shared,
+                )
+            } else {
+                crate::projection::replay_events(session, &history, &|reference| {
+                    store.read_asset(reference)
+                })
+            }
+        })
+        .await
     }
     pub async fn transcript(
         &self,
@@ -2815,8 +2790,8 @@ fn wire_tool_name(name: &str) -> &str {
         "history.event.get" => "history_event_get",
         "history.shared_text.sources" => "history_shared_text_sources",
         "history.shared_text.get" => "history_shared_text_get",
-        crate::history_access::shared_context::OPEN => "history_shared_context_open",
-        crate::history_access::shared_context::GET => "history_shared_context_get",
+        "history.shared_context.open" => "history_shared_context_open",
+        "history.shared_context.get" => "history_shared_context_get",
         "history.artifact.sources" => "history_artifact_sources",
         "history.artifact.list" => "history_artifact_list",
         "history.artifact.get" => "history_artifact_get",
@@ -2885,8 +2860,8 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "history_event_get" => "history.event.get",
         "history_shared_text_sources" => "history.shared_text.sources",
         "history_shared_text_get" => "history.shared_text.get",
-        "history_shared_context_open" => crate::history_access::shared_context::OPEN,
-        "history_shared_context_get" => crate::history_access::shared_context::GET,
+        "history_shared_context_open" => "history.shared_context.open",
+        "history_shared_context_get" => "history.shared_context.get",
         "history_artifact_sources" => "history.artifact.sources",
         "history_artifact_list" => "history.artifact.list",
         "history_artifact_get" => "history.artifact.get",
@@ -2924,7 +2899,7 @@ fn wire_definitions(definitions: Vec<Value>) -> Vec<Value> {
     wire_definitions_with_version(definitions, tool_description::Version::RequiredV1)
 }
 
-fn wire_definitions_with_version(
+pub(crate) fn wire_definitions_with_version(
     definitions: Vec<Value>,
     version: tool_description::Version,
 ) -> Vec<Value> {

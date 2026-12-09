@@ -31,12 +31,12 @@ const message=(id,text)=>({session_id:id,messages:[{seq:'1',event_id:text,type:'
 const empty=id=>({session_id:id,messages:[],next_seq:'0',has_older:false});
 const eventPage={events:[],next_seq:'0'};
 
-test('first history paints while workspace, grants, raw ring and session state are still pending',async t=>{
-  const transcript=Promise.withResolvers(),workspace=Promise.withResolvers(),grants=Promise.withResolvers(),events=Promise.withResolvers(),status=Promise.withResolvers(),order=[];
+test('first history paints while workspace, raw ring and session state are still pending',async t=>{
+  const transcript=Promise.withResolvers(),workspace=Promise.withResolvers(),events=Promise.withResolvers(),status=Promise.withResolvers(),order=[];
   const f=fixture(t,(method,args)=>{
     order.push(method);assert.equal(args.tail,true);assert.equal(args.limit,100);
     return method==='session.transcript'?transcript.promise:events.promise;
-  },{readState:()=>status.promise,reconcileWorkspace:()=>{order.push('workspace');return workspace.promise;},reconcileGrants:()=>{order.push('grants');return grants.promise;}});
+  },{readState:()=>status.promise,reconcileWorkspace:()=>{order.push('workspace');return workspace.promise;}});
   f.select('a');const run=f.controller.reconcile();
   assert.equal(f.status(),'加载中…');
   assert.equal(f.node('transcript-list').getAttribute('aria-busy'),'true');
@@ -48,8 +48,6 @@ test('first history paints while workspace, grants, raw ring and session state a
   assert.equal(f.state.data,null);
   assert.equal(f.node('send-btn').disabled,true);
   workspace.resolve();await setImmediate();
-  assert.deepEqual(order,['session.transcript','workspace','grants']);
-  grants.resolve();await setImmediate();
   assert.equal(order.at(-1),'session.events');
   assert.equal(f.state.data,null);
   assert.match(f.node('transcript-list').textContent,/already visible/);

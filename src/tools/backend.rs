@@ -8,10 +8,6 @@ mod files;
 mod host;
 mod process;
 mod protection;
-mod root_images;
-mod sftp_session;
-mod sftp_v3;
-mod ssh_readonly;
 mod workspace_sandbox;
 use self::process::command_not_started;
 pub(crate) use self::protection::CredentialProtection;
@@ -150,10 +146,7 @@ async fn wait_deadline(not_after: Option<std::time::Instant>) {
 }
 
 struct Inner {
-    root_scope: Option<crate::workspace_roots::RootScope>,
     selected_read_file: Option<PathBuf>,
-    root_document_read: bool,
-    root_image_read: bool,
     root: Dir,
     root_path: PathBuf,
     root_alias: PathBuf,
@@ -205,9 +198,6 @@ impl Script {
 
 enum Plan {
     GetSystemTime,
-    SshReadOnly(ssh_readonly::SshReadOnlyPlan),
-    SshExec(ssh_readonly::SshExecPlan),
-    SshWrite(ssh_readonly::SshWritePlan),
     DocumentCapabilities {
         launch: documents::Launch,
     },
@@ -216,8 +206,6 @@ enum Plan {
         target: Target,
         launch: documents::Launch,
     },
-    RootDocumentInspect(documents::RootDocumentPlan),
-    RootImageRead(root_images::RootImagePlan),
     BoundDocumentInspect {
         args: documents::InspectArgs,
         bound: crate::document_uploads::BoundDocument,
@@ -416,9 +404,6 @@ impl fmt::Debug for PreparedTool {
 fn plan_policy(plan: &Plan) -> (Risk, Vec<String>) {
     match plan {
         Plan::GetSystemTime => (Risk::Allow, vec!["host_clock_read_only".into()]),
-        Plan::SshReadOnly(_) => (Risk::Manual, vec!["remote_ssh_account_read".into()]),
-        Plan::SshExec(_) => (Risk::Manual, vec!["remote_ssh_account_execute".into()]),
-        Plan::SshWrite(_) => (Risk::Manual, vec!["remote_ssh_account_write".into()]),
         Plan::Command { scripts, mode, .. } => {
             let mut reasons: Vec<String> = scripts
                 .iter()
@@ -468,15 +453,10 @@ fn target_binding(t: &Target) -> Value {
 }
 fn plan_binding(plan: &Plan) -> Value {
     match plan {
-        Plan::SshReadOnly(plan) => plan.binding(),
-        Plan::SshExec(plan) => plan.binding(),
-        Plan::SshWrite(plan) => plan.binding(),
         Plan::DocumentCapabilities { launch } => json!({"plugin":launch.binding()}),
         Plan::DocumentInspect { target, launch, .. } => {
             json!({"target":target_binding(target),"plugin":launch.binding()})
         }
-        Plan::RootDocumentInspect(plan) => plan.binding(),
-        Plan::RootImageRead(plan) => plan.binding(),
         Plan::BoundDocumentInspect { bound, launch, .. } => {
             json!({"attachment":bound,"plugin":launch.binding()})
         }
@@ -541,13 +521,8 @@ fn instruction_scopes(plan: &Plan) -> Vec<InstructionScope> {
         }
         Plan::GetSystemTime
         | Plan::Help { .. }
-        | Plan::SshReadOnly(_)
-        | Plan::SshExec(_)
-        | Plan::SshWrite(_)
         | Plan::DocumentCapabilities { .. }
-        | Plan::BoundDocumentInspect { .. }
-        | Plan::RootDocumentInspect(_)
-        | Plan::RootImageRead(_) => {}
+        | Plan::BoundDocumentInspect { .. } => {}
     }
     scopes.into_iter().collect()
 }

@@ -699,7 +699,6 @@ impl RuntimeService {
         };
         let prompts = self.live_prompts();
         let definitions = self.tools.definitions();
-        let image_authority = super::root_image_tools::authority(self);
         let registry = self.registry();
         let runtime = self.clone();
         let (record, running, guard) = self.db(move |store| {
@@ -776,7 +775,8 @@ impl RuntimeService {
                     }) {
                         messages.push(json!({"role":"user","content":"probe"}));
                     }
-                    let images = super::root_image_tools::load_projection(&image_authority, store, session, &history, &image_ids)?;
+                    let _ = &image_ids;
+                    let images = crate::projection::RootImageProjection::default();
                     if let Err(error) = chat::build_request_with_root_images(&target.config, &messages, &schemas, &images) {
                         if crate::providers::continuation::is_resettable_error(&error) {
                             let mut stripped = messages.clone();

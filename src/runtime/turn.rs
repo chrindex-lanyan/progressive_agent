@@ -11,7 +11,6 @@ pub(super) struct MainPrefix {
     pub(super) system: String,
     /// Byte offset of the additive H-01 suffix in `system` for main requests.
     pub(super) instruction_offset: Option<usize>,
-    pub(super) root_instruction_offset: Option<usize>,
     /// Byte offset of the independently validated H-02 suffix.
     pub(super) skills_offset: Option<usize>,
     pub(super) policy_offset: Option<usize>,
@@ -214,38 +213,10 @@ fn l2_candidate_prior_count(
 impl RuntimeService {
     pub(super) fn check_step_access(
         &self,
-        session: Uuid,
-        step: &Step,
-        workspace: Option<Uuid>,
+        _session: Uuid,
+        _step: &Step,
+        _workspace: Option<Uuid>,
     ) -> Result<(), chat::ProviderError> {
-        if let (Some(access), Some(workspace)) = (self.history_access.get(), workspace) {
-            if (step.root_write
-                && !access
-                    .roots()
-                    .is_ok_and(|r| r.effects_available(session, false)))
-                || (step.root_execute
-                    && !access
-                        .roots()
-                        .is_ok_and(|r| r.effects_available(session, true)))
-                || (step.root_read && !access.roots_available(session))
-                || (step.root_document_read
-                    && !access
-                        .roots()
-                        .is_ok_and(|roots| roots.document_available(session)))
-                || (step.history_read && !access.available(session))
-                || (step.artifact_read
-                    && !access.available_for(
-                        session,
-                        crate::history_access::ReadTarget::SessionArtifacts,
-                    ))
-            {
-                return Err(chat::ProviderError::admission_refused());
-            }
-            access
-                .check_consumer(workspace, session)
-                .and_then(|()| access.check_managed_sources(session))
-                .map_err(|_| chat::ProviderError::admission_refused())?;
-        }
         Ok(())
     }
 
@@ -257,35 +228,8 @@ impl RuntimeService {
             return Vec::new();
         }
         let mut registry = self.tools.definitions();
-        if let Some(primary) = step.root_image_read
-            && super::root_image_tools::supported(&step.model.config)
-        {
-            registry.extend(super::root_image_tools::definitions(primary));
-            super::extend_help_names(&mut registry, &[super::root_image_tools::NAME]);
-        }
         if step.document_sources {
             crate::tools::enable_document_inspect_attachment(&mut registry);
-        }
-        registry.extend(super::history_tools::definitions(
-            super::history_tools::Visibility::frozen(step),
-        ));
-        if step.ssh_read {
-            registry.extend(super::ssh_tools::definitions(
-                self,
-                step.ssh_exec,
-                step.ssh_write,
-            ));
-            super::extend_help_names(
-                &mut registry,
-                &super::ssh_tools::visible_names(step.ssh_exec, step.ssh_write),
-            );
-        }
-        if step.root_read {
-            registry.extend(super::root_tools::definitions(
-                self,
-                super::history_tools::Visibility::frozen(step).root_scope(),
-                step.root_document_read,
-            ));
         }
         registry.extend(super::plan_tools::definitions());
         registry.extend(super::questions::definitions());
@@ -374,10 +318,6 @@ impl RuntimeService {
         } else if step.model.capabilities.tools {
             // Help's schema enum gets a copy that names the leader-visible set.
             super::plan_tools::extend_help_schema(&mut registry);
-            super::extend_help_names(
-                &mut registry,
-                &super::history_tools::Visibility::frozen(step).names(),
-            );
             if super::search_tools::available(self) {
                 super::extend_help_names(&mut registry, &["web.search"]);
             }
@@ -404,17 +344,6 @@ impl RuntimeService {
         };
         #[cfg(test)]
         let layout = legacy_prefix_fixture::apply(session, layout);
-        // A normal step without grants has a narrower, owned-text view.
-        // Never add names to a protected prefix that did not offer them.
-        if !read_only && !step.history_read && super::history_tools::text_available(self, step) {
-            for (name, definition) in super::history_tools::TEXT_NAMES
-                .into_iter()
-                .zip(super::history_tools::text_definitions())
-            {
-                registry.push(definition);
-                super::extend_help_names(&mut registry, &[name]);
-            }
-        }
         // Stateless `subagent.run` is retired; multi-agent work runs strictly
         // through session Team mode tools.
         let blackboard_enabled =
@@ -443,18 +372,6 @@ impl RuntimeService {
                 super::extend_help_names(&mut registry, &[super::team::ARCHIVE_TOOL]);
             }
         }
-        if !read_only
-            && !step.approval_only
-            && step.model.capabilities.tools
-            && self
-                .history_access
-                .get()
-                .is_some_and(|a| a.workbench_route.get().is_some())
-        {
-            for (_name, definition) in super::shared_context::definitions() {
-                registry.push(definition);
-            }
-        }
         if !read_only && !step.approval_only && step.model.capabilities.tools {
             for (_wire_name, definition) in super::plugin_tools::definitions(self) {
                 registry.push(definition);
@@ -469,14 +386,6 @@ impl RuntimeService {
         let base = layout.compose(&raw_prompt, &self.tools.context_info(), &tools);
         let instruction_offset = base.len();
         let composed = format!("{base}{}", step.instructions.prompt_suffix());
-        let root_instruction_offset = composed.len();
-        let composed = format!(
-            "{composed}{}",
-            step.root_instructions
-                .as_ref()
-                .map(|r| r.prompt_suffix())
-                .unwrap_or_default()
-        );
         let skills_offset = composed.len();
         let composed = format!("{composed}{}", step.skills.prompt_suffix());
         let policy_offset = composed.len();
@@ -507,7 +416,6 @@ impl RuntimeService {
             raw_prompt,
             system,
             instruction_offset: Some(instruction_offset),
-            root_instruction_offset: Some(root_instruction_offset),
             skills_offset: Some(skills_offset),
             policy_offset: Some(policy_offset),
             registry,
@@ -670,11 +578,7 @@ impl RuntimeService {
         let protected_prefix = boundary
             .is_some_and(|(_, step)| crate::providers::continuation::enabled(&step.model.config));
         let boundary = boundary.map(|(run, step)| (run, step.id, step.clock.clone()));
-        let authority_installed = self.history_access.get().is_some();
-        let has_dependencies = self
-            .history_access
-            .get()
-            .is_some_and(|a| a.has_dependencies(session));
+        let has_dependencies = false;
         self.db(move |s| {
             let (history, committed_body) = if protected_prefix {
                 (all_events(s, session)?, false)
@@ -682,22 +586,6 @@ impl RuntimeService {
                 s.main_request_history(session, checkpoint_config.is_some())?
             };
             let live_history = crate::projection::live_model_history(&history);
-            crate::root_images::verify_root_image_bindings(
-                s.get_session(session)?.workspace_id,
-                session,
-                &history,
-                &|reference| s.read_asset(reference),
-            )?;
-            let ssh = crate::remote_ssh_records::verify_audits(
-                s.get_session(session)?.workspace_id,
-                session,
-                &history,
-                &|reference| s.read_asset(reference),
-                &|| Ok(()),
-            )?;
-            if !authority_installed && !ssh.is_empty() {
-                return Err(problem("SSH history authority unavailable"));
-            }
             let checkpoint = match &checkpoint_config {
                 Some((selection, config)) => crate::projection::live_checkpoint(
                     &|r| s.read_asset(r),
@@ -1003,11 +891,6 @@ impl RuntimeService {
         } else {
             Some(GateFailure::Window)
         }
-    }
-
-    pub(super) fn input_fits(step: &Step, body_bytes: &[u8]) -> bool {
-        let input_tokens = crate::compaction::estimate_script_tokens(body_bytes);
-        Self::gate_failure(step, body_bytes.len(), input_tokens, None).is_none()
     }
 
     async fn record_gate_failure(
@@ -3146,7 +3029,6 @@ impl RuntimeService {
                 raw_prompt: crate::compaction::L2_SUMMARY_SYSTEM.to_owned(),
                 system: crate::compaction::L2_SUMMARY_SYSTEM.to_owned(),
                 instruction_offset: None,
-                root_instruction_offset: None,
                 policy_offset: None,
                 failure_reminder: None,
                 skills_offset: None,
@@ -3163,7 +3045,6 @@ impl RuntimeService {
                 raw_prompt,
                 system,
                 instruction_offset: None,
-                root_instruction_offset: None,
                 policy_offset: None,
                 failure_reminder: None,
                 skills_offset: None,
@@ -3292,23 +3173,8 @@ impl RuntimeService {
         if let Some(extra) = &auxiliary {
             messages.extend(extra.clone());
         }
-        let lease = self.workspace_gate.observe()?;
-        let images = if needs_image_history {
-            let image_ids = context_ids.clone();
-            let authority = super::root_image_tools::authority(self);
-            self.db(move |store| {
-                let _lease = lease;
-                let history =
-                    super::root_image_tools::snapshot_history(store, session, &image_ids)?;
-                super::root_image_tools::load_projection(
-                    &authority, store, session, &history, &image_ids,
-                )
-            })
-            .await?
-        } else {
-            drop(lease);
-            crate::projection::RootImageProjection::default()
-        };
+        let _ = needs_image_history;
+        let images = crate::projection::RootImageProjection::default();
         let (body, body_bytes, estimate, continuation_reset) =
             Self::build_body_with_config(&config, &messages, &prefix.tools, &images)?;
         if let Some(pending) = compaction {
@@ -3418,18 +3284,6 @@ impl RuntimeService {
                     .collect::<Vec<_>>()
             );
             payload["project_instructions"] = metadata;
-            if let Some(frozen) = &step.root_instructions {
-                frozen.validate().map_err(problem)?;
-                let asset = self.asset(encode(frozen)?).await?;
-                payload["root_instructions_version"] = json!(1);
-                payload["root_instructions_sha256"] = json!(asset.sha256.clone());
-                payload["root_instructions_asset"] = json!(asset);
-                payload["root_instructions_offset"] = json!(
-                    prefix
-                        .root_instruction_offset
-                        .ok_or_else(|| problem("main snapshot lacks root instruction offset"))?
-                );
-            }
             if step.skills.recorded {
                 let asset = self
                     .asset(step.skills.prompt_suffix().as_bytes().to_vec())
@@ -3543,7 +3397,6 @@ impl RuntimeService {
         allow_retry: bool,
         allow_preview: bool,
     ) -> Result<Completion, RpcError> {
-        let history_workspace = self.ensure_history_dependencies(session).await?;
         let attempts = if allow_retry {
             step.settings.model_retry_limit + 1
         } else {
@@ -3636,7 +3489,7 @@ impl RuntimeService {
             let admission = || {
                 self.current(session, run, step.id)
                     .map_err(|_| chat::ProviderError::admission_refused())?;
-                self.check_step_access(session, step, history_workspace)?;
+                self.check_step_access(session, step, None)?;
                 if purpose == "main"
                     && let Some((failures, _)) = step.help_reminder
                 {

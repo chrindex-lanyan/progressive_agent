@@ -411,9 +411,6 @@ impl RuntimeService {
         // requires restart/recovery, so the reservation must not be undone.
         rollback.disarm();
         self.persist_controls(session, snapshot).await?;
-        if let Some(access) = self.history_access.get() {
-            access.stop_context_readings(session);
-        }
 
         let jobs = self.jobs();
         let job_drain = jobs.as_ref().map(|jobs| {

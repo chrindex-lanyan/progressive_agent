@@ -98,7 +98,7 @@ export function applyQuestionList(state,records,mutation) {
   }
   return true;
 }
-export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onError,onHealthy=()=>{},onConnection,onConnectionReady=()=>{},onTeamActivity=()=>{},onGrantRevoked=()=>{},onDocumentGrantChanged=()=>{},onWorkspaceChanged=()=>{},onHistoryState=()=>{},onTitleChange=()=>{},onRunActivity=()=>{},reconcileHistory=null,reconcileWorkspace=null,onJob=()=>{},reconcileGrants=null,reconcileJobs=async()=>false,reconcilePlan=null,onBlackboardChanged=()=>{},WebSocketClass=globalThis.WebSocket,location=globalThis.location,clock=globalThis,random=Math.random}) {
+export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onError,onHealthy=()=>{},onConnection,onConnectionReady=()=>{},onTeamActivity=()=>{},onWorkspaceChanged=()=>{},onHistoryState=()=>{},onTitleChange=()=>{},onRunActivity=()=>{},reconcileHistory=null,reconcileWorkspace=null,onJob=()=>{},reconcileJobs=async()=>false,reconcilePlan=null,onBlackboardChanged=()=>{},WebSocketClass=globalThis.WebSocket,location=globalThis.location,clock=globalThis,random=Math.random}) {
   let socket=null,connected=false,reconnect=null,tick=null,debounce=null,stopped=true,disconnectNotice=null,lossNotified=false,reconnectAttempt=0;
   let backgroundRead=null, statusRead=null, backgroundRetry=null, statusRetry=null, expired=null;
   let transcriptRead=null, previewHandoff=null, planHint=null;
@@ -260,7 +260,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     }
     try {
       // These reads must not delay the run and approval projection above.
-      await read(reconcileWorkspace);await read(reconcileGrants);await read(reconcileHistory);
+      await read(reconcileWorkspace);await read(reconcileHistory);
       if(!ctx.session_id||!valid())return;
       const timeline=state.timeline;
       if(initial&&timeline.initialRequest)await timeline.initialRequest;
@@ -409,21 +409,12 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       // A gap is an invalidation hint, not cursor progress or a disconnect.
       if(frame.method==='events.lagged'){onBlackboardChanged();schedule();return;}
       const p=frame.params??{};
-      if(frame.method==='grant.revoked') {onGrantRevoked(p);return;}
       if(frame.method==='workspace.changed') {onWorkspaceChanged(p);onChange();schedule();return;}
-      if(frame.method==='session.document_grant.changed'||frame.method==='session.asset_grant.changed'){
-        if(Object.keys(p).length===1&&Object.hasOwn(p,'session_id')&&p.session_id===state.session?.id)onDocumentGrantChanged(p);
-        return;
-      }
       // Run observations are workspace-scoped, even when the chat is on a
       // different session. Use frames only as hints to read the live snapshot.
       if(frame.method==='session.state'||(frame.method==='session.event'&&['run.started','run.finished'].includes(p.event?.type)))onRunActivity();
       if(frame.method==='session.state'){
         onHistoryState(p);
-        const session_id=p.session_id??p.session?.id;
-        if(session_id!==state.session?.id&&['archived','deleted'].includes(p.metadata?.lifecycle)){
-          onDocumentGrantChanged({session_id},{participant:true});
-        }
       }
       if((p.session_id??p.session?.id)!==state.session?.id){
         // The workspace-scoped socket may report a title for another sidebar row.

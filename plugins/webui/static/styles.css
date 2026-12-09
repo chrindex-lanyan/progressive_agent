@@ -589,13 +589,6 @@ details[open]>summary{margin-bottom:8px}
 .history-results .card{margin-bottom:10px}
 .history-excerpt{white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto}
 .history-reference{font-size:12px;overflow-wrap:anywhere;color:var(--muted)}
-#ssh-grants .card,#ssh-grants .ssh-target{min-width:0;max-width:100%}
-#ssh-grants .history-reference{overflow-wrap:anywhere;white-space:normal}
-#ssh-grants .check{display:flex;align-items:flex-start;gap:.5rem}
-#ssh-grants input[type=checkbox]{flex:0 0 auto;min-width:20px;min-height:20px}
-#ssh-grants button{min-height:44px;max-width:100%;white-space:normal}
-.authorization-summary{display:flex;align-items:center;flex-wrap:wrap;gap:2px 6px;line-height:1.65}
-.authorization-summary .field-help-trigger{flex:none}
 
 /* Usage metrics & model diagnostics */
 .usage-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px 10px;margin:10px 0}

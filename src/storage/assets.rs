@@ -407,18 +407,6 @@ impl WorkspaceAssets {
         self.read_page(reference, offset, limit, false, &|| Ok(()))
     }
 
-    /// A document grant names already committed content; a missing or mismatched
-    /// object is a storage failure, not an ordinary caller miss or conflict.
-    pub(crate) fn committed_document_page(
-        &self,
-        reference: &AssetRef,
-        offset: u64,
-        limit: usize,
-        check: &dyn Fn() -> std::result::Result<(), RpcError>,
-    ) -> std::result::Result<(Vec<u8>, u64), RpcError> {
-        self.read_page(reference, offset, limit, true, check)
-    }
-
     fn read_page(
         &self,
         reference: &AssetRef,

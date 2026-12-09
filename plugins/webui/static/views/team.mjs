@@ -85,7 +85,15 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     + ':' + (state.capabilities?.has(TEAM_MEMBER_OBSERVE) ? '1' : '0');
   let completionCapabilitySignature = capabilitySignature();
   const setStatus = (value, kind) => onStatus(value, kind);
-  const observer = createTeamObserver(state, {rpc, onClosedStatus:setStatus, onUnauthorized, onPage:onObservationPage, clock});
+  let observedMemberId = null;
+  const observer = createTeamObserver(state, {
+    rpc,
+    onClosedStatus:setStatus,
+    onUnauthorized,
+    onPage:onObservationPage,
+    onStateChange:id => { observedMemberId = id; renderMembers(); },
+    clock,
+  });
   let observationEntries = false;
   const observationScope = () => scopeCurrent() && sessionId === state.session?.id;
   const observable = member => observationScope() && observer.canOpen(member);
@@ -287,9 +295,11 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       }
       if (member.context) li.append(el(document, 'p', 'settings-team-context', member.context));
       if (observable(member)) {
-        const button = el(document, 'button', 'team-member-observe', '查看子会话');
+        const active = observedMemberId === member.id;
+        if (active) li.className = 'card settings-team-member is-observing';
+        const button = el(document, 'button', 'team-member-observe', active ? '查看中' : '查看子会话');
         button.type = 'button'; button.dataset.memberId = member.id;
-        button.setAttribute('aria-haspopup', 'dialog');
+        if (active) button.setAttribute('aria-current', 'page');
         button.setAttribute('aria-label', '查看子会话：' + member.name);
         button.onclick = () => { if (observable(member)) void observer.open(member.id, members()); };
         li.append(button);

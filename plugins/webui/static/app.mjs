@@ -280,7 +280,7 @@ function switchWorkspace(row,session,{manage=false,record=null,trigger=null}={})
       showWorkspaceManagement(trigger);
     }
     else if(record){
-      if(record.id===state.session?.id)rememberSession(state.session);
+      if(record.id===state.session?.id){team?.closeObservation({restore:false});rememberSession(state.session);}
       else choose(record);
     }
     return;

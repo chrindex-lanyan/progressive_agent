@@ -199,13 +199,18 @@ fn l2_candidate_prior_count(
     initial_request_sha256: &str,
 ) -> Option<usize> {
     match extension {
-        Some(extension) if extension.covered as usize >= initial_coverage => {
-            Some(extension.covered as usize)
-        }
+        // Any non-empty verified extension remains a valid prior base, including
+        // when `initial_coverage` grows past it on large windows while the full
+        // prefix still fits inside `L2_SUMMARY_INPUT_MAX_BYTES`.
+        Some(extension) if extension.covered > 0 => Some(extension.covered as usize),
         None if request_sha256 == initial_request_sha256 => Some(initial_coverage),
-        // A direct summary applied under an earlier, wider budget remains a
-        // verifiable prior after lowering operator_cap shrinks `initial`.
-        None if applied_covered.is_some_and(|count| count > initial_coverage) => applied_covered,
+        // A direct summary previously applied for a wider prefix (after lowering
+        // `operator_cap`) or a shorter prefix (normal turn growth before hitting
+        // `L2_SUMMARY_INPUT_MAX_BYTES`) remains a verifiable prior. Equal-count
+        // mismatches are still rejected because `0..initial_coverage` changed.
+        None if applied_covered.is_some_and(|count| count > 0 && count != initial_coverage) => {
+            applied_covered
+        }
         _ => None,
     }
 }
@@ -290,7 +295,7 @@ impl RuntimeService {
         }
         registry.extend(super::plan_tools::definitions());
         registry.extend(super::questions::definitions());
-        registry.extend(super::progress::definitions());
+        // Periodic progress tools retired; keep storage/replay for historical sessions.
         if step.goal_available {
             registry.extend(super::goal_tools::definitions());
             super::extend_help_names(&mut registry, &super::goal_tools::NAMES);
@@ -395,7 +400,7 @@ impl RuntimeService {
                 super::extend_help_names(&mut registry, &["web.search"]);
             }
             super::questions::extend_help_schema(&mut registry);
-            super::extend_help_names(&mut registry, &super::progress::NAMES);
+            // Periodic progress help retired alongside tool registration.
             if step.settings.compaction.enabled {
                 super::extend_help_names(&mut registry, &crate::recall::NAMES);
             }
@@ -468,6 +473,17 @@ impl RuntimeService {
                     .protected_tool_names
                     .as_ref()
                     .is_none_or(|names| names.contains(wire_tool_name(name)))
+                {
+                    registry.push(definition);
+                }
+            }
+        }
+        if !read_only && !step.approval_only && step.model.capabilities.tools {
+            for (wire_name, definition) in super::plugin_tools::definitions(self) {
+                if layout
+                    .protected_tool_names
+                    .as_ref()
+                    .is_none_or(|names| names.contains(wire_name.as_str()))
                 {
                     registry.push(definition);
                 }
@@ -824,12 +840,15 @@ impl RuntimeService {
             }
         })?;
         let body_bytes = encode(&body)?;
-        // Deliberately conservative, tokenizer-independent upper estimate: each
-        // UTF-8/JSON byte costs a token, plus explicit output reserve.
-        let estimate = body_bytes
-            .len()
-            .saturating_add(config.max_output_tokens as usize)
-            .saturating_add(256);
+        // Deterministic script-aware token estimate (CJK 1/char, ASCII 1/4 char,
+        // other UTF-8 1/3 byte) plus explicit output reserve and 256-token margin.
+        let input_tokens = crate::compaction::estimate_script_tokens(&body_bytes);
+        let estimate = usize::try_from(
+            input_tokens
+                .saturating_add(u64::from(config.max_output_tokens))
+                .saturating_add(256),
+        )
+        .unwrap_or(usize::MAX);
         Ok((body, body_bytes, estimate))
     }
 
@@ -871,20 +890,135 @@ impl RuntimeService {
         )
     }
 
-    fn gate_failure(step: &Step, body_bytes: usize) -> Option<GateFailure> {
+    fn body_input_tokens(config: &ProviderConfig, estimate: usize) -> u64 {
+        (estimate as u64)
+            .saturating_sub(u64::from(config.max_output_tokens))
+            .saturating_sub(256)
+    }
+
+    /// Pure synchronous lookup of the newest matching main-model protocol anchor.
+    /// Returns either a ready anchor (zero IO for `script_v2` snapshots) or a
+    /// legacy `v1` `(prompt_tokens, request_body_asset)` pair to read once.
+    fn scan_protocol_anchor(
+        history: &[JournalEvent],
+        step: &Step,
+    ) -> Result<Option<crate::compaction::ProtocolTokenAnchor>, (u64, crate::journal::AssetRef)>
+    {
+        let selection = json!(step.model.selection);
+        for event in history.iter().rev() {
+            if event.kind != "model.response" || event.payload["purpose"] != "main" {
+                continue;
+            }
+            let Some(prompt_tokens) = event
+                .payload
+                .get("usage")
+                .and_then(|u| u.get("prompt_tokens"))
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+            else {
+                continue;
+            };
+            let Some(snap_id) = event.payload["snapshot_event_id"]
+                .as_str()
+                .and_then(|raw| Uuid::parse_str(raw).ok())
+            else {
+                continue;
+            };
+            let Some(snapshot) = history
+                .iter()
+                .rev()
+                .find(|e| e.kind == "request.snapshot" && e.event_id == snap_id)
+            else {
+                continue;
+            };
+            if snapshot.payload["selection"] != selection {
+                continue;
+            }
+            if snapshot.payload["context_estimator"].as_str()
+                == Some(crate::compaction::ESTIMATOR_SCRIPT_V2)
+            {
+                let Some(total_est) = snapshot.payload["context_estimate_tokens"].as_u64() else {
+                    continue;
+                };
+                let reserve = snapshot.payload["provider_config"]["max_output_tokens"]
+                    .as_u64()
+                    .unwrap_or(u64::from(step.model.config.max_output_tokens));
+                let body_est = total_est.saturating_sub(reserve).saturating_sub(256);
+                if body_est > 0 {
+                    return Ok(Some(crate::compaction::ProtocolTokenAnchor {
+                        prompt_tokens,
+                        body_estimate_tokens: body_est,
+                    }));
+                }
+                continue;
+            }
+            if let Ok(reference) = serde_json::from_value::<crate::journal::AssetRef>(
+                snapshot.payload["request_body_asset"].clone(),
+            ) {
+                return Err((prompt_tokens, reference));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn read_legacy_protocol_anchor(
+        &self,
+        prompt_tokens: u64,
+        reference: crate::journal::AssetRef,
+    ) -> Option<crate::compaction::ProtocolTokenAnchor> {
+        let bytes = self
+            .db(move |store| store.read_asset(&reference))
+            .await
+            .ok()?;
+        let body_est = crate::compaction::estimate_script_tokens(&bytes);
+        (body_est > 0).then_some(crate::compaction::ProtocolTokenAnchor {
+            prompt_tokens,
+            body_estimate_tokens: body_est,
+        })
+    }
+
+    fn resolve_protocol_anchor(
+        &self,
+        history: &[JournalEvent],
+        step: &Step,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Option<crate::compaction::ProtocolTokenAnchor>>
+                + Send
+                + '_,
+        >,
+    > {
+        match Self::scan_protocol_anchor(history, step) {
+            Ok(anchor) => Box::pin(std::future::ready(anchor)),
+            Err((prompt_tokens, reference)) => {
+                Box::pin(self.read_legacy_protocol_anchor(prompt_tokens, reference))
+            }
+        }
+    }
+
+    fn gate_failure(
+        step: &Step,
+        body_bytes: usize,
+        body_input_tokens: u64,
+        anchor: Option<crate::compaction::ProtocolTokenAnchor>,
+    ) -> Option<GateFailure> {
         let budget = Self::context_budget(step);
-        if (body_bytes as u64) <= budget.main_strict_limit() {
+        let (calibrated, _) = crate::compaction::calibrate_input_tokens(body_input_tokens, anchor);
+        if (body_bytes as u64) <= crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES
+            && calibrated <= budget.main_strict_limit()
+        {
             return None;
         }
-        if budget.exceeds_operator_cap(body_bytes) {
+        if budget.exceeds_operator_cap(calibrated) {
             Some(GateFailure::Budget)
         } else {
             Some(GateFailure::Window)
         }
     }
 
-    pub(super) fn input_fits(step: &Step, body_bytes: usize) -> bool {
-        Self::gate_failure(step, body_bytes).is_none()
+    pub(super) fn input_fits(step: &Step, body_bytes: &[u8]) -> bool {
+        let input_tokens = crate::compaction::estimate_script_tokens(body_bytes);
+        Self::gate_failure(step, body_bytes.len(), input_tokens, None).is_none()
     }
 
     async fn record_gate_failure(
@@ -991,21 +1125,24 @@ impl RuntimeService {
         }
     }
 
-    fn compaction_pressure(step: &Step, bytes: usize) -> (bool, Option<usize>) {
+    fn compaction_pressure(
+        step: &Step,
+        body_input_tokens: u64,
+        anchor: Option<crate::compaction::ProtocolTokenAnchor>,
+    ) -> (bool, Option<usize>, u64, &'static str) {
         let budget = Self::context_budget(step);
+        let (calibrated, source) =
+            crate::compaction::calibrate_input_tokens(body_input_tokens, anchor);
         let threshold = crate::compaction::pressure_threshold(
             budget.model_window,
             budget.output_reserve,
             budget.input_budget_tokens() as usize,
         );
-        // The conservative admission estimate can reject earlier than the
-        // density estimate; anchor proactive pressure to 90% of the strict byte
-        // limit so soft compaction triggers before the hard gate even when
-        // output_reserve >= 10% of the window.
-        let under_pressure = threshold
-            .is_some_and(|limit| crate::compaction::pressure_input_tokens(bytes) >= limit)
-            || bytes >= budget.soft_pressure_byte_limit();
-        (under_pressure, threshold)
+        // Proactive pressure trips at min(80% window / 64 Ki headroom, 90% strict
+        // input limit) using protocol-calibrated tokens when available.
+        let under_pressure = threshold.is_some_and(|limit| calibrated >= limit as u64)
+            || calibrated >= budget.soft_pressure_token_limit();
+        (under_pressure, threshold, calibrated, source)
     }
 
     /// Try compaction under soft pressure or hard admission failure. A queued
@@ -1074,10 +1211,13 @@ impl RuntimeService {
             auxiliary,
             prefix.failure_reminder.as_ref(),
         )?;
-        let gate = Self::gate_failure(step, body_bytes);
+        let anchor = self.resolve_protocol_anchor(&history, step).await;
+        let body_input_tokens = Self::body_input_tokens(&step.model.config, estimate);
+        let gate = Self::gate_failure(step, body_bytes, body_input_tokens, anchor);
         let raw_fits = gate.is_none();
         let non_blocking = raw_fits || overflow_recovery;
-        let (under_pressure, threshold) = Self::compaction_pressure(step, body_bytes);
+        let (under_pressure, threshold, calibrated_input, calibrated_source) =
+            Self::compaction_pressure(step, body_input_tokens, anchor);
         if raw_fits && !manual && !under_pressure && !overflow_recovery {
             return Ok(None);
         }
@@ -1086,9 +1226,10 @@ impl RuntimeService {
         let base_detail = json!({
             "before_body_bytes": body_bytes as u64,
             "before_estimate_tokens": estimate as u64,
-            "pressure_input_tokens": crate::compaction::pressure_input_tokens(body_bytes),
+            "pressure_input_tokens": calibrated_input,
+            "pressure_input_source": calibrated_source,
             "pressure_threshold_tokens": threshold,
-            "input_estimate_tokens": body_bytes.saturating_add(256) as u64,
+            "input_estimate_tokens": body_input_tokens.saturating_add(256),
             "input_budget_tokens": budget.input_budget_tokens(),
             "effective_window_tokens": budget.effective_window(),
             "output_reserve_tokens": budget.output_reserve,
@@ -1267,7 +1408,12 @@ impl RuntimeService {
                     Err(_) => return self.block_context(session, failure, base_detail).await,
                 };
                 if let Some((after_bytes, after_estimate)) = measured {
-                    if Self::gate_failure(step, after_bytes).is_some() {
+                    let after_input_tokens =
+                        Self::body_input_tokens(&step.model.config, after_estimate);
+                    let l1_needs_l2 =
+                        Self::gate_failure(step, after_bytes, after_input_tokens, anchor).is_some()
+                            || after_input_tokens > budget.main_strict_limit();
+                    if l1_needs_l2 {
                         if !settings.l2_enabled {
                             if !pass_non_blocking {
                                 let mut detail = base_detail.clone();
@@ -1313,7 +1459,9 @@ impl RuntimeService {
                         if settings.l2_enabled
                             && (manual
                                 || overflow_recovery
-                                || (raw_fits && Self::compaction_pressure(step, after_bytes).0))
+                                || (raw_fits
+                                    && Self::compaction_pressure(step, after_input_tokens, anchor)
+                                        .0))
                         {
                             let pending = self
                                 .prepare_l2(
@@ -1360,7 +1508,7 @@ impl RuntimeService {
                                     after_body_bytes: after_bytes as u64,
                                     before_estimate_tokens: estimate as u64,
                                     after_estimate_tokens: after_estimate as u64,
-                                    estimator: crate::compaction::ESTIMATOR.into(),
+                                    estimator: crate::compaction::ESTIMATOR_SCRIPT_V2.into(),
                                     window_fallback: None,
                                 };
                                 let contract = crate::compaction::chat_completions_v1();
@@ -1459,7 +1607,7 @@ impl RuntimeService {
     ) -> Option<L2Input> {
         let user = crate::compaction::l2_summary_user_message(input).ok()?;
         let config = crate::compaction::l2_summary_provider_config(&step.model.config);
-        let (_, bytes, _) = Self::build_body_with_config(
+        let (_, bytes, estimate) = Self::build_body_with_config(
             &config,
             &[
                 crate::projection::stable_system_message(crate::compaction::L2_SUMMARY_SYSTEM),
@@ -1469,8 +1617,9 @@ impl RuntimeService {
             &crate::projection::RootImageProjection::default(),
         )
         .ok()?;
+        let input_tokens = Self::body_input_tokens(&config, estimate);
         Self::context_budget(step)
-            .summary_wire_fits(bytes.len())
+            .summary_wire_fits(bytes.len(), input_tokens)
             .then(|| L2Input {
                 coverage,
                 user,
@@ -1530,26 +1679,51 @@ impl RuntimeService {
 
     fn l2_admission(
         step: &Step,
-        before: usize,
-        after: usize,
+        before_bytes: usize,
+        before_input: u64,
+        after_bytes: usize,
+        after_input: u64,
+        anchor: Option<crate::compaction::ProtocolTokenAnchor>,
     ) -> Result<Option<(crate::compaction::L2WindowFallback, u64)>, GateFailure> {
-        let Some(failure) = Self::gate_failure(step, after) else {
-            return Ok(None);
-        };
         let budget = Self::context_budget(step);
+        let strict = budget.main_strict_limit();
+        let (after_calibrated, _) = crate::compaction::calibrate_input_tokens(after_input, anchor);
+        let effective_after = after_input.max(after_calibrated);
+        if (after_bytes as u64) > crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES {
+            return Err(if budget.exceeds_operator_cap(effective_after) {
+                GateFailure::Budget
+            } else {
+                GateFailure::Window
+            });
+        }
+        if after_input <= strict && after_calibrated <= strict {
+            return Ok(None);
+        }
+        let failure = if budget.exceeds_operator_cap(effective_after) {
+            GateFailure::Budget
+        } else {
+            GateFailure::Window
+        };
         if failure == GateFailure::Window
             && step.model.capabilities.context_window_source
                 == crate::providers::catalog::ContextWindowSource::Declared
-            && after < before
+            && after_bytes < before_bytes
+            && after_input < before_input
             && let Some(fallback_limit) = budget.window_fallback_limit()
-            && (after as u64) <= fallback_limit
+            && effective_after <= fallback_limit
         {
-            Ok(Some((
-                crate::compaction::L2WindowFallback {
-                    explicit_input_cap: budget.operator_cap.map(|cap| cap as u64),
-                },
-                fallback_limit,
-            )))
+            if after_input > strict {
+                Ok(Some((
+                    crate::compaction::L2WindowFallback {
+                        explicit_input_cap: budget.operator_cap.map(|cap| cap as u64),
+                    },
+                    fallback_limit,
+                )))
+            } else {
+                // `after_input` satisfies the strict replay invariant while
+                // `after_calibrated` falls within the 1% arbitration margin.
+                Ok(None)
+            }
         } else {
             Err(failure)
         }
@@ -1569,6 +1743,8 @@ impl RuntimeService {
         initial: &L2Input,
         max_input: usize,
         before_bytes: usize,
+        before_input: u64,
+        anchor: Option<crate::compaction::ProtocolTokenAnchor>,
         remaining_requests: u64,
         manual: bool,
         fallback_raw: bool,
@@ -1683,15 +1859,26 @@ impl RuntimeService {
                             &verified.rendered,
                             &step.model.config,
                         );
-                        let (previous_bytes, _) = Self::measure_main_body(
+                        let (previous_bytes, previous_estimate) = Self::measure_main_body(
                             step,
                             &mut previous_view,
                             &prefix.tools,
                             auxiliary,
                             prefix.failure_reminder.as_ref(),
                         )?;
-                        Self::l2_admission(step, before_bytes, previous_bytes).is_err()
-                            || (fallback_raw && Self::compaction_pressure(step, previous_bytes).0)
+                        let previous_input =
+                            Self::body_input_tokens(&step.model.config, previous_estimate);
+                        Self::l2_admission(
+                            step,
+                            before_bytes,
+                            before_input,
+                            previous_bytes,
+                            previous_input,
+                            anchor,
+                        )
+                        .is_err()
+                            || (fallback_raw
+                                && Self::compaction_pressure(step, previous_input, anchor).0)
                     };
                 if should_advance
                     && let Ok(Some(next)) = Self::fit_l2_input(
@@ -1875,6 +2062,8 @@ impl RuntimeService {
         mut deferred_failure: Option<&mut Option<DeferredL2Failure>>,
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let keep = l1.keep_recent_messages;
+        let anchor = self.resolve_protocol_anchor(&history, step).await;
+        let before_input = Self::body_input_tokens(&step.model.config, before_estimate);
         let fail_non_blocking = fallback_raw || defer_block;
         let fail_manual = manual && !defer_block;
         let base_detail = json!({
@@ -1981,6 +2170,8 @@ impl RuntimeService {
                 &initial,
                 max_summary_input,
                 before_body_bytes,
+                before_input,
+                anchor,
                 remaining_requests,
                 manual,
                 fallback_raw,
@@ -2167,9 +2358,13 @@ impl RuntimeService {
         // ask for one wider coverage. This cannot loop: only a first candidate
         // generated in this attempt is eligible, and only one extension is sent.
         let mut extension_retry: Option<Value> = None;
+        let after_input = Self::body_input_tokens(&step.model.config, after_estimate);
+        let needs_strict_retry = Self::gate_failure(step, after_bytes, after_input, anchor)
+            .is_some()
+            || after_input > budget.main_strict_limit();
         if first_was_new
             && max_new_summaries >= 2
-            && Self::gate_failure(step, after_bytes).is_some()
+            && needs_strict_retry
             && after_bytes < before_body_bytes
         {
             // Requests already consumed by the first summary are excluded. Keep
@@ -2250,7 +2445,13 @@ impl RuntimeService {
                                         && Self::l2_admission(
                                             step,
                                             before_body_bytes,
+                                            before_input,
                                             second_bytes,
+                                            Self::body_input_tokens(
+                                                &step.model.config,
+                                                second_estimate,
+                                            ),
+                                            anchor,
                                         )
                                         .is_ok() =>
                                 {
@@ -2294,32 +2495,39 @@ impl RuntimeService {
         }
         // The retry is decided; the original full view is no longer needed.
         drop(l1_view);
-        let (window_fallback, fallback_limit) =
-            match Self::l2_admission(step, before_body_bytes, after_bytes) {
-                Ok(Some((fallback, limit))) => (Some(fallback), Some(limit)),
-                Ok(None) => (None, None),
-                Err(after_failure) => {
-                    let mut detail = base_detail.clone();
-                    detail["after_body_bytes"] = json!(after_bytes as u64);
-                    detail["after_estimate_tokens"] = json!(after_estimate as u64);
-                    let mut l2_detail = json!({"stage": "gate", "reason": "still_over_budget"});
-                    if let Some(retry) = extension_retry {
-                        l2_detail["extension_retry"] = retry;
-                    }
-                    detail["l2"] = l2_detail;
-                    return self
-                        .l2_failure(
-                            session,
-                            after_failure,
-                            "l2_summary_insufficient",
-                            detail,
-                            fail_non_blocking,
-                            fail_manual,
-                            deferred_failure.filter(|_| defer_block),
-                        )
-                        .await;
+        let final_after_input = Self::body_input_tokens(&step.model.config, after_estimate);
+        let (window_fallback, fallback_limit) = match Self::l2_admission(
+            step,
+            before_body_bytes,
+            before_input,
+            after_bytes,
+            final_after_input,
+            anchor,
+        ) {
+            Ok(Some((fallback, limit))) => (Some(fallback), Some(limit)),
+            Ok(None) => (None, None),
+            Err(after_failure) => {
+                let mut detail = base_detail.clone();
+                detail["after_body_bytes"] = json!(after_bytes as u64);
+                detail["after_estimate_tokens"] = json!(after_estimate as u64);
+                let mut l2_detail = json!({"stage": "gate", "reason": "still_over_budget"});
+                if let Some(retry) = extension_retry {
+                    l2_detail["extension_retry"] = retry;
                 }
-            };
+                detail["l2"] = l2_detail;
+                return self
+                    .l2_failure(
+                        session,
+                        after_failure,
+                        "l2_summary_insufficient",
+                        detail,
+                        fail_non_blocking,
+                        fail_manual,
+                        deferred_failure.filter(|_| defer_block),
+                    )
+                    .await;
+            }
+        };
         let summary_bytes = summary.into_bytes();
         let summary_asset = self.asset(summary_bytes.clone()).await?;
         let covered_ids: std::collections::BTreeSet<Uuid> = coverage
@@ -2354,15 +2562,15 @@ impl RuntimeService {
             after_body_bytes: after_bytes as u64,
             before_estimate_tokens: before_estimate as u64,
             after_estimate_tokens: after_estimate as u64,
-            estimator: crate::compaction::ESTIMATOR.into(),
+            estimator: crate::compaction::ESTIMATOR_SCRIPT_V2.into(),
             window_fallback,
         };
         let summary_bytes_len = summary_bytes.len() as u64;
         let plan = crate::compaction::Plan {
             version: if gate.window_fallback.is_some() {
-                crate::compaction::PLAN_FORMAT_VERSION_V4
+                crate::compaction::PLAN_FORMAT_VERSION_V7
             } else {
-                crate::compaction::PLAN_FORMAT_VERSION_V2
+                crate::compaction::PLAN_FORMAT_VERSION_V6
             },
             created_at: now(),
             reason: crate::compaction::REASON_BUDGET.into(),
@@ -3015,6 +3223,14 @@ impl RuntimeService {
                 .filter(|e| e.kind == "request.snapshot")
                 .map(|_| id)
         });
+        let main_anchor = if compaction.is_none() && purpose == "main" {
+            match main_view.as_ref() {
+                Some((_, _, history)) => self.resolve_protocol_anchor(history, step).await,
+                None => None,
+            }
+        } else {
+            None
+        };
         let (context_ids, mut messages) = if let Some((ids, context, _history)) = main_view {
             let mut messages = vec![crate::projection::stable_system_message(&prefix.system)];
             messages.extend(context);
@@ -3108,10 +3324,17 @@ impl RuntimeService {
             // operator_cap)`) and output reserve so an operator cap bounds both
             // main and auxiliary requests. No request is admitted here: let L2
             // fall back to raw if it fits, or record the main gate failure.
-            if !Self::context_budget(step).summary_wire_fits(body_bytes.len()) {
+            let summary_input_tokens = Self::body_input_tokens(&config, estimate);
+            if !Self::context_budget(step).summary_wire_fits(body_bytes.len(), summary_input_tokens)
+            {
                 return Err(problem("summary request exceeds the frozen context budget"));
             }
-        } else if let Some(failure) = Self::gate_failure(step, body_bytes.len()) {
+        } else if let Some(failure) = Self::gate_failure(
+            step,
+            body_bytes.len(),
+            Self::body_input_tokens(&config, estimate),
+            main_anchor,
+        ) {
             self.record_gate_failure(session, step, failure).await?;
             unreachable!();
         }
@@ -3147,7 +3370,7 @@ impl RuntimeService {
             },"system_asset":system_asset,"tools_asset":tools_asset,"tool_registry_asset":tool_registry_asset,
             "tool_name_mapping":Self::tool_name_mapping(&prefix.tools),"context_event_ids":context_ids,
             "input_ids":input_ids,"step_clock":step.clock,"projection_version":projection_version,
-            "request_sha256":request_sha256,"context_estimate_tokens":estimate,"context_estimator":crate::compaction::ESTIMATOR});
+            "request_sha256":request_sha256,"context_estimate_tokens":estimate,"context_estimator":crate::compaction::ESTIMATOR_SCRIPT_V2});
         if let Some(id) = checkpoint_id {
             payload[crate::projection::CHECKPOINT_FIELD] = json!(id);
         }
@@ -3820,8 +4043,18 @@ mod l2_candidate_tests {
             l2_candidate_prior_count(Some(&extension), "unused", None, 482, "initial"),
             Some(482),
         );
+        // Shorter verified extension remains reusable as normal turn growth
+        // expands `initial_coverage` on large-window models.
         assert_eq!(
             l2_candidate_prior_count(Some(&extension), "unused", None, 483, "initial"),
+            Some(482),
+        );
+        let zero = L2Extension {
+            covered: 0,
+            ..extension
+        };
+        assert_eq!(
+            l2_candidate_prior_count(Some(&zero), "unused", None, 483, "initial"),
             None,
         );
         let larger = L2Extension {
@@ -3843,6 +4076,16 @@ mod l2_candidate_tests {
         assert_eq!(
             l2_candidate_prior_count(None, "wider", Some(483), 482, "same"),
             Some(483),
+        );
+        // Shorter applied direct summary is reused instead of re-summarizing
+        // from message 0 on every step of a large-window session.
+        assert_eq!(
+            l2_candidate_prior_count(None, "shorter", Some(230), 232, "same"),
+            Some(230),
+        );
+        assert_eq!(
+            l2_candidate_prior_count(None, "empty", Some(0), 232, "same"),
+            None,
         );
         assert_eq!(
             l2_candidate_prior_count(None, "changed", Some(482), 482, "same"),

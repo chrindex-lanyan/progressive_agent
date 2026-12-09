@@ -321,13 +321,15 @@ impl Engine {
                     "member tool request configuration is unsupported",
                 )
             })?;
-        let bytes = encode(&request)?.len();
+        let encoded = encode(&request)?;
+        let bytes = encoded.len();
+        let input_tokens = crate::compaction::estimate_script_tokens(&encoded);
         let budget = crate::compaction::ContextBudget::new(
             self.model.capabilities.context_window,
             self.model.config.max_output_tokens,
             self.settings.context_budget_tokens,
         );
-        if bytes > MAX_MEMBER_REQUEST_BYTES || (bytes as u64) > budget.main_strict_limit() {
+        if bytes > MAX_MEMBER_REQUEST_BYTES || input_tokens > budget.main_strict_limit() {
             return Err(member_error(
                 "member_context_budget",
                 "budget",

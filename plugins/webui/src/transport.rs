@@ -938,6 +938,12 @@ fn parse_business_request(body: &[u8]) -> Result<Value, Value> {
     Ok(value)
 }
 async fn dispatch(app: Arc<App>, session: Arc<Session>, request: Value) -> Result<Value, RpcError> {
+    if crate::venv::is_venv_method(&request) {
+        return Ok(crate::venv::handle(request, true, move |req| {
+            forward(app.clone(), session.clone(), req)
+        })
+        .await);
+    }
     document_viewer::dispatch(
         session.viewer.clone(),
         None,

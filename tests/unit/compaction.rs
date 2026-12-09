@@ -1422,19 +1422,19 @@ fn l2_summary_budget_and_wire_limits_are_exact() {
     // reserve, and fixed 2 KiB envelope.
     assert_eq!(
         ContextBudget::new(1_000_000, 128_000, None).summary_input_budget(),
-        869_952
+        L2_SUMMARY_INPUT_MAX_BYTES
     );
     assert_eq!(
         ContextBudget::new(1_000_000, 64_000, Some(256_000)).summary_input_budget(),
-        189_952
+        189_952 * 3
     );
     assert_eq!(
         ContextBudget::new(256 * 1024, 8_192, None).summary_input_budget(),
-        251_904
+        251_904 * 3
     );
     assert_eq!(
         ContextBudget::new(64 * 1024, 8_192, None).summary_input_budget(),
-        55_296
+        55_296 * 3
     );
     assert_eq!(
         ContextBudget::new(4_000_000, 120_000, None).summary_input_budget(),
@@ -1455,15 +1455,17 @@ fn l2_summary_budget_and_wire_limits_are_exact() {
         0
     );
 
-    // The wire ceiling is exact for both window and operator cap.
+    // The wire ceiling is exact for both window and operator cap, and enforces
+    // the 12 MiB serialized wire limit independently of token estimate.
     let budget = ContextBudget::new(100_000, 8_192, None);
     let exact = 100_000 - 8_192 - 256;
-    assert!(budget.summary_wire_fits(exact));
-    assert!(!budget.summary_wire_fits(exact + 1));
-    assert!(!budget.summary_wire_fits(usize::MAX));
+    assert!(budget.summary_wire_fits(exact, exact as u64));
+    assert!(!budget.summary_wire_fits(exact, (exact + 1) as u64));
+    assert!(!budget.summary_wire_fits((MAX_MAIN_REQUEST_WIRE_BYTES + 1) as usize, 100));
+    assert!(!budget.summary_wire_fits(usize::MAX, u64::MAX));
     let capped = ContextBudget::new(1_000_000, 8_192, Some(100_000));
-    assert!(capped.summary_wire_fits(exact));
-    assert!(!capped.summary_wire_fits(exact + 1));
+    assert!(capped.summary_wire_fits(exact, exact as u64));
+    assert!(!capped.summary_wire_fits(exact, (exact + 1) as u64));
 
     // A zero canonical budget is a no-op, not a malformed planning request.
     let view = selectable_view(&big_content());
@@ -1500,7 +1502,7 @@ fn context_budget_scheme_a_derives_consistent_monotone_limits() {
     let capped = ContextBudget::new(256_000, 64_000, Some(150_000));
     assert_eq!(capped.effective_window(), 150_000);
     assert_eq!(capped.main_strict_limit(), 85_744);
-    assert_eq!(capped.summary_input_budget(), 83_952);
+    assert_eq!(capped.summary_input_budget(), 83_952 * 3);
     assert_eq!(capped.window_fallback_limit(), None);
 
     let b500 = ContextBudget::new(500_000, 64_000, None);
@@ -1970,5 +1972,215 @@ fn plan_l1_with_pinned_preserves_l2_prefix_drops_stale_hash_and_yields_to_oversi
     assert!(
         !earlier_altered,
         "pinning earlier equal-savings candidate matches pure top-K"
+    );
+}
+
+#[test]
+fn script_token_estimator_weights_ascii_cjk_other_and_invalid_utf8() {
+    assert_eq!(estimate_script_tokens(b""), 0);
+    // ASCII: 4 chars = 1 token (ceil).
+    assert_eq!(estimate_script_tokens(b"a"), 1);
+    assert_eq!(estimate_script_tokens(b"abcd"), 1);
+    assert_eq!(estimate_script_tokens(b"abcde"), 2);
+    assert_eq!(estimate_script_tokens(&vec![b'x'; 800_000]), 200_000);
+
+    // Chinese / CJK & fullwidth punctuation: 1 char = 1 token (3 UTF-8 bytes each).
+    assert_eq!(estimate_script_tokens("你好世界".as_bytes()), 4);
+    assert_eq!(estimate_script_tokens("你好，世界！".as_bytes()), 6);
+
+    // Other valid non-ASCII UTF-8: 3 bytes = 1 token (ceil).
+    // Cyrillic 'Д' is 2 bytes -> 8/12; 3 Cyrillic chars = 6 bytes -> 24/12 = 2 tokens.
+    assert_eq!(estimate_script_tokens("ДДД".as_bytes()), 2);
+    // Emoji '🚀' is 4 bytes -> 16/12 -> ceil = 2 tokens; 3 emojis = 12 bytes -> 4 tokens.
+    assert_eq!(estimate_script_tokens("🚀".as_bytes()), 2);
+    assert_eq!(estimate_script_tokens("🚀🚀🚀".as_bytes()), 4);
+    // Japanese hiragana 'あ' is 3 bytes -> 12/12 = 1 token.
+    assert_eq!(estimate_script_tokens("あいう".as_bytes()), 3);
+
+    // Mixed ASCII (4 = 1 tok) + Chinese (2 = 2 tok) = 3 tok.
+    assert_eq!(estimate_script_tokens("rust你好".as_bytes()), 3);
+
+    // Invalid UTF-8 bytes fail closed at 1 byte = 1 token.
+    assert_eq!(
+        estimate_script_tokens(&[0xff, 0xfe, b'a', b'b', b'c', b'd']),
+        3
+    );
+}
+
+#[test]
+fn protocol_token_anchor_calibrates_exact_growth_and_shrink() {
+    // Missing or zero anchor falls back to script heuristic.
+    assert_eq!(
+        calibrate_input_tokens(50_000, None),
+        (50_000, "script_heuristic")
+    );
+    assert_eq!(
+        calibrate_input_tokens(
+            50_000,
+            Some(ProtocolTokenAnchor {
+                prompt_tokens: 0,
+                body_estimate_tokens: 50_000
+            })
+        ),
+        (50_000, "script_heuristic")
+    );
+    assert_eq!(
+        calibrate_input_tokens(
+            50_000,
+            Some(ProtocolTokenAnchor {
+                prompt_tokens: 40_000,
+                body_estimate_tokens: 0
+            })
+        ),
+        (50_000, "script_heuristic")
+    );
+
+    // Exact match returns authoritative protocol count.
+    let deepseek_cn = ProtocolTokenAnchor {
+        prompt_tokens: 60_000,
+        body_estimate_tokens: 100_000,
+    };
+    assert_eq!(
+        calibrate_input_tokens(100_000, Some(deepseek_cn)),
+        (60_000, "protocol")
+    );
+
+    // Growth adds heuristic delta on top of protocol prompt_tokens.
+    assert_eq!(
+        calibrate_input_tokens(115_000, Some(deepseek_cn)),
+        (75_000, "protocol_calibrated")
+    );
+
+    // Shrink with lower ratio (0.6x) stays at heuristic floor until next provider response re-anchors.
+    assert_eq!(
+        calibrate_input_tokens(40_000, Some(deepseek_cn)),
+        (40_000, "protocol_calibrated")
+    );
+
+    // Shrink with higher ratio (1.5x) preserves upward density calibration.
+    let dense = ProtocolTokenAnchor {
+        prompt_tokens: 150_000,
+        body_estimate_tokens: 100_000,
+    };
+    assert_eq!(
+        calibrate_input_tokens(40_000, Some(dense)),
+        (60_000, "protocol_calibrated")
+    );
+
+    // Extreme ratio (> 2.5x) is clamped to 2.5x on shrink.
+    let extreme = ProtocolTokenAnchor {
+        prompt_tokens: 500_000,
+        body_estimate_tokens: 100_000,
+    };
+    assert_eq!(
+        calibrate_input_tokens(40_000, Some(extreme)),
+        (100_000, "protocol_calibrated")
+    );
+
+    // Implausibly low prompt_tokens (< 1/3 heuristic, e.g. stub relay returning 1 or
+    // uncached-only count) must fall back to script_heuristic instead of disarming compaction.
+    let stub = ProtocolTokenAnchor {
+        prompt_tokens: 1,
+        body_estimate_tokens: 100_000,
+    };
+    assert_eq!(
+        calibrate_input_tokens(120_000, Some(stub)),
+        (120_000, "script_heuristic")
+    );
+    let uncached_only = ProtocolTokenAnchor {
+        prompt_tokens: 10_000,
+        body_estimate_tokens: 200_000,
+    };
+    assert_eq!(
+        calibrate_input_tokens(205_000, Some(uncached_only)),
+        (205_000, "script_heuristic")
+    );
+}
+
+#[test]
+fn validate_plan_accepts_script_v2_v5_v6_v7_and_rejects_wire_overrun() {
+    let view = selectable_view(&big_content());
+    let build_draft = || {
+        plan_l1(
+            &view.messages,
+            &view.sources,
+            &limits(),
+            &BTreeSet::new(),
+            &contract(),
+        )
+        .unwrap()
+        .expect("l1 draft")
+    };
+    let gate = PlanGate {
+        input_limit_bytes: 868_672,
+        budget_tokens: 1_000_000,
+        window_tokens: 1_000_000,
+        output_reserve_tokens: 131_072,
+        // 3.6 MB ASCII before (~900K tok) -> 1.2 MB ASCII after (~300K tok), strictly > input_limit_bytes in raw bytes.
+        before_body_bytes: 3_600_000,
+        after_body_bytes: 1_200_000,
+        before_estimate_tokens: 900_000 + 131_072 + 256,
+        after_estimate_tokens: 300_000 + 131_072 + 256,
+        estimator: ESTIMATOR_SCRIPT_V2.into(),
+        window_fallback: None,
+    };
+    let plan_v5 = build_draft()
+        .into_plan(
+            &contract(),
+            PlanMeta {
+                created_at: "2026-12-09T00:00:00Z".into(),
+                gate: gate.clone(),
+            },
+        )
+        .expect("v5 plan accepts 1.2 MB body when script estimate is 300K tok");
+    assert_eq!(plan_v5.version, PLAN_FORMAT_VERSION_V5);
+    assert!(supports_plan_format(3, 5));
+    assert!(supports_plan_format(4, 6));
+    assert!(supports_plan_format(4, 7));
+
+    // v6: strict L2 plan under script_v2
+    let mut plan_v6 = plan_v5.clone();
+    plan_v6.version = PLAN_FORMAT_VERSION_V6;
+    plan_v6.l2 = Some(l2_segment(&gate));
+    validate_plan(&plan_v6).expect("v6 strict L2 plan is valid");
+
+    // v7: 1% window fallback L2 plan under script_v2
+    let fallback_limit = l2_window_fallback_limit_v4(1_000_000, 131_072, None);
+    assert_eq!(fallback_limit, 868_672 + 10_000);
+    let mut gate_v7 = gate.clone();
+    gate_v7.input_limit_bytes = fallback_limit;
+    gate_v7.before_body_bytes = 4_000_000;
+    gate_v7.after_body_bytes = 3_490_000;
+    gate_v7.before_estimate_tokens = 950_000 + 131_072 + 256;
+    gate_v7.after_estimate_tokens = 872_000 + 131_072 + 256;
+    gate_v7.window_fallback = Some(L2WindowFallback {
+        explicit_input_cap: None,
+    });
+    let mut plan_v7 = plan_v6.clone();
+    plan_v7.version = PLAN_FORMAT_VERSION_V7;
+    plan_v7.gate = gate_v7.clone();
+    plan_v7.l2 = Some(l2_segment(&gate_v7));
+    validate_plan(&plan_v7).expect("v7 1% fallback L2 plan is valid");
+
+    // Reject v7 if after_input actually fits strict_limit.
+    let mut bad_v7 = plan_v7;
+    bad_v7.gate.after_estimate_tokens = 800_000 + 131_072 + 256;
+    assert_eq!(validate_plan(&bad_v7).unwrap_err(), PlanError::InvalidPlan);
+
+    // Reject body exceeding MAX_MAIN_REQUEST_WIRE_BYTES (12 MiB) even if tokens fit.
+    let mut wire_over = gate;
+    wire_over.before_body_bytes = MAX_MAIN_REQUEST_WIRE_BYTES + 4096;
+    wire_over.after_body_bytes = MAX_MAIN_REQUEST_WIRE_BYTES + 1;
+    assert_eq!(
+        build_draft()
+            .into_plan(
+                &contract(),
+                PlanMeta {
+                    created_at: "2026-12-09T00:00:00Z".into(),
+                    gate: wire_over,
+                },
+            )
+            .unwrap_err(),
+        PlanError::InvalidPlan
     );
 }

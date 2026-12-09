@@ -2,6 +2,21 @@ use crate::transport::StaticAsset;
 
 pub const ASSETS: &[StaticAsset] = &[
     StaticAsset {
+        path: "/static/renderers/code-highlight.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/renderers/code-highlight.mjs"),
+    },
+    StaticAsset {
+        path: "/static/views/workspace-files.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/views/workspace-files.mjs"),
+    },
+    StaticAsset {
+        path: "/static/renderers/tool-pretty.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/renderers/tool-pretty.mjs"),
+    },
+    StaticAsset {
         path: "/static/time.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/time.mjs"),
@@ -175,11 +190,6 @@ pub const ASSETS: &[StaticAsset] = &[
         path: "/static/goal.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/goal.mjs"),
-    },
-    StaticAsset {
-        path: "/static/progress.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/progress.mjs"),
     },
     StaticAsset {
         path: "/static/automations.mjs",

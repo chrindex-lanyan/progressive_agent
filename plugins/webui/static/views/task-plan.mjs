@@ -24,16 +24,21 @@ function detailCard(doc, item) {
   const card = el(doc,'li','card task-plan-item');
   const head = el(doc,'div','task-plan-item-head');
   const badge = el(doc,'span','badge task-status',statusLabel(item.status)); badge.dataset.state = item.status;
-  head.append(badge,el(doc,'strong','',item.title || '未命名任务')); card.append(head);
+  const orderText = '顺序 ' + field(item,'order_index',() => order(item,'不可得'));
+  const orderTag = el(doc,'span','task-plan-order',orderText);
+  head.append(badge,el(doc,'strong','',item.title || '未命名任务'),orderTag);
+  const metaTip = ['ID ' + item.id, Number.isSafeInteger(item.revision) ? '修订 ' + item.revision : ''].filter(Boolean).join(' · ');
+  card.title = metaTip;
+  card.append(head);
   const line = (label, value, cls = 'hint') => card.append(el(doc,'p',cls,label + '：' + value));
   line('详情',field(item,'detail'),'task-plan-detail');
   if (item.status === 'blocked') {
     for (const [key,label] of [['blocked_reason','阻塞原因'],['waiting_for','等待对象'],['unblock_condition','解除条件']]) line(label,field(item,key),'hint task-plan-blocked');
   }
   if (item.status === 'done') line('完成时间',field(item,'completed_at',timeText));
-  line('依赖',Array.isArray(item.depends_on) && !item.depends_on.length ? '无' : field(item,'depends_on'));
-  card.append(el(doc,'p','hint task-plan-meta','顺序 ' + field(item,'order_index',() => order(item,'不可得'))
-    + ' · ID ' + item.id + (Number.isSafeInteger(item.revision) ? ' · 修订 ' + item.revision : '')));
+  if (!(Array.isArray(item.depends_on) && !item.depends_on.length)) {
+    line('依赖',field(item,'depends_on'));
+  }
   return card;
 }
 function validPlan(plan, id) {
@@ -167,7 +172,7 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
       const entries=[...result.entries].sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0);
       list.replaceChildren(...entries.map(({key,text,revision})=>{
         const card=el(doc,'li','card task-plan-item');
-        card.append(el(doc,'strong','',key),el(doc,'p','task-plan-detail',text),el(doc,'p','hint','修订 '+revision));
+        card.title='修订 '+revision;card.append(el(doc,'strong','',key),el(doc,'p','task-plan-detail',text));
         return card;
       }));
       status.textContent=entries.length?'共 '+entries.length+' 项 · 按键排列':'暂无大黑板条目。';

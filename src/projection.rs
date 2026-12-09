@@ -1492,31 +1492,42 @@ fn project_snapshot_inner(
     check_root_image_snapshot(snapshot, &images, &body)?;
     if let Some(plan) = plan {
         let bytes = encode(&body)?;
-        let estimate = bytes
-            .len()
-            .saturating_add(config.max_output_tokens as usize)
+        let is_script_v2 = plan.gate.estimator == crate::compaction::ESTIMATOR_SCRIPT_V2;
+        let is_legacy_v1 = plan.gate.estimator == crate::compaction::ESTIMATOR;
+        if !is_script_v2 && !is_legacy_v1 {
+            return Err(problem("frozen context request does not match its plan"));
+        }
+        let body_units = if is_script_v2 {
+            crate::compaction::estimate_script_tokens(&bytes)
+        } else {
+            bytes.len() as u64
+        };
+        let estimate = body_units
+            .saturating_add(u64::from(config.max_output_tokens))
             .saturating_add(256);
-        if plan.gate.window_fallback.is_some()
-            && (p["purpose"] != "main"
-                || p["model_capabilities"]["context_window_source"] != "declared"
-                || p["model_capabilities"]["context_window"].as_u64()
-                    != Some(plan.gate.window_tokens)
-                || u64::from(config.max_output_tokens) != plan.gate.output_reserve_tokens
-                || plan.gate.before_estimate_tokens
+        if plan.gate.window_fallback.is_some() {
+            let legacy_before_mismatch = is_legacy_v1
+                && plan.gate.before_estimate_tokens
                     != plan
                         .gate
                         .before_body_bytes
                         .saturating_add(plan.gate.output_reserve_tokens)
-                        .saturating_add(256))
-        {
-            return Err(problem(
-                "frozen L2 window admission does not match its model",
-            ));
+                        .saturating_add(256);
+            if p["purpose"] != "main"
+                || p["model_capabilities"]["context_window_source"] != "declared"
+                || p["model_capabilities"]["context_window"].as_u64()
+                    != Some(plan.gate.window_tokens)
+                || u64::from(config.max_output_tokens) != plan.gate.output_reserve_tokens
+                || legacy_before_mismatch
+            {
+                return Err(problem(
+                    "frozen L2 window admission does not match its model",
+                ));
+            }
         }
-        if plan.gate.estimator != crate::compaction::ESTIMATOR
-            || plan.gate.after_body_bytes != bytes.len() as u64
-            || plan.gate.after_estimate_tokens != estimate as u64
-            || p["context_estimate_tokens"].as_u64() != Some(estimate as u64)
+        if plan.gate.after_body_bytes != bytes.len() as u64
+            || plan.gate.after_estimate_tokens != estimate
+            || p["context_estimate_tokens"].as_u64() != Some(estimate)
         {
             return Err(problem("frozen context request does not match its plan"));
         }

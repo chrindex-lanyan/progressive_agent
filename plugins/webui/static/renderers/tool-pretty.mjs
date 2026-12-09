@@ -1,0 +1,298 @@
+// Human-readable expanded views for tool calls & results.
+// Strictly DOM-safe (textContent only, never HTML parsing) and rendered ONLY
+// inside expanded <details>; collapsed headers stay governed by toolTitle().
+import {el,clipped,boundedPre,codePreview} from './safe.mjs';
+
+function isObject(value){
+  return !!value&&typeof value==='object'&&!Array.isArray(value);
+}
+function parseObject(value){
+  if(isObject(value))return value;
+  if(typeof value==='string'){
+    const trimmed=value.trim();
+    if(trimmed.startsWith('{')&&trimmed.endsWith('}')){
+      try{const parsed=JSON.parse(trimmed);return isObject(parsed)?parsed:null;}catch{return null;}
+    }
+  }
+  return null;
+}
+function toolKey(call){
+  const raw=typeof call?.function?.name==='string'?call.function.name:'';
+  return raw.trim().replaceAll('.','_');
+}
+function extOf(path){
+  if(typeof path!=='string')return null;
+  const match=/\.([a-z0-9]+)$/i.exec(path.trim());
+  return match?match[1].toLowerCase():null;
+}
+function shellQuote(part){
+  const s=String(part??'');
+  if(!s)return "''";
+  if(/^[A-Za-z0-9_./:=,@+-]+$/.test(s))return s;
+  return "'"+s.replaceAll("'","'\\''")+"'";
+}
+function formatBytes(n){
+  if(!Number.isFinite(n)||n<0)return '';
+  if(n<1024)return n+' B';
+  if(n<1024*1024)return (n/1024).toFixed(1).replace(/\.0$/,'')+' KB';
+  return (n/(1024*1024)).toFixed(2).replace(/\.?0+$/,'')+' MB';
+}
+function chip(doc,text,tone=''){
+  return el(doc,'span','tool-pretty-chip'+(tone?' '+tone:''),text);
+}
+function unwrapResult(raw){
+  const obj=parseObject(raw);
+  if(!obj)return {obj:null,payload:null,ok:null,error:null,effect:null};
+  const effect=typeof obj.effect==='string'?obj.effect:null;
+  const ok=typeof obj.ok==='boolean'?obj.ok:(obj.status==='error'||obj.status==='failed'?false:obj.status==='ok'?true:null);
+  const error=obj.error??(ok===false?obj.result:null);
+  const payload=isObject(obj.result)?obj.result:obj;
+  return {obj,payload,ok,error,effect};
+}
+function appendSectionLabel(doc,parent,label,extraChips=[]){
+  const bar=el(doc,'div','tool-pretty-section-head');
+  bar.append(el(doc,'span','tool-pretty-label',label),...extraChips.filter(Boolean));
+  parent.append(bar);
+}
+function appendErrorCallout(doc,parent,error,fallbackObj){
+  if(!error&&fallbackObj?.ok!==false)return false;
+  const box=el(doc,'div','tool-pretty-error');
+  const code=isObject(error)?error.code:fallbackObj?.code;
+  const message=typeof error==='string'?error
+    :isObject(error)?(error.message??error.reason??error.detail??error.error??'')
+    :fallbackObj?.message??'';
+  const head=el(doc,'div','tool-pretty-chips');
+  head.append(chip(doc,'失败','is-error'));
+  if(typeof code==='string'&&code)head.append(chip(doc,code));
+  box.append(head);
+  if(message)box.append(el(doc,'pre','tool-pretty-pre is-stderr',clipped(String(message))));
+  parent.append(box);
+  return true;
+}
+function appendStreamBlock(doc,parent,label,text,cls=''){
+  if(typeof text!=='string'||!text.length)return false;
+  appendSectionLabel(doc,parent,label,[chip(doc,text.split('\n').length+' 行')]);
+  parent.append(boundedPre(doc,text,'tool-pretty-pre'+(cls?' '+cls:'')));
+  return true;
+}
+function renderCommand(doc,parent,key,args,env){
+  const a=parseObject(args),p=env.payload;
+  const cmdParts=[];
+  if(typeof a?.executor==='string'&&a.executor)cmdParts.push(shellQuote(a.executor));
+  if(Array.isArray(a?.argv))cmdParts.push(...a.argv.map(shellQuote));
+  else if(Array.isArray(a?.args))cmdParts.push(...a.args.map(shellQuote));
+  else if(typeof a?.command==='string'&&a.command)cmdParts.push(a.command);
+  else if(Array.isArray(a?.command))cmdParts.push(...a.command.map(shellQuote));
+  if(cmdParts.length){
+    const bar=el(doc,'div','tool-pretty-cmd');
+    bar.append(el(doc,'span','tool-pretty-prompt','$'),el(doc,'code','',cmdParts.join(' ')));
+    parent.append(bar);
+  }
+  const chips=[];
+  const cwd=a?.cwd??p?.cwd;
+  if(typeof cwd==='string'&&cwd)chips.push(chip(doc,'cwd: '+cwd));
+  if(typeof a?.host==='string'&&a.host)chips.push(chip(doc,'host: '+a.host));
+  if(typeof a?.root_id==='string'&&a.root_id)chips.push(chip(doc,'root: '+a.root_id));
+  if(typeof (p?.job_id??a?.job_id)==='string'&&(p?.job_id??a?.job_id))chips.push(chip(doc,'job: '+(p?.job_id??a?.job_id)));
+  const exitCode=Number.isSafeInteger(p?.exit_code)?p.exit_code:Number.isSafeInteger(p?.status_code)?p.status_code:null;
+  if(exitCode!==null)chips.push(chip(doc,'exit '+exitCode,exitCode===0?'is-ok':'is-error'));
+  if(typeof p?.signal==='string'&&p.signal)chips.push(chip(doc,'signal '+p.signal,'is-warn'));
+  if(p?.timed_out===true)chips.push(chip(doc,'已超时','is-warn'));
+  if(typeof p?.status==='string'&&key.startsWith('job_'))chips.push(chip(doc,p.status));
+  if(Number.isFinite(a?.timeout_seconds))chips.push(chip(doc,'限时 '+a.timeout_seconds+'s'));
+  if(p?.truncated===true||p?.stdout_truncated===true||p?.stderr_truncated===true)chips.push(chip(doc,'输出已截断','is-warn'));
+  if(chips.length){
+    const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);
+  }
+  if(env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
+  const wroteOut=appendStreamBlock(doc,parent,'stdout',p?.stdout);
+  const wroteErr=appendStreamBlock(doc,parent,'stderr',p?.stderr,'is-stderr');
+  const wroteCombined=!wroteOut&&appendStreamBlock(doc,parent,'输出',p?.output??p?.content??p?.text);
+  if(p&&!wroteOut&&!wroteErr&&!wroteCombined&&env.ok!==false&&exitCode!==null){
+    parent.append(el(doc,'p','tool-pretty-empty','（无标准输出）'));
+  }
+}
+function renderFileRead(doc,parent,args,env){
+  const a=parseObject(args),p=env.payload;
+  const path=p?.path??a?.path??'';
+  const chips=[];
+  if(path)chips.push(chip(doc,String(path),'is-path'));
+  const start=p?.start_line??a?.start_line??a?.offset;
+  const end=p?.end_line??a?.end_line;
+  const limit=a?.limit??a?.max_lines;
+  if(Number.isSafeInteger(start)&&Number.isSafeInteger(end))chips.push(chip(doc,`L${start}–L${end}`));
+  else if(Number.isSafeInteger(start)&&Number.isSafeInteger(limit))chips.push(chip(doc,`L${start} (+${limit})`));
+  else if(Number.isSafeInteger(start))chips.push(chip(doc,`从 L${start}`));
+  if(Number.isSafeInteger(p?.total_lines))chips.push(chip(doc,`共 ${p.total_lines} 行`));
+  if(Number.isSafeInteger(p?.bytes))chips.push(chip(doc,formatBytes(p.bytes)));
+  if(p?.truncated===true)chips.push(chip(doc,'已截断','is-warn'));
+  if(chips.length){const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);}
+  if(env.ok===false){appendErrorCallout(doc,parent,env.error,env.obj);return;}
+  const content=typeof p?.content==='string'?p.content:typeof p?.text==='string'?p.text:null;
+  if(content!==null){
+    if(!content.length)parent.append(el(doc,'p','tool-pretty-empty','（空文件）'));
+    else{
+      const ext=extOf(path);
+      const pre=ext?codePreview(doc,content,ext):boundedPre(doc,content,'tool-pretty-pre');
+      pre.className=(pre.className?pre.className+' ':'')+'tool-pretty-pre';
+      parent.append(pre);
+    }
+  }
+}
+function renderFileEdit(doc,parent,args,env){
+  const a=parseObject(args),p=env.payload;
+  const path=p?.path??a?.path??'';
+  const chips=[];
+  if(path)chips.push(chip(doc,String(path),'is-path'));
+  if(Number.isSafeInteger(p?.replacements))chips.push(chip(doc,`替换 ${p.replacements} 处`,'is-ok'));
+  else if(Number.isSafeInteger(p?.edits_applied))chips.push(chip(doc,`应用 ${p.edits_applied} 处`,'is-ok'));
+  else if(env.ok===true)chips.push(chip(doc,'已更新','is-ok'));
+  if(chips.length){const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);}
+  if(env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
+  const rawEdits=Array.isArray(a?.edits)?a.edits:a?[a]:[];
+  const edits=rawEdits.filter(isObject).map(e=>({
+    old:e.old_string??e.old_text??e.target??e.search??null,
+    next:e.new_string??e.new_text??e.replacement??e.replace??null,
+  })).filter(e=>typeof e.old==='string'||typeof e.next==='string');
+  for(const [idx,edit] of edits.entries()){
+    const block=el(doc,'div','tool-pretty-diff');
+    if(edits.length>1)block.append(el(doc,'span','tool-pretty-label',`修改 #${idx+1}`));
+    if(typeof edit.old==='string'&&edit.old.length){
+      block.append(boundedPre(doc,edit.old,'tool-pretty-pre is-diff-del'));
+    }
+    if(typeof edit.next==='string'){
+      block.append(boundedPre(doc,edit.next.length?edit.next:'（删除）','tool-pretty-pre is-diff-add'));
+    }
+    parent.append(block);
+  }
+}
+function renderFileWrite(doc,parent,args,env){
+  const a=parseObject(args),p=env.payload;
+  const path=p?.path??a?.path??'';
+  const chips=[];
+  if(path)chips.push(chip(doc,String(path),'is-path'));
+  const bytes=p?.bytes_written??p?.bytes??(typeof a?.content==='string'?new TextEncoder().encode(a.content).length:null);
+  if(Number.isSafeInteger(bytes))chips.push(chip(doc,formatBytes(bytes)));
+  if(env.ok===true)chips.push(chip(doc,'已写入','is-ok'));
+  if(chips.length){const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);}
+  if(env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
+  if(typeof a?.content==='string'){
+    const ext=extOf(path);
+    const pre=ext?codePreview(doc,a.content,ext):boundedPre(doc,a.content,'tool-pretty-pre');
+    pre.className=(pre.className?pre.className+' ':'')+'tool-pretty-pre';
+    parent.append(pre);
+  }
+}
+function renderListing(doc,parent,key,args,env){
+  const a=parseObject(args),p=env.payload;
+  const chips=[];
+  if(typeof a?.query==='string'&&a.query)chips.push(chip(doc,'查询: '+a.query));
+  if(typeof a?.pattern==='string'&&a.pattern)chips.push(chip(doc,'模式: '+a.pattern));
+  if(typeof (a?.path??p?.path)==='string'&&(a?.path??p?.path))chips.push(chip(doc,String(a?.path??p?.path),'is-path'));
+  const list=Array.isArray(p?.matches)?p.matches:Array.isArray(p?.files)?p.files:Array.isArray(p?.entries)?p.entries:Array.isArray(p?.items)?p.items:null;
+  if(list)chips.push(chip(doc,`${list.length} 项`));
+  if(p?.truncated===true)chips.push(chip(doc,'已截断','is-warn'));
+  if(chips.length){const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);}
+  if(env.ok===false){appendErrorCallout(doc,parent,env.error,env.obj);return;}
+  if(!list)return;
+  if(!list.length){parent.append(el(doc,'p','tool-pretty-empty','（无匹配项）'));return;}
+  const lines=list.map(entry=>{
+    if(typeof entry==='string')return entry;
+    if(!isObject(entry))return String(entry??'');
+    if(key.includes('search')){
+      const file=entry.path??entry.file??'';
+      const line=entry.line??entry.line_number;
+      const text=String(entry.text??entry.line_text??entry.snippet??'').replace(/\r?\n$/,'');
+      return `${file}${line!==undefined?':'+line:''}  ${text}`;
+    }
+    const name=entry.path??entry.name??'';
+    const isDir=entry.kind==='dir'||entry.type==='dir'||entry.is_dir===true;
+    const size=Number.isSafeInteger(entry.bytes??entry.size)?'  '+formatBytes(entry.bytes??entry.size):'';
+    return `${name}${isDir&&!String(name).endsWith('/')?'/':''}${size}`;
+  });
+  parent.append(boundedPre(doc,lines.join('\n'),'tool-pretty-pre tool-pretty-list'));
+}
+const TASK_STATUS_LABEL={pending:'待处理',in_progress:'进行中',completed:'已完成',done:'已完成',blocked:'阻塞',cancelled:'已取消'};
+const TASK_STATUS_TONE={completed:'is-ok',done:'is-ok',in_progress:'is-warn',blocked:'is-error'};
+function renderTaskPlan(doc,parent,args,env){
+  const a=parseObject(args),p=env.payload;
+  const tasks=Array.isArray(p?.tasks)?p.tasks:Array.isArray(p?.items)?p.items:Array.isArray(a?.tasks)?a.tasks:Array.isArray(a?.items)?a.items:null;
+  if(env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
+  if(!tasks){renderGenericKv(doc,parent,a,p);return;}
+  if(!tasks.length){parent.append(el(doc,'p','tool-pretty-empty','（暂无任务）'));return;}
+  const ul=el(doc,'ul','tool-pretty-tasks');
+  for(const task of tasks){
+    if(!isObject(task))continue;
+    const li=el(doc,'li','tool-pretty-task');
+    const st=String(task.status??'pending');
+    li.append(chip(doc,TASK_STATUS_LABEL[st]??st,TASK_STATUS_TONE[st]??''));
+    li.append(el(doc,'span','tool-pretty-task-title',String(task.title??task.subject??task.name??'')));
+    const detail=task.detail??task.details??task.notes??task.description;
+    if(typeof detail==='string'&&detail.trim())li.append(el(doc,'span','tool-pretty-task-note',detail.trim()));
+    ul.append(li);
+  }
+  parent.append(ul);
+}
+function appendKvTable(doc,parent,title,obj){
+  if(!isObject(obj))return;
+  const entries=Object.entries(obj).filter(([,v])=>v!==undefined);
+  if(!entries.length)return;
+  appendSectionLabel(doc,parent,title);
+  const dl=el(doc,'dl','tool-pretty-kv');
+  for(const [k,v] of entries){
+    const row=el(doc,'div','tool-pretty-kv-row');
+    row.append(el(doc,'dt','',k));
+    const dd=el(doc,'dd');
+    if(v===null)dd.textContent='null';
+    else if(typeof v==='boolean'||typeof v==='number')dd.textContent=String(v);
+    else if(typeof v==='string'){
+      if(v.includes('\n')||v.length>140)dd.append(boundedPre(doc,v,'tool-pretty-pre'));
+      else dd.textContent=v;
+    }else if(Array.isArray(v)&&v.every(item=>typeof item==='string'||typeof item==='number')&&v.length<=12&&v.join(', ').length<=140){
+      dd.textContent=v.length?v.join(', '):'[]';
+    }else{
+      const pre=codePreview(doc,v,'json');
+      pre.className=(pre.className?pre.className+' ':'')+'tool-pretty-pre';
+      dd.append(pre);
+    }
+    row.append(dd);
+    dl.append(row);
+  }
+  parent.append(dl);
+}
+function renderGenericKv(doc,parent,argsObj,payloadObj){
+  if(argsObj)appendKvTable(doc,parent,'参数',argsObj);
+  if(payloadObj)appendKvTable(doc,parent,'结果',payloadObj);
+}
+
+export function canRenderPretty({call,args,resultValue,hasResult,callLazy,resultLazy}){
+  if(callLazy||resultLazy)return false;
+  const hasCall=!!call&&parseObject(args)!==null;
+  const hasRes=!!hasResult&&parseObject(resultValue)!==null;
+  return hasCall||hasRes;
+}
+
+export function renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy,resultLazy,unknown=null}){
+  const box=el(doc,'div','tool-card-pretty');
+  if(unknown)box.append(el(doc,'span','badge is-warn',unknown));
+  const key=toolKey(call);
+  const activeArgs=call&&!callLazy?parseObject(args):null;
+  const env=hasResult&&!resultLazy?unwrapResult(resultValue):{obj:null,payload:null,ok:null,error:null,effect:null};
+  if(['command_execute','root_command_execute','job_start','job_read','ssh_exec'].includes(key)){
+    renderCommand(doc,box,key,activeArgs,env);
+  }else if(['file_read','root_file_read','ssh_read'].includes(key)){
+    renderFileRead(doc,box,activeArgs,env);
+  }else if(['file_edit','root_file_edit'].includes(key)){
+    renderFileEdit(doc,box,activeArgs,env);
+  }else if(['file_write','root_file_write','ssh_write'].includes(key)){
+    renderFileWrite(doc,box,activeArgs,env);
+  }else if(['file_search','root_file_search','file_glob','root_file_glob','file_list','root_file_list','ssh_list'].includes(key)){
+    renderListing(doc,box,key,activeArgs,env);
+  }else if(['task_plan_set','task_plan_get'].includes(key)){
+    renderTaskPlan(doc,box,activeArgs,env);
+  }else{
+    if(env.ok===false)appendErrorCallout(doc,box,env.error,env.obj);
+    renderGenericKv(doc,box,activeArgs,env.ok===false&&!isObject(env.obj?.result)?null:env.payload);
+  }
+  return box;
+}

@@ -280,7 +280,7 @@ async fn oneshot_plugin_is_ready_without_spawning_daemon_and_protects_webui() {
             "id": "one-shot",
             "name": "one-shot",
             "version": "1.0.0",
-            "kind": "preview",
+            "kind": "tool",
             "lifecycle": "oneshot",
             "command": "/nonexistent/never-spawned",
             "args": []
@@ -324,4 +324,113 @@ async fn oneshot_plugin_is_ready_without_spawning_daemon_and_protects_webui() {
         "plugin_managed_by_ingress_host"
     );
     sup.shutdown().await;
+}
+
+#[tokio::test]
+async fn invoke_tool_runs_oneshot_jsonrpc_with_env_isolation_and_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("echo-tool");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("run.py"),
+        r#"import json, os, sys, time
+req = json.loads(sys.stdin.readline())
+p = req["params"]
+if p["tool"] == "slow":
+    time.sleep(2.0)
+reply = {
+    "jsonrpc": "2.0",
+    "id": req["id"],
+    "result": {
+        "echo": p["arguments"].get("msg"),
+        "token_len": len(p["config"].get("api_token", "")),
+        "plugin_id": os.environ.get("PA_PLUGIN_ID"),
+        "has_workspace": bool(os.environ.get("PA_WORKSPACE_DIR")),
+        "leaked_secret": os.environ.get("PA_SHOULD_NOT_LEAK"),
+    }
+}
+sys.stdout.write(json.dumps(reply) + "\n")
+sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.json"),
+        json!({
+            "id": "echo-tool",
+            "name": "echo-tool",
+            "version": "0.1.0",
+            "kind": "tool",
+            "lifecycle": "oneshot",
+            "command": "python3",
+            "args": ["run.py"],
+            "env_allowlist": ["PATH"],
+            "config_schema": {
+                "type": "object",
+                "properties": {"api_token": {"type": "string", "secret": true}}
+            },
+            "provides": {
+                "tools": [
+                    {
+                        "name": "echo",
+                        "description": "Echo a message.",
+                        "parameters": {"type": "object", "properties": {"msg": {"type": "string"}}},
+                        "read_only": true,
+                        "timeout_ms": 5000
+                    },
+                    {
+                        "name": "slow",
+                        "description": "Sleep past timeout.",
+                        "parameters": {"type": "object", "properties": {}},
+                        "read_only": true,
+                        "timeout_ms": 200
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let reg = Arc::new(PluginRegistry::new(dir.path().to_path_buf()));
+    let sup = PluginSupervisor::new(Arc::clone(&reg));
+    let snap = RuntimeSnapshot::default();
+    sup.dispatch_rpc(
+        "plugin.install",
+        json!({"path": plugin_dir, "enabled": true}),
+        snap.clone(),
+    )
+    .await
+    .unwrap();
+    sup.dispatch_rpc(
+        "plugin.config.set",
+        json!({"id": "echo-tool", "values": {"api_token": "secret123"}}),
+        snap,
+    )
+    .await
+    .unwrap();
+
+    let out = sup
+        .invoke_tool(
+            "plugin_echo_tool__echo",
+            json!({"msg": "hello"}),
+            Some(dir.path()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out["untrusted_plugin_output"], true);
+    assert_eq!(out["result"]["echo"], "hello");
+    assert_eq!(out["result"]["token_len"], 9);
+    assert_eq!(out["result"]["plugin_id"], "echo-tool");
+    assert_eq!(out["result"]["has_workspace"], true);
+    assert!(out["result"]["leaked_secret"].is_null());
+
+    let err = sup
+        .invoke_tool("plugin_echo_tool__slow", json!({}), Some(dir.path()))
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("timed out"),
+        "unexpected error: {}",
+        err.message
+    );
 }

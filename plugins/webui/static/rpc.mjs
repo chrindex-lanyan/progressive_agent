@@ -23,6 +23,27 @@ const NETWORK_UNREACHABLE='无法连接本地 Core（服务可能未运行或连
 // carries this exact failure copy; operator-facing messages stay untouched.
 export function isNetworkUnreachableText(text){return typeof text==='string'&&text.startsWith(NETWORK_UNREACHABLE);}
 const TIMEOUT_TEXT='请求超时；结果可能已被接受，请先对账，不会自动重试';
+const TRANSIENT_READ_503='HTTP 503：工作台后端暂不可用，读取重试未成功';
+const TRANSIENT_OBSERVATION_503='工作台暂繁忙（HTTP 503）';
+const TRANSIENT_CODES=new Set(['timeout','network_unreachable','network_error','core_bridge_unavailable','workspace_unavailable']);
+// Matches transient connectivity / observation-read failures so recovery can clear
+// them without ever clearing write-uncertain 503 errors or operator notices.
+export function isTransientError(error){
+  if(!error||typeof error!=='object')return false;
+  if(error.status===502||error.status===503||error.status===504)return true;
+  const code=error.data?.code??error.code;
+  return typeof code==='string'&&TRANSIENT_CODES.has(code);
+}
+export function isTransientBannerText(text){
+  if(typeof text!=='string'||!text)return false;
+  return isNetworkUnreachableText(text)
+    ||text.startsWith(TRANSIENT_READ_503)
+    ||text.startsWith(TRANSIENT_OBSERVATION_503)
+    ||text.startsWith('工作台或 Core 暂不可用')
+    ||text.startsWith('本地 Core 暂不可用')
+    ||text.startsWith('当前工作区暂不可用')
+    ||text.startsWith(TIMEOUT_TEXT);
+}
 // Stable Core/user-facing codes. The raw body is kept on RpcError.data for
 // diagnostics, but users only see a Chinese action (WDA-004/WEBUI-B-05).
 const CODE_MESSAGES=new Map([
@@ -40,6 +61,24 @@ const CODE_MESSAGES=new Map([
   ['outside_allowed_root','该目录不在允许范围内（允许根之外，或与受保护的工作区重叠）；请选择允许根下的目录。'],
   ['team_not_created','当前会话尚未创建团队；请先让模型创建团队，或检查团队设置。'],
   ['live_model_protected','当前运行仍在保护旧模型；请等待本次运行结束后再切换。'],
+  ['workspace_file_conflict','文件已在磁盘被修改；请重读最新版本后再保存。'],
+  ['workspace_file_exists','目标文件已存在，未覆盖。'],
+  ['workspace_file_protected','该路径受保护（如 .git 目录），禁止写入。'],
+  ['workspace_file_too_large','文件超出页内编辑或预览大小上限。'],
+  ['workspace_file_symlink_rejected','不允许直接写入或覆盖符号链接。'],
+  ['workspace_file_not_utf8','文件为二进制或非有效 UTF-8 文本。'],
+  ['invalid_workspace_path','工作区相对路径格式无效。'],
+  ['outside_workspace','路径超出当前工作区根目录。'],
+  ['harness_path_protected','该路径属于受保护的 Harness 或凭据目录，已拒绝访问。'],
+  ['webui_venv_busy','已有 WebUI 可选依赖安装/卸载任务正在运行，请稍候。'],
+  ['webui_venv_missing_group','尚未安装该格式的可选 WebUI 预览依赖。'],
+  ['webui_python_unavailable','未检测到宿主 python3，可选文档预览不可用。'],
+  ['webui_venv_create_failed','创建 WebUI 专用 Python venv 失败，请确认已安装 python3-venv。'],
+  ['webui_venv_install_failed','安装 WebUI 可选预览依赖失败，请展开日志查看详情。'],
+  ['webui_venv_uninstall_failed','卸载 WebUI 可选预览依赖失败，请展开日志查看详情。'],
+  ['webui_venv_extract_failed','文档文本提取失败，文件可能已损坏或加密。'],
+  ['webui_venv_timeout','Python 可选预览操作超时。'],
+  ['unsupported_preview_format','仅支持 pdf / docx / xlsx / pptx 可选文本提取。'],
 ]);
 const MESSAGE_PATTERNS=[
   [/^invalid cookie$/i,'浏览器登录 cookie 已失效或格式异常；请清除本站数据后重新登录。'],
@@ -113,9 +152,23 @@ export function humanizeError(error,{login=false}={}){
 }
 // Only reads with no write, consumable grant, or execution side effects.
 const retryableReads = new Set([
-  'workbench.list', 'workbench.info', 'workbench.sessions.page', 'session.list', 'session.list.page', 'session.state', 'session.events',
-  'session.transcript', 'approval.list', 'provider.settings.get', 'workbench.provider.settings.get',
-  'harness.settings.get', 'workbench.harness.settings.get', 'workspace.settings.get',
+  'workbench.list', 'workbench.info', 'workbench.sessions.page', 'workbench.settings.get',
+  'workbench.browse', 'workbench.context_grant.list',
+  'workbench.provider.settings.get', 'workbench.harness.settings.get',
+  'workbench.plugin.list', 'workbench.plugin.get', 'workbench.plugin.config.get',
+  'workbench.plugin.status', 'workbench.plugin.logs', 'workbench.capabilities.manifest',
+  'plugin.list', 'plugin.get', 'plugin.config.get', 'plugin.status', 'plugin.logs', 'capabilities.manifest',
+  'workspace.get', 'workspace.list', 'workspace.settings.get', 'workspace.files.list', 'workspace.files.read', 'webui.venv.status',
+  'system.info', 'provider.catalog', 'provider.settings.get',
+  'harness.settings.get', 'ingress.settings.get',
+  'session.list', 'session.list.page', 'session.get', 'session.metadata',
+  'session.state', 'session.events', 'session.transcript', 'session.event.get',
+  'session.disk_usage', 'session.search', 'session.search.page',
+  'session.plan.get', 'session.blackboard.list', 'session.goal.get',
+  'session.export.options', 'session.export.status', 'session.input.documents.page',
+  'question.list', 'approval.list', 'approval.window', 'approval.inspect',
+  'job.list', 'job.output', 'automation.list', 'automation.runs',
+  'ssh.connections.list', 'tool.verification.list',
 ]);
 async function responseBody(response){
   if(!response||typeof response.text!=='function')return null;
@@ -159,6 +212,7 @@ export function createRpc(fetcher=globalThis.fetch,{workspace=()=>undefined}={})
       return await response.json();
     } catch(error) {
       if(error instanceof RpcError)throw error;
+      if(cancellation?.aborted&&!controller.signal.aborted) throw new RpcError('请求已取消',0,'aborted');
       if(error?.name==='AbortError') throw new RpcError(TIMEOUT_TEXT,0,'timeout');
       if(error?.name==='TypeError'||/NetworkError|Failed to fetch|Load failed|fetch resource/i.test(messageOf(error)))
         throw new RpcError(NETWORK_UNREACHABLE,0,'network_unreachable');
@@ -189,6 +243,6 @@ export function createRpc(fetcher=globalThis.fetch,{workspace=()=>undefined}={})
     },
     call:(method,params,timeout,signal)=>call(workspace(),method,params,timeout,signal),
     callAt:(scope,method,params,timeout)=>call(scope||null,method,params,timeout),
-    host:(method,params,timeout)=>{if(!method.startsWith('workbench.'))throw new RpcError('宿主接口方法无效');return call(undefined,method,params,timeout);},
+    host:(method,params,timeout)=>{if(!method.startsWith('workbench.')&&!method.startsWith('webui.venv.'))throw new RpcError('宿主接口方法无效');return call(undefined,method,params,timeout);},
   };
 }

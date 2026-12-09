@@ -515,8 +515,8 @@ async fn image_input_anthropic_signed_tools_retry_progress_reopen_preserve_origi
 
 #[tokio::test]
 async fn anthropic_transcript_flags_only_visible_utf8_clipping() {
-    let thinking = format!("thinking start {}!", "界".repeat(12_000));
-    let body = format!("!{} body end", "字".repeat(12_000));
+    let thinking = format!("thinking start {}!", "界".repeat(35_000));
+    let body = format!("!{} body end", "字".repeat(35_000));
     let f = fixture_with_thinking(
         vec![
             reply_with_thinking(
@@ -565,7 +565,10 @@ async fn anthropic_transcript_flags_only_visible_utf8_clipping() {
             .await;
         if operator {
             assert_eq!(thinking_row["thinking_truncated"], true);
-            let start = thinking.len() - 32_767;
+            let mut start = thinking.len() - crate::runtime::TRANSCRIPT_PREVIEW_BYTES;
+            while !thinking.is_char_boundary(start) {
+                start += 1;
+            }
             assert_eq!(
                 expanded.unwrap(),
                 json!({"content": &thinking[start..],
@@ -585,7 +588,7 @@ async fn anthropic_transcript_flags_only_visible_utf8_clipping() {
                 json!({"content": &thinking[..start], "start_byte": 0,
                 "end_byte": start, "total_bytes": thinking.len()})
             );
-            let mut display_start = thinking.len() - 32_000;
+            let mut display_start = thinking.len() - crate::runtime::TRANSCRIPT_DISPLAY_BYTES;
             while !thinking.is_char_boundary(display_start) {
                 display_start += 1;
             }
@@ -601,7 +604,7 @@ async fn anthropic_transcript_flags_only_visible_utf8_clipping() {
         let body_row = responses.next().unwrap();
         assert_eq!(body_row["truncated"], true);
         assert_eq!(body_row["body_truncated"], true);
-        let mut display_end = 32_000;
+        let mut display_end = crate::runtime::TRANSCRIPT_DISPLAY_BYTES;
         while !body.is_char_boundary(display_end) {
             display_end -= 1;
         }
@@ -618,7 +621,13 @@ async fn anthropic_transcript_flags_only_visible_utf8_clipping() {
                 )
                 .await
                 .unwrap(),
-            json!({"content": &body[..32_767], "start_byte": 0, "end_byte": 32_767, "total_bytes": body.len()})
+            {
+                let mut end = crate::runtime::TRANSCRIPT_PREVIEW_BYTES;
+                while !body.is_char_boundary(end) {
+                    end -= 1;
+                }
+                json!({"content": &body[..end], "start_byte": 0, "end_byte": end, "total_bytes": body.len()})
+            }
         );
         assert!(responses.next().is_none());
         let encoded = page.to_string();

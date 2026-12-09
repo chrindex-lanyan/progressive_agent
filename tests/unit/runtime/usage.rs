@@ -644,3 +644,112 @@ fn auxiliary_responses_do_not_overwrite_last_main_prompt_tokens() {
     assert_eq!(projected["budget"]["last_prompt_tokens"], 100_000);
     assert_eq!(projected["budget"]["remaining_context_tokens"], 900_000);
 }
+
+#[test]
+fn compaction_history_and_predicted_trigger_are_projected_without_summary_body() {
+    let mut snap = snapshot(10, Some(450_000));
+    snap.payload["purpose"] = json!("main");
+    snap.payload["projection_version"] = json!(4);
+    snap.payload["context_estimate_before_tokens"] = json!(920_000);
+    snap.payload["context_estimate_tokens"] = json!(310_000);
+    snap.payload["context_plan_summary"] = json!({
+        "l1": {"transforms": [1, 2], "replaced_bytes": 12000},
+        "l2": {"covered": {"count": 18}, "summary_asset": {"sha256": "abc123", "bytes": 512}}
+    });
+    let summary = event(
+        11,
+        "context.summary",
+        json!({
+            "status": "ok",
+            "mode": "manual",
+            "reused": true,
+            "main_snapshot_event_id": snap.event_id,
+            "covered_count": 18,
+            "summary_asset": {"sha256": "abc123", "bytes": 512},
+            "secret_text": "NEVER_SURFACE"
+        }),
+    );
+    let failed = event(
+        12,
+        "context.summary",
+        json!({"status": "failed", "mode": "automatic", "reason": "summary_timeout"}),
+    );
+    let projected = project(
+        &[snap, summary, failed],
+        &configuration(Some(1_000_000), "declared"),
+        &RuntimeSettings::default(),
+    );
+    let comp = &projected["compaction"];
+    assert_eq!(comp["predicted_trigger"]["enabled"], true);
+    assert_eq!(comp["predicted_trigger"]["current_request_bytes"], 450_000);
+    assert!(
+        comp["predicted_trigger"]["soft_pressure_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(comp["history_total"], 2);
+    let rows = comp["history"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    // Newest first
+    assert_eq!(rows[0]["seq"], "12");
+    assert_eq!(rows[0]["outcome"], "failed");
+    assert_eq!(rows[0]["reason"], "summary_timeout");
+    assert_eq!(rows[1]["seq"], "10");
+    assert_eq!(rows[1]["mode"], "manual");
+    assert_eq!(rows[1]["outcome"], "reused");
+    assert_eq!(rows[1]["saved_bytes"], 610_000);
+    assert!(!comp.to_string().contains("NEVER_SURFACE"));
+}
+
+#[test]
+fn predicted_trigger_prefers_protocol_prompt_tokens_and_calibrates_script_v2() {
+    let selection = json!({"provider_id": "deepseek", "model_id": "deepseek-chat"});
+    let mut s1 = snapshot(1, Some(105_706));
+    s1.payload["purpose"] = json!("main");
+    s1.payload["selection"] = selection.clone();
+    s1.payload["provider_config"] = json!({"max_output_tokens": 131_072});
+    s1.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_SCRIPT_V2);
+    s1.payload["context_estimate_tokens"] = json!(28_000 + 131_072 + 256);
+
+    let r1 = event(
+        2,
+        "model.response",
+        json!({
+            "purpose": "main",
+            "snapshot_event_id": s1.event_id,
+            "usage": {"prompt_tokens": 31_686, "completion_tokens": 50, "total_tokens": 31_736}
+        }),
+    );
+
+    let projected = project(
+        &[s1.clone(), r1.clone()],
+        &configuration(Some(1_000_000), "declared"),
+        &RuntimeSettings::default(),
+    );
+    let trig = &projected["compaction"]["predicted_trigger"];
+    assert_eq!(trig["unit"], "tokens");
+    assert_eq!(trig["strict_limit_tokens"], 868_672);
+    assert_eq!(trig["soft_pressure_tokens"], 781_805);
+    assert_eq!(trig["current_input_tokens"], 31_686);
+    assert_eq!(trig["current_source"], "protocol");
+    assert_eq!(trig["soft_pressure_percent"], 4.0);
+    assert_eq!(projected["last"]["estimated_input_tokens"], 28_000);
+
+    // Next snapshot in flight before response arrives: calibrated = 31_686 + (38_000 - 28_000) = 41_686.
+    let mut s2 = snapshot(3, Some(145_000));
+    s2.payload["purpose"] = json!("main");
+    s2.payload["selection"] = selection;
+    s2.payload["provider_config"] = json!({"max_output_tokens": 131_072});
+    s2.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_SCRIPT_V2);
+    s2.payload["context_estimate_tokens"] = json!(38_000 + 131_072 + 256);
+
+    let projected2 = project(
+        &[s1, r1, s2],
+        &configuration(Some(1_000_000), "declared"),
+        &RuntimeSettings::default(),
+    );
+    let trig2 = &projected2["compaction"]["predicted_trigger"];
+    assert_eq!(trig2["current_input_tokens"], 41_686);
+    assert_eq!(trig2["current_source"], "protocol_calibrated");
+}

@@ -718,7 +718,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   const runActivity=createRunActivityView(state);
   const activityScroller=()=>{const panel=$('activity-details');return panel?.dataset.tabActive==='true' ? $('inspector') : null;};
   const rowLimit=300;
-  let rowsByKey=new Map(),shownWindow,historyNavigation,initialNotice,earlierRowEnd=0;
+  let rowsByKey=new Map(),dividersByKey=new Map(),shownWindow,historyNavigation,initialNotice,earlierRowEnd=0;
   const scroller=$('conversation-scroll');
   const lazyPreview=createTranscriptPreview(state,scroller,{rpc:previewRpc,onUnauthorized:onPreviewUnauthorized});
   const previewBox=$('preview-box'),previewReply=$('preview-text'),previewMeta=$('preview-meta');
@@ -811,7 +811,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(event.target===scroller&&event.key==='End'&&atBottom()&&!state.timeline.older){follow();syncHistoryControls();rememberScroll();}
     else if(['Enter',' ','Home','End','ArrowUp','ArrowDown','PageUp','PageDown'].includes(event.key))holdCard(event);
   });
-  function clearTranscript(){runActivity.clear();lazyPreview.release();rowsByKey.clear();shownWindow=undefined;earlierRowEnd=0;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();shownWindow=undefined;earlierRowEnd=0;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   function initialHistory(scroller,transcript,session){
     const welcome=$('transcript-empty');
     welcome.hidden=!!session||rowsByKey.size>0;
@@ -951,10 +951,48 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           for(const fold of node.querySelectorAll?.('details[data-fold-key]')??[])if(fold.dataset.lazyPreview!=='true'&&open.has(fold.dataset.foldKey))fold.open=true;
         }
         if(activeKey===oldKey)replacementFocus=node.contains(active)?active:node.querySelectorAll?.(focusSelector)?.[activeIndex];
-        next.set(key,{node,token,resultId});
+        next.set(key,{node,token,resultId,turnMeta:{userTurn:!!(row.item?.type==='user.message'&&(!row.item.injection?.origin||row.item.injection.origin==='user')),runId:typeof item?.run_id==='string'&&item.run_id?item.run_id:null,createdAt:item?.created_at??null}});
       }
       const ordered=[...next].reverse();
-      patchChildren(transcript,ordered.map(([,entry])=>entry.node));
+      const isUserTurn=item=>item?.type==='user.message'&&(!item.injection?.origin||item.injection.origin==='user');
+      const shortClock=raw=>{
+        const label=formatLocalTime(raw);
+        const m=label&&label.match(/\b(\d{2}:\d{2})(?::\d{2})?\b/);
+        return m?m[1]:'';
+      };
+      const exactNumbering=!older&&state.timeline.liveBefore===null&&earlierRowEnd===0;
+      let turnIndex=0,lastRunId=null;
+      const nextDividers=new Map(),painted=[];
+      for(let idx=0;idx<ordered.length;idx++){
+        const [rowKey,entry]=ordered[idx];
+        const meta=entry.turnMeta;
+        const userStart=!!meta?.userTurn;
+        const runId=meta?.runId??null;
+        if(userStart)turnIndex++;
+        const showUserDivider=userStart&&idx>0;
+        const showRunDivider=!userStart&&idx>0&&runId&&lastRunId&&runId!==lastRunId;
+        if(showUserDivider||showRunDivider){
+          const labelBase=showUserDivider?(exactNumbering?`第 ${turnIndex} 轮`:'新一轮对话'):'续跑轮次';
+          const clock=shortClock(meta?.createdAt);
+          const label=clock?`${labelBase} · ${clock}`:labelBase;
+          const divKey='div:'+rowKey;
+          let div=dividersByKey.get(divKey);
+          if(!div){
+            div=el(document,'div','turn-divider');
+            div.setAttribute('role','separator');
+            div.append(el(document,'span','turn-divider-label',label));
+          }else if(div.children[0]&&div.children[0].textContent!==label){
+            div.children[0].textContent=label;
+          }
+          div.setAttribute('aria-label',label);
+          nextDividers.set(divKey,div);
+          painted.push(div);
+        }
+        if(runId)lastRunId=runId;
+        painted.push(entry.node);
+      }
+      dividersByKey=nextDividers;
+      patchChildren(transcript,painted);
       lazyPreview.sync();
       rowsByKey=new Map(ordered);shownWindow=older;transcriptSignature=signature;
       if(reader&&!scroller.contains(reader))reader=null;

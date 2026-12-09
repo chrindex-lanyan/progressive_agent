@@ -242,6 +242,9 @@ impl RuntimeService {
         if slot.name == super::title_tools::NAME {
             return super::title_tools::call(self, session, run, step, slot, snapshot, args).await;
         }
+        if super::plugin_tools::is_plugin_tool(&slot.name) {
+            return super::plugin_tools::call(self, session, run, step, slot, snapshot, args).await;
+        }
         if slot.name == super::team::CREATION_TOOL
             || super::team_messaging::LEADER_NAMES.contains(&slot.name.as_str())
         {

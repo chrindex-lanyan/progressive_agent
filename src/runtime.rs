@@ -52,6 +52,7 @@ mod management;
 mod management_tests;
 mod models;
 mod plan_tools;
+mod plugin_tools;
 mod progress;
 mod recall_tools;
 pub(crate) mod root_image_tools;
@@ -232,7 +233,7 @@ impl Default for RuntimeSettings {
             tool_failure_help_threshold: 5,
             clock_notice_enabled: true,
             clock_notice_interval_minutes: crate::context::DEFAULT_REMINDER_MINUTES,
-            progress_reminder_enabled: true,
+            progress_reminder_enabled: false,
             progress_reminder_rounds: 5,
             progress_reminder_steps: 30,
             progress_reminder_minutes: crate::context::DEFAULT_REMINDER_MINUTES,
@@ -377,6 +378,7 @@ pub struct RuntimeService {
     kb: OnceLock<Arc<crate::kb::KbService>>,
     history_access: OnceLock<Arc<crate::history_access::HistoryAccess>>,
     jobs: OnceLock<Arc<crate::jobs::JobService>>,
+    plugin_supervisor: OnceLock<Arc<crate::plugin_supervisor::PluginSupervisor>>,
     #[cfg(test)]
     provider: Option<Arc<ChatClient>>,
     #[cfg(test)]
@@ -675,9 +677,9 @@ fn presentation_message_sections(
                 // Compute the title from the persisted full arguments before
                 // producing a bounded, business-only argument preview.
                 let (business, title) = tool_description::split(args);
-                let arguments_truncated = business.len() > 2048;
+                let arguments_truncated = business.len() > TRANSCRIPT_TOOL_ARGS_BYTES;
                 let preview = if arguments_truncated {
-                    let mut end = 2048;
+                    let mut end = TRANSCRIPT_TOOL_ARGS_BYTES;
                     while !business.is_char_boundary(end) {
                         end -= 1;
                     }
@@ -704,6 +706,21 @@ fn presentation_message_sections(
 }
 
 impl RuntimeService {
+    pub(crate) fn tool_host(&self) -> &Arc<ToolHost> {
+        &self.tools
+    }
+
+    pub(crate) fn workspace_gate(&self) -> &Arc<crate::workspace_gate::WorkspaceGate> {
+        &self.workspace_gate
+    }
+
+    pub fn configure_plugin_supervisor(
+        &self,
+        supervisor: Arc<crate::plugin_supervisor::PluginSupervisor>,
+    ) {
+        let _ = self.plugin_supervisor.set(supervisor);
+    }
+
     pub fn new(
         store: Arc<Mutex<Storage>>,
         tools: Arc<ToolHost>,
@@ -734,6 +751,7 @@ impl RuntimeService {
             kb: OnceLock::new(),
             history_access: OnceLock::new(),
             jobs: OnceLock::new(),
+            plugin_supervisor: OnceLock::new(),
             team_member_runs: OnceLock::new(),
             team_coordinator: OnceLock::new(),
             registry: RwLock::new(registry),
@@ -2387,8 +2405,9 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
     Ok(row)
 }
 
-pub(crate) const TRANSCRIPT_DISPLAY_BYTES: usize = 32_000;
-const TRANSCRIPT_PREVIEW_BYTES: usize = 32 * 1024;
+pub(crate) const TRANSCRIPT_DISPLAY_BYTES: usize = 96_000;
+pub(crate) const TRANSCRIPT_PREVIEW_BYTES: usize = 64 * 1024;
+pub(crate) const TRANSCRIPT_TOOL_ARGS_BYTES: usize = 32 * 1024;
 // JSON can expand a single byte to six (e.g. NUL). Leave space for
 // result metadata and the outer RPC envelope even in that worst case.
 const _: () = assert!(6 * TRANSCRIPT_PREVIEW_BYTES + 4096 <= crate::wire::MAX_FRAME_BYTES);

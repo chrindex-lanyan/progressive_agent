@@ -1,5 +1,5 @@
 // Untrusted text is never parsed by an HTML parser. No browser globals at import time.
-export const MAX_CHARS=32000;
+export const MAX_CHARS=96000;
 export const MAX_NODES=1600;
 export function text(value) { return typeof value==='string'?value:JSON.stringify(value,null,2) ?? ''; }
 export function clipped(value,max=MAX_CHARS) {

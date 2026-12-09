@@ -1133,7 +1133,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const managed = remindersManaged(), reminderKeys = Object.keys(runtime.reminders);
     setHidden('settings-reminders-managed', !managed);
     setHidden('settings-clock-notice', managed || !reminderKeys.some(field => field.startsWith('clock_notice_')));
-    setHidden('settings-progress-reminders', managed || !reminderKeys.some(field => field.startsWith('progress_reminder_')));
+    setHidden('settings-progress-reminders', true);
     for (const [field, {id, toggle}] of Object.entries(REMINDER_FIELDS)) {
       setHidden(id + '-field', managed || !Object.hasOwn(runtime.reminders, field));
       if (toggle) setChecked(id, runtime.reminders[field]);

@@ -66,6 +66,7 @@ const H05_TOOL_SCHEMA_BUDGET_DELTA: usize = 6144;
 const H10_TOOL_SCHEMA_BUDGET_DELTA: usize = 2304;
 const R01_TOOL_SCHEMA_BUDGET_DELTA: usize = 4096;
 // Goal schemas and visible examples, including the full definitions returned by generic help.
+#[allow(dead_code)]
 const GOAL_TOOL_SCHEMA_BUDGET_DELTA: usize = 6144;
 // Extra main request headroom for the per-tool user-facing description field.
 pub(super) const DESCRIPTION_TOOL_SCHEMA_BUDGET_DELTA: usize = 4096;
@@ -295,6 +296,9 @@ async fn mock_chat(State(mock): State<Mock>, Json(body): Json<Value>) -> axum::r
             .into_response();
     }
     let mut delta = message;
+    let custom_usage = delta
+        .as_object_mut()
+        .and_then(|object| object.remove("__mock_usage"));
     if delta["content"] == "__recall_test_dynamic_get__" {
         delta = recall_tests::dynamic_get(&body);
     }
@@ -320,8 +324,10 @@ async fn mock_chat(State(mock): State<Mock>, Json(body): Json<Value>) -> axum::r
     } else {
         "stop"
     };
+    let usage = custom_usage
+        .unwrap_or_else(|| json!({"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}));
     let event = json!({"id":"mock","model":"runtime-test","choices":[{"index":0,"delta":delta,"finish_reason":finish}],
-        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
+        "usage":usage});
     (
         [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
         format!("data: {event}\n\ndata: [DONE]\n\n"),
@@ -2963,9 +2969,19 @@ async fn operator_cap_above_model_window_cannot_expand_the_window() {
         f.runtime.events.clone(),
     );
     f.runtime.recover().await.unwrap();
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("中".repeat(130_000)),
+        )
+        .await
+        .unwrap();
     f.runtime.activate();
     f.runtime
-        .submit(f.session, Uuid::new_v4(), "x".repeat(130_000))
+        .submit(f.session, Uuid::new_v4(), "over 128k window".into())
         .await
         .unwrap();
     done(&f).await;
@@ -3389,14 +3405,7 @@ async fn l1_compacts_only_a_blocking_request_and_replays_exactly() {
             text("second done"),
         ],
         RuntimeSettings {
-            context_budget_tokens: Some(
-                90000
-                    + H05_TOOL_SCHEMA_BUDGET_DELTA
-                    + H10_TOOL_SCHEMA_BUDGET_DELTA
-                    + R01_TOOL_SCHEMA_BUDGET_DELTA
-                    + GOAL_TOOL_SCHEMA_BUDGET_DELTA
-                    + DESCRIPTION_TOOL_SCHEMA_BUDGET_DELTA,
-            ),
+            context_budget_tokens: Some(36_000),
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
                 l2_enabled: false,
@@ -3457,7 +3466,10 @@ async fn l1_compacts_only_a_blocking_request_and_replays_exactly() {
         }
     }
     let v3 = snapshots[3];
-    assert_eq!(v3.payload["context_plan_format_version"], 1);
+    assert_eq!(
+        v3.payload["context_plan_format_version"],
+        crate::compaction::PLAN_FORMAT_VERSION_V5
+    );
     assert_eq!(v3.payload["context_plan_summary"]["l1"]["transforms"], 1);
     assert!(
         v3.payload["context_estimate_before_tokens"]
@@ -3808,7 +3820,7 @@ async fn l2_summarizes_a_blocking_request_and_next_main_request_replays_as_v4() 
     // last two are protected by the frozen keep=2 window, so only the oldest
     // three may be summarized.
     for _ in 0..4 {
-        let message = json!({"role":"user","content":"old".repeat(2000)});
+        let message = json!({"role":"user","content":"old".repeat(12000)});
         f.runtime
             .append(
                 f.session,
@@ -3880,7 +3892,10 @@ async fn l2_summarizes_a_blocking_request_and_next_main_request_replays_as_v4() 
     assert!(snapshots[0].payload.get("context_plan_asset").is_none());
     assert_eq!(snapshots[1].payload["purpose"], "main");
     assert_eq!(snapshots[1].payload["projection_version"], 4);
-    assert_eq!(snapshots[1].payload["context_plan_format_version"], 2);
+    assert_eq!(
+        snapshots[1].payload["context_plan_format_version"],
+        crate::compaction::PLAN_FORMAT_VERSION_V6
+    );
 
     let assets = journal_asset_map(&f).await;
     let plan_sha = snapshots[1].payload["context_plan_asset"]["sha256"]
@@ -4084,8 +4099,8 @@ async fn l2_frozen_l1_keep_eight_never_covers_the_recent_window() {
     f.runtime.hydrate(f.session).await.unwrap();
     f.runtime.bind_session_model(f.session).await.unwrap();
     for content in [
-        "old-large".repeat(800),
-        "old-large".repeat(800),
+        "old-large".repeat(5800),
+        "old-large".repeat(5800),
         "small".into(),
         "small".into(),
         "small".into(),
@@ -4167,7 +4182,7 @@ async fn l2_invalid_output_blocks_without_a_plan_or_main_snapshot() {
             .append(
                 f.session,
                 "user.message",
-                old_user_payload("old".repeat(2000)),
+                old_user_payload("old".repeat(7500)),
             )
             .await
             .unwrap();
@@ -4221,7 +4236,7 @@ async fn l2_provider_failure_blocks_without_retry_or_main_snapshot() {
             .append(
                 f.session,
                 "user.message",
-                old_user_payload("old".repeat(2000)),
+                old_user_payload("old".repeat(7500)),
             )
             .await
             .unwrap();
@@ -4269,7 +4284,7 @@ async fn l2_provider_timeout_blocks_without_a_plan_or_retry() {
             .append(
                 f.session,
                 "user.message",
-                old_user_payload("old".repeat(2000)),
+                old_user_payload("old".repeat(7500)),
             )
             .await
             .unwrap();
@@ -4318,7 +4333,7 @@ async fn l2_stop_immediately_cancels_the_summary_without_publishing() {
             .append(
                 f.session,
                 "user.message",
-                old_user_payload("old".repeat(2000)),
+                old_user_payload("old".repeat(7500)),
             )
             .await
             .unwrap();
@@ -4379,7 +4394,7 @@ async fn l2_uses_the_frozen_step_settings_despite_an_active_turn_save() {
             .append(
                 f.session,
                 "user.message",
-                old_user_payload("old".repeat(2000)),
+                old_user_payload("old".repeat(12000)),
             )
             .await
             .unwrap();
@@ -4473,12 +4488,14 @@ async fn l1_plus_l2_plan_can_supersede_an_l1_target_and_replays() {
         .payload["context_estimate_tokens"]
         .as_u64()
         .unwrap() as usize;
-    let recall_schema_bytes = encode(&super::recall_tools::definitions()).unwrap().len();
+    let recall_schema_tokens = crate::compaction::estimate_script_tokens(
+        &encode(&super::recall_tools::definitions()).unwrap(),
+    ) as usize;
     f.runtime.install_runtime_settings(RuntimeSettings {
         // The first request freezes the real system, tools and estimator
         // overhead. Leave room for recall schemas and a short L2 summary,
         // while keeping the budget below the two L1 replacement windows.
-        context_budget_tokens: Some(initial_estimate + recall_schema_bytes + 2048),
+        context_budget_tokens: Some(initial_estimate + recall_schema_tokens + 900),
         compaction: crate::compaction::CompactionSettings {
             enabled: true,
             l1_keep_recent_messages: 2,
@@ -4584,7 +4601,7 @@ async fn l2_does_not_start_with_only_one_remaining_request() {
             .append(
                 f.session,
                 "user.message",
-                old_user_payload("old".repeat(2000)),
+                old_user_payload("old".repeat(7500)),
             )
             .await
             .unwrap();
@@ -4638,7 +4655,7 @@ async fn l2_with_two_requests_succeeds_summary_then_main() {
             .append(
                 f.session,
                 "user.message",
-                old_user_payload("old".repeat(2000)),
+                old_user_payload("old".repeat(12000)),
             )
             .await
             .unwrap();
@@ -4858,7 +4875,7 @@ async fn manual_compact_over_budget_failure_keeps_automatic_blocked_semantics() 
             .append(
                 f.session,
                 "user.message",
-                old_user_payload("old".repeat(2000)),
+                old_user_payload("old".repeat(7500)),
             )
             .await
             .unwrap();
@@ -4945,7 +4962,7 @@ async fn l1_disabled_l2_enabled_auto_summarizes_directly_with_l1_applied_zero() 
             .append(
                 f.session,
                 "user.message",
-                old_user_payload("old".repeat(2000)),
+                old_user_payload("old".repeat(12000)),
             )
             .await
             .unwrap();
@@ -5094,7 +5111,7 @@ async fn manual_compact_over_budget_with_l2_disabled_blocks_without_a_summary_ca
             .append(
                 f.session,
                 "user.message",
-                old_user_payload("old".repeat(2000)),
+                old_user_payload("old".repeat(7500)),
             )
             .await
             .unwrap();
@@ -8362,7 +8379,7 @@ fn transcript_keeps_reasoning_tail_and_tool_titles_when_clipping() {
     let reasoning = preview["reasoning_content"].as_str().unwrap();
     assert!(reasoning.ends_with("latest thought"));
     assert!(!reasoning.contains("thinking start"));
-    assert!(reasoning.len() <= 32_768);
+    assert!(reasoning.len() <= crate::runtime::TRANSCRIPT_DISPLAY_BYTES);
     assert_eq!(
         preview["tool_calls"][0]["display_description"],
         "检查测试输出"
@@ -8432,7 +8449,7 @@ async fn l2_summary_disables_reasoning_while_the_main_request_keeps_the_frozen_e
     f.runtime.hydrate(f.session).await.unwrap();
     f.runtime.bind_session_model(f.session).await.unwrap();
     for _ in 0..4 {
-        let message = json!({"role":"user","content":"old".repeat(2000)});
+        let message = json!({"role":"user","content":"old".repeat(12000)});
         f.runtime
             .append(
                 f.session,

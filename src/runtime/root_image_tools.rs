@@ -546,7 +546,7 @@ async fn prospective_fits(
         Err(error) if error.data.as_ref().is_some_and(|data| data["reason"] == "image_request_limit") => return Ok(false),
         Err(error) => return Err(error),
     };
-    Ok(RuntimeService::input_fits(&step, bytes.len()))
+    Ok(RuntimeService::input_fits(&step, &bytes))
     }).await
 }
 

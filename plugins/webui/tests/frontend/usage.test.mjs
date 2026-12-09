@@ -490,3 +490,84 @@ test('compactTokens formats readable units with clean rollover', () => {
   assert.equal(compactTokens(260123456), '260M');
   assert.equal(compactTokens(1250000000), '1.3B');
 });
+
+test('compaction history stays collapsed by default, paginates 5 at a time, and renders predicted trigger', t => {
+  const rows = Array.from({length: 7}, (_, i) => ({
+    seq: String(100 - i),
+    created_at: '2026-12-08T13:00:00Z',
+    mode: i === 0 ? 'manual' : 'automatic',
+    trigger: i === 0 ? 'manual' : i === 1 ? 'hard_gate' : 'soft_pressure',
+    outcome: i === 2 ? 'reused' : 'applied',
+    before_bytes: 900_000,
+    after_bytes: 300_000,
+    l1_transforms: 4,
+    l2_covered_count: 20,
+  }));
+  const f = fixture(t, {usage: {
+    requests: 10, missing_usage: 0, totals: null, budget: {},
+    compaction: {
+      mode: 'manual', summary_requests: 3, covered_count: 20, before: 900_000, after: 300_000,
+      predicted_trigger: {enabled: true, strict_limit_bytes: 1_000_000, soft_pressure_bytes: 900_000, current_request_bytes: 450_000, soft_pressure_percent: 50.0},
+      history_total: 7, history: rows,
+    },
+  }});
+  assert.match(f.node('usage-compaction-trigger').textContent, /软阈值 900K B/);
+  assert.match(f.node('usage-compaction-trigger').textContent, /50\.0%/);
+  const details = f.node('usage-compaction-history');
+  assert.equal(details.hidden, false);
+  assert.equal(details.open, false);
+  assert.match(f.node('usage-compaction-history-summary').textContent, /7 条/);
+  assert.equal(f.node('usage-compaction-history-list').children.length, 5);
+  const more = f.node('usage-compaction-history-more');
+  assert.equal(more.hidden, false);
+  assert.match(more.textContent, /剩余 2 条/);
+  more.onclick();
+  assert.equal(f.node('usage-compaction-history-list').children.length, 7);
+  assert.equal(more.hidden, true);
+});
+
+test('compaction predicted trigger renders token units with protocol provenance and token history rows', t => {
+  const f = fixture(t, {usage: {
+    requests: 2, missing_usage: 0, totals: null, budget: {},
+    compaction: {
+      mode: 'automatic', summary_requests: 1, covered_count: 12, before: 820_000, after: 180_000,
+      predicted_trigger: {
+        enabled: true,
+        unit: 'tokens',
+        strict_limit_tokens: 868_672,
+        soft_pressure_tokens: 781_805,
+        current_input_tokens: 31_686,
+        current_source: 'protocol',
+        soft_pressure_percent: 4.0,
+      },
+      history_total: 1,
+      history: [{
+        seq: '42', created_at: '2026-12-09T02:00:00Z',
+        mode: 'automatic', trigger: 'soft_pressure', outcome: 'applied',
+        unit: 'tokens', before_bytes: 820_000, after_bytes: 180_000, l1_transforms: 2, l2_covered_count: 12,
+      }],
+    },
+  }});
+  const trigger = f.node('usage-compaction-trigger').textContent;
+  assert.match(trigger, /软阈值 782K tok/);
+  assert.match(trigger, /硬上限 869K tok/);
+  assert.match(trigger, /当前 31\.7K tok（协议回传，4\.0%）/);
+  const rowText = f.node('usage-compaction-history-list').children[0].textContent;
+  assert.match(rowText, /820K → 180K tok \(-78%\)/);
+
+  const f2 = fixture(t, {usage: {
+    requests: 0, missing_usage: 0, totals: null, budget: {},
+    compaction: {
+      predicted_trigger: {
+        enabled: true,
+        unit: 'tokens',
+        strict_limit_tokens: 868_672,
+        soft_pressure_tokens: 781_805,
+        current_input_tokens: 210_000,
+        current_source: 'script_heuristic',
+        soft_pressure_percent: 26.8,
+      },
+    },
+  }});
+  assert.match(f2.node('usage-predicted-trigger').textContent, /分语种估算，26\.8%/);
+});

@@ -2658,3 +2658,25 @@ test('output token placeholders track context_window without mutating unset valu
   assert.equal(savedCatalog.providers.legacy.models.default.output_tokens, null);
   assert.deepEqual(f.errors, []);
 });
+
+test('quick-add presets prefill provider templates and deleting a saved provider supports undo', async t => {
+  const f = fixture(t);
+  await f.view.load();
+  const beforeCount = f.view.draft().providers.length;
+  f.view.addProviderPreset('deepseek');
+  const added = f.view.draft().providers.at(-1);
+  assert.equal(f.view.draft().providers.length, beforeCount + 1);
+  assert.equal(added.profile, 'deep_seek');
+  assert.equal(added.base_url, 'https://api.deepseek.com');
+  assert.equal(added.models[0].id, 'deepseek-chat');
+  assert.match(f.node('settings-status').textContent, /DeepSeek/);
+
+  const saved = f.view.draft().providers[0];
+  const savedId = saved.id;
+  f.view.deleteProvider(saved.key);
+  assert.equal(f.view.draft().providers.some(p => p.id === savedId), false);
+  assert.equal(f.node('settings-provider-undo').hidden, false);
+  f.view.undoDeleteProvider();
+  assert.equal(f.view.draft().providers[0].id, savedId);
+  assert.equal(f.node('settings-provider-undo').hidden, true);
+});

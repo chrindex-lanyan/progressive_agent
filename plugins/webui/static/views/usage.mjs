@@ -1,6 +1,7 @@
 // Read-only context/usage projection. It never calls RPC, mutates controls,
 // compacts, stops or resumes anything; unavailable numbers stay "不可得".
 import {$} from './dom.mjs';
+import {formatLocalTime} from '../time.mjs';
 
 export function tokenText(value) {
   return Number.isSafeInteger(value) && value >= 0 ? String(value) : '不可得';
@@ -159,7 +160,49 @@ export function compactionView(usage) {
       (summary.reused === true ? '（已复用摘要）' : '')};
   const meaningful = ['mode', 'covered', 'before', 'after', 'l1', 'l2', 'keep', 'summaryRef']
     .some(key => fields[key] !== '不可得');
-  return {visible: meaningful || (requests !== null && requests > 0), ...fields};
+  const rawTrigger = objectValue(compaction.predicted_trigger);
+  let predictedTrigger = '';
+  if (rawTrigger) {
+    const tokenMode = rawTrigger.unit === 'tokens'
+      || firstInteger(rawTrigger.soft_pressure_tokens, rawTrigger.strict_limit_tokens) !== null;
+    const soft = tokenMode
+      ? firstInteger(rawTrigger.soft_pressure_tokens, rawTrigger.soft_pressure_bytes)
+      : firstInteger(rawTrigger.soft_pressure_bytes);
+    const strict = tokenMode
+      ? firstInteger(rawTrigger.strict_limit_tokens, rawTrigger.strict_limit_bytes)
+      : firstInteger(rawTrigger.strict_limit_bytes);
+    const current = tokenMode
+      ? firstInteger(rawTrigger.current_input_tokens)
+      : firstInteger(rawTrigger.current_request_bytes);
+    const unit = tokenMode ? 'tok' : 'B';
+    const sourceLabel = tokenMode ? SOURCE_LABELS[safeText(rawTrigger.current_source, 32)] ?? '' : '';
+    const pct = typeof rawTrigger.soft_pressure_percent === 'number' && Number.isFinite(rawTrigger.soft_pressure_percent)
+      ? rawTrigger.soft_pressure_percent : null;
+    if (rawTrigger.enabled === false) {
+      predictedTrigger = '预计压缩触发：自动压缩已关闭';
+    } else if (soft !== null || strict !== null) {
+      const parts = [];
+      if (soft !== null) parts.push(`软阈值 ${compactTokens(soft)} ${unit}`);
+      if (strict !== null) parts.push(`硬上限 ${compactTokens(strict)} ${unit}`);
+      if (current !== null) {
+        const meta = [];
+        if (sourceLabel) meta.push(sourceLabel);
+        if (pct !== null) meta.push(`${pct.toFixed(1)}%`);
+        const suffix = meta.length ? (tokenMode ? `（${meta.join('，')}）` : ` (${meta.join(', ')})`) : '';
+        parts.push(`当前 ${compactTokens(current)} ${unit}${suffix}`);
+      }
+      predictedTrigger = '预计压缩触发：' + parts.join(' · ');
+    }
+  }
+  const history = Array.isArray(compaction.history) ? compaction.history.filter(objectValue) : [];
+  const historyTotal = firstInteger(compaction.history_total) ?? history.length;
+  return {
+    visible: meaningful || (requests !== null && requests > 0) || history.length > 0,
+    ...fields,
+    predictedTrigger,
+    history,
+    historyTotal,
+  };
 }
 export function usageWarning(usage) {
   const budget = usage?.budget;
@@ -268,7 +311,20 @@ export function sessionPulseView(data) {
   };
 }
 const compactAmount = new Intl.NumberFormat('zh-CN', {notation: 'compact', maximumFractionDigits: 2});
+const COMPACTION_HISTORY_INITIAL = 5;
+const COMPACTION_HISTORY_STEP = 10;
+const TRIGGER_LABELS = {manual: '手动', hard_gate: '硬上限', soft_pressure: '软压力', overflow_recovery: '溢出恢复', automatic: '自动'};
+const SOURCE_LABELS = {protocol: '协议回传', protocol_calibrated: '协议校准', script_heuristic: '分语种估算', byte_heuristic: '字节估算'};
+const OUTCOME_LABELS = {applied: '已应用', reused: '复用摘要', skipped: '已跳过', failed: '失败', rejected: '已拒绝'};
+const OUTCOME_TONES = {applied: 'is-ok', reused: 'is-ok', skipped: 'is-warn', failed: 'is-error', rejected: 'is-error'};
+function compactionClock(raw) {
+  const label = formatLocalTime(raw);
+  if (!label) return '';
+  const match = label.match(/\b(\d{2}:\d{2}(?::\d{2})?)\b/);
+  return match ? match[1] : label;
+}
 export function createUsageView(state) {
+  let historyEpoch = -1, historyLimit = COMPACTION_HISTORY_INITIAL, historySig = '';
   function set(id, value) { const node = $(id); if (node) node.textContent = value; }
   // Only validated numeric projections use this renderer, never asset references or currency.
   function setMetric(id, value) {
@@ -294,7 +350,7 @@ export function createUsageView(state) {
   }
   function setHidden(id, hidden) { const node = $(id); if (node) node.hidden = hidden; }
   function setTitle(id, value) { const node = $(id); if (node) node.setAttribute('title', value); }
-  function hideCompaction() { setHidden('usage-compaction', true); }
+  function hideCompaction() { setHidden('usage-compaction', true); setHidden('usage-predicted-trigger', true); setHidden('usage-compaction-history', true); }
   function render() {
     const session = state.session;
     const pulse = sessionPulseView(state.data);
@@ -391,6 +447,95 @@ export function createUsageView(state) {
     setMetric('usage-compaction-keep', compaction.keep);
     set('usage-compaction-summary', '摘要引用：' + compaction.summaryRef);
     setMetric('usage-compaction-requests', '摘要请求：' + compaction.requests);
+    const triggerText = compaction.predictedTrigger || '';
+    setHidden('usage-compaction-trigger', !compaction.visible || !triggerText);
+    if (compaction.visible && triggerText) set('usage-compaction-trigger', triggerText);
+    setHidden('usage-predicted-trigger', compaction.visible || !triggerText);
+    if (!compaction.visible && triggerText) set('usage-predicted-trigger', triggerText);
+    if (historyEpoch !== state.epoch) {
+      historyEpoch = state.epoch;
+      historyLimit = COMPACTION_HISTORY_INITIAL;
+      historySig = '';
+      const box = $('usage-compaction-history');
+      if (box) box.open = false;
+    }
+    const histBox = $('usage-compaction-history');
+    const histList = $('usage-compaction-history-list');
+    const histMore = $('usage-compaction-history-more');
+    const histRows = compaction.history ?? [];
+    if (histBox && histList) {
+      histBox.hidden = !histRows.length;
+      if (histRows.length) {
+        const shown = Math.min(historyLimit, histRows.length);
+        const total = Math.max(compaction.historyTotal ?? histRows.length, histRows.length);
+        set('usage-compaction-history-summary', `压缩记录（${total} 条${total > histRows.length ? `，保留最近 ${histRows.length} 条` : ''}）`);
+        const sig = JSON.stringify([historyEpoch, shown, total, histRows.slice(0, shown)]);
+        if (sig !== historySig) {
+          historySig = sig;
+          const items = histRows.slice(0, shown).map(row => {
+            const li = document.createElement('li');
+            li.className = 'compaction-history-item';
+            const top = document.createElement('div');
+            top.className = 'compaction-history-head';
+            const modeChip = document.createElement('span');
+            modeChip.className = 'badge';
+            modeChip.textContent = row.mode === 'manual' ? '手动' : '自动';
+            const outKey = safeText(row.outcome, 24) ?? 'applied';
+            const outChip = document.createElement('span');
+            outChip.className = 'badge ' + (OUTCOME_TONES[outKey] ?? '');
+            outChip.textContent = OUTCOME_LABELS[outKey] ?? outKey;
+            top.append(modeChip, outChip);
+            const trigKey = safeText(row.trigger, 32);
+            if (trigKey && TRIGGER_LABELS[trigKey] && trigKey !== row.mode) {
+              const trig = document.createElement('span');
+              trig.className = 'compaction-history-tag';
+              trig.textContent = TRIGGER_LABELS[trigKey];
+              top.append(trig);
+            }
+            const stampParts = [];
+            if (row.seq != null && String(row.seq)) stampParts.push('#' + String(row.seq));
+            const clock = compactionClock(row.created_at);
+            if (clock) stampParts.push(clock);
+            if (stampParts.length) {
+              const stamp = document.createElement('span');
+              stamp.className = 'compaction-history-time';
+              stamp.textContent = stampParts.join(' · ');
+              top.append(stamp);
+            }
+            li.append(top);
+            const detailParts = [];
+            const b = firstInteger(row.before_bytes), a = firstInteger(row.after_bytes);
+            if (b !== null && a !== null) {
+              const pct = b > 0 && b >= a ? ` (-${Math.round(((b - a) / b) * 100)}%)` : '';
+              const rowUnit = row.unit === 'tokens' ? 'tok' : 'B';
+              detailParts.push(`${compactTokens(b)} → ${compactTokens(a)} ${rowUnit}${pct}`);
+            }
+            const l1 = firstInteger(row.l1_transforms);
+            if (l1 !== null && l1 > 0) detailParts.push(`L1 ${l1}`);
+            const l2 = firstInteger(row.l2_covered_count);
+            if (l2 !== null && l2 > 0) detailParts.push(`L2 ${l2} 条`);
+            const reason = safeText(row.reason, 64);
+            if (reason) detailParts.push(reason);
+            if (detailParts.length) {
+              const meta = document.createElement('p');
+              meta.className = 'compaction-history-meta';
+              meta.textContent = detailParts.join(' · ');
+              li.append(meta);
+            }
+            return li;
+          });
+          histList.replaceChildren(...items);
+        }
+        if (histMore) {
+          const remaining = histRows.length - shown;
+          histMore.hidden = remaining <= 0;
+          if (remaining > 0) {
+            histMore.textContent = `显示更多（剩余 ${remaining} 条）`;
+            histMore.onclick = () => { historyLimit += COMPACTION_HISTORY_STEP; render(); };
+          }
+        }
+      }
+    }
     const warning = usageWarning(usage);
     const warnNode = $('usage-warning');
     if (warnNode) {

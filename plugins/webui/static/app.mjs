@@ -6,7 +6,7 @@ import {createHistoryGrants} from './history-grants.mjs';
 import {createSshGrants} from './ssh-grants.mjs';
 import {createRootGrants} from './root-grants.mjs';
 import {createKbModelGrants} from './kb-model-grants.mjs';
-import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isNetworkUnreachableText} from './rpc.mjs';
+import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isTransientError,isTransientBannerText} from './rpc.mjs';
 import {createWorkbenchClient,createWorkbenchView,parseWorkspaceHash,workspaceHash,browserTabWorkspaceDrafts,isArchivedWorkspace} from './workbench.mjs';
 import {createEvents} from './events.mjs';
 import {createActions,confirmLogout} from './actions.mjs';
@@ -20,7 +20,6 @@ import {createArtifactViews} from './artifacts.mjs';
 import {createPermissionControls,createThinkingControls,createWorkspaceView} from './views/workspace.mjs';
 import {createJobsView} from './jobs.mjs';
 import {createAutomationsView} from './automations.mjs';
-import {createProgressView} from './progress.mjs';
 import {createGoalView} from './goal.mjs';
 import {createUsageView} from './views/usage.mjs';
 import {createSessionNavigation,createSessionSidebar} from './views/navigation.mjs';
@@ -33,6 +32,7 @@ import {$,status,toggleInspector} from './views/dom.mjs';
 import {installFieldHelp} from './views/field-help.mjs';
 import {installPaneResizers} from './layout.mjs';
 import {createTaskPlanView,createBlackboardView} from './views/task-plan.mjs';
+import {createInspectorSpaceController,createWorkspaceFilesView} from './views/workspace-files.mjs';
 import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 installFieldHelp();
@@ -51,7 +51,7 @@ let untitledSequence=0;
 // title instead of leaving a tree full of "Untitled" (WDA-014).
 function defaultSessionTitle(){
   const configuration=state.data?.configuration??state.info?.model_runtime;
-  if(configuration?.configured===true)return '';
+  if(configuration?.configured!==false)return '';
   untitledSequence+=1;
   const now=new Date(),pad=value=>String(value).padStart(2,'0');
   return '新会话 '+pad(now.getHours())+':'+pad(now.getMinutes())+':'+pad(now.getSeconds())+(untitledSequence>1?' #'+untitledSequence:'');
@@ -66,8 +66,16 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id}).bind();
 let rendering=false;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();kbModelGrants.render();jobs.render();automations.render();progress.render();goal.render();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
-function onError(error,target='chat-status',{login=false}={}){
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();kbModelGrants.render();jobs.render();automations.render();goal.render();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()==='files')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
+function clearTransientChatError(){
+  const node=$('chat-status');
+  if(!node||!node.textContent)return;
+  if(node.dataset?.transient==='true'||isTransientBannerText(node.textContent)){
+    node.title='';status('chat-status','');
+  }
+}
+function onError(error,target='chat-status',{login=false,observation=false}={}){
+  if(error?.code==='aborted')return;
   const node=$(target);
   if(node)node.title=errorDiagnostic(error);
   if(error?.status===401){
@@ -78,6 +86,12 @@ function onError(error,target='chat-status',{login=false}={}){
     if(wasAuthenticated)logoutLocal();
     const text=loginFailureText(error,{login,authenticated:wasAuthenticated});
     if(text)status(target,text,'is-error');
+    return;
+  }
+  if(observation&&target==='chat-status'&&isTransientError(error)){
+    const text=error?.status===503?'工作台暂繁忙（HTTP 503），将在下次同步自动恢复。':humanizeError(error);
+    status(target,text,'is-error');
+    if(node?.dataset)node.dataset.transient='true';
     return;
   }
   const detail=humanizeError(error);
@@ -173,7 +187,7 @@ const kbModelGrants=createKbModelGrants(state,{rpc,onError});
 const usage=createUsageView(state);
 const navigation=createSessionNavigation();
 const sidebar=createSessionSidebar();
-const settings=createSettingsView(state,{rpc,refreshCatalog:()=>{workspace.catalog();events.schedule();},onChange:render,onError,
+const settings=createSettingsView(state,{rpc,refreshCatalog:()=>{workspace.catalog();events.schedule();},onChange:render,onError,canProbeProvider:()=>state.capabilities.has('provider.test'),probeProvider:binding=>rpc.call('provider.test',binding),
   listWorkbenchArchives:async ()=>(await workbenchClient.list()).filter(isArchivedWorkspace).map(row=>({...row,manageable:true})),
   openArchiveManagement:async row=>{
     if(state.workbench){
@@ -191,11 +205,10 @@ const blackboard=createBlackboardView(state,{rpc,onUnauthorized:onError});
 const plan=createTaskPlanView(state,{rpc,onUnauthorized:onError});
 const jobs=createJobsView(state,{rpc,onChange:render,onError});
 const automations=createAutomationsView(state,{rpc,onError});
-const progress=createProgressView(state,{rpc,onError});
 const goal=createGoalView(state,{rpc,onError,onWrite:()=>events.schedule()});
-const events=createEvents({state,rpc,onChange:render,onPreviewChange:workspace.renderPreviewFrame,onError,onConnection:value=>{state.sshConnectionReady=value.startsWith('已连接');$('connection-status').textContent=value;
-    // Recovery clears a stale network banner; a still-broken link reports again.
-    if(state.sshConnectionReady&&isNetworkUnreachableText($('chat-status').textContent))status('chat-status','');
+const events=createEvents({state,rpc,onChange:render,onPreviewChange:workspace.renderPreviewFrame,onError:error=>onError(error,'chat-status',{observation:true}),onHealthy:clearTransientChatError,onConnection:value=>{state.sshConnectionReady=value.startsWith('已连接');$('connection-status').textContent=value;
+    // Recovery clears a stale transient banner; explicit action errors stay visible.
+    if(state.sshConnectionReady)clearTransientChatError();
     sshGrants.render();syncSessionAuthorization();},onConnectionReady:()=>{team?.reconnectObservation();void settings.workspaceLifecycle.refresh({quiet:true});void refreshConnectionLists();},onTeamActivity:payload=>team?.noteActivity(payload),onWorkspaceChanged:payload=>settings.workspaceLifecycle.note(payload),onHistoryState:payload=>sessionHistory.noteState(payload),onRunActivity:()=>workbench.refreshActivity(state.workspaceId),onDocumentGrantChanged:(payload,options)=>sessionDocuments.noteChanged(payload,options),onTitleChange:()=>void loadSessions(),reconcileHistory:()=>sessionHistory.reconcile(),reconcileWorkspace:()=>settings.workspaceLifecycle.refresh({quiet:true}),onGrantRevoked:payload=>{settings.onGrantRevoked(payload);historyGrants.noteRevoked(payload);rootGrants.noteRevoked(payload);sshGrants.noteRevoked(payload);kbModelGrants.noteRevoked(payload);},reconcileGrants:async()=>{await settings.reconcileGrants();await historyGrants.refresh();await rootGrants.refresh();await sshGrants.refresh({automatic:true});await kbModelGrants.refresh({automatic:true});},onJob:payload=>jobs.note(payload),reconcileJobs:()=>jobs.reconcile(),onBlackboardChanged:blackboard.invalidate,reconcilePlan:plan.reconcile});
 const actions=createActions({state,rpc,render,refresh:events.schedule,loadSessions,onError,imageUploads,documentUploads,feedback});
 const thinking=createThinkingControls(state,{rpc,render,onError,refresh:events.schedule});
@@ -273,6 +286,7 @@ function switchWorkspace(row,session,{manage=false,record=null,trigger=null}={})
     return;
   }
   if(goal.hasDraft()&&!window.confirm('当前目标尚未保存。切换工作区并放弃这份目标草稿？'))throw new Error('已取消切换工作区，目标草稿仍在。');
+  if(workspaceFiles.hasDirty()&&!window.confirm('当前工作区文件有未保存修改。切换工作区并放弃修改？'))throw new Error('已取消切换工作区，文件草稿仍在。');
   try{saveWorkspaceDrafts();}catch{throw new Error('浏览器无法保存当前标签页的草稿；保留原工作区，请先保存草稿或清理浏览器储存空间。');}
   // Tree branches may read their own lists; chat stores and its event stream
   // belong to one document and one selected worker for their full lifetime.
@@ -460,7 +474,7 @@ function logoutLocal(){
   hostInfoRequest++;
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;
   $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();documentUploads.clear();sessionDocuments.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';$('composer-document-files').value='';
-  permission.sync();goal.render();plan.sync();blackboard.sync();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();syncInspectorHint();kbModelGrants.render();
+  permission.sync();goal.render();plan.sync();blackboard.sync();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();syncInspectorHint();kbModelGrants.render();workspaceFiles.reset();inspectorSpace.reset();
   $('app-view').hidden=true;$('login-view').hidden=false;$('token-input').value='';$('composer-input').value='';$('prompt-override').value='';
   $('session-search').value='';workspace.search('');navigation.close();sidebar.reset();
   sessionList.clear();
@@ -472,7 +486,7 @@ $('login-form').addEventListener('submit',async event=>{
   try{const result=await rpc.login(token);token='';if(result?.ok===false)throw new Error('登录失败');await bootstrap();status('login-message','');}
   catch(e){token='';onError(e,'login-message',{login:true});}finally{$('login-btn').disabled=false;}
 });
-async function logout(){if(!confirmLogout(state,state.promptDirty||settings.hasDirty(),message=>window.confirm(message)))return;if(goal.hasDraft()&&!window.confirm('当前目标尚未保存。退出并放弃这份目标草稿？'))return;appMenu.close();logoutLocal();$('login-btn').disabled=true;try{await rpc.logout();status('login-message','已退出');}catch(e){onError(e,'login-message');}finally{$('login-btn').disabled=false;}}
+async function logout(){if(!confirmLogout(state,state.promptDirty||settings.hasDirty(),message=>window.confirm(message)))return;if(goal.hasDraft()&&!window.confirm('当前目标尚未保存。退出并放弃这份目标草稿？'))return;if(workspaceFiles.hasDirty()&&!window.confirm('当前工作区文件有未保存修改。退出并放弃修改？'))return;appMenu.close();logoutLocal();$('login-btn').disabled=true;try{await rpc.logout();status('login-message','已退出');}catch(e){onError(e,'login-message');}finally{$('login-btn').disabled=false;}}
 $('create-session-form').onsubmit=async event=>{
   event.preventDefault();if(!state.authenticated||$('create-session-btn').disabled)return;
   const title=$('session-title').value.trim();
@@ -490,14 +504,29 @@ function closeInspector(){
   toggleInspector(false);syncTeam();
   if(!inspectorTrigger.hidden)inspectorTrigger.focus();
 }
+const workspaceFiles=createWorkspaceFilesView(state,{rpc,onUnauthorized:e=>onError(e,'chat-status')});
+const inspectorSpace=createInspectorSpaceController({
+  sessionBtn:$('inspector-space-session'),
+  filesBtn:$('inspector-space-files'),
+  sessionSpace:$('inspector-session-space'),
+  filesSpace:$('inspector-files-space'),
+  moreBtn:$('inspector-more'),
+  onChange:space=>{
+    if(space==='files')workspaceFiles.ensureLoaded();
+    else inspectorTabs.sync();
+    syncTeam();
+  },
+});
 $('inspector-toggle').onclick=()=>{
   if(!$('inspector').hidden){closeInspector();return;}
-  inspectorTrigger=$('inspector-toggle');toggleInspector(true);syncTeam();
+  inspectorTrigger=$('inspector-toggle');toggleInspector(true);
+  if(inspectorSpace.current()==='files')workspaceFiles.ensureLoaded();
+  syncTeam();
 };
 $('inspector-close').onclick=closeInspector;
 const inspectorTabs=createPanelTabs($('inspector-nav'), [
   {id:'task-panel',label:'任务'},
-  {id:'goal-panel',ids:['goal-panel','progress-panel'],label:'目标'},
+  {id:'goal-panel',label:'目标'},
   {id:'blackboard-panel',label:'大黑板'},
   {id:'session-team-panel',label:'团队'},
   {id:'usage-panel',label:'用量'},
@@ -520,9 +549,9 @@ function syncTeam(){
   if(requested && (!available || !state.capabilities.has('team.member.observe'))) {
     replaceHash(link.parent);status('chat-status','此会话未提供成员观测。','is-error');
   } else if(requested) {
-    toggleInspector(true);inspectorTabs.select('session-team-panel');
+    toggleInspector(true);inspectorSpace.select('session');inspectorTabs.select('session-team-panel');
   }
-  const active=available&&panel.open&&!$('inspector').hidden&&!settings.isOpen();
+  const active=available&&panel.open&&!$('inspector').hidden&&inspectorSpace.current()==='session'&&!settings.isOpen();
   if(team){
     team.syncSession(active);
     if(requested && active && team.isLoaded() && !team.openObservation(link.member,link.before)) {

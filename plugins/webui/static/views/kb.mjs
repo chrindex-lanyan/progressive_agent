@@ -91,7 +91,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   let incidentFilters = {relation_type:null, direction:'all'};
   let incidentCapability = incidentQueryMethod();
   let auditPage = null, auditBusy = false, auditAttempt = null, auditSequence = 0;
-  let auditPageSize = AUDIT_DEFAULT_PAGE_SIZE, auditStatus = '', auditMessage = '尚未读取审计元数据。';
+  let auditPageSize = AUDIT_DEFAULT_PAGE_SIZE, auditStatus = '', auditMessage = '—';
   let auditDetail = null, auditDetailBusy = false, auditDetailSequence = 0, auditDetailStatus = '';
   let auditCapabilitySignature = (state.capabilities?.has?.(KB_AUDIT_QUERY) ? '1' : '0')
     + ':' + (state.capabilities?.has?.(KB_AUDIT_GET) ? '1' : '0')
@@ -497,7 +497,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   }
   function renderSummary() {
     setHidden('settings-kb-summary', !summary && busy === 'load');
-    if (!summary) { setText('settings-kb-summary', '尚未读取。'); return; }
+    if (!summary) { setText('settings-kb-summary', '—'); return; }
     const c = plain(summary.counts) ? summary.counts : {};
     const u = plain(summary.usage) ? summary.usage : {};
     setText('settings-kb-summary', '范围：' + scope + ' · schema ' + text(summary.schema_version, '?')
@@ -1805,7 +1805,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
         + (ev.excerpt ? ' · excerpt ' + clipped(text(ev.excerpt), 300) : '');
     });
   }
-  function clearIncidentProjection(message = '尚未选择当前上下文中的条目。') {
+  function clearIncidentProjection(message = '—') {
     const section = $('settings-kb-incidents');
     const listNode = $('settings-kb-relations');
     if (section) {
@@ -1831,7 +1831,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     if (state.capabilities?.has?.(KB_RELATION_QUERY)) return KB_RELATION_QUERY;
     return state.capabilities?.has?.(KB_INCIDENT_QUERY) ? KB_INCIDENT_QUERY : null;
   }
-  function resetIncidentPager(message = '尚未选择当前上下文中的条目。') {
+  function resetIncidentPager(message = '—') {
     incidentPageSequence++;
     incidentPageBusy = false;
     incidentPage = null;
@@ -1845,7 +1845,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   function incidentPageInfoText() {
     if (incidentMode !== 'paged') return '当前显示 kb.item.get 快照；读取分页关系以获取精确 total。';
     if (!incidentPage) {
-      return incidentPageBusy ? '正在读取分页关系…' : '尚未读取分页关系。';
+      return incidentPageBusy ? '加载中…' : '—';
     }
     if (incidentPage.total === 0) return '共 0 条 · 当前页 0 条';
     if (incidentPage.offset >= incidentPage.total) {
@@ -2109,7 +2109,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     const page = incidentPage;
     if (!page) {
       const busy = incidentPageBusy;
-      const text = busy ? '正在读取分页关系…' : (incidentPageStatus || '尚未读取分页关系。');
+      const text = busy ? '正在读取分页关系…' : (incidentPageStatus || '—');
       setState(0, null, null, null, 'degraded', text,
         !busy && incidentPageStatus ? incidentPageStatus : '');
       return;
@@ -2166,7 +2166,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       listNode.append(el(document, 'li', 'empty', '当前页超出范围；请上一页或刷新。'));
     } else if (!returned) {
       summary = '分页来源 ' + KB_INCIDENT_QUERY + ' · 当前页为空 · 共 ' + page.total + ' 条；没有自动跳页。';
-      listNode.append(el(document, 'li', 'empty', '当前页为空。'));
+      listNode.append(el(document, 'li', 'empty', '[空]'));
     }
     if (page.source === KB_RELATION_QUERY) {
       summary = '当前筛选共 ' + page.total + ' 条关系，本页 ' + returned + ' 条；逻辑入边 '
@@ -2617,7 +2617,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       else {
         listNode.replaceChildren();
         listNode.append(el(document, 'li', 'empty',
-          auditBusy ? '正在读取审计元数据…' : (auditMessage || '尚未读取审计元数据。')));
+          auditBusy ? '正在读取审计元数据…' : (auditMessage || '—')));
       }
     }
     setText('settings-kb-audit-summary', auditPage
@@ -2673,7 +2673,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       returned:result.audits.length, audits:result.audits,
       itemId:expected.itemId, action:expected.action, actor:expected.actor, sessionId:expected.sessionId};
   }
-  function resetAudit(message = '尚未读取审计元数据。', {resetInputs = false} = {}) {
+  function resetAudit(message = '—', {resetInputs = false} = {}) {
     auditSequence++;
     clearAuditDetailState();
     auditPage = null; auditAttempt = null; auditBusy = false;
@@ -2696,7 +2696,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     clearAuditDetailState();
     auditPage = null; auditAttempt = null; auditBusy = false;
     auditStatus = '';
-    auditMessage = '过滤条件已变更；下一次读取从 offset 0 开始（不会自动查询，也不做本地过滤）。';
+    auditMessage = '过滤条件已变更，下次读取从首页开始。';
     renderAudit();
     return true;
   }
@@ -2718,7 +2718,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       clearAuditDetailState();
       auditPage = null; auditAttempt = null;
       auditStatus = '';
-      auditMessage = '每页条数已改为 ' + next + '；下一次读取从 offset 0 开始（不会自动查询）。';
+      auditMessage = '每页 ' + next + ' 条，下次读取从首页开始。';
     }
     renderAudit();
     return true;
@@ -2837,7 +2837,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     renderIncidents();
     const revisions = $('settings-kb-revisions'); if (revisions) {
       revisions.replaceChildren();
-      if (!list(selected.revisions).length) revisions.append(el(document, 'li', 'empty', '无修订记录（或未读取）。'));
+      if (!list(selected.revisions).length) revisions.append(el(document, 'li', 'empty', '[空]'));
       for (const rev of list(selected.revisions)) {
         const li = el(document, 'li', 'card');
         li.append(el(document, 'strong', '', 'rev ' + text(rev.seq) + ' · ' + text(rev.change_summary)));
@@ -2968,7 +2968,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       if (svgHost) svgHost.replaceChildren();
       if (nodesHost) nodesHost.replaceChildren();
       if (edgesHost) edgesHost.replaceChildren();
-      setText('settings-kb-graph-meta', selected ? '尚未读取该条目的关系图；请显式打开或刷新。' : '先选择条目，再打开只读关系图。');
+      setText('settings-kb-graph-meta', selected ? '点击刷新加载关系图' : '请先选择条目');
       return;
     }
     const visibleEdges = graphFilteredEdges(graph);
@@ -3101,7 +3101,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     const types = GRAPH_TYPES.filter(type => graphTypes.has(type));
     const request = ++graphSequence; graphBinding = context;
     graphBusy = true; graph = null; graphStatusMessage = '';
-    renderGraph(); setGraphStatus('正在读取关系图（只读）… 不会自动重试。');
+    renderGraph(); setGraphStatus('加载中…');
     try {
       const result = await rpc.call(method, {scope:expectedScope,item_id:itemId,depth,
         ...(method === KB_GRAPH ? {relation_types:types} : {})});
@@ -3773,7 +3773,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   function mergeRowHost(host, values, render) {
     if (!host) return;
     host.replaceChildren();
-    if (!values.length) { host.append(el(document, 'li', 'empty', '无记录。')); return; }
+    if (!values.length) { host.append(el(document, 'li', 'empty', '[空]')); return; }
     for (const value of values.slice(0, MERGE_MAX_ROWS)) host.append(render(value));
     if (values.length > MERGE_MAX_ROWS) {
       host.append(el(document, 'li', 'empty', '显示前 ' + MERGE_MAX_ROWS + ' 条，共 ' + values.length + ' 条；完整数据以 Core job.get 为准。'));
@@ -3894,13 +3894,13 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
         + ' · active ' + text(counts.items, '?') + ' · categories ' + text(counts.categories, '?')
         + ' · tags ' + text(counts.tags, '?') + ' · evidence ' + text(counts.evidence, '?')
         + ' · relations ' + text(counts.relations, '?') + ' · excluded drafts ' + text(excluded.drafts, '?')
-        + ' / proposals ' + text(excluded.pending_proposals, '?') + ' · busy ' + (busyValue.busy ? '是' : '否')
+        + ' / 提案 ' + text(excluded.pending_proposals, '?') + (busyValue.busy ? ' · 忙碌' : '')
         + '（主会话 ' + text(busyValue.active_runs, '?') + '，待处理输入 ' + text(busyValue.unconsumed_inputs, '?')
         + '，成员 ' + text(busyValue.active_members, '?') + '，派发 ' + text(busyValue.active_dispatches, '?')
         + '，后台作业 ' + text(busyValue.active_jobs, '?') + '；生成和应用计划时重新检查） · capacity '
         + text(capacity.used_bytes, '?') + '/' + text(capacity.limit_bytes, '?') + ' 字节 ('
         + percentage(capacity.percent) + ')' + actionText);
-    } else setText('settings-kb-merge-preview-meta', '尚未 preview active workspace。');
+    } else setText('settings-kb-merge-preview-meta', '—');
     if (mergePlan) {
       const target = plain(mergePlan.target_snapshot) ? mergePlan.target_snapshot : {};
       const actionText = updateEnabled ? ' · ' + mergeActionCountText(mergePlan) : '';
@@ -3910,7 +3910,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
         + ' · units ' + list(mergePlan.units).length + ' · mappings ' + list(mergePlan.mappings).length
         + ' · conflicts ' + list(mergePlan.conflicts).length + actionText + ' · target counts '
         + text(target.counts?.items, '?') + ' items / ' + text(target.counts?.relations, '?') + ' relations');
-    } else setText('settings-kb-merge-plan-meta', mergeJob ? '当前为已读取 job；计划摘要仅由 plan 响应生成。' : '尚未生成 plan。');
+    } else setText('settings-kb-merge-plan-meta', mergeJob ? '—（已加载任务）' : '—');
     if (job) {
       setText('settings-kb-merge-job-meta', 'job_id ' + job.id + ' · status ' + job.status + ' · revision ' + job.revision
         + ' · plan_digest ' + mergeDigestText(job.plan_digest) + ' · source_digest ' + mergeDigestText(job.source_digest)
@@ -3919,7 +3919,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
         + ' · error ' + text(job.error?.code, '无')
         + (mergeApplyUncertain ? ' · 应用结果未知：禁止自动重发/取消，请按对账屏障 list→get 原 job。' : '')
         + (mergeJobReloadRequired ? ' · 任务已变化：需对账原 job。' : ''));
-    } else setText('settings-kb-merge-job-meta', mergeBarrier ? mergeBarrierText() : '尚未选择 merge job。');
+    } else setText('settings-kb-merge-job-meta', mergeBarrier ? mergeBarrierText() : '—');
     if (mergeBarrier && job) setText('settings-kb-merge-job-meta', ($('settings-kb-merge-job-meta')?.textContent || '') + ' · ' + mergeBarrierText());
     const conflicts = list(mergePlan?.conflicts ?? job?.conflicts
       ?? (updateEnabled ? mergePreview?.conflicts : []));
@@ -3957,7 +3957,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     const jobsHost = $('settings-kb-merge-jobs');
     if (jobsHost) {
       jobsHost.replaceChildren();
-      if (!mergeJobs.length) jobsHost.append(el(document, 'li', 'empty', '尚未读取任务列表；list 不自动轮询。'));
+      if (!mergeJobs.length) jobsHost.append(el(document, 'li', 'empty', '[空]'));
       for (const summary of mergeJobs) {
         const li = el(document, 'li', 'card settings-kb-merge-job');
         const head = el(document, 'div', 'settings-kb-merge-job-head');
@@ -4119,7 +4119,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
       const button=$('settings-kb-organization-'+name);if(button)button.disabled=off;
     }
     const names={prepared:'已准备',requesting:'正在整理',ready:'正在保存',completed:'新方案待审核',cancelled:'已停止',failed:'失败',interrupted:'已中断'};
-    setText('settings-kb-organization-status',data.message||'尚未发起整理或读取记录。');
+    setText('settings-kb-organization-status',data.message||'—');
     const row=data.record;
     setText('settings-kb-organization-record',row?'操作 '+row.operation_id+' · '+names[row.status]+' · 会话 '+row.session_id
       +' · '+row.selection.provider_id+' / '+row.selection.model_id+(row.failure_code?' · '+row.failure_code:'')
@@ -4819,7 +4819,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
     const proposalId = selectedProposal.id, expectedRevision = selectedProposal.revision;
     const targetItemId = selectedProposal.target_item_id;
     const request = ++reviewSequence;
-    reviewBusy = 'reject'; renderReview(); setStatus('正在拒绝提案… 不会修改 active 条目。');
+    reviewBusy = 'reject'; renderReview(); setStatus('正在拒绝提案…');
     try {
       const result = await rpc.call('kb.proposal.reject', {scope:expectedScope, proposal_id:proposalId,
         reason, expected_revision:expectedRevision});
@@ -5778,7 +5778,7 @@ export function createKbView(state, {rpc, onStatus = (value, kind) => status('se
   $('settings-kb-merge-refresh') && ($('settings-kb-merge-refresh').onclick = () => void refreshMergeJobs());
   $('settings-kb-merge-refresh-job') && ($('settings-kb-merge-refresh-job').onclick = () => {
     if (mergeJob) void selectMergeJob(mergeJob.id);
-    else setMergeStatus('尚未选择 merge job。', 'is-error');
+    else setMergeStatus('请先选择合并任务', 'is-error');
   });
   $('settings-kb-merge-apply') && ($('settings-kb-merge-apply').onclick = () => void applyMerge());
   $('settings-kb-merge-candidate-apply') && ($('settings-kb-merge-candidate-apply').onclick = () => void applyCandidates());
@@ -6124,7 +6124,7 @@ export function createKbExportView(state, {rpc, getScope = () => 'workspace',
   function clear() {
     invalidate();
     render();
-    setStatus('已清除当前导出状态；未向 Core 发送请求，也不会自动重试。', '');
+    setStatus('已清除本地导出状态', '');
   }
   function setText(id, value) { const node = $(id); if (node) node.textContent = text(value); }
   function setHidden(id, hidden) { const node = $(id); if (node) node.hidden = !!hidden; }
@@ -6133,12 +6133,12 @@ export function createKbExportView(state, {rpc, getScope = () => 'workspace',
   }
   function renderOptions() {
     if (!options) {
-      setText('settings-kb-export-options-meta', '尚未读取导出选项。');
+      setText('settings-kb-export-options-meta', '—');
       setText('settings-kb-export-options-notice', '');
       return;
     }
     setText('settings-kb-export-options-meta',
-      '临时：是 · 非完整备份：是 · 敏感原文：是 · 归档上限 ' + options.max_archive_bytes
+      '临时 · 含原文（非完整备份） · 上限 ' + options.max_archive_bytes
       + ' bytes · 解压上限 ' + options.max_expanded_bytes + ' bytes · TTL ' + options.settings.ttl_seconds
       + 's · 并发 ' + options.settings.max_concurrent + ' · 最大缓存导出 '
       + options.settings.max_cached_exports + ' · 缓存字节 ' + options.settings.max_cache_bytes
@@ -6149,21 +6149,21 @@ export function createKbExportView(state, {rpc, getScope = () => 'workspace',
     const scope = scopeNow();
     setText('settings-kb-export-scope', '当前范围：' + scope + '（仅此 scope，不跨 workspace）');
     if (!context) {
-      setText('settings-kb-export-meta', '尚未开始导出。');
+      setText('settings-kb-export-meta', '—');
       setText('settings-kb-export-archive', '');
       setHidden('settings-kb-export-warning', true);
       return;
     }
     setText('settings-kb-export-meta', 'export_id：' + context.export_id + ' · operation_id：'
       + context.operation_id + ' · scope：' + context.scope + ' · state：' + context.state
-      + ' · 临时：是 · 非完整备份：是 · 敏感原文：是');
+      + ' · 临时 · 含原文（非完整备份）');
     if (context.state === 'ready' && context.archive) {
       setText('settings-kb-export-archive', 'filename：' + context.filename + ' · sha256：'
         + context.archive.sha256 + ' · bytes：' + context.archive.bytes + ' · expires_at：'
         + (formatLocalTime(context.expires_at) ?? '不可得') + ' · format：' + context.format
         + ' · counts：' + JSON.stringify(context.counts));
       setHidden('settings-kb-export-warning', false);
-      setText('settings-kb-export-warning', '归档是临时敏感数据：不是完整备份，过期或 Core 重启后失效；本页不会自动上传、自动重试或自动下载。');
+      setText('settings-kb-export-warning', '临时归档含敏感原文（非完整备份），过期或重启 Core 后失效。');
     } else {
       setText('settings-kb-export-archive', '');
       setHidden('settings-kb-export-warning', true);
@@ -6248,7 +6248,7 @@ export function createKbExportView(state, {rpc, getScope = () => 'workspace',
     // never cancel or overwrite the server-side old task. Keep options.
     if (context) { context = null; render(); }
     const request = ++sequence;
-    busy = 'start'; render(); setStatus('正在开始新导出… 不会自动轮询或自动重试，也不会取消服务端旧任务。');
+    busy = 'start'; render(); setStatus('正在启动导出…');
     try {
       const result = await rpc.call('kb.export', {scope:expectedScope, confirm:true, operation_id:operation});
       if (!current(request, expectedScope, expectedSession)) return false;
@@ -6256,7 +6256,7 @@ export function createKbExportView(state, {rpc, getScope = () => 'workspace',
       context = {...started, sessionId:expectedSession};
       render();
       setStatus(started.state === 'ready' ? '导出已就绪；请显式下载归档。'
-        : '导出已开始；请显式刷新状态，不会自动轮询。', 'is-ok');
+        : '导出已启动，请手动刷新状态。', 'is-ok');
       return true;
     } catch (error) {
       if (current(request, expectedScope, expectedSession)) {
@@ -6269,7 +6269,7 @@ export function createKbExportView(state, {rpc, getScope = () => 'workspace',
   }
   async function refresh() {
     if (!supported()) { setStatus('Core 未声明 kb.export；未发送状态请求。', 'is-error'); return false; }
-    if (!context) { setStatus('尚未开始导出。', 'is-error'); return false; }
+    if (!context) { setStatus('请先开始导出', 'is-error'); return false; }
     if (busy) return false;
     const expectedScope = scopeNow(), expectedSession = sessionNow(), exportId = context.export_id,
       operation = context.operation_id, request = ++sequence;
@@ -6294,7 +6294,7 @@ export function createKbExportView(state, {rpc, getScope = () => 'workspace',
   }
   async function cancel() {
     if (!supported()) { setStatus('Core 未声明 kb.export；未发送取消请求。', 'is-error'); return false; }
-    if (!context) { setStatus('尚未开始导出。', 'is-error'); return false; }
+    if (!context) { setStatus('请先开始导出', 'is-error'); return false; }
     if (busy) return false;
     if (!CANCELLABLE_STATES.has(context.state)) { setStatus('当前导出状态不允许取消。', 'is-error'); return false; }
     let confirmed = false;
@@ -6303,7 +6303,7 @@ export function createKbExportView(state, {rpc, getScope = () => 'workspace',
     if (!confirmed) { setStatus('已取消取消操作；未发送任何请求。', ''); return false; }
     const expectedScope = scopeNow(), expectedSession = sessionNow(), exportId = context.export_id,
       operation = context.operation_id, request = ++sequence;
-    busy = 'cancel'; render(); setStatus('正在请求取消导出… 不会自动重试。');
+    busy = 'cancel'; render(); setStatus('正在取消导出…');
     try {
       const result = await rpc.call('kb.export.cancel', {scope:expectedScope, export_id:exportId});
       if (!current(request, expectedScope, expectedSession)) return false;
@@ -6334,7 +6334,7 @@ export function createKbExportView(state, {rpc, getScope = () => 'workspace',
     if (options && archive.bytes > options.max_archive_bytes) {
       setStatus('归档大小超过已读取的上限；未下载。', 'is-error'); return false;
     }
-    busy = 'download'; render(); setStatus('正在分页读取归档… 不会自动重试或上传。');
+    busy = 'download'; render(); setStatus('正在下载归档…');
     const parts = [];
     let offset = 0;
     const maxPages = Math.ceil(archive.bytes / KB_EXPORT_LIMIT) + 2;
@@ -6373,7 +6373,7 @@ export function createKbExportView(state, {rpc, getScope = () => 'workspace',
         globalThis.setTimeout?.(() => globalThis.URL?.revokeObjectURL?.(url), 1000);
       }
       render();
-      setStatus('已生成下载：' + filenameValue + '；临时归档不会自动上传。', 'is-ok');
+      setStatus('已导出 ' + filenameValue, 'is-ok');
       return true;
     } catch (error) {
       if (current(request, expectedScope, expectedSession)) {

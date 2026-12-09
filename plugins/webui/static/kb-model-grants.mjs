@@ -64,13 +64,13 @@ export function createKbModelGrants(state,{rpc,onError}) {
       :'新增和修改先保存待审提案，人工审核后生效；删除另需逐次人工确认，授权不能代替确认。执行时还需读取权限，读写权限可分别撤销。';
     $('kb-model-grant-refresh').disabled=!supported()||busy||reading;
     $('kb-model-grant-list').replaceChildren(...selected().map(g=>{
-      const row=el(document,'li','card');row.append(el(document,'strong','',g.scope==='read'?(implicitRead?'历史只读授权 · 不影响当前读取权限':'全局资料 · 只读'):'全局资料 · 写入（需审核）'),el(document,'p','history-reference',`授权 ID：${g.grant_id}`),el(document,'p','hint',`授予时间：${formatLocalTime(g.created_at)??'不可得'}`));
+      const row=el(document,'li','card');row.append(el(document,'strong','',g.scope==='read'?(implicitRead?'历史只读授权 · 不影响当前读取权限':'全局资料 · 只读'):'全局资料 · 写入（需审核）'),el(document,'p','history-reference',`授权 ID：${g.grant_id}`),el(document,'p','hint',formatLocalTime(g.created_at)??'—'));
       const button=el(document,'button','',`撤销主会话${label(g.scope)}授权`);button.type='button';button.disabled=busy||reading||stale;button.dataset.kbModelGrant=g.grant_id;button.dataset.kbModelScope=g.scope;button.onclick=()=>void revoke(g.grant_id);row.append(button);return row;
     }));
     $('kb-model-grant-records').replaceChildren(...events.filter(e=>e.grant.consumer_session_id===state.session?.id).map(e=>{
-      const row=el(document,'li','card');row.append(el(document,'strong','',`${e.action==='granted'?'授予':'撤销'}主会话全局${label(e.grant.scope)} · ${formatLocalTime(e.occurred_at)??'不可得'}`),el(document,'p','history-reference',`授权 ID：${e.grant.grant_id}`),el(document,'p','hint',`操作者：${e.actor}`));return row;
+      const row=el(document,'li','card');row.append(el(document,'strong','',`${e.action==='granted'?'授予':'撤销'}主会话全局${label(e.grant.scope)} · ${formatLocalTime(e.occurred_at)??'—'}`),el(document,'p','history-reference',`授权 ID：${e.grant.grant_id}`),el(document,'p','hint',`操作者：${e.actor}`));return row;
     }));
-    $('kb-model-grant-record-note').textContent='本次登录保留最近 128 条变更，只显示当前主会话；记录不代表当前授权。'+(truncated?'较早记录已超出保留范围。':'')+(stale?'状态待核对，请刷新。':'');
+    $('kb-model-grant-record-note').textContent='最近 128 条（非当前权限）'+(truncated?' · 已截断':'')+(stale?' · 待刷新':'');
   }
   function lifetime() {
     const ctx=context(state),socket=state.connectionEpoch,boundWorkspace=workspace();

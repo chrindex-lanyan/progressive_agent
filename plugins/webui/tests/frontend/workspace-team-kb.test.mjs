@@ -1361,7 +1361,7 @@ test('relation graph fails closed on bad scope/item/depth/arrays/IDs/dangling/li
   for (mode = 0; mode < 8; mode++) {
     f.node('settings-kb-graph-open').onclick();
     for (let i = 0; i < 40 && graphCallModes.length < mode + 1; i++) await new Promise(resolve => setTimeout(resolve, 0));
-    for (let i = 0; i < 40 && f.node('settings-kb-graph-status').textContent.includes('正在读取'); i++) await new Promise(resolve => setTimeout(resolve, 0));
+    for (let i = 0; i < 40 && f.node('settings-kb-graph-status').textContent.includes('加载中'); i++) await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(f.node('settings-kb-graph-svg').childNodes.length, 0, 'mode ' + mode + ' must close the graph; status=' + f.node('settings-kb-graph-status').textContent);
     assert.match(f.node('settings-kb-graph-status').textContent, /失败关闭|已关闭/);
   }

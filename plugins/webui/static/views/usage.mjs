@@ -213,8 +213,8 @@ export function usageWarning(usage) {
   if (Number.isSafeInteger(budget.context_window) && budget.context_window > 0) capacities.push(budget.context_window);
   if (!capacities.length) return null;
   const capacity = Math.min(...capacities);
-  if (remaining <= 0) return {level: 'exhausted', message: '上下文预算已耗尽（估算）。核心可能执行受保护的 L1/L2 自动压缩；也可用“压缩上下文”排队手动压缩，本页不会触发压缩、停止或恢复运行。'};
-  if (remaining / capacity < 0.1) return {level: 'near', message: '上下文预算接近耗尽（估算，剩余 ' + remaining + ' / ' + capacity + ' 词元）。核心可能执行受保护的 L1/L2 自动压缩；也可用“压缩上下文”排队手动压缩，本页不会触发压缩、停止或恢复运行。'};
+  if (remaining <= 0) return {level: 'exhausted', message: '上下文预算已耗尽（估算），可等待自动压缩或执行 /compact。'};
+  if (remaining / capacity < 0.1) return {level: 'near', message: '上下文剩余不足 10%（' + remaining + ' / ' + capacity + ' tok），可执行 /compact。'};
   return null;
 }
 
@@ -378,7 +378,7 @@ export function createUsageView(state) {
     setHidden('usage-inspection', true);
     set('usage-inspection', '');
     if (!session) {
-      set('usage-empty', '选择会话后显示上下文用量。');
+      set('usage-empty', '[空]');
       setHidden('usage-empty', false); setHidden('usage-body', true);
       setHidden('usage-warning', true); setHidden('usage-summary-badge', true);
       set('usage-summary-badge', '');
@@ -386,7 +386,7 @@ export function createUsageView(state) {
       return;
     }
     if (!usage || typeof usage !== 'object' || Array.isArray(usage)) {
-      set('usage-empty', '当前会话尚未返回用量数据；本页不会发起额外请求。');
+      set('usage-empty', '[空]');
       setHidden('usage-empty', false); setHidden('usage-body', true);
       setHidden('usage-warning', true); setHidden('usage-summary-badge', true);
       set('usage-summary-badge', '');
@@ -418,9 +418,9 @@ export function createUsageView(state) {
     const maxOutput = Number.isSafeInteger(budget.max_output_tokens) && budget.max_output_tokens >= 0
       && typeof budget.max_output_source === 'string'
       ? '；最大输出 ' + tokenText(budget.max_output_tokens) + '（' + outputSourceText(budget.max_output_source) + '）' : '';
-    setMetric('usage-source', '预算来源：' + budgetSourceText(budget.context_budget_source)
-      + '；人工输入上限：' + configuredContextBudgetText(budget.configured_context_budget_tokens)
-      + '；上下文窗口：' + contextWindowSourceText(budget.source) + maxOutput + '；剩余上下文预算为估算值。');
+    setMetric('usage-source', '来源 ' + budgetSourceText(budget.context_budget_source)
+      + ' · 上限 ' + configuredContextBudgetText(budget.configured_context_budget_tokens)
+      + ' · 窗口 ' + contextWindowSourceText(budget.source) + maxOutput);
     const candidate = [...(Array.isArray(usage.steps) ? usage.steps : [])].reverse().find(step =>
       step?.purpose === 'main' && step.inspection_candidate?.version === 1 && step.inspection_candidate.advisory_only === true
       && step.inspection_candidate.reason === 'canonical_reasoning_bytes_threshold'
@@ -429,7 +429,7 @@ export function createUsageView(state) {
       && step.inspection_candidate.reasoning_bytes >= step.inspection_candidate.threshold_bytes)?.inspection_candidate;
     if (candidate) {
       setHidden('usage-inspection', false);
-      setMetric('usage-inspection', '最近响应中有推理长度检查提示：' + candidate.reasoning_bytes + ' 字节，达到当时设置的 ' + candidate.threshold_bytes + ' 字节阈值。仅供检查，不代表质量判断；内容保持完整。');
+      setMetric('usage-inspection', '推理文本达到检查阈值：' + candidate.reasoning_bytes + ' / ' + candidate.threshold_bytes + ' B');
     }
     const cumulative = cumulativeView(usage.cumulative);
     setHidden('usage-cumulative', !cumulative.visible);

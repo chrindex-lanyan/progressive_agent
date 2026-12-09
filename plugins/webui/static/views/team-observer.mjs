@@ -267,13 +267,13 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
   function render(dto) {
     for (const list of [history, runs, tools]) list.replaceChildren();
     if (stepPage && !dto.runs.some(run => run.run_id === stepPage.run)) closeSteps();
-    renderRows(history, dto.history.messages, '暂无成员消息。', message => {
-      const item = row((message.role === 'user' ? '用户' : '助手') + ' · ' + (formatLocalTime(message.created_at) ?? '不可得'), []);
+    renderRows(history, dto.history.messages, '[空]', message => {
+      const item = row((message.role === 'user' ? '用户' : '助手') + ' · ' + (formatLocalTime(message.created_at) ?? '—'), []);
       item.append(el(document, 'p', 'team-observer-message', message.content));
       if (message.truncated) item.append(el(document, 'p', 'hint', '正文已截断。'));
       return item;
     });
-    renderRows(runs, dto.runs, '暂无运行记录。', run => {
+    renderRows(runs, dto.runs, '[空]', run => {
       const item = row(stateLabel(run.status), [
         '运行：' + value(run.run_id) + ' · 任务：' + value(run.task_id) + ' · 派发：' + value(run.dispatch_id)
           + (run.dispatch_attempt == null ? '' : ' · 第 ' + count(run.dispatch_attempt) + ' 次任务派发'),
@@ -290,7 +290,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       }
       return item;
     });
-    renderRows(tools, dto.tools, '暂无工具记录。', tool => row(value(tool.name) + ' · ' + stateLabel(tool.status), [
+    renderRows(tools, dto.tools, '[空]', tool => row(value(tool.name) + ' · ' + stateLabel(tool.status), [
       (formatTimeRange(tool.created_at, tool.finished_at) ?? '—') + ' · ' + value(tool.run_id),
     ]));
   }

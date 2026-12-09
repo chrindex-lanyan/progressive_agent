@@ -73,7 +73,7 @@ test('capability and member gating; opening an archived member reads only that m
   assert.equal(f.dialog.open,true); assert.equal(f.get('close').focused,true);
   assert.deepEqual(f.get('member').options.map(item=>item.value),['a','b']);
   f.reads[0].resolve(dto()); await settle();
-  assert.match(f.get('history').textContent,/暂无成员消息/);
+  assert.match(f.get('history').textContent,/\[空\]/);
   let cancelled=false;
   f.dialog.dispatch('cancel',{preventDefault(){cancelled=true;}});
   assert.equal(cancelled,true); assert.equal(f.dialog.open,false); assert.equal(f.entry('a').focused,true);
@@ -234,7 +234,7 @@ test('not found, deleted and denied close with different notices; read errors re
   assert.doesNotMatch(f.get('status').textContent,/PRIVATE/);
   const refreshing=f.get('refresh').onclick(); assert.deepEqual(f.reads[1].params,expected('a'));
   f.reads[1].resolve(dto()); await refreshing;
-  assert.match(f.get('history').textContent,/暂无成员消息/);
+  assert.match(f.get('history').textContent,/\[空\]/);
 });
 
 const activity = (extra={})=>({session_id:'parent',member_id:'a',kind:'run',...extra});

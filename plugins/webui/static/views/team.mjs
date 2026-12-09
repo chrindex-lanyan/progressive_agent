@@ -186,7 +186,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       if (safeRows.length >= RECENT_TOOLS_LIMIT) break;
     }
     if (!safeRows.length) {
-      list.append(el(document, 'li', 'empty', '暂无最近工具记录。'));
+      list.append(el(document, 'li', 'empty', '[空]'));
       return;
     }
     for (const item of safeRows) {
@@ -196,10 +196,10 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       head.append(el(document, 'strong', '', '工具 ' + clipped(text(row.tool_name), 80)));
       head.append(el(document, 'span', 'badge', clipped(text(item.status, '未知'), 80)));
       li.append(head);
-      li.append(el(document, 'p', 'hint', 'member：' + clipped(activityMemberName(row.member_id), 80) + ' · run：' + clipped(text(row.run_id), 96)
-        + ' · step：' + (Number.isSafeInteger(row.step_index) ? row.step_index : '不可得')
-        + ' · effect：' + clipped(text(item.effect, '未知'), 120)));
-      li.append(el(document, 'p', 'hint', 'created：' + (formatLocalTime(item.created) ?? '不可得')));
+      li.append(el(document, 'p', 'hint', clipped(activityMemberName(row.member_id), 80) + ' · ' + clipped(text(row.run_id), 96)
+        + ' · 步 ' + (Number.isSafeInteger(row.step_index) ? row.step_index : '—')
+        + ' · ' + clipped(text(item.effect, '—'), 120)));
+      li.append(el(document, 'p', 'hint', formatLocalTime(item.created) ?? '—'));
       list.append(li);
     }
   }
@@ -242,14 +242,9 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     return ({completed:'完成',failed:'失败',stopped:'已停止',orphaned:'失联（孤儿）'})[value] ?? text(value, '未知');
   }
   function completionNoticeMeta(row) {
-    if (!plain(row) || !Object.hasOwn(row, 'notice_input_id')) {
-      return {id:null, text:'通知入队：不可得（旧 Core 未提供派生 notice_input_id；不推断原因；字段缺失不表示 completion 缺失）。'};
-    }
-    if (row.notice_input_id === null || row.notice_input_id === undefined) {
-      return {id:null, text:'通知入队：NULL（未登记通知输入；不推断 manual/stopped/orphaned/旧记录等原因，也不表示 completion 缺失）。'};
-    }
-    return {id:row.notice_input_id, text:'通知入队登记 notice_input_id=' + text(row.notice_input_id)
-      + '（仅证明通知已保存并排队；不代表已注入、已消费或服务商已执行；完整来源由 Core 的执行权限模块验证）。'};
+    if (!plain(row) || !Object.hasOwn(row, 'notice_input_id')) return {id:null, text:'通知：—'};
+    if (row.notice_input_id === null || row.notice_input_id === undefined) return {id:null, text:'通知：未登记'};
+    return {id:row.notice_input_id, text:'通知 ' + text(row.notice_input_id)};
   }
   function assignmentValueLabel(value) {
     return value === 'auto' ? 'auto' : value === 'manual' ? 'manual' : '不可识别';
@@ -258,7 +253,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const list = $('settings-team-members'); if (!list) return;
     list.replaceChildren();
     const leader = data?.leader;
-    setText('settings-team-leader', leader ? '负责人：' + leader.name + ' · ' + leader.id : (data?.team ? '负责人：不可得' : '尚无团队；创建成员会按需建立团队并指定负责人。'));
+    setText('settings-team-leader', leader ? '负责人：' + leader.name + ' · ' + leader.id : (data?.team ? '负责人：—' : '[空]'));
     observationEntries = members().some(observable);
     for (const member of members()) {
       const li = el(document, 'li', 'card settings-team-member');
@@ -305,8 +300,8 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   function renderMessages() {
     const list = $('settings-team-messages'); if (!list) return;
     list.replaceChildren();
-    if (messagesError) { list.append(el(document, 'li', 'empty', '团队消息列表读取失败：' + messagesError + '；不会自动重试，团队其他状态仍可用。')); return; }
-    if (!messages.length) { list.append(el(document, 'li', 'empty', '暂无团队消息。')); return; }
+    if (messagesError) { list.append(el(document, 'li', 'empty', '消息读取失败：' + messagesError)); return; }
+    if (!messages.length) { list.append(el(document, 'li', 'empty', '[空]')); return; }
     for (const message of messages.slice(-100).reverse()) {
       const li = el(document, 'li', 'card settings-team-message');
       const senderMember = message.sender_member_id ? messageMember(message.sender_member_id) : null;
@@ -318,19 +313,16 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       li.setAttribute('data-message-direction', !message.recipient_member_id ? 'external'
         : leaderDirected ? 'leader-directed' : workerDirected ? 'worker-directed' : 'other');
       const route = (message.sender_member_id ? memberName(message.sender_member_id) : '操作者/外部')
-        + ' → ' + (message.recipient_member_id ? memberName(message.recipient_member_id) : '团队/外部（不唤醒）');
+        + ' → ' + (message.recipient_member_id ? memberName(message.recipient_member_id) : '团队/外部');
       const head = el(document, 'p', 'hint');
       head.append(el(document, 'span', 'badge' + (leaderDirected ? ' source' : ''), leaderDirected ? '发给负责人' : workerDirected ? '发给成员' : '团队消息'));
-      head.append(document.createTextNode(' ' + route + ' · ' + text(message.role) + ' · ' + (formatLocalTime(message.created_at) ?? '不可得')));
+      head.append(document.createTextNode(' ' + route + ' · ' + text(message.role) + ' · ' + (formatLocalTime(message.created_at) ?? '—')));
       li.append(head);
       li.append(el(document, 'p', '', message.content));
-      if (message.status === 'delivered') li.append(el(document, 'p', 'hint', '已收（不代表已处理）'));
+      if (message.status === 'delivered') li.append(el(document, 'p', 'hint', '已送达'));
       if (message.injected_at) li.append(el(document, 'p', 'hint', '已注入：' + (formatLocalTime(message.injected_at) ?? message.injected_at)));
       if (message.consumed_by) li.append(el(document, 'p', 'hint', '消费步骤：' + message.consumed_by));
       if (message.run_id) li.append(el(document, 'p', 'hint', '成员运行：' + message.run_id));
-      if (!message.recipient_member_id) {
-        li.append(el(document, 'p', 'hint', '团队/外部消息：不加入负责人的输入队列，也不唤醒负责人。'));
-      }
       list.append(li);
     }
   }
@@ -340,13 +332,14 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     head.append(el(document, 'strong', '', completionStateLabel(row.status)));
     head.append(el(document, 'span', 'badge', text(row.status)));
     li.append(head);
-    li.append(el(document, 'p', 'hint', 'member：' + memberName(row.member_id) + ' · run：' + text(row.run_id)
-      + ' · task：' + text(row.task_id, '无') + ' · created：' + (formatLocalTime(row.created_at) ?? '不可得')));
+    li.append(el(document, 'p', 'hint', memberName(row.member_id) + ' · ' + text(row.run_id)
+      + (row.task_id ? ' · ' + text(row.task_id) : '') + ' · ' + (formatLocalTime(row.created_at) ?? '—')));
     const notice = completionNoticeMeta(row);
     if (notice.id) li.setAttribute('data-notice-input-id', notice.id);
-    li.append(el(document, 'p', 'hint settings-team-completion-notice', notice.text));
+    const noticeNode = el(document, 'p', 'hint settings-team-completion-notice', notice.text);
+    if (notice.id) noticeNode.title = '已入队通知 ID（只读）';
+    li.append(noticeNode);
     li.append(el(document, 'p', 'settings-team-activity-summary', clipped(text(row.summary), 2000)));
-    li.append(el(document, 'p', 'hint settings-team-completion-readonly', '完成记录只读；本页不派发、不唤醒、不重试，也不把 notice_input_id 当作注入/消费/Provider 执行证明。'));
     if (row.error_kind || row.error_code) {
       li.append(el(document, 'p', 'hint', 'error kind：' + text(row.error_kind, '无') + ' · code：' + text(row.error_code, '无')));
     }
@@ -374,11 +367,8 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const ready = completionReadReady() || toolsEnabled();
     details.hidden = !ready;
     if (!ready) return;
-    setText('settings-team-activity-note', '只读：team.get.activity 快照 + team.completion.list（' + COMPLETION_LIMIT
-      + ' 条上限）。auto_dispatch=' + (autoDispatchReady() ? 'true' : 'false')
-      + (autoDispatchReady() ? '；auto 是否执行由 Core coordinator 决定。' : '；runtime/coordinator 不可用，历史/活动仍可读，但不会立即自动执行。'));
-    const activityStatus = activityError ? 'team.get.activity 缺失或不符合合同；自动活动子区已隐藏，基础团队页仍可用。'
-      : activity ? 'team.get.activity 快照已读取。' : 'team.get 未提供 activity 快照；自动活动区不可得，completion 仍可独立读取。';
+    setText('settings-team-activity-note', '自动派发：' + (autoDispatchReady() ? '已启用' : '未启用'));
+    const activityStatus = activityError ? '活动数据格式异常，已隐藏' : activity ? '' : '未提供活动快照';
     setText('settings-team-activity-status', activityStatus);
     const event = $('settings-team-activity-event');
     if (event) { event.hidden = !activityEventNote; event.textContent = activityEventNote; }
@@ -434,22 +424,21 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       }
       if (recent) {
         recent.replaceChildren();
-        if (!activity.recent_completions.length) recent.append(el(document, 'li', 'empty', '暂无 recent completion。'));
+        if (!activity.recent_completions.length) recent.append(el(document, 'li', 'empty', '[空]'));
         for (const row of activity.recent_completions) recent.append(completionCard(row));
       }
     }
-    setText('settings-team-completion-meta', 'team.completion.list 只读；固定 limit=' + COMPLETION_LIMIT + '，无分页/轮询。');
+    setText('settings-team-completion-meta', '');
     const completionStatus = $('settings-team-completion-status');
     const list = $('settings-team-completion-list');
     if (completionStatus) {
       completionStatus.textContent = completionBusy
-        ? '正在只读读取 team.completion.list… 不写、不重试。'
+        ? '加载中…'
         : completionError
-        ? completionError + (completionRows.length ? '；保留上次成功数据，可能过期；不会自动重试。' : '；不会自动重试。')
+        ? completionError + (completionRows.length ? '（显示上次记录）' : '')
         : completionLoaded
-          ? '已读取 ' + completionRows.length + ' 条完成记录（只读，最多 ' + COMPLETION_LIMIT + ' 条）。'
-            + (completionStale ? '可能已有新记录，点击刷新。' : '')
-          : '尚未读取完整完成记录；点击按钮按当前会话只读读取。';
+          ? '共 ' + completionRows.length + ' 条' + (completionStale ? ' · 有新记录，请刷新' : '')
+          : '';
       completionStatus.className = 'status' + (completionError ? ' is-error' : completionLoaded ? ' is-ok' : '');
     }
     if (list) {
@@ -457,11 +446,11 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       if (completionError) {
         if (completionRows.length) {
           for (const row of completionRows) list.append(completionCard(row, 'settings-team-completion is-stale'));
-        } else list.append(el(document, 'li', 'empty', 'completion 读取失败；没有本地猜测或自动重试。'));
+        } else list.append(el(document, 'li', 'empty', '读取失败'));
       } else if (!completionLoaded) {
-        list.append(el(document, 'li', 'empty', '尚未读取完整完成记录。'));
+        list.append(el(document, 'li', 'empty', '[空]'));
       } else if (!completionRows.length) {
-        list.append(el(document, 'li', 'empty', '当前没有持久 completion；读取成功不代表 auto 可用。'));
+        list.append(el(document, 'li', 'empty', '[空]'));
       } else {
         for (const row of completionRows) list.append(completionCard(row));
       }
@@ -476,7 +465,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const list = $('settings-team-tasks'); if (!list) return;
     const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
     list.replaceChildren();
-    if (!tasks.length) list.append(el(document, 'li', 'empty', '暂无团队任务。'));
+    if (!tasks.length) list.append(el(document, 'li', 'empty', '[空]'));
     for (const task of tasks) {
       const li = el(document, 'li', 'card settings-team-task');
       li.dataset.taskId = task.id;
@@ -512,11 +501,11 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const entries = Array.isArray(data?.board?.entries) ? data.board.entries : [];
     const locks = Array.isArray(data?.board?.locks) ? data.board.locks : [];
     const nextKey = data?.board?.next_key;
-    if (!entries.length && !locks.length && nextKey !== '') list.append(el(document, 'li', 'empty', '黑板为空。'));
+    if (!entries.length && !locks.length && nextKey !== '') list.append(el(document, 'li', 'empty', '[空]'));
     for (const entry of entries) {
       const li = el(document, 'li', 'card settings-team-board-entry');
       li.append(el(document, 'strong', '', entry.key));
-      li.append(el(document, 'p', 'hint', 'revision ' + entry.revision + ' · ' + (formatLocalTime(entry.updated_at) ?? '不可得')));
+      li.append(el(document, 'p', 'hint', 'v' + entry.revision + ' · ' + (formatLocalTime(entry.updated_at) ?? '—')));
       if (entry.text) li.append(el(document, 'p', '', entry.text));
       if (entry.relative_link) li.append(el(document, 'p', 'hint', 'link：' + entry.relative_link));
       list.append(li);
@@ -524,7 +513,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     for (const lock of locks) {
       const li = el(document, 'li', 'card settings-team-board-lock');
       li.append(el(document, 'strong', '', '锁：' + lock.key));
-      li.append(el(document, 'p', 'hint', 'owner：' + (lock.owner_member_id ? memberName(lock.owner_member_id) : '未指定') + ' · 到期：' + (formatLocalTime(lock.expires_at) ?? '不可得')));
+      li.append(el(document, 'p', 'hint', (lock.owner_member_id ? memberName(lock.owner_member_id) : '—') + ' · 至 ' + (formatLocalTime(lock.expires_at) ?? '—')));
       list.append(li);
     }
     if ((boardCursors.length > 1 || typeof nextKey === 'string') && state.capabilities?.has?.('team.board.list')) {
@@ -543,7 +532,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   function own(object, key) { return plain(object) && Object.hasOwn(object, key); }
   function renderMetrics() {
     if (!data) {
-      setText('session-team-metrics', busy === 'load' ? '正在读取团队…' : '尚未读取团队');
+      setText('session-team-metrics', busy === 'load' ? '加载中…' : '');
       return;
     }
     const tasks = list(data.tasks);
@@ -612,35 +601,35 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       : savedMessage + (read ? '' : '团队快照刷新失败。'), failure || !read ? 'is-error' : 'is-ok');
     finishAction(action);
   }
-  function capabilityFact(value) { return typeof value === 'boolean' ? (value ? '是' : '否') : '不可得'; }
+  function capabilityFact(value) { return typeof value === 'boolean' ? (value ? '支持' : '未启用') : '—'; }
   function renderCapabilities() {
     const caps = data?.capabilities;
-    if (!caps) { setText('settings-team-capabilities', '团队状态尚未读取。'); return; }
+    if (!caps) { setText('settings-team-capabilities', '—'); return; }
     const toolLoop = toolsEnabled();
     const proposalStatus = teamMemberKbProposalStatus(state, data);
     const completionWakeStatus = teamCompletionWakeStatus(state, data);
     const systemCompletionWake = state.capabilities?.has?.(TEAM_COMPLETION_WAKE_CAPABILITY) === true;
+    const enabled = [];
+    if (caps.single_turn) enabled.push('单轮');
+    if (caps.tools && toolLoop) enabled.push('工具');
+    if (proposalStatus === 'ready' && toolLoop) enabled.push('资料提案');
+    if (caps.auto_dispatch) enabled.push('自动派发');
+    if (caps.await) enabled.push('等待');
+    if (caps.auto_wake) enabled.push('自动唤醒');
+    if (completionWakeStatus === 'ready') enabled.push('完成通知唤醒');
+    const warns = [];
+    if (caps.tools === true && !toolLoop) warns.push('工具能力门未就绪');
+    if (proposalStatus === 'mismatch') warns.push('资料提案状态不一致');
+    if (completionWakeStatus === 'mismatch') warns.push(`完成唤醒不一致(${capabilityFact(systemCompletionWake)}/${capabilityFact(caps.completion_wake)})`);
     setText('settings-team-capabilities',
-      'Core 声明：单轮 ' + capabilityFact(caps.single_turn) + ' · 工具 ' + capabilityFact(caps.tools)
-      + (caps.tools === true ? (toolLoop ? '（仅展示运行记录）' : '（前端能力门未同时满足，不声明可用）') : '')
-      + ' · KB 待审核提案 ' + (proposalStatus === 'ready' && toolLoop ? '是（仅 pending_review；active 知识不变；无成员审批工具）' : proposalStatus === 'mismatch' ? '能力状态不一致（不声称可创建提案）' : toolLoop ? '否（保留只读 KB 工具，不声称可创建提案）' : '否（工具未就绪；不声称可创建提案）')
-      + ' · 自动派发 ' + capabilityFact(caps.auto_dispatch) + ' · await ' + capabilityFact(caps.await)
-      + ' · 自动唤醒 ' + capabilityFact(caps.auto_wake)
-      + '（通用 auto_wake；完成通知是独立窄 v1，不改变该语义）'
-      + ' · 完成通知唤醒 ' + (completionWakeStatus === 'ready' ? '是' : completionWakeStatus === 'mismatch' ? '能力状态不一致' : '否')
-      + (completionWakeStatus === 'ready'
-        ? '（仅自动派发的 completed/failed 终态通知；不保证 runtime 激活或立即执行，也不保证 Provider 执行；与通用 auto_wake 独立）'
-        : completionWakeStatus === 'mismatch'
-          ? '（system.info=' + capabilityFact(systemCompletionWake) + ' · team.get=' + capabilityFact(caps.completion_wake)
-            + '；不声称完成通知唤醒）'
-          : '（旧 Core/未声明；不声称完成通知唤醒）')
-      + '。本页仅供观察。');
+      (enabled.length ? '已启用：' + enabled.join(' · ') : '无已启用能力')
+      + (warns.length ? ' ｜ 异常：' + warns.join('、') : ''));
   }
   function render() {
     renderedReadOnly = readOnly();
     renderMetrics();
     const id = state.session?.id ?? null;
-    setText('settings-team-session', id ? '会话：' + id + (renderedReadOnly ? ' · 只读' : '') : '尚未选择会话；选择会话后才能读取团队。');
+    setText('settings-team-session', id ? id + (renderedReadOnly ? ' · 只读' : '') : '—');
     renderMode(); renderMembers(); renderMessages(); renderTasks(); renderActivity(); renderBoard();
     renderCapabilities();
     const historyPages = $('settings-team-board-history-pages');
@@ -716,19 +705,19 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       if (!completionCurrent(request, id)) return false;
       const rows = Array.isArray(result) ? result : null;
       if (!rows || !rows.every(completionValid)) {
-        completionError = 'team.completion.list 响应不符合合同（数组/行校验失败）；未替换当前完成列表，不自动重试。';
+        completionError = '完成记录格式异常';
         completionStale = completionLoaded || completionGeneration !== generation;
         setStatus(completionError, 'is-error');
         return false;
       }
       completionRows = rows; completionLoaded = true; completionError = ''; completionStale = completionGeneration !== generation;
-      setStatus('已读取 ' + rows.length + ' 条 completion（只读；不会派发/唤醒/完成任务）。', 'is-ok');
+      setStatus('已加载 ' + rows.length + ' 条完成记录', 'is-ok');
       return true;
     } catch (error) {
       if (!completionCurrent(request, id)) return false;
       completionError = humanizeError(error).slice(0, 500);
       completionStale = completionLoaded || completionGeneration !== generation;
-      setStatus(completionError + '；保留上次成功 completion 数据（若有），不自动重试。', 'is-error');
+      setStatus(completionError, 'is-error');
       return false;
     } finally {
       if (completionCurrent(request, id)) { completionBusy = false; renderMetrics(); renderActivity(); }
@@ -743,7 +732,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     // An event received after this read starts may require one follow-up read.
     if (!activeAction) activityReloadPending = false;
     busy = 'load'; render();
-    if (!preserveStatus) setStatus('正在读取团队状态… 不会自动重试');
+    if (!preserveStatus) setStatus('加载中…');
     const request = ++sequence;
     try {
       const view = await rpc.call('team.get', boardPagesReady() ? {session_id:id, board_window:true} : {session_id:id});

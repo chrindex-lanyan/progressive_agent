@@ -34,11 +34,11 @@ test('one read-only ordered plan drives bar counts, safe details and reminder me
   assert.deepEqual(calls.map(({method,params})=>[method,params]),[['session.plan.get',{session_id:plan.session_id}]]);
   assert.equal($('task-plan-bar').hidden,false); assert.equal($('task-plan-bar').open,false);
   assert.match($('task-plan-counts').textContent,/待处理 0 · 进行中 0 · 阻塞 1 · 已完成 1/);
-  assert.match($('task-plan-interval').textContent,/600 秒/);assert.match($('task-plan-reminded').textContent,/未记录/);assert.match($('task-plan-checked').textContent,/turn-abc/);
+  assert.match($('task-plan-interval').textContent,/600 秒/);assert.match($('task-plan-reminded').textContent,/—/);assert.match($('task-plan-checked').textContent,/turn-abc/);
   const cards=$('task-plan-items').children,rows=$('task-plan-rows').children;assert.equal(cards.length,2);
   assert.deepEqual(rows.map(row=>row.children[1].textContent),['First',plan.items[0].title]);
-  assert.match(cards[0].textContent,/顺序 1/); assert.match(cards[0].textContent,/First/); assert.match(cards[0].textContent,/完成时间：未记录/);
-  for (const value of ['顺序 2',plan.items[0].title,'详情：blocked <script>alert(1)</script>','阻塞原因：waiting <b>human</b>',
+  assert.match(cards[0].textContent,/#1/); assert.match(cards[0].textContent,/First/); assert.doesNotMatch(cards[0].textContent,/完成时间/);
+  for (const value of ['#2',plan.items[0].title,'blocked <script>alert(1)</script>','阻塞原因：waiting <b>human</b>',
       '等待对象：user / external review','解除条件：approval && access','依赖：node-1']) assert.ok(cards[1].textContent.includes(value),value);
   assert.ok(!descendants($('task-plan-items')).some(n=>['IMG','SCRIPT','B','INPUT','BUTTON'].includes(n.tagName)));
 });
@@ -51,7 +51,7 @@ test('unchanged and changed snapshots preserve mounted rows, focused summary and
   reply(()=>({...plan,items:plan.items.map(i=>({...i,status:'done'}))}));await view.reconcile();
   assert.equal(rows.children[0],first);assert.equal(bar.open,true);assert.equal(toggle.focused,true);assert.equal(rows.scrollTop,24);
   assert.equal(bar.hidden,false);assert.match($('task-plan-counts').textContent,/阻塞 0 · 已完成 2/);
-  reply(()=>({...plan,items:[]}));await view.reconcile();assert.equal(bar.hidden,true);assert.match($('task-plan-status').textContent,/暂无/);
+  reply(()=>({...plan,items:[]}));await view.reconcile();assert.equal(bar.hidden,true);assert.equal($('task-plan-status').textContent,'[空]');
 });
 
 for (const change of ['session','workspace','logout','capability']) test(change+' scope clears the old plan and rejects late reads',async t=>{
@@ -107,11 +107,11 @@ test('stale read errors/mismatched scope preserve last good nodes and explicitly
 });
 
 test('older Core: absent capability never reads; method-not-found is remembered in that scope, additive fields degrade explicitly',async t=>{
-  const {$,state,view,calls,reply}=fixture(t);state.capabilities.clear();await view.reconcile();await view.reconcile();assert.equal(calls.length,0);assert.match($('task-plan-status').textContent,/未提供/);
+  const {$,state,view,calls,reply}=fixture(t);state.capabilities.clear();await view.reconcile();await view.reconcile();assert.equal(calls.length,0);assert.equal($('task-plan-status').textContent,'暂不支持');
   state.capabilities.add('session.plan.get');reply(()=>{throw Object.assign(Error('not found'),{code:-32601});});await view.reconcile();await view.reconcile();assert.equal(calls.length,1);
   state.connectionEpoch++;reply(()=>({session_id:state.session.id,revision:2,items:[{id:'old',title:'老计划',status:'pending'}]}));await view.reconcile();
-  const card=$('task-plan-items').children[0];for(const id of ['task-plan-interval','task-plan-reminded','task-plan-checked'])assert.match($(id).textContent,/不可得（旧 Core）/);
-  assert.match(card.textContent,/顺序 不可得（旧 Core）/);assert.match(card.textContent,/详情：不可得（旧 Core）/);assert.doesNotMatch(card.textContent,/阻塞原因|完成时间/);
+  const card=$('task-plan-items').children[0];for(const id of ['task-plan-interval','task-plan-reminded','task-plan-checked'])assert.match($(id).textContent,/—/);
+  assert.match(card.textContent,/#—/);assert.doesNotMatch(card.textContent,/详情：/);assert.doesNotMatch(card.textContent,/阻塞原因|完成时间/);
 });
 
 test('job_completion is machine context in both transcript and activity, not a user or a team authorization',()=>{

@@ -443,9 +443,7 @@ test('missing auto_wake is shown as unavailable, not false', async t => {
   const view = createTeamView(f.state, {rpc:f.rpc, onStatus:() => {}});
   assert.equal(await view.load(), true);
   const summary = f.node('settings-team-capabilities').textContent;
-  for (const label of ['单轮', '工具', '自动派发', 'await', '自动唤醒']) {
-    assert.match(summary, new RegExp(label + ' 不可得'));
-  }
+  assert.equal(summary, '无已启用能力');
   assert.doesNotMatch(summary, /自动唤醒 否/);
   assert.deepEqual(f.calls.map(call => call.method).sort(), ['team.get','team.message.list']);
 });
@@ -2555,7 +2553,7 @@ test('v10 activity snapshot and explicit completion list are read-only and indep
   assert.match(text, /run-1/);
   assert.match(text, /已停止/);
   assert.match(text, /失联（孤儿）/);
-  assert.match(text, /auto_dispatch=false/);
+  assert.match(text, /自动派发：未启用/);
   assert.equal(setup.f.calls.some(call => call.method === 'team.member.invoke'), false);
   assert.equal(setup.f.calls.some(call => call.method === 'team.task.claim_next'), false);
   setup.completions.push(...teamV10View('session-1').activity.recent_completions);
@@ -2570,8 +2568,8 @@ test('v10 activity snapshot and explicit completion list are read-only and indep
   setup.f.node('settings-team-completion-refresh').onclick();
   for (let i = 0; i < 40 && setup.f.calls.filter(call => call.method === 'team.completion.list').length < 2; i++) await waitTicks(0);
   for (let i = 0; i < 40 && view.isCompletionBusy(); i++) await waitTicks(0);
-  assert.match(setup.f.node('settings-team-completion-list').textContent, /当前没有持久 completion/);
-  assert.match(setup.f.node('settings-team-completion-status').textContent, /已读取 0 条/);
+  assert.equal(setup.f.node('settings-team-completion-list').textContent, '[空]');
+  assert.match(setup.f.node('settings-team-completion-status').textContent, /共 0 条/);
 });
 
 test('team.activity busy pending is consumed while inactive and reactivates only once', async t => {
@@ -2684,7 +2682,7 @@ test('activity malformed only hides auto subarea; completion malformed preserves
   setup.view.activity = {members:[]};
   const view = createTeamView(setup.f.state, {rpc:setup.f.rpc, onStatus:(message) => { setup.f.node('settings-team-status').textContent = message; }});
   assert.equal(await view.load(), true);
-  assert.match(setup.f.node('settings-team-activity-status').textContent, /不符合合同/);
+  assert.match(setup.f.node('settings-team-activity-status').textContent, /格式异常/);
   assert.match(setup.f.node('settings-team-activity-dispatches').textContent, /未渲染/);
   assert.match(setup.f.node('settings-team-tasks').textContent, /Auto eligibility/);
   assert.match(setup.f.node('settings-team-members').textContent, /Leader/);
@@ -2692,14 +2690,14 @@ test('activity malformed only hides auto subarea; completion malformed preserves
   setup.view = teamV10View('session-1');
   setup.view.activity.active_dispatches[0].attempt = '1';
   assert.equal(await view.load(), true, 'malformed activity must not fail the base team load');
-  assert.match(setup.f.node('settings-team-activity-status').textContent, /不符合合同/);
+  assert.match(setup.f.node('settings-team-activity-status').textContent, /格式异常/);
   assert.match(setup.f.node('settings-team-activity-dispatches').textContent, /未渲染/);
   setup.completions.push(...teamV10View('session-1').activity.recent_completions);
   setup.f.node('settings-team-completion-refresh').onclick();
   for (let i = 0; i < 40 && view.isCompletionBusy(); i++) await waitTicks(0);
   const bad = setup.f.calls.find(call => call.method === 'team.completion.list');
   assert.ok(bad);
-  assert.match(setup.f.node('settings-team-completion-status').textContent, /已读取 3 条/);
+  assert.match(setup.f.node('settings-team-completion-status').textContent, /共 3 条/);
   const preserved = setup.f.node('settings-team-completion-list').textContent;
   const rejectCompletion = async reply => {
     const before = setup.f.calls.filter(call => call.method === 'team.completion.list').length;
@@ -2707,7 +2705,7 @@ test('activity malformed only hides auto subarea; completion malformed preserves
     setup.f.node('settings-team-completion-refresh').onclick();
     for (let i = 0; i < 40 && view.isCompletionBusy(); i++) await waitTicks(0);
     assert.equal(setup.f.calls.filter(call => call.method === 'team.completion.list').length, before + 1, 'malformed reads must not retry');
-    assert.match(setup.f.node('settings-team-completion-status').textContent, /不符合合同/);
+    assert.match(setup.f.node('settings-team-completion-status').textContent, /格式异常/);
     assert.equal(setup.f.node('settings-team-completion-list').textContent, preserved);
   };
   await rejectCompletion({completions:[]});

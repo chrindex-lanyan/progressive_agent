@@ -336,6 +336,7 @@ fn member_row(row: &Row<'_>) -> rusqlite::Result<TeamMember> {
         name: row.get(2)?,
         role: row.get(3)?,
         model_selection,
+        thinking_level: row.get(10)?,
         status: row.get(5)?,
         context: row.get(6)?,
         revision: row.get(7)?,
@@ -368,6 +369,12 @@ fn task_row(row: &Row<'_>) -> rusqlite::Result<TeamTask> {
     let write_scopes = serde_json::from_str(&scopes).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(error))
     })?;
+    let preferred_model_json: Option<String> = row.get(14)?;
+    let preferred_model = preferred_model_json
+        .as_deref()
+        .map(decode_business::<ModelSelection>)
+        .transpose()
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
     Ok(TeamTask {
         id: uuid_column(row, 0)?,
         team_id: uuid_column(row, 1)?,
@@ -376,6 +383,8 @@ fn task_row(row: &Row<'_>) -> rusqlite::Result<TeamTask> {
         status: row.get(4)?,
         assignment_mode: row.get(5)?,
         owner_member_id: optional_uuid_column(row, 6)?,
+        preferred_member_id: optional_uuid_column(row, 13)?,
+        preferred_model,
         blocked_by: Vec::new(),
         write_scopes,
         priority: row.get(8)?,
@@ -393,7 +402,7 @@ fn task_in_team_conn(
 ) -> std::result::Result<Option<TeamTask>, RpcError> {
     let task = conn
         .query_row(
-            "SELECT id,team_id,subject,description,status,assignment_mode,owner_member_id,write_scopes_json,priority,revision,created_at,updated_at,tools
+            "SELECT id,team_id,subject,description,status,assignment_mode,owner_member_id,write_scopes_json,priority,revision,created_at,updated_at,tools,preferred_member_id,preferred_model_json
              FROM team_tasks WHERE id=?1 AND team_id=?2",
             params![task_id.to_string(), team_id.to_string()],
             task_row,
@@ -1260,7 +1269,7 @@ impl Storage {
     ) -> std::result::Result<Option<TeamMember>, RpcError> {
         self.db
             .query_row(
-                "SELECT id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at
+                "SELECT id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at,thinking_level
                  FROM team_members WHERE id=?1 AND team_id=?2",
                 params![member_id.to_string(), team_id.to_string()],
                 member_row,
@@ -1287,7 +1296,7 @@ impl Storage {
         let mut stmt = self
             .db
             .prepare(
-                "SELECT id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at
+                "SELECT id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at,thinking_level
                  FROM team_members WHERE team_id=?1
                  ORDER BY CASE role WHEN 'leader' THEN 0 ELSE 1 END, created_at, rowid",
             )
@@ -1306,6 +1315,25 @@ impl Storage {
         model_selection: Option<&ModelSelection>,
         context: &str,
     ) -> std::result::Result<TeamMember, RpcError> {
+        self.create_member_with_options(
+            session,
+            name,
+            model_selection,
+            None,
+            context,
+            MAX_TEAM_MEMBERS,
+        )
+    }
+
+    pub fn create_member_with_options(
+        &mut self,
+        session: Uuid,
+        name: &str,
+        model_selection: Option<&ModelSelection>,
+        thinking_level: Option<&str>,
+        context: &str,
+        max_active_workers: usize,
+    ) -> std::result::Result<TeamMember, RpcError> {
         if !valid_member_name(name) {
             return Err(RpcError::invalid_params(
                 "member name must be 1..64 trimmed printable bytes and may not be reserved",
@@ -1319,15 +1347,35 @@ impl Storage {
         if let Some(selection) = model_selection {
             validate_selection(selection)?;
         }
+        if let Some(level) = thinking_level
+            && !crate::team::valid_thinking_level(level)
+        {
+            return Err(RpcError::invalid_params(
+                "member thinking_level must be 1..64 trimmed printable bytes",
+            ));
+        }
+        let limit = max_active_workers.clamp(1, MAX_TEAM_MEMBERS);
         self.require_active(session)?;
         let team = self.ensure_team(session)?;
-        if self.members(session)?.len() >= MAX_TEAM_MEMBERS {
-            return Err(RpcError::new(CONFLICT, "team member limit reached"));
-        }
-        if self
-            .members(session)?
+        let existing = self.members(session)?;
+        let active_workers = existing
             .iter()
-            .any(|member| member.name == name)
+            .filter(|member| {
+                member.role == MEMBER_ROLE_MEMBER && member.status == MEMBER_STATUS_ACTIVE
+            })
+            .count();
+        if active_workers >= limit {
+            return Err(
+                RpcError::new(CONFLICT, "team member limit reached").with_data(json!({
+                    "code": "team_member_limit_reached",
+                    "active_workers": active_workers,
+                    "max_team_members": limit,
+                })),
+            );
+        }
+        if existing
+            .iter()
+            .any(|member| member.status == MEMBER_STATUS_ACTIVE && member.name == name)
         {
             return Err(RpcError::new(CONFLICT, "team member name already exists"));
         }
@@ -1339,9 +1387,17 @@ impl Storage {
         let result = (|| {
             let tx = self.db.transaction().map_err(storage_error)?;
             tx.execute(
-                "INSERT INTO team_members(id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at)
-                 VALUES (?1,?2,?3,'member',?4,'active',?5,0,?6,?6)",
-                params![id.to_string(), team.id.to_string(), name, selection_json, context, now],
+                "INSERT INTO team_members(id,team_id,name,role,model_selection_json,thinking_level,status,context,revision,created_at,updated_at)
+                 VALUES (?1,?2,?3,'member',?4,?5,'active',?6,0,?7,?7)",
+                params![
+                    id.to_string(),
+                    team.id.to_string(),
+                    name,
+                    selection_json,
+                    thinking_level,
+                    context,
+                    now
+                ],
             )
             .map_err(storage_error)?;
             tx.execute(
@@ -1354,6 +1410,110 @@ impl Storage {
                 .ok_or_else(|| storage_error(TEAM_SCHEMA))
         })();
         self.business_result(result)
+    }
+
+    /// Archive and cancel an idle child member, freeing its active quota and
+    /// name while preserving its historical messages and runs for read-only
+    /// observation. Busy members are rejected atomically.
+    pub fn archive_idle_member(
+        &mut self,
+        session: Uuid,
+        member_id: Uuid,
+    ) -> std::result::Result<TeamMember, RpcError> {
+        self.require_active(session)?;
+        let team = self.require_team(session)?;
+        let now = now_timestamp();
+        let result = (|| {
+            let tx = self.transaction_immediate().map_err(storage_error)?;
+            let current: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT role,status FROM team_members WHERE id=?1 AND team_id=?2",
+                    params![member_id.to_string(), team.id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(storage_error)?;
+            let Some((role, status)) = current else {
+                return Err(RpcError::new(NOT_FOUND, "team member not found"));
+            };
+            if role == MEMBER_ROLE_LEADER {
+                return Err(
+                    RpcError::new(CONFLICT, "the team leader cannot be archived")
+                        .with_data(json!({"code": "team_leader_protected"})),
+                );
+            }
+            if status == MEMBER_STATUS_STOPPED {
+                return Err(RpcError::new(CONFLICT, "team member is already archived")
+                    .with_data(json!({"code": "team_member_already_archived"})));
+            }
+            let busy: i64 = tx
+                .query_row(
+                    "SELECT (
+                        EXISTS(SELECT 1 FROM team_member_runs
+                               WHERE team_id=?1 AND member_id=?2 AND status='running')
+                        OR EXISTS(SELECT 1 FROM team_task_dispatches
+                                  WHERE team_id=?1 AND member_id=?2 AND status IN ('dispatched','running'))
+                        OR EXISTS(SELECT 1 FROM team_tasks
+                                  WHERE team_id=?1 AND owner_member_id=?2 AND status='in_progress')
+                        OR EXISTS(SELECT 1 FROM team_member_deliveries d
+                                  JOIN team_messages m ON m.id=d.message_id
+                                  WHERE m.team_id=?1 AND m.member_id=?2
+                                    AND m.recipient_member_id=m.member_id
+                                    AND d.run_id IS NULL AND d.injected_at IS NULL)
+                     )",
+                    params![team.id.to_string(), member_id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            if busy != 0 {
+                return Err(RpcError::new(CONFLICT, "cannot archive a busy team member")
+                    .with_data(json!({"code": "team_member_busy", "member_id": member_id})));
+            }
+            tx.execute(
+                "UPDATE team_members SET status='stopped',revision=revision+1,updated_at=?1
+                 WHERE id=?2 AND team_id=?3",
+                params![now, member_id.to_string(), team.id.to_string()],
+            )
+            .map_err(storage_error)?;
+            tx.execute(
+                "UPDATE teams SET revision=revision+1 WHERE id=?1",
+                [team.id.to_string()],
+            )
+            .map_err(storage_error)?;
+            tx.commit().map_err(storage_error)?;
+            self.member_in_team(team.id, member_id)?
+                .ok_or_else(|| storage_error(TEAM_SCHEMA))
+        })();
+        self.business_result(result)
+    }
+
+    /// Snapshot member IDs that are currently busy (running, dispatched, owning
+    /// an in_progress task, or holding a pending undelivered wake message).
+    pub fn busy_member_ids(&self, session: Uuid) -> std::result::Result<BTreeSet<Uuid>, RpcError> {
+        self.get_session(session)?;
+        let Some(team) = self.team(session)? else {
+            return Ok(BTreeSet::new());
+        };
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT member_id FROM team_member_runs WHERE team_id=?1 AND status='running'
+                 UNION
+                 SELECT member_id FROM team_task_dispatches WHERE team_id=?1 AND status IN ('dispatched','running')
+                 UNION
+                 SELECT owner_member_id FROM team_tasks WHERE team_id=?1 AND status='in_progress' AND owner_member_id IS NOT NULL
+                 UNION
+                 SELECT m.member_id FROM team_member_deliveries d
+                 JOIN team_messages m ON m.id=d.message_id
+                 WHERE m.team_id=?1 AND m.member_id IS NOT NULL AND m.recipient_member_id=m.member_id
+                   AND d.run_id IS NULL AND d.injected_at IS NULL",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map([team.id.to_string()], |row| uuid_column(row, 0))
+            .map_err(storage_error)?;
+        rows.collect::<rusqlite::Result<BTreeSet<_>>>()
+            .map_err(storage_error)
     }
 
     pub fn stop_member(
@@ -2422,7 +2582,7 @@ impl Storage {
             let mut stmt = self
                 .db
                 .prepare(
-                    "SELECT id,team_id,subject,description,status,assignment_mode,owner_member_id,write_scopes_json,priority,revision,created_at,updated_at,tools
+                    "SELECT id,team_id,subject,description,status,assignment_mode,owner_member_id,write_scopes_json,priority,revision,created_at,updated_at,tools,preferred_member_id,preferred_model_json
                      FROM team_tasks WHERE team_id=?1 ORDER BY created_at,rowid",
                 )
                 .map_err(storage_error)?;
@@ -2555,6 +2715,55 @@ impl Storage {
                 "clear_blocked_by conflicts with blocked_by",
             ));
         }
+        if save.clear_preferred_member && save.preferred_member_id.is_some() {
+            return Err(RpcError::invalid_params(
+                "clear_preferred_member conflicts with preferred_member_id",
+            ));
+        }
+        if save.clear_preferred_model && save.preferred_model.is_some() {
+            return Err(RpcError::invalid_params(
+                "clear_preferred_model conflicts with preferred_model",
+            ));
+        }
+        if let Some(model) = &save.preferred_model {
+            validate_selection(model)?;
+        }
+        let preferred_member = if save.clear_preferred_member {
+            None
+        } else {
+            match save.preferred_member_id {
+                Some(member_id) => {
+                    if member_id.is_nil() {
+                        return Err(RpcError::invalid_params(
+                            "preferred_member_id must be non-nil",
+                        ));
+                    }
+                    let member = self.member_in_team(team.id, member_id)?.ok_or_else(|| {
+                        RpcError::new(NOT_FOUND, "task preferred member not found")
+                    })?;
+                    if member.role == MEMBER_ROLE_LEADER {
+                        return Err(RpcError::invalid_params(
+                            "preferred_member_id must refer to a child member",
+                        ));
+                    }
+                    Some(member_id)
+                }
+                None => existing.as_ref().and_then(|task| task.preferred_member_id),
+            }
+        };
+        let preferred_model = if save.clear_preferred_model {
+            None
+        } else {
+            save.preferred_model.clone().or_else(|| {
+                existing
+                    .as_ref()
+                    .and_then(|task| task.preferred_model.clone())
+            })
+        };
+        let preferred_model_json = preferred_model
+            .as_ref()
+            .map(|selection| serde_json::to_string(selection).map_err(storage_error))
+            .transpose()?;
         if !save.clear_blocked_by
             && blocked_by.is_empty()
             && let Some(existing) = &existing
@@ -2884,7 +3093,8 @@ impl Storage {
                     .execute(
                         "UPDATE team_tasks SET subject=?1,description=?2,status=?3,
                          assignment_mode=?4,owner_member_id=?5,write_scopes_json=?6,priority=?7,
-                         revision=revision+1,updated_at=?8,tools=?12
+                         revision=revision+1,updated_at=?8,tools=?12,
+                         preferred_member_id=?13,preferred_model_json=?14
                          WHERE id=?9 AND team_id=?10 AND revision=?11",
                         params![
                             save.subject,
@@ -2899,6 +3109,8 @@ impl Storage {
                             team.id.to_string(),
                             i64::try_from(current_revision.unwrap_or(0)).unwrap_or(0),
                             i64::from(tools),
+                            preferred_member.map(|id| id.to_string()),
+                            preferred_model_json,
                         ],
                     )
                     .map_err(storage_error)?;
@@ -2908,8 +3120,9 @@ impl Storage {
             } else {
                 tx.execute(
                     "INSERT INTO team_tasks(id,team_id,subject,description,status,assignment_mode,
-                     owner_member_id,write_scopes_json,priority,revision,created_at,updated_at,tools)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?10,?10,?11)",
+                     owner_member_id,write_scopes_json,priority,revision,created_at,updated_at,tools,
+                     preferred_member_id,preferred_model_json)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?10,?10,?11,?12,?13)",
                     params![
                         requested_id.to_string(),
                         team.id.to_string(),
@@ -2922,6 +3135,8 @@ impl Storage {
                         priority,
                         now,
                         i64::from(tools),
+                        preferred_member.map(|id| id.to_string()),
+                        preferred_model_json,
                     ],
                 )
                 .map_err(storage_error)?;
@@ -3063,6 +3278,8 @@ impl Storage {
                         priority: task.priority,
                         created_at: &task.created_at,
                         owner: owner_ids[index].as_deref(),
+                        preferred_member_id: None,
+                        preferred_model: None,
                         blocked_by: &dependency_refs[index],
                         external_lead_assigned: false,
                         revision: task.revision,
@@ -3075,6 +3292,7 @@ impl Storage {
                 role: crate::team_dispatch::MemberRole::Worker,
                 status: crate::team_dispatch::MemberStatus::Idle,
                 active_run_id: None,
+                model: None,
                 external_lead_assigned: false,
             };
             let Some(candidate) = crate::team_dispatch::next_ready_task(&views, &[member_view])
@@ -7175,9 +7393,10 @@ impl Storage {
         else {
             return Ok(AutoDispatchDecision::default());
         };
-        choices.select(selection_supported, |member| {
-            self.member_history(session, member)
-        })
+        choices.select(
+            &|selection, _thinking, tools| selection_supported(selection, tools),
+            |member| self.member_history(session, member),
+        )
     }
 
     /// Snapshot the next ready task and its ordered idle workers. This read
@@ -7279,6 +7498,10 @@ impl Storage {
             .iter()
             .map(|task| task.owner_member_id.map(|id| id.to_string()))
             .collect();
+        let preferred_member_ids: Vec<Option<String>> = tasks
+            .iter()
+            .map(|task| task.preferred_member_id.map(|id| id.to_string()))
+            .collect();
         let dependency_ids: Vec<Vec<String>> = tasks
             .iter()
             .map(|task| task.blocked_by.iter().map(Uuid::to_string).collect())
@@ -7326,10 +7549,26 @@ impl Storage {
                     priority: task.priority,
                     created_at: &task.created_at,
                     owner: owner_ids[index].as_deref(),
+                    preferred_member_id: preferred_member_ids[index].as_deref(),
+                    preferred_model: task
+                        .preferred_model
+                        .as_ref()
+                        .map(|m| (m.provider_id.as_str(), m.model_id.as_str())),
                     blocked_by: &dependency_refs[index],
                     external_lead_assigned: false,
                     revision: task.revision,
                 }
+            })
+            .collect();
+        let session_selection = self.session_metadata(session)?.selection;
+        let resolved_selections: Vec<Option<ModelSelection>> = members
+            .iter()
+            .map(|member| {
+                member
+                    .model_selection
+                    .clone()
+                    .or_else(|| session_selection.clone())
+                    .or_else(|| default_selection.cloned())
             })
             .collect();
         let member_keys: Vec<String> = members.iter().map(|m| m.id.to_string()).collect();
@@ -7360,11 +7599,15 @@ impl Storage {
                     },
                     status,
                     active_run_id: active_run_ids[index].as_deref(),
+                    model: resolved_selections[index]
+                        .as_ref()
+                        .map(|m| (m.provider_id.as_str(), m.model_id.as_str())),
                     external_lead_assigned: false,
                 }
             })
             .collect();
-        let Some(task_view) = crate::team_dispatch::next_ready_task(&task_views, &member_views)
+        let Some((task_view, eligible_views)) =
+            crate::team_dispatch::next_dispatch(&task_views, &member_views)
         else {
             return Ok(None);
         };
@@ -7373,22 +7616,15 @@ impl Storage {
             .position(|view| view.id == task_view.id)
             .ok_or_else(|| storage_error(TEAM_SCHEMA))?;
         let task = tasks[task_index].clone();
-        let session_selection = self.session_metadata(session)?.selection;
+        let eligible_ids: BTreeSet<&str> = eligible_views.into_iter().map(|v| v.id).collect();
         let workers = members
             .into_iter()
-            .zip(member_views)
-            .filter_map(|(member, view)| {
-                if view.role != crate::team_dispatch::MemberRole::Worker
-                    || view.status != crate::team_dispatch::MemberStatus::Idle
-                    || view.active_run_id.is_some()
-                {
+            .enumerate()
+            .filter_map(|(index, member)| {
+                if !eligible_ids.contains(member_keys[index].as_str()) {
                     return None;
                 }
-                let selection = member
-                    .model_selection
-                    .clone()
-                    .or_else(|| session_selection.clone())
-                    .or_else(|| default_selection.cloned())?;
+                let selection = resolved_selections[index].clone()?;
                 Some((member, selection))
             })
             .collect();
@@ -8549,10 +8785,140 @@ impl Storage {
         name: &str,
         context: &str,
     ) -> std::result::Result<TeamMember, RpcError> {
+        self.create_member_from_main_with_options(
+            session,
+            name,
+            None,
+            None,
+            context,
+            MAX_TEAM_MEMBERS,
+        )
+    }
+
+    pub fn create_member_from_main_with_options(
+        &mut self,
+        session: Uuid,
+        name: &str,
+        model_selection: Option<&ModelSelection>,
+        thinking_level: Option<&str>,
+        context: &str,
+        max_active_workers: usize,
+    ) -> std::result::Result<TeamMember, RpcError> {
         if !self.team_mode(session)? {
             return Err(RpcError::new(CONFLICT, "team mode is disabled"));
         }
-        self.create_member(session, name, None, context)
+        self.create_member_with_options(
+            session,
+            name,
+            model_selection,
+            thinking_level,
+            context,
+            max_active_workers,
+        )
+    }
+
+    pub fn archive_idle_member_from_main(
+        &mut self,
+        session: Uuid,
+        member_id: Uuid,
+    ) -> std::result::Result<TeamMember, RpcError> {
+        if !self.team_mode(session)? {
+            return Err(RpcError::new(CONFLICT, "team mode is disabled"));
+        }
+        self.archive_idle_member(session, member_id)
+    }
+
+    pub fn create_task_from_main(
+        &mut self,
+        session: Uuid,
+        save: &TaskSave,
+    ) -> std::result::Result<TeamTask, RpcError> {
+        if !self.team_mode(session)? {
+            return Err(RpcError::new(CONFLICT, "team mode is disabled"));
+        }
+        if save.id.is_some() {
+            return Err(RpcError::invalid_params(
+                "new team task must not specify id",
+            ));
+        }
+        let queued = TaskSave {
+            id: None,
+            subject: save.subject.clone(),
+            description: save.description.clone(),
+            status: Some("pending".into()),
+            assignment_mode: Some(ASSIGNMENT_MODE_AUTO.into()),
+            tools: Some(true),
+            owner_member_id: None,
+            clear_owner: false,
+            preferred_member_id: save.preferred_member_id,
+            clear_preferred_member: false,
+            preferred_model: save.preferred_model.clone(),
+            clear_preferred_model: false,
+            blocked_by: save.blocked_by.clone(),
+            clear_blocked_by: false,
+            write_scopes: Vec::new(),
+            priority: save.priority,
+            revision: None,
+        };
+        self.save_task(session, &queued, None)
+    }
+
+    pub fn cancel_task_from_main(
+        &mut self,
+        session: Uuid,
+        task_id: Uuid,
+    ) -> std::result::Result<TeamTask, RpcError> {
+        if !self.team_mode(session)? {
+            return Err(RpcError::new(CONFLICT, "team mode is disabled"));
+        }
+        self.require_active(session)?;
+        let team = self.require_team(session)?;
+        let now = now_timestamp();
+        let result = (|| {
+            let tx = self.transaction_immediate().map_err(storage_error)?;
+            let current = task_in_team_conn(&tx, team.id, task_id)?
+                .ok_or_else(|| RpcError::new(NOT_FOUND, "team task not found"))?;
+            if !matches!(current.status.as_str(), "pending" | "blocked") {
+                return Err(RpcError::new(
+                    CONFLICT,
+                    "only pending or blocked team tasks can be cancelled",
+                )
+                .with_data(json!({
+                    "code": "team_task_not_cancellable",
+                    "status": current.status,
+                })));
+            }
+            let active_dispatch: i64 = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM team_task_dispatches
+                     WHERE team_id=?1 AND task_id=?2 AND status IN ('dispatched','running'))",
+                    params![team.id.to_string(), task_id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            if active_dispatch != 0 {
+                return Err(RpcError::new(CONFLICT, "team task is executing")
+                    .with_data(json!({"code": "team_task_busy", "task_id": task_id})));
+            }
+            tx.execute(
+                "UPDATE team_tasks SET status='cancelled',owner_member_id=NULL,
+                 revision=revision+1,updated_at=?1
+                 WHERE id=?2 AND team_id=?3",
+                params![now, task_id.to_string(), team.id.to_string()],
+            )
+            .map_err(storage_error)?;
+            Self::prune_task_claim(&tx, &task_id.to_string(), &team.id.to_string())
+                .map_err(storage_error)?;
+            tx.execute(
+                "UPDATE teams SET revision=revision+1 WHERE id=?1",
+                [team.id.to_string()],
+            )
+            .map_err(storage_error)?;
+            tx.commit().map_err(storage_error)?;
+            self.task_in_team(team.id, task_id)?
+                .ok_or_else(|| storage_error(TEAM_SCHEMA))
+        })();
+        self.business_result(result)
     }
 
     pub fn team_view(&self, session: Uuid) -> std::result::Result<TeamView, RpcError> {
@@ -8602,10 +8968,13 @@ pub(crate) struct AutoDispatchChoices {
     workers: Vec<(TeamMember, ModelSelection)>,
 }
 
+pub(crate) type MemberSelectionCheck<'a> =
+    dyn Fn(&ModelSelection, Option<&str>, bool) -> std::result::Result<(), RpcError> + 'a;
+
 impl AutoDispatchChoices {
     pub(crate) fn select(
         self,
-        selection_supported: &dyn Fn(&ModelSelection, bool) -> std::result::Result<(), RpcError>,
+        selection_supported: &MemberSelectionCheck<'_>,
         member_history: impl FnOnce(Uuid) -> std::result::Result<Vec<TeamMessage>, RpcError>,
     ) -> std::result::Result<AutoDispatchDecision, RpcError> {
         let Self { task, workers } = self;
@@ -8613,9 +8982,9 @@ impl AutoDispatchChoices {
         for (member, selection) in workers {
             // Shape and catalog/credential checks are separate. Either rejection
             // skips this worker before any dispatch, run or attempt is written.
-            if let Err(error) = validate_selection(&selection)
-                .and_then(|()| selection_supported(&selection, task.tools))
-            {
+            if let Err(error) = validate_selection(&selection).and_then(|()| {
+                selection_supported(&selection, member.thinking_level.as_deref(), task.tools)
+            }) {
                 skipped.push(AutoDispatchSkip {
                     member_id: member.id,
                     selection,
@@ -8695,6 +9064,10 @@ mod claim_mode_tests {
             tools: None,
             owner_member_id: None,
             clear_owner: false,
+            preferred_member_id: None,
+            clear_preferred_member: false,
+            preferred_model: None,
+            clear_preferred_model: false,
             blocked_by: Vec::new(),
             clear_blocked_by: false,
             write_scopes: Vec::new(),

@@ -119,15 +119,50 @@ impl RuntimeService {
 
     /// Pure selection validation: no credentials, clients or network.
     pub fn validate_selection(&self, selection: &ModelSelection) -> Result<(), RpcError> {
+        self.validate_selection_with_thinking(selection, None)
+    }
+
+    pub fn validate_selection_with_thinking(
+        &self,
+        selection: &ModelSelection,
+        thinking_level: Option<&str>,
+    ) -> Result<(), RpcError> {
         self.registry()
             .catalog()
-            .resolve(selection)
+            .resolve_with_thinking(selection, thinking_level)
             .map(|_| ())
             .map_err(|error| {
                 problem("model selection is not supported").with_data(json!({
                     "kind":error.kind(),"code":error.code()
                 }))
             })
+    }
+
+    /// Enabled tool-capable models in the current catalog for team member
+    /// creation and task model affinity.
+    pub fn available_tool_models(&self) -> Vec<Value> {
+        let registry = self.registry();
+        let catalog = registry.catalog();
+        let mut models = Vec::new();
+        for (provider_id, provider) in &catalog.providers {
+            if !provider.enabled {
+                continue;
+            }
+            for (model_id, model) in &provider.models {
+                if !model.enabled || !model.tools {
+                    continue;
+                }
+                models.push(json!({
+                    "provider_id": provider_id,
+                    "model_id": model_id,
+                    "label": model.label,
+                    "thinking": model.thinking,
+                    "thinking_levels": model.thinking_levels,
+                    "default_thinking_level": model.default_thinking_level,
+                }));
+            }
+        }
+        models
     }
 
     pub fn default_selection(&self) -> Option<ModelSelection> {

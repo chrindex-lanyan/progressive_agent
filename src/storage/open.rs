@@ -1144,6 +1144,51 @@ pub(super) fn migrate_schema_to(
             FROM inputs i,json_each(i.images_json) j WHERE i.origin='user'; PRAGMA user_version=37;")?;
         tx.commit()?;
     }
+    if target_version >= 38 && version < 38 {
+        // Rebuild team_members to add nullable thinking_level and replace the
+        // table-level UNIQUE(team_id,name) with a partial unique index over
+        // active members so archived idle members free both quota and names.
+        // Also add optional dispatch affinity columns to team_tasks.
+        let foreign_keys: bool = db.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+        db.pragma_update(None, "foreign_keys", false)?;
+        let result = (|| -> Result<()> {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "CREATE TABLE team_members_v38 (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    team_id TEXT NOT NULL REFERENCES teams(id),
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('leader','member')),
+                    model_selection_json TEXT,
+                    thinking_level TEXT,
+                    status TEXT NOT NULL CHECK(status IN ('active','stopped')),
+                    context TEXT NOT NULL DEFAULT '',
+                    revision INTEGER NOT NULL DEFAULT 0 CHECK(typeof(revision)='integer' AND revision>=0),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                 );
+                 INSERT INTO team_members_v38(rowid,id,team_id,name,role,model_selection_json,thinking_level,status,context,revision,created_at,updated_at)
+                    SELECT rowid,id,team_id,name,role,model_selection_json,NULL,status,context,revision,created_at,updated_at FROM team_members;
+                 DROP TABLE team_members;
+                 ALTER TABLE team_members_v38 RENAME TO team_members;
+                 CREATE INDEX team_members_team ON team_members(team_id, created_at, id);
+                 CREATE UNIQUE INDEX team_members_active_name ON team_members(team_id, name) WHERE status = 'active';
+                 ALTER TABLE team_tasks ADD COLUMN preferred_member_id TEXT REFERENCES team_members(id);
+                 ALTER TABLE team_tasks ADD COLUMN preferred_model_json TEXT;"
+            )?;
+            let violations: i64 =
+                tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                    r.get(0)
+                })?;
+            ensure!(violations == 0, "team v38 migration violates foreign keys");
+            tx.execute_batch("PRAGMA user_version=38;")?;
+            tx.commit()?;
+            Ok(())
+        })();
+        let restored = db.pragma_update(None, "foreign_keys", foreign_keys);
+        result?;
+        restored?;
+    }
     Ok(())
 }
 

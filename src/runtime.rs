@@ -184,6 +184,10 @@ pub(crate) struct WorkbenchStepSettings {
 pub(crate) type WorkbenchSettingsReader =
     Arc<dyn Fn() -> Option<WorkbenchStepSettings> + Send + Sync>;
 
+fn default_max_team_members() -> u32 {
+    crate::team::DEFAULT_MAX_TEAM_MEMBERS as u32
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeSettings {
@@ -211,6 +215,9 @@ pub struct RuntimeSettings {
     /// may still send this field, but it is never published as Harness state.
     #[serde(skip_serializing)]
     pub team_enabled_by_default: bool,
+    /// Maximum active (non-archived) child members allowed per session team.
+    #[serde(default = "default_max_team_members")]
+    pub max_team_members: u32,
     pub approval_timeout_seconds: u64,
     /// L1/L2 context compaction. Enabled by default; fitting requests without
     /// compaction pressure keep the frozen v2 snapshot path.
@@ -239,6 +246,7 @@ impl Default for RuntimeSettings {
             progress_reminder_minutes: crate::context::DEFAULT_REMINDER_MINUTES,
             kb_wrapup_reminder: false,
             team_enabled_by_default: false,
+            max_team_members: default_max_team_members(),
             approval_timeout_seconds: 86400,
             compaction: crate::compaction::CompactionSettings::default(),
             skills: crate::skills::SkillSettings::default(),
@@ -311,6 +319,7 @@ impl RuntimeSettings {
             || !(1..=100).contains(&self.empty_reply_limit)
             || self.model_retry_limit > 10
             || !(1..=100).contains(&self.tool_failure_help_threshold)
+            || !(1..=crate::team::MAX_TEAM_MEMBERS as u32).contains(&self.max_team_members)
             || !(1..=2592000).contains(&self.approval_timeout_seconds)
         {
             return Err(RpcError::invalid_params(
@@ -2874,6 +2883,11 @@ fn wire_tool_name(name: &str) -> &str {
         blackboard_tools::GET => "blackboard_get",
         blackboard_tools::PUT => "blackboard_put",
         "team.member.create" => "team_member_create",
+        "team.member.archive" => "team_member_archive",
+        "team.member.list" => "team_member_list",
+        "team.task.create" => "team_task_create",
+        "team.task.list" => "team_task_list",
+        "team.task.cancel" => "team_task_cancel",
         "team.message.send" => "team_message_send",
         "team.member.wait" => "team_member_wait",
         "goal.create" => "goal_create",
@@ -2947,6 +2961,11 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "blackboard_get" => blackboard_tools::GET,
         "blackboard_put" => blackboard_tools::PUT,
         "team_member_create" => "team.member.create",
+        "team_member_archive" => "team.member.archive",
+        "team_member_list" => "team.member.list",
+        "team_task_create" => "team.task.create",
+        "team_task_list" => "team.task.list",
+        "team_task_cancel" => "team.task.cancel",
         "team_message_send" => "team.message.send",
         "team_member_wait" => "team.member.wait",
         "goal_create" => "goal.create",

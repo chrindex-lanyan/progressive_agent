@@ -64,7 +64,7 @@ impl Storage {
         let mut sql = String::from(
             "SELECT member.id,member.team_id,member.name,member.role,member.model_selection_json,
                     member.status,member.context,member.revision,member.created_at,member.updated_at,
-                    delivery.message_id
+                    member.thinking_level,delivery.message_id
              FROM team_member_deliveries delivery
              JOIN team_messages message ON message.id=delivery.message_id
              JOIN team_members member ON member.id=message.member_id AND member.team_id=message.team_id
@@ -104,7 +104,7 @@ impl Storage {
                 &sql,
                 rusqlite::params_from_iter(args.iter().map(String::as_str)),
                 |row| -> rusqlite::Result<(TeamMember, Uuid)> {
-                    Ok((member_row(row)?, uuid_column(row, 10)?))
+                    Ok((member_row(row)?, uuid_column(row, 11)?))
                 },
             )
             .optional()
@@ -540,6 +540,66 @@ impl Storage {
                     "injected_at":injected_at,
                     "untrusted_text":if status == "completed" { output.as_deref().map(bounded_wait_excerpt) } else { None },
                     "error_code":error_code.or_else(|| (message_status == "failed").then(|| "member_stopped".into())),
+                }))
+            }
+            MemberWaitTarget::Task(task_id) => {
+                if task_id.is_nil() {
+                    return Err(RpcError::invalid_params("team task id must not be nil"));
+                }
+                let task = self
+                    .task_in_team(team.id, task_id)?
+                    .ok_or_else(|| RpcError::new(NOT_FOUND, "team task not found"))?;
+                let latest = self
+                    .db
+                    .query_row(
+                        "SELECT run.id,run.member_id,run.status,run.output,run.error_code,completion.status
+                         FROM team_member_runs run
+                         LEFT JOIN team_completions completion
+                                ON completion.member_id=run.member_id AND completion.run_id=run.id
+                         WHERE run.team_id=?1 AND run.task_id=?2
+                         ORDER BY run.created_at DESC, run.rowid DESC LIMIT 1",
+                        params![team.id.to_string(), task_id.to_string()],
+                        |row| {
+                            Ok((
+                                uuid_column(row, 0)?,
+                                uuid_column(row, 1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, Option<String>>(3)?,
+                                row.get::<_, Option<String>>(4)?,
+                                row.get::<_, Option<String>>(5)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(storage_error)?;
+                let status = match task.status.as_str() {
+                    "pending" => "queued".to_owned(),
+                    "in_progress" => "running".to_owned(),
+                    "completed" => "completed".to_owned(),
+                    "cancelled" => "cancelled".to_owned(),
+                    "blocked" => latest
+                        .as_ref()
+                        .and_then(|(_, _, run_status, _, _, comp)| {
+                            comp.clone().or_else(|| Some(run_status.clone()))
+                        })
+                        .filter(|s| s != "running" && s != "completed")
+                        .unwrap_or_else(|| "blocked".to_owned()),
+                    other => other.to_owned(),
+                };
+                let (run_id, member_id, output, error_code) = match latest {
+                    Some((rid, mid, _, out, err, _)) => (Some(rid), Some(mid), out, err),
+                    None => (None, task.owner_member_id, None, None),
+                };
+                Ok(json!({
+                    "status": status,
+                    "task_id": task_id,
+                    "task_status": task.status,
+                    "run_id": run_id,
+                    "message_id": Value::Null,
+                    "member_id": member_id,
+                    "injected_at": Value::Null,
+                    "untrusted_text": if task.status == "completed" { output.as_deref().map(bounded_wait_excerpt) } else { None },
+                    "error_code": error_code,
                 }))
             }
         }

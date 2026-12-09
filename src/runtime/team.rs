@@ -6,7 +6,20 @@
 //! `ChatClient::complete` attempt.
 use super::*;
 
-pub(super) use crate::team::CREATION_TOOL;
+pub(super) use crate::team::{
+    CREATION_TOOL, MEMBER_ARCHIVE_TOOL, MEMBER_LIST_TOOL, TASK_CANCEL_TOOL, TASK_CREATE_TOOL,
+    TASK_LIST_TOOL,
+};
+
+pub(super) const TEAM_MGMT_NAMES: [&str; 6] = [
+    CREATION_TOOL,
+    MEMBER_ARCHIVE_TOOL,
+    MEMBER_LIST_TOOL,
+    TASK_CREATE_TOOL,
+    TASK_LIST_TOOL,
+    TASK_CANCEL_TOOL,
+];
+pub(super) const TEAM_READ_NAMES: [&str; 2] = [MEMBER_LIST_TOOL, TASK_LIST_TOOL];
 
 const TEAM_HELP_ENUM: &str = "/function/parameters/properties/names/items/enum";
 
@@ -61,13 +74,90 @@ fn protected_team_change() -> RpcError {
 pub(super) fn creation_definition() -> Value {
     json!({"type":"function","function":{
         "name":CREATION_TOOL,
-        "description":"Register a named team member in this session. For workspace inspection, code review, or parallel multi-agent work, omit task here and send instructions via team_message_send so each member runs concurrently with read-only workspace tools (file_read, file_list, file_glob, file_search, KB). Supplying task runs one synchronous text-only standalone sub-question with no tools.",
+        "description":"Create a named read-only child agent in this session's team (subject to the active member limit). Optionally specify provider_id+model_id and thinking_level (check team_member_list for available models and thinking levels; omit to inherit the session model). Once created, the member automatically picks up matching tasks from the team queue and can exchange bidirectional messages via team_message_send.",
         "parameters":{"type":"object","additionalProperties":false,"required":["name"],"properties":{
-            "name":{"type":"string","maxLength":64},
-            "context":{"type":"string","maxLength":8192},
-            "task":{"type":"string","minLength":1,"maxLength":8192,"description":"Optional synchronous text-only task (no tools). Omit task if you will dispatch work via team_message_send with workspace tools. Do not include credentials, private history, or requests for harmful activity."}
+            "name":{"type":"string","minLength":1,"maxLength":64},
+            "context":{"type":"string","maxLength":8192,"description":"Optional role instructions or specialization for this child agent."},
+            "provider_id":{"type":"string","minLength":1,"maxLength":64,"description":"Optional provider ID (must be paired with model_id)."},
+            "model_id":{"type":"string","minLength":1,"maxLength":128,"description":"Optional model ID (must be paired with provider_id)."},
+            "thinking_level":{"type":"string","minLength":1,"maxLength":64,"description":"Optional thinking depth supported by the chosen or inherited model."}
         }}
     }})
+}
+
+pub(super) fn archive_definition() -> Value {
+    json!({"type":"function","function":{
+        "name":MEMBER_ARCHIVE_TOOL,
+        "description":"Archive and cancel an idle child agent in this team, freeing its active member slot and name while preserving its read-only history. Rejects busy members.",
+        "parameters":{"type":"object","additionalProperties":false,"required":["member_id"],"properties":{
+            "member_id":{"type":"string","description":"UUID of an idle active child agent."}
+        }}
+    }})
+}
+
+pub(super) fn member_list_definition() -> Value {
+    json!({"type":"function","function":{
+        "name":MEMBER_LIST_TOOL,
+        "description":"List team child agents (with busy/idle state, model, and thinking level), active member quota, and currently enabled tool-capable models with supported thinking levels.",
+        "parameters":{"type":"object","additionalProperties":false,"properties":{
+            "include_archived":{"type":"boolean","default":false}
+        }}
+    }})
+}
+
+pub(super) fn task_create_definition() -> Value {
+    json!({"type":"function","function":{
+        "name":TASK_CREATE_TOOL,
+        "description":"Enqueue a task into the team task queue for automatic harness dispatch to an idle read-only child agent. Supports blocked_by dependency IDs and optional preferred_model or preferred_member_id affinity (waits if a matching active team member is busy; falls back to default dispatch if no active member matches).",
+        "parameters":{"type":"object","additionalProperties":false,"required":["subject"],"properties":{
+            "subject":{"type":"string","minLength":1,"maxLength":256},
+            "description":{"type":"string","maxLength":8192},
+            "blocked_by":{"type":"array","maxItems":64,"items":{"type":"string"},"description":"Optional list of team task UUIDs that must complete before this task is dispatched."},
+            "priority":{"type":"integer","minimum":-1000,"maximum":1000,"default":0,"description":"Higher priority dispatches first."},
+            "preferred_member_id":{"type":"string","description":"Optional preferred active child member UUID."},
+            "preferred_model":{"type":"object","additionalProperties":false,"required":["provider_id","model_id"],"properties":{
+                "provider_id":{"type":"string","minLength":1,"maxLength":64},
+                "model_id":{"type":"string","minLength":1,"maxLength":128}
+            },"description":"Optional preferred model; waits if an active member with this model is busy, or default-dispatches if none exists in the team."}
+        }}
+    }})
+}
+
+pub(super) fn task_list_definition() -> Value {
+    json!({"type":"function","function":{
+        "name":TASK_LIST_TOOL,
+        "description":"List tasks in this session's team queue with status, owner, dependencies, and dispatch affinity.",
+        "parameters":{"type":"object","additionalProperties":false,"properties":{
+            "status":{"type":"string","enum":["pending","in_progress","completed","blocked","cancelled"]}
+        }}
+    }})
+}
+
+pub(super) fn task_cancel_definition() -> Value {
+    json!({"type":"function","function":{
+        "name":TASK_CANCEL_TOOL,
+        "description":"Cancel a pending or blocked task in the team queue so it will not be dispatched.",
+        "parameters":{"type":"object","additionalProperties":false,"required":["task_id"],"properties":{
+            "task_id":{"type":"string","description":"UUID of the team task to cancel."}
+        }}
+    }})
+}
+
+pub(super) fn extra_management_definitions() -> [(&'static str, Value); 5] {
+    [
+        (MEMBER_ARCHIVE_TOOL, archive_definition()),
+        (MEMBER_LIST_TOOL, member_list_definition()),
+        (TASK_CREATE_TOOL, task_create_definition()),
+        (TASK_LIST_TOOL, task_list_definition()),
+        (TASK_CANCEL_TOOL, task_cancel_definition()),
+    ]
+}
+
+pub(super) fn read_only_definitions() -> [(&'static str, Value); 2] {
+    [
+        (MEMBER_LIST_TOOL, member_list_definition()),
+        (TASK_LIST_TOOL, task_list_definition()),
+    ]
 }
 
 #[derive(serde::Deserialize)]
@@ -76,10 +166,57 @@ struct CreateMemberArgs {
     name: String,
     #[serde(default)]
     context: String,
-    task: Option<String>,
+    #[serde(default)]
+    provider_id: Option<String>,
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default)]
+    thinking_level: Option<String>,
 }
 
-pub(super) async fn call_creation(
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveMemberArgs {
+    member_id: Uuid,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListMembersArgs {
+    #[serde(default)]
+    include_archived: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTaskArgs {
+    subject: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    blocked_by: Vec<Uuid>,
+    #[serde(default)]
+    priority: Option<i64>,
+    #[serde(default)]
+    preferred_member_id: Option<Uuid>,
+    #[serde(default)]
+    preferred_model: Option<ModelSelection>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListTasksArgs {
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelTaskArgs {
+    task_id: Uuid,
+}
+
+pub(super) async fn call_management(
     runtime: &Arc<RuntimeService>,
     session: Uuid,
     run: Uuid,
@@ -87,46 +224,376 @@ pub(super) async fn call_creation(
     slot: &CallSlot,
     args: Value,
 ) -> Result<(), RpcError> {
+    let read_only_tool = TEAM_READ_NAMES.contains(&slot.name.as_str());
     let force_manual = runtime
         .lock()
         .sessions
         .get(&session)
         .is_some_and(|state| state.force_manual);
-    if force_manual
-        || !step.model.capabilities.tools
-        || runtime.session_team_read_only(session)
+    if !step.model.capabilities.tools
+        || (!read_only_tool && (force_manual || runtime.session_team_read_only(session)))
         || !runtime.db(move |store| store.team_mode(session)).await?
     {
         return runtime
-            .policy_rejection(session, slot, "team_creation_disabled")
+            .policy_rejection(session, slot, "team_management_disabled")
             .await;
     }
+
+    match slot.name.as_str() {
+        CREATION_TOOL => call_member_create(runtime, session, run, step, slot, args).await,
+        MEMBER_ARCHIVE_TOOL => call_member_archive(runtime, session, run, step, slot, args).await,
+        MEMBER_LIST_TOOL => call_member_list(runtime, session, run, step, slot, args).await,
+        TASK_CREATE_TOOL => call_task_create(runtime, session, run, step, slot, args).await,
+        TASK_LIST_TOOL => call_task_list(runtime, session, run, step, slot, args).await,
+        TASK_CANCEL_TOOL => call_task_cancel(runtime, session, run, step, slot, args).await,
+        _ => {
+            runtime
+                .policy_rejection(session, slot, "team_tool_not_in_snapshot")
+                .await
+        }
+    }
+}
+
+async fn call_member_create(
+    runtime: &Arc<RuntimeService>,
+    session: Uuid,
+    run: Uuid,
+    step: &Step,
+    slot: &CallSlot,
+    args: Value,
+) -> Result<(), RpcError> {
     let Ok(member) = serde_json::from_value::<CreateMemberArgs>(args.clone()) else {
         return runtime
             .tool_rejection(session, slot, "invalid_team_member_arguments", true)
             .await;
     };
-    if member
-        .task
-        .as_ref()
-        .is_some_and(|task| task.len() > 8192 || !crate::team::valid_message(task))
+    let explicit_selection = match (member.provider_id, member.model_id) {
+        (Some(provider_id), Some(model_id)) => Some(ModelSelection {
+            provider_id,
+            model_id,
+        }),
+        (None, None) => None,
+        _ => {
+            return runtime
+                .tool_rejection(session, slot, "invalid_team_member_model_pair", true)
+                .await;
+        }
+    };
+    let effective_selection = explicit_selection.as_ref().unwrap_or(&step.model.selection);
+    if let Err(error) = runtime
+        .member_tool_model_with_thinking(effective_selection, member.thinking_level.as_deref())
     {
         return runtime
-            .tool_rejection(session, slot, "invalid_team_member_task", true)
+            .settle(
+                session,
+                slot,
+                ToolOutcome {
+                    status: "failed".into(),
+                    effect: "none".into(),
+                    result: json!({
+                        "code": "invalid_team_member_model",
+                        "message": error.message,
+                        "details": error.data,
+                    }),
+                    artifacts: Vec::new(),
+                },
+                true,
+                false,
+            )
             .await;
     }
     runtime.wait_control(session, run, step.id).await?;
-    let model = step.model.clone();
-    let parent = runtime.token(session, run)?;
-    let deadline = Instant::now()
-        .checked_add(runtime.remaining(session, run)?)
-        .ok_or_else(|| problem("team task deadline overflow"))?;
+    let max_members = runtime.live_settings().max_team_members as usize;
     let hash = crate::compaction::digest(&encode(&(CREATION_TOOL, &args))?);
     runtime.append(session, "tool.intent", json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,
-        "plan":{"call_id":slot.call_id,"name":CREATION_TOOL,"arguments":args,"risk":"allow","risk_reasons":["explicit session team mode; optional tool-free task"],"summary":"Register a child member; execute at most one explicitly specified text-only task","plan_hash":hash},"plan_hash":hash})).await?;
+        "plan":{"call_id":slot.call_id,"name":CREATION_TOOL,"arguments":args,"risk":"allow","risk_reasons":["explicit session team mode"],"summary":"Create a read-only child member in this session team","plan_hash":hash},"plan_hash":hash})).await?;
     runtime.append(session, "tool.started", json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,
-        "generation":runtime.generation,"plan_hash":hash,"meaning":"bounded session-local registration with optional tool-free child request"})).await?;
-    let task = member.task;
+        "generation":runtime.generation,"plan_hash":hash,"meaning":"session-local child member creation"})).await?;
+    let name = member.name;
+    let context = member.context;
+    let thinking_level = member.thinking_level;
+    let result = super::plan_tools::guarded_data(
+        runtime,
+        session,
+        run,
+        step.id,
+        slot.call_id,
+        super::plan_tools::DataGuard {
+            plan_hash: &hash,
+            write: true,
+        },
+        async {
+            let (saved, active_workers) = runtime
+                .db(move |store| {
+                    let saved = store.create_member_from_main_with_options(
+                        session,
+                        &name,
+                        explicit_selection.as_ref(),
+                        thinking_level.as_deref(),
+                        &context,
+                        max_members,
+                    )?;
+                    let active = store
+                        .members(session)?
+                        .into_iter()
+                        .filter(|m| {
+                            m.role == crate::team::MEMBER_ROLE_MEMBER
+                                && m.status == crate::team::MEMBER_STATUS_ACTIVE
+                        })
+                        .count();
+                    Ok((saved, active))
+                })
+                .await?;
+            let _ = runtime.events.send(crate::wire::notification(
+                "team.activity",
+                json!({"session_id":session,"kind":"member","member_id":saved.id,"status":"created"}),
+            ));
+            runtime.notify_member_inbox(session);
+            Ok(json!({
+                "member": {
+                    "id": saved.id,
+                    "name": saved.name,
+                    "status": saved.status,
+                    "model_selection": saved.model_selection,
+                    "thinking_level": saved.thinking_level,
+                },
+                "active_workers": active_workers,
+                "max_team_members": max_members,
+            }))
+        },
+    )
+    .await;
+    settle_team_result(runtime, session, slot, result, true, "team_member_rejected").await
+}
+
+async fn call_member_archive(
+    runtime: &Arc<RuntimeService>,
+    session: Uuid,
+    run: Uuid,
+    step: &Step,
+    slot: &CallSlot,
+    args: Value,
+) -> Result<(), RpcError> {
+    let Ok(req) = serde_json::from_value::<ArchiveMemberArgs>(args.clone()) else {
+        return runtime
+            .tool_rejection(session, slot, "invalid_team_member_archive_arguments", true)
+            .await;
+    };
+    if req.member_id.is_nil() {
+        return runtime
+            .tool_rejection(session, slot, "invalid_team_member_archive_arguments", true)
+            .await;
+    }
+    runtime.wait_control(session, run, step.id).await?;
+    let max_members = runtime.live_settings().max_team_members as usize;
+    let hash = crate::compaction::digest(&encode(&(MEMBER_ARCHIVE_TOOL, &args))?);
+    runtime.append(session, "tool.intent", json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,
+        "plan":{"call_id":slot.call_id,"name":MEMBER_ARCHIVE_TOOL,"arguments":args,"risk":"allow","risk_reasons":["explicit session team mode"],"summary":"Archive and cancel an idle child member","plan_hash":hash},"plan_hash":hash})).await?;
+    runtime.append(session, "tool.started", json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,
+        "generation":runtime.generation,"plan_hash":hash,"meaning":"session-local idle member archival"})).await?;
+    let member_id = req.member_id;
+    let result = super::plan_tools::guarded_data(
+        runtime,
+        session,
+        run,
+        step.id,
+        slot.call_id,
+        super::plan_tools::DataGuard {
+            plan_hash: &hash,
+            write: true,
+        },
+        async {
+            let (archived, active_workers) = runtime
+                .db(move |store| {
+                    let archived = store.archive_idle_member_from_main(session, member_id)?;
+                    let active = store
+                        .members(session)?
+                        .into_iter()
+                        .filter(|m| {
+                            m.role == crate::team::MEMBER_ROLE_MEMBER
+                                && m.status == crate::team::MEMBER_STATUS_ACTIVE
+                        })
+                        .count();
+                    Ok((archived, active))
+                })
+                .await?;
+            let _ = runtime.events.send(crate::wire::notification(
+                "team.activity",
+                json!({"session_id":session,"kind":"member","member_id":archived.id,"status":"stopped"}),
+            ));
+            if let Some(runs) = runtime.team_member_runs.get() {
+                runs.notify_changed();
+            }
+            runtime.notify_member_inbox(session);
+            Ok(json!({
+                "member": {
+                    "id": archived.id,
+                    "name": archived.name,
+                    "status": archived.status,
+                },
+                "active_workers": active_workers,
+                "max_team_members": max_members,
+            }))
+        },
+    )
+    .await;
+    settle_team_result(
+        runtime,
+        session,
+        slot,
+        result,
+        true,
+        "team_member_archive_rejected",
+    )
+    .await
+}
+
+async fn call_member_list(
+    runtime: &Arc<RuntimeService>,
+    session: Uuid,
+    run: Uuid,
+    step: &Step,
+    slot: &CallSlot,
+    args: Value,
+) -> Result<(), RpcError> {
+    let Ok(req) = serde_json::from_value::<ListMembersArgs>(args.clone()) else {
+        return runtime
+            .tool_rejection(session, slot, "invalid_team_member_list_arguments", true)
+            .await;
+    };
+    let max_members = runtime.live_settings().max_team_members as usize;
+    let available_models = runtime.available_tool_models();
+    let default_selection = runtime.default_selection();
+    let hash = crate::compaction::digest(&encode(&(MEMBER_LIST_TOOL, &args))?);
+    runtime.append(session, "tool.intent", json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,
+        "plan":{"call_id":slot.call_id,"name":MEMBER_LIST_TOOL,"arguments":args,"risk":"allow","risk_reasons":["read-only team query"],"summary":"List team members and available tool-capable models","plan_hash":hash},"plan_hash":hash})).await?;
+    runtime
+        .append(
+            session,
+            "tool.started",
+            json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,
+        "generation":runtime.generation,"plan_hash":hash,"meaning":"read-only team member query"}),
+        )
+        .await?;
+    let include_archived = req.include_archived;
+    let result = super::plan_tools::guarded_data(
+        runtime,
+        session,
+        run,
+        step.id,
+        slot.call_id,
+        super::plan_tools::DataGuard {
+            plan_hash: &hash,
+            write: false,
+        },
+        async {
+            let (members, busy, session_selection) = runtime
+                .db(move |store| {
+                    let members = store.members(session)?;
+                    let busy = store.busy_member_ids(session)?;
+                    let selection = store.session_metadata(session)?.selection;
+                    Ok((members, busy, selection))
+                })
+                .await?;
+            let workers: Vec<_> = members
+                .into_iter()
+                .filter(|m| m.role == crate::team::MEMBER_ROLE_MEMBER)
+                .collect();
+            let active_workers = workers
+                .iter()
+                .filter(|m| m.status == crate::team::MEMBER_STATUS_ACTIVE)
+                .count();
+            let rows: Vec<Value> = workers
+                .into_iter()
+                .filter(|m| include_archived || m.status == crate::team::MEMBER_STATUS_ACTIVE)
+                .map(|m| {
+                    let effective = m
+                        .model_selection
+                        .clone()
+                        .or_else(|| session_selection.clone())
+                        .or_else(|| default_selection.clone());
+                    json!({
+                        "id": m.id,
+                        "name": m.name,
+                        "status": m.status,
+                        "busy": busy.contains(&m.id),
+                        "model_selection": m.model_selection,
+                        "effective_model": effective,
+                        "thinking_level": m.thinking_level,
+                        "context": m.context,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "members": rows,
+                "active_workers": active_workers,
+                "max_team_members": max_members,
+                "available_models": available_models,
+            }))
+        },
+    )
+    .await;
+    settle_team_result(
+        runtime,
+        session,
+        slot,
+        result,
+        false,
+        "team_member_list_failed",
+    )
+    .await
+}
+
+async fn call_task_create(
+    runtime: &Arc<RuntimeService>,
+    session: Uuid,
+    run: Uuid,
+    step: &Step,
+    slot: &CallSlot,
+    args: Value,
+) -> Result<(), RpcError> {
+    let Ok(req) = serde_json::from_value::<CreateTaskArgs>(args.clone()) else {
+        return runtime
+            .tool_rejection(session, slot, "invalid_team_task_arguments", true)
+            .await;
+    };
+    if let Some(model) = &req.preferred_model
+        && let Err(error) = runtime.validate_selection(model)
+    {
+        return runtime
+            .settle(
+                session,
+                slot,
+                ToolOutcome {
+                    status: "failed".into(),
+                    effect: "none".into(),
+                    result: json!({
+                        "code": "invalid_team_task_preferred_model",
+                        "message": error.message,
+                        "details": error.data,
+                    }),
+                    artifacts: Vec::new(),
+                },
+                true,
+                false,
+            )
+            .await;
+    }
+    runtime.wait_control(session, run, step.id).await?;
+    let hash = crate::compaction::digest(&encode(&(TASK_CREATE_TOOL, &args))?);
+    runtime.append(session, "tool.intent", json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,
+        "plan":{"call_id":slot.call_id,"name":TASK_CREATE_TOOL,"arguments":args,"risk":"allow","risk_reasons":["explicit session team mode"],"summary":"Enqueue a task in the team queue for automatic dispatch","plan_hash":hash},"plan_hash":hash})).await?;
+    runtime.append(session, "tool.started", json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,
+        "generation":runtime.generation,"plan_hash":hash,"meaning":"session-local team task enqueue"})).await?;
+    let save = crate::team::TaskSave {
+        subject: req.subject,
+        description: req.description,
+        blocked_by: req.blocked_by,
+        priority: req.priority,
+        preferred_member_id: req.preferred_member_id,
+        preferred_model: req.preferred_model,
+        ..crate::team::TaskSave::default()
+    };
     let result = super::plan_tools::guarded_data(
         runtime,
         session,
@@ -139,45 +606,224 @@ pub(super) async fn call_creation(
         },
         async {
             let saved = runtime
-                .db(move |store| {
-                    store.create_member_from_main(session, &member.name, &member.context)
-                })
+                .db(move |store| store.create_task_from_main(session, &save))
                 .await?;
             let _ = runtime.events.send(crate::wire::notification(
                 "team.activity",
-                json!({
-                    "session_id":session,"kind":"member","member_id":saved.id,"status":"created"
-                }),
+                json!({"session_id":session,"kind":"task","task_id":saved.id,"status":saved.status}),
             ));
-            let delegation = match task {
-                Some(task) => match runtime.run_created_member(session, saved.id, &saved.context, task, model, parent.child_token(), deadline).await {
-                    Ok(result) => result,
-                    Err(error) => json!({"status":"unavailable","code":error.data.as_ref().and_then(|d| d.get("code")).and_then(Value::as_str).unwrap_or("member_run_unavailable")}),
-                },
-                None => Value::Null,
-            };
-            Ok(json!({"member":{"id":saved.id,"name":saved.name,"status":saved.status},"delegation":delegation}))
+            runtime.notify_member_inbox(session);
+            Ok(json!({
+                "task": {
+                    "id": saved.id,
+                    "subject": saved.subject,
+                    "status": saved.status,
+                    "blocked_by": saved.blocked_by,
+                    "priority": saved.priority,
+                    "preferred_member_id": saved.preferred_member_id,
+                    "preferred_model": saved.preferred_model,
+                    "revision": saved.revision,
+                }
+            }))
         },
     )
     .await;
+    settle_team_result(
+        runtime,
+        session,
+        slot,
+        result,
+        true,
+        "team_task_create_rejected",
+    )
+    .await
+}
+
+async fn call_task_list(
+    runtime: &Arc<RuntimeService>,
+    session: Uuid,
+    run: Uuid,
+    step: &Step,
+    slot: &CallSlot,
+    args: Value,
+) -> Result<(), RpcError> {
+    let Ok(req) = serde_json::from_value::<ListTasksArgs>(args.clone()) else {
+        return runtime
+            .tool_rejection(session, slot, "invalid_team_task_list_arguments", true)
+            .await;
+    };
+    if let Some(status) = req.status.as_deref()
+        && !crate::team::valid_task_status(status)
+    {
+        return runtime
+            .tool_rejection(session, slot, "invalid_team_task_list_arguments", true)
+            .await;
+    }
+    let hash = crate::compaction::digest(&encode(&(TASK_LIST_TOOL, &args))?);
+    runtime.append(session, "tool.intent", json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,
+        "plan":{"call_id":slot.call_id,"name":TASK_LIST_TOOL,"arguments":args,"risk":"allow","risk_reasons":["read-only team query"],"summary":"List tasks in this session team queue","plan_hash":hash},"plan_hash":hash})).await?;
+    runtime
+        .append(
+            session,
+            "tool.started",
+            json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,
+        "generation":runtime.generation,"plan_hash":hash,"meaning":"read-only team task query"}),
+        )
+        .await?;
+    let filter_status = req.status;
+    let result = super::plan_tools::guarded_data(
+        runtime,
+        session,
+        run,
+        step.id,
+        slot.call_id,
+        super::plan_tools::DataGuard {
+            plan_hash: &hash,
+            write: false,
+        },
+        async {
+            let tasks = runtime.db(move |store| store.tasks(session)).await?;
+            let rows: Vec<Value> = tasks
+                .into_iter()
+                .filter(|task| {
+                    filter_status
+                        .as_deref()
+                        .is_none_or(|wanted| task.status == wanted)
+                })
+                .map(|task| {
+                    json!({
+                        "id": task.id,
+                        "subject": task.subject,
+                        "status": task.status,
+                        "owner_member_id": task.owner_member_id,
+                        "blocked_by": task.blocked_by,
+                        "priority": task.priority,
+                        "preferred_member_id": task.preferred_member_id,
+                        "preferred_model": task.preferred_model,
+                        "revision": task.revision,
+                    })
+                })
+                .collect();
+            Ok(json!({"tasks": rows}))
+        },
+    )
+    .await;
+    settle_team_result(
+        runtime,
+        session,
+        slot,
+        result,
+        false,
+        "team_task_list_failed",
+    )
+    .await
+}
+
+async fn call_task_cancel(
+    runtime: &Arc<RuntimeService>,
+    session: Uuid,
+    run: Uuid,
+    step: &Step,
+    slot: &CallSlot,
+    args: Value,
+) -> Result<(), RpcError> {
+    let Ok(req) = serde_json::from_value::<CancelTaskArgs>(args.clone()) else {
+        return runtime
+            .tool_rejection(session, slot, "invalid_team_task_cancel_arguments", true)
+            .await;
+    };
+    if req.task_id.is_nil() {
+        return runtime
+            .tool_rejection(session, slot, "invalid_team_task_cancel_arguments", true)
+            .await;
+    }
+    runtime.wait_control(session, run, step.id).await?;
+    let hash = crate::compaction::digest(&encode(&(TASK_CANCEL_TOOL, &args))?);
+    runtime.append(session, "tool.intent", json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,
+        "plan":{"call_id":slot.call_id,"name":TASK_CANCEL_TOOL,"arguments":args,"risk":"allow","risk_reasons":["explicit session team mode"],"summary":"Cancel a pending or blocked task in the team queue","plan_hash":hash},"plan_hash":hash})).await?;
+    runtime.append(session, "tool.started", json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,
+        "generation":runtime.generation,"plan_hash":hash,"meaning":"session-local team task cancel"})).await?;
+    let task_id = req.task_id;
+    let result = super::plan_tools::guarded_data(
+        runtime,
+        session,
+        run,
+        step.id,
+        slot.call_id,
+        super::plan_tools::DataGuard {
+            plan_hash: &hash,
+            write: true,
+        },
+        async {
+            let cancelled = runtime
+                .db(move |store| store.cancel_task_from_main(session, task_id))
+                .await?;
+            let _ = runtime.events.send(crate::wire::notification(
+                "team.activity",
+                json!({"session_id":session,"kind":"task","task_id":cancelled.id,"status":"cancelled"}),
+            ));
+            if let Some(runs) = runtime.team_member_runs.get() {
+                runs.notify_changed();
+            }
+            runtime.notify_member_inbox(session);
+            Ok(json!({
+                "task": {
+                    "id": cancelled.id,
+                    "subject": cancelled.subject,
+                    "status": cancelled.status,
+                    "revision": cancelled.revision,
+                }
+            }))
+        },
+    )
+    .await;
+    settle_team_result(
+        runtime,
+        session,
+        slot,
+        result,
+        true,
+        "team_task_cancel_rejected",
+    )
+    .await
+}
+
+async fn settle_team_result(
+    runtime: &Arc<RuntimeService>,
+    session: Uuid,
+    slot: &CallSlot,
+    result: Result<Result<Value, RpcError>, ToolOutcome>,
+    write: bool,
+    reject_code: &str,
+) -> Result<(), RpcError> {
     let (outcome, format_error) = match result {
         Err(outcome) => (outcome, false),
         Ok(Ok(result)) => (
             ToolOutcome {
                 status: "completed".into(),
-                effect: "write".into(),
+                effect: if write { "write" } else { "none" }.into(),
                 result,
                 artifacts: Vec::new(),
             },
             false,
         ),
         Ok(Err(error)) => {
-            let uncertain = error.code == STORAGE_ERROR;
+            let uncertain = write && error.code == STORAGE_ERROR;
+            let code = error
+                .data
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or(if uncertain {
+                    "team_storage_uncertain"
+                } else {
+                    reject_code
+                });
             (
                 ToolOutcome {
                     status: if uncertain { "unknown" } else { "failed" }.into(),
                     effect: if uncertain { "unknown" } else { "none" }.into(),
-                    result: json!({"code":if uncertain {"team_member_storage_uncertain"} else {"team_member_rejected"},"message":error.message}),
+                    result: json!({"code": code, "message": error.message, "details": error.data}),
                     artifacts: Vec::new(),
                 },
                 error.code == -32602,
@@ -190,181 +836,9 @@ pub(super) async fn call_creation(
         .await
 }
 
-fn finalize_created_member(
-    store: &mut crate::storage::Storage,
-    runs: &ActiveRunRegistry,
-    (session, run, member): (Uuid, Uuid, Uuid),
-    token: &CancellationToken,
-    deadline: Instant,
-    final_source_allowed: bool,
-    response: Result<(ModelSelection, Completion), RpcError>,
-) -> Result<(crate::team::FinalizedRun, Option<String>), RpcError> {
-    runs.with_terminal_gate(|| {
-        if token.is_cancelled() || Instant::now() >= deadline {
-            return store
-                .fail_member_run_v2(
-                    session,
-                    run,
-                    member,
-                    "cancelled",
-                    "parent_cancelled_or_timed_out",
-                    None,
-                )
-                .map(|done| (done, None));
-        }
-        if !final_source_allowed {
-            return store
-                .fail_member_run_v2(
-                    session,
-                    run,
-                    member,
-                    "policy",
-                    "member_authority_revoked",
-                    None,
-                )
-                .map(|done| (done, None));
-        }
-        match response {
-            Ok((_, completion)) => {
-                let content = completion.message["content"].as_str().unwrap_or("");
-                if content.trim().is_empty()
-                    || content.len() > 256 * 1024
-                    || completion
-                        .message
-                        .get("tool_calls")
-                        .is_some_and(|calls| !calls.is_null())
-                {
-                    return store
-                        .fail_member_run_v2(
-                            session,
-                            run,
-                            member,
-                            "protocol",
-                            "member_no_bounded_text",
-                            None,
-                        )
-                        .map(|done| (done, None));
-                }
-                let usage = completion.usage.as_ref().map(|usage| json!(usage));
-                store
-                    .complete_member_run(
-                        session,
-                        run,
-                        member,
-                        content,
-                        &completion.finish_reason,
-                        usage.as_ref(),
-                    )
-                    .map(|done| (done, Some(content.to_owned())))
-            }
-            Err(error) => {
-                let details = error.data.as_ref().unwrap_or(&Value::Null);
-                store
-                    .fail_member_run_v2(
-                        session,
-                        run,
-                        member,
-                        details["kind"].as_str().unwrap_or("provider"),
-                        details["code"].as_str().unwrap_or("member_provider_error"),
-                        details["http_status"]
-                            .as_u64()
-                            .and_then(|v| u16::try_from(v).ok()),
-                    )
-                    .map(|done| (done, None))
-            }
-        }
-    })
-}
-
-fn created_member_result(
-    events: &tokio::sync::broadcast::Sender<Value>,
-    session: Uuid,
-    finalized: crate::team::FinalizedRun,
-    content: Option<String>,
-) -> Value {
-    let run = &finalized.run;
-    let status = finalized
-        .completion_status
-        .as_deref()
-        .or_else(|| (!finalized.late).then_some(run.status.as_str()));
-    if !finalized.late {
-        let _ = events.send(crate::wire::notification(
-            "team.activity",
-            json!({"session_id":session,"kind":"completion","run_id":run.id,
-                "member_id":run.member_id,"status":status}),
-        ));
-    }
-    json!({"status":status,"run_id":run.id,"completion_id":finalized.completion_id,
-        "untrusted_text":if !finalized.late && status == Some("completed") { content } else { None }})
-}
-
 impl RuntimeService {
     pub(crate) fn install_team_member_runs(&self, runs: Arc<ActiveRunRegistry>) {
         let _ = self.team_member_runs.set(runs);
-    }
-
-    /// Only the newly created member is eligible; no history, tools, task-board
-    /// assignment or wake path is entered. The parent owns both time and cancel.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_created_member(
-        &self,
-        session: Uuid,
-        member: Uuid,
-        context: &str,
-        task: String,
-        model: ActiveModel,
-        token: CancellationToken,
-        deadline: Instant,
-    ) -> Result<Value, RpcError> {
-        let runs = self
-            .team_member_runs
-            .get()
-            .ok_or_else(|| problem("team run registry unavailable"))?;
-        let run = Uuid::new_v4();
-        if token.is_cancelled()
-            || Instant::now() >= deadline
-            || !runs.register(run, session, member, None, token.clone())
-        {
-            return Err(problem("team member admission expired"));
-        }
-        let result = async {
-            let messages = [
-                json!({"role":"system","content":"Reply with plain text only. You have no tools, session history, grants or ability to delegate. Do not provide harmful instructions or assist offensive operations."}),
-                json!({"role":"user","content":if context.is_empty() { task.clone() } else { format!("Task:\n{task}\n\nOptional context:\n{context}") }}),
-            ];
-            let start_token = token.clone();
-            let start_runs = runs.clone();
-            let start_selection = model.selection.clone();
-            self.db(move |store| {
-                start_runs.with_terminal_gate(|| {
-                    if start_token.is_cancelled() || Instant::now() >= deadline || !store.team_mode(session)? {
-                        return Err(problem("team member admission revoked"));
-                    }
-                    store.start_member_run_with_id(session, run, member, Some(&start_selection), &task, None, None)
-                })
-            }).await?;
-            let _ = self.events.send(crate::wire::notification("team.activity", json!({"session_id":session,"kind":"run","run_id":run,"member_id":member,"status":"running"})));
-            let request = self.member_turn_with_model(session, run, &messages, token.clone(), || Ok(model));
-            tokio::pin!(request);
-            let response = tokio::select! {
-                biased;
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                    token.cancel();
-                    request.await
-                }
-                response = &mut request => response,
-            };
-            let final_source_allowed = self.member_send_allowed(session) && self.member_history_allowed(session);
-            let terminal_runs = runs.clone();
-            let (finalized, content) = self.db(move |store| {
-                finalize_created_member(store, &terminal_runs, (session, run, member), &token,
-                    deadline, final_source_allowed, response)
-            }).await?;
-            Ok(created_member_result(&self.events, session, finalized, content))
-        }.await;
-        runs.unregister(run);
-        self.notify_member_inbox(session);
-        result
     }
 
     pub(crate) fn set_team_mode_without_runtime(
@@ -679,164 +1153,89 @@ mod tests {
     use super::*;
 
     #[test]
-    fn created_member_finalize_after_stop_reports_durable_completion_without_hint() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut store = Storage::open(&temp.path().join("data"), temp.path()).unwrap();
-        let session = store
-            .create_session(Uuid::new_v4(), "late child")
-            .unwrap()
-            .id;
-        store.set_team_mode(session, true).unwrap();
-        let member = store
-            .create_member_from_main(session, "child", "")
-            .unwrap()
-            .id;
-        let selection = ModelSelection {
-            provider_id: "mock".into(),
-            model_id: "mock".into(),
-        };
-        let run = Uuid::new_v4();
-        let runs = ActiveRunRegistry::new();
-        let token = CancellationToken::new();
-        assert!(runs.register(run, session, member, None, token.clone()));
-        store
-            .start_member_run_with_id(session, run, member, Some(&selection), "task", None, None)
-            .unwrap();
-        runs.with_terminal_gate(|| {
-            store.stop_member(session, member)?;
-            runs.cancel_member(session, member);
-            Ok(())
-        })
-        .unwrap();
-        let stopped_id = store
-            .completion_id_for_run(session, run, member)
-            .unwrap()
-            .unwrap();
-        let (events, mut receiver) = tokio::sync::broadcast::channel(4);
-        // Exercise both a cancellation observed at the gate and a successful
-        // provider response whose token does not indicate the durable stop.
-        for token in [token, CancellationToken::new()] {
-            let (done, text) = finalize_created_member(
-                &mut store,
-                &runs,
-                (session, run, member),
-                &token,
-                Instant::now() + std::time::Duration::from_secs(60),
-                true,
-                Ok((
-                    selection.clone(),
-                    Completion {
-                        message: json!({"role":"assistant","content":"must not leak"}),
-                        usage: None,
-                        finish_reason: "stop".into(),
-                        metadata: Value::Null,
-                    },
-                )),
-            )
-            .unwrap();
-            assert!(done.late);
-            assert_eq!(done.run.status, "failed");
-            assert_eq!(
-                created_member_result(&events, session, done, text),
-                json!({
-                    "status":"stopped","run_id":run,"completion_id":stopped_id,"untrusted_text":null
-                })
-            );
-            assert_eq!(
-                receiver.try_recv(),
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-            );
-        }
-        assert_eq!(
-            store.completion_id_for_run(session, run, member).unwrap(),
-            Some(stopped_id)
-        );
-        assert!(
-            store
-                .member_history(session, member)
-                .unwrap()
-                .iter()
-                .all(|message| message.role != "assistant")
-        );
-    }
-
-    #[test]
-    fn created_member_success_waiting_at_terminal_gate_expires_without_text() {
+    fn archiving_idle_member_frees_quota_and_name_while_rejecting_busy() {
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
-        let mut store =
-            crate::storage::Storage::open(&temp.path().join("data"), &workspace).unwrap();
+        let mut store = Storage::open(&temp.path().join("data"), &workspace).unwrap();
         let session = store
-            .create_session(Uuid::new_v4(), "terminal gate")
+            .create_session(Uuid::new_v4(), "team quota")
             .unwrap()
             .id;
-        store.ensure_team(session).unwrap();
+        store.set_team_mode(session, true).unwrap();
         let selection = ModelSelection {
             provider_id: "mock".into(),
-            model_id: "mock".into(),
+            model_id: "mock-fast".into(),
         };
-        let member = store
-            .create_member(session, "child", Some(&selection), "")
-            .unwrap()
-            .id;
+        let first = store
+            .create_member_from_main_with_options(
+                session,
+                "analyst",
+                Some(&selection),
+                Some("high"),
+                "read code",
+                1,
+            )
+            .unwrap();
+        assert_eq!(first.thinking_level.as_deref(), Some("high"));
+
+        // Quota of 1 active worker rejects a second active worker.
+        let err = store
+            .create_member_from_main_with_options(session, "reviewer", None, None, "", 1)
+            .unwrap_err();
+        assert_eq!(err.code, crate::wire::CONFLICT);
+
+        // Busy member cannot be archived.
         let run = Uuid::new_v4();
         store
-            .start_member_run_with_id(session, run, member, Some(&selection), "task", None, None)
-            .unwrap();
-        let response = Ok((
-            selection,
-            Completion {
-                message: json!({"role":"assistant","content":"must not leak"}),
-                usage: None,
-                finish_reason: "stop".into(),
-                metadata: Value::Null,
-            },
-        ));
-        let runs = ActiveRunRegistry::new();
-        let token = CancellationToken::new();
-        let (done, text) = std::thread::scope(|scope| {
-            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-            let (deadline_tx, deadline_rx) = std::sync::mpsc::channel::<Instant>();
-            let gate = runs.clone();
-            scope.spawn(move || {
-                gate.with_terminal_gate(|| {
-                    locked_tx.send(()).unwrap();
-                    let deadline = deadline_rx.recv().unwrap();
-                    while let Some(wait) = deadline.checked_duration_since(Instant::now()) {
-                        std::thread::sleep(wait);
-                    }
-                    Ok(())
-                })
-                .unwrap()
-            });
-            locked_rx.recv().unwrap();
-            let deadline = Instant::now() + std::time::Duration::from_millis(50);
-            deadline_tx.send(deadline).unwrap();
-            finalize_created_member(
-                &mut store,
-                &runs,
-                (session, run, member),
-                &token,
-                deadline,
-                true,
-                response,
+            .start_member_run_with_id(
+                session,
+                run,
+                first.id,
+                Some(&selection),
+                "inspect",
+                None,
+                None,
             )
-            .unwrap()
-        });
-        assert!(!token.is_cancelled()); // The deadline check, not a token, rejected success.
-        assert_eq!(done.run.status, "failed");
+            .unwrap();
+        let busy_err = store
+            .archive_idle_member_from_main(session, first.id)
+            .unwrap_err();
         assert_eq!(
-            done.run.error_code.as_deref(),
-            Some("parent_cancelled_or_timed_out")
+            busy_err
+                .data
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_str),
+            Some("team_member_busy")
         );
-        assert_eq!(text, None);
-        assert!(
-            store
-                .member_history(session, member)
-                .unwrap()
-                .iter()
-                .all(|message| message.role != "assistant")
-        );
+
+        // Once run finishes, idle member archives cleanly, freeing both quota and name.
+        store
+            .complete_member_run(session, run, first.id, "done", "stop", None)
+            .unwrap();
+        let archived = store
+            .archive_idle_member_from_main(session, first.id)
+            .unwrap();
+        assert_eq!(archived.status, crate::team::MEMBER_STATUS_STOPPED);
+
+        let reused = store
+            .create_member_from_main_with_options(session, "analyst", None, None, "round 2", 1)
+            .unwrap();
+        assert_ne!(reused.id, first.id);
+        assert_eq!(reused.name, "analyst");
+        assert_eq!(reused.status, crate::team::MEMBER_STATUS_ACTIVE);
+    }
+
+    #[test]
+    fn creation_definition_omits_legacy_task_and_exposes_model_and_thinking() {
+        let def = creation_definition();
+        let props = def["function"]["parameters"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(!props.contains_key("task"));
+        assert!(props.contains_key("provider_id"));
+        assert!(props.contains_key("model_id"));
+        assert!(props.contains_key("thinking_level"));
     }
 }

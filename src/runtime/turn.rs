@@ -444,24 +444,16 @@ impl RuntimeService {
         }
         // Never add these tools (or their help entries) to a protected prefix
         // that predates them. New chains freeze their own main registry.
-        // When session team mode is active, hide `subagent.run` unless an
-        // existing protected continuation prefix already froze it, so the
-        // model uses real team members instead of stateless text subagents.
-        let suppress_subagent = creation
-            && !crate::providers::responses::continuation::enabled(&step.model.config)
-            && layout
-                .protected_tool_names
-                .as_ref()
-                .is_none_or(|tools| !tools.contains(wire_tool_name(subagent::NAME)));
+        // Stateless `subagent.run` is retired; multi-agent work runs strictly
+        // through session Team mode tools.
         if !read_only && !step.approval_only && step.model.capabilities.tools {
             for (name, definition) in [
-                (subagent::NAME, subagent::definition as fn() -> Value),
-                (blackboard_tools::GET, blackboard_tools::get_definition),
+                (
+                    blackboard_tools::GET,
+                    blackboard_tools::get_definition as fn() -> Value,
+                ),
                 (blackboard_tools::PUT, blackboard_tools::put_definition),
             ] {
-                if name == subagent::NAME && suppress_subagent {
-                    continue;
-                }
                 if layout
                     .protected_tool_names
                     .as_ref()
@@ -469,6 +461,34 @@ impl RuntimeService {
                 {
                     registry.push(definition());
                     super::extend_help_names(&mut registry, &[name]);
+                }
+            }
+        }
+        if !read_only && !step.approval_only && step.model.capabilities.tools {
+            for (name, definition) in super::team::extra_management_definitions() {
+                let allowed = layout
+                    .protected_tool_names
+                    .as_ref()
+                    .is_none_or(|tools| tools.contains(wire_tool_name(name)));
+                if creation && allowed {
+                    registry.push(definition);
+                }
+                if help && allowed {
+                    super::extend_help_names(&mut registry, &[name]);
+                }
+            }
+        } else if read_only && team_communication && step.model.capabilities.tools {
+            let dynamic = super::team::dynamic_team_tools(&step.model.config);
+            for (name, definition) in super::team::read_only_definitions() {
+                if layout
+                    .protected_tool_names
+                    .as_ref()
+                    .is_none_or(|tools| tools.contains(wire_tool_name(name)))
+                {
+                    registry.push(definition);
+                    if !dynamic {
+                        super::extend_help_names(&mut registry, &[name]);
+                    }
                 }
             }
         }
@@ -3824,7 +3844,6 @@ pub(super) mod legacy_prefix_fixture {
         if matches!(version, Some(Version::BeforeSystemClock)) {
             let added_later = [
                 crate::tools::SYSTEM_TIME_TOOL,
-                super::wire_tool_name(super::subagent::NAME),
                 super::wire_tool_name(super::blackboard_tools::GET),
                 super::wire_tool_name(super::blackboard_tools::PUT),
             ];

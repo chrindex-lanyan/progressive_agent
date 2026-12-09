@@ -107,6 +107,16 @@ pub struct TeamTaskView<'a> {
     /// None means unowned. A task owned by anyone, including this member, is
     /// not claimable by a new queue-steal attempt.
     pub owner: Option<&'a str>,
+    /// Optional preferred active child member id. If that member is active and
+    /// busy, this task waits instead of falling back to another worker. If the
+    /// preferred member is archived or absent, dispatch falls through to
+    /// `preferred_model` or default dispatch.
+    pub preferred_member_id: Option<&'a str>,
+    /// Optional preferred `(provider_id, model_id)`. If any active worker in
+    /// the team uses this model, only matching workers may take this task (and
+    /// the task waits while matching workers are busy). Only when no active
+    /// worker in the team has this model does dispatch fall back to default.
+    pub preferred_model: Option<(&'a str, &'a str)>,
     /// Direct task dependencies. Every referenced task must exist and be
     /// completed; missing, self-referential, or non-completed dependencies fail
     /// closed.
@@ -127,6 +137,8 @@ pub struct TeamMemberView<'a> {
     pub role: MemberRole,
     pub status: MemberStatus,
     pub active_run_id: Option<&'a str>,
+    /// Effective resolved `(provider_id, model_id)` for this worker.
+    pub model: Option<(&'a str, &'a str)>,
     /// Set on a subagent created/assigned by the Lead outside the team queue.
     pub external_lead_assigned: bool,
 }
@@ -166,10 +178,59 @@ pub fn should_claim(task: &TeamTaskView<'_>, member: &TeamMemberView<'_>) -> boo
 /// Duplicate or empty task ids fail closed as None because dependency lookup and
 /// ownership would otherwise be ambiguous. The returned task is only a
 /// candidate; the caller must choose a member and perform the CAS claim.
-pub fn next_ready_task<'a, 'b>(
+fn is_active_internal_worker(member: &TeamMemberView<'_>) -> bool {
+    !member.id.is_empty()
+        && member.role == MemberRole::Worker
+        && !member.external_lead_assigned
+        && member.status != MemberStatus::Stopped
+}
+
+/// Ordered idle workers allowed to claim `task` under team affinity rules:
+/// 1. If `preferred_member_id` matches an active internal worker, only that
+///    member may take the task (returning empty while it is busy so it waits).
+/// 2. Otherwise, if `preferred_model` matches at least one active internal
+///    worker in the team, only idle workers with that model are returned
+///    (returning empty while all matching workers are busy).
+/// 3. If no active worker matches the preferred target/model (or none was
+///    specified), fall back to all idle claimable internal workers.
+pub fn eligible_workers<'a, 'b>(
+    task: &TeamTaskView<'a>,
+    members: &'b [TeamMemberView<'b>],
+) -> Vec<&'b TeamMemberView<'b>> {
+    if let Some(pref_id) = task.preferred_member_id
+        && let Some(member) = members
+            .iter()
+            .find(|m| is_active_internal_worker(m) && m.id == pref_id)
+    {
+        return should_claim(task, member)
+            .then_some(member)
+            .into_iter()
+            .collect();
+    }
+    if let Some(pref_model) = task.preferred_model {
+        let matching_active: Vec<&TeamMemberView<'b>> = members
+            .iter()
+            .filter(|m| is_active_internal_worker(m) && m.model == Some(pref_model))
+            .collect();
+        if !matching_active.is_empty() {
+            return matching_active
+                .into_iter()
+                .filter(|m| should_claim(task, m))
+                .collect();
+        }
+    }
+    members.iter().filter(|m| should_claim(task, m)).collect()
+}
+
+/// Returns the highest-priority dependency-ready pending internal queue task
+/// paired with its affinity-eligible idle workers.
+///
+/// Tasks waiting for a busy preferred member/model are skipped without
+/// head-of-line blocking lower-priority tasks that another idle worker can run.
+pub fn next_dispatch<'a, 'b>(
     tasks: &'a [TeamTaskView<'a>],
     members: &'b [TeamMemberView<'b>],
-) -> Option<&'a TeamTaskView<'a>> {
+) -> Option<(&'a TeamTaskView<'a>, Vec<&'b TeamMemberView<'b>>)> {
     if tasks.is_empty() || members.is_empty() {
         return None;
     }
@@ -184,20 +245,30 @@ pub fn next_ready_task<'a, 'b>(
     let statuses: HashMap<&str, TaskStatus> =
         tasks.iter().map(|task| (task.id, task.status)).collect();
 
-    let mut candidates: Vec<&TeamTaskView<'a>> = tasks
+    let mut candidates: Vec<(&TeamTaskView<'a>, Vec<&TeamMemberView<'b>>)> = tasks
         .iter()
         .filter(|task| dependencies_completed(task, &statuses))
-        .filter(|task| members.iter().any(|member| should_claim(task, member)))
+        .filter_map(|task| {
+            let workers = eligible_workers(task, members);
+            (!workers.is_empty()).then_some((task, workers))
+        })
         .collect();
 
-    candidates.sort_by(|left, right| {
+    candidates.sort_by(|(left, _), (right, _)| {
         right
             .priority
             .cmp(&left.priority)
             .then_with(|| left.created_at.cmp(right.created_at))
             .then_with(|| left.id.cmp(right.id))
     });
-    candidates.first().copied()
+    candidates.into_iter().next()
+}
+
+pub fn next_ready_task<'a, 'b>(
+    tasks: &'a [TeamTaskView<'a>],
+    members: &'b [TeamMemberView<'b>],
+) -> Option<&'a TeamTaskView<'a>> {
+    next_dispatch(tasks, members).map(|(task, _)| task)
 }
 
 fn dependencies_completed(task: &TeamTaskView<'_>, statuses: &HashMap<&str, TaskStatus>) -> bool {

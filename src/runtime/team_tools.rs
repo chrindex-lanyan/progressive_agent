@@ -42,7 +42,17 @@ pub(super) fn member_tool_model(
     runtime: &RuntimeService,
     selection: &ModelSelection,
 ) -> Result<ActiveModel, RpcError> {
-    let model = runtime.registry().resolve(selection)?;
+    member_tool_model_with_thinking(runtime, selection, None)
+}
+
+pub(super) fn member_tool_model_with_thinking(
+    runtime: &RuntimeService,
+    selection: &ModelSelection,
+    thinking_level: Option<&str>,
+) -> Result<ActiveModel, RpcError> {
+    let model = runtime
+        .registry()
+        .resolve_with_thinking(selection, thinking_level)?;
     if !model.capabilities.tools {
         return Err(member_error(
             "member_tools_unsupported",
@@ -1642,6 +1652,14 @@ impl Engine {
 impl RuntimeService {
     pub fn member_tool_model(&self, selection: &ModelSelection) -> Result<ActiveModel, RpcError> {
         member_tool_model(self, selection)
+    }
+
+    pub fn member_tool_model_with_thinking(
+        &self,
+        selection: &ModelSelection,
+        thinking_level: Option<&str>,
+    ) -> Result<ActiveModel, RpcError> {
+        member_tool_model_with_thinking(self, selection, thinking_level)
     }
 
     pub fn supports_member_tools(&self, selection: &ModelSelection) -> Result<bool, RpcError> {

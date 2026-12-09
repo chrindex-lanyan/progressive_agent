@@ -245,7 +245,7 @@ impl RuntimeService {
         if super::plugin_tools::is_plugin_tool(&slot.name) {
             return super::plugin_tools::call(self, session, run, step, slot, snapshot, args).await;
         }
-        if slot.name == super::team::CREATION_TOOL
+        if super::team::TEAM_MGMT_NAMES.contains(&slot.name.as_str())
             || super::team_messaging::LEADER_NAMES.contains(&slot.name.as_str())
         {
             let Some(snapshot) = snapshot else {
@@ -274,8 +274,8 @@ impl RuntimeService {
                     .policy_rejection(session, slot, "team_tool_not_in_snapshot")
                     .await;
             }
-            return if slot.name == super::team::CREATION_TOOL {
-                super::team::call_creation(self, session, run, step, slot, args).await
+            return if super::team::TEAM_MGMT_NAMES.contains(&slot.name.as_str()) {
+                super::team::call_management(self, session, run, step, slot, args).await
             } else {
                 super::team_messaging::call_leader(self, session, run, step, slot, args).await
             };

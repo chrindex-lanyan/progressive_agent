@@ -172,6 +172,11 @@ impl EditableSettings {
             "model_retry_limit"
         );
         ranged!(
+            (1..=crate::team::MAX_TEAM_MEMBERS as u32).contains(&runtime.max_team_members),
+            "runtime",
+            "max_team_members"
+        );
+        ranged!(
             (1..=2_592_000).contains(&runtime.approval_timeout_seconds),
             "runtime",
             "approval_timeout_seconds"
@@ -315,6 +320,7 @@ pub fn schema() -> Value {
             "runtime.context_budget_tokens": {"type":"integer","nullable":true,"min":1,"max":16_777_216,"unit":"tokens","description":"Optional operator input cap; null follows the selected model window and never enlarges it."},
             "runtime.empty_reply_limit": integer(1, 100, "replies", "Consecutive empty model replies tolerated before failing the turn."),
             "runtime.model_retry_limit": integer(0, 10, "retries", "Retries after a retryable model failure: transport, rate_limit, server, or HTTP 429/5xx. In-stream SSE error events use the same classification, so rate_limit/overloaded retry inside a healthy HTTP 200 stream. Incomplete, cancelled, protocol, configuration and policy failures are never retried."),
+            "runtime.max_team_members": integer(1, crate::team::MAX_TEAM_MEMBERS as u64, "members", "Maximum active (non-archived) child members allowed per session team."),
             "runtime.approval_timeout_seconds": integer(1, 2_592_000, "seconds", "Deadline for a human approval."),
             "runtime.skills.extra_dirs": {"type":"object","max_items":8,"description":"Named additional read-only Skills roots. Save absolute paths; aliases keep identities stable."},
             "runtime.skills.disabled": {"type":"array","description":"Source-qualified skill identities disabled for new steps."},

@@ -363,7 +363,7 @@ test('page sizes 20/50/100 are explicit; changing page size returns to offset 0 
   assert.equal(auditCalls(f).length, beforeSize, 'page-size change must not auto-query');
   assert.equal(rows(f).length, 0, 'page-size change clears the stale page');
   assert.equal(section(f).getAttribute('data-audit-mode'), 'idle');
-  assert.match(summaryText(f), /offset 0/);
+  assert.match(summaryText(f), /首页/);
   f.node('settings-kb-audit-read').onclick();
   assert.equal(await waitFor(() => auditCalls(f).length === beforeSize + 1 && rows(f).length === 50), true);
   assert.equal(auditCalls(f).at(-1).params.offset, 0);

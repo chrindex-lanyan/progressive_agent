@@ -90,9 +90,9 @@ test('plugin status renders read-only snapshots and never synthesizes lifecycle 
   assert.equal(pluginStatusSupported(f.state), true);
   const view = createPluginStatusView(f.state, {rpc:f.rpc, onStatus:(_text, _kind) => {}});
   assert.equal(await view.load(), true);
-  assert.match(f.node('settings-plugin-status-summary').textContent, /只读快照：是/);
+  assert.match(f.node('settings-plugin-status-summary').textContent, /运行中 · 容量/);
   assert.match(f.node('settings-plugin-list').textContent, /Demo/);
-  assert.match(f.node('settings-plugin-list').textContent, /已由 Core 脱敏/);
+  assert.match(f.node('settings-plugin-list').textContent, /\[redacted\]/);
   assert.equal(f.node('settings-plugin-status-refresh').disabled, false);
   assert.equal(f.calls.filter(call => call.method === 'plugin.status').length, 1);
 });
@@ -127,11 +127,11 @@ test('plugin failed state is terminal, shows restart_attempt and no old endpoint
   });
   const view = createPluginStatusView(f.state, {rpc:f.rpc, onStatus:(_text, _kind) => {}});
   assert.equal(await view.load(), true);
-  assert.match(f.node('settings-plugin-status-summary').textContent, /状态：失败/);
+  assert.match(f.node('settings-plugin-status-summary').textContent, /^失败/);
   assert.equal(view.response().state, 'failed');
   const details = descendants(f.node('settings-plugin-list')).find(node => node.tagName === 'DETAILS');
   assert.match(details.textContent, /state=failed/);
-  assert.match(f.node('settings-plugin-status-summary').textContent, /重启次数：3/);
+  assert.match(f.node('settings-plugin-status-summary').textContent, /重启 3 次/);
   assert.match(f.node('settings-plugin-list').textContent, /重启次数已耗尽/);
   assert.equal(descendants(f.node('settings-plugin-list')).some(node => node.className.includes('settings-plugin-item')), false);
   assert.doesNotMatch(f.node('settings-plugin-list').textContent, /接入地址：/);
@@ -443,9 +443,7 @@ test('missing auto_wake is shown as unavailable, not false', async t => {
   const view = createTeamView(f.state, {rpc:f.rpc, onStatus:() => {}});
   assert.equal(await view.load(), true);
   const summary = f.node('settings-team-capabilities').textContent;
-  for (const label of ['单轮', '工具', '自动派发', 'await', '自动唤醒']) {
-    assert.match(summary, new RegExp(label + ' 不可得'));
-  }
+  assert.equal(summary, '无已启用能力');
   assert.doesNotMatch(summary, /自动唤醒 否/);
   assert.deepEqual(f.calls.map(call => call.method).sort(), ['team.get','team.message.list']);
 });
@@ -1190,7 +1188,7 @@ test('candidate diff clamps long active and candidate text', async t => {
   for (let i = 0; i < 40 && !f.calls.some(call => call.method === 'kb.proposal.get'); i++) await new Promise(resolve => setTimeout(resolve, 0));
   for (let i = 0; i < 40 && view.isReviewBusy(); i++) await new Promise(resolve => setTimeout(resolve, 0));
   const rendered = f.node('settings-kb-review-diff').textContent;
-  assert.match(rendered, /显示已截断/);
+  assert.match(rendered, /已截断/);
   assert.ok(rendered.length < 16000, 'diff must not materialize 10k+10k raw text');
 });
 
@@ -1363,7 +1361,7 @@ test('relation graph fails closed on bad scope/item/depth/arrays/IDs/dangling/li
   for (mode = 0; mode < 8; mode++) {
     f.node('settings-kb-graph-open').onclick();
     for (let i = 0; i < 40 && graphCallModes.length < mode + 1; i++) await new Promise(resolve => setTimeout(resolve, 0));
-    for (let i = 0; i < 40 && f.node('settings-kb-graph-status').textContent.includes('正在读取'); i++) await new Promise(resolve => setTimeout(resolve, 0));
+    for (let i = 0; i < 40 && f.node('settings-kb-graph-status').textContent.includes('加载中'); i++) await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(f.node('settings-kb-graph-svg').childNodes.length, 0, 'mode ' + mode + ' must close the graph; status=' + f.node('settings-kb-graph-status').textContent);
     assert.match(f.node('settings-kb-graph-status').textContent, /失败关闭|已关闭/);
   }
@@ -2555,7 +2553,7 @@ test('v10 activity snapshot and explicit completion list are read-only and indep
   assert.match(text, /run-1/);
   assert.match(text, /已停止/);
   assert.match(text, /失联（孤儿）/);
-  assert.match(text, /auto_dispatch=false/);
+  assert.match(text, /自动派发：未启用/);
   assert.equal(setup.f.calls.some(call => call.method === 'team.member.invoke'), false);
   assert.equal(setup.f.calls.some(call => call.method === 'team.task.claim_next'), false);
   setup.completions.push(...teamV10View('session-1').activity.recent_completions);
@@ -2570,8 +2568,8 @@ test('v10 activity snapshot and explicit completion list are read-only and indep
   setup.f.node('settings-team-completion-refresh').onclick();
   for (let i = 0; i < 40 && setup.f.calls.filter(call => call.method === 'team.completion.list').length < 2; i++) await waitTicks(0);
   for (let i = 0; i < 40 && view.isCompletionBusy(); i++) await waitTicks(0);
-  assert.match(setup.f.node('settings-team-completion-list').textContent, /当前没有持久 completion/);
-  assert.match(setup.f.node('settings-team-completion-status').textContent, /已读取 0 条/);
+  assert.equal(setup.f.node('settings-team-completion-list').textContent, '[空]');
+  assert.match(setup.f.node('settings-team-completion-status').textContent, /共 0 条/);
 });
 
 test('team.activity busy pending is consumed while inactive and reactivates only once', async t => {
@@ -2684,7 +2682,7 @@ test('activity malformed only hides auto subarea; completion malformed preserves
   setup.view.activity = {members:[]};
   const view = createTeamView(setup.f.state, {rpc:setup.f.rpc, onStatus:(message) => { setup.f.node('settings-team-status').textContent = message; }});
   assert.equal(await view.load(), true);
-  assert.match(setup.f.node('settings-team-activity-status').textContent, /不符合合同/);
+  assert.match(setup.f.node('settings-team-activity-status').textContent, /格式异常/);
   assert.match(setup.f.node('settings-team-activity-dispatches').textContent, /未渲染/);
   assert.match(setup.f.node('settings-team-tasks').textContent, /Auto eligibility/);
   assert.match(setup.f.node('settings-team-members').textContent, /Leader/);
@@ -2692,14 +2690,14 @@ test('activity malformed only hides auto subarea; completion malformed preserves
   setup.view = teamV10View('session-1');
   setup.view.activity.active_dispatches[0].attempt = '1';
   assert.equal(await view.load(), true, 'malformed activity must not fail the base team load');
-  assert.match(setup.f.node('settings-team-activity-status').textContent, /不符合合同/);
+  assert.match(setup.f.node('settings-team-activity-status').textContent, /格式异常/);
   assert.match(setup.f.node('settings-team-activity-dispatches').textContent, /未渲染/);
   setup.completions.push(...teamV10View('session-1').activity.recent_completions);
   setup.f.node('settings-team-completion-refresh').onclick();
   for (let i = 0; i < 40 && view.isCompletionBusy(); i++) await waitTicks(0);
   const bad = setup.f.calls.find(call => call.method === 'team.completion.list');
   assert.ok(bad);
-  assert.match(setup.f.node('settings-team-completion-status').textContent, /已读取 3 条/);
+  assert.match(setup.f.node('settings-team-completion-status').textContent, /共 3 条/);
   const preserved = setup.f.node('settings-team-completion-list').textContent;
   const rejectCompletion = async reply => {
     const before = setup.f.calls.filter(call => call.method === 'team.completion.list').length;
@@ -2707,7 +2705,7 @@ test('activity malformed only hides auto subarea; completion malformed preserves
     setup.f.node('settings-team-completion-refresh').onclick();
     for (let i = 0; i < 40 && view.isCompletionBusy(); i++) await waitTicks(0);
     assert.equal(setup.f.calls.filter(call => call.method === 'team.completion.list').length, before + 1, 'malformed reads must not retry');
-    assert.match(setup.f.node('settings-team-completion-status').textContent, /不符合合同/);
+    assert.match(setup.f.node('settings-team-completion-status').textContent, /格式异常/);
     assert.equal(setup.f.node('settings-team-completion-list').textContent, preserved);
   };
   await rejectCompletion({completions:[]});
@@ -2724,7 +2722,7 @@ test('activity malformed only hides auto subarea; completion malformed preserves
   assert.equal(descendants(setup.f.node('settings-team-members')).some(node => node.tagName === 'SCRIPT'), false);
   const recent = setup.f.node('settings-team-activity-completions').textContent;
   assert.match(recent, /<img src=x onerror=alert\(1\)>/);
-  assert.match(recent, /显示已截断/);
+  assert.match(recent, /已截断/);
   assert.equal(setup.f.calls.some(call => call.method === 'team.task.save'), false);
   view.clear();
 });
@@ -2919,7 +2917,7 @@ test('evidence candidate diff is ID-based, order-insensitive, new rows always ad
   assert.match(diff, /unchanged/);
   assert.match(diff, /removed/);
   assert.match(diff, /<img src=x onerror=alert\(1\)>/);
-  assert.match(diff, /显示已截断/);
+  assert.match(diff, /已截断/);
   assert.equal(descendants(setup.f.node('settings-kb-review-diff')).some(node => node.tagName === 'IMG'), false);
   assert.equal(descendants(setup.f.node('settings-kb-review-diff')).some(node => node.tagName === 'SCRIPT'), false);
 
@@ -3291,7 +3289,7 @@ test('relation diff is ID/order-insensitive, excludes incoming edges, and render
   assert.match(diff, /added 2 · modified 0 · removed 1 · unchanged 1/);
   assert.match(diff, /端点 CAS 表：.*22222222.*5.*33333333.*7/);
   assert.match(diff, /<img src=x onerror=alert\(1\)>/);
-  assert.match(diff, /显示已截断/);
+  assert.match(diff, /已截断/);
   assert.equal(descendants(setup.f.node('settings-kb-review-diff')).some(node => node.tagName === 'IMG'), false);
   assert.equal(setup.calls.some(call => call.method === 'kb.relation.create' || call.method === 'kb.relation.delete'), false);
   assert.equal(setup.calls.some(call => call.method === 'kb.item.update'), false);
@@ -4099,7 +4097,7 @@ test('accepted restart keeps the old snapshot and blocks refresh/restart until c
   const button = f.node('settings-plugin-status-restart');
   assert.equal(button.hidden, false);
   assert.equal(button.disabled, false);
-  assert.match(f.node('settings-plugin-status-restart-hint').textContent, /只重启当前托管/);
+  assert.match(f.node('settings-plugin-status-restart-hint').textContent, /断开当前连接/);
   button.onclick();
   for (let i = 0; i < 80 && !f.calls.some(call => call.method === 'plugin.restart'); i++) {
     await new Promise(resolve => setTimeout(resolve, 0));
@@ -4119,7 +4117,7 @@ test('accepted restart keeps the old snapshot and blocks refresh/restart until c
   assert.match(confirmText, /回收旧客户端/);
   assert.match(confirmText, /Core 已接纳的工作不会取消/);
   assert.equal(button.disabled, true);
-  assert.match(f.node('settings-plugin-status-summary').textContent, /状态：运行中/);
+  assert.match(f.node('settings-plugin-status-summary').textContent, /^运行中/);
   assert.match(f.node('settings-plugin-status-summary').textContent, /旧快照/);
   assert.match(f.node('settings-plugin-list').textContent, /Demo/);
   view.render(); view.render();
@@ -4166,11 +4164,11 @@ test('old Core without plugin.restart hides restart and never infers it from rea
   const view = createPluginStatusView(f.state, {rpc:f.rpc, onStatus:(value, kind) => events.push({value, kind})});
   assert.equal(pluginRestartSupported(f.state), false);
   assert.equal(await view.load(), true);
-  assert.match(f.node('settings-plugin-status-summary').textContent, /只读快照：是/);
+  assert.match(f.node('settings-plugin-status-summary').textContent, /运行中 · 容量/);
   const button = f.node('settings-plugin-status-restart');
   assert.equal(button.hidden, true);
   assert.equal(button.disabled, true);
-  assert.match(f.node('settings-plugin-status-restart-hint').textContent, /未提供状态读取和重启能力/);
+  assert.equal(f.node('settings-plugin-status-restart-hint').textContent, '');
   button.onclick();
   await pluginIdle(view);
   assert.equal(f.calls.filter(call => call.method === 'plugin.restart').length, 0);
@@ -4190,7 +4188,7 @@ test('partial restart support is explicitly unavailable until the latest status 
   const button = f.node('settings-plugin-status-restart');
   assert.equal(button.hidden, false, 'both capabilities make the entry visible');
   assert.equal(button.disabled, true, 'but no latest snapshot yet');
-  assert.match(f.node('settings-plugin-status-restart-hint').textContent, /尚未读取最新插件状态/);
+  assert.match(f.node('settings-plugin-status-restart-hint').textContent, /请先刷新状态/);
   button.onclick();
   await pluginIdle(view);
   assert.equal(await view.load(), true);
@@ -4310,7 +4308,7 @@ test('restart error preserves the snapshot, shows the real error and permits an 
   assert.equal(restartCalls, 2);
   assert.equal(view.isAccepted(), true);
   assert.equal(statusCalls, 1);
-  assert.match(f.node('settings-plugin-status-summary').textContent, /状态：启动中/);
+  assert.match(f.node('settings-plugin-status-summary').textContent, /^启动中/);
   assert.equal(f.node('settings-plugin-status-restart-note').hidden, false);
   assert.deepEqual(f.calls.filter(call => call.method === 'plugin.restart').map(call => call.params),
     [{confirm:true},{confirm:true}]);

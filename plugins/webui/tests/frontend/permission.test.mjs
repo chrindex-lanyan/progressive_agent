@@ -127,7 +127,9 @@ test('workbench lifecycle, capabilities, running and pending approvals gate chan
   f.state.workspaceLifecycle = {execution_available:true};
   f.state.data.active_run_id = 'run-1';
   f.sync(); assert.equal(f.select.disabled, true);
-  assert.match(f.note.textContent, /运行或等待审批/);
+  assert.equal(f.note.textContent, '');
+  assert.equal(f.note.hidden, true);
+  assert.match(f.select.title, /运行或等待审批/);
   await f.choose(mode.full);
   f.state.data.active_run_id = null;
   f.state.data.pending_approval_id = 'approval-1';
@@ -136,7 +138,8 @@ test('workbench lifecycle, capabilities, running and pending approvals gate chan
   f.state.data.pending_approval_id = null;
   f.state.capabilities.delete(SESSION_PERMISSION_SET);
   f.sync(); assert.equal(f.select.disabled, true);
-  assert.match(f.note.textContent, /未声明/);
+  assert.equal(f.note.textContent, '');
+  assert.match(f.select.title, /不支持切换权限/);
   await f.choose(mode.read);
   assert.deepEqual(f.calls, []); assert.deepEqual(f.confirms, []);
   f.state.capabilities.add(SESSION_PERMISSION_SET);

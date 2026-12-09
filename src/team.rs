@@ -16,6 +16,11 @@ use uuid::Uuid;
 
 pub(crate) const MODE_EVENT: &str = "team.mode.changed";
 pub(crate) const CREATION_TOOL: &str = "team.member.create";
+pub(crate) const MEMBER_ARCHIVE_TOOL: &str = "team.member.archive";
+pub(crate) const MEMBER_LIST_TOOL: &str = "team.member.list";
+pub(crate) const TASK_CREATE_TOOL: &str = "team.task.create";
+pub(crate) const TASK_LIST_TOOL: &str = "team.task.list";
+pub(crate) const TASK_CANCEL_TOOL: &str = "team.task.cancel";
 pub(crate) const MESSAGE_SEND_TOOL: &str = "team.message.send";
 pub(crate) const MEMBER_MESSAGE_WAKE_INPUT: &str =
     "Respond to the pending message from your team lead.";
@@ -75,6 +80,7 @@ pub(crate) fn validate_mode_change(
 
 pub const MAX_MEMBER_NAME_BYTES: usize = 64;
 pub const MAX_MEMBER_CONTEXT_BYTES: usize = 8192;
+pub const DEFAULT_MAX_TEAM_MEMBERS: usize = 8;
 pub const MAX_TEAM_MEMBERS: usize = 32;
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024;
 pub const MAX_MEMBER_OUTPUT_BYTES: usize = 256 * 1024;
@@ -130,6 +136,10 @@ pub fn valid_member_context(context: &str) -> bool {
         && !context
             .chars()
             .any(|c| c.is_control() && c != '\n' && c != '\t')
+}
+
+pub fn valid_thinking_level(level: &str) -> bool {
+    nonempty_bounded(level, 64) && level.trim() == level && !level.chars().any(char::is_control)
 }
 
 pub fn valid_task_status(status: &str) -> bool {
@@ -200,6 +210,8 @@ pub struct TeamMember {
     pub name: String,
     pub role: String,
     pub model_selection: Option<ModelSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
     pub status: String,
     pub context: String,
     pub revision: u64,
@@ -233,6 +245,7 @@ pub struct TeamMessage {
 pub enum MemberWaitTarget {
     Run(Uuid),
     Message(Uuid),
+    Task(Uuid),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -247,6 +260,10 @@ pub struct TeamTask {
     #[serde(default)]
     pub tools: bool,
     pub owner_member_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_member_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_model: Option<ModelSelection>,
     pub blocked_by: Vec<Uuid>,
     pub write_scopes: Vec<String>,
     pub priority: i64,
@@ -258,7 +275,7 @@ pub struct TeamTask {
 /// Field names intentionally use `TaskSave` at the RPC boundary. A save without
 /// an id creates; a save with an id replaces the stored fields and requires
 /// `expected_revision` at the call site.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskSave {
     #[serde(default)]
@@ -279,6 +296,14 @@ pub struct TaskSave {
     /// Explicitly release an owner; None alone preserves it on partial update.
     #[serde(default)]
     pub clear_owner: bool,
+    #[serde(default)]
+    pub preferred_member_id: Option<Uuid>,
+    #[serde(default)]
+    pub clear_preferred_member: bool,
+    #[serde(default)]
+    pub preferred_model: Option<ModelSelection>,
+    #[serde(default)]
+    pub clear_preferred_model: bool,
     #[serde(default)]
     pub blocked_by: Vec<Uuid>,
     /// Explicitly remove every dependency; an empty list alone preserves them.

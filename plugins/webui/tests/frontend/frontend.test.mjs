@@ -65,7 +65,7 @@ test('fenced code and original whitespace remain exact',()=>{
   assert.ok(messageNode(doc,item).textContent.endsWith(item.message.content));
 });
 test('long content has an explicit truncation note and bounded formatting nodes',()=>{
-  assert.ok(clipped('x'.repeat(MAX_CHARS+1)).includes('显示已截断'));
+  assert.ok(clipped('x'.repeat(MAX_CHARS+1)).includes('已截断'));
   const tree=markdown(doc,('**a** '.repeat(300)+'\n').repeat(30));
   assert.ok(descendants(tree).length<=MAX_NODES+15,'formatting nodes bounded');
   assert.ok(tree.textContent.includes('上限')||tree.textContent.includes('截断'));
@@ -228,7 +228,7 @@ test('preview of a durably completed step is rejected even if never seen before'
 });
 test('replay renderer uses actual projection_versions and request hash DTO',()=>{
   const nodes=replayNodes(doc,{replayable:true,network_called:false,tools_called:false,projection_versions:[2,7],requests:[{snapshot_event_id:'snap',matches:true,rebuilt_sha256:'abc123'}]});
-  const combined=nodes.map(n=>n.textContent).join(' ');assert.ok(combined.includes('[2,7]'));assert.ok(combined.includes('匹配：是'));assert.ok(combined.includes('重建 SHA-256：abc123'));
+  const combined=nodes.map(n=>n.textContent).join(' ');assert.ok(combined.includes('[2,7]'));assert.ok(combined.includes('一致'));assert.ok(combined.includes('SHA-256 abc123'));
   assert.equal(nodes.filter(n=>n.className==='replay-item').length,1);
 });
 

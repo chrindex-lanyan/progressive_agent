@@ -40,19 +40,19 @@ export function renderGrantHistory(document, history, {error = '', stale = false
   rows.replaceChildren();
   root.hidden = !history && !error;
   note.textContent = error || (history
-    ? '仅保留本次登录最近 128 条记录，登出或重启后清除。记录按发生顺序倒序排列，不代表当前权限。'
-      + (history.truncated ? '较早记录已超出保留范围。' : '')
-      + (stale ? '授权记录待核对，请刷新授权与记录。' : '')
+    ? '保留本次登录最近 128 条（非当前权限）'
+      + (history.truncated ? ' · 较早记录已截断' : '')
+      + (stale ? ' · 待刷新' : '')
     : '');
   if (!history) return;
-  if (!history.events.length) rows.append(el(document, 'li', 'empty', '本次登录暂无授权变更。'));
+  if (!history.events.length) rows.append(el(document, 'li', 'empty', '[空]'));
   for (const event of history.events) {
     const grant = event.grant;
     const row = el(document, 'li', 'card settings-kb-grant-event');
     row.append(el(document, 'strong', '', (event.action === 'granted' ? '授予' : '撤销')
-      + '全局' + (grant.scope === 'write' ? '写入' : '读取') + ' · ' + (formatLocalTime(event.occurred_at) ?? '不可得')));
+      + '全局' + (grant.scope === 'write' ? '写入' : '读取') + ' · ' + (formatLocalTime(event.occurred_at) ?? '—')));
     row.append(el(document, 'p', 'hint', '操作者：' + event.actor + ' · 授权对象：' + grant.subject));
-    row.append(el(document, 'p', 'hint', '创建者：' + grant.created_by + ' · 创建时间：' + (formatLocalTime(grant.created_at) ?? '不可得')));
+    row.append(el(document, 'p', 'hint', grant.created_by + ' · ' + (formatLocalTime(grant.created_at) ?? '—')));
     row.append(el(document, 'p', 'hint', '授权 ID：' + grant.grant_id));
     rows.append(row);
   }

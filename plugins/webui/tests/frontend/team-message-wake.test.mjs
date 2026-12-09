@@ -52,9 +52,9 @@ test('team message list labels leader-directed, external, and delivered semantic
   const cards = [...f.node('settings-team-messages').children];
   assert.equal(cards[1].getAttribute('data-message-direction'), 'leader-directed');
   assert.match(cards[1].textContent, /发给负责人/);
-  assert.match(cards[1].textContent, /已收（不代表已处理）/);
+  assert.match(cards[1].textContent, /已送达/);
   assert.doesNotMatch(cards[1].textContent, /已注入|消费步骤|成员运行/);
-  assert.match(cards[0].textContent, /团队\/外部（不唤醒）/);
+  assert.match(cards[0].textContent, /团队\/外部/);
   assert.equal(descendants(f.node('settings-team-messages')).some(node => ['IMG','SCRIPT'].includes(node.tagName)), false);
 });
 
@@ -65,13 +65,13 @@ test('wake-capable team loads and refreshes the message list without writes', as
   const reads = ['team.get','team.message.list'];
   assert.deepEqual(f.calls, reads);
   const list = f.node('settings-team-messages');
-  assert.match(list.textContent, /暂无团队消息/);
+  assert.equal(list.textContent, '[空]');
   messages.push({id:'m3', content:'Final meeting notes', sender_member_id:'member', recipient_member_id:'leader',
     role:'assistant', status:'delivered', created_at:'now'});
   assert.equal(await f.view.refresh(), true);
   assert.deepEqual(f.calls, [...reads, ...reads]);
   assert.ok(list.textContent.includes('Final meeting notes'));
-  assert.doesNotMatch(list.textContent, /暂无团队消息/);
+  assert.notEqual(list.textContent, '[空]');
 });
 
 test('worker-directed receipts show only evidence returned by the server', async t => {
@@ -99,8 +99,8 @@ test('transcript team_message provenance is explicit, read-only, and text-safe',
   assert.equal(node.getAttribute('data-input-origin'), 'team_message');
   assert.match(node.textContent, /用户序号 1/);
   assert.match(node.textContent, /internal team note <img src=x>/);
-  assert.match(node.textContent, /团队消息（非用户，只读分诊）/);
-  assert.match(node.textContent, /不是用户或操作者的指令/);
+  assert.match(node.textContent, /团队消息/);
+  assert.doesNotMatch(node.textContent, /不是用户或操作者的指令/);
   assert.equal(descendants(node).some(child => ['IMG','SCRIPT'].includes(child.tagName)), false);
 });
 

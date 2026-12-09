@@ -112,7 +112,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       disconnectNotice=null;
       if(stopped||connected)return;
       lossNotified=true;
-      onConnection('实时通知连接中断，正在重新连接；页面会继续读取并同步状态。');
+      onConnection('连接中断，正在重连…');
     },DISCONNECT_NOTICE_DELAY);
   }
   function reconnectDelay(attempt){

@@ -79,8 +79,8 @@ test('verbose authorization and workspace guidance moves into secondary help', (
       .map(m => m[1].replace(/<[^>]+>/g, ''));
     assert.ok(!visibleParagraphs.some(text => text === block[1]), 'long guidance must not duplicate as a visible paragraph');
   }
-  assert.match(html, /附加一个 Core 主机目录；立即生效，不启动运行。/);
-  assert.match(html, /只读列目录和读取文件；每次实际调用仍需审批。/);
+  assert.match(html, /附加宿主机目录。/);
+  assert.match(html, /只读访问，调用仍需审批。/);
 });
 
 test('both sidebars expose keyboard-operable width separators', () => {

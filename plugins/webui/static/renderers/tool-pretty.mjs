@@ -195,7 +195,7 @@ function renderListing(doc,parent,key,args,env){
   if(chips.length){const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);}
   if(env.ok===false){appendErrorCallout(doc,parent,env.error,env.obj);return;}
   if(!list)return;
-  if(!list.length){parent.append(el(doc,'p','tool-pretty-empty','（无匹配项）'));return;}
+  if(!list.length){parent.append(el(doc,'p','tool-pretty-empty','[空]'));return;}
   const lines=list.map(entry=>{
     if(typeof entry==='string')return entry;
     if(!isObject(entry))return String(entry??'');
@@ -219,7 +219,7 @@ function renderTaskPlan(doc,parent,args,env){
   const tasks=Array.isArray(p?.tasks)?p.tasks:Array.isArray(p?.items)?p.items:Array.isArray(a?.tasks)?a.tasks:Array.isArray(a?.items)?a.items:null;
   if(env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
   if(!tasks){renderGenericKv(doc,parent,a,p);return;}
-  if(!tasks.length){parent.append(el(doc,'p','tool-pretty-empty','（暂无任务）'));return;}
+  if(!tasks.length){parent.append(el(doc,'p','tool-pretty-empty','[空]'));return;}
   const ul=el(doc,'ul','tool-pretty-tasks');
   for(const task of tasks){
     if(!isObject(task))continue;

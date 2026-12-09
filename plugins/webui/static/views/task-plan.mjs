@@ -4,17 +4,17 @@ import {formatLocalTime} from '../time.mjs';
 import {current as currentSession} from '../state.mjs';
 
 const GET = 'session.plan.get';
-const timeText = value => formatLocalTime(value) ?? '不可得';
+const timeText = value => formatLocalTime(value) ?? '—';
 const labels = new Map([['pending','待处理'],['in_progress','进行中'],['blocked','阻塞'],['done','已完成']]);
 const statusLabel = status => labels.get(status) ?? '状态未知';
 function valueText(value) {
-  if (Array.isArray(value)) return value.length ? value.join('、') : '未记录';
+  if (Array.isArray(value)) return value.length ? value.join('、') : '—';
   return typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
 function field(object, key, format = valueText) {
-  if (!Object.hasOwn(object, key)) return '不可得（旧 Core）';
+  if (!Object.hasOwn(object, key)) return '—';
   const value = object[key];
-  return value === null || value === undefined || value === '' ? '未记录' : format(value);
+  return value === null || value === undefined || value === '' ? '—' : format(value);
 }
 function order(item, fallback) {
   const raw = item.order_index;
@@ -24,18 +24,18 @@ function detailCard(doc, item) {
   const card = el(doc,'li','card task-plan-item');
   const head = el(doc,'div','task-plan-item-head');
   const badge = el(doc,'span','badge task-status',statusLabel(item.status)); badge.dataset.state = item.status;
-  const orderText = '顺序 ' + field(item,'order_index',() => order(item,'不可得'));
+  const orderText = '#' + field(item,'order_index',() => order(item,'—'));
   const orderTag = el(doc,'span','task-plan-order',orderText);
   head.append(badge,el(doc,'strong','',item.title || '未命名任务'),orderTag);
   const metaTip = ['ID ' + item.id, Number.isSafeInteger(item.revision) ? '修订 ' + item.revision : ''].filter(Boolean).join(' · ');
   card.title = metaTip;
   card.append(head);
   const line = (label, value, cls = 'hint') => card.append(el(doc,'p',cls,label + '：' + value));
-  line('详情',field(item,'detail'),'task-plan-detail');
+  const detailVal=field(item,'detail'); if(detailVal!=='—')card.append(el(doc,'p','task-plan-detail',detailVal));
   if (item.status === 'blocked') {
     for (const [key,label] of [['blocked_reason','阻塞原因'],['waiting_for','等待对象'],['unblock_condition','解除条件']]) line(label,field(item,key),'hint task-plan-blocked');
   }
-  if (item.status === 'done') line('完成时间',field(item,'completed_at',timeText));
+  if (item.status === 'done') { const doneAt=field(item,'completed_at',timeText); if(doneAt!=='—'){const p=el(doc,'p','hint',doneAt);p.title='完成时间';card.append(p);} }
   if (!(Array.isArray(item.depends_on) && !item.depends_on.length)) {
     line('依赖',field(item,'depends_on'));
   }
@@ -73,7 +73,7 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
     unavailable = !state.capabilities.has(GET);
     if (changed) {
       $('task-panel').hidden = !state.authenticated || !state.session?.id;
-      resetView(!state.session ? '选择会话后查看个人任务。' : unavailable ? '当前 Core 未提供个人计划读取能力。' : '正在读取个人任务…');
+      resetView(!state.session ? '[空]' : unavailable ? '暂不支持' : '加载中…');
     } else if (signature !== null) {
       // A new socket invalidates its reads, not the authorized plan on screen.
       $('task-plan-stale').hidden = false;
@@ -121,7 +121,7 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
         const token = JSON.stringify(plan);
         if (token !== signature) { project(plan); signature = token; }
         $('task-plan-stale').hidden = true;
-        setText('task-plan-status',plan.items.length ? '共 ' + plan.items.length + ' 项 · 按计划顺序' : '暂无个人任务。');
+        setText('task-plan-status',plan.items.length ? '共 ' + plan.items.length + ' 项' : '[空]');
       } catch (error) {
         if (!current()) return;
         if (error?.status === 401) {
@@ -175,7 +175,7 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
         card.title='修订 '+revision;card.append(el(doc,'strong','',key),el(doc,'p','task-plan-detail',text));
         return card;
       }));
-      status.textContent=entries.length?'共 '+entries.length+' 项 · 按键排列':'暂无大黑板条目。';
+      status.textContent=entries.length?'共 '+entries.length+' 项':'[空]';
     } catch(error) {
       if(!current())return;
       list.replaceChildren();status.textContent='当前无法读取会话大黑板。';

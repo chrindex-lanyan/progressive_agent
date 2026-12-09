@@ -112,12 +112,12 @@ test('a failed write preserves the draft, requires reconciliation and never retr
   show(false);open(false);assert.equal(view.hasDraft(),true);
   results.push(reply());open();show();await tick();assert.equal($('objective').value,'保留的草稿');
   results.push(()=>Promise.reject(Error('conflict')));save();await tick();
-  assert.equal($('save').disabled,true);assert.match($('status').textContent,/没有自动重试/);
+  assert.equal($('save').disabled,true);assert.match($('status').textContent,/结果待核对/);
   state.connectionEpoch++;view.render();save();await tick();
   assert.deepEqual(calls.map(([method])=>method),[GET,GET,UPDATE]);
   results.push(reply({revision:8,objective:'服务器正文',max_rounds:12}));click('refresh');await tick();
   assert.equal($('body').textContent,'服务器正文');assert.equal($('objective').value,'保留的草稿');
-  assert.equal($('save').disabled,true);assert.match($('draft-note').textContent,/已变化/);
+  assert.equal($('save').disabled,true);assert.match($('draft-note').textContent,/已更新/);
   click('rebase');assert.equal($('rounds').value,'12');assert.equal($('save').disabled,false);
   results.push(reply({revision:9,objective:'保留的草稿',max_rounds:12}));save();await tick();
   assert.deepEqual(calls.at(-1),[UPDATE,{session_id:'s1',goal_id:'goal-1',revision:8,action:'edit',objective:'保留的草稿'}]);

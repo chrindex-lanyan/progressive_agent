@@ -141,7 +141,7 @@ test('a live model receipt arriving after an operation hint cannot replace activ
     assert.equal(f.state.preview,preview);assert.deepEqual([...f.state.events.values()],[event]);
     assert.equal(f.state.eventCursor,'1');assert.equal(f.state.modelDirty,false);
     assert.deepEqual(f.refreshes,['reconcile']);assert.deepEqual(f.errors,[]);
-    assert.match(f.node('model-status').textContent,/已保存.*下一个推理步骤生效/);
+    assert.match(f.node('model-status').textContent,/已保存.*下一步生效/);
     const stateReads=f.calls.filter(call=>call.method==='session.state');
     assert.equal(stateReads.length,2);assert.deepEqual(stateReads.at(-1),{method:'session.state',params:{session_id:'a',window:true}});
   }finally{controller.stop();}
@@ -415,7 +415,7 @@ test('question results update immediately and failures or terminal cancel reconc
   f.state.questions=[{id:'q',status:'pending'}];await f.actions.cancelQuestion('q');
   assert.equal(f.state.questions[0].status,'answered');
   assert.equal(f.state.data.pending_question_id,null);
-  assert.match(f.node('questions-status').textContent,/已是 answered/);
+  assert.match(f.node('questions-status').textContent,/已关闭（answered）/);
   assert.equal(f.refreshes.length,3);
 });
 
@@ -646,13 +646,13 @@ test('approval acknowledges the stored decision without a duplicate write or sta
   const record=pendingApproval(f);
   const mutation=f.state.approvalMutation;
   const submit=f.actions.decide(record.id,true,'approved');
-  assert.match(f.node('approvals-status').textContent,/正在提交/);
+  assert.match(f.node('approvals-status').textContent,/提交中/);
   f.actions.decide(record.id,false,'duplicate');
   assert.equal(f.calls.length,1);
   resolve({approval:{...record,status:'approved'},effective:true});
   await submit;
   assert.equal(f.state.approvals[0].status,'approved');
-  assert.match(f.node('approvals-status').textContent,/审批决定已记录/);
+  assert.match(f.node('approvals-status').textContent,/已记录/);
   assert.equal(applyApprovalList(f.state,[record],mutation),false);
   f.actions.decide(record.id,true,'duplicate after acknowledgement');
   assert.equal(f.calls.length,1);

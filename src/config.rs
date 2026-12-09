@@ -627,6 +627,9 @@ impl Config {
         {
             self.runtime.context_budget_tokens = Some(value);
         }
+        if let Some(value) = environment_unsigned::<u32>(&values, "PA_RUNTIME_MAX_TEAM_MEMBERS")? {
+            self.runtime.max_team_members = value;
+        }
         if let Some(value) =
             environment_unsigned::<u64>(&values, "PA_RUNTIME_APPROVAL_TIMEOUT_SECONDS")?
         {

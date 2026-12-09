@@ -1,8 +1,7 @@
 import {el} from '../renderers/safe.mjs';
-import {formatLocalTime} from '../time.mjs';
+import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {context,current} from '../state.mjs';
 import {$} from './dom.mjs';
-import {bindDialogFocusTrap} from '../dialog-focus.mjs';
 
 export const TEAM_MEMBER_OBSERVE = 'team.member.observe';
 const LIMIT = 64;
@@ -31,8 +30,10 @@ function stepUsageLabel(usage) {
   return '已准备步骤中报告总 token 的比例 ' + count(usage.reported) + '/' + count(usage.prepared) + '（' + percent + '%）';
 }
 
-export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, onPage, clock = globalThis}) {
+export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, onPage, onStateChange, clock = globalThis}) {
   const dialog = $('team-member-observer');
+  const titleEl = $('team-observer-title');
+  const stateBadge = $('team-observer-state');
   const select = $('team-observer-member');
   const status = $('team-observer-status');
   const history = $('team-observer-history');
@@ -45,10 +46,8 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
   const latest = $('team-observer-latest');
   const refresh = $('team-observer-refresh');
   const closeButton = $('team-observer-close');
+  const backButton = $('team-observer-back');
   const freshness = $('team-observer-freshness');
-  // WDA-005: the observer restores focus to the invoking member card itself, so
-  // the shared helper only owns the Tab/Shift+Tab boundary.
-  bindDialogFocusTrap(dialog);
   // The RPC cannot be cancelled here. Hold the physical slot until it settles,
   // but fence off its response immediately when selection, scope or connection changes.
   // `before` describes what is painted; the desired cursor survives a
@@ -61,7 +60,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     || ['deleted','retired'].includes(state.session?.lifecycle)
     || (state.sessionLifecycleRevocation && current(state, state.sessionLifecycleRevocation)
       && state.sessionLifecycleRevocation.lifecycle === 'deleted');
-  const supported = () => !!dialog?.showModal && state.authenticated && !!state.session?.id && cap() && !removed();
+  const supported = () => !!(dialog?.show || dialog?.showModal) && state.authenticated && !!state.session?.id && cap() && !removed();
   const sameScope = () => !!view && dialog.open && supported() && current(state, view.context)
     && state.workspaceId === view.workspace;
   const live = () => sameScope() && state.connectionEpoch === view.connection;
@@ -120,7 +119,10 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     newerCursors.length = 0;
     activity = 0; waiting = stale = unread = false;
     clearRows(); controls(); select.replaceChildren(); status.textContent = '';
+    if (titleEl) titleEl.textContent = '成员子会话';
+    if (stateBadge) { stateBadge.textContent = ''; stateBadge.hidden = true; }
     if (dialog.open) dialog.close();
+    onStateChange?.(null);
     if (notice) onClosedStatus?.(notice, 'is-error');
     // Team snapshots may replace the invoking card while the modal is open.
     if (restore) {
@@ -214,8 +216,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
         throw new Error('Unexpected run page');
       if (dto.record) {
         const info = dto.record;
-        const lines = ['运行记录 · ' + stateLabel(info.status) + ' · 创建 ' + (formatLocalTime(info.created_at) ?? '不可得')
-          + (info.finished_at ? ' · 结束 ' + (formatLocalTime(info.finished_at) ?? '不可得') : ''),
+        const lines = ['运行 · ' + stateLabel(info.status) + ' · ' + (formatTimeRange(info.created_at, info.finished_at) ?? '—'),
           ...(info.task_id ? ['关联任务 ' + value(info.task_id)] : []),
           ...(info.dispatch_id ? ['关联派发 ' + value(info.dispatch_id)] : []),
           ...(info.completion_id ? ['关联完成记录 ' + value(info.completion_id)] : []),
@@ -235,7 +236,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
         const elapsed = Date.parse(step.completed_at) - Date.parse(step.created_at);
         const outputRate = elapsed > 0 && output !== null ? (Number(output) * 1000 / elapsed).toFixed(1) + ' token/秒' : '不可得';
         list.append(row('步骤 ' + count(step.index) + ' · ' + (labels[step.status] ?? labels.unknown), [
-          '准备：' + (formatLocalTime(step.created_at) ?? '不可得') + ' · 回执：' + (formatLocalTime(step.completed_at) ?? '不可得')
+          (formatTimeRange(step.created_at, step.completed_at) ?? '—')
             + (elapsed >= 0 ? ' · 准备至回执 ' + elapsed + ' ms' : ''),
           step.reported_total_tokens != null ? '回执报告总 token ' + value(step.reported_total_tokens)
             : step.status === 'prepared' ? '尚无用量回执' : '回执未报告总 token',
@@ -266,19 +267,28 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     }
   }
   function render(dto) {
+    if (titleEl) titleEl.textContent = value(dto.member.name);
+    if (stateBadge) {
+      const running = dto.runs.some(run => run.status === 'running');
+      stateBadge.textContent = running ? '运行中' : stateLabel(dto.member.status);
+      stateBadge.className = 'badge team-observer-state' + (running ? ' is-running' : dto.member.status === 'active' ? '' : ' is-warn');
+      stateBadge.hidden = false;
+    }
     for (const list of [history, runs, tools]) list.replaceChildren();
     if (stepPage && !dto.runs.some(run => run.run_id === stepPage.run)) closeSteps();
-    renderRows(history, dto.history.messages, '暂无成员消息。', message => {
-      const item = row((message.role === 'user' ? '用户' : '助手') + ' · ' + (formatLocalTime(message.created_at) ?? '不可得'), []);
+    renderRows(history, dto.history.messages, '[空]', message => {
+      const item = row((message.role === 'user' ? '主控' : '子智能体') + ' · ' + (formatLocalTime(message.created_at) ?? '—'), []);
+      item.className = 'card team-observer-msg is-' + message.role;
+      item.dataset.role = message.role;
       item.append(el(document, 'p', 'team-observer-message', message.content));
       if (message.truncated) item.append(el(document, 'p', 'hint', '正文已截断。'));
       return item;
     });
-    renderRows(runs, dto.runs, '暂无运行记录。', run => {
+    renderRows(runs, dto.runs, '[空]', run => {
       const item = row(stateLabel(run.status), [
         '运行：' + value(run.run_id) + ' · 任务：' + value(run.task_id) + ' · 派发：' + value(run.dispatch_id)
           + (run.dispatch_attempt == null ? '' : ' · 第 ' + count(run.dispatch_attempt) + ' 次任务派发'),
-        '创建：' + (formatLocalTime(run.created_at) ?? '不可得') + ' · 结束：' + (formatLocalTime(run.finished_at) ?? '不可得'),
+        (formatTimeRange(run.created_at, run.finished_at) ?? '—'),
         '步骤：' + count(run.steps) + ' · 请求：' + count(run.requests) + ' · 工具调用：' + count(run.tool_calls)
           + ' · 活跃耗时 (ms)：' + count(run.active_ms),
         stepUsageLabel(run.step_usage),
@@ -291,8 +301,8 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       }
       return item;
     });
-    renderRows(tools, dto.tools, '暂无工具记录。', tool => row(value(tool.name) + ' · ' + stateLabel(tool.status), [
-      '运行：' + value(tool.run_id) + ' · 创建：' + (formatLocalTime(tool.created_at) ?? '不可得') + ' · 结束：' + (formatLocalTime(tool.finished_at) ?? '不可得'),
+    renderRows(tools, dto.tools, '[空]', tool => row(value(tool.name) + ' · ' + stateLabel(tool.status), [
+      (formatTimeRange(tool.created_at, tool.finished_at) ?? '—') + ' · ' + value(tool.run_id),
     ]));
   }
   function valid(dto, params) {
@@ -396,23 +406,50 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     else schedulePoll();
   }
   function open(id, members, cursor = null) {
-    if (!supported() || dialog.open) return;
+    if (!supported()) return;
     const roster = members.filter(eligible);
-    if (!roster.some(member => member.id === id)) return;
+    const chosen = roster.find(member => member.id === id);
+    if (!chosen) return;
     select.replaceChildren();
     for (const member of roster) {
       const option = el(document, 'option', '', value(member.name));
       option.value = member.id; select.append(option);
     }
     select.value = id;
+    if (titleEl) titleEl.textContent = value(chosen.name);
+    if (dialog.open) {
+      if (!view || !live()) return;
+      if (view.member === id && cursor === before && view.hasPage) return;
+      view.entry = id; view.member = id; view.hasPage = false; revision++;
+      cancelTimer();
+      queued = before = next = desiredCursor = null;
+      newerCursors.length = 0;
+      stale = unread = false;
+      clearRows();
+      status.textContent = '正在读取子会话…';
+      if (stateBadge) stateBadge.hidden = true;
+      onStateChange?.(id);
+      return load(cursor);
+    }
     view = {context:context(state), workspace:state.workspaceId, connection:state.connectionEpoch, entry:id, member:id, hasPage:false};
-    dialog.showModal(); closeButton.focus();
+    if (stateBadge) stateBadge.hidden = true;
+    if (typeof dialog.show === 'function') dialog.show();
+    else dialog.showModal();
+    closeButton.focus();
+    onStateChange?.(id);
     return load(cursor);
   }
   if (dialog) {
     closeButton.onclick = () => close();
+    if (backButton) backButton.onclick = () => close();
     dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
     dialog.addEventListener('close', () => { if (!dialog.open) close({restore:false}); });
+    document.addEventListener?.('keydown', event => {
+      if (event.defaultPrevented || event.key !== 'Escape' || !dialog.open) return;
+      if (['settings-dialog', 'workbench-directory-dialog', 'workbench-management-dialog'].some(id => $(id)?.open)) return;
+      event.preventDefault();
+      close();
+    });
     select.onchange = () => {
       sync();
       if (!live() || view.member === select.value || !Array.from(select.options).some(item => item.value === select.value)) return;
@@ -420,7 +457,11 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       queued = before = next = desiredCursor = null;
       newerCursors.length = 0;
       stale = unread = false;
+      const chosenOption = Array.from(select.options).find(item => item.value === select.value);
+      if (titleEl && chosenOption) titleEl.textContent = chosenOption.textContent || '成员子会话';
+      if (stateBadge) stateBadge.hidden = true;
       clearRows(); status.textContent = '正在读取子会话…';
+      onStateChange?.(select.value);
       delay('select', SELECT_DELAY, () => load(null));
       controls();
     };
@@ -429,5 +470,5 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     latest.onclick = () => { if (!busy() && (before !== null || desiredCursor !== null)) return load(null); };
     refresh.onclick = () => { if (!busy()) return load(desiredCursor); };
   }
-  return {open, close, sync, noteActivity, reconnect, canOpen: member => supported() && eligible(member)};
+  return {open, close, sync, noteActivity, reconnect, activeMember: () => (dialog?.open && view ? view.member : null), canOpen: member => supported() && eligible(member)};
 }

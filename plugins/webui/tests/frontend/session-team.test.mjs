@@ -141,12 +141,12 @@ test('team mode is explicit, server-sourced and leaves existing members readable
   assert.equal(mode.checked, false, 'do not present an optimistic selection');
   await settle();
   assert.equal(mode.checked, true);
-  assert.match(f.node('settings-team-status').textContent, /工具变化已记录，将随下一次新建的主模型请求发送/);
+  assert.match(f.node('settings-team-status').textContent, /已启用团队（下轮生效）/);
   mode.checked = false;
   mode.onchange();
   await settle();
   assert.equal(mode.checked, false);
-  assert.doesNotMatch(f.node('settings-team-status').textContent, /工具变化已记录/);
+  assert.equal(f.node('settings-team-status').textContent, '已关闭团队');
   assert.deepEqual(writes, [{session_id:'A', enabled:true}, {session_id:'A', enabled:false}]);
   assert.equal(f.view.data().members[0].name, 'Existing member');
   assert.equal(f.node('settings-team-member-create').onclick, undefined);
@@ -172,7 +172,7 @@ test('the team toggle tracks run and control changes without changing the legacy
   assert.equal(mode.disabled, false);
   f.state.data.active_run_id = 'r';f.view.syncSession(true);
   assert.equal(mode.disabled, true);
-  assert.match(f.node('settings-team-mode-note').textContent, /运行期间不能切换/);
+  assert.match(f.node('settings-team-mode-note').textContent, /运行期间不可切换/);
   mode.checked = false;mode.onchange();assert.deepEqual(writes, []);
   f.state.capabilities.add('session.settings.live');f.view.syncSession(true);
   assert.equal(mode.disabled, false);
@@ -187,7 +187,7 @@ test('the team toggle tracks run and control changes without changing the legacy
   mode.checked = false;mode.onchange();await settle();
   assert.deepEqual(writes, [{session_id:'A', enabled:false}]);
   assert.equal(mode.checked, false);
-  assert.match(f.node('settings-team-status').textContent, /已保存.*下一个推理步骤.*已冻结的请求不变/);
+  assert.equal(f.node('settings-team-status').textContent, '已关闭团队');
   assert.deepEqual(f.calls, ['team.get','team.message.list','team.mode.set','team.get','team.message.list']);
   assert.equal(f.view.data().members[0].name, 'Existing member');
   assert.equal(f.view.data().tasks[0].status, 'in_progress');

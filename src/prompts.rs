@@ -196,6 +196,9 @@ pub(crate) fn compose_system_with_command_example(
             "blackboard_put" if desc.contains("survive context compaction") => {
                 "In long tasks, record verified paths, constraints, and decisions with blackboard_put so they survive compaction; check blackboard_get when resuming.".into()
             }
+            "team_member_create" if desc.contains("thinking_level") => {
+                "Team mode is enabled: inspect members and available models/thinking levels with team_member_list; create read-only child agents with team_member_create (optionally specifying provider_id, model_id, and thinking_level); enqueue work with team_task_create (supports blocked_by dependencies and preferred_model/preferred_member_id affinity with automatic harness dispatch); exchange bidirectional messages at safe boundaries via team_message_send; wait with team_member_wait (task_id, message_id, or run_id) or rely on completion notices; archive idle members with team_member_archive when finished.".into()
+            }
             "team_member_create" if desc.contains("standalone sub-question") => {
                 "When splitting independent review or analysis helps, delegate a standalone text-only sub-question with team_member_create.".into()
             }

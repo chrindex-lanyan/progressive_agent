@@ -1502,7 +1502,7 @@ async fn team_mode_dynamic_keeps_legacy_help_across_toolless_anchor() {
             .any(|name| name == "team_member_create")
     );
     assert!(
-        help["parameters"]["properties"]["names"]["items"]["enum"]
+        !help["parameters"]["properties"]["names"]["items"]["enum"]
             .as_array()
             .unwrap()
             .contains(&json!("subagent_run"))
@@ -1512,9 +1512,10 @@ async fn team_mode_dynamic_keeps_legacy_help_across_toolless_anchor() {
     assert!(
         !restored
             .iter()
-            .any(|tool| tool["name"] == "team_member_create")
+            .any(|tool| tool["name"] == "team_member_create" || tool["name"] == "team_task_create")
     );
-    for name in ["subagent_run", "blackboard_get", "blackboard_put"] {
+    assert!(!restored.iter().any(|tool| tool["name"] == "subagent_run"));
+    for name in ["blackboard_get", "blackboard_put"] {
         assert!(restored.iter().any(|tool| tool["name"] == name), "{name}");
     }
     assert_eq!(

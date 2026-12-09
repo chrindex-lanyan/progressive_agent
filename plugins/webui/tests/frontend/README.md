@@ -8,7 +8,7 @@ node --test plugins/webui/tests/frontend/*.test.mjs
 
 使用 Node 原生 test runner 和 fake DOM，无 npm 安装或前端构建。覆盖消息渲染、RPC/事件、设置 CAS、标签与草稿、Provider 发现、团队和资料库交互。`static-graph.test.mjs` 核对静态模块导入及 HTML 引用均在编译资源白名单中。
 
-设置切换、关闭与重开保留普通草稿，并清空未保存的 API Key；显式放弃先确认，取消确认保留草稿。配置放弃保留独立进行中的团队/资料库工作。真实布局、对话框 Escape/遮罩、取消注销及迟到响应由 Firefox smoke 覆盖，入口见[开发指南](../../../../docs/development.md#checks)。
+设置切换、关闭与重开保留普通草稿，并清空未保存的 API Key；显式放弃先确认，取消确认保留草稿。配置放弃保留独立进行中的团队/资料库工作。真实布局、对话框 Escape/遮罩、取消注销及迟到响应由 Firefox smoke 覆盖，入口见[开发指南](../../../../docs/03-详细设计/开发运维与发布指南.md#checks)。
 
 权限与审批的真实浏览器定向用例（需 `chromium` 和 `firefox` 在 PATH）：
 

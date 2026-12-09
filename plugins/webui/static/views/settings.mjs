@@ -57,7 +57,7 @@ const WIRE_PATTERN = /^[A-Za-z0-9\-_.:/]{1,256}$/;
 // A committed provider write only proves persistence: until the authoritative
 // catalog GET has been reviewed and applied, no control may unlock and the
 // footer must not keep promising that a write is still in flight.
-const PROVIDER_READBACK_PENDING = '已提交，正在重新读取目录… 不会自动重试；目录确认前不能再次保存或恢复。';
+const PROVIDER_READBACK_PENDING = '已提交，正在刷新目录…';
 
 export function settingsSupported(state) {
   return hasGlobalOrScopedCapabilities(state, SETTINGS_CAPABILITIES);
@@ -907,7 +907,7 @@ function providerSaveError(error) {
   if (error?.status === 401 || error?.status === 403) return '工作台拒绝访问，请确认登录状态和工作台地址' + checkFirst;
   if (error?.status === 503 || error?.status === 429) return '工作台或 Core Bridge 暂不可用（HTTP ' + error.status + '）' + checkFirst;
   if (error?.name === 'TypeError' || error?.name === 'AbortError') return '网络请求失败或已超时' + checkFirst;
-  if (error?.message === '请求超时；结果可能已被接受，请先对账，不会自动重试') return '保存请求已超时' + checkFirst;
+  if (error?.code === 'timeout' || error?.message === '请求超时，请刷新核对结果') return '保存请求已超时' + checkFirst;
   return '未收到可确认的服务商保存结果' + checkFirst;
 }
 
@@ -1065,7 +1065,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   }
   function renderSource() {
     const node = $('settings-source'); if (!node) return;
-    if (!loaded && !draft) { node.textContent = '尚未读取设置。'; return; }
+    if (!loaded && !draft) { node.textContent = '—'; return; }
     const parts = ['当前编辑来源：' + effectiveSource()];
     if (typeof sourceFile === 'string' && /^[A-Za-z0-9._-]{1,120}$/.test(sourceFile)) parts.push('文件：' + sourceFile);
     node.textContent = parts.join(' · ');
@@ -1084,13 +1084,13 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     }
     const node = $('settings-dirty'); if (!node) return;
     if (activeTab === 'provider') {
-      node.textContent = providerRefreshRequired ? '服务商保存结果或目录尚未确认；请重新读取后再写入。' : !loaded ? '' : dirty ? '有未保存的服务商修改；保存前会在本地校验。' : '服务商设置与最近一次读取/保存一致。';
+      node.textContent = providerRefreshRequired ? '服务商保存结果或目录尚未确认；请重新读取后再写入。' : !loaded ? '' : dirty ? '有未保存修改' : '已同步';
     } else if (activeTab === 'ingress') {
-      node.textContent = ingress?.isLoaded() ? (ingress.isDirty() ? '有未保存的插件启动修改；保存只写持久设置，需重启 Core 才生效。' : '插件设置与最近一次读取/保存一致；重启 Core 后才应用。') : '';
+      node.textContent = ingress?.isLoaded() ? (ingress.isDirty() ? '有未保存修改（重启生效）' : '已同步') : '';
     } else if (activeTab === 'kb' || activeTab === 'archive' || activeTab === 'global') {
       node.textContent = '';
     } else if (harnessAvailable()) {
-      node.textContent = harness?.isLoaded() ? (harness.isDirty() ? '有未保存的 Harness 修改；保存前会在本地校验。' : 'Harness 设置与最近一次读取/保存一致。') : '';
+      node.textContent = harness?.isLoaded() ? (harness.isDirty() ? '有未保存修改' : '已同步') : '';
     } else node.textContent = '';
   }
   function syncButtons() {
@@ -1259,7 +1259,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     }
     const note = $('settings-discovery-add-note');
     if (note) note.textContent = templateReady
-      ? '选择候选后点击“加入草稿”；合并使用 Core 默认模型模板，不推断 vision/thinking/tools/context，不改变默认模型或 revision，也不会自动保存。'
+      ? '加入后使用默认模型模板，不会自动保存。'
       : 'Core 未提供默认模型模板；不能加入草稿。已发现候选仍可查看，不会写入任何草稿。';
   }
   function renderDiscoveryResults() {
@@ -1293,13 +1293,13 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         fact.append(doc.createTextNode('wire_model：'), el(doc, 'code', '', row.wire_model),
           doc.createTextNode(' · 建议 ID：'), el(doc, 'code', '', row.suggested_id));
         item.append(fact);
-        if (duplicate) item.append(el(doc, 'span', 'badge', '已在草稿中；不会重复加入'));
+        if (duplicate) item.append(el(doc, 'span', 'badge', '已在草稿中'));
         host.append(item);
       }
     }
     if (empty) {
       empty.hidden = !(discovery.started && !discovery.failed && discovery.models.length === 0 && !discovery.busy);
-      empty.textContent = empty.hidden ? '' : '服务商没有返回可加入的模型候选；不会自动重试。';
+      empty.textContent = empty.hidden ? '' : '[空]';
     }
     if (truncatedNode) {
       truncatedNode.hidden = !discovery.truncated;
@@ -1357,8 +1357,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const meta = $('settings-discovery-meta');
     if (meta) meta.textContent = '';
     setDiscoveryStatus(needsKey
-      ? '尚未开始。输入一次性 API 密钥 后点击“开始发现”；只发送一次管理 GET，不会自动重试。'
-      : '尚未开始。点击“开始发现”只发送一次管理 GET；不会自动重试。');
+      ? '输入一次性 API 密钥后点击「开始发现」'
+      : '点击「开始发现」拉取候选');
     renderDiscoveryState();
     openDiscoveryDialog(dialog);
     (needsKey ? keyInput : $('settings-discovery-start'))?.focus?.();
@@ -1420,7 +1420,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if ($('settings-discovery-empty')) { $('settings-discovery-empty').hidden = true; $('settings-discovery-empty').textContent = ''; }
     if ($('settings-discovery-truncated')) { $('settings-discovery-truncated').hidden = true; $('settings-discovery-truncated').textContent = ''; }
     if ($('settings-discovery-meta')) $('settings-discovery-meta').textContent = '';
-    setDiscoveryStatus('正在请求服务商模型列表（仅管理 GET，不推理）… 不会自动重试；可本地取消等待。');
+    setDiscoveryStatus('正在拉取模型列表…');
     renderDiscoveryState();
     const params = discovery.needsKey
       ? {provider_id: provider.id, profile: provider.profile, base_url: provider.base_url, api_key: oneTimeKey}
@@ -1455,8 +1455,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       discovery.responseProfile = normalized.profile;
       discovery.selected = new Set();
       setDiscoveryStatus(normalized.models.length
-        ? '发现 ' + normalized.models.length + ' 个模型候选；目前只是候选，尚未加入草稿。'
-        : '服务商没有返回可加入的模型候选；不会自动重试。', normalized.models.length ? 'is-ok' : '');
+        ? '发现 ' + normalized.models.length + ' 个候选模型'
+        : '[空]', normalized.models.length ? 'is-ok' : '');
       renderDiscoveryResults();
       return true;
     } catch (error) {
@@ -1971,7 +1971,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     addModelBtn.title = addModelBtn.disabled ? 'Core 未提供默认模型模板' : '';
     modelsHead.append(addModelBtn); body.append(modelsHead);
     const modelsHost = el(doc, 'div', 'settings-models');
-    if (!provider.models.length) modelsHost.append(el(doc, 'p', 'empty', '该服务商尚未配置模型。'));
+    if (!provider.models.length) modelsHost.append(el(doc, 'p', 'empty', '[空]'));
     for (const model of provider.models) modelsHost.append(modelNode(provider, model));
     const footer = el(doc, 'footer', 'settings-provider-footer');
     const collapse = el(doc, 'button', 'settings-provider-toggle', '收起此服务商');
@@ -2037,7 +2037,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         value => updateModelField(provider.key, model.key, 'output_tokens', value),
         {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens'),
           placeholder: outputBudgetPlaceholder(model, outputCap),
-          hint: '浅色提示为窗口 1/4 建议值（不超过最大输出）；留空时已声明最大输出取 Core 默认 ' + (limitValue(providerLimits, 'default_output_tokens') ?? 4096) + ' 与最大输出中较小的值，未声明时额外受窗口 1/4 限制。'});
+          hint: '浅色为窗口 1/4 建议值；留空默认取 ' + (limitValue(providerLimits, 'default_output_tokens') ?? 4096) + '（受窗口与最大输出限制）。'});
     }
     const checks = el(doc, 'div', 'settings-model-checks'); body.append(checks);
     checkField(checks, fieldId(model, 'enabled'), '启用该模型', model.enabled,
@@ -2143,8 +2143,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   }
   function renderProviders() {
     const host = $('settings-providers'); if (!host) return;
-    if (!draft) { host.replaceChildren(el(doc, 'p', 'empty', '尚未读取服务商设置。')); return; }
-    if (!draft.providers.length) { host.replaceChildren(el(doc, 'p', 'empty', '尚未配置服务商。点击“添加服务商”开始。')); return; }
+    if (!draft) { host.replaceChildren(el(doc, 'p', 'empty', '—')); return; }
+    if (!draft.providers.length) { host.replaceChildren(el(doc, 'p', 'empty', '[空]')); return; }
     const keys = new Set(draft.providers.map(provider => provider.key));
     for (const key of [...collapsedProviders]) if (!keys.has(key)) collapsedProviders.delete(key);
     const modelKeys = new Set(draft.providers.flatMap(provider => provider.models.map(model => model.key)));
@@ -2411,7 +2411,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   async function loadProvider() {
     if (!ensureSupported() || busy) return;
     if (discovery) closeDiscovery({silent: true});
-    busy = 'load'; syncButtons(); status('settings-status', '正在读取服务商设置… 不会自动重试');
+    busy = 'load'; syncButtons(); status('settings-status', '加载中…');
     const request = providerRequest();
     try {
       const result = await callGlobalOrScoped('provider.settings.get', {});
@@ -2469,8 +2469,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     }
     busy = 'save'; syncButtons();
     status('settings-status', credentialsAvailable()
-      ? '正在保存… 不会自动重试；API 密钥仅发送给服务端，不会在页面回显。'
-      : '正在保存… 不会自动重试；当前 Core 不支持直填 API 密钥，未发送任何密钥字段。');
+      ? '保存中…'
+      : '保存中…');
     const request = providerRequest();
     try {
       const result = await callGlobalOrScoped('provider.settings.save', params);
@@ -2536,7 +2536,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (typeof globalThis.confirm === 'function'
         && !globalThis.confirm('恢复服务端启动配置？当前界面草稿会被替换，本地保存的服务商设置文件会被移除。')) return;
     if (discovery) closeDiscovery({silent: true});
-    busy = 'reset'; syncButtons(); status('settings-status', '正在恢复服务端配置… 不会自动重试');
+    busy = 'reset'; syncButtons(); status('settings-status', '恢复中…');
     const request = providerRequest();
     let resetApplied = false;
     const params = {};

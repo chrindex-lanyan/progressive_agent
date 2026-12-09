@@ -9,6 +9,8 @@ fn task<'a>(id: &'a str, priority: i64, created_at: &'a str) -> TeamTaskView<'a>
         priority,
         created_at,
         owner: None,
+        preferred_member_id: None,
+        preferred_model: None,
         blocked_by: &[],
         external_lead_assigned: false,
         revision: 7,
@@ -21,6 +23,7 @@ fn worker<'a>(id: &'a str) -> TeamMemberView<'a> {
         role: MemberRole::Worker,
         status: MemberStatus::Idle,
         active_run_id: None,
+        model: None,
         external_lead_assigned: false,
     }
 }
@@ -279,4 +282,91 @@ fn no_ready_task_without_idle_worker() {
     assert!(next_ready_task(&tasks, &[]).is_none());
     assert!(next_ready_task(&[], &[worker("member-1")]).is_none());
     assert!(next_ready_task(&[], &[]).is_none());
+}
+
+#[test]
+fn preferred_model_selects_matching_idle_worker() {
+    let mut t = task("task-reason", 10, "2026-01-01T00:00:00Z");
+    t.preferred_model = Some(("deepseek", "deepseek-reasoner"));
+    let mut chat_worker = worker("w-chat");
+    chat_worker.model = Some(("deepseek", "deepseek-chat"));
+    let mut reason_worker = worker("w-reason");
+    reason_worker.model = Some(("deepseek", "deepseek-reasoner"));
+    let tasks = [t];
+    let members = [chat_worker, reason_worker];
+    let (selected, workers) = next_dispatch(&tasks, &members).expect("dispatch match");
+    assert_eq!(selected.id, "task-reason");
+    assert_eq!(
+        workers.iter().map(|w| w.id).collect::<Vec<_>>(),
+        vec!["w-reason"]
+    );
+}
+
+#[test]
+fn preferred_model_waits_while_matching_member_busy_without_blocking_other_tasks() {
+    let mut preferred = task("task-reason", 10, "2026-01-01T00:00:00Z");
+    preferred.preferred_model = Some(("deepseek", "deepseek-reasoner"));
+    let general = task("task-general", 1, "2026-01-01T00:00:01Z");
+    let mut busy_reason = worker("w-reason");
+    busy_reason.status = MemberStatus::Busy;
+    busy_reason.model = Some(("deepseek", "deepseek-reasoner"));
+    let mut idle_chat = worker("w-chat");
+    idle_chat.model = Some(("deepseek", "deepseek-chat"));
+    let members = [busy_reason, idle_chat];
+
+    // Only the preferred task in queue: waits for busy matching member.
+    let only_preferred = [preferred];
+    assert!(next_dispatch(&only_preferred, &members).is_none());
+
+    // With another ready general task: general task dispatches to idle_chat (no HOL blocking).
+    let both = [preferred, general];
+    let (selected, workers) = next_dispatch(&both, &members).expect("general task");
+    assert_eq!(selected.id, "task-general");
+    assert_eq!(
+        workers.iter().map(|w| w.id).collect::<Vec<_>>(),
+        vec!["w-chat"]
+    );
+}
+
+#[test]
+fn preferred_model_falls_back_to_default_when_no_active_worker_has_that_model() {
+    let mut t = task("task-reason", 10, "2026-01-01T00:00:00Z");
+    t.preferred_model = Some(("deepseek", "deepseek-reasoner"));
+    let mut stopped_reason = worker("w-reason-archived");
+    stopped_reason.status = MemberStatus::Stopped;
+    stopped_reason.model = Some(("deepseek", "deepseek-reasoner"));
+    let mut idle_chat = worker("w-chat");
+    idle_chat.model = Some(("deepseek", "deepseek-chat"));
+    let tasks = [t];
+    let members = [stopped_reason, idle_chat];
+
+    let (selected, workers) = next_dispatch(&tasks, &members).expect("default fallback");
+    assert_eq!(selected.id, "task-reason");
+    assert_eq!(
+        workers.iter().map(|w| w.id).collect::<Vec<_>>(),
+        vec!["w-chat"]
+    );
+}
+
+#[test]
+fn preferred_member_waits_when_busy_and_falls_back_when_archived() {
+    let mut t = task("task-member", 10, "2026-01-01T00:00:00Z");
+    t.preferred_member_id = Some("w-alpha");
+    let mut alpha = worker("w-alpha");
+    alpha.status = MemberStatus::Busy;
+    let beta = worker("w-beta");
+    let tasks = [t];
+    let busy_members = [alpha, beta];
+
+    assert!(next_dispatch(&tasks, &busy_members).is_none());
+
+    alpha.status = MemberStatus::Stopped;
+    let archived_members = [alpha, beta];
+    let (selected, workers) =
+        next_dispatch(&tasks, &archived_members).expect("fallback after archive");
+    assert_eq!(selected.id, "task-member");
+    assert_eq!(
+        workers.iter().map(|w| w.id).collect::<Vec<_>>(),
+        vec!["w-beta"]
+    );
 }

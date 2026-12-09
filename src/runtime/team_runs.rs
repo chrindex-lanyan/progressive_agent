@@ -92,6 +92,10 @@ impl ActiveRunRegistry {
         &self.changed
     }
 
+    pub(crate) fn notify_changed(&self) {
+        self.changed.notify_waiters();
+    }
+
     pub fn cancel_member(&self, session: Uuid, member_id: Uuid) -> usize {
         let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 0;

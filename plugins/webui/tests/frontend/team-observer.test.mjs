@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {Node,doc,descendants} from './fake-dom.mjs';
 import {createState,selectSession,context} from '../../static/state.mjs';
@@ -10,7 +11,7 @@ const roster = [{id:'leader',name:'Leader',role:'leader'}, {id:'a',name:'Alpha',
 const message = (id, content, truncated = false) => ({id,content,truncated,role:'assistant',created_at:'2026-11-24T04:00:00Z'});
 const dto = ({member='a',session='parent',messages=[],next=null,runs=[],tools=[]}={}) => ({session_id:session,
   member:{id:member,name:roster.find(item=>item.id===member)?.name,status:'active'}, history:{messages,before_message_id:next},runs,tools});
-const ids = ['member','status','freshness','history','runs','tools','older','newer','latest','refresh','close','steps'];
+const ids = ['title','state','member','status','freshness','history','runs','tools','older','newer','latest','refresh','close','back','steps'];
 function fakeClock() {
   let now = 0, id = 0;
   const tasks = new Map();
@@ -30,11 +31,13 @@ function fakeClock() {
     count:()=>tasks.size,
   };
 }
-function fixture({capability=true,lifecycle='active',onUnauthorized}={}) {
+function fixture({capability=true,lifecycle='active',onUnauthorized,nonModal=false}={}) {
   const nodes = new Map(ids.map(id=>['team-observer-'+id,new Node(id==='member'?'select':'div')]));
   const dialog = new Node('dialog'), cards = new Node('ul');
   dialog.open=false;
-  dialog.showModal=()=>{dialog.open=true;};
+  dialog.showCount=0; dialog.showModalCount=0;
+  if (nonModal) dialog.show=()=>{dialog.showCount++; dialog.open=true;};
+  dialog.showModal=()=>{dialog.showModalCount++; dialog.open=true;};
   dialog.close=()=>{dialog.open=false;dialog.dispatch('close');};
   nodes.set('team-member-observer',dialog);
   nodes.set('settings-team-members',cards);
@@ -73,7 +76,7 @@ test('capability and member gating; opening an archived member reads only that m
   assert.equal(f.dialog.open,true); assert.equal(f.get('close').focused,true);
   assert.deepEqual(f.get('member').options.map(item=>item.value),['a','b']);
   f.reads[0].resolve(dto()); await settle();
-  assert.match(f.get('history').textContent,/暂无成员消息/);
+  assert.match(f.get('history').textContent,/\[空\]/);
   let cancelled=false;
   f.dialog.dispatch('cancel',{preventDefault(){cancelled=true;}});
   assert.equal(cancelled,true); assert.equal(f.dialog.open,false); assert.equal(f.entry('a').focused,true);
@@ -234,7 +237,7 @@ test('not found, deleted and denied close with different notices; read errors re
   assert.doesNotMatch(f.get('status').textContent,/PRIVATE/);
   const refreshing=f.get('refresh').onclick(); assert.deepEqual(f.reads[1].params,expected('a'));
   f.reads[1].resolve(dto()); await refreshing;
-  assert.match(f.get('history').textContent,/暂无成员消息/);
+  assert.match(f.get('history').textContent,/\[空\]/);
 });
 
 const activity = (extra={})=>({session_id:'parent',member_id:'a',kind:'run',...extra});
@@ -416,4 +419,78 @@ test('automatic failure marks retained data stale and cannot cause a burst retry
   f.reads[2].resolve(dto()); await settle(); assert.equal(f.get('freshness').hidden,true);
   f.team.noteActivity(activity()); assert.equal(f.clock.count(),1);
   f.get('close').onclick(); f.clock.tick(45_000); assert.equal(f.clock.count(),0); assert.equal(f.reads.length,3);
+});
+
+test('subagent session page uses non-modal show(), supports direct member switching, reflects live run status and closes via back button', async()=>{
+  const f=fixture({nonModal:true}); await f.team.load();
+  f.entry('a').onclick();
+  assert.equal(f.dialog.open,true);
+  assert.equal(f.dialog.showCount,1); assert.equal(f.dialog.showModalCount,0);
+  assert.equal(f.get('title').textContent,'Alpha');
+  assert.equal(f.entry('a').textContent,'查看中');
+  assert.equal(f.entry('a').getAttribute('aria-current'),'page');
+  assert.equal(f.entry('b').textContent,'查看子会话');
+  assert.equal(f.entry('b').getAttribute('aria-current'),null);
+
+  // Clicking member B directly while A is still loading fences A and loads B cleanly.
+  f.entry('b').onclick();
+  assert.equal(f.get('title').textContent,'Beta');
+  assert.equal(f.get('member').value,'b');
+  assert.equal(f.entry('b').textContent,'查看中');
+  assert.equal(f.entry('b').getAttribute('aria-current'),'page');
+  assert.equal(f.entry('a').textContent,'查看子会话');
+  assert.equal(f.entry('a').getAttribute('aria-current'),null);
+  assert.match(f.get('status').textContent,/正在读取子会话/);
+
+  f.reads[0].resolve(dto({member:'a',messages:[message('stale-a','stale A reply')]})); await settle();
+  assert.equal(f.get('history').textContent,'');
+  assert.equal(f.reads.length,2);
+  assert.deepEqual(f.reads[1].params,expected('b'));
+  f.reads[1].resolve(dto({
+    member:'b',
+    messages:[{id:'u1',role:'user',content:'inspect module',truncated:false,created_at:'2026-11-24T04:00:00Z'},message('a1','working on it')],
+    runs:[{run_id:'r-live',status:'running',task_id:'t1',dispatch_id:'d1',steps:2,requests:2,tool_calls:1,active_ms:120}],
+  })); await settle();
+  assert.equal(f.get('state').hidden,false);
+  assert.equal(f.get('state').textContent,'运行中');
+  assert.match(f.get('state').className,/is-running/);
+  assert.match(f.get('history').textContent,/主控.*inspect module/);
+  assert.match(f.get('history').textContent,/子智能体.*working on it/);
+
+  f.get('back').onclick();
+  assert.equal(f.dialog.open,false);
+  assert.equal(f.get('state').hidden,true);
+  assert.equal(f.get('title').textContent,'成员子会话');
+  assert.equal(f.entry('b').textContent,'查看子会话');
+  assert.equal(f.entry('b').getAttribute('aria-current'),null);
+});
+
+test('index.html mounts subagent session page inside chat-section without composer and hides redundant Team sections', ()=>{
+  const html=readFileSync(new URL('../../static/index.html',import.meta.url),'utf8');
+  const styles=readFileSync(new URL('../../static/styles.css',import.meta.url),'utf8');
+  const chat=html.match(/<main id="chat-section"[^>]*>([\s\S]*?)<\/main>/)?.[1] ?? '';
+  const dialog=chat.match(/<dialog id="team-member-observer"[\s\S]*?<\/dialog>/)?.[0] ?? '';
+  assert.ok(dialog,'subagent session page must live inside #chat-section');
+  assert.match(dialog,/id="team-observer-back"/);
+  assert.match(dialog,/用户不能向子智能体发消息/);
+  assert.doesNotMatch(dialog,/<(?:textarea|input|form)\b|contenteditable/i);
+  const backingStart=html.indexOf('<div id="team-internal-backing"');
+  assert.ok(backingStart>=0,'redundant Team sections must live inside #team-internal-backing');
+  const backingHead=html.slice(backingStart,html.indexOf('>',backingStart)+1);
+  assert.match(backingHead,/\bhidden\b/);
+  const backing=html.slice(backingStart,html.indexOf('<details id="model-panel"',backingStart));
+  assert.match(backing,/id="settings-team-activity-details"/);
+  assert.match(backing,/id="settings-team-messages-details"/);
+  assert.match(backing,/<summary>能力状态<\/summary>/);
+  assert.match(styles,/\.workspace:has\(#team-member-observer\[open\]\)\s+#inspector\{[\s\S]*?display:none/);
+});
+
+test('team cards show member model/thinking and task dispatch affinity, and settings HTML exposes max_team_members', ()=>{
+  const html=readFileSync(new URL('../../static/index.html',import.meta.url),'utf8');
+  const teamJs=readFileSync(new URL('../../static/views/team.mjs',import.meta.url),'utf8');
+  const hsJs=readFileSync(new URL('../../static/views/harness-settings.mjs',import.meta.url),'utf8');
+  assert.match(html,/id="settings-runtime-max-team-members"/);
+  assert.match(hsJs,/runtime\.max_team_members/);
+  assert.match(teamJs,/settings-team-member-model/);
+  assert.match(teamJs,/settings-team-task-affinity/);
 });

@@ -1,7 +1,7 @@
 import {context,current} from './state.mjs';
 import {el,clipped} from './renderers/safe.mjs';
 import {$,status} from './views/dom.mjs';
-import {formatLocalTime} from './time.mjs';
+import {formatTimeRange} from './time.mjs';
 
 const ACTIVE=new Set(['starting','running','cancelling']);
 const MAX_OUTPUT_CHARS=65536;
@@ -48,21 +48,21 @@ function joinedChunks(record,stream) {
   return new TextDecoder().decode(joined);
 }
 export function jobOutputText(record) {
-  if(!record?.chunks?.length)return '尚无已保留输出。';
+  if(!record?.chunks?.length)return '[空]';
   let text=`标准输出
 ${joinedChunks(record,'stdout')}
 标准错误
 ${joinedChunks(record,'stderr')}`;
-  if(text.length>MAX_OUTPUT_CHARS)text=`…（仅显示末尾 64 KiB；完整输出仍由 Core 分页保存）…
+  if(text.length>MAX_OUTPUT_CHARS)text=`…（仅显示末尾 64 KiB）…
 ${text.slice(-MAX_OUTPUT_CHARS)}`;
   return text;
 }
-function yesNo(value) {return value===true?'是':value===false?'否':'未知';}
+function reapedText(value) {return value===true?'已回收':value===false?'未回收':'回收状态未知';}
 function requestSummary(job) {
   const summary=job?.request?.summary;
   if(typeof summary==='string'&&summary)return clipped(summary,500);
   const scripts=job?.request?.arguments?.scripts;
-  return Array.isArray(scripts)?'命令项 '+scripts.length+' 个':'非交互后台命令';
+  return Array.isArray(scripts)?scripts.length+' 条命令':'后台命令';
 }
 
 export function mergeJobSnapshot(current,incoming,changed) {
@@ -138,15 +138,17 @@ export function createJobsView(state,{rpc,onChange,onError}) {
       more=await loadOutput(ctx,job.id,valid)||more;
       if(!valid())return false;
     }
-    $('jobs-refresh-note').textContent=wanted.length<jobs.filter(job=>jobActive(job)||openJobs.has(job.id)).length
-      ?'本次活动/展开作业较多，仅刷新前 '+MAX_REFRESH_JOBS+' 个；其他作业可切换展开后刷新。':'按已保存的序号增量读取输出；仍需向服务端核对状态。';
+    const note=$('jobs-refresh-note');
+    const throttled=wanted.length<jobs.filter(job=>jobActive(job)||openJobs.has(job.id)).length;
+    note.textContent=throttled?'仅刷新前 '+MAX_REFRESH_JOBS+' 个作业':'';
+    note.hidden=!throttled;
     onChange();
     return more;
   }
   async function operate(job,method) {
     if(!job||busy.has(job.id)||!state.capabilities.has(method))return;
     const ctx=context(state),version=jobVersions.get(job.id)??0;busy.add(job.id);onChange();
-    status('jobs-status',method==='job.cancel'?'正在取消并等待回收终态…':'正在限时等待；不会重新执行命令…');
+    status('jobs-status',method==='job.cancel'?'正在取消…':'等待中…');
     try {
       const params={session_id:ctx.session_id,job_id:job.id};
       if(method==='job.wait')params.timeout_ms=5000;
@@ -159,14 +161,14 @@ export function createJobsView(state,{rpc,onChange,onError}) {
         const visible=jobs.find(item=>item.id===job.id);
         if(visible&&!jobActive(visible)) {
           status('jobs-status',method==='job.cancel'
-            ?'取消已结束；进程已回收：'+yesNo(visible.result?.reaped)
-            :'作业已结束；再次等待不会重新执行命令。',visible.result?.reaped===true?'is-ok':'is-warn');
+            ?'已取消（'+reapedText(visible.result?.reaped)+'）'
+            :'作业已结束',visible.result?.reaped===true?'is-ok':'is-warn');
         }
         return;
       }
       status('jobs-status',method==='job.cancel'
-        ?(result.timed_out?'取消已请求，但尚未得到回收终态；不会伪报成功。':'取消已结束；进程已回收：'+yesNo(result.job?.result?.reaped))
-        :(result.timed_out?'等待到期，作业仍在运行；未重新执行。':'作业已结束；再次等待不会重新执行命令。'),result.timed_out?'is-warn':'is-ok');
+        ?(result.timed_out?'已请求取消，等待回收':'已取消（'+reapedText(result.job?.result?.reaped)+'）')
+        :(result.timed_out?'仍在运行':'作业已结束'),result.timed_out?'is-warn':'is-ok');
       onChange();
     } catch(error) {if(current(state,ctx))onError(error,'jobs-status');}
     finally {if(current(state,ctx)){busy.delete(job.id);onChange();}}
@@ -177,10 +179,10 @@ export function createJobsView(state,{rpc,onChange,onError}) {
     head.append(title,badge);
     const summary=el(document,'p','job-summary'), meta=el(document,'p','job-meta'), facts=el(document,'p','job-meta');
     const actions=el(document,'div','actions job-actions');
-    const wait=el(document,'button','', '限时等待');wait.type='button';wait.dataset.cap='job.wait';
-    const cancel=el(document,'button','danger','取消并回收');cancel.type='button';cancel.dataset.cap='job.cancel';
+    const wait=el(document,'button','','等待');wait.type='button';wait.dataset.cap='job.wait';
+    const cancel=el(document,'button','danger','取消');cancel.type='button';cancel.dataset.cap='job.cancel';
     const details=el(document,'details','job-output-details');details.open=openJobs.has(id);
-    const outputTitle=el(document,'summary','','增量输出'), hint=el(document,'p','hint'), pre=el(document,'pre','job-output');
+    const outputTitle=el(document,'summary','','输出'), hint=el(document,'p','hint'), pre=el(document,'pre','job-output');
     details.append(outputTitle,hint,pre);
     details.ontoggle=()=>{
       if(!details.isConnected||details.open===openJobs.has(id))return;
@@ -194,13 +196,13 @@ export function createJobsView(state,{rpc,onChange,onError}) {
     const text=(node,value)=>{if(node.textContent!==value)node.textContent=value;};
     text(row.title,'后台作业');text(row.badge,jobStatus(job));
     row.badge.className='badge '+(job.status==='completed'?'is-ok':active||job.status==='interrupted'?'is-warn':'');
-    text(row.summary,requestSummary(job));text(row.meta,'作业 ID：'+job.id+' · 创建 '+(formatLocalTime(job.created_at)??'—'));
-    const facts=['输出 '+Number(job.output_bytes??0)+' 字节','已截断：'+yesNo(job.output_truncated===true)];
-    if(job.finished_at)facts.push('结束 '+(formatLocalTime(job.finished_at)??'—'));
-    if(job.reason)facts.push('原因 '+String(job.reason));
+    text(row.summary,requestSummary(job));text(row.meta,(formatTimeRange(job.created_at,job.finished_at)??'—')+' · '+job.id);
+    const facts=[Number(job.output_bytes??0)+' B'];
+    if(job.output_truncated===true)facts.push('已截断');
+    if(job.reason)facts.push(String(job.reason));
     if(job.result) {
-      if(Object.hasOwn(job.result,'business_success'))facts.push('命令执行成功：'+yesNo(job.result.business_success));
-      if(Object.hasOwn(job.result,'reaped'))facts.push('进程已回收：'+yesNo(job.result.reaped));
+      if(Object.hasOwn(job.result,'business_success'))facts.push(job.result.business_success===true?'成功':job.result.business_success===false?'失败':'结果未知');
+      if(Object.hasOwn(job.result,'reaped'))facts.push(reapedText(job.result.reaped));
     }
     text(row.facts,facts.join(' · '));
     for(const [button,method] of [[row.wait,'job.wait'],[row.cancel,'job.cancel']]){
@@ -208,7 +210,8 @@ export function createJobsView(state,{rpc,onChange,onError}) {
       if(disabled&&document.activeElement===button)row.outputTitle.focus({preventScroll:true});
       button.disabled=disabled;button.onclick=()=>void operate(job,method);
     }
-    text(row.hint,'已保留 '+Number(record?.output_bytes??job.output_bytes??0)+' 字节 · 已截断：'+yesNo(record?.output_truncated??job.output_truncated??false)+' · 已读至序号 '+Number(record?.next_seq??0));
+    const trunc=(record?.output_truncated??job.output_truncated)===true;
+    text(row.hint,Number(record?.output_bytes??job.output_bytes??0)+' B'+(trunc?' · 已截断':'')+' · seq '+Number(record?.next_seq??0));
     text(row.pre,jobOutputText(record));
   }
   function render() {
@@ -217,7 +220,7 @@ export function createJobsView(state,{rpc,onChange,onError}) {
     $('jobs-section').hidden=!supported;
     if(!supported)return;
     const active=jobs.filter(jobActive).length;
-    $('jobs-count').textContent='活动 '+active+' · 历史 '+jobs.length;
+    $('jobs-count').textContent=active>0?active+' 运行中 · 共 '+jobs.length:String(jobs.length);
     $('jobs-empty').hidden=jobs.length>0;
     const list=$('jobs-list'), ordered=[...jobs].reverse(), visible=new Set(ordered.map(job=>job.id));
     for(const [id,row] of rows)if(!visible.has(id)){row.node.remove();rows.delete(id);}

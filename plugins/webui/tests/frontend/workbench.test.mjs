@@ -117,7 +117,7 @@ function picker(client,{beforeSelect=()=>{},newOperation=()=>S}={},viewOptions={
   const nodes=new Map(),state={live:true},selected=[],timers=new Set();
   const clock={setInterval(fn){timers.add(fn);return fn;},clearInterval(fn){timers.delete(fn);},setTimeout,clearTimeout};
   const doc={defaultView:{addEventListener(){}},addEventListener(){},getElementById(id){if(!nodes.has(id))nodes.set(id,doc.createElement('div'));return nodes.get(id);},createElement:tag=>{
-    const node=new Node(tag);node.style={};node.classList={toggle(){}};node.focus=()=>{doc.activeElement=node;};node.querySelectorAll=selector=>node.childNodes.flatMap(x=>{const child=x.childNodes[0];return selector==='button'&&child?.tagName==='BUTTON'?[child]:[];});
+    const node=new Node(tag);node.style={};node.classList={toggle(name,force){const set=new Set(node.className.split(/\s+/).filter(Boolean));const on=force===undefined?!set.has(name):!!force;if(on)set.add(name);else set.delete(name);node.className=[...set].join(' ');return on;},contains:name=>node.className.split(/\s+/).includes(name)};node.focus=()=>{doc.activeElement=node;};node.querySelectorAll=selector=>node.childNodes.flatMap(x=>{const child=x.childNodes[0];return selector==='button'&&child?.tagName==='BUTTON'?[child]:[];});
     Object.defineProperty(node,'firstElementChild',{get(){return this.childNodes[0];}});node.removeAttribute=key=>delete node.attributes[key];
     node.remove=()=>{const list=nodes.get('workbench-list');if(list)list.childNodes=list.childNodes.filter(child=>child!==node);};return node;
   }};
@@ -154,7 +154,8 @@ test('host directory picker: cancel invalidates late reads, protected roots cann
   const branch=f.get('workbench-list').children[0];
   assert.equal(branch.dataset.workspaceId,A);
   assert.ok(descendants(branch).some(n=>n.dataset.workspaceSessions!==undefined&&!n.hidden));
-  assert.ok(!descendants(branch).some(n=>n.dataset.workspaceToggle!==undefined));
+  const toggle=descendants(branch).find(n=>n.dataset.workspaceToggle!==undefined);
+  assert.ok(toggle&&toggle.getAttribute('aria-expanded')==='true');
   assert.equal(f.dialog.open,false);
 });
 
@@ -194,7 +195,7 @@ test('invalid cross-workspace session, late previous navigation and unsaved edit
   state.workspaceId=B;state.workbenchArchived=true;assert.equal(workspaceWritable(state),false);
 });
 
-test('same-name workspace branches show their own sessions without a toggle; create and manage by row UUID',async()=>{
+test('same-name workspace branches show their own sessions expanded by default; create and manage by row UUID',async()=>{
   const calls=[];
   const rows=[row(A,'/a/project'),row(B,'/b/project')];let attempts=0;
   const f=picker({open:async id=>rows.find(x=>x.id===id),
@@ -204,7 +205,8 @@ test('same-name workspace branches show their own sessions without a toggle; cre
   f.view.initialize(rows,null);
   const [a,b]=f.get('workbench-list').children;
   const control=(branch,key)=>descendants(branch).find(n=>key in n.dataset);
-  assert.ok(!control(a,'workspaceToggle')&&!control(b,'workspaceToggle'));
+  assert.equal(control(a,'workspaceToggle')?.getAttribute('aria-expanded'),'true');
+  assert.equal(control(b,'workspaceToggle')?.getAttribute('aria-expanded'),'true');
   await settle();
   assert.deepEqual(f.selected,[]);assert.ok(!control(a,'workspaceSessions').hidden&&!control(b,'workspaceSessions').hidden);
   assert.ok(descendants(a).some(n=>n.title==='/a/project'&&n.textContent==='/a/project'));
@@ -394,7 +396,7 @@ test('settings and top bar contain no directory edit, while managed and legacy k
   assert.doesNotMatch(html,/id="workspace-entry"|id="settings-workspace-dir"|下次启动目录/);
   assert.match(html,/id="workbench-add"[^>]+aria-label="添加工作区"/);
   assert.match(html,/id="create-session-toggle"[^>]+>新建会话<[/]button>/);
-  assert.match(html,/id="workbench-legacy-note"[^>]+>当前配置沿用旧单目录/);
+  assert.match(html,/id="workbench-legacy-note"[^>]+>单目录模式/);
   assert.match(html,/<dialog id="workbench-management-dialog"[^>]+aria-labelledby="workbench-management-title"/);
   assert.match(html,/<details id="workbench-management"[^>]+hidden>/);
 });
@@ -495,7 +497,7 @@ test('workspace search hides non-matching branches without re-creating them', as
   search.value = 'nope'; search.oninput();
   assert.ok(branches.every(branch => branch.hidden));
   assert.equal(f.get('workbench-empty').hidden, false);
-  assert.match(f.get('workbench-empty').textContent, /没有匹配的工作区/);
+  assert.equal(f.get('workbench-empty').textContent, '无匹配');
   search.value = ''; search.oninput();
   assert.ok(branches.every(branch => !branch.hidden));
   assert.equal(f.get('workbench-empty').hidden, true);
@@ -542,4 +544,82 @@ test('session row menu exposes copy-id, archive, and stop disabled when stopped'
   assert.equal(archived.length, 1);
   assert.equal(archived[0].wid, A);
   assert.equal(archived[0].sid, S);
+});
+
+test('clicking a workspace heading collapses and expands its sessions independently, closing open menus and auto-expanding on create or switch', async () => {
+  const S2 = A.slice(0, -1) + '4';
+  const rows = [row(A, '/a/alpha'), row(B, '/b/beta')];
+  let runningA = new Set([S]);
+  const f = picker({
+    list: async () => rows,
+    open: async id => rows.find(x => x.id === id),
+    sessions: async id => ({sessions: [{id: id === A ? S : S2, title: id === A ? 'Session A' : 'Session B'}], next_cursor: null, has_more: false}),
+    verifySession: async (_row, id) => ({id, title: id === S ? 'Session A' : 'Session B'}),
+    create: async (_row, _op) => ({id: S2, title: 'New Session'}),
+    activity: async id => (id === A ? runningA : new Set()),
+  });
+  f.view.initialize(rows, rows[0]);
+  f.view.setSession(S);
+  await settle();
+
+  const [a, b] = f.get('workbench-list').children;
+  const control = (branch, key) => descendants(branch).find(n => key in n.dataset);
+  const toggleA = control(a, 'workspaceToggle'), panelA = control(a, 'workspaceSessions');
+  const toggleB = control(b, 'workspaceToggle'), panelB = control(b, 'workspaceSessions');
+
+  assert.equal(toggleA.getAttribute('aria-expanded'), 'true');
+  assert.equal(toggleA.getAttribute('aria-controls'), panelA.id);
+  assert.equal(panelA.hidden, false);
+  assert.equal(panelB.hidden, false);
+
+  // Open a session menu inside workspace A, then collapse A -> menu closes and B stays expanded.
+  const menuBtn = descendants(a).find(n => n.dataset.sessionMenu === S);
+  menuBtn.getBoundingClientRect = () => ({left: 200, right: 226, top: 120, bottom: 146, width: 26, height: 26});
+  menuBtn.onclick();
+  const menu = descendants(f.doc.body).find(n => n.className.includes('workbench-session-menu'));
+  assert.equal(menu.hidden, false);
+
+  toggleA.onclick();
+  assert.equal(panelA.hidden, true);
+  assert.equal(toggleA.getAttribute('aria-expanded'), 'false');
+  assert.equal(a.className.split(/\s+/).includes('is-collapsed'), true);
+  assert.equal(menu.hidden, true, 'collapsing a branch must close its floating session menu');
+  assert.equal(panelB.hidden, false, 'collapsing A must not affect B');
+
+  // Running spinner on workspace A heading stays visible even when collapsed.
+  const runningSpinnerOnHeading = descendants(toggleA).find(n => n.getAttribute('aria-label') === '运行中');
+  assert.ok(runningSpinnerOnHeading && !runningSpinnerOnHeading.hidden);
+
+  // Refreshing list, activity, and search preserves collapsed state on A.
+  await f.view.refresh();
+  await f.view.refreshActivity(A);
+  await settle();
+  assert.equal(panelA.hidden, true);
+  assert.equal(toggleA.getAttribute('aria-expanded'), 'false');
+
+  const search = f.get('workbench-search');
+  search.value = 'alpha'; search.oninput();
+  search.value = ''; search.oninput();
+  assert.equal(panelA.hidden, true);
+
+  // Clicking toggleA again expands A.
+  toggleA.onclick();
+  assert.equal(panelA.hidden, false);
+  assert.equal(toggleA.getAttribute('aria-expanded'), 'true');
+  assert.equal(a.className.split(/\s+/).includes('is-collapsed'), false);
+
+  // Collapse B, then creating a session in B auto-expands B.
+  toggleB.onclick();
+  assert.equal(panelB.hidden, true);
+  control(b, 'workspaceNewSession').onclick();
+  await settle();
+  assert.equal(panelB.hidden, false);
+  assert.equal(toggleB.getAttribute('aria-expanded'), 'true');
+
+  // Collapse A, then switching to a session in A auto-expands A.
+  toggleA.onclick();
+  assert.equal(panelA.hidden, true);
+  await f.view.switchTo(A, S);
+  assert.equal(panelA.hidden, false);
+  assert.equal(toggleA.getAttribute('aria-expanded'), 'true');
 });

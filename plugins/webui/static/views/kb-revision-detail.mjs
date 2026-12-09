@@ -90,7 +90,7 @@ export function createRevisionDetail({rpc, context}) {
     if (!detail) return;
     const r = detail.revision;
     if (node('summary')) node('summary').textContent = '版本 ' + r.seq + ' · ' + r.change_summary
-      + ' · ' + r.actor + ' · ' + (formatLocalTime(r.created_at) ?? '不可得') + '。仅展示此修订保存的变更；缺失字段不代表当时为空。';
+      + ' · ' + r.actor + ' · ' + (formatLocalTime(r.created_at) ?? '—');
     const changes = node('changes');
     if (changes && detail.changes.state === 'inline') {
       const entries = Object.entries(detail.changes.value);
@@ -115,7 +115,7 @@ export function createRevisionDetail({rpc, context}) {
         const card = el(document, 'div', 'card');
         card.append(el(document, 'p', '', '提案 ' + entry.proposal_id + ' · 基于版本 '
           + (entry.base_revision ?? '未记录') + ' · 应用版本 ' + entry.applied_revision),
-        el(document, 'p', 'hint', (entry.reviewed_by ?? '审核人未记录') + ' · ' + (formatLocalTime(entry.reviewed_at) ?? '审核时间未记录')),
+        el(document, 'p', 'hint', (entry.reviewed_by ?? '审核人未记录') + ' · ' + (formatLocalTime(entry.reviewed_at) ?? '—')),
         el(document, 'p', '', '理由：' + entry.reason_excerpt + (entry.reason_truncated ? '…（节选）' : '')));
         if (entry.review_note_excerpt !== null) card.append(el(document, 'p', '', '审核说明：'
           + entry.review_note_excerpt + (entry.review_note_truncated ? '…（节选）' : '')));

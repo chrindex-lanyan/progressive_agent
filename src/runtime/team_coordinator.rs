@@ -259,7 +259,11 @@ impl TeamCoordinator {
                     .or(store.session_metadata(session)?.selection)
                     .or(default);
                 drop(store);
-                let model = selection.and_then(|selection| catalog.resolve(&selection).ok());
+                let model = selection.and_then(|selection| {
+                    catalog
+                        .resolve_with_thinking(&selection, member.thinking_level.as_deref())
+                        .ok()
+                });
                 Ok(Some((member, trigger, model)))
             })
             .await
@@ -716,10 +720,12 @@ async fn worker(
                     // Credentials and client construction must not hold storage.
                     // Read history only for the first worker that passes this scan.
                     choices.select(
-                        &|selection, tools| {
-                            catalog_runtime.validate_selection(selection)?;
+                        &|selection, thinking_level, tools| {
+                            catalog_runtime
+                                .validate_selection_with_thinking(selection, thinking_level)?;
                             if tools {
-                                catalog_runtime.member_tool_model(selection)?;
+                                catalog_runtime
+                                    .member_tool_model_with_thinking(selection, thinking_level)?;
                             }
                             Ok(())
                         },
@@ -785,7 +791,10 @@ async fn worker(
             // selection withdrawn before model preparation is still a skip,
             // not a failed attempt. Re-poll to find another idle member.
             let catalog = runtime.registry();
-            if let Err(error) = catalog.catalog().resolve(&candidate.selection) {
+            if let Err(error) = catalog.catalog().resolve_with_thinking(
+                &candidate.selection,
+                candidate.member.thinking_level.as_deref(),
+            ) {
                 log::warn!(
                     "team auto dispatch recheck skipped idle member {} for task {}: {error}; task stays pending",
                     candidate.member.id,
@@ -794,7 +803,10 @@ async fn worker(
                 continue;
             }
             let (invocation, limits) = if candidate.tools {
-                let model = match runtime.member_tool_model(&candidate.selection) {
+                let model = match runtime.member_tool_model_with_thinking(
+                    &candidate.selection,
+                    candidate.member.thinking_level.as_deref(),
+                ) {
                     Ok(model) => model,
                     Err(error)
                         if error.data.as_ref().and_then(|data| data.get("code"))
@@ -826,16 +838,18 @@ async fn worker(
                 // still rely on an old key file that a reload can prune.
                 let prepared_catalog = catalog.clone();
                 let selection = candidate.selection.clone();
-                let model =
-                    match tokio::task::spawn_blocking(move || prepared_catalog.resolve(&selection))
-                        .await
-                    {
-                        Ok(model) => model,
-                        Err(error) => {
-                            log::warn!("team model preparation did not finish: {error}");
-                            break;
-                        }
-                    };
+                let thinking_level = candidate.member.thinking_level.clone();
+                let model = match tokio::task::spawn_blocking(move || {
+                    prepared_catalog.resolve_with_thinking(&selection, thinking_level.as_deref())
+                })
+                .await
+                {
+                    Ok(model) => model,
+                    Err(error) => {
+                        log::warn!("team model preparation did not finish: {error}");
+                        break;
+                    }
+                };
                 if !Arc::ptr_eq(&catalog, &runtime.registry()) {
                     // A publication during preparation invalidates this
                     // candidate before any run or attempt exists.
@@ -1098,6 +1112,10 @@ mod tests {
                     tools: None,
                     owner_member_id: None,
                     clear_owner: false,
+                    preferred_member_id: None,
+                    clear_preferred_member: false,
+                    preferred_model: None,
+                    clear_preferred_model: false,
                     blocked_by: Vec::new(),
                     clear_blocked_by: false,
                     write_scopes: Vec::new(),

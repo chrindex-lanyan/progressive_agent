@@ -42,17 +42,15 @@ export function createPluginStatusView(state, {rpc, onStatus = (value, kind) => 
     note.hidden = false; note.textContent = RESTART_ACCEPTED; note.className = 'notice settings-restart-note';
   }
   function restartHint() {
-    if (!pluginRestartSupported(state)) {
-      return '当前 Core 未提供状态读取和重启能力，重启按钮不显示。';
-    }
-    if (accepted) return '重启请求已被 Host 接受；等待连接重建后重新读取状态，本页不会自动重连或自动刷新。';
-    if (busy === 'restart') return '正在请求重启当前托管的接入插件… 不会自动重试。';
-    if (busy) return '正在读取最新插件状态；读取完成前不会启用重启。';
-    if (!loaded) return '尚未读取最新插件状态；只有最新状态确认支持重启时才会启用按钮。';
+    if (!pluginRestartSupported(state)) return '';
+    if (accepted) return '已接受重启，请重连后刷新。';
+    if (busy === 'restart') return '正在重启…';
+    if (busy) return '加载中…';
+    if (!loaded) return '请先刷新状态。';
     if (response?.restart_supported !== true) {
       return '最新插件状态未确认支持重启，重启按钮不可用。';
     }
-    return '只重启当前托管的唯一接入插件：确认后会先返回接受，然后断开旧连接并回收旧客户端；Core 已接纳的工作不会取消。';
+    return '重启会断开当前连接，不取消已接纳任务。';
   }
   function renderRestart() {
     const supported = pluginRestartSupported(state);
@@ -76,11 +74,10 @@ export function createPluginStatusView(state, {rpc, onStatus = (value, kind) => 
       let summaryText = !supported
         ? 'Core 不支持读取插件状态。'
         : !loaded
-          ? '尚未读取插件状态。'
-          : '状态：' + label(STATES, response?.state)
-            + (Number.isSafeInteger(response?.restart_attempt) ? ' · 重启次数：' + response.restart_attempt : '')
-            + ' · 客户端容量：' + capacityText(response?.capacity) + ' · 只读快照：'
-            + (response?.read_only === true ? '是' : '否');
+          ? '—'
+          : label(STATES, response?.state)
+            + (Number.isSafeInteger(response?.restart_attempt) ? ' · 重启 ' + response.restart_attempt + ' 次' : '')
+            + ' · 容量 ' + capacityText(response?.capacity);
       if (accepted) summaryText += ' · 重启已接受（以下为旧快照；连接将断开，请重新连接后刷新）';
       summary.textContent = summaryText;
     }
@@ -88,13 +85,13 @@ export function createPluginStatusView(state, {rpc, onStatus = (value, kind) => 
     if (list) {
       list.replaceChildren();
       if (!supported) list.append(el(document, 'li', 'empty', 'Core 未提供插件状态。'));
-      else if (!loaded) list.append(el(document, 'li', 'empty', '尚未读取插件状态。'));
+      else if (!loaded) list.append(el(document, 'li', 'empty', '[空]'));
       else {
         const plugins = Array.isArray(response?.plugins) ? response.plugins : [];
         if (!plugins.length) {
           const empty = el(document, 'li', 'empty', response?.state === 'failed'
-          ? '插件重启次数已耗尽，当前无可用插件，不会自动重试。'
-          : '插件尚未就绪时列表可能为空；这里只显示当前托管插件。');
+          ? '重启次数已耗尽，无可用插件'
+          : '[空]');
           empty.append(protocolDetails(['state=' + text(response?.state)]));
           list.append(empty);
         }
@@ -107,11 +104,9 @@ export function createPluginStatusView(state, {rpc, onStatus = (value, kind) => 
           li.append(head);
           li.append(el(document, 'p', 'hint', '实例标识：' + text(plugin.instance_id)
             + ' · 重启次数：' + text(plugin.restart_attempt, '?')));
-          li.append(el(document, 'p', 'hint', '接入地址与认证方式已由 Core 脱敏。'));
           li.append(el(document, 'p', 'hint', '接入地址：' + text(plugin.endpoint, '不可得（已脱敏）')
             + ' · 认证方式：' + text(plugin.authentication, '不可得（已脱敏）')));
           li.append(el(document, 'p', 'hint', '客户端容量：' + capacityText(plugin.capacity)));
-          li.append(el(document, 'p', 'hint', '只读展示；本页不安装、升级、停止或移除插件。唯一的生命周期操作是重启当前托管的接入插件。'));
           li.append(protocolDetails(['state=' + text(plugin.state), 'type=' + text(plugin.type)]));
           list.append(li);
         }
@@ -131,7 +126,7 @@ export function createPluginStatusView(state, {rpc, onStatus = (value, kind) => 
     }
     if (!pluginStatusSupported(state)) { setStatus('Core 不支持读取插件状态；未发送请求。', 'is-error'); render(); return false; }
     if (busy) return false;
-    busy = 'load'; render(); setStatus('正在读取插件只读状态… 不会自动重试');
+    busy = 'load'; render(); setStatus('加载中…');
     const request = ++sequence;
     try {
       const result = await rpc.call(PLUGIN_STATUS_CAPABILITY, {});
@@ -181,7 +176,7 @@ export function createPluginStatusView(state, {rpc, onStatus = (value, kind) => 
       return false;
     }
     busy = 'restart'; render();
-    setStatus('正在请求重启当前托管的接入插件… 不会自动重试。', '');
+    setStatus('正在重启…', '');
     const request = sequence;
     try {
       const result = await rpc.call(PLUGIN_RESTART_CAPABILITY, {confirm: true});

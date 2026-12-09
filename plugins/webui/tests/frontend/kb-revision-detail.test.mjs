@@ -47,7 +47,7 @@ test('saved changes render recorded pairs and scalar values as text with honest 
   assert.match(changes.textContent,/变更前old变更后<script>saved<\/script>/);
   assert.match(changes.textContent,/status记录值active/);
   assert.equal(descendants(changes).some(n=>['SCRIPT','IMG','SVG'].includes(n.tagName)),false);
-  assert.match(f.node('summary').textContent,/缺失字段不代表当时为空/);
+  assert.doesNotMatch(f.node('summary').textContent,/缺失字段不代表当时为空/);
   assert.match(f.node('reviews').textContent,/不能据此认定它创建了本修订/);
   assert.match(f.node('reviews').textContent,/reason <svg>…（节选）/);
   f.view.render();assert.equal(f.calls.length,1,'render must not read content');

@@ -110,6 +110,8 @@ export function fromHarnessResponse(response) {
       model_retry_limit: num(runtime.model_retry_limit, runtimeDefaults.model_retry_limit),
       tool_failure_help_threshold: num(runtime.tool_failure_help_threshold, runtimeDefaults.tool_failure_help_threshold ?? 5),
       tool_failure_help_threshold_supported: Object.hasOwn(runtime, 'tool_failure_help_threshold') && plain(schemaFields['runtime.tool_failure_help_threshold']),
+      max_team_members: num(runtime.max_team_members, runtimeDefaults.max_team_members ?? 8),
+      max_team_members_supported: Object.hasOwn(runtime, 'max_team_members') && plain(schemaFields['runtime.max_team_members']),
       approval_timeout_seconds: num(runtime.approval_timeout_seconds, runtimeDefaults.approval_timeout_seconds),
       context_policy: {
         supported: plain(runtime.context_policy) && ['scenario', 'explain_read_scope', 'inspection_reasoning_bytes'].every(key => plain(schemaFields['runtime.context_policy.' + key])),
@@ -209,11 +211,12 @@ export function toHarnessSettings(draft) {
     if (Object.hasOwn(runtime.reminders ?? {}, field)) runtimePayload[field] = toggle ? runtime.reminders[field] : Number(runtime.reminders[field]);
   }
   // Preserve supported settings without round-tripping unrelated host fields.
-  for (const field of ['kb_wrapup_reminder', 'tool_failure_help_threshold', 'context_policy', 'cumulative']) {
+  for (const field of ['kb_wrapup_reminder', 'tool_failure_help_threshold', 'max_team_members', 'context_policy', 'cumulative']) {
     if (Object.hasOwn(originalRuntime, field)) runtimePayload[field] = clone(originalRuntime[field]);
   }
   delete runtimePayload.compaction.l2_enabled_supported;
   if (runtime.tool_failure_help_threshold_supported) runtimePayload.tool_failure_help_threshold = Number(runtime.tool_failure_help_threshold);
+  if (runtime.max_team_members_supported) runtimePayload.max_team_members = Number(runtime.max_team_members);
   if (runtime.context_policy?.supported) {
     runtimePayload.context_policy = {
       ...(plain(originalRuntime.context_policy) ? clone(originalRuntime.context_policy) : {}),
@@ -273,6 +276,7 @@ const FIELD_LABELS = {
   'runtime.model_retry_limit': '模型重试上限',
   'runtime.approval_timeout_seconds': '审批时限',
   'runtime.tool_failure_help_threshold': '连续失败提醒阈值',
+  'runtime.max_team_members': '团队子智能体上限',
   'runtime.context_policy.inspection_reasoning_bytes': '推理检查阈值',
   'runtime.cumulative.max_requests': '会话累计请求上限',
   'runtime.cumulative.max_tokens': '会话累计词元上限',
@@ -376,6 +380,7 @@ export function validateHarness(draft, {schema = null} = {}) {
     if (policy.inspection_reasoning_bytes !== '') schemaInteger(policy.inspection_reasoning_bytes, 'runtime.context_policy.inspection_reasoning_bytes', fields, errors);
   }
   if (runtime.tool_failure_help_threshold_supported) schemaInteger(runtime.tool_failure_help_threshold, 'runtime.tool_failure_help_threshold', fields, errors);
+  if (runtime.max_team_members_supported) schemaInteger(runtime.max_team_members, 'runtime.max_team_members', fields, errors);
   const compaction = plain(runtime.compaction) ? runtime.compaction : null;
   if (!compaction) errors.push('缺少上下文压缩设置');
   else {
@@ -498,6 +503,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     'runtime.model_retry_limit': 'settings-runtime-model-retry-limit',
     'runtime.approval_timeout_seconds': 'settings-runtime-approval-timeout',
     'runtime.tool_failure_help_threshold': 'settings-failure-help-threshold',
+    'runtime.max_team_members': 'settings-runtime-max-team-members',
     'runtime.context_policy.inspection_reasoning_bytes': 'settings-policy-threshold',
     'runtime.compaction.l2_enabled': 'settings-compaction-l2-enabled',
     'runtime.compaction.l1_keep_recent_messages': 'settings-compaction-keep-recent',
@@ -553,8 +559,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       runtimeToggle.textContent = runtimeUnlocked ? '锁定编辑' : '解锁编辑';
     }
     const hint = runtimeUnlocked ? '运行参数已解锁。离开此页后会自动锁定。'
-      : runtimeDirty ? '运行参数已锁定。当前显示未保存的草稿，解锁后可继续编辑或保存。'
-      : '运行参数已锁定，可查看。解锁后才能修改、保存或恢复配置。';
+      : runtimeDirty ? '已锁定（含未保存草稿）'
+      : '已锁定（解锁后可编辑）';
     const note = $('settings-runtime-edit-status');
     if (note && note.textContent !== hint) note.textContent = hint;
   }
@@ -601,6 +607,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   bindRuntimeCheck('settings-policy-explain', value => { draft.runtime.context_policy.explain_read_scope = value; });
   bindRuntime('settings-policy-threshold', value => { draft.runtime.context_policy.inspection_reasoning_bytes = value; });
   bindRuntime('settings-failure-help-threshold', value => { draft.runtime.tool_failure_help_threshold = value; });
+  bindRuntime('settings-runtime-max-team-members', value => { draft.runtime.max_team_members = value; });
   bindRuntimeCheck('settings-compaction-enabled', value => { draft.runtime.compaction.enabled = value; });
   bindRuntime('settings-cumulative-requests', value => { draft.runtime.cumulative.max_requests = value; });
   bindRuntime('settings-cumulative-tokens', value => { draft.runtime.cumulative.max_tokens = value; });
@@ -690,7 +697,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const host = $('settings-tools-executors'); if (!host || !draft) return;
     host.replaceChildren();
     if (!draft.tools.executors.length) {
-      host.append(el(doc, 'p', 'empty', '尚未配置执行器；工具仍可使用内置能力。'));
+      host.append(el(doc, 'p', 'empty', '[空]'));
       return;
     }
     for (const executor of draft.tools.executors) {
@@ -823,7 +830,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     skillExtraControls.length = 0;
     if (!note) return;
     if (!draft) {
-      note.textContent = '尚未读取 Harness 设置。';
+      note.textContent = '—';
       return;
     }
     if (!skills?.schema) {
@@ -842,7 +849,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const host = $('settings-skills-extra-list');
     if (host) {
       host.replaceChildren();
-      if (!skills.extra.length) host.append(el(doc, 'p', 'empty', '尚未配置 附加技能目录。'));
+      if (!skills.extra.length) host.append(el(doc, 'p', 'empty', '[空]'));
       else for (const row of skills.extra) skillExtraRow(host, row);
     }
     const disabled = $('settings-skills-disabled');
@@ -1005,7 +1012,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const ctx = context(state), connection = state.connectionEpoch, workspace = state.workspaceId;
     const here = () => currentSession(state, ctx) && state.connectionEpoch === connection && state.workspaceId === workspace;
     skillsScope = catalogRead = here;
-    renderLoadedSkills(); if (!quiet) setSkillStatus('正在读取技能快照… 不会自动重试。');
+    renderLoadedSkills(); if (!quiet) setSkillStatus('加载中…');
     try {
       const result = await rpc.call(SKILLS_CATALOG, {session_id: session});
       if (catalogRead !== here || !here() || !skillsSupported(SKILLS_CATALOG)) return;
@@ -1130,6 +1137,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     setValue('settings-runtime-model-retry-limit', runtime.model_retry_limit);
     setHidden('settings-failure-help', !runtime.tool_failure_help_threshold_supported);
     setValue('settings-failure-help-threshold', runtime.tool_failure_help_threshold);
+    setHidden('settings-max-team-members', !runtime.max_team_members_supported);
+    setValue('settings-runtime-max-team-members', runtime.max_team_members);
     const managed = remindersManaged(), reminderKeys = Object.keys(runtime.reminders);
     setHidden('settings-reminders-managed', !managed);
     setHidden('settings-clock-notice', managed || !reminderKeys.some(field => field.startsWith('clock_notice_')));
@@ -1190,7 +1199,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   }
   async function load() {
     if (!harnessSupported(state) || busy) return;
-    busy = 'load'; notify(); setStatus('正在读取 Harness 设置… 不会自动重试');
+    busy = 'load'; notify(); setStatus('加载中…');
     const request = ++requestSequence;
     try {
       const result = await callGlobalOrScoped('harness.settings.get', {});
@@ -1559,7 +1568,7 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
       const transportNote = mode ? ' Core 与插件通信：' + mode + '（仅由启动 TOML 决定）。' : '';
       sourceNode.textContent = loaded
         ? '当前编辑来源：' + sourceLabel(response.source) + ' · 版本 ' + (response.revision ?? '不可得') + '；重启后生效。' + transportNote
-        : '尚未读取插件设置。';
+        : '—';
     }
     if (!draft) {
       for (const id of Object.values(fieldIds)) setValue(id, '');

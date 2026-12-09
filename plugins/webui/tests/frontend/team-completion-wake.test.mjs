@@ -92,12 +92,8 @@ test('ready capability qualifies generic auto_wake and performs no automatic com
   const f = fixture(t);
   assert.equal(await f.view.load(), true);
   const caps = f.node('settings-team-capabilities').textContent;
-  assert.match(caps, /自动唤醒 否/);
-  assert.match(caps, /完成通知唤醒 是/);
-  assert.match(caps, /通用 auto_wake/);
-  assert.match(caps, /独立窄 v1/);
-  assert.match(caps, /不保证 runtime 激活或立即执行/);
-  assert.match(caps, /不保证 Provider 执行/);
+  assert.doesNotMatch(caps, /自动唤醒/);
+  assert.match(caps, /完成通知唤醒/);
   assert.equal(f.calls.some(call => call.method === 'team.completion.list'), false);
   assert.equal(f.calls.some(call => ['team.member.invoke','team.task.claim_next','team.task.save','team.message.send'].includes(call.method)), false);
 });
@@ -106,20 +102,20 @@ test('legacy and mismatch capability states never claim completion wake', async 
   const legacy = fixture(t, {systemWake:false, teamWake:false, dropTeamWake:true});
   assert.equal(await legacy.view.load(), true);
   const legacyCaps = legacy.node('settings-team-capabilities').textContent;
-  assert.match(legacyCaps, /完成通知唤醒 否（旧 Core\/未声明；不声称完成通知唤醒）/);
-  assert.doesNotMatch(legacyCaps, /完成通知唤醒 能力状态不一致/);
+  assert.doesNotMatch(legacyCaps, /完成通知唤醒/);
+  assert.doesNotMatch(legacyCaps, /完成唤醒不一致/);
 
   for (const [label, options, expected] of [
-    ['system=true/team=false', {systemWake:true, teamWake:false}, /system\.info=是 · team\.get=否/],
-    ['system=false/team=true', {systemWake:false, teamWake:true}, /system\.info=否 · team\.get=是/],
-    ['system=true/team=missing', {systemWake:true, dropTeamWake:true}, /system\.info=是 · team\.get=不可得/],
+    ['system=true/team=false', {systemWake:true, teamWake:false}, /完成唤醒不一致\(支持\/未启用\)/],
+    ['system=false/team=true', {systemWake:false, teamWake:true}, /完成唤醒不一致\(未启用\/支持\)/],
+    ['system=true/team=missing', {systemWake:true, dropTeamWake:true}, /完成唤醒不一致\(支持\/—\)/],
   ]) {
     const f = fixture(t, options);
     assert.equal(await f.view.load(), true, label);
     const caps = f.node('settings-team-capabilities').textContent;
-    assert.match(caps, /完成通知唤醒 能力状态不一致/, label);
+    assert.match(caps, /完成唤醒不一致/, label);
     assert.match(caps, expected, label);
-    assert.doesNotMatch(caps, /完成通知唤醒 否（旧 Core/, label);
+    assert.doesNotMatch(caps, /已启用：[^｜]*完成通知唤醒/, label);
   }
 });
 
@@ -142,27 +138,23 @@ test('completion cards show notice_input_id as enqueue evidence only and preserv
   const valid = cards.find(card => card.getAttribute('data-notice-input-id') === 'notice-1');
   assert.ok(valid);
   assert.match(valid.textContent, /notice-1/);
-  assert.match(valid.textContent, /仅证明通知已保存并排队/);
-  assert.match(valid.textContent, /不代表已注入、已消费或服务商已执行/);
-  assert.match(valid.textContent, /完整来源由 Core 的执行权限模块验证/);
-  assert.match(valid.textContent, /完成记录只读/);
+  assert.match(valid.textContent, /通知 notice-1/);
+  assert.doesNotMatch(valid.textContent, /不代表已注入/);
+  assert.equal(valid.getAttribute('data-notice-input-id'), 'notice-1');
   assert.equal(descendants(activity).some(node => ['IMG','SCRIPT'].includes(node.tagName)), false);
 
   const stopped = cards.find(card => card.textContent.includes('已停止'));
   const orphan = cards.find(card => card.textContent.includes('失联（孤儿）'));
-  assert.match(stopped.textContent, /通知入队：NULL/);
-  assert.match(orphan.textContent, /通知入队：NULL/);
-  assert.match(stopped.textContent, /不推断 manual\/stopped\/orphaned\/旧记录等原因/);
-  assert.match(stopped.textContent, /也不表示 completion 缺失/);
-  assert.match(stopped.textContent, /完成记录只读/);
+  assert.match(stopped.textContent, /通知：未登记/);
+  assert.match(orphan.textContent, /通知：未登记/);
+  assert.equal(stopped.getAttribute('data-notice-input-id'), null);
   const old = cards.find(card => card.textContent.includes('old row'));
-  assert.match(old.textContent, /通知入队：不可得（旧 Core 未提供派生 notice_input_id/);
+  assert.match(old.textContent, /通知：—/);
   const manual = cards.find(card => card.textContent.includes('manual completed'));
-  assert.match(manual.textContent, /通知入队：NULL/);
-  assert.match(manual.textContent, /不推断 manual\/stopped\/orphaned\/旧记录等原因/);
+  assert.match(manual.textContent, /通知：未登记/);
 
   const failed = cards.find(card => card.textContent.includes('失败'));
-  assert.match(failed.textContent, /通知入队：NULL/);
+  assert.match(failed.textContent, /通知：未登记/);
 });
 
 
@@ -171,12 +163,12 @@ test('old Core completion rows remain readable without inventing wake or a notic
   delete old.notice_input_id;
   const f = fixture(t, {systemWake:false, teamWake:false, dropTeamWake:true, recent:[old]});
   assert.equal(await f.view.load(), true);
-  assert.match(f.node('settings-team-capabilities').textContent, /完成通知唤醒 否/);
-  assert.doesNotMatch(f.node('settings-team-capabilities').textContent, /完成通知唤醒 是/);
+  assert.doesNotMatch(f.node('settings-team-capabilities').textContent, /完成通知唤醒/);
+  
   const activity = f.node('settings-team-activity-completions');
   assert.match(activity.textContent, /old completion/);
-  assert.match(activity.textContent, /通知入队：不可得（旧 Core 未提供派生 notice_input_id/);
-  assert.match(activity.textContent, /完成记录只读/);
+  assert.match(activity.textContent, /通知：—/);
+  assert.doesNotMatch(activity.textContent, /不把 notice_input_id/);
   assert.doesNotMatch(activity.textContent, /已注入成功|已被消费|服务商已执行成功/);
   assert.equal(f.calls.some(call => call.method === 'team.completion.list'), false);
 });
@@ -187,20 +179,16 @@ test('team_completion transcript and queue provenance is explicit, read-only, an
     message:{role:'user', content:'completion <img src=x onerror=alert(1)>'},
     injection:{origin:'team_completion'}});
   assert.equal(article.getAttribute('data-input-origin'), 'team_completion');
-  assert.match(article.textContent, /团队完成通知（非用户，只读分诊）/);
-  assert.match(article.textContent, /不是用户或操作者的指令/);
-  assert.match(article.textContent, /不证明模型已消费或服务商已执行/);
-  assert.match(article.textContent, /完整来源由 Core 的执行权限模块验证/);
+  assert.match(article.textContent, /团队完成通知/);
+  assert.doesNotMatch(article.textContent, /不证明模型已消费/);
   assert.equal(descendants(article).some(node => ['IMG','SCRIPT'].includes(node.tagName)), false);
 
-  assert.equal(inputOrigin('team_completion'), '团队完成通知（只读分诊）');
+  assert.equal(inputOrigin('team_completion'), '团队完成通知');
   const queue = inputNode(doc, {id:'input-1', operation_id:'input-1', origin:'team_completion',
     content:'completion <img src=x onerror=alert(1)>', created_at:'now', consumed_by:null});
   assert.equal(queue.getAttribute('data-input-origin'), 'team_completion');
-  assert.match(queue.textContent, /团队完成通知（只读分诊）/);
-  assert.match(queue.textContent, /只读分诊/);
-  assert.match(queue.textContent, /不证明模型已消费或服务商已执行/);
-  assert.match(queue.textContent, /完整来源由 Core 的执行权限模块验证/);
+  assert.match(queue.textContent, /团队完成通知/);
+  assert.doesNotMatch(queue.textContent, /不证明模型已消费/);
   assert.equal(descendants(queue).some(node => ['IMG','SCRIPT'].includes(node.tagName)), false);
 });
 
@@ -234,7 +222,7 @@ test('explicit completion list validates optional notice_input_id and never auto
     await until(() => f.calls.filter(call => call.method === 'team.completion.list').length === expectedCalls, 'invalid list');
     await until(() => !f.view.isCompletionBusy(), 'invalid list settle');
     assert.equal(f.view.completionRows().length, beforeRows, 'invalid rows must not replace valid rows');
-    assert.match(f.node('settings-team-completion-status').textContent, /行校验失败/);
+    assert.match(f.node('settings-team-completion-status').textContent, /格式异常/);
     await settle();
     assert.equal(f.calls.filter(call => call.method === 'team.completion.list').length, expectedCalls, 'no automatic retry');
   }

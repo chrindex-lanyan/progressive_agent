@@ -138,10 +138,10 @@ export function createAuditExport({state, rpc, button, status, download=download
       const report = {format:'progressive-agent-audit-metadata',schema_version:1,session_id:ctx.session_id,
         workspace_id:workspaceId,scan_through_seq:after,scan_limit_reached:full,events};
       if (!download(report,'session-audit-'+ctx.session_id+'.json',valid) || !valid()) return false;
-      status.textContent = '已创建审计元数据下载（'+events.length+' 条）。'+(full?'达到 800 条日志扫描上限，可能未覆盖后续事件。':'');
+      status.textContent = '已导出 '+events.length+' 条'+(full?'（达 800 条上限）':'');
       return true;
     } catch {
-      if (valid()) status.textContent = '审计元数据导出失败，未完成下载。请确认当前会话仍可访问后重试。';
+      if (valid()) status.textContent = '导出失败，请重试';
       return false;
     } finally {
       if (pending === ticket) { pending = null; render(); }

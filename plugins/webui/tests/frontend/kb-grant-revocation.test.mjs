@@ -238,7 +238,7 @@ test('peer notification marks records stale without fabricating a revoke event',
   f.view.noteGrantRevoked(recordGrant);
   assert.equal(f.view.data().grantHistoryStale,true);assert.equal(f.view.data().grantHistory.events.length,1);
   assert.equal(f.view.data().grantHistory.events[0].action,'granted');
-  assert.match(f.node('settings-kb-grant-history-note').textContent,/请刷新/);
+  assert.match(f.node('settings-kb-grant-history-note').textContent,/待刷新/);
   assert.equal(f.calls.length,before);assert.deepEqual(f.view.data().grants,[]);
 });
 

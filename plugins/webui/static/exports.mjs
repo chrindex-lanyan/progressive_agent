@@ -33,7 +33,7 @@ export function createExports({state,rpc,render,onError}){
     const ctx=context(state);status('export-status','正在读取导出选项…');
     try{const result=await rpc.call('session.export.options',{});if(!current(state,ctx))return;options=result;
       $('export-mode').replaceChildren(...(result.redaction_modes??[]).filter(x=>['full','metadata_only'].includes(x)).map(x=>option(x,x==='full'?'Full · 含敏感原文':'MetadataOnly · 脱敏元数据')));
-      $('export-options').hidden=false;status('export-status','完整导出含会话原文。读取过受限原图的会话可导出脱敏元数据，完整保留请使用停机备份。');
+      $('export-options').hidden=false;status('export-status','');
     }catch(e){if(current(state,ctx))onError(e,'export-status');}
   }
   async function start(legacy=false){
@@ -46,11 +46,11 @@ export function createExports({state,rpc,render,onError}){
       const meta=await rpc.call('session.export',params,Math.min(610000,Math.max(75000,((options?.settings?.max_build_seconds??60)+15)*1000)));
       if(!valid(ctx))return;ctx.export_id=meta.export_id;ctx.serverStatus=null;
       const bytes=await collectArchive({rpc,meta,ctx,isCurrent:()=>valid(ctx),onProgress:(n,total)=>status('export-status','下载并校验：'+n+' / '+total+' 字节')});
-      if(!valid(ctx))return;if(!bytes){status('export-status','已停止本地下载；服务端取消完成情况以服务端状态为准');return;}
+      if(!valid(ctx))return;if(!bytes){status('export-status','已停止下载');return;}
       const filename=String(meta.filename??'session-export.zip').replace(/[^A-Za-z0-9._-]/g,'_').slice(0,120)||'session-export.zip';
       const url=URL.createObjectURL(new Blob([bytes],{type:'application/zip'}));
       try{if(!valid(ctx)||ctx.cancel_requested)return;const a=document.createElement('a');a.href=url;a.download=filename;document.body.append(a);a.click();a.remove();}finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
-      status('export-status','已创建下载：'+filename+' · sha256 校验通过 · '+bytes.length+' 字节。临时导出不是完整备份。'+(mode==='metadata_only'?'MetadataOnly 不可精确回放。':''),'is-ok');
+      status('export-status','已导出 '+filename+'（'+bytes.length+' B）'+(mode==='metadata_only'?' · 脱敏':''),'is-ok');
     }catch(e){
       if(!valid(ctx))return;
       if(e.data?.metadata_only_available===true&&options?.redaction_modes?.includes('metadata_only')){
@@ -63,7 +63,7 @@ export function createExports({state,rpc,render,onError}){
     const ctx=state.exportContext;if(!ctx||!valid(ctx)||!state.capabilities.has('session.export.cancel')||state.busy.has('cancel-export'))return;
     state.busy.add('cancel-export');ctx.cancel_requested=true;ctx.serverStatus=null;render();
     try{const result=await rpc.call('session.export.cancel',{session_id:ctx.session_id,operation_id:ctx.operation_id});if(!valid(ctx))return;
-      status('export-status',result.effective===true?'已请求取消；服务端可能仍在收尾，不能据此声称暂存产物已删除。':'本地下载已停止；服务端未确认取消生效：'+String(result.state??result.export_state??'unknown'));
+      status('export-status',result.effective===true?'已请求取消':'已停止下载（服务端状态：'+String(result.state??result.export_state??'unknown')+'）');
     }catch(e){if(valid(ctx))onError(e,'export-status');}finally{if(valid(ctx)){state.busy.delete('cancel-export');render();}}
   }
   async function inspect(){

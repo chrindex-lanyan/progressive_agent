@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {followReasoningOnOpen,messageNode,renderPreview,toolCard,toolTitle,transcriptRows} from '../../static/renderers/messages.mjs';
-import {formatDuration} from '../../static/time.mjs';
+import {formatDuration,formatTimeRange} from '../../static/time.mjs';
 import {doc,descendants} from './fake-dom.mjs';
 
 // This test file runs in an isolated Node test process.
@@ -19,9 +19,9 @@ test('message metadata uses the browser clock and exact sequence, without rewrit
   const before=structuredClone([question,reply,reminder]);
   const render=records=>transcriptRows(records).map(({item})=>messageNode(doc,item));
   const [q,a,r]=render([question,reply,reminder]);
-  assert.deepEqual(badges(q),['序号 321 · 2026-11-24 18:46:10 UTC+08:00']);
-  assert.deepEqual(badges(a),['序号 9007199254740993 · 2026-11-24 18:46:12 UTC+08:00']);
-  assert.deepEqual(badges(r),['序号 402 · 2026-11-24 18:46:13 UTC+08:00']);
+  assert.deepEqual(badges(q),['序号 321 · 2026-11-24 18:46:10']);
+  assert.deepEqual(badges(a),['序号 9007199254740993 · 2026-11-24 18:46:12']);
+  assert.deepEqual(badges(r),['序号 402 · 2026-11-24 18:46:13']);
   assert.equal(times(a)[0].getAttribute('datetime'),reply.created_at);
   assert.equal(times(a)[0].getAttribute('title'),reply.created_at);
   assert.equal(times(q)[0].getAttribute('datetime'),question.created_at);
@@ -44,7 +44,7 @@ test('legacy records show whichever durable fields are valid without inventing t
   assert.equal(times(missing).length,0);
   assert.match(missing.textContent,/仍然可读/);
   assert.deepEqual(badges(messageNode(doc,{...base,seq:7,created_at:'2026-02-30T12:00:00Z'})),['序号 7']);
-  assert.deepEqual(badges(messageNode(doc,{...base,seq:'bad',created_at:'2026-11-24T10:46:14Z'})),['2026-11-24 18:46:14 UTC+08:00']);
+  assert.deepEqual(badges(messageNode(doc,{...base,seq:'bad',created_at:'2026-11-24T10:46:14Z'})),['2026-11-24 18:46:14']);
   assert.deepEqual(badges(messageNode(doc,{...base,seq:9007199254740992,created_at:'2026-11-24T10:46:14'})),[]);
 });
 
@@ -57,11 +57,11 @@ test('tool cards show their source and result stamps with one collapsed disclosu
   const [callFold]=descendants(pending).filter(child=>child.tagName==='DETAILS');
   assert.equal(callFold.open,false,'new tool cards start collapsed');
   callFold.open=true;
-  assert.deepEqual(badges(pending),['调用记录 · 序号 38 · 2026-11-24 18:46:01 UTC+08:00']);
+  assert.deepEqual(badges(pending),['调用记录 · 序号 38 · 2026-11-24 18:46:01']);
   const [,firstRow,secondRow]=transcriptRows([source,secondResult,firstResult]);
   const completed=toolCard(doc,firstRow,undefined,pending);
   assert.deepEqual(badges(completed),[
-    '调用记录 · 序号 38 · 2026-11-24 18:46:01 UTC+08:00','结果记录 · 序号 45 · 2026-11-24 18:46:15 UTC+08:00',
+    '调用记录 · 序号 38 · 2026-11-24 18:46:01','结果记录 · 序号 45 · 2026-11-24 18:46:15',
   ]);
   const folds=descendants(completed).filter(child=>child.tagName==='DETAILS');
   assert.equal(folds.length,1);
@@ -79,15 +79,15 @@ test('tool cards show their source and result stamps with one collapsed disclosu
   assert.equal(summary.getAttribute('title'),'展开或收起工具调用详情');
   assert.equal(summary.getAttribute('aria-label'),'工具调用详情');
   assert.deepEqual(badges(toolCard(doc,secondRow)),[
-    '调用记录 · 序号 38 · 2026-11-24 18:46:01 UTC+08:00','结果记录 · 序号 43 · 2026-11-24 18:46:03 UTC+08:00',
+    '调用记录 · 序号 38 · 2026-11-24 18:46:01','结果记录 · 序号 43 · 2026-11-24 18:46:03',
   ]);
-  assert.deepEqual(badges(toolCard(doc,transcriptRows([firstResult])[0])),['结果记录 · 序号 45 · 2026-11-24 18:46:15 UTC+08:00']);
+  assert.deepEqual(badges(toolCard(doc,transcriptRows([firstResult])[0])),['结果记录 · 序号 45 · 2026-11-24 18:46:15']);
 });
 
 test('a local date can cross midnight without changing the stored nanosecond timestamp',()=>{
   const created_at='2026-11-29T17:04:32.123456789Z';
   const node=messageNode(doc,{...message('after-midnight','user',{content:'继续'}),created_at});
-  assert.deepEqual(badges(node),['序号 1 · 2026-11-30 01:04:32 UTC+08:00']);
+  assert.deepEqual(badges(node),['序号 1 · 2026-11-30 01:04:32']);
   assert.equal(times(node)[0].getAttribute('datetime'),created_at);
 });
 
@@ -95,10 +95,20 @@ test('the timezone offset follows the recorded instant across daylight saving ch
   const before=process.env.TZ;
   t.after(()=>{process.env.TZ=before;});
   process.env.TZ='America/New_York';
-  const stamp=created_at=>times(messageNode(doc,{...message('dst','user',{content:'继续'}),created_at}))[0].textContent;
-  // The same local clock time occurs twice when daylight saving ends.
-  assert.equal(stamp('2026-11-01T05:30:00Z'),'2026-11-01 01:30:00 UTC-04:00');
-  assert.equal(stamp('2026-11-01T06:30:00Z'),'2026-11-01 01:30:00 UTC-05:00');
+  const timeEl=created_at=>times(messageNode(doc,{...message('dst','user',{content:'继续'}),created_at}))[0];
+  // Local labels omit timezone suffixes while datetime/title preserve exact UTC instants across DST.
+  const first=timeEl('2026-11-01T05:30:00Z'), second=timeEl('2026-11-01T06:30:00Z');
+  assert.equal(timeEl('2026-11-01T04:30:00Z').textContent,'2026-11-01 00:30:00');
+  assert.equal(first.textContent,'2026-11-01 01:30:00');
+  assert.equal(second.textContent,'2026-11-01 01:30:00');
+  assert.equal(timeEl('2026-11-01T07:30:00Z').textContent,'2026-11-01 02:30:00');
+  assert.equal(first.getAttribute('datetime'),'2026-11-01T05:30:00Z');
+  assert.equal(second.getAttribute('datetime'),'2026-11-01T06:30:00Z');
+  assert.equal(formatTimeRange('2026-11-01T04:30:00Z','2026-11-01T07:30:00Z'),'2026-11-01 00:30:00 - 02:30:00');
+  assert.equal(formatTimeRange('2026-11-01T03:50:00Z','2026-11-01T04:10:00Z'),'2026-10-31 23:50:00 - 2026-11-01 00:10:00');
+  assert.equal(formatTimeRange('2026-11-01T04:30:00Z',null),'2026-11-01 00:30:00');
+  assert.equal(formatTimeRange('2026-11-01T04:30:00Z','bad'),'2026-11-01 00:30:00 - —');
+  assert.equal(formatTimeRange(null,null),null);
 });
 
 test('calls have useful titles and are paired with only their own result in one collapsed disclosure',()=>{

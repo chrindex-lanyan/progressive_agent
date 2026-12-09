@@ -118,9 +118,7 @@ test('options, explicit start confirm/cancel, and cancel confirmation send exact
   await ticks();
   assert.equal(f.calls.filter(call => call.method === 'kb.export.options').length, 1);
   assert.deepEqual(f.calls[0].params, {scope:'workspace'});
-  assert.match(f.node('settings-kb-export-options-meta').textContent, /临时：是/);
-  assert.match(f.node('settings-kb-export-options-meta').textContent, /非完整备份：是/);
-  assert.match(f.node('settings-kb-export-options-meta').textContent, /敏感原文：是/);
+  assert.match(f.node('settings-kb-export-options-meta').textContent, /临时 · 含原文（非完整备份）/);
   assert.match(f.node('settings-kb-export-options-notice').textContent, /<img src=x onerror=alert\(1\)>/);
   assert.equal(f.node('settings-kb-export-options-notice').children.length, 0, 'server notice is text, not HTML');
   assert.equal(f.node('settings-kb-export-start').disabled, false);
@@ -261,7 +259,7 @@ test('asset pagination assembles the strict size-checked Blob and uses only a te
   assert.equal(f.calls.filter(call => call.method === 'kb.export.asset').length, 2);
   await new Promise(resolve => setTimeout(resolve, 1100));
   assert.equal(revoked, 'blob:kb-export-temp');
-  assert.match(f.statuses.at(-1).value, /已生成下载/);
+  assert.match(f.statuses.at(-1).value, /已导出/);
   assert.match(f.node('settings-kb-export-archive').textContent, /filename：kb-<img onerror=alert\(1\)>\.zip/);
   assert.equal(f.node('settings-kb-export-archive').children.length, 0, 'server filename is text, not HTML');
   assert.equal(f.node('settings-kb-export-download').disabled, false);

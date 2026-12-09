@@ -660,7 +660,7 @@ export function createPluginManagerView(state, {
     if (meta) {
       meta.textContent = entries.length
         ? `最近 ${entries.length} 行${dropped > 0 ? `（已丢弃更早 ${dropped} 行）` : ''}`
-        : '暂无输出。';
+        : '[空]';
     }
     if (output) {
       output.textContent = entries.length
@@ -674,11 +674,11 @@ export function createPluginManagerView(state, {
     if (!list) return;
     list.replaceChildren();
     if (!loaded) {
-      list.append(el(document, 'li', 'empty', busy === 'load' ? '正在加载插件列表…' : '尚未加载插件列表。'));
+      list.append(el(document, 'li', 'empty', busy === 'load' ? '加载中…' : '[空]'));
       return;
     }
     if (!plugins.length) {
-      list.append(el(document, 'li', 'empty', '暂无已安装插件。'));
+      list.append(el(document, 'li', 'empty', '[空]'));
       return;
     }
     const canToggle = pluginRegistryOperationSupported(state, 'enable') && pluginRegistryOperationSupported(state, 'disable');

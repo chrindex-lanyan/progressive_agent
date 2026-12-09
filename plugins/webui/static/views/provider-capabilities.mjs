@@ -34,7 +34,7 @@ export function adapterCapabilityRows(matrix, profile) {
       || !plain(continuation) || !known(states, continuation.state)
       || ['instructions', 'tools', 'effort'].some(key => !known(updates, continuation[key]))
       || !known(compactions, continuation.compaction)) return null;
-  const supported = value => value ? '已接通；须确认模型支持' : '尚未接通，请求会被拒绝';
+  const supported = value => value ? '支持' : '未支持';
   return [
     ['文本输入', supported(row.text_input)],
     ['函数工具', supported(row.function_tools)],
@@ -62,7 +62,7 @@ export function renderAdapterCapabilities(doc, matrix, profile) {
   const details = element('details');
   details.className = 'settings-advanced settings-adapter-capabilities';
   details.append(element('summary', '接入能力与限制'));
-  const note = element('p', '以下为程序已实现的接入范围；实际使用还取决于模型声明和所选端点的支持。未启用思考续接时使用文本模式。函数工具与强制 JSON Schema 回复是两种能力；纯文本模型可在模型设置中关闭工具调用。不支持的协议或操作不会自动切换。');
+  const note = element('p', '以上为客户端接入范围，实际能力以模型与端点为准。');
   note.className = 'settings-note'; details.append(note);
   const table = element('table');
   table.setAttribute('aria-label', '当前协议接入能力');

@@ -3863,15 +3863,34 @@ impl Core {
                     ));
                 }
                 if let Some(selection) = &args.model_selection {
-                    self.runtime()?.validate_selection(selection)?;
+                    self.runtime()?.validate_selection_with_thinking(
+                        selection,
+                        args.thinking_level.as_deref(),
+                    )?;
+                } else if let Some(level) = args.thinking_level.as_deref() {
+                    let runtime = self.runtime()?;
+                    let session_id = args.session_id;
+                    let inherited = self
+                        .with_store(move |store| Ok(store.session_metadata(session_id)?.selection))
+                        .await?
+                        .or_else(|| runtime.default_selection())
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                wire::NOT_READY,
+                                "no active model selection to validate thinking_level",
+                            )
+                        })?;
+                    runtime.validate_selection_with_thinking(&inherited, Some(level))?;
                 }
                 let member = self
                     .with_store(move |store| {
-                        store.create_member(
+                        store.create_member_with_options(
                             args.session_id,
                             &args.name,
                             args.model_selection.as_ref(),
+                            args.thinking_level.as_deref(),
                             &args.context,
+                            crate::team::MAX_TEAM_MEMBERS,
                         )
                     })
                     .await?;
@@ -4156,9 +4175,15 @@ impl Core {
                     .ok_or_else(|| {
                         RpcError::new(wire::NOT_READY, "member has no available model selection")
                     })?;
-                runtime.validate_selection(&selection)?;
+                runtime.validate_selection_with_thinking(
+                    &selection,
+                    member.thinking_level.as_deref(),
+                )?;
                 let (tool_model, tool_settings) = if tools {
-                    let model = runtime.member_tool_model(&selection)?;
+                    let model = runtime.member_tool_model_with_thinking(
+                        &selection,
+                        member.thinking_level.as_deref(),
+                    )?;
                     let settings = runtime.live_settings().unattended_limits();
                     settings.validate()?;
                     (Some(model), Some(settings))
@@ -5350,6 +5375,8 @@ struct CreateTeamMember {
     role: Option<String>,
     #[serde(default)]
     model_selection: Option<crate::journal::ModelSelection>,
+    #[serde(default)]
+    thinking_level: Option<String>,
     #[serde(default, alias = "persona")]
     context: String,
 }

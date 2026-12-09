@@ -79,7 +79,7 @@ export function createGoalView(state,{rpc,onError,onWrite=()=>{},doc=globalThis.
     if(panel.hidden!==hidden)panel.hidden=hidden;
     $('status').textContent=message||(pending==='read'?'正在读取目标…':pending==='write'?'正在提交目标操作…':'');
     $('empty').hidden=!data||!!goal;
-    $('empty').textContent=writable(CREATE)?'当前会话暂无目标。':'当前会话暂无目标；此会话不可创建目标。';
+    $('empty').textContent=writable(CREATE)?'[空]':'[空]（只读）';
     $('details').hidden=!goal;
     $('phase').textContent=goal?(PHASES.get(goal.phase)??'未知状态'):'';
     $('armed').textContent=data?.armed?'自动续轮已启用':'自动续轮未启用';
@@ -103,12 +103,12 @@ export function createGoalView(state,{rpc,onError,onWrite=()=>{},doc=globalThis.
     const startNote=starting||!$('resume').hidden;
     $('start-note').hidden=!startNote;
     $('start-note').textContent=blocked||(state.data?.active_run_id
-      ?'会话当前正在运行；启动后会在本轮自然结束时续轮。'
+      ?'运行中；将在本轮结束后继续'
       :'启动目标会为此会话安排目标轮。');
     objective.readOnly=rounds.readOnly=pending==='write';
     $('discard').disabled=pending==='write';
     const changed=!!draft&&!!data&&!baselineMatches();
-    $('draft-note').textContent=changed?'服务端目标已变化。你的草稿仍在，请核对上方最新目标，再决定是否保留或放弃草稿。':'';
+    $('draft-note').textContent=changed?'服务端已更新，请核对草稿':'';
     $('rebase').hidden=!changed||draft.creating||!draft.base||draft.base.id!==goal?.id||!editable(goal)||!writable(UPDATE);
     $('rebase').disabled=!ready;
   }
@@ -156,7 +156,7 @@ export function createGoalView(state,{rpc,onError,onWrite=()=>{},doc=globalThis.
     }catch(error){
       if(!valid())return;
       needsCheck=true;
-      message='目标操作未获确认；请先刷新核对，再决定是否提交。没有自动重试。';
+      message='结果待核对，请先刷新';
       if(error.status===401)onError?.(error);
     }finally{
       if(valid()){pending=null;render();}
